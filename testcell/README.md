@@ -158,21 +158,35 @@ ran with except the revision (job, window, the `each` value). Only records with
 the same key are compared. A version bump, a new window or a new job therefore
 starts a fresh baseline.
 
+Run the compare once per deploy, after the bake window. Each run reads the
+store once and appends one line per series (a few dozen today), so the file
+grows by a few dozen lines per deploy.
+
 ### Rules
 
 - **Reference.** For each series, the reference is the newest usable record of
   a revision other than the current one. A record is usable when it has a
-  value, no error, was not recorded with the kill switch engaged, and its
-  revision is not in the deploy state's no-retry record.
+  finite value, no error, was not recorded with the kill switch engaged, and
+  its revision is not in the deploy state's no-retry record. A `+Inf` value
+  (`histogram_quantile` above the top bucket) is never a reference: its
+  allowance would be infinite and hide every later regression.
 - **Regression.** A change in the query's `worse` direction of more than
   `max(tolerance.absolute, tolerance.ratio * |reference|)`. A change of exactly
-  that amount is not a regression. The absolute floor keeps a zero or small
-  reference from turning noise into regressions.
+  that amount is not a regression; the comparison allows a relative slack of
+  1e-9 so float rounding does not turn the edge into one. The absolute floor
+  keeps a zero or small reference from turning noise into regressions. A
+  `+Inf` current value in the worse direction is a regression.
 - **No previous baseline.** Status `no_baseline`. The value is recorded and
   becomes the reference for the next revision. No alert.
-- **No data.** Status `no_data`. Recorded with `value: null`, never used as a
-  reference, no alert. A query that keeps returning no data means the load is
-  not running; the unattended runner owns that check, not the compare.
+- **No data, never had data.** Status `no_data`. Recorded with `value: null`,
+  never used as a reference, no alert. This is the state of a series the
+  product does not record yet (see `load.command_completion_p95` in
+  [`load/README.md`](load/README.md#regression-baselines-criterion-6)).
+- **No data after a usable baseline.** Status `data_lost`: the series had a
+  usable value at an earlier revision and now returns nothing. With `--alert`
+  it raises a `warning` alert naming both revisions and the query, in both
+  modes. It never pages and never blocks: a lost signal is not proof that the
+  revision is worse, but it is a reason to look.
 - **Query error.** Status `error`. Recorded with the error, never used as a
   reference, no alert. It blocks in `enforce` mode, as a failing gate does.
 - **The same revision twice.** Every run is recorded. The current revision is
@@ -193,14 +207,26 @@ starts a fresh baseline.
 With `--alert`, each regression raises one alert through the sink. The title
 names `name@version`, the series, both full revisions and both values. The
 alert's `revisions` are `[previous, current]`. The evidence holds the query,
-series, tolerance, allowance, delta, and for each revision its value, the
-PromQL as run and the evaluation time. The key is
-`<cell>:load-regression:<name@version>:<series>:<previous>:<current>`, so the
-sink's open-alert rule de-duplicates repeats.
+series, series key, tolerance, allowance, delta, and for each revision its
+value, the PromQL as run and the evaluation time. The key is
+`<cell>:load-regression:<name@version>:<series>:<hash of series key>:<previous>:<current>`
+(`load-data-lost` for a `data_lost` alert). The hash covers job and window, so
+compares of one revision pair with different parameters never share an alert,
+and the sink's open-alert rule de-duplicates repeats.
 
 As for gate queries: in `measure` mode a regression alerts at `warning` and
 never blocks (exit 0); in `enforce` mode it alerts at `page` and blocks
-(exit 1).
+(exit 1). The cell stays in `measure` until the tolerances are tuned from the
+spread of real baselines; the shipped tolerances are first guesses.
+
+### Drift
+
+The reference is always the previous revision, not a fixed level. A slow creep
+that stays under the tolerance at every deploy therefore never alerts, however
+far it adds up over many revisions. And a regression that shipped in `measure`
+mode (alerted at `warning`, not blocked) becomes the reference for the next
+revision, which is then judged against the worse value. Read the history with
+`testcell baseline list` to see a trend; the compare step does not.
 
 ## Isolation from the load tenant
 
@@ -218,8 +244,12 @@ steward, command or path identifier", and the registering code agrees
 catalog reads (all `None` today). The catalog check fails when a query reads a
 metric missing from that table, and, for a metric that has a label, when the
 selector lacks `<label>!="${load_tenant}"` (gate, chaos) or
-`<label>="${load_tenant}"` (load) on any use. `testcell queries isolation`
-prints the state of each query:
+`<label>="${load_tenant}"` (load) on any use. Every metric name in the PromQL
+counts, whatever its prefix (a histogram's `_bucket`, `_sum` and `_count`
+series map to the histogram). A `__name__` matcher, or a selector with no
+metric name in front of it, is refused: either could read any metric, so no
+table entry could vouch for it. `testcell queries isolation` prints the state
+of each query:
 
 | Query | Metrics | State |
 |---|---|---|

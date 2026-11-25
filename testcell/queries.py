@@ -243,27 +243,125 @@ SIGNAL_TENANT_LABEL: dict[str, str | None] = {
     "cfgms_transport_delivery_failures_total": None,
 }
 
-# A selector may hold ${param} placeholders, whose braces do not close it.
-_METRIC_RE = re.compile(r"\b(up|cfgms_[a-z0-9_]+?)(_bucket|_sum|_count)?\b(\{(?:[^{}]|\$\{[a-z_][a-z0-9_]*\})*\})?")
+# PromQL words that are not metric names. A word followed by "(" is a
+# function call; the aggregation operators may also be followed by
+# "by"/"without" before their "(". Grouping keywords take a label list in
+# parentheses, which holds label names, not metrics.
+_AGGREGATORS = frozenset({
+    "sum", "min", "max", "avg", "group", "stddev", "stdvar", "count", "count_values",
+    "bottomk", "topk", "quantile", "limitk", "limit_ratio",
+})
+_GROUPING = frozenset({"by", "without", "on", "ignoring", "group_left", "group_right"})
+_KEYWORDS = frozenset({"and", "or", "unless", "bool", "offset", "atan2", "inf", "nan"})
+_HISTOGRAM_SUFFIXES = ("_bucket", "_sum", "_count")
+_IDENT_RE = re.compile(r"[A-Za-z_:][A-Za-z0-9_:]*")
+_NUMBER_RE = re.compile(r"[0-9][0-9A-Za-z_.]*(?:[eE][+-][0-9]+)?")
+
+
+def _skip_string(s: str, i: int) -> int:
+    quote, i = s[i], i + 1
+    while i < len(s) and s[i] != quote:
+        i += 2 if s[i] == "\\" and quote != "`" else 1
+    return i + 1
+
+
+def _skip_placeholder(s: str, i: int) -> int:
+    end = s.find("}", i)
+    return len(s) if end < 0 else end + 1
+
+
+def _skip_group(s: str, i: int, open_: str, close: str) -> int:
+    """Index after the bracket that closes the one at s[i]. Strings and
+    ${param} placeholders inside do not count."""
+    depth = 0
+    while i < len(s):
+        ch = s[i]
+        if ch in "\"'`":
+            i = _skip_string(s, i)
+            continue
+        if s.startswith("${", i):
+            i = _skip_placeholder(s, i)
+            continue
+        if ch == open_:
+            depth += 1
+        elif ch == close:
+            depth -= 1
+            if depth == 0:
+                return i + 1
+        i += 1
+    raise CatalogError(f"unbalanced {open_}{close} in PromQL")
 
 
 def metrics_of(promql: str) -> list[tuple[str, str]]:
-    """(metric, selector) for every metric use in promql; selector is the
-    {...} text or "" when the metric is used bare."""
-    out = []
-    for m in _METRIC_RE.finditer(promql):
-        name = m.group(1)
-        # "up" is matched only as a whole metric name, never inside a word.
-        out.append((name, m.group(3) or ""))
+    """(metric name as written, selector) for every metric use in promql;
+    selector is the {...} text, or "" when the metric is used bare.
+
+    Any metric name counts, not only known prefixes. A matcher on __name__,
+    and a selector with no metric name in front of it, are refused: either can
+    read any metric, so no table can vouch for it."""
+    if "__name__" in promql:
+        raise CatalogError("a __name__ matcher is not allowed: name every metric")
+    s, i, out = promql, 0, []
+    while i < len(s):
+        ch = s[i]
+        ident = _IDENT_RE.match(s, i)
+        if ch.isspace():
+            i += 1
+        elif ch in "\"'`":
+            i = _skip_string(s, i)
+        elif s.startswith("${", i):
+            i = _skip_placeholder(s, i)
+        elif ch == "{":
+            raise CatalogError("a selector without a metric name is not allowed: name every metric")
+        elif ch == "[":
+            i = _skip_group(s, i, "[", "]")
+        elif ch.isdigit():
+            i = _NUMBER_RE.match(s, i).end()
+        elif ident:
+            word = ident.group(0)
+            i = ident.end()
+            j = i
+            while j < len(s) and s[j].isspace():
+                j += 1
+            nxt = s[j] if j < len(s) else ""
+            if word in _GROUPING:
+                if nxt == "(":
+                    i = _skip_group(s, j, "(", ")")
+            elif word in _AGGREGATORS or word in _KEYWORDS or nxt == "(":
+                pass  # an operator or a function call
+            else:
+                selector = ""
+                if nxt == "{":
+                    end = _skip_group(s, j, "{", "}")
+                    selector, i = s[j:end], end
+                out.append((word, selector))
+        else:
+            i += 1
     return out
+
+
+def _known(metric: str, table: dict) -> str | None:
+    """The table name of a metric as written (a histogram series maps to its
+    histogram), or None when the table does not know it."""
+    if metric in table:
+        return metric
+    for suffix in _HISTOGRAM_SUFFIXES:
+        if metric.endswith(suffix) and metric[: -len(suffix)] in table:
+            return metric[: -len(suffix)]
+    return None
 
 
 def check_isolation(queries, table: dict | None = None) -> None:
     table = SIGNAL_TENANT_LABEL if table is None else table
     for q in queries:
-        for metric, selector in metrics_of(q.promql):
-            if metric not in table:
-                raise CatalogError(f"{q.ref}: metric {metric} is not in SIGNAL_TENANT_LABEL; "
+        try:
+            uses = metrics_of(q.promql)
+        except CatalogError as e:
+            raise CatalogError(f"{q.ref}: {e}") from None
+        for written, selector in uses:
+            metric = _known(written, table)
+            if metric is None:
+                raise CatalogError(f"{q.ref}: metric {written} is not in SIGNAL_TENANT_LABEL; "
                                    "record whether the product exports a tenant label on it")
             label = table[metric]
             if label is None:
@@ -292,7 +390,7 @@ def isolation_report(catalog: dict) -> list[dict]:
                 counted together and cannot be told apart"""
     rows = []
     for q in catalog.values():
-        metrics = sorted({m for m, _ in metrics_of(q.promql)})
+        metrics = sorted({_known(m, SIGNAL_TENANT_LABEL) or m for m, _ in metrics_of(q.promql)})
         fleet = [m for m in metrics if m not in CONTROLLER_SCOPED]
         if not fleet:
             state = "controller"

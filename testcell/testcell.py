@@ -29,7 +29,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from alerts import AlertError, AlertSink  # noqa: E402
-from baseline import BaselineStore, compare, raise_regression_alerts  # noqa: E402
+from baseline import BaselineStore, compare, raise_load_alerts  # noqa: E402
 from cellstate import DeployState, KillSwitch  # noqa: E402
 from config import ConfigError  # noqa: E402
 from config import load_config as _load_config  # noqa: E402
@@ -211,7 +211,7 @@ def cmd_baseline_compare(args) -> int:
     results = compare([catalog[n] for n in names], Prometheus(cfg.prometheus_url), params,
                       mode=cfg.mode, revision=revision, store=BaselineStore(cfg.baselines_path),
                       cell=cfg.cell, excluded=set(state["no_retry"]), kill_switch=killed)
-    raised = raise_regression_alerts(results, AlertSink(cfg.alerts_path), cfg.cell) if args.alert else []
+    raised = raise_load_alerts(results, AlertSink(cfg.alerts_path), cfg.cell) if args.alert else []
     if args.json:
         _print_json({"cell": cfg.cell, "mode": cfg.mode, "revision": revision,
                      "kill_switch": ks.reason() if killed else None,

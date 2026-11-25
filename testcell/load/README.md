@@ -158,9 +158,10 @@ testcell baseline compare --alert
 
 It evaluates every `load` query for the running controller revision, records the values
 under the cell's state dir, and raises an alert to the sink when a value is worse than
-the previous revision's by more than the query's tolerance. The alert names both
-revisions, `name@version` and the PromQL as run. The rules (no baseline, no data, the
-same revision twice, a rolled-back revision, the kill switch) are in
+the previous revision's by more than the query's tolerance, or a warning when a series
+that had a value returns no data. The alert names both revisions, `name@version` and the
+PromQL as run. The rules (no baseline, no data, the same revision twice, a rolled-back
+revision, the kill switch, drift) are in
 [`../README.md`](../README.md#load-baselines-and-regression-alerts).
 
 The load queries and the series they compare:
@@ -173,9 +174,28 @@ The load queries and the series they compare:
 | `load.api_request_p95` | `route_class`: `config`, `stewards`, `fleet`, `automation`, `web` | higher | 25% or 0.05 s |
 | `load.api_5xx_ratio` | `route_class`: as above | higher | 50% or 0.005 |
 
-The series are the command types and route classes the workload drivers exercise
-(epic deliverables T6, T8, T9). The tolerances are first guesses for measure mode; set
-them from the spread of the first baselines before the cell moves to enforce.
+What the drivers can and cannot feed, read from cfgms `develop`:
+
+- **`load.command_completion_p95` is empty today.** The controller records
+  `cfgms_command_completion_seconds` only for commands sent with a completion callback
+  (`features/controller/commands/publisher.go`: `PublishCommandWithCallback` and
+  `PublishCommandWithSignerAndCallback`; the callers are steward upgrades, batch jobs and
+  the signing-certificate push). A config push (`TriggerConfigSyncWithID` ->
+  `PublishCommandWithID`), a DNA sync (`PublishCommand`) and a script run (the
+  dispatcher's direct send) record nothing. So all three series stay `no_data` until the
+  product records completion on these paths. They never raise an alert while they have
+  never had a value.
+- **`load.config_convergence_p95`** should have data: the drivers push config with
+  `PUT /api/v1/stewards/{id}/config`, which writes the delivery row the convergence signal
+  is measured from. Not yet seen on a live cell.
+- **API route classes.** The drivers call `/api/v1/stewards...` (`stewards`, which
+  includes the config push), `/api/v1/automation/...` (`automation`) and
+  `/api/v1/web/...` (`web`). No driver calls a `config` or `fleet` route, so those two
+  series are empty unless something else on the cell calls them.
+
+The cell stays in `measure` mode until the tolerances are tuned. The tolerances are
+first guesses; set them from the spread of the first baselines before the cell moves to
+enforce.
 
 No product signal carries a tenant label, so these values cover the whole cell, the
 cell's real stewards and every API caller included, not the load tenant alone. See

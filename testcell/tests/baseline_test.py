@@ -8,6 +8,7 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import math
 import shutil
 import sys
 import tempfile
@@ -19,11 +20,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import testcell  # noqa: E402
 from alerts import AlertSink  # noqa: E402
-from baseline import BaselineStore, compare, is_regression, raise_regression_alerts, series_key  # noqa: E402
+from baseline import BaselineStore, compare, is_regression, raise_load_alerts, series_key  # noqa: E402
 from cellstate import DeployState, KillSwitch  # noqa: E402
 from prom import Prometheus  # noqa: E402
 from queries import (QUERIES_DIR, SIGNAL_TENANT_LABEL, CatalogError, Query,  # noqa: E402
-                     check_isolation, load_catalog, metrics_of)
+                     _known, check_isolation, load_catalog, metrics_of)
 from queries_test import PromServer  # noqa: E402
 
 R0 = "0" * 39 + "a"
@@ -84,6 +85,20 @@ class RegressionRuleTest(unittest.TestCase):
         self.assertTrue(is_regression(q, 100, 94.9)[0])
         self.assertFalse(is_regression(q, 100, 500)[0])
 
+    def test_float_rounding_at_the_edge_is_not_a_regression(self):
+        q = lq(tolerance_ratio=0.25, tolerance_absolute=0.0)
+        # 1.5 - 1.2 is 0.30000000000000004 in binary floating point
+        self.assertGreater(1.5 - 1.2, 0.25 * 1.2)
+        self.assertFalse(is_regression(q, 1.2, 1.5)[0])
+        self.assertTrue(is_regression(q, 1.2, 1.5001)[0])
+        low = lq(worse="lower", tolerance_ratio=0.1, tolerance_absolute=0.0)
+        self.assertFalse(is_regression(low, 0.3, 0.27)[0])  # 0.3 - 0.27 = 0.030000000000000027
+
+    def test_infinite_current_value_is_a_regression(self):
+        self.assertTrue(is_regression(lq(), 10, math.inf)[0])
+        self.assertTrue(is_regression(lq(worse="lower"), 10, -math.inf)[0])
+        self.assertFalse(is_regression(lq(worse="lower"), 10, math.inf)[0])
+
     def test_zero_baseline_uses_the_absolute_floor(self):
         q = lq(tolerance_ratio=0.5, tolerance_absolute=0.005)
         self.assertFalse(is_regression(q, 0, 0.005)[0])
@@ -95,7 +110,7 @@ class CompareTest(Base):
         c = self.run_at(R0, 5)
         self.assertEqual(c.status, "no_baseline")
         self.assertFalse(c.blocking)
-        self.assertEqual(raise_regression_alerts([c], self.sink, "c"), [])
+        self.assertEqual(raise_load_alerts([c], self.sink, "c"), [])
         recs = self.store.records()
         self.assertEqual(len(recs), 1)
         self.assertEqual((recs[0]["revision"], recs[0]["value"], recs[0]["promql"]), (R0, 5, RENDERED))
@@ -120,10 +135,63 @@ class CompareTest(Base):
         self.run_at(R0, 12)
         self.assertEqual(self.run_at(R1, 12).previous_value, 12)
 
+    def test_infinite_reference_is_not_usable(self):
+        self.run_at(R0, 10)
+        inf = self.run_at(R1, "+Inf")
+        self.assertEqual((inf.status, inf.previous_revision), ("regression", R0))
+        self.assertTrue(math.isinf(self.store.records()[-1]["value"]), "stored as recorded")
+        c = self.run_at(R2, 11)
+        self.assertEqual((c.previous_revision, c.status), (R0, "ok"), "the +Inf record of R1 is skipped")
+        fresh = BaselineStore(self.dir / "other.jsonl")
+        self.srv.vector(RENDERED, "+Inf")
+        compare([lq()], self.prom, PARAMS, mode="measure", revision=R0, store=fresh, cell="c")
+        self.srv.vector(RENDERED, 1000)
+        later = compare([lq()], self.prom, PARAMS, mode="measure", revision=R1, store=fresh, cell="c")[0]
+        self.assertEqual(later.status, "no_baseline", "an infinite allowance would hide every later regression")
+
+    def test_no_data_without_a_usable_baseline_stays_quiet(self):
+        c = self.run_at(R0, None)
+        self.assertEqual(c.status, "no_data")
+        c = self.run_at(R1, None, mode="enforce")
+        self.assertEqual(c.status, "no_data")
+        self.assertFalse(c.blocking)
+        self.assertEqual(raise_load_alerts([c], self.sink, "c"), [])
+
+    def test_data_lost_after_a_usable_baseline_warns_never_pages_never_blocks(self):
+        self.run_at(R0, 10)
+        c = self.run_at(R1, None, mode="enforce")
+        self.assertEqual((c.status, c.previous_revision), ("data_lost", R0))
+        self.assertFalse(c.blocking)
+        [(aid, created)] = raise_load_alerts([c], self.sink, "c")
+        a = self.sink.get(aid)
+        self.assertEqual(a.severity, "warning")
+        self.assertEqual(a.revisions, [R0, R1])
+        self.assertIn("no data", a.title)
+        self.assertEqual(a.evidence["status"], "data_lost")
+        again = self.run_at(R1, None, mode="enforce")
+        self.assertEqual(raise_load_alerts([again], self.sink, "c"), [(aid, False)])
+
+    def test_store_is_read_once_per_compare(self):
+        reads = []
+
+        class Counting(BaselineStore):
+            def records(self):
+                reads.append(1)
+                return super().records()
+
+        store = Counting(self.dir / "counted.jsonl")
+        q = lq(promql='sum(cfgms_y{job="${job}",command_type="${command_type}"})',
+               each=("command_type", ("a", "b", "c")))
+        for v in ("a", "b", "c"):
+            self.srv.vector(f'sum(cfgms_y{{job="j",command_type="{v}"}})', 1)
+        self.srv.vector(RENDERED, 1)
+        compare([q, lq()], self.prom, PARAMS, mode="measure", revision=R0, store=store, cell="c")
+        self.assertEqual(len(reads), 1)
+
     def test_no_data_and_error_are_recorded_never_compared_never_reference(self):
         self.run_at(R0, 10)
         c = self.run_at(R1, None)
-        self.assertEqual(c.status, "no_data")
+        self.assertEqual(c.status, "data_lost")
         self.assertFalse(c.blocking)
         bad = lq(promql="broken(")
         e = compare([bad], self.prom, PARAMS, mode="enforce", revision=R1, store=self.store, cell="c")[0]
@@ -143,7 +211,7 @@ class CompareTest(Base):
         self.assertEqual(k.status, "kill_switch")
         self.assertFalse(k.blocking)
         self.assertTrue(self.store.records()[-1]["kill_switch"])
-        self.assertEqual(raise_regression_alerts([k], self.sink, "c"), [])
+        self.assertEqual(raise_load_alerts([k], self.sink, "c"), [])
         self.assertEqual(self.run_at(R2, 11).previous_revision, R0)
 
     def test_series_key_separates_version_window_and_each_value(self):
@@ -184,7 +252,7 @@ class AlertTest(Base):
 
     def test_alert_names_both_revisions_query_and_promql(self):
         c = self.regress()
-        [(aid, created)] = raise_regression_alerts([c], self.sink, "c")
+        [(aid, created)] = raise_load_alerts([c], self.sink, "c")
         self.assertTrue(created)
         a = self.sink.get(aid)
         self.assertEqual(a.revisions, [R0, R1])
@@ -201,35 +269,59 @@ class AlertTest(Base):
     def test_measure_mode_never_pages_or_blocks(self):
         c = self.regress("measure")
         self.assertFalse(c.blocking)
-        [(aid, _)] = raise_regression_alerts([c], self.sink, "c")
+        [(aid, _)] = raise_load_alerts([c], self.sink, "c")
         self.assertEqual(self.sink.get(aid).severity, "warning")
 
     def test_enforce_mode_pages_and_blocks(self):
         c = self.regress("enforce")
         self.assertTrue(c.blocking)
-        [(aid, _)] = raise_regression_alerts([c], self.sink, "c")
+        [(aid, _)] = raise_load_alerts([c], self.sink, "c")
         self.assertEqual(self.sink.get(aid).severity, "page")
 
     def test_dedup_by_key_until_acknowledged(self):
         c = self.regress()
-        [(a1, created1)] = raise_regression_alerts([c], self.sink, "c")
+        [(a1, created1)] = raise_load_alerts([c], self.sink, "c")
         again = self.run_at(R1, 25)
-        [(a2, created2)] = raise_regression_alerts([again], self.sink, "c")
+        [(a2, created2)] = raise_load_alerts([again], self.sink, "c")
         self.assertTrue(created1)
         self.assertFalse(created2)
         self.assertEqual(a1, a2)
         self.assertEqual(len(self.sink.alerts()), 1)
         self.sink.ack(a1, by="ops")
-        [(a3, created3)] = raise_regression_alerts([again], self.sink, "c")
+        [(a3, created3)] = raise_load_alerts([again], self.sink, "c")
         self.assertTrue(created3)
         self.assertNotEqual(a3, a1)
 
+    def test_alert_key_holds_the_series_label_and_the_parameters(self):
+        q = lq(promql='sum(cfgms_y{job="${job}",command_type="${command_type}"})',
+               each=("command_type", ("a",)))
+        self.srv.vector('sum(cfgms_y{job="j",command_type="a"})', 10)
+        compare([q], self.prom, PARAMS, mode="measure", revision=R0, store=self.store, cell="c")
+        self.srv.vector('sum(cfgms_y{job="j",command_type="a"})', 20)
+        [c] = compare([q], self.prom, PARAMS, mode="measure", revision=R1, store=self.store, cell="c")
+        [(aid, _)] = raise_load_alerts([c], self.sink, "c")
+        self.assertIn(":command_type=a:", self.sink.get(aid).key)
+        self.assertIn("[command_type=a]", self.sink.get(aid).title)
+
+    def test_one_revision_pair_with_different_windows_gives_separate_alerts(self):
+        for window in ("5m", "15m"):
+            rendered = f'histogram_quantile(0.95, sum by (le) (rate(cfgms_x_bucket{{job="j"}}[{window}])))'
+            params = {"job": "j", "window": window}
+            self.srv.vector(rendered, 10)
+            compare([lq()], self.prom, params, mode="measure", revision=R0, store=self.store, cell="c")
+            self.srv.vector(rendered, 50)
+            [c] = compare([lq()], self.prom, params, mode="measure", revision=R1, store=self.store, cell="c")
+            self.assertEqual(c.status, "regression")
+            [(_, created)] = raise_load_alerts([c], self.sink, "c")
+            self.assertTrue(created, f"window {window} has its own alert")
+        self.assertEqual(len({a.key for a in self.sink.alerts()}), 2)
+
     def test_different_series_or_revision_pair_are_separate_alerts(self):
         c = self.regress()
-        raise_regression_alerts([c], self.sink, "c")
+        raise_load_alerts([c], self.sink, "c")
         self.run_at(R2, 40)
         later = self.run_at(R2, 40)
-        raise_regression_alerts([later], self.sink, "c")
+        raise_load_alerts([later], self.sink, "c")
         self.assertEqual(len(self.sink.alerts()), 2)
         keys = {a.key for a in self.sink.alerts()}
         self.assertEqual(len(keys), 2)
@@ -311,6 +403,14 @@ class LoadSchemaTest(unittest.TestCase):
             with self.subTest(change=change, drop=drop), self.assertRaises(CatalogError):
                 load_catalog(d, check_lock=False)
 
+    def test_each_cannot_vary_the_revision(self):
+        d = self._copy()
+        self._edit(d / "load.api_5xx_ratio.json",
+                   promql='sum(cfgms_api_requests_total{job="${job}",revision="${revision}"})',
+                   each={"revision": [R0]})
+        with self.assertRaisesRegex(CatalogError, "cannot vary the revision"):
+            load_catalog(d, check_lock=False)
+
     def test_compare_fields_refused_on_other_kinds(self):
         d = self._copy()
         self._edit(d / "gate.controllers_up.json", worse="higher")
@@ -323,7 +423,7 @@ class IsolationTest(unittest.TestCase):
         cat = load_catalog()
         for q in cat.values():
             for m, _ in metrics_of(q.promql):
-                self.assertIn(m, SIGNAL_TENANT_LABEL, f"{q.ref} reads {m}")
+                self.assertIn(_known(m, SIGNAL_TENANT_LABEL), SIGNAL_TENANT_LABEL, f"{q.ref} reads {m}")
 
     def test_unknown_metric_refused(self):
         q = Query(name="gate.x", version=1, kind="gate", description="d",
@@ -353,8 +453,41 @@ class IsolationTest(unittest.TestCase):
         self.assertEqual(metrics_of('min(up{job="j"})'), [("up", '{job="j"}')])
         self.assertEqual([m for m, _ in metrics_of(
             'histogram_quantile(0.95, sum by (le) (rate(cfgms_api_request_duration_seconds_bucket{a="b"}[5m])))')],
-            ["cfgms_api_request_duration_seconds"])
+            ["cfgms_api_request_duration_seconds_bucket"])
         self.assertEqual(metrics_of("sum(rate(cfgms_api_requests_total[5m]))"), [("cfgms_api_requests_total", "")])
+        # functions, aggregators, grouping labels, keywords, numbers, durations
+        # and placeholders are not metrics
+        self.assertEqual([m for m, _ in metrics_of(
+            'min_over_time(sum without (instance) (a_metric{x="${p}"})[${window}:1m]) - ${n} '
+            'or on (job) group_left (le) vector(0) > bool 1e3 offset 5m')], ["a_metric"])
+        sel = metrics_of('sum(cfgms_x{tenant!="${load_tenant}",job="j"})')
+        self.assertEqual(sel, [("cfgms_x", '{tenant!="${load_tenant}",job="j"}')])
+
+    def test_any_unknown_metric_name_refused_not_only_known_prefixes(self):
+        q = Query(name="gate.x", version=1, kind="gate", description="d",
+                  promql='sum(rate(node_cpu_seconds_total{job="j"}[5m]))', op=">=", threshold=1)
+        with self.assertRaisesRegex(CatalogError, "node_cpu_seconds_total is not in SIGNAL_TENANT_LABEL"):
+            check_isolation([q])
+
+    def test_name_matcher_and_nameless_selector_refused(self):
+        for promql in ('sum({__name__="cfgms_x",job="j"})', 'sum({__name__=~"cfgms_.*"})',
+                       'count(up{__name__!=""})', 'sum({job="j"})'):
+            q = Query(name="gate.x", version=1, kind="gate", description="d", promql=promql,
+                      op=">=", threshold=1)
+            with self.subTest(promql=promql), self.assertRaisesRegex(CatalogError, "name every metric"):
+                check_isolation([q], {"cfgms_x": None, "up": None})
+
+    def test_load_catalog_runs_the_isolation_check(self):
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d)
+        for f in QUERIES_DIR.glob("*.json"):
+            shutil.copy(f, d)
+        p = Path(d) / "gate.controllers_up.json"
+        raw = json.loads(p.read_text(encoding="utf-8"))
+        raw["promql"] = 'min(some_unknown_metric{job="${job}"})'
+        p.write_text(json.dumps(raw), encoding="utf-8")
+        with self.assertRaisesRegex(CatalogError, "not in SIGNAL_TENANT_LABEL"):
+            load_catalog(d, check_lock=False)
 
 
 class CliTest(Base):

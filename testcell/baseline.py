@@ -16,26 +16,36 @@ different window or a different job starts a fresh baseline.
 Writes hold a lock on baselines.jsonl.lock and fsync each line; a torn line is
 skipped and reported, never rewritten (the same rules as the alert sink).
 
+The compare step is meant to run once per deploy, after the bake window. It
+reads the store once per run, so a run costs one read of the whole file; at a
+few dozen series per deploy the file grows by a few dozen lines per deploy.
+
 Compare rules (documented in the testcell README):
 
 - The reference for a series is the most recent usable record of a revision
-  other than the current one. Usable means: a value (not no data, not an
-  error), not recorded while the kill switch was engaged, and not of a revision
-  in the deploy state's no-retry record (a revision whose deploy failed or was
-  rolled back). When the reference revision has several records, the newest
-  one is used.
+  other than the current one. Usable means: a finite value (not no data, not an
+  error, not +Inf or -Inf), not recorded while the kill switch was engaged, and
+  not of a revision in the deploy state's no-retry record (a revision whose
+  deploy failed or was rolled back). When the reference revision has several
+  records, the newest one is used.
 - Regression: a change in the query's worse direction of more than
   max(tolerance.absolute, tolerance.ratio * |reference|). Exactly the allowance
-  is not a regression.
-- No reference: status no_baseline. No current value: no_data. Query error:
-  error. Kill switch engaged: kill_switch. None of these raise an alert.
+  is not a regression (compared with a small relative epsilon, so float
+  rounding does not turn the edge into a regression). A non-finite current
+  value in the worse direction is a regression.
+- No reference: no_baseline. Query error: error. Kill switch engaged:
+  kill_switch. No current value: no_data when the series never had a usable
+  value; data_lost when it had one (a warning alert, never a page, never
+  blocking). Only regression and data_lost raise alerts.
 - Measure mode: a regression alerts at warning and never blocks. Enforce mode:
   it alerts at page and blocks (exit 1), as a failing gate does.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
+import math
 import os
 import re
 import time
@@ -47,8 +57,11 @@ from cellstate import append_jsonl, exclusive_lock, read_jsonl
 from prom import Prometheus, PromError
 from queries import MODES, CatalogError, Query, cap_severity
 
-STATUSES = ("ok", "regression", "no_baseline", "no_data", "error", "kill_switch")
+STATUSES = ("ok", "regression", "no_baseline", "no_data", "data_lost", "error", "kill_switch")
 FULL_REVISION_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
+# Relative slack for the tolerance edge: 1.2 -> 1.5 with an allowance of 0.3
+# gives a delta of 0.30000000000000004 in binary floating point.
+EDGE_EPSILON = 1e-9
 
 
 def series_key(q: Query, params: dict) -> str:
@@ -62,6 +75,12 @@ def _valid_record(ev: dict) -> bool:
             and isinstance(ev.get("key"), str) and isinstance(ev.get("revision"), str)
             and isinstance(ev.get("query"), str)
             and (v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))))
+
+
+def _usable(r: dict) -> bool:
+    v = r.get("value")
+    return (not r.get("kill_switch") and not r.get("error") and v is not None
+            and math.isfinite(v))
 
 
 class BaselineStore:
@@ -91,27 +110,32 @@ class BaselineStore:
             append_jsonl(self.path, record)
         return record
 
-    def reference(self, key: str, current: str, excluded: set[str] | frozenset = frozenset()) -> dict | None:
-        for r in reversed(self.records()):
+    def reference(self, key: str, current: str, excluded: set[str] | frozenset = frozenset(),
+                  records: list[dict] | None = None) -> dict | None:
+        """The newest usable record of another revision for key. Pass records
+        (from one records() call) to look up many series with one read."""
+        for r in reversed(self.records() if records is None else records):
             if r["key"] != key or r["revision"] == current or r["revision"] in excluded:
                 continue
-            if r.get("kill_switch") or r.get("error") or r.get("value") is None:
-                continue
-            return r
+            if _usable(r):
+                return r
         return None
 
 
 def is_regression(q: Query, previous: float, current: float) -> tuple[bool, float, float]:
-    """(regressed, delta in the worse direction, allowance)."""
+    """(regressed, delta in the worse direction, allowance). previous must be
+    finite (the store never offers another reference)."""
     allowed = max(q.tolerance_absolute, q.tolerance_ratio * abs(previous))
     delta = current - previous if q.worse == "higher" else previous - current
-    return delta > allowed, delta, allowed
+    slack = EDGE_EPSILON * max(1.0, abs(allowed), abs(previous))
+    return delta > allowed + slack, delta, allowed
 
 
 @dataclass
 class Comparison:
     query: str                 # name@version
     series: dict
+    key: str                   # series_key: query, version and every non-revision parameter
     mode: str
     revision: str
     status: str
@@ -155,6 +179,10 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, mode: str, 
         raise CatalogError(f"revision {revision!r} must be a full lowercase hex commit id (40 or 64 digits)")
     at = time.time() if at is None else at
     run_params = {**params, "revision": revision}
+    # One read of the store per run. References are looked up in this
+    # snapshot, taken before anything is recorded, so a run never compares
+    # with itself.
+    history = store.records()
     results = []
     for q in queries:
         for binding in q.bindings():
@@ -166,14 +194,13 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, mode: str, 
                 value = prom.query_value(promql, at=at)
             except PromError as e:
                 error = str(e)
-            # Look the reference up before recording, so a run never compares
-            # with itself.
-            ref = store.reference(key, revision, excluded)
+            ref = store.reference(key, revision, excluded, records=history)
             store.append({"ts": utcnow(), "cell": cell, "revision": revision, "query": q.ref,
                           "series": binding, "key": key, "value": value, "promql": promql,
                           "at": at, "kill_switch": kill_switch, "error": error})
-            c = Comparison(query=q.ref, series=binding, mode=mode, revision=revision, status="ok",
-                           blocking=False, value=value, promql=promql, at=at, worse=q.worse,
+            c = Comparison(query=q.ref, series=binding, key=key, mode=mode, revision=revision,
+                           status="ok", blocking=False, value=value, promql=promql, at=at,
+                           worse=q.worse,
                            tolerance={"ratio": q.tolerance_ratio, "absolute": q.tolerance_absolute},
                            error=error)
             if ref is not None:
@@ -184,7 +211,10 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, mode: str, 
             elif error:
                 c.status = "error"
             elif value is None:
-                c.status = "no_data"
+                # A series that never had a usable value (for example one the
+                # product does not record yet) stays quiet; one that had a
+                # value and lost it is reported.
+                c.status = "data_lost" if ref is not None else "no_data"
             elif ref is None:
                 c.status = "no_baseline"
             else:
@@ -192,36 +222,55 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, mode: str, 
                 c.status = "regression" if regressed else "ok"
             # As a failing gate: an error or a regression blocks in enforce mode
             # only. Never while the kill switch is engaged: nothing is judged.
+            # data_lost never blocks: losing the signal is not proof the
+            # revision is worse.
             c.blocking = mode == "enforce" and c.status in ("regression", "error")
             results.append(c)
     return results
 
 
+def _key_hash(c: Comparison) -> str:
+    return hashlib.sha256(c.key.encode("utf-8")).hexdigest()[:16]
+
+
 def alert_key(cell: str, c: Comparison) -> str:
-    return f"{cell}:load-regression:{c.query}:{c.series_label}:{c.previous_revision}:{c.revision}"
+    """Identity of a load alert. It holds the series key (as a hash: job,
+    window, each value, name@version) so compares of one revision pair with
+    different parameters never share an alert; the readable series label is
+    kept for the operator."""
+    kind = "load-regression" if c.status == "regression" else "load-data-lost"
+    return f"{cell}:{kind}:{c.query}:{c.series_label}:{_key_hash(c)}:{c.previous_revision}:{c.revision}"
 
 
-def raise_regression_alerts(results: list[Comparison], sink: AlertSink, cell: str) -> list[tuple[str, bool]]:
-    """One alert per regressed series, through the sink's key rule: while an
-    alert with the same key (cell, query, series, both revisions) is open,
+def raise_load_alerts(results: list[Comparison], sink: AlertSink, cell: str) -> list[tuple[str, bool]]:
+    """One alert per regressed series and per series whose data was lost,
+    through the sink's key rule: while an alert with the same key is open,
     raising it again returns the open one. Returns [(alert id, created)]."""
     out = []
     for c in results:
-        if c.status != "regression":
+        if c.status not in ("regression", "data_lost"):
             continue
         series = f" [{c.series_label}]" if c.series else ""
-        title = (f"{c.query}{series} regressed from {c.previous_revision} to {c.revision}: "
-                 f"{c.previous_value:g} -> {c.value:g} ({c.mode} mode)")
+        previous = {"revision": c.previous_revision, "value": c.previous_value,
+                    "promql": c.previous_promql, "at": c.previous_at, "recorded": c.previous_ts}
+        current = {"revision": c.revision, "value": c.value, "promql": c.promql, "at": c.at}
+        if c.status == "regression":
+            title = (f"{c.query}{series} regressed from {c.previous_revision} to {c.revision}: "
+                     f"{c.previous_value:g} -> {c.value:g} ({c.mode} mode)")
+            severity = cap_severity(c.mode, "page")
+            source = f"load-baseline:{c.query}"
+        else:
+            title = (f"{c.query}{series} returned no data at {c.revision}; it had "
+                     f"{c.previous_value:g} at {c.previous_revision} ({c.mode} mode)")
+            severity = "warning"
+            source = f"load-baseline:{c.query}"
         evidence = {
-            "query": c.query, "series": c.series, "mode": c.mode, "worse": c.worse,
-            "tolerance": c.tolerance, "allowed": c.allowed, "delta": c.delta,
-            "current": {"revision": c.revision, "value": c.value, "promql": c.promql, "at": c.at},
-            "previous": {"revision": c.previous_revision, "value": c.previous_value,
-                         "promql": c.previous_promql, "at": c.previous_at, "recorded": c.previous_ts},
+            "status": c.status, "query": c.query, "series": c.series, "series_key": c.key,
+            "mode": c.mode, "worse": c.worse, "tolerance": c.tolerance, "allowed": c.allowed,
+            "delta": c.delta, "current": current, "previous": previous,
         }
         a, created = sink.raise_alert(
-            key=alert_key(cell, c), cell=cell, severity=cap_severity(c.mode, "page"),
-            source=f"load-baseline:{c.query}", title=title,
+            key=alert_key(cell, c), cell=cell, severity=severity, source=source, title=title,
             revisions=[c.previous_revision, c.revision], evidence=evidence)
         out.append((a.id, created))
     return out
