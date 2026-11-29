@@ -138,11 +138,18 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
   controller deploy) is recorded and the loop continues.
 - **Authentication.** With a software authenticator in `controller_cli`, every step
   is one passkey login, which is how agent automation uses the CLI today.
-- **Compare.** `compare` picks the newest revision with results as the candidate,
-  and the newest earlier revision with at least `min_samples` as the baseline. A step
-  regresses when its error rate rises by more than `max_error_rate_increase`, or its
-  p95 latency grows by more than `max_p95_ratio`. Each regression prints a
-  `LOAD REGRESSION` line and the exit code is 3.
+- **Compare.** The candidate is the revision with the most recent result, which is
+  the one running now, also after a rollback. The baseline is the other revision with
+  at least `min_samples` whose results are most recent. A step regresses when:
+  - its error rate rises by more than `max_error_rate_increase`;
+  - its p95 latency grows by more than `max_p95_ratio`; or
+  - it ran on the baseline and never on the candidate.
+
+  Outcomes:
+  - Each regression prints a `LOAD REGRESSION` line, and the exit code is 3.
+  - When no step has enough samples on both revisions, for example right after a
+    deploy, it prints `LOAD INSUFFICIENT` and exits 4, never `LOAD OK`.
+  - Torn or unreadable result lines are skipped and reported as `LOAD NOTE`.
 - **Alerts.** With `--alert`, a regression raises one `warning` in the cell's alert
   sink (`load.alert_sink`, the same `alerts.jsonl` the deploy agent uses), keyed by
   the revision pair. Load alerts are measure-only and never page.

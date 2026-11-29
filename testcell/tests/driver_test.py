@@ -92,7 +92,7 @@ def job_handlers(statuses):
 
 
 def results(tmp):
-    return driver.read_results(os.path.join(tmp, "results"))
+    return driver.read_results(os.path.join(tmp, "results"))[0]
 
 
 class SettingsTests(unittest.TestCase):
@@ -256,22 +256,23 @@ class CompareTests(unittest.TestCase):
     def test_summary_percentiles_and_error_rate(self):
         rows = [row("a", "steward_list", True, ms, "2026-11-29T00:00:00Z") for ms in range(100, 1100, 100)]
         rows.append(row("a", "steward_list", False, 0, "2026-11-29T00:00:01Z"))
-        summary, first = driver.summarize(rows)
+        summary, last = driver.summarize(rows)
         b = summary["a"]["api_reads/steward_list"]
         self.assertEqual((b["n"], b["errors"], b["p50_ms"], b["p95_ms"]), (11, 1, 500, 1000))
-        self.assertEqual(first["a"], "2026-11-29T00:00:00Z")
+        self.assertEqual(last["a"], "2026-11-29T00:00:01Z")
 
     def test_no_regression(self):
         rows = self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("b", 600, "2026-11-29T00:00:00Z")
         s, f = driver.summarize(rows)
-        base, cand, regs, _ = driver.compare(s, f, TH)
-        self.assertEqual((base, cand, regs), ("a", "b", []))
+        verdict, base, cand, regs, _ = driver.compare(s, f, TH)
+        self.assertEqual((verdict, base, cand, regs), (driver.OK, "a", "b", []))
 
     def test_latency_and_error_regressions(self):
         rows = self.series("a", 500, "2026-11-28T00:00:00Z") + \
             self.series("b", 900, "2026-11-29T00:00:00Z", fails=2)
         s, f = driver.summarize(rows)
-        _, _, regs, _ = driver.compare(s, f, TH)
+        verdict, _, _, regs, _ = driver.compare(s, f, TH)
+        self.assertEqual(verdict, driver.REGRESSION)
         self.assertEqual(len(regs), 2)
         self.assertTrue(any("error rate 0.00% -> 20.00%" in r for r in regs))
         self.assertTrue(any("p95 500 ms -> 900 ms" in r for r in regs))
@@ -281,14 +282,14 @@ class CompareTests(unittest.TestCase):
             self.series("thin", 5000, "2026-11-28T00:00:00Z", n=2) + \
             self.series("b", 520, "2026-11-29T00:00:00Z")
         s, f = driver.summarize(rows)
-        base, cand, regs, _ = driver.compare(s, f, TH)
-        self.assertEqual((base, cand, regs), ("a", "b", []))
+        verdict, base, cand, regs, _ = driver.compare(s, f, TH)
+        self.assertEqual((verdict, base, cand, regs), (driver.OK, "a", "b", []))
 
     def test_unknown_revision_is_never_a_candidate(self):
         rows = self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("unknown", 900, "2026-11-30T00:00:00Z")
         s, f = driver.summarize(rows)
-        _, cand, _, notes = driver.compare(s, f, TH)
-        self.assertEqual(cand, "a")
+        verdict, _, cand, _, notes = driver.compare(s, f, TH)
+        self.assertEqual((verdict, cand), (driver.INSUFFICIENT, "a"))
         self.assertIn("no baseline revision with enough samples", notes)
 
     def test_compare_cli_raises_one_alert_per_pair(self):
@@ -326,6 +327,148 @@ class CompareTests(unittest.TestCase):
             self.assertIn("LOAD OK b vs a", out.getvalue())
 
 
+def write_results(tmp, rows, extra=""):
+    os.makedirs(os.path.join(tmp, "results"), exist_ok=True)
+    with open(os.path.join(tmp, "results", "load-20261129.jsonl"), "w") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+        f.write(extra)
+
+
+def compare_cli(tmp, *args):
+    cpath = os.path.join(tmp, "cell.json")
+    Path(cpath).write_text(json.dumps(composition(tmp, alert_sink=os.path.join(tmp, "alerts.jsonl"))))
+    out = io.StringIO()
+    rc = driver.main(["--composition", cpath, "compare", *args], out=out)
+    return rc, out.getvalue()
+
+
+class ReviewFindingTests(unittest.TestCase):
+    """Cases from the PR #55 review."""
+
+    def series(self, rev, ms, ts, fails=0, n=10, step="steward_list"):
+        return [row(rev, step, i >= fails, ms, ts) for i in range(n)]
+
+    def test_no_baseline_is_insufficient_not_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_results(tmp, self.series("a", 500, "2026-11-29T00:00:00Z"))
+            rc, out = compare_cli(tmp, "--alert")
+            self.assertEqual(rc, 4)
+            self.assertIn("LOAD INSUFFICIENT a vs none", out)
+            self.assertNotIn("LOAD OK", out)
+            self.assertFalse(os.path.exists(os.path.join(tmp, "alerts.jsonl")))
+
+    def test_hard_failing_candidate_with_few_samples_is_insufficient_not_ok(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + \
+            self.series("b", 0, "2026-11-29T00:00:00Z", fails=4, n=4)
+        with tempfile.TemporaryDirectory() as tmp:
+            write_results(tmp, rows)
+            rc, out = compare_cli(tmp)
+        self.assertEqual(rc, 4)
+        self.assertIn("not enough candidate samples (4 of 5, error rate 100.00%)", out)
+        self.assertNotIn("LOAD OK", out)
+
+    def test_step_missing_from_candidate_is_a_regression(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + \
+            self.series("a", 900, "2026-11-28T00:00:00Z", step="steward_dna") + \
+            self.series("b", 500, "2026-11-29T00:00:00Z")
+        s, last = driver.summarize(rows)
+        verdict, _, _, regs, _ = driver.compare(s, last, TH)
+        self.assertEqual(verdict, driver.REGRESSION)
+        self.assertEqual(regs, ["api_reads/steward_dna: ran 10 times on the baseline, never on the candidate"])
+
+    def test_rollback_makes_the_running_revision_the_candidate(self):
+        rows = self.series("a", 500, "2026-11-27T00:00:00Z") + \
+            self.series("b", 500, "2026-11-28T00:00:00Z") + \
+            self.series("a", 500, "2026-11-29T00:00:00Z")
+        s, last = driver.summarize(rows)
+        verdict, base, cand, _, _ = driver.compare(s, last, TH)
+        self.assertEqual((verdict, base, cand), (driver.OK, "b", "a"))
+
+    def test_revision_flags_are_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            rc, _ = compare_cli(tmp, "--candidate", "x y\nLOAD OK")
+            self.assertEqual(rc, 2)
+            rc, _ = compare_cli(tmp, "--baseline=-rf")
+            self.assertEqual(rc, 2)
+
+    def test_torn_line_is_isolated_and_reported(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_results(tmp, self.series("a", 500, "2026-11-29T00:00:00Z", n=1), extra='{"revision": "a", "sce')
+            now = datetime.datetime(2026, 11, 29, 1, 0, 0, tzinfo=datetime.timezone.utc)
+            ctx = driver.Context({"controller_cli": ["cfg"]}, {}, None, None, None,
+                                 driver.Recorder(os.path.join(tmp, "results"), now=lambda: now), "a")
+            ctx.record("api_reads", "steward_list", True, 400)
+            rows, problems = driver.read_results(os.path.join(tmp, "results"))
+        self.assertEqual(len(rows), 2)
+        self.assertEqual(problems, ["load-20261129.jsonl:2: skipped a malformed line"])
+
+    def test_undecodable_bytes_do_not_abort(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            write_results(tmp, self.series("a", 500, "2026-11-29T00:00:00Z", n=1))
+            with open(os.path.join(tmp, "results", "load-20261129.jsonl"), "ab") as f:
+                f.write(b"\xff\xfe garbage\n")
+            rows, problems = driver.read_results(os.path.join(tmp, "results"))
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(len(problems), 1)
+
+    def test_status_poll_timeout_keeps_the_job_sample(self):
+        calls = {"n": 0}
+
+        def status(args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise subprocess.TimeoutExpired(args, 120)
+            return done(0, "Status:  completed\n")
+        handlers = {("job", "submit"): done(0, f"Job ID: {JOB}\n"), ("job", "status"): status}
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rev").write_text("abc1234\n")
+            clock = FakeClock()
+            cli = FakeCLI(clock, handlers)
+            comp = composition(tmp, scenarios=["config_push"])
+            driver.run_cycle(comp, driver.load_settings(comp), 0, runner=cli, clock=clock,
+                             sleep=clock.sleep, rows=ROWS)
+            job = results(tmp)[-1]
+        self.assertEqual((job["step"], job["ok"]), ("job", True))
+        self.assertNotIn("error", [r["step"] for r in results(tmp)])
+
+    def test_status_poll_timeout_is_bounded_by_the_job_deadline(self):
+        seen = []
+
+        def status(args):
+            return done(0, "Status:  running\n")
+
+        class Spy(FakeCLI):
+            def __call__(self, argv, capture_output=True, text=True, timeout=None):
+                if argv[3:5] == ["job", "status"]:
+                    seen.append(timeout)
+                return super().__call__(argv, capture_output, text, timeout)
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            comp = composition(tmp, scenarios=["config_push"], config_push={"timeout_seconds": 30})
+            driver.run_cycle(comp, driver.load_settings(comp), 0, runner=Spy(clock, {
+                ("job", "submit"): done(0, f"Job ID: {JOB}\n"), ("job", "status"): status}),
+                clock=clock, sleep=clock.sleep, rows=ROWS)
+        self.assertTrue(seen and all(t <= 30 for t in seen))
+
+    def test_unwritable_results_do_not_stop_the_run_loop(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            blocker = os.path.join(tmp, "results")
+            Path(blocker).write_text("a file where the results directory should be")
+            cpath = os.path.join(tmp, "cell.json")
+            Path(cpath).write_text(json.dumps(composition(tmp, scenarios=["api_reads"])))
+            orig = cell.status
+            cell.status = lambda comp, rt: {"virtual": ROWS}
+            orig_podman = cell.Podman
+            cell.Podman = lambda: None
+            try:
+                rc = driver.main(["--composition", cpath, "run", "--once"],
+                                 runner=FakeCLI(FakeClock()), out=io.StringIO())
+            finally:
+                cell.status, cell.Podman = orig, orig_podman
+        self.assertEqual(rc, 1)
+
+
 class RecorderTests(unittest.TestCase):
     def test_one_file_per_utc_day_and_clipped_detail(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -333,7 +476,7 @@ class RecorderTests(unittest.TestCase):
             rec = driver.Recorder(tmp, now=lambda: now)
             ctx = driver.Context({"controller_cli": ["cfg"]}, {}, None, None, None, rec, "abc1234")
             ctx.record("s", "x", False, 12, "line one\nline two " + "y" * 500)
-            [r] = driver.read_results(tmp)
+            [r] = driver.read_results(tmp)[0]
             self.assertTrue(os.path.exists(os.path.join(tmp, "load-20261129.jsonl")))
             self.assertEqual(r["ts"], "2026-11-29T23:59:59Z")
             self.assertTrue(r["detail"].startswith("line one line two y"))

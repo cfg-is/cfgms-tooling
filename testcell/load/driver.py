@@ -40,14 +40,20 @@ Commands:
            failed steps for that window rather than stopping the driver; a restart
            resumes with no state to recover (results are append-only)
   report   per revision, scenario and step: samples, error rate, p50 and p95 latency
-  compare  candidate revision against a baseline (default: the latest revision with
-           results against the latest earlier one with enough samples); prints one
-           "LOAD REGRESSION" line per regressed step, exit 3 if any. With --alert, a
+  compare  candidate revision against a baseline (default: the revision with the most
+           recent result, which is the one running now even after a rollback,
+           against the other revision with enough samples whose results are most
+           recent); prints one "LOAD REGRESSION" line per regressed step (exit 3),
+           "LOAD OK" when steps were compared and none regressed (exit 0), or
+           "LOAD INSUFFICIENT" when nothing could be compared, for example right
+           after a deploy (exit 4; never reported as OK). A step that ran on the
+           baseline and never on the candidate is a regression. With --alert, a
            regression also raises one warning in the cell's alert sink (testcell
            alerts.py), keyed by the revision pair so a repeated compare does not
            duplicate it while it is open
 
-Exit codes: 0 ok, 1 a run-time failure, 2 usage or composition error, 3 regression.
+Exit codes: 0 ok, 1 a run-time failure, 2 usage or composition error, 3 regression,
+4 insufficient data to compare.
 """
 
 import argparse
@@ -168,8 +174,17 @@ class Recorder:
     def add(self, row):
         os.makedirs(self.dir, exist_ok=True)
         row = dict(row, ts=self.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
-        with open(self.path(), "a") as f:
-            f.write(json.dumps(row, sort_keys=True) + "\n")
+        line = json.dumps(row, sort_keys=True) + "\n"
+        path = self.path()
+        # A line torn by a crash has no newline; start a fresh line so this row is
+        # not glued onto it (the torn line alone is then skipped on read).
+        if os.path.exists(path) and os.path.getsize(path) > 0:
+            with open(path, "rb") as f:
+                f.seek(-1, os.SEEK_END)
+                if f.read(1) != b"\n":
+                    line = "\n" + line
+        with open(path, "a", encoding="utf-8") as f:
+            f.write(line)
         return row
 
 
@@ -253,15 +268,29 @@ def scenario_config_push(ctx, stewards, cycle_no):
         if ok:
             ctx.record("config_push", "job", False, 0, "job submit printed no job ID")
         return
-    job_id, status, out = m.group(1), "", ""
+    job_id, status, out, last_err = m.group(1), "", "", ""
     deadline = t0 + cp["timeout_seconds"]
     while ctx.clock() < deadline:
         ctx.sleep(5)
-        r = ctx.runner(list(ctx.comp["controller_cli"]) + ["job", "status", job_id],
-                       capture_output=True, text=True, timeout=120)
-        out = r.stdout or ""
-        sm = JOB_STATUS_RE.search(out)
-        status = sm.group(1).lower() if (r.returncode == 0 and sm) else status
+        remaining = deadline - ctx.clock()
+        if remaining <= 0:
+            break
+        # A status poll that times out or cannot run is not the job's result: keep
+        # polling until the job's own deadline, and never past it.
+        try:
+            r = ctx.runner(list(ctx.comp["controller_cli"]) + ["job", "status", job_id],
+                           capture_output=True, text=True, timeout=max(1, min(120, int(remaining))))
+        except subprocess.TimeoutExpired:
+            last_err = "a status poll timed out"
+            continue
+        except OSError as e:
+            last_err = f"cannot run controller CLI: {e.strerror or e}"
+            continue
+        sm = JOB_STATUS_RE.search(r.stdout or "")
+        if r.returncode == 0 and sm:
+            out, status = r.stdout, sm.group(1).lower()
+        else:
+            last_err = _clip(r.stderr or r.stdout or f"status poll exit {r.returncode}")
         if status in JOB_DONE:
             break
     ms = int((ctx.clock() - t0) * 1000)
@@ -271,7 +300,9 @@ def scenario_config_push(ctx, stewards, cycle_no):
         failed = re.findall(r"steward-[A-Za-z0-9-]+", out)
         ctx.record("config_push", "job", False, ms, f"job {status}; failed stewards: {len(set(failed))}")
     else:
-        ctx.record("config_push", "job", False, ms, f"job not finished after {cp['timeout_seconds']}s (last status {status or 'unknown'})")
+        why = f"; last poll error: {last_err}" if last_err else ""
+        ctx.record("config_push", "job", False, ms,
+                   f"job not finished after {cp['timeout_seconds']}s (last status {status or 'unknown'}){why}")
 
 
 RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push}
@@ -294,26 +325,41 @@ def run_cycle(comp, settings, cycle_no, runner=subprocess.run, clock=time.monoto
         try:
             RUNNERS[name](ctx, stewards, cycle_no)
         except Exception as e:  # noqa: BLE001
+            # If the results file itself cannot be written, this raises OSError out of
+            # the cycle; run() reports it and keeps looping.
             ctx.record(name, "error", False, 0, f"{type(e).__name__}: {e}")
     return ctx.revision
 
 
+RESULT_KEYS = {"revision", "scenario", "step", "ok", "ms", "ts"}
+
+
 def read_results(results_dir):
-    rows = []
+    """(rows, problems): every well-formed row, and one message per skipped line or
+    unreadable file. A torn or undecodable line is skipped, never fatal."""
+    rows, problems = [], []
     try:
         names = sorted(n for n in os.listdir(results_dir) if n.startswith("load-") and n.endswith(".jsonl"))
     except OSError:
-        return rows
+        return rows, problems
     for n in names:
-        with open(os.path.join(results_dir, n)) as f:
-            for line in f:
-                try:
-                    row = json.loads(line)
-                except json.JSONDecodeError:
-                    continue
-                if isinstance(row, dict) and {"revision", "scenario", "step", "ok", "ms", "ts"} <= row.keys():
-                    rows.append(row)
-    return rows
+        try:
+            with open(os.path.join(results_dir, n), encoding="utf-8", errors="replace") as f:
+                for i, line in enumerate(f, 1):
+                    if not line.strip():
+                        continue
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        problems.append(f"{n}:{i}: skipped a malformed line")
+                        continue
+                    if isinstance(row, dict) and RESULT_KEYS <= row.keys():
+                        rows.append(row)
+                    else:
+                        problems.append(f"{n}:{i}: skipped a line without the result fields")
+        except OSError as e:
+            problems.append(f"{n}: unreadable ({e.strerror or e})")
+    return rows, problems
 
 
 def _pct(values, p):
@@ -326,11 +372,11 @@ def _pct(values, p):
 
 
 def summarize(rows):
-    """{revision: {"scenario/step": {...}}} plus each revision's first-seen time."""
-    out, first = {}, {}
+    """{revision: {"scenario/step": {...}}} plus each revision's last-seen time."""
+    out, last = {}, {}
     for r in rows:
         rev, key = r["revision"], f"{r['scenario']}/{r['step']}"
-        first[rev] = min(first.get(rev, r["ts"]), r["ts"])
+        last[rev] = max(last.get(rev, r["ts"]), r["ts"])
         b = out.setdefault(rev, {}).setdefault(key, {"n": 0, "errors": 0, "ms": []})
         b["n"] += 1
         if r["ok"]:
@@ -342,38 +388,61 @@ def summarize(rows):
             b["error_rate"] = round(b["errors"] / b["n"], 4)
             b["p50_ms"], b["p95_ms"] = _pct(b["ms"], 50), _pct(b["ms"], 95)
             del b["ms"]
-    return out, first
+    return out, last
 
 
-def compare(summary, first, thresholds, baseline=None, candidate=None):
-    """(baseline, candidate, regressions, notes). A step regresses when its error rate
-    rises by more than max_error_rate_increase, or its p95 latency grows by more than
-    max_p95_ratio, with at least min_samples on both sides."""
-    revs = sorted((r for r in summary if r != "unknown"), key=lambda r: first[r])
+OK, REGRESSION, INSUFFICIENT = "ok", "regression", "insufficient"
+
+
+def compare(summary, last, thresholds, baseline=None, candidate=None):
+    """(verdict, baseline, candidate, regressions, notes); verdict is OK, REGRESSION or
+    INSUFFICIENT.
+
+    The default candidate is the revision with the most recent result (the one running
+    now, also after a rollback), and the default baseline is the other revision with
+    enough samples whose most recent result is the latest. A step regresses when its
+    error rate rises by more than max_error_rate_increase, its p95 latency grows by more
+    than max_p95_ratio, or it ran on the baseline and is missing on the candidate, with
+    at least min_samples on the baseline side and, except for a missing step, on the
+    candidate side. When no step could be compared at all, the verdict is INSUFFICIENT,
+    never OK."""
+    mins = thresholds["min_samples"]
+    revs = sorted((r for r in summary if r != "unknown"), key=lambda r: last[r])
     candidate = candidate or (revs[-1] if revs else None)
     if candidate not in summary:
-        return baseline, candidate, [], ["no results for the candidate revision"]
-    mins = thresholds["min_samples"]
+        return INSUFFICIENT, baseline, candidate, [], ["no results for the candidate revision"]
 
     def enough(rev):
         return any(b["n"] >= mins for b in summary[rev].values())
 
     if baseline is None:
-        earlier = [r for r in revs if first[r] < first[candidate] and enough(r)]
-        baseline = earlier[-1] if earlier else None
-    if baseline not in summary:
-        return baseline, candidate, [], ["no baseline revision with enough samples"]
-    regressions, notes = [], []
-    for key, c in sorted(summary[candidate].items()):
-        b = summary[baseline].get(key)
-        if not b or b["n"] < mins or c["n"] < mins:
-            notes.append(f"{key}: not enough samples")
+        others = [r for r in revs if r != candidate and enough(r)]
+        baseline = others[-1] if others else None
+    if baseline not in summary or baseline == candidate:
+        return INSUFFICIENT, baseline, candidate, [], ["no baseline revision with enough samples"]
+    regressions, notes, compared = [], [], 0
+    for key in sorted(set(summary[candidate]) | set(summary[baseline])):
+        b, c = summary[baseline].get(key), summary[candidate].get(key)
+        if b is None or b["n"] < mins:
+            notes.append(f"{key}: not enough baseline samples")
             continue
+        if c is None:
+            regressions.append(f"{key}: ran {b['n']} times on the baseline, never on the candidate")
+            compared += 1
+            continue
+        if c["n"] < mins:
+            notes.append(f"{key}: not enough candidate samples ({c['n']} of {mins}, error rate {c['error_rate']:.2%})")
+            continue
+        compared += 1
         if c["error_rate"] - b["error_rate"] > thresholds["max_error_rate_increase"]:
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
         if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
             regressions.append(f"{key}: p95 {b['p95_ms']} ms -> {c['p95_ms']} ms")
-    return baseline, candidate, regressions, notes
+    if regressions:
+        return REGRESSION, baseline, candidate, regressions, notes
+    if compared == 0:
+        return INSUFFICIENT, baseline, candidate, [], notes + ["no step had enough samples on both revisions"]
+    return OK, baseline, candidate, [], notes
 
 
 def raise_regression_alert(settings, baseline, candidate, regressions, notes, summary):
@@ -406,34 +475,51 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                     help="raise one warning in load.alert_sink when a step regressed")
     args = ap.parse_args(argv)
     try:
+        for flag in ("baseline", "candidate"):
+            v = getattr(args, flag, None)
+            if v is not None and not REVISION_RE.match(v):
+                raise cell.CompositionError(f"--{flag} must be a revision (letters, digits, '.', '_', '+', '-')")
         comp = cell.load_composition(args.composition)
         settings = load_settings(comp)
         if args.command == "run":
             cycle_no = 0
             while True:
                 started = time.monotonic()
-                rev = run_cycle(comp, settings, cycle_no, runner=runner)
-                print(f"load: cycle {cycle_no} done on revision {rev}", file=out, flush=True)
+                try:
+                    rev = run_cycle(comp, settings, cycle_no, runner=runner)
+                    print(f"load: cycle {cycle_no} done on revision {rev}", file=out, flush=True)
+                except Exception as e:  # noqa: BLE001  (the loop never stops on a cycle failure)
+                    print(f"load: cycle {cycle_no} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
+                    if args.once:
+                        return 1
                 if args.once:
                     return 0
                 cycle_no += 1
                 time.sleep(max(0, settings["interval_seconds"] - (time.monotonic() - started)))
-        summary, first = summarize(read_results(settings["results_dir"]))
+        rows, problems = read_results(settings["results_dir"])
+        summary, last = summarize(rows)
         if args.command == "report":
-            json.dump(summary, out, indent=2, sort_keys=True)
+            json.dump({"revisions": summary, "skipped": problems}, out, indent=2, sort_keys=True)
             print(file=out)
             return 0
-        base, cand, regs, notes = compare(summary, first, settings["thresholds"], args.baseline, args.candidate)
+        verdict, base, cand, regs, notes = compare(summary, last, settings["thresholds"],
+                                                    args.baseline, args.candidate)
+        for p in problems:
+            print(f"LOAD NOTE {p}", file=out)
         for r in regs:
             print(f"LOAD REGRESSION {cand} vs {base}: {r}", file=out)
         for n in notes:
             print(f"LOAD NOTE {n}", file=out)
-        if not regs:
+        if verdict == OK:
             print(f"LOAD OK {cand} vs {base}", file=out)
-        if regs and args.alert:
+            return 0
+        if verdict == INSUFFICIENT:
+            print(f"LOAD INSUFFICIENT {cand} vs {base or 'none'}: nothing could be compared", file=out)
+            return 4
+        if args.alert:
             alert, created = raise_regression_alert(settings, base, cand, regs, notes, summary)
             print(f"LOAD ALERT {alert.id} ({'new' if created else 'already open'})", file=out)
-        return 3 if regs else 0
+        return 3
     except cell.CompositionError as e:
         print(f"load: {e}", file=sys.stderr)
         return 2
