@@ -395,6 +395,15 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertEqual((verdict, regs), (driver.OK, []))
         self.assertIn("api_reads/error: failed 6 times on the baseline, absent on the candidate", notes)
 
+    def test_always_failing_real_step_vanishing_is_still_a_regression(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + \
+            self.series("a", 0, "2026-11-28T00:00:00Z", fails=6, n=6, step="job") + \
+            self.series("b", 500, "2026-11-29T00:00:00Z")
+        s, last = driver.summarize(rows)
+        verdict, _, _, regs, _ = driver.compare(s, last, TH)
+        self.assertEqual(verdict, driver.REGRESSION)
+        self.assertEqual(regs, ["api_reads/job: ran 6 times on the baseline, never on the candidate"])
+
     def test_future_dated_row_cannot_become_the_candidate(self):
         rows = self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("b", 500, "2026-11-29T00:00:00Z") + \
             [row("stray", "steward_list", True, 1, "2099-01-01T00:00:00Z")]

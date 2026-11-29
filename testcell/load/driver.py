@@ -398,6 +398,8 @@ def summarize(rows, now=None):
 
 
 OK, REGRESSION, INSUFFICIENT = "ok", "regression", "insufficient"
+# Steps the driver records only on failure (besides every "<scenario>/error").
+FAILURE_ONLY_STEPS = {"cell/status"}
 
 
 def compare(summary, last, thresholds, baseline=None, candidate=None):
@@ -437,9 +439,10 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
             notes.append(f"{key}: not enough baseline samples")
             continue
         if c is None:
-            if b["errors"] == b["n"]:
-                # A step that only ever recorded failures (a scenario "error" step,
-                # cell/status) disappearing is an improvement, not a regression.
+            if key in FAILURE_ONLY_STEPS or key.endswith("/error"):
+                # Steps that are only ever recorded as failures (a scenario's "error"
+                # step, cell/status) disappearing is an improvement. A real step that
+                # always failed on the baseline and vanished is still a regression.
                 notes.append(f"{key}: failed {b['n']} times on the baseline, absent on the candidate")
             elif not candidate_mature:
                 notes.append(f"{key}: not run on the candidate yet")
