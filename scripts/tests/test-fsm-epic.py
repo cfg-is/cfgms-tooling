@@ -21,11 +21,24 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, git  # noqa: E402,F401
+from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, TOOLING, git  # noqa: E402,F401
 from fsm_epiclib import EpicCase, EpicRunCase, DONE, PRIVATE, submit, write  # noqa: E402,F401
 
 import epic  # noqa: E402,F401
 import owner as O  # noqa: E402,F401
+import snapshot  # noqa: E402
+import supervisor  # noqa: E402
+
+#: A story-shaped issue (create-story, create-fix-issue, a pin issue): its
+#: files are under Files In Scope, and it has no Protected Paths section.
+STORY_BODY = """## Summary
+Bump a dependency pin.
+
+## Files In Scope
+- `go.mod`
+- `go.sum`
+- `src/a.go`
+"""
 
 
 class TestEpicRun(EpicRunCase):
@@ -343,6 +356,46 @@ class TestRefusals(EpicCase):
         self.assertEqual(self.recs("transition")[-1]["reason"], "owner_idle")
         self.assertEqual(self.f.gh()["prs"], [])
         self.assertEqual(self.f.remote_head("feature/epic-900-slice-1"), "")
+
+    def test_files_in_scope_of_a_story_shaped_issue_allows_its_protected_paths(self):
+        """Owner run epic-6512 (a pin issue) was refused for go.mod and go.sum,
+        which its body listed under Files In Scope, not Protected Paths."""
+        self.f.add_issue(900, "deps: bump a pin", STORY_BODY)
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal"]
+        self.f.gh(st)
+        self.f.plan({"owner": [
+            [write("go.mod", "module example.com/y\n"), write("go.sum", "example.com/z v1 h1:x\n"),
+             write("Makefile", "all:\n\t@echo owned\n"), submit(1, expect=1)],
+            [],
+        ]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        session = json.loads((self.run_dir / "context" / "session.json").read_text())
+        self.assertEqual(session["protected_paths"], ["go.mod", "go.sum", "src/a.go"])
+        rej = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("`Makefile`: " + epic.PROTECTED_REASON, rej)   # not listed: refused
+        self.assertNotIn("go.mod", rej)                             # listed: allowed
+        self.assertNotIn("go.sum", rej)
+
+    def test_a_pin_slice_listed_in_files_in_scope_is_published(self):
+        self.f.add_issue(900, "deps: bump a pin", STORY_BODY)
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal"]
+        self.f.gh(st)
+        self.f.plan({"owner": [
+            [write("go.mod", "module example.com/y\n"), write("go.sum", "example.com/z v1 h1:x\n"),
+             submit(1)],
+            [DONE],
+        ]})
+        self.launch()
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        head = self.recs("slice_published")[-1]["sha"]
+        self.assertIn("example.com/y", self.f.remote_show(head, "go.mod"))
+        self.assertIn("h1:x", self.f.remote_show(head, "go.sum"))
 
     def test_a_refused_login_ends_the_run_after_one_turn(self):
         self.f.plan({"owner": [[], []], "owner_login_refused": [0]})
@@ -853,6 +906,50 @@ class TestParts(unittest.TestCase):
         self.assertEqual(read([(None, "absent")]), ((None, "absent"), 1))
         self.assertEqual(read([("tok", "ok")]), (("tok", "ok"), 1))
         self.assertGreaterEqual(epic.TOKEN_TIMEOUT_RETRIES, 1)
+
+    def test_the_protected_allowance_is_both_sections_parsed_as_the_story_flow_does(self):
+        def allow(body):
+            return epic.protected_allowlist(str(TOOLING), body)
+        self.assertEqual(allow("## Goal\nx\n\n## Protected Paths\n- `go.mod`\n"), ["go.mod"])
+        self.assertEqual(allow(STORY_BODY), ["go.mod", "go.sum", "src/a.go"])
+        both = ("## Protected Paths\n- `go.mod`\n- `Makefile`\n\n"
+                "## Files In Scope\n- `go.sum`\n- `go.mod`\n")
+        self.assertEqual(allow(both), ["Makefile", "go.mod", "go.sum"])   # each path once
+        self.assertEqual(allow("## Goal\nnothing protected\n"), [])
+        self.assertEqual(allow(""), [])
+        # the Files In Scope half is the story flow's own result
+        for body in (STORY_BODY, both, "## Files In Scope\n- `.github/workflows/ci.yml`\n"):
+            story = supervisor.scope_allowlist(str(TOOLING), body)
+            self.assertTrue(story)
+            for path in story:
+                self.assertIn(path, allow(body))
+
+    def test_files_in_scope_cannot_allow_a_glob_a_directory_git_a_gitlink_or_a_credential(self):
+        body = ("## Files In Scope\n- `.github/**`\n- `.github/workflows/`\n"
+                "- `.git/hooks/pre-push.sh`\n- `.claude/tooling`\n- `.netrc`\n- `deploy/id_rsa`\n")
+        allow = epic.protected_allowlist(str(TOOLING), body)
+        self.assertIn(".git/hooks/pre-push.sh", allow)          # the parser takes it ...
+        for entry in (".github/**", ".github/workflows/", ".github/workflows"):
+            self.assertNotIn(entry, allow)
+        # ... and a parser that took every listed path still gives no way past
+        # the separate checks: they run before the allowlist.
+        allow = list(allow) + [".github/**", ".github/workflows/", ".claude/tooling", ".netrc",
+                               "deploy/id_rsa"]
+
+        def added(path):
+            return snapshot.Entry("000000", "100644", "0" * 40, "3" * 40, "A", path)
+        entries = [added(".github/workflows/ci.yml"), added(".git/hooks/pre-push.sh"),
+                   snapshot.Entry("160000", "160000", "1" * 40, "2" * 40, "M", ".claude/tooling"),
+                   added(".netrc"), added("deploy/id_rsa")]
+        got = {v.path: v.reason for v in snapshot.filter_entries(
+            None, entries, allow, protected_reason=epic.PROTECTED_REASON)}
+        self.assertEqual(got, {
+            ".github/workflows/ci.yml": epic.PROTECTED_REASON,   # a glob or a directory: exact only
+            ".git/hooks/pre-push.sh": "path under .git/",
+            ".claude/tooling": "gitlink (submodule) change",
+            ".netrc": "credential-like file name",
+            "deploy/id_rsa": "credential-like file name",
+        })
 
     def test_agent_definition(self):
         d = epic.parse_agent_definition(

@@ -198,6 +198,16 @@ test_epic_prompt_content() {
                   "Every success criterion is delivered by a merged slice, and no gap to the Goal is left"; do
         assert_contains "$flat" "$needle" "epic prompt (Goal): $needle"
     done
+    # The notes folder and the protected-path allowance (owner run 6512 saved
+    # a refused slice as a .patch in the notes folder; notes-sync refused it).
+    for needle in "\`/memory/\` takes only Markdown notes (\`.md\` files)" \
+                  "Never save a patch, a diff, code, a claim file or any other file there" \
+                  "Unfinished work stays in \`/workspace\`" \
+                  "under \`## Protected Paths\` or under \`## Files In Scope\`" \
+                  "a later edit of the issue does not add to it" \
+                  "A glob or a directory in those sections allows nothing"; do
+        assert_contains "$flat" "$needle" "epic prompt (notes, protected paths): $needle"
+    done
     assert_not_contains "$flat" "until every success criterion is delivered" "the old framing is gone"
     assert_not_contains "$flat" "close the gap" "the owner does not close a gap to the Goal by itself"
     assert_not_contains "$p" "git push" "epic prompt has no push command"
