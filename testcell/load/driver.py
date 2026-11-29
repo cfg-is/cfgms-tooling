@@ -371,10 +371,16 @@ def _pct(values, p):
     return s[k]
 
 
-def summarize(rows):
-    """{revision: {"scenario/step": {...}}} plus each revision's last-seen time."""
+def summarize(rows, now=None):
+    """{revision: {"scenario/step": {...}}} plus each revision's last-seen time. Rows
+    stamped more than 10 minutes in the future (a host clock gone wrong) are ignored,
+    so one of them cannot become the candidate."""
+    limit = ((now or datetime.datetime.now(datetime.timezone.utc))
+             + datetime.timedelta(minutes=10)).strftime("%Y-%m-%dT%H:%M:%SZ")
     out, last = {}, {}
     for r in rows:
+        if str(r["ts"]) > limit:
+            continue
         rev, key = r["revision"], f"{r['scenario']}/{r['step']}"
         last[rev] = max(last.get(rev, r["ts"]), r["ts"])
         b = out.setdefault(rev, {}).setdefault(key, {"n": 0, "errors": 0, "ms": []})
@@ -421,14 +427,25 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
     if baseline not in summary or baseline == candidate:
         return INSUFFICIENT, baseline, candidate, [], ["no baseline revision with enough samples"]
     regressions, notes, compared = [], [], 0
+    # A step missing on the candidate only counts once the candidate has run long
+    # enough to have min_samples of some step; before that it may simply not have
+    # reached the step yet (mid first cycle after a deploy).
+    candidate_mature = enough(candidate)
     for key in sorted(set(summary[candidate]) | set(summary[baseline])):
         b, c = summary[baseline].get(key), summary[candidate].get(key)
         if b is None or b["n"] < mins:
             notes.append(f"{key}: not enough baseline samples")
             continue
         if c is None:
-            regressions.append(f"{key}: ran {b['n']} times on the baseline, never on the candidate")
-            compared += 1
+            if b["errors"] == b["n"]:
+                # A step that only ever recorded failures (a scenario "error" step,
+                # cell/status) disappearing is an improvement, not a regression.
+                notes.append(f"{key}: failed {b['n']} times on the baseline, absent on the candidate")
+            elif not candidate_mature:
+                notes.append(f"{key}: not run on the candidate yet")
+            else:
+                regressions.append(f"{key}: ran {b['n']} times on the baseline, never on the candidate")
+                compared += 1
             continue
         if c["n"] < mins:
             notes.append(f"{key}: not enough candidate samples ({c['n']} of {mins}, error rate {c['error_rate']:.2%})")

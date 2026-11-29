@@ -377,6 +377,32 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertEqual(verdict, driver.REGRESSION)
         self.assertEqual(regs, ["api_reads/steward_dna: ran 10 times on the baseline, never on the candidate"])
 
+    def test_missing_step_mid_first_cycle_is_not_a_regression(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + \
+            self.series("a", 900, "2026-11-28T00:00:00Z", step="steward_dna") + \
+            self.series("b", 500, "2026-11-29T00:00:00Z", n=1)
+        s, last = driver.summarize(rows)
+        verdict, _, _, regs, notes = driver.compare(s, last, TH)
+        self.assertEqual((verdict, regs), (driver.INSUFFICIENT, []))
+        self.assertIn("api_reads/steward_dna: not run on the candidate yet", notes)
+
+    def test_failure_only_step_disappearing_is_not_a_regression(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + \
+            self.series("a", 0, "2026-11-28T00:00:00Z", fails=6, n=6, step="error") + \
+            self.series("b", 500, "2026-11-29T00:00:00Z")
+        s, last = driver.summarize(rows)
+        verdict, _, _, regs, notes = driver.compare(s, last, TH)
+        self.assertEqual((verdict, regs), (driver.OK, []))
+        self.assertIn("api_reads/error: failed 6 times on the baseline, absent on the candidate", notes)
+
+    def test_future_dated_row_cannot_become_the_candidate(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("b", 500, "2026-11-29T00:00:00Z") + \
+            [row("stray", "steward_list", True, 1, "2099-01-01T00:00:00Z")]
+        now = datetime.datetime(2026, 11, 29, 1, 0, 0, tzinfo=datetime.timezone.utc)
+        s, last = driver.summarize(rows, now=now)
+        verdict, base, cand, _, _ = driver.compare(s, last, TH)
+        self.assertEqual((verdict, base, cand), (driver.OK, "a", "b"))
+
     def test_rollback_makes_the_running_revision_the_candidate(self):
         rows = self.series("a", 500, "2026-11-27T00:00:00Z") + \
             self.series("b", 500, "2026-11-28T00:00:00Z") + \
