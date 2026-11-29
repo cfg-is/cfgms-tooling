@@ -8,8 +8,8 @@ with placeholder values:
     "name": "<profile name>",
     "api_url": "https://<controller-api>:<port>",
     "jitter": 0.2,
-    "controller_cli_calls_per_5min": 12,
-    "target_refresh_seconds": 900,
+    "controller_cli_calls_per_5min": 7,
+    "target_refresh_seconds": 300,
     "record_interval_seconds": 3600,
     "grant_credential_file": "/etc/cfgms-testcell/load-grant.cred",
     "cfg_binary": "cfg",
@@ -26,13 +26,22 @@ Rates are actions per hour. Each action waits rate-derived interval times a fact
 drawn uniformly from [1 - jitter, 1 + jitter].
 
 Every driver that goes through the controller CLI with a software authenticator
-costs one passkey login per call, and the controller allows 20 login begins per
-client in a 5-minute window (cfgms features/controller/api/webauthn_ceremony_sweep.go
-maxPendingPasskeyLoginSessionsPerClient = 20; window passkeyLoginCeremonyMaxAge =
-300 s in webauthn_types.go). config_push and web_session together may therefore
-not exceed controller_cli_calls_per_5min (at most 20, default 12, leaving room for
-cell.py tag and an operator on the same host). The scheduler also enforces the
-budget at run time.
+costs one passkey login per call. The controller caps login ceremonies per client
+at 20 (cfgms features/controller/api/webauthn_ceremony_sweep.go
+maxPendingPasskeyLoginSessionsPerClient). On a single controller node that caps
+ceremonies pending at once (a finished login frees its slot); in cluster mode it
+caps begins within the 300 s ceremony lifetime (webauthn_cluster.go
+reservePasskeyLoginBegin, passkeyLoginCeremonyMaxAge in webauthn_types.go). The
+harness budgets for the stricter cluster rule: config_push and web_session
+together may not exceed controller_cli_calls_per_5min (at most 20, default 7). The
+scheduler also enforces the budget at run time, in memory only (a restart starts
+an empty window). cell.py tag keeps its own separate count (max_controller_calls,
+default 12) from the same host. At the defaults 7 + 12 = 19, under the cap of 20,
+which leaves one login for an operator. Do not raise either value while both
+may run from the same host.
+
+target_refresh_seconds (60 to 300, default 300) bounds how long a confirmed target
+set is trusted.
 
 Live queries ("live_query") are not part of the load mix: whether an unattended
 path for them should exist is an open founder decision. The name is reserved and
@@ -58,7 +67,7 @@ NOT_BUILT = {
 }
 API_READ_OPERATIONS = ("stewards", "steward", "steward_dna")
 LOGIN_CAP_PER_5MIN = 20
-DEFAULT_CLI_CALLS_PER_5MIN = 12
+DEFAULT_CLI_CALLS_PER_5MIN = 7
 MAX_RATE_PER_HOUR = 3600.0
 
 TOP_KEYS = {"name", "api_url", "jitter", "controller_cli_calls_per_5min", "target_refresh_seconds",
@@ -170,7 +179,7 @@ def validate(doc):
     if not _number(jitter) or not 0 <= jitter <= 0.9:
         raise ProfileError("jitter must be a number from 0 to 0.9")
     budget = _int_in(doc, "controller_cli_calls_per_5min", 1, LOGIN_CAP_PER_5MIN, DEFAULT_CLI_CALLS_PER_5MIN)
-    refresh = _int_in(doc, "target_refresh_seconds", 60, 86400, 900)
+    refresh = _int_in(doc, "target_refresh_seconds", 60, 300, 300)
     record = _int_in(doc, "record_interval_seconds", 60, 86400, 3600)
     cfg_binary = doc.get("cfg_binary", "cfg")
     if not isinstance(cfg_binary, str) or not BINARY_RE.match(cfg_binary) or cfg_binary.startswith("-"):

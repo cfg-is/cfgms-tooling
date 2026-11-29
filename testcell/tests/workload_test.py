@@ -7,11 +7,13 @@ the CLI drivers. Nothing here starts a real controller or container."""
 
 from __future__ import annotations
 
+import http.client
 import io
 import json
 import os
 import random
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -111,6 +113,7 @@ class FakeController:
     def __init__(self, stewards=None, run_tenant=None, script_status=201, result_status="completed"):
         self.stewards = {S1: TENANT, S2: TENANT, S3: TENANT} if stewards is None else stewards
         self.run_tenant, self.script_status, self.result_status = run_tenant, script_status, result_status
+        self.begin_status, self.script_tenant, self.extra_rows = 201, None, []
         self.requests, self.runs, self.results = [], {}, {}
         self.lock = threading.Lock()
 
@@ -121,6 +124,9 @@ class FakeController:
             if headers.get("Authorization") != f"Bearer {CRED}":
                 return 401, {"error": {"code": "INVALID_AUTOMATION_GRANT", "message": "no"}}
             if method == "POST" and path == "/api/v1/automation/runs":
+                if self.begin_status != 201:
+                    code = "RATE_LIMITED" if self.begin_status == 429 else "INTERNAL_ERROR"
+                    return self.begin_status, {"error": {"code": code, "message": "x"}}
                 rid = f"run-{len(self.runs) + 1}"
                 tenant = self.run_tenant or body["tenant_id"]
                 self.runs[rid] = tenant
@@ -133,7 +139,8 @@ class FakeController:
             if method == "POST" and rest == "/end":
                 return 200, {"data": {"run_id": rid, "ended": True}}
             if method == "GET" and rest == "/stewards":
-                return 200, {"data": [{"id": s, "tenant_id": t} for s, t in self.stewards.items() if t == tenant]}
+                return 200, {"data": [{"id": s, "tenant_id": t} for s, t in self.stewards.items() if t == tenant]
+                             + list(self.extra_rows)}
             sm = re.match(r"^/stewards/([^/]+)(/dna)?$", rest)
             if method == "GET" and sm:
                 if self.stewards.get(sm.group(1)) != tenant:
@@ -144,7 +151,7 @@ class FakeController:
                     return self.script_status, {"error": {"code": "APPROVAL_PENDING", "message": "x"}}
                 res = f"res-{len(self.results) + 1}"
                 self.results[res] = rid
-                return 201, {"data": {"run_id": res, "tenant_id": tenant, "script_id": body["script_id"],
+                return 201, {"data": {"run_id": res, "tenant_id": self.script_tenant or tenant, "script_id": body["script_id"],
                                       "version": body["version"], "device_count": 1}}
             rm = re.match(r"^/results/([^/]+)$", rest)
             if method == "GET" and rm and self.results.get(rm.group(1)) == rid:
@@ -215,10 +222,11 @@ class CliStandIn:
     def __init__(self, tenant=TENANT, stewards=None, upload_rc=0, clock=None, cost=0.0):
         self.tenant, self.upload_rc, self.clock, self.cost = tenant, upload_rc, clock, cost
         self.stewards = {S1: TENANT, S2: TENANT, S3: TENANT} if stewards is None else stewards
-        self.calls = []
+        self.calls, self.kw = [], []
 
     def __call__(self, args, **kw):
         self.calls.append(list(args))
+        self.kw.append(kw)
         if self.clock is not None:
             self.clock.t += self.cost
         if "upload" in args:
@@ -493,7 +501,7 @@ class SchedulerTest(Base):
         budget = dr.CliBudget(prof["controller_cli_calls_per_5min"], clock=self.clock)
         ds = {}
         for name, s in prof["drivers"].items():
-            ds[name] = {"config_push": lambda: dr.ConfigPushDriver(comp(), s, fence, budget, cli, clock=self.clock),
+            ds[name] = {"config_push": lambda: dr.ConfigPushDriver(comp(), s, fence, budget, cli, clock=self.clock, grant=g),
                         "web_session": lambda: dr.WebSessionDriver(comp(), s, "cfg", budget, cli, clock=self.clock),
                         "script_run": lambda: dr.ScriptRunDriver(s, fence, g, clock=self.clock),
                         "api_read": lambda: dr.ApiReadDriver(s, fence, g, clock=self.clock)}[name]()
@@ -605,6 +613,424 @@ class SchedulerTest(Base):
         self.assertNotIn(CRED, json.dumps(rec))
 
 
+# -- review fixes (PR 51) -------------------------------------------------------------
+
+class Redirector:
+    """A loopback server that answers every request with a redirect to `location`,
+    and records what it was sent."""
+
+    def __init__(self, location_fn):
+        self.seen = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def _do(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                if n:
+                    self.rfile.read(n)
+                outer.seen.append({"path": self.path, "auth": self.headers.get("Authorization")})
+                loc = location_fn(self.path)
+                if loc is None:
+                    raw = b'{"data": []}'
+                    self.send_response(200)
+                else:
+                    raw = b""
+                    self.send_response(302)
+                    self.send_header("Location", loc)
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+            do_GET = do_POST = _do
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class RedirectTest(unittest.TestCase):
+    def test_a_redirect_is_never_followed_so_the_credential_stays_put(self):
+        sink = Redirector(lambda path: None)
+        hop = Redirector(lambda path: sink.url + path)
+        try:
+            g = dr.GrantClient(hop.url, CRED, TENANT)   # the real urllib transport
+            status, _ = g._call("GET", "/api/v1/automation/runs/x/stewards")
+            self.assertEqual(status, 302)
+            with self.assertRaises(dr.GrantError):
+                g.begin()
+        finally:
+            hop.close()
+            sink.close()
+        self.assertEqual(sink.seen, [])          # nothing reached the redirect target
+        self.assertEqual(len(hop.seen), 2)
+
+
+class TruncatedResponseTest(Base):
+    def test_a_truncated_response_is_a_failed_call_not_a_crash(self):
+        def transport(*a):
+            raise http.client.IncompleteRead(b"{")
+        g = dr.GrantClient(self.srv.url, CRED, TENANT, transport=transport, clock=self.clock)
+        with self.assertRaises(dr.GrantError) as cm:
+            g._call("GET", "/x")
+        self.assertTrue(cm.exception.code.startswith("transport"))
+
+        def bad_status(*a):
+            raise http.client.BadStatusLine("garbage")
+        g.transport = bad_status
+        with self.assertRaises(dr.GrantError):
+            g._call("GET", "/x")
+
+    def test_a_poll_that_raises_does_not_end_the_run(self):
+        class Flaky(dr.Driver):
+            name, completion = "api_read", "api_read_completion"
+
+            def act(self):
+                return dr.Outcome(dr.SUCCESS, "ok", 0.0)
+
+            def poll(self):
+                raise http.client.IncompleteRead(b"")
+        with tempfile.TemporaryDirectory() as d:
+            s = workload.Scheduler(profile(drivers=["api_read"]), comp(), {"api_read": Flaky()},
+                                   dr.TargetFence(comp(), runtime(), lambda: {}, clock=self.clock),
+                                   KillSwitch(os.path.join(d, "KILL")), Rec(), clock=self.clock,
+                                   wall=lambda: 1.7e9, sleep=self.clock.sleep, rng=random.Random(1))
+            rec, = s.run(600)
+        self.assertEqual(rec["stopped_by"], "duration")
+        self.assertGreater(rec["drivers"]["api_read"]["successes"], 0)
+
+
+class ConfigPushPrecheckTest(Base):
+    def driver(self, f, g, cli):
+        return dr.ConfigPushDriver(comp(), profile()["drivers"]["config_push"], f,
+                                   dr.CliBudget(20, clock=self.clock), cli, clock=self.clock, grant=g)
+
+    def test_a_steward_that_left_the_load_tenant_gets_no_push(self):
+        f, g = self.fence()
+        f.refresh()
+        self.ctl.stewards[S1] = "client-a"        # moved after the refresh
+        cli = CliStandIn()
+        out = self.driver(f, g, cli).act()
+        self.assertEqual((out.status, out.code), (dr.SKIPPED, "precheck:not-in-load-tenant"))
+        self.assertEqual(cli.calls, [])
+        self.assertNotIn(S1, f.targets)
+        self.assertEqual(f.summary()["dropped_between_refreshes"], 1)
+        self.assertTrue(self.ctl.calls("GET", f"/stewards/{S1}"))
+
+    def test_the_precheck_runs_before_every_push(self):
+        f, g = self.fence()
+        f.refresh()
+        cli = CliStandIn()
+        d = self.driver(f, g, cli)
+        for _ in range(3):
+            self.assertEqual(d.act().status, dr.SUCCESS)
+        self.assertEqual(len(self.ctl.calls("GET", f"/stewards/{S1}")), 1)
+        self.assertEqual(len(self.ctl.calls("GET", f"/stewards/{S3}")), 1)
+        self.assertEqual(len(cli.calls), 3)
+
+    def test_a_response_without_a_tenant_is_a_failure(self):
+        f, g = self.fence()
+        f.refresh()
+        out = self.driver(f, g, CliStandIn(tenant=None)).act()
+        self.assertEqual((out.status, out.code), (dr.FAILURE, "tenant-mismatch"))
+
+
+class UnguardedRuleTest(Base):
+    def test_an_undeclared_container_is_never_a_target(self):
+        rt = runtime()
+        rt.identities["vsteward-004"] = ("steward-4-ddd", TENANT)   # labeled, beyond count
+        self.ctl.stewards["steward-4-ddd"] = TENANT
+        f, _ = self.fence(rt=rt)
+        f.refresh()
+        self.assertEqual(f.targets, [S1, S2, S3])
+
+    def test_a_script_run_answered_for_another_tenant_is_a_failure(self):
+        f, g = self.fence()
+        f.refresh()
+        self.ctl.script_tenant = "client-a"
+        d = dr.ScriptRunDriver(profile()["drivers"]["script_run"], f, g, clock=self.clock)
+        self.assertEqual(d.act()[:2], (dr.FAILURE, "tenant-mismatch"))
+        self.assertEqual(d.pending, {})
+
+    def _sched(self, ks, drivers, due):
+        prof = profile(drivers=["api_read", "script_run"])
+
+        class S(workload.Scheduler):
+            def initial_due(self, start):
+                return {n: start + due for n in self.drivers}
+        return S(prof, comp(), drivers, dr.TargetFence(comp(), runtime(), lambda: {}, clock=self.clock),
+                 ks, Rec(), clock=self.clock, wall=lambda: 1.7e9, sleep=self.clock.sleep, rng=random.Random(1))
+
+    def test_the_kill_switch_is_read_before_each_action_in_one_tick(self):
+        with tempfile.TemporaryDirectory() as d:
+            ks = KillSwitch(os.path.join(d, "KILL"))
+            acted = []
+
+            class Engager(dr.Driver):
+                def act(self):
+                    acted.append("engager")
+                    ks.engage("tester", "stop now")
+                    return dr.Outcome(dr.SUCCESS, "ok", 0.0)
+
+            class Other(dr.Driver):
+                def act(self):
+                    acted.append("other")
+                    return dr.Outcome(dr.SUCCESS, "ok", 0.0)
+            # api_read sorts first when both are due at the same instant.
+            s = self._sched(ks, {"api_read": Engager(), "script_run": Other()}, due=1.0)
+            s.drivers = {"api_read": s.drivers["api_read"], "script_run": s.drivers["script_run"]}
+            s.run(60)
+        self.assertEqual(acted, ["engager"])
+
+    def test_the_kill_switch_is_read_before_polling(self):
+        with tempfile.TemporaryDirectory() as d:
+            ks = KillSwitch(os.path.join(d, "KILL"))
+            polled = []
+
+            class Engager(dr.Driver):
+                def act(self):
+                    ks.engage("tester", "stop now")
+                    return dr.Outcome(dr.SUCCESS, "ok", 0.0)
+
+                def poll(self):
+                    polled.append(ks.engaged())
+                    return []
+            s = self._sched(ks, {"api_read": Engager()}, due=1.0)
+            s.run(60)
+        self.assertTrue(polled)                  # it was polled before the switch
+        self.assertNotIn(True, polled)           # and never while engaged
+
+
+class DuplicateRowTest(Base):
+    def test_unique_tenants_drops_an_id_whose_rows_disagree(self):
+        self.assertEqual(dr.unique_tenants([(S1, "prod-t"), (S1, TENANT), (S2, TENANT), (S2, TENANT)]),
+                         {S2: TENANT})
+
+    def test_a_duplicate_controller_row_with_another_tenant_confirms_nothing(self):
+        self.ctl.extra_rows = [{"id": S1, "tenant_id": "prod-t"}]
+        f, _ = self.fence()
+        f.refresh()
+        self.assertEqual(f.targets, [S2, S3])
+
+    def test_cli_status_rows_that_disagree_are_dropped(self):
+        def runner(args, **kw):
+            rows = [{"success": True, "payload": {"data": {"id": S1, "tenant_id": "prod-t"}}},
+                    {"success": True, "payload": {"data": {"id": S1, "tenant_id": TENANT}}},
+                    {"success": True, "payload": {"data": {"id": S2, "tenant_id": TENANT}}}]
+            return done(args, out=json.dumps(rows))
+        self.assertEqual(cell.controller_stewards(comp(), f"{TENANT}/all", runner), {S2: TENANT})
+
+
+class ChildProcessTest(Base):
+    def test_cli_children_get_no_stdin_a_timeout_and_no_tls_skip(self):
+        old = {k: os.environ.get(k) for k in cell.UNSAFE_CLI_ENV}
+        os.environ["CFGMS_TLS_INSECURE"] = "true"
+        os.environ["CFGMS_TLS_INSECURE_CONFIRM"] = "yes"
+        try:
+            cli = CliStandIn()
+            d = dr.WebSessionDriver(comp(), {"authenticator": "load-agent", "rate_per_hour": 1}, "cfg",
+                                    dr.CliBudget(5, clock=self.clock), cli, clock=self.clock)
+            d.act()
+            cell.controller_stewards(comp(), f"{TENANT}/all", cli)
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(len(cli.kw), 2)
+        for kw in cli.kw:
+            self.assertIs(kw["stdin"], subprocess.DEVNULL)
+            self.assertGreater(kw["timeout"], 0)
+            self.assertNotIn("CFGMS_TLS_INSECURE", kw["env"])
+            self.assertNotIn("CFGMS_TLS_INSECURE_CONFIRM", kw["env"])
+
+    def test_a_hung_child_is_a_bounded_failure(self):
+        def hang(args, **kw):
+            self.assertIn("timeout", kw)
+            self.assertIs(kw.get("stdin"), subprocess.DEVNULL)
+            raise subprocess.TimeoutExpired(args, kw["timeout"])
+        with self.assertRaises(cell.RuntimeFailure):
+            cell.controller_stewards(comp(), f"{TENANT}/all", hang)
+        with self.assertRaises(cell.RuntimeFailure):
+            cell.Podman(runner=hang).observed("vsteward-")
+        d = dr.WebSessionDriver(comp(), {"authenticator": "a-1", "rate_per_hour": 1}, "cfg",
+                                dr.CliBudget(5, clock=self.clock), hang, clock=self.clock)
+        self.assertEqual(d.act()[:2], (dr.FAILURE, "timeout"))
+
+
+class SecretFileTest(unittest.TestCase):
+    def test_a_symlinked_credential_file_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            real, link = os.path.join(d, "real"), os.path.join(d, "link")
+            Path(real).write_text(CRED, encoding="utf-8")
+            os.chmod(real, 0o600)
+            os.symlink(real, link)
+            self.assertEqual(dr.read_secret_file(real), CRED)
+            with self.assertRaises(dr.DriverConfigError) as cm:
+                dr.read_secret_file(link)
+            self.assertIn("symlink", str(cm.exception))
+
+    def test_a_credential_file_owned_by_another_user_is_refused(self):
+        with tempfile.TemporaryDirectory() as d:
+            path = os.path.join(d, "cred")
+            Path(path).write_text(CRED, encoding="utf-8")
+            os.chmod(path, 0o600)
+            real = dr.os.geteuid
+            dr.os.geteuid = lambda: real() + 1     # the file now belongs to someone else
+            try:
+                with self.assertRaises(dr.DriverConfigError) as cm:
+                    dr.read_secret_file(path)
+            finally:
+                dr.os.geteuid = real
+            self.assertIn("not owned", str(cm.exception))
+            self.assertNotIn(CRED, str(cm.exception))
+
+
+class GrantBackoffTest(Base):
+    def test_a_refused_begin_backs_off_instead_of_retrying_at_driver_rate(self):
+        self.ctl.begin_status = 429
+        g = self.grant()
+        with self.assertRaises(dr.GrantError) as cm:
+            g.ensure_run()
+        self.assertEqual(cm.exception.code, "run-begin:RATE_LIMITED")
+        # A 429 waits at least a full minute (the controller's begin window), not the 30 s base.
+        self.assertEqual(g.begin_blocked_until - self.clock.t, dr.BEGIN_BACKOFF_429_S)
+        for _ in range(20):
+            with self.assertRaises(dr.GrantError) as cm:
+                g.ensure_run()
+            self.assertEqual(cm.exception.code, "run-begin:backoff")
+        self.assertEqual(len(self.ctl.calls("POST", "/automation/runs")), 1)
+        self.clock.t += dr.BEGIN_BACKOFF_429_S
+        self.ctl.begin_status = 201
+        g.ensure_run()
+        self.assertIsNotNone(g.run_id)
+        self.assertEqual(g.begin_failures, 0)
+
+    def test_backoff_grows_with_repeated_failures(self):
+        self.ctl.begin_status = 500
+        g = self.grant()
+        waits = []
+        for _ in range(6):
+            t0 = self.clock.t
+            with self.assertRaises(dr.GrantError):
+                g.begin()
+            waits.append(g.begin_blocked_until - t0)
+            self.clock.t = g.begin_blocked_until
+        self.assertEqual(waits, [30, 60, 120, 240, 480, 600])
+
+    def test_untracked_and_rotated_results_are_counted(self):
+        f, g = self.fence()
+        f.refresh()
+        old = dr.MAX_PENDING_RESULTS
+        dr.MAX_PENDING_RESULTS = 1
+        try:
+            d = dr.ScriptRunDriver(profile()["drivers"]["script_run"], f, g, clock=self.clock)
+            d.act()
+            d.act()
+            first = d.poll()
+            g.end()                                   # the run rotates
+            g.ensure_run()
+            second = d.poll()
+        finally:
+            dr.MAX_PENDING_RESULTS = old
+        self.assertEqual([o.code for _, o in first], ["pending-full"])
+        self.assertEqual([o.code for _, o in second], ["run-rotated"])
+
+
+class RecordSafetyTest(Base):
+    def test_each_record_line_is_fsynced(self):
+        calls = []
+        real = workload.os.fsync
+        workload.os.fsync = lambda fd: calls.append(fd) or real(fd)
+        try:
+            with tempfile.TemporaryDirectory() as d:
+                workload.Recorder(d).write({"a": 1})
+                workload.Recorder(d).write({"a": 2})
+                lines = (Path(d) / workload.RESULTS_NAME).read_text(encoding="utf-8").splitlines()
+        finally:
+            workload.os.fsync = real
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(len(lines), 2)
+
+    def test_an_unreadable_kill_switch_stops_driving_and_still_records(self):
+        class Unreadable:
+            path = "/nonexistent/KILL"
+
+            def engaged(self):
+                raise PermissionError("denied")
+        s = workload.Scheduler(profile(drivers=["api_read"]), comp(),
+                               {"api_read": dr.ApiReadDriver({"operations": ["stewards"]}, None, self.grant(),
+                                                             clock=self.clock)},
+                               dr.TargetFence(comp(), runtime(), lambda: {}, clock=self.clock),
+                               Unreadable(), Rec(), clock=self.clock, wall=lambda: 1.7e9,
+                               sleep=self.clock.sleep, rng=random.Random(1))
+        rec, = s.run(600)
+        self.assertEqual(self.ctl.requests, [])
+        self.assertTrue(rec["kill_switch_unreadable"])
+        self.assertTrue(rec["kill_switch_engaged_at_end"])
+
+    @unittest.skipIf(os.geteuid() == 0, "root reads a mode-000 directory, so it cannot be made unreadable")
+    def test_a_kill_switch_in_an_unreadable_directory_counts_as_engaged(self):
+        with tempfile.TemporaryDirectory() as d:
+            locked = os.path.join(d, "locked")
+            os.mkdir(locked)
+            ks = KillSwitch(os.path.join(locked, "KILL"))
+            os.chmod(locked, 0)
+            try:
+                s = workload.Scheduler(profile(drivers=["api_read"]), comp(),
+                                       {"api_read": dr.ApiReadDriver({"operations": ["stewards"]}, None,
+                                                                     self.grant(), clock=self.clock)},
+                                       dr.TargetFence(comp(), runtime(), lambda: {}, clock=self.clock),
+                                       ks, Rec(), clock=self.clock, wall=lambda: 1.7e9,
+                                       sleep=self.clock.sleep, rng=random.Random(1))
+                rec, = s.run(600)
+            finally:
+                os.chmod(locked, 0o700)
+        self.assertEqual(self.ctl.requests, [])
+        self.assertTrue(rec["kill_switch_unreadable"])
+        self.assertTrue(rec["kill_switch_engaged_at_end"])
+
+    def test_a_kill_switch_that_fails_only_at_the_end_is_marked_unreadable(self):
+        class FailsLater:
+            reads = 0
+
+            def engaged(self):
+                FailsLater.reads += 1
+                if FailsLater.reads > 3:
+                    raise PermissionError("denied")
+                return False
+        s = workload.Scheduler(profile(drivers=["api_read"]), comp(), {},
+                               dr.TargetFence(comp(), runtime(), lambda: {}, clock=self.clock),
+                               FailsLater(), Rec(), clock=self.clock, wall=lambda: 1.7e9,
+                               sleep=self.clock.sleep, rng=random.Random(1))
+        s.stop_requested = True       # no loop pass: the record's own read is the one that fails
+        FailsLater.reads = 3
+        rec, = s.run(60)
+        self.assertTrue(rec["kill_switch_engaged_at_end"])
+        self.assertTrue(rec["kill_switch_unreadable"])
+
+    def test_the_open_window_is_recorded_when_the_loop_dies(self):
+        class Boom(dr.Driver):
+            def act(self):
+                raise KeyboardInterrupt
+        with tempfile.TemporaryDirectory() as d:
+            rec = Rec()
+            s = workload.Scheduler(profile(drivers=["api_read"]), comp(), {"api_read": Boom()},
+                                   dr.TargetFence(comp(), runtime(), lambda: {}, clock=self.clock),
+                                   KillSwitch(os.path.join(d, "KILL")), rec, clock=self.clock,
+                                   wall=lambda: 1.7e9, sleep=self.clock.sleep, rng=random.Random(1))
+            with self.assertRaises(KeyboardInterrupt):
+                s.run(600)
+        self.assertEqual(len(rec.records), 1)
+
+
 # -- CLI, end to end with a stand-in cfg program ------------------------------------
 
 FAKE_CFG = r'''#!/usr/bin/env python3
@@ -671,14 +1097,14 @@ class CliTest(Base):
         path.write_text(json.dumps(self.prof), encoding="utf-8")
         return path
 
-    def main(self, *cmd, rt=None):
+    def main(self, *cmd, rt=None, install_signals=False, sleep=None):
         out, err = io.StringIO(), io.StringIO()
         with redirect_stderr(err):
             rc = workload.main(["--composition", str(self.comp_path), "--profile", str(self.write_profile()),
                                 "--config", str(self.cell_cfg), *cmd],
                                rt=rt or runtime(), transport=self.srv.transport_for(self.prof["api_url"]),
-                               out=out, clock=self.clock, wall=lambda: 1.7e9, sleep=self.clock.sleep,
-                               rng=random.Random(3), install_signals=False)
+                               out=out, clock=self.clock, wall=lambda: 1.7e9, sleep=sleep or self.clock.sleep,
+                               rng=random.Random(3), install_signals=install_signals)
         return rc, out.getvalue(), err.getvalue()
 
     def argv_log(self):
@@ -743,6 +1169,36 @@ class CliTest(Base):
         rc, _, err = self.main("check")
         self.assertEqual(rc, 2)
         self.assertNotIn(CRED, err)
+
+    def _forever_until(self, signum):
+        sent = []
+
+        def sleep(sec):
+            self.clock.sleep(sec)
+            if self.clock.t > 1000 + 300 and not sent:
+                sent.append(signum)
+                os.kill(os.getpid(), signum)
+        saved = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP)}
+        try:
+            rc, out, err = self.main("run", "--forever", install_signals=True, sleep=sleep)
+        finally:
+            for s, h in saved.items():
+                signal.signal(s, h)
+        self.assertEqual(sent, [signum])
+        lines = (self.state / "load-results.jsonl").read_text(encoding="utf-8").splitlines()
+        return rc, json.loads(lines[-1])
+
+    @unittest.skipUnless(hasattr(signal, "SIGHUP"), "no SIGHUP on this platform")
+    def test_sighup_ends_a_forever_run_and_records_the_open_window(self):
+        rc, rec = self._forever_until(signal.SIGHUP)
+        self.assertEqual(rc, 0)
+        self.assertEqual(rec["stopped_by"], "stop")
+        self.assertGreater(rec["drivers"]["api_read"]["attempts"], 0)
+
+    def test_sigterm_ends_a_forever_run_and_records_the_open_window(self):
+        rc, rec = self._forever_until(signal.SIGTERM)
+        self.assertEqual(rc, 0)
+        self.assertEqual(rec["stopped_by"], "stop")
 
     def test_run_needs_a_duration_or_forever(self):
         rc, _, _ = self.main("run")

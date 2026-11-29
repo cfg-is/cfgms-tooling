@@ -110,7 +110,14 @@ class KillSwitch:
         self.path = Path(path)
 
     def engaged(self) -> bool:
-        return self.path.exists()
+        """True when the file is present. Only a confirmed absence means released:
+        any other failure to look (for example a permission error) raises, so a
+        caller never reads an unknown state as released."""
+        try:
+            os.stat(self.path)
+        except FileNotFoundError:
+            return False
+        return True
 
     def reason(self) -> dict | None:
         """None when released. When engaged, always a non-empty dict: a file that

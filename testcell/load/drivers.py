@@ -36,6 +36,7 @@ Authorization header from this process, and never put in argv, a record or a log
 from __future__ import annotations
 
 import collections
+import http.client
 import json
 import os
 import re
@@ -60,6 +61,9 @@ RESULT_POLL_EVERY_S = 15
 RESULT_TIMEOUT_S = 900
 MAX_POLLS_PER_TICK = 5
 MAX_PENDING_RESULTS = 200
+BEGIN_BACKOFF_S = 30
+BEGIN_BACKOFF_429_S = 60      # the controller counts begin attempts per minute
+BEGIN_BACKOFF_MAX_S = 600
 
 GRANT_RE = re.compile(r"^cfgag_[A-Za-z0-9]+_[A-Za-z0-9_-]+$")
 REDACT_RE = re.compile(r"cfgag_[A-Za-z0-9_-]+")
@@ -93,46 +97,75 @@ def redact(text, secrets=(), limit=200):
 
 
 def read_secret_file(path, pattern=GRANT_RE, what="grant credential"):
-    """Read a one-line secret from a regular file only its owner can read. Errors
-    never contain the file's content."""
+    """Read a one-line secret from a regular file owned by this user that only its
+    owner can read. The file is opened without following a symlink and the checks
+    are made on the open descriptor, so nothing can swap it between check and read.
+    Errors never contain the file's content."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        st = os.stat(path)
+        fd = os.open(path, flags)
     except OSError as e:
-        raise DriverConfigError(f"cannot read the {what} file {path}: {e.strerror}") from None
-    if not stat.S_ISREG(st.st_mode):
-        raise DriverConfigError(f"the {what} file {path} is not a regular file")
-    if os.name != "nt" and st.st_mode & 0o077:
-        raise DriverConfigError(f"the {what} file {path} is readable or writable by group or others "
-                                "(chmod 600)")
+        raise DriverConfigError(f"cannot open the {what} file {path} (a symlink is refused): "
+                                f"{e.strerror}") from None
     try:
-        with open(path, encoding="utf-8") as f:
-            value = f.read().strip()
-    except (OSError, UnicodeDecodeError):
-        raise DriverConfigError(f"cannot read the {what} file {path}") from None
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise DriverConfigError(f"the {what} file {path} is not a regular file")
+        if os.name != "nt":
+            if st.st_mode & 0o077:
+                raise DriverConfigError(f"the {what} file {path} is readable or writable by group or "
+                                        "others (chmod 600)")
+            if st.st_uid != os.geteuid():
+                raise DriverConfigError(f"the {what} file {path} is not owned by this user")
+        try:
+            with os.fdopen(fd, encoding="utf-8") as f:
+                fd = None
+                value = f.read().strip()
+        except (OSError, UnicodeDecodeError):
+            raise DriverConfigError(f"cannot read the {what} file {path}") from None
+    finally:
+        if fd is not None:
+            os.close(fd)
     if not pattern.match(value):
         raise DriverConfigError(f"the {what} file {path} does not hold a {what}")
     return value
 
 
 class CliBudget:
-    """Sliding-window cap on controller CLI calls (each one is a passkey login)."""
+    """Sliding-window cap on controller CLI calls (each one is a passkey login).
+    In memory only: a restarted process starts with an empty window."""
 
     def __init__(self, per_window, window_s=LOGIN_WINDOW_S, clock=time.monotonic):
         self.per_window, self.window_s, self.clock = per_window, window_s, clock
         self.calls = collections.deque()
 
-    def take(self):
+    def available(self):
         now = self.clock()
         while self.calls and now - self.calls[0] >= self.window_s:
             self.calls.popleft()
-        if len(self.calls) >= self.per_window:
+        return len(self.calls) < self.per_window
+
+    def take(self):
+        if not self.available():
             return False
+        now = self.clock()
         self.calls.append(now)
         return True
 
 
+class _RefuseRedirects(urllib.request.HTTPRedirectHandler):
+    """Never follow a redirect: following one would resend the Authorization header
+    to wherever the Location points (another host, or plain http). The 3xx comes
+    back to the caller as a failed call instead."""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
+
+
 def _urllib_transport(ssl_context):
-    handlers = [urllib.request.HTTPSHandler(context=ssl_context)] if ssl_context else []
+    handlers = [_RefuseRedirects()]
+    if ssl_context:
+        handlers.append(urllib.request.HTTPSHandler(context=ssl_context))
     opener = urllib.request.build_opener(*handlers)
 
     def transport(method, url, headers, body, timeout):
@@ -176,6 +209,7 @@ class GrantClient:
             transport = _urllib_transport(ctx)
         self.transport = transport
         self.run_id, self.run_opened = None, None
+        self.begin_failures, self.begin_blocked_until, self.runs_opened = 0, float("-inf"), 0
 
     def __repr__(self):
         return f"GrantClient({self.base!r}, tenant={self.tenant!r})"
@@ -188,7 +222,9 @@ class GrantClient:
             headers["Content-Type"] = "application/json"
         try:
             status, raw = self.transport(method, self.base + path, headers, data, HTTP_TIMEOUT_S)
-        except (OSError, ValueError) as e:  # URLError, TLS failure, timeout
+        except (OSError, ValueError, http.client.HTTPException) as e:
+            # URLError, TLS failure, timeout; IncompleteRead, BadStatusLine and
+            # RemoteDisconnected from a controller that goes away mid-response.
             raise GrantError(f"transport: {redact(type(e).__name__ + ': ' + str(e), [self._credential], 120)}") from None
         try:
             doc = json.loads(raw.decode("utf-8")) if raw else None
@@ -202,19 +238,37 @@ class GrantClient:
         code = err.get("code") if isinstance(err, dict) else None
         return code if isinstance(code, str) and re.match(r"^[A-Z0-9_]{1,64}$", code) else f"HTTP_{status}"
 
+    def _begin_failed(self, code):
+        """Back off after a failed begin. The controller allows 5 open runs and 20
+        begin attempts per minute per grant, and a run that leaked stays open up to
+        an hour, so a failed begin is never retried at driver rate."""
+        self.begin_failures += 1
+        delay = min(BEGIN_BACKOFF_MAX_S, BEGIN_BACKOFF_S * 2 ** (self.begin_failures - 1))
+        if code in ("RATE_LIMITED", "OPEN_RUN_CAP", "HTTP_429"):
+            delay = max(delay, BEGIN_BACKOFF_429_S)
+        self.begin_blocked_until = self.clock() + delay
+        raise GrantError("run-begin:" + code)
+
     def begin(self):
+        if self.clock() < self.begin_blocked_until:
+            raise GrantError("run-begin:backoff")
         body = {"tenant_id": self.tenant, "event_ref": f"load-{uuid.uuid4().hex[:24]}",
                 "event_source": self.event_source}
-        status, doc = self._call("POST", "/api/v1/automation/runs", body)
+        try:
+            status, doc = self._call("POST", "/api/v1/automation/runs", body)
+        except GrantError as e:
+            self._begin_failed(e.code.split(":", 1)[0])
         if status != 201:
-            raise GrantError("run-begin:" + self.error_code(status, doc))
+            self._begin_failed(self.error_code(status, doc))
         data = (doc or {}).get("data") if isinstance(doc, dict) else None
         if not isinstance(data, dict) or not RUN_ID_RE.match(str(data.get("run_id", ""))):
-            raise GrantError("run-begin:malformed-response")
+            self._begin_failed("malformed-response")
         if data.get("tenant_id") != self.tenant:
-            # Fail closed: a run bound to any other tenant is never used.
-            raise GrantError("run-begin:tenant-mismatch")
+            # Fail closed: a run bound to any other tenant is never used. Leave it
+            # to expire rather than send anything more under it.
+            self._begin_failed("tenant-mismatch")
         self.run_id, self.run_opened = data["run_id"], self.clock()
+        self.begin_failures, self.runs_opened = 0, self.runs_opened + 1
 
     def ensure_run(self):
         if self.run_id is None or self.clock() - self.run_opened >= RUN_MAX_AGE_S:
@@ -222,6 +276,9 @@ class GrantClient:
             self.begin()
 
     def end(self):
+        """Cleanup only: ends the open run so it does not hold one of the grant's
+        five run slots for up to an hour. It drives no load and is the one call
+        made after the kill switch stops driving."""
         if self.run_id is None:
             return
         run, self.run_id = self.run_id, None
@@ -244,8 +301,19 @@ class GrantClient:
         status, doc = self.run_call("GET", "/stewards")
         if status != 200 or not isinstance(doc, dict) or not isinstance(doc.get("data"), list):
             raise GrantError("stewards:" + self.error_code(status, doc))
-        return {s["id"]: s.get("tenant_id") for s in doc["data"]
-                if isinstance(s, dict) and isinstance(s.get("id"), str)}
+        return unique_tenants((s.get("id"), s.get("tenant_id")) for s in doc["data"] if isinstance(s, dict))
+
+    def steward_tenant(self, sid):
+        """The tenant the controller reports for one steward under the run, or None.
+        The controller answers 404 for a steward outside the run tenant."""
+        status, doc = self.run_call("GET", f"/stewards/{urllib.parse.quote(sid, safe='')}")
+        data = (doc or {}).get("data") if isinstance(doc, dict) else None
+        if status != 200 or not isinstance(data, dict) or data.get("id") != sid:
+            return None
+        return data.get("tenant_id")
+
+
+unique_tenants = cell.unique_tenants
 
 
 class TargetFence:
@@ -260,7 +328,7 @@ class TargetFence:
     def __init__(self, comp, rt, confirm, clock=time.monotonic):
         self.comp, self.rt, self.confirm, self.clock = comp, rt, confirm, clock
         self.targets, self.confirmed_at, self.last_error = [], None, None
-        self.refreshes = self.failures = 0
+        self.refreshes = self.failures = self.dropped = 0
         self._next = 0
 
     def refresh(self):
@@ -284,6 +352,13 @@ class TargetFence:
     def clear(self, reason):
         self.targets, self.confirmed_at, self.last_error = [], None, reason
 
+    def drop(self, sid, reason):
+        """Remove one steward until the next refresh confirms it again."""
+        if sid in self.targets:
+            self.targets = [s for s in self.targets if s != sid]
+            self.dropped += 1
+            self.last_error = reason
+
     def next_target(self):
         if not self.targets:
             return None
@@ -297,7 +372,8 @@ class TargetFence:
 
     def summary(self):
         return {"confirmed": len(self.targets), "refreshes": self.refreshes,
-                "refresh_failures": self.failures, "last_error": self.last_error}
+                "refresh_failures": self.failures, "dropped_between_refreshes": self.dropped,
+                "last_error": self.last_error}
 
 
 def confirm_by_grant(grant):
@@ -313,9 +389,12 @@ def confirm_by_cli(comp, runner, budget):
 
 
 def _cli(runner, args, secrets=()):
-    """Run a controller CLI call: (returncode, stdout, message). Never raises."""
+    """Run a controller CLI call: (returncode, stdout, message). Never raises. The
+    child gets no stdin (a prompt fails instead of hanging), a timeout, and an
+    environment without the TLS-skip switches (cell.cli_env)."""
     try:
-        r = runner(args, capture_output=True, text=True, timeout=CLI_TIMEOUT_S)
+        r = runner(args, capture_output=True, text=True, timeout=CLI_TIMEOUT_S,
+                   stdin=subprocess.DEVNULL, env=cell.cli_env())
     except subprocess.TimeoutExpired:
         return None, "", "timeout"
     except OSError as e:
@@ -352,18 +431,39 @@ class ConfigPushDriver(Driver):
     name = "config_push"
     needs_targets = True
 
-    def __init__(self, comp, settings, fence, budget, runner, clock=time.monotonic):
+    def __init__(self, comp, settings, fence, budget, runner, clock=time.monotonic, grant=None):
         if not comp.get("controller_cli"):
             raise DriverConfigError("config_push needs controller_cli in the composition")
         self.comp, self.files, self.fence = comp, settings["config_files"], fence
-        self.budget, self.runner, self.clock = budget, runner, clock
+        self.budget, self.runner, self.clock, self.grant = budget, runner, clock, grant
         self.pushes = collections.Counter()
+
+    def _still_in_load_tenant(self, sid):
+        """With a grant, re-confirm the steward right before the push: the grant's
+        steward read is narrowed by the controller to the run tenant (404 outside
+        it) and costs no login. Without a grant the push relies on the fence
+        (refreshed at most every 300 s) and the CLI identity's own tenant scope."""
+        if self.grant is None:
+            return True, None
+        try:
+            tenant = self.grant.steward_tenant(sid)
+        except GrantError as e:
+            return False, "precheck:" + e.code.split(":", 1)[0]
+        if tenant != self.comp["load_tenant"]:
+            self.fence.drop(sid, "config_push precheck: steward not in the load tenant")
+            return False, "precheck:not-in-load-tenant"
+        return True, None
 
     def act(self):
         sid = self.fence.next_target()
         if sid is None:
             return Outcome(SKIPPED, "no-confirmed-target", None)
         self.fence.require(sid)
+        if not self.budget.available():
+            return Outcome(THROTTLED, "cli-budget", None)
+        ok, code = self._still_in_load_tenant(sid)
+        if not ok:
+            return Outcome(SKIPPED, code, None)
         if not self.budget.take():
             return Outcome(THROTTLED, "cli-budget", None)
         # Each steward alternates between the files, so every push is a change.
@@ -381,7 +481,8 @@ class ConfigPushDriver(Driver):
             return Outcome(FAILURE, "malformed-response", latency)
         if data.get("steward_id") != sid:
             return Outcome(FAILURE, "malformed-response", latency)
-        if data.get("tenant_id") not in (None, self.comp["load_tenant"]):
+        if data.get("tenant_id") != self.comp["load_tenant"]:
+            # A missing tenant is a failure too: the response must name the load tenant.
             return Outcome(FAILURE, "tenant-mismatch", latency)
         status = data.get("delivery_status") or data.get("status") or "stored"
         return Outcome(SUCCESS, f"delivery:{status}" if re.match(r"^[a-z_]{1,32}$", status) else "delivery:other",
@@ -421,7 +522,8 @@ class ScriptRunDriver(Driver):
 
     def __init__(self, settings, fence, grant, clock=time.monotonic):
         self.settings, self.fence, self.grant, self.clock = settings, fence, grant, clock
-        self.pending = collections.OrderedDict()  # result run id -> {"started", "polled"}
+        self.pending = collections.OrderedDict()  # result run id -> {"started", "polled", "run"}
+        self.untracked = 0
 
     def act(self):
         sid = self.fence.next_target()
@@ -445,11 +547,18 @@ class ScriptRunDriver(Driver):
             return Outcome(FAILURE, "tenant-mismatch", latency)
         if len(self.pending) < MAX_PENDING_RESULTS:
             self.pending[data["run_id"]] = {"started": t0, "polled": t0, "run": self.grant.run_id}
+        else:
+            # Not tracked, so its completion is never measured: say so in the record.
+            self.untracked += 1
         return Outcome(SUCCESS, "submitted", latency)
 
     def poll(self):
-        """Completion outcomes for submitted runs: (stat name, Outcome) pairs."""
+        """Completion outcomes for submitted runs: (stat name, Outcome) pairs.
+        Runs dropped untracked (full pending list) or at grant-run rotation are
+        reported as skipped completions, so the record counts them."""
         out, polls, now = [], 0, self.clock()
+        out += [(self.completion, Outcome(SKIPPED, "pending-full", None))] * self.untracked
+        self.untracked = 0
         for rid in list(self.pending):
             p = self.pending[rid]
             if now - p["started"] >= RESULT_TIMEOUT_S:

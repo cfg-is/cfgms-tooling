@@ -19,8 +19,10 @@ Safety:
   empty and target drivers skip. Grant runs are opened for load_tenant only and a
   run the controller binds to any other tenant is refused.
 - The cell's kill switch (testcell kill on) pauses all driving. It is read before
-  every action; while it is engaged nothing is sent. Driving resumes when it is
-  released.
+  every action and every poll; while it is engaged, or its state cannot be read,
+  nothing is sent. Driving resumes when it is released.
+- The open window is recorded on every exit: duration, SIGTERM/SIGINT/SIGHUP, or
+  an error that ends the loop.
 - Credentials are read from files named in the profile; never argv, never a record.
 
 Every run appends JSON lines to <state_dir>/load-results.jsonl (state_dir from the
@@ -41,6 +43,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import signal
 import subprocess
@@ -116,6 +119,8 @@ class Recorder:
         with exclusive_lock(self.lock):
             with open(self.path, "a", encoding="utf-8") as f:
                 f.write(line)
+                f.flush()
+                os.fsync(f.fileno())
         return record
 
 
@@ -136,6 +141,8 @@ class Scheduler:
         self.revision = revision
         self.stop_requested = False
         self.any_target = False
+        self.kill_error = False
+        self._window = None
 
     def base_interval(self, name):
         return 3600.0 / self.profile["drivers"][name]["rate_per_hour"]
@@ -147,10 +154,11 @@ class Scheduler:
     def _new_window(self):
         names = list(self.drivers) + [d.completion for d in self.drivers.values() if hasattr(d, "completion")]
         return {"stats": {n: DriverStats() for n in names}, "start_wall": self.wall(),
-                "start": self.clock(), "paused": 0.0, "kill_seen": False}
+                "start": self.clock(), "paused": 0.0, "kill_seen": False, "kill_error": False}
 
     def _record(self, w, stopped_by):
         now = self.clock()
+        engaged = self.killed()   # read first: a failed read marks this window unreadable
         rec = {
             "kind": "load-run",
             "cell": self.cell_name,
@@ -162,31 +170,63 @@ class Scheduler:
             "duration_seconds": round(now - w["start"], 3),
             "paused_seconds": round(w["paused"], 3),
             "kill_switch_seen": w["kill_seen"],
-            "kill_switch_engaged_at_end": self.killswitch.engaged(),
+            "kill_switch_engaged_at_end": engaged,
+            "kill_switch_unreadable": w["kill_error"],
             "stopped_by": stopped_by,
             "targets": self.fence.summary(),
             "drivers": {n: s.to_dict() for n, s in w["stats"].items()},
         }
         return self.recorder.write(rec)
 
+    def killed(self):
+        """True when the kill switch is engaged, and also when its state cannot be
+        read: an unknown state stops driving (fail closed)."""
+        try:
+            return bool(self.killswitch.engaged())
+        except Exception:  # noqa: BLE001 - any read failure means stop
+            self.kill_error = True
+            if self._window is not None:
+                self._window["kill_error"] = True
+            return True
+
     def _refresh_fence(self):
         self.fence.refresh()
         self.any_target = self.any_target or bool(self.fence.targets)
 
+    def initial_due(self, start):
+        """First action time per driver, spread over its first interval."""
+        return {n: start + self.rng.uniform(0, self.base_interval(n)) for n in self.drivers}
+
+    def _guarded(self, fn, *fallback):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 - one driver's fault never stops the others
+            code = getattr(e, "code", None) or f"error:{type(e).__name__}"
+            return dr.Outcome(dr.FAILURE, dr.redact(code, limit=80), None) if not fallback else fallback[0]
+
     def run(self, duration=None):
         """Drive load until duration seconds pass (None: until stop()). Returns the
-        records written."""
+        records written. The open window is always recorded on the way out."""
         start = self.clock()
         deadline = None if duration is None else start + duration
         refresh_every = self.profile["target_refresh_seconds"]
         record_every = self.profile["record_interval_seconds"]
-        next_due = {n: start + self.rng.uniform(0, self.base_interval(n)) for n in self.drivers}
+        next_due = self.initial_due(start)
         next_refresh, next_record = start, start + record_every
         window, records = self._new_window(), []
+        self._window = window
+        try:
+            self._loop(deadline, next_due, next_refresh, next_record, refresh_every, record_every,
+                       window, records)
+        finally:
+            records.append(self._record(self._window, "stop" if self.stop_requested else "duration"))
+        return records
 
+    def _loop(self, deadline, next_due, next_refresh, next_record, refresh_every, record_every,
+              window, records):
         while not self.stop_requested and (deadline is None or self.clock() < deadline):
             now = self.clock()
-            if self.killswitch.engaged():
+            if self.killed():
                 window["kill_seen"] = True
                 nap = KILL_POLL_S if deadline is None else max(0.0, min(KILL_POLL_S, deadline - now))
                 self.sleep(nap)
@@ -198,29 +238,21 @@ class Scheduler:
             for name in sorted(next_due, key=next_due.get):
                 if next_due[name] > self.clock() or self.stop_requested:
                     continue
-                if self.killswitch.engaged():
+                if self.killed():
                     break
-                try:
-                    outcome = self.drivers[name].act()
-                except Exception as e:  # noqa: BLE001 - one driver's fault never stops the others
-                    code = getattr(e, "code", None) or f"error:{type(e).__name__}"
-                    outcome = dr.Outcome(dr.FAILURE, dr.redact(code, limit=80), None)
-                window["stats"][name].add(outcome)
+                window["stats"][name].add(self._guarded(self.drivers[name].act))
                 next_due[name] = self.clock() + self.interval(name)
             for d in self.drivers.values():
-                if self.killswitch.engaged():
+                if self.stop_requested or self.killed():
                     break
-                for stat_name, outcome in d.poll():
+                for stat_name, outcome in self._guarded(d.poll, []):
                     window["stats"][stat_name].add(outcome)
             if self.clock() >= next_record:
                 records.append(self._record(window, "interval"))
-                window = self._new_window()
+                window = self._window = self._new_window()
                 next_record = self.clock() + record_every
             wake = min([*next_due.values(), next_refresh, next_record] + ([deadline] if deadline else []))
             self.sleep(max(0.0, min(KILL_POLL_S, wake - self.clock())))
-
-        records.append(self._record(window, "stop" if self.stop_requested else "duration"))
-        return records
 
     def stop(self, *_):
         self.stop_requested = True
@@ -245,7 +277,7 @@ def build(profile, comp, rt, runner, clock=time.monotonic, transport=None):
     ds = {}
     for name, settings in profile["drivers"].items():
         if name == "config_push":
-            ds[name] = dr.ConfigPushDriver(comp, settings, fence, budget, runner, clock=clock)
+            ds[name] = dr.ConfigPushDriver(comp, settings, fence, budget, runner, clock=clock, grant=grant)
         elif name == "web_session":
             ds[name] = dr.WebSessionDriver(comp, settings, profile["cfg_binary"], budget, runner, clock=clock)
         elif name == "script_run":
@@ -285,24 +317,27 @@ def main(argv=None, rt=None, runner=subprocess.run, transport=None, out=sys.stdo
             print(file=out)
             return EXIT_OK
         ks = KillSwitch(cfg.kill_switch_path)
+        sched = Scheduler(profile, comp, drivers, fence, ks, Recorder(cfg.state_dir), cell_name=cfg.cell,
+                          clock=clock, wall=wall, sleep=sleep, rng=rng)
         if args.command == "targets":
-            if ks.engaged():
-                print(f"workload: kill switch engaged: {json.dumps(ks.reason(), sort_keys=True)}", file=sys.stderr)
+            if sched.killed():
+                print("workload: kill switch engaged or unreadable", file=sys.stderr)
                 return EXIT_KILLED
             ok = fence.refresh()
             json.dump({"load_tenant": comp["load_tenant"], "targets": fence.targets, **fence.summary()},
                       out, indent=2)
             print(file=out)
             return EXIT_OK if ok else EXIT_FAIL
-        sched = Scheduler(profile, comp, drivers, fence, ks, Recorder(cfg.state_dir), cell_name=cfg.cell,
-                          clock=clock, wall=wall, sleep=sleep, rng=rng)
         if install_signals:
-            signal.signal(signal.SIGTERM, sched.stop)
-            signal.signal(signal.SIGINT, sched.stop)
+            # SIGTERM (service stop), SIGINT and SIGHUP end the loop; the open
+            # window is recorded before exit.
+            for sig in (signal.SIGTERM, signal.SIGINT, getattr(signal, "SIGHUP", None)):
+                if sig is not None:
+                    signal.signal(sig, sched.stop)
         records = sched.run(None if args.forever else args.duration)
         json.dump(records[-1], out, indent=2, sort_keys=True)
         print(file=out)
-        if ks.engaged():
+        if sched.killed():
             return EXIT_KILLED
         needs_targets = any(d.needs_targets for d in drivers.values())
         if needs_targets and not sched.any_target and not records[-1]["kill_switch_seen"]:

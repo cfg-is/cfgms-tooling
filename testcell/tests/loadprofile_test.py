@@ -35,8 +35,25 @@ class ProfileTest(unittest.TestCase):
         p = check(base())
         self.assertEqual(sorted(p["drivers"]), ["api_read", "config_push", "script_run", "web_session"])
         self.assertEqual(p["drivers"]["script_run"]["version"], "1.0.0")
-        self.assertEqual(p["controller_cli_calls_per_5min"], 12)
+        self.assertEqual(p["controller_cli_calls_per_5min"], 7)
         self.assertEqual(p["api_url"], "https://controller.example:9080")
+
+    def test_defaults_leave_room_for_cell_tag_under_the_login_cap(self):
+        d = base()
+        del d["controller_cli_calls_per_5min"], d["target_refresh_seconds"]
+        p = check(d)
+        # cell.py tag keeps its own count (default 12); together they stay under the cap.
+        import cell
+        self.assertLess(p["controller_cli_calls_per_5min"] + cell.DEFAULT_MAX_CONTROLLER_CALLS,
+                             loadprofile.LOGIN_CAP_PER_5MIN)
+        self.assertEqual(p["target_refresh_seconds"], 300)
+
+    def test_target_refresh_is_capped_at_300_seconds(self):
+        d = base()
+        d["target_refresh_seconds"] = 301
+        self.assertRefused(d, "target_refresh_seconds")
+        d["target_refresh_seconds"] = 59
+        self.assertRefused(d, "target_refresh_seconds")
 
     def test_load_profile_reads_a_file_and_reports_bad_json(self):
         with tempfile.TemporaryDirectory() as d:

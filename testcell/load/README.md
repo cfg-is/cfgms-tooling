@@ -150,22 +150,59 @@ action, it never overlaps calls.
   reports in `load_tenant`, and which is not a declared real steward. The controller
   read is the grant's steward list (or `cfg steward status <load_tenant>/all` when no
   grant is configured). If the set cannot be confirmed it is emptied and target
-  drivers skip; they never guess. A grant run that comes back bound to any tenant but
-  `load_tenant` is refused. The set is re-read every `target_refresh_seconds`.
+  drivers skip; they never guess. A steward ID whose controller rows disagree on the
+  tenant confirms nothing. A grant run that comes back bound to any tenant but
+  `load_tenant` is refused. The set is re-read every `target_refresh_seconds` (at
+  most 300).
+- **Config push re-check.** With a grant configured, `config_push` reads
+  `GET .../runs/{run_id}/stewards/{id}` right before every push. The controller narrows
+  that read to the run tenant (404 outside it) and it costs no login, so a steward that
+  left `load_tenant` since the last refresh gets no push and is dropped from the set.
+  A push response that does not name `load_tenant` counts as a failure. **Without a
+  grant** nothing re-checks between refreshes: the push is protected only by the
+  fence (at most 300 s old) and by the tenant scope of the identity in
+  `controller_cli`. Use a load-tenant-scoped account there (the controller answers
+  `404 STEWARD_NOT_FOUND` for a steward outside a scoped caller's subtree,
+  `PUT /api/v1/stewards/{id}/config` in cfgms `docs/api/rest-api.md`), never a root or
+  MSP-wide identity.
 - **Kill switch.** `testcell kill on` pauses all driving: the switch is read before
-  every action and nothing is sent while it is engaged. Driving resumes on
-  `testcell kill off`. Paused time is in the record.
-- **Login budget.** Each `cfg --authenticator` call is one passkey login, and the
-  controller allows 20 login begins per client in 5 minutes
-  (`webauthn_ceremony_sweep.go`, `webauthn_types.go`). `config_push` plus `web_session`
-  may not exceed `controller_cli_calls_per_5min` (default 12, at most 20); the profile
-  is refused otherwise, and the scheduler records an action over the budget as
-  `throttled` instead of calling. `cell.py tag` from the same host shares the cap.
+  every action and every poll, and nothing is sent while it is engaged. A switch
+  whose state cannot be read counts as engaged, and the record says
+  `kill_switch_unreadable`. Driving resumes on `testcell kill off`. Paused time is in
+  the record. The one call made after driving stops is `GrantClient.end()`, which is
+  cleanup: it closes the open grant run so it does not hold one of the grant's five
+  run slots for up to an hour.
+- **Login budget.** Each `cfg --authenticator` call is one passkey login. The
+  controller caps login ceremonies per client at 20
+  (`webauthn_ceremony_sweep.go`). On a single controller node that is 20 ceremonies
+  pending at once; in cluster mode it is 20 begins within the 300 s ceremony lifetime
+  (`webauthn_cluster.go`, `webauthn_types.go`). The harness budgets for the stricter
+  cluster rule: `config_push` plus `web_session` may not exceed
+  `controller_cli_calls_per_5min` (default 7, at most 20); the profile is refused
+  otherwise, and the scheduler records an action over the budget as `throttled`
+  instead of calling. The count is in memory only and starts empty after a restart.
+  `cell.py tag` keeps its own, separate count (`max_controller_calls`, default 12):
+  at the defaults 7 + 12 = 19, under the cap of 20, which leaves one login for an
+  operator. Do not raise either value while both may run from the same host.
+- **Grant runs.** The controller allows a grant 5 open runs and 20 begins a minute.
+  A failed begin backs off (30 s doubling to 600 s; at least 60 s after a 429) instead
+  of retrying at driver rate. Script results that could not be tracked (full pending
+  list) or were lost when the run rotated are counted in the record as skipped
+  `script_run_completion` (`pending-full`, `run-rotated`).
+- **Child processes.** Every controller CLI and podman call has a timeout and no
+  stdin. CLI children never inherit `CFGMS_TLS_INSECURE` or
+  `CFGMS_TLS_INSECURE_CONFIRM`.
 - **Credentials.** The grant credential is read from `grant_credential_file`, which
-  must be a regular file only its owner can read (mode 600). It is sent only as the
-  `Authorization` header from this process, never in argv, a record or a log; error
-  text is scrubbed of anything shaped like a grant credential. The REST client
-  verifies the controller against the composition's `controller_ca`.
+  must be a regular file (a symlink is refused), owned by the harness user, that only
+  its owner can read (mode 600); the checks are made on the open descriptor. It is
+  sent only as the `Authorization` header from this process, never in argv, a record
+  or a log, and redirects are never followed, so the header cannot be resent to
+  another host or over plain http. Error text is scrubbed of anything shaped like a
+  grant credential. The REST client verifies the controller against the composition's
+  `controller_ca`.
+- **Records survive a stop.** Each record line is fsynced. SIGTERM, SIGINT and SIGHUP
+  end the loop and the open window is recorded; the open window is also recorded
+  when the loop dies on an error.
 
 ### One-time setup (operator)
 
