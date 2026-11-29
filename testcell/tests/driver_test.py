@@ -1,0 +1,344 @@
+#!/usr/bin/env python3
+"""Tests for the synthetic load driver. Run: python3 testcell/tests/driver_test.py"""
+
+from __future__ import annotations
+
+import datetime
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "load"))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+
+import cell  # noqa: E402
+import driver  # noqa: E402
+from alerts import AlertSink  # noqa: E402
+
+SID1, SID2 = "steward-1795-aaa", "steward-1795-bbb"
+JOB = "b13b0aa9-2561-46f2-acd5-d1787acca0a8"
+
+
+def composition(tmp, **load_over):
+    load = {"revision_file": os.path.join(tmp, "rev"), "results_dir": os.path.join(tmp, "results"),
+            "scenarios": ["api_reads", "config_push"]}
+    load.update(load_over)
+    return cell.validate({
+        "image": "localhost/cfgms-vsteward:v1", "count": 2, "name_prefix": "vsteward-",
+        "mac_prefix": "02:cf:00:00", "network": {"name": "vsteward", "mtu": 1500},
+        "controller_url": "https://controller.example:9080",
+        "controller_ca": "/etc/cfgms-testcell/controller-ca.crt",
+        "token_secret": "cfgms-load-regtoken", "load_tenant": "load-synthetic",
+        "tags": ["synthetic", "vsteward"], "controller_cli": ["cfg", "--authenticator", "load-admin"],
+        "load": load,
+    })
+
+
+ROWS = [
+    {"name": "vsteward-002", "steward_id": SID2, "tenant_id": "load-synthetic"},
+    {"name": "vsteward-001", "steward_id": SID1, "tenant_id": "load-synthetic"},
+    {"name": "vsteward-003", "steward_id": None, "tenant_id": None, "pending_id": "pending-ab"},
+    {"name": "vsteward-004", "steward_id": "steward-1795-ccc", "tenant_id": "other"},
+]
+
+
+class FakeClock:
+    def __init__(self):
+        self.t = 1000.0
+
+    def __call__(self):
+        return self.t
+
+    def sleep(self, s):
+        self.t += s
+
+
+class FakeCLI:
+    """Records argv and answers controller CLI calls from a table of handlers.
+    Each call advances the clock by `cost` seconds."""
+
+    def __init__(self, clock, handlers=None, cost=0.25):
+        self.calls, self.clock, self.handlers, self.cost = [], clock, handlers or {}, cost
+        self.uploaded = {}
+
+    def __call__(self, argv, capture_output=True, text=True, timeout=None):
+        self.calls.append(list(argv))
+        self.clock.t += self.cost
+        args = argv[3:]  # drop "cfg --authenticator load-admin"
+        if args[:2] == ["config", "upload"]:
+            with open(args[2]) as f:
+                self.uploaded[args[4]] = f.read()
+        for prefix, h in self.handlers.items():
+            if tuple(args[:len(prefix)]) == prefix:
+                return h(args) if callable(h) else h
+        return subprocess.CompletedProcess(argv, 0, "ok\n", "")
+
+
+def done(rc=0, out="", err=""):
+    return subprocess.CompletedProcess([], rc, out, err)
+
+
+def job_handlers(statuses):
+    seq = iter(statuses)
+    return {
+        ("job", "submit"): done(0, f"Job ID:       {JOB}\nStatus:       pending\nTarget count: 2\n"),
+        ("job", "status"): lambda a: done(0, next(seq)),
+    }
+
+
+def results(tmp):
+    return driver.read_results(os.path.join(tmp, "results"))
+
+
+class SettingsTests(unittest.TestCase):
+    def test_defaults_and_job_selector_from_last_tag(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            s = driver.load_settings(composition(tmp))
+        self.assertEqual(s["interval_seconds"], 300)
+        self.assertEqual(s["job_selector"], "tag:vsteward")
+        self.assertEqual(s["config_push"]["base_path"], "/var/lib")
+        self.assertEqual(s["thresholds"]["min_samples"], 5)
+
+    def test_rejects_bad_values(self):
+        bad = [
+            {"scenarios": ["live_query"]},
+            {"scenarios": []},
+            {"interval_seconds": 5},
+            {"job_selector": "all"},
+            {"job_selector": "tag:x; rm"},
+            {"config_push": {"base_path": "relative"}},
+            {"config_push": {"base_path": "/var/../etc"}},
+            {"config_push": {"file_name": "../x"}},
+            {"thresholds": {"max_p95_ratio": 0.5}},
+            {"alert_sink": ""},
+        ]
+        with tempfile.TemporaryDirectory() as tmp:
+            for over in bad:
+                with self.subTest(over=over), self.assertRaises(cell.CompositionError):
+                    driver.load_settings(composition(tmp, **over))
+
+    def test_requires_load_section_and_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            c = composition(tmp)
+            del c["load"]
+            with self.assertRaises(cell.CompositionError):
+                driver.load_settings(c)
+            c = composition(tmp)
+            c["controller_cli"] = []
+            with self.assertRaises(cell.CompositionError):
+                driver.load_settings(c)
+
+
+class RevisionTests(unittest.TestCase):
+    def test_reads_first_line_or_unknown(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            p = os.path.join(tmp, "rev")
+            self.assertEqual(driver.read_revision(p), "unknown")
+            Path(p).write_text("7912ea409dd53bb603bfeedb5b02e5a2f82c29e1\nextra\n")
+            self.assertEqual(driver.read_revision(p), "7912ea409dd53bb603bfeedb5b02e5a2f82c29e1")
+            Path(p).write_text("bad value with spaces\n")
+            self.assertEqual(driver.read_revision(p), "unknown")
+
+
+class ConfigRenderTests(unittest.TestCase):
+    def test_render_is_valid_and_quotes_values(self):
+        text = driver.render_config(SID1, "/var/lib", "cfgms-load-marker", 'rev "x" cycle 3')
+        self.assertIn(f'id: "{SID1}"', text)
+        self.assertIn('path: "/var/lib/cfgms-load-marker"', text)
+        self.assertIn('allowed_base_path: "/var/lib"', text)
+        self.assertIn('content: "rev \\"x\\" cycle 3\\n"', text)
+        self.assertIn("permissions: 420", text)
+
+
+class CycleTests(unittest.TestCase):
+    def run_cycle(self, tmp, handlers, rows=ROWS, cycle_no=0, **load_over):
+        Path(tmp, "rev").write_text("abc1234\n")
+        clock = FakeClock()
+        cli = FakeCLI(clock, handlers)
+        comp = composition(tmp, **load_over)
+        driver.run_cycle(comp, driver.load_settings(comp), cycle_no, runner=cli, clock=clock,
+                         sleep=clock.sleep, rows=rows)
+        return cli, results(tmp)
+
+    def test_full_cycle_records_every_step_on_the_revision(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, rows = self.run_cycle(tmp, job_handlers(["Status:  running\n", "Status:  completed\n"]))
+        steps = [(r["scenario"], r["step"]) for r in rows]
+        self.assertEqual(steps, [
+            ("api_reads", "steward_status_selector"), ("api_reads", "steward_list"),
+            ("api_reads", "steward_dna"),
+            ("config_push", "upload"), ("config_push", "upload"),
+            ("config_push", "job_submit"), ("config_push", "job"),
+        ])
+        self.assertTrue(all(r["revision"] == "abc1234" for r in rows))
+        self.assertTrue(all(r["ok"] for r in rows))
+        job = rows[-1]
+        self.assertGreaterEqual(job["ms"], 10000)  # two 5 s polls plus CLI time
+        # Only stewards enrolled in the load tenant, in name order; never the pending
+        # one or the one in another tenant.
+        self.assertEqual(sorted(cli.uploaded), [SID1, SID2])
+        self.assertIn(["cfg", "--authenticator", "load-admin", "steward", "dna", f"id:{SID1}", "--json"], cli.calls)
+        self.assertIn(["cfg", "--authenticator", "load-admin", "job", "submit", "--selector", "tag:vsteward",
+                       "--batch-size", "5"], cli.calls)
+
+    def test_dna_read_rotates_over_stewards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, _ = self.run_cycle(tmp, {}, cycle_no=1, scenarios=["api_reads"])
+        self.assertIn(f"id:{SID2}", cli.calls[-1])
+
+    def test_failed_job_records_failure_with_count(self):
+        out = ("Status:  paused\n\nSTEP  STATUS  STEWARDS  FAILED IDS\n"
+               f"0     failed  2         {SID1},{SID2}\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_cycle(tmp, job_handlers([out]))
+        job = rows[-1]
+        self.assertFalse(job["ok"])
+        self.assertEqual(job["detail"], "job paused; failed stewards: 2")
+
+    def test_job_timeout_is_recorded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_cycle(tmp, job_handlers(["Status:  running\n"] * 1000),
+                                     config_push={"timeout_seconds": 30})
+        job = rows[-1]
+        self.assertFalse(job["ok"])
+        self.assertIn("not finished after 30s", job["detail"])
+
+    def test_cli_failure_is_recorded_and_cycle_continues(self):
+        handlers = dict(job_handlers(["Status:  completed\n"]))
+        handlers[("steward", "list")] = done(1, "", "Error: 503 Service Unavailable\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_cycle(tmp, handlers)
+        lst = [r for r in rows if r["step"] == "steward_list"][0]
+        self.assertFalse(lst["ok"])
+        self.assertEqual(lst["detail"], "Error: 503 Service Unavailable")
+        self.assertTrue(rows[-1]["ok"])
+
+    def test_scenario_exception_is_isolated(self):
+        def boom(args):
+            raise RuntimeError("kaput")
+        handlers = dict(job_handlers(["Status:  completed\n"]))
+        handlers[("steward", "status")] = boom
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_cycle(tmp, handlers)
+        self.assertIn(("api_reads", "error"), [(r["scenario"], r["step"]) for r in rows])
+        self.assertTrue(rows[-1]["ok"] and rows[-1]["step"] == "job")
+
+    def test_no_enrolled_stewards(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_cycle(tmp, {}, rows=[], scenarios=["config_push"])
+        self.assertEqual([(r["step"], r["ok"]) for r in rows], [("upload", False)])
+
+    def test_unknown_revision_when_file_missing(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            clock = FakeClock()
+            comp = composition(tmp, scenarios=["api_reads"])
+            driver.run_cycle(comp, driver.load_settings(comp), 0, runner=FakeCLI(clock), clock=clock,
+                             sleep=clock.sleep, rows=ROWS)
+            self.assertTrue(all(r["revision"] == "unknown" for r in results(tmp)))
+
+
+def row(rev, step, ok, ms, ts):
+    return {"revision": rev, "scenario": "api_reads", "step": step, "ok": ok, "ms": ms, "ts": ts}
+
+
+TH = {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05}
+
+
+class CompareTests(unittest.TestCase):
+    def series(self, rev, ms, ts, fails=0, n=10):
+        return [row(rev, "steward_list", i >= fails, ms, ts) for i in range(n)]
+
+    def test_summary_percentiles_and_error_rate(self):
+        rows = [row("a", "steward_list", True, ms, "2026-11-29T00:00:00Z") for ms in range(100, 1100, 100)]
+        rows.append(row("a", "steward_list", False, 0, "2026-11-29T00:00:01Z"))
+        summary, first = driver.summarize(rows)
+        b = summary["a"]["api_reads/steward_list"]
+        self.assertEqual((b["n"], b["errors"], b["p50_ms"], b["p95_ms"]), (11, 1, 500, 1000))
+        self.assertEqual(first["a"], "2026-11-29T00:00:00Z")
+
+    def test_no_regression(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("b", 600, "2026-11-29T00:00:00Z")
+        s, f = driver.summarize(rows)
+        base, cand, regs, _ = driver.compare(s, f, TH)
+        self.assertEqual((base, cand, regs), ("a", "b", []))
+
+    def test_latency_and_error_regressions(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + \
+            self.series("b", 900, "2026-11-29T00:00:00Z", fails=2)
+        s, f = driver.summarize(rows)
+        _, _, regs, _ = driver.compare(s, f, TH)
+        self.assertEqual(len(regs), 2)
+        self.assertTrue(any("error rate 0.00% -> 20.00%" in r for r in regs))
+        self.assertTrue(any("p95 500 ms -> 900 ms" in r for r in regs))
+
+    def test_baseline_skips_revisions_without_enough_samples(self):
+        rows = self.series("a", 500, "2026-11-27T00:00:00Z") + \
+            self.series("thin", 5000, "2026-11-28T00:00:00Z", n=2) + \
+            self.series("b", 520, "2026-11-29T00:00:00Z")
+        s, f = driver.summarize(rows)
+        base, cand, regs, _ = driver.compare(s, f, TH)
+        self.assertEqual((base, cand, regs), ("a", "b", []))
+
+    def test_unknown_revision_is_never_a_candidate(self):
+        rows = self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("unknown", 900, "2026-11-30T00:00:00Z")
+        s, f = driver.summarize(rows)
+        _, cand, _, notes = driver.compare(s, f, TH)
+        self.assertEqual(cand, "a")
+        self.assertIn("no baseline revision with enough samples", notes)
+
+    def test_compare_cli_raises_one_alert_per_pair(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            sink = os.path.join(tmp, "state", "alerts.jsonl")
+            c = composition(tmp, alert_sink=sink, cell_name="lab")
+            cpath = os.path.join(tmp, "cell.json")
+            Path(cpath).write_text(json.dumps(c))
+            os.makedirs(os.path.join(tmp, "results"))
+            with open(os.path.join(tmp, "results", "load-20261129.jsonl"), "w") as f:
+                for r in self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("b", 2000, "2026-11-29T00:00:00Z"):
+                    f.write(json.dumps(r) + "\n")
+            out = io.StringIO()
+            self.assertEqual(driver.main(["--composition", cpath, "compare", "--alert"], out=out), 3)
+            self.assertIn("LOAD REGRESSION b vs a: api_reads/steward_list: p95 500 ms -> 2000 ms", out.getvalue())
+            self.assertIn("(new)", out.getvalue())
+            out2 = io.StringIO()
+            driver.main(["--composition", cpath, "compare", "--alert"], out=out2)
+            self.assertIn("(already open)", out2.getvalue())
+            alerts = AlertSink(sink).alerts()
+            self.assertEqual(len(alerts), 1)
+            self.assertEqual((alerts[0].severity, alerts[0].source, alerts[0].revisions), ("warning", "load", ["a", "b"]))
+
+    def test_compare_cli_ok(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = os.path.join(tmp, "cell.json")
+            Path(cpath).write_text(json.dumps(composition(tmp)))
+            os.makedirs(os.path.join(tmp, "results"))
+            with open(os.path.join(tmp, "results", "load-20261129.jsonl"), "w") as f:
+                for r in self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("b", 510, "2026-11-29T00:00:00Z"):
+                    f.write(json.dumps(r) + "\n")
+                f.write("{torn line\n")
+            out = io.StringIO()
+            self.assertEqual(driver.main(["--composition", cpath, "compare"], out=out), 0)
+            self.assertIn("LOAD OK b vs a", out.getvalue())
+
+
+class RecorderTests(unittest.TestCase):
+    def test_one_file_per_utc_day_and_clipped_detail(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            now = datetime.datetime(2026, 11, 29, 23, 59, 59, tzinfo=datetime.timezone.utc)
+            rec = driver.Recorder(tmp, now=lambda: now)
+            ctx = driver.Context({"controller_cli": ["cfg"]}, {}, None, None, None, rec, "abc1234")
+            ctx.record("s", "x", False, 12, "line one\nline two " + "y" * 500)
+            [r] = driver.read_results(tmp)
+            self.assertTrue(os.path.exists(os.path.join(tmp, "load-20261129.jsonl")))
+            self.assertEqual(r["ts"], "2026-11-29T23:59:59Z")
+            self.assertTrue(r["detail"].startswith("line one line two y"))
+            self.assertEqual(len(r["detail"]), driver.DETAIL_MAX)
+
+
+if __name__ == "__main__":
+    unittest.main()

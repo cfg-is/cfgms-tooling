@@ -12,9 +12,9 @@ real host, address or key.
 | 4 | Footprint sampler (`footprint.py`) and a first measurement | done (first figure below) |
 | 3 | Cell composition (`cell.py`): N virtual stewards with pinned MACs and persistent state, plus the cell's real stewards | done |
 | 7 | Dedicated tenant, its own registration token, steward tags (`cell.py tag`) | done |
-| 2 | Workload drivers (config push, library scripts, API reads, web session) | next |
-| 5 | Unattended runner, restart-safe across deploys, results keyed by revision | next |
-| 6 | `load` queries, baseline compare, alerts | next |
+| 2 | Workload drivers (`driver.py`): API reads and config push | partial: library scripts and web sessions next |
+| 5 | Runner (`driver.py run`): restart-safe across deploys, results keyed by revision | partial: service wrapper next |
+| 6 | Baseline compare and alerts (`driver.py compare --alert`) | partial: Prometheus `load` queries next |
 
 Live queries are deliberately not part of the load mix: there is no unattended
 path for them, and whether there should be is an open founder decision.
@@ -106,6 +106,60 @@ python3 testcell/load/cell.py --composition /etc/cfgms-testcell/cell.json down
   the composition's `load_tenant`; anything else is skipped and reported. Together with
   the dedicated tenant and its own registration token, the tags make virtual stewards
   identifiable as synthetic with existing product mechanisms.
+
+## Load driver
+
+`driver.py` runs workload scenarios against the controller through the controller CLI
+named in the composition's `controller_cli`, and appends one JSON line per step to
+`<results_dir>/load-YYYYMMDD.jsonl`:
+
+```
+{"revision": "<deployed controller revision>", "scenario": "config_push", "step": "upload",
+ "ok": true, "ms": 664, "detail": "", "ts": "2026-11-29T23:27:43Z"}
+```
+
+Settings live in the composition under `load` (format in the module docstring). The
+deploy pipeline writes the deployed revision to `revision_file`; the driver only reads
+it, and records `unknown` if it cannot.
+
+```
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json run [--once]
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json report
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json compare [--alert]
+```
+
+| Scenario | Steps |
+|---|---|
+| `api_reads` | `steward status <job_selector>`, `steward list`, `steward dna` for one virtual steward (rotating) |
+| `config_push` | `config upload` of one file resource to every enrolled virtual steward, then `job submit` over `job_selector`, polled until the job ends; the `job` step is ok only when the job completed |
+
+- **Restart-safe.** `run` keeps no state: every cycle reads the revision and the cell
+  afresh, and results are append-only. A failing step (for example during a
+  controller deploy) is recorded and the loop continues.
+- **Authentication.** With a software authenticator in `controller_cli`, every step
+  is one passkey login, which is how agent automation uses the CLI today.
+- **Compare.** `compare` picks the newest revision with results as the candidate,
+  and the newest earlier revision with at least `min_samples` as the baseline. A step
+  regresses when its error rate rises by more than `max_error_rate_increase`, or its
+  p95 latency grows by more than `max_p95_ratio`. Each regression prints a
+  `LOAD REGRESSION` line and the exit code is 3.
+- **Alerts.** With `--alert`, a regression raises one `warning` in the cell's alert
+  sink (`load.alert_sink`, the same `alerts.jsonl` the deploy agent uses), keyed by
+  the revision pair. Load alerts are measure-only and never page.
+- **Live queries** are not part of the mix.
+
+The image's entrypoint prepares the container under umask 077 and starts the steward
+under 022, the default for a systemd service, so modules see production create modes.
+
+### First live run
+
+One cycle against the lab controller cluster, 10 virtual stewards, develop f6b024c1:
+
+| Step | Result |
+|---|---|
+| `api_reads/*` (3 calls) | ok, 581 to 697 ms each, including one passkey login per call |
+| `config_push/upload` (10 calls) | ok, 628 to 692 ms each; every steward applied the file in about 1 ms |
+| `config_push/job` | failed: the job paused with all 5 stewards of the first wave counted as failed, although each applied the configuration (cfgms #6535) |
 
 ## Footprint sampler
 

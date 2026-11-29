@@ -51,5 +51,10 @@ if [ ! -s /var/lib/cfgms/regtoken ]; then
     exit 64
 fi
 
+# The preparation above runs under umask 077 so nothing it creates is readable by
+# others. The steward itself runs under 022, the default umask of a systemd service
+# on a real host: modules then see the same create modes they see in production
+# (a stricter umask here once hid that the file module never chmods, cfgms #6533).
+umask 022
 exec /usr/local/bin/cfgms-launcher run --root /opt/cfgms \
     --child-args "--regtoken-file /var/lib/cfgms/regtoken --controller-url ${VSTEWARD_CONTROLLER_URL}"
