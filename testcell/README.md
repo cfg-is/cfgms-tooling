@@ -180,8 +180,16 @@ grows by a few dozen lines per deploy.
   becomes the reference for the next revision. No alert.
 - **No data, never had data.** Status `no_data`. Recorded with `value: null`,
   never used as a reference, no alert. This is the state of a series the
-  product does not record yet (see `load.command_completion_p95` in
-  [`load/README.md`](load/README.md#regression-baselines-criterion-6)).
+  product does not record yet. The three `load.command_completion_p95` series
+  stay empty until the product fix lands (cfg-is/cfgms#6518): the controller
+  records command completion only for commands sent with a completion callback
+  (batch jobs, batch rollbacks, steward upgrades, the signing-certificate
+  migration), and the load drivers' config pushes, DNA syncs and script runs
+  are not among them. The drivers do not exercise these series. The
+  `route_class` series `config` and `fleet` are empty too: no driver calls
+  those routes (the config push is `PUT /api/v1/stewards/{id}/config`, class
+  `stewards`; grant reads are class `automation`). See
+  [`load/README.md`](load/README.md#regression-baselines-criterion-6).
 - **No data after a usable baseline.** Status `data_lost`: the series had a
   usable value at an earlier revision and now returns nothing. With `--alert`
   it raises a `warning` alert naming both revisions and the query, in both
@@ -262,10 +270,10 @@ of each query:
 | `chaos.storage_connected_majority` | `cfgms_storage_connected` | controller only |
 | `gate.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: virtual stewards count toward `min_stewards` |
 | `chaos.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: same |
-| `gate.command_failure_ratio` | `cfgms_command_completion_seconds` | **mixed**: synthetic commands in both terms |
+| `gate.command_failure_ratio` | `cfgms_command_completion_seconds` | **mixed**: no tenant label (the load drivers' commands record nothing here until cfg-is/cfgms#6518) |
 | `gate.transport_delivery_failures` | `cfgms_transport_delivery_failures_total` | **mixed** |
 | `load.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: real stewards included |
-| `load.command_completion_p95` | `cfgms_command_completion_seconds` | **mixed** |
+| `load.command_completion_p95` | `cfgms_command_completion_seconds` | **mixed**: empty until cfg-is/cfgms#6518 |
 | `load.config_convergence_p95` | `cfgms_config_convergence_seconds` | **mixed** |
 | `load.api_request_p95` | `cfgms_api_request_duration_seconds` | **mixed**: every caller |
 | `load.api_5xx_ratio` | `cfgms_api_requests_total` | **mixed**: every caller |

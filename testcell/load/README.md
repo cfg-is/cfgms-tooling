@@ -176,15 +176,16 @@ The load queries and the series they compare:
 
 What the drivers can and cannot feed, read from cfgms `develop`:
 
-- **`load.command_completion_p95` is empty today.** The controller records
-  `cfgms_command_completion_seconds` only for commands sent with a completion callback
+- **`load.command_completion_p95` stays empty until the product fix lands.** The
+  drivers do not feed it. The controller records `cfgms_command_completion_seconds` only
+  for commands sent with a completion callback
   (`features/controller/commands/publisher.go`: `PublishCommandWithCallback` and
-  `PublishCommandWithSignerAndCallback`; the callers are steward upgrades, batch jobs and
-  the signing-certificate push). A config push (`TriggerConfigSyncWithID` ->
-  `PublishCommandWithID`), a DNA sync (`PublishCommand`) and a script run (the
-  dispatcher's direct send) record nothing. So all three series stay `no_data` until the
-  product records completion on these paths. They never raise an alert while they have
-  never had a value.
+  `PublishCommandWithSignerAndCallback`; the callers are batch jobs, batch rollbacks,
+  steward upgrades and the signing-certificate migration). A config push
+  (`TriggerConfigSyncWithID` -> `PublishCommandWithID`), a DNA sync (`PublishCommand`) and
+  a script run (the dispatcher's direct send) record nothing. So all three series stay
+  `no_data` until cfg-is/cfgms#6518 makes the product record completion on these paths.
+  They never raise an alert while they have never had a value.
 - **`load.config_convergence_p95`** should have data: the drivers push config with
   `PUT /api/v1/stewards/{id}/config`, which writes the delivery row the convergence signal
   is measured from. Not yet seen on a live cell.
