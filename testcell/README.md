@@ -176,8 +176,9 @@ The load queries are compared inside the one load compare,
 `load/driver.py compare` (see [`load/README.md`](load/README.md#regression-baselines-criterion-6)).
 It evaluates every `load` query for the running controller revision from the
 deploy state, records each value in the baseline store, compares it with the
-previous revision's value, and folds the result into the driver's verdict and
-exit code. `baseline.py` is the library it calls; `testcell baseline list` reads
+previous revision's value, and, when the composition sets
+`load.prometheus_compare` to `enforce`, folds the result into the driver's
+verdict and exit code. `baseline.py` is the library it calls; `testcell baseline list` reads
 the store. The revision must be the full 40- or 64-digit commit id, so one
 commit is never stored under two names.
 
@@ -258,8 +259,11 @@ store once and appends one line per series (17 today).
     baseline (for example a typo in `query_params.job`).
 - Otherwise **ok**.
 
-The driver exits 3 for regression, 4 for insufficient and 0 for ok, after
-folding in its step verdict: any regression wins, then any insufficient.
+With the composition's `load.prometheus_compare` set to `enforce`, the driver
+exits 3 for regression, 4 for insufficient and 0 for ok, after folding in its
+step verdict: any regression wins, then any insufficient. With `measure`, this
+verdict is printed and the values are recorded, but the exit code is the step
+verdict's alone. With `off` (the default), the load queries are not run.
 
 ### Alerts
 

@@ -142,7 +142,7 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
 - **Authentication.** With a software authenticator in `controller_cli`, every step
   is one passkey login, which is how agent automation uses the CLI today.
 - **Compare.** `compare` is the one load compare of the cell: the driver's step
-  results and, with `load.testcell_config`, the Prometheus `load` queries
+  results and, as `load.prometheus_compare` sets, the Prometheus `load` queries
   ([Regression baselines](#regression-baselines-criterion-6)), in one verdict. For the
   steps, the candidate is the revision with the most recent result, which is the one
   running now, also after a rollback. The baseline is the other revision with at
@@ -151,17 +151,23 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
   - its p95 latency grows by more than `max_p95_ratio`; or
   - it ran on the baseline and never on the candidate.
 
+  **Small samples.** Below 20 latency samples, a nearest-rank p95 is the slowest
+  sample, so one slow call would be a regression. Once-per-cycle steps have about
+  12 to 20 samples per build. So when a side has fewer than 20 samples, its p95 is
+  taken with the single largest sample dropped: it takes two slow samples to move
+  it. From 20 samples up, it is the plain nearest-rank p95. Both sides follow the
+  same rule; each p95 line shows `n` and the rule used (`nearest-rank` or
+  `largest dropped`) for both sides. `min_samples` is unchanged.
+
   Outcomes:
-  - Each step or series regression prints a `LOAD REGRESSION` line, and the exit
+  - Each regression that counts prints a `LOAD REGRESSION` line, and the exit
     code is 3.
-  - When either part cannot be judged, it prints `LOAD INSUFFICIENT` with the
-    reasons and exits 4, never `LOAD OK`. For the steps: no step has enough
-    samples on both revisions, for example right after a deploy. For Prometheus:
-    see the rules below.
-  - `LOAD OK` and exit 0 only when both parts compared and nothing regressed.
+  - When a part that counts cannot be judged, it prints `LOAD INSUFFICIENT` with
+    the reasons and exits 4, never `LOAD OK`. For the steps: no step has enough
+    samples on both revisions, for example right after a deploy. For Prometheus
+    in `enforce`: see the rules below.
+  - Otherwise `LOAD OK` and exit 0.
   - Torn or unreadable result lines are skipped and reported as `LOAD NOTE`.
-  - Without `load.testcell_config` the Prometheus part is not run; a `LOAD NOTE`
-    says so, and the verdict is the steps' alone.
 - **Alerts.** With `--alert`, regressions raise a `warning` in the cell's alert sink
   (`load.alert_sink`, the same `alerts.jsonl` the deploy agent uses). The key is
   `load-regression:<candidate>:<baseline>` for steps and series alike, so one bad
@@ -275,7 +281,8 @@ rotating steps still move across stewards between scheduled runs. A scheduler th
 restarts the process each tick also covers a host reboot. Nothing is lost between
 ticks, because the driver keeps no state.
 
-This `compare` is the only compare the runner calls. With `load.testcell_config`, each
+This `compare` is the only compare the runner calls. With `load.prometheus_compare`
+`measure` or `enforce`, each
 tick also appends one line per Prometheus series (17 series today) to the testcell
 baseline store and reads that store once, so at a 300-second interval the store grows
 by 4,896 lines a day.
@@ -336,12 +343,23 @@ drivers run.
 
 ## Regression baselines (criterion 6)
 
-The Prometheus half of the one compare. It runs inside `driver.py compare` when the
-composition names the testcell cell config:
+The Prometheus half of the one compare. It runs inside `driver.py compare`, as the
+composition's `load.prometheus_compare` sets:
 
 ```
-"load": {..., "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json"}
+"load": {..., "prometheus_compare": "measure",
+         "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json"}
 ```
+
+| `prometheus_compare` | Prometheus part |
+|---|---|
+| `off` (the default when absent) | not queried; existing compositions do not change |
+| `measure` | queried, printed (`LOAD SERIES` lines, regressions as `LOAD NOTE prometheus: (measure) regression`) and recorded to the baseline store, and `--alert` raises its warnings. It never changes the verdict or the exit code, also when Prometheus is unreachable or every series is empty, and never pages |
+| `enforce` | part of the verdict, as in the table below |
+
+`measure` and `enforce` need `load.testcell_config`. Use `measure` while the lab
+Prometheus has no data (no observer key yet, every target down): the client-side
+compare then keeps its verdict.
 
 From that config, `compare` takes `prometheus_url`, `query_params` (`job`, `window`)
 and `state_dir`. The state dir holds the deploy state (running controller revision,
@@ -350,7 +368,7 @@ no-retry revisions), the kill switch and the baseline store `baselines.jsonl`.
 the values, and compares each series with the previous revision's value. There is no
 second compare command; `testcell baseline list` only reads the store.
 
-What the Prometheus part adds to the verdict:
+What the Prometheus part adds to the verdict in `enforce`:
 
 | Prometheus result | Verdict |
 |---|---|

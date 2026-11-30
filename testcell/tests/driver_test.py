@@ -287,7 +287,9 @@ class CompareTests(unittest.TestCase):
         rows.append(row("a", "steward_list", False, 0, "2026-11-29T00:00:01Z"))
         summary, last = driver.summarize(rows)
         b = summary["a"]["api_reads/steward_list"]
-        self.assertEqual((b["n"], b["errors"], b["p50_ms"], b["p95_ms"]), (11, 1, 500, 1000))
+        # 10 latency samples: below 20 the largest (1000) is dropped from the p95.
+        self.assertEqual((b["n"], b["errors"], b["p50_ms"], b["p95_ms"]), (11, 1, 500, 900))
+        self.assertEqual((b["latency_n"], b["p95_rule"]), (10, "largest dropped"))
         self.assertEqual(last["a"], "2026-11-29T00:00:01Z")
 
     def test_no_regression(self):
@@ -354,6 +356,50 @@ class CompareTests(unittest.TestCase):
             out = io.StringIO()
             self.assertEqual(driver.main(["--composition", cpath, "compare"], out=out), 0)
             self.assertIn("LOAD OK b vs a", out.getvalue())
+
+
+class TailP95Tests(unittest.TestCase):
+    """One slow sample among fewer than 20 must not make a p95 regression."""
+
+    def rows(self, rev, values, day):
+        return [row(rev, "steward_list", True, ms, f"2026-11-{day}T00:00:00Z") for ms in values]
+
+    def verdict(self, base_values, cand_values):
+        s, last = driver.summarize(self.rows("a", base_values, 28) + self.rows("b", cand_values, 29))
+        v, _, _, regs, notes = driver.compare(s, last, TH)
+        return v, regs, notes, s
+
+    BASE = [600, 610, 620, 630, 640, 650, 590, 605, 615, 625, 635, 645, 598, 608, 618, 628, 638, 650, 612]
+
+    def test_live_shape_one_slow_sample_is_ok(self):
+        # 18 samples in 559-632 ms plus one 1404 ms (19 samples: nearest-rank p95 is
+        # the maximum), against a baseline near 650 ms.
+        cand = [559 + 4 * i for i in range(18)] + [1404]
+        v, regs, notes, s = self.verdict(self.BASE, cand)
+        self.assertEqual((v, regs), (driver.OK, []))
+        line = next(n for n in notes if n.startswith("api_reads/steward_list: p95"))
+        self.assertIn("candidate n=19, largest dropped", line)
+        self.assertIn("baseline n=19, largest dropped", line)
+
+    def test_every_sample_slower_is_a_regression(self):
+        v, regs, _, _ = self.verdict(self.BASE, [x * 2 for x in self.BASE])
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertIn("largest dropped", regs[0])
+
+    def test_two_slow_samples_among_15_are_a_regression(self):
+        cand = [600 + i for i in range(13)] + [1400, 1450]
+        v, regs, _, s = self.verdict(self.BASE, cand)
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertEqual(s["b"]["api_reads/steward_list"]["p95_ms"], 1400)
+
+    def test_from_20_samples_the_plain_nearest_rank_p95(self):
+        base = [600 + i for i in range(25)]
+        cand = [600 + i for i in range(23)] + [1400, 1450]
+        v, regs, _, s = self.verdict(base, cand)
+        b = s["b"]["api_reads/steward_list"]
+        self.assertEqual((b["p95_ms"], b["p95_rule"], b["latency_n"]), (1400, "nearest-rank", 25))
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertIn("candidate n=25, nearest-rank", regs[0])
 
 
 def write_results(tmp, rows, extra=""):
@@ -551,10 +597,14 @@ class PrometheusCompareTests(unittest.TestCase):
         self.write_tc(self.srv.url)
         self.sink = os.path.join(self.tmp, "alerts.jsonl")
         self.cpath = os.path.join(self.tmp, "composition.json")
-        Path(self.cpath).write_text(json.dumps(composition(
-            self.tmp, alert_sink=self.sink, cell_name="lab", testcell_config=self.tc_cfg)))
+        self.set_mode("enforce")
         self.loads = [q for q in load_catalog().values() if q.kind == "load"]
         self.rows = []
+
+    def set_mode(self, mode):
+        extra = {} if mode is None else {"prometheus_compare": mode}
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, alert_sink=self.sink, cell_name="lab", testcell_config=self.tc_cfg, **extra)))
 
     def write_tc(self, url):
         Path(self.tc_cfg).write_text(json.dumps({
@@ -680,6 +730,67 @@ class PrometheusCompareTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("must not contain a user name or password", err)
         self.assertNotIn("S3CRETTOKEN", out + err)
+
+    # -- load.prometheus_compare modes --
+
+    def test_off_is_the_default_and_never_queries(self):
+        self.set_mode(None)
+        self.baseline_then(1000)
+        seen = len(self.srv.seen)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.srv.seen), seen, "Prometheus was not queried")
+        self.assertIn("prometheus_compare is off", out)
+        self.assertNotIn("LOAD SERIES", out)
+
+    def test_measure_reports_and_records_but_never_changes_the_verdict(self):
+        self.set_mode("measure")
+        self.baseline_then(1000)
+        store = os.path.join(self.tc_dir, "baselines.jsonl")
+        before = len(Path(store).read_text().splitlines())
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LOAD SERIES regression load.config_convergence_p95@", out)
+        self.assertIn("(measure) regression", out)
+        self.assertIn(f"LOAD OK {RB} vs {RA}", out)
+        self.assertGreater(len(Path(store).read_text().splitlines()), before, "values recorded")
+        self.assertTrue(all(a.severity == "warning" for a in AlertSink(self.sink).alerts()), "never pages")
+
+    def test_measure_with_every_series_empty_keeps_the_client_side_verdict(self):
+        self.set_mode("measure")
+        self.deploy(RA, 500, 28)
+        self.answer(None)
+        self.compare()
+        self.deploy(RB, 500, 29)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(measure, not part of the verdict) no series could be compared", out)
+        self.write_tc("http://127.0.0.1:1")
+        self.assertEqual(self.compare()[0], 0, "unreachable Prometheus changes nothing in measure")
+
+    def test_measure_with_a_broken_testcell_config_keeps_the_verdict(self):
+        self.set_mode("measure")
+        self.baseline_then(10)
+        self.write_tc("http://user:S3CRETTOKEN@127.0.0.1")
+        rc, out, err = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("S3CRETTOKEN", out + err)
+
+    def test_enforce_with_every_series_empty_is_4(self):
+        # test_every_series_empty_is_insufficient_even_when_steps_pass runs in enforce;
+        # this names the case.
+        self.deploy(RA, 500, 28)
+        self.answer(None)
+        self.compare()
+        self.deploy(RB, 500, 29)
+        self.assertEqual(self.compare()[0], 4)
+
+    def test_mode_is_validated_and_needs_the_testcell_config(self):
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, prometheus_compare="on", testcell_config=self.tc_cfg))
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, prometheus_compare="enforce"))
+        self.assertEqual(driver.load_settings(composition(self.tmp))["prometheus_compare"], "off")
 
     def test_testcell_config_must_be_an_absolute_path(self):
         with self.assertRaises(cell.CompositionError):

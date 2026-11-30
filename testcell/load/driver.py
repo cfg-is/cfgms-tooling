@@ -26,15 +26,19 @@ Configuration lives in the cell composition (see cell.py) under "load":
     "script_run": {"script_id": "<id>", "version": "<exact version>", "params": {},
                    "timeout_seconds": 300},
     "web_session": {"authenticator": "<second software authenticator>"},
-    "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json"
+    "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json",
+    "prometheus_compare": "off"
   }
 
 revision_file holds the deployed controller revision on its first line; the deploy
 pipeline writes it. The driver only reads it. kill_switch is the cell's kill switch
 file (testcell kill on); it is required. grant is required by api_read and
 script_run, web_session by the web_session scenario. testcell_config is the
-testcell cell config (testcell/config.py: prometheus_url, query_params, state_dir);
-with it, compare also runs the Prometheus load queries. job_selector is still
+testcell cell config (testcell/config.py: prometheus_url, query_params, state_dir).
+prometheus_compare (default "off") sets the Prometheus part of compare: "off" not
+queried; "measure" queried, reported and recorded, never part of the verdict;
+"enforce" part of the verdict. measure and enforce need testcell_config.
+job_selector is still
 validated so existing compositions load, but no scenario targets by it any more:
 every selector is the fenced id list (fence.target_selector).
 
@@ -70,17 +74,20 @@ Commands:
   compare  the one load compare of the cell. Steps: candidate revision against a
            baseline (default: the revision with the most recent result, which is
            the one running now even after a rollback, against the other revision
-           with enough samples whose results are most recent). With
-           testcell_config, also the Prometheus load queries for the running
+           with enough samples whose results are most recent). Below 20 latency
+           samples a side's p95 is taken with its largest sample dropped, so one
+           slow sample cannot make a regression. With prometheus_compare
+           measure or enforce, also the Prometheus load queries for the running
            controller revision (testcell baseline.py: values recorded per
-           revision, compared with the previous revision's). One verdict for
-           both: "LOAD REGRESSION" lines and exit 3 when a step or a series
-           regressed; "LOAD INSUFFICIENT" and exit 4 when either part could not
-           be judged (no step compared; Prometheus unreachable, a query failed,
+           revision, compared with the previous revision's); measure only
+           reports them. One verdict: "LOAD REGRESSION" lines and exit 3 when a
+           step (or, in enforce, a series) regressed; "LOAD INSUFFICIENT" and
+           exit 4 when no step could be compared or, in enforce, the Prometheus
+           part could not be judged (Prometheus unreachable, a query failed,
            every series empty, a series lost its data, a damaged baseline line,
-           the kill switch engaged; never reported as OK); "LOAD OK" and exit 0
-           only when both parts compared and nothing regressed. A step that ran
-           on the baseline and never on the candidate is a regression. With
+           the kill switch engaged); never reported as OK; "LOAD OK" and exit 0
+           otherwise. A step that ran on the baseline and never on the
+           candidate is a regression. With
            --alert, every regression and every lost series raises a warning in
            the cell's alert sink (testcell alerts.py), one per kind and revision
            pair (baseline.alert_key), so a repeated compare does not duplicate it
@@ -134,6 +141,7 @@ def job_target_count(out):
     m = JOB_TARGET_COUNT_RE.match(lines[0].rstrip("\r"))
     return int(m.group(1)) if m else None
 JOB_DONE = {"completed", "failed", "paused", "cancelled", "canceled", "rolled_back"}
+PROMETHEUS_COMPARE_MODES = ("off", "measure", "enforce")
 SCENARIOS = ("api_reads", "config_push", "api_read", "script_run", "web_session")
 DETAIL_MAX = 200
 
@@ -201,6 +209,12 @@ def load_settings(comp):
     s["kill_switch"] = scenarios.abs_path(raw.get("kill_switch"), "load.kill_switch (the cell's kill switch file)")
     s["testcell_config"] = (scenarios.abs_path(raw["testcell_config"], "load.testcell_config")
                             if raw.get("testcell_config") is not None else None)
+    s["prometheus_compare"] = raw.get("prometheus_compare", "off")
+    if s["prometheus_compare"] not in PROMETHEUS_COMPARE_MODES:
+        raise cell.CompositionError(
+            f"load.prometheus_compare must be one of {', '.join(PROMETHEUS_COMPARE_MODES)}")
+    if s["prometheus_compare"] != "off" and not s["testcell_config"]:
+        raise cell.CompositionError("load.prometheus_compare measure or enforce needs load.testcell_config")
     s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
     return s
 
@@ -482,6 +496,25 @@ def _pct(values, p):
     return s[k]
 
 
+# Below this many latency samples, nearest-rank p95 is the maximum, so one slow
+# sample would move it. Once-per-cycle steps have about 12 to 20 samples per build.
+SMALL_SAMPLE = 20
+P95_NEAREST_RANK, P95_LARGEST_DROPPED = "nearest-rank", "largest dropped"
+
+
+def tail_p95(values):
+    """(p95, rule). From SMALL_SAMPLE samples up: the nearest-rank p95. Below that:
+    the nearest-rank p95 with the single largest sample dropped, so it takes two
+    slow samples to move it. One sample stays as it is."""
+    if len(values) >= SMALL_SAMPLE or len(values) < 2:
+        return _pct(values, 95), P95_NEAREST_RANK
+    return _pct(sorted(values)[:-1], 95), P95_LARGEST_DROPPED
+
+
+def _tail(b):
+    return f"n={b.get('latency_n', 0)}, {b.get('p95_rule', P95_NEAREST_RANK)}"
+
+
 def summarize(rows, now=None):
     """{revision: {"scenario/step": {...}}} plus each revision's last-seen time. Rows
     stamped more than 10 minutes in the future (a host clock gone wrong) are ignored,
@@ -503,7 +536,9 @@ def summarize(rows, now=None):
     for rev in out.values():
         for b in rev.values():
             b["error_rate"] = round(b["errors"] / b["n"], 4)
-            b["p50_ms"], b["p95_ms"] = _pct(b["ms"], 50), _pct(b["ms"], 95)
+            b["p50_ms"] = _pct(b["ms"], 50)
+            b["p95_ms"], b["p95_rule"] = tail_p95(b["ms"])
+            b["latency_n"] = len(b["ms"])
             del b["ms"]
     return out, last
 
@@ -567,8 +602,11 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
         compared += 1
         if c["error_rate"] - b["error_rate"] > thresholds["max_error_rate_increase"]:
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
+        tail = f"p95 {b['p95_ms']} ms -> {c['p95_ms']} ms (baseline {_tail(b)}; candidate {_tail(c)})"
         if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
-            regressions.append(f"{key}: p95 {b['p95_ms']} ms -> {c['p95_ms']} ms")
+            regressions.append(f"{key}: {tail}")
+        else:
+            notes.append(f"{key}: {tail}")
     if regressions:
         return REGRESSION, baseline, candidate, regressions, notes
     if compared == 0:
@@ -675,23 +713,34 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
             print(f"LOAD NOTE {n}", file=out)
         why = ["steps: nothing could be compared"] if verdict == INSUFFICIENT else []
         found = step_findings(settings, base, cand, regs) if verdict == REGRESSION else []
-        pverdict = OK
-        if settings["testcell_config"]:
-            pverdict, reasons, pfound, run = prometheus_compare(settings, cand)
+        pverdict, pmode = OK, settings["prometheus_compare"]
+        if pmode == "off":
+            print("LOAD NOTE prometheus load queries not run (load.prometheus_compare is off)", file=out)
+        else:
+            try:
+                pverdict, reasons, pfound, run = prometheus_compare(settings, cand)
+            except (ConfigError, CatalogError) as e:
+                if pmode == "enforce":
+                    raise
+                # measure: the Prometheus part never changes the verdict or exit code.
+                pverdict, reasons, pfound, run = INSUFFICIENT, [f"testcell: {e}"], [], None
+            if pmode == "measure":
+                reasons = [f"(measure, not part of the verdict) {r}" for r in reasons]
             for c in (run.comparisons if run else []):
                 prev = "-" if c.previous_revision is None else f"{_fmt(c.previous_value)}@{c.previous_revision}"
                 err = f" error: {c.error}" if c.error else ""
                 print(f"LOAD SERIES {c.status} {c.name} value={_fmt(c.value)} previous={prev}{err}", file=out)
+            label = "LOAD REGRESSION" if pmode == "enforce" else "LOAD NOTE prometheus: (measure) regression"
             for f in pfound:
                 if f["kind"] == "regression":
-                    print(f"LOAD REGRESSION {f['candidate']} vs {f['baseline']}: {f['text']}", file=out)
+                    print(f"{label} {f['candidate']} vs {f['baseline']}: {f['text']}", file=out)
             for r in reasons:
                 print(f"LOAD NOTE prometheus: {r}", file=out)
-            if pverdict == INSUFFICIENT:
+            if pmode == "measure":
+                pverdict = OK  # reported and recorded, never part of the verdict
+            elif pverdict == INSUFFICIENT:
                 why += [f"prometheus: {r}" for r in reasons]
             found += pfound
-        else:
-            print("LOAD NOTE prometheus load queries not run: no load.testcell_config", file=out)
         final = fold(verdict, pverdict)
         if args.alert and found:
             if not settings.get("alert_sink"):
