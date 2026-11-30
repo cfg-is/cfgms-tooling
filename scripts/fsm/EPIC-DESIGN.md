@@ -490,20 +490,98 @@ the supervisor; the audit is outside this repository.
 SNAPSHOT filters (§6.2) stay. One of them needs a new input: protected paths
 (`Makefile`, `.github/**`, `.claude/**`, `go.mod`, `go.sum`, …) are rejected
 in a story run unless the story's Files In Scope lists them. An epic has no
-Files In Scope.
+Files In Scope; a plain issue that takes the owner path often has one (see
+below).
 
 **[P]** The epic has an optional section, written by Reeve with the founder
 and read from the epic's project item:
 
 ```markdown
 ## Protected Paths
-- go.mod
-- go.sum
+- `go.mod`
+- `go.sum`
 ```
 
-No section means no protected path may change. The owner cannot widen this;
-if it needs more, that is a question for the judge, who must hold it (a
-protected path is a hard gate).
+`## Protected Paths` unlocks any protected path it lists, exactly as
+written (each path in backticks, see the parser limits below).
+
+An issue that takes the owner path but was written as a story (made by
+`pipeline-helper.sh create-story` or `create-fix-issue`, or a pin issue of
+the `refresh-pins` skill) names its files under `## Files In Scope` and
+has no `## Protected Paths` section. In an owner run, `## Files In Scope`
+unlocks **only the repository-root dependency manifests**: exactly
+`go.mod`, `go.sum`, `web/package.json` and `web/package-lock.json`
+(`snapshot.FILES_IN_SCOPE_UNLOCKS`). A dependency-bump issue lists them
+there. Every other protected path (`.claude/**`, `.github/**`, `Makefile`,
+`scripts/complexity/**`, the Makefile-derived gate scripts) listed under
+Files In Scope stays refused; only `## Protected Paths` unlocks it. The
+reason: Files In Scope is in every fix issue, also one that began as an
+owner's own follow-up draft, and an owner must not be able to change the
+rules it runs under (`.claude/settings.json`, the agent definitions, the
+hooks, the workflows, the gates). A story run is not changed: it still
+allows everything its Files In Scope lists.
+
+How the allowance is built (`protected_allowlist` in `epic.py`): both
+sections are read with the story flow's parser (`supervisor.scope_allowlist`,
+the preflight's `extract_section` and `extract_scope_paths`). Each entry is
+normalised as `snapshot.filter_entries` does (stripped, each leading `./`
+removed, so `./go.mod` is `go.mod`). A Files In Scope entry is kept only
+when the normalised path is one of the four manifests. The match is exact
+and root-relative: `sub/go.mod` is not unlocked by it, and it needs no
+unlock, because `PROTECTED_GLOBS` names only the root `go.mod`, `go.sum`
+and `web/package*.json` (a pattern without `**` matches only a path with
+the same number of `/`). Then only paths that are protected
+(`PROTECTED_GLOBS` plus the run's gate scripts) are kept, each once, so
+`session.json` `protected_paths` lists only the protected paths the run
+unlocked, not an unprotected path such as `src/a.go`. (Owner run
+`epic-6512`, a pin issue that listed `go.mod` and `go.sum` under Files In
+Scope, ended `FAILED(owner_blocked)` because only Protected Paths was read.)
+
+What the allowance cannot do:
+
+- It is read once, at launch, from the project item, and kept in the run's
+  state (`session.json` `protected_paths` shows it to the owner). A resume
+  restores it from `state.jsonl`; nothing reads the body again. A later
+  edit of the issue does not widen a running run (tested). A wider list
+  needs a new run.
+- `snapshot.filter_entries` allows only an exact path. A glob or a
+  directory in either section allows nothing (the parser drops most such
+  entries, and the filter does not match a path to them).
+- A path under `.git`, a gitlink change, a symlink that leaves the
+  repository and a credential-like file name are separate checks that run
+  before the allowlist: no section can allow them (tested).
+- `.gitignore`, `.gitattributes`, `.gitmodules`, `CODEOWNERS` and
+  `docs/CODEOWNERS` can never be unlocked: the parser does not read a path
+  with none of its known extensions (only `Makefile`, `Dockerfile*` and
+  `.nancy-ignore` are named), so no section can list them (tested).
+- A path without backticks is read only when it has a `/` and a known
+  extension: a bare `- go.mod` is not read, a bare `- web/package.json` is.
+
+Known limits of the section parser (not fixed here):
+
+- A `## ` heading inside a code fence counts as a section heading
+  (`SECTION_RE` in `po-cycle-preflight.py`), so a fenced example can start
+  or end a section.
+- A list line that names a path to forbid it still lists it:
+  "Do NOT touch `go.mod`." under Files In Scope unlocks `go.mod`.
+
+A refused path is reported in `rejected.md` as "protected path not listed
+under `## Protected Paths` or `## Files In Scope` of the issue as it was
+read at launch" (`epic.PROTECTED_REASON`; a story run keeps its own text).
+
+With neither section, no protected path may change. The owner cannot widen
+this; if it needs more, that is a question for the judge, who must hold it
+(a protected path is a hard gate).
+
+**The notes folder.** `/memory/` takes only Markdown notes: `memory-sync.py`
+saves `README.md` and `areas|held/**/*.md` and refuses every other path
+(`path_not_allowed`), so a patch saved there makes every `notes-sync` end
+`NOTES_SYNC_ATTENTION ... refused=<n>` until a person removes it. The
+first-turn prompt (`devcontainer/fsm/prompts/epic.md`) tells the owner
+that, and that unfinished work stays in `/workspace` (committed, or on a
+local branch): `/workspace` is a host folder of the run, mounted in every
+owner container of the run, so it outlives a container restart and a
+resume; `/tmp` in the container does not.
 
 **Private text** **[P]** (`PrivateText` in `epic.py`). At every submit the
 supervisor compares the normalised content of the canon and memory files
@@ -583,8 +661,9 @@ owner that wants to leak.
   the story cycle holds such issues (the story dispatch gives them `hold`
   and nothing starts an owner).
   **Limits:** the issue body is the spec as for an epic: the owner prompt
-  works to a `## Goal` and to success criteria, and reads `## Protected
-  Paths`; a body without them gives the owner only what is there (a body
+  works to a `## Goal` and to success criteria, and the run takes its
+  protected-path allowance from `## Protected Paths` and, for the root
+  dependency manifests only, `## Files In Scope` (section 7); a body without them gives the owner only what is there (a body
   with no Goal: the criteria are the whole job; with neither, the owner has
   no stated proof of done). The `epic` label stays on the issue after the
   run. Once the ended run's directory is collected (runindex `gc`), an open
@@ -715,7 +794,8 @@ runtime, fake GitHub): the slice state machine; the owner container, its
 turns, the event queue and the idle rule; `slice-submit` and the epic prompt;
 the epic driver (snapshot, filters, private-text rule, validation, sync,
 publish, later rounds, moved branches, restart); the LANDING watcher and the
-result files; the launch path, the `## Protected Paths` input, follow-ups as
+result files; the launch path, the `## Protected Paths` and `## Files In
+Scope` input, follow-ups as
 deferred fix issues, run index support; Docker or Podman as the runtime.
 
 Not built: the owner's read-only GitHub token; a WIP draft of a failed run's

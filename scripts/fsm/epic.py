@@ -220,14 +220,41 @@ def quarantine_memory_git(memory_dir):
     return r.returncode, line[:300]
 
 
-def protected_allowlist(tooling_root, body):
-    """Paths of the epic's `## Protected Paths` section (design §7)."""
+#: The violation text for a protected path that the run's allowlist does not
+#: name (rejected.md, read by the owner).
+PROTECTED_REASON = ("protected path not listed under `## Protected Paths` or "
+                    "`## Files In Scope` of the issue as it was read at launch")
+
+
+def protected_allowlist(tooling_root, body, extra_protected=()):
+    """The protected paths an owner run may change (design §7), each once:
+    every protected path of the body's `## Protected Paths` section, then
+    each path of its `## Files In Scope` section that is one of
+    `snapshot.FILES_IN_SCOPE_UNLOCKS` (the root dependency manifests; a
+    dependency-bump issue lists them there). Files In Scope unlocks nothing
+    else: an owner must not be able to change the rules it runs under.
+    Both sections are read with the story flow's parser. Entries are
+    normalised as `snapshot.filter_entries` does (`./go.mod` is `go.mod`),
+    and only paths that are protected (`snapshot.PROTECTED_GLOBS` plus
+    `extra_protected`, the run's gate scripts) are kept, so the list is what
+    the run unlocked. `filter_entries` allows only an exact path: a glob or
+    a directory allows nothing, and the checks for `.git`, gitlinks,
+    symlinks and credential-like names come before the allowlist."""
     try:
         pf = sup._load_preflight(tooling_root)
         section = pf.extract_section(body or "", "Protected Paths")
-        return pf.extract_scope_paths(section) if section else []
+        named = pf.extract_scope_paths(section) if section else []
     except Exception:
-        return []
+        named = []
+    in_scope = [p for p in sup.scope_allowlist(tooling_root, body)
+                if snapshot.normalize_allow_path(p) in snapshot.FILES_IN_SCOPE_UNLOCKS]
+    protected = tuple(snapshot.PROTECTED_GLOBS) + tuple(extra_protected)
+    out = []
+    for path in list(named) + in_scope:
+        path = snapshot.normalize_allow_path(path)
+        if path and path not in out and snapshot.is_protected(path, protected):
+            out.append(path)
+    return out
 
 
 def parse_agent_definition(text):
@@ -628,10 +655,14 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("base_branch_missing")
         title, body = item.get("title", ""), item.get("body", "")
         x["title"] = title
-        x["allowlist"] = protected_allowlist(self.svc.tooling_root, body)
+        # Read once, here. The list is kept in the run's state (ctx.extra)
+        # and a resume restores it from state.jsonl; nothing reads the item
+        # body again, so a later edit of the issue does not widen this run.
         x["gate_scripts"] = snapshot.makefile_gate_scripts(
             self.repo.git("cat-file", "blob", f"{develop}:Makefile", check=False)
             .stdout.decode("utf-8", "replace"))
+        x["allowlist"] = protected_allowlist(self.svc.tooling_root, body,
+                                             extra_protected=x["gate_scripts"])
         snapshot.materialize_workspace(self.repo, self.run.path, self.run.workspace, develop,
                                        develop, p["branch"], publish.PUBLIC_URL,
                                        populate=self.tooling_populate(develop))
@@ -894,7 +925,8 @@ class EpicSupervisor(sup.Supervisor):
         try:
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace, base_tree,
                                      allowlist=self.x.get("allowlist", []),
-                                     extra_protected=self.x.get("gate_scripts", []))
+                                     extra_protected=self.x.get("gate_scripts", []),
+                                     protected_reason=PROTECTED_REASON)
         except snapshot.SnapshotTooLarge as exc:
             self.write_rejected(n, "Snapshot refused", [f"- {exc}", "",
                                 "Remove build output and large generated files from the workspace."])
@@ -1039,7 +1071,8 @@ class EpicSupervisor(sup.Supervisor):
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace,
                                      self.repo.tree_of(parent_commit),
                                      allowlist=self.x.get("allowlist", []),
-                                     extra_protected=self.x.get("gate_scripts", []))
+                                     extra_protected=self.x.get("gate_scripts", []),
+                                     protected_reason=PROTECTED_REASON)
         except snapshot.SnapshotTooLarge:
             return False
         return snap.tree == tree
