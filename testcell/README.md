@@ -150,11 +150,16 @@ when the whole cluster ran the revision, not when the rollout started.
 
 - Nodes off the revision or too few nodes: exit 1, the state is unchanged, and
   the message says the nodes have not converged, with the query value.
-- Prometheus cannot be read, or returns no data: exit 1, the state is unchanged,
-  and the message says Prometheus could not be read.
+- Prometheus cannot be read: exit 1, the state is unchanged, and the message
+  says Prometheus could not be read. An answer with no data is refused the same
+  way, with a message that says so.
 - The guard holds in both modes; `measure` does not relax it.
+- `query_params.expected_controllers` must be at least 1 (exit 2 otherwise): with
+  0, a cell where no node reports at all (a wrong `job` label, a stopped scrape)
+  would read as converged.
 - The revision must be a full 40-character lowercase hex commit id (exit 2
-  otherwise), and an engaged kill switch exits 3 before Prometheus is read.
+  otherwise). The kill switch is read before Prometheus and again right before
+  the write; engaged either time, it exits 3 and nothing is stamped.
 
 `deploy running show [--json]` prints the running revisions and start times.
 
@@ -173,14 +178,22 @@ deploy gate uses this check for the real stewards.
 - **Connected** means `connection_state` is `connected`, or `status` is `active`
   and the last heartbeat is at most `--max-heartbeat-age` seconds old (default 90:
   the controller's 60 s steward offline timeout plus its 30 s durable write
-  interval). The second form is needed because the session registry is per
-  controller node: a steward attached to another node reads `disconnected`.
+  interval; at most 3600, and it must be finite, or exit 2). The second form is
+  needed because the session registry is per controller node: a steward attached
+  to another node reads `disconnected`. A `last_seen` more than 30 s ahead of the
+  host's clock is unreadable and down, whatever `connection_state` says.
 - **Fail closed.** A controller call that fails or times out, output that is
   empty, malformed or partial, and a nonzero exit are failures that say what
   failed. A declared steward missing from the answer is unknown to the controller
   and is down; a clean "matched no stewards" means every declared steward is
   unknown. A steward listed twice with different states is ambiguous and is down.
   A row for an ID that is not declared is ignored and never named.
+- **Controller text.** The check's errors and reasons are fixed text (for example
+  "controller status call failed (exit 1)"). Controller stderr and per-steward
+  error strings, which can carry tenant paths and host names, appear only in the
+  human report as `controller said: ...`, with escape sequences and control
+  characters stripped, undeclared steward IDs replaced and the text clipped to 200
+  characters. They never go into an alert's title or evidence.
 - **Modes.** `measure` never blocks (exit 0) and its alert is capped at
   `warning`; `enforce` blocks (exit 1) and may page. `--alert` raises one alert in
   the sink naming the down stewards and the revision (`--revision`, default the

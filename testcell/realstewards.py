@@ -46,12 +46,21 @@ is empty, malformed or does not cover every declared steward never reads as "all
 up". A declared steward missing from the answer is unknown to the controller and
 is down; a clean "matched no stewards" means every declared steward is unknown.
 A steward listed twice with different states is ambiguous and is down. A row for
-an ID that is not declared is ignored and never named.
+an ID that is not declared is ignored and never named. A last_seen more than
+FUTURE_SKEW_TOLERANCE_S (30 s) ahead of this host's clock is unreadable, never
+fresh, and max_heartbeat_age is capped at MAX_HEARTBEAT_AGE_CAP_S (3600 s).
+
+Controller text (stderr, per-entry error strings) can carry tenant paths, host
+names and control characters. It never goes into an alert: the check's errors and
+reasons are fixed text, and the controller text is kept apart as "detail" for the
+human report, with escape sequences and control characters stripped, undeclared
+steward IDs replaced, and clipped to DETAIL_MAX (200) characters.
 """
 
 from __future__ import annotations
 
 import json
+import math
 import re
 from datetime import datetime, timezone
 
@@ -59,9 +68,29 @@ from cell import STEWARD_ID_RE, RuntimeFailure, run_cli  # load/cell.py
 from fence import target_selector  # load/fence.py
 
 DEFAULT_MAX_HEARTBEAT_AGE_S = 90
+# --max-heartbeat-age above this is refused: a looser bound would count a steward
+# that stopped heartbeating long ago as connected.
+MAX_HEARTBEAT_AGE_CAP_S = 3600
+# A last_seen further ahead of this host's clock than this is not believed: a
+# heartbeat from the future (clock skew, a corrupt record) is unreadable, never fresh.
+FUTURE_SKEW_TOLERANCE_S = 30
+# Controller text (stderr, per-entry errors) is shown only in the human report,
+# redacted and clipped to this; it never goes into an alert.
+DETAIL_MAX = 200
 _ID_TOKEN_RE = re.compile(r"steward-[A-Za-z0-9-]{1,120}")
 _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
-MAX_TEXT = 300
+_ANSI_RE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[@-Z\\-_])")
+_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+_WORD_RE = re.compile(r"^[a-z][a-z_-]{0,31}$")   # status and connection_state values
+
+
+def heartbeat_age_problem(value) -> str | None:
+    """None when value is a usable --max-heartbeat-age, else why not."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool) or not math.isfinite(value):
+        return "--max-heartbeat-age must be a finite number of seconds"
+    if not 0 < value <= MAX_HEARTBEAT_AGE_CAP_S:
+        return f"--max-heartbeat-age must be more than 0 and at most {MAX_HEARTBEAT_AGE_CAP_S} seconds"
+    return None
 
 
 def parse_time(value) -> datetime | None:
@@ -81,11 +110,22 @@ def parse_time(value) -> datetime | None:
     return None if t.year <= 1 else t
 
 
-def _redact(text: str, declared: set[str]) -> str:
-    """Controller text with any steward ID that is not declared replaced, cut short."""
-    text = " ".join(str(text).split())
+def clean_detail(text, declared: set[str]) -> str:
+    """Controller text for the human report only: escape sequences and control
+    characters removed, steward IDs that are not declared replaced, clipped."""
+    text = _ANSI_RE.sub("", str(text))
+    text = _CONTROL_RE.sub(" ", text)
+    text = " ".join(text.split())
     text = _ID_TOKEN_RE.sub(lambda m: m.group(0) if m.group(0) in declared else "steward-<undeclared>", text)
-    return text[:MAX_TEXT]
+    return text[:DETAIL_MAX]
+
+
+def _word(value) -> str | None:
+    """A status or connection_state value as the controller sends it, or None. Any
+    other text is not passed through: it would reach the report and the alert."""
+    if value is None:
+        return None
+    return value if isinstance(value, str) and _WORD_RE.match(value) else "unrecognized"
 
 
 def _key_id(key) -> str | None:
@@ -95,16 +135,22 @@ def _key_id(key) -> str | None:
 
 
 def _row(sid: str, data: dict, now: datetime, max_age: float) -> dict:
+    conn, status = _word(data.get("connection_state")), _word(data.get("status"))
     last = parse_time(data.get("last_seen"))
-    age = None if last is None else max(0.0, (now - last).total_seconds())
-    conn = data.get("connection_state")
-    status = data.get("status")
-    connected = conn == "connected" or (status == "active" and age is not None and age <= max_age)
-    return {"steward_id": sid, "connected": connected,
-            "connection_state": conn if isinstance(conn, str) else None,
-            "status": status if isinstance(status, str) else None,
-            "last_seen": data.get("last_seen") if last is not None else None,
-            "heartbeat_age_s": None if age is None else int(age)}
+    row = {"steward_id": sid, "connection_state": conn, "status": status, "last_seen": None,
+           "heartbeat_age_s": None}
+    if last is not None:
+        ahead = (last - now).total_seconds()
+        if ahead > FUTURE_SKEW_TOLERANCE_S:
+            row.update(connected=False, unreadable=True,
+                       error=f"last heartbeat time is more than {FUTURE_SKEW_TOLERANCE_S}s in the future")
+            return row
+        age = max(0.0, -ahead)   # within the tolerance ahead: treated as just now
+        row["last_seen"] = last.strftime("%Y-%m-%dT%H:%M:%SZ")
+        row["heartbeat_age_s"] = int(age)
+    age = row["heartbeat_age_s"]
+    row["connected"] = conn == "connected" or (status == "active" and age is not None and age <= max_age)
+    return row
 
 
 def _parse_entries(stdout: str, declared: set[str], now: datetime, max_age: float):
@@ -126,10 +172,13 @@ def _parse_entries(stdout: str, declared: set[str], now: datetime, max_age: floa
             continue  # never reported, never named
         if entry.get("success") is True and isinstance(data, dict) and data.get("id") == sid:
             row = _row(sid, data, now, max_age)
-        else:
-            why = entry.get("error") if entry.get("success") is not True else "entry has no steward data"
+        elif entry.get("success") is True:
             row = {"steward_id": sid, "connected": False, "unreadable": True,
-                   "error": _redact(why or "entry reports no success", declared)}
+                   "error": "the controller entry has no steward data"}
+        else:
+            row = {"steward_id": sid, "connected": False, "unreadable": True,
+                   "error": "the controller reported a failed read",
+                   "detail": clean_detail(entry.get("error") or "", declared)}
         rows.setdefault(sid, []).append(row)
     return rows
 
@@ -141,14 +190,20 @@ def _state_of(row: dict) -> tuple:
 
 def check(comp: dict, runner, now: datetime | None = None,
           max_age: float = DEFAULT_MAX_HEARTBEAT_AGE_S) -> dict:
-    """{"declared": [...], "down": [row, ...], "error": str|None, "passed": bool}.
+    """{"declared", "down", "error", "detail", "passed"}.
 
     Every declared real steward that is not connected, or whose state cannot be
-    read, is one row of "down" with a "reason". "error" says what failed in the
-    controller call itself; passed is True only with no error and nothing down."""
+    read, is one row of "down" with a "reason". "error" is a fixed description of
+    what failed in the controller call itself; "detail" is the cleaned controller
+    text behind it, for the human report only. passed is True only with no error
+    and nothing down. Every field except "detail" (and a row's "detail") is built
+    from fixed text and validated controller fields, so it may go into an alert."""
+    problem = heartbeat_age_problem(max_age)
+    if problem:
+        raise ValueError(problem)
     declared_list = list(comp.get("real_stewards") or [])
     declared = set(declared_list)
-    out = {"declared": declared_list, "down": [], "error": None, "passed": True}
+    out = {"declared": declared_list, "down": [], "error": None, "detail": None, "passed": True}
     if not declared_list:
         return out
     if not all(isinstance(s, str) and STEWARD_ID_RE.fullmatch(s) for s in declared_list):
@@ -158,8 +213,8 @@ def check(comp: dict, runner, now: datetime | None = None,
     now = now or datetime.now(timezone.utc)
     args = list(comp["controller_cli"]) + ["steward", "status", target_selector(declared_list), "--json"]
 
-    def all_unreadable(why):
-        out["error"] = why
+    def all_unreadable(why, detail=None):
+        out["error"], out["detail"] = why, detail
         out["down"] = [{"steward_id": s, "connected": False, "unreadable": True, "error": why,
                         "reason": f"state cannot be read: {why}"} for s in declared_list]
         out["passed"] = False
@@ -167,10 +222,10 @@ def check(comp: dict, runner, now: datetime | None = None,
 
     try:
         r = run_cli(runner, args)
-    except RuntimeFailure as e:
-        return all_unreadable(str(e))
+    except RuntimeFailure:
+        return all_unreadable("controller status call timed out")
     except OSError as e:
-        return all_unreadable(f"controller CLI could not be run: {type(e).__name__}")
+        return all_unreadable(f"controller CLI could not be run ({type(e).__name__})")
     stdout, stderr = r.stdout or "", r.stderr or ""
     rows = None
     if stdout.strip():
@@ -178,19 +233,22 @@ def check(comp: dict, runner, now: datetime | None = None,
             rows = _parse_entries(stdout, declared, now, max_age)
         except (ValueError, AttributeError, TypeError) as e:
             if r.returncode == 0:
-                return all_unreadable(f"controller status output was not the expected JSON ({e})")
+                return all_unreadable("controller status output was not the expected JSON",
+                                      clean_detail(e, declared))
     if rows is None:
         if r.returncode == 0:
             return all_unreadable("controller status answered with empty output")
-        msg = _redact(stderr or stdout or "", declared)
-        if "matched no stewards" in msg:
+        detail = clean_detail(stderr or stdout or "", declared)
+        # Read on the raw text: a long id: selector in the message would push the
+        # phrase past the clipped detail.
+        if "matched no stewards" in " ".join((stderr or stdout).split()):
             rows = {}   # a clean answer: none of the declared stewards is known
         else:
-            return all_unreadable(f"controller status failed (exit {r.returncode}): {msg}")
+            return all_unreadable(f"controller status call failed (exit {r.returncode})", detail)
     elif r.returncode != 0:
         # The JSON names per-steward failures; the exit code still fails the check.
-        out["error"] = (f"controller status exited {r.returncode}: "
-                        f"{_redact(stderr, declared) or 'one or more steward reads failed'}")
+        out["error"] = f"controller status call failed (exit {r.returncode})"
+        out["detail"] = clean_detail(stderr, declared) or None
 
     for sid in declared_list:
         got = rows.get(sid)
@@ -214,6 +272,16 @@ def check(comp: dict, runner, now: datetime | None = None,
     return out
 
 
+def alert_rows(down: list[dict]) -> list[dict]:
+    """The down rows without controller text, for an alert's evidence."""
+    def strip(row):
+        r = {k: v for k, v in row.items() if k != "detail"}
+        if "rows" in r:
+            r["rows"] = [strip(x) for x in r["rows"]]
+        return r
+    return [strip(r) for r in down]
+
+
 def describe(row: dict) -> str:
     """One line for a down steward: its id, why, and what the controller said."""
     parts = [row["steward_id"], row["reason"]]
@@ -225,6 +293,8 @@ def describe(row: dict) -> str:
         parts.append(f"status={row['status']}")
     if row.get("connection_state"):
         parts.append(f"connection={row['connection_state']}")
+    if row.get("detail"):
+        parts.append(f"controller said: {row['detail']}")
     if row.get("ambiguous"):
         for x in row["rows"]:
             parts.append("[" + ", ".join(f"{k}={x.get(k)}" for k in

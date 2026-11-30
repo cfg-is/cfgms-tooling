@@ -362,6 +362,17 @@ def cmd_deploy_running_set(args) -> int:
     query = load_catalog()[CONVERGED_QUERY]
     params = dict(cfg.query_params)
     params["revision"] = args.revision
+    # With expected_controllers 0 the query is 0 when no node reports at all (a
+    # wrong job label, a scrape that stopped), and the stamp would go through.
+    try:
+        expected = int(str(params.get("expected_controllers", "")))
+    except ValueError:
+        expected = 0
+    if expected < 1:
+        print("testcell: query_params.expected_controllers must be an integer of at least 1 "
+              "for deploy running set; with 0, a cell where no controller node reports would "
+              "read as converged", file=sys.stderr)
+        return EXIT_USAGE
     # The guard holds in every mode: a running revision stamped before the
     # rollout converged would make load windows that still hold the previous
     # revision's traffic count as mature (load/driver.py).
@@ -380,6 +391,12 @@ def cmd_deploy_running_set(args) -> int:
               f"missing short of expected_controllers={params.get('expected_controllers')}; "
               "0 is converged)", file=sys.stderr)
         return EXIT_FAIL
+    # Read the switch again right before the write: it may have been engaged while
+    # Prometheus was read.
+    reason = KillSwitch(cfg.kill_switch_path).probe()
+    if reason:
+        print(f"testcell: {reason}; the running revision is not changed", file=sys.stderr)
+        return EXIT_KILLED
     state = DeployState(cfg.state_path)
     state.set_running(args.component, args.revision)
     since = state.load()["running"][args.component]["since"]
@@ -409,8 +426,9 @@ def cmd_deploy_stewards(args) -> int:
         print("testcell: --revision must be a full 40-character lowercase hex commit id",
               file=sys.stderr)
         return EXIT_USAGE
-    if not args.max_heartbeat_age > 0:
-        print("testcell: --max-heartbeat-age must be a positive number of seconds", file=sys.stderr)
+    problem = realstewards.heartbeat_age_problem(args.max_heartbeat_age)
+    if problem:
+        print(f"testcell: {problem}", file=sys.stderr)
         return EXIT_USAGE
     cfg = load_config(args.config)
     # Read before the composition or the controller: an engaged switch makes no call.
@@ -429,8 +447,11 @@ def cmd_deploy_stewards(args) -> int:
     blocking = not passed and cfg.mode == "enforce"
     report = {"check": "deploy.real_stewards", "cell": cfg.cell, "mode": cfg.mode,
               "revision": revision, "passed": passed, "blocking": blocking,
-              "declared": res["declared"], "down": res["down"], "error": res["error"]}
+              "declared": res["declared"], "down": res["down"], "error": res["error"],
+              "detail": res["detail"]}
     if args.alert and not passed:
+        # No controller text in the alert: res["error"] and the reasons are fixed
+        # text, and alert_rows drops each row's "detail".
         down = [d["steward_id"] for d in res["down"]]
         title = ("real stewards not connected after deploy: " + ", ".join(down) if down
                  else f"real steward check failed: {res['error']}")
@@ -438,8 +459,8 @@ def cmd_deploy_stewards(args) -> int:
             key=f"{cfg.cell}:deploy.real_stewards:{revision or ''}", cell=cfg.cell,
             severity=cap_severity(cfg.mode, "page"), source="check:deploy.real_stewards",
             title=title[:400], revisions=[revision] if revision else [],
-            evidence={"down": res["down"], "error": res["error"], "mode": cfg.mode,
-                      "revision": revision})
+            evidence={"down": realstewards.alert_rows(res["down"]), "error": res["error"],
+                      "mode": cfg.mode, "revision": revision})
     if args.json:
         _print_json(report)
     else:
@@ -454,6 +475,8 @@ def cmd_deploy_stewards(args) -> int:
             print(f"{mark:<5} real stewards not back  revision={rev}  [{cfg.mode}]")
             if res["error"]:
                 print(f"error: {res['error']}")
+            if res["detail"]:
+                print(f"controller said: {res['detail']}")
             for row in res["down"]:
                 print("DOWN  " + realstewards.describe(row))
     return EXIT_FAIL if blocking else EXIT_OK
@@ -546,8 +569,8 @@ def build_parser() -> argparse.ArgumentParser:
                     "(default: the running controller revision)")
     st.add_argument("--alert", action="store_true", help="raise an alert when the check fails")
     st.add_argument("--max-heartbeat-age", type=float, default=90,
-                    help="seconds; an active steward attached to another controller node counts "
-                    "as connected while its last heartbeat is this recent (default 90)")
+                    help="seconds, at most 3600; an active steward attached to another controller "
+                    "node counts as connected while its last heartbeat is this recent (default 90)")
     st.add_argument("--json", action="store_true")
     st.set_defaults(fn=cmd_deploy_stewards)
     return p

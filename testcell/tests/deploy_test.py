@@ -20,10 +20,11 @@ _TESTS = Path(__file__).resolve().parent
 sys.path.insert(0, str(_TESTS.parent))
 sys.path.insert(1, str(_TESTS))
 
-import testcell  # noqa: E402
+import testcell  # noqa: E402  (first: it puts load/ on the path)
+import realstewards  # noqa: E402
 from alerts import AlertSink  # noqa: E402
 from cell_test import BASE  # noqa: E402  (a valid example composition)
-from cellstate import DeployState  # noqa: E402
+from cellstate import DeployState, KillSwitch  # noqa: E402
 from queries import load_catalog  # noqa: E402
 from queries_test import PromServer  # noqa: E402  (a real HTTP server with canned answers)
 
@@ -35,7 +36,7 @@ NOW = datetime.now(timezone.utc)
 
 
 def iso(age_s):
-    return (NOW - timedelta(seconds=age_s)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    return (datetime.now(timezone.utc) - timedelta(seconds=age_s)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 
 def entry(sid, connection="connected", status="active", age=5, host="vhost-1"):
@@ -164,6 +165,50 @@ class RunningSetTest(Base):
         self.assertEqual(self.srv.seen, [])
         self.assertEqual(self.state.load()["running"], {})
 
+    def test_no_data_is_refused_and_state_unchanged(self):
+        self.state.set_running("controller", OLD)
+        before = self.state.load()
+        self.srv.vector(self.converged_query())  # a successful answer with no series
+        rc, _, err = self.set_running()
+        self.assertEqual(rc, 1)
+        self.assertEqual(self.state.load(), before)
+        self.assertIn("no data", err)
+
+    def test_expected_controllers_below_one_exits_2(self):
+        for value in (0, "0", -1, "x", None):
+            with self.subTest(value=value):
+                cfg = json.loads(self.cfg.read_text(encoding="utf-8"))
+                if value is None:
+                    del cfg["query_params"]["expected_controllers"]
+                else:
+                    cfg["query_params"]["expected_controllers"] = value
+                self.cfg.write_text(json.dumps(cfg), encoding="utf-8")
+                rc, _, err = self.set_running()
+                self.assertEqual(rc, 2)
+                self.assertIn("expected_controllers", err)
+        self.assertEqual(self.srv.seen, [], "nothing is asked of Prometheus")
+        self.assertEqual(self.state.load()["running"], {})
+
+    def test_kill_switch_engaged_during_the_convergence_check_stops_the_write(self):
+        self.srv.vector(self.converged_query(), 0)
+        switch = KillSwitch(self.d / "state" / "KILL")
+        real = testcell.Prometheus
+
+        class EngagingProm(real):
+            def query_value(self, promql, at=None):
+                value = super().query_value(promql, at=at)
+                switch.engage("ops-owner", "engaged while Prometheus was read")
+                return value
+        testcell.Prometheus = EngagingProm
+        try:
+            rc, _, err = self.set_running()
+        finally:
+            testcell.Prometheus = real
+        self.assertEqual(len(self.srv.seen), 1, "the convergence check ran")
+        self.assertEqual(rc, 3)
+        self.assertEqual(self.state.load()["running"], {})
+        self.assertIn("kill switch", err)
+
     def test_show_with_nothing_recorded(self):
         rc, out, _ = self.run_cli("deploy", "running", "show")
         self.assertEqual(rc, 0)
@@ -273,6 +318,95 @@ class StewardsTest(Base):
                                 "--max-heartbeat-age", "30")
         self.assertEqual(list(self.down(rep)), [B], "the age bound is the flag's")
 
+    def future(self, seconds, sid=B):
+        e = entry(sid)
+        t = datetime.now(timezone.utc) + timedelta(seconds=seconds)
+        e["payload"]["data"]["last_seen"] = t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        return e
+
+    def test_heartbeat_from_the_future_is_down(self):
+        year_9999 = entry(B)
+        year_9999["payload"]["data"]["last_seen"] = "9999-12-31T23:59:59Z"
+        for name, row in (("+1 year", self.future(365 * 86400)), ("year 9999", year_9999),
+                          ("just past the tolerance", self.future(realstewards.FUTURE_SKEW_TOLERANCE_S + 15))):
+            with self.subTest(name):
+                # connection_state is "connected": the future time alone makes it down.
+                rc, rep, _ = self.check(FakeController.entries(entry(A), row))
+                self.assertFalse(rep["passed"])
+                self.assertEqual(list(self.down(rep)), [B])
+                self.assertIn("in the future", self.down(rep)[B]["reason"])
+                self.assertIsNone(self.down(rep)[B]["heartbeat_age_s"])
+
+    def test_heartbeat_slightly_ahead_is_still_connected(self):
+        rc, rep, _ = self.check(FakeController.entries(entry(A), self.future(10)))
+        self.assertTrue(rep["passed"])
+        # Not connected on this node, active, 10 s ahead: within the tolerance, counts as fresh.
+        ahead = self.future(10)
+        ahead["payload"]["data"]["connection_state"] = "disconnected"
+        rc, rep, _ = self.check(FakeController.entries(entry(A), ahead))
+        self.assertTrue(rep["passed"])
+
+    def test_future_check_is_not_a_no_op(self):
+        # Active but disconnected on this node with a far-future heartbeat: without the
+        # future check its age would clamp to 0 and it would read as fresh.
+        far = self.future(365 * 86400)
+        far["payload"]["data"]["connection_state"] = "disconnected"
+        rc, rep, _ = self.check(FakeController.entries(entry(A), far))
+        self.assertEqual(list(self.down(rep)), [B])
+        self.assertTrue(self.down(rep)[B]["unreadable"])
+
+    def test_max_heartbeat_age_must_be_finite_and_capped(self):
+        testcell.CLI_RUNNER = ctl = FakeController.entries(entry(A), entry(B))
+        for bad in ("inf", "nan", "1e12", "3601", "0", "-5"):
+            with self.subTest(bad=bad):
+                rc, _, err = self.run_cli("deploy", "stewards", "--composition", str(self.comp),
+                                          "--max-heartbeat-age", bad)
+                self.assertEqual(rc, 2)
+                self.assertIn("--max-heartbeat-age", err)
+        self.assertEqual(ctl.calls, [])
+        rc, _, _ = self.run_cli("deploy", "stewards", "--composition", str(self.comp),
+                                "--max-heartbeat-age", "3600")
+        self.assertEqual(rc, 0)
+
+    def test_controller_text_is_cleaned_in_the_report_and_absent_from_the_alert(self):
+        stderr = ("\x1b[31mError:\x1b[0m tenant root/msp-a/client-1 host vhost-secret-1 "
+                  f"{UNDECLARED} \x07bell\x00nul " + "x" * 400)
+        ctl = FakeController(rc=1, stderr=stderr)
+        testcell.CLI_RUNNER = ctl
+        rc, out, err = self.run_cli("deploy", "stewards", "--composition", str(self.comp),
+                                    "--revision", REV, "--alert")
+        said = [ln for ln in out.splitlines() if ln.startswith("controller said: ")]
+        self.assertEqual(len(said), 1)
+        detail = said[0][len("controller said: "):]
+        self.assertLessEqual(len(detail), realstewards.DETAIL_MAX)
+        self.assertNotIn("\x1b", out)
+        self.assertNotIn("[31m", out)
+        self.assertFalse(any(ord(c) < 32 or 0x7f <= ord(c) <= 0x9f for c in out if c != "\n"))
+        self.assertNotIn(UNDECLARED, out)
+        alert = AlertSink(self.d / "state" / "alerts.jsonl").alerts()[0]
+        blob = json.dumps(alert.to_dict())
+        for leaked in ("msp-a", "vhost-secret", "Error", "bell", "xxxx", UNDECLARED):
+            self.assertNotIn(leaked, blob)
+        self.assertEqual(alert.evidence["error"], "controller status call failed (exit 1)")
+
+    def test_per_entry_error_text_is_absent_from_the_alert(self):
+        failed = {"key": f"vhost-secret-2#{B}", "success": False,
+                  "error": "API request failed: 500 tenant root/msp-a \x1b[2J"}
+        testcell.CLI_RUNNER = FakeController.entries(entry(A), failed, rc=1, stderr="Error: x")
+        rc, out, _ = self.run_cli("deploy", "stewards", "--composition", str(self.comp),
+                                  "--revision", REV, "--alert")
+        self.assertIn("msp-a", out, "the human report keeps the cleaned controller text")
+        self.assertNotIn("\x1b", out)
+        blob = json.dumps(AlertSink(self.d / "state" / "alerts.jsonl").alerts()[0].to_dict())
+        self.assertNotIn("msp-a", blob)
+        self.assertNotIn("vhost-secret", blob)
+        self.assertIn(B, blob)
+
+    def test_unexpected_status_text_is_not_passed_through(self):
+        odd = entry(B, connection="disconnected", status="lost\x1b[2J root/msp-a", age=600)
+        rc, rep, _ = self.check(FakeController.entries(entry(A), odd))
+        self.assertEqual(self.down(rep)[B]["status"], "unrecognized")
+
     def test_never_seen_steward_is_down(self):
         ctl = FakeController.entries(entry(A), entry(B, connection="disconnected", status="registered", age=None))
         rc, rep, _ = self.check(ctl)
@@ -297,7 +431,8 @@ class StewardsTest(Base):
         ctl = FakeController(rc=1, stderr="Error: failed to create API client: dial tcp: connection refused")
         rc, rep, _ = self.check(ctl)
         self.assertFalse(rep["passed"])
-        self.assertIn("connection refused", rep["error"])
+        self.assertEqual(rep["error"], "controller status call failed (exit 1)")
+        self.assertIn("connection refused", rep["detail"])
         self.assertEqual(sorted(self.down(rep)), [A, B])
         self.assertTrue(all(d["reason"].startswith("state cannot be read") for d in rep["down"]))
         rc, out, _ = self.check_text(FakeController(rc=1, stderr="Error: connection refused"))
@@ -335,14 +470,17 @@ class StewardsTest(Base):
         rc, rep, _ = self.check(ctl)
         self.assertFalse(rep["passed"])
         self.assertEqual(list(self.down(rep)), [B])
-        self.assertIn("not found", self.down(rep)[B]["reason"])
-        self.assertIn("exited 1", rep["error"])
+        self.assertEqual(self.down(rep)[B]["reason"],
+                         "state cannot be read: the controller reported a failed read")
+        self.assertIn("not found", self.down(rep)[B]["detail"])
+        self.assertEqual(rep["error"], "controller status call failed (exit 1)")
 
     def test_nonzero_exit_fails_even_when_every_row_reads_connected(self):
         rc, rep, _ = self.check(FakeController.entries(entry(A), entry(B), rc=1, stderr="Error: x"))
         self.assertFalse(rep["passed"])
         self.assertEqual(rep["down"], [])
-        self.assertIn("exited 1", rep["error"])
+        self.assertEqual(rep["error"], "controller status call failed (exit 1)")
+        self.assertEqual(rep["detail"], "Error: x", "the cleaned stderr is kept for the human report")
         rc, out, _ = self.check_text(FakeController.entries(entry(A), entry(B), rc=1, stderr="Error: x"))
         self.assertTrue(out.startswith("FAIL"))
 
