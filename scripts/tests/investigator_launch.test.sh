@@ -137,8 +137,8 @@ echo ""
 echo "== REQUIRED TEST evidence — planner mode passes --disallowedTools =="
 # The gh-issue-create entry is asserted via its variable-indirection form, not
 # the literal contiguous phrase — matching how agent-dispatch.sh constructs it
-# to avoid tripping the "No raw 'gh issue create' in pipeline scripts" CI gate
-# (label-decommission-gate.yml) on this legitimate blocklist reference.
+# to avoid tripping the label-decommission-gate.yml step that forbids a raw
+# issue-create call in pipeline scripts, on this legitimate blocklist reference.
 check_contains "disallowed tools list blocks Edit/Write/NotebookEdit/Read/Grep" "$launch_block" 'inv_disallowed="Edit,Write,NotebookEdit,Read,Grep,Bash(curl:*),Bash(wget:*),Bash(git commit:*),Bash(git push:*),Bash(git branch:*),Bash(gh pr create:*),Bash(gh ${inv_gh_issue_verb} create:*)"'
 check_contains "disallowed tools list refuses curl" "$launch_block" 'Bash(curl:*)'
 check_contains "disallowed tools list refuses wget" "$launch_block" 'Bash(wget:*)'
