@@ -202,6 +202,7 @@ class BaselineStore:
             with contextlib.suppress(FileNotFoundError):
                 os.unlink(tmp)
             raise
+        _fsync_dir(self.path.parent)
 
     def repair(self) -> list[int]:
         """Move every damaged line to <store>.damaged.jsonl (appended, each as
@@ -248,12 +249,22 @@ class BaselineStore:
 
 
     def accept(self, query: str, revision: str) -> int:
-        """Clear the regression flag of every record of `query` (name or
-        name@version) at `revision`, so those values can be a reference: an
-        operator accepts the new level. Atomic rewrite under the store's lock.
-        Returns the number of records changed."""
+        """Clear the regression flag of every record of `query` (name@version)
+        at `revision` (a full commit id), so those values can be a reference:
+        an operator accepts the new level. Atomic rewrite under the store's
+        lock. Returns the number of records changed. A bare query name or a
+        short revision is refused (ValueError), so one command never accepts
+        more than one version or one revision."""
+        if not FULL_REVISION_RE.match(revision or ""):
+            raise ValueError("--revision must be the full lowercase hex commit id (40 or 64 digits)")
+        if "@" not in query:
+            found = sorted({r["query"] for _, _, r in self._scan()
+                            if r is not None and r["query"].split("@")[0] == query})
+            raise ValueError(f"--query must be name@version; versions of {query} in the store: "
+                             f"{', '.join(found) or 'none'}")
+
         def matches(r):
-            return r["revision"] == revision and (r["query"] == query or r["query"].split("@")[0] == query)
+            return r["revision"] == revision and r["query"] == query
 
         with exclusive_lock(self.lock_path):
             rows, changed = [], 0
@@ -266,6 +277,21 @@ class BaselineStore:
             if changed:
                 self._rewrite(rows)
             return changed
+
+
+def _fsync_dir(path: Path) -> None:
+    """Make a rename in path durable. Windows cannot open a directory; there
+    this is skipped."""
+    try:
+        fd = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(fd)
+    except OSError:
+        pass
+    finally:
+        os.close(fd)
 
 
 _REF_FIELDS = ("revision", "value", "promql", "at", "ts")

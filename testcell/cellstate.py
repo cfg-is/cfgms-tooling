@@ -67,7 +67,7 @@ def _now() -> str:
 def exclusive_lock(path: str | os.PathLike):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o640)
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         _lock(fd, blocking=True)
         try:
@@ -87,7 +87,7 @@ class DeployLock:
 
     def acquire(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o640)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         if not _lock(fd, blocking=False):
             os.close(fd)
             return False

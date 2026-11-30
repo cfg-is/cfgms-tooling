@@ -44,7 +44,7 @@ testcell queries isolation [--json]
 testcell baseline list [--revision R] [--json]
 testcell baseline repair
 testcell baseline prune --keep-days N
-testcell baseline accept --query <name> --revision <rev>
+testcell baseline accept --query <name@version> --revision <full revision>
 testcell kill on --by <who> --reason <why> | off | status
 testcell deploy plan [--json]
 ```

@@ -17,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import testcell  # noqa: E402
-from cellstate import DeployLock, DeployState, KillSwitch, append_jsonl  # noqa: E402
+from cellstate import DeployLock, DeployState, KillSwitch, append_jsonl, exclusive_lock  # noqa: E402
 from selector import GitHubSource, SourceError  # noqa: E402
 
 
@@ -302,6 +302,17 @@ class AppendJsonlTest(unittest.TestCase):
                 f.write(b'{"torn":')
             append_jsonl(new, {"b": 2})
             self.assertEqual(new.read_text().splitlines(), ['{"a":1}', '{"torn":', '{"b":2}'])
+
+    def test_lock_files_are_created_0600(self):
+        with tempfile.TemporaryDirectory() as d:
+            lock = Path(d) / "x.lock"
+            with exclusive_lock(lock):
+                pass
+            self.assertEqual(stat.S_IMODE(lock.stat().st_mode) & 0o077, 0)
+            dl = DeployLock(Path(d) / "deploy.lock")
+            self.assertTrue(dl.acquire())
+            dl.release()
+            self.assertEqual(stat.S_IMODE((Path(d) / "deploy.lock").stat().st_mode) & 0o077, 0)
 
 
 if __name__ == "__main__":

@@ -471,6 +471,11 @@ recorded and judged only once `now - since >= window`, where `since` is the runn
 revision's start time in the testcell deploy state. Before that it is `not_mature`:
 nothing is queried or recorded, `enforce` is insufficient with the seconds left, and
 `measure` prints a note. A missing, malformed or future start time is never mature.
+The guard is only as good as `running.since`: it must be stamped when all controller
+nodes run the revision, not when the rollout starts, or a window that still holds the
+previous revision's traffic counts as mature. Today only `DeployState.set_running`
+writes it, and nothing outside the tests calls it yet; the deploy agent that will call
+it is not built.
 Follow-up, not built: `cfgms_build_info{revision,version}` is exported per controller
 node, so a query could require every node to have reported the revision for the whole
 window (for example with `min_over_time` over a `cfgms_build_info{revision=...}`
@@ -483,12 +488,18 @@ clear a regression (A = 10, B = 1000: regression; C = 1000 is still judged again
 To accept a new level on purpose:
 
 ```
-testcell baseline accept --query <name or name@version> --revision <full revision>
+testcell baseline accept --query <name@version> --revision <full revision>
 ```
 
-It clears the flag on that query's records at that revision, prints how many it
-changed, rewrites the store atomically under its lock, and refuses while the kill
-switch is engaged.
+It clears the flag on that query version's records at that revision, prints how many
+it changed, rewrites the store atomically under its lock, and refuses while the kill
+switch is engaged. A bare query name is refused with the versions found in the store,
+a short revision is refused, and when nothing matched it exits 1.
+
+**Alert sink failures.** If `--alert` cannot write the sink (for example a directory
+or an unwritable file at `load.alert_sink`), compare prints one `LOAD NOTE` naming the
+exception type and the sink path, and the exit code stays the verdict's (3 or 4, or 0).
+It never becomes 1, and never 0 because of the failure.
 
 **A series that stops.** A series counts as `data_lost` only while one of the last
 `load.data_lost_revisions` revisions recorded for it (default 3; the current revision

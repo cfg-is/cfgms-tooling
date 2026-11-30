@@ -877,6 +877,42 @@ class PrometheusCompareTests(unittest.TestCase):
         self.assertEqual(rc, 4)
         self.assertNotIn(f"not the candidate {RB[:7]}", self.compare("--candidate", RB[:7])[1])
 
+    def test_cell_identity_failures_gone_on_the_candidate_is_not_a_regression(self):
+        # main's cell/identity row is failure-only, like the other cell/* rows.
+        self.rows += [{"revision": RA, "scenario": "cell", "step": "identity", "ok": False, "ms": 0,
+                       "ts": "2026-11-28T00:00:00Z"} for _ in range(6)]
+        self.baseline_then(10)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cell/identity: failed 6 times on the baseline, absent on the candidate", out)
+
+    # -- a sink that cannot be written never changes the verdict --
+
+    def test_unwritable_sink_in_measure_with_a_step_regression_keeps_exit_3(self):
+        self.set_mode("measure")
+        os.makedirs(self.sink)  # a directory where the sink file should be
+        self.baseline_then(10, ms=5000)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn(f"LOAD NOTE alert sink {self.sink} not written (IsADirectoryError)", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_unwritable_sink_in_enforce_with_a_series_regression_keeps_exit_3(self):
+        os.makedirs(self.sink)
+        self.baseline_then(1000)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("not written (IsADirectoryError)", out)
+
+    def test_unwritable_sink_with_a_lost_series_keeps_exit_4(self):
+        os.makedirs(self.sink)
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("not written", out)
+
     def test_alert_without_a_sink_is_refused_at_load_time(self):
         Path(self.cpath).write_text(json.dumps(composition(
             self.tmp, testcell_config=self.tc_cfg, prometheus_compare="enforce")))

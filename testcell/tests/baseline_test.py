@@ -148,8 +148,13 @@ class CompareTest(Base):
     def test_accept_makes_a_regressed_level_the_reference(self):
         self.run_at(R0, 10)
         self.run_at(R1, 1000)
-        self.assertEqual(self.store.accept("load.x", R2), 0, "nothing flagged at R2")
-        self.assertEqual(self.store.accept("load.x", R1), 1)
+        with self.assertRaisesRegex(ValueError, "name@version; versions of load.x in the store: load.x@1"):
+            self.store.accept("load.x", R1)
+        with self.assertRaisesRegex(ValueError, "full lowercase hex"):
+            self.store.accept("load.x@1", R1[:12])
+        self.assertEqual(self.store.accept("load.x@2", R1), 0, "another version")
+        self.assertEqual(self.store.accept("load.x@1", R2), 0, "nothing flagged at R2")
+        self.assertEqual(self.store.accept("load.x@1", R1), 1)
         self.assertEqual(self.store.accept("load.x@1", R1), 0, "already accepted")
         rec = self.store.records()[-1]
         self.assertFalse(rec["regression"])
@@ -900,16 +905,22 @@ class CliTest(Base):
         self.srv.vector(self.rendered, 1000)
         compare([self.q], self.prom, PARAMS, revision=R1, store=self.store, cell="c")
         KillSwitch(self.dir / "KILL").engage("ops", "maintenance")
-        rc, _, err = self.cli("baseline", "accept", "--query", self.q.name, "--revision", R1)
+        rc, _, err = self.cli("baseline", "accept", "--query", self.q.ref, "--revision", R1)
         self.assertEqual(rc, testcell.EXIT_KILLED)
         self.assertTrue(self.store.records()[-1]["regression"], "unchanged under the kill switch")
         KillSwitch(self.dir / "KILL").release()
-        rc, out, _ = self.cli("baseline", "accept", "--query", self.q.name, "--revision", R1)
+        rc, _, err = self.cli("baseline", "accept", "--query", self.q.name, "--revision", R1)
+        self.assertEqual(rc, testcell.EXIT_USAGE, "a bare name is refused")
+        self.assertIn(f"versions of {self.q.name} in the store: {self.q.ref}", err)
+        rc, _, err = self.cli("baseline", "accept", "--query", self.q.ref, "--revision", R1[:12])
+        self.assertEqual(rc, testcell.EXIT_USAGE, "a short revision is refused")
+        rc, out, _ = self.cli("baseline", "accept", "--query", self.q.ref, "--revision", R1)
         self.assertEqual(rc, 0)
         self.assertIn("accepted 1 regressed record(s)", out)
         self.assertFalse(self.store.records()[-1]["regression"])
-        rc, out, _ = self.cli("baseline", "accept", "--query", self.q.name, "--revision", R1)
-        self.assertIn("nothing changed", out)
+        rc, _, err = self.cli("baseline", "accept", "--query", self.q.ref, "--revision", R1)
+        self.assertEqual(rc, testcell.EXIT_FAIL, "nothing matched is not success")
+        self.assertIn("nothing changed", err)
 
     def test_there_is_no_second_compare_entry_point(self):
         # The one load compare is load/driver.py compare.
