@@ -25,8 +25,9 @@ JOB = "b13b0aa9-2561-46f2-acd5-d1787acca0a8"
 
 
 def composition(tmp, **load_over):
+    # kill_switch is a required setting; the file does not exist, so the switch is released.
     load = {"revision_file": os.path.join(tmp, "rev"), "results_dir": os.path.join(tmp, "results"),
-            "scenarios": ["api_reads", "config_push"]}
+            "scenarios": ["api_reads", "config_push"], "kill_switch": os.path.join(tmp, "KILL")}
     load.update(load_over)
     return cell.validate({
         "image": "localhost/cfgms-vsteward:v1", "count": 2, "name_prefix": "vsteward-",
@@ -39,12 +40,19 @@ def composition(tmp, **load_over):
     })
 
 
+# cell.status() marks every member row "declared"; the target fence requires it.
 ROWS = [
-    {"name": "vsteward-002", "steward_id": SID2, "tenant_id": "load-synthetic"},
-    {"name": "vsteward-001", "steward_id": SID1, "tenant_id": "load-synthetic"},
-    {"name": "vsteward-003", "steward_id": None, "tenant_id": None, "pending_id": "pending-ab"},
-    {"name": "vsteward-004", "steward_id": "steward-1795-ccc", "tenant_id": "other"},
+    {"name": "vsteward-002", "steward_id": SID2, "tenant_id": "load-synthetic", "declared": True},
+    {"name": "vsteward-001", "steward_id": SID1, "tenant_id": "load-synthetic", "declared": True},
+    {"name": "vsteward-003", "steward_id": None, "tenant_id": None, "pending_id": "pending-ab", "declared": True},
+    {"name": "vsteward-004", "steward_id": "steward-1795-ccc", "tenant_id": "other", "declared": True},
 ]
+# What the controller reports for each steward (cfg steward status id:... --json).
+CONTROLLER = {SID1: "load-synthetic", SID2: "load-synthetic", "steward-1795-ccc": "other"}
+
+
+def status_json(pairs):
+    return json.dumps([{"success": True, "payload": {"data": {"id": s, "tenant_id": t}}} for s, t in pairs])
 
 
 class FakeClock:
@@ -60,16 +68,25 @@ class FakeClock:
 
 class FakeCLI:
     """Records argv and answers controller CLI calls from a table of handlers.
-    Each call advances the clock by `cost` seconds."""
+    Each call advances the clock by `cost` seconds. The target fence's
+    confirmation (steward status id:<ids> --json) is answered from `controller`
+    before the handler table; the keyword arguments every child gets (stdin, env)
+    are recorded in `kwargs`."""
 
-    def __init__(self, clock, handlers=None, cost=0.25):
+    def __init__(self, clock, handlers=None, cost=0.25, controller=None):
         self.calls, self.clock, self.handlers, self.cost = [], clock, handlers or {}, cost
-        self.uploaded = {}
+        self.uploaded, self.kwargs = {}, []
+        self.controller = CONTROLLER if controller is None else controller
 
-    def __call__(self, argv, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, capture_output=True, text=True, timeout=None, **kw):
         self.calls.append(list(argv))
+        self.kwargs.append(dict(kw, timeout=timeout))
         self.clock.t += self.cost
         args = argv[3:]  # drop "cfg --authenticator load-admin"
+        if args[:2] == ["steward", "status"] and args[2].startswith("id:"):
+            ids = args[2][3:].split(",")
+            return subprocess.CompletedProcess(argv, 0, status_json(
+                (s, self.controller[s]) for s in ids if s in self.controller), "")
         if args[:2] == ["config", "upload"]:
             with open(args[2]) as f:
                 self.uploaded[args[4]] = f.read()
@@ -474,10 +491,10 @@ class ReviewFindingTests(unittest.TestCase):
             return done(0, "Status:  running\n")
 
         class Spy(FakeCLI):
-            def __call__(self, argv, capture_output=True, text=True, timeout=None):
+            def __call__(self, argv, capture_output=True, text=True, timeout=None, **kw):
                 if argv[3:5] == ["job", "status"]:
                     seen.append(timeout)
-                return super().__call__(argv, capture_output, text, timeout)
+                return super().__call__(argv, capture_output, text, timeout, **kw)
         with tempfile.TemporaryDirectory() as tmp:
             clock = FakeClock()
             comp = composition(tmp, scenarios=["config_push"], config_push={"timeout_seconds": 30})
