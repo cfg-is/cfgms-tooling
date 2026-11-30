@@ -12,11 +12,13 @@
 #
 # No real containers: a fake `docker` / `podman` on PATH answers `ps`, `info`
 # and `inspect` from files; /proc/meminfo is replaced by CFGMS_TEST_MEMINFO and
-# the clock by CFGMS_TEST_NOW; the FSM run index reads an empty temp dir.
+# the clock by CFGMS_TEST_NOW (both read only with CFGMS_TEST_SEAMS=1); the FSM
+# run index reads an empty temp dir.
 #
 # Run: bash scripts/tests/capacity_memory.test.sh
 set -euo pipefail
 export CFGMS_NO_TSS_REEXEC=1
+export CFGMS_TEST_SEAMS=1   # the clock, meminfo and running-count seams need it
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DISPATCH="${SCRIPT_DIR}/../agent-dispatch.sh"
@@ -254,6 +256,92 @@ check "M8 podman: one warming of two, no fallback" \
 calls="$(cat "$FAKE_STATE/calls")"
 check_contains "M8 podman: podman inspect was called" "$calls" "podman inspect --format {{.State.Status}}|{{.State.StartedAt}} c1 c2"
 check "M8 podman: docker was not called" "$(grep -c '^docker ' "$FAKE_STATE/calls" || true)" "0"
+
+# --- M9: total memory unreadable at all (no meminfo, no sysconf: native Windows
+# Python): the memory gate is skipped, as before Issue #75. A sitecustomize on
+# PYTHONPATH removes os.sysconf from the gate's Python.
+mkdir -p "$TMP/nosysconf"
+printf 'import os\ntry:\n    del os.sysconf\nexcept AttributeError:\n    pass\n' > "$TMP/nosysconf/sitecustomize.py"
+containers "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD"
+j="$(cap_json PYTHONPATH="$TMP/nosysconf" CFGMS_TEST_MEMINFO="$TMP/absent")"
+check "M9 no total memory: mode skipped, no fallback" "$(field "$j" memory.mode memory.fallback)" "('skipped', False)"
+check "M9 no total memory: memory does not limit (no mem slot)" \
+  "$(printf '%s' "$j" | python3 -c 'import json,sys; print("mem" in json.load(sys.stdin)["per_slot"])')" "False"
+check "M9 no total memory: the detail says the gate is skipped" "$(field "$j" memory_detail)" \
+  "memory unreadable on this host: gate skipped (as before)"
+check "M9 no total memory: the launch is not held on memory" "$(field "$j" binding | grep -c '^mem$' || true)" "0"
+j="$(cap_json PYTHONPATH="$TMP/nosysconf" CFGMS_TEST_MEMINFO="$TMP/meminfo-noavail")"
+check "M9 MemTotal known, MemAvailable unreadable, no sysconf: strict reservation" \
+  "$(field "$j" memory.mode memory.fallback_reason per_slot.mem)" "('reserve', 'meminfo_unreadable', 1)"
+j="$(cap_json PYTHONPATH="$TMP/nosysconf")"
+check "M9 no sysconf, meminfo readable: live as usual" "$(field "$j" memory.mode per_slot.mem)" "('live', 4)"
+
+# --- M10: invalid settings use their default and say so; JSON stays valid. ---
+containers "running|$OLD" "running|$OLD" "running|$OLD" "running|$NEW" "running|$NEW"
+bad_setting() {   # bad_setting <var> <value> <dotted.path> <expected default>
+  local j; j="$(cap_json "$1=$2")"
+  check "M10 $1=$2: default used ($4)" "$(field "$j" "$3")" "$4"
+  check_contains "M10 $1=$2: the detail says so" "$(field "$j" memory_detail)" "setting $1 invalid: default used"
+}
+for v in -4096 0 nan inf abc; do bad_setting CFGMS_AGENT_MEM_BURST_MB "$v" memory.burst_mb 4096; done
+for v in -4096 0 nan inf abc; do
+  j="$(cap_json CFGMS_AGENT_MEM_BURST_MB="$v")"
+  check "M10 CFGMS_AGENT_MEM_BURST_MB=$v: 2 warming still reserve 8192, 2 slots" \
+    "$(field "$j" memory.reserved_mb per_slot.mem)" "(8192, 2)"
+done
+for v in 0 -5 nan inf; do bad_setting CFGMS_AGENT_MEM_WARMUP_SECONDS "$v" memory.warmup_seconds 600; done
+j="$(cap_json CFGMS_AGENT_MEM_WARMUP_SECONDS=0)"
+check "M10 warm-up 0: the burst is not disabled (2 warming)" "$(field "$j" memory.warming)" "2"
+for v in -1 nan inf; do bad_setting CFGMS_AGENT_MEM_MB "$v" memory.per_agent_mb 4096; done
+j="$(cap_json CFGMS_AGENT_MEM_MB=0)"
+check "M10 CFGMS_AGENT_MEM_MB=0 keeps its old meaning (memory does not bind), no note" \
+  "$(field "$j" per_slot.mem memory.notes)" "(999, [])"
+for v in 0 -1 nan inf; do
+  j="$(cap_json CFGMS_AGENT_MEM_PROBE_TIMEOUT="$v")"
+  check "M10 CFGMS_AGENT_MEM_PROBE_TIMEOUT=$v: the probe still runs (no fallback)" \
+    "$(field "$j" memory.mode memory.warming)" "('live', 2)"
+  check_contains "M10 CFGMS_AGENT_MEM_PROBE_TIMEOUT=$v: the detail says so" "$(field "$j" memory_detail)" \
+    "setting CFGMS_AGENT_MEM_PROBE_TIMEOUT invalid: default used"
+done
+# An internal error (here a ceiling of nan) gives valid JSON and the strict path.
+j="$(cap_json CFGMS_AGENT_MEM_CEIL=nan)"
+check "M10 internal error: valid JSON, strict, with a reason" \
+  "$(field "$j" memory.mode memory.fallback memory.fallback_reason per_slot.mem)" \
+  "('reserve', True, 'internal_error:ValueError', 0)"
+rc=0; out="$(env "${NEUTRAL[@]}" CFGMS_AGENT_MEM_CEIL=nan bash "$DISPATCH" capacity 2>&1)" || rc=$?
+check "M10 internal error: line mode holds on memory with the reason, no traceback" "$rc:$out" \
+  "1:CAPACITY_FULL:mem:slots=0 (mem mode=reserve slots=0 fallback=reserve(internal_error:ValueError))"
+
+# --- M11: meminfo that is not consistent -> strict reservation. ---
+containers "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD"
+printf 'MemTotal:       31457280 kB\nMemAvailable:   41457280 kB\n' > "$TMP/meminfo-bigavail"
+printf 'MemTotal:       31457280 kB\nMemAvailable:   -1000 kB\n' > "$TMP/meminfo-negavail"
+printf 'MemTotal:       -31457280 kB\nMemAvailable:   1000 kB\n' > "$TMP/meminfo-negtotal"
+fallback_case "MemAvailable > MemTotal" "meminfo_inconsistent" CFGMS_TEST_MEMINFO="$TMP/meminfo-bigavail"
+fallback_case "negative MemAvailable" "meminfo_inconsistent" CFGMS_TEST_MEMINFO="$TMP/meminfo-negavail"
+SKIP_SLOTS=1 fallback_case "negative MemTotal" "meminfo_inconsistent" CFGMS_TEST_MEMINFO="$TMP/meminfo-negtotal"
+j="$(cap_json CFGMS_AGENT_MEM_MODE=reserve CFGMS_TEST_MEMINFO="$TMP/meminfo-bigavail")"
+check "M11 reserve mode: live use not counted, noted" \
+  "$(field "$j" memory.live_used_mb memory.notes per_slot.mem)" "(None, ['meminfo_inconsistent: live use not counted'], 1)"
+check_contains "M11: an unreadable value prints as unreadable, not None" "$(field "$j" memory_detail)" "live_used=unreadable "
+
+# --- M12: fractional seconds of a start time count. ---
+FRAC="$(python3 -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S") + ".500000000Z")' $((NOW - 600)))"
+containers "running|$FRAC"
+check "M12: started 599.5 s ago (fraction .5) is still warming" "$(field "$(cap_json)" memory.warming)" "1"
+containers "running|$(python3 -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%d %H:%M:%S") + ".5 +0000 UTC")' $((NOW - 600)))"
+check "M12 podman format: started 599.5 s ago is still warming" "$(field "$(cap_json)" memory.warming)" "1"
+
+# --- M13: without CFGMS_TEST_SEAMS=1 the seams are ignored. ---
+REAL_NOW="$(date +%s)"
+containers "running|$(iso $((REAL_NOW - 60)))"
+printf 'MemTotal:       2048 kB\nMemAvailable:   1024 kB\n' > "$TMP/meminfo-tiny"
+SEAMED=(CFGMS_TEST_NOW=$((REAL_NOW + 315360000)) CFGMS_TEST_MEMINFO="$TMP/meminfo-tiny" CFGMS_TEST_CAPACITY_RUNNING=6)
+j="$(cap_json "${SEAMED[@]}")"
+check "M13 with the flag: the seams are used" "$(field "$j" memory.total_mb memory.warming running)" "(2, 0, 6)"
+j="$(cap_json CFGMS_TEST_SEAMS= "${SEAMED[@]}")"
+check "M13 without the flag: the real meminfo, clock and running count are used" \
+  "$(field "$j" running memory.warming_containers),$(( $(field "$j" memory.total_mb) > 2 ))" "(1, 1),1"
 
 echo ""
 if [[ "$fail" -eq 0 ]]; then printf 'capacity_memory.test.sh: PASS (%d checks)\n' "$ran"; exit 0

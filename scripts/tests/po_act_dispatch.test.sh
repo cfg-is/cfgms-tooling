@@ -342,7 +342,7 @@ run_epic_slots() {  # run_epic_slots <stand-in name>
 # The real gate gives the fields the owner rule reads, and applies the
 # reserve once one agent runs (the reason for the rule).
 real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pinned running count
-  CFGMS_TEST_CAPACITY_RUNNING="$1" bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
+  CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$1" bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
 }
 check_eq "T9i: the real gate: idle -> no reserve; one agent runs -> reserve applied, free = raw - reserve" \
   "$(real_cap 0 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == d["raw_free_slots"], "review_reserve" in d)'):$(real_cap 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == max(0, d["raw_free_slots"] - d["review_reserve"]))')" \

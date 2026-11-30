@@ -497,7 +497,9 @@ _capacity_compute() {
   [[ "$reserved" =~ ^[0-9]+$ ]] || reserved=0
   running=$(( ${running:-0} + reserved ))
   # Test seam: pin the running count so the slot math is host-independent.
-  if [[ "${CFGMS_TEST_CAPACITY_RUNNING:-}" =~ ^[0-9]+$ ]]; then
+  # Read only with CFGMS_TEST_SEAMS=1 (as the memory gate's clock and meminfo
+  # seams), so a stray variable cannot steer the real gate.
+  if [[ "${CFGMS_TEST_SEAMS:-}" == 1 && "${CFGMS_TEST_CAPACITY_RUNNING:-}" =~ ^[0-9]+$ ]]; then
     running="$CFGMS_TEST_CAPACITY_RUNNING"
   fi
   CAP_MODE="$mode" CAP_KIND="$kind" CAP_RUNNING="${running:-0}" CAP_DOCKER_ROOT="$docker_root" \
@@ -510,7 +512,6 @@ import shutil
 def f(k, d):
     try: return float(os.environ[k])
     except Exception: return d
-per_mem  = f("CFGMS_AGENT_MEM_MB", 4096) * 1024 * 1024
 per_cpu  = f("CFGMS_AGENT_CPUS", 4)
 per_disk = f("CFGMS_AGENT_DISK_GB", 8) * 1024**3
 mem_ceil  = f("CFGMS_AGENT_MEM_CEIL", 0.90)
@@ -518,8 +519,6 @@ disk_ceil = f("CFGMS_AGENT_DISK_CEIL", 0.90)
 cpu_ceil  = f("CFGMS_AGENT_CPU_CEIL", 0.90)
 running = int(float(os.environ.get("CAP_RUNNING", "0") or 0))
 ncpu = os.cpu_count() or 1
-
-MIB = 1024 * 1024
 
 def slots_for(budget, used, per):
     # how many more `per`-sized units fit under `budget` given current `used`
@@ -537,44 +536,88 @@ def slots_for(budget, used, per):
 #                   reserved. Its memory use lags its start, so it holds a
 #                   burst reservation; an agent past the window counts at its
 #                   real use, which MemTotal - MemAvailable already holds.
-#                   Slot size: the burst (a granted start is one warming
-#                   agent at the next decision, so parallel grants in one
-#                   cycle each take a burst and cannot over-commit).
+#                   Slot size: the burst. An FSM start that the gate gives is
+#                   an in-flight run (or its container) at the next decision,
+#                   so FSM starts in one cycle each take a burst. Known limit
+#                   (also before Issue #75): review-pr asks the gate and starts
+#                   its container later with no record between, so two reviews
+#                   that start at the same time can both read the same number.
 #   reserve         used = max(MemTotal - MemAvailable,
 #                              running * CFGMS_AGENT_MEM_MB)
 #                   The strict reservation; slot size CFGMS_AGENT_MEM_MB.
 # live falls back to reserve (fail closed, never to unlimited) when
-# MemAvailable cannot be read, or the start time of any agent container cannot
-# be read: the runtime probe fails, times out (CFGMS_AGENT_MEM_PROBE_TIMEOUT
-# seconds), returns a row count that does not match, or gives no start time.
-# When MemTotal cannot be read at all (no /proc/meminfo and no sysconf), the
-# memory dimension gives 0 slots.
-import re, subprocess, time
-per_mem_mb = f("CFGMS_AGENT_MEM_MB", 4096)
-burst = f("CFGMS_AGENT_MEM_BURST_MB", per_mem_mb) * MIB
-warmup = f("CFGMS_AGENT_MEM_WARMUP_SECONDS", 600)
-probe_timeout = max(0.1, f("CFGMS_AGENT_MEM_PROBE_TIMEOUT", 10))
+# MemAvailable cannot be read or is not consistent with MemTotal, or the start
+# time of any agent container cannot be read: the runtime probe fails, times
+# out (CFGMS_AGENT_MEM_PROBE_TIMEOUT seconds), returns a row count that does
+# not match, or gives no start time; and on an internal error. When MemTotal
+# cannot be read at all (no /proc/meminfo and no sysconf, e.g. native Windows
+# Python), the memory gate does not limit, as before Issue #75: such hosts do
+# not run agent containers.
+import math, re, subprocess, time
+MIB = 1024 * 1024
+# Test seams (a fixed clock, a meminfo file, a pinned running count) are read
+# only with CFGMS_TEST_SEAMS=1, so a stray variable cannot steer the real gate.
+SEAMS = os.environ.get("CFGMS_TEST_SEAMS") == "1"
+mem_notes = []
+
+def setting(k, d, allow_zero=False):
+    # A memory setting: a finite number > 0 (>= 0 where allow_zero). Any other
+    # value (negative, nan, inf, zero, not a number) uses the default d and
+    # the detail says so. Unset or empty: the default, with no note.
+    raw = os.environ.get(k)
+    if raw is None or raw.strip() == "":
+        return d
+    try:
+        v = float(raw)
+    except Exception:
+        v = None
+    if v is None or not math.isfinite(v) or v < 0 or (v == 0 and not allow_zero):
+        mem_notes.append(f"setting {k} invalid: default used")
+        return d
+    return v
+
+# CFGMS_AGENT_MEM_MB=0 keeps its meaning from before: no per-agent memory
+# size, so the memory dimension does not bind (as CFGMS_AGENT_DISK_GB=0 and
+# CFGMS_AGENT_CPU_LOAD=0 do for theirs).
+per_mem_mb = setting("CFGMS_AGENT_MEM_MB", 4096, allow_zero=True)
+per_mem = per_mem_mb * MIB
+burst = setting("CFGMS_AGENT_MEM_BURST_MB", per_mem_mb) * MIB
+warmup = setting("CFGMS_AGENT_MEM_WARMUP_SECONDS", 600)
+probe_timeout = setting("CFGMS_AGENT_MEM_PROBE_TIMEOUT", 10)
 mode_req = (os.environ.get("CFGMS_AGENT_MEM_MODE") or "live").strip().lower()
 reserved_runs = int(float(os.environ.get("CAP_RESERVED", "0") or 0))
-try:
-    now = float(os.environ["CFGMS_TEST_NOW"])     # test seam: a fixed clock
-except Exception:
-    now = time.time()
-
-mt = ma = None
-try:
-    for ln in open(os.environ.get("CFGMS_TEST_MEMINFO") or "/proc/meminfo"):
-        if ln.startswith("MemTotal:"):       mt = int(ln.split()[1]) * 1024
-        elif ln.startswith("MemAvailable:"): ma = int(ln.split()[1]) * 1024
-except Exception:
-    pass
-if not mt:
-    mt = None
+now = time.time()
+meminfo_path = "/proc/meminfo"
+if SEAMS:
     try:
-        mt = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") or None
+        now = float(os.environ["CFGMS_TEST_NOW"])
     except Exception:
-        mt = None
-    ma = None          # MemAvailable without its own MemTotal is not trusted
+        pass
+    meminfo_path = os.environ.get("CFGMS_TEST_MEMINFO") or meminfo_path
+
+def read_meminfo():
+    # (MemTotal bytes or None, MemAvailable bytes or None, problem or None)
+    mt = ma = None
+    try:
+        for ln in open(meminfo_path):
+            if ln.startswith("MemTotal:"):       mt = int(ln.split()[1]) * 1024
+            elif ln.startswith("MemAvailable:"): ma = int(ln.split()[1]) * 1024
+    except Exception:
+        pass
+    problem = None
+    if mt is not None and mt <= 0:
+        mt, ma, problem = None, None, "meminfo_inconsistent"
+    elif ma is not None and (ma < 0 or (mt is not None and ma > mt)):
+        ma, problem = None, "meminfo_inconsistent"
+    if mt is None:
+        ma = None      # MemAvailable without its own MemTotal is not trusted
+        try:
+            mt = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES")
+        except Exception:
+            mt = None
+        if not mt or mt <= 0:
+            mt = None
+    return mt, ma, problem
 
 _TS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
                  r"\s*(Z|[+-]\d{2}:?\d{2})")
@@ -634,54 +677,89 @@ def probe_warming():
             warm += 1
     return warm, None
 
-fallback = None
-warming_containers = 0
-if mode_req not in ("live", "reserve"):
-    fallback = "mode_invalid"
-elif mode_req == "live":
-    if mt is None or ma is None:
-        fallback = "meminfo_unreadable"
-    else:
-        warming_containers, fallback = probe_warming()
-mem_mode = "live" if mode_req == "live" and fallback is None else "reserve"
-live_used = (mt - ma) if (mt is not None and ma is not None) else None
-warming = warming_containers + reserved_runs if mem_mode == "live" else None
-if mem_mode == "live":
-    reserved_mem = warming * burst
-    used_mem = live_used + reserved_mem
-    slot_mem = burst if burst > 0 else per_mem
-else:
-    reserved_mem = running * per_mem
-    used_mem = max(live_used or 0, reserved_mem)
-    slot_mem = per_mem
-
-slots = {}
-budget_mem = mem_ceil * mt if mt is not None else None
-if mt is not None:
-    slots["mem"] = max(0, slots_for(budget_mem, used_mem, slot_mem))
-else:
-    slots["mem"] = 0
-    fallback = fallback or "mem_total_unreadable"
-
 def _mb(v):
     return None if v is None else int(v // MIB)
 
-memory = {"mode": mem_mode, "mode_requested": mode_req[:16],
-          "fallback": fallback is not None, "fallback_reason": fallback,
-          "total_mb": _mb(mt), "live_used_mb": _mb(live_used),
-          "warming": warming, "warming_containers": warming_containers if mem_mode == "live" else None,
-          "warming_runs": reserved_runs if mem_mode == "live" else None,
-          "burst_mb": _mb(burst), "warmup_seconds": int(warmup),
-          "per_agent_mb": _mb(per_mem), "reserved_mb": _mb(reserved_mem),
-          "used_mb": _mb(used_mem), "budget_mb": _mb(budget_mem),
-          "free_mb": None if budget_mem is None else _mb(budget_mem - used_mem),
-          "slot_mb": _mb(slot_mem), "slots": slots["mem"]}
-mem_detail = (f"mem mode={mem_mode} live_used={memory['live_used_mb']}MB "
-              + (f"warming={warming} burst={memory['burst_mb']}MB " if mem_mode == "live"
-                 else f"running={running} per_agent={memory['per_agent_mb']}MB ")
-              + f"reserved={memory['reserved_mb']}MB used={memory['used_mb']}MB "
-              f"budget={memory['budget_mb']}MB free={memory['free_mb']}MB slot={memory['slot_mb']}MB"
+def _show(v, unit="MB"):
+    return "unreadable" if v is None else f"{v}{unit}"
+
+MEM_KEYS = ("mode", "mode_requested", "fallback", "fallback_reason", "total_mb",
+            "live_used_mb", "warming", "warming_containers", "warming_runs", "burst_mb",
+            "warmup_seconds", "per_agent_mb", "reserved_mb", "used_mb", "budget_mb",
+            "free_mb", "slot_mb", "slots")
+
+def mem_record(**kw):
+    rec = {k: None for k in MEM_KEYS}
+    rec.update(mode_requested=mode_req[:16], fallback=False, burst_mb=_mb(burst),
+               warmup_seconds=int(warmup), per_agent_mb=_mb(per_mem), notes=list(mem_notes))
+    rec.update(kw)
+    return rec
+
+def compute_memory():
+    # (memory slots, or None when the gate is skipped; memory record; detail)
+    mt, ma, problem = read_meminfo()
+    if mt is None:
+        return None, mem_record(mode="skipped", fallback_reason=None), \
+            "memory unreadable on this host: gate skipped (as before)"
+    fallback = None
+    warming_containers = 0
+    if mode_req not in ("live", "reserve"):
+        fallback = "mode_invalid"
+    elif mode_req == "live":
+        if ma is None:
+            fallback = problem or "meminfo_unreadable"
+        else:
+            warming_containers, fallback = probe_warming()
+    mem_mode = "live" if mode_req == "live" and fallback is None else "reserve"
+    live_used = (mt - ma) if ma is not None else None
+    warming = warming_containers + reserved_runs if mem_mode == "live" else None
+    if mem_mode == "live":
+        reserved_mem = warming * burst
+        used_mem = live_used + reserved_mem
+        slot_mem = burst if burst > 0 else per_mem
+    else:
+        reserved_mem = running * per_mem
+        used_mem = max(live_used or 0, reserved_mem)
+        slot_mem = per_mem
+    budget_mem = mem_ceil * mt
+    slot = max(0, slots_for(budget_mem, used_mem, slot_mem))
+    rec = mem_record(mode=mem_mode, fallback=fallback is not None, fallback_reason=fallback,
+                     total_mb=_mb(mt), live_used_mb=_mb(live_used), warming=warming,
+                     warming_containers=warming_containers if mem_mode == "live" else None,
+                     warming_runs=reserved_runs if mem_mode == "live" else None,
+                     reserved_mb=_mb(reserved_mem), used_mb=_mb(used_mem),
+                     budget_mb=_mb(budget_mem), free_mb=_mb(budget_mem - used_mem),
+                     slot_mb=_mb(slot_mem), slots=slot)
+    if problem and not fallback:
+        rec["notes"].append(f"{problem}: live use not counted")
+    detail = (f"mem mode={mem_mode} live_used={_show(rec['live_used_mb'])} "
+              + (f"warming={warming} burst={_show(rec['burst_mb'])} " if mem_mode == "live"
+                 else f"running={running} per_agent={_show(rec['per_agent_mb'])} ")
+              + f"reserved={_show(rec['reserved_mb'])} used={_show(rec['used_mb'])} "
+              f"budget={_show(rec['budget_mb'])} free={_show(rec['free_mb'])} "
+              f"slot={_show(rec['slot_mb'])}"
               + (f" fallback=reserve({fallback})" if fallback else ""))
+    return slot, rec, detail
+
+try:
+    mem_slot, memory, mem_detail = compute_memory()
+except Exception as e:
+    # Fail closed: the strict reservation, or 0 slots when even that cannot
+    # be computed. The JSON output stays valid.
+    why = "internal_error:" + type(e).__name__
+    try:
+        mt_e = read_meminfo()[0]
+        mem_slot = max(0, slots_for(mem_ceil * mt_e, running * per_mem, per_mem)) if mt_e else 0
+    except Exception:
+        mem_slot = 0
+    memory = mem_record(mode="reserve", fallback=True, fallback_reason=why, slots=mem_slot)
+    mem_detail = f"mem mode=reserve slots={mem_slot} fallback=reserve({why})"
+if memory.get("notes"):
+    mem_detail += "".join(f"; {n}" for n in memory["notes"])
+
+slots = {}
+if mem_slot is not None:
+    slots["mem"] = mem_slot
 # Disk: worst filesystem among the clone dir and the docker data root.
 # Neither path is guaranteed to exist yet — the worktree base is created on the
 # first clone, and the docker data root is absent wherever docker isn't

@@ -830,30 +830,51 @@ owner that wants to leak.
     skew), and each in-flight FSM run between containers that keeps a slot
     reserved (`runindex.py reserved`). A paused container counts by its
     start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default
-    `CFGMS_AGENT_MEM_MB`, 4096). One memory slot is one burst, so a start
-    that the gate gives is one warming agent at the next decision: two
-    starts in one cycle each take a burst, and the preflight's
-    `(raw_free_slots - review_reserve) // 2` uses the same slots.
+    `CFGMS_AGENT_MEM_MB`, 4096). One memory slot is one burst. An FSM start
+    that the gate gives is an in-flight run (or its container) at the next
+    decision, so FSM starts in one cycle each take a burst. Known limit
+    (also before this gate): `review-pr` asks the gate, then clones and
+    starts its container with no record between, so two reviews that start
+    at the same time can both read the same number.
   - `reserve`: the strict rule from before: used = max(live use, agents ×
     `CFGMS_AGENT_MEM_MB`), one slot = `CFGMS_AGENT_MEM_MB`.
 
-  The budget stays `CFGMS_AGENT_MEM_CEIL` (default 0.90) × `MemTotal`. `live`
-  falls back to `reserve`, never to no limit, when `MemAvailable` cannot be
-  read, or the start time of any agent container cannot be read: the
-  inspect call fails, runs longer than `CFGMS_AGENT_MEM_PROBE_TIMEOUT`
-  (default 10 seconds), gives a different number of rows, or gives no start
-  time (the zero time of a container that never started). An unknown mode
-  value also uses `reserve`. When `MemTotal` cannot be read at all (no
-  `/proc/meminfo` and no `sysconf`), the memory dimension gives 0 slots.
+  The budget stays `CFGMS_AGENT_MEM_CEIL` (default 0.90) × `MemTotal`. The
+  preflight plans `max(0, raw_free_slots - review_reserve) // 2` owner
+  starts from these slots: it takes off the review reserve also on an idle
+  host, where the gate itself does not apply it, because the owner's
+  validator starts while the owner runs.
+
+  `live` falls back to `reserve`, never to no limit, when `MemAvailable`
+  cannot be read (`meminfo_unreadable`) or is not consistent with
+  `MemTotal` (negative, or larger than `MemTotal`: `meminfo_inconsistent`),
+  or the start time of any agent container cannot be read: the inspect call
+  fails, runs longer than `CFGMS_AGENT_MEM_PROBE_TIMEOUT` (default 10
+  seconds), gives a different number of rows, or gives no start time (the
+  zero time of a container that never started). An unknown mode value
+  (`mode_invalid`) and an internal error (`internal_error:<type>`, then 0
+  slots when even the strict rule cannot be computed) also use `reserve`.
+  When `MemTotal` cannot be read at all (no `/proc/meminfo` and no
+  `sysconf`, e.g. native Windows Python), the memory gate does not limit,
+  as before (`mode` `skipped`, detail `memory unreadable on this host: gate
+  skipped (as before)`). A value of `CFGMS_AGENT_MEM_BURST_MB`,
+  `CFGMS_AGENT_MEM_WARMUP_SECONDS` or `CFGMS_AGENT_MEM_PROBE_TIMEOUT` that
+  is not a finite number above 0, or a `CFGMS_AGENT_MEM_MB` that is not a
+  finite number of 0 or more, uses the default of that setting, and the
+  detail says `setting <name> invalid: default used`. `CFGMS_AGENT_MEM_MB=0`
+  keeps its old meaning: memory does not bind.
+
   `capacity --json` has a `memory` object (`mode`, `mode_requested`,
   `fallback`, `fallback_reason`, `total_mb`, `live_used_mb`, `warming`,
   `warming_containers`, `warming_runs`, `burst_mb`, `warmup_seconds`,
   `per_agent_mb`, `reserved_mb`, `used_mb`, `budget_mb`, `free_mb`,
-  `slot_mb`, `slots`) and a one-line `memory_detail`. When memory binds, the
+  `slot_mb`, `slots`, `notes`) and a one-line `memory_detail` (a value that
+  cannot be read shows as `unreadable`). When memory binds, the
   `CAPACITY_FULL:mem:slots=0` line, the `DISPATCH_DEFERRED:epic-<N>:resources`
   line of `dispatch --epic`, and the preflight's `resources` hold
   (`resources_detail`) carry that line. The per-container `--memory` limit
-  is not changed.
+  is not changed. The test seams `CFGMS_TEST_NOW`, `CFGMS_TEST_MEMINFO` and
+  `CFGMS_TEST_CAPACITY_RUNNING` are read only with `CFGMS_TEST_SEAMS=1`.
 - **In flight signal**: lock and heartbeat as in a story run. The whole-run
   limit of 8 hours (§5.3) does not fit an epic. **[P]**: no whole-run limit
   in `epic` mode. The turn timeout, the round and wake budgets and the idle
