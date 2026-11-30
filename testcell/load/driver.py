@@ -80,7 +80,8 @@ Commands:
            slow sample cannot make a regression. With prometheus_compare
            measure or enforce, also the Prometheus load queries for the running
            controller revision (testcell baseline.py: values recorded per
-           revision, compared with the previous revision's); measure only
+           revision, compared with the previous revision's; only once the
+           query window lies after the revision's start); measure only
            reports them. One verdict: "LOAD REGRESSION" lines and exit 3 when a
            step (or, in enforce, a series) regressed; "LOAD INSUFFICIENT" and
            exit 4 when no step could be compared or, in enforce, the Prometheus
@@ -630,6 +631,16 @@ def _same_revision(candidate, running):
     return candidate == running or (len(candidate) >= 7 and running.startswith(candidate))
 
 
+def _epoch(stamp):
+    """Epoch seconds of a deploy-state time ("2026-11-30T12:00:00Z"), or None
+    when it is missing or malformed (then nothing is mature)."""
+    try:
+        return datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
 def prometheus_compare(settings, candidate, prom=None, at=None):
     """The Prometheus half of compare: (verdict, reasons, findings, run). It
     measures the running controller revision from the testcell deploy state, so
@@ -649,7 +660,8 @@ def prometheus_compare(settings, candidate, prom=None, at=None):
     run = baseline.compare(queries, prom or Prometheus(cfg.prometheus_url), dict(cfg.query_params),
                            revision=running, store=baseline.BaselineStore(cfg.baselines_path),
                            cell=cfg.cell, excluded=set(state["no_retry"]), kill_switch=killed, at=at,
-                           lost_within=settings["data_lost_revisions"])
+                           lost_within=settings["data_lost_revisions"],
+                           running_since=_epoch(state["running"].get("controller", {}).get("since")))
     verdict, reasons = baseline.verdict(run)
     return verdict, reasons, baseline.findings(run), run
 
@@ -690,7 +702,9 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
     cp.add_argument("--baseline")
     cp.add_argument("--candidate")
     cp.add_argument("--alert", action="store_true",
-                    help="raise one warning in load.alert_sink when a step regressed")
+                    help="raise warnings in load.alert_sink: step regressions always; with "
+                         "load.prometheus_compare enforce also series regressions and lost series "
+                         "(data-lost); measure raises none for series")
     args = ap.parse_args(argv)
     try:
         for flag in ("baseline", "candidate"):

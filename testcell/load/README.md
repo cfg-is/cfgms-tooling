@@ -393,7 +393,8 @@ What the Prometheus part adds to the verdict in `enforce`:
 | A series that had a value within its last `load.data_lost_revisions` recorded revisions (default 3) returns none (`data_lost`) | insufficient, and a `load-data-lost` warning |
 | A damaged line in `baselines.jsonl` | insufficient: the line may have been the only reference |
 | The kill switch engaged (testcell `state_dir/KILL` or `load.kill_switch`) | insufficient; values recorded and flagged |
-| The step candidate is not the running revision (for example `--candidate` names an older one) | insufficient: Prometheus measures only the running revision |
+| The step candidate is not the running revision (for example `--candidate` names an older one, or a prefix shorter than 7 characters) | insufficient: Prometheus measures only the running revision |
+| Not mature: less than the query's `window` has passed since the running revision started (deploy state `running.controller.since`), or the start time is missing or in the future | insufficient, with the time left; nothing is recorded for those series |
 | The Prometheus part fails while running: the testcell config is missing or refused, a query parameter is refused, the deploy state or the store cannot be read, or any other error | insufficient. testcell's own config and catalog errors are shown (they never echo the URL); any other failure is named by its exception type only |
 
 **A step regression always wins.** In every row above, a step regression in the same
@@ -404,6 +405,31 @@ be read or is invalid; `load` is missing or invalid (`prometheus_compare` not `o
 `measure` or `enforce`; `measure` or `enforce` without `testcell_config`;
 `data_lost_revisions` outside 1 to 100); `--baseline` or `--candidate` is not a
 revision; `--alert` without `load.alert_sink`.
+
+**Maturity.** No load query selects on the revision: a rate over `window` taken right
+after a deploy is mostly the previous revision's traffic. So a series is evaluated,
+recorded and judged only once `now - since >= window`, where `since` is the running
+revision's start time in the testcell deploy state. Before that it is `not_mature`:
+nothing is queried or recorded, `enforce` is insufficient with the seconds left, and
+`measure` prints a note. A missing, malformed or future start time is never mature.
+Follow-up, not built: `cfgms_build_info{revision,version}` is exported per controller
+node, so a query could require every node to have reported the revision for the whole
+window (for example with `min_over_time` over a `cfgms_build_info{revision=...}`
+selector) instead of trusting the deploy state's start time.
+
+**A regression stays a regression.** A value that compared as a regression is recorded
+with `regression: true` and is never a reference. The next revision is judged against
+the last usable value that was not itself a regression, so one more deploy does not
+clear a regression (A = 10, B = 1000: regression; C = 1000 is still judged against A).
+To accept a new level on purpose:
+
+```
+testcell baseline accept --query <name or name@version> --revision <full revision>
+```
+
+It clears the flag on that query's records at that revision, prints how many it
+changed, rewrites the store atomically under its lock, and refuses while the kill
+switch is engaged.
 
 **A series that stops.** A series counts as `data_lost` only while one of the last
 `load.data_lost_revisions` revisions recorded for it (default 3; the current revision

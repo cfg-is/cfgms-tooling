@@ -112,7 +112,8 @@ class Query:
             raise CatalogError(f"{self.ref}: missing parameters {sorted(missing)}")
         for name in self.params():
             value = str(params[name])
-            if not PARAM_RULES.get(name, DEFAULT_PARAM_RULE).match(value):
+            # fullmatch: "$" in the rules would accept a trailing newline.
+            if not PARAM_RULES.get(name, DEFAULT_PARAM_RULE).fullmatch(value):
                 raise CatalogError(f"{self.ref}: parameter {name}={value!r} has an invalid form")
         return PARAM_RE.sub(lambda m: str(params[m.group(1)]), self.promql)
 
@@ -180,7 +181,7 @@ def _parse_load_fields(raw: dict, origin: str) -> dict:
             raise CatalogError(f"{origin}: each cannot vary the revision")
         rule = PARAM_RULES.get(param, DEFAULT_PARAM_RULE)
         if (not isinstance(values, list) or not values or len(set(map(str, values))) != len(values)
-                or not all(isinstance(v, str) and rule.match(v) for v in values)):
+                or not all(isinstance(v, str) and rule.fullmatch(v) for v in values)):
             raise CatalogError(f"{origin}: each {param!r} must be a non-empty list of distinct valid values")
         each = (param, tuple(values))
     return {"worse": raw["worse"], "tolerance_ratio": float(tol["ratio"]),
@@ -351,6 +352,34 @@ def _known(metric: str, table: dict) -> str | None:
     return None
 
 
+_MATCHER_RE = re.compile(
+    r'\s*([A-Za-z_][A-Za-z0-9_]*)\s*(=~|!~|!=|=)\s*("(?:[^"\\]|\\.)*"|\'(?:[^\'\\]|\\.)*\'|`[^`]*`)\s*(,|$)')
+
+
+def label_matchers(selector: str) -> list[tuple[str, str, str]]:
+    """(label, operator, value) for every matcher of a {...} selector, parsed
+    whole: each label name is a complete name (so xtenant is not tenant) and
+    any whitespace is allowed around the parts. A selector that does not
+    parse is refused."""
+    body = selector.strip()
+    if not body:
+        return []
+    if not (body.startswith("{") and body.endswith("}")):
+        raise CatalogError(f"cannot parse selector {selector!r}")
+    body, out, i = body[1:-1], [], 0
+    if not body.strip():
+        return []
+    while i < len(body):
+        m = _MATCHER_RE.match(body, i)
+        if not m or m.end() == i:
+            raise CatalogError(f"cannot parse selector {selector!r}")
+        out.append((m.group(1), m.group(2), m.group(3)[1:-1]))
+        i = m.end()
+        if m.group(4) == "" and i < len(body):
+            raise CatalogError(f"cannot parse selector {selector!r}")
+    return out
+
+
 def check_isolation(queries, table: dict | None = None) -> None:
     table = SIGNAL_TENANT_LABEL if table is None else table
     for q in queries:
@@ -368,7 +397,11 @@ def check_isolation(queries, table: dict | None = None) -> None:
                 continue
             op = "=" if q.kind == "load" else "!="
             want = f'{label}{op}"${{load_tenant}}"'
-            if want not in selector.replace(" ", ""):
+            try:
+                matchers = label_matchers(selector)
+            except CatalogError as e:
+                raise CatalogError(f"{q.ref}: {e}") from None
+            if (label, op, "${load_tenant}") not in matchers:
                 side = "keep only" if q.kind == "load" else "exclude"
                 raise CatalogError(f"{q.ref}: {metric} carries tenant label {label!r}; the query "
                                    f"must {side} the load tenant with {want}")

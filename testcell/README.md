@@ -44,6 +44,7 @@ testcell queries isolation [--json]
 testcell baseline list [--revision R] [--json]
 testcell baseline repair
 testcell baseline prune --keep-days N
+testcell baseline accept --query <name> --revision <rev>
 testcell kill on --by <who> --reason <why> | off | status
 testcell deploy plan [--json]
 ```
@@ -216,10 +217,17 @@ memory, and appends one line per series (17 today). The measured cost is in
 
 ### Rules
 
+- **Maturity.** A query is evaluated, recorded and judged only once its whole
+  `window` lies after the running revision's start time (`since` in the deploy
+  state). Before that its series are `not_mature`: nothing is recorded, and the
+  verdict is insufficient with the time left. A missing or future start time is
+  never mature.
 - **Reference.** For each series, the reference is the newest usable record of
   a revision other than the current one. A record is usable when it has a
-  finite value, no error, was not recorded with the kill switch engaged, and
-  its revision is not in the deploy state's no-retry record. A `+Inf` value
+  finite value, no error, was not recorded with the kill switch engaged, was
+  not itself a regression (`regression: true`, until `testcell baseline accept`
+  clears it), and its revision is not in the deploy state's no-retry record. So
+  one more deploy never clears a regression. A `+Inf` value
   (`histogram_quantile` above the top bucket) is never a reference: its
   allowance would be infinite and hide every later regression.
 - **Regression.** A change in the query's `worse` direction of more than
@@ -306,12 +314,22 @@ real baselines.
 
 ### Drift
 
-The reference is always the previous revision, not a fixed level. A slow creep
+The reference is the last usable revision, not a fixed level. A slow creep
 that stays under the tolerance at every deploy therefore never alerts, however
-far it adds up over many revisions. And a regression that shipped (alerted at
-`warning`, not blocked) becomes the reference for the next revision, which is
-then judged against the worse value. Read the history with
-`testcell baseline list` to see a trend; the compare step does not.
+far it adds up over many revisions. A regressed value does not become the
+reference (it is flagged), so later revisions keep being judged against the
+level before the regression until an operator runs `testcell baseline accept`.
+Read the history with `testcell baseline list` to see a trend; the compare
+step does not.
+
+### Prometheus client
+
+`prom.py` asks only the configured Prometheus: redirects are refused, an answer
+larger than 4 MiB is an error, and plain `http://` is accepted only for a
+loopback host (`https://` otherwise), checked when the config loads. Text from
+a Prometheus error answer is data: it is clipped to 200 characters and control
+characters are removed before it reaches the store, stdout or an alert. No
+error message repeats the URL.
 
 ## Isolation from the load tenant
 
@@ -329,7 +347,10 @@ steward, command or path identifier", and the registering code agrees
 catalog reads (all `None` today). The catalog check fails when a query reads a
 metric missing from that table, and, for a metric that has a label, when the
 selector lacks `<label>!="${load_tenant}"` (gate, chaos) or
-`<label>="${load_tenant}"` (load) on any use. Every metric name in the PromQL
+`<label>="${load_tenant}"` (load) on any use. The selector is parsed into
+whole matchers (a label name must match exactly, so `xtenant` is not
+`tenant`; any whitespace around the parts is allowed), and a selector that
+does not parse is refused. Every metric name in the PromQL
 counts, whatever its prefix (a histogram's `_bucket`, `_sum` and `_count`
 series map to the histogram). A `__name__` matcher, or a selector with no
 metric name in front of it, is refused: either could read any metric, so no

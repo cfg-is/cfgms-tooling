@@ -636,8 +636,14 @@ class PrometheusCompareTests(unittest.TestCase):
                 else:
                     self.srv.vector(rendered, value)
 
-    def deploy(self, rev, ms, day):
-        DeployState(os.path.join(self.tc_dir, "state.json")).set_running("controller", rev)
+    def deploy(self, rev, ms, day, since_ago=3600):
+        """rev runs since since_ago seconds (None: no start time); 15m window."""
+        def started(s):
+            s["running"]["controller"] = {"revision": rev}
+            if since_ago is not None:
+                t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=since_ago)
+                s["running"]["controller"]["since"] = t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        DeployState(os.path.join(self.tc_dir, "state.json")).update(started)
         self.rows += [row(rev, "steward_list", True, ms, f"2026-11-{day}T00:00:00Z") for _ in range(10)]
         write_results(self.tmp, self.rows)
 
@@ -795,6 +801,81 @@ class PrometheusCompareTests(unittest.TestCase):
         with self.assertRaises(cell.CompositionError):
             driver.load_settings(composition(self.tmp, data_lost_revisions=0))
         self.assertEqual(driver.load_settings(composition(self.tmp))["data_lost_revisions"], 3)
+
+    # -- maturity: the query window must hold only the running revision's traffic --
+
+    def store_revisions(self):
+        p = os.path.join(self.tc_dir, "baselines.jsonl")
+        return [json.loads(ln)["revision"] for ln in Path(p).read_text().splitlines()] if os.path.exists(p) else []
+
+    def test_just_after_a_deploy_nothing_is_recorded_and_enforce_is_4(self):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 29, since_ago=60)  # 15m window, deployed a minute ago
+        self.answer(1000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("not mature", out)
+        self.assertIn("s left", out)
+        self.assertNotIn(RB, self.store_revisions(), "nothing recorded for the new revision")
+        self.assertEqual(AlertSink(self.sink).alerts(), [])
+        self.deploy(RB, 500, 29, since_ago=901)  # same revision, the window has passed
+        self.rows = self.rows[:-10]
+        write_results(self.tmp, self.rows)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 3, out)
+        self.assertIn(RB, self.store_revisions())
+
+    def test_missing_start_time_is_not_mature(self):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 29, since_ago=None)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("no usable start time", out)
+
+    def test_measure_just_after_a_deploy_is_a_note(self):
+        self.set_mode("measure")
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 29, since_ago=60)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(measure, not part of the verdict) not mature", out)
+
+    # -- inputs the driver must pass to the baseline compare --
+
+    def test_the_composition_kill_switch_counts_in_the_prometheus_part(self):
+        self.baseline_then(1000)
+        KillSwitch(os.path.join(self.tmp, "KILL")).engage("ops", "maintenance")  # load.kill_switch
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("kill switch engaged", out)
+
+    def test_no_retry_revisions_are_never_the_reference(self):
+        rc_ = "c" * 40
+        self.deploy(RA, 500, 27)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 28)
+        self.answer(5)  # better, so RB is a usable reference
+        self.compare()
+        DeployState(os.path.join(self.tc_dir, "state.json")).mark_no_retry(RB, "rolled back")
+        self.deploy(rc_, 500, 29)
+        self.answer(9)  # vs RB (5): a regression; vs RA (10): ok
+        rc, out, _ = self.compare()
+        self.assertIn(f"LOAD SERIES ok load.config_convergence_p95@2 value=9 previous=10@{RA}", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_candidate_prefix_shorter_than_7_is_not_the_running_revision(self):
+        self.baseline_then(10)
+        rc, out, _ = self.compare("--candidate", RB[:6])
+        self.assertIn(f"not the candidate {RB[:6]}", out)
+        self.assertEqual(rc, 4)
+        self.assertNotIn(f"not the candidate {RB[:7]}", self.compare("--candidate", RB[:7])[1])
 
     def test_alert_without_a_sink_is_refused_at_load_time(self):
         Path(self.cpath).write_text(json.dumps(composition(

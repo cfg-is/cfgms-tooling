@@ -24,6 +24,9 @@ import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+# Not every platform has O_NOFOLLOW (Windows does not); there it is 0.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+
 if os.name == "nt":  # pragma: no cover - the agent runs on Linux; Windows is for local tests
     import msvcrt
 
@@ -190,13 +193,15 @@ def append_jsonl(path: str | os.PathLike, event: dict) -> None:
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     line = json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n"
-    if p.exists() and p.stat().st_size > 0:
-        with p.open("rb") as f:
-            f.seek(-1, os.SEEK_END)
-            if f.read(1) != b"\n":
-                line = "\n" + line
-    fd = os.open(p, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o640)
+    # O_NOFOLLOW: a symlink planted at the path is refused (OSError), never
+    # followed to append somewhere else. A new file is created 0600.
+    fd = os.open(p, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o600)
     try:
+        size = os.fstat(fd).st_size
+        if size > 0:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                line = "\n" + line
         os.write(fd, line.encode("utf-8"))
         os.fsync(fd)
     finally:

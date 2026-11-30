@@ -21,7 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import testcell  # noqa: E402
 from alerts import AlertSink  # noqa: E402
-from baseline import (INSUFFICIENT, OK, REGRESSION, BaselineStore, alert_key, compare,  # noqa: E402
+from baseline import (INSUFFICIENT, OK, REGRESSION, BaselineStore, alert_key,  # noqa: E402
                       findings, is_regression, raise_load_alerts, series_key, verdict)
 from cellstate import KillSwitch  # noqa: E402
 from config import ConfigError, load_config  # noqa: E402
@@ -29,6 +29,15 @@ from prom import Prometheus, PromError  # noqa: E402
 from queries import (QUERIES_DIR, SIGNAL_TENANT_LABEL, CatalogError, Query,  # noqa: E402
                      _known, check_isolation, load_catalog, metrics_of)
 from queries_test import PromServer  # noqa: E402
+import baseline  # noqa: E402
+
+
+def compare(*args, **kw):
+    """baseline.compare with a revision that started long ago (mature), unless
+    the test sets running_since."""
+    kw.setdefault("running_since", 0.0)
+    return baseline.compare(*args, **kw)
+
 
 R0 = "0" * 39 + "a"
 R1 = "1" * 39 + "b"
@@ -131,7 +140,22 @@ class CompareTest(Base):
         self.assertEqual(c.status, "regression")
         self.assertEqual((c.previous_revision, c.previous_value), (R0, 10))
         self.assertEqual((c.delta, c.allowed), (10, 2.5))
-        self.assertEqual(self.run_at(R2, 21).status, "ok", "compared with R1, the latest earlier revision")
+        self.assertTrue(self.store.records()[-1]["regression"], "the regressed value is flagged")
+        c = self.run_at(R2, 21)
+        self.assertEqual((c.status, c.previous_revision), ("regression", R0),
+                         "a regressed revision is never the next reference: one more deploy does not clear it")
+
+    def test_accept_makes_a_regressed_level_the_reference(self):
+        self.run_at(R0, 10)
+        self.run_at(R1, 1000)
+        self.assertEqual(self.store.accept("load.x", R2), 0, "nothing flagged at R2")
+        self.assertEqual(self.store.accept("load.x", R1), 1)
+        self.assertEqual(self.store.accept("load.x@1", R1), 0, "already accepted")
+        rec = self.store.records()[-1]
+        self.assertFalse(rec["regression"])
+        self.assertIn("accepted", rec)
+        c = self.run_at(R2, 1001)
+        self.assertEqual((c.status, c.previous_revision), ("ok", R1))
 
     def test_same_revision_twice_never_compares_with_itself(self):
         self.run_at(R0, 10)
@@ -216,7 +240,7 @@ class CompareTest(Base):
     def test_index_keeps_one_record_per_series_and_revision(self):
         for i in range(30):
             self.run_at(R0, 10 + i)
-        self.run_at(R1, 50)
+        self.run_at(R1, 45)
         h = self.store.index()[series_key(lq(), PARAMS)]
         self.assertEqual(sorted(h.usable), sorted([R0, R1]))
         self.assertEqual(h.usable[R0][1]["value"], 39, "the newest record of R0")
@@ -309,6 +333,41 @@ class CompareTest(Base):
         g = Query(name="gate.x", version=1, kind="gate", description="d", promql="up", op=">=", threshold=1)
         with self.assertRaisesRegex(CatalogError, "not a load query"):
             compare([g], self.prom, PARAMS, revision=R0, store=self.store, cell="c")
+
+
+class MaturityTest(Base):
+    """A series is judged and recorded only once its whole window lies after the
+    running revision's start (PARAMS window 5m = 300 s; run_at evaluates at 1700000000)."""
+    AT = 1700000000
+
+    def test_just_after_deploy_nothing_is_recorded_and_the_verdict_is_insufficient(self):
+        self.run_at(R0, 10)
+        c = self.run_at(R1, 1000, running_since=self.AT - 60)
+        self.assertEqual((c.status, c.mature_in), ("not_mature", 240))
+        self.assertEqual([r["revision"] for r in self.store.records()], [R0], "nothing recorded for R1")
+        v, reasons = verdict(self.last)
+        self.assertEqual(v, INSUFFICIENT)
+        self.assertIn("240 s left", " ".join(reasons))
+        self.assertEqual(findings(self.last), [])
+
+    def test_after_the_window_the_series_is_recorded_and_judged(self):
+        self.run_at(R0, 10)
+        c = self.run_at(R1, 1000, running_since=self.AT - 300)
+        self.assertEqual(c.status, "regression")
+        self.assertEqual(self.store.records()[-1]["revision"], R1)
+
+    def test_missing_or_future_start_time_is_never_mature(self):
+        for since in (None, self.AT + 5):
+            c = self.run_at(R1, 10, running_since=since)
+            self.assertEqual((c.status, c.mature_in), ("not_mature", None))
+            self.assertIn("no usable start time", " ".join(verdict(self.last)[1]))
+        self.assertEqual(self.store.records(), [])
+
+    def test_duration_parsing(self):
+        self.assertEqual(baseline.duration_seconds("1h30m"), 5400)
+        self.assertEqual(baseline.duration_seconds("15m"), 900)
+        with self.assertRaises(CatalogError):
+            baseline.duration_seconds("15 m")
 
 
 class VerdictTest(Base):
@@ -481,6 +540,92 @@ class PrometheusUrlTest(unittest.TestCase):
         self.assertNotIn(self.SECRET, str(cm.exception))
 
 
+class _OddServer:
+    """A local HTTP server, started and stopped inside one test, that answers
+    every request with one canned (status, headers, body)."""
+
+    def __init__(self, status, body, headers=()):
+        import threading
+        from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+        self.hits = []
+        outer = self
+
+        class H(BaseHTTPRequestHandler):
+            def do_GET(self):
+                outer.hits.append(self.path)
+                self.send_response(status)
+                for k, v in headers:
+                    self.send_header(k, v)
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+
+class PrometheusClientHardeningTest(unittest.TestCase):
+    def serve(self, status, body, headers=()):
+        s = _OddServer(status, body, headers)
+        self.addCleanup(s.close)
+        return s
+
+    def test_redirects_are_refused_not_followed(self):
+        target = self.serve(200, b'{"status":"success","data":{"resultType":"scalar","result":[1,"7"]}}')
+        s = self.serve(302, b"", [("Location", target.url + "/api/v1/query?query=up")])
+        with self.assertRaisesRegex(PromError, "HTTP 302"):
+            Prometheus(s.url, timeout=5).query_value("up")
+        self.assertEqual(target.hits, [], "the redirect target was never asked")
+
+    def test_response_size_is_capped(self):
+        from prom import MAX_RESPONSE_BYTES
+        s = self.serve(200, b" " * (MAX_RESPONSE_BYTES + 10) + b"{}")
+        with self.assertRaisesRegex(PromError, "larger than"):
+            Prometheus(s.url, timeout=5).query_value("up")
+
+    def test_server_error_text_is_sanitised(self):
+        evil = "bad\x1b[31m\r\nINJECTED " + "x" * 500
+        s = self.serve(200, json.dumps({"status": "error", "errorType": "exec\x07ution", "error": evil}).encode())
+        with self.assertRaises(PromError) as cm:
+            Prometheus(s.url, timeout=5).query_value("up")
+        msg = str(cm.exception)
+        self.assertFalse(any(not ch.isprintable() for ch in msg), repr(msg))
+        self.assertLess(len(msg), 450)
+        self.assertIn("execution", msg)
+
+    def test_plain_http_off_loopback_is_refused(self):
+        for url in ("http://prometheus.example:9090", "http://10.0.0.5:9090"):
+            with self.subTest(url=url), self.assertRaisesRegex(PromError, "https"):
+                Prometheus(url)
+        for url in ("http://127.0.0.1:9091", "http://localhost:9091", "http://[::1]:9091",
+                    "https://prometheus.example:9090"):
+            Prometheus(url)
+
+    def test_url_error_text_is_not_echoed(self):
+        prom = Prometheus("http://127.0.0.1:1", timeout=2)
+        prom.base_url = "nosuchscheme://S3CRETTOKEN"
+        with self.assertRaises(PromError) as cm:
+            prom.query_value("up")
+        self.assertNotIn("S3CRETTOKEN", str(cm.exception))
+        self.assertNotIn("nosuchscheme", str(cm.exception))
+
+
+class ParamRuleTest(unittest.TestCase):
+    def test_trailing_newline_is_refused(self):
+        with self.assertRaisesRegex(CatalogError, "invalid form"):
+            lq().render({"job": "j", "window": "5m\n"})
+        with self.assertRaisesRegex(CatalogError, "invalid form"):
+            lq().render({"job": "j\n", "window": "5m"})
+
+
 class StoreTest(unittest.TestCase):
     def setUp(self):
         d = tempfile.mkdtemp()
@@ -646,6 +791,20 @@ class IsolationTest(unittest.TestCase):
         with self.assertRaises(CatalogError):
             check_isolation([lq(promql="sum(cfgms_x)")], table)
 
+    def test_tenant_matcher_is_parsed_not_matched_by_substring(self):
+        table = {"cfgms_x": "tenant"}
+        gate = Query(name="gate.x", version=1, kind="gate", description="d",
+                     promql='sum(cfgms_x{xtenant!="${load_tenant}"})', op=">=", threshold=1)
+        with self.assertRaisesRegex(CatalogError, "must exclude the load tenant"):
+            check_isolation([gate], table)
+        tabbed = Query(**{**gate.__dict__, "promql": 'sum(cfgms_x{job="j",\ttenant\t!=\t"${load_tenant}"\n})'})
+        check_isolation([tabbed], table)
+        with self.assertRaises(CatalogError):
+            check_isolation([Query(**{**gate.__dict__, "promql": 'sum(cfgms_x{tenant!~"${load_tenant}"})'})], table)
+        with self.assertRaisesRegex(CatalogError, "cannot parse selector"):
+            check_isolation([Query(**{**gate.__dict__, "promql": 'sum(cfgms_x{tenant!="${load_tenant}" job="j"})'})],
+                            table)
+
     def test_metric_parsing(self):
         self.assertEqual(metrics_of('min(up{job="j"})'), [("up", '{job="j"}')])
         self.assertEqual([m for m, _ in metrics_of(
@@ -734,6 +893,23 @@ class CliTest(Base):
         self.assertIn("dropped 0 record(s)", out)
         KillSwitch(self.dir / "KILL").engage("ops", "maintenance")
         self.assertEqual(self.cli("baseline", "prune", "--keep-days", "7")[0], testcell.EXIT_KILLED)
+
+    def test_accept_command(self):
+        self.srv.vector(self.rendered, 10)
+        compare([self.q], self.prom, PARAMS, revision=R0, store=self.store, cell="c")
+        self.srv.vector(self.rendered, 1000)
+        compare([self.q], self.prom, PARAMS, revision=R1, store=self.store, cell="c")
+        KillSwitch(self.dir / "KILL").engage("ops", "maintenance")
+        rc, _, err = self.cli("baseline", "accept", "--query", self.q.name, "--revision", R1)
+        self.assertEqual(rc, testcell.EXIT_KILLED)
+        self.assertTrue(self.store.records()[-1]["regression"], "unchanged under the kill switch")
+        KillSwitch(self.dir / "KILL").release()
+        rc, out, _ = self.cli("baseline", "accept", "--query", self.q.name, "--revision", R1)
+        self.assertEqual(rc, 0)
+        self.assertIn("accepted 1 regressed record(s)", out)
+        self.assertFalse(self.store.records()[-1]["regression"])
+        rc, out, _ = self.cli("baseline", "accept", "--query", self.q.name, "--revision", R1)
+        self.assertIn("nothing changed", out)
 
     def test_there_is_no_second_compare_entry_point(self):
         # The one load compare is load/driver.py compare.

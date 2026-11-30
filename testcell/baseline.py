@@ -73,7 +73,18 @@ from cellstate import append_jsonl, exclusive_lock, read_jsonl
 from prom import Prometheus, PromError
 from queries import CatalogError, Query
 
-STATUSES = ("ok", "regression", "no_baseline", "no_data", "data_lost", "error", "kill_switch")
+STATUSES = ("ok", "regression", "no_baseline", "no_data", "data_lost", "error", "kill_switch",
+            "not_mature")
+_DURATION_RE = re.compile(r"([0-9]+)(ms|s|m|h|d|w|y)")
+_DURATION_UNIT = {"ms": 0.001, "s": 1, "m": 60, "h": 3600, "d": 86400, "w": 604800, "y": 31536000}
+
+
+def duration_seconds(text: str) -> float:
+    """A Prometheus duration ("15m", "1h30m") in seconds."""
+    parts = _DURATION_RE.findall(str(text))
+    if not parts or "".join(n + u for n, u in parts) != str(text):
+        raise CatalogError("window must be a Prometheus duration such as 15m")
+    return sum(int(n) * _DURATION_UNIT[u] for n, u in parts)
 OK, REGRESSION, INSUFFICIENT = "ok", "regression", "insufficient"
 FULL_REVISION_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 # Relative slack for the tolerance edge: 1.2 -> 1.5 with an allowance of 0.3
@@ -91,13 +102,14 @@ def _valid_record(ev: dict) -> bool:
     return (ev.get("type") == "baseline"
             and isinstance(ev.get("key"), str) and isinstance(ev.get("revision"), str)
             and isinstance(ev.get("query"), str)
+            and isinstance(ev.get("regression", False), bool)
             and (v is None or (isinstance(v, (int, float)) and not isinstance(v, bool))))
 
 
 def _usable(r: dict) -> bool:
     v = r.get("value")
-    return (not r.get("kill_switch") and not r.get("error") and v is not None
-            and math.isfinite(v))
+    return (not r.get("kill_switch") and not r.get("error") and not r.get("regression")
+            and v is not None and math.isfinite(v))
 
 
 class BaselineStore:
@@ -184,7 +196,7 @@ class BaselineStore:
                     f.write(line + b"\n")
                 f.flush()
                 os.fsync(f.fileno())
-            os.chmod(tmp, 0o640)
+            os.chmod(tmp, 0o600)
             os.replace(tmp, self.path)
         except BaseException:
             with contextlib.suppress(FileNotFoundError):
@@ -233,6 +245,27 @@ class BaselineStore:
             if dropped:
                 self._rewrite(keep)
             return dropped
+
+
+    def accept(self, query: str, revision: str) -> int:
+        """Clear the regression flag of every record of `query` (name or
+        name@version) at `revision`, so those values can be a reference: an
+        operator accepts the new level. Atomic rewrite under the store's lock.
+        Returns the number of records changed."""
+        def matches(r):
+            return r["revision"] == revision and (r["query"] == query or r["query"].split("@")[0] == query)
+
+        with exclusive_lock(self.lock_path):
+            rows, changed = [], 0
+            for _, raw, r in self._scan():
+                if r is not None and r.get("regression") and matches(r):
+                    r = {**r, "regression": False, "accepted": utcnow()}
+                    raw = json.dumps(r, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                    changed += 1
+                rows.append(raw)
+            if changed:
+                self._rewrite(rows)
+            return changed
 
 
 _REF_FIELDS = ("revision", "value", "promql", "at", "ts")
@@ -289,6 +322,7 @@ class Comparison:
     allowed: float | None = None
     delta: float | None = None
     error: str = ""
+    mature_in: float | None = None   # not_mature: seconds until the window is all this revision's
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -314,10 +348,16 @@ class BaselineRun:
 def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: str,
             store: BaselineStore, cell: str, excluded: set[str] | frozenset = frozenset(),
             kill_switch: bool = False, at: float | None = None,
-            lost_within: int = 3) -> BaselineRun:
+            lost_within: int = 3, running_since: float | None) -> BaselineRun:
     """Evaluate each load query (once per `each` value) for `revision`, record
     the value in the store and compare it with the previous revision's
-    baseline."""
+    baseline.
+
+    running_since is when `revision` started running (epoch seconds, from the
+    deploy state). A query is judged and recorded only once its whole
+    ${window} lies after that: before, the window still holds the previous
+    revision's traffic. Until then its series are not_mature and nothing is
+    recorded; a missing or future start time is never mature."""
     for q in queries:
         if q.kind != "load":
             raise CatalogError(f"{q.ref} is not a load query; only load queries have baselines")
@@ -341,19 +381,24 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
     damaged = list(store.damaged_lines)
     results = []
     for q in queries:
+        window = duration_seconds(params["window"]) if "window" in q.params() and "window" in params else 0
         for binding in q.bindings():
             p = {**params, **binding, "revision": revision}
             promql = q.render(p)
             key = series_key(q, p)
+            if running_since is None or running_since > at or at - running_since < window:
+                left = None if running_since is None or running_since > at else window - (at - running_since)
+                results.append(Comparison(query=q.ref, series=binding, key=key, revision=revision,
+                                          status="not_mature", value=None, promql=promql, at=at,
+                                          worse=q.worse, mature_in=left,
+                                          error="" if left is not None else "no usable start time"))
+                continue
             value, error = None, ""
             try:
                 value = prom.query_value(promql, at=at)
             except PromError as e:
                 error = str(e)
             ref = store.reference(key, revision, excluded, index=history)
-            store.append({"ts": utcnow(), "cell": cell, "revision": revision, "query": q.ref,
-                          "series": binding, "key": key, "value": value, "promql": promql,
-                          "at": at, "kill_switch": kill_switch, "error": error})
             c = Comparison(query=q.ref, series=binding, key=key, revision=revision,
                            status="ok", value=value, promql=promql, at=at, worse=q.worse,
                            tolerance={"ratio": q.tolerance_ratio, "absolute": q.tolerance_absolute},
@@ -384,6 +429,13 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
             else:
                 regressed, c.delta, c.allowed = is_regression(q, ref["value"], value)
                 c.status = "regression" if regressed else "ok"
+            # A regressed value is recorded but flagged: it is never a
+            # reference until an operator accepts it (testcell baseline accept),
+            # so one more deploy cannot clear a regression.
+            store.append({"ts": utcnow(), "cell": cell, "revision": revision, "query": q.ref,
+                          "series": binding, "key": key, "value": value, "promql": promql,
+                          "at": at, "kill_switch": kill_switch, "error": error,
+                          "regression": c.status == "regression"})
             results.append(c)
     return BaselineRun(revision=revision, kill_switch=kill_switch, comparisons=results,
                        damaged_lines=damaged, store_path=str(store.path))
@@ -397,6 +449,15 @@ def verdict(run: BaselineRun) -> tuple[str, list[str]]:
     reasons = []
     if run.kill_switch:
         return INSUFFICIENT, ["kill switch engaged: values recorded and flagged, nothing compared"]
+    unripe = [c for c in run.comparisons if c.status == "not_mature"]
+    if unripe:
+        lefts = [c.mature_in for c in unripe if c.mature_in is not None]
+        if len(lefts) < len(unripe):
+            reasons.append(f"not mature: no usable start time for {run.revision} in the deploy state, "
+                           "so the query window cannot be shown to hold only its traffic")
+        else:
+            reasons.append(f"not mature: {len(unripe)} series wait until the query window holds only "
+                           f"{run.revision}'s traffic ({max(lefts):.0f} s left)")
     if run.damaged_lines:
         reasons.append(f"{len(run.damaged_lines)} damaged line(s) in {run.store_path} "
                        f"(lines {run.damaged_lines}); a reference may be missing")

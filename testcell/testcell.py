@@ -10,6 +10,7 @@
     testcell queries isolation [--json]
     testcell baseline list [--revision R] [--json]
     testcell baseline repair
+    testcell baseline accept --query <name> --revision <rev>
     testcell baseline prune --keep-days N
     testcell kill on --by <who> --reason <why> | off | status
     testcell deploy plan [--json]
@@ -240,6 +241,20 @@ def cmd_baseline_repair(args) -> int:
     return EXIT_OK
 
 
+def cmd_baseline_accept(args) -> int:
+    cfg = load_config(args.config)
+    if not _store_rewrite_allowed(cfg):
+        return EXIT_KILLED
+    store = BaselineStore(cfg.baselines_path)
+    n = store.accept(args.query, args.revision)
+    if n:
+        print(f"accepted {n} regressed record(s) of {args.query} at {args.revision}: "
+              "they can now be the reference of later revisions")
+    else:
+        print(f"no regressed record of {args.query} at {args.revision}; nothing changed")
+    return EXIT_OK
+
+
 def cmd_baseline_prune(args) -> int:
     cfg = load_config(args.config)
     if not _store_rewrite_allowed(cfg):
@@ -365,6 +380,10 @@ def build_parser() -> argparse.ArgumentParser:
     bl.set_defaults(fn=cmd_baseline_list)
     ba.add_parser("repair", help="move damaged lines to <store>.damaged.jsonl and rewrite the store"
                   ).set_defaults(fn=cmd_baseline_repair)
+    bac = ba.add_parser("accept", help="accept a regressed level on purpose: it may be a reference again")
+    bac.add_argument("--query", required=True, help="load query name or name@version")
+    bac.add_argument("--revision", required=True)
+    bac.set_defaults(fn=cmd_baseline_accept)
     bp = ba.add_parser("prune", help="drop old records; keep each series' newest usable record per revision")
     bp.add_argument("--keep-days", type=int, required=True)
     bp.set_defaults(fn=cmd_baseline_prune)

@@ -7,6 +7,8 @@ from __future__ import annotations
 import contextlib
 import io
 import json
+import os
+import stat
 import sys
 import tempfile
 import unittest
@@ -15,7 +17,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import testcell  # noqa: E402
-from cellstate import DeployLock, DeployState, KillSwitch  # noqa: E402
+from cellstate import DeployLock, DeployState, KillSwitch, append_jsonl  # noqa: E402
 from selector import GitHubSource, SourceError  # noqa: E402
 
 
@@ -280,6 +282,26 @@ class DeployPlanTest(CLITest):
         rc, out, err = self.run_cli("deploy", "plan")
         self.assertEqual(rc, 1)
         self.assertIn("HTTP 502", err)
+
+
+class AppendJsonlTest(unittest.TestCase):
+    @unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "O_NOFOLLOW is POSIX only")
+    def test_symlink_is_refused_and_new_files_are_0600(self):
+        with tempfile.TemporaryDirectory() as d:
+            elsewhere = Path(d) / "elsewhere.jsonl"
+            elsewhere.write_text("")
+            link = Path(d) / "alerts.jsonl"
+            link.symlink_to(elsewhere)
+            with self.assertRaises(OSError):
+                append_jsonl(link, {"a": 1})
+            self.assertEqual(elsewhere.read_text(), "", "nothing written through the link")
+            new = Path(d) / "new.jsonl"
+            append_jsonl(new, {"a": 1})
+            self.assertEqual(stat.S_IMODE(new.stat().st_mode) & 0o077, 0)
+            with new.open("ab") as f:
+                f.write(b'{"torn":')
+            append_jsonl(new, {"b": 2})
+            self.assertEqual(new.read_text().splitlines(), ['{"a":1}', '{"torn":', '{"b":2}'])
 
 
 if __name__ == "__main__":
