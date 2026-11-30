@@ -54,6 +54,7 @@ import argparse
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 
@@ -113,23 +114,70 @@ def cli_env():
     return {k: v for k, v in os.environ.items() if allowed(k)}
 
 
+# cfg's identity flags, both persistent on the root command:
+#   --authenticator  cmd/cfg/cmd/authenticator_login.go:61
+#   --bundle         cmd/cfg/cmd/root.go:45
 IDENTITY_FLAGS = ("--authenticator", "--bundle")
+# Flags whose value is the next argument, so that argument is never read as a flag:
+#   --output/-o      cmd/cfg/cmd/root.go:42 (the only other persistent root flag with a
+#                    value; --verbose/-v root.go:41, --no-bundle root.go:46 and
+#                    --no-browser stepup.go:94 are booleans)
+#   --url, --server-name, --tls-ca-cert, --format, --username: persistent flags of
+#                    command groups (account, controller, directory, module, refresh,
+#                    registration, tenant, token, webauthn, health ...) that a
+#                    controller_cli prefix may carry
+VALUE_FLAGS = ("--output", "-o", "--url", "--server-name", "--tls-ca-cert", "--format", "--username")
+
+
+NAME_IDENTITY = "name the identity once with --authenticator <name> or --bundle <path>"
+
+
+class IdentityError(ValueError):
+    pass
+
+
+def controller_identity(cli):
+    """("authenticator", name) or ("bundle", path): the one identity the controller CLI
+    argv names. cobra/pflag keeps the last value of a repeated flag, and an empty value
+    or --no-bundle sends cfg to CFGMS_AUTHENTICATOR, CFGMS_ADMIN_BUNDLE, a stored
+    session or the default bundle paths (cmd/cfg/cmd/client_helpers.go
+    resolveSessionOrBundleClient, findBundlePath). So the whole argv is scanned and it
+    must hold exactly one identity flag, with a non-empty value that is not a flag, and
+    no --no-bundle. Raises IdentityError otherwise."""
+    found, i = [], 0
+    while i < len(cli):
+        a = cli[i]
+        if a == "--":
+            break   # what follows is positional
+        name, eq, value = a.partition("=")
+        if name == "--no-bundle":
+            raise IdentityError("controller_cli must not pass --no-bundle")
+        if name in IDENTITY_FLAGS:
+            if not eq:
+                if i + 1 >= len(cli):
+                    raise IdentityError(f"controller_cli has {name} without a value; {NAME_IDENTITY}")
+                value, i = cli[i + 1], i + 1
+            if not value or value.startswith("-"):
+                raise IdentityError(f"controller_cli has {name} without a value; {NAME_IDENTITY}")
+            found.append((name[2:], value))
+        elif name in VALUE_FLAGS and not eq:
+            i += 1   # skip this flag's value
+        i += 1
+    if not found:
+        raise IdentityError("controller_cli must name its identity with --authenticator <name> or "
+                            "--bundle <path>; it is never taken from the environment or default paths")
+    if len(found) > 1:
+        raise IdentityError("controller_cli must name exactly one identity flag (--authenticator or "
+                            "--bundle); cfg would use only the last one")
+    return found[0]
 
 
 def explicit_identity(cli):
-    """True when the controller CLI argv names its identity itself: --authenticator
-    <name> (cmd/cfg/cmd/authenticator_login.go) or --bundle <path> (cmd/cfg/cmd/root.go),
-    in either the "--flag value" or the "--flag=value" form, with a non-empty value.
-    Without one, cfg would take the identity from CFGMS_AUTHENTICATOR,
-    CFGMS_ADMIN_BUNDLE, a stored session or the default bundle paths
-    (cmd/cfg/cmd/client_helpers.go resolveSessionOrBundleClient, findBundlePath)."""
-    for i, a in enumerate(cli):
-        for flag in IDENTITY_FLAGS:
-            if a == flag and i + 1 < len(cli) and cli[i + 1] and not cli[i + 1].startswith("-"):
-                return True
-            if a.startswith(flag + "=") and len(a) > len(flag) + 1:
-                return True
-    return False
+    try:
+        controller_identity(cli)
+    except IdentityError:
+        return False
+    return True
 
 
 def run_cli(runner, args):
@@ -215,9 +263,20 @@ def validate(doc):
         # --tls-insecure (cmd/cfg) turns off TLS verification for every call made
         # through controller_cli; the cell never runs the CLI that way.
         raise CompositionError("controller_cli must not turn off TLS verification (--tls-insecure)")
-    if cli and not explicit_identity(cli):
-        raise CompositionError("controller_cli must name its identity with --authenticator <name> or "
-                               "--bundle <path>; it is never taken from the environment or default paths")
+    if cli:
+        try:
+            kind, value = controller_identity(cli)
+        except IdentityError as e:
+            raise CompositionError(str(e)) from None
+        if kind == "bundle":
+            # cfg treats a --bundle path that is missing as only its first candidate and
+            # falls through to the default bundle paths, so the file must be there.
+            try:
+                st = os.stat(value)
+            except OSError:
+                st = None
+            if st is None or not stat.S_ISREG(st.st_mode):
+                raise CompositionError("controller_cli --bundle must name an existing regular file")
     out = dict(doc)
     out["mac_prefix"] = ":".join(octets)
     out["network"] = {"name": net["name"], "mtu": mtu}

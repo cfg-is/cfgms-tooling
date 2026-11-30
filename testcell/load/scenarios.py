@@ -90,20 +90,22 @@ def web_session_cli(controller_cli, authenticator):
     """controller_cli with its --authenticator value replaced. controller_cli must log
     in with --authenticator, so the web session is a login and every other flag (API
     URL, CA) stays the same."""
-    out, found, i = [], False, 0
+    out, i = [], 0
     while i < len(controller_cli):
         a = controller_cli[i]
         if a == "--authenticator" and i + 1 < len(controller_cli):
             out += [a, authenticator]
-            found, i = True, i + 2
+            i += 2
             continue
-        if a.startswith("--authenticator="):
-            out.append("--authenticator=" + authenticator)
-            found = True
-        else:
-            out.append(a)
+        out.append("--authenticator=" + authenticator if a.startswith("--authenticator=") else a)
         i += 1
-    if not found or not cell.explicit_identity(out):
+    # The copy must name exactly this authenticator as its one identity (the same rule
+    # cell.validate applies to controller_cli); a --bundle controller_cli is refused.
+    try:
+        identity = cell.controller_identity(out)
+    except cell.IdentityError:
+        identity = None
+    if identity != ("authenticator", authenticator):
         _err("web_session needs controller_cli to log in with --authenticator <name>")
     return out
 

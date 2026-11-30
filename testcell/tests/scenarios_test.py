@@ -552,6 +552,9 @@ class SecretTests(Base):
         with self.assertRaises(grant.CredentialError) as cm:
             grant.load_credential(("windows_target", "cfgms-load-grant"))
         self.assertIn("systemd_credential", str(cm.exception))
+        # Raised "from None": a traceback of this error never prints the store's error.
+        self.assertTrue(cm.exception.__suppress_context__)
+        self.assertIsNone(cm.exception.__cause__)
 
     def test_the_file_option_is_refused_at_load_naming_both_sources(self):
         comp = grant_comp(self.tmp, ["api_read"],
@@ -1039,25 +1042,58 @@ class ExplicitIdentityTests(Base):
     """controller_cli must name the CLI's identity itself, never leave it to
     CFGMS_AUTHENTICATOR, CFGMS_ADMIN_BUNDLE, a stored session or default bundle paths."""
 
+    def bundle(self, name="admin.bundle.yaml"):
+        path = os.path.join(self.tmp, name)
+        Path(path).write_text("bundle placeholder: never read by the tooling\n")
+        return path
+
+    def refused(self, cli):
+        comp = composition(self.tmp)
+        comp["controller_cli"] = cli
+        with self.assertRaises(cell.CompositionError) as cm:
+            cell.validate(comp)
+        return str(cm.exception)
+
     def test_controller_cli_without_an_explicit_identity_is_refused(self):
         for cli in (["cfg"], ["cfg", "--authenticator"], ["cfg", "--authenticator="], ["cfg", "--bundle"],
-                    ["cfg", "--bundle="], ["cfg", "--bundle", "--json"], ["cfg", "--no-bundle"],
-                    ["cfg", "--url", "https://controller.example:9080"], ["cfg", "--authenticatorx", "a"]):
+                    ["cfg", "--bundle="], ["cfg", "--bundle", "--json"], ["cfg", "--authenticator", "--bundle"],
+                    ["cfg", "--url", "https://controller.example:9080"], ["cfg", "--authenticatorx", "a"],
+                    # the value of a value-taking flag is never an identity flag
+                    ["cfg", "--output", "--authenticator", "x"], ["cfg", "-o", "--bundle", "x"],
+                    ["cfg", "--url", "--authenticator", "x"]):
             with self.subTest(cli=cli):
-                comp = composition(self.tmp)
-                comp["controller_cli"] = cli
-                with self.assertRaises(cell.CompositionError) as cm:
-                    cell.validate(comp)
-                self.assertIn("--authenticator", str(cm.exception))
+                self.assertIn("--authenticator", self.refused(cli))
+
+    def test_cfg_uses_the_last_value_so_only_one_identity_flag_is_allowed(self):
+        b = self.bundle()
+        for cli in (["cfg", "--authenticator", "x", "--authenticator="],
+                    ["cfg", "--authenticator", "x", "--authenticator", "y"],
+                    ["cfg", "--authenticator=x", "--authenticator=y"],
+                    ["cfg", "--authenticator", "x", "--bundle", b],
+                    ["cfg", "--bundle", b, "--authenticator=x"]):
+            with self.subTest(cli=cli):
+                self.refused(cli)
+
+    def test_no_bundle_is_refused(self):
+        for cli in (["cfg", "--authenticator", "x", "--no-bundle"], ["cfg", "--no-bundle=true", "--authenticator=x"]):
+            with self.subTest(cli=cli):
+                self.assertIn("--no-bundle", self.refused(cli))
+
+    def test_a_bundle_path_must_be_an_existing_regular_file(self):
+        self.assertIn("existing regular file", self.refused(["cfg", "--bundle", os.path.join(self.tmp, "missing.yaml")]))
+        self.assertIn("existing regular file", self.refused(["cfg", "--bundle=" + self.tmp]))   # a directory
 
     def test_either_identity_flag_in_either_form_is_accepted(self):
+        b = self.bundle()
         for cli in (["cfg", "--authenticator", "load-admin"], ["cfg", "--authenticator=load-admin"],
-                    ["cfg", "--bundle", "/etc/cfgms-testcell/admin.bundle.yaml"],
-                    ["cfg", "--url", "https://controller.example:9080", "--bundle=C:\\cfgms\\admin.bundle.yaml"]):
+                    ["cfg", "--bundle", b], ["cfg", "--url", "https://controller.example:9080", "--bundle=" + b],
+                    ["cfg", "-o", "json", "--authenticator", "load-admin"],
+                    ["cfg", "--output=json", "--server-name", "ctrl", "--authenticator", "load-admin"]):
             with self.subTest(cli=cli):
                 comp = composition(self.tmp)
                 comp["controller_cli"] = cli
                 self.assertEqual(cell.validate(comp)["controller_cli"], cli)
+        self.assertEqual(cell.controller_identity(["cfg", "-o", "json", "--bundle", b]), ("bundle", b))
         comp = composition(self.tmp)
         comp["controller_cli"] = []          # no controller CLI at all stays allowed (cell.py up/down)
         self.assertEqual(cell.validate(comp)["controller_cli"], [])

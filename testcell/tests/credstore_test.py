@@ -83,6 +83,28 @@ class CredstoreTests(unittest.TestCase):
             credstore._text(b"\xff" + self.secret.encode(), "t", "utf-8")
         self.assertIsNone(cm.exception.__context__)
 
+    def test_systemd_reader_refuses_symlinks_large_files_and_loose_names(self):
+        env = {"CREDENTIALS_DIRECTORY": self.d}
+        target = Path(self.d, "real")
+        target.write_text(self.secret)
+        os.symlink(target, os.path.join(self.d, "grant"))
+        with self.assertRaises(credstore.CredentialError) as cm:
+            credstore.read_systemd_credential("grant", env)
+        self.assertNotIn(self.secret, chain_text(cm.exception))
+        Path(self.d, "big").write_bytes(b"a" * (credstore.MAX_SECRET_BYTES + 1))
+        with self.assertRaises(credstore.CredentialError) as cm:
+            credstore.read_systemd_credential("big", env)
+        self.assertIn("larger than", str(cm.exception))
+        Path(self.d, "edge").write_bytes(b"a" * credstore.MAX_SECRET_BYTES)
+        self.assertEqual(len(credstore.read_systemd_credential("edge", env)), credstore.MAX_SECRET_BYTES)
+        Path(self.d, "with space").write_text(self.secret)    # exists, but the name is not allowed
+        Path(self.d, "real\n").write_text(self.secret)
+        for name in ("with space", "real\n", "../real", "real/x", ""):
+            with self.subTest(name=name), self.assertRaises(credstore.CredentialError):
+                credstore.read_systemd_credential(name, env)
+        with self.assertRaises(credstore.CredentialError):
+            credstore.parse_source({"systemd_credential": "real\n"})
+
     @unittest.skipUnless(sys.platform == "win32", "Windows Credential Manager")
     def test_missing_windows_credential_is_an_error(self):
         with self.assertRaises(credstore.CredentialError):

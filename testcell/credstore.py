@@ -21,7 +21,8 @@ import re
 import sys
 
 KINDS = ("windows_target", "systemd_credential")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+NAME_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,127}")   # used with fullmatch
+MAX_SECRET_BYTES = 4096
 
 
 class CredentialError(Exception):
@@ -33,7 +34,7 @@ def parse_source(cred):
     if not isinstance(cred, dict) or len(cred) != 1:
         raise CredentialError("credential must name exactly one of windows_target or systemd_credential")
     (kind, name), = cred.items()
-    if kind not in KINDS or not isinstance(name, str) or not NAME_RE.match(name):
+    if kind not in KINDS or not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise CredentialError("credential must be {\"windows_target\": NAME} or {\"systemd_credential\": NAME}")
     return kind, name
 
@@ -71,11 +72,17 @@ def read_systemd_credential(name, env=os.environ):
     if not d:
         raise CredentialError("CREDENTIALS_DIRECTORY is not set; run the tool from a unit with "
                               "LoadCredentialEncrypted=")
+    if not isinstance(name, str) or not NAME_RE.fullmatch(name):
+        raise CredentialError("credential must be {\"windows_target\": NAME} or {\"systemd_credential\": NAME}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
     try:
-        with open(os.path.join(d, name), "rb") as f:
-            raw = f.read()
+        fd = os.open(os.path.join(d, name), flags)   # a symlink is refused
+        with os.fdopen(fd, "rb") as f:
+            raw = f.read(MAX_SECRET_BYTES + 1)
     except OSError as e:
         raise CredentialError(f"cannot read credential {name!r}: {e.strerror or e}") from None
+    if len(raw) > MAX_SECRET_BYTES:
+        raise CredentialError(f"credential {name!r} is larger than {MAX_SECRET_BYTES} bytes")
     return _text(raw, name, "utf-8")
 
 

@@ -181,7 +181,9 @@ in memory only, and sends it only as the `Authorization` header. The loader
 
   systemd then decrypts it into `$CREDENTIALS_DIRECTORY` for the unit's lifetime
   only. Outside such a unit (for example `run --once` by hand), wrap the command in
-  `systemd-run --pipe --wait -p LoadCredentialEncrypted=...`.
+  `systemd-run --uid=<driver account> --pipe --wait -p LoadCredentialEncrypted=...`.
+  Without `--uid`, it runs as root, and the CLI then looks for root's software
+  authenticator.
 
 A composition that still has the old `load.grant.credential_file` is refused when it
 loads, and the message names the two options. `ca_file` is the controller's CA
@@ -239,13 +241,22 @@ certificate: it is public and not a secret, so a plain file is right for it.
   only `CFGMS_API_URL` from the cfg CLI's own. So `CFGMS_TLS_INSECURE*`, tokens and
   API keys never reach a child. A `controller_cli` with `--tls-insecure` is refused
   when the composition loads.
-- **Explicit identity.** `controller_cli` must name the identity it acts as, with
-  `--authenticator <name>` or `--bundle <path>` (either flag also as `--flag=value`).
-  Otherwise the composition is refused when it loads. The CLI is never left to pick
-  an identity from `CFGMS_AUTHENTICATOR`, `CFGMS_ADMIN_BUNDLE`, a stored session or
-  the default bundle paths (cfgms `cmd/cfg/cmd/client_helpers.go`). Neither variable
-  reaches a child. The `web_session` copy of `controller_cli` replaces the
-  `--authenticator` value, so it always names its identity too.
+- **Explicit identity.** `controller_cli` must name the identity it acts as, exactly
+  once, with `--authenticator <name>` or `--bundle <path>` (either flag also as
+  `--flag=value`). The composition is refused when it loads if it does not, if
+  either flag appears more than once (cfg uses the last value), if a value is empty,
+  or if it passes `--no-bundle`. The values of value-taking flags such as `--output`
+  are skipped, so they are never read as an identity flag (`cell.VALUE_FLAGS`).
+  Neither `CFGMS_AUTHENTICATOR` nor `CFGMS_ADMIN_BUNDLE` reaches a child.
+  - What this guarantees: `--authenticator` is the only credential cfg uses for the
+    call (cfgms `cmd/cfg/cmd/client_helpers.go`, `resolveSessionOrBundleClient`).
+  - What it does not guarantee: with `--bundle`, cfg treats the path only as its
+    first candidate. If the file is missing when the call runs, cfg goes on to the
+    default bundle paths (`findBundlePath`). The driver checks at load time that the
+    path is an existing regular file. A file removed after that still lets cfg fall
+    through. Prefer `--authenticator`.
+  - The `web_session` copy of `controller_cli` must name exactly its own
+    `--authenticator`; a `--bundle` `controller_cli` is refused for `web_session`.
 - **Grant credential.** Read from the OS credential store into memory only (see
   "Grant credential" above). It is sent only as the `Authorization` header, and never
   appears in argv, a result row, an error message (or any exception chained to one),
