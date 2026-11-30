@@ -1073,8 +1073,9 @@ def apply_owner_run_epics(out, runs, lease_rows=None):
     merged or closed and the owner says the epic is done), and that no
     unexpired `epic-<N>` lease holds: a lease means a run is building the
     epic now, here or on another host. The epic audit decides whether to
-    close the epic; the caller leaves out an epic it has audited after
-    `run_ended_at`. An epic stays in the list only while its run dir is
+    close the epic; drop_audited_epics (called after this by
+    apply_owner_epics) takes out an epic whose run the audit's marker
+    comment names. An epic stays in the list only while its run dir is
     kept (runindex.gc: by default 24 hours after REPORT). After that the
     epic is in epics_undecomposed again, and no audit is signalled."""
     held = owner_run_epics(runs, lease_rows)
@@ -1096,6 +1097,98 @@ def apply_owner_run_epics(out, runs, lease_rows=None):
     out["epics_undecomposed"] = keep
     out["epics_owner_run"] = owned
     out["epics_audit_due"] = due
+    return out
+
+
+# The marker that the epic audit posts on the epic issue when it has audited
+# an owner run (cfgms `.claude/commands/orc.md`, "Epic audit"):
+#   <!-- cfgms-owner-epic-audit run=<run id> verdict=COMPLETE|INCOMPLETE -->
+# The run id group has the character set of a run id (fsm/state.py
+# _RUN_ID_RE) and is greedy, so `run=epic-7-a` in `run=epic-7-ab` captures
+# `epic-7-ab`: a run id matches only as a whole, never as a prefix.
+_AUDIT_MARKER_RE = re.compile(r"cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)")
+_TRUSTED_COMMENT_ASSOCIATIONS = ("OWNER", "MEMBER", "COLLABORATOR")
+# The comments read for each audit-due epic: the last ones. The marker comes
+# after the run ended, so it is among them unless 100 comments came after it;
+# then the epic stays audit-due (fail closed).
+_AUDIT_COMMENTS_READ = 100
+
+
+def audit_marker_runs(comments):
+    """The run ids that a trusted audit marker names in `comments`
+    ([{authorAssociation, body}]). A comment counts only when its author
+    association is OWNER, MEMBER or COLLABORATOR; then every marker in its
+    body counts, wherever it is (also inside a code block or a quote). A
+    marker in a comment of any other author never counts, wherever it is."""
+    runs = set()
+    for c in comments or []:
+        if not isinstance(c, dict) or c.get("authorAssociation") not in _TRUSTED_COMMENT_ASSOCIATIONS:
+            continue
+        runs.update(m.group(1) for m in _AUDIT_MARKER_RE.finditer(str(c.get("body") or "")))
+    return runs
+
+
+def gh_graphql_epic_comments(numbers):
+    """{number: [{authorAssociation, body}]} with the last comments of each
+    issue in `numbers`, in one aliased GraphQL call for each 20 numbers (no
+    call when `numbers` is empty). A number whose comments did not come back
+    is not in the result; None when no call gave an answer."""
+    nums = sorted({int(n) for n in numbers if n is not None})
+    if not nums:
+        return {}
+    out, answered = {}, False
+    CHUNK = 20
+    for offset in range(0, len(nums), CHUNK):
+        chunk = nums[offset:offset + CHUNK]
+        query = (
+            "query { repository(owner: \"cfg-is\", name: \"cfgms\") {\n"
+            + "\n".join(f"    e{n}: issue(number: {n}) {{ comments(last: {_AUDIT_COMMENTS_READ}) "
+                        f"{{ nodes {{ authorAssociation body }} }} }}" for n in chunk)
+            + "\n} }"
+        )
+        resp = gh_graphql_tolerant(query)
+        if not isinstance(resp, dict):
+            continue
+        repo = (resp.get("data") or {}).get("repository") if isinstance(resp.get("data"), dict) else None
+        if not isinstance(repo, dict):
+            continue
+        answered = True
+        for n in chunk:
+            node = repo.get(f"e{n}")
+            nodes = ((node or {}).get("comments") or {}).get("nodes") if isinstance(node, dict) else None
+            if isinstance(nodes, list):
+                out[n] = nodes
+    return out if answered else None
+
+
+def drop_audited_epics(out, degraded_reasons, fetch_comments=None):
+    """Take each epic out of out["epics_audit_due"] whose run the epic audit
+    has audited: a trusted marker (audit_marker_runs) names the entry's
+    `run_id`. A marker for another run does not count. When the comments of
+    an epic cannot be read, the epic stays in the list (fail closed) and one
+    degraded reason names it. `fetch_comments` is gh_graphql_epic_comments
+    by default; it is called once, and only when the list is not empty."""
+    due = out.get("epics_audit_due") or []
+    if not due:
+        return out
+    fetch_comments = fetch_comments or gh_graphql_epic_comments
+    try:
+        comments = fetch_comments([d.get("number") for d in due])
+    except Exception:
+        comments = None
+    keep, unread = [], []
+    for d in due:
+        got = None if comments is None else comments.get(d.get("number"))
+        if got is None:
+            unread.append(d.get("number"))
+            keep.append(d)
+        elif d.get("run_id") not in audit_marker_runs(got):
+            keep.append(d)
+    if unread:
+        degraded_reasons.append(
+            "epic audit markers unreadable for epic " + ", ".join(f"#{n}" for n in unread)
+            + " — the comments could not be read, so each stays in epics_audit_due")
+    out["epics_audit_due"] = keep
     return out
 
 
@@ -1550,9 +1643,11 @@ def owner_file_overlaps(candidates, ready_parsed, dependencies):
 
 
 def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs=None, parents=None,
-                      caps=None, dependencies=None):
+                      caps=None, dependencies=None, fetch_comments=None):
     """The owner part of the preflight: read the holders, move each held
-    epic to out["epics_owner_run"] (apply_owner_run_epics) and write
+    epic to out["epics_owner_run"] (apply_owner_run_epics), take the epics
+    whose run is audited out of out["epics_audit_due"] (drop_audited_epics,
+    `fetch_comments` reads the comments) and write
     out["owner_start_recommendations"] and out["owner_attention"]. The plain
     Ready issues among `ready_parsed` (plain_issue_owner_candidates, with
     `prs` and `parents`) are owner candidates too; their numbers go to
@@ -1569,6 +1664,8 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     # An epic that an owner session builds has no stories and is not
     # "undecomposed": keep it away from the Planning Team.
     apply_owner_run_epics(out, runs, lease_rows)
+    # An audited run is not due again: the audit's marker comment says so.
+    drop_audited_epics(out, degraded_reasons, fetch_comments)
     # An epic whose project item is Ready gets an owner (EPIC-DESIGN.md §9).
     limit = owner_run_limit()
     if limit == OWNER_LIMIT_INVALID:

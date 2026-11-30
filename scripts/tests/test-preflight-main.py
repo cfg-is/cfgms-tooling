@@ -54,6 +54,15 @@ if argv[:2] == ["api", "graphql"]:
             "bodyRefs": {"nodes": []}}}))
         sys.exit(0)
     repo = {}
+    if re.search(r"\be\d+: issue\(number", query):
+        # the audit-marker read: world["comments"] = {"<n>": [{authorAssociation, body}]}
+        if world.get("comments_fail"):
+            print("gh: HTTP 502", file=sys.stderr)
+            sys.exit(1)
+        for num in re.findall(r"\be(\d+): issue\(number", query):
+            repo["e" + num] = {"comments": {"nodes": world.get("comments", {}).get(num, [])}}
+        print(json.dumps({"data": {"repository": repo}}))
+        sys.exit(0)
     for kind, num in re.findall(r"\b([ip])(\d+): (?:issue|pullRequest)\(number", query):
         if kind == "i":
             issue = world.get("issues", {}).get(num)
@@ -378,6 +387,77 @@ class PreflightMain(unittest.TestCase):
         self.assertEqual([d["number"] for d in out["epics_audit_due"]], [7])
         self.assertEqual(out["owner_attention"], [])
         self.assertEqual(self.starts(out), [(7, "hold", "not_ready")])
+
+    # --- the audit marker ends the audit-due signal (cfgms-tooling issue 68) -----
+    def audited_world(self, *comments):
+        """Epic 7: its run epic-7-a ended in REPORT, the audit found it
+        incomplete, and a person set the item to Ready for a new run. The
+        epic has `comments` ([(authorAssociation, body)])."""
+        self.board = [item(7, "Ready", "epic 7")]
+        self.make_run(7, OWNER + [("OWNER", "done", "REPORT")], done=True)
+        self.world["comments"] = {"7": [{"authorAssociation": a, "body": b} for a, b in comments]}
+
+    @staticmethod
+    def marker(run_id, verdict="INCOMPLETE"):
+        return f"<!-- cfgms-owner-epic-audit run={run_id} verdict={verdict} -->\n- a gap"
+
+    def marker_reasons(self, out):
+        return [r for r in out["degraded_reasons"] if "epic audit markers" in r]
+
+    def test_no_marker_the_audit_is_due(self):
+        self.audited_world(("OWNER", "a comment with no marker"))
+        out = self.run_main()
+        self.assertEqual([d["number"] for d in out["epics_audit_due"]], [7])
+        self.assertEqual(self.marker_reasons(out), [])
+
+    def test_a_trusted_marker_for_this_run_ends_the_audit_and_the_epic_can_start(self):
+        for assoc in ("OWNER", "MEMBER", "COLLABORATOR"):
+            with self.subTest(assoc=assoc):
+                self.audited_world(("NONE", "hello"), (assoc, self.marker("epic-7-a")))
+                out = self.run_main()
+                self.assertEqual(out["epics_audit_due"], [])
+                self.assertEqual(self.starts(out), [(7, "start", "ready")])
+                self.assertEqual(self.marker_reasons(out), [])
+                # the other lists are as before: the epic is not offered for decomposition
+                self.assertEqual([e["number"] for e in out["epics_owner_run"]], [7])
+                shutil.rmtree(self.base / "epic-7-a")
+
+    def test_a_marker_for_an_older_run_leaves_the_audit_due(self):
+        self.audited_world(("OWNER", self.marker("epic-7-0")))
+        out = self.run_main()
+        self.assertEqual([d["number"] for d in out["epics_audit_due"]], [7])
+
+    def test_a_marker_for_a_longer_run_id_is_no_marker_for_this_run(self):
+        """`run=<id>` matches the whole run id: epic-7-a is a prefix of
+        epic-7-ab and of epic-7-a.2, which are other runs."""
+        self.audited_world(("OWNER", self.marker("epic-7-ab")), ("OWNER", self.marker("epic-7-a.2")))
+        out = self.run_main()
+        self.assertEqual([d["number"] for d in out["epics_audit_due"]], [7])
+
+    def test_a_marker_of_an_untrusted_author_leaves_the_audit_due(self):
+        for assoc in ("NONE", "CONTRIBUTOR", "FIRST_TIME_CONTRIBUTOR", "FIRST_TIMER", None):
+            with self.subTest(assoc=assoc):
+                self.audited_world((assoc, self.marker("epic-7-a")),
+                                   (assoc, "```\n" + self.marker("epic-7-a") + "\n```"))
+                out = self.run_main()
+                self.assertEqual([d["number"] for d in out["epics_audit_due"]], [7])
+                shutil.rmtree(self.base / "epic-7-a")
+
+    def test_a_trusted_marker_inside_a_code_block_counts(self):
+        """The rule: the author decides, not where the marker is in the body."""
+        self.audited_world(("MEMBER", "The audit:\n```\n" + self.marker("epic-7-a") + "\n```"))
+        out = self.run_main()
+        self.assertEqual(out["epics_audit_due"], [])
+
+    def test_unreadable_comments_leave_the_audit_due_and_say_why(self):
+        self.audited_world(("OWNER", self.marker("epic-7-a")))
+        self.world["comments_fail"] = True
+        out = self.run_main()
+        self.assertEqual([d["number"] for d in out["epics_audit_due"]], [7])
+        (reason,) = self.marker_reasons(out)
+        self.assertIn("#7", reason)
+        self.assertIn("stays in epics_audit_due", reason)
+        self.assertTrue(out["degraded"])
 
     # --- G: a run that ended -----------------------------------------------------
     def test_a_failed_run_blocks_and_ready_after_it_asks_for_a_new_run(self):

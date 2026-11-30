@@ -206,5 +206,110 @@ class OwnerRunEpics(unittest.TestCase):
         self.assertIn('"audit_due_epics": len(out.get("epics_audit_due", []))', src)
 
 
+class AuditMarker(unittest.TestCase):
+    """drop_audited_epics and its comment read: the audit's marker comment
+    ends the audit-due signal for the run it names (cfgms-tooling issue 68).
+    test-preflight-main.py runs the same through main()."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+
+    @staticmethod
+    def due(*pairs):
+        return {"epics_audit_due": [{"number": n, "run_id": r, "run_ended_at": "t"} for n, r in pairs]}
+
+    @staticmethod
+    def c(assoc, body):
+        return {"authorAssociation": assoc, "body": body}
+
+    def drop(self, out, comments):
+        calls, reasons = [], []
+
+        def fetch(nums):
+            calls.append(list(nums))
+            if isinstance(comments, Exception):
+                raise comments
+            return comments
+        self.pf.drop_audited_epics(out, reasons, fetch)
+        return [d["number"] for d in out["epics_audit_due"]], reasons, calls
+
+    def test_marker_runs_whole_ids_only_and_trusted_authors_only(self):
+        body = ("<!-- cfgms-owner-epic-audit run=epic-7-a verdict=COMPLETE -->\n"
+                "old: `cfgms-owner-epic-audit run=epic-7-0 verdict=INCOMPLETE`")
+        self.assertEqual(self.pf.audit_marker_runs([self.c("OWNER", body)]), {"epic-7-a", "epic-7-0"})
+        self.assertEqual(self.pf.audit_marker_runs([self.c("OWNER", "cfgms-owner-epic-audit run=epic-7-ab")]),
+                         {"epic-7-ab"})
+        self.assertEqual(self.pf.audit_marker_runs([self.c("CONTRIBUTOR", body), self.c(None, body),
+                                                    {"body": body}, "not a comment", None]), set())
+
+    def test_no_read_when_nothing_is_due(self):
+        nums, reasons, calls = self.drop({"epics_audit_due": []}, {})
+        self.assertEqual((nums, reasons, calls), ([], [], []))
+
+    def test_one_read_for_all_due_epics_and_each_run_is_judged_alone(self):
+        marker = "<!-- cfgms-owner-epic-audit run={} verdict=INCOMPLETE -->"
+        nums, reasons, calls = self.drop(
+            self.due((7, "epic-7-a"), (8, "epic-8-b"), (9, "epic-9-a")),
+            {7: [self.c("OWNER", marker.format("epic-7-a"))],
+             8: [self.c("OWNER", marker.format("epic-8-a"))],           # an older run
+             9: [self.c("NONE", marker.format("epic-9-a"))]})           # untrusted
+        self.assertEqual(calls, [[7, 8, 9]])
+        self.assertEqual((nums, reasons), ([8, 9], []))
+
+    def test_an_epic_whose_comments_did_not_come_back_stays_due(self):
+        marker = "<!-- cfgms-owner-epic-audit run=epic-7-a verdict=COMPLETE -->"
+        for answer in (None, {}, {8: []}, RuntimeError("boom")):
+            with self.subTest(answer=answer):
+                nums, reasons, _ = self.drop(self.due((7, "epic-7-a"), (8, "epic-8-a")), answer)
+                if answer == {8: []}:
+                    self.assertEqual(nums, [7, 8])
+                    self.assertEqual(len(reasons), 1)
+                    self.assertIn("#7", reasons[0])
+                    self.assertNotIn("#8", reasons[0])
+                else:
+                    self.assertEqual(nums, [7, 8])
+                    self.assertEqual(len(reasons), 1)
+                    self.assertIn("#7, #8", reasons[0])
+        nums, reasons, _ = self.drop(self.due((7, "epic-7-a")), {7: [self.c("OWNER", marker)]})
+        self.assertEqual((nums, reasons), ([], []))
+
+    def test_the_comment_read_is_one_aliased_query_and_a_null_alias_is_unread(self):
+        seen = []
+
+        def fake(query):
+            seen.append(query)
+            return {"data": {"repository": {
+                "e7": {"comments": {"nodes": [{"authorAssociation": "OWNER", "body": "x"}]}},
+                "e8": None,
+                "e9": {"comments": None}}},
+                "errors": [{"message": "Could not resolve to an Issue with the number of 8."}]}
+        self.pf.gh_graphql_tolerant = fake
+        got = self.pf.gh_graphql_epic_comments([9, 7, 8, 7])
+        self.assertEqual(len(seen), 1)
+        self.assertIn("e7: issue(number: 7) { comments(last: 100) { nodes { authorAssociation body } } }",
+                      seen[0])
+        self.assertEqual(got, {7: [{"authorAssociation": "OWNER", "body": "x"}]})
+        self.assertEqual(self.pf.gh_graphql_epic_comments([]), {})
+        self.assertEqual(len(seen), 1)
+        self.pf.gh_graphql_tolerant = lambda q: None
+        self.assertIsNone(self.pf.gh_graphql_epic_comments([7]))
+        self.pf.gh_graphql_tolerant = lambda q: {"errors": [{"message": "bad"}]}
+        self.assertIsNone(self.pf.gh_graphql_epic_comments([7]))
+
+    def test_more_than_twenty_epics_are_read_in_chunks(self):
+        seen = []
+        self.pf.gh_graphql_tolerant = lambda q: seen.append(q) or {"data": {"repository": {}}}
+        self.assertEqual(self.pf.gh_graphql_epic_comments(range(1, 42)), {})
+        self.assertEqual(len(seen), 3)
+
+    def test_apply_owner_epics_runs_the_drop_before_the_starts(self):
+        src = Path(PREFLIGHT_PATH).read_text()
+        body = src[src.index("\ndef apply_owner_epics("):src.index("\ndef project_queue_list_by_status(")]
+        self.assertLess(body.index("apply_owner_run_epics(out, runs, lease_rows)"),
+                        body.index("drop_audited_epics(out, degraded_reasons, fetch_comments)"))
+        self.assertLess(body.index("drop_audited_epics(out, degraded_reasons, fetch_comments)"),
+                        body.index("compute_owner_attention("))
+
+
 if __name__ == "__main__":
     unittest.main()
