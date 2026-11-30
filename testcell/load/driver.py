@@ -105,7 +105,18 @@ SELECTOR_RE = re.compile(r"^tag:[a-z0-9]+(-[a-z0-9]+)*$")
 FILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 JOB_ID_RE = re.compile(r"Job ID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 JOB_STATUS_RE = re.compile(r"^Status:\s*(\S+)", re.M)
-JOB_TARGETS_RE = re.compile(r"^Target count:\s*(\d+)", re.M)
+JOB_TARGET_LINE_RE = re.compile(r"^Target count:.*$", re.M)   # cmd/cfg/cmd/job.go prints it once
+JOB_TARGET_COUNT_RE = re.compile(r"^Target count:[ \t]*(\d+)[ \t]*$")
+
+
+def job_target_count(out):
+    """The job's target count from "job submit" output, or None unless there is
+    exactly one "Target count:" line and it holds only a decimal number."""
+    lines = JOB_TARGET_LINE_RE.findall(out or "")
+    if len(lines) != 1:
+        return None
+    m = JOB_TARGET_COUNT_RE.match(lines[0].rstrip("\r"))
+    return int(m.group(1)) if m else None
 JOB_DONE = {"completed", "failed", "paused", "cancelled", "canceled", "rolled_back"}
 SCENARIOS = ("api_reads", "config_push", "api_read", "script_run", "web_session")
 DETAIL_MAX = 200
@@ -316,12 +327,15 @@ def scenario_config_push(ctx, stewards, cycle_no):
         if ok:
             ctx.record("config_push", "job", False, 0, "job submit printed no job ID")
         return
-    tc = JOB_TARGETS_RE.search(out)
-    if tc and int(tc.group(1)) != len(stewards):
-        # The id selector names exactly the fenced stewards; any other count means the
-        # job does not match the fence, so it is not followed or counted as a sample.
+    count = job_target_count(out)
+    if count != len(stewards):
+        # The id selector names exactly the fenced stewards. A missing, unreadable or
+        # different count means the job cannot be shown to match the fence, so it is
+        # not followed or counted as a sample (fail closed). The submitted job is not
+        # cancelled: the product has no cancel for batch jobs.
+        seen = "an unreadable target count" if count is None else f"{count} stewards"
         ctx.record("config_push", "job", False, 0,
-                   f"job targets {tc.group(1)} stewards, the fence confirmed {len(stewards)}")
+                   f"job targets {seen}, the fence confirmed {len(stewards)}")
         return
     job_id, status, out, last_err = m.group(1), "", "", ""
     deadline = t0 + cp["timeout_seconds"]
@@ -368,7 +382,7 @@ def fenced_targets(ctx, rows):
     one CLI call for exactly the candidate IDs. A failed confirmation is recorded as
     cell/targets and gives no targets."""
     def confirm(ids):
-        return cell.controller_stewards(ctx.comp, "id:" + ",".join(ids), ctx.guarded_runner("cell/targets"))
+        return cell.controller_stewards(ctx.comp, fence.target_selector(ids), ctx.guarded_runner("cell/targets"))
     targets, err = fence.confirmed_targets(ctx.comp, rows, confirm)
     if err:
         ctx.record("cell", "targets", False, 0, err)

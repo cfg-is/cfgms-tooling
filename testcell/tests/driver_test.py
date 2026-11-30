@@ -479,7 +479,7 @@ class ReviewFindingTests(unittest.TestCase):
             if calls["n"] == 1:
                 raise subprocess.TimeoutExpired(args, 120)
             return done(0, "Status:  completed\n")
-        handlers = {("job", "submit"): done(0, f"Job ID: {JOB}\n"), ("job", "status"): status}
+        handlers = {("job", "submit"): done(0, f"Job ID: {JOB}\nTarget count: 2\n"), ("job", "status"): status}
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "rev").write_text("abc1234\n")
             clock = FakeClock()
@@ -506,7 +506,7 @@ class ReviewFindingTests(unittest.TestCase):
             clock = FakeClock()
             comp = composition(tmp, scenarios=["config_push"], config_push={"timeout_seconds": 30})
             driver.run_cycle(comp, driver.load_settings(comp), 0, runner=Spy(clock, {
-                ("job", "submit"): done(0, f"Job ID: {JOB}\n"), ("job", "status"): status}),
+                ("job", "submit"): done(0, f"Job ID: {JOB}\nTarget count: 2\n"), ("job", "status"): status}),
                 clock=clock, sleep=clock.sleep, rows=ROWS)
         self.assertTrue(seen and all(t <= 30 for t in seen))
 

@@ -21,6 +21,9 @@ import sys
 _HERE = os.path.dirname(os.path.abspath(__file__))
 if os.path.dirname(_HERE) not in sys.path:
     sys.path.insert(1, os.path.dirname(_HERE))
+if _HERE not in sys.path:
+    sys.path.insert(0, _HERE)
+from cell import STEWARD_ID_RE  # noqa: E402  (the composition's steward ID pattern)
 from cellstate import KillSwitch  # noqa: E402  (testcell's kill switch)
 
 
@@ -50,6 +53,9 @@ def target_selector(stewards):
     error: an empty fence must never become a selector."""
     if not stewards:
         raise ValueError("no fenced stewards: nothing may be targeted")
+    if not all(isinstance(s, str) and STEWARD_ID_RE.fullmatch(s) for s in stewards):
+        # A comma, space or selector syntax in an ID would widen the selector.
+        raise ValueError("a fenced steward ID is not a steward ID: nothing may be targeted")
     return "id:" + ",".join(stewards)
 
 
@@ -63,7 +69,7 @@ def confirmed_targets(comp, rows, confirm):
     own = []
     for r in sorted(rows, key=lambda r: str(r.get("name", ""))):
         sid = r.get("steward_id")
-        if (r.get("declared") is True and isinstance(sid, str) and sid
+        if (r.get("declared") is True and isinstance(sid, str) and STEWARD_ID_RE.fullmatch(sid)
                 and r.get("tenant_id") == tenant and sid not in real and sid not in own):
             own.append(sid)
     if not own:

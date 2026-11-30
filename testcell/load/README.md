@@ -177,7 +177,14 @@ strictly: unknown keys, missing fields and out-of-range values are errors.
   No scenario targets by tag, so a tagged steward outside the fence is never reached.
   `load.job_selector` is still validated so existing compositions load, but nothing
   uses it. An empty fence means no action at all in any scenario, recorded once as
-  `cell/no_targets`.
+  `cell/no_targets`. Each ID must match the steward ID pattern before it goes into
+  a selector.
+- **One confirmation per cycle.** Targets are confirmed once at the start of each
+  cycle. A steward moved out of the load tenant between that confirmation and a
+  submit is still targeted by its ID in that cycle. `config_push` follows its job
+  only when `job submit` prints exactly one `Target count: <n>` line and `n` equals
+  the fence size. A missing, malformed or different count fails the `job` step and
+  stops polling, but it does not cancel the job already submitted.
 - **Kill switch.** `load.kill_switch` (required) is the cell's kill switch file
   (`testcell kill on`). It is checked before every controller call. Only a confirmed
   absence means go: a present file or any failure to look stops the cycle, recorded

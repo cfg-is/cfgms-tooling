@@ -343,7 +343,7 @@ class KillSwitchTests(Base):
 
         def submit(args):
             kill.write_text("{}")
-            return done(0, "Job ID: b13b0aa9-2561-46f2-acd5-d1787acca0a8\n")
+            return done(0, "Job ID: b13b0aa9-2561-46f2-acd5-d1787acca0a8\nTarget count: 2\n")
         comp = composition(self.tmp, scenarios=["config_push"])
         cli, rows = self.cycle(comp, cli=FakeCLI(self.clock, {("job", "submit"): submit}))
         self.assertFalse(any(c[3:5] == ["job", "status"] for c in cli.calls))
@@ -909,6 +909,61 @@ class SecondReviewTests(Base):
         _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
         submit = [r for r in rows if r["step"] == "submit"][0]
         self.assertEqual((submit["ok"], submit["detail"]), (True, f"result run {RESULT}"))
+
+
+class TargetCountTests(Base):
+    JOB_LINE = "Job ID:       b13b0aa9-2561-46f2-acd5-d1787acca0a8\nStatus:       pending\n"
+
+    def test_the_job_is_followed_only_with_exactly_one_matching_count(self):
+        bad = {
+            "missing line": "",
+            "many": "Target count: many\n",
+            "negative": "Target count: -2\n",
+            "trailing text": "Target count: 2abc\n",
+            "two lines": "Target count: 2\nTarget count: 2\n",
+            "other number": "Target count: 3\n",
+            "empty value": "Target count:\n",
+        }
+        for name, tail in bad.items():
+            with self.subTest(case=name):
+                handlers = {("job", "submit"): done(0, self.JOB_LINE + tail),
+                            ("job", "status"): done(0, "Status:  completed\n")}
+                cli, rows = self.cycle(composition(self.tmp, scenarios=["config_push"]),
+                                       cli=FakeCLI(self.clock, handlers))
+                self.assertFalse(any(c[3:5] == ["job", "status"] for c in cli.calls))
+                job = rows[-1]
+                self.assertEqual((job["step"], job["ok"]), ("job", False))
+                self.assertIn("the fence confirmed 2", job["detail"])
+                for f in os.listdir(os.path.join(self.tmp, "results")):
+                    os.remove(os.path.join(self.tmp, "results", f))
+        for good in ("Target count: 2\n", "Target count:   2  \r\n"):
+            with self.subTest(good=good):
+                handlers = {("job", "submit"): done(0, self.JOB_LINE + good),
+                            ("job", "status"): done(0, "Status:  completed\n")}
+                _, rows = self.cycle(composition(self.tmp, scenarios=["config_push"]),
+                                     cli=FakeCLI(self.clock, handlers))
+                self.assertEqual((rows[-1]["step"], rows[-1]["ok"]), ("job", True))
+                for f in os.listdir(os.path.join(self.tmp, "results")):
+                    os.remove(os.path.join(self.tmp, "results", f))
+
+    def test_job_target_count_parser(self):
+        self.assertEqual(driver.job_target_count("Job ID: x\nTarget count: 12\n"), 12)
+        for out in ("", "Target count: 1e3", "Target count: 0x2", "Target count: 2 3",
+                    "Target count: 2\nTarget count: 3", " Target count: 2", None):
+            with self.subTest(out=out):
+                self.assertIsNone(driver.job_target_count(out))
+
+    def test_ids_that_are_not_steward_ids_never_reach_a_selector(self):
+        for bad in ("steward-a,steward-b", "steward-a tag:prod", "all", "steward-a\n", "", "name:web*"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fence.target_selector([SID1, bad])
+        rows = [dict(r) for r in ROWS]
+        rows[1]["steward_id"] = f"{SID1},steward-other"      # would widen an id: selector
+        rows[0]["steward_id"] = SID2 + "\n"
+        comp = composition(self.tmp, scenarios=["config_push"])
+        seen = []
+        targets, err = fence.confirmed_targets(comp, rows, lambda ids: seen.append(ids) or {})
+        self.assertEqual((targets, err, seen), ([], None, []))
 
 
 if __name__ == "__main__":
