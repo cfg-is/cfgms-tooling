@@ -209,6 +209,7 @@ test_epic_prompt_content() {
                   "a bare \`- go.mod\` with no backticks is not read" \
                   "\`CODEOWNERS\` can never be allowed" \
                   "a later edit of the issue does not add to it" \
+                  "A \`## Protected Paths\` section in a follow-up is removed and grants nothing" \
                   "A glob or a directory in those sections allows nothing"; do
         assert_contains "$flat" "$needle" "epic prompt (notes, protected paths): $needle"
     done

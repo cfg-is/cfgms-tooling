@@ -15,10 +15,12 @@ are removed. The supervisor adds its own `Fixes #N`.
 """
 
 import errno
+import importlib.util
 import json
 import os
 import re
 import stat
+from pathlib import Path
 
 OUTPUT_FILES = {
     "summary": ("summary.md", 64 * 1024),
@@ -63,6 +65,78 @@ def strip_reserved_markers(text):
         prev = text
         text = _RESERVED_MARKER_RE.sub("", text)
     return text
+
+
+# An agent-written follow-up must not grant protected paths. An owner run
+# reads `## Protected Paths` of its issue as the paths it may change
+# (`epic.protected_allowlist`), and an owner's follow-up can become the issue
+# of a later owner run. If a follow-up kept the section, an owner could grant
+# a later owner the right to change the rules owners run under
+# (`.claude/settings.json`, the agent definitions, the hooks, the workflows).
+# So parse_followups removes every `## Protected Paths` section and says in
+# one plain line which paths were asked for: a person adds the section back
+# if the work needs it. The section is found with the dispatch parser's own
+# heading regex and header rule (`SECTION_RE`, `_header_matches`,
+# `extract_section` in po-cycle-preflight.py), so the removal and the reader
+# cannot drift: any heading the reader takes as the section (any case, a
+# decorated `## Protected Paths (2)`, one inside a code fence) is removed.
+PROTECTED_SECTION = "Protected Paths"
+_PROTECTED_TITLE_RE = re.compile(r"##\s*protected\s+paths", re.I)
+_PREFLIGHT = None
+
+
+def _preflight():
+    """po-cycle-preflight.py beside this package (scripts/), loaded once."""
+    global _PREFLIGHT
+    if _PREFLIGHT is None:
+        path = Path(__file__).resolve().parent.parent / "po-cycle-preflight.py"
+        spec = importlib.util.spec_from_file_location("fsm_outputs_preflight", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PREFLIGHT = mod
+    return _PREFLIGHT
+
+
+def strip_protected_paths(body):
+    """(body without any `## Protected Paths` section, the paths those
+    sections named). Raises RuntimeError if the reader would still find the
+    section, so a caller fails closed."""
+    pf = _preflight()
+    name = PROTECTED_SECTION.lower()
+    paths = []
+    text = body or ""
+    while True:
+        headers = list(pf.SECTION_RE.finditer(text))
+        hit = next((i for i, m in enumerate(headers)
+                    if m.group(1).strip().lower() == name
+                    or pf._header_matches(m.group(1), PROTECTED_SECTION)), None)
+        if hit is None:
+            break
+        end = headers[hit + 1].start() if hit + 1 < len(headers) else len(text)
+        for p in pf.extract_scope_paths(text[headers[hit].end():end].strip()):
+            if p not in paths:
+                paths.append(p)
+        text = text[:headers[hit].start()] + text[end:]
+    if pf.extract_section(text, PROTECTED_SECTION) is not None:
+        raise RuntimeError("a Protected Paths section is left after the removal")
+    return text.strip(), paths
+
+
+def protected_paths_note(paths):
+    """The plain line that replaces removed `## Protected Paths` sections."""
+    listed = ", ".join(f"`{p}`" for p in paths) if paths else "(no path the parser reads)"
+    return (f"Protected paths asked for by the owner run were removed: {listed}; "
+            "a person adds a `## Protected Paths` section if they are needed.")
+
+
+def strip_protected_title(title):
+    """A title with every literal `## Protected Paths` removed (a title is
+    one line, so no heading can hide there; the text is removed anyway)."""
+    prev = None
+    while prev != title:
+        prev = title
+        title = _PROTECTED_TITLE_RE.sub("", title)
+    return " ".join(title.split())
 
 
 class OutputRejected(Exception):
@@ -255,8 +329,17 @@ def parse_followups(text, epic=None):
                                                 max_len=200)).replace("\n", " ").strip()
         body = strip_reserved_markers(
             sanitize(strip_reserved_markers(str(item.get("body", ""))), max_len=20000)).strip()
-        if not title or not body:
+        try:
+            title = strip_protected_title(title)
+            stripped, asked = strip_protected_paths(body)
+        except Exception as exc:          # the reader cannot be loaded: fail closed
+            problems.append(f"follow-up {i} dropped: protected-path check failed "
+                            f"({type(exc).__name__})")
+            continue
+        if not title or not stripped:
             problems.append(f"follow-up {i} lacks a title or body")
             continue
+        if stripped != body:
+            body = f"{stripped}\n\n{protected_paths_note(asked)}"
         out.append({"title": title, "body": body, "epic": int(epic)})
     return out, problems
