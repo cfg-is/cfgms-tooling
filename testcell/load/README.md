@@ -155,6 +155,24 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
   the revision pair. Load alerts are measure-only and never page.
 - **Live queries** are not part of the mix.
 
+### Unattended runs
+
+Run one cycle per scheduler tick and compare right after it, from a checkout that is
+not a scratch directory:
+
+```
+python3 -I testcell/load/driver.py --composition <cell.json> run --once
+python3 -I testcell/load/driver.py --composition <cell.json> compare --alert
+```
+
+Use a systemd timer on Linux (`OnUnitActiveSec=` the composition's
+`interval_seconds`) or a Windows scheduled task every `interval_seconds`, as the
+account that owns the controller CLI's software authenticator and can run podman.
+With `--once` the cycle number comes from the clock (`time // interval_seconds`), so
+rotating steps still move across stewards between scheduled runs. A scheduler that
+restarts the process each tick also covers a host reboot. Nothing is lost between
+ticks, because the driver keeps no state.
+
 The image's entrypoint prepares the container under umask 077 and starts the steward
 under 022, the default for a systemd service, so modules see production create modes.
 
