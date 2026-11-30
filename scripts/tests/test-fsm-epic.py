@@ -911,10 +911,12 @@ class TestRefusals(EpicCase):
 
     def test_a_marked_line_that_repeats_its_number_does_not_defer_the_owner(self):
         """cfg-is/cfgms issue 6548's line form (cfgms-tooling issue 78), a
-        repeat in backticks, and the number on two marked lines: no hold,
+        repeat in backticks and in parentheses, and the number on two
+        marked lines: no hold,
         a `file_overlap_with` note."""
         for deps in ("- #901 — file-conflict: both stories edit `src/a.go` (and #901 also edits `b_test.go`)",
                      "- #901 — file-conflict: see `#901`",
+                     "- #901 — file-conflict: a.go (#901 also edits b.go)",
                      "- #901 — file-conflict: a.go\n- #901 — file-conflict: b.go"):
             with self.subTest(deps=deps):
                 self._reset_runs()
