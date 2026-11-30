@@ -13,6 +13,7 @@ import shutil
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -22,6 +23,7 @@ import testcell  # noqa: E402
 from alerts import AlertSink  # noqa: E402
 from baseline import (INSUFFICIENT, OK, REGRESSION, BaselineStore, alert_key, compare,  # noqa: E402
                       findings, is_regression, raise_load_alerts, series_key, verdict)
+from cellstate import KillSwitch  # noqa: E402
 from config import ConfigError, load_config  # noqa: E402
 from prom import Prometheus, PromError  # noqa: E402
 from queries import (QUERIES_DIR, SIGNAL_TENANT_LABEL, CatalogError, Query,  # noqa: E402
@@ -193,8 +195,12 @@ class CompareTest(Base):
         reads = []
 
         class Counting(BaselineStore):
+            def index(self):
+                reads.append("index")
+                return super().index()
+
             def records(self):
-                reads.append(1)
+                reads.append("records")  # the full list is never built by compare
                 return super().records()
 
         store = Counting(self.dir / "counted.jsonl")
@@ -204,7 +210,44 @@ class CompareTest(Base):
             self.srv.vector(f'sum(cfgms_y{{job="j",command_type="{v}"}})', 1)
         self.srv.vector(RENDERED, 1)
         compare([q, lq()], self.prom, PARAMS, revision=R0, store=store, cell="c")
-        self.assertEqual(len(reads), 1)
+        compare([q, lq()], self.prom, PARAMS, revision=R1, store=store, cell="c")
+        self.assertEqual(reads, ["index", "index"])
+
+    def test_index_keeps_one_record_per_series_and_revision(self):
+        for i in range(30):
+            self.run_at(R0, 10 + i)
+        self.run_at(R1, 50)
+        h = self.store.index()[series_key(lq(), PARAMS)]
+        self.assertEqual(sorted(h.usable), sorted([R0, R1]))
+        self.assertEqual(h.usable[R0][1]["value"], 39, "the newest record of R0")
+        self.assertEqual(self.run_at(R2, 50).previous_revision, R1)
+
+    def test_data_lost_is_bounded_to_the_last_revisions(self):
+        self.run_at(R0, 10)
+        revs = ["%040x" % (0xb0 + i) for i in range(4)]
+        for rev in revs[:2]:
+            self.assertEqual(self.run_at(rev, None).status, "data_lost")
+        # R0 is the third most recent revision of the series: still within 3.
+        self.assertEqual(self.run_at(revs[2], None).status, "data_lost")
+        # Now the last 3 recorded revisions (revs[0..2]) had no value: stopped.
+        c = self.run_at(revs[3], None)
+        self.assertEqual(c.status, "no_data")
+        self.assertEqual(verdict(self.last)[0], INSUFFICIENT, "every series empty stays insufficient")
+        self.assertEqual(self.run_at(revs[3], None, lost_within=5).status, "data_lost", "the bound is a parameter")
+
+    def test_stopped_series_does_not_hold_the_verdict_insufficient(self):
+        a = lq(name="load.a")
+        b = lq(name="load.b", promql=PROMQL.replace("cfgms_x", "cfgms_y"))
+        rb = RENDERED.replace("cfgms_x", "cfgms_y")
+        revs = ["%040x" % (0xc0 + i) for i in range(5)]
+        self.srv.vector(RENDERED, 10)
+        self.srv.vector(rb, 10)
+        compare([a, b], self.prom, PARAMS, revision=revs[0], store=self.store, cell="c")
+        self.srv.vector(rb)  # load.b stops; load.a carries on
+        for rev in revs[1:]:
+            self.last = compare([a, b], self.prom, PARAMS, revision=rev, store=self.store, cell="c")
+        self.assertEqual([c.status for c in self.last.comparisons], ["ok", "no_data"])
+        self.assertEqual(verdict(self.last), (OK, []))
 
     def test_no_data_and_error_are_recorded_never_compared_never_reference(self):
         self.run_at(R0, 10)
@@ -461,6 +504,46 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(self.store.damaged_lines, [2, 4, 5])
         self.assertEqual(self.store.reference("k", R2)["revision"], R1)
 
+    def test_repair_moves_damaged_lines_and_rewrites_atomically(self):
+        self.store.append(self.rec(R0, 1))
+        with self.path.open("ab") as f:
+            f.write(b'{"type":"baseline","revision":"\xff')  # torn, invalid byte
+        self.store.append(self.rec(R1, 2))
+        with self.path.open("ab") as f:
+            f.write(b'{"type":"baseline","key":"k","value":"10"}\n')
+        self.store.records()
+        self.assertEqual(self.store.damaged_lines, [2, 4])
+        self.assertEqual(self.store.repair(), [2, 4])
+        self.assertEqual([r["revision"] for r in self.store.records()], [R0, R1])
+        self.assertEqual(self.store.damaged_lines, [])
+        moved = [json.loads(ln) for ln in self.store.damaged_path.read_text().splitlines()]
+        self.assertEqual([m["line"] for m in moved], [2, 4])
+        self.assertIn('"value":"10"', moved[1]["raw"])
+        self.assertEqual(self.store.repair(), [], "nothing left to move")
+        self.assertEqual(len(self.store.damaged_path.read_text().splitlines()), 2, "appended, not rewritten")
+        self.assertEqual([p.name for p in self.path.parent.iterdir() if p.name.endswith(".tmp")], [])
+
+    def test_prune_keeps_the_newest_usable_record_of_each_series_and_revision(self):
+        old, new = "2026-01-01T00:00:00.000000Z", "2026-11-29T00:00:00.000000Z"
+        for ts, rev, v in ((old, R0, 1), (old, R0, 2), (old, R1, None), (old, R1, 3), (old, R1, 4),
+                           (new, R1, 5), (new, R2, 6)):
+            self.store.append({**self.rec(rev, v), "ts": ts})
+        now = datetime(2026, 11, 30, tzinfo=timezone.utc)
+        self.assertEqual(self.store.prune(30, now=now), 4)
+        kept = [(r["revision"], r["value"]) for r in self.store.records()]
+        # R0's newest usable (2) is kept although old; R1's newest usable is the new 5.
+        self.assertEqual(kept, [(R0, 2), (R1, 5), (R2, 6)])
+        self.assertEqual(self.store.reference("k", R2)["revision"], R1)
+        self.assertEqual(self.store.prune(30, now=now), 0)
+
+    def test_prune_refuses_a_damaged_store(self):
+        self.store.append(self.rec(R0, 1))
+        with self.path.open("ab") as f:
+            f.write(b"{torn\n")
+        with self.assertRaisesRegex(ValueError, "repair"):
+            self.store.prune(1)
+        self.assertIn(b"{torn", self.path.read_bytes(), "nothing rewritten")
+
     def test_invalid_records_are_refused_on_write(self):
         with self.assertRaises(ValueError):
             self.store.append({**self.rec(R0, 1), "value": "fast"})
@@ -629,6 +712,28 @@ class CliTest(Base):
         rc, out, _ = self.cli("baseline", "list", "--revision", R1, "--json")
         self.assertEqual(rc, 0)
         self.assertEqual([r["value"] for r in json.loads(out)], [11])
+
+    def test_repair_and_prune_commands(self):
+        self.srv.vector(self.rendered, 10)
+        compare([self.q], self.prom, PARAMS, revision=R0, store=self.store, cell="c")
+        with self.store.path.open("ab") as f:
+            f.write(b"{torn\n")
+        rc, out, _ = self.cli("baseline", "prune", "--keep-days", "7")
+        self.assertEqual(rc, testcell.EXIT_FAIL, "prune refuses a damaged store")
+        KillSwitch(self.dir / "KILL").engage("ops", "maintenance")
+        rc, _, err = self.cli("baseline", "repair")
+        self.assertEqual(rc, testcell.EXIT_KILLED)
+        self.assertIn("not rewritten", err)
+        self.assertIn(b"{torn", self.store.path.read_bytes())
+        KillSwitch(self.dir / "KILL").release()
+        rc, out, _ = self.cli("baseline", "repair")
+        self.assertEqual(rc, 0)
+        self.assertIn("moved 1 damaged line(s) [2]", out)
+        rc, out, _ = self.cli("baseline", "prune", "--keep-days", "7")
+        self.assertEqual(rc, 0)
+        self.assertIn("dropped 0 record(s)", out)
+        KillSwitch(self.dir / "KILL").engage("ops", "maintenance")
+        self.assertEqual(self.cli("baseline", "prune", "--keep-days", "7")[0], testcell.EXIT_KILLED)
 
     def test_there_is_no_second_compare_entry_point(self):
         # The one load compare is load/driver.py compare.

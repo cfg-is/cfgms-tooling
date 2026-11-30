@@ -9,6 +9,8 @@
     testcell queries eval <name>... [--revision R] [--param k=v]... [--alert]
     testcell queries isolation [--json]
     testcell baseline list [--revision R] [--json]
+    testcell baseline repair
+    testcell baseline prune --keep-days N
     testcell kill on --by <who> --reason <why> | off | status
     testcell deploy plan [--json]
 
@@ -216,6 +218,43 @@ def cmd_baseline_list(args) -> int:
     return EXIT_OK
 
 
+def _store_rewrite_allowed(cfg) -> bool:
+    """A rewrite of the store is refused while the kill switch is engaged."""
+    reason = KillSwitch(cfg.kill_switch_path).probe()
+    if reason:
+        print(f"testcell: {reason}; the baseline store is not rewritten", file=sys.stderr)
+        return False
+    return True
+
+
+def cmd_baseline_repair(args) -> int:
+    cfg = load_config(args.config)
+    if not _store_rewrite_allowed(cfg):
+        return EXIT_KILLED
+    store = BaselineStore(cfg.baselines_path)
+    moved = store.repair()
+    if moved:
+        print(f"moved {len(moved)} damaged line(s) {moved} from {store.path} to {store.damaged_path}")
+    else:
+        print(f"no damaged lines in {store.path}")
+    return EXIT_OK
+
+
+def cmd_baseline_prune(args) -> int:
+    cfg = load_config(args.config)
+    if not _store_rewrite_allowed(cfg):
+        return EXIT_KILLED
+    store = BaselineStore(cfg.baselines_path)
+    try:
+        dropped = store.prune(args.keep_days)
+    except ValueError as e:
+        print(f"testcell: {e}", file=sys.stderr)
+        return EXIT_FAIL
+    print(f"dropped {dropped} record(s) older than {args.keep_days} day(s) from {store.path}; "
+          "the newest usable record of each series and revision is kept")
+    return EXIT_OK
+
+
 # -- kill switch ------------------------------------------------------------
 
 def cmd_kill(args) -> int:
@@ -324,6 +363,11 @@ def build_parser() -> argparse.ArgumentParser:
     bl.add_argument("--revision")
     bl.add_argument("--json", action="store_true")
     bl.set_defaults(fn=cmd_baseline_list)
+    ba.add_parser("repair", help="move damaged lines to <store>.damaged.jsonl and rewrite the store"
+                  ).set_defaults(fn=cmd_baseline_repair)
+    bp = ba.add_parser("prune", help="drop old records; keep each series' newest usable record per revision")
+    bp.add_argument("--keep-days", type=int, required=True)
+    bp.set_defaults(fn=cmd_baseline_prune)
 
     ki = sub.add_parser("kill", help="the deploy kill switch")
     ki.add_argument("action", choices=("on", "off", "status"))

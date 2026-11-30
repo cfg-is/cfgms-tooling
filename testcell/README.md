@@ -42,6 +42,8 @@ testcell queries list | check | lock
 testcell queries eval <name>... [--revision R] [--param k=v]... [--alert] [--json]
 testcell queries isolation [--json]
 testcell baseline list [--revision R] [--json]
+testcell baseline repair
+testcell baseline prune --keep-days N
 testcell kill on --by <who> --reason <why> | off | status
 testcell deploy plan [--json]
 ```
@@ -189,7 +191,16 @@ commit is never stored under two names.
 `key`, `value` (a number or `null`), `promql` as run, `at`, `kill_switch` and
 `error`. Lines are only ever appended. Writers hold a lock on
 `baselines.jsonl.lock` and fsync each line. A torn or malformed line is
-skipped and reported by `baseline list` and by the compare, never rewritten.
+skipped and reported by `baseline list` and by the compare. Only two commands
+rewrite the store, both atomically (temp file in the same directory, then
+`os.replace`) under the store's lock, and both refuse while the kill switch is
+engaged:
+
+- `testcell baseline repair` moves every damaged line, with its line number,
+  to `baselines.damaged.jsonl` (appended) and prints what it moved.
+- `testcell baseline prune --keep-days N` drops records older than N days,
+  keeping the newest usable record of every series and revision. It refuses a
+  store with damaged lines.
 
 `key` is the series identity: `name@version` plus every parameter the query
 ran with except the revision (job, window, the `each` value). Only records with
@@ -199,7 +210,9 @@ starts a fresh baseline. `query_params` may not set an `each` parameter or
 series under this one's key.
 
 The unattended runner compares after every load cycle. Each compare reads the
-store once and appends one line per series (17 today).
+store in one streamed pass, keeping one record per series and revision in
+memory, and appends one line per series (17 today). The measured cost is in
+[`load/README.md`](load/README.md#regression-baselines-criterion-6).
 
 ### Rules
 
@@ -225,11 +238,14 @@ store once and appends one line per series (17 today).
   ([`load/README.md`](load/README.md#regression-baselines-criterion-6) lists
   what each scenario feeds).
 - **No data after usable data.** Status `data_lost`: the series has a usable
-  record at any revision, the current revision and no-retry revisions
-  included, and now returns nothing. So a rerun at the same revision, or a
-  rollback to the only revision that had data, is `data_lost` too. It raises a
-  `warning` with `--alert` and makes the verdict insufficient: a lost signal is
-  not proof that the revision is worse, but the series could not be judged.
+  record within the last N revisions recorded for it (N is the composition's
+  `load.data_lost_revisions`, default 3; the current revision and no-retry
+  revisions count), and now returns nothing. So a rerun at the same revision,
+  or a rollback to the only revision that had data, is `data_lost` too. It
+  raises a `warning` with `--alert` (in `enforce`) and makes the verdict
+  insufficient: a lost signal is not proof that the revision is worse, but the
+  series could not be judged. A series with no usable value in its last N
+  recorded revisions has stopped: it is `no_data` again.
 - **Query error.** Status `error`. Recorded with the error, never used as a
   reference.
 - **The same revision twice.** Every run is recorded. The current revision is
@@ -264,6 +280,11 @@ exits 3 for regression, 4 for insufficient and 0 for ok, after folding in its
 step verdict: any regression wins, then any insufficient. With `measure`, this
 verdict is printed and the values are recorded, but the exit code is the step
 verdict's alone and no load-query alert is raised. With `off` (the default), the load queries are not run.
+A failure of the Prometheus part while it runs (an unreadable deploy state or
+store, a refused config or parameter, any other error) is insufficient in
+`enforce` and a note in `measure`; it never hides a step regression or its
+alert. The exit-2 cases (errors found when the composition is loaded) are listed
+in [`load/README.md`](load/README.md#regression-baselines-criterion-6).
 
 ### Alerts
 

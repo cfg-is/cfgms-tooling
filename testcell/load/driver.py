@@ -217,6 +217,9 @@ def load_settings(comp):
             f"load.prometheus_compare must be one of {', '.join(PROMETHEUS_COMPARE_MODES)}")
     if s["prometheus_compare"] != "off" and not s["testcell_config"]:
         raise cell.CompositionError("load.prometheus_compare measure or enforce needs load.testcell_config")
+    s["data_lost_revisions"] = raw.get("data_lost_revisions", 3)
+    if not _int_in(s["data_lost_revisions"], 1, 100):
+        raise cell.CompositionError("load.data_lost_revisions must be an integer from 1 to 100")
     s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
     return s
 
@@ -507,10 +510,15 @@ P95_NEAREST_RANK, P95_LARGEST_DROPPED = "nearest-rank", "largest dropped"
 def tail_p95(values):
     """(p95, rule). From SMALL_SAMPLE samples up: the nearest-rank p95. Below that:
     the nearest-rank p95 with the single largest sample dropped, so it takes two
-    slow samples to move it. One sample stays as it is."""
-    if len(values) >= SMALL_SAMPLE or len(values) < 2:
+    slow samples to move it. Below 3 samples it stays the plain nearest-rank p95
+    (dropping one of two would report the minimum)."""
+    if len(values) >= SMALL_SAMPLE or len(values) < 3:
         return _pct(values, 95), P95_NEAREST_RANK
     return _pct(sorted(values)[:-1], 95), P95_LARGEST_DROPPED
+
+
+def _ms(v):
+    return "no latency samples" if v is None else f"{v} ms"
 
 
 def _tail(b):
@@ -604,7 +612,7 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
         compared += 1
         if c["error_rate"] - b["error_rate"] > thresholds["max_error_rate_increase"]:
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
-        tail = f"p95 {b['p95_ms']} ms -> {c['p95_ms']} ms (baseline {_tail(b)}; candidate {_tail(c)})"
+        tail = f"p95 {_ms(b['p95_ms'])} -> {_ms(c['p95_ms'])} (baseline {_tail(b)}; candidate {_tail(c)})"
         if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
             regressions.append(f"{key}: {tail}")
         else:
@@ -640,9 +648,19 @@ def prometheus_compare(settings, candidate, prom=None, at=None):
     queries = [q for q in load_catalog().values() if q.kind == "load"]
     run = baseline.compare(queries, prom or Prometheus(cfg.prometheus_url), dict(cfg.query_params),
                            revision=running, store=baseline.BaselineStore(cfg.baselines_path),
-                           cell=cfg.cell, excluded=set(state["no_retry"]), kill_switch=killed, at=at)
+                           cell=cfg.cell, excluded=set(state["no_retry"]), kill_switch=killed, at=at,
+                           lost_within=settings["data_lost_revisions"])
     verdict, reasons = baseline.verdict(run)
     return verdict, reasons, baseline.findings(run), run
+
+
+def prometheus_failure(e):
+    """The insufficient reason for a Prometheus part that failed while running.
+    testcell's own configuration and catalog errors are written not to echo
+    secrets (prom.url_problem); anything else is named by its type only."""
+    if isinstance(e, (ConfigError, CatalogError)):
+        return f"testcell: {e}"
+    return f"the Prometheus part failed ({type(e).__name__})"
 
 
 def fold(*verdicts):
@@ -681,6 +699,10 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                 raise cell.CompositionError(f"--{flag} must be a revision (letters, digits, '.', '_', '+', '-')")
         comp = cell.load_composition(args.composition)
         settings = load_settings(comp)
+        if getattr(args, "alert", False) and not settings.get("alert_sink"):
+            # Checked at load time, before anything is compared, so it can never
+            # hide a regression found in the same run.
+            raise cell.CompositionError("compare --alert needs load.alert_sink")
         if args.command == "run":
             # A scheduler that starts "run --once" every interval gets a fresh process
             # each time, so the cycle number comes from the clock: rotating steps (the
@@ -721,11 +743,12 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
         else:
             try:
                 pverdict, reasons, pfound, run = prometheus_compare(settings, cand)
-            except (ConfigError, CatalogError) as e:
-                if pmode == "enforce":
-                    raise
-                # measure: the Prometheus part never changes the verdict or exit code.
-                pverdict, reasons, pfound, run = INSUFFICIENT, [f"testcell: {e}"], [], None
+            except Exception as e:  # noqa: BLE001
+                # The Prometheus part never takes the step verdict or the step
+                # alert down with it. Found while running (not at load time), any
+                # failure makes it insufficient; only the type is shown for an
+                # unexpected one, whose message could hold a URL or file content.
+                pverdict, reasons, pfound, run = INSUFFICIENT, [prometheus_failure(e)], [], None
             if pmode == "measure":
                 reasons = [f"(measure, not part of the verdict) {r}" for r in reasons]
             for c in (run.comparisons if run else []):
@@ -746,8 +769,6 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                 found += pfound
         final = fold(verdict, pverdict)
         if args.alert and found:
-            if not settings.get("alert_sink"):
-                raise cell.CompositionError("compare --alert needs load.alert_sink")
             for key, aid, created in baseline.raise_load_alerts(
                     AlertSink(settings["alert_sink"]), settings.get("cell_name", ""), found):
                 print(f"LOAD ALERT {aid} {key} ({'new' if created else 'already open'})", file=out)

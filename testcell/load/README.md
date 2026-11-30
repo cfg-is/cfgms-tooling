@@ -155,9 +155,20 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
   sample, so one slow call would be a regression. Once-per-cycle steps have about
   12 to 20 samples per build. So when a side has fewer than 20 samples, its p95 is
   taken with the single largest sample dropped: it takes two slow samples to move
-  it. From 20 samples up, it is the plain nearest-rank p95. Both sides follow the
-  same rule; each p95 line shows `n` and the rule used (`nearest-rank` or
-  `largest dropped`) for both sides. `min_samples` is unchanged.
+  it. Below 3 samples nothing is dropped (dropping one of two would report the
+  faster one). From 20 samples up, it is the plain nearest-rank p95. Both sides
+  follow the same rule; each p95 line shows `n` and the rule used (`nearest-rank`
+  or `largest dropped`) for both sides, or `no latency samples` for a side whose
+  rows all failed. `min_samples` is unchanged.
+
+  What this rule can no longer see: a slowdown carried by exactly one successful
+  sample of a step with fewer than 20 samples, for example a single 30-second hang
+  of a once-per-cycle step that still completed. A call that fails is a different
+  case: a CLI call that exits non-zero, cannot start or passes its timeout
+  (120 seconds per CLI call, `Context.cli`; the job deadline for `config_push/job`)
+  is recorded as a failed row, and failed rows count through the error-rate rule.
+  Below 20 samples one failed row is more than 5% of the step, so with the default
+  `max_error_rate_increase` of 0.05 a single failure is a regression.
 
   Outcomes:
   - Each regression that counts prints a `LOAD REGRESSION` line, and the exit
@@ -286,7 +297,9 @@ This `compare` is the only compare the runner calls. With `load.prometheus_compa
 `measure` or `enforce`, each
 tick also appends one line per Prometheus series (17 series today) to the testcell
 baseline store and reads that store once, so at a 300-second interval the store grows
-by 4,896 lines a day.
+by 4,896 lines a day (146,880 a month). Run `testcell baseline prune --keep-days <n>`
+from the same scheduler, for example daily; see
+[Regression baselines](#regression-baselines-criterion-6) for the measured read cost.
 
 The image's entrypoint prepares the container under umask 077 and starts the steward
 under 022, the default for a systemd service, so modules see production create modes.
@@ -355,7 +368,7 @@ composition's `load.prometheus_compare` sets:
 | `prometheus_compare` | Prometheus part |
 |---|---|
 | `off` (the default when absent) | not queried; existing compositions do not change |
-| `measure` | queried, printed (`LOAD SERIES` lines, regressions as `LOAD NOTE prometheus: (measure) regression`) and recorded to the baseline store, nothing else. It raises no alert, also with `--alert`, and never changes the verdict or the exit code, also when Prometheus is unreachable or every series is empty. Step alerts are unchanged |
+| `measure` | queried, printed (`LOAD SERIES` lines, regressions as `LOAD NOTE prometheus: (measure) regression`) and recorded to the baseline store, nothing else. It raises no alert, also with `--alert`, and never changes the verdict or the exit code, also when Prometheus is unreachable, every series is empty, or the Prometheus part fails in any other way (one `LOAD NOTE` names the failure). Step alerts are unchanged |
 | `enforce` | part of the verdict, as in the table below; with `--alert`, its regressions and lost series raise warnings |
 
 `measure` and `enforce` need `load.testcell_config`. Use `measure` while the lab
@@ -377,10 +390,46 @@ What the Prometheus part adds to the verdict in `enforce`:
 | Every series compared, none regressed | ok, if the steps are ok too |
 | Prometheus unreachable, or any query failed | insufficient (exit 4) |
 | Every series empty, or none has a reference yet | insufficient |
-| A series that had data returns none (`data_lost`) | insufficient, and a `load-data-lost` warning |
+| A series that had a value within its last `load.data_lost_revisions` recorded revisions (default 3) returns none (`data_lost`) | insufficient, and a `load-data-lost` warning |
 | A damaged line in `baselines.jsonl` | insufficient: the line may have been the only reference |
 | The kill switch engaged (testcell `state_dir/KILL` or `load.kill_switch`) | insufficient; values recorded and flagged |
 | The step candidate is not the running revision (for example `--candidate` names an older one) | insufficient: Prometheus measures only the running revision |
+| The Prometheus part fails while running: the testcell config is missing or refused, a query parameter is refused, the deploy state or the store cannot be read, or any other error | insufficient. testcell's own config and catalog errors are shown (they never echo the URL); any other failure is named by its exception type only |
+
+**A step regression always wins.** In every row above, a step regression in the same
+run still gives exit 3 and still raises its alert: the step verdict is computed and
+alerted on its own, whatever the Prometheus part does. Exit 2 is only for errors found
+when the composition is loaded, before anything is compared: the composition cannot
+be read or is invalid; `load` is missing or invalid (`prometheus_compare` not `off`,
+`measure` or `enforce`; `measure` or `enforce` without `testcell_config`;
+`data_lost_revisions` outside 1 to 100); `--baseline` or `--candidate` is not a
+revision; `--alert` without `load.alert_sink`.
+
+**A series that stops.** A series counts as `data_lost` only while one of the last
+`load.data_lost_revisions` revisions recorded for it (default 3; the current revision
+and no-retry revisions count) had a value. After that it is `no_data`, reported but
+not insufficient on its own, so a scenario that was turned off, or a metric only a
+rolled-back revision had, stops holding the verdict at 4 after three revisions. If
+every series is empty, the verdict stays insufficient.
+
+**Repair and size.** One damaged line in `baselines.jsonl` makes every later `enforce`
+compare insufficient until it is repaired:
+
+```
+testcell baseline repair                  # damaged lines -> baselines.damaged.jsonl
+testcell baseline prune --keep-days 30    # drop old records
+```
+
+Both refuse while the kill switch is engaged and rewrite the store atomically (a temp
+file in the same directory, then `os.replace`) under the store's lock. `repair`
+appends each damaged line, with its line number, to `baselines.damaged.jsonl` and
+prints what it moved. `prune` refuses a store with damaged lines, and keeps the
+newest usable record of every series and revision whatever its age, so no reference
+and no `data_lost` bound is lost. The compare reads the store in one streamed pass and
+keeps only one record per series and revision in memory. Measured on this harness
+with 17 series and a new revision every 12 ticks: one month (146,880 lines, 61 MB) in
+0.56 s at 32 MiB peak RSS (reading the whole file into a list took 293 MiB); one year
+(1,787,040 lines, 738 MB) in 6.9 s at 147 MiB. Prune keeps the read time down.
 
 A series that never had data (`no_data`) changes nothing on its own: the series the
 drivers do not feed stay silent. The full rules (reference, tolerance edge, `+Inf`,

@@ -392,6 +392,20 @@ class TailP95Tests(unittest.TestCase):
         self.assertEqual(v, driver.REGRESSION)
         self.assertEqual(s["b"]["api_reads/steward_list"]["p95_ms"], 1400)
 
+    def test_below_three_samples_nothing_is_dropped(self):
+        self.assertEqual(driver.tail_p95([100, 900]), (900, "nearest-rank"), "not the minimum")
+        self.assertEqual(driver.tail_p95([100]), (100, "nearest-rank"))
+        self.assertEqual(driver.tail_p95([100, 200, 900]), (200, "largest dropped"))
+
+    def test_a_step_with_only_failed_rows_says_no_latency_samples(self):
+        rows = self.rows("a", self.BASE, 28) + [row("b", "steward_list", False, 0, "2026-11-29T00:00:00Z")
+                                                for _ in range(19)]
+        s, last = driver.summarize(rows)
+        _, _, _, regs, notes = driver.compare(s, last, TH)
+        text = " ".join(regs + notes)
+        self.assertIn("-> no latency samples (baseline n=19", text)
+        self.assertNotIn("None", text)
+
     def test_from_20_samples_the_plain_nearest_rank_p95(self):
         base = [600 + i for i in range(25)]
         cand = [600 + i for i in range(23)] + [1400, 1450]
@@ -705,9 +719,91 @@ class PrometheusCompareTests(unittest.TestCase):
         self.srv.vector(q.render({"job": "j", "window": "15m"}))
         rc, out, _ = self.compare("--alert")
         self.assertEqual(rc, 4, out)
-        self.assertIn("no data any more for load.config_convergence_p95@", out)
+        self.assertIn(f"no data any more at {RB} for load.config_convergence_p95@", out)
+        self.assertIn(f"(last value at {RA})", out)
         [a] = AlertSink(self.sink).alerts()
         self.assertEqual(a.key, f"load-data-lost:{RB}:{RA}")
+
+    def test_data_lost_on_the_same_revision_names_the_same_pair_as_its_alert(self):
+        self.baseline_then(10)
+        self.compare()  # RB has values now
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn(f"(last value at {RB})", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-data-lost:{RB}:{RB}")
+
+    # -- the Prometheus part never takes the step verdict down (review 3, F1/F2) --
+
+    def corrupt_state(self):
+        Path(os.path.join(self.tc_dir, "state.json")).write_text("{not json")
+
+    def test_measure_survives_any_prometheus_failure(self):
+        self.set_mode("measure")
+        self.baseline_then(10, ms=5000)
+        self.corrupt_state()
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("the Prometheus part failed (JSONDecodeError)", out)
+        self.assertNotIn("Traceback", err)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertTrue(a.evidence["findings"][0].startswith("api_reads/steward_list"))
+
+    def test_measure_failure_leaves_an_ok_step_verdict_ok(self):
+        self.set_mode("measure")
+        self.baseline_then(10)
+        os.remove(os.path.join(self.tc_dir, "baselines.jsonl"))
+        os.makedirs(os.path.join(self.tc_dir, "baselines.jsonl"))
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(IsADirectoryError)", out)
+
+    def test_enforce_failure_is_insufficient_and_a_step_regression_still_wins(self):
+        self.baseline_then(10)
+        self.corrupt_state()
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("prometheus: the Prometheus part failed (JSONDecodeError)", out)
+        # The candidate's steps are now slow too.
+        self.rows += [row(RB, "steward_list", True, 9000, "2026-11-29T00:00:01Z") for _ in range(10)]
+        write_results(self.tmp, self.rows)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-regression:{RB}:{RA}")
+
+    def test_enforce_testcell_config_errors_found_while_running_are_insufficient(self):
+        self.baseline_then(10, ms=5000)
+        os.remove(self.tc_cfg)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("prometheus: testcell: no cell config", out)
+        self.assertEqual(len(AlertSink(self.sink).alerts()), 1)
+
+    def test_data_lost_bound_comes_from_the_composition(self):
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, alert_sink=self.sink, testcell_config=self.tc_cfg, prometheus_compare="enforce",
+            data_lost_revisions=1)))
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        self.assertIn("LOAD SERIES data_lost load.config_convergence_p95@", self.compare()[1])
+        # RB is now the only revision within the bound of 1, and it has no value.
+        self.assertIn("LOAD SERIES no_data load.config_convergence_p95@", self.compare()[1])
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, data_lost_revisions=0))
+        self.assertEqual(driver.load_settings(composition(self.tmp))["data_lost_revisions"], 3)
+
+    def test_alert_without_a_sink_is_refused_at_load_time(self):
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, testcell_config=self.tc_cfg, prometheus_compare="enforce")))
+        self.deploy(RA, 500, 28)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs load.alert_sink", err)
+        self.assertEqual(out, "", "nothing compared")
 
     def test_candidate_other_than_the_running_revision_is_insufficient(self):
         self.baseline_then(10)
@@ -727,8 +823,8 @@ class PrometheusCompareTests(unittest.TestCase):
         self.write_tc("http://user:S3CRETTOKEN@127.0.0.1")
         self.deploy(RA, 500, 28)
         rc, out, err = self.compare()
-        self.assertEqual(rc, 2)
-        self.assertIn("must not contain a user name or password", err)
+        self.assertEqual(rc, 4, "found while running: insufficient, not a load-time exit 2")
+        self.assertIn("must not contain a user name or password", out)
         self.assertNotIn("S3CRETTOKEN", out + err)
 
     # -- load.prometheus_compare modes --
