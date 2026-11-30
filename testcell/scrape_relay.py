@@ -206,8 +206,11 @@ def make_context(ca_path):
 def make_fetch(ca_path, key, timeout=UPSTREAM_TIMEOUT, max_body=None):
     """fetch(base_url) -> (status, content_type, body) for the node's signals path.
 
-    timeout bounds the whole scrape (connect, headers and body), not each read, so a
-    slowly dripping upstream cannot hold a relay thread. A body larger than max_body,
+    timeout is a deadline for the scrape. Connecting and reading the response headers
+    use it as their socket timeout; after that, each body read gets only the time left
+    before the deadline, so a slowly dripping upstream cannot hold a relay thread. A
+    scrape therefore ends within about twice timeout in the worst case (a slow connect
+    followed by slow headers) and within timeout once headers have arrived. A body larger than max_body,
     or shorter than its Content-Length, is answered 502 so Prometheus never ingests a
     partial or unbounded scrape. Environment proxies are ignored."""
     max_body = MAX_BODY if max_body is None else max_body
@@ -221,10 +224,20 @@ def make_fetch(ca_path, key, timeout=UPSTREAM_TIMEOUT, max_body=None):
             with opener.open(req, timeout=timeout) as r:
                 expected = r.headers.get("Content-Length")
                 chunks, size = [], 0
+                sock = getattr(getattr(r.fp, "raw", None), "_sock", None)
                 while True:
-                    if time.monotonic() > deadline:
+                    left = deadline - time.monotonic()
+                    if left <= 0:
                         return 504, "text/plain", b"upstream too slow\n"
-                    chunk = r.read1(64 * 1024)  # returns what has arrived, so the deadline is checked often
+                    if sock is not None:
+                        try:
+                            sock.settimeout(left)  # one read can never outlast the deadline
+                        except OSError:
+                            pass  # http.client closed it after the full body; the next read is EOF
+                    try:
+                        chunk = r.read1(64 * 1024)  # returns what has arrived
+                    except TimeoutError:
+                        return 504, "text/plain", b"upstream too slow\n"
                     if not chunk:
                         break
                     size += len(chunk)
