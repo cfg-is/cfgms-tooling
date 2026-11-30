@@ -6,7 +6,9 @@
 # `pipeline-helper.sh create-fix-issue` also admits `--defer` and
 # `--skip-validation`; a rule for a raw issue-create call with `--repo <r>`
 # also admits a later `--repo`. `create-tooling-issue` and `file-fix` accept no argument that
-# changes what they do. These tests assert that every widening argument, every
+# widens what they do. `file-fix` refuses a `## Protected Paths` body (every
+# heading form the owner run's reader takes); `file-fix-protected` is the
+# prompted path for one. These tests assert that every widening argument, every
 # body file outside <repo>/.pipeline-scratch/, and every known token shape is
 # refused BEFORE any network call, that the repository is a constant, and that
 # file-fix makes exactly the calls create-fix-issue makes.
@@ -23,7 +25,7 @@ unset GIT_DIR GIT_WORK_TREE CFGMS_AUTONOMOUS
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "${SCRIPT_DIR}/.." && pwd)"
 for f in pipeline-helper.sh project-queue.sh po-cycle-preflight.py lib/container-runtime.sh lib/strict-body-read.py \
-         fsm/secrets_scan.py fsm/runtime.py; do
+         lib/strict-protected-paths.py fsm/secrets_scan.py fsm/runtime.py fsm/outputs.py; do
   [[ -f "${SRC}/${f}" ]] || { printf 'FAIL: not found: %s\n' "${SRC}/${f}" >&2; exit 1; }
 done
 
@@ -48,8 +50,8 @@ make_repo() {
   git init -q "$r"
   cp "$SRC/pipeline-helper.sh" "$SRC/po-cycle-preflight.py" "$s/"
   [[ -f "$SRC/no_story_class.py" ]] && cp "$SRC/no_story_class.py" "$s/"
-  cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$s/lib/"
-  cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$s/fsm/"
+  cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$SRC/lib/strict-protected-paths.py" "$s/lib/"
+  cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$SRC/fsm/outputs.py" "$s/fsm/"
   cp "$TMP/fake-project-queue.sh" "$s/project-queue.sh"
   chmod +x "$s/project-queue.sh"
 }
@@ -153,6 +155,9 @@ if argv[:2] == ["api", "graphql"]:
             print("lock failed", file=sys.stderr); sys.exit(1)
     print("{}"); sys.exit(0)
 if argv[:1] == ["api"]:
+    fail = os.environ.get("FAKE_LABEL_FAIL")
+    if fail and f"labels[]={fail}" in argv:
+        print(f"could not add label: '{fail}'", file=sys.stderr); sys.exit(1)
     print("{}"); sys.exit(0)
 print("fake gh: unexpected " + " ".join(argv), file=sys.stderr)
 sys.exit(1)
@@ -168,7 +173,7 @@ SCR="$R/.pipeline-scratch"
 PQ="$TMP/pq"; mkdir -p "$PQ"
 cp "$SRC/project-queue.sh" "$PQ/"
 
-reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_LOCK_FAILS FAKE_CREATE_OUTPUT FAKE_CONTENT_KIND FAKE_EMPTY_NODE FAKE_ISSUE_BODY FAKE_SWAP_FILE; }
+reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_LOCK_FAILS FAKE_CREATE_OUTPUT FAKE_CONTENT_KIND FAKE_EMPTY_NODE FAKE_ISSUE_BODY FAKE_SWAP_FILE FAKE_LABEL_FAIL; }
 calls() { cat "$LOG"; }
 no_calls() { [[ ! -s "$LOG" ]]; }
 
@@ -559,6 +564,204 @@ out=$(run create-fix-issue "Fix: z" "$SCR/marker.md") || rc=$?
 check "label failure: exits non-zero and names issue #555" $? "rc=$rc out=$out"
 grep -q '"--add-label", "internal,story,cap:bogus"' "$LOG"
 check "label failure: the rejected label call happened after materialize" $? "$(calls)"
+
+echo "== file-fix: a '## Protected Paths' section is refused =="
+# The section lets an owner run change protected paths; file-fix is allowed
+# without a prompt, so it must refuse every heading form the owner run reads.
+pp_body() { # pp_body <path> <section text, printf format>
+  # Not `{ write_body /dev/stdout; ...; } > file`: cat > /dev/stdout reopens
+  # the file at offset 0, so the later text would overwrite the body.
+  write_body "$TMP/pp-base.md"
+  { cat "$TMP/pp-base.md"; printf '\n'; printf "$2"; } > "$1"
+}
+PP_VARIANTS=(
+  'plain|## Protected Paths\n- `.claude/agents/techlead.md`\n'
+  'lower case|## protected paths\n- `.claude/agents/techlead.md`\n'
+  'upper case + colon|## PROTECTED PATHS:\n- `.claude/agents/techlead.md`\n'
+  'extra spaces|##    Protected Paths   \n- `.claude/agents/techlead.md`\n'
+  'tab after ##|##\tProtected Paths\n- `.claude/agents/techlead.md`\n'
+  'decorated (2)|## Protected Paths (2)\n- `.claude/agents/techlead.md`\n'
+  'decorated dash|## Protected Paths — founder release\n- `.claude/agents/techlead.md`\n'
+  'empty section|## Protected Paths\n'
+  'inside a code fence|```\n## Protected Paths\n- `.claude/agents/techlead.md`\n```\n'
+  'CRLF line ends|## Protected Paths\r\n- `.claude/agents/techlead.md`\r\n'
+  'CR only line ends|\r## Protected Paths\r- `.claude/agents/techlead.md`\r'
+  'first section|'
+)
+i=0
+for v in "${PP_VARIANTS[@]}"; do
+  i=$((i + 1)); desc="${v%%|*}"; sec="${v#*|}"
+  f="$SCR/pp$i.md"
+  if [[ "$desc" == "first section" ]]; then
+    write_body "$TMP/rest.md"
+    { printf '## Protected Paths\n- `.claude/agents/techlead.md`\n\n'; cat "$TMP/rest.md"; } > "$f"
+  else
+    pp_body "$f" "$sec"
+  fi
+  reset; rc=0; out=$(run file-fix "Fix: pp" "$f") || rc=$?
+  if [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"Protected Paths"* && "$out" == *"file-fix-protected"* ]]; then
+    ok "file-fix refuses Protected Paths ($desc), names file-fix-protected"
+  else
+    bad "file-fix refuses Protected Paths ($desc), names file-fix-protected" "rc=$rc calls=$(calls | tr '\n' ' ') out=$out"
+  fi
+  # The owner run's reader must find the section too: a refusal here is not
+  # a stricter rule than the owner run, it is the same one.
+  PF="$SRC/po-cycle-preflight.py" python3 -I - "$f" <<'EOF'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("pf", os.environ["PF"])
+pf = importlib.util.module_from_spec(spec); spec.loader.exec_module(pf)
+body = open(sys.argv[1], encoding="utf-8").read().replace("\r\n", "\n")
+sys.exit(0 if pf.extract_section(body, "Protected Paths") is not None else 1)
+EOF
+  check "owner-run reader (extract_section) also reads it ($desc)" $? "$f"
+done
+
+# Headings the owner run does NOT read are not refused.
+for v in '### heading|### Protected Paths\n- `.claude/agents/techlead.md`\n' \
+         'other section name|## Protected Paths Notes\nsome notes\n' \
+         'words in prose|The protected paths are unchanged.\n'; do
+  desc="${v%%|*}"; pp_body "$SCR/ppok.md" "${v#*|}"
+  reset; rc=0; out=$(run file-fix "Fix: ok" "$SCR/ppok.md") || rc=$?
+  check "file-fix files a body the owner run reads no section in ($desc)" "$rc" "rc=$rc out=$out"
+  PF="$SRC/po-cycle-preflight.py" python3 -I - "$SCR/ppok.md" <<'EOF'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("pf", os.environ["PF"])
+pf = importlib.util.module_from_spec(spec); spec.loader.exec_module(pf)
+sys.exit(0 if pf.extract_section(open(sys.argv[1]).read(), "Protected Paths") is None else 1)
+EOF
+  check "owner-run reader finds no section either ($desc)" $? ""
+done
+
+# A heading hidden by a character that a later layer can drop or fold.
+for v in 'zero-width space in the name|## Prot\xe2\x80\x8bected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'BOM before the heading|\xef\xbb\xbf## Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'soft hyphen in the name|## Pro\xc2\xadtected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'fullwidth letter (NFKC)|## \xef\xbc\xb0rotected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'fullwidth number signs (NFKC)|\xef\xbc\x83\xef\xbc\x83 Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'zero-width space + fullwidth letter|## \xef\xbc\xb0rot\xe2\x80\x8bected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'left-to-right mark in the name|## Prote\xe2\x80\x8ected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'invisible times (U+2062) in the name|## Prote\xe2\x81\xa2cted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'C1 control (U+0085) in the name|## Prote\xc2\x85cted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'C1 control (U+009F) in the name|## Prote\xc2\x9fcted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'variation selector in the name|## Prote\xef\xb8\x8fcted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'combining grapheme joiner in the name|## Prote\xcd\x8fcted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'hangul filler in the name|## Prote\xe3\x85\xa4cted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'U+2028 as the line end before the heading|x\xe2\x80\xa8## Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'U+0085 as the line end before the heading|x\xc2\x85## Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'left-to-right mark + fullwidth letter|## \xef\xbc\xb0rote\xe2\x80\x8ected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'NUL in the name|## Prot\x00ected Paths\n- `.claude/agents/techlead.md`\n|control character' \
+         'NUL before the heading|\x00## Protected Paths\n- `.claude/agents/techlead.md`\n|control character' \
+         'NUL with no heading|some\x00text\n|control character' \
+         'escape character|some\x1btext\n|control character' \
+         'DEL character|some\x7ftext\n|control character'; do
+  desc="${v%%|*}"; rest="${v#*|}"; want="${rest##*|}"; sec="${rest%|*}"
+  pp_body "$SCR/pphid.md" "$sec"
+  reset; rc=0; out=$(run file-fix "Fix: pp" "$SCR/pphid.md") || rc=$?
+  if [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"$want"* ]]; then ok "file-fix refuses a hidden heading or control character ($desc)"
+  else bad "file-fix refuses a hidden heading or control character ($desc)" "rc=$rc calls=$(calls | tr '\n' ' ') out=$out"; fi
+done
+pp_body "$SCR/ppemoji.md" '## Notes\nA flag \xf0\x9f\x8f\xb3\xef\xb8\x8f\xe2\x80\x8d\xf0\x9f\x8c\x88 and a mark \xe2\x80\x8e here.\n'
+reset; rc=0; out=$(run file-fix "Fix: ok" "$SCR/ppemoji.md") || rc=$?
+check "file-fix files a body with emoji joiners and a direction mark (no section)" "$rc" "rc=$rc out=$out"
+pp_body "$SCR/pptab.md" '## Notes\n\tindented with a tab\r\n'
+reset; rc=0; out=$(run file-fix "Fix: ok" "$SCR/pptab.md") || rc=$?
+check "file-fix files a body with a tab and a CRLF (not control characters here)" "$rc" "rc=$rc out=$out"
+
+R6="$TMP/repo6"; make_repo "$R6"; rm -f "$R6/.claude/tooling/scripts/lib/strict-protected-paths.py"
+pp_body "$R6/.pipeline-scratch/b.md" '## Goal2\nnone\n'
+reset; rc=0; out=$(bash "$R6/.claude/tooling/scripts/pipeline-helper.sh" file-fix "Fix: x" "$R6/.pipeline-scratch/b.md" 2>&1) || rc=$?
+[[ $rc -ne 0 ]] && no_calls
+check "file-fix: section check cannot run -> refused (fails closed)" $? "rc=$rc calls=$(calls) out=$out"
+
+echo "== file-fix-protected: the explicit path for a Protected Paths body =="
+pp_body "$SCR/ppgood.md" '## Protected Paths\n- `.claude/agents/techlead.md` — the founder released it\n- `go.mod`\n'
+reset; rc=0; ref_out=$(run create-fix-issue "Fix: p" "$SCR/ppgood.md" --cap cms) || rc=$?
+ref_calls=$(calls)
+reset; rc=0; out=$(run file-fix-protected "Fix: p" "$SCR/ppgood.md" --cap cms) || rc=$?
+check "file-fix-protected files a body with the section" "$rc" "rc=$rc out=$out"
+[[ "$(calls)" == "$ref_calls" ]]
+check "file-fix-protected makes exactly the calls create-fix-issue makes" $? "$(diff <(echo "$ref_calls") <(calls))"
+[[ "$(printf '%s\n' "$out" | grep '^PROTECTED_PATHS:')" == $'PROTECTED_PATHS:#555:.claude/agents/techlead.md\nPROTECTED_PATHS:#555:go.mod' ]]
+check "file-fix-protected prints PROTECTED_PATHS:#N:<path> per path" $? "$out"
+grep -q '## Protected Paths' "$STATE/pq_body_content"
+check "file-fix-protected publishes the section unchanged" $? "$(cat "$STATE/pq_body_content")"
+
+refuse_ffp() { # <desc> <expected text> args...
+  local desc="$1" want="$2"; shift 2
+  reset
+  local out rc=0
+  out=$(run file-fix-protected "$@") || rc=$?
+  if [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"$want"* ]]; then ok "$desc"
+  else bad "$desc" "rc=$rc calls=$(calls | tr '\n' ' ') out=$out"; fi
+}
+refuse_ffp "file-fix-protected: body without the section is refused" "no \`## Protected Paths\` section" "Fix: p" "$BODY"
+pp_body "$SCR/ppglob.md" '## Protected Paths\n- `.claude/agents/*.md`\n'
+refuse_ffp "file-fix-protected: a glob is refused" "is a glob" "Fix: p" "$SCR/ppglob.md"
+pp_body "$SCR/ppdir.md" '## Protected Paths\n- `.claude/agents/`\n'
+refuse_ffp "file-fix-protected: a directory is refused" "is a directory" "Fix: p" "$SCR/ppdir.md"
+pp_body "$SCR/ppdot.md" '## Protected Paths\n- `scripts/../.claude/settings.json`\n'
+refuse_ffp "file-fix-protected: a '..' component is refused" "'..' component" "Fix: p" "$SCR/ppdot.md"
+pp_body "$SCR/ppabs.md" '## Protected Paths\n- `/etc/passwd.md`\n'
+refuse_ffp "file-fix-protected: an absolute path is refused" "not a plain repository-relative path" "Fix: p" "$SCR/ppabs.md"
+pp_body "$SCR/ppbs.md" '## Protected Paths\n- `.claude\\agents\\techlead.md`\n'
+refuse_ffp "file-fix-protected: a backslash path is refused" "not a plain repository-relative path" "Fix: p" "$SCR/ppbs.md"
+pp_body "$SCR/ppnoext.md" '## Protected Paths\n- `some/unknownname`\n'
+refuse_ffp "file-fix-protected: a path the section parser does not read is refused" "is not read by the section parser" "Fix: p" "$SCR/ppnoext.md"
+pp_body "$SCR/ppnul.md" '## Protected Paths\n- `go.mod`\n\x00\n'
+refuse_ffp "file-fix-protected: a NUL is refused" "control character" "Fix: p" "$SCR/ppnul.md"
+pp_body "$SCR/ppprose.md" '## Protected Paths\nall of .claude\n'
+refuse_ffp "file-fix-protected: prose in the section is refused" "not one list item" "Fix: p" "$SCR/ppprose.md"
+pp_body "$SCR/pptwo.md" '## Protected Paths\n- `go.mod`\n\n```\n## Protected Paths\n- `go.sum`\n```\n'
+refuse_ffp "file-fix-protected: two section headings are refused" "headings" "Fix: p" "$SCR/pptwo.md"
+refuse_ffp "file-fix-protected: --pin is refused" "argument not allowed: --pin" "deps: p" "$SCR/ppgood.md" --pin
+refuse_ffp "file-fix-protected: --defer is refused" "argument not allowed: --defer" "Fix: p" "$SCR/ppgood.md" --defer
+refuse_ffp "file-fix-protected: --skip-validation is refused" "argument not allowed" "Fix: p" "$SCR/ppgood.md" --skip-validation
+refuse_ffp "file-fix-protected: body outside scratch is refused" "refused" "Fix: p" "$TMP/outside/b.md"
+{ cat "$SCR/ppgood.md"; printf '\n<!-- cap: cms -->\n'; } > "$SCR/ppcap.md"
+refuse_ffp "file-fix-protected: cap marker is refused" "cap: -->" "Fix: p" "$SCR/ppcap.md"
+{ cat "$SCR/ppgood.md"; printf '\nghp_%s\n' "$(printf 'a%.0s' {1..36})"; } > "$SCR/ppsecret.md"
+refuse_ffp "file-fix-protected: token shape is refused" "secret rule" "Fix: p" "$SCR/ppsecret.md"
+reset; rc=0; out=$(CFGMS_AUTONOMOUS=true bash "$HELPER" file-fix-protected "Fix: p" "$SCR/ppgood.md" 2>&1) || rc=$?
+[[ $rc -ne 0 ]] && no_calls
+check "file-fix-protected refused when CFGMS_AUTONOMOUS=true" $? "rc=$rc calls=$(calls) out=$out"
+cat > "$SCR/ppbad.md" <<'EOF'
+## Goal
+A fix.
+
+## Dependencies
+Story A must merge first.
+
+## Files In Scope
+- `scripts/pipeline-helper.sh`
+
+## Protected Paths
+- `go.mod`
+EOF
+refuse_ffp "file-fix-protected: validation always runs" "dependency gate would be DROPPED" "Fix: p" "$SCR/ppbad.md"
+
+echo "== file-fix --pin: a dependency pin bump =="
+refuse_fix "--pin with a title that does not start with deps:" "Fix: bump x" "$BODY" --pin
+refuse_fix "--pin with a title 'Deps:' (case matters)" "Deps: bump x" "$BODY" --pin
+refuse_fix "--pin with a Protected Paths body" "deps: bump x" "$SCR/pp1.md" --pin
+refuse_fix "--pin=1 form" "deps: bump x" "$BODY" --pin=1
+refuse_fix "--pin with an empty subject ('deps:')" "deps:" "$BODY" --pin
+refuse_fix "--pin with an empty subject ('deps: ')" "deps: " "$BODY" --pin
+refuse_fix "--pin with no space after the colon" "deps:bump x" "$BODY" --pin
+reset; rc=0; out=$(run file-fix "deps: bump x" "$BODY" --pin) || rc=$?
+check "file-fix --pin succeeds with a deps: title" "$rc" "rc=$rc out=$out"
+grep -q '"repos/cfg-is/cfgms/issues/555/labels", "-f", "labels\[\]=dependencies"' "$LOG"
+check "file-fix --pin applies the dependencies label" $? "$(calls)"
+grep -q '"repos/cfg-is/cfgms/issues/555/labels", "-f", "labels\[\]=bug"' "$LOG"
+check "file-fix --pin still applies the bug label" $? "$(calls)"
+reset; rc=0; out=$(run file-fix "deps: bump x" "$BODY" --cap cms --pin) || rc=$?
+grep -q '"--add-label", "internal,story,cap:cms"' "$LOG" && grep -q 'labels\[\]=dependencies' "$LOG"
+check "file-fix --cap cms --pin: cap and dependencies labels" $? "rc=$rc $(calls)"
+reset; rc=0; out=$(run file-fix "deps: bump x" "$BODY") || rc=$?
+! grep -q 'labels\[\]=dependencies' "$LOG"
+check "file-fix without --pin adds no dependencies label" $? "$(calls)"
+reset; export FAKE_LABEL_FAIL=dependencies; rc=0; out=$(run file-fix "deps: bump x" "$BODY" --pin) || rc=$?
+[[ $rc -ne 0 && "$out" == *"issue #555 exists"*"dependencies"* ]]
+check "file-fix --pin: label failure exits non-zero and names issue #555" $? "rc=$rc out=$out"
 
 # ── 3. get-item updated_at ─────────────────────────────────────────────────
 echo "== project-queue.sh get-item: updated_at =="

@@ -73,11 +73,22 @@ Community issues (human-directed, interactive sessions only):
 
 Strict filing (safe to allow by prefix — no argument can widen what they do):
   create-tooling-issue <title> <body_file>       Create + lock an issue in cfg-is/cfgms-tooling only; no flags.
-  file-fix <title> <body_file> [--cap <tag>]...  create-fix-issue with validation always on; only --cap allowed.
-                                                 Both: body_file must resolve under <repo>/.pipeline-scratch/
+  file-fix <title> <body_file> [--cap <tag>]... [--pin]
+                                                 create-fix-issue with validation always on; only --cap and
+                                                 --pin allowed. Refuses a body with a `## Protected Paths`
+                                                 section (use file-fix-protected). --pin adds the
+                                                 `dependencies` label; the title must start with `deps:`.
+                                                 All: body_file must resolve under <repo>/.pipeline-scratch/
                                                  and end in .md; it is read once into a private copy that
                                                  is checked and published; known token shapes are refused;
                                                  refused when CFGMS_AUTONOMOUS is set (not empty/0/false/no).
+
+Protected-path filing (NEVER allow by a settings rule — a person must answer the prompt):
+  file-fix-protected <title> <body_file> [--cap <tag>]...
+                                                 file-fix for a body WITH a `## Protected Paths` section
+                                                 (the founder's release, run by Reeve or the founder). The
+                                                 section must list exact paths, one per line, in backticks.
+                                                 Prints PROTECTED_PATHS:#<n>:<path> per unlocked path.
 
 Lock maintenance (run from the PO cron):
   lock-sweep                                     Lock+internal pipeline PRs; re-lock any unlocked internal issue
@@ -93,10 +104,10 @@ USAGE
   exit 1
 }
 
-# ── Strict filing checks (create-tooling-issue, file-fix) ──────────────
-# These two subcommands exist so that one permission rule per subcommand,
+# ── Strict filing checks (create-tooling-issue, file-fix, file-fix-protected)
+# These subcommands exist so that one permission rule per subcommand,
 # matched by prefix on the command line, cannot be widened by appending
-# arguments. Every check below runs before any network call.
+# arguments (file-fix-protected has no allow rule: it always prompts). Every check below runs before any network call.
 
 # The only repository create-tooling-issue writes to. A constant: nothing is
 # read from the environment, the git remote, or the arguments.
@@ -112,7 +123,8 @@ STRICT_TITLE_MAX_CHARS=256
 # unattended agent could not write its body file without a prompt.
 STRICT_SCRATCH_REL=".pipeline-scratch"
 # cap:* vocabulary, as listed in the cfgms docs/product/roadmap.md
-# "Capability Tags" section. Only file-fix checks against it.
+# "Capability Tags" section. Only file-fix and file-fix-protected check
+# against it.
 CAP_VOCABULARY="cms twin dex workflow directory web msp"
 STRICT_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # Known credential shapes, as <name>|<flags>|<extended regex>; flag `i` is
@@ -828,69 +840,152 @@ SPLICE_EOF
     echo "CREATED_TOOLING_ISSUE:${issue_num}:${issue_url}"
     ;;
 
-  file-fix)
+  file-fix|file-fix-protected)
     # Strict front door to create-fix-issue: --defer, --skip-validation,
     # --dep-draft and every other flag are refused, so a rule that allows this
     # subcommand by prefix always gets a validated, materialized, locked fix
     # issue. create-fix-issue itself is unchanged for its existing callers.
+    #
+    # A `## Protected Paths` section in an issue body lets an owner run change
+    # protected paths (`epic.protected_allowlist`). That section is added only
+    # on the founder's release, so the control sits where the issue is defined:
+    #   file-fix            refuses a body with the section. The product repo
+    #                       allows it by prefix (no prompt).
+    #   file-fix-protected  takes a body with the section, and only with it.
+    #                       No allow rule may cover it, so a person answers a
+    #                       permission prompt for every run. It is for the
+    #                       founder's release, run by Reeve or by the founder.
+    # Both read the body with the reader the owner run uses
+    # (lib/strict-protected-paths.py), so the two cannot read it differently.
+    verb="$cmd"
+    if [ "$verb" = "file-fix" ]; then
+      usage="file-fix <title> <body_file> [--cap <tag>]... [--pin]"
+      allowed="--cap <tag> and --pin"
+    else
+      usage="file-fix-protected <title> <body_file> [--cap <tag>]..."
+      allowed="--cap <tag>"
+    fi
     if [ $# -lt 2 ]; then
-      echo "ERROR: file-fix refused — needs <title> <body_file>"
-      echo "Usage: file-fix <title> <body_file> [--cap <tag>]..."
+      echo "ERROR: ${verb} refused — needs <title> <body_file>"
+      echo "Usage: ${usage}"
       exit 1
     fi
-    strict_refuse_autonomous file-fix || exit 1
+    strict_refuse_autonomous "$verb" || exit 1
     title="$1"
     body_file="$2"
     shift 2
-    strict_check_title file-fix "$title" || exit 1
-    strict_stage_body file-fix "$body_file" || exit 1
-    body_copy="$STRICT_BODY_COPY"
-    # materialize-issue reads a `<!-- cap: ... -->` body marker when no --cap
-    # is given and applies it as labels; a bad tag there fails the label call
-    # after the issue exists. Tags come from --cap only.
-    if LC_ALL=C grep -qiE -e '<!--[[:space:]]*cap[[:space:]]*:' -- "$body_copy"; then
-      echo "ERROR: file-fix refused — body contains a '<!-- cap: -->' marker; give tags with --cap <tag> instead"
-      exit 1
-    fi
-    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     caps=""
+    pin=0
     while [ $# -gt 0 ]; do
       case "$1" in
         --cap)
           if [ $# -lt 2 ]; then
-            echo "ERROR: file-fix refused — --cap needs one tag (allowed: ${CAP_VOCABULARY})"
+            echo "ERROR: ${verb} refused — --cap needs one tag (allowed: ${CAP_VOCABULARY})"
             exit 1
           fi
           tag="$2"
           if ! [[ "$tag" =~ ^[a-z]+$ ]] || [[ " ${CAP_VOCABULARY} " != *" ${tag} "* ]]; then
-            echo "ERROR: file-fix refused — unknown cap tag: ${tag} (allowed, one per --cap: ${CAP_VOCABULARY})"
+            echo "ERROR: ${verb} refused — unknown cap tag: ${tag} (allowed, one per --cap: ${CAP_VOCABULARY})"
             exit 1
           fi
           caps="${caps}${caps:+,}${tag}"
           shift 2
           ;;
+        --pin)
+          if [ "$verb" != "file-fix" ]; then
+            echo "ERROR: ${verb} refused — argument not allowed: $1 (only ${allowed} may follow the two positionals)"
+            exit 1
+          fi
+          pin=1
+          shift
+          ;;
         *)
-          echo "ERROR: file-fix refused — argument not allowed: $1 (only --cap <tag> may follow the two positionals)"
+          echo "ERROR: ${verb} refused — argument not allowed: $1 (only ${allowed} may follow the two positionals)"
           exit 1
           ;;
       esac
     done
+    strict_check_title "$verb" "$title" || exit 1
+    # --pin files a dependency pin bump: the `dependencies` label, and a title
+    # in the `deps:` commit scope the pin story uses.
+    if [ "$pin" = 1 ] && ! [[ "$title" =~ ^deps:\ [^[:space:]] ]]; then
+      echo "ERROR: file-fix refused — --pin needs a title that starts with 'deps: ' and a subject after it"
+      exit 1
+    fi
+    strict_stage_body "$verb" "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
+    # materialize-issue reads a `<!-- cap: ... -->` body marker when no --cap
+    # is given and applies it as labels; a bad tag there fails the label call
+    # after the issue exists. Tags come from --cap only.
+    if LC_ALL=C grep -qiE -e '<!--[[:space:]]*cap[[:space:]]*:' -- "$body_copy"; then
+      echo "ERROR: ${verb} refused — body contains a '<!-- cap: -->' marker; give tags with --cap <tag> instead"
+      exit 1
+    fi
+    pp_script="${STRICT_SCRIPT_DIR}/lib/strict-protected-paths.py"
+    if [ "$verb" = "file-fix" ]; then
+      pp_rc=0
+      pp_out=$(python3 -I "$pp_script" body-check "$body_copy" 2>&1) || pp_rc=$?
+      if [ "$pp_rc" -eq 3 ]; then
+        echo "ERROR: file-fix refused — body has a '## Protected Paths' section (the section that lets an owner run change protected paths)."
+        echo "       A protected-path unlock is the founder's release: file it with file-fix-protected, which always asks a person."
+        exit 1
+      elif [ "$pp_rc" -eq 4 ]; then
+        echo "ERROR: file-fix refused — body has a NUL or another control character (only tab and line ends are allowed)"
+        exit 1
+      elif [ "$pp_rc" -ne 0 ]; then
+        echo "ERROR: file-fix refused — could not check the body for a '## Protected Paths' section: ${pp_out}"
+        exit 1
+      fi
+    else
+      pp_rc=0
+      pp_out=$(python3 -I "$pp_script" body-list "$body_copy" 2>&1) || pp_rc=$?
+      if [ "$pp_rc" -eq 4 ]; then
+        echo "ERROR: file-fix-protected refused — body has a NUL or another control character (only tab and line ends are allowed)"
+        exit 1
+      elif [ "$pp_rc" -ne 0 ]; then
+        echo "ERROR: file-fix-protected refused — the '## Protected Paths' section is not a list of exact paths:"
+        printf '%s\n' "$pp_out"
+        exit 1
+      fi
+    fi
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 
     # Validation always runs, and a missing parser is a refusal here (the
     # validate-story-body subcommand alone treats that as a skip).
     if [ ! -f "$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py" ]; then
-      echo "ERROR: file-fix refused — preflight parser not found, so the body cannot be validated"
+      echo "ERROR: ${verb} refused — preflight parser not found, so the body cannot be validated"
       exit 1
     fi
     if ! VALIDATE_NO_OVERRIDE_HINT=1 bash "$0" validate-story-body "$body_copy" 0; then
-      echo "ERROR: file-fix aborted — body failed validation; nothing was created (file-fix has no override)."
+      echo "ERROR: ${verb} aborted — body failed validation; nothing was created (${verb} has no override)."
       exit 1
     fi
 
     fix_args=("$title" "$body_copy")
     if [ -n "$caps" ]; then fix_args+=(--cap "$caps"); fi
     # Not exec: the EXIT trap removes the private copy afterwards.
-    bash "$0" create-fix-issue "${fix_args[@]}"
+    if ! fix_out=$(bash "$0" create-fix-issue "${fix_args[@]}"); then
+      printf '%s\n' "$fix_out"
+      exit 1
+    fi
+    printf '%s\n' "$fix_out"
+    issue_num=$(printf '%s\n' "$fix_out" | grep -oE 'CREATED_ISSUE:[^:]+:#[0-9]+' | grep -oE '[0-9]+$' || true)
+    if [ "$verb" = "file-fix-protected" ]; then
+      if [ -z "$issue_num" ]; then
+        echo "ERROR: file-fix-protected — the issue number could not be read from the create output, so the unlocked paths cannot be reported"
+        exit 1
+      fi
+      while IFS= read -r p; do
+        [ -n "$p" ] && echo "PROTECTED_PATHS:#${issue_num}:${p}"
+      done <<< "$pp_out"
+    fi
+    if [ "$pin" = 1 ]; then
+      if [ -z "$issue_num" ] || ! gh api "repos/${REPO}/issues/${issue_num}/labels" \
+          -f "labels[]=dependencies" >/dev/null; then
+        echo "ERROR: file-fix — issue #${issue_num:-?} exists but the 'dependencies' label could not be applied"
+        exit 1
+      fi
+    fi
     ;;
 
   # ── Lock maintenance (run from the PO cron) ──────────────────────

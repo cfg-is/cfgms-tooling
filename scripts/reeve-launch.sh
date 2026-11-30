@@ -15,7 +15,8 @@
 #                                   read-write ($STATE_DIR/scratch, mode 700):
 #                                   the only writable folder of the clone, for
 #                                   the body files of pipeline-helper.sh
-#                                   create-tooling-issue / file-fix
+#                                   create-tooling-issue / file-fix /
+#                                   file-fix-protected
 #   /workspace/cfgms-canon          read-write (the host clone)
 #   /workspace/cfgms-memory         read-only  (the host clone)
 #   /workspace/claude-code-memory   read-only  (the founder's Claude Code memory files)
@@ -244,7 +245,8 @@ cmd_start() {
   prepare_cfgms_clone
   [[ -f "$REEVE_DEF" ]] || die "reeve definition not found: $REEVE_DEF"
 
-  # pipeline-helper.sh create-tooling-issue / file-fix take a body file only
+  # pipeline-helper.sh create-tooling-issue / file-fix / file-fix-protected
+  # take a body file only
   # from <repo>/.pipeline-scratch/. The clone is mounted read-only, so that one
   # folder gets its own writable mount from $STATE_DIR/scratch. The folder is
   # not tracked, so a fresh clone has no mount point: make it on the host side.
