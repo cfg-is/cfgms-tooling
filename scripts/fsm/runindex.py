@@ -141,7 +141,10 @@ def describe(run_id, base=None, now=None):
     recs = run.records()
     state, reason, frm = "PREPARE", "", ""
     refused_deferred = None
+    unapproved = None
     for rec in recs:
+        if rec.get("type") == "note" and isinstance(rec.get("protected_paths_unapproved"), str):
+            unapproved = rec["protected_paths_unapproved"]
         if rec.get("type") == "transition":
             state, reason, frm = rec.get("to", state), rec.get("reason") or "", rec.get("frm", "")
         elif rec.get("type") == "note" and isinstance(rec.get("refused_deferred"), bool):
@@ -194,6 +197,10 @@ def describe(run_id, base=None, now=None):
         "path": str(run.path),
         # run.json could not be read: mode, key and target are not known
         "params_unreadable": params_unreadable,
+        # an epic run whose `## Protected Paths` section has no matching
+        # approval record (fsm/epic.py, fsm/protected_approval.py): the text
+        # names `pipeline-helper.sh approve-protected <n>`; None otherwise
+        "protected_paths_unapproved": unapproved,
     }
 
 

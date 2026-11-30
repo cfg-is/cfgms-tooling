@@ -1,0 +1,287 @@
+#!/usr/bin/env python3
+"""
+protected_approval: the host's record that a person approved the
+`## Protected Paths` section of one issue (EPIC-DESIGN.md section 7).
+
+An owner run may change a protected path only when its issue body unlocks it
+(`epic.protected_allowlist`). Agents and the founder use one GitHub account,
+and several prompt-free helpers write issue bodies, so GitHub cannot show who
+wrote a `## Protected Paths` section. The control is at the reader: the
+section unlocks something only when this host holds an approval record for
+that issue whose hash equals the hash of the section that the owner start
+reads now.
+
+The record
+    One JSON file for each issue, `<dir>/<issue>.json`:
+    `{"issue": <n>, "sha256": "<hex>", "paths": [...], "approved_at": "<UTC>"}`.
+    `<dir>` is `<home of the user>/.local/state/cfgms/protected-approvals`,
+    beside the trusted state of notes-sync (`~/.local/state/cfgms/memory-git`,
+    `memory-sync`). The home comes from the password database, not from
+    `$HOME`. No container mounts it (owner, helper, review, investigator and
+    Reeve mounts are listed in EPIC-DESIGN.md section 7). Directory mode 700,
+    file mode 600, written atomically (a temp file in the same directory, then
+    one rename).
+
+Writers (no settings allow rule may cover them; a person answers a prompt)
+    `pipeline-helper.sh file-fix-protected` and
+    `pipeline-helper.sh approve-protected <n>`, both through
+    `lib/protected-approval.py write`. Both refuse when CFGMS_AUTONOMOUS is set.
+
+Reader
+    `epic.protected_allowlist` at the owner start, through `check`. Every
+    error is a refusal: the section unlocks nothing.
+
+Test seam
+    `CFGMS_TEST_PROTECTED_APPROVAL_DIR` names another directory only when
+    `CFGMS_TEST_SEAMS=1` is set too (the capacity gate's seam flag). Setting
+    both needs an environment prefix or an export on the command line that
+    starts the supervisor, which no allow rule of the product repository
+    matches, and no container starts the supervisor. A run that reads a seam
+    directory says so in its log and in its state (`protected_approval_seam`).
+    The directory and file checks below apply to a seam directory too.
+"""
+
+import datetime
+import hashlib
+import json
+import os
+import re
+import stat
+import tempfile
+
+SECTION = "Protected Paths"
+RECORD_SUBDIR = (".local", "state", "cfgms", "protected-approvals")
+SEAM_FLAG = "CFGMS_TEST_SEAMS"
+SEAM_DIR_ENV = "CFGMS_TEST_PROTECTED_APPROVAL_DIR"
+MAX_RECORD_BYTES = 64 * 1024
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+#: check() states
+APPROVED = "approved"
+NO_SECTION = "no_section"
+NO_RECORD = "no_record"
+CHANGED = "changed"
+INVALID = "invalid"
+
+NOT_APPROVED_TEXT = ("Protected Paths section is not approved: run "
+                     "`pipeline-helper.sh approve-protected {issue}`")
+
+
+class ApprovalError(Exception):
+    """A record or its directory cannot be trusted or written."""
+
+
+# --- the hash ---------------------------------------------------------------
+
+def normalise_section(text):
+    """The one normalisation of the section text that writer and reader hash:
+    CRLF and CR made LF, trailing whitespace of each line removed, leading
+    and trailing blank lines removed."""
+    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
+    lines = [ln.rstrip() for ln in lines]
+    while lines and not lines[0]:
+        lines.pop(0)
+    while lines and not lines[-1]:
+        lines.pop()
+    return "\n".join(lines)
+
+
+def section_text(body, pf):
+    """The `## Protected Paths` section that the owner start reads, from the
+    body with its line ends made LF (`pf` is po-cycle-preflight.py; its
+    `extract_section` picks the section), or None when there is none."""
+    lf = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    return pf.extract_section(lf, SECTION)
+
+
+def section_hash(body, pf):
+    """sha256 hex of the normalised section, or None when there is none."""
+    sec = section_text(body, pf)
+    if sec is None:
+        return None
+    return hashlib.sha256(normalise_section(sec).encode("utf-8", "surrogateescape")).hexdigest()
+
+
+# --- the directory ----------------------------------------------------------
+
+def host_home():
+    """The home directory of this user from the password database (not
+    `$HOME`, which a caller can set)."""
+    try:
+        import pwd
+        return pwd.getpwuid(os.getuid()).pw_dir
+    except (ImportError, AttributeError, KeyError) as exc:
+        raise ApprovalError(f"the home directory of this user cannot be read ({type(exc).__name__})")
+
+
+def default_dir():
+    return os.path.join(host_home(), *RECORD_SUBDIR)
+
+
+def approval_dir(env=None):
+    """(directory, seam) — the seam directory only with CFGMS_TEST_SEAMS=1."""
+    env = os.environ if env is None else env
+    seam = env.get(SEAM_DIR_ENV) or ""
+    if env.get(SEAM_FLAG) == "1" and seam:
+        return seam, True
+    return default_dir(), False
+
+
+def _check_dir(d):
+    """The directory is a real directory (not a link) of this user with no
+    group or other bits. Raises ApprovalError."""
+    try:
+        st = os.lstat(d)
+    except FileNotFoundError:
+        raise
+    except OSError as exc:
+        raise ApprovalError(f"approval directory cannot be read ({type(exc).__name__})")
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode):
+        raise ApprovalError("approval directory is not a real directory")
+    if st.st_uid != os.getuid():
+        raise ApprovalError("approval directory is not owned by this user")
+    if st.st_mode & 0o077:
+        raise ApprovalError(f"approval directory mode is {oct(st.st_mode & 0o777)}, not 0o700")
+
+
+def _record_name(issue):
+    if not isinstance(issue, int) or isinstance(issue, bool) or issue <= 0:
+        raise ApprovalError(f"invalid issue number {issue!r}")
+    return f"{issue}.json"
+
+
+# --- reading ----------------------------------------------------------------
+
+def read_record(issue, directory):
+    """The record of `issue` as a dict, or None when there is none. Raises
+    ApprovalError for anything that is not a valid record of this user."""
+    name = _record_name(issue)
+    try:
+        _check_dir(directory)
+    except FileNotFoundError:
+        return None
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_NOCTTY", 0)
+    try:
+        fd = os.open(os.path.join(directory, name), flags)
+    except FileNotFoundError:
+        return None
+    except OSError as exc:
+        raise ApprovalError(f"record cannot be opened ({type(exc).__name__})")
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ApprovalError("record is not a regular file")
+        if st.st_uid != os.getuid():
+            raise ApprovalError("record is not owned by this user")
+        if st.st_mode & 0o077:
+            raise ApprovalError(f"record mode is {oct(st.st_mode & 0o777)}, not 0o600")
+        if st.st_size > MAX_RECORD_BYTES:
+            raise ApprovalError("record is too large")
+        raw = os.read(fd, MAX_RECORD_BYTES + 1)
+    finally:
+        os.close(fd)
+    try:
+        rec = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise ApprovalError("record is not JSON")
+    if not isinstance(rec, dict):
+        raise ApprovalError("record is not a JSON object")
+    if rec.get("issue") != issue or isinstance(rec.get("issue"), bool):
+        raise ApprovalError("record names another issue")
+    if not isinstance(rec.get("sha256"), str) or not _HEX64.fullmatch(rec["sha256"]):
+        raise ApprovalError("record has no valid sha256")
+    paths = rec.get("paths")
+    if not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths):
+        raise ApprovalError("record has no valid paths list")
+    if not isinstance(rec.get("approved_at"), str):
+        raise ApprovalError("record has no approved_at")
+    return rec
+
+
+def check(issue, body, pf, directory):
+    """(state, record or None, detail) for the section of `body`:
+    APPROVED (a valid record of `issue` with the same hash), NO_SECTION,
+    NO_RECORD, CHANGED (a record with another hash) or INVALID (any error;
+    detail says why). Only APPROVED may unlock anything."""
+    try:
+        h = section_hash(body, pf)
+    except Exception as exc:                         # fail closed
+        return INVALID, None, f"section cannot be read ({type(exc).__name__})"
+    if h is None:
+        return NO_SECTION, None, ""
+    try:
+        rec = read_record(issue, directory)
+    except ApprovalError as exc:
+        return INVALID, None, str(exc)
+    except Exception as exc:                         # fail closed
+        return INVALID, None, f"record cannot be read ({type(exc).__name__})"
+    if rec is None:
+        return NO_RECORD, None, ""
+    if rec["sha256"] != h:
+        return CHANGED, rec, ""
+    return APPROVED, rec, ""
+
+
+# --- writing ----------------------------------------------------------------
+
+def _ensure_dir(d):
+    """Make the directory (mode 700) when missing; then the same checks as a
+    read."""
+    try:
+        _check_dir(d)
+        return
+    except FileNotFoundError:
+        pass
+    parent = os.path.dirname(d.rstrip("/"))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    try:
+        os.mkdir(d, 0o700)              # the umask can only remove bits
+    except FileExistsError:
+        pass
+    _check_dir(d)
+
+
+def write_record(issue, body, pf, paths, directory, now=None):
+    """Write the record of `issue` for the section of `body`, atomically
+    (temp file mode 600 in the same directory, fsync, one rename, fsync of
+    the directory). Returns the record. Raises ApprovalError."""
+    name = _record_name(issue)
+    h = section_hash(body, pf)
+    if h is None:
+        raise ApprovalError("the body has no `## Protected Paths` section")
+    paths = list(paths)
+    if not paths or not all(isinstance(p, str) and p for p in paths):
+        raise ApprovalError("no paths to approve")
+    now = now or datetime.datetime.now(datetime.timezone.utc)
+    rec = {"issue": issue, "sha256": h, "paths": paths,
+           "approved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    try:
+        _ensure_dir(directory)
+    except FileNotFoundError:
+        raise ApprovalError("approval directory cannot be made")
+    except OSError as exc:
+        raise ApprovalError(f"approval directory cannot be made ({type(exc).__name__})")
+    data = (json.dumps(rec, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    fd, tmp = tempfile.mkstemp(prefix=f".{issue}.", suffix=".tmp", dir=directory)
+    try:
+        os.fchmod(fd, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp, os.path.join(directory, name))
+        tmp = None
+        dfd = os.open(directory, os.O_RDONLY | getattr(os, "O_DIRECTORY", 0))
+        try:
+            os.fsync(dfd)
+        finally:
+            os.close(dfd)
+    except OSError as exc:
+        raise ApprovalError(f"record cannot be written ({type(exc).__name__})")
+    finally:
+        if tmp is not None:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
+    return rec

@@ -48,6 +48,7 @@ class EpicCase(unittest.TestCase):
         self.memory.mkdir()
         (self.canon / "principles.md").write_text(PRIVATE)
         self.f.add_issue(900, "Epic: hello", EPIC_BODY)
+        self.f.approve_protected(900, EPIC_BODY)     # a person approved its section
         # the pipeline's own issue: `internal` (a plain issue needs it to get
         # an owner; the run adds `epic` at its gates)
         st = self.f.gh()

@@ -1,0 +1,337 @@
+#!/usr/bin/env python3
+"""
+Tests: the host's approval record of a `## Protected Paths` section
+(scripts/fsm/protected_approval.py) and its reader at the owner start
+(`epic.protected_allowlist_checked`, EPIC-DESIGN.md section 7).
+
+  * no record, a record of another issue, a record of another section text,
+    a corrupt record, a record with loose modes or a link: the section
+    unlocks nothing (fails closed);
+  * a record with the hash of the section read now: the section unlocks its
+    paths, and only the paths the record lists;
+  * an edit outside the section, CRLF line ends and trailing spaces keep the
+    approval; a changed path does not;
+  * the owner follow-up marker still wins over a record;
+  * Files In Scope still unlocks the root dependency manifests without a
+    record;
+  * the record is written atomically, directory 700, file 600;
+  * the test seam is read only with CFGMS_TEST_SEAMS=1, and the default
+    directory comes from the password database, not $HOME;
+  * an owner run without a matching record starts, refuses the protected
+    path at submit, and says `approve-protected <n>` in its log, its state,
+    session.json and the run status.
+
+Run: python3 .claude/tooling/scripts/tests/test-fsm-protected-approval.py
+"""
+import json
+import os
+import shutil
+import stat
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from fsm_testlib import TOOLING  # noqa: E402
+from fsm_epiclib import EpicCase, EPIC_BODY, submit, write  # noqa: E402
+
+import epic  # noqa: E402
+import protected_approval as PA  # noqa: E402
+import runindex  # noqa: E402
+import supervisor  # noqa: E402
+
+PF = supervisor._load_preflight(str(TOOLING))
+BODY = ("## Goal\nChange the owner rules.\n\n"
+        "## Protected Paths\n- `.claude/settings.json` — the founder released it\n- `Makefile`\n\n"
+        "## Files In Scope\n- `go.mod`\n- `src/a.go`\n")
+PATHS = [".claude/settings.json", "Makefile"]
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pp-approval-test-")
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.dir = os.path.join(self.tmp, "state", "protected-approvals")
+
+    def approve(self, issue=900, body=BODY, paths=PATHS):
+        return PA.write_record(issue, body, PF, paths, self.dir)
+
+    def allow(self, body=BODY, issue=900):
+        return epic.protected_allowlist_checked(str(TOOLING), body, issue=issue, approval_dir=self.dir)
+
+
+class TestReader(Base):
+    def test_no_record_unlocks_nothing_through_the_section(self):
+        paths, state, _ = self.allow()
+        self.assertEqual(paths, ["go.mod"])                  # Files In Scope still unlocks the manifest
+        self.assertEqual(state, PA.NO_RECORD)
+        os.makedirs(self.dir, mode=0o700)                    # an empty directory is the same
+        self.assertEqual(self.allow()[:2], (["go.mod"], PA.NO_RECORD))
+
+    def test_a_record_of_the_same_section_unlocks_its_paths(self):
+        self.approve()
+        paths, state, _ = self.allow()
+        self.assertEqual(state, PA.APPROVED)
+        self.assertEqual(paths, PATHS + ["go.mod"])
+        self.assertEqual(epic.protected_allowlist(str(TOOLING), BODY, issue=900, approval_dir=self.dir),
+                         PATHS + ["go.mod"])
+
+    def test_without_an_issue_number_nothing_is_unlocked(self):
+        self.approve()
+        self.assertEqual(self.allow(issue=None)[:2], (["go.mod"], PA.INVALID))
+        self.assertEqual(epic.protected_allowlist(str(TOOLING), BODY), ["go.mod"])
+
+    def test_a_section_edited_after_approval_unlocks_nothing(self):
+        self.approve()
+        for edited in (BODY.replace("- `Makefile`\n", "- `Makefile`\n- `.github/workflows/ci.yml`\n"),
+                       BODY.replace("`Makefile`", "`scripts/complexity/manifest.json`"),
+                       BODY.replace("- `Makefile`\n", ""),
+                       BODY.replace("the founder released it", "and more")):
+            with self.subTest(edited=edited[40:120]):
+                self.assertEqual(self.allow(edited)[:2], (["go.mod"], PA.CHANGED))
+
+    def test_a_new_plain_heading_before_a_decorated_one_unlocks_nothing(self):
+        dec = BODY.replace("## Protected Paths\n", "## Protected Paths (rules)\n")
+        self.approve(body=dec)
+        self.assertEqual(self.allow(dec)[1], PA.APPROVED)
+        # the reader takes the exact heading over the decorated one
+        added = dec + "\n## Protected Paths\n- `.claude/agents/owner.md`\n"
+        self.assertEqual(self.allow(added)[:2], (["go.mod"], PA.CHANGED))
+
+    def test_an_edit_outside_the_section_and_line_end_changes_keep_the_approval(self):
+        self.approve()
+        for same in ("A new first paragraph.\n\n" + BODY,
+                     BODY + "\n## Notes\nmore text\n",
+                     BODY.replace("\n", "\r\n"),
+                     BODY.replace("\n", "\r"),
+                     BODY.replace("- `Makefile`\n", "- `Makefile`   \t\n"),
+                     BODY.replace("## Protected Paths\n", "## Protected Paths\n\n\n")):
+            with self.subTest(same=repr(same[:60])):
+                paths, state, _ = self.allow(same)
+                self.assertEqual(state, PA.APPROVED)
+                # (Files In Scope is read from the raw body: with CR-only
+                # line ends it yields nothing, as before this change)
+                self.assertEqual(paths[:2], PATHS)
+
+    def test_a_record_of_another_issue_unlocks_nothing(self):
+        self.approve(issue=901)
+        self.assertEqual(self.allow()[:2], (["go.mod"], PA.NO_RECORD))
+        # a copy of 901's record put in 900's name says issue 901: refused
+        shutil.copy(os.path.join(self.dir, "901.json"), os.path.join(self.dir, "900.json"))
+        os.chmod(os.path.join(self.dir, "900.json"), 0o600)
+        paths, state, why = self.allow()
+        self.assertEqual((paths, state), (["go.mod"], PA.INVALID))
+        self.assertIn("another issue", why)
+
+    def test_a_corrupt_record_unlocks_nothing(self):
+        rec = self.approve()
+        f = os.path.join(self.dir, "900.json")
+
+        def put(text):
+            os.unlink(f)
+            fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            os.write(fd, text.encode())
+            os.close(fd)
+        for bad in ("", "{", "[]", "null", json.dumps(dict(rec, sha256="x" * 64)),
+                    json.dumps(dict(rec, sha256=rec["sha256"].upper())),
+                    json.dumps(dict(rec, issue="900")), json.dumps(dict(rec, issue=True)),
+                    json.dumps(dict(rec, paths="Makefile")), json.dumps(dict(rec, paths=[""])),
+                    json.dumps({k: v for k, v in rec.items() if k != "approved_at"}),
+                    json.dumps(rec) + " " * (PA.MAX_RECORD_BYTES + 1), "\xff"):
+            with self.subTest(bad=bad[:40]):
+                put(bad)
+                paths, state, _ = self.allow()
+                self.assertEqual(paths, ["go.mod"])
+                self.assertEqual(state, PA.INVALID)
+
+    def test_the_record_unlocks_only_the_paths_it_lists(self):
+        # a hand-made record with the right hash but one path: only that one
+        rec = self.approve()
+        f = os.path.join(self.dir, "900.json")
+        os.unlink(f)
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, json.dumps(dict(rec, paths=["Makefile"])).encode())
+        os.close(fd)
+        self.assertEqual(self.allow()[:2], (["Makefile", "go.mod"], PA.APPROVED))
+
+    def test_loose_modes_a_link_or_another_type_unlock_nothing(self):
+        self.approve()
+        f = os.path.join(self.dir, "900.json")
+        os.chmod(f, 0o644)
+        self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+        os.chmod(f, 0o600)
+        os.chmod(self.dir, 0o755)
+        self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+        os.chmod(self.dir, 0o700)
+        self.assertEqual(self.allow()[1], PA.APPROVED)
+        # the record as a link to a valid record elsewhere
+        other = os.path.join(self.tmp, "elsewhere.json")
+        os.rename(f, other)
+        os.symlink(other, f)
+        self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+        os.unlink(f)
+        os.mkdir(f, 0o700)
+        self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+        # the directory as a link to a directory with a valid record
+        real = os.path.join(self.tmp, "real-dir")
+        os.mkdir(real, 0o700)
+        os.rename(other, os.path.join(real, "900.json"))
+        os.rmdir(f)
+        os.rmdir(self.dir)
+        os.symlink(real, self.dir)
+        self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+        self.assertEqual(PA.check(900, BODY, PF, real)[0], PA.APPROVED)   # the same record, not linked
+
+    def test_the_owner_followup_marker_still_wins_over_a_record(self):
+        body = "<!-- owner-followup -->\n\n" + BODY
+        self.approve(body=body)
+        self.assertEqual(PA.check(900, body, PF, self.dir)[0], PA.APPROVED)
+        self.assertEqual(self.allow(body)[:2], (["go.mod"], PA.NO_SECTION))
+
+    def test_a_body_without_the_section_needs_no_record(self):
+        body = "## Goal\nx\n\n## Files In Scope\n- `go.mod`\n- `go.sum`\n"
+        self.assertEqual(self.allow(body)[:2], (["go.mod", "go.sum"], PA.NO_SECTION))
+
+    def test_a_reader_error_fails_closed(self):
+        self.approve()
+
+        class Broken:
+            def extract_section(self, *a):
+                raise RuntimeError("boom")
+        self.assertEqual(PA.check(900, BODY, Broken(), self.dir)[0], PA.INVALID)
+        orig = PA.read_record
+        PA.read_record = lambda *a: (_ for _ in ()).throw(OSError("io"))
+        try:
+            self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+        finally:
+            PA.read_record = orig
+
+
+class TestWriter(Base):
+    def test_the_record_is_written_atomically_with_private_modes(self):
+        rec = self.approve()
+        f = os.path.join(self.dir, "900.json")
+        self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o600)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["900.json"])     # no temp file left
+        self.assertEqual(json.loads(Path(f).read_text()), rec)
+        self.assertEqual(sorted(rec), ["approved_at", "issue", "paths", "sha256"])
+        self.assertEqual(rec["issue"], 900)
+        self.assertEqual(rec["paths"], PATHS)
+        self.assertEqual(rec["sha256"], PA.section_hash(BODY, PF))
+        # a second approval replaces it
+        old = os.stat(f).st_ino
+        self.approve(body=BODY.replace("`Makefile`", "`go.mod`"), paths=[".claude/settings.json", "go.mod"])
+        self.assertNotEqual(os.stat(f).st_ino, old)
+        self.assertEqual(sorted(os.listdir(self.dir)), ["900.json"])
+
+    def test_a_umask_does_not_loosen_the_modes(self):
+        old = os.umask(0)
+        try:
+            self.approve()
+        finally:
+            os.umask(old)
+        self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700)
+        self.assertEqual(stat.S_IMODE(os.stat(os.path.join(self.dir, "900.json")).st_mode), 0o600)
+
+    def test_the_writer_refuses_what_the_reader_would_refuse(self):
+        with self.assertRaises(PA.ApprovalError):
+            self.approve(body="## Goal\nno section\n")
+        with self.assertRaises(PA.ApprovalError):
+            self.approve(paths=[])
+        for bad in (0, -1, True, "900"):
+            with self.assertRaises(PA.ApprovalError):
+                self.approve(issue=bad)
+        os.makedirs(self.dir, mode=0o755)
+        with self.assertRaises(PA.ApprovalError):            # a loose directory is not used
+            self.approve()
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_normalisation(self):
+        n = PA.normalise_section
+        self.assertEqual(n("\n\n- `a`  \r\n- `b`\t\r\r\n\n"), "- `a`\n- `b`")
+        self.assertEqual(n("- `a`\n\n- `b`"), "- `a`\n\n- `b`")           # inner blank line kept
+        self.assertNotEqual(n("- `a`"), n("- `b`"))
+        self.assertNotEqual(n("- `a`"), n("  - `a`"))                     # leading space is kept
+
+
+class TestDirectory(unittest.TestCase):
+    def test_the_seam_is_read_only_with_the_seam_flag(self):
+        seam = {"CFGMS_TEST_PROTECTED_APPROVAL_DIR": "/tmp/agent-controlled"}
+        self.assertEqual(PA.approval_dir(dict(seam)), (PA.default_dir(), False))
+        self.assertEqual(PA.approval_dir(dict(seam, CFGMS_TEST_SEAMS="true")), (PA.default_dir(), False))
+        self.assertEqual(PA.approval_dir(dict(seam, CFGMS_TEST_SEAMS="1")), ("/tmp/agent-controlled", True))
+        self.assertEqual(PA.approval_dir({"CFGMS_TEST_SEAMS": "1"}), (PA.default_dir(), False))
+
+    def test_the_default_directory_is_under_the_password_database_home_not_home_env(self):
+        import pwd
+        want = os.path.join(pwd.getpwuid(os.getuid()).pw_dir, ".local", "state", "cfgms",
+                            "protected-approvals")
+        old = os.environ.get("HOME")
+        os.environ["HOME"] = "/tmp/somewhere-else"
+        try:
+            self.assertEqual(PA.default_dir(), want)
+        finally:
+            if old is None:
+                del os.environ["HOME"]
+            else:
+                os.environ["HOME"] = old
+
+
+class TestOwnerStartWithoutApproval(EpicCase):
+    """The supervisor as its real program: EpicCase approves EPIC_BODY's
+    section for issue 900 in setUp; these runs take that record away."""
+
+    def run_refused(self):
+        self.f.plan({"owner": [[write("go.mod", "module example.com/y\n"), submit(1, expect=1)], []]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        rej = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("`go.mod`", rej)
+        session = json.loads((self.run_dir / "context" / "session.json").read_text())
+        self.assertEqual(session["protected_paths"], [])
+        log = (self.run_dir / "logs" / "supervisor.log").read_text()
+        notes = [r["protected_paths_unapproved"] for r in self.recs("note")
+                 if "protected_paths_unapproved" in r]
+        desc = runindex.describe(self.run_dir.name, base=self.f.runs)
+        return session, log, notes, desc
+
+    def test_no_record_the_run_starts_and_says_approve_protected(self):
+        os.unlink(self.f.approvals / "900.json")
+        session, log, notes, desc = self.run_refused()
+        text = "Protected Paths section is not approved: run `pipeline-helper.sh approve-protected 900`"
+        self.assertEqual(notes, [f"{text} (no approval record)"])
+        self.assertIn(f"{text} (no approval record)", log)
+        self.assertEqual(session["protected_paths_unapproved"], notes[0])
+        self.assertEqual(desc["protected_paths_unapproved"], notes[0])
+        self.assertTrue(desc["agent_launched"])                     # the run still started
+        self.assertIn("TEST SEAM: Protected Paths approval records are read from", log)
+
+    def test_a_section_changed_after_approval(self):
+        self.f.approve_protected(900, EPIC_BODY.replace("`go.mod`", "`go.sum`"))
+        session, log, notes, desc = self.run_refused()
+        self.assertEqual(len(notes), 1)
+        self.assertIn("approve-protected 900", notes[0])
+        self.assertIn("(section changed since approval)", notes[0])
+
+    def test_the_approved_run_unlocks_and_notes_nothing(self):
+        self.f.plan({"owner": [[write("Makefile", "all:\n"), write("go.mod", "module example.com/y\n"),
+                                submit(1, expect=1)], []]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        rej = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("`Makefile`", rej)
+        self.assertNotIn("go.mod", rej)                     # unlocked by the approved section
+        session = json.loads((self.run_dir / "context" / "session.json").read_text())
+        self.assertEqual(session["protected_paths"], ["go.mod"])
+        self.assertNotIn("protected_paths_unapproved", session)
+        self.assertEqual([r for r in self.recs("note") if "protected_paths_unapproved" in r], [])
+        self.assertIsNone(runindex.describe(self.run_dir.name, base=self.f.runs)["protected_paths_unapproved"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

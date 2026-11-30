@@ -56,6 +56,25 @@ def _section(name, paths):
     return f"## {name}\n" + "".join(f"- `{p}`\n" for p in paths)
 
 
+def approved_allowlist(tooling_root, body, extra_protected=()):
+    """epic.protected_allowlist for issue 900 after a person approved the
+    body's `## Protected Paths` section (a record in a temp directory)."""
+    import tempfile
+    import protected_approval as PA
+    d = tempfile.mkdtemp(prefix="pp-approval-")
+    try:
+        pf = supervisor._load_preflight(str(tooling_root))
+        sec = PA.section_text(body, pf)
+        paths = pf.extract_scope_paths(sec) if sec is not None else []
+        if paths:
+            PA.write_record(900, body, pf, paths, os.path.join(d, "a"))
+        return epic.protected_allowlist(str(tooling_root), body, extra_protected=extra_protected,
+                                        issue=900, approval_dir=os.path.join(d, "a"))
+    finally:
+        import shutil
+        shutil.rmtree(d, ignore_errors=True)
+
+
 def _added(path):
     return snapshot.Entry("000000", "100644", "0" * 40, "3" * 40, "A", path)
 
@@ -1107,7 +1126,7 @@ class TestParts(unittest.TestCase):
 
     def test_the_protected_allowance_is_both_sections_parsed_as_the_story_flow_does(self):
         def allow(body):
-            return epic.protected_allowlist(str(TOOLING), body)
+            return approved_allowlist(str(TOOLING), body)
         self.assertEqual(allow("## Goal\nx\n\n## Protected Paths\n- `go.mod`\n"), ["go.mod"])
         self.assertEqual(allow(STORY_BODY), ["go.mod", "go.sum"])
         both = ("## Protected Paths\n- `go.mod`\n- `Makefile`\n\n"
@@ -1132,7 +1151,7 @@ class TestParts(unittest.TestCase):
         # the parser reads every one of them: the limit, not the parser, refuses
         self.assertEqual(sorted(supervisor.scope_allowlist(str(TOOLING), body)),
                          sorted(RULE_PATHS + MANIFESTS))
-        allow = epic.protected_allowlist(str(TOOLING), body)
+        allow = approved_allowlist(str(TOOLING), body)
         self.assertEqual(sorted(allow), sorted(MANIFESTS))
         got = {v.path: v.reason for v in snapshot.filter_entries(
             None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
@@ -1140,20 +1159,20 @@ class TestParts(unittest.TestCase):
         self.assertEqual(got, {p: epic.PROTECTED_REASON for p in RULE_PATHS})
         # `./go.mod` is go.mod; a go.mod in another directory is not protected
         # at all (PROTECTED_GLOBS names the root one), so it is not listed
-        self.assertEqual(epic.protected_allowlist(
+        self.assertEqual(approved_allowlist(
             str(TOOLING), _section("Files In Scope", ["./go.mod", "./web/package.json", "sub/go.mod"])),
             ["go.mod", "web/package.json"])
         self.assertFalse(snapshot.is_protected("sub/go.mod", snapshot.PROTECTED_GLOBS))
         # a gate script is unlocked by Protected Paths only
         gate = ["scripts/check-x.sh"]
-        self.assertEqual(epic.protected_allowlist(
+        self.assertEqual(approved_allowlist(
             str(TOOLING), _section("Files In Scope", gate), extra_protected=gate), [])
-        self.assertEqual(epic.protected_allowlist(
+        self.assertEqual(approved_allowlist(
             str(TOOLING), _section("Protected Paths", gate), extra_protected=gate), gate)
 
     def test_protected_paths_still_unlocks_every_listed_protected_path(self):
         body = _section("Protected Paths", RULE_PATHS + MANIFESTS)
-        allow = epic.protected_allowlist(str(TOOLING), body)
+        allow = approved_allowlist(str(TOOLING), body)
         self.assertEqual(sorted(allow), sorted(RULE_PATHS + MANIFESTS))
         self.assertEqual(snapshot.filter_entries(
             None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
@@ -1162,9 +1181,9 @@ class TestParts(unittest.TestCase):
     def test_some_protected_paths_can_never_be_unlocked_and_a_bare_root_path_is_not_read(self):
         never = (".gitignore", ".gitattributes", ".gitmodules", "CODEOWNERS", "docs/CODEOWNERS")
         for name in ("Protected Paths", "Files In Scope"):
-            self.assertEqual(epic.protected_allowlist(str(TOOLING), _section(name, never)), [])
+            self.assertEqual(approved_allowlist(str(TOOLING), _section(name, never)), [])
             # without backticks a root file name is not read
-            self.assertEqual(epic.protected_allowlist(
+            self.assertEqual(approved_allowlist(
                 str(TOOLING), f"## {name}\n- go.mod\n- go.sum\n"), [])
 
     def test_an_owner_followup_body_unlocks_nothing_through_protected_paths(self):
@@ -1175,14 +1194,14 @@ class TestParts(unittest.TestCase):
             with self.subTest(first=first):
                 body = f"{first}\n\n{rules}\n{scope}"
                 self.assertTrue(epic.is_owner_followup_body(body))
-                self.assertEqual(epic.protected_allowlist(str(TOOLING), body), ["go.mod"])
-                self.assertEqual(epic.protected_allowlist(
+                self.assertEqual(approved_allowlist(str(TOOLING), body), ["go.mod"])
+                self.assertEqual(approved_allowlist(
                     str(TOOLING), f"\n\n{body}"), ["go.mod"])            # blank lines first
         # the same sections without the marker as line 1: Protected Paths works
         for body in (f"{rules}\n{scope}", f"A note.\n<!-- owner-followup -->\n\n{rules}"):
             with self.subTest(body=body[:30]):
                 self.assertFalse(epic.is_owner_followup_body(body))
-                self.assertEqual(sorted(epic.protected_allowlist(str(TOOLING), body)),
+                self.assertEqual(sorted(approved_allowlist(str(TOOLING), body)),
                                  sorted(RULE_PATHS + MANIFESTS))
 
     def test_the_refusal_names_the_section_that_unlocks(self):
@@ -1193,7 +1212,7 @@ class TestParts(unittest.TestCase):
     def test_files_in_scope_cannot_allow_a_glob_a_directory_git_a_gitlink_or_a_credential(self):
         body = ("## Files In Scope\n- `.github/**`\n- `.github/workflows/`\n"
                 "- `.git/hooks/pre-push.sh`\n- `.claude/tooling`\n- `.netrc`\n- `deploy/id_rsa`\n")
-        self.assertEqual(epic.protected_allowlist(str(TOOLING), body), [])
+        self.assertEqual(approved_allowlist(str(TOOLING), body), [])
         # ... and an allowlist that named every listed path still gives no way
         # past the separate checks: they run before the allowlist.
         allow = [".github/**", ".github/workflows/", ".git/hooks/pre-push.sh", ".claude/tooling",

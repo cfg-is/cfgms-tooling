@@ -88,7 +88,23 @@ Protected-path filing (NEVER allow by a settings rule — a person must answer t
                                                  file-fix for a body WITH a `## Protected Paths` section
                                                  (the founder's release, run by Reeve or the founder). The
                                                  section must list exact paths, one per line, in backticks.
-                                                 Prints PROTECTED_PATHS:#<n>:<path> per unlocked path.
+                                                 Prints PROTECTED_PATHS:#<n>:<path> per unlocked path, then
+                                                 writes this host's approval record for the new issue.
+  approve-protected <issue_num>                  Approve the live `## Protected Paths` section of an issue:
+                                                 reads the body with gh, checks it with the file-fix-protected
+                                                 rules (exact paths, no control characters), prints
+                                                 APPROVED:#<n>:<path> per path and writes the approval record.
+                                                 Run it once for an issue that got its section another way,
+                                                 and again after any change to the section.
+  An owner run's `## Protected Paths` section unlocks nothing unless this host holds an approval
+  record for that issue with the same section text (~/.local/state/cfgms/protected-approvals/<n>.json,
+  mode 600; see EPIC-DESIGN.md section 7). Both commands above write it, and both refuse when
+  CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record written inside a
+  container does not reach the host.
+
+Protected-path status (read-only):
+  protected-status <issue_num>                   PROTECTED_STATUS:#<n>:approved | not_approved | changed |
+                                                 no_section | invalid (<why>), from the live issue body.
 
 Lock maintenance (run from the PO cron):
   lock-sweep                                     Lock+internal pipeline PRs; re-lock any unlocked internal issue
@@ -281,6 +297,14 @@ strict_refuse_autonomous() {
       echo "ERROR: $1 refused — CFGMS_AUTONOMOUS is set (autonomous agents do not file issues with this subcommand)"
       return 1 ;;
   esac
+}
+
+# strict_container_note — the approval record is for the host that runs the
+# owner start; one written inside a container stays in that container.
+strict_container_note() {
+  if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+    echo "NOTE: this ran inside a container: the approval record is in the container, not on the host. Run approve-protected on the host that runs the owner."
+  fi
 }
 
 cmd="${1:-}"
@@ -978,6 +1002,17 @@ SPLICE_EOF
       while IFS= read -r p; do
         [ -n "$p" ] && echo "PROTECTED_PATHS:#${issue_num}:${p}"
       done <<< "$pp_out"
+      # The approval record of this host (fsm/protected_approval.py): the
+      # owner start honours the section only when the record's hash equals
+      # the section it reads. Written from the private copy that was checked
+      # and published, after the issue exists.
+      if ! rec_out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" write "$issue_num" "$body_copy" 2>&1); then
+        printf '%s\n' "$rec_out"
+        echo "ERROR: file-fix-protected — issue #${issue_num} exists but its approval record could not be written; run: pipeline-helper.sh approve-protected ${issue_num}"
+        exit 1
+      fi
+      printf '%s\n' "$rec_out" | grep -E '^(APPROVAL_RECORD:|TEST SEAM:)' || true
+      strict_container_note
     fi
     if [ "$pin" = 1 ]; then
       if [ -z "$issue_num" ] || ! gh api "repos/${REPO}/issues/${issue_num}/labels" \
@@ -986,6 +1021,54 @@ SPLICE_EOF
         exit 1
       fi
     fi
+    ;;
+
+  approve-protected|protected-status)
+    # approve-protected writes this host's approval record of an issue's
+    # `## Protected Paths` section (fsm/protected_approval.py); without it the
+    # owner start honours nothing in the section. No settings allow rule may
+    # cover it: a person answers a prompt. protected-status only reads.
+    verb="$cmd"
+    if [ $# -ne 1 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]; then
+      echo "ERROR: ${verb} refused — needs exactly one issue number"
+      echo "Usage: ${verb} <issue_num>"
+      exit 1
+    fi
+    issue_num="$1"
+    if [ "$verb" = "approve-protected" ]; then
+      strict_refuse_autonomous "$verb" || exit 1
+    fi
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    pp_copy=$(mktemp) || { echo "ERROR: ${verb} — cannot make a private copy in the temp dir"; exit 1; }
+    STRICT_BODY_COPY="$pp_copy"
+    trap strict_cleanup_copy EXIT
+    chmod 600 "$pp_copy"
+    if ! gh issue view "$issue_num" --repo "$REPO" --json body -q .body > "$pp_copy"; then
+      echo "ERROR: ${verb} — could not read the body of ${REPO}#${issue_num}"
+      exit 1
+    fi
+    pa_script="${STRICT_SCRIPT_DIR}/lib/protected-approval.py"
+    if [ "$verb" = "protected-status" ]; then
+      rc=0
+      python3 -I "$pa_script" status "$issue_num" "$pp_copy" || rc=$?
+      exit "$rc"
+    fi
+    rc=0
+    pa_out=$(python3 -I "$pa_script" write "$issue_num" "$pp_copy" 2>&1) || rc=$?
+    if [ "$rc" -eq 4 ]; then
+      echo "ERROR: approve-protected refused — the body of #${issue_num} has a NUL or another control character (only tab and line ends are allowed); nothing was approved"
+      exit 1
+    elif [ "$rc" -eq 3 ]; then
+      echo "ERROR: approve-protected refused — the '## Protected Paths' section of #${issue_num} is not a list of exact paths; nothing was approved:"
+      printf '%s\n' "$pa_out"
+      exit 1
+    elif [ "$rc" -ne 0 ]; then
+      printf '%s\n' "$pa_out"
+      echo "ERROR: approve-protected — the approval record of #${issue_num} could not be written"
+      exit 1
+    fi
+    printf '%s\n' "$pa_out"
+    strict_container_note
     ;;
 
   # ── Lock maintenance (run from the PO cron) ──────────────────────
