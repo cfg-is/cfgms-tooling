@@ -48,6 +48,7 @@ records, and the WIP draft of a failed run's unpublished work.
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -222,8 +223,22 @@ def quarantine_memory_git(memory_dir):
 
 #: The violation text for a protected path that the run's allowlist does not
 #: name (rejected.md, read by the owner).
-PROTECTED_REASON = ("protected path not listed under `## Protected Paths` or "
-                    "`## Files In Scope` of the issue as it was read at launch")
+PROTECTED_REASON = ("protected path not unlocked: only `## Protected Paths` unlocks it "
+                    "(`## Files In Scope` unlocks only the root dependency manifests)")
+
+#: The owner follow-up marker as a first line, in any case or spacing.
+_OWNER_FOLLOWUP_LINE_RE = re.compile(r"<!--\s*owner-followup\s*-->", re.I)
+
+
+def is_owner_followup_body(body):
+    """True when the first non-blank line of the body is the owner follow-up
+    marker (`outputs.OWNER_FOLLOWUP_MARKER`, written by `file_followups`),
+    in any case or spacing."""
+    for line in (body or "").splitlines():
+        line = line.replace("﻿", "").strip()
+        if line:
+            return bool(_OWNER_FOLLOWUP_LINE_RE.fullmatch(line))
+    return False
 
 
 def protected_allowlist(tooling_root, body, extra_protected=()):
@@ -239,13 +254,21 @@ def protected_allowlist(tooling_root, body, extra_protected=()):
     `extra_protected`, the run's gate scripts) are kept, so the list is what
     the run unlocked. `filter_entries` allows only an exact path: a glob or
     a directory allows nothing, and the checks for `.git`, gitlinks,
-    symlinks and credential-like names come before the allowlist."""
-    try:
-        pf = sup._load_preflight(tooling_root)
-        section = pf.extract_section(body or "", "Protected Paths")
-        named = pf.extract_scope_paths(section) if section else []
-    except Exception:
-        named = []
+    symlinks and credential-like names come before the allowlist.
+
+    A body that is still an owner's follow-up draft (first line
+    `<!-- owner-followup -->`) unlocks nothing through `## Protected Paths`:
+    an owner must not be able to grant a later owner access to the rules
+    owners run under. `outputs.parse_followups` already removes the section
+    from every follow-up; this is the second layer."""
+    named = []
+    if not is_owner_followup_body(body):
+        try:
+            pf = sup._load_preflight(tooling_root)
+            section = pf.extract_section(body or "", "Protected Paths")
+            named = pf.extract_scope_paths(section) if section else []
+        except Exception:
+            named = []
     in_scope = [p for p in sup.scope_allowlist(tooling_root, body)
                 if snapshot.normalize_allow_path(p) in snapshot.FILES_IN_SCOPE_UNLOCKS]
     protected = tuple(snapshot.PROTECTED_GLOBS) + tuple(extra_protected)

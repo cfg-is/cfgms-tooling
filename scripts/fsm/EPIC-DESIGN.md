@@ -465,6 +465,54 @@ too. `sanitize` also removes all HTML comments. So line 1 of a filed draft is
 always the supervisor's own marker. Story-run follow-ups (`supervisor.py`,
 filed with `create-story --defer`) get the same removal and no marker.
 
+**A follow-up grants no protected path.** An owner run takes the paths it
+may change from `## Protected Paths` of its issue (section 7), and an
+owner's follow-up can become the issue of a later owner run (techlead
+promotes it, `/orc` starts an owner on it). An owner must not be able to
+grant a later owner access to the rules owners run under
+(`.claude/settings.json`, the agent definitions, the hooks, the workflows,
+the gates). Two layers hold this:
+
+1. `parse_followups` (`outputs.py` `strip_protected_paths`) removes every
+   `## Protected Paths` section from the follow-up body. It finds the
+   section with the dispatch parser's own rules (`SECTION_RE`,
+   `_header_matches` and `extract_section` in `po-cycle-preflight.py`,
+   loaded from the same tooling tree), so every heading the reader takes as
+   the section is removed: any case or spacing, a decorated heading
+   (`## Protected Paths (2)`), CRLF line ends (made LF by `sanitize`), and a
+   heading inside a code fence, which the reader also counts. A different
+   section such as `## Protected Paths Notes` is not the section for the
+   reader and stays. After the removal the reader must find no such
+   section, or the follow-up is dropped; a reader that cannot be loaded
+   drops it too (fail closed). One plain line is put at the top of the
+   body, before the first `## ` heading: "Protected paths asked for by the
+   run were removed: <paths>; a person adds a `## Protected Paths` section
+   if they are needed." So the techlead and the founder see the request,
+   and it grants nothing. It goes at the top so that it is in no section
+   (at the end it would be part of the last section, and a last `## Files
+   In Scope` would then declare the removed paths to the story flow and the
+   file-conflict check), and the paths are plain text, not in backticks, as
+   a second guard (tested with Files In Scope first and last). The
+   supervisor's marker line still comes before it, as line 1. A literal
+   `## Protected Paths` is removed from the title as well. `## Files In
+   Scope` stays as written: in an owner run it unlocks only the root
+   dependency manifests. Story-run follow-ups get the same removal. This
+   layer must hold on its own.
+2. `protected_allowlist` (`epic.py`): when the first non-blank line of the
+   issue body is the owner follow-up marker (any case or spacing),
+   `## Protected Paths` unlocks nothing; only the Files In Scope manifest
+   rule applies. Techlead does not keep line 1: for an owner follow-up (a
+   draft with no issue) it writes a new body file under
+   `.claude/scratch/techlead/` from the story template and files it with
+   `pipeline-helper.sh file-fix` (cfgms `.claude/agents/techlead.md`), and
+   nothing tells it to copy the marker. So after materialisation the marker
+   is normally gone and this layer does not apply; it covers a body that
+   still carries the marker.
+
+A person (the techlead with the founder's justification, or Reeve) can
+still add a `## Protected Paths` section to the issue — and removes the
+marker line, or layer 2 ignores the section. That is the intended path.
+
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`
 record with `followup` (its index), `filed` (true or false) and
@@ -565,9 +613,16 @@ Known limits of the section parser (not fixed here):
 - A list line that names a path to forbid it still lists it:
   "Do NOT touch `go.mod`." under Files In Scope unlocks `go.mod`.
 
-A refused path is reported in `rejected.md` as "protected path not listed
-under `## Protected Paths` or `## Files In Scope` of the issue as it was
-read at launch" (`epic.PROTECTED_REASON`; a story run keeps its own text).
+A refused path is reported in `rejected.md` as "protected path not
+unlocked: only `## Protected Paths` unlocks it (`## Files In Scope`
+unlocks only the root dependency manifests)" (`epic.PROTECTED_REASON`; a
+story run keeps its own text).
+
+An owner's follow-up never carries a `## Protected Paths` section, and a
+body whose first line is the owner follow-up marker unlocks nothing through
+that section (section 6, "A follow-up grants no protected path"): an owner
+must not be able to grant a later owner access to the constraints owners
+run under.
 
 With neither section, no protected path may change. The owner cannot widen
 this; if it needs more, that is a question for the judge, who must hold it

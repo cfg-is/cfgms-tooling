@@ -993,6 +993,29 @@ class TestParts(unittest.TestCase):
             self.assertEqual(epic.protected_allowlist(
                 str(TOOLING), f"## {name}\n- go.mod\n- go.sum\n"), [])
 
+    def test_an_owner_followup_body_unlocks_nothing_through_protected_paths(self):
+        rules = _section("Protected Paths", RULE_PATHS + MANIFESTS)
+        scope = _section("Files In Scope", ["go.mod", "Makefile"])
+        for first in ("<!-- owner-followup -->", "<!--OWNER-FOLLOWUP-->", "  <!--  Owner-Followup -->",
+                      "\ufeff<!-- owner-followup -->"):
+            with self.subTest(first=first):
+                body = f"{first}\n\n{rules}\n{scope}"
+                self.assertTrue(epic.is_owner_followup_body(body))
+                self.assertEqual(epic.protected_allowlist(str(TOOLING), body), ["go.mod"])
+                self.assertEqual(epic.protected_allowlist(
+                    str(TOOLING), f"\n\n{body}"), ["go.mod"])            # blank lines first
+        # the same sections without the marker as line 1: Protected Paths works
+        for body in (f"{rules}\n{scope}", f"A note.\n<!-- owner-followup -->\n\n{rules}"):
+            with self.subTest(body=body[:30]):
+                self.assertFalse(epic.is_owner_followup_body(body))
+                self.assertEqual(sorted(epic.protected_allowlist(str(TOOLING), body)),
+                                 sorted(RULE_PATHS + MANIFESTS))
+
+    def test_the_refusal_names_the_section_that_unlocks(self):
+        self.assertEqual(epic.PROTECTED_REASON,
+                         "protected path not unlocked: only `## Protected Paths` unlocks it "
+                         "(`## Files In Scope` unlocks only the root dependency manifests)")
+
     def test_files_in_scope_cannot_allow_a_glob_a_directory_git_a_gitlink_or_a_credential(self):
         body = ("## Files In Scope\n- `.github/**`\n- `.github/workflows/`\n"
                 "- `.git/hooks/pre-push.sh`\n- `.claude/tooling`\n- `.netrc`\n- `deploy/id_rsa`\n")
