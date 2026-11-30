@@ -46,6 +46,11 @@ Discovery sources:
   names are consumed by name in .claude/agents/*.md, so a tool-renaming release
   is a breaking change (see references/decision-matrix.md "MCP server pins").
 
+Same image tag pinned at different digests (for example the product's
+Dockerfile.test-runner against this tooling's devcontainer/Dockerfile when run
+from a product checkout) is reported on stderr and as `same_tag_other_digests`
+on each affected pin. Output only; nothing is written.
+
 Run from repo root or any subdir — uses `git rev-parse --show-toplevel`
 to anchor.
 """
@@ -902,6 +907,45 @@ def discover_mcp_pins(root: Path) -> list[dict]:
     return pins
 
 
+def report_tag_digest_drift(pins: list[dict]) -> list[dict]:
+    """Flag the same image tag pinned at different digests (output only).
+
+    Run from a product checkout with this tooling mounted at .claude/tooling,
+    the repo-wide Dockerfile glob sees the product's pins and this
+    repository's devcontainer/Dockerfile together. Two `kind: "docker"` pins
+    with one (package, tag) and different digests mean the tag was refreshed
+    in one place and left in the other. The tooling image and the product's
+    test runner then build from different base images of the same tag
+    (Issue #76).
+
+    Adds `same_tag_other_digests` (the other digests, sorted) to every pin in
+    such a group and returns one summary per group. Nothing is written to disk.
+    """
+    groups: dict[tuple[str, str], list[dict]] = {}
+    for pin in pins:
+        if pin.get("kind") != "docker" or not pin.get("tag") or not pin.get("digest"):
+            continue
+        groups.setdefault((pin["package"], pin["tag"]), []).append(pin)
+
+    drift: list[dict] = []
+    for (package, tag), members in sorted(groups.items()):
+        digests = sorted({m["digest"] for m in members})
+        if len(digests) < 2:
+            continue
+        for m in members:
+            m["same_tag_other_digests"] = [d for d in digests if d != m["digest"]]
+        drift.append({
+            "package": package,
+            "tag": tag,
+            "digests": digests,
+            "locations": [
+                {**loc, "digest": m["digest"]}
+                for m in members for loc in m["locations"]
+            ],
+        })
+    return drift
+
+
 def main() -> int:
     root = repo_root()
     inventory = [discover_go_toolchain(root)]
@@ -912,6 +956,14 @@ def main() -> int:
     inventory.extend(discover_golang_digests(root))
     inventory.extend(discover_go_modules(root))
     inventory.extend(discover_npm_packages(root))
+    for d in report_tag_digest_drift(inventory):
+        where = ", ".join(f"{l['file']}:{l['line']}" for l in d["locations"])
+        print(
+            f"discover-pins: WARNING same image tag, different digest: "
+            f"{d['package']}:{d['tag']} pinned at {len(d['digests'])} digests "
+            f"({', '.join(d['digests'])}) in {where}",
+            file=sys.stderr,
+        )
     json.dump(inventory, sys.stdout, indent=2)
     sys.stdout.write("\n")
     return 0

@@ -316,6 +316,35 @@ def main() -> int:
         check(toolchain["kind"] == "lockstep",
               "the Go version stays a single lockstep pin")
 
+        print("same tag, different digest (#76)")
+        check(dp.report_tag_digest_drift(
+                  dp.discover_base_images(root) + gpins) == [],
+              "a fixture with one digest per tag reports no drift")
+        tdir = root / ".claude/tooling/devcontainer"
+        tdir.mkdir(parents=True)
+        (tdir / "Dockerfile").write_text(
+            "FROM ghcr.io/cfg-is/ci-mirror/golang:1.26.5@sha256:" + "9" * 64 + " AS b\n"
+            "FROM alpine:3.23@sha256:" + "c" * 64 + "\n"
+        )
+        dpins = dp.discover_golang_digests(root)
+        drift = dp.report_tag_digest_drift(dpins + dp.discover_base_images(root))
+        check(len(drift) == 1 and drift[0]["package"] == "golang"
+              and drift[0]["tag"] == "1.26.5"
+              and drift[0]["digests"] == sorted(["sha256:" + "a" * 64, "sha256:" + "9" * 64]),
+              "same golang tag at two digests is reported once", f"saw {drift}")
+        check({l["file"] for l in drift[0]["locations"]}
+              == {"Dockerfile.test-runner", ".claude/tooling/devcontainer/Dockerfile"},
+              "drift names both files", f"saw {drift[0]['locations']}")
+        dpb = {p["digest"]: p for p in dpins if p["tag"] == "1.26.5"}
+        check(dpb["sha256:" + "9" * 64]["same_tag_other_digests"] == ["sha256:" + "a" * 64],
+              "each drifting pin lists the other digest")
+        check(not any(d["package"] == "alpine" for d in drift),
+              "an image at one digest in two files is not drift")
+        (tdir / "Dockerfile").unlink()
+        tdir.rmdir()
+        (root / ".claude/tooling").rmdir()
+        (root / ".claude").rmdir()
+
         print("claude-code-cli exemption (#4473)")
         check(not hasattr(dp, "discover_claude_code_cli"),
               "Claude Code CLI has no discoverer — it is exempt from pin "
