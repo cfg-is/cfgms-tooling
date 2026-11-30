@@ -1701,7 +1701,11 @@ class EpicSupervisor(sup.Supervisor):
             if private.holds_copy(f["body"]) or private.holds_copy(f["title"]):
                 self.run.append("note", followups=f"follow-up {i} dropped: it holds a private file")
                 continue
-            bf = self.wtext(f"followup-{i}.md", f["body"])
+            # The marker goes on here, after parse_followups sanitised the
+            # owner's text and stripped any marker the owner wrote, so line 1
+            # is always the supervisor's own (outputs.OWNER_FOLLOWUP_MARKER).
+            body = f"{outputs.OWNER_FOLLOWUP_MARKER}\n\n{f['body']}"
+            bf = self.wtext(f"followup-{i}.md", body)
             ok, _out = self.svc.helper.create_fix_issue_defer(f["title"], bf)
             self.run.append("note", followup=i, filed=ok)
 

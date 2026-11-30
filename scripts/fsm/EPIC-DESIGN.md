@@ -440,9 +440,28 @@ supervisor is the path that must always work.
 | File in `/fsm/out/` | Meaning |
 |---|---|
 | `submit/<n>-<k>/` | a slice submit (section 3) |
-| `followups.json` | defects outside the epic, at most 3. At the end of the run the supervisor sanitises and scans each one and files it with `pipeline-helper.sh create-fix-issue --defer`: a private draft with no epic parent, not yet a public issue. |
+| `followups.json` | defects outside the epic, at most 3. At the end of the run the supervisor sanitises and scans each one and files it with `pipeline-helper.sh create-fix-issue --defer`: a private draft with no epic parent, not yet a public issue. The draft body starts with the follow-up marker (below). |
 | `done.md` | "every success criterion is delivered by a merged slice", with the list |
 | `blocked.md` | the owner cannot continue, and why |
+
+**The follow-up marker.** Every follow-up draft the supervisor files starts
+with the line `<!-- owner-followup -->` and a blank line, then the owner's
+text. The supervisor adds this line in `file_followups` (`epic.py`), after
+`parse_followups` sanitised the text and after the secret scan and the
+private-text check passed. The marker means: "this draft came from an owner
+run and went through sanitize and the secret scan". The orchestrator uses it
+to know which private drafts it may give to the techlead for publication;
+other private drafts on the board stay private. The marker does NOT mean that
+the body was reviewed for public release: the techlead still checks the text
+before it publishes the draft as an issue.
+
+The owner cannot set or fake a routing marker. `parse_followups` removes
+every `<!-- owner-followup -->` and `<!-- private-security-draft -->` from the
+owner's title and body, in any case and with any spacing
+(`strip_reserved_markers` in `outputs.py`); `sanitize` also removes all HTML
+comments. So line 1 of a filed draft is always the supervisor's own marker.
+Story-run follow-ups (`supervisor.py`, filed with `create-story --defer`) get
+the same removal and no marker.
 
 `done.md` is a claim, not proof. The supervisor accepts it only when every
 submitted slice is MERGED or CLOSED and at least one is MERGED (a slice the
