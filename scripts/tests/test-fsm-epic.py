@@ -782,6 +782,56 @@ class TestRefusals(EpicCase):
         self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
         self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
 
+    def test_an_open_file_conflict_dependency_does_not_defer_the_owner(self):
+        """`- #901 — file-conflict: ...` while 901 is open: no hold, a
+        `file_overlap_with` note. The run stops at the board write (made to
+        fail here), after the dependency and label gates."""
+        self.with_dependencies("- #901 — file-conflict: both edit `src/a.go`", issues={901: ("OPEN", "")})
+        self.launch_with_lease({"FSM_FAKE_PQ_UPDATE_FAIL": "In Progress"})
+        rc, out = self.finish()
+        self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+        self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+        self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                         [[901]])
+        # the same number without the marker holds
+        import shutil
+        for d in list(self.f.runs.iterdir()):
+            shutil.rmtree(d)
+        self.f.log.write_text("")
+        self.with_dependencies("- #901 is not a file-conflict; it builds the API", issues={901: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assert_dependency_hold(out, "dependency_open", [901])
+
+    def _reset_runs(self):
+        import shutil
+        for d in list(self.f.runs.iterdir()) if self.f.runs.exists() else []:
+            shutil.rmtree(d)
+        self.f.log.write_text("") if self.f.log.exists() else None
+
+    def test_a_file_conflict_dependency_whose_state_cannot_be_read_does_not_defer_the_owner(self):
+        for env, issues in (({}, {}),                                       # no such issue or PR
+                            ({"FSM_FAKE_GH_FAIL": "issue-batch"}, {905: ("OPEN", "")})):
+            with self.subTest(env=env):
+                self._reset_runs()
+                self.with_dependencies("- #905 — file-conflict: both edit `src/a.go`", issues=issues)
+                self.launch_with_lease(dict(env, FSM_FAKE_PQ_UPDATE_FAIL="In Progress"))
+                rc, out = self.finish()
+                self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+                self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+                self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                                 [[905]])
+
+    def test_a_mix_holds_on_the_ordering_dependency_and_still_notes_the_overlap(self):
+        self.with_dependencies("- #901 — file-conflict: both edit `src/a.go`\n- #902",
+                               issues={901: ("OPEN", ""), 902: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assert_dependency_hold(out, "dependency_open", [902])
+        self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                         [[901]])
+
     def test_a_dependency_state_that_cannot_be_read_defers_the_owner(self):
         for env, deps, issues in (({}, "- #905", {}),                      # no such issue or PR
                                   ({"FSM_FAKE_GH_FAIL": "issue-batch"}, "- #901", {901: ("CLOSED", "")})):

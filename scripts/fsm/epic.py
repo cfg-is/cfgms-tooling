@@ -471,7 +471,9 @@ class EpicSupervisor(sup.Supervisor):
         """None, or the hold of the issue's `## Dependencies` section: the
         preflight's own owner_dependency_hold over the states that its
         resolve_dependency_states reads (the story dispatch decides with the
-        same dependency_blockers), so there is one rule. A draft dependency
+        same dependency_blockers), so there is one rule. A file-conflict
+        dependency is no hold, whatever its state (open or not read): a
+        `file_overlap_with` note records it. A draft dependency
         is resolved through the board service. Fails closed: a preflight
         that cannot be loaded or a read that fails is dependency_unknown."""
         try:
@@ -482,6 +484,12 @@ class EpicSupervisor(sup.Supervisor):
                 [story], degraded, get_item=self.svc.board.get_item)
             for line in degraded:
                 self.log(f"dependencies: {line}"[:400])
+            # a file-conflict dependency is no hold (open or unknown): recorded only
+            overlap = pf.owner_file_overlap(story, states)
+            if overlap:
+                self.run.append("note", file_overlap_with=overlap)
+                self.log("dependencies: file overlap only with "
+                         + ", ".join(f"#{n}" for n in overlap) + " (no hold)")
             return pf.owner_dependency_hold(self.epic, story, states, drafts, bodies)
         except subprocess.TimeoutExpired:
             raise

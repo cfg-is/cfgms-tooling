@@ -294,6 +294,24 @@ class PreflightMain(unittest.TestCase):
         starts = {r["number"]: (r["action"], r["reason"]) for r in out["owner_start_recommendations"]}
         self.assertEqual(starts[44], ("hold", "dependency_unknown"))
 
+    def test_a_file_conflict_dependency_does_not_hold_the_owner_and_is_shown(self):
+        self.world["issues"]["44"] = {"title": "fix", "labels": ["internal"],
+                                      "body": "## Dependencies\n- #50 — file-conflict: both edit `a.go`\n"}
+        self.world["issues"]["50"] = {"title": "the other", "labels": ["internal", "epic"]}
+        self.board += [item(44, "Ready"), item(50, "In Progress")]
+        out = self.run_main()
+        (rec,) = [r for r in out["owner_start_recommendations"] if r["number"] == 44]
+        self.assertEqual((rec["action"], rec["reason"], rec["file_overlap_with"]), ("start", "ready", [50]))
+
+    def test_a_file_conflict_dependency_of_unknown_state_does_not_hold_the_owner(self):
+        # #77 exists nowhere: its state is UNKNOWN
+        self.world["issues"]["44"] = {"title": "fix", "labels": ["internal"],
+                                      "body": "## Dependencies\n- #77 — file-conflict: both edit `a.go`\n"}
+        self.board += [item(44, "Ready")]
+        out = self.run_main()
+        (rec,) = [r for r in out["owner_start_recommendations"] if r["number"] == 44]
+        self.assertEqual((rec["action"], rec["reason"], rec["file_overlap_with"]), ("start", "ready", [77]))
+
     def test_two_ready_issues_that_need_each_other_are_both_held_as_a_cycle(self):
         self.world["issues"]["44"] = {"title": "a", "labels": ["internal"], "body": "## Dependencies\n- #46\n"}
         self.world["issues"]["46"] = {"title": "b", "labels": ["internal"], "body": "## Dependencies\n- #44\n"}

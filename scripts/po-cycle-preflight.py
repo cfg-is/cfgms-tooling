@@ -55,6 +55,15 @@ ISSUE_NUM_RE = re.compile(r"#(\d+)")
 # edge; without this the parser extracted nothing and the dependency vanished
 # rather than holding. Matched only inside the Dependencies section.
 DRAFT_ITEM_RE = re.compile(r"\b(PVTI_[A-Za-z0-9_-]{8,})\b")
+# One `## Dependencies` line that marks a file-overlap-only dependency, as
+# tech-lead.md writes it: `- #NNN — file-conflict: both stories edit <file>`.
+# Strict on purpose: an optional list bullet, the issue number, a dash or colon,
+# then the word `file-conflict` (any case) and only a `:` reason or the end of
+# the line after it. Prose such as "#NNN is not a file-conflict" or
+# "#NNN — file-conflict is not why" does not match. The line must name one
+# issue number only (file_conflict_dep_numbers).
+FILE_CONFLICT_LINE_RE = re.compile(
+    r"^\s*(?:[-*+]\s+)?#(\d+)\s*(?:—|–|--?|:)\s*file-conflict\b\s*(?::.*)?$", re.IGNORECASE)
 #: File extensions a `## Files In Scope` declaration may carry, shared by
 #: BACKTICK_PATH_RE, BARE_PATH_RE and LINE_SUFFIX_RE below. A single source of
 #: truth so a future extension is added once and recognized everywhere, rather
@@ -1375,7 +1384,8 @@ def dispatch_blocked(code_health):
 
 def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows, *,
                                         develop_broken=False, holders_unknown=False,
-                                        limit=None, free_slots=None, dependency_holds=None):
+                                        limit=None, free_slots=None, dependency_holds=None,
+                                        file_overlaps=None):
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates), sorted by number: {number, title, kind,
@@ -1408,7 +1418,11 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       after the reasons that stay until a person changes the issue or its
       item, and before the reasons of the whole host (develop, holders,
       limit, resources), so the summary names the real cause; a held entry
-      takes no start slot.
+      takes no start slot. A file-conflict dependency is no hold
+      (owner_dependency_hold): `file_overlaps` (number -> issue numbers,
+      owner_file_overlaps) puts it on the entry as `file_overlap_with`,
+      whatever the action, so the summary shows that two owners may edit
+      the same files.
     - hold `develop_broken`: the code-health gate blocks dispatch.
     - hold `degraded`: the run index or the lease list could not be read, so
       the number of epics that owners hold is not known.
@@ -1443,6 +1457,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
         status, item_id = by_num.get(n, (None, None))
         rec = {"number": n, "title": e.get("title", ""), "kind": e.get("kind", "epic"),
                "item_id": item_id, "action": "hold"}
+        if (file_overlaps or {}).get(n):
+            rec["file_overlap_with"] = list(file_overlaps[n])
         if e.get("hold_reason"):
             rec["reason"] = e["hold_reason"]
         elif item_id is None:
@@ -1519,6 +1535,20 @@ def owner_dependency_holds(candidates, ready_parsed, dependencies):
             for e in candidates}
 
 
+def owner_file_overlaps(candidates, ready_parsed, dependencies):
+    """{number: [issue numbers]} for each owner-start candidate with open
+    file-conflict dependencies (owner_file_overlap): information for the
+    entry's `file_overlap_with`, never a hold."""
+    dep_states = dependencies[0]
+    parsed = {s.get("number"): s for s in ready_parsed or [] if s.get("number") is not None}
+    out = {}
+    for e in candidates:
+        nums = owner_file_overlap(parsed.get(e.get("number")), dep_states)
+        if nums:
+            out[e.get("number")] = nums
+    return out
+
+
 def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs=None, parents=None,
                       caps=None, dependencies=None):
     """The owner part of the preflight: read the holders, move each held
@@ -1554,7 +1584,8 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
         holders_unknown=holders_unknown,
         limit=limit,
         free_slots=capacity_free_slots(out.get("capacity")),
-        dependency_holds=owner_dependency_holds(candidates, ready_parsed, dependencies))
+        dependency_holds=owner_dependency_holds(candidates, ready_parsed, dependencies),
+        file_overlaps=owner_file_overlaps(candidates, ready_parsed, dependencies))
     out["owner_attention"] = compute_owner_attention(out, runs, lease_rows, holders_unknown)
     return lease_rows, runs, (None if holders_unknown else active_owner_epics(runs, lease_rows))
 
@@ -2089,6 +2120,28 @@ def extract_scope_paths(section):
     return sorted(found)
 
 
+def file_conflict_dep_numbers(deps_raw):
+    """The issue numbers that the `## Dependencies` text marks as
+    file-overlap only: each line of the text that names a number must be a
+    FILE_CONFLICT_LINE_RE line with that one number. A number that also
+    appears on another line (marked or not), or on a line with a second
+    number, is not marked. Sorted. The story dispatch does not read this
+    (a file-conflict dependency holds a story as before); the owner start
+    does (owner_dependency_hold, owner_file_overlap)."""
+    marked, unmarked = set(), set()
+    for line in (deps_raw or "").splitlines():
+        nums = {int(n) for n in ISSUE_NUM_RE.findall(line)}
+        if not nums:
+            continue
+        m = FILE_CONFLICT_LINE_RE.match(line)
+        if m and len(ISSUE_NUM_RE.findall(line)) == 1 and int(m.group(1)) not in marked | unmarked:
+            marked.add(int(m.group(1)))
+        else:
+            unmarked.update(nums)
+            marked -= nums
+    return sorted(marked - unmarked)
+
+
 def parse_story(issue):
     """Parse a story into structured dispatch-gating data.
 
@@ -2108,9 +2161,12 @@ def parse_story(issue):
     draft_deps_parsed = []
     # A story that names its own number under Dependencies: deps_parsed drops
     # that number (the story dispatch never held on it), but the owner start
-    # holds such an issue as a dependency cycle (owner_dependency_hold).
+    # holds such an issue as a dependency cycle (owner_dependency_hold),
+    # unless its line marks it file-conflict (a file-conflict edge makes no
+    # cycle).
     self_dep = bool(deps_raw) and number is not None and any(
-        int(n) == number for n in ISSUE_NUM_RE.findall(deps_raw))
+        int(n) == number for n in ISSUE_NUM_RE.findall(deps_raw)) and (
+        number not in file_conflict_dep_numbers(deps_raw))
     if deps_raw is None:
         warnings.append("no '## Dependencies' section found")
     elif deps_raw.strip().lower() in ("", "none", "none.", "n/a"):
@@ -2171,6 +2227,7 @@ def parse_story(issue):
         "deps_parsed": deps_parsed,
         "draft_deps_parsed": draft_deps_parsed,
         "self_dep": self_dep,
+        "file_conflict_deps": [n for n in file_conflict_dep_numbers(deps_raw) if n in deps_parsed],
         "deps_raw": deps_raw,
         "files_parsed": files_parsed,
         "files_raw": files_raw,
@@ -2541,21 +2598,25 @@ def dependency_cycle(number, story, dep_states, dep_bodies=None):
     `story` (the parsed issue `number`) and `dep_bodies` (issue number ->
     {"body", ...}, for example the records of gh_graphql_issues_batch). Only
     an edge to a dependency that is not satisfied counts (a CLOSED or MERGED
-    one ends no cycle). Limit: a cycle through an issue whose body the
-    caller did not read is not found; the issue is still held as
-    dependency_open, because its first dependency is open."""
+    one ends no cycle), and an edge that the section marks file-conflict
+    (file_conflict_dep_numbers) is no ordering edge, so it ends no cycle
+    either. Limit: a cycle through an issue whose body the caller did not
+    read is not found; the issue is still held as dependency_open, because
+    its first dependency is open."""
     if story.get("self_dep"):
         return [number, number]
     dep_states = dep_states or {}
     bodies = dep_bodies or {}
 
     def deps_of(n):
-        if n == number:
-            return sorted(story.get("deps_parsed") or [])
-        rec = bodies.get(n)
-        if not rec:
-            return []
-        return parse_story({"body": rec.get("body") or "", "number": n})["deps_parsed"]
+        st = story if n == number else None
+        if st is None:
+            rec = bodies.get(n)
+            if not rec:
+                return []
+            st = parse_story({"body": rec.get("body") or "", "number": n})
+        overlap = set(st.get("file_conflict_deps") or [])
+        return sorted(d for d in st.get("deps_parsed") or [] if d not in overlap)
 
     queue, seen = [(number, [number])], {number}
     while queue:
@@ -2586,11 +2647,20 @@ def owner_dependency_hold(number, story, dep_states, draft_dep_states=None, dep_
       read). Never a start.
     `blocked_by` lists the blocking issue numbers (a materialized draft
     dependency by its issue number); `blocked_by_drafts` the `PVTI_...` ids.
-    Every kind of dependency holds, a "file-conflict" one too."""
+
+    Founder rule: "A `file-conflict` dependency never holds an owner start;
+    it is shown as information only, and every other open dependency
+    holds". A file-conflict dependency (its line is
+    `#NNN — file-conflict: ...`, file_conflict_dep_numbers) is no hold
+    whatever its state (open or not read), and no cycle edge:
+    owner_file_overlap reports it as information. The story dispatch still
+    holds on it."""
     if story is None:
         return {"reason": "dependency_unknown", "blocked_by": [],
                 "dependency_detail": "the issue body (its ## Dependencies section) was not read"}
     open_deps, open_drafts = dependency_blockers(story, dep_states, draft_dep_states)
+    overlap = set(owner_file_overlap(story, dep_states))
+    open_deps = [(d, st) for d, st in open_deps if d not in overlap]
     cycle = dependency_cycle(number, story, dep_states, dep_bodies)
     if cycle:
         return {"reason": "dependency_cycle", "blocked_by": sorted(set(cycle[1:-1]) or {number}),
@@ -2607,6 +2677,18 @@ def owner_dependency_hold(number, story, dep_states, draft_dep_states=None, dep_
     if open_drafts:
         rec["blocked_by_drafts"] = [d for d, _w, _n, _u in open_drafts]
     return rec
+
+
+def owner_file_overlap(story, dep_states):
+    """The dependencies of a parsed story that its `## Dependencies` marks
+    file-conflict (file_conflict_dep_numbers) and that are not known to be
+    satisfied (open, or a state that was not read): two owners may edit the
+    same files. Sorted. Information for the owner start
+    (`file_overlap_with`), never a hold: a file-conflict dependency never
+    holds an owner start, also when its state is unknown."""
+    dep_states = dep_states or {}
+    return sorted(d for d in (story or {}).get("file_conflict_deps") or []
+                  if dep_states.get(d) not in DEP_SATISFIED)
 
 
 def _project_queue_get_item(item_id):

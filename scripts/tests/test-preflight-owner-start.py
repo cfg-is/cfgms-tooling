@@ -674,6 +674,114 @@ class OwnerDependencyHold(unittest.TestCase):
         self.assertEqual(rec["action"], "dispatch")
 
 
+class FileConflictDependencies(unittest.TestCase):
+    """A file-conflict dependency (`- #NNN — file-conflict: ...`, as
+    tech-lead.md writes it) does not hold an owner start; the entry carries
+    it as `file_overlap_with`. The marker match is strict."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+
+    def marked(self, deps):
+        return self.pf.parse_story(_deps_issue(44, deps))["file_conflict_deps"]
+
+    def test_the_tech_lead_form_is_marked_in_any_case(self):
+        for line in ("- #50 — file-conflict: both stories edit `pkg/a.go`",
+                     "- #50 - file-conflict: both edit pkg/a.go", "#50 – File-Conflict",
+                     "* #50: FILE-CONFLICT", "- #50 -- file-conflict"):
+            with self.subTest(line=line):
+                self.assertEqual(self.marked(line), [50])
+
+    def test_prose_does_not_switch_an_ordering_dependency_off(self):
+        for deps in (
+                "- #50\n  file-conflict: both edit pkg/a.go",            # marker on another line
+                "- #50 — needs the API\n- #50 — file-conflict: a.go",     # the number also unmarked
+                "- #50 — file-conflict: a.go\n- #50 — needs the API",     # ... in either order
+                "- #50, #51 — file-conflict: a.go",                        # two numbers, one marker
+                "- #50 — file-conflict: overlaps #51",                     # a second number in the reason
+                "- #50 is not a file-conflict; it builds the API",         # negated sentence
+                "- #50 — not a file-conflict: it builds the API",
+                "- #50 — file-conflict is not why; it builds the API",
+                "- #50 — file-conflicts: a.go",                             # not the exact word
+                "- #50 — file conflict: a.go",
+                "> Concurrent-edit note: #50 is a file-conflict-only dependency"):
+            with self.subTest(deps=deps):
+                self.assertEqual(self.marked(deps), [])
+        # the other numbers of these sections hold as before
+        story = self.pf.parse_story(_deps_issue(44, "- #50, #51 — file-conflict: a.go"))
+        h = self.pf.owner_dependency_hold(44, story, {50: "OPEN", 51: "OPEN"})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [50, 51]))
+
+    def test_an_open_file_conflict_dependency_is_no_hold_but_is_reported(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: both edit a.go\n- #52"))
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {50: "OPEN", 52: "CLOSED"}))
+        self.assertEqual(self.pf.owner_file_overlap(story, {50: "OPEN", 52: "CLOSED"}), [50])
+        # closed: nothing to report
+        self.assertEqual(self.pf.owner_file_overlap(story, {50: "CLOSED"}), [])
+        # an ordering dependency beside it still holds, and the overlap is still reported
+        h = self.pf.owner_dependency_hold(44, story, {50: "OPEN", 52: "OPEN"})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [52]))
+        # its state not read: still no hold, and it is reported
+        for states in ({52: "CLOSED"}, {50: "UNKNOWN", 52: "CLOSED"}):
+            with self.subTest(states=states):
+                self.assertIsNone(self.pf.owner_dependency_hold(44, story, states))
+                self.assertEqual(self.pf.owner_file_overlap(story, states), [50])
+        # an unread ordering dependency beside it holds as dependency_unknown, on that one only
+        h = self.pf.owner_dependency_hold(44, story, {})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_unknown", [52]))
+
+    def test_only_file_conflict_dependencies_give_no_hold(self):
+        story = self.pf.parse_story(_deps_issue(
+            44, "- #50 — file-conflict: a.go\n- #51 - file-conflict: b.go"))
+        self.assertEqual(story["file_conflict_deps"], [50, 51])
+        for states in ({50: "OPEN", 51: "OPEN"}, {50: "OPEN"}, {}):
+            with self.subTest(states=states):
+                self.assertIsNone(self.pf.owner_dependency_hold(44, story, states))
+                self.assertEqual(self.pf.owner_file_overlap(story, states),
+                                 sorted(n for n in (50, 51) if states.get(n) != "CLOSED"))
+
+    def test_a_file_conflict_line_naming_the_issue_itself_is_no_cycle(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #44 — file-conflict: a.go"))
+        self.assertFalse(story["self_dep"])
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {}))
+        story = self.pf.parse_story(_deps_issue(44, "- #44"))
+        self.assertEqual(self.pf.owner_dependency_hold(44, story, {})["reason"], "dependency_cycle")
+
+    def test_the_story_dispatch_still_holds_on_it(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: a.go"))
+        story["item_id"] = "PVTI_item44"
+        (rec,) = self.pf.compute_dispatch_recommendations([story], [], {50: "OPEN"})
+        self.assertEqual((rec["action"], rec["reason"]), ("hold", "deps not closed: #50(OPEN)"))
+
+    def test_file_conflict_edges_make_no_cycle(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: a.go"))
+        bodies = {50: _deps_issue(50, "- #44 — file-conflict: a.go")}
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {50: "OPEN"}, dep_bodies=bodies))
+        # an ordering edge back: still no cycle through the file-conflict edge
+        bodies = {50: _deps_issue(50, "- #44")}
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {50: "OPEN"}, dep_bodies=bodies))
+        # a longer ring made only of file-conflict edges: 44 -> 50 -> 51 -> 44
+        bodies = {50: _deps_issue(50, "- #51 — file-conflict: a.go"),
+                  51: _deps_issue(51, "- #44 — file-conflict: a.go")}
+        self.assertIsNone(self.pf.dependency_cycle(44, story, {50: "OPEN", 51: "OPEN"}, bodies))
+        # the same ring with ordering edges is a cycle
+        ring = self.pf.parse_story(_deps_issue(44, "- #50"))
+        bodies = {50: _deps_issue(50, "- #51"), 51: _deps_issue(51, "- #44")}
+        self.assertEqual(self.pf.dependency_cycle(44, ring, {50: "OPEN", 51: "OPEN"}, bodies), [44, 50, 51, 44])
+
+    def test_the_entry_carries_file_overlap_with_whatever_the_action(self):
+        epic7 = self.pf.parse_story(_deps_issue(7, "- #50 — file-conflict: a.go", labels=("epic",)))
+        epic8 = self.pf.parse_story(_deps_issue(8, "- #50 — file-conflict: a.go\n- #51", labels=("epic",)))
+        pf = self.pf
+        pf.load_owner_holders = lambda reasons: ([], [], False)
+        out = {"epics_undecomposed": [_epic(7), _epic(8)], "pipeline_state": _board(ready=[7, 8])}
+        pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=[epic7, epic8],
+                             dependencies=({50: "OPEN", 51: "OPEN"}, {}, {}))
+        got = {r["number"]: (r["action"], r["reason"], r.get("file_overlap_with"))
+               for r in out["owner_start_recommendations"]}
+        self.assertEqual(got, {7: ("start", "ready", [50]), 8: ("hold", "dependency_open", [50])})
+
+
 class OwnerStartDependencies(unittest.TestCase):
     """The hold-reason order of compute_owner_start_recommendations around
     the dependency reasons, and apply_owner_epics for both kinds."""
