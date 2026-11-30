@@ -106,6 +106,12 @@ python3 testcell/load/cell.py --composition /etc/cfgms-testcell/cell.json down
   the composition's `load_tenant`; anything else is skipped and reported. Together with
   the dedicated tenant and its own registration token, the tags make virtual stewards
   identifiable as synthetic with existing product mechanisms.
+- `real_stewards` are what `testcell deploy stewards` checks after a deploy: it asks
+  the controller about exactly those IDs (`steward status id:<a>,<b>,... --json`) and
+  names each one that is not connected or cannot be read. That check answers "are the
+  real stewards back"; the count-based `gate.stewards_heartbeat_fresh` and
+  `load.stewards_heartbeat_fresh` count virtual and real stewards together and stay a
+  load figure ([`../README.md`](../README.md#real-stewards-after-a-deploy)).
 
 ## Load driver
 
@@ -475,9 +481,12 @@ or a future one ("start time is in the future", a clock that went backwards) is 
 mature, and the not-mature reason is then the only reason line.
 The guard is only as good as `running.since`: it must be stamped when all controller
 nodes run the revision, not when the rollout starts, or a window that still holds the
-previous revision's traffic counts as mature. Today only `DeployState.set_running`
-writes it, and nothing outside the tests calls it yet; the deploy agent that will call
-it is not built.
+previous revision's traffic counts as mature. Deploy paths call
+`testcell deploy running set --component controller --revision <commit>` after a
+rollout, and that command stamps `since` only once `gate.revision_converged` reports
+through Prometheus that every controller node runs the commit. Its convergence guard
+is what makes the maturity timing here correct
+([`../README.md`](../README.md#running-revision)).
 Follow-up, not built: `cfgms_build_info{revision,version}` is exported per controller
 node, so a query could require every node to have reported the revision for the whole
 window (for example with `min_over_time` over a `cfgms_build_info{revision=...}`

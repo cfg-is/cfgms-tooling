@@ -22,6 +22,8 @@ config file on the agent host (see `config.example.json`).
 | Revision selection: newest green, never older, coalescing, no-retry | done |
 | One deploy at a time, kill switch, atomic deploy state | done |
 | `deploy plan` (dry run) | done |
+| `deploy running set`: the running revision stamped only once every controller node runs it | done |
+| `deploy stewards`: names each real steward of the composition that is not back (cfgms-tooling#53) | done, not yet run against a live cell |
 | Load baselines per revision, compared and alerted inside the one load compare (`load/driver.py compare`); `baseline list` reads the store | done, not yet run against a live cell |
 | Load-tenant isolation check per query (`queries isolation`) | done; no product signal has a tenant label |
 | Build and test-cell signing | next |
@@ -47,6 +49,10 @@ testcell baseline prune --keep-days N
 testcell baseline accept --query <name@version> --revision <full revision>
 testcell kill on --by <who> --reason <why> | off | status
 testcell deploy plan [--json]
+testcell deploy running set --component controller --revision <40-hex commit>
+testcell deploy running show [--json]
+testcell deploy stewards --composition FILE [--revision R] [--alert] [--json] \
+                         [--max-heartbeat-age S]
 ```
 
 The config path is `--config`, then `$TESTCELL_CONFIG`, then
@@ -130,6 +136,62 @@ on develop, a candidate is accepted only if GitHub's compare reports it as
 `required_contexts` should hold the ruleset's required checks plus
 `Post-merge build check`, the post-merge develop-sanity run that epic #5980
 requires. The config loader warns if that check is missing.
+
+## Running revision
+
+`deploy running set --component controller --revision <full commit>` writes the
+running revision and its start time (`running.since`) to the deploy state. It
+writes nothing until `gate.revision_converged`, evaluated through Prometheus with
+the cell's `query_params` plus `revision=<commit>`, reports that every controller
+node runs that commit and that at least `expected_controllers` nodes report it.
+Deploy paths call it after a rollout. That convergence guard is what makes the
+load maturity timing correct (`load/driver.py`, see [Rules](#rules)): `since` is
+when the whole cluster ran the revision, not when the rollout started.
+
+- Nodes off the revision or too few nodes: exit 1, the state is unchanged, and
+  the message says the nodes have not converged, with the query value.
+- Prometheus cannot be read, or returns no data: exit 1, the state is unchanged,
+  and the message says Prometheus could not be read.
+- The guard holds in both modes; `measure` does not relax it.
+- The revision must be a full 40-character lowercase hex commit id (exit 2
+  otherwise), and an engaged kill switch exits 3 before Prometheus is read.
+
+`deploy running show [--json]` prints the running revisions and start times.
+
+## Real stewards after a deploy
+
+`deploy stewards --composition FILE` answers "are the real stewards back". It
+reads the `real_stewards` the cell composition declares (`load/cell.py`) and asks
+the controller for their state in one call,
+`<controller_cli> steward status id:<a>,<b>,... --json`. The selector is built
+from the declared IDs only. It prints one line per declared real steward that is
+not connected or whose state cannot be read: its ID, why, and where the controller
+reports them, the age of its last heartbeat (`last_seen`), its `status` and its
+`connection_state`. It never gives a percentage or a count as the verdict. The
+deploy gate uses this check for the real stewards.
+
+- **Connected** means `connection_state` is `connected`, or `status` is `active`
+  and the last heartbeat is at most `--max-heartbeat-age` seconds old (default 90:
+  the controller's 60 s steward offline timeout plus its 30 s durable write
+  interval). The second form is needed because the session registry is per
+  controller node: a steward attached to another node reads `disconnected`.
+- **Fail closed.** A controller call that fails or times out, output that is
+  empty, malformed or partial, and a nonzero exit are failures that say what
+  failed. A declared steward missing from the answer is unknown to the controller
+  and is down; a clean "matched no stewards" means every declared steward is
+  unknown. A steward listed twice with different states is ambiguous and is down.
+  A row for an ID that is not declared is ignored and never named.
+- **Modes.** `measure` never blocks (exit 0) and its alert is capped at
+  `warning`; `enforce` blocks (exit 1) and may page. `--alert` raises one alert in
+  the sink naming the down stewards and the revision (`--revision`, default the
+  running controller revision).
+- An engaged kill switch exits 3 before the composition is read or the controller
+  is called. An empty `real_stewards` passes and says that no real stewards are
+  declared. The controller CLI child gets the same allowlisted environment as
+  `load/cell.py` (no `CFGMS_AUTHENTICATOR`), no stdin and a timeout.
+
+`gate.stewards_heartbeat_fresh` stays as a load figure: it counts virtual and real
+stewards together, so it cannot say whether the real ones are back.
 
 ## Scraping the controllers
 
@@ -396,10 +458,14 @@ of each query:
 tenant has no share in them. "Mixed" signals count real and synthetic activity
 together and cannot be split by any query. The most important consequence:
 while virtual stewards are connected, `gate.stewards_heartbeat_fresh` can pass
-with every real steward offline. Until the product exports a tenant-scoped
-signal (a product gap), set `min_stewards` to at least the number of virtual
-stewards plus the real stewards that must stay up, and read load regressions as
-regressions of the whole cell under load, not of the load tenant alone.
+with every real steward offline. So that query answers only "how many stewards
+heartbeat", a load figure counting virtual and real stewards together; whether the
+real stewards are back is answered by `deploy stewards`
+([Real stewards after a deploy](#real-stewards-after-a-deploy)), which names each
+one from the composition. Until the product exports a tenant-scoped signal (a
+product gap), set `min_stewards` to at least the number of virtual stewards plus the
+real stewards that must stay up, and read load regressions as regressions of the whole cell
+under load, not of the load tenant alone.
 
 ## Tests
 
