@@ -1375,7 +1375,7 @@ def dispatch_blocked(code_health):
 
 def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows, *,
                                         develop_broken=False, holders_unknown=False,
-                                        limit=None, free_slots=None):
+                                        limit=None, free_slots=None, dependency_holds=None):
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates), sorted by number: {number, title, kind,
@@ -1397,6 +1397,18 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       preflight reads Draft, Ready, Fix, In Progress, Failed and Blocked, so
       an item at Reviewing or Done also gets this reason.
     - hold `not_ready`: the item is at another board status. `status` names it.
+    - hold `dependency_cycle`, `dependency_open` or `dependency_unknown`: the
+      `## Dependencies` of the issue hold it (owner_dependency_hold, the
+      same decision as the story dispatch). The entry also has `blocked_by`
+      (the blocking issue numbers), `dependency_detail`, and
+      `blocked_by_drafts` / `cycle` when they apply. `dependency_holds` maps
+      each evaluated number to its hold or None; a number missing from it
+      is held `dependency_unknown`. `dependency_holds` None: not checked
+      (unit callers only; apply_owner_epics always passes it). These come
+      after the reasons that stay until a person changes the issue or its
+      item, and before the reasons of the whole host (develop, holders,
+      limit, resources), so the summary names the real cause; a held entry
+      takes no start slot.
     - hold `develop_broken`: the code-health gate blocks dispatch.
     - hold `degraded`: the run index or the lease list could not be read, so
       the number of epics that owners hold is not known.
@@ -1437,6 +1449,11 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             rec["reason"] = "no_project_item"
         elif status != "Ready":
             rec.update(reason="not_ready", status=status)
+        elif dependency_holds is not None and (n not in dependency_holds or dependency_holds[n]):
+            hold = dependency_holds.get(n) or {
+                "reason": "dependency_unknown", "blocked_by": [],
+                "dependency_detail": "the dependencies of the issue were not evaluated"}
+            rec.update(hold)
         elif develop_broken:
             rec["reason"] = "develop_broken"
         elif holders_unknown:
@@ -1489,16 +1506,33 @@ def load_owner_holders(degraded_reasons):
     return lease_rows, runs, unknown
 
 
+def owner_dependency_holds(candidates, ready_parsed, dependencies):
+    """{number: owner_dependency_hold(...)} for each owner-start candidate,
+    from its parsed Ready item in `ready_parsed` and `dependencies`
+    ((dep_states, draft_dep_states, dep_bodies) of resolve_dependency_states).
+    A candidate with no parsed Ready item gets dependency_unknown (an item
+    that is not Ready is held as not_ready before this reason is read)."""
+    dep_states, draft_dep_states, dep_bodies = dependencies
+    parsed = {s.get("number"): s for s in ready_parsed or [] if s.get("number") is not None}
+    return {e.get("number"): owner_dependency_hold(e.get("number"), parsed.get(e.get("number")),
+                                                   dep_states, draft_dep_states, dep_bodies)
+            for e in candidates}
+
+
 def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs=None, parents=None,
-                      caps=None):
+                      caps=None, dependencies=None):
     """The owner part of the preflight: read the holders, move each held
     epic to out["epics_owner_run"] (apply_owner_run_epics) and write
     out["owner_start_recommendations"] and out["owner_attention"]. The plain
     Ready issues among `ready_parsed` (plain_issue_owner_candidates, with
     `prs` and `parents`) are owner candidates too; their numbers go to
-    out["owner_path_issues"], which the story dispatch holds. Returns
-    (lease_rows, runs, active) for the other readers in main(); `active` is
-    active_owner_epics, or None when the holders are not known."""
+    out["owner_path_issues"], which the story dispatch holds. `dependencies`
+    is (dep_states, draft_dep_states, dep_bodies) of
+    resolve_dependency_states for `ready_parsed`; None reads them here.
+    Returns (lease_rows, runs, active) for the other readers in main();
+    `active` is active_owner_epics, or None when the holders are not known."""
+    if dependencies is None:
+        dependencies = resolve_dependency_states(ready_parsed or [], degraded_reasons)
     lease_rows, runs, holders_unknown = load_owner_holders(degraded_reasons)
     plain, owner_path = plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, caps)
     out["owner_path_issues"] = sorted(owner_path)
@@ -1513,12 +1547,14 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
         degraded_reasons.append(
             "CFGMS_OWNER_MAX_RUNS is not a whole number of 0 or more (%r%s): every owner start is "
             "held (owner_limit_invalid)" % (shown[:40], "..." if len(shown) > 40 else ""))
+    candidates = owner_start_candidates(out, runs, lease_rows) + plain
     out["owner_start_recommendations"] = compute_owner_start_recommendations(
-        owner_start_candidates(out, runs, lease_rows) + plain, out.get("pipeline_state"), runs, lease_rows,
+        candidates, out.get("pipeline_state"), runs, lease_rows,
         develop_broken=dispatch_blocked(code_health),
         holders_unknown=holders_unknown,
         limit=limit,
-        free_slots=capacity_free_slots(out.get("capacity")))
+        free_slots=capacity_free_slots(out.get("capacity")),
+        dependency_holds=owner_dependency_holds(candidates, ready_parsed, dependencies))
     out["owner_attention"] = compute_owner_attention(out, runs, lease_rows, holders_unknown)
     return lease_rows, runs, (None if holders_unknown else active_owner_epics(runs, lease_rows))
 
@@ -2070,6 +2106,11 @@ def parse_story(issue):
 
     deps_parsed = []
     draft_deps_parsed = []
+    # A story that names its own number under Dependencies: deps_parsed drops
+    # that number (the story dispatch never held on it), but the owner start
+    # holds such an issue as a dependency cycle (owner_dependency_hold).
+    self_dep = bool(deps_raw) and number is not None and any(
+        int(n) == number for n in ISSUE_NUM_RE.findall(deps_raw))
     if deps_raw is None:
         warnings.append("no '## Dependencies' section found")
     elif deps_raw.strip().lower() in ("", "none", "none.", "n/a"):
@@ -2129,6 +2170,7 @@ def parse_story(issue):
         "parse_warnings": warnings,
         "deps_parsed": deps_parsed,
         "draft_deps_parsed": draft_deps_parsed,
+        "self_dep": self_dep,
         "deps_raw": deps_raw,
         "files_parsed": files_parsed,
         "files_raw": files_raw,
@@ -2426,6 +2468,226 @@ def compute_stalled_dispatches(in_progress_issues, containers, pr_summaries,
     return stalled
 
 
+# ── Dependencies: one decision for the story dispatch and the owner start ──
+#: A dependency state that is satisfied: a CLOSED issue or a MERGED pull request.
+DEP_SATISFIED = ("CLOSED", "MERGED")
+
+
+def _dep_state_unknown(state):
+    """True when a dependency's state was not read (absent or UNKNOWN)."""
+    return state in (None, "", "UNKNOWN")
+
+
+def dependency_blockers(story, dep_states, draft_dep_states=None):
+    """The `## Dependencies` entries of a parsed story (parse_story) that are
+    not satisfied: (open_deps, open_draft_deps). This is the one decision of
+    "dependency still open". The story dispatch
+    (compute_dispatch_recommendations), the owner start
+    (owner_dependency_hold) and the owner launch gate (fsm/epic.py) all call
+    it.
+
+    - open_deps: [(number, state)] for each `#NNN` whose state in `dep_states`
+      is not CLOSED or MERGED. A dependency is satisfied whether it resolves
+      to a CLOSED issue or a MERGED pull request: PR numbers appear in deps
+      when the body annotates "(PR: #MMM)" (per ba.md), and a merged PR means
+      the dependency is delivered. A number with no state is "UNKNOWN" and
+      holds (fails closed). parse_story takes every `#NNN` of the section,
+      also one in a negated sentence ("#X is not a dependency"); such a
+      number holds too.
+    - open_draft_deps: [(item_id, why, issue_num, unknown)] for each `PVTI_...`
+      draft-item dependency (Issue #3634). A `--defer`red story is a private
+      project draft with no issue number until it materializes at dispatch,
+      so a dependent can only name its `PVTI_...` id. It is resolved through
+      `draft_dep_states` (item id -> {"issue_num", "status"}) to its issue,
+      and the same CLOSED/MERGED test applies. Fails CLOSED on purpose: an
+      unmaterialized draft (`issue_num` None) means the deferred work has not
+      started, and an id absent from the map could not be resolved at all;
+      both hold. `unknown` is True when the state was not read (an
+      unresolved id, or an issue with no state).
+
+    Limit: a CLOSED issue counts as delivered. Whether the pull request of a
+    closed issue merged is not read here (a dev agent checks its base with
+    `git merge-base --is-ancestor`)."""
+    dep_states = dep_states or {}
+    draft_dep_states = draft_dep_states or {}
+    open_deps = []
+    for d in story.get("deps_parsed") or []:
+        state = dep_states.get(d)
+        if state not in DEP_SATISFIED:
+            open_deps.append((d, state or "UNKNOWN"))
+    open_draft_deps = []
+    for d in story.get("draft_deps_parsed") or []:
+        state = draft_dep_states.get(d)
+        if not state:
+            open_draft_deps.append((d, "UNRESOLVED", None, True))
+            continue
+        dep_issue = state.get("issue_num")
+        if dep_issue is None:
+            open_draft_deps.append((d, f"unmaterialized draft/{state.get('status', '?')}", None, False))
+            continue
+        issue_state = dep_states.get(int(dep_issue))
+        if issue_state not in DEP_SATISFIED:
+            open_draft_deps.append((d, f"#{dep_issue}({issue_state or 'UNKNOWN'})", int(dep_issue),
+                                    _dep_state_unknown(issue_state)))
+    return open_deps, open_draft_deps
+
+
+def dependency_cycle(number, story, dep_states, dep_bodies=None):
+    """The issue numbers of a dependency cycle through issue `number`
+    ([number, B, number] for A needs B and B needs A; [number, number] when
+    its own `## Dependencies` names it), or None.
+
+    The edges are the `## Dependencies` sections that the caller has read:
+    `story` (the parsed issue `number`) and `dep_bodies` (issue number ->
+    {"body", ...}, for example the records of gh_graphql_issues_batch). Only
+    an edge to a dependency that is not satisfied counts (a CLOSED or MERGED
+    one ends no cycle). Limit: a cycle through an issue whose body the
+    caller did not read is not found; the issue is still held as
+    dependency_open, because its first dependency is open."""
+    if story.get("self_dep"):
+        return [number, number]
+    dep_states = dep_states or {}
+    bodies = dep_bodies or {}
+
+    def deps_of(n):
+        if n == number:
+            return sorted(story.get("deps_parsed") or [])
+        rec = bodies.get(n)
+        if not rec:
+            return []
+        return parse_story({"body": rec.get("body") or "", "number": n})["deps_parsed"]
+
+    queue, seen = [(number, [number])], {number}
+    while queue:
+        n, path = queue.pop(0)
+        for d in deps_of(n):
+            if d == number:
+                return path + [number]
+            if d in seen or dep_states.get(d) in DEP_SATISFIED:
+                continue
+            seen.add(d)
+            queue.append((d, path + [d]))
+    return None
+
+
+def owner_dependency_hold(number, story, dep_states, draft_dep_states=None, dep_bodies=None):
+    """None when an owner may start for issue `number` as far as its
+    `## Dependencies` go, else the hold: {"reason", "blocked_by",
+    "dependency_detail"[, "blocked_by_drafts"][, "cycle"]}. Used by
+    compute_owner_start_recommendations (through apply_owner_epics) and by
+    the launch gate of fsm/epic.py, so both read the same rule as the story
+    dispatch (dependency_blockers).
+
+    - `dependency_cycle`: the issue is part of a dependency cycle
+      (dependency_cycle), or it names itself. `cycle` lists the path.
+    - `dependency_open`: at least one dependency is known to be open.
+    - `dependency_unknown`: no dependency is known to be open, but the state
+      of one could not be read; or `story` is None (the issue body was not
+      read). Never a start.
+    `blocked_by` lists the blocking issue numbers (a materialized draft
+    dependency by its issue number); `blocked_by_drafts` the `PVTI_...` ids.
+    Every kind of dependency holds, a "file-conflict" one too."""
+    if story is None:
+        return {"reason": "dependency_unknown", "blocked_by": [],
+                "dependency_detail": "the issue body (its ## Dependencies section) was not read"}
+    open_deps, open_drafts = dependency_blockers(story, dep_states, draft_dep_states)
+    cycle = dependency_cycle(number, story, dep_states, dep_bodies)
+    if cycle:
+        return {"reason": "dependency_cycle", "blocked_by": sorted(set(cycle[1:-1]) or {number}),
+                "cycle": cycle,
+                "dependency_detail": "dependency cycle: " + " -> ".join(f"#{n}" for n in cycle)}
+    if not open_deps and not open_drafts:
+        return None
+    known_open = (any(not _dep_state_unknown(st) for _d, st in open_deps)
+                  or any(not unknown for _d, _w, _n, unknown in open_drafts))
+    rec = {"reason": "dependency_open" if known_open else "dependency_unknown",
+           "blocked_by": sorted({d for d, _st in open_deps} | {n for _d, _w, n, _u in open_drafts if n}),
+           "dependency_detail": ", ".join([f"#{d}({st})" for d, st in open_deps]
+                                          + [f"{d}[{why}]" for d, why, _n, _u in open_drafts])}
+    if open_drafts:
+        rec["blocked_by_drafts"] = [d for d, _w, _n, _u in open_drafts]
+    return rec
+
+
+def _project_queue_get_item(item_id):
+    """project-queue.sh get-item: the item dict. Raises on a failed call."""
+    script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "project-queue.sh")
+    res = subprocess.run([resolve_bash(), script, "get-item", item_id],
+                         capture_output=True, text=True, timeout=30)
+    if res.returncode != 0:
+        raise RuntimeError(f"get-item failed ({res.stderr.strip()[:80]})")
+    return json.loads(res.stdout)
+
+
+def resolve_dependency_states(stories, degraded_reasons, known=None, fetch_issues=None,
+                              get_item=None):
+    """(dep_states, draft_dep_states, dep_bodies) for every dependency of the
+    parsed `stories`: the inputs of dependency_blockers and
+    owner_dependency_hold. The preflight (main) and the owner launch gate
+    (fsm/epic.py) both read the states here.
+
+    - dep_states: number -> state ("OPEN", "CLOSED", "MERGED", ...) or
+      "UNKNOWN" when it was not read. `known` (number -> issue record, for
+      example the story batch already fetched) is used first; the rest comes
+      from one fetch_issues call (default gh_graphql_issues_batch).
+    - draft_dep_states: `PVTI_...` id -> {"issue_num", "status"}, from
+      get_item (default project-queue.sh get-item). A lookup that fails is
+      left OUT of the map so the gates hold on it: resolution failure must
+      not read as "satisfied". A materialized draft's issue state is added
+      to dep_states.
+    - dep_bodies: number -> issue record (with "body") for each dependency
+      whose record was read; dependency_cycle reads its Dependencies.
+    Each failure adds a line to `degraded_reasons`."""
+    fetch_issues = fetch_issues or gh_graphql_issues_batch
+    get_item = get_item or _project_queue_get_item
+    known = known or {}
+    dep_nums = set()
+    for s in stories:
+        dep_nums.update(s.get("deps_parsed") or [])
+
+    dep_states, dep_bodies, residual = {}, {}, []
+    for n in sorted(dep_nums):
+        rec = known.get(n)
+        if rec and rec.get("state"):
+            dep_states[n] = rec["state"]
+            dep_bodies[n] = rec
+        else:
+            residual.append(n)
+    if residual:
+        try:
+            extra = fetch_issues(residual) or {}
+        except Exception as e:
+            extra = {}
+            degraded_reasons.append(f"graphql dep state batch failed: {e}")
+        for n in residual:
+            rec = extra.get(n) or {}
+            dep_states[n] = rec.get("state") or "UNKNOWN"
+            if rec.get("state"):
+                dep_bodies[n] = rec
+
+    draft_dep_ids = set()
+    for s in stories:
+        draft_dep_ids.update(s.get("draft_deps_parsed") or [])
+    draft_dep_states = {}
+    for item_id in sorted(draft_dep_ids):
+        try:
+            info = get_item(item_id)
+            if not isinstance(info, dict):
+                raise RuntimeError("get-item failed (no item)")
+        except Exception as e:
+            degraded_reasons.append(f"draft dep {item_id}: {e} — holding dependents")
+            continue
+        draft_dep_states[item_id] = {"issue_num": info.get("issue_num"), "status": info.get("status")}
+        n = info.get("issue_num")
+        if n is not None and int(n) not in dep_states:
+            try:
+                extra = fetch_issues([int(n)]) or {}
+                dep_states[int(n)] = (extra.get(int(n)) or {}).get("state") or "UNKNOWN"
+            except Exception as e:
+                degraded_reasons.append(f"draft dep {item_id}: issue #{n} state fetch failed: {e}")
+    return dep_states, draft_dep_states, dep_bodies
+
+
 def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, caps=None,
                                      draft_dep_states=None):
     """Greedy conflict-free selection.
@@ -2556,15 +2818,12 @@ def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, 
             })
             continue
 
-        # A dependency is satisfied whether it resolves to a CLOSED issue or a
-        # MERGED pull request. PR numbers appear in deps when the body annotates
-        # "(PR: #MMM)" (per ba.md); a merged PR means the dependency is delivered,
-        # so it must NOT hold the dependent story (Issue: dep-gate held on MERGED PRs).
-        open_deps = [d for d in s["deps_parsed"] if dep_states.get(d) not in ("CLOSED", "MERGED")]
+        # The dependency decision is dependency_blockers, shared with the
+        # owner start (owner_dependency_hold) and the owner launch gate
+        # (fsm/epic.py). Issue numbers first, then `PVTI_...` drafts.
+        open_deps, open_draft_deps = dependency_blockers(s, dep_states, draft_dep_states)
         if open_deps:
-            dep_desc = ", ".join(
-                f"#{d}({dep_states.get(d, 'UNKNOWN')})" for d in open_deps
-            )
+            dep_desc = ", ".join(f"#{d}({st})" for d, st in open_deps)
             recommendations.append({
                 "number": num,
                 "item_id": item_id,
@@ -2573,31 +2832,8 @@ def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, 
             })
             continue
 
-        # Draft-item dependencies (Issue #3634). A `--defer`red story is a
-        # private project draft with no issue number until it materializes at
-        # dispatch, so a dependent can only name its `PVTI_...` id. Resolve each
-        # to its materialized issue and apply the same CLOSED/MERGED test.
-        #
-        # Fails CLOSED on purpose. Unmaterialized means the deferred work has
-        # not even started, and an id absent from the map means we could not
-        # resolve it at all — both hold. The defect this replaces did the
-        # opposite: it extracted no reference, produced an empty `open_deps`,
-        # and dispatched as though the story had declared `None`.
-        open_draft_deps = []
-        for d in s.get("draft_deps_parsed") or []:
-            state = draft_dep_states.get(d)
-            if not state:
-                open_draft_deps.append((d, "UNRESOLVED"))
-                continue
-            dep_issue = state.get("issue_num")
-            if dep_issue is None:
-                open_draft_deps.append((d, f"unmaterialized draft/{state.get('status', '?')}"))
-                continue
-            issue_state = dep_states.get(int(dep_issue))
-            if issue_state not in ("CLOSED", "MERGED"):
-                open_draft_deps.append((d, f"#{dep_issue}({issue_state or 'UNKNOWN'})"))
         if open_draft_deps:
-            draft_desc = ", ".join(f"{d}[{why}]" for d, why in open_draft_deps)
+            draft_desc = ", ".join(f"{d}[{why}]" for d, why, _n, _u in open_draft_deps)
             recommendations.append({
                 "number": num,
                 "item_id": item_id,
@@ -3999,78 +4235,15 @@ def main():
         # than per PR), or this PR has more changed files than the query carries.
         p["pr_files_fetch_failed"] = (not overview_ok) or bool((pr or {}).get("files_truncated"))
 
-    # Phase 3: fetch states for every unique dep referenced across ready stories.
-    # Reuse story_bodies first (deps often overlap with already-fetched stories);
-    # then issue a single batched GraphQL call for the residual numbers.
-    dep_nums = set()
-    for s in ready_parsed:
-        dep_nums.update(s["deps_parsed"])
-
-    dep_states = {}
-    residual_deps = []
-    for n in dep_nums:
-        body = story_bodies.get(n)
-        if body and body.get("state"):
-            dep_states[n] = body["state"]
-        else:
-            residual_deps.append(n)
-
-    if residual_deps:
-        try:
-            extra = gh_graphql_issues_batch(residual_deps)
-        except Exception as e:
-            extra = {}
-            degraded_reasons.append(f"graphql dep state batch failed: {e}")
-        for n in residual_deps:
-            dep_states[n] = (extra.get(n) or {}).get("state") or "UNKNOWN"
+    # Phase 3: fetch states for every unique dep referenced across ready stories
+    # (story_bodies first, then one batched call for the rest), and resolve the
+    # draft-item dependencies (Issue #3634) on the project board. The owner
+    # start reads the same states (apply_owner_epics, owner_dependency_hold).
+    dep_states, draft_dep_states, dep_bodies = resolve_dependency_states(
+        ready_parsed, degraded_reasons, known=story_bodies)
 
     for s in ready_parsed:
         s["deps_states"] = {str(d): dep_states.get(d, "UNKNOWN") for d in s["deps_parsed"]}
-
-    # Phase 3b: resolve draft-item dependencies (Issue #3634). Each `PVTI_...`
-    # referenced in a `## Dependencies` section is looked up on the project
-    # board to find whether it has materialized into an issue yet, and if so
-    # which one. A lookup that fails is deliberately left OUT of the map so the
-    # dispatch gate holds on it — resolution failure must not read as "satisfied".
-    draft_dep_ids = set()
-    for s in ready_parsed:
-        draft_dep_ids.update(s.get("draft_deps_parsed") or [])
-
-    draft_dep_states = {}
-    if draft_dep_ids:
-        script = os.path.join(os.path.dirname(os.path.abspath(__file__)), "project-queue.sh")
-        for item_id in sorted(draft_dep_ids):
-            try:
-                res = subprocess.run(
-                    [resolve_bash(), script, "get-item", item_id],
-                    capture_output=True, text=True, timeout=30,
-                )
-                if res.returncode != 0:
-                    degraded_reasons.append(
-                        f"draft dep {item_id}: get-item failed ({res.stderr.strip()[:80]}) "
-                        "— holding dependents"
-                    )
-                    continue
-                info = json.loads(res.stdout)
-                draft_dep_states[item_id] = {
-                    "issue_num": info.get("issue_num"),
-                    "status": info.get("status"),
-                }
-                # A materialized draft's issue state is needed by the gate; fetch
-                # it if the earlier dep-state pass has not already seen it.
-                n = info.get("issue_num")
-                if n is not None and int(n) not in dep_states:
-                    try:
-                        extra = gh_graphql_issues_batch([int(n)])
-                        dep_states[int(n)] = (extra.get(int(n)) or {}).get("state") or "UNKNOWN"
-                    except Exception as e:
-                        degraded_reasons.append(f"draft dep {item_id}: issue #{n} state fetch failed: {e}")
-            except Exception as e:
-                degraded_reasons.append(
-                    f"draft dep {item_id}: resolution error ({e}) — holding dependents"
-                )
-
-    for s in ready_parsed:
         s["draft_deps_states"] = {
             d: draft_dep_states.get(d, {"issue_num": None, "status": "UNRESOLVED"})
             for d in (s.get("draft_deps_parsed") or [])
@@ -4190,7 +4363,7 @@ def main():
     issue_parents = issue_parents_from_batch(story_bodies, plain_nums)
     lease_rows, all_fsm_runs, active_epics = apply_owner_epics(
         out, code_health, degraded_reasons, ready_parsed=ready_parsed, prs=prs, parents=issue_parents,
-        caps=caps)
+        caps=caps, dependencies=(dep_states, draft_dep_states, {**story_bodies, **dep_bodies}))
     owner_path = set(out.get("owner_path_issues") or [])
     for st in ready_parsed:
         if st.get("number") in owner_path:

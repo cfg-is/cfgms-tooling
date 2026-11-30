@@ -267,6 +267,43 @@ class PreflightMain(unittest.TestCase):
         disp = {r["number"]: r for r in out["dispatch_recommendations"]}
         self.assertTrue(disp[44].get("owner_path") and disp[45].get("owner_path"))
 
+    def test_an_owner_start_waits_for_an_open_dependency_as_a_story_does(self):
+        """Issue 44 lists 50 under Dependencies while 50 is still open (an
+        owner builds it): no owner start for 44 until 50 is closed. A story
+        with the same section is held the same way."""
+        deps = "## Goal\nx\n\n## Dependencies\n- #50\n"
+        self.world["issues"]["44"] = {"title": "fix", "labels": ["internal"], "body": deps}
+        self.world["issues"]["45"] = {"title": "story", "parent": 7, "labels": ["internal"], "body": deps}
+        self.world["issues"]["50"] = {"title": "the dependency", "labels": ["internal", "epic"]}
+        self.board += [item(44, "Ready"), item(45, "Ready"), item(50, "In Progress")]
+        out = self.run_main({"available": True, "free_slots": 0})
+        starts = {r["number"]: r for r in out["owner_start_recommendations"]}
+        self.assertEqual((starts[44]["action"], starts[44]["reason"], starts[44]["blocked_by"]),
+                         ("hold", "dependency_open", [50]))       # not "resources"
+        self.assertEqual(starts[7]["reason"], "resources")
+        disp = {r["number"]: r for r in out["dispatch_recommendations"]}
+        self.assertEqual(disp[45]["reason"], "deps not closed: #50(OPEN)")
+        # 50 is closed: 44 starts
+        self.world["issues"]["50"]["state"] = "CLOSED"
+        out = self.run_main()
+        starts = {r["number"]: (r["action"], r["reason"]) for r in out["owner_start_recommendations"]}
+        self.assertEqual(starts[44], ("start", "ready"))
+        # the dependency state cannot be read (50 is no issue and no PR): held, never started
+        self.world["issues"].pop("50")
+        out = self.run_main()
+        starts = {r["number"]: (r["action"], r["reason"]) for r in out["owner_start_recommendations"]}
+        self.assertEqual(starts[44], ("hold", "dependency_unknown"))
+
+    def test_two_ready_issues_that_need_each_other_are_both_held_as_a_cycle(self):
+        self.world["issues"]["44"] = {"title": "a", "labels": ["internal"], "body": "## Dependencies\n- #46\n"}
+        self.world["issues"]["46"] = {"title": "b", "labels": ["internal"], "body": "## Dependencies\n- #44\n"}
+        self.board += [item(44, "Ready"), item(46, "Ready")]
+        out = self.run_main()
+        starts = {r["number"]: (r["action"], r["reason"], r.get("cycle"))
+                  for r in out["owner_start_recommendations"]}
+        self.assertEqual(starts[44], ("hold", "dependency_cycle", [44, 46, 44]))
+        self.assertEqual(starts[46], ("hold", "dependency_cycle", [46, 44, 46]))
+
     def test_a_ready_epic_is_held_from_the_story_dispatch_and_offered_to_an_owner(self):
         out = self.run_main()
         self.assertEqual([(r["number"], r["action"]) for r in out["dispatch_recommendations"]],

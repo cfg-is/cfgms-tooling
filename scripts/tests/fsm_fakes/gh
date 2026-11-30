@@ -127,6 +127,29 @@ def main():
                 }}}}))
                 return 0
         return 1
+    if argv[:2] == ["api", "graphql"] and ": issue(number:" in " ".join(argv):
+        # the preflight's gh_graphql_issues_batch (epic.py dependency gate):
+        # aliased iN: issue(number: N) / pN: pullRequest(number: N) lookups
+        # over the fixture issues and PRs. FSM_FAKE_GH_FAIL=issue-batch: no answer.
+        if fail == "issue-batch":
+            return 1
+        import re
+        query = " ".join(argv)
+        repo = {}
+        for kind, num in re.findall(r"\b([ip])(\d+): (?:issue|pullRequest)\(number", query):
+            if kind == "i":
+                iss = s["issues"].get(num)
+                repo["i" + num] = iss and {
+                    "number": int(num), "title": iss.get("title", ""), "body": iss.get("body", ""),
+                    "state": str(iss.get("state", "OPEN")).upper(),
+                    "labels": {"nodes": [{"name": n} for n in iss.get("labels", [])]}}
+            else:
+                pr = next((p for p in s["prs"] if p["number"] == int(num)), None)
+                repo["p" + num] = pr and {
+                    "number": pr["number"], "title": pr.get("title", ""), "body": pr.get("body", ""),
+                    "state": pr.get("state", "OPEN"), "labels": {"nodes": []}}
+        print(json.dumps({"data": {"repository": repo}}))
+        return 0
     if argv[:2] == ["pr", "list"] and "--search" in argv:
         # title search fallback: "#N" in an open PR title
         if fail == "search":
