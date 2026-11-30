@@ -4,7 +4,7 @@ containers, and po-act.sh cycle manifests, correlated for drill-down reporting.
 
 Three sources, three shapes, one problem: answering "what did the pipeline
 actually cost, and why" today means re-scanning the whole transcript corpus
-with token_report.py for local/po-live sessions, separately re-scanning
+with token_report.py for local and live-container sessions, separately re-scanning
 ~/.cache/cfgms-agent-sessions for dev/fix/review containers (--story-report),
 and by hand reading ~/.cache/cfgms-po/cycles/*.json to see which cycle
 dispatched which container. None of the three join to each other without
@@ -213,14 +213,14 @@ def ingest_local_and_containers(
     sessions_dir: Path,
     force: bool,
 ) -> dict[str, int]:
-    """Local/po-live sessions (segment-attributed like token_report) plus
+    """Local and live-container sessions (segment-attributed like token_report) plus
     dev-agent containers (each its own root, tagged with its container name --
     the same discovery pattern story_cost_report already uses for cost, here
     extended to persist every call, not just a per-story sum).
     """
     stats = {"local_calls": 0, "container_calls": 0, "files_skipped": 0, "containers": 0}
 
-    # -- Local + po-live sessions --------------------------------------
+    # -- Local + live-container sessions -------------------------------
     for root in projects_roots:
         if not root.is_dir():
             continue

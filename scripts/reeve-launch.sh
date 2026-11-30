@@ -32,7 +32,7 @@
 #   ~/.config/cfgms/reeve-app-key.cred  the App key, sealed with systemd-creds
 #
 # Know before you use it: Reeve gets the host's ~/.claude and ~/.claude.json
-# read-write (the founder's full Claude login, as po-live does) and runs with
+# read-write (the founder's full Claude login, as the live sessions in agent-dispatch.sh do) and runs with
 # no permission prompts. So Reeve is trusted like the founder's own Claude
 # session: a file it writes into ~/.claude can run on the host later. The
 # mounts and the two tokens limit what it does to GitHub, not to this host.
@@ -247,7 +247,7 @@ cmd_start() {
 
   mint_tokens || die "cannot make the Reeve GitHub tokens"
 
-  # Claude login: the same way as po-live. The host's ~/.claude and
+  # Claude login: the same way as agent-dispatch.sh live. The host's ~/.claude and
   # ~/.claude.json are mounted, so Reeve uses the founder's full login.
   # Remote control needs that; the long-lived container token is refused.
   #

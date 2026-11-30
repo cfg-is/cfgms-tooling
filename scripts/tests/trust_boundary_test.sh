@@ -412,7 +412,7 @@ FIXTURE
 
 # ===========================================================================
 # STRUCTURAL TESTS 3-4: agent spec files use project-queue.sh, not comment fetchers
-# Covers all 4 agent entry points plus ba/tech-lead which share the same surface.
+# Covers the reviewer and checker entry points plus techlead, which shares the same surface.
 # ===========================================================================
 _check_agent_spec() {
     local spec_path="$1" spec_name="$2"
@@ -437,8 +437,16 @@ test_structural_agent_specs() {
 
     _check_agent_spec "$REPO_ROOT/.claude/agents/acceptance-reviewer.md" "acceptance-reviewer.md"
     _check_agent_spec "$REPO_ROOT/.claude/agents/acceptance-checker.md"  "acceptance-checker.md"
-    _check_agent_spec "$REPO_ROOT/.claude/agents/ba.md"                  "ba.md"
-    _check_agent_spec "$REPO_ROOT/.claude/agents/tech-lead.md"           "tech-lead.md"
+    # The techlead agent reads issue bodies through the same surface. cfgms
+    # PR 6539 renames tech-lead.md to techlead.md (and deletes ba.md, whose
+    # decomposition flow is gone, so it has no check). Accept either name
+    # while cfgms develop can be in either state; drop the tech-lead.md
+    # fallback once techlead.md is on develop. Neither file present fails.
+    if [[ -f "$REPO_ROOT/.claude/agents/techlead.md" ]]; then
+        _check_agent_spec "$REPO_ROOT/.claude/agents/techlead.md"        "techlead.md"
+    else
+        _check_agent_spec "$REPO_ROOT/.claude/agents/tech-lead.md"       "tech-lead.md"
+    fi
 }
 
 # ===========================================================================

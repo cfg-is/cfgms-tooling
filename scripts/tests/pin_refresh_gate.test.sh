@@ -1,6 +1,13 @@
 #!/usr/bin/env bash
-# Tests for the PO pin-refresh gate (po.md Step 1.6) against the real
+# Tests for the orchestrator pin-refresh gate against the real
 # dependency-pin-check.yml issue-creation/comment logic (Issue #4468).
+#
+# The gate was po.md Step 1.6; cfgms PR 6539 deletes po.md and moves it to the
+# "## Weekly pin refresh" section of .claude/commands/orc.md, where the
+# last_processed filter also counts only markers from OWNER / MEMBER /
+# COLLABORATOR authors (so an outside commenter cannot fake a processed run).
+# The test reads po.md when it exists, else orc.md, and holds the expected
+# expressions for each file. Drop the po.md branch once PR 6539 is on develop.
 #
 # Bug: the workflow's create-issue branch put its findings only in the new
 # issue's BODY and posted no comment, while the gate's jq filter (po.md Step
@@ -14,17 +21,26 @@
 # (from the workflow YAML, not a reimplementation) and runs it against a fake
 # `gh` that records issue/comment state to disk, so the real fix is what's
 # under test — not a copy of it that could silently drift. It then evaluates
-# the gate's own jq filter, copied here from po.md with a drift guard, against
-# that recorded state.
+# the gate's own jq filter, copied here from the gate file with a drift guard,
+# against that recorded state.
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
 WORKFLOW="${REPO_ROOT}/.github/workflows/dependency-pin-check.yml"
-POMD="${REPO_ROOT}/.claude/agents/po.md"
+# Drop the po.md branch once cfgms PR 6539 (which deletes po.md) is on develop.
+GATE_FILE="${REPO_ROOT}/.claude/agents/po.md"
+GATE_FORM="po"
+if [[ ! -f "$GATE_FILE" ]]; then
+  GATE_FILE="${REPO_ROOT}/.claude/commands/orc.md"
+  GATE_FORM="orc"
+fi
 
 [[ -f "$WORKFLOW" ]] || { printf 'FAIL: workflow not found at %s\n' "$WORKFLOW" >&2; exit 1; }
-[[ -f "$POMD" ]] || { printf 'FAIL: po.md not found at %s\n' "$POMD" >&2; exit 1; }
+[[ -f "$GATE_FILE" ]] || { printf 'FAIL: gate file not found (neither po.md nor orc.md): %s\n' "$GATE_FILE" >&2; exit 1; }
+if [[ "$GATE_FORM" == "orc" ]] && ! grep -qF '## Weekly pin refresh' "$GATE_FILE"; then
+  printf 'FAIL: "## Weekly pin refresh" section not found in %s\n' "$GATE_FILE" >&2; exit 1
+fi
 
 fail=0; ran=0
 check() {  # check <desc> <actual> <expected>
@@ -46,25 +62,30 @@ check_contains() {  # check_contains <desc> <haystack> <needle>
 echo ""
 echo "pin_refresh_gate.test.sh"
 
-# --- Extract the gate's own jq filter from po.md, verbatim ---------------------
-# Guard against silent drift: if po.md's documented filter changes, these
-# literal substrings must change too, or this test is no longer testing the
-# real gate.
+# --- The gate's own jq filter, verbatim from the gate file --------------------
+# Guard against silent drift: if the documented filter changes, these literal
+# substrings must change too, or this test is no longer testing the real gate.
+# A missing expression fails the whole suite: the rest would test nothing.
 LATEST_CHECK_EXPR='[.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""'
-LAST_PROCESSED_EXPR='[.comments[] | select(.body|test("po-pin-refresh")) | .createdAt] | last // ""'
+if [[ "$GATE_FORM" == "po" ]]; then
+  LAST_PROCESSED_EXPR='[.comments[] | select(.body|test("po-pin-refresh")) | .createdAt] | last // ""'
+else
+  LAST_PROCESSED_EXPR='[.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body|test("po-pin-refresh")) | .createdAt] | last // ""'
+fi
 GATE_FILTER="{latest_check: (${LATEST_CHECK_EXPR}), last_processed: (${LAST_PROCESSED_EXPR})}"
+GATE_NAME="$(basename "$GATE_FILE")"
 
 ran=$((ran + 1))
-if grep -qF "$LATEST_CHECK_EXPR" "$POMD"; then
-  printf '  ok    latest_check expression matches po.md verbatim\n'
+if grep -qF "$LATEST_CHECK_EXPR" "$GATE_FILE"; then
+  printf '  ok    latest_check expression matches %s verbatim\n' "$GATE_NAME"
 else
-  printf '  FAIL  latest_check expression has drifted from po.md Step 1.6\n'; fail=$((fail + 1))
+  printf 'FAIL: latest_check expression not found verbatim in %s\n' "$GATE_FILE" >&2; exit 1
 fi
 ran=$((ran + 1))
-if grep -qF "$LAST_PROCESSED_EXPR" "$POMD"; then
-  printf '  ok    last_processed expression matches po.md verbatim\n'
+if grep -qF "$LAST_PROCESSED_EXPR" "$GATE_FILE"; then
+  printf '  ok    last_processed expression matches %s verbatim\n' "$GATE_NAME"
 else
-  printf '  FAIL  last_processed expression has drifted from po.md Step 1.6\n'; fail=$((fail + 1))
+  printf 'FAIL: last_processed expression not found verbatim in %s\n' "$GATE_FILE" >&2; exit 1
 fi
 
 # --- Extract the real issue-creation/comment bash from the workflow ------------
@@ -131,7 +152,8 @@ case "$cmd $sub" in
     n=$(wc -l < "$STATE/issues/$num/comments.jsonl" 2>/dev/null || echo 0)
     ts=$(printf '2026-10-%02dT00:00:00Z' "$((n + 1))")
     jq -nc --arg body "$body" --arg ts "$ts" \
-      '{author:{login:"github-actions"}, body:$body, createdAt:$ts}' \
+      --arg login "${GH_FAKE_LOGIN:-github-actions}" --arg assoc "${GH_FAKE_ASSOC:-NONE}" \
+      '{author:{login:$login}, authorAssociation:$assoc, body:$body, createdAt:$ts}' \
       >> "$STATE/issues/$num/comments.jsonl"
     ;;
   "issue view")
@@ -159,8 +181,9 @@ gate_view() {  # gate_view <state_dir> <issue_num>
     gh issue view "$2" --repo cfg-is/cfgms --json comments --jq "$GATE_FILTER"
 }
 
-post_marker_comment() {  # post_marker_comment <state_dir> <issue_num>
-  GH_FAKE_STATE="$1" PATH="$FAKE_BIN:$PATH" \
+post_marker_comment() {  # post_marker_comment <state_dir> <issue_num> [<authorAssociation>]
+  # A maintainer posts the marker after processing a run (MEMBER by default).
+  GH_FAKE_STATE="$1" PATH="$FAKE_BIN:$PATH" GH_FAKE_LOGIN="maintainer" GH_FAKE_ASSOC="${3:-MEMBER}" \
     bash -c 'printf "%s" "$1" | gh issue comment "$2" --repo cfg-is/cfgms --body-file -' \
     _ "<!-- po-pin-refresh -->
 Processed weekly pin check." "$2"
@@ -230,6 +253,38 @@ if [[ -n "$latest4" && ( -z "$last4" || "$latest4" > "$last4" ) ]]; then
 else
   printf '  FAIL  gate would miss a newer weekly check (latest_check=%s last_processed=%s)\n' "$latest4" "$last4"
   fail=$((fail + 1))
+fi
+
+# === orc.md form: a marker counts only from a maintainer (anti-spoof) =========
+if [[ "$GATE_FORM" == "orc" ]]; then
+  STATE5="$TMP/state5"
+  mkdir -p "$STATE5"
+  run_snippet "- **foo**: pinned \`v1\`, latest \`v2\`\n" "$STATE5" >/dev/null
+  for assoc in CONTRIBUTOR NONE FIRST_TIME_CONTRIBUTOR; do
+    post_marker_comment "$STATE5" 1 "$assoc" >/dev/null
+  done
+  result5=$(gate_view "$STATE5" 1)
+  last5=$(printf '%s' "$result5" | jq -r '.last_processed')
+  check "orc form: markers from non-member authors do not count as processed" "$last5" ""
+  latest5=$(printf '%s' "$result5" | jq -r '.latest_check')
+  ran=$((ran + 1))
+  if [[ -n "$latest5" && ( -z "$last5" || "$latest5" > "$last5" ) ]]; then
+    printf '  ok    orc form: gate still runs after only non-member markers\n'
+  else
+    printf '  FAIL  orc form: a non-member marker suppressed the gate (latest_check=%s last_processed=%s)\n' "$latest5" "$last5"
+    fail=$((fail + 1))
+  fi
+  post_marker_comment "$STATE5" 1 MEMBER >/dev/null
+  last6=$(gate_view "$STATE5" 1 | jq -r '.last_processed')
+  check_nonempty "orc form: a MEMBER marker counts as processed" "$last6"
+  STATE6="$TMP/state6"
+  mkdir -p "$STATE6"
+  run_snippet "- **foo**: pinned \`v1\`, latest \`v2\`\n" "$STATE6" >/dev/null
+  for assoc in OWNER COLLABORATOR; do
+    post_marker_comment "$STATE6" 1 "$assoc" >/dev/null
+  done
+  last7=$(gate_view "$STATE6" 1 | jq -r '.last_processed')
+  check_nonempty "orc form: OWNER and COLLABORATOR markers count as processed" "$last7"
 fi
 
 echo ""

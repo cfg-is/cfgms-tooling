@@ -233,8 +233,8 @@ CYCLE_DIR="${CFGMS_CYCLE_DIR:-${CACHE_DIR}/cycles}"
 # The open-cycle pointer is PER SESSION, not per host.
 #
 # It used to be a single "${CYCLE_DIR}/current". More than one PO session runs
-# on a host routinely -- a cron/pipeline cycle alongside a long-lived
-# `cfg-agent-live-po` container, or two cycles the founder starts back to back
+# on a host routinely -- an orchestrator cycle alongside a long-lived
+# interactive session (once the `cfg-agent-live-po` container), or two cycles the founder starts back to back
 # -- and one pointer cannot name two open cycles. Observed 2026-09-05: cycle B
 # started 83s after cycle A, overwrote the pointer, absorbed A's remaining
 # steps into B's manifest, and then B's cycle-end `rm -f`'d the pointer, so A's
@@ -576,7 +576,7 @@ PYEOF
 }
 
 # ── Shared claim / routing helpers ──────────────────────────────────────────
-# The pipeline can run `/po cron` on MORE THAN ONE host concurrently, including
+# The pipeline can run `/orc` on MORE THAN ONE host concurrently, including
 # homogeneous (e.g. multiple Linux) hosts. Cross-host mutual exclusion is provided
 # by a distributed lease (an atomic git ref — see pipeline-helper.sh lease-*),
 # acquired on the work unit BEFORE any side effect. The lease is the hard
@@ -1319,7 +1319,7 @@ case "$cmd" in
   dispatch)
     DISPATCH_RECOVER=0
     if [[ "${1:-}" == "--recover" ]]; then
-      # Stalled-dispatch recovery (po.md Step 6a): the story is still In
+      # Stalled-dispatch recovery: the story is still In
       # Progress but nothing works on it. The unfinished-run gate, the
       # duplicate-PR gate and the story lease below must all pass first.
       DISPATCH_RECOVER=1
@@ -2465,8 +2465,8 @@ except OSError as e:
   cycle-start)
     # Opens a new per-cycle manifest (Issue #3053) so step attribution below
     # has a boundary to bucket against. Bracketing only -- does not change
-    # cron orchestration; po.md's §4.0 Pre-Flight calls this as its first
-    # action, §4.1 Step 10 calls cycle-end as its last. Never fails the
+    # orchestration; orc.md's cycle calls this as its first action
+    # (`cycle-start orc`) and calls cycle-end as its last. Never fails the
     # caller: measurement infra must not be able to block a cron cycle.
     mode="${1:-cron}"
     if ! mkdir -p "$CYCLE_DIR" 2>/dev/null; then
@@ -2486,7 +2486,7 @@ path, cycle_id, mode, session, ts, host = sys.argv[1:7]
 manifest = {
     "cycle_id": cycle_id, "mode": mode, "session": session, "host": host,
     "start": ts, "end": None, "steps": [], "leases": [], "containers": [],
-    # Nested Agent/Skill spawns (Tech Lead, BA, pin-refresh-runner,
+    # Nested Agent/Skill spawns (techlead, pin-refresh-runner,
     # pipeline-sweep-runner, reviewers ...) with their roles. Filled at
     # cycle-end from the session's own transcript rows -- see the cycle-end
     # case below for why the agent is not asked to declare them.
@@ -2517,7 +2517,7 @@ PYEOF
     # cycle's #3052 dispatch-ledger launches/exits so "containers launched by
     # mode with names" doesn't re-implement container tracking.
     #
-    # Nested agents (Tech Lead, BA, pin-refresh-runner, pipeline-sweep-runner,
+    # Nested agents (techlead, pin-refresh-runner, pipeline-sweep-runner,
     # reviewers) are spawned by the ORCHESTRATOR's Agent/Skill tool calls, not
     # by this script, so there is no shell boundary to hook. They are read out
     # of the session transcript instead (token_report.py's
