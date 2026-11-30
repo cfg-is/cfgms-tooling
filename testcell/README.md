@@ -147,7 +147,9 @@ Prometheus --http--> 127.0.0.1:<port>/scrape/<node> --https + observer key--> <n
   refused.
 - **Credential.** It reads the credential once, from the Windows Credential Manager
   (`{"windows_target": NAME}`) or from `$CREDENTIALS_DIRECTORY` under a systemd
-  `LoadCredentialEncrypted=` unit (`{"systemd_credential": NAME}`).
+  `LoadCredentialEncrypted=` unit (`{"systemd_credential": NAME}`). The loader is
+  `credstore.py`, shared with the load driver's grant credential (`load/README.md`
+  has the storing commands for both platforms).
 - **Requests.** It answers only `GET /scrape/<node>` for the configured nodes. It
   forwards to the fixed signals path with the controller CA pinned, refuses redirects,
   and passes an upstream refusal through as a status without its body.

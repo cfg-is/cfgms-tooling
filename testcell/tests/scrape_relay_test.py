@@ -40,6 +40,17 @@ BASE = {
 }
 
 
+def put_cred(d, data):
+    """A credential as systemd delivers it: an owner-only file (0600 here, 0400 from
+    systemd) in a directory nobody can write to (0500). The shared reader refuses a
+    group- or world-readable file and a writable directory."""
+    os.chmod(d, 0o700)
+    p = Path(d, "observer-key")
+    p.write_bytes(data.encode() if isinstance(data, str) else data)
+    os.chmod(p, 0o600)
+    os.chmod(d, 0o500)
+
+
 def cfg(**over):
     d = json.loads(json.dumps(BASE))
     d.update(over)
@@ -80,17 +91,17 @@ class ValidateTests(unittest.TestCase):
 class CredentialTests(unittest.TestCase):
     def test_systemd_credential(self):
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "observer-key").write_text(KEY + "\n")
+            put_cred(d, KEY + "\n")
             self.assertEqual(relay.load_key(("systemd_credential", "observer-key"), {"CREDENTIALS_DIRECTORY": d}), KEY)
 
     def test_missing_directory_or_bad_value(self):
         with self.assertRaises(relay.RelayError):
             relay.load_key(("systemd_credential", "observer-key"), {})
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "observer-key").write_text("short")
+            put_cred(d, "short")
             with self.assertRaises(relay.RelayError):
                 relay.load_key(("systemd_credential", "observer-key"), {"CREDENTIALS_DIRECTORY": d})
-            Path(d, "observer-key").write_text("a" * 30 + " " + "b" * 10)
+            put_cred(d, "a" * 30 + " " + "b" * 10)
             with self.assertRaises(relay.RelayError):
                 relay.load_key(("systemd_credential", "observer-key"), {"CREDENTIALS_DIRECTORY": d})
 
@@ -98,7 +109,7 @@ class CredentialTests(unittest.TestCase):
         with self.assertRaises(relay.RelayError):
             relay.load_key(("windows_target", "x"), {}, platform="linux")
         with tempfile.TemporaryDirectory() as d:
-            Path(d, "observer-key").write_bytes(b"\xff\xfe" + b"\x00" * 40)
+            put_cred(d, b"\xff\xfe" + b"\x00" * 40)
             with self.assertRaises(relay.RelayError):
                 relay.load_key(("systemd_credential", "observer-key"), {"CREDENTIALS_DIRECTORY": d})
 
