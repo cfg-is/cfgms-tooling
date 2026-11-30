@@ -72,6 +72,15 @@ PROTECTED_GLOBS = (
     "docs/CODEOWNERS",
 )
 
+#: The only protected paths that an owner run's `## Files In Scope` section
+#: can unlock (design §7): the repository-root dependency manifests, exact
+#: paths. A dependency-bump issue lists them there. Every other protected path
+#: (`.claude/**`, `.github/**`, `Makefile`, `scripts/complexity/**`, the gate
+#: scripts) is unlocked only by `## Protected Paths`. Files In Scope is in
+#: every fix issue, also one that began as an owner's own follow-up draft, so
+#: an owner must not be able to change the rules it runs under through it.
+FILES_IN_SCOPE_UNLOCKS = ("go.mod", "go.sum", "web/package.json", "web/package-lock.json")
+
 #: Root of the Makefile target graph whose recipes name gate scripts: the
 #: target the validator runs (it reaches test-commit and everything else).
 GATE_ROOTS = ("test-agent-complete",)
@@ -435,16 +444,19 @@ def _symlink_escapes(link_path, target):
 PROTECTED_REASON = "protected path not listed in the story's Files In Scope"
 
 
+def normalize_allow_path(path):
+    """An allowlist entry as `filter_entries` compares it: stripped, with each
+    leading `./` removed (`./go.mod` is `go.mod`)."""
+    a = (path or "").strip()
+    while a.startswith("./"):
+        a = a[2:]
+    return a
+
+
 def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS,
                    protected_reason=PROTECTED_REASON):
     """§6.2 filters. Returns a list of Violation."""
-    allow = set()
-    for a in allowlist:
-        a = (a or "").strip()
-        while a.startswith("./"):
-            a = a[2:]
-        if a:
-            allow.add(a)
+    allow = {a for a in (normalize_allow_path(x) for x in allowlist) if a}
     violations = []
     for e in entries:
         p = e.path

@@ -203,7 +203,11 @@ test_epic_prompt_content() {
     for needle in "\`/memory/\` takes only Markdown notes (\`.md\` files)" \
                   "Never save a patch, a diff, code, a claim file or any other file there" \
                   "Unfinished work stays in \`/workspace\`" \
-                  "under \`## Protected Paths\` or under \`## Files In Scope\`" \
+                  "exact path, in backticks, under \`## Protected Paths\`" \
+                  "only the root dependency manifests \`go.mod\`, \`go.sum\`, \`web/package.json\` and \`web/package-lock.json\` are allowed" \
+                  "every other protected path listed there stays refused" \
+                  "a bare \`- go.mod\` with no backticks is not read" \
+                  "\`CODEOWNERS\` can never be allowed" \
                   "a later edit of the issue does not add to it" \
                   "A glob or a directory in those sections allows nothing"; do
         assert_contains "$flat" "$needle" "epic prompt (notes, protected paths): $needle"

@@ -31,6 +31,8 @@ import supervisor  # noqa: E402
 
 #: A story-shaped issue (create-story, create-fix-issue, a pin issue): its
 #: files are under Files In Scope, and it has no Protected Paths section.
+#: Files In Scope unlocks only the root dependency manifests: `Makefile` and
+#: `.claude/settings.json` listed here stay refused.
 STORY_BODY = """## Summary
 Bump a dependency pin.
 
@@ -38,7 +40,24 @@ Bump a dependency pin.
 - `go.mod`
 - `go.sum`
 - `src/a.go`
+- `Makefile`
+- `.claude/settings.json`
 """
+
+#: Protected paths that are not dependency manifests: Files In Scope never
+#: unlocks them; only `## Protected Paths` does.
+RULE_PATHS = (".claude/settings.json", ".claude/agents/owner.md", ".claude/hooks/x.sh",
+              ".github/workflows/ci.yml", "Makefile", "scripts/complexity/manifest.json")
+#: The root dependency manifests: Files In Scope unlocks exactly these.
+MANIFESTS = ("go.mod", "go.sum", "web/package.json", "web/package-lock.json")
+
+
+def _section(name, paths):
+    return f"## {name}\n" + "".join(f"- `{p}`\n" for p in paths)
+
+
+def _added(path):
+    return snapshot.Entry("000000", "100644", "0" * 40, "3" * 40, "A", path)
 
 
 class TestEpicRun(EpicRunCase):
@@ -366,17 +385,22 @@ class TestRefusals(EpicCase):
         self.f.gh(st)
         self.f.plan({"owner": [
             [write("go.mod", "module example.com/y\n"), write("go.sum", "example.com/z v1 h1:x\n"),
-             write("Makefile", "all:\n\t@echo owned\n"), submit(1, expect=1)],
+             write("Makefile", "all:\n\t@echo owned\n"),
+             write(".claude/settings.json", "{}\n"), submit(1, expect=1)],
             [],
         ]})
         self.launch()
         rc, out = self.finish()
         self.assertEqual(rc, 1, out)
+        # only the protected paths the run unlocked: not src/a.go (not
+        # protected), not Makefile or .claude/settings.json (listed, but Files
+        # In Scope unlocks only the dependency manifests)
         session = json.loads((self.run_dir / "context" / "session.json").read_text())
-        self.assertEqual(session["protected_paths"], ["go.mod", "go.sum", "src/a.go"])
+        self.assertEqual(session["protected_paths"], ["go.mod", "go.sum"])
         rej = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
-        self.assertIn("`Makefile`: " + epic.PROTECTED_REASON, rej)   # not listed: refused
-        self.assertNotIn("go.mod", rej)                             # listed: allowed
+        self.assertIn("`Makefile`: " + epic.PROTECTED_REASON, rej)
+        self.assertIn("`.claude/settings.json`: " + epic.PROTECTED_REASON, rej)
+        self.assertNotIn("go.mod", rej)                             # a manifest: allowed
         self.assertNotIn("go.sum", rej)
 
     def test_a_pin_slice_listed_in_files_in_scope_is_published(self):
@@ -911,36 +935,75 @@ class TestParts(unittest.TestCase):
         def allow(body):
             return epic.protected_allowlist(str(TOOLING), body)
         self.assertEqual(allow("## Goal\nx\n\n## Protected Paths\n- `go.mod`\n"), ["go.mod"])
-        self.assertEqual(allow(STORY_BODY), ["go.mod", "go.sum", "src/a.go"])
+        self.assertEqual(allow(STORY_BODY), ["go.mod", "go.sum"])
         both = ("## Protected Paths\n- `go.mod`\n- `Makefile`\n\n"
-                "## Files In Scope\n- `go.sum`\n- `go.mod`\n")
+                "## Files In Scope\n- `go.sum`\n- `./go.mod`\n- `.github/workflows/ci.yml`\n")
         self.assertEqual(allow(both), ["Makefile", "go.mod", "go.sum"])   # each path once
         self.assertEqual(allow("## Goal\nnothing protected\n"), [])
         self.assertEqual(allow(""), [])
-        # the Files In Scope half is the story flow's own result
-        for body in (STORY_BODY, both, "## Files In Scope\n- `.github/workflows/ci.yml`\n"):
+        # the Files In Scope half is the story flow's own parse, cut to the manifests
+        for body in (STORY_BODY, both):
             story = supervisor.scope_allowlist(str(TOOLING), body)
             self.assertTrue(story)
             for path in story:
-                self.assertIn(path, allow(body))
+                norm = snapshot.normalize_allow_path(path)
+                if norm in MANIFESTS:
+                    self.assertIn(norm, allow(body))
+        # unprotected paths are not listed: the list is what the run unlocked
+        self.assertEqual(allow("## Protected Paths\n- `src/a.go`\n- `go.mod`\n"), ["go.mod"])
+
+    def test_files_in_scope_unlocks_only_the_root_dependency_manifests(self):
+        self.assertEqual(tuple(snapshot.FILES_IN_SCOPE_UNLOCKS), MANIFESTS)
+        body = _section("Files In Scope", RULE_PATHS + MANIFESTS)
+        # the parser reads every one of them: the limit, not the parser, refuses
+        self.assertEqual(sorted(supervisor.scope_allowlist(str(TOOLING), body)),
+                         sorted(RULE_PATHS + MANIFESTS))
+        allow = epic.protected_allowlist(str(TOOLING), body)
+        self.assertEqual(sorted(allow), sorted(MANIFESTS))
+        got = {v.path: v.reason for v in snapshot.filter_entries(
+            None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
+            protected_reason=epic.PROTECTED_REASON)}
+        self.assertEqual(got, {p: epic.PROTECTED_REASON for p in RULE_PATHS})
+        # `./go.mod` is go.mod; a go.mod in another directory is not protected
+        # at all (PROTECTED_GLOBS names the root one), so it is not listed
+        self.assertEqual(epic.protected_allowlist(
+            str(TOOLING), _section("Files In Scope", ["./go.mod", "./web/package.json", "sub/go.mod"])),
+            ["go.mod", "web/package.json"])
+        self.assertFalse(snapshot.is_protected("sub/go.mod", snapshot.PROTECTED_GLOBS))
+        # a gate script is unlocked by Protected Paths only
+        gate = ["scripts/check-x.sh"]
+        self.assertEqual(epic.protected_allowlist(
+            str(TOOLING), _section("Files In Scope", gate), extra_protected=gate), [])
+        self.assertEqual(epic.protected_allowlist(
+            str(TOOLING), _section("Protected Paths", gate), extra_protected=gate), gate)
+
+    def test_protected_paths_still_unlocks_every_listed_protected_path(self):
+        body = _section("Protected Paths", RULE_PATHS + MANIFESTS)
+        allow = epic.protected_allowlist(str(TOOLING), body)
+        self.assertEqual(sorted(allow), sorted(RULE_PATHS + MANIFESTS))
+        self.assertEqual(snapshot.filter_entries(
+            None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
+            protected_reason=epic.PROTECTED_REASON), [])
+
+    def test_some_protected_paths_can_never_be_unlocked_and_a_bare_root_path_is_not_read(self):
+        never = (".gitignore", ".gitattributes", ".gitmodules", "CODEOWNERS", "docs/CODEOWNERS")
+        for name in ("Protected Paths", "Files In Scope"):
+            self.assertEqual(epic.protected_allowlist(str(TOOLING), _section(name, never)), [])
+            # without backticks a root file name is not read
+            self.assertEqual(epic.protected_allowlist(
+                str(TOOLING), f"## {name}\n- go.mod\n- go.sum\n"), [])
 
     def test_files_in_scope_cannot_allow_a_glob_a_directory_git_a_gitlink_or_a_credential(self):
         body = ("## Files In Scope\n- `.github/**`\n- `.github/workflows/`\n"
                 "- `.git/hooks/pre-push.sh`\n- `.claude/tooling`\n- `.netrc`\n- `deploy/id_rsa`\n")
-        allow = epic.protected_allowlist(str(TOOLING), body)
-        self.assertIn(".git/hooks/pre-push.sh", allow)          # the parser takes it ...
-        for entry in (".github/**", ".github/workflows/", ".github/workflows"):
-            self.assertNotIn(entry, allow)
-        # ... and a parser that took every listed path still gives no way past
-        # the separate checks: they run before the allowlist.
-        allow = list(allow) + [".github/**", ".github/workflows/", ".claude/tooling", ".netrc",
-                               "deploy/id_rsa"]
-
-        def added(path):
-            return snapshot.Entry("000000", "100644", "0" * 40, "3" * 40, "A", path)
-        entries = [added(".github/workflows/ci.yml"), added(".git/hooks/pre-push.sh"),
+        self.assertEqual(epic.protected_allowlist(str(TOOLING), body), [])
+        # ... and an allowlist that named every listed path still gives no way
+        # past the separate checks: they run before the allowlist.
+        allow = [".github/**", ".github/workflows/", ".git/hooks/pre-push.sh", ".claude/tooling",
+                 ".netrc", "deploy/id_rsa"]
+        entries = [_added(".github/workflows/ci.yml"), _added(".git/hooks/pre-push.sh"),
                    snapshot.Entry("160000", "160000", "1" * 40, "2" * 40, "M", ".claude/tooling"),
-                   added(".netrc"), added("deploy/id_rsa")]
+                   _added(".netrc"), _added("deploy/id_rsa")]
         got = {v.path: v.reason for v in snapshot.filter_entries(
             None, entries, allow, protected_reason=epic.PROTECTED_REASON)}
         self.assertEqual(got, {

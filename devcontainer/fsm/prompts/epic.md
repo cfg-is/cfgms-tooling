@@ -89,13 +89,19 @@ validated at once on top of slice `m`, and published after slice `m` merges.
 
 Protected paths (`Makefile`, `.github/**`, `.claude/**`, `go.mod`, `go.sum`,
 and the others the filter knows) may change only when `spec.md` lists the
-exact path under `## Protected Paths` or under `## Files In Scope`.
-`/fsm/context/session.json` has the list as `protected_paths`. It was read
-when the run started and does not change while the run lives: a later edit
-of the issue does not add to it. A glob or a directory in those sections
-allows nothing. Paths under `.git`, submodule changes and credential-like
-file names are refused even when listed. A protected change that the list
-does not allow is refused at the copy: leave it out, or take it to the judge.
+exact path, in backticks, under `## Protected Paths`. Under
+`## Files In Scope`, only the root dependency manifests `go.mod`, `go.sum`,
+`web/package.json` and `web/package-lock.json` are allowed; every other
+protected path listed there stays refused.
+`/fsm/context/session.json` has the allowed protected paths as
+`protected_paths`. It was read when the run started and does not change
+while the run lives: a later edit of the issue does not add to it. A glob or
+a directory in those sections allows nothing, and a bare `- go.mod` with no
+backticks is not read. `.gitignore`, `.gitattributes`, `.gitmodules` and
+`CODEOWNERS` can never be allowed. Paths under `.git`, submodule changes and
+credential-like file names are refused even when listed. A protected change
+that the list does not allow is refused at the copy: leave it out, or take
+it to the judge.
 
 The same slice number again is a new round of that slice. A slice has 3
 rounds. A slice that uses all of them stops the whole epic, so check your work
