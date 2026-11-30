@@ -316,6 +316,67 @@ def main() -> int:
         check(toolchain["kind"] == "lockstep",
               "the Go version stays a single lockstep pin")
 
+        print("same tag, different digest (#76)")
+        check(dp.report_tag_digest_drift(
+                  dp.discover_base_images(root) + gpins) == [],
+              "a fixture with one digest per tag reports no drift")
+        tdir = root / ".claude/tooling/devcontainer"
+        tdir.mkdir(parents=True)
+        (tdir / "Dockerfile").write_text(
+            "FROM ghcr.io/cfg-is/ci-mirror/golang:1.26.5@sha256:" + "9" * 64 + " AS b\n"
+            "FROM alpine:3.23@sha256:" + "c" * 64 + "\n"
+        )
+        dpins = dp.discover_golang_digests(root)
+        drift = dp.report_tag_digest_drift(dpins + dp.discover_base_images(root))
+        check(len(drift) == 1 and drift[0]["package"] == "golang"
+              and drift[0]["tag"] == "1.26.5"
+              and drift[0]["digests"] == sorted(["sha256:" + "a" * 64, "sha256:" + "9" * 64]),
+              "same golang tag at two digests is reported once", f"saw {drift}")
+        check({l["file"] for l in drift[0]["locations"]}
+              == {"Dockerfile.test-runner", ".claude/tooling/devcontainer/Dockerfile"},
+              "drift names both files", f"saw {drift[0]['locations']}")
+        dpb = {p["digest"]: p for p in dpins if p["tag"] == "1.26.5"}
+        check(dpb["sha256:" + "9" * 64]["same_tag_other_digests"] == ["sha256:" + "a" * 64],
+              "each drifting pin lists the other digest")
+        check(not any(d["package"] == "alpine" for d in drift),
+              "an image at one digest in two files is not drift")
+        run = subprocess.run([sys.executable, str(_HERE / "discover-pins.py")],
+                             cwd=root, capture_output=True, text=True)
+        out_pins = json.loads(run.stdout) if run.returncode == 0 else []
+        check(run.returncode == 0
+              and "WARNING same image tag, different digest: golang:1.26.5" in run.stderr
+              and ".claude/tooling/devcontainer/Dockerfile:1" in run.stderr,
+              "the script prints the drift WARNING on stderr", f"saw {run.stderr!r}")
+        check(any(p.get("same_tag_other_digests") for p in out_pins
+                  if p.get("package") == "golang"),
+              "the script's JSON carries same_tag_other_digests")
+        (tdir / "Dockerfile").unlink()
+        run = subprocess.run([sys.executable, str(_HERE / "discover-pins.py")],
+                             cwd=root, capture_output=True, text=True)
+        check(run.returncode == 0 and "WARNING same image tag" not in run.stderr,
+              "no drift, no WARNING", f"saw {run.stderr!r}")
+        tdir.rmdir()
+        (root / ".claude/tooling").rmdir()
+        (root / ".claude").rmdir()
+
+        print("checkout under a directory named like a vendor dir (#76)")
+        with tempfile.TemporaryDirectory() as wt:
+            wroot = Path(wt) / "worktrees" / "x"
+            wroot.mkdir(parents=True)
+            (wroot / "Dockerfile.test-runner").write_text("FROM alpine:3.23@sha256:" + "c" * 64 + "\n")
+            (wroot / "node_modules").mkdir()
+            (wroot / "node_modules" / "Dockerfile").write_text("FROM alpine:3.23\n")
+            (wroot / "s.ps1").write_text("# x\n")
+            (wroot / "node_modules" / "x.ps1").write_text("# x\n")
+            nested = wroot / ".claude" / "worktrees" / "y"
+            nested.mkdir(parents=True)
+            (nested / "Dockerfile").write_text("FROM alpine:3.23\n")
+            (nested / "n.ps1").write_text("# x\n")
+            check([f.name for f in dp.all_dockerfiles(wroot)] == ["Dockerfile.test-runner"],
+                  "a checkout under worktrees/ keeps its Dockerfiles; node_modules and a worktree below the root are still dropped")
+            check([f.name for f in dp.all_ps1_files(wroot)] == ["s.ps1"],
+                  "a checkout under worktrees/ keeps its PowerShell files")
+
         print("claude-code-cli exemption (#4473)")
         check(not hasattr(dp, "discover_claude_code_cli"),
               "Claude Code CLI has no discoverer — it is exempt from pin "
