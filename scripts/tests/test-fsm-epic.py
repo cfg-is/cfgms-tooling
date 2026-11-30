@@ -909,6 +909,40 @@ class TestRefusals(EpicCase):
         self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
                          [[901]])
 
+    def test_a_marked_line_that_repeats_its_number_does_not_defer_the_owner(self):
+        """cfg-is/cfgms issue 6548's line form (cfgms-tooling issue 78), a
+        repeat in backticks, and the number on two marked lines: no hold,
+        a `file_overlap_with` note."""
+        for deps in ("- #901 — file-conflict: both stories edit `src/a.go` (and #901 also edits `b_test.go`)",
+                     "- #901 — file-conflict: see `#901`",
+                     "- #901 — file-conflict: a.go\n- #901 — file-conflict: b.go"):
+            with self.subTest(deps=deps):
+                self._reset_runs()
+                self.with_dependencies(deps, issues={901: ("OPEN", "")})
+                self.launch_with_lease({"FSM_FAKE_PQ_UPDATE_FAIL": "In Progress"})
+                rc, out = self.finish()
+                self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+                self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+                self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                                 [[901]])
+
+    def test_a_different_number_on_a_marked_line_defers_on_that_number(self):
+        for deps, blocked in (("- #901 — file-conflict: overlaps #902", [902]),
+                              # 902 also has its own marked line: still held
+                              ("- #901 — file-conflict: overlaps #902\n- #902 — file-conflict: b.go", [902]),
+                              ("- #901 — file-conflict: a.go\n- #901 — needs the API", [901]),
+                              # the marked number as a cross-repo reference: held
+                              ("- #901 — file-conflict: see cfg-is/cfgms-tooling#901", [901])):
+            with self.subTest(deps=deps):
+                self._reset_runs()
+                self.with_dependencies(deps, issues={901: ("OPEN", ""), 902: ("OPEN", "")})
+                self.launch_with_lease({})
+                rc, out = self.finish()
+                self.assertEqual(rc, 0, out)
+                self.assert_dependency_hold(out, "dependency_open", blocked)
+                overlap = [r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r]
+                self.assertEqual(overlap, [[901]] if blocked == [902] else [])
+
     def test_a_dependency_state_that_cannot_be_read_defers_the_owner(self):
         for env, deps, issues in (({}, "- #905", {}),                      # no such issue or PR
                                   ({"FSM_FAKE_GH_FAIL": "issue-batch"}, "- #901", {901: ("CLOSED", "")})):

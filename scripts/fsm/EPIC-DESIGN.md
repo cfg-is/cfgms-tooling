@@ -746,11 +746,18 @@ owner that wants to leak.
   cycle summary can show that two owners may edit the same files; at launch
   the run writes a `file_overlap_with` note and goes on. The match is strict
   (`FILE_CONFLICT_LINE_RE`, `file_conflict_dep_numbers`): an optional list
-  bullet, the one issue number of the line, a dash or a colon, the word
+  bullet, the marked issue number, a dash or a colon, the word
   `file-conflict` in any case, then only a `:` reason or the end of the
-  line. Not marked, so it holds as `dependency_open`: the marker on another
-  line than the number, a line with two numbers, the number also on an
-  unmarked line, a negated sentence ("#NNN is not a file-conflict"), other
+  line. Other issue references on a marked line: the same number again
+  as a plain `#NNN` (in the reason, in backticks, in parentheses) keeps
+  the mark; a different number holds as an ordering dependency, and the
+  marked number of that line is still file-conflict; the same number as a
+  cross-repo reference (`owner/repo#NNN`) holds. The same number on two
+  marked lines is file-conflict (no line names it as an ordering
+  dependency). Not marked, so it holds as `dependency_open`: the marker on
+  another line than the number, a line that names two numbers before the
+  marker (`#NNN, #MMM — file-conflict`), the number also on an unmarked
+  line, a negated sentence ("#NNN is not a file-conflict"), other
   words (`file conflict`, `file-conflicts`), and a concurrent-edit
   note. A file-conflict edge makes no cycle (also a line that names the
   issue itself). The other dependencies of the same section hold as

@@ -60,8 +60,9 @@ DRAFT_ITEM_RE = re.compile(r"\b(PVTI_[A-Za-z0-9_-]{8,})\b")
 # Strict on purpose: an optional list bullet, the issue number, a dash or colon,
 # then the word `file-conflict` (any case) and only a `:` reason or the end of
 # the line after it. Prose such as "#NNN is not a file-conflict" or
-# "#NNN — file-conflict is not why" does not match. The line must name one
-# issue number only (file_conflict_dep_numbers).
+# "#NNN — file-conflict is not why" does not match. Other issue references on
+# the line: the same number keeps the mark, a different number holds
+# (file_conflict_dep_numbers).
 FILE_CONFLICT_LINE_RE = re.compile(
     r"^\s*(?:[-*+]\s+)?#(\d+)\s*(?:—|–|--?|:)\s*file-conflict\b\s*(?::.*)?$", re.IGNORECASE)
 #: File extensions a `## Files In Scope` declaration may carry, shared by
@@ -2122,24 +2123,42 @@ def extract_scope_paths(section):
 
 def file_conflict_dep_numbers(deps_raw):
     """The issue numbers that the `## Dependencies` text marks as
-    file-overlap only: each line of the text that names a number must be a
-    FILE_CONFLICT_LINE_RE line with that one number. A number that also
-    appears on another line (marked or not), or on a line with a second
-    number, is not marked. Sorted. The story dispatch does not read this
-    (a file-conflict dependency holds a story as before); the owner start
-    does (owner_dependency_hold, owner_file_overlap)."""
+    file-overlap only. A FILE_CONFLICT_LINE_RE line marks its marked number
+    (the number directly before the marker). Every other issue reference on
+    that line is read on its own: a plain `#N` of the same number (for
+    example in the reason, in backticks or in parentheses) keeps the mark;
+    a different number, or the same number written as a cross-repo or other
+    non-plain reference (`repo#N`), is unmarked and holds (fail safe). A
+    number on any line that is not a marked line is unmarked. A number that
+    is unmarked anywhere in the text is not marked; a number named only on
+    marked lines (one or more) is marked. Sorted. The story dispatch does
+    not read this (a file-conflict dependency holds a story as before); the
+    owner start does (owner_dependency_hold, owner_file_overlap)."""
     marked, unmarked = set(), set()
     for line in (deps_raw or "").splitlines():
-        nums = {int(n) for n in ISSUE_NUM_RE.findall(line)}
-        if not nums:
+        refs = list(ISSUE_NUM_RE.finditer(line))
+        if not refs:
             continue
         m = FILE_CONFLICT_LINE_RE.match(line)
-        if m and len(ISSUE_NUM_RE.findall(line)) == 1 and int(m.group(1)) not in marked | unmarked:
-            marked.add(int(m.group(1)))
-        else:
-            unmarked.update(nums)
-            marked -= nums
+        if not m:
+            unmarked.update(int(r.group(1)) for r in refs)
+            continue
+        own = int(m.group(1))
+        marked.add(own)
+        for r in refs:
+            if r.start(1) == m.start(1):
+                continue  # the marked reference itself
+            plain = r.start() == 0 or not _NON_PLAIN_REF_PREFIX.match(line[r.start() - 1])
+            if int(r.group(1)) != own or not plain:
+                unmarked.add(int(r.group(1)))
     return sorted(marked - unmarked)
+
+
+# The character before a `#N` that makes it no plain reference to an issue of
+# this repository (a cross-repo `owner/repo#N`, a word or URL part). On a
+# file-conflict line such a reference of the marked number holds
+# (file_conflict_dep_numbers).
+_NON_PLAIN_REF_PREFIX = re.compile(r"[\w/.#-]")
 
 
 def parse_story(issue):

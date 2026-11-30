@@ -698,7 +698,6 @@ class FileConflictDependencies(unittest.TestCase):
                 "- #50 — needs the API\n- #50 — file-conflict: a.go",     # the number also unmarked
                 "- #50 — file-conflict: a.go\n- #50 — needs the API",     # ... in either order
                 "- #50, #51 — file-conflict: a.go",                        # two numbers, one marker
-                "- #50 — file-conflict: overlaps #51",                     # a second number in the reason
                 "- #50 is not a file-conflict; it builds the API",         # negated sentence
                 "- #50 — not a file-conflict: it builds the API",
                 "- #50 — file-conflict is not why; it builds the API",
@@ -711,6 +710,71 @@ class FileConflictDependencies(unittest.TestCase):
         story = self.pf.parse_story(_deps_issue(44, "- #50, #51 — file-conflict: a.go"))
         h = self.pf.owner_dependency_hold(44, story, {50: "OPEN", 51: "OPEN"})
         self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [50, 51]))
+
+    # cfg-is/cfgms issue 6548's only dependency line (cfgms-tooling issue 78)
+    LINE_6548 = ("- #6518 — file-conflict: both stories edit `features/controller/commands/publisher.go`"
+                 " (and #6518 also edits `publisher_signals_test.go`)")
+
+    def test_the_marked_number_repeated_on_its_line_keeps_the_mark(self):
+        """A marked line whose other references are all the marked number is
+        file-conflict for that number: no hold, reported as overlap."""
+        for deps in (self.LINE_6548,
+                     "- #6518 — file-conflict: see `#6518` for the file list",      # in backticks
+                     "- #6518 — file-conflict: a.go (#6518 also edits b.go)",       # in parentheses
+                     "- #6518 — file-conflict: #6518 edits a.go, #6518 edits b.go"):  # more than once
+            with self.subTest(deps=deps):
+                story = self.pf.parse_story(_deps_issue(44, deps))
+                self.assertEqual(story["file_conflict_deps"], [6518])
+                self.assertIsNone(self.pf.owner_dependency_hold(44, story, {6518: "OPEN"}))
+                self.assertEqual(self.pf.owner_file_overlap(story, {6518: "OPEN"}), [6518])
+
+    def test_a_different_number_on_a_marked_line_holds_on_that_number_only(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: overlaps #51"))
+        self.assertEqual(story["file_conflict_deps"], [50])
+        h = self.pf.owner_dependency_hold(44, story, {50: "OPEN", 51: "OPEN"})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [51]))
+        self.assertEqual(self.pf.owner_file_overlap(story, {50: "OPEN", 51: "OPEN"}), [50])
+        # the different number named on the marked line of another number holds
+        # even when that number has its own marked line
+        story = self.pf.parse_story(_deps_issue(
+            44, "- #50 — file-conflict: overlaps #51\n- #51 — file-conflict: b.go"))
+        self.assertEqual(story["file_conflict_deps"], [50])
+        h = self.pf.owner_dependency_hold(44, story, {50: "OPEN", 51: "OPEN"})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [51]))
+
+    def test_the_marked_number_as_a_cross_repo_reference_holds(self):
+        """`owner/repo#N` is no plain reference to this repository's issue N:
+        on the marked line of N it holds, as before (fail safe)."""
+        for deps in ("- #50 — file-conflict: see cfg-is/cfgms-tooling#50",
+                     "- #50 — file-conflict: see x#50"):
+            with self.subTest(deps=deps):
+                story = self.pf.parse_story(_deps_issue(44, deps))
+                self.assertEqual(story["file_conflict_deps"], [])
+                h = self.pf.owner_dependency_hold(44, story, {50: "OPEN"})
+                self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [50]))
+
+    def test_the_marked_number_on_a_separate_unmarked_line_still_holds(self):
+        for deps in (self.LINE_6548 + "\n- #6518 — needs the API",
+                     "- #6518 — needs the API\n" + self.LINE_6548):
+            with self.subTest(deps=deps):
+                story = self.pf.parse_story(_deps_issue(44, deps))
+                self.assertEqual(story["file_conflict_deps"], [])
+                h = self.pf.owner_dependency_hold(44, story, {6518: "OPEN"})
+                self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [6518]))
+
+    def test_the_same_number_on_two_marked_lines_is_file_conflict(self):
+        """No line names the number as an ordering dependency, so it is
+        file-conflict (an earlier rule held it)."""
+        story = self.pf.parse_story(_deps_issue(
+            44, "- #50 — file-conflict: a.go\n- #50 — file-conflict: b.go"))
+        self.assertEqual(story["file_conflict_deps"], [50])
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {50: "OPEN"}))
+        self.assertEqual(self.pf.owner_file_overlap(story, {50: "OPEN"}), [50])
+
+    def test_a_repeat_of_the_issue_itself_on_its_marked_line_is_no_cycle(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #44 — file-conflict: a.go (#44 also edits b.go)"))
+        self.assertFalse(story["self_dep"])
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {}))
 
     def test_an_open_file_conflict_dependency_is_no_hold_but_is_reported(self):
         story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: both edit a.go\n- #52"))
