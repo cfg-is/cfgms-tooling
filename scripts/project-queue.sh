@@ -288,9 +288,9 @@ query = (
     '...on ProjectV2Item{'
     'id '
     'content{'
-    '...on DraftIssue{title body}'
-    '...on Issue{number title body}'
-    '...on PullRequest{number title body}'
+    '...on DraftIssue{title body updatedAt}'
+    '...on Issue{number title body updatedAt}'
+    '...on PullRequest{number title body updatedAt}'
     '}'
     'fieldValues(first:20){'
     'nodes{'
@@ -331,7 +331,10 @@ print(json.dumps({
     'body': content.get('body', ''),
     'status': status,
     'issue_num': content.get('number', None),
-    'fields': text_fields
+    'fields': text_fields,
+    # The content's last update time (Issue, PullRequest or DraftIssue);
+    # null when the item has no readable content.
+    'updated_at': content.get('updatedAt', None)
 }))
 PYEOF
 }

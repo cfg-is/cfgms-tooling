@@ -130,6 +130,26 @@ merging in GitHub: the queue entry is taken out while the FAIL stands. The
 owner pushes a fix (the new head is reviewed again) or a second account
 releases the head. There is no fix cycle. Tested with stand-ins only; not run yet with a real reviewer.
 
+## Strict filing helpers
+
+A Claude Code permission rule matches a command line by prefix, so a rule
+for `gh issue create --repo <repo>` also admits a later `--repo`, and a rule
+for `pipeline-helper.sh create-fix-issue` also admits `--defer` and
+`--skip-validation`. These two `scripts/pipeline-helper.sh` subcommands accept
+no argument that changes what they do, so they are safe to allow by prefix:
+
+- `create-tooling-issue <title> <body_file>`: exactly two arguments, no flags;
+  creates an issue in `cfg-is/cfgms-tooling` (a constant) and locks it.
+  Output: `CREATED_TOOLING_ISSUE:<number>:<url>`.
+- `file-fix <title> <body_file> [--cap <tag>]...`: `create-fix-issue` with body
+  validation always on; only `--cap` (one tag from the cap vocabulary each) is
+  accepted. Output: as `create-fix-issue` (`CREATED_ISSUE:<item>:#<number>`).
+
+Both refuse, before any network call: a title that is empty, starts with `-`,
+holds a control character or is longer than 256 characters, and a body file
+that starts with `-`, is a symbolic link, is not a regular readable file, is
+empty or is larger than 65536 bytes.
+
 ## Tests
 
 From a cfgms checkout:

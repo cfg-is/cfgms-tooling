@@ -71,6 +71,10 @@ Standalone fix issues (no parent epic):
 Community issues (human-directed, interactive sessions only):
   create-community-issue <title> <body_file>     Create a PUBLIC, UNLOCKED community issue
 
+Strict filing (safe to allow by prefix — no argument can widen what they do):
+  create-tooling-issue <title> <body_file>       Create + lock an issue in cfg-is/cfgms-tooling only; no flags.
+  file-fix <title> <body_file> [--cap <tag>]...  create-fix-issue with validation always on; only --cap allowed.
+
 Lock maintenance (run from the PO cron):
   lock-sweep                                     Lock+internal pipeline PRs; re-lock any unlocked internal issue
 
@@ -83,6 +87,67 @@ Distributed leases (multi-host cron coordination — atomic git-ref lock):
   lease-gc                                       Delete all expired lease refs (run from cleanup-stale)
 USAGE
   exit 1
+}
+
+# ── Strict filing checks (create-tooling-issue, file-fix) ──────────────
+# These two subcommands exist so that one permission rule per subcommand,
+# matched by prefix on the command line, cannot be widened by appending
+# arguments. Every check below runs before any network call.
+
+# The only repository create-tooling-issue writes to. A constant: nothing is
+# read from the environment, the git remote, or the arguments.
+TOOLING_ISSUE_REPO="cfg-is/cfgms-tooling"
+# GitHub rejects issue bodies over 65536 characters; a byte limit at the same
+# number is never looser than that.
+STRICT_BODY_MAX_BYTES=65536
+# GitHub's issue title limit.
+STRICT_TITLE_MAX_CHARS=256
+# cap:* vocabulary, as listed in the cfgms docs/product/roadmap.md
+# "Capability Tags" section. Only file-fix checks against it.
+CAP_VOCABULARY="cms twin dex workflow directory web msp"
+
+# strict_check_title <verb> <title> — one line, no control characters.
+strict_check_title() {
+  local verb="$1" t="$2"
+  if [ -z "$t" ]; then
+    echo "ERROR: ${verb} refused — title is empty"; return 1
+  fi
+  if [ "${t#-}" != "$t" ]; then
+    echo "ERROR: ${verb} refused — title starts with '-' (flags are not accepted)"; return 1
+  fi
+  # Bytes 0x01-0x1F and 0x7F (an argument cannot hold 0x00). The comparison
+  # also catches a trailing newline: $(...) drops it from tr's output only.
+  if [ "$(printf '%s' "$t" | LC_ALL=C tr -d '\001-\037\177')" != "$t" ]; then
+    echo "ERROR: ${verb} refused — title contains a control character (newline, tab, escape, ...)"; return 1
+  fi
+  if [ "${#t}" -gt "$STRICT_TITLE_MAX_CHARS" ]; then
+    echo "ERROR: ${verb} refused — title is longer than ${STRICT_TITLE_MAX_CHARS} characters"; return 1
+  fi
+}
+
+# strict_check_body_file <verb> <path> — a regular file (not a symlink),
+# readable, non-empty, at most STRICT_BODY_MAX_BYTES.
+strict_check_body_file() {
+  local verb="$1" f="$2" size
+  if [ "${f#-}" != "$f" ]; then
+    echo "ERROR: ${verb} refused — body_file starts with '-' (flags are not accepted)"; return 1
+  fi
+  if [ -L "$f" ]; then
+    echo "ERROR: ${verb} refused — body_file is a symbolic link: $f"; return 1
+  fi
+  if [ ! -f "$f" ]; then
+    echo "ERROR: ${verb} refused — body_file is not a regular file: $f"; return 1
+  fi
+  if [ ! -r "$f" ]; then
+    echo "ERROR: ${verb} refused — body_file is not readable: $f"; return 1
+  fi
+  if [ ! -s "$f" ]; then
+    echo "ERROR: ${verb} refused — body_file is empty: $f"; return 1
+  fi
+  size=$(wc -c < "$f" | tr -d '[:space:]')
+  if [ "$size" -gt "$STRICT_BODY_MAX_BYTES" ]; then
+    echo "ERROR: ${verb} refused — body_file is ${size} bytes; the limit is ${STRICT_BODY_MAX_BYTES}"; return 1
+  fi
 }
 
 cmd="${1:-}"
@@ -581,6 +646,111 @@ SPLICE_EOF
     issue_num=$(echo "$issue_url" | grep -oP '\d+$')
     # Community issues stay public + unlocked by design — no lock, no internal label.
     echo "CREATED_COMMUNITY:${issue_num}:${issue_url}"
+    ;;
+
+  # ── Strict filing (safe to allow by prefix) ──────────────────────
+
+  create-tooling-issue)
+    # File an issue in cfg-is/cfgms-tooling and lock it. The whole argument
+    # surface is two positionals: a rule that allows this subcommand by prefix
+    # cannot be widened by a later --repo / -R, because no flag is accepted.
+    if [ $# -ne 2 ]; then
+      echo "ERROR: create-tooling-issue refused — takes exactly 2 arguments, got $#"
+      echo "Usage: create-tooling-issue <title> <body_file>"
+      exit 1
+    fi
+    title="$1"
+    body_file="$2"
+    strict_check_title create-tooling-issue "$title" || exit 1
+    strict_check_body_file create-tooling-issue "$body_file" || exit 1
+
+    # gh reads GH_REPO as a default repository; --repo below wins over it, and
+    # unsetting it keeps the target independent of the caller's environment.
+    unset GH_REPO
+
+    if ! create_out=$(gh issue create --repo "$TOOLING_ISSUE_REPO" \
+        --title "$title" --body-file "$body_file"); then
+      echo "ERROR: create-tooling-issue — gh issue create failed for ${TOOLING_ISSUE_REPO}"
+      exit 1
+    fi
+    issue_url=$(printf '%s\n' "$create_out" \
+      | grep -E "^https://github\.com/${TOOLING_ISSUE_REPO}/issues/[0-9]+\$" | tail -1 || true)
+    if [ -z "$issue_url" ]; then
+      echo "ERROR: create-tooling-issue — gh output has no ${TOOLING_ISSUE_REPO} issue URL; an issue may exist UNLOCKED. gh output:"
+      printf '%s\n' "$create_out"
+      exit 1
+    fi
+    issue_num="${issue_url##*/}"
+
+    # Lock in the same invocation: a locked issue takes no comments from
+    # outside the repository. One retry, then fail loudly with the number.
+    tooling_lock() {
+      local node
+      node=$(gh issue view "$issue_num" --repo "$TOOLING_ISSUE_REPO" --json id -q .id) || return 1
+      [ -n "$node" ] || return 1
+      gh api graphql \
+        -f query='mutation($l: ID!) { lockLockable(input: {lockableId: $l}) { clientMutationId } }' \
+        -f l="$node" >/dev/null
+    }
+    if ! tooling_lock && ! tooling_lock; then
+      echo "ERROR: create-tooling-issue — created ${TOOLING_ISSUE_REPO}#${issue_num} but could not lock it (2 attempts). The issue exists UNLOCKED: ${issue_url}"
+      exit 1
+    fi
+    echo "CREATED_TOOLING_ISSUE:${issue_num}:${issue_url}"
+    ;;
+
+  file-fix)
+    # Strict front door to create-fix-issue: --defer, --skip-validation,
+    # --dep-draft and every other flag are refused, so a rule that allows this
+    # subcommand by prefix always gets a validated, materialized, locked fix
+    # issue. create-fix-issue itself is unchanged for its existing callers.
+    if [ $# -lt 2 ]; then
+      echo "ERROR: file-fix refused — needs <title> <body_file>"
+      echo "Usage: file-fix <title> <body_file> [--cap <tag>]..."
+      exit 1
+    fi
+    title="$1"
+    body_file="$2"
+    shift 2
+    strict_check_title file-fix "$title" || exit 1
+    strict_check_body_file file-fix "$body_file" || exit 1
+    caps=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --cap)
+          if [ $# -lt 2 ]; then
+            echo "ERROR: file-fix refused — --cap needs one tag (allowed: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          tag="$2"
+          if ! [[ "$tag" =~ ^[a-z]+$ ]] || [[ " ${CAP_VOCABULARY} " != *" ${tag} "* ]]; then
+            echo "ERROR: file-fix refused — unknown cap tag: ${tag} (allowed, one per --cap: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          caps="${caps}${caps:+,}${tag}"
+          shift 2
+          ;;
+        *)
+          echo "ERROR: file-fix refused — argument not allowed: $1 (only --cap <tag> may follow the two positionals)"
+          exit 1
+          ;;
+      esac
+    done
+
+    # Validation always runs, and a missing parser is a refusal here (the
+    # validate-story-body subcommand alone treats that as a skip).
+    if [ ! -f "$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py" ]; then
+      echo "ERROR: file-fix refused — preflight parser not found, so the body cannot be validated"
+      exit 1
+    fi
+    if ! bash "$0" validate-story-body "$body_file" 0; then
+      echo "ERROR: file-fix aborted — body failed validation; nothing was created (file-fix has no override)."
+      exit 1
+    fi
+
+    fix_args=("$title" "$body_file")
+    if [ -n "$caps" ]; then fix_args+=(--cap "$caps"); fi
+    exec bash "$0" create-fix-issue "${fix_args[@]}"
     ;;
 
   # ── Lock maintenance (run from the PO cron) ──────────────────────
