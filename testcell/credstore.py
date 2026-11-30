@@ -84,16 +84,27 @@ def read_windows_credential(target):
 # So a credential file is accepted when it is a regular file owned by the effective
 # uid or by root, has no "other" bits, and either has no group bits or has them only
 # through an ACL that grants nothing to any group and names no user but this one.
-# The directory must be a directory and not group/world-writable.
+# The directory must be a directory that nobody can write to, its owner included:
+# credentials_dir_finalize_permissions() takes the "w" bits away (0500) in every
+# case, also when systemd lacks the privilege to mount a tmpfs/ramfs and "falls back
+# to plain directory" (exec-credential.c, setup_credentials_plain_dir) — so a statfs check
+# would refuse a real systemd delivery and is deliberately not made.
 _ACL_XATTR = "system.posix_acl_access"
-_ACL_USER, _ACL_GROUP_OBJ, _ACL_GROUP, _ACL_MASK = 0x02, 0x04, 0x08, 0x10
+_ACL_USER_OBJ, _ACL_USER, _ACL_GROUP_OBJ, _ACL_GROUP, _ACL_MASK, _ACL_OTHER = 0x01, 0x02, 0x04, 0x08, 0x10, 0x20
 
 
 def acl_grants_only(blob, uid):
     """True when a POSIX access ACL (the Linux xattr encoding: a 4-byte version 2
-    header, then 8-byte entries of tag, permissions, id) gives no permission to the
-    owning group or any named group, and names no user other than uid."""
+    header, then 8-byte entries of tag, permissions, id) is a complete ACL (it has
+    the owner, owning-group and other entries, and a mask when it names a user or
+    group) that gives no permission to the owning group or any named group, and names
+    no user other than uid. A header with no or missing entries is never accepted."""
     if len(blob) < 4 or int.from_bytes(blob[:4], "little") != 2 or (len(blob) - 4) % 8:
+        return False
+    tags = {int.from_bytes(blob[off:off + 2], "little") for off in range(4, len(blob), 8)}
+    if not {_ACL_USER_OBJ, _ACL_GROUP_OBJ, _ACL_OTHER} <= tags:
+        return False
+    if tags & {_ACL_USER, _ACL_GROUP} and _ACL_MASK not in tags:
         return False
     for off in range(4, len(blob), 8):
         tag = int.from_bytes(blob[off:off + 2], "little")
@@ -123,9 +134,14 @@ def _check_credentials_dir(d):
         raise CredentialError(f"cannot use CREDENTIALS_DIRECTORY: {e.strerror or e}") from None
     if not stat.S_ISDIR(st.st_mode):
         raise CredentialError("CREDENTIALS_DIRECTORY is not a directory")
-    if st.st_mode & 0o022:
-        raise CredentialError("CREDENTIALS_DIRECTORY is writable by group or others; systemd delivers "
-                              "credentials in a read-only directory (LoadCredentialEncrypted=)")
+    if st.st_mode & 0o222:
+        # A directory anyone (its owner included) can write to is not one systemd made:
+        # an operator who exports CREDENTIALS_DIRECTORY by hand over a cleartext file
+        # is refused here.
+        raise CredentialError("CREDENTIALS_DIRECTORY is writable; systemd delivers credentials in a "
+                              "read-only directory (mode 0500). Run under a unit with "
+                              "LoadCredentialEncrypted=, or by hand with systemd-run --uid=<account> "
+                              "--pipe --wait -p LoadCredentialEncrypted=...")
 
 
 def _check_credential_file(fd, name):
