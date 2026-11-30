@@ -363,6 +363,13 @@ class KillSwitchTests(Base):
         self.assertEqual(cli.calls, [])
         self.assertEqual(steps(rows), ["cell/kill_switch"])
 
+    def test_a_dangling_symlink_is_engaged(self):
+        os.symlink(os.path.join(self.tmp, "no-such-target"), os.path.join(self.tmp, "KILL"))
+        cli, rows = self.cycle(composition(self.tmp))
+        self.assertEqual(cli.calls, [])
+        self.assertEqual(steps(rows), ["cell/kill_switch"])
+        self.assertIn("kill switch engaged", rows[0]["detail"])
+
     def test_without_a_kill_switch_nothing_is_sent(self):
         comp = composition(self.tmp)
         ctx = driver.Context(comp, driver.load_settings(comp), FakeCLI(self.clock), self.clock, self.clock.sleep,
@@ -821,6 +828,87 @@ class ReviewFindingTests(Base):
         [row] = results(self.tmp)
         for secret in ("sess111", "csrf222", "hdr333", "body444", "cookie555"):
             self.assertNotIn(secret, row["detail"])
+
+
+class SecondReviewTests(Base):
+    SECRETS = {"GH_TOKEN": "gh1", "GITHUB_TOKEN": "gh2", "ANTHROPIC_API_KEY": "an1",
+               "ANTHROPIC_BASE_URL": "an2", "CLAUDE_CODE_OAUTH_TOKEN": "cl1", "CLAUDE_X": "cl2",
+               "AWS_SECRET_ACCESS_KEY": "aw1", "CFGMS_TLS_INSECURE": "1", "CFGMS_TLS_INSECURE_CONFIRM": "1",
+               "CFGMS_ADMIN_BUNDLE": "/x", "SOME_TOOL_PASSWORD": "pw"}
+    NEEDED = {"PATH": "/usr/bin", "HOME": "/home/load", "USERPROFILE": "C:\\Users\\load",
+              "APPDATA": "C:\\Users\\load\\AppData\\Roaming", "LOCALAPPDATA": "C:\\Users\\load\\AppData\\Local",
+              "SYSTEMROOT": "C:\\Windows", "TEMP": "/tmp/x", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+              "XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+              "CFGMS_API_URL": "https://controller-api.example:8443", "CFGMS_AUTHENTICATOR": "load-admin",
+              "CONTAINER_HOST": "unix:///run/podman/podman.sock"}
+
+    def with_env(self):
+        saved = {k: os.environ.get(k) for k in {**self.SECRETS, **self.NEEDED}}
+        os.environ.update(self.SECRETS)
+        os.environ.update(self.NEEDED)
+
+        def restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+
+    def test_children_get_an_allowlisted_environment_only(self):
+        self.with_env()
+        env = cell.cli_env()
+        for k in self.SECRETS:
+            self.assertNotIn(k, env)
+        for k, v in self.NEEDED.items():
+            self.assertEqual(env.get(k), v, k)
+        self.assertTrue(all(k in cell.CHILD_ENV_NAMES or k.startswith(cell.CHILD_ENV_PREFIXES) for k in env))
+
+    def test_cli_and_podman_children_both_get_it(self):
+        self.with_env()
+        cli, _ = self.cycle(composition(self.tmp))
+        seen = []
+
+        def runner(args, **kw):
+            seen.append(kw)
+            return done(0, "[]")
+        cell.Podman(runner=runner).observed("vsteward-")
+        for env in [kw["env"] for kw in cli.kwargs] + [seen[0]["env"]]:
+            for k in self.SECRETS:
+                self.assertNotIn(k, env)
+            self.assertEqual(env.get("CFGMS_API_URL"), self.NEEDED["CFGMS_API_URL"])
+
+    def test_paths_are_checked_with_the_platform_rule(self):
+        # The harness host may be Windows: paths are checked with os.path.isabs. On this
+        # platform the test uses the platform's own form; the Windows rule is checked
+        # with ntpath, which is what os.path is on Windows.
+        import ntpath
+        import posixpath
+        good = os.path.join(self.tmp, "state dir", "KILL")       # spaces are allowed
+        self.assertEqual(driver.load_settings(composition(self.tmp, kill_switch=good))["kill_switch"], good)
+        orig = driver.scenarios.os.path
+        try:
+            driver.scenarios.os.path = ntpath
+            for p in ("C:\\ProgramData\\cfgms-testcell\\KILL", "\\\\server\\share\\KILL", "C:/state/KILL"):
+                with self.subTest(windows=p):
+                    self.assertEqual(driver.scenarios.abs_path(p, "x"), p)
+            for p in ("state\\KILL", "C:state\\KILL", ""):
+                with self.subTest(windows_bad=p), self.assertRaises(cell.CompositionError):
+                    driver.scenarios.abs_path(p, "x")
+            driver.scenarios.os.path = posixpath
+            with self.assertRaises(cell.CompositionError):
+                driver.scenarios.abs_path("C:\\ProgramData\\KILL", "x")
+        finally:
+            driver.scenarios.os.path = orig
+        for bad in ("relative/KILL", "/x\nKILL", "/x\x00"):
+            with self.subTest(bad=bad), self.assertRaises(cell.CompositionError):
+                driver.load_settings(composition(self.tmp, kill_switch=bad))
+
+    def test_a_successful_submit_names_the_result_run(self):
+        ctl = FakeController(result_statuses=("completed",))
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
+        submit = [r for r in rows if r["step"] == "submit"][0]
+        self.assertEqual((submit["ok"], submit["detail"]), (True, f"result run {RESULT}"))
 
 
 if __name__ == "__main__":

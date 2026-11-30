@@ -171,10 +171,7 @@ def load_settings(comp):
         raise cell.CompositionError("load.cell_name must be a short string")
     if not comp.get("controller_cli"):
         raise cell.CompositionError("controller_cli is required to drive load")
-    ks = raw.get("kill_switch")
-    if not isinstance(ks, str) or not ks.startswith("/") or any(c.isspace() for c in ks):
-        raise cell.CompositionError("load.kill_switch must be the absolute path of the cell's kill switch file")
-    s["kill_switch"] = ks
+    s["kill_switch"] = scenarios.abs_path(raw.get("kill_switch"), "load.kill_switch (the cell's kill switch file)")
     s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
     return s
 

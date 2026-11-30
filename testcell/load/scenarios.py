@@ -18,6 +18,7 @@ script_run/{run_begin, submit, complete, run_end}, web_session/session. Every st
 is recorded on success and on failure, so none is failure-only.
 """
 
+import os
 import re
 import urllib.parse
 
@@ -51,9 +52,13 @@ def _err(msg):
     raise cell.CompositionError(msg)
 
 
-def _abs_path(v, what):
-    if not isinstance(v, str) or not v.startswith("/") or any(c.isspace() for c in v) or "\0" in v:
-        _err(f"{what} must be an absolute path without whitespace")
+def abs_path(v, what):
+    """An absolute path on the harness host's platform (os.path.isabs: /x on Linux,
+    C:\\x or \\\\server\\share\\x on Windows). Spaces are allowed (the path never goes
+    through a shell); control characters are not."""
+    if not isinstance(v, str) or not v or not os.path.isabs(v) or \
+            any(ord(c) < 32 or ord(c) == 127 for c in v):
+        _err(f"{what} must be an absolute path without control characters")
     return v
 
 
@@ -106,8 +111,8 @@ def load_settings(raw, comp, enabled):
                 any(c.isspace() for c in url):
             _err("load.grant.api_url must be an https:// URL without whitespace")
         s["grant"] = {"api_url": url.rstrip("/"),
-                      "credential_file": _abs_path(g["credential_file"], "load.grant.credential_file"),
-                      "ca_file": _abs_path(g["ca_file"], "load.grant.ca_file") if "ca_file" in g else None}
+                      "credential_file": abs_path(g["credential_file"], "load.grant.credential_file"),
+                      "ca_file": abs_path(g["ca_file"], "load.grant.ca_file") if "ca_file" in g else None}
     elif "api_read" in enabled or SCRIPT_RUN in enabled:
         _err("load.grant (api_url, credential_file) is required by api_read and script_run")
 
@@ -249,7 +254,10 @@ def scenario_script_run(ctx, stewards, cycle_no):
             why = "tenant-mismatch"
         elif data.get("device_count") != 1 or data.get("version") != sr["version"]:
             why = "unexpected-run: not exactly the one target at the pinned version"
-        ctx.record(SCRIPT_RUN, "submit", why is None, (ctx.clock() - t0) * 1000, why or "")
+        # A successful submit names the result run, so an operator can cancel it with
+        # "cfg steward run-cancel <id>" after a kill switch stop.
+        ctx.record(SCRIPT_RUN, "submit", why is None, (ctx.clock() - t0) * 1000,
+                   why or f"result run {data['run_id']}")
         if why:
             return
         result_path = client.run_path(run_id, "/results/" + urllib.parse.quote(data["run_id"], safe=""))

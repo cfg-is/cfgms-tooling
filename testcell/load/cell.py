@@ -73,15 +73,42 @@ PENDING_PATH = "/var/lib/cfgms/steward/certs/steward-pending.json"
 MAX_COUNT = 4096
 PODMAN_TIMEOUT_S = 180       # "podman run" may pull; no call may hang a caller forever
 CLI_TIMEOUT_S = 180
-# Environment switches that would make the controller CLI skip TLS verification
-# (cmd/cfg reads CFGMS_TLS_INSECURE). They are never passed to a controller CLI child.
-UNSAFE_CLI_ENV = ("CFGMS_TLS_INSECURE", "CFGMS_TLS_INSECURE_CONFIRM")
+# The environment a controller CLI or podman child gets is an allowlist: what the
+# programs need to find the user's profile, OS secret storage and tools, and nothing
+# else (no tokens or API keys of the harness host's other tools).
+CHILD_ENV_NAMES = frozenset({
+    # Locating programs and the user's profile on Linux, macOS and Windows. The cfg
+    # CLI keeps its software authenticators in OS secret storage (Windows: the user
+    # profile and platform key provider; Linux: TPM or the Secret Service over D-Bus;
+    # macOS: the keychain), cmd/cfg/cmd/authenticator.go.
+    "PATH", "PATHEXT", "HOME", "USER", "LOGNAME", "USERNAME", "USERDOMAIN", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SYSTEMROOT",
+    "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LANGUAGE", "TZ",
+    "DBUS_SESSION_BUS_ADDRESS",
+    # Network: a proxy the host needs, and extra trust anchors (they add trust; they
+    # cannot turn verification off).
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+    # podman's connection to its machine or remote service.
+    "CONTAINER_HOST", "CONTAINER_CONNECTION", "CONTAINER_SSHKEY", "CONTAINERS_CONF",
+    "CONTAINERS_STORAGE_CONF", "CONTAINERS_REGISTRIES_CONF",
+    # The two cfg CLI settings an operator may give by environment instead of flags
+    # (cmd/cfg/cmd: CFGMS_API_URL, authenticator_login.go authenticatorEnvVar). The
+    # driver sets no CFGMS_* name itself. CFGMS_TLS_INSECURE* never passes.
+    "CFGMS_API_URL", "CFGMS_AUTHENTICATOR",
+})
+CHILD_ENV_PREFIXES = ("XDG_", "LC_")
 
 
 def cli_env():
-    """The environment for a controller CLI child: this process's, without the
-    TLS-skip switches."""
-    return {k: v for k, v in os.environ.items() if k not in UNSAFE_CLI_ENV}
+    """The environment for a controller CLI or podman child: the allowlisted names of
+    this process's environment only. Names compare case-insensitively on Windows."""
+    names = {n.upper() for n in CHILD_ENV_NAMES} if os.name == "nt" else CHILD_ENV_NAMES
+
+    def allowed(k):
+        key = k.upper() if os.name == "nt" else k
+        return key in names or key.startswith(CHILD_ENV_PREFIXES)
+    return {k: v for k, v in os.environ.items() if allowed(k)}
 
 
 def run_cli(runner, args):
@@ -254,7 +281,7 @@ class Podman:
     def _run(self, args, check=True):
         try:
             r = self.runner([self.binary] + args, capture_output=True, text=True,
-                            stdin=subprocess.DEVNULL, timeout=PODMAN_TIMEOUT_S)
+                            stdin=subprocess.DEVNULL, timeout=PODMAN_TIMEOUT_S, env=cli_env())
         except subprocess.TimeoutExpired:
             raise RuntimeFailure(f"podman {args[0]} timed out after {PODMAN_TIMEOUT_S}s") from None
         if check and r.returncode != 0:

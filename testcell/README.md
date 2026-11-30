@@ -46,7 +46,10 @@ The config path is `--config`, then `$TESTCELL_CONFIG`, then
 `/etc/cfgms-testcell/cell.json`. Exit codes: 0 ok; 1 a check failed, a gate
 blocked, or GitHub or Prometheus could not be read; 2 usage or configuration
 error; 3 the kill switch is engaged (checked before GitHub is read, so an
-engaged switch exits 3 even when GitHub is down).
+engaged switch exits 3 even when GitHub is down). The switch is engaged when any
+entry exists at its path (read with lstat, so a symlink whose target is missing
+counts) or when the path cannot be checked; only a confirmed absence is released.
+The deploy agent, `testcell kill status` and the load driver all read it this way.
 
 ## Alert sink
 

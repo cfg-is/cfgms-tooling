@@ -182,10 +182,30 @@ strictly: unknown keys, missing fields and out-of-range values are errors.
   (`testcell kill on`). It is checked before every controller call. Only a confirmed
   absence means go: a present file or any failure to look stops the cycle, recorded
   once as `cell/kill_switch`. The one call made after a stop is the grant's run end.
-  A symlink at the path whose target is missing reads as released, the same as
-  `cellstate.KillSwitch.engaged()`, which the deploy agent uses.
+  The driver reads the switch through `cellstate.KillSwitch.probe()`, the same reader
+  the deploy agent and `testcell kill status` use, with lstat semantics: any entry at
+  the path, a symlink whose target is missing included, means engaged.
+
+  The switch stops the driver's next action. It does not cancel work the controller
+  already accepted:
+  - A `config_push` batch job runs on. The product has no command or route to cancel
+    a batch job: cfg has only `job submit` and `job status`, and the controller's
+    `/api/v1/jobs` routes are list, create and get (cfgms
+    `features/controller/api/routes_jobs.go`). The job only writes the marker file on
+    the fenced stewards.
+  - A `script_run` result run keeps the jobs it already dispatched. The driver still
+    ends the grant run (the one call made after a stop), and the controller then
+    cancels that run's commands that are not dispatched yet. Its queue guard refuses
+    a command whose grant run has ended (`handlers_automation_script_run.go`,
+    `registerAutomationQueueGuards`). An operator cancels the rest with
+    `cfg steward run-cancel <result-run-id>` (`DELETE /api/v1/runs/{id}`). The
+    result run ID is in the detail of the `script_run/submit` result row
+    (`result run <id>`).
 - **Children.** Every controller CLI and podman child runs without stdin and with a
-  timeout; controller CLI children get no `CFGMS_TLS_INSECURE*` switches, and a
+  timeout. Both get an allowlisted environment (`cell.CHILD_ENV_NAMES` plus `XDG_*`
+  and `LC_*`): profile, OS secret storage, proxy and podman connection variables, and
+  only `CFGMS_API_URL` and `CFGMS_AUTHENTICATOR` from the cfg CLI's own. So
+  `CFGMS_TLS_INSECURE*`, tokens and API keys never reach a child. A
   `controller_cli` with `--tls-insecure` is refused when the composition loads.
 - **Grant credential.** Read from a regular file owned by this user with mode 600,
   opened without following a symlink. It is sent only as the `Authorization` header,

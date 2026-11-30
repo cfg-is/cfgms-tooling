@@ -2,12 +2,11 @@
 target fence.
 
 - KillGuard reads the cell's kill switch (testcell cellstate.KillSwitch) before every
-  action. Only a confirmed absence of the switch file means "go": a present file, or
-  any failure to look (permission, a path component that is not a directory, a
-  symlink loop), stops the action. It raises Stopped; the driver ends the cycle.
-  A symlink whose target is missing reads as released, as it does for
-  cellstate.KillSwitch.engaged() (Path.exists follows the link), which the deploy
-  agent uses; the two readers of the one switch agree on that case.
+  action, through cellstate.KillSwitch.probe, the reader the deploy agent uses too.
+  Only a confirmed absence of any entry at the path means "go": a file, a symlink
+  (also one whose target is missing), or any failure to look (permission, a path
+  component that is not a directory) stops the action. It raises Stopped; the
+  driver ends the cycle.
 - confirmed_targets is the only source of steward targets for every scenario. A
   steward is a target only when (1) the composition declares its container, (2) the
   steward's own identity names the load tenant, (3) the controller places it in the
@@ -34,15 +33,12 @@ class KillGuard:
         self.switch = KillSwitch(path)
 
     def check(self, what):
-        """Return when the switch file is confirmed absent; raise Stopped otherwise."""
-        try:
-            os.stat(self.switch.path)
-        except FileNotFoundError:
-            return
-        except (OSError, ValueError) as e:
-            raise Stopped(f"kill switch state cannot be read ({type(e).__name__}); "
-                          f"stopped before {what}") from None
-        raise Stopped(f"kill switch engaged; stopped before {what}")
+        """Return when the switch is confirmed released (cellstate.KillSwitch.probe,
+        the same reader the deploy agent and "testcell kill status" use); raise
+        Stopped otherwise."""
+        why = self.switch.probe()
+        if why is not None:
+            raise Stopped(f"{why}; stopped before {what}")
 
 
 def target_selector(stewards):
