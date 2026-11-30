@@ -25,6 +25,21 @@ import owner as O  # noqa: E402,F401
 
 
 class TestEpicChain(EpicRunCase):
+    def wait_owner_caught_up(self, merged=None):
+        """Every owner event so far was delivered in a turn that has ended,
+        and no turn is open (and the event of slice `merged`'s merge is
+        among them, when given)."""
+        def caught_up():
+            if merged is not None and not any(
+                    r["text"].startswith(f"slice {merged}: MERGED")
+                    for r in self.recs("owner_event")):
+                return False
+            ends, starts = self.recs("owner_turn_end"), self.recs("owner_turn_start")
+            if not ends or len(starts) != len(ends):
+                return False
+            return max(r["upto"] for r in ends) >= len(self.recs("owner_event"))
+        return self.wait_for("the owner has had every event", caught_up)
+
     def test_real_git_a_slice_of_the_owner_merged_and_the_next_submit_needs_a_merge(self):
         # Slice 1 merges. The owner fetches develop and does not merge it:
         # slice-submit sends nothing until the owner merges.
@@ -112,8 +127,14 @@ class TestEpicChain(EpicRunCase):
         self.assertEqual(git(repo, "diff", "--name-only", c3["parent"], c3["commit"]), "src/c.go")
         self.assertEqual(git(repo, "rev-parse", c3["parent"] + "^"), dev1)
         self.assertEqual(self.status(3)["rounds_left"], 2)
+        # The plan gives one turn to each merge (turns 2, 3, 4) and the
+        # nudge turn 5 does DONE. Merge only when the owner has had every
+        # event so far, so two merges never land in one turn.
+        self.wait_owner_caught_up()
         self.merge(pr1)
+        self.wait_owner_caught_up(merged=1)
         self.merge(self.wait_pr(2))
+        self.wait_owner_caught_up(merged=2)
         pr3 = self.wait_pr(3)
         head3 = self.f.remote_head("feature/epic-900-slice-3")
         self.assertEqual(self.changed(head3), ["src/c.go"])
