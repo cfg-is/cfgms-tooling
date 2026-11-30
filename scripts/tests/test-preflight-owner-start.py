@@ -165,6 +165,18 @@ class OwnerStart(unittest.TestCase):
                     {"free_slots": True}):
             self.assertIsNone(f(cap), cap)
 
+    def test_a_resources_hold_shows_the_numbers_of_the_gate(self):
+        # Issue #75: a person can see why a start was held
+        d = self.pf.capacity_hold_detail
+        mem = {"binding": "mem", "memory_detail": "mem mode=live live_used=9000MB warming=2"}
+        self.assertEqual(d(mem), "binding=mem (mem mode=live live_used=9000MB warming=2)")
+        self.assertEqual(d({"binding": "cpu", "memory_detail": "mem mode=live"}), "binding=cpu")
+        for cap in (None, {}, {"binding": ""}, {"binding": 3}):
+            self.assertIsNone(d(cap), cap)
+        recs = self.recs([7, 8], _board(ready=[7, 8]), free_slots=2, capacity_detail=d(mem))
+        self.assertEqual([(r["action"], r.get("resources_detail")) for r in recs],
+                         [("start", None), ("hold", d(mem))])
+
     def test_the_limit_counts_the_starts_given_in_this_list(self):
         recs = self.recs([7, 8, 9], _board(ready=[7, 8, 9]), limit=2)
         self.assertEqual([r["action"] for r in recs], ["start", "start", "hold"])

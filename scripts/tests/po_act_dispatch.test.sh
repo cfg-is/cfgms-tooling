@@ -342,7 +342,7 @@ run_epic_slots() {  # run_epic_slots <stand-in name>
 # The real gate gives the fields the owner rule reads, and applies the
 # reserve once one agent runs (the reason for the rule).
 real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pinned running count
-  CFGMS_TEST_CAPACITY_RUNNING="$1" bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
+  CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$1" bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
 }
 check_eq "T9i: the real gate: idle -> no reserve; one agent runs -> reserve applied, free = raw - reserve" \
   "$(real_cap 0 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == d["raw_free_slots"], "review_reserve" in d)'):$(real_cap 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == max(0, d["raw_free_slots"] - d["review_reserve"]))')" \
@@ -351,6 +351,20 @@ t9_rc=0; t9_out=$(run_epic_slots idle2) || t9_rc=$?
 check_eq "T9i: idle host, 2 raw slots, reserve 1 -> deferred (the validator could never start)" "${t9_rc}:${t9_out}" \
   "0:DISPATCH_DEFERRED:epic-4242:resources (raw_free_slots=2 need=3 (owner 1 + validator 1 + review reserve 1))"
 check_eq "T9i: deferred: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# When memory binds, the deferral carries the numbers of the memory gate (Issue #75).
+cat > "${SANDBOX}/dispatch-memfull.sh" <<'EOF'
+#!/usr/bin/env bash
+if [[ "$1" == capacity && "${2:-}" == --json ]]; then
+  echo '{"can_launch": true, "free_slots": 1, "raw_free_slots": 2, "review_reserve": 1, "binding": "mem", "memory_detail": "mem mode=live live_used=20000MB warming=1 burst=4096MB"}'
+  exit 0
+fi
+[[ "$1" == capacity ]] && { echo "CAPACITY_OK:slots=1"; exit 0; }
+exit 0
+EOF
+chmod +x "${SANDBOX}/dispatch-memfull.sh"
+t9_rc=0; t9_out=$(run_epic_slots memfull) || t9_rc=$?
+check_eq "T9i: memory binds -> the deferral shows the memory gate's numbers" "${t9_rc}:${t9_out}" \
+  "0:DISPATCH_DEFERRED:epic-4242:resources (raw_free_slots=2 need=3 (owner 1 + validator 1 + review reserve 1) binding=mem (mem mode=live live_used=20000MB warming=1 burst=4096MB))"
 t9_rc=0; t9_out=$(run_epic_slots idle3) || t9_rc=$?
 check_contains "T9i: 3 raw slots, reserve 1 -> launched" "${t9_rc}:${t9_out}" "FSM_LAUNCHED:epic-4242:"
 t9_rc=0; t9_out=$(run_epic_slots noreserve) || t9_rc=$?

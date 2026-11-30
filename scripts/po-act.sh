@@ -630,7 +630,8 @@ _capacity_ok() {
 #   (agent-dispatch.sh _capacity_compute: reserve_applied when running >= 1),
 #   also on a host that is idle now. So the host must have
 #   raw_free_slots >= 2 + review_reserve (`capacity --json`). On too few,
-#   echoes the numbers and returns 1. The gate of other launches is not
+#   echoes the numbers (and, when memory binds, the gate's memory_detail)
+#   and returns 1. The gate of other launches is not
 #   changed.
 _capacity_owner_ok() {
   local out need
@@ -642,7 +643,10 @@ d = json.loads(sys.stdin.read() or "{}")
 raw, res = d["raw_free_slots"], d["review_reserve"]
 assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (raw, res))
 need = 2 + res
-print(f"raw_free_slots={raw} need={need} (owner 1 + validator 1 + review reserve {res})")
+binding = d.get("binding")
+detail = d.get("memory_detail") if binding == "mem" else None
+print(f"raw_free_slots={raw} need={need} (owner 1 + validator 1 + review reserve {res})"
+      + (f" binding=mem ({detail})" if isinstance(detail, str) and detail else ""))
 sys.exit(0 if raw >= need else 1)' 2>/dev/null); then
     echo "${need:-capacity --json gave no raw_free_slots / review_reserve}"
     return 1

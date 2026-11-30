@@ -1470,6 +1470,20 @@ def capacity_free_slots(capacity):
     return num(c.get("free_slots"))
 
 
+def capacity_hold_detail(capacity):
+    """A short text of the numbers the host gate used, for a `resources`
+    hold: the binding resource and, when memory binds, the gate's
+    memory_detail (mode, live use, warming agents, burst, budget, and the
+    fallback to the strict reservation with its reason). None when the
+    snapshot has no binding."""
+    c = capacity or {}
+    binding = c.get("binding")
+    if not isinstance(binding, str) or not binding:
+        return None
+    detail = c.get("memory_detail") if binding == "mem" else None
+    return f"binding={binding}" + (f" ({detail})" if isinstance(detail, str) and detail else "")
+
+
 def dispatch_blocked(code_health):
     """True when the code-health gate ran and develop is broken."""
     code_health = code_health or {}
@@ -1479,7 +1493,7 @@ def dispatch_blocked(code_health):
 def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows, *,
                                         develop_broken=False, holders_unknown=False,
                                         limit=None, free_slots=None, dependency_holds=None,
-                                        file_overlaps=None):
+                                        file_overlaps=None, capacity_detail=None):
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates), sorted by number: {number, title, kind,
@@ -1534,7 +1548,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       of them: its own and one for its validator, so at most
       `free_slots // 2` epics get `start`. A planning hint:
       `po-act.sh dispatch --epic` asks the host gate again (for 2 slots).
-      `free_slots` None (no capacity data): not held for this.
+      `free_slots` None (no capacity data): not held for this. The entry
+      also has `resources_detail` (capacity_hold_detail) when it is given.
     - else `start` (reason `ready`), with the launch command.
     """
     by_num = {}
@@ -1574,6 +1589,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             rec["reason"] = "owner_limit"
         elif free_slots is not None and starts >= free_slots // OWNER_LAUNCH_SLOTS:
             rec["reason"] = "resources"
+            if capacity_detail:
+                rec["resources_detail"] = capacity_detail
         else:
             in_use += 1
             starts += 1
@@ -1682,6 +1699,7 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
         holders_unknown=holders_unknown,
         limit=limit,
         free_slots=capacity_free_slots(out.get("capacity")),
+        capacity_detail=capacity_hold_detail(out.get("capacity")),
         dependency_holds=owner_dependency_holds(candidates, ready_parsed, dependencies),
         file_overlaps=owner_file_overlaps(candidates, ready_parsed, dependencies))
     out["owner_attention"] = compute_owner_attention(out, runs, lease_rows, holders_unknown)
