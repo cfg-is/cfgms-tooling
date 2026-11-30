@@ -15,10 +15,12 @@ are removed. The supervisor adds its own `Fixes #N`.
 """
 
 import errno
+import importlib.util
 import json
 import os
 import re
 import stat
+from pathlib import Path
 
 OUTPUT_FILES = {
     "summary": ("summary.md", 64 * 1024),
@@ -28,6 +30,117 @@ OUTPUT_FILES = {
 }
 
 MAX_FOLLOWUPS = 3
+
+# First line of every follow-up draft an epic run's supervisor files
+# (epic.py file_followups). It tells the orchestrator that the draft came from
+# an owner run and went through sanitize and the secret scan, so the techlead
+# may review it for publication. It does NOT mean the text was reviewed for
+# public release. Only the supervisor writes it, after the owner's text is
+# sanitised.
+OWNER_FOLLOWUP_MARKER = "<!-- owner-followup -->"
+
+# Body markers that route a draft. An owner must never set or fake one:
+#   owner-followup          -- a forged one would let any draft pose as an
+#                              owner follow-up and reach the publish path;
+#   private-security-draft  -- marks security-review drafts that must stay
+#                              private; an owner must not be able to fake that
+#                              state either.
+# strip_reserved_markers removes them from owner text by name, whatever the
+# case or spacing. It first drops NUL and CR, so a marker split by one of them
+# cannot pass the regex and then be joined again by sanitize(), which removes
+# NUL and turns CRLF into LF. parse_followups runs it before AND after
+# sanitize(). sanitize() also removes every HTML comment today; these markers
+# must stay out even if that rule changes.
+_RESERVED_MARKER_RE = re.compile(
+    r"<!--\s*(?:owner-followup|private-security-draft)\s*-->", re.I)
+
+
+def strip_reserved_markers(text):
+    """Owner text with every reserved routing marker removed (see above)."""
+    if not text:
+        return ""
+    text = text.replace("\x00", "").replace("\r", "")
+    prev = None
+    while prev != text:                  # a marker reassembled by a removal
+        prev = text
+        text = _RESERVED_MARKER_RE.sub("", text)
+    return text
+
+
+# An agent-written follow-up must not grant protected paths. An owner run
+# reads `## Protected Paths` of its issue as the paths it may change
+# (`epic.protected_allowlist`), and an owner's follow-up can become the issue
+# of a later owner run. If a follow-up kept the section, an owner could grant
+# a later owner the right to change the rules owners run under
+# (`.claude/settings.json`, the agent definitions, the hooks, the workflows).
+# So parse_followups removes every `## Protected Paths` section and says in
+# one plain line which paths were asked for: a person adds the section back
+# if the work needs it. The section is found with the dispatch parser's own
+# heading regex and header rule (`SECTION_RE`, `_header_matches`,
+# `extract_section` in po-cycle-preflight.py), so the removal and the reader
+# cannot drift: any heading the reader takes as the section (any case, a
+# decorated `## Protected Paths (2)`, one inside a code fence) is removed.
+PROTECTED_SECTION = "Protected Paths"
+_PROTECTED_TITLE_RE = re.compile(r"##\s*protected\s+paths", re.I)
+_PREFLIGHT = None
+
+
+def _preflight():
+    """po-cycle-preflight.py beside this package (scripts/), loaded once."""
+    global _PREFLIGHT
+    if _PREFLIGHT is None:
+        path = Path(__file__).resolve().parent.parent / "po-cycle-preflight.py"
+        spec = importlib.util.spec_from_file_location("fsm_outputs_preflight", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _PREFLIGHT = mod
+    return _PREFLIGHT
+
+
+def strip_protected_paths(body):
+    """(body without any `## Protected Paths` section, the paths those
+    sections named). Raises RuntimeError if the reader would still find the
+    section, so a caller fails closed."""
+    pf = _preflight()
+    name = PROTECTED_SECTION.lower()
+    paths = []
+    text = body or ""
+    while True:
+        headers = list(pf.SECTION_RE.finditer(text))
+        hit = next((i for i, m in enumerate(headers)
+                    if m.group(1).strip().lower() == name
+                    or pf._header_matches(m.group(1), PROTECTED_SECTION)), None)
+        if hit is None:
+            break
+        end = headers[hit + 1].start() if hit + 1 < len(headers) else len(text)
+        for p in pf.extract_scope_paths(text[headers[hit].end():end].strip()):
+            if p not in paths:
+                paths.append(p)
+        text = text[:headers[hit].start()] + text[end:]
+    if pf.extract_section(text, PROTECTED_SECTION) is not None:
+        raise RuntimeError("a Protected Paths section is left after the removal")
+    return text.strip(), paths
+
+
+def protected_paths_note(paths):
+    """The plain line that replaces removed `## Protected Paths` sections.
+    parse_followups puts it at the TOP of the body, before the first `## `
+    heading, so it is in no section: at the end it would be part of the last
+    section, and a last `## Files In Scope` would then declare the removed
+    paths. The paths are plain text, not in backticks, as a second guard."""
+    listed = ", ".join(paths) if paths else "(no path the parser reads)"
+    return (f"Protected paths asked for by the run were removed: {listed}; "
+            "a person adds a `## Protected Paths` section if they are needed.")
+
+
+def strip_protected_title(title):
+    """A title with every literal `## Protected Paths` removed (a title is
+    one line, so no heading can hide there; the text is removed anyway)."""
+    prev = None
+    while prev != title:
+        prev = title
+        title = _PROTECTED_TITLE_RE.sub("", title)
+    return " ".join(title.split())
 
 
 class OutputRejected(Exception):
@@ -216,10 +329,21 @@ def parse_followups(text, epic=None):
         if not isinstance(item, dict):
             problems.append(f"follow-up {i} is not an object")
             continue
-        title = sanitize(str(item.get("title", "")), max_len=200).replace("\n", " ").strip()
-        body = sanitize(str(item.get("body", "")), max_len=20000)
-        if not title or not body:
+        title = strip_reserved_markers(sanitize(strip_reserved_markers(str(item.get("title", ""))),
+                                                max_len=200)).replace("\n", " ").strip()
+        body = strip_reserved_markers(
+            sanitize(strip_reserved_markers(str(item.get("body", ""))), max_len=20000)).strip()
+        try:
+            title = strip_protected_title(title)
+            stripped, asked = strip_protected_paths(body)
+        except Exception as exc:          # the reader cannot be loaded: fail closed
+            problems.append(f"follow-up {i} dropped: protected-path check failed "
+                            f"({type(exc).__name__})")
+            continue
+        if not title or not stripped:
             problems.append(f"follow-up {i} lacks a title or body")
             continue
+        if stripped != body:
+            body = f"{protected_paths_note(asked)}\n\n{stripped}"   # top: in no section
         out.append({"title": title, "body": body, "epic": int(epic)})
     return out, problems

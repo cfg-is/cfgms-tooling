@@ -699,7 +699,7 @@ PYEOF
 
   # ── Distributed leases (multi-host cron coordination) ────────────────
   #
-  # The pipeline can run `/po cron` on more than one host concurrently. To keep
+  # The pipeline can run `/orc` on more than one host concurrently. To keep
   # two hosts from dispatching the same work unit, every collision-prone action
   # (dev dispatch, PR review/fix/resolve, epic decompose, pin refresh, sweep)
   # acquires a lease keyed on the work unit BEFORE acting.

@@ -147,10 +147,12 @@ objects:
 ```
 
 The supervisor files each one as a private draft under this run's epic; you
-cannot choose the epic. Bodies follow the story-body conventions in
-`.claude/agents/po.md` ("Reference: Story Body Conventions") and become
-world-readable once dispatched: no secrets, no customer or business
-specifics, no exploit-grade vulnerability detail.
+cannot choose the epic. Bodies follow `docs/development/story-template.md`
+and the body checks in `.claude/agents/techlead.md` ("Check the body":
+`##` headings only; `## Dependencies` is `None` or one issue `#NNN` per
+list item; `## Files In Scope` lists only the files the work edits). A body is
+world-readable from the moment it is created: no secrets, no customer or
+business specifics, no exploit-grade vulnerability detail.
 
 ### `/fsm/out/noop.txt` (fix sessions only)
 

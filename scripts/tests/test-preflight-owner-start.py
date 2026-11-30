@@ -616,7 +616,7 @@ class OwnerDependencyHold(unittest.TestCase):
         self.assertIsNone(self.hold("None"))
         self.assertIsNone(self.hold("None."))
         self.assertIsNone(self.hold("- #50", {50: "CLOSED"}))
-        # a merged pull request named beside its issue (per ba.md)
+        # a merged pull request named beside its issue
         self.assertIsNone(self.hold("- #50 (merged PR #51)", {50: "CLOSED", 51: "MERGED"}))
         story = self.pf.parse_story({"number": 44, "body": "## Goal\nno section\n", "state": "OPEN"})
         self.assertIsNone(self.pf.owner_dependency_hold(44, story, {}))
@@ -676,7 +676,7 @@ class OwnerDependencyHold(unittest.TestCase):
 
 class FileConflictDependencies(unittest.TestCase):
     """A file-conflict dependency (`- #NNN — file-conflict: ...`, as
-    tech-lead.md writes it) does not hold an owner start; the entry carries
+    techlead.md writes it) does not hold an owner start; the entry carries
     it as `file_overlap_with`. The marker match is strict."""
 
     def setUp(self):

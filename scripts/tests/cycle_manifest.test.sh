@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Regression test for per-cycle step manifests (Issue #3053).
 #
-# A `/po cron` cycle is one long agent session, so token_report.py attributes
+# An orchestrator (`/orc`) cycle is one long agent session, so token_report.py attributes
 # its whole cost to a single segment -- what the Tech Lead pass costs versus
 # the pin sweep versus acceptance review was not derivable at any effort.
 # Covers: cycle-start/cycle-end/cycle-report end to end against a real
@@ -132,7 +132,7 @@ spawn_use = json.dumps({
     "type": "assistant", "timestamp": spawn_ts,
     "message": {"role": "assistant", "content": [{
         "type": "tool_use", "id": "toolu_tl", "name": "Agent",
-        "input": {"description": "Tech Lead pass", "subagent_type": "tech-lead"},
+        "input": {"description": "techlead pass", "subagent_type": "techlead"},
     }]},
 })
 spawn_result = json.dumps({
@@ -218,7 +218,7 @@ fi
 printf '\n== nested agents spawned, with their roles (AC1) ==\n'
 check_eq "the cycle's nested Agent spawn is recorded" "$(jf "$manifest" 'len(d["agents"])')" "1"
 check_eq "the spawn is recorded under its role, not an opaque id" \
-  "$(jf "$manifest" 'd["agents"][0]["role"]')" "tech-lead"
+  "$(jf "$manifest" 'd["agents"][0]["role"]')" "techlead"
 check_eq "the role is linked to the nested transcript that measured it" \
   "$(jf "$manifest" 'd["agents"][0]["agent_id"]')" "tl123"
 check_eq "the nested agent's own calls are counted" "$(jf "$manifest" 'd["agents"][0]["calls"]')" "1"

@@ -52,6 +52,7 @@ removed. Exit codes: 0 ok, 1 an operation failed, 2 usage or composition error.
 
 import argparse
 import json
+import os
 import re
 import subprocess
 import sys
@@ -70,6 +71,53 @@ PENDING_RE = re.compile(r'"pending_id"\s*:\s*"(pending-[0-9a-f]{16,128})"')
 IDENTITY_PATH = "/var/lib/cfgms/steward/certs/steward-identity.json"
 PENDING_PATH = "/var/lib/cfgms/steward/certs/steward-pending.json"
 MAX_COUNT = 4096
+PODMAN_TIMEOUT_S = 180       # "podman run" may pull; no call may hang a caller forever
+CLI_TIMEOUT_S = 180
+# The environment a controller CLI or podman child gets is an allowlist: what the
+# programs need to find the user's profile, OS secret storage and tools, and nothing
+# else (no tokens or API keys of the harness host's other tools).
+CHILD_ENV_NAMES = frozenset({
+    # Locating programs and the user's profile on Linux, macOS and Windows. The cfg
+    # CLI keeps its software authenticators in OS secret storage (Windows: the user
+    # profile and platform key provider; Linux: TPM or the Secret Service over D-Bus;
+    # macOS: the keychain), cmd/cfg/cmd/authenticator.go.
+    "PATH", "PATHEXT", "HOME", "USER", "LOGNAME", "USERNAME", "USERDOMAIN", "USERPROFILE",
+    "HOMEDRIVE", "HOMEPATH", "APPDATA", "LOCALAPPDATA", "PROGRAMDATA", "SYSTEMROOT",
+    "SYSTEMDRIVE", "WINDIR", "COMSPEC", "TEMP", "TMP", "TMPDIR", "LANG", "LANGUAGE", "TZ",
+    "DBUS_SESSION_BUS_ADDRESS",
+    # Network: a proxy the host needs, and extra trust anchors (they add trust; they
+    # cannot turn verification off).
+    "HTTPS_PROXY", "HTTP_PROXY", "NO_PROXY", "https_proxy", "http_proxy", "no_proxy",
+    "SSL_CERT_FILE", "SSL_CERT_DIR",
+    # podman's connection to its machine or remote service.
+    "CONTAINER_HOST", "CONTAINER_CONNECTION", "CONTAINER_SSHKEY", "CONTAINERS_CONF",
+    "CONTAINERS_STORAGE_CONF", "CONTAINERS_REGISTRIES_CONF",
+    # The two cfg CLI settings an operator may give by environment instead of flags
+    # (cmd/cfg/cmd: CFGMS_API_URL, authenticator_login.go authenticatorEnvVar). The
+    # driver sets no CFGMS_* name itself. CFGMS_TLS_INSECURE* never passes.
+    "CFGMS_API_URL", "CFGMS_AUTHENTICATOR",
+})
+CHILD_ENV_PREFIXES = ("XDG_", "LC_")
+
+
+def cli_env():
+    """The environment for a controller CLI or podman child: the allowlisted names of
+    this process's environment only. Names compare case-insensitively on Windows."""
+    names = {n.upper() for n in CHILD_ENV_NAMES} if os.name == "nt" else CHILD_ENV_NAMES
+
+    def allowed(k):
+        key = k.upper() if os.name == "nt" else k
+        return key in names or key.startswith(CHILD_ENV_PREFIXES)
+    return {k: v for k, v in os.environ.items() if allowed(k)}
+
+
+def run_cli(runner, args):
+    """One controller CLI call: no stdin, a timeout, a safe environment."""
+    try:
+        return runner(args, capture_output=True, text=True, timeout=CLI_TIMEOUT_S,
+                      stdin=subprocess.DEVNULL, env=cli_env())
+    except subprocess.TimeoutExpired:
+        raise RuntimeFailure(f"controller CLI timed out after {CLI_TIMEOUT_S}s") from None
 
 
 class CompositionError(Exception):
@@ -142,6 +190,10 @@ def validate(doc):
     cli = doc.get("controller_cli", [])
     if not isinstance(cli, list) or not all(isinstance(a, str) and a for a in cli):
         raise CompositionError("controller_cli must be a list of non-empty strings")
+    if any("insecure" in a.lower() for a in cli):
+        # --tls-insecure (cmd/cfg) turns off TLS verification for every call made
+        # through controller_cli; the cell never runs the CLI that way.
+        raise CompositionError("controller_cli must not turn off TLS verification (--tls-insecure)")
     out = dict(doc)
     out["mac_prefix"] = ":".join(octets)
     out["network"] = {"name": net["name"], "mtu": mtu}
@@ -227,7 +279,11 @@ class Podman:
         self.binary, self.runner = binary, runner
 
     def _run(self, args, check=True):
-        r = self.runner([self.binary] + args, capture_output=True, text=True)
+        try:
+            r = self.runner([self.binary] + args, capture_output=True, text=True,
+                            stdin=subprocess.DEVNULL, timeout=PODMAN_TIMEOUT_S, env=cli_env())
+        except subprocess.TimeoutExpired:
+            raise RuntimeFailure(f"podman {args[0]} timed out after {PODMAN_TIMEOUT_S}s") from None
         if check and r.returncode != 0:
             raise RuntimeFailure(f"podman {args[0]} failed: {r.stderr.strip()[:300]}")
         return r
@@ -344,23 +400,37 @@ DEFAULT_MAX_CONTROLLER_CALLS = 12   # the controller caps passkey login begins p
 
 def controller_stewards(comp, selector, runner):
     """{steward_id: tenant_id} for the stewards a selector matches, through one
-    controller CLI call. An empty match is an empty dict."""
+    controller CLI call. An empty match is an empty dict. A steward ID whose rows
+    disagree on the tenant is left out: an ambiguous record confirms nothing."""
     args = list(comp["controller_cli"]) + ["steward", "status", selector, "--json"]
-    r = runner(args, capture_output=True, text=True)
+    r = run_cli(runner, args)
     if r.returncode != 0:
         msg = (r.stderr or r.stdout or "").strip()
         if "matched no stewards" in msg:
             return {}
         raise RuntimeFailure(f"controller status failed: {msg[:300]}")
     try:
-        out = {}
+        pairs = []
         for entry in json.loads(r.stdout):
             data = (entry.get("payload") or {}).get("data") or {}
-            if entry.get("success") and isinstance(data.get("id"), str):
-                out[data["id"]] = data.get("tenant_id")
-        return out
+            if entry.get("success"):
+                pairs.append((data.get("id"), data.get("tenant_id")))
+        return unique_tenants(pairs)
     except (json.JSONDecodeError, AttributeError, TypeError) as e:
         raise RuntimeFailure("controller status output was not the expected JSON") from e
+
+
+def unique_tenants(pairs):
+    """{steward_id: tenant_id} from (id, tenant) pairs. An id whose rows disagree on
+    the tenant is dropped: an ambiguous record never confirms a target."""
+    out, bad = {}, set()
+    for sid, tenant in pairs:
+        if not isinstance(sid, str):
+            continue
+        if sid in out and out[sid] != tenant:
+            bad.add(sid)
+        out.setdefault(sid, tenant)
+    return {s: t for s, t in out.items() if s not in bad}
 
 
 def tag(comp, rows, runner=subprocess.run):
@@ -396,7 +466,12 @@ def tag(comp, rows, runner=subprocess.run):
         else:
             budget -= 1
             args = list(comp["controller_cli"]) + ["steward", "tag", "add", sid] + list(comp["tags"])
-            r = runner(args, capture_output=True, text=True)
+            try:
+                r = run_cli(runner, args)
+            except RuntimeFailure as e:
+                res["error"] = str(e)
+                results.append(res)
+                continue
             res["ok"] = r.returncode == 0
             res["error"] = None if res["ok"] else (r.stderr or r.stdout or "").strip()[:300]
         results.append(res)

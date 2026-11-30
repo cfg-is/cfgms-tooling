@@ -86,6 +86,12 @@ def main():
             texts.append(Path(argv[i + 1]).read_text())
         if a.startswith("body=@"):
             texts.append(Path(a[6:]).read_text())
+    payload = None
+    if argv[:2] == ["api", "graphql"] and opt(argv, "--input") == "-":
+        # project-queue.sh sends its GraphQL request on stdin; log it so a
+        # test can read the exact draft body that would be stored
+        payload = sys.stdin.read()
+        texts.append(payload)
     if LOG:
         with open(LOG, "a") as fh:
             fh.write(json.dumps({"tool": "gh", "argv": argv, "texts": texts,
@@ -98,6 +104,17 @@ def main():
         print(os.environ.get("FSM_FAKE_GH_TOKEN", "ghp_fake"))
         return 0
     fail = os.environ.get("FSM_FAKE_GH_FAIL", "")
+    if payload is not None and "addProjectV2DraftIssue" in payload:
+        # project-queue.sh create-draft: the draft is "stored" in the log above;
+        # FSM_FAKE_GH_FAIL=create-draft makes GitHub refuse it
+        if fail == "create-draft":
+            print("fake gh: create-draft refused", file=sys.stderr)
+            return 1
+        print(json.dumps({"data": {"addProjectV2DraftIssue": {"projectItem": {"id": "PVTI_fakedraft01"}}}}))
+        return 0
+    if payload is not None and "updateProjectV2ItemFieldValue" in payload:
+        print(json.dumps({"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI_fakedraft01"}}}}))
+        return 0
     if argv[:2] == ["api", "graphql"] and "closedByPullRequestsReferences" in " ".join(argv):
         # check_existing_prs_for_issue: open PRs whose body closes the issue
         # ("closes": [N] on a fixture PR), already shaped like its --jq output

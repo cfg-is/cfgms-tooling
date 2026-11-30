@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Hermetic tests for pipeline-watch.sh — the event watcher that replaces the
-# fixed `/loop 20m /pipeline` cadence with edge-triggered wake-ups.
+# a fixed loop cadence with edge-triggered wake-ups.
 #
 # Covers:
 #  - first tick baselines silently (no spurious wake on arm)
@@ -289,7 +289,7 @@ else printf '  FAIL  pid file left behind after shutdown\n'; fail=$((fail + 1));
 
 # --- a re-arm is a RESUME, not a cold start (issue #4130) -------------------
 # The harness Monitor that hosts this watcher caps a watch at 30 minutes, so a
-# long-lived `/pipeline watch` IS a chain of restarts. Each start used to zero
+# long-lived `/orc watch` IS a chain of restarts. Each start used to zero
 # drained_streak and last_full and re-emit `full_cycle reason=startup`, which
 # (a) demanded a full cycle -- measured $1.24-$2.37 each -- every 30 minutes
 # against a design rate of one per two hours, (b) made the interval branch

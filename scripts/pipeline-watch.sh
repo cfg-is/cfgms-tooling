@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # pipeline-watch.sh — event watcher for the autonomous pipeline.
 #
-# Replaces the fixed `/loop 20m /pipeline` cadence with edge-triggered wake-ups.
+# Replaces a fixed loop cadence with edge-triggered wake-ups.
 # The loop runs as a host process and prints NOTHING while pipeline state is
 # unchanged, so a quiet pipeline costs zero model tokens. Every printed line is
-# one event that wakes the session; `.claude/commands/pipeline.md` maps each
-# event name to the bundle of §4 steps that event justifies running.
+# one event that wakes the session; `.claude/commands/orc.md` (watch mode) maps
+# each event name to the steps that event justifies running.
 #
 # Two probe tiers keep the poll cheap:
 #   fast (default 60s)  — local only: git ls-remote, docker ps, container age,
@@ -491,7 +491,7 @@ cmd_watch() {
 
   # A restart is NOT a cold start, and it is not rare: the harness Monitor that
   # hosts this watcher caps a watch at 30 minutes, so a long-lived
-  # `/pipeline watch` IS a chain of restarts. Resetting the persisted state on
+  # `/orc watch` IS a chain of restarts. Resetting the persisted state on
   # each one (issue #4130) broke three things at once:
   #
   #   - every restart emitted `full_cycle reason=startup`, and each such event

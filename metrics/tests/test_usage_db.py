@@ -278,13 +278,13 @@ class TestReportGroupBy(unittest.TestCase):
     def test_group_by_segment_sums_correctly(self):
         root = Path(tempfile.mkdtemp())
         local_session(root, "proj", "sess1", command="/po", n_calls=2)
-        local_session(root, "proj", "sess2", command="/pipeline", n_calls=1)
+        local_session(root, "proj", "sess2", command="/orc", n_calls=1)
         conn = udb.open_db(Path(tempfile.mkdtemp()) / "usage.db")
         udb.ingest_local_and_containers(conn, PRICING, [root], Path("/nonexistent"), force=False)
         rows = udb.query_group_by(conn, "segment")
         by_key = {r[0]: r for r in rows}
         self.assertEqual(by_key["/po"][1], 2)  # calls
-        self.assertEqual(by_key["/pipeline"][1], 1)
+        self.assertEqual(by_key["/orc"][1], 1)
 
     def test_group_by_container_isolates_dev_agent_cost(self):
         sessions = Path(tempfile.mkdtemp())

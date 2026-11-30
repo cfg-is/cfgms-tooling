@@ -25,7 +25,8 @@ config file on the agent host (see `config.example.json`).
 | Build and test-cell signing | next |
 | Controller rolling replacement with restore | next |
 | Steward rollout driver (ring 0 virtual, ring 0.5 hosts) | next |
-| Prometheus retention outside the cell; scrape config | next |
+| Scrape relay (`scrape_relay.py`) and Prometheus scrape config (`prometheus.example.yml`) | done |
+| Prometheus retention outside the cell | next |
 
 ## Commands
 
@@ -45,7 +46,10 @@ The config path is `--config`, then `$TESTCELL_CONFIG`, then
 `/etc/cfgms-testcell/cell.json`. Exit codes: 0 ok; 1 a check failed, a gate
 blocked, or GitHub or Prometheus could not be read; 2 usage or configuration
 error; 3 the kill switch is engaged (checked before GitHub is read, so an
-engaged switch exits 3 even when GitHub is down).
+engaged switch exits 3 even when GitHub is down). The switch is engaged when any
+entry exists at its path (read with lstat, so a symlink whose target is missing
+counts) or when the path cannot be checked; only a confirmed absence is released.
+The deploy agent, `testcell kill status` and the load driver all read it this way.
 
 ## Alert sink
 
@@ -111,6 +115,38 @@ on develop, a candidate is accepted only if GitHub's compare reports it as
 `required_contexts` should hold the ruleset's required checks plus
 `Post-merge build check`, the post-merge develop-sanity run that epic #5980
 requires. The config loader warns if that check is missing.
+
+## Scraping the controllers
+
+The controllers serve their service-level signals only on the private metrics
+listener, to a credential holding `monitoring:read-metrics`. That observer credential
+must never be in cleartext on disk, so it cannot go into a Prometheus configuration or
+credentials file. `scrape_relay.py` holds it in memory instead, and Prometheus scrapes
+the relay over loopback:
+
+```
+Prometheus --http--> 127.0.0.1:<port>/scrape/<node> --https + observer key--> <node>:9090
+```
+
+- **Binding.** The relay binds a loopback address only; any other listen address is
+  refused.
+- **Credential.** It reads the credential once, from the Windows Credential Manager
+  (`{"windows_target": NAME}`) or from `$CREDENTIALS_DIRECTORY` under a systemd
+  `LoadCredentialEncrypted=` unit (`{"systemd_credential": NAME}`).
+- **Requests.** It answers only `GET /scrape/<node>` for the configured nodes. It
+  forwards to the fixed signals path with the controller CA pinned, refuses redirects,
+  and passes an upstream refusal through as a status without its body.
+- **Check.** `scrape_relay.py --config FILE --check` scrapes every node once and
+  prints the status and size per node.
+
+The relay has no client authentication. Any process or account on the harness host
+can read the signals through it, though never the key. That is an accepted limit for a
+single-purpose harness host: the signals carry no tenant, steward or credential
+identifier as a label value. Do not run it on a shared host; if that is unavoidable,
+restrict the port to the Prometheus account.
+
+`prometheus.example.yml` is the matching scrape configuration: one target per node,
+with the node label choosing the relay path.
 
 ## Modes
 

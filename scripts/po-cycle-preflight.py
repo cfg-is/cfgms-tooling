@@ -56,7 +56,7 @@ ISSUE_NUM_RE = re.compile(r"#(\d+)")
 # rather than holding. Matched only inside the Dependencies section.
 DRAFT_ITEM_RE = re.compile(r"\b(PVTI_[A-Za-z0-9_-]{8,})\b")
 # One `## Dependencies` line that marks a file-overlap-only dependency, as
-# tech-lead.md writes it: `- #NNN — file-conflict: both stories edit <file>`.
+# techlead.md writes it: `- #NNN — file-conflict: both stories edit <file>`.
 # Strict on purpose: an optional list bullet, the issue number, a dash or colon,
 # then the word `file-conflict` (any case) and only a `:` reason or the end of
 # the line after it. Prose such as "#NNN is not a file-conflict" or
@@ -2546,7 +2546,7 @@ def dependency_blockers(story, dep_states, draft_dep_states=None):
     - open_deps: [(number, state)] for each `#NNN` whose state in `dep_states`
       is not CLOSED or MERGED. A dependency is satisfied whether it resolves
       to a CLOSED issue or a MERGED pull request: PR numbers appear in deps
-      when the body annotates "(PR: #MMM)" (per ba.md), and a merged PR means
+      when the body annotates "(PR: #MMM)", and a merged PR means
       the dependency is delivered. A number with no state is "UNKNOWN" and
       holds (fails closed). parse_story takes every `#NNN` of the section,
       also one in a negated sentence ("#X is not a dependency"); such a

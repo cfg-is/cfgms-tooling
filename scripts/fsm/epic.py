@@ -48,6 +48,7 @@ records, and the WIP draft of a failed run's unpublished work.
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -220,14 +221,63 @@ def quarantine_memory_git(memory_dir):
     return r.returncode, line[:300]
 
 
-def protected_allowlist(tooling_root, body):
-    """Paths of the epic's `## Protected Paths` section (design §7)."""
-    try:
-        pf = sup._load_preflight(tooling_root)
-        section = pf.extract_section(body or "", "Protected Paths")
-        return pf.extract_scope_paths(section) if section else []
-    except Exception:
-        return []
+#: The violation text for a protected path that the run's allowlist does not
+#: name (rejected.md, read by the owner).
+PROTECTED_REASON = ("protected path not unlocked: only `## Protected Paths` unlocks it "
+                    "(`## Files In Scope` unlocks only the root dependency manifests)")
+
+#: The owner follow-up marker as a first line, in any case or spacing.
+_OWNER_FOLLOWUP_LINE_RE = re.compile(r"<!--\s*owner-followup\s*-->", re.I)
+
+
+def is_owner_followup_body(body):
+    """True when the first non-blank line of the body is the owner follow-up
+    marker (`outputs.OWNER_FOLLOWUP_MARKER`, written by `file_followups`),
+    in any case or spacing."""
+    for line in (body or "").splitlines():
+        line = line.replace("﻿", "").strip()
+        if line:
+            return bool(_OWNER_FOLLOWUP_LINE_RE.fullmatch(line))
+    return False
+
+
+def protected_allowlist(tooling_root, body, extra_protected=()):
+    """The protected paths an owner run may change (design §7), each once:
+    every protected path of the body's `## Protected Paths` section, then
+    each path of its `## Files In Scope` section that is one of
+    `snapshot.FILES_IN_SCOPE_UNLOCKS` (the root dependency manifests; a
+    dependency-bump issue lists them there). Files In Scope unlocks nothing
+    else: an owner must not be able to change the rules it runs under.
+    Both sections are read with the story flow's parser. Entries are
+    normalised as `snapshot.filter_entries` does (`./go.mod` is `go.mod`),
+    and only paths that are protected (`snapshot.PROTECTED_GLOBS` plus
+    `extra_protected`, the run's gate scripts) are kept, so the list is what
+    the run unlocked. `filter_entries` allows only an exact path: a glob or
+    a directory allows nothing, and the checks for `.git`, gitlinks,
+    symlinks and credential-like names come before the allowlist.
+
+    A body that is still an owner's follow-up draft (first line
+    `<!-- owner-followup -->`) unlocks nothing through `## Protected Paths`:
+    an owner must not be able to grant a later owner access to the rules
+    owners run under. `outputs.parse_followups` already removes the section
+    from every follow-up; this is the second layer."""
+    named = []
+    if not is_owner_followup_body(body):
+        try:
+            pf = sup._load_preflight(tooling_root)
+            section = pf.extract_section(body or "", "Protected Paths")
+            named = pf.extract_scope_paths(section) if section else []
+        except Exception:
+            named = []
+    in_scope = [p for p in sup.scope_allowlist(tooling_root, body)
+                if snapshot.normalize_allow_path(p) in snapshot.FILES_IN_SCOPE_UNLOCKS]
+    protected = tuple(snapshot.PROTECTED_GLOBS) + tuple(extra_protected)
+    out = []
+    for path in list(named) + in_scope:
+        path = snapshot.normalize_allow_path(path)
+        if path and path not in out and snapshot.is_protected(path, protected):
+            out.append(path)
+    return out
 
 
 def parse_agent_definition(text):
@@ -667,10 +717,14 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("base_branch_missing")
         title, body = item.get("title", ""), item.get("body", "")
         x["title"] = title
-        x["allowlist"] = protected_allowlist(self.svc.tooling_root, body)
+        # Read once, here. The list is kept in the run's state (ctx.extra)
+        # and a resume restores it from state.jsonl; nothing reads the item
+        # body again, so a later edit of the issue does not widen this run.
         x["gate_scripts"] = snapshot.makefile_gate_scripts(
             self.repo.git("cat-file", "blob", f"{develop}:Makefile", check=False)
             .stdout.decode("utf-8", "replace"))
+        x["allowlist"] = protected_allowlist(self.svc.tooling_root, body,
+                                             extra_protected=x["gate_scripts"])
         snapshot.materialize_workspace(self.repo, self.run.path, self.run.workspace, develop,
                                        develop, p["branch"], publish.PUBLIC_URL,
                                        populate=self.tooling_populate(develop))
@@ -933,7 +987,8 @@ class EpicSupervisor(sup.Supervisor):
         try:
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace, base_tree,
                                      allowlist=self.x.get("allowlist", []),
-                                     extra_protected=self.x.get("gate_scripts", []))
+                                     extra_protected=self.x.get("gate_scripts", []),
+                                     protected_reason=PROTECTED_REASON)
         except snapshot.SnapshotTooLarge as exc:
             self.write_rejected(n, "Snapshot refused", [f"- {exc}", "",
                                 "Remove build output and large generated files from the workspace."])
@@ -1078,7 +1133,8 @@ class EpicSupervisor(sup.Supervisor):
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace,
                                      self.repo.tree_of(parent_commit),
                                      allowlist=self.x.get("allowlist", []),
-                                     extra_protected=self.x.get("gate_scripts", []))
+                                     extra_protected=self.x.get("gate_scripts", []),
+                                     protected_reason=PROTECTED_REASON)
         except snapshot.SnapshotTooLarge:
             return False
         return snap.tree == tree
@@ -1733,16 +1789,44 @@ class EpicSupervisor(sup.Supervisor):
             self.run.append("note", followups=pr_)
         sc = self.scanner()
         private = self.private_text() if fups else None
+        filed = self._followups_filed()
         for i, f in enumerate(fups):
+            digest = self._followup_digest(f)
+            if digest in filed or (i, None) in filed:
+                # supervisor.finish runs this handler again on resume when
+                # the run ended before `terminal_done`: never file twice
+                self.run.append("note", followups=f"follow-up {i} already filed")
+                continue
             if sc.scan_texts({"followup_title": f["title"], "followup_body": f["body"]}):
                 self.run.append("note", followups=f"follow-up {i} dropped: secret scan hit")
                 continue
             if private.holds_copy(f["body"]) or private.holds_copy(f["title"]):
                 self.run.append("note", followups=f"follow-up {i} dropped: it holds a private file")
                 continue
-            bf = self.wtext(f"followup-{i}.md", f["body"])
+            # The marker goes on here, after parse_followups sanitised the
+            # owner's text and stripped any marker the owner wrote, so line 1
+            # is always the supervisor's own (outputs.OWNER_FOLLOWUP_MARKER).
+            body = f"{outputs.OWNER_FOLLOWUP_MARKER}\n\n{f['body']}"
+            bf = self.wtext(f"followup-{i}.md", body)
             ok, _out = self.svc.helper.create_fix_issue_defer(f["title"], bf)
-            self.run.append("note", followup=i, filed=ok)
+            self.run.append("note", followup=i, filed=ok, followup_sha=digest)
+
+    @staticmethod
+    def _followup_digest(f):
+        return hashlib.sha256(f"{f['title']}\0{f['body']}".encode()).hexdigest()
+
+    def _followups_filed(self):
+        """What earlier passes of file_followups filed, from the run record:
+        `note` records with `followup` (index), `filed` and `followup_sha`.
+        A failed filing (`filed: false`) is not counted, so a resume retries
+        it. A record without `followup_sha` (written before the field
+        existed) counts by index, as (index, None)."""
+        done = set()
+        for r in self.run.records():
+            if r.get("type") != "note" or r.get("filed") is not True or "followup" not in r:
+                continue
+            done.add(r.get("followup_sha") or (r["followup"], None))
+        return done
 
     def fin_report(self):
         self._keep_claim("done.md")
