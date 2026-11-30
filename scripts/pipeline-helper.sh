@@ -908,8 +908,8 @@ SPLICE_EOF
     strict_check_title "$verb" "$title" || exit 1
     # --pin files a dependency pin bump: the `dependencies` label, and a title
     # in the `deps:` commit scope the pin story uses.
-    if [ "$pin" = 1 ] && [ "${title#deps:}" = "$title" ]; then
-      echo "ERROR: file-fix refused — --pin needs a title that starts with 'deps:'"
+    if [ "$pin" = 1 ] && ! [[ "$title" =~ ^deps:\ [^[:space:]] ]]; then
+      echo "ERROR: file-fix refused — --pin needs a title that starts with 'deps: ' and a subject after it"
       exit 1
     fi
     strict_stage_body "$verb" "$body_file" || exit 1
@@ -929,6 +929,9 @@ SPLICE_EOF
         echo "ERROR: file-fix refused — body has a '## Protected Paths' section (the section that lets an owner run change protected paths)."
         echo "       A protected-path unlock is the founder's release: file it with file-fix-protected, which always asks a person."
         exit 1
+      elif [ "$pp_rc" -eq 4 ]; then
+        echo "ERROR: file-fix refused — body has a NUL or another control character (only tab and line ends are allowed)"
+        exit 1
       elif [ "$pp_rc" -ne 0 ]; then
         echo "ERROR: file-fix refused — could not check the body for a '## Protected Paths' section: ${pp_out}"
         exit 1
@@ -936,7 +939,10 @@ SPLICE_EOF
     else
       pp_rc=0
       pp_out=$(python3 -I "$pp_script" body-list "$body_copy" 2>&1) || pp_rc=$?
-      if [ "$pp_rc" -ne 0 ]; then
+      if [ "$pp_rc" -eq 4 ]; then
+        echo "ERROR: file-fix-protected refused — body has a NUL or another control character (only tab and line ends are allowed)"
+        exit 1
+      elif [ "$pp_rc" -ne 0 ]; then
         echo "ERROR: file-fix-protected refused — the '## Protected Paths' section is not a list of exact paths:"
         printf '%s\n' "$pp_out"
         exit 1
@@ -965,6 +971,10 @@ SPLICE_EOF
     printf '%s\n' "$fix_out"
     issue_num=$(printf '%s\n' "$fix_out" | grep -oE 'CREATED_ISSUE:[^:]+:#[0-9]+' | grep -oE '[0-9]+$' || true)
     if [ "$verb" = "file-fix-protected" ]; then
+      if [ -z "$issue_num" ]; then
+        echo "ERROR: file-fix-protected — the issue number could not be read from the create output, so the unlocked paths cannot be reported"
+        exit 1
+      fi
       while IFS= read -r p; do
         [ -n "$p" ] && echo "PROTECTED_PATHS:#${issue_num}:${p}"
       done <<< "$pp_out"

@@ -11,15 +11,25 @@ founder's release. This file reads that section with the reader the owner
 run uses (`extract_section`, `SECTION_RE`, `_header_matches` and
 `extract_scope_paths` in po-cycle-preflight.py, loaded through
 `fsm/outputs.py` `_preflight`, the loader `outputs.strip_protected_paths`
-uses), so a check here and the owner run cannot read a body differently.
+uses), so a check here and the owner run cannot read a body differently
+when both run the same tooling revision. A newer reader in the owner run can
+take a heading form this copy does not know.
 
-Command line (exit 0 on success, 3 on a refusal, 1 when it cannot run):
+Command line (exit 0 on success, 3 on a refusal, 4 on a control character,
+1 when it cannot run):
+
+Both commands refuse (exit 4, "control") a body with a NUL or another
+control character other than tab, LF and CR: a layer that drops such a
+character later can make a heading appear that no check saw.
 
   strict-protected-paths.py body-check <body_file>
       `file-fix`. Prints "absent" (exit 0), or "present" (exit 3) when the
       reader finds a `## Protected Paths` section: any heading form the
       reader takes (decorated, `## protected paths:`), CRLF line ends, and
-      a heading inside a code fence (the reader counts it).
+      a heading inside a code fence (the reader counts it). The check also
+      reads the body with invisible characters removed (BOM, zero-width,
+      soft hyphen) and in Unicode NFKC form, and refuses a section found in
+      any of them.
 
   strict-protected-paths.py body-list <body_file>
       `file-fix-protected`. The section must be there once and non-empty,
@@ -32,6 +42,7 @@ Command line (exit 0 on success, 3 on a refusal, 1 when it cannot run):
 import os
 import re
 import sys
+import unicodedata
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fsm"))
@@ -50,12 +61,30 @@ def _read(path):
         return fh.read().decode("utf-8", "surrogateescape")
 
 
+# Characters a renderer or a sanitizer can drop without a visible change.
+_INVISIBLE = dict.fromkeys(map(ord, "\u200b\u200c\u200d\u2060\ufeff\u00ad"))
+
+
+def has_control(text):
+    """True for NUL or any C0 control character other than tab, LF and CR,
+    and for DEL."""
+    return any((ord(c) < 32 and c not in "\t\n\r") or ord(c) == 127 for c in text)
+
+
 def _forms(text):
-    """The body as given and with CRLF/CR made LF. A check that refuses
-    reads both, so a line end the reader does not see now cannot hide a
-    heading that it sees after GitHub or a sanitizer changes the line ends."""
-    yield text
-    yield text.replace("\r\n", "\n").replace("\r", "\n")
+    """The forms of the body a check that refuses reads: as given; with
+    CRLF/CR made LF; with invisible characters removed; in NFKC form; and
+    with both. A heading the reader does not see now cannot be one that it
+    sees after GitHub or a sanitizer changes the text. Refusing more is the
+    safe direction."""
+    seen = set()
+    lf = text.replace("\r\n", "\n").replace("\r", "\n")
+    stripped = lf.translate(_INVISIBLE)
+    for t in (text, lf, stripped, unicodedata.normalize("NFKC", lf),
+              unicodedata.normalize("NFKC", stripped)):
+        if t not in seen:
+            seen.add(t)
+            yield t
 
 
 def _section_headers(pf, text):
@@ -127,6 +156,9 @@ def section_paths(text):
 
 
 def main(argv):
+    if len(argv) == 2 and argv[0] in ("body-check", "body-list") and has_control(_read(argv[1])):
+        print("control")
+        return 4
     if len(argv) == 2 and argv[0] == "body-check":
         if has_section(_read(argv[1])):
             print("present")

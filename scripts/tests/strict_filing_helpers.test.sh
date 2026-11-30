@@ -585,6 +585,7 @@ PP_VARIANTS=(
   'empty section|## Protected Paths\n'
   'inside a code fence|```\n## Protected Paths\n- `.claude/agents/techlead.md`\n```\n'
   'CRLF line ends|## Protected Paths\r\n- `.claude/agents/techlead.md`\r\n'
+  'CR only line ends|\r## Protected Paths\r- `.claude/agents/techlead.md`\r'
   'first section|'
 )
 i=0
@@ -631,6 +632,28 @@ EOF
   check "owner-run reader finds no section either ($desc)" $? ""
 done
 
+# A heading hidden by a character that a later layer can drop or fold.
+for v in 'zero-width space in the name|## Prot\xe2\x80\x8bected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'BOM before the heading|\xef\xbb\xbf## Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'soft hyphen in the name|## Pro\xc2\xadtected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'fullwidth letter (NFKC)|## \xef\xbc\xb0rotected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'fullwidth number signs (NFKC)|\xef\xbc\x83\xef\xbc\x83 Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'zero-width space + fullwidth letter|## \xef\xbc\xb0rot\xe2\x80\x8bected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'NUL in the name|## Prot\x00ected Paths\n- `.claude/agents/techlead.md`\n|control character' \
+         'NUL before the heading|\x00## Protected Paths\n- `.claude/agents/techlead.md`\n|control character' \
+         'NUL with no heading|some\x00text\n|control character' \
+         'escape character|some\x1btext\n|control character' \
+         'DEL character|some\x7ftext\n|control character'; do
+  desc="${v%%|*}"; rest="${v#*|}"; want="${rest##*|}"; sec="${rest%|*}"
+  pp_body "$SCR/pphid.md" "$sec"
+  reset; rc=0; out=$(run file-fix "Fix: pp" "$SCR/pphid.md") || rc=$?
+  if [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"$want"* ]]; then ok "file-fix refuses a hidden heading or control character ($desc)"
+  else bad "file-fix refuses a hidden heading or control character ($desc)" "rc=$rc calls=$(calls | tr '\n' ' ') out=$out"; fi
+done
+pp_body "$SCR/pptab.md" '## Notes\n\tindented with a tab\r\n'
+reset; rc=0; out=$(run file-fix "Fix: ok" "$SCR/pptab.md") || rc=$?
+check "file-fix files a body with a tab and a CRLF (not control characters here)" "$rc" "rc=$rc out=$out"
+
 R6="$TMP/repo6"; make_repo "$R6"; rm -f "$R6/.claude/tooling/scripts/lib/strict-protected-paths.py"
 pp_body "$R6/.pipeline-scratch/b.md" '## Goal2\nnone\n'
 reset; rc=0; out=$(bash "$R6/.claude/tooling/scripts/pipeline-helper.sh" file-fix "Fix: x" "$R6/.pipeline-scratch/b.md" 2>&1) || rc=$?
@@ -665,6 +688,14 @@ pp_body "$SCR/ppdir.md" '## Protected Paths\n- `.claude/agents/`\n'
 refuse_ffp "file-fix-protected: a directory is refused" "is a directory" "Fix: p" "$SCR/ppdir.md"
 pp_body "$SCR/ppdot.md" '## Protected Paths\n- `scripts/../.claude/settings.json`\n'
 refuse_ffp "file-fix-protected: a '..' component is refused" "'..' component" "Fix: p" "$SCR/ppdot.md"
+pp_body "$SCR/ppabs.md" '## Protected Paths\n- `/etc/passwd.md`\n'
+refuse_ffp "file-fix-protected: an absolute path is refused" "not a plain repository-relative path" "Fix: p" "$SCR/ppabs.md"
+pp_body "$SCR/ppbs.md" '## Protected Paths\n- `.claude\\agents\\techlead.md`\n'
+refuse_ffp "file-fix-protected: a backslash path is refused" "not a plain repository-relative path" "Fix: p" "$SCR/ppbs.md"
+pp_body "$SCR/ppnoext.md" '## Protected Paths\n- `some/unknownname`\n'
+refuse_ffp "file-fix-protected: a path the section parser does not read is refused" "is not read by the section parser" "Fix: p" "$SCR/ppnoext.md"
+pp_body "$SCR/ppnul.md" '## Protected Paths\n- `go.mod`\n\x00\n'
+refuse_ffp "file-fix-protected: a NUL is refused" "control character" "Fix: p" "$SCR/ppnul.md"
 pp_body "$SCR/ppprose.md" '## Protected Paths\nall of .claude\n'
 refuse_ffp "file-fix-protected: prose in the section is refused" "not one list item" "Fix: p" "$SCR/ppprose.md"
 pp_body "$SCR/pptwo.md" '## Protected Paths\n- `go.mod`\n\n```\n## Protected Paths\n- `go.sum`\n```\n'
@@ -700,6 +731,9 @@ refuse_fix "--pin with a title that does not start with deps:" "Fix: bump x" "$B
 refuse_fix "--pin with a title 'Deps:' (case matters)" "Deps: bump x" "$BODY" --pin
 refuse_fix "--pin with a Protected Paths body" "deps: bump x" "$SCR/pp1.md" --pin
 refuse_fix "--pin=1 form" "deps: bump x" "$BODY" --pin=1
+refuse_fix "--pin with an empty subject ('deps:')" "deps:" "$BODY" --pin
+refuse_fix "--pin with an empty subject ('deps: ')" "deps: " "$BODY" --pin
+refuse_fix "--pin with no space after the colon" "deps:bump x" "$BODY" --pin
 reset; rc=0; out=$(run file-fix "deps: bump x" "$BODY" --pin) || rc=$?
 check "file-fix --pin succeeds with a deps: title" "$rc" "rc=$rc out=$out"
 grep -q '"repos/cfg-is/cfgms/issues/555/labels", "-f", "labels\[\]=dependencies"' "$LOG"
