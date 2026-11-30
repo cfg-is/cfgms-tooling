@@ -4,8 +4,11 @@ grant client. Run: python3 testcell/tests/scenarios_test.py"""
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
+import secrets
 import ssl
 import subprocess
 import sys
@@ -20,27 +23,22 @@ sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "load"))
 sys.path.insert(2, str(Path(__file__).resolve().parents[1]))
 
 import cell  # noqa: E402
+import credstore  # noqa: E402
 import driver  # noqa: E402
 import fence  # noqa: E402
 import grant  # noqa: E402
 from driver_test import CONTROLLER, ROWS, SID1, SID2, FakeClock, FakeCLI, composition, done, status_json  # noqa: E402
 
 TENANT = "load-synthetic"
-CRED = "cfgag_0123abcd_" + "s3cr3t-Value_" * 3
+# Generated per run: no static secret in the tests.
+CRED = "cfgag_" + secrets.token_hex(6) + "_" + secrets.token_urlsafe(24)
 PUBLIC = "https://controller-api.example:8443"
 RUN, RESULT = "run-0001", "result-0001"
 
 
-def write_cred(tmp, value=CRED, mode=0o600):
-    p = os.path.join(tmp, "grant.cred")
-    with open(p, "w") as f:
-        f.write(value + "\n")
-    os.chmod(p, mode)
-    return p
-
-
 def grant_comp(tmp, enabled, **over):
-    load = {"scenarios": enabled, "grant": {"api_url": PUBLIC, "credential_file": write_cred(tmp)},
+    load = {"scenarios": enabled,
+            "grant": {"api_url": PUBLIC, "credential": {"systemd_credential": "load-grant"}},
             "script_run": {"script_id": "load-probe", "version": "1.0.0"},
             "web_session": {"authenticator": "load-operator"}}
     load.update(over)
@@ -144,6 +142,23 @@ class Base(unittest.TestCase):
         self.tmp = self._tmp.name
         Path(self.tmp, "rev").write_text("abc1234\n")
         self.clock = FakeClock()
+        # Stand-in for the directory systemd fills from LoadCredentialEncrypted=.
+        self.creds = os.path.join(self.tmp, "credentials")
+        os.mkdir(self.creds, 0o700)
+        Path(self.creds, "load-grant").write_text(CRED + "\n")
+        saved = os.environ.get("CREDENTIALS_DIRECTORY")
+        os.environ["CREDENTIALS_DIRECTORY"] = self.creds
+        self.addCleanup(lambda: os.environ.pop("CREDENTIALS_DIRECTORY", None) if saved is None
+                        else os.environ.__setitem__("CREDENTIALS_DIRECTORY", saved))
+
+    def use_windows_store(self, reader):
+        """Act as a Windows host whose Credential Manager answers through reader."""
+        orig_platform, orig_reader = credstore.PLATFORM, credstore.read_windows_credential
+        credstore.PLATFORM, credstore.read_windows_credential = "win32", reader
+
+        def restore():
+            credstore.PLATFORM, credstore.read_windows_credential = orig_platform, orig_reader
+        self.addCleanup(restore)
 
     def tearDown(self):
         self._tmp.cleanup()
@@ -483,7 +498,8 @@ class GrantClientTests(Base):
         for url in ("http://controller-api.example:8443", "https:// spaced", "https://"):
             with self.subTest(setting=url), self.assertRaises(cell.CompositionError):
                 driver.load_settings(grant_comp(self.tmp, ["api_read"],
-                                                grant={"api_url": url, "credential_file": "/x/cred"}))
+                                                grant={"api_url": url,
+                                                       "credential": {"systemd_credential": "load-grant"}}))
 
     def test_every_call_has_a_timeout_and_the_credential_only_in_the_header(self):
         seen = []
@@ -504,49 +520,102 @@ class GrantClientTests(Base):
 # -- secret handling --------------------------------------------------------------------
 
 class SecretTests(Base):
-    def test_credential_file_must_be_private_regular_and_hold_a_credential(self):
-        good = write_cred(self.tmp)
-        self.assertEqual(grant.read_secret_file(good), CRED)
-        os.chmod(good, 0o640)
-        with self.assertRaises(grant.CredentialError) as cm:
-            grant.read_secret_file(good)
-        self.assertNotIn(CRED, str(cm.exception))
-        os.chmod(good, 0o600)
-        with self.assertRaises(grant.CredentialError) as cm:
-            grant.read_secret_file(self.tmp)                     # a directory
-        self.assertIn("not a regular file", str(cm.exception))
-        bad = write_cred(self.tmp, value="not-a-grant-credential")
-        with self.assertRaises(grant.CredentialError) as cm:
-            grant.read_secret_file(bad)
-        self.assertNotIn("not-a-grant-credential", str(cm.exception))
+    """The grant credential comes from the OS credential store (credstore.py), never a
+    file option. Stand-ins: a CREDENTIALS_DIRECTORY like the one systemd fills from an
+    encrypted credential, and a fake CredReadW. The value is generated per run."""
 
-    def test_a_symlinked_credential_file_is_refused(self):
-        real = write_cred(self.tmp)
-        link = os.path.join(self.tmp, "link.cred")
-        os.symlink(real, link)
-        with self.assertRaises(grant.CredentialError) as cm:
-            grant.read_secret_file(link)
-        self.assertIn("symlink", str(cm.exception))
-
-    @unittest.skipIf(os.geteuid() == 0, "root owns every file it creates; the owner check needs a non-root run")
-    def test_ownership_is_checked_on_the_open_descriptor(self):
-        real_euid = os.geteuid
-        os.geteuid = lambda: real_euid() + 1
-        try:
-            with self.assertRaises(grant.CredentialError) as cm:
-                grant.read_secret_file(write_cred(self.tmp))
-        finally:
-            os.geteuid = real_euid
-        self.assertIn("not owned", str(cm.exception))
-
-    def test_an_unsafe_credential_file_is_a_recorded_error_without_the_secret(self):
-        comp = grant_comp(self.tmp, ["api_read"])
-        os.chmod(comp["load"]["grant"]["credential_file"], 0o644)
+    def test_systemd_source_is_read_into_the_client(self):
         ctl = FakeController()
+        _, rows = self.cycle(grant_comp(self.tmp, ["api_read"]), transport=self.with_server(ctl))
+        self.assertTrue(all(r["ok"] for r in rows), rows)
+        self.assertTrue(ctl.requests and all(r["auth"] == f"Bearer {CRED}" for r in ctl.requests))
+
+    def test_windows_source_is_read_through_credread(self):
+        asked = []
+
+        def fake_credread(target):
+            asked.append(target)
+            return CRED + "\r\n"
+        self.use_windows_store(fake_credread)
+        ctl = FakeController()
+        comp = grant_comp(self.tmp, ["api_read"],
+                          grant={"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}})
         _, rows = self.cycle(comp, transport=self.with_server(ctl))
-        self.assertEqual(ctl.requests, [])
-        self.assertEqual(steps(rows), ["api_read/error"])
+        self.assertTrue(all(r["ok"] for r in rows), rows)
+        self.assertEqual(set(asked), {"cfgms-load-grant"})
+        self.assertTrue(all(r["auth"] == f"Bearer {CRED}" for r in ctl.requests))
+
+    def test_windows_source_off_windows_is_a_clean_error(self):
+        orig = credstore.PLATFORM
+        credstore.PLATFORM = "linux"
+        self.addCleanup(setattr, credstore, "PLATFORM", orig)
+        with self.assertRaises(grant.CredentialError) as cm:
+            grant.load_credential(("windows_target", "cfgms-load-grant"))
+        self.assertIn("systemd_credential", str(cm.exception))
+
+    def test_the_file_option_is_refused_at_load_naming_both_sources(self):
+        comp = grant_comp(self.tmp, ["api_read"],
+                          grant={"api_url": PUBLIC, "credential_file": "/etc/cfgms-testcell/load-grant.cred"})
+        with self.assertRaises(cell.CompositionError) as cm:
+            driver.load_settings(comp)
+        for word in ("credential_file", "windows_target", "systemd_credential"):
+            self.assertIn(word, str(cm.exception))
+        both = grant_comp(self.tmp, ["api_read"],
+                          grant={"api_url": PUBLIC, "credential": {"systemd_credential": "load-grant"},
+                                 "credential_file": "/x"})
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(both)
+
+    def test_bad_sources_are_refused_at_load(self):
+        for cred in ({}, {"file": "/x"}, {"windows_target": "a", "systemd_credential": "b"},
+                     {"windows_target": "has space"}, {"systemd_credential": "../escape"}, "load-grant", None):
+            with self.subTest(cred=cred), self.assertRaises(cell.CompositionError):
+                driver.load_settings(grant_comp(self.tmp, ["api_read"],
+                                                grant={"api_url": PUBLIC, "credential": cred}))
+        with self.assertRaises(cell.CompositionError) as cm:     # no source at all
+            driver.load_settings(grant_comp(self.tmp, ["api_read"], grant={"api_url": PUBLIC}))
+        self.assertIn("credential", str(cm.exception))
+
+    def test_a_missing_or_wrong_value_is_a_recorded_error_without_the_secret(self):
+        ctl = FakeController()
+        os.remove(os.path.join(self.creds, "load-grant"))
+        _, rows = self.cycle(grant_comp(self.tmp, ["api_read"]), transport=self.with_server(ctl))
+        self.assertEqual((steps(rows), ctl.requests), (["api_read/error"], []))
+        for f in os.listdir(os.path.join(self.tmp, "results")):
+            os.remove(os.path.join(self.tmp, "results", f))
+        wrong = "not-a-grant-" + secrets.token_urlsafe(16)
+        Path(self.creds, "load-grant").write_text(wrong + "\n")
+        _, rows = self.cycle(grant_comp(self.tmp, ["api_read"]), transport=self.with_server(ctl))
+        self.assertEqual((steps(rows), ctl.requests), (["api_read/error"], []))
+        self.assertNotIn(wrong, json.dumps(rows))
+        self.assertIn("does not hold a grant credential", rows[0]["detail"])
+
+    def test_the_value_never_reaches_output(self):
+        def boom_after_read(target):
+            return CRED
+        self.use_windows_store(boom_after_read)
+        ctl = FakeController(script_status=403)     # the refusal echoes the credential
+        comp = grant_comp(self.tmp, ["api_read", "script_run", "web_session"],
+                          grant={"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}})
+        out = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
+            cli, rows = self.cycle(comp, transport=self.with_server(ctl))
+        self.assertTrue(ctl.requests)
         self.assertNotIn(CRED, json.dumps(rows))
+        self.assertNotIn(CRED, out.getvalue())
+        self.assertNotIn(CRED, json.dumps(cli.calls))
+        self.assertNotIn(CRED, json.dumps([k.get("env", {}) for k in cli.kwargs]))
+        self.assertNotIn(CRED, json.dumps(driver.load_settings(comp)))
+        # Error texts name the source, not the value.
+        Path(self.creds, "load-grant").write_bytes(b"\xff\xfe" + CRED.encode())
+        with self.assertRaises(grant.CredentialError) as cm:
+            grant.load_credential(("systemd_credential", "load-grant"))
+        chain, e = [], cm.exception
+        while e is not None and len(chain) < 10:   # every exception reachable from it
+            chain.append(repr(e) + repr(getattr(e, "object", b"")))
+            e = e.__cause__ or e.__context__
+        self.assertNotIn(CRED, "".join(chain))
+        self.assertNotIn(CRED.encode(), "".join(chain).encode())
 
     def test_redaction_of_result_rows(self):
         ctx = driver.Context({"controller_cli": ["cfg"]}, {}, None, None, None,
@@ -678,8 +747,8 @@ class ScenarioTests(Base):
     def test_settings_are_validated_strictly(self):
         bad = [
             {"scenarios": ["api_read"], "grant": None},
-            {"grant": {"api_url": PUBLIC, "credential_file": "/x", "token": "inline"}},
-            {"grant": {"api_url": PUBLIC, "credential_file": "relative"}},
+            {"grant": {"api_url": PUBLIC, "credential": {"systemd_credential": "g"}, "token": "inline"}},
+            {"grant": {"api_url": PUBLIC, "credential": {"systemd_credential": "g"}, "ca_file": "relative"}},
             {"script_run": {"script_id": "p", "version": "latest"}},
             {"script_run": {"script_id": "p", "version": "v1.0.0"}},
             {"script_run": {"script_id": "../p", "version": "1.0.0"}},

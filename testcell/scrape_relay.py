@@ -66,9 +66,11 @@ import urllib.parse
 import urllib.request
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import credstore  # noqa: E402  (shared OS credential store loader)
+
 SIGNALS_PATH = "/api/v1/health/metrics/prometheus"
 NODE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,31}$")
-CRED_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 MAX_BODY = 32 * 1024 * 1024
 UPSTREAM_TIMEOUT = 20
 
@@ -105,12 +107,7 @@ def validate(doc):
     ca = doc.get("controller_ca")
     if not isinstance(ca, str) or not ca:
         raise RelayError("controller_ca must be the path of the controller CA certificate")
-    cred = doc.get("credential")
-    if not isinstance(cred, dict) or len(cred) != 1:
-        raise RelayError("credential must name exactly one of windows_target or systemd_credential")
-    (kind, name), = cred.items()
-    if kind not in ("windows_target", "systemd_credential") or not isinstance(name, str) or not CRED_NAME_RE.match(name):
-        raise RelayError("credential must be {\"windows_target\": NAME} or {\"systemd_credential\": NAME}")
+    kind, name = _relay_error(credstore.parse_source, doc.get("credential"))
     nodes = doc.get("nodes")
     if not isinstance(nodes, dict) or not nodes:
         raise RelayError("nodes must map node names to https://host:port URLs")
@@ -125,60 +122,25 @@ def validate(doc):
     return {"listen": (str(ip), port), "controller_ca": ca, "credential": (kind, name), "nodes": clean}
 
 
+def _relay_error(fn, *args, **kw):
+    """Run a credstore call and raise its error as a RelayError, with the same text."""
+    try:
+        return fn(*args, **kw)
+    except credstore.CredentialError as e:
+        raise RelayError(str(e)) from None
+
+
 def read_windows_credential(target):
-    """The blob of a generic Windows credential, as text. Windows only."""
-    import ctypes
-    from ctypes import wintypes
-
-    class CREDENTIAL(ctypes.Structure):
-        _fields_ = [("Flags", wintypes.DWORD), ("Type", wintypes.DWORD), ("TargetName", wintypes.LPWSTR),
-                    ("Comment", wintypes.LPWSTR), ("LastWritten", wintypes.FILETIME),
-                    ("CredentialBlobSize", wintypes.DWORD), ("CredentialBlob", ctypes.POINTER(ctypes.c_ubyte)),
-                    ("Persist", wintypes.DWORD), ("AttributeCount", wintypes.DWORD), ("Attributes", ctypes.c_void_p),
-                    ("TargetAlias", wintypes.LPWSTR), ("UserName", wintypes.LPWSTR)]
-
-    advapi = ctypes.WinDLL("advapi32", use_last_error=True)
-    advapi.CredReadW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, ctypes.POINTER(ctypes.POINTER(CREDENTIAL))]
-    advapi.CredReadW.restype = wintypes.BOOL
-    advapi.CredFree.argtypes = [ctypes.c_void_p]
-    p = ctypes.POINTER(CREDENTIAL)()
-    if not advapi.CredReadW(target, 1, 0, ctypes.byref(p)):
-        raise RelayError(f"credential {target!r} not found in the Windows Credential Manager "
-                         f"(error {ctypes.get_last_error()})")
-    try:
-        c = p.contents
-        raw = bytes(c.CredentialBlob[:c.CredentialBlobSize])
-    finally:
-        advapi.CredFree(p)
-    try:
-        return raw.decode("utf-16-le")
-    except UnicodeDecodeError as e:
-        raise RelayError(f"credential {target!r} is not text") from e
+    """The blob of a generic Windows credential, as text. Windows only (credstore.py)."""
+    return _relay_error(credstore.read_windows_credential, target)
 
 
 def read_systemd_credential(name, env=os.environ):
-    d = env.get("CREDENTIALS_DIRECTORY")
-    if not d:
-        raise RelayError("CREDENTIALS_DIRECTORY is not set; run the relay from a unit with LoadCredentialEncrypted=")
-    try:
-        with open(os.path.join(d, name), encoding="utf-8") as f:
-            return f.read()
-    except UnicodeDecodeError as e:
-        raise RelayError(f"credential {name!r} is not text") from e
-    except OSError as e:
-        raise RelayError(f"cannot read credential {name!r}: {e.strerror or e}") from e
+    return _relay_error(credstore.read_systemd_credential, name, env)
 
 
 def load_key(cred, env=os.environ, platform=sys.platform):
-    kind, name = cred
-    if kind == "windows_target":
-        if platform != "win32":
-            raise RelayError("a windows_target credential needs the Windows Credential Manager; "
-                             "use systemd_credential on this host")
-        key = read_windows_credential(name)
-    else:
-        key = read_systemd_credential(name, env)
-    key = key.strip()
+    key = _relay_error(credstore.load_secret, cred, env, platform)
     if len(key) < 20 or any(c.isspace() for c in key):
         raise RelayError("the credential does not look like an API key")
     return key

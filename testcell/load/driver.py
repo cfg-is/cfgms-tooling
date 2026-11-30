@@ -21,7 +21,7 @@ Configuration lives in the cell composition (see cell.py) under "load":
     "cell_name": "lab",
     "kill_switch": "/var/lib/cfgms-testcell/state/KILL",
     "grant": {"api_url": "https://<controller-api>:<port>",
-              "credential_file": "/etc/cfgms-testcell/load-grant.cred"},
+              "credential": {"windows_target": "cfgms-load-grant"}},
     "api_read": {"operations": ["stewards", "steward", "steward_dna"]},
     "script_run": {"script_id": "<id>", "version": "<exact version>", "params": {},
                    "timeout_seconds": 300},
@@ -55,8 +55,9 @@ fenced steward IDs, and an empty fence means no action at all (recorded once as
 cell/no_targets). The kill switch is checked before
 every controller call; an engaged or unreadable switch ends the cycle, recorded once
 as cell/kill_switch. Every controller CLI child runs without stdin, with a timeout
-and without the TLS-skip environment switches. The grant credential is read from a
-private file and is never in argv, a result row or an error message.
+and without the TLS-skip environment switches. The grant credential is read from the
+OS credential store into memory only (testcell/credstore.py) and is never in argv, a
+result row or an error message.
 
 Commands:
   run      run scenarios forever every interval_seconds (or once with --once). Errors

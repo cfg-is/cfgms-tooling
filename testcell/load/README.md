@@ -158,9 +158,34 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
   the revision pair. Load alerts are measure-only and never page.
 - **Live queries** are not part of the mix.
 
-`api_read` and `script_run` need `load.grant` (`api_url`, `credential_file`, optional
-`ca_file`, default the composition's `controller_ca`). Every new section is validated
-strictly: unknown keys, missing fields and out-of-range values are errors.
+`api_read` and `script_run` need `load.grant`. It has `api_url`, `credential`, and an
+optional `ca_file`, which defaults to the composition's `controller_ca`. Every new
+section is validated strictly: unknown keys, missing fields and out-of-range values
+are errors.
+
+### Grant credential
+
+The automation grant credential is never a file in cleartext. `load.grant.credential`
+names where the OS keeps it. The driver reads it from there on every cycle, holds it
+in memory only, and sends it only as the `Authorization` header. The loader
+(`testcell/credstore.py`) is the same one the scrape relay uses.
+
+- **Windows:** `{"windows_target": "cfgms-load-grant"}`, a generic credential in the
+  Windows Credential Manager of the account that runs the driver. Store it as that
+  account with `cmdkey /generic:cfgms-load-grant /user:load-grant /pass`. With `/pass`
+  and no value, cmdkey prompts, so the secret is not in the command line or history.
+- **Linux:** `{"systemd_credential": "load-grant"}`, an encrypted systemd credential.
+  1. Encrypt it once:
+     `systemd-ask-password "grant credential:" | systemd-creds encrypt --name=load-grant - /etc/credstore.encrypted/load-grant`
+  2. Give the driver's unit `LoadCredentialEncrypted=load-grant:/etc/credstore.encrypted/load-grant`.
+
+  systemd then decrypts it into `$CREDENTIALS_DIRECTORY` for the unit's lifetime
+  only. Outside such a unit (for example `run --once` by hand), wrap the command in
+  `systemd-run --pipe --wait -p LoadCredentialEncrypted=...`.
+
+A composition that still has the old `load.grant.credential_file` is refused when it
+loads, and the message names the two options. `ca_file` is the controller's CA
+certificate: it is public and not a secret, so a plain file is right for it.
 
 ### Safety
 
@@ -214,10 +239,11 @@ strictly: unknown keys, missing fields and out-of-range values are errors.
   only `CFGMS_API_URL` and `CFGMS_AUTHENTICATOR` from the cfg CLI's own. So
   `CFGMS_TLS_INSECURE*`, tokens and API keys never reach a child. A
   `controller_cli` with `--tls-insecure` is refused when the composition loads.
-- **Grant credential.** Read from a regular file owned by this user with mode 600,
-  opened without following a symlink. It is sent only as the `Authorization` header,
-  never in argv, a result row or an error message. Result details are redacted:
-  grant credentials, bearer tokens, cookie values and csrf tokens.
+- **Grant credential.** Read from the OS credential store into memory only (see
+  "Grant credential" above). It is sent only as the `Authorization` header, and never
+  appears in argv, a result row, an error message (or any exception chained to one),
+  a repr or a log. Result details are redacted: grant credentials, bearer tokens,
+  cookie values and csrf tokens.
 - **HTTP.** `https://` only, verified against the CA; redirects are refused (urllib
   would otherwise resend the `Authorization` header); timeouts on every call; a
   controller that drops the connection mid-response is a failed step.
