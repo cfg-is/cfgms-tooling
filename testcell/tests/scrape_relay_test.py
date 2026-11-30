@@ -149,6 +149,16 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(get(self.port, "/scrape/ctrl-a", method="POST")[0], 405)
         self.assertEqual(self.calls, [])
 
+    def test_slot_is_released_after_each_scrape(self):
+        srv = serve(relay.make_handler({"ctrl-a": "https://n-a:9090"}, lambda u: (200, "text/plain", b"ok\n"),
+                                       log=io.StringIO(), max_concurrent=1))
+        port = srv.server_address[1]
+        try:
+            self.assertEqual([get(port, "/scrape/ctrl-a")[0] for _ in range(3)], [200, 200, 200])
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
     def test_concurrent_scrapes_are_capped(self):
         gate = threading.Event()
 
@@ -332,6 +342,22 @@ class UpstreamTests(unittest.TestCase):
         status, _, _ = relay.make_fetch(self.ca, KEY, timeout=1)(f"https://127.0.0.1:{port}")
         self.assertEqual(status, 504)
         self.assertLess(time.monotonic() - t0, 3)
+
+    def test_reads_spaced_just_under_the_timeout_still_end_at_the_deadline(self):
+        # Each gap (1.5 s) is shorter than the 2 s timeout, so a per-read socket timeout
+        # alone would let the third read run to about 3 s; limiting each read to the
+        # time left ends the scrape at the 2 s deadline.
+        def spaced(h):
+            h.end_headers()
+            for _ in range(4):
+                h.wfile.write(b"x")
+                h.wfile.flush()
+                time.sleep(1.5)
+        port = self.upstream(lambda h: (200, {}, spaced))
+        t0 = time.monotonic()
+        status, _, _ = relay.make_fetch(self.ca, KEY, timeout=2)(f"https://127.0.0.1:{port}")
+        self.assertEqual(status, 504)
+        self.assertLess(time.monotonic() - t0, 2.6)
 
     def test_upstream_content_type_is_never_passed_through(self):
         port = self.upstream(lambda h: (200, {"Content-Type": "text/html"}, b"cfgms_up 1\n"))
