@@ -503,7 +503,7 @@ the gates). Two layers hold this:
    `## Protected Paths` unlocks nothing; only the Files In Scope manifest
    rule applies. Techlead does not keep line 1: for an owner follow-up (a
    draft with no issue) it writes a new body file under
-   `.claude/scratch/techlead/` from the story template and files it with
+   `.pipeline-scratch/techlead/` from the story template and files it with
    `pipeline-helper.sh file-fix` (cfgms `.claude/agents/techlead.md`), and
    nothing tells it to copy the marker. So after materialisation the marker
    is normally gone and this layer does not apply; it covers a body that

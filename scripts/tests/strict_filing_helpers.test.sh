@@ -7,7 +7,7 @@
 # `--skip-validation`; a rule for a raw issue-create call with `--repo <r>`
 # also admits a later `--repo`. `create-tooling-issue` and `file-fix` accept no argument that
 # changes what they do. These tests assert that every widening argument, every
-# body file outside <repo>/.claude/scratch/, and every known token shape is
+# body file outside <repo>/.pipeline-scratch/, and every known token shape is
 # refused BEFORE any network call, that the repository is a constant, and that
 # file-fix makes exactly the calls create-fix-issue makes.
 #
@@ -41,10 +41,10 @@ check() { # check <desc> <condition-rc> [detail]
 # ── Fixtures ──────────────────────────────────────────────────────────────
 # make_repo <dir>: a git work tree with the real helper, parser and FSM
 # credential-name list at .claude/tooling/scripts/, the fake project-queue.sh
-# beside them, and an empty .claude/scratch/.
+# beside them, and an empty .pipeline-scratch/.
 make_repo() {
   local r="$1" s="$1/.claude/tooling/scripts"
-  mkdir -p "$s/lib" "$s/fsm" "$r/.claude/scratch"
+  mkdir -p "$s/lib" "$s/fsm" "$r/.pipeline-scratch"
   git init -q "$r"
   cp "$SRC/pipeline-helper.sh" "$SRC/po-cycle-preflight.py" "$s/"
   [[ -f "$SRC/no_story_class.py" ]] && cp "$SRC/no_story_class.py" "$s/"
@@ -163,7 +163,7 @@ export PATH="$BIN:$PATH"
 R="$TMP/repo"
 make_repo "$R"
 HELPER="$R/.claude/tooling/scripts/pipeline-helper.sh"
-SCR="$R/.claude/scratch"
+SCR="$R/.pipeline-scratch"
 # Real project-queue.sh copy for the get-item cases.
 PQ="$TMP/pq"; mkdir -p "$PQ"
 cp "$SRC/project-queue.sh" "$PQ/"
@@ -245,12 +245,18 @@ else
   refuse_tooling "unreadable body file" "title" "$SCR/unreadable.md"
 fi
 
-echo "== body path: only <repo>/.claude/scratch/*.md =="
+echo "== body path: only <repo>/.pipeline-scratch/*.md =="
 mkdir -p "$TMP/outside"; write_body "$TMP/outside/b.md"
 refuse_tooling "body outside the repo" "title" "$TMP/outside/b.md"
 write_body "$R/b.md"
 refuse_tooling "body at the repo root (not scratch)" "title" "$R/b.md"
 refuse_tooling "../ out of scratch" "title" "$SCR/../../b.md"
+# The old folder under .claude/ is not accepted any more (no dual acceptance).
+mkdir -p "$R/.claude/scratch"; write_body "$R/.claude/scratch/b.md"
+refuse_tooling ".claude/scratch/ (the old folder) is refused" "title" "$R/.claude/scratch/b.md"
+reset; rc=0; out=$(run file-fix "title" "$R/.claude/scratch/b.md") || rc=$?
+[[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"must be under $SCR/"* ]]
+check "file-fix: .claude/scratch/ (the old folder) is refused" $? "rc=$rc calls=$(calls) out=$out"
 ln -s "$TMP/outside" "$SCR/sub"
 refuse_tooling "parent folder is a symlink out of scratch" "title" "$SCR/sub/b.md"
 write_body "$SCR/body.txt"
@@ -260,21 +266,21 @@ refuse_tooling "credential-name denylist (id_rsa*)" "title" "$SCR/id_rsa.md"
 reset; rc=0; out=$(cd "$SCR" && bash "$HELPER" create-tooling-issue "title" "body.md" 2>&1) || rc=$?
 check "relative path inside scratch is accepted" "$rc" "rc=$rc out=$out"
 # scratch itself a symlink: refused even though the file resolves there.
-R2="$TMP/repo2"; make_repo "$R2"; rmdir "$R2/.claude/scratch"
-ln -s "$TMP/outside" "$R2/.claude/scratch"
-reset; rc=0; out=$(bash "$R2/.claude/tooling/scripts/pipeline-helper.sh" create-tooling-issue "title" "$R2/.claude/scratch/b.md" 2>&1) || rc=$?
+R2="$TMP/repo2"; make_repo "$R2"; rmdir "$R2/.pipeline-scratch"
+ln -s "$TMP/outside" "$R2/.pipeline-scratch"
+reset; rc=0; out=$(bash "$R2/.claude/tooling/scripts/pipeline-helper.sh" create-tooling-issue "title" "$R2/.pipeline-scratch/b.md" 2>&1) || rc=$?
 [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"real directory"* ]]
-check ".claude/scratch is a symlink: refused" $? "rc=$rc calls=$(calls) out=$out"
+check ".pipeline-scratch is a symlink: refused" $? "rc=$rc calls=$(calls) out=$out"
 # helper not inside a git work tree at <repo>/.claude/tooling/scripts: refused.
-R3="$TMP/notgit"; make_repo "$R3"; rm -rf "$R3/.git"; write_body "$R3/.claude/scratch/b.md"
-reset; rc=0; out=$(bash "$R3/.claude/tooling/scripts/pipeline-helper.sh" create-tooling-issue "title" "$R3/.claude/scratch/b.md" 2>&1) || rc=$?
+R3="$TMP/notgit"; make_repo "$R3"; rm -rf "$R3/.git"; write_body "$R3/.pipeline-scratch/b.md"
+reset; rc=0; out=$(bash "$R3/.claude/tooling/scripts/pipeline-helper.sh" create-tooling-issue "title" "$R3/.pipeline-scratch/b.md" 2>&1) || rc=$?
 [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"cannot determine the repository"* ]]
 check "repo root cannot be determined (no git work tree): refused" $? "rc=$rc calls=$(calls) out=$out"
 # the git top level is a parent of <repo>: refused (the helper is not at
 # <toplevel>/.claude/tooling/scripts).
 R4="$TMP/nested"; mkdir -p "$R4"; git init -q "$R4"; make_repo "$R4/inner"; rm -rf "$R4/inner/.git"
-write_body "$R4/inner/.claude/scratch/b.md"
-reset; rc=0; out=$(bash "$R4/inner/.claude/tooling/scripts/pipeline-helper.sh" create-tooling-issue "title" "$R4/inner/.claude/scratch/b.md" 2>&1) || rc=$?
+write_body "$R4/inner/.pipeline-scratch/b.md"
+reset; rc=0; out=$(bash "$R4/inner/.claude/tooling/scripts/pipeline-helper.sh" create-tooling-issue "title" "$R4/inner/.pipeline-scratch/b.md" 2>&1) || rc=$?
 [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"cannot determine the repository"* ]]
 check "git top level is not <repo>: refused" $? "rc=$rc calls=$(calls) out=$out"
 
@@ -514,8 +520,8 @@ out=$(bash "$HELPER" validate-story-body "$SCR/bad.md" 2>&1)
 check "validate-story-body alone still prints its hint" $? "$out"
 
 R5="$TMP/repo5"; make_repo "$R5"; rm -f "$R5/.claude/tooling/scripts/po-cycle-preflight.py"
-write_body "$R5/.claude/scratch/b.md"
-reset; rc=0; out=$(bash "$R5/.claude/tooling/scripts/pipeline-helper.sh" file-fix "title" "$R5/.claude/scratch/b.md" 2>&1) || rc=$?
+write_body "$R5/.pipeline-scratch/b.md"
+reset; rc=0; out=$(bash "$R5/.claude/tooling/scripts/pipeline-helper.sh" file-fix "title" "$R5/.pipeline-scratch/b.md" 2>&1) || rc=$?
 [[ $rc -ne 0 ]] && no_calls
 check "parser missing: refused (no silent skip of validation)" $? "rc=$rc calls=$(calls) out=$out"
 
