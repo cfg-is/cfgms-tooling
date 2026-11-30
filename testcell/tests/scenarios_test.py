@@ -1,0 +1,970 @@
+#!/usr/bin/env python3
+"""Tests for the load scenarios, the target fence, the kill switch check and the
+grant client. Run: python3 testcell/tests/scenarios_test.py"""
+
+from __future__ import annotations
+
+import json
+import os
+import ssl
+import subprocess
+import sys
+import tempfile
+import threading
+import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+sys.path.insert(1, str(Path(__file__).resolve().parents[1] / "load"))
+sys.path.insert(2, str(Path(__file__).resolve().parents[1]))
+
+import cell  # noqa: E402
+import driver  # noqa: E402
+import fence  # noqa: E402
+import grant  # noqa: E402
+from driver_test import CONTROLLER, ROWS, SID1, SID2, FakeClock, FakeCLI, composition, done, status_json  # noqa: E402
+
+TENANT = "load-synthetic"
+CRED = "cfgag_0123abcd_" + "s3cr3t-Value_" * 3
+PUBLIC = "https://controller-api.example:8443"
+RUN, RESULT = "run-0001", "result-0001"
+
+
+def write_cred(tmp, value=CRED, mode=0o600):
+    p = os.path.join(tmp, "grant.cred")
+    with open(p, "w") as f:
+        f.write(value + "\n")
+    os.chmod(p, mode)
+    return p
+
+
+def grant_comp(tmp, enabled, **over):
+    load = {"scenarios": enabled, "grant": {"api_url": PUBLIC, "credential_file": write_cred(tmp)},
+            "script_run": {"script_id": "load-probe", "version": "1.0.0"},
+            "web_session": {"authenticator": "load-operator"}}
+    load.update(over)
+    return composition(tmp, **load)
+
+
+def results(tmp):
+    return driver.read_results(os.path.join(tmp, "results"))[0]
+
+
+def steps(rows):
+    return [f"{r['scenario']}/{r['step']}" for r in rows]
+
+
+class FakeController:
+    """The automation grant routes the scenarios call, answered from tables."""
+
+    def __init__(self, run_tenant=TENANT, result_statuses=("running", "completed"), script_status=201,
+                 device_count=1, failed_jobs=0):
+        self.requests, self.run_tenant = [], run_tenant
+        self.result_statuses = list(result_statuses)
+        self.script_status = script_status
+        self.device_count, self.failed_jobs = device_count, failed_jobs
+
+    def handle(self, method, path, headers, body):
+        self.requests.append({"method": method, "path": path, "auth": headers.get("Authorization"),
+                              "body": body})
+        base = f"/api/v1/automation/runs/{RUN}"
+        if method == "POST" and path == "/api/v1/automation/runs":
+            return 201, {"data": {"run_id": RUN, "tenant_id": self.run_tenant or body["tenant_id"]}}
+        if method == "POST" and path == base + "/end":
+            return 200, {"data": {"run_id": RUN, "ended": True}}
+        if method == "GET" and path == base + "/stewards":
+            return 200, {"data": [{"id": SID1, "tenant_id": TENANT}, {"id": SID2, "tenant_id": TENANT}]}
+        if method == "GET" and path.startswith(base + "/stewards/"):
+            rest = path[len(base + "/stewards/"):]
+            if rest.endswith("/dna"):
+                return 200, {"data": {"attributes": {"os": "linux"}}}
+            return 200, {"data": {"id": rest, "tenant_id": TENANT}}
+        if method == "POST" and path == base + "/scripts":
+            if self.script_status != 201:
+                return self.script_status, {"error": {"code": "SCRIPT_NOT_APPROVED", "message": f"no {CRED}"}}
+            return 201, {"data": {"run_id": RESULT, "tenant_id": TENANT, "device_count": self.device_count,
+                                  "version": body["version"], "script_id": body["script_id"]}}
+        if method == "GET" and path == f"{base}/results/{RESULT}":
+            st = self.result_statuses.pop(0) if len(self.result_statuses) > 1 else self.result_statuses[0]
+            return 200, {"data": {"run_id": RESULT, "status": st, "failed_jobs": self.failed_jobs}}
+        return 404, {"error": {"code": "NOT_FOUND", "message": "x"}}
+
+    def paths(self, method=None):
+        return [r["path"] for r in self.requests if method in (None, r["method"])]
+
+
+class Loopback:
+    """A loopback HTTP server running a handler function(method, path, headers, body)
+    -> (status, doc), or raw(handler) for full control of the reply."""
+
+    def __init__(self, handle=None, raw=None):
+        class H(BaseHTTPRequestHandler):
+            def _do(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                body = json.loads(self.rfile.read(n)) if n else None
+                if raw is not None:
+                    raw(self, body)
+                    return
+                status, doc = handle(self.command, self.path, dict(self.headers), body)
+                data = json.dumps(doc).encode()
+                self.send_response(status)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(data)))
+                self.end_headers()
+                self.wfile.write(data)
+
+            do_GET = do_POST = _do
+
+            def log_message(self, *a):
+                pass
+
+        self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
+        self.url = f"http://127.0.0.1:{self.httpd.server_address[1]}"
+        threading.Thread(target=self.httpd.serve_forever, kwargs={"poll_interval": 0.05}, daemon=True).start()
+
+    def close(self):
+        self.httpd.shutdown()
+        self.httpd.server_close()
+
+    def transport(self):
+        """The grant module's real transport (redirect refusal included), with the
+        https URL the client was given mapped onto this plain loopback server."""
+        real = grant.urllib_transport(None)
+
+        def transport(method, url, headers, body, timeout):
+            assert url.startswith(PUBLIC + "/")
+            return real(method, self.url + url[len(PUBLIC):], headers, body, timeout)
+        return transport
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self._tmp = tempfile.TemporaryDirectory()
+        self.tmp = self._tmp.name
+        Path(self.tmp, "rev").write_text("abc1234\n")
+        self.clock = FakeClock()
+
+    def tearDown(self):
+        self._tmp.cleanup()
+
+    def cycle(self, comp, cli=None, rows=ROWS, transport=None, cycle_no=0):
+        cli = cli or FakeCLI(self.clock)
+        driver.run_cycle(comp, driver.load_settings(comp), cycle_no, runner=cli, clock=self.clock,
+                         sleep=self.clock.sleep, rows=rows, transport=transport)
+        return cli, results(self.tmp)
+
+    def with_server(self, ctl):
+        srv = Loopback(ctl.handle)
+        self.addCleanup(srv.close)
+        return srv.transport()
+
+
+# -- target fence ---------------------------------------------------------------------
+
+class FenceTests(Base):
+    def targets(self, rows, controller=CONTROLLER, real=None):
+        comp = composition(self.tmp, scenarios=["config_push"])
+        if real is not None:
+            comp["real_stewards"] = real
+        cli = FakeCLI(self.clock, controller=controller)
+        ctx = driver.Context(comp, driver.load_settings(comp), cli, self.clock, self.clock.sleep,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
+                             kill=fence.KillGuard(os.path.join(self.tmp, "KILL")))
+        return driver.fenced_targets(ctx, rows), cli
+
+    def test_all_four_conditions_met_is_a_target_in_name_order(self):
+        targets, cli = self.targets(ROWS)
+        self.assertEqual(targets, [SID1, SID2])
+        # One confirmation call naming exactly the candidates, never the other tenant's.
+        confirm = [c for c in cli.calls if c[3:5] == ["steward", "status"]]
+        self.assertEqual(confirm, [["cfg", "--authenticator", "load-admin", "steward", "status",
+                                    f"id:{SID1},{SID2}", "--json"]])
+
+    def test_condition_1_an_undeclared_container_is_never_a_target(self):
+        rows = [dict(r) for r in ROWS]
+        rows[0]["declared"] = False          # SID2's container is surplus
+        del rows[1]["declared"]              # SID1's row says nothing
+        targets, _ = self.targets(rows)
+        self.assertEqual(targets, [])
+
+    def test_condition_2_an_identity_naming_another_tenant_is_never_a_target(self):
+        rows = [dict(r) for r in ROWS]
+        rows[1]["tenant_id"] = "other"
+        targets, _ = self.targets(rows, controller={SID1: TENANT, SID2: TENANT})
+        self.assertEqual(targets, [SID2])
+
+    def test_condition_3_the_controller_must_place_it_in_the_load_tenant(self):
+        targets, _ = self.targets(ROWS, controller={SID1: "other", SID2: TENANT})
+        self.assertEqual(targets, [SID2])
+        targets, _ = self.targets(ROWS, controller={SID2: TENANT})   # SID1 unknown to the controller
+        self.assertEqual(targets, [SID2])
+
+    def test_condition_4_a_declared_real_steward_is_never_a_target(self):
+        targets, cli = self.targets(ROWS, real=[SID1])
+        self.assertEqual(targets, [SID2])
+        self.assertNotIn(SID1, " ".join(" ".join(c) for c in cli.calls))
+
+    def test_an_id_whose_controller_rows_disagree_on_tenant_is_dropped(self):
+        class Dup(FakeCLI):
+            def __call__(self, argv, capture_output=True, text=True, timeout=None, **kw):
+                self.calls.append(list(argv))
+                return done(0, status_json([(SID1, TENANT), (SID1, "other"), (SID2, TENANT)]))
+        comp = composition(self.tmp, scenarios=["config_push"])
+        ctx = driver.Context(comp, driver.load_settings(comp), Dup(self.clock), self.clock, self.clock.sleep,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
+                             kill=fence.KillGuard(os.path.join(self.tmp, "KILL")))
+        self.assertEqual(driver.fenced_targets(ctx, ROWS), [SID2])
+        self.assertEqual(cell.unique_tenants([("a", "t"), ("a", "u"), ("b", "t"), ("b", "t")]), {"b": "t"})
+
+    def test_a_failed_confirmation_gives_no_targets_and_is_recorded(self):
+        for answer in (done(1, "", "Error: 503 Service Unavailable"), done(0, "not json")):
+            with self.subTest(answer=answer.stdout or answer.stderr):
+                handlers = {("steward", "status"): answer}
+
+                class Broken(FakeCLI):
+                    def __call__(self, argv, capture_output=True, text=True, timeout=None, **kw):
+                        self.calls.append(list(argv))
+                        return handlers[("steward", "status")]
+                comp = composition(self.tmp, scenarios=["config_push"])
+                cli, rows = self.cycle(comp, cli=Broken(self.clock))
+                self.assertFalse(any(c[3:5] == ["config", "upload"] for c in cli.calls))
+                self.assertIn("cell/targets", steps(rows))
+                self.assertEqual(rows[-1]["detail"], "no target stewards confirmed in the load tenant")
+                os.remove(os.path.join(self.tmp, "results", os.listdir(os.path.join(self.tmp, "results"))[0]))
+
+    def test_the_fence_gates_the_existing_scenarios_too(self):
+        comp = composition(self.tmp)
+        handlers = {("job", "submit"): done(0, "Job ID: b13b0aa9-2561-46f2-acd5-d1787acca0a8\nTarget count: 1\n"),
+                    ("job", "status"): done(0, "Status:  completed\n")}
+        cli, rows = self.cycle(comp, cli=FakeCLI(self.clock, handlers, controller={SID2: TENANT}))
+        self.assertEqual(sorted(cli.uploaded), [SID2])
+        pre = ["cfg", "--authenticator", "load-admin"]
+        self.assertIn(pre + ["steward", "dna", f"id:{SID2}", "--json"], cli.calls)
+        # Every selector names exactly the fenced steward: the job reaches SID2 only, not
+        # every steward carrying the tag.
+        self.assertIn(pre + ["job", "submit", "--selector", f"id:{SID2}", "--batch-size", "5"], cli.calls)
+        self.assertEqual([c for c in cli.calls if c[3:5] == ["steward", "status"]],
+                         [pre + ["steward", "status", f"id:{SID1},{SID2}", "--json"],   # the confirmation
+                          pre + ["steward", "status", f"id:{SID2}", "--json"]])
+        self.assertFalse(any(a.startswith("tag:") for c in cli.calls for a in c))
+        self.assertTrue([r for r in rows if r["step"] == "job"][0]["ok"])
+
+    def test_web_session_targets_only_the_fenced_stewards(self):
+        cli, _ = self.cycle(grant_comp(self.tmp, ["web_session"]),
+                            cli=FakeCLI(self.clock, controller={SID2: TENANT}))
+        self.assertEqual(cli.calls[-1], ["cfg", "--authenticator", "load-operator", "steward", "status",
+                                         f"id:{SID2}", "--json"])
+
+    def test_a_job_that_targets_more_than_the_fence_is_not_followed(self):
+        handlers = {("job", "submit"): done(0, "Job ID: b13b0aa9-2561-46f2-acd5-d1787acca0a8\nTarget count: 7\n")}
+        cli, rows = self.cycle(composition(self.tmp, scenarios=["config_push"]), cli=FakeCLI(self.clock, handlers))
+        self.assertFalse(any(c[3:5] == ["job", "status"] for c in cli.calls))
+        job = rows[-1]
+        self.assertEqual((job["step"], job["ok"], job["detail"]),
+                         ("job", False, "job targets 7 stewards, the fence confirmed 2"))
+
+    def test_an_empty_fence_means_no_action_in_any_scenario(self):
+        ctl = FakeController()
+        every = ["api_reads", "config_push", "api_read", "script_run", "web_session"]
+        for rows, controller in (([], CONTROLLER), (ROWS, {})):
+            with self.subTest(rows=len(rows), controller=controller):
+                cli, out = self.cycle(grant_comp(self.tmp, every), rows=rows,
+                                      cli=FakeCLI(self.clock, controller=controller),
+                                      transport=self.with_server(ctl))
+                # Only the fence's own confirmation may run (when there are candidates).
+                self.assertTrue(all(c[3:5] == ["steward", "status"] for c in cli.calls))
+                self.assertEqual(len(cli.calls), 1 if rows else 0)
+                self.assertEqual(ctl.requests, [])
+                self.assertEqual(steps(out)[-1], "cell/no_targets")
+                self.assertEqual(out[-1]["detail"], "no target stewards confirmed in the load tenant")
+                os.remove(os.path.join(self.tmp, "results", os.listdir(os.path.join(self.tmp, "results"))[0]))
+
+    def test_each_scenario_alone_does_nothing_without_targets(self):
+        ctl = FakeController()
+        comp = grant_comp(self.tmp, ["api_reads", "config_push", "api_read", "script_run", "web_session"])
+        cli = FakeCLI(self.clock)
+        ctx = driver.Context(comp, driver.load_settings(comp), cli, self.clock, self.clock.sleep,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
+                             kill=fence.KillGuard(os.path.join(self.tmp, "KILL")), transport=self.with_server(ctl))
+        for name, fn in driver.RUNNERS.items():
+            if name == "config_push":
+                continue   # hv's scenario records its own "upload" failure without acting
+            with self.subTest(scenario=name):
+                fn(ctx, [], 0)
+        driver.RUNNERS["config_push"](ctx, [], 0)
+        self.assertEqual((cli.calls, ctl.requests), ([], []))
+        with self.assertRaises(ValueError):
+            fence.target_selector([])
+
+
+# -- kill switch ----------------------------------------------------------------------
+
+class KillSwitchTests(Base):
+    def test_engaged_from_the_start_sends_nothing(self):
+        Path(self.tmp, "KILL").write_text('{"by": "op", "reason": "maintenance"}')
+        comp = composition(self.tmp)
+        cli, rows = self.cycle(comp)
+        self.assertEqual(cli.calls, [])
+        self.assertEqual(steps(rows), ["cell/kill_switch"])
+        self.assertIn("kill switch engaged", rows[0]["detail"])
+
+    def test_checked_before_each_cli_action(self):
+        kill = Path(self.tmp, "KILL")
+
+        def engage(args):
+            kill.write_text('{"by": "op", "reason": "now"}')
+            return done(0, "ok\n")
+        comp = composition(self.tmp)
+        cli, rows = self.cycle(comp, cli=FakeCLI(self.clock, {("steward", "list"): engage}))
+        self.assertEqual([c[3:5] for c in cli.calls],
+                         [["steward", "status"], ["steward", "status"], ["steward", "list"]])
+        self.assertEqual(steps(rows)[-1], "cell/kill_switch")
+        self.assertIn("stopped before api_reads/steward_dna", rows[-1]["detail"])
+
+    def test_engaged_at_the_start_does_not_even_read_the_cell(self):
+        Path(self.tmp, "KILL").write_text("{}")
+        comp = composition(self.tmp)
+        reads = []
+        orig_status, orig_podman = cell.status, cell.Podman
+        cell.status = lambda c, rt: reads.append(1) or {"virtual": ROWS}
+        cell.Podman = lambda: None
+        try:
+            cli = FakeCLI(self.clock)
+            driver.run_cycle(comp, driver.load_settings(comp), 0, runner=cli, clock=self.clock,
+                             sleep=self.clock.sleep)
+        finally:
+            cell.status, cell.Podman = orig_status, orig_podman
+        self.assertEqual((reads, cli.calls), ([], []))
+        self.assertEqual(steps(results(self.tmp)), ["cell/kill_switch"])
+
+    def test_checked_before_each_job_status_poll(self):
+        kill = Path(self.tmp, "KILL")
+
+        def submit(args):
+            kill.write_text("{}")
+            return done(0, "Job ID: b13b0aa9-2561-46f2-acd5-d1787acca0a8\nTarget count: 2\n")
+        comp = composition(self.tmp, scenarios=["config_push"])
+        cli, rows = self.cycle(comp, cli=FakeCLI(self.clock, {("job", "submit"): submit}))
+        self.assertFalse(any(c[3:5] == ["job", "status"] for c in cli.calls))
+        self.assertIn("stopped before config_push/job_status", rows[-1]["detail"])
+
+    def test_unreadable_state_fails_closed(self):
+        Path(self.tmp, "state").write_text("a file where the state directory should be")
+        comp = composition(self.tmp, kill_switch=os.path.join(self.tmp, "state", "KILL"))
+        cli, rows = self.cycle(comp)
+        self.assertEqual(cli.calls, [])
+        self.assertEqual(steps(rows), ["cell/kill_switch"])
+        self.assertIn("cannot be read", rows[0]["detail"])
+
+    def test_a_symlink_loop_fails_closed(self):
+        os.symlink(os.path.join(self.tmp, "KILL"), os.path.join(self.tmp, "KILL"))
+        cli, rows = self.cycle(composition(self.tmp))
+        self.assertEqual(cli.calls, [])
+        self.assertEqual(steps(rows), ["cell/kill_switch"])
+
+    def test_a_dangling_symlink_is_engaged(self):
+        os.symlink(os.path.join(self.tmp, "no-such-target"), os.path.join(self.tmp, "KILL"))
+        cli, rows = self.cycle(composition(self.tmp))
+        self.assertEqual(cli.calls, [])
+        self.assertEqual(steps(rows), ["cell/kill_switch"])
+        self.assertIn("kill switch engaged", rows[0]["detail"])
+
+    def test_without_a_kill_switch_nothing_is_sent(self):
+        comp = composition(self.tmp)
+        ctx = driver.Context(comp, driver.load_settings(comp), FakeCLI(self.clock), self.clock, self.clock.sleep,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234")
+        with self.assertRaises(fence.Stopped):
+            ctx.cli("api_reads", "steward_list", ["steward", "list"])
+        self.assertEqual(ctx.runner.calls, [])
+
+    def test_the_kill_switch_is_a_required_setting(self):
+        comp = composition(self.tmp)
+        del comp["load"]["kill_switch"]
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(comp)
+        comp["load"]["kill_switch"] = "relative/KILL"
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(comp)
+
+    def test_checked_before_each_http_call_and_the_run_is_still_ended(self):
+        ctl = FakeController()
+        kill = Path(self.tmp, "KILL")
+        orig = ctl.handle
+
+        def handle(method, path, headers, body):
+            out = orig(method, path, headers, body)
+            if path.endswith("/stewards"):
+                kill.write_text("{}")
+            return out
+        ctl.handle = handle
+        comp = grant_comp(self.tmp, ["api_read"])
+        _, rows = self.cycle(comp, transport=self.with_server(ctl))
+        self.assertEqual(ctl.paths(), ["/api/v1/automation/runs", f"/api/v1/automation/runs/{RUN}/stewards",
+                                       f"/api/v1/automation/runs/{RUN}/end"])
+        self.assertEqual(steps(rows), ["api_read/run_begin", "api_read/stewards", "api_read/run_end",
+                                       "cell/kill_switch"])
+
+
+# -- grant client ---------------------------------------------------------------------
+
+class RawServer:
+    def __init__(self, raw):
+        self.seen = []
+        outer = self
+
+        def wrap(h, body):
+            outer.seen.append({"path": h.path, "auth": h.headers.get("Authorization")})
+            raw(h, body)
+        self.srv = Loopback(raw=wrap)
+        self.url = self.srv.url
+
+    def close(self):
+        self.srv.close()
+
+
+class GrantClientTests(Base):
+    def test_a_redirect_is_never_followed(self):
+        sink = RawServer(lambda h, b: (h.send_response(200), h.send_header("Content-Length", "2"),
+                                       h.end_headers(), h.wfile.write(b"{}")))
+        self.addCleanup(sink.close)
+
+        def redirect(h, b):
+            h.send_response(302)
+            h.send_header("Location", sink.url + h.path)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+        hop = RawServer(redirect)
+        self.addCleanup(hop.close)
+        real = grant.urllib_transport(None)
+
+        def transport(method, url, headers, body, timeout):
+            return real(method, hop.url + url[len(PUBLIC):], headers, body, timeout)
+        comp = grant_comp(self.tmp, ["api_read"])
+        _, rows = self.cycle(comp, transport=transport)
+        self.assertEqual(sink.seen, [])                 # nothing reached the Location
+        self.assertEqual(len(hop.seen), 1)
+        self.assertEqual(steps(rows), ["api_read/run_begin"])
+        self.assertEqual((rows[0]["ok"], rows[0]["detail"]), (False, "HTTP_302"))
+
+    def test_a_truncated_response_is_a_failed_step_not_a_crash(self):
+        def truncated(h, b):
+            h.send_response(201)
+            h.send_header("Content-Length", "500")
+            h.end_headers()
+            h.wfile.write(b'{"data": {"run_')
+            h.wfile.flush()
+            h.close_connection = True
+        srv = RawServer(truncated)
+        self.addCleanup(srv.close)
+        real = grant.urllib_transport(None)
+        comp = grant_comp(self.tmp, ["api_read"])
+        _, rows = self.cycle(comp, transport=lambda m, u, h, b, t: real(m, srv.url + u[len(PUBLIC):], h, b, t))
+        self.assertEqual(steps(rows), ["api_read/run_begin"])
+        self.assertEqual((rows[0]["ok"], rows[0]["detail"]), (False, "transport: IncompleteRead"))
+
+    def test_http_client_exceptions_are_failed_calls(self):
+        import http.client
+        for exc in (http.client.IncompleteRead(b"{"), http.client.BadStatusLine("x"),
+                    http.client.RemoteDisconnected("gone"), TimeoutError("slow")):
+            def transport(*a, exc=exc):
+                raise exc
+            g = grant.GrantClient(PUBLIC, CRED, TENANT, fence.KillGuard(os.path.join(self.tmp, "KILL")),
+                                  transport=transport)
+            with self.subTest(exc=type(exc).__name__), self.assertRaises(grant.GrantError) as cm:
+                g.call("GET", "/x")
+            self.assertEqual(str(cm.exception), f"transport: {type(exc).__name__}")
+
+    def test_https_only(self):
+        guard = fence.KillGuard(os.path.join(self.tmp, "KILL"))
+        for url in ("http://controller-api.example:8443", "http://127.0.0.1:1", "ftp://x", "https://"):
+            with self.subTest(url=url), self.assertRaises(grant.GrantError):
+                grant.GrantClient(url, CRED, TENANT, guard, transport=lambda *a: (200, b""))
+        for url in ("http://controller-api.example:8443", "https:// spaced", "https://"):
+            with self.subTest(setting=url), self.assertRaises(cell.CompositionError):
+                driver.load_settings(grant_comp(self.tmp, ["api_read"],
+                                                grant={"api_url": url, "credential_file": "/x/cred"}))
+
+    def test_every_call_has_a_timeout_and_the_credential_only_in_the_header(self):
+        seen = []
+
+        def transport(method, url, headers, body, timeout):
+            seen.append((url, headers, body, timeout))
+            return 201, json.dumps({"data": {"run_id": RUN, "tenant_id": TENANT}}).encode()
+        g = grant.GrantClient(PUBLIC, CRED, TENANT, fence.KillGuard(os.path.join(self.tmp, "KILL")),
+                              transport=transport)
+        g.begin()
+        [(url, headers, body, timeout)] = seen
+        self.assertEqual(timeout, grant.HTTP_TIMEOUT_S)
+        self.assertEqual(headers["Authorization"], f"Bearer {CRED}")
+        self.assertNotIn(CRED, url + body.decode())
+        self.assertNotIn(CRED, repr(g))
+
+
+# -- secret handling --------------------------------------------------------------------
+
+class SecretTests(Base):
+    def test_credential_file_must_be_private_regular_and_hold_a_credential(self):
+        good = write_cred(self.tmp)
+        self.assertEqual(grant.read_secret_file(good), CRED)
+        os.chmod(good, 0o640)
+        with self.assertRaises(grant.CredentialError) as cm:
+            grant.read_secret_file(good)
+        self.assertNotIn(CRED, str(cm.exception))
+        os.chmod(good, 0o600)
+        with self.assertRaises(grant.CredentialError) as cm:
+            grant.read_secret_file(self.tmp)                     # a directory
+        self.assertIn("not a regular file", str(cm.exception))
+        bad = write_cred(self.tmp, value="not-a-grant-credential")
+        with self.assertRaises(grant.CredentialError) as cm:
+            grant.read_secret_file(bad)
+        self.assertNotIn("not-a-grant-credential", str(cm.exception))
+
+    def test_a_symlinked_credential_file_is_refused(self):
+        real = write_cred(self.tmp)
+        link = os.path.join(self.tmp, "link.cred")
+        os.symlink(real, link)
+        with self.assertRaises(grant.CredentialError) as cm:
+            grant.read_secret_file(link)
+        self.assertIn("symlink", str(cm.exception))
+
+    @unittest.skipIf(os.geteuid() == 0, "root owns every file it creates; the owner check needs a non-root run")
+    def test_ownership_is_checked_on_the_open_descriptor(self):
+        real_euid = os.geteuid
+        os.geteuid = lambda: real_euid() + 1
+        try:
+            with self.assertRaises(grant.CredentialError) as cm:
+                grant.read_secret_file(write_cred(self.tmp))
+        finally:
+            os.geteuid = real_euid
+        self.assertIn("not owned", str(cm.exception))
+
+    def test_an_unsafe_credential_file_is_a_recorded_error_without_the_secret(self):
+        comp = grant_comp(self.tmp, ["api_read"])
+        os.chmod(comp["load"]["grant"]["credential_file"], 0o644)
+        ctl = FakeController()
+        _, rows = self.cycle(comp, transport=self.with_server(ctl))
+        self.assertEqual(ctl.requests, [])
+        self.assertEqual(steps(rows), ["api_read/error"])
+        self.assertNotIn(CRED, json.dumps(rows))
+
+    def test_redaction_of_result_rows(self):
+        ctx = driver.Context({"controller_cli": ["cfg"]}, {}, None, None, None,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234")
+        ctx.record("s", "x", False, 1, f"server said {CRED} and Authorization: Bearer abc.def")
+        [row] = results(self.tmp)
+        self.assertNotIn(CRED, row["detail"])
+        self.assertNotIn("abc.def", row["detail"])
+        self.assertIn("cfgag_<redacted>", row["detail"])
+
+    def test_a_refusal_echoing_the_credential_is_redacted_and_argv_never_holds_it(self):
+        ctl = FakeController(script_status=403)
+        comp = grant_comp(self.tmp, ["script_run", "web_session"])
+        cli, rows = self.cycle(comp, transport=self.with_server(ctl))
+        self.assertNotIn(CRED, json.dumps(rows))
+        self.assertNotIn(CRED, json.dumps(cli.calls))
+        self.assertNotIn(CRED, json.dumps([k.get("env", {}) for k in cli.kwargs]))
+
+    def test_cli_children_get_no_stdin_a_timeout_and_no_tls_skip(self):
+        os.environ["CFGMS_TLS_INSECURE"] = "1"
+        os.environ["CFGMS_TLS_INSECURE_CONFIRM"] = "1"
+        try:
+            cli, _ = self.cycle(composition(self.tmp))
+        finally:
+            del os.environ["CFGMS_TLS_INSECURE"], os.environ["CFGMS_TLS_INSECURE_CONFIRM"]
+        self.assertTrue(cli.kwargs)
+        for kw in cli.kwargs:
+            self.assertIs(kw["stdin"], subprocess.DEVNULL)
+            self.assertTrue(kw["timeout"])
+            self.assertNotIn("CFGMS_TLS_INSECURE", kw["env"])
+            self.assertNotIn("CFGMS_TLS_INSECURE_CONFIRM", kw["env"])
+
+    def test_podman_children_get_no_stdin_and_a_timeout(self):
+        seen = []
+
+        def runner(args, **kw):
+            seen.append(kw)
+            return done(0, "[]")
+        cell.Podman(runner=runner).observed("vsteward-")
+        self.assertIs(seen[0]["stdin"], subprocess.DEVNULL)
+        self.assertEqual(seen[0]["timeout"], cell.PODMAN_TIMEOUT_S)
+
+
+# -- scenarios ------------------------------------------------------------------------
+
+class ScenarioTests(Base):
+    def test_api_read_reads_under_one_run_on_the_load_tenant(self):
+        ctl = FakeController()
+        comp = grant_comp(self.tmp, ["api_read"])
+        cli, rows = self.cycle(comp, transport=self.with_server(ctl), cycle_no=1)
+        self.assertEqual(steps(rows), ["api_read/run_begin", "api_read/stewards", "api_read/steward",
+                                       "api_read/steward_dna", "api_read/run_end"])
+        self.assertTrue(all(r["ok"] for r in rows), rows)
+        base = f"/api/v1/automation/runs/{RUN}"
+        self.assertEqual(ctl.paths(), ["/api/v1/automation/runs", base + "/stewards",
+                                       f"{base}/stewards/{SID2}", f"{base}/stewards/{SID2}/dna", base + "/end"])
+        self.assertEqual(ctl.requests[0]["body"]["tenant_id"], TENANT)
+        self.assertTrue(all(r["auth"] == f"Bearer {CRED}" for r in ctl.requests))
+
+    def test_a_run_bound_to_another_tenant_is_never_used(self):
+        ctl = FakeController(run_tenant="other")
+        _, rows = self.cycle(grant_comp(self.tmp, ["api_read", "script_run"]), transport=self.with_server(ctl))
+        self.assertEqual(ctl.paths(), ["/api/v1/automation/runs", "/api/v1/automation/runs"])
+        self.assertEqual([(r["step"], r["ok"], r["detail"]) for r in rows],
+                         [("run_begin", False, "tenant-mismatch")] * 2)
+
+    def test_a_steward_list_naming_another_tenant_is_a_failure(self):
+        ctl = FakeController()
+        orig = ctl.handle
+
+        def handle(method, path, headers, body):
+            if path.endswith("/stewards"):
+                return 200, {"data": [{"id": SID1, "tenant_id": "other"}]}
+            return orig(method, path, headers, body)
+        ctl.handle = handle
+        _, rows = self.cycle(grant_comp(self.tmp, ["api_read"], api_read={"operations": ["stewards"]}),
+                             transport=self.with_server(ctl))
+        self.assertEqual([(r["step"], r["ok"], r["detail"]) for r in rows][1], ("stewards", False, "tenant-mismatch"))
+
+    def test_script_run_runs_on_one_fenced_steward_and_waits_for_the_result(self):
+        ctl = FakeController(result_statuses=("pending", "running", "completed"))
+        comp = grant_comp(self.tmp, ["script_run"], script_run={"script_id": "load-probe", "version": "1.2.3",
+                                                                 "params": {"marker": "x"}})
+        _, rows = self.cycle(comp, transport=self.with_server(ctl))
+        self.assertEqual(steps(rows), ["script_run/run_begin", "script_run/submit", "script_run/complete",
+                                       "script_run/run_end"])
+        self.assertTrue(all(r["ok"] for r in rows), rows)
+        self.assertGreaterEqual(rows[2]["ms"], 15000)     # three 5 s polls
+        submit = [r for r in ctl.requests if r["path"].endswith("/scripts")][0]["body"]
+        self.assertEqual(submit, {"target": f"id:{SID1}", "script_id": "load-probe", "version": "1.2.3",
+                                  "params": {"marker": "x"}})
+
+    def test_script_run_refusal_and_timeout(self):
+        ctl = FakeController(script_status=403)
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
+        self.assertEqual([(r["step"], r["ok"], r["detail"]) for r in rows][1], ("submit", False, "SCRIPT_NOT_APPROVED"))
+        self.assertEqual(steps(rows)[-1], "script_run/run_end")
+        os.remove(os.path.join(self.tmp, "results", os.listdir(os.path.join(self.tmp, "results"))[0]))
+        ctl = FakeController(result_statuses=("running",))
+        comp = grant_comp(self.tmp, ["script_run"], script_run={"script_id": "p", "version": "1.0.0",
+                                                                 "timeout_seconds": 30})
+        _, rows = self.cycle(comp, transport=self.with_server(ctl))
+        complete = [r for r in rows if r["step"] == "complete"][0]
+        self.assertFalse(complete["ok"])
+        self.assertIn("not finished after 30s (last status running)", complete["detail"])
+
+    def test_script_run_without_targets_sends_nothing(self):
+        ctl = FakeController()
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), rows=[], transport=self.with_server(ctl))
+        self.assertEqual(ctl.requests, [])
+        self.assertEqual(steps(rows), ["cell/no_targets"])
+
+    def test_script_run_is_not_a_default_scenario(self):
+        self.assertNotIn("script_run", driver.DEFAULTS["scenarios"])
+        comp = composition(self.tmp)
+        del comp["load"]["scenarios"]
+        self.assertNotIn("script_run", driver.load_settings(comp)["scenarios"])
+        readme = (Path(__file__).resolve().parents[1] / "load" / "README.md").read_text()
+        self.assertIn("cfg-is/cfgms#6537", readme)
+
+    def test_web_session_logs_in_with_the_second_authenticator(self):
+        cli, rows = self.cycle(grant_comp(self.tmp, ["web_session"]))
+        self.assertEqual(cli.calls[-1], ["cfg", "--authenticator", "load-operator", "steward", "status",
+                                         f"id:{SID1},{SID2}", "--json"])
+        self.assertEqual([(r["scenario"], r["step"], r["ok"]) for r in rows], [("web_session", "session", True)])
+        self.assertEqual(driver.scenarios.web_session_cli(["cfg", "--authenticator=a", "--api-url", "u"], "b"),
+                         ["cfg", "--authenticator=b", "--api-url", "u"])
+
+    def test_settings_are_validated_strictly(self):
+        bad = [
+            {"scenarios": ["api_read"], "grant": None},
+            {"grant": {"api_url": PUBLIC, "credential_file": "/x", "token": "inline"}},
+            {"grant": {"api_url": PUBLIC, "credential_file": "relative"}},
+            {"script_run": {"script_id": "p", "version": "latest"}},
+            {"script_run": {"script_id": "p", "version": "v1.0.0"}},
+            {"script_run": {"script_id": "../p", "version": "1.0.0"}},
+            {"script_run": {"script_id": "p", "version": "1.0.0", "params": {"a": 1}}},
+            {"script_run": {"script_id": "p", "version": "1.0.0", "timeout_seconds": 7200}},
+            {"script_run": {"script_id": "p", "version": "1.0.0", "extra": True}},
+            {"api_read": {"operations": ["stewards", "stewards"]}},
+            {"api_read": {"operations": ["live_query"]}},
+            {"web_session": {"authenticator": "bad name"}},
+            {"scenarios": ["api_reads", "api_reads"]},
+            {"scenarios": ["live_query"]},
+        ]
+        for over in bad:
+            with self.subTest(over=over), self.assertRaises(cell.CompositionError):
+                driver.load_settings(grant_comp(self.tmp, ["api_read"], **over))
+        comp = grant_comp(self.tmp, ["web_session"])
+        comp["controller_cli"] = ["cfg"]
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(comp)
+
+    def test_steps_recorded_only_on_failure_are_exempt_from_the_missing_step_rule(self):
+        for step in ("cell/targets", "cell/kill_switch", "cell/no_targets"):
+            self.assertIn(step, driver.FAILURE_ONLY_STEPS)
+        rows = [{"revision": "a", "scenario": "api_reads", "step": "steward_list", "ok": True, "ms": 500,
+                 "ts": "2026-11-28T00:00:00Z"}] * 10 + \
+               [{"revision": "a", "scenario": "cell", "step": "kill_switch", "ok": False, "ms": 0,
+                 "ts": "2026-11-28T00:00:00Z"}] * 6 + \
+               [{"revision": "b", "scenario": "api_reads", "step": "steward_list", "ok": True, "ms": 500,
+                 "ts": "2026-11-29T00:00:00Z"}] * 10
+        s, last = driver.summarize(rows)
+        verdict, _, _, regs, _ = driver.compare(s, last, {"min_samples": 5, "max_p95_ratio": 1.5,
+                                                          "max_error_rate_increase": 0.05})
+        self.assertEqual((verdict, regs), (driver.OK, []))
+
+
+# -- review findings on PR 60 ---------------------------------------------------------
+
+class RedirectingController:
+    """FakeController behind a raw loopback server that answers one route, chosen per
+    case, with a redirect instead."""
+
+    def __init__(self):
+        self.ctl, self.rule = FakeController(), None
+        self.srv = Loopback(raw=self.raw)
+
+    def raw(self, h, body):
+        rule = self.rule
+        if rule and h.command == rule[0] and h.path.endswith(rule[1]):
+            h.send_response(rule[2])
+            h.send_header("Location", rule[3] + h.path)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return
+        status, doc = self.ctl.handle(h.command, h.path, dict(h.headers), body)
+        data = json.dumps(doc).encode()
+        h.send_response(status)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(data)))
+        h.end_headers()
+        h.wfile.write(data)
+
+
+class ReviewFindingTests(Base):
+    def test_every_redirect_code_on_every_call_path_is_refused(self):
+        sink = RawServer(lambda h, b: (h.send_response(200), h.send_header("Content-Length", "2"),
+                                       h.end_headers(), h.wfile.write(b"{}")))
+        self.addCleanup(sink.close)
+        port = sink.url.rsplit(":", 1)[1]
+        rc = RedirectingController()
+        self.addCleanup(rc.srv.close)
+        transport = rc.srv.transport()
+        locations = {"cross-host https": f"https://localhost:{port}",
+                     "http downgrade": f"http://127.0.0.1:{port}"}
+        paths = [  # (method, path suffix, scenario, step that records it)
+            ("POST", "/api/v1/automation/runs", "api_read", "run_begin"),
+            ("GET", f"/runs/{RUN}/stewards", "api_read", "stewards"),
+            ("POST", f"/runs/{RUN}/end", "api_read", "run_end"),
+            ("POST", f"/runs/{RUN}/scripts", "script_run", "submit"),
+            ("GET", f"/results/{RESULT}", "script_run", "complete"),
+        ]
+        for code in (301, 302, 303, 307, 308):
+            for where, loc in locations.items():
+                for method, suffix, scenario, step in paths:
+                    with self.subTest(code=code, location=where, path=suffix):
+                        rc.ctl, rc.rule = FakeController(), (method, suffix, code, loc)
+                        comp = grant_comp(self.tmp, [scenario], api_read={"operations": ["stewards"]},
+                                          script_run={"script_id": "p", "version": "1.0.0", "timeout_seconds": 30})
+                        _, rows = self.cycle(comp, transport=transport)
+                        [row] = [r for r in rows if (r["scenario"], r["step"]) == (scenario, step)]
+                        self.assertFalse(row["ok"])
+                        self.assertIn(f"HTTP_{code}", row["detail"])
+                        self.assertEqual(sink.seen, [])
+                        for f in os.listdir(os.path.join(self.tmp, "results")):
+                            os.remove(os.path.join(self.tmp, "results", f))
+
+    def test_the_default_transport_verifies_the_controller(self):
+        g = grant.GrantClient(PUBLIC, CRED, TENANT, fence.KillGuard(os.path.join(self.tmp, "KILL")))
+        ctx = g.transport.ssl_context
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        with self.assertRaises(grant.GrantError):
+            grant.GrantClient(PUBLIC, CRED, TENANT, fence.KillGuard(os.path.join(self.tmp, "KILL")),
+                              ca_file=os.path.join(self.tmp, "missing-ca.crt"))
+
+    def test_the_cell_helper_runner_checks_the_kill_switch(self):
+        Path(self.tmp, "KILL").write_text("{}")
+        comp = composition(self.tmp)
+        cli = FakeCLI(self.clock)
+        ctx = driver.Context(comp, driver.load_settings(comp), cli, self.clock, self.clock.sleep,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
+                             kill=fence.KillGuard(os.path.join(self.tmp, "KILL")))
+        with self.assertRaises(fence.Stopped):
+            ctx.guarded_runner("cell/targets")(["cfg", "steward", "status", "id:x", "--json"])
+        with self.assertRaises(fence.Stopped):
+            driver.fenced_targets(ctx, ROWS)
+        self.assertEqual(cli.calls, [])
+
+    def test_a_script_run_on_more_than_one_device_is_a_failed_submit(self):
+        ctl = FakeController(device_count=2)
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
+        submit = [r for r in rows if r["step"] == "submit"][0]
+        self.assertFalse(submit["ok"])
+        self.assertIn("unexpected-run", submit["detail"])
+        self.assertFalse(any("/results/" in p for p in ctl.paths()))
+
+    def test_a_completed_run_with_failed_jobs_is_a_failed_completion(self):
+        ctl = FakeController(result_statuses=("completed",), failed_jobs=1)
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
+        complete = [r for r in rows if r["step"] == "complete"][0]
+        self.assertEqual((complete["ok"], complete["detail"]), (False, "run completed; failed jobs: 1"))
+
+    def test_controller_cli_may_not_turn_off_tls_verification(self):
+        for flag in (["--tls-insecure"], ["--tls-insecure=true"], ["--TLS-Insecure"]):
+            with self.subTest(flag=flag):
+                comp = composition(self.tmp)
+                comp["controller_cli"] = ["cfg", "--authenticator", "load-admin"] + flag
+                with self.assertRaises(cell.CompositionError):
+                    cell.validate(comp)
+
+    def test_cookies_and_csrf_tokens_are_redacted(self):
+        ctx = driver.Context({"controller_cli": ["cfg"]}, {}, None, None, None,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234")
+        ctx.record("s", "x", False, 1, "Error: 403\nSet-Cookie: __Host-cfgms_session=sess111; Path=/\n"
+                                       "sent __Host-cfgms_csrf=csrf222; X-CSRF-Token: hdr333 "
+                                       '{"csrf_token": "body444"} Cookie: a=cookie555')
+        [row] = results(self.tmp)
+        for secret in ("sess111", "csrf222", "hdr333", "body444", "cookie555"):
+            self.assertNotIn(secret, row["detail"])
+
+
+class SecondReviewTests(Base):
+    SECRETS = {"GH_TOKEN": "gh1", "GITHUB_TOKEN": "gh2", "ANTHROPIC_API_KEY": "an1",
+               "ANTHROPIC_BASE_URL": "an2", "CLAUDE_CODE_OAUTH_TOKEN": "cl1", "CLAUDE_X": "cl2",
+               "AWS_SECRET_ACCESS_KEY": "aw1", "CFGMS_TLS_INSECURE": "1", "CFGMS_TLS_INSECURE_CONFIRM": "1",
+               "CFGMS_ADMIN_BUNDLE": "/x", "SOME_TOOL_PASSWORD": "pw"}
+    NEEDED = {"PATH": "/usr/bin", "HOME": "/home/load", "USERPROFILE": "C:\\Users\\load",
+              "APPDATA": "C:\\Users\\load\\AppData\\Roaming", "LOCALAPPDATA": "C:\\Users\\load\\AppData\\Local",
+              "SYSTEMROOT": "C:\\Windows", "TEMP": "/tmp/x", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
+              "XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
+              "CFGMS_API_URL": "https://controller-api.example:8443", "CFGMS_AUTHENTICATOR": "load-admin",
+              "CONTAINER_HOST": "unix:///run/podman/podman.sock"}
+
+    def with_env(self):
+        saved = {k: os.environ.get(k) for k in {**self.SECRETS, **self.NEEDED}}
+        os.environ.update(self.SECRETS)
+        os.environ.update(self.NEEDED)
+
+        def restore():
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.addCleanup(restore)
+
+    def test_children_get_an_allowlisted_environment_only(self):
+        self.with_env()
+        env = cell.cli_env()
+        for k in self.SECRETS:
+            self.assertNotIn(k, env)
+        for k, v in self.NEEDED.items():
+            self.assertEqual(env.get(k), v, k)
+        self.assertTrue(all(k in cell.CHILD_ENV_NAMES or k.startswith(cell.CHILD_ENV_PREFIXES) for k in env))
+
+    def test_cli_and_podman_children_both_get_it(self):
+        self.with_env()
+        cli, _ = self.cycle(composition(self.tmp))
+        seen = []
+
+        def runner(args, **kw):
+            seen.append(kw)
+            return done(0, "[]")
+        cell.Podman(runner=runner).observed("vsteward-")
+        for env in [kw["env"] for kw in cli.kwargs] + [seen[0]["env"]]:
+            for k in self.SECRETS:
+                self.assertNotIn(k, env)
+            self.assertEqual(env.get("CFGMS_API_URL"), self.NEEDED["CFGMS_API_URL"])
+
+    def test_paths_are_checked_with_the_platform_rule(self):
+        # The harness host may be Windows: paths are checked with os.path.isabs. On this
+        # platform the test uses the platform's own form; the Windows rule is checked
+        # with ntpath, which is what os.path is on Windows.
+        import ntpath
+        import posixpath
+        good = os.path.join(self.tmp, "state dir", "KILL")       # spaces are allowed
+        self.assertEqual(driver.load_settings(composition(self.tmp, kill_switch=good))["kill_switch"], good)
+        orig = driver.scenarios.os.path
+        try:
+            driver.scenarios.os.path = ntpath
+            for p in ("C:\\ProgramData\\cfgms-testcell\\KILL", "\\\\server\\share\\KILL", "C:/state/KILL"):
+                with self.subTest(windows=p):
+                    self.assertEqual(driver.scenarios.abs_path(p, "x"), p)
+            for p in ("state\\KILL", "C:state\\KILL", ""):
+                with self.subTest(windows_bad=p), self.assertRaises(cell.CompositionError):
+                    driver.scenarios.abs_path(p, "x")
+            driver.scenarios.os.path = posixpath
+            with self.assertRaises(cell.CompositionError):
+                driver.scenarios.abs_path("C:\\ProgramData\\KILL", "x")
+        finally:
+            driver.scenarios.os.path = orig
+        for bad in ("relative/KILL", "/x\nKILL", "/x\x00"):
+            with self.subTest(bad=bad), self.assertRaises(cell.CompositionError):
+                driver.load_settings(composition(self.tmp, kill_switch=bad))
+
+    def test_a_successful_submit_names_the_result_run(self):
+        ctl = FakeController(result_statuses=("completed",))
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
+        submit = [r for r in rows if r["step"] == "submit"][0]
+        self.assertEqual((submit["ok"], submit["detail"]), (True, f"result run {RESULT}"))
+
+
+class TargetCountTests(Base):
+    JOB_LINE = "Job ID:       b13b0aa9-2561-46f2-acd5-d1787acca0a8\nStatus:       pending\n"
+
+    def test_the_job_is_followed_only_with_exactly_one_matching_count(self):
+        bad = {
+            "missing line": "",
+            "many": "Target count: many\n",
+            "negative": "Target count: -2\n",
+            "trailing text": "Target count: 2abc\n",
+            "two lines": "Target count: 2\nTarget count: 2\n",
+            "other number": "Target count: 3\n",
+            "empty value": "Target count:\n",
+        }
+        for name, tail in bad.items():
+            with self.subTest(case=name):
+                handlers = {("job", "submit"): done(0, self.JOB_LINE + tail),
+                            ("job", "status"): done(0, "Status:  completed\n")}
+                cli, rows = self.cycle(composition(self.tmp, scenarios=["config_push"]),
+                                       cli=FakeCLI(self.clock, handlers))
+                self.assertFalse(any(c[3:5] == ["job", "status"] for c in cli.calls))
+                job = rows[-1]
+                self.assertEqual((job["step"], job["ok"]), ("job", False))
+                self.assertIn("the fence confirmed 2", job["detail"])
+                for f in os.listdir(os.path.join(self.tmp, "results")):
+                    os.remove(os.path.join(self.tmp, "results", f))
+        for good in ("Target count: 2\n", "Target count:   2  \r\n"):
+            with self.subTest(good=good):
+                handlers = {("job", "submit"): done(0, self.JOB_LINE + good),
+                            ("job", "status"): done(0, "Status:  completed\n")}
+                _, rows = self.cycle(composition(self.tmp, scenarios=["config_push"]),
+                                     cli=FakeCLI(self.clock, handlers))
+                self.assertEqual((rows[-1]["step"], rows[-1]["ok"]), ("job", True))
+                for f in os.listdir(os.path.join(self.tmp, "results")):
+                    os.remove(os.path.join(self.tmp, "results", f))
+
+    def test_job_target_count_parser(self):
+        self.assertEqual(driver.job_target_count("Job ID: x\nTarget count: 12\n"), 12)
+        for out in ("", "Target count: 1e3", "Target count: 0x2", "Target count: 2 3",
+                    "Target count: 2\nTarget count: 3", " Target count: 2", None):
+            with self.subTest(out=out):
+                self.assertIsNone(driver.job_target_count(out))
+
+    def test_ids_that_are_not_steward_ids_never_reach_a_selector(self):
+        for bad in ("steward-a,steward-b", "steward-a tag:prod", "all", "steward-a\n", "", "name:web*"):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                fence.target_selector([SID1, bad])
+        rows = [dict(r) for r in ROWS]
+        rows[1]["steward_id"] = f"{SID1},steward-other"      # would widen an id: selector
+        rows[0]["steward_id"] = SID2 + "\n"
+        comp = composition(self.tmp, scenarios=["config_push"])
+        seen = []
+        targets, err = fence.confirmed_targets(comp, rows, lambda ids: seen.append(ids) or {})
+        self.assertEqual((targets, err, seen), ([], None, []))
+
+
+if __name__ == "__main__":
+    unittest.main()

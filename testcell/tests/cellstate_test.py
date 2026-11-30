@@ -49,6 +49,20 @@ class CellStateTest(unittest.TestCase):
         self.assertFalse(ks.engaged())
         ks.release()  # idempotent
 
+    def test_kill_switch_link_or_unknown_state_is_engaged(self):
+        # lstat semantics: any entry at the path counts, a dangling symlink included.
+        ks = KillSwitch(self.d / "KILL")
+        (self.d / "KILL").symlink_to(self.d / "no-such-target")
+        self.assertTrue(ks.engaged())
+        self.assertTrue(ks.reason(), "reason is a non-empty dict while engaged")
+        ks.release()
+        self.assertFalse(ks.engaged())
+        # A path component that is not a directory: the state cannot be read, so stop.
+        (self.d / "state").write_text("a file", encoding="utf-8")
+        blocked = KillSwitch(self.d / "state" / "KILL")
+        self.assertTrue(blocked.engaged())
+        self.assertIn("cannot be read", blocked.probe())
+
     def test_kill_switch_falsy_content_still_engaged(self):
         ks = KillSwitch(self.d / "KILL")
         for content in ("{}", "null", "[]", '""', "0", "false", "", "\xff\xfe"):
@@ -122,6 +136,16 @@ class CLITest(unittest.TestCase):
         rc, out, _ = self.run_cli("kill", "status")
         self.assertEqual(rc, 3)
         self.assertIn("ENGAGED", out)
+
+    def test_kill_status_with_a_dangling_symlink_is_engaged(self):
+        state = Path(self.dir.name) / "state"
+        state.mkdir(parents=True, exist_ok=True)
+        (state / "KILL").symlink_to(state / "no-such-target")
+        rc, out, _ = self.run_cli("kill", "status")
+        self.assertEqual(rc, 3)
+        self.assertIn("ENGAGED", out)
+        self.assertEqual(self.run_cli("kill", "off")[0], 0)
+        self.assertEqual(self.run_cli("kill", "status")[0], 0)
 
     def test_missing_post_merge_context_warns(self):
         _, _, err = self.run_cli("kill", "status")

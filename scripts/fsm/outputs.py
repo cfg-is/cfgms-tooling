@@ -29,6 +29,41 @@ OUTPUT_FILES = {
 
 MAX_FOLLOWUPS = 3
 
+# First line of every follow-up draft an epic run's supervisor files
+# (epic.py file_followups). It tells the orchestrator that the draft came from
+# an owner run and went through sanitize and the secret scan, so the techlead
+# may review it for publication. It does NOT mean the text was reviewed for
+# public release. Only the supervisor writes it, after the owner's text is
+# sanitised.
+OWNER_FOLLOWUP_MARKER = "<!-- owner-followup -->"
+
+# Body markers that route a draft. An owner must never set or fake one:
+#   owner-followup          -- a forged one would let any draft pose as an
+#                              owner follow-up and reach the publish path;
+#   private-security-draft  -- marks security-review drafts that must stay
+#                              private; an owner must not be able to fake that
+#                              state either.
+# strip_reserved_markers removes them from owner text by name, whatever the
+# case or spacing. It first drops NUL and CR, so a marker split by one of them
+# cannot pass the regex and then be joined again by sanitize(), which removes
+# NUL and turns CRLF into LF. parse_followups runs it before AND after
+# sanitize(). sanitize() also removes every HTML comment today; these markers
+# must stay out even if that rule changes.
+_RESERVED_MARKER_RE = re.compile(
+    r"<!--\s*(?:owner-followup|private-security-draft)\s*-->", re.I)
+
+
+def strip_reserved_markers(text):
+    """Owner text with every reserved routing marker removed (see above)."""
+    if not text:
+        return ""
+    text = text.replace("\x00", "").replace("\r", "")
+    prev = None
+    while prev != text:                  # a marker reassembled by a removal
+        prev = text
+        text = _RESERVED_MARKER_RE.sub("", text)
+    return text
+
 
 class OutputRejected(Exception):
     pass
@@ -216,8 +251,10 @@ def parse_followups(text, epic=None):
         if not isinstance(item, dict):
             problems.append(f"follow-up {i} is not an object")
             continue
-        title = sanitize(str(item.get("title", "")), max_len=200).replace("\n", " ").strip()
-        body = sanitize(str(item.get("body", "")), max_len=20000)
+        title = strip_reserved_markers(sanitize(strip_reserved_markers(str(item.get("title", ""))),
+                                                max_len=200)).replace("\n", " ").strip()
+        body = strip_reserved_markers(
+            sanitize(strip_reserved_markers(str(item.get("body", ""))), max_len=20000)).strip()
         if not title or not body:
             problems.append(f"follow-up {i} lacks a title or body")
             continue
