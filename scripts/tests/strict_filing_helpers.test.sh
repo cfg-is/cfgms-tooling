@@ -22,7 +22,7 @@ unset GIT_DIR GIT_WORK_TREE CFGMS_AUTONOMOUS
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "${SCRIPT_DIR}/.." && pwd)"
-for f in pipeline-helper.sh project-queue.sh po-cycle-preflight.py lib/container-runtime.sh \
+for f in pipeline-helper.sh project-queue.sh po-cycle-preflight.py lib/container-runtime.sh lib/strict-body-read.py \
          fsm/secrets_scan.py fsm/runtime.py; do
   [[ -f "${SRC}/${f}" ]] || { printf 'FAIL: not found: %s\n' "${SRC}/${f}" >&2; exit 1; }
 done
@@ -48,7 +48,7 @@ make_repo() {
   git init -q "$r"
   cp "$SRC/pipeline-helper.sh" "$SRC/po-cycle-preflight.py" "$s/"
   [[ -f "$SRC/no_story_class.py" ]] && cp "$SRC/no_story_class.py" "$s/"
-  cp "$SRC/lib/"*.sh "$s/lib/"
+  cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$s/lib/"
   cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$s/fsm/"
   cp "$TMP/fake-project-queue.sh" "$s/project-queue.sh"
   chmod +x "$s/project-queue.sh"
@@ -60,10 +60,17 @@ export FAKE_LOG="$LOG" FAKE_STATE="$STATE"
 
 cat > "$TMP/fake-project-queue.sh" <<'EOF'
 #!/usr/bin/env bash
-printf 'project-queue %s\n' "$*" >> "$FAKE_LOG"
 case "$1" in
-  create-draft) echo '{"item_id":"PVTI_fakeitem0001","story_num":0,"title":"t","status":"Draft"}' ;;
-  materialize)  echo '{"issue_num":555}' ;;
+  create-draft)
+    # The body path differs between callers (scratch file or private copy);
+    # log its content hash, and keep the path and content for the asserts.
+    if [[ -n "${FAKE_SWAP_FILE:-}" ]]; then printf 'swapped after the checks\n' > "$FAKE_SWAP_FILE"; fi
+    printf '%s\n' "$4" > "$FAKE_STATE/pq_body_path"
+    cp "$4" "$FAKE_STATE/pq_body_content"
+    stat -c '%a' "$4" > "$FAKE_STATE/pq_body_mode"
+    printf 'project-queue create-draft %s %s sha256=%s\n' "$2" "$3" "$(sha256sum < "$4" | cut -d' ' -f1)" >> "$FAKE_LOG"
+    echo '{"item_id":"PVTI_fakeitem0001","story_num":0,"title":"t","status":"Draft"}' ;;
+  materialize)  printf 'project-queue %s\n' "$*" >> "$FAKE_LOG"; echo '{"issue_num":555}' ;;
   *) echo "fake project-queue: unexpected $1" >&2; exit 1 ;;
 esac
 EOF
@@ -96,6 +103,13 @@ def counter(name):
 VOCAB = {"cms", "twin", "dex", "workflow", "directory", "web", "msp"}
 
 if argv[:2] == ["issue", "create"]:
+    if os.environ.get("FAKE_SWAP_FILE"):
+        Path(os.environ["FAKE_SWAP_FILE"]).write_text("swapped after the checks\n")
+    bf = opt("--body-file")
+    if bf:
+        (state / "gh_body_path").write_text(bf)
+        (state / "gh_body_content").write_bytes(Path(bf).read_bytes())
+        (state / "gh_body_mode").write_text(oct(os.stat(bf).st_mode & 0o777))
     if os.environ.get("FAKE_CREATE_OUTPUT"):
         print(os.environ["FAKE_CREATE_OUTPUT"]); sys.exit(0)
     repo = opt("--repo") or opt("-R") or os.environ.get("GH_REPO") or "<none>"
@@ -154,7 +168,7 @@ SCR="$R/.claude/scratch"
 PQ="$TMP/pq"; mkdir -p "$PQ"
 cp "$SRC/project-queue.sh" "$PQ/"
 
-reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_LOCK_FAILS FAKE_CREATE_OUTPUT FAKE_CONTENT_KIND FAKE_EMPTY_NODE FAKE_ISSUE_BODY; }
+reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_LOCK_FAILS FAKE_CREATE_OUTPUT FAKE_CONTENT_KIND FAKE_EMPTY_NODE FAKE_ISSUE_BODY FAKE_SWAP_FILE; }
 calls() { cat "$LOG"; }
 no_calls() { [[ ! -s "$LOG" ]]; }
 
@@ -281,6 +295,13 @@ secret_case() { # <rule> <text>
 # Built from pieces so this file itself holds no complete token shape.
 secret_case private-key "-----BEGIN ""RSA PRIVATE KEY-----"
 secret_case private-key "-----BEGIN ""OPENSSH PRIVATE KEY-----"
+secret_case private-key "-----BEGIN ""PGP PRIVATE KEY BLOCK-----"
+secret_case private-key "-----begin ""rsa private key-----"
+secret_case openai-project-key "sk-""proj-$(printf 'P%.0s' {1..22})"
+secret_case google-api-key "AI""za$(printf 'g%.0s' {1..35})"
+secret_case gitlab-pat "glp""at-$(printf 'L%.0s' {1..20})"
+secret_case stripe-live-key "sk_""live_$(printf 's%.0s' {1..24})"
+secret_case npm-token "np""m_$(printf 'n%.0s' {1..36})"
 secret_case github-token "gh""p_$(printf 'A%.0s' {1..36})"
 secret_case github-token "gh""s_$(printf 'b%.0s' {1..40})"
 secret_case github-fine-grained-pat "github""_pat_$(printf 'C%.0s' {1..22})"
@@ -288,7 +309,7 @@ secret_case aws-access-key-id "AK""IA$(printf 'Z%.0s' {1..16})"
 secret_case slack-token "xo""xb-$(printf '1%.0s' {1..12})"
 secret_case anthropic-api-key "sk-""ant-$(printf 'q%.0s' {1..12})"
 secret_case jwt "ey""J$(printf 'a%.0s' {1..22}).$(printf 'b%.0s' {1..22}).sig"
-{ write_body /dev/stdout; printf '\nghp_short ghp_ AKIA123 sk-ant- eyJhbGciOi\n'; } > "$SCR/near.md"
+{ write_body /dev/stdout; printf '\nghp_short ghp_ AKIA123 sk-ant- eyJhbGciOi sk-proj-x AIzaShort glpat-x sk_live_x npm_x\n'; } > "$SCR/near.md"
 reset; rc=0; out=$(run create-tooling-issue "title" "$SCR/near.md") || rc=$?
 check "near-miss text (too short for any rule) is accepted" "$rc" "rc=$rc out=$out"
 
@@ -324,15 +345,86 @@ view_line=$(grep '"issue", "view", "77"' "$LOG" | head -1)
 [[ "$view_line" == *'"--repo", "cfg-is/cfgms-tooling"'* ]]
 check "node id is read from cfg-is/cfgms-tooling" $? "$view_line"
 
+echo "== reader: one read, no symbolic link on the way =="
+READER="$R/.claude/tooling/scripts/lib/strict-body-read.py"
+RS="$TMP/rscratch"; mkdir -p "$RS/sub" "$TMP/rout"; write_body "$RS/sub/b.md"; write_body "$TMP/rout/b.md"
+ln -s "$TMP/rout" "$RS/link"; ln -s "$TMP/rout/b.md" "$RS/flink.md"; mkfifo "$RS/fifo.md"
+reader() { : > "$TMP/rdst"; python3 -I "$READER" t "$RS" "$1" "$TMP/rdst" 65536 "$1" 2>&1; }
+rc=0; out=$(reader sub/b.md) || rc=$?
+cmp -s "$TMP/rdst" "$RS/sub/b.md"
+check "reader copies a file in a real sub folder byte for byte" $? "rc=$rc out=$out"
+rc=0; out=$(reader link/b.md) || rc=$?
+[[ $rc -ne 0 && "$out" == *"symbolic link"* && ! -s "$TMP/rdst" ]]
+check "reader refuses a folder on the way that is a symlink (swap after resolve)" $? "rc=$rc out=$out"
+rc=0; out=$(reader flink.md) || rc=$?
+[[ $rc -ne 0 && "$out" == *"symbolic link"* && ! -s "$TMP/rdst" ]]
+check "reader refuses a final symlink (swap after resolve)" $? "rc=$rc out=$out"
+rc=0; out=$(reader sub/../sub/b.md) || rc=$?
+[[ $rc -ne 0 && "$out" == *"unexpected path"* ]]
+check "reader refuses '..' in the relative path" $? "rc=$rc out=$out"
+rc=0; out=$(reader "$RS/sub/b.md") || rc=$?
+[[ $rc -ne 0 && "$out" == *"unexpected path"* ]]
+check "reader refuses an absolute path (outside the scratch walk)" $? "rc=$rc out=$out"
+rc=0; out=$(timeout 10 python3 -I "$READER" t "$RS" fifo.md "$TMP/rdst" 65536 fifo.md 2>&1) || rc=$?
+[[ $rc -eq 1 && "$out" == *"not a regular file"* ]]
+check "reader refuses a FIFO without waiting on it" $? "rc=$rc out=$out"
+
+echo "== private copy: what is checked is what is published =="
+orig_sum=$(sha256sum < "$BODY" | cut -d' ' -f1)
+cp "$BODY" "$SCR/swap.md"
+reset; export FAKE_SWAP_FILE="$SCR/swap.md"; rc=0
+out=$(run create-tooling-issue "title" "$SCR/swap.md") || rc=$?
+check "create-tooling-issue with a swap after the checks succeeds" "$rc" "rc=$rc out=$out"
+gp=$(cat "$STATE/gh_body_path" 2>/dev/null)
+[[ -n "$gp" && "$gp" != "$SCR"* && "$gp" != "$R"* ]]
+check "gh gets a body path outside the repo (the private copy)" $? "path=$gp"
+[[ "$(cat "$STATE/gh_body_mode" 2>/dev/null)" == "0o600" ]]
+check "the private copy has mode 600" $? "mode=$(cat "$STATE/gh_body_mode" 2>/dev/null)"
+[[ "$(sha256sum < "$STATE/gh_body_content" | cut -d' ' -f1)" == "$orig_sum" ]]
+check "published content is the checked content, not the swapped file" $? "$(cat "$STATE/gh_body_content")"
+grep -q 'swapped after the checks' "$SCR/swap.md"
+check "(the scratch file really was swapped)" $? ""
+[[ -n "$gp" && ! -e "$gp" ]]
+check "the private copy is removed on exit" $? "path=$gp"
+cp "$BODY" "$SCR/swap.md"
+reset; export FAKE_SWAP_FILE="$SCR/swap.md"; rc=0
+out=$(run file-fix "Fix: s" "$SCR/swap.md") || rc=$?
+check "file-fix with a swap after the checks succeeds" "$rc" "rc=$rc out=$out"
+pp=$(cat "$STATE/pq_body_path" 2>/dev/null)
+[[ -n "$pp" && "$pp" != "$SCR"* && "$pp" != "$R"* ]]
+check "file-fix hands create-fix-issue the private copy" $? "path=$pp"
+[[ "$(cat "$STATE/pq_body_mode" 2>/dev/null)" == "600" ]]
+check "file-fix private copy has mode 600" $? "mode=$(cat "$STATE/pq_body_mode" 2>/dev/null)"
+[[ "$(sha256sum < "$STATE/pq_body_content" | cut -d' ' -f1)" == "$orig_sum" ]]
+check "file-fix publishes the checked content, not the swapped file" $? "$(cat "$STATE/pq_body_content")"
+[[ -n "$pp" && ! -e "$pp" ]]
+check "file-fix removes the private copy on exit" $? "path=$pp"
+{ write_body /dev/stdout; printf '\nnote: %s\n' "AK""IA$(printf 'Z%.0s' {1..16})"; } > "$SCR/secret2.md"
+for case_ in "big.md:create-tooling-issue" "secret2.md:create-tooling-issue" "body.md:create-tooling-issue" \
+             "secret2.md:file-fix" "body.md:file-fix"; do
+  f="${case_%%:*}"; verb="${case_#*:}"
+  rm -rf "$TMP/tmpd"; mkdir -p "$TMP/tmpd"
+  reset; rc=0; out=$(TMPDIR="$TMP/tmpd" bash "$HELPER" "$verb" "title" "$SCR/$f" 2>&1) || rc=$?
+  [[ -z "$(ls -A "$TMP/tmpd")" ]]
+  check "no private copy left in the temp dir ($verb $f, rc=$rc)" $? "$(ls -A "$TMP/tmpd")"
+done
+
 echo "== CFGMS_AUTONOMOUS=true =="
 reset; rc=0; out=$(CFGMS_AUTONOMOUS=true bash "$HELPER" create-tooling-issue "title" "$BODY" 2>&1) || rc=$?
-[[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"CFGMS_AUTONOMOUS=true"* ]]
+[[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"CFGMS_AUTONOMOUS"* ]]
 check "create-tooling-issue refused when CFGMS_AUTONOMOUS=true" $? "rc=$rc calls=$(calls) out=$out"
 reset; rc=0; out=$(CFGMS_AUTONOMOUS=true bash "$HELPER" file-fix "title" "$BODY" 2>&1) || rc=$?
-[[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"CFGMS_AUTONOMOUS=true"* ]]
+[[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"CFGMS_AUTONOMOUS"* ]]
 check "file-fix refused when CFGMS_AUTONOMOUS=true" $? "rc=$rc calls=$(calls) out=$out"
-reset; rc=0; out=$(CFGMS_AUTONOMOUS=false bash "$HELPER" create-tooling-issue "title" "$BODY" 2>&1) || rc=$?
-check "CFGMS_AUTONOMOUS=false runs" "$rc" "rc=$rc out=$out"
+for v in true TRUE 1 yes YES on x; do
+  reset; rc=0; out=$(CFGMS_AUTONOMOUS="$v" bash "$HELPER" create-tooling-issue "title" "$BODY" 2>&1) || rc=$?
+  [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"CFGMS_AUTONOMOUS"* ]]
+  check "CFGMS_AUTONOMOUS=$v: refused" $? "rc=$rc calls=$(calls) out=$out"
+done
+for v in "" 0 false FALSE no No; do
+  reset; rc=0; out=$(CFGMS_AUTONOMOUS="$v" bash "$HELPER" create-tooling-issue "title" "$BODY" 2>&1) || rc=$?
+  check "CFGMS_AUTONOMOUS='$v': runs" "$rc" "rc=$rc out=$out"
+done
 
 echo "== create-tooling-issue: lock failure =="
 reset; export FAKE_LOCK_FAILS=1; rc=0

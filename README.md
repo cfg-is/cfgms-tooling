@@ -147,8 +147,9 @@ no argument that changes what they do, so they are safe to allow by prefix:
 
 Both refuse, before any network call:
 
-- any run with `CFGMS_AUTONOMOUS=true`: autonomous agents may not create
-  issues through them (the cfgms hook blocks raw `gh issue create` for them);
+- any run with `CFGMS_AUTONOMOUS` set to anything other than empty, `0`,
+  `false` or `no` (any case): autonomous agents may not create issues through
+  them (the cfgms hook blocks raw `gh issue create` for them);
 - a title that is empty, starts with `-`, holds a control character, a Unicode
   bidi control (U+202A-U+202E, U+2066-U+2069) or U+2028/U+2029, or is longer
   than 256 characters;
@@ -160,8 +161,15 @@ Both refuse, before any network call:
   Also refused: a body file that starts with `-`, is a symbolic link, is not a
   regular readable file, is empty, is larger than 65536 bytes, or whose name
   is on the credential-name list of `scripts/fsm/secrets_scan.py`;
-- a body that matches a known credential shape (private key block, GitHub
-  token, AWS access key id, Slack token, Anthropic API key, JWT). The message
+- The body is read once (`scripts/lib/strict-body-read.py`: from the scratch
+  folder down, no symbolic link followed on the way) into a mode-600 file
+  made with `mktemp` in the system temp dir. Every later check and the
+  publish use that copy, and it is removed on exit, so a file changed after
+  the checks does not change what is published;
+- a body that matches a known credential shape (private key block, PGP
+  private key block, GitHub token or fine-grained PAT, AWS access key id,
+  Slack token, Anthropic API key, OpenAI project key, Google API key, GitLab
+  PAT, Stripe live key, npm token, JWT). The message
   names the rule, never the text. This gate catches known token shapes and
   stray files, not confidential prose;
 - for `file-fix`, a body with a `<!-- cap: -->` marker (tags come from

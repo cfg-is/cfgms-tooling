@@ -75,8 +75,9 @@ Strict filing (safe to allow by prefix — no argument can widen what they do):
   create-tooling-issue <title> <body_file>       Create + lock an issue in cfg-is/cfgms-tooling only; no flags.
   file-fix <title> <body_file> [--cap <tag>]...  create-fix-issue with validation always on; only --cap allowed.
                                                  Both: body_file must resolve under <repo>/.claude/scratch/
-                                                 and end in .md; known token shapes are refused; refused
-                                                 when CFGMS_AUTONOMOUS=true.
+                                                 and end in .md; it is read once into a private copy that
+                                                 is checked and published; known token shapes are refused;
+                                                 refused when CFGMS_AUTONOMOUS is set (not empty/0/false/no).
 
 Lock maintenance (run from the PO cron):
   lock-sweep                                     Lock+internal pipeline PRs; re-lock any unlocked internal issue
@@ -109,17 +110,23 @@ STRICT_TITLE_MAX_CHARS=256
 # "Capability Tags" section. Only file-fix checks against it.
 CAP_VOCABULARY="cms twin dex workflow directory web msp"
 STRICT_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-# Known credential shapes. A body that matches one is refused; the message
-# names the rule, never the matched text. This catches token shapes, not
-# confidential prose.
+# Known credential shapes, as <name>|<flags>|<extended regex>; flag `i` is
+# case-insensitive. A body that matches one is refused; the message names the
+# rule, never the matched text. This catches token shapes, not confidential
+# prose.
 STRICT_SECRET_RULES=(
-  'private-key|-----BEGIN [A-Z ]*PRIVATE KEY-----'
-  'github-token|gh[pousr]_[A-Za-z0-9]{36,}'
-  'github-fine-grained-pat|github_pat_[A-Za-z0-9_]{20,}'
-  'aws-access-key-id|AKIA[0-9A-Z]{16}'
-  'slack-token|xox[baprs]-[A-Za-z0-9-]{10,}'
-  'anthropic-api-key|sk-ant-[A-Za-z0-9_-]{10,}'
-  'jwt|eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.'
+  'private-key|i|-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----'
+  'github-token||gh[pousr]_[A-Za-z0-9]{36,}'
+  'github-fine-grained-pat||github_pat_[A-Za-z0-9_]{20,}'
+  'aws-access-key-id||AKIA[0-9A-Z]{16}'
+  'slack-token||xox[baprs]-[A-Za-z0-9-]{10,}'
+  'anthropic-api-key||sk-ant-[A-Za-z0-9_-]{10,}'
+  'openai-project-key||sk-proj-[A-Za-z0-9_-]{20,}'
+  'google-api-key||AIza[0-9A-Za-z_-]{35}'
+  'gitlab-pat||glpat-[A-Za-z0-9_-]{20,}'
+  'stripe-live-key||sk_live_[A-Za-z0-9]{20,}'
+  'npm-token||npm_[A-Za-z0-9]{36}'
+  'jwt||eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.'
 )
 
 strict_realpath() {
@@ -165,14 +172,22 @@ strict_check_title() {
   fi
 }
 
-# strict_check_body_file <verb> <path>
-#   path:    resolved (realpath) under <repo>/.claude/scratch/, which must
-#            itself be a real directory; name ends in .md; not a symlink; a
-#            regular, readable, non-empty file of at most STRICT_BODY_MAX_BYTES;
+# strict_stage_body <verb> <path> — on success sets STRICT_BODY_COPY to a
+# private copy of the body, and every later check and the publish use that
+# copy, so a file changed after the checks cannot change what is published.
+#   path:    resolved once (realpath) under <repo>/.claude/scratch/, which
+#            must itself be a real directory; name ends in .md; not a symlink;
 #            basename not on the credential-name denylist.
-#   content: no known credential shape (STRICT_SECRET_RULES).
-strict_check_body_file() {
-  local verb="$1" f="$2" size root scratch real rule name re
+#   read:    one read, walking from the scratch folder with O_NOFOLLOW on
+#            every component (a component swapped for a symlink after the
+#            resolve is refused); a regular, readable, non-empty file of at
+#            most STRICT_BODY_MAX_BYTES; written to a mode-600 mktemp file in
+#            the system temp dir (removed on exit).
+#   content: no known credential shape (STRICT_SECRET_RULES), on the copy.
+STRICT_BODY_COPY=""
+strict_cleanup_copy() { if [ -n "$STRICT_BODY_COPY" ]; then rm -f -- "$STRICT_BODY_COPY"; fi; }
+strict_stage_body() {
+  local verb="$1" f="$2" root scratch real rel copy rule name rest flags re
   if [ "${f#-}" != "$f" ]; then
     echo "ERROR: ${verb} refused — body_file starts with '-' (flags are not accepted)"; return 1
   fi
@@ -195,19 +210,6 @@ strict_check_body_file() {
     *.md) ;;
     *) echo "ERROR: ${verb} refused — body_file name must end in .md: $f"; return 1 ;;
   esac
-  if [ ! -f "$real" ]; then
-    echo "ERROR: ${verb} refused — body_file is not a regular file: $f"; return 1
-  fi
-  if [ ! -r "$real" ]; then
-    echo "ERROR: ${verb} refused — body_file is not readable: $f"; return 1
-  fi
-  if [ ! -s "$real" ]; then
-    echo "ERROR: ${verb} refused — body_file is empty: $f"; return 1
-  fi
-  size=$(wc -c < "$real" | tr -d '[:space:]')
-  if [ "$size" -gt "$STRICT_BODY_MAX_BYTES" ]; then
-    echo "ERROR: ${verb} refused — body_file is ${size} bytes; the limit is ${STRICT_BODY_MAX_BYTES}"; return 1
-  fi
   # Second layer: the credential-name denylist of the FSM export scan
   # (CREDENTIAL_NAME_GLOBS in scripts/fsm/secrets_scan.py), used, not copied.
   if ! STRICT_FSM_DIR="${STRICT_SCRIPT_DIR}/fsm" python3 -I -c '
@@ -219,10 +221,26 @@ sys.exit(1 if secrets_scan.credential_name_hit(sys.argv[1]) else 0)
 ' "$real" 2>/dev/null; then
     echo "ERROR: ${verb} refused — body_file name is on the credential-name denylist (or the denylist could not be read): $f"; return 1
   fi
+
+  rel="${real#"${scratch}/"}"
+  copy=$(mktemp) || { echo "ERROR: ${verb} refused — cannot make a private copy in the temp dir"; return 1; }
+  STRICT_BODY_COPY="$copy"
+  trap strict_cleanup_copy EXIT
+  chmod 600 "$copy"
+  if ! python3 -I "${STRICT_SCRIPT_DIR}/lib/strict-body-read.py" "$verb" "$scratch" "$rel" "$copy" "$STRICT_BODY_MAX_BYTES" "$f"; then
+    return 1
+  fi
+
   for rule in "${STRICT_SECRET_RULES[@]}"; do
     name="${rule%%|*}"
-    re="${rule#*|}"
-    if LC_ALL=C grep -qE -e "$re" -- "$real"; then
+    rest="${rule#*|}"
+    flags="${rest%%|*}"
+    re="${rest#*|}"
+    if [ "$flags" = "i" ]; then
+      if LC_ALL=C grep -qiE -e "$re" -- "$copy"; then
+        echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
+      fi
+    elif LC_ALL=C grep -qE -e "$re" -- "$copy"; then
       echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
     fi
   done
@@ -230,12 +248,17 @@ sys.exit(1 if secrets_scan.credential_name_hit(sys.argv[1]) else 0)
 
 # strict_refuse_autonomous <verb> — autonomous agents may not create issues
 # through these helpers (the product's hook blocks raw `gh issue create` for
-# them; these must not be a way round it).
+# them; these must not be a way round it). Allowed only when CFGMS_AUTONOMOUS
+# is unset, empty, 0, false or no (any case).
 strict_refuse_autonomous() {
-  if [ "${CFGMS_AUTONOMOUS:-}" = "true" ]; then
-    echo "ERROR: $1 refused — CFGMS_AUTONOMOUS=true (autonomous agents do not file issues with this subcommand)"
-    return 1
-  fi
+  local v
+  v=$(printf '%s' "${CFGMS_AUTONOMOUS:-}" | tr '[:upper:]' '[:lower:]')
+  case "$v" in
+    ""|0|false|no) ;;
+    *)
+      echo "ERROR: $1 refused — CFGMS_AUTONOMOUS is set (autonomous agents do not file issues with this subcommand)"
+      return 1 ;;
+  esac
 }
 
 cmd="${1:-}"
@@ -756,7 +779,8 @@ SPLICE_EOF
     title="$1"
     body_file="$2"
     strict_check_title create-tooling-issue "$title" || exit 1
-    strict_check_body_file create-tooling-issue "$body_file" || exit 1
+    strict_stage_body create-tooling-issue "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
 
     # gh reads GH_REPO as a default repository and GH_HOST / GH_ENTERPRISE_TOKEN
     # as the host and its token; unsetting them keeps the target github.com and
@@ -764,7 +788,7 @@ SPLICE_EOF
     unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 
     if ! create_out=$(gh issue create --repo "$TOOLING_ISSUE_REPO" \
-        --title "$title" --body-file "$body_file"); then
+        --title "$title" --body-file "$body_copy"); then
       echo "ERROR: create-tooling-issue — gh issue create failed for ${TOOLING_ISSUE_REPO}"
       exit 1
     fi
@@ -809,11 +833,12 @@ SPLICE_EOF
     body_file="$2"
     shift 2
     strict_check_title file-fix "$title" || exit 1
-    strict_check_body_file file-fix "$body_file" || exit 1
+    strict_stage_body file-fix "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
     # materialize-issue reads a `<!-- cap: ... -->` body marker when no --cap
     # is given and applies it as labels; a bad tag there fails the label call
     # after the issue exists. Tags come from --cap only.
-    if LC_ALL=C grep -qiE -e '<!--[[:space:]]*cap[[:space:]]*:' -- "$body_file"; then
+    if LC_ALL=C grep -qiE -e '<!--[[:space:]]*cap[[:space:]]*:' -- "$body_copy"; then
       echo "ERROR: file-fix refused — body contains a '<!-- cap: -->' marker; give tags with --cap <tag> instead"
       exit 1
     fi
@@ -847,14 +872,15 @@ SPLICE_EOF
       echo "ERROR: file-fix refused — preflight parser not found, so the body cannot be validated"
       exit 1
     fi
-    if ! VALIDATE_NO_OVERRIDE_HINT=1 bash "$0" validate-story-body "$body_file" 0; then
+    if ! VALIDATE_NO_OVERRIDE_HINT=1 bash "$0" validate-story-body "$body_copy" 0; then
       echo "ERROR: file-fix aborted — body failed validation; nothing was created (file-fix has no override)."
       exit 1
     fi
 
-    fix_args=("$title" "$body_file")
+    fix_args=("$title" "$body_copy")
     if [ -n "$caps" ]; then fix_args+=(--cap "$caps"); fi
-    exec bash "$0" create-fix-issue "${fix_args[@]}"
+    # Not exec: the EXIT trap removes the private copy afterwards.
+    bash "$0" create-fix-issue "${fix_args[@]}"
     ;;
 
   # ── Lock maintenance (run from the PO cron) ──────────────────────
