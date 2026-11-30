@@ -14,6 +14,15 @@
     testcell baseline prune --keep-days N
     testcell kill on --by <who> --reason <why> | off | status
     testcell deploy plan [--json]
+    testcell deploy running set --component controller --revision <40-hex commit>
+    testcell deploy running show [--json]
+    testcell deploy stewards --composition FILE [--revision R] [--alert] [--json]
+                             [--max-heartbeat-age S]
+
+`deploy running set` stamps the running revision (and its start time, which the
+load maturity guard reads) only after gate.revision_converged confirms through
+Prometheus that every controller node runs it. `deploy stewards` names each real
+steward of the composition that is not connected or whose state cannot be read.
 
 The cell config comes from --config, $TESTCELL_CONFIG or
 /etc/cfgms-testcell/cell.json. Exit codes: 0 ok, 1 a check failed, a gate
@@ -28,10 +37,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
+import subprocess
 import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+# load/: the cell composition (cell.py) and its steward-ID fence (fence.py).
+sys.path.append(str(Path(__file__).resolve().parent / "load"))
 
 from alerts import AlertError, AlertSink  # noqa: E402
 from baseline import BaselineStore  # noqa: E402
@@ -39,11 +52,16 @@ from cellstate import DeployState, KillSwitch  # noqa: E402
 from config import ConfigError  # noqa: E402
 from config import load_config as _load_config  # noqa: E402
 from prom import Prometheus, PromError  # noqa: E402
-from queries import (CatalogError, alert_severity, evaluate, isolation_report,  # noqa: E402
-                     load_catalog, update_lock)
+from queries import (CatalogError, alert_severity, cap_severity, evaluate,  # noqa: E402
+                     isolation_report, load_catalog, update_lock)
 from selector import GitHubSource, SourceError, select_revision  # noqa: E402
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_KILLED = 0, 1, 2, 3
+
+# The runner for controller CLI calls (`deploy stewards`); tests replace it.
+CLI_RUNNER = subprocess.run
+FULL_REVISION_RE = re.compile(r"^[0-9a-f]{40}$")
+CONVERGED_QUERY = "gate.revision_converged"
 
 
 def load_config(path=None):
@@ -326,6 +344,144 @@ def cmd_deploy_plan(args) -> int:
     return EXIT_KILLED if killed else EXIT_OK
 
 
+def _full_revision(value) -> bool:
+    return isinstance(value, str) and FULL_REVISION_RE.fullmatch(value) is not None
+
+
+def cmd_deploy_running_set(args) -> int:
+    """Stamp the running revision only once every controller node runs it."""
+    if not _full_revision(args.revision):
+        print("testcell: --revision must be a full 40-character lowercase hex commit id",
+              file=sys.stderr)
+        return EXIT_USAGE
+    cfg = load_config(args.config)
+    reason = KillSwitch(cfg.kill_switch_path).probe()
+    if reason:
+        print(f"testcell: {reason}; the running revision is not changed", file=sys.stderr)
+        return EXIT_KILLED
+    query = load_catalog()[CONVERGED_QUERY]
+    params = dict(cfg.query_params)
+    params["revision"] = args.revision
+    # With expected_controllers 0 the query is 0 when no node reports at all (a
+    # wrong job label, a scrape that stopped), and the stamp would go through.
+    try:
+        expected = int(str(params.get("expected_controllers", "")))
+    except ValueError:
+        expected = 0
+    if expected < 1:
+        print("testcell: query_params.expected_controllers must be an integer of at least 1 "
+              "for deploy running set; with 0, a cell where no controller node reports would "
+              "read as converged", file=sys.stderr)
+        return EXIT_USAGE
+    # The guard holds in every mode: a running revision stamped before the
+    # rollout converged would make load windows that still hold the previous
+    # revision's traffic count as mature (load/driver.py).
+    v = evaluate(query, Prometheus(cfg.prometheus_url), params, cfg.mode)
+    refused = f"refused: the {args.component} running revision is not changed"
+    if v.error:
+        print(f"testcell: {refused}; Prometheus could not be read for {v.query}: {v.error}",
+              file=sys.stderr)
+        return EXIT_FAIL
+    if v.value is None:
+        print(f"testcell: {refused}; Prometheus returned no data for {v.query}", file=sys.stderr)
+        return EXIT_FAIL
+    if not v.passed:
+        print(f"testcell: {refused}; controller nodes have not converged on {args.revision}: "
+              f"{v.query} value={v.value:g} (controller nodes off the revision plus nodes "
+              f"missing short of expected_controllers={params.get('expected_controllers')}; "
+              "0 is converged)", file=sys.stderr)
+        return EXIT_FAIL
+    # Read the switch again right before the write: it may have been engaged while
+    # Prometheus was read.
+    reason = KillSwitch(cfg.kill_switch_path).probe()
+    if reason:
+        print(f"testcell: {reason}; the running revision is not changed", file=sys.stderr)
+        return EXIT_KILLED
+    state = DeployState(cfg.state_path)
+    state.set_running(args.component, args.revision)
+    since = state.load()["running"][args.component]["since"]
+    print(f"{args.component} running {args.revision} since {since} "
+          f"({v.query} confirmed every controller node runs it)")
+    return EXIT_OK
+
+
+def cmd_deploy_running_show(args) -> int:
+    running = DeployState(load_config(args.config).state_path).load()["running"]
+    if args.json:
+        _print_json(running)
+        return EXIT_OK
+    if not running:
+        print("No running revision recorded.")
+    for component, r in sorted(running.items()):
+        print(f"{component:<12} {r.get('revision') or 'unknown'}  since {r.get('since') or 'unknown'}")
+    return EXIT_OK
+
+
+def cmd_deploy_stewards(args) -> int:
+    """Name the composition's real stewards that are not back after a deploy."""
+    import cell as composition  # load/cell.py
+    import realstewards
+
+    if args.revision and not _full_revision(args.revision):
+        print("testcell: --revision must be a full 40-character lowercase hex commit id",
+              file=sys.stderr)
+        return EXIT_USAGE
+    problem = realstewards.heartbeat_age_problem(args.max_heartbeat_age)
+    if problem:
+        print(f"testcell: {problem}", file=sys.stderr)
+        return EXIT_USAGE
+    cfg = load_config(args.config)
+    # Read before the composition or the controller: an engaged switch makes no call.
+    reason = KillSwitch(cfg.kill_switch_path).probe()
+    if reason:
+        print(f"testcell: {reason}; the controller is not asked", file=sys.stderr)
+        return EXIT_KILLED
+    try:
+        comp = composition.load_composition(args.composition)
+    except composition.CompositionError as e:
+        raise ConfigError(str(e)) from e
+    revision = args.revision or DeployState(cfg.state_path).load()["running"].get(
+        "controller", {}).get("revision")
+    res = realstewards.check(comp, CLI_RUNNER, max_age=args.max_heartbeat_age)
+    passed = res["passed"]
+    blocking = not passed and cfg.mode == "enforce"
+    report = {"check": "deploy.real_stewards", "cell": cfg.cell, "mode": cfg.mode,
+              "revision": revision, "passed": passed, "blocking": blocking,
+              "declared": res["declared"], "down": res["down"], "error": res["error"],
+              "detail": res["detail"]}
+    if args.alert and not passed:
+        # No controller text in the alert: res["error"] and the reasons are fixed
+        # text, and alert_rows drops each row's "detail".
+        down = [d["steward_id"] for d in res["down"]]
+        title = ("real stewards not connected after deploy: " + ", ".join(down) if down
+                 else f"real steward check failed: {res['error']}")
+        AlertSink(cfg.alerts_path).raise_alert(
+            key=f"{cfg.cell}:deploy.real_stewards:{revision or ''}", cell=cfg.cell,
+            severity=cap_severity(cfg.mode, "page"), source="check:deploy.real_stewards",
+            title=title[:400], revisions=[revision] if revision else [],
+            evidence={"down": realstewards.alert_rows(res["down"]), "error": res["error"],
+                      "mode": cfg.mode, "revision": revision})
+    if args.json:
+        _print_json(report)
+    else:
+        rev = revision[:12] if revision else "unknown"
+        if not res["declared"]:
+            print(f"PASS  real stewards: no real stewards are declared in the composition  [{cfg.mode}]")
+        elif passed:
+            print(f"PASS  real stewards: every declared real steward is connected: "
+                  f"{', '.join(res['declared'])}  revision={rev}  [{cfg.mode}]")
+        else:
+            mark = "BLOCK" if blocking else "FAIL"
+            print(f"{mark:<5} real stewards not back  revision={rev}  [{cfg.mode}]")
+            if res["error"]:
+                print(f"error: {res['error']}")
+            if res["detail"]:
+                print(f"controller said: {res['detail']}")
+            for row in res["down"]:
+                print("DOWN  " + realstewards.describe(row))
+    return EXIT_FAIL if blocking else EXIT_OK
+
+
 # -- parser -----------------------------------------------------------------
 
 def build_parser() -> argparse.ArgumentParser:
@@ -398,6 +554,25 @@ def build_parser() -> argparse.ArgumentParser:
     pl = de.add_parser("plan", help="show what the next run would deploy, changing nothing")
     pl.add_argument("--json", action="store_true")
     pl.set_defaults(fn=cmd_deploy_plan)
+    ru = de.add_parser("running", help="the running revision in the deploy state"
+                       ).add_subparsers(dest="action", required=True)
+    rs = ru.add_parser("set", help="stamp the running revision once every controller node runs it")
+    rs.add_argument("--component", required=True, choices=("controller",))
+    rs.add_argument("--revision", required=True, help="full 40-character commit id")
+    rs.set_defaults(fn=cmd_deploy_running_set)
+    rsh = ru.add_parser("show", help="print the running revisions and their start times")
+    rsh.add_argument("--json", action="store_true")
+    rsh.set_defaults(fn=cmd_deploy_running_show)
+    st = de.add_parser("stewards", help="name the composition's real stewards that are not connected")
+    st.add_argument("--composition", required=True, help="cell composition file (load/cell.py)")
+    st.add_argument("--revision", help="the deployed revision the alert names "
+                    "(default: the running controller revision)")
+    st.add_argument("--alert", action="store_true", help="raise an alert when the check fails")
+    st.add_argument("--max-heartbeat-age", type=float, default=90,
+                    help="seconds, at most 3600; an active steward attached to another controller "
+                    "node counts as connected while its last heartbeat is this recent (default 90)")
+    st.add_argument("--json", action="store_true")
+    st.set_defaults(fn=cmd_deploy_stewards)
     return p
 
 
