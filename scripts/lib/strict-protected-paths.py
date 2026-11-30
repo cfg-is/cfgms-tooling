@@ -28,8 +28,9 @@ character later can make a heading appear that no check saw.
       reader takes (decorated, `## protected paths:`), CRLF line ends, and
       a heading inside a code fence (the reader counts it). The check also
       reads the body with invisible characters removed (BOM, zero-width,
-      soft hyphen) and in Unicode NFKC form, and refuses a section found in
-      any of them.
+      soft hyphen; every format, surrogate and C1 control character; variation
+      selectors; fillers), with U+2028/U+2029/U+0085 as line ends, and in
+      Unicode NFKC form, and refuses a section found in any of them.
 
   strict-protected-paths.py body-list <body_file>
       `file-fix-protected`. The section must be there once and non-empty,
@@ -71,17 +72,48 @@ def has_control(text):
     return any((ord(c) < 32 and c not in "\t\n\r") or ord(c) == 127 for c in text)
 
 
+# Other line separators a later layer can turn into a line end.
+_LINE_SEPS = {0x2028: "\n", 0x2029: "\n", 0x85: "\n"}
+# Fillers that render as nothing and are not in a format category.
+_FILLERS = {0x3164, 0xFFA0, 0x115F, 0x1160, 0x2800, 0x034F}
+
+
+def _bare(text, seps_are_line_ends):
+    """The body with every character removed that can be dropped without a
+    visible change: format (Cf), surrogate (Cs) and control (Cc) characters
+    other than tab and LF, variation selectors, and fillers. U+2028, U+2029
+    and U+0085 become LF first when `seps_are_line_ends`, else they are
+    removed (a later layer can do either). These characters are not refused (emoji use
+    some of them); only a section found in this form is."""
+    out = []
+    drop = () if seps_are_line_ends else _LINE_SEPS
+    for c in (text.translate(_LINE_SEPS) if seps_are_line_ends else text):
+        o = ord(c)
+        if c in "\t\n":
+            out.append(c)
+        elif o in drop or unicodedata.category(c) in ("Cf", "Cs", "Cc"):
+            continue
+        elif 0xFE00 <= o <= 0xFE0F or 0xE0100 <= o <= 0xE01EF or o in _FILLERS:
+            continue
+        else:
+            out.append(c)
+    return "".join(out)
+
+
 def _forms(text):
     """The forms of the body a check that refuses reads: as given; with
-    CRLF/CR made LF; with invisible characters removed; in NFKC form; and
-    with both. A heading the reader does not see now cannot be one that it
+    CRLF/CR made LF; with invisible characters removed; in NFKC form; with
+    both; and the two `_bare` forms. A heading the reader does not see now cannot be one that it
     sees after GitHub or a sanitizer changes the text. Refusing more is the
     safe direction."""
     seen = set()
     lf = text.replace("\r\n", "\n").replace("\r", "\n")
     stripped = lf.translate(_INVISIBLE)
+    bare, bare2 = _bare(lf, True), _bare(lf, False)
     for t in (text, lf, stripped, unicodedata.normalize("NFKC", lf),
-              unicodedata.normalize("NFKC", stripped)):
+              unicodedata.normalize("NFKC", stripped), bare,
+              unicodedata.normalize("NFKC", bare), bare2,
+              unicodedata.normalize("NFKC", bare2)):
         if t not in seen:
             seen.add(t)
             yield t

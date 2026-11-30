@@ -177,6 +177,14 @@ The control is where the issue is defined, not at merge:
   `## protected paths:`), CRLF line ends, and a heading inside a code fence
   (the reader counts it). A `### Protected Paths` heading is not read by the
   owner run, so it is not refused.
+- `file-fix` also refuses a section that shows only after a text change the
+  owner run does not make today: CR-only line ends; invisible characters
+  removed (BOM, zero-width, soft hyphen, format and C1 control characters,
+  variation selectors, fillers); U+2028, U+2029 and U+0085 read as line
+  ends; Unicode NFKC form. Both verbs refuse a body with a NUL, another
+  control character other than tab, LF and CR, or DEL.
+- The check and the owner run read a body alike only when both use the same
+  tooling revision.
 
 All three refuse, before any network call:
 

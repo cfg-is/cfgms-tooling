@@ -639,6 +639,16 @@ for v in 'zero-width space in the name|## Prot\xe2\x80\x8bected Paths\n- `.claud
          'fullwidth letter (NFKC)|## \xef\xbc\xb0rotected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
          'fullwidth number signs (NFKC)|\xef\xbc\x83\xef\xbc\x83 Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
          'zero-width space + fullwidth letter|## \xef\xbc\xb0rot\xe2\x80\x8bected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'left-to-right mark in the name|## Prote\xe2\x80\x8ected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'invisible times (U+2062) in the name|## Prote\xe2\x81\xa2cted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'C1 control (U+0085) in the name|## Prote\xc2\x85cted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'C1 control (U+009F) in the name|## Prote\xc2\x9fcted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'variation selector in the name|## Prote\xef\xb8\x8fcted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'combining grapheme joiner in the name|## Prote\xcd\x8fcted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'hangul filler in the name|## Prote\xe3\x85\xa4cted Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'U+2028 as the line end before the heading|x\xe2\x80\xa8## Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'U+0085 as the line end before the heading|x\xc2\x85## Protected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
+         'left-to-right mark + fullwidth letter|## \xef\xbc\xb0rote\xe2\x80\x8ected Paths\n- `.claude/agents/techlead.md`\n|file-fix-protected' \
          'NUL in the name|## Prot\x00ected Paths\n- `.claude/agents/techlead.md`\n|control character' \
          'NUL before the heading|\x00## Protected Paths\n- `.claude/agents/techlead.md`\n|control character' \
          'NUL with no heading|some\x00text\n|control character' \
@@ -650,6 +660,9 @@ for v in 'zero-width space in the name|## Prot\xe2\x80\x8bected Paths\n- `.claud
   if [[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"$want"* ]]; then ok "file-fix refuses a hidden heading or control character ($desc)"
   else bad "file-fix refuses a hidden heading or control character ($desc)" "rc=$rc calls=$(calls | tr '\n' ' ') out=$out"; fi
 done
+pp_body "$SCR/ppemoji.md" '## Notes\nA flag \xf0\x9f\x8f\xb3\xef\xb8\x8f\xe2\x80\x8d\xf0\x9f\x8c\x88 and a mark \xe2\x80\x8e here.\n'
+reset; rc=0; out=$(run file-fix "Fix: ok" "$SCR/ppemoji.md") || rc=$?
+check "file-fix files a body with emoji joiners and a direction mark (no section)" "$rc" "rc=$rc out=$out"
 pp_body "$SCR/pptab.md" '## Notes\n\tindented with a tab\r\n'
 reset; rc=0; out=$(run file-fix "Fix: ok" "$SCR/pptab.md") || rc=$?
 check "file-fix files a body with a tab and a CRLF (not control characters here)" "$rc" "rc=$rc out=$out"
