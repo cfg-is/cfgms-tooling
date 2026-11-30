@@ -23,6 +23,7 @@ import re
 import urllib.parse
 
 import cell
+import credstore
 import fence
 import grant
 
@@ -41,7 +42,7 @@ PARAM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 PARAM_VALUE_MAX = 4096   # handlers_automation_script_run.go automationParamValueMaxLen
 
 SECTIONS = {
-    "grant": ({"api_url", "credential_file"}, {"ca_file"}),
+    "grant": ({"api_url", "credential"}, {"ca_file"}),
     "api_read": (set(), {"operations"}),
     "script_run": ({"script_id", "version"}, {"params", "timeout_seconds"}),
     "web_session": ({"authenticator"}, set()),
@@ -60,6 +61,13 @@ def abs_path(v, what):
             any(ord(c) < 32 or ord(c) == 127 for c in v):
         _err(f"{what} must be an absolute path without control characters")
     return v
+
+
+def _credential_source(cred):
+    try:
+        return credstore.parse_source(cred)
+    except credstore.CredentialError as e:
+        _err(f"load.grant.{e}")
 
 
 def _section(raw, name):
@@ -82,20 +90,22 @@ def web_session_cli(controller_cli, authenticator):
     """controller_cli with its --authenticator value replaced. controller_cli must log
     in with --authenticator, so the web session is a login and every other flag (API
     URL, CA) stays the same."""
-    out, found, i = [], False, 0
+    out, i = [], 0
     while i < len(controller_cli):
         a = controller_cli[i]
         if a == "--authenticator" and i + 1 < len(controller_cli):
             out += [a, authenticator]
-            found, i = True, i + 2
+            i += 2
             continue
-        if a.startswith("--authenticator="):
-            out.append("--authenticator=" + authenticator)
-            found = True
-        else:
-            out.append(a)
+        out.append("--authenticator=" + authenticator if a.startswith("--authenticator=") else a)
         i += 1
-    if not found:
+    # The copy must name exactly this authenticator as its one identity (the same rule
+    # cell.validate applies to controller_cli); a --bundle controller_cli is refused.
+    try:
+        identity = cell.controller_identity(out)
+    except cell.IdentityError:
+        identity = None
+    if identity != ("authenticator", authenticator):
         _err("web_session needs controller_cli to log in with --authenticator <name>")
     return out
 
@@ -104,6 +114,11 @@ def load_settings(raw, comp, enabled):
     """The validated grant, api_read, script_run and web_session sections. A section
     that is present is validated even when its scenario is not enabled."""
     s = {}
+    if isinstance(raw.get("grant"), dict) and "credential_file" in raw["grant"]:
+        # The grant credential is never a cleartext file (cfg-is/cfgms-tooling#67).
+        _err("load.grant.credential_file is no longer accepted: the grant credential must not be a "
+             "cleartext file. Use load.grant.credential {\"windows_target\": NAME} (Windows Credential "
+             "Manager) or {\"systemd_credential\": NAME} (systemd LoadCredentialEncrypted=)")
     g = _section(raw, "grant")
     if g is not None:
         url = g["api_url"]
@@ -111,10 +126,10 @@ def load_settings(raw, comp, enabled):
                 any(c.isspace() for c in url):
             _err("load.grant.api_url must be an https:// URL without whitespace")
         s["grant"] = {"api_url": url.rstrip("/"),
-                      "credential_file": abs_path(g["credential_file"], "load.grant.credential_file"),
+                      "credential": _credential_source(g["credential"]),
                       "ca_file": abs_path(g["ca_file"], "load.grant.ca_file") if "ca_file" in g else None}
     elif "api_read" in enabled or SCRIPT_RUN in enabled:
-        _err("load.grant (api_url, credential_file) is required by api_read and script_run")
+        _err("load.grant (api_url, credential) is required by api_read and script_run")
 
     a = _section(raw, "api_read") or {}
     ops = a.get("operations", list(API_READ_OPERATIONS))

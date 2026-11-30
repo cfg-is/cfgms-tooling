@@ -16,9 +16,11 @@ Every success answers {"data": ...}; every error {"error": {"code", "message"}}
 (features/controller/api/types.go).
 
 The grant credential (cfgag_<hex id>_<base64url secret>, automation_grant_store.go)
-is read from a private file and sent only in the Authorization header
-(automation_grant_auth.go bearerGrantCredential). It never goes into argv, a result
-row, an exception message or a log. The client refuses every redirect, because
+is read from the OS credential store on every cycle (credstore.py: the Windows
+Credential Manager or a systemd encrypted credential), held in memory only, and sent
+only in the Authorization header (automation_grant_auth.go bearerGrantCredential). It
+is never on disk in cleartext, and never in argv, a result row, an exception message,
+a repr or a log. The client refuses every redirect, because
 urllib would otherwise resend the Authorization header to the Location (another
 host, or plain http). Only https URLs are accepted; the controller is verified
 against the cell's CA with hostname checks on. Every call has a timeout, and the
@@ -30,11 +32,16 @@ import json
 import os
 import re
 import ssl
-import stat
+import sys
 import urllib.error
 import urllib.parse
 import urllib.request
 import uuid
+
+_TESTCELL = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if _TESTCELL not in sys.path:
+    sys.path.insert(1, _TESTCELL)
+import credstore  # noqa: E402  (shared OS credential store loader)
 
 HTTP_TIMEOUT_S = 30
 GRANT_RE = re.compile(r"^cfgag_[0-9a-f]+_[A-Za-z0-9_-]+$")
@@ -51,7 +58,7 @@ EVENT_SOURCE = "testcell-load"
 
 
 class CredentialError(Exception):
-    """The credential file is missing, unsafe or does not hold a credential."""
+    """The credential cannot be read from its store or is not a grant credential."""
 
 
 class GrantError(Exception):
@@ -72,37 +79,17 @@ def redact(text, secrets=()):
     return CSRF_RE.sub(r"\1<redacted>", out)
 
 
-def read_secret_file(path, pattern=GRANT_RE, what="grant credential"):
-    """A one-line secret from a regular file owned by this user and readable by its
-    owner only. The file is opened without following a symlink and checked on the
-    open descriptor, so it cannot be swapped between check and read. Error messages
-    never contain the file's content."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+def load_credential(source):
+    """The grant credential from the OS credential store (credstore.py), in memory only.
+    source is the validated load.grant.credential: ("windows_target" | "systemd_credential",
+    NAME). Error messages name the source, never the value."""
+    kind, name = source
     try:
-        fd = os.open(path, flags)
-    except OSError as e:
-        raise CredentialError(f"cannot open the {what} file {path} (a symlink is refused): "
-                              f"{e.strerror}") from None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode):
-            raise CredentialError(f"the {what} file {path} is not a regular file")
-        if st.st_mode & 0o077:
-            raise CredentialError(f"the {what} file {path} is readable or writable by group or others "
-                                  "(chmod 600)")
-        if st.st_uid != os.geteuid():
-            raise CredentialError(f"the {what} file {path} is not owned by this user")
-        try:
-            with os.fdopen(fd, encoding="utf-8") as f:
-                fd = None
-                value = f.read(4096).strip()
-        except (OSError, UnicodeDecodeError):
-            raise CredentialError(f"cannot read the {what} file {path}") from None
-    finally:
-        if fd is not None:
-            os.close(fd)
-    if not pattern.match(value):
-        raise CredentialError(f"the {what} file {path} does not hold a {what}")
+        value = credstore.load_secret((kind, name))
+    except credstore.CredentialError as e:
+        raise CredentialError(str(e)) from None
+    if not GRANT_RE.match(value):
+        raise CredentialError(f"the {kind} credential {name!r} does not hold a grant credential")
     return value
 
 
@@ -216,6 +203,6 @@ def open_client(ctx):
     """A GrantClient from the composition's load.grant settings. Reads the credential
     file on every call, so a rotated credential is picked up on the next cycle."""
     g = ctx.settings["grant"]
-    cred = read_secret_file(g["credential_file"])
+    cred = load_credential(g["credential"])
     return GrantClient(g["api_url"], cred, ctx.comp["load_tenant"], ctx.kill,
                        ca_file=g.get("ca_file") or ctx.comp.get("controller_ca"), transport=ctx.transport)
