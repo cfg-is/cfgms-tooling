@@ -12,9 +12,9 @@ real host, address or key.
 | 4 | Footprint sampler (`footprint.py`) and a first measurement | done (first figure below) |
 | 3 | Cell composition (`cell.py`): N virtual stewards with pinned MACs and persistent state, plus the cell's real stewards | done |
 | 7 | Dedicated tenant, its own registration token, steward tags (`cell.py tag`) | done |
-| 2 | Workload drivers (config push, library scripts, API reads, web session) | next |
-| 5 | Unattended runner, restart-safe across deploys, results keyed by revision | next |
-| 6 | `load` queries, baseline compare, alerts (`testcell baseline compare`) | done, not yet run against a live cell |
+| 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, grant reads, web sessions; grant script runs merged dark | partial: `script_run` waits for a script publish route (cfg-is/cfgms#6537) |
+| 5 | Runner (`driver.py run`): restart-safe across deploys, results keyed by revision | partial: service wrapper next |
+| 6 | Baseline compare and alerts (`driver.py compare --alert`) | partial: Prometheus `load` queries next |
 
 Live queries are deliberately not part of the load mix: there is no unattended
 path for them, and whether there should be is an open founder decision.
@@ -106,6 +106,174 @@ python3 testcell/load/cell.py --composition /etc/cfgms-testcell/cell.json down
   the composition's `load_tenant`; anything else is skipped and reported. Together with
   the dedicated tenant and its own registration token, the tags make virtual stewards
   identifiable as synthetic with existing product mechanisms.
+
+## Load driver
+
+`driver.py` runs workload scenarios against the controller through the controller CLI
+named in the composition's `controller_cli`, and appends one JSON line per step to
+`<results_dir>/load-YYYYMMDD.jsonl`:
+
+```
+{"revision": "<deployed controller revision>", "scenario": "config_push", "step": "upload",
+ "ok": true, "ms": 664, "detail": "", "ts": "2026-11-29T23:27:43Z"}
+```
+
+Settings live in the composition under `load` (format in the module docstring). The
+deploy pipeline writes the deployed revision to `revision_file`; the driver only reads
+it, and records `unknown` if it cannot.
+
+```
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json run [--once]
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json report
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json compare [--alert]
+```
+
+| Scenario | Default | Steps |
+|---|---|---|
+| `api_reads` | yes | `steward status id:<target ids>`, `steward list`, `steward dna` for one target steward (rotating) |
+| `config_push` | yes | `config upload` of one file resource to every target steward, then `job submit --selector id:<target ids>`, polled until the job ends; the `job` step is ok only when the job completed, and fails without polling when the job's target count differs from the fence |
+| `api_read` | no | as the automation grant: `run_begin` on the load tenant, `stewards`, `steward` and `steward_dna` for one target steward (rotating), `run_end` |
+| `web_session` | no | `session`: one `steward status id:<target ids>` call through `controller_cli` with its `--authenticator` replaced by `load.web_session.authenticator`, so the step is a full web-session ceremony (csrf, passkey login, the read, logout) for a second identity |
+| `script_run` | no, merged dark | as the grant: `run_begin`, `submit` one library script on one target steward (rotating), `complete` (polled until the run ends; ok only when it completed with no failed job), `run_end` |
+
+- **Restart-safe.** `run` keeps no state: every cycle reads the revision and the cell
+  afresh, and results are append-only. A failing step (for example during a
+  controller deploy) is recorded and the loop continues.
+- **Authentication.** With a software authenticator in `controller_cli`, every step
+  is one passkey login, which is how agent automation uses the CLI today.
+- **Compare.** The candidate is the revision with the most recent result, which is
+  the one running now, also after a rollback. The baseline is the other revision with
+  at least `min_samples` whose results are most recent. A step regresses when:
+  - its error rate rises by more than `max_error_rate_increase`;
+  - its p95 latency grows by more than `max_p95_ratio`; or
+  - it ran on the baseline and never on the candidate.
+
+  Outcomes:
+  - Each regression prints a `LOAD REGRESSION` line, and the exit code is 3.
+  - When no step has enough samples on both revisions, for example right after a
+    deploy, it prints `LOAD INSUFFICIENT` and exits 4, never `LOAD OK`.
+  - Torn or unreadable result lines are skipped and reported as `LOAD NOTE`.
+- **Alerts.** With `--alert`, a regression raises one `warning` in the cell's alert
+  sink (`load.alert_sink`, the same `alerts.jsonl` the deploy agent uses), keyed by
+  the revision pair. Load alerts are measure-only and never page.
+- **Live queries** are not part of the mix.
+
+`api_read` and `script_run` need `load.grant` (`api_url`, `credential_file`, optional
+`ca_file`, default the composition's `controller_ca`). Every new section is validated
+strictly: unknown keys, missing fields and out-of-range values are errors.
+
+### Safety
+
+- **Target fence.** Every scenario takes its targets from `fence.py` only. A steward
+  is a target only when the composition declares its container, the steward's own
+  identity names `load_tenant`, the controller places it in `load_tenant` (one
+  `steward status id:<candidates> --json` call per cycle), and it is not one of the
+  composition's `real_stewards`. A steward whose controller rows disagree on the
+  tenant confirms nothing. A failed confirmation gives no targets and is recorded as
+  `cell/targets`.
+- **Selectors.** Every selector a scenario sends is `id:<a>,<b>,...` for exactly the
+  fenced stewards (`fence.target_selector`; the controller's selector grammar takes a
+  comma list in its `id` term, cfgms `features/controller/fleet/selector/selector.go`).
+  No scenario targets by tag, so a tagged steward outside the fence is never reached.
+  `load.job_selector` is still validated so existing compositions load, but nothing
+  uses it. An empty fence means no action at all in any scenario, recorded once as
+  `cell/no_targets`. Each ID must match the steward ID pattern before it goes into
+  a selector.
+- **One confirmation per cycle.** Targets are confirmed once at the start of each
+  cycle. A steward moved out of the load tenant between that confirmation and a
+  submit is still targeted by its ID in that cycle. `config_push` follows its job
+  only when `job submit` prints exactly one `Target count: <n>` line and `n` equals
+  the fence size. A missing, malformed or different count fails the `job` step and
+  stops polling, but it does not cancel the job already submitted.
+- **Kill switch.** `load.kill_switch` (required) is the cell's kill switch file
+  (`testcell kill on`). It is checked before every controller call. Only a confirmed
+  absence means go: a present file or any failure to look stops the cycle, recorded
+  once as `cell/kill_switch`. The one call made after a stop is the grant's run end.
+  The driver reads the switch through `cellstate.KillSwitch.probe()`, the same reader
+  the deploy agent and `testcell kill status` use, with lstat semantics: any entry at
+  the path, a symlink whose target is missing included, means engaged.
+
+  The switch stops the driver's next action. It does not cancel work the controller
+  already accepted:
+  - A `config_push` batch job runs on. The product has no command or route to cancel
+    a batch job: cfg has only `job submit` and `job status`, and the controller's
+    `/api/v1/jobs` routes are list, create and get (cfgms
+    `features/controller/api/routes_jobs.go`). The job only writes the marker file on
+    the fenced stewards.
+  - A `script_run` result run keeps the jobs it already dispatched. The driver still
+    ends the grant run (the one call made after a stop), and the controller then
+    cancels that run's commands that are not dispatched yet. Its queue guard refuses
+    a command whose grant run has ended (`handlers_automation_script_run.go`,
+    `registerAutomationQueueGuards`). An operator cancels the rest with
+    `cfg steward run-cancel <result-run-id>` (`DELETE /api/v1/runs/{id}`). The
+    result run ID is in the detail of the `script_run/submit` result row
+    (`result run <id>`).
+- **Children.** Every controller CLI and podman child runs without stdin and with a
+  timeout. Both get an allowlisted environment (`cell.CHILD_ENV_NAMES` plus `XDG_*`
+  and `LC_*`): profile, OS secret storage, proxy and podman connection variables, and
+  only `CFGMS_API_URL` and `CFGMS_AUTHENTICATOR` from the cfg CLI's own. So
+  `CFGMS_TLS_INSECURE*`, tokens and API keys never reach a child. A
+  `controller_cli` with `--tls-insecure` is refused when the composition loads.
+- **Grant credential.** Read from a regular file owned by this user with mode 600,
+  opened without following a symlink. It is sent only as the `Authorization` header,
+  never in argv, a result row or an error message. Result details are redacted:
+  grant credentials, bearer tokens, cookie values and csrf tokens.
+- **HTTP.** `https://` only, verified against the CA; redirects are refused (urllib
+  would otherwise resend the `Authorization` header); timeouts on every call; a
+  controller that drops the connection mid-response is a failed step.
+
+`cell/status`, `cell/targets`, `cell/kill_switch` and `cell/no_targets` are recorded
+only on failure, so `compare` does not count their absence on the candidate as a
+regression.
+
+### `script_run` contract
+
+`script_run` is not in the default scenarios and cannot run live until the product
+has a script publish route (cfg-is/cfgms#6537). Once it can, a run succeeds only when
+all of this holds:
+
+- the library version has `# cfgms-preapproved: automation` in its leading comment
+  block (cfgms `features/modules/stdlib/script/preapproval.go`);
+- it is signed with `rsa-sha256`, `rsa-sha512`, `ecdsa-sha256` or `ecdsa-sha384` over
+  the content bytes only (`features/modules/stdlib/script/signing.go`, `config.go`);
+- the owner tenant's policy has `steward.script_signing` with trust mode
+  `trusted_keys` plus the key's thumbprint;
+- each target steward has that thumbprint in its local `steward.cfg` (set in the
+  virtual steward image, not by the driver).
+
+`load.script_run.version` is the exact approved version; the driver never asks for
+the latest.
+
+### Unattended runs
+
+Run one cycle per scheduler tick and compare right after it, from a checkout that is
+not a scratch directory:
+
+```
+python3 -I testcell/load/driver.py --composition <cell.json> run --once
+python3 -I testcell/load/driver.py --composition <cell.json> compare --alert
+```
+
+Use a systemd timer on Linux (`OnUnitActiveSec=` the composition's
+`interval_seconds`) or a Windows scheduled task every `interval_seconds`, as the
+account that owns the controller CLI's software authenticator and can run podman.
+With `--once` the cycle number comes from the clock (`time // interval_seconds`), so
+rotating steps still move across stewards between scheduled runs. A scheduler that
+restarts the process each tick also covers a host reboot. Nothing is lost between
+ticks, because the driver keeps no state.
+
+The image's entrypoint prepares the container under umask 077 and starts the steward
+under 022, the default for a systemd service, so modules see production create modes.
+
+### First live run
+
+One cycle against the lab controller cluster, 10 virtual stewards, develop f6b024c1:
+
+| Step | Result |
+|---|---|
+| `api_reads/*` (3 calls) | ok, 581 to 697 ms each, including one passkey login per call |
+| `config_push/upload` (10 calls) | ok, 628 to 692 ms each; every steward applied the file in about 1 ms |
+| `config_push/job` | failed: the job paused with all 5 stewards of the first wave counted as failed, although each applied the configuration (cfgms #6535) |
 
 ## Footprint sampler
 

@@ -6,7 +6,9 @@ deploy state file.
 - DeployLock: a non-blocking lock that makes the agent run one deploy at a time.
   A second run that finds it held exits instead of queueing; the next run picks
   the newest green revision anyway, so nothing is lost by not waiting.
-- KillSwitch: a file whose presence stops the agent before its next step.
+- KillSwitch: a file whose presence stops the agent before its next step. Any
+  entry at the path counts, a dangling symlink included, and so does a path that
+  cannot be checked; the load driver reads the same switch the same way.
 - DeployState: the running revisions and the no-retry record, written
   atomically (temp file, fsync, rename).
 - read_jsonl / append_jsonl: the append-only JSON Lines files (the alert sink,
@@ -111,14 +113,28 @@ class KillSwitch:
     def __init__(self, path: str | os.PathLike):
         self.path = Path(path)
 
+    def probe(self) -> str | None:
+        """None when released, else why the switch counts as engaged. Only a
+        confirmed absence of any entry at the path means released. It is read with
+        lstat, so a symlink there is engaged even when its target is missing, and
+        any other failure to look (permission, a path component that is not a
+        directory) is engaged too: an unknown state never reads as released."""
+        try:
+            os.lstat(self.path)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            return f"kill switch state cannot be read ({type(e).__name__})"
+        return "kill switch engaged"
+
     def engaged(self) -> bool:
-        return self.path.exists()
+        return self.probe() is not None
 
     def reason(self) -> dict | None:
         """None when released. When engaged, always a non-empty dict: a file that
         cannot be read or holds anything else still means stop (fail closed).
         Decide on engaged(), not on this value."""
-        if not self.path.exists():
+        if not self.engaged():
             return None
         try:
             data = json.loads(self.path.read_text(encoding="utf-8"))
