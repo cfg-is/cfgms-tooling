@@ -8,8 +8,8 @@ import contextlib
 import io
 import json
 import os
-import secrets
 import ssl
+import secrets
 import subprocess
 import sys
 import tempfile
@@ -903,12 +903,12 @@ class SecondReviewTests(Base):
     SECRETS = {"GH_TOKEN": "gh1", "GITHUB_TOKEN": "gh2", "ANTHROPIC_API_KEY": "an1",
                "ANTHROPIC_BASE_URL": "an2", "CLAUDE_CODE_OAUTH_TOKEN": "cl1", "CLAUDE_X": "cl2",
                "AWS_SECRET_ACCESS_KEY": "aw1", "CFGMS_TLS_INSECURE": "1", "CFGMS_TLS_INSECURE_CONFIRM": "1",
-               "CFGMS_ADMIN_BUNDLE": "/x", "SOME_TOOL_PASSWORD": "pw"}
+               "CFGMS_ADMIN_BUNDLE": "/x", "CFGMS_AUTHENTICATOR": "someone-else", "SOME_TOOL_PASSWORD": "pw"}
     NEEDED = {"PATH": "/usr/bin", "HOME": "/home/load", "USERPROFILE": "C:\\Users\\load",
               "APPDATA": "C:\\Users\\load\\AppData\\Roaming", "LOCALAPPDATA": "C:\\Users\\load\\AppData\\Local",
               "SYSTEMROOT": "C:\\Windows", "TEMP": "/tmp/x", "LANG": "C.UTF-8", "LC_ALL": "C.UTF-8",
               "XDG_RUNTIME_DIR": "/run/user/1000", "DBUS_SESSION_BUS_ADDRESS": "unix:path=/run/user/1000/bus",
-              "CFGMS_API_URL": "https://controller-api.example:8443", "CFGMS_AUTHENTICATOR": "load-admin",
+              "CFGMS_API_URL": "https://controller-api.example:8443",
               "CONTAINER_HOST": "unix:///run/podman/podman.sock"}
 
     def with_env(self):
@@ -1033,6 +1033,57 @@ class TargetCountTests(Base):
         seen = []
         targets, err = fence.confirmed_targets(comp, rows, lambda ids: seen.append(ids) or {})
         self.assertEqual((targets, err, seen), ([], None, []))
+
+
+class ExplicitIdentityTests(Base):
+    """controller_cli must name the CLI's identity itself, never leave it to
+    CFGMS_AUTHENTICATOR, CFGMS_ADMIN_BUNDLE, a stored session or default bundle paths."""
+
+    def test_controller_cli_without_an_explicit_identity_is_refused(self):
+        for cli in (["cfg"], ["cfg", "--authenticator"], ["cfg", "--authenticator="], ["cfg", "--bundle"],
+                    ["cfg", "--bundle="], ["cfg", "--bundle", "--json"], ["cfg", "--no-bundle"],
+                    ["cfg", "--url", "https://controller.example:9080"], ["cfg", "--authenticatorx", "a"]):
+            with self.subTest(cli=cli):
+                comp = composition(self.tmp)
+                comp["controller_cli"] = cli
+                with self.assertRaises(cell.CompositionError) as cm:
+                    cell.validate(comp)
+                self.assertIn("--authenticator", str(cm.exception))
+
+    def test_either_identity_flag_in_either_form_is_accepted(self):
+        for cli in (["cfg", "--authenticator", "load-admin"], ["cfg", "--authenticator=load-admin"],
+                    ["cfg", "--bundle", "/etc/cfgms-testcell/admin.bundle.yaml"],
+                    ["cfg", "--url", "https://controller.example:9080", "--bundle=C:\\cfgms\\admin.bundle.yaml"]):
+            with self.subTest(cli=cli):
+                comp = composition(self.tmp)
+                comp["controller_cli"] = cli
+                self.assertEqual(cell.validate(comp)["controller_cli"], cli)
+        comp = composition(self.tmp)
+        comp["controller_cli"] = []          # no controller CLI at all stays allowed (cell.py up/down)
+        self.assertEqual(cell.validate(comp)["controller_cli"], [])
+
+    def test_identity_never_comes_from_the_environment(self):
+        for name in ("CFGMS_AUTHENTICATOR", "CFGMS_ADMIN_BUNDLE"):
+            self.assertNotIn(name, cell.CHILD_ENV_NAMES)
+        saved = {k: os.environ.get(k) for k in ("CFGMS_AUTHENTICATOR", "CFGMS_ADMIN_BUNDLE")}
+        os.environ.update({"CFGMS_AUTHENTICATOR": "someone-else", "CFGMS_ADMIN_BUNDLE": "/elsewhere"})
+        try:
+            env = cell.cli_env()
+        finally:
+            for k, v in saved.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertNotIn("CFGMS_AUTHENTICATOR", env)
+        self.assertNotIn("CFGMS_ADMIN_BUNDLE", env)
+
+    def test_the_web_session_copy_names_its_identity(self):
+        out = driver.scenarios.web_session_cli(["cfg", "--authenticator", "load-admin", "--url", "u"], "load-operator")
+        self.assertTrue(cell.explicit_identity(out))
+        self.assertEqual(out, ["cfg", "--authenticator", "load-operator", "--url", "u"])
+        with self.assertRaises(cell.CompositionError):
+            driver.scenarios.web_session_cli(["cfg", "--bundle", "/b"], "load-operator")
 
 
 if __name__ == "__main__":

@@ -92,10 +92,12 @@ CHILD_ENV_NAMES = frozenset({
     # podman's connection to its machine or remote service.
     "CONTAINER_HOST", "CONTAINER_CONNECTION", "CONTAINER_SSHKEY", "CONTAINERS_CONF",
     "CONTAINERS_STORAGE_CONF", "CONTAINERS_REGISTRIES_CONF",
-    # The two cfg CLI settings an operator may give by environment instead of flags
-    # (cmd/cfg/cmd: CFGMS_API_URL, authenticator_login.go authenticatorEnvVar). The
-    # driver sets no CFGMS_* name itself. CFGMS_TLS_INSECURE* never passes.
-    "CFGMS_API_URL", "CFGMS_AUTHENTICATOR",
+    # The controller URL an operator may give by environment instead of a flag
+    # (cmd/cfg/cmd: CFGMS_API_URL). Identity never comes from the environment:
+    # controller_cli must name it (explicit_identity), and CFGMS_AUTHENTICATOR would
+    # override a --bundle flag, so neither it nor CFGMS_ADMIN_BUNDLE passes. The driver
+    # sets no CFGMS_* name itself. CFGMS_TLS_INSECURE* never passes.
+    "CFGMS_API_URL",
 })
 CHILD_ENV_PREFIXES = ("XDG_", "LC_")
 
@@ -109,6 +111,25 @@ def cli_env():
         key = k.upper() if os.name == "nt" else k
         return key in names or key.startswith(CHILD_ENV_PREFIXES)
     return {k: v for k, v in os.environ.items() if allowed(k)}
+
+
+IDENTITY_FLAGS = ("--authenticator", "--bundle")
+
+
+def explicit_identity(cli):
+    """True when the controller CLI argv names its identity itself: --authenticator
+    <name> (cmd/cfg/cmd/authenticator_login.go) or --bundle <path> (cmd/cfg/cmd/root.go),
+    in either the "--flag value" or the "--flag=value" form, with a non-empty value.
+    Without one, cfg would take the identity from CFGMS_AUTHENTICATOR,
+    CFGMS_ADMIN_BUNDLE, a stored session or the default bundle paths
+    (cmd/cfg/cmd/client_helpers.go resolveSessionOrBundleClient, findBundlePath)."""
+    for i, a in enumerate(cli):
+        for flag in IDENTITY_FLAGS:
+            if a == flag and i + 1 < len(cli) and cli[i + 1] and not cli[i + 1].startswith("-"):
+                return True
+            if a.startswith(flag + "=") and len(a) > len(flag) + 1:
+                return True
+    return False
 
 
 def run_cli(runner, args):
@@ -194,6 +215,9 @@ def validate(doc):
         # --tls-insecure (cmd/cfg) turns off TLS verification for every call made
         # through controller_cli; the cell never runs the CLI that way.
         raise CompositionError("controller_cli must not turn off TLS verification (--tls-insecure)")
+    if cli and not explicit_identity(cli):
+        raise CompositionError("controller_cli must name its identity with --authenticator <name> or "
+                               "--bundle <path>; it is never taken from the environment or default paths")
     out = dict(doc)
     out["mac_prefix"] = ":".join(octets)
     out["network"] = {"name": net["name"], "mtu": mtu}

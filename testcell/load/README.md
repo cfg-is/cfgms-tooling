@@ -236,9 +236,16 @@ certificate: it is public and not a secret, so a plain file is right for it.
 - **Children.** Every controller CLI and podman child runs without stdin and with a
   timeout. Both get an allowlisted environment (`cell.CHILD_ENV_NAMES` plus `XDG_*`
   and `LC_*`): profile, OS secret storage, proxy and podman connection variables, and
-  only `CFGMS_API_URL` and `CFGMS_AUTHENTICATOR` from the cfg CLI's own. So
-  `CFGMS_TLS_INSECURE*`, tokens and API keys never reach a child. A
-  `controller_cli` with `--tls-insecure` is refused when the composition loads.
+  only `CFGMS_API_URL` from the cfg CLI's own. So `CFGMS_TLS_INSECURE*`, tokens and
+  API keys never reach a child. A `controller_cli` with `--tls-insecure` is refused
+  when the composition loads.
+- **Explicit identity.** `controller_cli` must name the identity it acts as, with
+  `--authenticator <name>` or `--bundle <path>` (either flag also as `--flag=value`).
+  Otherwise the composition is refused when it loads. The CLI is never left to pick
+  an identity from `CFGMS_AUTHENTICATOR`, `CFGMS_ADMIN_BUNDLE`, a stored session or
+  the default bundle paths (cfgms `cmd/cfg/cmd/client_helpers.go`). Neither variable
+  reaches a child. The `web_session` copy of `controller_cli` replaces the
+  `--authenticator` value, so it always names its identity too.
 - **Grant credential.** Read from the OS credential store into memory only (see
   "Grant credential" above). It is sent only as the `Authorization` header, and never
   appears in argv, a result row, an error message (or any exception chained to one),

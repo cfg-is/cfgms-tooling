@@ -103,7 +103,7 @@ def web_session_cli(controller_cli, authenticator):
         else:
             out.append(a)
         i += 1
-    if not found:
+    if not found or not cell.explicit_identity(out):
         _err("web_session needs controller_cli to log in with --authenticator <name>")
     return out
 
