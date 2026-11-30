@@ -502,7 +502,10 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
         comp = cell.load_composition(args.composition)
         settings = load_settings(comp)
         if args.command == "run":
-            cycle_no = 0
+            # A scheduler that starts "run --once" every interval gets a fresh process
+            # each time, so the cycle number comes from the clock: rotating steps (the
+            # DNA read) still move across stewards from one scheduled run to the next.
+            cycle_no = int(time.time() // settings["interval_seconds"]) if args.once else 0
             while True:
                 started = time.monotonic()
                 try:
