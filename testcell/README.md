@@ -263,11 +263,12 @@ With the composition's `load.prometheus_compare` set to `enforce`, the driver
 exits 3 for regression, 4 for insufficient and 0 for ok, after folding in its
 step verdict: any regression wins, then any insufficient. With `measure`, this
 verdict is printed and the values are recorded, but the exit code is the step
-verdict's alone. With `off` (the default), the load queries are not run.
+verdict's alone and no load-query alert is raised. With `off` (the default), the load queries are not run.
 
 ### Alerts
 
-With `--alert`, a regression raises a `warning` keyed
+Load-query alerts are raised only with `load.prometheus_compare` `enforce`. With
+`--alert`, a regression raises a `warning` keyed
 `load-regression:<candidate>:<baseline>`, the same key scheme as the driver's
 step regressions, so one bad revision pair is one alert whose evidence lists
 every finding (steps and series). A `data_lost` series raises

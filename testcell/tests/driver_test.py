@@ -754,7 +754,26 @@ class PrometheusCompareTests(unittest.TestCase):
         self.assertIn("(measure) regression", out)
         self.assertIn(f"LOAD OK {RB} vs {RA}", out)
         self.assertGreater(len(Path(store).read_text().splitlines()), before, "values recorded")
-        self.assertTrue(all(a.severity == "warning" for a in AlertSink(self.sink).alerts()), "never pages")
+        self.assertEqual(AlertSink(self.sink).alerts(), [], "measure raises no alerts")
+        self.assertNotIn("LOAD ALERT", out)
+
+    def test_measure_lost_series_raises_no_alert(self):
+        self.set_mode("measure")
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LOAD SERIES data_lost load.config_convergence_p95@", out)
+        self.assertEqual(AlertSink(self.sink).alerts(), [])
+
+    def test_measure_keeps_step_alerts(self):
+        self.set_mode("measure")
+        self.baseline_then(1000, ms=5000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertTrue(all(f.startswith("api_reads/") for f in a.evidence["findings"]), a.evidence)
 
     def test_measure_with_every_series_empty_keeps_the_client_side_verdict(self):
         self.set_mode("measure")

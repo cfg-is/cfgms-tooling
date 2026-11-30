@@ -173,8 +173,9 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
   `load-regression:<candidate>:<baseline>` for steps and series alike, so one bad
   revision pair is one alert whose evidence lists every finding; a series that lost
   its data raises `load-data-lost:<candidate>:<baseline>`. While an alert is open, a
-  repeated compare returns it instead of raising another. Load alerts are
-  measure-only and never page.
+  repeated compare returns it instead of raising another. Series findings raise
+  alerts only with `load.prometheus_compare` `enforce`; `measure` raises none. Load
+  alerts are warnings and never page.
 - **Live queries** are not part of the mix.
 
 `api_read` and `script_run` need `load.grant` (`api_url`, `credential_file`, optional
@@ -354,8 +355,8 @@ composition's `load.prometheus_compare` sets:
 | `prometheus_compare` | Prometheus part |
 |---|---|
 | `off` (the default when absent) | not queried; existing compositions do not change |
-| `measure` | queried, printed (`LOAD SERIES` lines, regressions as `LOAD NOTE prometheus: (measure) regression`) and recorded to the baseline store, and `--alert` raises its warnings. It never changes the verdict or the exit code, also when Prometheus is unreachable or every series is empty, and never pages |
-| `enforce` | part of the verdict, as in the table below |
+| `measure` | queried, printed (`LOAD SERIES` lines, regressions as `LOAD NOTE prometheus: (measure) regression`) and recorded to the baseline store, nothing else. It raises no alert, also with `--alert`, and never changes the verdict or the exit code, also when Prometheus is unreachable or every series is empty. Step alerts are unchanged |
+| `enforce` | part of the verdict, as in the table below; with `--alert`, its regressions and lost series raise warnings |
 
 `measure` and `enforce` need `load.testcell_config`. Use `measure` while the lab
 Prometheus has no data (no observer key yet, every target down): the client-side

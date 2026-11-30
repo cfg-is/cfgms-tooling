@@ -36,7 +36,8 @@ file (testcell kill on); it is required. grant is required by api_read and
 script_run, web_session by the web_session scenario. testcell_config is the
 testcell cell config (testcell/config.py: prometheus_url, query_params, state_dir).
 prometheus_compare (default "off") sets the Prometheus part of compare: "off" not
-queried; "measure" queried, reported and recorded, never part of the verdict;
+queried; "measure" queried, reported and recorded only (no alert, never part of
+the verdict);
 "enforce" part of the verdict. measure and enforce need testcell_config.
 job_selector is still
 validated so existing compositions load, but no scenario targets by it any more:
@@ -88,7 +89,8 @@ Commands:
            the kill switch engaged); never reported as OK; "LOAD OK" and exit 0
            otherwise. A step that ran on the baseline and never on the
            candidate is a regression. With
-           --alert, every regression and every lost series raises a warning in
+           --alert, every step regression and, in enforce only, every series
+           regression and lost series raises a warning in
            the cell's alert sink (testcell alerts.py), one per kind and revision
            pair (baseline.alert_key), so a repeated compare does not duplicate it
            while it is open
@@ -737,10 +739,11 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
             for r in reasons:
                 print(f"LOAD NOTE prometheus: {r}", file=out)
             if pmode == "measure":
-                pverdict = OK  # reported and recorded, never part of the verdict
-            elif pverdict == INSUFFICIENT:
-                why += [f"prometheus: {r}" for r in reasons]
-            found += pfound
+                pverdict = OK  # printed and recorded only: never the verdict, never an alert
+            else:
+                if pverdict == INSUFFICIENT:
+                    why += [f"prometheus: {r}" for r in reasons]
+                found += pfound
         final = fold(verdict, pverdict)
         if args.alert and found:
             if not settings.get("alert_sink"):
