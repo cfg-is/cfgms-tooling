@@ -33,6 +33,7 @@ sys.path.insert(0, str(SCRIPTS / "fsm"))
 
 import outputs  # noqa: E402
 import epic  # noqa: E402
+import supervisor  # noqa: E402
 from fsm_epiclib import EpicCase, DONE, submit, write  # noqa: E402
 import fsm_testlib as L  # noqa: E402
 
@@ -186,9 +187,22 @@ def reader_grants(body):
     return pf.extract_scope_paths(section) if section else []
 
 
+def declared_anywhere(body):
+    """Every path any reader takes as declared: the story flow's Files In
+    Scope (`supervisor.scope_allowlist`) and `extract_scope_paths` of every
+    `## ` section of the body."""
+    pf = outputs._preflight()
+    found = set(supervisor.scope_allowlist(str(L.TOOLING), body))
+    heads = list(pf.SECTION_RE.finditer(body))
+    for i, m in enumerate(heads):
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(body)
+        found |= set(pf.extract_scope_paths(body[m.end():end].strip()))
+    return found
+
+
 class TestFollowupCannotGrantProtectedPaths(unittest.TestCase):
-    NOTE = ("Protected paths asked for by the owner run were removed: "
-            "`.claude/agents/owner.md`, `.claude/settings.json`; a person adds a "
+    NOTE = ("Protected paths asked for by the run were removed: "
+            ".claude/agents/owner.md, .claude/settings.json; a person adds a "
             "`## Protected Paths` section if they are needed.")
 
     def body_with(self, heading, nl="\n"):
@@ -207,7 +221,7 @@ class TestFollowupCannotGrantProtectedPaths(unittest.TestCase):
                     self.assertEqual(reader_grants(body), [])
                     self.assertEqual(epic.protected_allowlist(str(SCRIPTS.parent), body), ["go.mod"])
                     self.assertNotIn("- `.claude/settings.json`", body)
-                    self.assertTrue(body.endswith(self.NOTE), body)
+                    self.assertTrue(body.startswith(self.NOTE + "\n\n"), body)
                     self.assertIn("## Files In Scope\n- `pkg/x/x.go`\n- `go.mod`", body)
                     self.assertIn("A defect in pkg/x.", body)
 
@@ -217,7 +231,7 @@ class TestFollowupCannotGrantProtectedPaths(unittest.TestCase):
         self.assertTrue(reader_grants(raw))          # the reader counts a fenced heading
         fups, _ = followup(raw)
         self.assertEqual(reader_grants(fups[0]["body"]), [])
-        self.assertIn("removed: `.claude/settings.json`;", fups[0]["body"])
+        self.assertIn("removed: .claude/settings.json;", fups[0]["body"])
 
     def test_every_section_is_removed_when_there_are_several(self):
         raw = ("A defect.\n\n## Protected Paths (first)\n- `Makefile`\n\n"
@@ -227,8 +241,8 @@ class TestFollowupCannotGrantProtectedPaths(unittest.TestCase):
         body = fups[0]["body"]
         self.assertEqual(reader_grants(body), [])
         self.assertNotIn("##", body.replace("`## Protected Paths`", ""))
-        for path in ("`Makefile`", "`.claude/settings.json`", "`.github/workflows/ci.yml`"):
-            self.assertIn(path, body.splitlines()[-1])
+        for path in ("Makefile", ".claude/settings.json", ".github/workflows/ci.yml"):
+            self.assertIn(path, body.splitlines()[0])
 
     def test_a_different_section_with_a_similar_name_is_left(self):
         raw = "A defect.\n\n## Protected Paths Notes\n- `.claude/settings.json`\n"
@@ -242,9 +256,33 @@ class TestFollowupCannotGrantProtectedPaths(unittest.TestCase):
 
     def test_a_section_with_no_readable_path_still_goes_and_says_so(self):
         fups, _ = followup("A defect.\n\n## Protected Paths\n- go.mod\n")
-        self.assertEqual(fups[0]["body"], "A defect.\n\nProtected paths asked for by the owner "
-                         "run were removed: (no path the parser reads); a person adds a "
-                         "`## Protected Paths` section if they are needed.")
+        self.assertEqual(fups[0]["body"], "Protected paths asked for by the run were removed: "
+                         "(no path the parser reads); a person adds a "
+                         "`## Protected Paths` section if they are needed.\n\nA defect.")
+
+    def test_the_note_declares_no_removed_path_in_any_section(self):
+        """The note goes before the first heading, in no section, and names
+        the paths without backticks: with Files In Scope last (where a note
+        at the end would land) or first, no reader gains a removed path."""
+        rules = "## Protected Paths\n" + "".join(f"- {f}\n" for f in RULE_FILES)
+        scope = "## Files In Scope\n- `pkg/x/x.go`\n- `go.mod`\n"
+        other = "## Implementation Notes\nSee pkg/x/x.go.\n"
+        removed = {".claude/settings.json", ".claude/agents/owner.md"}
+        for name, raw in (
+                ("scope last", f"A defect.\n\n{rules}\n{other}\n{scope}"),
+                ("scope first", f"A defect.\n\n{scope}\n{rules}\n{other}"),
+                ("no preamble, scope last", f"{rules}\n{scope}"),
+                ("protected last", f"A defect.\n\n{scope}\n{rules}")):
+            with self.subTest(body=name):
+                fups, _ = followup(raw)
+                body = fups[0]["body"]
+                filed = f"{MARKER}\n\n{body}"          # as file_followups writes it
+                for text in (body, filed):
+                    self.assertEqual(declared_anywhere(text) & removed, set())
+                    self.assertEqual(set(supervisor.scope_allowlist(str(L.TOOLING), text)),
+                                     {"pkg/x/x.go", "go.mod"})
+                self.assertTrue(body.startswith("Protected paths asked for by the run"), body)
+                self.assertNotIn("`.claude", body)
 
     def test_a_body_that_is_only_the_section_is_dropped(self):
         fups, probs = followup("## Protected Paths\n- `.claude/settings.json`\n")
@@ -299,7 +337,9 @@ class TestEpicRunFollowupLosesProtectedPaths(EpicCase):
         filed = Path(calls[0][2]).read_text()
         self.assertEqual(filed.split("\n")[0], MARKER)
         self.assertEqual(reader_grants(filed), [])
-        self.assertIn("removed: `.claude/agents/owner.md`, `.claude/settings.json`;", filed)
+        self.assertIn("removed: .claude/agents/owner.md, .claude/settings.json;", filed)
+        self.assertEqual(filed.split("\n")[2].split(":")[0], "Protected paths asked for by the run were removed")
+        self.assertEqual(supervisor.scope_allowlist(str(L.TOOLING), filed), ["go.mod"])
         # the next owner run on this body unlocks only the manifest
         self.assertEqual(epic.protected_allowlist(str(L.TOOLING), filed), ["go.mod"])
 

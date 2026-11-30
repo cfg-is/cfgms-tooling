@@ -484,10 +484,16 @@ the gates). Two layers hold this:
    section such as `## Protected Paths Notes` is not the section for the
    reader and stays. After the removal the reader must find no such
    section, or the follow-up is dropped; a reader that cannot be loaded
-   drops it too (fail closed). One plain line is appended: "Protected paths
-   asked for by the owner run were removed: `<paths>`; a person adds a
-   `## Protected Paths` section if they are needed." So the techlead and
-   the founder see the request, and it grants nothing. A literal
+   drops it too (fail closed). One plain line is put at the top of the
+   body, before the first `## ` heading: "Protected paths asked for by the
+   run were removed: <paths>; a person adds a `## Protected Paths` section
+   if they are needed." So the techlead and the founder see the request,
+   and it grants nothing. It goes at the top so that it is in no section
+   (at the end it would be part of the last section, and a last `## Files
+   In Scope` would then declare the removed paths to the story flow and the
+   file-conflict check), and the paths are plain text, not in backticks, as
+   a second guard (tested with Files In Scope first and last). The
+   supervisor's marker line still comes before it, as line 1. A literal
    `## Protected Paths` is removed from the title as well. `## Files In
    Scope` stays as written: in an owner run it unlocks only the root
    dependency manifests. Story-run follow-ups get the same removal. This
@@ -504,8 +510,8 @@ the gates). Two layers hold this:
    still carries the marker.
 
 A person (the techlead with the founder's justification, or Reeve) can
-still add a `## Protected Paths` section to the issue; that is the intended
-path.
+still add a `## Protected Paths` section to the issue — and removes the
+marker line, or layer 2 ignores the section. That is the intended path.
 
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`

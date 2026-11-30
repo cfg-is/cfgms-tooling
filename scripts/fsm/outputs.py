@@ -123,9 +123,13 @@ def strip_protected_paths(body):
 
 
 def protected_paths_note(paths):
-    """The plain line that replaces removed `## Protected Paths` sections."""
-    listed = ", ".join(f"`{p}`" for p in paths) if paths else "(no path the parser reads)"
-    return (f"Protected paths asked for by the owner run were removed: {listed}; "
+    """The plain line that replaces removed `## Protected Paths` sections.
+    parse_followups puts it at the TOP of the body, before the first `## `
+    heading, so it is in no section: at the end it would be part of the last
+    section, and a last `## Files In Scope` would then declare the removed
+    paths. The paths are plain text, not in backticks, as a second guard."""
+    listed = ", ".join(paths) if paths else "(no path the parser reads)"
+    return (f"Protected paths asked for by the run were removed: {listed}; "
             "a person adds a `## Protected Paths` section if they are needed.")
 
 
@@ -340,6 +344,6 @@ def parse_followups(text, epic=None):
             problems.append(f"follow-up {i} lacks a title or body")
             continue
         if stripped != body:
-            body = f"{stripped}\n\n{protected_paths_note(asked)}"
+            body = f"{protected_paths_note(asked)}\n\n{stripped}"   # top: in no section
         out.append({"title": title, "body": body, "epic": int(epic)})
     return out, problems
