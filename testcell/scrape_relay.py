@@ -18,6 +18,14 @@ instead:
   redirects (so the key is never sent elsewhere), and returns the upstream status
   and body. The key never appears in a response, a log line or argv.
 
+Accepted limit: the relay has no client authentication, so any process or account on
+the harness host can read the controllers' signals through it, though never the key
+itself. It is meant for a single-purpose harness host. The signals are platform
+metrics that by contract carry no tenant, steward or credential identifier as a label
+value (cfgms docs/operations/service-level-signals.md), and the relay grants nothing
+beyond reading them. Do not run it on a shared host. Where that is unavoidable, put a
+host rule in front of the port that admits only the Prometheus account.
+
 Configuration (JSON, on the harness host):
 
   {
@@ -44,7 +52,10 @@ or configuration error.
 from __future__ import annotations
 
 import argparse
+import http.client
 import ipaddress
+import threading
+import time
 import json
 import os
 import re
@@ -139,7 +150,10 @@ def read_windows_credential(target):
         raw = bytes(c.CredentialBlob[:c.CredentialBlobSize])
     finally:
         advapi.CredFree(p)
-    return raw.decode("utf-16-le")
+    try:
+        return raw.decode("utf-16-le")
+    except UnicodeDecodeError as e:
+        raise RelayError(f"credential {target!r} is not text") from e
 
 
 def read_systemd_credential(name, env=os.environ):
@@ -149,13 +163,21 @@ def read_systemd_credential(name, env=os.environ):
     try:
         with open(os.path.join(d, name), encoding="utf-8") as f:
             return f.read()
+    except UnicodeDecodeError as e:
+        raise RelayError(f"credential {name!r} is not text") from e
     except OSError as e:
         raise RelayError(f"cannot read credential {name!r}: {e.strerror or e}") from e
 
 
-def load_key(cred, env=os.environ):
+def load_key(cred, env=os.environ, platform=sys.platform):
     kind, name = cred
-    key = read_windows_credential(name) if kind == "windows_target" else read_systemd_credential(name, env)
+    if kind == "windows_target":
+        if platform != "win32":
+            raise RelayError("a windows_target credential needs the Windows Credential Manager; "
+                             "use systemd_credential on this host")
+        key = read_windows_credential(name)
+    else:
+        key = read_systemd_credential(name, env)
     key = key.strip()
     if len(key) < 20 or any(c.isspace() for c in key):
         raise RelayError("the credential does not look like an API key")
@@ -167,31 +189,73 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None  # never follow: the key would go to the new location
 
 
-def make_fetch(ca_path, key, timeout=UPSTREAM_TIMEOUT):
-    """fetch(base_url) -> (status, content_type, body) for the node's signals path."""
+PROM_TEXT = "text/plain; version=0.0.4; charset=utf-8"
+
+
+def make_context(ca_path):
+    """TLS client context trusting the pinned controller CA and nothing else, with
+    hostname checking on. (create_default_context with cafile does not load the system
+    store.)"""
     ctx = ssl.create_default_context(cafile=ca_path)
-    opener = urllib.request.build_opener(urllib.request.HTTPSHandler(context=ctx), _NoRedirect())
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    if not ctx.check_hostname or ctx.verify_mode != ssl.CERT_REQUIRED:
+        raise RelayError("TLS context must verify the certificate and hostname")
+    return ctx
+
+
+def make_fetch(ca_path, key, timeout=UPSTREAM_TIMEOUT, max_body=None):
+    """fetch(base_url) -> (status, content_type, body) for the node's signals path.
+
+    timeout bounds the whole scrape (connect, headers and body), not each read, so a
+    slowly dripping upstream cannot hold a relay thread. A body larger than max_body,
+    or shorter than its Content-Length, is answered 502 so Prometheus never ingests a
+    partial or unbounded scrape. Environment proxies are ignored."""
+    max_body = MAX_BODY if max_body is None else max_body
+    opener = urllib.request.build_opener(urllib.request.ProxyHandler({}),
+                                         urllib.request.HTTPSHandler(context=make_context(ca_path)), _NoRedirect())
 
     def fetch(base_url):
         req = urllib.request.Request(base_url + SIGNALS_PATH, headers={"X-API-Key": key, "Accept": "text/plain"})
+        deadline = time.monotonic() + timeout
         try:
             with opener.open(req, timeout=timeout) as r:
-                body = r.read(MAX_BODY + 1)
-                if len(body) > MAX_BODY:
-                    return 502, "text/plain", b"upstream response too large\n"
-                return r.status, r.headers.get("Content-Type", "text/plain"), body
+                expected = r.headers.get("Content-Length")
+                chunks, size = [], 0
+                while True:
+                    if time.monotonic() > deadline:
+                        return 504, "text/plain", b"upstream too slow\n"
+                    chunk = r.read1(64 * 1024)  # returns what has arrived, so the deadline is checked often
+                    if not chunk:
+                        break
+                    size += len(chunk)
+                    if size > max_body:
+                        return 502, "text/plain", b"upstream response too large\n"
+                    chunks.append(chunk)
+                body = b"".join(chunks)
+                if expected is not None and (not expected.isdigit() or int(expected) != len(body)):
+                    return 502, "text/plain", b"upstream response truncated\n"
+                if r.status != 200:
+                    return r.status, "text/plain", f"upstream answered {r.status}\n".encode()
+                return 200, PROM_TEXT, body
         except urllib.error.HTTPError as e:
             # Upstream refusals pass through by status only; the body is not relayed.
             e.close()
             return e.code, "text/plain", f"upstream answered {e.code}\n".encode()
-        except (urllib.error.URLError, OSError, ssl.SSLError) as e:
+        except http.client.IncompleteRead:
+            return 502, "text/plain", b"upstream response truncated\n"
+        except (urllib.error.URLError, OSError, ssl.SSLError, http.client.HTTPException) as e:
             reason = getattr(e, "reason", e)
             return 502, "text/plain", f"upstream unreachable: {type(reason).__name__}\n".encode()
 
     return fetch
 
 
-def make_handler(nodes, fetch, log=sys.stderr):
+MAX_CONCURRENT_SCRAPES = 8
+
+
+def make_handler(nodes, fetch, log=sys.stderr, max_concurrent=MAX_CONCURRENT_SCRAPES):
+    slots = threading.BoundedSemaphore(max_concurrent)
+
     class Handler(BaseHTTPRequestHandler):
         server_version = "cfgms-scrape-relay"
         sys_version = ""
@@ -201,7 +265,15 @@ def make_handler(nodes, fetch, log=sys.stderr):
             if not m or m.group(1) not in nodes:
                 self._send(404, "text/plain", b"not found\n")
                 return
-            status, ctype, body = fetch(nodes[m.group(1)])
+            # Bound concurrent upstream scrapes (and their buffers); Prometheus scrapes
+            # each node once per interval, so more than a few at once is abuse.
+            if not slots.acquire(blocking=False):
+                self._send(503, "text/plain", b"too many concurrent scrapes\n")
+                return
+            try:
+                status, ctype, body = fetch(nodes[m.group(1)])
+            finally:
+                slots.release()
             self._send(status, ctype, body)
 
         def do_POST(self):  # noqa: N802
@@ -249,6 +321,11 @@ def main(argv=None):
     ap.add_argument("--config", required=True)
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args(argv)
+    try:
+        import resource  # POSIX only: no core file can carry the in-memory key
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, ValueError, OSError):
+        pass
     try:
         cfg = load_config(args.config)
         fetch = make_fetch(cfg["controller_ca"], load_key(cfg["credential"]))

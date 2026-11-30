@@ -136,6 +136,12 @@ Prometheus --http--> 127.0.0.1:<port>/scrape/<node> --https + observer key--> <n
 - **Check.** `scrape_relay.py --config FILE --check` scrapes every node once and
   prints the status and size per node.
 
+The relay has no client authentication. Any process or account on the harness host
+can read the signals through it, though never the key. That is an accepted limit for a
+single-purpose harness host: the signals carry no tenant, steward or credential
+identifier as a label value. Do not run it on a shared host; if that is unavoidable,
+restrict the port to the Prometheus account.
+
 `prometheus.example.yml` is the matching scrape configuration: one target per node,
 with the node label choosing the relay path.
 

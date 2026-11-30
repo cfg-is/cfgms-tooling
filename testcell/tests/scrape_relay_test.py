@@ -18,6 +18,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -93,6 +94,14 @@ class CredentialTests(unittest.TestCase):
             with self.assertRaises(relay.RelayError):
                 relay.load_key(("systemd_credential", "observer-key"), {"CREDENTIALS_DIRECTORY": d})
 
+    def test_windows_source_off_windows_and_undecodable_file_are_clean_errors(self):
+        with self.assertRaises(relay.RelayError):
+            relay.load_key(("windows_target", "x"), {}, platform="linux")
+        with tempfile.TemporaryDirectory() as d:
+            Path(d, "observer-key").write_bytes(b"\xff\xfe" + b"\x00" * 40)
+            with self.assertRaises(relay.RelayError):
+                relay.load_key(("systemd_credential", "observer-key"), {"CREDENTIALS_DIRECTORY": d})
+
     @unittest.skipUnless(sys.platform == "win32", "Windows Credential Manager")
     def test_missing_windows_credential_is_an_error(self):
         with self.assertRaises(relay.RelayError):
@@ -140,9 +149,28 @@ class HandlerTests(unittest.TestCase):
         self.assertEqual(get(self.port, "/scrape/ctrl-a", method="POST")[0], 405)
         self.assertEqual(self.calls, [])
 
+    def test_concurrent_scrapes_are_capped(self):
+        gate = threading.Event()
 
-def make_pki(d):
-    """CA plus a server certificate for 127.0.0.1, generated with the openssl CLI."""
+        def slow(url):
+            gate.wait(5)
+            return 200, "text/plain", b"ok\n"
+        srv = serve(relay.make_handler({"ctrl-a": "https://n-a:9090"}, slow, log=io.StringIO(), max_concurrent=1))
+        port = srv.server_address[1]
+        try:
+            first = threading.Thread(target=get, args=(port, "/scrape/ctrl-a"))
+            first.start()
+            time.sleep(0.3)
+            self.assertEqual(get(port, "/scrape/ctrl-a")[0], 503)
+            gate.set()
+            first.join(5)
+        finally:
+            srv.shutdown()
+            srv.server_close()
+
+
+def make_pki(d, san="IP:127.0.0.1"):
+    """CA plus a server certificate for `san`, generated with the openssl CLI."""
     def run(*a):
         subprocess.run([OPENSSL, *a], check=True, capture_output=True, cwd=d)
     # Python 3.13+ verifies in X.509 strict mode, so both certificates carry the
@@ -152,7 +180,7 @@ def make_pki(d):
         "[v3_ca]\nbasicConstraints=critical,CA:TRUE\nkeyUsage=critical,keyCertSign,cRLSign\n"
         "subjectKeyIdentifier=hash\n")
     Path(d, "san.cnf").write_text(
-        "subjectAltName=IP:127.0.0.1\nbasicConstraints=critical,CA:FALSE\n"
+        f"subjectAltName={san}\nbasicConstraints=critical,CA:FALSE\n"
         "keyUsage=critical,digitalSignature\nextendedKeyUsage=serverAuth\n"
         "subjectKeyIdentifier=hash\nauthorityKeyIdentifier=keyid\n")
     run("req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:P-256", "-nodes", "-days", "1",
@@ -192,6 +220,9 @@ class UpstreamTests(unittest.TestCase):
                 self.send_response(status)
                 for k, v in headers.items():
                     self.send_header(k, v)
+                if callable(body):  # the test writes the body (and any length header) itself
+                    body(self)
+                    return
                 self.send_header("Content-Length", str(len(body)))
                 self.end_headers()
                 self.wfile.write(body)
@@ -231,6 +262,97 @@ class UpstreamTests(unittest.TestCase):
             other.cleanup()
         self.assertEqual(status, 502)
         self.assertEqual(self.seen, [])  # the TLS handshake failed, so no request (and no key) arrived
+
+    def test_wrong_hostname_certificate_is_refused(self):
+        other = tempfile.TemporaryDirectory()
+        try:
+            ca, ctx = make_pki(other.name, san="DNS:not-this-host.example")
+            self.ctx = ctx
+            port = self.upstream(lambda h: (200, {}, b"x"))
+            status, _, body = relay.make_fetch(ca, KEY)(f"https://127.0.0.1:{port}")
+        finally:
+            other.cleanup()
+        self.assertEqual(status, 502)
+        self.assertIn(b"SSLCertVerificationError", body)
+        self.assertEqual(self.seen, [])
+
+    def test_default_trust_store_is_not_consulted(self):
+        # A CA the platform's default verify paths would trust (SSL_CERT_FILE is what
+        # load_default_certs / set_default_verify_paths read) signs the upstream; only
+        # the pinned CA may be trusted, so the scrape must fail.
+        other = tempfile.TemporaryDirectory()
+        old = os.environ.get("SSL_CERT_FILE")
+        try:
+            system_ca, ctx = make_pki(other.name)
+            self.ctx = ctx
+            port = self.upstream(lambda h: (200, {}, b"x"))
+            os.environ["SSL_CERT_FILE"] = system_ca
+            status, _, _ = relay.make_fetch(self.ca, KEY)(f"https://127.0.0.1:{port}")
+        finally:
+            if old is None:
+                os.environ.pop("SSL_CERT_FILE", None)
+            else:
+                os.environ["SSL_CERT_FILE"] = old
+            other.cleanup()
+        self.assertEqual(status, 502)
+        self.assertEqual(self.seen, [])
+
+    def test_context_trusts_only_the_pinned_ca_and_checks_hostnames(self):
+        ctx = relay.make_context(self.ca)
+        self.assertEqual(len(ctx.get_ca_certs()), 1)  # no system store next to the pin
+        self.assertTrue(ctx.check_hostname)
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertGreaterEqual(ctx.minimum_version, ssl.TLSVersion.TLSv1_2)
+
+    def test_oversized_body_is_refused(self):
+        port = self.upstream(lambda h: (200, {}, b"x" * 5000))
+        status, _, body = relay.make_fetch(self.ca, KEY, max_body=4096)(f"https://127.0.0.1:{port}")
+        self.assertEqual((status, body), (502, b"upstream response too large\n"))
+
+    def test_truncated_body_is_refused(self):
+        def short(h):
+            h.send_header("Content-Length", "1000")
+            h.end_headers()
+            h.wfile.write(b"cfgms_up 1\n")
+            h.wfile.flush()
+            h.close_connection = True
+        port = self.upstream(lambda h: (200, {}, short))
+        status, _, body = relay.make_fetch(self.ca, KEY, timeout=5)(f"https://127.0.0.1:{port}")
+        self.assertEqual((status, body), (502, b"upstream response truncated\n"))
+
+    def test_dripping_upstream_is_bounded_by_the_scrape_deadline(self):
+        def drip(h):
+            h.end_headers()
+            for _ in range(20):
+                h.wfile.write(b"x")
+                h.wfile.flush()
+                time.sleep(0.2)
+        port = self.upstream(lambda h: (200, {}, drip))
+        t0 = time.monotonic()
+        status, _, _ = relay.make_fetch(self.ca, KEY, timeout=1)(f"https://127.0.0.1:{port}")
+        self.assertEqual(status, 504)
+        self.assertLess(time.monotonic() - t0, 3)
+
+    def test_upstream_content_type_is_never_passed_through(self):
+        port = self.upstream(lambda h: (200, {"Content-Type": "text/html"}, b"cfgms_up 1\n"))
+        _, ctype, _ = relay.make_fetch(self.ca, KEY)(f"https://127.0.0.1:{port}")
+        self.assertEqual(ctype, relay.PROM_TEXT)
+
+    def test_environment_proxy_is_ignored(self):
+        port = self.upstream(lambda h: (200, {}, b"cfgms_up 1\n"))
+        old = {k: os.environ.get(k) for k in ("https_proxy", "HTTPS_PROXY", "no_proxy", "NO_PROXY")}
+        os.environ["https_proxy"] = os.environ["HTTPS_PROXY"] = "http://127.0.0.1:1"
+        os.environ.pop("no_proxy", None)
+        os.environ.pop("NO_PROXY", None)
+        try:
+            status, _, _ = relay.make_fetch(self.ca, KEY)(f"https://127.0.0.1:{port}")
+        finally:
+            for k, v in old.items():
+                if v is None:
+                    os.environ.pop(k, None)
+                else:
+                    os.environ[k] = v
+        self.assertEqual(status, 200)
 
     def test_check_reports_each_node(self):
         port = self.upstream(lambda h: (200, {}, b"cfgms_up 1\n"))
