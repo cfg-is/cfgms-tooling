@@ -94,8 +94,9 @@ class UnitStructureTests(unittest.TestCase):
             u = parse(name)
             for key, want in HARDENING.items():
                 if name == "cfgms-testcell-load.service" and key == "ProtectHome":
-                    # "yes" would hide /run/user and the account's podman socket.
-                    want = "read-only"
+                    # tmpfs hides every home and /run/user; the install drop-in binds
+                    # back only the account's podman socket directory (next test).
+                    want = "tmpfs"
                 self.assertEqual(one(u, "Service", key), want, f"{name}: {key}")
             self.assertEqual(values(u, "Service", "SystemCallFilter"), ["@system-service", "~@privileged"], name)
             self.assertTrue(values(u, "Service", "MemoryMax"), name)
@@ -119,6 +120,21 @@ class UnitStructureTests(unittest.TestCase):
                 # No rootful podman socket, no root-owned engine access.
                 self.assertNotIn("/run/podman/", text, path.name)
                 self.assertNotIn("SocketGroup", text, path.name)
+
+    def test_install_drop_in_binds_back_only_the_accounts_podman_directory(self):
+        # ProtectHome=tmpfs empties /run/user; the README's install drop-in must bind
+        # the account's podman directory back read-only, and the socket it names must
+        # sit inside that directory, or every cycle's cell/status fails.
+        readme = (UNITS.parents[1] / "load" / "README.md").read_text(encoding="utf-8")
+        printf = [line for line in readme.splitlines()
+                  if "printf '" in line and "CONTAINER_HOST=" in line]
+        self.assertEqual(len(printf), 1, printf)
+        self.assertIn(r"\nBindReadOnlyPaths=/run/user/%s/podman\n", printf[0])
+        self.assertIn("CONTAINER_HOST=unix:///run/user/%s/podman/podman.sock", printf[0])
+        self.assertNotIn("BindPaths=", printf[0].replace("BindReadOnlyPaths=", ""))
+        load = parse("cfgms-testcell-load.service")
+        self.assertEqual(values(load, "Service", "BindPaths"), [])
+        self.assertEqual(values(load, "Service", "BindReadOnlyPaths"), [])   # UID only in the drop-in
 
     def test_load_timer_matches_the_default_interval(self):
         t = parse("cfgms-testcell-load.timer")

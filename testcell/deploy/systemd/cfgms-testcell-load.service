@@ -48,9 +48,12 @@ Environment=CONTAINER_HOST=unix:///run/user/SET-UID-IN-INSTALL-DROP-IN/podman/po
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/cfgms-testcell
-# read-only, not yes: "yes" also hides /run/user, and with it the account's podman
-# socket. Connecting to a socket on a read-only mount works.
-ProtectHome=read-only
+# tmpfs: /home, /root and /run/user are empty for this unit, so other accounts' homes
+# and runtime directories are hidden. The install drop-in binds back only the
+# account's own podman socket directory, read-only (BindReadOnlyPaths=
+# /run/user/<uid>/podman); connecting to a socket on a read-only mount works. Without
+# the drop-in the socket path does not exist and every cycle's cell/status fails.
+ProtectHome=tmpfs
 PrivateTmp=yes
 UMask=0077
 # AF_UNIX: journal, podman socket; AF_INET/AF_INET6: the controller API.

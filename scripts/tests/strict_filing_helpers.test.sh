@@ -379,6 +379,27 @@ check "reader refuses an absolute path (outside the scratch walk)" $? "rc=$rc ou
 rc=0; out=$(timeout 10 python3 -I "$READER" t "$RS" fifo.md "$TMP/rdst" 65536 fifo.md 2>&1) || rc=$?
 [[ $rc -eq 1 && "$out" == *"not a regular file"* ]]
 check "reader refuses a FIFO without waiting on it" $? "rc=$rc out=$out"
+# The walk needs truthy O_DIRECTORY and O_NOFOLLOW (and dir_fd opens). Run the reader
+# with each flag removed or set to 0, as a host without it would have it: it must
+# refuse plainly and copy nothing, never fall back to a following open.
+cat > "$TMP/noflag.py" <<'EOF'
+import os, runpy, sys
+flag, how, reader = sys.argv[1], sys.argv[2], sys.argv[3]
+if how == "zero":
+    setattr(os, flag, 0)
+else:
+    delattr(os, flag)
+sys.argv = [reader] + sys.argv[4:]
+runpy.run_path(reader, run_name="__main__")
+EOF
+for flag in O_DIRECTORY O_NOFOLLOW; do
+  for how in zero missing; do
+    : > "$TMP/rdst"; rc=0
+    out=$(python3 -I "$TMP/noflag.py" "$flag" "$how" "$READER" t "$RS" sub/b.md "$TMP/rdst" 65536 sub/b.md 2>&1) || rc=$?
+    [[ $rc -eq 1 && "$out" == *"cannot open files without following symbolic links"* && ! -s "$TMP/rdst" ]]
+    check "reader refuses when $flag is $how" $? "rc=$rc out=$out"
+  done
+done
 
 echo "== private copy: what is checked is what is published =="
 orig_sum=$(sha256sum < "$BODY" | cut -d' ' -f1)
