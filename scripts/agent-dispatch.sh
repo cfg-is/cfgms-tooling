@@ -442,8 +442,10 @@ print(json.dumps(rec, separators=(",", ":")))
 # ---------------------------------------------------------------------------
 # Resource-based admission gate (replaces the hand-tuned container count).
 # A new agent container is admitted only if launching one keeps the host within
-# its ceilings: RAM and disk under 90% utilization (reservation-based — a
-# container holds its memory/disk for its whole life), and the measured 1-min
+# its ceilings: RAM under 90% (by default measured use plus a burst reservation
+# for each recently started agent, CFGMS_AGENT_MEM_MODE=live; `reserve` keeps a
+# fixed reservation per agent — see the memory section below), disk under 90%
+# (reservation-based — a container holds its disk for its whole life), and the measured 1-min
 # CPU load average under 90% of cores (utilization-based — agents are bursty, so
 # a static per-core reservation caps the host far below real capacity). Per-host
 # and self-tuning — a big box runs more, a laptop fewer, and it adapts to
@@ -474,9 +476,11 @@ _capacity_compute() {
   # guard the missing binary exits 127 mid-pipeline and `set -e` aborts the whole
   # function before it prints a CAPACITY_ line, turning "no docker" into "no
   # answer" for every caller of `agent-dispatch.sh capacity`.
-  local running_ids reserved=0
+  local running_ids reserved=0 container_ids="" runtime_present=0
   if command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1; then
-    running=$(docker ps --filter "label=cfg-agent=true" -q 2>/dev/null | wc -l | tr -d ' ')
+    runtime_present=1
+    container_ids=$(docker ps --filter "label=cfg-agent=true" -q 2>/dev/null | paste -sd, - || true)
+    running=$(printf '%s' "$container_ids" | tr ',' '\n' | grep -c . || true)
     docker_root=$(container_runtime_root)
     running_ids=$(docker ps --filter "label=cfg-agent=true" --format '{{.Label "run_id"}}' 2>/dev/null \
       | sort -u | paste -sd, - || true)
@@ -497,6 +501,8 @@ _capacity_compute() {
     running="$CFGMS_TEST_CAPACITY_RUNNING"
   fi
   CAP_MODE="$mode" CAP_KIND="$kind" CAP_RUNNING="${running:-0}" CAP_DOCKER_ROOT="$docker_root" \
+  CAP_RESERVED="$reserved" CAP_CONTAINER_IDS="$container_ids" CAP_RUNTIME_PRESENT="$runtime_present" \
+  CAP_RUNTIME="$CFGMS_CONTAINER_RUNTIME" \
   CAP_WORKTREE="$WORKTREE_BASE" CAP_FSM_RUNS="${CFGMS_FSM_RUNS_DIR:-${HOME}/.cache/cfgms-fsm-runs}" \
   python3 - <<'PY'
 import os
@@ -513,27 +519,169 @@ cpu_ceil  = f("CFGMS_AGENT_CPU_CEIL", 0.90)
 running = int(float(os.environ.get("CAP_RUNNING", "0") or 0))
 ncpu = os.cpu_count() or 1
 
-# Memory (skip the gate where /proc/meminfo is absent, e.g. a non-Linux host —
-# those don't launch containers anyway).
-mt = ma = 0
-try:
-    for ln in open("/proc/meminfo"):
-        if ln.startswith("MemTotal:"):     mt = int(ln.split()[1]) * 1024
-        elif ln.startswith("MemAvailable:"): ma = int(ln.split()[1]) * 1024
-except Exception:
-    pass
+MIB = 1024 * 1024
 
 def slots_for(budget, used, per):
     # how many more `per`-sized units fit under `budget` given current `used`
     if per <= 0: return 999
     return int((budget - used) // per)
 
+# ---- Memory -------------------------------------------------------------
+# Two modes (CFGMS_AGENT_MEM_MODE):
+#   live (default)  used = (MemTotal - MemAvailable)
+#                          + warming * CFGMS_AGENT_MEM_BURST_MB
+#                   A warming agent is an agent container that started less
+#                   than CFGMS_AGENT_MEM_WARMUP_SECONDS ago (or is restarting,
+#                   or has a start time in the future: clock skew), or an
+#                   in-flight FSM run between containers that keeps a slot
+#                   reserved. Its memory use lags its start, so it holds a
+#                   burst reservation; an agent past the window counts at its
+#                   real use, which MemTotal - MemAvailable already holds.
+#                   Slot size: the burst (a granted start is one warming
+#                   agent at the next decision, so parallel grants in one
+#                   cycle each take a burst and cannot over-commit).
+#   reserve         used = max(MemTotal - MemAvailable,
+#                              running * CFGMS_AGENT_MEM_MB)
+#                   The strict reservation; slot size CFGMS_AGENT_MEM_MB.
+# live falls back to reserve (fail closed, never to unlimited) when
+# MemAvailable cannot be read, or the start time of any agent container cannot
+# be read: the runtime probe fails, times out (CFGMS_AGENT_MEM_PROBE_TIMEOUT
+# seconds), returns a row count that does not match, or gives no start time.
+# When MemTotal cannot be read at all (no /proc/meminfo and no sysconf), the
+# memory dimension gives 0 slots.
+import re, subprocess, time
+per_mem_mb = f("CFGMS_AGENT_MEM_MB", 4096)
+burst = f("CFGMS_AGENT_MEM_BURST_MB", per_mem_mb) * MIB
+warmup = f("CFGMS_AGENT_MEM_WARMUP_SECONDS", 600)
+probe_timeout = max(0.1, f("CFGMS_AGENT_MEM_PROBE_TIMEOUT", 10))
+mode_req = (os.environ.get("CFGMS_AGENT_MEM_MODE") or "live").strip().lower()
+reserved_runs = int(float(os.environ.get("CAP_RESERVED", "0") or 0))
+try:
+    now = float(os.environ["CFGMS_TEST_NOW"])     # test seam: a fixed clock
+except Exception:
+    now = time.time()
+
+mt = ma = None
+try:
+    for ln in open(os.environ.get("CFGMS_TEST_MEMINFO") or "/proc/meminfo"):
+        if ln.startswith("MemTotal:"):       mt = int(ln.split()[1]) * 1024
+        elif ln.startswith("MemAvailable:"): ma = int(ln.split()[1]) * 1024
+except Exception:
+    pass
+if not mt:
+    mt = None
+    try:
+        mt = os.sysconf("SC_PAGE_SIZE") * os.sysconf("SC_PHYS_PAGES") or None
+    except Exception:
+        mt = None
+    ma = None          # MemAvailable without its own MemTotal is not trusted
+
+_TS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
+                 r"\s*(Z|[+-]\d{2}:?\d{2})")
+
+def parse_started(s):
+    # docker: 2026-11-30T11:29:14.675678923Z (RFC 3339, nanoseconds)
+    # podman: 2026-11-30 11:29:14.675678923 -0500 EST (Go time.Time String)
+    # Returns epoch seconds, or None (unreadable, or the zero time of a
+    # container that never started).
+    m = _TS.match((s or "").strip())
+    if not m: return None
+    y, mo, d, h, mi, se, frac, tz = m.groups()
+    if int(y) < 1970: return None
+    import calendar
+    try:
+        t = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se), 0, 0, 0))
+    except Exception:
+        return None
+    t += float("0." + frac) if frac else 0.0
+    if tz != "Z":
+        sign = -1 if tz[0] == "+" else 1
+        tz = tz[1:].replace(":", "")
+        t += sign * (int(tz[:2]) * 3600 + int(tz[2:]) * 60)
+    return t
+
+def probe_warming():
+    # (warming container count, fallback reason or None)
+    ids = [x for x in os.environ.get("CAP_CONTAINER_IDS", "").split(",") if x]
+    if os.environ.get("CAP_RUNTIME_PRESENT") != "1" or not ids:
+        return 0, None
+    try:
+        p = subprocess.run([os.environ.get("CAP_RUNTIME") or "docker", "inspect", "--format",
+                            "{{.State.Status}}|{{.State.StartedAt}}", *ids],
+                           capture_output=True, text=True, timeout=probe_timeout)
+    except subprocess.TimeoutExpired:
+        return 0, "start_time_probe_timeout"
+    except Exception:
+        return 0, "start_time_probe_failed"
+    if p.returncode != 0:
+        return 0, "start_time_probe_failed"
+    rows = [r for r in p.stdout.splitlines() if r.strip()]
+    if len(rows) != len(ids):
+        return 0, "start_time_rows_mismatch"
+    warm = 0
+    for r in rows:
+        status, _, started = r.partition("|")
+        status = status.strip().lower()
+        if status in ("exited", "dead", "removing", "stopped"):
+            continue            # stopped since the listing: holds no memory
+        if status == "restarting":
+            warm += 1           # it builds its memory again from the start
+            continue
+        t = parse_started(started)
+        if t is None:
+            return 0, "start_time_unreadable"
+        if now - t < warmup:    # a start in the future (clock skew) is recent
+            warm += 1
+    return warm, None
+
+fallback = None
+warming_containers = 0
+if mode_req not in ("live", "reserve"):
+    fallback = "mode_invalid"
+elif mode_req == "live":
+    if mt is None or ma is None:
+        fallback = "meminfo_unreadable"
+    else:
+        warming_containers, fallback = probe_warming()
+mem_mode = "live" if mode_req == "live" and fallback is None else "reserve"
+live_used = (mt - ma) if (mt is not None and ma is not None) else None
+warming = warming_containers + reserved_runs if mem_mode == "live" else None
+if mem_mode == "live":
+    reserved_mem = warming * burst
+    used_mem = live_used + reserved_mem
+    slot_mem = burst if burst > 0 else per_mem
+else:
+    reserved_mem = running * per_mem
+    used_mem = max(live_used or 0, reserved_mem)
+    slot_mem = per_mem
+
 slots = {}
-# RAM: bind on the worse of live utilisation and agent reservation (the latter
-# guards a from-idle thundering herd where current usage hasn't ballooned yet).
-if mt > 0:
-    used_mem = max(mt - ma, running * per_mem)
-    slots["mem"] = max(0, slots_for(mem_ceil * mt, used_mem, per_mem))
+budget_mem = mem_ceil * mt if mt is not None else None
+if mt is not None:
+    slots["mem"] = max(0, slots_for(budget_mem, used_mem, slot_mem))
+else:
+    slots["mem"] = 0
+    fallback = fallback or "mem_total_unreadable"
+
+def _mb(v):
+    return None if v is None else int(v // MIB)
+
+memory = {"mode": mem_mode, "mode_requested": mode_req[:16],
+          "fallback": fallback is not None, "fallback_reason": fallback,
+          "total_mb": _mb(mt), "live_used_mb": _mb(live_used),
+          "warming": warming, "warming_containers": warming_containers if mem_mode == "live" else None,
+          "warming_runs": reserved_runs if mem_mode == "live" else None,
+          "burst_mb": _mb(burst), "warmup_seconds": int(warmup),
+          "per_agent_mb": _mb(per_mem), "reserved_mb": _mb(reserved_mem),
+          "used_mb": _mb(used_mem), "budget_mb": _mb(budget_mem),
+          "free_mb": None if budget_mem is None else _mb(budget_mem - used_mem),
+          "slot_mb": _mb(slot_mem), "slots": slots["mem"]}
+mem_detail = (f"mem mode={mem_mode} live_used={memory['live_used_mb']}MB "
+              + (f"warming={warming} burst={memory['burst_mb']}MB " if mem_mode == "live"
+                 else f"running={running} per_agent={memory['per_agent_mb']}MB ")
+              + f"reserved={memory['reserved_mb']}MB used={memory['used_mb']}MB "
+              f"budget={memory['budget_mb']}MB free={memory['free_mb']}MB slot={memory['slot_mb']}MB"
+              + (f" fallback=reserve({fallback})" if fallback else ""))
 # Disk: worst filesystem among the clone dir and the docker data root.
 # Neither path is guaranteed to exist yet — the worktree base is created on the
 # first clone, and the docker data root is absent wherever docker isn't
@@ -603,10 +751,14 @@ if os.environ.get("CAP_MODE") == "json":
     print(json.dumps({"can_launch": free >= 1, "free_slots": free,
                       "binding": reason, "running": running, "per_slot": slots,
                       "kind": kind, "review_reserve": reserve,
-                      "reserve_applied": reserve_applied, "raw_free_slots": raw_free}))
+                      "reserve_applied": reserve_applied, "raw_free_slots": raw_free,
+                      "memory": memory, "memory_detail": mem_detail}))
 else:
     if free >= 1:
         print(f"CAPACITY_OK:slots={free}")
+    elif reason == "mem":
+        # the numbers the memory gate used, so a held start says why
+        print(f"CAPACITY_FULL:{reason}:slots=0 ({mem_detail})")
     else:
         print(f"CAPACITY_FULL:{reason}:slots=0")
 raise SystemExit(0 if free >= 1 else 1)

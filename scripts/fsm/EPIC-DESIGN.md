@@ -815,6 +815,45 @@ owner that wants to leak.
   measures host resources (memory, disk, CPU load, a count of 2 per CPU, the
   review reserve); it does not measure model usage, so owners that run at
   the same time can use up the model's usage limits.
+- **Memory gate** (`agent-dispatch.sh` `_capacity_compute`, the one
+  implementation that `capacity`, `capacity --json`, every launch gate,
+  `po-act.sh dispatch --epic` and the preflight use). `CFGMS_AGENT_MEM_MODE`
+  selects how used memory is counted:
+  - `live` (the default): used = live use + warming × burst. Live use is
+    `MemTotal - MemAvailable` from `/proc/meminfo` (the host figure: it holds
+    the real use of every running agent and of all other programs, and it
+    leaves out reclaimable page cache). A warming agent is an agent container
+    (label `cfg-agent=true`) whose `.State.StartedAt` (`docker inspect` /
+    `podman inspect` through `CFGMS_CONTAINER_RUNTIME`) is less than
+    `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 600) ago, a container that is
+    `restarting`, a container whose start time is in the future (clock
+    skew), and each in-flight FSM run between containers that keeps a slot
+    reserved (`runindex.py reserved`). A paused container counts by its
+    start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default
+    `CFGMS_AGENT_MEM_MB`, 4096). One memory slot is one burst, so a start
+    that the gate gives is one warming agent at the next decision: two
+    starts in one cycle each take a burst, and the preflight's
+    `(raw_free_slots - review_reserve) // 2` uses the same slots.
+  - `reserve`: the strict rule from before: used = max(live use, agents ×
+    `CFGMS_AGENT_MEM_MB`), one slot = `CFGMS_AGENT_MEM_MB`.
+
+  The budget stays `CFGMS_AGENT_MEM_CEIL` (default 0.90) × `MemTotal`. `live`
+  falls back to `reserve`, never to no limit, when `MemAvailable` cannot be
+  read, or the start time of any agent container cannot be read: the
+  inspect call fails, runs longer than `CFGMS_AGENT_MEM_PROBE_TIMEOUT`
+  (default 10 seconds), gives a different number of rows, or gives no start
+  time (the zero time of a container that never started). An unknown mode
+  value also uses `reserve`. When `MemTotal` cannot be read at all (no
+  `/proc/meminfo` and no `sysconf`), the memory dimension gives 0 slots.
+  `capacity --json` has a `memory` object (`mode`, `mode_requested`,
+  `fallback`, `fallback_reason`, `total_mb`, `live_used_mb`, `warming`,
+  `warming_containers`, `warming_runs`, `burst_mb`, `warmup_seconds`,
+  `per_agent_mb`, `reserved_mb`, `used_mb`, `budget_mb`, `free_mb`,
+  `slot_mb`, `slots`) and a one-line `memory_detail`. When memory binds, the
+  `CAPACITY_FULL:mem:slots=0` line, the `DISPATCH_DEFERRED:epic-<N>:resources`
+  line of `dispatch --epic`, and the preflight's `resources` hold
+  (`resources_detail`) carry that line. The per-container `--memory` limit
+  is not changed.
 - **In flight signal**: lock and heartbeat as in a story run. The whole-run
   limit of 8 hours (§5.3) does not fit an epic. **[P]**: no whole-run limit
   in `epic` mode. The turn timeout, the round and wake budgets and the idle
