@@ -1,0 +1,67 @@
+# One unattended synthetic load cycle of a test cell (cfg-is/cfgms#5981), started by
+# cfgms-testcell-load.timer. Install and operation: testcell/load/README.md, section
+# "Running unattended". Paths below are the documented defaults; change them with a
+# drop-in (systemctl edit cfgms-testcell-load.service), not in this file.
+
+[Unit]
+Description=cfgms test cell: one synthetic load cycle (skip while killed or deploying, run, compare)
+Documentation=https://github.com/cfg-is/cfgms-tooling/blob/main/testcell/load/README.md
+Wants=network-online.target
+After=network-online.target cfgms-testcell-relay.service prometheus.service
+
+[Service]
+Type=oneshot
+User=cfgms-testcell
+Group=cfgms-testcell
+# "cycle" = skip cleanly (exit 0) while either kill switch is engaged or a deploy holds
+# the cell; otherwise run --once, check the running revision again, record, then
+# compare --alert. The checkout is read-only for this account.
+ExecStart=/usr/bin/python3 -I /opt/cfgms-tooling/testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json cycle
+# Compare verdicts are not unit failures: 3 = LOAD REGRESSION, 4 = LOAD INSUFFICIENT.
+# They are in the journal and (for regressions) in the cell's alert sink. Exit 1
+# (a run-time failure, a stale deploy hold) and 2 (a composition or config error)
+# fail the unit. The next timer tick is the retry; there is no in-unit restart.
+SuccessExitStatus=3 4
+# One cycle: CLI calls of up to 120 s each and a config_push job of up to
+# load.config_push.timeout_seconds. Keep this above both.
+TimeoutStartSec=20min
+
+# The automation grant credential (load.grant.credential = {"systemd_credential":
+# "load-grant"}), decrypted into $CREDENTIALS_DIRECTORY for this run only. Needed only
+# when load.scenarios has api_read or script_run; otherwise clear it with a drop-in
+# holding an empty "LoadCredentialEncrypted=" line, or the unit fails to start
+# without the file.
+LoadCredentialEncrypted=load-grant:/etc/credstore.encrypted/load-grant
+
+# The cell's virtual stewards are read through the podman API socket (cell.status:
+# podman ps/inspect/exec). See the README for what access to that socket grants.
+Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
+
+# Hardening. The account's home (the cfg CLI's authenticator store) lives under the
+# state directory, so ProtectHome does not hide it.
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cfgms-testcell
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+# AF_UNIX: journal, podman socket; AF_INET/AF_INET6: the controller API.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+# The cfg CLI's software authenticator may hold its key in the TPM (/dev/tpmrm0).
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+# Placeholders: set from the measured footprint of a cycle on the harness host.
+MemoryMax=1G
+CPUQuota=100%

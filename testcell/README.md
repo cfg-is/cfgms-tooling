@@ -30,6 +30,7 @@ config file on the agent host (see `config.example.json`).
 | Controller rolling replacement with restore | next |
 | Steward rollout driver (ring 0 virtual, ring 0.5 hosts) | next |
 | Scrape relay (`scrape_relay.py`) and Prometheus scrape config (`prometheus.example.yml`) | done |
+| Unattended load runner: systemd units (`deploy/systemd/`), deploy marker (`deploy begin/end`), retention | done, not yet run on a live harness host |
 | Prometheus retention outside the cell | next |
 
 ## Commands
@@ -51,6 +52,8 @@ testcell kill on --by <who> --reason <why> | off | status
 testcell deploy plan [--json]
 testcell deploy running set --component controller --revision <40-hex commit>
 testcell deploy running show [--json]
+testcell deploy begin --revision <40-hex commit> --by <who>
+testcell deploy end
 testcell deploy stewards --composition FILE [--revision R] [--alert] [--json] \
                          [--max-heartbeat-age S]
 ```
@@ -162,6 +165,17 @@ when the whole cluster ran the revision, not when the rollout started.
   the write; engaged either time, it exits 3 and nothing is stamped.
 
 `deploy running show [--json]` prints the running revisions and start times.
+
+## Deploy marker
+
+`deploy begin --revision <full commit> --by <who>` writes `<state_dir>/DEPLOYING`
+with the revision, who started the deploy and when; `deploy end` removes it (and says
+so when there was none). A deploy path calls `begin` before it changes a controller or
+steward and `end` when it is done, also after a failure. While the marker is present,
+the unattended load cycle (`load/driver.py cycle`) records nothing; a marker older than
+the composition's `load.deploy_max_seconds` makes the cycle fail loudly instead
+([`load/README.md`](load/README.md#deploys)). `begin` needs a full 40-character
+lowercase hex commit id (exit 2 otherwise). Neither command reads the kill switch.
 
 ## Real stewards after a deploy
 

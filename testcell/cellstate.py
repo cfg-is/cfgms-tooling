@@ -11,6 +11,9 @@ deploy state file.
   cannot be checked; the load driver reads the same switch the same way.
 - DeployState: the running revisions and the no-retry record, written
   atomically (temp file, fsync, rename).
+- DeployMarker: a file a deploy path writes when it starts changing the cell
+  and removes when it is done; the unattended load cycle skips while it is
+  present (load/driver.py cycle).
 - read_jsonl / append_jsonl: the append-only JSON Lines files (the alert sink,
   the load baseline store): fsync per line, torn lines skipped and reported.
 """
@@ -155,6 +158,47 @@ class KillSwitch:
     def release(self) -> None:
         with contextlib.suppress(FileNotFoundError):
             self.path.unlink()
+
+
+class DeployMarker:
+    """Present while a deploy is changing the cell. The file holds the revision
+    being deployed, who started it and when. A deploy path writes it before it
+    touches a controller or steward ("testcell deploy begin") and removes it when
+    it is done, also after a failure ("testcell deploy end"). It is read like the
+    kill switch: any entry at the path counts, a symlink included."""
+
+    def __init__(self, path: str | os.PathLike):
+        self.path = Path(path)
+
+    def probe(self) -> dict | None:
+        """None when no marker is present. Otherwise a dict: the marker's fields,
+        or {} when the entry cannot be read or holds anything else, or
+        {"error": ...} when the path cannot be checked at all. A present marker
+        whose start time cannot be read is still present."""
+        try:
+            os.lstat(self.path)
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            return {"error": f"deploy marker state cannot be read ({type(e).__name__})"}
+        try:
+            data = json.loads(self.path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def begin(self, revision: str, by: str) -> None:
+        if not revision or not by:
+            raise ValueError("a deploy marker needs both the revision and who started the deploy")
+        atomic_write_json(self.path, {"revision": revision, "by": by, "since": _now()})
+
+    def end(self) -> bool:
+        """Remove the marker; True when one was there."""
+        try:
+            self.path.unlink()
+        except FileNotFoundError:
+            return False
+        return True
 
 
 def read_jsonl(path: str | os.PathLike) -> tuple[list[tuple[int, dict]], list[int]]:

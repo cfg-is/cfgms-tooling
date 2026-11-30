@@ -27,7 +27,8 @@ Configuration lives in the cell composition (see cell.py) under "load":
                    "timeout_seconds": 300},
     "web_session": {"authenticator": "<second software authenticator>"},
     "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json",
-    "prometheus_compare": "off"
+    "prometheus_compare": "off",
+    "deploy_max_seconds": 7200
   }
 
 revision_file holds the deployed controller revision on its first line; the deploy
@@ -39,7 +40,9 @@ prometheus_compare (default "off") sets the Prometheus part of compare: "off" no
 queried; "measure" queried, reported and recorded only (no alert, never part of
 the verdict);
 "enforce" part of the verdict. measure and enforce need testcell_config.
-job_selector is still
+deploy_max_seconds (default 7200, 300 to 86400) is the longest a deploy may hold
+the unattended cycle: a deploy marker, or a revision_file that disagrees with the
+deploy state, held for longer is reported as a failure (cycle exits 1). job_selector is still
 validated so existing compositions load, but no scenario targets by it any more:
 every selector is the fenced id list (fence.target_selector).
 
@@ -96,9 +99,22 @@ Commands:
            the cell's alert sink (testcell alerts.py), one per kind and revision
            pair (baseline.alert_key), so a repeated compare does not duplicate it
            while it is open
+  cycle    one unattended cycle (the systemd unit's command): skip cleanly while
+           either kill switch is engaged or a deploy holds the cell (the testcell
+           deploy marker, or revision_file not naming the deploy state's running
+           controller revision); otherwise "run --once" with its rows held in
+           memory, check again, write them only when the running revision did not
+           change and no deploy started, then "compare --alert". Needs
+           load.testcell_config and load.alert_sink
+  prune-results --keep-days N
+           remove results files older than N days, but keep the files of the
+           newest two revisions when one of them has no rows inside the window
+           (compare's default baseline). Skips while load.kill_switch is engaged
 
-Exit codes: 0 ok, 1 a run-time failure, 2 usage or composition error, 3 regression,
-4 insufficient data to compare.
+Exit codes: 0 ok (for cycle also: skipped, or results discarded, with a logged
+reason), 1 a run-time failure (for cycle also: a deploy marker or a revision
+mismatch older than deploy_max_seconds, an unreadable deploy state, no revision),
+2 usage or composition error, 3 regression, 4 insufficient data to compare.
 """
 
 import argparse
@@ -107,6 +123,7 @@ import json
 import math
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -121,7 +138,7 @@ import fence  # noqa: E402  (kill switch and target fence)
 import scenarios  # noqa: E402  (grant and web-session scenarios)
 import credstore  # noqa: E402  (testcell's OS credential store loader)
 from alerts import AlertSink  # noqa: E402  (testcell's append-only alert sink)
-from cellstate import DeployState, KillSwitch  # noqa: E402
+from cellstate import DeployMarker, DeployState, KillSwitch  # noqa: E402
 from config import ConfigError  # noqa: E402
 from config import load_config as load_testcell_config  # noqa: E402
 from prom import Prometheus  # noqa: E402
@@ -226,6 +243,9 @@ def load_settings(comp):
     s["data_lost_days"] = raw.get("data_lost_days", 7)
     if not _int_in(s["data_lost_days"], 1, 90):
         raise cell.CompositionError("load.data_lost_days must be an integer from 1 to 90")
+    s["deploy_max_seconds"] = raw.get("deploy_max_seconds", 7200)
+    if not _int_in(s["deploy_max_seconds"], 300, 86400):
+        raise cell.CompositionError("load.deploy_max_seconds must be an integer from 300 to 86400")
     s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
     return s
 
@@ -255,9 +275,15 @@ class Recorder:
     def path(self):
         return os.path.join(self.dir, f"load-{self.now().strftime('%Y%m%d')}.jsonl")
 
+    def stamp(self):
+        return self.now().strftime("%Y-%m-%dT%H:%M:%SZ")
+
     def add(self, row):
+        return self.write(dict(row, ts=self.stamp()))
+
+    def write(self, row):
+        """Append one row that already has its ts."""
         os.makedirs(self.dir, exist_ok=True)
-        row = dict(row, ts=self.now().strftime("%Y-%m-%dT%H:%M:%SZ"))
         line = json.dumps(row, sort_keys=True) + "\n"
         path = self.path()
         # A line torn by a crash has no newline; start a fresh line so this row is
@@ -270,6 +296,32 @@ class Recorder:
         with open(path, "a", encoding="utf-8") as f:
             f.write(line)
         return row
+
+
+class BufferedRecorder(Recorder):
+    """Holds a cycle's rows in memory, each stamped when it was taken. flush()
+    writes them, discard() drops them. The unattended cycle writes its rows only
+    once it has checked that the running revision did not change while they were
+    taken."""
+
+    def __init__(self, results_dir, now=None):
+        super().__init__(results_dir, now)
+        self.rows = []
+
+    def add(self, row):
+        row = dict(row, ts=self.stamp())
+        self.rows.append(row)
+        return row
+
+    def flush(self):
+        rows, self.rows = self.rows, []
+        for r in rows:
+            self.write(r)
+        return len(rows)
+
+    def discard(self):
+        n, self.rows = len(self.rows), []
+        return n
 
 
 class Context:
@@ -703,12 +755,299 @@ def _fmt(v):
     return "no data" if v is None else f"{v:g}"
 
 
+# -- unattended cycle ---------------------------------------------------------------
+
+# Seconds a marker's start time may lie in the future (clock skew between the
+# host that runs the deploy and this one) before it reads as broken.
+MARKER_FUTURE_SLACK = 300
+
+
+class Hold:
+    """Why the unattended cycle must not run or record now. failure is True when
+    it should show as a unit failure (exit 1): a hold older than deploy_max_seconds
+    or a state that cannot be read; otherwise it is a normal skip (exit 0)."""
+
+    def __init__(self, reason, failure=False):
+        self.reason, self.failure = reason, failure
+
+
+def deploy_hold(settings, cfg, now):
+    """(fingerprint, hold). fingerprint is (revision_file revision, running
+    controller revision, its start time); hold is None when the cell is stable.
+
+    The cell is stable when no deploy marker is present (testcell deploy begin/end),
+    the deploy state names a running controller revision, and revision_file names
+    the same revision. A deploy path writes the marker before it changes anything,
+    stamps the running revision (testcell deploy running set) once every controller
+    node runs it, writes revision_file, and removes the marker. A path that writes
+    no marker is still seen when a cycle spans the stamp or the revision_file write:
+    the fingerprint then differs between the two checks."""
+    max_age = settings["deploy_max_seconds"]
+    marker = DeployMarker(cfg.deploy_marker_path).probe()
+    if marker is not None:
+        if "error" in marker:
+            return None, Hold(f"{marker['error']} ({cfg.deploy_marker_path})", failure=True)
+        since = _epoch(marker.get("since"))
+        what = (f"deploy marker {cfg.deploy_marker_path} (revision {marker.get('revision') or 'unknown'}, "
+                f"by {marker.get('by') or 'unknown'}, since {marker.get('since') or 'unknown'})")
+        if since is None or since > now + MARKER_FUTURE_SLACK:
+            return None, Hold(f"{what} has no usable start time; remove it with 'testcell deploy end' "
+                              "once no deploy is running", failure=True)
+        if now - since > max_age:
+            return None, Hold(f"{what} is older than load.deploy_max_seconds ({max_age} s); a deploy that "
+                              "stopped without 'testcell deploy end' leaves it behind", failure=True)
+        return None, Hold(f"a deploy is in progress: {what}")
+    try:
+        state = DeployState(cfg.state_path).load()
+    except (OSError, ValueError) as e:
+        return None, Hold(f"the deploy state cannot be read ({type(e).__name__})", failure=True)
+    running = state["running"].get("controller") or {}
+    rev = running.get("revision")
+    if not isinstance(rev, str) or not rev:
+        return None, Hold("no running controller revision in the deploy state "
+                          "(testcell deploy running set)", failure=True)
+    deployed = read_revision(settings["revision_file"])
+    if deployed == "unknown":
+        return None, Hold(f"load.revision_file {settings['revision_file']} holds no revision", failure=True)
+    if not (_same_revision(deployed, rev) or _same_revision(rev, deployed)):
+        what = (f"revision_file names {deployed} but the deploy state runs {rev} "
+                f"(since {running.get('since') or 'unknown'})")
+        since = _epoch(running.get("since"))
+        if since is not None and now - since > max_age:
+            return None, Hold(f"{what} for longer than load.deploy_max_seconds ({max_age} s); "
+                              "the deploy path did not finish writing revision_file", failure=True)
+        return None, Hold(f"a deploy has not finished: {what}")
+    return (deployed, rev, running.get("since")), None
+
+
+def _killed(settings, cfg):
+    """(path, reason) of the first engaged kill switch among load.kill_switch and
+    the testcell state_dir/KILL (normally the same file), or None."""
+    for path in sorted({settings["kill_switch"], str(cfg.kill_switch_path)}):
+        why = KillSwitch(path).probe()
+        if why is not None:
+            return path, why
+    return None
+
+
+def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, recorder=None):
+    """One unattended cycle; returns the exit code. Every outcome prints one
+    "load: cycle ..." line."""
+    cfg = load_testcell_config(settings["testcell_config"])
+    cycle_no = int(now() // settings["interval_seconds"])
+    killed = _killed(settings, cfg)
+    if killed:
+        print(f"load: cycle {cycle_no} skipped: {killed[1]} ({killed[0]}); no controller call, "
+              "nothing recorded or compared", file=out, flush=True)
+        return 0
+    fingerprint, hold = deploy_hold(settings, cfg, now())
+    if hold:
+        print(f"load: cycle {cycle_no} skipped: {hold.reason}", file=out, flush=True)
+        return 1 if hold.failure else 0
+    rec = recorder or BufferedRecorder(settings["results_dir"])
+    try:
+        rev = run_cycle(comp, settings, cycle_no, runner=runner, recorder=rec)
+    except Exception as e:  # noqa: BLE001
+        rec.discard()
+        print(f"load: cycle {cycle_no} failed: {type(e).__name__}: {e}", file=out, flush=True)
+        return 1
+    # Check again before anything is written or compared.
+    after, hold = deploy_hold(settings, cfg, now())
+    if hold or after != fingerprint:
+        n = rec.discard()
+        why = hold.reason if hold else (f"the running revision changed during the cycle "
+                                         f"({' '.join(map(str, fingerprint))} -> {' '.join(map(str, after))})")
+        print(f"load: cycle {cycle_no} discarded {n} result row(s), recorded against no revision: {why}",
+              file=out, flush=True)
+        return 1 if hold and hold.failure else 0
+    try:
+        n = rec.flush()
+    except OSError as e:
+        print(f"load: cycle {cycle_no} failed: results not written: {type(e).__name__}: {e}",
+              file=out, flush=True)
+        return 1
+    print(f"load: cycle {cycle_no} recorded {n} result row(s) on revision {rev}", file=out, flush=True)
+    killed = _killed(settings, cfg)
+    if killed:
+        print(f"load: cycle {cycle_no} compare skipped: {killed[1]} ({killed[0]})", file=out, flush=True)
+        return 0
+    return run_compare(settings, out, alert=True)
+
+
+# -- results retention --------------------------------------------------------------
+
+RESULT_FILE_RE = re.compile(r"^load-(\d{8})\.jsonl$")
+
+
+def _file_revisions(path):
+    """{revision: last ts} of one results file; malformed lines are ignored."""
+    revs = {}
+    with open(path, encoding="utf-8", errors="replace") as f:
+        for line in f:
+            try:
+                row = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if isinstance(row, dict) and RESULT_KEYS <= row.keys() and row["revision"] != "unknown":
+                rev, ts = str(row["revision"]), str(row["ts"])
+                revs[rev] = max(revs.get(rev, ts), ts)
+    return revs
+
+
+def _file_date(name):
+    try:
+        return datetime.datetime.strptime(RESULT_FILE_RE.match(name).group(1), "%Y%m%d").date()
+    except ValueError:
+        return None
+
+
+def prune_results(results_dir, keep_days, today):
+    """(removed, kept, problems). A file is old when its date is more than keep_days
+    before today (a datetime.date, UTC). Old files are removed, except the files that
+    hold rows of one of the two revisions with the most recent results while that
+    revision has no row in a file inside the window: those rows are what compare
+    takes its default baseline from. Only regular files named load-YYYYMMDD.jsonl
+    are touched; a symlink or an unreadable file is reported and kept."""
+    cutoff = today - datetime.timedelta(days=keep_days)
+    removed, kept, problems = [], [], []
+    try:
+        names = sorted(n for n in os.listdir(results_dir) if RESULT_FILE_RE.match(n))
+    except FileNotFoundError:
+        return removed, kept, problems
+    revs, last = {}, {}
+    for n in names:
+        path = os.path.join(results_dir, n)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                problems.append(f"{n}: not a regular file, kept")
+                continue
+            revs[n] = _file_revisions(path)
+        except OSError as e:
+            problems.append(f"{n}: unreadable ({e.strerror or e}), kept")
+            continue
+        for rev, ts in revs[n].items():
+            last[rev] = max(last.get(rev, ts), ts)
+
+    def old(n):
+        d = _file_date(n)
+        return d is not None and d < cutoff
+
+    recent = {rev for n in revs if not old(n) for rev in revs[n]}
+    newest = sorted(last, key=lambda r: last[r])[-2:]
+    protect = {rev for rev in newest if rev not in recent}
+    for n in sorted(revs):
+        if not old(n):
+            continue
+        if protect & set(revs[n]):
+            kept.append(n)
+            continue
+        try:
+            os.unlink(os.path.join(results_dir, n))
+            removed.append(n)
+        except OSError as e:
+            problems.append(f"{n}: not removed ({e.strerror or e})")
+    return removed, kept, problems
+
+
+def prune_command(settings, keep_days, out, today=None):
+    """prune-results; returns the exit code (1 when a file could not be removed)."""
+    why = KillSwitch(settings["kill_switch"]).probe()
+    if why is not None:
+        print(f"load: results not pruned: {why} ({settings['kill_switch']})", file=out)
+        return 0
+    today = today or datetime.datetime.now(datetime.timezone.utc).date()
+    removed, kept, problems = prune_results(settings["results_dir"], keep_days, today)
+    for p in problems:
+        print(f"load: prune: {p}", file=out)
+    for n in kept:
+        print(f"load: prune: kept {n}: it holds a revision compare may still take as its baseline", file=out)
+    print(f"load: pruned {len(removed)} results file(s) older than {keep_days} day(s) from "
+          f"{settings['results_dir']}", file=out)
+    return 1 if any("not removed" in p for p in problems) else 0
+
+
+def run_compare(settings, out, alert=False, baseline_rev=None, candidate=None):
+    """The one load compare ("compare", and the last step of "cycle"): prints the
+    verdict lines and returns the exit code (0 ok, 3 regression, 4 insufficient)."""
+    rows, problems = read_results(settings["results_dir"])
+    summary, last = summarize(rows)
+    verdict, base, cand, regs, notes = compare(summary, last, settings["thresholds"],
+                                                baseline_rev, candidate)
+    for p in problems:
+        print(f"LOAD NOTE {p}", file=out)
+    for r in regs:
+        print(f"LOAD REGRESSION {cand} vs {base}: {r}", file=out)
+    for n in notes:
+        print(f"LOAD NOTE {n}", file=out)
+    why = ["steps: nothing could be compared"] if verdict == INSUFFICIENT else []
+    found = step_findings(settings, base, cand, regs) if verdict == REGRESSION else []
+    pverdict, pmode = OK, settings["prometheus_compare"]
+    if pmode == "off":
+        print("LOAD NOTE prometheus load queries not run (load.prometheus_compare is off)", file=out)
+    else:
+        try:
+            pverdict, reasons, pfound, run = prometheus_compare(settings, cand)
+        except Exception as e:  # noqa: BLE001
+            # The Prometheus part never takes the step verdict or the step
+            # alert down with it. Found while running (not at load time), any
+            # failure makes it insufficient; only the type is shown for an
+            # unexpected one, whose message could hold a URL or file content.
+            pverdict, reasons, pfound, run = INSUFFICIENT, [prometheus_failure(e)], [], None
+        if pmode == "measure":
+            reasons = [f"(measure, not part of the verdict) {r}" for r in reasons]
+        for c in (run.comparisons if run else []):
+            prev = "-" if c.previous_revision is None else f"{_fmt(c.previous_value)}@{c.previous_revision}"
+            err = f" error: {c.error}" if c.error else ""
+            print(f"LOAD SERIES {c.status} {c.name} value={_fmt(c.value)} previous={prev}{err}", file=out)
+        label = "LOAD REGRESSION" if pmode == "enforce" else "LOAD NOTE prometheus: (measure) regression"
+        for f in pfound:
+            if f["kind"] == "regression":
+                print(f"{label} {f['candidate']} vs {f['baseline']}: {f['text']}", file=out)
+        for r in reasons:
+            print(f"LOAD NOTE prometheus: {r}", file=out)
+        if pmode == "measure":
+            pverdict = OK  # printed and recorded only: never the verdict, never an alert
+        else:
+            if pverdict == INSUFFICIENT:
+                why += [f"prometheus: {r}" for r in reasons]
+            found += pfound
+    final = fold(verdict, pverdict)
+    if alert and found:
+        raised, failure = [], None
+        try:
+            baseline.raise_load_alerts(AlertSink(settings["alert_sink"]), settings.get("cell_name", ""),
+                                       found, out=raised)
+        except Exception as e:  # noqa: BLE001
+            # The verdict stands whatever the sink does: a sink that cannot
+            # be written is reported, never turned into exit 1 or 0.
+            failure = e
+        for key, aid, created in raised:
+            print(f"LOAD ALERT {aid} {key} ({'new' if created else 'already open'})", file=out)
+        if failure is not None:
+            written = {key for key, _, _ in raised}
+            missed = [f for f in found
+                      if baseline.alert_key(f["kind"], f["candidate"], f["baseline"]) not in written]
+            print(f"LOAD NOTE alert sink {settings['alert_sink']} not written ({type(failure).__name__}); "
+                  f"{len(missed)} finding(s) not alerted", file=out)
+    if final == OK:
+        print(f"LOAD OK {cand} vs {base}", file=out)
+        return 0
+    if final == INSUFFICIENT:
+        print(f"LOAD INSUFFICIENT {cand} vs {base or 'none'}: {'; '.join(why)}", file=out)
+        return 4
+    return 3
+
+
 def main(argv=None, runner=subprocess.run, out=sys.stdout):
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     ap.add_argument("--composition", required=True)
     sub = ap.add_subparsers(dest="command", required=True)
     rp = sub.add_parser("run")
     rp.add_argument("--once", action="store_true")
+    sub.add_parser("cycle", help="one unattended cycle: skip while killed or during a deploy, "
+                                 "run once, record only on a stable revision, then compare --alert")
+    pr = sub.add_parser("prune-results", help="remove results files older than --keep-days")
+    pr.add_argument("--keep-days", type=int, required=True)
     sub.add_parser("report")
     cp = sub.add_parser("compare")
     cp.add_argument("--baseline")
@@ -726,6 +1065,16 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                 raise cell.CompositionError(f"--{flag} must be a revision (letters, digits, '.', '_', '+', '-')")
         comp = cell.load_composition(args.composition)
         settings = load_settings(comp)
+        if args.command == "cycle":
+            # The unattended cycle reads the deploy state and the deploy marker from
+            # the testcell state dir, and always alerts.
+            if not settings["testcell_config"]:
+                raise cell.CompositionError("cycle needs load.testcell_config (the deploy state, the deploy "
+                                            "marker and the cell's kill switch)")
+            if not settings.get("alert_sink"):
+                raise cell.CompositionError("cycle needs load.alert_sink (it runs compare --alert)")
+        if args.command == "prune-results" and not _int_in(args.keep_days, 1, 3650):
+            raise cell.CompositionError("--keep-days must be an integer from 1 to 3650")
         if getattr(args, "alert", False) and not settings.get("alert_sink"):
             # Checked at load time, before anything is compared, so it can never
             # hide a regression found in the same run.
@@ -748,77 +1097,17 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                     return 0
                 cycle_no += 1
                 time.sleep(max(0, settings["interval_seconds"] - (time.monotonic() - started)))
-        rows, problems = read_results(settings["results_dir"])
-        summary, last = summarize(rows)
+        if args.command == "cycle":
+            return unattended_cycle(comp, settings, out, runner=runner)
+        if args.command == "prune-results":
+            return prune_command(settings, args.keep_days, out)
         if args.command == "report":
+            rows, problems = read_results(settings["results_dir"])
+            summary, last = summarize(rows)
             json.dump({"revisions": summary, "skipped": problems}, out, indent=2, sort_keys=True)
             print(file=out)
             return 0
-        verdict, base, cand, regs, notes = compare(summary, last, settings["thresholds"],
-                                                    args.baseline, args.candidate)
-        for p in problems:
-            print(f"LOAD NOTE {p}", file=out)
-        for r in regs:
-            print(f"LOAD REGRESSION {cand} vs {base}: {r}", file=out)
-        for n in notes:
-            print(f"LOAD NOTE {n}", file=out)
-        why = ["steps: nothing could be compared"] if verdict == INSUFFICIENT else []
-        found = step_findings(settings, base, cand, regs) if verdict == REGRESSION else []
-        pverdict, pmode = OK, settings["prometheus_compare"]
-        if pmode == "off":
-            print("LOAD NOTE prometheus load queries not run (load.prometheus_compare is off)", file=out)
-        else:
-            try:
-                pverdict, reasons, pfound, run = prometheus_compare(settings, cand)
-            except Exception as e:  # noqa: BLE001
-                # The Prometheus part never takes the step verdict or the step
-                # alert down with it. Found while running (not at load time), any
-                # failure makes it insufficient; only the type is shown for an
-                # unexpected one, whose message could hold a URL or file content.
-                pverdict, reasons, pfound, run = INSUFFICIENT, [prometheus_failure(e)], [], None
-            if pmode == "measure":
-                reasons = [f"(measure, not part of the verdict) {r}" for r in reasons]
-            for c in (run.comparisons if run else []):
-                prev = "-" if c.previous_revision is None else f"{_fmt(c.previous_value)}@{c.previous_revision}"
-                err = f" error: {c.error}" if c.error else ""
-                print(f"LOAD SERIES {c.status} {c.name} value={_fmt(c.value)} previous={prev}{err}", file=out)
-            label = "LOAD REGRESSION" if pmode == "enforce" else "LOAD NOTE prometheus: (measure) regression"
-            for f in pfound:
-                if f["kind"] == "regression":
-                    print(f"{label} {f['candidate']} vs {f['baseline']}: {f['text']}", file=out)
-            for r in reasons:
-                print(f"LOAD NOTE prometheus: {r}", file=out)
-            if pmode == "measure":
-                pverdict = OK  # printed and recorded only: never the verdict, never an alert
-            else:
-                if pverdict == INSUFFICIENT:
-                    why += [f"prometheus: {r}" for r in reasons]
-                found += pfound
-        final = fold(verdict, pverdict)
-        if args.alert and found:
-            raised, failure = [], None
-            try:
-                baseline.raise_load_alerts(AlertSink(settings["alert_sink"]), settings.get("cell_name", ""),
-                                           found, out=raised)
-            except Exception as e:  # noqa: BLE001
-                # The verdict stands whatever the sink does: a sink that cannot
-                # be written is reported, never turned into exit 1 or 0.
-                failure = e
-            for key, aid, created in raised:
-                print(f"LOAD ALERT {aid} {key} ({'new' if created else 'already open'})", file=out)
-            if failure is not None:
-                written = {key for key, _, _ in raised}
-                missed = [f for f in found
-                          if baseline.alert_key(f["kind"], f["candidate"], f["baseline"]) not in written]
-                print(f"LOAD NOTE alert sink {settings['alert_sink']} not written ({type(failure).__name__}); "
-                      f"{len(missed)} finding(s) not alerted", file=out)
-        if final == OK:
-            print(f"LOAD OK {cand} vs {base}", file=out)
-            return 0
-        if final == INSUFFICIENT:
-            print(f"LOAD INSUFFICIENT {cand} vs {base or 'none'}: {'; '.join(why)}", file=out)
-            return 4
-        return 3
+        return run_compare(settings, out, args.alert, args.baseline, args.candidate)
     except (ConfigError, CatalogError) as e:
         print(f"load: testcell: {e}", file=sys.stderr)
         return 2
