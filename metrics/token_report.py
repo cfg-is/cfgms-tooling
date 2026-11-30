@@ -300,8 +300,8 @@ class TranscriptRef:
         <project>/<session>/subagents/<id>.jsonl               subagent
         <project>/<session>/subagents/workflows/<wf>/<id>.jsonl  workflow agent
 
-    A top-level-only glob therefore misses every subagent, which on this corpus
-    is the entire BA / tech-lead / reviewer layer.
+    A top-level-only glob therefore misses every subagent, which on the corpus
+    first measured was the entire planning and reviewer layer.
     """
 
     path: Path
@@ -574,8 +574,8 @@ _SPAWN_TOOLS = ("Agent", "Task", "Skill")
 def extract_agent_spawns(path: Path) -> list[dict[str, Any]]:
     """Nested agents a session spawned, with their roles, from its transcript.
 
-    A cron cycle's expensive work happens inside nested agents (Tech Lead, BA,
-    pin-refresh-runner, pipeline-sweep-runner, reviewers), and the orchestrator
+    An orchestrator cycle's expensive work happens inside nested agents
+    (techlead, pin-refresh-runner, pipeline-sweep-runner, reviewers), and the orchestrator
     is the only thing that knows it spawned them -- no helper script sees that
     boundary. The transcript does record it, though, in two rows:
 

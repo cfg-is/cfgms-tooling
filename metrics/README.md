@@ -53,7 +53,7 @@ of its cost is silently absent rather than genuinely zero. Never reported as
 though the figure were complete.
 
 `role` (story #3054) is who a call ran *as* — `acceptance-checker`,
-`developer`, `security-engineer`, `tech-lead`, a Skill name like
+`developer`, `security-engineer`, `techlead`, a Skill name like
 `doc-review`, or `main` for the top-level session. Sourced from transcript
 data only, never inferred from a filename or self-reported: an Agent/Task
 spawn stamps every row of its own transcript with `attributionAgent` set to
@@ -94,8 +94,8 @@ under the spawning session:
 ```
 
 A top-level `*.jsonl` glob silently reports **zero** subagent spend. On this
-corpus that hid 241 transcripts and 30% of total cost — the entire BA,
-tech-lead, and reviewer layer. Nested spend rolls up to its parent session and
+corpus that hid 241 transcripts and 30% of total cost — the entire planning
+and reviewer layer. Nested spend rolls up to its parent session and
 inherits the parent's segment, because a subagent transcript has no slash
 command of its own to attribute from.
 
@@ -132,7 +132,8 @@ Cost composition:
 | fresh input | 6.6M | $25 | 0.5% |
 
 By layer: main loop 68%, subagents 30%, workflow agents 2%.
-By segment: `/loop` 33%, `/po` 33%, `PO` (live container) 16%.
+By segment: `/loop` 33%, `/po` 33%, `PO` (live container) 16%. (`/po` and the
+`PO` live container were the orchestrator of that time; `/orc` replaces them.)
 
 **The pipeline's cost is context re-reading, not generation.** Output tokens
 are under a tenth of the bill; 91% of it is paid to move context in and out of
