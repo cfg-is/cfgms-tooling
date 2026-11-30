@@ -145,10 +145,30 @@ no argument that changes what they do, so they are safe to allow by prefix:
   validation always on; only `--cap` (one tag from the cap vocabulary each) is
   accepted. Output: as `create-fix-issue` (`CREATED_ISSUE:<item>:#<number>`).
 
-Both refuse, before any network call: a title that is empty, starts with `-`,
-holds a control character or is longer than 256 characters, and a body file
-that starts with `-`, is a symbolic link, is not a regular readable file, is
-empty or is larger than 65536 bytes.
+Both refuse, before any network call:
+
+- any run with `CFGMS_AUTONOMOUS=true`: autonomous agents may not create
+  issues through them (the cfgms hook blocks raw `gh issue create` for them);
+- a title that is empty, starts with `-`, holds a control character, a Unicode
+  bidi control (U+202A-U+202E, U+2066-U+2069) or U+2028/U+2029, or is longer
+  than 256 characters;
+- a body file whose resolved path (realpath, so a symbolic link in a parent
+  folder does not escape) is not under `<repo>/.claude/scratch/`, or whose
+  name does not end in `.md`. `<repo>` is the cfgms checkout that holds the
+  helper (`<repo>/.claude/tooling/scripts/`), accepted only when git names it
+  as its work-tree top level; `.claude/scratch` must be a real directory.
+  Also refused: a body file that starts with `-`, is a symbolic link, is not a
+  regular readable file, is empty, is larger than 65536 bytes, or whose name
+  is on the credential-name list of `scripts/fsm/secrets_scan.py`;
+- a body that matches a known credential shape (private key block, GitHub
+  token, AWS access key id, Slack token, Anthropic API key, JWT). The message
+  names the rule, never the text. This gate catches known token shapes and
+  stray files, not confidential prose;
+- for `file-fix`, a body with a `<!-- cap: -->` marker (tags come from
+  `--cap` only).
+
+A body can still @mention users and cross-reference issues; the Tech Lead's
+body rules cover that.
 
 ## Tests
 
