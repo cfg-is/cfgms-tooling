@@ -22,7 +22,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, TOOLING, git  # noqa: E402,F401
-from fsm_epiclib import EpicCase, EpicRunCase, DONE, PRIVATE, submit, write  # noqa: E402,F401
+from fsm_epiclib import EpicCase, EpicRunCase, DONE, EPIC_BODY, PRIVATE, submit, write  # noqa: E402,F401
 
 import epic  # noqa: E402,F401
 import owner as O  # noqa: E402,F401
@@ -811,6 +811,144 @@ class TestRefusals(EpicCase):
                 rc, out = self.finish()
                 self.assertEqual(rc, 0, out)
                 self.assert_story_in_flight(out, f"run {name}")
+
+    # --- ## Dependencies: the launch gate holds as the preflight does --------
+    def with_dependencies(self, deps, issues=None, prs=None):
+        """Issue 900 (the spec the run reads from its project item) gets a
+        `## Dependencies` section of `deps`; `issues` / `prs` are other
+        fixture issues and PRs: {number: (state, body)}."""
+        self.f.add_issue(900, "Epic: hello", EPIC_BODY + f"\n## Dependencies\n{deps}\n")
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal"]
+        for n, (state, body) in (issues or {}).items():
+            st["issues"][str(n)] = {"title": f"issue {n}", "body": body, "state": state}
+        for n, state in (prs or {}).items():
+            st["prs"].append({"number": n, "headRefName": f"feature/x-{n}", "title": f"pr {n}",
+                              "body": "", "state": state, "author": {"login": "dev"}, "comments": []})
+        self.f.gh(st)
+
+    def assert_dependency_hold(self, out, reason, blocked_by, cycle=None):
+        self.assertIn(f"DISPATCH_DEFERRED:epic-900:{reason}", out)
+        self.assertEqual(self.f.path_states(self.run_dir.name), [("PREPARE", "gate_refused", "REFUSED")])
+        self.assertEqual(self.f.records("docker-owner-start"), [])
+        self.assertEqual(self.board_writes(), [])        # the item stays Ready: tried again
+        self.assertEqual(self.label_posts(), [])
+        (hold,) = [r["dependency_hold"] for r in self.recs("note") if "dependency_hold" in r]
+        self.assertEqual((hold["reason"], hold["blocked_by"], hold.get("cycle")), (reason, blocked_by, cycle))
+        self.assertTrue(any(r.get("refused_deferred") for r in self.recs("note")))
+
+    def test_an_open_dependency_defers_the_owner(self):
+        self.with_dependencies("- #901", issues={901: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assert_dependency_hold(out, "dependency_open", [901])
+
+    def test_a_number_in_a_negated_sentence_holds_as_in_the_story_flow(self):
+        self.with_dependencies("#901 is a sibling, not a dependency.", issues={901: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assert_dependency_hold(out, "dependency_open", [901])
+
+    def test_a_closed_issue_and_a_merged_pull_request_pass_the_gate(self):
+        """The gate lets the run go on: it stops at the board write (made to
+        fail here) after the dependency gate and the label gate."""
+        self.with_dependencies("- #901 (merged PR #950)", issues={901: ("CLOSED", "")}, prs={950: "MERGED"})
+        self.launch_with_lease({"FSM_FAKE_PQ_UPDATE_FAIL": "In Progress"})
+        rc, out = self.finish()
+        self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+        self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+
+    def test_an_open_file_conflict_dependency_does_not_defer_the_owner(self):
+        """`- #901 — file-conflict: ...` while 901 is open: no hold, a
+        `file_overlap_with` note. The run stops at the board write (made to
+        fail here), after the dependency and label gates."""
+        self.with_dependencies("- #901 — file-conflict: both edit `src/a.go`", issues={901: ("OPEN", "")})
+        self.launch_with_lease({"FSM_FAKE_PQ_UPDATE_FAIL": "In Progress"})
+        rc, out = self.finish()
+        self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+        self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+        self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                         [[901]])
+        # the same number without the marker holds
+        import shutil
+        for d in list(self.f.runs.iterdir()):
+            shutil.rmtree(d)
+        self.f.log.write_text("")
+        self.with_dependencies("- #901 is not a file-conflict; it builds the API", issues={901: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assert_dependency_hold(out, "dependency_open", [901])
+
+    def _reset_runs(self):
+        import shutil
+        for d in list(self.f.runs.iterdir()) if self.f.runs.exists() else []:
+            shutil.rmtree(d)
+        self.f.log.write_text("") if self.f.log.exists() else None
+
+    def test_a_file_conflict_dependency_whose_state_cannot_be_read_does_not_defer_the_owner(self):
+        for env, issues in (({}, {}),                                       # no such issue or PR
+                            ({"FSM_FAKE_GH_FAIL": "issue-batch"}, {905: ("OPEN", "")})):
+            with self.subTest(env=env):
+                self._reset_runs()
+                self.with_dependencies("- #905 — file-conflict: both edit `src/a.go`", issues=issues)
+                self.launch_with_lease(dict(env, FSM_FAKE_PQ_UPDATE_FAIL="In Progress"))
+                rc, out = self.finish()
+                self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+                self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+                self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                                 [[905]])
+
+    def test_a_mix_holds_on_the_ordering_dependency_and_still_notes_the_overlap(self):
+        self.with_dependencies("- #901 — file-conflict: both edit `src/a.go`\n- #902",
+                               issues={901: ("OPEN", ""), 902: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assert_dependency_hold(out, "dependency_open", [902])
+        self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                         [[901]])
+
+    def test_a_dependency_state_that_cannot_be_read_defers_the_owner(self):
+        for env, deps, issues in (({}, "- #905", {}),                      # no such issue or PR
+                                  ({"FSM_FAKE_GH_FAIL": "issue-batch"}, "- #901", {901: ("CLOSED", "")})):
+            with self.subTest(env=env):
+                import shutil
+                for d in list(self.f.runs.iterdir()) if self.f.runs.exists() else []:
+                    shutil.rmtree(d)
+                self.f.log.write_text("") if self.f.log.exists() else None
+                self.with_dependencies(deps, issues=issues)
+                self.launch_with_lease(env)
+                rc, out = self.finish()
+                self.assertEqual(rc, 0, out)
+                self.assert_dependency_hold(out, "dependency_unknown", [int(deps[3:])])
+
+    def test_a_dependency_cycle_or_a_dependency_on_itself_defers_the_owner(self):
+        for deps, issues, blocked, cycle in (
+                ("- #901", {901: ("OPEN", "## Dependencies\n- #900\n")}, [901], [900, 901, 900]),
+                ("- #900", {}, [900], [900, 900])):
+            with self.subTest(deps=deps):
+                import shutil
+                for d in list(self.f.runs.iterdir()) if self.f.runs.exists() else []:
+                    shutil.rmtree(d)
+                self.f.log.write_text("") if self.f.log.exists() else None
+                self.with_dependencies(deps, issues=issues)
+                self.launch_with_lease({})
+                rc, out = self.finish()
+                self.assertEqual(rc, 0, out)
+                self.assert_dependency_hold(out, "dependency_cycle", blocked, cycle)
+
+    def test_a_dependency_check_that_fails_is_dependency_unknown(self):
+        """The check cannot run (here: the preflight cannot be loaded): the
+        gate holds, it never lets the owner start."""
+        from types import SimpleNamespace
+        logged = []
+        me = SimpleNamespace(epic=900, log=logged.append,
+                             svc=SimpleNamespace(tooling_root=str(self.f.root / "no-tooling"),
+                                                 board=SimpleNamespace(get_item=lambda i: None)))
+        hold = epic.EpicSupervisor.dependency_hold(me, "## Dependencies\n- #901\n")
+        self.assertEqual(hold["reason"], "dependency_unknown")
+        self.assertTrue(any(line.startswith("dependencies: ") for line in logged))
 
     def test_a_blocked_write_that_fails_does_not_change_the_end_of_the_run(self):
         self.f.plan({"owner": [[{"op": "out", "name": "blocked.md", "content": "stop\n"}]]})

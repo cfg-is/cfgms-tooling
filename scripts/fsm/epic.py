@@ -517,6 +517,37 @@ class EpicSupervisor(sup.Supervisor):
                 return f"run {r.get('run_id')}"
         return None
 
+    def dependency_hold(self, body):
+        """None, or the hold of the issue's `## Dependencies` section: the
+        preflight's own owner_dependency_hold over the states that its
+        resolve_dependency_states reads (the story dispatch decides with the
+        same dependency_blockers), so there is one rule. A file-conflict
+        dependency is no hold, whatever its state (open or not read): a
+        `file_overlap_with` note records it. A draft dependency
+        is resolved through the board service. Fails closed: a preflight
+        that cannot be loaded or a read that fails is dependency_unknown."""
+        try:
+            pf = sup._load_preflight(self.svc.tooling_root)
+            story = pf.parse_story({"body": body or "", "number": self.epic})
+            degraded = []
+            states, drafts, bodies = pf.resolve_dependency_states(
+                [story], degraded, get_item=self.svc.board.get_item)
+            for line in degraded:
+                self.log(f"dependencies: {line}"[:400])
+            # a file-conflict dependency is no hold (open or unknown): recorded only
+            overlap = pf.owner_file_overlap(story, states)
+            if overlap:
+                self.run.append("note", file_overlap_with=overlap)
+                self.log("dependencies: file overlap only with "
+                         + ", ".join(f"#{n}" for n in overlap) + " (no hold)")
+            return pf.owner_dependency_hold(self.epic, story, states, drafts, bodies)
+        except subprocess.TimeoutExpired:
+            raise
+        except Exception as exc:
+            self.log(f"dependencies: {type(exc).__name__}: {str(exc)[:300]}")
+            return {"reason": "dependency_unknown", "blocked_by": [],
+                    "dependency_detail": "the dependency check failed"}
+
     def note_once(self, key, **fields):
         if key not in self._noted:
             self._noted.add(key)
@@ -629,6 +660,14 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("epic_item_unreadable")
         if item.get("issue_num") not in (None, self.epic):
             raise sup.Refused("item_mismatch")
+        # An open dependency: the owner would build on code that is not on
+        # develop yet. The preflight holds such an issue too; its list can be
+        # stale, so the same check runs here (EPIC-DESIGN.md §9).
+        hold = self.github_gate("dependencies", self.dependency_hold, item.get("body", ""))
+        if hold:
+            self.run.append("note", dependency_hold=hold)
+            self.log(f"dependencies: {hold['reason']}: {hold.get('dependency_detail', '')}"[:400])
+            raise sup.Refused(hold["reason"], deferred=True)
         for name in ("canon_dir", "memory_dir"):
             d = p.get(name)
             if not d or not os.path.isabs(d) or os.path.islink(d) or not os.path.isdir(d):
