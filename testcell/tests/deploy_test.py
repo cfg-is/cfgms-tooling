@@ -36,7 +36,11 @@ NOW = datetime.now(timezone.utc)
 
 
 def iso(age_s):
-    return (datetime.now(timezone.utc) - timedelta(seconds=age_s)).strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
+    # Whole seconds, one second earlier, then a fixed fraction: the stamp is never
+    # later than now - age_s, so the age the check computes is never below age_s
+    # (strftime drops microseconds, and the fraction alone could add up to 0.9 s).
+    t = (datetime.now(timezone.utc) - timedelta(seconds=age_s + 1)).replace(microsecond=0)
+    return t.strftime("%Y-%m-%dT%H:%M:%S.123456789Z")
 
 
 def entry(sid, connection="connected", status="active", age=5, host="vhost-1"):
@@ -588,6 +592,22 @@ class StewardsTest(Base):
         self.comp.write_text(json.dumps(dict(BASE, real_stewards=["steward-a,steward-b"])), encoding="utf-8")
         rc, _, _ = self.run_cli("deploy", "stewards", "--composition", str(self.comp))
         self.assertEqual(rc, 2, "an ID that would widen the selector is refused at load")
+
+
+
+class CleanDetailTest(unittest.TestCase):
+    def test_an_undeclared_id_split_by_a_control_character_is_redacted_whole(self):
+        for raw in ("failed for steward-\nzzz-secret", "failed for steward-9\x1b99-zzz",
+                    "failed for steward-999\x00-zzz", f"failed for {UNDECLARED}"):
+            out = realstewards.clean_detail(raw, {A})
+            self.assertNotIn("zzz", out, raw)
+            self.assertIn("steward-<undeclared>", out, raw)
+
+    def test_a_declared_id_and_plain_text_pass_through(self):
+        self.assertEqual(realstewards.clean_detail(f"lost {A} now", {A}), f"lost {A} now")
+        # A control character between a declared ID and the next word joins them; the
+        # joined token is not declared, so it is redacted (the safe side).
+        self.assertEqual(realstewards.clean_detail(f"lost {A}\tnow", {A}), "lost steward-<undeclared>")
 
 
 if __name__ == "__main__":
