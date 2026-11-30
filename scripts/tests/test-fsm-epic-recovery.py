@@ -23,7 +23,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, git  # noqa: E402,F401
-from fsm_epiclib import EpicCase, DONE, PRIVATE, submit, write  # noqa: E402,F401
+from fsm_epiclib import EpicCase, DONE, EPIC_BODY, PRIVATE, submit, write  # noqa: E402,F401
 
 import epic  # noqa: E402,F401
 import owner as O  # noqa: E402,F401
@@ -154,6 +154,33 @@ class TestRestart(EpicCase):
         # the board: written one time, at the first launch. The resume does
         # not write In Progress again (a person can have moved the item).
         self.assertEqual(self.board_writes(), ["In Progress"])
+
+    def test_an_issue_edit_after_launch_does_not_widen_the_allowance_at_resume(self):
+        self.f.plan({"owner": [
+            [write("src/a.go", "package src\n"), submit(1)],
+            [write("go.sum", "example.com/z v1 h1:x\n"), submit(2, expect=1), DONE],
+            [DONE], [DONE],
+        ]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.wait_for("the end of turn 1", lambda: self.recs("owner_turn_end"))
+        self.proc.send_signal(signal.SIGTERM)
+        rc, out = self.finish()
+        self.assertEqual(rc, 75, out)
+        run_id = self.run_dir.name
+        # someone edits the issue while the run is stopped
+        self.f.add_issue(900, "Epic: hello",
+                         EPIC_BODY + "- `go.sum`\n\n## Files In Scope\n- `go.sum`\n")
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal", "epic"]
+        self.f.gh(st)
+        self.merge(pr)
+        self.launch("resume", run_id)
+        self.finish()
+        rej = (self.run_dir / "context" / "slices" / "2" / "rejected.md").read_text()
+        self.assertIn("`go.sum`: " + epic.PROTECTED_REASON, rej)
+        session = json.loads((self.run_dir / "context" / "session.json").read_text())
+        self.assertEqual(session["protected_paths"], ["go.mod"])
 
     def test_a_lost_container_is_started_again_and_the_owner_is_told(self):
         pr = self.stop_while_waiting()

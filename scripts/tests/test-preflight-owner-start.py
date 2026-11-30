@@ -46,6 +46,14 @@ def _item(n):
     return {"number": n, "title": f"epic {n}", "item_id": f"PVTI_item{n}"}
 
 
+def _ready_parsed(pf, nums, deps="None"):
+    """The parsed Ready items main() gives apply_owner_epics: an open epic
+    with a `## Dependencies` section of `deps` for each number."""
+    return [pf.parse_story({"number": n, "title": f"epic {n}", "state": "OPEN",
+                            "body": f"## Dependencies\n{deps}\n", "labels": [{"name": "epic"}]})
+            for n in nums]
+
+
 def _board(ready=(), **other):
     state = {"drafts": [], "ready": [_item(n) for n in ready], "fix_cycle": [],
              "in_progress": [], "failed": [], "blocked": []}
@@ -474,7 +482,8 @@ class OwnerStartWiring(unittest.TestCase):
     def apply(self, epics=(7,), ready=(7,), code_health=None):
         out = {"epics_undecomposed": [_epic(n) for n in epics], "pipeline_state": _board(ready=ready)}
         reasons = []
-        lease_rows, runs, self.active = self.pf.apply_owner_epics(out, code_health or {"ok": True}, reasons)
+        lease_rows, runs, self.active = self.pf.apply_owner_epics(
+            out, code_health or {"ok": True}, reasons, ready_parsed=_ready_parsed(self.pf, ready))
         recs = [(r["number"], r["action"], r["reason"]) for r in out["owner_start_recommendations"]]
         return out, recs, reasons, lease_rows
 
@@ -561,12 +570,12 @@ class OwnerStartWiring(unittest.TestCase):
     def test_the_capacity_snapshot_bounds_the_starts(self):
         out = {"epics_undecomposed": [_epic(n) for n in (7, 8, 9)], "pipeline_state": _board(ready=(7, 8, 9)),
                "capacity": {"available": True, "free_slots": 3, "raw_free_slots": 4}}
-        self.pf.apply_owner_epics(out, {"ok": True}, [])
+        self.pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=_ready_parsed(self.pf, (7, 8, 9)))
         self.assertEqual([(r["number"], r["action"], r["reason"]) for r in out["owner_start_recommendations"]],
                          [(7, "start", "ready"), (8, "hold", "resources"), (9, "hold", "resources")])
         out = {"epics_undecomposed": [_epic(n) for n in (7, 8, 9)], "pipeline_state": _board(ready=(7, 8, 9)),
                "capacity": {"available": None}}           # no capacity data: not held for it
-        self.pf.apply_owner_epics(out, {"ok": True}, [])
+        self.pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=_ready_parsed(self.pf, (7, 8, 9)))
         self.assertEqual([r["action"] for r in out["owner_start_recommendations"]], ["start"] * 3)
 
     def test_the_limit_is_read_from_the_environment(self):
@@ -584,6 +593,266 @@ class OwnerStartWiring(unittest.TestCase):
         self.assertEqual(summary["owner_start_recommendations"], out["owner_start_recommendations"])
         self.assertEqual([r["action"] for r in summary["owner_start_recommendations"]],
                          ["start", "start", "hold"])
+
+def _deps_issue(n, deps, labels=("internal",)):
+    """An open issue whose `## Dependencies` section is `deps`."""
+    return {"number": n, "title": f"issue {n}", "state": "OPEN",
+            "body": f"## Goal\nx\n\n## Dependencies\n{deps}\n",
+            "labels": [{"name": l} for l in labels]}
+
+
+class OwnerDependencyHold(unittest.TestCase):
+    """owner_dependency_hold: the story dispatch's dependency decision
+    (dependency_blockers) applied to an owner start."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+
+    def hold(self, deps, states=None, drafts=None, bodies=None, n=44):
+        story = self.pf.parse_story(_deps_issue(n, deps))
+        return self.pf.owner_dependency_hold(n, story, states or {}, drafts, bodies)
+
+    def test_no_dependency_or_satisfied_ones_do_not_hold(self):
+        self.assertIsNone(self.hold("None"))
+        self.assertIsNone(self.hold("None."))
+        self.assertIsNone(self.hold("- #50", {50: "CLOSED"}))
+        # a merged pull request named beside its issue
+        self.assertIsNone(self.hold("- #50 (merged PR #51)", {50: "CLOSED", 51: "MERGED"}))
+        story = self.pf.parse_story({"number": 44, "body": "## Goal\nno section\n", "state": "OPEN"})
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {}))
+
+    def test_an_open_dependency_holds_and_names_it(self):
+        self.assertEqual(self.hold("- #50\n- #52", {50: "OPEN", 52: "CLOSED"}),
+                         {"reason": "dependency_open", "blocked_by": [50], "dependency_detail": "#50(OPEN)"})
+        # an open pull request, and a closed one that did not merge (CLOSED, as the story flow reads it)
+        self.assertEqual(self.hold("- #60", {60: "OPEN"})["blocked_by"], [60])
+        self.assertIsNone(self.hold("- #61", {61: "CLOSED"}))
+
+    def test_a_number_in_a_negated_sentence_holds_as_in_the_story_flow(self):
+        self.assertEqual(self.hold("#50 is a sibling, not a dependency.", {50: "OPEN"})["reason"],
+                         "dependency_open")
+
+    def test_a_state_that_was_not_read_is_dependency_unknown(self):
+        for states in ({}, {50: "UNKNOWN"}):
+            with self.subTest(states=states):
+                h = self.hold("- #50", states)
+                self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_unknown", [50]))
+        # one known open and one unknown: the known open one is the reason
+        h = self.hold("- #50\n- #51", {50: "UNKNOWN", 51: "OPEN"})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [50, 51]))
+        # the issue body was not read at all
+        self.assertEqual(self.pf.owner_dependency_hold(44, None, {})["reason"], "dependency_unknown")
+
+    def test_draft_dependencies_hold_as_in_the_story_flow(self):
+        d = "PVTI_kwDOAbCdEf0123"
+        h = self.hold(f"- {d}", drafts={d: {"issue_num": None, "status": "Draft"}})
+        self.assertEqual((h["reason"], h["blocked_by"], h["blocked_by_drafts"]), ("dependency_open", [], [d]))
+        h = self.hold(f"- {d}", drafts={})                                    # not resolved
+        self.assertEqual((h["reason"], h["blocked_by_drafts"]), ("dependency_unknown", [d]))
+        h = self.hold(f"- {d}", {70: "OPEN"}, drafts={d: {"issue_num": 70, "status": "Ready"}})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [70]))
+        self.assertIsNone(self.hold(f"- {d}", {70: "CLOSED"}, drafts={d: {"issue_num": 70, "status": "Done"}}))
+
+    def test_a_cycle_or_a_dependency_on_itself_is_dependency_cycle(self):
+        bodies = {50: _deps_issue(50, "- #44")}
+        h = self.hold("- #50", {50: "OPEN"}, bodies=bodies)
+        self.assertEqual((h["reason"], h["blocked_by"], h["cycle"]), ("dependency_cycle", [50], [44, 50, 44]))
+        self.assertIn("#44 -> #50 -> #44", h["dependency_detail"])
+        # three issues: 44 -> 50 -> 51 -> 44
+        bodies = {50: _deps_issue(50, "- #51"), 51: _deps_issue(51, "- #44")}
+        self.assertEqual(self.hold("- #50", {50: "OPEN"}, bodies=bodies)["cycle"], [44, 50, 51, 44])
+        h = self.hold("- #44")
+        self.assertEqual((h["reason"], h["blocked_by"], h["cycle"]), ("dependency_cycle", [44], [44, 44]))
+        # a CLOSED dependency ends no cycle (it is satisfied)
+        self.assertIsNone(self.hold("- #50", {50: "CLOSED"}, bodies={50: _deps_issue(50, "- #44")}))
+
+    def test_the_self_reference_does_not_change_the_story_dispatch(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #44"))
+        self.assertEqual((story["deps_parsed"], story["self_dep"]), ([], True))
+        story["item_id"] = "PVTI_item44"
+        (rec,) = self.pf.compute_dispatch_recommendations([story], [], {})
+        self.assertEqual(rec["action"], "dispatch")
+
+
+class FileConflictDependencies(unittest.TestCase):
+    """A file-conflict dependency (`- #NNN — file-conflict: ...`, as
+    techlead.md writes it) does not hold an owner start; the entry carries
+    it as `file_overlap_with`. The marker match is strict."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+
+    def marked(self, deps):
+        return self.pf.parse_story(_deps_issue(44, deps))["file_conflict_deps"]
+
+    def test_the_tech_lead_form_is_marked_in_any_case(self):
+        for line in ("- #50 — file-conflict: both stories edit `pkg/a.go`",
+                     "- #50 - file-conflict: both edit pkg/a.go", "#50 – File-Conflict",
+                     "* #50: FILE-CONFLICT", "- #50 -- file-conflict"):
+            with self.subTest(line=line):
+                self.assertEqual(self.marked(line), [50])
+
+    def test_prose_does_not_switch_an_ordering_dependency_off(self):
+        for deps in (
+                "- #50\n  file-conflict: both edit pkg/a.go",            # marker on another line
+                "- #50 — needs the API\n- #50 — file-conflict: a.go",     # the number also unmarked
+                "- #50 — file-conflict: a.go\n- #50 — needs the API",     # ... in either order
+                "- #50, #51 — file-conflict: a.go",                        # two numbers, one marker
+                "- #50 — file-conflict: overlaps #51",                     # a second number in the reason
+                "- #50 is not a file-conflict; it builds the API",         # negated sentence
+                "- #50 — not a file-conflict: it builds the API",
+                "- #50 — file-conflict is not why; it builds the API",
+                "- #50 — file-conflicts: a.go",                             # not the exact word
+                "- #50 — file conflict: a.go",
+                "> Concurrent-edit note: #50 is a file-conflict-only dependency"):
+            with self.subTest(deps=deps):
+                self.assertEqual(self.marked(deps), [])
+        # the other numbers of these sections hold as before
+        story = self.pf.parse_story(_deps_issue(44, "- #50, #51 — file-conflict: a.go"))
+        h = self.pf.owner_dependency_hold(44, story, {50: "OPEN", 51: "OPEN"})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [50, 51]))
+
+    def test_an_open_file_conflict_dependency_is_no_hold_but_is_reported(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: both edit a.go\n- #52"))
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {50: "OPEN", 52: "CLOSED"}))
+        self.assertEqual(self.pf.owner_file_overlap(story, {50: "OPEN", 52: "CLOSED"}), [50])
+        # closed: nothing to report
+        self.assertEqual(self.pf.owner_file_overlap(story, {50: "CLOSED"}), [])
+        # an ordering dependency beside it still holds, and the overlap is still reported
+        h = self.pf.owner_dependency_hold(44, story, {50: "OPEN", 52: "OPEN"})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_open", [52]))
+        # its state not read: still no hold, and it is reported
+        for states in ({52: "CLOSED"}, {50: "UNKNOWN", 52: "CLOSED"}):
+            with self.subTest(states=states):
+                self.assertIsNone(self.pf.owner_dependency_hold(44, story, states))
+                self.assertEqual(self.pf.owner_file_overlap(story, states), [50])
+        # an unread ordering dependency beside it holds as dependency_unknown, on that one only
+        h = self.pf.owner_dependency_hold(44, story, {})
+        self.assertEqual((h["reason"], h["blocked_by"]), ("dependency_unknown", [52]))
+
+    def test_only_file_conflict_dependencies_give_no_hold(self):
+        story = self.pf.parse_story(_deps_issue(
+            44, "- #50 — file-conflict: a.go\n- #51 - file-conflict: b.go"))
+        self.assertEqual(story["file_conflict_deps"], [50, 51])
+        for states in ({50: "OPEN", 51: "OPEN"}, {50: "OPEN"}, {}):
+            with self.subTest(states=states):
+                self.assertIsNone(self.pf.owner_dependency_hold(44, story, states))
+                self.assertEqual(self.pf.owner_file_overlap(story, states),
+                                 sorted(n for n in (50, 51) if states.get(n) != "CLOSED"))
+
+    def test_a_file_conflict_line_naming_the_issue_itself_is_no_cycle(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #44 — file-conflict: a.go"))
+        self.assertFalse(story["self_dep"])
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {}))
+        story = self.pf.parse_story(_deps_issue(44, "- #44"))
+        self.assertEqual(self.pf.owner_dependency_hold(44, story, {})["reason"], "dependency_cycle")
+
+    def test_the_story_dispatch_still_holds_on_it(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: a.go"))
+        story["item_id"] = "PVTI_item44"
+        (rec,) = self.pf.compute_dispatch_recommendations([story], [], {50: "OPEN"})
+        self.assertEqual((rec["action"], rec["reason"]), ("hold", "deps not closed: #50(OPEN)"))
+
+    def test_file_conflict_edges_make_no_cycle(self):
+        story = self.pf.parse_story(_deps_issue(44, "- #50 — file-conflict: a.go"))
+        bodies = {50: _deps_issue(50, "- #44 — file-conflict: a.go")}
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {50: "OPEN"}, dep_bodies=bodies))
+        # an ordering edge back: still no cycle through the file-conflict edge
+        bodies = {50: _deps_issue(50, "- #44")}
+        self.assertIsNone(self.pf.owner_dependency_hold(44, story, {50: "OPEN"}, dep_bodies=bodies))
+        # a longer ring made only of file-conflict edges: 44 -> 50 -> 51 -> 44
+        bodies = {50: _deps_issue(50, "- #51 — file-conflict: a.go"),
+                  51: _deps_issue(51, "- #44 — file-conflict: a.go")}
+        self.assertIsNone(self.pf.dependency_cycle(44, story, {50: "OPEN", 51: "OPEN"}, bodies))
+        # the same ring with ordering edges is a cycle
+        ring = self.pf.parse_story(_deps_issue(44, "- #50"))
+        bodies = {50: _deps_issue(50, "- #51"), 51: _deps_issue(51, "- #44")}
+        self.assertEqual(self.pf.dependency_cycle(44, ring, {50: "OPEN", 51: "OPEN"}, bodies), [44, 50, 51, 44])
+
+    def test_the_entry_carries_file_overlap_with_whatever_the_action(self):
+        epic7 = self.pf.parse_story(_deps_issue(7, "- #50 — file-conflict: a.go", labels=("epic",)))
+        epic8 = self.pf.parse_story(_deps_issue(8, "- #50 — file-conflict: a.go\n- #51", labels=("epic",)))
+        pf = self.pf
+        pf.load_owner_holders = lambda reasons: ([], [], False)
+        out = {"epics_undecomposed": [_epic(7), _epic(8)], "pipeline_state": _board(ready=[7, 8])}
+        pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=[epic7, epic8],
+                             dependencies=({50: "OPEN", 51: "OPEN"}, {}, {}))
+        got = {r["number"]: (r["action"], r["reason"], r.get("file_overlap_with"))
+               for r in out["owner_start_recommendations"]}
+        self.assertEqual(got, {7: ("start", "ready", [50]), 8: ("hold", "dependency_open", [50])})
+
+
+class OwnerStartDependencies(unittest.TestCase):
+    """The hold-reason order of compute_owner_start_recommendations around
+    the dependency reasons, and apply_owner_epics for both kinds."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+        self.open = {"reason": "dependency_open", "blocked_by": [50], "dependency_detail": "#50(OPEN)"}
+
+    def rec(self, cands, board, holds, **kw):
+        return [(r["number"], r["action"], r["reason"])
+                for r in self.pf.compute_owner_start_recommendations(cands, board, [], [],
+                                                                     dependency_holds=holds, **kw)]
+
+    def test_dependency_open_wins_over_the_host_reasons(self):
+        for kw in ({"develop_broken": True}, {"holders_unknown": True}, {"limit": 0},
+                   {"limit": self.pf.OWNER_LIMIT_INVALID}, {"free_slots": 0}):
+            with self.subTest(kw=kw):
+                self.assertEqual(self.rec([_epic(7)], _board(ready=[7]), {7: self.open}, **kw),
+                                 [(7, "hold", "dependency_open")])
+
+    def test_the_reasons_of_the_issue_or_its_item_win_over_dependency_open(self):
+        cands = [dict(_epic(7), hold_reason="not_internal", kind="issue"),
+                 dict(_epic(8), hold_reason="parent_unknown", kind="issue"), _epic(9), _epic(10)]
+        holds = {n: self.open for n in (7, 8, 9, 10)}
+        self.assertEqual(self.rec(cands, _board(ready=[7, 8], drafts=[9]), holds),
+                         [(7, "hold", "not_internal"), (8, "hold", "parent_unknown"),
+                          (9, "hold", "not_ready"), (10, "hold", "no_project_item")])
+
+    def test_the_entry_carries_the_blocking_numbers_and_takes_no_start_slot(self):
+        recs = self.pf.compute_owner_start_recommendations(
+            [_epic(7), _epic(8)], _board(ready=[7, 8]), [], [], free_slots=2,
+            dependency_holds={7: self.open, 8: None})
+        self.assertEqual(recs[0], {"number": 7, "title": "epic 7", "kind": "epic", "item_id": "PVTI_item7",
+                                   "action": "hold", "reason": "dependency_open", "blocked_by": [50],
+                                   "dependency_detail": "#50(OPEN)"})
+        self.assertEqual((recs[1]["action"], recs[1]["reason"]), ("start", "ready"))
+
+    def test_a_candidate_missing_from_the_holds_is_dependency_unknown(self):
+        self.assertEqual(self.rec([_epic(7)], _board(ready=[7]), {}), [(7, "hold", "dependency_unknown")])
+        self.assertEqual(self.rec([_epic(7)], _board(ready=[7]), {7: None}), [(7, "start", "ready")])
+
+    def test_apply_owner_epics_holds_an_epic_and_a_plain_issue_on_an_open_dependency(self):
+        epic7 = self.pf.parse_story(_deps_issue(7, "- #50", labels=("epic",)))
+        plain44 = self.pf.parse_story(_deps_issue(44, "- #50"))
+        plain45 = self.pf.parse_story(_deps_issue(45, "None"))
+        for st in (epic7, plain44, plain45):
+            st["item_id"] = f"PVTI_item{st['number']}"
+        none = {"parent": None, "sub_issues_total": 0}
+        pf = self.pf
+        pf.load_owner_holders = lambda reasons: ([], [], False)
+        out = {"epics_undecomposed": [_epic(7)], "pipeline_state": _board(ready=[7, 44, 45])}
+        pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=[epic7, plain44, plain45],
+                             parents={44: none, 45: none},
+                             dependencies=({50: "OPEN"}, {}, {}))
+        got = {r["number"]: (r["kind"], r["action"], r["reason"], r.get("blocked_by"))
+               for r in out["owner_start_recommendations"]}
+        self.assertEqual(got, {7: ("epic", "hold", "dependency_open", [50]),
+                               44: ("issue", "hold", "dependency_open", [50]),
+                               45: ("issue", "start", "ready", None)})
+        # both candidates of a cycle are held, each naming the cycle
+        a = self.pf.parse_story(_deps_issue(44, "- #45"))
+        b = self.pf.parse_story(_deps_issue(45, "- #44"))
+        for st in (a, b):
+            st["item_id"] = f"PVTI_item{st['number']}"
+        out = {"pipeline_state": _board(ready=[44, 45])}
+        bodies = {44: _deps_issue(44, "- #45"), 45: _deps_issue(45, "- #44")}
+        pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=[a, b], parents={44: none, 45: none},
+                             dependencies=({44: "OPEN", 45: "OPEN"}, {}, bodies))
+        self.assertEqual([(r["number"], r["reason"], r["cycle"]) for r in out["owner_start_recommendations"]],
+                         [(44, "dependency_cycle", [44, 45, 44]), (45, "dependency_cycle", [45, 44, 45])])
+
 
 if __name__ == "__main__":
     unittest.main()

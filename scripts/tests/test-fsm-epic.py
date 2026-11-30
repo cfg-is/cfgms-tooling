@@ -21,11 +21,43 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, git  # noqa: E402,F401
-from fsm_epiclib import EpicCase, EpicRunCase, DONE, PRIVATE, submit, write  # noqa: E402,F401
+from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, TOOLING, git  # noqa: E402,F401
+from fsm_epiclib import EpicCase, EpicRunCase, DONE, EPIC_BODY, PRIVATE, submit, write  # noqa: E402,F401
 
 import epic  # noqa: E402,F401
 import owner as O  # noqa: E402,F401
+import snapshot  # noqa: E402
+import supervisor  # noqa: E402
+
+#: A story-shaped issue (create-story, create-fix-issue, a pin issue): its
+#: files are under Files In Scope, and it has no Protected Paths section.
+#: Files In Scope unlocks only the root dependency manifests: `Makefile` and
+#: `.claude/settings.json` listed here stay refused.
+STORY_BODY = """## Summary
+Bump a dependency pin.
+
+## Files In Scope
+- `go.mod`
+- `go.sum`
+- `src/a.go`
+- `Makefile`
+- `.claude/settings.json`
+"""
+
+#: Protected paths that are not dependency manifests: Files In Scope never
+#: unlocks them; only `## Protected Paths` does.
+RULE_PATHS = (".claude/settings.json", ".claude/agents/owner.md", ".claude/hooks/x.sh",
+              ".github/workflows/ci.yml", "Makefile", "scripts/complexity/manifest.json")
+#: The root dependency manifests: Files In Scope unlocks exactly these.
+MANIFESTS = ("go.mod", "go.sum", "web/package.json", "web/package-lock.json")
+
+
+def _section(name, paths):
+    return f"## {name}\n" + "".join(f"- `{p}`\n" for p in paths)
+
+
+def _added(path):
+    return snapshot.Entry("000000", "100644", "0" * 40, "3" * 40, "A", path)
 
 
 class TestEpicRun(EpicRunCase):
@@ -343,6 +375,51 @@ class TestRefusals(EpicCase):
         self.assertEqual(self.recs("transition")[-1]["reason"], "owner_idle")
         self.assertEqual(self.f.gh()["prs"], [])
         self.assertEqual(self.f.remote_head("feature/epic-900-slice-1"), "")
+
+    def test_files_in_scope_of_a_story_shaped_issue_allows_its_protected_paths(self):
+        """Owner run epic-6512 (a pin issue) was refused for go.mod and go.sum,
+        which its body listed under Files In Scope, not Protected Paths."""
+        self.f.add_issue(900, "deps: bump a pin", STORY_BODY)
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal"]
+        self.f.gh(st)
+        self.f.plan({"owner": [
+            [write("go.mod", "module example.com/y\n"), write("go.sum", "example.com/z v1 h1:x\n"),
+             write("Makefile", "all:\n\t@echo owned\n"),
+             write(".claude/settings.json", "{}\n"), submit(1, expect=1)],
+            [],
+        ]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        # only the protected paths the run unlocked: not src/a.go (not
+        # protected), not Makefile or .claude/settings.json (listed, but Files
+        # In Scope unlocks only the dependency manifests)
+        session = json.loads((self.run_dir / "context" / "session.json").read_text())
+        self.assertEqual(session["protected_paths"], ["go.mod", "go.sum"])
+        rej = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("`Makefile`: " + epic.PROTECTED_REASON, rej)
+        self.assertIn("`.claude/settings.json`: " + epic.PROTECTED_REASON, rej)
+        self.assertNotIn("go.mod", rej)                             # a manifest: allowed
+        self.assertNotIn("go.sum", rej)
+
+    def test_a_pin_slice_listed_in_files_in_scope_is_published(self):
+        self.f.add_issue(900, "deps: bump a pin", STORY_BODY)
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal"]
+        self.f.gh(st)
+        self.f.plan({"owner": [
+            [write("go.mod", "module example.com/y\n"), write("go.sum", "example.com/z v1 h1:x\n"),
+             submit(1)],
+            [DONE],
+        ]})
+        self.launch()
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        head = self.recs("slice_published")[-1]["sha"]
+        self.assertIn("example.com/y", self.f.remote_show(head, "go.mod"))
+        self.assertIn("h1:x", self.f.remote_show(head, "go.sum"))
 
     def test_a_refused_login_ends_the_run_after_one_turn(self):
         self.f.plan({"owner": [[], []], "owner_login_refused": [0]})
@@ -735,6 +812,144 @@ class TestRefusals(EpicCase):
                 self.assertEqual(rc, 0, out)
                 self.assert_story_in_flight(out, f"run {name}")
 
+    # --- ## Dependencies: the launch gate holds as the preflight does --------
+    def with_dependencies(self, deps, issues=None, prs=None):
+        """Issue 900 (the spec the run reads from its project item) gets a
+        `## Dependencies` section of `deps`; `issues` / `prs` are other
+        fixture issues and PRs: {number: (state, body)}."""
+        self.f.add_issue(900, "Epic: hello", EPIC_BODY + f"\n## Dependencies\n{deps}\n")
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal"]
+        for n, (state, body) in (issues or {}).items():
+            st["issues"][str(n)] = {"title": f"issue {n}", "body": body, "state": state}
+        for n, state in (prs or {}).items():
+            st["prs"].append({"number": n, "headRefName": f"feature/x-{n}", "title": f"pr {n}",
+                              "body": "", "state": state, "author": {"login": "dev"}, "comments": []})
+        self.f.gh(st)
+
+    def assert_dependency_hold(self, out, reason, blocked_by, cycle=None):
+        self.assertIn(f"DISPATCH_DEFERRED:epic-900:{reason}", out)
+        self.assertEqual(self.f.path_states(self.run_dir.name), [("PREPARE", "gate_refused", "REFUSED")])
+        self.assertEqual(self.f.records("docker-owner-start"), [])
+        self.assertEqual(self.board_writes(), [])        # the item stays Ready: tried again
+        self.assertEqual(self.label_posts(), [])
+        (hold,) = [r["dependency_hold"] for r in self.recs("note") if "dependency_hold" in r]
+        self.assertEqual((hold["reason"], hold["blocked_by"], hold.get("cycle")), (reason, blocked_by, cycle))
+        self.assertTrue(any(r.get("refused_deferred") for r in self.recs("note")))
+
+    def test_an_open_dependency_defers_the_owner(self):
+        self.with_dependencies("- #901", issues={901: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assert_dependency_hold(out, "dependency_open", [901])
+
+    def test_a_number_in_a_negated_sentence_holds_as_in_the_story_flow(self):
+        self.with_dependencies("#901 is a sibling, not a dependency.", issues={901: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assert_dependency_hold(out, "dependency_open", [901])
+
+    def test_a_closed_issue_and_a_merged_pull_request_pass_the_gate(self):
+        """The gate lets the run go on: it stops at the board write (made to
+        fail here) after the dependency gate and the label gate."""
+        self.with_dependencies("- #901 (merged PR #950)", issues={901: ("CLOSED", "")}, prs={950: "MERGED"})
+        self.launch_with_lease({"FSM_FAKE_PQ_UPDATE_FAIL": "In Progress"})
+        rc, out = self.finish()
+        self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+        self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+
+    def test_an_open_file_conflict_dependency_does_not_defer_the_owner(self):
+        """`- #901 — file-conflict: ...` while 901 is open: no hold, a
+        `file_overlap_with` note. The run stops at the board write (made to
+        fail here), after the dependency and label gates."""
+        self.with_dependencies("- #901 — file-conflict: both edit `src/a.go`", issues={901: ("OPEN", "")})
+        self.launch_with_lease({"FSM_FAKE_PQ_UPDATE_FAIL": "In Progress"})
+        rc, out = self.finish()
+        self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+        self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+        self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                         [[901]])
+        # the same number without the marker holds
+        import shutil
+        for d in list(self.f.runs.iterdir()):
+            shutil.rmtree(d)
+        self.f.log.write_text("")
+        self.with_dependencies("- #901 is not a file-conflict; it builds the API", issues={901: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assert_dependency_hold(out, "dependency_open", [901])
+
+    def _reset_runs(self):
+        import shutil
+        for d in list(self.f.runs.iterdir()) if self.f.runs.exists() else []:
+            shutil.rmtree(d)
+        self.f.log.write_text("") if self.f.log.exists() else None
+
+    def test_a_file_conflict_dependency_whose_state_cannot_be_read_does_not_defer_the_owner(self):
+        for env, issues in (({}, {}),                                       # no such issue or PR
+                            ({"FSM_FAKE_GH_FAIL": "issue-batch"}, {905: ("OPEN", "")})):
+            with self.subTest(env=env):
+                self._reset_runs()
+                self.with_dependencies("- #905 — file-conflict: both edit `src/a.go`", issues=issues)
+                self.launch_with_lease(dict(env, FSM_FAKE_PQ_UPDATE_FAIL="In Progress"))
+                rc, out = self.finish()
+                self.assertIn("DISPATCH_DEFERRED:epic-900:board_write_failed", out)
+                self.assertEqual([r for r in self.recs("note") if "dependency_hold" in r], [])
+                self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                                 [[905]])
+
+    def test_a_mix_holds_on_the_ordering_dependency_and_still_notes_the_overlap(self):
+        self.with_dependencies("- #901 — file-conflict: both edit `src/a.go`\n- #902",
+                               issues={901: ("OPEN", ""), 902: ("OPEN", "")})
+        self.launch_with_lease({})
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assert_dependency_hold(out, "dependency_open", [902])
+        self.assertEqual([r["file_overlap_with"] for r in self.recs("note") if "file_overlap_with" in r],
+                         [[901]])
+
+    def test_a_dependency_state_that_cannot_be_read_defers_the_owner(self):
+        for env, deps, issues in (({}, "- #905", {}),                      # no such issue or PR
+                                  ({"FSM_FAKE_GH_FAIL": "issue-batch"}, "- #901", {901: ("CLOSED", "")})):
+            with self.subTest(env=env):
+                import shutil
+                for d in list(self.f.runs.iterdir()) if self.f.runs.exists() else []:
+                    shutil.rmtree(d)
+                self.f.log.write_text("") if self.f.log.exists() else None
+                self.with_dependencies(deps, issues=issues)
+                self.launch_with_lease(env)
+                rc, out = self.finish()
+                self.assertEqual(rc, 0, out)
+                self.assert_dependency_hold(out, "dependency_unknown", [int(deps[3:])])
+
+    def test_a_dependency_cycle_or_a_dependency_on_itself_defers_the_owner(self):
+        for deps, issues, blocked, cycle in (
+                ("- #901", {901: ("OPEN", "## Dependencies\n- #900\n")}, [901], [900, 901, 900]),
+                ("- #900", {}, [900], [900, 900])):
+            with self.subTest(deps=deps):
+                import shutil
+                for d in list(self.f.runs.iterdir()) if self.f.runs.exists() else []:
+                    shutil.rmtree(d)
+                self.f.log.write_text("") if self.f.log.exists() else None
+                self.with_dependencies(deps, issues=issues)
+                self.launch_with_lease({})
+                rc, out = self.finish()
+                self.assertEqual(rc, 0, out)
+                self.assert_dependency_hold(out, "dependency_cycle", blocked, cycle)
+
+    def test_a_dependency_check_that_fails_is_dependency_unknown(self):
+        """The check cannot run (here: the preflight cannot be loaded): the
+        gate holds, it never lets the owner start."""
+        from types import SimpleNamespace
+        logged = []
+        me = SimpleNamespace(epic=900, log=logged.append,
+                             svc=SimpleNamespace(tooling_root=str(self.f.root / "no-tooling"),
+                                                 board=SimpleNamespace(get_item=lambda i: None)))
+        hold = epic.EpicSupervisor.dependency_hold(me, "## Dependencies\n- #901\n")
+        self.assertEqual(hold["reason"], "dependency_unknown")
+        self.assertTrue(any(line.startswith("dependencies: ") for line in logged))
+
     def test_a_blocked_write_that_fails_does_not_change_the_end_of_the_run(self):
         self.f.plan({"owner": [[{"op": "out", "name": "blocked.md", "content": "stop\n"}]]})
         self.launch(env={"FSM_FAKE_PQ_UPDATE_FAIL": "Blocked"})
@@ -853,6 +1068,112 @@ class TestParts(unittest.TestCase):
         self.assertEqual(read([(None, "absent")]), ((None, "absent"), 1))
         self.assertEqual(read([("tok", "ok")]), (("tok", "ok"), 1))
         self.assertGreaterEqual(epic.TOKEN_TIMEOUT_RETRIES, 1)
+
+    def test_the_protected_allowance_is_both_sections_parsed_as_the_story_flow_does(self):
+        def allow(body):
+            return epic.protected_allowlist(str(TOOLING), body)
+        self.assertEqual(allow("## Goal\nx\n\n## Protected Paths\n- `go.mod`\n"), ["go.mod"])
+        self.assertEqual(allow(STORY_BODY), ["go.mod", "go.sum"])
+        both = ("## Protected Paths\n- `go.mod`\n- `Makefile`\n\n"
+                "## Files In Scope\n- `go.sum`\n- `./go.mod`\n- `.github/workflows/ci.yml`\n")
+        self.assertEqual(allow(both), ["Makefile", "go.mod", "go.sum"])   # each path once
+        self.assertEqual(allow("## Goal\nnothing protected\n"), [])
+        self.assertEqual(allow(""), [])
+        # the Files In Scope half is the story flow's own parse, cut to the manifests
+        for body in (STORY_BODY, both):
+            story = supervisor.scope_allowlist(str(TOOLING), body)
+            self.assertTrue(story)
+            for path in story:
+                norm = snapshot.normalize_allow_path(path)
+                if norm in MANIFESTS:
+                    self.assertIn(norm, allow(body))
+        # unprotected paths are not listed: the list is what the run unlocked
+        self.assertEqual(allow("## Protected Paths\n- `src/a.go`\n- `go.mod`\n"), ["go.mod"])
+
+    def test_files_in_scope_unlocks_only_the_root_dependency_manifests(self):
+        self.assertEqual(tuple(snapshot.FILES_IN_SCOPE_UNLOCKS), MANIFESTS)
+        body = _section("Files In Scope", RULE_PATHS + MANIFESTS)
+        # the parser reads every one of them: the limit, not the parser, refuses
+        self.assertEqual(sorted(supervisor.scope_allowlist(str(TOOLING), body)),
+                         sorted(RULE_PATHS + MANIFESTS))
+        allow = epic.protected_allowlist(str(TOOLING), body)
+        self.assertEqual(sorted(allow), sorted(MANIFESTS))
+        got = {v.path: v.reason for v in snapshot.filter_entries(
+            None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
+            protected_reason=epic.PROTECTED_REASON)}
+        self.assertEqual(got, {p: epic.PROTECTED_REASON for p in RULE_PATHS})
+        # `./go.mod` is go.mod; a go.mod in another directory is not protected
+        # at all (PROTECTED_GLOBS names the root one), so it is not listed
+        self.assertEqual(epic.protected_allowlist(
+            str(TOOLING), _section("Files In Scope", ["./go.mod", "./web/package.json", "sub/go.mod"])),
+            ["go.mod", "web/package.json"])
+        self.assertFalse(snapshot.is_protected("sub/go.mod", snapshot.PROTECTED_GLOBS))
+        # a gate script is unlocked by Protected Paths only
+        gate = ["scripts/check-x.sh"]
+        self.assertEqual(epic.protected_allowlist(
+            str(TOOLING), _section("Files In Scope", gate), extra_protected=gate), [])
+        self.assertEqual(epic.protected_allowlist(
+            str(TOOLING), _section("Protected Paths", gate), extra_protected=gate), gate)
+
+    def test_protected_paths_still_unlocks_every_listed_protected_path(self):
+        body = _section("Protected Paths", RULE_PATHS + MANIFESTS)
+        allow = epic.protected_allowlist(str(TOOLING), body)
+        self.assertEqual(sorted(allow), sorted(RULE_PATHS + MANIFESTS))
+        self.assertEqual(snapshot.filter_entries(
+            None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
+            protected_reason=epic.PROTECTED_REASON), [])
+
+    def test_some_protected_paths_can_never_be_unlocked_and_a_bare_root_path_is_not_read(self):
+        never = (".gitignore", ".gitattributes", ".gitmodules", "CODEOWNERS", "docs/CODEOWNERS")
+        for name in ("Protected Paths", "Files In Scope"):
+            self.assertEqual(epic.protected_allowlist(str(TOOLING), _section(name, never)), [])
+            # without backticks a root file name is not read
+            self.assertEqual(epic.protected_allowlist(
+                str(TOOLING), f"## {name}\n- go.mod\n- go.sum\n"), [])
+
+    def test_an_owner_followup_body_unlocks_nothing_through_protected_paths(self):
+        rules = _section("Protected Paths", RULE_PATHS + MANIFESTS)
+        scope = _section("Files In Scope", ["go.mod", "Makefile"])
+        for first in ("<!-- owner-followup -->", "<!--OWNER-FOLLOWUP-->", "  <!--  Owner-Followup -->",
+                      "\ufeff<!-- owner-followup -->"):
+            with self.subTest(first=first):
+                body = f"{first}\n\n{rules}\n{scope}"
+                self.assertTrue(epic.is_owner_followup_body(body))
+                self.assertEqual(epic.protected_allowlist(str(TOOLING), body), ["go.mod"])
+                self.assertEqual(epic.protected_allowlist(
+                    str(TOOLING), f"\n\n{body}"), ["go.mod"])            # blank lines first
+        # the same sections without the marker as line 1: Protected Paths works
+        for body in (f"{rules}\n{scope}", f"A note.\n<!-- owner-followup -->\n\n{rules}"):
+            with self.subTest(body=body[:30]):
+                self.assertFalse(epic.is_owner_followup_body(body))
+                self.assertEqual(sorted(epic.protected_allowlist(str(TOOLING), body)),
+                                 sorted(RULE_PATHS + MANIFESTS))
+
+    def test_the_refusal_names_the_section_that_unlocks(self):
+        self.assertEqual(epic.PROTECTED_REASON,
+                         "protected path not unlocked: only `## Protected Paths` unlocks it "
+                         "(`## Files In Scope` unlocks only the root dependency manifests)")
+
+    def test_files_in_scope_cannot_allow_a_glob_a_directory_git_a_gitlink_or_a_credential(self):
+        body = ("## Files In Scope\n- `.github/**`\n- `.github/workflows/`\n"
+                "- `.git/hooks/pre-push.sh`\n- `.claude/tooling`\n- `.netrc`\n- `deploy/id_rsa`\n")
+        self.assertEqual(epic.protected_allowlist(str(TOOLING), body), [])
+        # ... and an allowlist that named every listed path still gives no way
+        # past the separate checks: they run before the allowlist.
+        allow = [".github/**", ".github/workflows/", ".git/hooks/pre-push.sh", ".claude/tooling",
+                 ".netrc", "deploy/id_rsa"]
+        entries = [_added(".github/workflows/ci.yml"), _added(".git/hooks/pre-push.sh"),
+                   snapshot.Entry("160000", "160000", "1" * 40, "2" * 40, "M", ".claude/tooling"),
+                   _added(".netrc"), _added("deploy/id_rsa")]
+        got = {v.path: v.reason for v in snapshot.filter_entries(
+            None, entries, allow, protected_reason=epic.PROTECTED_REASON)}
+        self.assertEqual(got, {
+            ".github/workflows/ci.yml": epic.PROTECTED_REASON,   # a glob or a directory: exact only
+            ".git/hooks/pre-push.sh": "path under .git/",
+            ".claude/tooling": "gitlink (submodule) change",
+            ".netrc": "credential-like file name",
+            "deploy/id_rsa": "credential-like file name",
+        })
 
     def test_agent_definition(self):
         d = epic.parse_agent_definition(

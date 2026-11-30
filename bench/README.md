@@ -71,6 +71,11 @@ embed a specific trap:
 | `dev-agent/backoff-negative` | dev-agent | fix clamps a negative value to zero instead of erroring |
 | `story-review/log-sanitize-claim` | story-review | criterion's threshold and suffix are both wrong; skimming it approves anyway |
 
+The `tech-lead` and `ba` case ids and segments keep the agent names of the
+time they were recorded (the agent is now `techlead`; the `ba` agent and its
+decomposition flow are removed from cfgms). Recorded results in `results/`
+and `compare` / `rescore --from-run` key on the case id, so the ids stay.
+
 ### Multi-turn, tool-using cases
 
 Set `checkout: true` and `allowed_tools: [...]` in `case.yaml` to run a case

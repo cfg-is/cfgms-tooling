@@ -634,8 +634,7 @@ for verb in 'dispatch)' 'dispatch-fix)' 'resolve-conflict)'; do
       "gate_line=${gate_line:-missing} launch_line=${launch_line:-missing}"
   fi
 done
-assert_gate_before_run "live" "$(extract_case 'live)' 'po-live)')"
-assert_gate_before_run "po-live" "$(extract_case 'po-live)' 'launch-interactive)')"
+assert_gate_before_run "live" "$(extract_case 'live)' 'launch-interactive)')"
 assert_gate_before_run "launch-interactive" "$(extract_case 'launch-interactive)' 'wait-for-auth)')"
 assert_gate_before_run "review-pr" "$(extract_case 'review-pr)' 'cleanup-stale-reviews)')"
 assert_gate_before_run "launch-investigator" "$(extract_case 'launch-investigator)' 'cleanup-stale-reviews)')"
@@ -673,7 +672,7 @@ fi
 # start a persistent or interactive agent container:
 #   container_id=$(docker run -d ...      (detached, like every dev-agent/
 #                                           review/investigator launch)
-#   exec docker run -it --rm ...          (interactive, like po-live/live)
+#   exec docker run -it --rm ...          (interactive, like live)
 # This deliberately excludes the short synchronous `--rm`-only one-off
 # commands (version checks at agent-dispatch.sh:3074+, the smoke-test run at
 # :3027) -- those exit immediately after a single subcommand and never start

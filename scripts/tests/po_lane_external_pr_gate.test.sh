@@ -1,19 +1,23 @@
 #!/usr/bin/env bash
-# Tests for the PO merge-lane author-trust gate in po.md (Issue #5065).
+# Tests for the orchestrator merge-lane author-trust gate (Issue #5065).
 #
-# The session merges lane PRs without asking, so the lane must exclude PRs from
-# untrusted external authors unless a maintainer released them. This test
-# extracts the lane jq filter from po.md verbatim (drift guard) and runs it
-# against a fixture preflight JSON, then checks Step 0 forbids `gh pr merge`.
+# The orchestrator merges PRs without asking, so it must leave out PRs from
+# untrusted external authors unless a maintainer released them. The rules
+# lived in po.md; since the PO flow was removed they live in
+# .claude/commands/orc.md (present on cfgms develop before and after the
+# removal). This test extracts orc.md's review-recommendation filter verbatim
+# (drift guard) and runs it against a fixture preflight state, checks orc.md
+# forbids `gh pr merge` and routes every merge through `po-act.sh enqueue`,
+# and then runs the real `po-act.sh enqueue` trust check.
 set -euo pipefail
 # po-act.sh must not run the real `sg tss` from a suite (po_act_tss_reexec.test.sh)
 export CFGMS_NO_TSS_REEXEC=1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"
-POMD="${REPO_ROOT}/.claude/agents/po.md"
+ORCMD="${REPO_ROOT}/.claude/commands/orc.md"
 
-[[ -f "$POMD" ]] || { printf 'FAIL: po.md not found at %s\n' "$POMD" >&2; exit 1; }
+[[ -f "$ORCMD" ]] || { printf 'FAIL: orc.md not found at %s\n' "$ORCMD" >&2; exit 1; }
 command -v jq >/dev/null || { printf 'FAIL: jq not installed\n' >&2; exit 1; }
 
 fail=0
@@ -25,55 +29,64 @@ check() {  # check <desc> <actual> <expected>
 echo ""
 echo "po_lane_external_pr_gate.test.sh"
 
-LANE_FILTER='.prs_open[] | select((.is_external | not) or .is_released)'
-
-if grep -qF "$LANE_FILTER" "$POMD"; then
-  printf '  ok    lane filter present in po.md verbatim\n'
+# --- orc.md's review filter leaves out unreleased external PRs ----------------
+# The filter is the jq argument of the one `po-act.sh state` read that starts
+# with the external-PR exclusion. Take it from orc.md verbatim, so a change to
+# the documented filter is what this test runs.
+EXCL_PREFIX='([.external_prs[]? | select(.is_released != true) | .pr]) as $q'
+filter_line="$(grep -F "po-act.sh state '${EXCL_PREFIX}" "$ORCMD" | head -1 || true)"
+if [[ -n "$filter_line" ]]; then
+  printf '  ok    review filter with the external-PR exclusion present in orc.md\n'
 else
-  printf '  FAIL  lane filter not found in po.md: %s\n' "$LANE_FILTER"; fail=$((fail + 1))
+  printf '  FAIL  review filter with the external-PR exclusion not found in orc.md\n'; fail=$((fail + 1))
+fi
+REVIEW_FILTER="${filter_line#*po-act.sh state \'}"
+REVIEW_FILTER="${REVIEW_FILTER%\'*}"
+
+FIXTURE='{"external_prs":[
+ {"pr":2,"is_released":false},
+ {"pr":3,"is_released":true}],
+ "review_recommendations":[
+ {"pr":1,"action":"spawn_acceptance_reviewer"},
+ {"pr":2,"action":"spawn_acceptance_reviewer"},
+ {"pr":3,"action":"spawn_acceptance_reviewer"}]}'
+selected="$(jq -c "${REVIEW_FILTER} | [.[] | .pr]" <<<"$FIXTURE" 2>/dev/null || echo error)"
+check "review filter keeps internal and released external PRs only" "$selected" "[1,3]"
+released="$(jq -c "${REVIEW_FILTER} | [.[] | select(.released_external) | .pr]" <<<"$FIXTURE" 2>/dev/null || echo error)"
+check "review filter marks the released external PR" "$released" "[3]"
+
+# --- orc.md: quarantine and merge-path rules -----------------------------------
+quar="$(grep -A2 'External PRs are in quarantine' "$ORCMD" || true)"
+if [[ "$quar" == *'is_released == false'* && "$quar" == *'no enqueue'* ]]; then
+  printf '  ok    quarantine rule gives an unreleased external PR no enqueue\n'
+else
+  printf '  FAIL  quarantine rule missing or lacks the no-enqueue rule\n'; fail=$((fail + 1))
 fi
 
-FIXTURE='{"prs_open":[
- {"number":1,"is_external":false,"is_released":false},
- {"number":2,"is_external":true,"is_released":false},
- {"number":3,"is_external":true,"is_released":true}]}'
-selected="$(jq -c "[${LANE_FILTER} | .number]" <<<"$FIXTURE")"
-check "lane selects internal and released external only" "$selected" "[1,3]"
-
-step0="$(grep -A3 'Step 0 — External PR triage' "$POMD" || true)"
-if [[ "$step0" == *'gh pr merge'* ]]; then
-  printf '  ok    Step 0 names gh pr merge\n'
+merge_rule="$(grep -A1 'Merge through `po-act.sh enqueue` only' "$ORCMD" || true)"
+if [[ "$merge_rule" == *'Never'* && "$merge_rule" == *'`gh pr merge` in any form'* ]]; then
+  printf '  ok    merge rule routes through po-act.sh enqueue and forbids gh pr merge\n'
 else
-  printf '  FAIL  Step 0 does not name gh pr merge\n'; fail=$((fail + 1))
+  printf '  FAIL  merge rule missing or does not forbid gh pr merge\n'; fail=$((fail + 1))
 fi
 
-quar="$(grep 'EXTERNAL PR QUARANTINE' "$POMD" || true)"
-if [[ "$quar" == *'never merged by this session'* ]]; then
-  printf '  ok    quarantine bullet forbids any merge\n'
+# The only line that may name `gh pr merge` is the prohibition ("... in any
+# form"). Any other mention, whatever its flags or argument order
+# (`gh pr merge --auto --squash <PR>`, `gh pr merge "$PR" --squash`), fails.
+raw_merge="$(grep -F 'gh pr merge' "$ORCMD" | grep -vF 'in any form' || true)"
+if [[ -z "$raw_merge" ]]; then
+  printf '  ok    orc.md names gh pr merge only in the prohibition\n'
 else
-  printf '  FAIL  quarantine bullet lacks never-merged rule\n'; fail=$((fail + 1))
+  printf '  FAIL  orc.md names gh pr merge outside the prohibition: %s\n' "$(head -1 <<<"$raw_merge")"; fail=$((fail + 1))
 fi
 
-# --- The lane's merge path (po-act.sh enqueue) enforces the gate in code ------
-# po.md routes lane merges through `po-act.sh enqueue`, never a raw gh pr merge.
-if grep -F 'Land open green PRs in my lane' "$POMD" | grep -qF 'po-act.sh enqueue'; then
-  printf '  ok    lane merge routed through po-act.sh enqueue\n'
+# Every enqueue_merge row must route to po-act.sh enqueue (Issue #5389).
+rows="$(grep -F '| `enqueue_merge` |' "$ORCMD" || true)"
+bad_rows="$(grep -vF 'po-act.sh enqueue' <<<"$rows" || true)"
+if [[ -n "$rows" && -z "$bad_rows" ]]; then
+  printf '  ok    every enqueue_merge row names po-act.sh enqueue\n'
 else
-  printf '  FAIL  lane bullet does not route merges through po-act.sh enqueue\n'; fail=$((fail + 1))
-fi
-if grep -F 'Land open green PRs in my lane' "$POMD" | grep -qE 'gh pr merge --squash'; then
-  printf '  FAIL  lane bullet still instructs a raw gh pr merge\n'; fail=$((fail + 1))
-else
-  printf '  ok    lane bullet has no raw gh pr merge\n'
-fi
-
-# po.md's recommendations table must have an enqueue_merge row that routes to
-# po-act.sh enqueue and forbids a raw gh pr merge (Issue #5389).
-row="$(grep -F '| `enqueue_merge` |' "$POMD" || true)"
-if [[ -n "$row" && "$row" == *'po-act.sh enqueue'* && "$row" == *'never a raw `gh pr merge`'* ]]; then
-  printf '  ok    enqueue_merge row names po-act.sh enqueue and forbids raw gh pr merge\n'
-else
-  printf '  FAIL  enqueue_merge row missing or does not forbid raw gh pr merge\n'; fail=$((fail + 1))
+  printf '  FAIL  enqueue_merge row missing or one does not name po-act.sh enqueue\n'; fail=$((fail + 1))
 fi
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT

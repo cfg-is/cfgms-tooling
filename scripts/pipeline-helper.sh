@@ -71,6 +71,14 @@ Standalone fix issues (no parent epic):
 Community issues (human-directed, interactive sessions only):
   create-community-issue <title> <body_file>     Create a PUBLIC, UNLOCKED community issue
 
+Strict filing (safe to allow by prefix — no argument can widen what they do):
+  create-tooling-issue <title> <body_file>       Create + lock an issue in cfg-is/cfgms-tooling only; no flags.
+  file-fix <title> <body_file> [--cap <tag>]...  create-fix-issue with validation always on; only --cap allowed.
+                                                 Both: body_file must resolve under <repo>/.pipeline-scratch/
+                                                 and end in .md; it is read once into a private copy that
+                                                 is checked and published; known token shapes are refused;
+                                                 refused when CFGMS_AUTONOMOUS is set (not empty/0/false/no).
+
 Lock maintenance (run from the PO cron):
   lock-sweep                                     Lock+internal pipeline PRs; re-lock any unlocked internal issue
 
@@ -83,6 +91,179 @@ Distributed leases (multi-host cron coordination — atomic git-ref lock):
   lease-gc                                       Delete all expired lease refs (run from cleanup-stale)
 USAGE
   exit 1
+}
+
+# ── Strict filing checks (create-tooling-issue, file-fix) ──────────────
+# These two subcommands exist so that one permission rule per subcommand,
+# matched by prefix on the command line, cannot be widened by appending
+# arguments. Every check below runs before any network call.
+
+# The only repository create-tooling-issue writes to. A constant: nothing is
+# read from the environment, the git remote, or the arguments.
+TOOLING_ISSUE_REPO="cfg-is/cfgms-tooling"
+# GitHub rejects issue bodies over 65536 characters; a byte limit at the same
+# number is never looser than that.
+STRICT_BODY_MAX_BYTES=65536
+# GitHub's issue title limit.
+STRICT_TITLE_MAX_CHARS=256
+# The only folder strict filing reads body files from, relative to the repo
+# root. Not under .claude/: Claude Code treats .claude/ as a protected path,
+# and a settings allow rule cannot pre-approve a write there, so an
+# unattended agent could not write its body file without a prompt.
+STRICT_SCRATCH_REL=".pipeline-scratch"
+# cap:* vocabulary, as listed in the cfgms docs/product/roadmap.md
+# "Capability Tags" section. Only file-fix checks against it.
+CAP_VOCABULARY="cms twin dex workflow directory web msp"
+STRICT_SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Known credential shapes, as <name>|<flags>|<extended regex>; flag `i` is
+# case-insensitive. A body that matches one is refused; the message names the
+# rule, never the matched text. This catches token shapes, not confidential
+# prose.
+STRICT_SECRET_RULES=(
+  'private-key|i|-----BEGIN [A-Z ]*PRIVATE KEY( BLOCK)?-----'
+  'github-token||gh[pousr]_[A-Za-z0-9]{36,}'
+  'github-fine-grained-pat||github_pat_[A-Za-z0-9_]{20,}'
+  'aws-access-key-id||AKIA[0-9A-Z]{16}'
+  'slack-token||xox[baprs]-[A-Za-z0-9-]{10,}'
+  'anthropic-api-key||sk-ant-[A-Za-z0-9_-]{10,}'
+  'openai-project-key||sk-proj-[A-Za-z0-9_-]{20,}'
+  'google-api-key||AIza[0-9A-Za-z_-]{35}'
+  'gitlab-pat||glpat-[A-Za-z0-9_-]{20,}'
+  'stripe-live-key||sk_live_[A-Za-z0-9]{20,}'
+  'npm-token||npm_[A-Za-z0-9]{36}'
+  'jwt||eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.'
+)
+
+strict_realpath() {
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+}
+
+# strict_repo_root — the product repository that holds this helper.
+# The helper lives at <repo>/.claude/tooling/scripts/ (project-queue.sh finds
+# <repo>/.claude/pipeline.yaml from the same location). The candidate is
+# accepted only when git names it as its own work-tree top level.
+strict_repo_root() {
+  local cand top
+  cand=$(strict_realpath "${STRICT_SCRIPT_DIR}/../../..") || return 1
+  top=$(cd "$cand" && env -u GIT_DIR -u GIT_WORK_TREE git rev-parse --show-toplevel 2>/dev/null) || return 1
+  [ -n "$top" ] || return 1
+  top=$(strict_realpath "$top") || return 1
+  [ "$top" = "$cand" ] || return 1
+  printf '%s\n' "$cand"
+}
+
+# strict_check_title <verb> <title> — one line, no control characters, no
+# Unicode bidi or line/paragraph separators.
+strict_check_title() {
+  local verb="$1" t="$2"
+  if [ -z "$t" ]; then
+    echo "ERROR: ${verb} refused — title is empty"; return 1
+  fi
+  if [ "${t#-}" != "$t" ]; then
+    echo "ERROR: ${verb} refused — title starts with '-' (flags are not accepted)"; return 1
+  fi
+  # Bytes 0x01-0x1F and 0x7F (an argument cannot hold 0x00). The comparison
+  # also catches a trailing newline: $(...) drops it from tr's output only.
+  if [ "$(printf '%s' "$t" | LC_ALL=C tr -d '\001-\037\177')" != "$t" ]; then
+    echo "ERROR: ${verb} refused — title contains a control character (newline, tab, escape, ...)"; return 1
+  fi
+  # UTF-8 of U+2028-U+202E (line/paragraph separators, bidi embeddings and
+  # overrides) and U+2066-U+2069 (bidi isolates).
+  if printf '%s' "$t" | LC_ALL=C grep -q -e $'\xe2\x80[\xa8-\xae]' -e $'\xe2\x81[\xa6-\xa9]'; then
+    echo "ERROR: ${verb} refused — title contains a Unicode bidi control or line/paragraph separator"; return 1
+  fi
+  if [ "${#t}" -gt "$STRICT_TITLE_MAX_CHARS" ]; then
+    echo "ERROR: ${verb} refused — title is longer than ${STRICT_TITLE_MAX_CHARS} characters"; return 1
+  fi
+}
+
+# strict_stage_body <verb> <path> — on success sets STRICT_BODY_COPY to a
+# private copy of the body, and every later check and the publish use that
+# copy, so a file changed after the checks cannot change what is published.
+#   path:    resolved once (realpath) under <repo>/$STRICT_SCRATCH_REL/, which
+#            must itself be a real directory; name ends in .md; not a symlink;
+#            basename not on the credential-name denylist.
+#   read:    one read, walking from the scratch folder with O_NOFOLLOW on
+#            every component (a component swapped for a symlink after the
+#            resolve is refused); a regular, readable, non-empty file of at
+#            most STRICT_BODY_MAX_BYTES; written to a mode-600 mktemp file in
+#            the system temp dir (removed on exit).
+#   content: no known credential shape (STRICT_SECRET_RULES), on the copy.
+STRICT_BODY_COPY=""
+strict_cleanup_copy() { if [ -n "$STRICT_BODY_COPY" ]; then rm -f -- "$STRICT_BODY_COPY"; fi; }
+strict_stage_body() {
+  local verb="$1" f="$2" root scratch real rel copy rule name rest flags re
+  if [ "${f#-}" != "$f" ]; then
+    echo "ERROR: ${verb} refused — body_file starts with '-' (flags are not accepted)"; return 1
+  fi
+  if ! root=$(strict_repo_root); then
+    echo "ERROR: ${verb} refused — cannot determine the repository that holds this helper (expected <repo>/.claude/tooling/scripts/ in a git work tree)"; return 1
+  fi
+  scratch="${root}/${STRICT_SCRATCH_REL}"
+  if [ -L "$scratch" ] || [ ! -d "$scratch" ] || [ "$(strict_realpath "$scratch")" != "$scratch" ]; then
+    echo "ERROR: ${verb} refused — ${scratch} must exist as a real directory (not a symbolic link)"; return 1
+  fi
+  if [ -L "$f" ]; then
+    echo "ERROR: ${verb} refused — body_file is a symbolic link: $f"; return 1
+  fi
+  real=$(strict_realpath "$f") || { echo "ERROR: ${verb} refused — cannot resolve body_file: $f"; return 1; }
+  case "$real" in
+    "${scratch}/"*) ;;
+    *) echo "ERROR: ${verb} refused — body_file must be under ${scratch}/ (resolved: ${real})"; return 1 ;;
+  esac
+  case "$real" in
+    *.md) ;;
+    *) echo "ERROR: ${verb} refused — body_file name must end in .md: $f"; return 1 ;;
+  esac
+  # Second layer: the credential-name denylist of the FSM export scan
+  # (CREDENTIAL_NAME_GLOBS in scripts/fsm/secrets_scan.py), used, not copied.
+  if ! STRICT_FSM_DIR="${STRICT_SCRIPT_DIR}/fsm" python3 -I -c '
+import os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["STRICT_FSM_DIR"])
+import secrets_scan
+sys.exit(1 if secrets_scan.credential_name_hit(sys.argv[1]) else 0)
+' "$real" 2>/dev/null; then
+    echo "ERROR: ${verb} refused — body_file name is on the credential-name denylist (or the denylist could not be read): $f"; return 1
+  fi
+
+  rel="${real#"${scratch}/"}"
+  copy=$(mktemp) || { echo "ERROR: ${verb} refused — cannot make a private copy in the temp dir"; return 1; }
+  STRICT_BODY_COPY="$copy"
+  trap strict_cleanup_copy EXIT
+  chmod 600 "$copy"
+  if ! python3 -I "${STRICT_SCRIPT_DIR}/lib/strict-body-read.py" "$verb" "$scratch" "$rel" "$copy" "$STRICT_BODY_MAX_BYTES" "$f"; then
+    return 1
+  fi
+
+  for rule in "${STRICT_SECRET_RULES[@]}"; do
+    name="${rule%%|*}"
+    rest="${rule#*|}"
+    flags="${rest%%|*}"
+    re="${rest#*|}"
+    if [ "$flags" = "i" ]; then
+      if LC_ALL=C grep -qiE -e "$re" -- "$copy"; then
+        echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
+      fi
+    elif LC_ALL=C grep -qE -e "$re" -- "$copy"; then
+      echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
+    fi
+  done
+}
+
+# strict_refuse_autonomous <verb> — autonomous agents may not create issues
+# through these helpers (the product's hook blocks raw `gh issue create` for
+# them; these must not be a way round it). Allowed only when CFGMS_AUTONOMOUS
+# is unset, empty, 0, false or no (any case).
+strict_refuse_autonomous() {
+  local v
+  v=$(printf '%s' "${CFGMS_AUTONOMOUS:-}" | tr '[:upper:]' '[:lower:]')
+  case "$v" in
+    ""|0|false|no) ;;
+    *)
+      echo "ERROR: $1 refused — CFGMS_AUTONOMOUS is set (autonomous agents do not file issues with this subcommand)"
+      return 1 ;;
+  esac
 }
 
 cmd="${1:-}"
@@ -108,7 +289,7 @@ case "$cmd" in
       echo "  WARN: preflight parser not found at $VPREFLIGHT — validation skipped" >&2
       exit 0
     fi
-    PF_PATH="$VPREFLIGHT" EPIC_NUM="$vepic" python3 - "$vbody" <<'VALIDATE_EOF'
+    PF_PATH="$VPREFLIGHT" EPIC_NUM="$vepic" VALIDATE_NO_OVERRIDE_HINT="${VALIDATE_NO_OVERRIDE_HINT:-}" python3 - "$vbody" <<'VALIDATE_EOF'
 import importlib.util, os, sys
 spec = importlib.util.spec_from_file_location("preflight", os.environ["PF_PATH"])
 pf = importlib.util.module_from_spec(spec); spec.loader.exec_module(pf)
@@ -137,7 +318,8 @@ if fatal:
     print("ERROR: story body failed dispatch-parser validation:", file=sys.stderr)
     for f in fatal:
         print(f"  - {f}", file=sys.stderr)
-    print("  (re-run with --skip-validation to override)", file=sys.stderr)
+    if not os.environ.get("VALIDATE_NO_OVERRIDE_HINT"):
+        print("  (re-run with --skip-validation to override)", file=sys.stderr)
     sys.exit(1)
 print(f"  validation ok: deps={r['deps_parsed']} draft_deps={r['draft_deps_parsed']} "
       f"files={len(r['files_parsed'])}", file=sys.stderr)
@@ -513,7 +695,11 @@ SPLICE_EOF
       if [ -n "$cap_labels" ]; then labels="${labels},${cap_labels}"; fi
     fi
     # Issue is already locked by project-queue materialize. Tag internal + story (+ cap:*).
-    gh issue edit "$issue_num" --repo "$REPO" --add-label "$labels" >/dev/null
+    # On failure the issue exists: name it, so no caller reports only a draft.
+    if ! gh issue edit "$issue_num" --repo "$REPO" --add-label "$labels" >/dev/null; then
+      echo "ERROR: materialize-issue — issue #${issue_num} exists (converted from ${item_id}, locked) but labels '${labels}' could not be applied"
+      exit 1
+    fi
 
     # Link under the epic so subIssuesSummary tracks completion.
     if [ -n "$epic_num" ]; then
@@ -581,6 +767,125 @@ SPLICE_EOF
     issue_num=$(echo "$issue_url" | grep -oP '\d+$')
     # Community issues stay public + unlocked by design — no lock, no internal label.
     echo "CREATED_COMMUNITY:${issue_num}:${issue_url}"
+    ;;
+
+  # ── Strict filing (safe to allow by prefix) ──────────────────────
+
+  create-tooling-issue)
+    # File an issue in cfg-is/cfgms-tooling and lock it. The whole argument
+    # surface is two positionals: a rule that allows this subcommand by prefix
+    # cannot be widened by a later --repo / -R, because no flag is accepted.
+    if [ $# -ne 2 ]; then
+      echo "ERROR: create-tooling-issue refused — takes exactly 2 arguments, got $#"
+      echo "Usage: create-tooling-issue <title> <body_file>"
+      exit 1
+    fi
+    strict_refuse_autonomous create-tooling-issue || exit 1
+    title="$1"
+    body_file="$2"
+    strict_check_title create-tooling-issue "$title" || exit 1
+    strict_stage_body create-tooling-issue "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
+
+    # gh reads GH_REPO as a default repository and GH_HOST / GH_ENTERPRISE_TOKEN
+    # as the host and its token; unsetting them keeps the target github.com and
+    # independent of the caller's environment.
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+
+    if ! create_out=$(gh issue create --repo "$TOOLING_ISSUE_REPO" \
+        --title "$title" --body-file "$body_copy"); then
+      echo "ERROR: create-tooling-issue — gh issue create failed for ${TOOLING_ISSUE_REPO}"
+      exit 1
+    fi
+    issue_url=$(printf '%s\n' "$create_out" \
+      | grep -E "^https://github\.com/${TOOLING_ISSUE_REPO}/issues/[0-9]+\$" | tail -1 || true)
+    if [ -z "$issue_url" ]; then
+      echo "ERROR: create-tooling-issue — gh output has no ${TOOLING_ISSUE_REPO} issue URL; an issue may exist UNLOCKED. gh output:"
+      printf '%s\n' "$create_out"
+      exit 1
+    fi
+    issue_num="${issue_url##*/}"
+
+    # Lock in the same invocation: a locked issue takes no comments from
+    # outside the repository. One retry, then fail loudly with the number.
+    tooling_lock() {
+      local node
+      node=$(gh issue view "$issue_num" --repo "$TOOLING_ISSUE_REPO" --json id -q .id) || return 1
+      [ -n "$node" ] || return 1
+      gh api graphql \
+        -f query='mutation($l: ID!) { lockLockable(input: {lockableId: $l}) { clientMutationId } }' \
+        -f l="$node" >/dev/null
+    }
+    if ! tooling_lock && ! { sleep 2; tooling_lock; }; then
+      echo "ERROR: create-tooling-issue — created ${TOOLING_ISSUE_REPO}#${issue_num} but could not lock it (2 attempts). The issue exists UNLOCKED: ${issue_url}"
+      exit 1
+    fi
+    echo "CREATED_TOOLING_ISSUE:${issue_num}:${issue_url}"
+    ;;
+
+  file-fix)
+    # Strict front door to create-fix-issue: --defer, --skip-validation,
+    # --dep-draft and every other flag are refused, so a rule that allows this
+    # subcommand by prefix always gets a validated, materialized, locked fix
+    # issue. create-fix-issue itself is unchanged for its existing callers.
+    if [ $# -lt 2 ]; then
+      echo "ERROR: file-fix refused — needs <title> <body_file>"
+      echo "Usage: file-fix <title> <body_file> [--cap <tag>]..."
+      exit 1
+    fi
+    strict_refuse_autonomous file-fix || exit 1
+    title="$1"
+    body_file="$2"
+    shift 2
+    strict_check_title file-fix "$title" || exit 1
+    strict_stage_body file-fix "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
+    # materialize-issue reads a `<!-- cap: ... -->` body marker when no --cap
+    # is given and applies it as labels; a bad tag there fails the label call
+    # after the issue exists. Tags come from --cap only.
+    if LC_ALL=C grep -qiE -e '<!--[[:space:]]*cap[[:space:]]*:' -- "$body_copy"; then
+      echo "ERROR: file-fix refused — body contains a '<!-- cap: -->' marker; give tags with --cap <tag> instead"
+      exit 1
+    fi
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    caps=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --cap)
+          if [ $# -lt 2 ]; then
+            echo "ERROR: file-fix refused — --cap needs one tag (allowed: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          tag="$2"
+          if ! [[ "$tag" =~ ^[a-z]+$ ]] || [[ " ${CAP_VOCABULARY} " != *" ${tag} "* ]]; then
+            echo "ERROR: file-fix refused — unknown cap tag: ${tag} (allowed, one per --cap: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          caps="${caps}${caps:+,}${tag}"
+          shift 2
+          ;;
+        *)
+          echo "ERROR: file-fix refused — argument not allowed: $1 (only --cap <tag> may follow the two positionals)"
+          exit 1
+          ;;
+      esac
+    done
+
+    # Validation always runs, and a missing parser is a refusal here (the
+    # validate-story-body subcommand alone treats that as a skip).
+    if [ ! -f "$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py" ]; then
+      echo "ERROR: file-fix refused — preflight parser not found, so the body cannot be validated"
+      exit 1
+    fi
+    if ! VALIDATE_NO_OVERRIDE_HINT=1 bash "$0" validate-story-body "$body_copy" 0; then
+      echo "ERROR: file-fix aborted — body failed validation; nothing was created (file-fix has no override)."
+      exit 1
+    fi
+
+    fix_args=("$title" "$body_copy")
+    if [ -n "$caps" ]; then fix_args+=(--cap "$caps"); fi
+    # Not exec: the EXIT trap removes the private copy afterwards.
+    bash "$0" create-fix-issue "${fix_args[@]}"
     ;;
 
   # ── Lock maintenance (run from the PO cron) ──────────────────────
@@ -699,7 +1004,7 @@ PYEOF
 
   # ── Distributed leases (multi-host cron coordination) ────────────────
   #
-  # The pipeline can run `/po cron` on more than one host concurrently. To keep
+  # The pipeline can run `/orc` on more than one host concurrently. To keep
   # two hosts from dispatching the same work unit, every collision-prone action
   # (dev dispatch, PR review/fix/resolve, epic decompose, pin refresh, sweep)
   # acquires a lease keyed on the work unit BEFORE acting.

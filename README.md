@@ -3,7 +3,7 @@
 Development tooling for [cfgms](https://github.com/cfg-is/cfgms). It is not
 part of the cfgms product.
 
-- `scripts/`: the autonomous pipeline (dispatch, PO helpers, watcher, board helpers)
+- `scripts/`: the autonomous pipeline (owner runs, `/orc` helpers, watcher, board helpers)
 - `devcontainer/`: the isolated agent image and its entrypoints
 - `security-review/`: the multi-lane security-review harness
 - `metrics/`, `bench/`: usage reporting and agent model benchmarks
@@ -129,6 +129,57 @@ So while one account exists, the owner cannot override an agent FAIL by
 merging in GitHub: the queue entry is taken out while the FAIL stands. The
 owner pushes a fix (the new head is reviewed again) or a second account
 releases the head. There is no fix cycle. Tested with stand-ins only; not run yet with a real reviewer.
+
+## Strict filing helpers
+
+A Claude Code permission rule matches a command line by prefix, so a rule
+for `gh issue create --repo <repo>` also admits a later `--repo`, and a rule
+for `pipeline-helper.sh create-fix-issue` also admits `--defer` and
+`--skip-validation`. These two `scripts/pipeline-helper.sh` subcommands accept
+no argument that changes what they do, so they are safe to allow by prefix:
+
+- `create-tooling-issue <title> <body_file>`: exactly two arguments, no flags;
+  creates an issue in `cfg-is/cfgms-tooling` (a constant) and locks it.
+  Output: `CREATED_TOOLING_ISSUE:<number>:<url>`.
+- `file-fix <title> <body_file> [--cap <tag>]...`: `create-fix-issue` with body
+  validation always on; only `--cap` (one tag from the cap vocabulary each) is
+  accepted. Output: as `create-fix-issue` (`CREATED_ISSUE:<item>:#<number>`).
+
+Both refuse, before any network call:
+
+- any run with `CFGMS_AUTONOMOUS` set to anything other than empty, `0`,
+  `false` or `no` (any case): autonomous agents may not create issues through
+  them (the cfgms hook blocks raw `gh issue create` for them);
+- a title that is empty, starts with `-`, holds a control character, a Unicode
+  bidi control (U+202A-U+202E, U+2066-U+2069) or U+2028/U+2029, or is longer
+  than 256 characters;
+- a body file whose resolved path (realpath, so a symbolic link in a parent
+  folder does not escape) is not under `<repo>/.pipeline-scratch/`, or whose
+  name does not end in `.md`. `<repo>` is the cfgms checkout that holds the
+  helper (`<repo>/.claude/tooling/scripts/`), accepted only when git names it
+  as its work-tree top level; `.pipeline-scratch` must be a real directory.
+  It is not under `.claude/` because Claude Code treats `.claude/` as a
+  protected path: a settings allow rule cannot pre-approve a write there.
+  `.claude/scratch/` is not accepted.
+  Also refused: a body file that starts with `-`, is a symbolic link, is not a
+  regular readable file, is empty, is larger than 65536 bytes, or whose name
+  is on the credential-name list of `scripts/fsm/secrets_scan.py`;
+- The body is read once (`scripts/lib/strict-body-read.py`: from the scratch
+  folder down, no symbolic link followed on the way) into a mode-600 file
+  made with `mktemp` in the system temp dir. Every later check and the
+  publish use that copy, and it is removed on exit, so a file changed after
+  the checks does not change what is published;
+- a body that matches a known credential shape (private key block, PGP
+  private key block, GitHub token or fine-grained PAT, AWS access key id,
+  Slack token, Anthropic API key, OpenAI project key, Google API key, GitLab
+  PAT, Stripe live key, npm token, JWT). The message
+  names the rule, never the text. This gate catches known token shapes and
+  stray files, not confidential prose;
+- for `file-fix`, a body with a `<!-- cap: -->` marker (tags come from
+  `--cap` only).
+
+A body can still @mention users and cross-reference issues; the Tech Lead's
+body rules cover that.
 
 ## Tests
 

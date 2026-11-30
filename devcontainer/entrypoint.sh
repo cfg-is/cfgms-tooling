@@ -9,8 +9,8 @@
 # under the host-side FSM supervisor (.claude/tooling/scripts/fsm/supervisor.py,
 # DESIGN.md), which starts agent sessions with fsm-agent-entrypoint.sh and
 # validation with fsm-validate-entrypoint.sh, and is started only by
-# po-act.sh dispatch / dispatch-fix / resolve-conflict. Interactive, po-live,
-# review and investigator containers override the entrypoint and never come
+# po-act.sh dispatch / dispatch-fix / resolve-conflict. Interactive (live,
+# launch-interactive), review and investigator containers override the entrypoint and never come
 # through here.
 #
 # Any argument shape of the removed mode (an issue number, an item id,

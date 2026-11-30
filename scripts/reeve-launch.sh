@@ -11,6 +11,11 @@
 #
 # What Reeve gets:
 #   /workspace/cfgms                read-only clone of develop, with tooling
+#   /workspace/cfgms/.pipeline-scratch
+#                                   read-write ($STATE_DIR/scratch, mode 700):
+#                                   the only writable folder of the clone, for
+#                                   the body files of pipeline-helper.sh
+#                                   create-tooling-issue / file-fix
 #   /workspace/cfgms-canon          read-write (the host clone)
 #   /workspace/cfgms-memory         read-only  (the host clone)
 #   /workspace/claude-code-memory   read-only  (the founder's Claude Code memory files)
@@ -32,7 +37,7 @@
 #   ~/.config/cfgms/reeve-app-key.cred  the App key, sealed with systemd-creds
 #
 # Know before you use it: Reeve gets the host's ~/.claude and ~/.claude.json
-# read-write (the founder's full Claude login, as po-live does) and runs with
+# read-write (the founder's full Claude login, as the live sessions in agent-dispatch.sh do) and runs with
 # no permission prompts. So Reeve is trusted like the founder's own Claude
 # session: a file it writes into ~/.claude can run on the host later. The
 # mounts and the two tokens limit what it does to GitHub, not to this host.
@@ -238,6 +243,18 @@ cmd_start() {
 
   prepare_cfgms_clone
   [[ -f "$REEVE_DEF" ]] || die "reeve definition not found: $REEVE_DEF"
+
+  # pipeline-helper.sh create-tooling-issue / file-fix take a body file only
+  # from <repo>/.pipeline-scratch/. The clone is mounted read-only, so that one
+  # folder gets its own writable mount from $STATE_DIR/scratch. The folder is
+  # not tracked, so a fresh clone has no mount point: make it on the host side.
+  local scratch_dir
+  for scratch_dir in "$STATE_DIR/scratch" "$STATE_DIR/cfgms/.pipeline-scratch"; do
+    if [[ -L "$scratch_dir" ]]; then die "refusing a symbolic link as a scratch folder: $scratch_dir"; fi
+  done
+  (umask 077; mkdir -p "$STATE_DIR/scratch")
+  chmod 700 "$STATE_DIR/scratch"
+  mkdir -p "$STATE_DIR/cfgms/.pipeline-scratch"
   cp "$REEVE_DEF" "$STATE_DIR/workspace/.claude/agents/reeve.md"
 
   "$RUNTIME" rm -f "$CONTAINER" >/dev/null 2>&1 || true
@@ -247,7 +264,7 @@ cmd_start() {
 
   mint_tokens || die "cannot make the Reeve GitHub tokens"
 
-  # Claude login: the same way as po-live. The host's ~/.claude and
+  # Claude login: the same way as agent-dispatch.sh live. The host's ~/.claude and
   # ~/.claude.json are mounted, so Reeve uses the founder's full login.
   # Remote control needs that; the long-lived container token is refused.
   #
@@ -263,6 +280,7 @@ cmd_start() {
     --cpus=4
     -v "$STATE_DIR/workspace:/workspace"
     -v "$STATE_DIR/cfgms:/workspace/cfgms:ro"
+    -v "$STATE_DIR/scratch:/workspace/cfgms/.pipeline-scratch"
     -v "$CANON_DIR:/workspace/cfgms-canon"
     -v "$MEMORY_DIR:/workspace/cfgms-memory:ro"
     -v "$CC_MEMORY_DIR:/workspace/claude-code-memory:ro"

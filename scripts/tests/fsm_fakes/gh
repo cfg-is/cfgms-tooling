@@ -86,6 +86,12 @@ def main():
             texts.append(Path(argv[i + 1]).read_text())
         if a.startswith("body=@"):
             texts.append(Path(a[6:]).read_text())
+    payload = None
+    if argv[:2] == ["api", "graphql"] and opt(argv, "--input") == "-":
+        # project-queue.sh sends its GraphQL request on stdin; log it so a
+        # test can read the exact draft body that would be stored
+        payload = sys.stdin.read()
+        texts.append(payload)
     if LOG:
         with open(LOG, "a") as fh:
             fh.write(json.dumps({"tool": "gh", "argv": argv, "texts": texts,
@@ -98,6 +104,17 @@ def main():
         print(os.environ.get("FSM_FAKE_GH_TOKEN", "ghp_fake"))
         return 0
     fail = os.environ.get("FSM_FAKE_GH_FAIL", "")
+    if payload is not None and "addProjectV2DraftIssue" in payload:
+        # project-queue.sh create-draft: the draft is "stored" in the log above;
+        # FSM_FAKE_GH_FAIL=create-draft makes GitHub refuse it
+        if fail == "create-draft":
+            print("fake gh: create-draft refused", file=sys.stderr)
+            return 1
+        print(json.dumps({"data": {"addProjectV2DraftIssue": {"projectItem": {"id": "PVTI_fakedraft01"}}}}))
+        return 0
+    if payload is not None and "updateProjectV2ItemFieldValue" in payload:
+        print(json.dumps({"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI_fakedraft01"}}}}))
+        return 0
     if argv[:2] == ["api", "graphql"] and "closedByPullRequestsReferences" in " ".join(argv):
         # check_existing_prs_for_issue: open PRs whose body closes the issue
         # ("closes": [N] on a fixture PR), already shaped like its --jq output
@@ -127,6 +144,29 @@ def main():
                 }}}}))
                 return 0
         return 1
+    if argv[:2] == ["api", "graphql"] and ": issue(number:" in " ".join(argv):
+        # the preflight's gh_graphql_issues_batch (epic.py dependency gate):
+        # aliased iN: issue(number: N) / pN: pullRequest(number: N) lookups
+        # over the fixture issues and PRs. FSM_FAKE_GH_FAIL=issue-batch: no answer.
+        if fail == "issue-batch":
+            return 1
+        import re
+        query = " ".join(argv)
+        repo = {}
+        for kind, num in re.findall(r"\b([ip])(\d+): (?:issue|pullRequest)\(number", query):
+            if kind == "i":
+                iss = s["issues"].get(num)
+                repo["i" + num] = iss and {
+                    "number": int(num), "title": iss.get("title", ""), "body": iss.get("body", ""),
+                    "state": str(iss.get("state", "OPEN")).upper(),
+                    "labels": {"nodes": [{"name": n} for n in iss.get("labels", [])]}}
+            else:
+                pr = next((p for p in s["prs"] if p["number"] == int(num)), None)
+                repo["p" + num] = pr and {
+                    "number": pr["number"], "title": pr.get("title", ""), "body": pr.get("body", ""),
+                    "state": pr.get("state", "OPEN"), "labels": {"nodes": []}}
+        print(json.dumps({"data": {"repository": repo}}))
+        return 0
     if argv[:2] == ["pr", "list"] and "--search" in argv:
         # title search fallback: "#N" in an open PR title
         if fail == "search":

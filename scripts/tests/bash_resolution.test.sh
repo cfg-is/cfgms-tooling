@@ -4,7 +4,7 @@
 # On a Windows self-dispatch host (#2039), Python resolves a bare `bash` against
 # the Windows PATH and finds the WSL launcher (System32\bash.exe) or the Store
 # alias (WindowsApps\bash.exe) before Git Bash. Those stubs fail and degrade the
-# whole preflight, blocking `/po work`. resolve_bash() must prefer CFGMS_BASH,
+# whole preflight, blocking the orchestrator cycle. resolve_bash() must prefer CFGMS_BASH,
 # then Git Bash (incl. the git-derived path), and reject the stubs — while
 # leaving Linux/macOS unchanged. All inputs are injected so the Windows branch
 # is exercised here on a Linux CI runner.
