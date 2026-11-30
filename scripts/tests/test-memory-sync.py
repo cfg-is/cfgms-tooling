@@ -743,15 +743,33 @@ exit 9''')
         """The review's second case, smaller: an owner makes many new groups
         each call whose names sort before B's. B waits at most until call
         2: groups that wait come before new ones, and only
-        NEW_GROUPS_PER_CALL new groups are served in a call."""
+        NEW_GROUPS_PER_CALL new groups are served in a call.
+
+        Fixed, not by luck: a first call reads README.md (it has no stat
+        cache entry yet; read again later it would take one of the 2 places
+        for new groups and make 6 groups wait for a batch of 5); no racy
+        window, so a note saved in one call is not read again in the next;
+        a salt with which B sorts after all 6 groups of call 1, so B is not
+        served in call 1 and comes last of the groups that wait in call 2."""
         self.small_batch(5)
         self.patch("NEW_GROUPS_PER_CALL", 2)
-        self.note("areas/zzzz-b/x.md", NOTE.replace("owner/epic-7", "bee"))
+        self.patch("RACY_NS", -10 ** 12)                 # calls follow each other at once here
+        self.ms.cycle(self.repo, push=False)
+        b = "areas/zzzz-b"
+        call1 = ["areas/a1-%02d" % i for i in range(6)]
+        salt = next(s for s in ("s%d" % i for i in range(1000))
+                    if all(self.ms._rank(s, b) > self.ms._rank(s, g) for g in call1))
+        state = json.loads((self.state / "groups.json").read_text())
+        state["salt"] = salt
+        (self.state / "groups.json").write_text(json.dumps(state))
+        self.note(b + "/x.md", NOTE.replace("owner/epic-7", "bee"))
         for call in (1, 2):
             for i in range(6):
                 self.note("areas/a%d-%02d/n.md" % (call, i), NOTE.replace("owner/epic-7", "spam"))
             self.ms.cycle(self.repo, push=False)
-        self.assertIn("areas/zzzz-b/x.md", self.head_files())
+            if call == 1:
+                self.assertNotIn(b + "/x.md", self.head_files())   # B waits
+        self.assertIn(b + "/x.md", self.head_files())
 
     def test_groups_that_always_have_work_do_not_stay_ahead_of_a_newer_group(self):
         """The review's n9, smaller: W groups that always have work left
