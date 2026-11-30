@@ -142,7 +142,9 @@ class Base(unittest.TestCase):
         self.tmp = self._tmp.name
         Path(self.tmp, "rev").write_text("abc1234\n")
         self.clock = FakeClock()
-        # Stand-in for the directory systemd fills from LoadCredentialEncrypted=.
+        # Stand-in for the directory systemd fills from LoadCredentialEncrypted=: files
+        # owner-only, as systemd creates them (the reader refuses anything wider).
+        self.addCleanup(os.umask, os.umask(0o077))
         self.creds = os.path.join(self.tmp, "credentials")
         os.mkdir(self.creds, 0o700)
         Path(self.creds, "load-grant").write_text(CRED + "\n")
@@ -1120,6 +1122,35 @@ class ExplicitIdentityTests(Base):
         self.assertEqual(out, ["cfg", "--authenticator", "load-operator", "--url", "u"])
         with self.assertRaises(cell.CompositionError):
             driver.scenarios.web_session_cli(["cfg", "--bundle", "/b"], "load-operator")
+
+
+class IdentityEachCycleTests(Base):
+    def test_arguments_after_double_dash_are_positional(self):
+        # pflag stops parsing flags at "--": what follows is not a second identity flag.
+        cli = ["cfg", "--authenticator", "load-admin", "--", "--authenticator=other"]
+        self.assertEqual(cell.controller_identity(cli), ("authenticator", "load-admin"))
+        with self.assertRaises(cell.IdentityError):
+            cell.controller_identity(["cfg", "--", "--authenticator", "x"])
+
+    def test_a_bundle_that_disappears_fails_the_cycle_closed(self):
+        bundle = os.path.join(self.tmp, "admin.bundle.yaml")
+        Path(bundle).write_text("bundle placeholder: never read by the tooling\n")
+        comp = composition(self.tmp)
+        comp["controller_cli"] = ["cfg", "--bundle", bundle]
+        comp = cell.validate(comp)
+        settings = driver.load_settings(comp)
+        os.remove(bundle)
+        cli = FakeCLI(self.clock)
+        driver.run_cycle(comp, settings, 0, runner=cli, clock=self.clock, sleep=self.clock.sleep, rows=ROWS)
+        rows = results(self.tmp)
+        self.assertEqual(cli.calls, [])
+        self.assertEqual(steps(rows), ["cell/identity"])
+        self.assertIn("existing regular file", rows[0]["detail"])
+        self.assertIn("cell/identity", driver.FAILURE_ONLY_STEPS)
+        # With the file back, the cycle runs again.
+        Path(bundle).write_text("bundle placeholder\n")
+        driver.run_cycle(comp, settings, 1, runner=cli, clock=self.clock, sleep=self.clock.sleep, rows=ROWS)
+        self.assertTrue(cli.calls)
 
 
 if __name__ == "__main__":

@@ -185,6 +185,16 @@ in memory only, and sends it only as the `Authorization` header. The loader
   Without `--uid`, it runs as root, and the CLI then looks for root's software
   authenticator.
 
+  The reader accepts only what systemd delivers:
+  - The directory must be a directory that is not group- or world-writable.
+  - The file must be a regular file, not a symlink or FIFO, and at most 4096 bytes.
+  - It must be owned by the driver's account or by root.
+  - It must have no "other" permission bits. Group bits are allowed only through an
+    ACL that names the driver's account and grants no group anything. That is how
+    systemd shares a root-owned 0400 file with a unit's `User=`.
+
+  A cleartext file someone made readable (for example 0644) is refused.
+
 A composition that still has the old `load.grant.credential_file` is refused when it
 loads, and the message names the two options. `ca_file` is the controller's CA
 certificate: it is public and not a secret, so a plain file is right for it.
@@ -252,9 +262,10 @@ certificate: it is public and not a secret, so a plain file is right for it.
     call (cfgms `cmd/cfg/cmd/client_helpers.go`, `resolveSessionOrBundleClient`).
   - What it does not guarantee: with `--bundle`, cfg treats the path only as its
     first candidate. If the file is missing when the call runs, cfg goes on to the
-    default bundle paths (`findBundlePath`). The driver checks at load time that the
-    path is an existing regular file. A file removed after that still lets cfg fall
-    through. Prefer `--authenticator`.
+    default bundle paths (`findBundlePath`). The driver checks that the path is an
+    existing regular file at load time and again before every cycle. If the check
+    fails, the cycle stops with a `cell/identity` row and makes no CLI call. A file
+    removed during a cycle can still let cfg fall through. Prefer `--authenticator`.
   - The `web_session` copy of `controller_cli` must name exactly its own
     `--authenticator`; a `--bundle` `controller_cli` is refused for `web_session`.
 - **Grant credential.** Read from the OS credential store into memory only (see
@@ -266,7 +277,7 @@ certificate: it is public and not a secret, so a plain file is right for it.
   would otherwise resend the `Authorization` header); timeouts on every call; a
   controller that drops the connection mid-response is a failed step.
 
-`cell/status`, `cell/targets`, `cell/kill_switch` and `cell/no_targets` are recorded
+`cell/status`, `cell/targets`, `cell/kill_switch`, `cell/no_targets` and `cell/identity` are recorded
 only on failure, so `compare` does not count their absence on the candidate as a
 regression.
 

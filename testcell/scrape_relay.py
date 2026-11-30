@@ -296,11 +296,7 @@ def main(argv=None):
     ap.add_argument("--config", required=True)
     ap.add_argument("--check", action="store_true")
     args = ap.parse_args(argv)
-    try:
-        import resource  # POSIX only: no core file can carry the in-memory key
-        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
-    except (ImportError, ValueError, OSError):
-        pass
+    credstore.disable_core_dumps()   # no core file can carry the in-memory key
     try:
         cfg = load_config(args.config)
         fetch = make_fetch(cfg["controller_ca"], load_key(cfg["credential"]))

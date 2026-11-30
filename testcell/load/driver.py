@@ -98,6 +98,7 @@ sys.path.insert(1, os.path.dirname(_HERE))
 import cell  # noqa: E402  (same directory; shares composition loading)
 import fence  # noqa: E402  (kill switch and target fence)
 import scenarios  # noqa: E402  (grant and web-session scenarios)
+import credstore  # noqa: E402  (testcell's OS credential store loader)
 from alerts import AlertSink  # noqa: E402  (testcell's append-only alert sink)
 from grant import redact  # noqa: E402
 
@@ -400,6 +401,12 @@ def run_cycle(comp, settings, cycle_no, runner=subprocess.run, clock=time.monoto
                   kill=fence.KillGuard(settings["kill_switch"]), transport=transport)
     try:
         ctx.check_kill("the cycle")
+        # The identity controller_cli names must still be usable (a --bundle file can
+        # disappear after load, and cfg would then fall back to default bundle paths).
+        problem = cell.identity_problem(comp["controller_cli"])
+        if problem:
+            ctx.record("cell", "identity", False, 0, problem)
+            return ctx.revision
         if rows is None:
             try:
                 rows = cell.status(comp, cell.Podman())["virtual"]
@@ -493,7 +500,7 @@ def summarize(rows, now=None):
 
 OK, REGRESSION, INSUFFICIENT = "ok", "regression", "insufficient"
 # Steps the driver records only on failure (besides every "<scenario>/error").
-FAILURE_ONLY_STEPS = {"cell/status", "cell/targets", "cell/kill_switch", "cell/no_targets"}
+FAILURE_ONLY_STEPS = {"cell/status", "cell/targets", "cell/kill_switch", "cell/no_targets", "cell/identity"}
 
 
 def compare(summary, last, thresholds, baseline=None, candidate=None):
@@ -588,6 +595,7 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
     cp.add_argument("--alert", action="store_true",
                     help="raise one warning in load.alert_sink when a step regressed")
     args = ap.parse_args(argv)
+    credstore.disable_core_dumps()   # the grant credential is held in memory
     try:
         for flag in ("baseline", "candidate"):
             v = getattr(args, flag, None)

@@ -172,6 +172,25 @@ def controller_identity(cli):
     return found[0]
 
 
+def identity_problem(cli):
+    """None when the identity controller_cli names can be used now, else why not.
+    cfg treats a --bundle path that is missing as only its first candidate and falls
+    through to the default bundle paths, so the file must exist as a regular file;
+    checked at load and again before every load cycle."""
+    try:
+        kind, value = controller_identity(cli)
+    except IdentityError as e:
+        return str(e)
+    if kind == "bundle":
+        try:
+            st = os.stat(value)
+        except OSError:
+            st = None
+        if st is None or not stat.S_ISREG(st.st_mode):
+            return "controller_cli --bundle must name an existing regular file"
+    return None
+
+
 def explicit_identity(cli):
     try:
         controller_identity(cli)
@@ -263,20 +282,9 @@ def validate(doc):
         # --tls-insecure (cmd/cfg) turns off TLS verification for every call made
         # through controller_cli; the cell never runs the CLI that way.
         raise CompositionError("controller_cli must not turn off TLS verification (--tls-insecure)")
-    if cli:
-        try:
-            kind, value = controller_identity(cli)
-        except IdentityError as e:
-            raise CompositionError(str(e)) from None
-        if kind == "bundle":
-            # cfg treats a --bundle path that is missing as only its first candidate and
-            # falls through to the default bundle paths, so the file must be there.
-            try:
-                st = os.stat(value)
-            except OSError:
-                st = None
-            if st is None or not stat.S_ISREG(st.st_mode):
-                raise CompositionError("controller_cli --bundle must name an existing regular file")
+    problem = identity_problem(cli) if cli else None
+    if problem:
+        raise CompositionError(problem)
     out = dict(doc)
     out["mac_prefix"] = ":".join(octets)
     out["network"] = {"name": net["name"], "mtu": mtu}

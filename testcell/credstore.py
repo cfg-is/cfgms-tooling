@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import os
 import re
+import stat
 import sys
 
 KINDS = ("windows_target", "systemd_credential")
@@ -67,6 +68,79 @@ def read_windows_credential(target):
     return _text(raw, target, "utf-16-le")
 
 
+# How systemd delivers a credential (systemd main, src/core/exec-credential.c,
+# write_credential and credentials_dir_finalize_permissions; systemd.exec(5),
+# "Credentials": "The data is only accessible to the user associated with the unit,
+# via the User=/DynamicUser= settings (as well as the superuser)"):
+# - The service manager creates each file 0600 and then fchmod()s it to 0400. Its
+#   owner is the manager's uid: root for a system unit, the user for a user unit.
+# - System unit with User=<x>: the file stays owned by root and gets an ACL entry
+#   "user:<x>:r". With an ACL, the group bits of st_mode show the ACL mask, so the
+#   file reads as 0440. Only where the file system cannot hold ACLs (ramfs) is the
+#   file chown()ed to <x> instead (still 0400, and the directory is remounted read-only).
+# - System unit running as root, and any user unit: owner = the process's uid, 0400.
+# - The directory is created 0700, its "w" bits are removed (0500), and for User=<x>
+#   it gets "user:<x>:r-x" (shown as 0550) or, without ACL support, a chown to <x>.
+# So a credential file is accepted when it is a regular file owned by the effective
+# uid or by root, has no "other" bits, and either has no group bits or has them only
+# through an ACL that grants nothing to any group and names no user but this one.
+# The directory must be a directory and not group/world-writable.
+_ACL_XATTR = "system.posix_acl_access"
+_ACL_USER, _ACL_GROUP_OBJ, _ACL_GROUP, _ACL_MASK = 0x02, 0x04, 0x08, 0x10
+
+
+def acl_grants_only(blob, uid):
+    """True when a POSIX access ACL (the Linux xattr encoding: a 4-byte version 2
+    header, then 8-byte entries of tag, permissions, id) gives no permission to the
+    owning group or any named group, and names no user other than uid."""
+    if len(blob) < 4 or int.from_bytes(blob[:4], "little") != 2 or (len(blob) - 4) % 8:
+        return False
+    for off in range(4, len(blob), 8):
+        tag = int.from_bytes(blob[off:off + 2], "little")
+        perm = int.from_bytes(blob[off + 2:off + 4], "little")
+        qual = int.from_bytes(blob[off + 4:off + 8], "little")
+        if tag in (_ACL_GROUP_OBJ, _ACL_GROUP) and perm:
+            return False
+        if tag == _ACL_USER and qual != uid:
+            return False
+    return True
+
+
+def _group_bits_ok(fd, mode, uid):
+    if not mode & 0o070:
+        return True
+    try:
+        blob = os.getxattr(fd, _ACL_XATTR)
+    except (AttributeError, OSError):
+        return False   # group bits without an ACL: the group can read it
+    return acl_grants_only(blob, uid)
+
+
+def _check_credentials_dir(d):
+    try:
+        st = os.stat(d)
+    except OSError as e:
+        raise CredentialError(f"cannot use CREDENTIALS_DIRECTORY: {e.strerror or e}") from None
+    if not stat.S_ISDIR(st.st_mode):
+        raise CredentialError("CREDENTIALS_DIRECTORY is not a directory")
+    if st.st_mode & 0o022:
+        raise CredentialError("CREDENTIALS_DIRECTORY is writable by group or others; systemd delivers "
+                              "credentials in a read-only directory (LoadCredentialEncrypted=)")
+
+
+def _check_credential_file(fd, name):
+    st = os.fstat(fd)
+    uid = os.geteuid()
+    if not stat.S_ISREG(st.st_mode):
+        raise CredentialError(f"credential {name!r} is not a regular file")
+    if st.st_uid not in (uid, 0):
+        raise CredentialError(f"credential {name!r} is owned by another user")
+    if st.st_mode & 0o007 or not _group_bits_ok(fd, st.st_mode, uid):
+        raise CredentialError(f"credential {name!r} is readable by group or others: a cleartext file is "
+                              "not a credential. Deliver it with systemd LoadCredentialEncrypted=, which "
+                              "creates it mode 0400 for the unit's user only")
+
+
 def read_systemd_credential(name, env=os.environ):
     d = env.get("CREDENTIALS_DIRECTORY")
     if not d:
@@ -74,16 +148,41 @@ def read_systemd_credential(name, env=os.environ):
                               "LoadCredentialEncrypted=")
     if not isinstance(name, str) or not NAME_RE.fullmatch(name):
         raise CredentialError("credential must be {\"windows_target\": NAME} or {\"systemd_credential\": NAME}")
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+    _check_credentials_dir(d)
+    # O_NOFOLLOW refuses a symlink; O_NONBLOCK keeps a FIFO from blocking the open or
+    # the read (it is then refused as not a regular file).
+    flags = (os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_CLOEXEC", 0)
+             | getattr(os, "O_NONBLOCK", 0))
     try:
-        fd = os.open(os.path.join(d, name), flags)   # a symlink is refused
-        with os.fdopen(fd, "rb") as f:
-            raw = f.read(MAX_SECRET_BYTES + 1)
+        fd = os.open(os.path.join(d, name), flags)
     except OSError as e:
         raise CredentialError(f"cannot read credential {name!r}: {e.strerror or e}") from None
+    try:
+        _check_credential_file(fd, name)
+        chunks, size = [], 0
+        while size <= MAX_SECRET_BYTES:
+            b = os.read(fd, MAX_SECRET_BYTES + 1 - size)
+            if not b:
+                break
+            chunks.append(b)
+            size += len(b)
+        raw = b"".join(chunks)
+    except OSError as e:
+        raise CredentialError(f"cannot read credential {name!r}: {e.strerror or e}") from None
+    finally:
+        os.close(fd)
     if len(raw) > MAX_SECRET_BYTES:
         raise CredentialError(f"credential {name!r} is larger than {MAX_SECRET_BYTES} bytes")
     return _text(raw, name, "utf-8")
+
+
+def disable_core_dumps():
+    """No core file can carry a secret held in memory. POSIX only; a no-op elsewhere."""
+    try:
+        import resource
+        resource.setrlimit(resource.RLIMIT_CORE, (0, 0))
+    except (ImportError, ValueError, OSError):
+        pass
 
 
 def _text(raw, name, encoding):
