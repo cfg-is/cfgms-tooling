@@ -569,7 +569,10 @@ echo "== file-fix: a '## Protected Paths' section is refused =="
 # The section lets an owner run change protected paths; file-fix is allowed
 # without a prompt, so it must refuse every heading form the owner run reads.
 pp_body() { # pp_body <path> <section text, printf format>
-  { write_body /dev/stdout; printf '\n'; printf "$2"; } > "$1"
+  # Not `{ write_body /dev/stdout; ...; } > file`: cat > /dev/stdout reopens
+  # the file at offset 0, so the later text would overwrite the body.
+  write_body "$TMP/pp-base.md"
+  { cat "$TMP/pp-base.md"; printf '\n'; printf "$2"; } > "$1"
 }
 PP_VARIANTS=(
   'plain|## Protected Paths\n- `.claude/agents/techlead.md`\n'
@@ -589,8 +592,6 @@ for v in "${PP_VARIANTS[@]}"; do
   i=$((i + 1)); desc="${v%%|*}"; sec="${v#*|}"
   f="$SCR/pp$i.md"
   if [[ "$desc" == "first section" ]]; then
-    # write_body truncates its target (cat > /dev/stdout reopens the file),
-    # so build the body in two files.
     write_body "$TMP/rest.md"
     { printf '## Protected Paths\n- `.claude/agents/techlead.md`\n\n'; cat "$TMP/rest.md"; } > "$f"
   else
