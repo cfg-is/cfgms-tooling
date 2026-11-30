@@ -11,6 +11,8 @@ deploy state file.
   cannot be checked; the load driver reads the same switch the same way.
 - DeployState: the running revisions and the no-retry record, written
   atomically (temp file, fsync, rename).
+- read_jsonl / append_jsonl: the append-only JSON Lines files (the alert sink,
+  the load baseline store): fsync per line, torn lines skipped and reported.
 """
 
 from __future__ import annotations
@@ -21,6 +23,9 @@ import os
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+# Not every platform has O_NOFOLLOW (Windows does not); there it is 0.
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
 if os.name == "nt":  # pragma: no cover - the agent runs on Linux; Windows is for local tests
     import msvcrt
@@ -62,7 +67,7 @@ def _now() -> str:
 def exclusive_lock(path: str | os.PathLike):
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o640)
+    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)
     try:
         _lock(fd, blocking=True)
         try:
@@ -82,7 +87,7 @@ class DeployLock:
 
     def acquire(self) -> bool:
         self.path.parent.mkdir(parents=True, exist_ok=True)
-        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o640)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         if not _lock(fd, blocking=False):
             os.close(fd)
             return False
@@ -150,6 +155,65 @@ class KillSwitch:
     def release(self) -> None:
         with contextlib.suppress(FileNotFoundError):
             self.path.unlink()
+
+
+def read_jsonl(path: str | os.PathLike) -> tuple[list[tuple[int, dict]], list[int]]:
+    """Read an append-only JSON Lines file.
+
+    Returns ([(line number, object)], [damaged line numbers]). Bytes are decoded
+    per line, so one line with an invalid byte, or one torn by a crash
+    mid-write, is reported on its own instead of making the file unreadable.
+    Damaged lines are skipped, never rewritten. A missing file is empty."""
+    p = Path(path)
+    events: list[tuple[int, dict]] = []
+    damaged: list[int] = []
+    if not p.exists():
+        return events, damaged
+    with p.open("rb") as f:
+        for lineno, raw in enumerate(f, 1):
+            raw = raw.strip()
+            if not raw:
+                continue
+            try:
+                ev = json.loads(raw.decode("utf-8"))
+            except (UnicodeDecodeError, json.JSONDecodeError):
+                damaged.append(lineno)
+                continue
+            if isinstance(ev, dict):
+                events.append((lineno, ev))
+            else:
+                damaged.append(lineno)
+    return events, damaged
+
+
+def append_jsonl(path: str | os.PathLike, event: dict) -> None:
+    """Append one event as one line and fsync it. The caller holds the file's
+    lock. A torn last line has no newline; the new event then starts on a fresh
+    line so it is not glued onto the torn one."""
+    p = Path(path)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    line = json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n"
+    # O_NOFOLLOW: a symlink planted at the path is refused (OSError), never
+    # followed to append somewhere else. A new file is created 0600.
+    readable = True
+    try:
+        fd = os.open(p, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    except PermissionError:
+        # A file this account may append to but not read: open write-only.
+        # The torn-last-line check needs a read, so it is skipped; a torn line
+        # may then get the new event glued on, and both lines read as damaged.
+        fd = os.open(p, os.O_WRONLY | os.O_APPEND | _O_NOFOLLOW)
+        readable = False
+    try:
+        size = os.fstat(fd).st_size
+        if readable and size > 0:
+            os.lseek(fd, size - 1, os.SEEK_SET)
+            if os.read(fd, 1) != b"\n":
+                line = "\n" + line
+        os.write(fd, line.encode("utf-8"))
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def atomic_write_json(path: str | os.PathLike, data) -> None:

@@ -22,6 +22,8 @@ config file on the agent host (see `config.example.json`).
 | Revision selection: newest green, never older, coalescing, no-retry | done |
 | One deploy at a time, kill switch, atomic deploy state | done |
 | `deploy plan` (dry run) | done |
+| Load baselines per revision, compared and alerted inside the one load compare (`load/driver.py compare`); `baseline list` reads the store | done, not yet run against a live cell |
+| Load-tenant isolation check per query (`queries isolation`) | done; no product signal has a tenant label |
 | Build and test-cell signing | next |
 | Controller rolling replacement with restore | next |
 | Steward rollout driver (ring 0 virtual, ring 0.5 hosts) | next |
@@ -38,6 +40,11 @@ testcell alerts raise --key K --severity info|warning|page --source SRC --title 
                       [--revision R]... [--evidence JSON]
 testcell queries list | check | lock
 testcell queries eval <name>... [--revision R] [--param k=v]... [--alert] [--json]
+testcell queries isolation [--json]
+testcell baseline list [--revision R] [--json]
+testcell baseline repair
+testcell baseline prune --keep-days N
+testcell baseline accept --query <name@version> --revision <full revision>
 testcell kill on --by <who> --reason <why> | off | status
 testcell deploy plan [--json]
 ```
@@ -85,6 +92,14 @@ Parameter values are checked before substitution:
 - `job` must use label-safe characters;
 - counts must be integers;
 - anything else may use only `[A-Za-z0-9_.:-]`.
+
+A `load` query also carries `worse` (`higher` or `lower`), `tolerance`
+(`{"ratio": r, "absolute": a}`) and, optionally, `each`
+(`{"<param>": [values...]}`). The catalog check refuses a load query without
+`worse` and `tolerance`, and refuses these fields on other kinds. A query with
+`each` reads one series per value, so `queries eval` needs that value as
+`--param`, for example `--param command_type=sync_config`; the load compare
+(`load/driver.py compare`) runs every value.
 
 `${revision}` must be the commit id exactly as the controller build embeds it
 in `cfgms_build_info`. The build step embeds the full 40-character id, so a
@@ -159,6 +174,232 @@ with the node label choosing the relay path.
 - In `enforce` mode, a failing gate blocks and may page.
 
 Cells start in `measure` until baselines justify thresholds.
+
+## Load baselines and regression alerts
+
+The load queries are compared inside the one load compare,
+`load/driver.py compare` (see [`load/README.md`](load/README.md#regression-baselines-criterion-6)).
+It evaluates every `load` query for the running controller revision from the
+deploy state, records each value in the baseline store, compares it with the
+previous revision's value, and, when the composition sets
+`load.prometheus_compare` to `enforce`, folds the result into the driver's
+verdict and exit code. `baseline.py` is the library it calls; `testcell baseline list` reads
+the store. The revision must be the full 40- or 64-digit commit id, so one
+commit is never stored under two names.
+
+### Store
+
+`<state_dir>/baselines.jsonl` holds one record per line: `ts`, `cell`,
+`revision`, `query` (`name@version`), `series` (the `each` value, or `{}`),
+`key`, `value` (a number or `null`), `promql` as run, `at`, `kill_switch` and
+`error`. Lines are only ever appended. Writers hold a lock on
+`baselines.jsonl.lock` and fsync each line. A torn or malformed line is
+skipped and reported by `baseline list` and by the compare. New store, sink
+and lock files are created 0600 (before this change: 0640), and appends refuse
+a symlink at the path. A file this account may write but not read is still
+appended to, without the torn-line check. Three commands rewrite the store, all
+atomically (temp file in the same directory, then `os.replace`, then a sync of
+the directory) under the store's lock. A temp file of that pattern older than
+an hour, left by a crash, is removed by the next rewrite. All three refuse
+while the cell config's kill switch (`<state_dir>/KILL`) is engaged. The
+testcell CLI reads only the cell config, so it does not see a different
+`load.kill_switch` path from a load composition: keep both on the same file.
+
+- `testcell baseline repair` moves every damaged line, with its line number,
+  to `baselines.damaged.jsonl` (appended) and prints what it moved.
+- `testcell baseline prune --keep-days N` drops records older than N days.
+  For each series and revision it keeps the newest record of any kind, the
+  newest usable record and the newest flagged record, so a compare gives the
+  same verdict before and after. It refuses a store with damaged lines.
+- `testcell baseline accept --query <name@version> --revision <full revision>`
+  clears the regression flag (see Reference below).
+
+`key` is the series identity: `name@version` plus every parameter the query
+ran with except the revision (job, window, the `each` value). Only records with
+the same key are compared. A version bump, a new window or a new job therefore
+starts a fresh baseline. `query_params` may not set an `each` parameter or
+`revision`: the compare refuses to start, because the value would read another
+series under this one's key.
+
+The unattended runner compares after every load cycle. Each compare reads the
+store in one streamed pass, keeping one record per series and revision in
+memory, and appends one line per series (17 today). The measured cost is in
+[`load/README.md`](load/README.md#regression-baselines-criterion-6).
+
+### Rules
+
+- **Maturity.** A query is evaluated, recorded and judged only once its whole
+  `window` lies after the running revision's start time (`since` in the deploy
+  state). Before that its series are `not_mature`: nothing is recorded, and the
+  verdict is insufficient with the time left. A missing start time ("no usable
+  start time") or a future one ("start time is in the future", a clock that
+  went backwards) is never mature. The not-mature reason is the only reason
+  line for those series.
+- **Reference.** For each series, the reference is the newest usable record of
+  a revision other than the current one. A record is usable when it has a
+  finite value, no error, was not recorded with the kill switch engaged, was
+  not itself a regression (`regression: true`, until `testcell baseline accept`
+  clears it), and its revision is not in the deploy state's no-retry record. So
+  one more deploy never clears a regression. A `+Inf` value
+  (`histogram_quantile` above the top bucket) is never a reference: its
+  allowance would be infinite and hide every later regression.
+- **Regression.** A change in the query's `worse` direction of more than
+  `max(tolerance.absolute, tolerance.ratio * |reference|)`. A change of exactly
+  that amount is not a regression; the comparison allows a relative slack of
+  1e-9 so float rounding does not turn the edge into one. The absolute floor
+  keeps a zero or small reference from turning noise into regressions. A
+  `+Inf` current value in the worse direction is a regression.
+- **No previous baseline.** Status `no_baseline`. The value is recorded and
+  becomes the reference for the next revision. No alert.
+- **No data, never had data.** Status `no_data`. Recorded with `value: null`,
+  never used as a reference, no alert. This is the state of a series the
+  product does not record yet: `load.command_completion_p95` for `sync_dna` and
+  `execute_script` stays empty until cfg-is/cfgms#6518, and the `route_class`
+  series `config` stays empty because no scenario calls a `config` route
+  ([`load/README.md`](load/README.md#regression-baselines-criterion-6) lists
+  what each scenario feeds).
+- **No data after usable data.** Status `data_lost`: the series has a usable
+  record within the last N revisions recorded for it (N is the composition's
+  `load.data_lost_revisions`, default 3; the current revision and no-retry
+  revisions count) that is also not older than `load.data_lost_days` (default
+  7, range 1 to 90; the record's evaluation time counts), and now returns
+  nothing. The time bound matters without new deploys: a series that stopped
+  on the only running revision is `no_data` after 7 days. So a rerun at the same revision,
+  or a rollback to the only revision that had data, is `data_lost` too. It
+  raises a `warning` with `--alert` (in `enforce`) and makes the verdict
+  insufficient: a lost signal is not proof that the revision is worse, but the
+  series could not be judged. A series with no usable value in its last N
+  recorded revisions has stopped: it is `no_data` again.
+- **Query error.** Status `error`. Recorded with the error, never used as a
+  reference.
+- **The same revision twice.** Every run is recorded. The current revision is
+  never its own reference, so a second run compares with the same previous
+  revision again. The alert key is the same, so the open alert is returned and
+  no duplicate is added. After the alert is acknowledged, a further regression
+  run raises a new one.
+- **Rolled-back previous revision.** A revision in the no-retry record (its
+  deploy failed or was rolled back) is never a reference. The compare goes to
+  the newest usable revision before it.
+- **Kill switch engaged.** Values are recorded with `kill_switch: true` and
+  status `kill_switch`; nothing is compared and no alert is raised. Those
+  records are never a reference: the load may have been paused or partial
+  while the switch was on.
+
+### Verdict
+
+- **regression** when any series regressed and the kill switch is released.
+- Otherwise **insufficient**, never ok, when any of these holds:
+  - the kill switch is engaged;
+  - the store has a damaged line (it may have been the only reference of a
+    series, which would otherwise turn a regression into a silent
+    `no_baseline`);
+  - a query failed (this includes Prometheus being unreachable);
+  - a series lost its data;
+  - no series could be compared, because every series had no data or no
+    baseline (for example a typo in `query_params.job`).
+- Otherwise **ok**.
+
+With the composition's `load.prometheus_compare` set to `enforce`, the driver
+exits 3 for regression, 4 for insufficient and 0 for ok, after folding in its
+step verdict: any regression wins, then any insufficient. With `measure`, this
+verdict is printed and the values are recorded, but the exit code is the step
+verdict's alone and no load-query alert is raised. With `off` (the default), the load queries are not run.
+A failure of the Prometheus part while it runs (an unreadable deploy state or
+store, a refused config or parameter, any other error) is insufficient in
+`enforce` and a note in `measure`; it never hides a step regression or its
+alert. The exit-2 cases (errors found when the composition is loaded) are listed
+in [`load/README.md`](load/README.md#regression-baselines-criterion-6).
+
+### Alerts
+
+Load-query alerts are raised only with `load.prometheus_compare` `enforce`. With
+`--alert`, a regression raises a `warning` keyed
+`load-regression:<candidate>:<baseline>`, the same key scheme as the driver's
+step regressions, so one bad revision pair is one alert whose evidence lists
+every finding (steps and series). A `data_lost` series raises
+`load-data-lost:<candidate>:<previous>`, never the regression key. The
+evidence holds, for each series, the query, series, series key, tolerance,
+allowance, delta, and for each revision its value, the PromQL as run and the
+evaluation time. The sink's open-alert rule de-duplicates repeats. A finding
+that first appears while the pair's alert is open is printed by the compare
+but not added to the open alert.
+
+Load alerts are warnings in both modes; the cell's `mode` does not change
+them. The shipped tolerances are first guesses; tune them from the spread of
+real baselines.
+
+### Drift
+
+The reference is the last usable revision, not a fixed level. A slow creep
+that stays under the tolerance at every deploy therefore never alerts, however
+far it adds up over many revisions. A regressed value does not become the
+reference (it is flagged), so later revisions keep being judged against the
+level before the regression until an operator runs `testcell baseline accept`.
+Read the history with `testcell baseline list` to see a trend; the compare
+step does not.
+
+### Prometheus client
+
+`prom.py` asks only the configured Prometheus: redirects are refused, an answer
+larger than 4 MiB is an error, and plain `http://` is accepted only for a
+loopback host (`https://` otherwise), checked when the config loads. Text from
+a Prometheus error answer is data: it is clipped to 200 characters and control
+characters are removed before it reaches the store, stdout or an alert. No
+error message repeats the URL.
+
+## Isolation from the load tenant
+
+Queries that speak for the real fleet should leave out the synthetic load
+tenant, and load queries should keep only it. That is possible only where the
+signal carries a tenant label. Today **no** product signal does: cfgms
+`docs/operations/service-level-signals.md` states "No signal carries a tenant,
+steward, command or path identifier", and the registering code agrees
+(`features/controller/api/signals_middleware.go`,
+`features/controller/commands/publisher.go`,
+`features/controller/server/signal_sources_stewards.go`,
+`features/controller/server/convergence_signal.go`).
+
+`queries.SIGNAL_TENANT_LABEL` records the tenant label of every metric the
+catalog reads (all `None` today). The catalog check fails when a query reads a
+metric missing from that table, and, for a metric that has a label, when the
+selector lacks `<label>!="${load_tenant}"` (gate, chaos) or
+`<label>="${load_tenant}"` (load) on any use. The selector is parsed into
+whole matchers (a label name must match exactly, so `xtenant` is not
+`tenant`; any whitespace around the parts is allowed), and a selector that
+does not parse is refused. Every metric name in the PromQL
+counts, whatever its prefix (a histogram's `_bucket`, `_sum` and `_count`
+series map to the histogram). A `__name__` matcher, or a selector with no
+metric name in front of it, is refused: either could read any metric, so no
+table entry could vouch for it. `testcell queries isolation` prints the state
+of each query:
+
+| Query | Metrics | State |
+|---|---|---|
+| `gate.controllers_up` | `up` | controller only |
+| `gate.leadership_changes` | `cfgms_leadership_changes_total` | controller only |
+| `gate.revision_converged` | `cfgms_build_info` | controller only |
+| `gate.storage_connected` | `cfgms_storage_connected` | controller only |
+| `gate.storage_probe_failures` | `cfgms_storage_probe_failures_total` | controller only |
+| `gate.unplanned_restarts` | `cfgms_process_start_time_seconds` | controller only |
+| `chaos.storage_connected_majority` | `cfgms_storage_connected` | controller only |
+| `gate.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: virtual stewards count toward `min_stewards` |
+| `chaos.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: same |
+| `gate.command_failure_ratio` | `cfgms_command_completion_seconds` | **mixed**: synthetic `sync_config` commands of `config_push` batch jobs count in both terms |
+| `gate.transport_delivery_failures` | `cfgms_transport_delivery_failures_total` | **mixed** |
+| `load.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: real stewards included |
+| `load.command_completion_p95` | `cfgms_command_completion_seconds` | **mixed**: `sync_config` fed by `config_push` batch jobs; `sync_dna` and `execute_script` empty until cfg-is/cfgms#6518 |
+| `load.config_convergence_p95` | `cfgms_config_convergence_seconds` | **mixed** |
+| `load.api_request_p95` | `cfgms_api_request_duration_seconds` | **mixed**: every caller |
+| `load.api_5xx_ratio` | `cfgms_api_requests_total` | **mixed**: every caller |
+
+"Controller only" signals describe the controller node itself, so the load
+tenant has no share in them. "Mixed" signals count real and synthetic activity
+together and cannot be split by any query. The most important consequence:
+while virtual stewards are connected, `gate.stewards_heartbeat_fresh` can pass
+with every real steward offline. Until the product exports a tenant-scoped
+signal (a product gap), set `min_stewards` to at least the number of virtual
+stewards plus the real stewards that must stay up, and read load regressions as
+regressions of the whole cell under load, not of the load tenant alone.
 
 ## Tests
 

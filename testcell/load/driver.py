@@ -25,13 +25,21 @@ Configuration lives in the cell composition (see cell.py) under "load":
     "api_read": {"operations": ["stewards", "steward", "steward_dna"]},
     "script_run": {"script_id": "<id>", "version": "<exact version>", "params": {},
                    "timeout_seconds": 300},
-    "web_session": {"authenticator": "<second software authenticator>"}
+    "web_session": {"authenticator": "<second software authenticator>"},
+    "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json",
+    "prometheus_compare": "off"
   }
 
 revision_file holds the deployed controller revision on its first line; the deploy
 pipeline writes it. The driver only reads it. kill_switch is the cell's kill switch
 file (testcell kill on); it is required. grant is required by api_read and
-script_run, web_session by the web_session scenario. job_selector is still
+script_run, web_session by the web_session scenario. testcell_config is the
+testcell cell config (testcell/config.py: prometheus_url, query_params, state_dir).
+prometheus_compare (default "off") sets the Prometheus part of compare: "off" not
+queried; "measure" queried, reported and recorded only (no alert, never part of
+the verdict);
+"enforce" part of the verdict. measure and enforce need testcell_config.
+job_selector is still
 validated so existing compositions load, but no scenario targets by it any more:
 every selector is the fenced id list (fence.target_selector).
 
@@ -65,17 +73,29 @@ Commands:
            failed steps for that window rather than stopping the driver; a restart
            resumes with no state to recover (results are append-only)
   report   per revision, scenario and step: samples, error rate, p50 and p95 latency
-  compare  candidate revision against a baseline (default: the revision with the most
-           recent result, which is the one running now even after a rollback,
-           against the other revision with enough samples whose results are most
-           recent); prints one "LOAD REGRESSION" line per regressed step (exit 3),
-           "LOAD OK" when steps were compared and none regressed (exit 0), or
-           "LOAD INSUFFICIENT" when nothing could be compared, for example right
-           after a deploy (exit 4; never reported as OK). A step that ran on the
-           baseline and never on the candidate is a regression. With --alert, a
-           regression also raises one warning in the cell's alert sink (testcell
-           alerts.py), keyed by the revision pair so a repeated compare does not
-           duplicate it while it is open
+  compare  the one load compare of the cell. Steps: candidate revision against a
+           baseline (default: the revision with the most recent result, which is
+           the one running now even after a rollback, against the other revision
+           with enough samples whose results are most recent). Below 20 latency
+           samples a side's p95 is taken with its largest sample dropped, so one
+           slow sample cannot make a regression. With prometheus_compare
+           measure or enforce, also the Prometheus load queries for the running
+           controller revision (testcell baseline.py: values recorded per
+           revision, compared with the previous revision's; only once the
+           query window lies after the revision's start); measure only
+           reports them. One verdict: "LOAD REGRESSION" lines and exit 3 when a
+           step (or, in enforce, a series) regressed; "LOAD INSUFFICIENT" and
+           exit 4 when no step could be compared or, in enforce, the Prometheus
+           part could not be judged (Prometheus unreachable, a query failed,
+           every series empty, a series lost its data, a damaged baseline line,
+           the kill switch engaged); never reported as OK; "LOAD OK" and exit 0
+           otherwise. A step that ran on the baseline and never on the
+           candidate is a regression. With
+           --alert, every step regression and, in enforce only, every series
+           regression and lost series raises a warning in
+           the cell's alert sink (testcell alerts.py), one per kind and revision
+           pair (baseline.alert_key), so a repeated compare does not duplicate it
+           while it is open
 
 Exit codes: 0 ok, 1 a run-time failure, 2 usage or composition error, 3 regression,
 4 insufficient data to compare.
@@ -95,11 +115,17 @@ import time
 _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(1, os.path.dirname(_HERE))
+import baseline  # noqa: E402  (testcell: Prometheus load baselines)
 import cell  # noqa: E402  (same directory; shares composition loading)
 import fence  # noqa: E402  (kill switch and target fence)
 import scenarios  # noqa: E402  (grant and web-session scenarios)
 import credstore  # noqa: E402  (testcell's OS credential store loader)
 from alerts import AlertSink  # noqa: E402  (testcell's append-only alert sink)
+from cellstate import DeployState, KillSwitch  # noqa: E402
+from config import ConfigError  # noqa: E402
+from config import load_config as load_testcell_config  # noqa: E402
+from prom import Prometheus  # noqa: E402
+from queries import CatalogError, load_catalog  # noqa: E402
 from grant import redact  # noqa: E402
 
 REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,79}$")
@@ -120,6 +146,7 @@ def job_target_count(out):
     m = JOB_TARGET_COUNT_RE.match(lines[0].rstrip("\r"))
     return int(m.group(1)) if m else None
 JOB_DONE = {"completed", "failed", "paused", "cancelled", "canceled", "rolled_back"}
+PROMETHEUS_COMPARE_MODES = ("off", "measure", "enforce")
 SCENARIOS = ("api_reads", "config_push", "api_read", "script_run", "web_session")
 DETAIL_MAX = 200
 
@@ -185,6 +212,20 @@ def load_settings(comp):
     if not comp.get("controller_cli"):
         raise cell.CompositionError("controller_cli is required to drive load")
     s["kill_switch"] = scenarios.abs_path(raw.get("kill_switch"), "load.kill_switch (the cell's kill switch file)")
+    s["testcell_config"] = (scenarios.abs_path(raw["testcell_config"], "load.testcell_config")
+                            if raw.get("testcell_config") is not None else None)
+    s["prometheus_compare"] = raw.get("prometheus_compare", "off")
+    if s["prometheus_compare"] not in PROMETHEUS_COMPARE_MODES:
+        raise cell.CompositionError(
+            f"load.prometheus_compare must be one of {', '.join(PROMETHEUS_COMPARE_MODES)}")
+    if s["prometheus_compare"] != "off" and not s["testcell_config"]:
+        raise cell.CompositionError("load.prometheus_compare measure or enforce needs load.testcell_config")
+    s["data_lost_revisions"] = raw.get("data_lost_revisions", 3)
+    if not _int_in(s["data_lost_revisions"], 1, 100):
+        raise cell.CompositionError("load.data_lost_revisions must be an integer from 1 to 100")
+    s["data_lost_days"] = raw.get("data_lost_days", 7)
+    if not _int_in(s["data_lost_days"], 1, 90):
+        raise cell.CompositionError("load.data_lost_days must be an integer from 1 to 90")
     s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
     return s
 
@@ -472,6 +513,30 @@ def _pct(values, p):
     return s[k]
 
 
+# Below this many latency samples, nearest-rank p95 is the maximum, so one slow
+# sample would move it. Once-per-cycle steps have about 12 to 20 samples per build.
+SMALL_SAMPLE = 20
+P95_NEAREST_RANK, P95_LARGEST_DROPPED = "nearest-rank", "largest dropped"
+
+
+def tail_p95(values):
+    """(p95, rule). From SMALL_SAMPLE samples up: the nearest-rank p95. Below that:
+    the nearest-rank p95 with the single largest sample dropped, so it takes two
+    slow samples to move it. Below 3 samples it stays the plain nearest-rank p95
+    (dropping one of two would report the minimum)."""
+    if len(values) >= SMALL_SAMPLE or len(values) < 3:
+        return _pct(values, 95), P95_NEAREST_RANK
+    return _pct(sorted(values)[:-1], 95), P95_LARGEST_DROPPED
+
+
+def _ms(v):
+    return "no latency samples" if v is None else f"{v} ms"
+
+
+def _tail(b):
+    return f"n={b.get('latency_n', 0)}, {b.get('p95_rule', P95_NEAREST_RANK)}"
+
+
 def summarize(rows, now=None):
     """{revision: {"scenario/step": {...}}} plus each revision's last-seen time. Rows
     stamped more than 10 minutes in the future (a host clock gone wrong) are ignored,
@@ -493,7 +558,9 @@ def summarize(rows, now=None):
     for rev in out.values():
         for b in rev.values():
             b["error_rate"] = round(b["errors"] / b["n"], 4)
-            b["p50_ms"], b["p95_ms"] = _pct(b["ms"], 50), _pct(b["ms"], 95)
+            b["p50_ms"] = _pct(b["ms"], 50)
+            b["p95_ms"], b["p95_rule"] = tail_p95(b["ms"])
+            b["latency_n"] = len(b["ms"])
             del b["ms"]
     return out, last
 
@@ -557,8 +624,11 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
         compared += 1
         if c["error_rate"] - b["error_rate"] > thresholds["max_error_rate_increase"]:
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
+        tail = f"p95 {_ms(b['p95_ms'])} -> {_ms(c['p95_ms'])} (baseline {_tail(b)}; candidate {_tail(c)})"
         if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
-            regressions.append(f"{key}: p95 {b['p95_ms']} ms -> {c['p95_ms']} ms")
+            regressions.append(f"{key}: {tail}")
+        else:
+            notes.append(f"{key}: {tail}")
     if regressions:
         return REGRESSION, baseline, candidate, regressions, notes
     if compared == 0:
@@ -566,20 +636,71 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
     return OK, baseline, candidate, [], notes
 
 
-def raise_regression_alert(settings, baseline, candidate, regressions, notes, summary):
-    """One warning per candidate/baseline pair in the cell's alert sink. Load alerts
-    are measure-only, so they are never raised above warning; while one is open for
-    the same pair, raising it again returns the open alert."""
-    if not settings.get("alert_sink"):
-        raise cell.CompositionError("compare --alert needs load.alert_sink")
-    sink = AlertSink(settings["alert_sink"])
-    return sink.raise_alert(
-        key=f"load-regression:{candidate}:{baseline}", cell=settings.get("cell_name", ""),
-        severity="warning", source="load",
-        title=f"Load regression on {candidate} against {baseline}: {len(regressions)} step(s)",
-        revisions=[r for r in (baseline, candidate) if r],
-        evidence={"regressions": regressions, "notes": notes, "thresholds": settings["thresholds"],
-                  "baseline": summary.get(baseline, {}), "candidate": summary.get(candidate, {})})
+def _same_revision(candidate, running):
+    """True when the step candidate names the running revision: equal, or an
+    abbreviation of it (at least 7 characters)."""
+    return candidate == running or (len(candidate) >= 7 and running.startswith(candidate))
+
+
+def _epoch(stamp):
+    """Epoch seconds of a deploy-state time ("2026-11-30T12:00:00Z"), or None
+    when it is missing or malformed (then nothing is mature)."""
+    try:
+        return datetime.datetime.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ").replace(
+            tzinfo=datetime.timezone.utc).timestamp()
+    except (TypeError, ValueError):
+        return None
+
+
+def prometheus_compare(settings, candidate, prom=None, at=None):
+    """The Prometheus half of compare: (verdict, reasons, findings, run). It
+    measures the running controller revision from the testcell deploy state, so
+    it is not run (INSUFFICIENT) when the step candidate is another revision."""
+    cfg = load_testcell_config(settings["testcell_config"])
+    state = DeployState(cfg.state_path).load()
+    running = state["running"].get("controller", {}).get("revision")
+    if not running:
+        return INSUFFICIENT, ["no running controller revision in the testcell deploy state"], [], None
+    if candidate and not _same_revision(candidate, running):
+        return INSUFFICIENT, [f"Prometheus measures the running revision {running}, "
+                              f"not the candidate {candidate}"], [], None
+    # Either switch file engaged (or unreadable) flags the values and judges nothing.
+    killed = any(KillSwitch(path).probe() is not None
+                 for path in sorted({str(cfg.kill_switch_path), settings["kill_switch"]}))
+    queries = [q for q in load_catalog().values() if q.kind == "load"]
+    run = baseline.compare(queries, prom or Prometheus(cfg.prometheus_url), dict(cfg.query_params),
+                           revision=running, store=baseline.BaselineStore(cfg.baselines_path),
+                           cell=cfg.cell, excluded=set(state["no_retry"]), kill_switch=killed, at=at,
+                           lost_within=settings["data_lost_revisions"],
+                           lost_days=settings["data_lost_days"],
+                           running_since=_epoch(state["running"].get("controller", {}).get("since")))
+    verdict, reasons = baseline.verdict(run)
+    return verdict, reasons, baseline.findings(run), run
+
+
+def prometheus_failure(e):
+    """The insufficient reason for a Prometheus part that failed while running.
+    testcell's own configuration and catalog errors are written not to echo
+    secrets (prom.url_problem); anything else is named by its type only."""
+    if isinstance(e, (ConfigError, CatalogError)):
+        return f"testcell: {e}"
+    return f"the Prometheus part failed ({type(e).__name__})"
+
+
+def fold(*verdicts):
+    """One verdict for both parts: any regression, else any insufficient, else ok."""
+    if REGRESSION in verdicts:
+        return REGRESSION
+    return INSUFFICIENT if INSUFFICIENT in verdicts else OK
+
+
+def step_findings(settings, baseline_rev, candidate, regressions):
+    return [{"kind": "regression", "candidate": candidate, "baseline": baseline_rev, "text": r,
+             "detail": {"source": "steps", "thresholds": settings["thresholds"]}} for r in regressions]
+
+
+def _fmt(v):
+    return "no data" if v is None else f"{v:g}"
 
 
 def main(argv=None, runner=subprocess.run, out=sys.stdout):
@@ -593,7 +714,9 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
     cp.add_argument("--baseline")
     cp.add_argument("--candidate")
     cp.add_argument("--alert", action="store_true",
-                    help="raise one warning in load.alert_sink when a step regressed")
+                    help="raise warnings in load.alert_sink: step regressions always; with "
+                         "load.prometheus_compare enforce also series regressions and lost series "
+                         "(data-lost); measure raises none for series")
     args = ap.parse_args(argv)
     credstore.disable_core_dumps()   # the grant credential is held in memory
     try:
@@ -603,6 +726,10 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                 raise cell.CompositionError(f"--{flag} must be a revision (letters, digits, '.', '_', '+', '-')")
         comp = cell.load_composition(args.composition)
         settings = load_settings(comp)
+        if getattr(args, "alert", False) and not settings.get("alert_sink"):
+            # Checked at load time, before anything is compared, so it can never
+            # hide a regression found in the same run.
+            raise cell.CompositionError("compare --alert needs load.alert_sink")
         if args.command == "run":
             # A scheduler that starts "run --once" every interval gets a fresh process
             # each time, so the cycle number comes from the clock: rotating steps (the
@@ -635,16 +762,66 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
             print(f"LOAD REGRESSION {cand} vs {base}: {r}", file=out)
         for n in notes:
             print(f"LOAD NOTE {n}", file=out)
-        if verdict == OK:
+        why = ["steps: nothing could be compared"] if verdict == INSUFFICIENT else []
+        found = step_findings(settings, base, cand, regs) if verdict == REGRESSION else []
+        pverdict, pmode = OK, settings["prometheus_compare"]
+        if pmode == "off":
+            print("LOAD NOTE prometheus load queries not run (load.prometheus_compare is off)", file=out)
+        else:
+            try:
+                pverdict, reasons, pfound, run = prometheus_compare(settings, cand)
+            except Exception as e:  # noqa: BLE001
+                # The Prometheus part never takes the step verdict or the step
+                # alert down with it. Found while running (not at load time), any
+                # failure makes it insufficient; only the type is shown for an
+                # unexpected one, whose message could hold a URL or file content.
+                pverdict, reasons, pfound, run = INSUFFICIENT, [prometheus_failure(e)], [], None
+            if pmode == "measure":
+                reasons = [f"(measure, not part of the verdict) {r}" for r in reasons]
+            for c in (run.comparisons if run else []):
+                prev = "-" if c.previous_revision is None else f"{_fmt(c.previous_value)}@{c.previous_revision}"
+                err = f" error: {c.error}" if c.error else ""
+                print(f"LOAD SERIES {c.status} {c.name} value={_fmt(c.value)} previous={prev}{err}", file=out)
+            label = "LOAD REGRESSION" if pmode == "enforce" else "LOAD NOTE prometheus: (measure) regression"
+            for f in pfound:
+                if f["kind"] == "regression":
+                    print(f"{label} {f['candidate']} vs {f['baseline']}: {f['text']}", file=out)
+            for r in reasons:
+                print(f"LOAD NOTE prometheus: {r}", file=out)
+            if pmode == "measure":
+                pverdict = OK  # printed and recorded only: never the verdict, never an alert
+            else:
+                if pverdict == INSUFFICIENT:
+                    why += [f"prometheus: {r}" for r in reasons]
+                found += pfound
+        final = fold(verdict, pverdict)
+        if args.alert and found:
+            raised, failure = [], None
+            try:
+                baseline.raise_load_alerts(AlertSink(settings["alert_sink"]), settings.get("cell_name", ""),
+                                           found, out=raised)
+            except Exception as e:  # noqa: BLE001
+                # The verdict stands whatever the sink does: a sink that cannot
+                # be written is reported, never turned into exit 1 or 0.
+                failure = e
+            for key, aid, created in raised:
+                print(f"LOAD ALERT {aid} {key} ({'new' if created else 'already open'})", file=out)
+            if failure is not None:
+                written = {key for key, _, _ in raised}
+                missed = [f for f in found
+                          if baseline.alert_key(f["kind"], f["candidate"], f["baseline"]) not in written]
+                print(f"LOAD NOTE alert sink {settings['alert_sink']} not written ({type(failure).__name__}); "
+                      f"{len(missed)} finding(s) not alerted", file=out)
+        if final == OK:
             print(f"LOAD OK {cand} vs {base}", file=out)
             return 0
-        if verdict == INSUFFICIENT:
-            print(f"LOAD INSUFFICIENT {cand} vs {base or 'none'}: nothing could be compared", file=out)
+        if final == INSUFFICIENT:
+            print(f"LOAD INSUFFICIENT {cand} vs {base or 'none'}: {'; '.join(why)}", file=out)
             return 4
-        if args.alert:
-            alert, created = raise_regression_alert(settings, base, cand, regs, notes, summary)
-            print(f"LOAD ALERT {alert.id} ({'new' if created else 'already open'})", file=out)
         return 3
+    except (ConfigError, CatalogError) as e:
+        print(f"load: testcell: {e}", file=sys.stderr)
+        return 2
     except cell.CompositionError as e:
         print(f"load: {e}", file=sys.stderr)
         return 2

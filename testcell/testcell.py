@@ -7,6 +7,11 @@
     testcell alerts raise --key K --severity S --source SRC --title T [--revision R]... [--evidence JSON]
     testcell queries list | check | lock
     testcell queries eval <name>... [--revision R] [--param k=v]... [--alert]
+    testcell queries isolation [--json]
+    testcell baseline list [--revision R] [--json]
+    testcell baseline repair
+    testcell baseline accept --query <name@version> --revision <full revision>
+    testcell baseline prune --keep-days N
     testcell kill on --by <who> --reason <why> | off | status
     testcell deploy plan [--json]
 
@@ -14,6 +19,9 @@ The cell config comes from --config, $TESTCELL_CONFIG or
 /etc/cfgms-testcell/cell.json. Exit codes: 0 ok, 1 a check failed, a gate
 blocked or GitHub/Prometheus could not be read, 2 usage or configuration
 error, 3 the kill switch is engaged.
+
+The load compare (Prometheus load queries and the driver's step results, one
+verdict) is `load/driver.py compare`; `baseline list` only reads the store.
 """
 
 from __future__ import annotations
@@ -26,11 +34,13 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from alerts import AlertError, AlertSink  # noqa: E402
+from baseline import BaselineStore  # noqa: E402
 from cellstate import DeployState, KillSwitch  # noqa: E402
 from config import ConfigError  # noqa: E402
 from config import load_config as _load_config  # noqa: E402
 from prom import Prometheus, PromError  # noqa: E402
-from queries import CatalogError, alert_severity, evaluate, load_catalog, update_lock  # noqa: E402
+from queries import (CatalogError, alert_severity, evaluate, isolation_report,  # noqa: E402
+                     load_catalog, update_lock)
 from selector import GitHubSource, SourceError, select_revision  # noqa: E402
 
 EXIT_OK, EXIT_FAIL, EXIT_USAGE, EXIT_KILLED = 0, 1, 2, 3
@@ -173,6 +183,93 @@ def cmd_queries_eval(args) -> int:
     return EXIT_FAIL if blocked else EXIT_OK
 
 
+def cmd_queries_isolation(args) -> int:
+    rows = isolation_report(load_catalog())
+    if args.json:
+        _print_json(rows)
+        return EXIT_OK
+    text = {"controller": "controller only, no tenant share",
+            "filtered": "load tenant filtered",
+            "mixed": "MIXED: no tenant label, real and synthetic load counted together"}
+    for r in rows:
+        print(f"{r['query']:<40} {r['kind']:<6} {text[r['isolation']]}  ({', '.join(r['metrics'])})")
+    return EXIT_OK
+
+
+# -- load baselines ---------------------------------------------------------
+
+def cmd_baseline_list(args) -> int:
+    store = BaselineStore(load_config(args.config).baselines_path)
+    items = [r for r in store.records() if not args.revision or r["revision"] == args.revision]
+    if args.json:
+        _print_json(items)
+    else:
+        if not items:
+            print("No baselines.")
+        for r in items:
+            series = ",".join(f"{k}={v}" for k, v in sorted((r.get("series") or {}).items()))
+            val = "no data" if r["value"] is None else f"{r['value']:g}"
+            flags = " ".join(f for f, on in (("kill-switch", r.get("kill_switch")),
+                                             ("error", r.get("error"))) if on)
+            print(f"{r.get('ts', '')}  {r['revision'][:12]}  {r['query']}"
+                  f"{'[' + series + ']' if series else ''}  {val}  {flags}".rstrip())
+    if store.damaged_lines:
+        print(f"warning: {len(store.damaged_lines)} damaged line(s) skipped in {store.path}: "
+              f"{store.damaged_lines}", file=sys.stderr)
+    return EXIT_OK
+
+
+def _store_rewrite_allowed(cfg) -> bool:
+    """A rewrite of the store is refused while the kill switch is engaged."""
+    reason = KillSwitch(cfg.kill_switch_path).probe()
+    if reason:
+        print(f"testcell: {reason}; the baseline store is not rewritten", file=sys.stderr)
+        return False
+    return True
+
+
+def cmd_baseline_repair(args) -> int:
+    cfg = load_config(args.config)
+    if not _store_rewrite_allowed(cfg):
+        return EXIT_KILLED
+    store = BaselineStore(cfg.baselines_path)
+    moved = store.repair()
+    if moved:
+        print(f"moved {len(moved)} damaged line(s) {moved} from {store.path} to {store.damaged_path}")
+    else:
+        print(f"no damaged lines in {store.path}")
+    return EXIT_OK
+
+
+def cmd_baseline_accept(args) -> int:
+    cfg = load_config(args.config)
+    if not _store_rewrite_allowed(cfg):
+        return EXIT_KILLED
+    store = BaselineStore(cfg.baselines_path)
+    n = store.accept(args.query, args.revision)
+    if n:
+        print(f"accepted {n} regressed record(s) of {args.query} at {args.revision}: "
+              "they can now be the reference of later revisions")
+        return EXIT_OK
+    print(f"no regressed record of {args.query} at {args.revision}; nothing changed", file=sys.stderr)
+    return EXIT_FAIL
+
+
+def cmd_baseline_prune(args) -> int:
+    cfg = load_config(args.config)
+    if not _store_rewrite_allowed(cfg):
+        return EXIT_KILLED
+    store = BaselineStore(cfg.baselines_path)
+    try:
+        dropped = store.prune(args.keep_days)
+    except ValueError as e:
+        print(f"testcell: {e}", file=sys.stderr)
+        return EXIT_FAIL
+    print(f"dropped {dropped} record(s) older than {args.keep_days} day(s) from {store.path}; "
+          "the newest usable record of each series and revision is kept")
+    return EXIT_OK
+
+
 # -- kill switch ------------------------------------------------------------
 
 def cmd_kill(args) -> int:
@@ -272,6 +369,24 @@ def build_parser() -> argparse.ArgumentParser:
     ev.add_argument("--alert", action="store_true", help="raise an alert for each failing query")
     ev.add_argument("--json", action="store_true")
     ev.set_defaults(fn=cmd_queries_eval)
+    iso = qu.add_parser("isolation", help="which queries can filter the synthetic load tenant")
+    iso.add_argument("--json", action="store_true")
+    iso.set_defaults(fn=cmd_queries_isolation)
+
+    ba = sub.add_parser("baseline", help="per-revision load baselines").add_subparsers(dest="cmd", required=True)
+    bl = ba.add_parser("list", help="recorded baselines, oldest first")
+    bl.add_argument("--revision")
+    bl.add_argument("--json", action="store_true")
+    bl.set_defaults(fn=cmd_baseline_list)
+    ba.add_parser("repair", help="move damaged lines to <store>.damaged.jsonl and rewrite the store"
+                  ).set_defaults(fn=cmd_baseline_repair)
+    bac = ba.add_parser("accept", help="accept a regressed level on purpose: it may be a reference again")
+    bac.add_argument("--query", required=True, help="load query name@version")
+    bac.add_argument("--revision", required=True, help="full commit id")
+    bac.set_defaults(fn=cmd_baseline_accept)
+    bp = ba.add_parser("prune", help="drop old records; keep each series' newest usable record per revision")
+    bp.add_argument("--keep-days", type=int, required=True)
+    bp.set_defaults(fn=cmd_baseline_prune)
 
     ki = sub.add_parser("kill", help="the deploy kill switch")
     ki.add_argument("action", choices=("on", "off", "status"))

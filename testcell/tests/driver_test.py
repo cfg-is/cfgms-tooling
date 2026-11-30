@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import io
 import json
@@ -10,15 +11,20 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "load"))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(2, str(Path(__file__).resolve().parent))
 
 import cell  # noqa: E402
 import driver  # noqa: E402
 from alerts import AlertSink  # noqa: E402
+from cellstate import DeployState, KillSwitch  # noqa: E402
+from queries import load_catalog  # noqa: E402
+from queries_test import PromServer  # noqa: E402
 
 SID1, SID2 = "steward-1795-aaa", "steward-1795-bbb"
 JOB = "b13b0aa9-2561-46f2-acd5-d1787acca0a8"
@@ -282,7 +288,9 @@ class CompareTests(unittest.TestCase):
         rows.append(row("a", "steward_list", False, 0, "2026-11-29T00:00:01Z"))
         summary, last = driver.summarize(rows)
         b = summary["a"]["api_reads/steward_list"]
-        self.assertEqual((b["n"], b["errors"], b["p50_ms"], b["p95_ms"]), (11, 1, 500, 1000))
+        # 10 latency samples: below 20 the largest (1000) is dropped from the p95.
+        self.assertEqual((b["n"], b["errors"], b["p50_ms"], b["p95_ms"]), (11, 1, 500, 900))
+        self.assertEqual((b["latency_n"], b["p95_rule"]), (10, "largest dropped"))
         self.assertEqual(last["a"], "2026-11-29T00:00:01Z")
 
     def test_no_regression(self):
@@ -349,6 +357,64 @@ class CompareTests(unittest.TestCase):
             out = io.StringIO()
             self.assertEqual(driver.main(["--composition", cpath, "compare"], out=out), 0)
             self.assertIn("LOAD OK b vs a", out.getvalue())
+
+
+class TailP95Tests(unittest.TestCase):
+    """One slow sample among fewer than 20 must not make a p95 regression."""
+
+    def rows(self, rev, values, day):
+        return [row(rev, "steward_list", True, ms, f"2026-11-{day}T00:00:00Z") for ms in values]
+
+    def verdict(self, base_values, cand_values):
+        s, last = driver.summarize(self.rows("a", base_values, 28) + self.rows("b", cand_values, 29))
+        v, _, _, regs, notes = driver.compare(s, last, TH)
+        return v, regs, notes, s
+
+    BASE = [600, 610, 620, 630, 640, 650, 590, 605, 615, 625, 635, 645, 598, 608, 618, 628, 638, 650, 612]
+
+    def test_live_shape_one_slow_sample_is_ok(self):
+        # 18 samples in 559-632 ms plus one 1404 ms (19 samples: nearest-rank p95 is
+        # the maximum), against a baseline near 650 ms.
+        cand = [559 + 4 * i for i in range(18)] + [1404]
+        v, regs, notes, s = self.verdict(self.BASE, cand)
+        self.assertEqual((v, regs), (driver.OK, []))
+        line = next(n for n in notes if n.startswith("api_reads/steward_list: p95"))
+        self.assertIn("candidate n=19, largest dropped", line)
+        self.assertIn("baseline n=19, largest dropped", line)
+
+    def test_every_sample_slower_is_a_regression(self):
+        v, regs, _, _ = self.verdict(self.BASE, [x * 2 for x in self.BASE])
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertIn("largest dropped", regs[0])
+
+    def test_two_slow_samples_among_15_are_a_regression(self):
+        cand = [600 + i for i in range(13)] + [1400, 1450]
+        v, regs, _, s = self.verdict(self.BASE, cand)
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertEqual(s["b"]["api_reads/steward_list"]["p95_ms"], 1400)
+
+    def test_below_three_samples_nothing_is_dropped(self):
+        self.assertEqual(driver.tail_p95([100, 900]), (900, "nearest-rank"), "not the minimum")
+        self.assertEqual(driver.tail_p95([100]), (100, "nearest-rank"))
+        self.assertEqual(driver.tail_p95([100, 200, 900]), (200, "largest dropped"))
+
+    def test_a_step_with_only_failed_rows_says_no_latency_samples(self):
+        rows = self.rows("a", self.BASE, 28) + [row("b", "steward_list", False, 0, "2026-11-29T00:00:00Z")
+                                                for _ in range(19)]
+        s, last = driver.summarize(rows)
+        _, _, _, regs, notes = driver.compare(s, last, TH)
+        text = " ".join(regs + notes)
+        self.assertIn("-> no latency samples (baseline n=19", text)
+        self.assertNotIn("None", text)
+
+    def test_from_20_samples_the_plain_nearest_rank_p95(self):
+        base = [600 + i for i in range(25)]
+        cand = [600 + i for i in range(23)] + [1400, 1450]
+        v, regs, _, s = self.verdict(base, cand)
+        b = s["b"]["api_reads/steward_list"]
+        self.assertEqual((b["p95_ms"], b["p95_rule"], b["latency_n"]), (1400, "nearest-rank", 25))
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertIn("candidate n=25, nearest-rank", regs[0])
 
 
 def write_results(tmp, rows, extra=""):
@@ -526,6 +592,487 @@ class ReviewFindingTests(unittest.TestCase):
             finally:
                 cell.status, cell.Podman = orig, orig_podman
         self.assertEqual(rc, 1)
+
+
+RA, RB = "a" * 40, "b" * 40
+
+
+class PrometheusCompareTests(unittest.TestCase):
+    """driver.py compare is the one load compare: driver steps and the Prometheus
+    load queries in one verdict and one exit-code contract."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp))
+        self.srv = PromServer()
+        self.addCleanup(self.srv.close)
+        self.tc_dir = os.path.join(self.tmp, "tc")
+        os.makedirs(self.tc_dir)
+        self.tc_cfg = os.path.join(self.tc_dir, "cell.json")
+        self.write_tc(self.srv.url)
+        self.sink = os.path.join(self.tmp, "alerts.jsonl")
+        self.cpath = os.path.join(self.tmp, "composition.json")
+        self.set_mode("enforce")
+        self.loads = [q for q in load_catalog().values() if q.kind == "load"]
+        self.rows = []
+
+    def set_mode(self, mode):
+        extra = {} if mode is None else {"prometheus_compare": mode}
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, alert_sink=self.sink, cell_name="lab", testcell_config=self.tc_cfg, **extra)))
+
+    def write_tc(self, url):
+        Path(self.tc_cfg).write_text(json.dumps({
+            "cell": "lab", "repo": "acme-corp/product", "required_contexts": ["Post-merge build check"],
+            "prometheus_url": url, "state_dir": self.tc_dir, "mode": "measure",
+            "query_params": {"job": "j", "window": "15m", "min_stewards": 1}}))
+
+    def answer(self, value):
+        """Every load series answers value (None: empty result)."""
+        for q in self.loads:
+            for b in q.bindings():
+                rendered = q.render({"job": "j", "window": "15m", "revision": RA, **b})
+                if value is None:
+                    self.srv.vector(rendered)
+                else:
+                    self.srv.vector(rendered, value)
+
+    def deploy(self, rev, ms, day, since_ago=3600):
+        """rev runs since since_ago seconds (None: no start time); 15m window."""
+        def started(s):
+            s["running"]["controller"] = {"revision": rev}
+            if since_ago is not None:
+                t = datetime.datetime.now(datetime.timezone.utc) - datetime.timedelta(seconds=since_ago)
+                s["running"]["controller"]["since"] = t.strftime("%Y-%m-%dT%H:%M:%SZ")
+        DeployState(os.path.join(self.tc_dir, "state.json")).update(started)
+        self.rows += [row(rev, "steward_list", True, ms, f"2026-11-{day}T00:00:00Z") for _ in range(10)]
+        write_results(self.tmp, self.rows)
+
+    def compare(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = driver.main(["--composition", self.cpath, "compare", *args], out=out)
+        return rc, out.getvalue(), err.getvalue()
+
+    def baseline_then(self, value, ms=500):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)  # one revision: nothing to compare yet
+        self.deploy(RB, ms, 29)
+        self.answer(value)
+
+    def test_ok_only_when_both_parts_compared(self):
+        self.baseline_then(10)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"LOAD OK {RB} vs {RA}", out)
+        self.assertIn("LOAD SERIES ok load.config_convergence_p95@", out)
+
+    def test_series_regression_fails_the_compare_while_steps_pass(self):
+        self.baseline_then(1000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"LOAD REGRESSION {RB} vs {RA}: load.config_convergence_p95@", out)
+        self.assertNotIn("LOAD OK", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual((a.key, a.severity, a.source), (f"load-regression:{RB}:{RA}", "warning", "load"))
+
+    def test_step_and_series_regressions_of_one_pair_share_one_alert(self):
+        self.baseline_then(1000, ms=5000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertTrue(any(f.startswith("api_reads/steward_list") for f in a.evidence["findings"]))
+        self.assertTrue(any(f.startswith("load.") for f in a.evidence["findings"]))
+        self.assertIn("(already open)", self.compare("--alert")[1])
+
+    def test_every_series_empty_is_insufficient_even_when_steps_pass(self):
+        self.deploy(RA, 500, 28)
+        self.answer(None)
+        self.compare()
+        self.deploy(RB, 500, 29)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("prometheus: no series could be compared", out)
+        self.assertNotIn("LOAD OK", out)
+
+    def test_unreachable_prometheus_is_insufficient(self):
+        self.baseline_then(10)
+        self.write_tc("http://127.0.0.1:1")
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("prometheus: query failed", out)
+
+    def test_step_regression_wins_over_an_insufficient_prometheus_part(self):
+        self.baseline_then(10, ms=5000)
+        self.write_tc("http://127.0.0.1:1")
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 3, out)
+        self.assertIn("prometheus: query failed", out)
+        self.assertNotIn("LOAD INSUFFICIENT", out)
+
+    def test_damaged_baseline_line_is_insufficient(self):
+        self.baseline_then(1000)
+        store = os.path.join(self.tc_dir, "baselines.jsonl")
+        Path(store).write_text("{torn\n")
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("damaged line", out)
+
+    def test_lost_series_warns_and_is_insufficient(self):
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn(f"no data any more at {RB} for load.config_convergence_p95@", out)
+        self.assertIn(f"(last value at {RA})", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-data-lost:{RB}:{RA}")
+
+    def test_data_lost_on_the_same_revision_names_the_same_pair_as_its_alert(self):
+        self.baseline_then(10)
+        self.compare()  # RB has values now
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn(f"(last value at {RB})", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-data-lost:{RB}:{RB}")
+
+    # -- the Prometheus part never takes the step verdict down (review 3, F1/F2) --
+
+    def corrupt_state(self):
+        Path(os.path.join(self.tc_dir, "state.json")).write_text("{not json")
+
+    def test_measure_survives_any_prometheus_failure(self):
+        self.set_mode("measure")
+        self.baseline_then(10, ms=5000)
+        self.corrupt_state()
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("the Prometheus part failed (JSONDecodeError)", out)
+        self.assertNotIn("Traceback", err)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertTrue(a.evidence["findings"][0].startswith("api_reads/steward_list"))
+
+    def test_measure_failure_leaves_an_ok_step_verdict_ok(self):
+        self.set_mode("measure")
+        self.baseline_then(10)
+        os.remove(os.path.join(self.tc_dir, "baselines.jsonl"))
+        os.makedirs(os.path.join(self.tc_dir, "baselines.jsonl"))
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(IsADirectoryError)", out)
+
+    def test_enforce_failure_is_insufficient_and_a_step_regression_still_wins(self):
+        self.baseline_then(10)
+        self.corrupt_state()
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("prometheus: the Prometheus part failed (JSONDecodeError)", out)
+        # The candidate's steps are now slow too.
+        self.rows += [row(RB, "steward_list", True, 9000, "2026-11-29T00:00:01Z") for _ in range(10)]
+        write_results(self.tmp, self.rows)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-regression:{RB}:{RA}")
+
+    def test_enforce_testcell_config_errors_found_while_running_are_insufficient(self):
+        self.baseline_then(10, ms=5000)
+        os.remove(self.tc_cfg)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("prometheus: testcell: no cell config", out)
+        self.assertEqual(len(AlertSink(self.sink).alerts()), 1)
+
+    def test_data_lost_bound_comes_from_the_composition(self):
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, alert_sink=self.sink, testcell_config=self.tc_cfg, prometheus_compare="enforce",
+            data_lost_revisions=1)))
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        self.assertIn("LOAD SERIES data_lost load.config_convergence_p95@", self.compare()[1])
+        # RB is now the only revision within the bound of 1, and it has no value.
+        self.assertIn("LOAD SERIES no_data load.config_convergence_p95@", self.compare()[1])
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, data_lost_revisions=0))
+        self.assertEqual(driver.load_settings(composition(self.tmp))["data_lost_revisions"], 3)
+
+    # -- maturity: the query window must hold only the running revision's traffic --
+
+    def store_revisions(self):
+        p = os.path.join(self.tc_dir, "baselines.jsonl")
+        return [json.loads(ln)["revision"] for ln in Path(p).read_text().splitlines()] if os.path.exists(p) else []
+
+    def test_just_after_a_deploy_nothing_is_recorded_and_enforce_is_4(self):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 29, since_ago=60)  # 15m window, deployed a minute ago
+        self.answer(1000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("not mature", out)
+        self.assertIn("s left", out)
+        self.assertNotIn(RB, self.store_revisions(), "nothing recorded for the new revision")
+        self.assertEqual(AlertSink(self.sink).alerts(), [])
+        self.deploy(RB, 500, 29, since_ago=901)  # same revision, the window has passed
+        self.rows = self.rows[:-10]
+        write_results(self.tmp, self.rows)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 3, out)
+        self.assertIn(RB, self.store_revisions())
+
+    def test_missing_start_time_is_not_mature(self):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 29, since_ago=None)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("no usable start time", out)
+
+    def test_measure_just_after_a_deploy_is_a_note(self):
+        self.set_mode("measure")
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 29, since_ago=60)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(measure, not part of the verdict) not mature", out)
+
+    # -- inputs the driver must pass to the baseline compare --
+
+    def test_the_composition_kill_switch_counts_in_the_prometheus_part(self):
+        self.baseline_then(1000)
+        KillSwitch(os.path.join(self.tmp, "KILL")).engage("ops", "maintenance")  # load.kill_switch
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("kill switch engaged", out)
+
+    def test_no_retry_revisions_are_never_the_reference(self):
+        rc_ = "c" * 40
+        self.deploy(RA, 500, 27)
+        self.answer(10)
+        self.compare()
+        self.deploy(RB, 500, 28)
+        self.answer(5)  # better, so RB is a usable reference
+        self.compare()
+        DeployState(os.path.join(self.tc_dir, "state.json")).mark_no_retry(RB, "rolled back")
+        self.deploy(rc_, 500, 29)
+        self.answer(9)  # vs RB (5): a regression; vs RA (10): ok
+        rc, out, _ = self.compare()
+        self.assertIn(f"LOAD SERIES ok load.config_convergence_p95@2 value=9 previous=10@{RA}", out)
+        self.assertEqual(rc, 0, out)
+
+    def test_a_candidate_prefix_shorter_than_7_is_not_the_running_revision(self):
+        self.baseline_then(10)
+        rc, out, _ = self.compare("--candidate", RB[:6])
+        self.assertIn(f"not the candidate {RB[:6]}", out)
+        self.assertEqual(rc, 4)
+        self.assertNotIn(f"not the candidate {RB[:7]}", self.compare("--candidate", RB[:7])[1])
+
+    def test_cell_identity_failures_gone_on_the_candidate_is_not_a_regression(self):
+        # main's cell/identity row is failure-only, like the other cell/* rows.
+        self.rows += [{"revision": RA, "scenario": "cell", "step": "identity", "ok": False, "ms": 0,
+                       "ts": "2026-11-28T00:00:00Z"} for _ in range(6)]
+        self.baseline_then(10)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("cell/identity: failed 6 times on the baseline, absent on the candidate", out)
+
+    # -- a sink that cannot be written never changes the verdict --
+
+    def test_unwritable_sink_in_measure_with_a_step_regression_keeps_exit_3(self):
+        self.set_mode("measure")
+        os.makedirs(self.sink)  # a directory where the sink file should be
+        self.baseline_then(10, ms=5000)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn(f"LOAD NOTE alert sink {self.sink} not written (IsADirectoryError)", out)
+        self.assertNotIn("Traceback", err)
+
+    def test_unwritable_sink_in_enforce_with_a_series_regression_keeps_exit_3(self):
+        os.makedirs(self.sink)
+        self.baseline_then(1000)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 3, out + err)
+        self.assertIn("not written (IsADirectoryError)", out)
+
+    def test_sink_failing_halfway_reports_what_was_written(self):
+        class FailsOnSecondWrite(AlertSink):
+            calls = 0
+
+            def raise_alert(self, **kw):
+                FailsOnSecondWrite.calls += 1
+                if FailsOnSecondWrite.calls == 2:
+                    raise OSError("disk full")
+                return super().raise_alert(**kw)
+
+        real = driver.AlertSink
+        driver.AlertSink = FailsOnSecondWrite
+        self.addCleanup(setattr, driver, "AlertSink", real)
+        self.baseline_then(10, ms=5000)  # a step regression ...
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))  # ... and one lost series
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"load-regression:{RB}:{RA} (new)", out, "the written alert is printed")
+        self.assertIn("not written (OSError); 1 finding(s) not alerted", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-regression:{RB}:{RA}")
+
+    def test_unwritable_sink_with_a_lost_series_keeps_exit_4(self):
+        os.makedirs(self.sink)
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("not written", out)
+
+    def test_data_lost_time_bound_comes_from_the_composition(self):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        store = Path(os.path.join(self.tc_dir, "baselines.jsonl"))
+        two_days_ago = time.time() - 2 * 86400
+        recs = [json.loads(ln) for ln in store.read_text().splitlines()]
+        store.write_text("".join(json.dumps({**r, "at": two_days_ago}) + "\n" for r in recs))
+        self.deploy(RB, 500, 29)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        self.assertIn("LOAD SERIES data_lost load.config_convergence_p95@", self.compare()[1], "within 7 days")
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, alert_sink=self.sink, testcell_config=self.tc_cfg, prometheus_compare="enforce",
+            data_lost_days=1)))
+        store.write_text("".join(json.dumps({**r, "at": two_days_ago}) + "\n" for r in recs))
+        self.assertIn("LOAD SERIES no_data load.config_convergence_p95@", self.compare()[1], "older than 1 day")
+        for bad in (0, 91):
+            with self.assertRaises(cell.CompositionError):
+                driver.load_settings(composition(self.tmp, data_lost_days=bad))
+        self.assertEqual(driver.load_settings(composition(self.tmp))["data_lost_days"], 7)
+
+    def test_alert_without_a_sink_is_refused_at_load_time(self):
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, testcell_config=self.tc_cfg, prometheus_compare="enforce")))
+        self.deploy(RA, 500, 28)
+        rc, out, err = self.compare("--alert")
+        self.assertEqual(rc, 2)
+        self.assertIn("needs load.alert_sink", err)
+        self.assertEqual(out, "", "nothing compared")
+
+    def test_candidate_other_than_the_running_revision_is_insufficient(self):
+        self.baseline_then(10)
+        rc, out, _ = self.compare("--candidate", RA, "--baseline", RB)
+        self.assertEqual(rc, 4, out)
+        self.assertIn(f"not the candidate {RA}", out)
+
+    def test_kill_switch_is_insufficient_and_raises_nothing(self):
+        self.baseline_then(1000)
+        KillSwitch(os.path.join(self.tc_dir, "KILL")).engage("ops", "maintenance")
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("kill switch engaged", out)
+        self.assertEqual(AlertSink(self.sink).alerts(), [])
+
+    def test_prometheus_url_with_a_password_is_refused_without_echo(self):
+        self.write_tc("http://user:S3CRETTOKEN@127.0.0.1")
+        self.deploy(RA, 500, 28)
+        rc, out, err = self.compare()
+        self.assertEqual(rc, 4, "found while running: insufficient, not a load-time exit 2")
+        self.assertIn("must not contain a user name or password", out)
+        self.assertNotIn("S3CRETTOKEN", out + err)
+
+    # -- load.prometheus_compare modes --
+
+    def test_off_is_the_default_and_never_queries(self):
+        self.set_mode(None)
+        self.baseline_then(1000)
+        seen = len(self.srv.seen)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(len(self.srv.seen), seen, "Prometheus was not queried")
+        self.assertIn("prometheus_compare is off", out)
+        self.assertNotIn("LOAD SERIES", out)
+
+    def test_measure_reports_and_records_but_never_changes_the_verdict(self):
+        self.set_mode("measure")
+        self.baseline_then(1000)
+        store = os.path.join(self.tc_dir, "baselines.jsonl")
+        before = len(Path(store).read_text().splitlines())
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LOAD SERIES regression load.config_convergence_p95@", out)
+        self.assertIn("(measure) regression", out)
+        self.assertIn(f"LOAD OK {RB} vs {RA}", out)
+        self.assertGreater(len(Path(store).read_text().splitlines()), before, "values recorded")
+        self.assertEqual(AlertSink(self.sink).alerts(), [], "measure raises no alerts")
+        self.assertNotIn("LOAD ALERT", out)
+
+    def test_measure_lost_series_raises_no_alert(self):
+        self.set_mode("measure")
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("LOAD SERIES data_lost load.config_convergence_p95@", out)
+        self.assertEqual(AlertSink(self.sink).alerts(), [])
+
+    def test_measure_keeps_step_alerts(self):
+        self.set_mode("measure")
+        self.baseline_then(1000, ms=5000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertTrue(all(f.startswith("api_reads/") for f in a.evidence["findings"]), a.evidence)
+
+    def test_measure_with_every_series_empty_keeps_the_client_side_verdict(self):
+        self.set_mode("measure")
+        self.deploy(RA, 500, 28)
+        self.answer(None)
+        self.compare()
+        self.deploy(RB, 500, 29)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn("(measure, not part of the verdict) no series could be compared", out)
+        self.write_tc("http://127.0.0.1:1")
+        self.assertEqual(self.compare()[0], 0, "unreachable Prometheus changes nothing in measure")
+
+    def test_measure_with_a_broken_testcell_config_keeps_the_verdict(self):
+        self.set_mode("measure")
+        self.baseline_then(10)
+        self.write_tc("http://user:S3CRETTOKEN@127.0.0.1")
+        rc, out, err = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertNotIn("S3CRETTOKEN", out + err)
+
+    def test_enforce_with_every_series_empty_is_4(self):
+        # test_every_series_empty_is_insufficient_even_when_steps_pass runs in enforce;
+        # this names the case.
+        self.deploy(RA, 500, 28)
+        self.answer(None)
+        self.compare()
+        self.deploy(RB, 500, 29)
+        self.assertEqual(self.compare()[0], 4)
+
+    def test_mode_is_validated_and_needs_the_testcell_config(self):
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, prometheus_compare="on", testcell_config=self.tc_cfg))
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, prometheus_compare="enforce"))
+        self.assertEqual(driver.load_settings(composition(self.tmp))["prometheus_compare"], "off")
+
+    def test_testcell_config_must_be_an_absolute_path(self):
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, testcell_config="relative/cell.json"))
 
 
 class OnceCycleNumberTests(unittest.TestCase):

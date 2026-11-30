@@ -12,6 +12,7 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from prom import url_problem
 from queries import MODES
 
 DEFAULT_PATH = "/etc/cfgms-testcell/cell.json"
@@ -44,6 +45,10 @@ class CellConfig:
         return self.state_dir / "alerts.jsonl"
 
     @property
+    def baselines_path(self) -> Path:
+        return self.state_dir / "baselines.jsonl"
+
+    @property
     def state_path(self) -> Path:
         return self.state_dir / "state.json"
 
@@ -69,6 +74,10 @@ def load_config(path: str | os.PathLike | None = None) -> CellConfig:
     missing = [k for k in required if k not in raw]
     if missing:
         raise ConfigError(f"{p}: missing fields {missing}")
+    # Checked before anything else reads the URL; the message never echoes it.
+    problem = url_problem(raw["prometheus_url"])
+    if problem:
+        raise ConfigError(f"{p}: prometheus_url {problem}")
     if raw["mode"] not in MODES:
         raise ConfigError(f"{p}: mode must be one of {MODES}")
     if not raw["required_contexts"] or not all(isinstance(c, str) for c in raw["required_contexts"]):
