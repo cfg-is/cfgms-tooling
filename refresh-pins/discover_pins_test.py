@@ -367,8 +367,13 @@ def main() -> int:
             (wroot / "node_modules").mkdir()
             (wroot / "node_modules" / "Dockerfile").write_text("FROM alpine:3.23\n")
             (wroot / "s.ps1").write_text("# x\n")
+            (wroot / "node_modules" / "x.ps1").write_text("# x\n")
+            nested = wroot / ".claude" / "worktrees" / "y"
+            nested.mkdir(parents=True)
+            (nested / "Dockerfile").write_text("FROM alpine:3.23\n")
+            (nested / "n.ps1").write_text("# x\n")
             check([f.name for f in dp.all_dockerfiles(wroot)] == ["Dockerfile.test-runner"],
-                  "a checkout under worktrees/ keeps its Dockerfiles; node_modules below the root is still dropped")
+                  "a checkout under worktrees/ keeps its Dockerfiles; node_modules and a worktree below the root are still dropped")
             check([f.name for f in dp.all_ps1_files(wroot)] == ["s.ps1"],
                   "a checkout under worktrees/ keeps its PowerShell files")
 
