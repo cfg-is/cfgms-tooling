@@ -163,6 +163,10 @@ def validate(doc):
     cli = doc.get("controller_cli", [])
     if not isinstance(cli, list) or not all(isinstance(a, str) and a for a in cli):
         raise CompositionError("controller_cli must be a list of non-empty strings")
+    if any("insecure" in a.lower() for a in cli):
+        # --tls-insecure (cmd/cfg) turns off TLS verification for every call made
+        # through controller_cli; the cell never runs the CLI that way.
+        raise CompositionError("controller_cli must not turn off TLS verification (--tls-insecure)")
     out = dict(doc)
     out["mac_prefix"] = ":".join(octets)
     out["network"] = {"name": net["name"], "mtu": mtu}

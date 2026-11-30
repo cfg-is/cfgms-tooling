@@ -31,12 +31,14 @@ Configuration lives in the cell composition (see cell.py) under "load":
 revision_file holds the deployed controller revision on its first line; the deploy
 pipeline writes it. The driver only reads it. kill_switch is the cell's kill switch
 file (testcell kill on); it is required. grant is required by api_read and
-script_run, web_session by the web_session scenario.
+script_run, web_session by the web_session scenario. job_selector is still
+validated so existing compositions load, but no scenario targets by it any more:
+every selector is the fenced id list (fence.target_selector).
 
 Scenarios (default: api_reads, config_push):
-  api_reads    steward status by selector, steward list, one steward's DNA
+  api_reads    steward status of the target stewards, steward list, one steward's DNA
   config_push  upload a small file resource to every target steward, then a rolling
-               batch job over job_selector; the job step records whether every
+               batch job over exactly those stewards; the job step records whether every
                steward applied the configuration and how long the job took
   api_read, script_run, web_session
                automation grant reads, a grant script run, and a second web session
@@ -48,7 +50,9 @@ naming a software authenticator, each call is one passkey login; that is how age
 automation uses the CLI today. Live fleet queries are deliberately not part of the mix.
 
 Safety (fence.py, grant.py): every scenario gets its targets from the target fence
-only, which replaces any selection of its own. The kill switch is checked before
+only, which replaces any selection of its own; every selector names exactly the
+fenced steward IDs, and an empty fence means no action at all (recorded once as
+cell/no_targets). The kill switch is checked before
 every controller call; an engaged or unreadable switch ends the cycle, recorded once
 as cell/kill_switch. Every controller CLI child runs without stdin, with a timeout
 and without the TLS-skip environment switches. The grant credential is read from a
@@ -101,6 +105,7 @@ SELECTOR_RE = re.compile(r"^tag:[a-z0-9]+(-[a-z0-9]+)*$")
 FILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 JOB_ID_RE = re.compile(r"Job ID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 JOB_STATUS_RE = re.compile(r"^Status:\s*(\S+)", re.M)
+JOB_TARGETS_RE = re.compile(r"^Target count:\s*(\d+)", re.M)
 JOB_DONE = {"completed", "failed", "paused", "cancelled", "canceled", "rolled_back"}
 SCENARIOS = ("api_reads", "config_push", "api_read", "script_run", "web_session")
 DETAIL_MAX = 200
@@ -266,11 +271,12 @@ class Context:
 
 
 def scenario_api_reads(ctx, stewards, cycle_no):
-    ctx.cli("api_reads", "steward_status_selector", ["steward", "status", ctx.settings["job_selector"], "--json"])
+    if not stewards:
+        return
+    ctx.cli("api_reads", "steward_status_selector", ["steward", "status", fence.target_selector(stewards), "--json"])
     ctx.cli("api_reads", "steward_list", ["steward", "list"])
-    if stewards:
-        sid = stewards[cycle_no % len(stewards)]
-        ctx.cli("api_reads", "steward_dna", ["steward", "dna", f"id:{sid}", "--json"])
+    sid = stewards[cycle_no % len(stewards)]
+    ctx.cli("api_reads", "steward_dna", ["steward", "dna", f"id:{sid}", "--json"])
 
 
 def render_config(steward_id, base_path, file_name, marker):
@@ -306,12 +312,19 @@ def scenario_config_push(ctx, stewards, cycle_no):
             ctx.cli("config_push", "upload", ["config", "upload", path, "--steward", sid, "--json"])
     t0 = ctx.clock()
     ok, out = ctx.cli("config_push", "job_submit",
-                      ["job", "submit", "--selector", ctx.settings["job_selector"],
+                      ["job", "submit", "--selector", fence.target_selector(stewards),
                        "--batch-size", str(cp["batch_size"])])
     m = JOB_ID_RE.search(out) if ok else None
     if not m:
         if ok:
             ctx.record("config_push", "job", False, 0, "job submit printed no job ID")
+        return
+    tc = JOB_TARGETS_RE.search(out)
+    if tc and int(tc.group(1)) != len(stewards):
+        # The id selector names exactly the fenced stewards; any other count means the
+        # job does not match the fence, so it is not followed or counted as a sample.
+        ctx.record("config_push", "job", False, 0,
+                   f"job targets {tc.group(1)} stewards, the fence confirmed {len(stewards)}")
         return
     job_id, status, out, last_err = m.group(1), "", "", ""
     deadline = t0 + cp["timeout_seconds"]
@@ -382,6 +395,10 @@ def run_cycle(comp, settings, cycle_no, runner=subprocess.run, clock=time.monoto
                 ctx.record("cell", "status", False, 0, f"cannot read the cell: {e}")
                 rows = []
         stewards = fenced_targets(ctx, rows)
+        if not stewards:
+            # An empty fence means no action at all, in every scenario.
+            ctx.record("cell", "no_targets", False, 0, "no target stewards confirmed in the load tenant")
+            return ctx.revision
         for name in settings["scenarios"]:
             try:
                 RUNNERS[name](ctx, stewards, cycle_no)
@@ -464,7 +481,7 @@ def summarize(rows, now=None):
 
 OK, REGRESSION, INSUFFICIENT = "ok", "regression", "insufficient"
 # Steps the driver records only on failure (besides every "<scenario>/error").
-FAILURE_ONLY_STEPS = {"cell/status", "cell/targets", "cell/kill_switch"}
+FAILURE_ONLY_STEPS = {"cell/status", "cell/targets", "cell/kill_switch", "cell/no_targets"}
 
 
 def compare(summary, last, thresholds, baseline=None, candidate=None):

@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import json
 import os
+import ssl
 import subprocess
 import sys
 import tempfile
@@ -57,10 +58,12 @@ def steps(rows):
 class FakeController:
     """The automation grant routes the scenarios call, answered from tables."""
 
-    def __init__(self, run_tenant=TENANT, result_statuses=("running", "completed"), script_status=201):
+    def __init__(self, run_tenant=TENANT, result_statuses=("running", "completed"), script_status=201,
+                 device_count=1, failed_jobs=0):
         self.requests, self.run_tenant = [], run_tenant
         self.result_statuses = list(result_statuses)
         self.script_status = script_status
+        self.device_count, self.failed_jobs = device_count, failed_jobs
 
     def handle(self, method, path, headers, body):
         self.requests.append({"method": method, "path": path, "auth": headers.get("Authorization"),
@@ -80,11 +83,11 @@ class FakeController:
         if method == "POST" and path == base + "/scripts":
             if self.script_status != 201:
                 return self.script_status, {"error": {"code": "SCRIPT_NOT_APPROVED", "message": f"no {CRED}"}}
-            return 201, {"data": {"run_id": RESULT, "tenant_id": TENANT, "device_count": 1,
+            return 201, {"data": {"run_id": RESULT, "tenant_id": TENANT, "device_count": self.device_count,
                                   "version": body["version"], "script_id": body["script_id"]}}
         if method == "GET" and path == f"{base}/results/{RESULT}":
             st = self.result_statuses.pop(0) if len(self.result_statuses) > 1 else self.result_statuses[0]
-            return 200, {"data": {"run_id": RESULT, "status": st, "failed_jobs": 0}}
+            return 200, {"data": {"run_id": RESULT, "status": st, "failed_jobs": self.failed_jobs}}
         return 404, {"error": {"code": "NOT_FOUND", "message": "x"}}
 
     def paths(self, method=None):
@@ -232,9 +235,67 @@ class FenceTests(Base):
 
     def test_the_fence_gates_the_existing_scenarios_too(self):
         comp = composition(self.tmp)
-        cli, _ = self.cycle(comp, cli=FakeCLI(self.clock, controller={SID2: TENANT}))
+        handlers = {("job", "submit"): done(0, "Job ID: b13b0aa9-2561-46f2-acd5-d1787acca0a8\nTarget count: 1\n"),
+                    ("job", "status"): done(0, "Status:  completed\n")}
+        cli, rows = self.cycle(comp, cli=FakeCLI(self.clock, handlers, controller={SID2: TENANT}))
         self.assertEqual(sorted(cli.uploaded), [SID2])
-        self.assertIn(["cfg", "--authenticator", "load-admin", "steward", "dna", f"id:{SID2}", "--json"], cli.calls)
+        pre = ["cfg", "--authenticator", "load-admin"]
+        self.assertIn(pre + ["steward", "dna", f"id:{SID2}", "--json"], cli.calls)
+        # Every selector names exactly the fenced steward: the job reaches SID2 only, not
+        # every steward carrying the tag.
+        self.assertIn(pre + ["job", "submit", "--selector", f"id:{SID2}", "--batch-size", "5"], cli.calls)
+        self.assertEqual([c for c in cli.calls if c[3:5] == ["steward", "status"]],
+                         [pre + ["steward", "status", f"id:{SID1},{SID2}", "--json"],   # the confirmation
+                          pre + ["steward", "status", f"id:{SID2}", "--json"]])
+        self.assertFalse(any(a.startswith("tag:") for c in cli.calls for a in c))
+        self.assertTrue([r for r in rows if r["step"] == "job"][0]["ok"])
+
+    def test_web_session_targets_only_the_fenced_stewards(self):
+        cli, _ = self.cycle(grant_comp(self.tmp, ["web_session"]),
+                            cli=FakeCLI(self.clock, controller={SID2: TENANT}))
+        self.assertEqual(cli.calls[-1], ["cfg", "--authenticator", "load-operator", "steward", "status",
+                                         f"id:{SID2}", "--json"])
+
+    def test_a_job_that_targets_more_than_the_fence_is_not_followed(self):
+        handlers = {("job", "submit"): done(0, "Job ID: b13b0aa9-2561-46f2-acd5-d1787acca0a8\nTarget count: 7\n")}
+        cli, rows = self.cycle(composition(self.tmp, scenarios=["config_push"]), cli=FakeCLI(self.clock, handlers))
+        self.assertFalse(any(c[3:5] == ["job", "status"] for c in cli.calls))
+        job = rows[-1]
+        self.assertEqual((job["step"], job["ok"], job["detail"]),
+                         ("job", False, "job targets 7 stewards, the fence confirmed 2"))
+
+    def test_an_empty_fence_means_no_action_in_any_scenario(self):
+        ctl = FakeController()
+        every = ["api_reads", "config_push", "api_read", "script_run", "web_session"]
+        for rows, controller in (([], CONTROLLER), (ROWS, {})):
+            with self.subTest(rows=len(rows), controller=controller):
+                cli, out = self.cycle(grant_comp(self.tmp, every), rows=rows,
+                                      cli=FakeCLI(self.clock, controller=controller),
+                                      transport=self.with_server(ctl))
+                # Only the fence's own confirmation may run (when there are candidates).
+                self.assertTrue(all(c[3:5] == ["steward", "status"] for c in cli.calls))
+                self.assertEqual(len(cli.calls), 1 if rows else 0)
+                self.assertEqual(ctl.requests, [])
+                self.assertEqual(steps(out)[-1], "cell/no_targets")
+                self.assertEqual(out[-1]["detail"], "no target stewards confirmed in the load tenant")
+                os.remove(os.path.join(self.tmp, "results", os.listdir(os.path.join(self.tmp, "results"))[0]))
+
+    def test_each_scenario_alone_does_nothing_without_targets(self):
+        ctl = FakeController()
+        comp = grant_comp(self.tmp, ["api_reads", "config_push", "api_read", "script_run", "web_session"])
+        cli = FakeCLI(self.clock)
+        ctx = driver.Context(comp, driver.load_settings(comp), cli, self.clock, self.clock.sleep,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
+                             kill=fence.KillGuard(os.path.join(self.tmp, "KILL")), transport=self.with_server(ctl))
+        for name, fn in driver.RUNNERS.items():
+            if name == "config_push":
+                continue   # hv's scenario records its own "upload" failure without acting
+            with self.subTest(scenario=name):
+                fn(ctx, [], 0)
+        driver.RUNNERS["config_push"](ctx, [], 0)
+        self.assertEqual((cli.calls, ctl.requests), ([], []))
+        with self.assertRaises(ValueError):
+            fence.target_selector([])
 
 
 # -- kill switch ----------------------------------------------------------------------
@@ -589,7 +650,7 @@ class ScenarioTests(Base):
         ctl = FakeController()
         _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), rows=[], transport=self.with_server(ctl))
         self.assertEqual(ctl.requests, [])
-        self.assertEqual([(r["step"], r["ok"]) for r in rows], [("submit", False)])
+        self.assertEqual(steps(rows), ["cell/no_targets"])
 
     def test_script_run_is_not_a_default_scenario(self):
         self.assertNotIn("script_run", driver.DEFAULTS["scenarios"])
@@ -602,7 +663,7 @@ class ScenarioTests(Base):
     def test_web_session_logs_in_with_the_second_authenticator(self):
         cli, rows = self.cycle(grant_comp(self.tmp, ["web_session"]))
         self.assertEqual(cli.calls[-1], ["cfg", "--authenticator", "load-operator", "steward", "status",
-                                         "tag:vsteward", "--json"])
+                                         f"id:{SID1},{SID2}", "--json"])
         self.assertEqual([(r["scenario"], r["step"], r["ok"]) for r in rows], [("web_session", "session", True)])
         self.assertEqual(driver.scenarios.web_session_cli(["cfg", "--authenticator=a", "--api-url", "u"], "b"),
                          ["cfg", "--authenticator=b", "--api-url", "u"])
@@ -633,7 +694,7 @@ class ScenarioTests(Base):
             driver.load_settings(comp)
 
     def test_steps_recorded_only_on_failure_are_exempt_from_the_missing_step_rule(self):
-        for step in ("cell/targets", "cell/kill_switch"):
+        for step in ("cell/targets", "cell/kill_switch", "cell/no_targets"):
             self.assertIn(step, driver.FAILURE_ONLY_STEPS)
         rows = [{"revision": "a", "scenario": "api_reads", "step": "steward_list", "ok": True, "ms": 500,
                  "ts": "2026-11-28T00:00:00Z"}] * 10 + \
@@ -645,6 +706,121 @@ class ScenarioTests(Base):
         verdict, _, _, regs, _ = driver.compare(s, last, {"min_samples": 5, "max_p95_ratio": 1.5,
                                                           "max_error_rate_increase": 0.05})
         self.assertEqual((verdict, regs), (driver.OK, []))
+
+
+# -- review findings on PR 60 ---------------------------------------------------------
+
+class RedirectingController:
+    """FakeController behind a raw loopback server that answers one route, chosen per
+    case, with a redirect instead."""
+
+    def __init__(self):
+        self.ctl, self.rule = FakeController(), None
+        self.srv = Loopback(raw=self.raw)
+
+    def raw(self, h, body):
+        rule = self.rule
+        if rule and h.command == rule[0] and h.path.endswith(rule[1]):
+            h.send_response(rule[2])
+            h.send_header("Location", rule[3] + h.path)
+            h.send_header("Content-Length", "0")
+            h.end_headers()
+            return
+        status, doc = self.ctl.handle(h.command, h.path, dict(h.headers), body)
+        data = json.dumps(doc).encode()
+        h.send_response(status)
+        h.send_header("Content-Type", "application/json")
+        h.send_header("Content-Length", str(len(data)))
+        h.end_headers()
+        h.wfile.write(data)
+
+
+class ReviewFindingTests(Base):
+    def test_every_redirect_code_on_every_call_path_is_refused(self):
+        sink = RawServer(lambda h, b: (h.send_response(200), h.send_header("Content-Length", "2"),
+                                       h.end_headers(), h.wfile.write(b"{}")))
+        self.addCleanup(sink.close)
+        port = sink.url.rsplit(":", 1)[1]
+        rc = RedirectingController()
+        self.addCleanup(rc.srv.close)
+        transport = rc.srv.transport()
+        locations = {"cross-host https": f"https://localhost:{port}",
+                     "http downgrade": f"http://127.0.0.1:{port}"}
+        paths = [  # (method, path suffix, scenario, step that records it)
+            ("POST", "/api/v1/automation/runs", "api_read", "run_begin"),
+            ("GET", f"/runs/{RUN}/stewards", "api_read", "stewards"),
+            ("POST", f"/runs/{RUN}/end", "api_read", "run_end"),
+            ("POST", f"/runs/{RUN}/scripts", "script_run", "submit"),
+            ("GET", f"/results/{RESULT}", "script_run", "complete"),
+        ]
+        for code in (301, 302, 303, 307, 308):
+            for where, loc in locations.items():
+                for method, suffix, scenario, step in paths:
+                    with self.subTest(code=code, location=where, path=suffix):
+                        rc.ctl, rc.rule = FakeController(), (method, suffix, code, loc)
+                        comp = grant_comp(self.tmp, [scenario], api_read={"operations": ["stewards"]},
+                                          script_run={"script_id": "p", "version": "1.0.0", "timeout_seconds": 30})
+                        _, rows = self.cycle(comp, transport=transport)
+                        [row] = [r for r in rows if (r["scenario"], r["step"]) == (scenario, step)]
+                        self.assertFalse(row["ok"])
+                        self.assertIn(f"HTTP_{code}", row["detail"])
+                        self.assertEqual(sink.seen, [])
+                        for f in os.listdir(os.path.join(self.tmp, "results")):
+                            os.remove(os.path.join(self.tmp, "results", f))
+
+    def test_the_default_transport_verifies_the_controller(self):
+        g = grant.GrantClient(PUBLIC, CRED, TENANT, fence.KillGuard(os.path.join(self.tmp, "KILL")))
+        ctx = g.transport.ssl_context
+        self.assertEqual(ctx.verify_mode, ssl.CERT_REQUIRED)
+        self.assertTrue(ctx.check_hostname)
+        with self.assertRaises(grant.GrantError):
+            grant.GrantClient(PUBLIC, CRED, TENANT, fence.KillGuard(os.path.join(self.tmp, "KILL")),
+                              ca_file=os.path.join(self.tmp, "missing-ca.crt"))
+
+    def test_the_cell_helper_runner_checks_the_kill_switch(self):
+        Path(self.tmp, "KILL").write_text("{}")
+        comp = composition(self.tmp)
+        cli = FakeCLI(self.clock)
+        ctx = driver.Context(comp, driver.load_settings(comp), cli, self.clock, self.clock.sleep,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
+                             kill=fence.KillGuard(os.path.join(self.tmp, "KILL")))
+        with self.assertRaises(fence.Stopped):
+            ctx.guarded_runner("cell/targets")(["cfg", "steward", "status", "id:x", "--json"])
+        with self.assertRaises(fence.Stopped):
+            driver.fenced_targets(ctx, ROWS)
+        self.assertEqual(cli.calls, [])
+
+    def test_a_script_run_on_more_than_one_device_is_a_failed_submit(self):
+        ctl = FakeController(device_count=2)
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
+        submit = [r for r in rows if r["step"] == "submit"][0]
+        self.assertFalse(submit["ok"])
+        self.assertIn("unexpected-run", submit["detail"])
+        self.assertFalse(any("/results/" in p for p in ctl.paths()))
+
+    def test_a_completed_run_with_failed_jobs_is_a_failed_completion(self):
+        ctl = FakeController(result_statuses=("completed",), failed_jobs=1)
+        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
+        complete = [r for r in rows if r["step"] == "complete"][0]
+        self.assertEqual((complete["ok"], complete["detail"]), (False, "run completed; failed jobs: 1"))
+
+    def test_controller_cli_may_not_turn_off_tls_verification(self):
+        for flag in (["--tls-insecure"], ["--tls-insecure=true"], ["--TLS-Insecure"]):
+            with self.subTest(flag=flag):
+                comp = composition(self.tmp)
+                comp["controller_cli"] = ["cfg", "--authenticator", "load-admin"] + flag
+                with self.assertRaises(cell.CompositionError):
+                    cell.validate(comp)
+
+    def test_cookies_and_csrf_tokens_are_redacted(self):
+        ctx = driver.Context({"controller_cli": ["cfg"]}, {}, None, None, None,
+                             driver.Recorder(os.path.join(self.tmp, "results")), "abc1234")
+        ctx.record("s", "x", False, 1, "Error: 403\nSet-Cookie: __Host-cfgms_session=sess111; Path=/\n"
+                                       "sent __Host-cfgms_csrf=csrf222; X-CSRF-Token: hdr333 "
+                                       '{"csrf_token": "body444"} Cookie: a=cookie555')
+        [row] = results(self.tmp)
+        for secret in ("sess111", "csrf222", "hdr333", "body444", "cookie555"):
+            self.assertNotIn(secret, row["detail"])
 
 
 if __name__ == "__main__":

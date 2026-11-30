@@ -130,10 +130,10 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
 
 | Scenario | Default | Steps |
 |---|---|---|
-| `api_reads` | yes | `steward status <job_selector>`, `steward list`, `steward dna` for one target steward (rotating) |
-| `config_push` | yes | `config upload` of one file resource to every target steward, then `job submit` over `job_selector`, polled until the job ends; the `job` step is ok only when the job completed |
+| `api_reads` | yes | `steward status id:<target ids>`, `steward list`, `steward dna` for one target steward (rotating) |
+| `config_push` | yes | `config upload` of one file resource to every target steward, then `job submit --selector id:<target ids>`, polled until the job ends; the `job` step is ok only when the job completed, and fails without polling when the job's target count differs from the fence |
 | `api_read` | no | as the automation grant: `run_begin` on the load tenant, `stewards`, `steward` and `steward_dna` for one target steward (rotating), `run_end` |
-| `web_session` | no | `session`: one `steward status <job_selector>` call through `controller_cli` with its `--authenticator` replaced by `load.web_session.authenticator`, so the step is a full web-session ceremony (csrf, passkey login, the read, logout) for a second identity |
+| `web_session` | no | `session`: one `steward status id:<target ids>` call through `controller_cli` with its `--authenticator` replaced by `load.web_session.authenticator`, so the step is a full web-session ceremony (csrf, passkey login, the read, logout) for a second identity |
 | `script_run` | no, merged dark | as the grant: `run_begin`, `submit` one library script on one target steward (rotating), `complete` (polled until the run ends; ok only when it completed with no failed job), `run_end` |
 
 - **Restart-safe.** `run` keeps no state: every cycle reads the revision and the cell
@@ -171,20 +171,32 @@ strictly: unknown keys, missing fields and out-of-range values are errors.
   composition's `real_stewards`. A steward whose controller rows disagree on the
   tenant confirms nothing. A failed confirmation gives no targets and is recorded as
   `cell/targets`.
+- **Selectors.** Every selector a scenario sends is `id:<a>,<b>,...` for exactly the
+  fenced stewards (`fence.target_selector`; the controller's selector grammar takes a
+  comma list in its `id` term, cfgms `features/controller/fleet/selector/selector.go`).
+  No scenario targets by tag, so a tagged steward outside the fence is never reached.
+  `load.job_selector` is still validated so existing compositions load, but nothing
+  uses it. An empty fence means no action at all in any scenario, recorded once as
+  `cell/no_targets`.
 - **Kill switch.** `load.kill_switch` (required) is the cell's kill switch file
   (`testcell kill on`). It is checked before every controller call. Only a confirmed
   absence means go: a present file or any failure to look stops the cycle, recorded
   once as `cell/kill_switch`. The one call made after a stop is the grant's run end.
+  A symlink at the path whose target is missing reads as released, the same as
+  `cellstate.KillSwitch.engaged()`, which the deploy agent uses.
 - **Children.** Every controller CLI and podman child runs without stdin and with a
-  timeout; controller CLI children get no `CFGMS_TLS_INSECURE*` switches.
+  timeout; controller CLI children get no `CFGMS_TLS_INSECURE*` switches, and a
+  `controller_cli` with `--tls-insecure` is refused when the composition loads.
 - **Grant credential.** Read from a regular file owned by this user with mode 600,
   opened without following a symlink. It is sent only as the `Authorization` header,
-  never in argv, a result row or an error message; result details are redacted.
+  never in argv, a result row or an error message. Result details are redacted:
+  grant credentials, bearer tokens, cookie values and csrf tokens.
 - **HTTP.** `https://` only, verified against the CA; redirects are refused (urllib
   would otherwise resend the `Authorization` header); timeouts on every call; a
   controller that drops the connection mid-response is a failed step.
 
-`cell/status`, `cell/targets` and `cell/kill_switch` are recorded only on failure, so
+`cell/status`, `cell/targets`, `cell/kill_switch` and `cell/no_targets` are recorded
+only on failure, so
 `compare` does not count their absence on the candidate as a regression.
 
 ### `script_run` contract

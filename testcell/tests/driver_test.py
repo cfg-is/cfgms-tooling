@@ -200,8 +200,11 @@ class CycleTests(unittest.TestCase):
         # one or the one in another tenant.
         self.assertEqual(sorted(cli.uploaded), [SID1, SID2])
         self.assertIn(["cfg", "--authenticator", "load-admin", "steward", "dna", f"id:{SID1}", "--json"], cli.calls)
-        self.assertIn(["cfg", "--authenticator", "load-admin", "job", "submit", "--selector", "tag:vsteward",
+        # The job and the status read name exactly the fenced stewards, never a tag.
+        self.assertIn(["cfg", "--authenticator", "load-admin", "job", "submit", "--selector", f"id:{SID1},{SID2}",
                        "--batch-size", "5"], cli.calls)
+        self.assertIn(["cfg", "--authenticator", "load-admin", "steward", "status", f"id:{SID1},{SID2}", "--json"],
+                      cli.calls)
 
     def test_dna_read_rotates_over_stewards(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -239,16 +242,20 @@ class CycleTests(unittest.TestCase):
         def boom(args):
             raise RuntimeError("kaput")
         handlers = dict(job_handlers(["Status:  completed\n"]))
-        handlers[("steward", "status")] = boom
+        # steward status now carries the fenced id list, which FakeCLI answers as the
+        # fence confirmation; steward list raises instead.
+        handlers[("steward", "list")] = boom
         with tempfile.TemporaryDirectory() as tmp:
             _, rows = self.run_cycle(tmp, handlers)
         self.assertIn(("api_reads", "error"), [(r["scenario"], r["step"]) for r in rows])
         self.assertTrue(rows[-1]["ok"] and rows[-1]["step"] == "job")
 
     def test_no_enrolled_stewards(self):
+        # An empty fence means no action in any scenario, recorded once as cell/no_targets.
         with tempfile.TemporaryDirectory() as tmp:
-            _, rows = self.run_cycle(tmp, {}, rows=[], scenarios=["config_push"])
-        self.assertEqual([(r["step"], r["ok"]) for r in rows], [("upload", False)])
+            cli, rows = self.run_cycle(tmp, {}, rows=[], scenarios=["config_push"])
+        self.assertEqual([(r["scenario"], r["step"], r["ok"]) for r in rows], [("cell", "no_targets", False)])
+        self.assertEqual(cli.calls, [])
 
     def test_unknown_revision_when_file_missing(self):
         with tempfile.TemporaryDirectory() as tmp:

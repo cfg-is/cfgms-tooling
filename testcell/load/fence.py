@@ -5,6 +5,9 @@ target fence.
   action. Only a confirmed absence of the switch file means "go": a present file, or
   any failure to look (permission, a path component that is not a directory, a
   symlink loop), stops the action. It raises Stopped; the driver ends the cycle.
+  A symlink whose target is missing reads as released, as it does for
+  cellstate.KillSwitch.engaged() (Path.exists follows the link), which the deploy
+  agent uses; the two readers of the one switch agree on that case.
 - confirmed_targets is the only source of steward targets for every scenario. A
   steward is a target only when (1) the composition declares its container, (2) the
   steward's own identity names the load tenant, (3) the controller places it in the
@@ -40,6 +43,18 @@ class KillGuard:
             raise Stopped(f"kill switch state cannot be read ({type(e).__name__}); "
                           f"stopped before {what}") from None
         raise Stopped(f"kill switch engaged; stopped before {what}")
+
+
+def target_selector(stewards):
+    """The selector for exactly the fenced stewards: id:<a>,<b>,... The controller's
+    selector grammar takes a comma list in its "id" term (cfgms
+    features/controller/fleet/selector/selector.go), and job submit and steward
+    status both resolve their selector with it (features/controller/api/
+    handlers_jobs.go resolveJobTargets, handlers_stewards.go). No targets is an
+    error: an empty fence must never become a selector."""
+    if not stewards:
+        raise ValueError("no fenced stewards: nothing may be targeted")
+    return "id:" + ",".join(stewards)
 
 
 def confirmed_targets(comp, rows, confirm):

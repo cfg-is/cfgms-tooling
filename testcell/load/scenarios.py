@@ -22,6 +22,7 @@ import re
 import urllib.parse
 
 import cell
+import fence
 import grant
 
 SCRIPT_RUN = "script_run"
@@ -198,6 +199,9 @@ def _get(ctx, client, run_id, step, suffix, check):
 def scenario_api_read(ctx, stewards, cycle_no):
     ops, tenant = ctx.settings["api_read"]["operations"], ctx.comp["load_tenant"]
 
+    if not stewards:
+        return
+
     def list_ok(data):
         if not isinstance(data, list):
             return "malformed-response"
@@ -208,8 +212,6 @@ def scenario_api_read(ctx, stewards, cycle_no):
     def body(client, run_id):
         if "stewards" in ops:
             _get(ctx, client, run_id, "stewards", "/stewards", list_ok)
-        if not stewards:
-            return
         sid = stewards[cycle_no % len(stewards)]
         path = "/stewards/" + urllib.parse.quote(sid, safe="")
         if "steward" in ops:
@@ -224,7 +226,6 @@ def scenario_api_read(ctx, stewards, cycle_no):
 def scenario_script_run(ctx, stewards, cycle_no):
     sr = ctx.settings[SCRIPT_RUN]
     if not stewards:
-        ctx.record(SCRIPT_RUN, "submit", False, 0, "no target stewards confirmed in the load tenant")
         return
     sid = stewards[cycle_no % len(stewards)]
     tenant = ctx.comp["load_tenant"]
@@ -285,7 +286,9 @@ def scenario_script_run(ctx, stewards, cycle_no):
 
 
 def scenario_web_session(ctx, stewards, cycle_no):
-    ctx.cli("web_session", "session", ["steward", "status", ctx.settings["job_selector"], "--json"],
+    if not stewards:
+        return
+    ctx.cli("web_session", "session", ["steward", "status", fence.target_selector(stewards), "--json"],
             prefix=ctx.settings["web_session"]["cli"])
 
 

@@ -40,6 +40,11 @@ HTTP_TIMEOUT_S = 30
 GRANT_RE = re.compile(r"^cfgag_[0-9a-f]+_[A-Za-z0-9_-]+$")
 REDACT_RE = re.compile(r"cfgag_[A-Za-z0-9_-]*")
 BEARER_RE = re.compile(r"(?i)(bearer\s+)\S+")
+# Cookie headers (the web session cookies, cmd/cfg/cmd/authenticator_login.go) and
+# csrf tokens a CLI error might echo: the value after the name is dropped.
+COOKIE_HEADER_RE = re.compile(r"(?i)((?:set-)?cookie\s*:\s*)[^\r\n]*")
+COOKIE_PAIR_RE = re.compile(r"(?i)((?:__host-)?cfgms_[a-z_]+\s*=\s*)[^;\s]+")
+CSRF_RE = re.compile(r"(?i)(x?-?csrf[-_]?token\b[\"']?\s*[:=]\s*[\"']?)[^\s\"';,]+")
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$")
 CODE_RE = re.compile(r"^[A-Z0-9_]{1,64}$")
 EVENT_SOURCE = "testcell-load"
@@ -54,13 +59,17 @@ class GrantError(Exception):
 
 
 def redact(text, secrets=()):
-    """Text safe for a result row: no grant credential, no bearer token, no given secret."""
+    """Text safe for a result row: no grant credential, bearer token, cookie value,
+    csrf token or given secret."""
     out = str(text or "")
     for s in secrets:
         if s:
             out = out.replace(s, "<redacted>")
     out = REDACT_RE.sub("cfgag_<redacted>", out)
-    return BEARER_RE.sub(r"\1<redacted>", out)
+    out = BEARER_RE.sub(r"\1<redacted>", out)
+    out = COOKIE_HEADER_RE.sub(r"\1<redacted>", out)
+    out = COOKIE_PAIR_RE.sub(r"\1<redacted>", out)
+    return CSRF_RE.sub(r"\1<redacted>", out)
 
 
 def read_secret_file(path, pattern=GRANT_RE, what="grant credential"):
@@ -121,6 +130,7 @@ def urllib_transport(ssl_context):
                 return e.code, e.read()
             finally:
                 e.close()
+    transport.ssl_context = ssl_context
     return transport
 
 
