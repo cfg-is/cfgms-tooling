@@ -92,6 +92,9 @@ def grep_files(pattern: re.Pattern, files: list[Path], root: Path) -> list[dict]
 
 #: Directories that contain dependency *copies* rather than our own sources.
 #: Anything discovered inside them is not a pin we control.
+#: Matched on the path BELOW the repo root: a checkout that itself lives under
+#: a directory with one of these names (a git worktree under `worktrees/`)
+#: still has its own files discovered.
 _VENDOR_DIRS = {".git", "node_modules", ".cache", "vendor", "worktrees"}
 
 
@@ -106,7 +109,7 @@ def all_dockerfiles(root: Path) -> list[Path]:
     """
     out: list[Path] = []
     for f in sorted(root.glob("**/Dockerfile*")):
-        if _VENDOR_DIRS & set(f.parts):
+        if _VENDOR_DIRS & set(f.relative_to(root).parts):
             continue
         if f.is_file():
             out.append(f)
@@ -123,7 +126,7 @@ def all_ps1_files(root: Path) -> list[Path]:
     """
     out: list[Path] = []
     for f in sorted(root.glob("**/*.ps1")):
-        if _VENDOR_DIRS & set(f.parts):
+        if _VENDOR_DIRS & set(f.relative_to(root).parts):
             continue
         if f.is_file():
             out.append(f)

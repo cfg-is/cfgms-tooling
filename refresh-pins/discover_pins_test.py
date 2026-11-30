@@ -340,10 +340,37 @@ def main() -> int:
               "each drifting pin lists the other digest")
         check(not any(d["package"] == "alpine" for d in drift),
               "an image at one digest in two files is not drift")
+        run = subprocess.run([sys.executable, str(_HERE / "discover-pins.py")],
+                             cwd=root, capture_output=True, text=True)
+        out_pins = json.loads(run.stdout) if run.returncode == 0 else []
+        check(run.returncode == 0
+              and "WARNING same image tag, different digest: golang:1.26.5" in run.stderr
+              and ".claude/tooling/devcontainer/Dockerfile:1" in run.stderr,
+              "the script prints the drift WARNING on stderr", f"saw {run.stderr!r}")
+        check(any(p.get("same_tag_other_digests") for p in out_pins
+                  if p.get("package") == "golang"),
+              "the script's JSON carries same_tag_other_digests")
         (tdir / "Dockerfile").unlink()
+        run = subprocess.run([sys.executable, str(_HERE / "discover-pins.py")],
+                             cwd=root, capture_output=True, text=True)
+        check(run.returncode == 0 and "WARNING same image tag" not in run.stderr,
+              "no drift, no WARNING", f"saw {run.stderr!r}")
         tdir.rmdir()
         (root / ".claude/tooling").rmdir()
         (root / ".claude").rmdir()
+
+        print("checkout under a directory named like a vendor dir (#76)")
+        with tempfile.TemporaryDirectory() as wt:
+            wroot = Path(wt) / "worktrees" / "x"
+            wroot.mkdir(parents=True)
+            (wroot / "Dockerfile.test-runner").write_text("FROM alpine:3.23@sha256:" + "c" * 64 + "\n")
+            (wroot / "node_modules").mkdir()
+            (wroot / "node_modules" / "Dockerfile").write_text("FROM alpine:3.23\n")
+            (wroot / "s.ps1").write_text("# x\n")
+            check([f.name for f in dp.all_dockerfiles(wroot)] == ["Dockerfile.test-runner"],
+                  "a checkout under worktrees/ keeps its Dockerfiles; node_modules below the root is still dropped")
+            check([f.name for f in dp.all_ps1_files(wroot)] == ["s.ps1"],
+                  "a checkout under worktrees/ keeps its PowerShell files")
 
         print("claude-code-cli exemption (#4473)")
         check(not hasattr(dp, "discover_claude_code_cli"),
