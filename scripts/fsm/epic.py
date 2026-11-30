@@ -1694,7 +1694,14 @@ class EpicSupervisor(sup.Supervisor):
             self.run.append("note", followups=pr_)
         sc = self.scanner()
         private = self.private_text() if fups else None
+        filed = self._followups_filed()
         for i, f in enumerate(fups):
+            digest = self._followup_digest(f)
+            if digest in filed or (i, None) in filed:
+                # supervisor.finish runs this handler again on resume when
+                # the run ended before `terminal_done`: never file twice
+                self.run.append("note", followups=f"follow-up {i} already filed")
+                continue
             if sc.scan_texts({"followup_title": f["title"], "followup_body": f["body"]}):
                 self.run.append("note", followups=f"follow-up {i} dropped: secret scan hit")
                 continue
@@ -1707,7 +1714,24 @@ class EpicSupervisor(sup.Supervisor):
             body = f"{outputs.OWNER_FOLLOWUP_MARKER}\n\n{f['body']}"
             bf = self.wtext(f"followup-{i}.md", body)
             ok, _out = self.svc.helper.create_fix_issue_defer(f["title"], bf)
-            self.run.append("note", followup=i, filed=ok)
+            self.run.append("note", followup=i, filed=ok, followup_sha=digest)
+
+    @staticmethod
+    def _followup_digest(f):
+        return hashlib.sha256(f"{f['title']}\0{f['body']}".encode()).hexdigest()
+
+    def _followups_filed(self):
+        """What earlier passes of file_followups filed, from the run record:
+        `note` records with `followup` (index), `filed` and `followup_sha`.
+        A failed filing (`filed: false`) is not counted, so a resume retries
+        it. A record without `followup_sha` (written before the field
+        existed) counts by index, as (index, None)."""
+        done = set()
+        for r in self.run.records():
+            if r.get("type") != "note" or r.get("filed") is not True or "followup" not in r:
+                continue
+            done.add(r.get("followup_sha") or (r["followup"], None))
+        return done
 
     def fin_report(self):
         self._keep_claim("done.md")

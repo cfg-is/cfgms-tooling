@@ -29,6 +29,7 @@ sys.path.insert(0, str(SCRIPTS / "fsm"))
 
 import outputs  # noqa: E402
 from fsm_epiclib import EpicCase, DONE, submit, write  # noqa: E402
+import fsm_testlib as L  # noqa: E402
 
 MARKER = "<!-- owner-followup -->"
 FORGED = [
@@ -60,6 +61,14 @@ class TestStripReservedMarkers(unittest.TestCase):
     def test_a_marker_reassembled_by_a_removal_is_removed(self):
         out = outputs.strip_reserved_markers("<!-- owner<!-- owner-followup -->-followup -->x")
         self.assertNotIn("owner-followup", out)
+
+    def test_a_marker_split_by_nul_or_cr_is_removed(self):
+        for m in ("<!-- owner\x00-followup -->", "<!-- private-security\x00-draft -->",
+                  "<!-- owner-follow\rup -->", "<!--\r\nOWNER-\rFOLLOWUP\r\n-->"):
+            with self.subTest(marker=m):
+                out = outputs.strip_reserved_markers(f"a\r\n{m}\r\nb")
+                self.assertNotIn("<!--", out)
+                self.assertEqual(out, "a\n\nb")
 
     def test_other_comments_are_left_to_sanitize(self):
         self.assertEqual(outputs.strip_reserved_markers("<!-- note -->"), "<!-- note -->")
@@ -94,6 +103,25 @@ class TestParseFollowups(unittest.TestCase):
         self.assertEqual(fups[0]["body"], "<!-- note -->\nBody")
 
 
+    def test_markers_that_sanitize_would_join_are_removed(self):
+        """A sanitize that keeps comments but still drops NUL, turns CRLF
+        into LF and removes closing keywords, as the real one does. Those
+        removals can join a marker after the first strip ran; the strip
+        before and after sanitize must remove it."""
+        real = outputs.sanitize
+        outputs.sanitize = lambda text, max_len=60000: outputs._CLOSING_RE.sub(
+            "", (text or "").replace("\r\n", "\n").replace("\x00", "")).strip()
+        self.addCleanup(setattr, outputs, "sanitize", real)
+        for m in ("<!-- owner\x00-followup -->", "<!-- private-security\x00-draft -->",
+                  "<!-- owner-follow\rup -->", "<!--\r\nowner-followup\r\n-->",
+                  "<!-- owner-followup fixes #12 -->"):
+            with self.subTest(marker=m):
+                data = json.dumps([{"title": f"{m} T", "body": f"{m}\r\nBody"}])
+                fups, _ = outputs.parse_followups(data, epic=7)
+                self.assertEqual(fups[0]["title"], "T")
+                self.assertEqual(fups[0]["body"], "Body")
+
+
 class TestEpicRunFollowupDraft(EpicCase):
     def test_draft_body_starts_with_the_marker_and_owner_markers_are_gone(self):
         body = ("<!-- owner-followup -->\n\n<!--PRIVATE-SECURITY-DRAFT-->\n"
@@ -126,18 +154,35 @@ class TestEpicRunFollowupDraft(EpicCase):
         self.assertEqual(stored.count("owner-followup"), 1)
 
 
+def copy_real_helper(tmp):
+    """A directory copy of the real scripts (so project-queue.sh finds a test
+    pipeline.yaml two levels up). Returns the copied pipeline-helper.sh."""
+    scripts = Path(tmp) / "claude" / "tooling" / "scripts"
+    shutil.copytree(SCRIPTS, scripts, ignore=shutil.ignore_patterns("tests", "__pycache__"))
+    (Path(tmp) / "claude" / "pipeline.yaml").write_text(
+        "project_id: PVT_fakeproject\nstatus_field_id: PVTSSF_fakestatus\n"
+        "status_option_Draft: fakedraftopt\n")
+    return scripts / "pipeline-helper.sh"
+
+
+def stored_drafts(log):
+    """Bodies of every draft the fake gh was asked to create, in order. A
+    refused request (FSM_FAKE_GH_FAIL=create-draft) is in the list too."""
+    bodies = []
+    for line in (Path(log).read_text().splitlines() if Path(log).exists() else []):
+        for t in json.loads(line).get("texts", []):
+            if "addProjectV2DraftIssue" in t:
+                bodies.append(json.loads(t)["variables"]["b"])
+    return bodies
+
+
 def real_helper_store(tmp, body_file, *extra):
     """File `body_file` through the real `create-fix-issue --defer` path:
     create-story -> validate-story-body -> project-queue.sh create-draft ->
-    `gh api graphql`. The scripts are a directory copy (so project-queue.sh
-    finds a test pipeline.yaml two levels up) and `gh` is the fake from
-    fsm_fakes, which logs the GraphQL request. Returns (stored body, output)."""
+    `gh api graphql`, with the fake gh from fsm_fakes, which logs the GraphQL
+    request. Returns (stored body, output)."""
     tmp = Path(tmp)
-    scripts = tmp / "claude" / "tooling" / "scripts"
-    shutil.copytree(SCRIPTS, scripts, ignore=shutil.ignore_patterns("tests", "__pycache__"))
-    (tmp / "claude" / "pipeline.yaml").write_text(
-        "project_id: PVT_fakeproject\nstatus_field_id: PVTSSF_fakestatus\n"
-        "status_option_Draft: fakedraftopt\n")
+    helper = copy_real_helper(tmp)
     bindir = tmp / "bin"
     bindir.mkdir()
     shutil.copy2(TESTS / "fsm_fakes" / "gh", bindir / "gh")
@@ -145,17 +190,13 @@ def real_helper_store(tmp, body_file, *extra):
     env = {"PATH": f"{bindir}:{os.path.dirname(sys.executable)}:/usr/bin:/bin",
            "HOME": str(tmp), "FSM_FAKE_LOG": str(log),
            "FSM_FAKE_GH_STATE": str(tmp / "gh-state.json"), "PYTHONDONTWRITEBYTECODE": "1"}
-    proc = subprocess.run(["bash", str(scripts / "pipeline-helper.sh"), "create-fix-issue",
+    proc = subprocess.run(["bash", str(helper), "create-fix-issue",
                            "Flaky test", str(body_file), "--defer", *extra],
                           capture_output=True, env=env, timeout=120)
     out = proc.stdout.decode() + proc.stderr.decode()
     if proc.returncode != 0 or "CREATED_DRAFT:PVTI_fakedraft01" not in out:
         raise AssertionError(f"helper failed (rc {proc.returncode}): {out}")
-    bodies = []
-    for line in (log.read_text().splitlines() if log.exists() else []):
-        for t in json.loads(line).get("texts", []):
-            if "addProjectV2DraftIssue" in t:
-                bodies.append(json.loads(t)["variables"]["b"])
+    bodies = stored_drafts(log)
     if len(bodies) != 1:
         raise AssertionError(f"expected one stored draft, got {len(bodies)}: {out}")
     return bodies[0], out
@@ -176,6 +217,105 @@ class TestRealHelperKeepsMarkerFirst(unittest.TestCase):
         stored, _ = real_helper_store(self.tmp, self.body, "--cap", "workflow")
         self.assertEqual(stored.split("\n")[:2], [MARKER, ""])
         self.assertIn("<!-- cap: workflow -->", stored)
+
+
+class TestResumeFilesEachFollowupOnce(EpicCase):
+    """supervisor.finish runs the terminal handler again on resume when the
+    run ended before `terminal_done`. The run record (`note` records with
+    `followup`, `filed`, `followup_sha`) says what is already filed."""
+
+    FUPS = [{"title": "First defect", "body": "First body."},
+            {"title": "Second defect", "body": "Second body."},
+            {"title": "Third defect", "body": "Third body."}]
+
+    def run_to_crash(self, env):
+        self.f.plan({"owner": [
+            [write("src/a.go", "package src\n"), submit(1),
+             {"op": "out", "name": "followups.json", "content": json.dumps(self.FUPS)}],
+            [DONE],
+        ]})
+        self.launch(env=env)
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, -9, out)                     # SIGKILL from the fake helper
+        self.assertEqual(self.recs("terminal_done"), [])
+        return self.run_dir.name
+
+    def filed_notes(self):
+        return [(r["followup"], r["filed"]) for r in self.recs("note") if "followup" in r]
+
+    def create_calls(self):
+        return [r["argv"] for r in self.f.records("pipeline-helper")
+                if r["argv"][0] == "create-fix-issue"]
+
+    def test_a_crash_between_two_filings_then_resume_files_each_once(self):
+        # create-fix-issue call 2 (the second follow-up) kills the supervisor
+        run_id = self.run_to_crash({"FSM_FAKE_HELPER_KILL_ON": "2"})
+        self.assertEqual(self.filed_notes(), [(0, True)])
+        self.launch("resume", run_id)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        # call 2 was the crash (logged, never answered); the resume files 1 and 2 only
+        self.assertEqual([c[1] for c in self.create_calls()],
+                         ["First defect", "Second defect", "Second defect", "Third defect"])
+        self.assertEqual(self.filed_notes(), [(0, True), (1, True), (2, True)])
+        self.assertIn("follow-up 0 already filed",
+                      [r.get("followups") for r in self.recs("note")])
+        for c in self.create_calls():
+            self.assertTrue(Path(c[2]).read_text().startswith(MARKER + "\n\n"))
+
+    def test_a_failed_filing_is_not_marked_filed_and_is_retried_on_resume(self):
+        tmp = Path(tempfile.mkdtemp(prefix="fsm-followup-marker-"))
+        self.addCleanup(shutil.rmtree, tmp, ignore_errors=True)
+        helper = copy_real_helper(tmp)
+        # first launch: GitHub refuses every draft, and the 2nd filing crashes
+        run_id = self.run_to_crash({"FSM_FAKE_REAL_HELPER": str(helper),
+                                    "FSM_FAKE_GH_FAIL": "create-draft",
+                                    "FSM_FAKE_HELPER_KILL_ON": "2"})
+        self.assertEqual(self.filed_notes(), [(0, False)])
+        self.assertEqual(len(stored_drafts(self.f.log)), 1)   # asked once, refused
+        self.launch("resume", run_id, env={"FSM_FAKE_REAL_HELPER": str(helper)})
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.filed_notes(), [(0, False), (0, True), (1, True), (2, True)])
+        drafts = stored_drafts(self.f.log)
+        # the refused request, then one stored draft per follow-up
+        self.assertEqual([d.split("\n")[2] for d in drafts],
+                         ["First body.", "First body.", "Second body.", "Third body."])
+        self.assertTrue(all(d.split("\n")[:2] == [MARKER, ""] for d in drafts))
+
+
+class TestStoryRunFollowupHasNoMarker(unittest.TestCase):
+    """A story run's follow-ups (supervisor.py fin_report -> create-story
+    --defer) are not owner follow-ups: no marker, and an agent-written one
+    is removed."""
+
+    def setUp(self):
+        self.f = L.Fixture("fsm-fup-story")
+        self.addCleanup(self.f.cleanup)
+        self.f.add_issue(42, "src: add N", L.STORY_BODY)
+
+    def test_story_followup_body_does_not_start_with_the_marker(self):
+        fups = [{"title": "Story follow-up",
+                 "body": "<!-- owner-followup -->\n\n<!--Private-Security-Draft-->\nA defect."}]
+        self.f.plan({"agent": [[
+            {"op": "write", "path": "src/new.go", "content": "package src\n\nfunc N() int { return 2 }\n"},
+            {"op": "out", "name": "summary.md", "content": "Added N."},
+            {"op": "out", "name": "commit-subject.txt", "content": "src: add N (Issue #42)"},
+            {"op": "out", "name": "followups.json", "content": json.dumps(fups)}]]})
+        rc, out, rid = self.f.cli("run", "issue", "42", "--model", "test-model", "--effort", "high",
+                                  "--item-id", "PVTI_lADOtestitem42", "--lease-key", "story-42",
+                                  "--epic", "7")
+        self.assertEqual(rc, 0, out)
+        calls = [r["argv"] for r in self.f.records("pipeline-helper")
+                 if r["argv"][0].startswith("create-")]
+        self.assertEqual(len(calls), 1, out)
+        self.assertEqual(calls[0][:3], ["create-story", "7", "Story follow-up"])
+        self.assertEqual(calls[0][4:], ["--defer"])
+        body = Path(calls[0][3]).read_text()
+        self.assertFalse(body.startswith("<!--"), body)
+        self.assertNotRegex(body.lower(), r"owner-followup|private-security-draft")
+        self.assertEqual(body, "A defect.")
 
 
 if __name__ == "__main__":

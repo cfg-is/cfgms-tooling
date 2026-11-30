@@ -458,10 +458,21 @@ before it publishes the draft as an issue.
 The owner cannot set or fake a routing marker. `parse_followups` removes
 every `<!-- owner-followup -->` and `<!-- private-security-draft -->` from the
 owner's title and body, in any case and with any spacing
-(`strip_reserved_markers` in `outputs.py`); `sanitize` also removes all HTML
-comments. So line 1 of a filed draft is always the supervisor's own marker.
-Story-run follow-ups (`supervisor.py`, filed with `create-story --defer`) get
-the same removal and no marker.
+(`strip_reserved_markers` in `outputs.py`). The strip drops NUL and CR first
+and runs before and after `sanitize`, so a marker that `sanitize` joins
+again (it removes NUL, closing keywords and turns CRLF into LF) is removed
+too. `sanitize` also removes all HTML comments. So line 1 of a filed draft is
+always the supervisor's own marker. Story-run follow-ups (`supervisor.py`,
+filed with `create-story --defer`) get the same removal and no marker.
+
+**Resume.** `supervisor.finish` runs the terminal handler again on resume
+when the run stopped before `terminal_done`. Each filing writes a `note`
+record with `followup` (its index), `filed` (true or false) and
+`followup_sha` (SHA-256 of title and body). `file_followups` skips a
+follow-up whose `followup_sha` already has a `filed: true` note. A failed
+filing (`filed: false`) is tried again. A crash after the helper created the
+draft but before the note was written can still file that one follow-up
+twice.
 
 `done.md` is a claim, not proof. The supervisor accepts it only when every
 submitted slice is MERGED or CLOSED and at least one is MERGED (a slice the

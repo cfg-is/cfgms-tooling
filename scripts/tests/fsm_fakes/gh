@@ -105,7 +105,11 @@ def main():
         return 0
     fail = os.environ.get("FSM_FAKE_GH_FAIL", "")
     if payload is not None and "addProjectV2DraftIssue" in payload:
-        # project-queue.sh create-draft: the draft is "stored" in the log above
+        # project-queue.sh create-draft: the draft is "stored" in the log above;
+        # FSM_FAKE_GH_FAIL=create-draft makes GitHub refuse it
+        if fail == "create-draft":
+            print("fake gh: create-draft refused", file=sys.stderr)
+            return 1
         print(json.dumps({"data": {"addProjectV2DraftIssue": {"projectItem": {"id": "PVTI_fakedraft01"}}}}))
         return 0
     if payload is not None and "updateProjectV2ItemFieldValue" in payload:
