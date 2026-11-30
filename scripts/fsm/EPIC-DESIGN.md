@@ -512,6 +512,10 @@ the gates). Two layers hold this:
 A person (the techlead with the founder's justification, or Reeve) can
 still add a `## Protected Paths` section to the issue — and removes the
 marker line, or layer 2 ignores the section. That is the intended path.
+`pipeline-helper.sh file-fix` refuses a body with the section (any heading
+form this reader takes); a body with the section is filed with
+`file-fix-protected`, which no allow rule covers, so a person answers its
+permission prompt (README, "Strict filing helpers").
 
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`

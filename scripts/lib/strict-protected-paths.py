@@ -1,0 +1,149 @@
+#!/usr/bin/env python3
+"""Read the `## Protected Paths` section of a strict-filing body.
+
+Used by pipeline-helper.sh `file-fix` and `file-fix-protected`.
+
+An owner run may change a protected path (`snapshot.PROTECTED_GLOBS`, plus
+the run's gate scripts) only when its issue body unlocks it
+(`epic.protected_allowlist`, EPIC-DESIGN.md section 7). `## Protected Paths`
+is the section that unlocks protected paths, and it is added only on the
+founder's release. This file reads that section with the reader the owner
+run uses (`extract_section`, `SECTION_RE`, `_header_matches` and
+`extract_scope_paths` in po-cycle-preflight.py, loaded through
+`fsm/outputs.py` `_preflight`, the loader `outputs.strip_protected_paths`
+uses), so a check here and the owner run cannot read a body differently.
+
+Command line (exit 0 on success, 3 on a refusal, 1 when it cannot run):
+
+  strict-protected-paths.py body-check <body_file>
+      `file-fix`. Prints "absent" (exit 0), or "present" (exit 3) when the
+      reader finds a `## Protected Paths` section: any heading form the
+      reader takes (decorated, `## protected paths:`), CRLF line ends, and
+      a heading inside a code fence (the reader counts it).
+
+  strict-protected-paths.py body-list <body_file>
+      `file-fix-protected`. The section must be there once and non-empty,
+      and every non-blank line in it must be one list item that names one
+      exact file path in backticks (a ` — reason` after it is allowed): no glob, no directory, no `.`/`..`, not
+      absolute, and a path the reader reads (`extract_scope_paths`). Prints
+      the paths, one per line (exit 0), or one line per problem, each
+      starting with "refused: " (exit 3).
+"""
+import os
+import re
+import sys
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fsm"))
+
+import outputs  # noqa: E402  (the reader loader and the section name)
+
+# One list item that names one path in backticks, optionally followed by a
+# reason after a separator the section parser treats as commentary
+# (`ITEM_SEPARATOR_RE`: " — ", " – ", " -- ", " - ").
+_ITEM_RE = re.compile(r"^\s*[-*+]\s+`([^`]+)`(?:\s+(?:—|–|--|-)\s+.*)?\s*$")
+_GLOB_CHARS = set("*?[]{}")
+
+
+def _read(path):
+    with open(path, "rb") as fh:
+        return fh.read().decode("utf-8", "surrogateescape")
+
+
+def _forms(text):
+    """The body as given and with CRLF/CR made LF. A check that refuses
+    reads both, so a line end the reader does not see now cannot hide a
+    heading that it sees after GitHub or a sanitizer changes the line ends."""
+    yield text
+    yield text.replace("\r\n", "\n").replace("\r", "\n")
+
+
+def _section_headers(pf, text):
+    """Headings the reader takes as the section (the predicate of
+    `outputs.strip_protected_paths`)."""
+    name = outputs.PROTECTED_SECTION
+    return [m for m in pf.SECTION_RE.finditer(text)
+            if m.group(1).strip().lower() == name.lower() or pf._header_matches(m.group(1), name)]
+
+
+def has_section(text):
+    pf = outputs._preflight()
+    return any(pf.extract_section(t, outputs.PROTECTED_SECTION) is not None or _section_headers(pf, t)
+               for t in _forms(text))
+
+
+def _path_problem(p):
+    if p != p.strip() or not p:
+        return "has leading or trailing space, or is empty"
+    if any(c in _GLOB_CHARS for c in p):
+        return "is a glob (a glob unlocks nothing: filter_entries allows exact paths only)"
+    if p.endswith("/"):
+        return "is a directory (a directory unlocks nothing: filter_entries allows exact paths only)"
+    if p.startswith("/") or "\\" in p:
+        return "is not a plain repository-relative path"
+    if any(c in ("", ".", "..") for c in p.split("/")):
+        return "has an empty, '.' or '..' component"
+    return None
+
+
+def section_paths(text):
+    """(paths, problems) for `body-list`."""
+    pf = outputs._preflight()
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    headers = _section_headers(pf, text)
+    if not headers:
+        return [], ["the body has no `## Protected Paths` section"]
+    if len(headers) > 1:
+        return [], [f"the body has {len(headers)} `## Protected Paths` headings (also counted: one "
+                    "inside a code fence); the reader takes only one, so give exactly one"]
+    section = pf.extract_section(text, outputs.PROTECTED_SECTION) or ""
+    listed, problems = [], []
+    for line in section.split("\n"):
+        if not line.strip():
+            continue
+        m = _ITEM_RE.match(line)
+        if not m:
+            problems.append(f"line is not one list item with one path in backticks: {line.strip()!r}")
+            continue
+        p = m.group(1)
+        why = _path_problem(p)
+        if why:
+            problems.append(f"`{p}` {why}")
+        elif p not in listed:
+            listed.append(p)
+    if not listed and not problems:
+        problems.append("the `## Protected Paths` section is empty")
+    if listed:
+        read = pf.extract_scope_paths(section)
+        for p in listed:
+            if p not in read:
+                problems.append(f"`{p}` is not read by the section parser (extract_scope_paths), so it "
+                                "would unlock nothing (a directory, or a name with no known extension)")
+        if not problems:
+            for p in read:
+                if p not in listed:
+                    problems.append(f"the section parser also reads `{p}`, which is not a listed path")
+    return listed, problems
+
+
+def main(argv):
+    if len(argv) == 2 and argv[0] == "body-check":
+        if has_section(_read(argv[1])):
+            print("present")
+            return 3
+        print("absent")
+        return 0
+    if len(argv) == 2 and argv[0] == "body-list":
+        paths, problems = section_paths(_read(argv[1]))
+        if problems:
+            for p in problems:
+                print(f"refused: {p}")
+            return 3
+        print("\n".join(paths))
+        return 0
+    print("usage: strict-protected-paths.py body-check|body-list <body_file>", file=sys.stderr)
+    return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

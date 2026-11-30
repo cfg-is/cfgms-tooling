@@ -136,16 +136,49 @@ A Claude Code permission rule matches a command line by prefix, so a rule
 for `gh issue create --repo <repo>` also admits a later `--repo`, and a rule
 for `pipeline-helper.sh create-fix-issue` also admits `--defer` and
 `--skip-validation`. These two `scripts/pipeline-helper.sh` subcommands accept
-no argument that changes what they do, so they are safe to allow by prefix:
+no argument that widens what they do, so they are safe to allow by prefix:
 
 - `create-tooling-issue <title> <body_file>`: exactly two arguments, no flags;
   creates an issue in `cfg-is/cfgms-tooling` (a constant) and locks it.
   Output: `CREATED_TOOLING_ISSUE:<number>:<url>`.
-- `file-fix <title> <body_file> [--cap <tag>]...`: `create-fix-issue` with body
-  validation always on; only `--cap` (one tag from the cap vocabulary each) is
-  accepted. Output: as `create-fix-issue` (`CREATED_ISSUE:<item>:#<number>`).
+- `file-fix <title> <body_file> [--cap <tag>]... [--pin]`: `create-fix-issue`
+  with body validation always on; only `--cap` (one tag from the cap
+  vocabulary each) and `--pin` are accepted. `--pin` files a dependency pin
+  bump: the title must start with `deps:`, and the issue gets the
+  `dependencies` label. Output: as `create-fix-issue`
+  (`CREATED_ISSUE:<item>:#<number>`).
 
-Both refuse, before any network call:
+`file-fix` refuses a body that has a `## Protected Paths` section. That
+section lets an owner run change protected paths (`epic.protected_allowlist`,
+`scripts/fsm/EPIC-DESIGN.md`), and it is added only on the founder's release.
+The control is where the issue is defined, not at merge:
+
+- `file-fix-protected <title> <body_file> [--cap <tag>]...` files a body
+  that has the section, and only such a body. It runs every `file-fix`
+  check (not `--pin`). The section must name exact repository-relative file
+  paths, one list item each, in backticks (a ` — reason` after the path is
+  allowed): no glob, no directory, no `.`/`..`, and only paths the section
+  parser reads, because the owner run unlocks exact paths only. It prints
+  `PROTECTED_PATHS:#<number>:<path>` for each path after the issue line.
+- Who runs it: the founder, or Reeve on the founder's release. Reeve runs
+  with no permission prompts and is trusted like the founder's own session
+  (`scripts/reeve-launch.sh`); it records the founder's decision in canon.
+  Any other session gets a permission prompt: **no settings allow rule may
+  cover `file-fix-protected`**, so a person's answer to the prompt is the
+  approval. The locked issue body, filed by this verb, is the record of the
+  paths that were released. A rule `pipeline-helper.sh file-fix *` does not
+  match it (the rule needs a space after `file-fix`).
+- Both verbs find the section with the owner run's reader
+  (`scripts/lib/strict-protected-paths.py` calls `extract_section` and the
+  heading predicate of `outputs.strip_protected_paths`, which use
+  `SECTION_RE` and `_header_matches` in `scripts/po-cycle-preflight.py`).
+  So every heading the owner run reads is refused by `file-fix`: any case,
+  any spacing after `##`, a decorated heading (`## Protected Paths (2)`,
+  `## protected paths:`), CRLF line ends, and a heading inside a code fence
+  (the reader counts it). A `### Protected Paths` heading is not read by the
+  owner run, so it is not refused.
+
+All three refuse, before any network call:
 
 - any run with `CFGMS_AUTONOMOUS` set to anything other than empty, `0`,
   `false` or `no` (any case): autonomous agents may not create issues through
@@ -175,8 +208,8 @@ Both refuse, before any network call:
   PAT, Stripe live key, npm token, JWT). The message
   names the rule, never the text. This gate catches known token shapes and
   stray files, not confidential prose;
-- for `file-fix`, a body with a `<!-- cap: -->` marker (tags come from
-  `--cap` only).
+- for `file-fix` and `file-fix-protected`, a body with a `<!-- cap: -->`
+  marker (tags come from `--cap` only).
 
 A body can still @mention users and cross-reference issues; the Tech Lead's
 body rules cover that.
