@@ -134,8 +134,13 @@ STRICT_SECRET_RULES=(
   'jwt||eyJ[A-Za-z0-9_-]{20,}\.[A-Za-z0-9_-]{20,}\.'
 )
 
+# Always '/'-separated: on a Windows host (Git Bash with native Python) realpath
+# returns '\' separators, and the callers join and compare paths with '/'
+# (scratch="${root}/..."), so a mixed-separator path never equalled its own
+# realpath and every strict verb refused a real scratch folder. On POSIX
+# os.sep is already '/', so this changes nothing there.
 strict_realpath() {
-  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
+  python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]).replace(os.sep, "/"))' "$1"
 }
 
 # strict_repo_root — the product repository that holds this helper.
