@@ -22,7 +22,7 @@ config file on the agent host (see `config.example.json`).
 | Revision selection: newest green, never older, coalescing, no-retry | done |
 | One deploy at a time, kill switch, atomic deploy state | done |
 | `deploy plan` (dry run) | done |
-| Load baselines per revision, regression compare and alert (`baseline compare/list`) | done, not yet run against a live cell |
+| Load baselines per revision, compared and alerted inside the one load compare (`load/driver.py compare`); `baseline list` reads the store | done, not yet run against a live cell |
 | Load-tenant isolation check per query (`queries isolation`) | done; no product signal has a tenant label |
 | Build and test-cell signing | next |
 | Controller rolling replacement with restore | next |
@@ -41,7 +41,6 @@ testcell alerts raise --key K --severity info|warning|page --source SRC --title 
 testcell queries list | check | lock
 testcell queries eval <name>... [--revision R] [--param k=v]... [--alert] [--json]
 testcell queries isolation [--json]
-testcell baseline compare [<name>...] [--revision R] [--param k=v]... [--alert] [--json]
 testcell baseline list [--revision R] [--json]
 testcell kill on --by <who> --reason <why> | off | status
 testcell deploy plan [--json]
@@ -96,8 +95,8 @@ A `load` query also carries `worse` (`higher` or `lower`), `tolerance`
 (`{"<param>": [values...]}`). The catalog check refuses a load query without
 `worse` and `tolerance`, and refuses these fields on other kinds. A query with
 `each` reads one series per value, so `queries eval` needs that value as
-`--param`, for example `--param command_type=sync_config`; `baseline compare`
-runs every value.
+`--param`, for example `--param command_type=sync_config`; the load compare
+(`load/driver.py compare`) runs every value.
 
 `${revision}` must be the commit id exactly as the controller build embeds it
 in `cfgms_build_info`. The build step embeds the full 40-character id, so a
@@ -173,12 +172,14 @@ Cells start in `measure` until baselines justify thresholds.
 
 ## Load baselines and regression alerts
 
-`testcell baseline compare` evaluates the `load` queries (all of them, or the
-ones named) for one revision, records each value in the baseline store, and
-compares it with the previous revision's value. The revision is `--revision`
-or, without it, the running controller revision from the deploy state. It must
-be the full 40- or 64-digit commit id, so one commit is never stored under two
-names.
+The load queries are compared inside the one load compare,
+`load/driver.py compare` (see [`load/README.md`](load/README.md#regression-baselines-criterion-6)).
+It evaluates every `load` query for the running controller revision from the
+deploy state, records each value in the baseline store, compares it with the
+previous revision's value, and folds the result into the driver's verdict and
+exit code. `baseline.py` is the library it calls; `testcell baseline list` reads
+the store. The revision must be the full 40- or 64-digit commit id, so one
+commit is never stored under two names.
 
 ### Store
 
@@ -187,16 +188,17 @@ names.
 `key`, `value` (a number or `null`), `promql` as run, `at`, `kill_switch` and
 `error`. Lines are only ever appended. Writers hold a lock on
 `baselines.jsonl.lock` and fsync each line. A torn or malformed line is
-skipped and reported by `baseline list`, never rewritten.
+skipped and reported by `baseline list` and by the compare, never rewritten.
 
 `key` is the series identity: `name@version` plus every parameter the query
 ran with except the revision (job, window, the `each` value). Only records with
 the same key are compared. A version bump, a new window or a new job therefore
-starts a fresh baseline.
+starts a fresh baseline. `query_params` may not set an `each` parameter or
+`revision`: the compare refuses to start, because the value would read another
+series under this one's key.
 
-Run the compare once per deploy, after the bake window. Each run reads the
-store once and appends one line per series (a few dozen today), so the file
-grows by a few dozen lines per deploy.
+The unattended runner compares after every load cycle. Each compare reads the
+store once and appends one line per series (17 today).
 
 ### Rules
 
@@ -216,23 +218,19 @@ grows by a few dozen lines per deploy.
   becomes the reference for the next revision. No alert.
 - **No data, never had data.** Status `no_data`. Recorded with `value: null`,
   never used as a reference, no alert. This is the state of a series the
-  product does not record yet. The three `load.command_completion_p95` series
-  stay empty until the product fix lands (cfg-is/cfgms#6518): the controller
-  records command completion only for commands sent with a completion callback
-  (batch jobs, batch rollbacks, steward upgrades, the signing-certificate
-  migration), and the load drivers' config pushes, DNA syncs and script runs
-  are not among them. The drivers do not exercise these series. The
-  `route_class` series `config` and `fleet` are empty too: no driver calls
-  those routes (the config push is `PUT /api/v1/stewards/{id}/config`, class
-  `stewards`; grant reads are class `automation`). See
-  [`load/README.md`](load/README.md#regression-baselines-criterion-6).
-- **No data after a usable baseline.** Status `data_lost`: the series had a
-  usable value at an earlier revision and now returns nothing. With `--alert`
-  it raises a `warning` alert naming both revisions and the query, in both
-  modes. It never pages and never blocks: a lost signal is not proof that the
-  revision is worse, but it is a reason to look.
+  product does not record yet: `load.command_completion_p95` for `sync_dna` and
+  `execute_script` stays empty until cfg-is/cfgms#6518, and the `route_class`
+  series `config` stays empty because no scenario calls a `config` route
+  ([`load/README.md`](load/README.md#regression-baselines-criterion-6) lists
+  what each scenario feeds).
+- **No data after usable data.** Status `data_lost`: the series has a usable
+  record at any revision, the current revision and no-retry revisions
+  included, and now returns nothing. So a rerun at the same revision, or a
+  rollback to the only revision that had data, is `data_lost` too. It raises a
+  `warning` with `--alert` and makes the verdict insufficient: a lost signal is
+  not proof that the revision is worse, but the series could not be judged.
 - **Query error.** Status `error`. Recorded with the error, never used as a
-  reference, no alert. It blocks in `enforce` mode, as a failing gate does.
+  reference.
 - **The same revision twice.** Every run is recorded. The current revision is
   never its own reference, so a second run compares with the same previous
   revision again. The alert key is the same, so the open alert is returned and
@@ -242,34 +240,51 @@ grows by a few dozen lines per deploy.
   deploy failed or was rolled back) is never a reference. The compare goes to
   the newest usable revision before it.
 - **Kill switch engaged.** Values are recorded with `kill_switch: true` and
-  status `kill_switch`; nothing is compared, no alert is raised, and the
-  command exits 3. Those records are never a reference: the load may have been
-  paused or partial while the switch was on.
+  status `kill_switch`; nothing is compared and no alert is raised. Those
+  records are never a reference: the load may have been paused or partial
+  while the switch was on.
 
-### Alerts and modes
+### Verdict
 
-With `--alert`, each regression raises one alert through the sink. The title
-names `name@version`, the series, both full revisions and both values. The
-alert's `revisions` are `[previous, current]`. The evidence holds the query,
-series, series key, tolerance, allowance, delta, and for each revision its
-value, the PromQL as run and the evaluation time. The key is
-`<cell>:load-regression:<name@version>:<series>:<hash of series key>:<previous>:<current>`
-(`load-data-lost` for a `data_lost` alert). The hash covers job and window, so
-compares of one revision pair with different parameters never share an alert,
-and the sink's open-alert rule de-duplicates repeats.
+- **regression** when any series regressed and the kill switch is released.
+- Otherwise **insufficient**, never ok, when any of these holds:
+  - the kill switch is engaged;
+  - the store has a damaged line (it may have been the only reference of a
+    series, which would otherwise turn a regression into a silent
+    `no_baseline`);
+  - a query failed (this includes Prometheus being unreachable);
+  - a series lost its data;
+  - no series could be compared, because every series had no data or no
+    baseline (for example a typo in `query_params.job`).
+- Otherwise **ok**.
 
-As for gate queries: in `measure` mode a regression alerts at `warning` and
-never blocks (exit 0); in `enforce` mode it alerts at `page` and blocks
-(exit 1). The cell stays in `measure` until the tolerances are tuned from the
-spread of real baselines; the shipped tolerances are first guesses.
+The driver exits 3 for regression, 4 for insufficient and 0 for ok, after
+folding in its step verdict: any regression wins, then any insufficient.
+
+### Alerts
+
+With `--alert`, a regression raises a `warning` keyed
+`load-regression:<candidate>:<baseline>`, the same key scheme as the driver's
+step regressions, so one bad revision pair is one alert whose evidence lists
+every finding (steps and series). A `data_lost` series raises
+`load-data-lost:<candidate>:<previous>`, never the regression key. The
+evidence holds, for each series, the query, series, series key, tolerance,
+allowance, delta, and for each revision its value, the PromQL as run and the
+evaluation time. The sink's open-alert rule de-duplicates repeats. A finding
+that first appears while the pair's alert is open is printed by the compare
+but not added to the open alert.
+
+Load alerts are warnings in both modes; the cell's `mode` does not change
+them. The shipped tolerances are first guesses; tune them from the spread of
+real baselines.
 
 ### Drift
 
 The reference is always the previous revision, not a fixed level. A slow creep
 that stays under the tolerance at every deploy therefore never alerts, however
-far it adds up over many revisions. And a regression that shipped in `measure`
-mode (alerted at `warning`, not blocked) becomes the reference for the next
-revision, which is then judged against the worse value. Read the history with
+far it adds up over many revisions. And a regression that shipped (alerted at
+`warning`, not blocked) becomes the reference for the next revision, which is
+then judged against the worse value. Read the history with
 `testcell baseline list` to see a trend; the compare step does not.
 
 ## Isolation from the load tenant
@@ -306,10 +321,10 @@ of each query:
 | `chaos.storage_connected_majority` | `cfgms_storage_connected` | controller only |
 | `gate.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: virtual stewards count toward `min_stewards` |
 | `chaos.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: same |
-| `gate.command_failure_ratio` | `cfgms_command_completion_seconds` | **mixed**: no tenant label (the load drivers' commands record nothing here until cfg-is/cfgms#6518) |
+| `gate.command_failure_ratio` | `cfgms_command_completion_seconds` | **mixed**: synthetic `sync_config` commands of `config_push` batch jobs count in both terms |
 | `gate.transport_delivery_failures` | `cfgms_transport_delivery_failures_total` | **mixed** |
 | `load.stewards_heartbeat_fresh` | `cfgms_stewards_heartbeat_fresh` | **mixed**: real stewards included |
-| `load.command_completion_p95` | `cfgms_command_completion_seconds` | **mixed**: empty until cfg-is/cfgms#6518 |
+| `load.command_completion_p95` | `cfgms_command_completion_seconds` | **mixed**: `sync_config` fed by `config_push` batch jobs; `sync_dna` and `execute_script` empty until cfg-is/cfgms#6518 |
 | `load.config_convergence_p95` | `cfgms_config_convergence_seconds` | **mixed** |
 | `load.api_request_p95` | `cfgms_api_request_duration_seconds` | **mixed**: every caller |
 | `load.api_5xx_ratio` | `cfgms_api_requests_total` | **mixed**: every caller |

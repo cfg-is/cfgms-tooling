@@ -1,6 +1,6 @@
 {
   "name": "load.api_5xx_ratio",
-  "version": 1,
+  "version": 2,
   "kind": "load",
   "description": "Share of API requests of one route class that returned 5xx over the window. No 5xx series counts as zero; no requests at all is no data. The signal has no tenant label: it covers every caller of the cell. Threshold is provisional while thresholds are measure-only.",
   "promql": "(sum(rate(cfgms_api_requests_total{job=\"${job}\",route_class=\"${route_class}\",status_class=\"5xx\"}[${window}])) or vector(0)) / sum(rate(cfgms_api_requests_total{job=\"${job}\",route_class=\"${route_class}\"}[${window}]))",
@@ -17,6 +17,7 @@
       "config",
       "stewards",
       "fleet",
+      "jobs",
       "automation",
       "web"
     ]

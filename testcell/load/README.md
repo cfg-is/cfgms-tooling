@@ -14,7 +14,7 @@ real host, address or key.
 | 7 | Dedicated tenant, its own registration token, steward tags (`cell.py tag`) | done |
 | 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, grant reads, web sessions; grant script runs merged dark | partial: `script_run` waits for a script publish route (cfg-is/cfgms#6537) |
 | 5 | Runner (`driver.py run`): restart-safe across deploys, results keyed by revision | partial: service wrapper next |
-| 6 | Baseline compare and alerts (`driver.py compare --alert`) | partial: Prometheus `load` queries next |
+| 6 | One compare and alerts (`driver.py compare --alert`): driver step results and the Prometheus `load` queries, one verdict | done; the Prometheus part not yet run against a live cell |
 
 Live queries are deliberately not part of the load mix: there is no unattended
 path for them, and whether there should be is an open founder decision.
@@ -141,21 +141,34 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json comp
   controller deploy) is recorded and the loop continues.
 - **Authentication.** With a software authenticator in `controller_cli`, every step
   is one passkey login, which is how agent automation uses the CLI today.
-- **Compare.** The candidate is the revision with the most recent result, which is
-  the one running now, also after a rollback. The baseline is the other revision with
-  at least `min_samples` whose results are most recent. A step regresses when:
+- **Compare.** `compare` is the one load compare of the cell: the driver's step
+  results and, with `load.testcell_config`, the Prometheus `load` queries
+  ([Regression baselines](#regression-baselines-criterion-6)), in one verdict. For the
+  steps, the candidate is the revision with the most recent result, which is the one
+  running now, also after a rollback. The baseline is the other revision with at
+  least `min_samples` whose results are most recent. A step regresses when:
   - its error rate rises by more than `max_error_rate_increase`;
   - its p95 latency grows by more than `max_p95_ratio`; or
   - it ran on the baseline and never on the candidate.
 
   Outcomes:
-  - Each regression prints a `LOAD REGRESSION` line, and the exit code is 3.
-  - When no step has enough samples on both revisions, for example right after a
-    deploy, it prints `LOAD INSUFFICIENT` and exits 4, never `LOAD OK`.
+  - Each step or series regression prints a `LOAD REGRESSION` line, and the exit
+    code is 3.
+  - When either part cannot be judged, it prints `LOAD INSUFFICIENT` with the
+    reasons and exits 4, never `LOAD OK`. For the steps: no step has enough
+    samples on both revisions, for example right after a deploy. For Prometheus:
+    see the rules below.
+  - `LOAD OK` and exit 0 only when both parts compared and nothing regressed.
   - Torn or unreadable result lines are skipped and reported as `LOAD NOTE`.
-- **Alerts.** With `--alert`, a regression raises one `warning` in the cell's alert
-  sink (`load.alert_sink`, the same `alerts.jsonl` the deploy agent uses), keyed by
-  the revision pair. Load alerts are measure-only and never page.
+  - Without `load.testcell_config` the Prometheus part is not run; a `LOAD NOTE`
+    says so, and the verdict is the steps' alone.
+- **Alerts.** With `--alert`, regressions raise a `warning` in the cell's alert sink
+  (`load.alert_sink`, the same `alerts.jsonl` the deploy agent uses). The key is
+  `load-regression:<candidate>:<baseline>` for steps and series alike, so one bad
+  revision pair is one alert whose evidence lists every finding; a series that lost
+  its data raises `load-data-lost:<candidate>:<baseline>`. While an alert is open, a
+  repeated compare returns it instead of raising another. Load alerts are
+  measure-only and never page.
 - **Live queries** are not part of the mix.
 
 `api_read` and `script_run` need `load.grant` (`api_url`, `credential_file`, optional
@@ -262,6 +275,11 @@ rotating steps still move across stewards between scheduled runs. A scheduler th
 restarts the process each tick also covers a host reboot. Nothing is lost between
 ticks, because the driver keeps no state.
 
+This `compare` is the only compare the runner calls. With `load.testcell_config`, each
+tick also appends one line per Prometheus series (17 series today) to the testcell
+baseline store and reads that store once, so at a 300-second interval the store grows
+by 4,896 lines a day.
+
 The image's entrypoint prepares the container under umask 077 and starts the steward
 under 022, the default for a systemd service, so modules see production create modes.
 
@@ -318,18 +336,36 @@ drivers run.
 
 ## Regression baselines (criterion 6)
 
-After each deploy has baked under load, the runner calls
+The Prometheus half of the one compare. It runs inside `driver.py compare` when the
+composition names the testcell cell config:
 
 ```
-testcell baseline compare --alert
+"load": {..., "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json"}
 ```
 
-It evaluates every `load` query for the running controller revision, records the values
-under the cell's state dir, and raises an alert to the sink when a value is worse than
-the previous revision's by more than the query's tolerance, or a warning when a series
-that had a value returns no data. The alert names both revisions, `name@version` and the
-PromQL as run. The rules (no baseline, no data, the same revision twice, a rolled-back
-revision, the kill switch, drift) are in
+From that config, `compare` takes `prometheus_url`, `query_params` (`job`, `window`)
+and `state_dir`. The state dir holds the deploy state (running controller revision,
+no-retry revisions), the kill switch and the baseline store `baselines.jsonl`.
+`compare` evaluates every `load` query for the running controller revision, records
+the values, and compares each series with the previous revision's value. There is no
+second compare command; `testcell baseline list` only reads the store.
+
+What the Prometheus part adds to the verdict:
+
+| Prometheus result | Verdict |
+|---|---|
+| A series worse than its reference by more than the tolerance | regression (exit 3) |
+| Every series compared, none regressed | ok, if the steps are ok too |
+| Prometheus unreachable, or any query failed | insufficient (exit 4) |
+| Every series empty, or none has a reference yet | insufficient |
+| A series that had data returns none (`data_lost`) | insufficient, and a `load-data-lost` warning |
+| A damaged line in `baselines.jsonl` | insufficient: the line may have been the only reference |
+| The kill switch engaged (testcell `state_dir/KILL` or `load.kill_switch`) | insufficient; values recorded and flagged |
+| The step candidate is not the running revision (for example `--candidate` names an older one) | insufficient: Prometheus measures only the running revision |
+
+A series that never had data (`no_data`) changes nothing on its own: the series the
+drivers do not feed stay silent. The full rules (reference, tolerance edge, `+Inf`,
+the same revision twice, rolled-back revisions, drift) are in
 [`../README.md`](../README.md#load-baselines-and-regression-alerts).
 
 The load queries and the series they compare:
@@ -339,32 +375,66 @@ The load queries and the series they compare:
 | `load.stewards_heartbeat_fresh` | none | lower | 5% or 1 steward |
 | `load.command_completion_p95` | `command_type`: `sync_config`, `sync_dna`, `execute_script` | higher | 25% or 0.5 s |
 | `load.config_convergence_p95` | none | higher | 25% or 2 s |
-| `load.api_request_p95` | `route_class`: `config`, `stewards`, `fleet`, `automation`, `web` | higher | 25% or 0.05 s |
+| `load.api_request_p95` | `route_class`: `config`, `stewards`, `fleet`, `jobs`, `automation`, `web` | higher | 25% or 0.05 s |
 | `load.api_5xx_ratio` | `route_class`: as above | higher | 50% or 0.005 |
 
-What the drivers can and cannot feed, read from cfgms `develop`:
+What the scenarios feed, read from cfgms `develop` and `scenarios.py`:
 
-- **`load.command_completion_p95` stays empty until the product fix lands.** The
-  drivers do not feed it. The controller records `cfgms_command_completion_seconds` only
-  for commands sent with a completion callback
+- **`load.command_completion_p95`.** The controller records
+  `cfgms_command_completion_seconds` only for commands sent with a completion callback
   (`features/controller/commands/publisher.go`: `PublishCommandWithCallback` and
   `PublishCommandWithSignerAndCallback`; the callers are batch jobs, batch rollbacks,
-  steward upgrades and the signing-certificate migration). A config push
-  (`TriggerConfigSyncWithID` -> `PublishCommandWithID`), a DNA sync (`PublishCommand`) and
-  a script run (the dispatcher's direct send) record nothing. So all three series stay
-  `no_data` until cfg-is/cfgms#6518 makes the product record completion on these paths.
-  They never raise an alert while they have never had a value.
-- **`load.config_convergence_p95`** should have data: the drivers push config with
-  `PUT /api/v1/stewards/{id}/config`, which writes the delivery row the convergence signal
-  is measured from. Not yet seen on a live cell.
-- **API route classes.** The drivers call `/api/v1/stewards...` (`stewards`, which
-  includes the config push), `/api/v1/automation/...` (`automation`) and
-  `/api/v1/web/...` (`web`). No driver calls a `config` or `fleet` route, so those two
-  series are empty unless something else on the cell calls them.
+  steward upgrades and the signing-certificate migration).
+  - `sync_config` is fed. `config_push` ends with `job submit`, and the batch job sends
+    `sync_config` to each steward with a callback
+    (`features/controller/batchjob/executor.go`, `dispatchBatch` ->
+    `dispatchSyncConfig`).
+  - `sync_dna` and `execute_script` stay empty until cfg-is/cfgms#6518 makes the
+    product record completion on those paths. A DNA sync (`PublishCommand`) and a
+    script run (the dispatcher's direct send) record nothing, and no scenario sends
+    either with a callback. They never raise an alert while they have never had a
+    value.
+- **`load.config_convergence_p95`** should have data. `config upload` is
+  `PUT /api/v1/stewards/{id}/config`, which writes the delivery row the convergence
+  signal is measured from. Not yet seen on a live cell.
+- **API route classes.** The controller labels a request with the first path segment
+  after `/api/v1` (`features/controller/api/signals_middleware.go`). The cfg CLI calls
+  behind each step (`cmd/cfg/cmd`):
 
-The cell stays in `measure` mode until the tolerances are tuned. The tolerances are
-first guesses; set them from the spread of the first baselines before the cell moves to
-enforce.
+  | Route class | Calls | Scenarios |
+  |---|---|---|
+  | `web` | `/api/v1/web/csrf`, `/web/passkey/login/*`, `/web/logout`: the passkey login of every CLI call with `--authenticator` | every CLI step: `api_reads`, `config_push`, `web_session` |
+  | `fleet` | `POST /api/v1/fleet/resolve`: the `id:` selector of `steward status` and `steward dna` | `api_reads`, `web_session` |
+  | `stewards` | `GET /api/v1/stewards`, `/stewards/{id}`, `/stewards/{id}/dna`; `PUT /stewards/{id}/config` (`config upload`) | `api_reads`, `config_push`, `web_session` |
+  | `jobs` | `POST /api/v1/jobs`, `GET /api/v1/jobs/{id}` (`job submit`, `job status`) | `config_push` |
+  | `automation` | `/api/v1/automation/runs/...` (grant run, reads, script run) | `api_read`, `script_run` (both off by default) |
+  | `config` | none | the series stays empty unless something else on the cell calls a `/api/v1/config/...` route |
+
+  `steward list` also reads `/api/v1/registration/pending` (class `registration`),
+  which no load query compares.
+
+Adding `jobs` to the `each` lists bumped both API queries to version 2. The version
+is part of every series key, so this restarts the baseline of every series of both
+queries, not only the new `jobs` series.
+
+**Per-node scrape.** Prometheus scrapes each controller node as its own target
+(`../prometheus.example.yml`: one target per node through the scrape relay, `node`
+becomes `instance`), and every load query sums over `job`, so the sum covers all
+nodes:
+
+| Query | Per-node series | Double count? |
+|---|---|---|
+| `load.api_request_p95`, `load.api_5xx_ratio` | each node counts the requests it served | no: a request is served by one node |
+| `load.command_completion_p95` | recorded by the node that published the command with the callback | no, by the code: only that node holds the callback |
+| `load.config_convergence_p95` | recorded by the node that handles the completion event; the delivery row's durable terminal status dedupes across nodes | at risk only if two nodes handle the same event at the same moment; needs live data |
+| `load.stewards_heartbeat_fresh` | each node counts stewards whose heartbeat it received itself (`cfgms_stewards_heartbeat_fresh` help text, `heartbeat/service.go`) | no in steady state; at risk after a steward moves to another node: the old node keeps counting it until its offline timeout. Needs live data |
+
+If a node name in the relay's configuration points at a shared address instead of
+one node, every query above counts that address once per target.
+
+Load alerts stay warnings, whatever the cell's `mode`. The tolerances are first
+guesses; set them from the spread of the first baselines before anything acts on a
+load verdict.
 
 No product signal carries a tenant label, so these values cover the whole cell, the
 cell's real stewards and every API caller included, not the load tenant alone. See

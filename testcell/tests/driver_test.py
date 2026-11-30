@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import datetime
 import io
 import json
@@ -15,10 +16,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "load"))
 sys.path.insert(1, str(Path(__file__).resolve().parents[1]))
+sys.path.insert(2, str(Path(__file__).resolve().parent))
 
 import cell  # noqa: E402
 import driver  # noqa: E402
 from alerts import AlertSink  # noqa: E402
+from cellstate import DeployState, KillSwitch  # noqa: E402
+from queries import load_catalog  # noqa: E402
+from queries_test import PromServer  # noqa: E402
 
 SID1, SID2 = "steward-1795-aaa", "steward-1795-bbb"
 JOB = "b13b0aa9-2561-46f2-acd5-d1787acca0a8"
@@ -526,6 +531,159 @@ class ReviewFindingTests(unittest.TestCase):
             finally:
                 cell.status, cell.Podman = orig, orig_podman
         self.assertEqual(rc, 1)
+
+
+RA, RB = "a" * 40, "b" * 40
+
+
+class PrometheusCompareTests(unittest.TestCase):
+    """driver.py compare is the one load compare: driver steps and the Prometheus
+    load queries in one verdict and one exit-code contract."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp))
+        self.srv = PromServer()
+        self.addCleanup(self.srv.close)
+        self.tc_dir = os.path.join(self.tmp, "tc")
+        os.makedirs(self.tc_dir)
+        self.tc_cfg = os.path.join(self.tc_dir, "cell.json")
+        self.write_tc(self.srv.url)
+        self.sink = os.path.join(self.tmp, "alerts.jsonl")
+        self.cpath = os.path.join(self.tmp, "composition.json")
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, alert_sink=self.sink, cell_name="lab", testcell_config=self.tc_cfg)))
+        self.loads = [q for q in load_catalog().values() if q.kind == "load"]
+        self.rows = []
+
+    def write_tc(self, url):
+        Path(self.tc_cfg).write_text(json.dumps({
+            "cell": "lab", "repo": "acme-corp/product", "required_contexts": ["Post-merge build check"],
+            "prometheus_url": url, "state_dir": self.tc_dir, "mode": "measure",
+            "query_params": {"job": "j", "window": "15m", "min_stewards": 1}}))
+
+    def answer(self, value):
+        """Every load series answers value (None: empty result)."""
+        for q in self.loads:
+            for b in q.bindings():
+                rendered = q.render({"job": "j", "window": "15m", "revision": RA, **b})
+                if value is None:
+                    self.srv.vector(rendered)
+                else:
+                    self.srv.vector(rendered, value)
+
+    def deploy(self, rev, ms, day):
+        DeployState(os.path.join(self.tc_dir, "state.json")).set_running("controller", rev)
+        self.rows += [row(rev, "steward_list", True, ms, f"2026-11-{day}T00:00:00Z") for _ in range(10)]
+        write_results(self.tmp, self.rows)
+
+    def compare(self, *args):
+        out, err = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stderr(err):
+            rc = driver.main(["--composition", self.cpath, "compare", *args], out=out)
+        return rc, out.getvalue(), err.getvalue()
+
+    def baseline_then(self, value, ms=500):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)  # one revision: nothing to compare yet
+        self.deploy(RB, ms, 29)
+        self.answer(value)
+
+    def test_ok_only_when_both_parts_compared(self):
+        self.baseline_then(10)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"LOAD OK {RB} vs {RA}", out)
+        self.assertIn("LOAD SERIES ok load.config_convergence_p95@", out)
+
+    def test_series_regression_fails_the_compare_while_steps_pass(self):
+        self.baseline_then(1000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"LOAD REGRESSION {RB} vs {RA}: load.config_convergence_p95@", out)
+        self.assertNotIn("LOAD OK", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual((a.key, a.severity, a.source), (f"load-regression:{RB}:{RA}", "warning", "load"))
+
+    def test_step_and_series_regressions_of_one_pair_share_one_alert(self):
+        self.baseline_then(1000, ms=5000)
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertTrue(any(f.startswith("api_reads/steward_list") for f in a.evidence["findings"]))
+        self.assertTrue(any(f.startswith("load.") for f in a.evidence["findings"]))
+        self.assertIn("(already open)", self.compare("--alert")[1])
+
+    def test_every_series_empty_is_insufficient_even_when_steps_pass(self):
+        self.deploy(RA, 500, 28)
+        self.answer(None)
+        self.compare()
+        self.deploy(RB, 500, 29)
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("prometheus: no series could be compared", out)
+        self.assertNotIn("LOAD OK", out)
+
+    def test_unreachable_prometheus_is_insufficient(self):
+        self.baseline_then(10)
+        self.write_tc("http://127.0.0.1:1")
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("prometheus: query failed", out)
+
+    def test_step_regression_wins_over_an_insufficient_prometheus_part(self):
+        self.baseline_then(10, ms=5000)
+        self.write_tc("http://127.0.0.1:1")
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 3, out)
+        self.assertIn("prometheus: query failed", out)
+        self.assertNotIn("LOAD INSUFFICIENT", out)
+
+    def test_damaged_baseline_line_is_insufficient(self):
+        self.baseline_then(1000)
+        store = os.path.join(self.tc_dir, "baselines.jsonl")
+        Path(store).write_text("{torn\n")
+        rc, out, _ = self.compare()
+        self.assertEqual(rc, 4, out)
+        self.assertIn("damaged line", out)
+
+    def test_lost_series_warns_and_is_insufficient(self):
+        self.baseline_then(10)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("no data any more for load.config_convergence_p95@", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-data-lost:{RB}:{RA}")
+
+    def test_candidate_other_than_the_running_revision_is_insufficient(self):
+        self.baseline_then(10)
+        rc, out, _ = self.compare("--candidate", RA, "--baseline", RB)
+        self.assertEqual(rc, 4, out)
+        self.assertIn(f"not the candidate {RA}", out)
+
+    def test_kill_switch_is_insufficient_and_raises_nothing(self):
+        self.baseline_then(1000)
+        KillSwitch(os.path.join(self.tc_dir, "KILL")).engage("ops", "maintenance")
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 4, out)
+        self.assertIn("kill switch engaged", out)
+        self.assertEqual(AlertSink(self.sink).alerts(), [])
+
+    def test_prometheus_url_with_a_password_is_refused_without_echo(self):
+        self.write_tc("http://user:S3CRETTOKEN@127.0.0.1")
+        self.deploy(RA, 500, 28)
+        rc, out, err = self.compare()
+        self.assertEqual(rc, 2)
+        self.assertIn("must not contain a user name or password", err)
+        self.assertNotIn("S3CRETTOKEN", out + err)
+
+    def test_testcell_config_must_be_an_absolute_path(self):
+        with self.assertRaises(cell.CompositionError):
+            driver.load_settings(composition(self.tmp, testcell_config="relative/cell.json"))
 
 
 class OnceCycleNumberTests(unittest.TestCase):
