@@ -528,6 +528,23 @@ class ReviewFindingTests(unittest.TestCase):
         self.assertEqual(rc, 1)
 
 
+class OnceCycleNumberTests(unittest.TestCase):
+    def test_once_derives_cycle_number_from_the_clock(self):
+        seen = []
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = os.path.join(tmp, "cell.json")
+            Path(cpath).write_text(json.dumps(composition(tmp, scenarios=["api_reads"], interval_seconds=300)))
+            orig_cycle, orig_time = driver.run_cycle, driver.time.time
+            driver.run_cycle = lambda comp, settings, n, runner=None: seen.append(n) or "rev"
+            try:
+                for t in (3000.0, 3299.0, 3300.0):
+                    driver.time.time = lambda t=t: t
+                    driver.main(["--composition", cpath, "run", "--once"], out=io.StringIO())
+            finally:
+                driver.run_cycle, driver.time.time = orig_cycle, orig_time
+        self.assertEqual(seen, [10, 10, 11])
+
+
 class RecorderTests(unittest.TestCase):
     def test_one_file_per_utc_day_and_clipped_detail(self):
         with tempfile.TemporaryDirectory() as tmp:

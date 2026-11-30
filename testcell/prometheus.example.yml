@@ -1,0 +1,26 @@
+# Prometheus scrape configuration for a test cell (cfg-is/cfgms#5979). Copy to the
+# harness host and replace the node names with the ones in the scrape relay's
+# configuration. Prometheus holds no credential: it scrapes the loopback scrape relay
+# (testcell/scrape_relay.py), which adds the observer credential from memory.
+global:
+  scrape_interval: 30s
+  evaluation_interval: 30s
+
+scrape_configs:
+  - job_name: cfgms-controller
+    scheme: http
+    static_configs:
+      - targets: ["127.0.0.1:9187"]
+        labels: {node: ctrl-a}
+      - targets: ["127.0.0.1:9187"]
+        labels: {node: ctrl-b}
+      - targets: ["127.0.0.1:9187"]
+        labels: {node: ctrl-c}
+    relabel_configs:
+      # One relay serves every node; the node label picks the relay path and keeps
+      # the per-node series apart (instance would otherwise be the same for all).
+      - source_labels: [node]
+        target_label: __metrics_path__
+        replacement: /scrape/$1
+      - source_labels: [node]
+        target_label: instance
