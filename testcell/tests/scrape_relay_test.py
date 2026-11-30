@@ -41,11 +41,14 @@ BASE = {
 
 
 def put_cred(d, data):
-    """A credential file as systemd delivers it: owner-only (0600 here, 0400 from
-    systemd). The shared reader refuses a group- or world-readable file."""
+    """A credential as systemd delivers it: an owner-only file (0600 here, 0400 from
+    systemd) in a directory nobody can write to (0500). The shared reader refuses a
+    group- or world-readable file and a writable directory."""
+    os.chmod(d, 0o700)
     p = Path(d, "observer-key")
     p.write_bytes(data.encode() if isinstance(data, str) else data)
     os.chmod(p, 0o600)
+    os.chmod(d, 0o500)
 
 
 def cfg(**over):

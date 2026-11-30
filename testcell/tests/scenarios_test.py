@@ -147,11 +147,18 @@ class Base(unittest.TestCase):
         self.addCleanup(os.umask, os.umask(0o077))
         self.creds = os.path.join(self.tmp, "credentials")
         os.mkdir(self.creds, 0o700)
-        Path(self.creds, "load-grant").write_text(CRED + "\n")
+        self.put_grant(CRED + "\n")
         saved = os.environ.get("CREDENTIALS_DIRECTORY")
         os.environ["CREDENTIALS_DIRECTORY"] = self.creds
         self.addCleanup(lambda: os.environ.pop("CREDENTIALS_DIRECTORY", None) if saved is None
                         else os.environ.__setitem__("CREDENTIALS_DIRECTORY", saved))
+
+    def put_grant(self, data):
+        """Write the stand-in credential and leave its directory read-only (0500), as
+        systemd does; the reader refuses a writable credentials directory."""
+        os.chmod(self.creds, 0o700)
+        Path(self.creds, "load-grant").write_bytes(data.encode() if isinstance(data, str) else data)
+        os.chmod(self.creds, 0o500)
 
     def use_windows_store(self, reader):
         """Act as a Windows host whose Credential Manager answers through reader."""
@@ -583,13 +590,15 @@ class SecretTests(Base):
 
     def test_a_missing_or_wrong_value_is_a_recorded_error_without_the_secret(self):
         ctl = FakeController()
+        os.chmod(self.creds, 0o700)
         os.remove(os.path.join(self.creds, "load-grant"))
+        os.chmod(self.creds, 0o500)
         _, rows = self.cycle(grant_comp(self.tmp, ["api_read"]), transport=self.with_server(ctl))
         self.assertEqual((steps(rows), ctl.requests), (["api_read/error"], []))
         for f in os.listdir(os.path.join(self.tmp, "results")):
             os.remove(os.path.join(self.tmp, "results", f))
         wrong = "not-a-grant-" + secrets.token_urlsafe(16)
-        Path(self.creds, "load-grant").write_text(wrong + "\n")
+        self.put_grant(wrong + "\n")
         _, rows = self.cycle(grant_comp(self.tmp, ["api_read"]), transport=self.with_server(ctl))
         self.assertEqual((steps(rows), ctl.requests), (["api_read/error"], []))
         self.assertNotIn(wrong, json.dumps(rows))
@@ -612,7 +621,7 @@ class SecretTests(Base):
         self.assertNotIn(CRED, json.dumps([k.get("env", {}) for k in cli.kwargs]))
         self.assertNotIn(CRED, json.dumps(driver.load_settings(comp)))
         # Error texts name the source, not the value.
-        Path(self.creds, "load-grant").write_bytes(b"\xff\xfe" + CRED.encode())
+        self.put_grant(b"\xff\xfe" + CRED.encode())
         with self.assertRaises(grant.CredentialError) as cm:
             grant.load_credential(("systemd_credential", "load-grant"))
         chain, e = [], cm.exception

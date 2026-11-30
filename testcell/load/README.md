@@ -186,7 +186,11 @@ in memory only, and sends it only as the `Authorization` header. The loader
   authenticator.
 
   The reader accepts only what systemd delivers:
-  - The directory must be a directory that is not group- or world-writable.
+  - The directory must be a directory that nobody can write to, its owner included.
+    systemd leaves it read-only (0500), also when it falls back to a plain directory.
+    So `CREDENTIALS_DIRECTORY` cannot be exported by hand over a file you wrote
+    yourself: run by hand only through `systemd-run ... -p LoadCredentialEncrypted=`
+    as above.
   - The file must be a regular file, not a symlink or FIFO, and at most 4096 bytes.
   - It must be owned by the driver's account or by root.
   - It must have no "other" permission bits. Group bits are allowed only through an

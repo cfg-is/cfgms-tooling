@@ -35,6 +35,22 @@ class CredstoreTests(unittest.TestCase):
         self._d = tempfile.TemporaryDirectory()
         self.d = self._d.name
         self.addCleanup(self._d.cleanup)
+        self.ro()
+
+    # The stand-in $CREDENTIALS_DIRECTORY is read-only (0500), as systemd leaves it;
+    # it is opened for writing only while a fixture is put in place.
+    def rw(self):
+        os.chmod(self.d, 0o700)
+
+    def ro(self):
+        os.chmod(self.d, 0o500)
+
+    def mk(self, name, data):
+        self.rw()
+        path = Path(self.d, name)
+        path.write_bytes(data.encode() if isinstance(data, str) else data)
+        self.ro()
+        return path
 
     def test_parse_source(self):
         self.assertEqual(credstore.parse_source({"windows_target": "cfgms-x"}), ("windows_target", "cfgms-x"))
@@ -46,7 +62,7 @@ class CredstoreTests(unittest.TestCase):
                 credstore.parse_source(bad)
 
     def test_systemd_source(self):
-        Path(self.d, "grant").write_text(self.secret + "\n")
+        self.mk("grant", self.secret + "\n")
         env = {"CREDENTIALS_DIRECTORY": self.d}
         self.assertEqual(credstore.load_secret({"systemd_credential": "grant"}, env), self.secret)
         self.assertEqual(credstore.load_secret(("systemd_credential", "grant"), env), self.secret)
@@ -77,7 +93,7 @@ class CredstoreTests(unittest.TestCase):
             credstore.PLATFORM, credstore.read_windows_credential = orig_p, orig_r
 
     def test_errors_never_carry_the_value(self):
-        Path(self.d, "grant").write_bytes(b"\xff\xfe" + self.secret.encode())
+        self.mk("grant", b"\xff\xfe" + self.secret.encode())
         with self.assertRaises(credstore.CredentialError) as cm:
             credstore.load_secret({"systemd_credential": "grant"}, {"CREDENTIALS_DIRECTORY": self.d})
         self.assertNotIn(self.secret, chain_text(cm.exception))
@@ -87,20 +103,21 @@ class CredstoreTests(unittest.TestCase):
 
     def test_systemd_reader_refuses_symlinks_large_files_and_loose_names(self):
         env = {"CREDENTIALS_DIRECTORY": self.d}
-        target = Path(self.d, "real")
-        target.write_text(self.secret)
+        target = self.mk("real", self.secret)
+        self.rw()
         os.symlink(target, os.path.join(self.d, "grant"))
+        self.ro()
         with self.assertRaises(credstore.CredentialError) as cm:
             credstore.read_systemd_credential("grant", env)
         self.assertNotIn(self.secret, chain_text(cm.exception))
-        Path(self.d, "big").write_bytes(b"a" * (credstore.MAX_SECRET_BYTES + 1))
+        self.mk("big", b"a" * (credstore.MAX_SECRET_BYTES + 1))
         with self.assertRaises(credstore.CredentialError) as cm:
             credstore.read_systemd_credential("big", env)
         self.assertIn("larger than", str(cm.exception))
-        Path(self.d, "edge").write_bytes(b"a" * credstore.MAX_SECRET_BYTES)
+        self.mk("edge", b"a" * credstore.MAX_SECRET_BYTES)
         self.assertEqual(len(credstore.read_systemd_credential("edge", env)), credstore.MAX_SECRET_BYTES)
-        Path(self.d, "with space").write_text(self.secret)    # exists, but the name is not allowed
-        Path(self.d, "real\n").write_text(self.secret)
+        self.mk("with space", self.secret)    # exists, but the name is not allowed
+        self.mk("real\n", self.secret)
         for name in ("with space", "real\n", "../real", "real/x", ""):
             with self.subTest(name=name), self.assertRaises(credstore.CredentialError):
                 credstore.read_systemd_credential(name, env)
@@ -111,14 +128,20 @@ class CredstoreTests(unittest.TestCase):
         return {"CREDENTIALS_DIRECTORY": self.d}
 
     def put(self, name, mode, data=None):
-        path = Path(self.d, name)
-        path.write_text(data or self.secret)
+        path = self.mk(name, data or self.secret)
         os.chmod(path, mode)
         return path
 
+    def rm(self, name):
+        self.rw()
+        os.remove(os.path.join(self.d, name))
+        self.ro()
+
     @unittest.skipUnless(hasattr(os, "mkfifo"), "POSIX FIFOs")
     def test_a_fifo_does_not_hang_and_is_refused(self):
+        self.rw()
         os.mkfifo(os.path.join(self.d, "grant"), 0o600)
+        self.ro()
         out = {}
 
         def read():
@@ -138,7 +161,7 @@ class CredstoreTests(unittest.TestCase):
                 self.put("grant", mode)
                 self.assertEqual(credstore.read_systemd_credential("grant", self.env()), self.secret)
                 os.chmod(os.path.join(self.d, "grant"), 0o600)
-                os.remove(os.path.join(self.d, "grant"))
+                self.rm("grant")
 
     def test_group_or_world_readable_files_are_refused(self):
         for mode in (0o644, 0o640, 0o604, 0o660):
@@ -148,7 +171,7 @@ class CredstoreTests(unittest.TestCase):
                     credstore.read_systemd_credential("grant", self.env())
                 self.assertIn("LoadCredentialEncrypted=", str(cm.exception))
                 self.assertNotIn(self.secret, chain_text(cm.exception))
-                os.remove(os.path.join(self.d, "grant"))
+                self.rm("grant")
 
     @unittest.skipIf(os.geteuid() == 0, "root may read any owner's file; the owner rule needs a non-root run")
     def test_a_file_owned_by_another_user_is_refused(self):
@@ -162,22 +185,27 @@ class CredstoreTests(unittest.TestCase):
             os.geteuid = real
         self.assertIn("owned by another user", str(cm.exception))
 
-    def test_the_directory_must_be_a_directory_and_not_group_or_world_writable(self):
+    def test_the_directory_must_be_a_directory_nobody_can_write(self):
         self.put("grant", 0o600)
-        for mode in (0o770, 0o707, 0o722):
+        # 0700/0755 is an operator's own directory with CREDENTIALS_DIRECTORY exported
+        # by hand over a cleartext file: refused, as are group/world-writable ones.
+        for mode in (0o700, 0o755, 0o770, 0o707, 0o722, 0o300):
             with self.subTest(mode=oct(mode)):
                 os.chmod(self.d, mode)
                 try:
                     with self.assertRaises(credstore.CredentialError) as cm:
                         credstore.read_systemd_credential("grant", self.env())
                 finally:
-                    os.chmod(self.d, 0o700)
-                self.assertIn("writable by group or others", str(cm.exception))
-        os.chmod(self.d, 0o500)                  # read-only, as systemd leaves it
-        try:
-            self.assertEqual(credstore.read_systemd_credential("grant", self.env()), self.secret)
-        finally:
-            os.chmod(self.d, 0o700)
+                    self.ro()
+                self.assertIn("is writable", str(cm.exception))
+                self.assertIn("systemd-run", str(cm.exception))
+        for mode in (0o500, 0o550, 0o555):      # read-only, as systemd leaves it (0550 with its ACL)
+            with self.subTest(read_only=oct(mode)):
+                os.chmod(self.d, mode)
+                try:
+                    self.assertEqual(credstore.read_systemd_credential("grant", self.env()), self.secret)
+                finally:
+                    self.ro()
         with self.assertRaises(credstore.CredentialError) as cm:
             credstore.read_systemd_credential("grant", {"CREDENTIALS_DIRECTORY": os.path.join(self.d, "grant")})
         self.assertIn("CREDENTIALS_DIRECTORY is not a directory", str(cm.exception))
@@ -199,6 +227,15 @@ class CredstoreTests(unittest.TestCase):
             acl((0x01, 4, ANY), (0x02, 4, uid), (0x08, 4, 99), (0x04, 0, ANY), (0x10, 4, ANY)), uid))  # a named group
         self.assertFalse(credstore.acl_grants_only(b"\x01\x00\x00\x00", uid))     # unknown version
         self.assertFalse(credstore.acl_grants_only(systemd[:-1], uid))             # torn entry
+        # A header with no entries, or entries missing, is never a real ACL.
+        self.assertFalse(credstore.acl_grants_only(b"\x02\x00\x00\x00", uid))
+        self.assertFalse(credstore.acl_grants_only(acl((0x02, 4, uid)), uid))     # only a named user
+        self.assertFalse(credstore.acl_grants_only(
+            acl((0x01, 4, ANY), (0x02, 4, uid), (0x04, 0, ANY), (0x20, 0, ANY)), uid))   # named user, no mask
+        self.assertFalse(credstore.acl_grants_only(
+            acl((0x01, 4, ANY), (0x04, 0, ANY), (0x10, 4, ANY)), uid))                    # no "other" entry
+        self.assertTrue(credstore.acl_grants_only(
+            acl((0x01, 4, ANY), (0x04, 0, ANY), (0x20, 0, ANY)), uid))                    # minimal ACL
 
     @unittest.skipUnless(sys.platform == "win32", "Windows Credential Manager")
     def test_missing_windows_credential_is_an_error(self):
