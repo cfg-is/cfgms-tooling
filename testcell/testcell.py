@@ -16,6 +16,8 @@
     testcell deploy plan [--json]
     testcell deploy running set --component controller --revision <40-hex commit>
     testcell deploy running show [--json]
+    testcell deploy begin --revision <40-hex commit> --by <who>
+    testcell deploy end
     testcell deploy stewards --composition FILE [--revision R] [--alert] [--json]
                              [--max-heartbeat-age S]
 
@@ -23,6 +25,8 @@
 load maturity guard reads) only after gate.revision_converged confirms through
 Prometheus that every controller node runs it. `deploy stewards` names each real
 steward of the composition that is not connected or whose state cannot be read.
+`deploy begin` and `deploy end` write and remove the deploy marker
+(<state_dir>/DEPLOYING); the unattended load cycle skips while it is present.
 
 The cell config comes from --config, $TESTCELL_CONFIG or
 /etc/cfgms-testcell/cell.json. Exit codes: 0 ok, 1 a check failed, a gate
@@ -48,7 +52,7 @@ sys.path.append(str(Path(__file__).resolve().parent / "load"))
 
 from alerts import AlertError, AlertSink  # noqa: E402
 from baseline import BaselineStore  # noqa: E402
-from cellstate import DeployState, KillSwitch  # noqa: E402
+from cellstate import DeployMarker, DeployState, KillSwitch  # noqa: E402
 from config import ConfigError  # noqa: E402
 from config import load_config as _load_config  # noqa: E402
 from prom import Prometheus, PromError  # noqa: E402
@@ -417,6 +421,33 @@ def cmd_deploy_running_show(args) -> int:
     return EXIT_OK
 
 
+def cmd_deploy_begin(args) -> int:
+    """Write the deploy marker: the unattended load cycle skips until deploy end."""
+    if not _full_revision(args.revision):
+        print("testcell: --revision must be a full 40-character lowercase hex commit id",
+              file=sys.stderr)
+        return EXIT_USAGE
+    cfg = load_config(args.config)
+    marker = DeployMarker(cfg.deploy_marker_path)
+    # The generation first: a load cycle that reads the state between the two
+    # writes already sees the change.
+    generation = DeployState(cfg.state_path).begin_deploy()
+    marker.begin(args.revision, args.by, generation)
+    print(f"deploy {generation} marked for {args.revision} by {args.by} ({marker.path}); "
+          "unattended load cycles skip until 'testcell deploy end'")
+    return EXIT_OK
+
+
+def cmd_deploy_end(args) -> int:
+    """Remove the deploy marker, after a deploy that succeeded or failed."""
+    marker = DeployMarker(load_config(args.config).deploy_marker_path)
+    if marker.end():
+        print(f"deploy marker removed ({marker.path})")
+    else:
+        print(f"no deploy marker was set ({marker.path})")
+    return EXIT_OK
+
+
 def cmd_deploy_stewards(args) -> int:
     """Name the composition's real stewards that are not back after a deploy."""
     import cell as composition  # load/cell.py
@@ -563,6 +594,12 @@ def build_parser() -> argparse.ArgumentParser:
     rsh = ru.add_parser("show", help="print the running revisions and their start times")
     rsh.add_argument("--json", action="store_true")
     rsh.set_defaults(fn=cmd_deploy_running_show)
+    be = de.add_parser("begin", help="mark a deploy as in progress: unattended load cycles skip")
+    be.add_argument("--revision", required=True, help="full 40-character commit id being deployed")
+    be.add_argument("--by", required=True, help="who or what started the deploy")
+    be.set_defaults(fn=cmd_deploy_begin)
+    de.add_parser("end", help="remove the deploy marker (after success or failure)"
+                  ).set_defaults(fn=cmd_deploy_end)
     st = de.add_parser("stewards", help="name the composition's real stewards that are not connected")
     st.add_argument("--composition", required=True, help="cell composition file (load/cell.py)")
     st.add_argument("--revision", help="the deployed revision the alert names "

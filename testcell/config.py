@@ -60,6 +60,10 @@ class CellConfig:
     def kill_switch_path(self) -> Path:
         return self.state_dir / "KILL"
 
+    @property
+    def deploy_marker_path(self) -> Path:
+        return self.state_dir / "DEPLOYING"
+
 
 
 def load_config(path: str | os.PathLike | None = None) -> CellConfig:

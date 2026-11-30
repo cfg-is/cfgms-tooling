@@ -1,0 +1,54 @@
+# Daily retention for a test cell's load results and baseline store, started by
+# cfgms-testcell-retention.timer. Install and operation: testcell/load/README.md,
+# section "Running unattended".
+
+[Unit]
+Description=cfgms test cell: prune old load results and baseline records
+Documentation=https://github.com/cfg-is/cfgms-tooling/blob/main/testcell/load/README.md
+
+[Service]
+Type=oneshot
+User=cfgms-testcell
+Group=cfgms-testcell
+# Results files (load-YYYYMMDD.jsonl) older than 30 days; the files of the newest two
+# revisions are kept while one of them has no newer rows (compare's default baseline).
+ExecStart=/usr/bin/python3 -I /opt/cfgms-tooling/testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prune-results --keep-days 30
+# Baseline store records older than 30 days (the newest records per series and
+# revision are always kept).
+ExecStart=/usr/bin/python3 -I /opt/cfgms-tooling/testcell/testcell.py --config /etc/cfgms-testcell/testcell.json baseline prune --keep-days 30
+# testcell exits 3 when the kill switch is engaged and leaves the store as it is;
+# the driver's prune-results skips with exit 0 in that case. Neither is a failure.
+SuccessExitStatus=3
+TimeoutStartSec=30min
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/cfgms-testcell
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+UMask=0077
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# setrlimit stays allowed: the driver and relay set RLIMIT_CORE to 0 themselves.
+LimitCORE=0
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+# Placeholders: prune streams the store; a year of records measured 147 MiB peak RSS.
+MemoryMax=512M
+CPUQuota=50%

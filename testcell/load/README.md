@@ -13,7 +13,7 @@ real host, address or key.
 | 3 | Cell composition (`cell.py`): N virtual stewards with pinned MACs and persistent state, plus the cell's real stewards | done |
 | 7 | Dedicated tenant, its own registration token, steward tags (`cell.py tag`) | done |
 | 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, grant reads, web sessions; grant script runs merged dark | partial: `script_run` waits for a script publish route (cfg-is/cfgms#6537) |
-| 5 | Runner (`driver.py run`): restart-safe across deploys, results keyed by revision | partial: service wrapper next |
+| 5 | Runner (`driver.py run`, `driver.py cycle`): restart-safe across deploys, results keyed by revision; systemd units, kill switch, retention, deploy pause | done; the units not yet run on a live harness host |
 | 6 | One compare and alerts (`driver.py compare --alert`): driver step results and the Prometheus `load` queries, one verdict | done; the Prometheus part not yet run against a live cell |
 
 Live queries are deliberately not part of the load mix: there is no unattended
@@ -54,7 +54,7 @@ execs the launcher, which stays the container's PID 1 and supervises the steward
 | `/var/lib/cfgms` | named volume per steward | identity and certificates; an empty dir enrolls a new device |
 | `/opt/cfgms` | named volume per steward | versions the controller pushes survive a restart |
 | MAC address | `--mac-address`, fixed per steward | a kept identity with a new MAC fails the provenance check and re-enrolls as a clone |
-| Run as root | default | a non-root steward always reports degraded |
+| Run as root | default | a non-root steward always reports degraded. Under rootless podman (the unattended setup) this is root inside the container's user namespace, mapped to the account that owns the containers |
 
 ### Traps found running it
 
@@ -132,6 +132,8 @@ it, and records `unknown` if it cannot.
 python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json run [--once]
 python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json report
 python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json compare [--alert]
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json cycle
+python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prune-results --keep-days N
 ```
 
 | Scenario | Default | Steps |
@@ -342,32 +344,11 @@ the latest.
 
 ### Unattended runs
 
-Run one cycle per scheduler tick and compare right after it, from a checkout that is
-not a scratch directory:
-
-```
-python3 -I testcell/load/driver.py --composition <cell.json> run --once
-python3 -I testcell/load/driver.py --composition <cell.json> compare --alert
-```
-
-Use a systemd timer on Linux (`OnUnitActiveSec=` the composition's
-`interval_seconds`) or a Windows scheduled task every `interval_seconds`, as the
-account that owns the controller CLI's software authenticator and can run podman.
-With `--once` the cycle number comes from the clock (`time // interval_seconds`), so
-rotating steps still move across stewards between scheduled runs. A scheduler that
-restarts the process each tick also covers a host reboot. Nothing is lost between
-ticks, because the driver keeps no state.
-
-This `compare` is the only compare the runner calls. With `load.prometheus_compare`
-`measure` or `enforce`, each
-tick also appends one line per Prometheus series (17 series today) to the testcell
-baseline store and reads that store once, so at a 300-second interval the store grows
-by 4,896 lines a day (146,880 a month). Run `testcell baseline prune --keep-days <n>`
-from the same scheduler, for example daily; see
-[Regression baselines](#regression-baselines-criterion-6) for the measured read cost.
-
-The image's entrypoint prepares the container under umask 077 and starts the steward
-under 022, the default for a systemd service, so modules see production create modes.
+The unattended runner is `driver.py cycle`, started by a systemd timer on a Linux
+harness host. See [Running unattended](#running-unattended) for the units and how
+to operate them. On Windows, a scheduled task that starts the same command every
+`interval_seconds` does the same job, without the systemd hardening and credential
+handling.
 
 ### First live run
 
@@ -379,9 +360,286 @@ One cycle against the lab controller cluster, 10 virtual stewards, develop f6b02
 | `config_push/upload` (10 calls) | ok, 628 to 692 ms each; every steward applied the file in about 1 ms |
 | `config_push/job` | failed: the job paused with all 5 stewards of the first wave counted as failed, although each applied the configuration (cfgms #6535) |
 
+## Running unattended
+
+The units are in [`../deploy/systemd/`](../deploy/systemd/). They run the one runner,
+`driver.py`, and add no scheduler of their own.
+
+| Unit | Kind | Does |
+|---|---|---|
+| `cfgms-testcell-load.timer` | timer | starts the load service 2 minutes after boot, then every 300 s (`OnUnitActiveSec`, plus up to 15 s random delay) |
+| `cfgms-testcell-load.service` | oneshot | `driver.py --composition /etc/cfgms-testcell/cell.json cycle` as `cfgms-testcell` |
+| `cfgms-testcell-retention.timer` | timer | daily (`Persistent=true`: a day missed while the host was down runs at boot) |
+| `cfgms-testcell-retention.service` | oneshot | `driver.py prune-results --keep-days 30`, then `testcell baseline prune --keep-days 30` |
+| `cfgms-testcell-relay.service` | long-lived | the scrape relay, `Restart=on-failure` every 10 s, at most 5 starts in 10 minutes; exit 2 (configuration error) is not restarted |
+| `prometheus.service.d/cfgms-testcell.conf` | drop-in | the same restart policy for the distribution's `prometheus.service` (the local Prometheus at `prometheus_url`) |
+
+### What one cycle does
+
+`cycle` is `run --once` plus `compare --alert`, with the deploy and kill-switch checks
+around them:
+
+1. Read both kill switches: `load.kill_switch` and the testcell `<state_dir>/KILL`
+   (normally the same file). Engaged, or unreadable: print one line, exit 0. No
+   controller or podman call, no row, no compare, no alert.
+2. Check that no deploy holds the cell ([below](#deploys)). Held: print one line, exit
+   0 (or 1 when the hold is stale). Nothing is called or recorded.
+3. Run one cycle, as `run --once` does, with the cycle number taken from the clock.
+   Its result rows are held in memory.
+4. Check the deploy state again. If a deploy started (also one that already ended),
+   or the running revision changed while the cycle ran, drop the rows: they are
+   recorded against no revision. Print how many were dropped and why, then exit 0
+   without a compare (exit 1 when the hold found now is stale).
+5. Otherwise append the rows to `<results_dir>/load-YYYYMMDD.jsonl`, each with the
+   time it was taken. If a kill switch was engaged meanwhile, stop here (exit 0).
+6. Check the deploy state a third time. If it changed since the rows were taken,
+   skip the compare (the rows stay: they were taken on a stable revision).
+7. `compare --alert --candidate <the revision the rows were recorded on>`: the verdict
+   lines and exit code are those of `compare`.
+
+`cycle` needs `load.testcell_config` (the deploy state, the deploy marker and the
+testcell kill switch) and `load.alert_sink`. Without either it exits 2.
+
+### Exit codes and failures
+
+| Exit | Meaning | Unit |
+|---|---|---|
+| 0 | `LOAD OK`; or skipped (kill switch, deploy in progress); or rows dropped because a deploy changed the cell during the cycle | success |
+| 3 | `LOAD REGRESSION`: also raised in the alert sink | success (`SuccessExitStatus=3 4`) |
+| 4 | `LOAD INSUFFICIENT`, for example right after a deploy | success |
+| 1 | run-time failure: the cycle raised, results could not be written, the deploy state cannot be read, no running controller revision, `revision_file` holds no revision, or a deploy hold older than `load.deploy_max_seconds` | **failed** |
+| 2 | composition or testcell config error | **failed** |
+
+Verdicts are not unit failures, so a regression does not mark the unit failed and
+cannot trip a start limit. A failed cycle does not stop the timer. The next tick is
+the retry: the service has no `Restart=`, and nothing inside a cycle is retried
+except the job status polls `config_push` already makes. A failed controller call
+inside a cycle is a failed result row, not a unit failure. `TimeoutStartSec=20min`
+bounds a cycle; a cycle still running at the next tick delays that tick, it does not
+overlap it.
+
+To read what happened:
+
+```
+systemctl list-timers 'cfgms-testcell-*'
+systemctl status cfgms-testcell-load.service      # last result and exit code
+journalctl -u cfgms-testcell-load.service -n 50   # "load: cycle ..." and LOAD lines
+journalctl -u cfgms-testcell-load.service -g 'LOAD REGRESSION|skipped|discarded|failed'
+systemctl --failed                                # exit 1 or 2, a timeout, a kill
+python3 -I testcell/testcell.py --config /etc/cfgms-testcell/testcell.json alerts list
+```
+
+Every cycle prints one `load: cycle <n> ...` line: `skipped: <reason>`,
+`discarded <k> result row(s) ...: <reason>`, `recorded <k> result row(s) on revision
+<rev>`, or `failed: <reason>`.
+
+### Deploys
+
+A cycle must not record rows against a revision the controllers are not running, or
+turn a deploy's failed calls into a regression. The checks read what the deploy
+paths already write, plus one marker:
+
+- **The deploy marker**, `<state_dir>/DEPLOYING`. A deploy path runs
+  `testcell deploy begin --revision <commit> --by <who>` before it changes a
+  controller or steward, and `testcell deploy end` when it is done, also after a
+  failure or a rollback. While the marker is present, every cycle is skipped. A
+  marker older than `load.deploy_max_seconds` (default 7200, 300 to 86400), or one
+  with no readable start time, still skips the cycle but exits 1, so a deploy that
+  died without `deploy end` shows as a failed unit instead of pausing the load
+  silently.
+- **The running revision.** The deploy state's `running.controller` (stamped by
+  `testcell deploy running set` once every controller node runs the revision) must
+  name the same revision as `load.revision_file` (an abbreviation of at least 7
+  characters matches). While they differ, the deploy has not finished: the cycle is
+  skipped, and after `load.deploy_max_seconds` since `running.since` it exits 1.
+- **No change during the cycle.** The revision file, the running revision, its start
+  time and the deploy generation are read before and after the cycle. Any difference,
+  or a marker that appeared, drops the cycle's rows. The generation is a counter in the
+  deploy state that every `deploy begin` raises under the state lock and nothing
+  resets (`deploy end` leaves it). So a deploy that begins, fails, rolls back and ends
+  while one cycle runs, leaving the marker gone and the revision unchanged, still drops
+  that cycle's rows.
+
+So the order a deploy path follows is:
+
+```
+testcell deploy begin --revision <commit> --by <who>
+<roll out the controllers>
+testcell deploy running set --component controller --revision <commit>
+<roll out the stewards>
+<write load.revision_file>
+testcell deploy end
+```
+
+A path that writes no marker (and so raises no generation) is still caught when a
+cycle spans the running-revision stamp or the revision file write. What it is not
+caught for: a cycle that runs completely inside a controller rollout, before either
+is written. Its failed calls
+are then recorded against the old revision. That is why the marker exists. The
+marker is a file rather than the deploy lock (`cellstate.DeployLock`), because a
+deploy runs as several separate commands, often from another host, and a lock is
+held by one process only.
+
+The deploy path writes these files as the account that runs the units (for example
+`sudo -u cfgms-testcell`, or over ssh as that account), so the files stay readable
+under `UMask=0077`.
+
+### Kill switch
+
+```
+sudo -u cfgms-testcell python3 -I /opt/cfgms-tooling/testcell/testcell.py \
+  --config /etc/cfgms-testcell/testcell.json kill on --by <who> --reason <why>
+sudo -u cfgms-testcell python3 -I /opt/cfgms-tooling/testcell/testcell.py \
+  --config /etc/cfgms-testcell/testcell.json kill off
+```
+
+Engaged, every cycle is a no-op that exits 0 and logs `skipped: kill switch engaged`.
+A cycle already running stops before its next controller call (see
+[Safety](#safety)), keeps the rows it took and skips the compare. Retention skips too:
+`prune-results` exits 0 and `baseline prune` exits 3, which the retention unit treats
+as success. Releasing the switch needs nothing else: the next tick runs a cycle.
+Keep `load.kill_switch` on the testcell `<state_dir>/KILL` file; `cycle` reads both
+paths if they differ.
+
+### Retention
+
+- **Results files.** `driver.py prune-results --keep-days N` removes
+  `load-YYYYMMDD.jsonl` files dated more than N days ago (N from 1 to 3650). It never
+  removes a file that holds a row of the revision `compare` takes as its baseline or
+  as its candidate; it asks `compare`'s own selection which those are. So a prune
+  never changes what `compare` compares, also when the baseline's last day inside the
+  window holds only a few of its rows. The cost: the files of the running revision
+  and of the one before it stay until a later deploy moves them out of those two
+  roles. It touches only regular files with that name pattern; a symlink or an
+  unreadable file is reported and kept. Exit 1 when a file could not be removed.
+- **Baseline store.** `testcell baseline prune --keep-days N`
+  ([Repair and size](#regression-baselines-criterion-6)).
+- **Journal.** The units write to the journal only; there are no log files. A cycle
+  prints a few dozen lines at most. Bound the journal host-wide with a journald
+  drop-in, for example `/etc/systemd/journald.conf.d/size.conf`:
+
+  ```
+  [Journal]
+  SystemMaxUse=500M
+  MaxRetentionSec=30day
+  ```
+
+Change `--keep-days` with a drop-in that clears and resets `ExecStart=` for the
+retention service.
+
+### Install
+
+On the harness host, as root. The paths are the units' defaults; any other path
+needs a drop-in (`systemctl edit <unit>`).
+
+1. **Account.** A system account whose home is under the state directory, so the
+   unit's `ProtectHome=` does not touch the cfg CLI's authenticator store or the
+   account's container storage. It gets subordinate ID ranges for rootless podman
+   (`useradd --system` allocates none) and lingering, so its user manager, and with it
+   the podman socket and the containers, run without a login:
+
+   ```
+   useradd --system --user-group --home-dir /var/lib/cfgms-testcell/home \
+           --shell /usr/sbin/nologin cfgms-testcell
+   install -d -o cfgms-testcell -g cfgms-testcell -m 0700 \
+           /var/lib/cfgms-testcell /var/lib/cfgms-testcell/home
+   usermod --add-subuids 100000-165535 --add-subgids 100000-165535 cfgms-testcell
+   loginctl enable-linger cfgms-testcell
+   ```
+
+   Pick ranges that no other account's `/etc/subuid` and `/etc/subgid` entries use.
+
+   If the authenticator key is in the TPM, add the account to the group that owns
+   `/dev/tpmrm0` (often `tss`); the unit allows that device and no other.
+2. **Checkout.** This repository at `/opt/cfgms-tooling`, owned by root and not
+   writable by the account.
+3. **Configuration** in `/etc/cfgms-testcell/`, readable by the account:
+   `cell.json` (the composition, with `load.testcell_config` set to
+   `/etc/cfgms-testcell/testcell.json` and `load.results_dir`, `load.revision_file`,
+   `load.alert_sink` and `load.kill_switch` under `/var/lib/cfgms-testcell`),
+   `testcell.json` (`state_dir` `/var/lib/cfgms-testcell`), `relay.json`,
+   and the controller CA certificate. The testcell CLI's default config path is also
+   `cell.json` in that directory, so the units always pass `--config` explicitly.
+4. **Credentials**, encrypted, never in cleartext:
+
+   ```
+   systemd-ask-password "grant credential:" | systemd-creds encrypt --name=load-grant - /etc/credstore.encrypted/load-grant
+   systemd-ask-password "observer credential:" | systemd-creds encrypt --name=observer-key - /etc/credstore.encrypted/observer-key
+   ```
+
+   The load service loads `load-grant` with `LoadCredentialEncrypted=`. If no grant
+   scenario (`api_read`, `script_run`) is enabled, clear it with a drop-in holding an
+   empty `LoadCredentialEncrypted=` line; otherwise the unit does not start without the
+   file. The relay runs with `DynamicUser=yes` and loads `observer-key`.
+5. **Controller CLI identity.** Create and register the cfg CLI's software
+   authenticator as the account (`sudo -u cfgms-testcell cfg authenticator create ...`),
+   the one `controller_cli` names.
+6. **Rootless podman.** The virtual stewards are the account's own rootless
+   containers; nothing in the cell needs root. `cell.py` runs them unprivileged on a
+   bridge network with fixed MACs, named volumes, a read-only CA mount and a podman
+   secret, all of which rootless podman supports, and the steward runs as root inside
+   the container's user namespace. Enable the account's user units (the podman
+   package ships both) and create the cell as the account:
+
+   ```
+   uid=$(id -u cfgms-testcell)
+   sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/$uid systemctl --user enable --now podman.socket podman-restart.service
+   sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/$uid podman secret create <token_secret> <file>
+   sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/$uid python3 -I /opt/cfgms-tooling/testcell/load/cell.py \
+        --composition /etc/cfgms-testcell/cell.json up
+   ```
+
+   - `podman.socket` serves `/run/user/<uid>/podman/podman.sock`. It is the stock user
+     unit, without `NoNewPrivileges=`, because the engine behind it needs the setuid
+     `newuidmap` and `newgidmap`.
+   - `podman-restart.service` starts the `--restart always` containers again after a
+     reboot; rootless podman has no system service that does it.
+   - The load service is a remote client of that socket only (`CONTAINER_HOST`). It
+     starts no engine and runs no setuid helper, so it keeps `NoNewPrivileges=yes`.
+     It can reach the account's containers and nothing else; there is no root-owned
+     socket on the path.
+   - `podman secret create` with the default file driver keeps the registration token
+     unencrypted in the account's container storage, as rootful podman does in its
+     own. The token admits a steward to the load tenant only.
+   - A cell first created with rootful podman keeps its identities in root's volumes.
+     Either move each `<name>-state` and `<name>-opt` volume (`podman volume export` as
+     root, `podman volume import` as the account) or let the stewards enroll again.
+   - Not yet measured rootless: the MTU behaviour of the container network (its
+     traffic leaves through the user-mode network helper, pasta or slirp4netns, not a
+     host bridge; see [Traps found running it](#traps-found-running-it)) and
+     `footprint.py`, whose cgroup reads then go to the account's user slice.
+7. **Units.** The load service needs the account's UID in its podman socket path,
+   which the drop-in written here supplies; without it, every cycle records a
+   `cell/status` failure that names the placeholder path.
+
+   ```
+   install -m 0644 /opt/cfgms-tooling/testcell/deploy/systemd/cfgms-testcell-*.service \
+                   /opt/cfgms-tooling/testcell/deploy/systemd/cfgms-testcell-*.timer /etc/systemd/system/
+   install -d /etc/systemd/system/prometheus.service.d /etc/systemd/system/cfgms-testcell-load.service.d
+   install -m 0644 /opt/cfgms-tooling/testcell/deploy/systemd/prometheus.service.d/cfgms-testcell.conf \
+                   /etc/systemd/system/prometheus.service.d/
+   uid=$(id -u cfgms-testcell)
+   printf '[Unit]\nWants=user@%s.service\nAfter=user@%s.service\n\n[Service]\nEnvironment=CONTAINER_HOST=unix:///run/user/%s/podman/podman.sock\n' \
+          "$uid" "$uid" "$uid" > /etc/systemd/system/cfgms-testcell-load.service.d/podman.conf
+   systemctl daemon-reload
+   systemctl enable --now cfgms-testcell-relay.service \
+                          cfgms-testcell-load.timer cfgms-testcell-retention.timer
+   ```
+
+8. **Check one cycle by hand:** `systemctl start cfgms-testcell-load.service`, then
+   `journalctl -u cfgms-testcell-load.service -n 20`.
+
+`OnUnitActiveSec=300s` must equal the composition's `load.interval_seconds`; change
+both together. `MemoryMax=` and `CPUQuota=` are placeholders until a cycle's footprint
+on the harness host is measured. With `load.prometheus_compare` `measure` or
+`enforce`, each cycle also appends the Prometheus series to the baseline store (see
+the store's growth figures in [Regression baselines](#regression-baselines-criterion-6));
+the daily retention keeps it bounded.
+
 ## Footprint sampler
 
-`footprint.py` runs on the container host (cgroup v2, rootful podman). It reads each
+`footprint.py` runs on the container host (cgroup v2), as the account that owns the
+containers (the measurement below used rootful podman). It reads each
 `vsteward-*` container's own cgroup at the start and end of a window and prints JSON:
 CPU percent of one core, `memory.current` (all memory the kernel charges, including
 slab, stacks, page tables and socket buffers), anonymous memory, page cache,
@@ -390,7 +648,8 @@ container that exits or restarts during the window is listed under `skipped` wit
 reason instead of failing the run.
 
 ```
-sudo python3 testcell/load/footprint.py --window 600 --budget-mib 4096
+sudo python3 testcell/load/footprint.py --window 600 --budget-mib 4096   # rootful
+sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/<uid> python3 testcell/load/footprint.py --window 600   # rootless
 ```
 
 Each virtual steward runs the steward binary from its own `/opt/cfgms` volume, because

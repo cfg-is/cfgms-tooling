@@ -1,0 +1,13 @@
+[Unit]
+Description=cfgms test cell: daily retention of load results and baselines
+Documentation=https://github.com/cfg-is/cfgms-tooling/blob/main/testcell/load/README.md
+
+[Timer]
+OnCalendar=daily
+# A run missed while the host was down runs at the next boot.
+Persistent=true
+RandomizedDelaySec=30min
+Unit=cfgms-testcell-retention.service
+
+[Install]
+WantedBy=timers.target

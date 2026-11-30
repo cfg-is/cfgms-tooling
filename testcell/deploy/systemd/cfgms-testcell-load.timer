@@ -1,0 +1,21 @@
+# Starts one load cycle every load.interval_seconds (default 300). Keep OnUnitActiveSec
+# equal to the composition's interval_seconds: the driver derives the cycle number,
+# which rotates steps across stewards, from the clock divided by that interval.
+#
+# Persistent= is not set: it applies only to OnCalendar= timers. A tick missed while the
+# host was down is not made up; the driver keeps no state between cycles, so the next
+# tick after boot (OnBootSec) simply runs the next cycle.
+
+[Unit]
+Description=cfgms test cell: synthetic load cycle every interval_seconds
+Documentation=https://github.com/cfg-is/cfgms-tooling/blob/main/testcell/load/README.md
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=300s
+RandomizedDelaySec=15s
+AccuracySec=1s
+Unit=cfgms-testcell-load.service
+
+[Install]
+WantedBy=timers.target

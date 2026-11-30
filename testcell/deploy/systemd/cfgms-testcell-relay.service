@@ -1,0 +1,59 @@
+# The loopback scrape relay (testcell/scrape_relay.py): holds the observer credential in
+# memory and lets the local Prometheus scrape each controller node. Install and
+# operation: testcell/load/README.md, section "Running unattended".
+
+[Unit]
+Description=cfgms test cell: loopback scrape relay for the controller signals
+Documentation=https://github.com/cfg-is/cfgms-tooling/blob/main/testcell/README.md
+Wants=network-online.target
+After=network-online.target
+# At most 5 starts in 10 minutes; after that the unit stays failed until an operator
+# runs "systemctl reset-failed" and starts it again.
+StartLimitIntervalSec=10min
+StartLimitBurst=5
+
+[Service]
+Type=simple
+# The relay needs no state and no account of its own.
+DynamicUser=yes
+ExecStart=/usr/bin/python3 -I /opt/cfgms-tooling/testcell/scrape_relay.py --config /etc/cfgms-testcell/relay.json
+# relay.json: "credential": {"systemd_credential": "observer-key"}
+LoadCredentialEncrypted=observer-key:/etc/credstore.encrypted/observer-key
+Restart=on-failure
+RestartSec=10s
+# Exit 2 is a configuration error: restarting cannot fix it.
+RestartPreventExitStatus=2
+
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+UMask=0077
+# AF_UNIX: journal; AF_INET/AF_INET6: the loopback listener and the controller nodes.
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# setrlimit stays allowed: the driver and relay set RLIMIT_CORE to 0 themselves.
+LimitCORE=0
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
+# Placeholders: set from the relay's measured footprint.
+MemoryMax=256M
+CPUQuota=50%
+
+[Install]
+WantedBy=multi-user.target
