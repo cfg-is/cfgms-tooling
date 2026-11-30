@@ -427,9 +427,13 @@ def cmd_deploy_begin(args) -> int:
         print("testcell: --revision must be a full 40-character lowercase hex commit id",
               file=sys.stderr)
         return EXIT_USAGE
-    marker = DeployMarker(load_config(args.config).deploy_marker_path)
-    marker.begin(args.revision, args.by)
-    print(f"deploy marker set for {args.revision} by {args.by} ({marker.path}); "
+    cfg = load_config(args.config)
+    marker = DeployMarker(cfg.deploy_marker_path)
+    # The generation first: a load cycle that reads the state between the two
+    # writes already sees the change.
+    generation = DeployState(cfg.state_path).begin_deploy()
+    marker.begin(args.revision, args.by, generation)
+    print(f"deploy {generation} marked for {args.revision} by {args.by} ({marker.path}); "
           "unattended load cycles skip until 'testcell deploy end'")
     return EXIT_OK
 

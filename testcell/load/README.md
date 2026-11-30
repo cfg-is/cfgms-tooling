@@ -54,7 +54,7 @@ execs the launcher, which stays the container's PID 1 and supervises the steward
 | `/var/lib/cfgms` | named volume per steward | identity and certificates; an empty dir enrolls a new device |
 | `/opt/cfgms` | named volume per steward | versions the controller pushes survive a restart |
 | MAC address | `--mac-address`, fixed per steward | a kept identity with a new MAC fails the provenance check and re-enrolls as a clone |
-| Run as root | default | a non-root steward always reports degraded |
+| Run as root | default | a non-root steward always reports degraded. Under rootless podman (the unattended setup) this is root inside the container's user namespace, mapped to the account that owns the containers |
 
 ### Traps found running it
 
@@ -386,12 +386,16 @@ around them:
    0 (or 1 when the hold is stale). Nothing is called or recorded.
 3. Run one cycle, as `run --once` does, with the cycle number taken from the clock.
    Its result rows are held in memory.
-4. Check the deploy state again. If a deploy started or the running revision changed
-   while the cycle ran, drop the rows: they are recorded against no revision. Print how
-   many were dropped and why, then exit 0 without a compare.
+4. Check the deploy state again. If a deploy started (also one that already ended),
+   or the running revision changed while the cycle ran, drop the rows: they are
+   recorded against no revision. Print how many were dropped and why, then exit 0
+   without a compare (exit 1 when the hold found now is stale).
 5. Otherwise append the rows to `<results_dir>/load-YYYYMMDD.jsonl`, each with the
    time it was taken. If a kill switch was engaged meanwhile, stop here (exit 0).
-6. `compare --alert`: the verdict lines and exit code are those of `compare`.
+6. Check the deploy state a third time. If it changed since the rows were taken,
+   skip the compare (the rows stay: they were taken on a stable revision).
+7. `compare --alert --candidate <the revision the rows were recorded on>`: the verdict
+   lines and exit code are those of `compare`.
 
 `cycle` needs `load.testcell_config` (the deploy state, the deploy marker and the
 testcell kill switch) and `load.alert_sink`. Without either it exits 2.
@@ -448,9 +452,13 @@ paths already write, plus one marker:
   name the same revision as `load.revision_file` (an abbreviation of at least 7
   characters matches). While they differ, the deploy has not finished: the cycle is
   skipped, and after `load.deploy_max_seconds` since `running.since` it exits 1.
-- **No change during the cycle.** The revision file, the running revision and its
-  start time are read before and after the cycle. Any difference, or a marker that
-  appeared, drops the cycle's rows.
+- **No change during the cycle.** The revision file, the running revision, its start
+  time and the deploy generation are read before and after the cycle. Any difference,
+  or a marker that appeared, drops the cycle's rows. The generation is a counter in the
+  deploy state that every `deploy begin` raises under the state lock and nothing
+  resets (`deploy end` leaves it). So a deploy that begins, fails, rolls back and ends
+  while one cycle runs, leaving the marker gone and the revision unchanged, still drops
+  that cycle's rows.
 
 So the order a deploy path follows is:
 
@@ -463,9 +471,10 @@ testcell deploy running set --component controller --revision <commit>
 testcell deploy end
 ```
 
-A path that writes no marker is still caught when a cycle spans the running-revision
-stamp or the revision file write. What it is not caught for: a cycle that runs
-completely inside a controller rollout, before either is written. Its failed calls
+A path that writes no marker (and so raises no generation) is still caught when a
+cycle spans the running-revision stamp or the revision file write. What it is not
+caught for: a cycle that runs completely inside a controller rollout, before either
+is written. Its failed calls
 are then recorded against the old revision. That is why the marker exists. The
 marker is a file rather than the deploy lock (`cellstate.DeployLock`), because a
 deploy runs as several separate commands, often from another host, and a lock is
@@ -495,13 +504,14 @@ paths if they differ.
 ### Retention
 
 - **Results files.** `driver.py prune-results --keep-days N` removes
-  `load-YYYYMMDD.jsonl` files dated more than N days ago (N from 1 to 3650). It keeps
-  the old files of the two revisions with the most recent results when one of them
-  has no row inside the window: those rows are what `compare` takes as its default
-  baseline, so a cell that stays on one revision for longer than N days still
-  compares its next deploy. It touches only regular files with that name pattern; a
-  symlink or an unreadable file is reported and kept. Exit 1 when a file could not be
-  removed.
+  `load-YYYYMMDD.jsonl` files dated more than N days ago (N from 1 to 3650). It never
+  removes a file that holds a row of the revision `compare` takes as its baseline or
+  as its candidate; it asks `compare`'s own selection which those are. So a prune
+  never changes what `compare` compares, also when the baseline's last day inside the
+  window holds only a few of its rows. The cost: the files of the running revision
+  and of the one before it stay until a later deploy moves them out of those two
+  roles. It touches only regular files with that name pattern; a symlink or an
+  unreadable file is reported and kept. Exit 1 when a file could not be removed.
 - **Baseline store.** `testcell baseline prune --keep-days N`
   ([Repair and size](#regression-baselines-criterion-6)).
 - **Journal.** The units write to the journal only; there are no log files. A cycle
@@ -523,14 +533,21 @@ On the harness host, as root. The paths are the units' defaults; any other path
 needs a drop-in (`systemctl edit <unit>`).
 
 1. **Account.** A system account whose home is under the state directory, so the
-   unit's `ProtectHome=` does not hide the cfg CLI's authenticator store:
+   unit's `ProtectHome=` does not touch the cfg CLI's authenticator store or the
+   account's container storage. It gets subordinate ID ranges for rootless podman
+   (`useradd --system` allocates none) and lingering, so its user manager, and with it
+   the podman socket and the containers, run without a login:
 
    ```
    useradd --system --user-group --home-dir /var/lib/cfgms-testcell/home \
            --shell /usr/sbin/nologin cfgms-testcell
    install -d -o cfgms-testcell -g cfgms-testcell -m 0700 \
            /var/lib/cfgms-testcell /var/lib/cfgms-testcell/home
+   usermod --add-subuids 100000-165535 --add-subgids 100000-165535 cfgms-testcell
+   loginctl enable-linger cfgms-testcell
    ```
+
+   Pick ranges that no other account's `/etc/subuid` and `/etc/subgid` entries use.
 
    If the authenticator key is in the TPM, add the account to the group that owns
    `/dev/tpmrm0` (often `tss`); the unit allows that device and no other.
@@ -557,22 +574,53 @@ needs a drop-in (`systemctl edit <unit>`).
 5. **Controller CLI identity.** Create and register the cfg CLI's software
    authenticator as the account (`sudo -u cfgms-testcell cfg authenticator create ...`),
    the one `controller_cli` names.
-6. **Podman.** The cycle reads the virtual stewards through podman. The unit sets
-   `CONTAINER_HOST=unix:///run/podman/podman.sock`, the rootful podman API socket.
-   Give the account access to it with a `podman.socket` drop-in
-   (`SocketGroup=cfgms-testcell`, `SocketMode=0660`). Access to that socket is
-   root-equivalent on the host: whoever can use it can start a privileged container.
-   The hardening limits what the driver process itself can touch, not what it can ask
-   the podman service to do. Rootless podman under this account does not work with
-   `NoNewPrivileges=yes` (it needs the setuid `newuidmap`).
-7. **Units.**
+6. **Rootless podman.** The virtual stewards are the account's own rootless
+   containers; nothing in the cell needs root. `cell.py` runs them unprivileged on a
+   bridge network with fixed MACs, named volumes, a read-only CA mount and a podman
+   secret, all of which rootless podman supports, and the steward runs as root inside
+   the container's user namespace. Enable the account's user units (the podman
+   package ships both) and create the cell as the account:
+
+   ```
+   uid=$(id -u cfgms-testcell)
+   sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/$uid systemctl --user enable --now podman.socket podman-restart.service
+   sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/$uid podman secret create <token_secret> <file>
+   sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/$uid python3 -I /opt/cfgms-tooling/testcell/load/cell.py \
+        --composition /etc/cfgms-testcell/cell.json up
+   ```
+
+   - `podman.socket` serves `/run/user/<uid>/podman/podman.sock`. It is the stock user
+     unit, without `NoNewPrivileges=`, because the engine behind it needs the setuid
+     `newuidmap` and `newgidmap`.
+   - `podman-restart.service` starts the `--restart always` containers again after a
+     reboot; rootless podman has no system service that does it.
+   - The load service is a remote client of that socket only (`CONTAINER_HOST`). It
+     starts no engine and runs no setuid helper, so it keeps `NoNewPrivileges=yes`.
+     It can reach the account's containers and nothing else; there is no root-owned
+     socket on the path.
+   - `podman secret create` with the default file driver keeps the registration token
+     unencrypted in the account's container storage, as rootful podman does in its
+     own. The token admits a steward to the load tenant only.
+   - A cell first created with rootful podman keeps its identities in root's volumes.
+     Either move each `<name>-state` and `<name>-opt` volume (`podman volume export` as
+     root, `podman volume import` as the account) or let the stewards enroll again.
+   - Not yet measured rootless: the MTU behaviour of the container network (its
+     traffic leaves through the user-mode network helper, pasta or slirp4netns, not a
+     host bridge; see [Traps found running it](#traps-found-running-it)) and
+     `footprint.py`, whose cgroup reads then go to the account's user slice.
+7. **Units.** The load service needs the account's UID in its podman socket path,
+   which the drop-in written here supplies; without it, every cycle records a
+   `cell/status` failure that names the placeholder path.
 
    ```
    install -m 0644 /opt/cfgms-tooling/testcell/deploy/systemd/cfgms-testcell-*.service \
                    /opt/cfgms-tooling/testcell/deploy/systemd/cfgms-testcell-*.timer /etc/systemd/system/
-   install -d /etc/systemd/system/prometheus.service.d
+   install -d /etc/systemd/system/prometheus.service.d /etc/systemd/system/cfgms-testcell-load.service.d
    install -m 0644 /opt/cfgms-tooling/testcell/deploy/systemd/prometheus.service.d/cfgms-testcell.conf \
                    /etc/systemd/system/prometheus.service.d/
+   uid=$(id -u cfgms-testcell)
+   printf '[Unit]\nWants=user@%s.service\nAfter=user@%s.service\n\n[Service]\nEnvironment=CONTAINER_HOST=unix:///run/user/%s/podman/podman.sock\n' \
+          "$uid" "$uid" "$uid" > /etc/systemd/system/cfgms-testcell-load.service.d/podman.conf
    systemctl daemon-reload
    systemctl enable --now cfgms-testcell-relay.service \
                           cfgms-testcell-load.timer cfgms-testcell-retention.timer
@@ -590,7 +638,8 @@ the daily retention keeps it bounded.
 
 ## Footprint sampler
 
-`footprint.py` runs on the container host (cgroup v2, rootful podman). It reads each
+`footprint.py` runs on the container host (cgroup v2), as the account that owns the
+containers (the measurement below used rootful podman). It reads each
 `vsteward-*` container's own cgroup at the start and end of a window and prints JSON:
 CPU percent of one core, `memory.current` (all memory the kernel charges, including
 slab, stacks, page tables and socket buffers), anonymous memory, page cache,
@@ -599,7 +648,8 @@ container that exits or restarts during the window is listed under `skipped` wit
 reason instead of failing the run.
 
 ```
-sudo python3 testcell/load/footprint.py --window 600 --budget-mib 4096
+sudo python3 testcell/load/footprint.py --window 600 --budget-mib 4096   # rootful
+sudo -u cfgms-testcell XDG_RUNTIME_DIR=/run/user/<uid> python3 testcell/load/footprint.py --window 600   # rootless
 ```
 
 Each virtual steward runs the steward binary from its own `/opt/cfgms` volume, because

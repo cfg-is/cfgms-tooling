@@ -44,6 +44,13 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# setrlimit stays allowed: the driver and relay set RLIMIT_CORE to 0 themselves.
+LimitCORE=0
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
 # Placeholders: set from the relay's measured footprint.
 MemoryMax=256M
 CPUQuota=50%

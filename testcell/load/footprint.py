@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Footprint sampler for virtual stewards (cfg-is/cfgms#5981, criterion 4).
 
-Runs on the container host (cgroup v2, rootful podman). For every running container
+Runs on the container host (cgroup v2), as the account that owns the containers
+(root for rootful podman; rootless is not yet measured). For every running container
 whose name starts with the prefix, it reads the container's own cgroup at the start
 and end of a window and reports, per container and in total:
 

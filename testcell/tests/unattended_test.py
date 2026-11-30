@@ -215,6 +215,46 @@ class MidCycleTests(CycleBase):
         self.assertIn("discarded 3 result row(s)", out)
         self.assertIn("a deploy is in progress", out)
 
+    def test_deploy_that_begins_and_ends_inside_the_cycle_discards(self):
+        # begin, a failed rollout and a rollback, end: the marker is gone again and
+        # the running revision is unchanged by the second check, but the deploy
+        # generation moved.
+        def deploy_and_roll_back():
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(testcell.main(["--config", self.tc_cfg, "deploy", "begin",
+                                                "--revision", RB, "--by", "deploy-agent"]), 0)
+                self.assertEqual(testcell.main(["--config", self.tc_cfg, "deploy", "end"]), 0)
+        rc, out, _ = self.cycle(self.runner_that(deploy_and_roll_back))
+        self.assertEqual((rc, self.results()), (0, []))
+        self.assertIn("discarded 3 result row(s)", out)
+        self.assertIn("the running revision changed during the cycle", out)
+        self.assertIsNone(self.marker.probe())
+
+    def test_stale_hold_found_on_the_second_check_fails_the_unit(self):
+        def stale_marker():
+            atomic_write_json(self.marker.path, {"revision": RB, "by": "deploy-agent", "since": stamp(8000)})
+        rc, out, _ = self.cycle(self.runner_that(stale_marker))
+        self.assertEqual((rc, self.results()), (1, []))
+        self.assertIn("discarded 3 result row(s)", out)
+        self.assertIn("older than load.deploy_max_seconds", out)
+
+    def test_change_after_the_flush_skips_the_compare(self):
+        test = self
+
+        class DeployOnFlush(driver.BufferedRecorder):
+            def flush(self):
+                n = super().flush()
+                test.deployed(RB)
+                return n
+        out = io.StringIO()
+        rc = driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()),
+                                     recorder=DeployOnFlush(self.settings["results_dir"]))
+        self.assertEqual(rc, 0)
+        self.assertEqual({r["revision"] for r in self.results()}, {RA})   # taken while stable
+        self.assertIn("compare skipped: the running revision changed after the rows were written",
+                      out.getvalue())
+        self.assertNotIn("LOAD", out.getvalue())
+
     def test_stable_cycle_records_then_compares(self):
         rc, out, _ = self.cycle()
         rows = self.results()
@@ -268,9 +308,12 @@ class CycleCommandTests(unittest.TestCase):
             self.assertEqual(driver.load_settings(composition(tmp))["deploy_max_seconds"], 7200)
 
 
-def result_line(rev, ts):
+def result_line(rev, ts, ms=5):
     return json.dumps({"revision": rev, "scenario": "api_reads", "step": "steward_list",
-                       "ok": True, "ms": 5, "detail": "", "ts": ts}) + "\n"
+                       "ok": True, "ms": ms, "detail": "", "ts": ts}) + "\n"
+
+
+THRESHOLDS = driver.DEFAULTS["thresholds"]   # min_samples 5
 
 
 class PruneResultsTests(unittest.TestCase):
@@ -280,45 +323,71 @@ class PruneResultsTests(unittest.TestCase):
         self.dir = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.dir, True)
 
-    def write(self, day, *revs):
+    def write(self, day, rows):
+        """rows: [(revision, count, "HH:MM")]; appended to that day's file."""
         name = f"load-{day.strftime('%Y%m%d')}.jsonl"
-        with open(os.path.join(self.dir, name), "w") as f:
-            for rev in revs:
-                f.write(result_line(rev, day.strftime("%Y-%m-%dT12:00:00Z")))
+        with open(os.path.join(self.dir, name), "a") as f:
+            for rev, count, hhmm in rows:
+                for i in range(count):
+                    f.write(result_line(rev, day.strftime(f"%Y-%m-%dT{hhmm}:{i % 60:02d}Z")))
         return name
 
-    def days_ago(self, n):
-        return self.TODAY - datetime.timedelta(days=n)
+    def days_ago(self, n, today=None):
+        return (today or self.TODAY) - datetime.timedelta(days=n)
 
-    def test_removes_old_files_and_keeps_the_window(self):
-        old = self.write(self.days_ago(40), RA)
-        older = self.write(self.days_ago(41), RA)
-        edge = self.write(self.days_ago(30), RB)
-        new = self.write(self.days_ago(1), RB)
-        Path(self.dir, "notes.txt").write_text("not a results file")
-        # RA is the second newest revision and has no row in the window: its files
-        # are compare's default baseline and stay.
-        removed, kept, problems = driver.prune_results(self.dir, 30, self.TODAY)
-        self.assertEqual((removed, sorted(kept), problems), ([], sorted([old, older]), []))
-        self.assertTrue(Path(self.dir, edge).exists() and Path(self.dir, new).exists())
+    def prune(self, keep_days=30, today=None):
+        return driver.prune_results(self.dir, keep_days, today or self.TODAY, THRESHOLDS)
 
-    def test_files_of_older_revisions_go(self):
-        a = self.write(self.days_ago(50), "c" * 40)
-        b = self.write(self.days_ago(45), RA)
-        self.write(self.days_ago(2), RB)
-        removed, kept, _ = driver.prune_results(self.dir, 30, self.TODAY)
-        self.assertEqual((removed, kept), ([a], [b]))
-        self.assertFalse(Path(self.dir, a).exists())
+    def verdict(self):
+        summary, last = driver.summarize(driver.read_results(self.dir)[0])
+        verdict, base, cand, _, _ = driver.compare(summary, last, THRESHOLDS)
+        return verdict, base, cand
 
-    def test_old_rows_of_revisions_inside_the_window_go(self):
-        a = self.write(self.days_ago(60), RA)
-        b = self.write(self.days_ago(40), RB)
-        self.write(self.days_ago(3), RA, RB)
-        removed, kept, _ = driver.prune_results(self.dir, 30, self.TODAY)
-        self.assertEqual((sorted(removed), kept), (sorted([a, b]), []))
+    def test_a_sparse_last_baseline_day_keeps_the_whole_baseline(self):
+        # A ran Oct 1-3 (51 rows, only 3 on Oct 3); B was deployed on Oct 3 and runs
+        # since. On Nov 2 the Oct 1 and Oct 2 files are outside a 30-day window, but
+        # they hold most of A's samples: removing them leaves A below min_samples
+        # and compare without a baseline for good.
+        today = datetime.date(2026, 11, 2)
+        oct1, oct2, oct3 = (datetime.date(2026, 10, d) for d in (1, 2, 3))
+        a1 = self.write(oct1, [(RA, 24, "10:00")])
+        a2 = self.write(oct2, [(RA, 24, "10:00")])
+        self.write(oct3, [(RA, 3, "00:00"), (RB, 10, "12:00")])
+        d = oct3
+        while d < today:
+            d += datetime.timedelta(days=1)
+            self.write(d, [(RB, 10, "12:00")])
+        self.assertEqual(self.verdict(), (driver.OK, RA, RB))
+        removed, kept, problems = self.prune(30, today)
+        self.assertEqual((removed, sorted(kept), problems), ([], sorted([a1, a2]), []))
+        self.assertEqual(self.verdict(), (driver.OK, RA, RB))
+
+    def test_files_of_revisions_compare_does_not_use_go(self):
+        c = self.write(self.days_ago(60), [("c" * 40, 10, "10:00")])
+        a = self.write(self.days_ago(45), [(RA, 10, "10:00")])
+        b_old = self.write(self.days_ago(35), [(RB, 10, "10:00")])
+        self.write(self.days_ago(1), [(RB, 10, "10:00")])
+        before = self.verdict()
+        self.assertEqual(before[1:], (RA, RB))
+        removed, kept, _ = self.prune()
+        # C is neither baseline nor candidate; A (baseline) and B (candidate) stay.
+        self.assertEqual((removed, sorted(kept)), ([c], sorted([a, b_old])))
+        self.assertFalse(Path(self.dir, c).exists())
+        self.assertEqual(self.verdict(), before)
+
+    def test_a_revision_below_min_samples_is_not_the_baseline_and_goes(self):
+        # compare skips a revision without min_samples when it picks the baseline,
+        # so the files of one with fewer rows are not what it compares against.
+        a = self.write(self.days_ago(50), [(RA, 10, "10:00")])
+        thin = self.write(self.days_ago(40), [("c" * 40, 2, "10:00")])
+        self.write(self.days_ago(2), [(RB, 10, "10:00")])
+        self.assertEqual(self.verdict()[1:], (RA, RB))
+        removed, kept, _ = self.prune()
+        self.assertEqual((removed, kept), ([thin], [a]))
 
     def test_missing_directory_is_nothing_to_do(self):
-        self.assertEqual(driver.prune_results(os.path.join(self.dir, "none"), 30, self.TODAY), ([], [], []))
+        self.assertEqual(driver.prune_results(os.path.join(self.dir, "none"), 30, self.TODAY, THRESHOLDS),
+                         ([], [], []))
 
     def test_symlink_is_never_followed_or_removed(self):
         target = Path(self.dir, "elsewhere")
@@ -330,17 +399,17 @@ class PruneResultsTests(unittest.TestCase):
             # Windows without the symlink privilege cannot create the fixture; the
             # Linux CI run (the harness platform) exercises it.
             self.skipTest("symlinks need a privilege this account does not hold")
-        removed, _, problems = driver.prune_results(self.dir, 30, self.TODAY)
+        removed, _, problems = self.prune()
         self.assertEqual(removed, [])
         self.assertTrue(link.is_symlink() and target.exists())
         self.assertTrue(any("not a regular file" in p for p in problems))
 
     def test_command_skips_while_the_kill_switch_is_engaged(self):
-        old = self.write(self.days_ago(50), "c" * 40)
-        self.write(self.days_ago(45), RA)
-        self.write(self.days_ago(2), RB)
+        old = self.write(self.days_ago(50), [("c" * 40, 10, "10:00")])
+        self.write(self.days_ago(45), [(RA, 10, "10:00")])
+        self.write(self.days_ago(2), [(RB, 10, "10:00")])
         kill = os.path.join(self.dir, "KILL")
-        settings = {"kill_switch": kill, "results_dir": self.dir}
+        settings = {"kill_switch": kill, "results_dir": self.dir, "thresholds": THRESHOLDS}
         KillSwitch(kill).engage("op", "freeze")
         out = io.StringIO()
         self.assertEqual(driver.prune_command(settings, 30, out, today=self.TODAY), 0)
@@ -400,6 +469,42 @@ class DeployMarkerTests(unittest.TestCase):
         self.assertEqual(rc, 2)
         self.assertIn("full 40-character", err)
         self.assertIsNone(DeployMarker(self.state / "DEPLOYING").probe())
+
+    def test_generation_counts_every_begin_and_end_never_resets_it(self):
+        state = DeployState(self.state / "state.json")
+        for want in (1, 2):
+            self.cli("deploy", "begin", "--revision", RA, "--by", "deploy-agent")
+            self.assertEqual(state.load()["deploy_generation"], want)
+            self.assertEqual(DeployMarker(self.state / "DEPLOYING").probe()["generation"], want)
+            self.cli("deploy", "end")
+            self.assertEqual(state.load()["deploy_generation"], want)
+
+    def test_fifo_marker_is_present_and_never_blocks(self):
+        if not hasattr(os, "mkfifo"):
+            # Windows has no FIFOs in the file system; the Linux CI run covers it.
+            self.skipTest("os.mkfifo is not available on this platform")
+        self.state.mkdir()
+        os.mkfifo(self.state / "DEPLOYING")
+        t0 = time.monotonic()
+        self.assertEqual(DeployMarker(self.state / "DEPLOYING").probe(), {})
+        self.assertLess(time.monotonic() - t0, 5)
+
+    def test_symlinked_marker_is_present_and_not_followed(self):
+        self.state.mkdir()
+        target = Path(self.tmp, "elsewhere.json")
+        target.write_text(json.dumps({"revision": RA, "by": "x", "since": stamp(10)}))
+        try:
+            (self.state / "DEPLOYING").symlink_to(target)
+        except OSError:
+            # Windows without the symlink privilege cannot create the fixture; the
+            # Linux CI run covers it.
+            self.skipTest("symlinks need a privilege this account does not hold")
+        self.assertEqual(DeployMarker(self.state / "DEPLOYING").probe(), {})
+
+    def test_oversized_marker_is_present_but_unreadable(self):
+        self.state.mkdir()
+        (self.state / "DEPLOYING").write_text(json.dumps({"by": "x" * 5000}))
+        self.assertEqual(DeployMarker(self.state / "DEPLOYING").probe(), {})
 
     def test_unreadable_marker_is_still_present(self):
         self.state.mkdir()

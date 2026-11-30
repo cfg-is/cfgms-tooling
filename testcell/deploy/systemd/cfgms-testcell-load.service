@@ -33,16 +33,24 @@ TimeoutStartSec=20min
 # without the file.
 LoadCredentialEncrypted=load-grant:/etc/credstore.encrypted/load-grant
 
-# The cell's virtual stewards are read through the podman API socket (cell.status:
-# podman ps/inspect/exec). See the README for what access to that socket grants.
-Environment=CONTAINER_HOST=unix:///run/podman/podman.sock
+# The cell's virtual stewards run under this same account with rootless podman. The
+# cycle reads them (cell.status: podman ps, inspect, exec) only through the account's
+# own podman API socket, /run/user/<uid>/podman/podman.sock, served by its user
+# manager (podman.socket, lingering enabled). With CONTAINER_HOST set, podman is a
+# remote client: it never starts a local engine, so it needs no newuidmap and works
+# under NoNewPrivileges. The install writes the real path, with the account's UID,
+# in a drop-in (README, "Install"); this placeholder makes a missing drop-in fail
+# with a message that names it instead of starting a local engine.
+Environment=CONTAINER_HOST=unix:///run/user/SET-UID-IN-INSTALL-DROP-IN/podman/podman.sock
 
-# Hardening. The account's home (the cfg CLI's authenticator store) lives under the
-# state directory, so ProtectHome does not hide it.
+# Hardening. The account's home (the cfg CLI's authenticator store and its rootless
+# container storage) lives under the state directory, not under /home.
 NoNewPrivileges=yes
 ProtectSystem=strict
 ReadWritePaths=/var/lib/cfgms-testcell
-ProtectHome=yes
+# read-only, not yes: "yes" also hides /run/user, and with it the account's podman
+# socket. Connecting to a socket on a read-only mount works.
+ProtectHome=read-only
 PrivateTmp=yes
 UMask=0077
 # AF_UNIX: journal, podman socket; AF_INET/AF_INET6: the controller API.
@@ -62,6 +70,12 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# setrlimit stays allowed: the driver and relay set RLIMIT_CORE to 0 themselves.
+LimitCORE=0
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
 # Placeholders: set from the measured footprint of a cycle on the harness host.
 MemoryMax=1G
 CPUQuota=100%

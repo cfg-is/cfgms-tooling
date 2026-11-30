@@ -168,9 +168,13 @@ when the whole cluster ran the revision, not when the rollout started.
 
 ## Deploy marker
 
-`deploy begin --revision <full commit> --by <who>` writes `<state_dir>/DEPLOYING`
-with the revision, who started the deploy and when; `deploy end` removes it (and says
-so when there was none). A deploy path calls `begin` before it changes a controller or
+`deploy begin --revision <full commit> --by <who>` raises the deploy generation in
+the deploy state (under the state lock; nothing resets it) and then writes
+`<state_dir>/DEPLOYING` with the revision, who started the deploy, when, and the
+generation; `deploy end` removes the marker (and says so when there was none) and
+leaves the generation. The marker is read without following a symlink and without
+blocking, from a regular file of at most 4096 bytes; anything else at the path counts
+as a marker with no readable start time. A deploy path calls `begin` before it changes a controller or
 steward and `end` when it is done, also after a failure. While the marker is present,
 the unattended load cycle (`load/driver.py cycle`) records nothing; a marker older than
 the composition's `load.deploy_max_seconds` makes the cycle fail loudly instead

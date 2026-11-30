@@ -107,9 +107,9 @@ Commands:
            change and no deploy started, then "compare --alert". Needs
            load.testcell_config and load.alert_sink
   prune-results --keep-days N
-           remove results files older than N days, but keep the files of the
-           newest two revisions when one of them has no rows inside the window
-           (compare's default baseline). Skips while load.kill_switch is engaged
+           remove results files older than N days, but keep every file holding
+           rows of the revisions compare takes as its baseline and candidate.
+           Skips while load.kill_switch is engaged
 
 Exit codes: 0 ok (for cycle also: skipped, or results discarded, with a logged
 reason), 1 a run-time failure (for cycle also: a deploy marker or a revision
@@ -773,7 +773,10 @@ class Hold:
 
 def deploy_hold(settings, cfg, now):
     """(fingerprint, hold). fingerprint is (revision_file revision, running
-    controller revision, its start time); hold is None when the cell is stable.
+    controller revision, its start time, deploy generation); hold is None when the
+    cell is stable. The generation is counted up by every "testcell deploy begin"
+    and never reset, so a deploy that begins and ends between the two checks of one
+    cycle still changes the fingerprint.
 
     The cell is stable when no deploy marker is present (testcell deploy begin/end),
     the deploy state names a running controller revision, and revision_file names
@@ -817,7 +820,7 @@ def deploy_hold(settings, cfg, now):
             return None, Hold(f"{what} for longer than load.deploy_max_seconds ({max_age} s); "
                               "the deploy path did not finish writing revision_file", failure=True)
         return None, Hold(f"a deploy has not finished: {what}")
-    return (deployed, rev, running.get("since")), None
+    return (deployed, rev, running.get("since"), state.get("deploy_generation", 0)), None
 
 
 def _killed(settings, cfg):
@@ -871,7 +874,15 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
     if killed:
         print(f"load: cycle {cycle_no} compare skipped: {killed[1]} ({killed[0]})", file=out, flush=True)
         return 0
-    return run_compare(settings, out, alert=True)
+    # The rows were taken on a stable revision; a deploy that starts now must not
+    # have its first moments judged. Compare names the flushed revision, so a row
+    # another writer adds meanwhile cannot change the candidate.
+    later, hold = deploy_hold(settings, cfg, now())
+    if hold or later != fingerprint:
+        why = hold.reason if hold else "the running revision changed after the rows were written"
+        print(f"load: cycle {cycle_no} compare skipped: {why}", file=out, flush=True)
+        return 1 if hold and hold.failure else 0
+    return run_compare(settings, out, alert=True, candidate=rev)
 
 
 # -- results retention --------------------------------------------------------------
@@ -901,48 +912,47 @@ def _file_date(name):
         return None
 
 
-def prune_results(results_dir, keep_days, today):
+def compare_revisions(results_dir, thresholds):
+    """{baseline, candidate}: the revisions compare takes by default from these
+    results (the same selection, compare()), without the ones it cannot name."""
+    rows, _ = read_results(results_dir)
+    summary, last = summarize(rows)
+    _, base, cand, _, _ = compare(summary, last, thresholds)
+    return {r for r in (base, cand) if r}
+
+
+def prune_results(results_dir, keep_days, today, thresholds):
     """(removed, kept, problems). A file is old when its date is more than keep_days
-    before today (a datetime.date, UTC). Old files are removed, except the files that
-    hold rows of one of the two revisions with the most recent results while that
-    revision has no row in a file inside the window: those rows are what compare
-    takes its default baseline from. Only regular files named load-YYYYMMDD.jsonl
-    are touched; a symlink or an unreadable file is reported and kept."""
+    before today (a datetime.date, UTC). Old files are removed, except every file
+    that holds a row of the revision compare takes as its baseline or as its
+    candidate (compare_revisions, the selection compare itself makes): pruning never
+    changes what compare compares. Only regular files named load-YYYYMMDD.jsonl are
+    touched; a symlink or an unreadable file is reported and kept."""
     cutoff = today - datetime.timedelta(days=keep_days)
     removed, kept, problems = [], [], []
     try:
         names = sorted(n for n in os.listdir(results_dir) if RESULT_FILE_RE.match(n))
     except FileNotFoundError:
         return removed, kept, problems
-    revs, last = {}, {}
+    protect = compare_revisions(results_dir, thresholds)
     for n in names:
+        d = _file_date(n)
+        if d is None or d >= cutoff:
+            continue
         path = os.path.join(results_dir, n)
         try:
             if not stat.S_ISREG(os.lstat(path).st_mode):
                 problems.append(f"{n}: not a regular file, kept")
                 continue
-            revs[n] = _file_revisions(path)
+            revs = _file_revisions(path)
         except OSError as e:
             problems.append(f"{n}: unreadable ({e.strerror or e}), kept")
             continue
-        for rev, ts in revs[n].items():
-            last[rev] = max(last.get(rev, ts), ts)
-
-    def old(n):
-        d = _file_date(n)
-        return d is not None and d < cutoff
-
-    recent = {rev for n in revs if not old(n) for rev in revs[n]}
-    newest = sorted(last, key=lambda r: last[r])[-2:]
-    protect = {rev for rev in newest if rev not in recent}
-    for n in sorted(revs):
-        if not old(n):
-            continue
-        if protect & set(revs[n]):
+        if protect & set(revs):
             kept.append(n)
             continue
         try:
-            os.unlink(os.path.join(results_dir, n))
+            os.unlink(path)
             removed.append(n)
         except OSError as e:
             problems.append(f"{n}: not removed ({e.strerror or e})")
@@ -956,11 +966,12 @@ def prune_command(settings, keep_days, out, today=None):
         print(f"load: results not pruned: {why} ({settings['kill_switch']})", file=out)
         return 0
     today = today or datetime.datetime.now(datetime.timezone.utc).date()
-    removed, kept, problems = prune_results(settings["results_dir"], keep_days, today)
+    removed, kept, problems = prune_results(settings["results_dir"], keep_days, today, settings["thresholds"])
     for p in problems:
         print(f"load: prune: {p}", file=out)
     for n in kept:
-        print(f"load: prune: kept {n}: it holds a revision compare may still take as its baseline", file=out)
+        print(f"load: prune: kept {n}: it holds rows of the revision compare takes as its baseline "
+              "or candidate", file=out)
     print(f"load: pruned {len(removed)} results file(s) older than {keep_days} day(s) from "
           f"{settings['results_dir']}", file=out)
     return 1 if any("not removed" in p for p in problems) else 0

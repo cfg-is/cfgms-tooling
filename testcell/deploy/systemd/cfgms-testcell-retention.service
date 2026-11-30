@@ -42,6 +42,13 @@ RestrictRealtime=yes
 RestrictSUIDSGID=yes
 LockPersonality=yes
 SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged
+# setrlimit stays allowed: the driver and relay set RLIMIT_CORE to 0 themselves.
+LimitCORE=0
+SystemCallErrorNumber=EPERM
+ProtectProc=invisible
+ProcSubset=pid
 # Placeholders: prune streams the store; a year of records measured 147 MiB peak RSS.
 MemoryMax=512M
 CPUQuota=50%

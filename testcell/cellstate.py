@@ -23,12 +23,14 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import stat
 import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
 # Not every platform has O_NOFOLLOW (Windows does not); there it is 0.
 _O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
+_O_NONBLOCK = getattr(os, "O_NONBLOCK", 0)
 
 if os.name == "nt":  # pragma: no cover - the agent runs on Linux; Windows is for local tests
     import msvcrt
@@ -165,10 +167,31 @@ class DeployMarker:
     being deployed, who started it and when. A deploy path writes it before it
     touches a controller or steward ("testcell deploy begin") and removes it when
     it is done, also after a failure ("testcell deploy end"). It is read like the
-    kill switch: any entry at the path counts, a symlink included."""
+    kill switch: any entry at the path counts, a symlink included. Its content is
+    read only from a regular file of at most MAX_BYTES, opened without following a
+    symlink and without blocking (a FIFO at the path would otherwise hang the
+    reader); anything else is present but unreadable."""
+
+    MAX_BYTES = 4096
 
     def __init__(self, path: str | os.PathLike):
         self.path = Path(path)
+
+    def _read(self) -> bytes | None:
+        try:
+            fd = os.open(self.path, os.O_RDONLY | _O_NOFOLLOW | _O_NONBLOCK)
+        except (OSError, ValueError):
+            return None
+        try:
+            st = os.fstat(fd)
+            if not stat.S_ISREG(st.st_mode) or st.st_size > self.MAX_BYTES:
+                return None
+            data = os.read(fd, self.MAX_BYTES + 1)
+            return data if len(data) <= self.MAX_BYTES else None
+        except OSError:
+            return None
+        finally:
+            os.close(fd)
 
     def probe(self) -> dict | None:
         """None when no marker is present. Otherwise a dict: the marker's fields,
@@ -181,16 +204,20 @@ class DeployMarker:
             return None
         except (OSError, ValueError) as e:
             return {"error": f"deploy marker state cannot be read ({type(e).__name__})"}
+        raw = self._read()
         try:
-            data = json.loads(self.path.read_text(encoding="utf-8"))
-        except (OSError, ValueError):
-            return {}
+            data = json.loads(raw.decode("utf-8")) if raw is not None else None
+        except ValueError:
+            data = None
         return data if isinstance(data, dict) else {}
 
-    def begin(self, revision: str, by: str) -> None:
+    def begin(self, revision: str, by: str, generation: int | None = None) -> None:
         if not revision or not by:
             raise ValueError("a deploy marker needs both the revision and who started the deploy")
-        atomic_write_json(self.path, {"revision": revision, "by": by, "since": _now()})
+        data = {"revision": revision, "by": by, "since": _now()}
+        if generation is not None:
+            data["generation"] = generation
+        atomic_write_json(self.path, data)
 
     def end(self) -> bool:
         """Remove the marker; True when one was there."""
@@ -305,6 +332,15 @@ class DeployState:
         def _f(s):
             s["no_retry"][revision] = {"reason": reason, "at": _now()}
         self.update(_f)
+
+    def begin_deploy(self) -> int:
+        """Count one more deploy and return the new generation. Called by
+        "testcell deploy begin" before it writes the deploy marker; nothing resets
+        it, so a deploy that begins and ends between two reads still changes it."""
+        def _f(s):
+            g = s.get("deploy_generation", 0)
+            s["deploy_generation"] = (g if isinstance(g, int) and not isinstance(g, bool) else 0) + 1
+        return self.update(_f)["deploy_generation"]
 
     def set_running(self, component: str, revision: str) -> None:
         def _f(s):
