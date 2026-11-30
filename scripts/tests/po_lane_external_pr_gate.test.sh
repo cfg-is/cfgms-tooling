@@ -70,10 +70,14 @@ else
   printf '  FAIL  merge rule missing or does not forbid gh pr merge\n'; fail=$((fail + 1))
 fi
 
-if grep -qE 'gh pr merge --(squash|merge|rebase)|gh pr merge [0-9<]' "$ORCMD"; then
-  printf '  FAIL  orc.md instructs a raw gh pr merge somewhere\n'; fail=$((fail + 1))
+# The only line that may name `gh pr merge` is the prohibition ("... in any
+# form"). Any other mention, whatever its flags or argument order
+# (`gh pr merge --auto --squash <PR>`, `gh pr merge "$PR" --squash`), fails.
+raw_merge="$(grep -F 'gh pr merge' "$ORCMD" | grep -vF 'in any form' || true)"
+if [[ -z "$raw_merge" ]]; then
+  printf '  ok    orc.md names gh pr merge only in the prohibition\n'
 else
-  printf '  ok    orc.md has no raw gh pr merge instruction\n'
+  printf '  FAIL  orc.md names gh pr merge outside the prohibition: %s\n' "$(head -1 <<<"$raw_merge")"; fail=$((fail + 1))
 fi
 
 # Every enqueue_merge row must route to po-act.sh enqueue (Issue #5389).
