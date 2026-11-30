@@ -112,11 +112,16 @@ def parse_time(value) -> datetime | None:
 
 def clean_detail(text, declared: set[str]) -> str:
     """Controller text for the human report only: escape sequences and control
-    characters removed, steward IDs that are not declared replaced, clipped."""
-    text = _ANSI_RE.sub("", str(text))
-    text = _CONTROL_RE.sub(" ", text)
-    text = " ".join(text.split())
+    characters removed, steward IDs that are not declared replaced, clipped.
+
+    Control characters are deleted (not replaced by spaces) before IDs are
+    redacted, so an ID split by a control character (a newline inside
+    "steward-...") is rejoined and redacted whole. When a control character
+    separated a declared ID from the next word the joined token is redacted
+    too: over-redaction is the safe side."""
+    text = _CONTROL_RE.sub("", _ANSI_RE.sub("", str(text)))
     text = _ID_TOKEN_RE.sub(lambda m: m.group(0) if m.group(0) in declared else "steward-<undeclared>", text)
+    text = " ".join(text.split())
     return text[:DETAIL_MAX]
 
 
