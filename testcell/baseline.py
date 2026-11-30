@@ -547,15 +547,17 @@ def alert_key(kind: str, candidate: str, baseline: str) -> str:
     return f"load-{kind}:{candidate}:{baseline}"
 
 
-def raise_load_alerts(sink: AlertSink, cell: str, findings: list[dict]) -> list[tuple[str, str, bool]]:
+def raise_load_alerts(sink: AlertSink, cell: str, findings: list[dict],
+                      out: list | None = None) -> list[tuple[str, str, bool]]:
     """Raise one warning per (kind, candidate, baseline) over findings, each a
     dict with kind, candidate, baseline, text and detail. While an alert with
     the same key is open, raising it again returns the open one. Load alerts
-    are measure-only: never above warning. Returns [(key, alert id, created)]."""
+    are measure-only: never above warning. Returns [(key, alert id, created)].
+    Pass `out` to see the alerts already written if a later write raises."""
     groups: dict[tuple[str, str, str], list[dict]] = {}
     for f in findings:
         groups.setdefault((f["kind"], f["candidate"], f["baseline"]), []).append(f)
-    out = []
+    out = [] if out is None else out
     for (kind, cand, base), fs in groups.items():
         key = alert_key(kind, cand, base)
         what = "Load regression" if kind == "regression" else "Load data lost"

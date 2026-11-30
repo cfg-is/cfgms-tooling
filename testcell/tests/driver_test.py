@@ -905,6 +905,29 @@ class PrometheusCompareTests(unittest.TestCase):
         self.assertEqual(rc, 3, out + err)
         self.assertIn("not written (IsADirectoryError)", out)
 
+    def test_sink_failing_halfway_reports_what_was_written(self):
+        class FailsOnSecondWrite(AlertSink):
+            calls = 0
+
+            def raise_alert(self, **kw):
+                FailsOnSecondWrite.calls += 1
+                if FailsOnSecondWrite.calls == 2:
+                    raise OSError("disk full")
+                return super().raise_alert(**kw)
+
+        real = driver.AlertSink
+        driver.AlertSink = FailsOnSecondWrite
+        self.addCleanup(setattr, driver, "AlertSink", real)
+        self.baseline_then(10, ms=5000)  # a step regression ...
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))  # ... and one lost series
+        rc, out, _ = self.compare("--alert")
+        self.assertEqual(rc, 3, out)
+        self.assertIn(f"load-regression:{RB}:{RA} (new)", out, "the written alert is printed")
+        self.assertIn("not written (OSError); 1 finding(s) not alerted", out)
+        [a] = AlertSink(self.sink).alerts()
+        self.assertEqual(a.key, f"load-regression:{RB}:{RA}")
+
     def test_unwritable_sink_with_a_lost_series_keeps_exit_4(self):
         os.makedirs(self.sink)
         self.baseline_then(10)

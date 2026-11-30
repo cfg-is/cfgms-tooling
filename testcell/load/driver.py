@@ -796,17 +796,22 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                 found += pfound
         final = fold(verdict, pverdict)
         if args.alert and found:
+            raised, failure = [], None
             try:
-                raised = baseline.raise_load_alerts(
-                    AlertSink(settings["alert_sink"]), settings.get("cell_name", ""), found)
+                baseline.raise_load_alerts(AlertSink(settings["alert_sink"]), settings.get("cell_name", ""),
+                                           found, out=raised)
             except Exception as e:  # noqa: BLE001
                 # The verdict stands whatever the sink does: a sink that cannot
                 # be written is reported, never turned into exit 1 or 0.
-                raised = []
-                print(f"LOAD NOTE alert sink {settings['alert_sink']} not written ({type(e).__name__}); "
-                      f"{len(found)} finding(s) not alerted", file=out)
+                failure = e
             for key, aid, created in raised:
                 print(f"LOAD ALERT {aid} {key} ({'new' if created else 'already open'})", file=out)
+            if failure is not None:
+                written = {key for key, _, _ in raised}
+                missed = [f for f in found
+                          if baseline.alert_key(f["kind"], f["candidate"], f["baseline"]) not in written]
+                print(f"LOAD NOTE alert sink {settings['alert_sink']} not written ({type(failure).__name__}); "
+                      f"{len(missed)} finding(s) not alerted", file=out)
         if final == OK:
             print(f"LOAD OK {cand} vs {base}", file=out)
             return 0
