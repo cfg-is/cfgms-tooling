@@ -74,7 +74,7 @@ Community issues (human-directed, interactive sessions only):
 Strict filing (safe to allow by prefix — no argument can widen what they do):
   create-tooling-issue <title> <body_file>       Create + lock an issue in cfg-is/cfgms-tooling only; no flags.
   file-fix <title> <body_file> [--cap <tag>]...  create-fix-issue with validation always on; only --cap allowed.
-                                                 Both: body_file must resolve under <repo>/.claude/scratch/
+                                                 Both: body_file must resolve under <repo>/.pipeline-scratch/
                                                  and end in .md; it is read once into a private copy that
                                                  is checked and published; known token shapes are refused;
                                                  refused when CFGMS_AUTONOMOUS is set (not empty/0/false/no).
@@ -106,6 +106,11 @@ TOOLING_ISSUE_REPO="cfg-is/cfgms-tooling"
 STRICT_BODY_MAX_BYTES=65536
 # GitHub's issue title limit.
 STRICT_TITLE_MAX_CHARS=256
+# The only folder strict filing reads body files from, relative to the repo
+# root. Not under .claude/: Claude Code treats .claude/ as a protected path,
+# and a settings allow rule cannot pre-approve a write there, so an
+# unattended agent could not write its body file without a prompt.
+STRICT_SCRATCH_REL=".pipeline-scratch"
 # cap:* vocabulary, as listed in the cfgms docs/product/roadmap.md
 # "Capability Tags" section. Only file-fix checks against it.
 CAP_VOCABULARY="cms twin dex workflow directory web msp"
@@ -175,7 +180,7 @@ strict_check_title() {
 # strict_stage_body <verb> <path> — on success sets STRICT_BODY_COPY to a
 # private copy of the body, and every later check and the publish use that
 # copy, so a file changed after the checks cannot change what is published.
-#   path:    resolved once (realpath) under <repo>/.claude/scratch/, which
+#   path:    resolved once (realpath) under <repo>/$STRICT_SCRATCH_REL/, which
 #            must itself be a real directory; name ends in .md; not a symlink;
 #            basename not on the credential-name denylist.
 #   read:    one read, walking from the scratch folder with O_NOFOLLOW on
@@ -194,7 +199,7 @@ strict_stage_body() {
   if ! root=$(strict_repo_root); then
     echo "ERROR: ${verb} refused — cannot determine the repository that holds this helper (expected <repo>/.claude/tooling/scripts/ in a git work tree)"; return 1
   fi
-  scratch="${root}/.claude/scratch"
+  scratch="${root}/${STRICT_SCRATCH_REL}"
   if [ -L "$scratch" ] || [ ! -d "$scratch" ] || [ "$(strict_realpath "$scratch")" != "$scratch" ]; then
     echo "ERROR: ${verb} refused — ${scratch} must exist as a real directory (not a symbolic link)"; return 1
   fi

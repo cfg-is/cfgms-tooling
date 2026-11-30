@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Test: reeve-launch.sh gives Reeve exactly one writable folder in its
-# read-only cfgms clone: /workspace/cfgms/.claude/scratch, from the host's
+# read-only cfgms clone: /workspace/cfgms/.pipeline-scratch, from the host's
 # $STATE_DIR/scratch (mode 700). pipeline-helper.sh create-tooling-issue and
-# file-fix take body files only from <repo>/.claude/scratch/.
+# file-fix take body files only from <repo>/.pipeline-scratch/.
 #
 # It runs `reeve-launch.sh start` and reads the container command line that a
 # stand-in tmux receives. Nothing is started, no token is made, nothing is
@@ -122,14 +122,14 @@ if [[ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10}" == "new-session -d -s cfg-reeve -x 200 
   st="$XDG_STATE_HOME/cfgms/reeve"
   {
     if [[ -d "$st/scratch" ]]; then echo "scratch $(stat -c %a "$st/scratch")"; else echo "scratch missing"; fi
-    if [[ -d "$st/cfgms/.claude/scratch" && ! -L "$st/cfgms/.claude/scratch" ]]; then echo "mountpoint ok"; else echo "mountpoint missing"; fi
+    if [[ -d "$st/cfgms/.pipeline-scratch" && ! -L "$st/cfgms/.pipeline-scratch" ]]; then echo "mountpoint ok"; else echo "mountpoint missing"; fi
   } > "$FAKE_LOG.state"
   exit 0
 fi
 unexpected "$@"'
 # git: only what prepare_cfgms_clone runs, and only on paths under $FAKE_TMP.
-# A clone gets a .git folder and the agent definition; no .claude/scratch (it
-# is gitignored upstream).
+# A clone gets a .git folder and the agent definition; no .pipeline-scratch (it
+# is not tracked upstream).
 stub git '
 under() { [[ "$1" == "$FAKE_TMP"/* ]]; }
 if [[ $# -eq 6 && "$1 $2 $3 $4" == "clone --quiet --local --no-checkout" ]] && under "$5" && under "$6"; then
@@ -233,18 +233,18 @@ no_unexpected "start"
 run_args="$(cat "$LOG.run" 2>/dev/null || true)"
 check "clone still mounted read-only at /workspace/cfgms" \
   "$(yes_no grep -qxF -- "$ST/cfgms:/workspace/cfgms:ro" <<<"$run_args")" "$run_args"
-check "writable mount \$STATE_DIR/scratch -> /workspace/cfgms/.claude/scratch" \
-  "$(yes_no grep -qxF -- "$ST/scratch:/workspace/cfgms/.claude/scratch" <<<"$run_args")" "$run_args"
+check "writable mount \$STATE_DIR/scratch -> /workspace/cfgms/.pipeline-scratch" \
+  "$(yes_no grep -qxF -- "$ST/scratch:/workspace/cfgms/.pipeline-scratch" <<<"$run_args")" "$run_args"
 n_rw="$(grep -E ':/workspace/cfgms(/|$)' <<<"$run_args" | grep -vcE ':ro$' || true)"
 check "exactly one writable mount inside /workspace/cfgms" "$(yes_no test "$n_rw" = 1)" \
   "$(grep -E ':/workspace/cfgms(/|$)' <<<"$run_args" || true)"
-sc_line="$(grep -nxF -- "$ST/scratch:/workspace/cfgms/.claude/scratch" <<<"$run_args" | cut -d: -f1 || true)"
+sc_line="$(grep -nxF -- "$ST/scratch:/workspace/cfgms/.pipeline-scratch" <<<"$run_args" | cut -d: -f1 || true)"
 prev_arg=""
 if [[ -n "$sc_line" ]]; then prev_arg="$(sed -n "$((sc_line - 1))p" <<<"$run_args")"; fi
 check "the scratch mount is a -v argument" "$(yes_no test "$prev_arg" = "-v")" "$run_args"
 check "\$STATE_DIR/scratch exists with mode 700 before run" \
   "$(yes_no grep -qx 'scratch 700' "$LOG.state")" "$(cat "$LOG.state" 2>/dev/null || true)"
-check "mount point \$STATE_DIR/cfgms/.claude/scratch exists before run" \
+check "mount point \$STATE_DIR/cfgms/.pipeline-scratch exists before run" \
   "$(yes_no grep -qx 'mountpoint ok' "$LOG.state")" "$(cat "$LOG.state" 2>/dev/null || true)"
 check "the launcher's pkill reached the stand-in" \
   "$(yes_no grep -qx 'pkill -KILL -f reeve-launch.sh _refresh-loop' "$LOG")" "$(cat "$LOG" 2>/dev/null || true)"
@@ -264,7 +264,7 @@ check "\$STATE_DIR/scratch as a symlink: refused, no container" \
 no_unexpected "scratch symlink"
 setup_env; mkdir -p "$ST/cfgms/.git" "$ST/cfgms/.claude/agents" "$TMP/elsewhere"
 echo def > "$ST/cfgms/.claude/agents/reeve.md"
-ln -s "$TMP/elsewhere" "$ST/cfgms/.claude/scratch"
+ln -s "$TMP/elsewhere" "$ST/cfgms/.pipeline-scratch"
 rc=0; out=$(launch) || rc=$?
 check "mount point as a symlink: refused, no container" \
   "$(yes_no test "$rc" -ne 0 -a ! -f "$LOG.run" -a -n "$(grep -F 'symbolic link' <<<"$out" || true)")" "rc=$rc out=$out"

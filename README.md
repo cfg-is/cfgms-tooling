@@ -154,10 +154,13 @@ Both refuse, before any network call:
   bidi control (U+202A-U+202E, U+2066-U+2069) or U+2028/U+2029, or is longer
   than 256 characters;
 - a body file whose resolved path (realpath, so a symbolic link in a parent
-  folder does not escape) is not under `<repo>/.claude/scratch/`, or whose
+  folder does not escape) is not under `<repo>/.pipeline-scratch/`, or whose
   name does not end in `.md`. `<repo>` is the cfgms checkout that holds the
   helper (`<repo>/.claude/tooling/scripts/`), accepted only when git names it
-  as its work-tree top level; `.claude/scratch` must be a real directory.
+  as its work-tree top level; `.pipeline-scratch` must be a real directory.
+  It is not under `.claude/` because Claude Code treats `.claude/` as a
+  protected path: a settings allow rule cannot pre-approve a write there.
+  `.claude/scratch/` is not accepted.
   Also refused: a body file that starts with `-`, is a symbolic link, is not a
   regular readable file, is empty, is larger than 65536 bytes, or whose name
   is on the credential-name list of `scripts/fsm/secrets_scan.py`;
