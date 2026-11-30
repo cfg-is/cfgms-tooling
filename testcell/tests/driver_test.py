@@ -25,8 +25,9 @@ JOB = "b13b0aa9-2561-46f2-acd5-d1787acca0a8"
 
 
 def composition(tmp, **load_over):
+    # kill_switch is a required setting; the file does not exist, so the switch is released.
     load = {"revision_file": os.path.join(tmp, "rev"), "results_dir": os.path.join(tmp, "results"),
-            "scenarios": ["api_reads", "config_push"]}
+            "scenarios": ["api_reads", "config_push"], "kill_switch": os.path.join(tmp, "KILL")}
     load.update(load_over)
     return cell.validate({
         "image": "localhost/cfgms-vsteward:v1", "count": 2, "name_prefix": "vsteward-",
@@ -39,12 +40,19 @@ def composition(tmp, **load_over):
     })
 
 
+# cell.status() marks every member row "declared"; the target fence requires it.
 ROWS = [
-    {"name": "vsteward-002", "steward_id": SID2, "tenant_id": "load-synthetic"},
-    {"name": "vsteward-001", "steward_id": SID1, "tenant_id": "load-synthetic"},
-    {"name": "vsteward-003", "steward_id": None, "tenant_id": None, "pending_id": "pending-ab"},
-    {"name": "vsteward-004", "steward_id": "steward-1795-ccc", "tenant_id": "other"},
+    {"name": "vsteward-002", "steward_id": SID2, "tenant_id": "load-synthetic", "declared": True},
+    {"name": "vsteward-001", "steward_id": SID1, "tenant_id": "load-synthetic", "declared": True},
+    {"name": "vsteward-003", "steward_id": None, "tenant_id": None, "pending_id": "pending-ab", "declared": True},
+    {"name": "vsteward-004", "steward_id": "steward-1795-ccc", "tenant_id": "other", "declared": True},
 ]
+# What the controller reports for each steward (cfg steward status id:... --json).
+CONTROLLER = {SID1: "load-synthetic", SID2: "load-synthetic", "steward-1795-ccc": "other"}
+
+
+def status_json(pairs):
+    return json.dumps([{"success": True, "payload": {"data": {"id": s, "tenant_id": t}}} for s, t in pairs])
 
 
 class FakeClock:
@@ -60,16 +68,25 @@ class FakeClock:
 
 class FakeCLI:
     """Records argv and answers controller CLI calls from a table of handlers.
-    Each call advances the clock by `cost` seconds."""
+    Each call advances the clock by `cost` seconds. The target fence's
+    confirmation (steward status id:<ids> --json) is answered from `controller`
+    before the handler table; the keyword arguments every child gets (stdin, env)
+    are recorded in `kwargs`."""
 
-    def __init__(self, clock, handlers=None, cost=0.25):
+    def __init__(self, clock, handlers=None, cost=0.25, controller=None):
         self.calls, self.clock, self.handlers, self.cost = [], clock, handlers or {}, cost
-        self.uploaded = {}
+        self.uploaded, self.kwargs = {}, []
+        self.controller = CONTROLLER if controller is None else controller
 
-    def __call__(self, argv, capture_output=True, text=True, timeout=None):
+    def __call__(self, argv, capture_output=True, text=True, timeout=None, **kw):
         self.calls.append(list(argv))
+        self.kwargs.append(dict(kw, timeout=timeout))
         self.clock.t += self.cost
         args = argv[3:]  # drop "cfg --authenticator load-admin"
+        if args[:2] == ["steward", "status"] and args[2].startswith("id:"):
+            ids = args[2][3:].split(",")
+            return subprocess.CompletedProcess(argv, 0, status_json(
+                (s, self.controller[s]) for s in ids if s in self.controller), "")
         if args[:2] == ["config", "upload"]:
             with open(args[2]) as f:
                 self.uploaded[args[4]] = f.read()
@@ -183,8 +200,11 @@ class CycleTests(unittest.TestCase):
         # one or the one in another tenant.
         self.assertEqual(sorted(cli.uploaded), [SID1, SID2])
         self.assertIn(["cfg", "--authenticator", "load-admin", "steward", "dna", f"id:{SID1}", "--json"], cli.calls)
-        self.assertIn(["cfg", "--authenticator", "load-admin", "job", "submit", "--selector", "tag:vsteward",
+        # The job and the status read name exactly the fenced stewards, never a tag.
+        self.assertIn(["cfg", "--authenticator", "load-admin", "job", "submit", "--selector", f"id:{SID1},{SID2}",
                        "--batch-size", "5"], cli.calls)
+        self.assertIn(["cfg", "--authenticator", "load-admin", "steward", "status", f"id:{SID1},{SID2}", "--json"],
+                      cli.calls)
 
     def test_dna_read_rotates_over_stewards(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -222,16 +242,20 @@ class CycleTests(unittest.TestCase):
         def boom(args):
             raise RuntimeError("kaput")
         handlers = dict(job_handlers(["Status:  completed\n"]))
-        handlers[("steward", "status")] = boom
+        # steward status now carries the fenced id list, which FakeCLI answers as the
+        # fence confirmation; steward list raises instead.
+        handlers[("steward", "list")] = boom
         with tempfile.TemporaryDirectory() as tmp:
             _, rows = self.run_cycle(tmp, handlers)
         self.assertIn(("api_reads", "error"), [(r["scenario"], r["step"]) for r in rows])
         self.assertTrue(rows[-1]["ok"] and rows[-1]["step"] == "job")
 
     def test_no_enrolled_stewards(self):
+        # An empty fence means no action in any scenario, recorded once as cell/no_targets.
         with tempfile.TemporaryDirectory() as tmp:
-            _, rows = self.run_cycle(tmp, {}, rows=[], scenarios=["config_push"])
-        self.assertEqual([(r["step"], r["ok"]) for r in rows], [("upload", False)])
+            cli, rows = self.run_cycle(tmp, {}, rows=[], scenarios=["config_push"])
+        self.assertEqual([(r["scenario"], r["step"], r["ok"]) for r in rows], [("cell", "no_targets", False)])
+        self.assertEqual(cli.calls, [])
 
     def test_unknown_revision_when_file_missing(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -455,7 +479,7 @@ class ReviewFindingTests(unittest.TestCase):
             if calls["n"] == 1:
                 raise subprocess.TimeoutExpired(args, 120)
             return done(0, "Status:  completed\n")
-        handlers = {("job", "submit"): done(0, f"Job ID: {JOB}\n"), ("job", "status"): status}
+        handlers = {("job", "submit"): done(0, f"Job ID: {JOB}\nTarget count: 2\n"), ("job", "status"): status}
         with tempfile.TemporaryDirectory() as tmp:
             Path(tmp, "rev").write_text("abc1234\n")
             clock = FakeClock()
@@ -474,15 +498,15 @@ class ReviewFindingTests(unittest.TestCase):
             return done(0, "Status:  running\n")
 
         class Spy(FakeCLI):
-            def __call__(self, argv, capture_output=True, text=True, timeout=None):
+            def __call__(self, argv, capture_output=True, text=True, timeout=None, **kw):
                 if argv[3:5] == ["job", "status"]:
                     seen.append(timeout)
-                return super().__call__(argv, capture_output, text, timeout)
+                return super().__call__(argv, capture_output, text, timeout, **kw)
         with tempfile.TemporaryDirectory() as tmp:
             clock = FakeClock()
             comp = composition(tmp, scenarios=["config_push"], config_push={"timeout_seconds": 30})
             driver.run_cycle(comp, driver.load_settings(comp), 0, runner=Spy(clock, {
-                ("job", "submit"): done(0, f"Job ID: {JOB}\n"), ("job", "status"): status}),
+                ("job", "submit"): done(0, f"Job ID: {JOB}\nTarget count: 2\n"), ("job", "status"): status}),
                 clock=clock, sleep=clock.sleep, rows=ROWS)
         self.assertTrue(seen and all(t <= 30 for t in seen))
 

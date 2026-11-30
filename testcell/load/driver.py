@@ -18,21 +18,45 @@ Configuration lives in the cell composition (see cell.py) under "load":
                     "batch_size": 5, "timeout_seconds": 300},
     "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
     "alert_sink": "/var/lib/cfgms-testcell/state/alerts.jsonl",
-    "cell_name": "lab"
+    "cell_name": "lab",
+    "kill_switch": "/var/lib/cfgms-testcell/state/KILL",
+    "grant": {"api_url": "https://<controller-api>:<port>",
+              "credential_file": "/etc/cfgms-testcell/load-grant.cred"},
+    "api_read": {"operations": ["stewards", "steward", "steward_dna"]},
+    "script_run": {"script_id": "<id>", "version": "<exact version>", "params": {},
+                   "timeout_seconds": 300},
+    "web_session": {"authenticator": "<second software authenticator>"}
   }
 
 revision_file holds the deployed controller revision on its first line; the deploy
-pipeline writes it. The driver only reads it.
+pipeline writes it. The driver only reads it. kill_switch is the cell's kill switch
+file (testcell kill on); it is required. grant is required by api_read and
+script_run, web_session by the web_session scenario. job_selector is still
+validated so existing compositions load, but no scenario targets by it any more:
+every selector is the fenced id list (fence.target_selector).
 
-Scenarios:
-  api_reads    steward status by selector, steward list, one steward's DNA
-  config_push  upload a small file resource to every enrolled virtual steward, then a
-               rolling batch job over job_selector; the job step records whether every
+Scenarios (default: api_reads, config_push):
+  api_reads    steward status of the target stewards, steward list, one steward's DNA
+  config_push  upload a small file resource to every target steward, then a rolling
+               batch job over exactly those stewards; the job step records whether every
                steward applied the configuration and how long the job took
+  api_read, script_run, web_session
+               automation grant reads, a grant script run, and a second web session
+               (scenarios.py). script_run is never a default: it cannot run live
+               until the product has a script publish route (cfg-is/cfgms#6537)
 
-Every step is one controller CLI call. With "controller_cli" naming a software
-authenticator, each call is one passkey login; that is how agent automation uses the
-CLI today. Live fleet queries are deliberately not part of the mix.
+The CLI scenarios make one controller CLI call per step. With "controller_cli"
+naming a software authenticator, each call is one passkey login; that is how agent
+automation uses the CLI today. Live fleet queries are deliberately not part of the mix.
+
+Safety (fence.py, grant.py): every scenario gets its targets from the target fence
+only, which replaces any selection of its own; every selector names exactly the
+fenced steward IDs, and an empty fence means no action at all (recorded once as
+cell/no_targets). The kill switch is checked before
+every controller call; an engaged or unreadable switch ends the cycle, recorded once
+as cell/kill_switch. Every controller CLI child runs without stdin, with a timeout
+and without the TLS-skip environment switches. The grant credential is read from a
+private file and is never in argv, a result row or an error message.
 
 Commands:
   run      run scenarios forever every interval_seconds (or once with --once). Errors
@@ -71,20 +95,35 @@ _HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, _HERE)
 sys.path.insert(1, os.path.dirname(_HERE))
 import cell  # noqa: E402  (same directory; shares composition loading)
+import fence  # noqa: E402  (kill switch and target fence)
+import scenarios  # noqa: E402  (grant and web-session scenarios)
 from alerts import AlertSink  # noqa: E402  (testcell's append-only alert sink)
+from grant import redact  # noqa: E402
 
 REVISION_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]{0,79}$")
 SELECTOR_RE = re.compile(r"^tag:[a-z0-9]+(-[a-z0-9]+)*$")
 FILE_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 JOB_ID_RE = re.compile(r"Job ID:\s*([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})")
 JOB_STATUS_RE = re.compile(r"^Status:\s*(\S+)", re.M)
+JOB_TARGET_LINE_RE = re.compile(r"^Target count:.*$", re.M)   # cmd/cfg/cmd/job.go prints it once
+JOB_TARGET_COUNT_RE = re.compile(r"^Target count:[ \t]*(\d+)[ \t]*$")
+
+
+def job_target_count(out):
+    """The job's target count from "job submit" output, or None unless there is
+    exactly one "Target count:" line and it holds only a decimal number."""
+    lines = JOB_TARGET_LINE_RE.findall(out or "")
+    if len(lines) != 1:
+        return None
+    m = JOB_TARGET_COUNT_RE.match(lines[0].rstrip("\r"))
+    return int(m.group(1)) if m else None
 JOB_DONE = {"completed", "failed", "paused", "cancelled", "canceled", "rolled_back"}
-SCENARIOS = ("api_reads", "config_push")
+SCENARIOS = ("api_reads", "config_push", "api_read", "script_run", "web_session")
 DETAIL_MAX = 200
 
 DEFAULTS = {
     "interval_seconds": 300,
-    "scenarios": list(SCENARIOS),
+    "scenarios": ["api_reads", "config_push"],
     "config_push": {"base_path": "/var/lib", "file_name": "cfgms-load-marker",
                     "batch_size": 5, "timeout_seconds": 300},
     "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
@@ -113,7 +152,7 @@ def load_settings(comp):
         raise cell.CompositionError("load.interval_seconds must be an integer from 30 to 86400")
     s["scenarios"] = raw.get("scenarios", DEFAULTS["scenarios"])
     if not isinstance(s["scenarios"], list) or not s["scenarios"] or \
-            not all(x in SCENARIOS for x in s["scenarios"]):
+            not all(x in SCENARIOS for x in s["scenarios"]) or len(set(s["scenarios"])) != len(s["scenarios"]):
         raise cell.CompositionError(f"load.scenarios must be a non-empty list of {', '.join(SCENARIOS)}")
     tags = comp.get("tags") or []
     s["job_selector"] = raw.get("job_selector", f"tag:{tags[-1]}" if tags else "")
@@ -143,6 +182,8 @@ def load_settings(comp):
         raise cell.CompositionError("load.cell_name must be a short string")
     if not comp.get("controller_cli"):
         raise cell.CompositionError("controller_cli is required to drive load")
+    s["kill_switch"] = scenarios.abs_path(raw.get("kill_switch"), "load.kill_switch (the cell's kill switch file)")
+    s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
     return s
 
 
@@ -189,17 +230,40 @@ class Recorder:
 
 
 class Context:
-    def __init__(self, comp, settings, runner, clock, sleep, recorder, revision):
+    def __init__(self, comp, settings, runner, clock, sleep, recorder, revision, kill=None, transport=None):
         self.comp, self.settings = comp, settings
         self.runner, self.clock, self.sleep = runner, clock, sleep
         self.recorder, self.revision = recorder, revision
+        self.kill, self.transport = kill, transport
 
-    def cli(self, scenario, step, args, timeout=120):
+    def check_kill(self, what):
+        """Raise fence.Stopped unless the kill switch is confirmed released. Without a
+        kill switch nothing is sent (fail closed)."""
+        if self.kill is None:
+            raise fence.Stopped(f"no kill switch configured; stopped before {what}")
+        self.kill.check(what)
+
+    def child(self, argv, timeout, what):
+        """Run one controller CLI child after the kill switch check: no stdin, a
+        timeout, no TLS-skip environment switches."""
+        self.check_kill(what)
+        return self.runner(argv, capture_output=True, text=True, timeout=timeout,
+                           stdin=subprocess.DEVNULL, env=cell.cli_env())
+
+    def guarded_runner(self, what):
+        """A runner for cell.py helpers (which add the same child settings through
+        cell.run_cli) that checks the kill switch first."""
+        def run(argv, **kw):
+            self.check_kill(what)
+            return self.runner(argv, **kw)
+        return run
+
+    def cli(self, scenario, step, args, timeout=120, prefix=None):
         """Run one controller CLI call, record it, and return (ok, stdout)."""
-        argv = list(self.comp["controller_cli"]) + list(args)
+        argv = list(prefix or self.comp["controller_cli"]) + list(args)
         t0 = self.clock()
         try:
-            r = self.runner(argv, capture_output=True, text=True, timeout=timeout)
+            r = self.child(argv, timeout, what=f"{scenario}/{step}")
             ok, out, err = r.returncode == 0, r.stdout or "", r.stderr or ""
         except subprocess.TimeoutExpired:
             ok, out, err = False, "", f"timed out after {timeout}s"
@@ -211,21 +275,16 @@ class Context:
 
     def record(self, scenario, step, ok, ms, detail=""):
         return self.recorder.add({"revision": self.revision, "scenario": scenario, "step": step,
-                                  "ok": bool(ok), "ms": int(ms), "detail": _clip(detail)})
-
-
-def enrolled_stewards(rows, load_tenant):
-    """Steward IDs of virtual stewards enrolled in the load tenant, in name order."""
-    return [r["steward_id"] for r in sorted(rows, key=lambda r: r["name"])
-            if r.get("steward_id") and r.get("tenant_id") == load_tenant]
+                                  "ok": bool(ok), "ms": int(ms), "detail": _clip(redact(detail))})
 
 
 def scenario_api_reads(ctx, stewards, cycle_no):
-    ctx.cli("api_reads", "steward_status_selector", ["steward", "status", ctx.settings["job_selector"], "--json"])
+    if not stewards:
+        return
+    ctx.cli("api_reads", "steward_status_selector", ["steward", "status", fence.target_selector(stewards), "--json"])
     ctx.cli("api_reads", "steward_list", ["steward", "list"])
-    if stewards:
-        sid = stewards[cycle_no % len(stewards)]
-        ctx.cli("api_reads", "steward_dna", ["steward", "dna", f"id:{sid}", "--json"])
+    sid = stewards[cycle_no % len(stewards)]
+    ctx.cli("api_reads", "steward_dna", ["steward", "dna", f"id:{sid}", "--json"])
 
 
 def render_config(steward_id, base_path, file_name, marker):
@@ -250,7 +309,7 @@ def render_config(steward_id, base_path, file_name, marker):
 def scenario_config_push(ctx, stewards, cycle_no):
     cp = ctx.settings["config_push"]
     if not stewards:
-        ctx.record("config_push", "upload", False, 0, "no enrolled virtual stewards")
+        ctx.record("config_push", "upload", False, 0, "no target stewards confirmed in the load tenant")
         return
     marker = f"cfgms-load {ctx.revision} cycle {cycle_no}"
     with tempfile.TemporaryDirectory(prefix="cfgms-load-") as d:
@@ -261,12 +320,22 @@ def scenario_config_push(ctx, stewards, cycle_no):
             ctx.cli("config_push", "upload", ["config", "upload", path, "--steward", sid, "--json"])
     t0 = ctx.clock()
     ok, out = ctx.cli("config_push", "job_submit",
-                      ["job", "submit", "--selector", ctx.settings["job_selector"],
+                      ["job", "submit", "--selector", fence.target_selector(stewards),
                        "--batch-size", str(cp["batch_size"])])
     m = JOB_ID_RE.search(out) if ok else None
     if not m:
         if ok:
             ctx.record("config_push", "job", False, 0, "job submit printed no job ID")
+        return
+    count = job_target_count(out)
+    if count != len(stewards):
+        # The id selector names exactly the fenced stewards. A missing, unreadable or
+        # different count means the job cannot be shown to match the fence, so it is
+        # not followed or counted as a sample (fail closed). The submitted job is not
+        # cancelled: the product has no cancel for batch jobs.
+        seen = "an unreadable target count" if count is None else f"{count} stewards"
+        ctx.record("config_push", "job", False, 0,
+                   f"job targets {seen}, the fence confirmed {len(stewards)}")
         return
     job_id, status, out, last_err = m.group(1), "", "", ""
     deadline = t0 + cp["timeout_seconds"]
@@ -278,8 +347,8 @@ def scenario_config_push(ctx, stewards, cycle_no):
         # A status poll that times out or cannot run is not the job's result: keep
         # polling until the job's own deadline, and never past it.
         try:
-            r = ctx.runner(list(ctx.comp["controller_cli"]) + ["job", "status", job_id],
-                           capture_output=True, text=True, timeout=max(1, min(120, int(remaining))))
+            r = ctx.child(list(ctx.comp["controller_cli"]) + ["job", "status", job_id],
+                          max(1, min(120, int(remaining))), "config_push/job_status")
         except subprocess.TimeoutExpired:
             last_err = "a status poll timed out"
             continue
@@ -305,29 +374,53 @@ def scenario_config_push(ctx, stewards, cycle_no):
                    f"job not finished after {cp['timeout_seconds']}s (last status {status or 'unknown'}){why}")
 
 
-RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push}
+RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push, **scenarios.RUNNERS}
+
+
+def fenced_targets(ctx, rows):
+    """The target fence (fence.confirmed_targets) with the controller's view read in
+    one CLI call for exactly the candidate IDs. A failed confirmation is recorded as
+    cell/targets and gives no targets."""
+    def confirm(ids):
+        return cell.controller_stewards(ctx.comp, fence.target_selector(ids), ctx.guarded_runner("cell/targets"))
+    targets, err = fence.confirmed_targets(ctx.comp, rows, confirm)
+    if err:
+        ctx.record("cell", "targets", False, 0, err)
+    return targets
 
 
 def run_cycle(comp, settings, cycle_no, runner=subprocess.run, clock=time.monotonic,
-              sleep=time.sleep, recorder=None, rows=None):
+              sleep=time.sleep, recorder=None, rows=None, transport=None):
     """One pass over the enabled scenarios. A scenario that raises is recorded as a
-    failed "error" step and the next scenario still runs."""
+    failed "error" step and the next scenario still runs. An engaged or unreadable
+    kill switch ends the cycle, recorded once as cell/kill_switch."""
     recorder = recorder or Recorder(settings["results_dir"])
-    ctx = Context(comp, settings, runner, clock, sleep, recorder, read_revision(settings["revision_file"]))
-    if rows is None:
-        try:
-            rows = cell.status(comp, cell.Podman())["virtual"]
-        except Exception as e:  # noqa: BLE001  (podman unavailable is recorded, not fatal)
-            ctx.record("cell", "status", False, 0, f"cannot read the cell: {e}")
-            rows = []
-    stewards = enrolled_stewards(rows, comp["load_tenant"])
-    for name in settings["scenarios"]:
-        try:
-            RUNNERS[name](ctx, stewards, cycle_no)
-        except Exception as e:  # noqa: BLE001
-            # If the results file itself cannot be written, this raises OSError out of
-            # the cycle; run() reports it and keeps looping.
-            ctx.record(name, "error", False, 0, f"{type(e).__name__}: {e}")
+    ctx = Context(comp, settings, runner, clock, sleep, recorder, read_revision(settings["revision_file"]),
+                  kill=fence.KillGuard(settings["kill_switch"]), transport=transport)
+    try:
+        ctx.check_kill("the cycle")
+        if rows is None:
+            try:
+                rows = cell.status(comp, cell.Podman())["virtual"]
+            except Exception as e:  # noqa: BLE001  (podman unavailable is recorded, not fatal)
+                ctx.record("cell", "status", False, 0, f"cannot read the cell: {e}")
+                rows = []
+        stewards = fenced_targets(ctx, rows)
+        if not stewards:
+            # An empty fence means no action at all, in every scenario.
+            ctx.record("cell", "no_targets", False, 0, "no target stewards confirmed in the load tenant")
+            return ctx.revision
+        for name in settings["scenarios"]:
+            try:
+                RUNNERS[name](ctx, stewards, cycle_no)
+            except fence.Stopped:
+                raise
+            except Exception as e:  # noqa: BLE001
+                # If the results file itself cannot be written, this raises OSError out of
+                # the cycle; run() reports it and keeps looping.
+                ctx.record(name, "error", False, 0, f"{type(e).__name__}: {e}")
+    except fence.Stopped as e:
+        ctx.record("cell", "kill_switch", False, 0, str(e))
     return ctx.revision
 
 
@@ -399,7 +492,7 @@ def summarize(rows, now=None):
 
 OK, REGRESSION, INSUFFICIENT = "ok", "regression", "insufficient"
 # Steps the driver records only on failure (besides every "<scenario>/error").
-FAILURE_ONLY_STEPS = {"cell/status"}
+FAILURE_ONLY_STEPS = {"cell/status", "cell/targets", "cell/kill_switch", "cell/no_targets"}
 
 
 def compare(summary, last, thresholds, baseline=None, candidate=None):
