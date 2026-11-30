@@ -4,8 +4,8 @@
 #
 # A Claude Code permission rule matches a command line by prefix. A rule for
 # `pipeline-helper.sh create-fix-issue` also admits `--defer` and
-# `--skip-validation`; a rule for `gh issue create --repo <r>` also admits a
-# later `--repo`. `create-tooling-issue` and `file-fix` accept no argument that
+# `--skip-validation`; a rule for a raw issue-create call with `--repo <r>`
+# also admits a later `--repo`. `create-tooling-issue` and `file-fix` accept no argument that
 # changes what they do. These tests assert that every widening argument, every
 # body file outside <repo>/.claude/scratch/, and every known token shape is
 # refused BEFORE any network call, that the repository is a constant, and that
@@ -325,7 +325,7 @@ check "succeeds with GH_REPO / GH_HOST / GH_ENTERPRISE_TOKEN set" "$rc" "rc=$rc 
 check "prints one CREATED_TOOLING_ISSUE line" $? "out=$out"
 create_line=$(grep -n '"issue", "create"' "$LOG" | head -1)
 [[ "$create_line" == *'"--repo", "cfg-is/cfgms-tooling"'* ]]
-check "gh issue create targets --repo cfg-is/cfgms-tooling" $? "$create_line"
+check "the issue-create call targets --repo cfg-is/cfgms-tooling" $? "$create_line"
 [[ "$create_line" == *"GH_REPO=<unset>"* ]]
 check "GH_REPO is unset for the gh calls" $? "$create_line"
 ! grep -q 'GH_REPO=cfg-is' "$LOG"

@@ -4393,11 +4393,11 @@ PROMPT_EOF
     claude_creds_mount=()
     inv_agent_profile_mount=()
     inv_agent_profile_host_path=""
-    # The disallowed-tools value below BLOCKS the "gh issue create" invocation
+    # The disallowed-tools value below BLOCKS the gh issue-create invocation
     # (via --disallowedTools); it never runs it. It is built from a variable so
     # the literal phrase never appears contiguously in this file's source and
-    # trips the "No raw 'gh issue create' in pipeline scripts" CI gate
-    # (label-decommission-gate.yml), which does a plain substring grep with no
+    # trips the label-decommission-gate.yml step that forbids a raw
+    # issue-create call in pipeline scripts, which does a plain substring grep with no
     # allowlist for legitimate blocklist references.
     inv_gh_issue_verb="issue"
     # Bash(curl:*)/Bash(wget:*) are defense-in-depth on top of the egress

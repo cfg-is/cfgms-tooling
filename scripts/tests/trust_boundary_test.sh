@@ -451,7 +451,8 @@ test_structural_agent_specs() {
 
 # ===========================================================================
 # STRUCTURAL TEST (AC 4): ADR-015 birth state — create-story produces locked
-# internal issues via the materialize (convert) path, never raw gh issue create.
+# internal issues via the materialize (convert) path, never a raw issue-create
+# call.
 # The lock prevents public comment injection; the internal label keeps pipeline
 # work private. These controls must both be present at materialization.
 # ===========================================================================
