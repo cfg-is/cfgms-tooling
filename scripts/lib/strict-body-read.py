@@ -16,6 +16,13 @@ verb, scratch, rel, dst, limit, shown = sys.argv[1], sys.argv[2], sys.argv[3], s
 def refuse(why):
     print(f"ERROR: {verb} refused — body_file {why}: {shown}")
     sys.exit(1)
+# The walk needs O_DIRECTORY, O_NOFOLLOW and dir_fd opens. Native Windows Python
+# has none of them, and a read without them could follow a symbolic link swapped
+# in after the caller resolved the path, so such a host refuses plainly instead.
+if not (hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW") and os.open in os.supports_dir_fd):
+    print(f"ERROR: {verb} refused — this host's Python cannot open files without following "
+          f"symbolic links (no O_NOFOLLOW/dir_fd, e.g. native Windows); file from a Linux or macOS host")
+    sys.exit(1)
 dflags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 fflags = os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | getattr(os, "O_NOCTTY", 0)
 parts = rel.split("/")
