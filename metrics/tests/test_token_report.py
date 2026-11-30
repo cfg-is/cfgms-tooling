@@ -237,7 +237,7 @@ class TestNestedTranscripts(unittest.TestCase):
     """Subagent and workflow transcripts live under <session>/subagents/.
 
     A top-level-only glob silently reports zero subagent spend, which on the
-    real corpus hid every BA, tech-lead, and reviewer call.
+    real corpus hid every planning and reviewer call.
     """
 
     def _corpus(self) -> Path:
@@ -690,7 +690,7 @@ class TestNestedAgentSpawns(unittest.TestCase):
         rows = [
             assistant_row("req_main", timestamp="2026-07-28T10:01:00.000Z"),
             *agent_spawn_rows(
-                "toolu_tl", "tech-lead", "aaa111", "2026-07-28T10:02:00.000Z",
+                "toolu_tl", "techlead", "aaa111", "2026-07-28T10:02:00.000Z",
                 description="Draft tech notes for 3053",
             ),
             *agent_spawn_rows(
@@ -744,7 +744,7 @@ class TestNestedAgentSpawns(unittest.TestCase):
         spawns = extract_agent_spawns(root / "-workspace" / "cycle-session.jsonl")
         self.assertEqual(
             [(s["role"], s["agent_id"]) for s in spawns],
-            [("tech-lead", "aaa111"), ("business-analyst", "bbb222")],
+            [("techlead", "aaa111"), ("business-analyst", "bbb222")],
         )
 
     def test_skill_fork_records_the_skill_as_the_role(self):
@@ -782,14 +782,14 @@ class TestNestedAgentSpawns(unittest.TestCase):
         correlate_cycle_manifest(manifest_path, [root], Pricing.load())
         result = json.loads(manifest_path.read_text())
         roles = [a["role"] for a in result["agents"]]
-        self.assertEqual(roles, ["tech-lead", "business-analyst"])
-        tech_lead = result["agents"][0]
-        self.assertEqual(tech_lead["agent_id"], "aaa111")
-        self.assertEqual(tech_lead["model"], "claude-sonnet-5")
-        self.assertEqual(tech_lead["calls"], 1)
+        self.assertEqual(roles, ["techlead", "business-analyst"])
+        techlead = result["agents"][0]
+        self.assertEqual(techlead["agent_id"], "aaa111")
+        self.assertEqual(techlead["model"], "claude-sonnet-5")
+        self.assertEqual(techlead["calls"], 1)
         # Measured from the nested transcript's own usage rows: the Tech Lead
         # fixture spends 5x the BA's input tokens, so its cost must be larger.
-        self.assertGreater(tech_lead["cost_usd"], result["agents"][1]["cost_usd"])
+        self.assertGreater(techlead["cost_usd"], result["agents"][1]["cost_usd"])
 
     def test_agent_is_attributed_to_the_step_that_spawned_it(self):
         root = self._corpus()

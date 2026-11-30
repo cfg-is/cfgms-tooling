@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # rebase-pr.sh — rebase a PR against origin/develop in a fresh /tmp clone.
 #
-# Wraps the cd/rm/git clone/git rebase recipe so /po cron does not hang on
+# Wraps the cd/rm/git clone/git rebase recipe so an /orc cycle does not hang on
 # unallowlisted compound commands. Per memory feedback_rebase_via_fresh_clone.md:
 # always rebase via a fresh clone — never touch the agent's worktree.
 #

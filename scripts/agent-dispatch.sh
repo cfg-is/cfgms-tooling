@@ -741,7 +741,7 @@ restrict_to_owner() {
 #   "Ignoring N permissions.allow entries from .claude/settings.json:
 #    this workspace has not been trusted"
 # and runs with its entire allowlist discarded, so routine calls hit the
-# permission classifier. The interactive paths (launch-interactive, po-live)
+# permission classifier. The interactive paths (live, launch-interactive)
 # never showed the symptom because they mount the host's real ~/.claude.json,
 # which already carries the trust entry.
 #
@@ -857,7 +857,7 @@ sanitize_branch() {
 
 # _review_refusal_hint <reason>
 #   Static reason -> recovery-hint lookup for review-pr's REVIEW_REFUSED
-#   output. Keeping this table in code (not in dispatch.md/po.md prose) means
+#   output. Keeping this table in code (not in dispatch.md/orc.md prose) means
 #   the explanation ships in the same line the caller already has to read to
 #   decide what to do next — no standing doc token cost paid every cycle for
 #   refusals that mostly don't happen — and it can't drift out of sync with
@@ -1532,7 +1532,7 @@ _branch_author_gate() {
 # Gate on credential availability before launching any agent container.
 #
 # Agent containers bind-mount the host's live ~/.claude/.credentials.json
-# (see the launch paths) — the same file the host and po-live use. They track
+# (see the launch paths) — the same file the host and the live sessions use. They track
 # host token rotations live and refresh the token in place, exactly like an
 # interactive session. So a LOW or even EXPIRED token is NOT a launch blocker:
 # the agent's entrypoint refreshes it on startup and stays current thereafter.
@@ -2393,7 +2393,6 @@ Commands:
   fsm-status [--json]                       List FSM supervisor runs and their states
                                             (dev/fix/resolve work starts only via po-act.sh)
   live            <BRANCH|NUM>               Drop into live Claude session (branch name or issue number)
-  po-live         [PO_ARGS...]               Drop into live Claude session pre-seeded with /po <args> (intent capture, planning team, etc.)
   launch-interactive <BRANCH>               Print docker run command for interactive session
   wait-for-auth   <NUM> [NUM...]            (deprecated, no-op) Legacy auth polling
   wait-for-auth   --container <NAME> [...]  (deprecated, no-op) Legacy auth polling
@@ -2501,9 +2500,9 @@ cleanup_container_class() {
 
 # cleanup_clone_owner <clone dir basename>
 # Inverse of cleanup_container_class: prints "<class>\t<container name>\t<num>"
-# for a clone directory a reaper owns, or returns 1 for any other name (po-live,
-# anything hand-made). Driven by the same CLEANUP_CLASSES rows, so a class added
-# there gets orphan-clone coverage without a second list to keep in step.
+# for a clone directory a reaper owns, or returns 1 for any other name (a
+# po-live clone left from the removed subcommand, anything hand-made).
+# Driven by the same CLEANUP_CLASSES rows, so a class added there gets orphan-clone coverage without a second list to keep in step.
 cleanup_clone_owner() {
   local dir="$1" row class clone_prefix cname_prefix
   for row in "${CLEANUP_CLASSES[@]}"; do
@@ -2967,8 +2966,8 @@ case "$cmd" in
     # GH_TOKEN that implemented, validated, committed, pushed and opened its
     # own PR) is removed. Dev, fix-pr, resolve-conflict and branch work runs
     # under the FSM supervisor (scripts/fsm/supervisor.py, DESIGN.md), started
-    # only by po-act.sh. Interactive, po-live, review and investigator
-    # containers keep their own launch subcommands.
+    # only by po-act.sh. Interactive (live, launch-interactive), review
+    # and investigator containers keep their own launch subcommands.
     echo "LAUNCH_REMOVED:${cmd:-launch}: use po-act.sh dispatch <STORY> | dispatch --branch <BRANCH> [--issue N] | dispatch-fix <PR> | resolve-conflict <PR>"
     exit 2
     ;;
@@ -3071,180 +3070,6 @@ case "$cmd" in
       --entrypoint /bin/bash \
       cfg-agent:latest \
       -c "setup-env.sh && exec runuser -u agent -- claude --dangerously-skip-permissions"
-    ;;
-
-  po-live)
-    # Launch an interactive PO session in a docker container, pre-seeded with
-    # /po <args> so the conversation is already in role. All args are joined
-    # and passed as the initial prompt; e.g. `po-live intent certificate
-    # rotation` opens a session with first message `/po intent certificate
-    # rotation`. With no args the session opens at `/po` (dashboard).
-    #
-    # Interactive shell required: docker run -it needs a real TTY.
-    # If invoked from inside tmux and POLIVE_INNER is unset, this command
-    # splits a new pane to the right and re-invokes itself there with
-    # POLIVE_INNER=1 set, so the docker run lands in the new pane.
-    # If invoked outside tmux, the script refuses (the slash command should
-    # have detected this upfront and fallen back to /po).
-    if [[ -n "$TMUX" && -z "${POLIVE_INNER:-}" ]]; then
-      # Build the re-invocation as a single quoted command. Use printf %q to
-      # safely escape each arg (handles spaces, quotes, slashes in topics).
-      escaped=""
-      for a in "$@"; do
-        escaped+=" $(printf '%q' "$a")"
-      done
-      # `tmux split-window` exits 0 for *creating the pane*, not for the command
-      # inside it surviving. A pane whose command dies immediately is closed by
-      # tmux, so a failed launch used to report success with nothing running.
-      # Capture the pane id, keep a dead pane visible so its error survives, and
-      # verify the pane still exists before claiming the session started.
-      pane=$(tmux split-window -h -P -F '#{pane_id}' \
-        "POLIVE_INNER=1 $0 po-live${escaped}") || exit 1
-      tmux set-option -p -t "$pane" remain-on-exit on 2>/dev/null || true
-      sleep 2
-      if ! tmux list-panes -a -F '#{pane_id}' | grep -qx "$pane"; then
-        echo "ERROR: po-live pane exited immediately — the container never started." >&2
-        echo "       Re-run the inner path to see the failure:" >&2
-        echo "         POLIVE_INNER=1 $0 po-live${escaped}" >&2
-        exit 1
-      fi
-      exit 0
-    fi
-
-    if [[ -z "$TMUX" && -z "${POLIVE_INNER:-}" ]]; then
-      echo "ERROR: po-live requires an interactive tmux session (docker run -it needs a real TTY)." >&2
-      echo "       Run this command from a tmux pane, OR use /po inline if you can't open one." >&2
-      exit 1
-    fi
-
-    args="$*"
-    container_name="cfg-agent-live-po"
-    clone_dir="${WORKTREE_BASE}/po-live"
-    github_url=$(git -C "$REPO_ROOT" remote get-url origin)
-
-    # Reuse or create the shared po-live clone (PO sessions don't edit code,
-    # so a single shared workspace on develop is fine).
-    if [[ -d "$clone_dir" ]]; then
-      echo "Clone already exists at ${clone_dir}, reusing"
-    else
-      trap "rm -rf '$clone_dir'" ERR
-      git clone --local --branch develop "$REPO_ROOT" "$clone_dir"
-      init_tooling_submodule "$clone_dir"
-      cd "$clone_dir"
-      git remote set-url origin "$github_url"
-      sync_to_remote_develop
-      trap - ERR
-    fi
-
-    real_path=$(realpath "$clone_dir")
-    gh_token=$(gh auth token)
-
-    # Remove stale container with the same name (only one PO live at a time)
-    docker rm -f "$container_name" 2>/dev/null || true
-
-    # Fresh /po sessions (i.e. NOT --resume/--continue) always start on a clean,
-    # up-to-date develop so a stale branch left by a prior session can't leak in.
-    # Any uncommitted work is stashed, not discarded (committed work is already
-    # safe on its own branch). This runs only after the old container is gone,
-    # so we never mutate the shared clone underneath a live session.
-    if [[ "${1:-}" != "--resume" && "${1:-}" != "--continue" ]]; then
-      echo "Refreshing po-live workspace to a clean, up-to-date develop..."
-      git -C "$clone_dir" fetch --quiet origin develop \
-        || echo "  ! warning: fetch of origin/develop failed; refreshing against last-known origin/develop" >&2
-      # Clear skip-worktree / assume-unchanged before inspecting the tree.
-      # `.claude/tooling/devcontainer/scripts/setup-env.sh` marks `.mcp.json` skip-worktree so
-      # its per-container rewrite doesn't dirty every agent's clone. That hides
-      # the file from `status --porcelain`, so the stash below never fired and
-      # the checkout then refused with "local changes would be overwritten" —
-      # a silent, permanent break of every fresh po-live session. Clearing the
-      # bits first lets the existing stash-then-checkout path see the truth and
-      # preserve the content instead of discarding it.
-      # In `ls-files -v`, `S` marks skip-worktree and a LOWERCASE tag marks
-      # assume-unchanged; `H` is an ordinary cached file, so it must not match.
-      # The two --no-* flags MUST be separate invocations: passing both in one
-      # `update-index` call exits 0 and silently applies neither (verified —
-      # the S bit survives), which is exactly how this stayed broken.
-      git -C "$clone_dir" ls-files -v 2>/dev/null | awk '/^S / {print $2}' \
-        | xargs -r git -C "$clone_dir" update-index --no-skip-worktree || true
-      git -C "$clone_dir" ls-files -v 2>/dev/null | awk '/^[[:lower:]] / {print $2}' \
-        | xargs -r git -C "$clone_dir" update-index --no-assume-unchanged || true
-      if [[ -n "$(git -C "$clone_dir" status --porcelain 2>/dev/null)" ]]; then
-        stash_label="po-live-autobackup-$(date -u +%Y%m%dT%H%M%SZ)"
-        if git -C "$clone_dir" stash push -u -m "$stash_label" >/dev/null 2>&1; then
-          echo "  ! Stashed uncommitted changes as '${stash_label}'"
-          echo "    (recover with: git -C '${clone_dir}' stash list)"
-        else
-          echo "ERROR: could not stash uncommitted changes in ${clone_dir}; refusing to refresh to develop." >&2
-          echo "       Resolve manually (commit/stash/clean the clone), then relaunch." >&2
-          exit 1
-        fi
-      fi
-      git -C "$clone_dir" checkout -q -B develop origin/develop
-      init_tooling_submodule "$clone_dir"
-    fi
-
-    # Build the initial prompt without trailing space when args are empty.
-    # Trailing space leaves Claude's input box mid-word and shows the slash-
-    # command autocomplete dropdown instead of submitting on Enter.
-    # Resume mode: reattach to an existing Claude session in the same /workspace
-    # clone instead of seeding a fresh /po. These forward Claude's own flags:
-    #   --continue          -> claude --continue  (most recent session)
-    #   --resume            -> claude --continue  (bare: convenience alias)
-    #   --resume <session-id> -> claude --resume <session-id>  (that exact one)
-    # The session transcript persists on the host-mounted ~/.claude.
-    if [[ "${1:-}" == "--continue" ]]; then
-      claude_args=( --continue )
-      session_desc="continue last session"
-    elif [[ "${1:-}" == "--resume" ]]; then
-      if [[ -n "${2:-}" ]]; then
-        claude_args=( --resume "$2" )
-        session_desc="resume session ${2}"
-      else
-        claude_args=( --continue )
-        session_desc="resume last session"
-      fi
-    elif [[ -n "$args" ]]; then
-      claude_args=( --name "PO: ${args}" "/po ${args}" )
-      session_desc="/po ${args}"
-    else
-      claude_args=( --name "PO" "/po" )
-      session_desc="/po"
-    fi
-
-    gate_image_staleness_for_launch
-
-    echo "================================================"
-    echo " CFGMS PO Live Session"
-    echo " Session:        ${session_desc}"
-    echo " Clone:          ${real_path}"
-    echo "================================================"
-
-    host_claude_dir="$HOME/.claude"
-    host_claude_json="$HOME/.claude.json"
-
-    # Pass the resolved claude args via bash -c positional args ("$@") to avoid
-    # shell-quote escaping pain when args contain special characters.
-    exec "${CFGMS_CONTAINER_RUN[@]}" -it --rm \
-      --name "$container_name" \
-      --label "cfg-agent=true" \
-      --label "mode=po-live" \
-      --memory=4g \
-      --cpus=4 \
-      -v "${real_path}:/workspace" \
-      -v "${host_claude_dir}:/home/agent/.claude" \
-      -v "${host_claude_json}:/home/agent/.claude.json" \
-      -v "${REPO_ROOT}/.claude/tooling/devcontainer/scripts/setup-env.sh:/usr/local/bin/setup-env.sh:ro" \
-      -v "cfgms-go-build-cache:/home/agent/.cache/go-build" \
-      -v "cfgms-go-mod-cache:/home/agent/go/pkg/mod" \
-      -e "GH_TOKEN=${gh_token}" \
-      -e "GOMODCACHE=/home/agent/go/pkg/mod" \
-      -e "GOFLAGS=-modcacherw" \
-      --cap-add NET_ADMIN \
-      --entrypoint /bin/bash \
-      cfg-agent:latest \
-      -c 'setup-env.sh && exec runuser -u agent -- claude --dangerously-skip-permissions "$@"' \
-      _ \
-      "${claude_args[@]}"
     ;;
 
   launch-interactive)
@@ -3735,7 +3560,7 @@ PYEOF
     # Dispatch a headless Acceptance Reviewer for an open PR. Non-blocking:
     # returns immediately after `docker run -d`; the container does the review
     # and exits when done. Replaces the inline subagent spawn that was hanging
-    # on per-tool approval prompts in the host /po cron session.
+    # on per-tool approval prompts in a host orchestrator session.
     # --force re-reviews a PR whose head has not moved since the last review.
     # Legitimate when the *criteria* changed rather than the code (e.g. a story's
     # AC was amended), which the staleness guard below cannot detect.

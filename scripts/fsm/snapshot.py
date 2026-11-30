@@ -72,6 +72,15 @@ PROTECTED_GLOBS = (
     "docs/CODEOWNERS",
 )
 
+#: The only protected paths that an owner run's `## Files In Scope` section
+#: can unlock (design §7): the repository-root dependency manifests, exact
+#: paths. A dependency-bump issue lists them there. Every other protected path
+#: (`.claude/**`, `.github/**`, `Makefile`, `scripts/complexity/**`, the gate
+#: scripts) is unlocked only by `## Protected Paths`. Files In Scope is in
+#: every fix issue, also one that began as an owner's own follow-up draft, so
+#: an owner must not be able to change the rules it runs under through it.
+FILES_IN_SCOPE_UNLOCKS = ("go.mod", "go.sum", "web/package.json", "web/package-lock.json")
+
 #: Root of the Makefile target graph whose recipes name gate scripts: the
 #: target the validator runs (it reaches test-commit and everything else).
 GATE_ROOTS = ("test-agent-complete",)
@@ -429,15 +438,25 @@ def _symlink_escapes(link_path, target):
     return bool(parts) and parts[0] == ".git"
 
 
-def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS):
+#: The violation text for a protected path the allowlist does not name. A
+#: story run reads the allowlist from Files In Scope; an epic run passes its
+#: own text (`epic.PROTECTED_REASON`).
+PROTECTED_REASON = "protected path not listed in the story's Files In Scope"
+
+
+def normalize_allow_path(path):
+    """An allowlist entry as `filter_entries` compares it: stripped, with each
+    leading `./` removed (`./go.mod` is `go.mod`)."""
+    a = (path or "").strip()
+    while a.startswith("./"):
+        a = a[2:]
+    return a
+
+
+def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS,
+                   protected_reason=PROTECTED_REASON):
     """§6.2 filters. Returns a list of Violation."""
-    allow = set()
-    for a in allowlist:
-        a = (a or "").strip()
-        while a.startswith("./"):
-            a = a[2:]
-        if a:
-            allow.add(a)
+    allow = {a for a in (normalize_allow_path(x) for x in allowlist) if a}
     violations = []
     for e in entries:
         p = e.path
@@ -457,7 +476,7 @@ def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS):
             violations.append(Violation(p, "credential-like file name"))
             continue
         if is_protected(p, protected) and p not in allow:
-            violations.append(Violation(p, "protected path not listed in the story's Files In Scope"))
+            violations.append(Violation(p, protected_reason))
     return violations
 
 
@@ -499,11 +518,11 @@ def changed_bytes(repo, entries):
 
 
 def snapshot(repo, run_path, workspace, base_tree, allowlist=(), extra_protected=(),
-             max_changed=DEFAULT_MAX_CHANGED_BYTES, **caps):
+             max_changed=DEFAULT_MAX_CHANGED_BYTES, protected_reason=PROTECTED_REASON, **caps):
     tree, info = build_tree(repo, run_path, workspace, base_tree, **caps)
     entries = diff_entries(repo, base_tree, tree)
     protected = tuple(PROTECTED_GLOBS) + tuple(extra_protected)
-    violations = filter_entries(repo, entries, allowlist, protected)
+    violations = filter_entries(repo, entries, allowlist, protected, protected_reason)
     for p in info["oversize"]:
         violations.append(Violation(p, "file at or above the per-file size cap (left out)"))
     for p, kind in info["specials"]:

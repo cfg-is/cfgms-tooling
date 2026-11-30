@@ -7,6 +7,18 @@ printf '{"tool":"pipeline-helper","argv":%s}\n' "$(python3 -c 'import json,sys;p
 # FSM_FAKE_HANG=<subcommand>: that call does not answer (the test sets a short
 # CFGMS_FSM_SCRIPT_TIMEOUT_SECS). exec: the caller's kill stops the sleep too.
 [[ -n "${FSM_FAKE_HANG:-}" && "${FSM_FAKE_HANG}" == "$1" ]] && exec sleep 30
+if [[ "$1" == create-* ]]; then
+  # FSM_FAKE_HELPER_KILL_ON=N: the Nth create-* call SIGKILLs its caller (the
+  # supervisor) before doing anything: a crash between two filings.
+  if [[ -n "${FSM_FAKE_HELPER_KILL_ON:-}" ]]; then
+    f="${FSM_FAKE_STATE:-/nonexistent}/helper-create-calls" n=0
+    mkdir -p "$(dirname "$f")"; [[ -f "$f" ]] && n=$(cat "$f"); n=$((n + 1)); echo "$n" > "$f"
+    if [[ "$n" -eq "$FSM_FAKE_HELPER_KILL_ON" ]]; then kill -KILL "$PPID"; exit 1; fi
+  fi
+  # FSM_FAKE_REAL_HELPER=<path>: create-* runs the real pipeline-helper.sh
+  # (a directory copy), which reaches GitHub only through the fake gh on PATH.
+  [[ -n "${FSM_FAKE_REAL_HELPER:-}" ]] && exec bash "$FSM_FAKE_REAL_HELPER" "$@"
+fi
 held() {
   if [[ -n "${FSM_FAKE_LEASE_HELD_CALLS:-}" ]]; then
     local f="${FSM_FAKE_STATE:-/nonexistent}/lease-status-calls" n=0

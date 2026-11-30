@@ -3,7 +3,7 @@
 Development tooling for [cfgms](https://github.com/cfg-is/cfgms). It is not
 part of the cfgms product.
 
-- `scripts/`: the autonomous pipeline (dispatch, PO helpers, watcher, board helpers)
+- `scripts/`: the autonomous pipeline (owner runs, `/orc` helpers, watcher, board helpers)
 - `devcontainer/`: the isolated agent image and its entrypoints
 - `security-review/`: the multi-lane security-review harness
 - `metrics/`, `bench/`: usage reporting and agent model benchmarks

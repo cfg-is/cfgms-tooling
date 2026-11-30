@@ -71,7 +71,7 @@ cred_mount='.claude/.credentials.json:/home/agent/.claude/.credentials.json'
 # agent_token_args (agent_token.test.sh covers its behaviour); every headless
 # launch site splices AGENT_CRED_ARGS / the investigator arrays instead.
 fallback_count=$(grep -c "$cred_mount" "$DISPATCH")
-check_contains "agent-dispatch.sh keeps the file mount only in agent_token_args and the (superseded) po-live path" \
+check_contains "agent-dispatch.sh keeps the file mount in agent_token_args" \
   "$(( fallback_count >= 1 ? 1 : 0 ))" "1"
 splice_count=$(grep -c 'AGENT_CRED_ARGS\[@\]' "$DISPATCH")
 check_contains "agent-dispatch.sh splices AGENT_CRED_ARGS at launch-interactive/review-pr" \
