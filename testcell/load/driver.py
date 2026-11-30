@@ -223,6 +223,9 @@ def load_settings(comp):
     s["data_lost_revisions"] = raw.get("data_lost_revisions", 3)
     if not _int_in(s["data_lost_revisions"], 1, 100):
         raise cell.CompositionError("load.data_lost_revisions must be an integer from 1 to 100")
+    s["data_lost_days"] = raw.get("data_lost_days", 7)
+    if not _int_in(s["data_lost_days"], 1, 90):
+        raise cell.CompositionError("load.data_lost_days must be an integer from 1 to 90")
     s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
     return s
 
@@ -669,6 +672,7 @@ def prometheus_compare(settings, candidate, prom=None, at=None):
                            revision=running, store=baseline.BaselineStore(cfg.baselines_path),
                            cell=cfg.cell, excluded=set(state["no_retry"]), kill_switch=killed, at=at,
                            lost_within=settings["data_lost_revisions"],
+                           lost_days=settings["data_lost_days"],
                            running_since=_epoch(state["running"].get("controller", {}).get("since")))
     verdict, reasons = baseline.verdict(run)
     return verdict, reasons, baseline.findings(run), run

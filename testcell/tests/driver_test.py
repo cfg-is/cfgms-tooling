@@ -11,6 +11,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -912,6 +913,28 @@ class PrometheusCompareTests(unittest.TestCase):
         rc, out, _ = self.compare("--alert")
         self.assertEqual(rc, 4, out)
         self.assertIn("not written", out)
+
+    def test_data_lost_time_bound_comes_from_the_composition(self):
+        self.deploy(RA, 500, 28)
+        self.answer(10)
+        self.compare()
+        store = Path(os.path.join(self.tc_dir, "baselines.jsonl"))
+        two_days_ago = time.time() - 2 * 86400
+        recs = [json.loads(ln) for ln in store.read_text().splitlines()]
+        store.write_text("".join(json.dumps({**r, "at": two_days_ago}) + "\n" for r in recs))
+        self.deploy(RB, 500, 29)
+        q = next(q for q in self.loads if q.name == "load.config_convergence_p95")
+        self.srv.vector(q.render({"job": "j", "window": "15m"}))
+        self.assertIn("LOAD SERIES data_lost load.config_convergence_p95@", self.compare()[1], "within 7 days")
+        Path(self.cpath).write_text(json.dumps(composition(
+            self.tmp, alert_sink=self.sink, testcell_config=self.tc_cfg, prometheus_compare="enforce",
+            data_lost_days=1)))
+        store.write_text("".join(json.dumps({**r, "at": two_days_ago}) + "\n" for r in recs))
+        self.assertIn("LOAD SERIES no_data load.config_convergence_p95@", self.compare()[1], "older than 1 day")
+        for bad in (0, 91):
+            with self.assertRaises(cell.CompositionError):
+                driver.load_settings(composition(self.tmp, data_lost_days=bad))
+        self.assertEqual(driver.load_settings(composition(self.tmp))["data_lost_days"], 7)
 
     def test_alert_without_a_sink_is_refused_at_load_time(self):
         Path(self.cpath).write_text(json.dumps(composition(

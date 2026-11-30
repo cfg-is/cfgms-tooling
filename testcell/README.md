@@ -194,16 +194,25 @@ commit is never stored under two names.
 `key`, `value` (a number or `null`), `promql` as run, `at`, `kill_switch` and
 `error`. Lines are only ever appended. Writers hold a lock on
 `baselines.jsonl.lock` and fsync each line. A torn or malformed line is
-skipped and reported by `baseline list` and by the compare. Only two commands
-rewrite the store, both atomically (temp file in the same directory, then
-`os.replace`) under the store's lock, and both refuse while the kill switch is
-engaged:
+skipped and reported by `baseline list` and by the compare. New store, sink
+and lock files are created 0600 (before this change: 0640), and appends refuse
+a symlink at the path. A file this account may write but not read is still
+appended to, without the torn-line check. Three commands rewrite the store, all
+atomically (temp file in the same directory, then `os.replace`, then a sync of
+the directory) under the store's lock. A temp file of that pattern older than
+an hour, left by a crash, is removed by the next rewrite. All three refuse
+while the cell config's kill switch (`<state_dir>/KILL`) is engaged. The
+testcell CLI reads only the cell config, so it does not see a different
+`load.kill_switch` path from a load composition: keep both on the same file.
 
 - `testcell baseline repair` moves every damaged line, with its line number,
   to `baselines.damaged.jsonl` (appended) and prints what it moved.
-- `testcell baseline prune --keep-days N` drops records older than N days,
-  keeping the newest usable record of every series and revision. It refuses a
-  store with damaged lines.
+- `testcell baseline prune --keep-days N` drops records older than N days.
+  For each series and revision it keeps the newest record of any kind, the
+  newest usable record and the newest flagged record, so a compare gives the
+  same verdict before and after. It refuses a store with damaged lines.
+- `testcell baseline accept --query <name@version> --revision <full revision>`
+  clears the regression flag (see Reference below).
 
 `key` is the series identity: `name@version` plus every parameter the query
 ran with except the revision (job, window, the `each` value). Only records with
@@ -222,8 +231,10 @@ memory, and appends one line per series (17 today). The measured cost is in
 - **Maturity.** A query is evaluated, recorded and judged only once its whole
   `window` lies after the running revision's start time (`since` in the deploy
   state). Before that its series are `not_mature`: nothing is recorded, and the
-  verdict is insufficient with the time left. A missing or future start time is
-  never mature.
+  verdict is insufficient with the time left. A missing start time ("no usable
+  start time") or a future one ("start time is in the future", a clock that
+  went backwards) is never mature. The not-mature reason is the only reason
+  line for those series.
 - **Reference.** For each series, the reference is the newest usable record of
   a revision other than the current one. A record is usable when it has a
   finite value, no error, was not recorded with the kill switch engaged, was
@@ -250,7 +261,10 @@ memory, and appends one line per series (17 today). The measured cost is in
 - **No data after usable data.** Status `data_lost`: the series has a usable
   record within the last N revisions recorded for it (N is the composition's
   `load.data_lost_revisions`, default 3; the current revision and no-retry
-  revisions count), and now returns nothing. So a rerun at the same revision,
+  revisions count) that is also not older than `load.data_lost_days` (default
+  7, range 1 to 90; the record's evaluation time counts), and now returns
+  nothing. The time bound matters without new deploys: a series that stopped
+  on the only running revision is `no_data` after 7 days. So a rerun at the same revision,
   or a rollback to the only revision that had data, is `data_lost` too. It
   raises a `warning` with `--alert` (in `enforce`) and makes the verdict
   insufficient: a lost signal is not proof that the revision is worse, but the

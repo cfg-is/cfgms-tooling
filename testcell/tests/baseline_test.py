@@ -9,11 +9,13 @@ import contextlib
 import io
 import json
 import math
+import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -42,6 +44,7 @@ def compare(*args, **kw):
 R0 = "0" * 39 + "a"
 R1 = "1" * 39 + "b"
 R2 = "2" * 39 + "c"
+RD = "3" * 39 + "d"
 
 PROMQL = 'histogram_quantile(0.95, sum by (le) (rate(cfgms_x_bucket{job="${job}"}[${window}])))'
 RENDERED = 'histogram_quantile(0.95, sum by (le) (rate(cfgms_x_bucket{job="j"}[5m])))'
@@ -71,8 +74,9 @@ class Base(unittest.TestCase):
         self.last = None
 
     def run_q(self, revision, q=None, params=PARAMS, store=None, **kw):
+        kw.setdefault("at", 1700000000)
         self.last = compare([q or lq()], self.prom, params, revision=revision, store=store or self.store,
-                            cell="c", at=1700000000, **kw)
+                            cell="c", **kw)
         return self.last
 
     def run_at(self, revision, value, q=None, **kw):
@@ -264,6 +268,59 @@ class CompareTest(Base):
         self.assertEqual(verdict(self.last)[0], INSUFFICIENT, "every series empty stays insufficient")
         self.assertEqual(self.run_at(revs[3], None, lost_within=5).status, "data_lost", "the bound is a parameter")
 
+    def test_data_lost_is_also_bounded_in_time(self):
+        day = 86400
+        self.run_at(R0, 10, at=self.T0)
+        # No new deploy: empty ticks at the same revision.
+        self.assertEqual(self.run_at(R0, None, at=self.T0 + 6 * day).status, "data_lost")
+        self.assertEqual(self.run_at(R0, None, at=self.T0 + 8 * day).status, "no_data",
+                         "older than 7 days: stopped")
+        self.assertEqual(self.run_at(R0, None, at=self.T0 + 8 * day, lost_days=9).status, "data_lost")
+
+    T0 = 1700000000
+
+    def _prune_keeps_the_verdict(self, shape):
+        """Build a store with shape(), then compare at the last revision on the
+        store and on a pruned copy: statuses, verdict and findings must match."""
+        shape()
+        pruned = BaselineStore(self.dir / "pruned.jsonl")
+        shutil.copy(self.store.path, pruned.path)
+        later = datetime.now(timezone.utc) + timedelta(days=37)  # every record is 30+ days old
+        self.assertGreater(pruned.prune(7, now=later), 0)
+        out = []
+        for store in (self.store, pruned):
+            run = self.run_q(RD, store=store, lost_days=90)
+            out.append(([c.status for c in run.comparisons], verdict(run)[0],
+                        [(f["kind"], f["baseline"]) for f in findings(run)]))
+            # the compare appended; drop that line again so the two runs see the same input
+            lines = store.path.read_text().splitlines()[:-1]
+            store.path.write_text("\n".join(lines) + "\n")
+        self.assertEqual(out[0], out[1])
+        return out[0]
+
+    def test_prune_keeps_the_revision_history_of_the_data_lost_bound(self):
+        def shape():
+            self.run_at(R0, 10)
+            for rev in (R1, R2, RD):
+                self.run_at(rev, None)
+                self.run_at(rev, None)
+        self.srv.vector(RENDERED)
+        self.assertEqual(self._prune_keeps_the_verdict(shape)[0], ["no_data"])
+
+    def test_prune_keeps_flagged_records(self):
+        def shape():
+            self.run_at(R0, 10)
+            self.run_at(R1, 1000)  # flagged
+            self.run_at(R1, None)  # a later empty tick of R1: the flagged record is not R1's newest
+            for rev in (R2, RD):
+                self.run_at(rev, None)
+                self.run_at(rev, None)
+        self.srv.vector(RENDERED)
+        self.assertEqual(self._prune_keeps_the_verdict(shape)[0], ["no_data"])
+        pruned = BaselineStore(self.dir / "pruned.jsonl")
+        self.assertEqual([(r["revision"], r["value"]) for r in pruned.records() if r.get("regression")],
+                         [(R1, 1000)], "the flag survives, so accept can still find it")
+
     def test_stopped_series_does_not_hold_the_verdict_insufficient(self):
         a = lq(name="load.a")
         b = lq(name="load.b", promql=PROMQL.replace("cfgms_x", "cfgms_y"))
@@ -362,11 +419,20 @@ class MaturityTest(Base):
         self.assertEqual(self.store.records()[-1]["revision"], R1)
 
     def test_missing_or_future_start_time_is_never_mature(self):
-        for since in (None, self.AT + 5):
+        for since, why in ((None, "no usable start time"), (self.AT + 5, "is in the future")):
             c = self.run_at(R1, 10, running_since=since)
             self.assertEqual((c.status, c.mature_in), ("not_mature", None))
-            self.assertIn("no usable start time", " ".join(verdict(self.last)[1]))
+            v, reasons = verdict(self.last)
+            self.assertEqual(v, INSUFFICIENT)
+            self.assertEqual(len(reasons), 1, "one reason line, not also 'no series could be compared'")
+            self.assertIn(why, reasons[0])
+        # A query without ${window} is mature at once, but never with a future start.
+        noq = lq(promql='sum(cfgms_x{job="${job}"})')
+        self.srv.vector('sum(cfgms_x{job="j"})', 1)
+        c = self.run_q(R1, q=noq, running_since=self.AT + 5).comparisons[0]
+        self.assertEqual((c.status, c.error), ("not_mature", "start time is in the future"))
         self.assertEqual(self.store.records(), [])
+        self.assertEqual(self.run_q(R1, q=noq, running_since=self.AT).comparisons[0].status, "no_baseline")
 
     def test_duration_parsing(self):
         self.assertEqual(baseline.duration_seconds("1h30m"), 5400)
@@ -685,6 +751,23 @@ class StoreTest(unittest.TestCase):
         self.assertEqual(kept, [(R0, 2), (R1, 5), (R2, 6)])
         self.assertEqual(self.store.reference("k", R2)["revision"], R1)
         self.assertEqual(self.store.prune(30, now=now), 0)
+
+    def test_a_rewrite_removes_stale_temp_files_of_its_own_pattern(self):
+        self.store.append(self.rec(R0, 1))
+        with self.path.open("ab") as f:
+            f.write(b"{torn\n")
+        stale = self.path.parent / f".{self.path.name}.crash1.tmp"
+        fresh = self.path.parent / f".{self.path.name}.inflight.tmp"
+        other = self.path.parent / ".alerts.jsonl.old.tmp"
+        for p in (stale, fresh, other):
+            p.write_text("partial")
+        two_hours_ago = time.time() - 7200
+        os.utime(stale, (two_hours_ago, two_hours_ago))
+        os.utime(other, (two_hours_ago, two_hours_ago))
+        self.assertEqual(self.store.repair(), [2])
+        self.assertFalse(stale.exists(), "left over from a crash: removed")
+        self.assertTrue(fresh.exists(), "younger than an hour: may belong to a running rewrite")
+        self.assertTrue(other.exists(), "another file's pattern: not ours")
 
     def test_prune_refuses_a_damaged_store(self):
         self.store.append(self.rec(R0, 1))

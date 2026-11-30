@@ -449,9 +449,9 @@ What the Prometheus part adds to the verdict in `enforce`:
 | Every series compared, none regressed | ok, if the steps are ok too |
 | Prometheus unreachable, or any query failed | insufficient (exit 4) |
 | Every series empty, or none has a reference yet | insufficient |
-| A series that had a value within its last `load.data_lost_revisions` recorded revisions (default 3) returns none (`data_lost`) | insufficient, and a `load-data-lost` warning |
+| A series that had a value within its last `load.data_lost_revisions` recorded revisions (default 3) and within `load.data_lost_days` (default 7) returns none (`data_lost`) | insufficient, and a `load-data-lost` warning |
 | A damaged line in `baselines.jsonl` | insufficient: the line may have been the only reference |
-| The kill switch engaged (testcell `state_dir/KILL` or `load.kill_switch`) | insufficient; values recorded and flagged |
+| The kill switch engaged (testcell `state_dir/KILL` or `load.kill_switch`; compare reads both) | insufficient; values recorded and flagged |
 | The step candidate is not the running revision (for example `--candidate` names an older one, or a prefix shorter than 7 characters) | insufficient: Prometheus measures only the running revision |
 | Not mature: less than the query's `window` has passed since the running revision started (deploy state `running.controller.since`), or the start time is missing or in the future | insufficient, with the time left; nothing is recorded for those series |
 | The Prometheus part fails while running: the testcell config is missing or refused, a query parameter is refused, the deploy state or the store cannot be read, or any other error | insufficient. testcell's own config and catalog errors are shown (they never echo the URL); any other failure is named by its exception type only |
@@ -462,7 +462,7 @@ alerted on its own, whatever the Prometheus part does. Exit 2 is only for errors
 when the composition is loaded, before anything is compared: the composition cannot
 be read or is invalid; `load` is missing or invalid (`prometheus_compare` not `off`,
 `measure` or `enforce`; `measure` or `enforce` without `testcell_config`;
-`data_lost_revisions` outside 1 to 100); `--baseline` or `--candidate` is not a
+`data_lost_revisions` outside 1 to 100; `data_lost_days` outside 1 to 90); `--baseline` or `--candidate` is not a
 revision; `--alert` without `load.alert_sink`.
 
 **Maturity.** No load query selects on the revision: a rate over `window` taken right
@@ -470,7 +470,9 @@ after a deploy is mostly the previous revision's traffic. So a series is evaluat
 recorded and judged only once `now - since >= window`, where `since` is the running
 revision's start time in the testcell deploy state. Before that it is `not_mature`:
 nothing is queried or recorded, `enforce` is insufficient with the seconds left, and
-`measure` prints a note. A missing, malformed or future start time is never mature.
+`measure` prints a note. A missing or malformed start time ("no usable start time")
+or a future one ("start time is in the future", a clock that went backwards) is never
+mature, and the not-mature reason is then the only reason line.
 The guard is only as good as `running.since`: it must be stamped when all controller
 nodes run the revision, not when the rollout starts, or a window that still holds the
 previous revision's traffic counts as mature. Today only `DeployState.set_running`
@@ -493,7 +495,7 @@ testcell baseline accept --query <name@version> --revision <full revision>
 
 It clears the flag on that query version's records at that revision, prints how many
 it changed, rewrites the store atomically under its lock, and refuses while the kill
-switch is engaged. A bare query name is refused with the versions found in the store,
+switch (testcell `<state_dir>/KILL`) is engaged. A bare query name is refused with the versions found in the store,
 a short revision is refused, and when nothing matched it exits 1.
 
 **Alert sink failures.** If `--alert` cannot write the sink (for example a directory
@@ -503,10 +505,12 @@ It never becomes 1, and never 0 because of the failure.
 
 **A series that stops.** A series counts as `data_lost` only while one of the last
 `load.data_lost_revisions` revisions recorded for it (default 3; the current revision
-and no-retry revisions count) had a value. After that it is `no_data`, reported but
-not insufficient on its own, so a scenario that was turned off, or a metric only a
-rolled-back revision had, stops holding the verdict at 4 after three revisions. If
-every series is empty, the verdict stays insufficient.
+and no-retry revisions count) had a value, and that value is not older than
+`load.data_lost_days` (default 7, range 1 to 90). After either bound it is `no_data`,
+reported but not insufficient on its own. So a scenario that was turned off, or a
+metric only a rolled-back revision had, stops holding the verdict at 4 after three
+revisions, and, with no new deploy at all (one revision, or flipping between a few),
+after seven days. If every series is empty, the verdict stays insufficient.
 
 **Repair and size.** One damaged line in `baselines.jsonl` makes every later `enforce`
 compare insufficient until it is repaired:
@@ -516,12 +520,18 @@ testcell baseline repair                  # damaged lines -> baselines.damaged.j
 testcell baseline prune --keep-days 30    # drop old records
 ```
 
-Both refuse while the kill switch is engaged and rewrite the store atomically (a temp
-file in the same directory, then `os.replace`) under the store's lock. `repair`
-appends each damaged line, with its line number, to `baselines.damaged.jsonl` and
-prints what it moved. `prune` refuses a store with damaged lines, and keeps the
-newest usable record of every series and revision whatever its age, so no reference
-and no `data_lost` bound is lost. The compare reads the store in one streamed pass and
+Both (and `accept`) refuse while the testcell kill switch (`<state_dir>/KILL`) is
+engaged; the testcell CLI does not read the load composition, so keep
+`load.kill_switch` on the same file. They rewrite the store atomically (a temp file in
+the same directory, `os.replace`, then a sync of the directory) under the store's
+lock; a temp file of that pattern older than an hour, left by a crash, is removed by
+the next rewrite. `repair` appends each damaged line, with its line number, to
+`baselines.damaged.jsonl` and prints what it moved. `prune` refuses a store with
+damaged lines. Whatever their age, it keeps for each series and revision the newest
+record of any kind (the revision history the `data_lost` bound counts), the newest
+usable record (the reference) and the newest flagged record, so a compare gives the
+same verdict and alerts before and after a prune. New store and sink files are
+created 0600 (before this change: 0640). The compare reads the store in one streamed pass and
 keeps only one record per series and revision in memory. Measured on this harness
 with 17 series and a new revision every 12 ticks: one month (146,880 lines, 61 MB) in
 0.56 s at 32 MiB peak RSS (reading the whole file into a list took 293 MiB); one year

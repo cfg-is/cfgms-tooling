@@ -195,10 +195,18 @@ def append_jsonl(path: str | os.PathLike, event: dict) -> None:
     line = json.dumps(event, sort_keys=True, separators=(",", ":")) + "\n"
     # O_NOFOLLOW: a symlink planted at the path is refused (OSError), never
     # followed to append somewhere else. A new file is created 0600.
-    fd = os.open(p, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    readable = True
+    try:
+        fd = os.open(p, os.O_RDWR | os.O_APPEND | os.O_CREAT | _O_NOFOLLOW, 0o600)
+    except PermissionError:
+        # A file this account may append to but not read: open write-only.
+        # The torn-last-line check needs a read, so it is skipped; a torn line
+        # may then get the new event glued on, and both lines read as damaged.
+        fd = os.open(p, os.O_WRONLY | os.O_APPEND | _O_NOFOLLOW)
+        readable = False
     try:
         size = os.fstat(fd).st_size
-        if size > 0:
+        if readable and size > 0:
             os.lseek(fd, size - 1, os.SEEK_SET)
             if os.read(fd, 1) != b"\n":
                 line = "\n" + line

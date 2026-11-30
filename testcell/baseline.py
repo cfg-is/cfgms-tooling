@@ -40,14 +40,16 @@ Compare rules (documented in the testcell README):
   kill_switch. No current value: data_lost when the series had a usable value
   within the last `lost_within` revisions recorded for it (default 3), the
   current one and no-retry revisions included (so a rerun at the same
-  revision, or a rollback to the only revision with data, is data_lost too);
-  no_data otherwise, also for a series that stopped longer ago than that.
+  revision, or a rollback to the only revision with data, is data_lost too),
+  and evaluated within the last `lost_days` days (default 7); no_data
+  otherwise, also for a series that stopped longer ago than either bound.
 
 The store is read in one streamed pass per compare (index()); memory grows
 with series x revisions, not with lines. `testcell baseline repair` moves
 damaged lines to <store>.damaged.jsonl; `testcell baseline prune` drops old
-records but keeps the newest usable record of each series and revision. Both
-rewrite the store atomically under its lock.
+records but keeps, per series and revision, the newest record of any kind, the
+newest usable one and the newest flagged one; `testcell baseline accept` clears
+a regression flag. All three rewrite the store atomically under its lock.
 
 Verdict (verdict()): regression when any series regressed (and the kill
 switch is released); otherwise insufficient when the kill switch is engaged,
@@ -90,6 +92,8 @@ FULL_REVISION_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 # Relative slack for the tolerance edge: 1.2 -> 1.5 with an allowance of 0.3
 # gives a delta of 0.30000000000000004 in binary floating point.
 EDGE_EPSILON = 1e-9
+# A rewrite's temp file older than this is left over from a crash.
+STALE_TMP_SECONDS = 3600
 
 
 def series_key(q: Query, params: dict) -> str:
@@ -188,7 +192,14 @@ class BaselineStore:
 
     def _rewrite(self, lines: list[bytes]) -> None:
         """Replace the store atomically: temp file in the same directory,
-        fsync, os.replace. The caller holds the store's lock."""
+        fsync, os.replace. The caller holds the store's lock. A temp file of
+        this pattern older than an hour is left over from a crash between
+        write and replace, and is removed first."""
+        prefix = f".{self.path.name}."
+        for old in self.path.parent.glob(prefix + "*.tmp"):
+            with contextlib.suppress(OSError):
+                if time.time() - old.lstat().st_mtime > STALE_TMP_SECONDS:
+                    old.unlink()
         fd, tmp = tempfile.mkstemp(dir=self.path.parent, prefix=f".{self.path.name}.", suffix=".tmp")
         try:
             with os.fdopen(fd, "wb") as f:
@@ -223,9 +234,11 @@ class BaselineStore:
             return [n for n, _ in moved]
 
     def prune(self, keep_days: int, now: datetime | None = None) -> int:
-        """Drop records older than keep_days, except the newest usable record
-        of each (series, revision), so every reference and every data-lost
-        bound survives. Refuses a store with damaged lines (repair it first).
+        """Drop records older than keep_days, except, for each (series,
+        revision), its newest record of any kind, its newest usable record and
+        its newest flagged (regression) record. So every reference, the
+        revision history the data-lost bound counts, and every flag survive,
+        and a compare gives the same verdict before and after. Refuses a store with damaged lines (repair it first).
         Returns the number of records dropped."""
         if keep_days < 1:
             raise ValueError("keep-days must be at least 1")
@@ -237,8 +250,12 @@ class BaselineStore:
                 raise ValueError(f"{len(damaged)} damaged line(s) (lines {damaged}); run 'testcell baseline repair' first")
             newest = {}
             for i, (_, _, r) in enumerate(rows):
+                k = (r["key"], r["revision"])
+                newest[("any",) + k] = i
                 if _usable(r):
-                    newest[(r["key"], r["revision"])] = i
+                    newest[("usable",) + k] = i
+                if r.get("regression"):
+                    newest[("flagged",) + k] = i
             protected = set(newest.values())
             keep = [raw for i, (_, raw, r) in enumerate(rows)
                     if i in protected or str(r.get("ts", "")) >= cutoff]
@@ -310,12 +327,14 @@ class SeriesHistory:
         cands = [v for rev, v in self.usable.items() if rev != current and rev not in excluded]
         return max(cands, key=lambda v: v[0])[1] if cands else None
 
-    def recent_usable(self, within: int) -> dict | None:
+    def recent_usable(self, within: int, since: float | None = None) -> dict | None:
         """The newest usable record among the last `within` revisions recorded
         for this series (any revision: the current one and no-retry ones
-        included), or None."""
+        included), evaluated at or after `since` (epoch seconds), or None."""
         recent = sorted(self.last_seen, key=self.last_seen.get)[-within:]
         cands = [self.usable[rev] for rev in recent if rev in self.usable]
+        if since is not None:
+            cands = [c for c in cands if isinstance(c[1].get("at"), (int, float)) and c[1]["at"] >= since]
         return max(cands, key=lambda v: v[0])[1] if cands else None
 
 
@@ -374,7 +393,7 @@ class BaselineRun:
 def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: str,
             store: BaselineStore, cell: str, excluded: set[str] | frozenset = frozenset(),
             kill_switch: bool = False, at: float | None = None,
-            lost_within: int = 3, running_since: float | None) -> BaselineRun:
+            lost_within: int = 3, lost_days: float = 7, running_since: float | None) -> BaselineRun:
     """Evaluate each load query (once per `each` value) for `revision`, record
     the value in the store and compare it with the previous revision's
     baseline.
@@ -403,6 +422,8 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
     # with itself.
     if not isinstance(lost_within, int) or isinstance(lost_within, bool) or lost_within < 1:
         raise CatalogError("lost_within must be a positive number of revisions")
+    if not isinstance(lost_days, (int, float)) or isinstance(lost_days, bool) or lost_days <= 0:
+        raise CatalogError("lost_days must be a positive number of days")
     history = store.index()
     damaged = list(store.damaged_lines)
     results = []
@@ -412,12 +433,17 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
             p = {**params, **binding, "revision": revision}
             promql = q.render(p)
             key = series_key(q, p)
-            if running_since is None or running_since > at or at - running_since < window:
-                left = None if running_since is None or running_since > at else window - (at - running_since)
+            unripe = None
+            if running_since is None:
+                unripe = (None, "no usable start time")
+            elif running_since > at:
+                unripe = (None, "start time is in the future")
+            elif at - running_since < window:
+                unripe = (window - (at - running_since), "")
+            if unripe:
                 results.append(Comparison(query=q.ref, series=binding, key=key, revision=revision,
                                           status="not_mature", value=None, promql=promql, at=at,
-                                          worse=q.worse, mature_in=left,
-                                          error="" if left is not None else "no usable start time"))
+                                          worse=q.worse, mature_in=unripe[0], error=unripe[1]))
                 continue
             value, error = None, ""
             try:
@@ -437,7 +463,7 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
                 # signal. A series with no usable value in that window has
                 # stopped, not just lost data: no_data again.
                 h = history.get(key)
-                ref = h.recent_usable(lost_within) if h else None
+                ref = h.recent_usable(lost_within, since=at - lost_days * 86400) if h else None
             if ref is not None:
                 c.previous_revision, c.previous_value = ref["revision"], ref["value"]
                 c.previous_promql, c.previous_at, c.previous_ts = ref.get("promql", ""), ref.get("at"), ref.get("ts", "")
@@ -478,7 +504,11 @@ def verdict(run: BaselineRun) -> tuple[str, list[str]]:
     unripe = [c for c in run.comparisons if c.status == "not_mature"]
     if unripe:
         lefts = [c.mature_in for c in unripe if c.mature_in is not None]
-        if len(lefts) < len(unripe):
+        if any(c.error == "start time is in the future" for c in unripe):
+            reasons.append(f"not mature: the start time of {run.revision} in the deploy state is in the "
+                           "future (a clock went backwards?), so the query window cannot be shown to "
+                           "hold only its traffic")
+        elif len(lefts) < len(unripe):
             reasons.append(f"not mature: no usable start time for {run.revision} in the deploy state, "
                            "so the query window cannot be shown to hold only its traffic")
         else:
@@ -492,7 +522,8 @@ def verdict(run: BaselineRun) -> tuple[str, list[str]]:
     lost = [f"{c.name} (last value at {c.previous_revision})" for c in run.comparisons if c.status == "data_lost"]
     if lost:
         reasons.append(f"no data any more at {run.revision} for {', '.join(lost)}")
-    if not by["ok"] and not by["regression"]:
+    if not by["ok"] and not by["regression"] and not unripe:
+        # A not-mature run has said why already: one reason line.
         reasons.append("no series could be compared (every series had no data or no baseline)")
     if by["regression"]:
         return REGRESSION, reasons

@@ -303,6 +303,18 @@ class AppendJsonlTest(unittest.TestCase):
             append_jsonl(new, {"b": 2})
             self.assertEqual(new.read_text().splitlines(), ['{"a":1}', '{"torn":', '{"b":2}'])
 
+    @unittest.skipIf(hasattr(os, "geteuid") and os.geteuid() == 0, "root can read any file")
+    def test_a_write_only_file_is_still_appended_to(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = Path(d) / "sink.jsonl"
+            append_jsonl(p, {"a": 1})
+            os.chmod(p, 0o200)
+            try:
+                append_jsonl(p, {"b": 2})
+            finally:
+                os.chmod(p, 0o600)
+            self.assertEqual(p.read_text().splitlines(), ['{"a":1}', '{"b":2}'])
+
     def test_lock_files_are_created_0600(self):
         with tempfile.TemporaryDirectory() as d:
             lock = Path(d) / "x.lock"
