@@ -370,6 +370,44 @@ ends):
 - The issue body can hold other text around the block; only the block is
   copied. GitHub keeps an issue body under 65536 characters.
 
+### Filing the issue: file-adr
+
+Reeve files the issue with
+`pipeline-helper.sh file-adr "<title>" <body_file>`. It takes exactly these
+two arguments (no flag) and:
+
+- refuses when `CFGMS_AUTONOMOUS` is set (not empty, `0`, `false` or `no`).
+  No rule names Reeve's container: it runs with the variable unset, as
+  `file-fix` needs;
+- checks the title and the body file with the `file-fix` rules (one line, no
+  control or bidi character; the file under `<repo>/.pipeline-scratch/`, ends
+  in `.md`, read once into a private copy, no known credential shape);
+- before any network call, checks the copy with `adr_publish.py` itself (an
+  import, not a second parser): valid UTF-8, `parse_block` (exactly one
+  block, the path rules, the heading, the characters, no closing keyword in
+  the ADR title), and no closing keyword (`CLOSING_RE`) in the issue title;
+- makes the issue with one REST call (`POST repos/cfg-is/cfgms/issues`,
+  labels `internal` only), the body the bytes of the copy, then locks it
+  (one retry);
+- reads the issue back with `adr_publish.read_issue` and refuses unless
+  `check_issue` passes (author and every body edit: Reeve's App; locked),
+  the body equals the copy byte for byte, and `parse_block` passes.
+
+It prints `CREATED_ADR_ISSUE:<n>:<url>` and
+`ADR_CHECKED:#<n>:<path>:<sha256>`. The issue has no `story` or `bug` label
+and no project item, so no board status that the Draft drain, the Tech Lead
+or the owner start reads. When a check after the create fails, the message
+names the issue number. The author is the account the token acts as: in
+Reeve's container, Reeve's App.
+
+Second guard: the preflight (`po-cycle-preflight.py`) holds every item whose
+body holds an `<!-- adr-publish` marker (any case and spacing), reason
+`adr_publish_issue`. A Draft item is left out of `pipeline_state.drafts` (the
+Draft drain's input; a Draft body that cannot be read is left out as
+`adr_publish_unknown`); a Ready issue, epic or private draft gets an owner
+start hold and a story dispatch hold. Each one is listed in
+`adr_publish_held` (`number`, `item_id`, `title`, `status`, `reason`).
+
 ### What it does
 
 `adr-publish.sh <issue>` (refused when `CFGMS_AUTONOMOUS` is set) checks the
