@@ -84,6 +84,10 @@ _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{
 # Only well-formed SGR (colours, bold) is removed as a sequence; see clean_detail.
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
 ESC = chr(27)
+# What withholds the detail once the colour sequences are gone: ESC, or any C1
+# control character (U+0080 to U+009F), among them the 8-bit CSI (U+009B), OSC
+# (U+009D) and ST (U+009C), which start and end sequences without an ESC.
+_WITHHOLD_RE = re.compile(r"[\x1b\x80-\x9f]")
 # At most this many SGR-removal passes (nested sequences need more than one; the
 # bound keeps a deeply nested input from taking quadratic time).
 SGR_PASSES = 8
@@ -153,9 +157,10 @@ def clean_detail(text, declared: set[str]) -> str:
        bounded however much the controller CLI wrote.
     1. Well-formed SGR sequences (ESC "[" digits and semicolons "m": colours and
        bold) are removed, again and again until none is left (removing one can
-       complete another around it), for at most SGR_PASSES passes. If an ESC is
-       still left after that (any other control sequence: cursor movement, a
-       title, a malformed or unterminated one), the whole text is withheld and
+       complete another around it), for at most SGR_PASSES passes. If an ESC or
+       any C1 control character (U+0080 to U+009F: the 8-bit CSI, OSC and ST
+       among them) is still left after that (any other control sequence: cursor
+       movement, a title, a malformed or unterminated one), the whole text is withheld and
        the detail is the fixed text DETAIL_WITHHELD. Parsing those sequences
        cannot be made safe: removing one too eagerly can take the "s" of
        "steward-" as its final byte, and leaving its visible part can put a
@@ -180,7 +185,7 @@ def clean_detail(text, declared: set[str]) -> str:
         if stripped == text:
             break
         text = stripped
-    if ESC in text:
+    if _WITHHOLD_RE.search(text):
         return DETAIL_WITHHELD
     text = _NOT_PRINTABLE_ASCII_RE.sub("", text)
     text = " ".join(_redact_word(w, declared) for w in text.split(" "))

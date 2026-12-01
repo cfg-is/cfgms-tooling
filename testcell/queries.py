@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import operator
 import re
 import time
@@ -192,9 +193,9 @@ def _parse_load_fields(raw: dict, origin: str) -> dict:
     buckets: tuple = ()
     if "buckets" in raw:
         b = raw["buckets"]
-        if (not isinstance(b, list) or not b or not all(_number(x) and x > 0 for x in b)
+        if (not isinstance(b, list) or not b or not all(_number(x) and math.isfinite(x) and x > 0 for x in b)
                 or any(b[i] >= b[i + 1] for i in range(len(b) - 1))):
-            raise CatalogError(f"{origin}: buckets must be a non-empty list of positive numbers in "
+            raise CatalogError(f"{origin}: buckets must be a non-empty list of finite positive numbers in "
                                "ascending order (the histogram's finite upper bounds)")
         buckets = tuple(float(x) for x in b)
     return {"worse": raw["worse"], "tolerance_ratio": float(tol["ratio"]),

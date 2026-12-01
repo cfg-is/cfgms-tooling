@@ -677,6 +677,10 @@ class CleanDetailTest(unittest.TestCase):
             "unterminated OSC": "steward-" + esc + "]0;a b999-zzz",
             "lone ESC inside the ID": "failed for steward-9" + esc + "99-zzz",
             "cursor movement": "moved " + esc + "[2Aup",
+            # 8-bit C1 introducers: no ESC at all
+            "8-bit CSI with a space": "steward-9" + chr(0x9B) + "1 q99-zzz",
+            "8-bit OSC title with a space, ST": "steward-9" + chr(0x9D) + "0;a b" + chr(0x9C) + "99-zzz",
+            "lone C1 control (NEL)": "steward-9" + chr(0x85) + "99-zzz",
         }
         for name, raw in cases.items():
             with self.subTest(name):
@@ -725,21 +729,22 @@ class CleanDetailTest(unittest.TestCase):
         self.assertLessEqual(len(out), realstewards.DETAIL_MAX)
         self.assertTrue(out.startswith("steward-a,steward-a,"), out[:40])
         # The scan itself is linear, not only bounded by the input clip. No
-        # wall-clock limit (a loaded runner would flake): 4x the input must take
-        # well under 16x the time, which is what a word re-sliced on every ID
-        # (quadratic) takes. Linear is about 4x; the bound is 8x. Each size is
-        # timed three times and the fastest run counts.
-        def fastest(n):
-            word = "steward-a," * n
-            best = None
-            for _ in range(3):
-                t0 = time.perf_counter()
-                self.assertEqual(realstewards._redact_word(word, {"steward-a"}), word)
-                t = time.perf_counter() - t0
-                best = t if best is None else min(best, t)
-            return best
-        small, large = fastest(25_000), fastest(100_000)
-        self.assertLess(large, 8 * small, f"{small:.4f}s for 250 kB, {large:.4f}s for 1 MB")
+        # wall-clock limit (a loaded runner would flake): 16x the input (4 MB
+        # against 250 kB) must take under 32x the time. Linear is about 16x; a
+        # word re-sliced on every ID (quadratic) is about 256x. Small and large
+        # runs alternate, so a burst of load hits both sizes, and the fastest
+        # of 7 runs of each counts.
+        small_word, large_word = "steward-a," * 25_000, "steward-a," * 400_000
+
+        def timed(word):
+            t0 = time.perf_counter()
+            self.assertEqual(realstewards._redact_word(word, {"steward-a"}), word)
+            return time.perf_counter() - t0
+        small = large = float("inf")
+        for _ in range(7):
+            small = min(small, timed(small_word))
+            large = min(large, timed(large_word))
+        self.assertLess(large, 32 * small, f"{small:.4f}s for 250 kB, {large:.4f}s for 4 MB")
 
     def test_input_is_clipped_before_cleaning(self):
         self.assertEqual(realstewards.INPUT_MAX, 64 * 1024)

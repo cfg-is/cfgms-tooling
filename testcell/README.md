@@ -217,13 +217,15 @@ deploy gate uses this check for the real stewards.
   1. It is cut to its first 64 KiB.
   2. Colour sequences (`ESC [` digits and `;` then `m`) are removed, repeatedly,
      until none is left, for up to 8 passes.
-  3. If any other terminal control sequence is still there, the whole text is
-     replaced by a fixed "withheld" note.
+  3. If an ESC (U+001B) or any C1 control character (U+0080 to U+009F, which
+     includes the 8-bit CSI U+009B, OSC U+009D and ST U+009C) is still there, the
+     whole text is replaced by a fixed "withheld" note.
   4. Every character that is not printable ASCII or a space is deleted. That
      includes newlines, tabs and all non-ASCII text.
   5. In each space-separated word, the first steward ID that is not declared, and
      the rest of that word, become `steward-<undeclared>`.
-  6. The text is cut to 200 characters.
+  6. Runs of spaces become one space, and leading and trailing spaces go.
+  7. The text is cut to 200 characters.
 - **Modes.** `measure` never blocks (exit 0) and its alert is capped at
   `warning`; `enforce` blocks (exit 1) and may page. `--alert` raises one alert in
   the sink naming the down stewards and the revision (`--revision`, default the
@@ -355,11 +357,14 @@ memory, and appends one line per series (17 today). The measured cost is in
 
   `max(tolerance.absolute, tolerance.ratio * |reference|, noise)`
 
-  - `noise` is the larger of:
-    - the spread (largest minus smallest) of the reference revision's last 12 usable values;
-    - for a query with `buckets`, the width of the histogram bucket that holds the
-      worse of the two values (the higher one when `worse` is `higher`, the lower
-      one otherwise).
+  - `noise` is the larger of two parts:
+    - **spread:** 2 x the median absolute deviation of the reference revision's
+      last 12 usable values. One outlier among them does not widen it, as it
+      would widen largest minus smallest.
+    - **bucket:** for a query with `buckets`, the width of the histogram bucket
+      that holds the reference value, capped at 0.5 x |reference|. Adjacent bucket
+      bounds differ 2 to 3 times, so an uncapped width would always reach the cap
+      below and let nothing short of about 1.9x through.
   - `noise` is capped at 0.9 x |reference| when `worse` is `higher`, and at
     0.45 x |reference| when it is `lower`. So a doubling, or a halving, is always
     more than the noise part. Only a configured tolerance of that size could hide
@@ -369,14 +374,22 @@ memory, and appends one line per series (17 today). The measured cost is in
   - The absolute floor keeps a zero or small reference from turning noise into
     regressions.
   - A `+Inf` current value in the worse direction is a regression.
+  - Each `LOAD SERIES` line prints the allowance and both noise parts
+    (`noise spread=..., bucket=...`). When the reference value is a median of
+    more than one value, the line says `median of N values` and gives the newest
+    record's time. The PromQL, `at` and `ts` kept with a comparison are that
+    newest record's.
 
-  Why the noise part exists:
-  - The spread covers a series that swings on an unchanged build. For example,
-    a sync_dna completion p95 ranged 2.8 to 6.5 s over 12 hours.
-  - The bucket width covers `histogram_quantile` interpolation. Once a p95
-    crosses a bucket bound, its value can sit anywhere in the wider bucket above
-    that bound. For example, 0.093 s against 0.145 s across the 0.1 s bound, where
-    the next bucket is 0.15 s wide.
+  What this does with what the lab saw:
+  - **sync_dna completion p95,** which ranged 2.8 to 6.5 s over 12 hours on one
+    unchanged build. The median is 4.28 s and the spread 1.08 s. The bucket
+    (2.5, 5] gives 2.14 s once capped. So the allowance is 2.14 s:
+    - the next build's 6.35 s is not flagged;
+    - the old build's own high of 6.52 s would be.
+  - **A stewards-route API p95** went from 0.093 s to 0.145 s. The 0.1 s bound
+    lies between the two values. The reference's bucket (0.05, 0.1] gives 0.0465 s
+    and the absolute floor 0.05 s, so the 0.052 s step is flagged.
+  - **Any step of 1.9x is flagged,** for example 0.09 to 0.17 s or 61 to 115 s.
 - **No previous baseline.** Status `no_baseline`. The value is recorded and
   becomes the reference for the next revision. No alert.
 - **No data, never had data.** Status `no_data`. Recorded with `value: null`,

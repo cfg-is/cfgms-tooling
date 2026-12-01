@@ -33,11 +33,13 @@ Compare rules (documented in the testcell README):
   reference revision's last REFERENCE_SAMPLES (12) usable values.
 - Regression: a change in the query's worse direction of more than
   max(tolerance.absolute, tolerance.ratio * |reference|, noise), where noise
-  is the larger of the reference revision's spread (max - min of those
-  values) and, for a query with buckets, the width of the histogram bucket
-  holding the worse of the two values, capped at NOISE_CAP (0.9 for worse
-  "higher", 0.45 for "lower") times |reference| so a doubling or a halving
-  always regresses. Exactly the allowance is not a regression (compared with a small relative epsilon, so float
+  is the larger of two parts: the reference revision's spread (2 x the median
+  absolute deviation of those values) and, for a query with buckets, the
+  width of the histogram bucket holding the reference value, capped at
+  BUCKET_CAP (0.5) times |reference|. noise itself is capped at NOISE_CAP
+  (0.9 for worse "higher", 0.45 for "lower") times |reference|, so a
+  doubling or a halving always regresses. The reference's PromQL, at and ts
+  are its newest record's; a report line names a median as one. Exactly the allowance is not a regression (compared with a small relative epsilon, so float
   rounding does not turn the edge into a regression). A non-finite current
   value in the worse direction is a regression.
 - No reference: no_baseline. Query error: error. Kill switch engaged:
@@ -103,6 +105,10 @@ REFERENCE_SAMPLES = 12
 # a doubling (worse "higher": delta = reference) or a halving (worse "lower":
 # delta = reference / 2) is always more than the allowance.
 NOISE_CAP = {"higher": 0.9, "lower": 0.45}
+# The bucket part of the noise allowance never exceeds this share of the
+# reference: adjacent bucket bounds differ 2-3x, so an uncapped bucket width
+# would reach NOISE_CAP every time and nothing below about 1.9x would regress.
+BUCKET_CAP = 0.5
 # A rewrite's temp file older than this is left over from a crash.
 STALE_TMP_SECONDS = 3600
 
@@ -368,30 +374,40 @@ def bucket_width(buckets: tuple, value: float) -> float:
 
 
 def reference_stats(values: list[float]) -> tuple[float, float]:
-    """(median, spread = max - min) of a revision's recent usable values."""
+    """(median, spread) of a revision's recent usable values. The spread is
+    2 x the median absolute deviation from the median: one outlier among the
+    values does not widen it, as it would widen max - min."""
+    median = _median(values)
+    return median, 2 * _median([abs(x - median) for x in values])
+
+
+def _median(values: list[float]) -> float:
     v = sorted(values)
     n = len(v)
-    median = v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
-    return median, v[-1] - v[0]
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
 
 
-def noise_allowance(q: Query, previous: float, current: float, spread: float) -> float:
+def noise_parts(q: Query, previous: float, spread: float) -> tuple[float, float]:
+    """(spread part, bucket part) of the noise allowance. The bucket part is the
+    width of the histogram bucket that holds the reference value, capped at
+    BUCKET_CAP * |previous| (0 for a query without buckets)."""
+    return spread, min(bucket_width(q.buckets, previous), BUCKET_CAP * abs(previous))
+
+
+def noise_allowance(q: Query, previous: float, spread: float) -> float:
     """The part of the allowance that measurement noise earns: the larger of the
-    reference revision's own spread and the width of the histogram bucket that
-    holds the worse of the two values, capped at NOISE_CAP[q.worse] * |previous|
-    so a doubling (worse "higher") or a halving (worse "lower") always regresses."""
-    worse_value = max(previous, current) if q.worse == "higher" else min(previous, current)
-    noise = max(spread, bucket_width(q.buckets, worse_value))
-    return min(noise, NOISE_CAP[q.worse] * abs(previous))
+    two noise parts, capped at NOISE_CAP[q.worse] * |previous| so a doubling
+    (worse "higher") or a halving (worse "lower") always regresses."""
+    return min(max(noise_parts(q, previous, spread)), NOISE_CAP[q.worse] * abs(previous))
 
 
 def is_regression(q: Query, previous: float, current: float,
                   spread: float = 0.0) -> tuple[bool, float, float]:
     """(regressed, delta in the worse direction, allowance). previous must be
     finite (the store never offers another reference). spread is the reference
-    revision's own max - min over its recent values (0 for one value)."""
+    revision's spread over its recent values (reference_stats; 0 for one value)."""
     allowed = max(q.tolerance_absolute, q.tolerance_ratio * abs(previous),
-                  noise_allowance(q, previous, current, spread))
+                  noise_allowance(q, previous, spread))
     delta = current - previous if q.worse == "higher" else previous - current
     slack = EDGE_EPSILON * max(1.0, abs(allowed), abs(previous))
     return delta > allowed + slack, delta, allowed
@@ -419,7 +435,8 @@ class Comparison:
     error: str = ""
     mature_in: float | None = None   # not_mature: seconds until the window is all this revision's
     previous_samples: int = 0        # how many of the reference revision's values previous_value is the median of
-    noise: float | None = None       # the reference revision's spread (max - min) over those values
+    noise_spread: float | None = None   # noise part 1: 2 x MAD of those values (reference_stats)
+    noise_bucket: float | None = None   # noise part 2: the reference value's bucket width, capped (noise_parts)
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -524,6 +541,9 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
                 if value is not None and recent:
                     # Compared with the median of the reference revision's recent
                     # values; their spread is part of the noise allowance.
+                    # previous_promql, previous_at and previous_ts stay those of
+                    # the reference revision's newest record, and the report line
+                    # says the value is a median of previous_samples values.
                     c.previous_value, spread = reference_stats(recent)
                     c.previous_samples = len(recent)
             if kill_switch:
@@ -539,7 +559,7 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
                 c.status = "no_baseline"
             else:
                 regressed, c.delta, c.allowed = is_regression(q, c.previous_value, value, spread)
-                c.noise = spread
+                c.noise_spread, c.noise_bucket = noise_parts(q, c.previous_value, spread)
                 c.status = "regression" if regressed else "ok"
             # A regressed value is recorded but flagged: it is never a
             # reference until an operator accepts it (testcell baseline accept),
@@ -592,10 +612,19 @@ def verdict(run: BaselineRun) -> tuple[str, list[str]]:
 
 def finding_text(c: Comparison) -> str:
     if c.status == "regression":
-        median = f" (median of {c.previous_samples})" if c.previous_samples > 1 else ""
-        return (f"{c.name}: {c.previous_value:g}{median} at {c.previous_revision} -> {c.value:g} "
-                f"(allowance {c.allowed:g})")
+        return (f"{c.name}: {c.previous_value:g}{reference_note(c)} at {c.previous_revision} -> "
+                f"{c.value:g} (allowance {c.allowed:g}; noise spread={c.noise_spread or 0:g}, "
+                f"bucket={c.noise_bucket or 0:g})")
     return f"{c.name}: no data; it had {c.previous_value:g} at {c.previous_revision}"
+
+
+def reference_note(c: Comparison) -> str:
+    """The note after a reference value that is a median of more than one value:
+    " (median of N values; newest record <ts>)"; the PromQL, at and ts kept with the comparison
+    are the newest record's. Empty for a single value, which is that record's."""
+    if c.previous_samples > 1:
+        return f" (median of {c.previous_samples} values; newest record {c.previous_ts or 'unknown'})"
+    return ""
 
 
 def alert_key(kind: str, candidate: str, baseline: str) -> str:
