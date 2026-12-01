@@ -1,6 +1,6 @@
 {
   "name": "load.api_request_p95",
-  "version": 2,
+  "version": 3,
   "kind": "load",
   "description": "p95 seconds of successful (2xx) API requests of one route class over the window. WebSocket requests add no duration observation. The signal has no tenant label: it covers every caller of the cell. Threshold is provisional while thresholds are measure-only.",
   "promql": "histogram_quantile(0.95, sum by (le) (rate(cfgms_api_request_duration_seconds_bucket{job=\"${job}\",route_class=\"${route_class}\",status_class=\"2xx\"}[${window}])))",
@@ -21,5 +21,19 @@
       "automation",
       "web"
     ]
-  }
+  },
+  "buckets": [
+    0.005,
+    0.01,
+    0.025,
+    0.05,
+    0.1,
+    0.25,
+    0.5,
+    1,
+    2.5,
+    5,
+    10,
+    30
+  ]
 }

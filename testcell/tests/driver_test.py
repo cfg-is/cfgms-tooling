@@ -868,7 +868,7 @@ class PrometheusCompareTests(unittest.TestCase):
         self.deploy(rc_, 500, 29)
         self.answer(9)  # vs RB (5): a regression; vs RA (10): ok
         rc, out, _ = self.compare()
-        self.assertIn(f"LOAD SERIES ok load.config_convergence_p95@2 value=9 previous=10@{RA}", out)
+        self.assertIn(f"LOAD SERIES ok load.config_convergence_p95@3 value=9 previous=10@{RA}", out)
         self.assertEqual(rc, 0, out)
 
     def test_a_candidate_prefix_shorter_than_7_is_not_the_running_revision(self):

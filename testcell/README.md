@@ -104,8 +104,11 @@ Parameter values are checked before substitution:
 
 A `load` query also carries `worse` (`higher` or `lower`), `tolerance`
 (`{"ratio": r, "absolute": a}`) and, optionally, `each`
-(`{"<param>": [values...]}`). The catalog check refuses a load query without
-`worse` and `tolerance`, and refuses these fields on other kinds. A query with
+(`{"<param>": [values...]}`) and `buckets` (the histogram's finite bucket
+upper bounds, ascending, as the product registers them; every
+`histogram_quantile` load query declares them). The catalog check refuses a
+load query without `worse` and `tolerance`, and refuses these fields on other
+kinds. A query with
 `each` reads one series per value, so `queries eval` needs that value as
 `--param`, for example `--param command_type=sync_config`; the load compare
 (`load/driver.py compare`) runs every value.
@@ -337,20 +340,43 @@ memory, and appends one line per series (17 today). The measured cost is in
   start time") or a future one ("start time is in the future", a clock that
   went backwards) is never mature. The not-mature reason is the only reason
   line for those series.
-- **Reference.** For each series, the reference is the newest usable record of
-  a revision other than the current one. A record is usable when it has a
+- **Reference.** For each series, the reference revision is the revision other
+  than the current one with the newest usable record. The reference value is
+  the median of that revision's last 12 usable values (one per load cycle), not
+  its newest value alone. A record is usable when it has a
   finite value, no error, was not recorded with the kill switch engaged, was
   not itself a regression (`regression: true`, until `testcell baseline accept`
   clears it), and its revision is not in the deploy state's no-retry record. So
   one more deploy never clears a regression. A `+Inf` value
   (`histogram_quantile` above the top bucket) is never a reference: its
   allowance would be infinite and hide every later regression.
-- **Regression.** A change in the query's `worse` direction of more than
-  `max(tolerance.absolute, tolerance.ratio * |reference|)`. A change of exactly
-  that amount is not a regression; the comparison allows a relative slack of
-  1e-9 so float rounding does not turn the edge into one. The absolute floor
-  keeps a zero or small reference from turning noise into regressions. A
-  `+Inf` current value in the worse direction is a regression.
+- **Regression.** A change in the query's `worse` direction of more than the
+  allowance:
+
+  `max(tolerance.absolute, tolerance.ratio * |reference|, noise)`
+
+  - `noise` is the larger of:
+    - the spread (largest minus smallest) of the reference revision's last 12 usable values;
+    - for a query with `buckets`, the width of the histogram bucket that holds the
+      worse of the two values (the higher one when `worse` is `higher`, the lower
+      one otherwise).
+  - `noise` is capped at 0.9 x |reference| when `worse` is `higher`, and at
+    0.45 x |reference| when it is `lower`. So a doubling, or a halving, is always
+    more than the noise part. Only a configured tolerance of that size could hide
+    it.
+  - A change of exactly the allowance is not a regression. The comparison allows a
+    relative slack of 1e-9, so float rounding does not turn the edge into one.
+  - The absolute floor keeps a zero or small reference from turning noise into
+    regressions.
+  - A `+Inf` current value in the worse direction is a regression.
+
+  Why the noise part exists:
+  - The spread covers a series that swings on an unchanged build. For example,
+    a sync_dna completion p95 ranged 2.8 to 6.5 s over 12 hours.
+  - The bucket width covers `histogram_quantile` interpolation. Once a p95
+    crosses a bucket bound, its value can sit anywhere in the wider bucket above
+    that bound. For example, 0.093 s against 0.145 s across the 0.1 s bound, where
+    the next bucket is 0.15 s wide.
 - **No previous baseline.** Status `no_baseline`. The value is recorded and
   becomes the reference for the next revision. No alert.
 - **No data, never had data.** Status `no_data`. Recorded with `value: null`,
@@ -427,8 +453,9 @@ that first appears while the pair's alert is open is printed by the compare
 but not added to the open alert.
 
 Load alerts are warnings in both modes; the cell's `mode` does not change
-them. The shipped tolerances are first guesses; tune them from the spread of
-real baselines.
+them. The shipped tolerances are first guesses. The noise part of the allowance
+(see Regression above) already follows the reference revision's own spread and
+the histogram's bucket widths.
 
 ### Drift
 

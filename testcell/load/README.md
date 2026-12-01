@@ -716,7 +716,7 @@ What the Prometheus part adds to the verdict in `enforce`:
 
 | Prometheus result | Verdict |
 |---|---|
-| A series worse than its reference by more than the tolerance | regression (exit 3) |
+| A series worse than its reference by more than the allowance (tolerance or noise, testcell README) | regression (exit 3) |
 | Every series compared, none regressed | ok, if the steps are ok too |
 | Prometheus unreachable, or any query failed | insufficient (exit 4) |
 | Every series empty, or none has a reference yet | insufficient |

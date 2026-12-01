@@ -19,12 +19,16 @@ kind "load" queries also carry the fields of the per-revision baseline compare
 (baseline.py):
 
     worse       "higher" or "lower": the direction in which the value regresses
-    tolerance   {"ratio": r, "absolute": a}: a change in the worse direction of
-                more than max(a, r * |previous value|) is a regression; exactly
-                the allowance is not
+    tolerance   {"ratio": r, "absolute": a}: with the noise allowance, sets
+                how large a change in the worse direction is a regression
+                (baseline.py, "Compare rules"); exactly the allowance is not
     each        optional {"<param>": [values...]}: the compare step runs the
                 query once per value, filling ${<param>}, and keeps a separate
                 baseline for each (one value per series, as the catalog needs)
+    buckets     optional [upper bounds...]: for a histogram_quantile query, the
+                histogram's finite bucket upper bounds, ascending, as the
+                product registers them. The width of the bucket holding the
+                value is part of the noise allowance (baseline.py)
 
 queries/catalog.lock.json records the content hash of every name@version. A
 query whose content changes without a version bump fails the catalog check, so
@@ -51,7 +55,7 @@ KINDS = ("gate", "load", "chaos")
 MODES = ("measure", "enforce")
 OPS = {"<": operator.lt, "<=": operator.le, "==": operator.eq, ">=": operator.ge, ">": operator.gt}
 REQUIRED = ("name", "version", "kind", "description", "promql", "op", "threshold")
-LOAD_FIELDS = ("worse", "tolerance", "each")
+LOAD_FIELDS = ("worse", "tolerance", "each", "buckets")
 WORSE = ("higher", "lower")
 NAME_RE = re.compile(r"^(gate|load|chaos)\.[a-z0-9_]+$")
 PARAM_RE = re.compile(r"\$\{([a-z_][a-z0-9_]*)\}")
@@ -91,6 +95,7 @@ class Query:
     tolerance_ratio: float = 0.0         # load only
     tolerance_absolute: float = 0.0      # load only
     each: tuple = ()                     # load only: (param, (value, ...)) or ()
+    buckets: tuple = ()                  # load only: the histogram's finite upper bounds, ascending, or ()
 
     @property
     def ref(self) -> str:
@@ -184,8 +189,16 @@ def _parse_load_fields(raw: dict, origin: str) -> dict:
                 or not all(isinstance(v, str) and rule.fullmatch(v) for v in values)):
             raise CatalogError(f"{origin}: each {param!r} must be a non-empty list of distinct valid values")
         each = (param, tuple(values))
+    buckets: tuple = ()
+    if "buckets" in raw:
+        b = raw["buckets"]
+        if (not isinstance(b, list) or not b or not all(_number(x) and x > 0 for x in b)
+                or any(b[i] >= b[i + 1] for i in range(len(b) - 1))):
+            raise CatalogError(f"{origin}: buckets must be a non-empty list of positive numbers in "
+                               "ascending order (the histogram's finite upper bounds)")
+        buckets = tuple(float(x) for x in b)
     return {"worse": raw["worse"], "tolerance_ratio": float(tol["ratio"]),
-            "tolerance_absolute": float(tol["absolute"]), "each": each}
+            "tolerance_absolute": float(tol["absolute"]), "each": each, "buckets": buckets}
 
 
 def load_catalog(directory: str | Path = QUERIES_DIR, *, check_lock: bool = True) -> dict[str, Query]:
