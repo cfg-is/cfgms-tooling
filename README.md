@@ -53,24 +53,37 @@ in it cannot change what agents run or what the founder decided. One function,
   cannot change a hook, a setting, an agent definition, a command, the tools,
   an ADR, product intent or a development procedure. It does not guarantee that no agent reads the file: other docs
   (for example `docs/architecture/`) can still be reference material.
-- **claude_dir**: only paths under `.claude/` (agent definitions, commands,
-  skills, pipeline config, and the `.claude/tooling` pointer), with or without
-  auto paths, and no settings file and nothing under `.claude/hooks/` (below). It merges with no
-  person after **two independent clean agent reviews of the same head**,
-  counted from host records that no container can write (see "Two clean
-  reviews" below). A FAIL of that head blocks it until a new commit.
-- **approval**: the permission settings under `.claude/` (a path segment
-  `settings.json` or `settings.local.json`, at any depth), the hooks folder
-  `.claude/hooks/` (the scripts the settings run on each tool call), ADRs
+- **claude_dir**: the `.claude/tooling` pointer and `.md` files under
+  `.claude/` (agent definitions, commands, skill instructions), with or
+  without auto paths. Both conditions must hold: (a) every changed path under
+  `.claude/` other than the `.claude/tooling` gitlink is a `.md` file that is
+  under no `hooks/` folder at any depth; (b) no added or removed line in the
+  YAML frontmatter (between the leading `---` lines) of a `.claude/**/*.md`
+  file sets one of these keys: `hooks`, `permissionMode`, `allowed-tools`,
+  `allowedTools`, `tools`, `disallowedTools`, `disallowed-tools`,
+  `mcpServers`. The check reads each file's patch from GitHub. When the patch
+  is missing (GitHub leaves it out for a large diff) or a changed line may sit
+  in the frontmatter and cannot be shown to be harmless, the PR is approval
+  (fail closed). It merges with no person after **two independent clean agent
+  reviews of the same head**, counted from host records that no container can
+  write (see "Two clean reviews" below). A FAIL of that head blocks it until a
+  new commit.
+- **approval**: anything else under `.claude/`: scripts, JSON, YAML and other
+  files that are not `.md` (for example `.claude/pipeline.yaml` or
+  `.claude/skills/a/hooks/b.sh`), any file under a `hooks/` folder at any
+  depth, the permission settings (a path segment `settings.json` or
+  `settings.local.json`, at any depth), and a `.md` file whose frontmatter
+  change sets one of the keys above. Also ADRs
   (`docs/architecture/decisions/`), product intent (`docs/product/`) and
-  development procedures (`docs/development/`). The settings decide what
-  agents may run, so an agent that changes them changes its own rules; agent
-  definitions and CLAUDE.md tell agents to follow the files in
-  `docs/development/`; ADRs and product intent are the founder's decisions.
-  All are compared without case and with trailing dots and spaces cut from
-  each path segment, so a look-alike such as `docs/Architecture/decisions/`,
-  `.claude/Settings.json` or `.claude/Hooks/` is approval too. The agent still
-  reviews it, but its PASS is advice: a person lets it merge.
+  development procedures (`docs/development/`). The settings, hooks, scripts
+  and frontmatter limits decide what agents may run, so an agent that changes
+  them changes its own rules; agent definitions and CLAUDE.md tell agents to
+  follow the files in `docs/development/`; ADRs and product intent are the
+  founder's decisions. All are compared without case and with trailing dots
+  and spaces cut from each path segment, so a look-alike such as
+  `docs/Architecture/decisions/`, `.claude/Settings.json` or `.claude/Hooks/`
+  is approval too. The agent still reviews it, but its PASS is advice: a
+  person lets it merge.
 - **product code**: anything else (code, `scripts/`, workflows, `Makefile`,
   `go.mod`, top-level files). Refused
   (`REVIEW_REFUSED:<PR>:no_story_product_code`); it needs an issue.
@@ -111,10 +124,14 @@ files mode 600):
    comment. It never enqueues.
 3. After the container is gone (docker shows no live container with label
    `review_run=<run_id>`; with no container at all, after 5 minutes), the host
-   writes the counted record `runs/<run_id>.json`: PASS only for verdict PASS
-   with 0 findings naming the PR and head of the host's pending record; FAIL
-   for a FAIL or a PASS with findings; NONE for anything else. `review_record.py
-   count` does this collect step first.
+   writes the counted record `runs/<run_id>.json`. A verdict counts only when
+   the review container exited with code 0: then PASS for verdict PASS with 0
+   findings naming the PR and head of the host's pending record, and FAIL for
+   a FAIL or a PASS with findings. NONE for anything else, including a
+   non-zero exit code and a container that was removed before the host read
+   its exit code. `review_record.py count` does this collect step first. One
+   collect runs at a time (a lock on `<base>/.collect.lock`), and a counted
+   record is never replaced: a later NONE cannot overwrite a FAIL or a PASS.
 4. `po-act.sh enqueue <PR> --head <sha>` counts distinct runs at that head:
    any FAIL refuses, and fewer than two PASS refuses, with
    `ENQUEUE_REFUSED:<PR>:claude_dir_needs_two_clean_reviews (have <N> at <sha7>)`.
@@ -125,6 +142,10 @@ files mode 600):
 review-pr starts a second run after one clean run of the head, and refuses a
 third (`head_already_reviewed`) once two are clean or one FAILED. The preflight
 recommends the next review or the enqueue from the same records.
+
+Limit: host sessions share the user account, so the record folder guards
+against containers and mistakes, not against a host session (until cut-over
+part 3).
 
 How an approval-class PR merges, in one of two ways:
 

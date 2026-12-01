@@ -1400,7 +1400,9 @@ _no_story_class_of() {
 #   a .claude/tooling that is not a gitlink) or "unknown"; and a second line
 #   "tooling=yes" when .claude/tooling is among the changed paths.
 #   - the list: `gh api .../pulls/<N>/files` (paginated): the new and, for a
-#     rename, the old name of each file count;
+#     rename, the old name of each file count; each row's patch goes along,
+#     so a `.md` file under .claude/ whose frontmatter change sets a guarded
+#     key (or whose patch GitHub left out) is approval;
 #   - "unknown" when the list or the PR's changed_files count cannot be read,
 #     when they differ, or when the count is 3000 or more (GitHub lists at most
 #     3000), or when the list is empty;
@@ -1412,7 +1414,7 @@ _no_story_files_check() {
   local pr_num="$1" head="$2" count rows tree
   count=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}" --jq '.changed_files' 2>/dev/null) || count=""
   rows=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}/files" --paginate \
-           --jq '.[] | {filename, previous_filename, status} | tojson' 2>/dev/null) || rows=""
+           --jq '.[] | {filename, previous_filename, status, changes, patch} | tojson' 2>/dev/null) || rows=""
   tree=$(gh api "repos/cfg-is/cfgms/git/trees/${head}?recursive=1" \
            --jq '{truncated, tree: [.tree[] | select(.mode == "160000" or .mode == "120000") | {path, mode}]} | tojson' 2>/dev/null) || tree=""
   if [[ ! "$count" =~ ^[0-9]+$ || -z "$rows" || -z "$tree" ]]; then
@@ -2549,8 +2551,9 @@ Commands:
                                             gets the no-story prompt by class (no_story_class.py):
                                             auto (docs/ outside ADRs, product intent and
                                             docs/development/): PASS -> enqueue --head <sha>;
-                                            claude_dir (.claude/ with the tooling pointer, not
-                                            the settings files or .claude/hooks/): the host records each review run
+                                            claude_dir (the tooling pointer and .md files under
+                                            .claude/ outside any hooks/ folder whose frontmatter
+                                            change sets no guarded key): the host records each review run
                                             (review_record.py), the reviewer writes its verdict
                                             to /review-verdict/verdict.json and the host counts it
                                             after the container is gone; run review-pr once
@@ -2558,8 +2561,8 @@ Commands:
                                             head po-act.sh enqueue --head <sha> enqueues it
                                             (REVIEW_REFUSED head_already_reviewed once two are
                                             clean or one FAILED, review_records_unknown);
-                                            approval (.claude/settings.json, settings.local.json,
-                                            .claude/hooks/, those
+                                            approval (anything else under .claude/: settings,
+                                            hooks/ folders, non-.md files, guarded frontmatter keys; those
                                             three docs folders): PASS waits for a person
                                             (a release by another account, or the owner merges
                                             it in GitHub); else

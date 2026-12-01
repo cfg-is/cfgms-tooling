@@ -3705,12 +3705,13 @@ def _no_story_review_rec(pr, in_queue):
     A review counts for the commit it names ("Reviewed head: <sha>"), and an
     enqueue names that commit (`po-act.sh enqueue <PR> --head <sha>`). The
     class (no_story_class.py, from the PR's paths) decides who may let it
-    merge: auto, the agent review; claude_dir (`.claude/` with the tooling
-    pointer, not the permission settings or `.claude/hooks/`), two clean reviews of the
+    merge: auto, the agent review; claude_dir (the tooling pointer and `.md`
+    files under `.claude/` outside any `hooks/` folder; the frontmatter check
+    needs the patch, so review-pr and enqueue decide it), two clean reviews of the
     head from two review runs, read from the host's records
     (review_record.py): with one, the next review is recommended, with two,
-    the enqueue; approval (the permission settings and the hooks
-    folder under `.claude/`, ADRs, product intent, docs/development/), a person: a
+    the enqueue; approval (anything else under `.claude/`: settings, `hooks/`
+    folders, non-`.md` files; ADRs, product intent, docs/development/), a person: a
     release of the head (`is_released`: label human-reviewed:ok by a push+
     collaborator who approved the head) by an account other than the
     pipeline token's, or the owner merging it in GitHub. A release stands

@@ -31,19 +31,20 @@
 #                                   (head_moved_since_review) when the head is
 #                                   another. Required for a slice and for a PR
 #                                   with no story (no_story_pr_needs_reviewed_head).
-#                                   A no-story PR of class claude_dir (only .claude/,
-#                                   with the tooling pointer, and docs/ outside the
-#                                   approval folders; not the permission settings
-#                                   settings.json / settings.local.json and not
-#                                   .claude/hooks/) also needs two clean agent reviews of that
+#                                   A no-story PR of class claude_dir (the tooling
+#                                   pointer and .md files under .claude/ outside any
+#                                   hooks/ folder whose frontmatter change sets no
+#                                   guarded key, and docs/ outside the approval
+#                                   folders) also needs two clean agent reviews of that
 #                                   head from two review runs, read from the host's
 #                                   review records (review_record.py), and no FAIL
 #                                   recorded for it
 #                                   (claude_dir_needs_two_clean_reviews (have N at
 #                                   <sha7>), claude_dir_review_records_unknown).
-#                                   A no-story PR of class approval (.claude/
-#                                   settings.json and settings.local.json,
-#                                   .claude/hooks/, ADRs, product intent, docs/development/) also
+#                                   A no-story PR of class approval (anything else
+#                                   under .claude/: settings, hooks/ folders, non-.md
+#                                   files, guarded frontmatter keys; ADRs, product
+#                                   intent, docs/development/) also
 #                                   needs a release of that
 #                                   head by an account other than this token's
 #                                   (no_story_needs_human_release); product code:
@@ -1821,11 +1822,13 @@ except Exception: print('')" 2>/dev/null || echo "")
       fi
     fi
     # A no-story PR: its class at this head. auto: the agent review decides.
-    # claude_dir (.claude/ with the tooling pointer, but not the permission
-    # settings or .claude/hooks/): two independent clean agent reviews of this head,
+    # claude_dir (the tooling pointer and .md files under .claude/ outside any
+    # hooks/ folder whose frontmatter change sets no guarded key): two
+    # independent clean agent reviews of this head,
     # read from the host's review records (review_record.py), never from
-    # GitHub; a FAIL recorded for this head refuses. approval (the permission
-    # settings under .claude/, .claude/hooks/, ADRs, product intent,
+    # GitHub; a FAIL recorded for this head refuses. approval (anything else
+    # under .claude/: settings, hooks/ folders, non-.md files, guarded
+    # frontmatter keys; ADRs, product intent,
     # docs/development/): a person must have released this head
     # (human-reviewed:ok by a push+ collaborator who approved it). A person's
     # release also stands against an agent FAIL: for approval enqueue reads

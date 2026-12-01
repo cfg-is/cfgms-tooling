@@ -502,7 +502,9 @@ for a in "$@"; do
 for l in open(sys.argv[1]).read().split("\n"):
     if l:
         f, o, st = l.split("\t")
-        print(json.dumps({"filename": f, "previous_filename": o or None, "status": st}))' "$GH_FILES_LIST"; exit 0 ;;
+        # a body-only change below the frontmatter (no_story_class.py reads it)
+        print(json.dumps({"filename": f, "previous_filename": o or None, "status": st,
+                          "patch": "@@ -1,4 +1,4 @@\n ---\n name: x\n ---\n-old\n+new"}))' "$GH_FILES_LIST"; exit 0 ;;
     repos/cfg-is/cfgms/pulls/[0-9]*) [[ -n "${GH_FILES_COUNT:-}" ]] || exit 1; echo "$GH_FILES_COUNT"; exit 0 ;;
     */git/trees/*) [[ -n "${GH_TREE:-}" ]] || exit 1
       python3 -c 'import json, sys
