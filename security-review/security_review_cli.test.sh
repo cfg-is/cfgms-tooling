@@ -377,6 +377,25 @@ trap cleanup_fixtures EXIT
 # this repository's real file inventory, only on the stub plan steps' own
 # scope/files -- which also keeps each launch's real snapshot extraction and
 # byte-for-byte verify_snapshot() pass cheap.
+
+# fixture_rm_rf <root> <path> -- rm -rf <path>, but only when the directory
+# that holds it resolves inside <root>. A symbolic link on the way (for
+# example a copied .claude/tooling link) would otherwise send the delete out
+# of the fixture and into the real tree (cfgms-tooling issue #56).
+fixture_rm_rf() {
+  local root="$1" target="$2" real_root parent
+  real_root="$(cd "$root" && pwd -P)"
+  parent="$(cd "$(dirname "$target")" && pwd -P)"
+  case "${parent}/" in
+    "${real_root}/"*) rm -rf -- "${parent}/$(basename "$target")" ;;
+    *)
+      printf 'FAIL: refusing to remove %s: its directory resolves to %s, outside %s\n' \
+        "$target" "$parent" "$real_root" >&2
+      exit 1
+      ;;
+  esac
+}
+
 seed_harness_fixture_repo() {
   local dest="$1"
   mkdir -p "$dest"
@@ -390,11 +409,24 @@ seed_harness_fixture_repo() {
   # files (an untracked file, or a directory symlink, is invisible to
   # `git archive`'s tree walk and would leave the snapshot without a .claude
   # at all).
-  cp -r "${REPO_ROOT}/.claude" "${dest}/.claude"
+  #
+  # The copy must hold real files, never a link back to the checkout: the
+  # rm -rf calls below delete .git and metrics inside it. `-H` follows a
+  # symlinked .claude named on the command line. A symlinked .claude/tooling
+  # inside it is still copied as a link, so replace that link with a real copy
+  # of what it points to. Before this, a run through a symlinked
+  # .claude/tooling deleted the linked clone's .git and metrics/
+  # (cfgms-tooling issue #56).
+  cp -R -H "${REPO_ROOT}/.claude" "${dest}/.claude"
+  if [[ -L "${dest}/.claude/tooling" ]]; then
+    rm -f -- "${dest}/.claude/tooling"
+    mkdir "${dest}/.claude/tooling"
+    cp -R "${REPO_ROOT}/.claude/tooling/." "${dest}/.claude/tooling/"
+  fi
   # .claude/tooling is the cfgms-tooling checkout (a submodule, or a nested
   # clone in that repo's CI). Drop its .git so the fixture tracks the harness
   # as ordinary files instead of recording an embedded repository.
-  rm -rf "${dest}/.claude/tooling/.git"
+  fixture_rm_rf "$dest" "${dest}/.claude/tooling/.git"
   # Byte-compiled caches of the very modules under test have no business in a
   # snapshot that is verified byte-for-byte against its own commit.
   find "${dest}/.claude" -type d -name '__pycache__' -prune -exec rm -rf {} +
@@ -405,7 +437,7 @@ seed_harness_fixture_repo() {
   # place, the #3980 G-2/G-3 coverage gates would fail on every single-planner
   # sweep in this file for a "security"-tier file no stub plan below ever
   # covers -- a gap this fixture repo neither intends nor tests.
-  rm -rf "${dest}/.claude/tooling/metrics"
+  fixture_rm_rf "$dest" "${dest}/.claude/tooling/metrics"
   # harness_runner.py loads the review methodology from
   # .claude/tooling/security-review/docs/methodology.md at import (Issue #3981)
   # and fails closed without it -- already carried by the `.claude` copy
@@ -424,6 +456,63 @@ commit_harness_fixture_repo() {
   git -C "$dest" add .claude .claude/tooling/devcontainer pkg
   git -C "$dest" commit --quiet -m "fixture: harness code and reviewable content"
 }
+
+echo ""
+echo "== the fixture copy deletes nothing through a symlinked .claude/tooling or .claude (cfgms-tooling issue #56) =="
+# make_link_target <dir> -- a stand-in for a cfgms-tooling clone: a .git, a
+# metrics/ directory and one harness file. Throwaway, under $SANDBOX.
+make_link_target() {
+  mkdir -p "$1/.git" "$1/metrics" "$1/security-review"
+  printf 'ref: refs/heads/main\n' > "$1/.git/HEAD"
+  printf 'keep\n' > "$1/metrics/keep.txt"
+  printf 'harness\n' > "$1/security-review/marker.txt"
+}
+# check_link_case <label> <link-target-tooling> <fixture> -- the target keeps
+# its .git and metrics/; the fixture holds a real tooling directory without them.
+check_link_case() {
+  local label="$1" target="$2" fixture="$3"
+  [[ -f "${target}/.git/HEAD" ]] && ok "${label}: the linked tooling keeps its .git" \
+    || bad "${label}: the linked tooling keeps its .git" "deleted: ${target}/.git"
+  [[ -f "${target}/metrics/keep.txt" ]] && ok "${label}: the linked tooling keeps its metrics/" \
+    || bad "${label}: the linked tooling keeps its metrics/" "deleted: ${target}/metrics"
+  if [[ -d "${fixture}/.claude/tooling" && ! -L "${fixture}/.claude/tooling" && ! -L "${fixture}/.claude" ]]; then
+    ok "${label}: the fixture holds .claude/tooling as a real directory"
+  else
+    bad "${label}: the fixture holds .claude/tooling as a real directory" "a link was copied"
+  fi
+  [[ -f "${fixture}/.claude/tooling/security-review/marker.txt" ]] && ok "${label}: the fixture carries the harness files" \
+    || bad "${label}: the fixture carries the harness files" "missing: security-review/marker.txt"
+  [[ ! -e "${fixture}/.claude/tooling/.git" && ! -e "${fixture}/.claude/tooling/metrics" ]] \
+    && ok "${label}: the fixture drops .git and metrics/ from its own copy" \
+    || bad "${label}: the fixture drops .git and metrics/ from its own copy" "still present in ${fixture}"
+}
+
+LINK_CASE="${SANDBOX}/case-symlinked-tooling"
+make_link_target "${LINK_CASE}/clone"
+mkdir -p "${LINK_CASE}/root/.claude"
+ln -s "${LINK_CASE}/clone" "${LINK_CASE}/root/.claude/tooling"
+( REPO_ROOT="${LINK_CASE}/root"; seed_harness_fixture_repo "${LINK_CASE}/fixture" ) >/dev/null
+check_link_case "symlinked .claude/tooling" "${LINK_CASE}/clone" "${LINK_CASE}/fixture"
+
+LINK_CASE2="${SANDBOX}/case-symlinked-claude"
+make_link_target "${LINK_CASE2}/claude/tooling"
+mkdir -p "${LINK_CASE2}/root"
+ln -s "${LINK_CASE2}/claude" "${LINK_CASE2}/root/.claude"
+( REPO_ROOT="${LINK_CASE2}/root"; seed_harness_fixture_repo "${LINK_CASE2}/fixture" ) >/dev/null
+check_link_case "symlinked .claude" "${LINK_CASE2}/claude/tooling" "${LINK_CASE2}/fixture"
+
+LINK_CASE3="${SANDBOX}/case-rm-guard"
+mkdir -p "${LINK_CASE3}/root" "${LINK_CASE3}/outside/victim"
+ln -s "${LINK_CASE3}/outside" "${LINK_CASE3}/root/link"
+set +e
+guard_out=$( (fixture_rm_rf "${LINK_CASE3}/root" "${LINK_CASE3}/root/link/victim") 2>&1 )
+guard_rc=$?
+set -e
+[[ "$guard_rc" -ne 0 ]] && ok "fixture_rm_rf refuses a path whose directory resolves outside the fixture" \
+  || bad "fixture_rm_rf refuses a path whose directory resolves outside the fixture" "rc=${guard_rc}"
+check_contains "fixture_rm_rf names the refusal" "$guard_out" "refusing to remove"
+[[ -d "${LINK_CASE3}/outside/victim" ]] && ok "fixture_rm_rf leaves the outside directory in place" \
+  || bad "fixture_rm_rf leaves the outside directory in place" "deleted: ${LINK_CASE3}/outside/victim"
 
 HARNESS_FIXTURE_REPO="${SANDBOX}/harness-fixture-repo"
 seed_harness_fixture_repo "$HARNESS_FIXTURE_REPO"

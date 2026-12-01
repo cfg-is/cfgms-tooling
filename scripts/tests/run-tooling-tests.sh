@@ -9,6 +9,13 @@
 #
 # Usage: .claude/tooling/scripts/tests/run-tooling-tests.sh [--group <name>[,<name>...]]
 #   Groups: claude-tooling, security-review, devinfra. No flag runs all of them.
+#
+# The runner refuses to start (exit 2) when .claude/tooling, or .claude, is a
+# symbolic link: the tooling must be a real directory inside the cfgms
+# checkout. Through a link, a test that copies .claude and then deletes inside
+# the copy can reach the linked clone; one such run deleted a clone's .git
+# and metrics/ (cfgms-tooling issue #56). A symbolic link above the cfgms
+# checkout itself is fine.
 
 set -euo pipefail
 
@@ -85,6 +92,16 @@ fi
 if [[ ! -f "$REPO_ROOT/go.mod" || ! -d "$REPO_ROOT/.claude/tooling/scripts" ]]; then
     echo "❌ run-tooling-tests.sh must run from a cfgms checkout with this repo at .claude/tooling" >&2
     echo "   resolved REPO_ROOT=$REPO_ROOT" >&2
+    exit 2
+fi
+
+# Refuse a tooling root reached through a symbolic link (see the header).
+TOOLING_ROOT_PHYS="$(cd "$REPO_ROOT/.claude/tooling" && pwd -P)"
+REPO_ROOT_PHYS="$(cd "$REPO_ROOT" && pwd -P)"
+if [[ "$TOOLING_ROOT_PHYS" != "$REPO_ROOT_PHYS/.claude/tooling" ]]; then
+    echo "❌ run-tooling-tests.sh refuses to run: .claude/tooling is reached through a symbolic link" >&2
+    echo "   $REPO_ROOT/.claude/tooling -> $TOOLING_ROOT_PHYS" >&2
+    echo "   Put a real directory copy of the tooling at .claude/tooling and run again (cfgms-tooling issue #56)." >&2
     exit 2
 fi
 
@@ -3373,7 +3390,72 @@ test_tooling_table_rejects_unknown_group() {
     log_pass "TOOLING_TABLE groups: unknown and missing groups are rejected; every real entry has a valid group"
 }
 
+# Issue #56: the runner refuses a .claude/tooling (or .claude) reached through
+# a symbolic link, and still runs when only a directory above the checkout is
+# a link. Each case runs this runner against a throwaway checkout in its own
+# mktemp directory: a go.mod and a tooling copy that holds only this script.
+# The refusal fires before any suite, so nothing outside the temp dir runs.
+test_runner_refuses_symlinked_tooling() {
+    log_test "Testing the runner refuses a symlinked .claude/tooling (issue #56)..."
+
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    trap 'rm -rf "$tmp_dir"; trap - RETURN' RETURN
+    local self="${REPO_ROOT}/.claude/tooling/scripts/tests/run-tooling-tests.sh"
+    local refusal="refuses to run: .claude/tooling is reached through a symbolic link"
+
+    # make_tooling <dir> -- a tooling copy that holds only this runner.
+    make_tooling() {
+        mkdir -p "$1/scripts/tests"
+        cp "$self" "$1/scripts/tests/run-tooling-tests.sh"
+        printf 'keep\n' > "$1/sentinel"
+    }
+
+    # Case 1: .claude/tooling is a link to a separate copy.
+    make_tooling "$tmp_dir/clone"
+    mkdir -p "$tmp_dir/linked/.claude"
+    : > "$tmp_dir/linked/go.mod"
+    ln -s "$tmp_dir/clone" "$tmp_dir/linked/.claude/tooling"
+    local out rc=0
+    out=$(bash "$tmp_dir/linked/.claude/tooling/scripts/tests/run-tooling-tests.sh" --group devinfra 2>&1 </dev/null) || rc=$?
+    if [[ $rc -ne 2 ]] || ! grep -qF -- "$refusal" <<<"$out"; then
+        log_fail "runner did not refuse a symlinked .claude/tooling (exit ${rc}): ${out}"
+        return
+    fi
+    if [[ ! -f "$tmp_dir/clone/sentinel" ]]; then
+        log_fail "runner changed the linked tooling copy while refusing"
+        return
+    fi
+
+    # Case 2: .claude itself is a link.
+    make_tooling "$tmp_dir/claude-real/tooling"
+    mkdir -p "$tmp_dir/linked2"
+    : > "$tmp_dir/linked2/go.mod"
+    ln -s "$tmp_dir/claude-real" "$tmp_dir/linked2/.claude"
+    rc=0
+    out=$(bash "$tmp_dir/linked2/.claude/tooling/scripts/tests/run-tooling-tests.sh" --group devinfra 2>&1 </dev/null) || rc=$?
+    if [[ $rc -ne 2 ]] || ! grep -qF -- "$refusal" <<<"$out"; then
+        log_fail "runner did not refuse a symlinked .claude (exit ${rc}): ${out}"
+        return
+    fi
+
+    # Case 3: a real tooling directory reached through a link ABOVE the
+    # checkout is not refused. Its suites then fail against the stub
+    # checkout; only the absence of the refusal is asserted.
+    make_tooling "$tmp_dir/real/checkout/.claude/tooling"
+    : > "$tmp_dir/real/checkout/go.mod"
+    ln -s "$tmp_dir/real" "$tmp_dir/parent-link"
+    out=$(bash "$tmp_dir/parent-link/checkout/.claude/tooling/scripts/tests/run-tooling-tests.sh" --group devinfra 2>&1 </dev/null) || true
+    if grep -qF -- "$refusal" <<<"$out"; then
+        log_fail "runner refused a real .claude/tooling reached through a link above the checkout: ${out}"
+        return
+    fi
+
+    log_pass "runner refuses a symlinked .claude/tooling or .claude with exit 2, and runs when only a parent is a link"
+}
+
 TOOLING_TABLE=(
+    "test_runner_refuses_symlinked_tooling:claude-tooling"
     "test_live_project_tests_require_opt_in:claude-tooling"
     "test_tooling_table_rejects_unknown_group:claude-tooling"
     "test_pipeline_suite_result_fails_closed:claude-tooling"
