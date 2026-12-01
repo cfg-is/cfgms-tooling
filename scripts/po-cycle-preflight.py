@@ -447,6 +447,39 @@ PRIVATE_SECURITY_MARKER_RE = re.compile(r"<!--\s*private-security-draft\s*-->", 
 # reads it when it links a materialized draft under its epic: a draft with one
 # is a story under an epic, never an owner's own issue.
 DRAFT_PARENT_EPIC_RE = re.compile(r"parent epic[:#\s]*#?(\d+)", re.IGNORECASE)
+# An ADR publish issue (README "ADR publish"; filed by `pipeline-helper.sh
+# file-adr`): a person copies its text with scripts/adr-publish.sh. No story
+# dispatch, owner start or Draft drain builds from it. Any adr-publish marker
+# counts (wider than adr_publish.py's exact begin line, so a malformed block is
+# held too); the hold reason is ADR_PUBLISH_HOLD.
+ADR_PUBLISH_MARKER_RE = re.compile(r"<!--\s*adr-publish", re.IGNORECASE)
+ADR_PUBLISH_HOLD = "adr_publish_issue"
+
+
+def adr_publish_hold(body):
+    """ADR_PUBLISH_HOLD when `body` holds an adr-publish marker, else None."""
+    return ADR_PUBLISH_HOLD if ADR_PUBLISH_MARKER_RE.search(body or "") else None
+
+
+def split_adr_publish_items(items, bodies, status):
+    """(keep, held) for the board items `items` ({number, item_id, title})
+    at `status`. `bodies` maps an issue number, or the item ID of a private
+    draft, to its body. A key missing from it (the body was not read) is
+    held as `adr_publish_unknown`, so an unread body never reaches the
+    drain; an item whose body holds an adr-publish marker is held as
+    ADR_PUBLISH_HOLD. Each held entry: {number, item_id, title, status,
+    reason}."""
+    keep, held = [], []
+    for item in items or []:
+        key = item.get("number") if item.get("number") is not None else item.get("item_id")
+        body = (bodies or {}).get(key)
+        reason = "adr_publish_unknown" if body is None else adr_publish_hold(body)
+        if reason:
+            held.append({"number": item.get("number"), "item_id": item.get("item_id", ""),
+                         "title": item.get("title", ""), "status": status, "reason": reason})
+        else:
+            keep.append(item)
+    return keep, held
 
 
 def owner_draft_hold(body, requires_env=None):
@@ -1467,6 +1500,11 @@ def plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, c
         n = st.get("number")
         if n is None or st.get("is_epic") or st.get("state") != "OPEN":
             continue
+        if st.get("adr_publish"):
+            candidates.append({"number": n, "title": st.get("title", ""), "kind": "issue",
+                               "hold_reason": ADR_PUBLISH_HOLD})
+            owner_path.add(n)          # held from the story dispatch too
+            continue
         if n in active:
             owner_path.add(n)          # an owner builds it now (d)
             continue
@@ -1524,6 +1562,11 @@ def draft_owner_candidates(ready_parsed, runs, lease_rows, caps=None):
     for st in ready_parsed or []:
         iid = st.get("item_id") or None
         if st.get("number") is not None or not iid:
+            continue
+        if st.get("adr_publish"):
+            candidates.append({"number": None, "item_id": iid, "title": st.get("title", ""),
+                               "kind": "draft", "hold_reason": ADR_PUBLISH_HOLD})
+            owner_path.add(iid)        # held from the story dispatch too
             continue
         hold = st.get("owner_draft_hold", "not_owner_flow")
         if hold == "not_owner_flow":
@@ -1919,7 +1962,11 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
         degraded_reasons.append(
             "CFGMS_OWNER_MAX_RUNS is not a whole number of 0 or more (%r%s): every owner start is "
             "held (owner_limit_invalid)" % (shown[:40], "..." if len(shown) > 40 else ""))
-    candidates = owner_start_candidates(out, runs, lease_rows) + plain
+    # An epic whose Ready body holds an adr-publish marker gets no owner
+    # either (plain issues and drafts are held above).
+    adr_keys = {owner_candidate_key(s) for s in ready_parsed or [] if s.get("adr_publish")}
+    candidates = [dict(e, hold_reason=ADR_PUBLISH_HOLD) if owner_candidate_key(e) in adr_keys else e
+                  for e in owner_start_candidates(out, runs, lease_rows)] + plain
     out["owner_start_recommendations"] = compute_owner_start_recommendations(
         candidates, out.get("pipeline_state"), runs, lease_rows,
         develop_broken=dispatch_blocked(code_health),
@@ -2596,6 +2643,8 @@ def parse_story(issue):
         "env_raw": env_raw,
         "all_issue_numbers_in_body": all_nums,
         "all_paths_in_body": all_paths,
+        # an ADR publish issue: held from every build path (adr_publish_hold)
+        "adr_publish": adr_publish_hold(body) is not None,
     }
 
 
@@ -3220,6 +3269,18 @@ def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, 
                 "action": "hold",
                 "reason": f"story issue is {state} — board item is stale, move it to Done",
                 "stale_board": True,
+            })
+            continue
+
+        # ADR publish gate: a person copies the text (adr-publish.sh); no
+        # agent builds from it. First, so the reason is always this one.
+        if s.get("adr_publish"):
+            recommendations.append({
+                "number": num,
+                "item_id": item_id,
+                "action": "hold",
+                "reason": f"{ADR_PUBLISH_HOLD}: the body holds an adr-publish block; a person publishes it with adr-publish.sh, never a story dispatch or an owner",
+                "adr_publish": True,
             })
             continue
 
@@ -4655,8 +4716,21 @@ def main():
         except Exception:
             return item["item_id"], None
 
+    # The Draft items' bodies too: the Draft drain (Tech Lead) must not get an
+    # ADR publish issue (split_adr_publish_items below).
+    draft_status_pure = [itm for itm in draft_issues
+                         if itm.get("number") is None and itm.get("item_id")]
+    draft_status_nums = [itm["number"] for itm in draft_issues
+                         if itm.get("number") is not None and itm["number"] not in story_bodies]
+    draft_status_bodies = {}
+    if draft_status_nums:
+        try:
+            draft_status_bodies = gh_graphql_issues_batch(draft_status_nums)
+        except Exception as e:
+            degraded_reasons.append(f"graphql issues batch (Draft items) failed: {e}")
+
     draft_bodies = {}
-    all_draft_items = ready_draft_items + in_progress_draft_items
+    all_draft_items = ready_draft_items + in_progress_draft_items + draft_status_pure
     if all_draft_items:
         with ThreadPoolExecutor(max_workers=5) as ex:
             futures = {ex.submit(_fetch_draft_body, itm): itm for itm in all_draft_items}
@@ -4670,6 +4744,18 @@ def main():
                         degraded_reasons.append(f"get-item {itm['item_id']} failed for draft body")
                 except Exception as e:
                     degraded_reasons.append(f"draft body fetch failed for {itm.get('item_id')}: {e}")
+
+    # ADR publish issues never reach the Draft drain: held out of
+    # pipeline_state.drafts (and listed in adr_publish_held with the Ready ones,
+    # which every Ready gate holds as adr_publish_issue).
+    draft_item_bodies = {}
+    for itm in draft_issues:
+        n, iid = itm.get("number"), itm.get("item_id")
+        rec = (story_bodies.get(n) or draft_status_bodies.get(n)) if n is not None else draft_bodies.get(iid)
+        if rec is not None:
+            draft_item_bodies[n if n is not None else iid] = rec.get("body") or ""
+    kept_drafts, adr_held = split_adr_publish_items(draft_issues, draft_item_bodies, "Draft")
+    out["pipeline_state"]["drafts"] = kept_drafts
 
     # Build parsed story lists with item_id attached.
     ready_parsed = []
@@ -4742,6 +4828,10 @@ def main():
             for d in (s.get("draft_deps_parsed") or [])
         }
 
+    adr_held += [{"number": s.get("number"), "item_id": s.get("item_id", ""), "title": s.get("title", ""),
+                  "status": "Ready", "reason": ADR_PUBLISH_HOLD}
+                 for s in ready_parsed if s.get("adr_publish")]
+    out["adr_publish_held"] = adr_held
     out["ready_stories"] = ready_parsed
     out["in_progress_stories"] = [
         {

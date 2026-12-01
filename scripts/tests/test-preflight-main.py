@@ -649,6 +649,61 @@ class PreflightMain(unittest.TestCase):
         rec = self.review(self.run_main())[55]
         self.assertIn("no owner run is active for this epic", rec["reason"])
 
+    def test_an_adr_publish_body_reaches_no_build_path(self):
+        """Issue #101: an issue or draft whose body holds an adr-publish
+        marker gets no owner start, no story dispatch and does not reach
+        the Draft drain (pipeline_state.drafts); each one is listed in
+        adr_publish_held with reason adr_publish_issue. A Draft body that
+        cannot be read is held too (adr_publish_unknown)."""
+        adr = ('Text.\n<!-- adr-publish begin path="docs/architecture/decisions/041-x.md" -->\n'
+               "# ADR-041: X\n<!-- adr-publish end -->\n")
+        deps = "\n## Dependencies\nNone\n## Files In Scope\n- `scripts/x.sh`\n"
+
+        def draft(iid, status, body):
+            return {"item_id": iid, "issue_num": None, "title": f"draft {iid}", "status": status,
+                    "body": body, "fields": {}}
+        self.world["epics"] = [{"number": 7, "title": "epic 7"}]
+        self.world["issues"].update({
+            "7": {"title": "epic 7", "labels": ["epic"], "body": adr},                 # an epic
+            "44": {"title": "adr issue", "labels": ["internal"], "body": adr + deps},  # a plain issue
+            "45": {"title": "a fix", "labels": ["internal", "bug"], "body": deps},
+            "46": {"title": "adr at Draft", "labels": ["internal"], "body": "<!--ADR-PUBLISH end -->"},
+            "47": {"title": "a story at Draft", "labels": ["internal"], "body": deps}})
+        self.board = [item(7, "Ready", "epic 7"), item(44, "Ready", "adr issue"),
+                      item(45, "Ready", "a fix"), item(46, "Draft", "adr at Draft"),
+                      item(47, "Draft", "a story at Draft"),
+                      draft("PVTI_draftAD01", "Ready", "<!-- owner-flow -->\n" + adr + deps),
+                      draft("PVTI_draftAD02", "Draft", adr),
+                      draft("PVTI_draftOK02", "Draft", deps)]
+        out = self.run_main()
+        starts = {(r["number"], r["item_id"]): (r["action"], r["reason"])
+                  for r in out["owner_start_recommendations"]}
+        self.assertEqual(starts[(7, "PVTI_item7")], ("hold", "adr_publish_issue"))
+        self.assertEqual(starts[(44, "PVTI_item44")], ("hold", "adr_publish_issue"))
+        self.assertEqual(starts[(None, "PVTI_draftAD01")], ("hold", "adr_publish_issue"))
+        self.assertEqual(starts[(45, "PVTI_item45")], ("start", "ready"))
+        disp = {(r["number"], r["item_id"]): r for r in out["dispatch_recommendations"]}
+        for key in ((44, "PVTI_item44"), (None, "PVTI_draftAD01")):
+            self.assertEqual(disp[key]["action"], "hold")
+            self.assertTrue(disp[key].get("adr_publish"))
+            self.assertTrue(disp[key]["reason"].startswith("adr_publish_issue:"))
+        self.assertNotIn("adr_publish", disp[(45, "PVTI_item45")])
+        self.assertEqual(sorted((d["number"] or 0, d["item_id"]) for d in out["pipeline_state"]["drafts"]),
+                         [(0, "PVTI_draftOK02"), (47, "PVTI_item47")])
+        held = sorted((d["status"], d["number"] or 0, d["item_id"], d["reason"]) for d in out["adr_publish_held"])
+        self.assertEqual(held, [
+            ("Draft", 0, "PVTI_draftAD02", "adr_publish_issue"),
+            ("Draft", 46, "PVTI_item46", "adr_publish_issue"),
+            ("Ready", 0, "PVTI_draftAD01", "adr_publish_issue"),
+            ("Ready", 7, "PVTI_item7", "adr_publish_issue"),
+            ("Ready", 44, "PVTI_item44", "adr_publish_issue")])
+        # a Draft body that cannot be read is held, not passed to the drain
+        del self.world["issues"]["47"]
+        out = self.run_main()
+        self.assertEqual([d["item_id"] for d in out["pipeline_state"]["drafts"]], ["PVTI_draftOK02"])
+        self.assertIn(("PVTI_item47", "adr_publish_unknown"),
+                      [(d["item_id"], d["reason"]) for d in out["adr_publish_held"]])
+
 
 if __name__ == "__main__":
     unittest.main()
