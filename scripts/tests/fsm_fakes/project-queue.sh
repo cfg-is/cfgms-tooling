@@ -22,7 +22,17 @@ except OSError:
 print(json.dumps(d))'
 }
 case "$1" in
-  get-item) item_json | with_status ;;
+  get-item)
+    # FSM_FAKE_PQ_GET_FAIL_AFTER=<n>: the first n get-item calls answer, every
+    # later one fails (0: all fail)
+    if [[ -n "${FSM_FAKE_PQ_GET_FAIL_AFTER:-}" ]]; then
+      count_file="${FSM_FAKE_STATE:-/nonexistent}/get-item-count"
+      mkdir -p "$(dirname "$count_file")"
+      n=$(( $(cat "$count_file" 2>/dev/null || echo 0) + 1 ))
+      printf '%s\n' "$n" > "$count_file"
+      if (( n > FSM_FAKE_PQ_GET_FAIL_AFTER )); then echo "get-item failed" >&2; exit 1; fi
+    fi
+    item_json | with_status ;;
   list-by-status)
     item_json | with_status | WANT="$2" python3 -c '
 import json, os, sys

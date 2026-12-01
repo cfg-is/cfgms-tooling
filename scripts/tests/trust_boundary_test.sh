@@ -14,14 +14,16 @@
 # Agent prompt assembly is not tested here. entrypoint.sh no longer composes
 # prompts: d54ad8b removed its headless dev-agent mode (compose_*_prompt,
 # _zero_work_retry) and every argument shape of that mode exits 2
-# (devcontainer/entrypoint_test.sh T25). The FSM supervisor took over, and its
-# suites own those guards:
-#   - spec from the project item, never issue text; no item refuses the run:
-#     scripts/tests/test-fsm-gates.py TestSpecSource
-#   - fix-pr context keeps only write-access comment and review authors:
-#     scripts/tests/test-fsm-pr-context.py
-#   - zero-work retries count in the ZeroWorkRetries project field:
-#     scripts/tests/test-fsm-scenarios.py test_zero_work
+# (devcontainer/entrypoint_test.sh T25). The FSM supervisor took over. The
+# checks removed from this file moved to scripts/tests/test-fsm-trust-boundary.py,
+# pointed at the supervisor:
+#   - in every mode (issue, branch, fix-pr, resolve-conflict) the agent context
+#     carries the project item body and no issue text, issue comment or
+#     untrusted PR comment; fix-pr keeps write-access feedback;
+#   - an unreadable story item refuses the run before any context is written;
+#   - zero-work retries count in the ZeroWorkRetries field (never comments),
+#     the cap blocks, and a failed read blocks.
+# Related FSM suites: test-fsm-gates.py TestSpecSource, test-fsm-pr-context.py.
 #
 # Run: bash .claude/tooling/scripts/tests/trust_boundary_test.sh
 set -euo pipefail
