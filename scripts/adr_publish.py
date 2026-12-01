@@ -500,8 +500,8 @@ def verify(pr, head=None):
     files = gh_json(["api", "repos/%s/pulls/%d/files?per_page=100" % (REPO, pr)], "files_read")
     if not isinstance(files, list):
         raise Refusal("files_unreadable")
-    if len(files) != 1:
-        raise Refusal("not_exactly_one_file", "%d files" % len(files))
+    if len(files) != 1 or meta.get("changed_files") != 1:
+        raise Refusal("not_exactly_one_file", "%d rows, changed_files %r" % (len(files), meta.get("changed_files")))
     f = files[0] if isinstance(files[0], dict) else {}
     block = issue_block(number)
     if f.get("filename") != block["path"] or f.get("previous_filename"):

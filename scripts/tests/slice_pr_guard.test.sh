@@ -282,16 +282,19 @@ GH_NS_FILES=""
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "files that cannot be read: refused" "$out" "ENQUEUE_REFUSED:7:no_story_files_unknown"
 GH_NS_FILES="fail"
-run "$STORY" "$POACT" enqueue 7 12 --head "$HEAD_A"
-check "file read fails (ADR rule), story PR: refused" "$out" "ENQUEUE_REFUSED:7:adr_files_unknown"
+run "adr/issue-7" "$POACT" enqueue 7 --head "$HEAD_A"
+check "file read fails (ADR rule), adr/ branch: refused" "$out" "ENQUEUE_REFUSED:7:adr_files_unknown"
 check "file read fails (ADR rule): nothing is merged" "$calls" "pr merge" not
+run "$STORY" "$POACT" enqueue 7 12 --head "$HEAD_A"
+check "file read fails, story branch: the ADR rule does not read files" "$calls" "pulls/7/files" not
+check "file read fails, story branch: enqueued as before" "$out" "ENQUEUED:7"
 GH_NS_FILES="docs/architecture/decisions/038-a.md||added"
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "an ADR change with no release: refused as approval" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release"
 check "an ADR change with no release: nothing is merged" "$calls" "pr merge" not
 run "$STORY" "$POACT" enqueue 7 12 --head "$HEAD_A"
-check "an ADR change on a story branch: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
-check "an ADR change on a story branch: nothing is merged" "$calls" "pr merge" not
+check "an ADR change on a story branch: allowed (today's behaviour)" "$out" "ENQUEUED:7"
+check "an ADR change on a story branch: no ADR refusal" "$out" "adr_" not
 GH_NS_FILES="docs/a.md||added"
 run "adr/issue-7" "$POACT" enqueue 7 --head "$HEAD_A"
 check "an adr/ branch of class auto: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_not_approval_class"
@@ -307,9 +310,12 @@ check "adr/issue-7 with a closing reference: refused" "$out" "ENQUEUE_REFUSED:7:
 check "adr/issue-7 with a closing reference: nothing is merged" "$calls" "pr merge" not
 run "adr/issue-7" "$POACT" enqueue 7
 check "adr/issue-7 with a closing reference, no --head: refused by the ADR rule" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
+run "ADR/issue-7" "$POACT" enqueue 7 --head "$HEAD_A"
+check "ADR/issue-7 (upper case) with a closing reference: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
+run "Adr/Issue-7" "$POACT" enqueue 7 12 --head "$HEAD_A"
+check "Adr/Issue-7 with a story argument: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
 run "feature/x" "$POACT" enqueue 7 --head "$HEAD_A"
-check "an ADR change with a closing reference on any branch: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
-check "an ADR change with a closing reference: nothing is merged" "$calls" "pr merge" not
+check "an ADR change with a closing reference on another branch: no ADR refusal" "$out" "adr_" not
 GH_CLOSES=0
 # == class claude_dir: two clean review runs of the head, from the host's records ==
 rec() {  # rec <run_id> <head> <verdict> [findings] [pr]  -- a counted record, as collect writes it

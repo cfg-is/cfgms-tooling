@@ -402,8 +402,8 @@ request's text equals the issue's text. It passes only when:
 - the pull request has exactly one commit, the head; its author and committer
   are the account gh acts as; its message has no closing keyword; its one
   parent is the merge base with develop;
-- it changes exactly one file, the block's path (`added`, or `modified` for
-  `replace`; no rename);
+- it changes exactly one file (one row, and the PR's `changed_files` is 1),
+  the block's path (`added`, or `modified` for `replace`; no rename);
 - on develop, no other ADR has the number NNN, and the path is absent (or,
   for `replace`, present);
 - at the head, read from the git trees API (no link followed), every folder
@@ -415,17 +415,26 @@ It prints `ADR_VERIFY:PASS ...` or `ADR_VERIFY:FAIL:<reason> ...`.
 
 ### The ADR rule in review-pr and enqueue
 
-A pull request from an `adr/` branch, or one that changes (or renames from) a
-path under `docs/architecture/decisions/`, is reviewed and merged only as a
-no-story pull request of class approval (`agent-dispatch.sh _adr_guard`,
-used by `review-pr` and `po-act.sh enqueue`). A story or item branch, a slice,
-a story argument or a closing reference refuses it
-(`adr_change_needs_no_story_approval`), as does an `adr/` branch of another
-class (`adr_change_not_approval_class`), an `adr/` branch not named
-`adr/issue-<N>` (`adr_branch_malformed`) and a file list that cannot be read
-(`adr_files_unknown`). For an `adr/issue-<N>` pull request, `review-pr` runs
-`verify` on the host, bound to the reviewed head, and puts the line in the
-review prompt; the reviewer reports it in the verdict comment.
+A pull request from an `adr/` branch (compared in lower case, so `ADR/...`
+counts too) is reviewed and merged only as a no-story pull request of class
+approval (`agent-dispatch.sh _adr_guard`, used by `review-pr` and
+`po-act.sh enqueue` on every way, before the story, item and slice arms act).
+A story or item branch, a slice, a story argument or a closing reference
+refuses it (`adr_change_needs_no_story_approval`), as does another class
+(`adr_change_not_approval_class`), a name other than exactly `adr/issue-<N>`
+(`adr_branch_malformed`) and a file list that cannot be read whole: the read
+fails, the rows are not exactly the PR's `changed_files`, or `changed_files`
+is 3000 or more (`adr_files_unknown`). The file list is read only for an
+`adr/` branch.
+
+Any other branch keeps its normal way: a story, slice or item pull request
+may change files under `docs/architecture/decisions/` (owner and story work
+does), and a no-story pull request that does is class approval by
+`no_story_class.py`, as before.
+
+For an `adr/issue-<N>` pull request, `review-pr` runs `verify` on the host,
+bound to the reviewed head, and puts the line in the review prompt; the
+reviewer reports it in the verdict comment.
 
 ## Tests
 

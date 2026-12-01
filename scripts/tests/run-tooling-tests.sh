@@ -2095,8 +2095,6 @@ PQEOF
 #!/usr/bin/env bash
 if [[ "$1" == "pr" && "$2" == "view" ]]; then
     printf '{"state":"OPEN","headRefName":"feature/item-ABCD12345678-agent","headRefOid":"1111111111111111111111111111111111111111","body":"No fixes link","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"trusted-maintainer"}}\n'
-elif [[ "$1" == "api" && "$2" == repos/cfg-is/cfgms/pulls/*/files ]]; then
-    : # the ADR rule's file read (_pr_touches_adr): zero rows, no ADR path
 elif [[ "$1" == "auth" && "$2" == "token" ]]; then
     echo "fake-token"
 else

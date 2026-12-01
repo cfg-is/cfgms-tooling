@@ -1133,9 +1133,9 @@ _review_refusal_hint() {
     no_story_files_unknown)
       echo "the changed files of the PR could not be read (gh api pulls/<N>/files); retry next cycle." ;;
     adr_files_unknown)
-      echo "the changed files of the PR could not be read for the ADR rule (gh api pulls/<N>/files); retry next cycle." ;;
+      echo "the changed files of an adr/ PR could not be read whole for the ADR rule (gh api pulls/<N>/files, rows equal to changed_files, under 3000); retry next cycle." ;;
     adr_change_needs_no_story_approval)
-      echo "an adr/ branch or a change under docs/architecture/decisions/ merges only as a PR with no story and no closing reference (class approval, a person's release): remove the closing keyword and the story link, or move the ADR change to its own PR (adr-publish.sh)." ;;
+      echo "a PR from an adr/ branch merges only as a PR with no story and no closing reference (class approval, a person's release): remove the closing keyword and the story link (adr-publish.sh writes Refs #N)." ;;
     adr_change_not_approval_class)
       echo "a PR from an adr/ branch must be class approval (an ADR under docs/architecture/decisions/): it changes only other paths." ;;
     adr_branch_malformed)
@@ -1401,45 +1401,61 @@ _no_story_class_of() {
   printf '%s\n' "$@" | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py"
 }
 
+# _adr_branch <branch>
+#   True for a branch whose name, in lower case, starts with adr/ (the
+#   branches adr-publish.sh makes, and any look-alike such as ADR/...).
+_adr_branch() {
+  [[ "${1,,}" == adr/* ]]
+}
+
 # _pr_touches_adr <pr_num>
 #   "yes" when the PR changes (or renames from) a path under
 #   docs/architecture/decisions/ (no_story_class.py adr), "no", or "unknown"
-#   when the file list cannot be read (callers fail closed).
+#   when the file list cannot be read whole: the read fails, changed_files is
+#   not a number or is 3000 or more (GitHub lists at most 3000 files), or the
+#   rows are not exactly changed_files (callers fail closed).
 _pr_touches_adr() {
-  local rows
+  local rows count
+  count=$(gh api "repos/cfg-is/cfgms/pulls/$1" --jq '.changed_files' 2>/dev/null </dev/null) || count=""
   # The same read as _no_story_files_check: one JSON row per file.
   if ! rows=$(gh api "repos/cfg-is/cfgms/pulls/$1/files" --paginate \
       --jq '.[] | {filename, previous_filename, status} | tojson' 2>/dev/null </dev/null); then
     echo unknown
     return 0
   fi
-  printf '%s\n' "$rows" | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py" adr 2>/dev/null \
+  if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+    echo unknown
+    return 0
+  fi
+  printf '%s\n' "$rows" | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py" adr "$count" 2>/dev/null \
     || echo unknown
 }
 
 # _adr_guard <branch> <touches: yes|no|unknown> <no_story: true|false> [<class line>]
-#   The ADR rule of review-pr and enqueue. A PR from an adr/ branch, or one
-#   that changes docs/architecture/decisions/, goes only the no-story way and
-#   only as class approval (a person's release): a story, item, slice or
-#   closing reference would let an agent's PASS enqueue it. Prints "ok" or a
-#   refusal reason. Without a class line only the way is checked (before the
-#   class is read).
+#   The ADR rule of review-pr and enqueue, on every way (story, item, slice,
+#   no story). A PR from an adr/ branch (any case: _adr_branch) goes only the
+#   no-story way and only as class approval (a person's release): a story
+#   argument, a story or item branch, a slice or a closing reference would
+#   let an agent's PASS enqueue it. Any other branch: "ok" here (a story,
+#   slice or item PR may edit docs/architecture/decisions/ on its normal way;
+#   a no-story PR that does is class approval by no_story_class.py).
+#   <touches> is read only for an adr/ branch; "unknown" refuses it. Prints
+#   "ok" or a refusal reason. Without a class line only the way is checked.
 _adr_guard() {
-  local branch="$1" touches="$2" no_story="$3" cls="${4:-}" adr_branch=false
-  [[ "$branch" == adr/* ]] && adr_branch=true
-  if [[ "$touches" != yes && "$touches" != no ]]; then
-    echo "adr_files_unknown"
+  local branch="$1" touches="$2" no_story="$3" cls="${4:-}"
+  if ! _adr_branch "$branch"; then
+    echo "ok"
     return 0
   fi
-  if [[ "$adr_branch" == false && "$touches" == no ]]; then
-    echo "ok"
+  if [[ "$touches" != yes && "$touches" != no ]]; then
+    echo "adr_files_unknown"
     return 0
   fi
   if [[ "$no_story" != true ]]; then
     echo "adr_change_needs_no_story_approval"
     return 0
   fi
-  if [[ "$adr_branch" == true && ! "$branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
+  if [[ ! "$branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
     echo "adr_branch_malformed"
     return 0
   fi
@@ -2643,9 +2659,8 @@ Commands:
                                             hooks/ folders, non-.md files, a changed frontmatter block; those
                                             three docs folders): PASS waits for a person
                                             (a release by another account, or the owner merges
-                                            it in GitHub); a PR from an adr/ branch or one that
-                                            changes docs/architecture/decisions/ is reviewed only
-                                            as no-story class approval (else REVIEW_REFUSED
+                                            it in GitHub); a PR from an adr/ branch (any case) is
+                                            reviewed only as no-story class approval (else REVIEW_REFUSED
                                             adr_change_needs_no_story_approval /
                                             adr_change_not_approval_class / adr_branch_malformed /
                                             adr_files_unknown); an adr/issue-<N> PR's prompt
@@ -4018,9 +4033,13 @@ PYEOF
     slice_num=""
     item_last12=""
     story_num=""
-    # The ADR rule (_adr_guard): read the files before the story is resolved;
-    # checked once the way (story, item, slice or no story) is known.
-    adr_touches=$(_pr_touches_adr "$pr_num")
+    # The ADR rule (_adr_guard): for an adr/ branch, read the files before the
+    # story is resolved; checked once the way (story, item, slice or no story)
+    # is known.
+    adr_touches=""
+    if _adr_branch "$pr_branch"; then
+      adr_touches=$(_pr_touches_adr "$pr_num")
+    fi
     resolution=$(resolve_pr_story_or_item "$pr_branch" "$pr_body")
     # GitHub closes an issue on more keyword forms than the body match reads
     # (any case, "fix", "resolved", ...). A PR that GitHub would treat as
@@ -4093,10 +4112,9 @@ PYEOF
           "bad_mode "*) _emit_review_refused "$pr_num" "no_story_bad_mode (${nostory_files#bad_mode })" ;;
           *) _emit_review_refused "$pr_num" "no_story_files_unknown" ;;
         esac
-        # An ADR change (an adr/ branch or a path under
-        # docs/architecture/decisions/) must be class approval: a person's
-        # release. A pull request that adr-publish.sh opened: the host checks
-        # the copy byte for byte and the reviewer reports it.
+        # An adr/ branch must be class approval: a person's release. A pull
+        # request that adr-publish.sh opened: the host checks the copy byte
+        # for byte and the reviewer reports it.
         adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" true "$nostory_files")
         if [[ "$adr_guard" != "ok" ]]; then
           _emit_review_refused "$pr_num" "$adr_guard"

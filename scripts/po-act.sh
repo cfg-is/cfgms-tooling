@@ -1797,12 +1797,14 @@ except Exception: print('')" 2>/dev/null || echo "")
         fi
       fi
     fi
-    # The ADR rule (agent-dispatch.sh _adr_guard): a PR from an adr/ branch or
-    # one that changes docs/architecture/decisions/ merges only as a no-story
-    # PR of class approval (a person's release), never with a story argument,
-    # a story or item branch, a slice or a closing reference. Its class is
-    # checked again below.
-    enqueue_adr_touches=$(_pr_touches_adr "$pr")
+    # The ADR rule (agent-dispatch.sh _adr_guard), on every way: a PR from an
+    # adr/ branch (any case) merges only as a no-story PR of class approval (a
+    # person's release), never with a story argument, a story or item branch,
+    # a slice or a closing reference. Its class is checked again below.
+    enqueue_adr_touches=""
+    if _adr_branch "$enqueue_branch"; then
+      enqueue_adr_touches=$(_pr_touches_adr "$pr")
+    fi
     enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" "$enqueue_no_story")
     if [[ "$enqueue_adr" != "ok" ]]; then
       echo "ENQUEUE_REFUSED:${pr}:${enqueue_adr}"

@@ -552,7 +552,8 @@ class PRBase(Base):
             if st == "renamed":
                 row["previous_filename"] = parts[1]
             rows.append(row)
-        self.state["pr"] = {"head": {"ref": ref, "sha": sha, "repo": {"full_name": repo}}, "base": {"ref": base}}
+        self.state["pr"] = {"head": {"ref": ref, "sha": sha, "repo": {"full_name": repo}}, "base": {"ref": base},
+                            "changed_files": len(rows)}
         self.state["files"] = rows
         self.state["closing"] = 0
         self.state["commits"] = self.commits_of(sha)
@@ -672,6 +673,11 @@ class Verify(PRBase):
 
     def test_second_file(self):
         self.make_branch({PATH_OK: TEXT_OK.encode(), "docs/architecture/decisions/README.md": b"x\n"})
+        self.failed("not_exactly_one_file")
+
+    def test_changed_files_count(self):
+        self.published()
+        self.state["pr"]["changed_files"] = 2   # the list shows one row of two
         self.failed("not_exactly_one_file")
 
     def test_wrong_path(self):
@@ -887,7 +893,8 @@ class ReviewHook(PRBase):
     def test_review_pr_wiring(self):
         with open(DISPATCH) as f:
             src = f.read()
-        self.assertIn('adr_touches=$(_pr_touches_adr "$pr_num")\n    resolution=$(resolve_pr_story_or_item', src)
+        self.assertIn('    if _adr_branch "$pr_branch"; then\n      adr_touches=$(_pr_touches_adr "$pr_num")\n    fi\n'
+                      '    resolution=$(resolve_pr_story_or_item', src)
         self.assertIn('adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" "$adr_way")', src)
         self.assertIn('adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" true "$nostory_files")', src)
         self.assertIn('adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review")', src)
@@ -905,29 +912,37 @@ class Guard(Base):
         return r.stdout.strip()
 
     def test_table(self):
+        A = "approval docs/architecture/decisions/038-a.md"
         cases = [
-            (("feature/story-1-a", "no", "false"), "ok"),
-            (("feature/story-1-a", "no", "true", "auto docs/a.md"), "ok"),
-            (("feature/story-1-a", "yes", "false"), "adr_change_needs_no_story_approval"),
-            (("feature/epic-1-slice-2", "yes", "false"), "adr_change_needs_no_story_approval"),
-            (("feature/x", "yes", "true"), "ok"),
-            (("feature/x", "yes", "true", "approval docs/architecture/decisions/a.md"), "ok"),
-            (("feature/x", "yes", "true", "auto docs/a.md"), "adr_change_not_approval_class"),
-            (("feature/x", "yes", "true", "claude_dir .claude/a.md"), "adr_change_not_approval_class"),
+            # other branches: today's behaviour, whatever they touch
+            (("feature/story-1-a", "", "false"), "ok"),
+            (("feature/story-1-a", "yes", "false"), "ok"),
+            (("feature/epic-1-slice-2", "unknown", "false"), "ok"),
+            (("feature/item-abc-agent", "yes", "false"), "ok"),
+            (("feature/x", "yes", "true", "auto docs/a.md"), "ok"),
+            (("radr/issue-7", "yes", "false"), "ok"),
+            # adr/ branches, any case
+            (("adr/issue-7", "yes", "true", A), "ok"),
+            (("adr/issue-7", "yes", "true"), "ok"),
+            (("adr/issue-7", "yes", "false"), "adr_change_needs_no_story_approval"),
             (("adr/issue-7", "no", "false"), "adr_change_needs_no_story_approval"),
-            (("adr/issue-7", "no", "true", "auto docs/a.md"), "adr_change_not_approval_class"),
-            (("adr/issue-7", "yes", "true", "approval docs/architecture/decisions/038-a.md"), "ok"),
+            (("ADR/issue-7", "yes", "false"), "adr_change_needs_no_story_approval"),
+            (("Adr/issue-7", "yes", "true", A), "adr_branch_malformed"),
+            (("ADR/ISSUE-7", "yes", "true", A), "adr_branch_malformed"),
             (("adr/issue-07", "yes", "true"), "adr_branch_malformed"),
             (("adr/x", "yes", "true"), "adr_branch_malformed"),
-            (("adr/issue-7", "unknown", "true"), "adr_files_unknown"),
-            (("feature/x", "unknown", "true"), "adr_files_unknown"),
-            (("feature/x", "", "true"), "adr_files_unknown"),
+            (("adr/issue-7", "no", "true", "auto docs/a.md"), "adr_change_not_approval_class"),
+            (("adr/issue-7", "yes", "true", "claude_dir .claude/a.md"), "adr_change_not_approval_class"),
+            (("adr/issue-7", "unknown", "true", A), "adr_files_unknown"),
+            (("adr/issue-7", "", "true", A), "adr_files_unknown"),
+            (("ADR/x", "unknown", "true"), "adr_files_unknown"),
         ]
         for args, want in cases:
             self.assertEqual(self.guard(*args), want, args)
 
-    def touches(self, files, broken=False):
+    def touches(self, files, count=None, broken=False):
         self.state["files"] = files
+        self.state["pr"] = {"changed_files": len(files) if count is None else count}
         self.state["broken"] = broken
         with open(self.state_file, "w") as f:
             json.dump(self.state, f)
@@ -945,6 +960,15 @@ class Guard(Base):
         self.assertEqual(self.touches([{"filename": "docs/../docs/architecture/decisions/x.md", "status": "added"}]), "yes")
         self.assertEqual(self.touches([]), "no")
         self.assertEqual(self.touches([{"filename": PATH_OK}], broken=True), "unknown")
+
+    def test_touches_count(self):
+        one = [{"filename": "docs/a.md", "status": "added"}]
+        self.assertEqual(self.touches(one, count=2), "unknown")      # a row missing
+        self.assertEqual(self.touches(one * 2, count=1), "unknown")  # a row too many
+        self.assertEqual(self.touches([], count=1), "unknown")
+        self.assertEqual(self.touches(one * 3000, count=3000), "unknown")  # GitHub stops at 3000
+        self.assertEqual(self.touches(one * 2999, count=2999), "no")
+        self.assertEqual(self.touches(one, count="x"), "unknown")
 
 
 class Output(unittest.TestCase):

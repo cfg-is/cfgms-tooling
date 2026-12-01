@@ -1004,16 +1004,22 @@ done
 NS_CLOSING_FAIL=1 run_nostory closingfail false "" "docs/a.md\t\tmodified"
 refused closingfail "closing_refs_unknown"
 
-# The ADR rule (_adr_guard): an adr/ branch or a change under
-# docs/architecture/decisions/ is reviewed only as no-story class approval.
+# The ADR rule (_adr_guard): a PR from an adr/ branch (any case) is reviewed
+# only as no-story class approval. Any other branch keeps today's behaviour:
+# a story PR that edits docs/architecture/decisions/ gets the story prompt.
 git -C "$PR_ROOT/origin" branch adr/issue-7
 git -C "$PR_ROOT/origin" branch adr/other
+git -C "$PR_ROOT/origin" branch ADR/issue-7
 for body in "fixes #12" "Closes #12"; do
-  NS_BODY="$body" NS_CLOSING=12 run_nostory "adr-closes-${body// /_}" false "" "docs/architecture/decisions/038-a.md\t\tadded"
-  refused "adr-closes-${body// /_}" "adr_change_needs_no_story_approval"
+  NS_BODY="$body" NS_CLOSING=12 run_nostory "adr-story-${body// /_}" false "" "docs/architecture/decisions/038-a.md\t\tadded"
+  assert_adv "story PR ('$body') editing an ADR, other branch: the story prompt, not refused" "grep -qF 'story:12 --project-item' '$PR_ROOT/prompt.md' && ! grep -q 'REVIEW_REFUSED' '$PR_ROOT/launch-adr-story-${body// /_}.out'"
 done
-NS_BRANCH=adr/issue-7 NS_CLOSING=12 run_nostory adr-branch-closes false "" "docs/a.md\t\tmodified"
+NS_BRANCH=adr/issue-7 NS_CLOSING=12 run_nostory adr-branch-closes false "" "docs/architecture/decisions/038-a.md\t\tadded"
 refused adr-branch-closes "adr_change_needs_no_story_approval"
+NS_BRANCH=ADR/issue-7 NS_CLOSING=12 run_nostory adr-branch-upper-closes false "" "docs/architecture/decisions/038-a.md\t\tadded"
+refused adr-branch-upper-closes "adr_change_needs_no_story_approval"
+NS_BRANCH=ADR/issue-7 run_nostory adr-branch-upper false "" "docs/architecture/decisions/038-a.md\t\tadded"
+refused adr-branch-upper "adr_branch_malformed"
 NS_BRANCH=adr/issue-7 run_nostory adr-branch-auto false "" "docs/a.md\t\tmodified"
 refused adr-branch-auto "adr_change_not_approval_class"
 NS_BRANCH=adr/other run_nostory adr-branch-name false "" "docs/architecture/decisions/038-a.md\t\tadded"
@@ -1022,8 +1028,12 @@ run_nostory adr-rename-out false "" "docs/a.md\tdocs/architecture/decisions/031-
 assert_adv "a rename out of the ADR folder is class approval" "grep -qF 'Its class is APPROVAL' '$PR_ROOT/prompt.md'"
 NS_BRANCH=adr/issue-7 run_nostory adr-publish false "" "docs/architecture/decisions/038-a.md\t\tadded"
 assert_adv "adr/issue-7, class approval: reviewed, the prompt carries the host's verify line" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-adr-publish.out' && grep -qF 'Its class is APPROVAL' '$PR_ROOT/prompt.md' && grep -qF 'ADR copy check:' '$PR_ROOT/prompt.md' && grep -qE '^    ADR_VERIFY:(PASS|FAIL:)' '$PR_ROOT/prompt.md'"
-GH_FILES_FAIL=1 run_nostory adr-files-fail false "" "docs/a.md\t\tmodified"
+NS_BRANCH=adr/issue-7 GH_FILES_FAIL=1 run_nostory adr-files-fail false "" "docs/architecture/decisions/038-a.md\t\tadded"
 refused adr-files-fail "adr_files_unknown"
+NS_BRANCH=adr/issue-7 NS_COUNT=2 run_nostory adr-files-short false "" "docs/architecture/decisions/038-a.md\t\tadded"
+refused adr-files-short "adr_files_unknown"
+GH_FILES_FAIL=1 run_nostory files-fail-other false "" "docs/a.md\t\tmodified"
+refused files-fail-other "no_story_files_unknown"
 
 assert_adv "class hook: approval for settings" '[[ "$("$DISPATCH" _test-no-story-class .claude/tooling .claude/settings.json)" == "approval .claude/settings.json" ]]'
 assert_adv "class hook: claude_dir for the pointer and a command" '[[ "$("$DISPATCH" _test-no-story-class .claude/tooling .claude/commands/x.md)" == "claude_dir .claude/commands/x.md" ]]'
