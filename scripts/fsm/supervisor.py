@@ -1126,7 +1126,8 @@ class Supervisor:
             self.svc.board.update_field(item, "status", "Blocked")
             return
         raw = str((data.get("fields") or {}).get("ZeroWorkRetries", "") or "0").strip() or "0"
-        if not raw.isdigit():
+        # isdigit() alone accepts digits such as "²" that int() refuses
+        if not (raw.isascii() and raw.isdigit()):
             self.svc.board.update_field(item, "status", "Blocked")
             return
         n = int(raw)
