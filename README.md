@@ -323,6 +323,121 @@ All three refuse, before any network call:
 A body can still @mention users and cross-reference issues; the Tech Lead's
 body rules cover that.
 
+## ADR publish
+
+The founder approves an ADR's text with Reeve. Reeve puts the text, word for
+word, in a cfgms issue, in one marked block (below). A person runs
+`scripts/adr-publish.sh <issue>` on the host. It copies the text to the path
+in the block, byte for byte, and opens the pull request. No agent writes or
+changes the text, and no owner run is started.
+
+### ADR publish block
+
+One block per issue. The start line, the text, the end line, each marker on a
+line of its own and exactly as shown (no spaces before or after, LF line
+ends):
+
+```text
+<!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" -->
+# ADR-NNN: <title>
+
+<the approved text, word for word>
+<!-- adr-publish end -->
+```
+
+- The path is `docs/architecture/decisions/` + three digits + `-` + lowercase
+  ASCII words (`a-z`, `0-9`) joined by single `-` + `.md`; at most 120
+  characters. The file must not exist on develop, and no other ADR may have
+  the same number.
+- To change an ADR that exists, the start line ends in ` replace`:
+  `<!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" replace -->`.
+  The file must then exist on develop.
+- The text is every line between the two marker lines. The file gets those
+  lines, each ending in LF (so the file ends in one LF). Its first line is
+  `# ADR-NNN: <title>`, with the NNN of the path. The title must not hold a
+  GitHub closing keyword (`close`, `closes`, `closed`, `fix`, `fixes`,
+  `fixed`, `resolve`, `resolves`, `resolved`, any case, an optional colon,
+  then `#N`, `owner/repo#N` or an issue URL).
+- The text is valid UTF-8 with no control character other than tab and LF
+  (no CR) and no character of the Unicode classes Cf (format: bidirectional
+  controls, zero-width characters, the byte order mark), Zl, Zp (line and
+  paragraph separators), Co (private use) or Cn (unassigned).
+- No other line of the body contains `<!-- adr-publish`.
+- The issue is filed by Reeve (its GitHub App, GraphQL `author` Bot
+  `cfg-reeve`) and locked. Every edit of the body is by Reeve's App too: one
+  edit by any other account refuses the issue. To change the text, Reeve
+  edits the body (or files a new issue); a person never edits it.
+- The issue body can hold other text around the block; only the block is
+  copied. GitHub keeps an issue body under 65536 characters.
+
+### What it does
+
+`adr-publish.sh <issue>` (refused when `CFGMS_AUTONOMOUS` is set) checks the
+rules above, makes a fresh clone of develop (`gh repo clone`, a temporary
+folder), refuses when a folder on the way to the path is not a real folder,
+writes the text without following a link, commits
+`docs: add ADR NNN <title> (Issue #N)` (`replace` for a replace block) with
+the account gh acts as (`gh api user`) as author and committer (its
+`<id>+<login>@users.noreply.github.com` address), pushes branch
+`adr/issue-<N>` and opens a pull request to develop whose body gives the
+text's sha256. When a pull request from that branch (any state) or the branch
+exists, it says so and changes nothing.
+
+The `CFGMS_AUTONOMOUS` refusal is advisory: every agent container holds the
+host's GitHub token, and an agent that unsets the variable, or makes the same
+commit by hand, is not stopped by it. The real control is the founder's
+release: the pull request is class approval, and only a person lets it merge.
+
+The commit and the body say `Refs #N`, not `Fixes #N`: GitHub links a closing
+keyword in a body or a commit message, and a pull request that closes an
+issue takes the story path, where an agent's PASS enqueues it. With no closing
+reference the pull request is a no-story pull request of class approval (an
+ADR): a person reads and merges it. Close the issue by hand after the merge.
+
+`adr-publish.sh verify <pr> [--head <sha>]` is the check that the pull
+request's text equals the issue's text. It passes only when:
+
+- the head is branch `adr/issue-<N>` of cfg-is/cfgms (not a fork), the base is
+  develop, and the pull request has no closing issue reference;
+- the pull request has exactly one commit, the head; its author and committer
+  are the account gh acts as; its message has no closing keyword; its one
+  parent is the merge base with develop;
+- it changes exactly one file (one row, and the PR's `changed_files` is 1),
+  the block's path (`added`, or `modified` for `replace`; no rename);
+- on develop, no other ADR has the number NNN, and the path is absent (or,
+  for `replace`, present);
+- at the head, read from the git trees API (no link followed), every folder
+  on the way is a real folder and the path is a regular file (mode 100644)
+  whose blob bytes equal the block;
+- issue N still passes the author, edit, lock and block rules.
+
+It prints `ADR_VERIFY:PASS ...` or `ADR_VERIFY:FAIL:<reason> ...`.
+
+### The ADR rule in review-pr and enqueue
+
+A pull request from an `adr/` branch (compared in lower case, so `ADR/...`
+counts too) is reviewed and merged only as a no-story pull request of class
+approval (`agent-dispatch.sh _adr_guard`, used by `review-pr` and
+`po-act.sh enqueue` on every way, before the story, item and slice arms act).
+A story or item branch, a slice, a story argument or a closing reference
+refuses it (`adr_change_needs_no_story_approval`), as does another class
+(`adr_change_not_approval_class`), a name other than exactly `adr/issue-<N>`
+(`adr_branch_malformed`) and a file list that cannot be read whole: the read
+fails, the rows are not exactly the PR's `changed_files`, or `changed_files`
+is 3000 or more (`adr_files_unknown`). The file list is read only for an
+`adr/` branch. Enqueue reads the head again after the file read and refuses
+when it moved (`head_moved_during_adr_check`): the merge is bound to the head
+it read first.
+
+Any other branch keeps its normal way: a story, slice or item pull request
+may change files under `docs/architecture/decisions/` (owner and story work
+does), and a no-story pull request that does is class approval by
+`no_story_class.py`, as before.
+
+For an `adr/issue-<N>` pull request, `review-pr` runs `verify` on the host,
+bound to the reviewed head, and puts the line in the review prompt; the
+reviewer reports it in the verdict comment.
+
 ## Tests
 
 From a cfgms checkout:

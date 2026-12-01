@@ -1132,6 +1132,14 @@ _review_refusal_hint() {
       echo "the issues that the PR closes (closingIssuesReferences) could not be read; retry next cycle." ;;
     no_story_files_unknown)
       echo "the changed files of the PR could not be read (gh api pulls/<N>/files); retry next cycle." ;;
+    adr_files_unknown)
+      echo "the changed files of an adr/ PR could not be read whole for the ADR rule (gh api pulls/<N>/files, rows equal to changed_files, under 3000); retry next cycle." ;;
+    adr_change_needs_no_story_approval)
+      echo "a PR from an adr/ branch merges only as a PR with no story and no closing reference (class approval, a person's release): remove the closing keyword and the story link (adr-publish.sh writes Refs #N)." ;;
+    adr_change_not_approval_class)
+      echo "a PR from an adr/ branch must be class approval (an ADR under docs/architecture/decisions/): it changes only other paths." ;;
+    adr_branch_malformed)
+      echo "an adr/ branch must be named adr/issue-<N> (adr-publish.sh names it)." ;;
     review_records_unknown|review_records_unwritable)
       echo "the host's review record folder (CFGMS_REVIEW_RECORD_DIR, default ~/.local/state/cfgms/review-verdicts) is not a directory of this user that only this user can write, or cannot be read; fix its owner or mode (chmod 700), then retry." ;;
     no_project_item_for_story_*)
@@ -1391,6 +1399,85 @@ resolve_pr_story_or_item() {
 #   "unknown" for no path.
 _no_story_class_of() {
   printf '%s\n' "$@" | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py"
+}
+
+# _adr_branch <branch>
+#   True for a branch whose name, in lower case, starts with adr/ (the
+#   branches adr-publish.sh makes, and any look-alike such as ADR/...).
+_adr_branch() {
+  [[ "${1,,}" == adr/* ]]
+}
+
+# _pr_touches_adr <pr_num>
+#   "yes" when the PR changes (or renames from) a path under
+#   docs/architecture/decisions/ (no_story_class.py adr), "no", or "unknown"
+#   when the file list cannot be read whole: the read fails, changed_files is
+#   not a number or is 3000 or more (GitHub lists at most 3000 files), or the
+#   rows are not exactly changed_files (callers fail closed).
+_pr_touches_adr() {
+  local rows count
+  count=$(gh api "repos/cfg-is/cfgms/pulls/$1" --jq '.changed_files' 2>/dev/null </dev/null) || count=""
+  # The same read as _no_story_files_check: one JSON row per file.
+  if ! rows=$(gh api "repos/cfg-is/cfgms/pulls/$1/files" --paginate \
+      --jq '.[] | {filename, previous_filename, status} | tojson' 2>/dev/null </dev/null); then
+    echo unknown
+    return 0
+  fi
+  if [[ ! "$count" =~ ^[0-9]+$ ]]; then
+    echo unknown
+    return 0
+  fi
+  printf '%s\n' "$rows" | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py" adr "$count" 2>/dev/null \
+    || echo unknown
+}
+
+# _adr_guard <branch> <touches: yes|no|unknown> <no_story: true|false> [<class line>]
+#   The ADR rule of review-pr and enqueue, on every way (story, item, slice,
+#   no story). A PR from an adr/ branch (any case: _adr_branch) goes only the
+#   no-story way and only as class approval (a person's release): a story
+#   argument, a story or item branch, a slice or a closing reference would
+#   let an agent's PASS enqueue it. Any other branch: "ok" here (a story,
+#   slice or item PR may edit docs/architecture/decisions/ on its normal way;
+#   a no-story PR that does is class approval by no_story_class.py).
+#   <touches> is read only for an adr/ branch; "unknown" refuses it. Prints
+#   "ok" or a refusal reason. Without a class line only the way is checked.
+_adr_guard() {
+  local branch="$1" touches="$2" no_story="$3" cls="${4:-}"
+  if ! _adr_branch "$branch"; then
+    echo "ok"
+    return 0
+  fi
+  if [[ "$touches" != yes && "$touches" != no ]]; then
+    echo "adr_files_unknown"
+    return 0
+  fi
+  if [[ "$no_story" != true ]]; then
+    echo "adr_change_needs_no_story_approval"
+    return 0
+  fi
+  if [[ ! "$branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
+    echo "adr_branch_malformed"
+    return 0
+  fi
+  if [[ -n "$cls" && "$cls" != "approval "* ]]; then
+    echo "adr_change_not_approval_class"
+    return 0
+  fi
+  echo "ok"
+}
+
+# _adr_verify_line <pr_num> <head_sha>
+#   The byte check of a pull request that adr-publish.sh opened (branch
+#   adr/issue-<N>): adr_publish.py verify, run here on the host, bound to the
+#   reviewed head. Prints one line that starts with ADR_VERIFY:PASS or
+#   ADR_VERIFY:FAIL: (anything else, or no output, is a FAIL).
+_adr_verify_line() {
+  local line
+  line=$(python3 "$(dirname "${BASH_SOURCE[0]}")/adr_publish.py" verify "$1" --head "$2" 2>/dev/null </dev/null | tail -n 1 || true)
+  case "$line" in
+    ADR_VERIFY:PASS\ *|ADR_VERIFY:FAIL:*) printf '%s\n' "${line//\`/?}" ;;
+    *) echo "ADR_VERIFY:FAIL:no_result" ;;
+  esac
 }
 
 # _no_story_files_check <pr_num> <head_sha>
@@ -2572,7 +2659,13 @@ Commands:
                                             hooks/ folders, non-.md files, a changed frontmatter block; those
                                             three docs folders): PASS waits for a person
                                             (a release by another account, or the owner merges
-                                            it in GitHub); else
+                                            it in GitHub); a PR from an adr/ branch (any case) is
+                                            reviewed only as no-story class approval (else REVIEW_REFUSED
+                                            adr_change_needs_no_story_approval /
+                                            adr_change_not_approval_class / adr_branch_malformed /
+                                            adr_files_unknown); an adr/issue-<N> PR's prompt
+                                            carries the host's adr-publish.sh verify line;
+                                            else
                                             REVIEW_REFUSED no_story_draft / no_story_product_code /
                                             no_story_bad_mode / no_story_files_unknown /
                                             tooling_pointer_not_on_main / tooling_pointer_not_forward;
@@ -3940,6 +4033,13 @@ PYEOF
     slice_num=""
     item_last12=""
     story_num=""
+    # The ADR rule (_adr_guard): for an adr/ branch, read the files before the
+    # story is resolved; checked once the way (story, item, slice or no story)
+    # is known.
+    adr_touches=""
+    if _adr_branch "$pr_branch"; then
+      adr_touches=$(_pr_touches_adr "$pr_num")
+    fi
     resolution=$(resolve_pr_story_or_item "$pr_branch" "$pr_body")
     # GitHub closes an issue on more keyword forms than the body match reads
     # (any case, "fix", "resolved", ...). A PR that GitHub would treat as
@@ -3952,8 +4052,15 @@ PYEOF
       closing_first=$(printf '%s\n' "$closing_nums" | grep -E '^[1-9][0-9]*$' | head -1 || true)
       [[ -n "$closing_first" ]] && resolution="STORY:${closing_first}"
     fi
+    adr_way=false
+    [[ "$resolution" == "REFUSED:no_story_link" ]] && adr_way=true
+    adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" "$adr_way")
+    if [[ "$adr_guard" != "ok" ]]; then
+      _emit_review_refused "$pr_num" "$adr_guard"
+    fi
     nostory_approval=""
     nostory_claude_dir=""
+    adr_verify_line=""
     review_run_id=""
     review_outbox=""
     case "$resolution" in
@@ -4005,6 +4112,16 @@ PYEOF
           "bad_mode "*) _emit_review_refused "$pr_num" "no_story_bad_mode (${nostory_files#bad_mode })" ;;
           *) _emit_review_refused "$pr_num" "no_story_files_unknown" ;;
         esac
+        # An adr/ branch must be class approval: a person's release. A pull
+        # request that adr-publish.sh opened: the host checks the copy byte
+        # for byte and the reviewer reports it.
+        adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" true "$nostory_files")
+        if [[ "$adr_guard" != "ok" ]]; then
+          _emit_review_refused "$pr_num" "$adr_guard"
+        fi
+        if [[ "$pr_branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
+          adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review")
+        fi
         if [[ "$nostory_check" == *$'\n'"tooling=yes" ]]; then
           # The base commit comes from the REST API: `gh pr view --json baseRefOid`
           # does not exist in older gh releases (2.45), and an unknown field makes
@@ -4257,6 +4374,22 @@ count: the pipeline reads only this file.
   with another GitHub account applies \`human-reviewed:ok\` and approves head
   \`${pr_head_review}\` (the pipeline then enqueues that commit), or the
   repository owner merges it in GitHub after reading it."
+        if [[ -n "$adr_verify_line" ]]; then
+          nostory_class_text="${nostory_class_text}
+
+This pull request comes from \`adr-publish.sh\` (branch \`${pr_branch}\`): it must
+copy the approved ADR text of the issue it names, byte for byte, and change
+nothing else. The host ran the byte check (\`adr-publish.sh verify\`) on head
+\`${pr_head_review}\` before this review. Its result:
+
+    ${adr_verify_line}
+
+Put that line, as it is, in your verdict comment under a line \`ADR copy check:\`.
+A result that does not start with \`ADR_VERIFY:PASS\` is a finding. Do not run
+the check yourself. Do not ask for changes to the ADR text in this pull request:
+the founder approved it, and a change goes through a new issue text. Concerns
+about the text go in the comment as notes for the founder."
+        fi
       else
         nostory_class_text="Its class is AUTO: only \`docs/\` outside ADRs, product intent and \`docs/development/\`. A PASS enqueues it."
         nostory_pass_text="- **PASS (zero findings)**: after the PASS comment is posted, enqueue with
@@ -5739,6 +5872,25 @@ for r in runs:
     # Hidden test hook: the class of a no-story PR with these paths.
     [[ $# -ge 1 ]] || { echo "_test-no-story-class requires <path>..."; exit 1; }
     _no_story_class_of "$@"
+    ;;
+
+  _test-adr-verify-line)
+    # Hidden test hook: the line review-pr puts in the prompt of an
+    # adr/issue-<N> pull request (gh is the caller's PATH).
+    [[ $# -eq 2 ]] || { echo "_test-adr-verify-line requires <pr> <head>"; exit 1; }
+    _adr_verify_line "$1" "$2"
+    ;;
+
+  _test-adr-guard)
+    # Hidden test hook: _adr_guard <branch> <touches> <no_story> [<class line>]
+    [[ $# -ge 3 ]] || { echo "_test-adr-guard requires <branch> <touches> <no_story> [<class>]"; exit 1; }
+    _adr_guard "$@"
+    ;;
+
+  _test-pr-touches-adr)
+    # Hidden test hook: _pr_touches_adr <pr> (gh is the caller's PATH)
+    [[ $# -eq 1 ]] || { echo "_test-pr-touches-adr requires <pr>"; exit 1; }
+    _pr_touches_adr "$1"
     ;;
 
   _test-classify-container-state)

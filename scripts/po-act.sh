@@ -1797,6 +1797,27 @@ except Exception: print('')" 2>/dev/null || echo "")
         fi
       fi
     fi
+    # The ADR rule (agent-dispatch.sh _adr_guard), on every way: a PR from an
+    # adr/ branch (any case) merges only as a no-story PR of class approval (a
+    # person's release), never with a story argument, a story or item branch,
+    # a slice or a closing reference. Its class is checked again below.
+    enqueue_adr_touches=""
+    if _adr_branch "$enqueue_branch"; then
+      enqueue_adr_touches=$(_pr_touches_adr "$pr")
+      # The file list is read by PR number, after head_sha was read. A push
+      # in between would bind the merge to head_sha but the check to another
+      # head: read the head again and refuse on any change.
+      enqueue_adr_head=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null || echo "")
+      if [[ "$enqueue_adr_head" != "$head_sha" ]]; then
+        echo "ENQUEUE_REFUSED:${pr}:head_moved_during_adr_check"
+        exit 3
+      fi
+    fi
+    enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" "$enqueue_no_story")
+    if [[ "$enqueue_adr" != "ok" ]]; then
+      echo "ENQUEUE_REFUSED:${pr}:${enqueue_adr}"
+      exit 3
+    fi
     if $enqueue_no_story && [ -z "$reviewed_head" ]; then
       echo "ENQUEUE_REFUSED:${pr}:no_story_pr_needs_reviewed_head (enqueue <PR> --head <sha>)"
       exit 3
@@ -1837,6 +1858,11 @@ except Exception: print('')" 2>/dev/null || echo "")
       # The first line only (no `| head`: under pipefail its early close kills the script).
       enqueue_check=$(_no_story_files_check "$pr" "$head_sha")
       enqueue_class="${enqueue_check%%$'\n'*}"
+      enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" true "$enqueue_class")
+      if [[ "$enqueue_adr" != "ok" ]]; then
+        echo "ENQUEUE_REFUSED:${pr}:${enqueue_adr}"
+        exit 3
+      fi
       case "$enqueue_class" in
         "auto "*) ;;
         "claude_dir "*)
