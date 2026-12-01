@@ -70,10 +70,11 @@ while [[ $# -gt 0 ]]; do
             fi
             IFS=',' read -ra _requested_groups <<< "$2"
             for _g in "${_requested_groups[@]}"; do
-                case "$_g" in
-                    claude-tooling | security-review | devinfra) SELECTED_GROUPS["$_g"]=1 ;;
-                    *) echo "❌ Unknown --group value: '${_g}'" >&2; usage; exit 1 ;;
-                esac
+                if [[ " ${VALID_GROUPS[*]} " == *" ${_g} "* ]]; then
+                    SELECTED_GROUPS["$_g"]=1
+                else
+                    echo "❌ Unknown --group value: '${_g}'" >&2; usage; exit 1
+                fi
             done
             shift 2
             ;;
@@ -1495,7 +1496,7 @@ print(d.get('fields',{}).get('PR',''))
 }
 
 test_trust_boundary() {
-    log_test "Running trust boundary regression suite (test/security/trust_boundary_test.sh)..."
+    log_test "Running trust boundary regression suite (scripts/tests/trust_boundary_test.sh)..."
 
     local script
     script="${REPO_ROOT}/.claude/tooling/scripts/tests/trust_boundary_test.sh"
@@ -3351,6 +3352,44 @@ test_live_project_tests_require_opt_in() {
     fi
 }
 
+# Prints each "fn:group" entry whose group is not in VALID_GROUPS (or that has
+# no group). No run selects such a group, so its suite would never run (Issue
+# #64: six suites tagged `core` ran nowhere). Returns 1 when it prints any.
+tooling_table_unknown_groups() {
+    local entry grp bad=0
+    for entry in "$@"; do
+        grp="${entry#*:}"
+        if [[ "$entry" != *:* || -z "$grp" || " ${VALID_GROUPS[*]} " != *" ${grp} "* ]]; then
+            printf '%s\n' "$entry"
+            bad=1
+        fi
+    done
+    return "$bad"
+}
+
+test_tooling_table_rejects_unknown_group() {
+    log_test "Testing: a TOOLING_TABLE entry with a group outside VALID_GROUPS is rejected..."
+    local out rc=0
+    out=$(tooling_table_unknown_groups "test_a:claude-tooling" "test_b:core" "test_c:devinfra" "test_d") || rc=$?
+    if [[ $rc -ne 1 || "$out" != $'test_b:core\ntest_d' ]]; then
+        log_fail "unknown group: expected rc=1 and 'test_b:core' + 'test_d', got rc=${rc} out='${out}'"
+        return
+    fi
+    rc=0
+    out=$(tooling_table_unknown_groups "test_a:claude-tooling" "test_b:security-review" "test_c:devinfra") || rc=$?
+    if [[ $rc -ne 0 || -n "$out" ]]; then
+        log_fail "valid groups: expected rc=0 and no output, got rc=${rc} out='${out}'"
+        return
+    fi
+    rc=0
+    out=$(tooling_table_unknown_groups "${TOOLING_TABLE[@]}") || rc=$?
+    if [[ $rc -ne 0 ]]; then
+        log_fail "TOOLING_TABLE has entries with unknown groups: ${out//$'\n'/ }"
+        return
+    fi
+    log_pass "TOOLING_TABLE groups: unknown and missing groups are rejected; every real entry has a valid group"
+}
+
 # Issue #56: the runner refuses a .claude/tooling (or .claude) reached through
 # a symbolic link, and still runs when only a directory above the checkout is
 # a link. Each case runs this runner against a throwaway checkout in its own
@@ -3418,6 +3457,7 @@ test_runner_refuses_symlinked_tooling() {
 TOOLING_TABLE=(
     "test_runner_refuses_symlinked_tooling:claude-tooling"
     "test_live_project_tests_require_opt_in:claude-tooling"
+    "test_tooling_table_rejects_unknown_group:claude-tooling"
     "test_pipeline_suite_result_fails_closed:claude-tooling"
     "test_parallel_suite_failure_lines_printed:claude-tooling"
     "test_no_pipeline_label_refs_tooling:claude-tooling"
@@ -3434,11 +3474,11 @@ TOOLING_TABLE=(
     "test_token_report_suite:claude-tooling"
     "test_usage_db_suite:claude-tooling"
     "test_verify_pin_clean_suite:claude-tooling"
-    "test_pr_security_findings:core"
-    "test_project_queue_no_gh_issue_calls:core"
-    "test_project_queue_invalid_args:core"
-    "test_project_queue_integration:core"
-    "test_project_queue_set_pr:core"
+    "test_pr_security_findings:claude-tooling"
+    "test_project_queue_no_gh_issue_calls:claude-tooling"
+    "test_project_queue_invalid_args:claude-tooling"
+    "test_project_queue_integration:claude-tooling"
+    "test_project_queue_set_pr:claude-tooling"
     "test_create_clone_item:claude-tooling"
     "test_agent_dispatch_create_clone_item:claude-tooling"
     "test_cleanup_issue_item_mode:claude-tooling"
@@ -3455,7 +3495,7 @@ TOOLING_TABLE=(
     "test_dispatch_image_gate_hermetic:claude-tooling"
     "test_preflight_acceptance_review_comment_match:claude-tooling"
     "test_preflight_review_verdict_routing:claude-tooling"
-    "test_trust_boundary:core"
+    "test_trust_boundary:claude-tooling"
     "test_claude_pipeline_suites:claude-tooling"
     "test_devcontainer_suite_discovery:devinfra"
     "test_devcontainer_suite_skip_status:devinfra"
@@ -3473,6 +3513,12 @@ validate_tooling_table() {
     done <<< "$defined"
     if [[ ${#missing[@]} -gt 0 ]] || [[ "$(uniq -d <<< "$listed")" != "" ]]; then
         echo "❌ TOOLING_TABLE is inconsistent: missing=${missing[*]} dup=$(uniq -d <<< "$listed" | tr '\n' ' ')" >&2
+        exit 1
+    fi
+    # Every entry must carry a group that some run selects.
+    local unknown
+    if ! unknown=$(tooling_table_unknown_groups "${TOOLING_TABLE[@]}"); then
+        echo "❌ TOOLING_TABLE entries with a group not in VALID_GROUPS (${VALID_GROUPS[*]}): $(tr '\n' ' ' <<< "$unknown")" >&2
         exit 1
     fi
 }
