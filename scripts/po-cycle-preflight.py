@@ -450,10 +450,13 @@ PRIVATE_SECURITY_MARKER_RE = re.compile(r"<!--\s*private-security-draft\s*-->", 
 DRAFT_PARENT_EPIC_RE = re.compile(r"parent epic[:#\s]*#?(\d+)", re.IGNORECASE)
 # An ADR publish issue (README "ADR publish"; filed by `pipeline-helper.sh
 # file-adr`): a person copies its text with scripts/adr-publish.sh. No story
-# dispatch, owner start or Draft drain builds from it. Any adr-publish marker
-# counts (wider than adr_publish.py's exact begin line, so a malformed block is
-# held too); the hold reason is ADR_PUBLISH_HOLD.
-ADR_PUBLISH_MARKER_RE = re.compile(r"<!--\s*adr-publish", re.IGNORECASE)
+# dispatch, owner start or Draft drain builds from it. A line that starts
+# with an adr-publish marker (after optional spaces or tabs, any case, any
+# spacing after `<!--`) counts: wider than adr_publish.py's exact begin line,
+# so a malformed block is held too, but a body that only quotes the marker
+# inside a line (a story about the adr-publish tooling) is not held. The hold
+# reason is ADR_PUBLISH_HOLD; the summary lists every hold (adr_publish_held).
+ADR_PUBLISH_MARKER_RE = re.compile(r"^[ \t]*<!--\s*adr-publish", re.IGNORECASE | re.MULTILINE)
 ADR_PUBLISH_HOLD = "adr_publish_issue"
 
 
@@ -5340,6 +5343,10 @@ def build_summary(out, cache_path):
         "tooling_pointer_behind": out.get("tooling_pointer_behind"),
         "tooling_pointer": out.get("tooling_pointer"),
         "done_on_merge_count": out.get("done_on_merge_count", 0),
+        # every item held as an ADR publish issue (adr_publish_issue) or for a
+        # Draft body that could not be read (adr_publish_unknown): no build
+        # path takes it, and a held Draft is not in the Draft drain list
+        "adr_publish_held": out.get("adr_publish_held", []),
         "counts": {
             "ready": len(out.get("ready_stories", [])),
             "in_progress": len(out.get("in_progress_stories", [])),
@@ -5355,6 +5362,7 @@ def build_summary(out, cache_path):
             "owner_start_epics": sum(
                 1 for r in out.get("owner_start_recommendations", []) if r.get("action") == "start"),
             "owner_attention_epics": len(out.get("owner_attention", [])),
+            "adr_publish_held": len(out.get("adr_publish_held", [])),
         },
         "host_caps": out.get("host_caps", [DEFAULT_ENV]),
         "capacity": out.get("capacity", {}),

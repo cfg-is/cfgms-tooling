@@ -708,6 +708,56 @@ class PreflightMain(unittest.TestCase):
         self.assertIn(("PVTI_item47", "adr_publish_unknown"),
                       [(d["item_id"], d["reason"]) for d in out["adr_publish_held"]])
 
+    def test_only_a_line_that_starts_with_the_marker_holds(self):
+        """Issue #104 item 1: a body that quotes the marker inside a line (a
+        story about the adr-publish tooling) is not held; a line that starts
+        with the marker, after optional spaces or tabs, is."""
+        hold = _load_preflight().adr_publish_hold
+        for body in ('<!-- adr-publish begin path="docs/architecture/decisions/041-x.md" -->\n',
+                     'Text.\n  <!-- adr-publish end -->\n',
+                     'Text.\r\n\t<!--ADR-PUBLISH begin -->\r\n',
+                     'Text.\n<!--   adr-publish'):
+            with self.subTest(body=body):
+                self.assertEqual(hold(body), "adr_publish_issue")
+        for body in ("Make file-adr refuse a body without `<!-- adr-publish begin` lines.\n",
+                     "- quote: <!-- adr-publish end -->\n",
+                     "> <!-- adr-publish begin -->\n",
+                     "", None):
+            with self.subTest(body=body):
+                self.assertIsNone(hold(body))
+
+    def test_a_story_that_quotes_the_marker_is_not_held(self):
+        """Issue #104 item 1: a Ready story and a Draft that only quote the
+        marker inside a line reach their usual paths, not adr_publish_held."""
+        quote = ("Make file-adr check the `<!-- adr-publish begin path=... -->` line.\n"
+                 "\n## Dependencies\nNone\n## Files In Scope\n- `scripts/x.sh`\n")
+        self.world["issues"].update({
+            "48": {"title": "story about adr-publish", "labels": ["internal", "story"], "body": quote},
+            "49": {"title": "draft about adr-publish", "labels": ["internal"], "body": quote}})
+        self.board = [item(48, "Ready", "story about adr-publish"),
+                      item(49, "Draft", "draft about adr-publish")]
+        out = self.run_main()
+        self.assertEqual(out["adr_publish_held"], [])
+        self.assertEqual([d["number"] for d in out["pipeline_state"]["drafts"]], [49])
+        disp = {r["number"]: r for r in out["dispatch_recommendations"]}
+        self.assertNotIn("adr_publish", disp[48])
+
+    def test_the_summary_shows_the_adr_publish_holds(self):
+        """Issue #104 item 1: the summary that /orc reads lists every
+        adr-publish hold and counts them, so a hold is never silent."""
+        adr = ('<!-- adr-publish begin path="docs/architecture/decisions/041-x.md" -->\n'
+               "# ADR-041: X\n<!-- adr-publish end -->\n")
+        self.world["issues"].update({
+            "46": {"title": "adr at Draft", "labels": ["internal"], "body": adr}})
+        self.board = [item(46, "Draft", "adr at Draft"), item(47, "Draft", "unread body")]
+        out = self.run_main()
+        summary = self.pf.build_summary(out, "x")
+        self.assertEqual(summary["adr_publish_held"], out["adr_publish_held"])
+        self.assertEqual(sorted((d["item_id"], d["reason"]) for d in summary["adr_publish_held"]),
+                         [("PVTI_item46", "adr_publish_issue"), ("PVTI_item47", "adr_publish_unknown")])
+        self.assertEqual(summary["counts"]["adr_publish_held"], 2)
+        self.assertEqual(self.pf.build_summary({**out, "adr_publish_held": []}, "x")["counts"]["adr_publish_held"], 0)
+
 
 if __name__ == "__main__":
     unittest.main()

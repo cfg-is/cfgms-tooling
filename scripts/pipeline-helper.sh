@@ -85,9 +85,13 @@ Strict filing (safe to allow by prefix — no argument can widen what they do):
   file-adr <title> <body_file>                   File the ADR issue that adr-publish.sh reads: a locked
                                                  `internal` issue, no `story`/`bug` label, no project item.
                                                  The body's adr-publish block passes adr_publish.py
-                                                 parse_block and the title has no closing keyword before
-                                                 the create; the body is sent byte for byte; the filed issue
-                                                 is read back and checked with check_issue. Same body_file,
+                                                 parse_block, the whole body passes check_body_characters,
+                                                 the title has no closing keyword and the target passes
+                                                 check_develop_target before the create; the body is sent
+                                                 byte for byte; the filed issue is read back and checked
+                                                 with check_issue, its title and its `internal` label. On a
+                                                 failure after the create: close the issue it names before
+                                                 filing again. Same body_file,
                                                  token and CFGMS_AUTONOMOUS rules as file-fix. Prints
                                                  CREATED_ADR_ISSUE:<n>:<url> and ADR_CHECKED:#<n>:<path>:<sha256>.
 
@@ -1050,9 +1054,12 @@ SPLICE_EOF
     # project item, so no board status the Draft drain, the Tech Lead or the
     # owner start reads (the preflight also holds any item whose body holds an
     # adr-publish marker: reason adr_publish_issue). The block is checked
-    # with adr_publish.py itself (parse_block, CLOSING_RE) before anything is
-    # sent, and the filed issue is read back and checked with
-    # adr_publish.check_issue and parse_block after.
+    # with adr_publish.py itself (parse_block, CLOSING_RE,
+    # check_body_characters, then check_develop_target: the target rules
+    # adr-publish.sh verify runs, read from develop) before the create, and
+    # the filed issue is read back and checked with adr_publish.check_issue,
+    # its title, its `internal` label and parse_block after. A failure after
+    # the create names the issue to close: a rerun makes a second issue.
     if [ $# -ne 2 ]; then
       echo "ERROR: file-adr refused — takes exactly 2 arguments, got $#"
       echo "Usage: file-adr <title> <body_file>"
@@ -1081,9 +1088,16 @@ try:
     except UnicodeDecodeError:
         raise ap.Refusal("not_utf8", "the body is not valid UTF-8")
     if mode == "pre":
+        # GitHub trims the title, so the read-back compare would fail after
+        # the create
+        if sys.argv[3] != sys.argv[3].strip():
+            raise ap.Refusal("title_whitespace", "the issue title starts or ends with white space")
         if ap.CLOSING_RE.search(sys.argv[3]):
             raise ap.Refusal("title_closing_keyword", "the issue title holds a closing keyword")
         block = ap.parse_block(body)
+        ap.check_body_characters(body)
+        # the network reads come last: adr-publish.sh verify target rules
+        ap.check_develop_target(block)
         print("ADR_BLOCK:%s:%s" % (block["path"], block["sha256"]))
     else:
         issue = ap.read_issue(int(sys.argv[3]))
@@ -1091,6 +1105,14 @@ try:
         live = issue.get("body")
         if not isinstance(live, str) or live.encode("utf-8") != raw:
             raise ap.Refusal("body_differs", "the filed body is not byte for byte the body file")
+        if issue.get("title") != sys.argv[4]:
+            raise ap.Refusal("title_differs", "the filed title is not the title given")
+        labels = issue.get("labels")
+        nodes = labels.get("nodes") if isinstance(labels, dict) else None
+        if not isinstance(nodes, list) or "internal" not in [
+                n.get("name") for n in nodes if isinstance(n, dict)]:
+            raise ap.Refusal("internal_label_missing",
+                             "the token may lack triage or push rights: GitHub drops the label without an error")
         block = ap.parse_block(live)
         print("ADR_CHECKED:#%s:%s:%s" % (sys.argv[3], block["path"], block["sha256"]))
 except ap.Refusal as r:
@@ -1098,11 +1120,14 @@ except ap.Refusal as r:
     sys.exit(1)
 ' "$@"
     }
+    # Before the first network call (the develop tree reads of the pre-check):
+    # a caller's GH_HOST or GH_REPO must not point any call at another server
+    # or repository.
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     if ! pre_out=$(adr_check pre "$body_copy" "$title" 2>&1); then
       echo "ERROR: file-adr refused — the adr-publish block check failed (nothing was created): ${pre_out}"
       exit 1
     fi
-    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 
     # One REST call makes the issue with its `internal` label. The payload
     # is JSON from the private copy, so the body is sent byte for byte.
@@ -1119,17 +1144,32 @@ with open(sys.argv[3], "w", encoding="utf-8") as out:
       echo "ERROR: file-adr — could not build the request (nothing was created)"
       exit 1
     fi
+    adr_find_next="find it in ${REPO} by its title (${title}) and close it before you file again: a rerun makes a second issue."
     if ! create_out=$(gh api --method POST "repos/${REPO}/issues" --input "$payload"); then
-      echo "ERROR: file-adr — the issue create call failed for ${REPO}"
+      # a timeout or a 5xx can come after GitHub made the issue
+      echo "ERROR: file-adr — the issue create call failed for ${REPO}; the issue may exist UNLOCKED."
+      echo "NEXT: ${adr_find_next}"
       exit 1
     fi
-    read -r issue_num issue_node issue_url < <(printf '%s' "$create_out" | python3 -I -c '
+    # One field per line; an empty field is "-", so a missing node id cannot
+    # shift the URL into its place.
+    { read -r issue_num; read -r issue_node; read -r issue_url; } < <(printf '%s' "$create_out" | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
-print(int(d["number"]), d["node_id"], d["html_url"])
+print(int(d["number"]))
+for k in ("node_id", "html_url"):
+    v = d.get(k)
+    print(v if isinstance(v, str) and v and not any(c.isspace() for c in v) else "-")
 ' 2>/dev/null) || true
-    if ! [[ "${issue_num:-}" =~ ^[1-9][0-9]*$ ]] || [ -z "${issue_node:-}" ]; then
-      echo "ERROR: file-adr — the create output has no issue number; an issue may exist UNLOCKED in ${REPO}"
+    if ! [[ "${issue_num:-}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: file-adr — the create output has no issue number; an issue may exist UNLOCKED."
+      echo "NEXT: ${adr_find_next}"
+      exit 1
+    fi
+    adr_close_next="close issue #${issue_num} before you file again: a rerun makes a second issue (${issue_url:--})."
+    if [ -z "${issue_node:-}" ] || [ "$issue_node" = "-" ]; then
+      echo "ERROR: file-adr — created #${issue_num} but the create output has no node id, so it cannot be locked. The issue exists UNLOCKED."
+      echo "NEXT: ${adr_close_next}"
       exit 1
     fi
     adr_lock() {
@@ -1139,10 +1179,12 @@ print(int(d["number"]), d["node_id"], d["html_url"])
     }
     if ! adr_lock && ! { sleep 2; adr_lock; }; then
       echo "ERROR: file-adr — created #${issue_num} but could not lock it (2 attempts). The issue exists UNLOCKED: ${issue_url}"
+      echo "NEXT: ${adr_close_next}"
       exit 1
     fi
-    if ! post_out=$(adr_check post "$body_copy" "$issue_num" 2>&1); then
+    if ! post_out=$(adr_check post "$body_copy" "$issue_num" "$title" 2>&1); then
       echo "ERROR: file-adr — #${issue_num} exists but adr-publish.sh would refuse it: ${post_out}"
+      echo "NEXT: ${adr_close_next}"
       exit 1
     fi
     echo "CREATED_ADR_ISSUE:${issue_num}:${issue_url}"
