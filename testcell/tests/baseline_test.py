@@ -273,7 +273,8 @@ class CompareTest(Base):
     def test_two_level_reference_gets_the_iqr_but_the_cap_still_decides(self):
         # Seven 1s and five 5s: the median is 1, MAD 0, IQR 4. The spread is 4,
         # but noise is capped at 0.9 x |reference| = 0.9 so that a doubling always
-        # regresses; 5 is five times the median, so it is flagged.
+        # regresses; 5 is five times the median, so it is flagged: a known false
+        # flag (the reference read 5 in 5 of 12 cycles) that cfgms-tooling #109 addresses.
         q = self.completion_q()
         for v in [1.0] * 7 + [5.0] * 5:
             self.run_at(R0, v, q=q)

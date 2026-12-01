@@ -367,8 +367,11 @@ memory, and appends one line per series (17 today). The measured cost is in
       p x (n - 1) of the sorted values (Python's `statistics.quantiles` with
       `method="inclusive"`). One outlier among the values widens neither, as it
       would widen largest minus smallest. The IQR gives a two-level series (seven
-      1s and five 5s, MAD 0) a spread of 4. The cap below still decides such a
-      case: 5 against a median of 1 is flagged.
+      1s and five 5s, MAD 0) a spread of 4, but the cap below still limits the
+      allowance to 0.9. So a current 5 against that series' median of 1 is
+      flagged, although the reference itself read 5 in 5 of its 12 cycles. This
+      is a known false flag. cfgms-tooling #109, which requires a regression to
+      persist across windows, addresses it, and `enforce` is refused until then.
     - **bucket:** for a query with `buckets`, the width of the histogram bucket
       that holds the reference value, capped at 0.5 x |reference|. Adjacent bucket
       bounds differ 2 to 3 times, so an uncapped width would always reach the cap
@@ -449,8 +452,11 @@ memory, and appends one line per series (17 today). The measured cost is in
     baseline (for example a typo in `query_params.job`).
 - Otherwise **ok**.
 
-With the composition's `load.prometheus_compare` set to `enforce`, the driver
-exits 3 for regression, 4 for insufficient and 0 for ok, after folding in its
+`load.prometheus_compare` `enforce` is refused at load until series
+regressions must persist across windows (cfgms-tooling #109). The driver exits 2
+and names #109. What follows describes `enforce` once #109 lands. With the
+composition's `load.prometheus_compare` set to `enforce`, the driver exits 3 for
+regression, 4 for insufficient and 0 for ok, after folding in its
 step verdict: any regression wins, then any insufficient. With `measure`, this
 verdict is printed and the values are recorded, but the exit code is the step
 verdict's alone and no load-query alert is raised. With `off` (the default), the load queries are not run.

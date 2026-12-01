@@ -375,7 +375,7 @@ class Podman:
 
     def _run(self, args, check=True):
         try:
-            r = self.runner([self.binary] + args, capture_output=True, text=True,
+            r = self.runner([self.binary] + args, capture_output=True, text=True, encoding="utf-8", errors="replace",
                             stdin=subprocess.DEVNULL, timeout=PODMAN_TIMEOUT_S, env=cli_env())
         except subprocess.TimeoutExpired:
             raise RuntimeFailure(f"podman {args[0]} timed out after {PODMAN_TIMEOUT_S}s") from None

@@ -432,10 +432,12 @@ class StewardsTest(Base):
         self.assertEqual(sorted(self.down(rep)), [A, B])
         self.assertTrue(all("unknown" in d["reason"] for d in rep["down"]))
 
-    def byte_controller(self, stdout=b"", stderr=b"", rc=1):
+    def byte_controller(self, name, stdout=b"", stderr=b"", rc=1):
         """A runner that starts a real child process writing these raw bytes, called
-        with the same keyword arguments run_cli passes (so the decoding is real)."""
-        script = self.d / "emit.py"
+        with the same keyword arguments run_cli passes (so the decoding is real).
+        Each controller has its own script file, named by name, so building a
+        second one does not overwrite the first."""
+        script = self.d / f"emit_{name}.py"
         script.write_text(
             "import sys\n"
             f"sys.stdout.buffer.write(bytes({list(stdout)}))\n"
@@ -451,9 +453,9 @@ class StewardsTest(Base):
     def test_raw_8bit_control_byte_from_the_cli_is_withheld_not_a_crash(self):
         raw = b"Error: lost steward-9" + bytes([0x9B]) + b"1 q99-zzz\n"
         for name, ctl in (
-                ("stderr", self.byte_controller(stderr=raw)),
+                ("stderr", self.byte_controller("stderr", stderr=raw)),
                 ("per-entry error in stdout", self.byte_controller(
-                    stdout=b'[{"key": "h#' + B.encode() + b'", "success": false, "error": "x '
+                    "stdout", stdout=b'[{"key": "h#' + B.encode() + b'", "success": false, "error": "x '
                            + bytes([0x9B]) + b'1 q99-zzz"}]', stderr=b"Error: x\n"))):
             with self.subTest(name):
                 testcell.CLI_RUNNER = ctl

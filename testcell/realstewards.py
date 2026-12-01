@@ -182,7 +182,21 @@ def clean_detail(text, declared: set[str]) -> str:
        with it: over-redaction is the safe side.
     4. Runs of spaces are collapsed, and the text is clipped to DETAIL_MAX
        characters."""
-    text = str(text)[:INPUT_MAX]
+    text = terminal_safe(text)
+    if text == DETAIL_WITHHELD:
+        return text
+    text = " ".join(_redact_word(w, declared) for w in text.split(" "))
+    text = " ".join(text.split())
+    return text[:DETAIL_MAX]
+
+
+def terminal_safe(text) -> str:
+    """Steps 0 to 2 of clean_detail, and the space collapse, without the steward
+    ID redaction: the text clipped to INPUT_MAX, colour sequences removed, the
+    whole text replaced by DETAIL_WITHHELD when an ESC, a C1 control or U+FFFD
+    is left, then only printable ASCII and single spaces. The load driver puts
+    every controller CLI output it records through this (load/driver.py _clip)."""
+    text = ("" if text is None else str(text))[:INPUT_MAX]
     for _ in range(SGR_PASSES):
         stripped = _SGR_RE.sub("", text)
         if stripped == text:
@@ -190,10 +204,7 @@ def clean_detail(text, declared: set[str]) -> str:
         text = stripped
     if _WITHHOLD_RE.search(text):
         return DETAIL_WITHHELD
-    text = _NOT_PRINTABLE_ASCII_RE.sub("", text)
-    text = " ".join(_redact_word(w, declared) for w in text.split(" "))
-    text = " ".join(text.split())
-    return text[:DETAIL_MAX]
+    return " ".join(_NOT_PRINTABLE_ASCII_RE.sub("", text).split())
 
 
 def _word(value) -> str | None:
