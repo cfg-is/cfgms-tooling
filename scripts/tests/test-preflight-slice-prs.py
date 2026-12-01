@@ -16,7 +16,9 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import sys
+import tempfile
 import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -387,11 +389,36 @@ class NoStoryPullRequests(unittest.TestCase):
             {"pipeline": "admin", "stranger": "read", "hostbot": "admin", "HostBot": "admin"})
         # the account of the pipeline's token; "pipeline" releases are another account
         os.environ["CFGMS_TEST_TOKEN_LOGIN"] = "hostbot"
+        # the host's review records for class claude_dir (review_record.py): a
+        # private sandbox folder, never the real one; docker shows no container
+        self.records_tmp = tempfile.TemporaryDirectory()
+        os.chmod(self.records_tmp.name, 0o700)
+        self.records = os.path.join(self.records_tmp.name, "review-verdicts")
+        os.environ["CFGMS_REVIEW_RECORD_DIR"] = self.records
+        os.environ["CFGMS_REVIEW_RECORD_DOCKER"] = shutil.which("true") or "/bin/true"
 
     def tearDown(self):
         os.environ.pop("CFGMS_TEST_COLLAB_PERM_MAP", None)
         os.environ.pop("CFGMS_TEST_TOKEN_LOGIN", None)
+        os.environ.pop("CFGMS_REVIEW_RECORD_DIR", None)
+        os.environ.pop("CFGMS_REVIEW_RECORD_DOCKER", None)
+        self.records_tmp.cleanup()
         self.pf._perm_cache.clear()
+
+    _seq = 0
+
+    def record(self, verdict, head=HEAD, pr=6382, findings=0):
+        """A counted review record, as the host's collect step writes it."""
+        NoStoryPullRequests._seq += 1
+        run_id = "r20261201T000000Z-%d-%016x" % (pr, NoStoryPullRequests._seq)
+        runs = os.path.join(self.records, "runs")
+        os.makedirs(runs, mode=0o700, exist_ok=True)
+        os.chmod(self.records, 0o700)
+        fd = os.open(os.path.join(runs, run_id + ".json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"repo": "cfg-is/cfgms", "pr": pr, "head": head, "run_id": run_id,
+                       "verdict": verdict, "findings": findings}, fh)
+        return run_id
 
     def rec(self, pr, queued=()):
         pr.setdefault("files", ["docs/a.md"])
@@ -445,7 +472,10 @@ class NoStoryPullRequests(unittest.TestCase):
 
     def test_the_class_comes_from_the_files(self):
         for files, cls in ((["docs/b.md", "docs/a.md"], "auto"),
-                           ([".claude/tooling", "docs/a.md"], "approval"),
+                           ([".claude/tooling", "docs/a.md"], "claude_dir"),
+                           ([".claude/commands/x.md", ".claude/agents/a.md"], "claude_dir"),
+                           ([".claude/hooks/x.sh", ".claude/agents/a.md"], "approval"),
+                           ([".claude/agents/a.md", ".claude/settings.local.json"], "approval"),
                            (["docs/a.md", ".claude/settings.json"], "approval"),
                            (["docs/product/vision.md"], "approval"),
                            (["docs/architecture/decisions/031-x.md"], "approval"),
@@ -464,9 +494,9 @@ class NoStoryPullRequests(unittest.TestCase):
         self.assertEqual(r["action"], "skip")
 
     def test_approval_class_pass_waits_for_a_person(self):
-        _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/hooks/x.sh"]})
+        _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/settings.json"]})
         self.assertEqual(r["action"], "skip")
-        self.assertIn("it changes .claude/hooks/x.sh", r["reason"])
+        self.assertIn("it changes .claude/settings.json", r["reason"])
         self.assertIn(f"applies human-reviewed:ok and approves head {HEAD}", r["reason"])
         # no review yet: it is still reviewed (the review is advice to the person)
         _, r = self.rec(raw_pr(head=NOSTORY) | {"files": [".claude/settings.json"]})
@@ -479,21 +509,21 @@ class NoStoryPullRequests(unittest.TestCase):
         self.assertIn("class is not known", r["reason"])
 
     def test_approval_class_released_and_pass_is_enqueued(self):
-        pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]})
+        pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/settings.json"]})
         s, r = self.rec(pr)
         self.assertTrue(s["is_released"])
         self.assertEqual((r["action"], r["head"]), ("enqueue_merge", HEAD))
         self.assertIn(f"po-act.sh enqueue 6382 --head {HEAD}`", r["reason"])
 
     def test_a_release_of_another_commit_does_not_count(self):
-        pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]},
+        pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/settings.json"]},
                            oid=OLD_HEAD)
         _, r = self.rec(pr)
         self.assertEqual(r["action"], "skip")
         self.assertIn("human-reviewed:ok", r["reason"])
 
     def test_a_release_overrides_an_agent_fail(self):
-        pr = self.released(raw_pr(head=NOSTORY, comments=[review("FAIL")]) | {"files": [".claude/agents/x.md"]})
+        pr = self.released(raw_pr(head=NOSTORY, comments=[review("FAIL")]) | {"files": [".claude/settings.json"]})
         _, r = self.rec(pr)
         self.assertEqual((r["action"], r["head"]), ("enqueue_merge", HEAD))
         _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("FAIL")]))
@@ -508,7 +538,7 @@ class NoStoryPullRequests(unittest.TestCase):
 
     def test_the_token_account_cannot_release_class_approval(self):
         for actor in ("hostbot", "HostBot"):
-            pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]},
+            pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/settings.json"]},
                                actor=actor)
             s, r = self.rec(pr)
             self.assertTrue(s["is_released"])  # the external-PR rule still counts it
@@ -522,7 +552,7 @@ class NoStoryPullRequests(unittest.TestCase):
 
     def test_an_unknown_token_account_fails_closed(self):
         os.environ["CFGMS_TEST_TOKEN_LOGIN"] = ""
-        pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]})
+        pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/settings.json"]})
         _, r = self.rec(pr)
         self.assertEqual(r["action"], "skip")
 
@@ -575,10 +605,61 @@ class NoStoryPullRequests(unittest.TestCase):
             self.assertEqual(r["action"], "skip")
             self.assertIn("reviewed PASS on this commit", r["reason"])
             self.assertNotIn("class approval", r["reason"])
-        for files in ([".claude/settings.json"], ["docs/development/x.md"], [".claude/tooling"]):
+        for files in ([".claude/settings.json"], ["docs/development/x.md"]):
             for r in self.queued_both(files, [review("PASS")]):
                 self.assertEqual(r["action"], "skip", files)
                 self.assertIn("class approval: a person enqueued it; left alone", r["reason"])
+        for r in self.queued_both([".claude/tooling"], [review("PASS")]):
+            self.assertEqual(r["action"], "skip")
+            self.assertIn("class claude_dir; left alone", r["reason"])
+
+    # -- class claude_dir: two clean review runs of the head, from host records --
+
+    def test_claude_dir_counts_host_records_not_comments(self):
+        files = {"files": [".claude/agents/x.md"]}
+        # a PASS comment alone counts nothing: the next review is recommended
+        _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("PASS")]) | files)
+        self.assertEqual(r["action"], "spawn_acceptance_reviewer")
+        self.assertIn("(have 0 at aaaaaaa)", r["reason"])
+        self.record("PASS")
+        _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("PASS")]) | files)
+        self.assertEqual(r["action"], "spawn_acceptance_reviewer")
+        self.assertIn("(have 1 at aaaaaaa)", r["reason"])
+        self.record("PASS")
+        _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("PASS")]) | files)
+        self.assertEqual((r["action"], r["head"]), ("enqueue_merge", HEAD))
+        self.assertIn(f"po-act.sh enqueue 6382 --head {HEAD}`", r["reason"])
+
+    def test_claude_dir_a_fail_blocks(self):
+        files = {"files": [".claude/commands/x.md"]}
+        self.record("PASS")
+        self.record("PASS")
+        self.record("FAIL", findings=1)
+        _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("PASS")]) | files)
+        self.assertEqual(r["action"], "skip")
+        self.assertIn("a review FAILED this commit", r["reason"])
+
+    def test_claude_dir_old_head_records_do_not_count(self):
+        self.record("PASS", head=OLD_HEAD)
+        self.record("PASS", head=OLD_HEAD)
+        self.record("PASS", pr=6383)
+        _, r = self.rec(raw_pr(head=NOSTORY) | {"files": [".claude/tooling"]})
+        self.assertEqual(r["action"], "spawn_acceptance_reviewer")
+        self.assertIn("(have 0 at aaaaaaa)", r["reason"])
+
+    def test_claude_dir_untrusted_records_fail_closed(self):
+        self.record("PASS")
+        self.record("PASS")
+        os.chmod(os.path.join(self.records, "runs"), 0o777)
+        _, r = self.rec(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]})
+        self.assertEqual(r["action"], "skip")
+        self.assertIn("cannot be read or trusted", r["reason"])
+        os.chmod(os.path.join(self.records, "runs"), 0o700)
+
+    def test_claude_dir_a_release_is_not_its_way(self):
+        pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]})
+        _, r = self.rec(pr)
+        self.assertEqual(r["action"], "spawn_acceptance_reviewer")
 
     def test_released_by_another_account_rides_any_verdict(self):
         for files in ([".claude/settings.json"], ["docs/a.md"]):

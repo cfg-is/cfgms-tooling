@@ -1,0 +1,413 @@
+#!/usr/bin/env python3
+"""
+Tests: scripts/review_record.py, the host's records of agent review runs for
+a no-story PR of class claude_dir (two clean reviews of one head merge it).
+
+The host writes a pending record when a review container starts and gives
+that container one outbox folder. Only the host writes the counted record in
+runs/, after the container is gone, with the PR and head from its own pending
+record. count: distinct runs, this PR and head only, a FAIL blocks, fail
+closed on any folder that cannot be trusted.
+
+Hermetic: CFGMS_REVIEW_RECORD_DIR is a temporary folder; docker is a stand-in
+script that exits FAKE_DOCKER_RC, or shows one container per word of
+FAKE_DOCKER_STATES ("<state>" or "<state>:<exit code>", code 0 when left
+out). The default is one container that exited with code 0.
+
+Run: python3 scripts/tests/test-review-record.py
+"""
+import fcntl
+import importlib.util
+import json
+import os
+import re
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+PATH = os.path.join(SCRIPT_DIR, "..", "review_record.py")
+DISPATCH = os.path.join(SCRIPT_DIR, "..", "agent-dispatch.sh")
+spec = importlib.util.spec_from_file_location("review_record", PATH)
+rr = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(rr)
+
+HEAD_A = "a" * 40
+HEAD_B = "b" * 40
+
+# `ps -a -q ...` prints one id per container; `inspect` prints
+# "<state> <exit code>" per container.
+FAKE_DOCKER = r'''#!/usr/bin/env bash
+[[ -n "${FAKE_DOCKER_RC:-}" ]] && exit "$FAKE_DOCKER_RC"
+n=0
+for s in ${FAKE_DOCKER_STATES:-}; do
+  n=$((n + 1))
+  case "$1" in
+    ps) echo "c$n" ;;
+    inspect) st="${s%%:*}"; code=0; [[ "$s" == *:* ]] && code="${s#*:}"; echo "$st $code" ;;
+  esac
+done
+'''
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        os.chmod(self.tmp.name, 0o700)
+        self.base = os.path.join(self.tmp.name, "review-verdicts")
+        self.docker = os.path.join(self.tmp.name, "docker")
+        with open(self.docker, "w") as fh:
+            fh.write(FAKE_DOCKER)
+        os.chmod(self.docker, 0o700)
+        self.env = {}
+        for k in ("CFGMS_REVIEW_RECORD_DIR", "CFGMS_REVIEW_RECORD_DOCKER", "FAKE_DOCKER_STATES",
+                  "FAKE_DOCKER_RC", "CFGMS_TEST_REVIEW_RECORD_NOW", "CFGMS_TEST_REVIEW_RECORD_UID"):
+            self.env[k] = os.environ.pop(k, None)
+        os.environ["CFGMS_REVIEW_RECORD_DIR"] = self.base
+        os.environ["CFGMS_REVIEW_RECORD_DOCKER"] = self.docker
+        os.environ["FAKE_DOCKER_STATES"] = "exited:0"
+
+    def tearDown(self):
+        for k, v in self.env.items():
+            os.environ.pop(k, None)
+            if v is not None:
+                os.environ[k] = v
+        self.tmp.cleanup()
+
+    def later(self, seconds=3600):
+        os.environ["CFGMS_TEST_REVIEW_RECORD_NOW"] = str(time.time() + seconds)
+
+    def run_review(self, pr, head, verdict=None, raw=None):
+        """start a run and leave a verdict in its outbox, as the container would."""
+        run_id, box = rr.start(str(pr), head)
+        if verdict is not None or raw is not None:
+            with open(os.path.join(box, rr.VERDICT_FILE), "w") as fh:
+                fh.write(raw if raw is not None else json.dumps(verdict))
+        return run_id, box
+
+    def passed(self, pr=7, head=HEAD_A):
+        return self.run_review(pr, head, {"pr": pr, "head": head, "verdict": "PASS", "findings": 0})
+
+    def failed(self, pr=7, head=HEAD_A, findings=2):
+        return self.run_review(pr, head, {"pr": pr, "head": head, "verdict": "FAIL", "findings": findings})
+
+    def record(self, run_id):
+        with open(os.path.join(self.base, "runs", run_id + ".json")) as fh:
+            return json.load(fh)
+
+
+class Start(Base):
+    def test_start_makes_private_folders_and_a_pending_record(self):
+        run_id, box = rr.start("7", HEAD_A)
+        self.assertRegex(run_id, rr.RUN_ID_RE)
+        for d in ("", "runs", "pending", "outbox"):
+            self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.base, d)).st_mode), 0o700, d)
+        pend = os.path.join(self.base, "pending", run_id + ".json")
+        self.assertEqual(stat.S_IMODE(os.lstat(pend).st_mode), 0o600)
+        with open(pend) as fh:
+            rec = json.load(fh)
+        self.assertEqual((rec["pr"], rec["head"], rec["run_id"], rec["repo"]), (7, HEAD_A, run_id, rr.REPO))
+        self.assertEqual(box, os.path.join(self.base, "outbox", run_id))
+        self.assertEqual(stat.S_IMODE(os.lstat(box).st_mode), 0o700)
+        # nothing is counted from a start alone
+        self.assertEqual(os.listdir(os.path.join(self.base, "runs")), [])
+
+    def test_two_starts_are_two_runs(self):
+        a, _ = rr.start("7", HEAD_A)
+        b, _ = rr.start("7", HEAD_A)
+        self.assertNotEqual(a, b)
+
+    def test_start_refuses_an_untrusted_base(self):
+        os.mkdir(self.base, 0o700)
+        os.chmod(self.base, 0o770)
+        with self.assertRaises(rr.Untrusted):
+            rr.start("7", HEAD_A)
+        os.chmod(self.base, 0o700)
+        real = self.base + "-real"
+        os.rename(self.base, real)
+        os.symlink(real, self.base)
+        with self.assertRaises(rr.Untrusted):
+            rr.start("7", HEAD_A)
+
+
+class ContainerReach(Base):
+    """The container gets only its outbox: never runs/ or pending/."""
+
+    def test_outbox_is_outside_the_record_folders(self):
+        _, box = rr.start("7", HEAD_A)
+        real = os.path.realpath(box)
+        for d in ("runs", "pending"):
+            top = os.path.realpath(os.path.join(self.base, d))
+            self.assertFalse(real == top or real.startswith(top + os.sep), d)
+            self.assertFalse(top.startswith(real + os.sep), d)
+
+    def test_a_verdict_in_the_outbox_is_not_counted_while_the_container_runs(self):
+        self.passed()
+        self.passed()
+        self.later()
+        os.environ["FAKE_DOCKER_STATES"] = "running"
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+        os.environ["FAKE_DOCKER_STATES"] = "exited"
+        self.assertEqual(rr.count("7", HEAD_A), (2, 0))
+
+    def test_review_pr_mounts_only_the_outbox(self):
+        with open(DISPATCH) as fh:
+            src = fh.read()
+        # the mount is built from `review_record.py start` output, checked to be <base>/outbox/<run_id>
+        self.assertIn('review_record.py" start "$pr_num" "$pr_head_review"', src)
+        self.assertIn('[[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]', src)
+        self.assertIn('review_outbox_mount=(-v "${review_outbox}:/review-verdict"', src)
+        # no other mount names the record folder or its parts
+        mounts = [ln for ln in src.splitlines() if re.search(r"-v\s+\"[^\"]*(review-verdicts|REVIEW_RECORD|/runs|/pending)", ln)]
+        self.assertEqual(mounts, [])
+
+    def test_the_host_takes_pr_and_head_from_its_own_record(self):
+        # the container claims another PR or head: not counted for either
+        a, _ = self.run_review(7, HEAD_A, {"pr": 8, "head": HEAD_A, "verdict": "PASS", "findings": 0})
+        b, _ = self.run_review(7, HEAD_A, {"pr": 7, "head": HEAD_B, "verdict": "PASS", "findings": 0})
+        self.later()
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+        self.assertEqual(rr.count("8", HEAD_A), (0, 0))
+        self.assertEqual(rr.count("7", HEAD_B), (0, 0))
+        self.assertEqual(self.record(a)["verdict"], "NONE")
+        self.assertEqual(self.record(b)["verdict"], "NONE")
+
+    def test_a_forged_counted_record_is_ignored(self):
+        # a record the host did not write: wrong owner, or mode open to others
+        p1, _ = self.passed()
+        self.later()
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+        rec = os.path.join(self.base, "runs", p1 + ".json")
+        os.chmod(rec, 0o644)
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+        os.chmod(rec, 0o600)
+        os.environ["CFGMS_TEST_REVIEW_RECORD_UID"] = str(os.geteuid() + 1)
+        with self.assertRaises(rr.Untrusted):  # the folders are not "ours" either
+            rr.count("7", HEAD_A)
+
+
+class Counting(Base):
+    def test_zero_one_two_passes(self):
+        self.later()
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+        self.passed()
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+        self.passed()
+        self.assertEqual(rr.count("7", HEAD_A), (2, 0))
+
+    def test_a_fail_is_counted_and_a_pass_with_findings_is_a_fail(self):
+        self.later()
+        self.passed()
+        self.passed()
+        self.failed()
+        self.assertEqual(rr.count("7", HEAD_A), (2, 1))
+        self.run_review(7, HEAD_A, {"pr": 7, "head": HEAD_A, "verdict": "PASS", "findings": 3})
+        self.assertEqual(rr.count("7", HEAD_A), (2, 2))
+
+    def test_stale_head_records_are_ignored(self):
+        self.later()
+        self.passed(head=HEAD_B)
+        self.passed(head=HEAD_B)
+        self.failed(head=HEAD_B)
+        self.passed(head=HEAD_A)
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+        self.assertEqual(rr.count("7", HEAD_B), (2, 1))
+
+    def test_another_pr_is_ignored(self):
+        self.later()
+        self.passed(pr=8)
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+
+    def test_a_run_id_is_counted_once(self):
+        self.later()
+        p1, _ = self.passed()
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+        runs = os.path.join(self.base, "runs")
+        # a copy of the record under another file name names the same run id: not counted
+        other = "r20261201T000000Z-7-ffffffffffffffff"
+        with open(os.path.join(runs, p1 + ".json")) as fh:
+            data = fh.read()
+        fd = os.open(os.path.join(runs, other + ".json"), os.O_WRONLY | os.O_CREAT, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            fh.write(data)
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+        # collecting again does not add a second record for the same run
+        self.assertEqual(rr.collect(), 0)
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+
+    def test_bad_verdict_files_count_nothing(self):
+        self.later()
+        self.run_review(7, HEAD_A, raw="not json")
+        self.run_review(7, HEAD_A, raw="[1]")
+        self.run_review(7, HEAD_A, raw=json.dumps({"pr": 7, "head": HEAD_A, "verdict": "pass", "findings": 0}))
+        self.run_review(7, HEAD_A, raw=json.dumps({"pr": True, "head": HEAD_A, "verdict": "PASS", "findings": 0}))
+        self.run_review(7, HEAD_A, raw=json.dumps({"pr": 7, "head": HEAD_A, "verdict": "PASS", "findings": "0"}))
+        self.run_review(7, HEAD_A, raw=" " * (rr.VERDICT_MAX + 1))
+        self.run_review(7, HEAD_A)  # no file at all
+        _, box = rr.start("7", HEAD_A)
+        target = os.path.join(self.tmp.name, "elsewhere.json")
+        with open(target, "w") as fh:
+            json.dump({"pr": 7, "head": HEAD_A, "verdict": "PASS", "findings": 0}, fh)
+        os.symlink(target, os.path.join(box, rr.VERDICT_FILE))
+        # a PASS whose findings are not the number 0 is not clean: it counts as a FAIL
+        self.assertEqual(rr.count("7", HEAD_A), (0, 1))
+        verdicts = sorted(json.load(open(os.path.join(self.base, "runs", n)))["verdict"]
+                          for n in os.listdir(os.path.join(self.base, "runs")))
+        self.assertEqual(verdicts, ["FAIL"] + ["NONE"] * 7)
+
+
+class Collect(Base):
+    def test_collect_writes_a_private_record_and_clears_the_run(self):
+        run_id, box = self.passed()
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        rec = os.path.join(self.base, "runs", run_id + ".json")
+        self.assertEqual(stat.S_IMODE(os.lstat(rec).st_mode), 0o600)
+        self.assertEqual(self.record(run_id)["verdict"], "PASS")
+        self.assertFalse(os.path.lexists(os.path.join(self.base, "pending", run_id + ".json")))
+        self.assertFalse(os.path.lexists(box))
+
+    def test_a_run_without_a_container_waits_for_the_grace_time(self):
+        run_id, _ = self.passed()
+        os.environ["FAKE_DOCKER_STATES"] = ""
+        os.environ["CFGMS_TEST_REVIEW_RECORD_NOW"] = str(time.time() + 10)
+        self.assertEqual(rr.collect(), 0)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        # no container is left to show the exit code: the PASS is not counted
+        self.assertEqual(self.record(run_id)["verdict"], "NONE")
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+
+    def test_a_verdict_counts_only_after_exit_code_0(self):
+        p_ok, _ = self.passed()
+        os.environ["FAKE_DOCKER_STATES"] = "exited:0"
+        self.assertEqual(rr.collect(), 1)
+        for states in ("exited:1", "exited:137", "exited:-1", "exited:x", "dead:0", "exited:0 exited:2"):
+            p, _ = self.passed()
+            f, _ = self.failed()
+            os.environ["FAKE_DOCKER_STATES"] = states
+            self.assertEqual(rr.collect(), 2, states)
+            self.assertEqual(self.record(p)["verdict"], "NONE", states)
+            self.assertEqual(self.record(f)["verdict"], "NONE", states)
+        self.assertEqual(self.record(p_ok)["verdict"], "PASS")
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+
+    def test_an_exited_container_is_collected_at_once(self):
+        self.passed()
+        os.environ["FAKE_DOCKER_STATES"] = "exited"
+        self.assertEqual(rr.collect(), 1)
+
+    def test_docker_that_cannot_be_asked_leaves_the_run_pending(self):
+        self.passed()
+        self.later()
+        os.environ["FAKE_DOCKER_RC"] = "1"
+        self.assertEqual(rr.collect(), 0)
+        os.environ["CFGMS_REVIEW_RECORD_DOCKER"] = os.path.join(self.tmp.name, "no-such-docker")
+        self.assertEqual(rr.collect(), 0)
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+
+    def test_live_states_leave_the_run_pending(self):
+        self.passed()
+        self.later()
+        for s in ("created", "running", "restarting", "paused", "removing", "exited running"):
+            os.environ["FAKE_DOCKER_STATES"] = s
+            self.assertEqual(rr.collect(), 0, s)
+
+
+class Concurrency(Base):
+    def test_an_existing_record_is_never_replaced(self):
+        run_id, _ = self.failed()
+        self.assertEqual(rr.collect(), 1)
+        runs = os.path.join(self.base, "runs")
+        self.assertFalse(rr._publish_once(runs, run_id + ".json", {"verdict": "NONE"}))
+        self.assertEqual(self.record(run_id)["verdict"], "FAIL")
+        self.assertEqual(sorted(os.listdir(runs)), [run_id + ".json"])  # no temp file left
+
+    def test_collect_waits_for_the_lock(self):
+        self.passed()
+        lock = os.open(os.path.join(self.base, rr.LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen([sys.executable, PATH, "collect"], stdout=subprocess.PIPE, text=True,
+                                 env=dict(os.environ))
+            time.sleep(1.5)
+            self.assertIsNone(p.poll(), "collect ran while another collect held the lock")
+        finally:
+            os.close(lock)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(out.strip(), "1")
+
+    def test_a_slow_collect_cannot_replace_a_fail_with_none(self):
+        # Two collects at once: the first (slow docker) reads the run, the
+        # second (fast docker) closes it as FAIL and removes the outbox; the
+        # first must not then write NONE over the FAIL.
+        run_id, _ = self.failed()
+        slow = os.path.join(self.tmp.name, "slow-docker")
+        with open(slow, "w") as fh:
+            fh.write(FAKE_DOCKER.replace("n=0\n", "sleep 2\nn=0\n", 1))
+        os.chmod(slow, 0o700)
+        env = dict(os.environ)
+        p_slow = subprocess.Popen([sys.executable, PATH, "collect"], stdout=subprocess.PIPE, text=True,
+                                  env=dict(env, CFGMS_REVIEW_RECORD_DOCKER=slow))
+        time.sleep(0.7)
+        r_fast = subprocess.run([sys.executable, PATH, "collect"], capture_output=True, text=True,
+                                env=env, timeout=60)
+        p_slow.communicate(timeout=60)
+        self.assertEqual(r_fast.returncode, 0)
+        self.assertEqual(self.record(run_id)["verdict"], "FAIL")
+        self.assertEqual(rr.count("7", HEAD_A), (0, 1))
+
+
+class FailClosed(Base):
+    def test_untrusted_folders_are_unknown(self):
+        self.passed()
+        self.later()
+        for d in ("", "runs", "pending", "outbox"):
+            path = os.path.join(self.base, d)
+            os.chmod(path, 0o777)
+            with self.assertRaises(rr.Untrusted, msg=d):
+                rr.count("7", HEAD_A)
+            os.chmod(path, 0o700)
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
+
+    def test_command_line(self):
+        env = dict(os.environ)
+        self.passed()
+        self.passed()
+        env["CFGMS_TEST_REVIEW_RECORD_NOW"] = str(time.time() + 3600)
+        r = subprocess.run([sys.executable, PATH, "count", "7", HEAD_A], capture_output=True, text=True, env=env)
+        self.assertEqual(r.stdout.strip(), "pass=2 fail=0")
+        os.chmod(os.path.join(self.base, "runs"), 0o777)
+        r = subprocess.run([sys.executable, PATH, "count", "7", HEAD_A], capture_output=True, text=True, env=env)
+        self.assertEqual(r.stdout.strip(), "unknown")
+        os.chmod(os.path.join(self.base, "runs"), 0o700)
+        for args in (["count", "7", "abc"], ["count", "0", HEAD_A], ["count", "x", HEAD_A], ["count"]):
+            r = subprocess.run([sys.executable, PATH] + args, capture_output=True, text=True, env=env)
+            self.assertEqual(r.stdout.strip(), "unknown", args)
+            self.assertNotEqual(r.returncode, 0, args)
+        r = subprocess.run([sys.executable, PATH, "start", "7", HEAD_A], capture_output=True, text=True, env=env)
+        self.assertRegex(r.stdout.strip(), r"^r[0-9]{8}T[0-9]{6}Z-7-[0-9a-f]{16} /.+/outbox/r[0-9TZ-]+[0-9a-f]{16}$")
+
+    def test_no_folder_is_zero(self):
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+
+
+class Wiring(unittest.TestCase):
+    def test_the_supervisor_snapshot_carries_the_module_the_preflight_imports(self):
+        # po-cycle-preflight.py imports review_record.py at load time; an FSM
+        # run executes the preflight from its tooling snapshot, so the
+        # snapshot must hold this file too.
+        with open(os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")) as fh:
+            self.assertIn('"review_record.py"', fh.read())
+        with open(os.path.join(SCRIPT_DIR, "..", "fsm", "supervisor.py")) as fh:
+            src = fh.read()
+        files = src[src.index("TOOLING_SNAPSHOT_FILES = ("):]
+        files = files[:files.index("\n)")]
+        self.assertIn('"scripts/review_record.py"', files)
+
+
+if __name__ == "__main__":
+    unittest.main()

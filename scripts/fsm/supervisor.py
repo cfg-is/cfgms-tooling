@@ -1262,6 +1262,8 @@ TOOLING_SNAPSHOT_FILES = (
     "scripts/memory-sync.py",
     # po-cycle-preflight.py imports it (the class of a PR with no story)
     "scripts/no_story_class.py",
+    # po-cycle-preflight.py imports it (host review records, class claude_dir)
+    "scripts/review_record.py",
 )
 #: Directories copied whole (sourced libraries and the supervisor itself).
 TOOLING_SNAPSHOT_DIRS = ("scripts/lib", "scripts/fsm")

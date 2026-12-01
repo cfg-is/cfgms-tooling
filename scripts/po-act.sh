@@ -31,9 +31,21 @@
 #                                   (head_moved_since_review) when the head is
 #                                   another. Required for a slice and for a PR
 #                                   with no story (no_story_pr_needs_reviewed_head).
-#                                   A no-story PR of class approval (.claude/ with
-#                                   the tooling pointer, ADRs, product intent,
-#                                   docs/development/) also needs a release of that
+#                                   A no-story PR of class claude_dir (the tooling
+#                                   pointer and .md files under .claude/ outside any
+#                                   hooks/ folder whose frontmatter block is the same
+#                                   at base and head, and docs/ outside the approval
+#                                   folders) also needs two clean agent reviews of that
+#                                   head from two review runs, read from the host's
+#                                   review records (review_record.py), and no FAIL
+#                                   recorded for it
+#                                   (claude_dir_needs_two_clean_reviews (have N at
+#                                   <sha7>), claude_dir_review_records_unknown).
+#                                   A no-story PR of class approval (anything else
+#                                   under .claude/: settings, hooks/ folders, non-.md
+#                                   files, a changed frontmatter block; ADRs, product
+#                                   intent, docs/development/) also
+#                                   needs a release of that
 #                                   head by an account other than this token's
 #                                   (no_story_needs_human_release); product code:
 #                                   no_story_product_code; a moved tooling pointer
@@ -1810,16 +1822,41 @@ except Exception: print('')" 2>/dev/null || echo "")
       fi
     fi
     # A no-story PR: its class at this head. auto: the agent review decides.
-    # approval (.claude/ with the tooling pointer, ADRs, product intent): a
-    # person must have released this head (human-reviewed:ok by a push+
-    # collaborator who approved it). A person's release also stands against
-    # an agent FAIL: enqueue reads no verdict.
+    # claude_dir (the tooling pointer and .md files under .claude/ outside any
+    # hooks/ folder whose frontmatter block is the same at base and head): two
+    # independent clean agent reviews of this head,
+    # read from the host's review records (review_record.py), never from
+    # GitHub; a FAIL recorded for this head refuses. approval (anything else
+    # under .claude/: settings, hooks/ folders, non-.md files, a changed
+    # frontmatter block; ADRs, product intent,
+    # docs/development/): a person must have released this head
+    # (human-reviewed:ok by a push+ collaborator who approved it). A person's
+    # release also stands against an agent FAIL: for approval enqueue reads
+    # no verdict.
     if $enqueue_no_story; then
       # The first line only (no `| head`: under pipefail its early close kills the script).
       enqueue_check=$(_no_story_files_check "$pr" "$head_sha")
       enqueue_class="${enqueue_check%%$'\n'*}"
       case "$enqueue_class" in
         "auto "*) ;;
+        "claude_dir "*)
+          enqueue_reviews=$(_review_record_count "$pr" "$head_sha")
+          if [[ ! "$enqueue_reviews" =~ ^pass=([0-9]+)\ fail=([0-9]+)$ ]]; then
+            echo "ENQUEUE_REFUSED:${pr}:claude_dir_review_records_unknown (at ${head_sha:0:7})"
+            exit 3
+          fi
+          enqueue_pass="${BASH_REMATCH[1]}"
+          enqueue_fail="${BASH_REMATCH[2]}"
+          if [[ "$enqueue_fail" != "0" ]]; then
+            echo "ENQUEUE_REFUSED:${pr}:claude_dir_needs_two_clean_reviews (have ${enqueue_pass} at ${head_sha:0:7})"
+            echo "  ${enqueue_fail} review run(s) FAILED this head; a FAIL blocks it. A new commit gets new reviews."
+            exit 3
+          fi
+          if (( enqueue_pass < 2 )); then
+            echo "ENQUEUE_REFUSED:${pr}:claude_dir_needs_two_clean_reviews (have ${enqueue_pass} at ${head_sha:0:7})"
+            exit 3
+          fi
+          ;;
         "approval "*)
           # The release must come from an account other than this token's:
           # every agent holds this token and could label and approve with it.

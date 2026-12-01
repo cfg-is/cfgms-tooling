@@ -1132,6 +1132,8 @@ _review_refusal_hint() {
       echo "the issues that the PR closes (closingIssuesReferences) could not be read; retry next cycle." ;;
     no_story_files_unknown)
       echo "the changed files of the PR could not be read (gh api pulls/<N>/files); retry next cycle." ;;
+    review_records_unknown|review_records_unwritable)
+      echo "the host's review record folder (CFGMS_REVIEW_RECORD_DIR, default ~/.local/state/cfgms/review-verdicts) is not a directory of this user that only this user can write, or cannot be read; fix its owner or mode (chmod 700), then retry." ;;
     no_project_item_for_story_*)
       echo "story number resolved but no matching project item was found — check the project board." ;;
     adversarial_review_pending)
@@ -1384,8 +1386,8 @@ resolve_pr_story_or_item() {
 
 # _no_story_class_of <path>...
 #   The class of a no-story PR from its paths: one rule for review-pr,
-#   enqueue and the preflight, in no_story_class.py (auto / approval /
-#   product_code, and why). Prints "<class> <first path of that class>", or
+#   enqueue and the preflight, in no_story_class.py (auto / claude_dir /
+#   approval / product_code, and why). Prints "<class> <first path of that class>", or
 #   "unknown" for no path.
 _no_story_class_of() {
   printf '%s\n' "$@" | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py"
@@ -1399,6 +1401,11 @@ _no_story_class_of() {
 #   "tooling=yes" when .claude/tooling is among the changed paths.
 #   - the list: `gh api .../pulls/<N>/files` (paginated): the new and, for a
 #     rename, the old name of each file count;
+#   - each `.md` file under .claude/ is read in full by no_story_class.py at
+#     the merge base (`compare/<base>...<head> .merge_base_commit.sha`), at
+#     the base branch tip (`pulls/<N> .base.sha`) and at <head_sha>; its
+#     frontmatter block at the head must equal the block at both, else (or
+#     when a read fails, or a sha cannot be read) it is approval;
 #   - "unknown" when the list or the PR's changed_files count cannot be read,
 #     when they differ, or when the count is 3000 or more (GitHub lists at most
 #     3000), or when the list is empty;
@@ -1407,8 +1414,12 @@ _no_story_class_of() {
 #   Names travel as JSON (jq tojson) and are compared in no_story_class.py
 #   check, never as tsv text: a name with a tab or a backslash stays exact.
 _no_story_files_check() {
-  local pr_num="$1" head="$2" count rows tree
+  local pr_num="$1" head="$2" count rows tree base merge_base=""
   count=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}" --jq '.changed_files' 2>/dev/null) || count=""
+  base=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}" --jq '.base.sha' 2>/dev/null) || base=""
+  if [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]; then
+    merge_base=$(gh api "repos/cfg-is/cfgms/compare/${base}...${head}" --jq '.merge_base_commit.sha' 2>/dev/null) || merge_base=""
+  fi
   rows=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}/files" --paginate \
            --jq '.[] | {filename, previous_filename, status} | tojson' 2>/dev/null) || rows=""
   tree=$(gh api "repos/cfg-is/cfgms/git/trees/${head}?recursive=1" \
@@ -1417,8 +1428,17 @@ _no_story_files_check() {
     echo "unknown"; return 0
   fi
   printf '%s\n%s\n' "$tree" "$rows" \
-    | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py" check "$count" 2>/dev/null \
+    | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py" check "$count" "$base" "$head" "$merge_base" 2>/dev/null \
     || echo "unknown"
+}
+
+# _review_record_count <pr_num> <head_sha>
+#   The host's review records for a no-story PR of class claude_dir
+#   (review_record.py): prints "pass=<n> fail=<m>", the distinct review runs
+#   whose verdict for exactly <head_sha> is a clean PASS or a FAIL, or
+#   "unknown" when the record folder cannot be trusted or read.
+_review_record_count() {
+  python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" count "$1" "$2" 2>/dev/null || echo "unknown"
 }
 
 # _tooling_pointer_check <base_sha> <head_sha>
@@ -2538,7 +2558,18 @@ Commands:
                                             gets the no-story prompt by class (no_story_class.py):
                                             auto (docs/ outside ADRs, product intent and
                                             docs/development/): PASS -> enqueue --head <sha>;
-                                            approval (.claude/ with the tooling pointer, those
+                                            claude_dir (the tooling pointer and .md files under
+                                            .claude/ outside any hooks/ folder whose frontmatter
+                                            block is the same at base and head): the host records each review run
+                                            (review_record.py), the reviewer writes its verdict
+                                            to /review-verdict/verdict.json and the host counts it
+                                            after the container is gone; run review-pr once
+                                            more after a clean PASS; after two clean runs of the
+                                            head po-act.sh enqueue --head <sha> enqueues it
+                                            (REVIEW_REFUSED head_already_reviewed once two are
+                                            clean or one FAILED, review_records_unknown);
+                                            approval (anything else under .claude/: settings,
+                                            hooks/ folders, non-.md files, a changed frontmatter block; those
                                             three docs folders): PASS waits for a person
                                             (a release by another account, or the owner merges
                                             it in GitHub); else
@@ -3888,7 +3919,11 @@ PYEOF
     if [[ "$early_resolution" == SLICE:* || "$early_resolution" == "REFUSED:no_story_link" ]]; then
       # A slice or a PR with no story: reviewed means "the newest review names
       # this head commit".
-      if [[ "$review_force" != "true" ]] && _slice_review_is_stale "$pr_num" "$pr_head_review"; then
+      # A no-story PR of class claude_dir needs two review runs of one head:
+      # its host review records decide below, not the newest comment.
+      if [[ "$review_force" != "true" ]] && _slice_review_is_stale "$pr_num" "$pr_head_review" \
+         && ! { [[ "$early_resolution" == "REFUSED:no_story_link" ]] \
+                && [[ "$(_no_story_files_check "$pr_num" "$pr_head_review")" == "claude_dir "* ]]; }; then
         _emit_review_refused "$pr_num" "head_already_reviewed"
       fi
     elif [[ "$review_force" != "true" ]] && _review_is_stale "$pr_num"; then
@@ -3918,6 +3953,9 @@ PYEOF
       [[ -n "$closing_first" ]] && resolution="STORY:${closing_first}"
     fi
     nostory_approval=""
+    nostory_claude_dir=""
+    review_run_id=""
+    review_outbox=""
     case "$resolution" in
       SLICE:*)
         is_slice=true
@@ -3936,7 +3974,8 @@ PYEOF
         # An internal PR with no story (a tooling pointer bump, a prompt or a
         # document change): reviewed with the no-story prompt. The author
         # trust gate above holds for it as for a story PR. Not a draft; its
-        # class (no_story_class.py) decides: auto (a PASS enqueues), approval
+        # class (no_story_class.py) decides: auto (a PASS enqueues), claude_dir
+        # (two clean host-recorded review runs of the head enqueue), approval
         # (a PASS waits for a person's release of the head), else refused.
         is_nostory=true
         if [[ "$pr_is_draft" == "true" ]]; then
@@ -3946,6 +3985,21 @@ PYEOF
         nostory_files="${nostory_check%%$'\n'*}"
         case "$nostory_files" in
           "auto "*) nostory_approval="" ;;
+          "claude_dir "*)
+            nostory_claude_dir="${nostory_files#claude_dir }"
+            # Two clean reviews of this head from two runs, from the host's
+            # records (review_record.py). A third run is not started once two
+            # are clean, nor after a FAIL of this head (a new commit is needed).
+            if [[ "$review_force" != "true" ]]; then
+              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review")
+              case "$nostory_reviews" in
+                "pass=0 fail=0"|"pass=1 fail=0") ;;
+                pass=*" fail=0") _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: two clean reviews recorded at ${pr_head_review:0:7})" ;;
+                pass=*" fail="*) _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: a review FAILED ${pr_head_review:0:7})" ;;
+                *) _emit_review_refused "$pr_num" "review_records_unknown" ;;
+              esac
+            fi
+            ;;
           "approval "*) nostory_approval="${nostory_files#approval }" ;;
           "product_code "*) _emit_review_refused "$pr_num" "no_story_product_code (${nostory_files#product_code })" ;;
           "bad_mode "*) _emit_review_refused "$pr_num" "no_story_bad_mode (${nostory_files#bad_mode })" ;;
@@ -4180,7 +4234,23 @@ PROMPT_EOF
       # No-story prompt: the PR body is the specification; no board field, no
       # assignee, no fix agent. Class auto: a PASS enqueues at the reviewed
       # head. Class approval: a PASS does not enqueue; a person releases it.
-      if [[ -n "$nostory_approval" ]]; then
+      if [[ -n "$nostory_claude_dir" ]]; then
+        nostory_class_text="Its class is CLAUDE_DIR: it changes \`${nostory_claude_dir}\` (under \`.claude/\` or the \`.claude/tooling\` pointer: what agents run and what they are told). It merges after TWO independent clean reviews of this head; yours is one of them. You never enqueue it."
+        nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
+  do not label or approve the PR: the pipeline enqueues head \`${pr_head_review}\`
+  once two review runs recorded a clean PASS of it."
+        nostory_record_text="
+Your verdict is recorded on the host from ONE file. Before the verdict comment,
+write the file \`/review-verdict/verdict.json\` with exactly this JSON (one
+object, nothing else in the file):
+
+    {\"pr\": ${pr_num}, \"head\": \"${pr_head_review}\", \"verdict\": \"PASS\", \"findings\": 0}
+
+For a FAIL write \"verdict\": \"FAIL\" and the number of findings. Write it once,
+for the verdict you post. On a WAIT write no file. The PASS comment alone does not
+count: the pipeline reads only this file.
+"
+      elif [[ -n "$nostory_approval" ]]; then
         nostory_class_text="Its class is APPROVAL: it changes \`${nostory_approval}\` (under \`.claude/\`, the \`.claude/tooling\` pointer, an ADR, product intent or \`docs/development/\`), which can change what agents run or what the founder decided. Your review is advice to a person; you never enqueue it."
         nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
   do not label or approve the PR: a person lets it merge. Either a maintainer
@@ -4262,7 +4332,7 @@ verdict word in capitals, nothing before them:
 For a FAIL the second line is \`## Acceptance Review — FAIL\`; the other two lines
 are the same. On a FAIL give each finding its file and line and say what must be
 true instead. Post the verdict comment FIRST; the comment has no "Enqueued" line.
-
+${nostory_record_text:-}
 Then take exactly ONE of these closing actions:
 
 ${nostory_pass_text}
@@ -4394,6 +4464,25 @@ PROMPT_EOF
     real_path=$(realpath "$clone_dir")
     gh_token=$(gh auth token)
 
+    # Class claude_dir: the host records this review run (review_record.py)
+    # and gives this container, and no other, a folder for its verdict file.
+    # Only <base>/outbox/<run_id> is mounted; the counted records in
+    # <base>/runs/ and the pending records are never mounted, and the host
+    # writes the counted record itself after this container is gone.
+    review_outbox_mount=()
+    if [[ -n "$nostory_claude_dir" ]]; then
+      if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" start "$pr_num" "$pr_head_review" 2>/dev/null) \
+         || [[ ! "$review_rec" =~ ^(r[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16})\ (/.+)$ ]] \
+         || [[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]; then
+        rm -rf "$clone_dir"
+        _emit_review_refused "$pr_num" "review_records_unwritable"
+      fi
+      review_run_id="${BASH_REMATCH[1]}"
+      review_outbox="${BASH_REMATCH[2]}"
+      review_outbox_mount=(-v "${review_outbox}:/review-verdict" --label "review_run=${review_run_id}")
+      echo "REVIEW_RUN:${pr_num}:${review_run_id}:${pr_head_review}"
+    fi
+
     # Determine story label: 0 for item-branch PRs (no linked issue).
     review_story_label="${story_num:-0}"
     if $is_item_branch || $is_slice || $is_nostory; then
@@ -4438,6 +4527,7 @@ PROMPT_EOF
       "${AGENT_METRICS_MOUNT_ARGS[@]}" \
       "${AGENT_MODEL_ROUTING_MOUNT_ARGS[@]}" \
       "${review_session_mount[@]}" \
+      "${review_outbox_mount[@]}" \
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
       -e "CFGMS_LEASE_KEY=pr-${pr_num}" \
