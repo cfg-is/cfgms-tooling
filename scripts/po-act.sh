@@ -1804,6 +1804,14 @@ except Exception: print('')" 2>/dev/null || echo "")
     enqueue_adr_touches=""
     if _adr_branch "$enqueue_branch"; then
       enqueue_adr_touches=$(_pr_touches_adr "$pr")
+      # The file list is read by PR number, after head_sha was read. A push
+      # in between would bind the merge to head_sha but the check to another
+      # head: read the head again and refuse on any change.
+      enqueue_adr_head=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null || echo "")
+      if [[ "$enqueue_adr_head" != "$head_sha" ]]; then
+        echo "ENQUEUE_REFUSED:${pr}:head_moved_during_adr_check"
+        exit 3
+      fi
     fi
     enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" "$enqueue_no_story")
     if [[ "$enqueue_adr" != "ok" ]]; then

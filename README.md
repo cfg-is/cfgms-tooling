@@ -425,7 +425,9 @@ refuses it (`adr_change_needs_no_story_approval`), as does another class
 (`adr_branch_malformed`) and a file list that cannot be read whole: the read
 fails, the rows are not exactly the PR's `changed_files`, or `changed_files`
 is 3000 or more (`adr_files_unknown`). The file list is read only for an
-`adr/` branch.
+`adr/` branch. Enqueue reads the head again after the file read and refuses
+when it moved (`head_moved_during_adr_check`): the merge is bound to the head
+it read first.
 
 Any other branch keeps its normal way: a story, slice or item pull request
 may change files under `docs/architecture/decisions/` (owner and story work

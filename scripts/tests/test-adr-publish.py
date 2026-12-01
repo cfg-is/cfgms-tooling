@@ -115,7 +115,7 @@ if a[0] == "api":
                 meta, path = row.split("\t", 1)
                 mode, kind, sha = meta.split()
                 tree.append({"path": path, "mode": mode, "type": kind, "sha": sha})
-        out({"sha": ref, "tree": tree, "truncated": False})
+        out({"sha": ref, "tree": tree, "truncated": st.get("truncated", {}).get(ref, False)})
     if "/git/blobs/" in url:
         sha = url.split("/git/blobs/", 1)[1]
         r = git("cat-file", "blob", sha, text=False)
@@ -760,6 +760,17 @@ class Verify(PRBase):
         self.state["commits"] = good
         self.assertEqual(self.verify()[0], 0)
 
+    def test_truncated_tree_fails_closed(self):
+        self.published()
+        self.state["truncated"] = {"develop": True}      # GitHub cut the develop listing
+        self.failed("tree_unreadable")
+        self.state["truncated"] = {"develop": None}      # no truncated field
+        self.failed("tree_unreadable")
+        self.state["truncated"] = {self.sha: True}       # the head listing
+        self.failed("tree_unreadable")
+        self.state["truncated"] = {}
+        self.assertEqual(self.verify()[0], 0)
+
     def test_number_taken_on_develop(self):
         self.published()
         self.seed_commit("docs/architecture/decisions/038-other.md", "x\n")
@@ -958,7 +969,8 @@ class Guard(Base):
         self.assertEqual(self.touches([{"filename": "docs/Architecture/Decisions./x.md", "status": "added"}]), "yes")
         self.assertEqual(self.touches([{"filename": "docs/architecture/decisions-old/x.md", "status": "added"}]), "no")
         self.assertEqual(self.touches([{"filename": "docs/../docs/architecture/decisions/x.md", "status": "added"}]), "yes")
-        self.assertEqual(self.touches([]), "no")
+        self.assertEqual(self.touches([], count=0), "no")
+        self.assertEqual(self.touches([], count=3), "unknown")   # rows missing
         self.assertEqual(self.touches([{"filename": PATH_OK}], broken=True), "unknown")
 
     def test_touches_count(self):
@@ -969,6 +981,33 @@ class Guard(Base):
         self.assertEqual(self.touches(one * 3000, count=3000), "unknown")  # GitHub stops at 3000
         self.assertEqual(self.touches(one * 2999, count=2999), "no")
         self.assertEqual(self.touches(one, count="x"), "unknown")
+
+
+class AdrAnswer(unittest.TestCase):
+    """no_story_class.adr_answer, called directly (the shell checks the count
+    is a number first, so these branches are only reached here)."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("nsc", os.path.join(SCRIPTS, "no_story_class.py"))
+        self.nsc = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.nsc)
+
+    def test_count_not_a_number(self):
+        row = json.dumps({"filename": "docs/a.md"})
+        for count in ("x", "", None, "1.5"):
+            self.assertEqual(self.nsc.adr_answer([row], count), "unknown", count)
+        self.assertEqual(self.nsc.adr_answer([row], -1), "unknown")
+        self.assertEqual(self.nsc.adr_answer([row], "1"), "no")
+
+    def test_row_not_json(self):
+        self.assertEqual(self.nsc.adr_answer(["{not json"], 1), "unknown")
+        # a bad row beside good ones, the count matching the good ones only
+        good = json.dumps({"filename": "docs/a.md"})
+        self.assertEqual(self.nsc.adr_answer([good, "{not json"], 1), "unknown")
+        self.assertEqual(self.nsc.adr_answer([good, '"a string"'], 1), "unknown")
+        self.assertEqual(self.nsc.adr_answer(['"a string"'], 1), "unknown")
+        self.assertEqual(self.nsc.adr_answer(['{"filename": ""}'], 1), "unknown")
+        self.assertEqual(self.nsc.adr_answer(['{"previous_filename": "x"}'], 1), "unknown")
 
 
 class Output(unittest.TestCase):

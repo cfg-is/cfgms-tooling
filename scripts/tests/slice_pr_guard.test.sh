@@ -63,7 +63,10 @@ case "$*" in
   "api graphql"*) printf '%s\n' "$GH_STATE" ;;            # enqueue_state
   "pr view"*"--jq .headRefName"*) [[ "$GH_BRANCH" == unreadable ]] && exit 1; printf '%s\n' "$GH_BRANCH" ;;
   "pr view"*"-q .id"*)            printf 'PR_node\n' ;;
-  "pr view"*"--jq .headRefOid"*)  printf '%s\n' "$GH_HEAD" ;;
+  # GH_HEAD_MOVED: the head after the ADR rule's file read (a push in between)
+  "pr view"*"--jq .headRefOid"*)
+    if [[ -n "${GH_HEAD_MOVED:-}" && -e "$(dirname "$GH_LOG")/files-read" ]]; then printf '%s\n' "$GH_HEAD_MOVED"
+    else printf '%s\n' "$GH_HEAD"; fi ;;
   "pr view"*"--jq .baseRefName"*) printf '%s\n' "develop" ;;
   "pr view"*"--jq .body"*)        printf '%s\n' "the claim" ;;
   "pr view"*"--json labels"*)     printf '%s\n' "${GH_LABELS:-}" ;;
@@ -71,6 +74,7 @@ case "$*" in
   # rows separated by spaces; the tree has the .claude/tooling gitlink.
   "api repos/cfg-is/cfgms/pulls/7 --jq .changed_files") printf '%s\n' "$(wc -w <<< "$GH_NS_FILES")" ;;
   "api repos/cfg-is/cfgms/pulls/7/files"*)
+    : > "$(dirname "$GH_LOG")/files-read"
     [[ "$GH_NS_FILES" == fail ]] && exit 1   # the read fails
     for r in $GH_NS_FILES; do
       IFS='|' read -r f o st <<< "$r"
@@ -124,8 +128,9 @@ GH_AFTER_DEQUEUE=none
 run() {  # run <branch> <command...>   (stdout+stderr in $out, exit code in $rc, gh calls in $calls)
   local branch="$1"; shift
   : > "$SANDBOX/gh.log"
+  rm -f "$SANDBOX/files-read"
   rc=0
-  out=$(GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_MD_MB="${GH_MD_MB:-}" GH_MERGE_BASE="${GH_MERGE_BASE:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
+  out=$(GH_HEAD_MOVED="${GH_HEAD_MOVED:-}" GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_MD_MB="${GH_MD_MB:-}" GH_MERGE_BASE="${GH_MERGE_BASE:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
         PATH="$SANDBOX/bin:$PATH" HOME="$SANDBOX/home" \
         CFGMS_REVIEW_RECORD_DIR="$RECORDS" CFGMS_REVIEW_RECORD_DOCKER="$SANDBOX/bin/docker-none" \
         CFGMS_TEST_DISPATCH="$SANDBOX/bin/dispatch-stub" \
@@ -310,6 +315,11 @@ check "adr/issue-7 with a closing reference: refused" "$out" "ENQUEUE_REFUSED:7:
 check "adr/issue-7 with a closing reference: nothing is merged" "$calls" "pr merge" not
 run "adr/issue-7" "$POACT" enqueue 7
 check "adr/issue-7 with a closing reference, no --head: refused by the ADR rule" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
+GH_HEAD_MOVED=9999999999999999999999999999999999999999 run "adr/issue-7" "$POACT" enqueue 7 12
+check "adr/ branch: a push during the file read refuses" "$out" "ENQUEUE_REFUSED:7:head_moved_during_adr_check"
+check "adr/ branch: a push during the file read: nothing is merged" "$calls" "pr merge" not
+GH_HEAD_MOVED=9999999999999999999999999999999999999999 run "$STORY" "$POACT" enqueue 7 12
+check "story branch: no ADR file read, no second head read" "$out" "head_moved_during_adr_check" not
 run "ADR/issue-7" "$POACT" enqueue 7 --head "$HEAD_A"
 check "ADR/issue-7 (upper case) with a closing reference: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
 run "Adr/Issue-7" "$POACT" enqueue 7 12 --head "$HEAD_A"
