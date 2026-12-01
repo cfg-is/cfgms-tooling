@@ -1294,6 +1294,123 @@ OWNER_LIMIT_INVALID = "invalid"
 OWNER_LAUNCH_SLOTS = 2
 #: A run with one of these statuses has an owner now (runindex.UNFINISHED).
 _OWNER_RUN_ACTIVE = ("live", "hung", "starting", "crashed")
+#: Automatic owner runs after a FAILED run before a person decides (founder
+#: rule "owner or orc; keep everything flowing", 2026-11-22): one.
+OWNER_AUTO_RETRIES = 1
+#: The title prefix of the fix issue for a broken develop (agents/po.md,
+#: code-health gate). Exact and case-sensitive.
+BROKEN_DEVELOP_PREFIX = "[broken-develop]"
+#: A title that names a broken develop in another form: the marker is not
+#: clear, so no owner starts while develop is broken.
+_BROKEN_DEVELOP_NEAR_RE = re.compile(r"broken[\s_-]*develop|develop[\s_-]*broken", re.I)
+
+
+def owner_retry_states(runs):
+    """{number: {action, run_id, failed_runs}} for each epic (or plain
+    issue: its owner run is an epic-mode run too) whose last owner run on
+    this host ended FAILED. `action` is "retry" while fewer than
+    OWNER_AUTO_RETRIES automatic runs followed the failure, else
+    "exhausted" (a person decides). `failed_runs` are the run ids of the
+    FAILED runs at the end of the history, oldest first.
+
+    The count is read from the run records, so it survives a restart: an
+    automatic run has `auto_retry` in its run.json (`po-act.sh dispatch
+    --epic <N> --item-id <ID> --auto-retry`, runindex row `auto_retry`).
+    A REFUSED run that was a deferral is skipped (it started no owner and
+    is tried again). A FAILED run with the reason `lease_lost` gets no
+    entry: the run writes no Blocked then, another holder can own the item.
+    A run that was started by a person (no `auto_retry`) starts a new
+    count. A run dir that was collected is not known: with no FAILED run
+    on record, the epic gets no entry, and it stays held for a person."""
+    history = {}
+    for r in sorted(runs or [], key=lambda r: r.get("created") or 0):
+        m = (_EPIC_KEY_RE.match(str(r.get("key") or ""))
+             or _EPIC_KEY_RE.match(str(r.get("target") or "")))
+        if r.get("mode") != "epic" or not m:
+            continue
+        if r.get("state") == "REFUSED" and r.get("refused_deferred") is True:
+            continue
+        history.setdefault(int(m.group(1)), []).append(r)
+
+    def failed(r):
+        return (r.get("status") == "done" and r.get("state") == "FAILED"
+                and r.get("reason") != "lease_lost")
+
+    out = {}
+    for n, rs in history.items():
+        if not failed(rs[-1]):
+            continue
+        tail = []
+        for r in reversed(rs):
+            if not failed(r):
+                break
+            tail.append(r)
+            if not r.get("auto_retry"):
+                break                  # the failure that a person's run (or the first run) had
+        used = sum(1 for r in tail if r.get("auto_retry"))
+        out[n] = {"action": "retry" if used < OWNER_AUTO_RETRIES else "exhausted",
+                  "run_id": rs[-1].get("run_id"),
+                  "failed_runs": [r.get("run_id") for r in reversed(tail)]}
+    return out
+
+
+def broken_develop_fix(candidates):
+    """Which owner-start candidate may start while develop is broken:
+    {number, reason, fixes, unclear}. Only the fix issue for the broken
+    develop may start then; every other start stays held.
+
+    The fix issue is known by its title: it starts with BROKEN_DEVELOP_PREFIX
+    (`[broken-develop]`, the prefix that agents/po.md gives it). A candidate
+    held `not_internal` is never one (an outside party can write its
+    title); a private draft (no issue number) is not one either.
+
+    - `one_fix`: exactly one candidate has the prefix, and no other title
+      names a broken develop: `number` is that candidate.
+    - `no_fix`: no candidate has the prefix. `number` is None.
+    - `several_fixes`: two or more have it. `number` is None: none starts.
+    - `marker_unclear`: a title names a broken develop in another form (for
+      example `[Broken-Develop]`, or the words in the middle of the title).
+      `number` is None: none starts.
+    `fixes` and `unclear` are the issue numbers, sorted."""
+    fixes, unclear = [], []
+    for e in candidates or []:
+        n = e.get("number")
+        if n is None or e.get("hold_reason") == "not_internal":
+            continue
+        title = str(e.get("title") or "").strip()
+        if title.startswith(BROKEN_DEVELOP_PREFIX):
+            fixes.append(n)
+        elif _BROKEN_DEVELOP_NEAR_RE.search(title):
+            unclear.append(n)
+    fixes, unclear = sorted(fixes), sorted(unclear)
+    if unclear:
+        reason = "marker_unclear"
+    elif len(fixes) == 1:
+        reason = "one_fix"
+    elif not fixes:
+        reason = "no_fix"
+    else:
+        reason = "several_fixes"
+    return {"number": fixes[0] if reason == "one_fix" else None, "reason": reason,
+            "fixes": fixes, "unclear": unclear}
+
+
+def _develop_broken_hold(develop_fix, n):
+    """The hold of entry `n` while develop is broken (broken_develop_fix):
+    None for the one fix issue (its start goes on to the other gates), else
+    {reason, ...}. An entry that is one of several fix issues, or that has a
+    title which is not clear, gets `develop_broken_fix_unclear` with a
+    `develop_fix_detail`; any other entry gets `develop_broken`."""
+    fix = develop_fix or {}
+    if fix.get("number") is not None and fix.get("number") == n:
+        return None
+    if n in (fix.get("fixes") or []) or n in (fix.get("unclear") or []):
+        return {"reason": "develop_broken_fix_unclear",
+                "develop_fix_detail": (
+                    f"develop is broken and the fix issue is not clear ({fix.get('reason')}): "
+                    f"titles with {BROKEN_DEVELOP_PREFIX} {fix.get('fixes')}, other titles that name "
+                    f"a broken develop {fix.get('unclear')}; no owner starts until one issue has the prefix")}
+    return {"reason": "develop_broken"}
 
 
 def active_owner_epics(runs, lease_rows):
@@ -1387,7 +1504,10 @@ def compute_owner_attention(out, runs, lease_rows, holders_unknown=False):
 
     - the last epic-mode run of the epic on this host is `hung`, is
       `abandoned`, or is `done` in a state other than REPORT and REFUSED
-      (FAILED, also a FAILED before the gates).
+      (FAILED, also a FAILED before the gates). Not a FAILED run of an item
+      at Blocked that gets its one automatic run (owner_retry_states
+      "retry"): the cycle starts that run. When that automatic run failed
+      too ("exhausted"), `why` says so and names the failed runs.
     - the last run ended REFUSED and was not a deferral (for example
       base_branch_missing or item_mismatch): its item is still Ready, so the
       start list offers it again each cycle, and the same gate refuses it.
@@ -1408,15 +1528,25 @@ def compute_owner_attention(out, runs, lease_rows, holders_unknown=False):
         if r.get("mode") == "epic" and m:
             history.setdefault(int(m.group(1)), []).append(r)
     last = {n: rs[-1] for n, rs in history.items()}
+    # A FAILED run of a Blocked item gets one automatic run (owner_retry_
+    # states): nobody is told about the first failure, only the second.
+    retry = owner_retry_states(runs)
+    blocked = {i.get("number") for i in (out.get("pipeline_state") or {}).get("blocked") or []}
     found = {}
     for n, r in last.items():
         status, state = r.get("status"), r.get("state")
         reason = r.get("reason") or "no reason recorded"
         last3 = history[n][-3:]
+        auto = retry.get(n) if n in blocked else None
         if status == "hung":
             why = "the run is hung: its supervisor holds the run and gives no heartbeat"
         elif status == "abandoned":
             why = f"the run was abandoned ({reason})"
+        elif auto and auto["action"] == "retry" and auto["run_id"] == r.get("run_id"):
+            continue                   # the cycle starts the automatic run
+        elif auto and auto["run_id"] == r.get("run_id"):
+            why = (f"the run ended in {state} ({reason}) after the automatic run that followed a "
+                   f"failed run: a person decides (runs {', '.join(map(str, auto['failed_runs']))})")
         elif status == "done" and state not in ("REPORT", "REFUSED"):
             why = f"the run ended in {state} ({reason})"
         elif status == "done" and state == "REFUSED" and r.get("refused_deferred") is False:
@@ -1511,7 +1641,8 @@ def dispatch_blocked(code_health):
 def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows, *,
                                         develop_broken=False, holders_unknown=False,
                                         limit=None, free_slots=None, dependency_holds=None,
-                                        file_overlaps=None, capacity_detail=None):
+                                        file_overlaps=None, capacity_detail=None,
+                                        retry_states=None, develop_fix=None):
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates), sorted by number: {number, title, kind,
@@ -1533,6 +1664,15 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       preflight reads Draft, Ready, Fix, In Progress, Failed and Blocked, so
       an item at Reviewing or Done also gets this reason.
     - hold `not_ready`: the item is at another board status. `status` names it.
+      Except an item at Blocked whose last owner run ended FAILED
+      (`retry_states`, owner_retry_states): with action "retry" the entry
+      goes on to the next reasons, and a start gets reason `retry`, the
+      command with `--auto-retry`, and `failed_runs`; the dependency
+      reasons are not read for it here (a Blocked item has no parsed Ready
+      body; the run's PREPARE checks them, fsm/epic.py, a hold there is a
+      deferral). With action "exhausted": hold `retry_exhausted`, with
+      `status` and `failed_runs` (the run and its automatic run both
+      failed: a person decides).
     - hold `dependency_cycle`, `dependency_open` or `dependency_unknown`: the
       `## Dependencies` of the issue hold it (owner_dependency_hold, the
       same decision as the story dispatch). The entry also has `blocked_by`
@@ -1549,7 +1689,14 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       owner_file_overlaps) puts it on the entry as `file_overlap_with`,
       whatever the action, so the summary shows that two owners may edit
       the same files.
-    - hold `develop_broken`: the code-health gate blocks dispatch.
+    - hold `develop_broken`: the code-health gate blocks dispatch. Except
+      the one fix issue for the broken develop (`develop_fix`,
+      broken_develop_fix): it goes on to the next reasons, and its entry
+      has `develop_fix: true`. When the fix issue is not clear (two or more
+      titles with the prefix, or a title that names a broken develop in
+      another form), those entries get `develop_broken_fix_unclear` with
+      `develop_fix_detail`, and none starts. `develop_fix` None: every
+      entry gets `develop_broken`.
     - hold `degraded`: the run index or the lease list could not be read, so
       the number of epics that owners hold is not known.
     - hold `owner_limit_invalid`: `limit` is OWNER_LIMIT_INVALID
@@ -1579,6 +1726,12 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
     in_use = len(active_owner_epics(runs, lease_rows))
     starts = 0
     recs = []
+    # A Blocked item whose last run FAILED gets one automatic run: its
+    # dependencies are checked by the run's PREPARE (no parsed Ready body).
+    retrying = {n for n, r in (retry_states or {}).items()
+                if r.get("action") == "retry" and by_num.get(n, (None, None))[0] == "Blocked"}
+    if dependency_holds is not None and retrying:
+        dependency_holds = {**dependency_holds, **{n: None for n in retrying}}
     for e in sorted(epics or [], key=lambda e: e.get("number") or 0):
         n = e.get("number")
         status, item_id = by_num.get(n, (None, None))
@@ -1590,15 +1743,18 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             rec["reason"] = e["hold_reason"]
         elif item_id is None:
             rec["reason"] = "no_project_item"
-        elif status != "Ready":
+        elif status != "Ready" and n not in retrying:
             rec.update(reason="not_ready", status=status)
+            exhausted = (retry_states or {}).get(n) if status == "Blocked" else None
+            if exhausted:
+                rec.update(reason="retry_exhausted", failed_runs=list(exhausted["failed_runs"]))
         elif dependency_holds is not None and (n not in dependency_holds or dependency_holds[n]):
             hold = dependency_holds.get(n) or {
                 "reason": "dependency_unknown", "blocked_by": [],
                 "dependency_detail": "the dependencies of the issue were not evaluated"}
             rec.update(hold)
-        elif develop_broken:
-            rec["reason"] = "develop_broken"
+        elif develop_broken and _develop_broken_hold(develop_fix, n):
+            rec.update(_develop_broken_hold(develop_fix, n))
         elif holders_unknown:
             rec["reason"] = "degraded"
         elif limit == OWNER_LIMIT_INVALID:
@@ -1615,7 +1771,23 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             rec.update(action="start", reason="ready",
                        command=f"po-act.sh dispatch --epic {n} --item-id {item_id}")
         recs.append(rec)
+    _mark_retry_and_fix(recs, retrying, retry_states, develop_fix if develop_broken else None)
     return recs
+
+
+def _mark_retry_and_fix(recs, retrying, retry_states, develop_fix):
+    """The automatic run after a FAILED run (`retrying`): status Blocked,
+    `failed_runs`, and a start gets reason `retry` and `--auto-retry`. The
+    fix issue for a broken develop (`develop_fix`): `develop_fix: true`."""
+    fix_num = (develop_fix or {}).get("number")
+    for rec in recs:
+        n = rec.get("number")
+        if n in retrying:
+            rec.update(status="Blocked", failed_runs=list(retry_states[n]["failed_runs"]))
+            if rec.get("action") == "start":
+                rec.update(reason="retry", command=rec["command"] + " --auto-retry")
+        if fix_num is not None and n == fix_num:
+            rec["develop_fix"] = True
 
 
 def load_owner_holders(degraded_reasons):
@@ -1711,9 +1883,13 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
             "CFGMS_OWNER_MAX_RUNS is not a whole number of 0 or more (%r%s): every owner start is "
             "held (owner_limit_invalid)" % (shown[:40], "..." if len(shown) > 40 else ""))
     candidates = owner_start_candidates(out, runs, lease_rows) + plain
+    # While develop is broken only its one fix issue may start (EPIC-DESIGN.md §9).
+    develop_broken = dispatch_blocked(code_health)
+    out["develop_broken_fix"] = broken_develop_fix(candidates) if develop_broken else None
     out["owner_start_recommendations"] = compute_owner_start_recommendations(
         candidates, out.get("pipeline_state"), runs, lease_rows,
-        develop_broken=dispatch_blocked(code_health),
+        develop_broken=develop_broken, develop_fix=out["develop_broken_fix"],
+        retry_states=owner_retry_states(runs),
         holders_unknown=holders_unknown,
         limit=limit,
         free_slots=capacity_free_slots(out.get("capacity")),
@@ -4753,6 +4929,9 @@ def build_summary(out, cache_path):
             ],
         },
         "dispatch_blocked": dispatch_blocked(code_health),
+        # while develop is broken: the one owner start that may go on (its fix
+        # issue, broken_develop_fix); None when develop is not broken
+        "develop_broken_fix": out.get("develop_broken_fix"),
         # True: a pointer PR merged and the host still runs the old tools until
         # a person runs `git submodule update --init` in the cfgms checkout.
         "tooling_pointer_behind": out.get("tooling_pointer_behind"),

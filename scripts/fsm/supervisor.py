@@ -35,6 +35,9 @@ Options:
   --canon-dir DIR / --memory-dir DIR   (epic) the host clones mounted at /canon
                            (read-only) and /memory; default CFGMS_CANON_DIR /
                            CFGMS_MEMORY_DIR
+  --auto-retry             (epic) this run is the one automatic run after a
+                           FAILED run (preflight owner_retry_states); stored
+                           in run.json, so it outlives a restart
   --detach                 (run, resume) setsid and close inherited fds >2;
                            po-act.sh starts every run this way
 
@@ -1244,7 +1247,10 @@ def _params_from_args(a):
                  canon_dir=_abs(a.canon_dir or os.environ.get("CFGMS_CANON_DIR")),
                  memory_dir=_abs(a.memory_dir or os.environ.get("CFGMS_MEMORY_DIR")),
                  turn_timeout_min=int(os.environ.get("CFGMS_FSM_OWNER_TURN_TIMEOUT_MIN", "180")),
-                 round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")))
+                 round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")),
+                 # the one automatic run after a FAILED run: the preflight
+                 # reads it from the run index (owner_retry_states)
+                 auto_retry=bool(getattr(a, "auto_retry", False)))
     else:
         raise SystemExit(f"unknown mode {mode}")
     if a.container_target:
@@ -1432,6 +1438,12 @@ def _detach():
 
 
 def main(argv=None):
+    a = build_parser().parse_args(argv)
+    return _main(a)
+
+
+def build_parser():
+    """The command line of supervisor.py (the usage text at the top)."""
     ap = argparse.ArgumentParser(prog="supervisor.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
     r = sub.add_parser("run")
@@ -1451,6 +1463,7 @@ def main(argv=None):
     r.add_argument("--tenant")
     r.add_argument("--canon-dir")
     r.add_argument("--memory-dir")
+    r.add_argument("--auto-retry", action="store_true")
     r.add_argument("--no-snapshot-tooling", action="store_true")
     r.add_argument("--detach", action="store_true")
     rs = sub.add_parser("resume")
@@ -1462,8 +1475,10 @@ def main(argv=None):
     ab = sub.add_parser("abandon")
     ab.add_argument("run_id")
     ab.add_argument("--reason", required=True)
-    a = ap.parse_args(argv)
+    return ap
 
+
+def _main(a):
     if a.cmd == "status":
         run = statemod.RunDir(a.run_id)
         last = run.last_transition()

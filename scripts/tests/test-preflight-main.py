@@ -177,10 +177,13 @@ class PreflightMain(unittest.TestCase):
         os.environ.update(self.old_env)
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def make_run(self, epic, transitions=(), done=False, age=0.0):
-        r = statemod.RunDir(f"epic-{epic}-a", base=self.base)
-        r.create({"mode": supervisor.EPIC_MODE, "epic": epic, "target": f"epic-{epic}",
-                  "key": f"epic-{epic}", "item_id": f"PVTI_item{epic}"})
+    def make_run(self, epic, transitions=(), done=False, age=0.0, run_id=None, auto_retry=False):
+        r = statemod.RunDir(run_id or f"epic-{epic}-a", base=self.base)
+        params = {"mode": supervisor.EPIC_MODE, "epic": epic, "target": f"epic-{epic}",
+                  "key": f"epic-{epic}", "item_id": f"PVTI_item{epic}"}
+        if auto_retry:
+            params["auto_retry"] = True        # po-act.sh dispatch --epic ... --auto-retry
+        r.create(params)
         for frm, event, to in transitions:
             r.append("transition", frm=frm, event=event, to=to, kind="", reason="")
         if done:
@@ -461,10 +464,11 @@ class PreflightMain(unittest.TestCase):
 
     # --- G: a run that ended -----------------------------------------------------
     def test_a_failed_run_blocks_and_ready_after_it_asks_for_a_new_run(self):
-        self.make_run(7, OWNER + [("OWNER", "failed", "FAILED")], done=True)
+        # the automatic run after a failed run failed too (test-preflight-owner-retry.py)
+        self.make_run(7, OWNER + [("OWNER", "failed", "FAILED")], done=True, auto_retry=True)
         self.board = [item(7, "Blocked", "epic 7")]                # the run set it
         out = self.run_main()
-        self.assertEqual(self.starts(out), [(7, "hold", "not_ready")])
+        self.assertEqual(self.starts(out), [(7, "hold", "retry_exhausted")])
         self.assertEqual([(a["number"], a["run_id"], a["run_status"], a["run_state"])
                           for a in out["owner_attention"]], [(7, "epic-7-a", "done", "FAILED")])
         self.assertIn("the run ended in FAILED", out["owner_attention"][0]["why"])
@@ -569,7 +573,7 @@ class PreflightMain(unittest.TestCase):
         self.assertEqual(pf.epic_item_numbers([], []), set())
 
     def test_the_summary_counts_the_attention_list(self):
-        self.make_run(7, OWNER + [("OWNER", "failed", "FAILED")], done=True)
+        self.make_run(7, OWNER + [("OWNER", "failed", "FAILED")], done=True, auto_retry=True)
         self.board = [item(7, "Blocked", "epic 7")]
         out = self.run_main()
         summary = self.pf.build_summary(out, "x")
