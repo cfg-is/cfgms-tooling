@@ -159,6 +159,16 @@ class TestZeroWorkRetry(Base):
         self.assertFalse([w for w in writes if w[2] == "ZeroWorkRetries"])
         self.assertEqual(writes[-1], ["update-field", L.ITEM, "status", "Blocked"])
 
+    def test_non_digit_count_blocks(self):
+        # a set but unreadable count must not retry: Ready here would loop forever
+        self.set_retries("abc")
+        rc, out, rid = self.run_mode("issue", 42, [[]])
+        self.assertEqual(self.f.manifest(rid)["fsm_reason"], "zero_work", out)
+        writes = self.board_writes()
+        self.assertFalse([w for w in writes if w[2] == "ZeroWorkRetries"])
+        self.assertEqual(writes[-1], ["update-field", L.ITEM, "status", "Blocked"])
+        self.assertNotIn(["update-field", L.ITEM, "status", "Ready"], writes)
+
     def test_read_failure_blocks(self):
         # PREPARE's read answers; the zero-work read fails
         rc, out, rid = self.run_mode("issue", 42, [[]], env_extra={"FSM_FAKE_PQ_GET_FAIL_AFTER": "1"})
