@@ -482,18 +482,22 @@ def owner_draft_start_check(item):
     the `draft-<ITEM_ID>` lease. A tuple:
 
     - ("materialized", N): the item already has issue N (an earlier start
-      converted it and stopped before its owner started, or a person did).
-      No second conversion: the start goes on as `dispatch --epic N`.
+      converted it and stopped before its owner started, or a person did),
+      it is at Ready and its body passes owner_draft_hold. No second
+      conversion: the start goes on as `dispatch --epic N` (po-act.sh also
+      refuses it while a `story-<item>` lease is live).
     - ("draft", ""): a private draft at Ready that an owner may build; the
-      start converts it now.
+      start converts it after the dependency gate
+      (owner_draft_dependency_hold).
     - ("refuse", reason): `item_unreadable`, `not_ready` (the item is not at
-      Ready), or an owner_draft_hold reason."""
+      Ready), or an owner_draft_hold reason. The same rules for a draft and
+      for an item that is already an issue."""
     if not isinstance(item, dict) or not item.get("item_id"):
         return ("refuse", "item_unreadable")
     n = item.get("issue_num")
     if n is not None:
         try:
-            return ("materialized", int(n))
+            n = int(n)
         except (TypeError, ValueError):
             return ("refuse", "item_unreadable")
     if item.get("status") != "Ready":
@@ -501,7 +505,45 @@ def owner_draft_start_check(item):
     hold = owner_draft_hold(item.get("body"))
     if hold:
         return ("refuse", hold)
-    return ("draft", "")
+    return ("materialized", n) if n is not None else ("draft", "")
+
+
+def owner_draft_fingerprint(item):
+    """A digest of what a draft start publishes and decides on: the title,
+    the body, the status and the issue number of the item. po-act.sh
+    compares the digest of the decision read with one more read right before
+    the conversion; a change refuses (`draft_changed`)."""
+    import hashlib
+    item = item if isinstance(item, dict) else {}
+    data = json.dumps([item.get("title") or "", item.get("body") or "", item.get("status"),
+                       item.get("issue_num")], ensure_ascii=True)
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def _pq_get_item_for_deps(item_id):
+    """project-queue.sh get-item for a `PVTI_...` dependency, through
+    _pq_script_path (CFGMS_TEST_PROJECT_QUEUE honoured). Raises on a failed
+    call, so resolve_dependency_states holds the dependent."""
+    res = subprocess.run([resolve_bash(), _pq_script_path(), "get-item", item_id],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         check=False, timeout=60)
+    if res.returncode != 0:
+        raise RuntimeError(f"get-item failed (rc={res.returncode})")
+    return json.loads(res.stdout)
+
+
+def owner_draft_dependency_hold(body, fetch_issues=None, get_item=None):
+    """None, or the hold of a private draft's `## Dependencies` for an
+    owner start: the preflight's own rule (owner_dependency_hold over
+    resolve_dependency_states), so `po-act.sh dispatch --draft` decides as
+    the owner start list does. A file-conflict dependency is no hold; a
+    `PVTI_...` draft dependency holds until its issue is closed or merged,
+    and one that cannot be resolved holds (dependency_unknown)."""
+    story = parse_story({"body": body or "", "number": None})
+    degraded = []
+    dep_states, draft_dep_states, dep_bodies = resolve_dependency_states(
+        [story], degraded, fetch_issues=fetch_issues, get_item=get_item or _pq_get_item_for_deps)
+    return owner_dependency_hold(None, story, dep_states, draft_dep_states, dep_bodies)
 
 
 def _normalize_status_check_rollup(rollup):
@@ -1466,12 +1508,12 @@ def draft_owner_candidates(ready_parsed, runs, lease_rows, caps=None):
       flow, which materializes it at its own dispatch (ADR-015).
     - no live `story-<item>` lease and no unfinished FSM run works on the
       item (the story flow has it).
-    - it needs no other environment than linux and one of `caps` (this
-      host's; None: linux only): else it is no candidate and keeps its
-      story routing, as a plain issue does.
     - `private_security_draft` (the founder decides) and
       `draft_has_parent_epic`: a `hold` entry, and held from the story
-      dispatch too (owner_path).
+      dispatch too (owner_path), whatever environment the draft needs.
+    - else it needs no other environment than linux and one of `caps`
+      (this host's; None: linux only): else it is no candidate and keeps
+      its story routing, as a plain issue does.
 
     Nothing here writes to GitHub: the preflight reads the draft body from
     the private board, and the body becomes public only when
@@ -1488,11 +1530,17 @@ def draft_owner_candidates(ready_parsed, runs, lease_rows, caps=None):
             continue                   # an ordinary deferred story
         if iid in leased_items or iid in view["item_ids"]:
             continue                   # the story flow works on it
+        cand = {"number": None, "item_id": iid, "title": st.get("title", ""), "kind": "draft"}
+        if hold in ("private_security_draft", "draft_has_parent_epic"):
+            # Held from both paths whatever its environment: a story
+            # dispatch on another host would publish it as well.
+            candidates.append(dict(cand, hold_reason=hold))
+            owner_path.add(iid)
+            continue
         env = st.get("requires_env", DEFAULT_ENV)
         if (hold or "").startswith("requires_env_") or env != DEFAULT_ENV or (
                 caps is not None and env not in caps):
             continue                   # not an owner container's environment
-        cand = {"number": None, "item_id": iid, "title": st.get("title", ""), "kind": "draft"}
         if hold:
             cand["hold_reason"] = hold
         candidates.append(cand)

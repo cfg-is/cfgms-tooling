@@ -61,15 +61,27 @@ printf 'project-queue %s\n' "$*" >> "$d/pq.log"
 status="$(cat "$d/board-status" 2>/dev/null || echo Ready)"
 issue="$(cat "$d/draft-issue" 2>/dev/null || true)"
 item_json() {
-  FAKE_STATUS="$status" FAKE_ISSUE="$issue" python3 -c '
+  # FAKE_PQ_BODY2: the body from the 2nd read of the item on (a change
+  # between the decision read and the read before the conversion).
+  reads=$(( $(cat "$d/item-reads" 2>/dev/null || echo 0) + 1 )); printf '%s\n' "$reads" > "$d/item-reads"
+  FAKE_STATUS="$status" FAKE_ISSUE="$issue" FAKE_READS="$reads" python3 -c '
 import json, os
 n = os.environ.get("FAKE_ISSUE") or None
+body = os.environ.get("FAKE_PQ_BODY", "")
+if int(os.environ["FAKE_READS"]) >= 2 and "FAKE_PQ_BODY2" in os.environ:
+    body = os.environ["FAKE_PQ_BODY2"]
 print(json.dumps({"item_id": os.environ["FAKE_DRAFT_ITEM"], "issue_num": int(n) if n else None,
                   "status": os.environ["FAKE_STATUS"], "title": "draft title",
-                  "body": os.environ.get("FAKE_PQ_BODY", ""), "fields": {}}))'
+                  "body": body, "fields": {}}))'
 }
 case "$1" in
-  get-item) [[ "$2" == "$FAKE_DRAFT_ITEM" ]] || exit 1; item_json ;;
+  get-item)
+    # PVTI_depdraft01: another private draft, not converted (an open draft dependency)
+    if [[ "$2" == "PVTI_depdraft01" ]]; then
+      echo '{"item_id": "PVTI_depdraft01", "issue_num": null, "status": "Ready", "title": "dep", "body": "", "fields": {}}'
+      exit 0
+    fi
+    [[ "$2" == "$FAKE_DRAFT_ITEM" ]] || exit 1; item_json ;;
   item-for-issue) [[ -n "$issue" && "$2" == "$issue" ]] && { echo "$FAKE_DRAFT_ITEM"; exit 0; }; exit 3 ;;
   update-field) [[ "$3" == "status" ]] && printf '%s\n' "$4" > "$d/board-status"; echo OK ;;
   *) echo OK ;;
@@ -81,6 +93,10 @@ chmod +x "${SANDBOX}/draft-pq.sh"
 cat > "${SANDBOX}/draft-helper.sh" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${SANDBOX}/helper.log"
+if [[ "\${1:-}" == "lease-status" && "\${2:-}" == story-* && "\${FAKE_STORY_LEASE:-free}" == "held" ]]; then
+  echo "HELD:\${2}:other-host:exp=9999999999"
+  exit 0
+fi
 if [[ "\${1:-}" == "materialize-issue" ]]; then
   [[ "\${FAKE_MAT_MODE:-ok}" == "fail" ]] && { echo "ERROR: convert failed"; exit 1; }
   printf '812\n' > "${SANDBOX}/draft-issue"
@@ -91,25 +107,37 @@ exec bash "${MOCK_PIPELINE_HELPER}" "\$@"
 EOF
 chmod +x "${SANDBOX}/draft-helper.sh"
 
+# gh: the issue batch of the dependency rule (gh api graphql -f query=...):
+# #77 is open, #78 is closed, any other number is not found.
 cat > "${SANDBOX}/bin/gh" <<'GH_EOF'
-#!/usr/bin/env bash
-case "$1 ${2:-}" in
-  "auth token") echo "mock-gh-token" ;;
-  "api repos/cfg-is/cfgms/issues/"*)
-    case "$2" in */77) echo "open" ;; */78) echo "closed" ;; *) exit 1 ;; esac ;;
-  *) echo "MOCK_GH_UNEXPECTED:$*" >&2; exit 1 ;;
-esac
+#!/usr/bin/env python3
+import json, re, sys
+argv = sys.argv[1:]
+if argv[:2] == ["auth", "token"]:
+    print("mock-gh-token"); sys.exit(0)
+if argv[:2] == ["api", "graphql"]:
+    query = next((a[6:] for a in argv if a.startswith("query=")), "")
+    states = {"77": "OPEN", "78": "CLOSED"}
+    repo = {}
+    for kind, num in re.findall(r"\b([ip])(\d+): (?:issue|pullRequest)\(number", query):
+        st = states.get(num)
+        repo[kind + num] = ({"number": int(num), "title": "", "body": "", "state": st,
+                             "labels": {"nodes": []}} if st and kind == "i" else None)
+    print(json.dumps({"data": {"repository": repo}})); sys.exit(0)
+print("MOCK_GH_UNEXPECTED:" + " ".join(argv), file=sys.stderr)
+sys.exit(1)
 GH_EOF
 chmod +x "${SANDBOX}/bin/gh"
 
 run_draft() {  # run_draft <item id>: one start from a clean board
   rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"
-  : > "${SANDBOX}/supervisor.log"; : > "${SANDBOX}/helper.log"
+  : > "${SANDBOX}/supervisor.log"; : > "${SANDBOX}/helper.log"; rm -f "${SANDBOX}/item-reads"
   PATH="${SANDBOX}/bin:${PATH}" \
   CFGMS_TEST_PIPELINE_HELPER="${SANDBOX}/draft-helper.sh" \
   CFGMS_TEST_PROJECT_QUEUE="${SANDBOX}/draft-pq.sh" \
   CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees" \
   CFGMS_AGENT_CAPACITY_GATE="${CAPACITY_GATE:-off}" \
+  CFGMS_TEST_DISPATCH="${TEST_DISPATCH:-}" \
   CFGMS_PO_HOST_CAPS=linux \
   CFGMS_CANON_DIR="${CANON_DIR:-${SANDBOX}/canon}" CFGMS_MEMORY_DIR="${SANDBOX}/memory" \
   FAKE_DRAFT_ITEM="${ITEM_ON_BOARD:-$ITEM}" \
@@ -171,7 +199,7 @@ d3 "private security draft" "DISPATCH_REFUSED:draft-${ITEM}:private_security_dra
   FAKE_PQ_BODY=$'<!-- owner-flow -->\n<!-- private-security-draft -->\n## Dependencies\nNone\n'
 d3 "parent epic" "DISPATCH_REFUSED:draft-${ITEM}:draft_has_parent_epic" 3 \
   FAKE_PQ_BODY=$'<!-- owner-flow -->\nParent epic: #9\n## Dependencies\nNone\n'
-d3 "open dependency" "DISPATCH_REFUSED:draft-${ITEM}:dependency_open #77(open)" 3 \
+d3 "open dependency" "DISPATCH_REFUSED:draft-${ITEM}:dependency_open #77(OPEN)" 3 \
   FAKE_PQ_BODY=$'<!-- owner-flow -->\n## Dependencies\n- #77\n'
 d3 "stale image" "DISPATCH_REFUSED:draft-${ITEM}:image_stale" 3 FAKE_PQ_BODY="$OWNER_BODY" FAKE_IMAGE_LABEL=old
 d3 "no canon folder" "DISPATCH_REFUSED:draft-${ITEM}:no_canon_or_memory_dir" 3 FAKE_PQ_BODY="$OWNER_BODY" \
@@ -201,6 +229,59 @@ printf '\n== D6: usage ==\n'
 rc=0; run_draft "not-an-item" >/dev/null || rc=$?
 check_eq "D6: a value that is no item id exits 2" "$rc" "2"
 check_eq "D6: no helper call" "$(cat "${SANDBOX}/helper.log")" ""
+
+printf '\n== D7: an item that is already an issue gets the same rules (M3) ==\n'
+fresh_draft "In Progress"; printf '812\n' > "${SANDBOX}/draft-issue"
+d3 "converted, In Progress, story lease" "DISPATCH_REFUSED:draft-${ITEM}:story_work_in_flight" 3 \
+  FAKE_PQ_BODY="$OWNER_BODY" FAKE_STORY_LEASE=held
+d3 "converted, In Progress" "DISPATCH_REFUSED:draft-${ITEM}:not_ready" 3 FAKE_PQ_BODY="$OWNER_BODY"
+fresh_draft; printf '812\n' > "${SANDBOX}/draft-issue"
+d3 "converted, Ready, story lease" "DISPATCH_REFUSED:draft-${ITEM}:story_work_in_flight" 3 \
+  FAKE_PQ_BODY="$OWNER_BODY" FAKE_STORY_LEASE=held
+d3 "converted, no marker" "DISPATCH_REFUSED:draft-${ITEM}:not_owner_flow" 3 FAKE_PQ_BODY=$'## Dependencies\nNone\n'
+d3 "converted, private security" "DISPATCH_REFUSED:draft-${ITEM}:private_security_draft" 3 \
+  FAKE_PQ_BODY=$'<!-- owner-flow -->\n<!--PRIVATE-SECURITY-DRAFT-->\n'
+fresh_draft
+d3 "draft, story lease" "DISPATCH_REFUSED:draft-${ITEM}:story_work_in_flight" 3 \
+  FAKE_PQ_BODY="$OWNER_BODY" FAKE_STORY_LEASE=held
+
+printf '\n== D8: the owner dependency rule (M2) ==\n'
+fresh_draft
+rc=0; out=$(FAKE_PQ_BODY=$'<!-- owner-flow -->\n## Dependencies\n- #77 \xe2\x80\x94 file-conflict: both edit a.go\n' \
+  run_draft "$ITEM") || rc=$?
+check_eq "D8: an open file-conflict dependency does not hold: exit" "$rc" "0"
+check_contains "D8: converted and started" "$out" "DISPATCHED_EPIC:812"
+fresh_draft
+d3 "open draft dependency" "DISPATCH_REFUSED:draft-${ITEM}:dependency_open PVTI_depdraft01" 3 \
+  FAKE_PQ_BODY=$'<!-- owner-flow -->\n## Dependencies\n- PVTI_depdraft01\n'
+d3 "unresolvable draft dependency" "DISPATCH_REFUSED:draft-${ITEM}:dependency_unknown PVTI_nosuchdraft" 3 \
+  FAKE_PQ_BODY=$'<!-- owner-flow -->\n## Dependencies\n- PVTI_nosuchdraft\n'
+d3 "closed dependency and an open one" "DISPATCH_REFUSED:draft-${ITEM}:dependency_open #77(OPEN)" 3 \
+  FAKE_PQ_BODY=$'<!-- owner-flow -->\n## Dependencies\n- #78\n- #77\n'
+rc=0; out=$(FAKE_PQ_BODY=$'<!-- owner-flow -->\n## Dependencies\n- #78\n' run_draft "$ITEM") || rc=$?
+check_contains "D8: a closed dependency does not hold" "${rc}:${out}" "DISPATCHED_EPIC:812"
+
+printf '\n== D9: the private-security marker in any case and spacing (m7) ==\n'
+fresh_draft
+for m in '<!--PRIVATE-SECURITY-DRAFT-->' '<!--   Private-Security-Draft	-->'; do
+  d3 "marker ${m}" "DISPATCH_REFUSED:draft-${ITEM}:private_security_draft" 3 \
+    FAKE_PQ_BODY="<!-- owner-flow -->"$'\n'"${m}"$'\n## Dependencies\nNone\n'
+done
+
+printf '\n== D10: a capacity deferral converts nothing (m7) ==\n'
+printf '#!/usr/bin/env bash\n[[ "$1" == capacity ]] && { echo "{\\"raw_free_slots\\": 1, \\"review_reserve\\": 1}"; exit 1; }\nexit 0\n' \
+  > "${SANDBOX}/dispatch-full.sh"
+chmod +x "${SANDBOX}/dispatch-full.sh"
+fresh_draft
+d3 "full host" "DISPATCH_DEFERRED:draft-${ITEM}:resources (raw_free_slots=1 need=3" 0 \
+  FAKE_PQ_BODY="$OWNER_BODY" CAPACITY_GATE=on TEST_DISPATCH="${SANDBOX}/dispatch-full.sh"
+check_eq "D10: no lease taken" "$(grep -c '^lease-acquire' "${SANDBOX}/helper.log" || true)" "0"
+
+printf '\n== D11: a draft that changes before the conversion is refused (m6) ==\n'
+fresh_draft
+d3 "body changed" "DISPATCH_REFUSED:draft-${ITEM}:draft_changed" 3 \
+  FAKE_PQ_BODY="$OWNER_BODY" FAKE_PQ_BODY2="$OWNER_BODY"$'\nmore text\n'
+check_eq "D11: the item was read twice" "$(cat "${SANDBOX}/item-reads")" "2"
 
 printf '\n%d checks, %d failed\n' "$ran" "$fail"
 [[ "$fail" -eq 0 ]]

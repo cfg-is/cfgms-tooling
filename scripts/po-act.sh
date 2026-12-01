@@ -884,6 +884,42 @@ _fsm_image_gate() {
   return 1
 }
 
+# _draft_decide <item_id> <decide|recheck>
+#   The decision of `dispatch --draft` on the item as project-queue.sh
+#   get-item returns it now (po-cycle-preflight.py owner_draft_start_check):
+#   `materialized:<N>`, `draft:<fingerprint>` or `refuse:<reason>[ <detail>]`.
+#   `decide` also applies the owner dependency rule to a draft
+#   (owner_draft_dependency_hold: the rule of the owner start list, with
+#   file-conflict and `PVTI_...` draft dependencies). `recheck` gives the same
+#   line for an unchanged draft (owner_draft_fingerprint), with no
+#   dependency reads. Any failure is `refuse:item_unreadable`.
+_draft_decide() {
+  local out
+  # CFGMS_TEST_PROJECT_QUEUE: the dependency reads use the same
+  # project-queue.sh as this script (_pq_script_path honours it).
+  out=$(bash "$PROJECT_QUEUE" get-item "$1" 2>/dev/null \
+    | PF="$PREFLIGHT" MODE="$2" CFGMS_TEST_PROJECT_QUEUE="$PROJECT_QUEUE" python3 -c '
+import importlib.util, json, os, sys
+try:
+    item = json.load(sys.stdin)
+except Exception:
+    item = None
+spec = importlib.util.spec_from_file_location("preflight", os.environ["PF"])
+pf = importlib.util.module_from_spec(spec); spec.loader.exec_module(pf)
+verdict, detail = pf.owner_draft_start_check(item)
+if verdict == "draft":
+    if os.environ["MODE"] == "decide":
+        hold = pf.owner_draft_dependency_hold(item.get("body"))
+        if hold:
+            print("refuse:%s %s" % (hold["reason"], hold.get("dependency_detail", "")))
+            sys.exit(0)
+    detail = pf.owner_draft_fingerprint(item)
+print("%s:%s" % (verdict, detail))
+' 2>/dev/null) || true
+  out="${out%%$'\n'*}"
+  printf '%s\n' "${out:-refuse:item_unreadable}"
+}
+
 # _deps_gate <item_id> <label> [<story_num>]
 #   Refuse (return 1, DISPATCH_REFUSED line) while any #NNN in the story's
 #   `## Dependencies` section is an open issue or PR, or its state cannot be
@@ -1381,26 +1417,35 @@ case "$cmd" in
       [[ "$gate_rc" == 0 ]] || exit "$(( gate_rc == 3 ? 3 : 0 ))"
       # Two hosts must not both convert: the lease first, then the read.
       _acquire_lease "$draft_label" "$LEASE_TTL_STORY" "$draft_label" || exit 0
-      draft_decision=$(bash "$PROJECT_QUEUE" get-item "$draft_item" 2>/dev/null \
-        | PF="$PREFLIGHT" python3 -c '
-import importlib.util, json, os, sys
-try:
-    item = json.load(sys.stdin)
-except Exception:
-    item = None
-spec = importlib.util.spec_from_file_location("preflight", os.environ["PF"])
-pf = importlib.util.module_from_spec(spec); spec.loader.exec_module(pf)
-verdict, detail = pf.owner_draft_start_check(item)
-print("%s:%s" % (verdict, detail))
-' 2>/dev/null || echo "refuse:item_unreadable")
+      # A story dispatch holds `story-<item>` while it converts and builds
+      # the item: never beside it (the preflight leaves such an item to the
+      # story flow; this is the same check at the start).
+      case "$(_lease_holder_state "story-${draft_item}")" in
+        free|expired) ;;
+        me|other)
+          _release_lease "$draft_label"
+          echo "DISPATCH_REFUSED:${draft_label}:story_work_in_flight (story-${draft_item} lease)"
+          exit 3 ;;
+        *)
+          _release_lease "$draft_label"
+          echo "DISPATCH_REFUSED:${draft_label}:story_lease_unknown"
+          exit 3 ;;
+      esac
+      draft_decision=$(_draft_decide "$draft_item" decide)
       case "$draft_decision" in
         materialized:*)
           draft_issue="${draft_decision#materialized:}"
           echo "DRAFT_ALREADY_MATERIALIZED:${draft_item}:#${draft_issue}"
           ;;
         draft:*)
-          if ! _deps_gate "$draft_item" "$draft_label"; then
+          # One more read right before the conversion: the item must still
+          # be the same draft (title, body, status) that was decided on. A
+          # window stays between this read and the convert mutation (the
+          # board has no compare-and-swap); EPIC-DESIGN.md §9 names it.
+          draft_recheck=$(_draft_decide "$draft_item" recheck)
+          if [[ "$draft_recheck" != "$draft_decision" ]]; then
             _release_lease "$draft_label"
+            echo "DISPATCH_REFUSED:${draft_label}:draft_changed"
             exit 3
           fi
           # No epic argument: a draft with a parent epic was refused above.

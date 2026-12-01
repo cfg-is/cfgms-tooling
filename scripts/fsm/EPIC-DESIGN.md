@@ -1126,9 +1126,9 @@ story flow as before. The rule is `owner_draft_hold` in
 
 | Body | Result |
 |---|---|
-| no `<!-- owner-flow -->` | not listed; the story flow keeps it |
-| `<!-- owner-flow -->` and `<!-- private-security-draft -->` | `hold` / `private_security_draft`, and held from the story dispatch too. A security-review draft must stay private: nothing in the owner flow publishes it. The founder releases it (techlead) or it is built in an interactive session |
-| `<!-- owner-flow -->` and a parent-epic reference (`Parent epic: #N`, read as widely as `po-act.sh` reads it) | `hold` / `draft_has_parent_epic`, held from the story dispatch too: a story under an epic is no owner's own issue. A person removes one of the two |
+| no `<!-- owner-flow -->` | not listed; the story flow keeps it. This is also true for a draft with `<!-- private-security-draft -->` and no owner-flow marker: it goes to the story flow as today, and a story dispatch materializes it (ADR-015). This change does not alter that path |
+| `<!-- owner-flow -->` and `<!-- private-security-draft -->` | `hold` / `private_security_draft`, and held from the story dispatch too, whatever environment it needs (so no story dispatch on another host publishes it). A security-review draft must stay private: nothing in the owner flow publishes it. The founder releases it (techlead) or it is built in an interactive session |
+| `<!-- owner-flow -->` and a parent-epic reference (`Parent epic: #N`, read as widely as `po-act.sh` reads it) | `hold` / `draft_has_parent_epic`, held from the story dispatch too, whatever environment it needs: a story under an epic is no owner's own issue. A person removes one of the two |
 | `<!-- owner-flow -->` and a required environment that is not linux | not listed; the story routing keeps it (as for a plain issue) |
 | `<!-- owner-flow -->`, a live `story-<item>` lease or an unfinished FSM run on the item | not listed; the story flow works on it |
 | `<!-- owner-flow -->`, none of the above | an owner candidate |
@@ -1157,17 +1157,36 @@ hold reason, not the body, goes into its output.
    gate, and no unfinished FSM run on the item. A refusal or deferral here
    converts nothing.
 2. The lease `draft-<ITEM_ID>`, so that two hosts do not both convert.
+   Then a live `story-<ITEM_ID>` lease (a story dispatch has the item)
+   refuses `story_work_in_flight`; a lease state that cannot be read
+   refuses `story_lease_unknown`.
 3. The item is read again (`project-queue.sh get-item`), and
-   `owner_draft_start_check` decides: an item that already has issue `N`
-   goes on as `N` with no conversion; a draft that is not at `Ready`, or
-   whose body fails `owner_draft_hold`, is refused (`not_ready`,
+   `owner_draft_start_check` decides. The same rules apply to a draft and
+   to an item that already has issue `N`: an item that is not at `Ready`,
+   or whose body fails `owner_draft_hold`, is refused (`not_ready`,
    `not_owner_flow`, `private_security_draft`, `draft_has_parent_epic`,
-   `requires_env_<env>`, `item_unreadable`).
-4. The dependency gate of the story dispatch (`_deps_gate`).
-5. `pipeline-helper.sh materialize-issue <ITEM_ID>`, the existing convert
+   `requires_env_<env>`, `item_unreadable`). An item with issue `N` that
+   passes goes on as `N` with no conversion (step 6).
+4. For a draft, the owner dependency rule of the preflight
+   (`owner_draft_dependency_hold`: `owner_dependency_hold` over
+   `resolve_dependency_states`). A file-conflict dependency is no hold. A
+   `PVTI_...` draft dependency holds until its issue is closed or merged;
+   one that cannot be resolved holds (`dependency_unknown`). The refusal is
+   `DISPATCH_REFUSED:draft-<ITEM_ID>:<reason> <detail>`, before any
+   conversion.
+5. The item is read once more, and the conversion runs only when this read
+   gives the same title, body and status as the read of step 3
+   (`owner_draft_fingerprint`); else `draft_changed`. A window stays
+   between this read and the convert mutation: the board has no
+   compare-and-swap on a draft body, so an edit in that window is published
+   as edited. Then
+   `pipeline-helper.sh materialize-issue <ITEM_ID>`, the existing convert
    path: `convertProjectV2DraftIssueItemToIssue`, lock, labels `internal`
    and `story` (and the `cap:*` labels of a `<!-- cap: ... -->` marker), no
-   epic link. Output: `MATERIALIZED_AT_START:<ITEM_ID>:#<N>`.
+   epic link. These are the only labels: a draft filed with
+   `create-fix-issue --defer` does not get the `bug` label here
+   (`create-fix-issue` adds `bug` only to an issue it creates at once).
+   Output: `MATERIALIZED_AT_START:<ITEM_ID>:#<N>`.
 6. The draft lease is released, and the start goes on as
    `dispatch --epic <N> --item-id <ITEM_ID>` (section 8) with all its gates.
    The owner reads its specification from the project item, as for every
@@ -1181,7 +1200,8 @@ conversion fails. After it, the lines of `dispatch --epic` for epic `<N>`.
 
 **What becomes public, and when.** Nothing before step 5. At step 5, the
 draft's title and whole body, as they are on the board at that moment (with
-its markers), become a locked public issue `#N` in `cfg-is/cfgms`. After it,
+its markers), become a locked public issue `#N` in `cfg-is/cfgms`, with the
+labels `internal` and `story` (and `cap:*`). After it,
 the same as for any epic run: the slice branches and PRs, and the follow-ups
 of the run as private drafts (section 6).
 

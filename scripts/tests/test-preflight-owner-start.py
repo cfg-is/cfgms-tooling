@@ -535,6 +535,46 @@ class DraftOwner(unittest.TestCase):
             self.assertEqual([c.get("hold_reason") for c in cands], ["draft_has_parent_epic"], ref)
             self.assertEqual(path, {"PVTI_draftE1"})
 
+    def test_the_private_security_marker_in_any_case_and_spacing(self):
+        for m in ("<!--PRIVATE-SECURITY-DRAFT-->", "<!--   Private-Security-Draft\t-->"):
+            cands, path = self.cands([_draft("PVTI_draftD2", f"{OWNER_FLOW}\n{m}\n## Dependencies\nNone\n")])
+            self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"], m)
+            self.assertEqual(path, {"PVTI_draftD2"}, m)
+
+    def test_a_held_draft_for_another_environment_is_held_from_both_paths(self):
+        """A windows private-security (or parent-epic) draft with the marker
+        is held from the story dispatch on every host, so no story dispatch
+        publishes it."""
+        for extra, reason in (("<!-- private-security-draft -->", "private_security_draft"),
+                              ("Parent epic: #12", "draft_has_parent_epic")):
+            body = f"{OWNER_FLOW}\n{extra}\n## Environment\nwindows\n## Dependencies\nNone\n"
+            for caps in (None, {"linux"}, {"linux", "windows"}, {"windows"}):
+                cands, path = self.cands([_draft("PVTI_draftH1", body)], caps=caps)
+                self.assertEqual([c.get("hold_reason") for c in cands], [reason], (reason, caps))
+                self.assertEqual(path, {"PVTI_draftH1"}, (reason, caps))
+
+    def test_owner_draft_dependency_hold_is_the_owner_rule(self):
+        hold = self.pf.owner_draft_dependency_hold
+        issues = lambda nums: {n: {"number": n, "state": {77: "OPEN", 78: "CLOSED"}[n], "body": ""}
+                               for n in nums if n in (77, 78)}
+        items = {"PVTI_depdraft01": {"issue_num": None, "status": "Ready"},
+                 "PVTI_depdraft02": {"issue_num": 78, "status": "Done"}}
+
+        def get_item(i):
+            if i not in items:
+                raise RuntimeError("get-item failed")
+            return items[i]
+        kw = {"fetch_issues": issues, "get_item": get_item}
+        self.assertIsNone(hold("## Dependencies\nNone\n", **kw))
+        self.assertIsNone(hold("## Dependencies\n- #78\n", **kw))
+        self.assertIsNone(hold("## Dependencies\n- #77 — file-conflict: both edit a.go\n", **kw))
+        self.assertIsNone(hold("## Dependencies\n- PVTI_depdraft02\n", **kw))
+        self.assertEqual(hold("## Dependencies\n- #77\n", **kw)["reason"], "dependency_open")
+        self.assertEqual(hold("## Dependencies\n- #79\n", **kw)["reason"], "dependency_unknown")
+        r = hold("## Dependencies\n- PVTI_depdraft01\n", **kw)
+        self.assertEqual((r["reason"], r["blocked_by_drafts"]), ("dependency_open", ["PVTI_depdraft01"]))
+        self.assertEqual(hold("## Dependencies\n- PVTI_nosuchdraft\n", **kw)["reason"], "dependency_unknown")
+
     def test_a_draft_for_another_environment_keeps_its_story_routing(self):
         body = OWNER_FLOW + "\n## Environment\nwindows\n## Dependencies\nNone\n"
         for caps in (None, {"linux"}, {"linux", "windows"}):
@@ -637,7 +677,13 @@ class OwnerDraftStartCheck(unittest.TestCase):
         chk = self.pf.owner_draft_start_check
         self.assertEqual(chk(self.item()), ("draft", ""))
         self.assertEqual(chk(self.item(issue_num=812)), ("materialized", 812))
-        self.assertEqual(chk(self.item(issue_num=812, status="In Progress", body="")), ("materialized", 812))
+        # an item that is already an issue gets the same rules (status, body)
+        self.assertEqual(chk(self.item(issue_num=812, status="In Progress")), ("refuse", "not_ready"))
+        self.assertEqual(chk(self.item(issue_num=812, body="")), ("refuse", "not_owner_flow"))
+        self.assertEqual(chk(self.item(issue_num=812, body=OWNER_FLOW + "<!--PRIVATE-SECURITY-DRAFT-->")),
+                         ("refuse", "private_security_draft"))
+        self.assertEqual(chk(self.item(body=OWNER_FLOW + "\n<!--   Private-Security-Draft\t-->\n")),
+                         ("refuse", "private_security_draft"))
         self.assertEqual(chk(self.item(status="Draft")), ("refuse", "not_ready"))
         self.assertEqual(chk(self.item(body="## Dependencies\nNone\n")), ("refuse", "not_owner_flow"))
         self.assertEqual(chk(self.item(body=OWNER_FLOW + "<!-- private-security-draft -->")),
