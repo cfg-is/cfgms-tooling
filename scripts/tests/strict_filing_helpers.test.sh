@@ -25,7 +25,8 @@ unset GIT_DIR GIT_WORK_TREE CFGMS_AUTONOMOUS
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC="$(cd "${SCRIPT_DIR}/.." && pwd)"
 for f in pipeline-helper.sh project-queue.sh po-cycle-preflight.py lib/container-runtime.sh lib/strict-body-read.py \
-         lib/strict-protected-paths.py fsm/secrets_scan.py fsm/runtime.py fsm/outputs.py; do
+         lib/strict-protected-paths.py lib/protected-approval.py fsm/secrets_scan.py fsm/runtime.py \
+         fsm/outputs.py fsm/protected_approval.py; do
   [[ -f "${SRC}/${f}" ]] || { printf 'FAIL: not found: %s\n' "${SRC}/${f}" >&2; exit 1; }
 done
 
@@ -51,11 +52,17 @@ make_repo() {
   cp "$SRC/pipeline-helper.sh" "$SRC/po-cycle-preflight.py" "$s/"
   [[ -f "$SRC/no_story_class.py" ]] && cp "$SRC/no_story_class.py" "$s/"
   [[ -f "$SRC/review_record.py" ]] && cp "$SRC/review_record.py" "$s/"
-  cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$SRC/lib/strict-protected-paths.py" "$s/lib/"
-  cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$SRC/fsm/outputs.py" "$s/fsm/"
+  cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$SRC/lib/strict-protected-paths.py" \
+     "$SRC/lib/protected-approval.py" "$s/lib/"
+  cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$SRC/fsm/outputs.py" "$SRC/fsm/protected_approval.py" "$s/fsm/"
   cp "$TMP/fake-project-queue.sh" "$s/project-queue.sh"
   chmod +x "$s/project-queue.sh"
 }
+
+# The approval records (fsm/protected_approval.py) go to a temp directory
+# through the test seam, never to the real ~/.local/state.
+APPROVALS="$TMP/approvals/protected-approvals"
+export CFGMS_TEST_SEAMS=1 CFGMS_TEST_PROTECTED_APPROVAL_DIR="$APPROVALS"
 
 LOG="$TMP/calls.log"
 STATE="$TMP/state"; mkdir -p "$STATE"
@@ -380,6 +387,27 @@ check "reader refuses an absolute path (outside the scratch walk)" $? "rc=$rc ou
 rc=0; out=$(timeout 10 python3 -I "$READER" t "$RS" fifo.md "$TMP/rdst" 65536 fifo.md 2>&1) || rc=$?
 [[ $rc -eq 1 && "$out" == *"not a regular file"* ]]
 check "reader refuses a FIFO without waiting on it" $? "rc=$rc out=$out"
+# The walk needs truthy O_DIRECTORY and O_NOFOLLOW (and dir_fd opens). Run the reader
+# with each flag removed or set to 0, as a host without it would have it: it must
+# refuse plainly and copy nothing, never fall back to a following open.
+cat > "$TMP/noflag.py" <<'EOF'
+import os, runpy, sys
+flag, how, reader = sys.argv[1], sys.argv[2], sys.argv[3]
+if how == "zero":
+    setattr(os, flag, 0)
+else:
+    delattr(os, flag)
+sys.argv = [reader] + sys.argv[4:]
+runpy.run_path(reader, run_name="__main__")
+EOF
+for flag in O_DIRECTORY O_NOFOLLOW; do
+  for how in zero missing; do
+    : > "$TMP/rdst"; rc=0
+    out=$(python3 -I "$TMP/noflag.py" "$flag" "$how" "$READER" t "$RS" sub/b.md "$TMP/rdst" 65536 sub/b.md 2>&1) || rc=$?
+    [[ $rc -eq 1 && "$out" == *"cannot open files without following symbolic links"* && ! -s "$TMP/rdst" ]]
+    check "reader refuses when $flag is $how" $? "rc=$rc out=$out"
+  done
+done
 
 echo "== private copy: what is checked is what is published =="
 orig_sum=$(sha256sum < "$BODY" | cut -d' ' -f1)
@@ -739,6 +767,185 @@ Story A must merge first.
 - `go.mod`
 EOF
 refuse_ffp "file-fix-protected: validation always runs" "dependency gate would be DROPPED" "Fix: p" "$SCR/ppbad.md"
+
+echo "== Protected Paths approval records (file-fix-protected, approve-protected, protected-status) =="
+# sec_hash <issue> <body file>: the hash the owner start compares, from the
+# module the reader uses.
+sec_hash() {
+  FSM="$SRC/fsm" python3 -I - "$1" <<'EOF'
+import os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["FSM"])
+import outputs, protected_approval as PA
+print(PA.section_hash(open(sys.argv[1], encoding="utf-8").read(), outputs._preflight()))
+EOF
+}
+rec_field() { # rec_field <record file> <key | __keys__>: the value as JSON
+  python3 -I -c '
+import json, sys
+r = json.load(open(sys.argv[1]))
+print(json.dumps(sorted(r) if sys.argv[2] == "__keys__" else r[sys.argv[2]]))' "$1" "$2"
+}
+rm -rf "$TMP/approvals"
+reset; rc=0; out=$(run file-fix-protected "Fix: p" "$SCR/ppgood.md") || rc=$?
+REC="$APPROVALS/555.json"
+[[ $rc -eq 0 && -f "$REC" && "$out" == *"APPROVAL_RECORD:$REC"* ]]
+check "file-fix-protected writes the approval record of the new issue (#555)" $? "rc=$rc out=$out"
+[[ "$(rec_field "$REC" issue)" == 555 \
+   && "$(rec_field "$REC" sha256)" == "\"$(sec_hash "$SCR/ppgood.md")\"" \
+   && "$(rec_field "$REC" paths)" == '[".claude/agents/techlead.md", "go.mod"]' \
+   && "$(rec_field "$REC" repo)" == '"cfg-is/cfgms"' \
+   && "$(rec_field "$REC" __keys__)" == '["approved_at", "issue", "paths", "repo", "sha256"]' ]]
+check "file-fix-protected: the record has the issue, the repo, the section hash and the paths" $? "$(cat "$REC" 2>/dev/null)"
+[[ "$(stat -c '%a' "$REC")" == 600 && "$(stat -c '%a' "$APPROVALS")" == 700 ]]
+check "approval record mode 600, directory mode 700" $? "$(stat -c '%a %n' "$REC" "$APPROVALS" 2>&1)"
+[[ -z "$(find "$APPROVALS" -name '.*.tmp' 2>/dev/null)" ]]
+check "no temp file is left in the approval directory" $? "$(ls -la "$APPROVALS")"
+rm -rf "$TMP/approvals"
+reset; rc=0; out=$(run file-fix "Fix: plain" "$BODY") || rc=$?
+[[ $rc -eq 0 && ! -e "$APPROVALS" ]]
+check "file-fix writes no approval record" $? "rc=$rc out=$out"
+reset; rc=0; out=$(run file-fix-protected "Fix: p" "$SCR/ppglob.md") || rc=$?
+[[ $rc -ne 0 && ! -e "$APPROVALS" ]]
+check "file-fix-protected that refuses writes no record" $? "rc=$rc"
+# the record directory cannot be made: the issue exists, the helper says so
+mkdir -p "$TMP/approvals"; : > "$APPROVALS"
+reset; rc=0; out=$(run file-fix-protected "Fix: p" "$SCR/ppgood.md") || rc=$?
+[[ $rc -ne 0 && "$out" == *"#555 exists but its approval record could not be written"*"approve-protected 555"* ]]
+check "file-fix-protected: a record that cannot be written is an error that names approve-protected" $? "rc=$rc out=$out"
+rm -rf "$TMP/approvals"
+
+# approve-protected: the live body comes from gh issue view (FAKE_ISSUE_BODY)
+approve() { # approve <body file> [args...]: sets out and rc
+  reset; export FAKE_ISSUE_BODY="$(cat "$1")"; shift; rc=0
+  out=$(run approve-protected "$@") || rc=$?
+}
+H="$(sec_hash "$SCR/ppgood.md")"
+approve "$SCR/ppgood.md" 42 "$H"
+REC="$APPROVALS/42.json"
+[[ $rc -eq 0 && -f "$REC" && "$out" == *$'APPROVED:#42:.claude/agents/techlead.md\nAPPROVED:#42:go.mod'* ]]
+check "approve-protected prints the paths and writes the record" $? "rc=$rc out=$out"
+grep -q '"issue", "view", "42", "--repo", "cfg-is/cfgms", "--json", "body"' "$LOG"
+check "approve-protected reads the live body of cfg-is/cfgms#42" $? "$(calls)"
+[[ "$(rec_field "$REC" sha256)" == "\"$(sec_hash "$SCR/ppgood.md")\"" && "$(stat -c '%a' "$REC")" == 600 ]]
+check "approve-protected: record hash is the section's, mode 600" $? "$(cat "$REC")"
+refuse_ap() { # <desc> <expected text> <body file> [args...]
+  local desc="$1" want="$2"; shift 2
+  rm -rf "$TMP/approvals"
+  approve "$@"
+  if [[ $rc -ne 0 && ! -e "$APPROVALS" && "$out" == *"$want"* ]]; then ok "$desc"
+  else bad "$desc" "rc=$rc out=$out"; fi
+}
+refuse_ap "approve-protected refuses a glob (no record)" "is a glob" "$SCR/ppglob.md" 42 "$H"
+refuse_ap "approve-protected refuses a directory (no record)" "is a directory" "$SCR/ppdir.md" 42 "$H"
+pp_body "$SCR/ppesc.md" '## Protected Paths\n- `go.mod`\n\x1b[2K\n'
+refuse_ap "approve-protected refuses a control character (no record)" "control character" "$SCR/ppesc.md" 42 "$H"
+refuse_ap "approve-protected refuses a body without the section (no record)" "no \`## Protected Paths\` section" "$BODY" 42 "$H"
+refuse_ap "approve-protected refuses two section headings (no record)" "headings" "$SCR/pptwo.md" 42 "$H"
+AP_ARGS="needs one issue number and the full section hash (64 lowercase hex characters)"
+refuse_ap "approve-protected refuses a missing issue number" "$AP_ARGS" "$SCR/ppgood.md"
+refuse_ap "approve-protected refuses a missing hash" "$AP_ARGS" "$SCR/ppgood.md" 42
+refuse_ap "approve-protected refuses a non-number" "$AP_ARGS" "$SCR/ppgood.md" "42;x" "$H"
+refuse_ap "approve-protected refuses a third argument" "$AP_ARGS" "$SCR/ppgood.md" 42 "$H" 43
+refuse_ap "approve-protected refuses issue 0" "$AP_ARGS" "$SCR/ppgood.md" 0 "$H"
+refuse_ap "approve-protected refuses a short hash" "$AP_ARGS" "$SCR/ppgood.md" 42 "${H:0:63}"
+refuse_ap "approve-protected refuses the 12-character prefix (no record)" "$AP_ARGS" "$SCR/ppgood.md" 42 "${H:0:12}"
+refuse_ap "approve-protected refuses a long hash" "$AP_ARGS" "$SCR/ppgood.md" 42 "${H}0"
+refuse_ap "approve-protected refuses an upper-case hash" "$AP_ARGS" "$SCR/ppgood.md" 42 "$(printf '%s' "$H" | tr a-f A-F)"
+# hash binding: the hash of another section text is refused, nothing written
+sed 's/`go.mod`/`go.sum`/' "$SCR/ppgood.md" > "$SCR/ppother.md"
+H_OTHER="$(sec_hash "$SCR/ppother.md")"
+refuse_ap "approve-protected refuses the hash of another section (no record)" "does not match hash ${H_OTHER}" \
+  "$SCR/ppgood.md" 42 "$H_OTHER"
+refuse_ap "approve-protected refuses a made-up hash (no record)" "hash_mismatch" "$SCR/ppgood.md" 42 "$(printf '0%.0s' {1..64})"
+# paths are ASCII only; refusals print escaped text, never a raw character
+pp_body "$SCR/ppuni.md" '## Protected Paths\n- `go.mod`\n- `docs/a\xe2\x80\xaeb.md`\n'
+refuse_ap "approve-protected refuses a path that is not ASCII (no record)" "not printable ASCII" "$SCR/ppuni.md" 42 "$H"
+[[ "$out" == *"docs/a"'\'"u202eb.md"* && "$out" != *$'\xe2\x80\xae'* ]]
+check "approve-protected prints the non-ASCII path escaped" $? "out=$out"
+pp_body "$SCR/ppnbsp.md" '## Protected Paths\n- `go\xc2\xa0mod.md`\n'
+refuse_ap "approve-protected refuses a no-break space in a path (no record)" "not printable ASCII" "$SCR/ppnbsp.md" 42 "$H"
+rm -rf "$TMP/approvals"
+reset; export FAKE_ISSUE_BODY="$(cat "$SCR/ppgood.md")"; rc=0
+out=$(CFGMS_AUTONOMOUS=true bash "$HELPER" approve-protected 42 "$H" 2>&1) || rc=$?
+[[ $rc -ne 0 && ! -e "$APPROVALS" && "$out" == *"CFGMS_AUTONOMOUS"* ]] && no_calls
+check "approve-protected refused when CFGMS_AUTONOMOUS=true (no gh call, no record)" $? "rc=$rc calls=$(calls) out=$out"
+# the Python write entry itself: refuses under CFGMS_AUTONOMOUS and needs the hash
+PA_LIB="$SRC/lib/protected-approval.py"
+rc=0; out=$(CFGMS_AUTONOMOUS=true python3 -I "$PA_LIB" write cfg-is/cfgms 42 "$SCR/ppgood.md" "$H" 2>&1) || rc=$?
+[[ $rc -eq 6 && ! -e "$APPROVALS" && "$out" == *"CFGMS_AUTONOMOUS"* ]]
+check "protected-approval.py write refuses when CFGMS_AUTONOMOUS=true (no record)" $? "rc=$rc out=$out"
+rc=0; out=$(CFGMS_AUTONOMOUS=1 python3 -I "$PA_LIB" write cfg-is/cfgms 42 "$SCR/ppgood.md" "$H" 2>&1) || rc=$?
+[[ $rc -eq 6 && ! -e "$APPROVALS" ]]
+check "protected-approval.py write refuses when CFGMS_AUTONOMOUS=1 (no record)" $? "rc=$rc out=$out"
+rc=0; out=$(python3 -I "$PA_LIB" write cfg-is/cfgms 42 "$SCR/ppgood.md" 2>&1) || rc=$?
+[[ $rc -ne 0 && ! -e "$APPROVALS" && "$out" == *"usage"* ]]
+check "protected-approval.py write without the hash argument is refused (no record)" $? "rc=$rc out=$out"
+rc=0; out=$(CFGMS_AUTONOMOUS=false python3 -I "$PA_LIB" write cfg-is/cfgms 42 "$SCR/ppgood.md" "$H" 2>&1) || rc=$?
+[[ $rc -eq 0 && -f "$APPROVALS/42.json" ]]
+check "protected-approval.py write with the hash and CFGMS_AUTONOMOUS=false writes the record" $? "rc=$rc out=$out"
+rm -rf "$TMP/approvals"
+for bad in "${H:0:12}" "${H}0" "$(printf '%s' "$H" | tr a-f A-F)"; do
+  rc=0; out=$(python3 -I "$PA_LIB" write cfg-is/cfgms 42 "$SCR/ppgood.md" "$bad" 2>&1) || rc=$?
+  [[ $rc -eq 1 && ! -e "$APPROVALS" && "$out" == *"64 lowercase hex characters"* ]]
+  check "protected-approval.py write refuses a hash that is not 64 lowercase hex (${#bad} chars, no record)" $? "rc=$rc out=$out"
+done
+rm -rf "$TMP/approvals"
+
+# protected-status: read-only
+status() { # status <body file> <issue>: sets out, first and rc
+  reset; export FAKE_ISSUE_BODY="$(cat "$1")"; rc=0
+  out=$(run protected-status "$2") || rc=$?
+  first="${out%%$'\n'*}"
+}
+rm -rf "$TMP/approvals"
+status "$SCR/ppgood.md" 42
+[[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:not_approved" && ! -e "$APPROVALS" ]]
+check "protected-status: no record -> not_approved (writes nothing)" $? "rc=$rc out=$out"
+[[ "$out" == "PROTECTED_STATUS:#42:not_approved"$'\n'"PROTECTED_HASH:#42:${H}"$'\n'"PROTECTED_PATH:#42:.claude/agents/techlead.md"$'\n'"PROTECTED_PATH:#42:go.mod" ]]
+check "protected-status prints the full 64-character hash and the paths that approve-protected takes" $? "out=$out H=$H"
+approve "$SCR/ppgood.md" 42 "$H"
+status "$SCR/ppgood.md" 42
+[[ $rc -eq 0 && "$first" == "PROTECTED_STATUS:#42:approved" ]]
+check "protected-status: approved" $? "rc=$rc out=$out"
+{ printf 'A new line above the section.\n\n'; cat "$SCR/ppgood.md"; } > "$SCR/ppelse.md"
+status "$SCR/ppelse.md" 42
+[[ $rc -eq 0 && "$first" == "PROTECTED_STATUS:#42:approved" ]]
+check "protected-status: an edit outside the section keeps the approval" $? "rc=$rc out=$out"
+sed 's/`go.mod`/`go.sum`/' "$SCR/ppgood.md" > "$SCR/ppchg.md"
+status "$SCR/ppchg.md" 42
+[[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:changed" && "$out" == *"PROTECTED_HASH:#42:${H_OTHER}"* ]]
+check "protected-status: a path changed after approval -> changed, with the new hash" $? "rc=$rc out=$out"
+status "$SCR/ppgood.md" 43
+[[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#43:not_approved" ]]
+check "protected-status: the record of #42 does not approve #43" $? "rc=$rc out=$out"
+status "$BODY" 42
+[[ $rc -eq 0 && "$out" == "PROTECTED_STATUS:#42:no_section" ]]
+check "protected-status: a body without the section -> no_section" $? "rc=$rc out=$out"
+CFGMS_AUTONOMOUS=true status "$SCR/ppgood.md" 42
+[[ $rc -eq 0 && "$first" == "PROTECTED_STATUS:#42:approved" ]]
+check "protected-status runs under CFGMS_AUTONOMOUS (read-only)" $? "rc=$rc out=$out"
+# a record of another repository approves nothing
+python3 -I - "$APPROVALS/42.json" <<'EOF'
+import json, os, sys
+p = sys.argv[1]
+r = json.load(open(p))
+r["repo"] = "acme-corp/other"
+os.unlink(p)
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+os.write(fd, json.dumps(r).encode())
+os.close(fd)
+EOF
+status "$SCR/ppgood.md" 42
+[[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:invalid (record names another repository)" ]]
+check "protected-status: a record of another repository -> invalid" $? "rc=$rc out=$out"
+# terminal-safe output: control and non-ASCII characters print escaped
+pp_body "$SCR/ppstatesc.md" '## Protected Paths\n- `go.mod`\n- `docs/a\xe2\x80\xaeb.md`\n\x1b]0;x\x07\n'
+status "$SCR/ppstatesc.md" 42
+[[ "$out" != *$'\x1b'* && "$out" != *$'\x07'* && "$out" != *$'\xe2\x80\xae'* \
+   && "$out" == *"PROTECTED_REFUSED:#42:"* ]]
+check "protected-status prints no raw control or non-ASCII character" $? "$(printf '%q' "$out")"
+rm -rf "$TMP/approvals"
 
 echo "== file-fix --pin: a dependency pin bump =="
 refuse_fix "--pin with a title that does not start with deps:" "Fix: bump x" "$BODY" --pin

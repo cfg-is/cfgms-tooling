@@ -59,6 +59,7 @@ class Fixture:
         self.root = Path(tempfile.mkdtemp(prefix=f"{name}-"))
         self.home = self.root / "home"
         self.home.mkdir()
+        self.approvals = self.root / "protected-approvals"
         self.seed = self.root / "seed"
         self.remote = self.root / "remote.git"
         self.log = self.root / "fake.log"
@@ -151,6 +152,16 @@ class Fixture:
         self.board_item.write_text(json.dumps({"item_id": ITEM, "title": title, "body": body,
                                                "issue_num": n, "fields": fields or {}}))
 
+    def approve_protected(self, n, body):
+        """A person's approval record for the `## Protected Paths` section of
+        issue `n` (what `pipeline-helper.sh approve-protected` writes)."""
+        import protected_approval
+        import supervisor
+        pf = supervisor._load_preflight(str(TOOLING))
+        sec = protected_approval.section_text(body, pf)
+        return protected_approval.write_record(n, body, pf, pf.extract_scope_paths(sec),
+                                               str(self.approvals), repo=supervisor.REPO)
+
     def add_pr(self, number, branch, title, body="", draft=False, mergeable="MERGEABLE",
                author="dev", state="OPEN"):
         s = self.gh()
@@ -216,6 +227,10 @@ class Fixture:
             # present in the supervisor's own environment: must never reach a container
             "GH_TOKEN": GH_TOKEN,
             "GITHUB_TOKEN": GH_TOKEN,
+            # the Protected Paths approval records of the run: never the
+            # real host's directory (fsm/protected_approval.py test seam)
+            "CFGMS_TEST_SEAMS": "1",
+            "CFGMS_TEST_PROTECTED_APPROVAL_DIR": str(self.approvals),
         }
         e.update(extra)
         return e

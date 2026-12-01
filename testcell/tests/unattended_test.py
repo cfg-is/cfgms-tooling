@@ -13,6 +13,7 @@ import os
 import shutil
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -255,6 +256,44 @@ class MidCycleTests(CycleBase):
                       out.getvalue())
         self.assertNotIn("LOAD", out.getvalue())
 
+    def test_compare_after_the_flush_names_the_flushed_revision(self):
+        # Another writer appends rows of some other revision, with a later ts, between
+        # the flush and the compare. The compare must still judge the cycle's own
+        # revision (RA) against the baseline, not that writer's revision, which by
+        # recency alone would become the default candidate.
+        rc_rev = "c" * 40
+        test = self
+
+        class OtherWriterOnFlush(driver.BufferedRecorder):
+            def flush(self):
+                rows = list(self.rows)
+                n = super().flush()
+                old = driver.Recorder(test.settings["results_dir"],
+                                      now=lambda: datetime.datetime(2026, 1, 1, tzinfo=datetime.timezone.utc))
+                for i in range(5):   # min_samples of every step: RC is a usable baseline
+                    for r in rows:
+                        old.write(dict(r, revision=rc_rev, ts=f"2026-01-01T00:00:0{i}Z"))
+                # The concurrent writer: the newest rows, one sample each, two minutes
+                # ahead (inside summarize()'s 10-minute future-clock tolerance).
+                later = (datetime.datetime.now(datetime.timezone.utc)
+                         + datetime.timedelta(minutes=2)).strftime("%Y-%m-%dT%H:%M:%SZ")
+                for r in rows:
+                    self.write(dict(r, revision=RB, ts=later))
+                return n
+        out = io.StringIO()
+        rc = driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()),
+                                     recorder=OtherWriterOnFlush(self.settings["results_dir"]))
+        text = out.getvalue()
+        self.assertIn(f"recorded 3 result row(s) on revision {RA}", text)
+        verdicts = [line for line in text.splitlines()
+                    if line.startswith(("LOAD OK", "LOAD REGRESSION", "LOAD INSUFFICIENT"))]
+        self.assertTrue(verdicts, text)
+        for line in verdicts:
+            self.assertIn(RA, line)
+            self.assertNotIn(RB, line)
+        self.assertIn(f"{RA} vs {rc_rev}", verdicts[-1])
+        self.assertEqual(rc, 4, text)   # one cycle: too few candidate samples, but the right pair
+
     def test_stable_cycle_records_then_compares(self):
         rc, out, _ = self.cycle()
         rows = self.results()
@@ -485,9 +524,19 @@ class DeployMarkerTests(unittest.TestCase):
             self.skipTest("os.mkfifo is not available on this platform")
         self.state.mkdir()
         os.mkfifo(self.state / "DEPLOYING")
-        t0 = time.monotonic()
-        self.assertEqual(DeployMarker(self.state / "DEPLOYING").probe(), {})
-        self.assertLess(time.monotonic() - t0, 5)
+        # probe() runs in a daemon thread: if a regression makes it block on the FIFO,
+        # this test fails after 5 s instead of hanging the suite (the thread is left
+        # behind and dies with the process).
+        result = {}
+
+        def probe():
+            result["value"] = DeployMarker(self.state / "DEPLOYING").probe()
+
+        worker = threading.Thread(target=probe, daemon=True)
+        worker.start()
+        worker.join(timeout=5)
+        self.assertFalse(worker.is_alive(), "DeployMarker.probe() blocked on a FIFO marker")
+        self.assertEqual(result.get("value"), {})
 
     def test_symlinked_marker_is_present_and_not_followed(self):
         self.state.mkdir()

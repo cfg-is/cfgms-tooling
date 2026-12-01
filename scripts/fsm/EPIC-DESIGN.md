@@ -515,7 +515,10 @@ marker line, or layer 2 ignores the section. That is the intended path.
 `pipeline-helper.sh file-fix` refuses a body with the section (any heading
 form this reader takes); a body with the section is filed with
 `file-fix-protected`, which no allow rule covers, so a person answers its
-permission prompt (README, "Strict filing helpers").
+permission prompt (README, "Strict filing helpers"). A section that gets
+into a body in any other way unlocks nothing until a person runs
+`pipeline-helper.sh approve-protected <n> <sha256>` (section 7, "Approval
+record").
 
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`
@@ -555,7 +558,139 @@ and read from the epic's project item:
 ```
 
 `## Protected Paths` unlocks any protected path it lists, exactly as
-written (each path in backticks, see the parser limits below).
+written (each path in backticks, see the parser limits below), **only when
+this host holds a person's approval record of that section** (below).
+
+**Approval record.** Agents and the founder use one GitHub account, and
+several helpers that the product repository allows without a prompt write
+issue and draft bodies (`pipeline-helper.sh edit-body`, `append-section`,
+`create-story`, `create-epic`, `materialize-issue`, `project-queue.sh
+create-draft` / `materialize`). GitHub cannot show who wrote a
+`## Protected Paths` section. So the control is at the reader, and there is
+one kind of writer of an approval:
+
+- The record: one file per issue, `<dir>/<n>.json`, with `issue`, `repo`
+  (the repository of the issue, `cfg-is/cfgms`), `sha256` (of the
+  normalised section text), `paths` (printable ASCII only) and
+  `approved_at` (UTC).
+  `<dir>` is `~/.local/state/cfgms/protected-approvals`, beside the trusted
+  state of notes-sync (`memory-git`, `memory-sync`); the home directory
+  comes from the password database, not from `$HOME`. The directory is mode
+  700 and the file mode 600; the file is written to a temp file in the same
+  directory, synced and renamed (`fsm/protected_approval.py`).
+- No container mounts it. The owner container mounts the run's workspace,
+  context, out and session directories (under `CFGMS_FSM_RUNS_DIR`, default
+  `~/.cache/cfgms-fsm-runs`), canon, memory, the trust file, the Go caches,
+  the credential and the metrics directory (`owner_session.docker_argv`,
+  `owner_session.py:142-154`). Its `~/.claude` is writable: the trust file
+  is mounted read-write at `/home/agent/.claude.json`, and
+  `~/.claude/projects` is a link to `/agent-sessions`, the run's session
+  directory on the host, mounted read-write (`setup-env.sh`). Both are
+  run directories, not the host's `~/.claude`. The PREPARE gate refuses a
+  run (`approval_dir_overlap`) when the approval directory is in, or holds,
+  the canon, memory or run directory. A helper container the same without canon and
+  memory (`agent_session.py:134-148`); the review container the PR clone and
+  read-only tooling (`agent-dispatch.sh:4426-4437`); an investigator its
+  workspace read-only and its plan and lane directories
+  (`agent-dispatch.sh:4680-4754`, `:5167`); Reeve
+  `~/.local/state/cfgms/reeve/{workspace,cfgms,scratch}`, canon, memory and
+  `~/.claude` (`reeve-launch.sh:283-292`); an interactive session its
+  worktree and `~/.claude` (`agent-dispatch.sh:3289-3294`). No mount is
+  `~/.local/state/cfgms/protected-approvals` or a parent of it, but that
+  does not keep an agent from writing a record. Reeve (`claude
+  --dangerously-skip-permissions`, `reeve-launch.sh:289`) and an
+  interactive (live) container (`agent-dispatch.sh:3290`) mount the host's
+  `~/.claude` read-write. From there an agent can change
+  `~/.claude/settings.json` (add an allow rule) or add a host hook, and so
+  run `approve-protected` on the host with no prompt. Until the owner runs
+  as its own user (the orc-user move, cut-over part 3), the record guards
+  only against mistakes, not against an agent that sets out to approve a
+  section.
+- The reader: `protected_allowlist_checked` in `epic.py`, at the owner
+  start, from the body it reads then. The section unlocks a path only when
+  a record of this issue exists, its hash equals the hash of the section
+  read now, and the record lists the path. Any other case unlocks nothing
+  through the section: no record, a record of another section text, a file
+  that is not a regular file of this user with mode 600 (a link, a loose
+  mode), a directory that is not a real directory of this user with mode
+  700, JSON that does not parse, a record that names another issue or
+  another repository (`supervisor.REPO`), a path that is not printable
+  ASCII, and any read error (fails closed). The run still starts. Its log,
+  its state (a `note` with `protected_paths_unapproved`), `session.json`
+  (`protected_paths_unapproved`) and the run status (`runindex.describe`,
+  `protected_paths_unapproved`) say `Protected Paths section is not
+  approved: run `pipeline-helper.sh protected-status <n>`, check the paths,
+  then `pipeline-helper.sh approve-protected <n> <sha256>`` with the reason
+  (`no approval record`, `section changed since approval`, or `record not
+  usable: <why>`). The owner follow-up marker rule and the Files In Scope
+  manifests are not changed: a marker body unlocks nothing through the
+  section with or without a record, and Files In Scope needs no record.
+  The REASON column of `runindex.py list` (`agent-dispatch.sh fsm-status`)
+  adds `protected_paths_unapproved`; the `runindex.py rows` flags column
+  says it, and `pipeline-watch.sh` emits `protected_paths_unapproved
+  name=<c> run=<id>` once for a run that is not terminal.
+- The hash: `protected_approval.section_hash`. The section is the one the
+  preflight's `extract_section` takes from the body with CRLF and CR made
+  LF; its text is normalised once (`normalise_section`: CRLF and CR to LF,
+  trailing whitespace of each line removed, leading and trailing blank
+  lines removed) and hashed with SHA-256. A change of any path, or of any
+  other text in the section, changes the hash; an edit elsewhere in the
+  body does not. A new exact `## Protected Paths` heading before or after a
+  decorated one is the section the reader takes, so it changes the hash.
+- The writers. Both go through `lib/protected-approval.py write <repo> <n>
+  <body_file> <sha256>`, which needs the hash argument and refuses when
+  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too), and
+  **the product repository must not add a settings allow rule for
+  either**: a person answers the permission prompt each time.
+  - `pipeline-helper.sh file-fix-protected` writes the record of the issue
+    it created, after the issue exists, from the private copy of the body
+    that it checked and published (the hash comes from that copy).
+  - `pipeline-helper.sh approve-protected <n> <sha256>` reads the live body
+    of `cfg-is/cfgms#<n>` with `gh`, checks it with the rules of
+    `strict-protected-paths.py body-list` (no NUL or other control
+    character, one section, every line one exact path in backticks: no
+    glob, no directory, printable ASCII only), refuses unless `<sha256>` is
+    the full section hash (exactly 64 lowercase hex characters, compared
+    with `hmac.compare_digest`; a 12-character prefix was forced to collide
+    in 23 seconds, so no prefix is taken), prints
+    `APPROVED:#<n>:<path>` per path and writes the record. It writes nothing
+    when a check fails. The hash binds the approval to the section the
+    person saw in `protected-status`: a section changed after that is
+    refused.
+  - `pipeline-helper.sh protected-status <n>` only reads:
+    `PROTECTED_STATUS:#<n>:approved`, `not_approved`, `changed`,
+    `no_section` or `invalid (<why>)`; with a section also
+    `PROTECTED_HASH:#<n>:<sha256>`, `PROTECTED_PATH:#<n>:<path>` per path
+    and `PROTECTED_REFUSED:#<n>:<problem>` per reason `approve-protected`
+    would refuse.
+  - All printed text has every character that is not printable ASCII
+    escaped (`protected_approval.safe`), so a body cannot send control
+    sequences to the terminal of the person who checks it.
+- Caveat: a local allow rule such as `Bash(pipeline-helper.sh:*)` or
+  `Bash(python3:*)` in a host settings file defeats this control (records
+  then only guard against mistakes). Reeve and live containers can write
+  such a rule through their read-write `~/.claude` mount (see the mounts
+  above), so until cut-over part 3 the records guard only against
+  mistakes.
+- Run the writers on the host that runs the owner start. A record written
+  inside a container stays in the container (the helper prints a note when
+  it runs in one).
+- **An issue that already has a `## Protected Paths` section needs one
+  `protected-status` check and one `approve-protected` run before its owner
+  starts**; so does an issue whose
+  section was changed after its approval.
+- Test seam: `CFGMS_TEST_PROTECTED_APPROVAL_DIR` names another directory,
+  read only when `CFGMS_TEST_SEAMS=1` is set too (the capacity gate's seam
+  flag). Setting both needs an environment prefix or an export on the
+  command line that starts the supervisor; no allow rule of the product
+  repository matches such a command line, and no container starts the
+  supervisor. A run that uses the seam writes `TEST SEAM: ...` in its log
+  and a `protected_approval_seam` note, and the directory and file checks
+  apply to the seam directory too. The default directory comes from the
+  password database, so `$HOME` does not move it.
+- Not added: no refusal in `edit-body`, `append-section`, `create-story`,
+  `create-epic` or `project-queue.sh` (they may still write the section; it
+  unlocks nothing without a record), and no merge-time gate.
 
 An issue that takes the owner path but was written as a story (made by
 `pipeline-helper.sh create-story` or `create-fix-issue`, or a pin issue of
@@ -591,8 +726,9 @@ Scope, ended `FAILED(owner_blocked)` because only Protected Paths was read.)
 
 What the allowance cannot do:
 
-- It is read once, at launch, from the project item, and kept in the run's
-  state (`session.json` `protected_paths` shows it to the owner). A resume
+- It is read once, at launch, from the project item (with the approval
+  record), and kept in the run's state (`session.json` `protected_paths`
+  shows it to the owner). A resume
   restores it from `state.jsonl`; nothing reads the body again. A later
   edit of the issue does not widen a running run (tested). A wider list
   needs a new run.

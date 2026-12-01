@@ -603,11 +603,98 @@ class CleanDetailTest(unittest.TestCase):
             self.assertNotIn("zzz", out, raw)
             self.assertIn("steward-<undeclared>", out, raw)
 
+    def test_an_undeclared_id_split_by_an_invisible_character_is_redacted_whole(self):
+        # Format characters (Cf), line/paragraph separators and non-ASCII spaces
+        # each end the ID match; without deleting them the tail of the ID ("zzz")
+        # would stay in the report.
+        for ch in ("​", "⁠", "﻿", "‮", " ", " ", " ", "　"):
+            raw = f"failed for steward-9{ch}99-zzz"
+            out = realstewards.clean_detail(raw, {A})
+            self.assertNotIn("zzz", out, repr(raw))
+            self.assertIn("steward-<undeclared>", out, repr(raw))
+            self.assertNotIn(ch, out, repr(raw))
+
     def test_a_declared_id_and_plain_text_pass_through(self):
         self.assertEqual(realstewards.clean_detail(f"lost {A} now", {A}), f"lost {A} now")
         # A control character between a declared ID and the next word joins them; the
         # joined token is not declared, so it is redacted (the safe side).
         self.assertEqual(realstewards.clean_detail(f"lost {A}\tnow", {A}), "lost steward-<undeclared>")
+
+
+class HeartbeatAgeEdgeTest(unittest.TestCase):
+    """The max-heartbeat-age bound at its edge, with a fixed clock: iso() above
+    stamps 1-2 s older than asked, so the StewardsTest cases stay clear of the edge."""
+
+    NOW = datetime(2026, 11, 30, 12, 0, 0, tzinfo=timezone.utc)
+
+    def at(self, sid, age_s, connection="disconnected"):
+        e = entry(sid, connection=connection)
+        t = self.NOW - timedelta(seconds=age_s)
+        e["payload"]["data"]["last_seen"] = t.strftime("%Y-%m-%dT%H:%M:%S.%fZ")
+        return e
+
+    def check(self, *rows, max_age=realstewards.DEFAULT_MAX_HEARTBEAT_AGE_S):
+        comp = dict(BASE, real_stewards=[r["payload"]["data"]["id"] for r in rows])
+        return realstewards.check(comp, FakeController.entries(*rows), now=self.NOW, max_age=max_age)
+
+    def test_iso_helper_stamps_one_to_two_seconds_older_than_asked(self):
+        before = datetime.now(timezone.utc)
+        t = realstewards.parse_time(iso(90))
+        age = (before - t).total_seconds()
+        self.assertGreaterEqual(age, 90.0)
+        self.assertLess(age, 92.5)
+
+    def test_active_disconnected_steward_at_the_default_bound(self):
+        cases = ((0, True), (89, True), (90, True), (90.9, True),   # int(age) <= 90
+                 (91, False), (300, False))
+        for age, connected in cases:
+            with self.subTest(age=age):
+                rep = self.check(self.at(A, age))
+                self.assertEqual(rep["passed"], connected, rep)
+                if not connected:
+                    [d] = rep["down"]
+                    self.assertEqual((d["steward_id"], d["heartbeat_age_s"]), (A, int(age)))
+
+    def test_flag_bound_edge_and_the_cap(self):
+        self.assertTrue(self.check(self.at(A, 30), max_age=30)["passed"])
+        self.assertFalse(self.check(self.at(A, 31), max_age=30)["passed"])
+        cap = realstewards.MAX_HEARTBEAT_AGE_CAP_S
+        self.assertTrue(self.check(self.at(A, cap), max_age=cap)["passed"])
+        self.assertFalse(self.check(self.at(A, cap + 1), max_age=cap)["passed"])
+        with self.assertRaises(ValueError):
+            self.check(self.at(A, 1), max_age=cap + 1)
+
+    def test_connected_on_this_node_ignores_the_age(self):
+        self.assertTrue(self.check(self.at(A, 5000, connection="connected"))["passed"])
+
+    def test_future_tolerance_edge(self):
+        tol = realstewards.FUTURE_SKEW_TOLERANCE_S
+        self.assertTrue(self.check(self.at(A, -tol))["passed"])        # exactly at the tolerance
+        rep = self.check(self.at(A, -(tol + 1)))
+        self.assertFalse(rep["passed"])
+        self.assertTrue(rep["down"][0]["unreadable"])
+
+
+class MatchedNoStewardsPastTheClipTest(unittest.TestCase):
+    def test_phrase_after_a_long_selector_is_still_a_clean_answer(self):
+        ids = [f"steward-{100 + i}-abc" for i in range(20)]
+        selector = "id:" + ",".join(ids)
+        stderr = f'Error: selector "{selector}"\n  matched no stewards\n'
+        self.assertGreater(stderr.index("matched"), realstewards.DETAIL_MAX)
+        rep = realstewards.check(dict(BASE, real_stewards=ids), FakeController(rc=1, stderr=stderr))
+        self.assertIsNone(rep["error"])
+        self.assertEqual(sorted(d["steward_id"] for d in rep["down"]), sorted(ids))
+        for d in rep["down"]:
+            self.assertIn("unknown to the controller", d["reason"])
+            self.assertFalse(d.get("unreadable"), d)
+
+    def test_other_failure_text_past_the_clip_stays_a_failure(self):
+        ids = [f"steward-{100 + i}-abc" for i in range(20)]
+        stderr = f'Error: selector "id:{",".join(ids)}" failed: connection refused\n'
+        rep = realstewards.check(dict(BASE, real_stewards=ids), FakeController(rc=1, stderr=stderr))
+        self.assertIn("controller status call failed", rep["error"])
+        self.assertTrue(all(d["unreadable"] for d in rep["down"]))
+        self.assertLessEqual(len(rep["detail"]), realstewards.DETAIL_MAX)
 
 
 if __name__ == "__main__":

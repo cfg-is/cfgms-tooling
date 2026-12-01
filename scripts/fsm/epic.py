@@ -62,6 +62,7 @@ if str(HERE) not in sys.path:
 
 import landing                       # noqa: E402
 import outputs                       # noqa: E402
+import protected_approval            # noqa: E402
 import owner as O                    # noqa: E402
 import owner_session                 # noqa: E402
 import publish                       # noqa: E402
@@ -241,34 +242,61 @@ def is_owner_followup_body(body):
     return False
 
 
-def protected_allowlist(tooling_root, body, extra_protected=()):
-    """The protected paths an owner run may change (design §7), each once:
-    every protected path of the body's `## Protected Paths` section, then
-    each path of its `## Files In Scope` section that is one of
-    `snapshot.FILES_IN_SCOPE_UNLOCKS` (the root dependency manifests; a
-    dependency-bump issue lists them there). Files In Scope unlocks nothing
-    else: an owner must not be able to change the rules it runs under.
-    Both sections are read with the story flow's parser. Entries are
-    normalised as `snapshot.filter_entries` does (`./go.mod` is `go.mod`),
-    and only paths that are protected (`snapshot.PROTECTED_GLOBS` plus
-    `extra_protected`, the run's gate scripts) are kept, so the list is what
-    the run unlocked. `filter_entries` allows only an exact path: a glob or
-    a directory allows nothing, and the checks for `.git`, gitlinks,
+def protected_allowlist(tooling_root, body, extra_protected=(), *, issue=None, approval_dir=None):
+    """The protected paths an owner run may change (design §7), each once.
+    `protected_allowlist_checked` without the approval state."""
+    return protected_allowlist_checked(tooling_root, body, extra_protected,
+                                       issue=issue, approval_dir=approval_dir)[0]
+
+
+def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue=None,
+                                approval_dir=None):
+    """(paths, approval state, detail): the protected paths an owner run may
+    change (design §7), each once: every protected path of the body's
+    `## Protected Paths` section, then each path of its `## Files In Scope`
+    section that is one of `snapshot.FILES_IN_SCOPE_UNLOCKS` (the root
+    dependency manifests; a dependency-bump issue lists them there). Files In
+    Scope unlocks nothing else: an owner must not be able to change the rules
+    it runs under. Both sections are read with the story flow's parser.
+    Entries are normalised as `snapshot.filter_entries` does (`./go.mod` is
+    `go.mod`), and only paths that are protected (`snapshot.PROTECTED_GLOBS`
+    plus `extra_protected`, the run's gate scripts) are kept, so the list is
+    what the run unlocked. `filter_entries` allows only an exact path: a glob
+    or a directory allows nothing, and the checks for `.git`, gitlinks,
     symlinks and credential-like names come before the allowlist.
 
+    `## Protected Paths` unlocks a path only when this host holds a person's
+    approval record for `issue` whose hash equals the hash of the section
+    read now (`protected_approval.check`), and the path is one the record
+    lists. The approval state is `protected_approval.APPROVED`, NO_SECTION,
+    NO_RECORD, CHANGED or INVALID; any state but APPROVED unlocks nothing
+    through the section, and so does `issue` None. `approval_dir` None is
+    the host's directory (`protected_approval.approval_dir`); a test passes
+    its own.
+
     A body that is still an owner's follow-up draft (first line
-    `<!-- owner-followup -->`) unlocks nothing through `## Protected Paths`:
-    an owner must not be able to grant a later owner access to the rules
-    owners run under. `outputs.parse_followups` already removes the section
-    from every follow-up; this is the second layer."""
-    named = []
+    `<!-- owner-followup -->`) unlocks nothing through `## Protected Paths`,
+    with or without a record: an owner must not be able to grant a later
+    owner access to the rules owners run under. `outputs.parse_followups`
+    already removes the section from every follow-up; this is the second
+    layer. Its state is NO_SECTION."""
+    named, state, detail = [], protected_approval.NO_SECTION, ""
     if not is_owner_followup_body(body):
         try:
             pf = sup._load_preflight(tooling_root)
-            section = pf.extract_section(body or "", "Protected Paths")
-            named = pf.extract_scope_paths(section) if section else []
-        except Exception:
-            named = []
+            section = protected_approval.section_text(body, pf)
+            if section is not None:
+                if issue is None:
+                    state, detail = protected_approval.INVALID, "no issue number"
+                else:
+                    d = approval_dir if approval_dir is not None else protected_approval.approval_dir()[0]
+                    state, rec, detail = protected_approval.check(issue, body, pf, d, sup.REPO)
+                    if state == protected_approval.APPROVED:
+                        approved = {snapshot.normalize_allow_path(p) for p in rec["paths"]}
+                        named = [p for p in pf.extract_scope_paths(section)
+                                 if snapshot.normalize_allow_path(p) in approved]
+        except Exception as exc:
+            named, state, detail = [], protected_approval.INVALID, f"{type(exc).__name__}"
     in_scope = [p for p in sup.scope_allowlist(tooling_root, body)
                 if snapshot.normalize_allow_path(p) in snapshot.FILES_IN_SCOPE_UNLOCKS]
     protected = tuple(snapshot.PROTECTED_GLOBS) + tuple(extra_protected)
@@ -277,7 +305,7 @@ def protected_allowlist(tooling_root, body, extra_protected=()):
         path = snapshot.normalize_allow_path(path)
         if path and path not in out and snapshot.is_protected(path, protected):
             out.append(path)
-    return out
+    return out, state, detail
 
 
 def parse_agent_definition(text):
@@ -693,6 +721,19 @@ class EpicSupervisor(sup.Supervisor):
             for b_ in real[i + 1:]:
                 if a_ == b_ or a_.startswith(b_.rstrip("/") + "/") or b_.startswith(a_.rstrip("/") + "/"):
                     raise sup.Refused("canon_memory_overlap")
+        # The Protected Paths approval records (fsm/protected_approval.py)
+        # must not be in, or hold, a folder that the owner container mounts:
+        # the owner would then write its own approvals. When the directory
+        # cannot be named, the reader below fails closed anyway.
+        try:
+            adir_real = os.path.realpath(protected_approval.approval_dir()[0])
+        except protected_approval.ApprovalError:
+            adir_real = None
+        if adir_real:
+            for a_ in real:
+                if (a_ == adir_real or a_.startswith(adir_real.rstrip("/") + "/")
+                        or adir_real.startswith(a_.rstrip("/") + "/")):
+                    raise sup.Refused("approval_dir_overlap")
 
         if self.run.repo_dir.exists():
             import shutil
@@ -723,8 +764,25 @@ class EpicSupervisor(sup.Supervisor):
         x["gate_scripts"] = snapshot.makefile_gate_scripts(
             self.repo.git("cat-file", "blob", f"{develop}:Makefile", check=False)
             .stdout.decode("utf-8", "replace"))
-        x["allowlist"] = protected_allowlist(self.svc.tooling_root, body,
-                                             extra_protected=x["gate_scripts"])
+        try:
+            adir, seam = protected_approval.approval_dir()
+        except protected_approval.ApprovalError:
+            adir, seam = None, False      # the check fails closed (INVALID)
+        if seam:
+            self.run.append("note", protected_approval_seam=adir)
+            self.log(f"TEST SEAM: Protected Paths approval records are read from {adir}")
+        x["allowlist"], pp_state, pp_detail = protected_allowlist_checked(
+            self.svc.tooling_root, body, extra_protected=x["gate_scripts"],
+            issue=item.get("issue_num"), approval_dir=adir)
+        if pp_state not in (protected_approval.APPROVED, protected_approval.NO_SECTION):
+            # The run still starts; the section unlocks nothing.
+            text = protected_approval.NOT_APPROVED_TEXT.format(issue=self.epic)
+            why = {protected_approval.NO_RECORD: "no approval record",
+                   protected_approval.CHANGED: "section changed since approval"}.get(
+                       pp_state, f"record not usable: {pp_detail}")
+            self.run.append("note", protected_paths_unapproved=f"{text} ({why})"[:400])
+            self.log(f"{text} ({why})"[:400])
+            x["protected_paths_unapproved"] = f"{text} ({why})"[:400]
         snapshot.materialize_workspace(self.repo, self.run.path, self.run.workspace, develop,
                                        develop, p["branch"], publish.PUBLIC_URL,
                                        populate=self.tooling_populate(develop))
@@ -733,7 +791,9 @@ class EpicSupervisor(sup.Supervisor):
         safefs.write_file(cdir, "spec.md", f"# {title}\n\n{body}\n")
         safefs.write_file(cdir, "session.json", json.dumps({
             "run_id": self.run.run_id, "mode": "epic", "kind": "owner", "epic": self.epic,
-            "protected_paths": x["allowlist"]}, indent=2))
+            "protected_paths": x["allowlist"],
+            **({"protected_paths_unapproved": x["protected_paths_unapproved"]}
+               if x.get("protected_paths_unapproved") else {})}, indent=2))
         model, effort = p.get("model"), p.get("effort")
         if not model or not effort:
             m2, e2 = self.svc.resolve_model("owner")
