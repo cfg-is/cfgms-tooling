@@ -11,6 +11,11 @@
 #   dispatch --epic <N> [--item-id ID]       Epic-mode FSM run (one owner session). Canon and memory
 #                                   are host clones: CFGMS_CANON_DIR / CFGMS_MEMORY_DIR, default
 #                                   <cfgms checkout>/../cfgms-canon and ../cfgms-memory
+#   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
+#                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
+#                                   convert the draft to a locked internal issue N (materialize-issue;
+#                                   an item that already has an issue is not converted again), then
+#                                   the --epic N --item-id <ITEM_ID> path. EPIC-DESIGN.md §9.
 #   dispatch status [RUN_ID]        List FSM runs, or show one
 #   dispatch resume <RUN_ID>        Resume a crashed FSM run after re-running its PREPARE gates;
 #                                   abandons it when its work finished elsewhere
@@ -1343,6 +1348,90 @@ case "$cmd" in
     fi
     arg="${1:?story number or item_id required}"
     PROJECT_QUEUE="${CFGMS_TEST_PROJECT_QUEUE:-$(cd "$(dirname "$0")/../../.." && pwd)/.claude/tooling/scripts/project-queue.sh}"
+
+    if [[ "$arg" == "--draft" ]]; then
+      # An owner for a Ready private draft (ADR-015 `--defer`: "stays a
+      # private draft and is materialized at dispatch"; EPIC-DESIGN.md §9,
+      # "A private draft"). The draft becomes a public issue here, at the
+      # start, and not before: first the host gates that would defer or
+      # refuse an owner start, then the draft lease, then the item is read
+      # again and po-cycle-preflight.py owner_draft_start_check decides.
+      # The conversion (materialize-issue -> project-queue.sh materialize,
+      # convertProjectV2DraftIssueItemToIssue) works in place: the item ID
+      # stays, and an item that already has an issue is never converted
+      # again, so a start that stopped after the conversion goes on as the
+      # --epic path of that issue on the next try. After the conversion this
+      # falls through to the --epic path below, which runs its own gates.
+      draft_item="${2:?--draft needs a project item id}"
+      [[ "$draft_item" =~ ^PVTI_[A-Za-z0-9_-]+$ ]] || { echo "ERROR: --draft must be a project item id (PVTI_...)"; exit 2; }
+      draft_label="draft-${draft_item}"
+      draft_canon="$(_host_clone_dir canon)"
+      draft_memory="$(_host_clone_dir memory)"
+      if [[ ! -d "$draft_canon" || ! -d "$draft_memory" ]]; then
+        echo "DISPATCH_REFUSED:${draft_label}:no_canon_or_memory_dir (canon ${draft_canon}, memory ${draft_memory}: one is not a directory; set CFGMS_CANON_DIR and CFGMS_MEMORY_DIR to the host clones)"
+        exit 3
+      fi
+      _memory_git_gate "$draft_label" DISPATCH_REFUSED DISPATCH_NOTE "$draft_memory" || exit 3
+      if ! cap=$(_capacity_owner_ok); then
+        echo "DISPATCH_DEFERRED:${draft_label}:resources (${cap})"
+        exit 0
+      fi
+      _fsm_image_gate "$draft_label" DISPATCH_REFUSED || exit 3
+      gate_rc=0; _fsm_unfinished_gate "$draft_label" DISPATCH_SKIPPED DISPATCH_REFUSED --item-id "$draft_item" || gate_rc=$?
+      [[ "$gate_rc" == 0 ]] || exit "$(( gate_rc == 3 ? 3 : 0 ))"
+      # Two hosts must not both convert: the lease first, then the read.
+      _acquire_lease "$draft_label" "$LEASE_TTL_STORY" "$draft_label" || exit 0
+      draft_decision=$(bash "$PROJECT_QUEUE" get-item "$draft_item" 2>/dev/null \
+        | PF="$PREFLIGHT" python3 -c '
+import importlib.util, json, os, sys
+try:
+    item = json.load(sys.stdin)
+except Exception:
+    item = None
+spec = importlib.util.spec_from_file_location("preflight", os.environ["PF"])
+pf = importlib.util.module_from_spec(spec); spec.loader.exec_module(pf)
+verdict, detail = pf.owner_draft_start_check(item)
+print("%s:%s" % (verdict, detail))
+' 2>/dev/null || echo "refuse:item_unreadable")
+      case "$draft_decision" in
+        materialized:*)
+          draft_issue="${draft_decision#materialized:}"
+          echo "DRAFT_ALREADY_MATERIALIZED:${draft_item}:#${draft_issue}"
+          ;;
+        draft:*)
+          if ! _deps_gate "$draft_item" "$draft_label"; then
+            _release_lease "$draft_label"
+            exit 3
+          fi
+          # No epic argument: a draft with a parent epic was refused above.
+          if ! mat=$(bash "$PIPELINE_HELPER" materialize-issue "$draft_item" 2>&1); then
+            echo "ERROR: materialize-issue failed for ${draft_item}: ${mat}" >&2
+            _release_lease "$draft_label"
+            echo "DISPATCH_REFUSED:${draft_label}:materialize_failed"
+            exit 1
+          fi
+          draft_issue=$(grep -oE 'MATERIALIZED:[^:]+:#[0-9]+' <<< "$mat" | grep -oE '[0-9]+$' | head -1 || true)
+          if [[ -z "$draft_issue" ]]; then
+            echo "ERROR: materialize-issue returned no issue number: ${mat}" >&2
+            _release_lease "$draft_label"
+            echo "DISPATCH_REFUSED:${draft_label}:materialize_failed"
+            exit 1
+          fi
+          echo "MATERIALIZED_AT_START:${draft_item}:#${draft_issue}"
+          ;;
+        *)
+          _release_lease "$draft_label"
+          echo "DISPATCH_REFUSED:${draft_label}:${draft_decision#refuse:}"
+          exit 3
+          ;;
+      esac
+      [[ "$draft_issue" =~ ^[1-9][0-9]*$ ]] || { _release_lease "$draft_label"; echo "DISPATCH_REFUSED:${draft_label}:item_unreadable"; exit 3; }
+      # The --epic path takes the epic-<N> lease; this one has done its work.
+      _release_lease "$draft_label"
+      LEASE_HELD=""
+      set -- --epic "$draft_issue" --item-id "$draft_item"
+      arg="--epic"
+    fi
 
     # FSM run views under the already-permitted `dispatch` subcommand, so the
     # status and resume operations need no new permission rules:

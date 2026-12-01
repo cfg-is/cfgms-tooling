@@ -44,7 +44,11 @@ OWNER_FOLLOWUP_MARKER = "<!-- owner-followup -->"
 #                              owner follow-up and reach the publish path;
 #   private-security-draft  -- marks security-review drafts that must stay
 #                              private; an owner must not be able to fake that
-#                              state either.
+#                              state either;
+#   owner-flow              -- sends a private draft to an owner, which makes
+#                              it a public issue at the start (EPIC-DESIGN.md
+#                              §9 "A private draft"); a forged one would let an
+#                              owner's follow-up skip the techlead review.
 # strip_reserved_markers removes them from owner text by name, whatever the
 # case or spacing. It first drops NUL and CR, so a marker split by one of them
 # cannot pass the regex and then be joined again by sanitize(), which removes
@@ -52,7 +56,7 @@ OWNER_FOLLOWUP_MARKER = "<!-- owner-followup -->"
 # sanitize(). sanitize() also removes every HTML comment today; these markers
 # must stay out even if that rule changes.
 _RESERVED_MARKER_RE = re.compile(
-    r"<!--\s*(?:owner-followup|private-security-draft)\s*-->", re.I)
+    r"<!--\s*(?:owner-followup|private-security-draft|owner-flow)\s*-->", re.I)
 
 
 def strip_reserved_markers(text):
