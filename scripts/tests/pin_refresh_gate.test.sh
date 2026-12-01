@@ -66,11 +66,13 @@ echo "pin_refresh_gate.test.sh"
 # Guard against silent drift: if the documented filter changes, these literal
 # substrings must change too, or this test is no longer testing the real gate.
 # A missing expression fails the whole suite: the rest would test nothing.
-LATEST_CHECK_EXPR='[.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""'
 if [[ "$GATE_FORM" == "po" ]]; then
+  LATEST_CHECK_EXPR='[.comments[] | select(.author.login=="github-actions") | select(.body|test("Weekly Pin Check")) | .createdAt] | last // ""'
   LAST_PROCESSED_EXPR='[.comments[] | select(.body|test("po-pin-refresh")) | .createdAt] | last // ""'
 else
-  LAST_PROCESSED_EXPR='[.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select(.body|test("po-pin-refresh")) | .createdAt] | last // ""'
+  # orc.md reads a null comment body as "" (cfg-is/cfgms#6590).
+  LATEST_CHECK_EXPR='[.comments[] | select(.author.login=="github-actions") | select((.body // "")|test("Weekly Pin Check")) | .createdAt] | last // ""'
+  LAST_PROCESSED_EXPR='[.comments[] | select(.authorAssociation == "OWNER" or .authorAssociation == "MEMBER" or .authorAssociation == "COLLABORATOR") | select((.body // "")|test("po-pin-refresh")) | .createdAt] | last // ""'
 fi
 GATE_FILTER="{latest_check: (${LATEST_CHECK_EXPR}), last_processed: (${LAST_PROCESSED_EXPR})}"
 GATE_NAME="$(basename "$GATE_FILE")"
