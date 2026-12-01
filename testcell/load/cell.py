@@ -200,10 +200,14 @@ def explicit_identity(cli):
 
 
 def run_cli(runner, args):
-    """One controller CLI call: no stdin, a timeout, a safe environment."""
+    """One controller CLI call: no stdin, a timeout, a safe environment. Output
+    is decoded as UTF-8 with undecodable bytes replaced by U+FFFD, so a raw
+    byte (an 8-bit control such as 0x9B) cannot raise UnicodeDecodeError; the
+    replacement character then withholds any detail built from it
+    (realstewards.clean_detail)."""
     try:
-        return runner(args, capture_output=True, text=True, timeout=CLI_TIMEOUT_S,
-                      stdin=subprocess.DEVNULL, env=cli_env())
+        return runner(args, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                      timeout=CLI_TIMEOUT_S, stdin=subprocess.DEVNULL, env=cli_env())
     except subprocess.TimeoutExpired:
         raise RuntimeFailure(f"controller CLI timed out after {CLI_TIMEOUT_S}s") from None
 

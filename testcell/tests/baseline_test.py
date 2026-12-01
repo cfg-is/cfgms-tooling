@@ -177,9 +177,9 @@ class CompareTest(Base):
         for v in (10, 20, 12):
             self.run_at(R0, v)
         c = self.run_at(R1, 12)
-        # median 12; deviations 2, 8, 0 -> MAD 2 -> spread 4
+        # median 12; deviations 2, 8, 0 -> 2 x MAD 4; quartiles 11 and 16 -> IQR 5: spread 5
         self.assertEqual((c.previous_revision, c.previous_value, c.previous_samples, c.noise_spread),
-                         (R0, 12, 3, 4))
+                         (R0, 12, 3, 5))
         self.assertEqual(c.status, "ok")
 
     def test_median_uses_only_the_last_reference_samples(self):
@@ -269,6 +269,18 @@ class CompareTest(Base):
         c = self.run_at(R1, 1.85, q=q)
         self.assertEqual(c.noise_spread, 0)          # max - min would be 0.89
         self.assertEqual(c.status, "regression", c)
+
+    def test_two_level_reference_gets_the_iqr_but_the_cap_still_decides(self):
+        # Seven 1s and five 5s: the median is 1, MAD 0, IQR 4. The spread is 4,
+        # but noise is capped at 0.9 x |reference| = 0.9 so that a doubling always
+        # regresses; 5 is five times the median, so it is flagged.
+        q = self.completion_q()
+        for v in [1.0] * 7 + [5.0] * 5:
+            self.run_at(R0, v, q=q)
+        c = self.run_at(R1, 5.0, q=q)
+        self.assertEqual((c.previous_value, c.noise_spread), (1.0, 4.0))
+        self.assertAlmostEqual(c.allowed, 0.9)
+        self.assertEqual(c.status, "regression")
 
     def test_bucket_boundary_series_still_flags_a_doubling(self):
         q = self.api_q()
@@ -1165,6 +1177,16 @@ class NoiseAllowanceTest(unittest.TestCase):
         self.assertEqual(baseline.reference_stats([3.0, 1.0, 2.0]), (2.0, 2.0))
         self.assertEqual(baseline.reference_stats([4.0, 1.0, 2.0, 3.0]), (2.5, 2.0))   # 2 x MAD (1.0)
         self.assertEqual(baseline.reference_stats([1.0] * 11 + [1.89]), (1.0, 0.0))   # the outlier does not count
+        # A two-level series: MAD 0, so the IQR (5 - 1) is the spread.
+        self.assertEqual(baseline.reference_stats([1.0] * 7 + [5.0] * 5), (1.0, 4.0))
+
+    def test_iqr_is_the_inclusive_linear_quartile_range(self):
+        import statistics
+        for vals in ([1.0, 2.0], [3.0, 1.0, 2.0], [1.0] * 7 + [5.0] * 5, [1.0] * 11 + [1.89],
+                     [2.81, 3.64, 3.23, 4.32, 6.52, 4.26, 4.03, 5.11, 4.30, 4.72, 4.15, 5.34]):
+            q1, _, q3 = statistics.quantiles(vals, n=4, method="inclusive")
+            self.assertAlmostEqual(baseline._iqr(vals), q3 - q1, msg=vals)
+        self.assertEqual(baseline._iqr([7.0]), 0.0)
 
     def test_bucket_part_is_the_reference_values_bucket_capped_at_half(self):
         self.assertEqual(baseline.BUCKET_CAP, 0.5)

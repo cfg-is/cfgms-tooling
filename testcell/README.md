@@ -217,9 +217,12 @@ deploy gate uses this check for the real stewards.
   1. It is cut to its first 64 KiB.
   2. Colour sequences (`ESC [` digits and `;` then `m`) are removed, repeatedly,
      until none is left, for up to 8 passes.
-  3. If an ESC (U+001B) or any C1 control character (U+0080 to U+009F, which
-     includes the 8-bit CSI U+009B, OSC U+009D and ST U+009C) is still there, the
-     whole text is replaced by a fixed "withheld" note.
+  3. If an ESC (U+001B), any C1 control character (U+0080 to U+009F, which
+     includes the 8-bit CSI U+009B, OSC U+009D and ST U+009C) or U+FFFD is still
+     there, the whole text is replaced by a fixed "withheld" note. The CLI's
+     output is decoded as UTF-8 with each undecodable byte (a raw 0x9B, say)
+     replaced by U+FFFD, so raw 8-bit controls are withheld too and never crash
+     the check.
   4. Every character that is not printable ASCII or a space is deleted. That
      includes newlines, tabs and all non-ASCII text.
   5. In each space-separated word, the first steward ID that is not declared, and
@@ -358,9 +361,14 @@ memory, and appends one line per series (17 today). The measured cost is in
   `max(tolerance.absolute, tolerance.ratio * |reference|, noise)`
 
   - `noise` is the larger of two parts:
-    - **spread:** 2 x the median absolute deviation of the reference revision's
-      last 12 usable values. One outlier among them does not widen it, as it
-      would widen largest minus smallest.
+    - **spread:** the larger of 2 x the median absolute deviation and the
+      interquartile range (Q3 - Q1) of the reference revision's last 12 usable
+      values. Each quartile is found by linear interpolation at position
+      p x (n - 1) of the sorted values (Python's `statistics.quantiles` with
+      `method="inclusive"`). One outlier among the values widens neither, as it
+      would widen largest minus smallest. The IQR gives a two-level series (seven
+      1s and five 5s, MAD 0) a spread of 4. The cap below still decides such a
+      case: 5 against a median of 1 is flagged.
     - **bucket:** for a query with `buckets`, the width of the histogram bucket
       that holds the reference value, capped at 0.5 x |reference|. Adjacent bucket
       bounds differ 2 to 3 times, so an uncapped width would always reach the cap
@@ -382,7 +390,8 @@ memory, and appends one line per series (17 today). The measured cost is in
 
   What this does with what the lab saw:
   - **sync_dna completion p95,** which ranged 2.8 to 6.5 s over 12 hours on one
-    unchanged build. The median is 4.28 s and the spread 1.08 s. The bucket
+    unchanged build. The median is 4.28 s and the spread 1.08 s (2 x MAD; the
+    IQR is 0.885 s). The bucket
     (2.5, 5] gives 2.14 s once capped. So the allowance is 2.14 s:
     - the next build's 6.35 s is not flagged;
     - the old build's own high of 6.52 s would be.

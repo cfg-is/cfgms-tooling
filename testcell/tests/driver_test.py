@@ -856,6 +856,34 @@ class PrometheusCompareTests(unittest.TestCase):
         self.assertEqual(rc, 4, out)
         self.assertIn("kill switch engaged", out)
 
+    def test_series_line_gives_the_allowance_noise_parts_and_median_note(self):
+        self.deploy(RA, 500, 27)
+        for v in (10, 12, 11):           # three records of RA: the reference is their median
+            self.answer(v)
+            self.compare()
+        with open(os.path.join(self.tc_dir, "baselines.jsonl"), encoding="utf-8") as f:
+            records = [json.loads(line) for line in f]
+        newest_ts = [r for r in records if r["query"] == "load.config_convergence_p95@3"][-1]["ts"]
+        self.deploy(RB, 500, 28)
+        self.answer(11)
+        rc, out, _ = self.compare()
+        line = next(ln for ln in out.splitlines()
+                    if ln.startswith("LOAD SERIES ok load.config_convergence_p95@3 "))
+        # The note is baseline.reference_note's text, not a copy kept in the driver.
+        self.assertIn(f"previous=11@{RA} (median of 3 values; newest record {newest_ts})", line)
+        # config_convergence: 2 x MAD 2 / IQR 1 -> spread 2; the bucket (10, 30] is 20
+        # wide, capped at 0.5 x 11 = 5.5; noise 5.5 < cap 9.9; allowance 5.5.
+        self.assertIn("allowance=5.5 (noise spread=2, bucket=5.5)", line)
+        self.assertEqual(rc, 0, out)
+        # The driver calls baseline.reference_note rather than formatting its own.
+        orig = driver.baseline.reference_note
+        driver.baseline.reference_note = lambda c: " <reference note>"
+        try:
+            _, out, _ = self.compare()
+        finally:
+            driver.baseline.reference_note = orig
+        self.assertIn(f"previous=11@{RA} <reference note>", out)
+
     def test_no_retry_revisions_are_never_the_reference(self):
         rc_ = "c" * 40
         self.deploy(RA, 500, 27)

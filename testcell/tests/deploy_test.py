@@ -432,6 +432,39 @@ class StewardsTest(Base):
         self.assertEqual(sorted(self.down(rep)), [A, B])
         self.assertTrue(all("unknown" in d["reason"] for d in rep["down"]))
 
+    def byte_controller(self, stdout=b"", stderr=b"", rc=1):
+        """A runner that starts a real child process writing these raw bytes, called
+        with the same keyword arguments run_cli passes (so the decoding is real)."""
+        script = self.d / "emit.py"
+        script.write_text(
+            "import sys\n"
+            f"sys.stdout.buffer.write(bytes({list(stdout)}))\n"
+            f"sys.stderr.buffer.write(bytes({list(stderr)}))\n"
+            f"sys.exit({rc})\n", encoding="utf-8")
+
+        def run(args, **kw):
+            env = dict(kw.pop("env") or {})
+            env.setdefault("SYSTEMROOT", os.environ.get("SYSTEMROOT", ""))   # Windows needs it to start Python
+            return subprocess.run([sys.executable, "-I", str(script)], env=env, **kw)
+        return run
+
+    def test_raw_8bit_control_byte_from_the_cli_is_withheld_not_a_crash(self):
+        raw = b"Error: lost steward-9" + bytes([0x9B]) + b"1 q99-zzz\n"
+        for name, ctl in (
+                ("stderr", self.byte_controller(stderr=raw)),
+                ("per-entry error in stdout", self.byte_controller(
+                    stdout=b'[{"key": "h#' + B.encode() + b'", "success": false, "error": "x '
+                           + bytes([0x9B]) + b'1 q99-zzz"}]', stderr=b"Error: x\n"))):
+            with self.subTest(name):
+                testcell.CLI_RUNNER = ctl
+                rc, out, err = self.run_cli("deploy", "stewards", "--composition", str(self.comp),
+                                            "--revision", REV)
+                self.assertEqual(rc, 0, err)      # measure: a clean FAIL report, no traceback
+                self.assertNotIn("Traceback", out + err)
+                self.assertTrue(out.startswith("FAIL"), out)
+                self.assertIn(realstewards.DETAIL_WITHHELD, out)
+                self.assertNotIn("99-zzz", out)
+
     def test_controller_unreachable_fails_closed(self):
         ctl = FakeController(rc=1, stderr="Error: failed to create API client: dial tcp: connection refused")
         rc, rep, _ = self.check(ctl)
@@ -677,6 +710,8 @@ class CleanDetailTest(unittest.TestCase):
             "unterminated OSC": "steward-" + esc + "]0;a b999-zzz",
             "lone ESC inside the ID": "failed for steward-9" + esc + "99-zzz",
             "cursor movement": "moved " + esc + "[2Aup",
+            # U+FFFD: what run_cli decodes a raw non-UTF-8 byte (0x9B) to
+            "replacement character": "steward-9" + chr(0xFFFD) + "1 q99-zzz",
             # 8-bit C1 introducers: no ESC at all
             "8-bit CSI with a space": "steward-9" + chr(0x9B) + "1 q99-zzz",
             "8-bit OSC title with a space, ST": "steward-9" + chr(0x9D) + "0;a b" + chr(0x9C) + "99-zzz",

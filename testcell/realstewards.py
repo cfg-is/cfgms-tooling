@@ -87,7 +87,9 @@ ESC = chr(27)
 # What withholds the detail once the colour sequences are gone: ESC, or any C1
 # control character (U+0080 to U+009F), among them the 8-bit CSI (U+009B), OSC
 # (U+009D) and ST (U+009C), which start and end sequences without an ESC.
-_WITHHOLD_RE = re.compile(r"[\x1b\x80-\x9f]")
+# U+FFFD is what run_cli puts in place of a byte that is not UTF-8 (a raw 0x9B,
+# say), so it withholds too.
+_WITHHOLD_RE = re.compile("[" + ESC + chr(0x80) + "-" + chr(0x9F) + chr(0xFFFD) + "]")
 # At most this many SGR-removal passes (nested sequences need more than one; the
 # bound keeps a deeply nested input from taking quadratic time).
 SGR_PASSES = 8
@@ -159,7 +161,8 @@ def clean_detail(text, declared: set[str]) -> str:
        bold) are removed, again and again until none is left (removing one can
        complete another around it), for at most SGR_PASSES passes. If an ESC or
        any C1 control character (U+0080 to U+009F: the 8-bit CSI, OSC and ST
-       among them) is still left after that (any other control sequence: cursor
+       among them) or U+FFFD (what run_cli puts for a byte that is not UTF-8)
+       is still left after that (any other control sequence: cursor
        movement, a title, a malformed or unterminated one), the whole text is withheld and
        the detail is the fixed text DETAIL_WITHHELD. Parsing those sequences
        cannot be made safe: removing one too eagerly can take the "s" of

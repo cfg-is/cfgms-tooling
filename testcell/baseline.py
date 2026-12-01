@@ -33,8 +33,9 @@ Compare rules (documented in the testcell README):
   reference revision's last REFERENCE_SAMPLES (12) usable values.
 - Regression: a change in the query's worse direction of more than
   max(tolerance.absolute, tolerance.ratio * |reference|, noise), where noise
-  is the larger of two parts: the reference revision's spread (2 x the median
-  absolute deviation of those values) and, for a query with buckets, the
+  is the larger of two parts: the reference revision's spread (the larger of
+  2 x the median absolute deviation and the interquartile range of those
+  values, quartiles by linear interpolation at p x (n - 1)) and, for a query with buckets, the
   width of the histogram bucket holding the reference value, capped at
   BUCKET_CAP (0.5) times |reference|. noise itself is capped at NOISE_CAP
   (0.9 for worse "higher", 0.45 for "lower") times |reference|, so a
@@ -374,11 +375,30 @@ def bucket_width(buckets: tuple, value: float) -> float:
 
 
 def reference_stats(values: list[float]) -> tuple[float, float]:
-    """(median, spread) of a revision's recent usable values. The spread is
-    2 x the median absolute deviation from the median: one outlier among the
-    values does not widen it, as it would widen max - min."""
+    """(median, spread) of a revision's recent usable values. The spread is the
+    larger of 2 x the median absolute deviation from the median and the
+    interquartile range (_iqr). One outlier among the values widens neither,
+    as it would widen max - min. The IQR keeps a two-level series (seven 1s
+    and five 5s: MAD 0) from having no spread at all."""
     median = _median(values)
-    return median, 2 * _median([abs(x - median) for x in values])
+    return median, max(2 * _median([abs(x - median) for x in values]), _iqr(values))
+
+
+def _iqr(values: list[float]) -> float:
+    """Q3 - Q1, each quartile by linear interpolation between the closest ranks
+    of the sorted values: the quantile at p is at position p x (n - 1), counted
+    from 0 (the "inclusive" method of Python's statistics.quantiles, and
+    numpy's default). 0 for fewer than two values."""
+    v = sorted(values)
+    if len(v) < 2:
+        return 0.0
+
+    def q(p):
+        pos = p * (len(v) - 1)
+        lo = int(pos)
+        hi = min(lo + 1, len(v) - 1)
+        return v[lo] + (pos - lo) * (v[hi] - v[lo])
+    return q(0.75) - q(0.25)
 
 
 def _median(values: list[float]) -> float:

@@ -1008,8 +1008,8 @@ def run_compare(settings, out, alert=False, baseline_rev=None, candidate=None):
             reasons = [f"(measure, not part of the verdict) {r}" for r in reasons]
         for c in (run.comparisons if run else []):
             prev = "-" if c.previous_revision is None else f"{_fmt(c.previous_value)}@{c.previous_revision}"
-            if c.previous_revision is not None and c.previous_samples > 1:
-                prev += f" (median of {c.previous_samples} values; newest record {c.previous_ts or 'unknown'})"
+            if c.previous_revision is not None:
+                prev += baseline.reference_note(c)
             if c.allowed is not None:
                 prev += (f" allowance={_fmt(c.allowed)} (noise spread={_fmt(c.noise_spread or 0)}, "
                          f"bucket={_fmt(c.noise_bucket or 0)})")
