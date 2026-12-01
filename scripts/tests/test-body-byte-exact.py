@@ -16,7 +16,7 @@ comment, edit-body.
 
 No network: a stand-in `gh` on PATH keeps drafts, issues and comments in a
 JSON state file and logs every body it is sent: the `--body-file` bytes for
-`gh issue create|edit|comment`, and the GraphQL variable for
+the `gh issue` subcommands create, edit and comment, and the GraphQL variable for
 `gh api graphql --input -` (project-queue.sh create-draft). The real
 pipeline-helper.sh and project-queue.sh run from a copy at
 <tmp repo>/.claude/tooling/scripts/ in a fresh `git init` repository, so the
