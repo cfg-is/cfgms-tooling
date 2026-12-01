@@ -15,8 +15,9 @@ that a person wrote it. One rule, used by `agent-dispatch.sh review-pr`,
                 command and skill text: what agents are told), and/or auto
                 paths. A `.md` file is claude_dir only when it is under no
                 `hooks/` folder at any depth and (in `check`, from the full
-                file at the base and at the head) its frontmatter block is
-                the same, byte for byte, at the base and the head. The
+                file at the merge base, the base branch tip and the head)
+                its frontmatter block at the head is the same, byte for
+                byte, as at the merge base and at the base tip. The
                 frontmatter (hooks, tools, permissionMode, ...) bounds what
                 an agent may run; it is compared, not parsed. Two
                 independent clean agent reviews of the head (two review
@@ -59,7 +60,7 @@ Command line:
   no_story_class.py           paths on stdin, one per line; prints
                               "<class> <path>", or "unknown" for no path.
                               Paths only: no frontmatter check.
-  no_story_class.py check <changed_files> <base sha> <head sha>
+  no_story_class.py check <changed_files> <base sha> <head sha> <merge base sha>
                               stdin: line 1 the head tree as JSON
                               ({"truncated", "tree": [{"path", "mode"}]} with
                               the gitlink and symlink entries), then one JSON
@@ -67,8 +68,10 @@ Command line:
                               "previous_filename", "status"}), as GitHub
                               gives them (raw names, never tsv-escaped).
                               Each `.md` file under `.claude/` is read in
-                              full at the base and the head (`gh api`
-                              contents, raw); a read that fails is approval.
+                              full at the merge base, the base branch tip
+                              and the head (`gh api` contents, raw); the
+                              head's block must equal both; a read that
+                              fails is approval.
                               Prints "<class> <path>", "bad_mode <path>" or
                               "unknown", then "tooling=yes|no".
 """
@@ -93,6 +96,7 @@ MAX_MD_READS = 200  # more `.md` files under .claude/ than this: approval
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DELIM = b"---"
 SCAN_LINES = 50
+SCAN_BYTES = 4096
 BOM = b"\xef\xbb\xbf"
 
 
@@ -133,10 +137,15 @@ def frontmatter_block(content):
     when the file has none; None when its start is unclear (fail closed).
 
     The block runs from line 1, exactly `---`, to the next line that is
-    exactly `---` (a trailing CR is cut before comparing). A file that does
-    not start that way but starts with a BOM or a blank line, or has a line
-    that is exactly `---` in its first 50 lines, is unclear; so is a block
-    that never closes."""
+    exactly `---` (a trailing CR is cut before comparing). Claude Code reads
+    frontmatter more loosely (it cuts a BOM, opens on `---` with trailing
+    spaces or tabs, and closes on the first `---` anywhere, even mid-line);
+    its block always lies inside this one, so a byte compare of this block
+    covers it. Any other start is unclear: a block that never closes; a file
+    whose text, after an optional BOM and leading whitespace, starts with
+    `---` without line 1 being exactly `---`; a file that starts with a BOM
+    or a blank line; a file with `---` anywhere in its first 4 KiB or a line
+    that is exactly `---` in its first 50 lines."""
     if content is None:
         return b""  # no file on this side
     if content == b"":
@@ -147,7 +156,12 @@ def frontmatter_block(content):
             if lines[k].rstrip(b"\r") == DELIM:
                 return b"\n".join(lines[:k + 1])
         return None
+    # (a BOM start is unclear below; this rule also holds past the 4 KiB scan)
+    if content.lstrip().startswith(DELIM):
+        return None
     if content.startswith(BOM) or lines[0].strip() == b"":
+        return None
+    if DELIM in content[:SCAN_BYTES]:
         return None
     if any(line.rstrip(b"\r") == DELIM for line in lines[:SCAN_LINES]):
         return None
@@ -179,10 +193,11 @@ def _side(fetch, path, sha):
     return data
 
 
-def _frontmatter_changed(row, base, head, fetch):
+def _frontmatter_changed(row, bases, head, fetch):
     """True when a changed `.md` file under `.claude/` may change what an
-    agent may run: its frontmatter block differs between base and head, is
-    unclear, or cannot be read."""
+    agent may run: its frontmatter block at the head differs from the block
+    at any of `bases` (the merge base and the base branch tip), is unclear,
+    or cannot be read."""
     f, old, status = row.get("filename"), row.get("previous_filename"), row.get("status")
     old = old if isinstance(old, str) and old else None
     try:
@@ -195,13 +210,19 @@ def _frontmatter_changed(row, base, head, fetch):
         # file or one renamed in from outside .claude/
         base_path = old if old is not None else f
         if status == "added" or not _is_claude_md(base_path):
-            base_data = None
+            base_data = [None]
         else:
-            base_data = _side(fetch, base_path, base)
+            base_data = [_side(fetch, base_path, sha) for sha in bases]
     except _Unreadable:
         return True
-    a, b = frontmatter_block(base_data), frontmatter_block(head_data)
-    return a is None or b is None or a != b
+    b = frontmatter_block(head_data)
+    if b is None:
+        return True
+    for data in base_data:
+        a = frontmatter_block(data)
+        if a is None or a != b:
+            return True
+    return False
 
 
 def classify(paths, approval=()):
@@ -217,7 +238,7 @@ def classify(paths, approval=()):
     return best, next(p for p in paths if classes[p] == best)
 
 
-def check(changed_files, lines, base=None, head=None, fetch=gh_fetch):
+def check(changed_files, lines, base=None, head=None, fetch=gh_fetch, merge_base=None):
     """The lines `check` prints, from the tree and the file rows (see the
     module text). Fails closed: "unknown" for anything it cannot read."""
     try:
@@ -252,7 +273,7 @@ def check(changed_files, lines, base=None, head=None, fetch=gh_fetch):
             return ["bad_mode %s" % f, "tooling=%s" % ("yes" if touches else "no")]
     changed = set()
     for r in md_rows:
-        if len(md_rows) > MAX_MD_READS or _frontmatter_changed(r, base, head, fetch):
+        if len(md_rows) > MAX_MD_READS or _frontmatter_changed(r, (merge_base, base), head, fetch):
             changed.update(x for x in (r.get("filename"), r.get("previous_filename"))
                            if isinstance(x, str) and x)
     cls, first = classify(names, changed)
@@ -260,9 +281,9 @@ def check(changed_files, lines, base=None, head=None, fetch=gh_fetch):
 
 
 def main():
-    if len(sys.argv) in (3, 5) and sys.argv[1] == "check":
-        base, head = (sys.argv[3], sys.argv[4]) if len(sys.argv) == 5 else (None, None)
-        print("\n".join(check(sys.argv[2], sys.stdin.read().split("\n"), base, head)))
+    if len(sys.argv) in (3, 6) and sys.argv[1] == "check":
+        base, head, mb = sys.argv[3:6] if len(sys.argv) == 6 else (None, None, None)
+        print("\n".join(check(sys.argv[2], sys.stdin.read().split("\n"), base, head, merge_base=mb)))
         return
     paths = [line.rstrip("\n") for line in sys.stdin if line.rstrip("\n")]
     cls, first = classify(paths)

@@ -75,9 +75,13 @@ case "$*" in
       IFS='|' read -r f o st <<< "$r"
       printf '{"filename":"%s","previous_filename":%s,"status":"%s"}\n' "$f" "$([[ -n "$o" ]] && printf '"%s"' "$o" || echo null)" "$st"
     done ;;
+  # the merge base of base and head: GH_MERGE_BASE (default: the base, 1111...)
+  "api repos/cfg-is/cfgms/compare/"*"--jq .merge_base_commit.sha") printf '%s\n' "${GH_MERGE_BASE:-1111111111111111111111111111111111111111}" ;;
   # a .md file's full text (raw): GH_MD_BASE at the base commit (1111...),
-  # GH_MD_HEAD at any other; default: the same frontmatter, another body.
-  # "missing" fails the read.
+  # GH_MD_MB at the merge base 4444..., GH_MD_HEAD at any other; default:
+  # the same frontmatter, another body. "missing" fails the read.
+  "api -H Accept: application/vnd.github.raw repos/cfg-is/cfgms/contents/"*"?ref=4444444444444444444444444444444444444444")
+    printf '%b' "${GH_MD_MB:----\\nname: x\\n---\\nold body\\n}" ;;
   "api -H Accept: application/vnd.github.raw repos/cfg-is/cfgms/contents/"*"?ref=1111111111111111111111111111111111111111")
     [[ "${GH_MD_BASE:-}" == missing ]] && exit 1
     printf '%b' "${GH_MD_BASE:----\\nname: x\\n---\\nold body\\n}" ;;
@@ -120,7 +124,7 @@ run() {  # run <branch> <command...>   (stdout+stderr in $out, exit code in $rc,
   local branch="$1"; shift
   : > "$SANDBOX/gh.log"
   rc=0
-  out=$(GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
+  out=$(GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_MD_MB="${GH_MD_MB:-}" GH_MERGE_BASE="${GH_MERGE_BASE:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
         PATH="$SANDBOX/bin:$PATH" HOME="$SANDBOX/home" \
         CFGMS_REVIEW_RECORD_DIR="$RECORDS" CFGMS_REVIEW_RECORD_DOCKER="$SANDBOX/bin/docker-none" \
         CFGMS_TEST_DISPATCH="$SANDBOX/bin/dispatch-stub" \
@@ -248,6 +252,20 @@ for h in '---\nname: x\ntools: Read, Bash\n---\nnew body\n' '---\nname: y\n---\n
   check "approval class (head ${h:0:24}), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (.claude/agents/x.md)"
 done
 GH_MD_HEAD=""
+# the merge base is read too: a head that matches the base tip but not the
+# merge base is approval; a merge base that cannot be read is approval
+GH_NS_FILES=".claude/agents/x.md||modified"
+GH_MERGE_BASE=4444444444444444444444444444444444444444
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, the same frontmatter at merge base, base and head: not approval" "$out" "no_story_needs_human_release" not
+GH_MD_MB='---\nname: x\ntools: Read\n---\nold body\n'
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "approval class (head differs from the merge base), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (.claude/agents/x.md)"
+GH_MD_MB=""
+GH_MERGE_BASE=unreadable
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "approval class (merge base unreadable), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (.claude/agents/x.md)"
+GH_MERGE_BASE=""
 # a new agent file with frontmatter: approval
 GH_NS_FILES=".claude/agents/new.md||added"
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"

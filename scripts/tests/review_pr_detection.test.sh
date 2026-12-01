@@ -486,6 +486,9 @@ cat > "$CONFLICT_STUB_DIR/gh" <<'STUB'
 # no baseRefOid field); answered before the per-argument loop, whose pulls/<n>
 # case answers changed_files.
 [[ "$1 $2" == api\ repos/cfg-is/cfgms/pulls/[0-9]* && "$*" == *"--jq .base.sha"* ]] && { echo "${GH_BASE_SHA:-}"; exit 0; }
+# The merge base of a no-story PR (no_story_class.py reads .md files there
+# too): the base itself.
+[[ "$1 $2" == "api repos/cfg-is/cfgms/compare/"* && "$*" == *"--jq .merge_base_commit.sha"* ]] && { echo "${GH_BASE_SHA:-}"; exit 0; }
 # A .md file's full text (raw contents, read by no_story_class.py): the same
 # frontmatter at the base and the head, another body.
 if [[ "$1 $2" == "api -H" && "$3" == *vnd.github.raw* && "$4" == repos/cfg-is/cfgms/contents/* ]]; then

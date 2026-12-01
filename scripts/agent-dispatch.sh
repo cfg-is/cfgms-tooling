@@ -1401,10 +1401,11 @@ _no_story_class_of() {
 #   "tooling=yes" when .claude/tooling is among the changed paths.
 #   - the list: `gh api .../pulls/<N>/files` (paginated): the new and, for a
 #     rename, the old name of each file count;
-#   - each `.md` file under .claude/ is read in full at the PR's base commit
-#     (`pulls/<N> .base.sha`) and at <head_sha> by no_story_class.py; its
-#     frontmatter block must be the same at both, else (or when a read
-#     fails) it is approval;
+#   - each `.md` file under .claude/ is read in full by no_story_class.py at
+#     the merge base (`compare/<base>...<head> .merge_base_commit.sha`), at
+#     the base branch tip (`pulls/<N> .base.sha`) and at <head_sha>; its
+#     frontmatter block at the head must equal the block at both, else (or
+#     when a read fails, or a sha cannot be read) it is approval;
 #   - "unknown" when the list or the PR's changed_files count cannot be read,
 #     when they differ, or when the count is 3000 or more (GitHub lists at most
 #     3000), or when the list is empty;
@@ -1413,9 +1414,12 @@ _no_story_class_of() {
 #   Names travel as JSON (jq tojson) and are compared in no_story_class.py
 #   check, never as tsv text: a name with a tab or a backslash stays exact.
 _no_story_files_check() {
-  local pr_num="$1" head="$2" count rows tree base
+  local pr_num="$1" head="$2" count rows tree base merge_base=""
   count=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}" --jq '.changed_files' 2>/dev/null) || count=""
   base=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}" --jq '.base.sha' 2>/dev/null) || base=""
+  if [[ "$base" =~ ^[0-9a-f]{40}$ && "$head" =~ ^[0-9a-f]{40}$ ]]; then
+    merge_base=$(gh api "repos/cfg-is/cfgms/compare/${base}...${head}" --jq '.merge_base_commit.sha' 2>/dev/null) || merge_base=""
+  fi
   rows=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}/files" --paginate \
            --jq '.[] | {filename, previous_filename, status} | tojson' 2>/dev/null) || rows=""
   tree=$(gh api "repos/cfg-is/cfgms/git/trees/${head}?recursive=1" \
@@ -1424,7 +1428,7 @@ _no_story_files_check() {
     echo "unknown"; return 0
   fi
   printf '%s\n%s\n' "$tree" "$rows" \
-    | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py" check "$count" "$base" "$head" 2>/dev/null \
+    | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py" check "$count" "$base" "$head" "$merge_base" 2>/dev/null \
     || echo "unknown"
 }
 

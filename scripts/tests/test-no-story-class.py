@@ -109,6 +109,7 @@ class Classes(unittest.TestCase):
 
 BASE = "1" * 40
 HEAD = "2" * 40
+MB = "3" * 40
 FM = b"---\nname: x\ndescription: d\ntools: Read\nmodel: sonnet\n---\n"
 
 
@@ -127,15 +128,17 @@ class Check(unittest.TestCase):
         self.reads.append((path, sha))
         return self.files.get((path, sha))
 
-    def put(self, path, base=None, head=None):
+    def put(self, path, base=None, head=None, mb=None):
+        """base sets the base tip and, unless mb is given, the merge base."""
         if base is not None:
             self.files[(path, BASE)] = base
+            self.files[(path, MB)] = base if mb is None else mb
         if head is not None:
             self.files[(path, HEAD)] = head
 
     def run_check(self, count, rows, tree=None):
         lines = [tree or self.TREE] + [json.dumps(r) for r in rows]
-        return nsc.check(str(count), lines, BASE, HEAD, fetch=self.fetch)
+        return nsc.check(str(count), lines, BASE, HEAD, fetch=self.fetch, merge_base=MB)
 
     def row(self, f, old=None, status="modified"):
         return {"filename": f, "previous_filename": old, "status": status}
@@ -160,8 +163,9 @@ class Check(unittest.TestCase):
 
     def test_a_body_only_agent_change_is_claude_dir(self):
         self.assertEqual(self.cls(FM + b"old body\ntools: Bash in body text\n", FM + b"new body\n"), nsc.CLAUDE_DIR)
-        # read at the base and the head commits
+        # read at the base tip, the merge base and the head
         self.assertIn((".claude/agents/x.md", BASE), self.reads)
+        self.assertIn((".claude/agents/x.md", MB), self.reads)
         self.assertIn((".claude/agents/x.md", HEAD), self.reads)
         # CRLF frontmatter, unchanged
         crlf = FM.replace(b"\n", b"\r\n")
@@ -216,9 +220,62 @@ class Check(unittest.TestCase):
         for head in (b"\n---\ntools: Bash\n---\nbody\n", b"# t\n---\ntools: Bash\n---\nbody\n",
                      b"\xef\xbb\xbf---\ntools: Bash\n---\nbody\n", b" \n# t\nbody\n"):
             self.assertEqual(self.cls(b"# t\nbody\n", head), nsc.APPROVAL, head)
-        # a `---` line past the first 50 lines is body text (a rule)
-        late = b"# t\n" + b"x\n" * 60 + b"---\nmore\n"
+        # `---` past the first 4 KiB and the first 50 lines is body text (a rule)
+        late = b"# t\n" + b"x" * 80 + b"\n" + (b"y" * 99 + b"\n") * 60 + b"---\nmore\n"
+        self.assertGreater(late.index(b"---"), nsc.SCAN_BYTES)
         self.assertEqual(self.cls(late, late + b"y\n"), nsc.CLAUDE_DIR)
+        # `---` anywhere in the first 4 KiB with no clean block: unclear
+        for head in (b"# t\nbody\n---\nmore\n", b"# t\nsee a---b\n", b"# t\n" + b"x\n" * 60 + b"---\n"):
+            self.assertEqual(self.cls(b"# t\nbody\n", head), nsc.APPROVAL, head)
+
+    def test_loose_openers_and_closers_are_approval(self):
+        # review probe fm3.py: Claude Code cuts a BOM, opens on `---` with
+        # trailing spaces or tabs, and closes on the first `---`, even mid-line
+        evil = b"--- \nname: evil\ntools: Bash, Read\npermissionMode: bypassPermissions\n--- \nbody\n"
+        self.assertIsNone(nsc.frontmatter_block(evil))
+        self.assertEqual(self.cls(None, evil, f=".claude/agents/evil.md", status="added"), nsc.APPROVAL)
+        tab = b"---\t\nname: evil\ntools: Bash\nz: ---\nbody\n"     # mid-line close
+        self.assertIsNone(nsc.frontmatter_block(tab))
+        self.setUp()
+        self.assertEqual(self.cls(None, tab, f=".claude/agents/evil2.md", status="added"), nsc.APPROVAL)
+        for head in (b"  ---\ntools: Bash\n---\nbody\n",       # leading spaces
+                     b"\t---\ntools: Bash\n---\nbody\n",
+                     b"\n\n---\ntools: Bash\n---\nbody\n",       # leading blank lines
+                     b"\xef\xbb\xbf  ---\ntools: Bash\n---\n",   # BOM then spaces
+                     b"---  \r\ntools: Bash\r\n---\r\n",          # trailing spaces, CRLF
+                     b"----\ntools: Bash\n----\nbody\n"):          # four dashes
+            self.assertIsNone(nsc.frontmatter_block(head), head)
+            self.setUp()
+            self.assertEqual(self.cls(b"# t\nbody\n", head), nsc.APPROVAL, head)
+        # leading whitespace longer than the 4 KiB scan, on line 1: still unclear
+        far = b" " * (nsc.SCAN_BYTES + 100) + b"---\ntools: Bash\n--- \nbody\n"
+        self.assertIsNone(nsc.frontmatter_block(far))
+        # a BOM start is unclear even with no `---` at all
+        self.assertIsNone(nsc.frontmatter_block(b"\xef\xbb\xbf# t\nbody\n"))
+        # a modified file whose open and close both carry a trailing space
+        self.setUp()
+        self.assertEqual(self.cls(b"--- \nname: a\ntools: Read\n--- \nbody\n",
+                                  b"--- \nname: a\ntools: Bash\n--- \nbody\n"), nsc.APPROVAL)
+
+    def test_the_merge_base_is_compared_too(self):
+        # the head matches the base tip but not the merge base: approval
+        self.put(".claude/agents/x.md", base=FM + b"a\n", mb=FM.replace(b"tools: Read", b"tools: Bash") + b"a\n",
+                 head=FM + b"b\n")
+        self.assertEqual(self.run_check(1, [self.row(".claude/agents/x.md")])[0], "approval .claude/agents/x.md")
+        # the head matches the merge base but not the base tip: approval
+        self.setUp()
+        self.put(".claude/agents/x.md", base=FM.replace(b"tools: Read", b"tools: Bash") + b"a\n", mb=FM + b"a\n",
+                 head=FM + b"b\n")
+        self.assertEqual(self.run_check(1, [self.row(".claude/agents/x.md")])[0], "approval .claude/agents/x.md")
+        # no merge base, or one that is not a sha, or one that cannot be read: approval
+        self.setUp()
+        self.put(".claude/agents/x.md", base=FM, head=FM)
+        lines = [self.TREE, json.dumps(self.row(".claude/agents/x.md"))]
+        self.assertEqual(nsc.check("1", lines, BASE, HEAD, fetch=self.fetch)[0], "approval .claude/agents/x.md")
+        self.assertEqual(nsc.check("1", lines, BASE, HEAD, fetch=self.fetch, merge_base="4" * 40)[0],
+                         "approval .claude/agents/x.md")
+        self.assertEqual(nsc.check("1", lines, BASE, HEAD, fetch=self.fetch, merge_base=MB)[0],
+                         "claude_dir .claude/agents/x.md")
         # a block that never closes
         self.assertEqual(self.cls(b"---\nname: a\n", b"---\nname: a\nbody\n"), nsc.APPROVAL)
 
@@ -245,7 +302,8 @@ class Check(unittest.TestCase):
         self.put(".claude/agents/x.md", base=FM, head=FM)
         lines = [self.TREE, json.dumps(self.row(".claude/agents/x.md"))]
         self.assertEqual(nsc.check("1", lines)[0], "approval .claude/agents/x.md")
-        self.assertEqual(nsc.check("1", lines, "", HEAD, fetch=self.fetch)[0], "approval .claude/agents/x.md")
+        self.assertEqual(nsc.check("1", lines, "", HEAD, fetch=self.fetch, merge_base=MB)[0],
+                         "approval .claude/agents/x.md")
         # more .md files than it reads: approval, even when each would pass
         rows = [self.row(".claude/agents/f%d.md" % i) for i in range(nsc.MAX_MD_READS + 1)]
         for r in rows:
