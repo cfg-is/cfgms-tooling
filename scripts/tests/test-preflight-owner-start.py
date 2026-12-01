@@ -442,6 +442,261 @@ class PlainIssueOwner(unittest.TestCase):
                          {44: self.NONE, 45: {"parent": 7, "sub_issues_total": 0}})
 
 
+OWNER_FLOW = "<!-- owner-flow -->"
+
+
+def _draft(item_id, body, title="draft"):
+    """A Ready private draft as main() gives it: no number, the parsed body,
+    and the owner_draft_hold of the body."""
+    return {"item_id": item_id, "title": title, "body": body}
+
+
+class DraftOwner(unittest.TestCase):
+    """A Ready private draft (ADR-015 `--defer`) with the owner-flow marker
+    goes to an owner (draft_owner_candidates); its body becomes public only
+    at the start (`po-act.sh dispatch --draft`, po_act_dispatch_draft.test.sh)."""
+
+    BODY = OWNER_FLOW + "\n## Dependencies\nNone\n## Files In Scope\n- `a.go`\n"
+
+    def setUp(self):
+        self.pf = _load_preflight()
+        self.root = Path(tempfile.mkdtemp(prefix="pf-draft-"))
+        self.base = self.root / "runs"
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def parsed(self, *drafts):
+        out = []
+        for d in drafts:
+            st = self.pf.parse_story({"number": None, "title": d["title"], "body": d["body"],
+                                      "state": "OPEN", "labels": []})
+            st["item_id"] = d["item_id"]
+            st["owner_draft_hold"] = self.pf.owner_draft_hold(d["body"], st.get("requires_env"))
+            out.append(st)
+        return out
+
+    def rows(self):
+        return runindex.list_runs(self.base) if self.base.exists() else []
+
+    def cands(self, drafts, leases=(), caps=None):
+        return self.pf.draft_owner_candidates(self.parsed(*drafts), self.rows(), list(leases), caps)
+
+    @staticmethod
+    def board(*item_ids, status="ready"):
+        b = _board()
+        b[status] = [{"number": None, "title": "draft", "item_id": i} for i in item_ids]
+        return b
+
+    def test_a_marked_ready_draft_starts_with_the_draft_command(self):
+        cands, path = self.cands([_draft("PVTI_draftA1", self.BODY)])
+        self.assertEqual(cands, [{"number": None, "item_id": "PVTI_draftA1", "title": "draft",
+                                  "kind": "draft"}])
+        self.assertEqual(path, {"PVTI_draftA1"})
+        (rec,) = self.pf.compute_owner_start_recommendations(cands, self.board("PVTI_draftA1"), [], [])
+        self.assertEqual(rec, {"number": None, "title": "draft", "kind": "draft",
+                               "item_id": "PVTI_draftA1", "action": "start", "reason": "ready",
+                               "command": "po-act.sh dispatch --draft PVTI_draftA1"})
+
+    def test_a_draft_without_the_marker_is_no_candidate_and_keeps_the_story_flow(self):
+        body = "## Dependencies\nNone\n"
+        for b in (body, body + "<!-- owner flow -->", body + "owner-flow"):
+            cands, path = self.cands([_draft("PVTI_draftB1", b)])
+            self.assertEqual((cands, path), ([], set()), b)
+        (st,) = self.parsed(_draft("PVTI_draftB1", body))
+        (rec,) = self.pf.compute_dispatch_recommendations([st], [], {}, {"linux"})
+        self.assertEqual(rec["action"], "dispatch")
+        self.assertNotIn("owner_path", rec)
+
+    def test_the_marker_in_any_case_and_spacing(self):
+        for m in ("<!--owner-flow-->", "<!--   OWNER-FLOW\t-->", "<!-- Owner-Flow -->"):
+            cands, _ = self.cands([_draft("PVTI_draftC1", m + "\n## Dependencies\nNone\n")])
+            self.assertEqual([c["item_id"] for c in cands], ["PVTI_draftC1"], m)
+
+    def test_the_story_dispatch_holds_a_marked_draft(self):
+        (st,) = self.parsed(_draft("PVTI_draftA1", self.BODY))
+        st["owner_path"] = True
+        (rec,) = self.pf.compute_dispatch_recommendations([st], [], {}, {"linux"})
+        self.assertEqual((rec["action"], rec["owner_path"]), ("hold", True))
+        self.assertIn("dispatch --draft", rec["reason"])
+
+    def test_a_private_security_draft_is_held_for_the_founder_from_both_paths(self):
+        body = OWNER_FLOW + "\n<!-- private-security-draft -->\n## Dependencies\nNone\n"
+        cands, path = self.cands([_draft("PVTI_draftD1", body)])
+        self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"])
+        self.assertEqual(path, {"PVTI_draftD1"})
+        (rec,) = self.pf.compute_owner_start_recommendations(cands, self.board("PVTI_draftD1"), [], [])
+        self.assertEqual((rec["action"], rec["reason"]), ("hold", "private_security_draft"))
+        self.assertNotIn("command", rec)
+
+    def test_a_draft_with_a_parent_epic_is_held(self):
+        for ref in ("Parent epic: #12", "parent epic #12", "Parent Epic 12"):
+            cands, path = self.cands([_draft("PVTI_draftE1", f"{OWNER_FLOW}\n{ref}\n## Dependencies\nNone\n")])
+            self.assertEqual([c.get("hold_reason") for c in cands], ["draft_has_parent_epic"], ref)
+            self.assertEqual(path, {"PVTI_draftE1"})
+
+    def test_the_private_security_marker_in_any_case_and_spacing(self):
+        for m in ("<!--PRIVATE-SECURITY-DRAFT-->", "<!--   Private-Security-Draft\t-->"):
+            cands, path = self.cands([_draft("PVTI_draftD2", f"{OWNER_FLOW}\n{m}\n## Dependencies\nNone\n")])
+            self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"], m)
+            self.assertEqual(path, {"PVTI_draftD2"}, m)
+
+    def test_a_held_draft_for_another_environment_is_held_from_both_paths(self):
+        """A windows private-security (or parent-epic) draft with the marker
+        is held from the story dispatch on every host, so no story dispatch
+        publishes it."""
+        for extra, reason in (("<!-- private-security-draft -->", "private_security_draft"),
+                              ("Parent epic: #12", "draft_has_parent_epic")):
+            body = f"{OWNER_FLOW}\n{extra}\n## Environment\nwindows\n## Dependencies\nNone\n"
+            for caps in (None, {"linux"}, {"linux", "windows"}, {"windows"}):
+                cands, path = self.cands([_draft("PVTI_draftH1", body)], caps=caps)
+                self.assertEqual([c.get("hold_reason") for c in cands], [reason], (reason, caps))
+                self.assertEqual(path, {"PVTI_draftH1"}, (reason, caps))
+
+    def test_owner_draft_dependency_hold_is_the_owner_rule(self):
+        hold = self.pf.owner_draft_dependency_hold
+        issues = lambda nums: {n: {"number": n, "state": {77: "OPEN", 78: "CLOSED"}[n], "body": ""}
+                               for n in nums if n in (77, 78)}
+        items = {"PVTI_depdraft01": {"issue_num": None, "status": "Ready"},
+                 "PVTI_depdraft02": {"issue_num": 78, "status": "Done"}}
+
+        def get_item(i):
+            if i not in items:
+                raise RuntimeError("get-item failed")
+            return items[i]
+        kw = {"fetch_issues": issues, "get_item": get_item}
+        self.assertIsNone(hold("## Dependencies\nNone\n", **kw))
+        self.assertIsNone(hold("## Dependencies\n- #78\n", **kw))
+        self.assertIsNone(hold("## Dependencies\n- #77 — file-conflict: both edit a.go\n", **kw))
+        self.assertIsNone(hold("## Dependencies\n- PVTI_depdraft02\n", **kw))
+        self.assertEqual(hold("## Dependencies\n- #77\n", **kw)["reason"], "dependency_open")
+        self.assertEqual(hold("## Dependencies\n- #79\n", **kw)["reason"], "dependency_unknown")
+        r = hold("## Dependencies\n- PVTI_depdraft01\n", **kw)
+        self.assertEqual((r["reason"], r["blocked_by_drafts"]), ("dependency_open", ["PVTI_depdraft01"]))
+        self.assertEqual(hold("## Dependencies\n- PVTI_nosuchdraft\n", **kw)["reason"], "dependency_unknown")
+
+    def test_a_draft_for_another_environment_keeps_its_story_routing(self):
+        body = OWNER_FLOW + "\n## Environment\nwindows\n## Dependencies\nNone\n"
+        for caps in (None, {"linux"}, {"linux", "windows"}):
+            cands, path = self.cands([_draft("PVTI_draftF1", body)], caps=caps)
+            self.assertEqual((cands, path), ([], set()), caps)
+
+    def test_a_live_story_lease_or_an_unfinished_run_on_the_item_keeps_it_in_the_story_flow(self):
+        cands, path = self.cands([_draft("PVTI_draftA1", self.BODY)],
+                                 leases=[("story-PVTI_draftA1", "h", False)])
+        self.assertEqual((cands, path), ([], set()))
+        r = statemod.RunDir("story-x-a", base=self.base)
+        r.create({"mode": "implement", "issue": None, "item_id": "PVTI_draftA1",
+                  "target": "PVTI_draftA1", "key": "story-PVTI_draftA1"})
+        cands, path = self.cands([_draft("PVTI_draftA1", self.BODY)])
+        self.assertEqual((cands, path), ([], set()))
+
+    def test_the_same_holds_as_an_issue(self):
+        cands, _ = self.cands([_draft("PVTI_draftA1", self.BODY)])
+        board = self.board("PVTI_draftA1")
+        recs = self.pf.compute_owner_start_recommendations
+        self.assertEqual(recs(cands, board, [], [], develop_broken=True)[0]["reason"], "develop_broken")
+        self.assertEqual(recs(cands, board, [], [], holders_unknown=True)[0]["reason"], "degraded")
+        self.assertEqual(recs(cands, board, [], [], limit=0)[0]["reason"], "owner_limit")
+        self.assertEqual(recs(cands, board, [], [], limit=self.pf.OWNER_LIMIT_INVALID)[0]["reason"],
+                         "owner_limit_invalid")
+        self.assertEqual(recs(cands, board, [], [], free_slots=1)[0]["reason"], "resources")
+        (rec,) = recs(cands, self.board("PVTI_draftA1", status="drafts"), [], [])
+        self.assertEqual((rec["reason"], rec["status"]), ("not_ready", "Draft"))
+        (rec,) = recs(cands, _board(), [], [])
+        self.assertEqual(rec["reason"], "no_project_item")
+
+    def test_dependencies_hold_a_draft_by_its_item_id(self):
+        drafts = [_draft("PVTI_draftG1", OWNER_FLOW + "\n## Dependencies\n- #77\n")]
+        parsed = self.parsed(*drafts)
+        cands, _ = self.pf.draft_owner_candidates(parsed, [], [], None)
+        holds = self.pf.owner_dependency_holds(cands, parsed, ({77: "OPEN"}, {}, {}))
+        self.assertEqual(list(holds), ["PVTI_draftG1"])
+        (rec,) = self.pf.compute_owner_start_recommendations(cands, self.board("PVTI_draftG1"), [], [],
+                                                             dependency_holds=holds)
+        self.assertEqual((rec["action"], rec["reason"], rec["blocked_by"]), ("hold", "dependency_open", [77]))
+        holds = self.pf.owner_dependency_holds(cands, parsed, ({77: "CLOSED"}, {}, {}))
+        (rec,) = self.pf.compute_owner_start_recommendations(cands, self.board("PVTI_draftG1"), [], [],
+                                                             dependency_holds=holds)
+        self.assertEqual(rec["action"], "start")
+        # a draft missing from the map is never a start
+        (rec,) = self.pf.compute_owner_start_recommendations(cands, self.board("PVTI_draftG1"), [], [],
+                                                             dependency_holds={})
+        self.assertEqual(rec["reason"], "dependency_unknown")
+
+    def test_a_draft_takes_a_start_place_after_the_issues(self):
+        cands, _ = self.cands([_draft("PVTI_draftA1", self.BODY)])
+        board = self.board("PVTI_draftA1")
+        board["ready"].append(_item(44))
+        recs = self.pf.compute_owner_start_recommendations(
+            [{"number": 44, "title": "issue 44", "kind": "issue"}] + cands, board, [], [], free_slots=2)
+        self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
+                         [(44, "start", "ready"), (None, "hold", "resources")])
+
+    def test_apply_owner_epics_lists_the_draft_and_its_owner_path(self):
+        out = {"epics_undecomposed": [], "pipeline_state": self.board("PVTI_draftA1", "PVTI_draftB1")}
+        parsed = self.parsed(_draft("PVTI_draftA1", self.BODY),
+                             _draft("PVTI_draftB1", "## Dependencies\nNone\n"))
+        os.environ["CFGMS_FSM_RUNS_DIR"] = str(self.base)
+        self.addCleanup(os.environ.pop, "CFGMS_FSM_RUNS_DIR", None)
+        self.pf._lease_list_rows = lambda: []
+        self.pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=parsed, prs=[], parents={},
+                                  dependencies=({}, {}, {}), fetch_comments=lambda *a: [])
+        self.assertEqual(out["owner_path_drafts"], ["PVTI_draftA1"])
+        self.assertEqual([(r["item_id"], r["action"]) for r in out["owner_start_recommendations"]],
+                         [("PVTI_draftA1", "start")])
+
+    def test_the_preflight_writes_nothing_to_github_for_a_draft(self):
+        """draft_owner_candidates and compute_owner_start_recommendations
+        make no call: any subprocess call fails the test."""
+        import subprocess as sp
+        real = sp.run
+
+        def boom(*a, **kw):
+            raise AssertionError(f"subprocess call: {a[:1]}")
+        sp.run = boom
+        self.addCleanup(setattr, sp, "run", real)
+        cands, _ = self.cands([_draft("PVTI_draftA1", self.BODY)])
+        self.pf.compute_owner_start_recommendations(cands, self.board("PVTI_draftA1"), [], [])
+
+
+class OwnerDraftStartCheck(unittest.TestCase):
+    """owner_draft_start_check: the decision `po-act.sh dispatch --draft`
+    takes after it holds the draft lease."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+
+    def item(self, **kw):
+        base = {"item_id": "PVTI_draftA1", "issue_num": None, "status": "Ready",
+                "title": "t", "body": OWNER_FLOW + "\n## Dependencies\nNone\n"}
+        base.update(kw)
+        return base
+
+    def test_decisions(self):
+        chk = self.pf.owner_draft_start_check
+        self.assertEqual(chk(self.item()), ("draft", ""))
+        self.assertEqual(chk(self.item(issue_num=812)), ("materialized", 812))
+        # an item that is already an issue gets the same rules (status, body)
+        self.assertEqual(chk(self.item(issue_num=812, status="In Progress")), ("refuse", "not_ready"))
+        self.assertEqual(chk(self.item(issue_num=812, body="")), ("refuse", "not_owner_flow"))
+        self.assertEqual(chk(self.item(issue_num=812, body=OWNER_FLOW + "<!--PRIVATE-SECURITY-DRAFT-->")),
+                         ("refuse", "private_security_draft"))
+        self.assertEqual(chk(self.item(body=OWNER_FLOW + "\n<!--   Private-Security-Draft\t-->\n")),
+                         ("refuse", "private_security_draft"))
+        self.assertEqual(chk(self.item(status="Draft")), ("refuse", "not_ready"))
+        self.assertEqual(chk(self.item(body="## Dependencies\nNone\n")), ("refuse", "not_owner_flow"))
+        self.assertEqual(chk(self.item(body=OWNER_FLOW + "<!-- private-security-draft -->")),
+                         ("refuse", "private_security_draft"))
+        self.assertEqual(chk(self.item(body=OWNER_FLOW + "\nParent epic: #9\n")),
+                         ("refuse", "draft_has_parent_epic"))
+        self.assertEqual(chk(self.item(body=OWNER_FLOW + "\n## Environment\nwindows\n")),
+                         ("refuse", "requires_env_windows"))
+        self.assertEqual(chk(None), ("refuse", "item_unreadable"))
+        self.assertEqual(chk({}), ("refuse", "item_unreadable"))
+        self.assertEqual(chk(self.item(issue_num="x")), ("refuse", "item_unreadable"))
+
+
 GH_FAKE = """#!/bin/sh
 # stands in for gh: the lease refs of pipeline-helper.sh lease-list
 if [ "$FAKE_GH_MODE" = fail ]; then echo "gh: HTTP 502" >&2; exit 1; fi

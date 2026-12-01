@@ -433,6 +433,118 @@ def _release_marker_actor_login(timeline_items):
 
 PARENT_EPIC_RE = re.compile(r"Parent epic:\s*#(\d+)", re.IGNORECASE)
 
+# Private drafts that an owner builds (ADR-015 `--defer`, EPIC-DESIGN.md §9,
+# "A private draft"). A Ready project draft with no issue number goes to an
+# owner only when its body carries OWNER_FLOW_MARKER; every other draft stays
+# in the story flow as before. Each marker is matched in any case and with any
+# spacing; fsm/outputs.py strip_reserved_markers removes both from owner
+# text, so an owner's follow-up draft cannot route itself to an owner.
+OWNER_FLOW_MARKER_RE = re.compile(r"<!--\s*owner-flow\s*-->", re.IGNORECASE)
+# A security-review draft that must stay private. The owner flow never
+# publishes one: the founder releases it (techlead) or builds it by hand.
+PRIVATE_SECURITY_MARKER_RE = re.compile(r"<!--\s*private-security-draft\s*-->", re.IGNORECASE)
+# Any parent-epic reference, read as widely as po-act.sh _item_parent_epic
+# reads it when it links a materialized draft under its epic: a draft with one
+# is a story under an epic, never an owner's own issue.
+DRAFT_PARENT_EPIC_RE = re.compile(r"parent epic[:#\s]*#?(\d+)", re.IGNORECASE)
+
+
+def owner_draft_hold(body, requires_env=None):
+    """None when a private draft whose body is `body` may go to an owner,
+    else the reason it may not:
+
+    - `not_owner_flow`: no `<!-- owner-flow -->` marker. The draft stays in
+      the story flow (the preflight does not list it).
+    - `private_security_draft`: a `<!-- private-security-draft -->` marker.
+      The founder decides; nothing in the owner flow publishes it.
+    - `draft_has_parent_epic`: the body names a parent epic.
+    - `requires_env_<env>`: the draft needs another environment than linux
+      (an owner container is a linux container).
+
+    Used by draft_owner_candidates and by `po-act.sh dispatch --draft`, so
+    the preflight and the start read one rule."""
+    body = body or ""
+    if not OWNER_FLOW_MARKER_RE.search(body):
+        return "not_owner_flow"
+    if PRIVATE_SECURITY_MARKER_RE.search(body):
+        return "private_security_draft"
+    if DRAFT_PARENT_EPIC_RE.search(body):
+        return "draft_has_parent_epic"
+    env = requires_env or detect_required_env(extract_section(body, "Environment"), None)
+    if env != DEFAULT_ENV:
+        return f"requires_env_{env}"
+    return None
+
+
+def owner_draft_start_check(item):
+    """The decision of `po-act.sh dispatch --draft <ITEM_ID>`, from the
+    item that project-queue.sh get-item returns, read AFTER the start holds
+    the `draft-<ITEM_ID>` lease. A tuple:
+
+    - ("materialized", N): the item already has issue N (an earlier start
+      converted it and stopped before its owner started, or a person did),
+      it is at Ready and its body passes owner_draft_hold. No second
+      conversion: the start goes on as `dispatch --epic N` (po-act.sh also
+      refuses it while a `story-<item>` lease is live).
+    - ("draft", ""): a private draft at Ready that an owner may build; the
+      start converts it after the dependency gate
+      (owner_draft_dependency_hold).
+    - ("refuse", reason): `item_unreadable`, `not_ready` (the item is not at
+      Ready), or an owner_draft_hold reason. The same rules for a draft and
+      for an item that is already an issue."""
+    if not isinstance(item, dict) or not item.get("item_id"):
+        return ("refuse", "item_unreadable")
+    n = item.get("issue_num")
+    if n is not None:
+        try:
+            n = int(n)
+        except (TypeError, ValueError):
+            return ("refuse", "item_unreadable")
+    if item.get("status") != "Ready":
+        return ("refuse", "not_ready")
+    hold = owner_draft_hold(item.get("body"))
+    if hold:
+        return ("refuse", hold)
+    return ("materialized", n) if n is not None else ("draft", "")
+
+
+def owner_draft_fingerprint(item):
+    """A digest of what a draft start publishes and decides on: the title,
+    the body, the status and the issue number of the item. po-act.sh
+    compares the digest of the decision read with one more read right before
+    the conversion; a change refuses (`draft_changed`)."""
+    import hashlib
+    item = item if isinstance(item, dict) else {}
+    data = json.dumps([item.get("title") or "", item.get("body") or "", item.get("status"),
+                       item.get("issue_num")], ensure_ascii=True)
+    return hashlib.sha256(data.encode("ascii")).hexdigest()
+
+
+def _pq_get_item_for_deps(item_id):
+    """project-queue.sh get-item for a `PVTI_...` dependency, through
+    _pq_script_path (CFGMS_TEST_PROJECT_QUEUE honoured). Raises on a failed
+    call, so resolve_dependency_states holds the dependent."""
+    res = subprocess.run([resolve_bash(), _pq_script_path(), "get-item", item_id],
+                         capture_output=True, text=True, encoding="utf-8", errors="replace",
+                         check=False, timeout=60)
+    if res.returncode != 0:
+        raise RuntimeError(f"get-item failed (rc={res.returncode})")
+    return json.loads(res.stdout)
+
+
+def owner_draft_dependency_hold(body, fetch_issues=None, get_item=None):
+    """None, or the hold of a private draft's `## Dependencies` for an
+    owner start: the preflight's own rule (owner_dependency_hold over
+    resolve_dependency_states), so `po-act.sh dispatch --draft` decides as
+    the owner start list does. A file-conflict dependency is no hold; a
+    `PVTI_...` draft dependency holds until its issue is closed or merged,
+    and one that cannot be resolved holds (dependency_unknown)."""
+    story = parse_story({"body": body or "", "number": None})
+    degraded = []
+    dep_states, draft_dep_states, dep_bodies = resolve_dependency_states(
+        [story], degraded, fetch_issues=fetch_issues, get_item=get_item or _pq_get_item_for_deps)
+    return owner_dependency_hold(None, story, dep_states, draft_dep_states, dep_bodies)
+
 
 def _normalize_status_check_rollup(rollup):
     """Flatten GraphQL statusCheckRollup.contexts into the REST-shaped list
@@ -1497,6 +1609,68 @@ def plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, c
     return candidates, owner_path
 
 
+def draft_owner_candidates(ready_parsed, runs, lease_rows, caps=None):
+    """The Ready private drafts (ADR-015 `--defer`: a project item with no
+    issue number) that an owner builds, EPIC-DESIGN.md §9 "A private draft".
+    Returns (candidates, owner_path): `candidates` for compute_owner_start_
+    recommendations, [{number: None, item_id, title, kind: "draft"}] plus a
+    `hold_reason` where one applies; `owner_path`, the item IDs that the
+    story dispatch must hold.
+
+    A draft is one when its parsed entry (main(): parse_story of the draft
+    body, with `owner_draft_hold` set from the body) passes these rules:
+
+    - its body carries `<!-- owner-flow -->` (owner_draft_hold
+      `not_owner_flow`): else it is no candidate and stays in the story
+      flow, which materializes it at its own dispatch (ADR-015).
+    - no live `story-<item>` lease and no unfinished FSM run works on the
+      item (the story flow has it).
+    - `private_security_draft` (the founder decides) and
+      `draft_has_parent_epic`: a `hold` entry, and held from the story
+      dispatch too (owner_path), whatever environment the draft needs.
+    - else it needs no other environment than linux and one of `caps`
+      (this host's; None: linux only): else it is no candidate and keeps
+      its story routing, as a plain issue does.
+
+    Nothing here writes to GitHub: the preflight reads the draft body from
+    the private board, and the body becomes public only when
+    `po-act.sh dispatch --draft` starts the owner."""
+    view = fsm_run_view(runs or [], lease_rows)
+    leased_items = live_story_lease_item_ids(lease_rows)
+    candidates, owner_path = [], set()
+    for st in ready_parsed or []:
+        iid = st.get("item_id") or None
+        if st.get("number") is not None or not iid:
+            continue
+        hold = st.get("owner_draft_hold", "not_owner_flow")
+        if hold == "not_owner_flow":
+            continue                   # an ordinary deferred story
+        if iid in leased_items or iid in view["item_ids"]:
+            continue                   # the story flow works on it
+        cand = {"number": None, "item_id": iid, "title": st.get("title", ""), "kind": "draft"}
+        if hold in ("private_security_draft", "draft_has_parent_epic"):
+            # Held from both paths whatever its environment: a story
+            # dispatch on another host would publish it as well.
+            candidates.append(dict(cand, hold_reason=hold))
+            owner_path.add(iid)
+            continue
+        env = st.get("requires_env", DEFAULT_ENV)
+        if (hold or "").startswith("requires_env_") or env != DEFAULT_ENV or (
+                caps is not None and env not in caps):
+            continue                   # not an owner container's environment
+        if hold:
+            cand["hold_reason"] = hold
+        candidates.append(cand)
+        owner_path.add(iid)
+    return candidates, owner_path
+
+
+def owner_candidate_key(e):
+    """The key of an owner-start candidate in the dependency and overlap
+    maps: its issue number, or the item ID of a private draft."""
+    return e.get("number") if e.get("number") is not None else e.get("item_id")
+
+
 def compute_owner_attention(out, runs, lease_rows, holders_unknown=False):
     """The epics that nobody is told about: [{number, run_id, run_status,
     run_state, why}], sorted by number, one entry for each epic. Only open
@@ -1645,10 +1819,17 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
                                         retry_states=None, develop_fix=None):
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
-    plain_issue_owner_candidates), sorted by number: {number, title, kind,
-    item_id, action, reason}. `kind` is "epic" (the `epic` label) or "issue"
-    (a plain issue: a feature or a bug fix). A `start` entry also has
-    `command`; a `not_ready` entry also has `status`.
+    plain_issue_owner_candidates; and the Ready private drafts of
+    draft_owner_candidates), sorted by number, the drafts last by item ID:
+    {number, title, kind, item_id, action, reason}. `kind` is "epic" (the
+    `epic` label), "issue" (a plain issue: a feature or a bug fix) or
+    "draft" (a private draft with the owner-flow marker: `number` is None,
+    its status is read from the board by item ID, the maps below are keyed
+    by item ID (owner_candidate_key), and the command is
+    `po-act.sh dispatch --draft <item_id>`, which makes the issue at the
+    start). A `start` entry also has `command`; a `not_ready` entry also
+    has `status`. A draft can also be held `private_security_draft` or
+    `draft_has_parent_epic` (draft_owner_candidates).
 
     The founder (through Reeve) sets an epic's project item to Ready when an
     owner may build the epic. An epic run sets the item to In Progress when
@@ -1696,7 +1877,10 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       titles with the prefix, or a title that names a broken develop in
       another form), those entries get `develop_broken_fix_unclear` with
       `develop_fix_detail`, and none starts. `develop_fix` None: every
-      entry gets `develop_broken`.
+      entry gets `develop_broken`. A private draft (kind "draft", no issue
+      number) is never the fix issue: it is held `develop_broken`, also
+      when its title has the prefix; the fix must be an issue so that the
+      pipeline's `internal` label vouches for it.
     - hold `degraded`: the run index or the lease list could not be read, so
       the number of epics that owners hold is not known.
     - hold `owner_limit_invalid`: `limit` is OWNER_LIMIT_INVALID
@@ -1717,39 +1901,48 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       also has `resources_detail` (capacity_hold_detail) when it is given.
     - else `start` (reason `ready`), with the launch command.
     """
-    by_num = {}
+    by_num, by_item = {}, {}
     for key, status in (("drafts", "Draft"), ("fix_cycle", "Fix"), ("in_progress", "In Progress"),
                         ("failed", "Failed"), ("blocked", "Blocked"), ("ready", "Ready")):
         for item in (pipeline_state or {}).get(key) or []:
             if item.get("number") is not None and item.get("item_id"):
                 by_num[item["number"]] = (status, item["item_id"])   # Ready is last: it wins
+            elif item.get("item_id"):
+                by_item[item["item_id"]] = (status, item["item_id"])  # a private draft
     in_use = len(active_owner_epics(runs, lease_rows))
     starts = 0
     recs = []
     # A Blocked item whose last run FAILED gets one automatic run: its
     # dependencies are checked by the run's PREPARE (no parsed Ready body).
+    # Keyed by issue number: a private draft (number None) has no run yet.
     retrying = {n for n, r in (retry_states or {}).items()
                 if r.get("action") == "retry" and by_num.get(n, (None, None))[0] == "Blocked"}
     if dependency_holds is not None and retrying:
         dependency_holds = {**dependency_holds, **{n: None for n in retrying}}
-    for e in sorted(epics or [], key=lambda e: e.get("number") or 0):
+    for e in sorted(epics or [], key=lambda e: (e.get("number") is None, e.get("number") or 0,
+                                                e.get("item_id") or "")):
         n = e.get("number")
-        status, item_id = by_num.get(n, (None, None))
+        draft = e.get("kind") == "draft"
+        key = owner_candidate_key(e)
+        if draft:
+            status, item_id = by_item.get(e.get("item_id"), (None, None))
+        else:
+            status, item_id = by_num.get(n, (None, None))
         rec = {"number": n, "title": e.get("title", ""), "kind": e.get("kind", "epic"),
-               "item_id": item_id, "action": "hold"}
-        if (file_overlaps or {}).get(n):
-            rec["file_overlap_with"] = list(file_overlaps[n])
+               "item_id": item_id if not draft else e.get("item_id"), "action": "hold"}
+        if (file_overlaps or {}).get(key):
+            rec["file_overlap_with"] = list(file_overlaps[key])
         if e.get("hold_reason"):
             rec["reason"] = e["hold_reason"]
         elif item_id is None:
             rec["reason"] = "no_project_item"
         elif status != "Ready" and n not in retrying:
             rec.update(reason="not_ready", status=status)
-            exhausted = (retry_states or {}).get(n) if status == "Blocked" else None
+            exhausted = (retry_states or {}).get(n) if status == "Blocked" and not draft else None
             if exhausted:
                 rec.update(reason="retry_exhausted", failed_runs=list(exhausted["failed_runs"]))
-        elif dependency_holds is not None and (n not in dependency_holds or dependency_holds[n]):
-            hold = dependency_holds.get(n) or {
+        elif dependency_holds is not None and (key not in dependency_holds or dependency_holds[key]):
+            hold = dependency_holds.get(key) or {
                 "reason": "dependency_unknown", "blocked_by": [],
                 "dependency_detail": "the dependencies of the issue were not evaluated"}
             rec.update(hold)
@@ -1769,7 +1962,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             in_use += 1
             starts += 1
             rec.update(action="start", reason="ready",
-                       command=f"po-act.sh dispatch --epic {n} --item-id {item_id}")
+                       command=(f"po-act.sh dispatch --draft {item_id}" if draft
+                                else f"po-act.sh dispatch --epic {n} --item-id {item_id}"))
         recs.append(rec)
     _mark_retry_and_fix(recs, retrying, retry_states, develop_fix if develop_broken else None)
     return recs
@@ -1830,10 +2024,23 @@ def owner_dependency_holds(candidates, ready_parsed, dependencies):
     A candidate with no parsed Ready item gets dependency_unknown (an item
     that is not Ready is held as not_ready before this reason is read)."""
     dep_states, draft_dep_states, dep_bodies = dependencies
-    parsed = {s.get("number"): s for s in ready_parsed or [] if s.get("number") is not None}
-    return {e.get("number"): owner_dependency_hold(e.get("number"), parsed.get(e.get("number")),
-                                                   dep_states, draft_dep_states, dep_bodies)
+    parsed = _parsed_by_candidate_key(ready_parsed)
+    return {owner_candidate_key(e): owner_dependency_hold(
+                e.get("number"), parsed.get(owner_candidate_key(e)),
+                dep_states, draft_dep_states, dep_bodies)
             for e in candidates}
+
+
+def _parsed_by_candidate_key(ready_parsed):
+    """The parsed Ready items by owner_candidate_key: issues by number,
+    private drafts by item ID."""
+    out = {}
+    for s in ready_parsed or []:
+        if s.get("number") is not None:
+            out[s["number"]] = s
+        elif s.get("item_id"):
+            out[s["item_id"]] = s
+    return out
 
 
 def owner_file_overlaps(candidates, ready_parsed, dependencies):
@@ -1841,12 +2048,12 @@ def owner_file_overlaps(candidates, ready_parsed, dependencies):
     file-conflict dependencies (owner_file_overlap): information for the
     entry's `file_overlap_with`, never a hold."""
     dep_states = dependencies[0]
-    parsed = {s.get("number"): s for s in ready_parsed or [] if s.get("number") is not None}
+    parsed = _parsed_by_candidate_key(ready_parsed)
     out = {}
     for e in candidates:
-        nums = owner_file_overlap(parsed.get(e.get("number")), dep_states)
+        nums = owner_file_overlap(parsed.get(owner_candidate_key(e)), dep_states)
         if nums:
-            out[e.get("number")] = nums
+            out[owner_candidate_key(e)] = nums
     return out
 
 
@@ -1859,7 +2066,10 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     out["owner_start_recommendations"] and out["owner_attention"]. The plain
     Ready issues among `ready_parsed` (plain_issue_owner_candidates, with
     `prs` and `parents`) are owner candidates too; their numbers go to
-    out["owner_path_issues"], which the story dispatch holds. `dependencies`
+    out["owner_path_issues"], which the story dispatch holds. So are the
+    Ready private drafts with the owner-flow marker
+    (draft_owner_candidates); their item IDs go to out["owner_path_drafts"],
+    which the story dispatch holds too. `dependencies`
     is (dep_states, draft_dep_states, dep_bodies) of
     resolve_dependency_states for `ready_parsed`; None reads them here.
     Returns (lease_rows, runs, active) for the other readers in main();
@@ -1869,6 +2079,9 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     lease_rows, runs, holders_unknown = load_owner_holders(degraded_reasons)
     plain, owner_path = plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, caps)
     out["owner_path_issues"] = sorted(owner_path)
+    drafts, draft_path = draft_owner_candidates(ready_parsed, runs, lease_rows, caps)
+    out["owner_path_drafts"] = sorted(draft_path)
+    plain = plain + drafts
     # An epic that an owner session builds has no stories and is not
     # "undecomposed": keep it away from the Planning Team.
     apply_owner_run_epics(out, runs, lease_rows)
@@ -3213,7 +3426,9 @@ def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, 
                 "number": num,
                 "item_id": item_id,
                 "action": "hold",
-                "reason": "issue goes to an owner (a plain issue with no parent: see owner_start_recommendations: po-act.sh dispatch --epic), never a story dispatch",
+                "reason": ("private draft goes to an owner (the owner-flow marker: see owner_start_recommendations: po-act.sh dispatch --draft), never a story dispatch"
+                           if num is None else
+                           "issue goes to an owner (a plain issue with no parent: see owner_start_recommendations: po-act.sh dispatch --epic), never a story dispatch"),
                 "owner_path": True,
             })
             continue
@@ -4648,6 +4863,10 @@ def main():
         if iid in draft_bodies:
             parsed = parse_story(draft_bodies[iid])
             parsed["item_id"] = iid
+            # A private draft that an owner builds (draft_owner_candidates).
+            # Only the reason is kept: the body stays out of the output.
+            parsed["owner_draft_hold"] = owner_draft_hold(draft_bodies[iid].get("body"),
+                                                          parsed.get("requires_env"))
             ready_parsed.append(parsed)
 
     in_progress_parsed = []
@@ -4819,8 +5038,10 @@ def main():
         out, code_health, degraded_reasons, ready_parsed=ready_parsed, prs=prs, parents=issue_parents,
         caps=caps, dependencies=(dep_states, draft_dep_states, {**story_bodies, **dep_bodies}))
     owner_path = set(out.get("owner_path_issues") or [])
+    owner_drafts = set(out.get("owner_path_drafts") or [])
     for st in ready_parsed:
-        if st.get("number") in owner_path:
+        if st.get("number") in owner_path or (
+                st.get("number") is None and st.get("item_id") in owner_drafts):
             st["owner_path"] = True
     out["dispatch_recommendations"] = compute_dispatch_recommendations(
         ready_parsed, active_parsed, dep_states, caps,

@@ -325,6 +325,26 @@ class BrokenDevelopUnit(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_a_private_draft_is_never_the_fix_and_stays_held(self):
+        """A draft has no issue number and no `internal` label yet: even with
+        the prefix it is no fix issue, and it never makes the fix unclear."""
+        draft = {"number": None, "item_id": "PVTI_draft1", "title": "[broken-develop] build", "kind": "draft"}
+        board = _board(ready=[7, 9])
+        board["ready"].append({"number": None, "title": "d", "item_id": "PVTI_draft1"})
+        fix, _ = self.recs([7, _epic(9, "[broken-develop] build"), draft], board)
+        self.assertEqual((fix["number"], fix["reason"]), (9, "one_fix"))
+        recs = self.pf.compute_owner_start_recommendations(
+            [_epic(7), _epic(9, "[broken-develop] build"), draft], board, [], [],
+            develop_broken=True, develop_fix=fix)
+        got = {(r["number"], r["item_id"]): (r["action"], r["reason"]) for r in recs}
+        self.assertEqual(got, {(7, "PVTI_item7"): ("hold", "develop_broken"),
+                               (9, "PVTI_item9"): ("start", "ready"),
+                               (None, "PVTI_draft1"): ("hold", "develop_broken")})
+        # develop healthy: the draft starts on its own path
+        recs = self.pf.compute_owner_start_recommendations([draft], board, [], [], develop_broken=False)
+        self.assertEqual((recs[0]["action"], recs[0]["command"]),
+                         ("start", "po-act.sh dispatch --draft PVTI_draft1"))
+
     def test_without_develop_fix_every_entry_is_develop_broken_as_before(self):
         recs = self.pf.compute_owner_start_recommendations(
             [_epic(9, "[broken-develop] build")], _board(ready=[9]), [], [], develop_broken=True)

@@ -46,6 +46,8 @@ FORGED = [
     "<!-- private-security-draft -->",
     "\t<!--PRIVATE-SECURITY-DRAFT   -->",
     "<!-- Private-Security-Draft-->",
+    "<!-- owner-flow -->",
+    "<!--OWNER-FLOW\t-->",
 ]
 
 
@@ -57,7 +59,7 @@ class TestStripReservedMarkers(unittest.TestCase):
         for m in FORGED:
             with self.subTest(marker=m):
                 out = outputs.strip_reserved_markers(f"{m}\nreal text\n")
-                self.assertNotRegex(out.lower(), r"owner-followup|private-security-draft")
+                self.assertNotRegex(out.lower(), r"owner-followup|private-security-draft|owner-flow")
                 self.assertIn("real text", out)
 
     def test_marker_inside_a_line_is_removed(self):
@@ -90,7 +92,7 @@ class TestParseFollowups(unittest.TestCase):
                 self.assertEqual(len(fups), 1)
                 for field in ("title", "body"):
                     self.assertNotRegex(fups[0][field].lower(),
-                                        r"owner-followup|private-security-draft")
+                                        r"owner-followup|private-security-draft|owner-flow")
                 self.assertEqual(fups[0]["body"], "Body text")
 
     def test_strip_is_applied_even_if_sanitize_keeps_comments(self):
@@ -103,7 +105,7 @@ class TestParseFollowups(unittest.TestCase):
         self.addCleanup(setattr, outputs, "sanitize", real)
         data = json.dumps([{"title": "<!--OWNER-FOLLOWUP--> T",
                             "body": "<!-- owner-followup -->\n<!-- private-security-draft -->\n"
-                                    "<!-- note -->\nBody"}])
+                                    "<!-- Owner-Flow -->\n<!-- note -->\nBody"}])
         fups, _ = outputs.parse_followups(data, epic=7)
         self.assertEqual(fups[0]["title"], "T")
         self.assertEqual(fups[0]["body"], "<!-- note -->\nBody")
