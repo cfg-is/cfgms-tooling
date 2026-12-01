@@ -82,6 +82,14 @@ Strict filing (safe to allow by prefix — no argument can widen what they do):
                                                  and end in .md; it is read once into a private copy that
                                                  is checked and published; known token shapes are refused;
                                                  refused when CFGMS_AUTONOMOUS is set (not empty/0/false/no).
+  file-adr <title> <body_file>                   File the ADR issue that adr-publish.sh reads: a locked
+                                                 `internal` issue, no `story`/`bug` label, no project item.
+                                                 The body's adr-publish block passes adr_publish.py
+                                                 parse_block and the title has no closing keyword before
+                                                 the create; the body is sent byte for byte; the filed issue
+                                                 is read back and checked with check_issue. Same body_file,
+                                                 token and CFGMS_AUTONOMOUS rules as file-fix. Prints
+                                                 CREATED_ADR_ISSUE:<n>:<url> and ADR_CHECKED:#<n>:<path>:<sha256>.
 
 Protected-path filing (NEVER allow by a settings rule — a person must answer the prompt):
   file-fix-protected <title> <body_file> [--cap <tag>]...
@@ -1033,6 +1041,112 @@ SPLICE_EOF
         exit 1
       fi
     fi
+    ;;
+
+  file-adr)
+    # File the issue that scripts/adr-publish.sh reads (README "ADR publish"):
+    # a locked `internal` issue with one adr-publish block, filed by Reeve's
+    # GitHub App. Not a story and not a fix: no `story` / `bug` label, no
+    # project item, so no board status the Draft drain, the Tech Lead or the
+    # owner start reads (the preflight also holds any item whose body holds an
+    # adr-publish marker: reason adr_publish_issue). The block is checked
+    # with adr_publish.py itself (parse_block, CLOSING_RE) before anything is
+    # sent, and the filed issue is read back and checked with
+    # adr_publish.check_issue and parse_block after.
+    if [ $# -ne 2 ]; then
+      echo "ERROR: file-adr refused — takes exactly 2 arguments, got $#"
+      echo "Usage: file-adr <title> <body_file>"
+      exit 1
+    fi
+    # No rule names Reeve's container (it runs with CFGMS_AUTONOMOUS unset,
+    # as file-fix needs): the refusal is the same as the other strict verbs.
+    strict_refuse_autonomous file-adr || exit 1
+    title="$1"
+    body_file="$2"
+    strict_check_title file-adr "$title" || exit 1
+    strict_stage_body file-adr "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
+    adr_check() {  # adr_check pre|post <args>: adr_publish.py rules, one import
+      ADR_SCRIPTS="$STRICT_SCRIPT_DIR" python3 -I -c '
+import os, sys
+sys.dont_write_bytecode = True
+sys.path.insert(0, os.environ["ADR_SCRIPTS"])
+import adr_publish as ap
+mode = sys.argv[1]
+try:
+    with open(sys.argv[2], "rb") as f:
+        raw = f.read()
+    try:
+        body = raw.decode("utf-8")
+    except UnicodeDecodeError:
+        raise ap.Refusal("not_utf8", "the body is not valid UTF-8")
+    if mode == "pre":
+        if ap.CLOSING_RE.search(sys.argv[3]):
+            raise ap.Refusal("title_closing_keyword", "the issue title holds a closing keyword")
+        block = ap.parse_block(body)
+        print("ADR_BLOCK:%s:%s" % (block["path"], block["sha256"]))
+    else:
+        issue = ap.read_issue(int(sys.argv[3]))
+        ap.check_issue(issue)
+        live = issue.get("body")
+        if not isinstance(live, str) or live.encode("utf-8") != raw:
+            raise ap.Refusal("body_differs", "the filed body is not byte for byte the body file")
+        block = ap.parse_block(live)
+        print("ADR_CHECKED:#%s:%s:%s" % (sys.argv[3], block["path"], block["sha256"]))
+except ap.Refusal as r:
+    print("%s:%s %s" % (mode, r.reason, ap._clean(r.detail)))
+    sys.exit(1)
+' "$@"
+    }
+    if ! pre_out=$(adr_check pre "$body_copy" "$title" 2>&1); then
+      echo "ERROR: file-adr refused — the adr-publish block check failed (nothing was created): ${pre_out}"
+      exit 1
+    fi
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+
+    # One REST call makes the issue with its `internal` label. The payload
+    # is JSON from the private copy, so the body is sent byte for byte.
+    payload=$(mktemp) || { echo "ERROR: file-adr — cannot make a temp file"; exit 1; }
+    chmod 600 "$payload"
+    trap 'strict_cleanup_copy; rm -f -- "$payload"' EXIT
+    if ! python3 -I -c '
+import json, sys
+with open(sys.argv[2], "rb") as f:
+    body = f.read().decode("utf-8")
+with open(sys.argv[3], "w", encoding="utf-8") as out:
+    json.dump({"title": sys.argv[1], "body": body, "labels": ["internal"]}, out)
+' "$title" "$body_copy" "$payload"; then
+      echo "ERROR: file-adr — could not build the request (nothing was created)"
+      exit 1
+    fi
+    if ! create_out=$(gh api --method POST "repos/${REPO}/issues" --input "$payload"); then
+      echo "ERROR: file-adr — the issue create call failed for ${REPO}"
+      exit 1
+    fi
+    read -r issue_num issue_node issue_url < <(printf '%s' "$create_out" | python3 -I -c '
+import json, sys
+d = json.load(sys.stdin)
+print(int(d["number"]), d["node_id"], d["html_url"])
+' 2>/dev/null) || true
+    if ! [[ "${issue_num:-}" =~ ^[1-9][0-9]*$ ]] || [ -z "${issue_node:-}" ]; then
+      echo "ERROR: file-adr — the create output has no issue number; an issue may exist UNLOCKED in ${REPO}"
+      exit 1
+    fi
+    adr_lock() {
+      gh api graphql \
+        -f query='mutation($l: ID!) { lockLockable(input: {lockableId: $l}) { clientMutationId } }' \
+        -f l="$issue_node" >/dev/null
+    }
+    if ! adr_lock && ! { sleep 2; adr_lock; }; then
+      echo "ERROR: file-adr — created #${issue_num} but could not lock it (2 attempts). The issue exists UNLOCKED: ${issue_url}"
+      exit 1
+    fi
+    if ! post_out=$(adr_check post "$body_copy" "$issue_num" 2>&1); then
+      echo "ERROR: file-adr — #${issue_num} exists but adr-publish.sh would refuse it: ${post_out}"
+      exit 1
+    fi
+    echo "CREATED_ADR_ISSUE:${issue_num}:${issue_url}"
+    printf '%s\n' "$post_out"
     ;;
 
   approve-protected|protected-status)
