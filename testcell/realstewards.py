@@ -83,6 +83,18 @@ _ID_PREFIX_RE = re.compile(r"steward-[A-Za-z0-9-]*")
 _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 # Only well-formed SGR (colours, bold) is removed as a sequence; see clean_detail.
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+ESC = chr(27)
+# What withholds the detail once the colour sequences are gone: ESC, or any C1
+# control character (U+0080 to U+009F), among them the 8-bit CSI (U+009B), OSC
+# (U+009D) and ST (U+009C), which start and end sequences without an ESC.
+# U+FFFD is what run_cli puts in place of a byte that is not UTF-8 (a raw 0x9B,
+# say), so it withholds too.
+_WITHHOLD_RE = re.compile("[" + ESC + chr(0x80) + "-" + chr(0x9F) + chr(0xFFFD) + "]")
+# At most this many SGR-removal passes (nested sequences need more than one; the
+# bound keeps a deeply nested input from taking quadratic time).
+SGR_PASSES = 8
+# The whole detail when controller text holds a control sequence other than SGR.
+DETAIL_WITHHELD = "(withheld: the text held terminal control sequences other than colours)"
 # clean_detail works on at most this many characters of controller text.
 INPUT_MAX = 64 * 1024
 # What clean_detail keeps: printable ASCII and the ASCII space; everything else goes.
@@ -146,10 +158,16 @@ def clean_detail(text, declared: set[str]) -> str:
     0. The text is clipped to INPUT_MAX (64 KiB) characters, so the work below is
        bounded however much the controller CLI wrote.
     1. Well-formed SGR sequences (ESC "[" digits and semicolons "m": colours and
-       bold) are removed. Nothing else is parsed as an escape: a looser pattern
-       could take "steward-" as the end of a sequence and leave the ID body
-       behind. Any other escape loses its ESC in step 2 and its visible
-       characters go through the redaction in step 3 like any other text.
+       bold) are removed, again and again until none is left (removing one can
+       complete another around it), for at most SGR_PASSES passes. If an ESC or
+       any C1 control character (U+0080 to U+009F: the 8-bit CSI, OSC and ST
+       among them) or U+FFFD (what run_cli puts for a byte that is not UTF-8)
+       is still left after that (any other control sequence: cursor
+       movement, a title, a malformed or unterminated one), the whole text is withheld and
+       the detail is the fixed text DETAIL_WITHHELD. Parsing those sequences
+       cannot be made safe: removing one too eagerly can take the "s" of
+       "steward-" as its final byte, and leaving its visible part can put a
+       space inside an ID. Either way part of an ID would show.
     2. Every character other than printable ASCII (U+0021 to U+007E) and the ASCII
        space is deleted: control characters (newline and tab included), and all
        non-ASCII text, such as other spaces, zero-width and combining characters,
@@ -164,10 +182,29 @@ def clean_detail(text, declared: set[str]) -> str:
        with it: over-redaction is the safe side.
     4. Runs of spaces are collapsed, and the text is clipped to DETAIL_MAX
        characters."""
-    text = _NOT_PRINTABLE_ASCII_RE.sub("", _SGR_RE.sub("", str(text)[:INPUT_MAX]))
+    text = terminal_safe(text)
+    if text == DETAIL_WITHHELD:
+        return text
     text = " ".join(_redact_word(w, declared) for w in text.split(" "))
     text = " ".join(text.split())
     return text[:DETAIL_MAX]
+
+
+def terminal_safe(text) -> str:
+    """Steps 0 to 2 of clean_detail, and the space collapse, without the steward
+    ID redaction: the text clipped to INPUT_MAX, colour sequences removed, the
+    whole text replaced by DETAIL_WITHHELD when an ESC, a C1 control or U+FFFD
+    is left, then only printable ASCII and single spaces. The load driver puts
+    every controller CLI output it records through this (load/driver.py _clip)."""
+    text = ("" if text is None else str(text))[:INPUT_MAX]
+    for _ in range(SGR_PASSES):
+        stripped = _SGR_RE.sub("", text)
+        if stripped == text:
+            break
+        text = stripped
+    if _WITHHOLD_RE.search(text):
+        return DETAIL_WITHHELD
+    return " ".join(_NOT_PRINTABLE_ASCII_RE.sub("", text).split())
 
 
 def _word(value) -> str | None:

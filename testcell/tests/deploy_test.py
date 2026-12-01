@@ -396,7 +396,7 @@ class StewardsTest(Base):
 
     def test_per_entry_error_text_is_absent_from_the_alert(self):
         failed = {"key": f"vhost-secret-2#{B}", "success": False,
-                  "error": "API request failed: 500 tenant root/msp-a \x1b[2J"}
+                  "error": "API request failed: 500 tenant root/msp-a \x1b[1m"}   # a colour: removed, text kept
         testcell.CLI_RUNNER = FakeController.entries(entry(A), failed, rc=1, stderr="Error: x")
         rc, out, _ = self.run_cli("deploy", "stewards", "--composition", str(self.comp),
                                   "--revision", REV, "--alert")
@@ -431,6 +431,41 @@ class StewardsTest(Base):
         rc, rep, _ = self.check(ctl)
         self.assertEqual(sorted(self.down(rep)), [A, B])
         self.assertTrue(all("unknown" in d["reason"] for d in rep["down"]))
+
+    def byte_controller(self, name, stdout=b"", stderr=b"", rc=1):
+        """A runner that starts a real child process writing these raw bytes, called
+        with the same keyword arguments run_cli passes (so the decoding is real).
+        Each controller has its own script file, named by name, so building a
+        second one does not overwrite the first."""
+        script = self.d / f"emit_{name}.py"
+        script.write_text(
+            "import sys\n"
+            f"sys.stdout.buffer.write(bytes({list(stdout)}))\n"
+            f"sys.stderr.buffer.write(bytes({list(stderr)}))\n"
+            f"sys.exit({rc})\n", encoding="utf-8")
+
+        def run(args, **kw):
+            env = dict(kw.pop("env") or {})
+            env.setdefault("SYSTEMROOT", os.environ.get("SYSTEMROOT", ""))   # Windows needs it to start Python
+            return subprocess.run([sys.executable, "-I", str(script)], env=env, **kw)
+        return run
+
+    def test_raw_8bit_control_byte_from_the_cli_is_withheld_not_a_crash(self):
+        raw = b"Error: lost steward-9" + bytes([0x9B]) + b"1 q99-zzz\n"
+        for name, ctl in (
+                ("stderr", self.byte_controller("stderr", stderr=raw)),
+                ("per-entry error in stdout", self.byte_controller(
+                    "stdout", stdout=b'[{"key": "h#' + B.encode() + b'", "success": false, "error": "x '
+                           + bytes([0x9B]) + b'1 q99-zzz"}]', stderr=b"Error: x\n"))):
+            with self.subTest(name):
+                testcell.CLI_RUNNER = ctl
+                rc, out, err = self.run_cli("deploy", "stewards", "--composition", str(self.comp),
+                                            "--revision", REV)
+                self.assertEqual(rc, 0, err)      # measure: a clean FAIL report, no traceback
+                self.assertNotIn("Traceback", out + err)
+                self.assertTrue(out.startswith("FAIL"), out)
+                self.assertIn(realstewards.DETAIL_WITHHELD, out)
+                self.assertNotIn("99-zzz", out)
 
     def test_controller_unreachable_fails_closed(self):
         ctl = FakeController(rc=1, stderr="Error: failed to create API client: dial tcp: connection refused")
@@ -598,7 +633,9 @@ class StewardsTest(Base):
 
 class CleanDetailTest(unittest.TestCase):
     def test_an_undeclared_id_split_by_a_control_character_is_redacted_whole(self):
-        for raw in ("failed for steward-\nzzz-secret", "failed for steward-9\x1b99-zzz",
+        # (A lone ESC inside an ID withholds the whole text instead; see
+        # test_control_sequences_other_than_colours_withhold_the_text.)
+        for raw in ("failed for steward-\nzzz-secret",
                     "failed for steward-999\x00-zzz", f"failed for {UNDECLARED}"):
             out = realstewards.clean_detail(raw, {A})
             self.assertNotIn("zzz", out, raw)
@@ -662,15 +699,46 @@ class CleanDetailTest(unittest.TestCase):
         self.assertEqual(out, "bad text")
         out.encode("utf-8")
 
-    def test_an_escape_sequence_cannot_eat_the_steward_prefix(self):
+    def test_control_sequences_other_than_colours_withhold_the_text(self):
         esc, bel = chr(27), chr(7)
-        for raw in (esc + "[steward-999-zzz", "err " + esc + "[1;steward-999-zzz",
-                    esc + "]0;steward-" + bel + "999-zzz"):
-            with self.subTest(raw=repr(raw)):
+        cases = {
+            # an eager CSI parse would take the "s" of "steward-" as its final byte
+            "CSI before the prefix": esc + "[steward-999-zzz",
+            "CSI with parameters before the prefix": "err " + esc + "[1;steward-999-zzz",
+            "OSC with BEL inside the ID": esc + "]0;steward-" + bel + "999-zzz",
+            # leaving the sequence's visible part would put a space inside the ID
+            "CSI with an intermediate space": "steward-" + esc + "[ m999-zzz",
+            "OSC title with a space": "steward-" + esc + "]0;a b" + bel + "999-zzz",
+            "unterminated OSC": "steward-" + esc + "]0;a b999-zzz",
+            "lone ESC inside the ID": "failed for steward-9" + esc + "99-zzz",
+            "cursor movement": "moved " + esc + "[2Aup",
+            # U+FFFD: what run_cli decodes a raw non-UTF-8 byte (0x9B) to
+            "replacement character": "steward-9" + chr(0xFFFD) + "1 q99-zzz",
+            # 8-bit C1 introducers: no ESC at all
+            "8-bit CSI with a space": "steward-9" + chr(0x9B) + "1 q99-zzz",
+            "8-bit OSC title with a space, ST": "steward-9" + chr(0x9D) + "0;a b" + chr(0x9C) + "99-zzz",
+            "lone C1 control (NEL)": "steward-9" + chr(0x85) + "99-zzz",
+        }
+        for name, raw in cases.items():
+            with self.subTest(name):
                 out = realstewards.clean_detail(raw, {A})
-                self.assertNotIn("999-zzz", out)
-                self.assertNotIn("teward-999", out)
-                self.assertIn("steward-<undeclared>", out)
+                self.assertEqual(out, realstewards.DETAIL_WITHHELD)
+                self.assertNotIn("999", out)
+                self.assertNotIn("zzz", out)
+        self.assertLessEqual(len(realstewards.DETAIL_WITHHELD), realstewards.DETAIL_MAX)
+
+    def test_nested_colour_sequences_are_removed_until_none_is_left(self):
+        esc = chr(27)
+        # Removing the inner ESC[0m completes the outer ESC[m around it.
+        out = realstewards.clean_detail("ste" + esc + "[" + esc + "[0mmward-999-zzz", set())
+        self.assertEqual(out, "steward-<undeclared>")
+        def nested(depth):   # depth SGR sequences, each completed by removing the one inside it
+            return "ste" + (esc + "[") * depth + "0m" + "m" * (depth - 1) + "ward-999-zzz"
+        deep = nested(realstewards.SGR_PASSES)
+        self.assertEqual(realstewards.clean_detail(deep, set()), "steward-<undeclared>")
+        # Deeper than SGR_PASSES: an ESC is left, so the text is withheld, never shown half-cleaned.
+        too_deep = nested(realstewards.SGR_PASSES + 1)
+        self.assertEqual(realstewards.clean_detail(too_deep, set()), realstewards.DETAIL_WITHHELD)
 
     def test_colour_sequences_are_still_removed(self):
         esc = chr(27)
@@ -694,18 +762,26 @@ class CleanDetailTest(unittest.TestCase):
     def test_a_megabyte_of_declared_ids_is_cleaned_quickly(self):
         text = "steward-a," * 100_000          # 1 MB in one word, every ID declared
         self.assertEqual(len(text), 1_000_000)
-        t0 = time.monotonic()
         out = realstewards.clean_detail(text, {"steward-a"})
-        elapsed = time.monotonic() - t0
-        self.assertLess(elapsed, 0.5)
         self.assertLessEqual(len(out), realstewards.DETAIL_MAX)
         self.assertTrue(out.startswith("steward-a,steward-a,"), out[:40])
-        # The scan itself is linear, not only bounded by the input clip: a word
-        # re-sliced on every ID would take seconds here.
-        t0 = time.monotonic()
-        word = realstewards._redact_word(text, {"steward-a"})
-        self.assertLess(time.monotonic() - t0, 0.5)
-        self.assertEqual(word, text)
+        # The scan itself is linear, not only bounded by the input clip. No
+        # wall-clock limit (a loaded runner would flake): 16x the input (4 MB
+        # against 250 kB) must take under 32x the time. Linear is about 16x; a
+        # word re-sliced on every ID (quadratic) is about 256x. Small and large
+        # runs alternate, so a burst of load hits both sizes, and the fastest
+        # of 7 runs of each counts.
+        small_word, large_word = "steward-a," * 25_000, "steward-a," * 400_000
+
+        def timed(word):
+            t0 = time.perf_counter()
+            self.assertEqual(realstewards._redact_word(word, {"steward-a"}), word)
+            return time.perf_counter() - t0
+        small = large = float("inf")
+        for _ in range(7):
+            small = min(small, timed(small_word))
+            large = min(large, timed(large_word))
+        self.assertLess(large, 32 * small, f"{small:.4f}s for 250 kB, {large:.4f}s for 4 MB")
 
     def test_input_is_clipped_before_cleaning(self):
         self.assertEqual(realstewards.INPUT_MAX, 64 * 1024)
@@ -714,6 +790,8 @@ class CleanDetailTest(unittest.TestCase):
         head = "x" * realstewards.INPUT_MAX
         self.assertEqual(realstewards.clean_detail(head + " steward-999-zzz", set()),
                          "x" * realstewards.DETAIL_MAX)
+        # Pins the clip itself: only spaces survive it, so the detail is empty.
+        self.assertEqual(realstewards.clean_detail(" " * realstewards.INPUT_MAX + "tail", set()), "")
 
     def test_a_declared_id_and_plain_text_pass_through(self):
         self.assertEqual(realstewards.clean_detail(f"lost {A} now", {A}), f"lost {A} now")

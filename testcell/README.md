@@ -104,8 +104,11 @@ Parameter values are checked before substitution:
 
 A `load` query also carries `worse` (`higher` or `lower`), `tolerance`
 (`{"ratio": r, "absolute": a}`) and, optionally, `each`
-(`{"<param>": [values...]}`). The catalog check refuses a load query without
-`worse` and `tolerance`, and refuses these fields on other kinds. A query with
+(`{"<param>": [values...]}`) and `buckets` (the histogram's finite bucket
+upper bounds, ascending, as the product registers them; every
+`histogram_quantile` load query declares them). The catalog check refuses a
+load query without `worse` and `tolerance`, and refuses these fields on other
+kinds. A query with
 `each` reads one series per value, so `queries eval` needs that value as
 `--param`, for example `--param command_type=sync_config`; the load compare
 (`load/driver.py compare`) runs every value.
@@ -209,9 +212,23 @@ deploy gate uses this check for the real stewards.
 - **Controller text.** The check's errors and reasons are fixed text (for example
   "controller status call failed (exit 1)"). Controller stderr and per-steward
   error strings, which can carry tenant paths and host names, appear only in the
-  human report as `controller said: ...`, with escape sequences and control
-  characters stripped, undeclared steward IDs replaced and the text clipped to 200
-  characters. They never go into an alert's title or evidence.
+  human report as `controller said: ...`. They never go into an alert's title or
+  evidence. The text is cleaned in this order (`realstewards.clean_detail`):
+  1. It is cut to its first 64 KiB.
+  2. Colour sequences (`ESC [` digits and `;` then `m`) are removed, repeatedly,
+     until none is left, for up to 8 passes.
+  3. If an ESC (U+001B), any C1 control character (U+0080 to U+009F, which
+     includes the 8-bit CSI U+009B, OSC U+009D and ST U+009C) or U+FFFD is still
+     there, the whole text is replaced by a fixed "withheld" note. The CLI's
+     output is decoded as UTF-8 with each undecodable byte (a raw 0x9B, say)
+     replaced by U+FFFD, so raw 8-bit controls are withheld too and never crash
+     the check.
+  4. Every character that is not printable ASCII or a space is deleted. That
+     includes newlines, tabs and all non-ASCII text.
+  5. In each space-separated word, the first steward ID that is not declared, and
+     the rest of that word, become `steward-<undeclared>`.
+  6. Runs of spaces become one space, and leading and trailing spaces go.
+  7. The text is cut to 200 characters.
 - **Modes.** `measure` never blocks (exit 0) and its alert is capped at
   `warning`; `enforce` blocks (exit 1) and may page. `--alert` raises one alert in
   the sink naming the down stewards and the revision (`--revision`, default the
@@ -328,20 +345,63 @@ memory, and appends one line per series (17 today). The measured cost is in
   start time") or a future one ("start time is in the future", a clock that
   went backwards) is never mature. The not-mature reason is the only reason
   line for those series.
-- **Reference.** For each series, the reference is the newest usable record of
-  a revision other than the current one. A record is usable when it has a
+- **Reference.** For each series, the reference revision is the revision other
+  than the current one with the newest usable record. The reference value is
+  the median of that revision's last 12 usable values (one per load cycle), not
+  its newest value alone. A record is usable when it has a
   finite value, no error, was not recorded with the kill switch engaged, was
   not itself a regression (`regression: true`, until `testcell baseline accept`
   clears it), and its revision is not in the deploy state's no-retry record. So
   one more deploy never clears a regression. A `+Inf` value
   (`histogram_quantile` above the top bucket) is never a reference: its
   allowance would be infinite and hide every later regression.
-- **Regression.** A change in the query's `worse` direction of more than
-  `max(tolerance.absolute, tolerance.ratio * |reference|)`. A change of exactly
-  that amount is not a regression; the comparison allows a relative slack of
-  1e-9 so float rounding does not turn the edge into one. The absolute floor
-  keeps a zero or small reference from turning noise into regressions. A
-  `+Inf` current value in the worse direction is a regression.
+- **Regression.** A change in the query's `worse` direction of more than the
+  allowance:
+
+  `max(tolerance.absolute, tolerance.ratio * |reference|, noise)`
+
+  - `noise` is the larger of two parts:
+    - **spread:** the larger of 2 x the median absolute deviation and the
+      interquartile range (Q3 - Q1) of the reference revision's last 12 usable
+      values. Each quartile is found by linear interpolation at position
+      p x (n - 1) of the sorted values (Python's `statistics.quantiles` with
+      `method="inclusive"`). One outlier among the values widens neither, as it
+      would widen largest minus smallest. The IQR gives a two-level series (seven
+      1s and five 5s, MAD 0) a spread of 4, but the cap below still limits the
+      allowance to 0.9. So a current 5 against that series' median of 1 is
+      flagged, although the reference itself read 5 in 5 of its 12 cycles. This
+      is a known false flag. cfgms-tooling #109, which requires a regression to
+      persist across windows, addresses it, and `enforce` is refused until then.
+    - **bucket:** for a query with `buckets`, the width of the histogram bucket
+      that holds the reference value, capped at 0.5 x |reference|. Adjacent bucket
+      bounds differ 2 to 3 times, so an uncapped width would always reach the cap
+      below and let nothing short of about 1.9x through.
+  - `noise` is capped at 0.9 x |reference| when `worse` is `higher`, and at
+    0.45 x |reference| when it is `lower`. So a doubling, or a halving, is always
+    more than the noise part. Only a configured tolerance of that size could hide
+    it.
+  - A change of exactly the allowance is not a regression. The comparison allows a
+    relative slack of 1e-9, so float rounding does not turn the edge into one.
+  - The absolute floor keeps a zero or small reference from turning noise into
+    regressions.
+  - A `+Inf` current value in the worse direction is a regression.
+  - Each `LOAD SERIES` line prints the allowance and both noise parts
+    (`noise spread=..., bucket=...`). When the reference value is a median of
+    more than one value, the line says `median of N values` and gives the newest
+    record's time. The PromQL, `at` and `ts` kept with a comparison are that
+    newest record's.
+
+  What this does with what the lab saw:
+  - **sync_dna completion p95,** which ranged 2.8 to 6.5 s over 12 hours on one
+    unchanged build. The median is 4.28 s and the spread 1.08 s (2 x MAD; the
+    IQR is 0.885 s). The bucket
+    (2.5, 5] gives 2.14 s once capped. So the allowance is 2.14 s:
+    - the next build's 6.35 s is not flagged;
+    - the old build's own high of 6.52 s would be.
+  - **A stewards-route API p95** went from 0.093 s to 0.145 s. The 0.1 s bound
+    lies between the two values. The reference's bucket (0.05, 0.1] gives 0.0465 s
+    and the absolute floor 0.05 s, so the 0.052 s step is flagged.
+  - **Any step of 1.9x is flagged,** for example 0.09 to 0.17 s or 61 to 115 s.
 - **No previous baseline.** Status `no_baseline`. The value is recorded and
   becomes the reference for the next revision. No alert.
 - **No data, never had data.** Status `no_data`. Recorded with `value: null`,
@@ -392,8 +452,11 @@ memory, and appends one line per series (17 today). The measured cost is in
     baseline (for example a typo in `query_params.job`).
 - Otherwise **ok**.
 
-With the composition's `load.prometheus_compare` set to `enforce`, the driver
-exits 3 for regression, 4 for insufficient and 0 for ok, after folding in its
+`load.prometheus_compare` `enforce` is refused at load until series
+regressions must persist across windows (cfgms-tooling #109). The driver exits 2
+and names #109. What follows describes `enforce` once #109 lands. With the
+composition's `load.prometheus_compare` set to `enforce`, the driver exits 3 for
+regression, 4 for insufficient and 0 for ok, after folding in its
 step verdict: any regression wins, then any insufficient. With `measure`, this
 verdict is printed and the values are recorded, but the exit code is the step
 verdict's alone and no load-query alert is raised. With `off` (the default), the load queries are not run.
@@ -418,8 +481,9 @@ that first appears while the pair's alert is open is printed by the compare
 but not added to the open alert.
 
 Load alerts are warnings in both modes; the cell's `mode` does not change
-them. The shipped tolerances are first guesses; tune them from the spread of
-real baselines.
+them. The shipped tolerances are first guesses. The noise part of the allowance
+(see Regression above) already follows the reference revision's own spread and
+the histogram's bucket widths.
 
 ### Drift
 
