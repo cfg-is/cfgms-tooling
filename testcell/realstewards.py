@@ -53,8 +53,8 @@ fresh, and max_heartbeat_age is capped at MAX_HEARTBEAT_AGE_CAP_S (3600 s).
 Controller text (stderr, per-entry error strings) can carry tenant paths, host
 names and control characters. It never goes into an alert: the check's errors and
 reasons are fixed text, and the controller text is kept apart as "detail" for the
-human report, with escape sequences and control characters stripped, undeclared
-steward IDs replaced, and clipped to DETAIL_MAX (200) characters.
+human report, cut down to printable ASCII, with undeclared steward IDs replaced,
+and clipped to DETAIL_MAX (200) characters (clean_detail says exactly how).
 """
 
 from __future__ import annotations
@@ -62,7 +62,6 @@ from __future__ import annotations
 import json
 import math
 import re
-import unicodedata
 from datetime import datetime, timezone
 
 from cell import STEWARD_ID_RE, RuntimeFailure, run_cli  # load/cell.py
@@ -78,13 +77,13 @@ FUTURE_SKEW_TOLERANCE_S = 30
 # Controller text (stderr, per-entry errors) is shown only in the human report,
 # redacted and clipped to this; it never goes into an alert.
 DETAIL_MAX = 200
-_ID_TOKEN_RE = re.compile(r"steward-[A-Za-z0-9-]{1,120}")
+# An ID in controller text: "steward-" and every ID character after it, with no
+# length limit (a bound would leave the tail of a longer one in the text).
+_ID_PREFIX_RE = re.compile(r"steward-[A-Za-z0-9-]*")
 _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 _ANSI_RE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[@-Z\\-_])")
-_CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
-# Unicode categories clean_detail deletes besides control characters: format
-# characters, line and paragraph separators, and spaces (the ASCII space is kept).
-_INVISIBLE = frozenset({"Cf", "Zl", "Zp", "Zs"})
+# What clean_detail keeps: printable ASCII and the ASCII space; everything else goes.
+_NOT_PRINTABLE_ASCII_RE = re.compile(r"[^\x20-\x7e]")
 _WORD_RE = re.compile(r"^[a-z][a-z_-]{0,31}$")   # status and connection_state values
 
 
@@ -114,22 +113,49 @@ def parse_time(value) -> datetime | None:
     return None if t.year <= 1 else t
 
 
-def clean_detail(text, declared: set[str]) -> str:
-    """Controller text for the human report only: escape sequences and control
-    characters removed, steward IDs that are not declared replaced, clipped.
+def _redact_word(word: str, declared: set[str]) -> str:
+    """One space-free word with every steward ID that is not declared redacted.
 
-    Control characters are deleted (not replaced by spaces) before IDs are
-    redacted, so an ID split by a control character (a newline inside
-    "steward-...") is rejoined and redacted whole. When a control character
-    separated a declared ID from the next word the joined token is redacted
-    too: over-redaction is the safe side. Unicode format characters (category
-    Cf: zero-width space, word joiner, BOM, bidi controls), line and paragraph
-    separators (U+2028, U+2029) and every space other than the ASCII one (such as
-    U+00A0) are deleted the same way: each would otherwise end the ID match while
-    the rest of the ID stayed in the text."""
-    text = _CONTROL_RE.sub("", _ANSI_RE.sub("", str(text)))
-    text = "".join(ch for ch in text if ch == " " or unicodedata.category(ch) not in _INVISIBLE)
-    text = _ID_TOKEN_RE.sub(lambda m: m.group(0) if m.group(0) in declared else "steward-<undeclared>", text)
+    Scanning left to right, each "steward-" starts an ID: the longest run of
+    [A-Za-z0-9-] after it. A declared ID is kept and the scan goes on after it.
+    The first ID that is not declared is replaced by "steward-<undeclared>", and
+    the rest of the word goes with it, whatever characters it holds."""
+    out = []
+    while True:
+        i = word.find("steward-")
+        if i < 0:
+            out.append(word)
+            return "".join(out)
+        out.append(word[:i])
+        word = word[i:]
+        ident = _ID_PREFIX_RE.match(word).group(0)
+        if ident not in declared:
+            out.append("steward-<undeclared>")
+            return "".join(out)
+        out.append(ident)
+        word = word[len(ident):]
+
+
+def clean_detail(text, declared: set[str]) -> str:
+    """Controller text for the human report only, in four steps:
+
+    1. ANSI escape sequences are removed.
+    2. Every character other than printable ASCII (U+0021 to U+007E) and the ASCII
+       space is deleted: control characters (newline and tab included), and all
+       non-ASCII text, such as other spaces, zero-width and combining characters,
+       or lone surrogates. Deleting rather than replacing them with spaces joins
+       the text on both sides, so an ID split by one of them is rejoined.
+    3. In each space-separated word, the first steward ID that is not declared
+       is replaced by "steward-<undeclared>", together with the rest of that
+       word (_redact_word). Declared IDs before it are kept. Characters glued to
+       an undeclared ID, such as "_", "." or "+", cannot leave part of it in
+       the text, and the ID has no length limit. A declared ID that became
+       glued to the next word (for example, by a deleted newline) is redacted
+       with it: over-redaction is the safe side.
+    4. Runs of spaces are collapsed, and the text is clipped to DETAIL_MAX
+       characters."""
+    text = _NOT_PRINTABLE_ASCII_RE.sub("", _ANSI_RE.sub("", str(text)))
+    text = " ".join(_redact_word(w, declared) for w in text.split(" "))
     text = " ".join(text.split())
     return text[:DETAIL_MAX]
 
