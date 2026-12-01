@@ -441,7 +441,9 @@ class Publish(Base):
 
 # ── verify ─────────────────────────────────────────────────────────────────
 
-class Verify(Base):
+class PRBase(Base):
+    """A published pull request in the stand-in state."""
+
     def published(self, issue=None):
         if issue is not None:
             self.state["issue"] = issue
@@ -488,6 +490,8 @@ class Verify(Base):
         self.assertEqual(rc, 1, out)
         self.assertTrue(out.startswith("ADR_VERIFY:FAIL:" + reason), out)
 
+
+class Verify(PRBase):
     def test_pass_after_publish(self):
         self.published()
         rc, out, _ = self.verify("--head", self.sha)
@@ -606,7 +610,7 @@ class Verify(Base):
 
 # ── the review-pr hook ─────────────────────────────────────────────────────
 
-class ReviewHook(Verify):
+class ReviewHook(PRBase):
     def hook(self):
         with open(self.state_file, "w") as f:
             json.dump(self.state, f)
@@ -634,6 +638,23 @@ class ReviewHook(Verify):
         self.push_to_branch(PATH_OK, TEXT_OK.encode())  # same bytes, new head
         self.sha = reviewed
         self.assertTrue(self.hook().startswith("ADR_VERIFY:FAIL:head_moved"), self.hook())
+
+    def test_any_other_output_is_a_fail(self):
+        # adr_publish.py replaced by a stand-in that prints other lines
+        fake = os.path.join(self.tmp, "fake", "scripts")
+        os.makedirs(fake)
+        shutil.copy(DISPATCH, fake)
+        shutil.copytree(os.path.join(SCRIPTS, "lib"), os.path.join(fake, "lib"))
+        cases = {"": "ADR_VERIFY:FAIL:no_result", "garbage": "ADR_VERIFY:FAIL:no_result",
+                 "ADR_VERIFY:PASSx": "ADR_VERIFY:FAIL:no_result",
+                 "ADR_VERIFY:PASS a\\nADR_VERIFY:FAIL:x `id`": "ADR_VERIFY:FAIL:x ?id?",
+                 "ADR_VERIFY:FAIL:x\\nADR_VERIFY:PASS y": "ADR_VERIFY:PASS y"}
+        for printed, want in cases.items():
+            with open(os.path.join(fake, "adr_publish.py"), "w") as f:
+                f.write("import sys\nsys.stdout.write(%r)\n" % printed.replace("\\n", "\n"))
+            r = subprocess.run(["bash", os.path.join(fake, "agent-dispatch.sh"), "_test-adr-verify-line", "1", "a" * 40],
+                               env=self.env, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+            self.assertEqual(r.stdout.strip(), want, printed)
 
     def test_review_pr_wiring(self):
         with open(DISPATCH) as f:
