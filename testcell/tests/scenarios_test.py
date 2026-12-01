@@ -1025,7 +1025,8 @@ class TargetCountTests(Base):
                             ("job", "status"): done(0, "Status:  completed\n")}
                 _, rows = self.cycle(composition(self.tmp, scenarios=["config_push"]),
                                      cli=FakeCLI(self.clock, handlers))
-                self.assertEqual((rows[-1]["step"], rows[-1]["ok"]), ("job", True))
+                job = [r for r in rows if r["step"] == "job"][-1]
+                self.assertEqual((job["step"], job["ok"]), ("job", True))
                 for f in os.listdir(os.path.join(self.tmp, "results")):
                     os.remove(os.path.join(self.tmp, "results", f))
 

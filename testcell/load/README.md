@@ -139,7 +139,7 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
 | Scenario | Default | Steps |
 |---|---|---|
 | `api_reads` | yes | `steward status id:<target ids>`, `steward list`, `steward dna` for one target steward (rotating) |
-| `config_push` | yes | `config upload` of one file resource to every target steward, then `job submit --selector id:<target ids>`, polled until the job ends; the `job` step is ok only when the job completed, and fails without polling when the job's target count differs from the fence |
+| `config_push` | yes | `config upload` of one file resource to every target steward, then `job submit --selector id:<target ids>`, polled until the job ends; the `job` step is ok only when the job completed, and fails without polling when the job's target count differs from the fence. Once the job ends (completed or not), the `converge` step reads `steward dna <id selector> --json` every 5 seconds, naming only the stewards still pending, until each one's DNA shows the pushed file: the file module's observed `content` equal to this cycle's marker, `mode` `0644` and `state` `present`. One row per steward: ok with the time from the job submit to the first read that showed it, or failed after `config_push.converge_seconds` (default 120, 10 to 3600) with the steward ID and what still differs. A job that never ended is not checked |
 | `api_read` | no | as the automation grant: `run_begin` on the load tenant, `stewards`, `steward` and `steward_dna` for one target steward (rotating), `run_end` |
 | `web_session` | no | `session`: one `steward status id:<target ids>` call through `controller_cli` with its `--authenticator` replaced by `load.web_session.authenticator`, so the step is a full web-session ceremony (csrf, passkey login, the read, logout) for a second identity |
 | `script_run` | no, merged dark | as the grant: `run_begin`, `submit` one library script on one target steward (rotating), `complete` (polled until the run ends; ok only when it completed with no failed job), `run_end` |
@@ -842,9 +842,17 @@ What the scenarios feed, read from cfgms `develop` and `scenarios.py`:
     script run (the dispatcher's direct send) record nothing, and no scenario sends
     either with a callback. They never raise an alert while they have never had a
     value.
-- **`load.config_convergence_p95`** should have data. `config upload` is
-  `PUT /api/v1/stewards/{id}/config`, which writes the delivery row the convergence
-  signal is measured from. Not yet seen on a live cell.
+- **`load.config_convergence_p95`** stays empty with this scenario mix. The
+  product records `cfgms_config_convergence_seconds` only for a delivery row that
+  carries a `push_id` (`features/controller/server/convergence_signal.go`,
+  `isPushDelivery`), and only `POST /api/v1/config/push` writes such rows
+  (`features/controller/api/handlers_push.go`). `config upload` is
+  `PUT /api/v1/stewards/{id}/config`: its delivery row
+  (`recordConfigUpdateDelivery`) has no `push_id`, so its completion is not
+  measured, and the cfg CLI has no command for `POST /api/v1/config/push`. Until
+  the product measures one of the paths this scenario can drive, the
+  `config_push/converge` step is the load cell's per-steward convergence
+  measurement. The series never raises an alert while it has never had a value.
 - **API route classes.** The controller labels a request with the first path segment
   after `/api/v1` (`features/controller/api/signals_middleware.go`). The cfg CLI calls
   behind each step (`cmd/cfg/cmd`):

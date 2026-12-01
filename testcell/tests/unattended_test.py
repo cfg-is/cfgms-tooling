@@ -294,6 +294,18 @@ class MidCycleTests(CycleBase):
         self.assertIn(f"{RA} vs {rc_rev}", verdicts[-1])
         self.assertEqual(rc, 4, text)   # one cycle: too few candidate samples, but the right pair
 
+    def test_a_failed_converge_row_is_printed_as_a_load_finding(self):
+        rec = driver.BufferedRecorder(self.settings["results_dir"])
+        rec.add({"revision": RA, "scenario": "config_push", "step": "converge", "ok": False, "ms": 120000,
+                 "detail": "steward-1795-bbb not converged after 120s: content differs"})
+        rec.add({"revision": RA, "scenario": "config_push", "step": "converge", "ok": True, "ms": 9000,
+                 "detail": ""})
+        out = io.StringIO()
+        driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()), recorder=rec)
+        lines = [ln for ln in out.getvalue().splitlines() if ln.startswith("LOAD FINDING")]
+        self.assertEqual(lines, [f"LOAD FINDING config_push/converge on {RA}: "
+                                 "steward-1795-bbb not converged after 120s: content differs"])
+
     def test_stable_cycle_records_then_compares(self):
         rc, out, _ = self.cycle()
         rows = self.results()

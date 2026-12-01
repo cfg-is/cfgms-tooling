@@ -73,12 +73,29 @@ class FakeClock:
         self.t += s
 
 
+def dna_json(entries):
+    """"steward dna <selector> --json" output: one entry per (steward ID, attributes)."""
+    return json.dumps([{"key": f"vsteward#{sid}", "success": True,
+                        "payload": {"data": {"hostname": "vsteward", "attributes": attrs}}}
+                       for sid, attrs in entries])
+
+
+def uploaded_file_state(cfg):
+    """The file attributes a steward reports in DNA once it applied an uploaded
+    load config (the file module's observed state, flattened)."""
+    line = [ln for ln in cfg.splitlines() if ln.strip().startswith("content:")][0]
+    return {"content": json.loads(line.split(":", 1)[1]), "mode": "0644", "state": "present",
+            "type": "file", "os": "linux"}
+
+
 class FakeCLI:
     """Records argv and answers controller CLI calls from a table of handlers.
     Each call advances the clock by `cost` seconds. The target fence's
     confirmation (steward status id:<ids> --json) is answered from `controller`
     before the handler table; the keyword arguments every child gets (stdin, env)
-    are recorded in `kwargs`."""
+    are recorded in `kwargs`. Without a ("steward", "dna") handler, a DNA read
+    reports, for each named steward, the file state of the config last uploaded
+    to it (a steward that applied it at once)."""
 
     def __init__(self, clock, handlers=None, cost=0.25, controller=None):
         self.calls, self.clock, self.handlers, self.cost = [], clock, handlers or {}, cost
@@ -100,6 +117,11 @@ class FakeCLI:
         for prefix, h in self.handlers.items():
             if tuple(args[:len(prefix)]) == prefix:
                 return h(args) if callable(h) else h
+        if args[:2] == ["steward", "dna"] and args[2].startswith("id:"):
+            ids = args[2][3:].split(",")
+            return subprocess.CompletedProcess(argv, 0, dna_json(
+                (s, uploaded_file_state(self.uploaded[s]) if s in self.uploaded else {"os": "linux"})
+                for s in ids), "")
         return subprocess.CompletedProcess(argv, 0, "ok\n", "")
 
 
@@ -117,6 +139,10 @@ def job_handlers(statuses):
 
 def results(tmp):
     return driver.read_results(os.path.join(tmp, "results"))[0]
+
+
+def job_row(rows):
+    return [r for r in rows if r["scenario"] == "config_push" and r["step"] == "job"][-1]
 
 
 class SettingsTests(unittest.TestCase):
@@ -198,10 +224,15 @@ class CycleTests(unittest.TestCase):
             ("api_reads", "steward_dna"),
             ("config_push", "upload"), ("config_push", "upload"),
             ("config_push", "job_submit"), ("config_push", "job"),
+            ("config_push", "converge"), ("config_push", "converge"),
         ])
         self.assertTrue(all(r["revision"] == "abc1234" for r in rows))
         self.assertTrue(all(r["ok"] for r in rows))
-        job = rows[-1]
+        job = job_row(rows)
+        # Converged on the first DNA read after the job: timed from the job submit.
+        self.assertTrue(all(r["ms"] >= job["ms"] for r in rows if r["step"] == "converge"))
+        self.assertIn(["cfg", "--authenticator", "load-admin", "steward", "dna", f"id:{SID1},{SID2}", "--json"],
+                      cli.calls)
         self.assertGreaterEqual(job["ms"], 10000)  # two 5 s polls plus CLI time
         # Only stewards enrolled in the load tenant, in name order; never the pending
         # one or the one in another tenant.
@@ -223,7 +254,7 @@ class CycleTests(unittest.TestCase):
                f"0     failed  2         {SID1},{SID2}\n")
         with tempfile.TemporaryDirectory() as tmp:
             _, rows = self.run_cycle(tmp, job_handlers([out]))
-        job = rows[-1]
+        job = job_row(rows)
         self.assertFalse(job["ok"])
         self.assertEqual(job["detail"], "job paused; failed stewards: 2")
 
@@ -234,6 +265,8 @@ class CycleTests(unittest.TestCase):
         job = rows[-1]
         self.assertFalse(job["ok"])
         self.assertIn("not finished after 30s", job["detail"])
+        # A job that never ended is not followed by a convergence check.
+        self.assertNotIn("converge", [r["step"] for r in rows])
 
     def test_cli_failure_is_recorded_and_cycle_continues(self):
         handlers = dict(job_handlers(["Status:  completed\n"]))
@@ -243,7 +276,7 @@ class CycleTests(unittest.TestCase):
         lst = [r for r in rows if r["step"] == "steward_list"][0]
         self.assertFalse(lst["ok"])
         self.assertEqual(lst["detail"], "Error: 503 Service Unavailable")
-        self.assertTrue(rows[-1]["ok"])
+        self.assertTrue(job_row(rows)["ok"])
 
     def test_raw_8bit_control_byte_from_a_scenario_call_is_withheld_not_a_crash(self):
         # steward list runs a real child that writes a raw 0x9B to stderr and exits
@@ -289,7 +322,7 @@ class CycleTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _, rows = self.run_cycle(tmp, handlers)
         self.assertIn(("api_reads", "error"), [(r["scenario"], r["step"]) for r in rows])
-        self.assertTrue(rows[-1]["ok"] and rows[-1]["step"] == "job")
+        self.assertTrue(job_row(rows)["ok"])
 
     def test_no_enrolled_stewards(self):
         # An empty fence means no action in any scenario, recorded once as cell/no_targets.
@@ -588,7 +621,7 @@ class ReviewFindingTests(unittest.TestCase):
             comp = composition(tmp, scenarios=["config_push"])
             driver.run_cycle(comp, driver.load_settings(comp), 0, runner=cli, clock=clock,
                              sleep=clock.sleep, rows=ROWS)
-            job = results(tmp)[-1]
+            job = job_row(results(tmp))
         self.assertEqual((job["step"], job["ok"]), ("job", True))
         self.assertNotIn("error", [r["step"] for r in results(tmp)])
 
@@ -627,6 +660,125 @@ class ReviewFindingTests(unittest.TestCase):
             finally:
                 cell.status, cell.Podman = orig, orig_podman
         self.assertEqual(rc, 1)
+
+
+class ConvergeTests(unittest.TestCase):
+    """config_push/converge: after the job, each steward's DNA must show the pushed
+    marker file (content, mode, present)."""
+
+    def run_push(self, tmp, dna, converge_seconds=30, status="Status:  completed\n"):
+        Path(tmp, "rev").write_text("abc1234\n")
+        clock = FakeClock()
+        handlers = dict(job_handlers([status]))
+        cli = FakeCLI(clock, handlers)
+        if dna is not None:
+            handlers[("steward", "dna")] = lambda args: dna(cli, args)
+        comp = composition(tmp, scenarios=["config_push"], config_push={"converge_seconds": converge_seconds})
+        driver.run_cycle(comp, driver.load_settings(comp), 0, runner=cli, clock=clock,
+                         sleep=clock.sleep, rows=ROWS)
+        return cli, [r for r in results(tmp) if r["step"] == "converge"]
+
+    def test_a_steward_that_never_shows_the_pushed_file_is_a_failed_row(self):
+        def dna(cli, args):
+            stale = dict(uploaded_file_state(cli.uploaded[SID2]), content="cfgms-load old\n", mode="0600")
+            return done(0, dna_json([(SID1, uploaded_file_state(cli.uploaded[SID1])), (SID2, stale)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_push(tmp, dna)
+        self.assertEqual([r["ok"] for r in rows], [True, False])
+        self.assertEqual(rows[1]["detail"],
+                         f"{SID2} not converged after 30s: content differs, mode 0600 (want 0644)")
+        self.assertGreaterEqual(rows[1]["ms"], 30000)
+
+    def test_a_late_steward_converges_and_later_reads_name_only_pending_stewards(self):
+        reads = []
+
+        def dna(cli, args):
+            reads.append(args[2])
+            entries = [(SID1, uploaded_file_state(cli.uploaded[SID1]))]
+            if len(reads) >= 3:
+                entries.append((SID2, uploaded_file_state(cli.uploaded[SID2])))
+            return done(0, dna_json(entries))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_push(tmp, dna)
+        self.assertEqual([r["ok"] for r in rows], [True, True])
+        self.assertGreater(rows[1]["ms"], rows[0]["ms"] + 9000)   # two more 5 s polls
+        self.assertEqual(reads, [f"id:{SID1},{SID2}", f"id:{SID2}", f"id:{SID2}"])
+
+    def test_failed_dna_reads_are_retried_until_the_deadline(self):
+        def dna(cli, args):
+            return done(1, "", "Error: 503 Service Unavailable\n")
+        with tempfile.TemporaryDirectory() as tmp:
+            cli, rows = self.run_push(tmp, dna, converge_seconds=20)
+        self.assertEqual([r["ok"] for r in rows], [False, False])
+        self.assertTrue(all(r["detail"].endswith("not converged after 20s: no DNA read") for r in rows))
+        reads = [c for c in cli.calls if c[3:5] == ["steward", "dna"]]
+        self.assertGreaterEqual(len(reads), 4)
+        self.assertLessEqual(len(reads), 5)
+
+    def test_a_dna_read_timeout_is_not_a_result(self):
+        calls = {"n": 0}
+
+        def dna(cli, args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                raise subprocess.TimeoutExpired(args, 30)
+            return done(0, dna_json((s, uploaded_file_state(cli.uploaded[s])) for s in (SID1, SID2)))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_push(tmp, dna)
+        self.assertEqual([r["ok"] for r in rows], [True, True])
+
+    def test_a_failed_job_is_still_checked(self):
+        out = "Status:  failed\n\nSTEP  STATUS  STEWARDS  FAILED IDS\n0     failed  1         " + SID2 + "\n"
+
+        def dna(cli, args):
+            return done(0, dna_json([(SID1, uploaded_file_state(cli.uploaded[SID1])), (SID2, {"os": "linux"})]))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_push(tmp, dna, status=out)
+        self.assertEqual([r["ok"] for r in rows], [True, False])
+        self.assertTrue(rows[1]["detail"].endswith("no file state in DNA"))
+
+    def test_steward_reported_values_are_not_echoed(self):
+        def dna(cli, args):
+            bad = {"content": "secret-ish \x1b]0;title\x07 " + "x" * 5000, "mode": "\x1b[31m0644",
+                   "state": "present"}
+            return done(0, dna_json([(SID1, bad), (SID2, bad)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_push(tmp, dna, converge_seconds=10)
+        for r in rows:
+            self.assertFalse(r["ok"])
+            self.assertTrue(r["detail"].endswith("content differs, mode unreadable (want 0644)"), r["detail"])
+            self.assertNotIn("secret-ish", r["detail"])
+
+    def test_dna_attributes_keeps_only_requested_successful_entries(self):
+        out = json.dumps([
+            {"key": f"h#{SID1}", "success": True, "payload": {"data": {"attributes": {"state": "present"}}}},
+            {"key": f"h#{SID2}", "success": False, "payload": {"data": {"attributes": {"state": "present"}}}},
+            {"key": "h#steward-1795-zzz", "success": True, "payload": {"data": {"attributes": {}}}},
+            {"key": f"h#{SID2}", "success": True, "payload": {"data": {"attributes": "not a map"}}},
+            "junk",
+        ])
+        self.assertEqual(driver.dna_attributes(out, [SID1, SID2]), {SID1: {"state": "present"}})
+        for bad in ("", "not json", "{}", None):
+            self.assertEqual(driver.dna_attributes(bad, [SID1]), {})
+
+    def test_marker_mismatch(self):
+        want = "cfgms-load r cycle 1\n"
+        ok = {"content": want, "mode": "0644", "state": "present"}
+        self.assertEqual(driver.marker_mismatch(ok, want), "")
+        self.assertEqual(driver.marker_mismatch(None, want), "no DNA read")
+        self.assertEqual(driver.marker_mismatch({"os": "linux"}, want), "no file state in DNA")
+        self.assertEqual(driver.marker_mismatch(dict(ok, state="absent"), want), "file not present")
+        self.assertEqual(driver.marker_mismatch(dict(ok, mode="644"), want), "mode 644 (want 0644)")
+        self.assertEqual(driver.marker_mismatch(dict(ok, mode=420), want), "mode unreadable (want 0644)")
+        self.assertIn("permissions: 420\n", driver.render_config(SID1, "/var/lib", "m", "x"))
+        self.assertEqual(driver.MARKER_MODE, "0644")
+
+    def test_converge_seconds_is_validated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(driver.load_settings(composition(tmp))["config_push"]["converge_seconds"], 120)
+            for bad in (0, 9, 3601, "60", True, 1.5):
+                with self.subTest(bad=bad), self.assertRaises(cell.CompositionError):
+                    driver.load_settings(composition(tmp, config_push={"converge_seconds": bad}))
 
 
 RA, RB = "a" * 40, "b" * 40

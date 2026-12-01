@@ -15,7 +15,7 @@ Configuration lives in the cell composition (see cell.py) under "load":
     "scenarios": ["api_reads", "config_push"],
     "job_selector": "tag:vsteward",
     "config_push": {"base_path": "/var/lib", "file_name": "cfgms-load-marker",
-                    "batch_size": 5, "timeout_seconds": 300},
+                    "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120},
     "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
     "alert_sink": "/var/lib/cfgms-testcell/state/alerts.jsonl",
     "cell_name": "lab",
@@ -52,7 +52,11 @@ Scenarios (default: api_reads, config_push):
   api_reads    steward status of the target stewards, steward list, one steward's DNA
   config_push  upload a small file resource to every target steward, then a rolling
                batch job over exactly those stewards; the job step records whether every
-               steward applied the configuration and how long the job took
+               steward applied the configuration and how long the job took. Once the
+               job ends, the converge step reads the stewards' DNA until each one
+               reports the pushed file (content, mode, present): one row per steward,
+               timed from the job submit, or a failed row naming what differs after
+               converge_seconds (printed as a LOAD FINDING line by "cycle")
   api_read, script_run, web_session
                automation grant reads, a grant script run, and a second web session
                (scenarios.py). script_run is never a default: it cannot run live
@@ -181,7 +185,7 @@ DEFAULTS = {
     "interval_seconds": 300,
     "scenarios": ["api_reads", "config_push"],
     "config_push": {"base_path": "/var/lib", "file_name": "cfgms-load-marker",
-                    "batch_size": 5, "timeout_seconds": 300},
+                    "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120},
     "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
 }
 
@@ -224,6 +228,8 @@ def load_settings(comp):
         raise cell.CompositionError("load.config_push.batch_size must be an integer from 1 to 1000")
     if not _int_in(cp["timeout_seconds"], 10, 3600):
         raise cell.CompositionError("load.config_push.timeout_seconds must be an integer from 10 to 3600")
+    if not _int_in(cp["converge_seconds"], 10, 3600):
+        raise cell.CompositionError("load.config_push.converge_seconds must be an integer from 10 to 3600")
     s["config_push"] = cp
     th = dict(DEFAULTS["thresholds"], **(raw.get("thresholds") or {}))
     if not _int_in(th["min_samples"], 1, 100000) or not _num_in(th["max_p95_ratio"], 1.0, 100.0) or \
@@ -423,8 +429,101 @@ def render_config(steward_id, base_path, file_name, marker):
         f"      allowed_base_path: {json.dumps(base_path)}\n"
         "      state: \"present\"\n"
         f"      content: {json.dumps(marker + chr(10))}\n"
-        "      permissions: 420\n"
+        f"      permissions: {MARKER_PERMISSIONS}\n"
     )
+
+
+# The marker file's mode: 420 is 0644. The file module reports the mode it
+# observes as a four-digit octal string ("0644") in the steward's DNA attributes.
+MARKER_PERMISSIONS = 420
+MARKER_MODE = format(MARKER_PERMISSIONS, "04o")
+OCTAL_MODE_RE = re.compile(r"^[0-7]{3,4}$")
+
+
+def dna_attributes(out, stewards):
+    """{steward_id: attributes} from "steward dna <id selector> --json" output. The
+    CLI prints a list of {"key": "<hostname>#<steward id>", "success", "payload":
+    {"data": {"attributes": {...}}}} (the DNA API's DNAInfo). Only the requested
+    stewards are kept; an entry that failed or has no attributes is left out, so it
+    reads as not converged yet."""
+    try:
+        doc = json.loads(out or "")
+    except ValueError:
+        return {}
+    if not isinstance(doc, list):
+        return {}
+    wanted, found = set(stewards), {}
+    for e in doc:
+        if not isinstance(e, dict) or e.get("success") is not True or not isinstance(e.get("key"), str):
+            continue
+        sid = e["key"].rpartition("#")[2]
+        payload = e.get("payload")
+        data = payload.get("data") if isinstance(payload, dict) else None
+        attrs = data.get("attributes") if isinstance(data, dict) else None
+        if sid in wanted and isinstance(attrs, dict):
+            found[sid] = attrs
+    return found
+
+
+def marker_mismatch(attrs, content):
+    """"" when the DNA attributes show the pushed marker file, else a short reason.
+    The file module's observed state is flattened into the attributes as content,
+    mode and state. Observed values are steward-reported: only a mode that is a
+    plain octal string is quoted back, never the content."""
+    if attrs is None:
+        return "no DNA read"
+    if "content" not in attrs and "state" not in attrs:
+        return "no file state in DNA"
+    why = []
+    if attrs.get("state") != "present":
+        why.append("file not present")
+    if attrs.get("content") != content:
+        why.append("content differs")
+    mode = attrs.get("mode")
+    if mode != MARKER_MODE:
+        shown = mode if isinstance(mode, str) and OCTAL_MODE_RE.match(mode) else "unreadable"
+        why.append(f"mode {shown} (want {MARKER_MODE})")
+    return ", ".join(why)
+
+
+def check_convergence(ctx, stewards, content, t0):
+    """Poll the stewards' DNA until each reports the pushed marker file or
+    converge_seconds pass. Records one config_push/converge row per steward: ok with
+    the time from the job submit (t0) to the read that first showed it, or failed
+    with the steward ID and what still differs. A DNA read that fails or times out
+    is not a result; polling continues until the deadline. Each read names only the
+    stewards still pending (fence.target_selector), never a tag."""
+    cp = ctx.settings["config_push"]
+    pending, last = list(stewards), {}
+    deadline = ctx.clock() + cp["converge_seconds"]
+    first = True
+    while pending:
+        if not first:
+            ctx.sleep(5)
+        first = False
+        remaining = deadline - ctx.clock()
+        if remaining <= 0:
+            break
+        try:
+            r = ctx.child(list(ctx.comp["controller_cli"]) +
+                          ["steward", "dna", fence.target_selector(pending), "--json"],
+                          max(1, min(120, int(remaining))), "config_push/converge")
+        except (subprocess.TimeoutExpired, OSError):
+            continue
+        if r.returncode != 0:
+            continue
+        seen = dna_attributes(r.stdout, pending)
+        now_ms = int((ctx.clock() - t0) * 1000)
+        for sid in list(pending):
+            why = marker_mismatch(seen.get(sid), content)
+            last[sid] = why
+            if not why:
+                ctx.record("config_push", "converge", True, now_ms)
+                pending.remove(sid)
+    ms = int((ctx.clock() - t0) * 1000)
+    for sid in pending:
+        ctx.record("config_push", "converge", False, ms,
+                   f"{sid} not converged after {cp['converge_seconds']}s: {last.get(sid) or 'no DNA read'}")
 
 
 def scenario_config_push(ctx, stewards, cycle_no):
@@ -493,6 +592,11 @@ def scenario_config_push(ctx, stewards, cycle_no):
         why = f"; last poll error: {last_err}" if last_err else ""
         ctx.record("config_push", "job", False, ms,
                    f"job not finished after {cp['timeout_seconds']}s (last status {status or 'unknown'}){why}")
+        # A job still running is not checked: some stewards may not have been sent
+        # the sync yet, and the cycle has already spent its job budget.
+        return
+    # The job ended (completed or not): check what each steward actually applied.
+    check_convergence(ctx, stewards, marker + "\n", t0)
 
 
 RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push, **scenarios.RUNNERS}
@@ -889,6 +993,8 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
         print(f"load: cycle {cycle_no} discarded {n} result row(s), recorded against no revision: {why}",
               file=out, flush=True)
         return 1 if hold and hold.failure else 0
+    findings = [r for r in getattr(rec, "rows", []) if r.get("scenario") == "config_push"
+                and r.get("step") == "converge" and not r.get("ok")]
     try:
         n = rec.flush()
     except OSError as e:
@@ -896,6 +1002,9 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
               file=out, flush=True)
         return 1
     print(f"load: cycle {cycle_no} recorded {n} result row(s) on revision {rev}", file=out, flush=True)
+    for r in findings:
+        # The detail went through _clip when the row was recorded.
+        print(f"LOAD FINDING config_push/converge on {rev}: {r['detail']}", file=out, flush=True)
     killed = _killed(settings, cfg)
     if killed:
         print(f"load: cycle {cycle_no} compare skipped: {killed[1]} ({killed[0]})", file=out, flush=True)
