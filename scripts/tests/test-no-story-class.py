@@ -3,8 +3,10 @@
 Tests: scripts/no_story_class.py, the class of a pull request with no story.
 
 auto: only docs/ outside ADRs, product intent and docs/development/.
-approval: .claude/ (hooks, settings, agents, commands, skills, pipeline
-config, the .claude/tooling gitlink), ADRs, product intent,
+claude_dir: .claude/ (agents, commands, skills, pipeline config, the
+.claude/tooling gitlink) but not the settings files or .claude/hooks/.
+approval: the settings files under .claude/ (settings.json,
+settings.local.json), .claude/hooks/, ADRs, product intent,
 docs/development/. product_code: anything else.
 
 Run: python3 scripts/tests/test-no-story-class.py
@@ -28,12 +30,31 @@ class Classes(unittest.TestCase):
         for p in ("docs/a.md", "docs/deployment/x/y.md", "docs/architecture/overview.md"):
             self.assertEqual(nsc.path_class(p), nsc.AUTO, p)
 
-    def test_approval_paths(self):
-        for p in (".claude/settings.json", ".claude/hooks/block-autonomous-issue-create.sh",
-                  ".claude/agents/acceptance-reviewer.md", ".claude/commands/orc.md",
+    def test_claude_dir_paths(self):
+        for p in (".claude/agents/acceptance-reviewer.md", ".claude/commands/orc.md",
                   ".claude/skills/x/SKILL.md", ".claude/pipeline.yaml", ".claude/tooling/x",
-                  # the tooling pointer: the tools hold the gates themselves
-                  ".claude/tooling",
+                  ".claude/tooling", ".claude/settings.jsonx", ".claude/my-settings.json",
+                  ".claude/settings", ".claude/settings.yaml",
+                  # only the top hooks folder is excluded
+                  ".claude/skills/x/hooks/h.sh", ".claude/hooksx/h.sh", ".claude/my-hooks/h.sh"):
+            self.assertEqual(nsc.path_class(p), nsc.CLAUDE_DIR, p)
+
+    def test_settings_files_stay_approval(self):
+        # the permission settings bound what agents may run: a person releases them
+        for p in (".claude/settings.json", ".claude/settings.local.json",
+                  # look-alikes and any depth under .claude/
+                  ".claude/Settings.json", ".claude/SETTINGS.LOCAL.JSON", ".claude/settings.json.",
+                  ".claude/settings.json ", ".claude/x/settings.json", ".claude/skills/a/settings.local.json"):
+            self.assertEqual(nsc.path_class(p), nsc.APPROVAL, repr(p))
+
+    def test_hooks_folder_stays_approval(self):
+        # the hooks run on every tool call under the settings: a person releases them
+        for p in (".claude/hooks/block-autonomous-issue-create.sh", ".claude/hooks/x/y.py",
+                  ".claude/hooks", ".claude/Hooks/a.sh", ".claude/HOOKS./a.sh", ".claude/hooks /a.sh"):
+            self.assertEqual(nsc.path_class(p), nsc.APPROVAL, repr(p))
+
+    def test_approval_paths(self):
+        for p in (".claude/settings.json",
                   "docs/architecture/decisions/030-x.md", "docs/product/vision.md",
                   "docs/development/product-planning.md", "docs/development/x/y.md",
                   # look-alikes: no case, trailing dots and spaces cut per segment
@@ -51,9 +72,17 @@ class Classes(unittest.TestCase):
 
     def test_the_strictest_class_and_its_first_path(self):
         self.assertEqual(nsc.classify(["docs/b.md", "docs/a.md"]), (nsc.AUTO, "docs/a.md"))
-        self.assertEqual(nsc.classify([".claude/tooling", "docs/a.md"]), (nsc.APPROVAL, ".claude/tooling"))
+        self.assertEqual(nsc.classify([".claude/tooling", "docs/a.md"]), (nsc.CLAUDE_DIR, ".claude/tooling"))
+        self.assertEqual(nsc.classify(["docs/a.md", ".claude/commands/c.md", ".claude/agents/z.md"]),
+                         (nsc.CLAUDE_DIR, ".claude/agents/z.md"))
+        # one hooks file makes the whole PR approval
+        self.assertEqual(nsc.classify([".claude/agents/z.md", ".claude/hooks/h.sh", ".claude/tooling"]),
+                         (nsc.APPROVAL, ".claude/hooks/h.sh"))
+        # one settings file makes the whole PR approval
         self.assertEqual(nsc.classify(["docs/a.md", ".claude/settings.json", ".claude/agents/z.md"]),
-                         (nsc.APPROVAL, ".claude/agents/z.md"))
+                         (nsc.APPROVAL, ".claude/settings.json"))
+        self.assertEqual(nsc.classify([".claude/agents/z.md", "docs/product/v.md"]),
+                         (nsc.APPROVAL, "docs/product/v.md"))
         self.assertEqual(nsc.classify([".claude/settings.json", "pkg/x.go"]), (nsc.PRODUCT, "pkg/x.go"))
         self.assertEqual(nsc.classify([]), (None, None))
 
@@ -79,10 +108,13 @@ class Check(unittest.TestCase):
 
     def test_classes_and_the_tooling_flag(self):
         self.assertEqual(self.run_check(2, [self.row(".claude/tooling"), self.row("docs/a.md")]),
-                         ["approval .claude/tooling", "tooling=yes"])
+                         ["claude_dir .claude/tooling", "tooling=yes"])
         self.assertEqual(self.run_check(1, [self.row("docs/a.md")]), ["auto docs/a.md", "tooling=no"])
         self.assertEqual(self.run_check(1, [self.row("docs/new.md", ".claude/agents/x.md", "renamed")]),
-                         ["approval .claude/agents/x.md", "tooling=no"])
+                         ["claude_dir .claude/agents/x.md", "tooling=no"])
+        # a rename away from a settings file still counts the old name
+        self.assertEqual(self.run_check(1, [self.row(".claude/a.json", ".claude/settings.json", "renamed")]),
+                         ["approval .claude/settings.json", "tooling=no"])
 
     def test_fail_closed(self):
         self.assertEqual(self.run_check(2, [self.row("docs/a.md")]), ["unknown"])

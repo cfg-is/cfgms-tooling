@@ -45,6 +45,24 @@ _NSC_SPEC = importlib.util.spec_from_file_location(
 no_story_class = importlib.util.module_from_spec(_NSC_SPEC)
 _NSC_SPEC.loader.exec_module(no_story_class)
 
+# The host's records of review runs for class claude_dir, shared with
+# agent-dispatch.sh review-pr and po-act.sh enqueue (review_record.py).
+_RR_SPEC = importlib.util.spec_from_file_location(
+    "review_record", os.path.join(os.path.dirname(os.path.abspath(__file__)), "review_record.py"))
+review_record = importlib.util.module_from_spec(_RR_SPEC)
+_RR_SPEC.loader.exec_module(review_record)
+
+
+def _review_record_counts(pr_num, head):
+    """(clean passes, fails) of the review runs the host recorded for this
+    PR and head (review_record.py), or None when they cannot be trusted."""
+    if not isinstance(head, str) or not review_record.HEAD_RE.match(head):
+        return None
+    try:
+        return review_record.count(str(pr_num), head)
+    except Exception:  # fail closed: any read or parse error counts nothing
+        return None
+
 REPO = "cfg-is/cfgms"
 
 SECTION_RE = re.compile(r"(?m)^##\s+(.+?)\s*$")
@@ -3687,8 +3705,12 @@ def _no_story_review_rec(pr, in_queue):
     A review counts for the commit it names ("Reviewed head: <sha>"), and an
     enqueue names that commit (`po-act.sh enqueue <PR> --head <sha>`). The
     class (no_story_class.py, from the PR's paths) decides who may let it
-    merge: auto, the agent review; approval (`.claude/` with the tooling
-    pointer, ADRs, product intent, docs/development/), a person: a
+    merge: auto, the agent review; claude_dir (`.claude/` with the tooling
+    pointer, not the permission settings or `.claude/hooks/`), two clean reviews of the
+    head from two review runs, read from the host's records
+    (review_record.py): with one, the next review is recommended, with two,
+    the enqueue; approval (the permission settings and the hooks
+    folder under `.claude/`, ADRs, product intent, docs/development/), a person: a
     release of the head (`is_released`: label human-reviewed:ok by a push+
     collaborator who approved the head) by an account other than the
     pipeline token's, or the owner merging it in GitHub. A release stands
@@ -3745,6 +3767,8 @@ def _no_story_review_rec(pr, in_queue):
             return rec("dequeue_unreviewed",
                        f"{where}, but it changes {cls_path}, which needs an issue; a PR with no story cannot "
                        f"merge it — run `./.claude/tooling/scripts/po-act.sh dequeue {pr['pr']}`")
+        if cls == no_story_class.CLAUDE_DIR:
+            return rec("skip", f"{where}; reviewed PASS on this commit, class claude_dir; left alone")
         # Class approval (or unknown) with a PASS of this head: the reviewer
         # never enqueues it and po-act refuses it without a release, so a
         # person put it there (while one account exists, the owner's merge in
@@ -3758,6 +3782,43 @@ def _no_story_review_rec(pr, in_queue):
         return rec("rebase", "mergeStateStatus=DIRTY (conflicts with develop) — run "
                              "`./.claude/tooling/scripts/rebase-pr.sh <PR>`; the new head is reviewed again")
     mergeable = pr.get("mergeable") == "MERGEABLE" and ms not in ("BLOCKED", "UNKNOWN", "")
+    if cls == no_story_class.CLAUDE_DIR:
+        # Two clean reviews of this head from two review runs, as the host
+        # recorded them; a comment on the PR does not count. A person's
+        # release is not this class's way.
+        counts = _review_record_counts(pr["pr"], head)
+        if counts is None:
+            return rec("skip", "class claude_dir, but the host's review records cannot be read or trusted "
+                               "(review_record.py, CFGMS_REVIEW_RECORD_DIR): fix the folder's owner or mode")
+        passes, fails = counts
+        if fails:
+            return rec("skip", f"class claude_dir: a review FAILED this commit ({head[:7]}) — it needs a new "
+                               "commit by its author (it gets new reviews)")
+        if passes < 2:
+            why = (f"class claude_dir needs two clean reviews of this commit from two review runs "
+                   f"(have {passes} at {head[:7]})")
+            if overall == "green":
+                return rec("spawn_acceptance_reviewer", f"checks green; {why}")
+            if overall == "pending":
+                r = _ci_pending_rec(pr, f"{why}; checks pending: ")
+                return rec(r["action"], r["reason"], **{k: r[k] for k in ("remedy", "rerun_run_ids") if k in r})
+            return rec("skip", f"checks failed — {person}")
+        kicks = pr.get("evictions_since_review", 0)
+        if kicks >= 2:
+            return rec("skip", f"two clean reviews but removed from the merge queue {kicks}x since the newest "
+                               f"review — {person}")
+        if overall == "red":
+            if pr.get("failed_run_attempt", 1) <= 1:
+                return rec("rerun_failed_checks", "two clean reviews but its checks failed (attempt 1) — one "
+                                                  "`po-act.sh rerun <PR>` to clear a transient failure")
+            return rec("skip", f"two clean reviews but its checks still fail after a rerun — {person}")
+        if overall == "pending":
+            r = _ci_pending_rec(pr, "two clean reviews; checks pending: ")
+            return rec(r["action"], r["reason"], **{k: r[k] for k in ("remedy", "rerun_run_ids") if k in r})
+        if mergeable:
+            return enqueue("two clean reviews of this commit recorded by the host (class claude_dir)")
+        return rec("skip", f"two clean reviews but not mergeable (mergeable={pr.get('mergeable')}, "
+                           f"mergeStateStatus={ms or 'UNKNOWN'}); if it stays, {person}")
     if released and overall == "green" and mergeable:
         # A person released this head: that stands, also against an agent FAIL.
         return enqueue("released by a person for this head")

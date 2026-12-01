@@ -50,6 +50,7 @@ make_repo() {
   git init -q "$r"
   cp "$SRC/pipeline-helper.sh" "$SRC/po-cycle-preflight.py" "$s/"
   [[ -f "$SRC/no_story_class.py" ]] && cp "$SRC/no_story_class.py" "$s/"
+  [[ -f "$SRC/review_record.py" ]] && cp "$SRC/review_record.py" "$s/"
   cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$SRC/lib/strict-protected-paths.py" "$s/lib/"
   cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$SRC/fsm/outputs.py" "$s/fsm/"
   cp "$TMP/fake-project-queue.sh" "$s/project-queue.sh"

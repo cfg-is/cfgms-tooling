@@ -11,6 +11,10 @@
 #                                  issue; drops a story argument (no "Fixes #N"
 #                                  is written: it would close the epic)
 #
+# A no-story PR of class claude_dir (only .claude/ outside the settings files)
+# needs two clean review runs of the head in the host's review records
+# (review_record.py); the records live in a sandbox folder here.
+#
 # Hermetic: gh is a stand-in on PATH that answers from GH_* variables and
 # records every call; check-pr-author is a stand-in that says "internal";
 # sleep is a no-op.
@@ -39,6 +43,11 @@ check() {  # check <description> <haystack> <needle> [not]
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "$SANDBOX"' EXIT
 mkdir -p "$SANDBOX/bin" "$SANDBOX/home"
+# The host's review records (review_record.py), and a docker stand-in that
+# shows no container: collect closes a pending run only after its grace time.
+RECORDS="$SANDBOX/records"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$SANDBOX/bin/docker-none"
+chmod +x "$SANDBOX/bin/docker-none"
 
 cat > "$SANDBOX/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -100,6 +109,7 @@ run() {  # run <branch> <command...>   (stdout+stderr in $out, exit code in $rc,
   rc=0
   out=$(GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
         PATH="$SANDBOX/bin:$PATH" HOME="$SANDBOX/home" \
+        CFGMS_REVIEW_RECORD_DIR="$RECORDS" CFGMS_REVIEW_RECORD_DOCKER="$SANDBOX/bin/docker-none" \
         CFGMS_TEST_DISPATCH="$SANDBOX/bin/dispatch-stub" \
         CFGMS_TEST_PIPELINE_HELPER="$SCRIPT_DIR/mock-pipeline-helper.sh" \
         "$@" 2>&1) || rc=$?
@@ -210,14 +220,14 @@ GH_NS_FILES=".claude/settings.json||modified docs/a.md||modified"
 GH_LABELS=""
 run "$NOSTORY" "${REL[@]}" CFGMS_TEST_APPROVALS="maint ${HEAD_A}" "$POACT" enqueue 7 --head "$HEAD_A"
 check "approval class, an approval but no label: refused" "$out" "no_story_needs_human_release"
-for ap in docs/product/vision.md docs/architecture/decisions/031-x.md .claude/hooks/x.sh; do
+for ap in docs/product/vision.md docs/architecture/decisions/031-x.md .claude/settings.local.json .claude/hooks/x.sh; do
   GH_NS_FILES="${ap}||modified"
   run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
   check "approval class ($ap), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (${ap})"
 done
-GH_NS_FILES="docs/a.md|.claude/agents/x.md|renamed"
+GH_NS_FILES="docs/a.md|.claude/settings.json|renamed"
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
-check "a rename out of .claude/agents counts the old name: refused" "$out" "no_story_needs_human_release (.claude/agents/x.md)"
+check "a rename out of .claude/settings.json counts the old name: refused" "$out" "no_story_needs_human_release (.claude/settings.json)"
 GH_NS_FILES=".claude/tooling||modified go.mod||modified"
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "product code at the head: refused" "$out" "ENQUEUE_REFUSED:7:no_story_product_code (go.mod)"
@@ -225,30 +235,102 @@ check "product code: nothing is merged" "$calls" "pr merge" not
 GH_NS_FILES=""
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "files that cannot be read: refused" "$out" "ENQUEUE_REFUSED:7:no_story_files_unknown"
-# the tooling pointer is class approval: an agent PASS alone does not move it
-GH_NS_FILES=".claude/tooling||modified"
+# == class claude_dir: two clean review runs of the head, from the host's records ==
+rec() {  # rec <run_id> <head> <verdict> [findings] [pr]  -- a counted record, as collect writes it
+  mkdir -p "$RECORDS/runs"
+  chmod 700 "$RECORDS" "$RECORDS/runs"
+  printf '{"repo":"cfg-is/cfgms","pr":%s,"head":"%s","run_id":"%s","verdict":"%s","findings":%s}\n' \
+    "${5:-7}" "$2" "$1" "$3" "${4:-0}" > "$RECORDS/runs/$1.json"
+  chmod 600 "$RECORDS/runs/$1.json"
+}
+R1=r20261201T000000Z-7-0000000000000001
+R2=r20261201T000000Z-7-0000000000000002
+R3=r20261201T000000Z-7-0000000000000003
+for cd in .claude/agents/x.md .claude/commands/x.md .claude/tooling; do
+  GH_NS_FILES="${cd}||modified"
+  rm -rf "$RECORDS"
+  run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+  check "claude_dir ($cd), no records: refused with the count" "$out" "ENQUEUE_REFUSED:7:claude_dir_needs_two_clean_reviews (have 0 at aaaaaaa)"
+  check "claude_dir ($cd), no records: exits 3" "$rc" "3"
+  check "claude_dir ($cd), no records: nothing is merged" "$calls" "pr merge" not
+  check "claude_dir ($cd): a person's release is not asked for" "$out" "no_story_needs_human_release" not
+done
+GH_NS_FILES=".claude/agents/x.md||modified docs/a.md||modified"
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_A" PASS
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
-check "pointer, no release: refused (class approval)" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (.claude/tooling)"
-# ... and with a release of the head, the pointer is checked at enqueue too
-GH_LABELS="human-reviewed:ok"
+check "claude_dir, one clean run: refused" "$out" "ENQUEUE_REFUSED:7:claude_dir_needs_two_clean_reviews (have 1 at aaaaaaa)"
+check "claude_dir, one clean run: nothing is merged" "$calls" "pr merge" not
+rec "$R2" "$HEAD_A" PASS
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, two clean runs of the head: enqueued" "$out" "ENQUEUED:7"
+check "claude_dir, two clean runs: bound to the head" "$calls" "pr merge 7 --repo cfg-is/cfgms --squash --match-head-commit ${HEAD_A}"
+rec "$R3" "$HEAD_A" FAIL 2
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, two PASS and a FAIL of the head: refused" "$out" "ENQUEUE_REFUSED:7:claude_dir_needs_two_clean_reviews (have 2 at aaaaaaa)"
+check "claude_dir, a FAIL: says the FAIL blocks" "$out" "FAILED this head"
+check "claude_dir, a FAIL: nothing is merged" "$calls" "pr merge" not
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_B" PASS
+rec "$R2" "$HEAD_B" PASS
+rec "$R3" "$HEAD_A" PASS
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, clean runs of an older head do not count" "$out" "ENQUEUE_REFUSED:7:claude_dir_needs_two_clean_reviews (have 1 at aaaaaaa)"
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_A" PASS
+rec "$R2" "$HEAD_A" PASS 0 8
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, a clean run of another PR does not count" "$out" "(have 1 at aaaaaaa)"
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_A" PASS
+rec "$R2" "$HEAD_A" PASS
+chmod 644 "$RECORDS/runs/$R2.json"
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, a record others can read is not counted" "$out" "(have 1 at aaaaaaa)"
+chmod 600 "$RECORDS/runs/$R2.json"
+chmod 777 "$RECORDS/runs"
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, a record folder others can write: refused (fail closed)" "$out" "ENQUEUE_REFUSED:7:claude_dir_review_records_unknown (at aaaaaaa)"
+check "claude_dir, untrusted folder: nothing is merged" "$calls" "pr merge" not
+chmod 700 "$RECORDS/runs"
+# a verdict that only sits in a container's outbox is not counted until the
+# host collects it, and the host takes the PR and head from its own record
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_A" PASS
+mkdir -p "$RECORDS/pending" "$RECORDS/outbox/$R2"
+chmod 700 "$RECORDS/pending" "$RECORDS/outbox" "$RECORDS/outbox/$R2"
+printf '{"repo":"cfg-is/cfgms","pr":7,"head":"%s","run_id":"%s","started_at":"x"}\n' "$HEAD_A" "$R2" > "$RECORDS/pending/$R2.json"
+chmod 600 "$RECORDS/pending/$R2.json"
+printf '{"pr":7,"head":"%s","verdict":"PASS","findings":0}\n' "$HEAD_A" > "$RECORDS/outbox/$R2/verdict.json"
+run "$NOSTORY" env CFGMS_TEST_REVIEW_RECORD_NOW="$(( $(date +%s) + 10 ))" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, a run inside its grace time is not counted yet" "$out" "(have 1 at aaaaaaa)"
+run "$NOSTORY" env CFGMS_TEST_REVIEW_RECORD_NOW="$(( $(date +%s) + 3600 ))" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, the host collects a finished run: enqueued" "$out" "ENQUEUED:7"
+rm -rf "$RECORDS"
+# the tooling pointer is class claude_dir; with two clean runs it is still
+# checked at enqueue
+GH_NS_FILES=".claude/tooling||modified"
+rec "$R1" "$HEAD_A" PASS
+rec "$R2" "$HEAD_A" PASS
 GH_CMP_MAIN=ahead
-run "$NOSTORY" "${REL[@]}" CFGMS_TEST_APPROVALS="maint ${HEAD_A}" "$POACT" enqueue 7 --head "$HEAD_A"
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "pointer not on tooling main: refused at enqueue" "$out" "ENQUEUE_REFUSED:7:tooling_pointer_not_on_main"
 check "pointer not on main: nothing is merged" "$calls" "pr merge" not
 GH_CMP_MAIN=""
 GH_CMP_FWD=behind
-run "$NOSTORY" "${REL[@]}" CFGMS_TEST_APPROVALS="maint ${HEAD_A}" "$POACT" enqueue 7 --head "$HEAD_A"
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "pointer moved backward: refused at enqueue" "$out" "ENQUEUE_REFUSED:7:tooling_pointer_not_forward"
 GH_CMP_FWD=""
 # A base commit that cannot be read (empty, or an error body) is unknown, never
 # the default branch's pointer.
-run "$NOSTORY" "${REL[@]}" CFGMS_TEST_APPROVALS="maint ${HEAD_A}" GH_BASE_SHA="" "$POACT" enqueue 7 --head "$HEAD_A"
+run "$NOSTORY" env GH_BASE_SHA="" "$POACT" enqueue 7 --head "$HEAD_A"
 check "base commit unreadable: refused at enqueue" "$out" "ENQUEUE_REFUSED:7:tooling_pointer_unknown"
 check "base commit unreadable: nothing is merged" "$calls" "pr merge" not
-run "$NOSTORY" "${REL[@]}" CFGMS_TEST_APPROVALS="maint ${HEAD_A}" GH_BASE_SHA='{"message":"Not Found"}' "$POACT" enqueue 7 --head "$HEAD_A"
+run "$NOSTORY" env GH_BASE_SHA='{"message":"Not Found"}' "$POACT" enqueue 7 --head "$HEAD_A"
 check "base read returns an error body: refused at enqueue" "$out" "ENQUEUE_REFUSED:7:tooling_pointer_unknown"
-run "$NOSTORY" "${REL[@]}" CFGMS_TEST_APPROVALS="maint ${HEAD_A}" "$POACT" enqueue 7 --head "$HEAD_A"
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "pointer released, on main and forward: enqueued" "$out" "ENQUEUED:7"
+rm -rf "$RECORDS"
 GH_LABELS=""
 GH_NS_FILES="docs/a.md||modified"
 GH_CLOSES=12

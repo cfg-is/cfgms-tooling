@@ -10,20 +10,27 @@ that a person wrote it. One rule, used by `agent-dispatch.sh review-pr`,
 
   auto          only files under `docs/` that are not in an approval folder
                 below. The agent review decides; a PASS enqueues.
-  approval      only paths under `.claude/` (hooks, settings, agents,
-                commands, skills, pipeline config: what agents run and what
-                they are told; and the `.claude/tooling` gitlink, the tools
-                themselves, including these gates: `main` of the tooling
-                repository has no review rule at GitHub and every agent holds
-                a token that can push there) and/or `docs/`, and not only
-                auto paths. The
-                approval folders under `docs/` are `architecture/decisions/`
-                (ADRs), `product/` (product intent) and `development/` (the
-                procedures that agent definitions and CLAUDE.md tell agents to
-                follow). They are compared without case and with trailing dots
-                and spaces cut from each segment, so a look-alike
-                (`docs/Architecture/decisions/`, `docs/product./`) is approval
-                too. The agent reviews; a person lets it merge.
+  claude_dir    only paths under `.claude/` (agents, commands, skills,
+                pipeline config: what agents run and what they are
+                told; and the `.claude/tooling` gitlink, the tools
+                themselves), and/or auto paths, but not the permission
+                settings or the hooks folder below. Two independent clean agent reviews of the
+                head (two review runs whose verdicts the host recorded,
+                review_record.py) let it merge; no person.
+  approval      the permission settings under `.claude/` (a path segment
+                `settings.json` or `settings.local.json` anywhere under
+                `.claude/`) and the hooks folder `.claude/hooks/` (the
+                scripts the settings run on each tool call): the rules that
+                bound what agents may run. An agent that changes them changes
+                the rules it runs under, so agent reviews are not enough. And the approval folders under
+                `docs/`: `architecture/decisions/` (ADRs), `product/`
+                (product intent) and `development/` (the procedures that
+                agent definitions and CLAUDE.md tell agents to follow). All
+                are compared without case and with trailing dots and spaces
+                cut from each segment, so a look-alike
+                (`docs/Architecture/decisions/`, `docs/product./`,
+                `.claude/Settings.json.`, `.claude/Hooks./`) is approval too.
+                The agent reviews; a person lets it merge.
   product_code  anything else (product code, scripts, `.github/`,
                 `Makefile`, `go.mod`, files at the top): no no-story path; it
                 needs an issue. Also a path that is not a plain relative path.
@@ -48,10 +55,14 @@ Command line:
 import json
 import sys
 
-AUTO, APPROVAL, PRODUCT = "auto", "approval", "product_code"
+AUTO, CLAUDE_DIR, APPROVAL, PRODUCT = "auto", "claude_dir", "approval", "product_code"
 TOOLING_GITLINK = ".claude/tooling"
 _APPROVAL_DOCS = (("architecture", "decisions"), ("product",), ("development",))
-_RANK = {AUTO: 0, APPROVAL: 1, PRODUCT: 2}
+# Under .claude/: the permission settings, at any depth, and the hooks
+# folder (`.claude/hooks/`, the scripts those settings run on every tool call).
+_APPROVAL_CLAUDE_NAMES = ("settings.json", "settings.local.json")
+_APPROVAL_CLAUDE_TOP = ("hooks",)
+_RANK = {AUTO: 0, CLAUDE_DIR: 1, APPROVAL: 2, PRODUCT: 3}
 GITLINK, SYMLINK = "160000", "120000"
 MAX_LISTED = 3000  # GitHub lists at most 3000 files of a pull request
 
@@ -65,7 +76,7 @@ def path_class(path):
     if not path or path.startswith("/") or any(p in ("", ".", "..") for p in parts):
         return PRODUCT
     if path == TOOLING_GITLINK:
-        return APPROVAL
+        return CLAUDE_DIR
     if parts[0] == "docs" and len(parts) > 1:
         segs = [_norm(p) for p in parts[1:-1]]
         for folder in _APPROVAL_DOCS:
@@ -73,7 +84,10 @@ def path_class(path):
                 return APPROVAL
         return AUTO
     if parts[0] == ".claude" and len(parts) > 1:
-        return APPROVAL
+        segs = [_norm(p) for p in parts[1:]]
+        if segs[0] in _APPROVAL_CLAUDE_TOP or any(seg in _APPROVAL_CLAUDE_NAMES for seg in segs):
+            return APPROVAL
+        return CLAUDE_DIR
     return PRODUCT
 
 

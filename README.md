@@ -33,7 +33,8 @@ git submodule update --init
 1. Open a PR here. CI runs the suite against cfgms `develop`.
 2. After it merges, open a cfgms PR that moves the submodule pointer:
    `git -C .claude/tooling pull origin main && git add .claude/tooling`.
-   An agent reviews it, and a person lets it merge (class approval, below).
+   Two independent agent reviews of its head must PASS; then the pipeline
+   merges it (class claude_dir, below).
 3. After that merges, the host still runs the old tools until a person runs
    `git submodule update --init` in the cfgms checkout. The preflight reports
    this as `tooling_pointer_behind`.
@@ -52,22 +53,24 @@ in it cannot change what agents run or what the founder decided. One function,
   cannot change a hook, a setting, an agent definition, a command, the tools,
   an ADR, product intent or a development procedure. It does not guarantee that no agent reads the file: other docs
   (for example `docs/architecture/`) can still be reference material.
-- **approval**: anything under `.claude/` (hooks, `settings.json`, agent
-  definitions, commands, skills, pipeline config, and the `.claude/tooling`
-  pointer), ADRs
+- **claude_dir**: only paths under `.claude/` (agent definitions, commands,
+  skills, pipeline config, and the `.claude/tooling` pointer), with or without
+  auto paths, and no settings file and nothing under `.claude/hooks/` (below). It merges with no
+  person after **two independent clean agent reviews of the same head**,
+  counted from host records that no container can write (see "Two clean
+  reviews" below). A FAIL of that head blocks it until a new commit.
+- **approval**: the permission settings under `.claude/` (a path segment
+  `settings.json` or `settings.local.json`, at any depth), the hooks folder
+  `.claude/hooks/` (the scripts the settings run on each tool call), ADRs
   (`docs/architecture/decisions/`), product intent (`docs/product/`) and
-  development procedures (`docs/development/`). Hooks and settings decide what
-  agents may run; agent definitions and commands decide what they do; agent
+  development procedures (`docs/development/`). The settings decide what
+  agents may run, so an agent that changes them changes its own rules; agent
   definitions and CLAUDE.md tell agents to follow the files in
   `docs/development/`; ADRs and product intent are the founder's decisions.
-  The pointer is approval because the tools hold the gates themselves (the
-  release check, the quarantine, this class rule), `main` of the tooling
-  repository has no review rule at GitHub, and every agent holds a token
-  that can push there: an agent PASS alone must not move it.
-  The three folders are compared without case and with trailing dots and
-  spaces cut from each path segment, so a look-alike such as
-  `docs/Architecture/decisions/` is approval too. The agent still reviews it,
-  but its PASS is advice: a person lets it merge.
+  All are compared without case and with trailing dots and spaces cut from
+  each path segment, so a look-alike such as `docs/Architecture/decisions/`,
+  `.claude/Settings.json` or `.claude/Hooks/` is approval too. The agent still
+  reviews it, but its PASS is advice: a person lets it merge.
 - **product code**: anything else (code, `scripts/`, workflows, `Makefile`,
   `go.mod`, top-level files). Refused
   (`REVIEW_REFUSED:<PR>:no_story_product_code`); it needs an issue.
@@ -90,6 +93,38 @@ commit too (`po-act.sh enqueue <PR> --head <sha>`, else
 `no_story_pr_needs_reviewed_head`). Enqueue checks the class again at that
 head and refuses an approval-class PR without a valid release
 (`ENQUEUE_REFUSED:<PR>:no_story_needs_human_release (<path>)`).
+
+### Two clean reviews (class claude_dir)
+
+Agents and people share one GitHub account, so a PASS comment proves nothing:
+any container could post it. The count comes from host records instead
+(`scripts/review_record.py`), under `CFGMS_REVIEW_RECORD_DIR`, default
+`${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts` (folders mode 700,
+files mode 600):
+
+1. `agent-dispatch.sh review-pr` starts a review run: the host writes
+   `pending/<run_id>.json` (PR, head) and makes `outbox/<run_id>/`. Only that
+   folder is mounted, read-write, into that one container, at
+   `/review-verdict`. `runs/` and `pending/` are never mounted.
+2. The reviewer writes `/review-verdict/verdict.json`
+   (`{"pr", "head", "verdict": "PASS"|"FAIL", "findings"}`) and posts its
+   comment. It never enqueues.
+3. After the container is gone (docker shows no live container with label
+   `review_run=<run_id>`; with no container at all, after 5 minutes), the host
+   writes the counted record `runs/<run_id>.json`: PASS only for verdict PASS
+   with 0 findings naming the PR and head of the host's pending record; FAIL
+   for a FAIL or a PASS with findings; NONE for anything else. `review_record.py
+   count` does this collect step first.
+4. `po-act.sh enqueue <PR> --head <sha>` counts distinct runs at that head:
+   any FAIL refuses, and fewer than two PASS refuses, with
+   `ENQUEUE_REFUSED:<PR>:claude_dir_needs_two_clean_reviews (have <N> at <sha7>)`.
+   A folder or record that cannot be trusted (a link, another owner, group or
+   other write, a record with group or other bits) refuses with
+   `claude_dir_review_records_unknown`. Records of an older head do not count.
+
+review-pr starts a second run after one clean run of the head, and refuses a
+third (`head_already_reviewed`) once two are clean or one FAILED. The preflight
+recommends the next review or the enqueue from the same records.
 
 How an approval-class PR merges, in one of two ways:
 

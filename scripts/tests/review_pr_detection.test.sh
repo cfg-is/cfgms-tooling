@@ -866,6 +866,7 @@ run_nostory() {
     GH_GITMODULES="${NS_GITMODULES-$PR_ROOT/gitmodules}" GH_CMP_MAIN="${NS_CMP_MAIN:-behind}" \
     GH_CMP_FWD="${NS_CMP_FWD:-ahead}" GH_CLOSING="${NS_CLOSING:-}" GH_CLOSING_FAIL="${NS_CLOSING_FAIL:-}" \
     PATH="$PR_ROOT/bin:$CONFLICT_STUB_DIR:$PATH" HOME="$PR_ROOT/home" \
+    CFGMS_REVIEW_RECORD_DIR="$PR_ROOT/records" CFGMS_REVIEW_RECORD_DOCKER="$PR_ROOT/bin/docker" \
     CFGMS_TEST_COLLAB_PERM="${PERM:-admin}" CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" \
     CFGMS_TEST_REPO_ROOT="$PR_ROOT/repo" CFGMS_ADVERSARIAL_REVIEW_GATE=off \
     CFGMS_TEST_PIPELINE_HELPER="$SCRIPT_DIR/mock-pipeline-helper.sh" \
@@ -885,10 +886,51 @@ assert_adv "auto: class AUTO, PASS enqueues the reviewed head with no story" 'gr
 assert_adv "auto: the Reviewed head line, no board field, no assignee, trusted paths" 'grep -qx "    Reviewed head: ${NOSTORY_HEAD}" "$PR_ROOT/prompt.md" && ! grep -qF "update-field" "$PR_ROOT/prompt.md" && ! grep -qF "add-assignee" "$PR_ROOT/prompt.md" && ! grep -qF "./.claude/tooling/scripts/" "$PR_ROOT/prompt.md"'
 assert_adv "auto: story=0 label" 'grep -qx "story=0" "$PR_ROOT/docker-args.txt"'
 
-# approval: the tooling pointer (the tools hold the gates), hooks, settings, agents, ADRs, product intent
-run_nostory pointer false "$GL" ".claude/tooling\t\tmodified"
-assert_adv "pointer: class APPROVAL, the PASS does not enqueue" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-pointer.out' && grep -qF 'Its class is APPROVAL: it changes \`.claude/tooling\`' '$PR_ROOT/prompt.md' && ! grep -qF 'po-act.sh enqueue 4242' '$PR_ROOT/prompt.md'"
-for ap in .claude/settings.json .claude/hooks/block.sh .claude/agents/x.md docs/architecture/decisions/031-x.md docs/product/vision.md; do
+# claude_dir: the tooling pointer, commands, agents (not the settings files or hooks).
+# The host records the run and mounts only that run's outbox; the reviewer
+# never enqueues; two clean runs of the head and the third is refused.
+rm -rf "$PR_ROOT/records"
+for cd in .claude/tooling .claude/commands/c.md .claude/agents/x.md; do
+  if [[ "$cd" == .claude/tooling ]]; then tree="$GL"; else tree=""; fi
+  run_nostory "claude-${cd//\//_}" false "$tree" "${cd}\t\tmodified"
+  out="$PR_ROOT/launch-claude-${cd//\//_}.out"
+  assert_adv "claude_dir ($cd): dispatched with a recorded run" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$out' && grep -qE '^REVIEW_RUN:4242:r[0-9]{8}T[0-9]{6}Z-4242-[0-9a-f]{16}:${NOSTORY_HEAD}\$' '$out'"
+  assert_adv "claude_dir ($cd): class CLAUDE_DIR, the PASS does not enqueue" "grep -qF 'Its class is CLAUDE_DIR: it changes \`${cd}\`' '$PR_ROOT/prompt.md' && grep -qF 'Do NOT enqueue' '$PR_ROOT/prompt.md' && ! grep -qF 'po-act.sh enqueue 4242' '$PR_ROOT/prompt.md' && ! grep -qF 'human-reviewed:ok' '$PR_ROOT/prompt.md'"
+  assert_adv "claude_dir ($cd): the prompt asks for the verdict file" "grep -qF '/review-verdict/verdict.json' '$PR_ROOT/prompt.md' && grep -qF '\"head\": \"${NOSTORY_HEAD}\"' '$PR_ROOT/prompt.md'"
+  assert_adv "claude_dir ($cd): only the run's outbox is mounted, not runs/ or pending/" "grep -qE '^$PR_ROOT/records/outbox/r[0-9TZ-]+[0-9a-f]{16}:/review-verdict\$' '$PR_ROOT/docker-args.txt' && ! grep -qE '$PR_ROOT/records(/runs|/pending)?(:|/runs|/pending)' '$PR_ROOT/docker-args.txt' && grep -qE '^review_run=r[0-9TZ-]+[0-9a-f]{16}\$' '$PR_ROOT/docker-args.txt'"
+  rm -rf "$PR_ROOT/records"
+done
+# the record folder is not trusted: the count before the launch fails
+# closed, so no run is started and no container
+mkdir -p "$PR_ROOT/records"
+chmod 777 "$PR_ROOT/records"
+run_nostory claude-untrusted false "" ".claude/agents/x.md\t\tmodified"
+refused claude-untrusted "review_records_unknown"
+assert_adv "claude-untrusted: no pending run is recorded" "[[ ! -e '$PR_ROOT/records/pending' ]]"
+rm -rf "$PR_ROOT/records"
+# two clean counted runs of the head: a third run is refused; a FAIL too
+rec_run() {  # rec_run <n> <verdict>
+  mkdir -p "$PR_ROOT/records/runs"
+  chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
+  local id="r20261201T000000Z-4242-000000000000000$1"
+  printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"%s","verdict":"%s","findings":0}' \
+    "$NOSTORY_HEAD" "$id" "$2" > "$PR_ROOT/records/runs/$id.json"
+  chmod 600 "$PR_ROOT/records/runs/$id.json"
+}
+rec_run 1 PASS
+run_nostory claude-one false "" ".claude/agents/x.md\t\tmodified"
+assert_adv "claude_dir: one clean run, the second run starts" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-claude-one.out'"
+rec_run 2 PASS
+run_nostory claude-two false "" ".claude/agents/x.md\t\tmodified"
+refused claude-two "head_already_reviewed (claude_dir: two clean reviews recorded at ${NOSTORY_HEAD:0:7})"
+rm -rf "$PR_ROOT/records"
+rec_run 1 FAIL
+run_nostory claude-fail false "" ".claude/agents/x.md\t\tmodified"
+refused claude-fail "head_already_reviewed (claude_dir: a review FAILED ${NOSTORY_HEAD:0:7})"
+rm -rf "$PR_ROOT/records"
+
+# approval: the settings files, ADRs, product intent
+for ap in .claude/settings.json .claude/settings.local.json docs/architecture/decisions/031-x.md docs/product/vision.md; do
   run_nostory "approval-${ap//\//_}" false "" "${ap}\t\tmodified"
   assert_adv "approval ($ap): reviewed, but the PASS does not enqueue" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-approval-${ap//\//_}.out' && grep -qF 'Its class is APPROVAL: it changes \`${ap}\`' '$PR_ROOT/prompt.md' && grep -qF 'Do NOT enqueue' '$PR_ROOT/prompt.md' && grep -qF 'human-reviewed:ok' '$PR_ROOT/prompt.md' && ! grep -qF 'po-act.sh enqueue 4242' '$PR_ROOT/prompt.md'"
 done
@@ -946,6 +988,8 @@ NS_CLOSING_FAIL=1 run_nostory closingfail false "" "docs/a.md\t\tmodified"
 refused closingfail "closing_refs_unknown"
 
 assert_adv "class hook: approval for settings" '[[ "$("$DISPATCH" _test-no-story-class .claude/tooling .claude/settings.json)" == "approval .claude/settings.json" ]]'
+assert_adv "class hook: claude_dir for the pointer and a command" '[[ "$("$DISPATCH" _test-no-story-class .claude/tooling .claude/commands/x.md)" == "claude_dir .claude/commands/x.md" ]]'
+assert_adv "class hook: approval for a hook" '[[ "$("$DISPATCH" _test-no-story-class .claude/tooling .claude/hooks/x.sh)" == "approval .claude/hooks/x.sh" ]]'
 assert_adv "class hook: product code wins" '[[ "$("$DISPATCH" _test-no-story-class docs/a.md go.mod)" == "product_code go.mod" ]]'
 
 echo
