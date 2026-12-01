@@ -29,11 +29,18 @@ Compare rules (documented in the testcell README):
   other than the current one. Usable means: a finite value (not no data, not an
   error, not +Inf or -Inf), not recorded while the kill switch was engaged, and
   not of a revision in the deploy state's no-retry record (a revision whose
-  deploy failed or was rolled back). When the reference revision has several
-  records, the newest one is used.
+  deploy failed or was rolled back). The reference value is the median of the
+  reference revision's last REFERENCE_SAMPLES (12) usable values.
 - Regression: a change in the query's worse direction of more than
-  max(tolerance.absolute, tolerance.ratio * |reference|). Exactly the allowance
-  is not a regression (compared with a small relative epsilon, so float
+  max(tolerance.absolute, tolerance.ratio * |reference|, noise), where noise
+  is the larger of two parts: the reference revision's spread (the larger of
+  2 x the median absolute deviation and the interquartile range of those
+  values, quartiles by linear interpolation at p x (n - 1)) and, for a query with buckets, the
+  width of the histogram bucket holding the reference value, capped at
+  BUCKET_CAP (0.5) times |reference|. noise itself is capped at NOISE_CAP
+  (0.9 for worse "higher", 0.45 for "lower") times |reference|, so a
+  doubling or a halving always regresses. The reference's PromQL, at and ts
+  are its newest record's; a report line names a median as one. Exactly the allowance is not a regression (compared with a small relative epsilon, so float
   rounding does not turn the edge into a regression). A non-finite current
   value in the worse direction is a regression.
 - No reference: no_baseline. Query error: error. Kill switch engaged:
@@ -92,6 +99,17 @@ FULL_REVISION_RE = re.compile(r"^[0-9a-f]{40}(?:[0-9a-f]{24})?$")
 # Relative slack for the tolerance edge: 1.2 -> 1.5 with an allowance of 0.3
 # gives a delta of 0.30000000000000004 in binary floating point.
 EDGE_EPSILON = 1e-9
+# The reference value of a series is the median of the reference revision's last
+# REFERENCE_SAMPLES usable values (one per load cycle), not its newest one alone.
+REFERENCE_SAMPLES = 12
+# The noise part of the allowance never exceeds this share of the reference, so
+# a doubling (worse "higher": delta = reference) or a halving (worse "lower":
+# delta = reference / 2) is always more than the allowance.
+NOISE_CAP = {"higher": 0.9, "lower": 0.45}
+# The bucket part of the noise allowance never exceeds this share of the
+# reference: adjacent bucket bounds differ 2-3x, so an uncapped bucket width
+# would reach NOISE_CAP every time and nothing below about 1.9x would regress.
+BUCKET_CAP = 0.5
 # A rewrite's temp file older than this is left over from a crash.
 STALE_TMP_SECONDS = 3600
 
@@ -180,6 +198,10 @@ class BaselineStore:
             h.last_seen[r["revision"]] = pos
             if _usable(r):
                 h.usable[r["revision"]] = (pos, {k: r.get(k) for k in _REF_FIELDS})
+                vals = h.recent.setdefault(r["revision"], [])
+                vals.append(float(r["value"]))
+                if len(vals) > REFERENCE_SAMPLES:
+                    del vals[0]
         self.damaged_lines = damaged
         return out
 
@@ -317,11 +339,12 @@ _REF_FIELDS = ("revision", "value", "promql", "at", "ts")
 class SeriesHistory:
     """What one streamed read keeps of one series."""
 
-    __slots__ = ("usable", "last_seen")
+    __slots__ = ("usable", "last_seen", "recent")
 
     def __init__(self):
         self.usable: dict[str, tuple[int, dict]] = {}   # revision -> (position, newest usable record)
         self.last_seen: dict[str, int] = {}              # revision -> position of its newest record
+        self.recent: dict[str, list[float]] = {}         # revision -> its last REFERENCE_SAMPLES usable values
 
     def reference(self, current: str, excluded) -> dict | None:
         cands = [v for rev, v in self.usable.items() if rev != current and rev not in excluded]
@@ -338,10 +361,73 @@ class SeriesHistory:
         return max(cands, key=lambda v: v[0])[1] if cands else None
 
 
-def is_regression(q: Query, previous: float, current: float) -> tuple[bool, float, float]:
+def bucket_width(buckets: tuple, value: float) -> float:
+    """The width of the histogram bucket that holds value: upper bound minus the
+    bound below it (0 below the first). 0 without buckets, and above the last
+    finite bound, where histogram_quantile returns that bound and no width is
+    known."""
+    lower = 0.0
+    for upper in buckets:
+        if value <= upper:
+            return upper - lower
+        lower = upper
+    return 0.0
+
+
+def reference_stats(values: list[float]) -> tuple[float, float]:
+    """(median, spread) of a revision's recent usable values. The spread is the
+    larger of 2 x the median absolute deviation from the median and the
+    interquartile range (_iqr). One outlier among the values widens neither,
+    as it would widen max - min. The IQR keeps a two-level series (seven 1s
+    and five 5s: MAD 0) from having no spread at all."""
+    median = _median(values)
+    return median, max(2 * _median([abs(x - median) for x in values]), _iqr(values))
+
+
+def _iqr(values: list[float]) -> float:
+    """Q3 - Q1, each quartile by linear interpolation between the closest ranks
+    of the sorted values: the quantile at p is at position p x (n - 1), counted
+    from 0 (the "inclusive" method of Python's statistics.quantiles, and
+    numpy's default). 0 for fewer than two values."""
+    v = sorted(values)
+    if len(v) < 2:
+        return 0.0
+
+    def q(p):
+        pos = p * (len(v) - 1)
+        lo = int(pos)
+        hi = min(lo + 1, len(v) - 1)
+        return v[lo] + (pos - lo) * (v[hi] - v[lo])
+    return q(0.75) - q(0.25)
+
+
+def _median(values: list[float]) -> float:
+    v = sorted(values)
+    n = len(v)
+    return v[n // 2] if n % 2 else (v[n // 2 - 1] + v[n // 2]) / 2
+
+
+def noise_parts(q: Query, previous: float, spread: float) -> tuple[float, float]:
+    """(spread part, bucket part) of the noise allowance. The bucket part is the
+    width of the histogram bucket that holds the reference value, capped at
+    BUCKET_CAP * |previous| (0 for a query without buckets)."""
+    return spread, min(bucket_width(q.buckets, previous), BUCKET_CAP * abs(previous))
+
+
+def noise_allowance(q: Query, previous: float, spread: float) -> float:
+    """The part of the allowance that measurement noise earns: the larger of the
+    two noise parts, capped at NOISE_CAP[q.worse] * |previous| so a doubling
+    (worse "higher") or a halving (worse "lower") always regresses."""
+    return min(max(noise_parts(q, previous, spread)), NOISE_CAP[q.worse] * abs(previous))
+
+
+def is_regression(q: Query, previous: float, current: float,
+                  spread: float = 0.0) -> tuple[bool, float, float]:
     """(regressed, delta in the worse direction, allowance). previous must be
-    finite (the store never offers another reference)."""
-    allowed = max(q.tolerance_absolute, q.tolerance_ratio * abs(previous))
+    finite (the store never offers another reference). spread is the reference
+    revision's spread over its recent values (reference_stats; 0 for one value)."""
+    allowed = max(q.tolerance_absolute, q.tolerance_ratio * abs(previous),
+                  noise_allowance(q, previous, spread))
     delta = current - previous if q.worse == "higher" else previous - current
     slack = EDGE_EPSILON * max(1.0, abs(allowed), abs(previous))
     return delta > allowed + slack, delta, allowed
@@ -368,6 +454,9 @@ class Comparison:
     delta: float | None = None
     error: str = ""
     mature_in: float | None = None   # not_mature: seconds until the window is all this revision's
+    previous_samples: int = 0        # how many of the reference revision's values previous_value is the median of
+    noise_spread: float | None = None   # noise part 1: 2 x MAD of those values (reference_stats)
+    noise_bucket: float | None = None   # noise part 2: the reference value's bucket width, capped (noise_parts)
 
     def to_dict(self) -> dict:
         return dict(self.__dict__)
@@ -464,9 +553,19 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
                 # stopped, not just lost data: no_data again.
                 h = history.get(key)
                 ref = h.recent_usable(lost_within, since=at - lost_days * 86400) if h else None
+            spread = 0.0
             if ref is not None:
                 c.previous_revision, c.previous_value = ref["revision"], ref["value"]
                 c.previous_promql, c.previous_at, c.previous_ts = ref.get("promql", ""), ref.get("at"), ref.get("ts", "")
+                recent = history[key].recent.get(ref["revision"]) if key in history else None
+                if value is not None and recent:
+                    # Compared with the median of the reference revision's recent
+                    # values; their spread is part of the noise allowance.
+                    # previous_promql, previous_at and previous_ts stay those of
+                    # the reference revision's newest record, and the report line
+                    # says the value is a median of previous_samples values.
+                    c.previous_value, spread = reference_stats(recent)
+                    c.previous_samples = len(recent)
             if kill_switch:
                 c.status = "kill_switch"
             elif error:
@@ -479,7 +578,8 @@ def compare(queries: list[Query], prom: Prometheus, params: dict, *, revision: s
             elif ref is None:
                 c.status = "no_baseline"
             else:
-                regressed, c.delta, c.allowed = is_regression(q, ref["value"], value)
+                regressed, c.delta, c.allowed = is_regression(q, c.previous_value, value, spread)
+                c.noise_spread, c.noise_bucket = noise_parts(q, c.previous_value, spread)
                 c.status = "regression" if regressed else "ok"
             # A regressed value is recorded but flagged: it is never a
             # reference until an operator accepts it (testcell baseline accept),
@@ -532,9 +632,19 @@ def verdict(run: BaselineRun) -> tuple[str, list[str]]:
 
 def finding_text(c: Comparison) -> str:
     if c.status == "regression":
-        return (f"{c.name}: {c.previous_value:g} at {c.previous_revision} -> {c.value:g} "
-                f"(allowance {c.allowed:g})")
+        return (f"{c.name}: {c.previous_value:g}{reference_note(c)} at {c.previous_revision} -> "
+                f"{c.value:g} (allowance {c.allowed:g}; noise spread={c.noise_spread or 0:g}, "
+                f"bucket={c.noise_bucket or 0:g})")
     return f"{c.name}: no data; it had {c.previous_value:g} at {c.previous_revision}"
+
+
+def reference_note(c: Comparison) -> str:
+    """The note after a reference value that is a median of more than one value:
+    " (median of N values; newest record <ts>)"; the PromQL, at and ts kept with the comparison
+    are the newest record's. Empty for a single value, which is that record's."""
+    if c.previous_samples > 1:
+        return f" (median of {c.previous_samples} values; newest record {c.previous_ts or 'unknown'})"
+    return ""
 
 
 def alert_key(kind: str, candidate: str, baseline: str) -> str:

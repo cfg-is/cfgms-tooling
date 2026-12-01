@@ -21,6 +21,7 @@ sys.path.insert(2, str(Path(__file__).resolve().parent))
 
 import cell  # noqa: E402
 import driver  # noqa: E402
+import realstewards  # noqa: E402
 from alerts import AlertSink  # noqa: E402
 from cellstate import DeployState, KillSwitch  # noqa: E402
 from queries import load_catalog  # noqa: E402
@@ -243,6 +244,40 @@ class CycleTests(unittest.TestCase):
         self.assertFalse(lst["ok"])
         self.assertEqual(lst["detail"], "Error: 503 Service Unavailable")
         self.assertTrue(rows[-1]["ok"])
+
+    def test_raw_8bit_control_byte_from_a_scenario_call_is_withheld_not_a_crash(self):
+        # steward list runs a real child that writes a raw 0x9B to stderr and exits
+        # 1, decoded with the keyword arguments the driver passes; every other call
+        # is the usual fake.
+        with tempfile.TemporaryDirectory() as tmp:
+            script = Path(tmp, "emit_steward_list.py")
+            raw = list(b"Error: lost steward-9" + bytes([0x9B]) + b"1 q99-zzz\n")
+            script.write_text(f"import sys\nsys.stderr.buffer.write(bytes({raw}))\nsys.exit(1)\n",
+                              encoding="utf-8")
+            clock = FakeClock()
+            fake = FakeCLI(clock, dict(job_handlers(["Status:  completed\n"])))
+            seen = {}
+
+            def runner(argv, **kw):
+                if argv[3:5] == ["steward", "list"]:
+                    seen.update(kw)
+                    env = dict(kw.pop("env") or {})
+                    env.setdefault("SYSTEMROOT", os.environ.get("SYSTEMROOT", ""))
+                    return subprocess.run([sys.executable, "-I", str(script)], env=env, **kw)
+                return fake(argv, **kw)
+            Path(tmp, "rev").write_text("abc1234\n")
+            comp = composition(tmp)
+            err = io.StringIO()
+            with contextlib.redirect_stderr(err):
+                driver.run_cycle(comp, driver.load_settings(comp), 0, runner=runner, clock=clock,
+                                 sleep=clock.sleep, rows=ROWS)
+            rows = results(tmp)
+        self.assertEqual((seen.get("encoding"), seen.get("errors")), ("utf-8", "replace"))
+        lst = [r for r in rows if r["step"] == "steward_list"][0]
+        self.assertFalse(lst["ok"])
+        self.assertEqual(lst["detail"], realstewards.DETAIL_WITHHELD)
+        self.assertNotIn("Traceback", err.getvalue())
+        self.assertNotIn("99-zzz", json.dumps(rows))
 
     def test_scenario_exception_is_isolated(self):
         def boom(args):
@@ -612,6 +647,10 @@ class PrometheusCompareTests(unittest.TestCase):
         self.write_tc(self.srv.url)
         self.sink = os.path.join(self.tmp, "alerts.jsonl")
         self.cpath = os.path.join(self.tmp, "composition.json")
+        # enforce is refused at load until cfgms-tooling #109; its code path stays
+        # tested here so it works when #109 turns it back on.
+        driver.ENFORCE_AVAILABLE = True
+        self.addCleanup(setattr, driver, "ENFORCE_AVAILABLE", False)
         self.set_mode("enforce")
         self.loads = [q for q in load_catalog().values() if q.kind == "load"]
         self.rows = []
@@ -856,6 +895,34 @@ class PrometheusCompareTests(unittest.TestCase):
         self.assertEqual(rc, 4, out)
         self.assertIn("kill switch engaged", out)
 
+    def test_series_line_gives_the_allowance_noise_parts_and_median_note(self):
+        self.deploy(RA, 500, 27)
+        for v in (10, 12, 11):           # three records of RA: the reference is their median
+            self.answer(v)
+            self.compare()
+        with open(os.path.join(self.tc_dir, "baselines.jsonl"), encoding="utf-8") as f:
+            records = [json.loads(line) for line in f]
+        newest_ts = [r for r in records if r["query"] == "load.config_convergence_p95@3"][-1]["ts"]
+        self.deploy(RB, 500, 28)
+        self.answer(11)
+        rc, out, _ = self.compare()
+        line = next(ln for ln in out.splitlines()
+                    if ln.startswith("LOAD SERIES ok load.config_convergence_p95@3 "))
+        # The note is baseline.reference_note's text, not a copy kept in the driver.
+        self.assertIn(f"previous=11@{RA} (median of 3 values; newest record {newest_ts})", line)
+        # config_convergence: 2 x MAD 2 / IQR 1 -> spread 2; the bucket (10, 30] is 20
+        # wide, capped at 0.5 x 11 = 5.5; noise 5.5 < cap 9.9; allowance 5.5.
+        self.assertIn("allowance=5.5 (noise spread=2, bucket=5.5)", line)
+        self.assertEqual(rc, 0, out)
+        # The driver calls baseline.reference_note rather than formatting its own.
+        orig = driver.baseline.reference_note
+        driver.baseline.reference_note = lambda c: " <reference note>"
+        try:
+            _, out, _ = self.compare()
+        finally:
+            driver.baseline.reference_note = orig
+        self.assertIn(f"previous=11@{RA} <reference note>", out)
+
     def test_no_retry_revisions_are_never_the_reference(self):
         rc_ = "c" * 40
         self.deploy(RA, 500, 27)
@@ -868,7 +935,7 @@ class PrometheusCompareTests(unittest.TestCase):
         self.deploy(rc_, 500, 29)
         self.answer(9)  # vs RB (5): a regression; vs RA (10): ok
         rc, out, _ = self.compare()
-        self.assertIn(f"LOAD SERIES ok load.config_convergence_p95@2 value=9 previous=10@{RA}", out)
+        self.assertIn(f"LOAD SERIES ok load.config_convergence_p95@3 value=9 previous=10@{RA}", out)
         self.assertEqual(rc, 0, out)
 
     def test_a_candidate_prefix_shorter_than_7_is_not_the_running_revision(self):
@@ -1062,6 +1129,20 @@ class PrometheusCompareTests(unittest.TestCase):
         self.compare()
         self.deploy(RB, 500, 29)
         self.assertEqual(self.compare()[0], 4)
+
+    def test_enforce_is_refused_until_109_and_measure_still_loads(self):
+        driver.ENFORCE_AVAILABLE = False      # the shipped value
+        with self.assertRaises(cell.CompositionError) as cm:
+            driver.load_settings(composition(self.tmp, prometheus_compare="enforce", testcell_config=self.tc_cfg))
+        self.assertIn("enforce is not available until series regressions must persist across windows, "
+                      "cfgms-tooling #109", str(cm.exception))
+        self.assertEqual(driver.load_settings(composition(
+            self.tmp, prometheus_compare="measure", testcell_config=self.tc_cfg))["prometheus_compare"], "measure")
+        # The compare command refuses it with the same message, as a composition error.
+        self.set_mode("enforce")
+        rc, out, err = self.compare()
+        self.assertEqual(rc, 2, out + err)
+        self.assertIn("cfgms-tooling #109", out + err)
 
     def test_mode_is_validated_and_needs_the_testcell_config(self):
         with self.assertRaises(cell.CompositionError):

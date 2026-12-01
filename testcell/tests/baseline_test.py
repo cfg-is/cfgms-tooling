@@ -173,10 +173,130 @@ class CompareTest(Base):
         self.assertEqual((c.previous_revision, c.status), (R0, "regression"))
         self.assertEqual(len(self.store.records()), 3, "every run is recorded")
 
-    def test_newest_record_of_the_reference_revision_is_used(self):
-        self.run_at(R0, 10)
-        self.run_at(R0, 12)
-        self.assertEqual(self.run_at(R1, 12).previous_value, 12)
+    def test_reference_value_is_the_median_of_the_reference_revisions_recent_values(self):
+        for v in (10, 20, 12):
+            self.run_at(R0, v)
+        c = self.run_at(R1, 12)
+        # median 12; deviations 2, 8, 0 -> 2 x MAD 4; quartiles 11 and 16 -> IQR 5: spread 5
+        self.assertEqual((c.previous_revision, c.previous_value, c.previous_samples, c.noise_spread),
+                         (R0, 12, 3, 5))
+        self.assertEqual(c.status, "ok")
+
+    def test_median_uses_only_the_last_reference_samples(self):
+        # 20 records: only the last REFERENCE_SAMPLES (12) count.
+        for i in range(20):
+            self.run_at(R0, 100 if i < 8 else 10)
+        c = self.run_at(R1, 10)
+        self.assertEqual((c.previous_value, c.previous_samples, c.noise_spread),
+                         (10, baseline.REFERENCE_SAMPLES, 0))
+
+    def test_report_line_names_a_median_and_the_newest_record(self):
+        for v in (10, 10, 10, 10):
+            self.run_at(R0, v)
+        newest_ts = self.store.records()[-1]["ts"]
+        c = self.run_at(R1, 30)
+        self.assertEqual(c.status, "regression")
+        self.assertEqual(c.previous_ts, newest_ts)
+        text = baseline.finding_text(c)
+        self.assertIn(f"10 (median of 4 values; newest record {newest_ts}) at {R0} -> 30", text)
+        self.assertIn("noise spread=0, bucket=0", text)
+        # One value: the reference is that record, with no median note.
+        fresh = BaselineStore(self.dir / "one.jsonl")
+        self.srv.vector(RENDERED, 10)
+        self.run_q(R0, store=fresh)
+        self.srv.vector(RENDERED, 30)
+        one = self.run_q(R1, store=fresh).comparisons[0]
+        self.assertNotIn("median", baseline.finding_text(one))
+
+    # The noise allowance, from what the lab saw on unchanged builds.
+    COMPLETION_BUCKETS = (0.01, 0.05, 0.1, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300)
+    API_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30)
+    # sync_dna completion p95 every 30 min over 12 h on one unchanged build.
+    SYNC_DNA = (2.81, 3.64, 3.23, 4.32, 6.52, 4.26, 4.03, 5.11, 4.30, 4.72, 4.15, 5.34)
+
+    def completion_q(self, **kw):
+        return lq(tolerance_ratio=0.25, tolerance_absolute=0.5, buckets=self.COMPLETION_BUCKETS, **kw)
+
+    def api_q(self, **kw):
+        return lq(tolerance_ratio=0.25, tolerance_absolute=0.05, buckets=self.API_BUCKETS, **kw)
+
+    def test_noisy_but_unchanged_series_is_not_flagged(self):
+        # Reference: median 4.28, 2 x MAD 1.08, bucket (2.5, 5] width 2.5 capped
+        # at 0.5 x 4.28 = 2.14 -> allowance 2.14.
+        q = self.completion_q()
+        for v in self.SYNC_DNA:
+            self.run_at(R0, v, q=q)
+        for v in (6.35, 2.81):     # the next build's compare reading, and the old build's low
+            with self.subTest(v=v):
+                c = self.run_at(R1, v, q=q)
+                self.assertEqual(c.status, "ok", c)
+                self.assertEqual(c.previous_samples, 12)
+                self.assertAlmostEqual(c.allowed, 2.14)
+        # The old build's own high (6.52, 2.24 over the median) is past that
+        # allowance: with the robust spread it is flagged.
+        self.assertEqual(self.run_at(R1, 6.52, q=q).status, "regression")
+
+    def test_noisy_series_still_flags_a_doubling(self):
+        q = self.completion_q()
+        for v in self.SYNC_DNA:
+            self.run_at(R0, v, q=q)
+        median = sorted(self.SYNC_DNA)[5] / 2 + sorted(self.SYNC_DNA)[6] / 2
+        c = self.run_at(R1, 2 * median, q=q)
+        self.assertEqual(c.status, "regression", c)
+        self.assertLess(c.allowed, median)   # the noise part is capped below the reference
+
+    def test_steps_below_two_x_across_wide_buckets_are_flagged(self):
+        # The bucket part is the reference value's bucket, capped at half the
+        # reference: a step of about 1.9x is a regression.
+        for name, q, before, after in (("api 0.09 -> 0.17", self.api_q(), 0.09, 0.17),
+                                       ("api 0.26 -> 0.49", self.api_q(), 0.26, 0.49),
+                                       ("completion 10.5 -> 19.9", self.completion_q(), 10.5, 19.9),
+                                       ("completion 61 -> 115", self.completion_q(), 61, 115)):
+            with self.subTest(name):
+                store = BaselineStore(self.dir / (name.split()[0] + str(before) + ".jsonl"))
+                for _ in range(5):
+                    self.srv.vector(RENDERED, before)
+                    self.run_q(R0, q, store=store)
+                self.srv.vector(RENDERED, after)
+                c = self.run_q(R1, q, store=store).comparisons[0]
+                self.assertEqual(c.status, "regression", c)
+                self.assertLessEqual(c.noise_bucket, 0.5 * before + 1e-12)
+
+    def test_one_outlier_does_not_widen_the_spread(self):
+        q = self.completion_q()
+        for v in [1.0] * 11 + [1.89]:
+            self.run_at(R0, v, q=q)
+        c = self.run_at(R1, 1.85, q=q)
+        self.assertEqual(c.noise_spread, 0)          # max - min would be 0.89
+        self.assertEqual(c.status, "regression", c)
+
+    def test_two_level_reference_gets_the_iqr_but_the_cap_still_decides(self):
+        # Seven 1s and five 5s: the median is 1, MAD 0, IQR 4. The spread is 4,
+        # but noise is capped at 0.9 x |reference| = 0.9 so that a doubling always
+        # regresses; 5 is five times the median, so it is flagged: a known false
+        # flag (the reference read 5 in 5 of 12 cycles) that cfgms-tooling #109 addresses.
+        q = self.completion_q()
+        for v in [1.0] * 7 + [5.0] * 5:
+            self.run_at(R0, v, q=q)
+        c = self.run_at(R1, 5.0, q=q)
+        self.assertEqual((c.previous_value, c.noise_spread), (1.0, 4.0))
+        self.assertAlmostEqual(c.allowed, 0.9)
+        self.assertEqual(c.status, "regression")
+
+    def test_bucket_boundary_series_still_flags_a_doubling(self):
+        q = self.api_q()
+        for _ in range(5):
+            self.run_at(R0, 0.093, q=q)
+        self.assertEqual(self.run_at(R1, 0.186, q=q).status, "regression")
+
+    def test_a_falling_series_flags_a_halving_whatever_its_noise(self):
+        q = lq(worse="lower", tolerance_ratio=0.1, tolerance_absolute=0.0)
+        for v in (30, 10, 20, 25, 15):   # median 20, 2 x MAD 10: capped at 0.45 x 20 = 9
+            self.run_at(R0, v, q=q)
+        c = self.run_at(R1, 9.9, q=q)     # below half
+        self.assertEqual(c.status, "regression", c)
+        self.assertAlmostEqual(c.allowed, 9.0)
+        self.assertEqual(self.run_at(R1, 11.5, q=q).status, "ok")
 
     def test_infinite_reference_is_not_usable(self):
         self.run_at(R0, 10)
@@ -249,7 +369,7 @@ class CompareTest(Base):
     def test_index_keeps_one_record_per_series_and_revision(self):
         for i in range(30):
             self.run_at(R0, 10 + i)
-        self.run_at(R1, 45)
+        self.run_at(R1, 40)   # within the allowance of R0's median (33.5, spread 11): usable
         h = self.store.index()[series_key(lq(), PARAMS)]
         self.assertEqual(sorted(h.usable), sorted([R0, R1]))
         self.assertEqual(h.usable[R0][1]["value"], 39, "the newest record of R0")
@@ -816,6 +936,26 @@ class LoadSchemaTest(unittest.TestCase):
         for name in ("load.api_request_p95", "load.api_5xx_ratio"):
             self.assertIn("jobs", cat[name].each[1])
         self.assertEqual(cat["load.stewards_heartbeat_fresh"].worse, "lower")
+        # Every histogram_quantile load query declares its bucket bounds; the others do not.
+        for q in loads:
+            self.assertEqual(bool(q.buckets), q.promql.startswith("histogram_quantile("), q.ref)
+
+    def test_buckets_must_be_ascending_positive_numbers(self):
+        d = self._copy()
+        f = d / "load.api_request_p95.json"
+        # json.dumps writes float("inf") and float("nan") as Infinity and NaN,
+        # which json.loads reads back: non-finite bounds must be refused too.
+        for bad in ([], [0.1, 0.1], [0.5, 0.1], [0, 1], ["1"], 1, [True],
+                    [0.1, float("inf")], [float("nan")], [0.1, float("nan"), 1]):
+            with self.subTest(bad=bad):
+                self._edit(f, buckets=bad)
+                with self.assertRaises(CatalogError):
+                    load_catalog(d, check_lock=False)
+        f2 = d / "gate.controllers_up.json"
+        self._edit(f, buckets=[0.1, 1])
+        self._edit(f2, buckets=[0.1, 1])
+        with self.assertRaises(CatalogError):   # a gate query has no baseline compare
+            load_catalog(d, check_lock=False)
 
     def test_invalid_load_definitions_refused(self):
         f = "load.api_5xx_ratio.json"
@@ -1022,6 +1162,55 @@ class CliTest(Base):
         self.assertFalse(any(r["isolation"] == "filtered" for r in rows.values()))
         rc, out, _ = self.cli("queries", "isolation")
         self.assertIn("MIXED", out)
+
+
+class NoiseAllowanceTest(unittest.TestCase):
+    def test_bucket_width(self):
+        b = (0.1, 0.25, 0.5)
+        self.assertEqual(baseline.bucket_width(b, 0.05), 0.1)
+        self.assertEqual(baseline.bucket_width(b, 0.1), 0.1)      # an upper bound is inside its bucket
+        self.assertAlmostEqual(baseline.bucket_width(b, 0.145), 0.15)
+        self.assertEqual(baseline.bucket_width(b, 0.75), 0.0)     # above the last finite bound
+        self.assertEqual(baseline.bucket_width((), 3.0), 0.0)
+
+    def test_reference_stats(self):
+        self.assertEqual(baseline.reference_stats([5.0]), (5.0, 0.0))
+        self.assertEqual(baseline.reference_stats([3.0, 1.0, 2.0]), (2.0, 2.0))
+        self.assertEqual(baseline.reference_stats([4.0, 1.0, 2.0, 3.0]), (2.5, 2.0))   # 2 x MAD (1.0)
+        self.assertEqual(baseline.reference_stats([1.0] * 11 + [1.89]), (1.0, 0.0))   # the outlier does not count
+        # A two-level series: MAD 0, so the IQR (5 - 1) is the spread.
+        self.assertEqual(baseline.reference_stats([1.0] * 7 + [5.0] * 5), (1.0, 4.0))
+
+    def test_iqr_is_the_inclusive_linear_quartile_range(self):
+        import statistics
+        for vals in ([1.0, 2.0], [3.0, 1.0, 2.0], [1.0] * 7 + [5.0] * 5, [1.0] * 11 + [1.89],
+                     [2.81, 3.64, 3.23, 4.32, 6.52, 4.26, 4.03, 5.11, 4.30, 4.72, 4.15, 5.34]):
+            q1, _, q3 = statistics.quantiles(vals, n=4, method="inclusive")
+            self.assertAlmostEqual(baseline._iqr(vals), q3 - q1, msg=vals)
+        self.assertEqual(baseline._iqr([7.0]), 0.0)
+
+    def test_bucket_part_is_the_reference_values_bucket_capped_at_half(self):
+        self.assertEqual(baseline.BUCKET_CAP, 0.5)
+        q = lq(buckets=(0.05, 0.1, 0.25, 0.5))
+        self.assertEqual(baseline.noise_parts(q, 0.2, 0.0), (0.0, 0.1))     # (0.1, 0.25] is 0.15 wide, cap 0.1
+        self.assertAlmostEqual(baseline.noise_parts(q, 0.09, 0.0)[1], 0.045)   # (0.05, 0.1] is 0.05 wide, cap 0.045
+        self.assertEqual(baseline.noise_parts(q, 0.3, 0.07), (0.07, 0.15))  # (0.25, 0.5] is 0.25 wide, cap 0.15
+        self.assertEqual(baseline.noise_parts(lq(), 0.3, 0.07), (0.07, 0.0))  # no buckets
+
+    def test_noise_is_capped_so_a_doubling_or_a_halving_regresses(self):
+        self.assertEqual(baseline.NOISE_CAP, {"higher": 0.9, "lower": 0.45})
+        up = lq(tolerance_ratio=0.0, tolerance_absolute=0.0, buckets=(1.0, 100.0))
+        regressed, delta, allowed = baseline.is_regression(up, 2.0, 4.0, spread=50.0)
+        self.assertTrue(regressed)
+        self.assertAlmostEqual(allowed, 1.8)
+        down = lq(worse="lower", tolerance_ratio=0.0, tolerance_absolute=0.0)
+        self.assertTrue(baseline.is_regression(down, 10.0, 5.0, spread=50.0)[0])
+        self.assertFalse(baseline.is_regression(down, 10.0, 5.6, spread=50.0)[0])
+
+    def test_without_noise_the_tolerance_alone_applies(self):
+        q = lq(tolerance_ratio=0.25, tolerance_absolute=1.0)
+        self.assertEqual(baseline.is_regression(q, 10.0, 12.5)[2], 2.5)
+        self.assertTrue(baseline.is_regression(q, 10.0, 12.6)[0])
 
 
 if __name__ == "__main__":

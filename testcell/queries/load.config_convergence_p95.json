@@ -1,6 +1,6 @@
 {
   "name": "load.config_convergence_p95",
-  "version": 2,
+  "version": 3,
   "kind": "load",
   "description": "p95 seconds from a config push delivery row being issued to the steward reporting the command completed, over the window. The signal has no tenant label: it covers the whole cell. Threshold is provisional while thresholds are measure-only.",
   "promql": "histogram_quantile(0.95, sum by (le) (rate(cfgms_config_convergence_seconds_bucket{job=\"${job}\"}[${window}])))",
@@ -11,5 +11,20 @@
   "tolerance": {
     "ratio": 0.25,
     "absolute": 2
-  }
+  },
+  "buckets": [
+    0.1,
+    0.5,
+    1,
+    2,
+    5,
+    10,
+    30,
+    60,
+    120,
+    300,
+    600,
+    1800,
+    3600
+  ]
 }

@@ -699,7 +699,7 @@ composition's `load.prometheus_compare` sets:
 |---|---|
 | `off` (the default when absent) | not queried; existing compositions do not change |
 | `measure` | queried, printed (`LOAD SERIES` lines, regressions as `LOAD NOTE prometheus: (measure) regression`) and recorded to the baseline store, nothing else. It raises no alert, also with `--alert`, and never changes the verdict or the exit code, also when Prometheus is unreachable, every series is empty, or the Prometheus part fails in any other way (one `LOAD NOTE` names the failure). Step alerts are unchanged |
-| `enforce` | part of the verdict, as in the table below; with `--alert`, its regressions and lost series raise warnings |
+| `enforce` | **refused at load for now**: the driver exits 2 with "enforce is not available until series regressions must persist across windows, cfgms-tooling #109". One 15-minute window can flag noise; for example, a two-level reference series is a known false flag (see the testcell README, Regression). After #109 it is part of the verdict, as in the table below; with `--alert`, its regressions and lost series raise warnings |
 
 `measure` and `enforce` need `load.testcell_config`. Use `measure` while the lab
 Prometheus has no data (no observer key yet, every target down): the client-side
@@ -716,7 +716,7 @@ What the Prometheus part adds to the verdict in `enforce`:
 
 | Prometheus result | Verdict |
 |---|---|
-| A series worse than its reference by more than the tolerance | regression (exit 3) |
+| A series worse than its reference by more than the allowance (tolerance or noise, testcell README) | regression (exit 3) |
 | Every series compared, none regressed | ok, if the steps are ok too |
 | Prometheus unreachable, or any query failed | insufficient (exit 4) |
 | Every series empty, or none has a reference yet | insufficient |

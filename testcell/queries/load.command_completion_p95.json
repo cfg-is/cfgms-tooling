@@ -1,6 +1,6 @@
 {
   "name": "load.command_completion_p95",
-  "version": 2,
+  "version": 3,
   "kind": "load",
   "description": "p95 seconds from send to the completed steward event, for one command type, over the window. Failed and timed-out commands are left out (gate.command_failure_ratio counts them). The signal has no tenant label: it covers the whole cell, real stewards included. Threshold is provisional while thresholds are measure-only.",
   "promql": "histogram_quantile(0.95, sum by (le) (rate(cfgms_command_completion_seconds_bucket{job=\"${job}\",command_type=\"${command_type}\",outcome=\"completed\"}[${window}])))",
@@ -18,5 +18,19 @@
       "sync_dna",
       "execute_script"
     ]
-  }
+  },
+  "buckets": [
+    0.01,
+    0.05,
+    0.1,
+    0.5,
+    1,
+    2.5,
+    5,
+    10,
+    30,
+    60,
+    120,
+    300
+  ]
 }

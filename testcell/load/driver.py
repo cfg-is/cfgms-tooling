@@ -39,7 +39,9 @@ testcell cell config (testcell/config.py: prometheus_url, query_params, state_di
 prometheus_compare (default "off") sets the Prometheus part of compare: "off" not
 queried; "measure" queried, reported and recorded only (no alert, never part of
 the verdict);
-"enforce" part of the verdict. measure and enforce need testcell_config.
+"enforce" part of the verdict, but refused at load until series regressions
+must persist across windows (cfgms-tooling #109). measure and enforce need
+testcell_config.
 deploy_max_seconds (default 7200, 300 to 86400) is the longest a deploy may hold
 the unattended cycle: a deploy marker, or a revision_file that disagrees with the
 deploy state, held for longer is reported as a failure (cycle exits 1). job_selector is still
@@ -137,6 +139,7 @@ import cell  # noqa: E402  (same directory; shares composition loading)
 import fence  # noqa: E402  (kill switch and target fence)
 import scenarios  # noqa: E402  (grant and web-session scenarios)
 import credstore  # noqa: E402  (testcell's OS credential store loader)
+import realstewards  # noqa: E402  (testcell: terminal-safe controller text)
 from alerts import AlertSink  # noqa: E402  (testcell's append-only alert sink)
 from cellstate import DeployMarker, DeployState, KillSwitch  # noqa: E402
 from config import ConfigError  # noqa: E402
@@ -164,6 +167,13 @@ def job_target_count(out):
     return int(m.group(1)) if m else None
 JOB_DONE = {"completed", "failed", "paused", "cancelled", "canceled", "rolled_back"}
 PROMETHEUS_COMPARE_MODES = ("off", "measure", "enforce")
+# "enforce" is refused at load until series regressions must persist across
+# windows (cfgms-tooling #109): one 15-minute window can flag noise (a two-level
+# series is the known case). Set to True when #109 lands; the enforce code path
+# stays in place and tested meanwhile.
+ENFORCE_AVAILABLE = False
+ENFORCE_REFUSED = ("load.prometheus_compare enforce is not available until series regressions "
+                   "must persist across windows, cfgms-tooling #109; use measure")
 SCENARIOS = ("api_reads", "config_push", "api_read", "script_run", "web_session")
 DETAIL_MAX = 200
 
@@ -235,6 +245,8 @@ def load_settings(comp):
     if s["prometheus_compare"] not in PROMETHEUS_COMPARE_MODES:
         raise cell.CompositionError(
             f"load.prometheus_compare must be one of {', '.join(PROMETHEUS_COMPARE_MODES)}")
+    if s["prometheus_compare"] == "enforce" and not ENFORCE_AVAILABLE:
+        raise cell.CompositionError(ENFORCE_REFUSED)
     if s["prometheus_compare"] != "off" and not s["testcell_config"]:
         raise cell.CompositionError("load.prometheus_compare measure or enforce needs load.testcell_config")
     s["data_lost_revisions"] = raw.get("data_lost_revisions", 3)
@@ -261,8 +273,20 @@ def read_revision(path):
 
 
 def _clip(text):
-    text = " ".join(str(text or "").split())
-    return text[:DETAIL_MAX]
+    """Controller CLI output for a result row or report: through the same
+    terminal-safe step as the real-steward check's detail (realstewards
+    terminal_safe: colours removed, any other control sequence, C1 control or
+    undecodable byte withholds the whole text, then printable ASCII only), then
+    clipped. No steward ID redaction: the load tenant's IDs are its own, so
+    ASCII line breaks and tabs become spaces first (terminal_safe would delete
+    them and glue the lines' words together; only C0 whitespace is mapped, so a
+    C1 control still withholds)."""
+    if text is None:
+        return ""
+    return realstewards.terminal_safe(str(text).translate(_ASCII_WHITESPACE_TO_SPACE))[:DETAIL_MAX]
+
+
+_ASCII_WHITESPACE_TO_SPACE = {9: 32, 10: 32, 11: 32, 12: 32, 13: 32}
 
 
 class Recorder:
@@ -340,10 +364,12 @@ class Context:
 
     def child(self, argv, timeout, what):
         """Run one controller CLI child after the kill switch check: no stdin, a
-        timeout, no TLS-skip environment switches."""
+        timeout, no TLS-skip environment switches. Output is decoded as UTF-8 with
+        undecodable bytes replaced by U+FFFD (as cell.run_cli does), so a raw
+        byte such as 0x9B cannot raise; _clip then withholds a detail holding it."""
         self.check_kill(what)
-        return self.runner(argv, capture_output=True, text=True, timeout=timeout,
-                           stdin=subprocess.DEVNULL, env=cell.cli_env())
+        return self.runner(argv, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                           timeout=timeout, stdin=subprocess.DEVNULL, env=cell.cli_env())
 
     def guarded_runner(self, what):
         """A runner for cell.py helpers (which add the same child settings through
@@ -1008,6 +1034,11 @@ def run_compare(settings, out, alert=False, baseline_rev=None, candidate=None):
             reasons = [f"(measure, not part of the verdict) {r}" for r in reasons]
         for c in (run.comparisons if run else []):
             prev = "-" if c.previous_revision is None else f"{_fmt(c.previous_value)}@{c.previous_revision}"
+            if c.previous_revision is not None:
+                prev += baseline.reference_note(c)
+            if c.allowed is not None:
+                prev += (f" allowance={_fmt(c.allowed)} (noise spread={_fmt(c.noise_spread or 0)}, "
+                         f"bucket={_fmt(c.noise_bucket or 0)})")
             err = f" error: {c.error}" if c.error else ""
             print(f"LOAD SERIES {c.status} {c.name} value={_fmt(c.value)} previous={prev}{err}", file=out)
         label = "LOAD REGRESSION" if pmode == "enforce" else "LOAD NOTE prometheus: (measure) regression"
