@@ -294,6 +294,32 @@ class MidCycleTests(CycleBase):
         self.assertIn(f"{RA} vs {rc_rev}", verdicts[-1])
         self.assertEqual(rc, 4, text)   # one cycle: too few candidate samples, but the right pair
 
+    def test_a_failed_converge_row_is_printed_as_a_load_finding(self):
+        rec = driver.BufferedRecorder(self.settings["results_dir"])
+        rec.add({"revision": RA, "scenario": "config_push", "step": "converge", "ok": False, "ms": 120000,
+                 "detail": "steward-1795-bbb not converged after 120s: content differs"})
+        rec.add({"revision": RA, "scenario": "config_push", "step": "converge", "ok": True, "ms": 9000,
+                 "detail": ""})
+        out = io.StringIO()
+        driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()), recorder=rec)
+        lines = [ln for ln in out.getvalue().splitlines() if ln.startswith("LOAD FINDING")]
+        self.assertEqual(lines, [f"LOAD FINDING config_push/converge on {RA}: "
+                                 "steward-1795-bbb not converged after 120s: content differs"])
+
+    def test_not_measured_converge_rows_are_one_load_note_not_a_finding(self):
+        self.comp["load"]["config_push"] = {"converge_known_gap": "cfg-is/cfgms#1"}
+        self.settings = driver.load_settings(self.comp)
+        rec = driver.BufferedRecorder(self.settings["results_dir"])
+        for sid in ("steward-1795-aaa", "steward-1795-bbb"):
+            rec.add({"revision": RA, "scenario": "config_push", "step": "converge", "ok": False, "ms": 120000,
+                     "detail": f"{sid} not measured: known gap cfg-is/cfgms#1", "state": "not_measured"})
+        out = io.StringIO()
+        driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()), recorder=rec)
+        text = out.getvalue()
+        self.assertNotIn("LOAD FINDING", text)
+        self.assertIn(f"LOAD NOTE config_push/converge on {RA}: 2 steward(s) not measured, "
+                      "known gap cfg-is/cfgms#1", text)
+
     def test_stable_cycle_records_then_compares(self):
         rc, out, _ = self.cycle()
         rows = self.results()
