@@ -83,6 +83,12 @@ _ID_PREFIX_RE = re.compile(r"steward-[A-Za-z0-9-]*")
 _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 # Only well-formed SGR (colours, bold) is removed as a sequence; see clean_detail.
 _SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+ESC = chr(27)
+# At most this many SGR-removal passes (nested sequences need more than one; the
+# bound keeps a deeply nested input from taking quadratic time).
+SGR_PASSES = 8
+# The whole detail when controller text holds a control sequence other than SGR.
+DETAIL_WITHHELD = "(withheld: the text held terminal control sequences other than colours)"
 # clean_detail works on at most this many characters of controller text.
 INPUT_MAX = 64 * 1024
 # What clean_detail keeps: printable ASCII and the ASCII space; everything else goes.
@@ -146,10 +152,14 @@ def clean_detail(text, declared: set[str]) -> str:
     0. The text is clipped to INPUT_MAX (64 KiB) characters, so the work below is
        bounded however much the controller CLI wrote.
     1. Well-formed SGR sequences (ESC "[" digits and semicolons "m": colours and
-       bold) are removed. Nothing else is parsed as an escape: a looser pattern
-       could take "steward-" as the end of a sequence and leave the ID body
-       behind. Any other escape loses its ESC in step 2 and its visible
-       characters go through the redaction in step 3 like any other text.
+       bold) are removed, again and again until none is left (removing one can
+       complete another around it), for at most SGR_PASSES passes. If an ESC is
+       still left after that (any other control sequence: cursor movement, a
+       title, a malformed or unterminated one), the whole text is withheld and
+       the detail is the fixed text DETAIL_WITHHELD. Parsing those sequences
+       cannot be made safe: removing one too eagerly can take the "s" of
+       "steward-" as its final byte, and leaving its visible part can put a
+       space inside an ID. Either way part of an ID would show.
     2. Every character other than printable ASCII (U+0021 to U+007E) and the ASCII
        space is deleted: control characters (newline and tab included), and all
        non-ASCII text, such as other spaces, zero-width and combining characters,
@@ -164,7 +174,15 @@ def clean_detail(text, declared: set[str]) -> str:
        with it: over-redaction is the safe side.
     4. Runs of spaces are collapsed, and the text is clipped to DETAIL_MAX
        characters."""
-    text = _NOT_PRINTABLE_ASCII_RE.sub("", _SGR_RE.sub("", str(text)[:INPUT_MAX]))
+    text = str(text)[:INPUT_MAX]
+    for _ in range(SGR_PASSES):
+        stripped = _SGR_RE.sub("", text)
+        if stripped == text:
+            break
+        text = stripped
+    if ESC in text:
+        return DETAIL_WITHHELD
+    text = _NOT_PRINTABLE_ASCII_RE.sub("", text)
     text = " ".join(_redact_word(w, declared) for w in text.split(" "))
     text = " ".join(text.split())
     return text[:DETAIL_MAX]

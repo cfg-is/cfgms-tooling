@@ -209,9 +209,18 @@ deploy gate uses this check for the real stewards.
 - **Controller text.** The check's errors and reasons are fixed text (for example
   "controller status call failed (exit 1)"). Controller stderr and per-steward
   error strings, which can carry tenant paths and host names, appear only in the
-  human report as `controller said: ...`, with escape sequences and control
-  characters stripped, undeclared steward IDs replaced and the text clipped to 200
-  characters. They never go into an alert's title or evidence.
+  human report as `controller said: ...`. They never go into an alert's title or
+  evidence. The text is cleaned in this order (`realstewards.clean_detail`):
+  1. It is cut to its first 64 KiB.
+  2. Colour sequences (`ESC [` digits and `;` then `m`) are removed, repeatedly,
+     until none is left, for up to 8 passes.
+  3. If any other terminal control sequence is still there, the whole text is
+     replaced by a fixed "withheld" note.
+  4. Every character that is not printable ASCII or a space is deleted. That
+     includes newlines, tabs and all non-ASCII text.
+  5. In each space-separated word, the first steward ID that is not declared, and
+     the rest of that word, become `steward-<undeclared>`.
+  6. The text is cut to 200 characters.
 - **Modes.** `measure` never blocks (exit 0) and its alert is capped at
   `warning`; `enforce` blocks (exit 1) and may page. `--alert` raises one alert in
   the sink naming the down stewards and the revision (`--revision`, default the
