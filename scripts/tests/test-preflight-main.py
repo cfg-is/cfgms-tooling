@@ -276,6 +276,36 @@ class PreflightMain(unittest.TestCase):
         disp = {r["number"]: r for r in out["dispatch_recommendations"]}
         self.assertTrue(disp[44].get("owner_path") and disp[45].get("owner_path"))
 
+    def test_a_marked_private_draft_goes_to_an_owner_and_not_to_the_story_dispatch(self):
+        """A Ready private draft (ADR-015 --defer, no issue number) with the
+        owner-flow marker: an owner start of kind draft with the --draft
+        command, a story-dispatch hold. An unmarked draft keeps its story
+        dispatch; a private-security draft is held from both paths."""
+        def draft(iid, body):
+            return {"item_id": iid, "issue_num": None, "title": f"draft {iid}", "status": "Ready",
+                    "body": body, "fields": {}}
+        deps = "\n## Dependencies\nNone\n## Files In Scope\n- `scripts/x.sh`\n"
+        self.board += [draft("PVTI_draftAA01", "<!-- owner-flow -->" + deps),
+                       draft("PVTI_draftBB01", deps),
+                       draft("PVTI_draftCC01", "<!-- owner-flow -->\n<!-- private-security-draft -->" + deps)]
+        out = self.run_main()
+        drafts = {r["item_id"]: (r["kind"], r["action"], r["reason"], r.get("command"))
+                  for r in out["owner_start_recommendations"] if r["number"] is None}
+        self.assertEqual(drafts, {
+            "PVTI_draftAA01": ("draft", "start", "ready", "po-act.sh dispatch --draft PVTI_draftAA01"),
+            "PVTI_draftCC01": ("draft", "hold", "private_security_draft", None)})
+        self.assertEqual(out["owner_path_drafts"], ["PVTI_draftAA01", "PVTI_draftCC01"])
+        disp = {r["item_id"]: r for r in out["dispatch_recommendations"] if r["number"] is None}
+        self.assertEqual((disp["PVTI_draftAA01"]["action"], disp["PVTI_draftAA01"].get("owner_path")),
+                         ("hold", True))
+        self.assertEqual((disp["PVTI_draftCC01"]["action"], disp["PVTI_draftCC01"].get("owner_path")),
+                         ("hold", True))
+        self.assertNotIn("owner_path", disp["PVTI_draftBB01"])
+        self.assertEqual(disp["PVTI_draftBB01"]["action"], "dispatch")
+        # the board still holds three drafts: the preflight converted nothing
+        self.assertEqual([i["issue_num"] for i in json.loads(self.board_file.read_text())
+                          if i["item_id"].startswith("PVTI_draft")], [None, None, None])
+
     def test_an_owner_start_waits_for_an_open_dependency_as_a_story_does(self):
         """Issue 44 lists 50 under Dependencies while 50 is still open (an
         owner builds it): no owner start for 44 until 50 is closed. A story
