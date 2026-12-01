@@ -298,6 +298,19 @@ check "an adr/ branch of class auto: refused" "$out" "ENQUEUE_REFUSED:7:adr_chan
 check "an adr/ branch of class auto: nothing is merged" "$calls" "pr merge" not
 run "adr/issue-7" "$POACT" enqueue 7 12 --head "$HEAD_A"
 check "an adr/ branch with a story argument: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
+# The attack: a story-linked ADR PR. adr/issue-7 whose body or commit closes
+# an issue (GitHub's closing reference), no story argument: the story way.
+GH_NS_FILES="docs/architecture/decisions/038-a.md||added"
+GH_CLOSES=12
+run "adr/issue-7" "$POACT" enqueue 7 --head "$HEAD_A"
+check "adr/issue-7 with a closing reference: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
+check "adr/issue-7 with a closing reference: nothing is merged" "$calls" "pr merge" not
+run "adr/issue-7" "$POACT" enqueue 7
+check "adr/issue-7 with a closing reference, no --head: refused by the ADR rule" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
+run "feature/x" "$POACT" enqueue 7 --head "$HEAD_A"
+check "an ADR change with a closing reference on any branch: refused" "$out" "ENQUEUE_REFUSED:7:adr_change_needs_no_story_approval"
+check "an ADR change with a closing reference: nothing is merged" "$calls" "pr merge" not
+GH_CLOSES=0
 # == class claude_dir: two clean review runs of the head, from the host's records ==
 rec() {  # rec <run_id> <head> <verdict> [findings] [pr]  -- a counted record, as collect writes it
   mkdir -p "$RECORDS/runs"
