@@ -26,7 +26,9 @@ unfinished run's containers, session dirs, trust dirs or run dir.
 
 Usage:
   runindex.py list [--json]
-  runindex.py rows                         TSV for pipeline-watch
+  runindex.py rows                         TSV for pipeline-watch: run_id status state
+                                           container age_min key flags (flags:
+                                           protected_paths_unapproved or -)
   runindex.py show <RUN_ID>
   runindex.py launch-status <RUN_ID>
   runindex.py in-flight-keys
@@ -141,7 +143,10 @@ def describe(run_id, base=None, now=None):
     recs = run.records()
     state, reason, frm = "PREPARE", "", ""
     refused_deferred = None
+    unapproved = None
     for rec in recs:
+        if rec.get("type") == "note" and isinstance(rec.get("protected_paths_unapproved"), str):
+            unapproved = rec["protected_paths_unapproved"]
         if rec.get("type") == "transition":
             state, reason, frm = rec.get("to", state), rec.get("reason") or "", rec.get("frm", "")
         elif rec.get("type") == "note" and isinstance(rec.get("refused_deferred"), bool):
@@ -194,6 +199,10 @@ def describe(run_id, base=None, now=None):
         "path": str(run.path),
         # run.json could not be read: mode, key and target are not known
         "params_unreadable": params_unreadable,
+        # an epic run whose `## Protected Paths` section has no matching
+        # approval record (fsm/epic.py, fsm/protected_approval.py): the text
+        # names `pipeline-helper.sh approve-protected <n> <sha256>`; None otherwise
+        "protected_paths_unapproved": unapproved,
     }
 
 
@@ -389,6 +398,24 @@ def _fmt_age(v):
     return "-" if v is None else f"{int(v)}s"
 
 
+#: The flag of a run whose `## Protected Paths` section unlocked nothing
+#: (no matching approval record, fsm/protected_approval.py).
+UNAPPROVED_FLAG = "protected_paths_unapproved"
+
+
+def _flags(r):
+    """The `rows` flags column: UNAPPROVED_FLAG or `-`."""
+    return UNAPPROVED_FLAG if r.get("protected_paths_unapproved") else "-"
+
+
+def _reason_column(r):
+    """The REASON column of `list`: the run's reason, with UNAPPROVED_FLAG
+    added when its Protected Paths section unlocked nothing."""
+    parts = [p for p in ((r.get("reason") or ""),
+                         UNAPPROVED_FLAG if r.get("protected_paths_unapproved") else "") if p]
+    return ",".join(parts) or "-"
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="runindex.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -426,14 +453,14 @@ def main(argv=None):
         for r in runs:
             print("\t".join([r["run_id"], r["status"], r["state"], r["mode"], str(r["target"]),
                              r["container"], _fmt_age(r["heartbeat_age"]), str(r["sessions"]),
-                             r["reason"] or "-"]))
+                             _reason_column(r)]))
         return 0
     if a.cmd == "rows":
         for r in list_runs():
             hb = r["heartbeat_age"]
             age_min = int((hb if hb is not None else time.time() - r["created"]) // 60)
             print("\t".join([r["run_id"], r["status"], r["state"], r["container"] or "-",
-                             str(age_min), r["key"] or "-"]))
+                             str(age_min), r["key"] or "-", _flags(r)]))
         return 0
     if a.cmd == "show":
         try:

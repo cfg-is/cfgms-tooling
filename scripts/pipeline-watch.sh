@@ -26,7 +26,10 @@
 # once, when the run reaches a terminal state (terminal_done recorded, or
 # abandoned) or its run dir disappears (state=gone); `container_stalled name=<c> age_min=<m>
 # run=<id> reason=heartbeat` once, when the run's heartbeat goes stale (hung)
-# or its supervisor is gone without finishing (crashed). Containers labelled
+# or its supervisor is gone without finishing (crashed);
+# `protected_paths_unapproved name=<c> run=<id>` once, for a run that is not
+# terminal and whose `## Protected Paths` section unlocked nothing (no
+# matching approval record, scripts/fsm/protected_approval.py). Containers labelled
 # with a run_id are left out of the per-container exit and age tracking.
 #
 # Drained shutdown: two consecutive `record-cycle drained full_cycle` reports
@@ -100,9 +103,9 @@ probe_containers() {
              | awk -F'\t' 'NF && $2 == "" {print $1}' || true)
 }
 
-# Prints "<run_id><TAB><status><TAB><state><TAB><container><TAB><age_min><TAB><key>"
+# Prints "<run_id><TAB><status><TAB><state><TAB><container><TAB><age_min><TAB><key><TAB><flags>"
 # per FSM run (runindex.py rows). age_min is the heartbeat age, or the age of a
-# run that never beat.
+# run that never beat. flags is `protected_paths_unapproved` or `-`.
 probe_fsm_runs() {
   if [[ -n "${PIPELINE_WATCH_FSM_CMD:-}" ]]; then
     eval "${PIPELINE_WATCH_FSM_CMD}" || true
@@ -262,13 +265,24 @@ fast_tick() {
 # already terminal (a fresh watcher, or a run that started and ended between
 # two ticks) emits nothing.
 fsm_tick() {
-  local rows prev_open prev_stalled open="" stalled="" seen=" " rid status state container age key entry
+  local rows prev_open prev_stalled prev_unapproved open="" stalled="" unapproved="" seen=" "
+  local rid status state container age key flags entry
   rows="$(probe_fsm_runs)"
   prev_open="$(sget fsm_open)"
   prev_stalled="$(sget fsm_stalled)"
-  while IFS=$'\t' read -r rid status state container age key; do
+  prev_unapproved="$(sget fsm_unapproved)"
+  while IFS=$'\t' read -r rid status state container age key flags; do
     [[ -n "${rid:-}" && -n "${status:-}" ]] || continue
     seen+="${rid} "
+    # The run's `## Protected Paths` section unlocked nothing (no matching
+    # approval record): once per run, while the run is not terminal.
+    if [[ ",${flags:-}," == *",protected_paths_unapproved,"* \
+          && "${status}" != "done" && "${status}" != "abandoned" ]]; then
+      unapproved+="${rid} "
+      if [[ " ${prev_unapproved} " != *" ${rid} "* ]]; then
+        emit "protected_paths_unapproved name=${container} run=${rid}"
+      fi
+    fi
     if [[ "${status}" == "done" || "${status}" == "abandoned" ]]; then
       if [[ " ${prev_open} " == *" ${rid}="* ]]; then
         emit "container_exited name=${container} run=${rid} state=${state}"
@@ -291,6 +305,7 @@ fsm_tick() {
   done
   sset fsm_open "${open}"
   sset fsm_stalled "${stalled}"
+  sset fsm_unapproved "${unapproved}"
 }
 
 # queue_tick — emit `queue_removed` for a PR that was in the merge queue last
@@ -611,7 +626,7 @@ cmd_record_cycle() {
 
 cmd_state() {
   local f
-  for f in develop_sha containers stalled fsm_open fsm_stalled queue_set board_Ready board_Fix board_Failed drained_streak last_full; do
+  for f in develop_sha containers stalled fsm_open fsm_stalled fsm_unapproved queue_set board_Ready board_Fix board_Failed drained_streak last_full; do
     printf '%s=%s\n' "${f}" "$(sget "${f}" | tr '\n' ' ')"
   done
 }

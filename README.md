@@ -159,15 +159,56 @@ The control is where the issue is defined, not at merge:
   paths, one list item each, in backticks (a ` — reason` after the path is
   allowed): no glob, no directory, no `.`/`..`, and only paths the section
   parser reads, because the owner run unlocks exact paths only. It prints
-  `PROTECTED_PATHS:#<number>:<path>` for each path after the issue line.
+  `PROTECTED_PATHS:#<number>:<path>` for each path after the issue line,
+  then writes this host's approval record of the new issue's section
+  (`APPROVAL_RECORD:<file>`; see "Approval record" below).
 - Who runs it: the founder, or Reeve on the founder's release. Reeve runs
   with no permission prompts and is trusted like the founder's own session
   (`scripts/reeve-launch.sh`); it records the founder's decision in canon.
   Any other session gets a permission prompt: **no settings allow rule may
   cover `file-fix-protected`**, so a person's answer to the prompt is the
-  approval. The locked issue body, filed by this verb, is the record of the
-  paths that were released. A rule `pipeline-helper.sh file-fix *` does not
-  match it (the rule needs a space after `file-fix`).
+  approval. A rule `pipeline-helper.sh file-fix *` does not match it (the
+  rule needs a space after `file-fix`). Reeve runs in a container: the
+  approval record it writes stays in the container, so the founder runs
+  `protected-status <n>` and `approve-protected <n> <sha256>` on the host
+  for an issue that Reeve filed.
+- Approval record. GitHub cannot show who wrote a section (agents and the
+  founder use one account, and `edit-body`, `append-section`,
+  `create-story`, `create-epic`, `materialize-issue` and `project-queue.sh`
+  can write one without a prompt). So the owner start honours
+  `## Protected Paths` only when the host holds a record for that issue and
+  repository whose hash equals the hash of the section it reads now:
+  `~/.local/state/cfgms/protected-approvals/<n>.json` (directory 700, file
+  600, written atomically; no container mounts it). Without a matching
+  record the section unlocks nothing, the run still starts, and its log and
+  status say `Protected Paths section is not approved: run
+  `pipeline-helper.sh protected-status <n>`, check the paths, then
+  `pipeline-helper.sh approve-protected <n> <sha256>``; the REASON column
+  of `agent-dispatch.sh fsm-status` and the `pipeline-watch.sh` events say
+  `protected_paths_unapproved`. Details: `scripts/fsm/EPIC-DESIGN.md`
+  section 7, "Approval record".
+  - `protected-status <issue_num>` only reads: `approved`, `not_approved`,
+    `changed` (the section changed since approval), `no_section` or
+    `invalid (<why>)`; with a section it also prints
+    `PROTECTED_HASH:#<n>:<sha256>` and `PROTECTED_PATH:#<n>:<path>` per
+    path, so a person sees what they approve.
+  - `approve-protected <issue_num> <sha256>` reads the live issue body with
+    `gh`, checks the section with the `file-fix-protected` rules (exact
+    ASCII paths, no control characters), refuses unless `<sha256>` is the
+    full section hash (64 lowercase hex characters; no prefix), prints
+    `APPROVED:#<n>:<path>` per path and writes the record. **Every issue
+    that already has a `## Protected Paths` section needs one
+    `approve-protected` run before its owner starts**, and again after any
+    change to its section.
+  - Output escapes every character that is not printable ASCII.
+  - **No settings allow rule may cover `file-fix-protected` or
+    `approve-protected`.** Both refuse when `CFGMS_AUTONOMOUS` is set. Run
+    them on the host that runs the owner. A local allow rule such as
+    `Bash(pipeline-helper.sh:*)` or `Bash(python3:*)` in a host settings
+    file defeats this control (records then only guard against mistakes).
+    Reeve and live containers mount the host's `~/.claude` read-write and
+    can add such a rule or a host hook, so until the owner runs as its own
+    user (cut-over part 3) the records guard only against mistakes.
 - Both verbs find the section with the owner run's reader
   (`scripts/lib/strict-protected-paths.py` calls `extract_section` and the
   heading predicate of `outputs.strip_protected_paths`, which use
