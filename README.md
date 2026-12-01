@@ -385,28 +385,44 @@ two arguments (no flag) and:
 - before any network call, checks the copy with `adr_publish.py` itself (an
   import, not a second parser): valid UTF-8, `parse_block` (exactly one
   block, the path rules, the heading, the characters, no closing keyword in
-  the ADR title), and no closing keyword (`CLOSING_RE`) in the issue title;
+  the ADR title), no closing keyword (`CLOSING_RE`) in the issue title, and
+  `check_body_characters` on the whole body (no control character other than
+  tab, LF and CR, no bidi control, no line or paragraph separator: the text
+  around the block is not published, but the issue page shows it);
+- then, before the create, runs `check_develop_target`, the target check
+  `adr-publish.sh verify` runs: it reads the decisions folder on develop with
+  the git trees API and refuses an ADR number another file holds, a path that
+  exists without `replace` (`path_exists_on_develop`) and a missing file with
+  `replace`;
 - makes the issue with one REST call (`POST repos/cfg-is/cfgms/issues`,
   labels `internal` only), the body the bytes of the copy, then locks it
   (one retry);
 - reads the issue back with `adr_publish.read_issue` and refuses unless
   `check_issue` passes (author and every body edit: Reeve's App; locked),
-  the body equals the copy byte for byte, and `parse_block` passes.
+  the body equals the copy byte for byte, the title is the title given, the
+  `internal` label is on it (GitHub drops a label without an error when the
+  token lacks triage or push rights), and `parse_block` passes.
 
 It prints `CREATED_ADR_ISSUE:<n>:<url>` and
 `ADR_CHECKED:#<n>:<path>:<sha256>`. The issue has no `story` or `bug` label
 and no project item, so no board status that the Draft drain, the Tech Lead
-or the owner start reads. When a check after the create fails, the message
-names the issue number. The author is the account the token acts as: in
-Reeve's container, Reeve's App.
+or the owner start reads. When the lock or a check after the create fails,
+the issue stays and the message ends with
+`NEXT: close issue #<n> before you file again` (a rerun makes a second
+issue). The verb does not close it. The author is the account the token acts
+as: in Reeve's container, Reeve's App.
 
 Second guard: the preflight (`po-cycle-preflight.py`) holds every item whose
-body holds an `<!-- adr-publish` marker (any case and spacing), reason
-`adr_publish_issue`. A Draft item is left out of `pipeline_state.drafts` (the
-Draft drain's input; a Draft body that cannot be read is left out as
+body has a line that starts with an `<!-- adr-publish` marker (after
+optional spaces or tabs; any case and spacing after `<!--`), reason
+`adr_publish_issue`. A body that only quotes the marker inside a line is not
+held. A Draft item is left out of `pipeline_state.drafts` (the Draft drain's
+input; a Draft body that cannot be read is left out as
 `adr_publish_unknown`); a Ready issue, epic or private draft gets an owner
 start hold and a story dispatch hold. Each one is listed in
-`adr_publish_held` (`number`, `item_id`, `title`, `status`, `reason`).
+`adr_publish_held` (`number`, `item_id`, `title`, `status`, `reason`), in the
+cache file and in the default summary that `/orc` reads (with the count
+`counts.adr_publish_held`).
 
 ### What it does
 

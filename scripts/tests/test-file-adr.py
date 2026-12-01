@@ -9,6 +9,11 @@ before any network call, that the body is sent byte for byte, that the only
 calls are the issue create, the lock and the read-back, and that the issue the
 calls make passes adr_publish.check_issue and parse_block when Reeve's App
 token makes it (and fails when another account makes it or edits the body).
+Issue #104: a failure after the create names the issue to close; the
+read-back checks the `internal` label and the title; the whole body is
+checked for control and bidi characters; and adr-publish.sh's own target
+checks (adr_publish.check_develop_target: the path and the ADR number on
+develop) run before the create.
 
 No network: a stand-in `gh` on PATH keeps the issue in a JSON state file the
 way GitHub would (the author and every body edit are the account the token
@@ -66,7 +71,9 @@ if argv[:4] == ["api", "--method", "POST", "repos/cfg-is/cfgms/issues"]:
     body = req["body"]
     if os.environ.get("FAKE_STRIP_BODY"):
         body = body.rstrip("\n")
-    issue = {"number": 901, "title": req["title"], "body": body, "labels": req.get("labels", []),
+    labels = [] if os.environ.get("FAKE_DROP_LABELS") else req.get("labels", [])
+    title = req["title"] + (" (edited)" if os.environ.get("FAKE_CHANGE_TITLE") else "")
+    issue = {"number": 901, "title": title, "body": body, "labels": labels,
              "author": actor, "locked": False, "editor": None, "lastEditedAt": None, "edits": []}
     other = os.environ.get("FAKE_EDIT_BY")
     if other:
@@ -94,11 +101,27 @@ if argv[:2] == ["api", "graphql"]:
         if i is None or "n=901" not in argv:
             print(json.dumps({"data": {"repository": {"issue": None}}})); sys.exit(0)
         print(json.dumps({"data": {"repository": {"issue": {
-            "number": 901, "locked": i["locked"], "body": i["body"], "lastEditedAt": i["lastEditedAt"],
+            "number": 901, "title": i["title"],
+            "labels": {"totalCount": len(i["labels"]), "nodes": [{"name": n} for n in i["labels"]]},
+            "locked": i["locked"], "body": i["body"], "lastEditedAt": i["lastEditedAt"],
             "author": i["author"], "editor": i["editor"],
             "userContentEdits": {"totalCount": len(i["edits"]),
                                  "nodes": [{"editor": e} for e in i["edits"]]}}}}}))
         sys.exit(0)
+# the trees API: develop -> docs -> architecture -> decisions
+TREES = {"develop": [("docs", "a")], "a" * 40: [("architecture", "b")], "b" * 40: [("decisions", "c")]}
+if len(argv) == 2 and argv[0] == "api" and argv[1].startswith("repos/cfg-is/cfgms/git/trees/"):
+    ref = argv[1].rsplit("/", 1)[1]
+    save()
+    if ref == "c" * 40:
+        names = json.loads(os.environ.get("FAKE_ADR_FILES", '["001-first.md", "040-prior.md"]'))
+        tree = [{"path": n, "mode": "100644", "type": "blob", "sha": "d" * 40} for n in names]
+    elif ref in TREES:
+        tree = [{"path": n, "mode": "040000", "type": "tree", "sha": c * 40} for n, c in TREES[ref]]
+    else:
+        print("gh: HTTP 404", file=sys.stderr); sys.exit(1)
+    print(json.dumps({"sha": "e" * 40, "truncated": False, "tree": tree}))
+    sys.exit(0)
 save()
 print("gh stand-in: unexpected call " + json.dumps(argv), file=sys.stderr)
 sys.exit(1)
@@ -158,6 +181,13 @@ class FileAdr(unittest.TestCase):
     def calls(self):
         return [c["argv"] for c in self.store()["calls"]]
 
+    def kinds(self):
+        return [("create" if c[:3] == ["api", "--method", "POST"] else
+                 "lock" if any("lockLockable" in a for a in c) else
+                 "read" if any("userContentEdits" in a for a in c) else
+                 "tree" if c[1:2] and c[1].startswith("repos/cfg-is/cfgms/git/trees/") else "other")
+                for c in self.calls()]
+
     # --- the issue the verb makes -----------------------------------------
     def test_files_a_locked_internal_issue_that_adr_publish_accepts(self):
         raw = body_with()
@@ -167,13 +197,11 @@ class FileAdr(unittest.TestCase):
         block = ap.parse_block(raw)
         self.assertIn("ADR_CHECKED:#901:%s:%s" % (PATH_OK, block["sha256"]), out)
         st = self.store()
-        # exactly three calls: create, lock, read-back; no board, no label edit
-        kinds = [("create" if c[:3] == ["api", "--method", "POST"] else
-                  "lock" if any("lockLockable" in a for a in c) else
-                  "read" if any("userContentEdits" in a for a in c) else "other") for c in self.calls()]
-        self.assertEqual(kinds, ["create", "lock", "read"], self.calls())
+        # the develop tree reads (target checks), then create, lock,
+        # read-back; no board, no label edit
+        self.assertEqual(self.kinds(), ["tree"] * 4 + ["create", "lock", "read"], self.calls())
         self.assertTrue(all(c["GH_REPO"] is None for c in st["calls"]))
-        req = json.loads(st["calls"][0]["input"])
+        req = json.loads(st["calls"][self.kinds().index("create")]["input"])
         self.assertEqual(req["labels"], ["internal"])           # no story, no bug
         self.assertEqual(req["title"], "docs: ADR 041 example choice")
         self.assertEqual(req["body"].encode("utf-8"), raw.encode("utf-8"))   # byte for byte
@@ -211,6 +239,69 @@ class FileAdr(unittest.TestCase):
         self.assertIn("UNLOCKED", out)
         self.assertNotIn("CREATED_ADR_ISSUE", out)
 
+    # --- Issue #104: after the create ---------------------------------------
+    def test_a_failure_after_the_create_names_the_issue_to_close(self):
+        """Item 2: a rerun would make a second issue, so every failure after
+        the create says which issue to close before filing again."""
+        cases = {"lock": {"FAKE_LOCK_FAIL": "1"}, "author": {"FAKE_ACTOR": json.dumps(PERSON)},
+                 "labels": {"FAKE_DROP_LABELS": "1"}, "title": {"FAKE_CHANGE_TITLE": "1"}}
+        for name, env in cases.items():
+            with self.subTest(case=name):
+                with open(self.state, "w") as f:
+                    json.dump({"calls": [], "issue": None}, f)
+                rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with()), **env)
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn("close issue #901 before you file again", out)
+                self.assertNotIn("CREATED_ADR_ISSUE", out)
+
+    def test_a_dropped_internal_label_is_refused(self):
+        """Item 3: GitHub drops a label without an error when the token lacks
+        triage or push rights; the read-back must see `internal`."""
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with()), FAKE_DROP_LABELS="1")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("post:internal_label_missing", out)
+
+    def test_a_changed_title_is_refused(self):
+        """Item 3: the read-back title must be the title that was sent."""
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with()), FAKE_CHANGE_TITLE="1")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("post:title_differs", out)
+
+    # --- Issue #104: adr-publish.sh's target checks before the create ------
+    def assert_refused_before_create(self, raw, needle, **env):
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(raw), **env)
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(needle, out)
+        self.assertIn("nothing was created", out)
+        self.assertNotIn("create", self.kinds(), self.calls())
+
+    def test_the_target_checks_of_adr_publish_run_before_the_create(self):
+        """Item 5: a body that adr-publish.sh would refuse for its target (a
+        file that exists without `replace`, a missing file with `replace`, an
+        ADR number another file holds) is refused before the create."""
+        self.assert_refused_before_create(body_with(), "pre:path_exists_on_develop",
+                                          FAKE_ADR_FILES=json.dumps(["041-example-choice.md"]))
+        self.assert_refused_before_create(body_with(), "pre:adr_number_taken",
+                                          FAKE_ADR_FILES=json.dumps(["041-other.md"]))
+        self.assert_refused_before_create(body_with(replace=True), "pre:replace_target_missing")
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with(replace=True)),
+                                  FAKE_ADR_FILES=json.dumps(["040-prior.md", "041-example-choice.md"]))
+        self.assertEqual(rc, 0, out)
+
+    def test_the_target_check_is_adr_publish_verify_logic(self):
+        """Item 5: one copy of the logic. check_develop_target is what
+        adr_publish.verify runs on the develop tree."""
+        import inspect
+        self.assertIn("check_develop_target(", inspect.getsource(ap.verify))
+        block = ap.parse_block(body_with())
+        ap.check_develop_target(block, [{"path": "040-prior.md"}])
+        for names, reason in ((["041-example-choice.md"], "path_exists_on_develop"),
+                              (["041-other.md"], "adr_number_taken")):
+            with self.subTest(reason=reason):
+                with self.assertRaises(ap.Refusal) as cm:
+                    ap.check_develop_target(block, [{"path": n} for n in names])
+                self.assertEqual(cm.exception.reason, reason)
+
     # --- refused before any call ------------------------------------------
     def assert_refused_without_calls(self, args, needle, **env):
         rc, out = self.run_helper(*args, **env)
@@ -232,6 +323,22 @@ class FileAdr(unittest.TestCase):
         for reason, raw in cases.items():
             with self.subTest(reason=reason):
                 self.assert_refused_without_calls(("docs: ADR 041", self.write_body(raw)), "pre:" + reason)
+
+    def test_control_and_bidi_characters_outside_the_block_are_refused(self):
+        """Item 4: only the block is published, but the issue page shows the
+        text around it; that text gets the same control and bidi check."""
+        for name, ch in (("escape", "\x1b"), ("rlo", "\u202e"), ("isolate", "\u2066"),
+                         ("rlm", "\u200f"), ("alm", "\u061c"), ("line_sep", "\u2028"),
+                         ("c1", "\u0085"), ("del", "\x7f")):
+            for where in ("before", "after"):
+                with self.subTest(char=name, where=where):
+                    text = ("Text %s here.\n\n" if where == "before" else "\n\nText %s here.\n") % ch
+                    raw = body_with(**{where: text})
+                    self.assert_refused_without_calls(("docs: ADR 041", self.write_body(raw)),
+                                                      "pre:body_refused_character")
+        # tab, LF and CR around the block are fine
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with(before="A\tb\r\n\n")))
+        self.assertEqual(rc, 0, out)
 
     def test_a_body_that_is_not_utf8_is_refused(self):
         raw = body_with().encode("utf-8").replace(b"Approved", b"\xff\xfe")

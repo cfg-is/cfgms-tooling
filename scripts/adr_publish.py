@@ -105,6 +105,13 @@ MAX_EDITS = 100
 # unassigned code points (Cn) and surrogates (Cs). Each can make the text
 # show differently from its bytes.
 _REFUSED_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Co", "Cn", "Cs"}
+# Refused anywhere in an issue body (check_body_characters): control
+# characters other than tab, LF and CR (C0, DEL, C1), the bidirectional
+# marks, embeddings, overrides and isolates, and the line and paragraph
+# separators. The text around the block is not published, but the issue
+# page shows it next to the block.
+_BODY_BIDI = frozenset("؜‎‏‪‫‬‭‮"
+                       "⁦⁧⁨⁩  ")
 # GitHub's closing keywords, any case, an optional colon, then #N,
 # owner/repo#N or an issue URL. In a commit message or a title they would
 # link the pull request to the issue as closing it (the story path).
@@ -114,7 +121,8 @@ CLOSING_RE = re.compile(
     r"|https?://(?:www\.)?github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)")
 
 ISSUE_QUERY = """query($n: Int!) { repository(owner: "%s", name: "%s") { issue(number: $n) {
-  number locked body lastEditedAt
+  number title locked body lastEditedAt
+  labels(first: 100) { totalCount nodes { name } }
   author { __typename login }
   editor { __typename login }
   userContentEdits(first: %d) { totalCount nodes { editor { __typename login } } }
@@ -265,6 +273,17 @@ def parse_block(body):
         raise Refusal("title_closing_keyword", "the title would close an issue")
     return {"path": path, "number": number, "replace": replace, "text": data,
             "title": h.group(2), "sha256": hashlib.sha256(data).hexdigest()}
+
+
+def check_body_characters(body):
+    """Refuse a body (the whole issue body, not only the block) with a
+    control character other than tab, LF and CR, a bidirectional control or
+    a line or paragraph separator (_BODY_BIDI)."""
+    for i, line in enumerate(body.split("\n")):
+        for ch in line:
+            o = ord(ch)
+            if ((o < 32 and ch not in "\t\r") or 0x7F <= o <= 0x9F or ch in _BODY_BIDI):
+                raise Refusal("body_refused_character", "U+%04X line %d" % (o, i + 1))
 
 
 def issue_block(number):
@@ -441,6 +460,24 @@ def adr_folder(ref):
     return entries
 
 
+def check_develop_target(block, entries=None):
+    """The target rules on develop, read with the git trees API (no clone):
+    the ADR number is free (or this file is the one replaced), and the file
+    is absent (present, for `replace`). `entries` is the decisions folder on
+    develop (adr_folder); None reads it. Returns the file name. verify runs
+    it, and `pipeline-helper.sh file-adr` runs it before the issue create."""
+    if entries is None:
+        entries = adr_folder(BASE_BRANCH)
+    name = block["path"].rsplit("/", 1)[1]
+    for e in entries:
+        other = e.get("path") if isinstance(e, dict) else None
+        if isinstance(other, str) and other.startswith(block["number"] + "-") and other != name:
+            raise Refusal("adr_number_taken", other)
+    if (_entry(entries, name) is not None) != block["replace"]:
+        raise Refusal("replace_target_missing" if block["replace"] else "path_exists_on_develop", name)
+    return name
+
+
 def _check_commits(pr, sha):
     """Exactly one commit, the head; author and committer the token account;
     no closing keyword in its message; its parent is the merge base."""
@@ -509,15 +546,7 @@ def verify(pr, head=None):
     want = "modified" if block["replace"] else "added"
     if f.get("status") != want:
         raise Refusal("wrong_status", "%s, block wants %s" % (f.get("status"), want))
-    name = block["path"].rsplit("/", 1)[1]
-    # develop: the number is free (or this file is the one replaced)
-    on_develop = adr_folder(BASE_BRANCH)
-    for e in on_develop:
-        other = e.get("path") if isinstance(e, dict) else None
-        if isinstance(other, str) and other.startswith(block["number"] + "-") and other != name:
-            raise Refusal("adr_number_taken", other)
-    if (_entry(on_develop, name) is not None) != block["replace"]:
-        raise Refusal("replace_target_missing" if block["replace"] else "path_exists_on_develop", name)
+    name = check_develop_target(block)
     # the head: a regular file (mode 100644), read as a blob, no link followed
     e = _entry(adr_folder(sha), name)
     if (e is None or e.get("mode") != "100644" or e.get("type") != "blob"
