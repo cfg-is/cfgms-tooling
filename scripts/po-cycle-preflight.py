@@ -34,6 +34,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
 from pathlib import Path
@@ -1445,9 +1446,35 @@ OWNER_AUTO_RETRIES = 1
 #: The title prefix of the fix issue for a broken develop (agents/po.md,
 #: code-health gate). Exact and case-sensitive.
 BROKEN_DEVELOP_PREFIX = "[broken-develop]"
-#: A title that names a broken develop in another form: the marker is not
-#: clear, so no owner starts while develop is broken.
-_BROKEN_DEVELOP_NEAR_RE = re.compile(r"broken[\s_-]*develop|develop[\s_-]*broken", re.I)
+#: Letters of other scripts that look like the Latin letters of "broken
+#: develop" (NFKC keeps them apart): Cyrillic and Greek.
+_BROKEN_DEVELOP_LOOKALIKES = str.maketrans({
+    "о": "o", "е": "e", "к": "k", "р": "p", "ԁ": "d", "ѵ": "v",
+    "ӏ": "l", "ο": "o", "κ": "k", "ν": "v", "ρ": "p", "ε": "e",
+    "г": "r", "п": "n"})
+#: The words of the marker in the normalised form (broken_develop_key).
+_BROKEN_DEVELOP_KEYS = ("brokendevelop", "developbroken")
+
+
+def broken_develop_key(title):
+    """The normalised form of a title in which a look-alike of the marker
+    reads as the marker: format characters (zero-width and the like,
+    Unicode category Cf) are removed, NFKC folds the full-width and other
+    compatibility forms, a few Cyrillic and Greek look-alike letters become
+    Latin, the text is case-folded, and every character that is not a
+    letter or a digit (spaces, dashes and dash look-alikes, `_`, `.`, `/`,
+    brackets) is removed. A title names a broken develop when the result
+    holds "brokendevelop" or "developbroken"."""
+    text = "".join(c for c in str(title or "") if unicodedata.category(c) != "Cf")
+    text = unicodedata.normalize("NFKC", text).casefold().translate(_BROKEN_DEVELOP_LOOKALIKES)
+    return "".join(c for c in text if c.isalnum())
+
+
+def names_broken_develop(title):
+    """True when the title names a broken develop in any form
+    (broken_develop_key), the exact marker included."""
+    key = broken_develop_key(title)
+    return any(k in key for k in _BROKEN_DEVELOP_KEYS)
 
 
 def owner_retry_states(runs):
@@ -1499,6 +1526,44 @@ def owner_retry_states(runs):
     return out
 
 
+def retry_dependency_inputs(candidates, retry_states, pipeline_state, dependencies,
+                            degraded_reasons, fetch_issues=None):
+    """(parsed, dependencies) for the owner-start candidates that get the
+    automatic run after a FAILED run (`retry_states` action "retry", item at
+    Blocked and not at Ready): their dependency check is the one of a Ready
+    item. A Blocked item has no parsed Ready body, so its issue is read here
+    (fetch_issues, default gh_graphql_issues_batch) and parsed by
+    parse_story, the parser of the Ready path; resolve_dependency_states
+    reads the states of its dependencies. `parsed` goes to
+    owner_dependency_holds and owner_file_overlaps beside the Ready items;
+    `dependencies` is the given (dep_states, draft_dep_states, dep_bodies)
+    with the new states added. An issue that cannot be read gets no parsed
+    entry, so owner_dependency_holds holds it `dependency_unknown`, and the
+    failure adds a line to `degraded_reasons`."""
+    ready = {i.get("number") for i in (pipeline_state or {}).get("ready") or []}
+    blocked = {i.get("number") for i in (pipeline_state or {}).get("blocked") or []}
+    nums = sorted({e["number"] for e in candidates or []
+                   if e.get("number") is not None and e["number"] in blocked and e["number"] not in ready
+                   and ((retry_states or {}).get(e["number"]) or {}).get("action") == "retry"})
+    if not nums:
+        return [], dependencies
+    fetch_issues = fetch_issues or gh_graphql_issues_batch
+    try:
+        bodies = fetch_issues(nums) or {}
+    except Exception as e:
+        bodies = {}
+        degraded_reasons.append(f"graphql issues batch (Blocked retry items) failed: {e} — "
+                                "the automatic run is held dependency_unknown")
+    parsed = [parse_story(dict(bodies[n], number=n)) for n in nums if bodies.get(n)]
+    if not parsed:
+        return [], dependencies
+    dep_states, draft_dep_states, dep_bodies = dependencies
+    more_states, more_drafts, more_bodies = resolve_dependency_states(
+        parsed, degraded_reasons, known={**dep_bodies, **bodies}, fetch_issues=fetch_issues)
+    return parsed, ({**dep_states, **more_states}, {**draft_dep_states, **more_drafts},
+                    {**dep_bodies, **bodies, **more_bodies})
+
+
 def broken_develop_fix(candidates):
     """Which owner-start candidate may start while develop is broken:
     {number, reason, fixes, unclear}. Only the fix issue for the broken
@@ -1514,8 +1579,11 @@ def broken_develop_fix(candidates):
     - `no_fix`: no candidate has the prefix. `number` is None.
     - `several_fixes`: two or more have it. `number` is None: none starts.
     - `marker_unclear`: a title names a broken develop in another form (for
-      example `[Broken-Develop]`, or the words in the middle of the title).
-      `number` is None: none starts.
+      example `[Broken-Develop]`, the words in the middle of the title, a
+      zero-width character or a dash look-alike in the marker, or a `.` or
+      `/` separator: names_broken_develop compares a normalised form).
+      `number` is None: none starts. The exact prefix stays exact and
+      case-sensitive: only it makes a candidate the fix.
     `fixes` and `unclear` are the issue numbers, sorted."""
     fixes, unclear = [], []
     for e in candidates or []:
@@ -1525,7 +1593,7 @@ def broken_develop_fix(candidates):
         title = str(e.get("title") or "").strip()
         if title.startswith(BROKEN_DEVELOP_PREFIX):
             fixes.append(n)
-        elif _BROKEN_DEVELOP_NEAR_RE.search(title):
+        elif names_broken_develop(title):
             unclear.append(n)
     fixes, unclear = sorted(fixes), sorted(unclear)
     if unclear:
@@ -1892,9 +1960,9 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       (`retry_states`, owner_retry_states): with action "retry" the entry
       goes on to the next reasons, and a start gets reason `retry`, the
       command with `--auto-retry`, and `failed_runs`; the dependency
-      reasons are not read for it here (a Blocked item has no parsed Ready
-      body; the run's PREPARE checks them, fsm/epic.py, a hold there is a
-      deferral). With action "exhausted": hold `retry_exhausted`, with
+      reasons below apply to it as to a Ready item (apply_owner_epics reads
+      its body, retry_dependency_inputs), and a held entry keeps `status`
+      and `failed_runs`. With action "exhausted": hold `retry_exhausted`, with
       `status` and `failed_runs` (the run and its automatic run both
       failed: a person decides).
     - hold `dependency_cycle`, `dependency_open` or `dependency_unknown`: the
@@ -1956,12 +2024,10 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
     starts = 0
     recs = []
     # A Blocked item whose last run FAILED gets one automatic run: its
-    # dependencies are checked by the run's PREPARE (no parsed Ready body).
+    # dependencies are checked like a Ready item's (retry_dependency_inputs).
     # Keyed by issue number: a private draft (number None) has no run yet.
     retrying = {n for n, r in (retry_states or {}).items()
                 if r.get("action") == "retry" and by_num.get(n, (None, None))[0] == "Blocked"}
-    if dependency_holds is not None and retrying:
-        dependency_holds = {**dependency_holds, **{n: None for n in retrying}}
     for e in sorted(epics or [], key=lambda e: (e.get("number") is None, e.get("number") or 0,
                                                 e.get("item_id") or "")):
         n = e.get("number")
@@ -2146,10 +2212,15 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     # While develop is broken only its one fix issue may start (EPIC-DESIGN.md §9).
     develop_broken = dispatch_blocked(code_health)
     out["develop_broken_fix"] = broken_develop_fix(candidates) if develop_broken else None
+    # The automatic run of a Blocked item waits for its dependencies too.
+    retry_states = owner_retry_states(runs)
+    retry_parsed, dependencies = retry_dependency_inputs(
+        candidates, retry_states, out.get("pipeline_state"), dependencies, degraded_reasons)
+    ready_parsed = list(ready_parsed or []) + retry_parsed
     out["owner_start_recommendations"] = compute_owner_start_recommendations(
         candidates, out.get("pipeline_state"), runs, lease_rows,
         develop_broken=develop_broken, develop_fix=out["develop_broken_fix"],
-        retry_states=owner_retry_states(runs),
+        retry_states=retry_states,
         holders_unknown=holders_unknown,
         limit=limit,
         free_slots=capacity_free_slots(out.get("capacity")),

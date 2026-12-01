@@ -196,13 +196,98 @@ class RetryUnit(unittest.TestCase):
             rec = self.one([7], _board(blocked=[7]), **kw)
             self.assertEqual((rec["action"], rec["reason"], rec["failed_runs"]), ("hold", reason, ["epic-7-a"]), kw)
 
-    def test_the_retry_is_not_held_for_dependencies_it_has_no_parsed_body_for(self):
+    def test_the_retry_gets_the_dependency_check_of_a_ready_item(self):
+        """Issue #105 item 1: a retry whose dependency is open is held with
+        the dependency reason, not started (its PREPARE would only defer it,
+        one deferred run each cycle)."""
+        self.mk("epic-7-a", 7, FAILED)
+        for hold in ({"reason": "dependency_open", "blocked_by": [5], "dependency_detail": "#5(OPEN)"},
+                     {"reason": "dependency_unknown", "blocked_by": [5], "dependency_detail": "#5(UNKNOWN)"},
+                     {"reason": "dependency_cycle", "blocked_by": [8], "cycle": [7, 8, 7],
+                      "dependency_detail": "dependency cycle: #7 -> #8 -> #7"}):
+            rec = self.one([7], _board(blocked=[7]), dependency_holds={7: hold})
+            self.assertEqual(rec, dict(hold, number=7, title="epic 7", kind="epic", item_id="PVTI_item7",
+                                       action="hold", status="Blocked", failed_runs=["epic-7-a"]))
+
+    def test_a_retry_with_no_evaluated_dependencies_is_dependency_unknown(self):
         self.mk("epic-7-a", 7, FAILED)
         rec = self.one([7], _board(blocked=[7]), dependency_holds={})
-        self.assertEqual(rec["reason"], "retry")
-        # a Ready epic missing from the holds is still dependency_unknown
+        self.assertEqual((rec["action"], rec["reason"], rec["status"]), ("hold", "dependency_unknown", "Blocked"))
+        # a Ready epic missing from the holds is dependency_unknown too
         rec = self.one([8], _board(ready=[8]), dependency_holds={})
         self.assertEqual(rec["reason"], "dependency_unknown")
+
+    def test_a_retry_whose_dependencies_go_starts(self):
+        self.mk("epic-7-a", 7, FAILED)
+        rec = self.one([7], _board(blocked=[7]), dependency_holds={7: None},
+                       file_overlaps={7: [5]})
+        self.assertEqual((rec["action"], rec["reason"], rec["file_overlap_with"]), ("start", "retry", [5]))
+        self.assertTrue(rec["command"].endswith("--auto-retry"))
+
+    # --- retry_dependency_inputs: the Blocked body is read and parsed like a Ready one --
+    def _inputs(self, cands, board, issues, fetch_fails=False):
+        calls = []
+
+        def fetch(nums):
+            calls.append(list(nums))
+            if fetch_fails:
+                raise RuntimeError("HTTP 502")
+            return {n: issues[n] for n in nums if n in issues}
+        degraded = []
+        parsed, deps = self.pf.retry_dependency_inputs(
+            cands, self.pf.owner_retry_states(self.rows()), board, ({}, {}, {}), degraded,
+            fetch_issues=fetch)
+        holds = self.pf.owner_dependency_holds(cands, parsed, deps)
+        return parsed, deps, holds, degraded, calls
+
+    def _issue(self, n, body, state="OPEN"):
+        return {"number": n, "title": f"epic {n}", "body": body, "state": state,
+                "labels": [{"name": "epic"}]}
+
+    def test_retry_inputs_hold_an_open_dependency_and_pass_a_closed_one(self):
+        self.mk("epic-7-a", 7, FAILED)
+        self.mk("epic-8-a", 8, FAILED)
+        issues = {7: self._issue(7, "## Dependencies\n- #5\n"), 8: self._issue(8, "## Dependencies\n- #6\n"),
+                  5: self._issue(5, "", "OPEN"), 6: self._issue(6, "", "CLOSED")}
+        parsed, _, holds, degraded, calls = self._inputs([_epic(7), _epic(8)], _board(blocked=[7, 8]), issues)
+        self.assertEqual(sorted(p["number"] for p in parsed), [7, 8])
+        self.assertEqual(calls[0], [7, 8])
+        self.assertEqual((holds[7]["reason"], holds[7]["blocked_by"]), ("dependency_open", [5]))
+        self.assertIsNone(holds[8])
+        self.assertEqual(degraded, [])
+
+    def test_retry_inputs_read_only_the_retry_items(self):
+        """A Ready item, an exhausted one and one with no failed run are not
+        read here (the Ready path has its own parse; the others never start)."""
+        self.mk("epic-7-a", 7, FAILED, created=1)
+        self.mk("epic-7-b", 7, FAILED, created=2, params=_retry_params(7, self.root))   # exhausted
+        self.mk("epic-8-a", 8, FAILED)                                                  # Ready: a person's run
+        parsed, deps, _, _, calls = self._inputs([_epic(7), _epic(8), _epic(9)],
+                                                 _board(blocked=[7, 9], ready=[8]), {})
+        self.assertEqual((parsed, calls, deps), ([], [], ({}, {}, {})))
+
+    def test_retry_inputs_fail_closed_when_the_body_is_not_read(self):
+        self.mk("epic-7-a", 7, FAILED)
+        _, _, holds, degraded, _ = self._inputs([_epic(7)], _board(blocked=[7]), {}, fetch_fails=True)
+        self.assertEqual(holds[7]["reason"], "dependency_unknown")
+        self.assertEqual(len(degraded), 1)
+        self.assertIn("HTTP 502", degraded[0])
+        _, _, holds, _, _ = self._inputs([_epic(7)], _board(blocked=[7]), {})      # missing from the batch
+        self.assertEqual(holds[7]["reason"], "dependency_unknown")
+
+    def test_retry_inputs_keep_a_file_conflict_dependency_non_holding(self):
+        self.mk("epic-7-a", 7, FAILED)
+        issues = {7: self._issue(7, "## Dependencies\n- #5 — file-conflict: both edit `a.go`\n"),
+                  5: self._issue(5, "", "OPEN")}
+        parsed, deps, holds, _, _ = self._inputs([_epic(7)], _board(blocked=[7]), issues)
+        self.assertIsNone(holds[7])
+        self.assertEqual(self.pf.owner_file_overlaps([_epic(7)], parsed, deps), {7: [5]})
+
+    def test_retry_inputs_find_a_dependency_cycle(self):
+        self.mk("epic-7-a", 7, FAILED)
+        issues = {7: self._issue(7, "## Dependencies\n- #8\n"), 8: self._issue(8, "## Dependencies\n- #7\n")}
+        _, _, holds, _, _ = self._inputs([_epic(7)], _board(blocked=[7]), issues)
+        self.assertEqual((holds[7]["reason"], holds[7]["cycle"]), ("dependency_cycle", [7, 8, 7]))
 
     def test_the_count_belongs_to_one_epic(self):
         self.mk("epic-7-a", 7, FAILED, created=1)
@@ -287,6 +372,42 @@ class BrokenDevelopUnit(unittest.TestCase):
             self.assertEqual((fix["number"], fix["reason"], fix["unclear"]), (None, "marker_unclear", [12]), title)
             self.assertEqual({n: r["reason"] for n, r in recs.items()},
                              {9: "develop_broken_fix_unclear", 12: "develop_broken_fix_unclear"}, title)
+
+    def test_a_look_alike_marker_starts_none(self):
+        """Issue #105 item 3: a title that only looks like the marker (a
+        zero-width or other format character inside, a dash look-alike, a
+        `.` or `/` separator, odd spacing or case, a look-alike letter) is
+        unclear, never the fix and never ignored."""
+        looks = ("[broken​-develop] build", "[broken-‍develop] build", "[﻿broken-develop] build",
+                 "​[broken-develop] build", "[broken­develop] build",
+                 "[broken‑develop] build", "[broken‐develop] build", "[broken–develop] build",
+                 "[broken—develop] build", "[broken−develop] build", "[broken﹣develop] build",
+                 "[broken－develop] build",
+                 "[broken.develop] build", "[broken/develop] build", "[broken - develop] build",
+                 "[ broken  develop ] build", "[BROKEN-DEVELOP] build", "[bRoKeN-dEvElOp] build",
+                 "[brokendevelop] build", "［broken-develop］ build", "[broken-develop​] build",
+                 "[brоken-develop] build", "[broken-dеvelop] build", "[broken-develoр] build",
+                 "develop/broken: x", "develop.broken: x")
+        for title in looks:
+            fix, recs = self.recs([_epic(9, "[broken-develop] build"), _epic(12, title)], _board(ready=[9, 12]))
+            self.assertEqual((fix["number"], fix["reason"], fix["unclear"]), (None, "marker_unclear", [12]),
+                             ascii(title))
+            self.assertEqual({n: r["reason"] for n, r in recs.items()},
+                             {9: "develop_broken_fix_unclear", 12: "develop_broken_fix_unclear"}, ascii(title))
+            fix, _ = self.recs([_epic(12, title)], _board(ready=[12]))
+            self.assertEqual((fix["number"], fix["reason"]), (None, "marker_unclear"), ascii(title))
+
+    def test_the_exact_marker_is_still_the_one_fix(self):
+        for title in ("[broken-develop] build", "[broken-develop]", "[broken-develop]: go vet fails",
+                      " [broken-develop] build", "[broken-develop] the broken develop build"):
+            fix, _ = self.recs([_epic(9, title), _epic(10, "an unrelated title")], _board(ready=[9, 10]))
+            self.assertEqual((fix["number"], fix["reason"], fix["unclear"]), (9, "one_fix", []), ascii(title))
+
+    def test_titles_that_do_not_name_a_broken_develop_stay_clear(self):
+        for title in ("develop the broker", "broken link in docs", "develop: fix a broken test",
+                      "broke the develop build? no"):
+            fix, _ = self.recs([_epic(9, "[broken-develop] build"), _epic(12, title)], _board(ready=[9, 12]))
+            self.assertEqual((fix["number"], fix["reason"]), (9, "one_fix"), title)
 
     def test_the_prefix_must_lead_the_title(self):
         fix, _ = self.recs([_epic(9, "fix: [broken-develop] build")], _board(ready=[9]))
@@ -381,6 +502,39 @@ class RetryAndFixMain(unittest.TestCase):
         (att,) = out["owner_attention"]
         self.assertEqual(att["run_id"], "epic-7-b")
         self.assertEqual(out["epics_undecomposed"], [])
+
+    def test_a_retry_waits_for_its_open_dependency_then_starts(self):
+        """Issue #105 item 1 through main(): the Blocked epic's body is read
+        and its `## Dependencies` hold it like a Ready item's."""
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        self.board = [MAIN.item(7, "Blocked", "epic 7")]
+        self.world["issues"] = {"7": {"title": "epic 7", "labels": ["epic"], "body": "## Dependencies\n- #5\n"},
+                                "5": {"title": "dep 5", "labels": [], "state": "OPEN"}}
+        out = self.run_main()
+        (rec,) = out["owner_start_recommendations"]
+        self.assertEqual((rec["action"], rec["reason"], rec["blocked_by"], rec["status"], rec["failed_runs"]),
+                         ("hold", "dependency_open", [5], "Blocked", ["epic-7-a"]))
+        self.assertNotIn("command", rec)
+        self.world["issues"]["5"]["state"] = "CLOSED"
+        out = self.run_main()
+        self.assertEqual(self.starts(out), [(7, "start", "retry")])
+
+    def test_a_retry_file_conflict_dependency_does_not_hold(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        self.board = [MAIN.item(7, "Blocked", "epic 7")]
+        self.world["issues"] = {
+            "7": {"title": "epic 7", "labels": ["epic"],
+                  "body": "## Dependencies\n- #5 — file-conflict: both edit `a.go`\n"},
+            "5": {"title": "dep 5", "labels": [], "state": "OPEN"}}
+        (rec,) = self.run_main()["owner_start_recommendations"]
+        self.assertEqual((rec["action"], rec["reason"], rec["file_overlap_with"]), ("start", "retry", [5]))
+
+    def test_a_retry_whose_body_is_not_read_is_dependency_unknown(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        self.board = [MAIN.item(7, "Blocked", "epic 7")]
+        self.world["issues"] = {}
+        (rec,) = self.run_main()["owner_start_recommendations"]
+        self.assertEqual((rec["action"], rec["reason"]), ("hold", "dependency_unknown"))
 
     def test_broken_develop_starts_only_the_fix(self):
         self.world = {"epics": [{"number": 7, "title": "epic 7"},
