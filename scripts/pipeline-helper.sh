@@ -87,24 +87,32 @@ Protected-path filing (NEVER allow by a settings rule — a person must answer t
   file-fix-protected <title> <body_file> [--cap <tag>]...
                                                  file-fix for a body WITH a `## Protected Paths` section
                                                  (the founder's release, run by Reeve or the founder). The
-                                                 section must list exact paths, one per line, in backticks.
-                                                 Prints PROTECTED_PATHS:#<n>:<path> per unlocked path, then
-                                                 writes this host's approval record for the new issue.
-  approve-protected <issue_num>                  Approve the live `## Protected Paths` section of an issue:
+                                                 section must list exact ASCII paths, one per line, in
+                                                 backticks. Prints PROTECTED_PATHS:#<n>:<path> per unlocked
+                                                 path, then writes this host's approval record for the new issue.
+  approve-protected <issue_num> <hash12>         Approve the live `## Protected Paths` section of an issue:
                                                  reads the body with gh, checks it with the file-fix-protected
-                                                 rules (exact paths, no control characters), prints
+                                                 rules (exact ASCII paths, no control characters), refuses
+                                                 unless <hash12> is the first 12 hex characters of the section
+                                                 hash (protected-status prints it with the paths), prints
                                                  APPROVED:#<n>:<path> per path and writes the approval record.
                                                  Run it once for an issue that got its section another way,
                                                  and again after any change to the section.
   An owner run's `## Protected Paths` section unlocks nothing unless this host holds an approval
-  record for that issue with the same section text (~/.local/state/cfgms/protected-approvals/<n>.json,
+  record for that issue and repository with the same section text
+  (~/.local/state/cfgms/protected-approvals/<n>.json,
   mode 600; see EPIC-DESIGN.md section 7). Both commands above write it, and both refuse when
   CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record written inside a
   container does not reach the host.
 
 Protected-path status (read-only):
   protected-status <issue_num>                   PROTECTED_STATUS:#<n>:approved | not_approved | changed |
-                                                 no_section | invalid (<why>), from the live issue body.
+                                                 no_section | invalid (<why>), from the live issue body; with
+                                                 a section also PROTECTED_HASH:#<n>:<hash12>,
+                                                 PROTECTED_PATH:#<n>:<path> per path and
+                                                 PROTECTED_REFUSED:#<n>:<problem> per reason approve-protected
+                                                 would refuse. Characters that are not printable ASCII are
+                                                 printed escaped.
 
 Lock maintenance (run from the PO cron):
   lock-sweep                                     Lock+internal pipeline PRs; re-lock any unlocked internal issue
@@ -1006,9 +1014,13 @@ SPLICE_EOF
       # owner start honours the section only when the record's hash equals
       # the section it reads. Written from the private copy that was checked
       # and published, after the issue exists.
-      if ! rec_out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" write "$issue_num" "$body_copy" 2>&1); then
-        printf '%s\n' "$rec_out"
-        echo "ERROR: file-fix-protected — issue #${issue_num} exists but its approval record could not be written; run: pipeline-helper.sh approve-protected ${issue_num}"
+      # The hash comes from the same private copy: the person approved this
+      # body when they answered the prompt for this command.
+      if ! pp_hash=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" hash "$body_copy" 2>&1) \
+          || ! rec_out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" write \
+               "$REPO" "$issue_num" "$body_copy" "$pp_hash" 2>&1); then
+        printf '%s\n' "${rec_out:-$pp_hash}"
+        echo "ERROR: file-fix-protected — issue #${issue_num} exists but its approval record could not be written; run: pipeline-helper.sh protected-status ${issue_num}, then approve-protected ${issue_num} <hash12>"
         exit 1
       fi
       printf '%s\n' "$rec_out" | grep -E '^(APPROVAL_RECORD:|TEST SEAM:)' || true
@@ -1027,17 +1039,25 @@ SPLICE_EOF
     # approve-protected writes this host's approval record of an issue's
     # `## Protected Paths` section (fsm/protected_approval.py); without it the
     # owner start honours nothing in the section. No settings allow rule may
-    # cover it: a person answers a prompt. protected-status only reads.
+    # cover it: a person answers a prompt. It takes the first 12 hex
+    # characters of the section hash that protected-status printed with the
+    # paths, and refuses when the live section does not match them.
+    # protected-status only reads.
     verb="$cmd"
-    if [ $# -ne 1 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]; then
+    if [ "$verb" = "approve-protected" ]; then
+      if [ $# -ne 2 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] || ! [[ "$2" =~ ^[0-9a-f]{12}$ ]]; then
+        echo "ERROR: ${verb} refused — needs one issue number and the 12-character section hash"
+        echo "Usage: ${verb} <issue_num> <hash12>   (protected-status <issue_num> prints the hash and the paths)"
+        exit 1
+      fi
+      pp_hash="$2"
+      strict_refuse_autonomous "$verb" || exit 1
+    elif [ $# -ne 1 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]; then
       echo "ERROR: ${verb} refused — needs exactly one issue number"
       echo "Usage: ${verb} <issue_num>"
       exit 1
     fi
     issue_num="$1"
-    if [ "$verb" = "approve-protected" ]; then
-      strict_refuse_autonomous "$verb" || exit 1
-    fi
     unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     pp_copy=$(mktemp) || { echo "ERROR: ${verb} — cannot make a private copy in the temp dir"; exit 1; }
     STRICT_BODY_COPY="$pp_copy"
@@ -1050,12 +1070,16 @@ SPLICE_EOF
     pa_script="${STRICT_SCRIPT_DIR}/lib/protected-approval.py"
     if [ "$verb" = "protected-status" ]; then
       rc=0
-      python3 -I "$pa_script" status "$issue_num" "$pp_copy" || rc=$?
+      python3 -I "$pa_script" status "$REPO" "$issue_num" "$pp_copy" || rc=$?
       exit "$rc"
     fi
     rc=0
-    pa_out=$(python3 -I "$pa_script" write "$issue_num" "$pp_copy" 2>&1) || rc=$?
-    if [ "$rc" -eq 4 ]; then
+    pa_out=$(python3 -I "$pa_script" write "$REPO" "$issue_num" "$pp_copy" "$pp_hash" 2>&1) || rc=$?
+    if [ "$rc" -eq 5 ]; then
+      printf '%s\n' "$pa_out"
+      echo "ERROR: approve-protected refused — the '## Protected Paths' section of #${issue_num} does not match hash ${pp_hash}; nothing was approved. Run protected-status ${issue_num} and check the paths again."
+      exit 1
+    elif [ "$rc" -eq 4 ]; then
       echo "ERROR: approve-protected refused — the body of #${issue_num} has a NUL or another control character (only tab and line ends are allowed); nothing was approved"
       exit 1
     elif [ "$rc" -eq 3 ]; then

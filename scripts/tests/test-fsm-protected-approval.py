@@ -47,6 +47,7 @@ BODY = ("## Goal\nChange the owner rules.\n\n"
         "## Protected Paths\n- `.claude/settings.json` — the founder released it\n- `Makefile`\n\n"
         "## Files In Scope\n- `go.mod`\n- `src/a.go`\n")
 PATHS = [".claude/settings.json", "Makefile"]
+REPO = supervisor.REPO
 
 
 class Base(unittest.TestCase):
@@ -55,8 +56,8 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.dir = os.path.join(self.tmp, "state", "protected-approvals")
 
-    def approve(self, issue=900, body=BODY, paths=PATHS):
-        return PA.write_record(issue, body, PF, paths, self.dir)
+    def approve(self, issue=900, body=BODY, paths=PATHS, repo=REPO):
+        return PA.write_record(issue, body, PF, paths, self.dir, repo=repo)
 
     def allow(self, body=BODY, issue=900):
         return epic.protected_allowlist_checked(str(TOOLING), body, issue=issue, approval_dir=self.dir)
@@ -182,12 +183,12 @@ class TestReader(Base):
         os.rmdir(self.dir)
         os.symlink(real, self.dir)
         self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
-        self.assertEqual(PA.check(900, BODY, PF, real)[0], PA.APPROVED)   # the same record, not linked
+        self.assertEqual(PA.check(900, BODY, PF, real, REPO)[0], PA.APPROVED)   # the same record, not linked
 
     def test_the_owner_followup_marker_still_wins_over_a_record(self):
         body = "<!-- owner-followup -->\n\n" + BODY
         self.approve(body=body)
-        self.assertEqual(PA.check(900, body, PF, self.dir)[0], PA.APPROVED)
+        self.assertEqual(PA.check(900, body, PF, self.dir, REPO)[0], PA.APPROVED)
         self.assertEqual(self.allow(body)[:2], (["go.mod"], PA.NO_SECTION))
 
     def test_a_body_without_the_section_needs_no_record(self):
@@ -200,13 +201,49 @@ class TestReader(Base):
         class Broken:
             def extract_section(self, *a):
                 raise RuntimeError("boom")
-        self.assertEqual(PA.check(900, BODY, Broken(), self.dir)[0], PA.INVALID)
+        self.assertEqual(PA.check(900, BODY, Broken(), self.dir, REPO)[0], PA.INVALID)
         orig = PA.read_record
         PA.read_record = lambda *a: (_ for _ in ()).throw(OSError("io"))
         try:
             self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
         finally:
             PA.read_record = orig
+
+    def put_record(self, rec):
+        f = os.path.join(self.dir, "900.json")
+        os.unlink(f)
+        fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        os.write(fd, json.dumps(rec).encode())
+        os.close(fd)
+
+    def test_a_record_of_another_repository_unlocks_nothing(self):
+        """The record names its repository; the reader compares it with the
+        repository of the run (supervisor.REPO)."""
+        rec = self.approve()
+        self.assertEqual(self.allow()[1], PA.APPROVED)
+        for other in ("acme-corp/cfgms", "cfg-is/cfgms-tooling"):
+            with self.subTest(repo=other):
+                self.put_record(dict(rec, repo=other))
+                paths, state, why = self.allow()
+                self.assertEqual((paths, state), (["go.mod"], PA.INVALID))
+                self.assertIn("another repository", why)
+        for bad in (None, "", "cfgms", "a/b/c", 7):
+            with self.subTest(repo=bad):
+                rec2 = dict(rec, repo=bad)
+                if bad is None:
+                    del rec2["repo"]
+                self.put_record(rec2)
+                self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+        self.put_record(rec)
+        self.assertEqual(PA.check(900, BODY, PF, self.dir, "acme-corp/other")[0], PA.INVALID)
+        self.assertEqual(PA.check(900, BODY, PF, self.dir, REPO)[0], PA.APPROVED)
+
+    def test_a_record_with_a_path_that_is_not_ascii_unlocks_nothing(self):
+        rec = self.approve()
+        for bad in (["Makefile", "docs/a\N{RIGHT-TO-LEFT OVERRIDE}b.md"], ["Make\x1bfile"], ["Makefile\N{NO-BREAK SPACE}"], []):
+            with self.subTest(paths=bad):
+                self.put_record(dict(rec, paths=bad))
+                self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
 
 
 class TestWriter(Base):
@@ -217,8 +254,9 @@ class TestWriter(Base):
         self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o600)
         self.assertEqual(sorted(os.listdir(self.dir)), ["900.json"])     # no temp file left
         self.assertEqual(json.loads(Path(f).read_text()), rec)
-        self.assertEqual(sorted(rec), ["approved_at", "issue", "paths", "sha256"])
+        self.assertEqual(sorted(rec), ["approved_at", "issue", "paths", "repo", "sha256"])
         self.assertEqual(rec["issue"], 900)
+        self.assertEqual(rec["repo"], REPO)
         self.assertEqual(rec["paths"], PATHS)
         self.assertEqual(rec["sha256"], PA.section_hash(BODY, PF))
         # a second approval replaces it
@@ -248,6 +286,22 @@ class TestWriter(Base):
         with self.assertRaises(PA.ApprovalError):            # a loose directory is not used
             self.approve()
         self.assertEqual(os.listdir(self.dir), [])
+
+    def test_the_writer_needs_a_valid_repo_and_ascii_paths(self):
+        for repo in ("", "cfgms", "a/b/c", "a b/c", None):
+            with self.subTest(repo=repo), self.assertRaises(PA.ApprovalError):
+                self.approve(repo=repo)
+        with self.assertRaises(PA.ApprovalError):
+            self.approve(paths=[".claude/settings.json", "Make\N{RIGHT-TO-LEFT OVERRIDE}file"])
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "900.json")))
+
+    def test_safe_escapes_what_a_terminal_would_act_on(self):
+        self.assertEqual(PA.safe("go.mod"), "go.mod")
+        self.assertEqual(PA.safe("a\x1b[2Kb"), "a\\x1b[2Kb")
+        self.assertEqual(PA.safe("a\N{RIGHT-TO-LEFT OVERRIDE}b\N{NO-BREAK SPACE}"), "a\\u202eb\\xa0")
+        self.assertEqual(PA.safe("a\\x1b"), "a\\\\x1b")            # a written backslash stays visible
+        self.assertEqual(PA.safe("\x07\x7f\n"), "\\x07\\x7f\\n")
+        self.assertTrue(all(" " <= c <= "~" for c in PA.safe("".join(map(chr, range(0, 0x3000, 7))))))
 
     def test_normalisation(self):
         n = PA.normalise_section
@@ -302,13 +356,43 @@ class TestOwnerStartWithoutApproval(EpicCase):
     def test_no_record_the_run_starts_and_says_approve_protected(self):
         os.unlink(self.f.approvals / "900.json")
         session, log, notes, desc = self.run_refused()
-        text = "Protected Paths section is not approved: run `pipeline-helper.sh approve-protected 900`"
+        text = ("Protected Paths section is not approved: run `pipeline-helper.sh protected-status 900`, "
+                "check the paths, then `pipeline-helper.sh approve-protected 900 <hash12>`")
         self.assertEqual(notes, [f"{text} (no approval record)"])
         self.assertIn(f"{text} (no approval record)", log)
         self.assertEqual(session["protected_paths_unapproved"], notes[0])
         self.assertEqual(desc["protected_paths_unapproved"], notes[0])
         self.assertTrue(desc["agent_launched"])                     # the run still started
         self.assertIn("TEST SEAM: Protected Paths approval records are read from", log)
+        # the status table (agent-dispatch.sh fsm-status) and the
+        # pipeline-watch rows name it
+        lst, rows = self.runindex_out()
+        self.assertEqual(lst[-1].split("\t")[-1].split(",")[-1], "protected_paths_unapproved")
+        self.assertEqual(rows[-1].split("\t")[-1], "protected_paths_unapproved")
+
+    def runindex_out(self):
+        """(list lines, rows lines) of runindex.py for this run."""
+        import subprocess
+        env = dict(os.environ, CFGMS_FSM_RUNS_DIR=str(self.f.runs))
+        out = {}
+        for cmd in ("list", "rows"):
+            r = subprocess.run([sys.executable, str(Path(runindex.__file__)), cmd], env=env,
+                               capture_output=True, text=True, timeout=60)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            out[cmd] = [ln for ln in r.stdout.splitlines() if ln.startswith(self.run_dir.name)]
+            self.assertEqual(len(out[cmd]), 1, r.stdout)
+        return out["list"], out["rows"]
+
+    def test_an_approval_dir_that_overlaps_a_mounted_folder_is_refused(self):
+        """The approval records must not be in, or hold, the memory, canon
+        or run folder: the owner would write its own approvals."""
+        for d in (self.memory / "pa", self.canon / "pa", self.f.root):
+            with self.subTest(dir=str(d)):
+                self.launch(env={"CFGMS_TEST_PROTECTED_APPROVAL_DIR": str(d)})
+                rc, out = self.finish()
+                self.assertEqual(rc, 3, out)
+                self.assertIn("FSM_REFUSED:epic-900:approval_dir_overlap", out)
+                self.assertEqual(self.f.records("docker-owner-start"), [])
 
     def test_a_section_changed_after_approval(self):
         self.f.approve_protected(900, EPIC_BODY.replace("`go.mod`", "`go.sum`"))
@@ -331,6 +415,9 @@ class TestOwnerStartWithoutApproval(EpicCase):
         self.assertNotIn("protected_paths_unapproved", session)
         self.assertEqual([r for r in self.recs("note") if "protected_paths_unapproved" in r], [])
         self.assertIsNone(runindex.describe(self.run_dir.name, base=self.f.runs)["protected_paths_unapproved"])
+        lst, rows = self.runindex_out()
+        self.assertNotIn("protected_paths_unapproved", lst[0])
+        self.assertEqual(rows[0].split("\t")[-1], "-")
 
 
 if __name__ == "__main__":

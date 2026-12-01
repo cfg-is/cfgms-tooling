@@ -8,22 +8,40 @@ Used by pipeline-helper.sh `file-fix-protected`, `approve-protected` and
 (the home from the password database), or the test seam directory only with
 CFGMS_TEST_SEAMS=1.
 
-Command line:
+Every line it prints has its characters that are not printable ASCII escaped
+(`protected_approval.safe`), so a body cannot send control sequences to the
+terminal of the person who reads it.
 
-  protected-approval.py write <issue> <body_file>
+Command line (<repo> is `<owner>/<name>`, the repository of the issue; the
+record stores it and the owner start refuses a record of another one):
+
+  protected-approval.py hash <body_file>
+      Prints the first 12 hex characters of the section hash (exit 0), or
+      `no_section` (exit 3).
+
+  protected-approval.py write <repo> <issue> <body_file> <hash12>
+      Refused (exit 6) when CFGMS_AUTONOMOUS is set (not empty/0/false/no).
       Checks the body with the rules of `strict-protected-paths.py body-list`
       (no NUL or other control character; one `## Protected Paths` section;
-      every line one exact path in backticks), from the same bytes it then
-      hashes, and writes the record. Prints `APPROVED:#<n>:<path>` for each
-      path and `APPROVAL_RECORD:<file>`. Exit 0; 3 the section is refused
-      (one `refused: ...` line per problem); 4 a control character; 1 the
-      record cannot be written.
+      every line one exact path in backticks; printable ASCII paths), from
+      the same bytes it then hashes. Refused (exit 5, `hash_mismatch`) when
+      <hash12> is not the first 12 hex characters of that section's hash:
+      the person approves the section that `status` showed them, not one
+      that changed after. Then writes the record. Prints
+      `APPROVED:#<n>:<path>` for each path and `APPROVAL_RECORD:<file>`.
+      Exit 0; 3 the section is refused (one `refused: ...` line per
+      problem); 4 a control character; 1 the record cannot be written or a
+      bad argument.
 
-  protected-approval.py status <issue> <body_file>
-      Read-only. Prints one line `PROTECTED_STATUS:#<n>:<state>`:
-      `approved`, `not_approved` (no record), `changed` (a record of another
-      section text: the section changed since approval), `no_section`, or
-      `invalid (<why>)`. Exit 0 for `approved` and `no_section`, 3 otherwise.
+  protected-approval.py status <repo> <issue> <body_file>
+      Read-only. Prints `PROTECTED_STATUS:#<n>:<state>`: `approved`,
+      `not_approved` (no record), `changed` (a record of another section
+      text: the section changed since approval), `no_section`, or
+      `invalid (<why>)`. When there is a section it then prints
+      `PROTECTED_HASH:#<n>:<hash12>` and `PROTECTED_PATH:#<n>:<path>` for
+      each path the owner start reads from it, and
+      `PROTECTED_REFUSED:#<n>:<problem>` for each reason `write` would
+      refuse it. Exit 0 for `approved` and `no_section`, 3 otherwise.
 """
 import importlib.util
 import os
@@ -37,6 +55,8 @@ sys.path.insert(0, os.path.join(os.path.dirname(_HERE), "fsm"))
 import outputs  # noqa: E402
 import protected_approval as PA  # noqa: E402
 
+safe = PA.safe
+
 
 def _strict():
     spec = importlib.util.spec_from_file_location(
@@ -48,8 +68,14 @@ def _strict():
 
 def _issue(arg):
     if not re.fullmatch(r"[1-9][0-9]{0,9}", arg or ""):
-        raise SystemExit(f"invalid issue number: {arg!r}")
+        raise SystemExit(f"invalid issue number: {safe(arg)}")
     return int(arg)
+
+
+def _repo(arg):
+    if not PA.valid_repo(arg):
+        raise SystemExit(f"invalid repository: {safe(arg)}")
+    return arg
 
 
 def _read(path):
@@ -57,7 +83,34 @@ def _read(path):
         return fh.read().decode("utf-8", "surrogateescape")
 
 
-def cmd_write(issue, body_file):
+def autonomous(env=None):
+    """True when CFGMS_AUTONOMOUS is set to anything but empty, 0, false or
+    no (any case): the rule of pipeline-helper.sh strict_refuse_autonomous."""
+    v = (os.environ if env is None else env).get("CFGMS_AUTONOMOUS", "").strip().lower()
+    return v not in ("", "0", "false", "no")
+
+
+def _hash12(body):
+    h = PA.section_hash(body, outputs._preflight())
+    return h[:PA.HASH12_LEN] if h else None
+
+
+def cmd_hash(body_file):
+    h = _hash12(_read(body_file))
+    if h is None:
+        print("no_section")
+        return 3
+    print(h)
+    return 0
+
+
+def cmd_write(repo, issue, body_file, hash12):
+    if autonomous():
+        print("refused: CFGMS_AUTONOMOUS is set (autonomous agents do not approve Protected Paths)")
+        return 6
+    if not re.fullmatch(r"[0-9a-f]{12}", hash12 or ""):
+        print("error: the hash must be 12 lowercase hex characters (from protected-status)")
+        return 1
     sp = _strict()
     body = _read(body_file)
     if sp.has_control(body):
@@ -66,41 +119,66 @@ def cmd_write(issue, body_file):
     paths, problems = sp.section_paths(body)
     if problems:
         for p in problems:
-            print(f"refused: {p}")
+            print(f"refused: {p}")          # section_paths escapes what it quotes
         return 3
+    have = _hash12(body)
+    if have != hash12:
+        print(f"hash_mismatch: the section hash now starts {safe(have)}, not {hash12}; "
+              "run protected-status again and check the paths")
+        return 5
     directory, seam = PA.approval_dir()
     if seam:
-        print(f"TEST SEAM: approval record written to {directory}")
+        print(f"TEST SEAM: approval record written to {safe(directory)}")
     try:
-        PA.write_record(issue, body, outputs._preflight(), paths, directory)
+        PA.write_record(issue, body, outputs._preflight(), paths, directory, repo=repo)
     except PA.ApprovalError as exc:
-        print(f"error: {exc}")
+        print(f"error: {safe(exc)}")
         return 1
     for p in paths:
-        print(f"APPROVED:#{issue}:{p}")
-    print(f"APPROVAL_RECORD:{os.path.join(directory, f'{issue}.json')}")
+        print(f"APPROVED:#{issue}:{safe(p)}")
+    print(f"APPROVAL_RECORD:{safe(os.path.join(directory, f'{issue}.json'))}")
     return 0
 
 
-def cmd_status(issue, body_file):
+def cmd_status(repo, issue, body_file):
     body = _read(body_file)
+    pf = outputs._preflight()
     try:
         directory, _ = PA.approval_dir()
     except PA.ApprovalError as exc:
-        print(f"PROTECTED_STATUS:#{issue}:invalid ({exc})")
+        print(f"PROTECTED_STATUS:#{issue}:invalid ({safe(exc)})")
         return 3
-    state, _, detail = PA.check(issue, body, outputs._preflight(), directory)
+    state, _, detail = PA.check(issue, body, pf, directory, repo)
     word = {PA.APPROVED: "approved", PA.NO_RECORD: "not_approved", PA.CHANGED: "changed",
             PA.NO_SECTION: "no_section"}.get(state, f"invalid ({detail})")
-    print(f"PROTECTED_STATUS:#{issue}:{word}")
+    print(f"PROTECTED_STATUS:#{issue}:{safe(word)}")
+    if state != PA.NO_SECTION:
+        try:
+            sec = PA.section_text(body, pf)
+        except Exception:                            # nothing more to show
+            sec = None
+        if sec is not None:
+            print(f"PROTECTED_HASH:#{issue}:{_hash12(body)}")
+            for p in pf.extract_scope_paths(sec):
+                print(f"PROTECTED_PATH:#{issue}:{safe(p)}")
+            sp = _strict()
+            problems = ["the body has a NUL or another control character"] if sp.has_control(body) \
+                else sp.section_paths(body)[1]
+            for p in problems:                       # section_paths escapes what it quotes
+                print(f"PROTECTED_REFUSED:#{issue}:{p}")
     return 0 if state in (PA.APPROVED, PA.NO_SECTION) else 3
 
 
 def main(argv):
-    if len(argv) == 3 and argv[0] in ("write", "status"):
-        issue = _issue(argv[1])
-        return (cmd_write if argv[0] == "write" else cmd_status)(issue, argv[2])
-    print("usage: protected-approval.py write|status <issue> <body_file>", file=sys.stderr)
+    if len(argv) == 2 and argv[0] == "hash":
+        return cmd_hash(argv[1])
+    if len(argv) == 5 and argv[0] == "write":
+        return cmd_write(_repo(argv[1]), _issue(argv[2]), argv[3], argv[4])
+    if len(argv) == 4 and argv[0] == "status":
+        return cmd_status(_repo(argv[1]), _issue(argv[2]), argv[3])
+    print("usage: protected-approval.py hash <body_file> | "
+          "write <repo> <issue> <body_file> <hash12> | status <repo> <issue> <body_file>",
+          file=sys.stderr)
     return 1
 
 

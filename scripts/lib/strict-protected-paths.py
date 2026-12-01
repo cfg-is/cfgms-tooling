@@ -35,7 +35,9 @@ character later can make a heading appear that no check saw.
       `file-fix-protected`. The section must be there once and non-empty,
       and every non-blank line in it must be one list item that names one
       exact file path in backticks (a ` — reason` after it is allowed): no glob, no directory, no `.`/`..`, not
-      absolute, and a path the reader reads (`extract_scope_paths`). Prints
+      absolute, printable ASCII only, and a path the reader reads
+      (`extract_scope_paths`). Every printed problem has its characters
+      that are not printable ASCII escaped (`\\u202e`). Prints
       the paths, one per line (exit 0), or one line per problem, each
       starting with "refused: " (exit 3).
 """
@@ -101,7 +103,17 @@ def has_section(text):
                for t in _forms(text))
 
 
+def safe(text):
+    """`text` with every character that is not printable ASCII, and the
+    backslash, escaped: a refusal line shows a terminal what was written.
+    The same as `protected_approval.safe`."""
+    import protected_approval
+    return protected_approval.safe(text)
+
+
 def _path_problem(p):
+    if not all(" " <= c <= "~" for c in p):
+        return "has a character that is not printable ASCII (paths must be ASCII only)"
     if p != p.strip() or not p:
         return "has leading or trailing space, or is empty"
     if any(c in _GLOB_CHARS for c in p):
@@ -132,12 +144,12 @@ def section_paths(text):
             continue
         m = _ITEM_RE.match(line)
         if not m:
-            problems.append(f"line is not one list item with one path in backticks: {line.strip()!r}")
+            problems.append(f"line is not one list item with one path in backticks: '{safe(line.strip())}'")
             continue
         p = m.group(1)
         why = _path_problem(p)
         if why:
-            problems.append(f"`{p}` {why}")
+            problems.append(f"`{safe(p)}` {why}")
         elif p not in listed:
             listed.append(p)
     if not listed and not problems:
@@ -146,12 +158,12 @@ def section_paths(text):
         read = pf.extract_scope_paths(section)
         for p in listed:
             if p not in read:
-                problems.append(f"`{p}` is not read by the section parser (extract_scope_paths), so it "
+                problems.append(f"`{safe(p)}` is not read by the section parser (extract_scope_paths), so it "
                                 "would unlock nothing (a directory, or a name with no known extension)")
         if not problems:
             for p in read:
                 if p not in listed:
-                    problems.append(f"the section parser also reads `{p}`, which is not a listed path")
+                    problems.append(f"the section parser also reads `{safe(p)}`, which is not a listed path")
     return listed, problems
 
 

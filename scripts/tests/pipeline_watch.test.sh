@@ -199,6 +199,22 @@ out="$(fsm '')"
 check_eq "an open run whose run dir disappeared emits container_exited state=gone" "${out}" \
   "EVENT container_exited name=cfg-agent-44 run=r44 state=gone"
 
+# A run whose `## Protected Paths` section unlocked nothing (runindex.py rows
+# flags column): one event per run while it is not terminal.
+bash "${WATCH}" reset >/dev/null
+out="$(fsm 'r50\tlive\tAGENT\tcfg-agent-epic-50\t0\tepic-50\tprotected_paths_unapproved\n')"
+check_eq "an unapproved Protected Paths run emits protected_paths_unapproved" "${out}" \
+  "EVENT protected_paths_unapproved name=cfg-agent-epic-50 run=r50"
+out="$(fsm 'r50\tlive\tAGENT\tcfg-agent-epic-50\t1\tepic-50\tprotected_paths_unapproved\n')"
+check_eq "the unapproved event is emitted only once per run" "${out}" ""
+r50='r50\tlive\tAGENT\tcfg-agent-epic-50\t2\tepic-50\tprotected_paths_unapproved\n'
+out="$(fsm "${r50}"'r51\tlive\tAGENT\tcfg-agent-epic-51\t0\tepic-51\t-\n')"
+check_eq "a run without the flag emits nothing" "${out}" ""
+out="$(fsm "${r50}"'r51\tlive\tAGENT\tcfg-agent-epic-51\t1\tepic-51\t-\nr52\tdone\tDONE\tcfg-agent-epic-52\t0\tepic-52\tprotected_paths_unapproved\n')"
+check_eq "a terminal run with the flag emits no unapproved event" "${out}" ""
+out="$(bash "${WATCH}" state)"
+check_contains "state prints the unapproved runs" "${out}" "fsm_unapproved="
+
 # fast_tick runs the FSM probe too.
 bash "${WATCH}" reset >/dev/null
 fast "sha-f1" '' >/dev/null

@@ -13,7 +13,10 @@ reads now.
 
 The record
     One JSON file for each issue, `<dir>/<issue>.json`:
-    `{"issue": <n>, "sha256": "<hex>", "paths": [...], "approved_at": "<UTC>"}`.
+    `{"issue": <n>, "repo": "<owner>/<name>", "sha256": "<hex>",
+    "paths": [...], "approved_at": "<UTC>"}`. `repo` is the repository of
+    the issue; the reader refuses a record of another repository. Every
+    path is printable ASCII.
     `<dir>` is `<home of the user>/.local/state/cfgms/protected-approvals`,
     beside the trusted state of notes-sync (`~/.local/state/cfgms/memory-git`,
     `memory-sync`). The home comes from the password database, not from
@@ -24,8 +27,12 @@ The record
 
 Writers (no settings allow rule may cover them; a person answers a prompt)
     `pipeline-helper.sh file-fix-protected` and
-    `pipeline-helper.sh approve-protected <n>`, both through
+    `pipeline-helper.sh approve-protected <n> <hash12>`, both through
     `lib/protected-approval.py write`. Both refuse when CFGMS_AUTONOMOUS is set.
+    `write` takes the first 12 hex characters of the section hash and
+    refuses when they do not match the section it reads;
+    `protected-status <n>` prints them with the paths, so a person sees
+    what `approve-protected <n> <hash12>` approves.
 
 Reader
     `epic.protected_allowlist` at the owner start, through `check`. Every
@@ -55,6 +62,8 @@ SEAM_FLAG = "CFGMS_TEST_SEAMS"
 SEAM_DIR_ENV = "CFGMS_TEST_PROTECTED_APPROVAL_DIR"
 MAX_RECORD_BYTES = 64 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_REPO = re.compile(r"[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}")
+HASH12_LEN = 12
 
 #: check() states
 APPROVED = "approved"
@@ -64,11 +73,36 @@ CHANGED = "changed"
 INVALID = "invalid"
 
 NOT_APPROVED_TEXT = ("Protected Paths section is not approved: run "
-                     "`pipeline-helper.sh approve-protected {issue}`")
+                     "`pipeline-helper.sh protected-status {issue}`, check the paths, then "
+                     "`pipeline-helper.sh approve-protected {issue} <hash12>`")
 
 
 class ApprovalError(Exception):
     """A record or its directory cannot be trusted or written."""
+
+
+def safe(text):
+    """`text` with every character that is not printable ASCII, and the
+    backslash, escaped (`\\x1b`, `\\u202e`, `\\\\`): output that a terminal
+    shows as written."""
+    out = []
+    for c in str(text):
+        if c == "\\":
+            out.append("\\\\")
+        elif " " <= c <= "~":
+            out.append(c)
+        else:
+            out.append(ascii(c)[1:-1])
+    return "".join(out)
+
+
+def ascii_path(p):
+    """True for a non-empty path of printable ASCII only."""
+    return isinstance(p, str) and bool(p) and all(" " <= c <= "~" for c in p)
+
+
+def valid_repo(repo):
+    return isinstance(repo, str) and bool(_REPO.fullmatch(repo))
 
 
 # --- the hash ---------------------------------------------------------------
@@ -191,16 +225,19 @@ def read_record(issue, directory):
     if not isinstance(rec.get("sha256"), str) or not _HEX64.fullmatch(rec["sha256"]):
         raise ApprovalError("record has no valid sha256")
     paths = rec.get("paths")
-    if not isinstance(paths, list) or not all(isinstance(p, str) and p for p in paths):
+    if not isinstance(paths, list) or not paths or not all(ascii_path(p) for p in paths):
         raise ApprovalError("record has no valid paths list")
+    if not valid_repo(rec.get("repo")):
+        raise ApprovalError("record has no valid repo")
     if not isinstance(rec.get("approved_at"), str):
         raise ApprovalError("record has no approved_at")
     return rec
 
 
-def check(issue, body, pf, directory):
-    """(state, record or None, detail) for the section of `body`:
-    APPROVED (a valid record of `issue` with the same hash), NO_SECTION,
+def check(issue, body, pf, directory, repo):
+    """(state, record or None, detail) for the section of `body` of issue
+    `issue` in repository `repo`: APPROVED (a valid record of `issue` and
+    `repo` with the same hash), NO_SECTION,
     NO_RECORD, CHANGED (a record with another hash) or INVALID (any error;
     detail says why). Only APPROVED may unlock anything."""
     try:
@@ -217,6 +254,8 @@ def check(issue, body, pf, directory):
         return INVALID, None, f"record cannot be read ({type(exc).__name__})"
     if rec is None:
         return NO_RECORD, None, ""
+    if not valid_repo(repo) or rec["repo"] != repo:
+        return INVALID, None, "record names another repository"
     if rec["sha256"] != h:
         return CHANGED, rec, ""
     return APPROVED, rec, ""
@@ -241,8 +280,9 @@ def _ensure_dir(d):
     _check_dir(d)
 
 
-def write_record(issue, body, pf, paths, directory, now=None):
-    """Write the record of `issue` for the section of `body`, atomically
+def write_record(issue, body, pf, paths, directory, *, repo, now=None):
+    """Write the record of `issue` in repository `repo` for the section of
+    `body`, atomically
     (temp file mode 600 in the same directory, fsync, one rename, fsync of
     the directory). Returns the record. Raises ApprovalError."""
     name = _record_name(issue)
@@ -252,8 +292,12 @@ def write_record(issue, body, pf, paths, directory, now=None):
     paths = list(paths)
     if not paths or not all(isinstance(p, str) and p for p in paths):
         raise ApprovalError("no paths to approve")
+    if not all(ascii_path(p) for p in paths):
+        raise ApprovalError("a path is not printable ASCII")
+    if not valid_repo(repo):
+        raise ApprovalError("invalid repository name")
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    rec = {"issue": issue, "sha256": h, "paths": paths,
+    rec = {"issue": issue, "repo": repo, "sha256": h, "paths": paths,
            "approved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
     try:
         _ensure_dir(directory)

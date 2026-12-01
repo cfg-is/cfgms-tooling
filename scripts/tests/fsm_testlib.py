@@ -160,7 +160,7 @@ class Fixture:
         pf = supervisor._load_preflight(str(TOOLING))
         sec = protected_approval.section_text(body, pf)
         return protected_approval.write_record(n, body, pf, pf.extract_scope_paths(sec),
-                                               str(self.approvals))
+                                               str(self.approvals), repo=supervisor.REPO)
 
     def add_pr(self, number, branch, title, body="", draft=False, mergeable="MERGEABLE",
                author="dev", state="OPEN"):

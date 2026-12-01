@@ -67,7 +67,7 @@ def approved_allowlist(tooling_root, body, extra_protected=()):
         sec = PA.section_text(body, pf)
         paths = pf.extract_scope_paths(sec) if sec is not None else []
         if paths:
-            PA.write_record(900, body, pf, paths, os.path.join(d, "a"))
+            PA.write_record(900, body, pf, paths, os.path.join(d, "a"), repo=supervisor.REPO)
         return epic.protected_allowlist(str(tooling_root), body, extra_protected=extra_protected,
                                         issue=900, approval_dir=os.path.join(d, "a"))
     finally:

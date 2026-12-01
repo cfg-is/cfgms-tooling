@@ -517,7 +517,8 @@ form this reader takes); a body with the section is filed with
 `file-fix-protected`, which no allow rule covers, so a person answers its
 permission prompt (README, "Strict filing helpers"). A section that gets
 into a body in any other way unlocks nothing until a person runs
-`pipeline-helper.sh approve-protected <n>` (section 7, "Approval record").
+`pipeline-helper.sh approve-protected <n> <hash12>` (section 7, "Approval
+record").
 
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`
@@ -568,8 +569,10 @@ create-draft` / `materialize`). GitHub cannot show who wrote a
 `## Protected Paths` section. So the control is at the reader, and there is
 one kind of writer of an approval:
 
-- The record: one file per issue, `<dir>/<n>.json`, with `issue`, `sha256`
-  (of the normalised section text), `paths` and `approved_at` (UTC).
+- The record: one file per issue, `<dir>/<n>.json`, with `issue`, `repo`
+  (the repository of the issue, `cfg-is/cfgms`), `sha256` (of the
+  normalised section text), `paths` (printable ASCII only) and
+  `approved_at` (UTC).
   `<dir>` is `~/.local/state/cfgms/protected-approvals`, beside the trusted
   state of notes-sync (`memory-git`, `memory-sync`); the home directory
   comes from the password database, not from `$HOME`. The directory is mode
@@ -579,7 +582,13 @@ one kind of writer of an approval:
   context, out and session directories (under `CFGMS_FSM_RUNS_DIR`, default
   `~/.cache/cfgms-fsm-runs`), canon, memory, the trust file, the Go caches,
   the credential and the metrics directory (`owner_session.docker_argv`,
-  `owner_session.py:142-154`); a helper container the same without canon and
+  `owner_session.py:142-154`). Its `~/.claude` is writable: the trust file
+  is mounted read-write at `/home/agent/.claude.json`, and
+  `~/.claude/projects` is a link to `/agent-sessions`, the run's session
+  directory on the host, mounted read-write (`setup-env.sh`). Both are
+  run directories, not the host's `~/.claude`. The PREPARE gate refuses a
+  run (`approval_dir_overlap`) when the approval directory is in, or holds,
+  the canon, memory or run directory. A helper container the same without canon and
   memory (`agent_session.py:134-148`); the review container the PR clone and
   read-only tooling (`agent-dispatch.sh:4426-4437`); an investigator its
   workspace read-only and its plan and lane directories
@@ -595,16 +604,22 @@ one kind of writer of an approval:
   through the section: no record, a record of another section text, a file
   that is not a regular file of this user with mode 600 (a link, a loose
   mode), a directory that is not a real directory of this user with mode
-  700, JSON that does not parse, a record that names another issue, and any
-  read error (fails closed). The run still starts. Its log, its state (a
-  `note` with `protected_paths_unapproved`), `session.json`
+  700, JSON that does not parse, a record that names another issue or
+  another repository (`supervisor.REPO`), a path that is not printable
+  ASCII, and any read error (fails closed). The run still starts. Its log,
+  its state (a `note` with `protected_paths_unapproved`), `session.json`
   (`protected_paths_unapproved`) and the run status (`runindex.describe`,
   `protected_paths_unapproved`) say `Protected Paths section is not
-  approved: run `pipeline-helper.sh approve-protected <n>`` with the reason
+  approved: run `pipeline-helper.sh protected-status <n>`, check the paths,
+  then `pipeline-helper.sh approve-protected <n> <hash12>`` with the reason
   (`no approval record`, `section changed since approval`, or `record not
   usable: <why>`). The owner follow-up marker rule and the Files In Scope
   manifests are not changed: a marker body unlocks nothing through the
   section with or without a record, and Files In Scope needs no record.
+  The REASON column of `runindex.py list` (`agent-dispatch.sh fsm-status`)
+  adds `protected_paths_unapproved`; the `runindex.py rows` flags column
+  says it, and `pipeline-watch.sh` emits `protected_paths_unapproved
+  name=<c> run=<id>` once for a run that is not terminal.
 - The hash: `protected_approval.section_hash`. The section is the one the
   preflight's `extract_section` takes from the body with CRLF and CR made
   LF; its text is normalised once (`normalise_section`: CRLF and CR to LF,
@@ -613,27 +628,42 @@ one kind of writer of an approval:
   other text in the section, changes the hash; an edit elsewhere in the
   body does not. A new exact `## Protected Paths` heading before or after a
   decorated one is the section the reader takes, so it changes the hash.
-- The writers. Both go through `lib/protected-approval.py write`, both
-  refuse when `CFGMS_AUTONOMOUS` is set, and **the product repository must
-  not add a settings allow rule for either**: a person answers the
-  permission prompt each time.
+- The writers. Both go through `lib/protected-approval.py write <repo> <n>
+  <body_file> <hash12>`, which needs the hash argument and refuses when
+  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too), and
+  **the product repository must not add a settings allow rule for
+  either**: a person answers the permission prompt each time.
   - `pipeline-helper.sh file-fix-protected` writes the record of the issue
     it created, after the issue exists, from the private copy of the body
-    that it checked and published.
-  - `pipeline-helper.sh approve-protected <n>` reads the live body of
-    `cfg-is/cfgms#<n>` with `gh`, checks it with the rules of
+    that it checked and published (the hash comes from that copy).
+  - `pipeline-helper.sh approve-protected <n> <hash12>` reads the live body
+    of `cfg-is/cfgms#<n>` with `gh`, checks it with the rules of
     `strict-protected-paths.py body-list` (no NUL or other control
     character, one section, every line one exact path in backticks: no
-    glob, no directory), prints `APPROVED:#<n>:<path>` per path and writes
-    the record. It writes nothing when a check fails.
+    glob, no directory, printable ASCII only), refuses unless `<hash12>` is
+    the first 12 hex characters of the section hash, prints
+    `APPROVED:#<n>:<path>` per path and writes the record. It writes nothing
+    when a check fails. The hash binds the approval to the section the
+    person saw in `protected-status`: a section changed after that is
+    refused.
   - `pipeline-helper.sh protected-status <n>` only reads:
     `PROTECTED_STATUS:#<n>:approved`, `not_approved`, `changed`,
-    `no_section` or `invalid (<why>)`.
+    `no_section` or `invalid (<why>)`; with a section also
+    `PROTECTED_HASH:#<n>:<hash12>`, `PROTECTED_PATH:#<n>:<path>` per path
+    and `PROTECTED_REFUSED:#<n>:<problem>` per reason `approve-protected`
+    would refuse.
+  - All printed text has every character that is not printable ASCII
+    escaped (`protected_approval.safe`), so a body cannot send control
+    sequences to the terminal of the person who checks it.
+- Caveat: a local allow rule such as `Bash(pipeline-helper.sh:*)` or
+  `Bash(python3:*)` in a host settings file defeats this control (records
+  then only guard against mistakes).
 - Run the writers on the host that runs the owner start. A record written
   inside a container stays in the container (the helper prints a note when
   it runs in one).
 - **An issue that already has a `## Protected Paths` section needs one
-  `approve-protected` run before its owner starts**; so does an issue whose
+  `protected-status` check and one `approve-protected` run before its owner
+  starts**; so does an issue whose
   section was changed after its approval.
 - Test seam: `CFGMS_TEST_PROTECTED_APPROVAL_DIR` names another directory,
   read only when `CFGMS_TEST_SEAMS=1` is set too (the capacity gate's seam

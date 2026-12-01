@@ -290,7 +290,7 @@ def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue
                     state, detail = protected_approval.INVALID, "no issue number"
                 else:
                     d = approval_dir if approval_dir is not None else protected_approval.approval_dir()[0]
-                    state, rec, detail = protected_approval.check(issue, body, pf, d)
+                    state, rec, detail = protected_approval.check(issue, body, pf, d, sup.REPO)
                     if state == protected_approval.APPROVED:
                         approved = {snapshot.normalize_allow_path(p) for p in rec["paths"]}
                         named = [p for p in pf.extract_scope_paths(section)
@@ -721,6 +721,19 @@ class EpicSupervisor(sup.Supervisor):
             for b_ in real[i + 1:]:
                 if a_ == b_ or a_.startswith(b_.rstrip("/") + "/") or b_.startswith(a_.rstrip("/") + "/"):
                     raise sup.Refused("canon_memory_overlap")
+        # The Protected Paths approval records (fsm/protected_approval.py)
+        # must not be in, or hold, a folder that the owner container mounts:
+        # the owner would then write its own approvals. When the directory
+        # cannot be named, the reader below fails closed anyway.
+        try:
+            adir_real = os.path.realpath(protected_approval.approval_dir()[0])
+        except protected_approval.ApprovalError:
+            adir_real = None
+        if adir_real:
+            for a_ in real:
+                if (a_ == adir_real or a_.startswith(adir_real.rstrip("/") + "/")
+                        or adir_real.startswith(a_.rstrip("/") + "/")):
+                    raise sup.Refused("approval_dir_overlap")
 
         if self.run.repo_dir.exists():
             import shutil
