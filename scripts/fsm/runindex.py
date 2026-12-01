@@ -199,6 +199,10 @@ def describe(run_id, base=None, now=None):
         "path": str(run.path),
         # run.json could not be read: mode, key and target are not known
         "params_unreadable": params_unreadable,
+        # an epic run that po-act.sh started as the one automatic run after a
+        # FAILED run (`dispatch --epic ... --auto-retry`, run.json
+        # `auto_retry`); the preflight counts the retries from it
+        "auto_retry": params.get("auto_retry") is True,
         # an epic run whose `## Protected Paths` section has no matching
         # approval record (fsm/epic.py, fsm/protected_approval.py): the text
         # names `pipeline-helper.sh approve-protected <n> <sha256>`; None otherwise

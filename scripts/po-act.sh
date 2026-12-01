@@ -8,9 +8,11 @@
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
 #                                   lease + claim (Ready->In Progress) + FSM supervisor run (DESIGN.md §11)
 #   dispatch --branch <BRANCH> [--issue N]   Branch-mode FSM run
-#   dispatch --epic <N> [--item-id ID]       Epic-mode FSM run (one owner session). Canon and memory
-#                                   are host clones: CFGMS_CANON_DIR / CFGMS_MEMORY_DIR, default
-#                                   <cfgms checkout>/../cfgms-canon and ../cfgms-memory
+#   dispatch --epic <N> [--item-id ID] [--auto-retry]   Epic-mode FSM run (one owner session). Canon
+#                                   and memory are host clones: CFGMS_CANON_DIR / CFGMS_MEMORY_DIR,
+#                                   default <cfgms checkout>/../cfgms-canon and ../cfgms-memory.
+#                                   --auto-retry: the one automatic run after a FAILED run (run.json
+#                                   auto_retry; preflight reason `retry`)
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -1534,12 +1536,26 @@ case "$cmd" in
         epic="${2:?epic number required}"
         [[ "$epic" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --epic must be numeric"; exit 2; }
         epic_label="epic-${epic}"
+        # `--auto-retry` (last argument): the one automatic run after a FAILED
+        # run, as the preflight recommends it (owner_start_recommendations
+        # reason `retry`). The flag goes into the run's run.json, where the
+        # preflight counts it (owner_retry_states): a second FAILED run is
+        # held for a person (`retry_exhausted`).
+        epic_retry=()
         if [[ "${3:-}" == "--item-id" ]]; then
           epic_item="${4:?--item-id needs an item id}"
           [[ "$epic_item" =~ ^PVTI_[A-Za-z0-9_-]+$ ]] || { echo "ERROR: --item-id must be a project item id (PVTI_...)"; exit 2; }
+          epic_more="${5:-}"
         else
-          epic_item=$(_item_for_issue "$epic" || true)
+          epic_more="${3:-}"
+          epic_item=""
         fi
+        case "$epic_more" in
+          "") ;;
+          --auto-retry) epic_retry=(--auto-retry) ;;
+          *) echo "ERROR: dispatch --epic <N> [--item-id ID] [--auto-retry]: unknown argument"; exit 2 ;;
+        esac
+        [[ -n "$epic_item" ]] || epic_item=$(_item_for_issue "$epic" || true)
         if [[ -z "${epic_item:-}" ]]; then
           echo "DISPATCH_REFUSED:${epic_label}:no_epic_item"
           exit 3
@@ -1567,7 +1583,7 @@ case "$cmd" in
         _acquire_lease "$epic_label" "$LEASE_TTL_STORY" "$epic_label" || exit 0
         trap '_release_lease "$epic_label"' ERR
         rc=0; _fsm_launch "$epic_label" epic "$epic" "$epic_label" --item-id "$epic_item" \
-          --canon-dir "$epic_canon" --memory-dir "$epic_memory" || rc=$?
+          --canon-dir "$epic_canon" --memory-dir "$epic_memory" ${epic_retry[@]+"${epic_retry[@]}"} || rc=$?
         trap - ERR
         _fsm_outcome "$rc" "$epic_label" "DISPATCHED_EPIC:${epic}" DISPATCH_REFUSED DISPATCH_DEFERRED \
           "$epic_label"

@@ -214,6 +214,24 @@ t9_rc=0
 t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" run_epic abc) || t9_rc=$?
 check_eq "T9e: a non-numeric epic -> exits 2" "$t9_rc" "2"
 
+printf '\n== T9r: --auto-retry goes to the supervisor (run.json auto_retry) ==\n'
+t9_rc=0
+t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" \
+  run_epic 555 --item-id PVTI_other --auto-retry) || t9_rc=$?
+check_eq "T9r: --item-id ID --auto-retry exits 0" "$t9_rc" "0"
+check_eq "T9r: supervisor argv ends with --auto-retry" "$(cat "${SANDBOX}/supervisor.log")" \
+  "run epic 555 --lease-key epic-555 --lease-handoff --detach --item-id PVTI_other --canon-dir ${SANDBOX}/canon --memory-dir ${SANDBOX}/memory --auto-retry"
+t9_rc=0
+t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" run_epic 4242 --auto-retry) || t9_rc=$?
+check_eq "T9r: --auto-retry with no --item-id exits 0" "$t9_rc" "0"
+check_contains "T9r: the item is looked up, the flag passed on" "$(cat "${SANDBOX}/supervisor.log")" \
+  "--item-id PVTI_fakeitem --canon-dir ${SANDBOX}/canon --memory-dir ${SANDBOX}/memory --auto-retry"
+t9_rc=0
+t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" \
+  run_epic 555 --item-id PVTI_other --retry) || t9_rc=$?
+check_eq "T9r: an unknown argument exits 2" "$t9_rc" "2"
+check_eq "T9r: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+
 printf '\n== T9f: canon and memory default to the folders next to the cfgms checkout ==\n'
 # CFGMS_TEST_REPO_ROOT is ${SANDBOX}/img-repo, so the defaults are
 # ${SANDBOX}/cfgms-canon and ${SANDBOX}/cfgms-memory.
