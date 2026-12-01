@@ -29,10 +29,18 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
 `collect` turns each pending run whose container is gone (docker shows no
 running container with label review_run=<run_id>; with no container at all,
 only after a grace time, so a run that is still being launched is not closed)
-into a counted record: PASS only when the outbox verdict names the same PR and
+into a counted record. A verdict is counted only when the review container
+exited with code 0: PASS only when the outbox verdict names the same PR and
 head with verdict PASS and 0 findings; FAIL when it says FAIL, or PASS with
-findings; NONE for anything else (no file, a link, too big, bad JSON, another
-PR or head). A run whose docker state cannot be read stays pending.
+findings. NONE for anything else (a non-zero or unknown exit code, no
+container left to read the exit code from, no file, a link, too big, bad
+JSON, another PR or head). A run whose docker state cannot be read stays
+pending.
+
+One collect runs at a time: collect holds an exclusive lock on
+<base>/.collect.lock for its whole run. A counted record is published with a
+hard link, so an existing record is never replaced (a run is closed once; a
+later NONE never replaces a PASS or a FAIL).
 
 `count` collects first, then counts, for one PR and head: a run is counted
 once, by its run id, which must equal the record's file name. Fail closed:
@@ -55,6 +63,7 @@ Command line:
                                        it closed, or "unknown".
 """
 import datetime
+import fcntl
 import json
 import os
 import re
@@ -70,6 +79,7 @@ RECORD_MAX = 4096
 VERDICT_MAX = 65536
 VERDICT_FILE = "verdict.json"
 GRACE_SECONDS = 300
+LOCK_FILE = ".collect.lock"
 RUN_ID_RE = re.compile(r"^r[0-9]{8}T[0-9]{6}Z-[1-9][0-9]{0,9}-[0-9a-f]{16}$")
 HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
 PR_RE = re.compile(r"^[1-9][0-9]{0,9}$")
@@ -160,6 +170,24 @@ def _write_private(folder, name, obj):
     os.rename(tmp, os.path.join(folder, name))
 
 
+def _publish_once(folder, name, obj):
+    """Write obj as JSON to folder/name, mode 600, only when folder/name does
+    not exist yet. Returns False when a record is already there (that run is
+    already closed): an existing record is never replaced."""
+    tmp = os.path.join(folder, ".%s.%s.tmp" % (name, secrets.token_hex(4)))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "w") as fh:
+            json.dump(obj, fh)
+        try:
+            os.link(tmp, os.path.join(folder, name))
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        _remove(tmp)
+
+
 def _stamp(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
@@ -181,19 +209,40 @@ def start(pr, head):
     return run_id, box
 
 
-def _docker_states(run_id):
-    """The docker states of containers labelled review_run=<run_id>, or None
-    when docker cannot be asked."""
+def _docker(args):
     docker = os.environ.get("CFGMS_REVIEW_RECORD_DOCKER") or "docker"
     try:
-        r = subprocess.run([docker, "ps", "-a", "--filter", "label=review_run=%s" % run_id,
-                            "--format", "{{.State}}"],
-                           capture_output=True, text=True, timeout=30)
+        r = subprocess.run([docker] + args, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
         return None
-    if r.returncode != 0:
+    return r.stdout if r.returncode == 0 else None
+
+
+def _docker_states(run_id):
+    """[(state, exit code or None)] of the containers labelled
+    review_run=<run_id>, or None when docker cannot be asked."""
+    out = _docker(["ps", "-a", "-q", "--no-trunc", "--filter", "label=review_run=%s" % run_id])
+    if out is None:
         return None
-    return [s.strip().lower() for s in r.stdout.splitlines() if s.strip()]
+    ids = [i.strip() for i in out.splitlines() if i.strip()]
+    if not ids:
+        return []
+    out = _docker(["inspect", "--format", "{{.State.Status}} {{.State.ExitCode}}"] + ids)
+    if out is None:
+        return None
+    states = []
+    for line in out.splitlines():
+        parts = line.strip().lower().split()
+        if not parts:
+            continue
+        code = int(parts[1]) if len(parts) == 2 and re.match(r"^-?[0-9]{1,10}$", parts[1]) else None
+        states.append((parts[0], code))
+    return states if len(states) == len(ids) else None
+
+
+def _exited_clean(states):
+    """True only when every container of the run exited with code 0."""
+    return bool(states) and all(s == "exited" and c == 0 for s, c in states)
 
 
 def _verdict_of(box, pr, head):
@@ -221,11 +270,24 @@ def _verdict_of(box, pr, head):
 def collect():
     """Close each pending run whose container is gone into a counted record.
     Returns the number closed; raises Untrusted when the folders cannot be
-    trusted."""
+    trusted. One collect at a time: the lock is held for the whole run."""
     base = base_dir()
     if not os.path.lexists(base):
         return 0
     _trusted_dir(base)
+    try:
+        lock = os.open(os.path.join(base, LOCK_FILE),
+                       os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NOCTTY, 0o600)
+    except OSError as e:
+        raise Untrusted("%s: %s" % (LOCK_FILE, e.strerror))
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        return _collect_locked(base)
+    finally:
+        os.close(lock)
+
+
+def _collect_locked(base):
     runs, pending, outbox = _paths(base)
     for d in (runs, pending, outbox):
         if os.path.lexists(d):
@@ -252,7 +314,7 @@ def collect():
             _remove(path)
             continue
         states = _docker_states(run_id)
-        if states is None or any(s in _LIVE_STATES for s in states):
+        if states is None or any(s in _LIVE_STATES for s, _ in states):
             continue
         if not states:
             try:
@@ -263,13 +325,17 @@ def collect():
                 continue
         _mkdir_trusted(runs)
         box = os.path.join(outbox, run_id)
-        verdict, findings = _verdict_of(box, rec["pr"], rec["head"])
-        _write_private(runs, name, {
+        if _exited_clean(states):
+            verdict, findings = _verdict_of(box, rec["pr"], rec["head"])
+        else:
+            verdict, findings = "NONE", None
+        published = _publish_once(runs, name, {
             "repo": REPO, "pr": rec["pr"], "head": rec["head"], "run_id": run_id,
             "verdict": verdict, "findings": findings, "collected_at": _stamp(_now())})
         _remove(path)
         shutil.rmtree(box, ignore_errors=True)
-        closed += 1
+        if published:
+            closed += 1
     return closed
 
 

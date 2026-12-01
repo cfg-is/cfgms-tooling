@@ -10,10 +10,13 @@ record. count: distinct runs, this PR and head only, a FAIL blocks, fail
 closed on any folder that cannot be trusted.
 
 Hermetic: CFGMS_REVIEW_RECORD_DIR is a temporary folder; docker is a stand-in
-script that prints FAKE_DOCKER_STATES or exits FAKE_DOCKER_RC.
+script that exits FAKE_DOCKER_RC, or shows one container per word of
+FAKE_DOCKER_STATES ("<state>" or "<state>:<exit code>", code 0 when left
+out). The default is one container that exited with code 0.
 
 Run: python3 scripts/tests/test-review-record.py
 """
+import fcntl
 import importlib.util
 import json
 import os
@@ -35,6 +38,20 @@ spec.loader.exec_module(rr)
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
 
+# `ps -a -q ...` prints one id per container; `inspect` prints
+# "<state> <exit code>" per container.
+FAKE_DOCKER = r'''#!/usr/bin/env bash
+[[ -n "${FAKE_DOCKER_RC:-}" ]] && exit "$FAKE_DOCKER_RC"
+n=0
+for s in ${FAKE_DOCKER_STATES:-}; do
+  n=$((n + 1))
+  case "$1" in
+    ps) echo "c$n" ;;
+    inspect) st="${s%%:*}"; code=0; [[ "$s" == *:* ]] && code="${s#*:}"; echo "$st $code" ;;
+  esac
+done
+'''
+
 
 class Base(unittest.TestCase):
     def setUp(self):
@@ -43,8 +60,7 @@ class Base(unittest.TestCase):
         self.base = os.path.join(self.tmp.name, "review-verdicts")
         self.docker = os.path.join(self.tmp.name, "docker")
         with open(self.docker, "w") as fh:
-            fh.write('#!/usr/bin/env bash\n[[ -n "${FAKE_DOCKER_RC:-}" ]] && exit "$FAKE_DOCKER_RC"\n'
-                     'for s in ${FAKE_DOCKER_STATES:-}; do echo "$s"; done\n')
+            fh.write(FAKE_DOCKER)
         os.chmod(self.docker, 0o700)
         self.env = {}
         for k in ("CFGMS_REVIEW_RECORD_DIR", "CFGMS_REVIEW_RECORD_DOCKER", "FAKE_DOCKER_STATES",
@@ -52,6 +68,7 @@ class Base(unittest.TestCase):
             self.env[k] = os.environ.pop(k, None)
         os.environ["CFGMS_REVIEW_RECORD_DIR"] = self.base
         os.environ["CFGMS_REVIEW_RECORD_DOCKER"] = self.docker
+        os.environ["FAKE_DOCKER_STATES"] = "exited:0"
 
     def tearDown(self):
         for k, v in self.env.items():
@@ -254,11 +271,29 @@ class Collect(Base):
         self.assertFalse(os.path.lexists(box))
 
     def test_a_run_without_a_container_waits_for_the_grace_time(self):
-        self.passed()
+        run_id, _ = self.passed()
+        os.environ["FAKE_DOCKER_STATES"] = ""
         os.environ["CFGMS_TEST_REVIEW_RECORD_NOW"] = str(time.time() + 10)
         self.assertEqual(rr.collect(), 0)
         self.later()
         self.assertEqual(rr.collect(), 1)
+        # no container is left to show the exit code: the PASS is not counted
+        self.assertEqual(self.record(run_id)["verdict"], "NONE")
+        self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+
+    def test_a_verdict_counts_only_after_exit_code_0(self):
+        p_ok, _ = self.passed()
+        os.environ["FAKE_DOCKER_STATES"] = "exited:0"
+        self.assertEqual(rr.collect(), 1)
+        for states in ("exited:1", "exited:137", "exited:-1", "exited:x", "dead:0", "exited:0 exited:2"):
+            p, _ = self.passed()
+            f, _ = self.failed()
+            os.environ["FAKE_DOCKER_STATES"] = states
+            self.assertEqual(rr.collect(), 2, states)
+            self.assertEqual(self.record(p)["verdict"], "NONE", states)
+            self.assertEqual(self.record(f)["verdict"], "NONE", states)
+        self.assertEqual(self.record(p_ok)["verdict"], "PASS")
+        self.assertEqual(rr.count("7", HEAD_A), (1, 0))
 
     def test_an_exited_container_is_collected_at_once(self):
         self.passed()
@@ -280,6 +315,50 @@ class Collect(Base):
         for s in ("created", "running", "restarting", "paused", "removing", "exited running"):
             os.environ["FAKE_DOCKER_STATES"] = s
             self.assertEqual(rr.collect(), 0, s)
+
+
+class Concurrency(Base):
+    def test_an_existing_record_is_never_replaced(self):
+        run_id, _ = self.failed()
+        self.assertEqual(rr.collect(), 1)
+        runs = os.path.join(self.base, "runs")
+        self.assertFalse(rr._publish_once(runs, run_id + ".json", {"verdict": "NONE"}))
+        self.assertEqual(self.record(run_id)["verdict"], "FAIL")
+        self.assertEqual(sorted(os.listdir(runs)), [run_id + ".json"])  # no temp file left
+
+    def test_collect_waits_for_the_lock(self):
+        self.passed()
+        lock = os.open(os.path.join(self.base, rr.LOCK_FILE), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX)
+            p = subprocess.Popen([sys.executable, PATH, "collect"], stdout=subprocess.PIPE, text=True,
+                                 env=dict(os.environ))
+            time.sleep(1.5)
+            self.assertIsNone(p.poll(), "collect ran while another collect held the lock")
+        finally:
+            os.close(lock)
+        out, _ = p.communicate(timeout=60)
+        self.assertEqual(out.strip(), "1")
+
+    def test_a_slow_collect_cannot_replace_a_fail_with_none(self):
+        # Two collects at once: the first (slow docker) reads the run, the
+        # second (fast docker) closes it as FAIL and removes the outbox; the
+        # first must not then write NONE over the FAIL.
+        run_id, _ = self.failed()
+        slow = os.path.join(self.tmp.name, "slow-docker")
+        with open(slow, "w") as fh:
+            fh.write(FAKE_DOCKER.replace("n=0\n", "sleep 2\nn=0\n", 1))
+        os.chmod(slow, 0o700)
+        env = dict(os.environ)
+        p_slow = subprocess.Popen([sys.executable, PATH, "collect"], stdout=subprocess.PIPE, text=True,
+                                  env=dict(env, CFGMS_REVIEW_RECORD_DOCKER=slow))
+        time.sleep(0.7)
+        r_fast = subprocess.run([sys.executable, PATH, "collect"], capture_output=True, text=True,
+                                env=env, timeout=60)
+        p_slow.communicate(timeout=60)
+        self.assertEqual(r_fast.returncode, 0)
+        self.assertEqual(self.record(run_id)["verdict"], "FAIL")
+        self.assertEqual(rr.count("7", HEAD_A), (0, 1))
 
 
 class FailClosed(Base):

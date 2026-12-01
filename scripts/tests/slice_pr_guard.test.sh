@@ -43,11 +43,15 @@ check() {  # check <description> <haystack> <needle> [not]
 SANDBOX="$(mktemp -d)"
 trap 'rm -rf "$SANDBOX"' EXIT
 mkdir -p "$SANDBOX/bin" "$SANDBOX/home"
-# The host's review records (review_record.py), and a docker stand-in that
-# shows no container: collect closes a pending run only after its grace time.
+# The host's review records (review_record.py), and docker stand-ins: one
+# shows no container (collect closes a pending run only after its grace time,
+# and then as NONE: no exit code is left to read); one shows a container that
+# exited with code 0, so its verdict counts.
 RECORDS="$SANDBOX/records"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$SANDBOX/bin/docker-none"
 chmod +x "$SANDBOX/bin/docker-none"
+printf '#!/usr/bin/env bash\ncase "$1" in ps) echo c1 ;; inspect) echo "exited 0" ;; esac\n' > "$SANDBOX/bin/docker-exited0"
+chmod +x "$SANDBOX/bin/docker-exited0"
 
 cat > "$SANDBOX/bin/gh" <<'STUB'
 #!/usr/bin/env bash
@@ -304,8 +308,20 @@ chmod 600 "$RECORDS/pending/$R2.json"
 printf '{"pr":7,"head":"%s","verdict":"PASS","findings":0}\n' "$HEAD_A" > "$RECORDS/outbox/$R2/verdict.json"
 run "$NOSTORY" env CFGMS_TEST_REVIEW_RECORD_NOW="$(( $(date +%s) + 10 ))" "$POACT" enqueue 7 --head "$HEAD_A"
 check "claude_dir, a run inside its grace time is not counted yet" "$out" "(have 1 at aaaaaaa)"
+run "$NOSTORY" env CFGMS_REVIEW_RECORD_DOCKER="$SANDBOX/bin/docker-exited0" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, the host collects a run whose container exited 0: enqueued" "$out" "ENQUEUED:7"
+rm -rf "$RECORDS"
+# no container left to show the exit code: after the grace time the run is
+# closed as NONE and its PASS is not counted
+rec "$R1" "$HEAD_A" PASS
+mkdir -p "$RECORDS/pending" "$RECORDS/outbox/$R3"
+chmod 700 "$RECORDS/pending" "$RECORDS/outbox" "$RECORDS/outbox/$R3"
+printf '{"repo":"cfg-is/cfgms","pr":7,"head":"%s","run_id":"%s","started_at":"x"}\n' "$HEAD_A" "$R3" > "$RECORDS/pending/$R3.json"
+chmod 600 "$RECORDS/pending/$R3.json"
+printf '{"pr":7,"head":"%s","verdict":"PASS","findings":0}\n' "$HEAD_A" > "$RECORDS/outbox/$R3/verdict.json"
 run "$NOSTORY" env CFGMS_TEST_REVIEW_RECORD_NOW="$(( $(date +%s) + 3600 ))" "$POACT" enqueue 7 --head "$HEAD_A"
-check "claude_dir, the host collects a finished run: enqueued" "$out" "ENQUEUED:7"
+check "claude_dir, no container left after the grace time: the PASS is not counted" "$out" "(have 1 at aaaaaaa)"
+check "claude_dir, no exit code: nothing is merged" "$calls" "pr merge" not
 rm -rf "$RECORDS"
 # the tooling pointer is class claude_dir; with two clean runs it is still
 # checked at enqueue
