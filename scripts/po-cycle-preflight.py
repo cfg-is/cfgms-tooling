@@ -1449,24 +1449,40 @@ BROKEN_DEVELOP_PREFIX = "[broken-develop]"
 #: Letters of other scripts that look like the Latin letters of "broken
 #: develop" (NFKC keeps them apart): Cyrillic and Greek.
 _BROKEN_DEVELOP_LOOKALIKES = str.maketrans({
+    # Cyrillic
     "о": "o", "е": "e", "к": "k", "р": "p", "ԁ": "d", "ѵ": "v",
-    "ӏ": "l", "ο": "o", "κ": "k", "ν": "v", "ρ": "p", "ε": "e",
-    "г": "r", "п": "n"})
+    "ӏ": "l", "г": "r", "п": "n", "н": "n", "ь": "b", "в": "b",
+    # Greek
+    "ο": "o", "κ": "k", "ν": "v", "ρ": "p", "ε": "e", "ι": "l",
+    # Latin small capitals and other look-alike letters
+    "ʙ": "b", "ʀ": "r", "ᴏ": "o", "ᴋ": "k", "ᴇ": "e", "ɴ": "n",
+    "ᴅ": "d", "ᴠ": "v", "ʟ": "l", "ᴘ": "p", "ı": "l",
+    # ASCII swaps (after case folding: `I` is `i` here)
+    "0": "o", "1": "l", "i": "l", "|": "l"})
+#: Letters that show as nothing (Hangul fillers, category Lo, and other
+#: blank letters): removed like the format characters.
+_BROKEN_DEVELOP_BLANKS = frozenset("ᅟᅠㅤﾠ឴឵")
 #: The words of the marker in the normalised form (broken_develop_key).
 _BROKEN_DEVELOP_KEYS = ("brokendevelop", "developbroken")
 
 
 def broken_develop_key(title):
     """The normalised form of a title in which a look-alike of the marker
-    reads as the marker: format characters (zero-width and the like,
-    Unicode category Cf) are removed, NFKC folds the full-width and other
-    compatibility forms, a few Cyrillic and Greek look-alike letters become
-    Latin, the text is case-folded, and every character that is not a
-    letter or a digit (spaces, dashes and dash look-alikes, `_`, `.`, `/`,
-    brackets) is removed. A title names a broken develop when the result
-    holds "brokendevelop" or "developbroken"."""
-    text = "".join(c for c in str(title or "") if unicodedata.category(c) != "Cf")
-    text = unicodedata.normalize("NFKC", text).casefold().translate(_BROKEN_DEVELOP_LOOKALIKES)
+    reads as the marker. In order: NFKD folds the full-width and other
+    compatibility forms and splits accented letters; combining marks
+    (category M), format characters (zero-width and the like, category Cf)
+    and the blank letters (_BROKEN_DEVELOP_BLANKS, the Hangul fillers) are
+    removed; the text is case-folded; look-alike letters and the ASCII
+    swaps 0, 1, I and | become the Latin letter they look like
+    (_BROKEN_DEVELOP_LOOKALIKES, a short list, not a full confusables
+    table); every character that is not a letter or a digit (spaces,
+    dashes and dash look-alikes, `_`, `.`, `/`, brackets) is removed. A
+    title names a broken develop when the result holds "brokendevelop" or
+    "developbroken"."""
+    text = unicodedata.normalize("NFKD", str(title or ""))
+    text = "".join(c for c in text if c not in _BROKEN_DEVELOP_BLANKS
+                   and unicodedata.category(c)[0] != "M" and unicodedata.category(c) != "Cf")
+    text = text.casefold().translate(_BROKEN_DEVELOP_LOOKALIKES)
     return "".join(c for c in text if c.isalnum())
 
 
@@ -1526,42 +1542,34 @@ def owner_retry_states(runs):
     return out
 
 
-def retry_dependency_inputs(candidates, retry_states, pipeline_state, dependencies,
-                            degraded_reasons, fetch_issues=None):
-    """(parsed, dependencies) for the owner-start candidates that get the
+def retry_dependency_inputs(candidates, retry_states, pipeline_state, blocked_parsed,
+                            degraded_reasons):
+    """The parsed bodies of the owner-start candidates that get the
     automatic run after a FAILED run (`retry_states` action "retry", item at
     Blocked and not at Ready): their dependency check is the one of a Ready
-    item. A Blocked item has no parsed Ready body, so its issue is read here
-    (fetch_issues, default gh_graphql_issues_batch) and parsed by
-    parse_story, the parser of the Ready path; resolve_dependency_states
-    reads the states of its dependencies. `parsed` goes to
-    owner_dependency_holds and owner_file_overlaps beside the Ready items;
-    `dependencies` is the given (dep_states, draft_dep_states, dep_bodies)
-    with the new states added. An issue that cannot be read gets no parsed
-    entry, so owner_dependency_holds holds it `dependency_unknown`, and the
-    failure adds a line to `degraded_reasons`."""
+    item. A Blocked item has no parsed Ready body, so main() reads the
+    bodies of the open epics at Blocked in its issue batch (no GitHub call
+    of their own: the preflight's call budget is 3, Issue #1581), parses
+    them with parse_story, the parser of the Ready path, and reads their
+    dependency states with the Ready items' (resolve_dependency_states).
+    `blocked_parsed` is that list. The result goes to owner_dependency_holds
+    and owner_file_overlaps beside the Ready items. A retry candidate whose
+    body was not read gets no entry, so owner_dependency_holds holds it
+    `dependency_unknown`, and each such candidate adds a line to
+    `degraded_reasons`."""
     ready = {i.get("number") for i in (pipeline_state or {}).get("ready") or []}
     blocked = {i.get("number") for i in (pipeline_state or {}).get("blocked") or []}
     nums = sorted({e["number"] for e in candidates or []
                    if e.get("number") is not None and e["number"] in blocked and e["number"] not in ready
                    and ((retry_states or {}).get(e["number"]) or {}).get("action") == "retry"})
-    if not nums:
-        return [], dependencies
-    fetch_issues = fetch_issues or gh_graphql_issues_batch
-    try:
-        bodies = fetch_issues(nums) or {}
-    except Exception as e:
-        bodies = {}
-        degraded_reasons.append(f"graphql issues batch (Blocked retry items) failed: {e} — "
-                                "the automatic run is held dependency_unknown")
-    parsed = [parse_story(dict(bodies[n], number=n)) for n in nums if bodies.get(n)]
-    if not parsed:
-        return [], dependencies
-    dep_states, draft_dep_states, dep_bodies = dependencies
-    more_states, more_drafts, more_bodies = resolve_dependency_states(
-        parsed, degraded_reasons, known={**dep_bodies, **bodies}, fetch_issues=fetch_issues)
-    return parsed, ({**dep_states, **more_states}, {**draft_dep_states, **more_drafts},
-                    {**dep_bodies, **bodies, **more_bodies})
+    by_num = {s.get("number"): s for s in blocked_parsed or [] if s.get("number") is not None}
+    parsed = [by_num[n] for n in nums if n in by_num]
+    unread = [n for n in nums if n not in by_num]
+    if unread:
+        degraded_reasons.append(
+            "issue body not read for the Blocked item(s) due an automatic run: "
+            + ", ".join(f"#{n}" for n in unread) + " — held dependency_unknown")
+    return parsed
 
 
 def broken_develop_fix(candidates):
@@ -2167,7 +2175,7 @@ def owner_file_overlaps(candidates, ready_parsed, dependencies):
 
 
 def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs=None, parents=None,
-                      caps=None, dependencies=None, fetch_comments=None):
+                      caps=None, dependencies=None, fetch_comments=None, blocked_parsed=None):
     """The owner part of the preflight: read the holders, move each held
     epic to out["epics_owner_run"] (apply_owner_run_epics), take the epics
     whose run is audited out of out["epics_audit_due"] (drop_audited_epics,
@@ -2181,10 +2189,14 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     which the story dispatch holds too. `dependencies`
     is (dep_states, draft_dep_states, dep_bodies) of
     resolve_dependency_states for `ready_parsed`; None reads them here.
-    Returns (lease_rows, runs, active) for the other readers in main();
+    `blocked_parsed` are the parsed bodies of the open epics at Blocked
+    (main() reads them in the issue batch, and their dependency states are
+    in `dependencies`): the automatic run's dependency check
+    (retry_dependency_inputs). Returns (lease_rows, runs, active) for the other readers in main();
     `active` is active_owner_epics, or None when the holders are not known."""
     if dependencies is None:
-        dependencies = resolve_dependency_states(ready_parsed or [], degraded_reasons)
+        dependencies = resolve_dependency_states(
+            list(ready_parsed or []) + list(blocked_parsed or []), degraded_reasons)
     lease_rows, runs, holders_unknown = load_owner_holders(degraded_reasons)
     plain, owner_path = plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, caps)
     out["owner_path_issues"] = sorted(owner_path)
@@ -2214,8 +2226,8 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     out["develop_broken_fix"] = broken_develop_fix(candidates) if develop_broken else None
     # The automatic run of a Blocked item waits for its dependencies too.
     retry_states = owner_retry_states(runs)
-    retry_parsed, dependencies = retry_dependency_inputs(
-        candidates, retry_states, out.get("pipeline_state"), dependencies, degraded_reasons)
+    retry_parsed = retry_dependency_inputs(
+        candidates, retry_states, out.get("pipeline_state"), blocked_parsed, degraded_reasons)
     ready_parsed = list(ready_parsed or []) + retry_parsed
     out["owner_start_recommendations"] = compute_owner_start_recommendations(
         candidates, out.get("pipeline_state"), runs, lease_rows,
@@ -4927,7 +4939,13 @@ def main():
             if existing is None or (pr.get("number") or 0) < (existing.get("number") or 0):
                 pr_by_story_num[story_num] = pr
     active_story_nums = sorted(set(in_progress_nums + pr_story_nums))
-    all_story_nums = sorted(set(ready_nums + active_story_nums))
+    # The open epics at Blocked: one of them can get the automatic run after
+    # a FAILED run, whose dependencies are checked like a Ready item's
+    # (retry_dependency_inputs). Their bodies ride in the same batch.
+    blocked_epic_nums = sorted(
+        {i.get("number") for i in blocked_issues if i.get("number") is not None}
+        & {e["number"] for e in out["epics"]})
+    all_story_nums = sorted(set(ready_nums + active_story_nums + blocked_epic_nums))
 
     # Phase 2 — batched issue fetch (Issue #1581). One aliased GraphQL query
     # replaces the per-number fan-out that used to dominate cycle latency and
@@ -5069,8 +5087,10 @@ def main():
     # (story_bodies first, then one batched call for the rest), and resolve the
     # draft-item dependencies (Issue #3634) on the project board. The owner
     # start reads the same states (apply_owner_epics, owner_dependency_hold).
+    # The Blocked epics' dependencies are read in the same calls (one budget).
+    blocked_parsed = [parse_story(story_bodies[n]) for n in blocked_epic_nums if n in story_bodies]
     dep_states, draft_dep_states, dep_bodies = resolve_dependency_states(
-        ready_parsed, degraded_reasons, known=story_bodies)
+        ready_parsed + blocked_parsed, degraded_reasons, known=story_bodies)
 
     for s in ready_parsed:
         s["deps_states"] = {str(d): dep_states.get(d, "UNKNOWN") for d in s["deps_parsed"]}
@@ -5197,7 +5217,8 @@ def main():
     issue_parents = issue_parents_from_batch(story_bodies, plain_nums)
     lease_rows, all_fsm_runs, active_epics = apply_owner_epics(
         out, code_health, degraded_reasons, ready_parsed=ready_parsed, prs=prs, parents=issue_parents,
-        caps=caps, dependencies=(dep_states, draft_dep_states, {**story_bodies, **dep_bodies}))
+        caps=caps, dependencies=(dep_states, draft_dep_states, {**story_bodies, **dep_bodies}),
+        blocked_parsed=blocked_parsed)
     owner_path = set(out.get("owner_path_issues") or [])
     owner_drafts = set(out.get("owner_path_drafts") or [])
     for st in ready_parsed:
