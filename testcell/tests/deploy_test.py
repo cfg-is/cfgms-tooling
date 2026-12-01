@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -603,16 +604,116 @@ class CleanDetailTest(unittest.TestCase):
             self.assertNotIn("zzz", out, raw)
             self.assertIn("steward-<undeclared>", out, raw)
 
-    def test_an_undeclared_id_split_by_an_invisible_character_is_redacted_whole(self):
-        # Format characters (Cf), line/paragraph separators and non-ASCII spaces
-        # each end the ID match; without deleting them the tail of the ID ("zzz")
-        # would stay in the report.
-        for ch in ("​", "⁠", "﻿", "‮", " ", " ", " ", "　"):
-            raw = f"failed for steward-9{ch}99-zzz"
-            out = realstewards.clean_detail(raw, {A})
-            self.assertNotIn("zzz", out, repr(raw))
-            self.assertIn("steward-<undeclared>", out, repr(raw))
-            self.assertNotIn(ch, out, repr(raw))
+    # Characters that end an ID match if they survive, built with chr() so the
+    # source holds no invisible characters: Cf, line/paragraph separators,
+    # non-ASCII spaces, Mn, Me, Hangul fillers, So, Cn, Co, Cs, Pd, and the ASCII
+    # punctuation that is not an ID character.
+    SPLITTERS = {
+        "U+200B zero-width space": chr(0x200B), "U+2060 word joiner": chr(0x2060),
+        "U+FEFF BOM": chr(0xFEFF), "U+202E bidi override": chr(0x202E),
+        "U+2028 line separator": chr(0x2028), "U+2029 paragraph separator": chr(0x2029),
+        "U+00A0 no-break space": chr(0xA0), "U+3000 ideographic space": chr(0x3000),
+        "U+034F combining grapheme joiner": chr(0x034F), "U+FE0F variation selector": chr(0xFE0F),
+        "U+E0100 variation selector supplement": chr(0xE0100),
+        "U+180B Mongolian variation selector": chr(0x180B), "U+17B4 Khmer vowel": chr(0x17B4),
+        "U+0301 combining acute": chr(0x0301), "U+20DD combining circle": chr(0x20DD),
+        "U+3164 Hangul filler": chr(0x3164), "U+115F Hangul choseong filler": chr(0x115F),
+        "U+FFA0 halfwidth Hangul filler": chr(0xFFA0), "U+2800 braille blank": chr(0x2800),
+        "U+FFFC object replacement": chr(0xFFFC), "U+0378 unassigned (Cn)": chr(0x0378),
+        "U+E000 private use (Co)": chr(0xE000), "U+D800 lone surrogate (Cs)": chr(0xD800),
+        "U+2010 hyphen": chr(0x2010), "U+2011 non-breaking hyphen": chr(0x2011),
+        "newline": chr(10), "tab": chr(9), "underscore": "_", "full stop": ".", "plus": "+",
+        "slash": "/", "colon": ":", "at sign": "@",
+    }
+
+    def test_an_undeclared_id_split_by_any_character_is_redacted_whole(self):
+        for name, ch in self.SPLITTERS.items():
+            with self.subTest(name):
+                out = realstewards.clean_detail(f"failed for steward-9{ch}99-zzz", {A})
+                self.assertEqual(out, "failed for steward-<undeclared>")
+                out.encode("ascii")   # nothing outside printable ASCII is left
+
+    def test_a_long_declared_id_glued_to_an_undeclared_one_leaks_nothing(self):
+        long_id = "steward-" + "a" * 112
+        for name, sep in (("no-break space", chr(0xA0)), ("zero-width space", chr(0x200B)),
+                          ("line separator", chr(0x2028)), ("newline", chr(10))):
+            with self.subTest(name):
+                out = realstewards.clean_detail(f"lost {long_id}{sep}steward-999-zzz", {long_id})
+                self.assertEqual(out, "lost steward-<undeclared>")
+        # Separated by a plain space, the declared ID stays intact.
+        self.assertEqual(realstewards.clean_detail(f"lost {long_id} steward-999-zzz", {long_id}),
+                         f"lost {long_id} steward-<undeclared>")
+
+    def test_an_id_of_any_length_is_redacted_whole(self):
+        glued = "steward-" + "x" * 112 + chr(0x200B) + "steward-999-zzz"
+        self.assertEqual(realstewards.clean_detail(glued, set()), "steward-<undeclared>")
+        longer = "steward-" + "x" * 150 + "-zzz"
+        self.assertEqual(realstewards.clean_detail(f"lost {longer} now", set()),
+                         "lost steward-<undeclared> now")
+
+    def test_declared_ids_joined_by_punctuation_stay_and_an_undeclared_one_goes(self):
+        text = f'selector "id:{A},{B}" matched no stewards'
+        self.assertEqual(realstewards.clean_detail(text, {A, B}), text)
+        self.assertEqual(realstewards.clean_detail(f"id:{A},{UNDECLARED},{B}", {A, B}),
+                         f"id:{A},steward-<undeclared>")
+
+    def test_lone_surrogate_is_removed_and_the_report_prints(self):
+        out = realstewards.clean_detail("bad " + chr(0xD800) + " text", set())
+        self.assertEqual(out, "bad text")
+        out.encode("utf-8")
+
+    def test_an_escape_sequence_cannot_eat_the_steward_prefix(self):
+        esc, bel = chr(27), chr(7)
+        for raw in (esc + "[steward-999-zzz", "err " + esc + "[1;steward-999-zzz",
+                    esc + "]0;steward-" + bel + "999-zzz"):
+            with self.subTest(raw=repr(raw)):
+                out = realstewards.clean_detail(raw, {A})
+                self.assertNotIn("999-zzz", out)
+                self.assertNotIn("teward-999", out)
+                self.assertIn("steward-<undeclared>", out)
+
+    def test_colour_sequences_are_still_removed(self):
+        esc = chr(27)
+        self.assertEqual(realstewards.clean_detail(esc + "[1;31mfailed" + esc + "[0m now", set()), "failed now")
+        self.assertEqual(realstewards.clean_detail("steward-9" + esc + "[0m99-zzz", set()), "steward-<undeclared>")
+
+    def test_a_declared_id_followed_by_more_id_characters_is_not_kept(self):
+        # Pins the unbounded ID pattern: with a 120-character bound the match would
+        # stop at the declared ID and "-999-zzz" would stay in the text.
+        declared = "steward-" + "b" * 120
+        self.assertEqual(realstewards.clean_detail(f"lost {declared}-999-zzz", {declared}),
+                         "lost steward-<undeclared>")
+
+    def test_an_id_split_by_a_newline_is_not_left_half_visible(self):
+        # Newline is deleted, not turned into a space: a space would leave
+        # "steward-" and "999-zzz" as two words and only the first is an ID.
+        out = realstewards.clean_detail("steward-" + chr(10) + "999-zzz", set())
+        self.assertNotIn("999-zzz", out)
+        self.assertEqual(out, "steward-<undeclared>")
+
+    def test_a_megabyte_of_declared_ids_is_cleaned_quickly(self):
+        text = "steward-a," * 100_000          # 1 MB in one word, every ID declared
+        self.assertEqual(len(text), 1_000_000)
+        t0 = time.monotonic()
+        out = realstewards.clean_detail(text, {"steward-a"})
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5)
+        self.assertLessEqual(len(out), realstewards.DETAIL_MAX)
+        self.assertTrue(out.startswith("steward-a,steward-a,"), out[:40])
+        # The scan itself is linear, not only bounded by the input clip: a word
+        # re-sliced on every ID would take seconds here.
+        t0 = time.monotonic()
+        word = realstewards._redact_word(text, {"steward-a"})
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(word, text)
+
+    def test_input_is_clipped_before_cleaning(self):
+        self.assertEqual(realstewards.INPUT_MAX, 64 * 1024)
+        # Past the input clip nothing is read: an undeclared ID there cannot change
+        # the detail, which is the first DETAIL_MAX characters of the clipped input.
+        head = "x" * realstewards.INPUT_MAX
+        self.assertEqual(realstewards.clean_detail(head + " steward-999-zzz", set()),
+                         "x" * realstewards.DETAIL_MAX)
 
     def test_a_declared_id_and_plain_text_pass_through(self):
         self.assertEqual(realstewards.clean_detail(f"lost {A} now", {A}), f"lost {A} now")
@@ -668,11 +769,25 @@ class HeartbeatAgeEdgeTest(unittest.TestCase):
         self.assertTrue(self.check(self.at(A, 5000, connection="connected"))["passed"])
 
     def test_future_tolerance_edge(self):
-        tol = realstewards.FUTURE_SKEW_TOLERANCE_S
-        self.assertTrue(self.check(self.at(A, -tol))["passed"])        # exactly at the tolerance
-        rep = self.check(self.at(A, -(tol + 1)))
+        # Literal values, not the constant: widening the tolerance must fail here.
+        self.assertEqual(realstewards.FUTURE_SKEW_TOLERANCE_S, 30)
+        self.assertTrue(self.check(self.at(A, -30))["passed"])         # exactly at the tolerance
+        rep = self.check(self.at(A, -31))
         self.assertFalse(rep["passed"])
         self.assertTrue(rep["down"][0]["unreadable"])
+        self.assertIsNone(rep["down"][0]["heartbeat_age_s"])
+
+    def test_heartbeat_ahead_within_the_tolerance_reads_as_age_zero(self):
+        # A lost steward is down whatever its age, so its row shows the age the
+        # check computed: a heartbeat 30 s or 10 s ahead is "just now" (0), never
+        # a negative age.
+        for ahead in (30, 10, 1):
+            with self.subTest(ahead=ahead):
+                row = self.at(A, -ahead)
+                row["payload"]["data"]["status"] = "lost"
+                [d] = self.check(row)["down"]
+                self.assertEqual(d["heartbeat_age_s"], 0)
+                self.assertFalse(d.get("unreadable"), d)
 
 
 class MatchedNoStewardsPastTheClipTest(unittest.TestCase):

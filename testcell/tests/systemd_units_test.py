@@ -29,10 +29,47 @@ HARDENING = {"NoNewPrivileges": "yes", "ProtectSystem": "strict", "ProtectHome":
              "ProtectProc": "invisible", "SystemCallErrorNumber": "EPERM", "LimitCORE": "0"}
 
 
+README = UNITS.parents[1] / "load" / "README.md"
+BACKSLASH = chr(92)
+
+
+def render_drop_in(uid, shell=False):
+    """The load service drop-in that the README's install printf writes, for uid.
+    Emulated (each %s takes the next argument in order, a backslash-n is a newline)
+    or, with shell=True, by running that printf in sh. Fails when the argument
+    count differs from the %s count, or an argument is not "$uid"."""
+    lines = README.read_text(encoding="utf-8").splitlines()
+    [i] = [n for n, line in enumerate(lines) if "printf '" in line and "CONTAINER_HOST=" in line]
+    cmd = lines[i].strip()
+    while cmd.endswith(BACKSLASH):          # shell line continuation
+        i += 1
+        cmd = cmd[:-1].rstrip() + " " + lines[i].strip()
+    m = re.fullmatch(r"printf '([^']*)'\s+(.*?)\s*>\s*(\S+)", cmd)
+    if not m:
+        raise AssertionError(f"unexpected drop-in command: {cmd}")
+    fmt, args = m.group(1), m.group(2).split()
+    if any(a != '"$uid"' for a in args):
+        raise AssertionError(f"drop-in printf arguments are not all \"$uid\": {args}")
+    if fmt.count("%s") != len(args):
+        raise AssertionError(f"drop-in printf has {fmt.count('%s')} %s but {len(args)} arguments")
+    if shell:
+        script = 'uid="$1"; printf ' + "'" + fmt + "' " + " ".join(args)
+        return subprocess.run(["sh", "-c", script, "sh", uid], capture_output=True, text=True,
+                              check=True).stdout
+    out = fmt
+    for _ in args:
+        out = out.replace("%s", uid, 1)
+    return out.replace(BACKSLASH + "n", chr(10))
+
+
 def parse(name):
     """{section: [(key, value)]}; repeated keys stay in order, comments dropped."""
+    return parse_text((UNITS / name).read_text(encoding="utf-8"))
+
+
+def parse_text(text):
     sections, cur = {}, None
-    for line in (UNITS / name).read_text(encoding="utf-8").splitlines():
+    for line in text.splitlines():
         line = line.strip()
         if not line or line.startswith("#"):
             continue
@@ -125,13 +162,26 @@ class UnitStructureTests(unittest.TestCase):
         # ProtectHome=tmpfs empties /run/user; the README's install drop-in must bind
         # the account's podman directory back read-only, and the socket it names must
         # sit inside that directory, or every cycle's cell/status fails.
-        readme = (UNITS.parents[1] / "load" / "README.md").read_text(encoding="utf-8")
-        printf = [line for line in readme.splitlines()
-                  if "printf '" in line and "CONTAINER_HOST=" in line]
-        self.assertEqual(len(printf), 1, printf)
-        self.assertIn(r"\nBindReadOnlyPaths=/run/user/%s/podman\n", printf[0])
-        self.assertIn("CONTAINER_HOST=unix:///run/user/%s/podman/podman.sock", printf[0])
-        self.assertNotIn("BindPaths=", printf[0].replace("BindReadOnlyPaths=", ""))
+        # Render the README's printf with a sample UID the way printf does (each %s
+        # takes the next argument, a backslash-n is a newline) and read the result
+        # as a unit file. The argument count must match the %s count: with one
+        # "$uid" short, printf would write an empty UID into a path.
+        rendered = render_drop_in("1234")
+        unit = parse_text(rendered)
+        self.assertEqual(values(unit, "Unit", "Wants"), ["user@1234.service"])
+        self.assertEqual(values(unit, "Unit", "After"), ["user@1234.service"])
+        self.assertEqual(values(unit, "Service", "Environment"),
+                         ["CONTAINER_HOST=unix:///run/user/1234/podman/podman.sock"])
+        # Every BindReadOnlyPaths= path in the drop-in, over all its lines and the
+        # space-separated paths on each: exactly the account's podman directory.
+        binds = [p for v in values(unit, "Service", "BindReadOnlyPaths") for p in v.split()]
+        self.assertEqual(binds, ["/run/user/1234/podman"])
+        self.assertEqual(values(unit, "Service", "BindPaths"), [])
+        socket = values(unit, "Service", "Environment")[0].removeprefix("CONTAINER_HOST=unix://")
+        self.assertTrue(socket.startswith(values(unit, "Service", "BindReadOnlyPaths")[0] + "/"), socket)
+        self.assertNotIn("//podman", rendered)
+        if shutil.which("sh") and sys.platform != "win32":
+            self.assertEqual(render_drop_in("1234", shell=True), rendered)
         load = parse("cfgms-testcell-load.service")
         self.assertEqual(values(load, "Service", "BindPaths"), [])
         self.assertEqual(values(load, "Service", "BindReadOnlyPaths"), [])   # UID only in the drop-in
