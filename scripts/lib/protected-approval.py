@@ -16,16 +16,17 @@ Command line (<repo> is `<owner>/<name>`, the repository of the issue; the
 record stores it and the owner start refuses a record of another one):
 
   protected-approval.py hash <body_file>
-      Prints the first 12 hex characters of the section hash (exit 0), or
+      Prints the full section hash, 64 lowercase hex characters (exit 0), or
       `no_section` (exit 3).
 
-  protected-approval.py write <repo> <issue> <body_file> <hash12>
+  protected-approval.py write <repo> <issue> <body_file> <sha256>
       Refused (exit 6) when CFGMS_AUTONOMOUS is set (not empty/0/false/no).
       Checks the body with the rules of `strict-protected-paths.py body-list`
       (no NUL or other control character; one `## Protected Paths` section;
       every line one exact path in backticks; printable ASCII paths), from
-      the same bytes it then hashes. Refused (exit 5, `hash_mismatch`) when
-      <hash12> is not the first 12 hex characters of that section's hash:
+      the same bytes it then hashes. Refused (exit 1) when <sha256> is not
+      exactly 64 lowercase hex characters, and (exit 5, `hash_mismatch`)
+      when it is not that section's full hash (hmac.compare_digest):
       the person approves the section that `status` showed them, not one
       that changed after. Then writes the record. Prints
       `APPROVED:#<n>:<path>` for each path and `APPROVAL_RECORD:<file>`.
@@ -38,7 +39,7 @@ record stores it and the owner start refuses a record of another one):
       `not_approved` (no record), `changed` (a record of another section
       text: the section changed since approval), `no_section`, or
       `invalid (<why>)`. When there is a section it then prints
-      `PROTECTED_HASH:#<n>:<hash12>` and `PROTECTED_PATH:#<n>:<path>` for
+      `PROTECTED_HASH:#<n>:<sha256>` (the full hash) and `PROTECTED_PATH:#<n>:<path>` for
       each path the owner start reads from it, and
       `PROTECTED_REFUSED:#<n>:<problem>` for each reason `write` would
       refuse it. Exit 0 for `approved` and `no_section`, 3 otherwise.
@@ -90,13 +91,12 @@ def autonomous(env=None):
     return v not in ("", "0", "false", "no")
 
 
-def _hash12(body):
-    h = PA.section_hash(body, outputs._preflight())
-    return h[:PA.HASH12_LEN] if h else None
+def _hash(body):
+    return PA.section_hash(body, outputs._preflight())
 
 
 def cmd_hash(body_file):
-    h = _hash12(_read(body_file))
+    h = _hash(_read(body_file))
     if h is None:
         print("no_section")
         return 3
@@ -104,12 +104,13 @@ def cmd_hash(body_file):
     return 0
 
 
-def cmd_write(repo, issue, body_file, hash12):
+def cmd_write(repo, issue, body_file, want):
     if autonomous():
         print("refused: CFGMS_AUTONOMOUS is set (autonomous agents do not approve Protected Paths)")
         return 6
-    if not re.fullmatch(r"[0-9a-f]{12}", hash12 or ""):
-        print("error: the hash must be 12 lowercase hex characters (from protected-status)")
+    if not PA.valid_sha256(want):
+        print("error: the hash must be the full section hash, 64 lowercase hex characters "
+              "(from protected-status)")
         return 1
     sp = _strict()
     body = _read(body_file)
@@ -121,9 +122,9 @@ def cmd_write(repo, issue, body_file, hash12):
         for p in problems:
             print(f"refused: {p}")          # section_paths escapes what it quotes
         return 3
-    have = _hash12(body)
-    if have != hash12:
-        print(f"hash_mismatch: the section hash now starts {safe(have)}, not {hash12}; "
+    have = _hash(body)
+    if not PA.same_hash(have, want):
+        print(f"hash_mismatch: the section hash is now {safe(have)}, not {want}; "
               "run protected-status again and check the paths")
         return 5
     directory, seam = PA.approval_dir()
@@ -158,7 +159,7 @@ def cmd_status(repo, issue, body_file):
         except Exception:                            # nothing more to show
             sec = None
         if sec is not None:
-            print(f"PROTECTED_HASH:#{issue}:{_hash12(body)}")
+            print(f"PROTECTED_HASH:#{issue}:{_hash(body)}")
             for p in pf.extract_scope_paths(sec):
                 print(f"PROTECTED_PATH:#{issue}:{safe(p)}")
             sp = _strict()
@@ -177,7 +178,7 @@ def main(argv):
     if len(argv) == 4 and argv[0] == "status":
         return cmd_status(_repo(argv[1]), _issue(argv[2]), argv[3])
     print("usage: protected-approval.py hash <body_file> | "
-          "write <repo> <issue> <body_file> <hash12> | status <repo> <issue> <body_file>",
+          "write <repo> <issue> <body_file> <sha256> | status <repo> <issue> <body_file>",
           file=sys.stderr)
     return 1
 

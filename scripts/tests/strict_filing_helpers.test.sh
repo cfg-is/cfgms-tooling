@@ -785,7 +785,7 @@ approve() { # approve <body file> [args...]: sets out and rc
   reset; export FAKE_ISSUE_BODY="$(cat "$1")"; shift; rc=0
   out=$(run approve-protected "$@") || rc=$?
 }
-H="$(sec_hash "$SCR/ppgood.md" | cut -c1-12)"
+H="$(sec_hash "$SCR/ppgood.md")"
 approve "$SCR/ppgood.md" 42 "$H"
 REC="$APPROVALS/42.json"
 [[ $rc -eq 0 && -f "$REC" && "$out" == *$'APPROVED:#42:.claude/agents/techlead.md\nAPPROVED:#42:go.mod'* ]]
@@ -807,20 +807,22 @@ pp_body "$SCR/ppesc.md" '## Protected Paths\n- `go.mod`\n\x1b[2K\n'
 refuse_ap "approve-protected refuses a control character (no record)" "control character" "$SCR/ppesc.md" 42 "$H"
 refuse_ap "approve-protected refuses a body without the section (no record)" "no \`## Protected Paths\` section" "$BODY" 42 "$H"
 refuse_ap "approve-protected refuses two section headings (no record)" "headings" "$SCR/pptwo.md" 42 "$H"
-AP_ARGS="needs one issue number and the 12-character section hash"
+AP_ARGS="needs one issue number and the full section hash (64 lowercase hex characters)"
 refuse_ap "approve-protected refuses a missing issue number" "$AP_ARGS" "$SCR/ppgood.md"
 refuse_ap "approve-protected refuses a missing hash" "$AP_ARGS" "$SCR/ppgood.md" 42
 refuse_ap "approve-protected refuses a non-number" "$AP_ARGS" "$SCR/ppgood.md" "42;x" "$H"
 refuse_ap "approve-protected refuses a third argument" "$AP_ARGS" "$SCR/ppgood.md" 42 "$H" 43
 refuse_ap "approve-protected refuses issue 0" "$AP_ARGS" "$SCR/ppgood.md" 0 "$H"
-refuse_ap "approve-protected refuses a short hash" "$AP_ARGS" "$SCR/ppgood.md" 42 "${H:0:11}"
+refuse_ap "approve-protected refuses a short hash" "$AP_ARGS" "$SCR/ppgood.md" 42 "${H:0:63}"
+refuse_ap "approve-protected refuses the 12-character prefix (no record)" "$AP_ARGS" "$SCR/ppgood.md" 42 "${H:0:12}"
+refuse_ap "approve-protected refuses a long hash" "$AP_ARGS" "$SCR/ppgood.md" 42 "${H}0"
 refuse_ap "approve-protected refuses an upper-case hash" "$AP_ARGS" "$SCR/ppgood.md" 42 "$(printf '%s' "$H" | tr a-f A-F)"
 # hash binding: the hash of another section text is refused, nothing written
 sed 's/`go.mod`/`go.sum`/' "$SCR/ppgood.md" > "$SCR/ppother.md"
-H_OTHER="$(sec_hash "$SCR/ppother.md" | cut -c1-12)"
+H_OTHER="$(sec_hash "$SCR/ppother.md")"
 refuse_ap "approve-protected refuses the hash of another section (no record)" "does not match hash ${H_OTHER}" \
   "$SCR/ppgood.md" 42 "$H_OTHER"
-refuse_ap "approve-protected refuses a made-up hash (no record)" "hash_mismatch" "$SCR/ppgood.md" 42 000000000000
+refuse_ap "approve-protected refuses a made-up hash (no record)" "hash_mismatch" "$SCR/ppgood.md" 42 "$(printf '0%.0s' {1..64})"
 # paths are ASCII only; refusals print escaped text, never a raw character
 pp_body "$SCR/ppuni.md" '## Protected Paths\n- `go.mod`\n- `docs/a\xe2\x80\xaeb.md`\n'
 refuse_ap "approve-protected refuses a path that is not ASCII (no record)" "not printable ASCII" "$SCR/ppuni.md" 42 "$H"
@@ -848,6 +850,12 @@ rc=0; out=$(CFGMS_AUTONOMOUS=false python3 -I "$PA_LIB" write cfg-is/cfgms 42 "$
 [[ $rc -eq 0 && -f "$APPROVALS/42.json" ]]
 check "protected-approval.py write with the hash and CFGMS_AUTONOMOUS=false writes the record" $? "rc=$rc out=$out"
 rm -rf "$TMP/approvals"
+for bad in "${H:0:12}" "${H}0" "$(printf '%s' "$H" | tr a-f A-F)"; do
+  rc=0; out=$(python3 -I "$PA_LIB" write cfg-is/cfgms 42 "$SCR/ppgood.md" "$bad" 2>&1) || rc=$?
+  [[ $rc -eq 1 && ! -e "$APPROVALS" && "$out" == *"64 lowercase hex characters"* ]]
+  check "protected-approval.py write refuses a hash that is not 64 lowercase hex (${#bad} chars, no record)" $? "rc=$rc out=$out"
+done
+rm -rf "$TMP/approvals"
 
 # protected-status: read-only
 status() { # status <body file> <issue>: sets out, first and rc
@@ -860,7 +868,7 @@ status "$SCR/ppgood.md" 42
 [[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:not_approved" && ! -e "$APPROVALS" ]]
 check "protected-status: no record -> not_approved (writes nothing)" $? "rc=$rc out=$out"
 [[ "$out" == "PROTECTED_STATUS:#42:not_approved"$'\n'"PROTECTED_HASH:#42:${H}"$'\n'"PROTECTED_PATH:#42:.claude/agents/techlead.md"$'\n'"PROTECTED_PATH:#42:go.mod" ]]
-check "protected-status prints the 12-character hash and the paths that approve-protected takes" $? "out=$out H=$H"
+check "protected-status prints the full 64-character hash and the paths that approve-protected takes" $? "out=$out H=$H"
 approve "$SCR/ppgood.md" 42 "$H"
 status "$SCR/ppgood.md" 42
 [[ $rc -eq 0 && "$first" == "PROTECTED_STATUS:#42:approved" ]]

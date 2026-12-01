@@ -90,11 +90,11 @@ Protected-path filing (NEVER allow by a settings rule — a person must answer t
                                                  section must list exact ASCII paths, one per line, in
                                                  backticks. Prints PROTECTED_PATHS:#<n>:<path> per unlocked
                                                  path, then writes this host's approval record for the new issue.
-  approve-protected <issue_num> <hash12>         Approve the live `## Protected Paths` section of an issue:
+  approve-protected <issue_num> <sha256>         Approve the live `## Protected Paths` section of an issue:
                                                  reads the body with gh, checks it with the file-fix-protected
                                                  rules (exact ASCII paths, no control characters), refuses
-                                                 unless <hash12> is the first 12 hex characters of the section
-                                                 hash (protected-status prints it with the paths), prints
+                                                 unless <sha256> is the full section hash, 64 lowercase hex
+                                                 characters (protected-status prints it with the paths), prints
                                                  APPROVED:#<n>:<path> per path and writes the approval record.
                                                  Run it once for an issue that got its section another way,
                                                  and again after any change to the section.
@@ -108,7 +108,7 @@ Protected-path filing (NEVER allow by a settings rule — a person must answer t
 Protected-path status (read-only):
   protected-status <issue_num>                   PROTECTED_STATUS:#<n>:approved | not_approved | changed |
                                                  no_section | invalid (<why>), from the live issue body; with
-                                                 a section also PROTECTED_HASH:#<n>:<hash12>,
+                                                 a section also PROTECTED_HASH:#<n>:<sha256>,
                                                  PROTECTED_PATH:#<n>:<path> per path and
                                                  PROTECTED_REFUSED:#<n>:<problem> per reason approve-protected
                                                  would refuse. Characters that are not printable ASCII are
@@ -1020,7 +1020,7 @@ SPLICE_EOF
           || ! rec_out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" write \
                "$REPO" "$issue_num" "$body_copy" "$pp_hash" 2>&1); then
         printf '%s\n' "${rec_out:-$pp_hash}"
-        echo "ERROR: file-fix-protected — issue #${issue_num} exists but its approval record could not be written; run: pipeline-helper.sh protected-status ${issue_num}, then approve-protected ${issue_num} <hash12>"
+        echo "ERROR: file-fix-protected — issue #${issue_num} exists but its approval record could not be written; run: pipeline-helper.sh protected-status ${issue_num}, then approve-protected ${issue_num} <sha256>"
         exit 1
       fi
       printf '%s\n' "$rec_out" | grep -E '^(APPROVAL_RECORD:|TEST SEAM:)' || true
@@ -1039,15 +1039,16 @@ SPLICE_EOF
     # approve-protected writes this host's approval record of an issue's
     # `## Protected Paths` section (fsm/protected_approval.py); without it the
     # owner start honours nothing in the section. No settings allow rule may
-    # cover it: a person answers a prompt. It takes the first 12 hex
-    # characters of the section hash that protected-status printed with the
-    # paths, and refuses when the live section does not match them.
+    # cover it: a person answers a prompt. It takes the full section hash
+    # (64 lowercase hex characters; a short prefix can be forced to collide)
+    # that protected-status printed with the paths, and refuses when the
+    # live section does not have that hash.
     # protected-status only reads.
     verb="$cmd"
     if [ "$verb" = "approve-protected" ]; then
-      if [ $# -ne 2 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] || ! [[ "$2" =~ ^[0-9a-f]{12}$ ]]; then
-        echo "ERROR: ${verb} refused — needs one issue number and the 12-character section hash"
-        echo "Usage: ${verb} <issue_num> <hash12>   (protected-status <issue_num> prints the hash and the paths)"
+      if [ $# -ne 2 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] || ! [[ "$2" =~ ^[0-9a-f]{64}$ ]]; then
+        echo "ERROR: ${verb} refused — needs one issue number and the full section hash (64 lowercase hex characters)"
+        echo "Usage: ${verb} <issue_num> <sha256>   (protected-status <issue_num> prints the hash and the paths)"
         exit 1
       fi
       pp_hash="$2"

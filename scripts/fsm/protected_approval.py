@@ -21,18 +21,22 @@ The record
     beside the trusted state of notes-sync (`~/.local/state/cfgms/memory-git`,
     `memory-sync`). The home comes from the password database, not from
     `$HOME`. No container mounts it (owner, helper, review, investigator and
-    Reeve mounts are listed in EPIC-DESIGN.md section 7). Directory mode 700,
+    Reeve mounts are listed in EPIC-DESIGN.md section 7), but Reeve and live
+    containers mount the host's `~/.claude` read-write and can add an allow
+    rule or a hook there: until cut-over part 3 the record guards only
+    against mistakes. Directory mode 700,
     file mode 600, written atomically (a temp file in the same directory, then
     one rename).
 
 Writers (no settings allow rule may cover them; a person answers a prompt)
     `pipeline-helper.sh file-fix-protected` and
-    `pipeline-helper.sh approve-protected <n> <hash12>`, both through
+    `pipeline-helper.sh approve-protected <n> <sha256>`, both through
     `lib/protected-approval.py write`. Both refuse when CFGMS_AUTONOMOUS is set.
-    `write` takes the first 12 hex characters of the section hash and
-    refuses when they do not match the section it reads;
-    `protected-status <n>` prints them with the paths, so a person sees
-    what `approve-protected <n> <hash12>` approves.
+    `write` takes the full section hash (64 lowercase hex characters; a
+    shorter prefix can be forced to collide) and refuses when it does not
+    equal the hash of the section it reads (`hmac.compare_digest`);
+    `protected-status <n>` prints it with the paths, so a person sees
+    what `approve-protected <n> <sha256>` approves.
 
 Reader
     `epic.protected_allowlist` at the owner start, through `check`. Every
@@ -50,6 +54,7 @@ Test seam
 
 import datetime
 import hashlib
+import hmac
 import json
 import os
 import re
@@ -63,7 +68,6 @@ SEAM_DIR_ENV = "CFGMS_TEST_PROTECTED_APPROVAL_DIR"
 MAX_RECORD_BYTES = 64 * 1024
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _REPO = re.compile(r"[A-Za-z0-9._-]{1,100}/[A-Za-z0-9._-]{1,100}")
-HASH12_LEN = 12
 
 #: check() states
 APPROVED = "approved"
@@ -74,7 +78,7 @@ INVALID = "invalid"
 
 NOT_APPROVED_TEXT = ("Protected Paths section is not approved: run "
                      "`pipeline-helper.sh protected-status {issue}`, check the paths, then "
-                     "`pipeline-helper.sh approve-protected {issue} <hash12>`")
+                     "`pipeline-helper.sh approve-protected {issue} <sha256>`")
 
 
 class ApprovalError(Exception):
@@ -103,6 +107,17 @@ def ascii_path(p):
 
 def valid_repo(repo):
     return isinstance(repo, str) and bool(_REPO.fullmatch(repo))
+
+
+def valid_sha256(h):
+    """True for a full sha256: exactly 64 lowercase hex characters."""
+    return isinstance(h, str) and bool(_HEX64.fullmatch(h))
+
+
+def same_hash(a, b):
+    """True when two valid full sha256 values are equal, compared with
+    hmac.compare_digest. Anything that is not a full hash is not equal."""
+    return valid_sha256(a) and valid_sha256(b) and hmac.compare_digest(a, b)
 
 
 # --- the hash ---------------------------------------------------------------
@@ -222,12 +237,14 @@ def read_record(issue, directory):
         raise ApprovalError("record is not a JSON object")
     if rec.get("issue") != issue or isinstance(rec.get("issue"), bool):
         raise ApprovalError("record names another issue")
-    if not isinstance(rec.get("sha256"), str) or not _HEX64.fullmatch(rec["sha256"]):
+    if not valid_sha256(rec.get("sha256")):
         raise ApprovalError("record has no valid sha256")
     paths = rec.get("paths")
     if not isinstance(paths, list) or not paths or not all(ascii_path(p) for p in paths):
         raise ApprovalError("record has no valid paths list")
-    if not valid_repo(rec.get("repo")):
+    if "repo" not in rec:
+        raise ApprovalError("record has no repo field")
+    if not valid_repo(rec["repo"]):
         raise ApprovalError("record has no valid repo")
     if not isinstance(rec.get("approved_at"), str):
         raise ApprovalError("record has no approved_at")
@@ -256,7 +273,7 @@ def check(issue, body, pf, directory, repo):
         return NO_RECORD, None, ""
     if not valid_repo(repo) or rec["repo"] != repo:
         return INVALID, None, "record names another repository"
-    if rec["sha256"] != h:
+    if not same_hash(rec["sha256"], h):
         return CHANGED, rec, ""
     return APPROVED, rec, ""
 

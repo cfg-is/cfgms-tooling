@@ -201,7 +201,7 @@ def describe(run_id, base=None, now=None):
         "params_unreadable": params_unreadable,
         # an epic run whose `## Protected Paths` section has no matching
         # approval record (fsm/epic.py, fsm/protected_approval.py): the text
-        # names `pipeline-helper.sh approve-protected <n> <hash12>`; None otherwise
+        # names `pipeline-helper.sh approve-protected <n> <sha256>`; None otherwise
         "protected_paths_unapproved": unapproved,
     }
 

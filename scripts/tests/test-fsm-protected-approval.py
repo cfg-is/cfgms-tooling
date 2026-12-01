@@ -233,7 +233,10 @@ class TestReader(Base):
                 if bad is None:
                     del rec2["repo"]
                 self.put_record(rec2)
-                self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+                paths, state, why = self.allow()
+                self.assertEqual((paths, state), (["go.mod"], PA.INVALID))
+                self.assertEqual(why, "record has no repo field" if bad is None
+                                 else "record has no valid repo")
         self.put_record(rec)
         self.assertEqual(PA.check(900, BODY, PF, self.dir, "acme-corp/other")[0], PA.INVALID)
         self.assertEqual(PA.check(900, BODY, PF, self.dir, REPO)[0], PA.APPROVED)
@@ -311,6 +314,59 @@ class TestWriter(Base):
         self.assertNotEqual(n("- `a`"), n("  - `a`"))                     # leading space is kept
 
 
+class TestFullHash(Base):
+    """`write` takes the full 64-hex section hash. A 12-hex (48-bit) prefix
+    can be forced to collide: A and B below are a found pair with the same
+    first 12 hex characters, and B unlocks one more path."""
+    A = "## Protected Paths\n\n- `Makefile` -- r0000000000135e77"
+    B = "## Protected Paths\n\n- `Makefile` -- r000000000065f2f6\n- `.github/workflows/ci.yml` -- x"
+    LIB = TOOLING / "scripts" / "lib" / "protected-approval.py"
+
+    def write_cli(self, body, want):
+        import subprocess
+        f = os.path.join(self.tmp, "body.md")
+        with open(f, "w", encoding="utf-8") as fh:
+            fh.write(body)
+        env = {k: v for k, v in os.environ.items() if k != "CFGMS_AUTONOMOUS"}
+        env.update(CFGMS_TEST_SEAMS="1", CFGMS_TEST_PROTECTED_APPROVAL_DIR=self.dir)
+        r = subprocess.run([sys.executable, "-I", str(self.LIB), "write", REPO, "900", f, want],
+                           env=env, capture_output=True, text=True, timeout=60)
+        return r.returncode, r.stdout + r.stderr
+
+    def test_the_pair_shares_a_12_hex_prefix_but_not_the_hash(self):
+        ha, hb = PA.section_hash(self.A, PF), PA.section_hash(self.B, PF)
+        self.assertEqual(ha[:12], hb[:12])
+        self.assertNotEqual(ha, hb)
+
+    def test_b_with_the_full_hash_of_a_is_refused(self):
+        rc, out = self.write_cli(self.B, PA.section_hash(self.A, PF))
+        self.assertEqual(rc, 5, out)
+        self.assertIn("hash_mismatch", out)
+        self.assertFalse(os.path.exists(os.path.join(self.dir, "900.json")))
+
+    def test_only_the_full_lowercase_hash_is_taken(self):
+        ha = PA.section_hash(self.A, PF)
+        for bad in (ha[:12], ha[:63], ha + "0", ha.upper(), " " + ha, ha + "\n", "g" * 64, ""):
+            with self.subTest(bad=bad):
+                rc, out = self.write_cli(self.A, bad)
+                self.assertEqual(rc, 1, out)
+                self.assertIn("64 lowercase hex characters", out)
+                self.assertFalse(os.path.exists(os.path.join(self.dir, "900.json")))
+        rc, out = self.write_cli(self.A, ha)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("APPROVED:#900:Makefile", out)
+        self.assertEqual(PA.check(900, self.A, PF, self.dir, REPO)[0], PA.APPROVED)
+        self.assertEqual(PA.check(900, self.B, PF, self.dir, REPO)[0], PA.CHANGED)
+
+    def test_same_hash_needs_two_full_hashes(self):
+        ha, hb = PA.section_hash(self.A, PF), PA.section_hash(self.B, PF)
+        self.assertTrue(PA.same_hash(ha, ha))
+        self.assertFalse(PA.same_hash(ha, hb))
+        self.assertFalse(PA.same_hash(ha[:12], hb[:12]))
+        self.assertFalse(PA.same_hash(ha.upper(), ha.upper()))
+        self.assertFalse(PA.same_hash(None, None))
+
+
 class TestDirectory(unittest.TestCase):
     def test_the_seam_is_read_only_with_the_seam_flag(self):
         seam = {"CFGMS_TEST_PROTECTED_APPROVAL_DIR": "/tmp/agent-controlled"}
@@ -357,7 +413,7 @@ class TestOwnerStartWithoutApproval(EpicCase):
         os.unlink(self.f.approvals / "900.json")
         session, log, notes, desc = self.run_refused()
         text = ("Protected Paths section is not approved: run `pipeline-helper.sh protected-status 900`, "
-                "check the paths, then `pipeline-helper.sh approve-protected 900 <hash12>`")
+                "check the paths, then `pipeline-helper.sh approve-protected 900 <sha256>`")
         self.assertEqual(notes, [f"{text} (no approval record)"])
         self.assertIn(f"{text} (no approval record)", log)
         self.assertEqual(session["protected_paths_unapproved"], notes[0])
