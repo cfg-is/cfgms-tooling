@@ -60,7 +60,8 @@ stdin_payload = None
 if "--input" in argv:
     stdin_payload = open(argv[argv.index("--input") + 1], encoding="utf-8").read()
 st["calls"].append({"argv": argv, "input": stdin_payload,
-                    "GH_REPO": os.environ.get("GH_REPO")})
+                    **{k: os.environ.get(k) for k in ("GH_REPO", "GH_HOST", "GH_ENTERPRISE_TOKEN",
+                                                       "GITHUB_ENTERPRISE_TOKEN")}})
 actor = json.loads(os.environ["FAKE_ACTOR"])
 def save():
     json.dump(st, open(path, "w"))
@@ -82,7 +83,10 @@ if argv[:4] == ["api", "--method", "POST", "repos/cfg-is/cfgms/issues"]:
         issue.update(editor=who, lastEditedAt="2026-12-01T00:00:00Z", edits=[actor, who])
     st["issue"] = issue
     save()
-    print(json.dumps({"number": 901, "node_id": "I_node901",
+    if os.environ.get("FAKE_CREATE_FAIL"):
+        # the issue is made, but the call times out
+        print("gh: HTTP 504", file=sys.stderr); sys.exit(1)
+    print(json.dumps({"number": 901, "node_id": "" if os.environ.get("FAKE_NO_NODE") else "I_node901",
                       "html_url": "https://github.com/cfg-is/cfgms/issues/901"}))
     sys.exit(0)
 if argv[:2] == ["api", "graphql"]:
@@ -154,7 +158,8 @@ class FileAdr(unittest.TestCase):
         with open(self.state, "w") as f:
             json.dump({"calls": [], "issue": None}, f)
         self.env = {k: v for k, v in os.environ.items()
-                    if k not in ("CFGMS_AUTONOMOUS", "GIT_DIR", "GIT_WORK_TREE", "GH_REPO", "GH_HOST")}
+                    if k not in ("CFGMS_AUTONOMOUS", "GIT_DIR", "GIT_WORK_TREE", "GH_REPO", "GH_HOST",
+                                 "GH_ENTERPRISE_TOKEN", "GITHUB_ENTERPRISE_TOKEN")}
         self.env.update(PATH=bindir + os.pathsep + os.environ["PATH"], FAKE_STATE=self.state,
                         FAKE_ACTOR=json.dumps(REEVE), PYTHONDONTWRITEBYTECODE="1")
 
@@ -326,19 +331,74 @@ class FileAdr(unittest.TestCase):
 
     def test_control_and_bidi_characters_outside_the_block_are_refused(self):
         """Item 4: only the block is published, but the issue page shows the
-        text around it; that text gets the same control and bidi check."""
+        text around it; that text gets the block's character rule
+        (adr_publish._REFUSED_CATEGORIES: Cc other than tab and LF, Cf, Zl,
+        Zp, Co, Cn, Cs)."""
         for name, ch in (("escape", "\x1b"), ("rlo", "\u202e"), ("isolate", "\u2066"),
                          ("rlm", "\u200f"), ("alm", "\u061c"), ("line_sep", "\u2028"),
-                         ("c1", "\u0085"), ("del", "\x7f")):
+                         ("c1", "\u0085"), ("del", "\x7f"), ("cr", "\r"),
+                         ("zwsp", "\u200b"), ("zwnj", "\u200c"), ("zwj", "\u200d"),
+                         ("word_joiner", "\u2060"), ("bom", "\ufeff"), ("soft_hyphen", "\u00ad"),
+                         ("invisible_times", "\u2062"), ("inhibit_swap", "\u206a"),
+                         ("annotation", "\ufff9"), ("private_use", "\ue000"),
+                         ("tag", "\U000e0041"), ("tag_begin", "\U000e0001"),
+                         ("unassigned", "\u0378")):
             for where in ("before", "after"):
                 with self.subTest(char=name, where=where):
                     text = ("Text %s here.\n\n" if where == "before" else "\n\nText %s here.\n") % ch
                     raw = body_with(**{where: text})
                     self.assert_refused_without_calls(("docs: ADR 041", self.write_body(raw)),
                                                       "pre:body_refused_character")
-        # tab, LF and CR around the block are fine
-        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with(before="A\tb\r\n\n")))
+        # tab and LF around the block, and visible non-ASCII text, are fine
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with(before="A\tb \u00e9 \u2014 \u00fc\n\n")))
         self.assertEqual(rc, 0, out)
+
+    def test_the_body_rule_is_the_block_rule(self):
+        """ORC finding 1: one character rule, the block's, over the whole body."""
+        for ch in ("\u200b", "\U000e0041", "\ue000", "\u202e", "\x1b"):
+            with self.subTest(ch=repr(ch)):
+                with self.assertRaises(ap.Refusal) as cm:
+                    ap.check_body_characters("ok\n" + ch + "\n")
+                self.assertEqual(cm.exception.reason, "body_refused_character")
+                self.assertIn("line 2", cm.exception.detail)
+        ap.check_body_characters("tab\there\nnext \u00e9\n")
+
+    def test_a_title_with_outer_whitespace_is_refused(self):
+        """ORC finding 2: GitHub trims the title, so the read-back would not
+        match; refuse it before the create."""
+        for t in ("docs: ADR 041 ", " docs: ADR 041", "docs: ADR 041\u00a0"):
+            with self.subTest(title=repr(t)):
+                self.assert_refused_without_calls((t, self.write_body(body_with())), "pre:title_whitespace")
+
+    def test_a_caller_gh_host_never_reaches_any_call(self):
+        """ORC finding 4: GH_REPO, GH_HOST and the enterprise tokens are unset
+        before the first network call, the develop tree reads included."""
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with()),
+                                  GH_REPO="other/repo", GH_HOST="ghe.example.invalid",
+                                  GH_ENTERPRISE_TOKEN="x", GITHUB_ENTERPRISE_TOKEN="y")
+        self.assertEqual(rc, 0, out)
+        calls = self.store()["calls"]
+        self.assertIn("tree", self.kinds())
+        for c in calls:
+            self.assertEqual((c["GH_REPO"], c["GH_HOST"], c["GH_ENTERPRISE_TOKEN"],
+                              c["GITHUB_ENTERPRISE_TOKEN"]), (None, None, None, None), c["argv"])
+
+    def test_a_failed_create_call_says_the_issue_may_exist(self):
+        """ORC finding 3: a timeout or 5xx on the create may still have made
+        the issue; the message says how to find it."""
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with()), FAKE_CREATE_FAIL="1")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("the issue may exist", out)
+        self.assertIn("docs: ADR 041", out)
+        self.assertIn("close it before you file again", out)
+
+    def test_a_create_output_without_a_node_id_names_the_issue(self):
+        """ORC finding 3: the number is known, so the message names it."""
+        rc, out = self.run_helper("docs: ADR 041", self.write_body(body_with()), FAKE_NO_NODE="1")
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("NEXT: close issue #901 before you file again", out)
+        self.assertIn("no node id", out)
+        self.assertNotIn("lock", self.kinds(), self.calls())
 
     def test_a_body_that_is_not_utf8_is_refused(self):
         raw = body_with().encode("utf-8").replace(b"Approved", b"\xff\xfe")

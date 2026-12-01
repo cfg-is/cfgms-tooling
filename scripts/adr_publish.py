@@ -105,13 +105,6 @@ MAX_EDITS = 100
 # unassigned code points (Cn) and surrogates (Cs). Each can make the text
 # show differently from its bytes.
 _REFUSED_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Co", "Cn", "Cs"}
-# Refused anywhere in an issue body (check_body_characters): control
-# characters other than tab, LF and CR (C0, DEL, C1), the bidirectional
-# marks, embeddings, overrides and isolates, and the line and paragraph
-# separators. The text around the block is not published, but the issue
-# page shows it next to the block.
-_BODY_BIDI = frozenset("؜‎‏‪‫‬‭‮"
-                       "⁦⁧⁨⁩  ")
 # GitHub's closing keywords, any case, an optional colon, then #N,
 # owner/repo#N or an issue URL. In a commit message or a title they would
 # link the pull request to the issue as closing it (the story path).
@@ -277,13 +270,16 @@ def parse_block(body):
 
 def check_body_characters(body):
     """Refuse a body (the whole issue body, not only the block) with a
-    control character other than tab, LF and CR, a bidirectional control or
-    a line or paragraph separator (_BODY_BIDI)."""
+    character the block refuses: a category in _REFUSED_CATEGORIES, tab and
+    LF allowed (CR is refused, as in the block). The text around the block
+    is not published, but the issue page shows it next to the block."""
     for i, line in enumerate(body.split("\n")):
         for ch in line:
-            o = ord(ch)
-            if ((o < 32 and ch not in "\t\r") or 0x7F <= o <= 0x9F or ch in _BODY_BIDI):
-                raise Refusal("body_refused_character", "U+%04X line %d" % (o, i + 1))
+            if ch == "\t":
+                continue
+            cat = unicodedata.category(ch)
+            if cat in _REFUSED_CATEGORIES:
+                raise Refusal("body_refused_character", "U+%04X (%s) line %d" % (ord(ch), cat, i + 1))
 
 
 def issue_block(number):

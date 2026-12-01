@@ -385,10 +385,16 @@ two arguments (no flag) and:
 - before any network call, checks the copy with `adr_publish.py` itself (an
   import, not a second parser): valid UTF-8, `parse_block` (exactly one
   block, the path rules, the heading, the characters, no closing keyword in
-  the ADR title), no closing keyword (`CLOSING_RE`) in the issue title, and
-  `check_body_characters` on the whole body (no control character other than
-  tab, LF and CR, no bidi control, no line or paragraph separator: the text
+  the ADR title), no white space at the start or end of the issue title
+  (GitHub trims it, so the read-back compare would fail), no closing keyword
+  (`CLOSING_RE`) in the issue title, and `check_body_characters` on the whole
+  body (the block's character rule, `_REFUSED_CATEGORIES`, tab and LF
+  allowed: no control character, CR included, no format character such as a
+  bidi control, a zero-width character or a tag character, no line or
+  paragraph separator, no private-use or unassigned code point; the text
   around the block is not published, but the issue page shows it);
+- unsets `GH_REPO`, `GH_HOST` and the enterprise tokens before the first
+  network call, so a caller's settings cannot point any call elsewhere;
 - then, before the create, runs `check_develop_target`, the target check
   `adr-publish.sh verify` runs: it reads the decisions folder on develop with
   the git trees API and refuses an ADR number another file holds, a path that
@@ -406,8 +412,11 @@ two arguments (no flag) and:
 It prints `CREATED_ADR_ISSUE:<n>:<url>` and
 `ADR_CHECKED:#<n>:<path>:<sha256>`. The issue has no `story` or `bug` label
 and no project item, so no board status that the Draft drain, the Tech Lead
-or the owner start reads. When the lock or a check after the create fails,
-the issue stays and the message ends with
+or the owner start reads. When the create call fails or its output has no
+issue number, the issue may still exist: the message says to find it by its
+title and close it before filing again. When the number is known and the
+node id is missing, the lock or a check after the create fails, the issue
+stays and the message ends with
 `NEXT: close issue #<n> before you file again` (a rerun makes a second
 issue). The verb does not close it. The author is the account the token acts
 as: in Reeve's container, Reeve's App.

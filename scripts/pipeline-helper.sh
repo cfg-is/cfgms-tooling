@@ -1088,6 +1088,10 @@ try:
     except UnicodeDecodeError:
         raise ap.Refusal("not_utf8", "the body is not valid UTF-8")
     if mode == "pre":
+        # GitHub trims the title, so the read-back compare would fail after
+        # the create
+        if sys.argv[3] != sys.argv[3].strip():
+            raise ap.Refusal("title_whitespace", "the issue title starts or ends with white space")
         if ap.CLOSING_RE.search(sys.argv[3]):
             raise ap.Refusal("title_closing_keyword", "the issue title holds a closing keyword")
         block = ap.parse_block(body)
@@ -1116,11 +1120,14 @@ except ap.Refusal as r:
     sys.exit(1)
 ' "$@"
     }
+    # Before the first network call (the develop tree reads of the pre-check):
+    # a caller's GH_HOST or GH_REPO must not point any call at another server
+    # or repository.
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
     if ! pre_out=$(adr_check pre "$body_copy" "$title" 2>&1); then
       echo "ERROR: file-adr refused — the adr-publish block check failed (nothing was created): ${pre_out}"
       exit 1
     fi
-    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
 
     # One REST call makes the issue with its `internal` label. The payload
     # is JSON from the private copy, so the body is sent byte for byte.
@@ -1137,20 +1144,34 @@ with open(sys.argv[3], "w", encoding="utf-8") as out:
       echo "ERROR: file-adr — could not build the request (nothing was created)"
       exit 1
     fi
+    adr_find_next="find it in ${REPO} by its title (${title}) and close it before you file again: a rerun makes a second issue."
     if ! create_out=$(gh api --method POST "repos/${REPO}/issues" --input "$payload"); then
-      echo "ERROR: file-adr — the issue create call failed for ${REPO}"
+      # a timeout or a 5xx can come after GitHub made the issue
+      echo "ERROR: file-adr — the issue create call failed for ${REPO}; the issue may exist UNLOCKED."
+      echo "NEXT: ${adr_find_next}"
       exit 1
     fi
-    read -r issue_num issue_node issue_url < <(printf '%s' "$create_out" | python3 -I -c '
+    # One field per line; an empty field is "-", so a missing node id cannot
+    # shift the URL into its place.
+    { read -r issue_num; read -r issue_node; read -r issue_url; } < <(printf '%s' "$create_out" | python3 -I -c '
 import json, sys
 d = json.load(sys.stdin)
-print(int(d["number"]), d["node_id"], d["html_url"])
+print(int(d["number"]))
+for k in ("node_id", "html_url"):
+    v = d.get(k)
+    print(v if isinstance(v, str) and v and not any(c.isspace() for c in v) else "-")
 ' 2>/dev/null) || true
-    if ! [[ "${issue_num:-}" =~ ^[1-9][0-9]*$ ]] || [ -z "${issue_node:-}" ]; then
-      echo "ERROR: file-adr — the create output has no issue number; an issue may exist UNLOCKED in ${REPO}. Find it (title: ${title}) and close it before you file again; a rerun makes a second issue."
+    if ! [[ "${issue_num:-}" =~ ^[1-9][0-9]*$ ]]; then
+      echo "ERROR: file-adr — the create output has no issue number; an issue may exist UNLOCKED."
+      echo "NEXT: ${adr_find_next}"
       exit 1
     fi
-    adr_close_next="close issue #${issue_num} before you file again: a rerun makes a second issue (${issue_url})."
+    adr_close_next="close issue #${issue_num} before you file again: a rerun makes a second issue (${issue_url:--})."
+    if [ -z "${issue_node:-}" ] || [ "$issue_node" = "-" ]; then
+      echo "ERROR: file-adr — created #${issue_num} but the create output has no node id, so it cannot be locked. The issue exists UNLOCKED."
+      echo "NEXT: ${adr_close_next}"
+      exit 1
+    fi
     adr_lock() {
       gh api graphql \
         -f query='mutation($l: ID!) { lockLockable(input: {lockableId: $l}) { clientMutationId } }' \
