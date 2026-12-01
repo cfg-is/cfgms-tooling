@@ -55,8 +55,12 @@ Scenarios (default: api_reads, config_push):
                steward applied the configuration and how long the job took. Once the
                job ends, the converge step reads the stewards' DNA until each one
                reports the pushed file (content, mode, present): one row per steward,
-               timed from the job submit, or a failed row naming what differs after
-               converge_seconds (printed as a LOAD FINDING line by "cycle")
+               timed from the job submit (an upper bound: polling starts only once
+               the job ends), or a failed row naming what differs after
+               converge_seconds (printed as a LOAD FINDING line by "cycle"). With
+               config_push.converge_known_gap set, a steward whose DNA still shows
+               an earlier content is a "not_measured" row instead: never ok, never a
+               latency sample (see check_convergence)
   api_read, script_run, web_session
                automation grant reads, a grant script run, and a second web session
                (scenarios.py). script_run is never a default: it cannot run live
@@ -129,6 +133,7 @@ import json
 import math
 import os
 import re
+import secrets
 import stat
 import subprocess
 import sys
@@ -185,9 +190,13 @@ DEFAULTS = {
     "interval_seconds": 300,
     "scenarios": ["api_reads", "config_push"],
     "config_push": {"base_path": "/var/lib", "file_name": "cfgms-load-marker",
-                    "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120},
+                    "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120,
+                    "converge_known_gap": None},
     "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
 }
+# An issue reference: owner/repo#N or #N.
+KNOWN_GAP_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,38}/[A-Za-z0-9._-]{1,100})?#[0-9]{1,7}$")
+NOT_MEASURED = "not_measured"
 
 
 def _int_in(v, lo, hi):
@@ -230,6 +239,10 @@ def load_settings(comp):
         raise cell.CompositionError("load.config_push.timeout_seconds must be an integer from 10 to 3600")
     if not _int_in(cp["converge_seconds"], 10, 3600):
         raise cell.CompositionError("load.config_push.converge_seconds must be an integer from 10 to 3600")
+    if cp["converge_known_gap"] is not None and not (
+            isinstance(cp["converge_known_gap"], str) and KNOWN_GAP_RE.match(cp["converge_known_gap"])):
+        raise cell.CompositionError("load.config_push.converge_known_gap must be an issue reference "
+                                    "such as cfg-is/cfgms#1234, or null")
     s["config_push"] = cp
     th = dict(DEFAULTS["thresholds"], **(raw.get("thresholds") or {}))
     if not _int_in(th["min_samples"], 1, 100000) or not _num_in(th["max_p95_ratio"], 1.0, 100.0) or \
@@ -400,9 +413,13 @@ class Context:
         self.record(scenario, step, ok, ms, "" if ok else (err or out))
         return ok, out
 
-    def record(self, scenario, step, ok, ms, detail=""):
-        return self.recorder.add({"revision": self.revision, "scenario": scenario, "step": step,
-                                  "ok": bool(ok), "ms": int(ms), "detail": _clip(redact(detail))})
+    def record(self, scenario, step, ok, ms, detail="", state=None):
+        row = {"revision": self.revision, "scenario": scenario, "step": step,
+               "ok": bool(ok), "ms": int(ms), "detail": _clip(redact(detail))}
+        if state is not None:
+            # NOT_MEASURED: kept out of a step's samples, errors and latency (summarize).
+            row["state"] = state
+        return self.recorder.add(row)
 
 
 def scenario_api_reads(ctx, stewards, cycle_no):
@@ -490,9 +507,23 @@ def check_convergence(ctx, stewards, content, t0):
     """Poll the stewards' DNA until each reports the pushed marker file or
     converge_seconds pass. Records one config_push/converge row per steward: ok with
     the time from the job submit (t0) to the read that first showed it, or failed
-    with the steward ID and what still differs. A DNA read that fails or times out
-    is not a result; polling continues until the deadline. Each read names only the
-    stewards still pending (fence.target_selector), never a tag."""
+    with the steward ID and what still differs. The time is an upper bound: polling
+    starts once the job has ended, after the job's own status polls.
+
+    The CLI prints every steward's entry even when it exits non-zero because one
+    steward's read failed, so the output is parsed whatever the exit code and each
+    entry's own success field decides; unparsable output is no read. A DNA read
+    that cannot run or times out is not a result either; polling continues until
+    the deadline. Each read names only the stewards still pending
+    (fence.target_selector), never a tag.
+
+    Known product gap: after a sync_config apply the steward's module DNA holds the
+    state read before the change (the executor caches the pre-Set Get), so the
+    pushed content appears only after a later full convergence pass. With
+    config_push.converge_known_gap set to the issue that tracks it, a steward whose
+    only difference is the content gets a NOT_MEASURED row naming that issue
+    instead of a failure: never ok, never a latency sample. A wrong mode, a missing
+    file or no DNA read stays a failure."""
     cp = ctx.settings["config_push"]
     pending, last = list(stewards), {}
     deadline = ctx.clock() + cp["converge_seconds"]
@@ -510,20 +541,27 @@ def check_convergence(ctx, stewards, content, t0):
                           max(1, min(120, int(remaining))), "config_push/converge")
         except (subprocess.TimeoutExpired, OSError):
             continue
-        if r.returncode != 0:
-            continue
         seen = dna_attributes(r.stdout, pending)
         now_ms = int((ctx.clock() - t0) * 1000)
         for sid in list(pending):
             why = marker_mismatch(seen.get(sid), content)
-            last[sid] = why
+            if sid in seen or sid not in last:
+                # A failed entry in this read keeps the reason an earlier read gave.
+                last[sid] = why
             if not why:
                 ctx.record("config_push", "converge", True, now_ms)
                 pending.remove(sid)
     ms = int((ctx.clock() - t0) * 1000)
+    gap = cp.get("converge_known_gap")
     for sid in pending:
-        ctx.record("config_push", "converge", False, ms,
-                   f"{sid} not converged after {cp['converge_seconds']}s: {last.get(sid) or 'no DNA read'}")
+        why = last.get(sid) or "no DNA read"
+        if gap and why == "content differs":
+            ctx.record("config_push", "converge", False, ms,
+                       f"{sid} not measured: DNA still showed an earlier content after "
+                       f"{cp['converge_seconds']}s, known gap {gap}", state=NOT_MEASURED)
+        else:
+            ctx.record("config_push", "converge", False, ms,
+                       f"{sid} not converged after {cp['converge_seconds']}s: {why}")
 
 
 def scenario_config_push(ctx, stewards, cycle_no):
@@ -531,7 +569,11 @@ def scenario_config_push(ctx, stewards, cycle_no):
     if not stewards:
         ctx.record("config_push", "upload", False, 0, "no target stewards confirmed in the load tenant")
         return
-    marker = f"cfgms-load {ctx.revision} cycle {cycle_no}"
+    # A content no earlier push had: a DNA read can only match it once this push is
+    # applied. The cycle number alone repeats ("run" restarts at 0 on the same
+    # revision), so the UTC time and a random nonce are added.
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    marker = f"cfgms-load {ctx.revision} cycle {cycle_no} {stamp} {secrets.token_hex(4)}"
     with tempfile.TemporaryDirectory(prefix="cfgms-load-") as d:
         for sid in stewards:
             path = os.path.join(d, f"{sid}.cfg")
@@ -731,7 +773,11 @@ def summarize(rows, now=None):
             continue
         rev, key = r["revision"], f"{r['scenario']}/{r['step']}"
         last[rev] = max(last.get(rev, r["ts"]), r["ts"])
-        b = out.setdefault(rev, {}).setdefault(key, {"n": 0, "errors": 0, "ms": []})
+        b = out.setdefault(rev, {}).setdefault(key, {"n": 0, "errors": 0, "ms": [], "not_measured": 0})
+        if r.get("state") == NOT_MEASURED:
+            # Counted, but never a sample, an error or a latency (check_convergence).
+            b["not_measured"] += 1
+            continue
         b["n"] += 1
         if r["ok"]:
             b["ms"].append(r["ms"])
@@ -739,7 +785,7 @@ def summarize(rows, now=None):
             b["errors"] += 1
     for rev in out.values():
         for b in rev.values():
-            b["error_rate"] = round(b["errors"] / b["n"], 4)
+            b["error_rate"] = round(b["errors"] / b["n"], 4) if b["n"] else 0.0
             b["p50_ms"] = _pct(b["ms"], 50)
             b["p95_ms"], b["p95_rule"] = tail_p95(b["ms"])
             b["latency_n"] = len(b["ms"])
@@ -801,7 +847,9 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
                 compared += 1
             continue
         if c["n"] < mins:
-            notes.append(f"{key}: not enough candidate samples ({c['n']} of {mins}, error rate {c['error_rate']:.2%})")
+            nm = f", {c['not_measured']} not measured" if c.get("not_measured") else ""
+            notes.append(f"{key}: not enough candidate samples ({c['n']} of {mins}, "
+                         f"error rate {c['error_rate']:.2%}{nm})")
             continue
         compared += 1
         if c["error_rate"] - b["error_rate"] > thresholds["max_error_rate_increase"]:
@@ -993,8 +1041,10 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
         print(f"load: cycle {cycle_no} discarded {n} result row(s), recorded against no revision: {why}",
               file=out, flush=True)
         return 1 if hold and hold.failure else 0
-    findings = [r for r in getattr(rec, "rows", []) if r.get("scenario") == "config_push"
+    converge = [r for r in getattr(rec, "rows", []) if r.get("scenario") == "config_push"
                 and r.get("step") == "converge" and not r.get("ok")]
+    findings = [r for r in converge if r.get("state") != NOT_MEASURED]
+    not_measured = len(converge) - len(findings)
     try:
         n = rec.flush()
     except OSError as e:
@@ -1005,6 +1055,9 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
     for r in findings:
         # The detail went through _clip when the row was recorded.
         print(f"LOAD FINDING config_push/converge on {rev}: {r['detail']}", file=out, flush=True)
+    if not_measured:
+        print(f"LOAD NOTE config_push/converge on {rev}: {not_measured} steward(s) not measured, "
+              f"known gap {settings['config_push']['converge_known_gap']}", file=out, flush=True)
     killed = _killed(settings, cfg)
     if killed:
         print(f"load: cycle {cycle_no} compare skipped: {killed[1]} ({killed[0]})", file=out, flush=True)
