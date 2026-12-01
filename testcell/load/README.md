@@ -610,7 +610,13 @@ needs a drop-in (`systemctl edit <unit>`).
      `footprint.py`, whose cgroup reads then go to the account's user slice.
 7. **Units.** The load service needs the account's UID in its podman socket path,
    which the drop-in written here supplies; without it, every cycle records a
-   `cell/status` failure that names the placeholder path.
+   `cell/status` failure that names the placeholder path. The unit runs with
+   `ProtectHome=tmpfs`, which empties `/home`, `/root` and `/run/user` for it; the
+   drop-in's `BindReadOnlyPaths=` brings back only the account's own
+   `/run/user/<uid>/podman`, so the cycle cannot see other accounts' homes or runtime
+   directories. If that directory does not exist when the unit starts (the user
+   manager or its `podman.socket` is not up), systemd refuses to start the unit and
+   the journal names the missing path.
 
    ```
    install -m 0644 /opt/cfgms-tooling/testcell/deploy/systemd/cfgms-testcell-*.service \
@@ -619,8 +625,8 @@ needs a drop-in (`systemctl edit <unit>`).
    install -m 0644 /opt/cfgms-tooling/testcell/deploy/systemd/prometheus.service.d/cfgms-testcell.conf \
                    /etc/systemd/system/prometheus.service.d/
    uid=$(id -u cfgms-testcell)
-   printf '[Unit]\nWants=user@%s.service\nAfter=user@%s.service\n\n[Service]\nEnvironment=CONTAINER_HOST=unix:///run/user/%s/podman/podman.sock\n' \
-          "$uid" "$uid" "$uid" > /etc/systemd/system/cfgms-testcell-load.service.d/podman.conf
+   printf '[Unit]\nWants=user@%s.service\nAfter=user@%s.service\n\n[Service]\nEnvironment=CONTAINER_HOST=unix:///run/user/%s/podman/podman.sock\nBindReadOnlyPaths=/run/user/%s/podman\n' \
+          "$uid" "$uid" "$uid" "$uid" > /etc/systemd/system/cfgms-testcell-load.service.d/podman.conf
    systemctl daemon-reload
    systemctl enable --now cfgms-testcell-relay.service \
                           cfgms-testcell-load.timer cfgms-testcell-retention.timer

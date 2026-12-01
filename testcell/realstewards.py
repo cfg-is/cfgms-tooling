@@ -62,6 +62,7 @@ from __future__ import annotations
 import json
 import math
 import re
+import unicodedata
 from datetime import datetime, timezone
 
 from cell import STEWARD_ID_RE, RuntimeFailure, run_cli  # load/cell.py
@@ -81,6 +82,9 @@ _ID_TOKEN_RE = re.compile(r"steward-[A-Za-z0-9-]{1,120}")
 _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
 _ANSI_RE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[@-Z\\-_])")
 _CONTROL_RE = re.compile(r"[\x00-\x1f\x7f-\x9f]")
+# Unicode categories clean_detail deletes besides control characters: format
+# characters, line and paragraph separators, and spaces (the ASCII space is kept).
+_INVISIBLE = frozenset({"Cf", "Zl", "Zp", "Zs"})
 _WORD_RE = re.compile(r"^[a-z][a-z_-]{0,31}$")   # status and connection_state values
 
 
@@ -118,8 +122,13 @@ def clean_detail(text, declared: set[str]) -> str:
     redacted, so an ID split by a control character (a newline inside
     "steward-...") is rejoined and redacted whole. When a control character
     separated a declared ID from the next word the joined token is redacted
-    too: over-redaction is the safe side."""
+    too: over-redaction is the safe side. Unicode format characters (category
+    Cf: zero-width space, word joiner, BOM, bidi controls), line and paragraph
+    separators (U+2028, U+2029) and every space other than the ASCII one (such as
+    U+00A0) are deleted the same way: each would otherwise end the ID match while
+    the rest of the ID stayed in the text."""
     text = _CONTROL_RE.sub("", _ANSI_RE.sub("", str(text)))
+    text = "".join(ch for ch in text if ch == " " or unicodedata.category(ch) not in _INVISIBLE)
     text = _ID_TOKEN_RE.sub(lambda m: m.group(0) if m.group(0) in declared else "steward-<undeclared>", text)
     text = " ".join(text.split())
     return text[:DETAIL_MAX]
