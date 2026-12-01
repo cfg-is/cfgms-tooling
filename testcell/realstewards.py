@@ -81,7 +81,10 @@ DETAIL_MAX = 200
 # length limit (a bound would leave the tail of a longer one in the text).
 _ID_PREFIX_RE = re.compile(r"steward-[A-Za-z0-9-]*")
 _TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})(\.\d+)?(Z|[+-]\d{2}:\d{2})$")
-_ANSI_RE = re.compile(r"\x1b(\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(\x07|\x1b\\)?|[@-Z\\-_])")
+# Only well-formed SGR (colours, bold) is removed as a sequence; see clean_detail.
+_SGR_RE = re.compile(r"\x1b\[[0-9;]*m")
+# clean_detail works on at most this many characters of controller text.
+INPUT_MAX = 64 * 1024
 # What clean_detail keeps: printable ASCII and the ASCII space; everything else goes.
 _NOT_PRINTABLE_ASCII_RE = re.compile(r"[^\x20-\x7e]")
 _WORD_RE = re.compile(r"^[a-z][a-z_-]{0,31}$")   # status and connection_state values
@@ -120,26 +123,33 @@ def _redact_word(word: str, declared: set[str]) -> str:
     [A-Za-z0-9-] after it. A declared ID is kept and the scan goes on after it.
     The first ID that is not declared is replaced by "steward-<undeclared>", and
     the rest of the word goes with it, whatever characters it holds."""
-    out = []
+    # One pass with an index: no re-slicing of the remaining word, so the time is
+    # linear in the word's length however many declared IDs it holds.
+    out, pos = [], 0
     while True:
-        i = word.find("steward-")
+        i = word.find("steward-", pos)
         if i < 0:
-            out.append(word)
+            out.append(word[pos:])
             return "".join(out)
-        out.append(word[:i])
-        word = word[i:]
-        ident = _ID_PREFIX_RE.match(word).group(0)
-        if ident not in declared:
+        out.append(word[pos:i])
+        end = _ID_PREFIX_RE.match(word, i).end()
+        if word[i:end] not in declared:
             out.append("steward-<undeclared>")
             return "".join(out)
-        out.append(ident)
-        word = word[len(ident):]
+        out.append(word[i:end])
+        pos = end
 
 
 def clean_detail(text, declared: set[str]) -> str:
-    """Controller text for the human report only, in four steps:
+    """Controller text for the human report only, in five steps:
 
-    1. ANSI escape sequences are removed.
+    0. The text is clipped to INPUT_MAX (64 KiB) characters, so the work below is
+       bounded however much the controller CLI wrote.
+    1. Well-formed SGR sequences (ESC "[" digits and semicolons "m": colours and
+       bold) are removed. Nothing else is parsed as an escape: a looser pattern
+       could take "steward-" as the end of a sequence and leave the ID body
+       behind. Any other escape loses its ESC in step 2 and its visible
+       characters go through the redaction in step 3 like any other text.
     2. Every character other than printable ASCII (U+0021 to U+007E) and the ASCII
        space is deleted: control characters (newline and tab included), and all
        non-ASCII text, such as other spaces, zero-width and combining characters,
@@ -154,7 +164,7 @@ def clean_detail(text, declared: set[str]) -> str:
        with it: over-redaction is the safe side.
     4. Runs of spaces are collapsed, and the text is clipped to DETAIL_MAX
        characters."""
-    text = _NOT_PRINTABLE_ASCII_RE.sub("", _ANSI_RE.sub("", str(text)))
+    text = _NOT_PRINTABLE_ASCII_RE.sub("", _SGR_RE.sub("", str(text)[:INPUT_MAX]))
     text = " ".join(_redact_word(w, declared) for w in text.split(" "))
     text = " ".join(text.split())
     return text[:DETAIL_MAX]

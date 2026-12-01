@@ -172,7 +172,10 @@ class UnitStructureTests(unittest.TestCase):
         self.assertEqual(values(unit, "Unit", "After"), ["user@1234.service"])
         self.assertEqual(values(unit, "Service", "Environment"),
                          ["CONTAINER_HOST=unix:///run/user/1234/podman/podman.sock"])
-        self.assertEqual(values(unit, "Service", "BindReadOnlyPaths"), ["/run/user/1234/podman"])
+        # Every BindReadOnlyPaths= path in the drop-in, over all its lines and the
+        # space-separated paths on each: exactly the account's podman directory.
+        binds = [p for v in values(unit, "Service", "BindReadOnlyPaths") for p in v.split()]
+        self.assertEqual(binds, ["/run/user/1234/podman"])
         self.assertEqual(values(unit, "Service", "BindPaths"), [])
         socket = values(unit, "Service", "Environment")[0].removeprefix("CONTAINER_HOST=unix://")
         self.assertTrue(socket.startswith(values(unit, "Service", "BindReadOnlyPaths")[0] + "/"), socket)

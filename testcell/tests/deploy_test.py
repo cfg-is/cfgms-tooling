@@ -12,6 +12,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -660,6 +661,59 @@ class CleanDetailTest(unittest.TestCase):
         out = realstewards.clean_detail("bad " + chr(0xD800) + " text", set())
         self.assertEqual(out, "bad text")
         out.encode("utf-8")
+
+    def test_an_escape_sequence_cannot_eat_the_steward_prefix(self):
+        esc, bel = chr(27), chr(7)
+        for raw in (esc + "[steward-999-zzz", "err " + esc + "[1;steward-999-zzz",
+                    esc + "]0;steward-" + bel + "999-zzz"):
+            with self.subTest(raw=repr(raw)):
+                out = realstewards.clean_detail(raw, {A})
+                self.assertNotIn("999-zzz", out)
+                self.assertNotIn("teward-999", out)
+                self.assertIn("steward-<undeclared>", out)
+
+    def test_colour_sequences_are_still_removed(self):
+        esc = chr(27)
+        self.assertEqual(realstewards.clean_detail(esc + "[1;31mfailed" + esc + "[0m now", set()), "failed now")
+        self.assertEqual(realstewards.clean_detail("steward-9" + esc + "[0m99-zzz", set()), "steward-<undeclared>")
+
+    def test_a_declared_id_followed_by_more_id_characters_is_not_kept(self):
+        # Pins the unbounded ID pattern: with a 120-character bound the match would
+        # stop at the declared ID and "-999-zzz" would stay in the text.
+        declared = "steward-" + "b" * 120
+        self.assertEqual(realstewards.clean_detail(f"lost {declared}-999-zzz", {declared}),
+                         "lost steward-<undeclared>")
+
+    def test_an_id_split_by_a_newline_is_not_left_half_visible(self):
+        # Newline is deleted, not turned into a space: a space would leave
+        # "steward-" and "999-zzz" as two words and only the first is an ID.
+        out = realstewards.clean_detail("steward-" + chr(10) + "999-zzz", set())
+        self.assertNotIn("999-zzz", out)
+        self.assertEqual(out, "steward-<undeclared>")
+
+    def test_a_megabyte_of_declared_ids_is_cleaned_quickly(self):
+        text = "steward-a," * 100_000          # 1 MB in one word, every ID declared
+        self.assertEqual(len(text), 1_000_000)
+        t0 = time.monotonic()
+        out = realstewards.clean_detail(text, {"steward-a"})
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 0.5)
+        self.assertLessEqual(len(out), realstewards.DETAIL_MAX)
+        self.assertTrue(out.startswith("steward-a,steward-a,"), out[:40])
+        # The scan itself is linear, not only bounded by the input clip: a word
+        # re-sliced on every ID would take seconds here.
+        t0 = time.monotonic()
+        word = realstewards._redact_word(text, {"steward-a"})
+        self.assertLess(time.monotonic() - t0, 0.5)
+        self.assertEqual(word, text)
+
+    def test_input_is_clipped_before_cleaning(self):
+        self.assertEqual(realstewards.INPUT_MAX, 64 * 1024)
+        # Past the input clip nothing is read: an undeclared ID there cannot change
+        # the detail, which is the first DETAIL_MAX characters of the clipped input.
+        head = "x" * realstewards.INPUT_MAX
+        self.assertEqual(realstewards.clean_detail(head + " steward-999-zzz", set()),
+                         "x" * realstewards.DETAIL_MAX)
 
     def test_a_declared_id_and_plain_text_pass_through(self):
         self.assertEqual(realstewards.clean_detail(f"lost {A} now", {A}), f"lost {A} now")
