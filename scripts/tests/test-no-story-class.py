@@ -4,10 +4,11 @@ Tests: scripts/no_story_class.py, the class of a pull request with no story.
 
 auto: only docs/ outside ADRs, product intent and docs/development/.
 claude_dir: the .claude/tooling gitlink and .md files under .claude/ that
-are under no hooks/ folder and whose frontmatter change sets no guarded key.
+are under no hooks/ folder and whose frontmatter block is the same, byte for
+byte, at the base and the head.
 approval: anything else under .claude/ (settings files, any hooks/ folder,
-scripts, JSON, YAML), a .md whose frontmatter change sets a guarded key or
-whose patch cannot be read, ADRs, product intent, docs/development/.
+scripts, JSON, YAML), a .md whose frontmatter block differs, is unclear or
+cannot be read, ADRs, product intent, docs/development/.
 product_code: anything else.
 
 Run: python3 scripts/tests/test-no-story-class.py
@@ -17,6 +18,7 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
 import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -105,107 +107,182 @@ class Classes(unittest.TestCase):
         self.assertEqual(r.stdout.strip(), "unknown")
 
 
+BASE = "1" * 40
+HEAD = "2" * 40
+FM = b"---\nname: x\ndescription: d\ntools: Read\nmodel: sonnet\n---\n"
+
+
 class Check(unittest.TestCase):
-    """`check`: the file rows and the head tree as raw JSON."""
+    """`check`: the file rows and the head tree as raw JSON; each `.md` file
+    under `.claude/` is read in full at the base and the head (here from a
+    dict: (path, sha) -> bytes; a missing key is a failed read)."""
 
     TREE = '{"truncated": false, "tree": [{"path": ".claude/tooling", "mode": "160000"}]}'
 
+    def setUp(self):
+        self.files = {}
+        self.reads = []
+
+    def fetch(self, path, sha):
+        self.reads.append((path, sha))
+        return self.files.get((path, sha))
+
+    def put(self, path, base=None, head=None):
+        if base is not None:
+            self.files[(path, BASE)] = base
+        if head is not None:
+            self.files[(path, HEAD)] = head
+
     def run_check(self, count, rows, tree=None):
         lines = [tree or self.TREE] + [json.dumps(r) for r in rows]
-        return nsc.check(str(count), lines)
+        return nsc.check(str(count), lines, BASE, HEAD, fetch=self.fetch)
 
-    BODY_PATCH = "@@ -1,5 +1,5 @@\n ---\n name: x\n ---\n-old body\n+new body\n tools: in body text"
+    def row(self, f, old=None, status="modified"):
+        return {"filename": f, "previous_filename": old, "status": status}
 
-    def row(self, f, old=None, status="modified", patch=None, changes=None):
-        r = {"filename": f, "previous_filename": old, "status": status}
-        if f.endswith(".md") or (old or "").endswith(".md"):
-            r["patch"] = self.BODY_PATCH if patch is None else patch
-        if changes is not None:
-            r["changes"] = changes
-        return r
-
-    def cls(self, patch, f=".claude/agents/x.md", **kw):
-        return self.run_check(1, [self.row(f, patch=patch, **kw)])[0].split(" ")[0]
+    def cls(self, base, head, f=".claude/agents/x.md", old=None, status="modified"):
+        self.put(old or f, base=base)
+        self.put(f, head=head)
+        return self.run_check(1, [self.row(f, old, status)])[0].split(" ")[0]
 
     def test_classes_and_the_tooling_flag(self):
         self.assertEqual(self.run_check(2, [self.row(".claude/tooling"), self.row("docs/a.md")]),
                          ["claude_dir .claude/tooling", "tooling=yes"])
         self.assertEqual(self.run_check(1, [self.row("docs/a.md")]), ["auto docs/a.md", "tooling=no"])
+        # a rename out of .claude/ of a file with no frontmatter: the old name counts
+        self.put(".claude/agents/x.md", base=b"# x\nbody\n")
         self.assertEqual(self.run_check(1, [self.row("docs/new.md", ".claude/agents/x.md", "renamed")]),
                          ["claude_dir .claude/agents/x.md", "tooling=no"])
         # a rename away from a settings file still counts the old name
+        self.put(".claude/a.md", head=b"body\n")
         self.assertEqual(self.run_check(1, [self.row(".claude/a.md", ".claude/settings.json", "renamed")]),
                          ["approval .claude/settings.json", "tooling=no"])
 
-    def test_frontmatter_hooks_added_is_approval(self):
-        patch = "@@ -1,3 +1,5 @@\n ---\n name: x\n+hooks:\n+  PreToolUse: []\n ---"
-        self.assertEqual(self.cls(patch), nsc.APPROVAL)
+    def test_a_body_only_agent_change_is_claude_dir(self):
+        self.assertEqual(self.cls(FM + b"old body\ntools: Bash in body text\n", FM + b"new body\n"), nsc.CLAUDE_DIR)
+        # read at the base and the head commits
+        self.assertIn((".claude/agents/x.md", BASE), self.reads)
+        self.assertIn((".claude/agents/x.md", HEAD), self.reads)
+        # CRLF frontmatter, unchanged
+        crlf = FM.replace(b"\n", b"\r\n")
+        self.assertEqual(self.cls(crlf + b"a\r\n", crlf + b"b\r\n"), nsc.CLAUDE_DIR)
+        # no frontmatter at all
+        self.assertEqual(self.cls(b"# Title\nold\n", b"# Title\nnew\n"), nsc.CLAUDE_DIR)
+        # a rename inside .claude/ with the same frontmatter
+        self.assertEqual(self.cls(FM + b"a\n", FM + b"a\n", f=".claude/agents/y.md", old=".claude/agents/x.md",
+                                  status="renamed"), nsc.CLAUDE_DIR)
 
-    def test_frontmatter_permission_mode_change_is_approval(self):
-        patch = "@@ -1,4 +1,4 @@\n ---\n name: x\n-permissionMode: default\n+permissionMode: bypassPermissions\n ---"
-        self.assertEqual(self.cls(patch), nsc.APPROVAL)
+    def test_any_frontmatter_byte_change_is_approval(self):
+        for head in (FM.replace(b"tools: Read", b"tools: Read, Bash"),
+                     FM.replace(b"description: d", b"description: e"),     # the cost: any byte
+                     FM.replace(b"model: sonnet\n", b"model: sonnet\nhooks: {}\n"),
+                     FM.replace(b"name: x\n", b"name: x\npermissionMode: bypassPermissions\n"),
+                     FM.replace(b"\n", b"\r\n", 2)):
+            self.assertEqual(self.cls(FM + b"body\n", head + b"body\n"), nsc.APPROVAL, head)
 
-    def test_frontmatter_allowed_tools_change_is_approval(self):
-        patch = "@@ -1,4 +1,4 @@\n ---\n name: x\n-allowed-tools: Read\n+allowed-tools: Read, Bash\n ---"
-        self.assertEqual(self.cls(patch, f=".claude/commands/c.md"), nsc.APPROVAL)
-        # quoted key, other case
-        patch = "@@ -1,3 +1,4 @@\n ---\n name: x\n+\"AllowedTools\": [Bash]\n ---"
-        self.assertEqual(self.cls(patch), nsc.APPROVAL)
+    def test_a_quote_opener_that_swallows_tools_is_approval(self):
+        # review probe: `description: "x` opens a quoted scalar that swallows
+        # the unchanged `tools: Read` line, closed by `model: sonnet"`
+        base = b"---\nname: a\ndescription: x\ntools: Read\nmodel: sonnet\n---\nbody\n"
+        head = b"---\nname: a\ndescription: \"x\ntools: Read\nmodel: sonnet\"\n---\nbody\n"
+        self.assertEqual(self.cls(base, head), nsc.APPROVAL)
 
-    def test_frontmatter_tools_change_is_approval(self):
-        patch = "@@ -1,4 +1,4 @@\n ---\n name: x\n-tools: Read, Grep\n+tools: Read, Grep, Bash\n ---"
-        self.assertEqual(self.cls(patch), nsc.APPROVAL)
-        # a list item under tools: the key line itself is not changed
-        patch = "@@ -2,4 +2,5 @@\n name: x\n tools:\n   - Read\n+  - Bash\n ---"
-        self.assertEqual(self.cls(patch), nsc.APPROVAL)
-        # every guarded key, removed
-        for k in nsc.GUARDED_KEYS:
-            patch = "@@ -1,4 +1,3 @@\n ---\n name: x\n-%s: x\n ---" % k
-            self.assertEqual(self.cls(patch), nsc.APPROVAL, k)
+    def test_a_block_scalar_opener_is_approval(self):
+        # review probe: `description: |` makes the next indented lines text
+        base = b"---\nname: a\ndescription: x\n  tools: Read\n---\nbody\n"
+        head = b"---\nname: a\ndescription: |\n  tools: Read\n---\nbody\n"
+        self.assertEqual(self.cls(base, head), nsc.APPROVAL)
+
+    def test_an_escaped_quoted_key_is_approval(self):
+        # review probe: "\x74ools" is the key `tools` once YAML reads it
+        base = b"---\nname: a\n---\nbody\n"
+        head = b"---\nname: a\n\"\\x74ools\": Bash\n---\nbody\n"
+        self.assertEqual(self.cls(base, head), nsc.APPROVAL)
+
+    def test_a_rename_in_from_docs_has_an_empty_base(self):
+        # review probe: a 0-change rename from docs/notes/x.md into .claude/agents/
+        self.put(".claude/agents/x.md", head=FM + b"body\n")
+        self.put("docs/notes/x.md", base=FM + b"body\n")
+        r = self.row(".claude/agents/x.md", "docs/notes/x.md", "renamed")
+        self.assertEqual(self.run_check(1, [r])[0], "approval .claude/agents/x.md")
+        self.assertNotIn(("docs/notes/x.md", BASE), self.reads)  # the base is empty, not read
+        # moved in with no frontmatter: body only
+        self.setUp()
+        self.put(".claude/agents/x.md", head=b"# x\nbody\n")
+        self.assertEqual(self.run_check(1, [r])[0], "claude_dir .claude/agents/x.md")
+
+    def test_frontmatter_not_on_line_1_is_approval(self):
+        # review probe: frontmatter that starts on line 2 (a blank or other line first)
+        for head in (b"\n---\ntools: Bash\n---\nbody\n", b"# t\n---\ntools: Bash\n---\nbody\n",
+                     b"\xef\xbb\xbf---\ntools: Bash\n---\nbody\n", b" \n# t\nbody\n"):
+            self.assertEqual(self.cls(b"# t\nbody\n", head), nsc.APPROVAL, head)
+        # a `---` line past the first 50 lines is body text (a rule)
+        late = b"# t\n" + b"x\n" * 60 + b"---\nmore\n"
+        self.assertEqual(self.cls(late, late + b"y\n"), nsc.CLAUDE_DIR)
+        # a block that never closes
+        self.assertEqual(self.cls(b"---\nname: a\n", b"---\nname: a\nbody\n"), nsc.APPROVAL)
+
+    def test_a_new_agent_file_is_approval_when_it_has_frontmatter(self):
+        self.assertEqual(self.cls(None, FM + b"body\n", f=".claude/agents/new.md", status="added"), nsc.APPROVAL)
+        self.assertNotIn((".claude/agents/new.md", BASE), self.reads)
+        self.setUp()
+        self.assertEqual(self.cls(None, b"# notes\n", f=".claude/agents/new.md", status="added"), nsc.CLAUDE_DIR)
+
+    def test_a_deleted_md_with_frontmatter_is_approval(self):
+        self.put(".claude/agents/x.md", base=FM + b"body\n")
+        self.assertEqual(self.run_check(1, [self.row(".claude/agents/x.md", status="removed")])[0],
+                         "approval .claude/agents/x.md")
+        self.setUp()
+        self.put(".claude/agents/x.md", base=b"# x\n")
+        self.assertEqual(self.run_check(1, [self.row(".claude/agents/x.md", status="removed")])[0],
+                         "claude_dir .claude/agents/x.md")
+
+    def test_a_read_that_fails_is_approval(self):
+        self.assertEqual(self.cls(FM, None), nsc.APPROVAL)
+        self.setUp()
+        self.assertEqual(self.cls(None, FM), nsc.APPROVAL)
+        # no base or head commit given
+        self.put(".claude/agents/x.md", base=FM, head=FM)
+        lines = [self.TREE, json.dumps(self.row(".claude/agents/x.md"))]
+        self.assertEqual(nsc.check("1", lines)[0], "approval .claude/agents/x.md")
+        self.assertEqual(nsc.check("1", lines, "", HEAD, fetch=self.fetch)[0], "approval .claude/agents/x.md")
+        # more .md files than it reads: approval, even when each would pass
+        rows = [self.row(".claude/agents/f%d.md" % i) for i in range(nsc.MAX_MD_READS + 1)]
+        for r in rows:
+            self.put(r["filename"], base=FM + b"a\n", head=FM + b"b\n")
+        self.assertEqual(self.run_check(len(rows) - 1, rows[:-1])[0].split(" ")[0], nsc.CLAUDE_DIR)
+        self.assertEqual(self.run_check(len(rows), rows)[0].split(" ")[0], nsc.APPROVAL)
+        # the frontmatter rule upgrades only: a product path stays product_code
+        self.assertEqual(nsc.classify(["pkg/x.go", ".claude/a.md"], {".claude/a.md"}), (nsc.PRODUCT, "pkg/x.go"))
+
+    def test_gh_fetch(self):
+        # a stand-in gh on PATH: prints its arguments, so no network is used
+        with tempfile.TemporaryDirectory() as d:
+            gh = os.path.join(d, "gh")
+            with open(gh, "w") as fh:
+                fh.write('#!/usr/bin/env bash\nprintf "%s|" "$@"\n')
+            os.chmod(gh, 0o700)
+            old = os.environ.get("PATH", "")
+            os.environ["PATH"] = d + os.pathsep + old
+            try:
+                out = nsc.gh_fetch(".claude/agents/a b.md", HEAD)
+                self.assertEqual(out.decode(), "api|-H|Accept: application/vnd.github.raw|"
+                                 "repos/cfg-is/cfgms/contents/.claude/agents/a%20b.md?ref=" + HEAD + "|")
+                # a ref that is not a commit sha is never asked for
+                for ref in ("main", "", None, HEAD[:39], HEAD + "0", "../x"):
+                    self.assertIsNone(nsc.gh_fetch(".claude/agents/x.md", ref), ref)
+                with open(gh, "w") as fh:
+                    fh.write("#!/usr/bin/env bash\nexit 1\n")
+                self.assertIsNone(nsc.gh_fetch(".claude/agents/x.md", HEAD))
+            finally:
+                os.environ["PATH"] = old
 
     def test_a_skill_script_file_is_approval(self):
         self.assertEqual(self.run_check(1, [self.row(".claude/skills/a/run.sh", status="added")])[0],
                          "approval .claude/skills/a/run.sh")
         self.assertEqual(self.run_check(1, [self.row(".claude/skills/a/hooks/b.sh", status="added")])[0],
                          "approval .claude/skills/a/hooks/b.sh")
-
-    def test_a_body_only_agent_change_is_claude_dir(self):
-        self.assertEqual(self.cls(self.BODY_PATCH), nsc.CLAUDE_DIR)
-        # a hunk far below a frontmatter whose close is in view
-        patch = "@@ -1,3 +1,3 @@\n ---\n-name: x\n+name: y\n ---\n@@ -40,3 +40,3 @@\n a\n-tools: b\n+tools: c"
-        self.assertEqual(self.cls(patch), nsc.CLAUDE_DIR)
-        # a file with no frontmatter at all
-        patch = "@@ -1,2 +1,2 @@\n # Title\n-tools: a\n+tools: b"
-        self.assertEqual(self.cls(patch), nsc.CLAUDE_DIR)
-        # a non-guarded frontmatter key
-        patch = "@@ -1,4 +1,4 @@\n ---\n-description: a\n+description: b\n model: x\n ---"
-        self.assertEqual(self.cls(patch), nsc.CLAUDE_DIR)
-
-    def test_frontmatter_fails_closed(self):
-        # a hunk whose place in the file is not known and that looks like a guarded key
-        self.assertEqual(self.cls("@@ -40,3 +40,3 @@\n a\n-tools: b\n+tools: c"), nsc.APPROVAL)
-        # a continuation line whose key is not in view
-        self.assertEqual(self.cls("@@ -40,2 +40,3 @@\n   - Read\n+  - Bash\n x"), nsc.APPROVAL)
-        # a delimiter added or removed where the frontmatter may be
-        self.assertEqual(self.cls("@@ -1,3 +1,2 @@\n ---\n-name: x\n----"), nsc.APPROVAL)
-        self.assertEqual(self.cls("@@ -1,2 +1,3 @@\n+---\n name: x\n body"), nsc.APPROVAL)
-        # YAML forms this check does not follow
-        self.assertEqual(self.cls("@@ -1,3 +1,4 @@\n ---\n name: x\n+<<: *base\n ---"), nsc.APPROVAL)
-        self.assertEqual(self.cls("@@ -1,3 +1,4 @@\n ---\n name: x\n+? hooks\n ---"), nsc.APPROVAL)
-        # no patch (GitHub leaves it out for a large diff), an empty one, or one that cannot be read
-        r = {"filename": ".claude/agents/x.md", "previous_filename": None, "status": "modified"}
-        self.assertEqual(self.run_check(1, [r])[0], "approval .claude/agents/x.md")
-        for bad in ("", "not a diff", "+tools: x", 5):
-            r["patch"] = bad
-            self.assertEqual(self.run_check(1, [r])[0], "approval .claude/agents/x.md", repr(bad))
-        # a pure rename with 0 changes has no patch and changes no content
-        r = {"filename": ".claude/agents/y.md", "previous_filename": ".claude/agents/x.md",
-             "status": "renamed", "changes": 0}
-        self.assertEqual(self.run_check(1, [r])[0], "claude_dir .claude/agents/x.md")
-        r["changes"] = 3
-        self.assertEqual(self.run_check(1, [r])[0], "approval .claude/agents/x.md")
-        # the frontmatter rule upgrades only: a product path stays product_code
-        self.assertEqual(nsc.classify(["pkg/x.go", ".claude/a.md"], {".claude/a.md"}), (nsc.PRODUCT, "pkg/x.go"))
+        self.assertEqual(self.reads, [])  # paths alone decide these
 
     def test_fail_closed(self):
         self.assertEqual(self.run_check(2, [self.row("docs/a.md")]), ["unknown"])

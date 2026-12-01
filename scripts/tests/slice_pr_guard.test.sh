@@ -68,16 +68,22 @@ case "$*" in
   "pr view"*"--jq .body"*)        printf '%s\n' "the claim" ;;
   "pr view"*"--json labels"*)     printf '%s\n' "${GH_LABELS:-}" ;;
   # the class reads of a no-story PR: GH_NS_FILES is "<file>|<old>|<status>"
-  # rows separated by spaces; the tree has the .claude/tooling gitlink. Each
-  # row carries GH_NS_PATCH (JSON string text; default: a body-only change
-  # below the frontmatter).
+  # rows separated by spaces; the tree has the .claude/tooling gitlink.
   "api repos/cfg-is/cfgms/pulls/7 --jq .changed_files") printf '%s\n' "$(wc -w <<< "$GH_NS_FILES")" ;;
   "api repos/cfg-is/cfgms/pulls/7/files"*)
     for r in $GH_NS_FILES; do
       IFS='|' read -r f o st <<< "$r"
-      printf '{"filename":"%s","previous_filename":%s,"status":"%s","patch":"%s"}\n' "$f" "$([[ -n "$o" ]] && printf '"%s"' "$o" || echo null)" "$st" \
-        "${GH_NS_PATCH:-@@ -1,4 +1,4 @@\\n ---\\n name: x\\n ---\\n-old body\\n+new body}"
+      printf '{"filename":"%s","previous_filename":%s,"status":"%s"}\n' "$f" "$([[ -n "$o" ]] && printf '"%s"' "$o" || echo null)" "$st"
     done ;;
+  # a .md file's full text (raw): GH_MD_BASE at the base commit (1111...),
+  # GH_MD_HEAD at any other; default: the same frontmatter, another body.
+  # "missing" fails the read.
+  "api -H Accept: application/vnd.github.raw repos/cfg-is/cfgms/contents/"*"?ref=1111111111111111111111111111111111111111")
+    [[ "${GH_MD_BASE:-}" == missing ]] && exit 1
+    printf '%b' "${GH_MD_BASE:----\\nname: x\\n---\\nold body\\n}" ;;
+  "api -H Accept: application/vnd.github.raw repos/cfg-is/cfgms/contents/"*)
+    [[ "${GH_MD_HEAD:-}" == missing ]] && exit 1
+    printf '%b' "${GH_MD_HEAD:----\\nname: x\\n---\\nnew body\\n}" ;;
   "api repos/cfg-is/cfgms/git/trees/"*) printf '{"truncated":false,"tree":[{"path":".claude/tooling","mode":"160000"}]}\n' ;;
   # the tooling pointer check: old/new gitlink commits, .gitmodules, compares
   "api repos/cfg-is/cfgms/contents/.claude/tooling?ref=1111111111111111111111111111111111111111"*) printf '%s\n' 2222222222222222222222222222222222222222 ;;
@@ -114,7 +120,7 @@ run() {  # run <branch> <command...>   (stdout+stderr in $out, exit code in $rc,
   local branch="$1"; shift
   : > "$SANDBOX/gh.log"
   rc=0
-  out=$(GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_NS_PATCH="${GH_NS_PATCH:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
+  out=$(GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
         PATH="$SANDBOX/bin:$PATH" HOME="$SANDBOX/home" \
         CFGMS_REVIEW_RECORD_DIR="$RECORDS" CFGMS_REVIEW_RECORD_DOCKER="$SANDBOX/bin/docker-none" \
         CFGMS_TEST_DISPATCH="$SANDBOX/bin/dispatch-stub" \
@@ -233,17 +239,19 @@ for ap in docs/product/vision.md docs/architecture/decisions/031-x.md .claude/se
   run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
   check "approval class ($ap), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (${ap})"
 done
-# an agent .md whose frontmatter change sets a guarded key, or whose patch
-# GitHub left out: approval
-for p in '@@ -1,4 +1,4 @@\n ---\n name: x\n-tools: Read\n+tools: Read, Bash\n ---' \
-         '@@ -1,3 +1,4 @@\n ---\n name: x\n+permissionMode: bypassPermissions\n ---' \
-         'x'; do
+# an agent .md whose frontmatter block differs between base and head, or
+# that cannot be read: approval
+for h in '---\nname: x\ntools: Read, Bash\n---\nnew body\n' '---\nname: y\n---\nnew body\n' missing; do
   GH_NS_FILES=".claude/agents/x.md||modified"
-  GH_NS_PATCH="$p"
+  GH_MD_HEAD="$h"
   run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
-  check "approval class (frontmatter: ${p:0:40}), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (.claude/agents/x.md)"
+  check "approval class (head ${h:0:24}), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (.claude/agents/x.md)"
 done
-GH_NS_PATCH=""
+GH_MD_HEAD=""
+# a new agent file with frontmatter: approval
+GH_NS_FILES=".claude/agents/new.md||added"
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "approval class (a new agent file), no release: refused" "$out" "ENQUEUE_REFUSED:7:no_story_needs_human_release (.claude/agents/new.md)"
 GH_NS_FILES="docs/a.md|.claude/settings.json|renamed"
 run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
 check "a rename out of .claude/settings.json counts the old name: refused" "$out" "no_story_needs_human_release (.claude/settings.json)"

@@ -486,6 +486,12 @@ cat > "$CONFLICT_STUB_DIR/gh" <<'STUB'
 # no baseRefOid field); answered before the per-argument loop, whose pulls/<n>
 # case answers changed_files.
 [[ "$1 $2" == api\ repos/cfg-is/cfgms/pulls/[0-9]* && "$*" == *"--jq .base.sha"* ]] && { echo "${GH_BASE_SHA:-}"; exit 0; }
+# A .md file's full text (raw contents, read by no_story_class.py): the same
+# frontmatter at the base and the head, another body.
+if [[ "$1 $2" == "api -H" && "$3" == *vnd.github.raw* && "$4" == repos/cfg-is/cfgms/contents/* ]]; then
+  if [[ "$4" == *"?ref=${GH_BASE_SHA:-none}" ]]; then printf -- '---\nname: x\n---\nold\n'; else printf -- '---\nname: x\n---\nnew\n'; fi
+  exit 0
+fi
 for a in "$@"; do
   case "$a" in
     *collaborators*permission*) echo admin; exit 0 ;;
@@ -502,9 +508,7 @@ for a in "$@"; do
 for l in open(sys.argv[1]).read().split("\n"):
     if l:
         f, o, st = l.split("\t")
-        # a body-only change below the frontmatter (no_story_class.py reads it)
-        print(json.dumps({"filename": f, "previous_filename": o or None, "status": st,
-                          "patch": "@@ -1,4 +1,4 @@\n ---\n name: x\n ---\n-old\n+new"}))' "$GH_FILES_LIST"; exit 0 ;;
+        print(json.dumps({"filename": f, "previous_filename": o or None, "status": st}))' "$GH_FILES_LIST"; exit 0 ;;
     repos/cfg-is/cfgms/pulls/[0-9]*) [[ -n "${GH_FILES_COUNT:-}" ]] || exit 1; echo "$GH_FILES_COUNT"; exit 0 ;;
     */git/trees/*) [[ -n "${GH_TREE:-}" ]] || exit 1
       python3 -c 'import json, sys

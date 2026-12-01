@@ -53,18 +53,22 @@ in it cannot change what agents run or what the founder decided. One function,
   cannot change a hook, a setting, an agent definition, a command, the tools,
   an ADR, product intent or a development procedure. It does not guarantee that no agent reads the file: other docs
   (for example `docs/architecture/`) can still be reference material.
-- **claude_dir**: the `.claude/tooling` pointer and `.md` files under
-  `.claude/` (agent definitions, commands, skill instructions), with or
-  without auto paths. Both conditions must hold: (a) every changed path under
-  `.claude/` other than the `.claude/tooling` gitlink is a `.md` file that is
-  under no `hooks/` folder at any depth; (b) no added or removed line in the
-  YAML frontmatter (between the leading `---` lines) of a `.claude/**/*.md`
-  file sets one of these keys: `hooks`, `permissionMode`, `allowed-tools`,
-  `allowedTools`, `tools`, `disallowedTools`, `disallowed-tools`,
-  `mcpServers`. The check reads each file's patch from GitHub. When the patch
-  is missing (GitHub leaves it out for a large diff) or a changed line may sit
-  in the frontmatter and cannot be shown to be harmless, the PR is approval
-  (fail closed). It merges with no person after **two independent clean agent
+- **claude_dir**: the `.claude/tooling` pointer and body-only changes to
+  `.md` files under `.claude/` (agent definitions, commands, skill
+  instructions), with or without auto paths. Both conditions must hold: (a)
+  every changed path under `.claude/` other than the `.claude/tooling`
+  gitlink is a `.md` file that is under no `hooks/` folder at any depth; (b)
+  the frontmatter block of each such file is the same, byte for byte, at the
+  PR's base commit and its head. The frontmatter (`tools`, `hooks`,
+  `permissionMode` and the other keys that bound what an agent may run) is
+  compared, not parsed, so any frontmatter edit, a description edit too, is
+  approval. The block runs from line 1, exactly `---`, to the next line that
+  is exactly `---`. A file that starts with a BOM or a blank line, or has a
+  `---` line in its first 50 lines without starting with one, is approval. An
+  added file, or one renamed in from outside `.claude/`, has an empty base:
+  any frontmatter in it is approval. A deleted file with frontmatter is
+  approval. The check reads each file in full from GitHub at the base and the
+  head; a read that fails is approval (fail closed). It merges with no person after **two independent clean agent
   reviews of the same head**, counted from host records that no container can
   write (see "Two clean reviews" below). A FAIL of that head blocks it until a
   new commit.
@@ -73,7 +77,7 @@ in it cannot change what agents run or what the founder decided. One function,
   `.claude/skills/a/hooks/b.sh`), any file under a `hooks/` folder at any
   depth, the permission settings (a path segment `settings.json` or
   `settings.local.json`, at any depth), and a `.md` file whose frontmatter
-  change sets one of the keys above. Also ADRs
+  block changed, is unclear or cannot be read (above). Also ADRs
   (`docs/architecture/decisions/`), product intent (`docs/product/`) and
   development procedures (`docs/development/`). The settings, hooks, scripts
   and frontmatter limits decide what agents may run, so an agent that changes

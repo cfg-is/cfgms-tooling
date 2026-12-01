@@ -3707,7 +3707,7 @@ def _no_story_review_rec(pr, in_queue):
     class (no_story_class.py, from the PR's paths) decides who may let it
     merge: auto, the agent review; claude_dir (the tooling pointer and `.md`
     files under `.claude/` outside any `hooks/` folder; the frontmatter check
-    needs the patch, so review-pr and enqueue decide it), two clean reviews of the
+    needs the full files, so review-pr and enqueue decide it), two clean reviews of the
     head from two review runs, read from the host's records
     (review_record.py): with one, the next review is recommended, with two,
     the enqueue; approval (anything else under `.claude/`: settings, `hooks/`
