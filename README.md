@@ -323,6 +323,74 @@ All three refuse, before any network call:
 A body can still @mention users and cross-reference issues; the Tech Lead's
 body rules cover that.
 
+## ADR publish
+
+The founder approves an ADR's text with Reeve. Reeve puts the text, word for
+word, in a cfgms issue, in one marked block (below). A person runs
+`scripts/adr-publish.sh <issue>` on the host. It copies the text to the path
+in the block, byte for byte, and opens the pull request. No agent writes or
+changes the text, and no owner run is started.
+
+### ADR publish block
+
+One block per issue. The start line, the text, the end line, each marker on a
+line of its own and exactly as shown (no spaces before or after, LF line
+ends):
+
+```text
+<!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" -->
+# ADR-NNN: <title>
+
+<the approved text, word for word>
+<!-- adr-publish end -->
+```
+
+- The path is `docs/architecture/decisions/` + three digits + `-` + lowercase
+  ASCII words (`a-z`, `0-9`) joined by single `-` + `.md`; at most 120
+  characters. The file must not exist on develop, and no other ADR may have
+  the same number.
+- To change an ADR that exists, the start line ends in ` replace`:
+  `<!-- adr-publish begin path="docs/architecture/decisions/NNN-<slug>.md" replace -->`.
+  The file must then exist on develop.
+- The text is every line between the two marker lines. The file gets those
+  lines, each ending in LF (so the file ends in one LF). Its first line is
+  `# ADR-NNN: <title>`, with the NNN of the path.
+- The text is valid UTF-8 with no control character other than tab and LF
+  (no CR), no bidirectional control character and no byte order mark.
+- No other line of the body contains `<!-- adr-publish`.
+- The issue is filed by Reeve (its GitHub App, GraphQL `author` Bot
+  `cfg-reeve`) and locked. Every edit of the body is by Reeve's App too: one
+  edit by any other account refuses the issue. To change the text, Reeve
+  edits the body (or files a new issue); a person never edits it.
+- The issue body can hold other text around the block; only the block is
+  copied. GitHub keeps an issue body under 65536 characters.
+
+### What it does
+
+`adr-publish.sh <issue>` (refused when `CFGMS_AUTONOMOUS` is set) checks the
+rules above, makes a fresh clone of develop (`gh repo clone`, a temporary
+folder), writes the text, commits `docs: add ADR NNN <title> (Issue #N)`
+(`replace` for a replace block), pushes branch `adr/issue-<N>` and opens a
+pull request to develop whose body gives the text's sha256. When a pull
+request from that branch (any state) or the branch exists, it says so and
+changes nothing.
+
+The commit and the body say `Refs #N`, not `Fixes #N`: GitHub links a closing
+keyword in a body or a commit message, and a pull request that closes an
+issue takes the story path, where an agent's PASS enqueues it. With no closing
+reference the pull request is a no-story pull request of class approval (an
+ADR): a person reads and merges it. Close the issue by hand after the merge.
+
+`adr-publish.sh verify <pr> [--head <sha>]` is the check that the pull
+request's text equals the issue's text: one file, the block's path, its bytes
+at the head equal to the block, no closing reference, branch `adr/issue-<N>`
+of cfg-is/cfgms, base develop, and the issue still passes the author, edit and
+lock rules. It prints `ADR_VERIFY:PASS ...` or `ADR_VERIFY:FAIL:<reason> ...`.
+`agent-dispatch.sh review-pr` runs it on the host for a pull request from an
+`adr/issue-<N>` branch and puts the line in the review prompt; the reviewer
+reports it in the verdict comment. Such a pull request must be class approval,
+or review-pr refuses it (`adr_branch_not_adr_class`).
+
 ## Tests
 
 From a cfgms checkout:

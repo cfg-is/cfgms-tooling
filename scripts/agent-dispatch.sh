@@ -1393,6 +1393,20 @@ _no_story_class_of() {
   printf '%s\n' "$@" | python3 "$(dirname "${BASH_SOURCE[0]}")/no_story_class.py"
 }
 
+# _adr_verify_line <pr_num> <head_sha>
+#   The byte check of a pull request that adr-publish.sh opened (branch
+#   adr/issue-<N>): adr_publish.py verify, run here on the host, bound to the
+#   reviewed head. Prints one line that starts with ADR_VERIFY:PASS or
+#   ADR_VERIFY:FAIL: (anything else, or no output, is a FAIL).
+_adr_verify_line() {
+  local line
+  line=$(python3 "$(dirname "${BASH_SOURCE[0]}")/adr_publish.py" verify "$1" --head "$2" 2>/dev/null </dev/null | tail -n 1 || true)
+  case "$line" in
+    ADR_VERIFY:PASS\ *|ADR_VERIFY:FAIL:*) printf '%s\n' "${line//\`/?}" ;;
+    *) echo "ADR_VERIFY:FAIL:no_result" ;;
+  esac
+}
+
 # _no_story_files_check <pr_num> <head_sha>
 #   The class of what a no-story PR changes, read from GitHub, fail closed.
 #   Prints one line: "auto <path>", "approval <path>", "product_code <path>",
@@ -2572,7 +2586,11 @@ Commands:
                                             hooks/ folders, non-.md files, a changed frontmatter block; those
                                             three docs folders): PASS waits for a person
                                             (a release by another account, or the owner merges
-                                            it in GitHub); else
+                                            it in GitHub); a PR from an adr/issue-<N> branch
+                                            (adr-publish.sh) must be approval (else
+                                            REVIEW_REFUSED adr_branch_not_adr_class) and its
+                                            prompt carries the host's adr-publish.sh verify line;
+                                            else
                                             REVIEW_REFUSED no_story_draft / no_story_product_code /
                                             no_story_bad_mode / no_story_files_unknown /
                                             tooling_pointer_not_on_main / tooling_pointer_not_forward;
@@ -3954,6 +3972,7 @@ PYEOF
     fi
     nostory_approval=""
     nostory_claude_dir=""
+    adr_verify_line=""
     review_run_id=""
     review_outbox=""
     case "$resolution" in
@@ -4005,6 +4024,15 @@ PYEOF
           "bad_mode "*) _emit_review_refused "$pr_num" "no_story_bad_mode (${nostory_files#bad_mode })" ;;
           *) _emit_review_refused "$pr_num" "no_story_files_unknown" ;;
         esac
+        # A pull request that adr-publish.sh opened: an ADR copied from a
+        # Reeve issue. It must be class approval (a person's release); the
+        # host checks the copy byte for byte and the reviewer reports it.
+        if [[ "$pr_branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
+          if [[ -z "$nostory_approval" ]]; then
+            _emit_review_refused "$pr_num" "adr_branch_not_adr_class"
+          fi
+          adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review")
+        fi
         if [[ "$nostory_check" == *$'\n'"tooling=yes" ]]; then
           # The base commit comes from the REST API: `gh pr view --json baseRefOid`
           # does not exist in older gh releases (2.45), and an unknown field makes
@@ -4257,6 +4285,22 @@ count: the pipeline reads only this file.
   with another GitHub account applies \`human-reviewed:ok\` and approves head
   \`${pr_head_review}\` (the pipeline then enqueues that commit), or the
   repository owner merges it in GitHub after reading it."
+        if [[ -n "$adr_verify_line" ]]; then
+          nostory_class_text="${nostory_class_text}
+
+This pull request comes from \`adr-publish.sh\` (branch \`${pr_branch}\`): it must
+copy the approved ADR text of the issue it names, byte for byte, and change
+nothing else. The host ran the byte check (\`adr-publish.sh verify\`) on head
+\`${pr_head_review}\` before this review. Its result:
+
+    ${adr_verify_line}
+
+Put that line, as it is, in your verdict comment under a line \`ADR copy check:\`.
+A result that does not start with \`ADR_VERIFY:PASS\` is a finding. Do not run
+the check yourself. Do not ask for changes to the ADR text in this pull request:
+the founder approved it, and a change goes through a new issue text. Concerns
+about the text go in the comment as notes for the founder."
+        fi
       else
         nostory_class_text="Its class is AUTO: only \`docs/\` outside ADRs, product intent and \`docs/development/\`. A PASS enqueues it."
         nostory_pass_text="- **PASS (zero findings)**: after the PASS comment is posted, enqueue with
@@ -5739,6 +5783,13 @@ for r in runs:
     # Hidden test hook: the class of a no-story PR with these paths.
     [[ $# -ge 1 ]] || { echo "_test-no-story-class requires <path>..."; exit 1; }
     _no_story_class_of "$@"
+    ;;
+
+  _test-adr-verify-line)
+    # Hidden test hook: the line review-pr puts in the prompt of an
+    # adr/issue-<N> pull request (gh is the caller's PATH).
+    [[ $# -eq 2 ]] || { echo "_test-adr-verify-line requires <pr> <head>"; exit 1; }
+    _adr_verify_line "$1" "$2"
     ;;
 
   _test-classify-container-state)
