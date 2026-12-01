@@ -57,8 +57,18 @@ with open(state_file) as f:
 with open(os.environ["FAKE_GH_LOG"], "a") as f:
     f.write(json.dumps(sys.argv[1:]) + "\n")
 a = sys.argv[1:]
+jqf = None
+if "--jq" in a:
+    i = a.index("--jq")
+    jqf = a[i + 1]
+    a = a[:i] + a[i + 2:]
+a = [x for x in a if x != "--paginate"]
 def out(obj):
-    sys.stdout.write(json.dumps(obj)); sys.exit(0)
+    text = json.dumps(obj)
+    if jqf is not None:
+        r = subprocess.run(["jq", "-r", jqf], input=text, capture_output=True, text=True)
+        sys.stdout.write(r.stdout); sys.exit(r.returncode)
+    sys.stdout.write(text); sys.exit(0)
 if st.get("broken"):
     sys.exit(1)
 if a[:2] == ["api", "graphql"]:
@@ -79,18 +89,54 @@ if a[:2] == ["repo", "clone"]:
     sys.exit(r.returncode)
 if a[0] == "api":
     url = a[-1]
-    if url.endswith("/files?per_page=100"):
+    R = st["remote"]
+    def git(*args, text=True):
+        return subprocess.run(["git", "-C", R] + list(args), capture_output=True, text=text)
+    if url == "user":
+        out(st.get("user", {"login": "founder-a", "id": 42}))
+    if url.endswith("/files?per_page=100") or url.endswith("/files"):
         out(st.get("files", []))
-    if "/contents/" in url:
-        path, ref = url.split("/contents/", 1)[1].split("?ref=")
-        ls = subprocess.run(["git", "-C", st["remote"], "ls-tree", ref, "--", path],
-                            capture_output=True, text=True).stdout.split()
-        if not ls:
+    if url.endswith("/commits?per_page=100"):
+        out(st.get("commits", []))
+    if "/compare/" in url:
+        base, head = url.split("/compare/", 1)[1].split("...")
+        mb = git("merge-base", base, head).stdout.strip()
+        if not mb:
             sys.exit(1)
-        mode, _, obj = ls[0], ls[1], ls[2]
-        data = subprocess.run(["git", "-C", st["remote"], "cat-file", "blob", obj], capture_output=True).stdout
-        kind = {"120000": "symlink"}.get(mode, "file")
-        out({"type": kind, "encoding": "base64", "content": base64.encodebytes(data).decode()})
+        out({"merge_base_commit": {"sha": mb}})
+    if "/git/trees/" in url:
+        ref = url.split("/git/trees/", 1)[1]
+        r = git("ls-tree", "-z", ref)
+        if r.returncode != 0:
+            sys.exit(1)
+        tree = []
+        for row in r.stdout.split("\0"):
+            if row:
+                meta, path = row.split("\t", 1)
+                mode, kind, sha = meta.split()
+                tree.append({"path": path, "mode": mode, "type": kind, "sha": sha})
+        out({"sha": ref, "tree": tree, "truncated": False})
+    if "/git/blobs/" in url:
+        sha = url.split("/git/blobs/", 1)[1]
+        r = git("cat-file", "blob", sha, text=False)
+        if r.returncode != 0:
+            sys.exit(1)
+        out({"sha": sha, "encoding": "base64", "content": base64.encodebytes(r.stdout).decode()})
+    if "/contents/" in url:
+        # GitHub's contents API follows a symbolic link to a file in the
+        # repository and answers type "file" with the target's bytes.
+        path, ref = url.split("/contents/", 1)[1].split("?ref=")
+        for _ in range(5):
+            ls = git("ls-tree", ref, "--", path).stdout.split()
+            if not ls:
+                sys.exit(1)
+            mode, obj = ls[0], ls[2]
+            if mode != "120000":
+                break
+            target = git("cat-file", "blob", obj).stdout
+            path = os.path.normpath(os.path.join(os.path.dirname(path), target))
+        data = git("cat-file", "blob", obj, text=False).stdout
+        out({"type": "file", "encoding": "base64", "content": base64.encodebytes(data).decode()})
     if "/pulls/" in url:
         out(st.get("pr"))
 sys.exit(1)
@@ -250,11 +296,21 @@ class Block(unittest.TestCase):
 
     def test_control_characters(self):
         for ch in ("\r", "\x00", "\x1b", "\x07", "\x7f", "\x85", "\x0b", "\x0c"):
-            self.refused(body_with(text="# ADR-038: X\nbad" + ch + "here\n"), "control_character")
+            self.refused(body_with(text="# ADR-038: X\nbad" + ch + "here\n"), "refused_character")
 
-    def test_bidi_and_bom(self):
-        for ch in ("‮", "⁦", "‏", "﻿", "؜"):
-            self.refused(body_with(text="# ADR-038: X\nbad" + ch + "here\n"), "bidi_or_bom_character")
+    def test_format_separator_private_and_unassigned_characters(self):
+        # Cf (bidi controls, zero-width, BOM, soft hyphen, tag characters),
+        # Zl, Zp, Co, Cn
+        for cp in (0x202E, 0x2066, 0x200F, 0xFEFF, 0x061C, 0x200B, 0x200D, 0x00AD, 0xE0041,
+                   0x2028, 0x2029, 0xE000, 0xF8FF, 0x10FFFD, 0x0378, 0xFFFF):
+            self.refused(body_with(text="# ADR-038: X\nbad" + chr(cp) + "here\n"), "refused_character")
+
+    def test_title_with_a_closing_keyword(self):
+        for title in ("Fixes #12", "fix #1 in x", "Closes: #3", "RESOLVED #4", "closed acme/x#5",
+                      "see resolve https://github.com/cfg-is/cfgms/issues/6", "a (fixes #7)"):
+            self.refused(body_with(text="# ADR-038: %s\n" % title), "title_closing_keyword")
+        for title in ("Fixed size buffers", "Prefixes #12", "Closest match", "fix: no number"):
+            ap.parse_block(body_with(text="# ADR-038: %s\n" % title))
 
     def test_not_utf8(self):
         self.refused(body_with(text="# ADR-038: X\n\ud800\n"), "not_utf8")
@@ -333,6 +389,40 @@ class Publish(Base):
         for kw in ("fix", "fixes", "fixed", "close", "closes", "closed", "resolve", "resolves", "resolved"):
             self.assertNotIn(kw + " #", (body + msg).lower(), kw)
 
+    def test_commit_is_by_the_token_account(self):
+        self.assertEqual(self.run_cli("7")[0], 0)
+        who = self.git("-C", self.remote, "log", "-1", "--format=%an <%ae>|%cn <%ce>", "adr/issue-7").decode().strip()
+        self.assertEqual(who, "founder-a <42+founder-a@users.noreply.github.com>|"
+                              "founder-a <42+founder-a@users.noreply.github.com>")
+        parent = self.git("-C", self.remote, "rev-parse", "adr/issue-7^").decode().strip()
+        self.assertEqual(parent, self.git("-C", self.remote, "rev-parse", "develop").decode().strip())
+
+    def test_folder_on_the_way_is_a_link(self):
+        # docs/architecture is a symbolic link to a real folder that holds decisions/
+        self.git("mv", "docs/architecture", "other-arch", cwd=self.seed)
+        os.symlink("../other-arch", os.path.join(self.seed, "docs/architecture"))
+        self.git("add", "docs/architecture", cwd=self.seed)
+        self.git("commit", "-q", "-m", "link", cwd=self.seed)
+        self.git("push", "-q", self.remote, "develop", cwd=self.seed)
+        rc, out, _ = self.run_cli("7")
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith("ADR_PUBLISH:refused:adr_folder_not_a_folder"), out)
+        self.assertFalse(self.remote_has_branch("adr/issue-7"))
+
+    def test_write_does_not_follow_a_link(self):
+        target = os.path.join(self.tmp, "target.md")
+        with open(target, "wb") as f:
+            f.write(b"keep\n")
+        link = os.path.join(self.tmp, "link.md")
+        os.symlink(target, link)
+        with self.assertRaises(OSError):
+            ap.write_new_bytes(link, b"new\n")
+        with open(target, "rb") as f:
+            self.assertEqual(f.read(), b"keep\n")
+        ap.write_new_bytes(os.path.join(self.tmp, "plain.md"), b"x\n")
+        with open(os.path.join(self.tmp, "plain.md"), "rb") as f:
+            self.assertEqual(f.read(), b"x\n")
+
     def test_shell_wrapper_runs_it(self):
         rc, out, _ = self.run_cli("7", script=SH)
         self.assertEqual(rc, 0, out)
@@ -354,7 +444,8 @@ class Publish(Base):
                  (issue_with(editor=FOUNDER), "last_editor_not_reeve"),
                  (issue_with(edits=[REEVE, FOUNDER]), "edit_by_other_than_reeve"),
                  (issue_with(body="no block"), "no_block"),
-                 (issue_with(body=body_with(text="# ADR-038: X\r\n")), "control_character"),
+                 (issue_with(body=body_with(text="# ADR-038: X\r\n")), "refused_character"),
+                 (issue_with(body=body_with(text="# ADR-038: Fixes #7\n")), "title_closing_keyword"),
                  (None, "issue_not_found")]
         for issue, reason in cases:
             self.state["issue"] = issue
@@ -464,7 +555,55 @@ class PRBase(Base):
         self.state["pr"] = {"head": {"ref": ref, "sha": sha, "repo": {"full_name": repo}}, "base": {"ref": base}}
         self.state["files"] = rows
         self.state["closing"] = 0
+        self.state["commits"] = self.commits_of(sha)
         self.sha = sha
+
+    def commits_of(self, sha):
+        """The PR's commits as GitHub lists them: login from the noreply address."""
+        logins = {"42+founder-a@users.noreply.github.com": "founder-a",
+                  "7+someone@users.noreply.github.com": "someone"}
+        out = []
+        for c in self.git("-C", self.remote, "rev-list", "--reverse", "develop.." + sha).decode().split():
+            fmt = self.git("-C", self.remote, "show", "-s", "--format=%ae%x00%ce%x00%P%x00%B", c).decode()
+            ae, ce, parents, msg = fmt.split("\0", 3)
+            out.append({"sha": c, "author": {"login": logins[ae]} if ae in logins else None,
+                        "committer": {"login": logins[ce]} if ce in logins else None,
+                        "commit": {"message": msg},
+                        "parents": [{"sha": x} for x in parents.split()]})
+        return out
+
+    TOKEN = {"GIT_AUTHOR_NAME": "founder-a", "GIT_AUTHOR_EMAIL": "42+founder-a@users.noreply.github.com",
+             "GIT_COMMITTER_NAME": "founder-a", "GIT_COMMITTER_EMAIL": "42+founder-a@users.noreply.github.com"}
+
+    def make_branch(self, files, ident=None, message="docs: add ADR 038 x (Issue #7)\n\nRefs #7\n",
+                    remove=(), links=None):
+        """adr/issue-7 as ONE commit on develop: `files` {path: bytes},
+        `links` {path: target}; by the token account unless `ident`."""
+        work = os.path.join(self.tmp, "mb")
+        shutil.rmtree(work, ignore_errors=True)
+        self.git("clone", "-q", "-b", "develop", "file://" + self.remote, work)
+        for path in remove:
+            self.git("rm", "-q", path, cwd=work)
+        for path, data in files.items():
+            full = os.path.join(work, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(data)
+            self.git("add", path, cwd=work)
+        for path, target in (links or {}).items():
+            full = os.path.join(work, path)
+            if os.path.lexists(full):
+                os.remove(full)
+            os.symlink(target, full)
+            self.git("add", path, cwd=work)
+        env = dict(self.env)
+        env.update(ident or self.TOKEN)
+        subprocess.run(["git", "commit", "-q", "-m", message], cwd=work, env=env, check=True,
+                       capture_output=True, timeout=60)
+        if self.remote_has_branch("adr/issue-7"):
+            self.git("push", "-q", "origin", ":adr/issue-7", cwd=work)
+        self.git("push", "-q", "origin", "HEAD:refs/heads/adr/issue-7", cwd=work)
+        self.set_pr()
 
     def push_to_branch(self, path, content, remove=None):
         work = os.path.join(self.tmp, "w2")
@@ -510,19 +649,21 @@ class Verify(PRBase):
         self.assertEqual(self.verify()[0], 0)
 
     def test_one_byte_differs(self):
-        self.published()
-        self.push_to_branch(PATH_OK, TEXT_OK.encode() + b"\n")
+        self.make_branch({PATH_OK: TEXT_OK.encode() + b"\n"})
         self.failed("content_differs")
 
     def test_trailing_newline_dropped_differs(self):
-        self.published()
-        self.push_to_branch(PATH_OK, TEXT_OK.encode()[:-1])
+        self.make_branch({PATH_OK: TEXT_OK.encode()[:-1]})
         self.failed("content_differs")
 
     def test_crlf_differs(self):
-        self.published()
-        self.push_to_branch(PATH_OK, TEXT_OK.replace("\n", "\r\n").encode())
+        self.make_branch({PATH_OK: TEXT_OK.replace("\n", "\r\n").encode()})
         self.failed("content_differs")
+
+    def test_hand_made_single_commit_passes(self):
+        # the rules are on the commit, not on who ran the script
+        self.make_branch({PATH_OK: TEXT_OK.encode()})
+        self.assertEqual(self.verify()[0], 0)
 
     def test_issue_text_changed_after_publish(self):
         self.published()
@@ -530,13 +671,11 @@ class Verify(PRBase):
         self.failed("content_differs")
 
     def test_second_file(self):
-        self.published()
-        self.push_to_branch("docs/architecture/decisions/README.md", b"x\n")
+        self.make_branch({PATH_OK: TEXT_OK.encode(), "docs/architecture/decisions/README.md": b"x\n"})
         self.failed("not_exactly_one_file")
 
     def test_wrong_path(self):
-        self.published()
-        self.push_to_branch("docs/architecture/decisions/038-other.md", TEXT_OK.encode(), remove=PATH_OK)
+        self.make_branch({"docs/architecture/decisions/038-other.md": TEXT_OK.encode()})
         self.failed("wrong_file")
 
     def test_rename_refused(self):
@@ -552,16 +691,105 @@ class Verify(PRBase):
         self.failed("wrong_status")
 
     def test_symlink_at_head(self):
-        self.published()
-        work = os.path.join(self.tmp, "w3")
-        self.git("clone", "-q", "-b", "adr/issue-7", "file://" + self.remote, work)
-        os.remove(os.path.join(work, PATH_OK))
-        os.symlink("001-old.md", os.path.join(work, PATH_OK))
-        self.git("add", PATH_OK, cwd=work)
-        self.git("commit", "-q", "-m", "link", cwd=work)
-        self.git("push", "-q", "origin", "adr/issue-7", cwd=work)
+        self.make_branch({}, links={PATH_OK: "001-old.md"})
+        self.failed("target_not_regular_file")
+
+    def test_symlink_to_a_file_with_the_same_bytes(self):
+        # GitHub's contents API follows the link and gives the target's bytes,
+        # equal to the block; the trees API gives mode 120000.
+        self.seed_commit("docs/other/copy.md", TEXT_OK)
+        self.make_branch({}, links={PATH_OK: "../../other/copy.md"})
+        self.assertEqual(len(self.state["files"]), 1)
+        self.failed("target_not_regular_file")
+
+    def test_executable_file(self):
+        self.make_branch({PATH_OK: TEXT_OK.encode()})
+        work = os.path.join(self.tmp, "mb")
+        self.git("update-index", "--chmod=+x", PATH_OK, cwd=work)
+        env = dict(self.env)
+        env.update(self.TOKEN)
+        subprocess.run(["git", "commit", "-q", "--amend", "--no-edit"], cwd=work, env=env, check=True,
+                       capture_output=True, timeout=60)
+        self.git("push", "-q", "origin", ":adr/issue-7", cwd=work)
+        self.git("push", "-q", "origin", "HEAD:refs/heads/adr/issue-7", cwd=work)
         self.set_pr()
-        self.failed("content_not_a_file")
+        self.failed("target_not_regular_file")
+
+    def test_two_commits(self):
+        self.published()
+        self.push_to_branch(PATH_OK, TEXT_OK.encode())  # same bytes, a second commit
+        self.failed("not_one_commit")
+
+    def test_commit_by_another_account(self):
+        other = {"GIT_AUTHOR_NAME": "someone", "GIT_AUTHOR_EMAIL": "7+someone@users.noreply.github.com",
+                 "GIT_COMMITTER_NAME": "someone", "GIT_COMMITTER_EMAIL": "7+someone@users.noreply.github.com"}
+        self.make_branch({PATH_OK: TEXT_OK.encode()}, ident=other)
+        self.failed("commit_not_token_account")
+        mixed = dict(self.TOKEN, GIT_COMMITTER_EMAIL="7+someone@users.noreply.github.com")
+        self.make_branch({PATH_OK: TEXT_OK.encode()}, ident=mixed)
+        self.failed("commit_not_token_account")
+        unlinked = dict(self.TOKEN, GIT_AUTHOR_EMAIL="t@example.invalid")
+        self.make_branch({PATH_OK: TEXT_OK.encode()}, ident=unlinked)
+        self.failed("commit_not_token_account")
+
+    def test_commit_message_closing_keyword(self):
+        for msg in ("docs: add ADR 038 x\n\nFixes #7\n", "docs: x\n\ncloses: cfg-is/cfgms#7\n",
+                    "docs: x resolves https://github.com/cfg-is/cfgms/issues/7\n"):
+            self.make_branch({PATH_OK: TEXT_OK.encode()}, message=msg)
+            self.failed("commit_closing_keyword")
+
+    def test_commit_fixture_rules(self):
+        self.published()
+        good = json.loads(json.dumps(self.state["commits"]))
+        self.state["commits"] = good + good
+        self.failed("not_one_commit")
+        self.state["commits"] = []
+        self.failed("not_one_commit")
+        self.state["commits"] = [dict(good[0], sha="f" * 40)]
+        self.failed("commit_not_head")
+        self.state["commits"] = [dict(good[0], parents=[{"sha": "f" * 40}])]
+        self.failed("commit_parent_not_merge_base")
+        self.state["commits"] = [dict(good[0], parents=good[0]["parents"] + [{"sha": "f" * 40}])]
+        self.failed("commit_parent_not_merge_base")
+        self.state["commits"] = good
+        self.assertEqual(self.verify()[0], 0)
+
+    def test_number_taken_on_develop(self):
+        self.published()
+        self.seed_commit("docs/architecture/decisions/038-other.md", "x\n")
+        self.failed("adr_number_taken")
+
+    def test_path_on_develop_for_an_add(self):
+        self.published()
+        self.seed_commit(PATH_OK, "someone else's\n")
+        self.failed("path_exists_on_develop")
+
+    def test_replace_target_gone_from_develop(self):
+        self.seed_commit(PATH_OK, "old\n")
+        self.published(issue_with(body=body_with(replace=True)))
+        self.git("rm", "-q", PATH_OK, cwd=self.seed)
+        self.git("commit", "-q", "-m", "rm", cwd=self.seed)
+        self.git("push", "-q", self.remote, "develop", cwd=self.seed)
+        self.failed("replace_target_missing")
+
+    def test_folder_on_the_way_is_a_link(self):
+        # adr_folder reads the trees: a link on the way is refused
+        self.git("mv", "docs/architecture", "other-arch", cwd=self.seed)
+        os.symlink("../other-arch", os.path.join(self.seed, "docs/architecture"))
+        self.git("add", "docs/architecture", cwd=self.seed)
+        self.git("commit", "-q", "-m", "link", cwd=self.seed)
+        self.git("push", "-q", self.remote, "develop", cwd=self.seed)
+        with open(self.state_file, "w") as f:
+            json.dump(self.state, f)
+        saved = dict(os.environ)
+        try:
+            os.environ.update(self.env)
+            with self.assertRaises(ap.Refusal) as cm:
+                ap.adr_folder("develop")
+            self.assertEqual(cm.exception.reason, "adr_folder_not_a_folder")
+        finally:
+            os.environ.clear()
+            os.environ.update(saved)
 
     def test_closing_reference(self):
         self.published()
@@ -659,10 +887,64 @@ class ReviewHook(PRBase):
     def test_review_pr_wiring(self):
         with open(DISPATCH) as f:
             src = f.read()
-        self.assertIn('if [[ "$pr_branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then', src)
-        self.assertIn('_emit_review_refused "$pr_num" "adr_branch_not_adr_class"', src)
+        self.assertIn('adr_touches=$(_pr_touches_adr "$pr_num")\n    resolution=$(resolve_pr_story_or_item', src)
+        self.assertIn('adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" "$adr_way")', src)
+        self.assertIn('adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" true "$nostory_files")', src)
         self.assertIn('adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review")', src)
         self.assertIn("    ${adr_verify_line}\n", src)
+        with open(os.path.join(SCRIPTS, "po-act.sh")) as f:
+            po = f.read()
+        self.assertIn('enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" "$enqueue_no_story")', po)
+        self.assertIn('enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" true "$enqueue_class")', po)
+
+
+class Guard(Base):
+    def guard(self, *args):
+        r = subprocess.run(["bash", DISPATCH, "_test-adr-guard"] + list(args), env=self.env,
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        return r.stdout.strip()
+
+    def test_table(self):
+        cases = [
+            (("feature/story-1-a", "no", "false"), "ok"),
+            (("feature/story-1-a", "no", "true", "auto docs/a.md"), "ok"),
+            (("feature/story-1-a", "yes", "false"), "adr_change_needs_no_story_approval"),
+            (("feature/epic-1-slice-2", "yes", "false"), "adr_change_needs_no_story_approval"),
+            (("feature/x", "yes", "true"), "ok"),
+            (("feature/x", "yes", "true", "approval docs/architecture/decisions/a.md"), "ok"),
+            (("feature/x", "yes", "true", "auto docs/a.md"), "adr_change_not_approval_class"),
+            (("feature/x", "yes", "true", "claude_dir .claude/a.md"), "adr_change_not_approval_class"),
+            (("adr/issue-7", "no", "false"), "adr_change_needs_no_story_approval"),
+            (("adr/issue-7", "no", "true", "auto docs/a.md"), "adr_change_not_approval_class"),
+            (("adr/issue-7", "yes", "true", "approval docs/architecture/decisions/038-a.md"), "ok"),
+            (("adr/issue-07", "yes", "true"), "adr_branch_malformed"),
+            (("adr/x", "yes", "true"), "adr_branch_malformed"),
+            (("adr/issue-7", "unknown", "true"), "adr_files_unknown"),
+            (("feature/x", "unknown", "true"), "adr_files_unknown"),
+            (("feature/x", "", "true"), "adr_files_unknown"),
+        ]
+        for args, want in cases:
+            self.assertEqual(self.guard(*args), want, args)
+
+    def touches(self, files, broken=False):
+        self.state["files"] = files
+        self.state["broken"] = broken
+        with open(self.state_file, "w") as f:
+            json.dump(self.state, f)
+        r = subprocess.run(["bash", DISPATCH, "_test-pr-touches-adr", "999"], env=self.env,
+                           capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        return r.stdout.strip()
+
+    def test_touches(self):
+        self.assertEqual(self.touches([{"filename": "docs/a.md", "status": "added"}]), "no")
+        self.assertEqual(self.touches([{"filename": PATH_OK, "status": "added"}]), "yes")
+        self.assertEqual(self.touches([{"filename": "docs/a.md", "status": "renamed",
+                                        "previous_filename": "docs/architecture/decisions/031-x.md"}]), "yes")
+        self.assertEqual(self.touches([{"filename": "docs/Architecture/Decisions./x.md", "status": "added"}]), "yes")
+        self.assertEqual(self.touches([{"filename": "docs/architecture/decisions-old/x.md", "status": "added"}]), "no")
+        self.assertEqual(self.touches([{"filename": "docs/../docs/architecture/decisions/x.md", "status": "added"}]), "yes")
+        self.assertEqual(self.touches([]), "no")
+        self.assertEqual(self.touches([{"filename": PATH_OK}], broken=True), "unknown")
 
 
 class Output(unittest.TestCase):

@@ -354,9 +354,14 @@ ends):
   The file must then exist on develop.
 - The text is every line between the two marker lines. The file gets those
   lines, each ending in LF (so the file ends in one LF). Its first line is
-  `# ADR-NNN: <title>`, with the NNN of the path.
+  `# ADR-NNN: <title>`, with the NNN of the path. The title must not hold a
+  GitHub closing keyword (`close`, `closes`, `closed`, `fix`, `fixes`,
+  `fixed`, `resolve`, `resolves`, `resolved`, any case, an optional colon,
+  then `#N`, `owner/repo#N` or an issue URL).
 - The text is valid UTF-8 with no control character other than tab and LF
-  (no CR), no bidirectional control character and no byte order mark.
+  (no CR) and no character of the Unicode classes Cf (format: bidirectional
+  controls, zero-width characters, the byte order mark), Zl, Zp (line and
+  paragraph separators), Co (private use) or Cn (unassigned).
 - No other line of the body contains `<!-- adr-publish`.
 - The issue is filed by Reeve (its GitHub App, GraphQL `author` Bot
   `cfg-reeve`) and locked. Every edit of the body is by Reeve's App too: one
@@ -369,11 +374,19 @@ ends):
 
 `adr-publish.sh <issue>` (refused when `CFGMS_AUTONOMOUS` is set) checks the
 rules above, makes a fresh clone of develop (`gh repo clone`, a temporary
-folder), writes the text, commits `docs: add ADR NNN <title> (Issue #N)`
-(`replace` for a replace block), pushes branch `adr/issue-<N>` and opens a
-pull request to develop whose body gives the text's sha256. When a pull
-request from that branch (any state) or the branch exists, it says so and
-changes nothing.
+folder), refuses when a folder on the way to the path is not a real folder,
+writes the text without following a link, commits
+`docs: add ADR NNN <title> (Issue #N)` (`replace` for a replace block) with
+the account gh acts as (`gh api user`) as author and committer (its
+`<id>+<login>@users.noreply.github.com` address), pushes branch
+`adr/issue-<N>` and opens a pull request to develop whose body gives the
+text's sha256. When a pull request from that branch (any state) or the branch
+exists, it says so and changes nothing.
+
+The `CFGMS_AUTONOMOUS` refusal is advisory: every agent container holds the
+host's GitHub token, and an agent that unsets the variable, or makes the same
+commit by hand, is not stopped by it. The real control is the founder's
+release: the pull request is class approval, and only a person lets it merge.
 
 The commit and the body say `Refs #N`, not `Fixes #N`: GitHub links a closing
 keyword in a body or a commit message, and a pull request that closes an
@@ -382,14 +395,37 @@ reference the pull request is a no-story pull request of class approval (an
 ADR): a person reads and merges it. Close the issue by hand after the merge.
 
 `adr-publish.sh verify <pr> [--head <sha>]` is the check that the pull
-request's text equals the issue's text: one file, the block's path, its bytes
-at the head equal to the block, no closing reference, branch `adr/issue-<N>`
-of cfg-is/cfgms, base develop, and the issue still passes the author, edit and
-lock rules. It prints `ADR_VERIFY:PASS ...` or `ADR_VERIFY:FAIL:<reason> ...`.
-`agent-dispatch.sh review-pr` runs it on the host for a pull request from an
-`adr/issue-<N>` branch and puts the line in the review prompt; the reviewer
-reports it in the verdict comment. Such a pull request must be class approval,
-or review-pr refuses it (`adr_branch_not_adr_class`).
+request's text equals the issue's text. It passes only when:
+
+- the head is branch `adr/issue-<N>` of cfg-is/cfgms (not a fork), the base is
+  develop, and the pull request has no closing issue reference;
+- the pull request has exactly one commit, the head; its author and committer
+  are the account gh acts as; its message has no closing keyword; its one
+  parent is the merge base with develop;
+- it changes exactly one file, the block's path (`added`, or `modified` for
+  `replace`; no rename);
+- on develop, no other ADR has the number NNN, and the path is absent (or,
+  for `replace`, present);
+- at the head, read from the git trees API (no link followed), every folder
+  on the way is a real folder and the path is a regular file (mode 100644)
+  whose blob bytes equal the block;
+- issue N still passes the author, edit, lock and block rules.
+
+It prints `ADR_VERIFY:PASS ...` or `ADR_VERIFY:FAIL:<reason> ...`.
+
+### The ADR rule in review-pr and enqueue
+
+A pull request from an `adr/` branch, or one that changes (or renames from) a
+path under `docs/architecture/decisions/`, is reviewed and merged only as a
+no-story pull request of class approval (`agent-dispatch.sh _adr_guard`,
+used by `review-pr` and `po-act.sh enqueue`). A story or item branch, a slice,
+a story argument or a closing reference refuses it
+(`adr_change_needs_no_story_approval`), as does an `adr/` branch of another
+class (`adr_change_not_approval_class`), an `adr/` branch not named
+`adr/issue-<N>` (`adr_branch_malformed`) and a file list that cannot be read
+(`adr_files_unknown`). For an `adr/issue-<N>` pull request, `review-pr` runs
+`verify` on the host, bound to the reviewed head, and puts the line in the
+review prompt; the reviewer reports it in the verdict comment.
 
 ## Tests
 

@@ -60,6 +60,12 @@ Command line:
   no_story_class.py           paths on stdin, one per line; prints
                               "<class> <path>", or "unknown" for no path.
                               Paths only: no frontmatter check.
+  no_story_class.py adr       file rows on stdin (JSON, as for check); prints
+                              "yes" when a name or old name is under
+                              docs/architecture/decisions/ (or is not a plain
+                              relative path), "no" (also for no row), or
+                              "unknown" for a row that cannot be read
+                              (agent-dispatch.sh _pr_touches_adr).
   no_story_class.py check <changed_files> <base sha> <head sha> <merge base sha>
                               stdin: line 1 the head tree as JSON
                               ({"truncated", "tree": [{"path", "mode"}]} with
@@ -280,7 +286,44 @@ def check(changed_files, lines, base=None, head=None, fetch=gh_fetch, merge_base
     return ["%s %s" % (cls, first), "tooling=%s" % ("yes" if touches else "no")]
 
 
+def is_adr_path(path):
+    """A path under docs/architecture/decisions/ (compared as path_class
+    compares: no case, trailing dots and spaces cut), or a path that is not a
+    plain relative path (fail closed)."""
+    parts = path.split("/")
+    if not path or path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        return True
+    segs = [_norm(p) for p in parts[:-1]]
+    return len(parts) > 3 and segs[:3] == ["docs", "architecture", "decisions"]
+
+
+def adr_answer(lines):
+    """"yes" when a file row (JSON, as `check` reads them) names an ADR path
+    as its name or its old name, "no" when none does (or there is no row),
+    "unknown" for a row that cannot be read."""
+    names = []
+    for line in lines:
+        if not line.strip():
+            continue
+        try:
+            row = json.loads(line)
+        except ValueError:
+            return "unknown"
+        if not isinstance(row, dict) or not isinstance(row.get("filename"), str) or not row["filename"]:
+            return "unknown"
+        names.append(row["filename"])
+        old = row.get("previous_filename")
+        if isinstance(old, str) and old:
+            names.append(old)
+    # No row: the read succeeded and the PR changes no file (a read that
+    # fails is "unknown" in the caller, from gh's exit code).
+    return "yes" if any(is_adr_path(n) for n in names) else "no"
+
+
 def main():
+    if len(sys.argv) == 2 and sys.argv[1] == "adr":
+        print(adr_answer(sys.stdin.read().split("\n")))
+        return
     if len(sys.argv) in (3, 6) and sys.argv[1] == "check":
         base, head, mb = sys.argv[3:6] if len(sys.argv) == 6 else (None, None, None)
         print("\n".join(check(sys.argv[2], sys.stdin.read().split("\n"), base, head, merge_base=mb)))

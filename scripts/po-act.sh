@@ -1797,6 +1797,17 @@ except Exception: print('')" 2>/dev/null || echo "")
         fi
       fi
     fi
+    # The ADR rule (agent-dispatch.sh _adr_guard): a PR from an adr/ branch or
+    # one that changes docs/architecture/decisions/ merges only as a no-story
+    # PR of class approval (a person's release), never with a story argument,
+    # a story or item branch, a slice or a closing reference. Its class is
+    # checked again below.
+    enqueue_adr_touches=$(_pr_touches_adr "$pr")
+    enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" "$enqueue_no_story")
+    if [[ "$enqueue_adr" != "ok" ]]; then
+      echo "ENQUEUE_REFUSED:${pr}:${enqueue_adr}"
+      exit 3
+    fi
     if $enqueue_no_story && [ -z "$reviewed_head" ]; then
       echo "ENQUEUE_REFUSED:${pr}:no_story_pr_needs_reviewed_head (enqueue <PR> --head <sha>)"
       exit 3
@@ -1837,6 +1848,11 @@ except Exception: print('')" 2>/dev/null || echo "")
       # The first line only (no `| head`: under pipefail its early close kills the script).
       enqueue_check=$(_no_story_files_check "$pr" "$head_sha")
       enqueue_class="${enqueue_check%%$'\n'*}"
+      enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" true "$enqueue_class")
+      if [[ "$enqueue_adr" != "ok" ]]; then
+        echo "ENQUEUE_REFUSED:${pr}:${enqueue_adr}"
+        exit 3
+      fi
       case "$enqueue_class" in
         "auto "*) ;;
         "claude_dir "*)

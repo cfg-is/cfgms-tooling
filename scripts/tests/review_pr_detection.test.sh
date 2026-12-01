@@ -336,6 +336,10 @@ assert_has_hint "merge_conflicts" "merge_conflicts"
 assert_has_hint "adversarial_review_pending" "adversarial_review_pending"
 assert_has_hint "adversarial_review_hold" "adversarial_review_hold"
 assert_has_hint "adversarial_review_error" "adversarial_review_error"
+assert_has_hint "adr_files_unknown" "adr_files_unknown"
+assert_has_hint "adr_change_needs_no_story_approval" "adr_change_needs_no_story_approval"
+assert_has_hint "adr_change_not_approval_class" "adr_change_not_approval_class"
+assert_has_hint "adr_branch_malformed" "adr_branch_malformed"
 err_hint=$("$DISPATCH" _test-review-refusal-hint "adversarial_review_error")
 ran=$((ran + 1))
 if [[ "$err_hint" != *"retries on the next review-pr"* && "$err_hint" == *"--release"* && "$err_hint" == *"MAX_ATTEMPTS"* ]]; then
@@ -506,7 +510,10 @@ for a in "$@"; do
     # GH_TOOLING_OLD/NEW: the gitlink sha at the base / head; GH_GITMODULES: a
     # file whose base64 is the base's .gitmodules; GH_CMP_MAIN/GH_CMP_FWD: the
     # compare statuses; GH_CLOSING: the closing issue numbers.
-    */pulls/*/files) [[ -n "${GH_FILES_LIST:-}" ]] || exit 1
+    # No GH_FILES_LIST: no rows (the ADR rule reads "no ADR path"; the
+    # no-story class check reads "unknown"). GH_FILES_FAIL: the read fails.
+    */pulls/*/files) [[ -n "${GH_FILES_FAIL:-}" ]] && exit 1
+      [[ -n "${GH_FILES_LIST:-}" ]] || exit 0
       python3 -c 'import json, sys
 for l in open(sys.argv[1]).read().split("\n"):
     if l:
@@ -863,8 +870,9 @@ printf '[submodule ".claude/tooling"]\n\tpath = .claude/tooling\n\turl = https:/
 # run_nostory <label> <draft> <tree lines|""> <rows...>: rows "<file>\t<old>\t<status>"
 run_nostory() {
   local label="$1" draft="$2" tree="$3"; shift 3
-  printf '{"state":"OPEN","headRefName":"feature/tooling-pointer-c6a0f1a","headRefOid":"%s","body":"%s","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN","isDraft":%s}' \
-    "$NOSTORY_HEAD" "${NS_BODY:-Bump the tooling pointer to c6a0f1a.}" "$draft" > "$PR_ROOT/meta.json"
+  local ns_branch="${NS_BRANCH:-feature/tooling-pointer-c6a0f1a}"
+  printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"%s","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN","isDraft":%s}' \
+    "$ns_branch" "$(git -C "$PR_ROOT/origin" rev-parse "$ns_branch")" "${NS_BODY:-Bump the tooling pointer to c6a0f1a.}" "$draft" > "$PR_ROOT/meta.json"
   printf '%b\n' "$@" > "$PR_ROOT/files.txt"
   printf 'truncated=%s\n%b\n' "${NS_TRUNC:-false}" "$tree" > "$PR_ROOT/tree.txt"
   rm -f "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt"
@@ -995,6 +1003,27 @@ for body in "fixes #12" "FIXES #12" "fix #12" "resolved #12"; do
 done
 NS_CLOSING_FAIL=1 run_nostory closingfail false "" "docs/a.md\t\tmodified"
 refused closingfail "closing_refs_unknown"
+
+# The ADR rule (_adr_guard): an adr/ branch or a change under
+# docs/architecture/decisions/ is reviewed only as no-story class approval.
+git -C "$PR_ROOT/origin" branch adr/issue-7
+git -C "$PR_ROOT/origin" branch adr/other
+for body in "fixes #12" "Closes #12"; do
+  NS_BODY="$body" NS_CLOSING=12 run_nostory "adr-closes-${body// /_}" false "" "docs/architecture/decisions/038-a.md\t\tadded"
+  refused "adr-closes-${body// /_}" "adr_change_needs_no_story_approval"
+done
+NS_BRANCH=adr/issue-7 NS_CLOSING=12 run_nostory adr-branch-closes false "" "docs/a.md\t\tmodified"
+refused adr-branch-closes "adr_change_needs_no_story_approval"
+NS_BRANCH=adr/issue-7 run_nostory adr-branch-auto false "" "docs/a.md\t\tmodified"
+refused adr-branch-auto "adr_change_not_approval_class"
+NS_BRANCH=adr/other run_nostory adr-branch-name false "" "docs/architecture/decisions/038-a.md\t\tadded"
+refused adr-branch-name "adr_branch_malformed"
+run_nostory adr-rename-out false "" "docs/a.md\tdocs/architecture/decisions/031-x.md\trenamed"
+assert_adv "a rename out of the ADR folder is class approval" "grep -qF 'Its class is APPROVAL' '$PR_ROOT/prompt.md'"
+NS_BRANCH=adr/issue-7 run_nostory adr-publish false "" "docs/architecture/decisions/038-a.md\t\tadded"
+assert_adv "adr/issue-7, class approval: reviewed, the prompt carries the host's verify line" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-adr-publish.out' && grep -qF 'Its class is APPROVAL' '$PR_ROOT/prompt.md' && grep -qF 'ADR copy check:' '$PR_ROOT/prompt.md' && grep -qE '^    ADR_VERIFY:(PASS|FAIL:)' '$PR_ROOT/prompt.md'"
+GH_FILES_FAIL=1 run_nostory adr-files-fail false "" "docs/a.md\t\tmodified"
+refused adr-files-fail "adr_files_unknown"
 
 assert_adv "class hook: approval for settings" '[[ "$("$DISPATCH" _test-no-story-class .claude/tooling .claude/settings.json)" == "approval .claude/settings.json" ]]'
 assert_adv "class hook: claude_dir for the pointer and a command" '[[ "$("$DISPATCH" _test-no-story-class .claude/tooling .claude/commands/x.md)" == "claude_dir .claude/commands/x.md" ]]'

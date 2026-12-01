@@ -57,6 +57,8 @@ for ((i = 0; i < ${#args[@]}; i++)); do
   [[ "${args[$i]}" == "--jq" ]] && jqf="${args[$((i + 1))]}"
 done
 case "$1 $2" in
+  "api repos/cfg-is/cfgms/pulls/9999/files")   # the ADR rule's file read: no ADR path
+    echo '{"filename":"pkg/a.go","previous_filename":null,"status":"modified"}' ;;
   "pr view")
     case "$*" in
       *headRefOid*)  echo "$HEAD_SHA" ;;

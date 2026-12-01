@@ -21,16 +21,22 @@ Command line (scripts/adr-publish.sh runs this file):
         - the body holds exactly one well-formed block;
         - the path is `docs/architecture/decisions/NNN-<slug>.md` (ASCII,
           lowercase slug words joined by `-`, no `..`), the first line of
-          the text is `# ADR-NNN: <title>` with the same NNN;
+          the text is `# ADR-NNN: <title>` with the same NNN, and the title
+          holds no GitHub closing keyword (CLOSING_RE);
         - the text is valid UTF-8 with no control character other than tab
-          and line feed (so no CR), no bidirectional control and no BOM.
+          and line feed (so no CR) and no character of the classes Cf, Zl,
+          Zp, Co, Cn or Cs.
       Then it makes a fresh clone of cfg-is/cfgms at develop in a temporary
       folder (`gh repo clone`), and refuses when the path exists (unless the
       start marker says `replace`, then it must exist as a regular file) or
-      another ADR has the same number. It writes the text byte for byte,
-      commits `docs: add ADR NNN <title> (Issue #N)` with `Refs #N` in the
-      body, pushes branch `adr/issue-<N>` (never forced) and opens a pull
-      request to develop whose body states the text's sha256.
+      another ADR has the same number, or a folder on the way is not a real
+      folder. It writes the text byte for byte (no link followed), commits
+      `docs: add ADR NNN <title> (Issue #N)` with `Refs #N` in the body, as
+      the account gh acts as (author and committer, its noreply address),
+      pushes branch `adr/issue-<N>` (never forced) and opens a pull request
+      to develop whose body states the text's sha256.
+      The CFGMS_AUTONOMOUS refusal is advisory (agents hold the same token);
+      the control is the founder's release of the class-approval PR.
       Idempotent: when a pull request from `adr/issue-<N>` exists (any
       state) or the branch exists on GitHub, it prints that and changes
       nothing.
@@ -46,11 +52,16 @@ Command line (scripts/adr-publish.sh runs this file):
       only; allowed when CFGMS_AUTONOMOUS is set (review-pr runs it on the
       host). Passes only when the pull request's head is `adr/issue-<N>` in
       cfg-is/cfgms (not a fork), its base is develop, it has no closing issue
-      reference, it changes exactly one file, that file is the block's path
-      (status `added`, or `modified` for `replace`; no rename), the file at
-      the head commit is a regular file whose bytes equal the block's text,
-      and issue N passes the same author, editor, lock and block rules as
-      publish. With --head, the pull request's head must be that commit.
+      reference; it has exactly one commit, the head, whose author and
+      committer are the account gh acts as, whose message has no closing
+      keyword and whose one parent is the merge base; it changes exactly one
+      file, the block's path (status `added`, or `modified` for `replace`;
+      no rename); on develop no other ADR has the number and the path is
+      absent (present for `replace`); at the head, read from the git trees
+      API (no link followed), every folder on the way is a real folder and
+      the path is a regular file (mode 100644) whose blob equals the block's
+      text; and issue N passes the same author, editor, lock and block rules
+      as publish. With --head, the pull request's head must be that commit.
       Prints one line: `ADR_VERIFY:PASS issue=#N path=<path> sha256=<hex>
       head=<sha>` (exit 0) or `ADR_VERIFY:FAIL:<reason> <detail>` (exit 1).
 
@@ -88,9 +99,19 @@ SHA_RE = re.compile(r"[0-9a-f]{40}")
 MAX_PATH = 120
 MAX_TEXT = 256 * 1024
 MAX_EDITS = 100
-# Bidirectional controls (they can show text in another order than its bytes)
-# and the byte order mark.
-_BIDI = set("؜‎‏‪‫‬‭‮⁦⁧⁨⁩﻿")
+# Refused in the text: control characters (Cc) other than tab and LF, format
+# characters (Cf: bidirectional controls, zero-width characters, the byte
+# order mark), line and paragraph separators (Zl, Zp), private use (Co),
+# unassigned code points (Cn) and surrogates (Cs). Each can make the text
+# show differently from its bytes.
+_REFUSED_CATEGORIES = {"Cc", "Cf", "Zl", "Zp", "Co", "Cn", "Cs"}
+# GitHub's closing keywords, any case, an optional colon, then #N,
+# owner/repo#N or an issue URL. In a commit message or a title they would
+# link the pull request to the issue as closing it (the story path).
+CLOSING_RE = re.compile(
+    r"(?i)(?<![A-Za-z0-9])(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s*"
+    r"(?:#[0-9]+|[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+#[0-9]+"
+    r"|https?://(?:www\.)?github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/issues/[0-9]+)")
 
 ISSUE_QUERY = """query($n: Int!) { repository(owner: "%s", name: "%s") { issue(number: $n) {
   number locked body lastEditedAt
@@ -123,9 +144,14 @@ def is_autonomous():
 
 # ── gh and git ─────────────────────────────────────────────────────────────
 
-def _run(args, cwd=None, what="command"):
+def _run(args, cwd=None, what="command", env=None):
+    full_env = None
+    if env:
+        full_env = dict(os.environ)
+        full_env.update(env)
     try:
-        r = subprocess.run(args, cwd=cwd, capture_output=True, timeout=240, stdin=subprocess.DEVNULL)
+        r = subprocess.run(args, cwd=cwd, capture_output=True, timeout=240, stdin=subprocess.DEVNULL,
+                           env=full_env)
     except (OSError, subprocess.SubprocessError) as exc:
         raise Refusal(what + "_failed", type(exc).__name__)
     if r.returncode != 0:
@@ -226,16 +252,17 @@ def parse_block(body):
     for ch in text:
         if ch in "\t\n":
             continue
-        if unicodedata.category(ch) == "Cc":
-            raise Refusal("control_character", "U+%04X" % ord(ch))
-        if ch in _BIDI:
-            raise Refusal("bidi_or_bom_character", "U+%04X" % ord(ch))
+        cat = unicodedata.category(ch)
+        if cat in _REFUSED_CATEGORIES:
+            raise Refusal("refused_character", "U+%04X (%s)" % (ord(ch), cat))
     data = text.encode("utf-8")
     if len(data) > MAX_TEXT:
         raise Refusal("text_too_large", "%d bytes" % len(data))
     h = HEADING_RE.fullmatch(text_lines[0])
     if not h or h.group(1) != number:
         raise Refusal("heading_mismatch", "first line must be '# ADR-%s: <title>'" % number)
+    if CLOSING_RE.search(h.group(2)):
+        raise Refusal("title_closing_keyword", "the title would close an issue")
     return {"path": path, "number": number, "replace": replace, "text": data,
             "title": h.group(2), "sha256": hashlib.sha256(data).hexdigest()}
 
@@ -319,6 +346,23 @@ def existing(branch, clone=None):
     return None
 
 
+def token_account():
+    """(login, id) of the account gh acts as on this host."""
+    u = gh_json(["api", "user"], "user_read")
+    if not isinstance(u, dict) or not isinstance(u.get("login"), str) or not isinstance(u.get("id"), int):
+        raise Refusal("user_unreadable")
+    if not re.fullmatch(r"[A-Za-z0-9-]{1,39}", u["login"]):
+        raise Refusal("user_unreadable", "login")
+    return u["login"], u["id"]
+
+
+def write_new_bytes(full, data):
+    """Write `data` to `full` without following a symbolic link at `full`."""
+    fd = os.open(full, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+
+
 def publish(number):
     if is_autonomous():
         raise Refusal("autonomous", "CFGMS_AUTONOMOUS is set: a person runs adr-publish on the host")
@@ -327,6 +371,17 @@ def publish(number):
     found = existing(branch)
     if found:
         return "ADR_PUBLISH:exists " + found
+    subject = _commit_subject(block, number)
+    message = "%s\n\nRefs #%d\n\nText: the adr-publish block of issue #%d, sha256 %s.\n" % (
+        subject, number, number, block["sha256"])
+    if CLOSING_RE.search(message):
+        raise Refusal("commit_closing_keyword")
+    login, uid = token_account()
+    # The commit's author and committer are the token account (its GitHub
+    # noreply address), so verify can tell this commit from any other.
+    email = "%d+%s@users.noreply.github.com" % (uid, login)
+    ident = {"GIT_AUTHOR_NAME": login, "GIT_COMMITTER_NAME": login,
+             "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email}
     tmp = tempfile.mkdtemp(prefix="adr-publish-")
     try:
         clone = os.path.join(tmp, "cfgms")
@@ -336,9 +391,7 @@ def publish(number):
         if found:
             return "ADR_PUBLISH:exists " + found
         full = _check_target(clone, block)
-        fd = os.open(full, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o644)
-        with os.fdopen(fd, "wb") as f:
-            f.write(block["text"])
+        write_new_bytes(full, block["text"])
         git(clone, "add", "--", block["path"])
         staged = git(clone, "diff", "--cached", "--name-only", "-z").split(b"\0")
         staged = [s for s in staged if s]
@@ -346,10 +399,8 @@ def publish(number):
             raise Refusal("no_change", "the file already has this text")
         if staged != [block["path"].encode()]:
             raise Refusal("unexpected_change", "%d files" % len(staged))
-        subject = _commit_subject(block, number)
-        message = "%s\n\nRefs #%d\n\nText: the adr-publish block of issue #%d, sha256 %s.\n" % (
-            subject, number, number, block["sha256"])
-        git(clone, "commit", "--quiet", "--no-verify", "-m", message)
+        _run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-C", clone,
+              "commit", "--quiet", "--no-verify", "-m", message], what="git", env=ident)
         git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/" + branch)
         out = _run(["gh", "pr", "create", "--repo", REPO, "--base", BASE_BRANCH, "--head", branch,
                     "--title", subject, "--body", _pr_body(block, number)], what="pr_create")
@@ -361,13 +412,70 @@ def publish(number):
 
 # ── verify ─────────────────────────────────────────────────────────────────
 
+def _tree(ref):
+    t = gh_json(["api", "repos/%s/git/trees/%s" % (REPO, ref)], "tree_read")
+    if not isinstance(t, dict) or t.get("truncated") is not False or not isinstance(t.get("tree"), list):
+        raise Refusal("tree_unreadable", str(ref)[:40])
+    return t["tree"]
+
+
+def _entry(entries, name):
+    for e in entries:
+        if isinstance(e, dict) and e.get("path") == name:
+            return e
+    return None
+
+
+def adr_folder(ref):
+    """The entries of docs/architecture/decisions at `ref` (a commit sha or a
+    branch), from the git trees API: no symbolic link is followed. Every
+    folder on the way must be a real folder (mode 040000)."""
+    entries = _tree(ref)
+    for seg in ADR_DIR.split("/"):
+        e = _entry(entries, seg)
+        if e is None:
+            raise Refusal("adr_folder_missing", seg)
+        if e.get("mode") != "040000" or e.get("type") != "tree" or not SHA_RE.fullmatch(str(e.get("sha"))):
+            raise Refusal("adr_folder_not_a_folder", "%s mode %s" % (seg, e.get("mode")))
+        entries = _tree(e["sha"])
+    return entries
+
+
+def _check_commits(pr, sha):
+    """Exactly one commit, the head; author and committer the token account;
+    no closing keyword in its message; its parent is the merge base."""
+    commits = gh_json(["api", "repos/%s/pulls/%d/commits?per_page=100" % (REPO, pr)], "commits_read")
+    if not isinstance(commits, list):
+        raise Refusal("commits_unreadable")
+    if len(commits) != 1:
+        raise Refusal("not_one_commit", "%d commits" % len(commits))
+    c = commits[0] if isinstance(commits[0], dict) else {}
+    if c.get("sha") != sha:
+        raise Refusal("commit_not_head")
+    login, _ = token_account()
+    author = (c.get("author") or {}).get("login")
+    committer = (c.get("committer") or {}).get("login")
+    if author != login or committer != login:
+        raise Refusal("commit_not_token_account", "author %s committer %s" % (author, committer))
+    message = (c.get("commit") or {}).get("message")
+    if not isinstance(message, str):
+        raise Refusal("commits_unreadable", "message")
+    if CLOSING_RE.search(message):
+        raise Refusal("commit_closing_keyword")
+    cmp_ = gh_json(["api", "repos/%s/compare/%s...%s" % (REPO, BASE_BRANCH, sha)], "compare_read")
+    base = ((cmp_.get("merge_base_commit") or {}).get("sha")) if isinstance(cmp_, dict) else None
+    parents = [p.get("sha") for p in (c.get("parents") or []) if isinstance(p, dict)]
+    if not base or parents != [base]:
+        raise Refusal("commit_parent_not_merge_base")
+
+
 def verify(pr, head=None):
     meta = gh_json(["api", "repos/%s/pulls/%d" % (REPO, pr)], "pr_read")
     try:
         ref, sha = meta["head"]["ref"], meta["head"]["sha"]
         head_repo = (meta["head"].get("repo") or {}).get("full_name")
         base = meta["base"]["ref"]
-    except (KeyError, TypeError):
+    except (KeyError, TypeError, AttributeError):
         raise Refusal("pr_unreadable")
     if not isinstance(sha, str) or not SHA_RE.fullmatch(sha):
         raise Refusal("pr_unreadable", "head sha")
@@ -388,6 +496,7 @@ def verify(pr, head=None):
         raise Refusal("closing_unreadable")
     if count != 0:
         raise Refusal("closing_reference", "the PR closes %r issue(s): it would take the story path" % count)
+    _check_commits(pr, sha)
     files = gh_json(["api", "repos/%s/pulls/%d/files?per_page=100" % (REPO, pr)], "files_read")
     if not isinstance(files, list):
         raise Refusal("files_unreadable")
@@ -400,13 +509,27 @@ def verify(pr, head=None):
     want = "modified" if block["replace"] else "added"
     if f.get("status") != want:
         raise Refusal("wrong_status", "%s, block wants %s" % (f.get("status"), want))
-    content = gh_json(["api", "repos/%s/contents/%s?ref=%s" % (REPO, block["path"], sha)], "content_read")
-    if not isinstance(content, dict) or content.get("type") != "file" or content.get("encoding") != "base64":
-        raise Refusal("content_not_a_file")
+    name = block["path"].rsplit("/", 1)[1]
+    # develop: the number is free (or this file is the one replaced)
+    on_develop = adr_folder(BASE_BRANCH)
+    for e in on_develop:
+        other = e.get("path") if isinstance(e, dict) else None
+        if isinstance(other, str) and other.startswith(block["number"] + "-") and other != name:
+            raise Refusal("adr_number_taken", other)
+    if (_entry(on_develop, name) is not None) != block["replace"]:
+        raise Refusal("replace_target_missing" if block["replace"] else "path_exists_on_develop", name)
+    # the head: a regular file (mode 100644), read as a blob, no link followed
+    e = _entry(adr_folder(sha), name)
+    if (e is None or e.get("mode") != "100644" or e.get("type") != "blob"
+            or not SHA_RE.fullmatch(str(e.get("sha")))):
+        raise Refusal("target_not_regular_file", "mode %s" % (e or {}).get("mode"))
+    blob = gh_json(["api", "repos/%s/git/blobs/%s" % (REPO, e["sha"])], "blob_read")
+    if not isinstance(blob, dict) or blob.get("encoding") != "base64":
+        raise Refusal("blob_unreadable")
     try:
-        data = base64.b64decode(content.get("content") or "", validate=False)
+        data = base64.b64decode(blob.get("content") or "", validate=False)
     except (ValueError, TypeError):
-        raise Refusal("content_unreadable")
+        raise Refusal("blob_unreadable")
     if data != block["text"]:
         raise Refusal("content_differs", "file sha256 %s, block sha256 %s"
                       % (hashlib.sha256(data).hexdigest(), block["sha256"]))
