@@ -96,7 +96,12 @@ in it cannot change what agents run or what the founder decided. One function,
   merge it this way. The host records each review run as for claude_dir; ONE
   clean agent review of the head lets `po-act.sh enqueue --head <sha>`
   enqueue it (`dependency_needs_one_clean_review (have <N> at <sha7>, <M>
-  FAILED)`, `dependency_review_records_unknown`). Required checks and the
+  FAILED)`, `dependency_review_records_unknown`). That reviewer runs with no
+  GitHub token and no lease key; the host fetches the diff (merge base to
+  head) and mounts it read-only at `/review-input/pr.diff`, and the prompt
+  forbids reading the PR title, body, commits and comments (upstream text).
+  It judges only the diff: downgrades, added or removed packages, major
+  jumps, a manifest and lock file that disagree. Required checks and the
   merge queue apply as for every PR.
 - **product code**: anything else (code, `scripts/`, workflows, `Makefile`,
   `go.mod` next to any other path, top-level files). Refused
@@ -113,7 +118,8 @@ class. A moved tooling pointer is checked in code, by review-pr and again by
 at the base and the head, the tooling repository from `.gitmodules` on the
 base; the new commit must be on `main` (`tooling_pointer_not_on_main`) and
 come after the old one (`tooling_pointer_not_forward`). The reviewer then gets
-the no-story prompt: the PR title and body are the specification, the
+the no-story prompt (class dependency has its own; see "Dependabot pull
+requests"): the PR title and body are the specification, the
 repository rules apply, and the required checks must be green. Its verdict
 names the commit it judged (`Reviewed head: <sha>`); an enqueue names that
 commit too (`po-act.sh enqueue <PR> --head <sha>`, else
@@ -126,24 +132,53 @@ head and refuses an approval-class PR without a valid release
 The author gate (`agent-dispatch.sh _check_author_permission`, used by
 `check-pr-author`, review-pr, the fix launch and the branch gate) trusts
 push/maintain/admin collaborators, a PR released with `human-reviewed:ok`,
-and, from `_dependabot_pr_trusted`, a Dependabot PR when all of these hold
-(REST API, fail closed on any lookup error):
+and a Dependabot PR that passes the deterministic gate,
+`scripts/dependabot_gate.py`. It is one definition: `_dependabot_pr_trusted`
+runs it, and `po-cycle-preflight.py` imports it. Every check must hold, and
+any lookup, parse or tool error refuses:
 
-1. The author is login `dependabot[bot]`, user id 49699333, type `Bot`
+1. **Author:** REST login `dependabot[bot]`, user id 49699333, type `Bot`
    (gh shows it as `app/dependabot`).
-2. The head is a `dependabot/` branch of cfg-is/cfgms, not a fork.
-3. Every changed file (the whole list, equal to `changed_files`, at most
-   3000) is added or modified, with basename `go.mod`, `go.sum`,
-   `package.json` or `package-lock.json`. A rename, removal or any other
-   file refuses.
-4. The head is the caller's head when one is given, and does not move while
-   the file list is read.
+2. **Repository:** the head is a `dependabot/` branch of cfg-is/cfgms (not a
+   fork), and the base repository is cfg-is/cfgms.
+3. **Commits:** every commit in `pulls/<n>/commits` has author id 49699333,
+   committer id 19864447 (web-flow) and a verified signature. The list must
+   be whole: its length equals the PR's `commits`, at most 250.
+4. **Files:** every changed file is `modified`; an added, removed, renamed or
+   copied file refuses. Each has basename `go.mod`, `go.sum`, `package.json`
+   or `package-lock.json`. The list must be whole (equal to
+   `changed_files`, at most 3000). At the head each file is a regular file
+   by its git tree mode (100644/100755), not a symlink or gitlink.
+5. **Content, merge base against head:**
+   - `package.json`: only the version strings of packages that already exist
+     in `dependencies`, `devDependencies`, `optionalDependencies` or
+     `peerDependencies` may change, to a plain version range. Duplicate keys
+     refuse.
+   - `package-lock.json`: every package entry other than the root is
+     `resolved` under `https://registry.npmjs.org/` with an `integrity`; no
+     `link` entry.
+   - `go.mod`: in `go mod edit -json` only Require, Go and Toolchain may
+     differ. Because that JSON leaves `godebug` out, the text of every
+     directive other than require, go and toolchain must also be equal. This
+     needs go 1.24 or later on PATH; an older go cannot parse `tool` or
+     `godebug` lines and refuses.
+   - `go.sum`: no content check.
+6. **Head:** the head equals the caller's head when one is given, and it does
+   not move while the gate reads.
+
+A Dependabot PR is always a no-story PR of class dependency. Its body and
+closing references are upstream text, so review-pr reads no story or item
+from them. `po-act.sh enqueue` refuses a story argument
+(`dependabot_pr_takes_no_story`) and a Dependabot PR of any other class
+(`dependabot_pr_not_dependency_class`). The preflight gives it no story
+number.
 
 Comment authors are checked without a PR number, so a Dependabot comment is
-never a trusted review comment. The preflight mirrors the rule
-(`dependabot_pr_trusted`) from its GraphQL fields. The FSM supervisor's own
-author check is unchanged: it refuses a Dependabot PR for a fix or a
-conflict run (`untrusted_author`).
+never a trusted review comment. The preflight runs the gate for each PR whose
+GraphQL fields look like a Dependabot PR (author, branch, MODIFIED manifests)
+before it builds the summaries. The FSM supervisor's own author check is
+unchanged: it refuses a Dependabot PR for a fix or a conflict run
+(`untrusted_author`).
 
 ### Two clean reviews (class claude_dir)
 

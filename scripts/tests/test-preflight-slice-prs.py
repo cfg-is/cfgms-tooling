@@ -665,7 +665,8 @@ class NoStoryPullRequests(unittest.TestCase):
         pr.update({"files": list(files), "files_truncated": False, "files_total": len(files),
                    "file_changes": [{"path": f, "changeType": "MODIFIED"} for f in files],
                    "author_type": "Bot", "author_database_id": 49699333,
-                   "is_cross_repository": False, "head_repository": "cfg-is/cfgms"})
+                   "is_cross_repository": False, "head_repository": "cfg-is/cfgms",
+                   "dependabot_gate": True})
         pr.update(over)
         return pr
 
@@ -710,6 +711,26 @@ class NoStoryPullRequests(unittest.TestCase):
             self.assertTrue(s["is_external"], extra)
             self.assertEqual(r["action"], "skip", extra)
             self.assertIn("quarantined", r["reason"])
+
+    def test_dependabot_body_and_closing_refs_name_no_story(self):
+        # upstream text: a "Fixes #12" in the body or a closing reference
+        # never makes a Dependabot PR a story PR
+        self.record("PASS")
+        pr = self.dependabot(comments=[review("PASS")])
+        pr["body"] = "Fixes #12"
+        pr["closing_issue_numbers"] = [12]
+        s, r = self.rec(pr)
+        self.assertIsNone(s["story_number"])
+        self.assertTrue(s["is_no_story"])
+        self.assertEqual(s["no_story_class"], ("dependency", "web/package-lock.json"))
+        self.assertEqual((r["action"], r["head"]), ("enqueue_merge", HEAD))
+
+    def test_dependency_gate_refused_is_not_dependency(self):
+        self.record("PASS")
+        s, r = self.rec(self.dependabot(comments=[review("PASS")], dependabot_gate=False))
+        self.assertFalse(s["is_dependabot"])
+        self.assertTrue(s["is_external"])
+        self.assertNotEqual(r["action"], "enqueue_merge")
 
     def test_dependency_queued_with_a_pass_is_left_alone(self):
         self.record("PASS")

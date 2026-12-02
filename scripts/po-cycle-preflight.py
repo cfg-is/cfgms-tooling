@@ -46,6 +46,13 @@ _NSC_SPEC = importlib.util.spec_from_file_location(
 no_story_class = importlib.util.module_from_spec(_NSC_SPEC)
 _NSC_SPEC.loader.exec_module(no_story_class)
 
+# The deterministic Dependabot gate: one definition, shared with
+# agent-dispatch.sh _dependabot_pr_trusted (dependabot_gate.py).
+_DG_SPEC = importlib.util.spec_from_file_location(
+    "dependabot_gate", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dependabot_gate.py"))
+dependabot_gate = importlib.util.module_from_spec(_DG_SPEC)
+_DG_SPEC.loader.exec_module(dependabot_gate)
+
 # The host's records of review runs for class claude_dir, shared with
 # agent-dispatch.sh review-pr and po-act.sh enqueue (review_record.py).
 _RR_SPEC = importlib.util.spec_from_file_location(
@@ -398,18 +405,12 @@ _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DEPENDABOT_USER_ID = 49699333
 
 
-def dependabot_pr_trusted(pr):
-    """True only for a Dependabot dependency-manifest PR on this repository.
-
-    Mirrors agent-dispatch.sh `_dependabot_pr_trusted`, from the preflight's
-    GraphQL fields (there the app's login is "dependabot"): the author is the
-    Bot with id 49699333; the head is a `dependabot/` branch of cfg-is/cfgms,
-    not a fork; every changed file is ADDED or MODIFIED with a basename in
-    go.mod, go.sum, package.json, package-lock.json, and the list is whole
-    (total equals the paths read, at most 100 here). Any missing or odd field
-    is a no. A hint for the recommendations: `po-act.sh enqueue` decides
-    through `check-pr-author` from the REST API.
-    """
+def dependabot_candidate(pr):
+    """The GraphQL fields of a Dependabot PR (there the app's login is
+    "dependabot"): the Bot with id 49699333 on a `dependabot/` branch of
+    cfg-is/cfgms, not a fork, a head SHA, and a whole list (at most 100 here)
+    of MODIFIED files with a manifest basename. Only such a PR is sent
+    through the full gate (dependabot_gate.py)."""
     if (pr.get("author_login") or "") not in ("dependabot", "dependabot[bot]", "app/dependabot"):
         return False
     if pr.get("author_type") != "Bot" or pr.get("author_database_id") != DEPENDABOT_USER_ID:
@@ -426,11 +427,40 @@ def dependabot_pr_trusted(pr):
         return False
     for c in changes:
         path = (c or {}).get("path")
-        if not isinstance(path, str) or (c or {}).get("changeType") not in ("ADDED", "MODIFIED"):
+        if not isinstance(path, str) or (c or {}).get("changeType") != "MODIFIED":
             return False
         if path.rsplit("/", 1)[-1] not in no_story_class.DEPENDENCY_BASENAMES:
             return False
     return True
+
+
+def dependabot_gate_result(pr):
+    """True when dependabot_gate.py passes the PR at its head (the same gate
+    as agent-dispatch.sh _dependabot_pr_trusted); False on any refusal or
+    error. Reads GitHub: main() calls it before _build_pr_summaries."""
+    try:
+        dependabot_gate.gate(pr.get("number"), pr.get("head_oid") or None)
+    except Exception:
+        return False
+    return True
+
+
+def _warm_dependabot_gate(prs):
+    """The Dependabot gate (dependabot_gate.py) reads GitHub, so main() runs
+    it before _build_pr_summaries (API-free), only for PRs whose GraphQL
+    fields look like a Dependabot PR; the result is pr["dependabot_gate"]."""
+    for pr in prs:
+        if dependabot_candidate(pr):
+            pr["dependabot_gate"] = dependabot_gate_result(pr)
+
+
+def dependabot_pr_trusted(pr):
+    """True only for a Dependabot PR that passes the deterministic gate: its
+    GraphQL fields (dependabot_candidate) and the gate's result for this head,
+    which main() stores in pr["dependabot_gate"] (dependabot_gate.py: author,
+    commits, files, modes, content). Any missing field is a no. A hint for
+    the recommendations: `po-act.sh enqueue` runs the same gate again."""
+    return dependabot_candidate(pr) and pr.get("dependabot_gate") is True
 
 
 def release_covers_head(actor_login, head_oid, approvals):
@@ -4694,7 +4724,9 @@ def _build_pr_summaries(prs):
         # An external author naming their branch feature/story-N-agent gains no
         # pipeline trust from the branch name (impersonation defeated — AC4).
         story_number = None
-        if not pr_is_external:
+        # A Dependabot PR is always a no-story PR of class dependency: no
+        # story from its branch, body or closing references (upstream text).
+        if not pr_is_external and not pr_is_dependabot:
             m = BRANCH_STORY_RE.match(head)
             if m and m.group(1) and m.group(1).isdigit():
                 story_number = int(m.group(1))
@@ -4749,7 +4781,7 @@ def _build_pr_summaries(prs):
             # Internal (or an external PR that a person released), no story,
             # no closing reference, no item branch, not a slice: reviewed with
             # the no-story prompt, verdict and enqueue bound to the head commit.
-            "is_no_story": ((not pr_is_external or pr_is_released) and story_number is None
+            "is_no_story": pr_is_dependabot or ((not pr_is_external or pr_is_released) and story_number is None
                             and epic_number is None and not BRANCH_STORY_RE.match(head)
                             and not [n for n in pr.get("closing_issue_numbers", []) if isinstance(n, int)]),
             # Its class from the paths of the PR (no_story_class.py), or None when
@@ -5215,6 +5247,7 @@ def main():
                     )
 
     # Phase 4: PR summaries (includes author trust classification — Issue #1786).
+    _warm_dependabot_gate(prs)
     pr_summaries = _build_pr_summaries(prs)
 
     # Issue #2589: inject merge-queue-derived fields _build_pr_summaries can't

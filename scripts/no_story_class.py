@@ -51,12 +51,15 @@ that a person wrote it. One rule, used by `agent-dispatch.sh review-pr`,
   dependency    every path (old names of renames too) is product code
                 whose basename is go.mod, go.sum, package.json or
                 package-lock.json (DEPENDENCY_BASENAMES). It merges only
-                when the author is the Dependabot app on a same-repository
-                `dependabot/` branch (agent-dispatch.sh
-                _dependabot_pr_trusted, bound to the head); for any other
-                author review-pr and enqueue treat it as product_code. One
-                clean agent review of the head (a review run the host
-                recorded, review_record.py) lets it merge; no person.
+                when the PR passes the Dependabot gate (dependabot_gate.py:
+                the Dependabot app's own verified commits on a
+                same-repository `dependabot/` branch, modified regular
+                manifest files, content within the allowlist, bound to the
+                head); for any other author review-pr and enqueue treat it
+                as product_code. One clean review of the head by a reviewer
+                with no GitHub token that reads only the host-fetched diff
+                (a review run the host recorded, review_record.py) lets it
+                merge; no person.
   product_code  anything else (product code, scripts, `.github/`,
                 `Makefile`, `go.mod` next to any other path, files at the
                 top): no no-story path; it needs an issue. Also a path that
@@ -103,9 +106,8 @@ import urllib.parse
 
 AUTO, CLAUDE_DIR, APPROVAL, PRODUCT = "auto", "claude_dir", "approval", "product_code"
 DEPENDENCY = "dependency"
-# The dependency manifests: one definition, read by po-cycle-preflight.py
-# (dependabot_pr_trusted). agent-dispatch.sh _dependabot_pr_trusted carries
-# the same four names in jq; review_pr_detection.test.sh checks they agree.
+# The dependency manifests: one definition, read by dependabot_gate.py (the
+# Dependabot gate that agent-dispatch.sh and po-cycle-preflight.py run).
 DEPENDENCY_BASENAMES = frozenset({"go.mod", "go.sum", "package.json", "package-lock.json"})
 TOOLING_GITLINK = ".claude/tooling"
 REPO = "cfg-is/cfgms"

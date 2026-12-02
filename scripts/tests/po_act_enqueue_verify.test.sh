@@ -59,6 +59,7 @@ done
 case "$1 $2" in
   "pr view")
     case "$*" in
+      *"--json author --jq"*) echo jrdnr ;;
       *headRefOid*)  echo "$HEAD_SHA" ;;
       *baseRefName*) echo develop ;;
       *headRefName*) echo feature/story-12-agent ;;
