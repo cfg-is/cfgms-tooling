@@ -230,8 +230,8 @@ any lookup, parse or tool error refuses:
    - `go.mod`: in `go mod edit -json` only Require, Go and Toolchain may
      differ. Require keeps the same module paths (a new one refuses, also as
      `// indirect`), no version goes down (semver order, pseudo-versions
-     included), and the only comment allowed is `// indirect`. Because that
-     JSON leaves `godebug` out, the text of every directive other than
+     included), and the only comment allowed is `// indirect`. Because go 1.23
+     to 1.25 leave `godebug` out of that JSON (1.26 and later emit it), the text of every directive other than
      require, go and toolchain must also be equal.
    - `go.sum`: no content check.
    - The go binary is `CFGMS_GO`, else `/usr/local/go/bin/go`, else `go` on

@@ -11,6 +11,7 @@ Run: python3 scripts/tests/test-dependabot-gate.py
 """
 import importlib.util
 import json
+import re
 import os
 import subprocess
 import sys
@@ -303,12 +304,51 @@ class GoMod(unittest.TestCase):
     def test_tool(self):
         self.assertIn("Tool changed", self.r24(self.NEW + "\ntool golang.org/x/tools/cmd/stringer\n"))
 
+    # Whether `go mod edit -json` shows godebug depends on the go: 1.23 to
+    # 1.25 leave it out (only the text view sees it), 1.26 and later emit a
+    # GoDebug field (the JSON comparison sees it first). A godebug change must
+    # refuse either way: the first two tests use whichever go the gate
+    # resolves, the next two force each path.
+    GODEBUG_LINE = "\ngodebug default=go1.21\n"
+    GODEBUG_BLOCK = "\ngodebug (\n\tpanicnil=1\n)\n"
+
     def test_godebug(self):
-        # go mod edit -json leaves godebug out: the text view catches it
-        self.assertIn("godebug lines changed", self.r24(self.NEW + "\ngodebug default=go1.21\n"))
+        self.assertRegex(self.r24(self.NEW + self.GODEBUG_LINE) or "", r"(?i)godebug")
 
     def test_godebug_block(self):
-        self.assertIn("godebug lines changed", self.r24(self.NEW + "\ngodebug (\n\tpanicnil=1\n)\n"))
+        self.assertRegex(self.r24(self.NEW + self.GODEBUG_BLOCK) or "", r"(?i)godebug")
+
+    @staticmethod
+    def _godebug_of(text):
+        return re.findall(r"(?m)^\s*(?:godebug\s+)?([A-Za-z0-9_.-]+=[^\s=>]+)\s*$", text)
+
+    def _check(self, parse, extra):
+        old = fx.GOMOD_BASE.replace("go 1.22", "go 1.24")
+        try:
+            dg.check_go_mod(old, self.NEW + extra, "go.mod", parse)
+        except dg.Refused as e:
+            return str(e)
+        return None
+
+    def test_godebug_text_path(self):
+        # a go that leaves godebug out of the JSON (1.23-1.25)
+        def parse(text):
+            return {k: v for k, v in dg.go_mod_json(text).items() if k != "GoDebug"}
+        for extra in (self.GODEBUG_LINE, self.GODEBUG_BLOCK):
+            self.assertIn("godebug lines changed", self._check(parse, extra) or "", extra)
+
+    def test_godebug_json_path(self):
+        # a go that emits GoDebug (1.26 and later)
+        def parse(text):
+            return dict(dg.go_mod_json(text), GoDebug=self._godebug_of(text) or None)
+        for extra in (self.GODEBUG_LINE, self.GODEBUG_BLOCK):
+            self.assertIn("GoDebug changed", self._check(parse, extra) or "", extra)
+
+    def test_godebug_unchanged_passes_both_paths(self):
+        old = fx.GOMOD_BASE.replace("go 1.22", "go 1.24") + self.GODEBUG_LINE
+        for parse in (lambda t: {k: v for k, v in dg.go_mod_json(t).items() if k != "GoDebug"},
+                      lambda t: dict(dg.go_mod_json(t), GoDebug=self._godebug_of(t) or None)):
+            dg.check_go_mod(old, self.NEW + self.GODEBUG_LINE, "go.mod", parse)
 
     def test_quoted_replace_path_only_json_sees(self):
         # the text view cuts "../a//b" at the comment marker, so only the

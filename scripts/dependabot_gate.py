@@ -49,7 +49,8 @@ lookup, parse or tool error fails it (fail closed).
                                   Go and Toolchain may differ; Require keeps
                                   the same module paths and no version goes
                                   down; the only comment is `// indirect`;
-                                  and, because that JSON leaves godebug out,
+                                  and, because go 1.23 to 1.25 leave godebug
+                                  out of that JSON (1.26 and later emit it),
                                   the text of every directive other than
                                   require, go and toolchain is equal.
                go.sum             no content check.
@@ -431,8 +432,8 @@ GO_MOD_FREE_DIRECTIVES = ("require", "go", "toolchain")
 def go_mod_other_lines(text):
     """Every directive line of a go.mod other than require, go and toolchain,
     comments dropped and spaces collapsed, in order, each with its directive.
-    `go mod edit -json` leaves some directives out (godebug), so this text
-    view is compared too."""
+    `go mod edit -json` of go 1.23 to 1.25 leaves godebug out (1.26 and later
+    emit it), so this text view is compared too."""
     out, block = [], None
     for raw in text.splitlines():
         line = " ".join(raw.split("//", 1)[0].split())

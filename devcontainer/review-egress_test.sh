@@ -106,24 +106,51 @@ cp "$TMP/wide.conf" "$TMP/frag-wide/claude.conf"
 printf '# nothing\n' > "$TMP/frag-empty/claude.conf"
 printf 'no-resolv\nserver=/github.com/9.9.9.9\n' > "$TMP/bad.conf"
 
+# The entrypoint runs with an empty environment plus exactly the variables
+# below (env -i), so nothing from the host or the CI runner reaches it or the
+# stubs. A stub-control variable is passed only when the caller set it.
 run_entry() {  # run_entry <CFGMS_REVIEW_EGRESS>; env overrides as VAR=value before the call; rc in $rc
   rm -rf "$TMP/egress.log" "$TMP/tokdir"
   rc=0
-  env PATH="$TMP/bin:$PATH" EGRESS_LOG="$TMP/egress.log" CFGMS_REVIEW_EGRESS="$1" \
+  local -a ctl=()
+  local v
+  for v in FW_RC IP6_OUT IPT_CHECK_RC IPT_OWNER_CHECK_RC PS_DNS_UID AGENT_UID FAKE_UID; do
+    [[ -n "${!v+set}" ]] && ctl+=("$v=${!v}")
+  done
+  env -i PATH="$TMP/bin:$PATH" HOME="$TMP" LC_ALL=C EGRESS_LOG="$TMP/egress.log" CFGMS_REVIEW_EGRESS="$1" \
     CLAUDE_CODE_OAUTH_TOKEN="${ROOT_TOKEN:-tok-root-test}" CFGMS_TEST_REVIEW_TOKEN_DIR="$TMP/tokdir" \
     CFGMS_TEST_MODEL_ONLY_CONF="${BASE:-$MODEL_ONLY}" CFGMS_TEST_MODEL_ONLY_FRAGMENT_DIR="${FRAG:-$MODEL_FRAG_DIR}" \
     DIG_API="${DIG_API-160.79.104.10\n}" DIG_GITHUB="${DIG_GITHUB:-}" CFGMS_TEST_DISABLE_IPV6="${V6DIS:-$TMP/v6-0}" \
-    bash "$ENTRY" > "$TMP/out" 2>&1 || rc=$?
+    "${ctl[@]}" bash "$ENTRY" > "$TMP/out" 2>&1 || rc=$?
+}
+# diag <label>: keeps the entrypoint's output, the stub log and the token
+# folder for the summary at the end (the runner shows only FAIL lines and
+# the last lines of a failing suite)
+diag() {
+  {
+    echo "  diag  --- $1 (rc=$rc)"
+    sed 's/^/  diag  out: /' "$TMP/out" 2>/dev/null || true
+    sed 's/^/  diag  log: /' "$TMP/egress.log" 2>/dev/null || true
+    ls -la "$TMP/tokdir" 2>&1 | sed 's/^/  diag  tokdir: /' || true
+  } >> "$TMP/diag"
 }
 log_has() { grep -qxF -- "$1" "$TMP/egress.log"; }
 echo 0 > "$TMP/v6-0"; echo 1 > "$TMP/v6-1"
 not_dropped() { [[ $rc != 0 ]] && ! grep -q '^runuser' "$TMP/egress.log" 2>/dev/null; }
 
 run_entry model-only
-check "model-only root: the token is out of the environment before the firewall (dnsmasq) and runuser" \
-  '[[ $rc == 0 ]] && log_has "init-firewall token=" && log_has "runuser token="'
-check "model-only root: the token is handed over as a 0400 file in a 0700 folder of agent's" \
-  '[[ "$(cat "$TMP/tokdir/token")" == tok-root-test && "$(stat -c %a "$TMP/tokdir/token")" == 400 && "$(stat -c %a "$TMP/tokdir")" == 700 ]] && log_has "install -d -m 0700 -o agent -g agent $TMP/tokdir" && log_has "chown agent:agent $TMP/tokdir/token"'
+f0=$fail
+check "model-only root: runs to the drop to agent" '[[ $rc == 0 ]]'
+check "model-only root: the token is out of the environment before the firewall (dnsmasq)" \
+  'log_has "init-firewall token="'
+check "model-only root: the token is out of the environment at runuser" 'log_has "runuser token="'
+check "model-only root: the token file holds the token" '[[ "$(cat "$TMP/tokdir/token")" == tok-root-test ]]'
+check "model-only root: the token file is 0400" '[[ "$(stat -c %a "$TMP/tokdir/token")" == 400 ]]'
+check "model-only root: the token folder is 0700" '[[ "$(stat -c %a "$TMP/tokdir")" == 700 ]]'
+check "model-only root: the token folder is made 0700 and owned by agent" \
+  'log_has "install -d -m 0700 -o agent -g agent $TMP/tokdir"'
+check "model-only root: the token file is given to agent" 'log_has "chown agent:agent $TMP/tokdir/token"'
+(( fail == f0 )) || diag "model-only root, first run"
 run_entry ""
 check "no egress mode: the token stays in the environment as before, no token file" \
   'log_has "runuser token=in-env" && [[ ! -e "$TMP/tokdir" ]]'
@@ -295,5 +322,6 @@ else
   echo "  skip  real dnsmasq part (dnsmasq not installed)"
 fi
 
+if [[ -s "$TMP/diag" ]]; then cat "$TMP/diag"; fi
 echo "ran ${ran} checks; failures: ${fail}"
 exit "$fail"
