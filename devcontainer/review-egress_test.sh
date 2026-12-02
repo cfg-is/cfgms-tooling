@@ -43,8 +43,19 @@ check() {  # check <description> <command string>
 mkdir -p "$TMP/bin"
 cat > "$TMP/bin/id" <<'STUB'
 #!/usr/bin/env bash
+[[ "${1:-}" == -u && "${2:-}" == agent ]] && { echo "${AGENT_UID:-1000}"; exit 0; }
 [[ "${1:-}" == -u ]] && { echo "${FAKE_UID:-0}"; exit 0; }
 echo agent
+STUB
+# ps -o uid= -C dnsmasq: PS_DNS_UID
+cat > "$TMP/bin/ps" <<'STUB'
+#!/usr/bin/env bash
+printf '%b' "${PS_DNS_UID-  65534\n}"
+STUB
+# ip6tables -S OUTPUT: IP6_OUT
+cat > "$TMP/bin/ip6tables" <<'STUB'
+#!/usr/bin/env bash
+printf '%b' "${IP6_OUT--P OUTPUT DROP\n-A OUTPUT -o lo -j ACCEPT\n}"
 STUB
 cat > "$TMP/bin/init-firewall.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -60,11 +71,15 @@ case " $* " in
 esac
 exit 0
 STUB
-# iptables: logs each call; -C (does the rule exist?) answers IPT_CHECK_RC
+# iptables: logs each call; -C (does the rule exist?) answers IPT_OWNER_CHECK_RC
+# for an owner rule (default: there) and IPT_CHECK_RC otherwise (default: not)
 cat > "$TMP/bin/iptables" <<'STUB'
 #!/usr/bin/env bash
 echo "iptables $*" >> "$EGRESS_LOG"
-[[ "${1:-}" == -C ]] && exit "${IPT_CHECK_RC:-1}"
+if [[ "${1:-}" == -C ]]; then
+  [[ "$*" == *owner* ]] && exit "${IPT_OWNER_CHECK_RC:-0}"
+  exit "${IPT_CHECK_RC:-1}"
+fi
 exit 0
 STUB
 cat > "$TMP/bin/runuser" <<'STUB'
@@ -84,10 +99,11 @@ run_entry() {  # run_entry <CFGMS_REVIEW_EGRESS>; env overrides as VAR=value bef
   rc=0
   env PATH="$TMP/bin:$PATH" EGRESS_LOG="$TMP/egress.log" CFGMS_REVIEW_EGRESS="$1" \
     CFGMS_TEST_MODEL_ONLY_CONF="${BASE:-$MODEL_ONLY}" CFGMS_TEST_MODEL_ONLY_FRAGMENT_DIR="${FRAG:-$MODEL_FRAG_DIR}" \
-    DIG_API="${DIG_API-160.79.104.10\n}" DIG_GITHUB="${DIG_GITHUB:-}" \
+    DIG_API="${DIG_API-160.79.104.10\n}" DIG_GITHUB="${DIG_GITHUB:-}" CFGMS_TEST_DISABLE_IPV6="${V6DIS:-$TMP/v6-0}" \
     bash "$ENTRY" > "$TMP/out" 2>&1 || rc=$?
 }
 log_has() { grep -qxF -- "$1" "$TMP/egress.log"; }
+echo 0 > "$TMP/v6-0"; echo 1 > "$TMP/v6-1"
 not_dropped() { [[ $rc != 0 ]] && ! grep -q '^runuser' "$TMP/egress.log" 2>/dev/null; }
 
 run_entry ""
@@ -119,6 +135,21 @@ DIG_API='' run_entry model-only
 check "model-only: api.anthropic.com does not resolve: refused" 'not_dropped && grep -q "does not resolve" "$TMP/out"'
 IPT_CHECK_RC=0 run_entry model-only
 check "model-only: the blanket ACCEPT is still there after removal: refused" 'not_dropped && grep -q "still there" "$TMP/out"'
+run_entry model-only
+check "model-only: DNS to 9.9.9.9 dropped for every uid but dnsmasq's (udp and tcp, first in the chain)" \
+  'log_has "iptables -I OUTPUT 1 -p udp --dport 53 -d 9.9.9.9 -m owner ! --uid-owner 65534 -j DROP" && log_has "iptables -I OUTPUT 1 -p tcp --dport 53 -d 9.9.9.9 -m owner ! --uid-owner 65534 -j DROP"'
+PS_DNS_UID='' run_entry model-only
+check "model-only: dnsmasq's uid unknown: refused" 'not_dropped && grep -q "dnsmasq.s uid" "$TMP/out"'
+PS_DNS_UID='65534\n0\n' run_entry model-only
+check "model-only: more than one dnsmasq uid: refused" 'not_dropped'
+PS_DNS_UID='1000\n' run_entry model-only
+check "model-only: dnsmasq running as the agent's uid: refused" 'not_dropped'
+IPT_OWNER_CHECK_RC=1 run_entry model-only
+check "model-only: the owner rule did not apply: refused" 'not_dropped && grep -q "owner rule did not apply" "$TMP/out"'
+IP6_OUT='-P OUTPUT ACCEPT\n' run_entry model-only
+check "model-only: IPv6 output neither dropped nor disabled: refused" 'not_dropped && grep -q "IPv6" "$TMP/out"'
+IP6_OUT='' V6DIS="$TMP/v6-1" run_entry model-only
+check "model-only: IPv6 disabled by sysctl (no ip6tables): runs" '[[ $rc == 0 ]] && grep -q "^runuser" "$TMP/egress.log"'
 run_entry everything
 check "an unknown egress mode: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]] && grep -q "unknown CFGMS_REVIEW_EGRESS" "$TMP/out"'
 
@@ -128,17 +159,27 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/agent-bin/setup-env.sh"
 cat > "$TMP/agent-bin/claude" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$CLAUDE_ARGS"
+echo "pwd=$PWD" >> "$CLAUDE_ARGS"
+echo "claude" >> "$PY_LOG"
 echo "nonessential=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-} errors=${DISABLE_ERROR_REPORTING:-} telemetry=${DISABLE_TELEMETRY:-}" >> "$CLAUDE_ARGS"
 exit 0
 STUB
+# python3: logs its arguments and whether the token is set, then runs python
+cat > "$TMP/agent-bin/python3" <<'STUB'
+#!/usr/bin/env bash
+echo "python3 $1 token=${CLAUDE_CODE_OAUTH_TOKEN:+set}" >> "$PY_LOG"
+exec /usr/bin/python3 "$@"
+STUB
 chmod +x "$TMP/agent-bin/"*
-printf 'Review pr:4242\n' > "$TMP/prompt.md"
+mkdir -p "$TMP/promptdir"
+printf 'Review pr:4242\n' > "$TMP/promptdir/.acceptance-review-prompt.md"
 run_agent() {  # run_agent <CFGMS_REVIEW_EGRESS> <token>; rc in $rc
-  rm -f "$TMP/claude.args"
+  rm -f "$TMP/claude.args" "$TMP/py.log"
   rc=0
   env -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -u DISABLE_ERROR_REPORTING -u DISABLE_TELEMETRY \
     PATH="$TMP/agent-bin:$TMP/bin:$PATH" FAKE_UID=1000 HOME="$TMP/home" CLAUDE_ARGS="$TMP/claude.args" \
-    CFGMS_REVIEW_EGRESS="$1" CLAUDE_CODE_OAUTH_TOKEN="$2" CFGMS_TEST_REVIEW_PROMPT_FILE="$TMP/prompt.md" \
+    PY_LOG="$TMP/py.log" CFGMS_TEST_REVIEW_INPUT_DIR=/ri CFGMS_TEST_REVIEW_VERDICT_DIR=/rv \
+    CFGMS_REVIEW_EGRESS="$1" CLAUDE_CODE_OAUTH_TOKEN="$2" CFGMS_TEST_REVIEW_PROMPT_FILE="$TMP/promptdir/.acceptance-review-prompt.md" \
     CFGMS_MODEL_ROUTING_FILE="$TMP/none.yaml" bash "$ENTRY" > "$TMP/agent.out" 2>&1 || rc=$?
 }
 run_agent model-only tok
@@ -148,12 +189,20 @@ check "agent, model-only: Bash, web tools and sub agents are denied, no MCP serv
   'grep -qx -- "--disallowedTools" "$TMP/claude.args" && grep -qx "Bash,WebFetch,WebSearch,NotebookEdit,Task,Agent" "$TMP/claude.args" && grep -qx -- "--strict-mcp-config" "$TMP/claude.args"'
 check "agent, model-only: nonessential traffic, error reporting and telemetry off" \
   'grep -qx "nonessential=1 errors=1 telemetry=1" "$TMP/claude.args"'
+check "agent, model-only: --restricted with acceptEdits and no prompts, never --dangerously-skip-permissions" \
+  'grep -qx -- "--restricted" "$TMP/claude.args" && grep -qx -- "--permission-mode" "$TMP/claude.args" && grep -qx acceptEdits "$TMP/claude.args" && grep -qx -- "--permission-prompts" "$TMP/claude.args" && grep -qx none "$TMP/claude.args" && ! grep -q -- "--dangerously-skip-permissions" "$TMP/claude.args"'
+check "agent, model-only: the file tools reach only the prompt folder, the input and the verdict folder" \
+  'grep -A2 -x -- "--add-dir" "$TMP/claude.args" | tr "\n" " " | grep -qx -- "--add-dir /ri /rv " && grep -qx "pwd=$TMP/promptdir" "$TMP/claude.args"'
+check "agent: every python after the session runs with -I and without the token" \
+  'sed -n "/^claude$/,\$p" "$TMP/py.log" | grep -q "^python3" && ! sed -n "/^claude$/,\$p" "$TMP/py.log" | grep "^python3" | grep -qv "^python3 -I token=$"'
 run_agent model-only ""
 check "agent, model-only without the long-lived token: refused, claude not run" \
   '[[ $rc != 0 && ! -e "$TMP/claude.args" ]] && grep -q "long-lived token" "$TMP/agent.out"'
 run_agent "" tok
-check "agent, no egress mode: claude keeps its default tools" \
-  '[[ $rc == 0 ]] && ! grep -qx -- "--tools" "$TMP/claude.args" && ! grep -qx -- "--strict-mcp-config" "$TMP/claude.args"'
+check "agent, no egress mode: claude keeps its default tools and permissions" \
+  '[[ $rc == 0 ]] && ! grep -qx -- "--tools" "$TMP/claude.args" && ! grep -qx -- "--strict-mcp-config" "$TMP/claude.args" && grep -qx -- "--dangerously-skip-permissions" "$TMP/claude.args" && ! grep -qx -- "--restricted" "$TMP/claude.args"'
+check "agent, no egress mode: the token is unset after the session too" \
+  '! sed -n "/^claude$/,\$p" "$TMP/py.log" | grep "^python3" | grep -q "token=set"'
 
 # --- 3. init-firewall.sh in model-only mode ----------------------------------
 mkdir -p "$TMP/fw"

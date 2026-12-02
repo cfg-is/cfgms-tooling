@@ -102,9 +102,11 @@ in it cannot change what agents run or what the founder decided. One function,
     token: when it is absent or does not decrypt, review-pr refuses
     (`review_token_unavailable`) rather than mount the credentials file. A
     detached host process waits for the container (`docker wait`) and
-    releases the `pr-<N>` lease only when the wait returns 0 or docker shows
-    the container exited or gone; on another wait error the lease stays and
-    TTL reclaim is the backstop;
+    releases the `pr-<N>` lease only when the wait returns 0 or the runtime
+    shows the container exited or gone ("no such", any case); on another
+    wait error the lease stays and TTL reclaim is the backstop. That process
+    is handed the runtime binary (docker or podman), since it does not
+    inherit the dispatch script's `docker()` shim;
   - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
     messages), and there are no Go cache volumes;
   - its input is `/review-input/` (read-only, fetched by the host): `pr.diff`
@@ -118,7 +120,11 @@ in it cannot change what agents run or what the founder decided. One function,
     does not resolve, then replaces the blanket tcp/443 ACCEPT with one
     ACCEPT per address `api.anthropic.com` resolves to at start, so 443 to a
     literal IP is blocked. If those addresses change during a run, the review
-    fails and counts as no verdict. Claude's nonessential traffic, error
+    fails and counts as no verdict. DNS to 9.9.9.9 is allowed only for
+    dnsmasq's own uid (read with ps at start; `nobody` in the image), so no
+    other process can tunnel data out through DNS, and IPv6 output must be
+    dropped by ip6tables or IPv6 disabled, else the container refuses to
+    start. Claude's nonessential traffic, error
     reporting and telemetry are off; measured with Claude Code 2.1.334 in
     token mode through a logging proxy, it then contacts only
     `api.anthropic.com`. All of this is in the mounted `review-entrypoint.sh`
@@ -128,8 +134,16 @@ in it cannot change what agents run or what the founder decided. One function,
     rebuild;
   - claude gets only the Read, Grep, Glob and Write tools (`--tools`), with
     Bash, WebFetch, WebSearch, NotebookEdit and sub agents also denied and no
-    MCP server (`--strict-mcp-config`). Write is what it needs for the
-    verdict file;
+    MCP server (`--strict-mcp-config`). It runs with `--restricted
+    --permission-mode acceptEdits --permission-prompts none`, never
+    `--dangerously-skip-permissions`: the file tools reach only `/workspace`
+    (the prompt alone), `/review-input` and `/review-verdict`, user and
+    project settings files are ignored, and anything that would need a
+    prompt is denied. So it cannot plant a `.pth` file, a `~/.claude` hook or
+    a skill for a later step: a real run in the image wrote the verdict and
+    was refused writes to `~/.local`, `~/.claude` and `/tmp`. After the
+    session the entrypoint unsets `CLAUDE_CODE_OAUTH_TOKEN` and runs every
+    python with `-I`;
   - the prompt forbids reading the PR title, body, commits and comments
     (upstream text), running a package manager or a build, and any network
     fetch. It judges only the diff: downgrades, added or removed packages,

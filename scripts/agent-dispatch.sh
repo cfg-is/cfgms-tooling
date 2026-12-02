@@ -4922,18 +4922,22 @@ PROMPT_EOF
       # container to end and releases it then. It releases only when the wait
       # returns 0 or docker shows the container exited or gone; on any other
       # wait error the container may still run, so the lease stays and TTL
-      # reclaim is the backstop.
+      # reclaim is the backstop. The detached bash does not inherit this
+      # script's docker() shim, so it is handed the runtime binary itself
+      # (docker or podman); "no such" is matched in any case (podman writes
+      # it in lower case).
       if [[ -n "$nostory_dependency" ]]; then
         setsid nohup bash -c '
-          if ! docker wait "$1" >/dev/null 2>&1; then
-            if st=$(docker inspect -f "{{.State.Status}}" "$1" 2>&1); then
+          rt="$1"
+          if ! "$rt" wait "$2" >/dev/null 2>&1; then
+            if st=$("$rt" inspect -f "{{.State.Status}}" "$2" 2>&1); then
               [[ "$st" == exited || "$st" == dead ]] || exit 0
             else
-              [[ "$st" == *"No such"* ]] || exit 0
+              [[ "${st,,}" == *"no such"* ]] || exit 0
             fi
           fi
-          bash "$2" lease-release "$3" >/dev/null 2>&1' \
-          _ "$container_name" "$PIPELINE_HELPER" "pr-${pr_num}" </dev/null >/dev/null 2>&1 &
+          bash "$3" lease-release "$4" >/dev/null 2>&1' \
+          _ "$CFGMS_CONTAINER_RUNTIME" "$container_name" "$PIPELINE_HELPER" "pr-${pr_num}" </dev/null >/dev/null 2>&1 &
       fi
       unset REVIEW_LEASE_RELEASE_ON_EXIT
       echo "REVIEW_DISPATCHED:${pr_num}:${review_story_label}:${container_id}"

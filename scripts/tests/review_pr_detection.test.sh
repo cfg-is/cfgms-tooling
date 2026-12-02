@@ -809,6 +809,16 @@ if [[ "${1:-}" == run ]]; then
 fi
 # the lease watcher: DOCKER_WAIT_RC is docker wait's exit code; DOCKER_INSPECT_OUT
 # and DOCKER_INSPECT_RC are what docker inspect then prints and returns
+# Under podman (this stub is also installed as `podman`), the real docker
+# binary knows none of podman's containers: STUB_DOCKER_FOREIGN=1 makes the
+# stub, when called as `docker`, answer wait/inspect as real docker would.
+rt_name="$(basename "$0")"
+if [[ "${1:-}" == wait || "${1:-}" == inspect ]]; then
+  echo "$rt_name $1" >> "$PR_ROOT/runtime-calls.txt"
+  if [[ "$rt_name" == docker && -n "${STUB_DOCKER_FOREIGN:-}" ]]; then
+    echo "Error: No such object: $2"; exit 1
+  fi
+fi
 if [[ "${1:-}" == wait ]]; then
   echo "wait $2" >> "$PR_ROOT/docker-wait.txt"
   exit "${DOCKER_WAIT_RC:-0}"
@@ -820,6 +830,7 @@ fi
 exit 0
 STUB
 chmod +x "$PR_ROOT/bin/docker"
+ln -s docker "$PR_ROOT/bin/podman"
 # systemd-creds for the long-lived token: prints a fake token, or fails when
 # NS_TOKEN_FAIL is set (a credential that does not decrypt)
 cat > "$PR_ROOT/bin/systemd-creds" <<'STUB'
@@ -925,7 +936,7 @@ run_nostory() {
   printf 'truncated=%s\n%b\n' "${NS_TRUNC:-false}" "$tree" > "$PR_ROOT/tree.txt"
   rm -rf "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/review-input.diff" "$PR_ROOT/review-input" \
     "$PR_ROOT/workspace-ls.txt" "$PR_ROOT/docker-wait.txt" "$PR_ROOT/lease-calls.txt" "$PR_ROOT/token-env.txt" \
-    "$PR_ROOT/token-decrypted"
+    "$PR_ROOT/token-decrypted" "$PR_ROOT/runtime-calls.txt"
   PR_ROOT="$PR_ROOT" GH_FIXTURE="$PR_ROOT/meta.json" GH_FILES_LIST="$PR_ROOT/files.txt" \
     GH_FILES_COUNT="${NS_COUNT:-$#}" GH_TREE="$PR_ROOT/tree.txt" GH_BASE_SHA="$NS_BASE" \
     GH_TOOLING_OLD="${NS_OLD-2222222222222222222222222222222222222222}" \
@@ -1116,6 +1127,12 @@ watch_case dep-watch-gone "Error: No such object: cfg-agent-review-pr-4242" 1
 assert_adv "lease watcher: wait error, container gone: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 watch_case dep-watch-exited exited 0
 assert_adv "lease watcher: wait error, container exited: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
+# podman: the detached watcher must ask podman, not the docker binary (which
+# knows none of podman's containers and would say "No such object")
+CFGMS_CONTAINER_RUNTIME=podman STUB_DOCKER_FOREIGN=1 watch_case dep-watch-podman-running running 0
+assert_adv "lease watcher (podman): podman is asked, never docker; container still running: the lease is kept" "grep -qx 'podman wait' '$PR_ROOT/runtime-calls.txt' && grep -qx 'podman inspect' '$PR_ROOT/runtime-calls.txt' && ! grep -q '^docker ' '$PR_ROOT/runtime-calls.txt' && ! grep -q '^lease-release' '$PR_ROOT/lease-calls.txt'"
+CFGMS_CONTAINER_RUNTIME=podman STUB_DOCKER_FOREIGN=1 watch_case dep-watch-podman-gone "Error: no such container cfg-agent-review-pr-4242" 1
+assert_adv "lease watcher (podman): podman's lower-case 'no such container': the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_DEP_NAMES=fail \
   run_nostory dep-nonames false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
 refused dep-nonames "review_input_unavailable"
