@@ -755,7 +755,27 @@ def sigterm_raises():
     try:
         yield
     finally:
-        signal.signal(signal.SIGTERM, old)
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
+
+
+@contextlib.contextmanager
+def sigterm_ignored():
+    """While active, SIGTERM is ignored (a second SIGTERM must not abort the
+    restore); the previous handler is put back afterwards."""
+    try:
+        old = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+    except (ValueError, AttributeError, OSError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
+
+
+# The restore's podman calls (label check, then the exec) must end well inside the
+# unit's TimeoutStopSec (90 s) after a SIGTERM.
+RESTORE_TIMEOUT_SECONDS = 20
 
 
 def _raise_terminated(signum, frame):
@@ -811,15 +831,22 @@ def scenario_drift(ctx, stewards, cycle_no):
                            f"the change (want {MARKER_MODE})")
                 return
             ctx.check_kill("drift/inject")
-            rt.chmod(name, DRIFT_MODE, path, from_mode=MARKER_MODE.lstrip("0"))
         except cell.RuntimeFailure as e:
             ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000), f"{sid}: {e}")
             return
-        t1 = ctx.clock()
-        ctx.record("drift", "inject", True, int((t1 - t0) * 1000))
-        deadline = t1 + dr["correct_seconds"]
-        ended = "interrupted"
+        # From the chmod on, whatever ends this block other than a correction (or a
+        # chmod that reports nothing changed) restores the mode in the finally.
+        ended, t1 = "interrupted", t0
         try:
+            try:
+                rt.chmod(name, DRIFT_MODE, path, from_mode=MARKER_MODE.lstrip("0"))
+            except cell.RuntimeFailure as e:
+                ended = None
+                ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000), f"{sid}: {e}")
+                return
+            t1 = ctx.clock()
+            ctx.record("drift", "inject", True, int((t1 - t0) * 1000))
+            deadline = t1 + dr["correct_seconds"]
             while True:
                 ctx.sleep(5)
                 if ctx.clock() >= deadline:
@@ -833,19 +860,22 @@ def scenario_drift(ctx, stewards, cycle_no):
                     ended = None
                     ctx.record("drift", "corrected", True, int((ctx.clock() - t1) * 1000))
                     return
-        except BaseException as e:
+        except Exception as e:  # noqa: BLE001  (one finding: the corrected row below says why)
+            ended = f"interrupted by {type(e).__name__}: {e}"
+        except BaseException as e:   # Terminated, KeyboardInterrupt: restore, then let it end the cycle
             ended = f"interrupted by {type(e).__name__}"
             raise
         finally:
             if ended is not None:
-                ms = int((ctx.clock() - t1) * 1000)
-                try:
-                    ctx.check_kill("drift/restore")
-                    rt.chmod(name, MARKER_MODE, path)
-                    restored = "restored by the driver"
-                except (cell.RuntimeFailure, fence.Stopped, OSError, subprocess.SubprocessError) as e:
-                    restored = f"not restored: {e}"
-                ctx.record("drift", "corrected", False, ms, f"{sid} {ended}; {restored}")
+                with sigterm_ignored():
+                    ms = int((ctx.clock() - t1) * 1000)
+                    try:
+                        ctx.check_kill("drift/restore")
+                        rt.chmod(name, MARKER_MODE, path, timeout=RESTORE_TIMEOUT_SECONDS)
+                        restored = "restored by the driver"
+                    except (cell.RuntimeFailure, fence.Stopped, OSError, subprocess.SubprocessError) as e:
+                        restored = f"not restored: {e}"
+                    ctx.record("drift", "corrected", False, ms, f"{sid} {ended}; {restored}")
 
 
 RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push, "drift": scenario_drift,
@@ -1515,6 +1545,10 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                 try:
                     rev = run_cycle(comp, settings, cycle_no, runner=runner)
                     print(f"load: cycle {cycle_no} done on revision {rev}", file=out, flush=True)
+                except Terminated as e:
+                    # The drift scenario restored its change; rows already written stay.
+                    print(f"load: cycle {cycle_no} terminated ({e})", file=out, flush=True)
+                    return 1
                 except Exception as e:  # noqa: BLE001  (the loop never stops on a cycle failure)
                     print(f"load: cycle {cycle_no} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
                     if args.once:

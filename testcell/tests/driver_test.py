@@ -922,10 +922,12 @@ class FakePodman:
     read and may raise or change state (a kill switch, a signal)."""
 
     def __init__(self, clock, correct_after=40, modes=None, labels=("vsteward-001", "vsteward-002"),
-                 on_read=None, chmod_fails=False):
+                 on_read=None, chmod_fails=False, on_chmod=None):
         self.clock, self.correct_after = clock, correct_after
         self.modes = dict(modes or {"vsteward-001": "644", "vsteward-002": "644"})
         self.labels, self.on_read, self.chmod_fails = set(labels), on_read, chmod_fails
+        # on_chmod(mode) runs after a chmod took effect (a signal arriving during the exec).
+        self.on_chmod, self.timeouts = on_chmod, []
         self.drifted_at, self.calls, self.reads = {}, [], 0
 
     def file_mode(self, name, path, timeout=30):
@@ -948,8 +950,11 @@ class FakePodman:
         if self.chmod_fails or (from_mode is not None and self.modes.get(name) != from_mode):
             raise cell.RuntimeFailure(f"chmod {mode}: {path} is not a regular file; nothing changed")
         self.modes[name] = mode
+        self.timeouts.append(timeout)
         if mode == driver.DRIFT_MODE:
             self.drifted_at[name] = self.clock()
+        if self.on_chmod:
+            self.on_chmod(mode)
 
 
 class DriftTests(unittest.TestCase):
@@ -1004,10 +1009,92 @@ class DriftTests(unittest.TestCase):
                 raise OSError("podman went away")
         with tempfile.TemporaryDirectory() as tmp:
             rows = self.run_drift(tmp, lambda c: FakePodman(c, correct_after=None, on_read=boom))
-        self.assertEqual([(r["step"], r["ok"]) for r in rows],
-                         [("inject", True), ("corrected", False), ("error", False)])
-        self.assertEqual(rows[1]["detail"], f"{SID1} interrupted by OSError; restored by the driver")
+        # One finding: the corrected row says why; no separate drift/error row.
+        self.assertEqual([(r["step"], r["ok"]) for r in rows], [("inject", True), ("corrected", False)])
+        self.assertEqual(rows[1]["detail"],
+                         f"{SID1} interrupted by OSError: podman went away; restored by the driver")
         self.assertEqual(self.pod.modes["vsteward-001"], "0644")
+        # The restore's podman calls use the short timeout (systemd SIGKILLs 90 s after SIGTERM).
+        self.assertEqual(self.pod.timeouts[-1], driver.RESTORE_TIMEOUT_SECONDS)
+
+    def test_sigterm_during_the_inject_chmod_still_restores_the_mode(self):
+        def term(mode):
+            if mode == driver.DRIFT_MODE:   # the change took effect, then the signal arrived
+                raise driver.Terminated("signal 15")
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rev").write_text("abc1234\n")
+            comp = composition(tmp, scenarios=["config_push", "drift"],
+                               config_push={"converge_interval": "60s"}, drift={"correct_seconds": 90})
+            settings = driver.load_settings(comp)
+            clock = FakeClock()
+            cli = FakeCLI(clock, dict(job_handlers(["Status:  completed\n"])))
+            pod = FakePodman(clock, correct_after=None, on_chmod=term)
+            rec = driver.BufferedRecorder(settings["results_dir"])
+            with self.assertRaises(driver.Terminated):
+                driver.run_cycle(comp, settings, 0, runner=cli, clock=clock, sleep=clock.sleep, rows=ROWS,
+                                 podman=pod, recorder=rec)
+        self.assertEqual(pod.modes["vsteward-001"], "0644")
+        drift = [(r["step"], r["detail"]) for r in rec.rows if r["scenario"] == "drift"]
+        self.assertEqual(drift, [("corrected", f"{SID1} interrupted by Terminated; restored by the driver")])
+
+    def test_a_second_sigterm_during_the_restore_is_ignored(self):
+        import signal as sig
+        if sys.platform == "win32" or not hasattr(os, "kill"):
+            self.skipTest("needs POSIX signals")
+
+        def again(mode):
+            if mode == driver.DRIFT_MODE:
+                raise driver.Terminated("signal 15")
+            os.kill(os.getpid(), sig.SIGTERM)   # during the restore
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rev").write_text("abc1234\n")
+            comp = composition(tmp, scenarios=["config_push", "drift"],
+                               config_push={"converge_interval": "60s"}, drift={"correct_seconds": 90})
+            settings = driver.load_settings(comp)
+            clock = FakeClock()
+            cli = FakeCLI(clock, dict(job_handlers(["Status:  completed\n"])))
+            pod = FakePodman(clock, correct_after=None, on_chmod=again)
+            rec = driver.BufferedRecorder(settings["results_dir"])
+            with self.assertRaises(driver.Terminated):
+                driver.run_cycle(comp, settings, 0, runner=cli, clock=clock, sleep=clock.sleep, rows=ROWS,
+                                 podman=pod, recorder=rec)
+            self.assertEqual(sig.getsignal(sig.SIGTERM), sig.SIG_DFL)
+        self.assertEqual([r["detail"] for r in rec.rows if r["step"] == "corrected"],
+                         [f"{SID1} interrupted by Terminated; restored by the driver"])
+
+    def test_signal_helpers_put_back_sig_dfl_when_the_old_handler_is_unknown(self):
+        calls = []
+
+        def fake_signal(signum, handler):
+            calls.append(handler)
+            return None   # signal.signal returns None for a handler not installed from Python
+        orig = driver.signal.signal
+        driver.signal.signal = fake_signal
+        try:
+            for helper in (driver.sigterm_raises, driver.sigterm_ignored):
+                calls.clear()
+                with helper():
+                    pass
+                self.assertEqual(calls[-1], driver.signal.SIG_DFL, helper.__name__)
+        finally:
+            driver.signal.signal = orig
+
+    def test_run_once_exits_1_on_terminated_without_a_traceback(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            cpath = os.path.join(tmp, "cell.json")
+            Path(cpath).write_text(json.dumps(composition(tmp, scenarios=["api_reads"])))
+
+            def terminated(comp, settings, n, runner=None):
+                raise driver.Terminated("signal 15")
+            orig = driver.run_cycle
+            driver.run_cycle = terminated
+            try:
+                out = io.StringIO()
+                rc = driver.main(["--composition", cpath, "run", "--once"], out=out)
+            finally:
+                driver.run_cycle = orig
+        self.assertEqual(rc, 1)
+        self.assertIn("terminated (signal 15)", out.getvalue())
 
     def test_sigterm_during_the_wait_restores_the_mode_and_the_cycle_writes_the_finding(self):
         import signal as sig
@@ -1136,6 +1223,14 @@ class DriftTests(unittest.TestCase):
                 out = cell.LABEL_VALUE + "\n" if argv[1] == "inspect" else printed
                 return subprocess.CompletedProcess(argv, 0, out, "")
             return run
+        calls.clear()
+        timeouts = []
+
+        def timed(argv, **kw):
+            timeouts.append(kw.get("timeout"))
+            return labeled("/var/lib/m\n")(argv, **kw)
+        cell.Podman(runner=timed).chmod("vsteward-001", "644", "/var/lib/m", timeout=20)
+        self.assertEqual(timeouts, [20, 20])   # the label check and the exec
         calls.clear()
         cell.Podman(runner=labeled("/var/lib/m\n")).chmod("vsteward-001", "600", "/var/lib/m", from_mode="644")
         self.assertEqual(calls[-1], ["exec", "vsteward-001", "find", "/var/lib/m", "-maxdepth", "0", "-type", "f",

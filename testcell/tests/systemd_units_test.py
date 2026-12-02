@@ -107,6 +107,15 @@ class UnitStructureTests(unittest.TestCase):
         self.assertIn("/usr/bin/python3 -I ", start)
         self.assertTrue(start.endswith("driver.py --composition /etc/cfgms-testcell/cell.json cycle"), start)
 
+    def test_stop_timeout_leaves_room_for_the_drift_restore(self):
+        # driver.py: after SIGTERM the drift restore makes two podman calls of up to
+        # RESTORE_TIMEOUT_SECONDS each, then the cycle writes its rows.
+        u = parse("cfgms-testcell-load.service")
+        self.assertEqual(one(u, "Service", "TimeoutStopSec"), "90s")
+        self.assertEqual(one(u, "Service", "TimeoutStartSec"), "20min")
+        self.assertLess(2 * driver.RESTORE_TIMEOUT_SECONDS + 30, 90)
+        self.assertEqual(driver.UNIT_TIMEOUT_SECONDS, 20 * 60)
+
     def test_verdicts_are_not_unit_failures(self):
         # driver.py compare: 3 regression, 4 insufficient; 1 and 2 must fail the unit.
         u = parse("cfgms-testcell-load.service")

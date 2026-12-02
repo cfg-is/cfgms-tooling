@@ -398,13 +398,13 @@ class Podman:
         self._run(["network", "create", "--opt", f"mtu={mtu}", name])
         return True
 
-    def labeled(self, name):
+    def labeled(self, name, timeout=PODMAN_TIMEOUT_S):
         r = self._run(["inspect", "--format", "{{index .Config.Labels \"%s\"}}" % LABEL_KEY, name],
-                      check=False)
+                      check=False, timeout=timeout)
         return r.returncode == 0 and r.stdout.strip() == LABEL_VALUE
 
-    def _require_label(self, name):
-        if not self.labeled(name):
+    def _require_label(self, name, timeout=PODMAN_TIMEOUT_S):
+        if not self.labeled(name, timeout=timeout):
             raise RuntimeFailure(f"refusing to touch {name}: no {LABEL_KEY}={LABEL_VALUE} label")
 
     def create(self, comp, name, mac):
@@ -452,8 +452,8 @@ class Podman:
         for m in (mode, from_mode):
             if m is not None and (not isinstance(m, str) or not OCTAL_RE.fullmatch(m)):
                 raise RuntimeFailure(f"refusing chmod: {m!r} is not an octal mode")
-        self._require_label(name)
-        perm = ["-perm", from_mode] if from_mode is not None else []
+        self._require_label(name, timeout=timeout)
+        perm =["-perm", from_mode] if from_mode is not None else []
         r = self._run(["exec", name, "find", path, "-maxdepth", "0", "-type", "f", *perm,
                        "-exec", "chmod", mode, "{}", ";", "-print"], timeout=timeout)
         if (r.stdout or "").strip() != path:

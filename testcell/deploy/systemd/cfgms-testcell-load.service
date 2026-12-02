@@ -30,6 +30,10 @@ SuccessExitStatus=3 4
 # together. On SIGTERM the drift scenario restores the file mode and the cycle writes
 # the rows it has.
 TimeoutStartSec=20min
+# After that SIGTERM, systemd sends SIGKILL once this passes. The drift restore's
+# podman calls are bounded by driver.py RESTORE_TIMEOUT_SECONDS (20 s each, a label
+# check and one exec): keep this above twice that, with room for writing the rows.
+TimeoutStopSec=90s
 
 # The automation grant credential (load.grant.credential = {"systemd_credential":
 # "load-grant"}), decrypted into $CREDENTIALS_DIRECTORY for this run only. Needed only
