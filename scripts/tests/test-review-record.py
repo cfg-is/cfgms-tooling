@@ -309,6 +309,30 @@ class Collect(Base):
         self.assertEqual(rr.collect(), 0)
         self.assertEqual(rr.count("7", HEAD_A), (0, 0))
 
+    def test_the_selected_runtime_is_asked_when_no_override_is_set(self):
+        # With no CFGMS_REVIEW_RECORD_DOCKER, the program is the host's runtime
+        # (scripts/fsm/runtime.py). Only a "podman" on PATH can answer here, so
+        # a hard-coded "docker" leaves the run pending.
+        bindir = os.path.join(self.tmp.name, "bin")
+        os.mkdir(bindir)
+        os.rename(self.docker, os.path.join(bindir, "podman"))
+        os.environ.pop("CFGMS_REVIEW_RECORD_DOCKER")
+        saved = {k: os.environ.get(k) for k in ("PATH", "CFGMS_CONTAINER_RUNTIME")}
+        os.environ["PATH"] = bindir + os.pathsep + "/usr/bin" + os.pathsep + "/bin"
+        os.environ["CFGMS_CONTAINER_RUNTIME"] = "podman"
+        try:
+            self.passed()
+            self.assertEqual(rr.collect(), 1)
+            self.passed()
+            os.environ["CFGMS_CONTAINER_RUNTIME"] = "no-such-runtime"
+            self.later()
+            self.assertEqual(rr.collect(), 0)  # an unknown runtime cannot be asked
+        finally:
+            for k, v in saved.items():
+                os.environ.pop(k, None)
+                if v is not None:
+                    os.environ[k] = v
+
     def test_live_states_leave_the_run_pending(self):
         self.passed()
         self.later()
