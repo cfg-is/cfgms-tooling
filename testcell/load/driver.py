@@ -142,7 +142,6 @@ mismatch older than deploy_max_seconds, an unreadable deploy state, no revision)
 """
 
 import argparse
-import contextlib
 import datetime
 import json
 import math
@@ -163,6 +162,8 @@ import baseline  # noqa: E402  (testcell: Prometheus load baselines)
 import cell  # noqa: E402  (same directory; shares composition loading)
 import fence  # noqa: E402  (kill switch and target fence)
 import scenarios  # noqa: E402  (grant and web-session scenarios)
+import term  # noqa: E402  (SIGTERM handling shared with the scenarios)
+from term import Terminated, _raise_terminated, sigterm_deferred, sigterm_raises  # noqa: E402,F401
 import credstore  # noqa: E402  (testcell's OS credential store loader)
 import realstewards  # noqa: E402  (testcell: terminal-safe controller text)
 from alerts import AlertSink  # noqa: E402  (testcell's append-only alert sink)
@@ -222,15 +223,11 @@ FINDING_STEPS = (("config_push", "converge"), ("drift", "inject"), ("drift", "co
 # The mode the drift check sets by hand on the marker file.
 DRIFT_MODE = "600"
 # deploy/systemd/cfgms-testcell-load.service TimeoutStartSec (20min); a test pins
-# the two together. CYCLE_MARGIN_SECONDS covers the other scenarios' CLI calls.
+# the two together. cycle_budget adds every enabled scenario's longest wait;
+# CYCLE_MARGIN_SECONDS is a rough allowance for the rest (API reads, uploads, the
+# cell status read), not a measured bound.
 UNIT_TIMEOUT_SECONDS = 1200
 CYCLE_MARGIN_SECONDS = 300
-
-
-class Terminated(BaseException):
-    """SIGTERM arrived (the unit's stop or timeout). A BaseException, so no
-    "except Exception" swallows it; the drift scenario's finally restores the mode
-    and the unattended cycle still writes the rows it has."""
 
 
 def interval_seconds(v):
@@ -312,14 +309,6 @@ def load_settings(comp):
             raise cell.CompositionError(
                 f"load.drift.correct_seconds must be an integer of at least the converge interval plus 15 s "
                 f"({lo}) and less than load.interval_seconds")
-        # config_push (its job, then its converge reads) runs before drift; the whole
-        # cycle must end inside the unit's TimeoutStartSec, or the unit stops it mid-poll.
-        budget = cp["timeout_seconds"] + cp["converge_seconds"] + dr["correct_seconds"] + CYCLE_MARGIN_SECONDS
-        if budget >= UNIT_TIMEOUT_SECONDS:
-            raise cell.CompositionError(
-                f"load.config_push.timeout_seconds + converge_seconds + load.drift.correct_seconds + "
-                f"{CYCLE_MARGIN_SECONDS} s ({budget} s) must stay below the load unit's TimeoutStartSec "
-                f"({UNIT_TIMEOUT_SECONDS} s)")
     s["drift"] = dr
     th = dict(DEFAULTS["thresholds"], **(raw.get("thresholds") or {}))
     if not _int_in(th["min_samples"], 1, 100000) or not _num_in(th["max_p95_ratio"], 1.0, 100.0) or \
@@ -355,7 +344,36 @@ def load_settings(comp):
     if not _int_in(s["deploy_max_seconds"], 300, 86400):
         raise cell.CompositionError("load.deploy_max_seconds must be an integer from 300 to 86400")
     s.update(scenarios.load_settings(raw, comp, s["scenarios"]))
+    budget, parts = cycle_budget(s)
+    if budget >= UNIT_TIMEOUT_SECONDS:
+        raise cell.CompositionError(
+            f"the enabled scenarios' longest waits ({' + '.join(parts)} + {CYCLE_MARGIN_SECONDS} s margin "
+            f"= {budget} s) must stay below the load unit's TimeoutStartSec ({UNIT_TIMEOUT_SECONDS} s)")
     return s
+
+
+def cycle_budget(s):
+    """(seconds, parts): the worst case of one cycle, the sum of every enabled
+    scenario's bounded waits plus CYCLE_MARGIN_SECONDS. The whole cycle must end
+    inside the unit's TimeoutStartSec, or the unit stops it with SIGTERM mid-poll.
+    Scenarios with no long wait (api_reads, api_read, web_session) are covered by
+    the margin."""
+    on, parts, total = s["scenarios"], [], CYCLE_MARGIN_SECONDS
+
+    def add(name, secs):
+        nonlocal total
+        parts.append(f"{name} {secs} s")
+        total += secs
+    if "config_push" in on:
+        add("load.config_push.timeout_seconds", s["config_push"]["timeout_seconds"])
+        add("load.config_push.converge_seconds", s["config_push"]["converge_seconds"])
+    if "drift" in on:
+        add("load.drift.correct_seconds", s["drift"]["correct_seconds"])
+    if scenarios.SCRIPT_RUN in on:
+        add("load.script_run.timeout_seconds", s[scenarios.SCRIPT_RUN]["timeout_seconds"])
+    if scenarios.WORKFLOW_RUN in on:
+        add("load.workflow_run.timeout_seconds", s[scenarios.WORKFLOW_RUN]["timeout_seconds"])
+    return total, parts or ["no long waits"]
 
 
 def read_revision(path):
@@ -616,7 +634,7 @@ def check_convergence(ctx, stewards, content, t0):
     instead of a failure: never ok, never a latency sample. A wrong mode, a missing
     file or no DNA read stays a failure."""
     cp = ctx.settings["config_push"]
-    pending, last = list(stewards), {}
+    pending, last, latest_read = list(stewards), {}, {}
     deadline = ctx.clock() + cp["converge_seconds"]
     first = True
     while pending:
@@ -631,11 +649,14 @@ def check_convergence(ctx, stewards, content, t0):
                           ["steward", "dna", fence.target_selector(pending), "--json"],
                           max(1, min(120, int(remaining))), "config_push/converge")
         except (subprocess.TimeoutExpired, OSError):
+            for sid in pending:
+                latest_read[sid] = False
             continue
         seen = dna_attributes(r.stdout, pending)
         now_ms = int((ctx.clock() - t0) * 1000)
         for sid in list(pending):
             why = marker_mismatch(seen.get(sid), content)
+            latest_read[sid] = sid in seen
             if sid in seen or sid not in last:
                 # A failed entry in this read keeps the reason an earlier read gave.
                 last[sid] = why
@@ -647,6 +668,11 @@ def check_convergence(ctx, stewards, content, t0):
     gap = cp.get("converge_known_gap")
     for sid in pending:
         why = last.get(sid) or "no DNA read"
+        if why != "no DNA read" and not latest_read.get(sid):
+            # Only a steward whose latest read succeeded and still showed an earlier
+            # content is the known gap below; one that stopped answering stays a
+            # failure, and its reason says so.
+            why += "; the latest DNA read failed"
         if gap and why == "content differs":
             ctx.record("config_push", "converge", False, ms,
                        f"{sid} not measured: DNA still showed an earlier content after "
@@ -747,53 +773,9 @@ def drift_container(ctx, sid):
     return rows[0]["name"], None
 
 
-@contextlib.contextmanager
-def sigterm_raises():
-    """While active, SIGTERM raises Terminated in the main thread, so a finally
-    runs before the process ends. Outside the main thread (no signal handlers
-    there) or where SIGTERM does not exist, nothing changes."""
-    try:
-        old = signal.signal(signal.SIGTERM, _raise_terminated)
-    except (ValueError, AttributeError, OSError):
-        yield
-        return
-    try:
-        yield
-    finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
-
-
-class _SigtermNote:
-    hit = False
-
-
-@contextlib.contextmanager
-def sigterm_deferred():
-    """While active, SIGTERM only sets .hit on the yielded note, so it cannot abort
-    the restore; the caller raises Terminated afterwards if .hit is set and none is
-    already propagating. The previous handler is put back afterwards."""
-    note = _SigtermNote()
-
-    def noted(signum, frame):
-        note.hit = True
-    try:
-        old = signal.signal(signal.SIGTERM, noted)
-    except (ValueError, AttributeError, OSError):
-        yield note
-        return
-    try:
-        yield note
-    finally:
-        signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
-
-
 # The restore's podman calls (label check, then the exec) must end well inside the
 # unit's TimeoutStopSec (90 s) after a SIGTERM.
 RESTORE_TIMEOUT_SECONDS = 20
-
-
-def _raise_terminated(signum, frame):
-    raise Terminated(f"signal {signum}")
 
 
 def scenario_drift(ctx, stewards, cycle_no):
@@ -885,7 +867,7 @@ def scenario_drift(ctx, stewards, cycle_no):
             raise
         finally:
             if ended is not None:
-                with sigterm_deferred() as term:
+                def restore():
                     try:
                         ctx.check_kill("drift/restore")
                         # After a failed inject, set the mode back only if our chmod took
@@ -894,6 +876,9 @@ def scenario_drift(ctx, stewards, cycle_no):
                         rt.chmod(name, MARKER_MODE, path, timeout=RESTORE_TIMEOUT_SECONDS,
                                  from_mode=None if injected else DRIFT_MODE)
                         restored = "restored by the driver"
+                    except cell.NothingChanged as e:
+                        restored = (f"not restored: {e}" if injected else
+                                    "the drift did not take effect; nothing to restore")
                     except (cell.RuntimeFailure, fence.Stopped, OSError, subprocess.SubprocessError) as e:
                         restored = f"not restored: {e}"
                     if injected:
@@ -903,10 +888,9 @@ def scenario_drift(ctx, stewards, cycle_no):
                         # The inject itself failed or was interrupted: one inject row, no corrected row.
                         ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000),
                                    f"{sid}: {ended}; {restored}")
-                if term.hit and not propagating:
-                    # A SIGTERM during the restore still ends the cycle, now that the mode is back.
-                    raise Terminated(f"signal {int(signal.SIGTERM)}")
-
+                # SIGTERM cannot abort the restore; one noted during it still ends the
+                # cycle afterwards (term.cleanup), now that the mode is back.
+                term.cleanup(restore, propagating)
 
 RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push, "drift": scenario_drift,
            **scenarios.RUNNERS}
@@ -952,15 +936,19 @@ def run_cycle(comp, settings, cycle_no, runner=subprocess.run, clock=time.monoto
             # An empty fence means no action at all, in every scenario.
             ctx.record("cell", "no_targets", False, 0, "no target stewards confirmed in the load tenant")
             return ctx.revision
-        for name in settings["scenarios"]:
-            try:
-                RUNNERS[name](ctx, stewards, cycle_no)
-            except fence.Stopped:
-                raise
-            except Exception as e:  # noqa: BLE001
-                # If the results file itself cannot be written, this raises OSError out of
-                # the cycle; run() reports it and keeps looping.
-                ctx.record(name, "error", False, 0, f"{type(e).__name__}: {e}")
+        # SIGTERM (the unit's stop or TimeoutStartSec) raises Terminated in any
+        # scenario, so its cleanup runs (the drift restore, the grant run's end) and
+        # the caller still writes the cycle's rows.
+        with sigterm_raises():
+            for name in settings["scenarios"]:
+                try:
+                    RUNNERS[name](ctx, stewards, cycle_no)
+                except fence.Stopped:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    # If the results file itself cannot be written, this raises OSError out of
+                    # the cycle; run() reports it and keeps looping.
+                    ctx.record(name, "error", False, 0, f"{type(e).__name__}: {e}")
     except fence.Stopped as e:
         ctx.record("cell", "kill_switch", False, 0, str(e))
     return ctx.revision
@@ -1299,8 +1287,8 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
     try:
         rev = run_cycle(comp, settings, cycle_no, runner=runner, recorder=rec)
     except Terminated as e:
-        # SIGTERM during the drift scenario: its finally has restored the file and
-        # recorded why. The rows taken so far are written (after the same deploy
+        # SIGTERM during a scenario: its cleanup has run (the drift restore, the grant
+        # run's end) and recorded why. The rows taken so far are written (after the same deploy
         # check) so the finding is not lost; there is no compare.
         terminated = e
         rev = next((r["revision"] for r in getattr(rec, "rows", [])), read_revision(settings["revision_file"]))

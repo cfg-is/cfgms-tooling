@@ -221,6 +221,11 @@ class RuntimeFailure(Exception):
     pass
 
 
+class NothingChanged(RuntimeFailure):
+    """Podman.chmod ran, and find matched nothing: the file is not a regular file, or
+    not at the from mode, so nothing was changed."""
+
+
 def load_composition(path):
     try:
         with open(path) as f:
@@ -440,7 +445,8 @@ class Podman:
         strings. One exec runs find, which does not follow a symlink at path
         (-maxdepth 0 -type f), so only a regular file is changed, and with from_mode
         only while its mode is exactly that; find prints the path only when chmod
-        succeeded. Raises RuntimeFailure when nothing was changed.
+        succeeded. Raises NothingChanged (a RuntimeFailure) when the exec ran and
+        changed nothing, RuntimeFailure when it could not run.
 
         Limits: the label check and the exec are two podman calls, so a container
         replaced under the same name between them is not caught (that needs the
@@ -458,7 +464,7 @@ class Podman:
                        "-exec", "chmod", mode, "{}", ";", "-print"], timeout=timeout)
         if (r.stdout or "").strip() != path:
             want = f"a regular file at mode {from_mode}" if from_mode else "a regular file"
-            raise RuntimeFailure(f"chmod {mode}: {path} is not {want}; nothing changed")
+            raise NothingChanged(f"chmod {mode}: {path} is not {want}; nothing changed")
 
     def pending_id(self, name):
         # Only the pending_id field leaves the container: the pending-state file also

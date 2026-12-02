@@ -10,6 +10,7 @@ import json
 import os
 import ssl
 import secrets
+import signal
 import subprocess
 import sys
 import tempfile
@@ -943,6 +944,197 @@ class WorkflowRunTests(Base):
                 self.assertTrue(start["detail"].startswith(why))
                 self.assertFalse(any("/executions/" in p for p in ctl.paths()))
                 self.clear_results()
+
+    # -- follow-ups from the review of PR 121 --------------------------------------
+
+    @staticmethod
+    def deliver_sigterm():
+        """Run the SIGTERM handler installed right now, as the signal would."""
+        handler = signal.getsignal(signal.SIGTERM)
+        if not callable(handler):
+            raise AssertionError(f"SIGTERM handler is {handler!r}, not a Python handler")
+        handler(signal.SIGTERM, None)
+
+    def test_sigterm_during_the_poll_still_ends_the_run(self):
+        ctl = WorkflowController(statuses=("running",))
+        sleeps = {"n": 0}
+        real_sleep = self.clock.sleep
+
+        def sleep(s):
+            sleeps["n"] += 1
+            real_sleep(s)
+            if sleeps["n"] == 2:
+                self.deliver_sigterm()   # the unit's stop, between two reads
+        self.clock.sleep = sleep
+        with self.assertRaises(driver.Terminated):
+            self.run_wf(ctl, comp=self.comp(timeout_seconds=60))
+        rows = results(self.tmp)
+        self.assertEqual(steps(rows), ["workflow_run/run_begin", "workflow_run/start", "workflow_run/run_end"])
+        self.assertTrue(rows[-1]["ok"])
+        self.assertIn(f"/api/v1/automation/runs/{RUN}/end", ctl.paths("POST"))
+
+    def test_sigterm_during_the_run_end_does_not_abort_it(self):
+        ctl = WorkflowController()
+        transport = self.with_server(ctl)
+
+        def wrapped(method, url, headers, body, timeout):
+            if url.endswith("/end"):
+                self.deliver_sigterm()   # noted: the end call still goes out
+            return transport(method, url, headers, body, timeout)
+        with self.assertRaises(driver.Terminated):
+            self.cycle(self.comp(), transport=wrapped)
+        rows = results(self.tmp)
+        self.assertEqual(steps(rows)[-1], "workflow_run/run_end")
+        self.assertTrue(rows[-1]["ok"])
+        self.assertIn(f"/api/v1/automation/runs/{RUN}/end", ctl.paths("POST"))
+
+    def test_an_interrupt_during_the_poll_is_the_exception_that_leaves(self):
+        # KeyboardInterrupt is already ending the cycle: a SIGTERM during the run end
+        # must not replace it, and the run still ends.
+        ctl = WorkflowController(statuses=("running",))
+        transport = self.with_server(ctl)
+
+        def wrapped(method, url, headers, body, timeout):
+            if url.endswith("/end"):
+                self.deliver_sigterm()
+            return transport(method, url, headers, body, timeout)
+
+        def sleep(s):
+            raise KeyboardInterrupt
+        self.clock.sleep = sleep
+        with self.assertRaises(KeyboardInterrupt):
+            self.cycle(self.comp(timeout_seconds=60), transport=wrapped)
+        self.assertEqual(steps(results(self.tmp))[-1], "workflow_run/run_end")
+
+    def test_the_cycle_budget_counts_the_workflow_timeout(self):
+        # config_push 300 + 120, workflow_run 600, margin 300: 1320 s >= the unit's 1200 s.
+        over = {"grant": {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}},
+                "workflow_run": {"workflow": "load-probe-workflow", "version": "1.0.0", "timeout_seconds": 600}}
+        with self.assertRaises(cell.CompositionError) as cm:
+            driver.load_settings(grant_comp(self.tmp, ["config_push", "workflow_run"], **over))
+        self.assertIn("load.workflow_run.timeout_seconds 600 s", str(cm.exception))
+        over["workflow_run"]["timeout_seconds"] = 470     # 300 + 120 + 470 + 300 = 1190
+        driver.load_settings(grant_comp(self.tmp, ["config_push", "workflow_run"], **over))
+
+    def test_the_cycle_budget_counts_the_script_timeout(self):
+        over = {"grant": {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}},
+                "script_run": {"script_id": "load-probe", "version": "1.0.0", "timeout_seconds": 900}}
+        with self.assertRaises(cell.CompositionError) as cm:
+            driver.load_settings(grant_comp(self.tmp, ["script_run"], **over))
+        self.assertIn("load.script_run.timeout_seconds 900 s", str(cm.exception))
+        over["script_run"]["timeout_seconds"] = 899       # 899 + 300 = 1199
+        driver.load_settings(grant_comp(self.tmp, ["script_run"], **over))
+
+    def start_answer(self, **data):
+        """A controller whose start answer has these data fields replaced."""
+        ctl = WorkflowController()
+        orig = ctl.handle
+
+        def handle(method, path, headers, body):
+            status, doc = orig(method, path, headers, body)
+            if method == "POST" and "/workflows/" in path:
+                doc["data"].update(data)
+            return status, doc
+        ctl.handle = handle
+        return ctl
+
+    def start_row(self, ctl):
+        rows = self.run_wf(ctl)
+        self.assertFalse(any("/executions/" in p for p in ctl.paths()), "no read after a refused start")
+        return [r for r in rows if r["step"] == "start"][0]
+
+    def test_a_start_answer_with_a_bad_execution_id_is_malformed(self):
+        for bad in ("../x", "a/b", "", "x" * 129, 7, True, None):
+            with self.subTest(bad=bad):
+                row = self.start_row(self.start_answer(execution_id=bad))
+                self.assertEqual((row["ok"], row["detail"]), (False, "malformed-response"))
+                self.clear_results()
+
+    def test_a_start_answer_for_another_workflow_is_a_failure(self):
+        row = self.start_row(self.start_answer(workflow_name="other-workflow"))
+        self.assertFalse(row["ok"])
+        self.assertTrue(row["detail"].startswith("unexpected-execution"))
+
+    def test_a_start_answered_with_another_success_status_is_a_failure(self):
+        ctl = WorkflowController()
+        orig = ctl.handle
+
+        def handle(method, path, headers, body):
+            status, doc = orig(method, path, headers, body)
+            return (200 if status == 202 else status), doc
+        ctl.handle = handle
+        row = self.start_row(ctl)
+        self.assertEqual((row["ok"], row["detail"]), (False, "HTTP_200"))
+
+    def test_reads_stop_at_the_first_terminal_status(self):
+        ctl = WorkflowController(statuses=("running", "completed", "completed", "completed"))
+        self.run_wf(ctl)
+        self.assertEqual(len([p for p in ctl.paths("GET") if "/executions/" in p]), 2)
+
+    def test_an_earlier_read_error_is_not_reported_after_a_valid_read(self):
+        ctl = WorkflowController(statuses=("running",))
+        orig, n = ctl.handle, {"reads": 0}
+
+        def handle(method, path, headers, body):
+            if method == "GET" and "/executions/" in path:
+                n["reads"] += 1
+                if n["reads"] == 1:
+                    return 503, {"error": {"code": "UNAVAILABLE", "message": "x"}}
+            return orig(method, path, headers, body)
+        ctl.handle = handle
+        rows = self.run_wf(ctl, comp=self.comp(timeout_seconds=30))
+        done_row = [r for r in rows if r["step"] == "completed"][0]
+        self.assertIn("last status running", done_row["detail"])
+        self.assertNotIn("UNAVAILABLE", done_row["detail"])
+
+    def test_each_read_ends_by_the_deadline(self):
+        ctl = WorkflowController(statuses=("running",))
+        transport, timeouts = self.with_server(ctl), []
+
+        def wrapped(method, url, headers, body, timeout):
+            if "/executions/" in url:
+                timeouts.append(timeout)
+            return transport(method, url, headers, body, timeout)
+        self.cycle(self.comp(timeout_seconds=30), transport=wrapped)
+        self.assertTrue(timeouts)
+        # The last read starts 25 s into a 30 s budget: its HTTP timeout is what is left.
+        self.assertLess(min(timeouts), grant.HTTP_TIMEOUT_S)
+        self.assertTrue(all(1 <= t <= grant.HTTP_TIMEOUT_S for t in timeouts), timeouts)
+
+    def test_a_script_run_answer_with_a_non_string_run_id_is_malformed(self):
+        ctl = FakeController()
+        orig = ctl.handle
+
+        def handle(method, path, headers, body):
+            status, doc = orig(method, path, headers, body)
+            if method == "POST" and path.endswith("/scripts"):
+                doc["data"]["run_id"] = 12345
+            return status, doc
+        ctl.handle = handle
+        over = {"grant": {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}}}
+        rows = self.cycle(grant_comp(self.tmp, ["script_run"], **over), transport=self.with_server(ctl))[1]
+        submit = [r for r in rows if r["step"] == "submit"][0]
+        self.assertEqual((submit["ok"], submit["detail"]), (False, "malformed-response"))
+        self.assertFalse(any("/results/" in p for p in ctl.paths()))
+
+    def test_versions_with_leading_zeros_are_refused(self):
+        grant_sec = {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}}
+        for bad in ("01.0.0", "1.00.0", "1.0.01"):
+            with self.subTest(bad=bad), self.assertRaises(cell.CompositionError):
+                driver.load_settings(composition(self.tmp, scenarios=["workflow_run"], grant=grant_sec,
+                                                 workflow_run={"workflow": "w", "version": bad}))
+        for good in ("0.0.0", "1.0.0", "10.20.30"):
+            driver.load_settings(composition(self.tmp, scenarios=["workflow_run"], grant=grant_sec,
+                                             workflow_run={"workflow": "w", "version": good}))
+
+    def test_a_workflow_name_with_dot_dot_is_refused(self):
+        grant_sec = {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}}
+        for bad in ("..", "a..b"):
+            with self.subTest(bad=bad), self.assertRaises(cell.CompositionError):
+                driver.load_settings(composition(self.tmp, scenarios=["workflow_run"], grant=grant_sec,
+                                                 workflow_run={"workflow": bad, "version": "1.0.0"}))
+        driver.load_settings(composition(self.tmp, scenarios=["workflow_run"], grant=grant_sec,
+                                         workflow_run={"workflow": "a.b", "version": "1.0.0"}))
 
     def test_without_targets_nothing_is_sent(self):
         ctl = WorkflowController()

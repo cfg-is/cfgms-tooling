@@ -107,15 +107,20 @@ class UnitStructureTests(unittest.TestCase):
         self.assertIn("/usr/bin/python3 -I ", start)
         self.assertTrue(start.endswith("driver.py --composition /etc/cfgms-testcell/cell.json cycle"), start)
 
-    def test_stop_timeout_leaves_room_for_the_drift_restore(self):
+    def test_stop_timeout_leaves_room_for_the_cleanup(self):
         # driver.py: after SIGTERM the drift restore makes two podman calls of up to
-        # RESTORE_TIMEOUT_SECONDS each, then the cycle writes its rows.
+        # RESTORE_TIMEOUT_SECONDS each, or a grant scenario makes its one run-end call
+        # (grant.HTTP_TIMEOUT_S); then the cycle writes its rows.
+        import grant
         u = parse("cfgms-testcell-load.service")
-        stop = re.fullmatch(r"([0-9]+)s", one(u, "Service", "TimeoutStopSec"))
-        self.assertIsNotNone(stop, "TimeoutStopSec must be set in seconds")
+        value = one(u, "Service", "TimeoutStopSec")
+        stop = re.fullmatch(r"([0-9]+)s", value)
+        self.assertIsNotNone(stop, f"TimeoutStopSec={value}: this check reads only whole seconds such as 90s")
         self.assertLess(2 * driver.RESTORE_TIMEOUT_SECONDS + 30, int(stop.group(1)))
-        start = re.fullmatch(r"([0-9]+)min", one(u, "Service", "TimeoutStartSec"))
-        self.assertIsNotNone(start, "TimeoutStartSec must be set in minutes")
+        self.assertLess(grant.HTTP_TIMEOUT_S + 30, int(stop.group(1)))
+        value = one(u, "Service", "TimeoutStartSec")
+        start = re.fullmatch(r"([0-9]+)min", value)
+        self.assertIsNotNone(start, f"TimeoutStartSec={value}: this check reads only whole minutes such as 20min")
         self.assertEqual(driver.UNIT_TIMEOUT_SECONDS, int(start.group(1)) * 60)
 
     def test_verdicts_are_not_unit_failures(self):
