@@ -33,10 +33,10 @@ GOOD_COMMIT = {"author": {"id": 49699333, "login": "dependabot[bot]"},
 DEPENDABOT_ACTOR = {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"}
 
 
-def event(kind, after, actor=None, before="0" * 40):
+def event(kind, after, actor=None, before="0" * 40, ts="2026-12-01T20:09:27Z"):
     """One push-history row (the ref is filled in by build)."""
     return {"activity_type": kind, "after": after, "before": before, "ref": None,
-            "actor": actor or DEPENDABOT_ACTOR, "timestamp": "2026-12-01T20:09:27Z"}
+            "actor": actor or DEPENDABOT_ACTOR, "timestamp": ts}
 
 
 LOCK = json.dumps({"name": "web", "lockfileVersion": 3, "packages": {

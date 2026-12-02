@@ -98,20 +98,38 @@ in it cannot change what agents run or what the founder decided. One function,
   enqueue it (`dependency_needs_one_clean_review (have <N> at <sha7>, <M>
   FAILED)`, `dependency_review_records_unknown`). That reviewer is isolated
   from everything but the model:
-  - no GitHub token and no lease key; a detached host process waits for the
-    container (`docker wait`) and then releases the `pr-<N>` lease;
+  - no GitHub token and no lease key. Claude runs only with the long-lived
+    token: when it is absent or does not decrypt, review-pr refuses
+    (`review_token_unavailable`) rather than mount the credentials file. A
+    detached host process waits for the container (`docker wait`) and
+    releases the `pr-<N>` lease only when the wait returns 0 or docker shows
+    the container exited or gone; on another wait error the lease stays and
+    TTL reclaim is the backstop;
   - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
     messages), and there are no Go cache volumes;
   - its input is `/review-input/` (read-only, fetched by the host): `pr.diff`
     (merge base to head) and the base and head copy of each changed manifest;
-  - egress reaches only the model API: `CFGMS_REVIEW_EGRESS=model-only`
+  - egress reaches only `api.anthropic.com`: `CFGMS_REVIEW_EGRESS=model-only`
     makes `review-entrypoint.sh` start the firewall with
-    `devcontainer/dnsmasq-allowlist-model-only.conf` as its base (no GitHub,
-    Go proxy or registry domain; only the claude fragment resolves). The
-    baked `init-firewall.sh` already reads its base file from
-    `CFGMS_TEST_DNSMASQ_BASE_CONF`, so no image rebuild is needed. As for
-    every agent container the filter is DNS: port 443 to a literal IP is not
-    blocked;
+    `devcontainer/dnsmasq-allowlist-model-only.conf` as its base and
+    `devcontainer/dnsmasq-allowlist-model-only.d/` as its fragment folder, so
+    only `api.anthropic.com` resolves (no GitHub, Go proxy, registry,
+    `sentry.io` or `claude.ai`). Still as root, it checks that `github.com`
+    does not resolve, then replaces the blanket tcp/443 ACCEPT with one
+    ACCEPT per address `api.anthropic.com` resolves to at start, so 443 to a
+    literal IP is blocked. If those addresses change during a run, the review
+    fails and counts as no verdict. Claude's nonessential traffic, error
+    reporting and telemetry are off; measured with Claude Code 2.1.334 in
+    token mode through a logging proxy, it then contacts only
+    `api.anthropic.com`. All of this is in the mounted `review-entrypoint.sh`
+    and uses iptables, dig and dnsmasq, which the image already has. The
+    build-inputs staleness gate rebuilds the image on the next launch
+    because `devcontainer/` changed, but nothing here depends on that
+    rebuild;
+  - claude gets only the Read, Grep, Glob and Write tools (`--tools`), with
+    Bash, WebFetch, WebSearch, NotebookEdit and sub agents also denied and no
+    MCP server (`--strict-mcp-config`). Write is what it needs for the
+    verdict file;
   - the prompt forbids reading the PR title, body, commits and comments
     (upstream text), running a package manager or a build, and any network
     fetch. It judges only the diff: downgrades, added or removed packages,
@@ -158,7 +176,9 @@ any lookup, parse or tool error refuses:
 3. **Pushes:** the branch's push history
    (`GET repos/cfg-is/cfgms/activity?ref=refs/heads/<branch>`, every page)
    is not empty and starts at the `branch_creation` (else it may be cut
-   short). Every `push`, `force_push` and `branch_creation` has actor
+   short). It is one chain: each event's `before` is the next older event's
+   `after` (a creation's `before` is all zeros), and timestamps never go up
+   down the list. Every `push`, `force_push` and `branch_creation` has actor
    `dependabot[bot]` with id 49699333. A `branch_deletion` may only be
    followed by a new `branch_creation`; any other activity type refuses. The
    newest event is a push whose `after` is the head. Commit author and

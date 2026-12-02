@@ -804,12 +804,36 @@ if [[ "${1:-}" == run ]]; then
       && cp -r "${a%:/review-input:ro}" "$PR_ROOT/review-input"
     [[ "$a" == *:/workspace ]] && ls -A "${a%:/workspace}" > "$PR_ROOT/workspace-ls.txt"
   done
+  [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]] && echo "token=${CLAUDE_CODE_OAUTH_TOKEN}" > "$PR_ROOT/token-env.txt"
   echo fakecontainerid
 fi
-[[ "${1:-}" == wait ]] && echo "wait $2" >> "$PR_ROOT/docker-wait.txt"
+# the lease watcher: DOCKER_WAIT_RC is docker wait's exit code; DOCKER_INSPECT_OUT
+# and DOCKER_INSPECT_RC are what docker inspect then prints and returns
+if [[ "${1:-}" == wait ]]; then
+  echo "wait $2" >> "$PR_ROOT/docker-wait.txt"
+  exit "${DOCKER_WAIT_RC:-0}"
+fi
+if [[ "${1:-}" == inspect && -n "${DOCKER_INSPECT_OUT:-}" ]]; then
+  echo "inspect" >> "$PR_ROOT/docker-wait.txt"
+  echo "$DOCKER_INSPECT_OUT"; exit "${DOCKER_INSPECT_RC:-0}"
+fi
 exit 0
 STUB
 chmod +x "$PR_ROOT/bin/docker"
+# systemd-creds for the long-lived token: prints a fake token, or fails when
+# NS_TOKEN_FAIL is set (a credential that does not decrypt)
+cat > "$PR_ROOT/bin/systemd-creds" <<'STUB'
+#!/usr/bin/env bash
+[[ -n "${NS_TOKEN_FAIL:-}" ]] && exit 1
+# NS_TOKEN_FAIL_AFTER=1: the first decrypt works, every later one fails
+if [[ -n "${NS_TOKEN_FAIL_AFTER:-}" ]]; then
+  [[ -e "$PR_ROOT/token-decrypted" ]] && exit 1
+  : > "$PR_ROOT/token-decrypted"
+fi
+echo "fake-oauth-token"
+STUB
+chmod +x "$PR_ROOT/bin/systemd-creds"
+printf 'ciphertext' > "$PR_ROOT/token.cred"
 # a pipeline helper that records lease releases (the dependency lease watcher)
 cat > "$PR_ROOT/bin/lease-log-helper" <<'STUB'
 #!/usr/bin/env bash
@@ -900,7 +924,8 @@ run_nostory() {
   printf '%b\n' "$@" > "$PR_ROOT/files.txt"
   printf 'truncated=%s\n%b\n' "${NS_TRUNC:-false}" "$tree" > "$PR_ROOT/tree.txt"
   rm -rf "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/review-input.diff" "$PR_ROOT/review-input" \
-    "$PR_ROOT/workspace-ls.txt" "$PR_ROOT/docker-wait.txt" "$PR_ROOT/lease-calls.txt"
+    "$PR_ROOT/workspace-ls.txt" "$PR_ROOT/docker-wait.txt" "$PR_ROOT/lease-calls.txt" "$PR_ROOT/token-env.txt" \
+    "$PR_ROOT/token-decrypted"
   PR_ROOT="$PR_ROOT" GH_FIXTURE="$PR_ROOT/meta.json" GH_FILES_LIST="$PR_ROOT/files.txt" \
     GH_FILES_COUNT="${NS_COUNT:-$#}" GH_TREE="$PR_ROOT/tree.txt" GH_BASE_SHA="$NS_BASE" \
     GH_TOOLING_OLD="${NS_OLD-2222222222222222222222222222222222222222}" \
@@ -908,6 +933,7 @@ run_nostory() {
     GH_GITMODULES="${NS_GITMODULES-$PR_ROOT/gitmodules}" GH_CMP_MAIN="${NS_CMP_MAIN:-behind}" \
     GH_CMP_FWD="${NS_CMP_FWD:-ahead}" GH_CLOSING="${NS_CLOSING:-}" GH_CLOSING_FAIL="${NS_CLOSING_FAIL:-}" \
     GH_DIFF_FAIL="${NS_DIFF_FAIL:-}" GH_DEP_NAMES="${NS_DEP_NAMES:-}" \
+    CFGMS_SYSTEMD_CREDS_BIN="$PR_ROOT/bin/systemd-creds" CFGMS_AGENT_TOKEN_CRED="${NS_TOKEN_CRED:-$PR_ROOT/token.cred}" \
     PATH="$PR_ROOT/bin:$CONFLICT_STUB_DIR:$PATH" HOME="$PR_ROOT/home" \
     CFGMS_REVIEW_RECORD_DIR="$PR_ROOT/records" CFGMS_REVIEW_RECORD_DOCKER="$PR_ROOT/bin/docker" \
     CFGMS_TEST_COLLAB_PERM="${PERM:-admin}" CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" \
@@ -1046,6 +1072,9 @@ assert_adv "dependency (Dependabot): /workspace is a folder with only the prompt
 assert_adv "dependency (Dependabot): model-only egress and its base file mounted read-only" "grep -qx 'CFGMS_REVIEW_EGRESS=model-only' '$PR_ROOT/docker-args.txt' && grep -qE 'dnsmasq-allowlist-model-only\.conf:/etc/cfgms-egress/model-only-base\.conf:ro\$' '$PR_ROOT/docker-args.txt'"
 assert_adv "dependency (Dependabot): base and head copies of each changed manifest in /review-input" "[[ -s '$PR_ROOT/review-input/base/go.mod' && -s '$PR_ROOT/review-input/head/go.mod' && -s '$PR_ROOT/review-input/base/go.sum' && -s '$PR_ROOT/review-input/head/go.sum' ]]"
 assert_adv "dependency (Dependabot): the prompt forbids package managers, builds and network fetches" "grep -qF 'Do not run a package manager or a build' '$PR_ROOT/prompt.md' && grep -qF 'fetch nothing from the network' '$PR_ROOT/prompt.md'"
+assert_adv "dependency (Dependabot): token mode, no credentials file mounted" "grep -qx -- '-e' '$PR_ROOT/docker-args.txt' && grep -qx 'CLAUDE_CODE_OAUTH_TOKEN' '$PR_ROOT/docker-args.txt' && grep -qx 'token=fake-oauth-token' '$PR_ROOT/token-env.txt' && ! grep -q 'credentials.json' '$PR_ROOT/docker-args.txt'"
+assert_adv "dependency (Dependabot): nonessential traffic, error reporting and telemetry off" "grep -qx 'CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1' '$PR_ROOT/docker-args.txt' && grep -qx 'DISABLE_ERROR_REPORTING=1' '$PR_ROOT/docker-args.txt' && grep -qx 'DISABLE_TELEMETRY=1' '$PR_ROOT/docker-args.txt'"
+assert_adv "dependency (Dependabot): the model-only fragment folder is mounted read-only" "grep -qE 'dnsmasq-allowlist-model-only\.d:/etc/cfgms-egress/model-only\.d:ro\$' '$PR_ROOT/docker-args.txt'"
 assert_adv "dependency (Dependabot): the host waits for the container and then releases the lease" "grep -qE '^wait cfg-agent-review' '$PR_ROOT/docker-wait.txt' && grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 assert_adv "dependency (Dependabot): the verdict file, the outbox is mounted" "grep -qF '/review-verdict/verdict.json' '$PR_ROOT/prompt.md' && grep -qE '^$PR_ROOT/records/outbox/r[0-9TZ-]+[0-9a-f]{16}:/review-verdict\$' '$PR_ROOT/docker-args.txt'"
 rm -rf "$PR_ROOT/records"
@@ -1058,6 +1087,35 @@ rm -rf "$PR_ROOT/records"
 NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_DIFF_FAIL=1 \
   run_nostory dep-nodiff false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
 refused dep-nodiff "review_input_unavailable"
+NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_TOKEN_CRED="$PR_ROOT/no-such.cred" \
+  run_nostory dep-notoken false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
+refused dep-notoken "review_token_unavailable"
+assert_adv "dependency with no token: refused before a review record is started" "! grep -q '^REVIEW_RUN:' '$PR_ROOT/launch-dep-notoken.out'"
+NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_TOKEN_FAIL_AFTER=1 \
+  run_nostory dep-latetoken false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
+refused dep-latetoken "review_token_unavailable"
+NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_TOKEN_FAIL=1 \
+  run_nostory dep-badtoken false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
+refused dep-badtoken "review_token_unavailable"
+# the lease watcher on a docker wait error: release only if the container is gone or exited
+watch_case() {  # watch_case <label> <inspect output> <inspect rc>
+  DOCKER_WAIT_RC=1 DOCKER_INSPECT_OUT="$2" DOCKER_INSPECT_RC="$3" \
+  NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_HELPER="$PR_ROOT/bin/lease-log-helper" \
+    run_nostory "$1" false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    grep -qx inspect "$PR_ROOT/docker-wait.txt" 2>/dev/null && break
+    sleep 0.5
+  done
+  sleep 0.5
+}
+watch_case dep-watch-running running 0
+assert_adv "lease watcher: wait error, container still running: the lease is kept" "grep -qx inspect '$PR_ROOT/docker-wait.txt' && ! grep -q '^lease-release' '$PR_ROOT/lease-calls.txt'"
+watch_case dep-watch-error "Cannot connect to the Docker daemon" 1
+assert_adv "lease watcher: wait error, inspect error that is not 'gone': the lease is kept" "grep -qx inspect '$PR_ROOT/docker-wait.txt' && ! grep -q '^lease-release' '$PR_ROOT/lease-calls.txt'"
+watch_case dep-watch-gone "Error: No such object: cfg-agent-review-pr-4242" 1
+assert_adv "lease watcher: wait error, container gone: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
+watch_case dep-watch-exited exited 0
+assert_adv "lease watcher: wait error, container exited: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_DEP_NAMES=fail \
   run_nostory dep-nonames false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
 refused dep-nonames "review_input_unavailable"
@@ -1346,10 +1404,13 @@ w("web-symlink.json", {"truncated": False, "tree": [{"path": "package-lock.json"
 w("blob.txt", lock)
 ref = "refs/heads/dependabot/npm_and_yarn/web/a-1"
 bot = {"login": "dependabot[bot]", "id": 49699333}
-w("activity.txt", json.dumps({"activity_type": "branch_creation", "ref": ref, "after": head, "actor": bot}) + "\n")
-w("activity-replay.txt", json.dumps({"activity_type": "force_push", "ref": ref, "after": head,
-                                     "actor": {"login": "jrdnr", "id": 10605349}}) + "\n"
-  + json.dumps({"activity_type": "branch_creation", "ref": ref, "after": "e" * 40, "actor": bot}) + "\n")
+z, ts = "0" * 40, "2026-12-01T20:09:27Z"
+w("activity.txt", json.dumps({"activity_type": "branch_creation", "ref": ref, "before": z, "after": head,
+                              "actor": bot, "timestamp": ts}) + "\n")
+w("activity-replay.txt", json.dumps({"activity_type": "force_push", "ref": ref, "before": "e" * 40, "after": head,
+                                     "actor": {"login": "jrdnr", "id": 10605349}, "timestamp": ts}) + "\n"
+  + json.dumps({"activity_type": "branch_creation", "ref": ref, "before": z, "after": "e" * 40, "actor": bot,
+                "timestamp": ts}) + "\n")
 PY
 cat > "$DBE/bin/gh" <<'STUB'
 #!/usr/bin/env bash

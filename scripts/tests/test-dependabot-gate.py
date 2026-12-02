@@ -414,10 +414,42 @@ class Activity(unittest.TestCase):
               fx.event("branch_creation", OLD)]
         self.assertIn("after a branch deletion", run(activity=ev))
 
+    def test_chain_gap(self):
+        # an event is missing between the two (the force push starts from a
+        # commit the creation never put there)
+        ev = [fx.event("force_push", fx.HEAD, before="e" * 40), fx.event("branch_creation", OLD)]
+        self.assertIn("not one chain", run(activity=ev))
+
+    def test_creation_not_from_nothing(self):
+        self.assertIn("start from nothing", run(activity=[fx.event("branch_creation", fx.HEAD, before=OLD)]))
+
+    def test_out_of_time_order(self):
+        ev = [fx.event("force_push", fx.HEAD, before=OLD, ts="2026-12-01T10:00:00Z"),
+              fx.event("branch_creation", OLD, ts="2026-12-01T11:00:00Z")]
+        self.assertIn("out of time order", run(activity=ev))
+
+    def test_fractional_timestamps_compare_as_time(self):
+        ev = [fx.event("force_push", fx.HEAD, before=OLD, ts="2026-12-01T10:00:00Z"),
+              fx.event("branch_creation", OLD, ts="2026-12-01T10:00:00.500Z")]
+        self.assertIn("out of time order", run(activity=ev))
+        ev = [fx.event("force_push", fx.HEAD, before=OLD, ts="2026-12-01T10:00:00.500Z"),
+              fx.event("branch_creation", OLD, ts="2026-12-01T10:00:00Z")]
+        self.assertIsNone(run(activity=ev))
+
+    def test_bad_timestamp(self):
+        for ts in (None, "", "yesterday", "2026-12-01T10:00:00"):
+            self.assertIn("valid timestamp", run(activity=[fx.event("branch_creation", fx.HEAD, ts=ts)]), ts)
+
+    def test_missing_before(self):
+        ev = [dict(fx.event("branch_creation", fx.HEAD), before=None)]
+        self.assertIn("before and after", run(activity=ev))
+
     def test_dependabot_rebases_and_recreation_pass(self):
-        ev = [fx.event("force_push", fx.HEAD, before=OLD), fx.event("branch_creation", OLD),
-              fx.event("branch_deletion", "0" * 40, OTHER, before="e" * 40), fx.event("push", "e" * 40, before="f" * 40),
-              fx.event("branch_creation", "f" * 40)]
+        ev = [fx.event("force_push", fx.HEAD, before=OLD, ts="2026-12-01T05:00:00Z"),
+              fx.event("branch_creation", OLD, ts="2026-12-01T04:00:00Z"),
+              fx.event("branch_deletion", "0" * 40, OTHER, before="e" * 40, ts="2026-12-01T03:00:00Z"),
+              fx.event("push", "e" * 40, before="f" * 40, ts="2026-12-01T02:00:00Z"),
+              fx.event("branch_creation", "f" * 40, ts="2026-12-01T01:00:00Z")]
         self.assertIsNone(run(activity=ev))
 
 

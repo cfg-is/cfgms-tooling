@@ -69,6 +69,7 @@ for every GitHub read: {"pr", "pr_after", "files", "commits", "activity",
 "contents"|"pr_after"|"activity", ...]}. A missing key is a failed read.
 """
 import importlib.util
+import datetime
 import json
 import os
 import re
@@ -96,6 +97,7 @@ VERSION_RE = re.compile(r"^[\^~]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 NPM_REGISTRY = "https://registry.npmjs.org/"
 GO_MOD_FREE = ("Require", "Go", "Toolchain")
 PUSH_TYPES = ("push", "force_push", "branch_creation")
+ZERO_SHA = "0" * 40
 MIN_GO = (1, 24)
 
 
@@ -497,6 +499,26 @@ def check_activity(events, ref, head):
     for newer, older in zip(events, events[1:]):
         if older.get("activity_type") == "branch_deletion" and newer.get("activity_type") != "branch_creation":
             raise Refused("a push after a branch deletion without a new creation")
+    # A whole, ordered chain: each event starts where the next older one
+    # ended (a creation starts from nothing), and time never goes up down
+    # the list, so no event is missing or out of order.
+    when = []
+    for e in events:
+        if not SHA_RE.match(str(e.get("before") or "")) or not SHA_RE.match(str(e.get("after") or "")):
+            raise Refused("a push history event without before and after commits")
+        try:
+            when.append(datetime.datetime.fromisoformat(str(e.get("timestamp")).replace("Z", "+00:00")))
+        except ValueError:
+            raise Refused("a push history event without a valid timestamp")
+        if when[-1].tzinfo is None:
+            raise Refused("a push history event without a valid timestamp")
+        if e.get("activity_type") == "branch_creation" and e.get("before") != ZERO_SHA:
+            raise Refused("a branch creation that does not start from nothing")
+    for (newer, older), (t_new, t_old) in zip(zip(events, events[1:]), zip(when, when[1:])):
+        if newer.get("before") != older.get("after"):
+            raise Refused("push history is not one chain (an event is missing)")
+        if t_new < t_old:
+            raise Refused("push history is out of time order")
 
 
 def gate(pr_num, expected_head=None, src=None, parse_go_mod=go_mod_json):

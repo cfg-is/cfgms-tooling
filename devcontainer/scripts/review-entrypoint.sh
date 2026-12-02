@@ -23,22 +23,66 @@ set -euo pipefail
 # re-execs itself as `agent` for everything else -- one-way, before reading
 # any PR content. Must be the very first thing this script does.
 #
-# CFGMS_REVIEW_EGRESS=model-only (the tokenless reviewer of a Dependabot PR):
-# the base allowlist is replaced by the mounted model-only file, which keeps
-# the dnsmasq options and lists no domain, so only the harness fragment's
-# model API domains resolve. init-firewall.sh (baked in the image) already
-# reads its base file from CFGMS_TEST_DNSMASQ_BASE_CONF, so this needs no
-# image rebuild. Any other value, or a missing file, refuses to start.
+# CFGMS_REVIEW_EGRESS=model-only (the tokenless reviewer of a Dependabot PR,
+# which reads upstream text and so may be steered by it): the container
+# reaches api.anthropic.com and nothing else.
+#   - dnsmasq gets the mounted model-only base file (options, no domain) and
+#     the mounted model-only fragment (api.anthropic.com only: no sentry.io,
+#     no claude.ai). init-firewall.sh reads both paths from
+#     CFGMS_TEST_DNSMASQ_BASE_CONF / CFGMS_TEST_DNSMASQ_FRAGMENT_DIR.
+#   - Then, still root: a name outside the allowlist (github.com) must not
+#     resolve, and the blanket tcp/443 ACCEPT is replaced by one ACCEPT per
+#     IPv4 address api.anthropic.com resolves to now (iptables, no ipset in
+#     the image). If those addresses change during the run, the review fails
+#     and is counted as no verdict.
+#   - claude's nonessential traffic, error reporting and telemetry are off.
+# Everything here is in this mounted script, so it works on any image that
+# has iptables, dig and dnsmasq (all baked). Any other value, or a file or
+# check that is not as expected, refuses to start.
+MODEL_API_HOST="api.anthropic.com"
+
+model_only_firewall() {
+    local base="${CFGMS_TEST_MODEL_ONLY_CONF:-/etc/cfgms-egress/model-only-base.conf}"
+    local frag_dir="${CFGMS_TEST_MODEL_ONLY_FRAGMENT_DIR:-/etc/cfgms-egress/model-only.d}"
+    local frag="${frag_dir}/claude.conf" allowed="server=/${MODEL_API_HOST}/9.9.9.9" ips ip
+    if [[ ! -f "$base" ]] || grep -qE '^[[:space:]]*(server|address)=' "$base"; then
+        echo "ERROR: model-only egress needs ${base} with no server= or address= line; refusing to start" >&2
+        return 1
+    fi
+    if [[ ! -f "$frag" ]] || ! grep -qxF "$allowed" "$frag" \
+       || grep -vE '^[[:space:]]*(#.*)?$' "$frag" | grep -vqxF "$allowed"; then
+        echo "ERROR: model-only egress needs ${frag} with only '${allowed}'; refusing to start" >&2
+        return 1
+    fi
+    CFGMS_SECURITY_REVIEW_HARNESS=claude CFGMS_TEST_DNSMASQ_BASE_CONF="$base" \
+        CFGMS_TEST_DNSMASQ_FRAGMENT_DIR="$frag_dir" init-firewall.sh || return 1
+    if dig @127.0.0.1 +short +time=2 +tries=1 github.com A 2>/dev/null | grep -qE '^[0-9]+\.'; then
+        echo "ERROR: model-only egress did not apply (github.com resolves); refusing to start" >&2
+        return 1
+    fi
+    ips=$(dig @127.0.0.1 +short +time=3 +tries=2 "$MODEL_API_HOST" A 2>/dev/null \
+        | grep -E '^[0-9]{1,3}(\.[0-9]{1,3}){3}$' | sort -u || true)
+    if [[ -z "$ips" ]]; then
+        echo "ERROR: ${MODEL_API_HOST} does not resolve; refusing to start" >&2
+        return 1
+    fi
+    iptables -D OUTPUT -p tcp --dport 443 -j ACCEPT || return 1
+    for ip in $ips; do
+        iptables -A OUTPUT -p tcp --dport 443 -d "${ip}/32" -j ACCEPT || return 1
+    done
+    if iptables -C OUTPUT -p tcp --dport 443 -j ACCEPT 2>/dev/null; then
+        echo "ERROR: the blanket tcp/443 ACCEPT is still there; refusing to start" >&2
+        return 1
+    fi
+    echo "  model-only egress: tcp/443 only to ${MODEL_API_HOST} ($(echo $ips))"
+}
+
 if [[ "$(id -u)" -eq 0 ]]; then
     case "${CFGMS_REVIEW_EGRESS:-}" in
         "") init-firewall.sh ;;
         model-only)
-            model_only_conf="${CFGMS_TEST_MODEL_ONLY_CONF:-/etc/cfgms-egress/model-only-base.conf}"
-            if [[ ! -f "$model_only_conf" ]] || grep -qE '^[[:space:]]*(server|address)=' "$model_only_conf"; then
-                echo "ERROR: model-only egress needs ${model_only_conf} with no server= or address= line; refusing to start" >&2
-                exit 1
-            fi
-            CFGMS_TEST_DNSMASQ_BASE_CONF="$model_only_conf" init-firewall.sh ;;
+            model_only_firewall || exit 1
+            export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1 ;;
         *)
             echo "ERROR: unknown CFGMS_REVIEW_EGRESS '${CFGMS_REVIEW_EGRESS}'; refusing to start" >&2
             exit 1 ;;
@@ -59,7 +103,7 @@ else
     source "${_AC_DIR}/../agent-context.sh"
 fi
 
-PROMPT_FILE="/workspace/.acceptance-review-prompt.md"
+PROMPT_FILE="${CFGMS_TEST_REVIEW_PROMPT_FILE:-/workspace/.acceptance-review-prompt.md}"
 
 # Harness scripts (Issue cfg-is/cfgms#5914). agent-dispatch.sh review-pr mounts
 # the host checkout's scripts and pipeline.yaml read-only under
@@ -84,6 +128,22 @@ trap release_cfgms_lease EXIT
 
 # Shared setup: firewall, credential symlinks, git config (idempotent).
 setup-env.sh
+
+# Model-only reviewer: the long-lived token only (no credentials file, whose
+# refresh would need other hosts), and claude gets only the file tools it
+# needs to read /review-input and write its verdict: no Bash, no web tools,
+# no sub agents, no MCP server.
+CLAUDE_TOOL_ARGS=()
+if [[ "${CFGMS_REVIEW_EGRESS:-}" == model-only ]]; then
+    if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+        echo "ERROR: the model-only reviewer runs only with the long-lived token (CLAUDE_CODE_OAUTH_TOKEN); refusing to start" >&2
+        exit 1
+    fi
+    export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1
+    CLAUDE_TOOL_ARGS=(--tools Read,Grep,Glob,Write
+        --disallowedTools Bash,WebFetch,WebSearch,NotebookEdit,Task,Agent
+        --strict-mcp-config)
+fi
 
 # Verify credentials are available (hard fail for headless dispatch).
 if [ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]; then
@@ -149,7 +209,7 @@ EXIT_CODE=0
 PROMPT_CONTENT=$(cat "$PROMPT_FILE")
 # Background Bash is killed when a headless turn ends (Issue #4178).
 PROMPT_CONTENT+=$'\n\n'"${AC_HEADLESS_NO_BG_WAIT_RULE}"
-claude --dangerously-skip-permissions --model "$AGENT_MODEL" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
+claude --dangerously-skip-permissions "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
 
 # --- Phase 2: Failsafe project status reset ---
 # The agent is instructed to update project status before exiting.

@@ -1,18 +1,23 @@
 #!/usr/bin/env bash
-# Tests for the model-only egress of the tokenless Dependabot reviewer:
-# review-entrypoint.sh (CFGMS_REVIEW_EGRESS=model-only) runs init-firewall.sh
-# with dnsmasq-allowlist-model-only.conf as its base, so only the harness
-# fragment's model API domains resolve.
+# Tests for the model-only egress of the tokenless Dependabot reviewer
+# (CFGMS_REVIEW_EGRESS=model-only in review-entrypoint.sh): only
+# api.anthropic.com resolves, tcp/443 reaches only its addresses, and claude
+# runs in token mode with only the file tools.
 #
-#   1. review-entrypoint.sh's root branch, with `id`, `init-firewall.sh` and
-#      `runuser` stubbed on PATH: which base file init-firewall.sh gets, and
-#      that a bad value or a bad file refuses before any firewall runs.
-#   2. init-firewall.sh itself, with iptables/dnsmasq/pgrep/dig stubbed: the
+#   1. review-entrypoint.sh's root branch, with `id`, `init-firewall.sh`,
+#      `iptables`, `dig` and `runuser` stubbed on PATH: what init-firewall.sh
+#      gets, the 443 rules that replace the blanket ACCEPT, the env handed to
+#      the agent, and that each bad file or failed check refuses before the
+#      drop to `agent`.
+#   2. review-entrypoint.sh's agent branch (`id` says 1000, `setup-env.sh` and
+#      `claude` stubbed): the claude flags and env in model-only mode, and
+#      that it refuses without the long-lived token.
+#   3. init-firewall.sh itself, with iptables/dnsmasq/pgrep/dig stubbed: the
 #      two --conf-file arguments it passes dnsmasq in model-only mode, and
-#      the domains those two files allow (only the claude fragment's).
-#   3. With real dnsmasq (installed in CI): GitHub, the Go proxy and npm
-#      are REFUSED (no upstream needed for a REFUSED answer); a model API
-#      name is not.
+#      the one domain those files allow.
+#   4. With real dnsmasq (installed in CI): GitHub, the Go proxy, npm,
+#      sentry.io and claude.ai are REFUSED (no upstream needed for a REFUSED
+#      answer); api.anthropic.com is not.
 #
 # Run: bash .claude/tooling/devcontainer/review-egress_test.sh
 set -euo pipefail
@@ -20,6 +25,7 @@ set -euo pipefail
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENTRY="$DIR/scripts/review-entrypoint.sh"
 MODEL_ONLY="$DIR/dnsmasq-allowlist-model-only.conf"
+MODEL_FRAG_DIR="$DIR/dnsmasq-allowlist-model-only.d"
 TMP="$(mktemp -d)"
 DNSMASQ_PID=""
 cleanup() {
@@ -35,29 +41,121 @@ check() {  # check <description> <command string>
 
 # --- 1. review-entrypoint.sh's root branch ----------------------------------
 mkdir -p "$TMP/bin"
-printf '#!/usr/bin/env bash\n[[ "${1:-}" == -u ]] && { echo 0; exit 0; }\necho root\n' > "$TMP/bin/id"
-printf '#!/usr/bin/env bash\necho "base=${CFGMS_TEST_DNSMASQ_BASE_CONF:-}" > "$EGRESS_LOG"\n' > "$TMP/bin/init-firewall.sh"
-printf '#!/usr/bin/env bash\necho runuser >> "$EGRESS_LOG"\nexit 0\n' > "$TMP/bin/runuser"
+cat > "$TMP/bin/id" <<'STUB'
+#!/usr/bin/env bash
+[[ "${1:-}" == -u ]] && { echo "${FAKE_UID:-0}"; exit 0; }
+echo agent
+STUB
+cat > "$TMP/bin/init-firewall.sh" <<'STUB'
+#!/usr/bin/env bash
+echo "base=${CFGMS_TEST_DNSMASQ_BASE_CONF:-} frag=${CFGMS_TEST_DNSMASQ_FRAGMENT_DIR:-} harness=${CFGMS_SECURITY_REVIEW_HARNESS:-}" >> "$EGRESS_LOG"
+exit "${FW_RC:-0}"
+STUB
+# dig: DIG_GITHUB / DIG_API are the A records it answers
+cat > "$TMP/bin/dig" <<'STUB'
+#!/usr/bin/env bash
+case " $* " in
+  *" github.com "*) printf '%b' "${DIG_GITHUB:-}" ;;
+  *" api.anthropic.com "*) printf '%b' "${DIG_API:-}" ;;
+esac
+exit 0
+STUB
+# iptables: logs each call; -C (does the rule exist?) answers IPT_CHECK_RC
+cat > "$TMP/bin/iptables" <<'STUB'
+#!/usr/bin/env bash
+echo "iptables $*" >> "$EGRESS_LOG"
+[[ "${1:-}" == -C ]] && exit "${IPT_CHECK_RC:-1}"
+exit 0
+STUB
+cat > "$TMP/bin/runuser" <<'STUB'
+#!/usr/bin/env bash
+echo "runuser nonessential=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-} errors=${DISABLE_ERROR_REPORTING:-} telemetry=${DISABLE_TELEMETRY:-}" >> "$EGRESS_LOG"
+exit 0
+STUB
 chmod +x "$TMP/bin/"*
-run_entry() {  # run_entry <CFGMS_REVIEW_EGRESS> [model-only conf]; rc in $rc
+printf 'server=/api.anthropic.com/9.9.9.9\nserver=/sentry.io/9.9.9.9\n' > "$TMP/wide.conf"
+mkdir -p "$TMP/frag-wide" "$TMP/frag-empty" "$TMP/frag-none"
+cp "$TMP/wide.conf" "$TMP/frag-wide/claude.conf"
+printf '# nothing\n' > "$TMP/frag-empty/claude.conf"
+printf 'no-resolv\nserver=/github.com/9.9.9.9\n' > "$TMP/bad.conf"
+
+run_entry() {  # run_entry <CFGMS_REVIEW_EGRESS>; env overrides as VAR=value before the call; rc in $rc
   rm -f "$TMP/egress.log"
   rc=0
   env PATH="$TMP/bin:$PATH" EGRESS_LOG="$TMP/egress.log" CFGMS_REVIEW_EGRESS="$1" \
-    CFGMS_TEST_MODEL_ONLY_CONF="${2:-$MODEL_ONLY}" bash "$ENTRY" > "$TMP/out" 2>&1 || rc=$?
+    CFGMS_TEST_MODEL_ONLY_CONF="${BASE:-$MODEL_ONLY}" CFGMS_TEST_MODEL_ONLY_FRAGMENT_DIR="${FRAG:-$MODEL_FRAG_DIR}" \
+    DIG_API="${DIG_API-160.79.104.10\n}" DIG_GITHUB="${DIG_GITHUB:-}" \
+    bash "$ENTRY" > "$TMP/out" 2>&1 || rc=$?
 }
-run_entry ""
-check "no egress mode: the normal base file" '[[ $rc == 0 ]] && grep -qx "base=" "$TMP/egress.log" && grep -qx runuser "$TMP/egress.log"'
-run_entry model-only
-check "model-only: init-firewall.sh gets the model-only base file" '[[ $rc == 0 ]] && grep -qx "base=$MODEL_ONLY" "$TMP/egress.log" && grep -qx runuser "$TMP/egress.log"'
-run_entry model-only "$TMP/missing.conf"
-check "model-only with no file: refused, no firewall, no drop" '[[ $rc != 0 ]] && [[ ! -e "$TMP/egress.log" ]]'
-printf 'no-resolv\nserver=/github.com/9.9.9.9\n' > "$TMP/bad.conf"
-run_entry model-only "$TMP/bad.conf"
-check "model-only file with a server= line: refused" '[[ $rc != 0 ]] && [[ ! -e "$TMP/egress.log" ]]'
-run_entry everything
-check "an unknown egress mode: refused" '[[ $rc != 0 ]] && [[ ! -e "$TMP/egress.log" ]] && grep -q "unknown CFGMS_REVIEW_EGRESS" "$TMP/out"'
+log_has() { grep -qxF -- "$1" "$TMP/egress.log"; }
+not_dropped() { [[ $rc != 0 ]] && ! grep -q '^runuser' "$TMP/egress.log" 2>/dev/null; }
 
-# --- 2. init-firewall.sh in model-only mode ----------------------------------
+run_entry ""
+check "no egress mode: the normal firewall, no 443 change" \
+  '[[ $rc == 0 ]] && log_has "base= frag= harness=" && ! grep -q "^iptables" "$TMP/egress.log" && grep -q "^runuser" "$TMP/egress.log"'
+DIG_API='160.79.104.10\n160.79.104.11\n' run_entry model-only
+check "model-only: init-firewall.sh gets the model-only base, fragment folder and the claude harness" \
+  '[[ $rc == 0 ]] && log_has "base=$MODEL_ONLY frag=$MODEL_FRAG_DIR harness=claude"'
+check "model-only: the blanket tcp/443 ACCEPT is removed, 443 allowed only to api.anthropic.com's /32s" \
+  'log_has "iptables -D OUTPUT -p tcp --dport 443 -j ACCEPT" && log_has "iptables -A OUTPUT -p tcp --dport 443 -d 160.79.104.10/32 -j ACCEPT" && log_has "iptables -A OUTPUT -p tcp --dport 443 -d 160.79.104.11/32 -j ACCEPT" && [[ "$(grep -c -- "--dport 443 -d" "$TMP/egress.log")" == 2 ]]'
+check "model-only: the agent gets nonessential traffic, error reporting and telemetry off" \
+  'log_has "runuser nonessential=1 errors=1 telemetry=1"'
+BASE="$TMP/missing.conf" run_entry model-only
+check "model-only with no base file: refused before any firewall" 'not_dropped && [[ ! -e "$TMP/egress.log" ]]'
+BASE="$TMP/bad.conf" run_entry model-only
+check "model-only base file with a server= line: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]]'
+FRAG="$TMP/frag-wide" run_entry model-only
+check "model-only fragment that also allows sentry.io: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]]'
+FRAG="$TMP/frag-empty" run_entry model-only
+check "model-only fragment without api.anthropic.com: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]]'
+FRAG="$TMP/frag-none" run_entry model-only
+check "model-only with no fragment file: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]]'
+FW_RC=1 run_entry model-only
+check "model-only: init-firewall.sh fails: refused" 'not_dropped'
+DIG_GITHUB='140.82.112.3\n' run_entry model-only
+check "model-only: github.com still resolves (filter not applied): refused, 443 untouched" \
+  'not_dropped && grep -q "github.com resolves" "$TMP/out" && ! grep -q "^iptables" "$TMP/egress.log"'
+DIG_API='' run_entry model-only
+check "model-only: api.anthropic.com does not resolve: refused" 'not_dropped && grep -q "does not resolve" "$TMP/out"'
+IPT_CHECK_RC=0 run_entry model-only
+check "model-only: the blanket ACCEPT is still there after removal: refused" 'not_dropped && grep -q "still there" "$TMP/out"'
+run_entry everything
+check "an unknown egress mode: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]] && grep -q "unknown CFGMS_REVIEW_EGRESS" "$TMP/out"'
+
+# --- 2. review-entrypoint.sh's agent branch ----------------------------------
+mkdir -p "$TMP/agent-bin" "$TMP/home"
+printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/agent-bin/setup-env.sh"
+cat > "$TMP/agent-bin/claude" <<'STUB'
+#!/usr/bin/env bash
+printf '%s\n' "$@" > "$CLAUDE_ARGS"
+echo "nonessential=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-} errors=${DISABLE_ERROR_REPORTING:-} telemetry=${DISABLE_TELEMETRY:-}" >> "$CLAUDE_ARGS"
+exit 0
+STUB
+chmod +x "$TMP/agent-bin/"*
+printf 'Review pr:4242\n' > "$TMP/prompt.md"
+run_agent() {  # run_agent <CFGMS_REVIEW_EGRESS> <token>; rc in $rc
+  rm -f "$TMP/claude.args"
+  rc=0
+  env -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -u DISABLE_ERROR_REPORTING -u DISABLE_TELEMETRY \
+    PATH="$TMP/agent-bin:$TMP/bin:$PATH" FAKE_UID=1000 HOME="$TMP/home" CLAUDE_ARGS="$TMP/claude.args" \
+    CFGMS_REVIEW_EGRESS="$1" CLAUDE_CODE_OAUTH_TOKEN="$2" CFGMS_TEST_REVIEW_PROMPT_FILE="$TMP/prompt.md" \
+    CFGMS_MODEL_ROUTING_FILE="$TMP/none.yaml" bash "$ENTRY" > "$TMP/agent.out" 2>&1 || rc=$?
+}
+run_agent model-only tok
+check "agent, model-only: claude gets only Read, Grep, Glob, Write" \
+  '[[ $rc == 0 ]] && grep -qx -- "--tools" "$TMP/claude.args" && grep -qx "Read,Grep,Glob,Write" "$TMP/claude.args"'
+check "agent, model-only: Bash, web tools and sub agents are denied, no MCP server" \
+  'grep -qx -- "--disallowedTools" "$TMP/claude.args" && grep -qx "Bash,WebFetch,WebSearch,NotebookEdit,Task,Agent" "$TMP/claude.args" && grep -qx -- "--strict-mcp-config" "$TMP/claude.args"'
+check "agent, model-only: nonessential traffic, error reporting and telemetry off" \
+  'grep -qx "nonessential=1 errors=1 telemetry=1" "$TMP/claude.args"'
+run_agent model-only ""
+check "agent, model-only without the long-lived token: refused, claude not run" \
+  '[[ $rc != 0 && ! -e "$TMP/claude.args" ]] && grep -q "long-lived token" "$TMP/agent.out"'
+run_agent "" tok
+check "agent, no egress mode: claude keeps its default tools" \
+  '[[ $rc == 0 ]] && ! grep -qx -- "--tools" "$TMP/claude.args" && ! grep -qx -- "--strict-mcp-config" "$TMP/claude.args"'
+
+# --- 3. init-firewall.sh in model-only mode ----------------------------------
 mkdir -p "$TMP/fw"
 for t in iptables ip6tables; do printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/fw/$t"; done
 printf '#!/usr/bin/env bash\nprintf "%%s\\n" "$@" > "$DNSMASQ_ARGS"\n' > "$TMP/fw/dnsmasq"
@@ -65,18 +163,16 @@ printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/fw/pgrep"
 printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/fw/dig"
 chmod +x "$TMP/fw/"*
 env PATH="$TMP/fw:$PATH" DNSMASQ_ARGS="$TMP/dnsmasq.args" CFGMS_TEST_RESOLV_CONF_PATH="$TMP/resolv.conf" \
-  CFGMS_TEST_DNSMASQ_BASE_CONF="$MODEL_ONLY" CFGMS_TEST_DNSMASQ_FRAGMENT_DIR="$DIR/dnsmasq-allowlist.d" \
-  bash "$DIR/init-firewall.sh" > "$TMP/fw.out" 2>&1
-check "init-firewall.sh: dnsmasq gets the model-only base and the claude fragment, nothing else" \
-  '[[ "$(grep -c -- "--conf-file=" "$TMP/dnsmasq.args")" == 2 ]] && grep -qx -- "--conf-file=$MODEL_ONLY" "$TMP/dnsmasq.args" && grep -qx -- "--conf-file=$DIR/dnsmasq-allowlist.d/claude.conf" "$TMP/dnsmasq.args"'
-domains=$(grep -hoE '^server=/[^/]+/' "$MODEL_ONLY" "$DIR/dnsmasq-allowlist.d/claude.conf" | sort -u | tr '\n' ' ')
-check "the allowed domains are only the model API's (anthropic.com claude.ai claude.com sentry.io)" \
-  '[[ "$domains" == "server=/anthropic.com/ server=/claude.ai/ server=/claude.com/ server=/sentry.io/ " ]]'
+  CFGMS_SECURITY_REVIEW_HARNESS=claude CFGMS_TEST_DNSMASQ_BASE_CONF="$MODEL_ONLY" \
+  CFGMS_TEST_DNSMASQ_FRAGMENT_DIR="$MODEL_FRAG_DIR" bash "$DIR/init-firewall.sh" > "$TMP/fw.out" 2>&1
+check "init-firewall.sh: dnsmasq gets the model-only base and the model-only fragment, nothing else" \
+  '[[ "$(grep -c -- "--conf-file=" "$TMP/dnsmasq.args")" == 2 ]] && grep -qx -- "--conf-file=$MODEL_ONLY" "$TMP/dnsmasq.args" && grep -qx -- "--conf-file=$MODEL_FRAG_DIR/claude.conf" "$TMP/dnsmasq.args"'
+domains=$(grep -hoE '^server=/[^/]+/' "$MODEL_ONLY" "$MODEL_FRAG_DIR/claude.conf" | sort -u | tr '\n' ' ')
+check "the allowed domain is only api.anthropic.com" '[[ "$domains" == "server=/api.anthropic.com/ " ]]'
 check "the model-only file keeps no-resolv (an unlisted domain is REFUSED, not forwarded)" 'grep -qx no-resolv "$MODEL_ONLY"'
 
-# --- 3. real dnsmasq: other domains are REFUSED ------------------------------
-# rcode of one A query to 127.0.0.1:15354 (dig when present, else a raw
-# query from python3): 5 is REFUSED.
+# --- 4. real dnsmasq: other domains are REFUSED ------------------------------
+# rcode of one A query to 127.0.0.1:15354 (a raw query from python3): 5 is REFUSED.
 rcode() {
   python3 - "$1" <<'PYQ'
 import socket, struct, sys
@@ -90,11 +186,12 @@ PYQ
 DNSMASQ_BIN="$(command -v dnsmasq 2>/dev/null || true)"
 [[ -z "$DNSMASQ_BIN" && -x /usr/sbin/dnsmasq ]] && DNSMASQ_BIN=/usr/sbin/dnsmasq
 if [[ -n "$DNSMASQ_BIN" ]]; then
-  "$DNSMASQ_BIN" --keep-in-foreground --conf-file="$MODEL_ONLY" --conf-file="$DIR/dnsmasq-allowlist.d/claude.conf" \
+  "$DNSMASQ_BIN" --keep-in-foreground --conf-file="$MODEL_ONLY" --conf-file="$MODEL_FRAG_DIR/claude.conf" \
     --listen-address=127.0.0.1 --port=15354 --bind-interfaces --pid-file= --user= > "$TMP/dnsmasq.log" 2>&1 &
   DNSMASQ_PID=$!
   sleep 1
-  for d in github.com api.github.com proxy.golang.org registry.npmjs.org; do
+  for d in github.com api.github.com proxy.golang.org registry.npmjs.org sentry.io o1.ingest.sentry.io claude.ai \
+           anthropic.com console.anthropic.com statsig.anthropic.com; do
     check "real dnsmasq (model-only): $d is REFUSED" "[[ \"\$(rcode '$d' 2>/dev/null)\" == 5 ]]"
   done
   check "real dnsmasq (model-only): api.anthropic.com is not REFUSED (forwarded upstream)" \

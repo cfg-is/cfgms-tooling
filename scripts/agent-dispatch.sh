@@ -1130,6 +1130,8 @@ _review_refusal_hint() {
       echo "a Dependabot PR is reviewed only as a no-story PR of class dependency (only go.mod, go.sum, package.json, package-lock.json files); anything else needs a person: the owner merges it in GitHub after reading it." ;;
     review_input_unavailable)
       echo "the host could not fetch the diff of a Dependabot PR (compare merge base...head) for its tokenless reviewer; retry next cycle." ;;
+    review_token_unavailable)
+      echo "the reviewer of a Dependabot PR runs only with the long-lived Claude token (never the credentials file), and the token is absent or could not be decrypted; fix the token credential (/agent-setup), then retry." ;;
     no_story_bad_mode*)
       echo "a PR with no story must not add a symlink or a gitlink other than .claude/tooling, and .claude/tooling must stay a gitlink." ;;
     tooling_pointer_not_on_main)
@@ -4815,6 +4817,13 @@ PROMPT_EOF
         rm -rf "$clone_dir"
         _emit_review_refused "$pr_num" "review_input_unavailable"
       fi
+      # Token mode only: the fallback mounts the host's credentials file,
+      # read-write, into a container that reads upstream text.
+      if ! _agent_token_fetch; then
+        rm -rf "$clone_dir"
+        _emit_review_refused "$pr_num" "review_token_unavailable"
+      fi
+      AGENT_TOKEN_VALUE=""
       review_input_mount=(-v "$(realpath "$review_input_dir"):/review-input:ro")
       # /workspace holds only the prompt: no checkout, no .git
       review_workspace="$(realpath "${clone_dir}")/.review-ws"
@@ -4822,7 +4831,9 @@ PROMPT_EOF
       mv "${clone_dir}/${REVIEW_PROMPT_FILE}" "${review_workspace}/${REVIEW_PROMPT_FILE}"
       review_cache_mounts=()
       review_egress_args=(-e "CFGMS_REVIEW_EGRESS=model-only"
-        -v "${REPO_ROOT}/.claude/tooling/devcontainer/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/model-only-base.conf:ro")
+        -e "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" -e "DISABLE_ERROR_REPORTING=1" -e "DISABLE_TELEMETRY=1"
+        -v "${REPO_ROOT}/.claude/tooling/devcontainer/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/model-only-base.conf:ro"
+        -v "${REPO_ROOT}/.claude/tooling/devcontainer/dnsmasq-allowlist-model-only.d:/etc/cfgms-egress/model-only.d:ro")
     else
       gh_token=$(gh auth token)
       review_token_args=(-e "GH_TOKEN=${gh_token}")
@@ -4868,6 +4879,10 @@ PROMPT_EOF
     # Launch headless. Mount the review entrypoint at runtime — no image rebuild
     # required when this script changes.
     agent_token_args
+    if [[ -n "$nostory_dependency" && "${AGENT_CRED_ARGS[0]:-}" != "-e" ]]; then
+      rm -rf "$clone_dir"
+      _emit_review_refused "$pr_num" "review_token_unavailable"
+    fi
     if container_id=$(CLAUDE_CODE_OAUTH_TOKEN="$AGENT_TOKEN_VALUE" docker run -d \
       --name "$container_name" \
       --label "cfg-agent=true" \
@@ -4904,9 +4919,20 @@ PROMPT_EOF
       # Launch succeeded — the container now owns the pr-<N> lease and releases it
       # on exit. Disarm the host-side release trap. A tokenless dependency
       # reviewer cannot release it: a detached host process waits for the
-      # container to end and releases it then (TTL reclaim is the backstop).
+      # container to end and releases it then. It releases only when the wait
+      # returns 0 or docker shows the container exited or gone; on any other
+      # wait error the container may still run, so the lease stays and TTL
+      # reclaim is the backstop.
       if [[ -n "$nostory_dependency" ]]; then
-        setsid nohup bash -c 'docker wait "$1" >/dev/null 2>&1; bash "$2" lease-release "$3" >/dev/null 2>&1' \
+        setsid nohup bash -c '
+          if ! docker wait "$1" >/dev/null 2>&1; then
+            if st=$(docker inspect -f "{{.State.Status}}" "$1" 2>&1); then
+              [[ "$st" == exited || "$st" == dead ]] || exit 0
+            else
+              [[ "$st" == *"No such"* ]] || exit 0
+            fi
+          fi
+          bash "$2" lease-release "$3" >/dev/null 2>&1' \
           _ "$container_name" "$PIPELINE_HELPER" "pr-${pr_num}" </dev/null >/dev/null 2>&1 &
       fi
       unset REVIEW_LEASE_RELEASE_ON_EXIT
