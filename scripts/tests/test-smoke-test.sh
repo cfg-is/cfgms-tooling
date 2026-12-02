@@ -15,6 +15,9 @@
 # All tests are hermetic: no real Docker, no real controller calls.
 # Uses CFGMS_TEST_SMOKE_RUN_CMD to substitute the docker run command.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DISPATCH="${SCRIPT_DIR}/../agent-dispatch.sh"
@@ -191,10 +194,15 @@ fi
 # T6: health-check behavioral — WARN:tier1_url_not_set when CFGMS_TIER1_URL is unset.
 # The Tier 1 probe fires before any curl call (it checks the var first), so this
 # is fully hermetic — no real docker or network required. The health-check command
-# tolerates missing docker by using || true and || echo "unknown" patterns.
+# tolerates missing docker by using || true and || echo "unknown" patterns; a
+# fake docker that has no image stands in for it (health-check would otherwise
+# inspect and run the host's real cfg-agent image).
 # ---------------------------------------------------------------------------
+mkdir -p "${tmpdir}/bin"
+printf '#!/bin/sh\necho "Error: no such image" >&2\nexit 1\n' > "${tmpdir}/bin/docker"
+chmod +x "${tmpdir}/bin/docker"
 t6_out=""
-t6_out=$(env -u CFGMS_TIER1_URL bash "${DISPATCH}" health-check 2>&1 || true)
+t6_out=$(env -u CFGMS_TIER1_URL PATH="${tmpdir}/bin:$PATH" bash "${DISPATCH}" health-check 2>&1 || true)
 check_contains "T6 health-check emits WARN:tier1_url_not_set" "$t6_out" "WARN:tier1_url_not_set"
 check_contains "T6 health-check reaches HEALTH_DONE" "$t6_out" "HEALTH_DONE:"
 

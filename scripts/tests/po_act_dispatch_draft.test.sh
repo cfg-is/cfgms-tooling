@@ -18,6 +18,9 @@
 # a draft item and a pipeline-helper.sh stand-in that logs every call and
 # answers materialize-issue. gh is a PATH stand-in. No real GitHub call.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 export CFGMS_NO_TSS_REEXEC=1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

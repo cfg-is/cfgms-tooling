@@ -5,6 +5,9 @@
 # ceilings (RAM/disk 90% reservation, CPU 75% of cores by measured 1-min load,
 # 2xncpu backstop).
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 # po-act.sh must not run the real `sg tss` from a suite (po_act_tss_reexec.test.sh)
 export CFGMS_NO_TSS_REEXEC=1
 export CFGMS_TEST_SEAMS=1   # CFGMS_TEST_CAPACITY_RUNNING is read only with this flag
@@ -29,6 +32,22 @@ check_rc() {
   if [[ "$a" == "$e" ]]; then printf '  ok    %s (rc=%s)\n' "$d" "$a"
   else printf '  FAIL  %s want rc %s got %s\n' "$d" "$e" "$a"; fail=$((fail + 1)); fi
 }
+
+TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
+
+# The gate counts agent containers (`ps`) and measures the disk that holds
+# the runtime's images (`info`). A fake docker answers both: no agent
+# containers, and a scratch directory as the image root.
+RT_BIN="$TMP/rtbin"; mkdir -p "$RT_BIN" "$TMP/rtroot"
+cat > "$RT_BIN/docker" <<DOCKER_EOF
+#!/usr/bin/env bash
+case "\$1" in
+  info) echo "$TMP/rtroot" ;;
+esac
+exit 0
+DOCKER_EOF
+chmod +x "$RT_BIN/docker"
+export PATH="$RT_BIN:$PATH"
 
 echo ""
 echo "capacity.test.sh — resource admission gate"
@@ -167,7 +186,6 @@ check_contains "review-pr gate uses the review kind" "$src" '_capacity_gate "${p
 # T4: po-act dispatch-fix defers when the host is out of capacity (before lease).
 # Mock dispatch: trusted author + capacity reports FULL. Any other call fails.
 # ---------------------------------------------------------------------------
-TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 MOCK="$TMP/mock-dispatch.sh"
 cat > "$MOCK" <<'MOCK_EOF'
 #!/usr/bin/env bash
@@ -210,12 +228,10 @@ case "$1" in inspect) echo "not-this-checkout" ;; esac
 exit 0
 DOCKER_EOF
 chmod +x "$GH_BIN/docker"
-# The stub is `docker`: pin the runtime so a podman host (the host setting
-# file) does not ask the real podman instead.
 out="$(CFGMS_TEST_DISPATCH="$MOCK" \
        CFGMS_TEST_PIPELINE_HELPER="${SCRIPT_DIR}/mock-pipeline-helper.sh" \
        CFGMS_TEST_WORKTREE_BASE="$TMP/wt" \
-       CFGMS_AGENT_CAPACITY_GATE=off CFGMS_CONTAINER_RUNTIME=docker \
+       CFGMS_AGENT_CAPACITY_GATE=off \
        bash "$PO_ACT" dispatch-fix 4242 2>&1)" || true
 check_not_contains "bypass -> no DEFERRED" "$out" "DISPATCH_FIX_DEFERRED"
 check_contains "bypass -> advanced past the capacity gate to the image gate" "$out" \

@@ -10,6 +10,9 @@
 # forbids `gh pr merge` and routes every merge through `po-act.sh enqueue`,
 # and then runs the real `po-act.sh enqueue` trust check.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 # po-act.sh must not run the real `sg tss` from a suite (po_act_tss_reexec.test.sh)
 export CFGMS_NO_TSS_REEXEC=1
 

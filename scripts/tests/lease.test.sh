@@ -5,6 +5,9 @@
 # (atomic create, contention, TTL reclaim, release, status) is exercised without
 # touching the network.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HELPER="${SCRIPT_DIR}/../pipeline-helper.sh"
@@ -104,6 +107,10 @@ GH_EOF
 chmod +x "$FAKE_BIN/gh"
 export GH_STATE
 trap 'rm -rf "$GH_STATE" "$FAKE_BIN"' EXIT
+# lease-gc asks the container runtime whether a lease's holder still runs.
+# Until section 10 installs its own, a fake docker that runs nothing answers.
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/docker"
+chmod +x "$FAKE_BIN/docker"
 
 run() { PATH="$FAKE_BIN:$PATH" CFGMS_HOST_ID="test-host" bash "$HELPER" "$@"; }
 

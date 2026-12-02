@@ -63,6 +63,9 @@
 # entry points, without a real docker daemon, real credentials, or real
 # network access.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/tests/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../../.." && pwd)"
@@ -2722,6 +2725,16 @@ printf '{"headRefOid":"%s","headRefName":"feature/story-900-x","baseRefName":"ma
 STUB
 chmod +x "${ADV_BIN}/gh"
 write_win_shim "$ADV_BIN" gh
+# The adversarial run waits for the investigator containers the stub
+# dispatcher below reports (stub-cid): a fake docker answers each `wait` with
+# exit code 0, so no real runtime is asked.
+cat >"${ADV_BIN}/docker" <<'STUB'
+#!/usr/bin/env bash
+if [[ "${1:-}" == wait ]]; then shift; for _ in "$@"; do echo 0; done; fi
+exit 0
+STUB
+chmod +x "${ADV_BIN}/docker"
+write_win_shim "$ADV_BIN" docker
 
 ADV_RUN_DIR="${ADV_BASE}/sweep-a/adversarial/pr-77/adv-pr77-${ADV_HEAD:0:12}"
 adv_check() {
