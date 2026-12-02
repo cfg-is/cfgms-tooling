@@ -71,6 +71,7 @@ SECRET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 PENDING_RE = re.compile(r'"pending_id"\s*:\s*"(pending-[0-9a-f]{16,128})"')
 IDENTITY_PATH = "/var/lib/cfgms/steward/certs/steward-identity.json"
 PENDING_PATH = "/var/lib/cfgms/steward/certs/steward-pending.json"
+OCTAL_RE = re.compile(r"^[0-7]{3,4}$")
 MAX_COUNT = 4096
 PODMAN_TIMEOUT_S = 180       # "podman run" may pull; no call may hang a caller forever
 CLI_TIMEOUT_S = 180
@@ -373,12 +374,12 @@ class Podman:
     def __init__(self, binary="podman", runner=subprocess.run):
         self.binary, self.runner = binary, runner
 
-    def _run(self, args, check=True):
+    def _run(self, args, check=True, timeout=PODMAN_TIMEOUT_S):
         try:
             r = self.runner([self.binary] + args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            stdin=subprocess.DEVNULL, timeout=PODMAN_TIMEOUT_S, env=cli_env())
+                            stdin=subprocess.DEVNULL, timeout=timeout, env=cli_env())
         except subprocess.TimeoutExpired:
-            raise RuntimeFailure(f"podman {args[0]} timed out after {PODMAN_TIMEOUT_S}s") from None
+            raise RuntimeFailure(f"podman {args[0]} timed out after {timeout}s") from None
         if check and r.returncode != 0:
             raise RuntimeFailure(f"podman {args[0]} failed: {r.stderr.strip()[:300]}")
         return r
@@ -424,6 +425,22 @@ class Podman:
     def read_file(self, name, path):
         r = self._run(["exec", name, "cat", path], check=False)
         return r.stdout if r.returncode == 0 else None
+
+    def file_mode(self, name, path, timeout=30):
+        """The permission bits of path inside the container as an octal string
+        ("644"), or None when it cannot be read (missing file, exec failure). Only
+        the mode leaves the container."""
+        r = self._run(["exec", name, "stat", "-c", "%a", "--", path], check=False, timeout=timeout)
+        mode = (r.stdout or "").strip() if r.returncode == 0 else ""
+        return mode if OCTAL_RE.fullmatch(mode) else None
+
+    def chmod(self, name, mode, path, timeout=30):
+        """Set the permission bits of path inside a labeled container (the drift
+        check's hand-made drift). mode is an octal string."""
+        if not isinstance(mode, str) or not OCTAL_RE.fullmatch(mode):
+            raise RuntimeFailure(f"refusing chmod: {mode!r} is not an octal mode")
+        self._require_label(name)
+        self._run(["exec", name, "chmod", mode, "--", path], timeout=timeout)
 
     def pending_id(self, name):
         # Only the pending_id field leaves the container: the pending-state file also

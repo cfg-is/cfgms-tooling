@@ -306,6 +306,17 @@ class MidCycleTests(CycleBase):
         self.assertEqual(lines, [f"LOAD FINDING config_push/converge on {RA}: "
                                  "steward-1795-bbb not converged after 120s: content differs"])
 
+    def test_failed_drift_rows_are_printed_as_load_findings(self):
+        rec = driver.BufferedRecorder(self.settings["results_dir"])
+        rec.add({"revision": RA, "scenario": "drift", "step": "inject", "ok": True, "ms": 300, "detail": ""})
+        rec.add({"revision": RA, "scenario": "drift", "step": "corrected", "ok": False, "ms": 150000,
+                 "detail": "steward-1795-bbb still drifted after 150s; restored by the driver"})
+        out = io.StringIO()
+        driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()), recorder=rec)
+        lines = [ln for ln in out.getvalue().splitlines() if ln.startswith("LOAD FINDING")]
+        self.assertEqual(lines, [f"LOAD FINDING drift/corrected on {RA}: "
+                                 "steward-1795-bbb still drifted after 150s; restored by the driver"])
+
     def test_not_measured_converge_rows_are_one_load_note_not_a_finding(self):
         self.comp["load"]["config_push"] = {"converge_known_gap": "cfg-is/cfgms#1"}
         self.settings = driver.load_settings(self.comp)
