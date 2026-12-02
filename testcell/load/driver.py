@@ -26,6 +26,8 @@ Configuration lives in the cell composition (see cell.py) under "load":
     "script_run": {"script_id": "<id>", "version": "<exact version>", "params": {},
                    "timeout_seconds": 300},
     "web_session": {"authenticator": "<second software authenticator>"},
+    "workflow_run": {"workflow": "<workflow name>", "version": "<exact approved version>",
+                     "timeout_seconds": 120},
     "testcell_config": "/etc/cfgms-testcell/<testcell cell config>.json",
     "prometheus_compare": "off",
     "deploy_max_seconds": 7200
@@ -33,8 +35,8 @@ Configuration lives in the cell composition (see cell.py) under "load":
 
 revision_file holds the deployed controller revision on its first line; the deploy
 pipeline writes it. The driver only reads it. kill_switch is the cell's kill switch
-file (testcell kill on); it is required. grant is required by api_read and
-script_run, web_session by the web_session scenario. testcell_config is the
+file (testcell kill on); it is required. grant is required by api_read,
+script_run and workflow_run, web_session by the web_session scenario. testcell_config is the
 testcell cell config (testcell/config.py: prometheus_url, query_params, state_dir).
 prometheus_compare (default "off") sets the Prometheus part of compare: "off" not
 queried; "measure" queried, reported and recorded only (no alert, never part of
@@ -71,10 +73,12 @@ Scenarios (default: api_reads, config_push):
                config_push.converge_interval (pushed with the marker config, 30s to
                10m) and drift.correct_seconds (default 150, at least that interval
                plus 15 s, less than interval_seconds). See scenario_drift
-  api_read, script_run, web_session
-               automation grant reads, a grant script run, and a second web session
-               (scenarios.py). script_run is never a default: it cannot run live
-               until the product has a script publish route (cfg-is/cfgms#6537)
+  api_read, script_run, web_session, workflow_run
+               automation grant reads, a grant script run, a second web session, and
+               a grant workflow run (scenarios.py). script_run is never a default: it
+               cannot run live until the product has a script publish route
+               (cfg-is/cfgms#6537). workflow_run is never a default: an operator
+               creates and approves the load workflow once (README.md)
 
 The CLI scenarios make one controller CLI call per step. With "controller_cli"
 naming a software authenticator, each call is one passkey login; that is how agent
@@ -195,7 +199,7 @@ PROMETHEUS_COMPARE_MODES = ("off", "measure", "enforce")
 ENFORCE_AVAILABLE = False
 ENFORCE_REFUSED = ("load.prometheus_compare enforce is not available until series regressions "
                    "must persist across windows, cfgms-tooling #109; use measure")
-SCENARIOS = ("api_reads", "config_push", "drift", "api_read", "script_run", "web_session")
+SCENARIOS = ("api_reads", "config_push", "drift", "api_read", "script_run", "web_session", "workflow_run")
 DETAIL_MAX = 200
 
 DEFAULTS = {
@@ -213,7 +217,8 @@ NOT_MEASURED = "not_measured"
 # A steward converge interval the cell may push: whole seconds or minutes.
 INTERVAL_RE = re.compile(r"^([1-9][0-9]{0,3})([sm])$")
 # Failed rows of these steps are printed as LOAD FINDING lines by "cycle".
-FINDING_STEPS = (("config_push", "converge"), ("drift", "inject"), ("drift", "corrected"), ("drift", "error"))
+FINDING_STEPS = (("config_push", "converge"), ("drift", "inject"), ("drift", "corrected"), ("drift", "error"),
+                 ("workflow_run", "start"), ("workflow_run", "completed"))
 # The mode the drift check sets by hand on the marker file.
 DRIFT_MODE = "600"
 # deploy/systemd/cfgms-testcell-load.service TimeoutStartSec (20min); a test pins

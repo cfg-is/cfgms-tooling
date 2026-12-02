@@ -12,14 +12,20 @@ ctx.cli. stewards is the fenced target list (fence.confirmed_targets).
   web_session  one controller CLI call through a second software authenticator: the
                full web-session ceremony (csrf, passkey login begin and finish, the
                read, logout; cmd/cfg/cmd/authenticator_login.go)
+  workflow_run begin a grant run, start one pinned, approved workflow version with a
+               fresh per-cycle nonce as its load_nonce input, read the execution until
+               it ends, end the run. Not in the default scenarios: an operator creates
+               and approves the workflow once (README.md has the contract)
 
 Steps (scenario/step): api_read/{run_begin, stewards, steward, steward_dna, run_end},
-script_run/{run_begin, submit, complete, run_end}, web_session/session. Every step
-is recorded on success and on failure, so none is failure-only.
+script_run/{run_begin, submit, complete, run_end}, web_session/session,
+workflow_run/{run_begin, start, completed, run_end}. Every step is recorded on
+success and on failure, so none is failure-only.
 """
 
 import os
 import re
+import secrets
 import urllib.parse
 
 import cell
@@ -41,11 +47,27 @@ VERSION_RE = re.compile(r"^\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?"
 PARAM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,63}$")
 PARAM_VALUE_MAX = 4096   # handlers_automation_script_run.go automationParamValueMaxLen
 
+WORKFLOW_RUN = "workflow_run"
+# The one input the load workflow declares; the scenario supplies a fresh value each
+# cycle and checks the execution carries it back (features/workflow/inputs.go
+# ResolveInputs puts supplied inputs into the execution's variables).
+WORKFLOW_NONCE_INPUT = "load_nonce"
+# features/workflow/types.go ExecutionStatus. A restricted execution can never wait
+# for approval (an approval step is refused in restricted mode), so only these end it.
+TERMINAL_EXECUTION = ("completed", "failed", "cancelled")
+KNOWN_EXECUTION = TERMINAL_EXECUTION + ("pending", "running", "paused", "awaiting_approval")
+# cmd/cfg/cmd/workflow.go workflowNameRE and workflowExecutionIDRE.
+WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+# features/workflow ParseSemanticVersion: an exact MAJOR.MINOR.PATCH, no "latest".
+WORKFLOW_VERSION_RE = re.compile(r"^\d{1,9}\.\d{1,9}\.\d{1,9}$")
+
 SECTIONS = {
     "grant": ({"api_url", "credential"}, {"ca_file"}),
     "api_read": (set(), {"operations"}),
     "script_run": ({"script_id", "version"}, {"params", "timeout_seconds"}),
     "web_session": ({"authenticator"}, set()),
+    WORKFLOW_RUN: ({"workflow", "version"}, {"timeout_seconds"}),
 }
 
 
@@ -128,8 +150,8 @@ def load_settings(raw, comp, enabled):
         s["grant"] = {"api_url": url.rstrip("/"),
                       "credential": _credential_source(g["credential"]),
                       "ca_file": abs_path(g["ca_file"], "load.grant.ca_file") if "ca_file" in g else None}
-    elif "api_read" in enabled or SCRIPT_RUN in enabled:
-        _err("load.grant (api_url, credential) is required by api_read and script_run")
+    elif "api_read" in enabled or SCRIPT_RUN in enabled or WORKFLOW_RUN in enabled:
+        _err("load.grant (api_url, credential) is required by api_read, script_run and workflow_run")
 
     a = _section(raw, "api_read") or {}
     ops = a.get("operations", list(API_READ_OPERATIONS))
@@ -168,6 +190,21 @@ def load_settings(raw, comp, enabled):
                             "cli": web_session_cli(comp.get("controller_cli") or [], w["authenticator"])}
     elif "web_session" in enabled:
         _err("load.web_session (authenticator) is required by the web_session scenario")
+
+    wr = _section(raw, WORKFLOW_RUN)
+    if wr is not None:
+        if not isinstance(wr["workflow"], str) or not WORKFLOW_NAME_RE.match(wr["workflow"]) or \
+                ".." in wr["workflow"]:
+            _err("load.workflow_run.workflow must be a workflow name")
+        # An exact version: the grant route has no "latest" and refuses one.
+        if not isinstance(wr["version"], str) or not WORKFLOW_VERSION_RE.match(wr["version"]):
+            _err("load.workflow_run.version must be the exact approved version, e.g. 1.0.0")
+        timeout = wr.get("timeout_seconds", 120)
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 30 <= timeout <= 600:
+            _err("load.workflow_run.timeout_seconds must be an integer from 30 to 600")
+        s[WORKFLOW_RUN] = {"workflow": wr["workflow"], "version": wr["version"], "timeout_seconds": timeout}
+    elif WORKFLOW_RUN in enabled:
+        _err("load.workflow_run (workflow, version) is required by the workflow_run scenario")
     return s
 
 
@@ -315,5 +352,88 @@ def scenario_web_session(ctx, stewards, cycle_no):
             prefix=ctx.settings["web_session"]["cli"])
 
 
+def _check_started(data, wr, tenant):
+    """Why a workflow start answer is not this cycle's execution, or None."""
+    if not isinstance(data, dict) or not EXECUTION_ID_RE.match(str(data.get("execution_id", ""))):
+        return "malformed-response"
+    if data.get("tenant_id") != tenant:
+        return "tenant-mismatch"
+    if data.get("workflow_name") != wr["workflow"] or data.get("version") != wr["version"]:
+        return "unexpected-execution: not the pinned workflow version"
+    return None
+
+
+def scenario_workflow_run(ctx, stewards, cycle_no):
+    """One pinned, approved workflow version per cycle through the grant workflow
+    routes (handlers_automation_workflow_run.go). The start supplies a fresh nonce as
+    the workflow's load_nonce input, and the completed step is ok only when the
+    execution ended "completed" with that nonce in its variables, so an earlier
+    execution can never pass for this one. Only validated values are quoted: a known
+    status word and fixed reasons, never a value the workflow produced."""
+    if not stewards:
+        return   # the fence contract: no confirmed targets, no action
+    wr, tenant = ctx.settings[WORKFLOW_RUN], ctx.comp["load_tenant"]
+    nonce = f"c{cycle_no}-{secrets.token_hex(8)}"
+
+    def body(client, run_id):
+        path = client.run_path(run_id, "/workflows/" + urllib.parse.quote(wr["workflow"], safe=""))
+        req = {"version": wr["version"], "inputs": {WORKFLOW_NONCE_INPUT: nonce}}
+        t0 = ctx.clock()
+        try:
+            status, doc = client.call("POST", path, req, what="workflow_run/start")
+        except grant.GrantError as e:
+            ctx.record(WORKFLOW_RUN, "start", False, (ctx.clock() - t0) * 1000, str(e))
+            return
+        data = _data(doc)
+        why = client.error_code(status, doc) if status != 202 else _check_started(data, wr, tenant)
+        ctx.record(WORKFLOW_RUN, "start", why is None, (ctx.clock() - t0) * 1000,
+                   why or f"execution {data['execution_id']}")
+        if why:
+            return
+        exec_path = client.run_path(run_id, "/executions/" + urllib.parse.quote(data["execution_id"], safe=""))
+        deadline, state, rec, last_err = t0 + wr["timeout_seconds"], "", {}, ""
+        while ctx.clock() < deadline:
+            ctx.sleep(POLL_EVERY_S)
+            if ctx.clock() >= deadline:
+                break
+            # A failed read is not the workflow's result: keep reading until the deadline.
+            try:
+                pst, pdoc = client.call("GET", exec_path, what="workflow_run/poll")
+            except grant.GrantError as e:
+                last_err = str(e)
+                continue
+            pdata = _data(pdoc)
+            if pst != 200 or not isinstance(pdata, dict):
+                last_err = client.error_code(pst, pdoc)
+                continue
+            if pdata.get("id") != data["execution_id"]:
+                last_err = "malformed-response"
+                continue
+            rec = pdata
+            state = str(pdata.get("status", ""))
+            if state not in KNOWN_EXECUTION:
+                state, last_err = "", "unknown-status"
+                continue
+            if state in TERMINAL_EXECUTION:
+                break
+        ms = (ctx.clock() - t0) * 1000
+        if state == "completed":
+            variables = rec.get("variables")
+            if isinstance(variables, dict) and variables.get(WORKFLOW_NONCE_INPUT) == nonce:
+                ctx.record(WORKFLOW_RUN, "completed", True, ms)
+            else:
+                ctx.record(WORKFLOW_RUN, "completed", False, ms,
+                           "nonce-mismatch: the completed execution does not carry this cycle's load_nonce")
+        elif state in TERMINAL_EXECUTION:
+            ctx.record(WORKFLOW_RUN, "completed", False, ms, f"execution {state}")
+        else:
+            why = f"; last read error: {last_err}" if last_err else ""
+            ctx.record(WORKFLOW_RUN, "completed", False, ms,
+                       f"execution not finished after {wr['timeout_seconds']}s "
+                       f"(last status {state or 'unknown'}){why}")
+
+    _with_run(ctx, WORKFLOW_RUN, body)
+
+
 RUNNERS = {"api_read": scenario_api_read, SCRIPT_RUN: scenario_script_run,
-           "web_session": scenario_web_session}
+           "web_session": scenario_web_session, WORKFLOW_RUN: scenario_workflow_run}

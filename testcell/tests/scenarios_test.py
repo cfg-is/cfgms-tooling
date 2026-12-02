@@ -40,7 +40,8 @@ def grant_comp(tmp, enabled, **over):
     load = {"scenarios": enabled,
             "grant": {"api_url": PUBLIC, "credential": {"systemd_credential": "load-grant"}},
             "script_run": {"script_id": "load-probe", "version": "1.0.0"},
-            "web_session": {"authenticator": "load-operator"}}
+            "web_session": {"authenticator": "load-operator"},
+            "workflow_run": {"workflow": "load-probe-workflow", "version": "1.0.0"}}
     load.update(over)
     return composition(tmp, **load)
 
@@ -290,7 +291,7 @@ class FenceTests(Base):
 
     def test_an_empty_fence_means_no_action_in_any_scenario(self):
         ctl = FakeController()
-        every = ["api_reads", "config_push", "api_read", "script_run", "web_session"]
+        every = ["api_reads", "config_push", "api_read", "script_run", "web_session", "workflow_run"]
         for rows, controller in (([], CONTROLLER), (ROWS, {})):
             with self.subTest(rows=len(rows), controller=controller):
                 cli, out = self.cycle(grant_comp(self.tmp, every), rows=rows,
@@ -306,7 +307,8 @@ class FenceTests(Base):
 
     def test_each_scenario_alone_does_nothing_without_targets(self):
         ctl = FakeController()
-        comp = grant_comp(self.tmp, ["api_reads", "config_push", "api_read", "script_run", "web_session"])
+        comp = grant_comp(self.tmp, ["api_reads", "config_push", "api_read", "script_run", "web_session",
+                                     "workflow_run"])
         cli = FakeCLI(self.clock)
         ctx = driver.Context(comp, driver.load_settings(comp), cli, self.clock, self.clock.sleep,
                              driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
@@ -796,6 +798,202 @@ class ScenarioTests(Base):
         verdict, _, _, regs, _ = driver.compare(s, last, {"min_samples": 5, "max_p95_ratio": 1.5,
                                                           "max_error_rate_increase": 0.05})
         self.assertEqual((verdict, regs), (driver.OK, []))
+
+
+# -- workflow_run ---------------------------------------------------------------------
+
+EXEC = "exec_1700000000000000000_7"
+
+
+class WorkflowController(FakeController):
+    """FakeController plus the grant workflow routes. statuses is the sequence of
+    execution statuses the reads answer; echo=False answers a completed execution
+    without this start's nonce (an earlier execution)."""
+
+    def __init__(self, statuses=("running", "completed"), start_status=202, echo=True, **kw):
+        super().__init__(**kw)
+        self.statuses, self.start_status, self.echo = list(statuses), start_status, echo
+        self.nonce, self.start_tenant, self.start_version = None, TENANT, None
+
+    def handle(self, method, path, headers, body):
+        base = f"/api/v1/automation/runs/{RUN}"
+        if method == "POST" and path.startswith(base + "/workflows/"):
+            self.requests.append({"method": method, "path": path, "auth": headers.get("Authorization"),
+                                  "body": body})
+            if self.start_status != 202:
+                return self.start_status, {"error": {"code": "CONTENT_NOT_APPROVED", "message": f"no {CRED}"}}
+            self.nonce = (body.get("inputs") or {}).get("load_nonce")
+            return 202, {"data": {"execution_id": EXEC, "tenant_id": self.start_tenant, "owner_tenant": "msp",
+                                  "workflow_name": path.rsplit("/", 1)[1],
+                                  "version": self.start_version or body["version"],
+                                  "approval_hash": "h", "status": "running"}}
+        if method == "GET" and path == f"{base}/executions/{EXEC}":
+            self.requests.append({"method": method, "path": path, "auth": headers.get("Authorization"),
+                                  "body": body})
+            st = self.statuses.pop(0) if len(self.statuses) > 1 else self.statuses[0]
+            nonce = self.nonce if self.echo else "c0-0000000000000000"
+            return 200, {"data": {"id": EXEC, "workflow_name": "load-probe-workflow", "status": st,
+                                  "variables": {"load_nonce": nonce, "planted": "\x1b[31m" + CRED}}}
+        return super().handle(method, path, headers, body)
+
+
+class WorkflowRunTests(Base):
+    """These run on Windows too: the grant credential comes from a stand-in Windows
+    credential store."""
+
+    def setUp(self):
+        super().setUp()
+        self.use_windows_store(lambda target: CRED)
+
+    def comp(self, **wr):
+        over = {"grant": {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}}}
+        if wr:
+            over["workflow_run"] = {"workflow": "load-probe-workflow", "version": "1.0.0", **wr}
+        return grant_comp(self.tmp, ["workflow_run"], **over)
+
+    def run_wf(self, ctl, comp=None, rows=ROWS, cycle_no=0):
+        return self.cycle(comp or self.comp(), rows=rows, transport=self.with_server(ctl), cycle_no=cycle_no)[1]
+
+    def clear_results(self):
+        os.remove(os.path.join(self.tmp, "results", os.listdir(os.path.join(self.tmp, "results"))[0]))
+
+    def test_starts_the_pinned_version_with_a_fresh_nonce_and_waits_for_completion(self):
+        ctl = WorkflowController(statuses=("pending", "running", "completed"))
+        rows = self.run_wf(ctl)
+        self.assertEqual(steps(rows), ["workflow_run/run_begin", "workflow_run/start", "workflow_run/completed",
+                                       "workflow_run/run_end"])
+        self.assertTrue(all(r["ok"] for r in rows), rows)
+        self.assertEqual(rows[1]["detail"], f"execution {EXEC}")
+        self.assertGreaterEqual(rows[2]["ms"], 15000)     # three 5 s reads
+        start = [r for r in ctl.requests if "/workflows/" in r["path"]][0]
+        self.assertEqual(start["path"], f"/api/v1/automation/runs/{RUN}/workflows/load-probe-workflow")
+        self.assertEqual(set(start["body"]), {"version", "inputs"})
+        self.assertEqual(start["body"]["version"], "1.0.0")
+        self.assertRegex(start["body"]["inputs"]["load_nonce"], r"^c0-[0-9a-f]{16}$")
+        self.assertTrue(all(r["auth"] == f"Bearer {CRED}" for r in ctl.requests))
+
+    def test_each_cycle_sends_a_different_nonce(self):
+        seen = []
+        for n in range(3):
+            ctl = WorkflowController()
+            self.run_wf(ctl, cycle_no=n)
+            seen.append(ctl.nonce)
+            self.clear_results()
+        self.assertEqual(len(set(seen)), 3)
+
+    def test_a_completed_execution_without_this_nonce_is_a_failure(self):
+        rows = self.run_wf(WorkflowController(echo=False))
+        done_row = [r for r in rows if r["step"] == "completed"][0]
+        self.assertFalse(done_row["ok"])
+        self.assertTrue(done_row["detail"].startswith("nonce-mismatch"))
+        self.assertNotIn("c0-0000000000000000", done_row["detail"])
+
+    def test_a_failed_execution_names_only_its_status(self):
+        rows = self.run_wf(WorkflowController(statuses=("running", "failed")))
+        done_row = [r for r in rows if r["step"] == "completed"][0]
+        self.assertEqual((done_row["ok"], done_row["detail"]), (False, "execution failed"))
+        self.assertEqual(steps(rows)[-1], "workflow_run/run_end")
+
+    def test_an_unfinished_execution_times_out(self):
+        rows = self.run_wf(WorkflowController(statuses=("running",)), comp=self.comp(timeout_seconds=30))
+        done_row = [r for r in rows if r["step"] == "completed"][0]
+        self.assertFalse(done_row["ok"])
+        self.assertIn("not finished after 30s (last status running)", done_row["detail"])
+
+    def test_an_unknown_status_is_never_quoted(self):
+        rows = self.run_wf(WorkflowController(statuses=("\x1b]0;" + CRED,)), comp=self.comp(timeout_seconds=30))
+        done_row = [r for r in rows if r["step"] == "completed"][0]
+        self.assertFalse(done_row["ok"])
+        self.assertIn("last status unknown", done_row["detail"])
+        self.assertIn("unknown-status", done_row["detail"])
+        self.assertNotIn(CRED, json.dumps(rows))
+
+    def test_a_read_of_another_execution_is_not_its_result(self):
+        ctl = WorkflowController()
+        orig = ctl.handle
+
+        def handle(method, path, headers, body):
+            status, doc = orig(method, path, headers, body)
+            if method == "GET" and "/executions/" in path:
+                doc["data"]["id"] = "exec_other"
+            return status, doc
+        ctl.handle = handle
+        rows = self.run_wf(ctl, comp=self.comp(timeout_seconds=30))
+        done_row = [r for r in rows if r["step"] == "completed"][0]
+        self.assertFalse(done_row["ok"])
+        self.assertIn("malformed-response", done_row["detail"])
+
+    def test_a_refused_start_records_the_error_code_and_ends_the_run(self):
+        ctl = WorkflowController(start_status=403)
+        rows = self.run_wf(ctl)
+        self.assertEqual([(r["step"], r["ok"], r["detail"]) for r in rows][1],
+                         ("start", False, "CONTENT_NOT_APPROVED"))
+        self.assertEqual(steps(rows), ["workflow_run/run_begin", "workflow_run/start", "workflow_run/run_end"])
+        self.assertFalse(any("/executions/" in p for p in ctl.paths()))
+
+    def test_a_start_in_another_tenant_or_version_is_a_failure(self):
+        for attr, value, why in (("start_tenant", "other", "tenant-mismatch"),
+                                 ("start_version", "2.0.0", "unexpected-execution")):
+            with self.subTest(attr=attr):
+                ctl = WorkflowController()
+                setattr(ctl, attr, value)
+                rows = self.run_wf(ctl)
+                start = [r for r in rows if r["step"] == "start"][0]
+                self.assertFalse(start["ok"])
+                self.assertTrue(start["detail"].startswith(why))
+                self.assertFalse(any("/executions/" in p for p in ctl.paths()))
+                self.clear_results()
+
+    def test_without_targets_nothing_is_sent(self):
+        ctl = WorkflowController()
+        rows = self.run_wf(ctl, rows=[])
+        self.assertEqual(ctl.requests, [])
+        self.assertEqual(steps(rows), ["cell/no_targets"])
+        # The scenario itself does nothing on an empty target list, not only the fence.
+        comp = self.comp()
+        recorder = driver.Recorder(os.path.join(self.tmp, "direct"))
+        ctx = driver.Context(comp, driver.load_settings(comp), FakeCLI(self.clock), self.clock, self.clock.sleep,
+                             recorder, "abc1234", kill=fence.KillGuard(os.path.join(self.tmp, "KILL")),
+                             transport=self.with_server(ctl))
+        driver.RUNNERS["workflow_run"](ctx, [], 0)
+        self.assertEqual(ctl.requests, [])
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "direct")) and
+                         os.listdir(os.path.join(self.tmp, "direct")))
+
+    def test_failures_are_findings_and_it_is_not_a_default(self):
+        self.assertIn(("workflow_run", "start"), driver.FINDING_STEPS)
+        self.assertIn(("workflow_run", "completed"), driver.FINDING_STEPS)
+        self.assertNotIn("workflow_run", driver.DEFAULTS["scenarios"])
+        readme = (Path(__file__).resolve().parents[1] / "load" / "README.md").read_text(encoding="utf-8")
+        self.assertIn("load_nonce", readme)
+
+    def test_settings_are_validated(self):
+        grant_sec = {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}}
+        for bad in ({"workflow": "w", "version": "latest"},
+                    {"workflow": "w", "version": "v1.0.0"},
+                    {"workflow": "w", "version": "1.0"},
+                    {"workflow": "../w", "version": "1.0.0"},
+                    {"workflow": "a/b", "version": "1.0.0"},
+                    {"workflow": "w", "version": "1.0.0", "timeout_seconds": 29},
+                    {"workflow": "w", "version": "1.0.0", "timeout_seconds": 601},
+                    {"workflow": "w", "version": "1.0.0", "timeout_seconds": True},
+                    {"workflow": "w", "version": "1.0.0", "extra": 1},
+                    {"workflow": "w"},
+                    "not-an-object"):
+            with self.subTest(bad=bad):
+                comp = composition(self.tmp, scenarios=["workflow_run"], grant=grant_sec, workflow_run=bad)
+                with self.assertRaises(cell.CompositionError):
+                    driver.load_settings(comp)
+        missing = composition(self.tmp, scenarios=["workflow_run"], grant=grant_sec)
+        with self.assertRaises(cell.CompositionError):     # the section is required when enabled
+            driver.load_settings(missing)
+        no_grant = composition(self.tmp, scenarios=["workflow_run"],
+                               workflow_run={"workflow": "load-probe-workflow", "version": "1.0.0"})
+        with self.assertRaises(cell.CompositionError):     # grant is required
+            driver.load_settings(no_grant)
+        ok = driver.load_settings(self.comp(timeout_seconds=600))
+        self.assertEqual(ok["workflow_run"], {"workflow": "load-probe-workflow", "version": "1.0.0",
+                                              "timeout_seconds": 600})
 
 
 # -- review findings on PR 60 ---------------------------------------------------------
