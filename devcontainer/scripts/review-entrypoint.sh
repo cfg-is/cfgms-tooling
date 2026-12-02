@@ -22,8 +22,27 @@ set -euo pipefail
 # so the egress firewall must be set up here, as root, before this process
 # re-execs itself as `agent` for everything else -- one-way, before reading
 # any PR content. Must be the very first thing this script does.
+#
+# CFGMS_REVIEW_EGRESS=model-only (the tokenless reviewer of a Dependabot PR):
+# the base allowlist is replaced by the mounted model-only file, which keeps
+# the dnsmasq options and lists no domain, so only the harness fragment's
+# model API domains resolve. init-firewall.sh (baked in the image) already
+# reads its base file from CFGMS_TEST_DNSMASQ_BASE_CONF, so this needs no
+# image rebuild. Any other value, or a missing file, refuses to start.
 if [[ "$(id -u)" -eq 0 ]]; then
-    init-firewall.sh
+    case "${CFGMS_REVIEW_EGRESS:-}" in
+        "") init-firewall.sh ;;
+        model-only)
+            model_only_conf="${CFGMS_TEST_MODEL_ONLY_CONF:-/etc/cfgms-egress/model-only-base.conf}"
+            if [[ ! -f "$model_only_conf" ]] || grep -qE '^[[:space:]]*(server|address)=' "$model_only_conf"; then
+                echo "ERROR: model-only egress needs ${model_only_conf} with no server= or address= line; refusing to start" >&2
+                exit 1
+            fi
+            CFGMS_TEST_DNSMASQ_BASE_CONF="$model_only_conf" init-firewall.sh ;;
+        *)
+            echo "ERROR: unknown CFGMS_REVIEW_EGRESS '${CFGMS_REVIEW_EGRESS}'; refusing to start" >&2
+            exit 1 ;;
+    esac
     exec runuser -u agent -- "$0" "$@"
 fi
 

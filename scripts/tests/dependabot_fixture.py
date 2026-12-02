@@ -13,9 +13,12 @@ Options (all optional):
   after_head     the head read after everything (default: head)
   changed_files  the PR's changed_files (default: len(files))
   commits        the commit list (default: one good commit)
+  activity       the branch's push history, newest first (default: one
+                 branch_creation by dependabot[bot] that put the head there);
+                 rows may give "ref": null for the PR's own ref
   n_commits      the PR's commits field (default: len(commits))
   contents       {"head:<path>" | "base:<path>": {"type", "text"}} over the defaults
-  errors         reads that fail: "pr", "files", "commits", "merge_base", "contents", "pr_after"
+  errors         reads that fail: "pr", "files", "commits", "activity", "merge_base", "contents", "pr_after"
 """
 import json
 import sys
@@ -26,6 +29,15 @@ MERGE_BASE = "4" * 40
 GOOD_COMMIT = {"author": {"id": 49699333, "login": "dependabot[bot]"},
                "committer": {"id": 19864447, "login": "web-flow"},
                "commit": {"verification": {"verified": True}}}
+
+DEPENDABOT_ACTOR = {"login": "dependabot[bot]", "id": 49699333, "type": "Bot"}
+
+
+def event(kind, after, actor=None, before="0" * 40):
+    """One push-history row (the ref is filled in by build)."""
+    return {"activity_type": kind, "after": after, "before": before, "ref": None,
+            "actor": actor or DEPENDABOT_ACTOR, "timestamp": "2026-12-01T20:09:27Z"}
+
 
 LOCK = json.dumps({"name": "web", "lockfileVersion": 3, "packages": {
     "": {"name": "web", "dependencies": {"a": "^1.0.1"}},
@@ -57,12 +69,15 @@ def build(**o):
     base = o.get("base", BASE)
     mb = o.get("merge_base", MERGE_BASE)
     commits = o.get("commits", [GOOD_COMMIT])
+    ref = o.get("ref", "dependabot/npm_and_yarn/web/x-1")
+    activity = o.get("activity", [event("branch_creation", head)])
+    activity = [dict(e, ref=e.get("ref") or f"refs/heads/{ref}") for e in activity]
 
     def pr(h):
         return {"user": {"login": o.get("login", "dependabot[bot]"), "id": o.get("uid", 49699333),
                          "type": o.get("utype", "Bot")},
                 "head": {"repo": {"full_name": o.get("head_repo", "cfg-is/cfgms")},
-                         "ref": o.get("ref", "dependabot/npm_and_yarn/web/x-1"), "sha": h},
+                         "ref": ref, "sha": h},
                 "base": {"repo": {"full_name": o.get("base_repo", "cfg-is/cfgms")}, "sha": base},
                 "changed_files": o.get("changed_files", len(files)),
                 "commits": o.get("n_commits", len(commits))}
@@ -77,7 +92,7 @@ def build(**o):
         contents[f"{head if side == 'head' else mb}:{path}"] = val
     return {"pr": pr(head), "pr_after": pr(o.get("after_head", head)),
             "files": [{"filename": p, "status": st} for p, st in files],
-            "commits": commits, "merge_base": mb, "contents": contents,
+            "commits": commits, "activity": activity, "merge_base": mb, "contents": contents,
             "errors": list(o.get("errors", []))}
 
 

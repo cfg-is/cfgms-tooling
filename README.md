@@ -96,13 +96,27 @@ in it cannot change what agents run or what the founder decided. One function,
   merge it this way. The host records each review run as for claude_dir; ONE
   clean agent review of the head lets `po-act.sh enqueue --head <sha>`
   enqueue it (`dependency_needs_one_clean_review (have <N> at <sha7>, <M>
-  FAILED)`, `dependency_review_records_unknown`). That reviewer runs with no
-  GitHub token and no lease key; the host fetches the diff (merge base to
-  head) and mounts it read-only at `/review-input/pr.diff`, and the prompt
-  forbids reading the PR title, body, commits and comments (upstream text).
-  It judges only the diff: downgrades, added or removed packages, major
-  jumps, a manifest and lock file that disagree. Required checks and the
-  merge queue apply as for every PR.
+  FAILED)`, `dependency_review_records_unknown`). That reviewer is isolated
+  from everything but the model:
+  - no GitHub token and no lease key; a detached host process waits for the
+    container (`docker wait`) and then releases the `pr-<N>` lease;
+  - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
+    messages), and there are no Go cache volumes;
+  - its input is `/review-input/` (read-only, fetched by the host): `pr.diff`
+    (merge base to head) and the base and head copy of each changed manifest;
+  - egress reaches only the model API: `CFGMS_REVIEW_EGRESS=model-only`
+    makes `review-entrypoint.sh` start the firewall with
+    `devcontainer/dnsmasq-allowlist-model-only.conf` as its base (no GitHub,
+    Go proxy or registry domain; only the claude fragment resolves). The
+    baked `init-firewall.sh` already reads its base file from
+    `CFGMS_TEST_DNSMASQ_BASE_CONF`, so no image rebuild is needed. As for
+    every agent container the filter is DNS: port 443 to a literal IP is not
+    blocked;
+  - the prompt forbids reading the PR title, body, commits and comments
+    (upstream text), running a package manager or a build, and any network
+    fetch. It judges only the diff: downgrades, added or removed packages,
+    major jumps, a manifest and lock file that disagree.
+  Required checks and the merge queue apply as for every PR.
 - **product code**: anything else (code, `scripts/`, workflows, `Makefile`,
   `go.mod` next to any other path, top-level files). Refused
   (`REVIEW_REFUSED:<PR>:no_story_product_code`); it needs an issue.
@@ -141,29 +155,50 @@ any lookup, parse or tool error refuses:
    (gh shows it as `app/dependabot`).
 2. **Repository:** the head is a `dependabot/` branch of cfg-is/cfgms (not a
    fork), and the base repository is cfg-is/cfgms.
-3. **Commits:** every commit in `pulls/<n>/commits` has author id 49699333,
+3. **Pushes:** the branch's push history
+   (`GET repos/cfg-is/cfgms/activity?ref=refs/heads/<branch>`, every page)
+   is not empty and starts at the `branch_creation` (else it may be cut
+   short). Every `push`, `force_push` and `branch_creation` has actor
+   `dependabot[bot]` with id 49699333. A `branch_deletion` may only be
+   followed by a new `branch_creation`; any other activity type refuses. The
+   newest event is a push whose `after` is the head. Commit author and
+   committer ids come from emails and can be forged, and anyone with the
+   token could push an old genuine Dependabot commit back onto the branch;
+   who pushed cannot be forged. A push ruleset on `refs/heads/dependabot/**`
+   that lets only Dependabot push would be a stronger second layer. That is
+   a repository setting for the founder, not set here.
+4. **Commits:** every commit in `pulls/<n>/commits` has author id 49699333,
    committer id 19864447 (web-flow) and a verified signature. The list must
    be whole: its length equals the PR's `commits`, at most 250.
-4. **Files:** every changed file is `modified`; an added, removed, renamed or
+5. **Files:** every changed file is `modified`; an added, removed, renamed or
    copied file refuses. Each has basename `go.mod`, `go.sum`, `package.json`
    or `package-lock.json`. The list must be whole (equal to
    `changed_files`, at most 3000). At the head each file is a regular file
    by its git tree mode (100644/100755), not a symlink or gitlink.
-5. **Content, merge base against head:**
+6. **Content, merge base against head:**
    - `package.json`: only the version strings of packages that already exist
      in `dependencies`, `devDependencies`, `optionalDependencies` or
-     `peerDependencies` may change, to a plain version range. Duplicate keys
-     refuse.
-   - `package-lock.json`: every package entry other than the root is
-     `resolved` under `https://registry.npmjs.org/` with an `integrity`; no
-     `link` entry.
+     `peerDependencies` may change. The new value is `^x.y.z`, `~x.y.z` or
+     `x.y.z` (optional `-prerelease`); a dist-tag such as `latest` or any
+     other range form refuses, and so does a version below the old one's
+     lowest. Duplicate keys refuse.
+   - `package-lock.json`: every package entry other than the root has
+     `resolved` equal to
+     `https://registry.npmjs.org/<name>/-/<basename>-<version>.tgz` (name
+     from the entry's `name`, else the path after the last `node_modules/`;
+     the basename of `@scope/pkg` is `pkg`) and an `integrity` starting
+     `sha512-`; no `link` entry.
    - `go.mod`: in `go mod edit -json` only Require, Go and Toolchain may
-     differ. Because that JSON leaves `godebug` out, the text of every
-     directive other than require, go and toolchain must also be equal. This
-     needs go 1.24 or later on PATH; an older go cannot parse `tool` or
-     `godebug` lines and refuses.
+     differ. Require keeps the same module paths (a new one refuses, also as
+     `// indirect`), no version goes down (semver order, pseudo-versions
+     included), and the only comment allowed is `// indirect`. Because that
+     JSON leaves `godebug` out, the text of every directive other than
+     require, go and toolchain must also be equal.
    - `go.sum`: no content check.
-6. **Head:** the head equals the caller's head when one is given, and it does
+   - The go binary is `CFGMS_GO`, else `/usr/local/go/bin/go`, else `go` on
+     PATH, and its `go env GOVERSION` must be go1.24 or later (an older go
+     cannot parse `tool` or `godebug` lines); otherwise the gate refuses.
+7. **Head:** the head equals the caller's head when one is given, and it does
    not move while the gate reads.
 
 A Dependabot PR is always a no-story PR of class dependency. Its body and

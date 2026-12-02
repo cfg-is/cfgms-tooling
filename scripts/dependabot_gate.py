@@ -12,6 +12,16 @@ lookup, parse or tool error fails it (fail closed).
                dependabot/*.
   head         when the caller gives a head, the live head equals it; the
                head is read again after every other read, and a move refuses.
+  pushes       the push history of refs/heads/<head branch>
+               (GET repos/cfg-is/cfgms/activity?ref=..., every page): not
+               empty; its oldest event is the branch_creation (else the list
+               may be cut short); every push, force_push and branch_creation
+               has actor dependabot[bot] with id 49699333; a branch_deletion
+               may only be followed by a new branch_creation; any other
+               activity type refuses; the newest event is a push, force_push
+               or branch_creation whose `after` is the head. A commit email
+               can be forged and an old genuine Dependabot commit can be
+               pushed back by anyone with the token; who pushed cannot.
   commits      every commit of pulls/<n>/commits (the list is whole: its
                length equals the PR's `commits`, at most 250) has author id
                49699333, committer id 19864447 (web-flow) and a verified
@@ -21,43 +31,52 @@ lookup, parse or tool error fails it (fail closed).
                file: a new nested go.mod would split packages out of
                `go test ./...`), with a basename in
                no_story_class.DEPENDENCY_BASENAMES; at the head each is a
-               regular file (no symlink, no gitlink).
+               regular file by its git tree mode (no symlink, no gitlink).
   content      compared between the merge base and the head:
                package.json       only version strings of keys that already
                                   exist in dependencies, devDependencies,
                                   optionalDependencies or peerDependencies
-                                  change; the new value is a plain version
-                                  range (no ':', '/', '#'); nothing else.
+                                  change; the new value is ^x.y.z, ~x.y.z or
+                                  x.y.z (optional -prerelease; no dist-tag
+                                  such as "latest", no other range form) and
+                                  is not below the old one's lowest version.
                package-lock.json  at the head every package entry other than
-                                  the root has `resolved` under
-                                  https://registry.npmjs.org/ and an
-                                  `integrity`; no `link` entry.
-               go.mod             `go mod edit -json` of both (go 1.24 or
-                                  later on PATH; an older go cannot parse
-                                  tool or godebug and refuses): only Require,
-                                  Go and Toolchain may differ; and, because
-                                  that JSON leaves godebug out, the text of
-                                  every directive other than require, go and
-                                  toolchain is equal, line for line.
+                                  the root is resolved from exactly
+                                  https://registry.npmjs.org/<name>/-/
+                                  <basename>-<version>.tgz with a sha512-
+                                  integrity; no `link` entry.
+               go.mod             `go mod edit -json` of both: only Require,
+                                  Go and Toolchain may differ; Require keeps
+                                  the same module paths and no version goes
+                                  down; the only comment is `// indirect`;
+                                  and, because that JSON leaves godebug out,
+                                  the text of every directive other than
+                                  require, go and toolchain is equal.
                go.sum             no content check.
+  go           CFGMS_GO, else /usr/local/go/bin/go, else go on PATH; its
+               `go env GOVERSION` must be go1.24 or later (an older go cannot
+               parse tool or godebug lines), else refused.
 
 Command line:
   dependabot_gate.py check <pr> [<expected head sha>]
       prints "ok" (exit 0) or "refused: <reason>" (exit 1).
 
 Test hook: CFGMS_TEST_DEPENDABOT_FIXTURE names a JSON file that stands in
-for every GitHub read: {"pr", "pr_after", "files", "commits", "merge_base",
+for every GitHub read: {"pr", "pr_after", "files", "commits", "activity",
+"merge_base",
 "contents": {"<sha>:<path>": {"type": "file"|"symlink"|"submodule",
 "text": "..."}}, "errors": ["pr"|"files"|"commits"|"merge_base"|
-"contents"|"pr_after", ...]}. A missing key is a failed read.
+"contents"|"pr_after"|"activity", ...]}. A missing key is a failed read.
 """
 import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
+import urllib.parse
 
 _NSC_SPEC = importlib.util.spec_from_file_location(
     "no_story_class", os.path.join(os.path.dirname(os.path.abspath(__file__)), "no_story_class.py"))
@@ -72,24 +91,37 @@ MAX_FILES = 3000
 MAX_COMMITS = 250  # pulls/<n>/commits lists at most 250 commits
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 DEP_SECTIONS = ("dependencies", "devDependencies", "optionalDependencies", "peerDependencies")
-VERSION_RE = re.compile(r"^[0-9A-Za-z.+\-^~<>=|* ]{1,100}$")
+# a new package.json value: ^, ~ or exact, then x.y.z with an optional prerelease
+VERSION_RE = re.compile(r"^[\^~]?\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?$")
 NPM_REGISTRY = "https://registry.npmjs.org/"
 GO_MOD_FREE = ("Require", "Go", "Toolchain")
+PUSH_TYPES = ("push", "force_push", "branch_creation")
+MIN_GO = (1, 24)
 
 
 class Refused(Exception):
     pass
 
 
+def _run_gh(args):
+    """stdout bytes of `gh <args>`, or None on any failure."""
+    try:
+        r = subprocess.run(["gh", *args], capture_output=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return r.stdout if r.returncode == 0 else None
+
+
 class LiveSource:
-    """Every read from GitHub through `gh`; None on any failure."""
+    """Every read from GitHub through `gh`; None on any failure. `runner`
+    (a function of the argument list, returning stdout bytes or None)
+    stands in for gh in tests."""
+
+    def __init__(self, runner=None):
+        self.runner = runner or _run_gh
 
     def _gh(self, *args):
-        try:
-            r = subprocess.run(["gh", *args], capture_output=True, timeout=120)
-        except (OSError, subprocess.SubprocessError):
-            return None
-        return r.stdout if r.returncode == 0 else None
+        return self.runner(list(args))
 
     def _json(self, *args):
         out = self._gh(*args)
@@ -118,6 +150,11 @@ class LiveSource:
 
     def commits(self, n):
         return self._stream(f"repos/{REPO}/pulls/{n}/commits?per_page=100")
+
+    def activity(self, ref):
+        """Every event of the ref's push history, newest first (all pages)."""
+        q = urllib.parse.urlencode({"ref": ref, "per_page": 100})
+        return self._stream(f"repos/{REPO}/activity?{q}")
 
     def merge_base(self, base, head):
         d = self._json("api", f"repos/{REPO}/compare/{base}...{head}")
@@ -183,6 +220,9 @@ class FixtureSource:
     def commits(self, n):
         return self._get("commits")
 
+    def activity(self, ref):
+        return self._get("activity")
+
     def merge_base(self, base, head):
         return self._get("merge_base")
 
@@ -198,6 +238,61 @@ class FixtureSource:
 def source():
     fx = os.environ.get("CFGMS_TEST_DEPENDABOT_FIXTURE")
     return FixtureSource(fx) if fx else LiveSource()
+
+
+def _cmp_prerelease(a, b):
+    """semver 2.0 order of two prerelease strings ('' = a release)."""
+    if a == b:
+        return 0
+    if not a:
+        return 1
+    if not b:
+        return -1
+    for x, y in zip(a.split("."), b.split(".")):
+        if x == y:
+            continue
+        xd, yd = x.isdigit(), y.isdigit()
+        if xd and yd:
+            return -1 if int(x) < int(y) else 1
+        if xd != yd:
+            return -1 if xd else 1
+        return -1 if x < y else 1
+    return (len(a.split(".")) > len(b.split("."))) - (len(a.split(".")) < len(b.split(".")))
+
+
+GO_VERSION_RE = re.compile(r"^v(\d+)\.(\d+)\.(\d+)(?:-([0-9A-Za-z.-]+))?(?:\+([0-9A-Za-z.-]+))?$")
+
+
+def cmp_go_version(a, b):
+    """-1, 0, 1 for two Go module versions (semver; +build ignored);
+    Refused when either is not one."""
+    ma, mb = GO_VERSION_RE.match(a or ""), GO_VERSION_RE.match(b or "")
+    if not ma or not mb:
+        raise Refused(f"go.mod: version {a if not ma else b} is not semver")
+    ka = tuple(int(x) for x in ma.group(1, 2, 3))
+    kb = tuple(int(x) for x in mb.group(1, 2, 3))
+    if ka != kb:
+        return -1 if ka < kb else 1
+    return _cmp_prerelease(ma.group(4) or "", mb.group(4) or "")
+
+
+NPM_LOW_RE = re.compile(r"(\d+)(?:\.(\d+|[xX*]))?(?:\.(\d+|[xX*]))?(?:-([0-9A-Za-z.-]+))?")
+
+
+def npm_lowest(spec, path):
+    """(major, minor, patch, prerelease) of the first version in an npm
+    range, x/* as 0; Refused when there is none (a dist-tag)."""
+    m = NPM_LOW_RE.search(spec)
+    if not m:
+        raise Refused(f"{path}: {spec!r} has no version")
+    nums = tuple(int(g) if g and g.isdigit() else 0 for g in m.group(1, 2, 3))
+    return nums, m.group(4) or ""
+
+
+def npm_not_lower(old, new, path, name):
+    (on, op), (nn, np_) = npm_lowest(old, path), npm_lowest(new, path)
+    if nn < on or (nn == on and _cmp_prerelease(np_, op) < 0):
+        raise Refused(f"{path}: {name} goes down ({old} -> {new})")
 
 
 def _no_dupes(pairs):
@@ -237,6 +332,7 @@ def check_package_json(base_text, head_text, path="package.json"):
                 continue
             if not isinstance(b[name], str) or not isinstance(h[name], str) or not VERSION_RE.match(h[name]):
                 raise Refused(f"{path}: {key}.{name} is not a plain version")
+            npm_not_lower(b[name], h[name], path, f"{key}.{name}")
 
 
 def check_package_lock(head_text, path="package-lock.json"):
@@ -247,16 +343,22 @@ def check_package_lock(head_text, path="package-lock.json"):
     if packages is None and deps is None:
         raise Refused(f"{path}: no packages")
 
-    def entry_ok(name, e):
+    def entry_ok(name, e, key=None):
+        """name: the lock key (a node_modules/... path) or, for v1, the
+        nested path shown in messages with key the package's own name."""
         if not isinstance(e, dict):
             raise Refused(f"{path}: {name} is not an object")
         if e.get("link"):
             raise Refused(f"{path}: {name} is a link")
-        resolved, integrity = e.get("resolved"), e.get("integrity")
-        if not isinstance(resolved, str) or not resolved.startswith(NPM_REGISTRY):
-            raise Refused(f"{path}: {name} is not resolved from {NPM_REGISTRY}")
-        if not isinstance(integrity, str) or not integrity:
-            raise Refused(f"{path}: {name} has no integrity")
+        pkg = e.get("name") if isinstance(e.get("name"), str) else (key or name.rsplit("node_modules/", 1)[-1])
+        version, resolved, integrity = e.get("version"), e.get("resolved"), e.get("integrity")
+        if not pkg or not isinstance(version, str) or not version:
+            raise Refused(f"{path}: {name} has no name or version")
+        want = f"{NPM_REGISTRY}{pkg}/-/{pkg.rsplit('/', 1)[-1]}-{version}.tgz"
+        if resolved != want:
+            raise Refused(f"{path}: {name} is not resolved from {want}")
+        if not isinstance(integrity, str) or not integrity.startswith("sha512-"):
+            raise Refused(f"{path}: {name} has no sha512 integrity")
 
     if packages is not None:
         if not isinstance(packages, dict):
@@ -270,7 +372,7 @@ def check_package_lock(head_text, path="package-lock.json"):
         if not isinstance(d, dict):
             raise Refused(f"{path}: dependencies is not an object")
         for name, e in d.items():
-            entry_ok(prefix + name, e)
+            entry_ok(prefix + name, e, name)
             if "dependencies" in e:
                 walk(e["dependencies"], prefix + name + "/")
 
@@ -278,17 +380,38 @@ def check_package_lock(head_text, path="package-lock.json"):
         walk(deps, "")
 
 
+GO_ENV = {"GOTOOLCHAIN": "local", "GOWORK": "off", "GOPROXY": "off", "GOFLAGS": "", "GO111MODULE": "on"}
+
+
+def go_binary():
+    """The go to run: CFGMS_GO, else /usr/local/go/bin/go, else go on PATH,
+    whose `go env GOVERSION` is go1.24 or later; Refused otherwise."""
+    cand = os.environ.get("CFGMS_GO") or ("/usr/local/go/bin/go" if os.access("/usr/local/go/bin/go", os.X_OK)
+                                          else shutil.which("go"))
+    if not cand or not os.access(cand, os.X_OK):
+        raise Refused("go.mod: no go binary")
+    try:
+        r = subprocess.run([cand, "env", "GOVERSION"], capture_output=True, text=True, timeout=60,
+                           env=dict(os.environ, **GO_ENV))
+    except (OSError, subprocess.SubprocessError):
+        raise Refused("go.mod: go env failed")
+    m = re.match(r"^go(\d+)\.(\d+)", r.stdout.strip()) if r.returncode == 0 else None
+    if not m or (int(m.group(1)), int(m.group(2))) < MIN_GO:
+        raise Refused(f"go.mod: {cand} is not go1.24 or later ({r.stdout.strip() or 'unknown'})")
+    return cand
+
+
 def go_mod_json(text):
     """`go mod edit -json` of text, from a scratch folder (no module around
     it, no toolchain switch, no network)."""
+    go = go_binary()
     with tempfile.TemporaryDirectory() as d:
         f = os.path.join(d, "x.mod")
         with open(f, "w") as fh:
             fh.write(text)
-        env = dict(os.environ, GOTOOLCHAIN="local", GOWORK="off", GOPROXY="off", GOFLAGS="",
-                   GO111MODULE="on")
+        env = dict(os.environ, **GO_ENV)
         try:
-            r = subprocess.run(["go", "mod", "edit", "-json", f], cwd=d, env=env,
+            r = subprocess.run([go, "mod", "edit", "-json", f], cwd=d, env=env,
                                capture_output=True, timeout=60)
         except (OSError, subprocess.SubprocessError):
             raise Refused("go.mod: go mod edit could not run")
@@ -336,10 +459,44 @@ def check_go_mod(base_text, head_text, path="go.mod", parse=go_mod_json):
             continue
         if base.get(key) != head.get(key):
             raise Refused(f"{path}: {key} changed")
+    breq = {r.get("Path"): r.get("Version") for r in base.get("Require") or []}
+    hreq = {r.get("Path"): r.get("Version") for r in head.get("Require") or []}
+    if set(breq) != set(hreq) or len(hreq) != len(head.get("Require") or []):
+        raise Refused(f"{path}: require adds or removes a module")
+    for mod, old in breq.items():
+        if cmp_go_version(hreq[mod], old) < 0:
+            raise Refused(f"{path}: {mod} goes down ({old} -> {hreq[mod]})")
+    for raw in head_text.splitlines():
+        if "//" in raw and not re.fullmatch(r"\s*(?:require\s+)?[^\s\"]+\s+v[^\s/]+\s+// indirect\s*", raw):
+            raise Refused(f"{path}: a comment other than // indirect")
     b, h = go_mod_other_lines(base_text), go_mod_other_lines(head_text)
     if b != h:
         changed = sorted({d for d, _ in set(b) ^ set(h)} or {"order"})
         raise Refused(f"{path}: {', '.join(changed)} lines changed")
+
+
+def check_activity(events, ref, head):
+    """The ref's push history (newest first) shows only Dependabot pushing,
+    and its newest push put `head` there; Refused otherwise."""
+    if not isinstance(events, list) or not events:
+        raise Refused("push history unreadable or empty")
+    for e in events:
+        if not isinstance(e, dict) or e.get("ref") != ref:
+            raise Refused("push history has an event of another ref")
+        kind, actor = e.get("activity_type"), e.get("actor") or {}
+        if kind in PUSH_TYPES:
+            if actor.get("login") != DEPENDABOT_LOGIN or actor.get("id") != DEPENDABOT_ID:
+                raise Refused(f"a {kind} on the branch by {actor.get('login')}, not Dependabot")
+        elif kind != "branch_deletion":
+            raise Refused(f"push history has a {kind} event")
+    newest, oldest = events[0], events[-1]
+    if newest.get("activity_type") not in PUSH_TYPES or newest.get("after") != head:
+        raise Refused("the newest push did not put the head there")
+    if oldest.get("activity_type") != "branch_creation":
+        raise Refused("push history does not start at the branch creation (may be cut short)")
+    for newer, older in zip(events, events[1:]):
+        if older.get("activity_type") == "branch_deletion" and newer.get("activity_type") != "branch_creation":
+            raise Refused("a push after a branch deletion without a new creation")
 
 
 def gate(pr_num, expected_head=None, src=None, parse_go_mod=go_mod_json):
@@ -367,6 +524,10 @@ def gate(pr_num, expected_head=None, src=None, parse_go_mod=go_mod_json):
         raise Refused("head or base unreadable")
     if expected_head and head != expected_head:
         raise Refused("head moved")
+
+    # pushes: only Dependabot ever pushed this branch, and its last push is the head
+    ref = "refs/heads/" + str(head_o.get("ref"))
+    check_activity(src.activity(ref), ref, head)
 
     # commits: whole list, all from Dependabot through web-flow, verified
     n_commits = pr.get("commits")
