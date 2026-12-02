@@ -235,8 +235,12 @@ def describe(run_id, base=None, now=None):
         status = "live" if (hb is not None and hb < stale_secs()) else "hung"
     elif hb is None and now - created < start_grace_secs():
         status = "starting"
-    elif now - last >= (failed_epic_retention_secs() if params.get("mode") == "epic"
-                        else crashed_ttl_secs()):
+    elif not state_unreadable and now - last >= (failed_epic_retention_secs()
+                                                 if params.get("mode") == "epic"
+                                                 else crashed_ttl_secs()):
+        # An unreadable state file (EACCES, EIO) is never aged into
+        # "abandoned": gc would delete a run nobody could read. It stays
+        # "crashed" until a person looks.
         # An epic run lives for days and its owner's work is in its run dir: a
         # host that was down over a weekend must find it resumable.
         status = "abandoned"

@@ -312,6 +312,21 @@ class TestRunIndex(unittest.TestCase):
         finally:
             h.release()
 
+    def test_gc_never_removes_a_run_whose_state_cannot_be_read(self):
+        # an old, unlocked run with an undecodable state file is "crashed",
+        # never aged into "abandoned", so gc leaves it for a person
+        r = make_run(self.base, "story-77-torn", {"key": "story-77", "target": "77"},
+                     [("PREPARE", "gates_ok", "AGENT")])
+        r.state_file.write_bytes(r.state_file.read_bytes() + b'{"seq":2,"ts":"\xe2\x82')
+        old = time.time() - 30 * 86400
+        for f in ("run.json", "state.jsonl"):
+            os.utime(r.p(f), (old, old))
+        d = runindex.describe("story-77-torn", base=self.base)
+        self.assertTrue(d["state_unreadable"])
+        self.assertEqual(d["status"], "crashed")
+        runindex.gc(base=self.base)
+        self.assertTrue((self.base / "story-77-torn").is_dir())
+
     def test_gc_removes_only_finished_runs(self):
         old_done = make_run(self.base, "story-1-old", {"key": "story-1"},
                             [("PREPARE", "gates_ok", "AGENT"), ("AGENT", "error", "FAILED")],
