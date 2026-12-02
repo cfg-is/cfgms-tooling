@@ -62,7 +62,9 @@ case "$*" in
   "api graphql"*'then "armed"'*) printf '%s\n' "$GH_AFTER_DEQUEUE" ;;   # dequeue's read of the result
   "api graphql"*) printf '%s\n' "$GH_STATE" ;;            # enqueue_state
   # the author login (po-act.sh enqueue): GH_AUTHOR, "unreadable" fails
-  "pr view"*"--json author"*) [[ "${GH_AUTHOR:-}" == unreadable ]] && exit 1; printf '%s\n' "${GH_AUTHOR:-jrdnr}" ;;
+  "pr view"*"--json author"*) [[ "${GH_AUTHOR:-}" == unreadable ]] && exit 1
+                              [[ "${GH_AUTHOR:-}" == empty ]] && { echo; exit 0; }
+                              printf '%s\n' "${GH_AUTHOR:-jrdnr}" ;;
   "pr view"*"--jq .headRefName"*) [[ "$GH_BRANCH" == unreadable ]] && exit 1; printf '%s\n' "$GH_BRANCH" ;;
   "pr view"*"-q .id"*)            printf 'PR_node\n' ;;
   # GH_HEAD_MOVED: the head after the ADR rule's file read (a push in between)
@@ -532,6 +534,9 @@ GH_CLOSES=0
 GH_AUTHOR=unreadable
 run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
 check "author unreadable: refused" "$out" "ENQUEUE_REFUSED:7:author_unknown"
+GH_AUTHOR=empty
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "author empty: refused" "$out" "ENQUEUE_REFUSED:7:author_unknown"
 GH_AUTHOR=app/dependabot
 rec "$R2" "$HEAD_A" FAIL 1
 run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
