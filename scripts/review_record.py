@@ -209,8 +209,23 @@ def start(pr, head):
     return run_id, box
 
 
+def _container_binary():
+    """docker or podman, as selected by scripts/fsm/runtime.py (the host
+    setting). The review containers run under that runtime, so their state
+    must be read from the same one."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fsm", "runtime.py")
+    spec = importlib.util.spec_from_file_location("fsm_runtime", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.binary()
+
+
 def _docker(args):
-    docker = os.environ.get("CFGMS_REVIEW_RECORD_DOCKER") or "docker"
+    try:
+        docker = os.environ.get("CFGMS_REVIEW_RECORD_DOCKER") or _container_binary()
+    except Exception:  # any failure to resolve the runtime: state unknown, run stays pending
+        return None
     try:
         r = subprocess.run([docker] + args, capture_output=True, text=True, timeout=30)
     except (OSError, subprocess.SubprocessError):
