@@ -71,6 +71,7 @@ SECRET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 PENDING_RE = re.compile(r'"pending_id"\s*:\s*"(pending-[0-9a-f]{16,128})"')
 IDENTITY_PATH = "/var/lib/cfgms/steward/certs/steward-identity.json"
 PENDING_PATH = "/var/lib/cfgms/steward/certs/steward-pending.json"
+OCTAL_RE = re.compile(r"^[0-7]{3,4}$")
 MAX_COUNT = 4096
 PODMAN_TIMEOUT_S = 180       # "podman run" may pull; no call may hang a caller forever
 CLI_TIMEOUT_S = 180
@@ -373,12 +374,12 @@ class Podman:
     def __init__(self, binary="podman", runner=subprocess.run):
         self.binary, self.runner = binary, runner
 
-    def _run(self, args, check=True):
+    def _run(self, args, check=True, timeout=PODMAN_TIMEOUT_S):
         try:
             r = self.runner([self.binary] + args, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                            stdin=subprocess.DEVNULL, timeout=PODMAN_TIMEOUT_S, env=cli_env())
+                            stdin=subprocess.DEVNULL, timeout=timeout, env=cli_env())
         except subprocess.TimeoutExpired:
-            raise RuntimeFailure(f"podman {args[0]} timed out after {PODMAN_TIMEOUT_S}s") from None
+            raise RuntimeFailure(f"podman {args[0]} timed out after {timeout}s") from None
         if check and r.returncode != 0:
             raise RuntimeFailure(f"podman {args[0]} failed: {r.stderr.strip()[:300]}")
         return r
@@ -397,13 +398,13 @@ class Podman:
         self._run(["network", "create", "--opt", f"mtu={mtu}", name])
         return True
 
-    def labeled(self, name):
+    def labeled(self, name, timeout=PODMAN_TIMEOUT_S):
         r = self._run(["inspect", "--format", "{{index .Config.Labels \"%s\"}}" % LABEL_KEY, name],
-                      check=False)
+                      check=False, timeout=timeout)
         return r.returncode == 0 and r.stdout.strip() == LABEL_VALUE
 
-    def _require_label(self, name):
-        if not self.labeled(name):
+    def _require_label(self, name, timeout=PODMAN_TIMEOUT_S):
+        if not self.labeled(name, timeout=timeout):
             raise RuntimeFailure(f"refusing to touch {name}: no {LABEL_KEY}={LABEL_VALUE} label")
 
     def create(self, comp, name, mac):
@@ -424,6 +425,40 @@ class Podman:
     def read_file(self, name, path):
         r = self._run(["exec", name, "cat", path], check=False)
         return r.stdout if r.returncode == 0 else None
+
+    def file_mode(self, name, path, timeout=30):
+        """The permission bits of path inside the container as an octal string
+        ("644"), or None when it cannot be read (missing file, exec failure). Only
+        the mode leaves the container."""
+        r = self._run(["exec", name, "stat", "-c", "%a", "--", path], check=False, timeout=timeout)
+        mode = (r.stdout or "").strip() if r.returncode == 0 else ""
+        return mode if OCTAL_RE.fullmatch(mode) else None
+
+    def chmod(self, name, mode, path, from_mode=None, timeout=30):
+        """Set the permission bits of path inside a labeled container (the drift
+        check's hand-made drift and its restore). mode and from_mode are octal
+        strings. One exec runs find, which does not follow a symlink at path
+        (-maxdepth 0 -type f), so only a regular file is changed, and with from_mode
+        only while its mode is exactly that; find prints the path only when chmod
+        succeeded. Raises RuntimeFailure when nothing was changed.
+
+        Limits: the label check and the exec are two podman calls, so a container
+        replaced under the same name between them is not caught (that needs the
+        podman host itself). Inside the exec, find's file-type test and chmod's
+        own path lookup are separate steps; a process inside the container could
+        swap the file for a symlink between them, and chmod would follow it. Both
+        are reachable only by something already in control of the host or of that
+        container."""
+        for m in (mode, from_mode):
+            if m is not None and (not isinstance(m, str) or not OCTAL_RE.fullmatch(m)):
+                raise RuntimeFailure(f"refusing chmod: {m!r} is not an octal mode")
+        self._require_label(name, timeout=timeout)
+        perm = ["-perm", from_mode] if from_mode is not None else []
+        r = self._run(["exec", name, "find", path, "-maxdepth", "0", "-type", "f", *perm,
+                       "-exec", "chmod", mode, "{}", ";", "-print"], timeout=timeout)
+        if (r.stdout or "").strip() != path:
+            want = f"a regular file at mode {from_mode}" if from_mode else "a regular file"
+            raise RuntimeFailure(f"chmod {mode}: {path} is not {want}; nothing changed")
 
     def pending_id(self, name):
         # Only the pending_id field leaves the container: the pending-state file also

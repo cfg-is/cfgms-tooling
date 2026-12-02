@@ -140,6 +140,7 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
 |---|---|---|
 | `api_reads` | yes | `steward status id:<target ids>`, `steward list`, `steward dna` for one target steward (rotating) |
 | `config_push` | yes | `config upload` of one file resource to every target steward, then `job submit --selector id:<target ids>`, polled until the job ends; the `job` step is ok only when the job completed, and fails without polling when the job's target count differs from the fence. Once the job ends (completed or not), the `converge` step reads `steward dna <id selector> --json` every 5 seconds, naming only the stewards still pending, until each one's DNA shows the pushed file: the file module's observed `content` equal to this cycle's marker, `mode` `0644` and `state` `present`. One row per steward: ok with the time from the job submit to the first read that showed it (an upper bound: polling starts only once the job has ended), or failed after `config_push.converge_seconds` (default 120, 10 to 3600) with the steward ID and what still differs. The CLI output is parsed whatever its exit code, since `steward dna` exits non-zero when one steward's read fails but still prints the others, and each entry's `success` field decides. A job that never ended is not checked. Known product gap: after a `sync_config` apply the steward's module DNA holds the state read before the change, so the pushed content appears only after a later full convergence pass. With `config_push.converge_known_gap` set to the issue that tracks it (for example `cfg-is/cfgms#1234`; default null), a steward whose only difference is the content gets a `not_measured` row instead of a failure. That row is never ok, never a sample, error or latency in `report` or `compare` (counted as `not_measured`), and `cycle` prints one `LOAD NOTE ... not measured, known gap ...` line for it instead of a `LOAD FINDING`. A wrong mode, a missing file or no DNA read stays a failure. The marker content is unique per push: revision, cycle number, UTC time and a random nonce |
+| `drift` | no | Hand-made drift, then the time until the steward corrects it. Runs after `config_push` in the same cycle (the composition must list `config_push` first). One target steward per cycle, by rotation; its container comes from the cell's own status rows and must carry the cell label. A steward whose `config_push/converge` row in this cycle was not ok is skipped: one `inject` row in the `not_measured` state (a `LOAD NOTE` line, not a finding), nothing changed. `inject`: reads the marker file's mode inside the container (`podman exec <name> stat -c %a -- <path>`), and when it is the pushed `644`, sets it to `600` (see Safety for the exact call); the content is not touched. A file that is missing or not at `644` beforehand is a failed `inject` row and nothing is changed. `corrected`: reads the mode from the container every 5 seconds until it is `644` again: ok with the time from the change, or failed after `drift.correct_seconds`, after which the driver sets `644` itself so the cell is not left drifted (also on an error or SIGTERM; see Safety). Both failures are `LOAD FINDING` lines in `cycle`. The evidence is the file inside the container, not a steward-reported value, and only an octal mode is ever quoted. The file module has no monitor (only Hyper-V modules implement one on develop), so the correction comes from the steward's scheduled convergence pass, which runs every `converge_interval` (default 30 minutes). `drift` therefore needs `config_push.converge_interval` (30s to 10m, for example `"60s"`), which `config_push` writes into each steward's pushed config as `steward.converge_interval`; a steward applies a changed interval at once. `drift.correct_seconds` (default 150, 45 to 1800; `drift` takes no other key) must be at least that interval plus 15 s and less than `interval_seconds`, and `config_push.timeout_seconds + converge_seconds + correct_seconds + 300` must stay below the load unit's `TimeoutStartSec` (1200 s). The 300 s is a rough margin, not a measured bound: the other scenarios' API reads, the uploads and the cell status read are not counted, so a cell running many of them should leave more room. With the defaults (`timeout_seconds` 300, `converge_seconds` 120), a `10m` interval needs a `correct_seconds` of at least 615, and 300 + 120 + 615 + 300 = 1335 is refused: lower the push timeouts or use a shorter interval. Keep `converge_seconds` at or above `converge_interval` too: a steward whose DNA has not shown the pushed file within `converge_seconds` is `not_measured` for `drift` in that cycle, and with a shorter `converge_seconds` that will often be the case. The time measured is mostly where the steward was in its interval when the change was made, so expect it to spread from 0 to the interval. Detection on the controller side is not measured: the controller's compliance and drift views (`GET /api/v1/stewards/{id}/compliance`, `/api/v1/entities/drifted`) have no controller CLI command |
 | `api_read` | no | as the automation grant: `run_begin` on the load tenant, `stewards`, `steward` and `steward_dna` for one target steward (rotating), `run_end` |
 | `web_session` | no | `session`: one `steward status id:<target ids>` call through `controller_cli` with its `--authenticator` replaced by `load.web_session.authenticator`, so the step is a full web-session ceremony (csrf, passkey login, the read, logout) for a second identity |
 | `script_run` | no, merged dark | as the grant: `run_begin`, `submit` one library script on one target steward (rotating), `complete` (polled until the run ends; ok only when it completed with no failed job), `run_end` |
@@ -244,6 +245,37 @@ certificate: it is public and not a secret, so a plain file is right for it.
 
 ### Safety
 
+- **Container changes.** The only change the driver makes inside a container is the
+  `drift` scenario's `chmod` of the `config_push` marker file (`base_path/file_name`,
+  both validated), and setting it back. It runs only on a fenced steward's own
+  container: exactly one status row that is declared, in the load tenant and named
+  with the cell's prefix may report the steward ID. It runs only after the cell label
+  is checked on that container (`cell.Podman.chmod`) and after the kill switch is
+  checked. The modes are octal strings checked before the call, and every podman call
+  is an argument list with a timeout. The chmod is one `podman exec` of `find <path>
+  -maxdepth 0 -type f [-perm <from>] -exec chmod <mode> {} ; -print`, so a symlink
+  at the path is never followed by the type test and the drift itself changes the
+  file only while it is at the pushed mode. Limits: the label check and the exec are
+  two podman calls, and inside the exec `find`'s type test and `chmod`'s own lookup
+  are two steps. Each gap is reachable only by something already in control of the
+  podman host or of that container.
+- **Restore.** Whatever ends the `drift` wait other than a correction (the deadline,
+  an error, or SIGTERM from the unit's stop or timeout), the driver sets the pushed
+  mode back after a kill switch check and records why, and whether the restore
+  worked, in a failed `drift/corrected` row. On SIGTERM, `cycle` still writes the
+  rows taken so far (after the usual deploy check), prints the finding and exits 1
+  without a compare. SIGTERM from the start of the drift chmod on is covered. A
+  SIGTERM during the restore does not abort it: it is noted, and once the mode is
+  back it ends the cycle the same way (unless one is already ending it). The
+  restore's podman calls (label check and exec) are bounded at 20 s each, inside the
+  unit's `TimeoutStopSec=90s`. `run` exits 1 on SIGTERM during `drift`. An error
+  during the wait is one failed `drift/corrected` row naming it. A failed or
+  interrupted drift chmod (a timeout may already have changed the mode) also sets
+  the pushed mode back, but only while the file is at `600` (the drift took
+  effect); a file someone else changed meanwhile is left as it is. It is one failed
+  `drift/inject` row saying why and whether the restore worked. With no fenced
+  targets, `drift` does nothing and records nothing. The steward's own convergence pass would also correct the
+  mode within one `converge_interval`.
 - **Target fence.** Every scenario takes its targets from `fence.py` only. A steward
   is a target only when the composition declares its container, the steward's own
   identity names `load_tenant`, the controller places it in `load_tenant` (one
@@ -266,7 +298,9 @@ certificate: it is public and not a secret, so a plain file is right for it.
   the fence size. A missing, malformed or different count fails the `job` step and
   stops polling, but it does not cancel the job already submitted.
 - **Kill switch.** `load.kill_switch` (required) is the cell's kill switch file
-  (`testcell kill on`). It is checked before every controller call. Only a confirmed
+  (`testcell kill on`). It is checked before every controller call and before each
+  change the `drift` scenario makes inside a container (its chmod and its restore);
+  the `drift` scenario's `stat` reads of the file mode run without it. Only a confirmed
   absence means go: a present file or any failure to look stops the cycle, recorded
   once as `cell/kill_switch`. The one call made after a stop is the grant's run end.
   The driver reads the switch through `cellstate.KillSwitch.probe()`, the same reader

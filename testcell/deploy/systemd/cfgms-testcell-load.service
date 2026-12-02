@@ -22,9 +22,18 @@ ExecStart=/usr/bin/python3 -I /opt/cfgms-tooling/testcell/load/driver.py --compo
 # (a run-time failure, a stale deploy hold) and 2 (a composition or config error)
 # fail the unit. The next timer tick is the retry; there is no in-unit restart.
 SuccessExitStatus=3 4
-# One cycle: CLI calls of up to 120 s each and a config_push job of up to
-# load.config_push.timeout_seconds. Keep this above both.
+# One cycle: CLI calls of up to 120 s each, a config_push job of up to
+# load.config_push.timeout_seconds, its converge reads of up to converge_seconds and,
+# with the drift scenario, up to load.drift.correct_seconds. driver.py refuses a drift
+# composition whose timeout_seconds + converge_seconds + correct_seconds + 300 s is not
+# below this value (UNIT_TIMEOUT_SECONDS, pinned to this line by a test): change both
+# together. On SIGTERM the drift scenario restores the file mode and the cycle writes
+# the rows it has.
 TimeoutStartSec=20min
+# After that SIGTERM, systemd sends SIGKILL once this passes. The drift restore's
+# podman calls are bounded by driver.py RESTORE_TIMEOUT_SECONDS (20 s each, a label
+# check and one exec): keep this above twice that, with room for writing the rows.
+TimeoutStopSec=90s
 
 # The automation grant credential (load.grant.credential = {"systemd_credential":
 # "load-grant"}), decrypted into $CREDENTIALS_DIRECTORY for this run only. Needed only

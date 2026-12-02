@@ -61,6 +61,16 @@ Scenarios (default: api_reads, config_push):
                config_push.converge_known_gap set, a steward whose DNA still shows
                an earlier content is a "not_measured" row instead: never ok, never a
                latency sample (see check_convergence)
+  drift        never a default. After config_push in the same cycle, changes the
+               marker file's mode by hand inside one virtual steward's container
+               (one steward per cycle, by rotation) and reads the file's mode from
+               the container until the steward puts it back (drift/inject,
+               drift/corrected; a failure is a LOAD FINDING line and the driver
+               restores the mode). The file module has no monitor, so correction
+               comes from the steward's scheduled convergence pass: drift needs
+               config_push.converge_interval (pushed with the marker config, 30s to
+               10m) and drift.correct_seconds (default 150, at least that interval
+               plus 15 s, less than interval_seconds). See scenario_drift
   api_read, script_run, web_session
                automation grant reads, a grant script run, and a second web session
                (scenarios.py). script_run is never a default: it cannot run live
@@ -128,12 +138,14 @@ mismatch older than deploy_max_seconds, an unreadable deploy state, no revision)
 """
 
 import argparse
+import contextlib
 import datetime
 import json
 import math
 import os
 import re
 import secrets
+import signal
 import stat
 import subprocess
 import sys
@@ -183,7 +195,7 @@ PROMETHEUS_COMPARE_MODES = ("off", "measure", "enforce")
 ENFORCE_AVAILABLE = False
 ENFORCE_REFUSED = ("load.prometheus_compare enforce is not available until series regressions "
                    "must persist across windows, cfgms-tooling #109; use measure")
-SCENARIOS = ("api_reads", "config_push", "api_read", "script_run", "web_session")
+SCENARIOS = ("api_reads", "config_push", "drift", "api_read", "script_run", "web_session")
 DETAIL_MAX = 200
 
 DEFAULTS = {
@@ -191,12 +203,37 @@ DEFAULTS = {
     "scenarios": ["api_reads", "config_push"],
     "config_push": {"base_path": "/var/lib", "file_name": "cfgms-load-marker",
                     "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120,
-                    "converge_known_gap": None},
+                    "converge_known_gap": None, "converge_interval": None},
+    "drift": {"correct_seconds": 150},
     "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
 }
 # An issue reference: owner/repo#N or #N.
 KNOWN_GAP_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,38}/[A-Za-z0-9._-]{1,100})?#[0-9]{1,7}$")
 NOT_MEASURED = "not_measured"
+# A steward converge interval the cell may push: whole seconds or minutes.
+INTERVAL_RE = re.compile(r"^([1-9][0-9]{0,3})([sm])$")
+# Failed rows of these steps are printed as LOAD FINDING lines by "cycle".
+FINDING_STEPS = (("config_push", "converge"), ("drift", "inject"), ("drift", "corrected"), ("drift", "error"))
+# The mode the drift check sets by hand on the marker file.
+DRIFT_MODE = "600"
+# deploy/systemd/cfgms-testcell-load.service TimeoutStartSec (20min); a test pins
+# the two together. CYCLE_MARGIN_SECONDS covers the other scenarios' CLI calls.
+UNIT_TIMEOUT_SECONDS = 1200
+CYCLE_MARGIN_SECONDS = 300
+
+
+class Terminated(BaseException):
+    """SIGTERM arrived (the unit's stop or timeout). A BaseException, so no
+    "except Exception" swallows it; the drift scenario's finally restores the mode
+    and the unattended cycle still writes the rows it has."""
+
+
+def interval_seconds(v):
+    """Seconds of a converge interval string ("60s", "2m"), else None."""
+    m = INTERVAL_RE.fullmatch(v) if isinstance(v, str) else None
+    if not m:
+        return None
+    return int(m.group(1)) * (60 if m.group(2) == "m" else 1)
 
 
 def _int_in(v, lo, hi):
@@ -243,7 +280,42 @@ def load_settings(comp):
             isinstance(cp["converge_known_gap"], str) and KNOWN_GAP_RE.match(cp["converge_known_gap"])):
         raise cell.CompositionError("load.config_push.converge_known_gap must be an issue reference "
                                     "such as cfg-is/cfgms#1234, or null")
+    if cp["converge_interval"] is not None:
+        secs = interval_seconds(cp["converge_interval"])
+        if secs is None or not 30 <= secs <= 600:
+            raise cell.CompositionError("load.config_push.converge_interval must be a duration from 30s to 10m "
+                                        "such as \"60s\" or \"2m\", or null")
     s["config_push"] = cp
+    raw_drift = raw.get("drift")
+    raw_drift = {} if raw_drift is None else raw_drift
+    if not isinstance(raw_drift, dict) or set(raw_drift) - set(DEFAULTS["drift"]):
+        raise cell.CompositionError("load.drift takes only correct_seconds")
+    dr = dict(DEFAULTS["drift"], **raw_drift)
+    if not _int_in(dr["correct_seconds"], 45, 1800):
+        raise cell.CompositionError("load.drift.correct_seconds must be an integer from 45 to 1800")
+    if "drift" in s["scenarios"]:
+        # The file module has no monitor: only the steward's scheduled convergence pass
+        # corrects a hand-made change, so the cell must push a short converge interval,
+        # and the marker file exists only once config_push ran earlier in the cycle.
+        if "config_push" not in s["scenarios"] or \
+                s["scenarios"].index("config_push") > s["scenarios"].index("drift"):
+            raise cell.CompositionError("load.scenarios: drift needs config_push earlier in the list")
+        if cp["converge_interval"] is None:
+            raise cell.CompositionError("load.scenarios: drift needs load.config_push.converge_interval")
+        lo = interval_seconds(cp["converge_interval"]) + 15
+        if not _int_in(dr["correct_seconds"], lo, min(1800, s["interval_seconds"] - 1)):
+            raise cell.CompositionError(
+                f"load.drift.correct_seconds must be an integer of at least the converge interval plus 15 s "
+                f"({lo}) and less than load.interval_seconds")
+        # config_push (its job, then its converge reads) runs before drift; the whole
+        # cycle must end inside the unit's TimeoutStartSec, or the unit stops it mid-poll.
+        budget = cp["timeout_seconds"] + cp["converge_seconds"] + dr["correct_seconds"] + CYCLE_MARGIN_SECONDS
+        if budget >= UNIT_TIMEOUT_SECONDS:
+            raise cell.CompositionError(
+                f"load.config_push.timeout_seconds + converge_seconds + load.drift.correct_seconds + "
+                f"{CYCLE_MARGIN_SECONDS} s ({budget} s) must stay below the load unit's TimeoutStartSec "
+                f"({UNIT_TIMEOUT_SECONDS} s)")
+    s["drift"] = dr
     th = dict(DEFAULTS["thresholds"], **(raw.get("thresholds") or {}))
     if not _int_in(th["min_samples"], 1, 100000) or not _num_in(th["max_p95_ratio"], 1.0, 100.0) or \
             not _num_in(th["max_error_rate_increase"], 0.0, 1.0):
@@ -368,11 +440,21 @@ class BufferedRecorder(Recorder):
 
 
 class Context:
-    def __init__(self, comp, settings, runner, clock, sleep, recorder, revision, kill=None, transport=None):
+    def __init__(self, comp, settings, runner, clock, sleep, recorder, revision, kill=None, transport=None,
+                 podman=None):
         self.comp, self.settings = comp, settings
         self.runner, self.clock, self.sleep = runner, clock, sleep
         self.recorder, self.revision = recorder, revision
         self.kill, self.transport = kill, transport
+        self._podman = podman
+        self.rows = None   # the cell's status rows (cell.status()["virtual"]), set by run_cycle
+        self.converged = {}   # steward ID -> True once this cycle's config_push/converge row was ok
+
+    @property
+    def podman(self):
+        if self._podman is None:
+            self._podman = cell.Podman()
+        return self._podman
 
     def check_kill(self, what):
         """Raise fence.Stopped unless the kill switch is confirmed released. Without a
@@ -431,12 +513,16 @@ def scenario_api_reads(ctx, stewards, cycle_no):
     ctx.cli("api_reads", "steward_dna", ["steward", "dna", f"id:{sid}", "--json"])
 
 
-def render_config(steward_id, base_path, file_name, marker):
-    """A steward config with one file resource whose content changes every run."""
+def render_config(steward_id, base_path, file_name, marker, converge_interval=None):
+    """A steward config with one file resource whose content changes every run.
+    converge_interval, when set, is the steward's scheduled convergence interval
+    (the drift scenario needs a short one)."""
     path = base_path.rstrip("/") + "/" + file_name
+    interval = f"  converge_interval: {json.dumps(converge_interval)}\n" if converge_interval else ""
     return (
         "steward:\n"
         f"  id: {json.dumps(steward_id)}\n"
+        f"{interval}"
         "\n"
         "resources:\n"
         "  - name: \"load-marker\"\n"
@@ -550,6 +636,7 @@ def check_convergence(ctx, stewards, content, t0):
                 last[sid] = why
             if not why:
                 ctx.record("config_push", "converge", True, now_ms)
+                ctx.converged[sid] = True
                 pending.remove(sid)
     ms = int((ctx.clock() - t0) * 1000)
     gap = cp.get("converge_known_gap")
@@ -578,7 +665,7 @@ def scenario_config_push(ctx, stewards, cycle_no):
         for sid in stewards:
             path = os.path.join(d, f"{sid}.cfg")
             with open(path, "w") as f:
-                f.write(render_config(sid, cp["base_path"], cp["file_name"], marker))
+                f.write(render_config(sid, cp["base_path"], cp["file_name"], marker, cp["converge_interval"]))
             ctx.cli("config_push", "upload", ["config", "upload", path, "--steward", sid, "--json"])
     t0 = ctx.clock()
     ok, out = ctx.cli("config_push", "job_submit",
@@ -641,7 +728,183 @@ def scenario_config_push(ctx, stewards, cycle_no):
     check_convergence(ctx, stewards, marker + "\n", t0)
 
 
-RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push, **scenarios.RUNNERS}
+def drift_container(ctx, sid):
+    """(container name, None) for the steward's own container, or (None, reason).
+    Only a row the target fence would accept counts (declared, the load tenant, a
+    name with the cell's prefix), and exactly one such row may report the ID."""
+    rows = [r for r in ctx.rows or [] if r.get("steward_id") == sid and r.get("declared") is True
+            and r.get("tenant_id") == ctx.comp["load_tenant"] and isinstance(r.get("name"), str)
+            and r["name"].startswith(ctx.comp["name_prefix"])]
+    if not rows:
+        return None, f"{sid}: no container in the cell status"
+    if len(rows) > 1:
+        return None, f"{sid}: {len(rows)} containers report this steward ID"
+    return rows[0]["name"], None
+
+
+@contextlib.contextmanager
+def sigterm_raises():
+    """While active, SIGTERM raises Terminated in the main thread, so a finally
+    runs before the process ends. Outside the main thread (no signal handlers
+    there) or where SIGTERM does not exist, nothing changes."""
+    try:
+        old = signal.signal(signal.SIGTERM, _raise_terminated)
+    except (ValueError, AttributeError, OSError):
+        yield
+        return
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
+
+
+class _SigtermNote:
+    hit = False
+
+
+@contextlib.contextmanager
+def sigterm_deferred():
+    """While active, SIGTERM only sets .hit on the yielded note, so it cannot abort
+    the restore; the caller raises Terminated afterwards if .hit is set and none is
+    already propagating. The previous handler is put back afterwards."""
+    note = _SigtermNote()
+
+    def noted(signum, frame):
+        note.hit = True
+    try:
+        old = signal.signal(signal.SIGTERM, noted)
+    except (ValueError, AttributeError, OSError):
+        yield note
+        return
+    try:
+        yield note
+    finally:
+        signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
+
+
+# The restore's podman calls (label check, then the exec) must end well inside the
+# unit's TimeoutStopSec (90 s) after a SIGTERM.
+RESTORE_TIMEOUT_SECONDS = 20
+
+
+def _raise_terminated(signum, frame):
+    raise Terminated(f"signal {signum}")
+
+
+def scenario_drift(ctx, stewards, cycle_no):
+    """Hand-made drift on one steward per cycle, then time its correction.
+
+    The steward is chosen by rotation (cycle number), its container from the cell's
+    own status rows (drift_container; the label is checked again before each
+    change). A steward whose config_push/converge row in this cycle was not ok is
+    skipped: one drift/inject row in the not_measured state, nothing changed, since
+    the pushed file is not shown to be in place. The drift is a chmod of the
+    config_push marker file from the pushed mode to DRIFT_MODE inside the container
+    (cell.Podman.chmod); the content is not touched. drift/inject records the
+    change (failed when the file is not at the pushed mode beforehand).
+    drift/corrected then reads the file's mode from the container every 5 s until
+    it is back at the pushed mode: ok with the time from the change, or failed after
+    drift.correct_seconds.
+
+    Whatever ends the wait other than a correction (the deadline, an error, SIGTERM
+    from the unit), the finally sets the pushed mode back after a kill switch
+    check, and records a failed drift/corrected row saying why and whether the
+    restore worked. The kill switch is checked before each chmod, not before the
+    stat reads.
+
+    The evidence is the file inside the container, not a steward-reported value,
+    and only an octal mode is ever quoted. The file module has no monitor, so the
+    correction comes from the steward's scheduled convergence pass
+    (config_push.converge_interval, pushed with the marker config). Detection on the
+    controller side is not measured: the controller's drift and compliance views
+    (GET /api/v1/stewards/{id}/compliance) have no controller CLI command."""
+    cp, dr = ctx.settings["config_push"], ctx.settings["drift"]
+    if not stewards:
+        return   # the fence contract: no targets, no action and no row (as api_reads)
+    sid = stewards[cycle_no % len(stewards)]
+    if ctx.converged.get(sid) is not True:
+        ctx.record("drift", "inject", False, 0,
+                   f"{sid} not measured: its config_push/converge in this cycle was not ok", state=NOT_MEASURED)
+        return
+    name, why = drift_container(ctx, sid)
+    if why:
+        ctx.record("drift", "inject", False, 0, why)
+        return
+    path = cp["base_path"].rstrip("/") + "/" + cp["file_name"]
+    rt = ctx.podman
+    with sigterm_raises():
+        t0 = ctx.clock()
+        try:
+            before = rt.file_mode(name, path)
+            if before is None or before.lstrip("0") != MARKER_MODE.lstrip("0"):
+                ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000),
+                           f"{sid}: marker file {'unreadable' if before is None else 'mode ' + before} before "
+                           f"the change (want {MARKER_MODE})")
+                return
+            ctx.check_kill("drift/inject")
+        except cell.RuntimeFailure as e:
+            ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000), f"{sid}: {e}")
+            return
+        # From the chmod on, whatever ends this block other than a correction restores
+        # the mode in the finally. A failed inject chmod restores too: it may have
+        # timed out after changing the mode, and the read before it showed the pushed
+        # mode, so setting that back is safe.
+        ended, t1, injected, propagating = "interrupted", t0, False, False
+        try:
+            try:
+                rt.chmod(name, DRIFT_MODE, path, from_mode=MARKER_MODE.lstrip("0"))
+            except cell.RuntimeFailure as e:
+                ended = str(e)
+                return
+            t1 = ctx.clock()
+            ctx.record("drift", "inject", True, int((t1 - t0) * 1000))
+            injected = True
+            deadline = t1 + dr["correct_seconds"]
+            while True:
+                ctx.sleep(5)
+                if ctx.clock() >= deadline:
+                    ended = f"still drifted after {dr['correct_seconds']}s (converge interval {cp['converge_interval']})"
+                    break
+                try:
+                    mode = rt.file_mode(name, path, timeout=max(1, min(30, int(deadline - ctx.clock()))))
+                except cell.RuntimeFailure:
+                    continue
+                if mode is not None and mode.lstrip("0") == MARKER_MODE.lstrip("0"):
+                    ended = None
+                    ctx.record("drift", "corrected", True, int((ctx.clock() - t1) * 1000))
+                    return
+        except Exception as e:  # noqa: BLE001  (one finding: the corrected row below says why)
+            ended = f"interrupted by {type(e).__name__}: {e}"
+        except BaseException as e:   # Terminated, KeyboardInterrupt: restore, then let it end the cycle
+            ended, propagating = f"interrupted by {type(e).__name__}", True
+            raise
+        finally:
+            if ended is not None:
+                with sigterm_deferred() as term:
+                    try:
+                        ctx.check_kill("drift/restore")
+                        # After a failed inject, set the mode back only if our chmod took
+                        # effect (the file is at DRIFT_MODE): a refused inject (the file was
+                        # not at 644 by then) changed nothing, and stays as it is.
+                        rt.chmod(name, MARKER_MODE, path, timeout=RESTORE_TIMEOUT_SECONDS,
+                                 from_mode=None if injected else DRIFT_MODE)
+                        restored = "restored by the driver"
+                    except (cell.RuntimeFailure, fence.Stopped, OSError, subprocess.SubprocessError) as e:
+                        restored = f"not restored: {e}"
+                    if injected:
+                        ctx.record("drift", "corrected", False, int((ctx.clock() - t1) * 1000),
+                                   f"{sid} {ended}; {restored}")
+                    else:
+                        # The inject itself failed or was interrupted: one inject row, no corrected row.
+                        ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000),
+                                   f"{sid}: {ended}; {restored}")
+                if term.hit and not propagating:
+                    # A SIGTERM during the restore still ends the cycle, now that the mode is back.
+                    raise Terminated(f"signal {int(signal.SIGTERM)}")
+
+
+RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push, "drift": scenario_drift,
+           **scenarios.RUNNERS}
 
 
 def fenced_targets(ctx, rows):
@@ -657,13 +920,13 @@ def fenced_targets(ctx, rows):
 
 
 def run_cycle(comp, settings, cycle_no, runner=subprocess.run, clock=time.monotonic,
-              sleep=time.sleep, recorder=None, rows=None, transport=None):
+              sleep=time.sleep, recorder=None, rows=None, transport=None, podman=None):
     """One pass over the enabled scenarios. A scenario that raises is recorded as a
     failed "error" step and the next scenario still runs. An engaged or unreadable
     kill switch ends the cycle, recorded once as cell/kill_switch."""
     recorder = recorder or Recorder(settings["results_dir"])
     ctx = Context(comp, settings, runner, clock, sleep, recorder, read_revision(settings["revision_file"]),
-                  kill=fence.KillGuard(settings["kill_switch"]), transport=transport)
+                  kill=fence.KillGuard(settings["kill_switch"]), transport=transport, podman=podman)
     try:
         ctx.check_kill("the cycle")
         # The identity controller_cli names must still be usable (a --bundle file can
@@ -674,10 +937,11 @@ def run_cycle(comp, settings, cycle_no, runner=subprocess.run, clock=time.monoto
             return ctx.revision
         if rows is None:
             try:
-                rows = cell.status(comp, cell.Podman())["virtual"]
+                rows = cell.status(comp, ctx.podman)["virtual"]
             except Exception as e:  # noqa: BLE001  (podman unavailable is recorded, not fatal)
                 ctx.record("cell", "status", False, 0, f"cannot read the cell: {e}")
                 rows = []
+        ctx.rows = rows
         stewards = fenced_targets(ctx, rows)
         if not stewards:
             # An empty fence means no action at all, in every scenario.
@@ -1026,8 +1290,15 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
         print(f"load: cycle {cycle_no} skipped: {hold.reason}", file=out, flush=True)
         return 1 if hold.failure else 0
     rec = recorder or BufferedRecorder(settings["results_dir"])
+    terminated = None
     try:
         rev = run_cycle(comp, settings, cycle_no, runner=runner, recorder=rec)
+    except Terminated as e:
+        # SIGTERM during the drift scenario: its finally has restored the file and
+        # recorded why. The rows taken so far are written (after the same deploy
+        # check) so the finding is not lost; there is no compare.
+        terminated = e
+        rev = next((r["revision"] for r in getattr(rec, "rows", [])), read_revision(settings["revision_file"]))
     except Exception as e:  # noqa: BLE001
         rec.discard()
         print(f"load: cycle {cycle_no} failed: {type(e).__name__}: {e}", file=out, flush=True)
@@ -1041,10 +1312,11 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
         print(f"load: cycle {cycle_no} discarded {n} result row(s), recorded against no revision: {why}",
               file=out, flush=True)
         return 1 if hold and hold.failure else 0
-    converge = [r for r in getattr(rec, "rows", []) if r.get("scenario") == "config_push"
-                and r.get("step") == "converge" and not r.get("ok")]
-    findings = [r for r in converge if r.get("state") != NOT_MEASURED]
-    not_measured = len(converge) - len(findings)
+    failed = [r for r in getattr(rec, "rows", []) if (r.get("scenario"), r.get("step")) in FINDING_STEPS
+              and not r.get("ok")]
+    findings = [r for r in failed if r.get("state") != NOT_MEASURED]
+    gap_rows = [r for r in failed if r.get("state") == NOT_MEASURED and r["scenario"] == "config_push"]
+    other_notes = [r for r in failed if r.get("state") == NOT_MEASURED and r["scenario"] != "config_push"]
     try:
         n = rec.flush()
     except OSError as e:
@@ -1054,10 +1326,15 @@ def unattended_cycle(comp, settings, out, runner=subprocess.run, now=time.time, 
     print(f"load: cycle {cycle_no} recorded {n} result row(s) on revision {rev}", file=out, flush=True)
     for r in findings:
         # The detail went through _clip when the row was recorded.
-        print(f"LOAD FINDING config_push/converge on {rev}: {r['detail']}", file=out, flush=True)
-    if not_measured:
-        print(f"LOAD NOTE config_push/converge on {rev}: {not_measured} steward(s) not measured, "
+        print(f"LOAD FINDING {r['scenario']}/{r['step']} on {rev}: {r['detail']}", file=out, flush=True)
+    if gap_rows:
+        print(f"LOAD NOTE config_push/converge on {rev}: {len(gap_rows)} steward(s) not measured, "
               f"known gap {settings['config_push']['converge_known_gap']}", file=out, flush=True)
+    for r in other_notes:
+        print(f"LOAD NOTE {r['scenario']}/{r['step']} on {rev}: {r['detail']}", file=out, flush=True)
+    if terminated is not None:
+        print(f"load: cycle {cycle_no} terminated ({terminated}); compare skipped", file=out, flush=True)
+        return 1
     killed = _killed(settings, cfg)
     if killed:
         print(f"load: cycle {cycle_no} compare skipped: {killed[1]} ({killed[0]})", file=out, flush=True)
@@ -1293,6 +1570,10 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
                 try:
                     rev = run_cycle(comp, settings, cycle_no, runner=runner)
                     print(f"load: cycle {cycle_no} done on revision {rev}", file=out, flush=True)
+                except Terminated as e:
+                    # The drift scenario restored its change; rows already written stay.
+                    print(f"load: cycle {cycle_no} terminated ({e})", file=out, flush=True)
+                    return 1
                 except Exception as e:  # noqa: BLE001  (the loop never stops on a cycle failure)
                     print(f"load: cycle {cycle_no} failed: {type(e).__name__}: {e}", file=sys.stderr, flush=True)
                     if args.once:
