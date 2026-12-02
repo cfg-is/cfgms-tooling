@@ -493,6 +493,57 @@ for st in SQUASH none; do
 done
 GH_STATE=queued
 
+printf '\n== class dependency: only the Dependabot app'"'"'s manifest-only PR, one clean run ==\n'
+# The author rule (_dependabot_pr_trusted) reads the REST pulls/<n> object and
+# the file list from its test hooks; without them the stand-in gh fails the
+# read, which must refuse (fail closed).
+DEPBR="dependabot/go_modules/x-1"
+db_rest() {  # db_rest [user id]
+  printf '{"user":{"login":"dependabot[bot]","id":%s,"type":"Bot"},"head":{"repo":{"full_name":"cfg-is/cfgms"},"ref":"%s","sha":"%s"},"base":{"repo":{"full_name":"cfg-is/cfgms"}},"changed_files":2}' \
+    "${1:-49699333}" "$DEPBR" "$HEAD_A"
+}
+export CFGMS_TEST_PR_FILES_JSON='[{"status":"modified","filename":"go.mod"},{"status":"modified","filename":"go.sum"}]'
+export CFGMS_TEST_PR_REST_JSON
+CFGMS_TEST_PR_REST_JSON=$(db_rest)
+GH_NS_FILES="go.mod||modified go.sum||modified"
+rm -rf "$RECORDS"
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency (Dependabot), no records: refused with the count" "$out" "ENQUEUE_REFUSED:7:dependency_needs_one_clean_review (have 0 at aaaaaaa"
+check "dependency (Dependabot), no records: nothing is merged" "$calls" "pr merge" not
+rec "$R1" "$HEAD_A" PASS
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency (Dependabot), one clean run of the head: enqueued" "$out" "ENQUEUED:7"
+check "dependency (Dependabot), one clean run: bound to the head" "$calls" "pr merge 7 --repo cfg-is/cfgms --squash --match-head-commit ${HEAD_A}"
+rec "$R2" "$HEAD_A" FAIL 1
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency (Dependabot), a PASS and a FAIL of the head: refused" "$out" "ENQUEUE_REFUSED:7:dependency_needs_one_clean_review (have 1 at aaaaaaa, 1 FAILED)"
+check "dependency (Dependabot), a FAIL: nothing is merged" "$calls" "pr merge" not
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_A" PASS
+# the same paths from another author: product code, even with a clean run
+CFGMS_TEST_PR_REST_JSON=$(db_rest 1)
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency paths, another author id: refused as product code" "$out" "ENQUEUE_REFUSED:7:no_story_product_code (go.mod)"
+check "dependency paths, another author id: nothing is merged" "$calls" "pr merge" not
+unset CFGMS_TEST_PR_REST_JSON CFGMS_TEST_PR_FILES_JSON
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency paths, an agent's own no-story PR (author lookup fails): product code" "$out" "ENQUEUE_REFUSED:7:no_story_product_code (go.mod)"
+check "dependency paths, an agent's own PR: nothing is merged" "$calls" "pr merge" not
+export CFGMS_TEST_PR_REST_JSON CFGMS_TEST_PR_FILES_JSON
+CFGMS_TEST_PR_REST_JSON=$(db_rest)
+CFGMS_TEST_PR_FILES_JSON='[{"status":"modified","filename":"go.mod"},{"status":"modified","filename":"pkg/x.go"}]'
+GH_NS_FILES="go.mod||modified pkg/x.go||modified"
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency + a .go file: product code" "$out" "ENQUEUE_REFUSED:7:no_story_product_code (go.mod)"
+CFGMS_TEST_PR_FILES_JSON='[{"status":"modified","filename":"go.sum"},{"status":"modified","filename":".github/workflows/ci.yml"}]'
+GH_NS_FILES="go.sum||modified .github/workflows/ci.yml||modified"
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "Dependabot + a workflow file: refused as product code" "$out" "ENQUEUE_REFUSED:7:no_story_product_code (.github/workflows/ci.yml)"
+check "Dependabot + a workflow file: nothing is merged" "$calls" "pr merge" not
+unset CFGMS_TEST_PR_REST_JSON CFGMS_TEST_PR_FILES_JSON
+GH_NS_FILES="docs/a.md||modified"
+rm -rf "$RECORDS"
+
 printf '\n== dequeue ==\n'
 run "$SLICE" "$POACT" dequeue 7
 check "dequeue disarms auto-merge" "$calls" "pr merge 7 --repo cfg-is/cfgms --disable-auto"

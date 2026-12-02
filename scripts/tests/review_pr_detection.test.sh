@@ -871,8 +871,8 @@ printf '[submodule ".claude/tooling"]\n\tpath = .claude/tooling\n\turl = https:/
 run_nostory() {
   local label="$1" draft="$2" tree="$3"; shift 3
   local ns_branch="${NS_BRANCH:-feature/tooling-pointer-c6a0f1a}"
-  printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"%s","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN","isDraft":%s}' \
-    "$ns_branch" "$(git -C "$PR_ROOT/origin" rev-parse "$ns_branch")" "${NS_BODY:-Bump the tooling pointer to c6a0f1a.}" "$draft" > "$PR_ROOT/meta.json"
+  printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"%s","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"%s"},"mergeStateStatus":"CLEAN","isDraft":%s}' \
+    "$ns_branch" "$(git -C "$PR_ROOT/origin" rev-parse "$ns_branch")" "${NS_BODY:-Bump the tooling pointer to c6a0f1a.}" "${NS_AUTHOR:-jrdnr}" "$draft" > "$PR_ROOT/meta.json"
   printf '%b\n' "$@" > "$PR_ROOT/files.txt"
   printf 'truncated=%s\n%b\n' "${NS_TRUNC:-false}" "$tree" > "$PR_ROOT/tree.txt"
   rm -f "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt"
@@ -985,6 +985,50 @@ run_nostory draft true "" "docs/a.md\t\tmodified"
 refused draft "no_story_draft"
 PERM=read run_nostory external false "" "docs/a.md\t\tmodified"
 refused external "external_author_jrdnr"
+
+# class dependency: only the Dependabot app's manifest-only PR; the host
+# records the run, ONE clean run of the head is enough, the reviewer never
+# enqueues. The author rule reads its REST data from the test hooks.
+git -C "$PR_ROOT/origin" branch dependabot/go_modules/x-1
+DEP_HEAD=$(git -C "$PR_ROOT/origin" rev-parse dependabot/go_modules/x-1)
+dep_rest() {  # dep_rest <changed_files>
+  printf '{"user":{"login":"dependabot[bot]","id":49699333,"type":"Bot"},"head":{"repo":{"full_name":"cfg-is/cfgms"},"ref":"dependabot/go_modules/x-1","sha":"%s"},"base":{"repo":{"full_name":"cfg-is/cfgms"}},"changed_files":%s}' "$DEP_HEAD" "$1"
+}
+export CFGMS_TEST_PR_REST_JSON CFGMS_TEST_PR_FILES_JSON
+CFGMS_TEST_PR_REST_JSON=$(dep_rest 2)
+CFGMS_TEST_PR_FILES_JSON='[{"status":"modified","filename":"go.mod"},{"status":"modified","filename":"go.sum"}]'
+rm -rf "$PR_ROOT/records"
+NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none \
+  run_nostory dep false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
+assert_adv "dependency (Dependabot): dispatched with a recorded run" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-dep.out' && grep -qE '^REVIEW_RUN:4242:r[0-9]{8}T[0-9]{6}Z-4242-[0-9a-f]{16}:${DEP_HEAD}\$' '$PR_ROOT/launch-dep.out'"
+assert_adv "dependency (Dependabot): class DEPENDENCY, ONE review, the PASS does not enqueue" "grep -qF 'Its class is DEPENDENCY' '$PR_ROOT/prompt.md' && grep -qF 'ONE clean review of this head' '$PR_ROOT/prompt.md' && grep -qF 'Do NOT enqueue' '$PR_ROOT/prompt.md' && ! grep -qF 'po-act.sh enqueue 4242' '$PR_ROOT/prompt.md'"
+assert_adv "dependency (Dependabot): the prompt asks for the verdict file, the outbox is mounted" "grep -qF '/review-verdict/verdict.json' '$PR_ROOT/prompt.md' && grep -qE '^$PR_ROOT/records/outbox/r[0-9TZ-]+[0-9a-f]{16}:/review-verdict\$' '$PR_ROOT/docker-args.txt'"
+rm -rf "$PR_ROOT/records"
+mkdir -p "$PR_ROOT/records/runs"
+chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
+printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"r20261201T000000Z-4242-0000000000000001","verdict":"PASS","findings":0}' \
+  "$DEP_HEAD" > "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
+chmod 600 "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
+NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none \
+  run_nostory dep-one false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
+refused dep-one "head_already_reviewed (dependency: a clean review recorded at ${DEP_HEAD:0:7})"
+rm -rf "$PR_ROOT/records"
+# Dependabot with a workflow file: the author rule fails, so it is external
+CFGMS_TEST_PR_FILES_JSON='[{"status":"modified","filename":"go.sum"},{"status":"modified","filename":".github/workflows/ci.yml"}]'
+NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none \
+  run_nostory dep-workflow false "" "go.sum\t\tmodified" ".github/workflows/ci.yml\t\tmodified"
+refused dep-workflow "external_author_app/dependabot"
+unset CFGMS_TEST_PR_REST_JSON CFGMS_TEST_PR_FILES_JSON
+# the same paths from a trusted collaborator (an agent's own no-story PR):
+# product code, refused before any container
+run_nostory dep-other false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
+refused dep-other "no_story_product_code (go.mod)"
+# a manifest next to a .go file: product code
+run_nostory dep-mixed false "" "go.mod\t\tmodified" "pkg/x.go\t\tmodified"
+refused dep-mixed "no_story_product_code (go.mod)"
+assert_adv "class hook: dependency for manifests only" '[[ "$("$DISPATCH" _test-no-story-class go.sum web/package-lock.json)" == "dependency go.sum" ]]'
+# The manifest names agree between the shell author rule and no_story_class.py.
+assert_adv "the jq allowlist equals DEPENDENCY_BASENAMES" '[[ "$(grep -o "IN(\"go.mod\", \"go.sum\", \"package.json\", \"package-lock.json\")" "$DISPATCH")" != "" && "$(python3 -c "import importlib.util as u,sys; s=u.spec_from_file_location(\"n\",sys.argv[1]); m=u.module_from_spec(s); s.loader.exec_module(m); print(\" \".join(sorted(m.DEPENDENCY_BASENAMES)))" "$SCRIPT_DIR/../no_story_class.py")" == "go.mod go.sum package-lock.json package.json" ]]'
 
 # the tooling pointer, checked before a container starts
 NS_CMP_MAIN=ahead run_nostory notmain false "$GL" ".claude/tooling\t\tmodified"
@@ -1140,6 +1184,124 @@ out=$(bh_run ext-user "$SHA_B" "$SHA_B" "$SHA_A" bash "$SCRIPT_DIR/../po-act.sh"
 assert_adv "dispatch-fix: release for an older head → external_author" '[[ "$out" == *"DISPATCH_FIX_REFUSED:4242:external_author"* ]] && no_container'
 out=$(bh_run ext-user "" "" "$SHA_A" bash "$SCRIPT_DIR/../po-act.sh" dispatch-fix 4242)
 assert_adv "dispatch-fix: unreadable head → head_unknown" '[[ "$out" == *"DISPATCH_FIX_REFUSED:4242:head_unknown"* ]] && no_container'
+
+echo
+echo "--- dispatch-gate: a Dependabot manifest-only PR is trusted (_dependabot_pr_trusted) ---"
+
+DB_SHA=dddddddddddddddddddddddddddddddddddddddd
+DB_SHA2=eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee
+# db_pr [login] [id] [type] [head repo] [head ref] [changed_files] [head sha]
+db_pr() {
+  printf '{"user":{"login":"%s","id":%s,"type":"%s"},"head":{"repo":{"full_name":"%s"},"ref":"%s","sha":"%s"},"base":{"repo":{"full_name":"cfg-is/cfgms"}},"changed_files":%s}' \
+    "${1:-dependabot[bot]}" "${2:-49699333}" "${3:-Bot}" "${4:-cfg-is/cfgms}" \
+    "${5:-dependabot/npm_and_yarn/web/x-1}" "${7:-$DB_SHA}" "${6:-1}"
+}
+DB_LOCK='[{"status":"modified","filename":"web/package-lock.json"}]'
+
+# assert_db <description> <expected prefix> <login> <pr json> <files json> [pr_num] [expected head]
+# The author's collaborator lookup is "none" (the app is no collaborator);
+# no release label, so only the Dependabot rule can make it internal.
+assert_db() {
+  local description="$1" expected="$2" login="$3" prj="$4" files="$5"
+  local pr_num="${6-6610}" head="${7-$DB_SHA}" actual
+  ran=$((ran + 1))
+  actual=$(CFGMS_TEST_COLLAB_PERM=none CFGMS_TEST_PR_REST_JSON="$prj" CFGMS_TEST_PR_FILES_JSON="$files" \
+    "$DISPATCH" _test-check-author "$login" "$pr_num" "" "$head")
+  if [[ "$actual" == "$expected"* ]]; then
+    printf '  ok    %s\n' "$description"
+  else
+    printf '  FAIL  %s\n        expected prefix=%q\n        actual=%q\n' "$description" "$expected" "$actual"
+    fail=$((fail + 1))
+  fi
+}
+
+assert_db "lockfile-only PR (gh login app/dependabot) → internal" internal \
+  "app/dependabot" "$(db_pr)" "$DB_LOCK"
+assert_db "lockfile-only PR (REST login dependabot[bot]) → internal" internal \
+  "dependabot[bot]" "$(db_pr)" "$DB_LOCK"
+assert_db "go.mod + go.sum + package.json → internal" internal "app/dependabot" "$(db_pr "" "" "" "" "" 3)" \
+  '[{"status":"modified","filename":"go.mod"},{"status":"modified","filename":"go.sum"},{"status":"added","filename":"web/package.json"}]'
+assert_db "no expected head given, live head judged → internal" internal \
+  "app/dependabot" "$(db_pr)" "$DB_LOCK" 6610 ""
+assert_db "fork head → external" external: \
+  "app/dependabot" "$(db_pr "" "" "" "someone/cfgms")" "$DB_LOCK"
+assert_db "non-dependabot head branch → external" external: \
+  "app/dependabot" "$(db_pr "" "" "" "" "feature/story-1-agent")" "$DB_LOCK"
+assert_db ".github/workflows file → external" external: "app/dependabot" "$(db_pr)" \
+  '[{"status":"modified","filename":".github/workflows/ci.yml"}]'
+assert_db "non-allowlisted file mixed in → external" external: "app/dependabot" "$(db_pr "" "" "" "" "" 2)" \
+  '[{"status":"modified","filename":"web/package-lock.json"},{"status":"modified","filename":"web/src/app.ts"}]'
+assert_db "Dockerfile → external" external: "app/dependabot" "$(db_pr)" \
+  '[{"status":"modified","filename":"Dockerfile"}]'
+assert_db "renamed manifest → external" external: "app/dependabot" "$(db_pr)" \
+  '[{"status":"renamed","filename":"go.sum","previous_filename":"x/go.sum"}]'
+assert_db "removed manifest → external" external: "app/dependabot" "$(db_pr)" \
+  '[{"status":"removed","filename":"go.sum"}]'
+assert_db "file list shorter than changed_files → external" external: \
+  "app/dependabot" "$(db_pr "" "" "" "" "" 2)" "$DB_LOCK"
+assert_db "more than 3000 files (all listed, all manifests) → external" external: \
+  "app/dependabot" "$(db_pr "" "" "" "" "" 3001)" \
+  "$(jq -cn '[range(3001) | {status: "added", filename: "go.sum"}]')"  # under the 128 KiB env-string limit
+assert_db "login dependabot[bot] with the wrong id → external" external: \
+  "dependabot[bot]" "$(db_pr "" 1)" "$DB_LOCK"
+assert_db "Dependabot id but type User → external" external: \
+  "app/dependabot" "$(db_pr "" "" User)" "$DB_LOCK"
+assert_db "other gh login, Dependabot REST data → external" external: \
+  "dependabot-fake" "$(db_pr)" "$DB_LOCK"
+assert_db "PR lookup error → external" external: "app/dependabot" "ERROR" "$DB_LOCK"
+assert_db "file-list lookup error → external" external: "app/dependabot" "$(db_pr)" "ERROR"
+assert_db "head moved from the expected head → external" external: \
+  "app/dependabot" "$(db_pr "" "" "" "" "" "" "$DB_SHA2")" "$DB_LOCK"
+ran=$((ran + 1))
+actual=$(CFGMS_TEST_COLLAB_PERM=none CFGMS_TEST_PR_REST_JSON="$(db_pr)" CFGMS_TEST_PR_FILES_JSON="$DB_LOCK" \
+  CFGMS_TEST_PR_REST_JSON_AFTER="$(db_pr "" "" "" "" "" "" "$DB_SHA2")" \
+  "$DISPATCH" _test-check-author "app/dependabot" 6610 "" "$DB_SHA")
+if [[ "$actual" == external:* ]]; then
+  printf '  ok    %s\n' "head moved while the file list was read → external"
+else
+  printf '  FAIL  %s\n        actual=%q\n' "head moved while the file list was read → external" "$actual"
+  fail=$((fail + 1))
+fi
+assert_db "comment-author form (no pr_num) → external" external: \
+  "dependabot[bot]" "$(db_pr)" "$DB_LOCK" "" ""
+
+# check-pr-author end to end against the REST shapes (no trust test hooks):
+# the gh stub serves pr view, pulls/<n>, the paginated file list (as --jq '.[]'
+# streams it) and the second head read; collaborator lookups 404.
+DBE=$(mktemp -d)
+mkdir -p "$DBE/bin"
+cat > "$DBE/bin/gh" <<'STUB'
+#!/usr/bin/env bash
+args="$*"
+case "$args" in
+  "pr view"*) printf '{"author":{"login":"app/dependabot","is_bot":true},"labels":[]}\n'; exit 0 ;;
+  "pr comment"*) exit 0 ;;
+  *collaborators*) echo '{"message":"Not Found"}'; exit 1 ;;
+  "api --paginate repos/cfg-is/cfgms/pulls/6610/files"*) printf '%s\n' "$DBE_FILES"; exit 0 ;;
+  "api repos/cfg-is/cfgms/pulls/6610 --jq"*) [[ -n "${DBE_FAIL:-}" ]] && exit 1; printf '%s\n' "$DBE_HEAD"; exit 0 ;;
+  "api repos/cfg-is/cfgms/pulls/6610") [[ -n "${DBE_FAIL:-}" ]] && exit 1; printf '%s\n' "$DBE_PR"; exit 0 ;;
+  *) exit 1 ;;
+esac
+STUB
+chmod +x "$DBE/bin/gh"
+dbe_run() {  # dbe_run <files stream> <expected head> [fail]
+  env -u CFGMS_TEST_COLLAB_PERM PATH="$DBE/bin:$PATH" DBE_PR="$(db_pr)" DBE_HEAD="$DB_SHA" \
+    DBE_FILES="$1" DBE_FAIL="${3:-}" "$DISPATCH" check-pr-author 6610 "$2" 2>&1 && echo "rc=0" || echo "rc=$?"
+}
+assert_dbe() {
+  ran=$((ran + 1))
+  if [[ "$2" == *"$3"* ]]; then printf '  ok    %s\n' "$1"
+  else printf '  FAIL  %s\n        expected=%q\n        actual=%q\n' "$1" "$3" "$2"; fail=$((fail + 1)); fi
+}
+out=$(dbe_run '{"status":"modified","filename":"web/package-lock.json"}' "$DB_SHA")
+assert_dbe "check-pr-author: Dependabot lockfile-only PR → AUTHOR_TRUSTED, exit 0" "$out" $'AUTHOR_TRUSTED:6610:app/dependabot\nrc=0'
+out=$(dbe_run $'{"status":"modified","filename":"web/package-lock.json"}\n{"status":"modified","filename":".github/workflows/x.yml"}' "$DB_SHA")
+assert_dbe "check-pr-author: workflow file in the list → AUTHOR_EXTERNAL, exit 3" "$out" "rc=3"
+out=$(dbe_run '{"status":"modified","filename":"web/package-lock.json"}' "$DB_SHA2")
+assert_dbe "check-pr-author: head moved from the caller's head → exit 3" "$out" "rc=3"
+out=$(dbe_run '{"status":"modified","filename":"web/package-lock.json"}' "$DB_SHA" fail)
+assert_dbe "check-pr-author: pulls API error → exit 3" "$out" "rc=3"
+rm -rf "$DBE"
 
 echo
 echo "ran ${ran} assertions; failures: ${fail}"

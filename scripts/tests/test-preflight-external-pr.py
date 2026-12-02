@@ -828,5 +828,93 @@ class TestMergeQueueStateRecommendations(unittest.TestCase):
         self.assertEqual(recs[0]["action"], "enqueue_merge")
 
 
+def _dependabot_pr(**over):
+    """A Dependabot PR node as gh_graphql_pipeline_overview builds it: the
+    app's GraphQL login is "dependabot", a Bot with id 49699333."""
+    pr = _make_raw_pr(number=6610, head_ref="dependabot/npm_and_yarn/web/x-1",
+                      author_login="dependabot")
+    pr.update({
+        "author_type": "Bot",
+        "author_database_id": 49699333,
+        "is_cross_repository": False,
+        "head_repository": "cfg-is/cfgms",
+        "file_changes": [{"path": "web/package-lock.json", "changeType": "MODIFIED"}],
+        "files_total": 1,
+        "files": ["web/package-lock.json"],
+        "files_truncated": False,
+    })
+    pr.update(over)
+    return pr
+
+
+class TestDependabotTrust(unittest.TestCase):
+    """A Dependabot PR that changes only dependency manifests is not external
+    (mirror of agent-dispatch.sh _dependabot_pr_trusted)."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+        self.pf._perm_cache.clear()
+        os.environ["CFGMS_TEST_COLLAB_PERM_MAP"] = "{}"  # every login 404s
+
+    def tearDown(self):
+        os.environ.pop("CFGMS_TEST_COLLAB_PERM_MAP", None)
+        self.pf._perm_cache.clear()
+
+    def _external(self, pr):
+        return self.pf._build_pr_summaries([pr])[0]["is_external"]
+
+    def test_lockfile_only_pr_is_internal(self):
+        self.assertFalse(self._external(_dependabot_pr()))
+
+    def test_go_mod_and_sum_is_internal(self):
+        self.assertFalse(self._external(_dependabot_pr(
+            file_changes=[{"path": "go.mod", "changeType": "MODIFIED"},
+                          {"path": "go.sum", "changeType": "MODIFIED"}], files_total=2)))
+
+    def test_fork_head_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(is_cross_repository=True,
+                                                      head_repository="someone/cfgms")))
+
+    def test_other_head_repository_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(head_repository="someone/cfgms")))
+
+    def test_unknown_cross_repository_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(is_cross_repository=None)))
+
+    def test_non_dependabot_branch_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(headRefName="feature/story-1-agent")))
+
+    def test_workflow_file_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(
+            file_changes=[{"path": ".github/workflows/ci.yml", "changeType": "MODIFIED"}])))
+
+    def test_non_allowlisted_file_mixed_in_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(
+            file_changes=[{"path": "web/package-lock.json", "changeType": "MODIFIED"},
+                          {"path": "web/src/app.ts", "changeType": "MODIFIED"}], files_total=2)))
+
+    def test_renamed_or_removed_manifest_is_external(self):
+        for ct in ("RENAMED", "DELETED", "COPIED"):
+            self.assertTrue(self._external(_dependabot_pr(
+                file_changes=[{"path": "go.sum", "changeType": ct}])), ct)
+
+    def test_truncated_or_short_file_list_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(files_truncated=True)))
+        self.assertTrue(self._external(_dependabot_pr(files_total=2)))
+        self.assertTrue(self._external(_dependabot_pr(file_changes=[], files_total=0)))
+
+    def test_wrong_id_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(author_database_id=1)))
+
+    def test_user_type_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(author_type="User")))
+
+    def test_other_login_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(author_login="dependabot-x")))
+
+    def test_missing_head_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(head_oid="")))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

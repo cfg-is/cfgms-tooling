@@ -656,6 +656,67 @@ class NoStoryPullRequests(unittest.TestCase):
         self.assertIn("cannot be read or trusted", r["reason"])
         os.chmod(os.path.join(self.records, "runs"), 0o700)
 
+    # -- class dependency: the Dependabot app's manifest-only PR, one clean record --
+
+    @staticmethod
+    def dependabot(files=("web/package-lock.json",), comments=None, **over):
+        """A Dependabot PR as the preflight's GraphQL read builds it."""
+        pr = raw_pr(head="dependabot/npm_and_yarn/web/x-1", author="dependabot", comments=comments)
+        pr.update({"files": list(files), "files_truncated": False, "files_total": len(files),
+                   "file_changes": [{"path": f, "changeType": "MODIFIED"} for f in files],
+                   "author_type": "Bot", "author_database_id": 49699333,
+                   "is_cross_repository": False, "head_repository": "cfg-is/cfgms"})
+        pr.update(over)
+        return pr
+
+    def test_dependency_from_dependabot_merges_after_one_clean_record(self):
+        s, r = self.rec(self.dependabot(comments=[review("PASS")]))
+        self.assertTrue(s["is_dependabot"])
+        self.assertFalse(s["is_external"])
+        self.assertEqual(s["no_story_class"], ("dependency", "web/package-lock.json"))
+        # a PASS comment alone counts nothing
+        self.assertEqual(r["action"], "spawn_acceptance_reviewer")
+        self.assertIn("one clean review", r["reason"])
+        self.assertIn("(have 0 at aaaaaaa)", r["reason"])
+        self.record("PASS")
+        _, r = self.rec(self.dependabot(comments=[review("PASS")]))
+        self.assertEqual((r["action"], r["head"]), ("enqueue_merge", HEAD))
+        self.assertIn(f"po-act.sh enqueue 6382 --head {HEAD}`", r["reason"])
+
+    def test_dependency_a_fail_blocks(self):
+        self.record("PASS")
+        self.record("FAIL", findings=1)
+        _, r = self.rec(self.dependabot(comments=[review("PASS")]))
+        self.assertEqual(r["action"], "skip")
+        self.assertIn("a review FAILED this commit", r["reason"])
+
+    def test_dependency_paths_from_another_author_are_product_code(self):
+        self.record("PASS")
+        pr = raw_pr(head=NOSTORY, comments=[review("PASS")])
+        pr["files"] = ["go.mod", "go.sum"]
+        s, r = self.rec(pr)
+        self.assertFalse(s["is_dependabot"])
+        self.assertEqual(r["action"], "skip")
+        self.assertIn("it changes go.mod, which a PR with no story may not change", r["reason"])
+        # queued: taken out, as product code
+        _, r = self.rec(pr, queued=[6382])
+        self.assertEqual(r["action"], "dequeue_unreviewed")
+
+    def test_dependabot_with_a_mixed_path_is_not_dependency(self):
+        self.record("PASS")
+        for extra in ("pkg/x.go", ".github/workflows/ci.yml"):
+            s, r = self.rec(self.dependabot(files=("go.mod", extra), comments=[review("PASS")]))
+            self.assertFalse(s["is_dependabot"], extra)
+            self.assertTrue(s["is_external"], extra)
+            self.assertEqual(r["action"], "skip", extra)
+            self.assertIn("quarantined", r["reason"])
+
+    def test_dependency_queued_with_a_pass_is_left_alone(self):
+        self.record("PASS")
+        _, r = self.rec(self.dependabot(comments=[review("PASS")]), queued=[6382])
+        self.assertEqual(r["action"], "skip")
+        self.assertIn("class dependency; left alone", r["reason"])
+
     def test_claude_dir_a_release_is_not_its_way(self):
         pr = self.released(raw_pr(head=NOSTORY, comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]})
         _, r = self.rec(pr)

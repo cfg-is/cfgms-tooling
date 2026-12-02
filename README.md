@@ -88,8 +88,18 @@ in it cannot change what agents run or what the founder decided. One function,
   `docs/Architecture/decisions/`, `.claude/Settings.json` or `.claude/Hooks/`
   is approval too. The agent still reviews it, but its PASS is advice: a
   person lets it merge.
+- **dependency**: every path (and every old name of a rename) is a
+  `go.mod`, `go.sum`, `package.json` or `package-lock.json` file outside
+  `docs/` and `.claude/`. It merges only from the Dependabot app (see
+  "Dependabot pull requests" below); from any other author the same paths
+  are product code, so an agent cannot open its own no-story `go.mod` PR and
+  merge it this way. The host records each review run as for claude_dir; ONE
+  clean agent review of the head lets `po-act.sh enqueue --head <sha>`
+  enqueue it (`dependency_needs_one_clean_review (have <N> at <sha7>, <M>
+  FAILED)`, `dependency_review_records_unknown`). Required checks and the
+  merge queue apply as for every PR.
 - **product code**: anything else (code, `scripts/`, workflows, `Makefile`,
-  `go.mod`, top-level files). Refused
+  `go.mod` next to any other path, top-level files). Refused
   (`REVIEW_REFUSED:<PR>:no_story_product_code`); it needs an issue.
 
 Before a container starts, review-pr refuses a no-story PR that is a draft,
@@ -110,6 +120,30 @@ commit too (`po-act.sh enqueue <PR> --head <sha>`, else
 `no_story_pr_needs_reviewed_head`). Enqueue checks the class again at that
 head and refuses an approval-class PR without a valid release
 (`ENQUEUE_REFUSED:<PR>:no_story_needs_human_release (<path>)`).
+
+### Dependabot pull requests
+
+The author gate (`agent-dispatch.sh _check_author_permission`, used by
+`check-pr-author`, review-pr, the fix launch and the branch gate) trusts
+push/maintain/admin collaborators, a PR released with `human-reviewed:ok`,
+and, from `_dependabot_pr_trusted`, a Dependabot PR when all of these hold
+(REST API, fail closed on any lookup error):
+
+1. The author is login `dependabot[bot]`, user id 49699333, type `Bot`
+   (gh shows it as `app/dependabot`).
+2. The head is a `dependabot/` branch of cfg-is/cfgms, not a fork.
+3. Every changed file (the whole list, equal to `changed_files`, at most
+   3000) is added or modified, with basename `go.mod`, `go.sum`,
+   `package.json` or `package-lock.json`. A rename, removal or any other
+   file refuses.
+4. The head is the caller's head when one is given, and does not move while
+   the file list is read.
+
+Comment authors are checked without a PR number, so a Dependabot comment is
+never a trusted review comment. The preflight mirrors the rule
+(`dependabot_pr_trusted`) from its GraphQL fields. The FSM supervisor's own
+author check is unchanged: it refuses a Dependabot PR for a fix or a
+conflict run (`untrusted_author`).
 
 ### Two clean reviews (class claude_dir)
 

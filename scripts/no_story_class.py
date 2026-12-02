@@ -48,13 +48,24 @@ that a person wrote it. One rule, used by `agent-dispatch.sh review-pr`,
                 `.claude/Settings.json.`, `.claude/Hooks./`,
                 `.claude/a/HOOKS /b.md`) is approval too.
                 The agent reviews; a person lets it merge.
+  dependency    every path (old names of renames too) is product code
+                whose basename is go.mod, go.sum, package.json or
+                package-lock.json (DEPENDENCY_BASENAMES). It merges only
+                when the author is the Dependabot app on a same-repository
+                `dependabot/` branch (agent-dispatch.sh
+                _dependabot_pr_trusted, bound to the head); for any other
+                author review-pr and enqueue treat it as product_code. One
+                clean agent review of the head (a review run the host
+                recorded, review_record.py) lets it merge; no person.
   product_code  anything else (product code, scripts, `.github/`,
-                `Makefile`, `go.mod`, files at the top): no no-story path; it
-                needs an issue. Also a path that is not a plain relative path.
+                `Makefile`, `go.mod` next to any other path, files at the
+                top): no no-story path; it needs an issue. Also a path that
+                is not a plain relative path.
 
-The class of a pull request is the strictest class of its paths; the path
-named is the first path of that class (sorted). For a rename both the old
-and the new name count.
+The class of a pull request is dependency when every path is a dependency
+manifest, else the strictest class of its paths; the path named is the
+first path of that class (sorted). For a rename both the old and the new
+name count.
 
 Command line:
   no_story_class.py           paths on stdin, one per line; prints
@@ -91,6 +102,11 @@ import sys
 import urllib.parse
 
 AUTO, CLAUDE_DIR, APPROVAL, PRODUCT = "auto", "claude_dir", "approval", "product_code"
+DEPENDENCY = "dependency"
+# The dependency manifests: one definition, read by po-cycle-preflight.py
+# (dependabot_pr_trusted). agent-dispatch.sh _dependabot_pr_trusted carries
+# the same four names in jq; review_pr_detection.test.sh checks they agree.
+DEPENDENCY_BASENAMES = frozenset({"go.mod", "go.sum", "package.json", "package-lock.json"})
 TOOLING_GITLINK = ".claude/tooling"
 REPO = "cfg-is/cfgms"
 _APPROVAL_DOCS = (("architecture", "decisions"), ("product",), ("development",))
@@ -133,6 +149,17 @@ def path_class(path):
             return APPROVAL
         return CLAUDE_DIR
     return PRODUCT
+
+
+def is_dependency_path(path):
+    """A plain relative path of product code whose basename is a dependency
+    manifest (compared exactly: no case folding, no trimming)."""
+    if not isinstance(path, str):
+        return False
+    parts = path.split("/")
+    if not path or path.startswith("/") or any(p in ("", ".", "..") for p in parts):
+        return False
+    return path_class(path) == PRODUCT and parts[-1] in DEPENDENCY_BASENAMES
 
 
 def _is_claude_md(path):
@@ -241,6 +268,8 @@ def classify(paths, approval=()):
     paths = sorted(set(p for p in paths if p is not None))
     if not paths:
         return None, None
+    if all(is_dependency_path(p) for p in paths):
+        return DEPENDENCY, paths[0]
     classes = {p: (APPROVAL if p in approval and path_class(p) != PRODUCT else path_class(p))
                for p in paths}
     best = max(classes.values(), key=_RANK.get)

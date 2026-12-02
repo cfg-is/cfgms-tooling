@@ -1125,7 +1125,7 @@ _review_refusal_hint() {
     no_story_draft)
       echo "a PR with no story is reviewed only when it is not a draft — mark it ready for review." ;;
     no_story_product_code*)
-      echo "a PR with no story may change only the .claude/tooling pointer, .claude/ and docs/ (no_story_class.py); a change of product code, scripts, workflows, Makefile, go.mod or a top-level file needs an issue (Fixes #N) and goes the story way." ;;
+      echo "a PR with no story may change only the .claude/tooling pointer, .claude/ and docs/ (no_story_class.py), or, from the Dependabot app on a dependabot/ branch of this repository, only go.mod, go.sum, package.json and package-lock.json files (class dependency); a change of product code, scripts, workflows, Makefile, go.mod or a top-level file needs an issue (Fixes #N) and goes the story way." ;;
     no_story_bad_mode*)
       echo "a PR with no story must not add a symlink or a gitlink other than .claude/tooling, and .claude/tooling must stay a gitlink." ;;
     tooling_pointer_not_on_main)
@@ -1215,7 +1215,9 @@ _review_is_stale() {
       *"<!-- cfgms-acceptance-review -->"*|*"## acceptance review"*) ;;
       *) continue ;;
     esac
-    [[ "$(_check_author_permission "$c_author" "$pr_num" "")" == "internal" ]] || continue
+    # A comment author, not the PR author: no pr_num, so neither a release
+    # nor the Dependabot PR rule can make it trusted.
+    [[ "$(_check_author_permission "$c_author")" == "internal" ]] || continue
     [[ "$c_date" > "$latest_review" ]] && latest_review="$c_date"
   done < <(echo "$pr_json" | jq -r '.comments[] | [.createdAt, (.author.login // ""), (.body | ascii_downcase | gsub("\t|\n";" "))] | @tsv' 2>/dev/null)
 
@@ -1252,7 +1254,9 @@ _slice_review_is_stale() {
   [[ -n "$pr_json" ]] || return 1
   while IFS=$'\t' read -r c_date c_author c_head; do
     [[ -n "$c_date" && -n "$c_author" ]] || continue
-    [[ "$(_check_author_permission "$c_author" "$pr_num" "")" == "internal" ]] || continue
+    # A comment author, not the PR author: no pr_num, so neither a release
+    # nor the Dependabot PR rule can make it trusted.
+    [[ "$(_check_author_permission "$c_author")" == "internal" ]] || continue
     # Not older: of two comments with the same time the later one in the list
     # decides, as in the preflight.
     if [[ ! "$c_date" < "$newest" ]]; then newest="$c_date"; newest_head="$c_head"; fi
@@ -1771,9 +1775,74 @@ _release_covers_head() {
   return 1
 }
 
+# _dependabot_pr_trusted <pr_num> [<expected_head_sha>]
+# Exit 0 only when the PR is a Dependabot dependency-manifest PR on this
+# repository. All must hold:
+#   1. REST author: login dependabot[bot], id 49699333, type Bot (gh CLI shows
+#      the same account as app/dependabot; the REST id/type decide).
+#   2. Head repository cfg-is/cfgms (no fork) and head branch dependabot/*.
+#   3. Every changed file (paginated pulls/<n>/files, count equal to
+#      changed_files, at most 3000) is added or modified, with a basename in
+#      go.mod, go.sum, package.json, package-lock.json. A rename, removal,
+#      copy or any other file refuses.
+#   4. With <expected_head_sha>, the live head equals it; the head is read
+#      again after the file list, and a move between the reads refuses.
+# Fail closed on every lookup or parse error. Mirrors po-cycle-preflight.py
+# dependabot_pr_trusted().
+# Test hooks: CFGMS_TEST_PR_REST_JSON (the pulls/<n> object, or "ERROR")
+# and CFGMS_TEST_PR_FILES_JSON (the file objects as one JSON array, or
+# "ERROR"); both must be set together. CFGMS_TEST_PR_REST_JSON_AFTER, when
+# set, is the pulls/<n> object read after the file list (a moved head).
+DEPENDABOT_USER_ID=49699333
+_dependabot_pr_trusted() {
+  local pr_num="$1" expected_head="${2:-}" pr_json files_json head head2 q
+  [[ "$pr_num" =~ ^[0-9]+$ ]] || return 1
+  if [[ -n "$expected_head" && ! "$expected_head" =~ ^[0-9a-f]{40}$ ]]; then
+    return 1
+  fi
+  if [[ -n "${CFGMS_TEST_PR_REST_JSON+x}" ]]; then
+    pr_json="$CFGMS_TEST_PR_REST_JSON"
+  else
+    pr_json=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}" 2>/dev/null) || return 1
+  fi
+  q='(.user.login == "dependabot[bot]") and (.user.id == '"$DEPENDABOT_USER_ID"')
+     and (.user.type == "Bot")
+     and (.head.repo.full_name == "cfg-is/cfgms") and (.base.repo.full_name == "cfg-is/cfgms")
+     and ((.head.ref // "") | startswith("dependabot/"))
+     and ((.changed_files | type) == "number") and .changed_files >= 1 and .changed_files <= 3000'
+  [[ "$(jq -r "$q" <<< "$pr_json" 2>/dev/null)" == "true" ]] || return 1
+  head=$(jq -r '.head.sha // ""' <<< "$pr_json" 2>/dev/null) || return 1
+  [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
+  if [[ -n "$expected_head" && "$head" != "$expected_head" ]]; then
+    return 1
+  fi
+  if [[ -n "${CFGMS_TEST_PR_FILES_JSON+x}" ]]; then
+    files_json="$CFGMS_TEST_PR_FILES_JSON"
+  else
+    files_json=$(gh api --paginate "repos/cfg-is/cfgms/pulls/${pr_num}/files?per_page=100" \
+      --jq '.[]' 2>/dev/null | jq -s '.' 2>/dev/null) || return 1
+  fi
+  q='(type == "array") and (length == '"$(jq -r '.changed_files' <<< "$pr_json")"')
+     and all(.[]; (type == "object")
+       and ((.status == "added") or (.status == "modified"))
+       and ((.filename | type) == "string")
+       and (.filename | split("/") | last
+            | IN("go.mod", "go.sum", "package.json", "package-lock.json")))'
+  [[ "$(jq -r "$q" <<< "$files_json" 2>/dev/null)" == "true" ]] || return 1
+  # The file list is per PR, not per commit: the head must not have moved
+  # while it was read.
+  if [[ -n "${CFGMS_TEST_PR_REST_JSON+x}" ]]; then
+    head2=$(jq -r '.head.sha // ""' <<< "${CFGMS_TEST_PR_REST_JSON_AFTER:-$CFGMS_TEST_PR_REST_JSON}" 2>/dev/null) || return 1
+  else
+    head2=$(gh api "repos/cfg-is/cfgms/pulls/${pr_num}" --jq '.head.sha // ""' 2>/dev/null) || return 1
+  fi
+  [[ "$head2" == "$head" ]]
+}
+
 # _check_author_permission <login> [<pr_num>] [<pr_labels_newline_separated>] [<expected_head_sha>]
 # Classifies a PR author as "internal" or "external:<reason>".
-# Trusts only push/maintain/admin collaborators (fail-closed on any API error).
+# Trusts push/maintain/admin collaborators (fail-closed on any API error), and
+# the Dependabot app on a manifest-only PR (_dependabot_pr_trusted; needs <pr_num>).
 # When external and the release marker human-reviewed:ok is present (and was
 # applied by a push+ actor), returns "internal" (PR has been released).
 # <expected_head_sha>, when given, is passed to _release_covers_head so the
@@ -1805,6 +1874,15 @@ _check_author_permission() {
   fi
 
   if [[ "$perm" == "push" || "$perm" == "maintain" || "$perm" == "admin" ]]; then
+    echo "internal"
+    return 0
+  fi
+
+  # The Dependabot app on a dependency-manifest-only PR of this repository
+  # (_dependabot_pr_trusted). Judged only for a PR author (a pr_num is
+  # given); comment authors are checked without one and never match here.
+  if [[ -n "$pr_num" && ( "$login" == "dependabot[bot]" || "$login" == "app/dependabot" ) ]] \
+     && _dependabot_pr_trusted "$pr_num" "$expected_head"; then
     echo "internal"
     return 0
   fi
@@ -2661,6 +2739,12 @@ Commands:
                                             head po-act.sh enqueue --head <sha> enqueues it
                                             (REVIEW_REFUSED head_already_reviewed once two are
                                             clean or one FAILED, review_records_unknown);
+                                            dependency (only go.mod, go.sum, package.json,
+                                            package-lock.json files) from the Dependabot app
+                                            (_dependabot_pr_trusted): recorded like claude_dir,
+                                            ONE clean run of the head lets po-act.sh enqueue
+                                            --head <sha> enqueue it; from any other author it
+                                            is refused as no_story_product_code;
                                             approval (anything else under .claude/: settings,
                                             hooks/ folders, non-.md files, a changed frontmatter block; those
                                             three docs folders): PASS waits for a person
@@ -4034,11 +4118,12 @@ PYEOF
     if [[ "$early_resolution" == SLICE:* || "$early_resolution" == "REFUSED:no_story_link" ]]; then
       # A slice or a PR with no story: reviewed means "the newest review names
       # this head commit".
-      # A no-story PR of class claude_dir needs two review runs of one head:
-      # its host review records decide below, not the newest comment.
+      # A no-story PR of class claude_dir (two review runs of one head) or
+      # dependency (one): its host review records decide below, not the
+      # newest comment.
       if [[ "$review_force" != "true" ]] && _slice_review_is_stale "$pr_num" "$pr_head_review" \
          && ! { [[ "$early_resolution" == "REFUSED:no_story_link" ]] \
-                && [[ "$(_no_story_files_check "$pr_num" "$pr_head_review")" == "claude_dir "* ]]; }; then
+                && [[ "$(_no_story_files_check "$pr_num" "$pr_head_review")" =~ ^(claude_dir|dependency)\  ]]; }; then
         _emit_review_refused "$pr_num" "head_already_reviewed"
       fi
     elif [[ "$review_force" != "true" ]] && _review_is_stale "$pr_num"; then
@@ -4082,6 +4167,7 @@ PYEOF
     fi
     nostory_approval=""
     nostory_claude_dir=""
+    nostory_dependency=""
     adr_verify_line=""
     review_run_id=""
     review_outbox=""
@@ -4125,6 +4211,25 @@ PYEOF
                 "pass=0 fail=0"|"pass=1 fail=0") ;;
                 pass=*" fail=0") _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: two clean reviews recorded at ${pr_head_review:0:7})" ;;
                 pass=*" fail="*) _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: a review FAILED ${pr_head_review:0:7})" ;;
+                *) _emit_review_refused "$pr_num" "review_records_unknown" ;;
+              esac
+            fi
+            ;;
+          "dependency "*)
+            # Only the Dependabot app's manifest-only PR, bound to this head;
+            # from any other author the same paths are product code.
+            if ! _dependabot_pr_trusted "$pr_num" "$pr_head_review"; then
+              _emit_review_refused "$pr_num" "no_story_product_code (${nostory_files#dependency })"
+            fi
+            nostory_dependency="${nostory_files#dependency }"
+            # One clean review of this head, from the host's records
+            # (review_record.py). No second run once it is clean or FAILED.
+            if [[ "$review_force" != "true" ]]; then
+              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review")
+              case "$nostory_reviews" in
+                "pass=0 fail=0") ;;
+                pass=*" fail=0") _emit_review_refused "$pr_num" "head_already_reviewed (dependency: a clean review recorded at ${pr_head_review:0:7})" ;;
+                pass=*" fail="*) _emit_review_refused "$pr_num" "head_already_reviewed (dependency: a review FAILED ${pr_head_review:0:7})" ;;
                 *) _emit_review_refused "$pr_num" "review_records_unknown" ;;
               esac
             fi
@@ -4373,11 +4478,8 @@ PROMPT_EOF
       # No-story prompt: the PR body is the specification; no board field, no
       # assignee, no fix agent. Class auto: a PASS enqueues at the reviewed
       # head. Class approval: a PASS does not enqueue; a person releases it.
-      if [[ -n "$nostory_claude_dir" ]]; then
-        nostory_class_text="Its class is CLAUDE_DIR: it changes \`${nostory_claude_dir}\` (under \`.claude/\` or the \`.claude/tooling\` pointer: what agents run and what they are told). It merges after TWO independent clean reviews of this head; yours is one of them. You never enqueue it."
-        nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
-  do not label or approve the PR: the pipeline enqueues head \`${pr_head_review}\`
-  once two review runs recorded a clean PASS of it."
+      nostory_record_text=""
+      if [[ -n "$nostory_claude_dir" || -n "$nostory_dependency" ]]; then
         nostory_record_text="
 Your verdict is recorded on the host from ONE file. Before the verdict comment,
 write the file \`/review-verdict/verdict.json\` with exactly this JSON (one
@@ -4389,6 +4491,17 @@ For a FAIL write \"verdict\": \"FAIL\" and the number of findings. Write it once
 for the verdict you post. On a WAIT write no file. The PASS comment alone does not
 count: the pipeline reads only this file.
 "
+      fi
+      if [[ -n "$nostory_dependency" ]]; then
+        nostory_class_text="Its class is DEPENDENCY: a pull request from the Dependabot app that changes only dependency manifests (\`go.mod\`, \`go.sum\`, \`package.json\`, \`package-lock.json\`), first \`${nostory_dependency}\`. It merges after ONE clean review of this head: yours. You never enqueue it. Judge the bump: the versions in the diff match the title and body, a manifest and its lock file agree, no dependency is added or removed that the body does not name, and the required checks are green."
+        nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
+  do not label or approve the PR: the pipeline enqueues head \`${pr_head_review}\`
+  once the host recorded your clean PASS of it."
+      elif [[ -n "$nostory_claude_dir" ]]; then
+        nostory_class_text="Its class is CLAUDE_DIR: it changes \`${nostory_claude_dir}\` (under \`.claude/\` or the \`.claude/tooling\` pointer: what agents run and what they are told). It merges after TWO independent clean reviews of this head; yours is one of them. You never enqueue it."
+        nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
+  do not label or approve the PR: the pipeline enqueues head \`${pr_head_review}\`
+  once two review runs recorded a clean PASS of it."
       elif [[ -n "$nostory_approval" ]]; then
         nostory_class_text="Its class is APPROVAL: it changes \`${nostory_approval}\` (under \`.claude/\`, the \`.claude/tooling\` pointer, an ADR, product intent or \`docs/development/\`), which can change what agents run or what the founder decided. Your review is advice to a person; you never enqueue it."
         nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
@@ -4427,8 +4540,9 @@ You are operating as the Acceptance Reviewer agent for CFGMS.
 Your assignment: pr:${pr_num} no-story
 
 This pull request has NO story: no issue, no project item. It changes only the
-\`.claude/tooling\` pointer, files under \`.claude/\`, or \`docs/\` (review-pr refused
-it if it touched anything else). ${nostory_class_text} Read
+\`.claude/tooling\` pointer, files under \`.claude/\`, or \`docs/\`, or (class
+DEPENDENCY, from the Dependabot app only) dependency manifests (review-pr
+refused it if it touched anything else). ${nostory_class_text} Read
 \`${TRUSTED_ROOT}/.claude/agents/acceptance-reviewer.md\` and execute its Phase 1-5
 workflow against the PR currently checked out in this workspace, with the
 differences below. Where they disagree with the agent definition, they win. Use
@@ -4619,13 +4733,13 @@ PROMPT_EOF
     real_path=$(realpath "$clone_dir")
     gh_token=$(gh auth token)
 
-    # Class claude_dir: the host records this review run (review_record.py)
+    # Class claude_dir or dependency: the host records this review run (review_record.py)
     # and gives this container, and no other, a folder for its verdict file.
     # Only <base>/outbox/<run_id> is mounted; the counted records in
     # <base>/runs/ and the pending records are never mounted, and the host
     # writes the counted record itself after this container is gone.
     review_outbox_mount=()
-    if [[ -n "$nostory_claude_dir" ]]; then
+    if [[ -n "$nostory_claude_dir" || -n "$nostory_dependency" ]]; then
       if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" start "$pr_num" "$pr_head_review" 2>/dev/null) \
          || [[ ! "$review_rec" =~ ^(r[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16})\ (/.+)$ ]] \
          || [[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]; then
