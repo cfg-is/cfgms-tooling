@@ -286,14 +286,21 @@ certificate: it is public and not a secret, so a plain file is right for it.
   (`term.py`), so a stop mid-scenario still runs its cleanup: the drift restore
   above, and for `api_read`, `script_run` and `workflow_run` the grant run's `end`
   call and its `run_end` row (one HTTP call, at most 30 s, inside `TimeoutStopSec`).
-  A SIGTERM during that `end` call is noted and ends the cycle after it. `cycle`
+  A SIGTERM during that `end` call is noted and ends the cycle after it, including
+  one handled while the previous SIGTERM handler is put back. The run is ended
+  whenever the run `begin` call returned its ID, also when the stop or an error
+  comes while `run_begin` is recorded. A stop inside `begin` itself, after the
+  controller opened the run but before its ID came back, leaves that run open until
+  the controller ends it (after an hour). `cycle`
   then writes the rows taken so far and exits 1 without a compare.
 - **Cycle budget.** `load_settings` adds every enabled scenario's longest wait
   (`config_push.timeout_seconds + converge_seconds`, `drift.correct_seconds`,
   `script_run.timeout_seconds`, `workflow_run.timeout_seconds`) plus a 300 s margin,
   and refuses a composition whose sum is not below the unit's `TimeoutStartSec`
   (1200 s). The margin is a rough allowance for the reads, uploads and the cell
-  status read, not a measured bound.
+  status read, not a measured bound. `script_run.timeout_seconds` (default 300)
+  accepts 30 to 899 s, the most the budget passes with no other long wait; with
+  other long waits enabled the budget is the binding limit.
 - **Target fence.** Every scenario takes its targets from `fence.py` only. A steward
   is a target only when the composition declares its container, the steward's own
   identity names `load_tenant`, the controller places it in `load_tenant` (one
