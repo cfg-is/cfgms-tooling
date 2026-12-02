@@ -976,7 +976,12 @@ owner that wants to leak.
     `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 600) ago, a container that is
     `restarting`, a container whose start time is in the future (clock
     skew), and each in-flight FSM run between containers that keeps a slot
-    reserved (`runindex.py reserved`). A paused container counts by its
+    reserved (`runindex.py reserved`). A run that has not moved inside the
+    same window (only `lease` and `note` records since) is idle and keeps
+    no reservation: an epic run resumed after a host restart waits for a
+    pull request signal before its owner container starts again, and that
+    start does not ask the gate, so it is counted only once its container
+    runs (the same known limit as `review-pr` below). A paused container counts by its
     start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default
     `CFGMS_AGENT_MEM_MB`, 4096). One memory slot is one burst. An FSM start
     that the gate gives is an in-flight run (or its container) at the next

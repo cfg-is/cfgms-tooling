@@ -34,16 +34,21 @@ Usage:
   runindex.py in-flight-keys
   runindex.py find [--key K] [--item-id I]  unfinished runs for a key / item
   runindex.py reserved [--running-run-ids ID,ID...]
+                                           in-flight runs that hold a capacity
+                                           reservation (see `reserves`)
   runindex.py protected-sessions
   runindex.py gc [--retention-hours H] [--trust-retention-hours H] [--dry-run]
 
 Environment: CFGMS_FSM_RUNS_DIR (runs base), CFGMS_FSM_STALE_SECS (heartbeat
 staleness, default 300), CFGMS_FSM_START_GRACE_SECS (default 120),
-CFGMS_AGENT_SESSIONS_BASE, CFGMS_AGENT_TRUST_BASE.
+CFGMS_AGENT_SESSIONS_BASE, CFGMS_AGENT_TRUST_BASE,
+CFGMS_AGENT_MEM_WARMUP_SECONDS (the idle window of `reserved`, default 600).
 """
 
 import argparse
+import calendar
 import json
+import math
 import os
 import shutil
 import sys
@@ -119,6 +124,61 @@ def container_for(mode, target, epic=None):
     return f"cfg-agent-{target}"
 
 
+def idle_window_secs():
+    """The window of `reserves`: CFGMS_AGENT_MEM_WARMUP_SECONDS, the same
+    setting and the same rule as the memory gate of agent-dispatch.sh (a
+    finite number > 0; any other value uses the default 600)."""
+    raw = os.environ.get("CFGMS_AGENT_MEM_WARMUP_SECONDS")
+    try:
+        v = float(raw)
+    except (TypeError, ValueError):
+        return 600.0
+    return v if math.isfinite(v) and v > 0 else 600.0
+
+
+# state.jsonl records that do not show the run moving: the supervisor writes
+# them while it waits (a lease renewal every 30 min, a warning noted while it
+# polls a pull request, an interrupt). Every other record type, a future one
+# too, is activity: a transition, an owner turn or event, a container or
+# validator start, a slice step, a publish step, a snapshot, a checkpoint.
+PASSIVE_RECORDS = ("lease", "note")
+
+
+def _ts_epoch(ts):
+    """Epoch seconds of a record's `ts` (state.now_iso), or None."""
+    try:
+        return float(calendar.timegm(time.strptime(ts, "%Y-%m-%dT%H:%M:%SZ")))
+    except (TypeError, ValueError, OverflowError):
+        return None
+
+
+def last_moved(recs, created, lock_mtime, now):
+    """When the run last moved: its newest activity record, the creation of
+    its run dir, or the time its supervisor took the run lock (a resume goes on
+    from a state between containers before it records anything). An activity
+    record whose time cannot be read counts as now."""
+    t = max(x for x in (created, lock_mtime) if x is not None)
+    for rec in recs:
+        if rec.get("type") in PASSIVE_RECORDS:
+            continue
+        ts = _ts_epoch(rec.get("ts"))
+        t = max(t, now if ts is None else ts)
+    return t
+
+
+def reserves(r, running_ids=()):
+    """True when an in-flight run holds a capacity reservation (a slot, and in
+    the live memory mode a burst). An in-flight run between containers
+    (PREPARE, SNAPSHOT, SYNC, PUBLISH, ...) starts its next agent or validator
+    without asking the gate again, so it keeps a reservation. A run whose
+    container runs is counted as running instead. A run that has not moved for
+    longer than the window (idle_window_secs) waits for an outside signal (an
+    epic run waits for a pull request signal before it starts its owner
+    container again): it holds no reservation. A run whose state file cannot
+    be read is never idle."""
+    return r["status"] in IN_FLIGHT and r["run_id"] not in running_ids and not r["idle"]
+
+
 def _mtime(path):
     try:
         return path.stat().st_mtime
@@ -140,7 +200,12 @@ def describe(run_id, base=None, now=None):
         params = run.params()
     except (OSError, ValueError):
         params, params_unreadable = {}, True
-    recs = run.records()
+    try:
+        recs = run.records()
+        state_unreadable = False
+    except (OSError, UnicodeDecodeError):
+        # never read as idle (`reserves`), never as done or abandoned
+        recs, state_unreadable = [], True
     state, reason, frm = "PREPARE", "", ""
     refused_deferred = None
     unapproved = None
@@ -170,14 +235,20 @@ def describe(run_id, base=None, now=None):
         status = "live" if (hb is not None and hb < stale_secs()) else "hung"
     elif hb is None and now - created < start_grace_secs():
         status = "starting"
-    elif now - last >= (failed_epic_retention_secs() if params.get("mode") == "epic"
-                        else crashed_ttl_secs()):
+    elif not state_unreadable and now - last >= (failed_epic_retention_secs()
+                                                 if params.get("mode") == "epic"
+                                                 else crashed_ttl_secs()):
+        # An unreadable state file (EACCES, EIO) is never aged into
+        # "abandoned": gc would delete a run nobody could read. It stays
+        # "crashed" until a person looks.
         # An epic run lives for days and its owner's work is in its run dir: a
         # host that was down over a weekend must find it resumable.
         status = "abandoned"
         state, reason = "ABANDONED", "crashed_ttl"
     else:
         status = "crashed"
+    moved = last_moved(recs, created, _mtime(run.p("lock")), now)
+    idle = (not state_unreadable) and now - moved >= idle_window_secs()
     mode = params.get("mode", "")
     target = params.get("target", "")
     return {
@@ -193,6 +264,12 @@ def describe(run_id, base=None, now=None):
         "heartbeat_age": None if hb is None else round(hb, 1),
         "agent_launched": bool(launched), "sessions": len(launched),
         "gates_passed": gates_passed, "created": created, "last_activity": last,
+        # newest activity (last_moved): lease and note records do not count.
+        # idle: nothing moved for longer than CFGMS_AGENT_MEM_WARMUP_SECONDS,
+        # so the run holds no capacity reservation (`reserves`)
+        "last_moved": moved, "idle": idle,
+        # state.jsonl could not be read: state and records are not known
+        "state_unreadable": state_unreadable,
         # when the supervisor recorded the end of the run (ISO, UTC). None while
         # it runs, and for a run that was abandoned with no recorded end
         "ended_at": (ended[-1].get("ts") or None) if ended else None,
@@ -496,7 +573,7 @@ def main(argv=None):
         # the asking run (its own PREPARE capacity gate) is not a reservation
         if os.environ.get("CFGMS_FSM_RUN_ID"):
             running.add(os.environ["CFGMS_FSM_RUN_ID"])
-        print(sum(1 for r in in_flight(list_runs()) if r["run_id"] not in running))
+        print(sum(1 for r in list_runs() if reserves(r, running)))
         return 0
     if a.cmd == "protected-sessions":
         for name in protected_session_dirs(list_runs()):
