@@ -32,6 +32,7 @@ import cell
 import credstore
 import fence
 import grant
+import term
 
 SCRIPT_RUN = "script_run"
 API_READ_OPERATIONS = ("stewards", "steward", "steward_dna")
@@ -60,7 +61,9 @@ KNOWN_EXECUTION = TERMINAL_EXECUTION + ("pending", "running", "paused", "awaitin
 WORKFLOW_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 EXECUTION_ID_RE = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 # features/workflow ParseSemanticVersion: an exact MAJOR.MINOR.PATCH, no "latest".
-WORKFLOW_VERSION_RE = re.compile(r"^\d{1,9}\.\d{1,9}\.\d{1,9}$")
+# No leading zeros: the controller answers the version in canonical form ("1.0.0"),
+# so a configured "01.0.0" could never match an execution.
+WORKFLOW_VERSION_RE = re.compile(r"^(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})\.(0|[1-9]\d{0,8})$")
 
 SECTIONS = {
     "grant": ({"api_url", "credential"}, {"ca_file"}),
@@ -223,16 +226,30 @@ def _with_run(ctx, scenario, body):
         ctx.record(scenario, "run_begin", False, (ctx.clock() - t0) * 1000, str(e))
         return
     ctx.record(scenario, "run_begin", True, (ctx.clock() - t0) * 1000)
-    try:
-        body(client, run_id)
-    finally:
-        t0 = ctx.clock()
+
+    def end():
+        t1 = ctx.clock()
         try:
             client.end(run_id)
             ok, detail = True, ""
         except grant.GrantError as e:
             ok, detail = False, str(e)
-        ctx.record(scenario, "run_end", ok, (ctx.clock() - t0) * 1000, detail)
+        ctx.record(scenario, "run_end", ok, (ctx.clock() - t1) * 1000, detail)
+
+    propagating = False
+    try:
+        body(client, run_id)
+    except Exception:
+        raise   # the run still ends; a SIGTERM noted during the end outranks this error
+    except BaseException:
+        # Terminated (SIGTERM, raised by the driver's sigterm_raises) or KeyboardInterrupt
+        # is already ending the cycle: the run still ends, and this one leaves.
+        propagating = True
+        raise
+    finally:
+        # SIGTERM cannot abort the end call (one HTTP call, grant.HTTP_TIMEOUT_S, well
+        # inside the unit's TimeoutStopSec); one noted during it raises Terminated after.
+        term.cleanup(end, propagating)
 
 
 def _get(ctx, client, run_id, step, suffix, check):
@@ -300,7 +317,8 @@ def scenario_script_run(ctx, stewards, cycle_no):
         why = None
         if status != 201:
             why = client.error_code(status, doc)
-        elif not isinstance(data, dict) or not grant.RUN_ID_RE.match(str(data.get("run_id", ""))):
+        elif not isinstance(data, dict) or not isinstance(data.get("run_id"), str) or \
+                not grant.RUN_ID_RE.match(data["run_id"]):
             why = "malformed-response"
         elif data.get("tenant_id") != tenant:
             why = "tenant-mismatch"
@@ -320,7 +338,8 @@ def scenario_script_run(ctx, stewards, cycle_no):
                 break
             # A failed poll is not the script's result: keep polling until the deadline.
             try:
-                pst, pdoc = client.call("GET", result_path, what="script_run/poll")
+                pst, pdoc = client.call("GET", result_path, what="script_run/poll",
+                                        timeout=deadline - ctx.clock())
             except grant.GrantError as e:
                 last_err = str(e)
                 continue
@@ -328,7 +347,7 @@ def scenario_script_run(ctx, stewards, cycle_no):
             if pst != 200 or not isinstance(pdata, dict):
                 last_err = client.error_code(pst, pdoc)
                 continue
-            rec, state = pdata, str(pdata.get("status", ""))
+            rec, state, last_err = pdata, str(pdata.get("status", "")), ""
             if state in TERMINAL_RUN:
                 break
         ms = (ctx.clock() - t0) * 1000
@@ -354,7 +373,8 @@ def scenario_web_session(ctx, stewards, cycle_no):
 
 def _check_started(data, wr, tenant):
     """Why a workflow start answer is not this cycle's execution, or None."""
-    if not isinstance(data, dict) or not EXECUTION_ID_RE.match(str(data.get("execution_id", ""))):
+    if not isinstance(data, dict) or not isinstance(data.get("execution_id"), str) or \
+            not EXECUTION_ID_RE.match(data["execution_id"]):
         return "malformed-response"
     if data.get("tenant_id") != tenant:
         return "tenant-mismatch"
@@ -398,7 +418,8 @@ def scenario_workflow_run(ctx, stewards, cycle_no):
                 break
             # A failed read is not the workflow's result: keep reading until the deadline.
             try:
-                pst, pdoc = client.call("GET", exec_path, what="workflow_run/poll")
+                pst, pdoc = client.call("GET", exec_path, what="workflow_run/poll",
+                                        timeout=deadline - ctx.clock())
             except grant.GrantError as e:
                 last_err = str(e)
                 continue
@@ -414,6 +435,7 @@ def scenario_workflow_run(ctx, stewards, cycle_no):
             if state not in KNOWN_EXECUTION:
                 state, last_err = "", "unknown-status"
                 continue
+            last_err = ""   # a valid read: an earlier read's error no longer describes the run
             if state in TERMINAL_EXECUTION:
                 break
         ms = (ctx.clock() - t0) * 1000

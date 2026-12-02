@@ -12,6 +12,10 @@ Routes (cfgms develop):
        (routes_automation_reads.go, handlers_automation_reads.go)
   POST /api/v1/automation/runs/{run_id}/scripts        run one library script
        (routes_automation.go, handlers_automation_script_run.go)
+  POST /api/v1/automation/runs/{run_id}/workflows/{name}            start one approved
+       workflow version (handlers_automation_workflow_run.go)
+  GET  /api/v1/automation/runs/{run_id}/executions/{execution_id}   read that execution
+       (same file)
 Every success answers {"data": ...}; every error {"error": {"code", "message"}}
 (features/controller/api/types.go).
 
@@ -151,9 +155,11 @@ class GrantClient:
         code = err.get("code") if isinstance(err, dict) else None
         return code if isinstance(code, str) and CODE_RE.match(code) else f"HTTP_{status}"
 
-    def call(self, method, path, body=None, what=None, guarded=True):
+    def call(self, method, path, body=None, what=None, guarded=True, timeout=None):
         """(status, doc). Raises GrantError when the call could not be made, and
-        fence.Stopped (from the guard) when the kill switch says stop."""
+        fence.Stopped (from the guard) when the kill switch says stop. timeout
+        (seconds) lowers HTTP_TIMEOUT_S for one call, so a poll ends at its deadline;
+        it never raises it."""
         if guarded:
             self.guard.check(what or f"{method} {path}")
         headers = {"Authorization": f"Bearer {self._credential}", "Accept": "application/json"}
@@ -162,7 +168,8 @@ class GrantClient:
             data = json.dumps(body).encode("utf-8")
             headers["Content-Type"] = "application/json"
         try:
-            status, raw = self.transport(method, self.base + path, headers, data, HTTP_TIMEOUT_S)
+            limit = HTTP_TIMEOUT_S if timeout is None else max(1, min(HTTP_TIMEOUT_S, int(timeout)))
+            status, raw = self.transport(method, self.base + path, headers, data, limit)
         except (OSError, ValueError, http.client.HTTPException) as e:
             # URLError, TLS failure, timeout; IncompleteRead, BadStatusLine and
             # RemoteDisconnected from a controller that goes away mid-response.

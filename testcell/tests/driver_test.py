@@ -673,14 +673,15 @@ class ConvergeTests(unittest.TestCase):
     """config_push/converge: after the job, each steward's DNA must show the pushed
     marker file (content, mode, present)."""
 
-    def run_push(self, tmp, dna, converge_seconds=30, status="Status:  completed\n"):
+    def run_push(self, tmp, dna, converge_seconds=30, status="Status:  completed\n", **cp):
         Path(tmp, "rev").write_text("abc1234\n")
         clock = FakeClock()
         handlers = dict(job_handlers([status]))
         cli = FakeCLI(clock, handlers)
         if dna is not None:
             handlers[("steward", "dna")] = lambda args: dna(cli, args)
-        comp = composition(tmp, scenarios=["config_push"], config_push={"converge_seconds": converge_seconds})
+        comp = composition(tmp, scenarios=["config_push"],
+                           config_push=dict({"converge_seconds": converge_seconds}, **cp))
         driver.run_cycle(comp, driver.load_settings(comp), 0, runner=cli, clock=clock,
                          sleep=clock.sleep, rows=ROWS)
         return cli, [r for r in results(tmp) if r["step"] == "converge"]
@@ -807,7 +808,35 @@ class ConvergeTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             _, rows = self.run_push(tmp, dna, converge_seconds=20)
         self.assertEqual([r["ok"] for r in rows], [False, False])
-        self.assertTrue(all(r["detail"].endswith("mode 0600 (want 0644)") for r in rows))
+        self.assertTrue(all(r["detail"].endswith("mode 0600 (want 0644); the latest DNA read failed")
+                            for r in rows), [r["detail"] for r in rows])
+
+    def test_a_known_gap_needs_the_latest_read_to_have_succeeded(self):
+        # The first read shows only the earlier content; every later read fails (a
+        # steward that stopped answering). With converge_known_gap set that is still a
+        # failure, not a not_measured row (item 15).
+        calls = {"n": 0}
+
+        def dna(cli, args):
+            calls["n"] += 1
+            if calls["n"] == 1:
+                stale = dict(uploaded_file_state(cli.uploaded[SID1]), content="older content")
+                return done(0, dna_json([(SID1, stale), (SID2, stale)]))
+            return done(1, json.dumps([{"key": f"h#{sid}", "success": False, "error": "steward not reachable"}
+                                       for sid in (SID1, SID2)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_push(tmp, dna, converge_seconds=20, converge_known_gap="cfg-is/cfgms#6620")
+        self.assertEqual([r.get("state") for r in rows], [None, None], rows)
+        self.assertEqual([r["ok"] for r in rows], [False, False])
+        self.assertTrue(all("content differs; the latest DNA read failed" in r["detail"] for r in rows))
+
+    def test_a_known_gap_with_a_successful_latest_read_is_not_measured(self):
+        def dna(cli, args):
+            stale = dict(uploaded_file_state(cli.uploaded[SID1]), content="older content")
+            return done(0, dna_json([(SID1, stale), (SID2, stale)]))
+        with tempfile.TemporaryDirectory() as tmp:
+            _, rows = self.run_push(tmp, dna, converge_seconds=20, converge_known_gap="cfg-is/cfgms#6620")
+        self.assertEqual([r.get("state") for r in rows], [driver.NOT_MEASURED] * 2, rows)
 
     def test_b1_lagging_dna_without_a_known_gap_is_a_failure_every_steward(self):
         # The product's DNA after an apply holds the pre-Set state: the content of
@@ -947,8 +976,12 @@ class FakePodman:
         self.clock.t += 0.2
         if name not in self.labels:
             raise cell.RuntimeFailure(f"refusing to touch {name}: no label")
-        if self.chmod_fails or (from_mode is not None and self.modes.get(name) != from_mode):
-            raise cell.RuntimeFailure(f"chmod {mode}: {path} is not a regular file; nothing changed")
+        if self.chmod_fails:
+            raise cell.RuntimeFailure("podman exec failed")
+        if from_mode is not None and self.modes.get(name) != from_mode:
+            # The same exception and text as cell.Podman.chmod when find matched nothing.
+            raise cell.NothingChanged(f"chmod {mode}: {path} is not a regular file at mode {from_mode}; "
+                                      "nothing changed")
         self.modes[name] = mode
         self.timeouts.append(timeout)
         if mode == driver.DRIFT_MODE:
@@ -1093,7 +1126,37 @@ class DriftTests(unittest.TestCase):
         rows = self.drift_rows(rec)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0][:2], ("inject", False))
-        self.assertIn("nothing changed; not restored:", rows[0][2])
+        self.assertIn("at mode 644; nothing changed", rows[0][2])
+        self.assertTrue(rows[0][2].endswith("the drift did not take effect; nothing to restore"), rows[0][2])
+
+    def test_an_inject_that_timed_out_before_the_chmod_ran_has_nothing_to_restore(self):
+        class NeverRan(FakePodman):
+            def chmod(self, name, mode, path, from_mode=None, timeout=30):
+                if mode == driver.DRIFT_MODE:
+                    self.calls.append(("chmod", name, mode, path, from_mode))
+                    raise cell.RuntimeFailure("podman exec timed out after 30s")   # find never ran
+                return super().chmod(name, mode, path, from_mode=from_mode, timeout=timeout)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rev").write_text("abc1234\n")
+            comp = composition(tmp, scenarios=["config_push", "drift"],
+                               config_push={"converge_interval": "60s"}, drift={"correct_seconds": 90})
+            settings = driver.load_settings(comp)
+            clock = FakeClock()
+            pod = NeverRan(clock, correct_after=None)
+            rec = driver.BufferedRecorder(settings["results_dir"])
+            driver.run_cycle(comp, settings, 0, runner=FakeCLI(clock, dict(job_handlers(["Status:  completed\n"]))),
+                             clock=clock, sleep=clock.sleep, rows=ROWS, podman=pod, recorder=rec)
+        self.assertEqual(pod.modes["vsteward-001"], "644")
+        self.assertEqual(self.drift_rows(rec), [
+            ("inject", False, f"{SID1}: podman exec timed out after 30s; "
+                              "the drift did not take effect; nothing to restore")])
+
+    def test_the_restore_after_a_successful_inject_is_unconditional(self):
+        # After our chmod took effect the restore sets the pushed mode whatever the file
+        # is at now (from_mode None): the drift may have been half-corrected meanwhile.
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_drift(tmp, lambda c: FakePodman(c, correct_after=None))
+        self.assertEqual([c[4] for c in self.chmods()], ["644", None])
 
     def test_no_targets_means_no_action_and_no_row(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1334,7 +1397,7 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(calls[-1], ["exec", "vsteward-001", "find", "/var/lib/m", "-maxdepth", "0", "-type", "f",
                                      "-perm", "644", "-exec", "chmod", "600", "{}", ";", "-print"])
         # find printed nothing: not a regular file (or not at the from mode), so nothing changed.
-        with self.assertRaises(cell.RuntimeFailure):
+        with self.assertRaises(cell.NothingChanged):
             cell.Podman(runner=labeled("")).chmod("vsteward-001", "600", "/var/lib/m", from_mode="644")
 
     def test_the_converge_interval_is_pushed_with_the_marker_config(self):
