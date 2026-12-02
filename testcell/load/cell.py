@@ -453,7 +453,7 @@ class Podman:
             if m is not None and (not isinstance(m, str) or not OCTAL_RE.fullmatch(m)):
                 raise RuntimeFailure(f"refusing chmod: {m!r} is not an octal mode")
         self._require_label(name, timeout=timeout)
-        perm =["-perm", from_mode] if from_mode is not None else []
+        perm = ["-perm", from_mode] if from_mode is not None else []
         r = self._run(["exec", name, "find", path, "-maxdepth", "0", "-type", "f", *perm,
                        "-exec", "chmod", mode, "{}", ";", "-print"], timeout=timeout)
         if (r.stdout or "").strip() != path:

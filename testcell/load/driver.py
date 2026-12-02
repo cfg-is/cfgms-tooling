@@ -758,17 +758,26 @@ def sigterm_raises():
         signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
 
 
+class _SigtermNote:
+    hit = False
+
+
 @contextlib.contextmanager
-def sigterm_ignored():
-    """While active, SIGTERM is ignored (a second SIGTERM must not abort the
-    restore); the previous handler is put back afterwards."""
+def sigterm_deferred():
+    """While active, SIGTERM only sets .hit on the yielded note, so it cannot abort
+    the restore; the caller raises Terminated afterwards if .hit is set and none is
+    already propagating. The previous handler is put back afterwards."""
+    note = _SigtermNote()
+
+    def noted(signum, frame):
+        note.hit = True
     try:
-        old = signal.signal(signal.SIGTERM, signal.SIG_IGN)
+        old = signal.signal(signal.SIGTERM, noted)
     except (ValueError, AttributeError, OSError):
-        yield
+        yield note
         return
     try:
-        yield
+        yield note
     finally:
         signal.signal(signal.SIGTERM, signal.SIG_DFL if old is None else old)
 
@@ -834,18 +843,20 @@ def scenario_drift(ctx, stewards, cycle_no):
         except cell.RuntimeFailure as e:
             ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000), f"{sid}: {e}")
             return
-        # From the chmod on, whatever ends this block other than a correction (or a
-        # chmod that reports nothing changed) restores the mode in the finally.
-        ended, t1 = "interrupted", t0
+        # From the chmod on, whatever ends this block other than a correction restores
+        # the mode in the finally. A failed inject chmod restores too: it may have
+        # timed out after changing the mode, and the read before it showed the pushed
+        # mode, so setting that back is safe.
+        ended, t1, injected, propagating = "interrupted", t0, False, False
         try:
             try:
                 rt.chmod(name, DRIFT_MODE, path, from_mode=MARKER_MODE.lstrip("0"))
             except cell.RuntimeFailure as e:
-                ended = None
-                ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000), f"{sid}: {e}")
+                ended = str(e)
                 return
             t1 = ctx.clock()
             ctx.record("drift", "inject", True, int((t1 - t0) * 1000))
+            injected = True
             deadline = t1 + dr["correct_seconds"]
             while True:
                 ctx.sleep(5)
@@ -863,19 +874,27 @@ def scenario_drift(ctx, stewards, cycle_no):
         except Exception as e:  # noqa: BLE001  (one finding: the corrected row below says why)
             ended = f"interrupted by {type(e).__name__}: {e}"
         except BaseException as e:   # Terminated, KeyboardInterrupt: restore, then let it end the cycle
-            ended = f"interrupted by {type(e).__name__}"
+            ended, propagating = f"interrupted by {type(e).__name__}", True
             raise
         finally:
             if ended is not None:
-                with sigterm_ignored():
-                    ms = int((ctx.clock() - t1) * 1000)
+                with sigterm_deferred() as term:
                     try:
                         ctx.check_kill("drift/restore")
                         rt.chmod(name, MARKER_MODE, path, timeout=RESTORE_TIMEOUT_SECONDS)
                         restored = "restored by the driver"
                     except (cell.RuntimeFailure, fence.Stopped, OSError, subprocess.SubprocessError) as e:
                         restored = f"not restored: {e}"
-                    ctx.record("drift", "corrected", False, ms, f"{sid} {ended}; {restored}")
+                    if injected:
+                        ctx.record("drift", "corrected", False, int((ctx.clock() - t1) * 1000),
+                                   f"{sid} {ended}; {restored}")
+                    else:
+                        # The inject itself failed or was interrupted: one inject row, no corrected row.
+                        ctx.record("drift", "inject", False, int((ctx.clock() - t0) * 1000),
+                                   f"{sid}: {ended}; {restored}")
+                if term.hit and not propagating:
+                    # A SIGTERM during the restore still ends the cycle, now that the mode is back.
+                    raise Terminated(f"signal {int(signal.SIGTERM)}")
 
 
 RUNNERS = {"api_reads": scenario_api_reads, "config_push": scenario_config_push, "drift": scenario_drift,

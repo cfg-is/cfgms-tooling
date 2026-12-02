@@ -264,11 +264,15 @@ certificate: it is public and not a secret, so a plain file is right for it.
   mode back after a kill switch check and records why, and whether the restore
   worked, in a failed `drift/corrected` row. On SIGTERM, `cycle` still writes the
   rows taken so far (after the usual deploy check), prints the finding and exits 1
-  without a compare. SIGTERM from the start of the drift chmod on is covered, a second SIGTERM
-  during the restore is ignored, and the restore's podman calls (label check and exec)
-  are bounded at 20 s each, inside the unit's `TimeoutStopSec=90s`. `run` exits 1 on
-  SIGTERM during `drift`. An error during the wait is one failed `drift/corrected`
-  row naming it. The steward's own convergence pass would also correct the
+  without a compare. SIGTERM from the start of the drift chmod on is covered. A
+  SIGTERM during the restore does not abort it: it is noted, and once the mode is
+  back it ends the cycle the same way (unless one is already ending it). The
+  restore's podman calls (label check and exec) are bounded at 20 s each, inside the
+  unit's `TimeoutStopSec=90s`. `run` exits 1 on SIGTERM during `drift`. An error
+  during the wait is one failed `drift/corrected` row naming it. A failed or
+  interrupted drift chmod (a timeout may already have changed the mode) also sets
+  the pushed mode back, and is one failed `drift/inject` row saying why and whether
+  the restore worked. The steward's own convergence pass would also correct the
   mode within one `converge_interval`.
 - **Target fence.** Every scenario takes its targets from `fence.py` only. A steward
   is a target only when the composition declares its container, the steward's own

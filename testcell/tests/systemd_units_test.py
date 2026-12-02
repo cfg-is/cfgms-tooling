@@ -111,10 +111,12 @@ class UnitStructureTests(unittest.TestCase):
         # driver.py: after SIGTERM the drift restore makes two podman calls of up to
         # RESTORE_TIMEOUT_SECONDS each, then the cycle writes its rows.
         u = parse("cfgms-testcell-load.service")
-        self.assertEqual(one(u, "Service", "TimeoutStopSec"), "90s")
-        self.assertEqual(one(u, "Service", "TimeoutStartSec"), "20min")
-        self.assertLess(2 * driver.RESTORE_TIMEOUT_SECONDS + 30, 90)
-        self.assertEqual(driver.UNIT_TIMEOUT_SECONDS, 20 * 60)
+        stop = re.fullmatch(r"([0-9]+)s", one(u, "Service", "TimeoutStopSec"))
+        self.assertIsNotNone(stop, "TimeoutStopSec must be set in seconds")
+        self.assertLess(2 * driver.RESTORE_TIMEOUT_SECONDS + 30, int(stop.group(1)))
+        start = re.fullmatch(r"([0-9]+)min", one(u, "Service", "TimeoutStartSec"))
+        self.assertIsNotNone(start, "TimeoutStartSec must be set in minutes")
+        self.assertEqual(driver.UNIT_TIMEOUT_SECONDS, int(start.group(1)) * 60)
 
     def test_verdicts_are_not_unit_failures(self):
         # driver.py compare: 3 regression, 4 insufficient; 1 and 2 must fail the unit.
