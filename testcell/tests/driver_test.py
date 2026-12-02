@@ -1069,6 +1069,41 @@ class DriftTests(unittest.TestCase):
         self.assertEqual(pod.modes["vsteward-001"], "0644")
         self.assertEqual(self.drift_rows(rec),
                          [("inject", False, f"{SID1}: podman exec timed out after 30s; restored by the driver")])
+        # The restore only acts on the mode our chmod set.
+        self.assertEqual([c[4] for c in pod.calls if c[0] == "chmod"], ["644", driver.DRIFT_MODE])
+
+    def test_a_refused_inject_leaves_a_changed_mode_alone(self):
+        class Moved(FakePodman):
+            def chmod(self, name, mode, path, from_mode=None, timeout=30):
+                if mode == driver.DRIFT_MODE:
+                    self.modes[name] = "640"   # changed by someone between the read and the chmod
+                return super().chmod(name, mode, path, from_mode=from_mode, timeout=timeout)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rev").write_text("abc1234\n")
+            comp = composition(tmp, scenarios=["config_push", "drift"],
+                               config_push={"converge_interval": "60s"}, drift={"correct_seconds": 90})
+            settings = driver.load_settings(comp)
+            clock = FakeClock()
+            cli = FakeCLI(clock, dict(job_handlers(["Status:  completed\n"])))
+            pod = Moved(clock, correct_after=None)
+            rec = driver.BufferedRecorder(settings["results_dir"])
+            driver.run_cycle(comp, settings, 0, runner=cli, clock=clock, sleep=clock.sleep, rows=ROWS,
+                             podman=pod, recorder=rec)
+        self.assertEqual(pod.modes["vsteward-001"], "640")   # not overwritten to 644
+        rows = self.drift_rows(rec)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0][:2], ("inject", False))
+        self.assertIn("nothing changed; not restored:", rows[0][2])
+
+    def test_no_targets_means_no_action_and_no_row(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            comp = composition(tmp, scenarios=["config_push", "drift"], config_push={"converge_interval": "60s"})
+            rec = driver.BufferedRecorder(os.path.join(tmp, "results"))
+            ctx = driver.Context(comp, driver.load_settings(comp), FakeCLI(FakeClock()), FakeClock(),
+                                 lambda s: None, rec, "abc1234")
+            ctx._podman = object()   # any podman call would fail loudly
+            driver.scenario_drift(ctx, [], 0)
+        self.assertEqual(rec.rows, [])
 
     def test_another_error_from_the_inject_chmod_is_one_inject_row(self):
         def broken(mode):

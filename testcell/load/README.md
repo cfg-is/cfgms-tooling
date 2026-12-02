@@ -271,8 +271,10 @@ certificate: it is public and not a secret, so a plain file is right for it.
   unit's `TimeoutStopSec=90s`. `run` exits 1 on SIGTERM during `drift`. An error
   during the wait is one failed `drift/corrected` row naming it. A failed or
   interrupted drift chmod (a timeout may already have changed the mode) also sets
-  the pushed mode back, and is one failed `drift/inject` row saying why and whether
-  the restore worked. The steward's own convergence pass would also correct the
+  the pushed mode back, but only while the file is at `600` (the drift took
+  effect); a file someone else changed meanwhile is left as it is. It is one failed
+  `drift/inject` row saying why and whether the restore worked. With no fenced
+  targets, `drift` does nothing and records nothing. The steward's own convergence pass would also correct the
   mode within one `converge_interval`.
 - **Target fence.** Every scenario takes its targets from `fence.py` only. A steward
   is a target only when the composition declares its container, the steward's own

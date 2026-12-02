@@ -819,6 +819,8 @@ def scenario_drift(ctx, stewards, cycle_no):
     controller side is not measured: the controller's drift and compliance views
     (GET /api/v1/stewards/{id}/compliance) have no controller CLI command."""
     cp, dr = ctx.settings["config_push"], ctx.settings["drift"]
+    if not stewards:
+        return   # the fence contract: no targets, no action and no row (as api_reads)
     sid = stewards[cycle_no % len(stewards)]
     if ctx.converged.get(sid) is not True:
         ctx.record("drift", "inject", False, 0,
@@ -881,7 +883,11 @@ def scenario_drift(ctx, stewards, cycle_no):
                 with sigterm_deferred() as term:
                     try:
                         ctx.check_kill("drift/restore")
-                        rt.chmod(name, MARKER_MODE, path, timeout=RESTORE_TIMEOUT_SECONDS)
+                        # After a failed inject, set the mode back only if our chmod took
+                        # effect (the file is at DRIFT_MODE): a refused inject (the file was
+                        # not at 644 by then) changed nothing, and stays as it is.
+                        rt.chmod(name, MARKER_MODE, path, timeout=RESTORE_TIMEOUT_SECONDS,
+                                 from_mode=None if injected else DRIFT_MODE)
                         restored = "restored by the driver"
                     except (cell.RuntimeFailure, fence.Stopped, OSError, subprocess.SubprocessError) as e:
                         restored = f"not restored: {e}"
