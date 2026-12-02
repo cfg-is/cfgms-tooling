@@ -228,21 +228,41 @@ check_contains "tick-fast emits the FSM run-terminal event" "${out}" \
 mkdir -p "${TMP}/fakebin"
 cat > "${TMP}/fakebin/docker" <<'DOCKEREOF'
 #!/usr/bin/env bash
+# Labels come from `inspect` .Config.Labels (container_label_rows), the form
+# both docker and podman accept; a `ps --format` template is never asked for.
+# Each prints a start time in its own form: docker RFC 3339, podman Go's
+# time.Time String (`2026-12-02 21:54:40.285198244 +0100 CET`).
 case "$1" in
-  ps) printf 'cfg-agent-50\t\ncfg-agent-51\trun-51\ncfg-agent-review-pr-52\t\n' ;;
-  inspect) date -u -d '-200 minutes' +%Y-%m-%dT%H:%M:%SZ ;;
+  ps) [[ "$*" == *" -q"* ]] && printf 'id50\nid51\nid52\n' ;;
+  inspect)
+    case "$3" in
+      *.Config.Labels*) printf '/cfg-agent-50\t\n/cfg-agent-51\trun-51\n/cfg-agent-review-pr-52\t\n' ;;
+      *StartedAt*)
+        if [[ "$(basename "$0")" == podman ]]; then
+          TZ=Europe/Paris date -d '-200 minutes' '+%Y-%m-%d %H:%M:%S.%N %z %Z'
+        else
+          date -u -d '-200 minutes' +%Y-%m-%dT%H:%M:%S.%NZ
+        fi ;;
+      *) exit 125 ;;
+    esac ;;
 esac
 DOCKEREOF
 chmod +x "${TMP}/fakebin/docker"
-bash "${WATCH}" reset >/dev/null
-out="$(PATH="${TMP}/fakebin:${PATH}" PIPELINE_WATCH_SHA_CMD="printf 'sha-x\n'" \
-       PIPELINE_WATCH_FSM_CMD="printf ''" PIPELINE_WATCH_STALL_MIN=90 \
-       bash "${WATCH}" tick-fast 2>&1)"
-check_contains "an unlabelled agent container past the threshold stalls" "${out}" \
-  "EVENT container_stalled name=cfg-agent-50"
-check_not_contains "a run-labelled (FSM) container is not tracked per container" "${out}" "cfg-agent-51"
-check_contains "state lists only unlabelled containers" "$(bash "${WATCH}" state)" \
-  "containers=cfg-agent-50 cfg-agent-review-pr-52"
+cp "${TMP}/fakebin/docker" "${TMP}/fakebin/podman"
+# The same probe under each runtime (the selection is explicit, so the host's
+# own ~/.config/cfgms/container-runtime does not decide which fake is asked).
+for rt in docker podman; do
+  bash "${WATCH}" reset >/dev/null
+  out="$(PATH="${TMP}/fakebin:${PATH}" CFGMS_CONTAINER_RUNTIME="${rt}" \
+         PIPELINE_WATCH_SHA_CMD="printf 'sha-x\n'" \
+         PIPELINE_WATCH_FSM_CMD="printf ''" PIPELINE_WATCH_STALL_MIN=90 \
+         bash "${WATCH}" tick-fast 2>&1)"
+  check_contains "${rt}: an unlabelled agent container past the threshold stalls" "${out}" \
+    "EVENT container_stalled name=cfg-agent-50"
+  check_not_contains "${rt}: a run-labelled (FSM) container is not tracked per container" "${out}" "cfg-agent-51"
+  check_contains "${rt}: state lists only unlabelled containers" "$(bash "${WATCH}" state)" \
+    "containers=cfg-agent-50 cfg-agent-review-pr-52"
+done
 
 # End to end with the real probe (runindex.py rows) over real run dirs.
 bash "${WATCH}" reset >/dev/null

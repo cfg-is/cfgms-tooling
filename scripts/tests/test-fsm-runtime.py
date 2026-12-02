@@ -10,11 +10,16 @@ scripts/lib/container-runtime.sh).
   * the image secret scan runs the selected program WITHOUT the keep-id
     options (it must read the scan folder as the container's root);
   * the shell twin selects the same program from the same inputs, and its
-    `docker` function and CFGMS_CONTAINER_RUN array carry the same options.
+    `docker` function and CFGMS_CONTAINER_RUN array carry the same options;
+  * labels and times read the same under both runtimes: container_label_rows
+    (one or several labels, list-running / list-exited), container_time_epoch
+    (real docker and podman `inspect` times), and no script uses the
+    docker-only `.Label` template or `date -d` on a container time.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-runtime.py
 """
 import os
+import re
 import shutil
 import stat
 import subprocess
@@ -163,6 +168,161 @@ class TestRunArgs(Case):
             p = self.shell('docker build -t img -f Dockerfile . >/dev/null')
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(self.calls(), [f"{rt} build{extra} -t img -f Dockerfile ."])
+
+    def _fake_label_runtime(self, name):
+        # ps -q lists two ids; inspect answers like the real program: docker
+        # prefixes the name with "/", podman does not. Any other template
+        # (the docker-only .Label form) fails, as podman's does.
+        slash = "/" if name == "docker" else ""
+        p = self.bin / name
+        script = (
+            '#!/bin/sh\necho "NAME $*" >> "LOG"\n'
+            'case "$1" in\n'
+            '  ps) echo id-a; echo id-b ;;\n'
+            '  inspect) case "$3" in\n'
+            '    *".Config.Labels \\"run_id\\""*) printf "SLASHa\\trun-1\\nSLASHb\\t\\n" ;;\n'
+            '    *) echo "template error" >&2; exit 125 ;; esac ;;\n'
+            'esac\n')
+        p.write_text(script.replace("NAME", name).replace("LOG", str(self.log))
+                     .replace("SLASH", slash))
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+    def test_container_label_rows_works_on_both_runtimes(self):
+        for rt in ("docker", "podman"):
+            self.log.unlink(missing_ok=True)
+            self.select(rt)
+            self._fake_label_runtime(rt)
+            p = self.shell('container_label_rows run_id --filter label=cfg-agent=true')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout, "a\trun-1\nb\t\n")
+            self.assertEqual(self.calls()[0], f"{rt} ps -q --filter label=cfg-agent=true")
+            self.assertTrue(self.calls()[1].startswith(f"{rt} inspect --format"), self.calls())
+            self.assertTrue(self.calls()[1].endswith(" id-a id-b"), self.calls())
+
+    def test_container_label_rows_no_containers_and_bad_label(self):
+        self.select("podman")
+        empty = self.bin / "podman"
+        empty.write_text('#!/bin/sh\necho "podman $*" >> "%s"\n' % self.log)
+        p = self.shell('container_label_rows run_id --filter name=x')
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+        self.assertEqual(self.calls(), ["podman ps -q --filter name=x"])  # no inspect
+        p = self.shell('container_label_rows \'x"}}{{.Name\'')
+        self.assertEqual(p.returncode, 2)
+
+    def _fake_multi_label_runtime(self, name):
+        # Logs the inspect template on its own line and answers with one row
+        # per id, in the runtime's own name form.
+        slash = "/" if name == "docker" else ""
+        p = self.bin / name
+        script = (
+            '#!/bin/sh\necho "NAME $*" >> "LOG"\n'
+            'case "$1" in\n'
+            '  ps) case "$*" in\n'
+            '    *" -q"*) echo id-a; echo id-b ;;\n'
+            '    *"{{.Names}}"*) printf "a\\tUp 5 minutes\\nb\\tUp 2 hours\\n" ;;\n'
+            '    *) echo "template error" >&2; exit 125 ;; esac ;;\n'
+            '  inspect) case "$3" in\n'
+            '    *".Label "*|*"index .Labels"*) echo "template error" >&2; exit 125 ;;\n'
+            '    *".Config.Labels"*) printf "SLASHa\\t7\\tissue\\tfeature/x\\t\\nSLASHb\\t\\tpr-fix\\t\\t12\\n" ;;\n'
+            '    *) echo "template error" >&2; exit 125 ;; esac ;;\n'
+            'esac\n')
+        p.write_text(script.replace("NAME", name).replace("LOG", str(self.log))
+                     .replace("SLASH", slash))
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+    def test_container_label_rows_reads_several_labels_in_order(self):
+        for rt in ("docker", "podman"):
+            self.log.unlink(missing_ok=True)
+            self.select(rt)
+            self._fake_multi_label_runtime(rt)
+            p = self.shell('container_label_rows issue,mode,branch,pr -a --filter status=exited')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout, "a\t7\tissue\tfeature/x\t\nb\t\tpr-fix\t\t12\n")
+            self.assertEqual(self.calls()[0], f"{rt} ps -q -a --filter status=exited")
+            self.assertIn('--format {{.Name}}\t{{index .Config.Labels "issue"}}\t'
+                          '{{index .Config.Labels "mode"}}\t{{index .Config.Labels "branch"}}\t'
+                          '{{index .Config.Labels "pr"}} id-a id-b', self.calls()[1])
+        for bad in ("issue,", ",issue", "issue,,pr", 'a,x"}}{{.Name'):
+            p = self.shell(f"container_label_rows '{bad}'")
+            self.assertEqual(p.returncode, 2, bad)
+
+    def test_list_running_and_list_exited_on_both_runtimes(self):
+        # Columns as /isoagents documents them: list-running Name, Status,
+        # Issue, Mode, Branch, PR; list-exited Name, Issue, Mode, Branch, PR.
+        dispatch = TESTS.parent / "agent-dispatch.sh"
+        home = self.tmp / "home"
+        home.mkdir()
+        for rt in ("docker", "podman"):
+            self.select(rt)
+            self._fake_multi_label_runtime(rt)
+            env = dict(os.environ, HOME=str(home), CFGMS_NO_TSS_REEXEC="1",
+                       CFGMS_TEST_REPO_ROOT=str(self.tmp), CFGMS_TEST_WORKTREE_BASE=str(self.tmp / "wt"))
+            run = subprocess.run(["bash", str(dispatch), "list-running"],
+                                 capture_output=True, text=True, env=env)
+            self.assertEqual(run.stdout, "a\tUp 5 minutes\t7\tissue\tfeature/x\t\n"
+                                         "b\tUp 2 hours\t\tpr-fix\t\t12\n", (rt, run.stderr))
+            run = subprocess.run(["bash", str(dispatch), "list-exited"],
+                                 capture_output=True, text=True, env=env)
+            self.assertEqual(run.stdout, "a\t7\tissue\tfeature/x\t\nb\t\tpr-fix\t\t12\n", (rt, run.stderr))
+
+    # Real `inspect` output, recorded 2026-12-02 from one container started
+    # under each runtime on the same host (Europe/Paris clock).
+    TIME_SAMPLES = (
+        ("docker StartedAt", "2026-12-02T20:59:40.189750459Z", 1796245180),
+        ("podman StartedAt", "2026-12-02 21:59:40.031239582 +0100 CET", 1796245180),
+        ("docker FinishedAt", "2026-12-02T20:59:50.623402269Z", 1796245190),
+        ("podman FinishedAt", "2026-12-02 21:59:50.108787233 +0100 CET", 1796245190),
+        ("docker image Created", "2026-12-02T04:40:38.735424806+01:00", 1796182838),
+        ("podman image Created", "2026-12-02 14:35:24.833665532 +0000 UTC", 1796222124),
+        ("no fraction, negative offset", "2024-02-29 23:00:00 -0530 -0530", 1709267400),
+        ("Go numeric zone name", "2026-06-01 12:00:00 +0300 +03", 1780304400),
+    )
+    UNREADABLE_TIMES = (
+        "0001-01-01T00:00:00Z",              # docker: never started / finished
+        "0001-01-01 00:00:00 +0000 UTC",     # podman: never started / finished
+        "", "garbage", "2026-12-02", "2026-13-02T00:00:00Z",
+        "2026-12-02T20:59:40",               # no zone: ambiguous
+        "2026-12-02T20:59:40Z; id",
+    )
+
+    def test_container_time_epoch_reads_both_runtimes(self):
+        for desc, s, want in self.TIME_SAMPLES:
+            p = self.shell(f"container_time_epoch '{s}'")
+            self.assertEqual((p.returncode, p.stdout), (0, f"{want}\n"), desc)
+        for s in self.UNREADABLE_TIMES:
+            p = self.shell(f"container_time_epoch '{s}' || echo rc=$?")
+            self.assertEqual(p.stdout, "rc=1\n", s)
+
+    def test_no_script_uses_the_docker_only_label_template(self):
+        # `ps --format '{{.Label "x"}}'` fails under podman; callers hid the
+        # error and saw no containers (pipeline-watch missed review exits).
+        # The escaped form inside a double-quoted template counts too.
+        root = TESTS.parent.parent
+        pattern = re.compile(r'\.Label\s*\\?"')
+        hits = []
+        for path in list((root / "scripts").rglob("*.sh")) + list((root / "scripts").rglob("*.py")) \
+                + list((root / "devcontainer").rglob("*.sh")):
+            if "tests" in path.parts:
+                continue
+            for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                if pattern.search(line):
+                    hits.append(f"{path.relative_to(root)}:{n}")
+        self.assertEqual(hits, [])
+
+    def test_no_script_parses_a_container_time_with_date(self):
+        # GNU `date -d` rejects podman's time form; container_time_epoch reads
+        # both. A `date -d` on a .State.*At / .Created value is the old bug.
+        root = TESTS.parent.parent
+        hits = []
+        for path in list((root / "scripts").rglob("*.sh")) + list((root / "devcontainer").rglob("*.sh")):
+            if "tests" in path.parts:
+                continue
+            for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                if line.lstrip().startswith("#"):
+                    continue
+                if re.search(r'\bdate\b[^|;]*\s(-d|--date)\b', line):
+                    hits.append(f"{path.relative_to(root)}:{n}")
+        self.assertEqual(hits, [])
 
     def test_shell_and_python_agree_on_the_agent_uid(self):
         p = self.shell('echo "$CFGMS_AGENT_UID $CFGMS_AGENT_GID"')

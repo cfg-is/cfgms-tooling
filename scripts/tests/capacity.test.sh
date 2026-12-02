@@ -210,10 +210,12 @@ case "$1" in inspect) echo "not-this-checkout" ;; esac
 exit 0
 DOCKER_EOF
 chmod +x "$GH_BIN/docker"
+# The stub is `docker`: pin the runtime so a podman host (the host setting
+# file) does not ask the real podman instead.
 out="$(CFGMS_TEST_DISPATCH="$MOCK" \
        CFGMS_TEST_PIPELINE_HELPER="${SCRIPT_DIR}/mock-pipeline-helper.sh" \
        CFGMS_TEST_WORKTREE_BASE="$TMP/wt" \
-       CFGMS_AGENT_CAPACITY_GATE=off \
+       CFGMS_AGENT_CAPACITY_GATE=off CFGMS_CONTAINER_RUNTIME=docker \
        bash "$PO_ACT" dispatch-fix 4242 2>&1)" || true
 check_not_contains "bypass -> no DEFERRED" "$out" "DISPATCH_FIX_DEFERRED"
 check_contains "bypass -> advanced past the capacity gate to the image gate" "$out" \

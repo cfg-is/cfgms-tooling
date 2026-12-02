@@ -482,8 +482,8 @@ _capacity_compute() {
     container_ids=$(docker ps --filter "label=cfg-agent=true" -q 2>/dev/null | paste -sd, - || true)
     running=$(printf '%s' "$container_ids" | tr ',' '\n' | grep -c . || true)
     docker_root=$(container_runtime_root)
-    running_ids=$(docker ps --filter "label=cfg-agent=true" --format '{{.Label "run_id"}}' 2>/dev/null \
-      | sort -u | paste -sd, - || true)
+    running_ids=$(container_label_rows run_id --filter "label=cfg-agent=true" 2>/dev/null \
+      | cut -f2 | sort -u | paste -sd, - || true)
   else
     running=0
     docker_root=/var/lib/docker
@@ -631,7 +631,8 @@ def parse_started(s):
     # docker: 2026-11-30T11:29:14.675678923Z (RFC 3339, nanoseconds)
     # podman: 2026-11-30 11:29:14.675678923 -0500 EST (Go time.Time String)
     # Returns epoch seconds, or None (unreadable, or the zero time of a
-    # container that never started).
+    # container that never started). The shell twin is container_time_epoch
+    # (lib/container-runtime.sh); keep the two accepting the same forms.
     m = _TS.match((s or "").strip())
     if not m: return None
     y, mo, d, h, mi, se, frac, tz = m.groups()
@@ -3623,8 +3624,16 @@ else:
     ;;
 
   list-running)
-    docker ps --filter "label=cfg-agent=true" \
-      --format "{{.Names}}\t{{.Status}}\t{{.Label \"issue\"}}\t{{.Label \"mode\"}}\t{{.Label \"branch\"}}\t{{.Label \"pr\"}}" 2>/dev/null || true
+    # Name, Status, Issue, Mode, Branch, PR. Labels come through
+    # container_label_rows (the ps `.Label` field is docker-only); the
+    # human status ("Up 5 minutes") is a ps field both runtimes print.
+    lr_status=$(docker ps --filter "label=cfg-agent=true" \
+      --format $'{{.Names}}\t{{.Status}}' 2>/dev/null || true)
+    container_label_rows issue,mode,branch,pr --filter "label=cfg-agent=true" 2>/dev/null \
+      | LR_STATUS="$lr_status" awk -F'\t' -v OFS='\t' '
+          BEGIN { n = split(ENVIRON["LR_STATUS"], rows, "\n")
+                  for (i = 1; i <= n; i++) { split(rows[i], f, "\t"); status[f[1]] = f[2] } }
+          NF { print $1, status[$1], $2, $3, $4, $5 }' || true
     ;;
 
   capacity)
@@ -3652,8 +3661,9 @@ else:
     ;;
 
   list-exited)
-    docker ps -a --filter "label=cfg-agent=true" --filter "status=exited" \
-      --format "{{.Names}}\t{{.Label \"issue\"}}\t{{.Label \"mode\"}}\t{{.Label \"branch\"}}\t{{.Label \"pr\"}}" 2>/dev/null || true
+    # Name, Issue, Mode, Branch, PR.
+    container_label_rows issue,mode,branch,pr -a --filter "label=cfg-agent=true" \
+      --filter "status=exited" 2>/dev/null || true
     ;;
 
   inspect-exit)
@@ -3814,11 +3824,18 @@ PYEOF
       echo "WARN:image:Image cfg-agent:latest not found — run /agent-setup"
       warnings=$((warnings + 1))
     else
-      created_epoch=$(date -d "$created" +%s 2>/dev/null || date -j -f "%Y-%m-%dT%H:%M:%S" "${created%%.*}" +%s 2>/dev/null || echo 0)
-      now_epoch=$(date +%s)
-      age_days=$(( (now_epoch - created_epoch) / 86400 ))
-      echo "INFO:image_age:${age_days} days old (built ${created%%T*})"
-      if [[ $age_days -ge 7 ]]; then
+      # docker prints RFC 3339, podman Go's time form; container_time_epoch
+      # reads both (GNU `date -d` rejects the podman one).
+      if created_epoch=$(container_time_epoch "$created"); then
+        now_epoch=$(date +%s)
+        age_days=$(( (now_epoch - created_epoch) / 86400 ))
+        echo "INFO:image_age:${age_days} days old (built ${created:0:10})"
+      else
+        age_days=""
+        echo "WARN:image_age:cannot read the image build time '${created}'"
+        warnings=$((warnings + 1))
+      fi
+      if [[ -n "$age_days" && $age_days -ge 7 ]]; then
         echo "WARN:image_age:Image is ${age_days} days old — Trivy DB and Go modules may be stale. Run /agent-setup rebuild"
         warnings=$((warnings + 1))
       fi
@@ -5436,8 +5453,13 @@ PY
     while IFS=$'\t' read -r container_name finished_iso labels; do
       [[ -z "$container_name" ]] && continue
 
-      # Convert the FinishedAt ISO timestamp to epoch (or 0 if unparseable).
-      finished_ts=$(date -u -d "$finished_iso" +%s 2>/dev/null || echo 0)
+      # FinishedAt as epoch: docker's RFC 3339 or podman's Go time form. A
+      # time that cannot be read (or the zero time) is unknown, and unknown
+      # is kept: read as 0 it would skip the grace and reap at once.
+      if ! finished_ts=$(container_time_epoch "$finished_iso"); then
+        echo "KEPT:${container_name}:finished_unreadable"
+        continue
+      fi
       if [[ "$finished_ts" -gt "$threshold" ]]; then
         # Too recent — leave it for now (the agent may still be wrapping up
         # final calls or the comment may not be visible to the LLM yet).
@@ -5621,7 +5643,8 @@ PY
 
       running=$(_ledger_docker_inspect '{{.State.Running}}' "$container_name")
       finished_iso=$(_ledger_docker_inspect '{{.State.FinishedAt}}' "$container_name")
-      finished_ts=$(date -u -d "$finished_iso" +%s 2>/dev/null || echo 0)
+      # 0 (unknown: never reaped) when FinishedAt cannot be read.
+      finished_ts=$(container_time_epoch "$finished_iso") || finished_ts=0
 
       cleanup_pr_container_should_reap \
         "$running" "$finished_ts" "$pr_reap_now" "$pr_reap_max_age" || continue
@@ -5749,7 +5772,7 @@ for r in runs:
     while IFS=$'\t' read -r inv_name inv_finished; do
       [[ -z "${inv_name:-}" ]] && continue
       [[ -z "${inv_finished:-}" ]] && continue
-      inv_epoch="$(date -d "$inv_finished" +%s 2>/dev/null)" || continue
+      inv_epoch="$(container_time_epoch "$inv_finished")" || continue
       inv_age_min=$(( ( $(date +%s) - inv_epoch ) / 60 ))
       if (( inv_age_min < inv_grace_min )); then
         continue

@@ -46,8 +46,11 @@ unset CFGMS_FSM_RUN_ID CFGMS_TEST_CAPACITY_RUNNING CFGMS_AGENT_MEM_MODE CFGMS_AG
       CFGMS_AGENT_MEM_CEIL CFGMS_AGENT_REVIEW_RESERVE CFGMS_AGENT_CAPACITY_GATE 2>/dev/null || true
 
 # One fake for both programs. $FAKE_STATE/ids: one container id per line.
-# $FAKE_STATE/inspect: the rows `inspect` prints. FAKE_INSPECT_RC / _SLEEP
-# change its exit code / make it slow. Every call is logged with its name.
+# $FAKE_STATE/inspect: the status|startedAt rows `inspect` prints.
+# $FAKE_STATE/labels: the "<name><TAB><run_id>" rows it prints for the
+# .Config.Labels template (container_label_rows, the FSM run_id listing; no
+# file means no container carries a run_id). FAKE_INSPECT_RC / _SLEEP change
+# the start-time inspect's exit code / make it slow. Every call is logged.
 cat > "$FAKEBIN/fake-runtime" <<'EOF'
 #!/usr/bin/env bash
 prog="$(basename "$0")"
@@ -56,10 +59,15 @@ case "${1:-}" in
   ps)
     case "$*" in
       *" -q"*|*"-q "*|*" -q") cat "$FAKE_STATE/ids" 2>/dev/null ;;
-      *) : ;;            # the run_id label listing: no FSM containers
+      *) echo "fake-runtime: unexpected ps template $*" >&2; exit 99 ;;
     esac ;;
   info) echo "$FAKE_STATE/root" ;;
   inspect)
+    if [[ "$*" == *".Config.Labels"* ]]; then
+      if [[ -s "$FAKE_STATE/labels" ]]; then cat "$FAKE_STATE/labels"
+      else sed 's#.*#/agent\t#' "$FAKE_STATE/ids"; fi
+      exit 0
+    fi
     [[ -n "${FAKE_INSPECT_SLEEP:-}" ]] && sleep "$FAKE_INSPECT_SLEEP"
     cat "$FAKE_STATE/inspect" 2>/dev/null
     exit "${FAKE_INSPECT_RC:-0}" ;;
@@ -86,7 +94,7 @@ FUTURE="$(iso $((NOW + 300)))"       # clock skew
 
 # containers <row>...: each row is "status|startedAt"; ids c1..cN
 containers() {
-  : > "$FAKE_STATE/ids"; : > "$FAKE_STATE/inspect"; : > "$FAKE_STATE/calls"
+  : > "$FAKE_STATE/ids"; : > "$FAKE_STATE/inspect"; : > "$FAKE_STATE/calls"; : > "$FAKE_STATE/labels"
   local i=0 row
   for row in "$@"; do
     i=$((i + 1)); echo "c$i" >> "$FAKE_STATE/ids"; echo "$row" >> "$FAKE_STATE/inspect"
@@ -228,6 +236,23 @@ containers "running|$(iso "$NOW")"
 j="$(cap_json)"
 check "M7: grant 2's new container is warming too" \
   "$(field "$j" memory.warming per_slot.mem)" "(2, 2)"
+# --- M7b: a run whose container is running holds no extra reservation. ---
+# The container carries the run's run_id label; container_label_rows reads it
+# (inspect .Config.Labels) and `reserved --running-run-ids` drops the run, so
+# the run and its container count once, not twice. Both runtimes.
+for rt in docker podman; do
+  containers "running|$OLD"
+  printf '/cfg-agent-1\tstory-1-a\n' > "$FAKE_STATE/labels"
+  j="$(cap_json CFGMS_CONTAINER_RUNTIME="$rt")"
+  check "M7b $rt: the run of a running FSM container reserves nothing" \
+    "$(field "$j" running memory.warming_runs)" "(1, 0)"
+  check_contains "M7b $rt: run_id read through the .Config.Labels inspect" \
+    "$(cat "$FAKE_STATE/calls")" "$rt inspect --format {{.Name}}"
+  : > "$FAKE_STATE/labels"            # the same container without the label
+  j="$(cap_json CFGMS_CONTAINER_RUNTIME="$rt")"
+  check "M7b $rt: without the run_id label the run reserves a slot too" \
+    "$(field "$j" running memory.warming_runs)" "(2, 1)"
+done
 rm -rf "$CFGMS_FSM_RUNS_DIR/story-1-a"
 # The preflight plans with the same slots: 4 raw, reserve 1 -> one owner (2 slots).
 containers
