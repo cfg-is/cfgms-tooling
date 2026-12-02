@@ -97,7 +97,7 @@ probe_containers() {
   while read -r name; do
     [[ -n "${name}" ]] || continue
     started="$(docker inspect -f '{{.State.StartedAt}}' "${name}" 2>/dev/null)" || continue
-    epoch="$(date -d "${started}" +%s 2>/dev/null)" || continue
+    epoch="$(container_time_epoch "${started}")" || continue
     printf '%s\t%s\n' "${name}" "$(( (now - epoch) / 60 ))"
   done < <(container_label_rows run_id --filter name=cfg-agent- 2>/dev/null \
              | awk -F'\t' 'NF && $2 == "" {print $1}' || true)

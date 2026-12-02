@@ -86,19 +86,69 @@ else
 fi
 CFGMS_CONTAINER_RUN=("$CFGMS_CONTAINER_RUNTIME" run "${CFGMS_CONTAINER_RUN_ARGS[@]}")
 
-# container_label_rows LABEL [ps filter args...] prints "<name><TAB><value>"
-# for each running container `ps` selects, where value is the container's
-# LABEL (empty when unset). It reads labels with `inspect` and .Config.Labels,
+# container_label_rows LABEL[,LABEL...] [ps filter args...] prints
+# "<name><TAB><value>[<TAB><value>...]" for each container `ps` selects (pass
+# -a among the ps args for stopped ones too), one value per LABEL in the order
+# given (empty when unset). It reads labels with `inspect` and .Config.Labels,
 # the one form docker and podman both accept: the ps template field `.Label`
 # is docker-only (podman refuses the template, and a caller that hides stderr
 # then sees no containers at all), and `ps --format '{{index .Labels "x"}}'`
 # is podman-only.
 container_label_rows() {
-  local label="$1" ids
+  local labels="$1" ids label fmt="{{.Name}}"
+  local -a list
   shift
-  [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "container_label_rows: bad label name" >&2; return 2; }
+  [[ "$labels" =~ ^[A-Za-z0-9._-]+(,[A-Za-z0-9._-]+)*$ ]] \
+    || { echo "container_label_rows: bad label name" >&2; return 2; }
+  IFS=, read -r -a list <<< "$labels"
+  for label in "${list[@]}"; do
+    fmt+=$'\t'"{{index .Config.Labels \"${label}\"}}"
+  done
   ids=$(docker ps -q "$@") || return 1
   [[ -n "$ids" ]] || return 0
   # shellcheck disable=SC2086  # one container id per word
-  docker inspect --format "{{.Name}}	{{index .Config.Labels \"${label}\"}}" $ids | sed 's#^/##'
+  docker inspect --format "$fmt" $ids | sed 's#^/##'
+}
+
+# container_time_epoch TIME prints TIME as whole epoch seconds (UTC), or
+# returns 1 when it cannot read TIME. TIME is a time as `inspect` prints
+# .State.StartedAt, .State.FinishedAt or .Created:
+#   docker  2026-12-02T20:59:40.189750459Z            RFC 3339: Z or an
+#           2026-12-02T04:40:38.735424806+01:00       offset, fraction optional
+#   podman  2026-12-02 21:59:40.031239582 +0100 CET   Go time.Time String:
+#           2026-12-02 14:35:24.833665532 +0000 UTC   offset, then a zone name
+# GNU `date -d` rejects the podman form, so a caller that used it read every
+# podman time as unreadable. The zero time of a container that never started
+# or never finished (year 0001), and any year before 1970, return 1: a caller
+# treats it as unknown, never as "epoch, therefore ancient". Pure bash, no
+# `date`, so GNU and BSD hosts read the same. The capacity probe's Python
+# parse_started (agent-dispatch.sh) reads the same two forms; it runs inside
+# a Python program and cannot call this function.
+container_time_epoch() {
+  local s="${1:-}" re
+  re='^([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(\.[0-9]+)?[[:space:]]*(Z|[+-][0-9]{2}:?[0-9]{2})([[:space:]]+[A-Za-z+-][A-Za-z0-9+-]*)?[[:space:]]*$'
+  [[ "$s" =~ $re ]] || return 1
+  local y=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]}))
+  local hh=$((10#${BASH_REMATCH[4]})) mi=$((10#${BASH_REMATCH[5]})) ss=$((10#${BASH_REMATCH[6]}))
+  local tz="${BASH_REMATCH[8]}"
+  (( y >= 1970 && m >= 1 && m <= 12 && d >= 1 && d <= 31 && hh < 24 && mi < 60 && ss <= 60 )) \
+    || return 1
+  # Days since 1970-01-01 of a Gregorian date (H. Hinnant's days_from_civil;
+  # y >= 1970, so every division is of a non-negative number).
+  local yy era yoe doy doe days epoch
+  yy=$(( m <= 2 ? y - 1 : y ))
+  era=$(( yy / 400 ))
+  yoe=$(( yy - era * 400 ))
+  doy=$(( (153 * (m > 2 ? m - 3 : m + 9) + 2) / 5 + d - 1 ))
+  doe=$(( yoe * 365 + yoe / 4 - yoe / 100 + doy ))
+  days=$(( era * 146097 + doe - 719468 ))
+  epoch=$(( days * 86400 + hh * 3600 + mi * 60 + ss ))
+  if [[ "$tz" != "Z" ]]; then
+    local sign="${tz:0:1}" off="${tz:1}"
+    off="${off/:/}"
+    off=$(( 10#${off:0:2} * 3600 + 10#${off:2:2} * 60 ))
+    # +0100 is one hour ahead of UTC: subtract it to get UTC.
+    if [[ "$sign" == "+" ]]; then epoch=$(( epoch - off )); else epoch=$(( epoch + off )); fi
+  fi
+  printf '%s\n' "$epoch"
 }

@@ -230,12 +230,19 @@ cat > "${TMP}/fakebin/docker" <<'DOCKEREOF'
 #!/usr/bin/env bash
 # Labels come from `inspect` .Config.Labels (container_label_rows), the form
 # both docker and podman accept; a `ps --format` template is never asked for.
+# Each prints a start time in its own form: docker RFC 3339, podman Go's
+# time.Time String (`2026-12-02 21:54:40.285198244 +0100 CET`).
 case "$1" in
   ps) [[ "$*" == *" -q"* ]] && printf 'id50\nid51\nid52\n' ;;
   inspect)
     case "$3" in
       *.Config.Labels*) printf '/cfg-agent-50\t\n/cfg-agent-51\trun-51\n/cfg-agent-review-pr-52\t\n' ;;
-      *StartedAt*) date -u -d '-200 minutes' +%Y-%m-%dT%H:%M:%SZ ;;
+      *StartedAt*)
+        if [[ "$(basename "$0")" == podman ]]; then
+          TZ=Europe/Paris date -d '-200 minutes' '+%Y-%m-%d %H:%M:%S.%N %z %Z'
+        else
+          date -u -d '-200 minutes' +%Y-%m-%dT%H:%M:%S.%NZ
+        fi ;;
       *) exit 125 ;;
     esac ;;
 esac

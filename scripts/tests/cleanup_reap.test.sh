@@ -329,5 +329,77 @@ decides "kept-by-gate clone (modified tracked) also kept by the orphan pass" sto
 decides "kept-by-gate clone (unpushed commit) also kept by the orphan pass"  story-603 "" "keep dirty"
 decides "clean/pushed clone is reapable by the orphan pass instead"         story-604 "" "reap story 604"
 
+printf '\n== cleanup-stale-reviews keeps its 30-minute grace under both runtimes ==\n'
+# docker prints FinishedAt as RFC 3339; podman as Go's time.Time String
+# ("2026-12-02 21:59:50.108787233 +0100 CET"), which GNU `date -d` rejects.
+# Read through `date -d`, a podman time became 0, so a review container that
+# exited a minute ago was reaped at once with no grace. A zero FinishedAt
+# (year 0001) is unknown and kept, never "epoch, therefore ancient".
+SR="${TEST_TMP}/stale-reviews"
+mkdir -p "${SR}/bin" "${SR}/home"
+cat > "${SR}/bin/docker" <<'SREOF'
+#!/usr/bin/env bash
+prog="$(basename "$0")"
+echo "$prog $*" >> "$SR_LOG"
+when() {   # when <minutes ago>: a FinishedAt in this runtime's own form
+  if [[ "$prog" == podman ]]; then
+    TZ=Europe/Paris date -d "-$1 minutes" '+%Y-%m-%d %H:%M:%S.%N %z %Z'
+  else
+    date -u -d "-$1 minutes" '+%Y-%m-%dT%H:%M:%S.%NZ'
+  fi
+}
+case "$1" in
+  ps) printf 'cfg-agent-review-pr-701\ncfg-agent-review-pr-702\ncfg-agent-review-pr-703\n' ;;
+  inspect)
+    case "$3" in
+      '{{.State.FinishedAt}}')
+        case "$4" in
+          *-701) when 1 ;;
+          *-702) when 120 ;;
+          *-703) if [[ "$prog" == podman ]]; then echo '0001-01-01 00:00:00 +0000 UTC'
+                 else echo '0001-01-01T00:00:00Z'; fi ;;
+        esac ;;
+      '{{.State.ExitCode}}') echo 0 ;;
+      *Config.Labels*) echo "mode=review,pr=${4##*-}," ;;
+      *) exit 125 ;;
+    esac ;;
+  cp) exit 1 ;;
+  rm) exit 0 ;;
+  *) exit 125 ;;
+esac
+SREOF
+chmod +x "${SR}/bin/docker"
+cp "${SR}/bin/docker" "${SR}/bin/podman"
+for rt in docker podman; do
+  export SR_LOG="${SR}/${rt}.log"
+  : > "$SR_LOG"
+  out="$(PATH="${SR}/bin:$PATH" HOME="${SR}/home" CFGMS_CONTAINER_RUNTIME="$rt" \
+         CFGMS_NO_TSS_REEXEC=1 CFGMS_TEST_REPO_ROOT="$SR" CFGMS_TEST_WORKTREE_BASE="${SR}/wt" \
+         CFGMS_TEST_CRED_BASE="${SR}/cred" CFGMS_AGENT_LEDGER_DIR="${SR}/ledger-${rt}" \
+         bash "$DISPATCH" cleanup-stale-reviews 2>&1)"
+  rms="$(grep "^${rt} rm " "$SR_LOG" || true)"
+  if [[ "$out" != *"STALE:cfg-agent-review-pr-701"* && "$rms" != *"review-pr-701"* ]]; then
+    ok "${rt}: a review that exited 1 minute ago is kept (grace)"
+  else
+    bad "${rt}: a review that exited 1 minute ago is kept (grace)" "out=${out} rm=${rms}"
+  fi
+  if [[ "$out" == *"STALE:cfg-agent-review-pr-702"* && "$rms" == *"rm -f cfg-agent-review-pr-702"* ]]; then
+    ok "${rt}: a review that exited 2 hours ago is reaped"
+  else
+    bad "${rt}: a review that exited 2 hours ago is reaped" "out=${out} rm=${rms}"
+  fi
+  if [[ "$out" == *"KEPT:cfg-agent-review-pr-703:finished_unreadable"* && "$rms" != *"review-pr-703"* ]]; then
+    ok "${rt}: a zero FinishedAt is unknown and kept"
+  else
+    bad "${rt}: a zero FinishedAt is unknown and kept" "out=${out} rm=${rms}"
+  fi
+  if [[ "$out" == *"CLEANUP_STALE_REVIEWS_DONE:cleaned=1"* ]]; then
+    ok "${rt}: exactly one review reaped"
+  else
+    bad "${rt}: exactly one review reaped" "out=${out}"
+  fi
+done
+unset SR_LOG
+
 printf '\n%d/%d checks passed, %d failed\n' "$((ran - fail))" "$ran" "$fail"
 [[ $fail -eq 0 ]]

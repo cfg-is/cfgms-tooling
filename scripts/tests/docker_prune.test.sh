@@ -36,6 +36,7 @@ esac
 exit 0
 SHIM
 chmod +x "$TMP/bin/docker"
+cp "$TMP/bin/docker" "$TMP/bin/podman"   # a leak to podman lands in the shim too
 
 # Source only the prune functions so no subcommand dispatch runs.
 FUNCS="$(sed -n '/^_docker_prune_age()/,/^# gate_image_staleness_for_launch/p' "$DISPATCH" | sed '$d')"
@@ -47,7 +48,9 @@ run_prune() {
   # run_prune <disk-frac> [extra env...] — prints stdout; log in $DOCKER_LOG
   local frac="$1"; shift
   : > "$TMP/docker.log"
-  env PATH="$TMP/bin:$PATH" DOCKER_LOG="$TMP/docker.log" \
+  # The shim is `docker`: pin the runtime, or on a podman host (the host
+  # setting file) the prunes run against the real podman store.
+  env PATH="$TMP/bin:$PATH" DOCKER_LOG="$TMP/docker.log" CFGMS_CONTAINER_RUNTIME=docker \
     CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC="$frac" IMAGE_REBUILD_LOCK="$TMP/rebuild.lock" "$@" \
     bash -c "set -euo pipefail; _image_rebuild_write_holder() { :; }; ${FUNCS}"$'\n_docker_prune_reclaim'
 }

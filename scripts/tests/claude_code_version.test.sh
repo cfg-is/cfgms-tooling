@@ -288,7 +288,7 @@ if [[ "$1" == "inspect" ]]; then
     case "$arg" in
       *cfgms.claude_code_version*) printf '%s\n' "${STUB_CLAUDE_CODE_LABEL-}"; exit 0 ;;
       *cfgms.build_inputs_hash*)   printf '%s\n' "stub-inputs-hash"; exit 0 ;;
-      *.Created*)                  printf '%s\n' "2026-01-01T00:00:00Z"; exit 0 ;;
+      *.Created*)                  printf '%s\n' "${STUB_CREATED-2026-01-01T00:00:00Z}"; exit 0 ;;
     esac
   done
 fi
@@ -309,6 +309,10 @@ chmod +x "${STUB_BIN}/docker" "${STUB_BIN}/claude"
 run_health_check() {  # run_health_check — stdout of a hermetic health-check run
   (
     unset -f docker curl
+    # The stub stands in for docker. Sourcing the dispatcher above exported
+    # the host's runtime selection, which on a podman host would send these
+    # calls to the real podman.
+    CFGMS_CONTAINER_RUNTIME=docker \
     HOME="${SANDBOX}/fake-home" \
     PATH="${STUB_BIN}:${PATH}" \
     CFGMS_TEST_REPO_ROOT="$FIXTURE_REPO" \
@@ -334,6 +338,20 @@ check_contains "health-check (no label): reports 'unknown', not an empty value" 
 # (WARN:image_inputs_stale already covers a stale .claude/tooling/devcontainer tree).
 check_not_contains "health-check (no label): does not warn on a missing label" "$hc2_out" \
   "WARN:claude_code_version"
+
+# T8b: the image age reads podman's .Created form (Go time.Time String), which
+# GNU `date -d` rejects: read as 0 it reported a fresh image ~20000 days old.
+printf '\n== health-check: image age under both runtimes'"'"' time forms ==\n'
+hc_pod_out=$(STUB_CREATED="$(TZ=Europe/Paris date '+%Y-%m-%d %H:%M:%S.%N %z %Z')" \
+             STUB_CLAUDE_CODE_LABEL="2.1.286" run_health_check) || true
+check_contains "health-check (podman Created, today): 0 days old" "$hc_pod_out" "INFO:image_age:0 days old"
+check_not_contains "health-check (podman Created, today): no stale warning" "$hc_pod_out" "WARN:image_age"
+hc_dock_out=$(STUB_CREATED="$(date -u -d '-10 days' '+%Y-%m-%dT%H:%M:%S.%NZ')" \
+              STUB_CLAUDE_CODE_LABEL="2.1.286" run_health_check) || true
+check_contains "health-check (docker Created, 10 days): 10 days old" "$hc_dock_out" "INFO:image_age:10 days old"
+check_contains "health-check (docker Created, 10 days): warns stale" "$hc_dock_out" "WARN:image_age:Image is 10 days old"
+hc_bad_out=$(STUB_CREATED="not a time" STUB_CLAUDE_CODE_LABEL="2.1.286" run_health_check) || true
+check_contains "health-check (unreadable Created): says so" "$hc_bad_out" "WARN:image_age:cannot read the image build time"
 
 # T9: `cfg version` prints to stderr. health-check must read it, not report
 # "unknown" (and a false WARN:cfg_version) for a working binary.
