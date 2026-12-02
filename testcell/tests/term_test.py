@@ -71,6 +71,28 @@ class CleanupTests(unittest.TestCase):
                 term.cleanup(lambda: done.append("end"), propagating=False)
         self.assertEqual(done, ["end"])
 
+    def test_a_sigterm_handled_while_the_deferral_is_removed_is_not_lost(self):
+        # The signal is pending when the deferral's handler is put back: the noting
+        # handler runs during that signal.signal call, after work() returned. It must
+        # still end the cycle with Terminated.
+        real = term.signal.signal
+        fired = []
+
+        def restoring(signum, handler):
+            current = signal.getsignal(signum)
+            if not fired and getattr(current, "__name__", "") == "noted" and handler is not current:
+                fired.append(True)
+                current(signum, None)
+            return real(signum, handler)
+        term.signal.signal = restoring
+        self.addCleanup(setattr, term.signal, "signal", real)
+        done = []
+        with term.sigterm_raises():
+            with self.assertRaises(term.Terminated):
+                term.cleanup(lambda: done.append("end"), propagating=False)
+        self.assertEqual(done, ["end"])
+        self.assertEqual(fired, [True])
+
     def test_a_noted_sigterm_survives_an_error_in_the_cleanup(self):
         # The row could not be written (OSError) after a SIGTERM was noted: the cycle
         # still ends with Terminated, the error chained as its cause.

@@ -786,6 +786,19 @@ class ScenarioTests(Base):
         with self.assertRaises(cell.CompositionError):
             driver.load_settings(comp)
 
+    def test_script_run_timeout_range_ends_where_the_cycle_budget_does(self):
+        # The per-field maximum is the most the budget passes with script_run alone,
+        # so a value in the documented range is never refused by the budget alone.
+        self.assertEqual(driver.scenarios.SCRIPT_RUN_TIMEOUT_MAX,
+                         driver.UNIT_TIMEOUT_SECONDS - driver.CYCLE_MARGIN_SECONDS - 1)
+        sr = {"script_id": "p", "version": "1.0.0"}
+        top = driver.load_settings(grant_comp(self.tmp, ["script_run"],
+                                              script_run={**sr, "timeout_seconds": 899}))
+        self.assertEqual(top["script_run"]["timeout_seconds"], 899)
+        with self.assertRaises(cell.CompositionError) as cm:
+            driver.load_settings(grant_comp(self.tmp, ["script_run"], script_run={**sr, "timeout_seconds": 900}))
+        self.assertIn("load.script_run.timeout_seconds must be an integer from 30 to 899", str(cm.exception))
+
     def test_steps_recorded_only_on_failure_are_exempt_from_the_missing_step_rule(self):
         for step in ("cell/targets", "cell/kill_switch", "cell/no_targets"):
             self.assertIn(step, driver.FAILURE_ONLY_STEPS)
@@ -988,6 +1001,76 @@ class WorkflowRunTests(Base):
         self.assertTrue(rows[-1]["ok"])
         self.assertIn(f"/api/v1/automation/runs/{RUN}/end", ctl.paths("POST"))
 
+    # -- follow-ups from the review of PR 122 --------------------------------------
+
+    def begin_hook(self, on_clock):
+        """A transport that notes the run begin, and a clock that calls on_clock() the
+        first time it is read after the begin request went out (the run_begin timing)."""
+        ctl = WorkflowController()
+        transport = self.with_server(ctl)
+        seen = {"begin": False, "fired": False}
+
+        def wrapped(method, url, headers, body, timeout):
+            out = transport(method, url, headers, body, timeout)
+            if method == "POST" and url.endswith("/api/v1/automation/runs"):
+                seen["begin"] = True
+            return out
+
+        class HookClock(type(self.clock)):
+            def __call__(clk):
+                if seen["begin"] and not seen["fired"]:
+                    seen["fired"] = True
+                    on_clock()
+                return super().__call__()
+        self.clock = HookClock()
+        return ctl, wrapped, seen
+
+    def test_sigterm_while_run_begin_is_recorded_still_ends_the_run(self):
+        ctl, transport, seen = self.begin_hook(self.deliver_sigterm)
+        with self.assertRaises(driver.Terminated):
+            self.cycle(self.comp(), transport=transport)
+        self.assertTrue(seen["fired"])
+        self.assertIn(f"/api/v1/automation/runs/{RUN}/end", ctl.paths("POST"))
+        rows = results(self.tmp)
+        self.assertEqual(steps(rows), ["workflow_run/run_end"])
+        self.assertTrue(rows[-1]["ok"])
+
+    def test_an_error_while_run_begin_is_recorded_still_ends_the_run(self):
+        def fail():
+            raise OSError("results disk full")
+        ctl, transport, seen = self.begin_hook(fail)
+        self.cycle(self.comp(), transport=transport)   # the driver records it as workflow_run/error
+        self.assertTrue(seen["fired"])
+        self.assertIn(f"/api/v1/automation/runs/{RUN}/end", ctl.paths("POST"))
+        self.assertIn("workflow_run/run_end", steps(results(self.tmp)))
+
+    def test_a_refused_begin_ends_no_run(self):
+        ctl = WorkflowController()
+        orig = ctl.handle
+
+        def handle(method, path, headers, body):
+            if method == "POST" and path == "/api/v1/automation/runs":
+                return 403, {"error": {"code": "FORBIDDEN"}}
+            return orig(method, path, headers, body)
+        ctl.handle = handle
+        rows = self.run_wf(ctl)
+        self.assertEqual([(r["step"], r["ok"]) for r in rows], [("run_begin", False)])
+        self.assertFalse(any(p.endswith("/end") for p in ctl.paths("POST")))
+
+    def test_sigterm_inside_begin_ends_no_run(self):
+        # No run ID came back, so there is nothing to end and no run_end row.
+        ctl = WorkflowController()
+        transport = self.with_server(ctl)
+
+        def wrapped(method, url, headers, body, timeout):
+            if method == "POST" and url.endswith("/api/v1/automation/runs"):
+                self.deliver_sigterm()
+            return transport(method, url, headers, body, timeout)
+        with self.assertRaises(driver.Terminated):
+            self.cycle(self.comp(), transport=wrapped)
+        self.assertFalse(any(p.endswith("/end") for p in ctl.paths("POST")))
+        self.assertEqual(steps(results(self.tmp)), [])
+
     def test_an_interrupt_during_the_poll_is_the_exception_that_leaves(self):
         # KeyboardInterrupt is already ending the cycle: a SIGTERM during the run end
         # must not replace it, and the run still ends.
@@ -1018,12 +1101,13 @@ class WorkflowRunTests(Base):
 
     def test_the_cycle_budget_counts_the_script_timeout(self):
         over = {"grant": {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}},
-                "script_run": {"script_id": "load-probe", "version": "1.0.0", "timeout_seconds": 900}}
+                "script_run": {"script_id": "load-probe", "version": "1.0.0", "timeout_seconds": 899}}
+        driver.load_settings(grant_comp(self.tmp, ["script_run"], **over))   # 899 + 300 = 1199
+        # With config_push (300 + 120) also enabled, the same 899 s is over the budget.
         with self.assertRaises(cell.CompositionError) as cm:
-            driver.load_settings(grant_comp(self.tmp, ["script_run"], **over))
-        self.assertIn("load.script_run.timeout_seconds 900 s", str(cm.exception))
-        over["script_run"]["timeout_seconds"] = 899       # 899 + 300 = 1199
-        driver.load_settings(grant_comp(self.tmp, ["script_run"], **over))
+            driver.load_settings(grant_comp(self.tmp, ["config_push", "script_run"], **over))
+        self.assertIn("load.script_run.timeout_seconds 899 s", str(cm.exception))
+        self.assertIn("TimeoutStartSec", str(cm.exception))
 
     def start_answer(self, **data):
         """A controller whose start answer has these data fields replaced."""

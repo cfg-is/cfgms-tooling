@@ -35,6 +35,11 @@ import grant
 import term
 
 SCRIPT_RUN = "script_run"
+# The longest script_run.timeout_seconds the cycle budget can pass with no other long
+# wait enabled: driver.UNIT_TIMEOUT_SECONDS - driver.CYCLE_MARGIN_SECONDS - 1 (a test
+# pins the two). With other long waits enabled, the budget in driver.load_settings is
+# the binding limit.
+SCRIPT_RUN_TIMEOUT_MAX = 899
 API_READ_OPERATIONS = ("stewards", "steward", "steward_dna")
 TERMINAL_RUN = ("completed", "failed", "cancelled")   # features/controller/run/run.go RunStatus
 POLL_EVERY_S = 5
@@ -176,10 +181,13 @@ def load_settings(raw, comp, enabled):
                 and len(v) <= PARAM_VALUE_MAX for k, v in params.items()):
             _err("load.script_run.params must map parameter names to literal strings")
         timeout = sr.get("timeout_seconds", 300)
-        if not isinstance(timeout, int) or isinstance(timeout, bool) or not 30 <= timeout <= 1800:
-            # A run's results are readable only under the grant run that started it,
-            # and the controller ends a grant run after an hour.
-            _err("load.script_run.timeout_seconds must be an integer from 30 to 1800")
+        if not isinstance(timeout, int) or isinstance(timeout, bool) or \
+                not 30 <= timeout <= SCRIPT_RUN_TIMEOUT_MAX:
+            # The upper end is what the cycle budget allows alone (see
+            # SCRIPT_RUN_TIMEOUT_MAX); it is also well inside the hour after which the
+            # controller ends a grant run, the only run whose results it may read.
+            _err(f"load.script_run.timeout_seconds must be an integer from 30 to {SCRIPT_RUN_TIMEOUT_MAX} "
+                 "(with other long waits enabled, the cycle budget is lower)")
         s[SCRIPT_RUN] = {"script_id": sr["script_id"], "version": sr["version"],
                          "params": dict(params), "timeout_seconds": timeout}
     elif SCRIPT_RUN in enabled:
@@ -217,20 +225,20 @@ def _data(doc):
 
 def _with_run(ctx, scenario, body):
     """Begin a grant run, call body(client, run_id), and always end the run. Records
-    <scenario>/run_begin and, once a run was opened, <scenario>/run_end."""
+    <scenario>/run_begin and, once a run was opened, <scenario>/run_end.
+
+    The try opens before begin(), so an exception or SIGTERM after begin() returned
+    (while run_begin is recorded, or before body starts) still ends the run. The run is
+    ended only when begin() returned its ID: a SIGTERM inside begin(), after the
+    controller opened the run but before the ID came back, leaves that run open until
+    the controller ends it (after an hour)."""
     client = grant.open_client(ctx)
-    t0 = ctx.clock()
-    try:
-        run_id = client.begin()
-    except grant.GrantError as e:
-        ctx.record(scenario, "run_begin", False, (ctx.clock() - t0) * 1000, str(e))
-        return
-    ctx.record(scenario, "run_begin", True, (ctx.clock() - t0) * 1000)
+    opened = {}
 
     def end():
         t1 = ctx.clock()
         try:
-            client.end(run_id)
+            client.end(opened["run_id"])
             ok, detail = True, ""
         except grant.GrantError as e:
             ok, detail = False, str(e)
@@ -238,7 +246,14 @@ def _with_run(ctx, scenario, body):
 
     propagating = False
     try:
-        body(client, run_id)
+        t0 = ctx.clock()
+        try:
+            opened["run_id"] = client.begin()
+        except grant.GrantError as e:
+            ctx.record(scenario, "run_begin", False, (ctx.clock() - t0) * 1000, str(e))
+            return
+        ctx.record(scenario, "run_begin", True, (ctx.clock() - t0) * 1000)
+        body(client, opened["run_id"])
     except Exception:
         raise   # the run still ends; a SIGTERM noted during the end outranks this error
     except BaseException:
@@ -249,7 +264,8 @@ def _with_run(ctx, scenario, body):
     finally:
         # SIGTERM cannot abort the end call (one HTTP call, grant.HTTP_TIMEOUT_S, well
         # inside the unit's TimeoutStopSec); one noted during it raises Terminated after.
-        term.cleanup(end, propagating)
+        if "run_id" in opened:
+            term.cleanup(end, propagating)
 
 
 def _get(ctx, client, run_id, step, suffix, check):

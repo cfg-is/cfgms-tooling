@@ -88,7 +88,9 @@ def cleanup(work, propagating):
                     work()
                 except BaseException as e:  # noqa: BLE001  (re-raised below, after the deferral)
                     state["err"] = e
-            state["hit"] = state["hit"] or note.hit
+        # Read after the deferral is removed: a SIGTERM handled while the previous
+        # handler is put back (signal.signal runs pending handlers) still sets note.hit.
+        state["hit"] = state["hit"] or note.hit
 
     for _ in range(3):
         try:
