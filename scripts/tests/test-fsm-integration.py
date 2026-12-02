@@ -71,6 +71,40 @@ class Held:
         os.close(self.fd)
 
 
+def _iso(epoch):
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(epoch))
+
+
+def make_waiting_epic(base, run_id, records, age=7200.0, lock_age=None):
+    """A live epic run (lock held, fresh heartbeat) with no container, as one
+    resumed after a host reboot that waits for a pull request signal.
+    `records`: (type, fields, age in seconds) appended after the PREPARE ->
+    OWNER transition, which is `age` old, as are run.json and the lock file
+    (`lock_age` when given: the supervisor took the lock then). Returns
+    (RunDir, Held): the caller releases the Held."""
+    epic = {"mode": "epic", "target": "epic-901", "epic": 901, "key": "epic-901"}
+    r = statemod.RunDir(run_id, base=base)
+    r.create(epic)
+    now = time.time()
+    r.append("transition", frm="PREPARE", event="gates_ok", to="OWNER", kind="", reason="")
+    for typ, fields, _age in records:
+        r.append(typ, **fields)
+    ages = [age] + [a for _t, _f, a in records]
+    lines = []
+    for rec, a in zip(r.records(), ages):
+        if a is not None:
+            rec["ts"] = _iso(now - a) if isinstance(a, (int, float)) else a
+        lines.append(json.dumps(rec))
+    r.state_file.write_text("\n".join(lines) + "\n")
+    r.p("heartbeat").write_text(f"{int(now)}\n")
+    h = Held(r)
+    old = now - age
+    os.utime(r.p("run.json"), (old, old))
+    lk = now - (age if lock_age is None else lock_age)
+    os.utime(r.p("lock"), (lk, lk))
+    return r, h
+
+
 class TestRunIndex(unittest.TestCase):
     def setUp(self):
         self.root = Path(L.tempfile.mkdtemp(prefix="fsm-idx-"))
@@ -193,6 +227,90 @@ class TestRunIndex(unittest.TestCase):
         finally:
             h.release()
         self.assertEqual(crashed.run_id, "story-9-crashed")
+
+    def reserved_out(self, *args, **extra):
+        env = dict(os.environ, CFGMS_FSM_RUNS_DIR=str(self.base))
+        for k in ("CFGMS_FSM_RUN_ID", "CFGMS_AGENT_MEM_WARMUP_SECONDS"):
+            env.pop(k, None)
+        p = subprocess.run([sys.executable, str(RUNINDEX), "reserved", *args],
+                           capture_output=True, text=True, env=dict(env, **extra))
+        self.assertEqual(p.returncode, 0, p.stderr)
+        return p.stdout.strip()
+
+    def test_idle_run_holds_no_reservation(self):
+        # An epic run that waits for an outside signal: nothing moved for 2 h,
+        # only lease renewals and notes since. It starts no container until a
+        # signal comes, so it holds neither a slot nor a memory burst.
+        _r, h = make_waiting_epic(self.base, "epic-901-idle", [
+            ("owner_turn_end", {"turn": 1, "kind": "first", "ok": True}, 7000),
+            ("lease", {"renewed": "RENEWED:epic-901"}, 60),
+            ("note", {"interrupted": "SIGTERM"}, 30),
+            ("note", {"warning": "signals not read"}, 1),
+        ])
+        try:
+            self.assertEqual(self.reserved_out(), "0",
+                             "lease and note records are not activity: an idle run reserves nothing")
+            d = runindex.describe("epic-901-idle", base=self.base)
+            self.assertEqual(d["status"], "live")
+            self.assertTrue(d["idle"])
+            # the window is CFGMS_AGENT_MEM_WARMUP_SECONDS
+            self.assertEqual(self.reserved_out(CFGMS_AGENT_MEM_WARMUP_SECONDS="10800"), "1")
+            self.assertEqual(self.reserved_out(CFGMS_AGENT_MEM_WARMUP_SECONDS="nan"), "0",
+                             "an invalid window uses the default, 600 s")
+            self.assertEqual(self.reserved_out(CFGMS_AGENT_MEM_WARMUP_SECONDS="0"), "0")
+        finally:
+            h.release()
+
+    def test_recently_moved_run_keeps_its_reservation(self):
+        for name, rec in [("transition", ("transition", {"frm": "OWNER", "event": "x", "to": "OWNER"}, 120)),
+                          ("turn", ("owner_turn_end", {"turn": 2, "kind": "wake", "ok": True}, 120)),
+                          ("slice", ("slice_transition", {"slice": 1, "frm": "LANDING", "event": "merged",
+                                                          "to": "MERGED", "wake": False}, 120)),
+                          ("validate", ("validate_start", {"slice": 1, "round": 1}, 120)),
+                          ("container", ("agent_launched", {"container": "cfg-owner-901"}, 120)),
+                          ("event", ("owner_event", {"id": 3, "text": "checks failed"}, 120))]:
+            with self.subTest(name):
+                rid = f"epic-901-{name}"
+                _r, h = make_waiting_epic(self.base, rid, [rec, ("lease", {"renewed": "x"}, 5)])
+                try:
+                    self.assertEqual(self.reserved_out(), "1", f"{name} inside the window reserves")
+                    self.assertEqual(self.reserved_out("--running-run-ids", rid), "0",
+                                     "a run whose container runs is counted as running, not reserved")
+                finally:
+                    h.release()
+                    L.shutil.rmtree(self.base / rid)
+
+    def test_resumed_run_reserves_inside_the_window(self):
+        # the supervisor took the run lock 2 min ago (a resume): it may go on
+        # from a state between containers before it records anything
+        _r, h = make_waiting_epic(self.base, "epic-901-resumed",
+                                  [("lease", {"renewed": "x"}, 60)], lock_age=120)
+        try:
+            self.assertEqual(self.reserved_out(), "1")
+        finally:
+            h.release()
+
+    def test_unreadable_activity_keeps_the_reservation(self):
+        # a record whose time cannot be read is taken as recent
+        _r, h = make_waiting_epic(self.base, "epic-901-badts",
+                                  [("owner_turn_end", {"turn": 1}, "yesterday")])
+        try:
+            self.assertEqual(self.reserved_out(), "1")
+        finally:
+            h.release()
+        L.shutil.rmtree(self.base / "epic-901-badts")
+        # a state file that cannot be read at all
+        r, h = make_waiting_epic(self.base, "epic-901-unreadable", [])
+        try:
+            r.state_file.unlink()
+            r.state_file.mkdir()            # open() fails, also as root
+            self.assertEqual(self.reserved_out(), "1")
+            d = runindex.describe("epic-901-unreadable", base=self.base)
+            self.assertTrue(d["state_unreadable"])
+            self.assertFalse(d["idle"])
+            self.assertEqual(d["status"], "live")
+        finally:
+            h.release()
 
     def test_gc_removes_only_finished_runs(self):
         old_done = make_run(self.base, "story-1-old", {"key": "story-1"},
@@ -788,6 +906,17 @@ class TestAgentDispatch(Integration):
         finally:
             h.release()
         self.assertEqual(json.loads(after)["running"], json.loads(before)["running"] + 1, (before, after))
+        # a run that waits for an outside signal, idle past the window: no
+        # slot and no memory burst
+        _r, h = make_waiting_epic(self.f.runs, "epic-901-idle",
+                                  [("lease", {"renewed": "x"}, 60), ("note", {"warning": "w"}, 1)])
+        try:
+            _, idle = self.dispatch_sh("capacity", "--json", **env)
+        finally:
+            h.release()
+        self.assertEqual(json.loads(idle)["running"], json.loads(before)["running"], (before, idle))
+        self.assertEqual(json.loads(idle)["memory"].get("warming_runs"),
+                         json.loads(before)["memory"].get("warming_runs"), (before, idle))
 
     def seed_containers(self, containers):
         st = self.f.docker_state

@@ -492,7 +492,11 @@ _capacity_compute() {
   # An in-flight FSM run between containers (PREPARE, SNAPSHOT, SYNC, PUBLISH)
   # starts its next agent or validator without asking the gate again, so it
   # keeps a slot reserved. Validators carry label cfg-agent=true and are
-  # already counted in `running` while they run.
+  # already counted in `running` while they run. A run that has not moved for
+  # longer than CFGMS_AGENT_MEM_WARMUP_SECONDS (lease and note records do not
+  # count) waits for an outside signal and holds no reservation: an epic run
+  # resumed after a reboot, whose owner container starts at the next wake
+  # (runindex.py `reserves`).
   reserved=$(python3 "$FSM_RUNINDEX_PY" reserved --running-run-ids "${running_ids}" 2>/dev/null || echo 0)
   [[ "$reserved" =~ ^[0-9]+$ ]] || reserved=0
   running=$(( ${running:-0} + reserved ))
@@ -533,7 +537,8 @@ def slots_for(budget, used, per):
 #                   than CFGMS_AGENT_MEM_WARMUP_SECONDS ago (or is restarting,
 #                   or has a start time in the future: clock skew), or an
 #                   in-flight FSM run between containers that keeps a slot
-#                   reserved. Its memory use lags its start, so it holds a
+#                   reserved (one that moved inside the same window: an idle
+#                   run that waits for an outside signal reserves nothing). Its memory use lags its start, so it holds a
 #                   burst reservation; an agent past the window counts at its
 #                   real use, which MemTotal - MemAvailable already holds.
 #                   Slot size: the burst. An FSM start that the gate gives is
