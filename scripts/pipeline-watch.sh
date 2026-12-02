@@ -99,7 +99,7 @@ probe_containers() {
     started="$(docker inspect -f '{{.State.StartedAt}}' "${name}" 2>/dev/null)" || continue
     epoch="$(date -d "${started}" +%s 2>/dev/null)" || continue
     printf '%s\t%s\n' "${name}" "$(( (now - epoch) / 60 ))"
-  done < <(docker ps --filter name=cfg-agent- --format '{{.Names}}	{{.Label "run_id"}}' 2>/dev/null \
+  done < <(container_label_rows run_id --filter name=cfg-agent- 2>/dev/null \
              | awk -F'\t' 'NF && $2 == "" {print $1}' || true)
 }
 

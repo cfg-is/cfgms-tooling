@@ -164,6 +164,60 @@ class TestRunArgs(Case):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(self.calls(), [f"{rt} build{extra} -t img -f Dockerfile ."])
 
+    def _fake_label_runtime(self, name):
+        # ps -q lists two ids; inspect answers like the real program: docker
+        # prefixes the name with "/", podman does not. Any other template
+        # (the docker-only .Label form) fails, as podman's does.
+        slash = "/" if name == "docker" else ""
+        p = self.bin / name
+        script = (
+            '#!/bin/sh\necho "NAME $*" >> "LOG"\n'
+            'case "$1" in\n'
+            '  ps) echo id-a; echo id-b ;;\n'
+            '  inspect) case "$3" in\n'
+            '    *".Config.Labels \\"run_id\\""*) printf "SLASHa\\trun-1\\nSLASHb\\t\\n" ;;\n'
+            '    *) echo "template error" >&2; exit 125 ;; esac ;;\n'
+            'esac\n')
+        p.write_text(script.replace("NAME", name).replace("LOG", str(self.log))
+                     .replace("SLASH", slash))
+        p.chmod(p.stat().st_mode | stat.S_IXUSR)
+
+    def test_container_label_rows_works_on_both_runtimes(self):
+        for rt in ("docker", "podman"):
+            self.log.unlink(missing_ok=True)
+            self.select(rt)
+            self._fake_label_runtime(rt)
+            p = self.shell('container_label_rows run_id --filter label=cfg-agent=true')
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertEqual(p.stdout, "a\trun-1\nb\t\n")
+            self.assertEqual(self.calls()[0], f"{rt} ps -q --filter label=cfg-agent=true")
+            self.assertTrue(self.calls()[1].startswith(f"{rt} inspect --format"), self.calls())
+            self.assertTrue(self.calls()[1].endswith(" id-a id-b"), self.calls())
+
+    def test_container_label_rows_no_containers_and_bad_label(self):
+        self.select("podman")
+        empty = self.bin / "podman"
+        empty.write_text('#!/bin/sh\necho "podman $*" >> "%s"\n' % self.log)
+        p = self.shell('container_label_rows run_id --filter name=x')
+        self.assertEqual((p.returncode, p.stdout), (0, ""))
+        self.assertEqual(self.calls(), ["podman ps -q --filter name=x"])  # no inspect
+        p = self.shell('container_label_rows \'x"}}{{.Name\'')
+        self.assertEqual(p.returncode, 2)
+
+    def test_no_script_uses_the_docker_only_label_template(self):
+        # `ps --format '{{.Label "x"}}'` fails under podman; callers hid the
+        # error and saw no containers (pipeline-watch missed review exits).
+        root = TESTS.parent.parent
+        hits = []
+        for path in list((root / "scripts").rglob("*.sh")) + list((root / "scripts").rglob("*.py")) \
+                + list((root / "devcontainer").rglob("*.sh")):
+            if "tests" in path.parts:
+                continue
+            for n, line in enumerate(path.read_text(errors="replace").splitlines(), 1):
+                if '.Label "' in line:
+                    hits.append(f"{path.relative_to(root)}:{n}")
+        self.assertEqual(hits, [])
+
     def test_shell_and_python_agree_on_the_agent_uid(self):
         p = self.shell('echo "$CFGMS_AGENT_UID $CFGMS_AGENT_GID"')
         self.assertEqual(p.stdout.split(), [str(runtime.AGENT_UID), str(runtime.AGENT_GID)])

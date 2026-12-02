@@ -85,3 +85,20 @@ else
   }
 fi
 CFGMS_CONTAINER_RUN=("$CFGMS_CONTAINER_RUNTIME" run "${CFGMS_CONTAINER_RUN_ARGS[@]}")
+
+# container_label_rows LABEL [ps filter args...] prints "<name><TAB><value>"
+# for each running container `ps` selects, where value is the container's
+# LABEL (empty when unset). It reads labels with `inspect` and .Config.Labels,
+# the one form docker and podman both accept: the ps template field `.Label`
+# is docker-only (podman refuses the template, and a caller that hides stderr
+# then sees no containers at all), and `ps --format '{{index .Labels "x"}}'`
+# is podman-only.
+container_label_rows() {
+  local label="$1" ids
+  shift
+  [[ "$label" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "container_label_rows: bad label name" >&2; return 2; }
+  ids=$(docker ps -q "$@") || return 1
+  [[ -n "$ids" ]] || return 0
+  # shellcheck disable=SC2086  # one container id per word
+  docker inspect --format "{{.Name}}	{{index .Config.Labels \"${label}\"}}" $ids | sed 's#^/##'
+}

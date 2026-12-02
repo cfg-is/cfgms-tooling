@@ -482,8 +482,8 @@ _capacity_compute() {
     container_ids=$(docker ps --filter "label=cfg-agent=true" -q 2>/dev/null | paste -sd, - || true)
     running=$(printf '%s' "$container_ids" | tr ',' '\n' | grep -c . || true)
     docker_root=$(container_runtime_root)
-    running_ids=$(docker ps --filter "label=cfg-agent=true" --format '{{.Label "run_id"}}' 2>/dev/null \
-      | sort -u | paste -sd, - || true)
+    running_ids=$(container_label_rows run_id --filter "label=cfg-agent=true" 2>/dev/null \
+      | cut -f2 | sort -u | paste -sd, - || true)
   else
     running=0
     docker_root=/var/lib/docker
