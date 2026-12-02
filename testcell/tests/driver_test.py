@@ -918,117 +918,164 @@ class FakePodman:
     """The container side of the drift check: the marker file's mode per container.
     After the drift chmod, the mode goes back to 644 once `correct_after` seconds
     have passed on the clock (the steward's scheduled pass); None never corrects.
-    `labels` lists the labeled containers; reads in `fail_reads` raise."""
+    `labels` lists the labeled containers. `on_read(n)` runs before the n-th mode
+    read and may raise or change state (a kill switch, a signal)."""
 
     def __init__(self, clock, correct_after=40, modes=None, labels=("vsteward-001", "vsteward-002"),
-                 fail_reads=0, chmod_fails=False):
+                 on_read=None, chmod_fails=False):
         self.clock, self.correct_after = clock, correct_after
         self.modes = dict(modes or {"vsteward-001": "644", "vsteward-002": "644"})
-        self.labels, self.fail_reads, self.chmod_fails = set(labels), fail_reads, chmod_fails
-        self.drifted_at, self.calls = {}, []
+        self.labels, self.on_read, self.chmod_fails = set(labels), on_read, chmod_fails
+        self.drifted_at, self.calls, self.reads = {}, [], 0
 
     def file_mode(self, name, path, timeout=30):
         self.calls.append(("stat", name, path))
         self.clock.t += 0.2
-        if self.fail_reads:
-            self.fail_reads -= 1
-            raise cell.RuntimeFailure("podman exec timed out after 30s")
+        self.reads += 1
+        if self.on_read:
+            self.on_read(self.reads)
         t = self.drifted_at.get(name)
         if t is not None and self.correct_after is not None and self.clock() - t >= self.correct_after:
             self.modes[name] = "644"
             del self.drifted_at[name]
         return self.modes.get(name)
 
-    def chmod(self, name, mode, path, timeout=30):
-        self.calls.append(("chmod", name, mode, path))
+    def chmod(self, name, mode, path, from_mode=None, timeout=30):
+        self.calls.append(("chmod", name, mode, path, from_mode))
         self.clock.t += 0.2
         if name not in self.labels:
             raise cell.RuntimeFailure(f"refusing to touch {name}: no label")
-        if self.chmod_fails:
-            raise cell.RuntimeFailure("podman exec failed: no such file")
+        if self.chmod_fails or (from_mode is not None and self.modes.get(name) != from_mode):
+            raise cell.RuntimeFailure(f"chmod {mode}: {path} is not a regular file; nothing changed")
         self.modes[name] = mode
         if mode == driver.DRIFT_MODE:
             self.drifted_at[name] = self.clock()
 
 
 class DriftTests(unittest.TestCase):
-    """drift: a hand-made chmod on one steward's marker file, then the time until the
-    steward's scheduled pass puts the pushed mode back."""
+    """drift: after config_push, a hand-made chmod on one steward's marker file, then
+    the time until the steward's scheduled pass puts the pushed mode back."""
 
-    def run_drift(self, tmp, pod, cycle_no=0, correct_seconds=90, rows=ROWS):
+    def run_drift(self, tmp, pod, cycle_no=0, correct_seconds=90, rows=ROWS, dna=None):
         Path(tmp, "rev").write_text("abc1234\n")
         comp = composition(tmp, scenarios=["config_push", "drift"], config_push={"converge_interval": "60s"},
                            drift={"correct_seconds": correct_seconds})
-        settings = driver.load_settings(comp)
-        settings["scenarios"] = ["drift"]   # the marker file is already in place (FakePodman)
         clock = FakeClock()
-        driver.run_cycle(comp, settings, cycle_no, runner=FakeCLI(clock), clock=clock, sleep=clock.sleep,
-                         rows=rows, podman=pod(clock))
-        return [r for r in results(tmp) if r["scenario"] == "drift"]
+        handlers = dict(job_handlers(["Status:  completed\n"]))
+        cli = FakeCLI(clock, handlers)
+        if dna is not None:
+            handlers[("steward", "dna")] = lambda args: dna(cli, args)
+        self.pod = pod(clock, tmp) if pod.__code__.co_argcount == 2 else pod(clock)
+        driver.run_cycle(comp, driver.load_settings(comp), cycle_no, runner=cli, clock=clock, sleep=clock.sleep,
+                         rows=rows, podman=self.pod)
+        return [r for r in results(tmp) if r["scenario"] in ("drift", "cell")]
+
+    def chmods(self):
+        return [c for c in self.pod.calls if c[0] == "chmod"]
 
     def test_a_corrected_drift_records_inject_and_the_time_to_correct(self):
-        pods = []
         with tempfile.TemporaryDirectory() as tmp:
-            rows = self.run_drift(tmp, lambda c: pods.append(FakePodman(c, correct_after=40)) or pods[0])
+            rows = self.run_drift(tmp, lambda c: FakePodman(c, correct_after=40))
         self.assertEqual([(r["step"], r["ok"]) for r in rows], [("inject", True), ("corrected", True)])
         self.assertGreaterEqual(rows[1]["ms"], 40000)
         self.assertLess(rows[1]["ms"], 50000)
-        # cycle 0 takes the first fenced steward, SID1 in vsteward-001.
-        self.assertIn(("chmod", "vsteward-001", "600", "/var/lib/cfgms-load-marker"), pods[0].calls)
-        self.assertNotIn("chmod", [c[0] for c in pods[0].calls if c[1] == "vsteward-002"])
+        # cycle 0 takes the first fenced steward, SID1 in vsteward-001; the drift
+        # changes the file only from the pushed mode.
+        self.assertEqual(self.chmods(), [("chmod", "vsteward-001", "600", "/var/lib/cfgms-load-marker", "644")])
 
     def test_rotation_picks_the_next_steward_each_cycle(self):
-        pods = []
         with tempfile.TemporaryDirectory() as tmp:
-            self.run_drift(tmp, lambda c: pods.append(FakePodman(c)) or pods[0], cycle_no=1)
-        self.assertEqual({c[1] for c in pods[0].calls if c[0] == "chmod"}, {"vsteward-002"})
+            self.run_drift(tmp, lambda c: FakePodman(c), cycle_no=1)
+        self.assertEqual({c[1] for c in self.chmods()}, {"vsteward-002"})
 
     def test_an_uncorrected_drift_is_a_failed_row_and_the_driver_restores_the_mode(self):
-        pods = []
         with tempfile.TemporaryDirectory() as tmp:
-            rows = self.run_drift(tmp, lambda c: pods.append(FakePodman(c, correct_after=None)) or pods[0])
+            rows = self.run_drift(tmp, lambda c: FakePodman(c, correct_after=None))
         self.assertEqual([(r["step"], r["ok"]) for r in rows], [("inject", True), ("corrected", False)])
         self.assertEqual(rows[1]["detail"], f"{SID1} still drifted after 90s (converge interval 60s); "
                                             "restored by the driver")
         self.assertGreaterEqual(rows[1]["ms"], 90000)
-        self.assertEqual(pods[0].modes["vsteward-001"], "0644")
-        self.assertEqual([c for c in pods[0].calls if c[0] == "chmod"][-1][2], "0644")
+        self.assertEqual(self.pod.modes["vsteward-001"], "0644")
+        self.assertEqual(self.chmods()[-1][2], "0644")
+
+    def test_an_error_during_the_wait_still_restores_the_mode(self):
+        def boom(n):
+            if n == 3:
+                raise OSError("podman went away")
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = self.run_drift(tmp, lambda c: FakePodman(c, correct_after=None, on_read=boom))
+        self.assertEqual([(r["step"], r["ok"]) for r in rows],
+                         [("inject", True), ("corrected", False), ("error", False)])
+        self.assertEqual(rows[1]["detail"], f"{SID1} interrupted by OSError; restored by the driver")
+        self.assertEqual(self.pod.modes["vsteward-001"], "0644")
+
+    def test_sigterm_during_the_wait_restores_the_mode_and_the_cycle_writes_the_finding(self):
+        import signal as sig
+        if not hasattr(sig, "SIGTERM") or not hasattr(os, "kill") or sys.platform == "win32":
+            self.skipTest("needs POSIX signals")
+
+        def term(n):
+            if n == 3:
+                os.kill(os.getpid(), sig.SIGTERM)
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, "rev").write_text("abc1234\n")
+            comp = composition(tmp, scenarios=["config_push", "drift"],
+                               config_push={"converge_interval": "60s"}, drift={"correct_seconds": 90})
+            settings = driver.load_settings(comp)
+            clock = FakeClock()
+            cli = FakeCLI(clock, dict(job_handlers(["Status:  completed\n"])))
+            pod = FakePodman(clock, correct_after=None, on_read=term)
+            rec = driver.BufferedRecorder(settings["results_dir"])
+            with self.assertRaises(driver.Terminated):
+                driver.run_cycle(comp, settings, 0, runner=cli, clock=clock, sleep=clock.sleep, rows=ROWS,
+                                 podman=pod, recorder=rec)
+            self.assertEqual(sig.getsignal(sig.SIGTERM), sig.SIG_DFL)   # the handler is put back
+        self.assertEqual(pod.modes["vsteward-001"], "0644")
+        corrected = [r for r in rec.rows if r["step"] == "corrected"]
+        self.assertEqual(corrected[0]["detail"], f"{SID1} interrupted by Terminated; restored by the driver")
+
+    def test_kill_switch_engaged_before_inject_changes_nothing(self):
+        def pod(c, tmp):
+            def engage(n):
+                if n == 1:   # the read before the change
+                    Path(tmp, "KILL").write_text("on\n")
+            return FakePodman(c, on_read=engage)
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = self.run_drift(tmp, pod)
+        self.assertEqual(self.chmods(), [])
+        self.assertEqual([(r["scenario"], r["step"]) for r in rows], [("cell", "kill_switch")])
+
+    def test_kill_switch_engaged_before_restore_leaves_it_not_restored(self):
+        def pod(c, tmp):
+            def engage(n):
+                if n == 3:   # during the wait
+                    Path(tmp, "KILL").write_text("on\n")
+            return FakePodman(c, correct_after=None, on_read=engage)
+        with tempfile.TemporaryDirectory() as tmp:
+            rows = self.run_drift(tmp, pod)
+        self.assertEqual(len(self.chmods()), 1)   # the drift only
+        detail = [r for r in rows if r["step"] == "corrected"][0]["detail"]
+        self.assertTrue(detail.startswith(f"{SID1} still drifted after 90s (converge interval 60s); not restored:"),
+                        detail)
+        self.assertEqual(self.pod.modes["vsteward-001"], "600")
 
     def test_no_drift_without_the_pushed_mode_first(self):
-        pods = []
         with tempfile.TemporaryDirectory() as tmp:
-            rows = self.run_drift(tmp, lambda c: pods.append(
-                FakePodman(c, modes={"vsteward-001": None, "vsteward-002": "644"})) or pods[0])
+            rows = self.run_drift(tmp, lambda c: FakePodman(c, modes={"vsteward-001": None, "vsteward-002": "644"}))
         self.assertEqual([(r["step"], r["ok"]) for r in rows], [("inject", False)])
         self.assertEqual(rows[0]["detail"], f"{SID1}: marker file unreadable before the change (want 0644)")
-        self.assertNotIn("chmod", [c[0] for c in pods[0].calls])
+        self.assertEqual(self.chmods(), [])
 
-    def test_failed_reads_are_retried_until_the_deadline(self):
+    def test_a_steward_whose_converge_failed_is_not_measured(self):
+        def dna(cli, args):
+            return done(0, dna_json([(SID1, {"os": "linux"}),
+                                     (SID2, uploaded_file_state(cli.uploaded[SID2]))]))
         with tempfile.TemporaryDirectory() as tmp:
-            rows = self.run_drift(tmp, lambda c: FakePodman(c, correct_after=20, fail_reads=0))
-            self.assertEqual([r["ok"] for r in rows], [True, True])
-        with tempfile.TemporaryDirectory() as tmp:
-            pod = {}
-
-            def make(c):
-                pod["p"] = FakePodman(c, correct_after=20)
-                return pod["p"]
-            # The read before the change succeeds; the next three fail, then it is corrected.
-            orig = FakePodman.file_mode
-            n = {"i": 0}
-
-            def flaky(self, name, path, timeout=30):
-                n["i"] += 1
-                if 2 <= n["i"] <= 4:
-                    self.clock.t += 0.2
-                    raise cell.RuntimeFailure("podman exec timed out after 30s")
-                return orig(self, name, path, timeout)
-            FakePodman.file_mode = flaky
-            try:
-                rows = self.run_drift(tmp, make)
-            finally:
-                FakePodman.file_mode = orig
-            self.assertEqual([r["ok"] for r in rows], [True, True])
+            # converge_seconds defaults to 120; the fake clock makes the wait instant.
+            rows = self.run_drift(tmp, lambda c: FakePodman(c), dna=dna)
+        self.assertEqual([(r["step"], r["ok"], r.get("state")) for r in rows], [("inject", False, "not_measured")])
+        self.assertEqual(rows[0]["detail"], f"{SID1} not measured: its config_push/converge in this cycle was not ok")
+        self.assertEqual(self.chmods(), [])
 
     def test_an_unlabeled_container_is_never_changed(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1036,47 +1083,77 @@ class DriftTests(unittest.TestCase):
         self.assertEqual([(r["step"], r["ok"]) for r in rows], [("inject", False)])
         self.assertIn("no label", rows[0]["detail"])
 
-    def test_a_steward_without_a_container_row_is_a_failed_inject(self):
-        rows_no_name = [dict(r, name=None) if r.get("steward_id") == SID1 else r for r in ROWS]
+    def test_container_rows_the_fence_would_not_accept_are_refused(self):
+        cases = {
+            "no name": [dict(r, name=None) if r.get("steward_id") == SID1 else r for r in ROWS],
+            "no prefix": [dict(r, name="other-001") if r.get("steward_id") == SID1 else r for r in ROWS],
+        }
+        for label, rows_in in cases.items():
+            with self.subTest(label), tempfile.TemporaryDirectory() as tmp:
+                rows = self.run_drift(tmp, lambda c: FakePodman(c), rows=rows_in)
+                self.assertEqual([(r["step"], r["ok"]) for r in rows], [("inject", False)])
+                self.assertEqual(rows[0]["detail"], f"{SID1}: no container in the cell status")
+                self.assertEqual(self.chmods(), [])
+
+    def test_two_containers_reporting_the_same_steward_id_are_refused(self):
+        # The fence keeps SID1 (one confirmed ID); drift must not pick either container.
+        dup = ROWS + [{"name": "vsteward-005", "steward_id": SID1, "tenant_id": "load-synthetic", "declared": True}]
         with tempfile.TemporaryDirectory() as tmp:
-            rows = self.run_drift(tmp, lambda c: FakePodman(c), rows=rows_no_name)
+            rows = self.run_drift(tmp, lambda c: FakePodman(c), rows=dup)
         self.assertEqual([(r["step"], r["ok"]) for r in rows], [("inject", False)])
-        self.assertEqual(rows[0]["detail"], f"{SID1}: no container in the cell status")
+        self.assertEqual(rows[0]["detail"], f"{SID1}: 2 containers report this steward ID")
+        self.assertEqual(self.chmods(), [])
+
+    def test_an_undeclared_or_other_tenant_row_with_the_id_is_ignored(self):
+        extra = ROWS + [{"name": "vsteward-009", "steward_id": SID1, "tenant_id": "other", "declared": True},
+                        {"name": "vsteward-010", "steward_id": SID1, "tenant_id": "load-synthetic",
+                         "declared": False}]
+        with tempfile.TemporaryDirectory() as tmp:
+            self.run_drift(tmp, lambda c: FakePodman(c), rows=extra)
+        self.assertEqual({c[1] for c in self.chmods()}, {"vsteward-001"})
 
     def test_a_container_mode_that_is_not_octal_is_never_quoted(self):
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "rev").write_text("abc1234\n")
+        def runner(argv, **kw):
+            return subprocess.CompletedProcess(argv, 0, "\x1b]0;x\x07 644 secret\n", "")
+        self.assertIsNone(cell.Podman(runner=runner).file_mode("vsteward-001", "/var/lib/m"))
 
-            def runner(argv, **kw):
-                return subprocess.CompletedProcess(argv, 0, "\x1b]0;x\x07 644 secret\n", "")
-            self.assertIsNone(cell.Podman(runner=runner).file_mode("vsteward-001", "/var/lib/m"))
-
-    def test_podman_chmod_checks_the_label_and_the_mode(self):
+    def test_podman_chmod_checks_the_label_the_modes_and_the_file_type(self):
         calls = []
 
-        def runner(argv, **kw):
+        def unlabeled(argv, **kw):
             calls.append(argv[1:])
-            if argv[1] == "inspect":
-                return subprocess.CompletedProcess(argv, 0, "other\n", "")
-            return subprocess.CompletedProcess(argv, 0, "", "")
+            return subprocess.CompletedProcess(argv, 0, "other\n" if argv[1] == "inspect" else "", "")
         with self.assertRaises(cell.RuntimeFailure):
-            cell.Podman(runner=runner).chmod("vsteward-001", "600", "/var/lib/m")
+            cell.Podman(runner=unlabeled).chmod("vsteward-001", "600", "/var/lib/m")
         self.assertFalse([c for c in calls if c[0] == "exec"])
-        with self.assertRaises(cell.RuntimeFailure):
-            cell.Podman(runner=runner).chmod("vsteward-001", "600; rm", "/var/lib/m")
+        for bad in (("600; rm", None), ("600", "644 -o")):
+            with self.assertRaises(cell.RuntimeFailure):
+                cell.Podman(runner=unlabeled).chmod("vsteward-001", bad[0], "/var/lib/m", from_mode=bad[1])
 
-        def labeled(argv, **kw):
-            calls.append(argv[1:])
-            out = cell.LABEL_VALUE + "\n" if argv[1] == "inspect" else ""
-            return subprocess.CompletedProcess(argv, 0, out, "")
+        def labeled(printed):
+            def run(argv, **kw):
+                calls.append(argv[1:])
+                out = cell.LABEL_VALUE + "\n" if argv[1] == "inspect" else printed
+                return subprocess.CompletedProcess(argv, 0, out, "")
+            return run
         calls.clear()
-        cell.Podman(runner=labeled).chmod("vsteward-001", "600", "/var/lib/m")
-        self.assertEqual(calls[-1], ["exec", "vsteward-001", "chmod", "600", "--", "/var/lib/m"])
+        cell.Podman(runner=labeled("/var/lib/m\n")).chmod("vsteward-001", "600", "/var/lib/m", from_mode="644")
+        self.assertEqual(calls[-1], ["exec", "vsteward-001", "find", "/var/lib/m", "-maxdepth", "0", "-type", "f",
+                                     "-perm", "644", "-exec", "chmod", "600", "{}", ";", "-print"])
+        # find printed nothing: not a regular file (or not at the from mode), so nothing changed.
+        with self.assertRaises(cell.RuntimeFailure):
+            cell.Podman(runner=labeled("")).chmod("vsteward-001", "600", "/var/lib/m", from_mode="644")
 
     def test_the_converge_interval_is_pushed_with_the_marker_config(self):
         text = driver.render_config(SID1, "/var/lib", "m", "x", "60s")
         self.assertIn('  converge_interval: "60s"\n', text)
         self.assertNotIn("converge_interval", driver.render_config(SID1, "/var/lib", "m", "x"))
+
+    def test_the_unit_timeout_constant_matches_the_systemd_unit(self):
+        unit = Path(__file__).resolve().parents[1] / "deploy" / "systemd" / "cfgms-testcell-load.service"
+        line = [ln for ln in unit.read_text().splitlines() if ln.startswith("TimeoutStartSec=")][0]
+        self.assertEqual(line, "TimeoutStartSec=20min")
+        self.assertEqual(driver.UNIT_TIMEOUT_SECONDS, 20 * 60)
 
     def test_settings(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1093,15 +1170,28 @@ class DriftTests(unittest.TestCase):
                  "drift": {"correct_seconds": 70}},
                 {"scenarios": ["config_push", "drift"], "config_push": {"converge_interval": "60s"},
                  "drift": {"correct_seconds": 300}},
+                # the cycle budget: 600 + 120 + 200 + 300 >= the unit's 1200 s
+                {"scenarios": ["config_push", "drift"], "interval_seconds": 900,
+                 "config_push": {"converge_interval": "60s", "timeout_seconds": 600},
+                 "drift": {"correct_seconds": 200}},
                 {"config_push": {"converge_interval": "10s"}},
                 {"config_push": {"converge_interval": "1h"}},
                 {"config_push": {"converge_interval": "60"}},
                 {"config_push": {"converge_interval": "60s\nx"}},
                 {"config_push": {"converge_interval": "60s\n"}},
+                # the drift section is checked even when drift is not enabled
+                {"drift": {"correct_seconds": 5000}},
+                {"drift": {"correct_seconds": "90"}},
+                {"drift": {"correct_secs": 90}},
+                {"drift": []},
             ]
             for over in bad:
                 with self.subTest(over=over), self.assertRaises(cell.CompositionError):
                     driver.load_settings(composition(tmp, **over))
+            # Just under the budget is accepted: 500 + 120 + 200 + 300 = 1120.
+            driver.load_settings(composition(tmp, scenarios=["config_push", "drift"], interval_seconds=900,
+                                             config_push={"converge_interval": "60s", "timeout_seconds": 500},
+                                             drift={"correct_seconds": 200}))
 
 
 class PrometheusCompareTests(unittest.TestCase):

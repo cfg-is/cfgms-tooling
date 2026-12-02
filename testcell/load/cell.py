@@ -434,13 +434,31 @@ class Podman:
         mode = (r.stdout or "").strip() if r.returncode == 0 else ""
         return mode if OCTAL_RE.fullmatch(mode) else None
 
-    def chmod(self, name, mode, path, timeout=30):
+    def chmod(self, name, mode, path, from_mode=None, timeout=30):
         """Set the permission bits of path inside a labeled container (the drift
-        check's hand-made drift). mode is an octal string."""
-        if not isinstance(mode, str) or not OCTAL_RE.fullmatch(mode):
-            raise RuntimeFailure(f"refusing chmod: {mode!r} is not an octal mode")
+        check's hand-made drift and its restore). mode and from_mode are octal
+        strings. One exec runs find, which does not follow a symlink at path
+        (-maxdepth 0 -type f), so only a regular file is changed, and with from_mode
+        only while its mode is exactly that; find prints the path only when chmod
+        succeeded. Raises RuntimeFailure when nothing was changed.
+
+        Limits: the label check and the exec are two podman calls, so a container
+        replaced under the same name between them is not caught (that needs the
+        podman host itself). Inside the exec, find's file-type test and chmod's
+        own path lookup are separate steps; a process inside the container could
+        swap the file for a symlink between them, and chmod would follow it. Both
+        are reachable only by something already in control of the host or of that
+        container."""
+        for m in (mode, from_mode):
+            if m is not None and (not isinstance(m, str) or not OCTAL_RE.fullmatch(m)):
+                raise RuntimeFailure(f"refusing chmod: {m!r} is not an octal mode")
         self._require_label(name)
-        self._run(["exec", name, "chmod", mode, "--", path], timeout=timeout)
+        perm = ["-perm", from_mode] if from_mode is not None else []
+        r = self._run(["exec", name, "find", path, "-maxdepth", "0", "-type", "f", *perm,
+                       "-exec", "chmod", mode, "{}", ";", "-print"], timeout=timeout)
+        if (r.stdout or "").strip() != path:
+            want = f"a regular file at mode {from_mode}" if from_mode else "a regular file"
+            raise RuntimeFailure(f"chmod {mode}: {path} is not {want}; nothing changed")
 
     def pending_id(self, name):
         # Only the pending_id field leaves the container: the pending-state file also

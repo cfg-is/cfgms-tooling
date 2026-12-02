@@ -311,11 +311,51 @@ class MidCycleTests(CycleBase):
         rec.add({"revision": RA, "scenario": "drift", "step": "inject", "ok": True, "ms": 300, "detail": ""})
         rec.add({"revision": RA, "scenario": "drift", "step": "corrected", "ok": False, "ms": 150000,
                  "detail": "steward-1795-bbb still drifted after 150s; restored by the driver"})
+        rec.add({"revision": RA, "scenario": "drift", "step": "error", "ok": False, "ms": 0,
+                 "detail": "OSError: podman went away"})
         out = io.StringIO()
         driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()), recorder=rec)
         lines = [ln for ln in out.getvalue().splitlines() if ln.startswith("LOAD FINDING")]
         self.assertEqual(lines, [f"LOAD FINDING drift/corrected on {RA}: "
-                                 "steward-1795-bbb still drifted after 150s; restored by the driver"])
+                                 "steward-1795-bbb still drifted after 150s; restored by the driver",
+                                 f"LOAD FINDING drift/error on {RA}: OSError: podman went away"])
+
+    def test_sigterm_during_drift_still_writes_the_rows_and_prints_the_finding(self):
+        detail = "steward-1795-bbb interrupted by Terminated; restored by the driver"
+
+        def terminated_cycle(comp, settings, cycle_no, runner=None, recorder=None, **kw):
+            recorder.add({"revision": RA, "scenario": "drift", "step": "inject", "ok": True, "ms": 300,
+                          "detail": ""})
+            recorder.add({"revision": RA, "scenario": "drift", "step": "corrected", "ok": False, "ms": 20000,
+                          "detail": detail})
+            raise driver.Terminated("signal 15")
+        orig, driver.run_cycle = driver.run_cycle, terminated_cycle
+        try:
+            out = io.StringIO()
+            rc = driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()))
+        finally:
+            driver.run_cycle = orig
+        text = out.getvalue()
+        self.assertEqual(rc, 1, text)
+        self.assertIn(f"recorded 2 result row(s) on revision {RA}", text)
+        self.assertIn(f"LOAD FINDING drift/corrected on {RA}: {detail}", text)
+        self.assertIn("terminated (signal 15); compare skipped", text)
+        self.assertNotIn("LOAD OK", text)
+        steps = [(r["scenario"], r["step"]) for r in self.results()]
+        self.assertIn(("drift", "corrected"), steps)
+
+    def test_not_measured_drift_rows_are_load_notes_naming_the_step(self):
+        rec = driver.BufferedRecorder(self.settings["results_dir"])
+        rec.add({"revision": RA, "scenario": "drift", "step": "inject", "ok": False, "ms": 0,
+                 "detail": "steward-1795-aaa not measured: its config_push/converge in this cycle was not ok",
+                 "state": "not_measured"})
+        out = io.StringIO()
+        driver.unattended_cycle(self.comp, self.settings, out, runner=FakeCLI(FakeClock()), recorder=rec)
+        text = out.getvalue()
+        self.assertNotIn("LOAD FINDING", text)
+        self.assertNotIn("known gap", text)
+        self.assertIn(f"LOAD NOTE drift/inject on {RA}: steward-1795-aaa not measured: its config_push/converge "
+                      "in this cycle was not ok", text)
 
     def test_not_measured_converge_rows_are_one_load_note_not_a_finding(self):
         self.comp["load"]["config_push"] = {"converge_known_gap": "cfg-is/cfgms#1"}
