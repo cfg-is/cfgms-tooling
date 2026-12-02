@@ -25,6 +25,9 @@
 # subprocess against a PATH stub directory, since it runs from the script's
 # top-level case block rather than from a callable function.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_ROOT_REAL="$(cd "${SCRIPT_DIR}/../../../.." && pwd)"

@@ -9,6 +9,9 @@
 # backed by an on-disk state dir, no network) and asserts the second write is
 # refused, the first writer's content survives, and the exit code is non-zero.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HELPER="${SCRIPT_DIR}/../pipeline-helper.sh"

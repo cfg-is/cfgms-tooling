@@ -14,6 +14,9 @@
 # project-queue.sh; gh is a PATH stand-in; leases go to
 # mock-pipeline-helper.sh.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 # po-act.sh must not run the real `sg tss` from a suite (po_act_tss_reexec.test.sh)
 export CFGMS_NO_TSS_REEXEC=1
 
@@ -359,8 +362,14 @@ run_epic_slots() {  # run_epic_slots <stand-in name>
 }
 # The real gate gives the fields the owner rule reads, and applies the
 # reserve once one agent runs (the reason for the rule).
+# A fake docker answers the gate's runtime questions: no agent containers,
+# and the sandbox as the image root whose disk it measures.
+mkdir -p "${SANDBOX}/capbin"
+printf '#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "%s"\nexit 0\n' "$SANDBOX" > "${SANDBOX}/capbin/docker"
+chmod +x "${SANDBOX}/capbin/docker"
 real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pinned running count
-  CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$1" bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
+  PATH="${SANDBOX}/capbin:${PATH}" CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$1" \
+    bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
 }
 check_eq "T9i: the real gate: idle -> no reserve; one agent runs -> reserve applied, free = raw - reserve" \
   "$(real_cap 0 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == d["raw_free_slots"], "review_reserve" in d)'):$(real_cap 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == max(0, d["raw_free_slots"] - d["review_reserve"]))')" \

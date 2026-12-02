@@ -1,0 +1,14 @@
+#!/usr/bin/env bash
+# Test guard (lib-test-runtime.sh puts this directory first on PATH). A test
+# that reaches this program would have reached the host's real container
+# runtime: it fails the call, says so on stderr and records it in
+# TOOLING_TEST_RUNTIME_GUARD_LOG, which run-tooling-tests.sh checks is empty.
+# A suite's own fake `docker` or `podman`, put on PATH before this directory,
+# is never reached here.
+name="$(basename "$0")"
+if [[ -n "${TOOLING_TEST_RUNTIME_GUARD_LOG:-}" ]]; then
+  printf '%s suite=%s pwd=%s argv=%s\n' "$name" "${TOOLING_TEST_RUNTIME_GUARD_SUITE:-?}" "$PWD" "$*" \
+    >> "$TOOLING_TEST_RUNTIME_GUARD_LOG"
+fi
+echo "TEST RUNTIME GUARD: a test called the real '$name' ($*); give it a fake" >&2
+exit 1

@@ -9,6 +9,9 @@
 # closed 2026-07-17 with its item still at Ready).
 
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 export CFGMS_TEST_PIPELINE_HELPER="${SCRIPT_DIR}/mock-pipeline-helper.sh"

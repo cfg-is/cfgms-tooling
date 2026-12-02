@@ -16,6 +16,9 @@
 #
 # Run: bash .claude/tooling/scripts/tests/create_story_validation.test.sh
 set -uo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../../../.." && pwd)"
 HELPER="$REPO_ROOT/.claude/tooling/scripts/pipeline-helper.sh"

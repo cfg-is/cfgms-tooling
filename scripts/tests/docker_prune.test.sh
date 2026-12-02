@@ -4,6 +4,9 @@
 # returns canned output — the repo's shell-test convention (see cleanup_reap),
 # not a mock of a CFGMS component.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DISPATCH="${SCRIPT_DIR}/../agent-dispatch.sh"
