@@ -60,7 +60,13 @@ model_only_firewall() {
     fi
     CFGMS_SECURITY_REVIEW_HARNESS=claude CFGMS_TEST_DNSMASQ_BASE_CONF="$base" \
         CFGMS_TEST_DNSMASQ_FRAGMENT_DIR="$frag_dir" init-firewall.sh || return 1
-    if dig @127.0.0.1 +short +time=2 +tries=1 github.com A 2>/dev/null | grep -qE '^[0-9]+\.'; then
+    # Each check reads a command's whole output first and greps that: under
+    # pipefail, `producer | grep -q` fails when grep exits on the first match
+    # and the producer is killed by SIGPIPE writing the rest, which here would
+    # pass a github.com that resolves and refuse a dropped IPv6 output.
+    local github_a v6_rules
+    github_a=$(dig @127.0.0.1 +short +time=2 +tries=1 github.com A 2>/dev/null || true)
+    if grep -qE '^[0-9]+\.' <<<"$github_a"; then
         echo "ERROR: model-only egress did not apply (github.com resolves); refusing to start" >&2
         return 1
     fi
@@ -95,7 +101,8 @@ model_only_firewall() {
         fi
     done
     # IPv6: nothing out, or no IPv6 at all
-    if ! ip6tables -S OUTPUT 2>/dev/null | grep -qx -- '-P OUTPUT DROP' \
+    v6_rules=$(ip6tables -S OUTPUT 2>/dev/null || true)
+    if ! grep -qx -- '-P OUTPUT DROP' <<<"$v6_rules" \
        && [[ "$(cat "${CFGMS_TEST_DISABLE_IPV6:-/proc/sys/net/ipv6/conf/all/disable_ipv6}" 2>/dev/null)" != 1 ]]; then
         echo "ERROR: IPv6 output is neither dropped nor disabled; refusing to start" >&2
         return 1

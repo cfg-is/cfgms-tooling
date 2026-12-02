@@ -36,7 +36,10 @@ trap cleanup EXIT
 fail=0; ran=0
 check() {  # check <description> <command string>
   ran=$((ran + 1))
-  if eval "$2"; then printf '  ok    %s\n' "$1"; else printf '  FAIL  %s\n' "$1"; fail=$((fail + 1)); fi
+  if eval "$2"; then printf '  ok    %s\n' "$1"; else
+    printf '  FAIL  %s\n' "$1"; fail=$((fail + 1))
+    if [[ "${DIAG_ON:-0}" == 1 ]]; then diag "$1"; fi
+  fi
 }
 
 # --- 1. review-entrypoint.sh's root branch ----------------------------------
@@ -52,10 +55,16 @@ cat > "$TMP/bin/ps" <<'STUB'
 #!/usr/bin/env bash
 printf '%b' "${PS_DNS_UID-  65534\n}"
 STUB
-# ip6tables -S OUTPUT: IP6_OUT
+# ip6tables -S OUTPUT: IP6_OUT, one write per line with a pause after the
+# first (as the real tool writes), so a reader that stops at its first match
+# makes this stand-in die of SIGPIPE every time instead of now and then
 cat > "$TMP/bin/ip6tables" <<'STUB'
 #!/usr/bin/env bash
-printf '%b' "${IP6_OUT--P OUTPUT DROP\n-A OUTPUT -o lo -j ACCEPT\n}"
+first=1
+while IFS= read -r line; do
+  printf '%s\n' "$line"
+  if (( first )); then first=0; /bin/sleep 0.2; fi
+done < <(printf '%b' "${IP6_OUT--P OUTPUT DROP\n-A OUTPUT -o lo -j ACCEPT\n}")
 STUB
 cat > "$TMP/bin/init-firewall.sh" <<'STUB'
 #!/usr/bin/env bash
@@ -63,13 +72,20 @@ echo "base=${CFGMS_TEST_DNSMASQ_BASE_CONF:-} frag=${CFGMS_TEST_DNSMASQ_FRAGMENT_
 echo "init-firewall token=${CLAUDE_CODE_OAUTH_TOKEN+in-env}" >> "$EGRESS_LOG"
 exit "${FW_RC:-0}"
 STUB
-# dig: DIG_GITHUB / DIG_API are the A records it answers
+# dig: DIG_GITHUB / DIG_API are the A records it answers, one write per line
+# with a pause after the first (see ip6tables)
 cat > "$TMP/bin/dig" <<'STUB'
 #!/usr/bin/env bash
 case " $* " in
-  *" github.com "*) printf '%b' "${DIG_GITHUB:-}" ;;
-  *" api.anthropic.com "*) printf '%b' "${DIG_API:-}" ;;
+  *" github.com "*) ans="${DIG_GITHUB:-}" ;;
+  *" api.anthropic.com "*) ans="${DIG_API:-}" ;;
+  *) ans="" ;;
 esac
+first=1
+while IFS= read -r line; do
+  printf '%s\n' "$line"
+  if (( first )); then first=0; /bin/sleep 0.2; fi
+done < <(printf '%b' "$ans")
 exit 0
 STUB
 # iptables: logs each call; -C (does the rule exist?) answers IPT_OWNER_CHECK_RC
@@ -123,23 +139,24 @@ run_entry() {  # run_entry <CFGMS_REVIEW_EGRESS>; env overrides as VAR=value bef
     DIG_API="${DIG_API-160.79.104.10\n}" DIG_GITHUB="${DIG_GITHUB:-}" CFGMS_TEST_DISABLE_IPV6="${V6DIS:-$TMP/v6-0}" \
     "${ctl[@]}" bash "$ENTRY" > "$TMP/out" 2>&1 || rc=$?
 }
-# diag <label>: keeps the entrypoint's output, the stub log and the token
-# folder for the summary at the end (the runner shows only FAIL lines and
-# the last lines of a failing suite)
+# diag <label>: on a failing root-side check, keeps the entrypoint's output,
+# the stub log and the token folder for the end of the suite. Each line
+# starts with "FAIL  diag" because the suite runner prints every FAIL line of
+# a failing suite in full (and only its last 20 lines otherwise).
 diag() {
   {
-    echo "  diag  --- $1 (rc=$rc)"
-    sed 's/^/  diag  out: /' "$TMP/out" 2>/dev/null || true
-    sed 's/^/  diag  log: /' "$TMP/egress.log" 2>/dev/null || true
-    ls -la "$TMP/tokdir" 2>&1 | sed 's/^/  diag  tokdir: /' || true
+    echo "  FAIL  diag --- $1 (rc=$rc)"
+    sed 's/^/  FAIL  diag out: /' "$TMP/out" 2>/dev/null || true
+    sed 's/^/  FAIL  diag log: /' "$TMP/egress.log" 2>/dev/null || true
+    ls -la "$TMP/tokdir" 2>&1 | sed 's/^/  FAIL  diag tokdir: /' || true
   } >> "$TMP/diag"
 }
+DIAG_ON=1
 log_has() { grep -qxF -- "$1" "$TMP/egress.log"; }
 echo 0 > "$TMP/v6-0"; echo 1 > "$TMP/v6-1"
 not_dropped() { [[ $rc != 0 ]] && ! grep -q '^runuser' "$TMP/egress.log" 2>/dev/null; }
 
 run_entry model-only
-f0=$fail
 check "model-only root: runs to the drop to agent" '[[ $rc == 0 ]]'
 check "model-only root: the token is out of the environment before the firewall (dnsmasq)" \
   'log_has "init-firewall token="'
@@ -150,7 +167,6 @@ check "model-only root: the token folder is 0700" '[[ "$(stat -c %a "$TMP/tokdir
 check "model-only root: the token folder is made 0700 and owned by agent" \
   'log_has "install -d -m 0700 -o agent -g agent $TMP/tokdir"'
 check "model-only root: the token file is given to agent" 'log_has "chown agent:agent $TMP/tokdir/token"'
-(( fail == f0 )) || diag "model-only root, first run"
 run_entry ""
 check "no egress mode: the token stays in the environment as before, no token file" \
   'log_has "runuser token=in-env" && [[ ! -e "$TMP/tokdir" ]]'
@@ -175,7 +191,7 @@ FRAG="$TMP/frag-none" run_entry model-only
 check "model-only with no fragment file: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]]'
 FW_RC=1 run_entry model-only
 check "model-only: init-firewall.sh fails: refused" 'not_dropped'
-DIG_GITHUB='140.82.112.3\n' run_entry model-only
+DIG_GITHUB='140.82.112.3\n140.82.112.4\n' run_entry model-only
 check "model-only: github.com still resolves (filter not applied): refused, 443 untouched" \
   'not_dropped && grep -q "github.com resolves" "$TMP/out" && ! grep -q "^iptables" "$TMP/egress.log"'
 DIG_API='' run_entry model-only
@@ -199,6 +215,8 @@ IP6_OUT='' V6DIS="$TMP/v6-1" run_entry model-only
 check "model-only: IPv6 disabled by sysctl (no ip6tables): runs" '[[ $rc == 0 ]] && grep -q "^runuser" "$TMP/egress.log"'
 run_entry everything
 check "an unknown egress mode: refused" 'not_dropped && [[ ! -e "$TMP/egress.log" ]] && grep -q "unknown CFGMS_REVIEW_EGRESS" "$TMP/out"'
+
+DIAG_ON=0
 
 # --- 2. review-entrypoint.sh's agent branch ----------------------------------
 mkdir -p "$TMP/agent-bin" "$TMP/home"
@@ -291,24 +309,37 @@ check "the allowed domain is only api.anthropic.com" '[[ "$domains" == "server=/
 check "the model-only file keeps no-resolv (an unlisted domain is REFUSED, not forwarded)" 'grep -qx no-resolv "$MODEL_ONLY"'
 
 # --- 4. real dnsmasq: other domains are REFUSED ------------------------------
-# rcode of one A query to 127.0.0.1:15354 (a raw query from python3): 5 is REFUSED.
+# rcode of one A query to 127.0.0.1:$DNS_PORT (a raw query from python3): 5 is REFUSED.
 rcode() {
-  python3 - "$1" <<'PYQ'
+  python3 - "$1" "$DNS_PORT" <<'PYQ'
 import socket, struct, sys
 q = struct.pack(">HHHHHH", 0x1234, 0x0100, 1, 0, 0, 0)
 q += b"".join(bytes([len(p)]) + p.encode() for p in sys.argv[1].split(".")) + b"\0" + struct.pack(">HH", 1, 1)
 s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.settimeout(3)
-s.sendto(q, ("127.0.0.1", 15354))
+s.sendto(q, ("127.0.0.1", int(sys.argv[2])))
 print(s.recv(512)[3] & 0x0F)
 PYQ
 }
 DNSMASQ_BIN="$(command -v dnsmasq 2>/dev/null || true)"
 [[ -z "$DNSMASQ_BIN" && -x /usr/sbin/dnsmasq ]] && DNSMASQ_BIN=/usr/sbin/dnsmasq
 if [[ -n "$DNSMASQ_BIN" ]]; then
+  # A port no other process holds (other devcontainer suites run dnsmasq in
+  # parallel on fixed ports): the kernel picks a free one for a UDP socket,
+  # and dnsmasq binds it with --bind-interfaces, so a collision makes our
+  # dnsmasq exit instead of letting another process answer for it.
+  DNS_PORT=$(python3 -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
   "$DNSMASQ_BIN" --keep-in-foreground --conf-file="$MODEL_ONLY" --conf-file="$MODEL_FRAG_DIR/claude.conf" \
-    --listen-address=127.0.0.1 --port=15354 --bind-interfaces --pid-file= --user= > "$TMP/dnsmasq.log" 2>&1 &
+    --listen-address=127.0.0.1 --port="$DNS_PORT" --bind-interfaces --pid-file= --user= > "$TMP/dnsmasq.log" 2>&1 &
   DNSMASQ_PID=$!
-  sleep 1
+  # ready when it answers, while it is still our process that is running
+  for _ in $(seq 1 50); do
+    kill -0 "$DNSMASQ_PID" 2>/dev/null || break
+    [[ -n "$(rcode github.com 2>/dev/null)" ]] && break
+    /bin/sleep 0.1
+  done
+  check "real dnsmasq (model-only): our dnsmasq is running on port $DNS_PORT and answers" \
+    'kill -0 "$DNSMASQ_PID" 2>/dev/null && [[ -n "$(rcode github.com 2>/dev/null)" ]]'
+  kill -0 "$DNSMASQ_PID" 2>/dev/null || sed 's/^/  FAIL  diag dnsmasq: /' "$TMP/dnsmasq.log" >> "$TMP/diag"
   for d in github.com api.github.com proxy.golang.org registry.npmjs.org sentry.io o1.ingest.sentry.io claude.ai \
            anthropic.com console.anthropic.com statsig.anthropic.com; do
     check "real dnsmasq (model-only): $d is REFUSED" "[[ \"\$(rcode '$d' 2>/dev/null)\" == 5 ]]"

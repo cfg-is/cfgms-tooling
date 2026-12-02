@@ -129,7 +129,10 @@ else
 fi
 
 # Quick verification
-if dig +short +time=2 +tries=1 github.com 2>/dev/null | grep -qE '^[0-9]+\.'; then
+# the whole answer first: `dig | grep -q` under pipefail fails when dig is
+# killed by SIGPIPE after grep's first match
+github_a=$(dig +short +time=2 +tries=1 github.com 2>/dev/null || true)
+if grep -qE '^[0-9]+\.' <<<"$github_a"; then
     echo "  DNS allowlist OK"
 else
     echo "  WARNING: DNS verification failed"
