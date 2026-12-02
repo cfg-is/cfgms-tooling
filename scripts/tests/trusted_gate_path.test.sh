@@ -6,6 +6,9 @@
 # from there; this test proves the trusted copy decides, and that a launch or
 # gate with a missing trusted source fails closed.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 # po-act.sh must not run the real `sg tss` from a suite (po_act_tss_reexec.test.sh)
 export CFGMS_NO_TSS_REEXEC=1
 

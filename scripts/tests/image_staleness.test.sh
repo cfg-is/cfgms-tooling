@@ -20,6 +20,9 @@
 # the same test-hook shape CFGMS_TEST_SMOKE_RUN_CMD already uses to replace
 # `docker run` for smoke-test — never a real `docker build`.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 # po-act.sh must not run the real `sg tss` from a suite (po_act_tss_reexec.test.sh)
 export CFGMS_NO_TSS_REEXEC=1
 

@@ -23,6 +23,9 @@
 #
 # All probes are stubbed via the *_CMD env overrides: no docker, no gh, no network.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 WATCH="${SCRIPT_DIR}/../pipeline-watch.sh"
@@ -235,7 +238,7 @@ cat > "${TMP}/fakebin/docker" <<'DOCKEREOF'
 case "$1" in
   ps) [[ "$*" == *" -q"* ]] && printf 'id50\nid51\nid52\n' ;;
   inspect)
-    case "$3" in
+    case "$*" in
       *.Config.Labels*) printf '/cfg-agent-50\t\n/cfg-agent-51\trun-51\n/cfg-agent-review-pr-52\t\n' ;;
       *StartedAt*)
         if [[ "$(basename "$0")" == podman ]]; then

@@ -105,6 +105,22 @@ if [[ "$TOOLING_ROOT_PHYS" != "$REPO_ROOT_PHYS/.claude/tooling" ]]; then
     exit 2
 fi
 
+# No test may reach the host's real container runtime. lib-test-runtime.sh
+# pins CFGMS_CONTAINER_RUNTIME=docker, points CFGMS_CONTAINER_RUNTIME_FILE at
+# a path that does not exist (so a host file that says podman is not read) and
+# puts runtime-guard/ first on PATH; every child inherits all three. A call
+# that reaches runtime-guard/docker or runtime-guard/podman came from no fake:
+# it is recorded in TOOLING_TEST_RUNTIME_GUARD_LOG and check_runtime_guard_log
+# fails the run. A nested run of this script keeps the outer run's log.
+# shellcheck source=lib-test-runtime.sh
+source "$REPO_ROOT/.claude/tooling/scripts/tests/lib-test-runtime.sh"
+if [[ -z "${TOOLING_TEST_RUNTIME_GUARD_LOG:-}" ]]; then
+    TOOLING_TEST_RUNTIME_GUARD_LOG="$(mktemp)"
+    RUNTIME_GUARD_LOG_OWNED=1
+fi
+export TOOLING_TEST_RUNTIME_GUARD_LOG
+export TOOLING_TEST_RUNTIME_GUARD_SUITE="run-tooling-tests.sh"
+
 # Test 8: create-clone deletes stale remote branch before cloning
 test_create_clone_stale_branch_deletion() {
     log_test "Testing create-clone deletes stale remote branch..."
@@ -1860,8 +1876,15 @@ assert mod._GH_CALL_COUNT <= 3, f'gh call budget exceeded: {mod._GH_CALL_COUNT} 
 print('PASS')
 PYEOF
 
+    # preflight lists agent containers and asks the capacity gate, which
+    # measures the runtime's image disk: a fake docker reports no containers
+    # and the temp dir as that disk.
+    mkdir -p "${tmp_dir}/bin"
+    printf '#!/bin/sh\n[ "$1" = info ] && echo "%s"\nexit 0\n' "$tmp_dir" > "${tmp_dir}/bin/docker"
+    chmod +x "${tmp_dir}/bin/docker"
+
     local output exit_code=0
-    output=$(python3 "$tmp_py" 2>&1) || exit_code=$?
+    output=$(PATH="${tmp_dir}/bin:${PATH}" python3 "$tmp_py" 2>&1) || exit_code=$?
     rm -f "$tmp_py"
 
     if [[ $exit_code -eq 0 ]] && echo "$output" | grep -q "^PASS$"; then
@@ -2046,11 +2069,17 @@ test_cleanup_issue_item_mode() {
 
     mkdir -p "$clone_dir"
 
+    # A fake docker that knows no container: cleanup-issue copies files out of
+    # and removes the item container, which must never be a real one.
+    mkdir -p "${tmp_dir}/bin"
+    printf '#!/bin/sh\necho "Error: No such container" >&2\nexit 1\n' > "${tmp_dir}/bin/docker"
+    chmod +x "${tmp_dir}/bin/docker"
+
     local output exit_code=0
-    output=$(CFGMS_TEST_REPO_ROOT="$(pwd)" CFGMS_TEST_WORKTREE_BASE="$worktree_dir" \
+    output=$(PATH="${tmp_dir}/bin:${PATH}" CFGMS_TEST_REPO_ROOT="$(pwd)" CFGMS_TEST_WORKTREE_BASE="$worktree_dir" \
         bash "$dispatch_script" cleanup-issue "$item_id" 2>&1) || exit_code=$?
 
-    # Container removal will fail (not found is fine — docker not available or container absent)
+    # Container removal fails (the fake knows no container).
     # We check the SKIP or CLEANED message uses the correct item container name
 
     if echo "$output" | grep -q "cfg-agent-item-${expected_last12}"; then
@@ -2923,6 +2952,7 @@ test_claude_pipeline_suites() {
         i=$((i + 1))
         (
             set +e
+            export TOOLING_TEST_RUNTIME_GUARD_SUITE="${suite##*/}"
             if [[ "$suite" == *.py ]]; then
                 out=$(timeout 180 python3 "$suite" 2>&1)
             else
@@ -3049,6 +3079,11 @@ run_devcontainer_suites() {
             for v in "${cfgms_vars[@]}"; do
                 unset "$v"
             done
+            # ...except the runtime pin (lib-test-runtime.sh), which keeps
+            # the suite away from the host's real container runtime.
+            # shellcheck source=lib-test-runtime.sh
+            source "$REPO_ROOT/.claude/tooling/scripts/tests/lib-test-runtime.sh"
+            export TOOLING_TEST_RUNTIME_GUARD_SUITE="${suite##*/}"
             out=$(timeout 180 bash "$suite" 2>&1)
             rc=$?
             set -e
@@ -3393,7 +3428,8 @@ test_tooling_table_rejects_unknown_group() {
 # Issue #56: the runner refuses a .claude/tooling (or .claude) reached through
 # a symbolic link, and still runs when only a directory above the checkout is
 # a link. Each case runs this runner against a throwaway checkout in its own
-# mktemp directory: a go.mod and a tooling copy that holds only this script.
+# mktemp directory: a go.mod and a tooling copy that holds only this script
+# and its runtime guard.
 # The refusal fires before any suite, so nothing outside the temp dir runs.
 test_runner_refuses_symlinked_tooling() {
     log_test "Testing the runner refuses a symlinked .claude/tooling (issue #56)..."
@@ -3404,10 +3440,13 @@ test_runner_refuses_symlinked_tooling() {
     local self="${REPO_ROOT}/.claude/tooling/scripts/tests/run-tooling-tests.sh"
     local refusal="refuses to run: .claude/tooling is reached through a symbolic link"
 
-    # make_tooling <dir> -- a tooling copy that holds only this runner.
+    # make_tooling <dir> -- a tooling copy that holds only this runner and
+    # the runtime guard it sources.
     make_tooling() {
         mkdir -p "$1/scripts/tests"
         cp "$self" "$1/scripts/tests/run-tooling-tests.sh"
+        cp "$(dirname "$self")/lib-test-runtime.sh" "$1/scripts/tests/"
+        cp -r "$(dirname "$self")/runtime-guard" "$1/scripts/tests/"
         printf 'keep\n' > "$1/sentinel"
     }
 
@@ -3454,7 +3493,89 @@ test_runner_refuses_symlinked_tooling() {
     log_pass "runner refuses a symlinked .claude/tooling or .claude with exit 2, and runs when only a parent is a link"
 }
 
+# Runs after every selected test: fails the run when any test reached
+# runtime-guard/docker or runtime-guard/podman, that is, called a container
+# runtime with no fake in front of it (see lib-test-runtime.sh). Not a test_*
+# function: it must run last, whatever the groups.
+check_runtime_guard_log() {
+    log_test "Checking no test reached a real container runtime (runtime guard log)..."
+    if [[ -s "$TOOLING_TEST_RUNTIME_GUARD_LOG" ]]; then
+        log_fail "runtime guard: $(wc -l < "$TOOLING_TEST_RUNTIME_GUARD_LOG") call(s) reached a real container runtime with no fake:"
+        # sed, not head: head would close the pipe early, and under pipefail
+        # the SIGPIPE in sort would end the run before the summary.
+        sort "$TOOLING_TEST_RUNTIME_GUARD_LOG" | uniq -c | sed -n '1,40p'
+    else
+        log_pass "runtime guard: no test called docker or podman without a fake"
+    fi
+    if [[ -n "${RUNTIME_GUARD_LOG_OWNED:-}" ]]; then
+        rm -f "$TOOLING_TEST_RUNTIME_GUARD_LOG"
+    fi
+}
+
+# Every shell suite the runner discovers sources lib-test-runtime.sh, so a
+# suite run on its own (bash <suite>) is pinned and guarded too, not only a
+# suite run by this script.
+test_suites_source_runtime_guard() {
+    log_test "Testing every shell suite sources lib-test-runtime.sh..."
+    local t="${REPO_ROOT}/.claude/tooling" suite missing=() n=0
+    for suite in "$t"/scripts/tests/*.test.sh "$t"/scripts/tests/test-*.sh \
+                 "$t"/scripts/tests/trust_boundary_test.sh "$t"/devcontainer/*_test.sh \
+                 "$t"/security-review/*.test.sh; do
+        [[ -f "$suite" ]] || continue
+        n=$((n + 1))
+        grep -qE '^source .*/lib-test-runtime\.sh"$' "$suite" || missing+=("${suite#"$t"/}")
+    done
+    if [[ $n -eq 0 ]]; then
+        log_fail "lib-test-runtime.sh: no suites found under ${t}"
+    elif [[ ${#missing[@]} -gt 0 ]]; then
+        log_fail "lib-test-runtime.sh is not sourced by: ${missing[*]}"
+    else
+        log_pass "all ${n} shell suites source lib-test-runtime.sh"
+    fi
+}
+
+# The guard itself: under lib-test-runtime.sh a docker or podman call with no
+# fake fails, is logged, and never reaches the host program; a fake put before
+# it on PATH wins; and a host runtime file that says podman is not read.
+test_runtime_guard_blocks_unfaked_calls() {
+    log_test "Testing the runtime guard blocks a docker/podman call with no fake..."
+    local tmp_dir
+    tmp_dir=$(mktemp -d)
+    trap 'rm -rf "$tmp_dir"; trap - RETURN' RETURN
+    local lib="${REPO_ROOT}/.claude/tooling/scripts/tests/lib-test-runtime.sh"
+    local rt="${REPO_ROOT}/.claude/tooling/scripts/lib/container-runtime.sh"
+    mkdir -p "$tmp_dir/home/.config/cfgms" "$tmp_dir/fake"
+    echo podman > "$tmp_dir/home/.config/cfgms/container-runtime"
+    printf '#!/bin/sh\necho "fake-docker $*"\n' > "$tmp_dir/fake/docker"
+    chmod +x "$tmp_dir/fake/docker"
+    local out rc=0
+    # A host whose file says podman, with a stale selection in the environment.
+    out=$(env -u CFGMS_CONTAINER_RUNTIME_FILE HOME="$tmp_dir/home" CFGMS_CONTAINER_RUNTIME=podman \
+        TOOLING_TEST_RUNTIME_GUARD_LOG="$tmp_dir/guard.log" TOOLING_TEST_RUNTIME_GUARD_SUITE=self \
+        bash -c 'source "$1"; source "$2"; echo "rt=$CFGMS_CONTAINER_RUNTIME"; docker ps -q; echo "rc=$?"; podman info; echo "rc=$?"' \
+        _ "$lib" "$rt" 2>&1) || rc=$?
+    if [[ $rc -ne 0 ]] || ! grep -qx "rt=docker" <<<"$out" || [[ "$(grep -c '^rc=1$' <<<"$out")" -ne 2 ]]; then
+        log_fail "runtime guard: expected runtime docker and both calls to fail (rc=${rc}): ${out}"
+        return
+    fi
+    if [[ "$(grep -c . "$tmp_dir/guard.log" 2>/dev/null)" -ne 2 ]] \
+        || ! grep -q '^docker suite=self .* argv=ps -q$' "$tmp_dir/guard.log" \
+        || ! grep -q '^podman suite=self .* argv=info$' "$tmp_dir/guard.log"; then
+        log_fail "runtime guard: expected both calls in the guard log, got: $(cat "$tmp_dir/guard.log" 2>/dev/null)"
+        return
+    fi
+    out=$(TOOLING_TEST_RUNTIME_GUARD_LOG="$tmp_dir/guard2.log" \
+        bash -c 'source "$1"; PATH="$3:$PATH"; source "$2"; docker ps -q' _ "$lib" "$rt" "$tmp_dir/fake" 2>&1) || rc=$?
+    if [[ "$out" != "fake-docker ps -q" || -s "$tmp_dir/guard2.log" ]]; then
+        log_fail "runtime guard: a fake before the guard on PATH must answer (got '${out}')"
+        return
+    fi
+    log_pass "runtime guard: unfaked docker/podman calls fail and are logged; a fake wins; a host podman file is not read"
+}
+
 TOOLING_TABLE=(
+    "test_runtime_guard_blocks_unfaked_calls:claude-tooling"
+    "test_suites_source_runtime_guard:claude-tooling"
     "test_runner_refuses_symlinked_tooling:claude-tooling"
     "test_live_project_tests_require_opt_in:claude-tooling"
     "test_tooling_table_rejects_unknown_group:claude-tooling"
@@ -3532,8 +3653,10 @@ for entry in "${TOOLING_TABLE[@]}"; do
     fn="${entry%%:*}"
     grp="${entry#*:}"
     [[ -n "${SELECTED_GROUPS[$grp]:-}" ]] || continue
+    export TOOLING_TEST_RUNTIME_GUARD_SUITE="run-tooling-tests.sh:${fn}"
     "$fn"
 done
+check_runtime_guard_log
 
 echo "📊 Test Summary"
 echo "==============="

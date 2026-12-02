@@ -7,6 +7,9 @@
 #   3. Open PR: In Progress story with an open PR (even a draft) → not flagged
 
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 # Route lease calls to the hermetic mock so this test never touches real GitHub.

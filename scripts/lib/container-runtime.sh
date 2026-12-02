@@ -106,8 +106,10 @@ container_label_rows() {
   done
   ids=$(docker ps -q "$@") || return 1
   [[ -n "$ids" ]] || return 0
+  # --type container: an id is never read as an image or volume of the same
+  # name (docker and podman both accept the option).
   # shellcheck disable=SC2086  # one container id per word
-  docker inspect --format "$fmt" $ids | sed 's#^/##'
+  docker inspect --type container --format "$fmt" $ids | sed 's#^/##'
 }
 
 # container_time_epoch TIME prints TIME as whole epoch seconds (UTC), or
@@ -120,7 +122,9 @@ container_label_rows() {
 # GNU `date -d` rejects the podman form, so a caller that used it read every
 # podman time as unreadable. The zero time of a container that never started
 # or never finished (year 0001), and any year before 1970, return 1: a caller
-# treats it as unknown, never as "epoch, therefore ancient". Pure bash, no
+# treats it as unknown, never as "epoch, therefore ancient". So do an
+# impossible date or time (31 April, 29 February 2026, hour 24, an offset of
+# +01:60) and a time that is before 1970 in UTC. Pure bash, no
 # `date`, so GNU and BSD hosts read the same. The capacity probe's Python
 # parse_started (agent-dispatch.sh) reads the same two forms; it runs inside
 # a Python program and cannot call this function.
@@ -131,8 +135,15 @@ container_time_epoch() {
   local y=$((10#${BASH_REMATCH[1]})) m=$((10#${BASH_REMATCH[2]})) d=$((10#${BASH_REMATCH[3]}))
   local hh=$((10#${BASH_REMATCH[4]})) mi=$((10#${BASH_REMATCH[5]})) ss=$((10#${BASH_REMATCH[6]}))
   local tz="${BASH_REMATCH[8]}"
-  (( y >= 1970 && m >= 1 && m <= 12 && d >= 1 && d <= 31 && hh < 24 && mi < 60 && ss <= 60 )) \
-    || return 1
+  (( y >= 1970 && m >= 1 && m <= 12 && hh < 24 && mi < 60 && ss <= 60 )) || return 1
+  # The day must exist in that month: no 31 April, no 29 February outside a
+  # leap year (every 4th year, except centuries not divisible by 400).
+  local mdays=31
+  case "$m" in
+    4|6|9|11) mdays=30 ;;
+    2) if (( y % 4 == 0 && (y % 100 != 0 || y % 400 == 0) )); then mdays=29; else mdays=28; fi ;;
+  esac
+  (( d >= 1 && d <= mdays )) || return 1
   # Days since 1970-01-01 of a Gregorian date (H. Hinnant's days_from_civil;
   # y >= 1970, so every division is of a non-negative number).
   local yy era yoe doy doe days epoch
@@ -146,9 +157,13 @@ container_time_epoch() {
   if [[ "$tz" != "Z" ]]; then
     local sign="${tz:0:1}" off="${tz:1}"
     off="${off/:/}"
-    off=$(( 10#${off:0:2} * 3600 + 10#${off:2:2} * 60 ))
+    local oh=$((10#${off:0:2})) om=$((10#${off:2:2}))
+    (( oh < 24 && om < 60 )) || return 1
+    off=$(( oh * 3600 + om * 60 ))
     # +0100 is one hour ahead of UTC: subtract it to get UTC.
     if [[ "$sign" == "+" ]]; then epoch=$(( epoch - off )); else epoch=$(( epoch + off )); fi
   fi
+  # 1970-01-01T00:30:00+01:00 is before the epoch: unknown, as year 0001 is.
+  (( epoch >= 0 )) || return 1
   printf '%s\n' "$epoch"
 }

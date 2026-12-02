@@ -39,6 +39,9 @@
 #
 # Run: bash .claude/tooling/devcontainer/init-firewall_test.sh
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/tests/lib-test-runtime.sh"
 
 # Resolve the real tools this suite drives. dnsmasq is commonly in /usr/sbin,
 # which is off a non-root user's PATH (agent containers, some hosts), so fall

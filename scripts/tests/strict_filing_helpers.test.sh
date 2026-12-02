@@ -20,6 +20,9 @@
 #
 # Run: bash .claude/tooling/scripts/tests/strict_filing_helpers.test.sh
 set -uo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 unset GIT_DIR GIT_WORK_TREE CFGMS_AUTONOMOUS
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"

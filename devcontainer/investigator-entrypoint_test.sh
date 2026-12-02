@@ -33,6 +33,9 @@
 #
 # Run: bash .claude/tooling/devcontainer/investigator-entrypoint_test.sh
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/tests/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENTRYPOINT="$SCRIPT_DIR/scripts/investigator-entrypoint.sh"
@@ -652,19 +655,23 @@ echo "--- exec_as_agent keeps docker's supplementary groups (real image, as root
 # launch-investigator mounts the ollama key readable only through a numeric
 # group it adds with --group-add. The drop to `agent` must keep that group, or
 # the key is unreadable and every ollama call fails 401. This needs root and
-# the real `agent` account, so it runs in cfg-agent:latest; without Docker or
-# the image it is reported as NOT RUN, never as passed.
+# the real `agent` account, so it runs in cfg-agent:latest. It reaches the
+# host's real docker, so it runs only when a person opts in with
+# TOOLING_TEST_REAL_IMAGE=1; otherwise, and without Docker or the image, it is
+# reported as NOT RUN, never as passed.
 DROP_IMAGE="${CFGMS_TEST_AGENT_IMAGE:-cfg-agent:latest}"
-if command -v docker >/dev/null 2>&1 && docker image inspect "$DROP_IMAGE" >/dev/null 2>&1; then
+real_docker() { PATH="$TOOLING_TEST_HOST_PATH" docker "$@"; }
+if [[ "${TOOLING_TEST_REAL_IMAGE:-}" == 1 ]] \
+    && real_docker image inspect "$DROP_IMAGE" >/dev/null 2>&1; then
     set +e
-    out=$(docker run --rm --group-add 4242 \
+    out=$(real_docker run --rm --group-add 4242 \
         -v "$ENTRYPOINT:/opt/investigator-entrypoint.sh:ro" \
         -e CFGMS_INVESTIGATOR_ENTRYPOINT_SOURCE_ONLY=1 \
         --entrypoint bash "$DROP_IMAGE" \
         -c 'source /opt/investigator-entrypoint.sh && exec_as_agent bash -c "echo uid=\$(id -u) user=\$(id -un) groups=\$(id -G | tr \" \" ,) home=\$HOME USER=\$USER LOGNAME=\$LOGNAME; grep -E \"^CapEff\" /proc/self/status"' 2>&1)
     rc=$?
     set -e
-    agent_uid=$(docker run --rm --entrypoint id "$DROP_IMAGE" -u agent)
+    agent_uid=$(real_docker run --rm --entrypoint id "$DROP_IMAGE" -u agent)
     assert_eq "$rc" "0" "exec_as_agent: container exits 0"
     assert_contains "$out" "uid=${agent_uid} user=agent" "exec_as_agent: runs as agent"
     assert_contains "$out" ",4242" "exec_as_agent: keeps the --group-add gid"
@@ -672,7 +679,7 @@ if command -v docker >/dev/null 2>&1 && docker image inspect "$DROP_IMAGE" >/dev
     assert_contains "$out" "home=/home/agent USER=agent LOGNAME=agent" "exec_as_agent: sets agent's HOME/USER/LOGNAME"
     assert_contains "$out" "CapEff:	0000000000000000" "exec_as_agent: no effective capabilities"
 else
-    echo "  NOT RUN: docker or image $DROP_IMAGE unavailable — exec_as_agent group test did not run"
+    echo "  NOT RUN: TOOLING_TEST_REAL_IMAGE=1 not set, or docker or image $DROP_IMAGE unavailable — exec_as_agent group test did not run"
 fi
 
 echo ""

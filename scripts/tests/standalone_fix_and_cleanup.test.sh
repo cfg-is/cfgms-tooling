@@ -10,6 +10,9 @@
 #
 # Hermetic: no docker, no gh, no network, nothing created on the real board.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 HELPER="${SCRIPT_DIR}/../pipeline-helper.sh"
