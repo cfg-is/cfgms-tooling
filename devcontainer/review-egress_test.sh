@@ -21,6 +21,9 @@
 #
 # Run: bash .claude/tooling/devcontainer/review-egress_test.sh
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/tests/lib-test-runtime.sh"
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENTRY="$DIR/scripts/review-entrypoint.sh"
