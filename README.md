@@ -108,7 +108,7 @@ in it cannot change what agents run or what the founder decided. One function,
     is handed the runtime binary (docker or podman), since it does not
     inherit the dispatch script's `docker()` shim;
   - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
-    messages), and there are no Go cache volumes;
+    messages) and is mounted read-only, and there are no Go cache volumes;
   - its input is `/review-input/` (read-only, fetched by the host): `pr.diff`
     (merge base to head) and the base and head copy of each changed manifest;
   - egress reaches only `api.anthropic.com`: `CFGMS_REVIEW_EGRESS=model-only`
@@ -141,9 +141,14 @@ in it cannot change what agents run or what the founder decided. One function,
     project settings files are ignored, and anything that would need a
     prompt is denied. So it cannot plant a `.pth` file, a `~/.claude` hook or
     a skill for a later step: a real run in the image wrote the verdict and
-    was refused writes to `~/.local`, `~/.claude` and `/tmp`. After the
-    session the entrypoint unsets `CLAUDE_CODE_OAUTH_TOKEN` and runs every
-    python with `-I`;
+    was refused writes to `~/.local`, `~/.claude` and `/tmp`. The token
+    never sits in a lasting process environment: the root part takes it
+    out of the environment before dnsmasq starts and hands it over as a
+    0400 file in a 0700 folder of `agent`'s; the agent part reads it into
+    an unexported shell variable, deletes the file, and only the claude
+    process gets it. A real run found no process whose
+    `/proc/<pid>/environ` held it after claude exited. Every python after
+    the session runs with `-I`;
   - the prompt forbids reading the PR title, body, commits and comments
     (upstream text), running a package manager or a build, and any network
     fetch. It judges only the diff: downgrades, added or removed packages,

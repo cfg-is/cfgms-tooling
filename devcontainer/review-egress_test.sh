@@ -60,6 +60,7 @@ STUB
 cat > "$TMP/bin/init-firewall.sh" <<'STUB'
 #!/usr/bin/env bash
 echo "base=${CFGMS_TEST_DNSMASQ_BASE_CONF:-} frag=${CFGMS_TEST_DNSMASQ_FRAGMENT_DIR:-} harness=${CFGMS_SECURITY_REVIEW_HARNESS:-}" >> "$EGRESS_LOG"
+echo "init-firewall token=${CLAUDE_CODE_OAUTH_TOKEN+in-env}" >> "$EGRESS_LOG"
 exit "${FW_RC:-0}"
 STUB
 # dig: DIG_GITHUB / DIG_API are the A records it answers
@@ -85,7 +86,18 @@ STUB
 cat > "$TMP/bin/runuser" <<'STUB'
 #!/usr/bin/env bash
 echo "runuser nonessential=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-} errors=${DISABLE_ERROR_REPORTING:-} telemetry=${DISABLE_TELEMETRY:-}" >> "$EGRESS_LOG"
+echo "runuser token=${CLAUDE_CODE_OAUTH_TOKEN+in-env}" >> "$EGRESS_LOG"
 exit 0
+STUB
+# install/chown: no root here, so make the folder and log the owner asked for
+cat > "$TMP/bin/install" <<'STUB'
+#!/usr/bin/env bash
+echo "install $*" >> "$EGRESS_LOG"
+mkdir -p "${@: -1}" && chmod 0700 "${@: -1}"
+STUB
+cat > "$TMP/bin/chown" <<'STUB'
+#!/usr/bin/env bash
+echo "chown $*" >> "$EGRESS_LOG"
 STUB
 chmod +x "$TMP/bin/"*
 printf 'server=/api.anthropic.com/9.9.9.9\nserver=/sentry.io/9.9.9.9\n' > "$TMP/wide.conf"
@@ -95,9 +107,10 @@ printf '# nothing\n' > "$TMP/frag-empty/claude.conf"
 printf 'no-resolv\nserver=/github.com/9.9.9.9\n' > "$TMP/bad.conf"
 
 run_entry() {  # run_entry <CFGMS_REVIEW_EGRESS>; env overrides as VAR=value before the call; rc in $rc
-  rm -f "$TMP/egress.log"
+  rm -rf "$TMP/egress.log" "$TMP/tokdir"
   rc=0
   env PATH="$TMP/bin:$PATH" EGRESS_LOG="$TMP/egress.log" CFGMS_REVIEW_EGRESS="$1" \
+    CLAUDE_CODE_OAUTH_TOKEN="${ROOT_TOKEN:-tok-root-test}" CFGMS_TEST_REVIEW_TOKEN_DIR="$TMP/tokdir" \
     CFGMS_TEST_MODEL_ONLY_CONF="${BASE:-$MODEL_ONLY}" CFGMS_TEST_MODEL_ONLY_FRAGMENT_DIR="${FRAG:-$MODEL_FRAG_DIR}" \
     DIG_API="${DIG_API-160.79.104.10\n}" DIG_GITHUB="${DIG_GITHUB:-}" CFGMS_TEST_DISABLE_IPV6="${V6DIS:-$TMP/v6-0}" \
     bash "$ENTRY" > "$TMP/out" 2>&1 || rc=$?
@@ -106,7 +119,14 @@ log_has() { grep -qxF -- "$1" "$TMP/egress.log"; }
 echo 0 > "$TMP/v6-0"; echo 1 > "$TMP/v6-1"
 not_dropped() { [[ $rc != 0 ]] && ! grep -q '^runuser' "$TMP/egress.log" 2>/dev/null; }
 
+run_entry model-only
+check "model-only root: the token is out of the environment before the firewall (dnsmasq) and runuser" \
+  '[[ $rc == 0 ]] && log_has "init-firewall token=" && log_has "runuser token="'
+check "model-only root: the token is handed over as a 0400 file in a 0700 folder of agent's" \
+  '[[ "$(cat "$TMP/tokdir/token")" == tok-root-test && "$(stat -c %a "$TMP/tokdir/token")" == 400 && "$(stat -c %a "$TMP/tokdir")" == 700 ]] && log_has "install -d -m 0700 -o agent -g agent $TMP/tokdir" && log_has "chown agent:agent $TMP/tokdir/token"'
 run_entry ""
+check "no egress mode: the token stays in the environment as before, no token file" \
+  'log_has "runuser token=in-env" && [[ ! -e "$TMP/tokdir" ]]'
 check "no egress mode: the normal firewall, no 443 change" \
   '[[ $rc == 0 ]] && log_has "base= frag= harness=" && ! grep -q "^iptables" "$TMP/egress.log" && grep -q "^runuser" "$TMP/egress.log"'
 DIG_API='160.79.104.10\n160.79.104.11\n' run_entry model-only
@@ -155,12 +175,13 @@ check "an unknown egress mode: refused" 'not_dropped && [[ ! -e "$TMP/egress.log
 
 # --- 2. review-entrypoint.sh's agent branch ----------------------------------
 mkdir -p "$TMP/agent-bin" "$TMP/home"
-printf '#!/usr/bin/env bash\nexit 0\n' > "$TMP/agent-bin/setup-env.sh"
+printf '#!/usr/bin/env bash\necho "setup-env token=${CLAUDE_CODE_OAUTH_TOKEN+in-env}" >> "$PY_LOG"\n' > "$TMP/agent-bin/setup-env.sh"
 cat > "$TMP/agent-bin/claude" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "$@" > "$CLAUDE_ARGS"
 echo "pwd=$PWD" >> "$CLAUDE_ARGS"
 echo "claude" >> "$PY_LOG"
+echo "token=${CLAUDE_CODE_OAUTH_TOKEN:-}" >> "$CLAUDE_ARGS"
 echo "nonessential=${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-} errors=${DISABLE_ERROR_REPORTING:-} telemetry=${DISABLE_TELEMETRY:-}" >> "$CLAUDE_ARGS"
 exit 0
 STUB
@@ -170,16 +191,31 @@ cat > "$TMP/agent-bin/python3" <<'STUB'
 echo "python3 $1 token=${CLAUDE_CODE_OAUTH_TOKEN:+set}" >> "$PY_LOG"
 exec /usr/bin/python3 "$@"
 STUB
+# cat (reads the prompt before the session): logs whether the token is set
+cat > "$TMP/agent-bin/cat" <<'STUB'
+#!/usr/bin/env bash
+echo "cat token=${CLAUDE_CODE_OAUTH_TOKEN:+set}" >> "$PY_LOG"
+exec /bin/cat "$@"
+STUB
 chmod +x "$TMP/agent-bin/"*
 mkdir -p "$TMP/promptdir"
 printf 'Review pr:4242\n' > "$TMP/promptdir/.acceptance-review-prompt.md"
-run_agent() {  # run_agent <CFGMS_REVIEW_EGRESS> <token>; rc in $rc
-  rm -f "$TMP/claude.args" "$TMP/py.log"
+run_agent() {  # run_agent <CFGMS_REVIEW_EGRESS> <token> [env]; rc in $rc
+  # model-only gets the token as the root part's file (unless "env": then in
+  # the environment, which it must refuse); other modes in the environment
+  rm -rf "$TMP/claude.args" "$TMP/py.log" "$TMP/agtok"
+  mkdir -p "$TMP/agtok"
+  local tokargs=("CLAUDE_CODE_OAUTH_TOKEN=$2")
+  if [[ "$1" == model-only && "${3:-}" != env ]]; then
+    tokargs=(-u CLAUDE_CODE_OAUTH_TOKEN)
+    [[ -n "$2" ]] && printf '%s' "$2" > "$TMP/agtok/token"
+  fi
   rc=0
   env -u CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC -u DISABLE_ERROR_REPORTING -u DISABLE_TELEMETRY \
+    "${tokargs[@]}" CFGMS_TEST_REVIEW_TOKEN_DIR="$TMP/agtok" \
     PATH="$TMP/agent-bin:$TMP/bin:$PATH" FAKE_UID=1000 HOME="$TMP/home" CLAUDE_ARGS="$TMP/claude.args" \
     PY_LOG="$TMP/py.log" CFGMS_TEST_REVIEW_INPUT_DIR=/ri CFGMS_TEST_REVIEW_VERDICT_DIR=/rv \
-    CFGMS_REVIEW_EGRESS="$1" CLAUDE_CODE_OAUTH_TOKEN="$2" CFGMS_TEST_REVIEW_PROMPT_FILE="$TMP/promptdir/.acceptance-review-prompt.md" \
+    CFGMS_REVIEW_EGRESS="$1" CFGMS_TEST_REVIEW_PROMPT_FILE="$TMP/promptdir/.acceptance-review-prompt.md" \
     CFGMS_MODEL_ROUTING_FILE="$TMP/none.yaml" bash "$ENTRY" > "$TMP/agent.out" 2>&1 || rc=$?
 }
 run_agent model-only tok
@@ -195,6 +231,13 @@ check "agent, model-only: the file tools reach only the prompt folder, the input
   'grep -A2 -x -- "--add-dir" "$TMP/claude.args" | tr "\n" " " | grep -qx -- "--add-dir /ri /rv " && grep -qx "pwd=$TMP/promptdir" "$TMP/claude.args"'
 check "agent: every python after the session runs with -I and without the token" \
   'sed -n "/^claude$/,\$p" "$TMP/py.log" | grep -q "^python3" && ! sed -n "/^claude$/,\$p" "$TMP/py.log" | grep "^python3" | grep -qv "^python3 -I token=$"'
+check "agent, model-only: only claude gets the token (from the file, which is then gone); setup-env never sees it" \
+  'grep -qx "token=tok" "$TMP/claude.args" && [[ ! -e "$TMP/agtok/token" ]] && grep -qx "setup-env token=" "$TMP/py.log"'
+check "agent, model-only: no helper process (cat before the session, python after) gets the token" \
+  'grep -qx "cat token=" "$TMP/py.log" && ! grep -q "token=set" "$TMP/py.log"'
+run_agent model-only tok env
+check "agent, model-only with the token in its environment: refused, claude not run" \
+  '[[ $rc != 0 && ! -e "$TMP/claude.args" ]] && grep -q "must not hold the token in its environment" "$TMP/agent.out"'
 run_agent model-only ""
 check "agent, model-only without the long-lived token: refused, claude not run" \
   '[[ $rc != 0 && ! -e "$TMP/claude.args" ]] && grep -q "long-lived token" "$TMP/agent.out"'

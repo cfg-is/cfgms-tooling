@@ -799,6 +799,7 @@ cat > "$PR_ROOT/bin/docker" <<'STUB'
 if [[ "${1:-}" == run ]]; then
   printf '%s\n' "$@" > "$PR_ROOT/docker-args.txt"
   for a in "$@"; do
+    [[ "$a" == *:/workspace:ro ]] && a="${a%:ro}"
     [[ "$a" == *:/workspace ]] && cp "${a%:/workspace}/.acceptance-review-prompt.md" "$PR_ROOT/prompt.md"
     [[ "$a" == *:/review-input:ro ]] && cp "${a%:/review-input:ro}/pr.diff" "$PR_ROOT/review-input.diff" \
       && cp -r "${a%:/review-input:ro}" "$PR_ROOT/review-input"
@@ -1079,7 +1080,7 @@ assert_adv "dependency (Dependabot): no PR body text in the prompt" "! grep -qF 
 assert_adv "dependency (Dependabot): no GH_TOKEN and no lease key in the container" "grep -qx 'CFGMS_AGENT_MODE=true' '$PR_ROOT/docker-args.txt' && ! grep -q '^GH_TOKEN=' '$PR_ROOT/docker-args.txt' && ! grep -q '^CFGMS_LEASE_KEY=' '$PR_ROOT/docker-args.txt'"
 assert_adv "dependency (Dependabot): the host diff is mounted read-only at /review-input" "grep -qE ':/review-input:ro\$' '$PR_ROOT/docker-args.txt' && grep -qx 'diff --git a/go.mod b/go.mod' '$PR_ROOT/review-input.diff'"
 assert_adv "dependency (Dependabot): no Go cache volumes" "! grep -q 'cfgms-go-' '$PR_ROOT/docker-args.txt'"
-assert_adv "dependency (Dependabot): /workspace is a folder with only the prompt (no checkout, no .git)" "grep -qE '/\.review-ws:/workspace\$' '$PR_ROOT/docker-args.txt' && [[ \"\$(cat '$PR_ROOT/workspace-ls.txt')\" == '.acceptance-review-prompt.md' ]]"
+assert_adv "dependency (Dependabot): /workspace is a read-only folder with only the prompt (no checkout, no .git)" "grep -qE '/\.review-ws:/workspace:ro\$' '$PR_ROOT/docker-args.txt' && [[ \"\$(cat '$PR_ROOT/workspace-ls.txt')\" == '.acceptance-review-prompt.md' ]]"
 assert_adv "dependency (Dependabot): model-only egress and its base file mounted read-only" "grep -qx 'CFGMS_REVIEW_EGRESS=model-only' '$PR_ROOT/docker-args.txt' && grep -qE 'dnsmasq-allowlist-model-only\.conf:/etc/cfgms-egress/model-only-base\.conf:ro\$' '$PR_ROOT/docker-args.txt'"
 assert_adv "dependency (Dependabot): base and head copies of each changed manifest in /review-input" "[[ -s '$PR_ROOT/review-input/base/go.mod' && -s '$PR_ROOT/review-input/head/go.mod' && -s '$PR_ROOT/review-input/base/go.sum' && -s '$PR_ROOT/review-input/head/go.sum' ]]"
 assert_adv "dependency (Dependabot): the prompt forbids package managers, builds and network fetches" "grep -qF 'Do not run a package manager or a build' '$PR_ROOT/prompt.md' && grep -qF 'fetch nothing from the network' '$PR_ROOT/prompt.md'"
@@ -1091,7 +1092,7 @@ assert_adv "dependency (Dependabot): the verdict file, the outbox is mounted" "g
 rm -rf "$PR_ROOT/records"
 # another class still gets its token: the claude_dir launch keeps GH_TOKEN
 run_nostory tok-claude false "" ".claude/agents/x.md\t\tmodified"
-assert_adv "claude_dir keeps its checkout, the Go caches and the normal egress" "grep -qE 'review-pr-4242:/workspace\$|[^s]:/workspace\$' '$PR_ROOT/docker-args.txt' && ! grep -q '/\.review-ws:/workspace' '$PR_ROOT/docker-args.txt' && grep -q 'cfgms-go-build-cache' '$PR_ROOT/docker-args.txt' && ! grep -q 'CFGMS_REVIEW_EGRESS' '$PR_ROOT/docker-args.txt'"
+assert_adv "claude_dir keeps its checkout, the Go caches and the normal egress" "grep -qE 'review-pr-4242:/workspace\$|[^s]:/workspace\$' '$PR_ROOT/docker-args.txt' && ! grep -q '/\.review-ws:/workspace' '$PR_ROOT/docker-args.txt' && ! grep -q ':/workspace:ro' '$PR_ROOT/docker-args.txt' && grep -q 'cfgms-go-build-cache' '$PR_ROOT/docker-args.txt' && ! grep -q 'CFGMS_REVIEW_EGRESS' '$PR_ROOT/docker-args.txt'"
 assert_adv "claude_dir still gets GH_TOKEN and the lease key, no /review-input" "grep -q '^GH_TOKEN=' '$PR_ROOT/docker-args.txt' && grep -qx 'CFGMS_LEASE_KEY=pr-4242' '$PR_ROOT/docker-args.txt' && ! grep -q '/review-input' '$PR_ROOT/docker-args.txt'"
 rm -rf "$PR_ROOT/records"
 # the diff cannot be fetched: refused, no container

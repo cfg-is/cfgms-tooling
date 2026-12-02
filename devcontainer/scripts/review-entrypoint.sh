@@ -107,7 +107,22 @@ if [[ "$(id -u)" -eq 0 ]]; then
     case "${CFGMS_REVIEW_EGRESS:-}" in
         "") init-firewall.sh ;;
         model-only)
+            # The token leaves the environment first, before dnsmasq or any
+            # other process starts, and reaches the agent side only as a
+            # 0400 file in a 0700 folder of agent's that the agent side
+            # reads into a shell variable and deletes. Only the claude
+            # process gets it in its environment, so once claude exits no
+            # process holds it in /proc/<pid>/environ.
+            review_token="${CLAUDE_CODE_OAUTH_TOKEN:-}"
+            unset CLAUDE_CODE_OAUTH_TOKEN
             model_only_firewall || exit 1
+            if [[ -n "$review_token" ]]; then
+                token_dir="${CFGMS_TEST_REVIEW_TOKEN_DIR:-/run/cfgms-review}"
+                install -d -m 0700 -o agent -g agent "$token_dir" || exit 1
+                (umask 077 && printf '%s' "$review_token" > "${token_dir}/token") || exit 1
+                chown agent:agent "${token_dir}/token" && chmod 0400 "${token_dir}/token" || exit 1
+            fi
+            unset review_token
             export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1 DISABLE_ERROR_REPORTING=1 DISABLE_TELEMETRY=1 ;;
         *)
             echo "ERROR: unknown CFGMS_REVIEW_EGRESS '${CFGMS_REVIEW_EGRESS}'; refusing to start" >&2
@@ -168,7 +183,21 @@ CLAUDE_PERM_ARGS=(--dangerously-skip-permissions)
 REVIEW_INPUT_DIR="${CFGMS_TEST_REVIEW_INPUT_DIR:-/review-input}"
 REVIEW_VERDICT_DIR="${CFGMS_TEST_REVIEW_VERDICT_DIR:-/review-verdict}"
 if [[ "${CFGMS_REVIEW_EGRESS:-}" == model-only ]]; then
-    if [[ -z "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]]; then
+    # The token is never in this process's environment (the root part took
+    # it out): it is read from the root part's file into a shell variable
+    # that is not exported, the file is deleted, and only the claude command
+    # below gets it.
+    if [[ -n "${CLAUDE_CODE_OAUTH_TOKEN+x}" ]]; then
+        echo "ERROR: the model-only reviewer must not hold the token in its environment; refusing to start" >&2
+        exit 1
+    fi
+    review_token_file="${CFGMS_TEST_REVIEW_TOKEN_DIR:-/run/cfgms-review}/token"
+    CLAUDE_CODE_OAUTH_TOKEN=""
+    if [[ -f "$review_token_file" ]]; then
+        CLAUDE_CODE_OAUTH_TOKEN="$(<"$review_token_file")"
+        rm -f "$review_token_file"
+    fi
+    if [[ -z "$CLAUDE_CODE_OAUTH_TOKEN" ]]; then
         echo "ERROR: the model-only reviewer runs only with the long-lived token (CLAUDE_CODE_OAUTH_TOKEN); refusing to start" >&2
         exit 1
     fi
@@ -248,10 +277,19 @@ if [[ "${CFGMS_REVIEW_EGRESS:-}" == model-only ]]; then
     # the working folder is the prompt's (/workspace: the prompt alone)
     cd "$(dirname "$PROMPT_FILE")"
 fi
-claude "${CLAUDE_PERM_ARGS[@]}" "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
+if [[ "${CFGMS_REVIEW_EGRESS:-}" == model-only ]]; then
+    # the one process that gets the token in its environment
+    CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" \
+        claude "${CLAUDE_PERM_ARGS[@]}" "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
+else
+    claude "${CLAUDE_PERM_ARGS[@]}" "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
+fi
 # The session is over: nothing after this needs the token, and every later
 # python runs isolated (-I: no user site, no PYTHON* env, no script folder on
-# the path), so nothing the session wrote under $HOME runs with it.
+# the path), so nothing the session wrote under $HOME runs with it. In
+# model-only mode no process environment holds the token any more; in the
+# other modes this shell's own environment still does (only its children
+# lose it).
 unset CLAUDE_CODE_OAUTH_TOKEN
 
 # --- Phase 2: Failsafe project status reset ---

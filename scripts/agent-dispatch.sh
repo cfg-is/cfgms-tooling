@@ -4798,6 +4798,7 @@ PROMPT_EOF
     review_lease_args=()
     review_input_mount=()
     review_workspace="$real_path"
+    review_workspace_mode=""
     review_cache_mounts=(-v "cfgms-go-build-cache:/home/agent/.cache/go-build"
                          -v "cfgms-go-mod-cache:/home/agent/go/pkg/mod")
     review_egress_args=()
@@ -4830,6 +4831,8 @@ PROMPT_EOF
       mkdir -p "$review_workspace"
       mv "${clone_dir}/${REVIEW_PROMPT_FILE}" "${review_workspace}/${REVIEW_PROMPT_FILE}"
       review_cache_mounts=()
+      # read-only: the reviewer writes only its verdict (/review-verdict)
+      review_workspace_mode=":ro"
       review_egress_args=(-e "CFGMS_REVIEW_EGRESS=model-only"
         -e "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" -e "DISABLE_ERROR_REPORTING=1" -e "DISABLE_TELEMETRY=1"
         -v "${REPO_ROOT}/.claude/tooling/devcontainer/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/model-only-base.conf:ro"
@@ -4892,7 +4895,7 @@ PROMPT_EOF
       --memory=4g \
       --cpus=4 \
       --stop-timeout=1800 \
-      -v "${review_workspace}:/workspace" \
+      -v "${review_workspace}:/workspace${review_workspace_mode}" \
       "${AGENT_CRED_ARGS[@]}" \
       -v "$(agent_trust_file "${container_name}"):/home/agent/.claude.json" \
       "${review_cache_mounts[@]}" \
