@@ -3062,6 +3062,33 @@ _ACTIVE_RUN_STATUSES = {"queued", "in_progress", "waiting", "requested", "pendin
 _RERUNNABLE_CONCLUSIONS = {"failure", "cancelled", "timed_out"}
 
 
+def _newest_run_per_workflow(runs):
+    """Keep only the newest workflow run per workflow on a head.
+
+    A head can carry several runs of one workflow: a close+reopen or a fresh
+    event starts a new run on the same SHA (PR #6652: CLA Check ended
+    startup_failure, then a later run on the same head succeeded). Only the
+    newest run says what that workflow reports now; an older run is history.
+    Runs are keyed by workflow_id, falling back to path, then name. Newest is
+    the latest created_at, ties broken by the larger id. A re-run attempt
+    (run_attempt > 1) keeps its run id and REST returns its latest attempt,
+    so attempts need no handling here. Runs with no key at all are kept.
+    """
+    newest = {}
+    unkeyed = []
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    for r in runs:
+        key = r.get("workflow_id") or r.get("path") or r.get("name")
+        if not key:
+            unkeyed.append(r)
+            continue
+        rank = (_parse_iso8601(r.get("created_at")) or floor, r.get("id") or 0)
+        held = newest.get(key)
+        if held is None or rank > held[0]:
+            newest[key] = (rank, r)
+    return [r for _, r in newest.values()] + unkeyed
+
+
 def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
     """Decide whether a PR whose CI rollup is `pending` is actually stuck.
 
@@ -3073,8 +3100,12 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
        "remedy": "rebase"|"rerun",
        "rerun_run_ids": [...], "runs": [names], "detail": str}
 
+    Only the newest run per workflow counts (_newest_run_per_workflow): an
+    older run superseded by a newer run of the same workflow on the same head
+    says nothing about what that workflow reports now.
+
     Stuck when (Issue #5948):
-    - any run on the head ended `startup_failure` — its checks will never
+    - the newest run of any workflow on the head ended `startup_failure` — its checks will never
       report, so the PR would wait forever; or
     - no run on the head is queued/in progress and the newest run activity
       (or the head commit, when no run exists) is older than
@@ -3086,7 +3117,7 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
     """
     if (ci or {}).get("overall") != "pending" or runs is None:
         return None
-    runs = [r for r in runs if isinstance(r, dict)]
+    runs = _newest_run_per_workflow([r for r in runs if isinstance(r, dict)])
 
     startup_failed = [r for r in runs if (r.get("conclusion") or "").lower() == "startup_failure"]
     if startup_failed:

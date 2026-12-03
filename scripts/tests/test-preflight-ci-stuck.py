@@ -39,9 +39,10 @@ def _iso(dt):
     return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def _run(run_id, name, status="completed", conclusion="success", attempt=1, updated=None):
+def _run(run_id, name, status="completed", conclusion="success", attempt=1, updated=None,
+         workflow_id=None, created=None):
     """A workflow run as returned by `actions/runs?head_sha=` (fields used)."""
-    return {
+    run = {
         "id": run_id,
         "name": name,
         "status": status,
@@ -49,6 +50,11 @@ def _run(run_id, name, status="completed", conclusion="success", attempt=1, upda
         "run_attempt": attempt,
         "updated_at": _iso(updated or (NOW - timedelta(hours=17))),
     }
+    if workflow_id is not None:
+        run["workflow_id"] = workflow_id
+    if created is not None:
+        run["created_at"] = _iso(created)
+    return run
 
 
 def _pending_rollup():
@@ -203,6 +209,87 @@ class TestClassifyCiStuck(unittest.TestCase):
         runs = [_run(11, "Test Suite", conclusion="cancelled", attempt=2, updated=old)]
         stuck = self.pf.classify_ci_stuck(self.ci, runs, NOW)
         self.assertEqual(stuck["remedy"], "rebase")
+
+    # --- only the newest run per workflow on the head counts (PR #6652) ---
+
+    def test_6652_older_startup_failure_newer_success_is_not_stuck(self):
+        """PR #6652, head c02fe3c: CLA Check run 47002343155 ended
+        startup_failure, a close+reopen started run 47014796606 on the same
+        head, which succeeded. Another workflow's newer run is still going."""
+        first, second = NOW - timedelta(minutes=90), NOW - timedelta(minutes=5)
+        runs = [
+            _run(47002343155, "CLA Check", conclusion="startup_failure",
+                 workflow_id=283898013, created=first, updated=first),
+            _run(47014796606, "CLA Check", workflow_id=283898013,
+                 created=second, updated=second),
+            _run(47002343273, "Test Suite Validation", workflow_id=178544154,
+                 created=first, updated=first),
+            _run(47014796422, "Test Suite Validation", status="in_progress", conclusion=None,
+                 workflow_id=178544154, created=second, updated=second),
+        ]
+        self.assertIsNone(self.pf.classify_ci_stuck(self.ci, runs, NOW))
+        # order of the REST list must not matter
+        self.assertIsNone(self.pf.classify_ci_stuck(self.ci, list(reversed(runs)), NOW))
+
+    def test_newer_startup_failure_after_older_success_is_stuck(self):
+        first, second = NOW - timedelta(minutes=90), NOW - timedelta(minutes=5)
+        runs = [
+            _run(100, "CLA Check", workflow_id=7, created=first, updated=first),
+            _run(200, "CLA Check", conclusion="startup_failure", workflow_id=7,
+                 created=second, updated=second),
+        ]
+        stuck = self.pf.classify_ci_stuck(self.ci, runs, NOW)
+        self.assertIsNotNone(stuck)
+        self.assertEqual(stuck["kind"], "startup_failure")
+        self.assertEqual(stuck["runs"], ["CLA Check"])
+
+    def test_same_created_at_newest_is_larger_id(self):
+        same = NOW - timedelta(minutes=5)
+        runs = [
+            _run(300, "CLA Check", conclusion="startup_failure", workflow_id=7, created=same),
+            _run(301, "CLA Check", workflow_id=7, created=same,
+                 status="in_progress", conclusion=None, updated=same),
+        ]
+        self.assertIsNone(self.pf.classify_ci_stuck(self.ci, runs, NOW))
+
+    def test_workflow_id_keys_runs_not_name(self):
+        """Two workflows can share a display name; a newer run of one does not
+        supersede a startup_failure of the other."""
+        first, second = NOW - timedelta(minutes=90), NOW - timedelta(minutes=5)
+        runs = [
+            _run(400, "Gate", conclusion="startup_failure", workflow_id=1, created=first),
+            _run(401, "Gate", workflow_id=2, created=second, updated=second),
+        ]
+        stuck = self.pf.classify_ci_stuck(self.ci, runs, NOW)
+        self.assertIsNotNone(stuck)
+        self.assertEqual(stuck["kind"], "startup_failure")
+
+    def test_stale_pending_ignores_superseded_cancelled_run(self):
+        """An older cancelled run superseded by a newer success of the same
+        workflow is not re-run; the remedy falls to rebase."""
+        older, newer = NOW - timedelta(hours=3), NOW - timedelta(hours=2)
+        runs = [
+            _run(500, "Test Suite", conclusion="cancelled", workflow_id=9,
+                 created=older, updated=older),
+            _run(501, "Test Suite", workflow_id=9, created=newer, updated=newer),
+        ]
+        stuck = self.pf.classify_ci_stuck(self.ci, runs, NOW)
+        self.assertEqual(stuck["kind"], "stale_pending")
+        self.assertEqual(stuck["remedy"], "rebase")
+        self.assertEqual(stuck["rerun_run_ids"], [])
+
+    def test_stale_pending_ignores_superseded_active_run(self):
+        """An older run that still reads in_progress, superseded by a newer
+        completed run of the same workflow, does not keep the PR in defer."""
+        older, newer = NOW - timedelta(hours=3), NOW - timedelta(hours=2)
+        runs = [
+            _run(600, "Test Suite", status="in_progress", conclusion=None, workflow_id=9,
+                 created=older, updated=older),
+            _run(601, "Test Suite", workflow_id=9, created=newer, updated=newer),
+        ]
+        stuck = self.pf.classify_ci_stuck(self.ci, runs, NOW)
+        self.assertIsNotNone(stuck)
+        self.assertEqual(stuck["kind"], "stale_pending")
 
     def test_threshold_is_a_named_constant(self):
         self.assertIsInstance(self.pf.CI_STALE_PENDING_MINUTES, int)
