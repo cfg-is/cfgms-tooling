@@ -1319,8 +1319,10 @@ def gh_json(args, partial_ok=False):
 
 def graphql(query, partial_ok=False, **vars):
     args = ['api', 'graphql', '-f', f'query={query}']
+    # -f sends a string as it is; -F would turn a value such as "123" or
+    # "true" into a number or a boolean. Only ints go through -F.
     for k, v in vars.items():
-        args += ['-F', f'{k}={v}']
+        args += ['-F' if isinstance(v, int) else '-f', f'{k}={v}']
     return gh_json(args, partial_ok=partial_ok)
 
 
@@ -1333,9 +1335,10 @@ def label_names(node):
             if l and l.get('name')]
 
 
-def read_all(conn, filter_by, fields):
+def read_all(conn, filter_by, fields, label):
     """All open nodes of repository.<conn>, page by page. A failed page ends
-    the read: items on pages not read are taken on a later cycle."""
+    the read with LOCK_SWEEP_PARTIAL:<label>; the items already read are
+    still handled, and items on pages not read are taken on a later cycle."""
     nodes, cursor = [], None
     for _ in range(MAX_PAGES):
         decl = ',$c:String!' if cursor else ''
@@ -1347,6 +1350,7 @@ def read_all(conn, filter_by, fields):
         res = graphql(q, o=owner, n=name, **extra)
         page = (((res or {}).get('data') or {}).get('repository') or {}).get(conn)
         if not page:
+            print(f'LOCK_SWEEP_PARTIAL:{label}')
             break
         nodes += [n for n in (page.get('nodes') or []) if n]
         info = page.get('pageInfo') or {}
@@ -1371,7 +1375,12 @@ def internal_author(pr):
     Any answer that is not a clear yes is a no."""
     if pr.get('isCrossRepository') is not False:
         return False
-    login = ((pr.get('author') or {}).get('login') or '').strip()
+    author = pr.get('author') or {}
+    # A Bot or a Mannequin author is never internal; a Bot's login is its bare
+    # app slug, which could match a user's login in the permission lookup.
+    if author.get('__typename') != 'User':
+        return False
+    login = (author.get('login') or '').strip()
     if not login:
         return False
     if login not in _perms:
@@ -1384,10 +1393,10 @@ def internal_author(pr):
 # Only `locked: true` counts as locked; a missing value is unlocked (locking
 # is idempotent), so a read gap never skips a lock.
 prs = read_all('pullRequests', '',
-               'number id headRefName isCrossRepository locked author{login} '
-               'labels(first:100){nodes{name}}')
+               'number id headRefName isCrossRepository locked author{__typename login} '
+               'labels(first:100){nodes{name}}', 'prs')
 issues = read_all('issues', ',filterBy:{labels:["internal"]}',
-                  'number id locked labels(first:100){nodes{name}}')
+                  'number id locked labels(first:100){nodes{name}}', 'issues')
 issue_labels = {str(i['number']): label_names(i) for i in issues if 'number' in i}
 
 # 1. Open pipeline PRs (feature/story-*, feature/item-*, and a slice of an
@@ -1407,11 +1416,15 @@ for pr in prs:
     # branches have no issue to read from, so cap carry only applies to story-*.
     # A slice carries the tags of its epic.
     m = slice_m or re.match(r'feature/story-(\d+)', head)
-    work.append((pr, m.group(1) if m else None))
+    work.append((pr, str(int(m.group(1))) if m else None))
 
 # Labels of a linked issue that is not an open `internal` issue (read above):
 # one aliased query per 50 issues. A failed alias = no cap carry this cycle.
-need = sorted({n for _, n in work if n and n not in issue_labels}, key=int)
+# A number above GraphQL's Int range (2^31-1) is no issue and would fail the
+# whole query, so it is left out (that PR gets no cap carry).
+GRAPHQL_INT_MAX = 2147483647
+need = sorted({n for _, n in work
+               if n and n not in issue_labels and int(n) <= GRAPHQL_INT_MAX}, key=int)
 for i in range(0, len(need), 50):
     chunk = need[i:i + 50]
     q = ('query($o:String!,$n:String!){repository(owner:$o,name:$n){'

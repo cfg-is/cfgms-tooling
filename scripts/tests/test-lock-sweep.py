@@ -48,7 +48,7 @@ if fail.get("call") == call_no or (fail.get("match") and fail["match"] in text):
 
 def var(name):
     for i, a in enumerate(argv):
-        if a == "-F" and argv[i + 1].startswith(name + "="):
+        if a in ("-f", "-F") and argv[i + 1].startswith(name + "="):
             return argv[i + 1].split("=", 1)[1]
     return None
 
@@ -76,6 +76,10 @@ if argv[:2] == ["api", "graphql"]:
                  for i in world.get("issues", [])]
         print(json.dumps({"data": {"repository": {"issues": page(nodes)}}}))
     else:
+        if any(int(n) > 2147483647 for n in re.findall(r"issue\(number:(\d+)\)", text)):
+            # GitHub rejects the whole query: the number is outside GraphQL Int
+            print(json.dumps({"errors": [{"message": "Int cannot represent non 32-bit signed integer value"}]}))
+            sys.exit(1)
         repo = {}
         for alias, num in re.findall(r"(i\d+):issue\(number:(\d+)\)", text):
             repo[alias] = {"labels": labels(world.get("issue_labels", {}).get(num, []))}
@@ -98,7 +102,7 @@ RATE_LIMIT_STDOUT = json.dumps({"errors": [{"type": "RATE_LIMIT", "code": "graph
 
 def pr(number, head, login="dev", cross=False, labels=(), locked=False):
     return {"number": number, "headRefName": head, "id": f"PR_node{number}",
-            "labels": [{"name": n} for n in labels], "author": {"login": login},
+            "labels": [{"name": n} for n in labels], "author": {"__typename": "User", "login": login},
             "isCrossRepository": cross, "locked": locked}
 
 
@@ -217,6 +221,14 @@ class LockSweep(unittest.TestCase):
         self.assertEqual((locked, labelled), ([], {}))
         self.assertIn("LOCK_SWEEP_DONE:0", out)
         self.assertEqual(len(self.calls), 5, self.calls)
+        self.assertNotIn("LOCK_SWEEP_PARTIAL", out)
+        # strings (owner, name, cursor) go as -f; -F would turn "123" into a number
+        for c in self.calls:
+            if c[:2] == ["api", "graphql"]:
+                flags = {c[i + 1].split("=", 1)[0]: c[i] for i in range(len(c) - 1)
+                         if c[i] in ("-f", "-F")}
+                self.assertTrue(all(f == "-f" for f in flags.values()), c)
+        self.assertTrue(any("c=100" in c for c in self.calls))
 
     def test_an_unlocked_issue_on_page_two_is_locked(self):
         issues = [issue(n) for n in range(1, 6)] + [issue(6, locked=False)]
@@ -233,8 +245,11 @@ class LockSweep(unittest.TestCase):
     def test_a_failed_page_read_locks_what_was_read_and_unlocks_nothing(self):
         issues = [issue(1, locked=False), issue(2), issue(3, locked=False)]
         out, locked, labelled = self.sweep([], issues=issues, page_size=2,
-                                           fail={"match": "-F c=2", "stderr": "gh: HTTP 502"})
+                                           fail={"match": "c=2", "stderr": "gh: HTTP 502"})
         self.assertEqual(locked, ["I_node1"])
+        self.assertIn("LOCK_SWEEP_PARTIAL:issues", out)
+        self.assertNotIn("LOCK_SWEEP_PARTIAL:prs", out)
+        self.assertIn("LOCK_SWEEP_DONE:1", out)
         self.assertFalse([c for c in self.calls if "unlockLockable" in " ".join(c)])
 
     def test_a_rate_limit_answer_stops_the_sweep_after_that_call(self):
@@ -252,6 +267,34 @@ class LockSweep(unittest.TestCase):
                 self.assertNotIn("LOCK_SWEEP_DONE", out)
                 self.assertIn("lockLockable", " ".join(self.calls[-1]))
                 self.assertEqual(len([c for c in self.calls if "lockLockable" in " ".join(c)]), 1)
+
+    def test_a_slice_from_a_bot_whose_slug_matches_a_writer_is_not_taken(self):
+        """A Bot's login is its bare app slug; it must not reach the permission
+        lookup, where it could match a user with write permission."""
+        for typename in ("Bot", "Mannequin", None):
+            with self.subTest(typename=typename):
+                bot = pr(55, "feature/epic-7-slice-1", login="dev")
+                bot["author"]["__typename"] = typename
+                out, locked, labelled = self.sweep([bot], perms={"dev": "write"})
+                self.assertEqual((locked, labelled), ([], {}))
+                self.assertIn("LOCK_SKIPPED_PR:#55", out)
+                self.assertFalse([c for c in self.calls if "/collaborators/" in " ".join(c)])
+
+    def test_a_story_number_outside_graphql_int_does_not_break_cap_carry_for_others(self):
+        out, locked, labelled = self.sweep(
+            [pr(1, "feature/story-99999999999-x", labels=["internal"], locked=True),
+             pr(2, "feature/story-12-y", labels=["internal"], locked=True)],
+            issue_labels={"12": ["cap:web"]})
+        self.assertEqual(labelled, {2: "cap:web"})
+        self.assertFalse([c for c in self.calls if "99999999999" in " ".join(c)])
+
+    def test_a_failed_pr_read_says_partial_and_still_handles_issues(self):
+        out, locked, labelled = self.sweep(
+            [pr(1, "feature/story-1-x")], issues=[issue(2, locked=False)],
+            fail={"match": "pullRequests(", "stderr": "gh: HTTP 502: Bad Gateway"})
+        self.assertIn("LOCK_SWEEP_PARTIAL:prs", out)
+        self.assertEqual(locked, ["I_node2"])
+        self.assertIn("LOCK_SWEEP_DONE:1", out)
 
     def test_a_rate_limit_on_the_first_read_makes_no_other_call(self):
         out, locked, labelled = self.sweep(
