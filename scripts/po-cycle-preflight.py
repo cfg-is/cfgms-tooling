@@ -46,6 +46,13 @@ _NSC_SPEC = importlib.util.spec_from_file_location(
 no_story_class = importlib.util.module_from_spec(_NSC_SPEC)
 _NSC_SPEC.loader.exec_module(no_story_class)
 
+# The deterministic Dependabot gate: one definition, shared with
+# agent-dispatch.sh _dependabot_pr_trusted (dependabot_gate.py).
+_DG_SPEC = importlib.util.spec_from_file_location(
+    "dependabot_gate", os.path.join(os.path.dirname(os.path.abspath(__file__)), "dependabot_gate.py"))
+dependabot_gate = importlib.util.module_from_spec(_DG_SPEC)
+_DG_SPEC.loader.exec_module(dependabot_gate)
+
 # The host's records of review runs for class claude_dir, shared with
 # agent-dispatch.sh review-pr and po-act.sh enqueue (review_record.py).
 _RR_SPEC = importlib.util.spec_from_file_location(
@@ -395,6 +402,66 @@ def is_external(login):
 
 _SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
+DEPENDABOT_USER_ID = 49699333
+
+
+def dependabot_candidate(pr):
+    """The GraphQL fields of a Dependabot PR (there the app's login is
+    "dependabot"): the Bot with id 49699333 on a `dependabot/` branch of
+    cfg-is/cfgms, not a fork, a head SHA, and a whole list (at most 100 here)
+    of MODIFIED files with a manifest basename. Only such a PR is sent
+    through the full gate (dependabot_gate.py)."""
+    if (pr.get("author_login") or "") not in ("dependabot", "dependabot[bot]", "app/dependabot"):
+        return False
+    if pr.get("author_type") != "Bot" or pr.get("author_database_id") != DEPENDABOT_USER_ID:
+        return False
+    if pr.get("is_cross_repository") is not False or pr.get("head_repository") != "cfg-is/cfgms":
+        return False
+    if not str(pr.get("headRefName") or "").startswith("dependabot/"):
+        return False
+    if not _SHA_RE.match(pr.get("head_oid") or ""):
+        return False
+    changes = pr.get("file_changes") or []
+    total = pr.get("files_total")
+    if not changes or pr.get("files_truncated") or not isinstance(total, int) or total != len(changes):
+        return False
+    for c in changes:
+        path = (c or {}).get("path")
+        if not isinstance(path, str) or (c or {}).get("changeType") != "MODIFIED":
+            return False
+        if path.rsplit("/", 1)[-1] not in no_story_class.DEPENDENCY_BASENAMES:
+            return False
+    return True
+
+
+def dependabot_gate_result(pr):
+    """True when dependabot_gate.py passes the PR at its head (the same gate
+    as agent-dispatch.sh _dependabot_pr_trusted); False on any refusal or
+    error. Reads GitHub: main() calls it before _build_pr_summaries."""
+    try:
+        dependabot_gate.gate(pr.get("number"), pr.get("head_oid") or None)
+    except Exception:
+        return False
+    return True
+
+
+def _warm_dependabot_gate(prs):
+    """The Dependabot gate (dependabot_gate.py) reads GitHub, so main() runs
+    it before _build_pr_summaries (API-free), only for PRs whose GraphQL
+    fields look like a Dependabot PR; the result is pr["dependabot_gate"]."""
+    for pr in prs:
+        if dependabot_candidate(pr):
+            pr["dependabot_gate"] = dependabot_gate_result(pr)
+
+
+def dependabot_pr_trusted(pr):
+    """True only for a Dependabot PR that passes the deterministic gate: its
+    GraphQL fields (dependabot_candidate) and the gate's result for this head,
+    which main() stores in pr["dependabot_gate"] (dependabot_gate.py: author,
+    commits, files, modes, content). Any missing field is a no. A hint for
+    the recommendations: `po-act.sh enqueue` runs the same gate again."""
+    return dependabot_candidate(pr) and pr.get("dependabot_gate") is True
+
 
 def release_covers_head(actor_login, head_oid, approvals):
     """True only when the release actor approved the PR's current head SHA.
@@ -646,8 +713,10 @@ query($branch: String!, $prSearch: String!) {
         mergeable
         mergeStateStatus
         autoMergeRequest { enabledAt }
-        author { login }
-        files(first: 100) { totalCount nodes { path } }
+        author { login __typename ... on Bot { databaseId } }
+        isCrossRepository
+        headRepository { nameWithOwner }
+        files(first: 100) { totalCount nodes { path changeType } }
         closingIssuesReferences(first: 5) { nodes { number } }
         labels(first: 20) { nodes { name } }
         timelineItems(itemTypes: [LABELED_EVENT, ADDED_TO_MERGE_QUEUE_EVENT, REMOVED_FROM_MERGE_QUEUE_EVENT], first: 50) {
@@ -763,6 +832,17 @@ query($branch: String!, $prSearch: String!) {
                 if f and f.get("path")
             ],
             "files_truncated": (((n.get("files") or {}).get("totalCount")) or 0) > 100,
+            # For dependabot_pr_trusted(): the change type of each path, the
+            # author's type and id, and the head repository.
+            "file_changes": [
+                {"path": f.get("path"), "changeType": f.get("changeType")}
+                for f in (((n.get("files") or {}).get("nodes")) or []) if f
+            ],
+            "files_total": ((n.get("files") or {}).get("totalCount")),
+            "author_type": ((n.get("author") or {}).get("__typename")) or "",
+            "author_database_id": (n.get("author") or {}).get("databaseId"),
+            "is_cross_repository": n.get("isCrossRepository"),
+            "head_repository": ((n.get("headRepository") or {}).get("nameWithOwner")) or "",
             "labels": ((n.get("labels") or {}).get("nodes")) or [],
             "timeline_items": ((n.get("timelineItems") or {}).get("nodes")) or [],
             "comments": ((n.get("comments") or {}).get("nodes")) or [],
@@ -4278,14 +4358,21 @@ def _no_story_review_rec(pr, in_queue):
     collaborator who approved the head) by an account other than the
     pipeline token's, or the owner merging it in GitHub. A release stands
     against an agent FAIL; a released PR, and an approval-class PR, in the
-    queue or armed is never taken out. Product code: skip, it needs an
-    issue. There is no fix cycle: a FAIL needs a person or a new commit.
+    queue or armed is never taken out. dependency (only dependency
+    manifests): from the Dependabot app (`is_dependabot`), one clean review
+    of the head recorded by the host, then the enqueue; from anyone else it
+    is product code. Product code: skip, it needs an issue. There is no fix
+    cycle: a FAIL needs a person or a new commit.
     """
     overall = pr["ci_summary"]["overall"]
     ms = (pr.get("merge_state_status") or "").upper()
     head = pr.get("head_oid") or ""
     verdict = pr.get("latest_review_verdict")
     cls, cls_path = pr.get("no_story_class") or (None, None)
+    if cls == no_story_class.DEPENDENCY and not pr.get("is_dependabot"):
+        # Only the Dependabot app's PR merges as class dependency; the same
+        # paths from any other author need an issue.
+        cls = no_story_class.PRODUCT
     released = bool(pr.get("is_released"))
     if released and cls != no_story_class.AUTO:
         # Class approval (or unknown): a release by the token's own account does
@@ -4330,8 +4417,8 @@ def _no_story_review_rec(pr, in_queue):
             return rec("dequeue_unreviewed",
                        f"{where}, but it changes {cls_path}, which needs an issue; a PR with no story cannot "
                        f"merge it — run `./.claude/tooling/scripts/po-act.sh dequeue {pr['pr']}`")
-        if cls == no_story_class.CLAUDE_DIR:
-            return rec("skip", f"{where}; reviewed PASS on this commit, class claude_dir; left alone")
+        if cls in (no_story_class.CLAUDE_DIR, no_story_class.DEPENDENCY):
+            return rec("skip", f"{where}; reviewed PASS on this commit, class {cls}; left alone")
         # Class approval (or unknown) with a PASS of this head: the reviewer
         # never enqueues it and po-act refuses it without a release, so a
         # person put it there (while one account exists, the owner's merge in
@@ -4345,20 +4432,23 @@ def _no_story_review_rec(pr, in_queue):
         return rec("rebase", "mergeStateStatus=DIRTY (conflicts with develop) — run "
                              "`./.claude/tooling/scripts/rebase-pr.sh <PR>`; the new head is reviewed again")
     mergeable = pr.get("mergeable") == "MERGEABLE" and ms not in ("BLOCKED", "UNKNOWN", "")
-    if cls == no_story_class.CLAUDE_DIR:
-        # Two clean reviews of this head from two review runs, as the host
-        # recorded them; a comment on the PR does not count. A person's
-        # release is not this class's way.
+    if cls in (no_story_class.CLAUDE_DIR, no_story_class.DEPENDENCY):
+        # claude_dir: two clean reviews of this head from two review runs;
+        # dependency: one. As the host recorded them; a comment on the PR does
+        # not count. A person's release is not this class's way.
+        need = 2 if cls == no_story_class.CLAUDE_DIR else 1
+        n_clean = "two clean reviews" if need == 2 else "one clean review"
         counts = _review_record_counts(pr["pr"], head)
         if counts is None:
-            return rec("skip", "class claude_dir, but the host's review records cannot be read or trusted "
+            return rec("skip", f"class {cls}, but the host's review records cannot be read or trusted "
                                "(review_record.py, CFGMS_REVIEW_RECORD_DIR): fix the folder's owner or mode")
         passes, fails = counts
         if fails:
-            return rec("skip", f"class claude_dir: a review FAILED this commit ({head[:7]}) — it needs a new "
+            return rec("skip", f"class {cls}: a review FAILED this commit ({head[:7]}) — it needs a new "
                                "commit by its author (it gets new reviews)")
-        if passes < 2:
-            why = (f"class claude_dir needs two clean reviews of this commit from two review runs "
+        if passes < need:
+            why = (f"class {cls} needs {n_clean} of this commit"
+                   f"{' from two review runs' if need == 2 else ' from a recorded review run'} "
                    f"(have {passes} at {head[:7]})")
             if overall == "green":
                 return rec("spawn_acceptance_reviewer", f"checks green; {why}")
@@ -4368,19 +4458,19 @@ def _no_story_review_rec(pr, in_queue):
             return rec("skip", f"checks failed — {person}")
         kicks = pr.get("evictions_since_review", 0)
         if kicks >= 2:
-            return rec("skip", f"two clean reviews but removed from the merge queue {kicks}x since the newest "
+            return rec("skip", f"{n_clean} but removed from the merge queue {kicks}x since the newest "
                                f"review — {person}")
         if overall == "red":
             if pr.get("failed_run_attempt", 1) <= 1:
-                return rec("rerun_failed_checks", "two clean reviews but its checks failed (attempt 1) — one "
+                return rec("rerun_failed_checks", f"{n_clean} but its checks failed (attempt 1) — one "
                                                   "`po-act.sh rerun <PR>` to clear a transient failure")
-            return rec("skip", f"two clean reviews but its checks still fail after a rerun — {person}")
+            return rec("skip", f"{n_clean} but its checks still fail after a rerun — {person}")
         if overall == "pending":
-            r = _ci_pending_rec(pr, "two clean reviews; checks pending: ")
+            r = _ci_pending_rec(pr, f"{n_clean}; checks pending: ")
             return rec(r["action"], r["reason"], **{k: r[k] for k in ("remedy", "rerun_run_ids") if k in r})
         if mergeable:
-            return enqueue("two clean reviews of this commit recorded by the host (class claude_dir)")
-        return rec("skip", f"two clean reviews but not mergeable (mergeable={pr.get('mergeable')}, "
+            return enqueue(f"{n_clean} of this commit recorded by the host (class {cls})")
+        return rec("skip", f"{n_clean} but not mergeable (mergeable={pr.get('mergeable')}, "
                            f"mergeStateStatus={ms or 'UNKNOWN'}); if it stays, {person}")
     if released and overall == "green" and mergeable:
         # A person released this head: that stands, also against an agent FAIL.
@@ -4633,7 +4723,8 @@ def _build_pr_summaries(prs):
 
         # Author trust classification (fail-closed).
         author_login = pr.get("author_login", "")
-        pr_is_external = is_external(author_login)
+        pr_is_dependabot = dependabot_pr_trusted(pr)
+        pr_is_external = is_external(author_login) and not pr_is_dependabot
 
         # Release marker: human-reviewed:ok label present AND applied by push+ actor.
         labels = pr.get("labels", [])
@@ -4657,7 +4748,9 @@ def _build_pr_summaries(prs):
         # An external author naming their branch feature/story-N-agent gains no
         # pipeline trust from the branch name (impersonation defeated — AC4).
         story_number = None
-        if not pr_is_external:
+        # A Dependabot PR is always a no-story PR of class dependency: no
+        # story from its branch, body or closing references (upstream text).
+        if not pr_is_external and not pr_is_dependabot:
             m = BRANCH_STORY_RE.match(head)
             if m and m.group(1) and m.group(1).isdigit():
                 story_number = int(m.group(1))
@@ -4704,12 +4797,15 @@ def _build_pr_summaries(prs):
             # The account that released it (label and approval of the head).
             # A no-story PR of class approval needs one other than the token's.
             "release_actor": pr_release_actor,
+            # The Dependabot app on a manifest-only PR (dependabot_pr_trusted):
+            # the only author whose class dependency may merge.
+            "is_dependabot": pr_is_dependabot,
             "story_number": story_number,
             "is_slice": epic_number is not None,
             # Internal (or an external PR that a person released), no story,
             # no closing reference, no item branch, not a slice: reviewed with
             # the no-story prompt, verdict and enqueue bound to the head commit.
-            "is_no_story": ((not pr_is_external or pr_is_released) and story_number is None
+            "is_no_story": pr_is_dependabot or ((not pr_is_external or pr_is_released) and story_number is None
                             and epic_number is None and not BRANCH_STORY_RE.match(head)
                             and not [n for n in pr.get("closing_issue_numbers", []) if isinstance(n, int)]),
             # Its class from the paths of the PR (no_story_class.py), or None when
@@ -5175,6 +5271,7 @@ def main():
                     )
 
     # Phase 4: PR summaries (includes author trust classification — Issue #1786).
+    _warm_dependabot_gate(prs)
     pr_summaries = _build_pr_summaries(prs)
 
     # Issue #2589: inject merge-queue-derived fields _build_pr_summaries can't

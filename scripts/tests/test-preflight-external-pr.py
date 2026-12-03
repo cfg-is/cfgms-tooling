@@ -13,7 +13,10 @@ Run: python3 .claude/tooling/scripts/tests/test-preflight-external-pr.py
 import importlib.util
 import json
 import os
+import shutil
+import subprocess
 import sys
+import tempfile
 import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -826,6 +829,155 @@ class TestMergeQueueStateRecommendations(unittest.TestCase):
         s = self._make_summary(eviction_count=0, ci_overall="green")
         recs = self.pf.compute_review_recommendations([s], set())
         self.assertEqual(recs[0]["action"], "enqueue_merge")
+
+
+def _dependabot_pr(**over):
+    """A Dependabot PR node as gh_graphql_pipeline_overview builds it: the
+    app's GraphQL login is "dependabot", a Bot with id 49699333."""
+    pr = _make_raw_pr(number=6610, head_ref="dependabot/npm_and_yarn/web/x-1",
+                      author_login="dependabot")
+    pr.update({
+        "author_type": "Bot",
+        "author_database_id": 49699333,
+        "is_cross_repository": False,
+        "head_repository": "cfg-is/cfgms",
+        "file_changes": [{"path": "web/package-lock.json", "changeType": "MODIFIED"}],
+        "files_total": 1,
+        "files": ["web/package-lock.json"],
+        "files_truncated": False,
+        # the result of dependabot_gate.py for this head, which main() stores
+        "dependabot_gate": True,
+    })
+    pr.update(over)
+    return pr
+
+
+class TestDependabotTrust(unittest.TestCase):
+    """A Dependabot PR that changes only dependency manifests is not external
+    (mirror of agent-dispatch.sh _dependabot_pr_trusted)."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+        self.pf._perm_cache.clear()
+        os.environ["CFGMS_TEST_COLLAB_PERM_MAP"] = "{}"  # every login 404s
+
+    def tearDown(self):
+        os.environ.pop("CFGMS_TEST_COLLAB_PERM_MAP", None)
+        self.pf._perm_cache.clear()
+
+    def _external(self, pr):
+        return self.pf._build_pr_summaries([pr])[0]["is_external"]
+
+    def test_lockfile_only_pr_is_internal(self):
+        self.assertFalse(self._external(_dependabot_pr()))
+
+    def test_go_mod_and_sum_is_internal(self):
+        self.assertFalse(self._external(_dependabot_pr(
+            file_changes=[{"path": "go.mod", "changeType": "MODIFIED"},
+                          {"path": "go.sum", "changeType": "MODIFIED"}], files_total=2)))
+
+    def test_fork_head_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(is_cross_repository=True,
+                                                      head_repository="someone/cfgms")))
+
+    def test_other_head_repository_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(head_repository="someone/cfgms")))
+
+    def test_unknown_cross_repository_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(is_cross_repository=None)))
+
+    def test_non_dependabot_branch_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(headRefName="feature/story-1-agent")))
+
+    def test_workflow_file_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(
+            file_changes=[{"path": ".github/workflows/ci.yml", "changeType": "MODIFIED"}])))
+
+    def test_non_allowlisted_file_mixed_in_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(
+            file_changes=[{"path": "web/package-lock.json", "changeType": "MODIFIED"},
+                          {"path": "web/src/app.ts", "changeType": "MODIFIED"}], files_total=2)))
+
+    def test_gate_refused_or_not_run_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(dependabot_gate=False)))
+        pr = _dependabot_pr()
+        del pr["dependabot_gate"]
+        self.assertTrue(self._external(pr))
+        self.assertTrue(self._external(_dependabot_pr(dependabot_gate="true")))
+
+    def test_renamed_or_removed_manifest_is_external(self):
+        for ct in ("ADDED", "RENAMED", "DELETED", "COPIED"):
+            self.assertTrue(self._external(_dependabot_pr(
+                file_changes=[{"path": "go.sum", "changeType": ct}])), ct)
+
+    def test_truncated_or_short_file_list_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(files_truncated=True)))
+        self.assertTrue(self._external(_dependabot_pr(files_total=2)))
+        self.assertTrue(self._external(_dependabot_pr(file_changes=[], files_total=0)))
+
+    def test_wrong_id_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(author_database_id=1)))
+
+    def test_user_type_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(author_type="User")))
+
+    def test_other_login_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(author_login="dependabot-x")))
+
+    def test_missing_head_is_external(self):
+        self.assertTrue(self._external(_dependabot_pr(head_oid="")))
+
+
+class TestDependabotGateShared(unittest.TestCase):
+    """The preflight runs the same gate as agent-dispatch.sh
+    (dependabot_gate.py), by import; both agree on every fixture."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+        here = os.path.dirname(os.path.abspath(__file__))
+        sys.path.insert(0, here)
+        import dependabot_fixture
+        self.fx = dependabot_fixture
+        self.gate_cli = os.path.join(here, "..", "dependabot_gate.py")
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        os.environ.pop("CFGMS_TEST_DEPENDABOT_FIXTURE", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def both(self, **opts):
+        path = os.path.join(self.tmp, "fx.json")
+        with open(path, "w") as fh:
+            json.dump(self.fx.build(**opts), fh)
+        os.environ["CFGMS_TEST_DEPENDABOT_FIXTURE"] = path
+        pre = self.pf.dependabot_gate_result({"number": 6610, "head_oid": self.fx.HEAD})
+        cli = subprocess.run([sys.executable, self.gate_cli, "check", "6610", self.fx.HEAD],
+                             capture_output=True, env=dict(os.environ)).returncode == 0
+        return pre, cli
+
+    def test_agree(self):
+        cases = [({}, True), ({"uid": 1}, False), ({"base_repo": "someone/cfgms"}, False),
+                 ({"commits": [{"author": {"id": 5}, "committer": {"id": 19864447},
+                                "commit": {"verification": {"verified": True}}}]}, False),
+                 ({"files": [["sub/go.mod", "added"]]}, False),
+                 ({"contents": {"head:web/package-lock.json": {"type": "symlink", "text": None}}}, False),
+                 ({"errors": ["commits"]}, False)]
+        for opts, want in cases:
+            self.assertEqual(self.both(**opts), (want, want), opts)
+
+    def test_main_runs_the_gate_only_for_candidates(self):
+        calls = []
+        orig = self.pf.dependabot_gate_result
+        self.pf.dependabot_gate_result = lambda pr: calls.append(pr["number"]) or True
+        try:
+            prs = [_dependabot_pr(), _make_raw_pr(number=7, head_ref="feature/story-1-agent", author_login="jrdnr")]
+            del prs[0]["dependabot_gate"]
+            self.pf._warm_dependabot_gate(prs)
+        finally:
+            self.pf.dependabot_gate_result = orig
+        self.assertEqual(calls, [6610])
+        self.assertIs(prs[0]["dependabot_gate"], True)
+        self.assertNotIn("dependabot_gate", prs[1])
 
 
 if __name__ == "__main__":

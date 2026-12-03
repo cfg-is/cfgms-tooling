@@ -64,6 +64,10 @@ case "$*" in
   "api graphql"*"dequeuePullRequest"*) exit 1 ;;          # "not in the queue"
   "api graphql"*'then "armed"'*) printf '%s\n' "$GH_AFTER_DEQUEUE" ;;   # dequeue's read of the result
   "api graphql"*) printf '%s\n' "$GH_STATE" ;;            # enqueue_state
+  # the author login (po-act.sh enqueue): GH_AUTHOR, "unreadable" fails
+  "pr view"*"--json author"*) [[ "${GH_AUTHOR:-}" == unreadable ]] && exit 1
+                              [[ "${GH_AUTHOR:-}" == empty ]] && { echo; exit 0; }
+                              printf '%s\n' "${GH_AUTHOR:-jrdnr}" ;;
   "pr view"*"--jq .headRefName"*) [[ "$GH_BRANCH" == unreadable ]] && exit 1; printf '%s\n' "$GH_BRANCH" ;;
   "pr view"*"-q .id"*)            printf 'PR_node\n' ;;
   # GH_HEAD_MOVED: the head after the ADR rule's file read (a push in between)
@@ -133,7 +137,7 @@ run() {  # run <branch> <command...>   (stdout+stderr in $out, exit code in $rc,
   : > "$SANDBOX/gh.log"
   rm -f "$SANDBOX/files-read"
   rc=0
-  out=$(GH_HEAD_MOVED="${GH_HEAD_MOVED:-}" GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_MD_MB="${GH_MD_MB:-}" GH_MERGE_BASE="${GH_MERGE_BASE:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
+  out=$(GH_AUTHOR="${GH_AUTHOR:-}" GH_HEAD_MOVED="${GH_HEAD_MOVED:-}" GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_MD_MB="${GH_MD_MB:-}" GH_MERGE_BASE="${GH_MERGE_BASE:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
         PATH="$SANDBOX/bin:$PATH" HOME="$SANDBOX/home" \
         CFGMS_REVIEW_RECORD_DIR="$RECORDS" CFGMS_REVIEW_RECORD_DOCKER="$SANDBOX/bin/docker-none" \
         CFGMS_TEST_DISPATCH="$SANDBOX/bin/dispatch-stub" \
@@ -495,6 +499,87 @@ for st in SQUASH none; do
   check "no-story not queued (state $st): not reported as enqueued" "$out" "ENQUEUED:7" not
 done
 GH_STATE=queued
+
+printf '\n== class dependency: only a Dependabot PR that passes the gate, one clean run ==\n'
+# The gate (dependabot_gate.py) reads every GitHub answer from its fixture
+# (CFGMS_TEST_DEPENDABOT_FIXTURE); without one the stand-in gh fails the
+# reads, which must refuse (fail closed). GH_AUTHOR is the gh login.
+DEPBR="dependabot/go_modules/x-1"
+DEP_FX="$SANDBOX/dep-fixture.json"
+dep_fx() {  # dep_fx [<extra opts as JSON members>]
+  python3 "$SCRIPT_DIR/dependabot_fixture.py" \
+    "{\"head\": \"$HEAD_A\", \"ref\": \"$DEPBR\", \"files\": [[\"go.mod\", \"modified\"], [\"go.sum\", \"modified\"]]${1:+, $1}}" > "$DEP_FX"
+}
+dep_fx
+export CFGMS_TEST_DEPENDABOT_FIXTURE="$DEP_FX"
+GH_AUTHOR=app/dependabot
+GH_NS_FILES="go.mod||modified go.sum||modified"
+rm -rf "$RECORDS"
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency (Dependabot), no records: refused with the count" "$out" "ENQUEUE_REFUSED:7:dependency_needs_one_clean_review (have 0 at aaaaaaa"
+check "dependency (Dependabot), no records: nothing is merged" "$calls" "pr merge" not
+rec "$R1" "$HEAD_A" PASS
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency (Dependabot), one clean run of the head: enqueued" "$out" "ENQUEUED:7"
+check "dependency (Dependabot), one clean run: bound to the head" "$calls" "pr merge 7 --repo cfg-is/cfgms --squash --match-head-commit ${HEAD_A}"
+check "dependency (Dependabot): the body is not read" "$calls" "--jq .body" not
+check "dependency (Dependabot): no Fixes line is written" "$calls" "pr edit" not
+# a story argument: refused, whatever the records say
+run "$DEPBR" "$POACT" enqueue 7 4242 --head "$HEAD_A"
+check "Dependabot PR with a story argument: refused" "$out" "ENQUEUE_REFUSED:7:dependabot_pr_takes_no_story"
+check "Dependabot PR with a story argument: nothing is merged" "$calls" "pr merge" not
+# a closing reference GitHub reads does not make it a story PR
+GH_CLOSES=4242
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "Dependabot PR closing an issue: still the dependency way, enqueued" "$out" "ENQUEUED:7"
+GH_CLOSES=0
+# the author cannot be read: refused
+GH_AUTHOR=unreadable
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "author unreadable: refused" "$out" "ENQUEUE_REFUSED:7:author_unknown"
+GH_AUTHOR=empty
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "author empty: refused" "$out" "ENQUEUE_REFUSED:7:author_unknown"
+GH_AUTHOR=app/dependabot
+rec "$R2" "$HEAD_A" FAIL 1
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency (Dependabot), a PASS and a FAIL of the head: refused" "$out" "ENQUEUE_REFUSED:7:dependency_needs_one_clean_review (have 1 at aaaaaaa, 1 FAILED)"
+check "dependency (Dependabot), a FAIL: nothing is merged" "$calls" "pr merge" not
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_A" PASS
+# the gate refuses: product code, even with a clean run
+for bad in '"uid": 1' '"commits": [{"author": {"id": 5}, "committer": {"id": 19864447}, "commit": {"verification": {"verified": true}}}]' \
+           '"contents": {"head:go.mod": {"type": "file", "text": "module example.com/m\n\ngo 1.22\n\nrequire golang.org/x/text v0.3.8\n\nreplace golang.org/x/text => ../t\n"}}' \
+           '"contents": {"head:go.sum": {"type": "symlink", "text": null}}'; do
+  dep_fx "$bad"
+  run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+  check "dependency paths, gate refuses (${bad:0:24}): product code" "$out" "ENQUEUE_REFUSED:7:no_story_product_code (go.mod)"
+  check "dependency paths, gate refuses (${bad:0:24}): nothing is merged" "$calls" "pr merge" not
+done
+dep_fx
+unset CFGMS_TEST_DEPENDABOT_FIXTURE
+GH_AUTHOR=jrdnr
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency paths, an agent's own no-story PR: product code" "$out" "ENQUEUE_REFUSED:7:no_story_product_code (go.mod)"
+check "dependency paths, an agent's own PR: nothing is merged" "$calls" "pr merge" not
+export CFGMS_TEST_DEPENDABOT_FIXTURE="$DEP_FX"
+GH_AUTHOR=app/dependabot
+dep_fx '"files": [["go.mod", "modified"], ["pkg/x.go", "modified"]]'
+GH_NS_FILES="go.mod||modified pkg/x.go||modified"
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "Dependabot + a .go file: not class dependency, refused" "$out" "ENQUEUE_REFUSED:7:dependabot_pr_not_dependency_class (product_code go.mod)"
+check "Dependabot + a .go file: nothing is merged" "$calls" "pr merge" not
+dep_fx '"files": [["go.sum", "modified"], [".github/workflows/ci.yml", "modified"]]'
+GH_NS_FILES="go.sum||modified .github/workflows/ci.yml||modified"
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "Dependabot + a workflow file: not class dependency, refused" "$out" "ENQUEUE_REFUSED:7:dependabot_pr_not_dependency_class (product_code .github/workflows/ci.yml)"
+check "Dependabot + a workflow file: nothing is merged" "$calls" "pr merge" not
+GH_NS_FILES="docs/a.md||modified"
+run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "Dependabot docs-only PR: not class dependency (no auto way), refused" "$out" "ENQUEUE_REFUSED:7:dependabot_pr_not_dependency_class (auto docs/a.md)"
+unset CFGMS_TEST_DEPENDABOT_FIXTURE
+GH_AUTHOR=jrdnr
+rm -rf "$RECORDS"
 
 printf '\n== dequeue ==\n'
 run "$SLICE" "$POACT" dequeue 7
