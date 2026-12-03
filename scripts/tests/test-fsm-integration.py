@@ -294,6 +294,18 @@ class TestRunIndex(unittest.TestCase):
         finally:
             h.release()
         L.shutil.rmtree(self.base / "epic-901-vstart")
+        # a hung run (lock held, heartbeat stale) does not keep the slot for
+        # a validator that may never start
+        r, h = make_waiting_epic(self.base, "epic-901-vhung", waiting)
+        try:
+            r.p("heartbeat").write_text(f"{int(time.time() - 3600)}\n")
+            d = runindex.describe("epic-901-vhung", base=self.base)
+            self.assertEqual(d["status"], "hung")
+            self.assertFalse(d["validate_waiting"])
+            self.assertEqual(self.reserved_out(), "0")
+        finally:
+            h.release()
+        L.shutil.rmtree(self.base / "epic-901-vhung")
         # a validate_start of an earlier round does not start this round's
         # validator; one written before the supervisor took the lock (a
         # resume) belongs to a supervisor that is gone

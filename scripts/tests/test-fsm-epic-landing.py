@@ -215,24 +215,53 @@ class TestBaseMoved(EpicCase):
                       "merge, and submit the slice again.", t[2]["text"])
         self.assertEqual(self.status(1)["wakes_left"], 3)       # checks_failed and base_moved
 
-    def test_base_moves_count_against_the_wake_budget(self):
-        # wake 1: checks_failed; wakes 2-5: four moves of develop; the fifth
-        # move wakes no one; the close of the pull request ends the run
-        pr = self.checks_fail([[write("src/a.go", "package src\n"), submit(1)]]
-                              + [[]] * 5 + [[self.BLOCKED]])
-        for i in range(4):
-            self.f.commit_on("develop", {f"src/d{i}.go": "package src\n"})
-            self.wait_for(f"turn for move {i + 1}", lambda: len(self.recs("owner_turn_end")) == 3 + i)
-        self.assertEqual(self.status(1)["wakes_left"], 0)
-        self.f.commit_on("develop", {"src/d4.go": "package src\n"})
-        self.wait_for("the note that no wake is left", lambda: any(
-            "moved since its checks failed, and no wake is left" in (r.get("warning") or "")
-            for r in self.recs("note")))
-        self.assertEqual(len(self.base_moves()), 4)
-        self.close(pr)
+    def test_one_base_moved_wake_per_failure_and_the_budget_stays_for_a_real_signal(self):
+        # wake 1: checks_failed; wake 2: develop moved. More moves of develop
+        # while the same failure stands wake no one; a conflict still does.
+        pr = self.checks_fail([[write("src/a.go", "package src\n"), submit(1)], [], [],
+                               [self.BLOCKED]])
+        self.f.commit_on("develop", {"src/d0.go": "package src\n"})
+        self.wait_for("the turn for the move", lambda: len(self.recs("owner_turn_end")) == 3)
+        self.f.commit_on("develop", {"src/d1.go": "package src\n"})
+        time.sleep(1.5)                        # several base polls, develop moved again
+        self.f.commit_on("develop", {"src/d2.go": "package src\n"})
+        time.sleep(1.5)
+        self.assertEqual(len(self.base_moves()), 1, "one base_moved wake per failure")
+        self.assertEqual(len(self.recs("owner_turn_end")), 3)
+        self.assertEqual(self.status(1)["wakes_left"], 3)
+        self.set_pr(pr["number"], mergeable="CONFLICTING")    # a real signal: it wakes
         rc, out = self.finish()
         self.assertEqual(rc, 1, out)
-        self.assertEqual(len(self.turns()), 7)               # start, 1 + 4 wakes, the close
+        t = self.turns()
+        self.assertEqual(len(t), 4)
+        self.assertIn("its pull request conflicts with develop", t[3]["text"])
+        self.assertEqual(self.status(1)["wakes_left"], 2)
+        self.assertEqual(len(self.base_moves()), 1)
+
+    def test_a_new_failure_at_a_moved_tip_is_staked_afresh(self):
+        # round 1 fails at tip A (known to the supervisor after a base poll);
+        # the checks pass on a run again (cleared); develop moves to C; the
+        # checks fail again in the same round: C is the stake, so no wake
+        # until develop moves past C
+        pr = self.checks_fail([[write("src/a.go", "package src\n"), submit(1)], [], [],
+                               [self.BLOCKED]])
+        time.sleep(1)                          # base polls at tip A
+        self.set_pr(pr["number"], rollup="SUCCESS")
+        self.wait_state(1, "LANDING")
+        tip_c = self.f.commit_on("develop", {"src/c.go": "package src\n"})
+        head = self.f.remote_head("feature/epic-900-slice-1")
+        self.set_pr(pr["number"], rollup="FAILURE", rollupOid=head)
+        self.wait_for("the owner's turn for the second failure",
+                      lambda: len(self.recs("owner_turn_end")) == 3)
+        failed = [r for r in self.recs("slice_transition") if r["event"] == "checks_failed"]
+        self.assertEqual([r["info"]["base_tip"] for r in failed][-1], tip_c)
+        time.sleep(1.5)                        # several base polls, develop still at C
+        self.assertEqual(self.base_moves(), [], "no wake: develop has not moved since this failure")
+        tip_d = self.f.commit_on("develop", {"src/d.go": "package src\n"})
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        (moved,) = self.base_moves()
+        self.assertEqual((moved["info"]["previous_base_tip"], moved["info"]["base_tip"]), (tip_c, tip_d))
 
     def test_a_failed_fetch_wakes_no_one_and_the_run_goes_on(self):
         self.checks_fail([[write("src/a.go", "package src\n"), submit(1)], [], [self.BLOCKED]])

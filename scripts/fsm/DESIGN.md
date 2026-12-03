@@ -431,7 +431,8 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 600). An idle run waits for an
   outside signal and starts nothing until it comes. Except an epic run with a
   slice whose last `slice_transition` is to `VALIDATE` and no `validate_start`
-  for that slice and round since (`validate_waiting`): its validator waits for
+  for that slice and round since, in a live run (lock held, heartbeat fresh;
+  `validate_waiting`): its validator waits for
   capacity, so it keeps the slot however long it waits, and new owners do not
   take it first. The run's own capacity check (`CFGMS_FSM_RUN_ID`) does not
   count it. A run whose `state.jsonl` cannot be read is never idle

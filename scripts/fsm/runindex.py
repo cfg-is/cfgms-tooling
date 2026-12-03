@@ -189,7 +189,8 @@ def reserves(r, running_ids=()):
 def validate_waiting(recs, lock_mtime=None):
     """True when an epic run has a slice whose last slice_transition is to
     VALIDATE and no validate_start for that slice and round follows it: the
-    validator waits for capacity (fsm/epic.py start_validation). A
+    validator waits for capacity (fsm/epic.py start_validation). describe()
+    counts it only for a live run: a hung run's validator may never start. A
     validate_start written before the supervisor took the run lock belongs to
     a supervisor that is gone (a resume starts the validator again), so it
     does not count."""
@@ -279,7 +280,9 @@ def describe(run_id, base=None, now=None):
         status = "crashed"
     moved = last_moved(recs, created, _mtime(run.p("lock")), now)
     idle = (not state_unreadable) and now - moved >= idle_window_secs()
-    vwait = validate_waiting(recs, _mtime(run.p("lock")))
+    # only a live run (lock held, heartbeat fresh): a hung run's validator
+    # may never start, and its slot must not be held for ever
+    vwait = status == "live" and validate_waiting(recs, _mtime(run.p("lock")))
     mode = params.get("mode", "")
     target = params.get("target", "")
     return {
