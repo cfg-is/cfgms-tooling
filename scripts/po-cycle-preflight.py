@@ -3127,8 +3127,11 @@ def _newest_rollup_entries(checks):
     Key: a check run by (workflowName, name), a status context by its context
     name. The workflow name keeps same-named jobs of different workflows
     (e.g. `changes`) apart; it is empty when the source does not carry it.
-    Newest: the latest startedAt, else completedAt; an entry with neither has
-    not started, so it ranks newest. Ties break on the larger databaseId.
+    Newest: the latest startedAt, else completedAt. An entry with neither
+    that is still pending (queued, in progress) has not started, so it ranks
+    newest; a finished entry with neither ranks oldest, so a finished entry
+    of unknown age never hides a dated one. Ties break on the larger
+    databaseId.
     Entries that still tie keep the worst verdict (fail > pending > pass >
     skipped), so missing data can never turn a failure green.
 
@@ -3137,11 +3140,14 @@ def _newest_rollup_entries(checks):
     check; the later-started one wins.
     """
     far_future = datetime.max.replace(tzinfo=timezone.utc)
+    far_past = datetime.min.replace(tzinfo=timezone.utc)
 
     def rank(c):
         ts = _parse_iso8601(c.get("startedAt") or c.get("completedAt") or c.get("createdAt"))
+        if ts is None:
+            ts = far_future if _rollup_bucket(c) == "pending" else far_past
         db_id = c.get("databaseId")
-        return (ts or far_future, db_id if isinstance(db_id, int) else -1)
+        return (ts, db_id if isinstance(db_id, int) else -1)
 
     groups = {}
     for c in checks or []:
@@ -3277,9 +3283,11 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
        "remedy": "rebase"|"rerun",
        "rerun_run_ids": [...], "runs": [names], "detail": str}
 
-    Only the newest run per workflow counts (_newest_run_per_workflow): an
-    older run superseded by a newer run of the same workflow on the same head
-    says nothing about what that workflow reports now.
+    The startup_failure and re-run choices use only the newest run per
+    workflow (_newest_run_per_workflow): an older run superseded by a newer
+    run of the same workflow says nothing about what it reports now. The
+    active-run check and the last-activity time use every run, so an older
+    run still in progress keeps the PR in ordinary defer.
 
     Stuck when (Issue #5948):
     - the newest run of any workflow on the head ended `startup_failure` — its checks will never
@@ -3294,7 +3302,11 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
     """
     if (ci or {}).get("overall") != "pending" or runs is None:
         return None
-    runs = _newest_run_per_workflow([r for r in runs if isinstance(r, dict)])
+    all_runs = [r for r in runs if isinstance(r, dict)]
+    # The newest run per workflow decides what a workflow reports now (the
+    # startup_failure and re-run choices). Whether CI is still moving is a
+    # question about every run: an older run still in progress is activity.
+    runs = _newest_run_per_workflow(all_runs)
 
     startup_failed = [r for r in runs if (r.get("conclusion") or "").lower() == "startup_failure"]
     if startup_failed:
@@ -3307,10 +3319,10 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
             "detail": f"workflow run(s) ended startup_failure on the head: {', '.join(names)}",
         }
 
-    if any((r.get("status") or "").lower() in _ACTIVE_RUN_STATUSES for r in runs):
+    if any((r.get("status") or "").lower() in _ACTIVE_RUN_STATUSES for r in all_runs):
         return None
 
-    stamps = [_parse_iso8601(r.get("updated_at") or r.get("created_at")) for r in runs]
+    stamps = [_parse_iso8601(r.get("updated_at") or r.get("created_at")) for r in all_runs]
     stamps = [s for s in stamps if s is not None]
     last_activity = max(stamps) if stamps else _parse_iso8601(latest_commit_date)
     if last_activity is None:

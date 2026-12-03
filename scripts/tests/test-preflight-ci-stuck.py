@@ -278,18 +278,28 @@ class TestClassifyCiStuck(unittest.TestCase):
         self.assertEqual(stuck["remedy"], "rebase")
         self.assertEqual(stuck["rerun_run_ids"], [])
 
-    def test_stale_pending_ignores_superseded_active_run(self):
-        """An older run that still reads in_progress, superseded by a newer
-        completed run of the same workflow, does not keep the PR in defer."""
-        older, newer = NOW - timedelta(hours=3), NOW - timedelta(hours=2)
+    def test_older_run_still_in_progress_keeps_defer(self):
+        """Review finding: an older run of a workflow is still in progress and
+        a newer run of it finished 45 minutes ago. CI is still moving, so the
+        PR defers; it is not stale_pending with a rebase remedy."""
         runs = [
-            _run(600, "Test Suite", status="in_progress", conclusion=None, workflow_id=9,
-                 created=older, updated=older),
-            _run(601, "Test Suite", workflow_id=9, created=newer, updated=newer),
+            _run(1, "XP", status="in_progress", conclusion=None, workflow_id=7,
+                 created=NOW - timedelta(minutes=60), updated=NOW - timedelta(minutes=59)),
+            _run(2, "XP", workflow_id=7,
+                 created=NOW - timedelta(minutes=50), updated=NOW - timedelta(minutes=45)),
         ]
-        stuck = self.pf.classify_ci_stuck(self.ci, runs, NOW)
-        self.assertIsNotNone(stuck)
-        self.assertEqual(stuck["kind"], "stale_pending")
+        self.assertIsNone(self.pf.classify_ci_stuck(self.ci, runs, NOW))
+
+    def test_last_activity_counts_an_older_run_updated_recently(self):
+        """The idle time is measured from the latest activity of any run, not
+        only from the newest run of each workflow."""
+        runs = [
+            _run(1, "XP", workflow_id=7, created=NOW - timedelta(hours=3),
+                 updated=NOW - timedelta(minutes=5)),
+            _run(2, "XP", workflow_id=7, created=NOW - timedelta(hours=2),
+                 updated=NOW - timedelta(hours=2)),
+        ]
+        self.assertIsNone(self.pf.classify_ci_stuck(self.ci, runs, NOW))
 
     def test_threshold_is_a_named_constant(self):
         self.assertIsInstance(self.pf.CI_STALE_PENDING_MINUTES, int)
@@ -351,6 +361,15 @@ class TestCiSummaryNewestEntry(unittest.TestCase):
             _cr("unit-tests-api", None, None, status="QUEUED"),
         ])
         self.assertEqual(s["overall"], "pending")
+
+    def test_finished_entry_without_timestamps_ranks_oldest(self):
+        """Review finding: a COMPLETED SUCCESS with no timestamps must not
+        hide a dated FAILURE (even one with a smaller databaseId)."""
+        s = self.pf.ci_summary([
+            _cr("t", "FAILURE", "2026-12-03T11:00:00Z", workflow="W", db_id=10),
+            _cr("t", "SUCCESS", None, workflow="W", db_id=50),
+        ])
+        self.assertEqual(s["overall"], "red")
 
     def test_completed_at_used_when_started_at_missing(self):
         s = self.pf.ci_summary([
