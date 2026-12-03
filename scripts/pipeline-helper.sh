@@ -1269,24 +1269,95 @@ import json, re, subprocess, sys
 repo = sys.argv[1]
 owner, name = repo.split('/')
 
+# Reads are batched: one paginated GraphQL query for open PRs and one for open
+# `internal` issues, each giving `locked` and labels. A cycle in which nothing
+# changed costs a few calls, not one call per item: GitHub's secondary (burst)
+# limit counts calls in a short window, whatever points are left.
+MAX_PAGES = 20
+# A rate-limit answer (primary or secondary) stops the sweep at once, with no
+# retry. Exit 75 (EX_TEMPFAIL): nothing was unlocked or marked locked; the next
+# cycle takes what this one did not reach.
+RATE_LIMIT_EXIT = 75
+RATE_LIMIT_RE = re.compile(r'rate.?limit|abuse|secondary rate|HTTP 429|retry-after', re.I)
 
-def gh_json(args):
+
+def check_rate_limit(r):
+    hit = bool(RATE_LIMIT_RE.search(r.stderr or ''))
+    if not hit and r.stdout and '"errors"' in r.stdout:
+        try:
+            errs = (json.loads(r.stdout) or {}).get('errors') or []
+        except (ValueError, AttributeError):
+            errs = []
+        hit = any(isinstance(e, dict) and (str(e.get('type', '')).upper().startswith('RATE_LIMIT')
+                                           or RATE_LIMIT_RE.search(str(e.get('message', ''))))
+                  for e in errs)
+    if hit:
+        print((r.stderr or '').strip(), file=sys.stderr)
+        print('LOCK_SWEEP_ABORTED:rate_limited')
+        sys.exit(RATE_LIMIT_EXIT)
+
+
+def gh(args):
     r = subprocess.run(['gh'] + args, capture_output=True, text=True)
+    check_rate_limit(r)
+    return r
+
+
+def gh_json(args, partial_ok=False):
+    """JSON from gh, or None on an error. partial_ok: a GraphQL answer with
+    errors for some aliases still gives the data it has."""
+    r = gh(args)
     if r.returncode != 0:
         print(r.stderr.strip(), file=sys.stderr)
+        if not partial_ok:
+            return None
+    try:
+        return json.loads(r.stdout) if r.stdout.strip() else None
+    except ValueError:
         return None
-    return json.loads(r.stdout) if r.stdout.strip() else None
 
 
-def graphql(query, **vars):
+def graphql(query, partial_ok=False, **vars):
     args = ['api', 'graphql', '-f', f'query={query}']
+    # -f sends a string as it is; -F would turn a value such as "123" or
+    # "true" into a number or a boolean. Only ints go through -F.
     for k, v in vars.items():
-        args += ['-F', f'{k}={v}']
-    return gh_json(args)
+        args += ['-F' if isinstance(v, int) else '-f', f'{k}={v}']
+    return gh_json(args, partial_ok=partial_ok)
 
 
 def lock(node_id):
     graphql('mutation($l:ID!){lockLockable(input:{lockableId:$l}){clientMutationId}}', l=node_id)
+
+
+def label_names(node):
+    return [l['name'] for l in ((node.get('labels') or {}).get('nodes') or [])
+            if l and l.get('name')]
+
+
+def read_all(conn, filter_by, fields, label):
+    """All open nodes of repository.<conn>, page by page. A failed page ends
+    the read with LOCK_SWEEP_PARTIAL:<label>; the items already read are
+    still handled, and items on pages not read are taken on a later cycle."""
+    nodes, cursor = [], None
+    for _ in range(MAX_PAGES):
+        decl = ',$c:String!' if cursor else ''
+        after = ',after:$c' if cursor else ''
+        q = (f'query($o:String!,$n:String!{decl}){{repository(owner:$o,name:$n){{'
+             f'{conn}(states:OPEN,first:100{after}{filter_by}){{'
+             f'pageInfo{{hasNextPage endCursor}} nodes{{{fields}}}}}}}}}')
+        extra = {'c': cursor} if cursor else {}
+        res = graphql(q, o=owner, n=name, **extra)
+        page = (((res or {}).get('data') or {}).get('repository') or {}).get(conn)
+        if not page:
+            print(f'LOCK_SWEEP_PARTIAL:{label}')
+            break
+        nodes += [n for n in (page.get('nodes') or []) if n]
+        info = page.get('pageInfo') or {}
+        if not info.get('hasNextPage') or not info.get('endCursor'):
+            break
+        cursor = info['endCursor']
+    return nodes
 
 
 locked_count = 0
@@ -1304,60 +1375,86 @@ def internal_author(pr):
     Any answer that is not a clear yes is a no."""
     if pr.get('isCrossRepository') is not False:
         return False
-    login = ((pr.get('author') or {}).get('login') or '').strip()
+    author = pr.get('author') or {}
+    # A Bot or a Mannequin author is never internal; a Bot's login is its bare
+    # app slug, which could match a user's login in the permission lookup.
+    if author.get('__typename') != 'User':
+        return False
+    login = (author.get('login') or '').strip()
     if not login:
         return False
     if login not in _perms:
-        r = subprocess.run(['gh', 'api', f'repos/{repo}/collaborators/{login}/permission',
-                            '--jq', '.permission'], capture_output=True, text=True)
+        r = gh(['api', f'repos/{repo}/collaborators/{login}/permission', '--jq', '.permission'])
         _perms[login] = r.stdout.strip() if r.returncode == 0 else ''
     return _perms[login] in TRUSTED_PERMS
 
 
+# Read first: open PRs and open `internal` issues, with `locked` and labels.
+# Only `locked: true` counts as locked; a missing value is unlocked (locking
+# is idempotent), so a read gap never skips a lock.
+prs = read_all('pullRequests', '',
+               'number id headRefName isCrossRepository locked author{__typename login} '
+               'labels(first:100){nodes{name}}', 'prs')
+issues = read_all('issues', ',filterBy:{labels:["internal"]}',
+                  'number id locked labels(first:100){nodes{name}}', 'issues')
+issue_labels = {str(i['number']): label_names(i) for i in issues if 'number' in i}
+
 # 1. Open pipeline PRs (feature/story-*, feature/item-*, and a slice of an
 #    owner-run epic from an internal author): lock + internal label.
-prs = gh_json(['pr', 'list', '--repo', repo, '--state', 'open',
-               '--json', 'number,headRefName,id,labels,author,isCrossRepository', '--limit', '100']) or []
+work = []
 for pr in prs:
-    slice_m = SLICE_BRANCH_RE.fullmatch(pr['headRefName'])
+    head = pr.get('headRefName') or ''
+    slice_m = SLICE_BRANCH_RE.fullmatch(head)
     if slice_m:
         if not internal_author(pr):
             print(f"LOCK_SKIPPED_PR:#{pr['number']} (slice branch name, author not internal)")
             continue
-    elif not pr['headRefName'].startswith(('feature/story-', 'feature/item-')):
+    elif not head.startswith(('feature/story-', 'feature/item-')):
         continue
-    locked = graphql('query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){'
-                     'pullRequest(number:$num){locked}}}', o=owner, n=name, num=pr['number'])
-    is_locked = (((locked or {}).get('data') or {}).get('repository') or {}).get('pullRequest', {}).get('locked')
-    labels = [l['name'] for l in pr.get('labels', [])]
-    if 'internal' not in labels:
-        subprocess.run(['gh', 'pr', 'edit', str(pr['number']), '--repo', repo,
-                        '--add-label', 'internal'], capture_output=True)
     # Carry the linked story's cap:* capability tags onto the PR (issue -> PR).
     # feature/story-<N> branches key on the story issue number; feature/item-*
     # branches have no issue to read from, so cap carry only applies to story-*.
     # A slice carries the tags of its epic.
-    m = slice_m or re.match(r'feature/story-(\d+)', pr['headRefName'])
-    if m:
-        iss = gh_json(['issue', 'view', m.group(1), '--repo', repo, '--json', 'labels'])
-        iss_caps = [l['name'] for l in (iss or {}).get('labels', []) if l['name'].startswith('cap:')]
+    m = slice_m or re.match(r'feature/story-(\d+)', head)
+    work.append((pr, str(int(m.group(1))) if m else None))
+
+# Labels of a linked issue that is not an open `internal` issue (read above):
+# one aliased query per 50 issues. A failed alias = no cap carry this cycle.
+# A number above GraphQL's Int range (2^31-1) is no issue and would fail the
+# whole query, so it is left out (that PR gets no cap carry).
+GRAPHQL_INT_MAX = 2147483647
+need = sorted({n for _, n in work
+               if n and n not in issue_labels and int(n) <= GRAPHQL_INT_MAX}, key=int)
+for i in range(0, len(need), 50):
+    chunk = need[i:i + 50]
+    q = ('query($o:String!,$n:String!){repository(owner:$o,name:$n){'
+         + ' '.join(f'i{n}:issue(number:{int(n)}){{labels(first:100){{nodes{{name}}}}}}'
+                    for n in chunk)
+         + '}}')
+    res = graphql(q, partial_ok=True, o=owner, n=name)
+    repo_data = ((res or {}).get('data') or {}).get('repository') or {}
+    for n in chunk:
+        node = repo_data.get(f'i{n}')
+        if node:
+            issue_labels[n] = label_names(node)
+
+for pr, linked in work:
+    labels = label_names(pr)
+    if 'internal' not in labels:
+        gh(['pr', 'edit', str(pr['number']), '--repo', repo, '--add-label', 'internal'])
+    if linked:
+        iss_caps = [l for l in issue_labels.get(linked, []) if l.startswith('cap:')]
         missing = [c for c in iss_caps if c not in labels]
         if missing:
-            subprocess.run(['gh', 'pr', 'edit', str(pr['number']), '--repo', repo,
-                            '--add-label', ','.join(missing)], capture_output=True)
-    if not is_locked:
+            gh(['pr', 'edit', str(pr['number']), '--repo', repo, '--add-label', ','.join(missing)])
+    if pr.get('locked') is not True:
         lock(pr['id'])
         locked_count += 1
         print(f"LOCKED_PR:#{pr['number']}")
 
 # 2. Open `internal` issues that are unlocked: re-lock.
-issues = gh_json(['issue', 'list', '--repo', repo, '--state', 'open',
-                  '--label', 'internal', '--json', 'number,id', '--limit', '200']) or []
 for iss in issues:
-    locked = graphql('query($o:String!,$n:String!,$num:Int!){repository(owner:$o,name:$n){'
-                     'issue(number:$num){locked}}}', o=owner, n=name, num=iss['number'])
-    is_locked = (((locked or {}).get('data') or {}).get('repository') or {}).get('issue', {}).get('locked')
-    if not is_locked:
+    if iss.get('locked') is not True:
         lock(iss['id'])
         locked_count += 1
         print(f"LOCKED_ISSUE:#{iss['number']}")

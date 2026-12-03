@@ -353,6 +353,12 @@ class GhCLI:
         return out
 
 
+def one_line(text):
+    """`text` on one line for a log: control characters (newlines, ESC, ...)
+    become spaces and runs of whitespace collapse to one space."""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())
+
+
 def script_timeout(default):
     """Seconds one project-queue.sh or pipeline-helper.sh call may take:
     `default`, or CFGMS_FSM_SCRIPT_TIMEOUT_SECS when it is a whole number
@@ -367,10 +373,25 @@ class Board:
     def __init__(self, script=None):
         self.script = script or os.environ.get("CFGMS_FSM_PROJECT_QUEUE") or str(
             TOOLING_ROOT / "scripts" / "project-queue.sh")
+        # The error text of the last write that failed ("" after a write that
+        # succeeded), so a caller can log why: a rate limit and a real fault
+        # look the same from the exit code alone.
+        self.last_error = ""
 
     def _run(self, *args):
         return subprocess.run(["bash", self.script] + list(args), capture_output=True,
                               timeout=script_timeout(120))
+
+    def _write(self, *args):
+        proc = self._run(*args)
+        if proc.returncode == 0:
+            self.last_error = ""
+            return True
+        text = (proc.stderr or b"").decode("utf-8", "replace").strip() or \
+            (proc.stdout or b"").decode("utf-8", "replace").strip()
+        text = one_line(text)[-300:]
+        self.last_error = f"{args[0]} exited {proc.returncode}" + (f": {text}" if text else "")
+        return False
 
     def get_item(self, item_id):
         proc = self._run("get-item", item_id)
@@ -382,10 +403,10 @@ class Board:
             return None
 
     def set_pr(self, item_id, pr):
-        return self._run("set-pr", item_id, str(pr)).returncode == 0
+        return self._write("set-pr", item_id, str(pr))
 
     def update_field(self, item_id, field, value):
-        return self._run("update-field", item_id, field, str(value)).returncode == 0
+        return self._write("update-field", item_id, field, str(value))
 
 
 class Helper:

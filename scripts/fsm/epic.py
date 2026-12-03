@@ -490,13 +490,20 @@ class EpicSupervisor(sup.Supervisor):
         Nothing is posted on the issue."""
         item = self.params.get("item_id")
         ok = False
+        error = ""
         try:
             ok = bool(item) and bool(self.svc.board.update_field(item, "status", status))
+            if not ok:
+                error = (getattr(self.svc.board, "last_error", "") or "") if item else "no item id"
         except Exception as exc:
-            self.log(f"board: {type(exc).__name__}: {str(exc)[:300]}")
-        self.run.append("note", board_status=status, ok=ok)
-        if not ok:
-            self.log(f"board: the epic item was not set to {status}; set it by hand")
+            text = " ".join("".join(c if c.isprintable() else " " for c in str(exc)).split())
+            error = f"{type(exc).__name__}: {text[:300]}"
+        if ok:
+            self.run.append("note", board_status=status, ok=ok)
+        else:
+            self.run.append("note", board_status=status, ok=ok, error=error)
+            self.log(f"board: the epic item was not set to {status}; set it by hand"
+                     + (f" ({error})" if error else ""))
         return ok
 
     def ensure_epic_label(self):

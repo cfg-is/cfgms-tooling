@@ -725,6 +725,10 @@ class TestRefusals(EpicCase):
         self.assertEqual([(r["board_status"], r["ok"]) for r in self.recs("note") if "board_status" in r],
                          [("In Progress", False)])
         self.assertIn(["lease-release", "epic-900"], [r["argv"] for r in self.f.records("pipeline-helper")])
+        self.assertEqual([r.get("error") for r in self.recs("note") if "board_status" in r],
+                         ["update-field exited 1: GraphQL: API rate limit already exceeded for user ID 1."])
+        log = (self.run_dir / "logs" / "supervisor.log").read_text()
+        self.assertIn("set it by hand (update-field exited 1: GraphQL: API rate limit already exceeded", log)
 
     # --- the `epic` label gate: a plain issue can get an owner -----------------
     def label_posts(self):
@@ -1017,6 +1021,11 @@ class TestRefusals(EpicCase):
                          [("In Progress", True), ("Blocked", False)])
         log = (self.run_dir / "logs" / "supervisor.log").read_text()
         self.assertIn("board: the epic item was not set to Blocked; set it by hand", log)
+        # The GitHub error text reaches the log and the note (orc 2026-12-03:
+        # without it a rate limit and a real fault look the same).
+        self.assertIn("GraphQL: API rate limit already exceeded", log)
+        self.assertEqual([r.get("error") for r in self.recs("note") if r.get("board_status") == "Blocked"],
+                         ["update-field exited 1: GraphQL: API rate limit already exceeded for user ID 1."])
 
     def test_a_lost_lease_writes_no_blocked(self):
         """FAILED(lease_lost): another holder can own the item now."""
