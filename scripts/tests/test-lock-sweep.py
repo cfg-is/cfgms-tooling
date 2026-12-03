@@ -8,6 +8,11 @@ branches of an owner-run epic (feature/epic-<N>-slice-<n>), a slice only
 when its author is internal. A branch name alone is not proof: anyone can
 open a pull request from a fork with that name.
 
+The sweep reads open PRs and open `internal` issues in batched, paginated
+GraphQL queries, so a cycle in which nothing changed costs a few calls
+(GitHub's secondary rate limit counts calls in a burst). A rate-limit answer
+stops the sweep at once with LOCK_SWEEP_ABORTED:rate_limited and exit 75.
+
 The real pipeline-helper.sh runs; `gh` is a stand-in on PATH that answers
 from a JSON file and logs every call.
 
@@ -25,23 +30,56 @@ SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 HELPER = os.path.join(SCRIPT_DIR, "..", "pipeline-helper.sh")
 
 GH_FAKE = r'''#!/usr/bin/env python3
-import json, os, sys
+import json, os, re, sys
 world = json.load(open(os.environ["FAKE_GH_WORLD"]))
 argv = sys.argv[1:]
-with open(os.environ["FAKE_GH_LOG"], "a") as fh:
+log = os.environ["FAKE_GH_LOG"]
+with open(log, "a") as fh:
     fh.write(json.dumps(argv) + "\n")
+call_no = sum(1 for _ in open(log))
 text = " ".join(argv)
-if argv[:2] == ["pr", "list"]:
-    print(json.dumps(world["prs"]))
-elif argv[:2] == ["issue", "list"]:
-    print("[]")
-elif argv[:2] == ["issue", "view"]:
-    print(json.dumps({"labels": [{"name": n} for n in world.get("issue_labels", {}).get(argv[2], [])]}))
-elif argv[:2] == ["api", "graphql"]:
+
+fail = world.get("fail") or {}
+if fail.get("call") == call_no or (fail.get("match") and fail["match"] in text):
+    if fail.get("stdout"):
+        print(fail["stdout"])
+    sys.stderr.write(fail.get("stderr", "gh: error") + "\n")
+    sys.exit(1)
+
+def var(name):
+    for i, a in enumerate(argv):
+        if a == "-F" and argv[i + 1].startswith(name + "="):
+            return argv[i + 1].split("=", 1)[1]
+    return None
+
+def page(items):
+    size = world.get("page_size", 100)
+    start = int(var("c") or 0)
+    chunk = items[start:start + size]
+    more = start + size < len(items)
+    return {"pageInfo": {"hasNextPage": more, "endCursor": str(start + size) if more else None},
+            "nodes": chunk}
+
+def labels(names):
+    return {"nodes": [{"name": n} for n in names]}
+
+if argv[:2] == ["api", "graphql"]:
     if "lockLockable" in text:
         print("{}")
+    elif "pullRequests(" in text:
+        nodes = [dict(p, labels=labels([l["name"] for l in p.get("labels", [])]),
+                      locked=p.get("locked", False)) for p in world["prs"]]
+        print(json.dumps({"data": {"repository": {"pullRequests": page(nodes)}}}))
+    elif "issues(" in text:
+        nodes = [{"number": i["number"], "id": i.get("id", "I_node%d" % i["number"]),
+                  "locked": i.get("locked", False), "labels": labels(i.get("labels", ["internal"]))}
+                 for i in world.get("issues", [])]
+        print(json.dumps({"data": {"repository": {"issues": page(nodes)}}}))
     else:
-        print(json.dumps({"data": {"repository": {"pullRequest": {"locked": False}}}}))
+        repo = {}
+        for alias, num in re.findall(r"(i\d+):issue\(number:(\d+)\)", text):
+            repo[alias] = {"labels": labels(world.get("issue_labels", {}).get(num, []))}
+        print(json.dumps({"data": {"repository": repo}}))
 elif len(argv) > 1 and argv[0] == "api" and "/collaborators/" in argv[1]:
     login = argv[1].split("/collaborators/")[1].split("/")[0]
     perm = world.get("perms", {}).get(login)
@@ -54,11 +92,18 @@ else:
     sys.exit(1)
 '''
 
+RATE_LIMIT_STDOUT = json.dumps({"errors": [{"type": "RATE_LIMIT", "code": "graphql_rate_limit",
+                                            "message": "API rate limit already exceeded for user ID 1."}]})
 
-def pr(number, head, login="dev", cross=False, labels=()):
+
+def pr(number, head, login="dev", cross=False, labels=(), locked=False):
     return {"number": number, "headRefName": head, "id": f"PR_node{number}",
             "labels": [{"name": n} for n in labels], "author": {"login": login},
-            "isCrossRepository": cross}
+            "isCrossRepository": cross, "locked": locked}
+
+
+def issue(number, locked=True, labels=("internal",)):
+    return {"number": number, "id": f"I_node{number}", "locked": locked, "labels": list(labels)}
 
 
 class LockSweep(unittest.TestCase):
@@ -74,20 +119,24 @@ class LockSweep(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
 
-    def sweep(self, prs, perms=None, issue_labels=None):
+    def sweep(self, prs, perms=None, issue_labels=None, issues=None, page_size=100, fail=None,
+              expect_rc=0):
         # perms: what the real API gives in `.permission`: admin, write, read or none
         self.world.write_text(json.dumps({"prs": prs, "perms": perms or {"dev": "write"},
-                                          "issue_labels": issue_labels or {}}))
+                                          "issue_labels": issue_labels or {},
+                                          "issues": issues or [], "page_size": page_size,
+                                          "fail": fail or {}}))
         self.log.write_text("")
         env = dict(os.environ, PATH="%s%s%s" % (self.root / "bin", os.pathsep, os.environ["PATH"]),
                    FAKE_GH_WORLD=str(self.world), FAKE_GH_LOG=str(self.log))
         r = subprocess.run(["bash", HELPER, "lock-sweep"], capture_output=True, text=True, env=env,
                            timeout=60)
-        self.assertEqual(r.returncode, 0, r.stderr)
-        calls = [json.loads(l) for l in self.log.read_text().splitlines()]
-        locked = sorted(a.split("l=")[1] for c in calls if "lockLockable" in " ".join(c)
+        self.assertEqual(r.returncode, expect_rc, r.stdout + r.stderr)
+        self.calls = [json.loads(l) for l in self.log.read_text().splitlines()]
+        locked = sorted(a.split("l=")[1] for c in self.calls if "lockLockable" in " ".join(c)
                         for a in c if a.startswith("l="))
-        labelled = {int(c[2]): c[c.index("--add-label") + 1] for c in calls if c[:2] == ["pr", "edit"]}
+        labelled = {int(c[2]): c[c.index("--add-label") + 1] for c in self.calls
+                    if c[:2] == ["pr", "edit"]}
         return r.stdout, locked, labelled
 
     def test_a_slice_of_an_internal_author_is_locked_and_labelled(self):
@@ -117,6 +166,7 @@ class LockSweep(unittest.TestCase):
                 out, locked, labelled = self.sweep([pr(55, "feature/epic-7-slice-1")],
                                                    perms=perms or {"other": "admin"})
                 self.assertEqual((locked, labelled), ([], {}))
+                self.assertIn("LOCK_SKIPPED_PR:#55", out)
 
     def test_a_slice_with_no_author_or_no_fork_answer_is_not_taken(self):
         ghost = pr(55, "feature/epic-7-slice-1")
@@ -144,6 +194,72 @@ class LockSweep(unittest.TestCase):
                                            issue_labels={"7": ["epic", "cap:web", "cap:msp"]})
         self.assertEqual(labelled, {55: "cap:web,cap:msp"})
         self.assertEqual(locked, ["PR_node55"])
+
+    def test_cap_carry_reads_labels_of_open_internal_issues_from_the_batched_read(self):
+        """A story whose issue is an open `internal` issue: the caps come from the
+        issue read, with no per-PR issue call; a PR that has every cap gets no edit."""
+        out, locked, labelled = self.sweep(
+            [pr(1, "feature/story-12-x", labels=["internal"], locked=True),
+             pr(2, "feature/story-13-y", labels=["internal", "cap:dex"], locked=True)],
+            issues=[issue(12, labels=["internal", "cap:twin"]), issue(13, labels=["internal", "cap:dex"])])
+        self.assertEqual(labelled, {1: "cap:twin"})
+        self.assertEqual(locked, [])
+        self.assertFalse([c for c in self.calls if c[:2] == ["issue", "view"]])
+
+    def test_a_nothing_to_do_cycle_makes_a_small_fixed_number_of_calls(self):
+        """40 locked, labelled pipeline PRs and 250 locked internal issues: one PR
+        page, three issue pages and one permission call -- not one call per item."""
+        prs = [pr(n, f"feature/story-{n}-x", labels=["internal", "cap:web"], locked=True)
+               for n in range(1, 40)]
+        prs.append(pr(500, "feature/epic-7-slice-1", labels=["internal", "cap:web"], locked=True))
+        issues = [issue(n, labels=["internal", "cap:web"]) for n in range(1, 251)]
+        out, locked, labelled = self.sweep(prs, issues=issues)
+        self.assertEqual((locked, labelled), ([], {}))
+        self.assertIn("LOCK_SWEEP_DONE:0", out)
+        self.assertEqual(len(self.calls), 5, self.calls)
+
+    def test_an_unlocked_issue_on_page_two_is_locked(self):
+        issues = [issue(n) for n in range(1, 6)] + [issue(6, locked=False)]
+        out, locked, labelled = self.sweep([], issues=issues, page_size=3)
+        self.assertEqual(locked, ["I_node6"])
+        self.assertIn("LOCKED_ISSUE:#6", out)
+        self.assertIn("LOCK_SWEEP_DONE:1", out)
+
+    def test_an_issue_with_no_locked_answer_is_locked(self):
+        """Fail-safe: only `locked: true` counts as locked."""
+        out, locked, labelled = self.sweep([], issues=[issue(9, locked=None)])
+        self.assertEqual(locked, ["I_node9"])
+
+    def test_a_failed_page_read_locks_what_was_read_and_unlocks_nothing(self):
+        issues = [issue(1, locked=False), issue(2), issue(3, locked=False)]
+        out, locked, labelled = self.sweep([], issues=issues, page_size=2,
+                                           fail={"match": "-F c=2", "stderr": "gh: HTTP 502"})
+        self.assertEqual(locked, ["I_node1"])
+        self.assertFalse([c for c in self.calls if "unlockLockable" in " ".join(c)])
+
+    def test_a_rate_limit_answer_stops_the_sweep_after_that_call(self):
+        """Primary (GraphQL RATE_LIMIT body) and secondary (403 burst) answers on
+        the first lock: no call after it, LOCK_SWEEP_ABORTED, exit 75."""
+        prs = [pr(1, "feature/story-1-x", labels=["internal"]), pr(2, "feature/story-2-x", labels=["internal"])]
+        for fail in ({"match": "lockLockable", "stdout": RATE_LIMIT_STDOUT,
+                      "stderr": "gh: API rate limit already exceeded for user ID 1."},
+                     {"match": "lockLockable",
+                      "stderr": "gh: You have exceeded a secondary rate limit. (HTTP 403)"},
+                     {"match": "lockLockable", "stdout": RATE_LIMIT_STDOUT, "stderr": "gh: error"}):
+            with self.subTest(fail=fail["stderr"]):
+                out, locked, labelled = self.sweep(prs, fail=fail, expect_rc=75)
+                self.assertIn("LOCK_SWEEP_ABORTED:rate_limited", out)
+                self.assertNotIn("LOCK_SWEEP_DONE", out)
+                self.assertIn("lockLockable", " ".join(self.calls[-1]))
+                self.assertEqual(len([c for c in self.calls if "lockLockable" in " ".join(c)]), 1)
+
+    def test_a_rate_limit_on_the_first_read_makes_no_other_call(self):
+        out, locked, labelled = self.sweep(
+            [pr(1, "feature/story-1-x")], issues=[issue(2, locked=False)],
+            fail={"call": 1, "stderr": "gh: HTTP 429: Too Many Requests (retry-after: 60)"},
+            expect_rc=75)
+        self.assertEqual(len(self.calls), 1)
+        self.assertIn("LOCK_SWEEP_ABORTED:rate_limited", out)
 
 
 if __name__ == "__main__":
