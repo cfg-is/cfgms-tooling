@@ -2311,6 +2311,75 @@ GHEOF
     done
 }
 
+test_create_clone_pr_follows_base_branch() {
+    log_test "Testing create-clone-pr: the fix-PR base gate follows CFGMS_BASE_BRANCH..."
+
+    local dispatch_script
+    dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
+
+    # With CFGMS_BASE_BRANCH=main: a PR to develop is refused, a PR to main is
+    # cloned. Everything is local: a bare origin with main and the PR branch.
+    local case_name base
+    for case_name in pr_to_develop pr_to_main; do
+        case "$case_name" in
+            pr_to_develop) base="develop" ;;
+            pr_to_main)    base="main" ;;
+        esac
+        local tmp_dir
+        tmp_dir=$(mktemp -d)
+        local worktree_dir="${tmp_dir}/worktrees" origin="${tmp_dir}/origin.git" seed="${tmp_dir}/seed"
+        mkdir -p "$worktree_dir"
+        git init -q --bare -b main "$origin"
+        git init -q -b main "$seed"
+        git -C "$seed" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base
+        git -C "$seed" push -q "$origin" main:main main:develop
+        git -C "$seed" checkout -q -b feature/story-1-fix
+        git -C "$seed" -c user.name=t -c user.email=t@t commit -q --allow-empty -m work
+        git -C "$seed" push -q "$origin" feature/story-1-fix
+        local pr_head
+        pr_head=$(git -C "$seed" rev-parse HEAD)
+        local fake_repo="${tmp_dir}/repo"
+        git clone -q "$origin" "$fake_repo"
+
+        cat > "${tmp_dir}/gh" << GHEOF
+#!/usr/bin/env bash
+if [[ "\$1" == "pr" && "\$2" == "view" ]]; then
+    printf '{"headRefName":"feature/story-1-fix","headRefOid":"${pr_head}","baseRefName":"${base}","body":"Fixes #1","labels":[],"author":{"login":"internal-user"}}\\n'
+else
+    printf '{}\\n'
+fi
+exit 0
+GHEOF
+        chmod +x "${tmp_dir}/gh"
+
+        local output exit_code=0
+        output=$(
+            PATH="${tmp_dir}:${PATH}" \
+            CFGMS_BASE_BRANCH=main \
+            CFGMS_TEST_REPO_ROOT="$fake_repo" \
+            CFGMS_TEST_WORKTREE_BASE="$worktree_dir" \
+            CFGMS_TEST_COLLAB_PERM="push" \
+            bash "$dispatch_script" create-clone-pr 9997 2>&1
+        ) || exit_code=$?
+
+        case "$case_name" in
+            pr_to_develop)
+                if [[ $exit_code -eq 3 ]] && grep -qx "FIX_REFUSED:9997:base_not_main_develop" <<<"$output"; then
+                    log_pass "create_clone_pr (base main): a PR to develop is refused"
+                else
+                    log_fail "create_clone_pr (base main): a PR to develop must be refused, got ${exit_code}: ${output}"
+                fi ;;
+            pr_to_main)
+                if [[ $exit_code -eq 0 ]] && grep -q "^CLONE_OK:.*9997:feature/story-1-fix:" <<<"$output"; then
+                    log_pass "create_clone_pr (base main): a PR to main is cloned"
+                else
+                    log_fail "create_clone_pr (base main): a PR to main must be cloned, got ${exit_code}: ${output}"
+                fi ;;
+        esac
+        rm -rf "$tmp_dir"
+    done
+}
+
 test_dispatch_fix_external_author() {
     log_test "Testing po-act.sh dispatch-fix: external-author gate refuses before container launch..."
 
@@ -3609,6 +3678,7 @@ TOOLING_TABLE=(
     "test_review_pr_item_branch:claude-tooling"
     "test_create_clone_pr_external_author:claude-tooling"
     "test_create_clone_pr_release_base:claude-tooling"
+    "test_create_clone_pr_follows_base_branch:claude-tooling"
     "test_dispatch_fix_external_author:claude-tooling"
     "test_enqueue_external_author_toctou:claude-tooling"
     "test_preflight_item_dispatch:claude-tooling"

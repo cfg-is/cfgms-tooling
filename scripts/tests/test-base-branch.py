@@ -88,6 +88,35 @@ class TestRule(unittest.TestCase):
             self.assertIn("not a plain branch name", err)
             self.assertEqual(out, "")
 
+    def test_shell_twins_refuse_non_ascii_under_a_utf8_locale(self):
+        """Under a UTF-8 locale a bash range such as [A-Za-z0-9] also matches
+        non-ASCII letters and digits. Both shell copies of the rule (the helper
+        and the validator entrypoint) must still agree with the Python twin."""
+        ep = L.TOOLING / "devcontainer" / "fsm-validate-entrypoint.sh"
+        loc = [ln.strip() for ln in subprocess.run(["locale", "-a"], capture_output=True,
+                                                   text=True).stdout.splitlines()]
+        utf8 = next((x for x in ("en_US.UTF-8", "en_US.utf8", "C.UTF-8", "C.utf8") if x in loc), None)
+        if utf8 is None:
+            self.skipTest("no UTF-8 locale installed on this host")
+        env = {"PATH": os.environ["PATH"], "LANG": utf8}
+        values = ["mainé", "ｍain", "١", "main٣", "é", "Ärger", "rélease/x", "ǅ", "ß"]
+        for v in values:
+            self.assertFalse(basebranch.valid(v), v)
+            p = subprocess.run(["bash", "-c", 'source "$1" && printf %s "$CFGMS_BASE_BRANCH"',
+                                "_", str(SH_HELPER)], env=dict(env, CFGMS_BASE_BRANCH=v),
+                               capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2, (v, p.stdout))
+            p = subprocess.run(["bash", "-c", 'eval "$(sed -n "/^fsv_base_branch() {/,/^}/p" "$1")"'
+                                ' && fsv_base_branch', "_", str(ep)],
+                               env=dict(env, CFGMS_BASE_BRANCH=v), capture_output=True, text=True)
+            self.assertNotEqual(p.returncode, 0, (v, p.stdout))
+        for v in ("main", "release/v1.2"):
+            p = subprocess.run(["bash", "-c", 'eval "$(sed -n "/^fsv_base_branch() {/,/^}/p" "$1")"'
+                                ' && fsv_base_branch', "_", str(ep)],
+                               env=dict(env, CFGMS_BASE_BRANCH=v), capture_output=True, text=True)
+            self.assertEqual((p.returncode, p.stdout), (0, v + "\n"))
+            self.assertEqual(sh_accepts(v)[:2], (True, v))
+
     def test_shell_default_is_develop(self):
         p = subprocess.run(["bash", "-c", 'unset CFGMS_BASE_BRANCH; source "$1" && '
                             'printf "%s %s" "$CFGMS_BASE_BRANCH" "$CFGMS_BASE_REF"', "_",

@@ -2118,6 +2118,14 @@ except Exception: print('')" 2>/dev/null || echo "")
       echo "ENQUEUE_REFUSED:${pr}:base_not_${CFGMS_BASE_BRANCH}_${base:-unknown}"
       exit 3
     fi
+    # A protected head is never merged through the queue, whatever the base:
+    # with base main, a develop or release/* head would otherwise pass the base
+    # check (the same rule as rebase-pr.sh and agent-dispatch.sh create-clone-pr).
+    if [[ "$enqueue_branch" == "$CFGMS_BASE_BRANCH" || "$enqueue_branch" == "develop" \
+          || "$enqueue_branch" == "main" || "$enqueue_branch" == release/* ]]; then
+      echo "ENQUEUE_REFUSED:${pr}:protected_head_${enqueue_branch}"
+      exit 3
+    fi
     # If a story is provided, ensure the PR body contains a GitHub auto-close
     # keyword for that issue. Dev agents miss this ~85% of the time, leaving
     # orphan issues that stay open after the PR merges. Patching here is cheap

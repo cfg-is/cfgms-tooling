@@ -3512,6 +3512,7 @@ case "$cmd" in
       -v "cfgms-go-mod-cache:/home/agent/go/pkg/mod" \
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
+      -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       -e "GOMODCACHE=/home/agent/go/pkg/mod" \
       -e "GOFLAGS=-modcacherw" \
       --cap-add NET_ADMIN \
@@ -3564,6 +3565,7 @@ case "$cmd" in
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
       -e "CFGMS_AUTONOMOUS=true" \
+      -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       --cap-add NET_ADMIN \
       --entrypoint /bin/bash \
       cfg-agent:latest \
@@ -4470,6 +4472,10 @@ You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} story:0 --project-item ${item_id}
 
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
+
 Read \`${TRUSTED_ROOT}/.claude/agents/acceptance-reviewer.md\` and execute its full Phase 1-5
 workflow against the PR currently checked out in this workspace. Use real \`gh\`
 commands; you are inside a container with a fresh GH_TOKEN and skip-permissions
@@ -4609,6 +4615,10 @@ You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} no-story
 
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
+
 This pull request has NO story: no issue, no project item. It changes only the
 \`.claude/tooling\` pointer, files under \`.claude/\`, or \`docs/\` (review-pr refused
 it if it touched anything else). ${nostory_class_text} Read
@@ -4687,6 +4697,10 @@ PROMPT_EOF
 You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} slice:${slice_num} epic:${slice_epic} --project-item ${item_id}
+
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
 
 This pull request is ONE SLICE of epic #${slice_epic}. An owner agent builds the epic in
 slices, each its own pull request against ${CFGMS_BASE_BRANCH}. There is no story. Read
@@ -4774,6 +4788,10 @@ PROMPT_EOF
 You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} story:${story_num} --project-item ${item_id}
+
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
 
 Read \`${TRUSTED_ROOT}/.claude/agents/acceptance-reviewer.md\` and execute its full Phase 1-5
 workflow against the PR currently checked out in this workspace. Use real \`gh\`
@@ -4928,6 +4946,7 @@ PROMPT_EOF
       "${review_input_mount[@]}" \
       "${review_token_args[@]}" \
       -e "CFGMS_AGENT_MODE=true" \
+      -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       "${review_lease_args[@]}" \
       -e "CFGMS_MODEL_OVERRIDE=${CFGMS_MODEL_OVERRIDE:-}" \
       --cap-add NET_ADMIN \

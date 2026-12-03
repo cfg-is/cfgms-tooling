@@ -123,6 +123,12 @@ enq main main
 check "enqueue (base main): a PR to main is enqueued" "$(grep -c '^ENQUEUED:9999$' <<<"$OUT" || true)" "1"
 enq - main
 check "enqueue (default): a PR to main is refused" "$(grep -c '^ENQUEUE_REFUSED:9999:base_not_develop_main$' <<<"$OUT" || true)" "1"
+# a protected head passes no base check: base main, head release/* or develop
+for h in release/v9.9.9 develop main; do
+  run main env FAKE_BASE=main FAKE_HEAD="$h" CFGMS_TEST_DISPATCH="$TMP/dispatch.sh" bash "$SCRIPTS/po-act.sh" enqueue 9999 12
+  check "enqueue (base main): head $h is refused" "$(grep -c "^ENQUEUE_REFUSED:9999:protected_head_${h}\$" <<<"$OUT" || true)" "1"
+  check "enqueue (base main): head $h is not enqueued" "$(grep -c '^ENQUEUED:' <<<"$OUT" || true)" "0"
+done
 
 # ── po-act.sh sync: real repositories ─────────────────────────────────────
 g init -q --bare -b main "$TMP/origin.git"
@@ -257,6 +263,35 @@ OUT="$(CFGMS_BASE_BRANCH="$BAD" XDG_RUNTIME_DIR="$TMP/run" XDG_STATE_HOME="$TMP/
   PATH="$TMP/bin:$PATH" bash "$SCRIPTS/reeve-launch.sh" status 2>&1)" || RC=$?
 check "reeve-launch: invalid value exits 2" "$RC" "2"
 check "reeve-launch: invalid value says why" "$(grep -c 'not a plain branch name' <<<"$OUT" || true)" "1"
+
+# ── agent-dispatch.sh live / launch-interactive: the container gets the base ─
+# A fake runtime records the run arguments (review-pr is checked in
+# trusted_gate_path.test.sh).
+mkdir -p "$TMP/lbin" "$TMP/lhome" "$TMP/lwt/feature--story-1-x" "$TMP/lclone"
+cat > "$TMP/lbin/docker" <<EOF
+#!/usr/bin/env bash
+[[ "\$1" == run ]] && { printf '%s\n' "\$@" > "$TMP/run-args"; echo cid; }
+exit 0
+EOF
+cat > "$TMP/lbin/gh" <<'EOF'
+#!/usr/bin/env bash
+[[ "$1 $2" == "auth token" ]] && { echo ghs_test_only; exit 0; }
+exit 0
+EOF
+chmod +x "$TMP/lbin/docker" "$TMP/lbin/gh"
+for sub in live launch-interactive; do
+  for b in main develop; do
+    rm -f "$TMP/run-args"
+    args=(feature/story-1-x)
+    [[ "$sub" == launch-interactive ]] && args+=("$TMP/lclone")
+    (cd "$TMP/lclone" && PATH="$TMP/lbin:$PATH" HOME="$TMP/lhome" CFGMS_BASE_BRANCH="$b" \
+      CFGMS_TEST_REPO_ROOT="$TMP/agent-clone" CFGMS_TEST_WORKTREE_BASE="$TMP/lwt" \
+      CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" CFGMS_AGENT_CAPACITY_GATE=off \
+      bash "$SCRIPTS/agent-dispatch.sh" "$sub" "${args[@]}" >/dev/null 2>&1) || true
+    check "agent-dispatch $sub (base $b): the container gets CFGMS_BASE_BRANCH=$b" \
+      "$(grep -cxF "CFGMS_BASE_BRANCH=$b" "$TMP/run-args" 2>/dev/null || true)" "1"
+  done
+done
 
 check "no real container program was called" "$( [[ -s "$TMP/docker.log" ]] && cat "$TMP/docker.log" || echo none)" "none"
 [[ ! -e /tmp/pwned-base ]] && check "the invalid value ran nothing" "absent" "absent"

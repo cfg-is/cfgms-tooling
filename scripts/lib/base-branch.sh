@@ -23,10 +23,16 @@
 CFGMS_BASE_BRANCH_DEFAULT=develop
 
 # cfgms_base_branch_valid <value>: exit 0 when <value> is an accepted name.
+# The letters and digits are listed one by one, not as ranges: under a UTF-8
+# locale a range such as A-Z or 0-9 in a bash regex also matches non-ASCII
+# letters and digits, which the Python twin refuses. LC_ALL=C (local to the
+# check) also makes ${#v} count bytes.
+CFGMS_BASE_BRANCH_ALNUM='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
 cfgms_base_branch_valid() {
-  local v="$1"
+  local LC_ALL=C v="$1" a="$CFGMS_BASE_BRANCH_ALNUM"
+  local re="^[${a}][${a}._-]*(/[${a}][${a}._-]*)*\$"
   [[ ${#v} -ge 1 && ${#v} -le 100 ]] || return 1
-  [[ "$v" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*$ ]] || return 1
+  [[ "$v" =~ $re ]] || return 1
   [[ "$v" != *..* && "$v" != *.lock && "$v" != *. && "$v" != HEAD ]] || return 1
   return 0
 }

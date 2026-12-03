@@ -45,7 +45,12 @@ The value must be a plain branch name (letters, digits, `.`, `_`, `-` in
 components joined by `/`, at most 100 characters, no `..`, not ending in
 `.lock` or `.`, not `HEAD`). Anything else stops the script before it acts
 (exit 2, or `InvalidBaseBranch` in Python). GraphQL queries take the branch as
-a variable; it is never written into the query text.
+a variable; it is never written into the query text. `agent-dispatch.sh`
+passes the checked value into the live, interactive and review-pr containers
+as `CFGMS_BASE_BRANCH`, and the review-pr prompt names it as the base.
+`po-act.sh enqueue`, `rebase-pr.sh` and `create-clone-pr` refuse a PR whose
+base is not this branch, and a protected head (`develop`, `main`, the base,
+`release/*`) whatever the base.
 
 The FSM:
 
