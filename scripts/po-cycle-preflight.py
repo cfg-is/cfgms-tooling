@@ -689,6 +689,84 @@ def _normalize_status_check_rollup(rollup):
     return out
 
 
+# statusCheckRollup pagination. GraphQL returns at most 100 contexts a page.
+# A head whose workflows ran twice (close+reopen, a new event) carries every
+# check twice and passes 100 (cfgms PR #6652 had about 140), and the cut can
+# drop the newest copies, so ci_summary would score an old verdict. Only a PR
+# whose first page says hasNextPage costs extra calls: one per further page,
+# at most ROLLUP_MAX_EXTRA_PAGES_PER_PR per PR and
+# ROLLUP_EXTRA_PAGE_CALLS_PER_CYCLE per cycle. A rollup not read to the end
+# (a failed call, a budget hit, a malformed page) is marked incomplete, and an
+# incomplete rollup is scored pending, never green.
+ROLLUP_MAX_EXTRA_PAGES_PER_PR = 4
+ROLLUP_EXTRA_PAGE_CALLS_PER_CYCLE = 20
+
+_ROLLUP_PAGE_QUERY = """
+query($oid: GitObjectID!, $cursor: String!) {
+  repository(owner: "cfg-is", name: "cfgms") {
+    object(oid: $oid) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on CheckRun {
+                name status conclusion startedAt completedAt databaseId
+                checkSuite { workflowRun { workflow { name } } }
+              }
+              ... on StatusContext { context state createdAt }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def _complete_rollup_contexts(rollup, commit_oid, budget):
+    """Read the remaining statusCheckRollup context pages of one commit.
+
+    Returns (rollup, complete). `rollup` carries every node read; `complete`
+    is False when more pages exist than were read. Pages are fetched by the
+    commit oid from the first page, so every page describes the same head.
+    `budget["calls_left"]` is the cycle's remaining page-call allowance.
+    """
+    if not rollup:
+        return rollup, True
+    contexts = rollup.get("contexts") or {}
+    page_info = contexts.get("pageInfo") or {}
+    if not page_info.get("hasNextPage"):
+        return rollup, True
+    nodes = list(contexts.get("nodes") or [])
+    cursor = page_info.get("endCursor")
+    complete = False
+    pages = 0
+    while cursor and commit_oid and pages < ROLLUP_MAX_EXTRA_PAGES_PER_PR and budget["calls_left"] > 0:
+        budget["calls_left"] -= 1
+        pages += 1
+        data = gh("api", "graphql", "-f", f"query={_ROLLUP_PAGE_QUERY}",
+                  "-f", f"oid={commit_oid}", "-f", f"cursor={cursor}", check=False)
+        try:
+            page = data["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]
+            page_nodes = page["nodes"]
+            page_info = page.get("pageInfo") or {}
+        except (KeyError, TypeError):
+            break
+        if not isinstance(page_nodes, list):
+            break
+        nodes.extend(page_nodes)
+        if not page_info.get("hasNextPage"):
+            complete = True
+            break
+        cursor = page_info.get("endCursor")
+    merged = dict(rollup)
+    merged["contexts"] = {"nodes": nodes, "pageInfo": {"hasNextPage": not complete}}
+    return merged, complete
+
+
 def gh_graphql_pipeline_overview():
     """One GraphQL round-trip that replaces four prior gh calls (Issue #1581):
     epic summary, merge queue, all open PRs (any branch — story linkage comes
@@ -753,10 +831,12 @@ query {
         commits(last: 1) {
           nodes {
             commit {
+              oid
               committedDate
               statusCheckRollup {
                 state
                 contexts(first: 100) {
+                  pageInfo { hasNextPage endCursor }
                   nodes {
                     __typename
                     ... on CheckRun {
@@ -806,16 +886,21 @@ query {
 
     story_pr_nodes = ((data.get("data") or {}).get("storyPRs") or {}).get("nodes") or []
     prs = []
+    rollup_budget = {"calls_left": ROLLUP_EXTRA_PAGE_CALLS_PER_CYCLE}
     for n in story_pr_nodes:
         if not n:
             continue
         commits_nodes = ((n.get("commits") or {}).get("nodes")) or []
         rollup = None
         latest_commit_date = None
+        rollup_incomplete = False
         if commits_nodes:
             latest_commit = (commits_nodes[0] or {}).get("commit") or {}
             rollup = latest_commit.get("statusCheckRollup")
             latest_commit_date = latest_commit.get("committedDate")
+            rollup, rollup_complete = _complete_rollup_contexts(
+                rollup, latest_commit.get("oid"), rollup_budget)
+            rollup_incomplete = not rollup_complete
         prs.append({
             "number": n.get("number"),
             "title": n.get("title", ""),
@@ -858,6 +943,10 @@ query {
             "timeline_items": ((n.get("timelineItems") or {}).get("nodes")) or [],
             "comments": ((n.get("comments") or {}).get("nodes")) or [],
             "statusCheckRollup": _normalize_status_check_rollup(rollup),
+            # True when the rollup has more contexts than could be read (a
+            # failed or over-budget page fetch): ci_summary scores it pending,
+            # never green, and the stuck-CI check skips it.
+            "statusCheckRollup_incomplete": rollup_incomplete,
             "latest_commit_date": latest_commit_date,
             # Server-bound head binding for the external-PR release check:
             # the current head SHA and the SHA each APPROVED review was
@@ -3071,10 +3160,13 @@ def _newest_rollup_entries(checks):
     return out
 
 
-def ci_summary(checks):
+def ci_summary(checks, incomplete=False):
     """Summarize a PR's statusCheckRollup into pass/pending/fail counts + overall verdict.
 
     Only the newest entry per check counts (_newest_rollup_entries).
+    `incomplete` marks a rollup not read to its last page: its overall is
+    pending whatever the read part says, because a newer copy of any check,
+    or a failure, may sit on a page that was not read.
     """
     pass_count = pending_count = fail_count = skipped_count = 0
     pending_names = []
@@ -3110,7 +3202,12 @@ def ci_summary(checks):
     else:
         overall = "green"
 
+    if incomplete:
+        overall = "pending"
+        pending_names.append("(status check rollup incomplete: not every page was read)")
+
     return {
+        "incomplete": bool(incomplete),
         "pass": pass_count,
         "pending": pending_count,
         "fail": fail_count,
@@ -4921,7 +5018,8 @@ def _build_pr_summaries(prs):
             "merge_state_status": pr.get("mergeStateStatus"),
             "mergeable": pr.get("mergeable"),
             "auto_merge_enabled": pr.get("autoMergeRequest") is not None,
-            "ci_summary": ci_summary(pr.get("statusCheckRollup") or []),
+            "ci_summary": ci_summary(pr.get("statusCheckRollup") or [],
+                                     incomplete=pr.get("statusCheckRollup_incomplete", False)),
             # Issue #2589: merge-queue awareness.
             # eviction_count is pure (timeline + latest commit); queue_state and
             # failed_run_attempt are injected in main() (queue_state from the
@@ -5387,6 +5485,12 @@ def main():
     now = datetime.now(timezone.utc)
     for s in pr_summaries:
         if (s.get("ci_summary") or {}).get("overall") != "pending" or s["pr"] in queued_pr_numbers:
+            continue
+        if (s.get("ci_summary") or {}).get("incomplete"):
+            # pending only because the rollup could not be read to the end: no
+            # rebase or re-run on a partial view
+            degraded_reasons.append(
+                f"status check rollup for PR #{s['pr']} not fully read; CI scored pending, stuck-CI check skipped")
             continue
         runs = _head_workflow_runs(s.get("head_oid", ""))
         if runs is None:

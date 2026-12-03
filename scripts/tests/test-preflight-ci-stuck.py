@@ -426,5 +426,147 @@ class TestCiSummaryNewestEntry(unittest.TestCase):
             self.assertIn(field, src)
 
 
+HEAD_OID = "c02fe3c27d76f079ef818b11b89aa8900065d1bf"
+
+
+def _node(name, conclusion, started, workflow="Test Suite Validation", db_id=1, status="COMPLETED"):
+    """A CheckRun node as the preflight's GraphQL rollup query returns it."""
+    return {"__typename": "CheckRun", "name": name, "status": status, "conclusion": conclusion,
+            "startedAt": started, "completedAt": started, "databaseId": db_id,
+            "checkSuite": {"workflowRun": {"workflow": {"name": workflow}}}}
+
+
+def _filler(count, start_id=1000):
+    """`count` distinct passing checks from the older run."""
+    return [_node(f"job-{start_id + i}", "SUCCESS", "2026-12-03T00:19:44Z", db_id=start_id + i)
+            for i in range(count)]
+
+
+class FakeRollupGh:
+    """Answers the overview query and the rollup page query from fixed pages.
+
+    `pages[pr]` is the list of context-node pages of that PR's head; the
+    overview carries page 0, the page query the rest. `fail_page` names a page
+    index whose fetch fails. Every page call is recorded with its oid.
+    """
+
+    def __init__(self, pages, fail_page=None):
+        self.pages = pages
+        self.fail_page = fail_page
+        self.page_calls = []
+
+    @staticmethod
+    def _contexts(pages, i):
+        return {"pageInfo": {"hasNextPage": i + 1 < len(pages),
+                             "endCursor": f"cursor-{i}" if i + 1 < len(pages) else None},
+                "nodes": pages[i]}
+
+    def __call__(self, *args, check=True):
+        query = next(a for a in args if str(a).startswith("query="))
+        if "mergeQueue(branch" in query:
+            prs = [{
+                "number": pr, "title": "t", "body": "", "headRefName": f"feature/story-{pr}-x",
+                "headRefOid": f"{HEAD_OID[:-4]}{pr:04d}",
+                "commits": {"nodes": [{"commit": {
+                    "oid": f"{HEAD_OID[:-4]}{pr:04d}", "committedDate": "2026-12-03T00:19:00Z",
+                    "statusCheckRollup": {"state": "PENDING",
+                                          "contexts": self._contexts(pages, 0)}}}]},
+            } for pr, pages in self.pages.items()]
+            return {"data": {"repository": {"issues": {"nodes": []},
+                                            "mergeQueue": {"entries": {"nodes": []}}},
+                             "storyPRs": {"nodes": prs}, "bodyRefs": {"nodes": []}}}
+        oid = next(a[4:] for a in args if str(a).startswith("oid="))
+        cursor = next(a[7:] for a in args if str(a).startswith("cursor="))
+        self.page_calls.append((oid, cursor))
+        pr = int(oid[-4:])
+        i = int(cursor.split("-")[1]) + 1
+        if i == self.fail_page:
+            return None
+        return {"data": {"repository": {"object": {"statusCheckRollup": {
+            "contexts": self._contexts(self.pages[pr], i)}}}}}
+
+
+class TestRollupPagination(unittest.TestCase):
+    """statusCheckRollup contexts are read past the first 100 (PR #6652 had 136)."""
+
+    OLD = "2026-12-03T00:19:57Z"
+    NEW = "2026-12-03T01:50:18Z"
+
+    def setUp(self):
+        self.pf = _load_preflight()
+
+    def _overview_ci(self, fake):
+        self.pf.gh = fake
+        prs = self.pf.gh_graphql_pipeline_overview()["prs"]
+        return {p["number"]: self.pf.ci_summary(p["statusCheckRollup"],
+                                                incomplete=p["statusCheckRollup_incomplete"])
+                for p in prs}
+
+    def test_newest_copy_on_page_two_wins(self):
+        """Older FAILURE on page 1, its newer SUCCESS copy on page 2: green."""
+        page1 = _filler(99) + [_node("unit-tests-api", "FAILURE", self.OLD, db_id=1)]
+        page2 = _filler(30, start_id=5000) + [_node("unit-tests-api", "SUCCESS", self.NEW, db_id=2)]
+        fake = FakeRollupGh({6652: [page1, page2]})
+        ci = self._overview_ci(fake)[6652]
+        self.assertEqual(ci["overall"], "green")
+        self.assertFalse(ci["incomplete"])
+        self.assertEqual(ci["pass"], 99 + 30 + 1)
+        self.assertEqual(fake.page_calls, [(f"{HEAD_OID[:-4]}6652", "cursor-0")])
+
+    def test_failure_on_page_two_is_red(self):
+        page1 = _filler(100)
+        page2 = [_node("unit-tests-rest", "FAILURE", self.NEW, db_id=3)]
+        ci = self._overview_ci(FakeRollupGh({6652: [page1, page2]}))[6652]
+        self.assertEqual(ci["overall"], "red")
+        self.assertEqual(ci["failed_checks"], ["unit-tests-rest"])
+
+    def test_failed_page_fetch_is_pending_never_green(self):
+        page1 = _filler(100)
+        page2 = [_node("unit-tests-rest", "FAILURE", self.NEW, db_id=3)]
+        ci = self._overview_ci(FakeRollupGh({6652: [page1, page2]}, fail_page=1))[6652]
+        self.assertEqual(ci["overall"], "pending")
+        self.assertTrue(ci["incomplete"])
+
+    def test_failure_on_a_later_page_after_a_failed_middle_page_stays_pending(self):
+        pages = [_filler(100), _filler(100, start_id=3000), [_node("x", "SUCCESS", self.NEW)]]
+        ci = self._overview_ci(FakeRollupGh({6652: pages}, fail_page=2))[6652]
+        self.assertEqual(ci["overall"], "pending")
+
+    def test_per_pr_page_cap_marks_incomplete(self):
+        cap = self.pf.ROLLUP_MAX_EXTRA_PAGES_PER_PR
+        pages = [_filler(100, start_id=1000 * (i + 1)) for i in range(cap + 2)]
+        fake = FakeRollupGh({6652: pages})
+        ci = self._overview_ci(fake)[6652]
+        self.assertEqual(len(fake.page_calls), cap)
+        self.assertEqual(ci["overall"], "pending")
+        self.assertTrue(ci["incomplete"])
+
+    def test_cycle_budget_bounds_calls_across_prs(self):
+        budget = self.pf.ROLLUP_EXTRA_PAGE_CALLS_PER_CYCLE
+        per_pr = self.pf.ROLLUP_MAX_EXTRA_PAGES_PER_PR
+        n_prs = budget // per_pr + 2
+        pages = {7000 + i: [_filler(100, start_id=1000 * (j + 1)) for j in range(per_pr + 1)]
+                 for i in range(n_prs)}
+        fake = FakeRollupGh(pages)
+        ci = self._overview_ci(fake)
+        self.assertEqual(len(fake.page_calls), budget)
+        complete = [pr for pr, c in ci.items() if not c["incomplete"]]
+        self.assertEqual(len(complete), budget // per_pr)
+        for pr, c in ci.items():
+            if c["incomplete"]:
+                self.assertEqual(c["overall"], "pending", pr)
+
+    def test_single_page_rollup_costs_no_extra_call(self):
+        fake = FakeRollupGh({6652: [_filler(40)]})
+        ci = self._overview_ci(fake)[6652]
+        self.assertEqual(fake.page_calls, [])
+        self.assertEqual(ci["overall"], "green")
+
+    def test_incomplete_flag_overrides_a_green_read(self):
+        ci = self.pf.ci_summary([{"name": "a", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                                incomplete=True)
+        self.assertEqual(ci["overall"], "pending")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -653,6 +653,25 @@ class PreflightMain(unittest.TestCase):
         rec = self.review(self.run_main())[55]
         self.assertIn("no owner run is active for this epic", rec["reason"])
 
+    def test_a_rollup_not_read_to_its_last_page_is_pending_and_never_stuck(self):
+        """The first rollup page is all green but says hasNextPage, and the
+        page read fails (this fake gh answers no page query): CI is scored
+        pending, never green, and no rebase or re-run is proposed on it."""
+        green_page = {"state": "PENDING", "contexts": {
+            "pageInfo": {"hasNextPage": True, "endCursor": "c1"},
+            "nodes": [{"__typename": "CheckRun", "name": f"job-{i}", "status": "COMPLETED",
+                       "conclusion": "SUCCESS"} for i in range(100)]}}
+        node = pr_node(57, "feature/story-9-agent", rollup=green_page)
+        node["commits"]["nodes"][0]["commit"]["oid"] = SHA
+        self.world["prs"] = [node]
+        out = self.run_main()
+        pr = [p for p in out["prs_open"] if p["pr"] == 57][0]
+        self.assertEqual(pr["ci_summary"]["overall"], "pending")
+        self.assertTrue(pr["ci_summary"]["incomplete"])
+        self.assertIsNone(pr.get("ci_stuck"))
+        self.assertTrue([r for r in out["degraded_reasons"]
+                         if "status check rollup for PR #57 not fully read" in r])
+
     def test_an_adr_publish_body_reaches_no_build_path(self):
         """Issue #101: an issue or draft whose body holds an adr-publish
         marker gets no owner start, no story dispatch and does not reach
