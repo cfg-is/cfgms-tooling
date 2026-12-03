@@ -263,6 +263,7 @@ PUBLISH ─ok──────────────────────�
 LANDING ─checks failed / review findings / removed from queue / conflicting▶ NEEDS_OWNER (wake)
 NEEDS_OWNER ─cleared──────────────────────────▶ LANDING         (no wake)
             ─another of the four signals──────▶ NEEDS_OWNER     (wake)
+            ─checks failed, base branch moved─▶ NEEDS_OWNER     (wake)
 any state, slice has a PR ─merged─────────────▶ MERGED          (wake)
                           ─closed without merge▶ CLOSED         (wake)
 REJECTED, STALE, NEEDS_OWNER, WAIT_PARENT, LANDING, VALIDATE
@@ -323,7 +324,15 @@ submit. A FAILED slice ends the whole run as FAILED.
   is about the commit the supervisor pushed and is newer than that push. When
   it goes away without a new round (a check run again and passed, the pull
   request back in the queue), the slice returns to LANDING and the owner is
-  not woken. One round wakes the owner at most 5 times for its pull request;
+  not woken. Failed checks that stand while the base branch moves: a run
+  again of the checks reuses the old merge ref, so a failure the base branch
+  caused and later fixed never goes away by itself. The supervisor records
+  the base-branch tip (`origin/<base>`, `CFGMS_BASE_BRANCH`) when the slice
+  enters NEEDS_OWNER(checks_failed), fetches it at most once every
+  `CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS` (600 s), and when the tip moved wakes
+  the owner (`base_moved`) to merge `origin/<base>` and submit again; a
+  failed fetch wakes no one. This wake counts against the same budget. One
+  round wakes the owner at most 5 times for its pull request;
   after that it only waits for a merge, a close or a new round. The
   supervisor copies nothing from GitHub, starts no reviewer and enqueues
   nothing (section 9).

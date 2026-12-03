@@ -172,6 +172,93 @@ class TestLanding(EpicCase):
         self.assertEqual(rc, 0, out)
 
 
+class TestBaseMoved(EpicCase):
+    """A slice in NEEDS_OWNER(checks_failed) wakes its owner when the base
+    branch moves: a run again of the checks reuses the old merge ref, so a
+    failure the base branch caused and fixed later never clears by itself."""
+
+    BASE_POLL = {"CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS": "0.3"}
+    set_pr = TestLanding.set_pr
+    BLOCKED = {"op": "out", "name": "blocked.md", "content": "stop\n"}
+
+    def checks_fail(self, plan):
+        self.f.plan({"owner": plan})
+        self.launch(env=self.BASE_POLL)
+        pr = self.wait_pr(1)
+        head = self.f.remote_head("feature/epic-900-slice-1")
+        self.set_pr(pr["number"], rollup="FAILURE", rollupOid=head)
+        self.wait_for("the owner's turn for the failed checks",
+                      lambda: len(self.recs("owner_turn_end")) == 2)
+        return pr
+
+    def base_moves(self):
+        return [r for r in self.recs("slice_transition") if r["event"] == "base_moved"]
+
+    def test_a_moved_base_wakes_the_owner_once_and_an_unmoved_one_does_not(self):
+        pr = self.checks_fail([[write("src/a.go", "package src\n"), submit(1)], [], [self.BLOCKED]])
+        staked = [r for r in self.recs("slice_transition") if r["event"] == "checks_failed"]
+        self.assertEqual(staked[0]["info"]["base_tip"], self.f.remote_head("develop"))
+        time.sleep(1.5)                        # several base polls, develop where it was
+        self.assertEqual(self.base_moves(), [])
+        self.assertEqual(self.status(1)["state"], "NEEDS_OWNER")
+        tip = self.f.commit_on("develop", {"src/fix_on_develop.go": "package src\n// fixed\n"})
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)             # blocked.md in the turn for the move
+        (moved,) = self.base_moves()
+        self.assertEqual((moved["frm"], moved["to"], moved["reason"]),
+                         ("NEEDS_OWNER", "NEEDS_OWNER", "checks_failed"))
+        self.assertEqual(moved["info"]["base_tip"], tip)
+        t = self.turns()
+        self.assertEqual(len(t), 3)
+        self.assertIn(f"slice 1 round 1: NEEDS_OWNER (pull request #{pr['number']}): its checks failed "
+                      "and origin/develop has moved since. Fetch origin/develop, merge it, commit the "
+                      "merge, and submit the slice again.", t[2]["text"])
+        self.assertEqual(self.status(1)["wakes_left"], 3)       # checks_failed and base_moved
+
+    def test_base_moves_count_against_the_wake_budget(self):
+        # wake 1: checks_failed; wakes 2-5: four moves of develop; the fifth
+        # move wakes no one; the close of the pull request ends the run
+        pr = self.checks_fail([[write("src/a.go", "package src\n"), submit(1)]]
+                              + [[]] * 5 + [[self.BLOCKED]])
+        for i in range(4):
+            self.f.commit_on("develop", {f"src/d{i}.go": "package src\n"})
+            self.wait_for(f"turn for move {i + 1}", lambda: len(self.recs("owner_turn_end")) == 3 + i)
+        self.assertEqual(self.status(1)["wakes_left"], 0)
+        self.f.commit_on("develop", {"src/d4.go": "package src\n"})
+        self.wait_for("the note that no wake is left", lambda: any(
+            "moved since its checks failed, and no wake is left" in (r.get("warning") or "")
+            for r in self.recs("note")))
+        self.assertEqual(len(self.base_moves()), 4)
+        self.close(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.turns()), 7)               # start, 1 + 4 wakes, the close
+
+    def test_a_failed_fetch_wakes_no_one_and_the_run_goes_on(self):
+        self.checks_fail([[write("src/a.go", "package src\n"), submit(1)], [], [self.BLOCKED]])
+        # develop moved, but every fetch of it fails (its ref names an object
+        # the remote does not have: upload-pack refuses it); the pull request
+        # reads (the fake gh's ls-remote of the slice branch) still work
+        from fsm_testlib import git
+        tip = self.f.commit_on("develop", {"src/fix_on_develop.go": "package src\n"}, push=False)
+        # the moved commit is on the remote, under another name for now
+        git(self.f.seed, "push", "-q", "origin", "develop:refs/heads/hold")
+        ref = self.f.remote / "refs" / "heads" / "develop"
+        ref.write_text("deadbeef" * 5 + "\n")
+        try:
+            time.sleep(1.5)                    # several base polls, every fetch fails
+            self.assertEqual(self.base_moves(), [])
+            self.assertIsNone(self.proc.poll(), "the run goes on")
+            self.assertEqual(self.status(1)["state"], "NEEDS_OWNER")
+            self.assertTrue(any("fetch of develop failed" in line for line in
+                                (self.run_dir / "logs" / "supervisor.log").read_text().splitlines()))
+        finally:
+            ref.write_text(tip + "\n")
+        rc, out = self.finish()                  # fetched again: the move wakes the owner
+        self.assertEqual(rc, 1, out)
+        self.assertEqual(len(self.base_moves()), 1)
+
+
 class TestFollowups(EpicCase):
     def test_followups_become_fix_issues_without_an_epic(self):
         fups = [{"title": "Flaky test in pkg/x", "body": "TestX fails one run in ten.\nFixes #1"},

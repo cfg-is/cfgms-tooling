@@ -177,6 +177,16 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit=""):
     return f"{head}{where}: {text.format(dir=d)}."
 
 
+def base_moved_text(number, rnd, pr, base):
+    """The event line for a slice whose checks failed when the base branch
+    moved since (slices.py `base_moved`). `base` is the run's checked base
+    branch name (basebranch.check), never text from GitHub."""
+    where = f" (pull request #{int(pr)})" if pr else ""
+    return (f"slice {int(number)} round {int(rnd)}: {S.NEEDS_OWNER}{where}: its checks failed and "
+            f"origin/{base} has moved since. Fetch origin/{base}, merge it, commit the merge, "
+            f"and submit the slice again.")
+
+
 def given_up(s):
     """A slice the owner may leave behind: it waits for the owner and has no
     pull request."""
