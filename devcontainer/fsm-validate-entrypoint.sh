@@ -36,13 +36,35 @@ FSV_GOCACHE="${FSV_HOME}/.cache/go-build"
 FSV_TMPDIR="${FSV_HOME}/.cache/fsm-tmp"
 FSV_FIREWALL_HARNESS=validator
 
+# fsv_base_branch -- the launcher's CFGMS_BASE_BRANCH (validator.py sets the
+# run's base branch), else develop. A value that is not a plain branch name
+# (the rule of scripts/lib/base-branch.sh) fails: nothing runs.
+# The letters and digits are listed one by one (not as ranges, which match
+# non-ASCII characters under a UTF-8 locale), and the check runs with LC_ALL=C.
+fsv_base_branch() {
+    local LC_ALL=C v="${CFGMS_BASE_BRANCH:-develop}"
+    local a='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
+    local re="^[${a}][${a}._-]*(/[${a}][${a}._-]*)*\$"
+    if [[ ${#v} -ge 1 && ${#v} -le 100 \
+          && "$v" =~ $re \
+          && "$v" != *..* && "$v" != *.lock && "$v" != *. && "$v" != HEAD ]]; then
+        printf '%s\n' "$v"
+        return 0
+    fi
+    echo "ERROR: CFGMS_BASE_BRANCH is not a plain branch name" >&2
+    return 1
+}
+
 # fsv_env_assignments -- prints the scrubbed environment, NAME=VALUE per line.
 # Values are constants, except TMPDIR/GOCACHE, which fall back to private
-# directories when the per-run mounts are missing or not writable.
+# directories when the per-run mounts are missing or not writable, and
+# CFGMS_BASE_BRANCH, which is the validated launcher value (fsv_base_branch):
+# the cfgms gates read the base as origin/<base>.
 fsv_env_assignments() {
-    local tmpdir="$FSV_TMPDIR" gocache="$FSV_GOCACHE"
+    local tmpdir="$FSV_TMPDIR" gocache="$FSV_GOCACHE" base
     [[ -d "$tmpdir" && -w "$tmpdir" ]] || tmpdir=/tmp
     [[ -d "$gocache" && -w "$gocache" ]] || gocache="${FSV_HOME}/.cache/fsm-go-build"
+    base="$(fsv_base_branch)" || return 1
     printf '%s\n' \
         "PATH=${FSV_PATH}" \
         "HOME=${FSV_HOME}" \
@@ -59,7 +81,8 @@ fsv_env_assignments() {
         "TRIVY_CACHE_DIR=${FSV_HOME}/.cache/trivy" \
         "UV_OFFLINE=1" \
         "CFGMS_AGENT_MODE=true" \
-        "CFGMS_AUTONOMOUS=true"
+        "CFGMS_AUTONOMOUS=true" \
+        "CFGMS_BASE_BRANCH=${base}"
 }
 
 # fsv_env_matches <NAME=VALUE>...
@@ -111,6 +134,9 @@ if [[ "${CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY:-}" == "1" ]]; then
     return 0 2>/dev/null || exit 0
 fi
 
+# A process substitution hides a failure, so the base branch is checked here:
+# an invalid value stops the run instead of falling back to develop.
+fsv_base_branch >/dev/null || exit 2
 mapfile -t FSV_ENV < <(fsv_env_assignments)
 
 # --- 1+2. Root: firewall, workspace ownership, then the scrubbed drop --------

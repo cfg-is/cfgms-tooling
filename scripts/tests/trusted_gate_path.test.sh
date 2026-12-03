@@ -35,7 +35,7 @@ args="\$*"
 case "\$args" in
   *headRefOid*) echo "$SHA" ;;
   *"--json author,labels"*) echo '{"author":{"login":"outsider"},"labels":[]}' ;;
-  *baseRefName*) echo develop ;;
+  *baseRefName*) echo "${CFGMS_BASE_BRANCH:-develop}" ;;
   *headRefName*) echo feature/story-12-agent ;;
   *) : ;;
 esac
@@ -167,7 +167,7 @@ check "missing pipeline.yaml refusal names it exactly" \
 # origin; the docker stub records its argv.
 ML="$TMP/mount-launch"
 mkdir -p "$ML"
-git init -q -b develop "$ML/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$ML/origin"
 git -C "$ML/origin" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
 git -C "$ML/origin" branch feature/story-4242-agent
 git clone -q "$ML/origin" "$ML/repo"
@@ -190,6 +190,28 @@ check "review-pr mounts \${REPO_ROOT}/.claude/pipeline.yaml at /opt/cfgms-truste
   'grep -qxF "$ML/repo/.claude/pipeline.yaml:/opt/cfgms-trusted/.claude/pipeline.yaml:ro" "$ML/docker-args.txt"'
 check "no mount sources pipeline.yaml from the PR clone" \
   '! grep -E ":/opt/cfgms-trusted/.claude/pipeline.yaml" "$ML/docker-args.txt" | grep -qvxF "$ML/repo/.claude/pipeline.yaml:/opt/cfgms-trusted/.claude/pipeline.yaml:ro"'
+check "review-pr passes the base branch into the container" \
+  'grep -qxF "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH:-develop}" "$ML/docker-args.txt"'
+
+# The same launch with CFGMS_BASE_BRANCH=main: the container gets main, and the
+# review prompt names main as the base.
+for b in develop main; do
+  git -C "$ML/origin" branch -f "$b" HEAD 2>/dev/null || true
+done
+git -C "$ML/repo" fetch -q origin '+refs/heads/*:refs/remotes/origin/*'
+git -C "$ML/repo" branch -f main origin/main 2>/dev/null || true
+rm -f "$ML/docker-args.txt"
+DOCKER_ARGS="$ML/docker-args.txt" GH_FIXTURE="$ML/repo/meta.json" PATH="$ML/repo/bin:$GH_FIX:$PATH" HOME="$ML/repo/home" \
+  CFGMS_BASE_BRANCH=main \
+  CFGMS_TEST_COLLAB_PERM=admin CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" CFGMS_TEST_REPO_ROOT="$ML/repo" \
+  CFGMS_ADVERSARIAL_REVIEW_GATE=off CFGMS_TEST_PIPELINE_HELPER="$SCRIPT_DIR/mock-pipeline-helper.sh" \
+  CFGMS_AGENT_CAPACITY_GATE=off \
+  "$HARNESS_ROOT/.claude/tooling/scripts/agent-dispatch.sh" review-pr 4242 >"$ML/launch-main.out" 2>&1 || true
+check "review-pr (base main) reached docker run" '[[ -s "$ML/docker-args.txt" ]]'
+check "review-pr (base main) passes CFGMS_BASE_BRANCH=main" 'grep -qxF "CFGMS_BASE_BRANCH=main" "$ML/docker-args.txt"'
+ML_WS=$(grep -m1 ':/workspace' "$ML/docker-args.txt" | sed 's|:/workspace.*||')
+check "review-pr (base main) prompt names main as the base" \
+  'grep -qF "The cfgms base branch is \`main\`" "$ML_WS/.acceptance-review-prompt.md"'
 
 # --- check-pr-author names the repository (cfg-is/cfgms#5914) -----------------
 # The reviewer runs the gate from /opt/cfgms-trusted, which is not a git clone.

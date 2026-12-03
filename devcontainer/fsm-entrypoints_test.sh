@@ -348,7 +348,7 @@ EOF
 test_validator_scrubs_env_and_runs_target() {
     setup_validator v-pass 0
     local rc=0 out
-    out=$(cd "$WORK" && GH_TOKEN=ghp_leak GITHUB_TOKEN=leak FOO_SECRET=s3cret CLAUDE_CODE_OAUTH_TOKEN=tok \
+    out=$(cd "$WORK" && CFGMS_BASE_BRANCH= GH_TOKEN=ghp_leak GITHUB_TOKEN=leak FOO_SECRET=s3cret CLAUDE_CODE_OAUTH_TOKEN=tok \
           GOFLAGS=-mod=mod PATH="/usr/bin:/bin" "$V_EP" 2>&1) || rc=$?
     assert_equals "$rc" "0" "exit code is make's (0)"
     assert_contains "$out" "running make test-agent-complete" "logs the target"
@@ -368,7 +368,8 @@ test_validator_scrubs_env_and_runs_target() {
     assert_contains "$envdump" "PATH=$V_DIR/bin:/usr/bin:/bin" "PATH is the fixed system/toolchain path"
 
     local extra
-    extra=$(sed 's/=.*//' "$V_DIR/make.env" | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|GOPATH|GOMODCACHE|GOCACHE|GOFLAGS|GOTOOLCHAIN|TRIVY_CACHE_DIR|UV_OFFLINE|CFGMS_AGENT_MODE|CFGMS_AUTONOMOUS|PWD|OLDPWD|SHLVL|_' || true)
+    assert_contains "$envdump" "CFGMS_BASE_BRANCH=develop" "no launcher base branch: develop"
+    extra=$(sed 's/=.*//' "$V_DIR/make.env" | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|GOPATH|GOMODCACHE|GOCACHE|GOFLAGS|GOTOOLCHAIN|TRIVY_CACHE_DIR|UV_OFFLINE|CFGMS_AGENT_MODE|CFGMS_AUTONOMOUS|CFGMS_BASE_BRANCH|PWD|OLDPWD|SHLVL|_' || true)
     assert_equals "$extra" "" "make sees only allowlisted names"
 
     assert_equals "$(cat "$V_DIR/make.args")" "test-agent-complete" "runs exactly make test-agent-complete"
@@ -376,6 +377,27 @@ test_validator_scrubs_env_and_runs_target() {
     assert_equals "$(cat "$V_DIR/make.head")" "$(git -C "$V_DIR/candidate" rev-parse HEAD)" "workspace keeps the candidate's .git and HEAD"
     assert_equals "$(tr '\n' ' ' < "$V_DIR/make.staged")" "added.txt file.txt " "candidate change is still staged in the copy"
     assert_equals "$(cat "$V_DIR/workspace/file.txt")" "candidate" "workspace holds the candidate tree"
+}
+
+test_validator_base_branch() {
+    setup_validator v-main 0
+    local rc=0
+    (cd "$WORK" && CFGMS_BASE_BRANCH=main PATH="/usr/bin:/bin" "$V_EP" >/dev/null 2>&1) || rc=$?
+    assert_equals "$rc" "0" "base main: exit code is make's (0)"
+    assert_contains "$(cat "$V_DIR/make.env" 2>/dev/null)" "CFGMS_BASE_BRANCH=main" \
+        "the launcher's base branch reaches make"
+
+    local bad out i=0
+    for bad in 'main;rm' '../main' 'main.lock' '-main' 'HEAD' 'a b'; do
+        i=$((i + 1))
+        setup_validator "v-badbase-$i" 0
+        rc=0
+        out=$(cd "$WORK" && CFGMS_BASE_BRANCH="$bad" PATH="/usr/bin:/bin" "$V_EP" 2>&1) || rc=$?
+        assert_equals "$rc" "2" "base ${bad}: refused (exit 2)"
+        assert_contains "$out" "not a plain branch name" "base ${bad}: says why"
+        [[ -f "$V_DIR/make.env" ]] && _fail "base ${bad}: make must not run" \
+            || echo "    ✓ base ${bad}: make did not run"
+    done
 }
 
 test_validator_propagates_failure() {
@@ -498,6 +520,7 @@ run_test "B2 — prompt rendering: item mode, malformed session, no context" tes
 run_test "B3 — template path and effort guards" test_prompt_template_and_effort_guards
 run_test "C1 — no git/GitHub writes in either entrypoint" test_entrypoints_have_no_git_or_github_writes
 run_test "D1 — validator scrubs env, copies candidate, runs the target" test_validator_scrubs_env_and_runs_target
+run_test "D1b — validator passes the validated base branch to make" test_validator_base_branch
 run_test "D2 — validator exit code is make's" test_validator_propagates_failure
 run_test "D3 — validator fails closed" test_validator_fails_closed
 run_test "D4 — validator root phase touches no candidate" test_validator_root_phase_touches_no_candidate

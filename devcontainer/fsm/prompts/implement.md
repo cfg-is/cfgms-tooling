@@ -7,8 +7,9 @@ Files In Scope list the supervisor enforces.
 
 `/workspace` is a scratch clone at the current candidate. When the branch
 already carries work (an existing branch, or a resumed attempt), review it
-first: `git log origin/develop..HEAD` and `git diff origin/develop...HEAD`
-show what is already there. If `/fsm/context/failure.md` exists, an earlier
+first: `git log "origin/$CFGMS_BASE_BRANCH..HEAD"` and
+`git diff "origin/$CFGMS_BASE_BRANCH...HEAD"` show what is already there
+(`$CFGMS_BASE_BRANCH` names the base branch). If `/fsm/context/failure.md` exists, an earlier
 attempt in this run was rejected; read it before anything else.
 
 ## Phase 1: Understand

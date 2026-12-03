@@ -5,8 +5,10 @@ validator: authoritative validation in an agent-free container (DESIGN.md §7).
 The supervisor builds a private standalone clone of the candidate from `R`:
 
     HEAD                         = BASE (branch `fsm-validate`)
-    refs/remotes/origin/develop  = BASE, or the develop tip a synced candidate
-                                   was rebased onto
+    refs/remotes/origin/<base>   = BASE, or the base tip a synced candidate
+                                   was rebased onto (<base> is the run's
+                                   base_branch; the cfgms Makefile and
+                                   complexity gate read this ref)
     index                        = the candidate tree (staged, so
                                    `git diff --cached` gates see the change)
     work tree                    = the candidate tree
@@ -27,6 +29,7 @@ import os
 import time
 from pathlib import Path
 
+import basebranch
 import gitops
 import safefs
 
@@ -49,7 +52,7 @@ def container_name(target):
     return f"cfg-validate-{target}"
 
 
-def build_clone(repo, dest, base, develop, tree, public_url, populate=None):
+def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, base_branch):
     """Build the validator clone of (base, tree) into `dest` (must not exist)."""
     dest = safefs.fresh_dir(dest)
     cand = repo.commit_tree(tree, [base], "fsm candidate (internal)\n")
@@ -61,7 +64,7 @@ def build_clone(repo, dest, base, develop, tree, public_url, populate=None):
     v.git("init", "-q", "-b", "fsm-init", **wt)
     v.git("fetch", "-q", "--no-tags", str(repo.git_dir),
           "refs/fsm/v-base:refs/heads/fsm-validate",
-          "refs/fsm/v-develop:refs/remotes/origin/develop",
+          f"refs/fsm/v-develop:{basebranch.remote_ref(base_branch)}",
           "refs/fsm/v-cand:refs/fsm/cand", **wt)
     v.git("symbolic-ref", "HEAD", "refs/heads/fsm-validate", **wt)
     # index + work tree = candidate; HEAD stays at BASE.
@@ -82,9 +85,13 @@ def build_clone(repo, dest, base, develop, tree, public_url, populate=None):
     return {"clone": str(dest), "base": base, "develop": develop, "tree": tree}
 
 
-def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, image=IMAGE):
-    """`docker run -d` argv for one validator container. No credential of any kind."""
+def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, image=IMAGE, *,
+                base_branch):
+    """`docker run -d` argv for one validator container. No credential of any kind.
+    `base_branch` goes in as CFGMS_BASE_BRANCH; the entrypoint keeps it in the
+    scrubbed environment make sees, so the cfgms gates read origin/<base>."""
     cache_dir = Path(cache_dir)
+    base_branch = basebranch.check(base_branch, "base branch")
     argv = [
         "run", "-d",
         "--name", name,
@@ -108,6 +115,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
         "-e", "CFGMS_AUTONOMOUS=true",
         "-e", "CFGMS_AGENT_MODE=true",
         "-e", f"CFGMS_FSM_RUN_ID={run_id}",
+        "-e", f"CFGMS_BASE_BRANCH={base_branch}",
         "--entrypoint", VALIDATE_ENTRYPOINT,
         image,
     ]
@@ -116,7 +124,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
 
 class ValidationCache:
     """Passing (BASE, develop tip, tree) triples, persisted in the run dir. The
-    develop tip is part of the key because it is the clone's origin/develop,
+    develop tip is part of the key because it is the clone's origin/<base>,
     which merge-base gates compare against."""
 
     def __init__(self, path):

@@ -46,6 +46,11 @@ source "${SCRIPT_DIR}/lib/atomic-lock.sh"
 # Container runtime selection (docker or rootless podman); defines `docker`.
 # shellcheck source=lib/container-runtime.sh
 source "${SCRIPT_DIR}/lib/container-runtime.sh"
+# The cfgms base branch (CFGMS_BASE_BRANCH, default develop) whose tip, PRs
+# and merge queue are watched. The state key and event name `develop_sha` keep
+# their names: the watcher's readers parse them.
+# shellcheck source=lib/base-branch.sh
+source "${SCRIPT_DIR}/lib/base-branch.sh"
 
 FAST_INTERVAL="${PIPELINE_WATCH_FAST:-60}"
 SLOW_INTERVAL="${PIPELINE_WATCH_SLOW:-300}"
@@ -83,7 +88,7 @@ probe_sha() {
     eval "${PIPELINE_WATCH_SHA_CMD}" || true
     return
   fi
-  git -C "${REPO_ROOT}" ls-remote origin refs/heads/develop 2>/dev/null | awk '{print $1}' || true
+  git -C "${REPO_ROOT}" ls-remote origin "refs/heads/${CFGMS_BASE_BRANCH}" 2>/dev/null | awk '{print $1}' || true
 }
 
 # Prints "<name><TAB><age_minutes>" per running agent container.
@@ -127,13 +132,13 @@ probe_board() {
     2>/dev/null || printf '\n'
 }
 
-# Prints "<pr_number><TAB>success|failure|pending" per open PR against develop.
+# Prints "<pr_number><TAB>success|failure|pending" per open PR against the base branch.
 probe_prs() {
   if [[ -n "${PIPELINE_WATCH_PRS_CMD:-}" ]]; then
     eval "${PIPELINE_WATCH_PRS_CMD}" || true
     return
   fi
-  gh pr list --repo cfg-is/cfgms --state open --base develop --limit 50 \
+  gh pr list --repo cfg-is/cfgms --state open --base "$CFGMS_BASE_BRANCH" --limit 50 \
     --json number,isDraft,statusCheckRollup 2>/dev/null \
     | python3 -c '
 import json, sys
@@ -160,7 +165,7 @@ for pr in json.loads(raw):
 ' 2>/dev/null || true
 }
 
-# Prints "<pr_number><TAB>queued|open" per open PR against develop, drafts
+# Prints "<pr_number><TAB>queued|open" per open PR against the base branch, drafts
 # included. "queued" means the PR is in the merge queue now. Merge-queue checks
 # run on a gh-readonly-queue ref, so a queue failure never shows up in the PR
 # head's rollup that probe_prs tracks; this is the only view of a removal. A
@@ -173,10 +178,10 @@ probe_queue() {
   # `gh pr list --json` has no merge-queue field, so ask GraphQL for the queue
   # entries and the open PR list together. A failed call prints nothing and the
   # caller keeps its previous set.
-  gh api graphql -f query='query {
+  gh api graphql -f branch="$CFGMS_BASE_BRANCH" -f query='query($branch: String!) {
     repository(owner: "cfg-is", name: "cfgms") {
-      mergeQueue(branch: "develop") { entries(first: 100) { nodes { pullRequest { number } } } }
-      pullRequests(states: OPEN, baseRefName: "develop", first: 100) { nodes { number } }
+      mergeQueue(branch: $branch) { entries(first: 100) { nodes { pullRequest { number } } } }
+      pullRequests(states: OPEN, baseRefName: $branch, first: 100) { nodes { number } }
     }
   }' --jq '
     .data.repository as $r

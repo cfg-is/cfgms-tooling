@@ -109,7 +109,7 @@ def check_state(check_runs: list[dict], required: list[str]) -> str:
 
 
 class GitHubSource:
-    def __init__(self, repo: str, branch: str = "develop", window: int = 30, gh: str = "gh"):
+    def __init__(self, repo: str, branch: str, window: int = 30, gh: str = "gh"):
         self.repo, self.branch, self.window, self.gh = repo, branch, window, gh
 
     def _api(self, path: str) -> object:

@@ -44,6 +44,7 @@ import uuid
 from pathlib import Path
 
 import agent_session
+import basebranch
 import safefs
 
 OWNER_ENTRYPOINT = "/usr/local/bin/fsm-owner-entrypoint.sh"
@@ -68,7 +69,7 @@ _VALUE_OPTIONS = ("--name", "--label", "-v", "-e", "--cap-add", "--entrypoint")
 _PLAIN_OPTIONS = ("-d",)
 _PREFIX_OPTIONS = ("--memory=", "--cpus=", "--stop-timeout=")
 _ENV_NAMES = ("CFGMS_AUTONOMOUS", "CFGMS_AGENT_MODE", "CFGMS_FSM_RUN_ID", "CFGMS_FSM_KIND",
-              "CFGMS_FSM_EPIC", "CFGMS_FSM_CONTEXT", "CFGMS_FSM_OUT",
+              "CFGMS_FSM_EPIC", "CFGMS_FSM_CONTEXT", "CFGMS_FSM_OUT", "CFGMS_BASE_BRANCH",
               "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
               "CLAUDE_CODE_OAUTH_TOKEN")
 _NAMED_VOLUMES = {"cfgms-go-build-cache": "/home/agent/.cache/go-build",
@@ -126,9 +127,12 @@ def write_turn_file(context_dir, turn, text):
 
 def docker_argv(*, epic, run_id, workspace, context_dir, out_dir, session_dir, trust,
                 canon_dir, memory_dir, cred_args=(), metrics_dir=None,
-                image=agent_session.IMAGE):
-    """`run -d` argv of the owner container."""
+                image=agent_session.IMAGE, base_branch):
+    """`run -d` argv of the owner container. `base_branch` (the run's) goes in
+    as CFGMS_BASE_BRANCH: slice-submit and the prompt read the base under
+    origin/<base_branch>."""
     name = container_name(epic)
+    base_branch = basebranch.check(base_branch, "base branch")
     argv = [
         "run", "-d",
         "--name", name,
@@ -160,6 +164,7 @@ def docker_argv(*, epic, run_id, workspace, context_dir, out_dir, session_dir, t
         "-e", f"CFGMS_FSM_EPIC={epic}",
         "-e", f"CFGMS_FSM_CONTEXT={agent_session.CONTEXT_MOUNT}",
         "-e", f"CFGMS_FSM_OUT={agent_session.OUT_MOUNT}",
+        "-e", f"CFGMS_BASE_BRANCH={base_branch}",
         "-e", f"CLAUDE_CODE_SUBAGENT_MODEL={SUBAGENT_MODEL}",
         "-e", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0",
         "--cap-add", "NET_ADMIN",
@@ -276,6 +281,8 @@ def assert_owner_argv(argv, canon_dir, memory_dir):
             # the token by name only, never its value in an argv; every other
             # name with the value this module gives it
             stop(f"environment entry {name!r} has the wrong form")
+        if name == "CFGMS_BASE_BRANCH" and not basebranch.valid(_value):
+            stop("CFGMS_BASE_BRANCH is not a plain branch name")
 
 
 def start(docker, argv, name, env_extra, *, canon_dir, memory_dir, gh_token=None,

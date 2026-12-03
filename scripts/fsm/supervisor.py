@@ -68,6 +68,7 @@ if str(HERE) not in sys.path:
 
 import adapters                      # noqa: E402
 import agent_session                 # noqa: E402
+import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
 import outputs                       # noqa: E402
 import publish                       # noqa: E402
@@ -448,7 +449,7 @@ class Supervisor:
             shutil.rmtree(self.run.repo_dir)
         gitops.init_bare(self.run.repo_dir, self.run.path, self.run.gitconfig)
         publish.write_askpass(self.run.path)
-        self.remote.fetch(f"+refs/heads/{p['base_branch']}:refs/fsm/develop0")
+        self.remote.fetch(f"+{basebranch.heads_ref(p['base_branch'])}:refs/fsm/develop0")
         develop0 = self.repo.rev("refs/fsm/develop0")
         if not develop0:
             raise Refused("base_branch_missing")
@@ -603,7 +604,8 @@ class Supervisor:
             commit = self.candidate_commit()
             snapshot.materialize_workspace(self.repo, self.run.path, self.run.workspace, commit,
                                            x.get("develop") or x["base"], x["branch"],
-                                           publish.PUBLIC_URL, populate=self.tooling_populate())
+                                           publish.PUBLIC_URL, populate=self.tooling_populate(),
+                                           base_branch=self.params["base_branch"])
             x["session_start_tree"] = x["candidate_tree"]
             safefs.fresh_dir(self.run.out_dir)
             self._write_session_context(kind, seq)
@@ -667,7 +669,8 @@ class Supervisor:
             workspace=self.run.workspace, context_dir=self.run.context_dir,
             out_dir=self.run.out_dir, session_dir=sdir, trust=trust, model=model, effort=effort,
             target_labels=labels, cred_args=cred_args, agent_cred_dir=p.get("agent_cred_dir"),
-            tenant=p.get("tenant"), metrics_dir=str(metrics) if metrics.is_dir() else None)
+            tenant=p.get("tenant"), metrics_dir=str(metrics) if metrics.is_dir() else None,
+            base_branch=p["base_branch"])
         report.ledger_launch(name, self.mode, x.get("issue"), x.get("pr_number"), x.get("branch"),
                              model, p.get("lease_key"), self.run.run_id, kind, seq)
         x["session_live"] = {"seq": seq, "name": name, "session_dir": str(sdir)}
@@ -824,7 +827,7 @@ class Supervisor:
         n = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
         vdir = self.run.p("validate", f"v{n}")
         validator.build_clone(self.repo, vdir / "repo", base, develop, tree, publish.PUBLIC_URL,
-                              populate=self.tooling_populate())
+                              populate=self.tooling_populate(), base_branch=p["base_branch"])
         cache_dir = self.run.p("cache")
         # Candidate code writes these caches: mount only real directories.
         safefs.ensure_plain_dir(cache_dir)
@@ -834,7 +837,7 @@ class Supervisor:
         argv = validator.docker_argv(name, self.run.run_id, n, self.mode,
                                      f"pr={p['pr']}" if p.get("pr") else
                                      (f"issue={x['issue']}" if x.get("issue") else ""),
-                                     vdir / "repo", cache_dir)
+                                     vdir / "repo", cache_dir, base_branch=p["base_branch"])
         report.ledger_launch(name, self.mode, x.get("issue"), x.get("pr_number"), x.get("branch"),
                              None, p.get("lease_key"), self.run.run_id, "validate", n)
         res = validator.run_validator(self.svc.docker, argv, name,
@@ -862,7 +865,7 @@ class Supervisor:
     # --- SYNC -------------------------------------------------------------------------------
     def do_sync(self):
         x, p = self.x, self.params
-        self.remote.fetch(f"+refs/heads/{p['base_branch']}:refs/fsm/develop")
+        self.remote.fetch(f"+{basebranch.heads_ref(p['base_branch'])}:refs/fsm/develop")
         dev = self.repo.rev("refs/fsm/develop")
         base = x["base"]
         if self.repo.is_ancestor(dev, base):
@@ -1210,7 +1213,11 @@ def _abs(path):
 def _params_from_args(a):
     mode = a.mode
     tooling_root = os.environ.get("CFGMS_FSM_TOOLING_ROOT") or str(HERE.parent.parent)
-    p = {"mode": mode, "base_branch": os.environ.get("CFGMS_FSM_BASE_BRANCH", "develop"),
+    try:
+        base_branch = basebranch.fsm_name()
+    except basebranch.InvalidBaseBranch as exc:
+        raise SystemExit(str(exc))
+    p = {"mode": mode, "base_branch": base_branch,
          "remote_url": publish.remote_url(), "tooling_root": tooling_root,
          "item_id": a.item_id, "epic": a.epic, "lease_key": a.lease_key,
          "acquire_lease": a.acquire_lease, "lease_handoff": a.lease_handoff, "model": a.model, "effort": a.effort,

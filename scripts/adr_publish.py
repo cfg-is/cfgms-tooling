@@ -82,7 +82,23 @@ import unicodedata
 
 REPO = "cfg-is/cfgms"
 OWNER, NAME = REPO.split("/")
-BASE_BRANCH = "develop"
+
+
+def _load_basebranch():
+    """fsm/basebranch.py next to this file: the one place the cfgms base
+    branch (CFGMS_BASE_BRANCH, default develop) is resolved and checked."""
+    import importlib.util
+    path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fsm", "basebranch.py")
+    spec = importlib.util.spec_from_file_location("cfgms_basebranch", path)
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+#: The branch below written "develop" in this file's text: the clone, the PR
+#: base and the trees verify reads. An invalid CFGMS_BASE_BRANCH stops the
+#: import (InvalidBaseBranch).
+BASE_BRANCH = _load_basebranch().name()
 REEVE_LOGIN = "cfg-reeve"   # GraphQL login of Reeve's GitHub App (REST: cfg-reeve[bot])
 REEVE_TYPE = "Bot"
 ADR_DIR = "docs/architecture/decisions"
@@ -521,7 +537,7 @@ def verify(pr, head=None):
         raise Refusal("not_adr_branch", str(ref))
     number = int(m.group(1))
     if base != BASE_BRANCH:
-        raise Refusal("base_not_develop", str(base))
+        raise Refusal("base_not_" + BASE_BRANCH, str(base))
     closing = gh_json(["api", "graphql", "-f", "query=" + CLOSING_QUERY, "-F", "n=%d" % pr], "closing_read")
     try:
         count = closing["data"]["repository"]["pullRequest"]["closingIssuesReferences"]["totalCount"]

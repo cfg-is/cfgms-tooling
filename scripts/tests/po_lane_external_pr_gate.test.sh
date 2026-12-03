@@ -102,7 +102,7 @@ case "$1 $2" in
     case "$*" in
       *author,labels*) echo '{"author":{"login":"ext-user"},"labels":[{"name":"human-reviewed:ok"}]}' ;;
       *"--json author --jq"*) echo ext-user ;;
-      *baseRefName*)   echo develop ;;
+      *baseRefName*)   echo "${CFGMS_BASE_BRANCH:-develop}" ;;
       *headRefOid*)    cat "$HEAD_SHA_FILE" 2>/dev/null ;;
       *headRefName*)   echo feature/story-12-agent ;;
       *)               echo '' ;;

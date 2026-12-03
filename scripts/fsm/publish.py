@@ -26,11 +26,11 @@ import stat
 import time
 from pathlib import Path
 
+import basebranch
 import gitops
 
 PUBLIC_URL = "https://github.com/cfg-is/cfgms.git"
 ROUND_MARKER = "<!-- cfgms-fsm-round:{run_id} -->"
-DEFAULT_BASE_BRANCH = "develop"
 STEPS = ("commit", "push", "pr", "landed")
 
 
@@ -113,7 +113,7 @@ AGENT_IDENT = {
 
 class Publisher:
     def __init__(self, run, repo, remote, gh, *, mode, branch, run_id, issue=None,
-                 base_branch=DEFAULT_BASE_BRANCH, landed_retries=5, landed_sleep=None,
+                 base_branch, landed_retries=5, landed_sleep=None,
                  scope=None):
         self.run = run
         self.repo = repo
@@ -123,7 +123,8 @@ class Publisher:
         self.branch = branch
         self.run_id = run_id
         self.issue = issue
-        self.base_branch = base_branch
+        #: the PR base: the run's base_branch (run.json), never a default.
+        self.base_branch = basebranch.check(base_branch, "base branch")
         #: None in a story run. In an epic run, one slice round ("s2r1").
         self.scope = scope
         self.landed_retries = landed_retries

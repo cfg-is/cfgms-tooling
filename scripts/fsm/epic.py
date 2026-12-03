@@ -74,6 +74,7 @@ import submit                        # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
 import agent_session                 # noqa: E402
+import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
 import runindex                      # noqa: E402
 
@@ -785,7 +786,8 @@ class EpicSupervisor(sup.Supervisor):
             x["protected_paths_unapproved"] = f"{text} ({why})"[:400]
         snapshot.materialize_workspace(self.repo, self.run.path, self.run.workspace, develop,
                                        develop, p["branch"], publish.PUBLIC_URL,
-                                       populate=self.tooling_populate(develop))
+                                       populate=self.tooling_populate(develop),
+                                       base_branch=p["base_branch"])
         safefs.fresh_dir(self.run.out_dir)
         cdir = self.run.context_dir
         safefs.write_file(cdir, "spec.md", f"# {title}\n\n{body}\n")
@@ -851,7 +853,7 @@ class EpicSupervisor(sup.Supervisor):
 
     # --- git helpers ----------------------------------------------------------------
     def fetch_develop(self):
-        self.remote.fetch(f"+refs/heads/{self.params['base_branch']}:refs/fsm/develop")
+        self.remote.fetch(f"+{basebranch.heads_ref(self.params['base_branch'])}:refs/fsm/develop")
         self.x["develop"] = self.repo.rev("refs/fsm/develop")
         return self.x["develop"]
 
@@ -1245,14 +1247,16 @@ class EpicSupervisor(sup.Supervisor):
         seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
         vdir = self.run.p("validate", f"v{seq}")
         validator.build_clone(self.repo, vdir / "repo", base, develop, tree, publish.PUBLIC_URL,
-                              populate=self.tooling_populate(base))
+                              populate=self.tooling_populate(base),
+                              base_branch=self.params["base_branch"])
         cache_dir = self.run.p("cache")
         safefs.ensure_plain_dir(cache_dir)
         for sub_ in ("go-build", "tmp"):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
-                                     vdir / "repo", cache_dir)
+                                     vdir / "repo", cache_dir,
+                                     base_branch=self.params["base_branch"])
         log_path = self.run.p("logs", f"validate-{seq}.log")
         timeout = int(self.params.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN))
         job = {"slice": n, "round": rnd, "base": base, "tree": tree, "develop": develop,
@@ -1682,7 +1686,7 @@ class EpicSupervisor(sup.Supervisor):
             context_dir=self.run.context_dir, out_dir=self.run.out_dir,
             session_dir=x["session_dir"], trust=agent_session.trust_file(self.name, self.containers),
             canon_dir=p["canon_dir"], memory_dir=p["memory_dir"], cred_args=cred_args,
-            metrics_dir=str(metrics) if metrics.is_dir() else None)
+            metrics_dir=str(metrics) if metrics.is_dir() else None, base_branch=p["base_branch"])
         try:
             gh_token = self.svc.gh.token()
         except Exception:

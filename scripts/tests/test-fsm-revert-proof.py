@@ -174,7 +174,8 @@ class TestPlantedNestedRepoCannotExecute(unittest.TestCase):
         base = R.rev("refs/fsm/base")
         base_tree = R.tree_of(base)
         A = run / "A"
-        snapshot.materialize_workspace(R, run, A, base, base, "feature/b1", "https://x.invalid/r.git")
+        snapshot.materialize_workspace(R, run, A, base, base, "feature/b1", "https://x.invalid/r.git",
+                                       base_branch="develop")
         marker = self.f.root / "PWNED"
         tool = A / ".claude" / "tooling"
         tool.mkdir(parents=True, exist_ok=True)
@@ -238,7 +239,8 @@ class TestRunSessionGuard(unittest.TestCase):
 
         base = agent_session.docker_argv(
             name="cfg-agent-1", mode="issue", kind="implement", seq=1, run_id="r", workspace="/w",
-            context_dir="/c", out_dir="/o", session_dir="/s", trust="/t", model="m", effort="e")
+            context_dir="/c", out_dir="/o", session_dir="/s", trust="/t", model="m", effort="e",
+            base_branch="develop")
         for leak, env in ((base + ["-e", "GH_TOKEN"], {}),
                           (base + ["-v", "/home/u/.config/gh:/home/agent/.config/gh"], {}),
                           (base, {"GITHUB_TOKEN": "ghp_x"})):
@@ -259,7 +261,8 @@ class TestRunSessionGuard(unittest.TestCase):
 
         base = agent_session.docker_argv(
             name="cfg-agent-1", mode="issue", kind="implement", seq=1, run_id="r", workspace="/w",
-            context_dir="/c", out_dir="/o", session_dir="/s", trust="/t", model="m", effort="e")
+            context_dir="/c", out_dir="/o", session_dir="/s", trust="/t", model="m", effort="e",
+            base_branch="develop")
         res = agent_session.run_session(D(), base, "cfg-agent-1",
                                         {"CLAUDE_CODE_OAUTH_TOKEN": token}, 1)
         self.assertIn("ERROR: start-up failed", res["log_tail"])

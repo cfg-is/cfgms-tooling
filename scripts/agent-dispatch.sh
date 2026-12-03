@@ -61,6 +61,11 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/atomic-lock.sh"
 # shellcheck source=lib/container-runtime.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
 
+# The cfgms base branch (CFGMS_BASE_BRANCH, default develop): clones start
+# from it, and fix/resolve agents work only on PRs based on it.
+# shellcheck source=lib/base-branch.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
+
 # Base directory for per-agent API key tmpfs files.
 # Override CFGMS_TEST_CRED_BASE in hermetic tests.
 AGENT_CRED_BASE="${CFGMS_TEST_CRED_BASE:-/run/cfgms/agent-cred}"
@@ -1076,11 +1081,12 @@ revoke_agent_creds() {
   fi
 }
 
-# Ensure clone is based on latest remote develop, not stale local state.
+# Ensure clone is based on the latest remote base branch (CFGMS_BASE_BRANCH,
+# lib/base-branch.sh), not stale local state.
 # Called inside fresh clones after setting the remote URL.
-sync_to_remote_develop() {
-  git fetch origin develop
-  git reset --hard origin/develop
+sync_to_remote_base() {
+  git fetch origin "$CFGMS_BASE_BRANCH"
+  git reset --hard "origin/${CFGMS_BASE_BRANCH}"
 }
 
 # Validate branch name: only allow safe characters (alphanumeric, /, -, ., _)
@@ -1179,7 +1185,7 @@ _review_refusal_hint() {
     no_new_commit_since_review)
       echo "head is unchanged since the last acceptance review — a re-review would re-reach the same verdict. Dispatch a fix (po-act.sh dispatch-fix <PR>) so a commit lands first, or pass --force if the acceptance criteria changed rather than the code." ;;
     merge_conflicts)
-      echo "PR conflicts with develop (mergeStateStatus=DIRTY), so GitHub builds no merge ref and NO pull_request workflow runs for it — a reviewer would judge it with zero CI evidence. Clear the conflict first: './.claude/tooling/scripts/rebase-pr.sh <PR>', escalating to resolve-conflict on REBASE_CONFLICT, then review." ;;
+      echo "PR conflicts with its base branch (mergeStateStatus=DIRTY), so GitHub builds no merge ref and NO pull_request workflow runs for it — a reviewer would judge it with zero CI evidence. Clear the conflict first: './.claude/tooling/scripts/rebase-pr.sh <PR>', escalating to resolve-conflict on REBASE_CONFLICT, then review." ;;
     *)
       echo "" ;;
   esac
@@ -1657,7 +1663,7 @@ _human_release_ok() {
 # it carries no work. A dev agent that commits and then dies before opening a PR
 # (e.g. a revoked OAuth token mid-run) leaves its only copy of that work on this
 # branch; deleting it on re-dispatch destroys the work (Issue #4272). So:
-#   - commits not on origin/develop -> print STALE_BRANCH_HAS_WORK:<branch>:<n>
+#   - commits not on origin/<base branch> -> print STALE_BRANCH_HAS_WORK:<branch>:<n>
 #     and return 4 without deleting. Salvage it into a PR instead.
 #   - the count cannot be established -> treat as work (return 4). A wrongly
 #     kept branch costs a manual look; a wrongly deleted one loses the work.
@@ -1669,16 +1675,16 @@ _human_release_ok() {
 delete_stale_remote_branch() {
   local branch="$1" ahead
   git -C "$REPO_ROOT" ls-remote --heads origin "$branch" 2>/dev/null | grep -q . || return 0
-  if ! git -C "$REPO_ROOT" fetch -q origin develop \
+  if ! git -C "$REPO_ROOT" fetch -q origin "$CFGMS_BASE_BRANCH" \
         "+refs/heads/${branch}:refs/remotes/origin/${branch}" 2>/dev/null \
      || ! ahead=$(git -C "$REPO_ROOT" rev-list --count \
-        "origin/develop..origin/${branch}" 2>/dev/null); then
-    echo "ERROR: could not count commits on '${branch}' ahead of develop; keeping it."
+        "origin/${CFGMS_BASE_BRANCH}..origin/${branch}" 2>/dev/null); then
+    echo "ERROR: could not count commits on '${branch}' ahead of ${CFGMS_BASE_BRANCH}; keeping it."
     echo "STALE_BRANCH_HAS_WORK:${branch}:unknown"
     return 4
   fi
   if [[ "$ahead" != "0" ]]; then
-    echo "ERROR: '${branch}' has ${ahead} commit(s) not on develop. Refusing to delete it."
+    echo "ERROR: '${branch}' has ${ahead} commit(s) not on ${CFGMS_BASE_BRANCH}. Refusing to delete it."
     echo "       Open a PR from it and dispatch a fix agent, or delete it by hand if it is junk."
     # Marker last: callers read this through `| tail -1`.
     echo "STALE_BRANCH_HAS_WORK:${branch}:${ahead}"
@@ -3209,11 +3215,11 @@ case "$cmd" in
     fi
 
     trap "rm -rf '$dest'" ERR
-    git clone --local --branch develop "$REPO_ROOT" "$dest"
+    git clone --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$dest"
     init_tooling_submodule "$dest"
     cd "$dest"
     git remote set-url origin "$github_url"
-    sync_to_remote_develop
+    sync_to_remote_base
     git checkout -b "$branch_name"
     trap - ERR
     echo "CLONE_OK:${num}:$(git branch --show-current)"
@@ -3247,11 +3253,11 @@ case "$cmd" in
     fi
 
     trap "rm -rf '$dest'" ERR
-    git clone --local --branch develop "$REPO_ROOT" "$dest"
+    git clone --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$dest"
     init_tooling_submodule "$dest"
     cd "$dest"
     git remote set-url origin "$github_url"
-    sync_to_remote_develop
+    sync_to_remote_base
     git checkout -b "$branch_name"
     trap - ERR
     echo "CLONE_OK:item-${LAST12}:$(git branch --show-current)"
@@ -3278,23 +3284,23 @@ case "$cmd" in
     # Check if branch exists on remote
     trap "rm -rf '$dest'" ERR
     if git -C "$REPO_ROOT" ls-remote --heads origin "$branch" | grep -q .; then
-      # Branch exists: clone develop, then fetch and checkout the branch
-      git clone --local --branch develop "$REPO_ROOT" "$dest"
+      # Branch exists: clone the base branch, then fetch and checkout the branch
+      git clone --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$dest"
       init_tooling_submodule "$dest"
       cd "$dest"
       git remote set-url origin "$github_url"
-      sync_to_remote_develop
+      sync_to_remote_base
       git fetch origin "$branch"
       git checkout "$branch"
       trap - ERR
       echo "CLONE_OK:${sanitized}:${branch}"
     else
-      # Branch does not exist: clone develop, create new branch
-      git clone --local --branch develop "$REPO_ROOT" "$dest"
+      # Branch does not exist: clone the base branch, create new branch
+      git clone --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$dest"
       init_tooling_submodule "$dest"
       cd "$dest"
       git remote set-url origin "$github_url"
-      sync_to_remote_develop
+      sync_to_remote_base
       git checkout -b "$branch"
       trap - ERR
       echo "CLONE_NEW:${sanitized}:${branch}"
@@ -3359,17 +3365,19 @@ case "$cmd" in
       exit 3
     fi
 
-    # Agents only ever fix develop-based PRs (Issue #4693). A fix/resolve agent
-    # pushes to the PR's head branch, so a release PR (head release/*) or a
-    # backport PR (base release/*) would let an agent push straight to a
-    # release line. Refuse anything not based on develop, and any protected
-    # head name, before cloning.
+    # Agents only ever fix PRs based on the base branch (CFGMS_BASE_BRANCH,
+    # Issue #4693). A fix/resolve agent pushes to the PR's head branch, so a
+    # release PR (head release/*) or a backport PR (base release/*) would let
+    # an agent push straight to a release line. Refuse anything not based on
+    # the base branch, and any protected head name, before cloning. develop
+    # and main stay protected head names whichever of them is the base.
     pr_base=$(echo "$pr_meta_fix" | jq -r '.baseRefName // empty')
-    if [[ "$pr_base" != "develop" ]]; then
-      echo "FIX_REFUSED:${pr_num}:base_not_develop_${pr_base:-unknown}"
+    if [[ "$pr_base" != "$CFGMS_BASE_BRANCH" ]]; then
+      echo "FIX_REFUSED:${pr_num}:base_not_${CFGMS_BASE_BRANCH}_${pr_base:-unknown}"
       exit 3
     fi
-    if [[ "$pr_branch" == "develop" || "$pr_branch" == "main" || "$pr_branch" == release/* ]]; then
+    if [[ "$pr_branch" == "$CFGMS_BASE_BRANCH" || "$pr_branch" == "develop" || "$pr_branch" == "main" \
+          || "$pr_branch" == release/* ]]; then
       echo "FIX_REFUSED:${pr_num}:protected_head_${pr_branch}"
       exit 3
     fi
@@ -3382,11 +3390,11 @@ case "$cmd" in
 
     # Clone and checkout the PR branch
     trap "rm -rf '$dest'" ERR
-    git clone --local --branch develop "$REPO_ROOT" "$dest"
+    git clone --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$dest"
     init_tooling_submodule "$dest"
     cd "$dest"
     git remote set-url origin "$github_url"
-    sync_to_remote_develop
+    sync_to_remote_base
     git fetch origin "$pr_branch"
     git checkout "$pr_branch"
     if [[ "$(git rev-parse HEAD)" != "$pr_head_fix" ]]; then
@@ -3447,25 +3455,25 @@ case "$cmd" in
     sanitized=$(sanitize_branch "$branch")
     container_name="cfg-agent-live-${sanitized}"
 
-    # Create clone from develop with branch (or reuse existing clone)
+    # Create clone from the base branch with branch (or reuse existing clone)
     if [[ -d "$clone_dir" ]]; then
       echo "Clone already exists at ${clone_dir}, reusing"
     else
       trap "rm -rf '$clone_dir'" ERR
       if git -C "$REPO_ROOT" ls-remote --heads origin "$branch" | grep -q .; then
-        git clone --local --branch develop "$REPO_ROOT" "$clone_dir"
+        git clone --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$clone_dir"
         init_tooling_submodule "$clone_dir"
         cd "$clone_dir"
         git remote set-url origin "$github_url"
-        sync_to_remote_develop
+        sync_to_remote_base
         git fetch origin "$branch"
         git checkout "$branch"
       else
-        git clone --local --branch develop "$REPO_ROOT" "$clone_dir"
+        git clone --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$clone_dir"
         init_tooling_submodule "$clone_dir"
         cd "$clone_dir"
         git remote set-url origin "$github_url"
-        sync_to_remote_develop
+        sync_to_remote_base
         git checkout -b "$branch"
       fi
       trap - ERR
@@ -3504,6 +3512,7 @@ case "$cmd" in
       -v "cfgms-go-mod-cache:/home/agent/go/pkg/mod" \
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
+      -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       -e "GOMODCACHE=/home/agent/go/pkg/mod" \
       -e "GOFLAGS=-modcacherw" \
       --cap-add NET_ADMIN \
@@ -3556,6 +3565,7 @@ case "$cmd" in
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
       -e "CFGMS_AUTONOMOUS=true" \
+      -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       --cap-add NET_ADMIN \
       --entrypoint /bin/bash \
       cfg-agent:latest \
@@ -4434,10 +4444,10 @@ for i in items:
     # Fresh clone at the PR branch.
     github_url=$(git -C "$REPO_ROOT" remote get-url origin)
     trap "rm -rf '$clone_dir'" ERR
-    git clone --quiet --local --branch develop "$REPO_ROOT" "$clone_dir"
+    git clone --quiet --local --branch "$CFGMS_BASE_BRANCH" "$REPO_ROOT" "$clone_dir"
     cd "$clone_dir"
     git remote set-url origin "$github_url"
-    sync_to_remote_develop
+    sync_to_remote_base
     git fetch --quiet origin "$pr_branch"
     git checkout --quiet "$pr_branch"
     if [[ "$(git rev-parse HEAD)" != "$pr_head_review" ]]; then
@@ -4461,6 +4471,10 @@ for i in items:
 You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} story:0 --project-item ${item_id}
+
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
 
 Read \`${TRUSTED_ROOT}/.claude/agents/acceptance-reviewer.md\` and execute its full Phase 1-5
 workflow against the PR currently checked out in this workspace. Use real \`gh\`
@@ -4601,6 +4615,10 @@ You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} no-story
 
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
+
 This pull request has NO story: no issue, no project item. It changes only the
 \`.claude/tooling\` pointer, files under \`.claude/\`, or \`docs/\` (review-pr refused
 it if it touched anything else). ${nostory_class_text} Read
@@ -4680,8 +4698,12 @@ You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} slice:${slice_num} epic:${slice_epic} --project-item ${item_id}
 
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
+
 This pull request is ONE SLICE of epic #${slice_epic}. An owner agent builds the epic in
-slices, each its own pull request against develop. There is no story. Read
+slices, each its own pull request against ${CFGMS_BASE_BRANCH}. There is no story. Read
 \`${TRUSTED_ROOT}/.claude/agents/acceptance-reviewer.md\` and execute its Phase 1-5
 workflow against the PR currently checked out in this workspace, with the
 differences below. Where they disagree with the agent definition, they win. Use
@@ -4766,6 +4788,10 @@ PROMPT_EOF
 You are operating as the Acceptance Reviewer agent for CFGMS.
 
 Your assignment: pr:${pr_num} story:${story_num} --project-item ${item_id}
+
+The cfgms base branch is \`${CFGMS_BASE_BRANCH}\` (\$CFGMS_BASE_BRANCH in this
+container). A PR to any other base is a blocking workflow violation. Where
+the agent definition names \`develop\` as the base, read this branch.
 
 Read \`${TRUSTED_ROOT}/.claude/agents/acceptance-reviewer.md\` and execute its full Phase 1-5
 workflow against the PR currently checked out in this workspace. Use real \`gh\`
@@ -4920,6 +4946,7 @@ PROMPT_EOF
       "${review_input_mount[@]}" \
       "${review_token_args[@]}" \
       -e "CFGMS_AGENT_MODE=true" \
+      -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       "${review_lease_args[@]}" \
       -e "CFGMS_MODEL_OVERRIDE=${CFGMS_MODEL_OVERRIDE:-}" \
       --cap-add NET_ADMIN \

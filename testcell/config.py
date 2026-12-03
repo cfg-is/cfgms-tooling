@@ -7,6 +7,7 @@ config.example.json shows the shape with placeholder values.
 
 from __future__ import annotations
 
+import importlib.util
 import json
 import os
 from dataclasses import dataclass, field
@@ -16,6 +17,19 @@ from prom import url_problem
 from queries import MODES
 
 DEFAULT_PATH = "/etc/cfgms-testcell/cell.json"
+
+
+def _load_basebranch():
+    """scripts/fsm/basebranch.py of this tooling checkout: the one place the
+    cfgms base branch (CFGMS_BASE_BRANCH, default develop) is resolved."""
+    path = Path(__file__).resolve().parent.parent / "scripts" / "fsm" / "basebranch.py"
+    spec = importlib.util.spec_from_file_location("cfgms_basebranch", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+basebranch = _load_basebranch()
 
 # The post-merge develop-sanity run (cfgms .github/workflows/develop-sanity.yml).
 # Epic #5980 requires it as well as the merge-queue checks: the queue validates
@@ -90,8 +104,15 @@ def load_config(path: str | os.PathLike | None = None) -> CellConfig:
     if POST_MERGE_CONTEXT not in raw["required_contexts"]:
         warnings.append(f"required_contexts does not include {POST_MERGE_CONTEXT!r}; epic #5980 "
                         "requires the post-merge develop-sanity run as well as the queue checks")
+    # The cell's own "branch", else the pipeline's base branch; either way a
+    # plain branch name (it goes into a GitHub API path).
+    try:
+        branch = (basebranch.check(raw["branch"], f"{p}: branch") if "branch" in raw
+                  else basebranch.name())
+    except basebranch.InvalidBaseBranch as exc:
+        raise ConfigError(str(exc))
     return CellConfig(
-        cell=raw["cell"], repo=raw["repo"], branch=raw.get("branch", "develop"),
+        cell=raw["cell"], repo=raw["repo"], branch=branch,
         required_contexts=list(raw["required_contexts"]), prometheus_url=raw["prometheus_url"],
         state_dir=Path(raw["state_dir"]), mode=raw["mode"],
         query_params=dict(raw.get("query_params", {})),

@@ -34,6 +34,11 @@ import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 SRC = os.path.abspath(os.path.join(SCRIPT_DIR, ".."))
+# The fixture remote has a develop branch and the block rules are checked
+# against it, so this suite runs with the base branch develop (it reaches
+# the subprocesses too). test-base-branch.py checks that adr_publish reads
+# CFGMS_BASE_BRANCH.
+os.environ["CFGMS_BASE_BRANCH"] = "develop"
 spec = importlib.util.spec_from_file_location("adr_publish", os.path.join(SRC, "adr_publish.py"))
 ap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ap)
@@ -142,7 +147,7 @@ class FileAdr(unittest.TestCase):
         os.makedirs(os.path.join(self.repo, ".pipeline-scratch"))
         subprocess.run(["git", "init", "-q", self.repo], check=True, stdin=subprocess.DEVNULL)
         for f in ("pipeline-helper.sh", "adr_publish.py", "lib/strict-body-read.py",
-                  "fsm/secrets_scan.py", "fsm/runtime.py", "fsm/outputs.py"):
+                  "fsm/secrets_scan.py", "fsm/runtime.py", "fsm/outputs.py", "fsm/basebranch.py"):
             shutil.copy(os.path.join(SRC, f), os.path.join(s, f))
         for f in os.listdir(os.path.join(SRC, "lib")):
             if f.endswith(".sh"):

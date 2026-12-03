@@ -2,7 +2,7 @@
 # cleanup-stale-branch.sh <branch> [options]
 #
 # Checks whether <branch> is stale (already merged into a base branch, local
-# develop by default) and deletes it if so. Squash-merge workflows (this
+# CFGMS_BASE_BRANCH by default, develop when unset) and deletes it if so. Squash-merge workflows (this
 # repo's merge queue is squash-only) mean the branch tip is usually NOT a
 # git ancestor of the base after merge, so staleness is determined by, in
 # order of preference:
@@ -17,12 +17,15 @@
 #             2 = usage/environment error
 #
 # Usage:
-#   .claude/skills/cleanup-stale-branch/scripts/cleanup-stale-branch.sh <branch> \
+#   .claude/tooling/cleanup-stale-branch/cleanup-stale-branch.sh <branch> \
 #       [--base <branch>] [--remote <name>] [--delete-remote] [--dry-run] [--yes]
 set -euo pipefail
 
 branch=""
-base="develop"
+# The default base: CFGMS_BASE_BRANCH, validated (scripts/lib/base-branch.sh).
+# shellcheck source=../scripts/lib/base-branch.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/lib/base-branch.sh"
+base="$CFGMS_BASE_BRANCH"
 remote="origin"
 delete_remote=false
 dry_run=false
@@ -34,7 +37,7 @@ Usage: $(basename "$0") <branch> [--base <branch>] [--remote <name>]
                          [--delete-remote] [--dry-run] [--yes]
 
   <branch>          Local branch name to check and, if stale, delete.
-  --base <branch>   Base branch staleness is measured against (default: develop).
+  --base <branch>   Base branch staleness is measured against (default: $CFGMS_BASE_BRANCH).
   --remote <name>   Remote name (default: origin).
   --delete-remote   Also delete the remote-tracking branch if it still exists.
   --dry-run         Report what would happen; delete nothing.

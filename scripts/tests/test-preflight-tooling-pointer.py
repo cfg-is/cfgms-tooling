@@ -17,6 +17,9 @@ import tempfile
 import unittest
 from pathlib import Path
 
+# The base branch the preflight reads (CFGMS_BASE_BRANCH, default develop).
+BASE = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
 
@@ -60,7 +63,7 @@ class ToolingPointer(unittest.TestCase):
         git(self.root, "update-index", "--add", "--cacheinfo", f"160000,{sha},.claude/tooling")
         tree = git(self.root, "write-tree")
         commit = git(self.root, "commit-tree", tree, "-m", "develop")
-        git(self.root, "update-ref", "refs/remotes/origin/develop", commit)
+        git(self.root, "update-ref", f"refs/remotes/origin/{BASE}", commit)
 
     def test_the_same_commit_is_not_behind(self):
         self.develop_points_at(self.new)
@@ -81,7 +84,7 @@ class ToolingPointer(unittest.TestCase):
         self.assertEqual(self.pf.tooling_pointer_status(self.root), unknown)
         # origin/develop without the gitlink
         tree = git(self.root, "write-tree")
-        git(self.root, "update-ref", "refs/remotes/origin/develop", git(self.root, "commit-tree", tree, "-m", "x"))
+        git(self.root, "update-ref", f"refs/remotes/origin/{BASE}", git(self.root, "commit-tree", tree, "-m", "x"))
         self.assertEqual(self.pf.tooling_pointer_status(self.root), unknown)
         # no submodule checkout (a plain folder): the parent's HEAD must not be read
         self.develop_points_at(self.new)

@@ -778,19 +778,20 @@ def gh_graphql_pipeline_overview():
     On failure, returns the same shape with empty lists/dicts so callers can
     treat partial failure as degraded rather than fatal.
     """
+    # The base branch goes in as GraphQL variables, never into the query text.
     query = """
-query {
+query($branch: String!, $prSearch: String!) {
   repository(owner: "cfg-is", name: "cfgms") {
     issues(first: 100, labels: ["epic"], states: OPEN) {
       nodes { number title subIssuesSummary { total completed } }
     }
-    mergeQueue(branch: "develop") {
+    mergeQueue(branch: $branch) {
       entries(first: 50) {
         nodes { position state enqueuedAt pullRequest { number } }
       }
     }
   }
-  storyPRs: search(query: "repo:cfg-is/cfgms is:pr is:open base:develop", type: ISSUE, first: 50) {
+  storyPRs: search(query: $prSearch, type: ISSUE, first: 50) {
     nodes {
       ... on PullRequest {
         number
@@ -862,7 +863,9 @@ query {
     # failed" — callers that gate on PR-derived data need that difference
     # rather than reading an empty list as authoritative (Issue #3294).
     empty = {"epics": [], "merge_queue": [], "prs": [], "body_refs": {}, "ok": False}
-    data = gh("api", "graphql", "-f", f"query={query}", check=False)
+    base = base_branch()
+    data = gh("api", "graphql", "-f", f"query={query}", "-f", f"branch={base}",
+              "-f", f"prSearch=repo:cfg-is/cfgms is:pr is:open base:{base}", check=False)
     if not data:
         return empty
     try:
@@ -1340,6 +1343,24 @@ def _load_runindex():
     finally:
         sys.path.remove(str(path.parent))
     return mod
+
+
+_BASEBRANCH = None
+
+
+def base_branch():
+    """The cfgms base branch: CFGMS_BASE_BRANCH, default develop, checked by
+    fsm/basebranch.py (InvalidBaseBranch on a value that is not a plain
+    branch name: the cycle stops rather than read another branch). Read at
+    each call, from the environment of the run."""
+    global _BASEBRANCH
+    if _BASEBRANCH is None:
+        path = Path(__file__).resolve().parent / "fsm" / "basebranch.py"
+        spec = importlib.util.spec_from_file_location("fsm_basebranch", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _BASEBRANCH = mod
+    return _BASEBRANCH.name()
 
 
 _EPIC_KEY_RE = re.compile(r"^epic-(\d+)$")
@@ -2638,7 +2659,8 @@ def tooling_pointer_status(repo_root=None):
 
     sub = root / ".claude" / "tooling"
     try:
-        develop = git("-C", str(root), "rev-parse", "--verify", "--quiet", "origin/develop:.claude/tooling")
+        develop = git("-C", str(root), "rev-parse", "--verify", "--quiet",
+                      f"origin/{base_branch()}:.claude/tooling")
         # An uninitialised submodule is a plain folder: git there would read
         # the parent repository's HEAD. Its own top level, or unknown.
         top = subprocess.run(["git", "-C", str(sub), "rev-parse", "--show-toplevel"], capture_output=True,
@@ -2691,25 +2713,27 @@ def code_health_check():
         result["ok"] = False
         return result
 
-    # Resolve origin/develop SHA without touching the working tree.
+    # Resolve the origin/<base branch> SHA without touching the working tree.
+    # `develop` in the names and texts here is the base branch (base_branch()).
+    base = base_branch()
     try:
         sha_proc = subprocess.run(
-            ["git", "-C", str(repo_root), "rev-parse", "origin/develop"],
+            ["git", "-C", str(repo_root), "rev-parse", f"origin/{base}"],
             capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=10,
         )
         if sha_proc.returncode != 0:
             # Try fetching first
             subprocess.run(
-                ["git", "-C", str(repo_root), "fetch", "--quiet", "origin", "develop"],
+                ["git", "-C", str(repo_root), "fetch", "--quiet", "origin", base],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=30,
             )
             sha_proc = subprocess.run(
-                ["git", "-C", str(repo_root), "rev-parse", "origin/develop"],
+                ["git", "-C", str(repo_root), "rev-parse", f"origin/{base}"],
                 capture_output=True, text=True, encoding="utf-8", errors="replace", check=False, timeout=10,
             )
         if sha_proc.returncode != 0:
             result["skipped"] = True
-            result["skipped_reason"] = f"cannot resolve origin/develop: {sha_proc.stderr.strip()[:200]}"
+            result["skipped_reason"] = f"cannot resolve origin/{base}: {sha_proc.stderr.strip()[:200]}"
             result["ok"] = False
             return result
         develop_sha = sha_proc.stdout.strip()

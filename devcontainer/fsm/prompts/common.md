@@ -87,7 +87,7 @@ Workflow({
     includeTests: false,
     includeAcceptanceChecker: false,
     storyRef: "<the issue #, item id or PR from session.json>",
-    changedFiles: [<every path you changed: `git diff --name-only $(git merge-base origin/develop HEAD)` plus `git ls-files --others --exclude-standard`>]
+    changedFiles: [<every path you changed: `git diff --name-only $(git merge-base "origin/$CFGMS_BASE_BRANCH" HEAD)` plus `git ls-files --others --exclude-standard`>]
   }
 })
 ```

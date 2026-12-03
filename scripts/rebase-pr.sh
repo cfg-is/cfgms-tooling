@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rebase-pr.sh — rebase a PR against origin/develop in a fresh /tmp clone.
+# rebase-pr.sh — rebase a PR against origin/<base branch> (CFGMS_BASE_BRANCH, default develop) in a fresh /tmp clone.
 #
 # Wraps the cd/rm/git clone/git rebase recipe so an /orc cycle does not hang on
 # unallowlisted compound commands. Per memory feedback_rebase_via_fresh_clone.md:
@@ -16,7 +16,7 @@
 # Output: structured single-line markers so the caller can parse without
 # reading the whole transcript.
 #   REBASE_OK:<PR>           pushed successfully
-#   REBASE_NOOP:<PR>         already up-to-date with develop, nothing to push
+#   REBASE_NOOP:<PR>         already up-to-date with the base branch, nothing to push
 #   REBASE_CONFLICT:<PR>     conflicts; files printed below
 #   REBASE_REFUSED:<PR>:<reason>
 
@@ -24,6 +24,9 @@ set -euo pipefail
 
 REPO="cfg-is/cfgms"
 REPO_URL="https://github.com/${REPO}.git"
+
+# shellcheck source=lib/base-branch.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
 
 pr="${1:?PR number required (rebase-pr.sh <PR_NUM>)}"
 
@@ -47,14 +50,20 @@ if [ "$state" != "OPEN" ]; then
   exit 3
 fi
 
-# Only develop-based PRs are rebased onto develop (Issue #4693). A release or
-# backport PR (base release/*) or the release PR itself (head release/*, base
-# main) must never be rebased onto develop: that would fast-forward the next
+# Only PRs based on the base branch are rebased onto it (Issue #4693). A
+# release or backport PR (base release/*) or a release PR (head release/*)
+# must never be rebased onto the base branch: that would fast-forward the next
 # milestone's work into the release branch, which non_fast_forward does not
-# block.
+# block. With the base branch main, a release PR has base main too, so the
+# head is checked as well; develop and main are protected head names.
 base=$(printf '%s' "$pr_meta" | jq -r '.baseRefName')
-if [ "$base" != "develop" ]; then
-  echo "REBASE_REFUSED:${pr}:base_not_develop_${base}"
+if [ "$base" != "$CFGMS_BASE_BRANCH" ]; then
+  echo "REBASE_REFUSED:${pr}:base_not_${CFGMS_BASE_BRANCH}_${base}"
+  exit 3
+fi
+if [[ "$branch" == "$CFGMS_BASE_BRANCH" || "$branch" == "develop" || "$branch" == "main" \
+      || "$branch" == release/* ]]; then
+  echo "REBASE_REFUSED:${pr}:protected_head_${branch}"
   exit 3
 fi
 
@@ -73,7 +82,7 @@ fi
 # A slice of an owner-run epic (fsm/epic.py). Its supervisor pushed the branch
 # and accepts no other commit on it: after a push from here it would see
 # `branch_moved`, close the pull request, and the owner would have to deliver
-# the work again. The owner catches up with develop itself.
+# the work again. The owner catches up with the base branch itself.
 if [[ "$branch" =~ ^feature/epic-[1-9][0-9]*-slice-[1-9][0-9]*$ ]]; then
   echo "REBASE_REFUSED:${pr}:slice_pr_owner_repairs"
   exit 3
@@ -94,16 +103,16 @@ elif gh_token=$(gh auth token 2>/dev/null) && [ -n "$gh_token" ]; then
   git remote set-url origin "https://x-access-token:${gh_token}@github.com/${REPO}.git"
 fi
 
-git fetch --quiet origin develop
+git fetch --quiet origin "$CFGMS_BASE_BRANCH"
 
-# Fast-forward check: are we already at or ahead of develop?
-if git merge-base --is-ancestor origin/develop HEAD; then
+# Fast-forward check: are we already at or ahead of the base branch?
+if git merge-base --is-ancestor "origin/${CFGMS_BASE_BRANCH}" HEAD; then
   echo "REBASE_NOOP:${pr}"
   exit 0
 fi
 
 # Attempt rebase. Capture status; print conflicts on failure.
-if ! git rebase origin/develop 2>&1 | tail -30; then
+if ! git rebase "origin/${CFGMS_BASE_BRANCH}" 2>&1 | tail -30; then
   echo "REBASE_CONFLICT:${pr}"
   echo "=== conflicting files ==="
   git diff --name-only --diff-filter=U || true

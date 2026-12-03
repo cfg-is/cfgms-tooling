@@ -119,7 +119,7 @@ class FakeSource(GitHubSource):
     pagination, early stop and compare without the network."""
 
     def __init__(self, answers):
-        super().__init__("o/r")
+        super().__init__("o/r", "develop")
         self.answers, self.calls = answers, []
 
     def _api(self, path):

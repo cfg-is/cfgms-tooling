@@ -13,7 +13,9 @@ change.
 ## Phase 1: Resolve
 
 1. For each conflicting file, read BOTH sides carefully, and read the
-   surrounding code on `origin/develop` (`git show origin/develop:<path>`) to
+   surrounding code on `origin/develop`
+   (`git show "origin/$CFGMS_BASE_BRANCH:<path>"`; `$CFGMS_BASE_BRANCH` names
+   the base branch) to
    understand what develop changed.
 2. Preserve ALL functionality from BOTH sides. Do not silently drop test
    functions, validation checks, auth filters or tenant guards.
