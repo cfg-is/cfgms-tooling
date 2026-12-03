@@ -43,6 +43,7 @@ import stat
 from dataclasses import dataclass, field, asdict
 from pathlib import Path, PurePosixPath
 
+import basebranch
 import gitops
 import safefs
 from secrets_scan import credential_name_hit
@@ -543,8 +544,12 @@ def snapshot(repo, run_path, workspace, base_tree, allowlist=(), extra_protected
 # --- workspace materialisation (§8) ------------------------------------------------
 
 def materialize_workspace(repo, run_path, workspace, commit, develop, branch,
-                          public_url, populate=None):
+                          public_url, populate=None, *, base_branch):
     """Replace `workspace` with a fresh clone of `commit` built from `repo`.
+
+    `develop` (the fetched base tip) is written as
+    refs/remotes/origin/<base_branch>, the name the agent and the cfgms gates
+    read the base under (basebranch.remote_ref).
 
     The clone is created in a sibling staging directory whose git directory
     is brand new (never seen by an agent), then renamed into place. The old
@@ -562,7 +567,7 @@ def materialize_workspace(repo, run_path, workspace, commit, develop, branch,
     sgit.git("init", "-q", "-b", "fsm-tmp", **wt)
     sgit.git("fetch", "-q", "--no-tags", str(repo.git_dir),
              f"refs/fsm/ws:refs/heads/{branch}",
-             "refs/fsm/ws-develop:refs/remotes/origin/develop", **wt)
+             f"refs/fsm/ws-develop:{basebranch.remote_ref(base_branch)}", **wt)
     sgit.git("symbolic-ref", "HEAD", f"refs/heads/{branch}", **wt)
     sgit.git("read-tree", "-u", "--reset", "HEAD", **wt)
     sgit.git("config", "remote.origin.url", public_url)

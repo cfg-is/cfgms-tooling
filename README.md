@@ -28,9 +28,53 @@ git clone --recurse-submodules https://github.com/cfg-is/cfgms.git
 git submodule update --init
 ```
 
+## Base branch
+
+The cfgms branch the pipeline merges into is one value, `CFGMS_BASE_BRANCH`
+(default `develop`). Every script that clones, fetches, rebases onto, checks
+the base of, or queries the merge queue of that branch reads it from:
+
+- `scripts/lib/base-branch.sh` for the shell scripts (`agent-dispatch.sh`,
+  `po-act.sh`, `pipeline-watch.sh`, `rebase-pr.sh`, `reeve-launch.sh`,
+  `pr-review-helper.sh`, `cleanup-stale-branch/cleanup-stale-branch.sh`);
+- `scripts/fsm/basebranch.py` for the Python ones (the FSM,
+  `po-cycle-preflight.py`, `adr_publish.py`, `testcell/config.py`). The two
+  files accept the same values.
+
+The value must be a plain branch name (letters, digits, `.`, `_`, `-` in
+components joined by `/`, at most 100 characters, no `..`, not ending in
+`.lock` or `.`, not `HEAD`). Anything else stops the script before it acts
+(exit 2, or `InvalidBaseBranch` in Python). GraphQL queries take the branch as
+a variable; it is never written into the query text.
+
+The FSM:
+
+- A new run takes `CFGMS_FSM_BASE_BRANCH` if it is set (the older FSM-only
+  override), else `CFGMS_BASE_BRANCH`, else `develop`, and writes it into its
+  `run.json`. A resumed run keeps the base it started with.
+- The workspace and validator clones name the fetched base
+  `refs/remotes/origin/<base>`. The run's base also goes into the agent,
+  owner and validator containers as `CFGMS_BASE_BRANCH`. `slice-submit` reads
+  `origin/$CFGMS_BASE_BRANCH`, and the validator entrypoint keeps the value
+  (checked) in the scrubbed environment that `make` sees. The entrypoint and
+  `slice-submit` are baked into the agent image, so a value other than
+  `develop` needs the image rebuilt from this commit.
+
+Tooling CI checks out cfgms at the repository variable `CFGMS_BASE_BRANCH`
+(default `develop`) and runs the suite with it.
+
+**Before `CFGMS_BASE_BRANCH=main` is set:** the cfgms `Makefile` (the
+complexity and duplication gates) and `scripts/complexity/gittree.go` read
+`origin/develop` by name. While the base is `develop` nothing changes. For
+`main`, cfgms must first read its base from the same value, for example a
+Makefile `BASE_BRANCH ?= $(or $(CFGMS_BASE_BRANCH),develop)` passed to the
+complexity tool, so that the validator clone (which then holds only
+`origin/main`) and a host checkout gate against `origin/main`. The validator
+container already passes `CFGMS_BASE_BRANCH` to `make`.
+
 ## Changing the tooling
 
-1. Open a PR here. CI runs the suite against cfgms `develop`.
+1. Open a PR here. CI runs the suite against the cfgms base branch.
 2. After it merges, open a cfgms PR that moves the submodule pointer:
    `git -C .claude/tooling pull origin main && git add .claude/tooling`.
    Two independent agent reviews of its head must PASS; then the pipeline

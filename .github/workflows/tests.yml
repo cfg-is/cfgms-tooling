@@ -1,7 +1,8 @@
 name: tooling-tests
 
 # The tooling operates on a cfgms checkout, so each run checks out cfgms
-# (develop, or the cfgms-ref input on a manual run) and mounts this commit at
+# (the base branch: the repository variable CFGMS_BASE_BRANCH, default develop;
+# or the cfgms-ref input on a manual run) and mounts this commit at
 # .claude/tooling, the same layout cfgms uses through its submodule.
 
 on:
@@ -11,9 +12,8 @@ on:
   workflow_dispatch:
     inputs:
       cfgms-ref:
-        description: cfgms branch or SHA to test against (default develop)
+        description: cfgms branch or SHA to test against (default the base branch)
         required: false
-        default: develop
 
 permissions: {}
 
@@ -23,6 +23,8 @@ concurrency:
 
 env:
   GO_VERSION: '1.27.4'
+  # The cfgms base branch the tooling targets (scripts/lib/base-branch.sh).
+  CFGMS_BASE_BRANCH: ${{ vars.CFGMS_BASE_BRANCH || 'develop' }}
 
 jobs:
   tooling-tests:
@@ -32,11 +34,11 @@ jobs:
     permissions:
       contents: read
     steps:
-      - name: Check out cfgms develop
+      - name: Check out cfgms (base branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cfg-is/cfgms
-          ref: ${{ inputs.cfgms-ref || 'develop' }}
+          ref: ${{ inputs.cfgms-ref || vars.CFGMS_BASE_BRANCH || 'develop' }}
           persist-credentials: false
           fetch-depth: 0
 

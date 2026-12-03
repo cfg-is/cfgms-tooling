@@ -26,6 +26,11 @@ SCRIPTS = os.path.join(SCRIPT_DIR, "..")
 PY = os.path.join(SCRIPTS, "adr_publish.py")
 SH = os.path.join(SCRIPTS, "adr-publish.sh")
 DISPATCH = os.path.join(SCRIPTS, "agent-dispatch.sh")
+# The fixture remote has a develop branch and the block rules are checked
+# against it, so this suite runs with the base branch develop (it reaches
+# the subprocesses too). test-base-branch.py checks that adr_publish reads
+# CFGMS_BASE_BRANCH.
+os.environ["CFGMS_BASE_BRANCH"] = "develop"
 spec = importlib.util.spec_from_file_location("adr_publish", PY)
 ap = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(ap)

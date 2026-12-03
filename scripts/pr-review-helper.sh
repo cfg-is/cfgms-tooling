@@ -4,6 +4,12 @@
 # patterns so Claude Code can invoke them without triggering approval prompts.
 set -euo pipefail
 
+# The cfgms base branch (CFGMS_BASE_BRANCH, default develop) that doc-scan
+# diffs against. The ruleset ID below names the base-branch ruleset, which
+# stays the same ruleset when its condition moves to another branch.
+# shellcheck source=lib/base-branch.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
+
 usage() {
   cat <<'EOF'
 Usage: pr-review-helper.sh <command> [args...]
@@ -28,13 +34,13 @@ case "$cmd" in
 
   doc-scan)
     echo "=== Changed docs in PR ==="
-    git diff --name-only develop...HEAD -- docs/ 2>/dev/null | grep -iE '(status|summary|validation|report|review|sprint|milestone|story-[0-9]+)' || echo "(none)"
+    git diff --name-only "${CFGMS_BASE_BRANCH}...HEAD" -- docs/ 2>/dev/null | grep -iE '(status|summary|validation|report|review|sprint|milestone|story-[0-9]+)' || echo "(none)"
 
     echo "=== Version-specific internal reports ==="
     git ls-files docs/ 2>/dev/null | grep -E 'v[0-9]+\.[0-9]+\.[0-9]+' || echo "(none)"
 
     echo "=== New docs with Story references ==="
-    changed_docs=$(git diff --name-only develop...HEAD -- docs/ 2>/dev/null || true)
+    changed_docs=$(git diff --name-only "${CFGMS_BASE_BRANCH}...HEAD" -- docs/ 2>/dev/null || true)
     if [[ -n "$changed_docs" ]]; then
       echo "$changed_docs" | xargs grep -l "Story #[0-9]" 2>/dev/null || echo "(none)"
     else

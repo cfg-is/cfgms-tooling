@@ -2,7 +2,8 @@
 """
 Tests: the pipeline leaves release-line PRs alone (Issue #4693).
 
-AC1: The open-PR query only returns PRs based on develop, so a release PR
+AC1: The open-PR query only returns PRs based on the base branch
+     (CFGMS_BASE_BRANCH, default develop), so a release PR
      (release/* -> main) or a backport PR (-> release/*) never reaches the
      rebase, reviewer or enqueue recommendations.
 AC2: ci_summary() scores a PR with no reported checks as pending, not green.
@@ -13,6 +14,7 @@ Run: python3 .claude/tooling/scripts/tests/test-preflight-release-branch.py
 import importlib.util
 import os
 import unittest
+from unittest import mock
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
@@ -26,14 +28,22 @@ def _load_preflight():
 
 
 class OpenPRQueryTest(unittest.TestCase):
-    def test_story_pr_search_is_scoped_to_develop(self):
-        with open(PREFLIGHT_PATH, encoding="utf-8") as f:
-            src = f.read()
-        self.assertIn(
-            'storyPRs: search(query: "repo:cfg-is/cfgms is:pr is:open base:develop"',
-            src,
-            "the open-PR query must be scoped to base:develop so release and backport PRs are never acted on",
-        )
+    def test_story_pr_search_is_scoped_to_the_base_branch(self):
+        """The open-PR search names base:<CFGMS_BASE_BRANCH> (develop when unset)
+        so release and backport PRs are never acted on."""
+        pf = _load_preflight()
+        for env, base in ((None, "develop"), ("main", "main")):
+            seen = []
+            with mock.patch.dict(os.environ, {}, clear=False):
+                os.environ.pop("CFGMS_BASE_BRANCH", None)
+                if env:
+                    os.environ["CFGMS_BASE_BRANCH"] = env
+                with mock.patch.object(pf, "gh", lambda *a, **k: seen.append(a) or None):
+                    pf.gh_graphql_pipeline_overview()
+            (args,) = seen
+            self.assertIn(f"prSearch=repo:cfg-is/cfgms is:pr is:open base:{base}", args)
+            query = next(a for a in args if a.startswith("query="))
+            self.assertIn("storyPRs: search(query: $prSearch", query)
 
 
 class CISummaryTest(unittest.TestCase):

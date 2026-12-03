@@ -10,7 +10,7 @@
 #   reeve-launch.sh screen      print what is on Reeve's screen now
 #
 # What Reeve gets:
-#   /workspace/cfgms                read-only clone of develop, with tooling
+#   /workspace/cfgms                read-only clone of the base branch, with tooling
 #   /workspace/cfgms/.pipeline-scratch
 #                                   read-write ($STATE_DIR/scratch, mode 700):
 #                                   the only writable folder of the clone, for
@@ -61,8 +61,12 @@ CONTAINER_SETUP="${CFGMS_REEVE_CONTAINER_SETUP:-$(dirname "$(realpath "$0")")/re
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cfgms/reeve"
 TOKEN_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/cfgms-reeve"
-# The agent definition comes from the launcher's own clone of cfgms develop
-# (made by prepare_cfgms_clone), so Reeve runs the merged definition.
+# The cfgms base branch (CFGMS_BASE_BRANCH, default develop): the branch the
+# launcher's clone checks out.
+# shellcheck source=lib/base-branch.sh
+source "$(dirname "$(realpath "$0")")/lib/base-branch.sh"
+# The agent definition comes from the launcher's own clone of the cfgms base
+# branch (made by prepare_cfgms_clone), so Reeve runs the merged definition.
 REEVE_DEF="${CFGMS_REEVE_DEF:-$STATE_DIR/cfgms/.claude/agents/reeve.md}"
 
 # The GitHub App. The numbers are not secrets, but they belong to one
@@ -202,8 +206,8 @@ prepare_cfgms_clone() {
     git clone --quiet --local --no-checkout "$CFGMS_REPO" "$clone"
     git -C "$clone" remote set-url origin "$url"
   fi
-  git -C "$clone" fetch --quiet origin develop
-  git -C "$clone" checkout --quiet -B develop origin/develop
+  git -C "$clone" fetch --quiet origin "$CFGMS_BASE_BRANCH"
+  git -C "$clone" checkout --quiet -B "$CFGMS_BASE_BRANCH" "origin/${CFGMS_BASE_BRANCH}"
   git -C "$clone" submodule update --quiet --init .claude/tooling
 }
 

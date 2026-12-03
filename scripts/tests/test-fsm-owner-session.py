@@ -41,7 +41,7 @@ def argv(**over):
     kw = dict(epic=900, run_id="epic-900-x", workspace="/r/A", context_dir="/r/context",
               out_dir="/r/out", session_dir="/s/cfg-owner-900", trust="/t/.claude.json",
               canon_dir="/h/cfgms-canon", memory_dir="/h/cfgms-memory",
-              cred_args=["-e", "CLAUDE_CODE_OAUTH_TOKEN"])
+              cred_args=["-e", "CLAUDE_CODE_OAUTH_TOKEN"], base_branch="develop")
     kw.update(over)
     return OS.docker_argv(**kw)
 

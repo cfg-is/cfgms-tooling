@@ -139,8 +139,8 @@ if [[ "$1" == -C ]] && under "$2"; then
   case "${*:3}" in
     "remote get-url origin") echo https://github.com/cfg-is/cfgms.git; exit 0 ;;
     "remote set-url origin https://github.com/cfg-is/cfgms.git") exit 0 ;;
-    "fetch --quiet origin develop") exit 0 ;;
-    "checkout --quiet -B develop origin/develop") exit 0 ;;
+    "fetch --quiet origin $FAKE_BASE") exit 0 ;;
+    "checkout --quiet -B $FAKE_BASE origin/$FAKE_BASE") exit 0 ;;
     "submodule update --quiet --init .claude/tooling") exit 0 ;;
   esac
 fi
@@ -212,6 +212,7 @@ launch() {
   if ! guard; then echo "FAIL: guard refused before a launch" >&2; exit 1; fi
   env -i PATH="$BIN" HOME="$H" FAKE_LOG="$LOG" FAKE_UNEXPECTED="$UNEXPECTED" FAKE_TMP="$TMP" \
     FAKE_LAUNCH="$LAUNCH" FAKE_CRED="$H/.config/cfgms/reeve-app-key.cred" \
+    FAKE_BASE="${LAUNCH_BASE:-develop}" ${LAUNCH_BASE:+CFGMS_BASE_BRANCH="$LAUNCH_BASE"} \
     XDG_STATE_HOME="$TMP/state" XDG_RUNTIME_DIR="$TMP/run" \
     CFGMS_CONTAINER_RUNTIME=docker CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent \
     CFGMS_REEVE_ROOT="$TMP/root" CFGMS_REEVE_CC_MEMORY="$TMP/ccmem" \
@@ -269,6 +270,13 @@ rc=0; out=$(launch) || rc=$?
 check "mount point as a symlink: refused, no container" \
   "$(yes_no test "$rc" -ne 0 -a ! -f "$LOG.run" -a -n "$(grep -F 'symbolic link' <<<"$out" || true)")" "rc=$rc out=$out"
 no_unexpected "mount point symlink"
+
+# The clone follows the base branch: CFGMS_BASE_BRANCH=main fetches and checks
+# out main (the git stand-in takes only the FAKE_BASE commands).
+setup_env
+rc=0; out=$(LAUNCH_BASE=main launch) || rc=$?
+check "start with CFGMS_BASE_BRANCH=main succeeds" "$(yes_no test "$rc" -eq 0)" "rc=$rc out=$out"
+no_unexpected "base main (the clone fetched and checked out main)"
 
 echo "----------------------------"
 printf 'ran %d, failed %d\n' "$ran" "$fail"

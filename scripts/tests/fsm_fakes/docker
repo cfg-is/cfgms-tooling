@@ -307,7 +307,8 @@ def run_validate(clone):
                                    str(clone)] + list(a), capture_output=True, env=env
                                   ).stdout.decode().strip()
     rec = {"validated_tree": g("write-tree"), "head": g("rev-parse", "HEAD"),
-           "origin_develop": g("rev-parse", "refs/remotes/origin/develop")}
+           "origin_develop": g("rev-parse", "refs/remotes/origin/develop"),
+           "origin_refs": g("for-each-ref", "--format=%(refname)", "refs/remotes/origin/").split()}
     found = []
     for root, dirs, files in os.walk(clone):
         if ".git" in dirs:

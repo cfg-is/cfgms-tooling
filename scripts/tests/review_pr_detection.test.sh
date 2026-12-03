@@ -757,7 +757,7 @@ echo "--- review-pr: prompts use the trusted gate path (Issue #5386) ---"
 PR_ROOT=$(mktemp -d)
 trap 'rm -rf "$STALE_STUB_DIR" "$CONFLICT_STUB_DIR" "$ADV_ROOT" "$PR_ROOT"' EXIT
 mkdir -p "$PR_ROOT/bin" "$PR_ROOT/home"
-git init -q -b develop "$PR_ROOT/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$PR_ROOT/origin"
 git -C "$PR_ROOT/origin" config user.email t@example.com
 git -C "$PR_ROOT/origin" config user.name t
 git -C "$PR_ROOT/origin" commit -q --allow-empty -m init
@@ -1072,7 +1072,7 @@ SHA_A="$REL_SHA_A"; SHA_B="$REL_SHA_B"
 SHA_C=cccccccccccccccccccccccccccccccccccccccc
 
 # Throwaway origin whose PR branch tip is the SHA the clone will find.
-git init -q -b develop "$BH_ROOT/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$BH_ROOT/origin"
 git -C "$BH_ROOT/origin" config user.email t@example.com
 git -C "$BH_ROOT/origin" config user.name t
 git -C "$BH_ROOT/origin" commit -q --allow-empty -m init
@@ -1085,8 +1085,8 @@ cp "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" "$BH_ROOT/repo/.claude/t
 # bh_run <author> <head-in-fixture> <live-head> <approved-sha> <cmd...>
 bh_run() {
   local author="$1" fixture_head="$2" live="$3" approved="$4"; shift 4
-  printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","baseRefName":"develop","labels":[{"name":"human-reviewed:ok"}],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"%s"},"mergeStateStatus":"CLEAN"}' \
-    "$fixture_head" "$author" > "$BH_ROOT/pr.json"
+  printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","baseRefName":"%s","labels":[{"name":"human-reviewed:ok"}],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"%s"},"mergeStateStatus":"CLEAN"}' \
+    "$fixture_head" "${CFGMS_BASE_BRANCH:-develop}" "$author" > "$BH_ROOT/pr.json"
   rm -f "$BH_ROOT/docker-run.log"; rm -rf "$BH_ROOT/wt"/*
   ADV_CALLS=/dev/null BH_ROOT="$BH_ROOT" B_FIXTURE="$BH_ROOT/pr.json" B_HEAD_NOW="$live" \
     B_LIST="${B_LIST:-}" PATH="$BH_ROOT/bin:$PATH" HOME="$BH_ROOT/home" \

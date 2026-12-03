@@ -32,7 +32,7 @@ args="\$*"
 case "\$args" in
   *headRefOid*) echo "$SHA" ;;
   *"--json author,labels"*) echo '{"author":{"login":"outsider"},"labels":[]}' ;;
-  *baseRefName*) echo develop ;;
+  *baseRefName*) echo "${CFGMS_BASE_BRANCH:-develop}" ;;
   *headRefName*) echo feature/story-12-agent ;;
   *) : ;;
 esac
@@ -164,7 +164,7 @@ check "missing pipeline.yaml refusal names it exactly" \
 # origin; the docker stub records its argv.
 ML="$TMP/mount-launch"
 mkdir -p "$ML"
-git init -q -b develop "$ML/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$ML/origin"
 git -C "$ML/origin" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
 git -C "$ML/origin" branch feature/story-4242-agent
 git clone -q "$ML/origin" "$ML/repo"

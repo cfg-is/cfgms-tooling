@@ -14,6 +14,9 @@ change /workspace, and let every helper finish, before this command returns.
   --subject    the commit subject, without an issue reference
   --builds-on  an earlier slice this one needs, while that slice is not merged
 
+The base branch is $CFGMS_BASE_BRANCH (develop when unset; the supervisor sets
+it on the owner container). Below, origin/develop stands for origin/<base>.
+
 The command reads from git which origin/develop commit /workspace is built on
 (`git merge-base HEAD origin/develop`) and sends it with the request. To bring
 in newer develop commits, merge origin/develop and commit the merge before
@@ -41,7 +44,6 @@ import uuid
 OUT = os.environ.get("CFGMS_FSM_OUT") or "/fsm/out"
 CONTEXT = os.environ.get("CFGMS_FSM_CONTEXT") or "/fsm/context"
 WORKSPACE = os.environ.get("CFGMS_FSM_WORKSPACE") or "/workspace"
-DEVELOP_REF = "refs/remotes/origin/develop"
 CLAIM_CAP = 64 * 1024
 SUBJECT_MAX_CHARS = 150
 DEFAULT_WAIT_SECS = 900
@@ -51,6 +53,22 @@ WITHDRAW_GRACE_SECS = 10
 def fail(code, text):
     print(f"slice-submit: {text}", file=sys.stderr)
     sys.exit(code)
+
+
+# The rule of scripts/fsm/basebranch.py, repeated here: this command is baked
+# into the agent image on its own and cannot import the tooling.
+_BASE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+
+
+def base_branch():
+    """The run's base branch: CFGMS_BASE_BRANCH (the supervisor sets it on the
+    owner container), else develop. A value that is not a plain branch name
+    sends nothing (exit 2)."""
+    v = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+    if not (1 <= len(v) <= 100 and _BASE_RE.fullmatch(v) and ".." not in v
+            and not v.endswith(".lock") and not v.endswith(".") and v != "HEAD"):
+        fail(2, "CFGMS_BASE_BRANCH is not a plain branch name. No request was sent.")
+    return v
 
 
 def git(*args):
@@ -98,20 +116,22 @@ def workspace_base():
         if code == 0 and os.path.exists(os.path.join(WORKSPACE, path)):
             fail(2, f"a {what} in {WORKSPACE} is not finished. Finish it and commit it (or "
                     f"abort it), then submit again. No request was sent.")
-    code, _ = git("rev-parse", "--verify", "-q", DEVELOP_REF + "^{commit}")
+    b = base_branch()
+    ref = f"refs/remotes/origin/{b}"
+    code, _ = git("rev-parse", "--verify", "-q", ref + "^{commit}")
     if code != 0:
-        fail(2, f"{WORKSPACE} has no origin/develop (git fetch origin develop). "
+        fail(2, f"{WORKSPACE} has no origin/{b} (git fetch origin {b}). "
                 f"No request was sent.")
-    code, base = git("merge-base", "HEAD", DEVELOP_REF)
+    code, base = git("merge-base", "HEAD", ref)
     if code != 0 or not re.fullmatch(r"[0-9a-f]{40}", base):
-        fail(2, f"HEAD of {WORKSPACE} has no common commit with origin/develop. "
+        fail(2, f"HEAD of {WORKSPACE} has no common commit with origin/{b}. "
                 f"No request was sent.")
-    code, tip = git("rev-parse", "--verify", "-q", DEVELOP_REF + "^{commit}")
+    code, tip = git("rev-parse", "--verify", "-q", ref + "^{commit}")
     if tip != base:
-        fail(2, f"{WORKSPACE} has fetched origin/develop commit {tip[:12]} and git has no merge "
-                f"of it: in git, {WORKSPACE} is built on develop commit {base[:12]}. The slice "
-                f"is measured against the develop commit that is merged, so what is fetched "
-                f"must be merged. Commit your work, run `git merge origin/develop` (a real "
+        fail(2, f"{WORKSPACE} has fetched origin/{b} commit {tip[:12]} and git has no merge "
+                f"of it: in git, {WORKSPACE} is built on {b} commit {base[:12]}. The slice "
+                f"is measured against the {b} commit that is merged, so what is fetched "
+                f"must be merged. Commit your work, run `git merge origin/{b}` (a real "
                 f"merge: not --squash, not copied files), commit the merge, then submit "
                 f"again. No request was sent.")
     return base
@@ -152,9 +172,10 @@ def main(argv=None):
 
     base = workspace_base()
     if args.base and args.base != base:
+        b = base_branch()
         print(f"slice-submit: --base {args.base[:12]} is not used. /workspace is built on "
-              f"origin/develop commit {base[:12]} (git merge-base HEAD origin/develop). To "
-              f"build on a newer one, merge origin/develop and commit the merge.", flush=True)
+              f"origin/{b} commit {base[:12]} (git merge-base HEAD origin/{b}). To "
+              f"build on a newer one, merge origin/{b} and commit the merge.", flush=True)
 
     request_id = uuid.uuid4().hex
     submit_dir = os.path.join(OUT, "submit")

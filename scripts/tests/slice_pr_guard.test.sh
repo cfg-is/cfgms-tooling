@@ -67,7 +67,7 @@ case "$*" in
   "pr view"*"--jq .headRefOid"*)
     if [[ -n "${GH_HEAD_MOVED:-}" && -e "$(dirname "$GH_LOG")/files-read" ]]; then printf '%s\n' "$GH_HEAD_MOVED"
     else printf '%s\n' "$GH_HEAD"; fi ;;
-  "pr view"*"--jq .baseRefName"*) printf '%s\n' "develop" ;;
+  "pr view"*"--jq .baseRefName"*) printf '%s\n' "${CFGMS_BASE_BRANCH:-develop}" ;;
   "pr view"*"--jq .body"*)        printf '%s\n' "the claim" ;;
   "pr view"*"--json labels"*)     printf '%s\n' "${GH_LABELS:-}" ;;
   # the class reads of a no-story PR: GH_NS_FILES is "<file>|<old>|<status>"
@@ -103,7 +103,7 @@ case "$*" in
   "api repos/cfg-is/cfgms-tooling/compare/"*) printf '%s\n' "${GH_CMP_FWD:-ahead}" ;;
   "api repos/cfg-is/cfgms/pulls/7 --jq .base.sha") printf '%s\n' "${GH_BASE_SHA-1111111111111111111111111111111111111111}" ;;
   "pr view"*)
-    printf '{"number":7,"headRefName":"%s","baseRefName":"develop","state":"OPEN","isDraft":false,"headRepositoryOwner":{"login":"cfg-is"},"body":"the claim"}\n' "$GH_BRANCH" ;;
+    printf '{"number":7,"headRefName":"%s","baseRefName":"%s","state":"OPEN","isDraft":false,"headRepositoryOwner":{"login":"cfg-is"},"body":"the claim"}\n' "$GH_BRANCH" "${CFGMS_BASE_BRANCH:-develop}" ;;
   "pr edit"*)  cat > /dev/null ;;
   "pr merge"*) ;;
   *) exit 1 ;;

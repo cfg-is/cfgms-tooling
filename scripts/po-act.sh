@@ -2,7 +2,9 @@
 # po-act.sh — bundle common PO cycle actions into single invocations so each
 # is one approvable command. Companion to po-cycle-preflight.py.
 #
-# All actions target the cfg-is/cfgms repo and the develop branch queue.
+# All actions target the cfg-is/cfgms repo and the merge queue of the base branch
+# (CFGMS_BASE_BRANCH, default develop; lib/base-branch.sh, read through
+# agent-dispatch.sh).
 #
 # Subcommands:
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
@@ -71,7 +73,7 @@
 #   merge-queue                     Emit current queue state as JSON
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
-#   sync                            Fast-forward local develop checkout (keeps cron scripts current)
+#   sync                            Fast-forward local base-branch checkout (keeps cron scripts current)
 #   notes-sync                      Commit and push the shared notes folder: one `memory-sync.py once`.
 #                                   Folder CFGMS_MEMORY_DIR (default as for dispatch --epic), git dir
 #                                   CFGMS_MEMORY_GIT_DIR (default ~/.local/state/cfgms/memory-git).
@@ -2057,14 +2059,15 @@ except Exception: print('')" 2>/dev/null || echo "")
         esac
       fi
     fi
-    # Only develop-based PRs go through the pipeline's merge path (Issue #4693).
-    # develop is the only branch with a merge queue; on any other base,
-    # `gh pr merge --squash` merges immediately with no queue re-validation
-    # (and a release/* base has no PR CI at all). Release and backport PRs are
-    # merged by a human. Fail closed if the base cannot be read.
+    # Only PRs based on the base branch (CFGMS_BASE_BRANCH) go through the
+    # pipeline's merge path (Issue #4693). The base branch is the only branch
+    # with a merge queue; on any other base, `gh pr merge --squash` merges
+    # immediately with no queue re-validation (and a release/* base has no PR
+    # CI at all). Release and backport PRs are merged by a human. Fail closed
+    # if the base cannot be read.
     base=$(gh pr view "$pr" --repo "$REPO" --json baseRefName --jq .baseRefName 2>/dev/null || echo "")
-    if [ "$base" != "develop" ]; then
-      echo "ENQUEUE_REFUSED:${pr}:base_not_develop_${base:-unknown}"
+    if [ "$base" != "$CFGMS_BASE_BRANCH" ]; then
+      echo "ENQUEUE_REFUSED:${pr}:base_not_${CFGMS_BASE_BRANCH}_${base:-unknown}"
       exit 3
     fi
     # If a story is provided, ensure the PR body contains a GitHub auto-close
@@ -2098,7 +2101,7 @@ except Exception: print('')" 2>/dev/null || echo "")
     # Verify-after state, from ONE GraphQL read of the PR: "queued" when it
     # has a mergeQueueEntry, else the armed auto-merge method (SQUASH, MERGE,
     # REBASE), else "none". Only "queued" and "SQUASH" are landing paths.
-    # develop's merge queue accepts SQUASH only, so auto-merge armed with
+    # The base branch's merge queue accepts SQUASH only, so auto-merge armed with
     # MERGE or REBASE is never admitted to the queue — GitHub does not say so.
     enqueue_state() {
       gh api graphql \
@@ -2111,7 +2114,7 @@ except Exception: print('')" 2>/dev/null || echo "")
     state=$(enqueue_state)
     # A slice or a no-story PR must not wait with auto-merge armed: a later
     # push (an owner's new round, or anyone with the token) would then ride
-    # the arming into develop with no review of that commit. Queued, or not
+    # the arming into the base branch with no review of that commit. Queued, or not
     # at all. The state is read up to three times: GitHub may need a moment
     # to show the queue entry.
     if $enqueue_is_slice || $enqueue_no_story; then
@@ -2275,27 +2278,28 @@ EOF
 
   merge-queue)
     gh api graphql \
-      -f query='query { repository(owner: "cfg-is", name: "cfgms") { mergeQueue(branch: "develop") { entries(first: 50) { nodes { position state enqueuedAt pullRequest { number title } } } } } }' \
+      -f query='query($branch: String!) { repository(owner: "cfg-is", name: "cfgms") { mergeQueue(branch: $branch) { entries(first: 50) { nodes { position state enqueuedAt pullRequest { number title } } } } } }' \
+      -f branch="$CFGMS_BASE_BRANCH" \
       -q '.data.repository.mergeQueue.entries.nodes'
     ;;
 
   sync)
-    # Fast-forward the local develop checkout so the cycle runs current
-    # pipeline scripts. Refuses on a dirty tree or a non-develop branch, and
-    # never creates a merge commit. Must run BEFORE preflight as its own
-    # process — never inside preflight, since the script must not rewrite
-    # itself mid-run.
+    # Fast-forward the local base-branch checkout (CFGMS_BASE_BRANCH) so the
+    # cycle runs current pipeline scripts. Refuses on a dirty tree or another
+    # branch, and never creates a merge commit. Must run BEFORE preflight as
+    # its own process — never inside preflight, since the script must not
+    # rewrite itself mid-run.
     repo_root="$(cd "$(dirname "$0")/../../.." && pwd)"
     branch=$(git -C "$repo_root" rev-parse --abbrev-ref HEAD 2>/dev/null || echo "")
-    if [ "$branch" != "develop" ]; then
-      echo "SYNC_SKIP:on branch ${branch:-unknown} (not develop)"
+    if [ "$branch" != "$CFGMS_BASE_BRANCH" ]; then
+      echo "SYNC_SKIP:on branch ${branch:-unknown} (not ${CFGMS_BASE_BRANCH})"
       exit 0
     fi
     if ! git -C "$repo_root" diff --quiet --ignore-submodules HEAD 2>/dev/null; then
       echo "SYNC_SKIP:working tree dirty — not pulling"
       exit 0
     fi
-    if out=$(git -C "$repo_root" pull --ff-only origin develop 2>&1); then
+    if out=$(git -C "$repo_root" pull --ff-only origin "$CFGMS_BASE_BRANCH" 2>&1); then
       echo "$out" | tail -1
       echo "SYNC_OK"
     else

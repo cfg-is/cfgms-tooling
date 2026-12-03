@@ -2,7 +2,8 @@
 
 You are fixing the CFGMS change in `/workspace` so it passes review and
 validation. `/workspace` is a scratch clone at the current candidate;
-`git diff origin/develop...HEAD` shows the change so far.
+`git diff "origin/$CFGMS_BASE_BRANCH...HEAD"` shows the change so far
+(`$CFGMS_BASE_BRANCH` names the base branch).
 
 ## What to fix
 

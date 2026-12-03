@@ -45,7 +45,8 @@ class RepoCase(unittest.TestCase):
         self.base_tree = self.R.tree_of(self.base)
         self.A = self.run / "A"
         snapshot.materialize_workspace(self.R, self.run, self.A, self.base, self.base,
-                                       "feature/story-1-agent", "https://example.invalid/x.git")
+                                       "feature/story-1-agent", "https://example.invalid/x.git",
+                                       base_branch="develop")
 
     def tearDown(self):
         self.f.cleanup()
@@ -351,7 +352,8 @@ class TestValidatorAndAgentArgv(RepoCase):
         (self.A / "src" / "new.go").write_text("package src\n")
         tree = self.snap().tree
         dest = self.run / "v" / "repo"
-        info = validator.build_clone(self.R, dest, self.base, self.base, tree, "https://x.invalid/r.git")
+        info = validator.build_clone(self.R, dest, self.base, self.base, tree, "https://x.invalid/r.git",
+                                    base_branch="develop")
         v = gitops.Repo(dest / ".git", self.run, self.run / "gitconfig")
         self.assertEqual(v.rev("HEAD"), self.base)
         self.assertEqual(v.rev("refs/remotes/origin/develop"), self.base)
@@ -363,7 +365,7 @@ class TestValidatorAndAgentArgv(RepoCase):
 
     def test_validator_argv_has_no_credentials(self):
         argv = validator.docker_argv("cfg-validate-7", "run1", 1, "issue", "issue=7",
-                                     "/c/repo", Path("/c/cache"))
+                                     "/c/repo", Path("/c/cache"), base_branch="develop")
         joined = " ".join(argv)
         for bad in ("GH_TOKEN", "GITHUB_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN", ".credentials.json",
                     "cfgms-go-build-cache", "cfgms-go-mod-cache", "/workspace:/", ".config/gh"):
@@ -429,7 +431,8 @@ class TestValidatorAndAgentArgv(RepoCase):
     def agent_argv(self, **kw):
         base = dict(name="cfg-agent-7", mode="issue", kind="implement", seq=1, run_id="r",
                     workspace="/w", context_dir="/c", out_dir="/o", session_dir="/s", trust="/t",
-                    model="m", effort="high", cred_args=["-e", "CLAUDE_CODE_OAUTH_TOKEN"])
+                    model="m", effort="high", cred_args=["-e", "CLAUDE_CODE_OAUTH_TOKEN"],
+                    base_branch="develop")
         base.update(kw)
         return agent_session.docker_argv(**base)
 
@@ -502,7 +505,7 @@ class TestPublish(RepoCase):
     def pub(self, mode="issue"):
         return publish.Publisher(self.rd, self.R, self.remote, self.gh, mode=mode,
                                  branch="feature/story-1-agent", run_id="pub-test", issue=1,
-                                 landed_retries=2, landed_sleep=0)
+                                 base_branch="develop", landed_retries=2, landed_sleep=0)
 
     def test_steps_idempotent_and_tree_exact(self):
         p = self.pub()

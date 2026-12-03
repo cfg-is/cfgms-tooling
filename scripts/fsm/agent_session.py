@@ -25,6 +25,7 @@ import os
 import re
 import time
 
+import basebranch
 import safefs
 from datetime import datetime, timezone
 from pathlib import Path
@@ -116,7 +117,8 @@ def claude_credential_args(token_present, credentials_file=None):
 
 def docker_argv(*, name, mode, kind, seq, run_id, workspace, context_dir, out_dir, session_dir,
                 trust, model, effort, target_labels=(), cred_args=(), agent_cred_dir=None,
-                tenant=None, metrics_dir=None, image=IMAGE):
+                tenant=None, metrics_dir=None, image=IMAGE, base_branch):
+    base_branch = basebranch.check(base_branch, "base branch")
     argv = [
         "run", "-d",
         "--name", name,
@@ -161,6 +163,7 @@ def docker_argv(*, name, mode, kind, seq, run_id, workspace, context_dir, out_di
         "-e", f"CFGMS_FSM_PROMPT={PROMPT_DIR}/{kind}.md",
         "-e", f"CFGMS_FSM_CONTEXT={CONTEXT_MOUNT}",
         "-e", f"CFGMS_FSM_OUT={OUT_MOUNT}",
+        "-e", f"CFGMS_BASE_BRANCH={base_branch}",
         "-e", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0",
         "--cap-add", "NET_ADMIN",
         "--entrypoint", AGENT_ENTRYPOINT,

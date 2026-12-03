@@ -154,7 +154,7 @@ import agent_session
 argv = agent_session.docker_argv(
     name="cfg-agent-1", mode="issue", kind="implement", seq=1, run_id="r", workspace="/w",
     context_dir="/c", out_dir="/o", session_dir="/s", trust="/t", model="m", effort="e",
-    agent_cred_dir="/run/cfgms/agent-cred/1", tenant="agent-test/1")
+    agent_cred_dir="/run/cfgms/agent-cred/1", tenant="agent-test/1", base_branch="develop")
 print("\n".join(argv))
 PYEOF
 )

@@ -33,6 +33,11 @@ import submit  # noqa: E402
 COMMAND = Path(__file__).resolve().parents[2] / "devcontainer" / "fsm" / "slice-submit"
 BASE = "a" * 40
 RID = "0123456789abcdef0123456789abcdef"
+# The command reads CFGMS_BASE_BRANCH from the environment it inherits; the
+# workspace names the base under the same branch (the suite runs with the base
+# branch of the host: develop, or main).
+BRANCH = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+BASE_REF = f"refs/remotes/origin/{BRANCH}"
 
 
 class Case(unittest.TestCase):
@@ -54,7 +59,7 @@ class Case(unittest.TestCase):
         self.git("add", "a.txt")
         self.git("commit", "-qm", "develop 0")
         self.base = self.git("rev-parse", "HEAD")
-        self.git("update-ref", "refs/remotes/origin/develop", self.base)
+        self.git("update-ref", BASE_REF, self.base)
 
     def git(self, *args, check=True):
         env = dict(os.environ, GIT_CONFIG_NOSYSTEM="1", HOME=str(self.tmp))
@@ -67,21 +72,23 @@ class Case(unittest.TestCase):
     def develop_moves(self, path="d.txt", text="develop\n"):
         """A new commit on origin/develop that the workspace has fetched and
         not merged. Returns its id."""
-        self.git("checkout", "-q", "--detach", "refs/remotes/origin/develop")
+        self.git("checkout", "-q", "--detach", BASE_REF)
         (self.ws / path).write_text(text)
         self.git("add", path)
         self.git("commit", "-qm", f"develop: {path}")
         new = self.git("rev-parse", "HEAD")
-        self.git("update-ref", "refs/remotes/origin/develop", new)
+        self.git("update-ref", BASE_REF, new)
         self.git("checkout", "-q", "feature/epic")
         return new
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def command(self, *args, wait=20):
+    def command(self, *args, wait=20, base_branch=None):
         env = dict(os.environ, CFGMS_FSM_OUT=str(self.out), CFGMS_FSM_CONTEXT=str(self.ctx),
                    CFGMS_FSM_WORKSPACE=str(self.ws), GIT_CONFIG_NOSYSTEM="1", HOME=str(self.tmp))
+        if base_branch is not None:
+            env["CFGMS_BASE_BRANCH"] = base_branch
         return subprocess.Popen([sys.executable, "-I", str(COMMAND), "--wait", str(wait), *args],
                                 env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
 
@@ -257,10 +264,10 @@ class TestBaseFromGit(Case):
         self.git("add", "mine.txt")
         self.git("commit", "-qm", "work")
         new = self.develop_moves()                           # fetched, not merged
-        self.refused_by_the_command(f"has fetched origin/develop commit {new[:12]} and "
-                                    f"{self.NOT_MERGED}: in git, {self.ws} is built on develop "
+        self.refused_by_the_command(f"has fetched origin/{BRANCH} commit {new[:12]} and "
+                                    f"{self.NOT_MERGED}: in git, {self.ws} is built on {BRANCH} "
                                     f"commit {self.base[:12]}")
-        self.git("merge", "-q", "--no-edit", "refs/remotes/origin/develop")
+        self.git("merge", "-q", "--no-edit", BASE_REF)
         self.assertEqual(self.submitted()[0], new)
         self.develop_moves("e.txt")
         self.refused_by_the_command(self.NOT_MERGED)
@@ -272,13 +279,13 @@ class TestBaseFromGit(Case):
         self.git("add", "mine.txt")
         self.git("commit", "-qm", "work")
         new = self.develop_moves("a.txt", "one\ndevelop\n")
-        self.git("merge", "-q", "--squash", "refs/remotes/origin/develop")
+        self.git("merge", "-q", "--squash", BASE_REF)
         (self.ws / "a.txt").write_text("one\ndevelop\nmine\n")
         self.git("add", "a.txt")
         self.git("commit", "-qm", "develop, squashed, and my line")
         self.refused_by_the_command(self.NOT_MERGED)
         # the real merge meets the squashed lines again: the owner repairs it
-        self.git("merge", "-q", "--no-edit", "refs/remotes/origin/develop", check=False)
+        self.git("merge", "-q", "--no-edit", BASE_REF, check=False)
         self.refused_by_the_command("a merge in")
         (self.ws / "a.txt").write_text("one\ndevelop\nmine\n")
         self.git("add", "a.txt")
@@ -295,7 +302,7 @@ class TestBaseFromGit(Case):
         other = "b" * 40
         base, text = self.submitted("--base", other)
         self.assertEqual(base, self.base)
-        self.assertIn(f"--base {other[:12]} is not used. /workspace is built on origin/develop "
+        self.assertIn(f"--base {other[:12]} is not used. /workspace is built on origin/{BRANCH} "
                       f"commit {self.base[:12]}", text)
         _, text = self.submitted("--base", self.base)
         self.assertNotIn("is not used", text)
@@ -305,7 +312,7 @@ class TestBaseFromGit(Case):
         self.git("add", "a.txt")
         self.git("commit", "-qm", "work")
         self.develop_moves("a.txt", "theirs\n")
-        self.git("merge", "-q", "--no-edit", "refs/remotes/origin/develop", check=False)
+        self.git("merge", "-q", "--no-edit", BASE_REF, check=False)
         self.assertTrue(self.git("rev-parse", "-q", "--verify", "MERGE_HEAD"))
         self.refused_by_the_command("a merge in")
         # the conflict is repaired and the merge is not committed: the same
@@ -313,7 +320,7 @@ class TestBaseFromGit(Case):
         self.git("add", "a.txt")
         self.refused_by_the_command("a merge in")
         self.git("commit", "-qm", "merge develop")
-        self.assertEqual(self.submitted()[0], self.git("rev-parse", "refs/remotes/origin/develop"))
+        self.assertEqual(self.submitted()[0], self.git("rev-parse", BASE_REF))
 
     def test_a_rebase_that_stopped_with_no_conflict_is_refused(self):
         # `break`, or an `exec` that failed: git has no REBASE_HEAD then
@@ -324,11 +331,11 @@ class TestBaseFromGit(Case):
         self.git("add", "more.txt")
         self.git("commit", "-qm", "more work")
         new = self.develop_moves()
-        self.git("rebase", "-x", "false", "refs/remotes/origin/develop", check=False)
+        self.git("rebase", "-x", "false", BASE_REF, check=False)
         self.assertFalse(self.git("rev-parse", "-q", "--verify", "REBASE_HEAD", check=False))
         self.refused_by_the_command("a rebase in")
         self.git("rebase", "--abort")
-        self.git("rebase", "-q", "refs/remotes/origin/develop")      # a finished rebase is a catch-up
+        self.git("rebase", "-q", BASE_REF)      # a finished rebase is a catch-up
         self.assertEqual(self.submitted()[0], new)
 
     def test_a_rebase_that_stopped_at_a_conflict_and_was_finished_is_taken(self):
@@ -337,7 +344,7 @@ class TestBaseFromGit(Case):
         self.git("add", "a.txt")
         self.git("commit", "-qm", "work")
         new = self.develop_moves("a.txt", "theirs\n")
-        self.git("rebase", "refs/remotes/origin/develop", check=False)
+        self.git("rebase", BASE_REF, check=False)
         self.refused_by_the_command("a rebase in")
         (self.ws / "a.txt").write_text("both\n")
         self.git("add", "a.txt")
@@ -368,8 +375,33 @@ class TestBaseFromGit(Case):
         self.assertEqual(self.submitted()[0], self.base)
 
     def test_a_workspace_with_no_origin_develop_is_refused(self):
-        self.git("update-ref", "-d", "refs/remotes/origin/develop")
-        self.refused_by_the_command("has no origin/develop")
+        self.git("update-ref", "-d", BASE_REF)
+        self.refused_by_the_command(f"has no origin/{BRANCH}")
+
+    def test_the_base_is_read_under_origin_of_cfgms_base_branch(self):
+        # Only origin/main: CFGMS_BASE_BRANCH=main reads it; develop finds none.
+        self.git("update-ref", "-d", BASE_REF)
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        p = self.command(*self.std_args(), base_branch="main")
+        (r,) = self.wait_for_request()
+        submit.write_answer(self.ctx, 1, r.request_id, accepted=True, round_no=1)
+        _, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertEqual(r.base, self.base)
+        for name in os.listdir(self.out / "submit"):
+            shutil.rmtree(self.out / "submit" / name)
+        p = self.command(*self.std_args(), wait=1, base_branch="develop")
+        _, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 2, err)
+        self.assertIn("has no origin/develop (git fetch origin develop)", err)
+
+    def test_a_base_branch_that_is_not_a_plain_name_is_refused(self):
+        for bad in ("main;rm -rf /", "../develop", "develop.lock", "-x", "HEAD", "a b"):
+            p = self.command(*self.std_args(), wait=1, base_branch=bad)
+            _, err = p.communicate(timeout=10)
+            self.assertEqual(p.returncode, 2, (bad, err))
+            self.assertIn("CFGMS_BASE_BRANCH is not a plain branch name. No request was sent.", err)
+            self.assertFalse((self.out / "submit").exists() and any((self.out / "submit").iterdir()))
 
     def test_a_workspace_that_is_no_git_repository_is_refused(self):
         shutil.rmtree(self.ws / ".git")

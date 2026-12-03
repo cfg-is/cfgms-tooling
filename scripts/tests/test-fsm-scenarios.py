@@ -102,6 +102,39 @@ class TestIssueMode(Base):
         self.assertIn("agent session", (self.f.run_dir(rid) / "logs" / "agent-1.log").read_text())
         self.assert_common(rid)
 
+    def test_success_on_the_base_branch_main(self):
+        # CFGMS_BASE_BRANCH=main: the run fetches main, the validator clone
+        # names it origin/main (no origin/develop), the containers get the
+        # value, the PR targets main, and run.json keeps it for a resume.
+        dev = L.git(self.f.remote, "rev-parse", "refs/heads/develop")
+        L.git(self.f.remote, "update-ref", "refs/heads/main", dev)
+        self.f.plan({"agent": [GOOD]})
+        rc, out, rid = self.f.cli("run", "issue", "42", "--model", "test-model", "--effort", "high",
+                                  "--item-id", "PVTI_lADOtestitem42",
+                                  env_extra={"CFGMS_BASE_BRANCH": "main"})
+        self.assertIsNotNone(rid, out)
+        self.assertEqual(rc, 0, out)
+        params = json.loads((self.f.run_dir(rid) / "run.json").read_text())
+        self.assertEqual(params.get("base_branch") or params.get("params", {}).get("base_branch"),
+                         "main", params)
+        self.assertEqual(self.validates()[-1]["origin_refs"], ["refs/remotes/origin/main"])
+        creates = [r["argv"] for r in self.f.records("gh") if r["argv"][:2] == ["pr", "create"]]
+        self.assertTrue(creates, out)
+        self.assertEqual(creates[0][creates[0].index("--base") + 1], "main")
+        runs = [r["argv"] for r in self.f.records("docker")
+                if r["argv"][0] == "run" and "--rm" not in r["argv"]]
+        self.assertTrue(runs)
+        for argv in runs:
+            self.assertIn("CFGMS_BASE_BRANCH=main", argv)
+
+    def test_an_invalid_base_branch_starts_no_run(self):
+        rc, out, _ = self.f.cli("run", "issue", "42", "--model", "test-model", "--effort", "high",
+                                "--item-id", "PVTI_lADOtestitem42",
+                                env_extra={"CFGMS_BASE_BRANCH": "main;rm -rf /"})
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("not a plain branch name", out)
+        self.assertEqual(self.f.records("docker"), [])
+
     def test_terminal_run_drops_validation_cache(self):
         canary_dir = self.f.root / "outside"
         canary_dir.mkdir()
