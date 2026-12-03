@@ -59,6 +59,7 @@ printf '%s\n' "$*" >> "$GH_LOG"
 case "$1 $2" in
   "pr view")
     case "$*" in
+      *"--json author --jq"*) echo internal-user ;;
       *headRepositoryOwner*)
         printf '{"number":424242,"headRefName":"%s","baseRefName":"%s","state":"OPEN","isDraft":false,"headRepositoryOwner":{"login":"cfg-is"}}\n' \
           "${FAKE_HEAD:-feature/story-1-x}" "${FAKE_BASE:-develop}" ;;
