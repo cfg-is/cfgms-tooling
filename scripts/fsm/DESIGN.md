@@ -429,8 +429,13 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   reserves a slot, unless it is idle: no record other than `lease` or `note`
   in `state.jsonl`, no new run dir and no new run lock for longer than
   `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 600). An idle run waits for an
-  outside signal and starts nothing until it comes. A run whose `state.jsonl`
-  cannot be read is never idle (`runindex.py` `reserves`).
+  outside signal and starts nothing until it comes. Except an epic run with a
+  slice whose last `slice_transition` is to `VALIDATE` and no `validate_start`
+  for that slice and round since (`validate_waiting`): its validator waits for
+  capacity, so it keeps the slot however long it waits, and new owners do not
+  take it first. The run's own capacity check (`CFGMS_FSM_RUN_ID`) does not
+  count it. A run whose `state.jsonl` cannot be read is never idle
+  (`runindex.py` `reserves`).
 - **Language:** Python 3 (already required by the ledger, preflight and
   token_report). Explicit transition table; `transition()` raises on any edge
   not in the table.

@@ -500,8 +500,9 @@ _capacity_compute() {
   # already counted in `running` while they run. A run that has not moved for
   # longer than CFGMS_AGENT_MEM_WARMUP_SECONDS (lease and note records do not
   # count) waits for an outside signal and holds no reservation: an epic run
-  # resumed after a reboot, whose owner container starts at the next wake
-  # (runindex.py `reserves`).
+  # resumed after a reboot, whose owner container starts at the next wake. A
+  # run whose slice waits in VALIDATE for its validator keeps its reservation
+  # however long it waits (runindex.py `reserves`, `validate_waiting`).
   reserved=$(python3 "$FSM_RUNINDEX_PY" reserved --running-run-ids "${running_ids}" 2>/dev/null || echo 0)
   [[ "$reserved" =~ ^[0-9]+$ ]] || reserved=0
   running=$(( ${running:-0} + reserved ))

@@ -978,7 +978,8 @@ owner that wants to leak.
     skew), and each in-flight FSM run between containers that keeps a slot
     reserved (`runindex.py reserved`). A run that has not moved inside the
     same window (only `lease` and `note` records since) is idle and keeps
-    no reservation: an epic run resumed after a host restart waits for a
+    no reservation, unless a slice of it waits in `VALIDATE` for its
+    validator to start (`validate_waiting`): an epic run resumed after a host restart waits for a
     pull request signal before its owner container starts again, and that
     start does not ask the gate, so it is counted only once its container
     runs (the same known limit as `review-pr` below). A paused container counts by its

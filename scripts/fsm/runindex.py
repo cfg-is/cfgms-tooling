@@ -175,8 +175,38 @@ def reserves(r, running_ids=()):
     longer than the window (idle_window_secs) waits for an outside signal (an
     epic run waits for a pull request signal before it starts its owner
     container again): it holds no reservation. A run whose state file cannot
-    be read is never idle."""
-    return r["status"] in IN_FLIGHT and r["run_id"] not in running_ids and not r["idle"]
+    be read is never idle.
+
+    An epic run with a slice in VALIDATE whose validator has not started
+    (validate_waiting) keeps its reservation however long it waits: it waits
+    for capacity, not for an outside signal, and retries every 30 s. Without
+    it every cycle starts new owners into the free slots first and the
+    validator of a live run starves."""
+    return (r["status"] in IN_FLIGHT and r["run_id"] not in running_ids
+            and (not r["idle"] or r.get("validate_waiting", False)))
+
+
+def validate_waiting(recs, lock_mtime=None):
+    """True when an epic run has a slice whose last slice_transition is to
+    VALIDATE and no validate_start for that slice and round follows it: the
+    validator waits for capacity (fsm/epic.py start_validation). A
+    validate_start written before the supervisor took the run lock belongs to
+    a supervisor that is gone (a resume starts the validator again), so it
+    does not count."""
+    last = {}       # slice -> (round, started)
+    for rec in recs:
+        typ = rec.get("type")
+        if typ == "slice_transition":
+            last[rec.get("slice")] = (rec.get("round"), rec.get("to") != "VALIDATE")
+        elif typ == "validate_start":
+            n = rec.get("slice")
+            if n not in last or last[n][0] != rec.get("round"):
+                continue
+            ts = _ts_epoch(rec.get("ts"))
+            if lock_mtime is not None and ts is not None and ts + 1 < lock_mtime:
+                continue
+            last[n] = (last[n][0], True)
+    return any(not started for _rnd, started in last.values())
 
 
 def _mtime(path):
@@ -249,6 +279,7 @@ def describe(run_id, base=None, now=None):
         status = "crashed"
     moved = last_moved(recs, created, _mtime(run.p("lock")), now)
     idle = (not state_unreadable) and now - moved >= idle_window_secs()
+    vwait = validate_waiting(recs, _mtime(run.p("lock")))
     mode = params.get("mode", "")
     target = params.get("target", "")
     return {
@@ -268,6 +299,9 @@ def describe(run_id, base=None, now=None):
         # idle: nothing moved for longer than CFGMS_AGENT_MEM_WARMUP_SECONDS,
         # so the run holds no capacity reservation (`reserves`)
         "last_moved": moved, "idle": idle,
+        # a slice in VALIDATE whose validator waits for capacity: the run
+        # keeps its reservation even when idle (`reserves`)
+        "validate_waiting": vwait,
         # state.jsonl could not be read: state and records are not known
         "state_unreadable": state_unreadable,
         # when the supervisor recorded the end of the run (ISO, UTC). None while
