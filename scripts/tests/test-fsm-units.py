@@ -21,6 +21,7 @@ from pathlib import Path
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsm_testlib as L  # noqa: E402
 
+import adapters  # noqa: E402
 import agent_session  # noqa: E402
 import gitops  # noqa: E402
 import outputs  # noqa: E402
@@ -664,6 +665,27 @@ class TestReportAndState(unittest.TestCase):
                                gitconfig=self.f.root / "gc")
         finally:
             gitops._FORBIDDEN_ROOTS.clear()
+
+
+class TestBoardWriteError(unittest.TestCase):
+    """A failed board write keeps GitHub's error text on one line (PR #131)."""
+
+    def _board(self, tmp, body):
+        script = Path(tmp) / "pq.sh"
+        script.write_text(body)
+        return adapters.Board(script=str(script))
+
+    def test_failed_write_keeps_one_line_error_and_success_clears_it(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            b = self._board(tmp, 'if [ "$4" = bad ]; then printf "line one\\n\\033[31mrate limit\\r\\n" >&2; exit 4; fi\necho OK\n')
+            self.assertFalse(b.update_field("I", "status", "bad"))
+            self.assertEqual(b.last_error, "update-field exited 4: line one [31mrate limit")
+            self.assertTrue(b.update_field("I", "status", "Ready"))
+            self.assertEqual(b.last_error, "")
+
+    def test_one_line_strips_control_characters(self):
+        self.assertEqual(adapters.one_line("a\nb\x1b[0m\t c"), "a b [0m c")
 
 
 if __name__ == "__main__":

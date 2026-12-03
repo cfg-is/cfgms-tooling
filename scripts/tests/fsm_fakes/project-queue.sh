@@ -49,7 +49,7 @@ sys.exit(3)' ;;
     # FSM_FAKE_PQ_UPDATE_FAIL=1: the board cannot be written; =<value>: a
     # write of that value fails (for example "In Progress")
     if [[ -n "${FSM_FAKE_PQ_UPDATE_FAIL:-}" && ( "$FSM_FAKE_PQ_UPDATE_FAIL" == "1" || "$FSM_FAKE_PQ_UPDATE_FAIL" == "${4:-}" ) ]]; then
-      echo "update-field failed" >&2; exit 1
+      echo "GraphQL: API rate limit already exceeded for user ID 1." >&2; exit 1
     fi
     if [[ "$3" == "status" ]]; then mkdir -p "$(dirname "$status_file")"; printf '%s\n' "$4" > "$status_file"; fi
     echo OK ;;
