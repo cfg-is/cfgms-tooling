@@ -19,6 +19,9 @@
 # The table of accepted and refused values, and the agreement with the Python
 # twin, are in test-base-branch.py.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 export CFGMS_NO_TSS_REEXEC=1
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
