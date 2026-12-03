@@ -114,6 +114,7 @@ EXPECTED = {
     ("NEEDS_OWNER", "review_findings"): [("wake_left", "NEEDS_OWNER", "review_findings", "wake")],
     ("NEEDS_OWNER", "queue_kicked"): [("wake_left", "NEEDS_OWNER", "queue_kicked", "wake")],
     ("NEEDS_OWNER", "conflicting"): [("wake_left", "NEEDS_OWNER", "conflicting", "wake")],
+    ("NEEDS_OWNER", "base_moved"): [("wake_left", "NEEDS_OWNER", "checks_failed", "wake")],
     ("NEEDS_OWNER", "merged"): [("always", "MERGED", "", "")],
     ("NEEDS_OWNER", "closed"): [("always", "CLOSED", "", "")],
 
@@ -430,6 +431,27 @@ class TestBook(BookCase):
         self.to_landing(2)
         self.walk(2, "checks_failed", "submitted")
         self.assertEqual(self.book.get(2).ctx.wakes, S.DEFAULT_WAKE_BUDGET)
+
+    def test_a_moved_base_wakes_the_owner_of_failed_checks_within_the_budget(self):
+        self.to_landing(1)
+        self.book.take(1, "checks_failed")
+        res = self.book.take(1, "base_moved", {"base_tip": "b" * 40})
+        s = self.book.get(1)
+        # the failure still stands: the reason stays, so the same checks
+        # signal is not a new one to wake for
+        self.assertEqual((res.state, res.wakes_owner, s.reason, s.ctx.wakes),
+                         (S.NEEDS_OWNER, True, "checks_failed", S.DEFAULT_WAKE_BUDGET - 2))
+        for _ in range(S.DEFAULT_WAKE_BUDGET - 2):
+            self.book.take(1, "base_moved")
+        self.assertEqual(self.book.get(1).ctx.wakes, 0)
+        before = len(self.run.records())
+        with self.assertRaises(S.InvalidTransition):
+            self.book.take(1, "base_moved")
+        self.assertEqual(len(self.run.records()), before)
+        # only a slice waiting for the owner hears it
+        self.to_landing(2)
+        with self.assertRaises(S.InvalidTransition):
+            self.book.take(2, "base_moved")
 
     def test_sync_keeps_the_snapshot_of_the_round_and_children_stand_on_it(self):
         self.walk(1, "submitted", "ok")

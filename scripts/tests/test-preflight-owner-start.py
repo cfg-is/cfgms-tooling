@@ -146,6 +146,46 @@ class OwnerStart(unittest.TestCase):
                                  [(n, "start", "ready") for n in (7, 8, 9)][:starts]
                                  + [(n, "hold", "resources") for n in (7, 8, 9)][starts:])
 
+    def test_a_validator_waiting_for_capacity_takes_a_slot_from_new_owners(self):
+        """A live epic run whose slice waits in VALIDATE for capacity, idle
+        past the window (only notes since), still reserves its slot
+        (runindex.reserves): the capacity snapshot counts it, and the cycle
+        starts one owner fewer."""
+        import fcntl
+        import json as _json
+        r = statemod.RunDir("epic-5-a", base=self.base)
+        r.create({"mode": supervisor.EPIC_MODE, "epic": 5, "target": "epic-5", "key": "epic-5"})
+        now = time.time()
+
+        def iso(age):
+            return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now - age))
+        recs = [{"seq": 1, "ts": iso(7200), "type": "transition", "frm": "PREPARE", "event": "gates_ok",
+                 "to": "OWNER", "kind": "", "reason": ""},
+                {"seq": 2, "ts": iso(7000), "type": "slice_transition", "slice": 1, "round": 1,
+                 "frm": "SYNC", "event": "rebased", "to": "VALIDATE", "wake": False},
+                {"seq": 3, "ts": iso(30), "type": "note", "info": "slice 1: validator waits for capacity"}]
+        r.state_file.write_text("".join(_json.dumps(x) + "\n" for x in recs))
+        r.p("heartbeat").write_text(f"{int(now)}\n")
+        fd = os.open(r.p("lock"), os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        try:
+            for f in ("run.json", "lock"):
+                os.utime(r.p(f), (now - 7200, now - 7200))
+            reserved = sum(1 for x in self.rows() if runindex.reserves(x))
+            self.assertEqual(reserved, 1)
+            total = 5   # raw slots of the host before reservations
+
+            def starts(reserved_slots):
+                cap = {"raw_free_slots": total - reserved_slots, "review_reserve": 1}
+                out = self.recs([7, 8], _board(ready=[7, 8]),
+                                free_slots=self.pf.capacity_free_slots(cap))
+                return [x["number"] for x in out if x["action"] == "start"]
+            self.assertEqual(starts(0), [7, 8], "with no reservation two owners start")
+            self.assertEqual(starts(reserved), [7],
+                             "the waiting validator's slot leaves room for one owner")
+        finally:
+            os.close(fd)
+
     def test_no_capacity_data_holds_nothing_for_resources(self):
         recs = self.recs([7, 8, 9], _board(ready=[7, 8, 9]), free_slots=None)
         self.assertEqual([r["action"] for r in recs], ["start", "start", "start"])

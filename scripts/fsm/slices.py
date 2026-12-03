@@ -241,6 +241,12 @@ TABLE = {
     (NEEDS_OWNER, "review_findings"): [Edge("wake_left", NEEDS_OWNER, reason="review_findings", consume="wake")],
     (NEEDS_OWNER, "queue_kicked"): [Edge("wake_left", NEEDS_OWNER, reason="queue_kicked", consume="wake")],
     (NEEDS_OWNER, "conflicting"): [Edge("wake_left", NEEDS_OWNER, reason="conflicting", consume="wake")],
+    # The checks failed and the base branch moved since: a run again of the
+    # checks reuses the old merge ref, so a failure that the base branch
+    # caused and then fixed never goes away by itself. The owner is told to
+    # merge the base branch and submit again. The reason stays checks_failed:
+    # the failure still stands, and it is not a new signal to wake for.
+    (NEEDS_OWNER, "base_moved"): [Edge("wake_left", NEEDS_OWNER, reason="checks_failed", consume="wake")],
     (NEEDS_OWNER, "merged"): [Edge("always", MERGED)],
     (NEEDS_OWNER, "closed"): [Edge("always", CLOSED)],
 }

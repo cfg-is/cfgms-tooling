@@ -91,6 +91,9 @@ OWNER = "OWNER"
 TICK_SECS = float(os.environ.get("CFGMS_FSM_EPIC_TICK_SECS", "2"))
 LANDING_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_LANDING_POLL_SECS", "60"))
 CAPACITY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_RETRY_SECS", "30"))
+#: How often a slice in NEEDS_OWNER(checks_failed) fetches the base branch to
+#: see whether it moved (check_base_moved). A fetch, so not at every poll.
+BASE_MOVED_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS", "600"))
 BUSY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BUSY_RETRY_SECS", "30"))
 DONE_CAP = 64 * 1024
 
@@ -461,6 +464,8 @@ class EpicSupervisor(sup.Supervisor):
         self._turn = None         # {"turn", "kind", "thread", "result", "submits"}
         self._val = None          # {"slice", "round", "tree", "base", "develop", "seq", ...}
         self._landing_due = {}
+        self._base_due = {}       # slice -> when check_base_moved fetches again
+        self._base_tips = {}      # slice -> (round, staked base tip, base_moved fired)
         self._net_due = {}        # slice -> when a failed network step is tried again
         self._net_tries = {}
         self._capacity_due = 0.0
@@ -1612,7 +1617,10 @@ class EpicSupervisor(sup.Supervisor):
                 # LANDING: something needs the owner. NEEDS_OWNER: something
                 # else than what the owner was told needs it now.
                 if s.ctx.wakes > 0:
-                    self.stake(s.number, sig, info={"pr": s.pr})
+                    info = {"pr": s.pr}
+                    if sig == "checks_failed":
+                        info.update(self.base_tip_stake(s.number))
+                    self.stake(s.number, sig, info=info)
                 elif ("wakes", s.number, s.ctx.round) not in self._noted:
                     self.note_once(("wakes", s.number, s.ctx.round), warning=f"slice {s.number} round "
                                    f"{s.ctx.round}: {sig}, and no wake is left for this round")
@@ -1623,8 +1631,94 @@ class EpicSupervisor(sup.Supervisor):
                   and landing.gone(view, s.reason)):
                 # what the owner was woken for has gone away without a new round
                 self.stake(s.number, "cleared", info={"pr": s.pr})
+            elif s.state == S.NEEDS_OWNER and s.reason == "checks_failed" and sig == "checks_failed":
+                self.check_base_moved(s)
         else:
             self.close_moved(s)
+
+    def base_tip_stake(self, n):
+        """The base-branch tip to stake when slice `n` enters
+        NEEDS_OWNER(checks_failed): {"base_tip": <sha>} for the slice_transition
+        record, or {} when the base branch cannot be fetched now (the first
+        fetch of check_base_moved stakes it then, without a wake). A new
+        failure starts a new stake: what this supervisor remembers of the
+        last one is dropped, and base_state reads the new one back from the
+        record."""
+        self._base_due[n] = time.time() + BASE_MOVED_POLL_SECS
+        self._base_tips.pop(n, None)
+        if not self.try_fetch_develop():
+            return {}
+        return {"base_tip": self.x["develop"]}
+
+    def base_state(self, n, rnd):
+        """(staked tip or None, fired) of slice `n` round `rnd` in
+        NEEDS_OWNER(checks_failed): the base tip staked for the current
+        failure, and whether that failure has had its one base_moved wake.
+        Read from state.jsonl unless this supervisor knows it: the newest
+        checks_failed slice_transition of the slice in this round starts a
+        failure (its info.base_tip, not fired); a base_moved one marks it
+        fired; a later `note` with base_stake gives the tip; any other
+        transition of the slice, or another round, ends the failure."""
+        got = self._base_tips.get(n)
+        if got and got[0] == rnd:
+            return got[1], got[2]
+        tip, fired = None, False
+        for rec in self.run.records():
+            if rec.get("type") == "slice_transition" and rec.get("slice") == n:
+                info = rec.get("info") or {}
+                if rec.get("round") != rnd:
+                    tip, fired = None, False
+                elif rec.get("event") == "base_moved":
+                    tip, fired = info.get("base_tip") or tip, True
+                elif rec.get("event") == "checks_failed":
+                    tip, fired = info.get("base_tip"), False
+                else:
+                    tip, fired = None, False
+            elif rec.get("type") == "note" and isinstance(rec.get("base_stake"), dict):
+                b = rec["base_stake"]
+                if b.get("slice") == n and b.get("round") == rnd:
+                    tip = b.get("tip")
+        if tip:
+            self._base_tips[n] = (rnd, tip, fired)
+        return tip, fired
+
+    def check_base_moved(self, s):
+        """A slice in NEEDS_OWNER(checks_failed) whose base branch moved since
+        the failure: the owner is woken (`base_moved`) to merge the base
+        branch and submit again. A run again of the checks would test the old
+        merge ref, so a failure that the base branch caused and fixed later
+        never clears by itself. One such wake per failure: a busy base branch
+        must not spend the round's wakes, which a review or a conflict needs.
+        It can come again only after a new checks_failed or in a new round. At
+        most one fetch per BASE_MOVED_POLL_SECS; a failed fetch wakes no one."""
+        n, rnd = s.number, s.ctx.round
+        now = time.time()
+        if now < self._base_due.get(n, 0):
+            return
+        self._base_due[n] = now + BASE_MOVED_POLL_SECS
+        staked, fired = self.base_state(n, rnd)
+        if fired:
+            return
+        if not self.try_fetch_develop():
+            return
+        tip = self.x["develop"]
+        if not staked:
+            # no tip was staked (the fetch failed at checks_failed, or the
+            # record is older than this check): this tip is the stake
+            self._base_tips[n] = (rnd, tip, False)
+            self.run.append("note", base_stake={"slice": n, "round": rnd, "tip": tip})
+            return
+        if tip == staked:
+            return
+        if s.ctx.wakes <= 0:
+            self.note_once(("base_moved_wakes", n, rnd),
+                           warning=f"slice {n} round {rnd}: {self.params['base_branch']} moved "
+                                   "since its checks failed, and no wake is left for this round")
+            return
+        self.stake(n, "base_moved", info={"pr": s.pr, "base_tip": tip, "previous_base_tip": staked},
+                   quiet=True)
+        self._base_tips[n] = (rnd, tip, True)
+        self.olog.push(O.base_moved_text(n, rnd, s.pr, self.params["base_branch"]))
 
     def trusted_login(self, login):
         """True when `login` may write to the repository: its review verdict

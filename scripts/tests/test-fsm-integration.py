@@ -261,6 +261,68 @@ class TestRunIndex(unittest.TestCase):
         finally:
             h.release()
 
+    def test_validator_waiting_for_capacity_keeps_its_reservation(self):
+        # A slice entered VALIDATE 2 h ago and its validator waits for
+        # capacity: the run writes only notes. Idle, but it keeps its slot, so
+        # new owners do not take the slot its validator needs.
+        to_validate = ("slice_transition", {"slice": 1, "round": 1, "frm": "SYNC", "event": "rebased",
+                                            "to": "VALIDATE", "wake": False}, 7000)
+        waiting = [to_validate,
+                   ("note", {"info": "slice 1: validator waits for capacity (CAPACITY_FULL)"}, 6990),
+                   ("lease", {"renewed": "x"}, 60)]
+        _r, h = make_waiting_epic(self.base, "epic-901-vwait", waiting)
+        try:
+            d = runindex.describe("epic-901-vwait", base=self.base)
+            self.assertTrue(d["idle"])
+            self.assertTrue(d["validate_waiting"])
+            self.assertEqual(self.reserved_out(), "1",
+                             "a validator waiting for capacity keeps the run's reservation")
+            self.assertEqual(self.reserved_out(CFGMS_FSM_RUN_ID="epic-901-vwait"), "0",
+                             "the waiting run's own capacity check does not count itself")
+            self.assertEqual(self.reserved_out("--running-run-ids", "epic-901-vwait"), "0")
+        finally:
+            h.release()
+        L.shutil.rmtree(self.base / "epic-901-vwait")
+        # the validator started: the slot is counted as running (its
+        # container), the idle run reserves nothing more
+        _r, h = make_waiting_epic(self.base, "epic-901-vstart", waiting + [
+            ("validate_start", {"slice": 1, "round": 1, "validate_seq": 1}, 6900),
+            ("lease", {"renewed": "x"}, 30)])
+        try:
+            self.assertFalse(runindex.describe("epic-901-vstart", base=self.base)["validate_waiting"])
+            self.assertEqual(self.reserved_out(), "0")
+        finally:
+            h.release()
+        L.shutil.rmtree(self.base / "epic-901-vstart")
+        # a hung run (lock held, heartbeat stale) does not keep the slot for
+        # a validator that may never start
+        r, h = make_waiting_epic(self.base, "epic-901-vhung", waiting)
+        try:
+            r.p("heartbeat").write_text(f"{int(time.time() - 3600)}\n")
+            d = runindex.describe("epic-901-vhung", base=self.base)
+            self.assertEqual(d["status"], "hung")
+            self.assertFalse(d["validate_waiting"])
+            self.assertEqual(self.reserved_out(), "0")
+        finally:
+            h.release()
+        L.shutil.rmtree(self.base / "epic-901-vhung")
+        # a validate_start of an earlier round does not start this round's
+        # validator; one written before the supervisor took the lock (a
+        # resume) belongs to a supervisor that is gone
+        round2 = ("slice_transition", dict(to_validate[1], round=2), 7000)
+        for name, recs, lock_age in [
+                ("oldround", [("validate_start", {"slice": 1, "round": 1}, 7100), round2], None),
+                ("resumed", waiting + [("validate_start", {"slice": 1, "round": 1}, 6900)], 3000)]:
+            with self.subTest(name):
+                rid = f"epic-901-{name}"
+                _r, h = make_waiting_epic(self.base, rid, recs, lock_age=lock_age)
+                try:
+                    self.assertTrue(runindex.describe(rid, base=self.base)["validate_waiting"])
+                    self.assertEqual(self.reserved_out(), "1")
+                finally:
+                    h.release()
+                    L.shutil.rmtree(self.base / rid)
+
     def test_recently_moved_run_keeps_its_reservation(self):
         for name, rec in [("transition", ("transition", {"frm": "OWNER", "event": "x", "to": "OWNER"}, 120)),
                           ("turn", ("owner_turn_end", {"turn": 2, "kind": "wake", "ok": True}, 120)),
@@ -932,6 +994,24 @@ class TestAgentDispatch(Integration):
         self.assertEqual(json.loads(idle)["running"], json.loads(before)["running"], (before, idle))
         self.assertEqual(json.loads(idle)["memory"].get("warming_runs"),
                          json.loads(before)["memory"].get("warming_runs"), (before, idle))
+
+    def test_capacity_keeps_the_slot_of_a_validator_waiting_for_it(self):
+        env = {"CFGMS_AGENT_CAPACITY_GATE": "on", "CFGMS_AGENT_MEM_CEIL": "10", "CFGMS_AGENT_DISK_CEIL": "10",
+               "CFGMS_AGENT_CPU_CEIL": "100"}
+        _, before = self.dispatch_sh("capacity", "--json", **env)
+        _r, h = make_waiting_epic(self.f.runs, "epic-901-vwait", [
+            ("slice_transition", {"slice": 1, "round": 1, "frm": "SYNC", "event": "rebased",
+                                  "to": "VALIDATE", "wake": False}, 7000),
+            ("note", {"info": "slice 1: validator waits for capacity"}, 30)])
+        try:
+            _, other = self.dispatch_sh("capacity", "--json", **env)
+            _, own = self.dispatch_sh("capacity", "--json", CFGMS_FSM_RUN_ID="epic-901-vwait", **env)
+        finally:
+            h.release()
+        self.assertEqual(json.loads(other)["running"], json.loads(before)["running"] + 1,
+                         "another launch sees the waiting validator's slot taken")
+        self.assertEqual(json.loads(own)["running"], json.loads(before)["running"],
+                         "the waiting run's own 30 s retry can claim the slot")
 
     def seed_containers(self, containers):
         st = self.f.docker_state

@@ -263,6 +263,7 @@ PUBLISH ─ok──────────────────────�
 LANDING ─checks failed / review findings / removed from queue / conflicting▶ NEEDS_OWNER (wake)
 NEEDS_OWNER ─cleared──────────────────────────▶ LANDING         (no wake)
             ─another of the four signals──────▶ NEEDS_OWNER     (wake)
+            ─checks failed, base branch moved─▶ NEEDS_OWNER     (wake, once per failure)
 any state, slice has a PR ─merged─────────────▶ MERGED          (wake)
                           ─closed without merge▶ CLOSED         (wake)
 REJECTED, STALE, NEEDS_OWNER, WAIT_PARENT, LANDING, VALIDATE
@@ -323,7 +324,18 @@ submit. A FAILED slice ends the whole run as FAILED.
   is about the commit the supervisor pushed and is newer than that push. When
   it goes away without a new round (a check run again and passed, the pull
   request back in the queue), the slice returns to LANDING and the owner is
-  not woken. One round wakes the owner at most 5 times for its pull request;
+  not woken. Failed checks that stand while the base branch moves: a run
+  again of the checks reuses the old merge ref, so a failure the base branch
+  caused and later fixed never goes away by itself. The supervisor records
+  the base-branch tip (`origin/<base>`, `CFGMS_BASE_BRANCH`) when the slice
+  enters NEEDS_OWNER(checks_failed), fetches it at most once every
+  `CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS` (600 s), and when the tip moved wakes
+  the owner (`base_moved`) to merge `origin/<base>` and submit again; a
+  failed fetch wakes no one. One such wake per failure: further moves wake no
+  one until a new checks_failed or a new round, so a busy base branch does
+  not spend the wakes a review or a conflict needs. The wake counts against
+  the same budget. One
+  round wakes the owner at most 5 times for its pull request;
   after that it only waits for a merge, a close or a new round. The
   supervisor copies nothing from GitHub, starts no reviewer and enqueues
   nothing (section 9).
@@ -978,7 +990,8 @@ owner that wants to leak.
     skew), and each in-flight FSM run between containers that keeps a slot
     reserved (`runindex.py reserved`). A run that has not moved inside the
     same window (only `lease` and `note` records since) is idle and keeps
-    no reservation: an epic run resumed after a host restart waits for a
+    no reservation, unless a slice of it waits in `VALIDATE` for its
+    validator to start (`validate_waiting`): an epic run resumed after a host restart waits for a
     pull request signal before its owner container starts again, and that
     start does not ask the gate, so it is counted only once its container
     runs (the same known limit as `review-pr` below). A paused container counts by its
