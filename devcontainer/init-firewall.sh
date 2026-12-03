@@ -100,10 +100,12 @@ if [[ ! "$firewall_harness" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ || "$firewall_harnes
     echo "ERROR: invalid harness value '${firewall_harness}'; refusing to start" >&2
     exit 1
 fi
-# CFGMS_TEST_DNSMASQ_BASE_CONF / CFGMS_TEST_DNSMASQ_FRAGMENT_DIR let
-# init-firewall_test.sh exercise this selection logic against the repo's own
-# conf files without root or a real /etc -- unset in every real container,
-# where the Dockerfile bakes both at the paths defaulted below.
+# CFGMS_TEST_DNSMASQ_BASE_CONF / CFGMS_TEST_DNSMASQ_FRAGMENT_DIR override the
+# baked paths defaulted below. init-firewall_test.sh uses them to exercise
+# this selection against the repo's own conf files, and review-entrypoint.sh
+# sets both in a real container for CFGMS_REVIEW_EGRESS=model-only (the
+# Dependabot reviewer), pointing them at read-only mounted model-only files.
+# Every other container leaves them unset.
 firewall_base_conf="${CFGMS_TEST_DNSMASQ_BASE_CONF:-/etc/dnsmasq-allowlist-base.conf}"
 firewall_fragment_dir="${CFGMS_TEST_DNSMASQ_FRAGMENT_DIR:-/etc/dnsmasq-allowlist.d}"
 firewall_fragment_conf="${firewall_fragment_dir}/${firewall_harness}.conf"
@@ -127,7 +129,10 @@ else
 fi
 
 # Quick verification
-if dig +short +time=2 +tries=1 github.com 2>/dev/null | grep -qE '^[0-9]+\.'; then
+# the whole answer first: `dig | grep -q` under pipefail fails when dig is
+# killed by SIGPIPE after grep's first match
+github_a=$(dig +short +time=2 +tries=1 github.com 2>/dev/null || true)
+if grep -qE '^[0-9]+\.' <<<"$github_a"; then
     echo "  DNS allowlist OK"
 else
     echo "  WARNING: DNS verification failed"

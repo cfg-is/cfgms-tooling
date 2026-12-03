@@ -1271,6 +1271,9 @@ TOOLING_SNAPSHOT_FILES = (
     "scripts/no_story_class.py",
     # po-cycle-preflight.py imports it (host review records, class claude_dir)
     "scripts/review_record.py",
+    # po-cycle-preflight.py imports it and agent-dispatch.sh runs it (the
+    # deterministic gate of a Dependabot PR)
+    "scripts/dependabot_gate.py",
 )
 #: Directories copied whole (sourced libraries and the supervisor itself).
 TOOLING_SNAPSHOT_DIRS = ("scripts/lib", "scripts/fsm")

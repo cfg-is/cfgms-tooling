@@ -88,8 +88,74 @@ in it cannot change what agents run or what the founder decided. One function,
   `docs/Architecture/decisions/`, `.claude/Settings.json` or `.claude/Hooks/`
   is approval too. The agent still reviews it, but its PASS is advice: a
   person lets it merge.
+- **dependency**: every path (and every old name of a rename) is a
+  `go.mod`, `go.sum`, `package.json` or `package-lock.json` file outside
+  `docs/` and `.claude/`. It merges only from the Dependabot app (see
+  "Dependabot pull requests" below); from any other author the same paths
+  are product code, so an agent cannot open its own no-story `go.mod` PR and
+  merge it this way. The host records each review run as for claude_dir; ONE
+  clean agent review of the head lets `po-act.sh enqueue --head <sha>`
+  enqueue it (`dependency_needs_one_clean_review (have <N> at <sha7>, <M>
+  FAILED)`, `dependency_review_records_unknown`). That reviewer is isolated
+  from everything but the model:
+  - no GitHub token and no lease key. Claude runs only with the long-lived
+    token: when it is absent or does not decrypt, review-pr refuses
+    (`review_token_unavailable`) rather than mount the credentials file. A
+    detached host process waits for the container (`docker wait`) and
+    releases the `pr-<N>` lease only when the wait returns 0 or the runtime
+    shows the container exited or gone ("no such", any case); on another
+    wait error the lease stays and TTL reclaim is the backstop. That process
+    is handed the runtime binary (docker or podman), since it does not
+    inherit the dispatch script's `docker()` shim;
+  - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
+    messages) and is mounted read-only, and there are no Go cache volumes;
+  - its input is `/review-input/` (read-only, fetched by the host): `pr.diff`
+    (merge base to head) and the base and head copy of each changed manifest;
+  - egress reaches only `api.anthropic.com`: `CFGMS_REVIEW_EGRESS=model-only`
+    makes `review-entrypoint.sh` start the firewall with
+    `devcontainer/dnsmasq-allowlist-model-only.conf` as its base and
+    `devcontainer/dnsmasq-allowlist-model-only.d/` as its fragment folder, so
+    only `api.anthropic.com` resolves (no GitHub, Go proxy, registry,
+    `sentry.io` or `claude.ai`). Still as root, it checks that `github.com`
+    does not resolve, then replaces the blanket tcp/443 ACCEPT with one
+    ACCEPT per address `api.anthropic.com` resolves to at start, so 443 to a
+    literal IP is blocked. If those addresses change during a run, the review
+    fails and counts as no verdict. DNS to 9.9.9.9 is allowed only for
+    dnsmasq's own uid (read with ps at start; `nobody` in the image), so no
+    other process can tunnel data out through DNS, and IPv6 output must be
+    dropped by ip6tables or IPv6 disabled, else the container refuses to
+    start. Claude's nonessential traffic, error
+    reporting and telemetry are off; measured with Claude Code 2.1.334 in
+    token mode through a logging proxy, it then contacts only
+    `api.anthropic.com`. All of this is in the mounted `review-entrypoint.sh`
+    and uses iptables, dig and dnsmasq, which the image already has. The
+    build-inputs staleness gate rebuilds the image on the next launch
+    because `devcontainer/` changed, but nothing here depends on that
+    rebuild;
+  - claude gets only the Read, Grep, Glob and Write tools (`--tools`), with
+    Bash, WebFetch, WebSearch, NotebookEdit and sub agents also denied and no
+    MCP server (`--strict-mcp-config`). It runs with `--restricted
+    --permission-mode acceptEdits --permission-prompts none`, never
+    `--dangerously-skip-permissions`: the file tools reach only `/workspace`
+    (the prompt alone), `/review-input` and `/review-verdict`, user and
+    project settings files are ignored, and anything that would need a
+    prompt is denied. So it cannot plant a `.pth` file, a `~/.claude` hook or
+    a skill for a later step: a real run in the image wrote the verdict and
+    was refused writes to `~/.local`, `~/.claude` and `/tmp`. The token
+    never sits in a lasting process environment: the root part takes it
+    out of the environment before dnsmasq starts and hands it over as a
+    0400 file in a 0700 folder of `agent`'s; the agent part reads it into
+    an unexported shell variable, deletes the file, and only the claude
+    process gets it. A real run found no process whose
+    `/proc/<pid>/environ` held it after claude exited. Every python after
+    the session runs with `-I`;
+  - the prompt forbids reading the PR title, body, commits and comments
+    (upstream text), running a package manager or a build, and any network
+    fetch. It judges only the diff: downgrades, added or removed packages,
+    major jumps, a manifest and lock file that disagree.
+  Required checks and the merge queue apply as for every PR.
 - **product code**: anything else (code, `scripts/`, workflows, `Makefile`,
-  `go.mod`, top-level files). Refused
+  `go.mod` next to any other path, top-level files). Refused
   (`REVIEW_REFUSED:<PR>:no_story_product_code`); it needs an issue.
 
 Before a container starts, review-pr refuses a no-story PR that is a draft,
@@ -103,13 +169,90 @@ class. A moved tooling pointer is checked in code, by review-pr and again by
 at the base and the head, the tooling repository from `.gitmodules` on the
 base; the new commit must be on `main` (`tooling_pointer_not_on_main`) and
 come after the old one (`tooling_pointer_not_forward`). The reviewer then gets
-the no-story prompt: the PR title and body are the specification, the
+the no-story prompt (class dependency has its own; see "Dependabot pull
+requests"): the PR title and body are the specification, the
 repository rules apply, and the required checks must be green. Its verdict
 names the commit it judged (`Reviewed head: <sha>`); an enqueue names that
 commit too (`po-act.sh enqueue <PR> --head <sha>`, else
 `no_story_pr_needs_reviewed_head`). Enqueue checks the class again at that
 head and refuses an approval-class PR without a valid release
 (`ENQUEUE_REFUSED:<PR>:no_story_needs_human_release (<path>)`).
+
+### Dependabot pull requests
+
+The author gate (`agent-dispatch.sh _check_author_permission`, used by
+`check-pr-author`, review-pr, the fix launch and the branch gate) trusts
+push/maintain/admin collaborators, a PR released with `human-reviewed:ok`,
+and a Dependabot PR that passes the deterministic gate,
+`scripts/dependabot_gate.py`. It is one definition: `_dependabot_pr_trusted`
+runs it, and `po-cycle-preflight.py` imports it. Every check must hold, and
+any lookup, parse or tool error refuses:
+
+1. **Author:** REST login `dependabot[bot]`, user id 49699333, type `Bot`
+   (gh shows it as `app/dependabot`).
+2. **Repository:** the head is a `dependabot/` branch of cfg-is/cfgms (not a
+   fork), and the base repository is cfg-is/cfgms.
+3. **Pushes:** the branch's push history
+   (`GET repos/cfg-is/cfgms/activity?ref=refs/heads/<branch>`, every page)
+   is not empty and starts at the `branch_creation` (else it may be cut
+   short). It is one chain: each event's `before` is the next older event's
+   `after` (a creation's `before` is all zeros), and timestamps never go up
+   down the list. Every `push`, `force_push` and `branch_creation` has actor
+   `dependabot[bot]` with id 49699333. A `branch_deletion` may only be
+   followed by a new `branch_creation`; any other activity type refuses. The
+   newest event is a push whose `after` is the head. Commit author and
+   committer ids come from emails and can be forged, and anyone with the
+   token could push an old genuine Dependabot commit back onto the branch;
+   who pushed cannot be forged. A push ruleset on `refs/heads/dependabot/**`
+   that lets only Dependabot push would be a stronger second layer. That is
+   a repository setting for the founder, not set here.
+4. **Commits:** every commit in `pulls/<n>/commits` has author id 49699333,
+   committer id 19864447 (web-flow) and a verified signature. The list must
+   be whole: its length equals the PR's `commits`, at most 250.
+5. **Files:** every changed file is `modified`; an added, removed, renamed or
+   copied file refuses. Each has basename `go.mod`, `go.sum`, `package.json`
+   or `package-lock.json`. The list must be whole (equal to
+   `changed_files`, at most 3000). At the head each file is a regular file
+   by its git tree mode (100644/100755), not a symlink or gitlink.
+6. **Content, merge base against head:**
+   - `package.json`: only the version strings of packages that already exist
+     in `dependencies`, `devDependencies`, `optionalDependencies` or
+     `peerDependencies` may change. The new value is `^x.y.z`, `~x.y.z` or
+     `x.y.z` (optional `-prerelease`); a dist-tag such as `latest` or any
+     other range form refuses, and so does a version below the old one's
+     lowest. Duplicate keys refuse.
+   - `package-lock.json`: every package entry other than the root has
+     `resolved` equal to
+     `https://registry.npmjs.org/<name>/-/<basename>-<version>.tgz` (name
+     from the entry's `name`, else the path after the last `node_modules/`;
+     the basename of `@scope/pkg` is `pkg`) and an `integrity` starting
+     `sha512-`; no `link` entry.
+   - `go.mod`: in `go mod edit -json` only Require, Go and Toolchain may
+     differ. Require keeps the same module paths (a new one refuses, also as
+     `// indirect`), no version goes down (semver order, pseudo-versions
+     included), and the only comment allowed is `// indirect`. Because go 1.23
+     to 1.25 leave `godebug` out of that JSON (1.26 and later emit it), the text of every directive other than
+     require, go and toolchain must also be equal.
+   - `go.sum`: no content check.
+   - The go binary is `CFGMS_GO`, else `/usr/local/go/bin/go`, else `go` on
+     PATH, and its `go env GOVERSION` must be go1.24 or later (an older go
+     cannot parse `tool` or `godebug` lines); otherwise the gate refuses.
+7. **Head:** the head equals the caller's head when one is given, and it does
+   not move while the gate reads.
+
+A Dependabot PR is always a no-story PR of class dependency. Its body and
+closing references are upstream text, so review-pr reads no story or item
+from them. `po-act.sh enqueue` refuses a story argument
+(`dependabot_pr_takes_no_story`) and a Dependabot PR of any other class
+(`dependabot_pr_not_dependency_class`). The preflight gives it no story
+number.
+
+Comment authors are checked without a PR number, so a Dependabot comment is
+never a trusted review comment. The preflight runs the gate for each PR whose
+GraphQL fields look like a Dependabot PR (author, branch, MODIFIED manifests)
+before it builds the summaries. The FSM supervisor's own author check is
+unchanged: it refuses a Dependabot PR for a fix or a conflict run
+(`untrusted_author`).
 
 ### Two clean reviews (class claude_dir)
 

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host records of agent review runs, for a no-story PR of class claude_dir.
+"""Host records of agent review runs, for a no-story PR of class claude_dir or dependency.
 
 Agents and people share one GitHub account, so a PASS comment or a label on
 the PR proves nothing: every agent container holds the token that wrote it.
@@ -9,7 +9,7 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
 
   <base>/pending/<run_id>.json  written by the host when `agent-dispatch.sh
                                 review-pr` starts a review container for a
-                                claude_dir PR: {"repo", "pr", "head",
+                                claude_dir or dependency PR: {"repo", "pr", "head",
                                 "run_id", "started_at"}.
   <base>/outbox/<run_id>/       made by the host at the same time and mounted
                                 read-write into THAT review container only

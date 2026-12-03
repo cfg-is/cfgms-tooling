@@ -363,5 +363,40 @@ class Check(unittest.TestCase):
         self.assertEqual(self.run_check(1, [self.row("docs/a.md", status="removed")], tree)[0], "auto docs/a.md")
 
 
+class Dependency(unittest.TestCase):
+    """dependency: every path is a go.mod, go.sum, package.json or
+    package-lock.json outside docs/ and .claude/ (the author rule is checked
+    by review-pr and enqueue, not here)."""
+
+    def test_manifest_only_is_dependency(self):
+        self.assertEqual(nsc.classify(["web/package-lock.json"]), (nsc.DEPENDENCY, "web/package-lock.json"))
+        self.assertEqual(nsc.classify(["go.sum", "go.mod", "web/package.json"]), (nsc.DEPENDENCY, "go.mod"))
+
+    def test_a_manifest_next_to_any_other_path_is_product_code(self):
+        self.assertEqual(nsc.classify(["go.mod", "pkg/x.go"]), (nsc.PRODUCT, "go.mod"))
+        self.assertEqual(nsc.classify(["go.sum", ".github/workflows/ci.yml"]), (nsc.PRODUCT, ".github/workflows/ci.yml"))
+        self.assertEqual(nsc.classify(["go.mod", "docs/a.md"]), (nsc.PRODUCT, "go.mod"))
+        self.assertEqual(nsc.classify(["go.mod", ".claude/agents/x.md"]), (nsc.PRODUCT, "go.mod"))
+
+    def test_look_alikes_are_not_manifests(self):
+        for p in ("go.mod.bak", "web/package-lock.json.orig", "Go.mod", "x/go.sum/y", "/go.mod", "../go.mod"):
+            self.assertEqual(nsc.classify([p])[0], nsc.PRODUCT, p)
+        # under docs/ or .claude/ the path keeps that tree's class
+        self.assertEqual(nsc.classify(["docs/package.json"])[0], nsc.AUTO)
+        self.assertEqual(nsc.classify([".claude/package.json"])[0], nsc.APPROVAL)
+
+    def test_check_counts_the_old_name_of_a_rename(self):
+        tree = '{"truncated": false, "tree": [{"path": ".claude/tooling", "mode": "160000"}]}'
+        row = json.dumps({"filename": "go.mod", "previous_filename": "pkg/x.go", "status": "renamed"})
+        self.assertEqual(nsc.check("1", [tree, row], fetch=lambda p, s: None)[0], "product_code go.mod")
+        row = json.dumps({"filename": "web/package-lock.json", "previous_filename": None, "status": "modified"})
+        self.assertEqual(nsc.check("1", [tree, row], fetch=lambda p, s: None),
+                         ["dependency web/package-lock.json", "tooling=no"])
+
+    def test_command_line(self):
+        r = subprocess.run([sys.executable, PATH], input="go.mod\ngo.sum\n", capture_output=True, text=True)
+        self.assertEqual(r.stdout.strip(), "dependency go.mod")
+
+
 if __name__ == "__main__":
     unittest.main()

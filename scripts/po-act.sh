@@ -54,8 +54,19 @@
 #                                   intent, docs/development/) also
 #                                   needs a release of that
 #                                   head by an account other than this token's
-#                                   (no_story_needs_human_release); product code:
-#                                   no_story_product_code; a moved tooling pointer
+#                                   (no_story_needs_human_release); class dependency
+#                                   (only go.mod, go.sum, package.json,
+#                                   package-lock.json files) merges only from the
+#                                   Dependabot app (dependabot_gate.py through
+#                                   _dependabot_pr_trusted, at that head; else
+#                                   no_story_product_code), never with a STORY
+#                                   (dependabot_pr_takes_no_story) nor as another
+#                                   class (dependabot_pr_not_dependency_class),
+#                                   after ONE clean
+#                                   recorded review run of that head and no FAIL
+#                                   (dependency_needs_one_clean_review (have N at
+#                                   <sha7>), dependency_review_records_unknown);
+#                                   product code: no_story_product_code; a moved tooling pointer
 #                                   is checked as in review-pr (tooling_pointer_*).
 #                                   Add PR to merge queue. If STORY is given,
 #                                   prepends "Fixes #STORY" to the PR body when
@@ -1938,7 +1949,23 @@ except Exception: print('')" 2>/dev/null || echo "")
     # refused. Its class (no_story_class.py) is checked below, at the head.
     # A failed body or closing-reference read counts as "no story".
     enqueue_no_story=false
-    if [ -z "$story" ]; then
+    # A Dependabot PR merges only as a no-story PR of class dependency: never
+    # with a story argument, and no story is read from its body (upstream
+    # text) or its closing references. A failed author read refuses.
+    if ! enqueue_author=$(gh pr view "$pr" --repo "$REPO" --json author --jq '.author.login // ""' 2>/dev/null) \
+       || [ -z "$enqueue_author" ]; then
+      echo "ENQUEUE_REFUSED:${pr}:author_unknown"
+      exit 3
+    fi
+    enqueue_dependabot=false
+    if _is_dependabot_login "$enqueue_author"; then
+      enqueue_dependabot=true
+      if [ -n "$story" ]; then
+        echo "ENQUEUE_REFUSED:${pr}:dependabot_pr_takes_no_story (enqueue <PR> --head <sha>)"
+        exit 3
+      fi
+      enqueue_no_story=true
+    elif [ -z "$story" ]; then
       enqueue_body=$(gh pr view "$pr" --repo "$REPO" --json body --jq .body 2>/dev/null || echo "")
       if [[ "$(resolve_pr_story_or_item "$enqueue_branch" "$enqueue_body")" == "REFUSED:no_story_link" ]]; then
         enqueue_closing=$(_closing_issue_numbers "$pr" || true)
@@ -2003,7 +2030,9 @@ except Exception: print('')" 2>/dev/null || echo "")
     # docs/development/): a person must have released this head
     # (human-reviewed:ok by a push+ collaborator who approved it). A person's
     # release also stands against an agent FAIL: for approval enqueue reads
-    # no verdict.
+    # no verdict. dependency (only dependency manifests): the Dependabot
+    # app's PR at this head (_dependabot_pr_trusted), else product code; then
+    # one clean recorded review run of this head and no FAIL.
     if $enqueue_no_story; then
       # The first line only (no `| head`: under pipefail its early close kills the script).
       enqueue_check=$(_no_story_files_check "$pr" "$head_sha")
@@ -2011,6 +2040,10 @@ except Exception: print('')" 2>/dev/null || echo "")
       enqueue_adr=$(_adr_guard "$enqueue_branch" "$enqueue_adr_touches" true "$enqueue_class")
       if [[ "$enqueue_adr" != "ok" ]]; then
         echo "ENQUEUE_REFUSED:${pr}:${enqueue_adr}"
+        exit 3
+      fi
+      if $enqueue_dependabot && [[ "$enqueue_class" != "dependency "* ]]; then
+        echo "ENQUEUE_REFUSED:${pr}:dependabot_pr_not_dependency_class (${enqueue_class})"
         exit 3
       fi
       case "$enqueue_class" in
@@ -2030,6 +2063,21 @@ except Exception: print('')" 2>/dev/null || echo "")
           fi
           if (( enqueue_pass < 2 )); then
             echo "ENQUEUE_REFUSED:${pr}:claude_dir_needs_two_clean_reviews (have ${enqueue_pass} at ${head_sha:0:7})"
+            exit 3
+          fi
+          ;;
+        "dependency "*)
+          if ! _dependabot_pr_trusted "$pr" "$head_sha"; then
+            echo "ENQUEUE_REFUSED:${pr}:no_story_product_code (${enqueue_class#dependency }): only the Dependabot app's manifest-only PR merges without an issue"
+            exit 3
+          fi
+          enqueue_reviews=$(_review_record_count "$pr" "$head_sha")
+          if [[ ! "$enqueue_reviews" =~ ^pass=([0-9]+)\ fail=([0-9]+)$ ]]; then
+            echo "ENQUEUE_REFUSED:${pr}:dependency_review_records_unknown (at ${head_sha:0:7})"
+            exit 3
+          fi
+          if [[ "${BASH_REMATCH[2]}" != "0" || "${BASH_REMATCH[1]}" -lt 1 ]]; then
+            echo "ENQUEUE_REFUSED:${pr}:dependency_needs_one_clean_review (have ${BASH_REMATCH[1]} at ${head_sha:0:7}, ${BASH_REMATCH[2]} FAILED)"
             exit 3
           fi
           ;;
