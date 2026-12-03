@@ -629,29 +629,35 @@ def read_meminfo():
             mt = None
     return mt, ma, problem
 
-_TS = re.compile(r"^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?"
-                 r"\s*(Z|[+-]\d{2}:?\d{2})")
+# The whole value must match, as in the shell twin's regex: no leading space,
+# nothing after the zone name but white space (Go's monotonic " m=+0.5" suffix
+# is refused there too).
+_TS = re.compile(r"([0-9]{4})-([0-9]{2})-([0-9]{2})[T ]([0-9]{2}):([0-9]{2}):([0-9]{2})(?:\.([0-9]+))?"
+                 r"\s*(Z|[+-][0-9]{2}:?[0-9]{2})(?:\s+[A-Za-z+-][A-Za-z0-9+-]*)?\s*", re.ASCII)
 
 def parse_started(s):
     # docker: 2026-11-30T11:29:14.675678923Z (RFC 3339, nanoseconds)
     # podman: 2026-11-30 11:29:14.675678923 -0500 EST (Go time.Time String)
-    # Returns epoch seconds, or None (unreadable, or the zero time of a
-    # container that never started). The shell twin is container_time_epoch
+    # Returns epoch seconds, or None (unreadable, an impossible date, time or
+    # offset, a time before 1970 UTC, or the zero time of a container that
+    # never started). The shell twin is container_time_epoch
     # (lib/container-runtime.sh); keep the two accepting the same forms.
-    m = _TS.match((s or "").strip())
+    m = _TS.fullmatch(s or "")
     if not m: return None
     y, mo, d, h, mi, se, frac, tz = m.groups()
-    if int(y) < 1970: return None
+    y, mo, d, h, mi, se = int(y), int(mo), int(d), int(h), int(mi), int(se)
     import calendar
-    try:
-        t = calendar.timegm((int(y), int(mo), int(d), int(h), int(mi), int(se), 0, 0, 0))
-    except Exception:
-        return None
+    if y < 1970 or not 1 <= mo <= 12 or h > 23 or mi > 59 or se > 60: return None
+    if not 1 <= d <= calendar.monthrange(y, mo)[1]: return None
+    t = calendar.timegm((y, mo, d, h, mi, se, 0, 0, 0))
     t += float("0." + frac) if frac else 0.0
     if tz != "Z":
         sign = -1 if tz[0] == "+" else 1
         tz = tz[1:].replace(":", "")
-        t += sign * (int(tz[:2]) * 3600 + int(tz[2:]) * 60)
+        oh, om = int(tz[:2]), int(tz[2:])
+        if oh > 23 or om > 59: return None
+        t += sign * (oh * 3600 + om * 60)
+    if t < 0: return None
     return t
 
 def probe_warming():

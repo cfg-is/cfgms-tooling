@@ -14,6 +14,9 @@
 # Uses the _test-revoke-creds hidden subcommand added in Issue #2124, and the
 # CFGMS_TEST_MOCK_TIER1_DIR file-based mock facility.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 DISPATCH="${SCRIPT_DIR}/../agent-dispatch.sh"

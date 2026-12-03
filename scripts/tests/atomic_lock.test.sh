@@ -2,6 +2,9 @@
 # atomic_lock.test.sh — atomic_lock_try admits exactly one winner per race
 # (Issue #5708). Runs on Ubuntu 26.04 CI, where `mkdir` is not atomic.
 set -u
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=../lib/atomic-lock.sh
 source "${HERE}/../lib/atomic-lock.sh"

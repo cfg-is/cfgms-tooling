@@ -17,6 +17,9 @@
 #
 # Run: bash scripts/tests/capacity_memory.test.sh
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 export CFGMS_NO_TSS_REEXEC=1
 export CFGMS_TEST_SEAMS=1   # the clock, meminfo and running-count seams need it
 
@@ -247,7 +250,7 @@ for rt in docker podman; do
   check "M7b $rt: the run of a running FSM container reserves nothing" \
     "$(field "$j" running memory.warming_runs)" "(1, 0)"
   check_contains "M7b $rt: run_id read through the .Config.Labels inspect" \
-    "$(cat "$FAKE_STATE/calls")" "$rt inspect --format {{.Name}}"
+    "$(cat "$FAKE_STATE/calls")" "$rt inspect --type container --format {{.Name}}"
   : > "$FAKE_STATE/labels"            # the same container without the label
   j="$(cap_json CFGMS_CONTAINER_RUNTIME="$rt")"
   check "M7b $rt: without the run_id label the run reserves a slot too" \

@@ -11,6 +11,9 @@
 # and the CFGMS_TSS_REEXEC variable; with SG_RUN=1 it runs the command, as the
 # real one does.
 set -euo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 PO_ACT="${SCRIPT_DIR}/../po-act.sh"

@@ -179,7 +179,8 @@ class TestRunArgs(Case):
             '#!/bin/sh\necho "NAME $*" >> "LOG"\n'
             'case "$1" in\n'
             '  ps) echo id-a; echo id-b ;;\n'
-            '  inspect) case "$3" in\n'
+            '  inspect) [ "$2 $3 $4" = "--type container --format" ] || exit 126\n'
+            '    case "$5" in\n'
             '    *".Config.Labels \\"run_id\\""*) printf "SLASHa\\trun-1\\nSLASHb\\t\\n" ;;\n'
             '    *) echo "template error" >&2; exit 125 ;; esac ;;\n'
             'esac\n')
@@ -196,7 +197,9 @@ class TestRunArgs(Case):
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertEqual(p.stdout, "a\trun-1\nb\t\n")
             self.assertEqual(self.calls()[0], f"{rt} ps -q --filter label=cfg-agent=true")
-            self.assertTrue(self.calls()[1].startswith(f"{rt} inspect --format"), self.calls())
+            # --type container: an id never resolves to an image or volume.
+            self.assertTrue(self.calls()[1].startswith(f"{rt} inspect --type container --format"),
+                            self.calls())
             self.assertTrue(self.calls()[1].endswith(" id-a id-b"), self.calls())
 
     def test_container_label_rows_no_containers_and_bad_label(self):
@@ -221,7 +224,8 @@ class TestRunArgs(Case):
             '    *" -q"*) echo id-a; echo id-b ;;\n'
             '    *"{{.Names}}"*) printf "a\\tUp 5 minutes\\nb\\tUp 2 hours\\n" ;;\n'
             '    *) echo "template error" >&2; exit 125 ;; esac ;;\n'
-            '  inspect) case "$3" in\n'
+            '  inspect) [ "$2 $3 $4" = "--type container --format" ] || exit 126\n'
+            '    case "$5" in\n'
             '    *".Label "*|*"index .Labels"*) echo "template error" >&2; exit 125 ;;\n'
             '    *".Config.Labels"*) printf "SLASHa\\t7\\tissue\\tfeature/x\\t\\nSLASHb\\t\\tpr-fix\\t\\t12\\n" ;;\n'
             '    *) echo "template error" >&2; exit 125 ;; esac ;;\n'
@@ -283,15 +287,49 @@ class TestRunArgs(Case):
         "", "garbage", "2026-12-02", "2026-13-02T00:00:00Z",
         "2026-12-02T20:59:40",               # no zone: ambiguous
         "2026-12-02T20:59:40Z; id",
+        # Impossible dates, times and offsets, and times before 1970 in UTC.
+        "2026-04-31T00:00:00Z", "2026-02-29T00:00:00Z", "1900-02-29 00:00:00 +0000 UTC",
+        "2026-02-30 00:00:00 +0000 UTC", "2026-12-00T00:00:00Z", "2026-12-32T00:00:00Z",
+        "2026-12-02T24:00:00Z", "2026-12-02T23:60:00Z", "2026-12-02T23:59:61Z",
+        "2026-12-02T20:59:40+01:60", "2026-12-02 20:59:40 +0099 X", "2026-12-02T20:59:40+24:00",
+        "1970-01-01T00:30:00+01:00", "1970-01-01 00:00:00 +0001 +0001",
+        # Not the whole value: leading space, Go's monotonic clock suffix.
+        " 2026-12-02T20:59:40Z", "2026-12-02 21:59:40.031239582 +0100 CET m=+0.012345",
+    )
+    # Valid edge cases both twins accept: leap days, a leap second, the epoch.
+    EDGE_TIMES = (
+        ("leap day 2024", "2024-02-29T12:00:00Z", 1709208000),
+        ("leap day 2000 (century divisible by 400)", "2000-02-29T00:00:00Z", 951782400),
+        ("leap second", "2016-12-31T23:59:60Z", 1483228800),
+        ("the epoch through an offset", "1970-01-01T01:00:00+01:00", 0),
+        ("trailing white space", "2026-12-02 21:59:40 +0100 CET \n", 1796245180),
     )
 
     def test_container_time_epoch_reads_both_runtimes(self):
-        for desc, s, want in self.TIME_SAMPLES:
+        for desc, s, want in self.TIME_SAMPLES + self.EDGE_TIMES:
             p = self.shell(f"container_time_epoch '{s}'")
             self.assertEqual((p.returncode, p.stdout), (0, f"{want}\n"), desc)
         for s in self.UNREADABLE_TIMES:
             p = self.shell(f"container_time_epoch '{s}' || echo rc=$?")
             self.assertEqual(p.stdout, "rc=1\n", s)
+
+    def _capacity_parse_started(self):
+        # The capacity probe's Python parse_started lives inside a heredoc in
+        # agent-dispatch.sh; run that exact source.
+        src = (TESTS.parent / "agent-dispatch.sh").read_text()
+        start, end = src.index("\n_TS = re.compile"), src.index("\ndef probe_warming")
+        ns = {}
+        exec("import re\n" + src[start:end], ns)  # noqa: S102 -- our own source
+        return ns["parse_started"]
+
+    def test_capacity_parse_started_accepts_what_the_shell_twin_accepts(self):
+        parse_started = self._capacity_parse_started()
+        for desc, s, want in self.TIME_SAMPLES + self.EDGE_TIMES:
+            got = parse_started(s)
+            self.assertIsNotNone(got, desc)
+            self.assertEqual(int(got), want, desc)
+        for s in self.UNREADABLE_TIMES:
+            self.assertIsNone(parse_started(s), repr(s))
 
     def test_no_script_uses_the_docker_only_label_template(self):
         # `ps --format '{{.Label "x"}}'` fails under podman; callers hid the
