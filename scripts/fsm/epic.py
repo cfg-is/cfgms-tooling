@@ -491,7 +491,8 @@ class EpicSupervisor(sup.Supervisor):
             if not ok:
                 error = (getattr(self.svc.board, "last_error", "") or "") if item else "no item id"
         except Exception as exc:
-            error = f"{type(exc).__name__}: {str(exc)[:300]}"
+            text = " ".join("".join(c if c.isprintable() else " " for c in str(exc)).split())
+            error = f"{type(exc).__name__}: {text[:300]}"
         if ok:
             self.run.append("note", board_status=status, ok=ok)
         else:

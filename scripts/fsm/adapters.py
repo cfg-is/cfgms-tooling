@@ -353,6 +353,12 @@ class GhCLI:
         return out
 
 
+def one_line(text):
+    """`text` on one line for a log: control characters (newlines, ESC, ...)
+    become spaces and runs of whitespace collapse to one space."""
+    return " ".join("".join(c if c.isprintable() else " " for c in str(text)).split())
+
+
 def script_timeout(default):
     """Seconds one project-queue.sh or pipeline-helper.sh call may take:
     `default`, or CFGMS_FSM_SCRIPT_TIMEOUT_SECS when it is a whole number
@@ -383,7 +389,7 @@ class Board:
             return True
         text = (proc.stderr or b"").decode("utf-8", "replace").strip() or \
             (proc.stdout or b"").decode("utf-8", "replace").strip()
-        text = " ".join(text.split())[-300:]
+        text = one_line(text)[-300:]
         self.last_error = f"{args[0]} exited {proc.returncode}" + (f": {text}" if text else "")
         return False
 
