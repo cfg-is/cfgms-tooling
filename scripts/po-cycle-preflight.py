@@ -652,11 +652,13 @@ def owner_draft_dependency_hold(body, fetch_issues=None, get_item=None):
 
 def _normalize_status_check_rollup(rollup):
     """Flatten GraphQL statusCheckRollup.contexts into the REST-shaped list
-    that ci_summary() expects: [{name, status, conclusion}, ...].
+    that ci_summary() expects: [{name, status, conclusion, ...}, ...].
 
-    StatusContext entries (legacy commit-status API) only carry {context,state},
-    so we map state→conclusion and treat status as COMPLETED (those endpoints
-    don't have a separate pending-vs-complete signal — state is terminal).
+    StatusContext entries (legacy commit-status API) carry {context, state,
+    createdAt}, so we map state→conclusion and treat status as COMPLETED (those
+    endpoints don't have a separate pending-vs-complete signal — state is
+    terminal). Timestamps, databaseId and workflowName are kept so ci_summary()
+    can count only the newest entry per check (_newest_rollup_entries).
     """
     if not rollup:
         return []
@@ -664,18 +666,105 @@ def _normalize_status_check_rollup(rollup):
     out = []
     for n in nodes:
         if "name" in n:
+            workflow = (((n.get("checkSuite") or {}).get("workflowRun") or {})
+                        .get("workflow") or {}).get("name")
             out.append({
+                "__typename": "CheckRun",
                 "name": n.get("name"),
                 "status": n.get("status"),
                 "conclusion": n.get("conclusion"),
+                "startedAt": n.get("startedAt"),
+                "completedAt": n.get("completedAt"),
+                "databaseId": n.get("databaseId"),
+                "workflowName": workflow,
             })
         elif "context" in n:
             out.append({
+                "__typename": "StatusContext",
                 "name": n.get("context"),
                 "status": "COMPLETED",
                 "conclusion": n.get("state"),
+                "startedAt": n.get("createdAt"),
             })
     return out
+
+
+# statusCheckRollup pagination. GraphQL returns at most 100 contexts a page.
+# A head whose workflows ran twice (close+reopen, a new event) carries every
+# check twice and passes 100 (cfgms PR #6652 had about 140), and the cut can
+# drop the newest copies, so ci_summary would score an old verdict. Only a PR
+# whose first page says hasNextPage costs extra calls: one per further page,
+# at most ROLLUP_MAX_EXTRA_PAGES_PER_PR per PR and
+# ROLLUP_EXTRA_PAGE_CALLS_PER_CYCLE per cycle. A rollup not read to the end
+# (a failed call, a budget hit, a malformed page) is marked incomplete, and an
+# incomplete rollup is scored pending, never green.
+ROLLUP_MAX_EXTRA_PAGES_PER_PR = 4
+ROLLUP_EXTRA_PAGE_CALLS_PER_CYCLE = 20
+
+_ROLLUP_PAGE_QUERY = """
+query($oid: GitObjectID!, $cursor: String!) {
+  repository(owner: "cfg-is", name: "cfgms") {
+    object(oid: $oid) {
+      ... on Commit {
+        statusCheckRollup {
+          contexts(first: 100, after: $cursor) {
+            pageInfo { hasNextPage endCursor }
+            nodes {
+              __typename
+              ... on CheckRun {
+                name status conclusion startedAt completedAt databaseId
+                checkSuite { workflowRun { workflow { name } } }
+              }
+              ... on StatusContext { context state createdAt }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+"""
+
+
+def _complete_rollup_contexts(rollup, commit_oid, budget):
+    """Read the remaining statusCheckRollup context pages of one commit.
+
+    Returns (rollup, complete). `rollup` carries every node read; `complete`
+    is False when more pages exist than were read. Pages are fetched by the
+    commit oid from the first page, so every page describes the same head.
+    `budget["calls_left"]` is the cycle's remaining page-call allowance.
+    """
+    if not rollup:
+        return rollup, True
+    contexts = rollup.get("contexts") or {}
+    page_info = contexts.get("pageInfo") or {}
+    if not page_info.get("hasNextPage"):
+        return rollup, True
+    nodes = list(contexts.get("nodes") or [])
+    cursor = page_info.get("endCursor")
+    complete = False
+    pages = 0
+    while cursor and commit_oid and pages < ROLLUP_MAX_EXTRA_PAGES_PER_PR and budget["calls_left"] > 0:
+        budget["calls_left"] -= 1
+        pages += 1
+        data = gh("api", "graphql", "-f", f"query={_ROLLUP_PAGE_QUERY}",
+                  "-f", f"oid={commit_oid}", "-f", f"cursor={cursor}", check=False)
+        try:
+            page = data["data"]["repository"]["object"]["statusCheckRollup"]["contexts"]
+            page_nodes = page["nodes"]
+            page_info = page.get("pageInfo") or {}
+        except (KeyError, TypeError):
+            break
+        if not isinstance(page_nodes, list):
+            break
+        nodes.extend(page_nodes)
+        if not page_info.get("hasNextPage"):
+            complete = True
+            break
+        cursor = page_info.get("endCursor")
+    merged = dict(rollup)
+    merged["contexts"] = {"nodes": nodes, "pageInfo": {"hasNextPage": not complete}}
+    return merged, complete
 
 
 def gh_graphql_pipeline_overview():
@@ -742,14 +831,19 @@ query {
         commits(last: 1) {
           nodes {
             commit {
+              oid
               committedDate
               statusCheckRollup {
                 state
                 contexts(first: 100) {
+                  pageInfo { hasNextPage endCursor }
                   nodes {
                     __typename
-                    ... on CheckRun { name status conclusion }
-                    ... on StatusContext { context state }
+                    ... on CheckRun {
+                      name status conclusion startedAt completedAt databaseId
+                      checkSuite { workflowRun { workflow { name } } }
+                    }
+                    ... on StatusContext { context state createdAt }
                   }
                 }
               }
@@ -792,16 +886,21 @@ query {
 
     story_pr_nodes = ((data.get("data") or {}).get("storyPRs") or {}).get("nodes") or []
     prs = []
+    rollup_budget = {"calls_left": ROLLUP_EXTRA_PAGE_CALLS_PER_CYCLE}
     for n in story_pr_nodes:
         if not n:
             continue
         commits_nodes = ((n.get("commits") or {}).get("nodes")) or []
         rollup = None
         latest_commit_date = None
+        rollup_incomplete = False
         if commits_nodes:
             latest_commit = (commits_nodes[0] or {}).get("commit") or {}
             rollup = latest_commit.get("statusCheckRollup")
             latest_commit_date = latest_commit.get("committedDate")
+            rollup, rollup_complete = _complete_rollup_contexts(
+                rollup, latest_commit.get("oid"), rollup_budget)
+            rollup_incomplete = not rollup_complete
         prs.append({
             "number": n.get("number"),
             "title": n.get("title", ""),
@@ -844,6 +943,10 @@ query {
             "timeline_items": ((n.get("timelineItems") or {}).get("nodes")) or [],
             "comments": ((n.get("comments") or {}).get("nodes")) or [],
             "statusCheckRollup": _normalize_status_check_rollup(rollup),
+            # True when the rollup has more contexts than could be read (a
+            # failed or over-budget page fetch): ci_summary scores it pending,
+            # never green, and the stuck-CI check skips it.
+            "statusCheckRollup_incomplete": rollup_incomplete,
             "latest_commit_date": latest_commit_date,
             # Server-bound head binding for the external-PR release check:
             # the current head SHA and the SHA each APPROVED review was
@@ -2994,12 +3097,87 @@ def parse_story(issue):
     }
 
 
-def ci_summary(checks):
-    """Summarize a PR's statusCheckRollup into pass/pending/fail counts + overall verdict."""
+def _rollup_bucket(c):
+    """'fail' | 'pending' | 'pass' | 'skipped' for one rollup entry, as ci_summary scores it."""
+    status = (c.get("status") or "").upper()
+    conclusion = (c.get("conclusion") or "").upper()
+    if status in ("IN_PROGRESS", "QUEUED", "PENDING") or (not status and not conclusion):
+        return "pending"
+    if conclusion == "SUCCESS":
+        return "pass"
+    if conclusion in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"):
+        return "fail"
+    if conclusion in ("SKIPPED", "NEUTRAL"):
+        return "skipped"
+    return "pending"
+
+
+_BUCKET_SEVERITY = {"fail": 3, "pending": 2, "pass": 1, "skipped": 0}
+
+
+def _newest_rollup_entries(checks):
+    """Keep only the newest statusCheckRollup entry per check (PR #6652).
+
+    A head whose workflows ran again (close+reopen, a new event, a re-run
+    attempt) carries each check twice in the rollup: the old entry and the
+    new one. Only the newest says what the check reports now, so an older
+    FAILURE must not keep the PR red after a newer SUCCESS, and an older
+    SUCCESS must not hide a newer FAILURE or a newer run still in progress.
+
+    Key: a check run by (workflowName, name), a status context by its context
+    name. The workflow name keeps same-named jobs of different workflows
+    (e.g. `changes`) apart; it is empty when the source does not carry it.
+    Newest: the latest startedAt, else completedAt. An entry with neither
+    that is still pending (queued, in progress) has not started, so it ranks
+    newest; a finished entry with neither ranks oldest, so a finished entry
+    of unknown age never hides a dated one. Ties break on the larger
+    databaseId.
+    Entries that still tie keep the worst verdict (fail > pending > pass >
+    skipped), so missing data can never turn a failure green.
+
+    Known limit: two jobs of one workflow with the same name in one run (one
+    skipped, one real) share a key, as they do for GitHub's own required
+    check; the later-started one wins.
+    """
+    far_future = datetime.max.replace(tzinfo=timezone.utc)
+    far_past = datetime.min.replace(tzinfo=timezone.utc)
+
+    def rank(c):
+        ts = _parse_iso8601(c.get("startedAt") or c.get("completedAt") or c.get("createdAt"))
+        if ts is None:
+            ts = far_future if _rollup_bucket(c) == "pending" else far_past
+        db_id = c.get("databaseId")
+        return (ts, db_id if isinstance(db_id, int) else -1)
+
+    groups = {}
+    for c in checks or []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("__typename") == "StatusContext" or ("context" in c and "name" not in c):
+            key = ("status", c.get("context") or c.get("name"))
+        else:
+            key = ("check", c.get("workflowName") or "", c.get("name"))
+        groups.setdefault(key, []).append(c)
+    out = []
+    for entries in groups.values():
+        top = max(rank(c) for c in entries)
+        newest = [c for c in entries if rank(c) == top]
+        out.append(max(newest, key=lambda c: _BUCKET_SEVERITY[_rollup_bucket(c)]))
+    return out
+
+
+def ci_summary(checks, incomplete=False):
+    """Summarize a PR's statusCheckRollup into pass/pending/fail counts + overall verdict.
+
+    Only the newest entry per check counts (_newest_rollup_entries).
+    `incomplete` marks a rollup not read to its last page: its overall is
+    pending whatever the read part says, because a newer copy of any check,
+    or a failure, may sit on a page that was not read.
+    """
     pass_count = pending_count = fail_count = skipped_count = 0
     pending_names = []
     failed_names = []
-    for c in checks or []:
+    for c in _newest_rollup_entries(checks):
         status = (c.get("status") or "").upper()
         conclusion = (c.get("conclusion") or "").upper()
         name = c.get("name", "?")
@@ -3030,7 +3208,12 @@ def ci_summary(checks):
     else:
         overall = "green"
 
+    if incomplete:
+        overall = "pending"
+        pending_names.append("(status check rollup incomplete: not every page was read)")
+
     return {
+        "incomplete": bool(incomplete),
         "pass": pass_count,
         "pending": pending_count,
         "fail": fail_count,
@@ -3062,6 +3245,33 @@ _ACTIVE_RUN_STATUSES = {"queued", "in_progress", "waiting", "requested", "pendin
 _RERUNNABLE_CONCLUSIONS = {"failure", "cancelled", "timed_out"}
 
 
+def _newest_run_per_workflow(runs):
+    """Keep only the newest workflow run per workflow on a head.
+
+    A head can carry several runs of one workflow: a close+reopen or a fresh
+    event starts a new run on the same SHA (PR #6652: CLA Check ended
+    startup_failure, then a later run on the same head succeeded). Only the
+    newest run says what that workflow reports now; an older run is history.
+    Runs are keyed by workflow_id, falling back to path, then name. Newest is
+    the latest created_at, ties broken by the larger id. A re-run attempt
+    (run_attempt > 1) keeps its run id and REST returns its latest attempt,
+    so attempts need no handling here. Runs with no key at all are kept.
+    """
+    newest = {}
+    unkeyed = []
+    floor = datetime.min.replace(tzinfo=timezone.utc)
+    for r in runs:
+        key = r.get("workflow_id") or r.get("path") or r.get("name")
+        if not key:
+            unkeyed.append(r)
+            continue
+        rank = (_parse_iso8601(r.get("created_at")) or floor, r.get("id") or 0)
+        held = newest.get(key)
+        if held is None or rank > held[0]:
+            newest[key] = (rank, r)
+    return [r for _, r in newest.values()] + unkeyed
+
+
 def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
     """Decide whether a PR whose CI rollup is `pending` is actually stuck.
 
@@ -3073,8 +3283,14 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
        "remedy": "rebase"|"rerun",
        "rerun_run_ids": [...], "runs": [names], "detail": str}
 
+    The startup_failure and re-run choices use only the newest run per
+    workflow (_newest_run_per_workflow): an older run superseded by a newer
+    run of the same workflow says nothing about what it reports now. The
+    active-run check and the last-activity time use every run, so an older
+    run still in progress keeps the PR in ordinary defer.
+
     Stuck when (Issue #5948):
-    - any run on the head ended `startup_failure` — its checks will never
+    - the newest run of any workflow on the head ended `startup_failure` — its checks will never
       report, so the PR would wait forever; or
     - no run on the head is queued/in progress and the newest run activity
       (or the head commit, when no run exists) is older than
@@ -3086,7 +3302,11 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
     """
     if (ci or {}).get("overall") != "pending" or runs is None:
         return None
-    runs = [r for r in runs if isinstance(r, dict)]
+    all_runs = [r for r in runs if isinstance(r, dict)]
+    # The newest run per workflow decides what a workflow reports now (the
+    # startup_failure and re-run choices). Whether CI is still moving is a
+    # question about every run: an older run still in progress is activity.
+    runs = _newest_run_per_workflow(all_runs)
 
     startup_failed = [r for r in runs if (r.get("conclusion") or "").lower() == "startup_failure"]
     if startup_failed:
@@ -3099,10 +3319,10 @@ def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
             "detail": f"workflow run(s) ended startup_failure on the head: {', '.join(names)}",
         }
 
-    if any((r.get("status") or "").lower() in _ACTIVE_RUN_STATUSES for r in runs):
+    if any((r.get("status") or "").lower() in _ACTIVE_RUN_STATUSES for r in all_runs):
         return None
 
-    stamps = [_parse_iso8601(r.get("updated_at") or r.get("created_at")) for r in runs]
+    stamps = [_parse_iso8601(r.get("updated_at") or r.get("created_at")) for r in all_runs]
     stamps = [s for s in stamps if s is not None]
     last_activity = max(stamps) if stamps else _parse_iso8601(latest_commit_date)
     if last_activity is None:
@@ -4810,7 +5030,8 @@ def _build_pr_summaries(prs):
             "merge_state_status": pr.get("mergeStateStatus"),
             "mergeable": pr.get("mergeable"),
             "auto_merge_enabled": pr.get("autoMergeRequest") is not None,
-            "ci_summary": ci_summary(pr.get("statusCheckRollup") or []),
+            "ci_summary": ci_summary(pr.get("statusCheckRollup") or [],
+                                     incomplete=pr.get("statusCheckRollup_incomplete", False)),
             # Issue #2589: merge-queue awareness.
             # eviction_count is pure (timeline + latest commit); queue_state and
             # failed_run_attempt are injected in main() (queue_state from the
@@ -5276,6 +5497,12 @@ def main():
     now = datetime.now(timezone.utc)
     for s in pr_summaries:
         if (s.get("ci_summary") or {}).get("overall") != "pending" or s["pr"] in queued_pr_numbers:
+            continue
+        if (s.get("ci_summary") or {}).get("incomplete"):
+            # pending only because the rollup could not be read to the end: no
+            # rebase or re-run on a partial view
+            degraded_reasons.append(
+                f"status check rollup for PR #{s['pr']} not fully read; CI scored pending, stuck-CI check skipped")
             continue
         runs = _head_workflow_runs(s.get("head_oid", ""))
         if runs is None:
