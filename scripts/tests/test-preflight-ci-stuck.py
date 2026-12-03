@@ -296,5 +296,135 @@ class TestClassifyCiStuck(unittest.TestCase):
         self.assertGreater(self.pf.CI_STALE_PENDING_MINUTES, 0)
 
 
+def _cr(name, conclusion, started, status="COMPLETED", workflow="Test Suite Validation",
+        db_id=None, completed=None):
+    """A CheckRun rollup entry with the fields `gh pr view --json
+    statusCheckRollup` returns (no id) plus databaseId when given (the
+    preflight's GraphQL query fetches it)."""
+    c = {"__typename": "CheckRun", "name": name, "status": status,
+         "conclusion": conclusion, "workflowName": workflow,
+         "startedAt": started, "completedAt": completed}
+    if db_id is not None:
+        c["databaseId"] = db_id
+    return c
+
+
+class TestCiSummaryNewestEntry(unittest.TestCase):
+    """ci_summary counts only the newest rollup entry per check (PR #6652)."""
+
+    OLD = "2026-12-03T00:19:57Z"
+    NEW = "2026-12-03T01:50:18Z"
+
+    def setUp(self):
+        self.pf = _load_preflight()
+
+    def test_older_failure_newer_success_is_green(self):
+        s = self.pf.ci_summary([
+            _cr("unit-tests-api", "FAILURE", self.OLD),
+            _cr("unit-tests-api", "SUCCESS", self.NEW),
+        ])
+        self.assertEqual(s["overall"], "green")
+        self.assertEqual((s["pass"], s["fail"]), (1, 0))
+
+    def test_newer_failure_after_older_success_is_red(self):
+        s = self.pf.ci_summary([
+            _cr("unit-tests-api", "SUCCESS", self.OLD),
+            _cr("unit-tests-api", "FAILURE", self.NEW),
+        ])
+        self.assertEqual(s["overall"], "red")
+        self.assertEqual(s["failed_checks"], ["unit-tests-api"])
+
+    def test_6652_shape_newer_run_in_progress_is_pending(self):
+        """#6652 after the reopen: old SUCCESS, new IN_PROGRESS (null conclusion)."""
+        s = self.pf.ci_summary([
+            _cr("unit-tests-api", "SUCCESS", self.OLD, completed="2026-12-03T00:29:27Z"),
+            _cr("unit-tests-api", "", self.NEW, status="IN_PROGRESS"),
+            _cr("CLA signature check", "SUCCESS", "2026-12-03T01:50:08Z", workflow="CLA Check"),
+        ])
+        self.assertEqual(s["overall"], "pending")
+        self.assertEqual(s["pending_checks"], ["unit-tests-api"])
+
+    def test_unstarted_entry_ranks_newest(self):
+        """A queued run has no startedAt yet; it must not lose to an older pass."""
+        s = self.pf.ci_summary([
+            _cr("unit-tests-api", "SUCCESS", self.OLD),
+            _cr("unit-tests-api", None, None, status="QUEUED"),
+        ])
+        self.assertEqual(s["overall"], "pending")
+
+    def test_completed_at_used_when_started_at_missing(self):
+        s = self.pf.ci_summary([
+            _cr("unit-tests-api", "FAILURE", None, completed=self.OLD),
+            _cr("unit-tests-api", "SUCCESS", None, completed=self.NEW),
+        ])
+        self.assertEqual(s["overall"], "green")
+
+    def test_same_start_tie_breaks_on_larger_database_id(self):
+        s = self.pf.ci_summary([
+            _cr("unit-tests-api", "SUCCESS", self.NEW, db_id=143941565872),
+            _cr("unit-tests-api", "FAILURE", self.NEW, db_id=143941565871),
+        ])
+        self.assertEqual(s["overall"], "green")
+        s = self.pf.ci_summary([
+            _cr("unit-tests-api", "SUCCESS", self.NEW, db_id=143941565871),
+            _cr("unit-tests-api", "FAILURE", self.NEW, db_id=143941565872),
+        ])
+        self.assertEqual(s["overall"], "red")
+
+    def test_full_tie_keeps_the_worst_verdict(self):
+        """No timestamp or id tells them apart: a failure must not go green."""
+        for order in (("SUCCESS", "FAILURE"), ("FAILURE", "SUCCESS")):
+            s = self.pf.ci_summary([
+                {"name": "unit-tests-api", "status": "COMPLETED", "conclusion": order[0]},
+                {"name": "unit-tests-api", "status": "COMPLETED", "conclusion": order[1]},
+            ])
+            self.assertEqual(s["overall"], "red", order)
+
+    def test_same_name_in_different_workflows_both_count(self):
+        """`changes` exists in two workflows on #6652; a newer pass in one
+        does not hide a failure in the other."""
+        s = self.pf.ci_summary([
+            _cr("changes", "FAILURE", self.OLD, workflow="Cross-Platform Build Validation (PR)"),
+            _cr("changes", "SUCCESS", self.NEW, workflow="Test Suite Validation"),
+        ])
+        self.assertEqual(s["overall"], "red")
+
+    def test_status_context_newest_by_created_at(self):
+        nodes = {"contexts": {"nodes": [
+            {"__typename": "StatusContext", "context": "ci/legacy", "state": "FAILURE",
+             "createdAt": self.OLD},
+            {"__typename": "StatusContext", "context": "ci/legacy", "state": "SUCCESS",
+             "createdAt": self.NEW},
+        ]}}
+        s = self.pf.ci_summary(self.pf._normalize_status_check_rollup(nodes))
+        self.assertEqual(s["overall"], "green")
+
+    def test_graphql_check_run_fields_reach_ci_summary(self):
+        """The preflight's GraphQL node shape (as returned for #6652) keeps
+        startedAt, databaseId and the workflow name through normalization."""
+        nodes = {"contexts": {"nodes": [
+            {"__typename": "CheckRun", "name": "unit-tests-api", "status": "COMPLETED",
+             "conclusion": "FAILURE", "startedAt": self.OLD,
+             "completedAt": "2026-12-03T00:29:27Z", "databaseId": 143898202835,
+             "checkSuite": {"workflowRun": {"workflow": {"name": "Test Suite Validation"}}}},
+            {"__typename": "CheckRun", "name": "unit-tests-api", "status": "COMPLETED",
+             "conclusion": "SUCCESS", "startedAt": self.NEW,
+             "completedAt": "2026-12-03T01:59:21Z", "databaseId": 143941565871,
+             "checkSuite": {"workflowRun": {"workflow": {"name": "Test Suite Validation"}}}},
+        ]}}
+        flat = self.pf._normalize_status_check_rollup(nodes)
+        self.assertEqual(flat[1]["databaseId"], 143941565871)
+        self.assertEqual(flat[1]["workflowName"], "Test Suite Validation")
+        self.assertEqual(self.pf.ci_summary(flat)["overall"], "green")
+
+    def test_graphql_query_requests_the_ranking_fields(self):
+        with open(PREFLIGHT_PATH) as f:
+            src = f.read()
+        for field in ("startedAt completedAt databaseId",
+                      "checkSuite { workflowRun { workflow { name } } }",
+                      "context state createdAt"):
+            self.assertIn(field, src)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

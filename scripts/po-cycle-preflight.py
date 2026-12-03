@@ -652,11 +652,13 @@ def owner_draft_dependency_hold(body, fetch_issues=None, get_item=None):
 
 def _normalize_status_check_rollup(rollup):
     """Flatten GraphQL statusCheckRollup.contexts into the REST-shaped list
-    that ci_summary() expects: [{name, status, conclusion}, ...].
+    that ci_summary() expects: [{name, status, conclusion, ...}, ...].
 
-    StatusContext entries (legacy commit-status API) only carry {context,state},
-    so we map state→conclusion and treat status as COMPLETED (those endpoints
-    don't have a separate pending-vs-complete signal — state is terminal).
+    StatusContext entries (legacy commit-status API) carry {context, state,
+    createdAt}, so we map state→conclusion and treat status as COMPLETED (those
+    endpoints don't have a separate pending-vs-complete signal — state is
+    terminal). Timestamps, databaseId and workflowName are kept so ci_summary()
+    can count only the newest entry per check (_newest_rollup_entries).
     """
     if not rollup:
         return []
@@ -664,16 +666,25 @@ def _normalize_status_check_rollup(rollup):
     out = []
     for n in nodes:
         if "name" in n:
+            workflow = (((n.get("checkSuite") or {}).get("workflowRun") or {})
+                        .get("workflow") or {}).get("name")
             out.append({
+                "__typename": "CheckRun",
                 "name": n.get("name"),
                 "status": n.get("status"),
                 "conclusion": n.get("conclusion"),
+                "startedAt": n.get("startedAt"),
+                "completedAt": n.get("completedAt"),
+                "databaseId": n.get("databaseId"),
+                "workflowName": workflow,
             })
         elif "context" in n:
             out.append({
+                "__typename": "StatusContext",
                 "name": n.get("context"),
                 "status": "COMPLETED",
                 "conclusion": n.get("state"),
+                "startedAt": n.get("createdAt"),
             })
     return out
 
@@ -748,8 +759,11 @@ query {
                 contexts(first: 100) {
                   nodes {
                     __typename
-                    ... on CheckRun { name status conclusion }
-                    ... on StatusContext { context state }
+                    ... on CheckRun {
+                      name status conclusion startedAt completedAt databaseId
+                      checkSuite { workflowRun { workflow { name } } }
+                    }
+                    ... on StatusContext { context state createdAt }
                   }
                 }
               }
@@ -2994,12 +3008,78 @@ def parse_story(issue):
     }
 
 
+def _rollup_bucket(c):
+    """'fail' | 'pending' | 'pass' | 'skipped' for one rollup entry, as ci_summary scores it."""
+    status = (c.get("status") or "").upper()
+    conclusion = (c.get("conclusion") or "").upper()
+    if status in ("IN_PROGRESS", "QUEUED", "PENDING") or (not status and not conclusion):
+        return "pending"
+    if conclusion == "SUCCESS":
+        return "pass"
+    if conclusion in ("FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED"):
+        return "fail"
+    if conclusion in ("SKIPPED", "NEUTRAL"):
+        return "skipped"
+    return "pending"
+
+
+_BUCKET_SEVERITY = {"fail": 3, "pending": 2, "pass": 1, "skipped": 0}
+
+
+def _newest_rollup_entries(checks):
+    """Keep only the newest statusCheckRollup entry per check (PR #6652).
+
+    A head whose workflows ran again (close+reopen, a new event, a re-run
+    attempt) carries each check twice in the rollup: the old entry and the
+    new one. Only the newest says what the check reports now, so an older
+    FAILURE must not keep the PR red after a newer SUCCESS, and an older
+    SUCCESS must not hide a newer FAILURE or a newer run still in progress.
+
+    Key: a check run by (workflowName, name), a status context by its context
+    name. The workflow name keeps same-named jobs of different workflows
+    (e.g. `changes`) apart; it is empty when the source does not carry it.
+    Newest: the latest startedAt, else completedAt; an entry with neither has
+    not started, so it ranks newest. Ties break on the larger databaseId.
+    Entries that still tie keep the worst verdict (fail > pending > pass >
+    skipped), so missing data can never turn a failure green.
+
+    Known limit: two jobs of one workflow with the same name in one run (one
+    skipped, one real) share a key, as they do for GitHub's own required
+    check; the later-started one wins.
+    """
+    far_future = datetime.max.replace(tzinfo=timezone.utc)
+
+    def rank(c):
+        ts = _parse_iso8601(c.get("startedAt") or c.get("completedAt") or c.get("createdAt"))
+        db_id = c.get("databaseId")
+        return (ts or far_future, db_id if isinstance(db_id, int) else -1)
+
+    groups = {}
+    for c in checks or []:
+        if not isinstance(c, dict):
+            continue
+        if c.get("__typename") == "StatusContext" or ("context" in c and "name" not in c):
+            key = ("status", c.get("context") or c.get("name"))
+        else:
+            key = ("check", c.get("workflowName") or "", c.get("name"))
+        groups.setdefault(key, []).append(c)
+    out = []
+    for entries in groups.values():
+        top = max(rank(c) for c in entries)
+        newest = [c for c in entries if rank(c) == top]
+        out.append(max(newest, key=lambda c: _BUCKET_SEVERITY[_rollup_bucket(c)]))
+    return out
+
+
 def ci_summary(checks):
-    """Summarize a PR's statusCheckRollup into pass/pending/fail counts + overall verdict."""
+    """Summarize a PR's statusCheckRollup into pass/pending/fail counts + overall verdict.
+
+    Only the newest entry per check counts (_newest_rollup_entries).
+    """
     pass_count = pending_count = fail_count = skipped_count = 0
     pending_names = []
     failed_names = []
-    for c in checks or []:
+    for c in _newest_rollup_entries(checks):
         status = (c.get("status") or "").upper()
         conclusion = (c.get("conclusion") or "").upper()
         name = c.get("name", "?")
