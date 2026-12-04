@@ -87,12 +87,15 @@
 #   adr-publish-sweep               Publish the ADR issues Reeve filed (README "ADR publish"). Reads the
 #                                   open issues by cfg-reeve[bot] (type Bot) with label `internal`
 #                                   (REST, pages of 100, at most 20); keeps those whose only label is
-#                                   `internal` and that the preflight holds as adr_publish_issue. For
+#                                   `internal` and that the preflight holds as adr_publish_issue (held
+#                                   with other labels: ADR_PUBLISH_SKIPPED:<N>:labels <names>). For
 #                                   each: a PR from cfg-is:adr/issue-<N> (any state) or that branch ->
 #                                   ADR_PUBLISH_EXISTS:<N>:pr:<pr>:<open|closed|merged>:<url> or
 #                                   ADR_PUBLISH_EXISTS:<N>:branch_no_pr:adr/issue-<N>. Else the read-only
-#                                   checks of adr_publish.py (issue_block, no clone); a refusal there ->
-#                                   ADR_PUBLISH_REFUSED:<N>:<reason> <detail> and takes no run. Else one
+#                                   checks of adr_publish.py (issue_block, check_develop_target; no
+#                                   clone); a refusal there -> ADR_PUBLISH_REFUSED:<N>:<reason> <detail>
+#                                   and takes no run (a crash: ADR_PUBLISH_ERROR:<N>:check_crashed
+#                                   <type>). Else one
 #                                   run of adr_publish.py <N> -> ADR_PUBLISHED:<N>:<url>,
 #                                   ADR_PUBLISH_EXISTS:<N>:<what> (no run spent),
 #                                   ADR_PUBLISH_REFUSED:<N>:<reason> <detail>,
@@ -2779,7 +2782,7 @@ except OSError as e:
       ADR_PY="${CFGMS_TEST_ADR_PUBLISH:-$(dirname "$0")/adr_publish.py}" \
       ADR_LIB="$(dirname "$0")/adr_publish.py" \
       python3 - <<'PYEOF'
-import importlib.util, json, os, re, signal, subprocess, sys
+import importlib.util, json, os, re, shutil, signal, subprocess, sys, tempfile
 
 
 def load(name, path):
@@ -2817,7 +2820,11 @@ RATE_LIMIT_EXIT = 75       # as lock-sweep: stop at the first rate-limit answer,
 # The rate-limit pattern of pipeline-helper.sh lock-sweep (check_rate_limit).
 RATE_LIMIT_RE = re.compile(r'rate.?limit|abuse|secondary rate|HTTP 429|retry-after', re.I)
 GH_TIMEOUT = 60
-PUBLISH_TIMEOUT = int(os.environ.get("CFGMS_TEST_ADR_PUBLISH_TIMEOUT") or 900)
+PUBLISH_TIMEOUT = 900
+_t = os.environ.get("CFGMS_TEST_ADR_PUBLISH_TIMEOUT", "")
+if re.fullmatch(r"[1-9][0-9]{0,5}", _t):   # anything else: the default
+    PUBLISH_TIMEOUT = int(_t)
+KILL_WAIT = 10             # seconds to read the pipes after the group is killed
 # Refusal reasons of adr_publish.py that carry a gh or git error text (its
 # _run and gh_json): only these are read for a rate limit. The detail of
 # another reason is data (a file name such as 044-api-rate-limits.md).
@@ -2872,6 +2879,7 @@ else:
     print("ADR_PUBLISH_SWEEP_NOTE:list_truncated (%d pages read)" % MAX_PAGES)
 
 due = []
+skipped = set()   # one SKIPPED line per issue: a page may repeat an issue
 for i in issues:
     if not isinstance(i, dict) or "pull_request" in i:
         continue
@@ -2881,12 +2889,18 @@ for i in issues:
     # file-adr labels its issue `internal` and nothing else; Reeve's stories,
     # bugs and epics carry more labels and are never published.
     names = [l.get("name") if isinstance(l, dict) else None for l in (i.get("labels") or [])]
-    if names != ["internal"]:
-        continue
     n = i.get("number")
     if not isinstance(n, int) or not ap.NUM_RE.fullmatch(str(n)):
         continue
     if pf.adr_publish_hold(i.get("body") if isinstance(i.get("body"), str) else "") is None:
+        continue
+    if "internal" not in names:
+        continue   # the list asks for `internal`; an answer without it is not ours
+    if names != ["internal"]:
+        # held by the preflight, but not file-adr's shape: say so, never publish
+        if n not in skipped:
+            skipped.add(n)
+            print("ADR_PUBLISH_SKIPPED:%d:labels %s" % (n, ",".join(ap._clean(x)[:50] for x in names)))
         continue
     due.append(n)
 
@@ -2925,38 +2939,54 @@ for n in sorted(set(due)):
         print("ADR_PUBLISH_DEFERRED:%d:cap_%d" % (n, MAX_PUBLISH))
         counts["deferred"] += 1
         continue
-    # The read-only checks of publish (author, edits, lock, block), here and
-    # with no clone: an issue they refuse takes no publish run, so refused
-    # issues cannot hold back a good one. publish runs them again.
+    # The read-only checks of publish, here and with no clone: the issue
+    # (author, edits, lock, block) and the target on develop (ADR number,
+    # path, folders; the trees API). An issue they refuse takes no publish
+    # run, so refused issues cannot hold back a good one. publish runs them
+    # again.
     try:
-        ap.issue_block(n)
+        ap.check_develop_target(ap.issue_block(n))
     except ap.Refusal as r:
         if tool_rate_limited(r.reason, r.detail):
             abort_rate_limited(r.detail)
         print("ADR_PUBLISH_REFUSED:%d:%s %s" % (n, r.reason, ap._clean(r.detail)))
         counts["refused"] += 1
         continue
+    except Exception as exc:
+        print("ADR_PUBLISH_ERROR:%d:check_crashed %s" % (n, type(exc).__name__))
+        counts["error"] += 1
+        continue
     runs += 1
+    # The run's temporary files (publish's clone) go in a folder made for this
+    # run alone (TMPDIR), removed after it: a run killed at the timeout
+    # cannot remove its own clone.
+    run_tmp = tempfile.mkdtemp(prefix="adr-sweep-run-")
     try:
-        proc = subprocess.Popen([sys.executable, os.environ["ADR_PY"], str(n)], stdout=subprocess.PIPE,
-                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
-                                start_new_session=True)
-    except OSError as exc:
-        print("ADR_PUBLISH_ERROR:%d:start_failed %s" % (n, type(exc).__name__))
-        counts["error"] += 1
-        continue
-    try:
-        out, err = proc.communicate(timeout=PUBLISH_TIMEOUT)
-    except subprocess.TimeoutExpired:
-        # publish runs gh and git as children: stop the whole group
         try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-        proc.communicate()
-        print("ADR_PUBLISH_ERROR:%d:timeout %ds" % (n, PUBLISH_TIMEOUT))
-        counts["error"] += 1
-        continue
+            proc = subprocess.Popen([sys.executable, os.environ["ADR_PY"], str(n)], stdout=subprocess.PIPE,
+                                    stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                    start_new_session=True, env=dict(os.environ, TMPDIR=run_tmp))
+        except OSError as exc:
+            print("ADR_PUBLISH_ERROR:%d:start_failed %s" % (n, type(exc).__name__))
+            counts["error"] += 1
+            continue
+        try:
+            out, err = proc.communicate(timeout=PUBLISH_TIMEOUT)
+        except subprocess.TimeoutExpired:
+            # publish runs gh and git as children: stop the whole group
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            try:
+                proc.communicate(timeout=KILL_WAIT)
+            except subprocess.TimeoutExpired:
+                pass       # a process outside the group holds a pipe: leave it
+            print("ADR_PUBLISH_ERROR:%d:timeout %ds" % (n, PUBLISH_TIMEOUT))
+            counts["error"] += 1
+            continue
+    finally:
+        shutil.rmtree(run_tmp, ignore_errors=True)
     rc = proc.returncode
     lines = [l for l in out.splitlines() if l.startswith("ADR_PUBLISH:")]
     line = lines[-1] if lines else ""

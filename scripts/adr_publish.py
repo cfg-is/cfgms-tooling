@@ -369,7 +369,7 @@ def existing(branch, clone=None):
     name: such a PR (isCrossRepository true) is not ours and does not count,
     so a fork cannot stop a publish by opening one first."""
     prs = gh_json(["pr", "list", "--repo", REPO, "--head", branch, "--state", "all",
-                   "--json", "number,state,url,isCrossRepository"], "pr_list")
+                   "--limit", "100", "--json", "number,state,url,isCrossRepository"], "pr_list")
     if not isinstance(prs, list):
         raise Refusal("pr_list_unreadable")
     prs = [p for p in prs if isinstance(p, dict) and p.get("isCrossRepository") is not True]

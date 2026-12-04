@@ -68,6 +68,20 @@ elif path.startswith("repos/cfg-is/cfgms/pulls?head=cfg-is:adr/issue-"):
 elif path.startswith("repos/cfg-is/cfgms/git/matching-refs/heads/adr/issue-"):
     n = path.rsplit("adr/issue-", 1)[1]
     print(json.dumps([{"ref": r} for r in world.get("refs", {}).get(n, [])]))
+elif path.startswith("repos/cfg-is/cfgms/git/trees/"):
+    # develop -> docs -> architecture -> decisions, as the git trees API
+    ref = path.rsplit("/", 1)[1]
+    folders = {"develop": ("docs", "a" * 40), "a" * 40: ("architecture", "b" * 40),
+               "b" * 40: ("decisions", "c" * 40)}
+    if ref in folders:
+        name, sha = folders[ref]
+        tree = [{"path": name, "mode": "040000", "type": "tree", "sha": sha}]
+    elif ref == "c" * 40:
+        tree = [{"path": f, "mode": "100644", "type": "blob", "sha": "d" * 40}
+                for f in world.get("decisions", ["001-first.md"])]
+    else:
+        sys.exit(1)
+    print(json.dumps({"truncated": False, "tree": tree}))
 else:
     sys.exit(1)
 '''
@@ -80,6 +94,11 @@ with open(os.environ["FAKE_PUBLISH_LOG"], "a") as fh:
     fh.write(n + "\n")
 r = world.get("publish", {}).get(n, {"out": "ADR_PUBLISH:opened https://github.com/cfg-is/cfgms/pull/9%s" % n})
 if r.get("hang"):
+    # its clone folder, as adr_publish.py makes it (tempfile, so TMPDIR)
+    import tempfile
+    clone = tempfile.mkdtemp(prefix="adr-publish-")
+    with open(os.environ["FAKE_CLONE_DIR"], "w") as fh:
+        fh.write(clone)
     # a child in the same process group, as gh or git under publish
     child = subprocess.Popen(["sleep", "60"])
     with open(os.environ["FAKE_CHILD_PID"], "w") as fh:
@@ -138,6 +157,9 @@ class AdrPublishSweep(unittest.TestCase):
         self.log = self.root / "gh.log"
         self.plog = self.root / "publish.log"
         self.child_pid = self.root / "child.pid"
+        self.clone_dir = self.root / "clone.dir"
+        self.tmp = self.root / "tmp"
+        self.tmp.mkdir()
 
     def tearDown(self):
         if self.child_pid.exists():
@@ -159,6 +181,7 @@ class AdrPublishSweep(unittest.TestCase):
                    CFGMS_BASE_BRANCH="develop", CLAUDE_CODE_SESSION_ID="adr-sweep-test",
                    FAKE_GH_WORLD=str(self.world), FAKE_GH_LOG=str(self.log), FAKE_ADR_BODY=ADR_BODY,
                    FAKE_PUBLISH_LOG=str(self.plog), FAKE_CHILD_PID=str(self.child_pid),
+                   FAKE_CLONE_DIR=str(self.clone_dir), TMPDIR=str(self.tmp),
                    PYTHONDONTWRITEBYTECODE="1")
         if not real_publish:
             env["CFGMS_TEST_ADR_PUBLISH"] = str(self.publish)
@@ -204,14 +227,38 @@ class AdrPublishSweep(unittest.TestCase):
         self.assertEqual(self.published, [])
         self.assertEqual(len(self.calls), 1)
 
-    def test_a_reeve_story_with_a_valid_block_is_ignored(self):
+    def test_a_reeve_story_with_a_valid_block_is_skipped_and_said(self):
         """Only a file-adr issue (the one label `internal`) is published;
-        Reeve's stories, bugs and epics carry more labels."""
+        Reeve's stories, bugs and epics carry more labels. The preflight
+        holds them, so the sweep says why it does not publish them."""
         self.sweep({"issues": [issue(6746, labels=("bug", "story", "internal")),
                                issue(11, labels=("internal", "story")),
-                               issue(12, labels=("epic", "internal"))]})
-        self.assertEqual(self.lines, ["ADR_PUBLISH_SWEEP:none"])
+                               issue(12, labels=("epic", "internal")),
+                               issue(13, labels=("internal", "x\nADR_PUBLISHED:1:y"))]})
+        self.assertEqual(self.lines, ["ADR_PUBLISH_SKIPPED:6746:labels bug,story,internal",
+                                      "ADR_PUBLISH_SKIPPED:11:labels internal,story",
+                                      "ADR_PUBLISH_SKIPPED:12:labels epic,internal",
+                                      "ADR_PUBLISH_SKIPPED:13:labels internal,x?ADR_PUBLISHED:1:y",
+                                      "ADR_PUBLISH_SWEEP:none"])
         self.assertEqual(self.published, [])
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_skipped_issue_does_not_stop_a_due_one(self):
+        self.sweep({"issues": [issue(6, labels=("story", "internal")), issue(7)]})
+        self.assertEqual(self.lines[0], "ADR_PUBLISH_SKIPPED:6:labels story,internal")
+        self.assertEqual(self.published, ["7"])
+        self.assertEqual(self.lines[-1], self.done(published=1))
+
+    def test_an_issue_on_two_pages_is_taken_once(self):
+        """The list can shift between page reads, so an issue can come back
+        on the next page: it is published (or skipped) once."""
+        filler = [issue(1000 + k, body="Epic text.\n") for k in range(99)]
+        story = issue(6, labels=("story", "internal"))
+        self.sweep({"issues": filler + [issue(7), issue(7), story, story]})
+        self.assertEqual(self.published, ["7"])
+        self.assertEqual(self.lines.count("ADR_PUBLISH_SKIPPED:6:labels story,internal"), 1)
+        self.assertEqual(sum(1 for c in self.calls if "pulls?head" in c[1]), 1)
+        self.assertEqual(self.lines[-1], self.done(published=1))
 
     def test_every_page_of_the_list_is_read(self):
         """The ADR issue on the second page is published: no issue is dropped
@@ -274,6 +321,25 @@ class AdrPublishSweep(unittest.TestCase):
         for n in (11, 12, 13, 14):
             self.assertIn("ADR_PUBLISH_REFUSED:%d:issue_not_locked " % n, self.lines)
         self.assertEqual(self.lines[-1], self.done(published=3, refused=4))
+
+    def test_a_target_refusal_on_develop_takes_no_run(self):
+        """check_develop_target runs in the sweep too: an ADR number another
+        file holds, or a path that exists, is refused with no publish run."""
+        self.sweep({"issues": [issue(n) for n in (11, 12, 13, 14, 15)],
+                    "gissues": {"11": gissue(11, body=ADR_BODY.replace("041-x", "042-y").replace("ADR-041", "ADR-042")),
+                                "12": gissue(12, body=ADR_BODY.replace("041-x", "043-z").replace("ADR-041", "ADR-043"))},
+                    "decisions": ["001-first.md", "042-other.md", "043-z.md"]})
+        self.assertIn("ADR_PUBLISH_REFUSED:11:adr_number_taken 042-other.md", self.lines)
+        self.assertIn("ADR_PUBLISH_REFUSED:12:path_exists_on_develop 043-z.md", self.lines)
+        self.assertEqual(self.published, ["13", "14", "15"])
+        self.assertEqual(self.lines[-1], self.done(published=3, refused=2))
+
+    def test_a_crashing_check_is_an_error_and_the_others_go_on(self):
+        self.sweep({"issues": [issue(7), issue(8)], "gissues": {"7": gissue(7, author="x")}})
+        self.assertIn("ADR_PUBLISH_ERROR:7:check_crashed AttributeError", self.lines)
+        self.assertEqual(self.published, ["8"])
+        self.assertEqual(self.lines[-1], self.done(published=1, error=1))
+        self.assertNotIn("Traceback", self.stderr)
 
     def test_check_refusals_print_the_reason(self):
         self.sweep({"issues": [issue(7), issue(8)], "gissues": {
@@ -339,12 +405,29 @@ class AdrPublishSweep(unittest.TestCase):
         self.assertIn("ADR_PUBLISH_ERROR:7:timeout 2s", self.lines)
         self.assertEqual(self.published, ["7", "8"])
         self.assertEqual(self.lines[-1], self.done(published=1, error=1))
+        clone = self.clone_dir.read_text()
+        self.assertTrue(clone.startswith(str(self.tmp) + "/adr-sweep-run-"), clone)
+        self.assertFalse(os.path.exists(clone), "the killed run's clone folder was left")
+        self.assertEqual(os.listdir(self.tmp), [])
         pid = int(self.child_pid.read_text())
         for _ in range(20):
             if not pid_alive(pid):
                 break
             time.sleep(0.1)
         self.assertFalse(pid_alive(pid), "the publish's child was left running")
+
+    def test_a_bad_timeout_setting_falls_back(self):
+        for value in ("abc", "0", "-5", "1e3"):
+            with self.subTest(value=value):
+                self.sweep({"issues": [issue(7)]}, env_extra={"CFGMS_TEST_ADR_PUBLISH_TIMEOUT": value})
+                self.assertEqual(self.published, ["7"])
+                self.assertEqual(self.lines[-1], self.done(published=1))
+                self.assertNotIn("Traceback", self.stderr)
+
+    def test_each_run_has_its_own_temporary_folder_removed_after(self):
+        self.sweep({"issues": [issue(7), issue(8)]})
+        self.assertEqual(self.published, ["7", "8"])
+        self.assertEqual(os.listdir(self.tmp), [])
 
     # --- the cap ------------------------------------------------------------
 
@@ -386,6 +469,11 @@ class AdrPublishSweep(unittest.TestCase):
 
     def test_rate_limit_in_the_checks_aborts(self):
         self.sweep({"issues": [issue(7)], "fail": {"graphql": RATE}}, expect_rc=75)
+        self.assertEqual(self.lines, ["ADR_PUBLISH_SWEEP_ABORTED:rate_limited"])
+        self.assertEqual(self.published, [])
+
+    def test_rate_limit_in_the_target_check_aborts(self):
+        self.sweep({"issues": [issue(7)], "fail": {"git/trees": RATE}}, expect_rc=75)
         self.assertEqual(self.lines, ["ADR_PUBLISH_SWEEP_ABORTED:rate_limited"])
         self.assertEqual(self.published, [])
 

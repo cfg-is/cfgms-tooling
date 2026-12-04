@@ -638,8 +638,9 @@ writes the text without following a link, commits
 the account gh acts as (`gh api user`) as author and committer (its
 `<id>+<login>@users.noreply.github.com` address), pushes branch
 `adr/issue-<N>` and opens a pull request to develop whose body gives the
-text's sha256. When a pull request from that branch (any state) or the branch
-exists, it says so and changes nothing.
+text's sha256. When a pull request from that branch of cfg-is/cfgms (any
+state) or the branch exists, it says so and changes nothing. A pull request
+from a fork's branch of the same name does not count.
 
 The `CFGMS_AUTONOMOUS` refusal is advisory: every agent container holds the
 host's GitHub token, and an agent that unsets the variable, or makes the same
@@ -664,24 +665,29 @@ It:
   pages; more gives `ADR_PUBLISH_SWEEP_NOTE:list_truncated`). It keeps only
   an issue whose one label is `internal` (as `file-adr` makes it; Reeve's
   stories, bugs and epics have more labels) and that the preflight holds as
-  `adr_publish_issue` (its own `adr_publish_hold`). Pull requests are
-  skipped;
+  `adr_publish_issue` (its own `adr_publish_hold`). An issue the preflight
+  holds that has other labels too prints
+  `ADR_PUBLISH_SKIPPED:<N>:labels <names>` and is not published. Pull requests
+  are skipped;
 - for each issue N, in number order: when a pull request from
   `cfg-is:adr/issue-<N>` exists (any state; a fork's PR does not count) it
   prints `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:<open|closed|merged>:<url>`; when
   only the branch exists, `ADR_PUBLISH_EXISTS:<N>:branch_no_pr:adr/issue-<N>`
   (a publish that stopped after the push: a person looks at it);
-- else runs the read-only checks of `adr_publish.py` in its own process
-  (`issue_block`: author, edit history, lock and block rules; no clone). A
-  refusal there prints `ADR_PUBLISH_REFUSED:<N>:<reason> <detail>` and does
-  not count as a run;
+- else runs the read-only checks of `adr_publish.py` in its own process, with
+  no clone: `issue_block` (author, edit history, lock and block rules) and
+  `check_develop_target` (the ADR number and the path on develop, read with
+  the git trees API). A refusal there prints
+  `ADR_PUBLISH_REFUSED:<N>:<reason> <detail>` and does not count as a run. A
+  crash of a check prints `ADR_PUBLISH_ERROR:<N>:check_crashed <type>`;
 - else runs `adr_publish.py <N>`, with all of the checks above, and prints
   `ADR_PUBLISHED:<N>:<url>`, `ADR_PUBLISH_EXISTS:<N>:<what>` or
   `ADR_PUBLISH_REFUSED:<N>:<reason> <detail>` (the reason and detail of
   `ADR_PUBLISH:refused:`). A run with no result line prints
   `ADR_PUBLISH_REFUSED:<N>:no_result exit_<rc> <last stderr line>`. A run
   that takes more than 900 seconds is stopped with its process group:
-  `ADR_PUBLISH_ERROR:<N>:timeout 900s`;
+  `ADR_PUBLISH_ERROR:<N>:timeout 900s`. Each run gets its own temporary
+  folder (`TMPDIR`), removed after the run, so a killed run leaves no clone;
 - does at most 3 runs per sweep (an `exists` result does not count); the
   rest wait for the next cycle: `ADR_PUBLISH_DEFERRED:<N>:cap_3`;
 - prints `ADR_PUBLISH_ERROR:<N>:pr_read_failed` or `:branch_read_failed` when
@@ -702,6 +708,25 @@ and a failed import of `adr_publish.py` or of the preflight gives
 `ADR_PUBLISH_SWEEP_FAILED:config` (exit 1). An invalid `CFGMS_BASE_BRANCH`
 stops `po-act.sh` before the sweep starts (its `ERROR: CFGMS_BASE_BRANCH ...`
 line, exit 2).
+
+`adr-publish.sh verify <pr> [--head <sha>]` is the check that the pull
+request's text equals the issue's text. It passes only when:
+
+- the head is branch `adr/issue-<N>` of cfg-is/cfgms (not a fork), the base is
+  develop, and the pull request has no closing issue reference;
+- the pull request has exactly one commit, the head; its author and committer
+  are the account gh acts as; its message has no closing keyword; its one
+  parent is the merge base with develop;
+- it changes exactly one file (one row, and the PR's `changed_files` is 1),
+  the block's path (`added`, or `modified` for `replace`; no rename);
+- on develop, no other ADR has the number NNN, and the path is absent (or,
+  for `replace`, present);
+- at the head, read from the git trees API (no link followed), every folder
+  on the way is a real folder and the path is a regular file (mode 100644)
+  whose blob bytes equal the block;
+- issue N still passes the author, edit, lock and block rules.
+
+It prints `ADR_VERIFY:PASS ...` or `ADR_VERIFY:FAIL:<reason> ...`.
 
 ### The ADR rule in review-pr and enqueue
 

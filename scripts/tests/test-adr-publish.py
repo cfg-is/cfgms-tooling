@@ -521,6 +521,7 @@ class Publish(Base):
         self.assertTrue(self.remote_has_branch("adr/issue-7"))
         lists = [c for c in self.gh_calls() if c[:2] == ["pr", "list"]]
         self.assertTrue(lists and all("isCrossRepository" in c[c.index("--json") + 1] for c in lists))
+        self.assertTrue(all(c[c.index("--limit") + 1] == "100" for c in lists))
 
     def test_a_same_repo_pr_beside_a_fork_pr_counts(self):
         self.state["prs"] = [{"number": 5, "state": "OPEN", "url": "f", "isCrossRepository": True},
