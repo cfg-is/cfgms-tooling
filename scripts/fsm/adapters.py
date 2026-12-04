@@ -137,6 +137,18 @@ class DockerCLI:
     def exists(self, name):
         return self._run(["inspect", "--format", "{{.Id}}", name], timeout=60).returncode == 0
 
+    def image_id(self, image):
+        """The id of a local image, or "" when it is not there."""
+        proc = self._run(["image", "inspect", "--format", "{{.Id}}", image], timeout=60)
+        return proc.stdout.decode().strip() if proc.returncode == 0 else ""
+
+    def running_names(self, prefix):
+        """Names of the running containers whose name starts with `prefix`."""
+        proc = self._run(["ps", "--filter", f"name={prefix}", "--format", "{{.Names}}"], timeout=60)
+        if proc.returncode != 0:
+            raise DockerError(f"docker ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
+        return [n for n in proc.stdout.decode().split() if n.startswith(prefix)]
+
     def label(self, name, key):
         """The value of one label of a container, or "" when it has none or
         the container is not there."""
@@ -300,6 +312,25 @@ class GhCLI:
 
     def pr_comment_bodies(self, number):
         return [c["body"] for c in self.pr_comments(number)]
+
+    #: The commit-status context the validator posts (DESIGN.md §7).
+    STATUS_CONTEXT = "validator"
+    STATUS_STATES = ("pending", "success", "failure", "error")
+
+    def post_status(self, sha, state, description, context=None):
+        """Post a commit status on `sha`. No target_url: the log stays on the
+        host. The description is cut to 140 characters (GitHub's limit) and
+        holds no log text. True when GitHub took it."""
+        if state not in self.STATUS_STATES:
+            raise ValueError(f"bad commit status state {state!r}")
+        if not (isinstance(sha, str) and len(sha) == 40
+                and all(c in "0123456789abcdef" for c in sha)):
+            raise ValueError("commit status needs a full commit sha")
+        desc = one_line(description)[:140]
+        proc = self._gh(["api", "--method", "POST", f"repos/{self.repo}/statuses/{sha}",
+                         "-f", f"state={state}", "-f", f"context={context or self.STATUS_CONTEXT}",
+                         "-f", f"description={desc}"], check=False)
+        return proc.returncode == 0
 
     def login(self):
         """Login of the supervisor's own GitHub identity."""

@@ -56,7 +56,9 @@ def head_oid(branch):
 
 def pr_out(pr):
     d = dict(pr)
-    d["headRefOid"] = head_oid(pr["headRefName"])
+    # a fixture may pin the head (a fork PR has no branch in the remote)
+    d["headRefOid"] = pr.get("headRefOid") or head_oid(pr["headRefName"])
+    d.setdefault("baseRefName", "develop")
     d.setdefault("reviews", [])
     d.setdefault("statusCheckRollup", [])
     d.setdefault("isCrossRepository", False)
@@ -228,6 +230,35 @@ def main():
     if argv[0] == "api":
         path = [a for a in argv[1:] if not a.startswith("-") and "/" in a and "=" not in a]
         path = path[0] if path else ""
+        if "/statuses/" in path and "--method" in argv:
+            # GhCLI.post_status: kept in the state for the tests to read
+            if fail == "status":
+                print("HTTP 502: Bad Gateway", file=sys.stderr)
+                return 1
+            fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-")
+                          and "/" not in a.split("=", 1)[0])
+            s.setdefault("statuses", []).append({"sha": path.rsplit("/", 1)[1], **fields})
+            save(s)
+            print("{}")
+            return 0
+        if path.endswith("/status") and "/commits/" in path:
+            # combined status of a commit: the newest status per context
+            sha = path.split("/commits/")[1].split("/")[0]
+            newest = {}
+            for st in s.get("statuses", []):
+                if st["sha"] == sha:
+                    newest[st.get("context")] = st
+            body = {"sha": sha, "statuses": [{"context": c, "state": v.get("state"),
+                                              "description": v.get("description")}
+                                             for c, v in newest.items()]}
+            q = opt(argv, "--jq")
+            if q:
+                for v in body["statuses"]:
+                    if v["context"] == "validator":
+                        print(v["state"])
+                return 0
+            print(json.dumps(body))
+            return 0
         if "/issues/" in path and path.endswith("/labels"):
             # GhCLI.issue_labels / add_issue_label: "labels" on a fixture issue
             iss = s["issues"].get(path.split("/issues/")[1].split("/")[0])

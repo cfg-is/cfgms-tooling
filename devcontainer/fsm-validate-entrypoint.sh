@@ -5,10 +5,16 @@
 # container no agent ever ran in and that holds no credential of any kind.
 # scripts/fsm/validator.py launches it with:
 #
-#   /fsm/candidate                 private clone of (BASE, candidate tree), ro
-#   /workspace                     empty tmpfs
-#   /home/agent/.cache/go-build    per-run Go build cache
-#   /home/agent/.cache/fsm-tmp     per-run temp dir
+#   /fsm/candidate                      private clone of (BASE, candidate tree), ro
+#   /workspace                          empty tmpfs
+#   /home/agent/.cache/go-build         Go build cache: the validator-only
+#                                       shared cache, or a per-run folder
+#   /home/agent/.cache/golangci-lint    shared lint cache (only with the
+#   /home/agent/.cache/staticcheck      shared cache; absent otherwise)
+#   /home/agent/.cache/fsm-tmp          per-run temp dir
+#
+# make sees CFGMS_VALIDATOR=1: the cfgms Makefile keeps the build and test
+# cache (no `go clean -testcache`) only in this container.
 #
 # Order of operations:
 #   1. as root: init-firewall.sh (a validator egress fragment with no model
@@ -82,6 +88,7 @@ fsv_env_assignments() {
         "UV_OFFLINE=1" \
         "CFGMS_AGENT_MODE=true" \
         "CFGMS_AUTONOMOUS=true" \
+        "CFGMS_VALIDATOR=1" \
         "CFGMS_BASE_BRANCH=${base}"
 }
 

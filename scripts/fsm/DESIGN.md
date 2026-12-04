@@ -255,11 +255,23 @@ synced candidates: the develop tip it was rebased onto), the candidate tree
 **staged in the index** (so `git diff --cached`-based gates such as
 `security-precommit` and `check-architecture` see the change, and merge-base
 based gates such as complexity/duplication/frontend work), and a writable
-private `.git`. Go caches are per-run (image-baked module cache plus a
-per-run build cache directory, `<run>/cache/`), never the shared named
-volumes. The supervisor removes `<run>/cache/` when the run reaches a terminal
-state (a `note` with `cache_dropped` in `state.jsonl`, a line in
-`logs/supervisor.log`); a crashed, resumable run keeps it.
+private `.git`. The module cache is image-baked. The build caches never use
+the shared named volumes of the agent containers:
+
+- When the validator image id is known, the go-build, golangci-lint and
+  staticcheck caches come from the validator-only shared root
+  `~/.cache/cfgms-validator/shared/<UTC day>-<image id>/`
+  (`CFGMS_VALIDATOR_HOME`, `validator.shared_cache`). A new day or a new
+  image starts an empty generation; a generation that no run used for
+  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default 6) is removed. No agent
+  container mounts it.
+- Otherwise go-build is per run, `<run>/cache/go-build`.
+
+The temp dir is always per run (`<run>/cache/tmp`). The supervisor removes
+`<run>/cache/` when the run reaches a terminal state (a `note` with
+`cache_dropped` in `state.jsonl`, a line in `logs/supervisor.log`); a
+crashed, resumable run keeps it. The entrypoint sets `CFGMS_VALIDATOR=1` for
+`make`, so the cfgms Makefile keeps the Go test cache in this container only.
 
 The entrypoint (`devcontainer/fsm-validate-entrypoint.sh`, image-baked) runs
 `init-firewall.sh` as root, drops to `agent`, and runs
@@ -271,7 +283,57 @@ protected-path filter (§6.2) keeps equal to the base unless the story scopes it
 
 Docker-dependent targets remain deferred to CI, as today.
 
-Cache key: `(BASE, tree)`. A passing key is never re-validated.
+Cache key: `(BASE, develop tip, tree, image id)` (the image id when it is
+known). A passing key is never re-validated.
+
+### 7.1 PR mode and base-branch tip (`prvalidate.py`)
+
+The same validator runs on any internal PR head, so that every PR class gets
+a verdict, not only FSM slices:
+
+- `agent-dispatch.sh validate-pr <PR> --head <sha>` checks the PR on GitHub:
+  open, head equal to `--head`, not a draft, base equal to
+  `CFGMS_BASE_BRANCH`. A push+ author on a branch of this repository uses the
+  shared cache. The Dependabot app on a manifest-only PR, and a fork or
+  external PR that a person released at exactly this head (`human-reviewed:ok`
+  and that person's approval of the head), use caches made for the run and
+  removed after it. Anything else is refused (`external_unreleased`); a fork
+  PR never runs before its release.
+- `prvalidate.py start` fetches `refs/pull/<N>/head` and the base branch into
+  a validator-owned bare mirror (`~/.cache/cfgms-validator/repo.git`) and
+  refuses when the fetched head is not `--head`. The clone is the §7 clone
+  with `BASE` = `merge-base(head, origin/<base>)`, the head's tree staged, and
+  `origin/<base>` = the base tip, so `git diff --cached` is the PR's change.
+  `.claude/tooling` holds the tooling commit the head points to (from the
+  host's tooling checkout, else the public tooling repository; not found is an
+  `error` verdict).
+- Verdict cache: `(base branch, merge base, tree, image id)` in
+  `~/.cache/cfgms-validator/verdicts.json`; passes only.
+- Capacity: the host capacity gate, then at most `CFGMS_PR_VALIDATE_MAX`
+  (default 1) running PR and base-branch validators.
+- Lease `val-pr-<N>`. This host's older run of the same PR is taken over: its
+  container is removed and it posts nothing when it ends. Another host's run
+  defers.
+- The run is a detached host process. Container `cfg-validate-pr-<N>`,
+  labels `kind=validate`, `mode=pr`, `pr=<N>`. Log:
+  `~/.cache/cfgms-validator/logs/pr-<N>-<sha7>.log`.
+- Commit status, context `validator`, posted with the host's GitHub token:
+  `pending` before the run, then `success`, `failure` (make failed) or `error`
+  (timeout, docker failure, missing tooling). The description is at most 140
+  characters and holds no log text; there is no target_url.
+- `agent-dispatch.sh validate-develop --sha <sha>` is the same for the base
+  branch tip: `BASE` = its first parent, container `cfg-validate-develop`,
+  lease `val-develop`, the result also in
+  `~/.cache/cfgms-validator/develop.json`.
+- `cleanup-stale` removes an exited `cfg-validate-pr-<N>` or
+  `cfg-validate-develop` container only when its lease is free or expired.
+- Outputs: `VALIDATE_DISPATCHED:<target>:<sha7>`,
+  `VALIDATE_CACHED:<target>:<sha7>`, `VALIDATE_DEFERRED:<why>` (exit 0),
+  `VALIDATE_REFUSED:<reason>` (exit 3), `VALIDATE_ERROR:<reason>` (exit 1).
+
+The PR head's own Makefile defines `test-agent-complete`, as for a slice. The
+host's GitHub token posts the status; an agent container holds the same
+token today, so the status is as strong as the other checks on the PR.
 
 ## 8. AGENT sessions
 

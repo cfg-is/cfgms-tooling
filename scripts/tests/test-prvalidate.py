@@ -1,0 +1,442 @@
+#!/usr/bin/env python3
+"""The PR and base-branch validator (scripts/fsm/prvalidate.py,
+agent-dispatch.sh validate-pr / validate-develop / cleanup-stale; DESIGN.md
+§7.1). Fake docker and fake gh on PATH (scripts/tests/fsm_fakes): no real
+container runs and no status reaches GitHub."""
+import json
+import os
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import fsm_testlib as L  # noqa: E402
+
+import prvalidate  # noqa: E402
+import validator  # noqa: E402
+
+PRV = L.FSM / "prvalidate.py"
+DISPATCH = L.TOOLING / "scripts" / "agent-dispatch.sh"
+IMAGE = "sha256:" + "ab" * 32
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.f = L.Fixture("prv")
+        self.vhome = self.f.root / "vhome"
+        self.tooling = self.f.root / "tooling-src"
+        self.tooling.mkdir()
+        L.git(self.tooling, "init", "-q", "-b", "main")
+        (self.tooling / "TOOLING_MARK").write_text("tooling\n")
+        L.git(self.tooling, "add", "TOOLING_MARK")
+        L.git(self.tooling, "commit", "-qm", "tooling")
+        self.tsha = L.git(self.tooling, "rev-parse", "HEAD")
+        # the checkout whose build inputs the image gate would compare
+        self.img = self.f.root / "img-repo"
+        (self.img / ".claude" / "tooling" / "devcontainer").mkdir(parents=True)
+        (self.img / ".claude" / "tooling" / "devcontainer" / "Dockerfile").write_text("FROM x\n")
+        L.git(self.img, "init", "-q", "-b", "develop")
+        L.git(self.img, "add", "-A")
+        L.git(self.img, "commit", "-qm", "img")
+
+    def tearDown(self):
+        self.f.cleanup()
+
+    # --- fixture helpers ---------------------------------------------------
+    def commit(self, files, tooling=None, parent="origin/develop", ref=None, branch="work"):
+        """A commit on `parent` with `files` and the .claude/tooling gitlink
+        at `tooling` (default: the fixture tooling commit), pushed to `ref`."""
+        s = self.f.seed
+        L.git(s, "fetch", "-q", "origin", "+refs/heads/*:refs/remotes/origin/*")
+        L.git(s, "checkout", "-q", "-B", branch, parent)
+        for path, content in files.items():
+            p = s / path
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text(content)
+            L.git(s, "add", path)
+        L.git(s, "update-index", "--add", "--cacheinfo",
+              f"160000,{tooling or self.tsha},.claude/tooling")
+        L.git(s, "commit", "-qm", "change")
+        sha = L.git(s, "rev-parse", "HEAD")
+        if ref:
+            L.git(s, "push", "-q", "-f", "origin", f"{sha}:{ref}")
+        return sha
+
+    def pr(self, n, files=None, **kw):
+        return self.commit(files or {"src/new.go": "package src\n"}, ref=f"refs/pull/{n}/head",
+                           branch=f"pr-{n}", **kw)
+
+    def env(self, **extra):
+        e = self.f.env(CFGMS_VALIDATOR_HOME=str(self.vhome), FSM_FAKE_LEASE="free",
+                       FSM_FAKE_IMAGE_ID=IMAGE, CFGMS_PRV_FOREGROUND="1",
+                       CFGMS_PR_VALIDATE_TIMEOUT_MIN="5",
+                       # never the public tooling repository from a suite
+                       CFGMS_TOOLING_URL=str(self.tooling))
+        e.update(extra)
+        return e
+
+    def start(self, *args, **extra):
+        p = subprocess.run([sys.executable, str(PRV), "start", "--tooling-src", str(self.tooling),
+                            *args], capture_output=True, text=True, env=self.env(**extra),
+                           timeout=120, cwd=str(self.f.root))
+        return p.returncode, p.stdout.strip(), p.stderr
+
+    def statuses(self, sha=None):
+        return [s for s in self.f.gh().get("statuses", []) if sha is None or s["sha"] == sha]
+
+    def helper(self, verb):
+        return [r["argv"] for r in self.f.records("pipeline-helper") if r["argv"][0] == verb]
+
+    def validations(self):
+        return self.f.records("docker-validate")
+
+    def seed_containers(self, containers):
+        st = self.f.docker_state
+        st.mkdir(parents=True, exist_ok=True)
+        (st / "containers.json").write_text(json.dumps(containers))
+
+
+class TestStartPR(Base):
+    def test_internal_pr_runs_once_and_posts_pending_then_success(self):
+        head = self.pr(7)
+        develop = self.f.remote_head("develop")
+        rc, out, err = self.start("--pr", "7", "--head", head)
+        self.assertEqual((rc, out), (0, f"VALIDATE_DISPATCHED:pr-7:{head[:7]}"), err)
+        v = self.validations()
+        self.assertEqual(len(v), 1)
+        v = v[0]
+        # clone shape: HEAD = merge base, index = the head's tree, origin/<base> = base tip
+        self.assertEqual(v["head"], develop)
+        self.assertEqual(v["validated_tree"], self.f.remote_tree(head))
+        self.assertEqual(v["origin_develop"], develop)
+        self.assertEqual(v["tooling_files"], ["TOOLING_MARK"], "tooling at the head's pointer")
+        self.assertEqual(v["name"], "cfg-validate-pr-7")
+        self.assertEqual((v["labels"]["kind"], v["labels"]["mode"], v["labels"]["pr"]),
+                         ("validate", "pr", "7"))
+        # the validator-only shared cache, never a named agent volume
+        shared = [h for h in v["mounts"].values() if "/shared/" in h]
+        self.assertEqual(len(shared), 3, v["mounts"])
+        for sub in ("go-build", "golangci-lint", "staticcheck"):
+            self.assertTrue(v["mounts"][f"/home/agent/.cache/{sub}"].startswith(
+                str(self.vhome / "shared")), sub)
+        sts = self.statuses(head)
+        self.assertEqual([s["state"] for s in sts], ["pending", "success"])
+        for s in sts:
+            self.assertEqual(s["context"], "validator")
+            self.assertLessEqual(len(s["description"]), 140)
+            self.assertNotIn("target_url", s)
+        self.assertEqual(self.helper("lease-acquire")[0][1], "val-pr-7")
+        self.assertEqual(self.helper("lease-release"), [["lease-release", "val-pr-7"]])
+        self.assertTrue((self.vhome / "logs" / f"pr-7-{head[:7]}.log").is_file())
+        self.assertEqual(list((self.vhome / "clones").iterdir()), [], "clone removed")
+        self.assertEqual(list((self.vhome / "caches").iterdir()), [], "per-run cache removed")
+        rec = json.loads((self.vhome / "heads" / f"{head}.json").read_text())
+        self.assertEqual((rec["attempts"], rec["last"]), (1, "pass"))
+        # every gh call carried the host token; no docker call did
+        self.assertTrue(all(r["gh_token_env"] for r in self.f.records("gh")))
+        self.assertTrue(all(not r["gh_env"] for r in self.f.records("docker")))
+
+    def test_same_key_is_cached(self):
+        head = self.pr(7)
+        self.assertEqual(self.start("--pr", "7", "--head", head)[0], 0)
+        rc, out, _ = self.start("--pr", "7", "--head", head)
+        self.assertEqual((rc, out), (0, f"VALIDATE_CACHED:pr-7:{head[:7]}"))
+        self.assertEqual(len(self.validations()), 1, "no second run")
+        self.assertEqual([s["state"] for s in self.statuses(head)], ["pending", "success", "success"])
+        # another image is another validator: no cache hit
+        rc, out, _ = self.start("--pr", "7", "--head", head, FSM_FAKE_IMAGE_ID="sha256:" + "cd" * 32)
+        self.assertEqual(out, f"VALIDATE_DISPATCHED:pr-7:{head[:7]}")
+        self.assertEqual(len(self.validations()), 2)
+
+    def test_unknown_image_runs_without_cache_or_shared_mounts(self):
+        head = self.pr(7)
+        rc, out, _ = self.start("--pr", "7", "--head", head, FSM_FAKE_IMAGE_ID="")
+        self.assertEqual(out, f"VALIDATE_DISPATCHED:pr-7:{head[:7]}")
+        mounts = self.validations()[0]["mounts"]
+        self.assertNotIn("/home/agent/.cache/golangci-lint", mounts)
+        self.assertIn(str(self.vhome / "caches"), mounts["/home/agent/.cache/go-build"])
+        rc, out, _ = self.start("--pr", "7", "--head", head, FSM_FAKE_IMAGE_ID="")
+        self.assertTrue(out.startswith("VALIDATE_DISPATCHED"), "no key without an image id")
+
+    def test_moved_head_is_refused_and_posts_nothing(self):
+        self.pr(7)
+        rc, out, _ = self.start("--pr", "7", "--head", "f" * 40)
+        self.assertEqual((rc, out), (3, "VALIDATE_REFUSED:head_moved"))
+        self.assertEqual(self.statuses(), [])
+        self.assertEqual(self.helper("lease-acquire"), [])
+        self.assertEqual(self.validations(), [])
+
+    def test_failure_posts_failure_without_log_text_and_is_not_cached(self):
+        head = self.pr(7, {"src/new.go": "package src\n// FAIL_VALIDATION\n"})
+        rc, out, _ = self.start("--pr", "7", "--head", head)
+        self.assertEqual(rc, 0)
+        final = self.statuses(head)[-1]
+        self.assertEqual(final["state"], "failure")
+        self.assertIn("exit 2", final["description"])
+        self.assertNotIn("FAIL", final["description"], "no log text in the status")
+        self.assertIn("FAIL: marker", (self.vhome / "logs" / f"pr-7-{head[:7]}.log").read_text())
+        rc, out, _ = self.start("--pr", "7", "--head", head)
+        self.assertTrue(out.startswith("VALIDATE_DISPATCHED"), "a failure is never cached")
+
+    def test_infrastructure_exit_posts_error(self):
+        head = self.pr(7)
+        self.f.plan({"validate": [137]})
+        self.start("--pr", "7", "--head", head)
+        final = self.statuses(head)[-1]
+        self.assertEqual(final["state"], "error")
+        self.assertIn("137", final["description"])
+
+    def test_missing_tooling_commit_is_an_error_not_a_failure(self):
+        head = self.pr(7, tooling="2" * 40)
+        rc, out, _ = self.start("--pr", "7", "--head", head,
+                                CFGMS_TOOLING_URL=str(self.f.root / "no-such-repo"))
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.validations(), [], "no container without the tooling")
+        self.assertEqual([s["state"] for s in self.statuses(head)], ["pending", "error"])
+        self.assertEqual(self.helper("lease-release"), [["lease-release", "val-pr-7"]])
+
+    def test_throwaway_cache_mounts_only_run_folders(self):
+        head = self.pr(7)
+        self.start("--pr", "7", "--head", head, "--cache", "throwaway")
+        mounts = self.validations()[0]["mounts"]
+        self.assertNotIn("/home/agent/.cache/golangci-lint", mounts)
+        self.assertNotIn("/shared/", mounts["/home/agent/.cache/go-build"])
+        self.assertFalse((self.vhome / "shared").exists(), "the shared cache is not touched")
+
+    def test_capacity_and_validator_limit_defer(self):
+        head = self.pr(7)
+        rc, out, _ = self.start("--pr", "7", "--head", head,
+                                FSM_FAKE_CAPACITY="CAPACITY_FULL:memory:slots=0")
+        self.assertEqual((rc, out[:35]), (0, "VALIDATE_DEFERRED:resources (CAPACI"))
+        self.seed_containers({"cfg-validate-pr-9": {"status": "running", "exit_code": 0,
+                                                    "labels": {"cfg-agent": "true"}, "logs": ""}})
+        rc, out, _ = self.start("--pr", "7", "--head", head)
+        self.assertEqual(out, "VALIDATE_DEFERRED:resources (validators 1/1)")
+        rc, out, _ = self.start("--pr", "7", "--head", head, CFGMS_PR_VALIDATE_MAX="2")
+        self.assertTrue(out.startswith("VALIDATE_DISPATCHED"), out)
+        self.assertEqual([s["state"] for s in self.statuses(head)], ["pending", "success"],
+                         "nothing posted while deferred")
+
+    def test_lease_of_another_host_defers_and_own_old_run_is_taken_over(self):
+        head = self.pr(7)
+        rc, out, _ = self.start("--pr", "7", "--head", head, FSM_FAKE_ACQUIRE="held")
+        self.assertEqual(out, "VALIDATE_DEFERRED:lease_held")
+        rc, out, _ = self.start("--pr", "7", "--head", head, FSM_FAKE_LEASE="held")
+        self.assertTrue(out.startswith("VALIDATE_DISPATCHED"), out)
+        self.assertEqual(self.helper("lease-renew")[0][1], "val-pr-7")
+        rms = [r["argv"] for r in self.f.records("docker") if r["argv"][:2] == ["rm", "-f"]]
+        self.assertIn(["rm", "-f", "cfg-validate-pr-7"], rms, "an older container is removed")
+
+    def test_base_branch_knob_is_used(self):
+        L.git(self.f.seed, "push", "-q", "origin", "develop:main")
+        head = self.commit({"src/x.go": "package src\n"}, parent="origin/main", ref="refs/pull/8/head")
+        rc, out, _ = self.start("--pr", "8", "--head", head, CFGMS_BASE_BRANCH="main")
+        self.assertTrue(out.startswith("VALIDATE_DISPATCHED"), out)
+        v = self.validations()[0]
+        self.assertIn("refs/remotes/origin/main", v["origin_refs"])
+
+    def test_bad_arguments_are_refused(self):
+        self.assertEqual(self.start("--pr", "7", "--head", "abc")[:2], (3, "VALIDATE_REFUSED:bad_head_argument"))
+        self.assertEqual(self.start("--pr", "7", "--head", "a" * 40, CFGMS_BASE_BRANCH="a..b")[:2],
+                         (3, "VALIDATE_REFUSED:bad_base_branch"))
+
+
+class TestSupersede(Base):
+    def test_superseded_run_posts_nothing_and_keeps_the_lease(self):
+        head = self.pr(7)
+        old = dict(os.environ)
+        os.environ.update(self.env())
+        try:
+            home = prvalidate.Home()
+            t = prvalidate.Target(pr=7, head=head)
+            info = prvalidate.prepare(home, t)
+            posted, released = [], []
+
+            class Docker:
+                def image_id(self, image): return ""
+                def rm_force(self, n): pass
+                def run_detached(self, argv):
+                    # a newer run of the same PR takes over while this one runs
+                    home.set_owner("pr-7", {"token": "newer"})
+                def wait(self, n, t): return 0
+                def logs_tail(self, n, lines): return "ok"
+                def kill(self, n): pass
+
+            class Gh:
+                def post_status(self, sha, state, desc, ctx): posted.append(state); return True
+
+            class Helper:
+                def lease_release(self, key): released.append(key)
+
+            svc = prvalidate.Services(Docker(), Gh(), Helper())
+            home.set_owner("pr-7", {"token": "mine"})
+            job = {"target": t.to_dict(), "token": "mine", "cache": "throwaway", "image": "",
+                   "key": None, "tooling_src": str(self.tooling), **info}
+            jf = home.p("jobs", "j.json")
+            jf.write_text(json.dumps(job))
+            res = prvalidate.execute(home, svc, jf)
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertEqual(res["verdict"], "pass")
+        self.assertEqual(posted, [], "the newer run posts")
+        self.assertEqual(released, [], "the newer run holds the lease")
+
+
+class TestDevelop(Base):
+    def test_develop_tip_is_validated_and_recorded(self):
+        tip = self.commit({"src/d.go": "package src\n"}, ref="refs/heads/develop", branch="d")
+        parent = L.git(self.f.seed, "rev-parse", f"{tip}^1")
+        rc, out, _ = self.start("--develop", tip)
+        self.assertEqual((rc, out), (0, f"VALIDATE_DISPATCHED:develop:{tip[:7]}"))
+        v = self.validations()[0]
+        self.assertEqual((v["name"], v["head"], v["origin_develop"]),
+                         ("cfg-validate-develop", parent, parent))
+        self.assertEqual(v["validated_tree"], self.f.remote_tree(tip))
+        self.assertEqual([s["state"] for s in self.statuses(tip)], ["pending", "success"])
+        rec = json.loads((self.vhome / "develop.json").read_text())
+        self.assertEqual((rec["sha"], rec["verdict"]), (tip, "pass"))
+        self.assertEqual(self.helper("lease-acquire")[0][1], "val-develop")
+
+    def test_develop_failure_is_recorded_and_moved_tip_refused(self):
+        tip = self.commit({"src/d.go": "// FAIL_VALIDATION\n"}, ref="refs/heads/develop", branch="d")
+        self.start("--develop", tip)
+        self.assertEqual(json.loads((self.vhome / "develop.json").read_text())["verdict"], "fail")
+        self.assertEqual(self.statuses(tip)[-1]["state"], "failure")
+        rc, out, _ = self.start("--develop", "e" * 40)
+        self.assertEqual((rc, out), (3, "VALIDATE_REFUSED:head_moved"))
+
+
+class TestSharedCache(unittest.TestCase):
+    def test_generation_per_day_and_image_old_ones_pruned(self):
+        import tempfile
+        import shutil
+        root = Path(tempfile.mkdtemp(prefix="prv-cache-"))
+        try:
+            day = 1_800_000_000
+            g1 = validator.shared_cache("sha256:" + "1" * 64, now=day, root=root)
+            self.assertEqual(sorted(p.name for p in g1.iterdir()),
+                             [".last-used", "go-build", "golangci-lint", "staticcheck"])
+            (g1 / "go-build" / "x").write_text("x")
+            self.assertEqual(validator.shared_cache("sha256:" + "1" * 64, now=day + 60, root=root), g1)
+            self.assertTrue((g1 / "go-build" / "x").exists(), "same day, same image: kept")
+            g2 = validator.shared_cache("sha256:" + "2" * 64, now=day + 120, root=root)
+            self.assertNotEqual(g1, g2)
+            self.assertTrue(g1.exists(), "a generation used minutes ago is kept")
+            g3 = validator.shared_cache("sha256:" + "2" * 64, now=day + 86400 + 7 * 3600, root=root)
+            self.assertNotEqual(g2, g3, "a new day is a new generation")
+            self.assertFalse(g1.exists())
+            self.assertFalse(g2.exists())
+            self.assertIsNone(validator.shared_cache("", root=root))
+        finally:
+            shutil.rmtree(root, ignore_errors=True)
+
+    def test_docker_argv_mounts(self):
+        a = validator.docker_argv("n", "r", 1, "pr", "pr=1", "/c/repo", Path("/c/cache"),
+                                  base_branch="develop", shared_cache=Path("/v/shared/g"))
+        vols = [a[i + 1] for i, x in enumerate(a) if x == "-v"]
+        self.assertEqual(vols, ["/c/repo:/fsm/candidate:ro",
+                                "/v/shared/g/go-build:/home/agent/.cache/go-build",
+                                "/v/shared/g/golangci-lint:/home/agent/.cache/golangci-lint",
+                                "/v/shared/g/staticcheck:/home/agent/.cache/staticcheck",
+                                "/c/cache/tmp:/home/agent/.cache/fsm-tmp"])
+        a = validator.docker_argv("n", "r", 1, "pr", "", "/c/repo", Path("/c/cache"),
+                                  base_branch="develop")
+        vols = [a[i + 1] for i, x in enumerate(a) if x == "-v"]
+        self.assertEqual(vols[1:], ["/c/cache/go-build:/home/agent/.cache/go-build",
+                                    "/c/cache/tmp:/home/agent/.cache/fsm-tmp"])
+
+
+class TestDispatchGates(Base):
+    """agent-dispatch.sh validate-pr: the GitHub checks before prvalidate."""
+
+    def dispatch(self, *args, **extra):
+        env = self.env(**{"CFGMS_TEST_REPO_ROOT": str(self.img), "CFGMS_AGENT_CAPACITY_GATE": "off",
+                          "CFGMS_TEST_COLLAB_PERM": "admin", **extra})
+        p = subprocess.run(["bash", str(DISPATCH), *args], capture_output=True, text=True,
+                           env=env, timeout=120, cwd=str(self.f.root))
+        return p.returncode, p.stdout.strip().splitlines()[-1:] and p.stdout.strip().splitlines()[-1], p
+
+    def add(self, n, head, **fields):
+        s = self.f.gh()
+        pr = {"number": n, "headRefName": f"pr-{n}", "headRefOid": head, "title": "t", "body": "",
+              "isDraft": False, "state": "OPEN", "author": {"login": "dev"}, "labels": [],
+              "headRepositoryOwner": {"login": "cfg-is"}, "isCrossRepository": False,
+              "baseRefName": "develop"}
+        pr.update(fields)
+        s["prs"].append(pr)
+        self.f.gh(s)
+
+    def test_internal_pr_dispatches_with_the_shared_cache(self):
+        head = self.pr(7)
+        self.add(7, head)
+        rc, line, p = self.dispatch("validate-pr", "7", "--head", head)
+        self.assertEqual((rc, line), (0, f"VALIDATE_DISPATCHED:pr-7:{head[:7]}"), p.stdout + p.stderr)
+        self.assertIn("/shared/", self.validations()[0]["mounts"]["/home/agent/.cache/go-build"])
+
+    def test_refusals(self):
+        head = self.pr(7)
+        cases = [
+            ({"isDraft": True}, {}, "VALIDATE_REFUSED:draft"),
+            ({"baseRefName": "release/1"}, {}, "VALIDATE_REFUSED:base_not_develop"),
+            ({"state": "CLOSED"}, {}, "VALIDATE_REFUSED:pr_state_CLOSED"),
+            ({"headRefOid": "d" * 40}, {}, "VALIDATE_REFUSED:head_moved"),
+            ({}, {"CFGMS_TEST_COLLAB_PERM": "read"}, "VALIDATE_REFUSED:external_unreleased"),
+            ({"isCrossRepository": True, "headRepositoryOwner": {"login": "someone"}}, {},
+             "VALIDATE_REFUSED:external_unreleased"),
+        ]
+        for n, (fields, env, want) in enumerate(cases, start=20):
+            self.add(n, head, **fields)
+            rc, line, p = self.dispatch("validate-pr", str(n), "--head", head, **env)
+            self.assertEqual((rc, line), (3, want), (fields, p.stdout + p.stderr))
+        self.assertEqual(self.statuses(), [])
+        self.assertEqual(self.validations(), [])
+        rc, line, _ = self.dispatch("validate-pr", "7", "--head", "xyz")
+        self.assertEqual((rc, line), (3, "VALIDATE_REFUSED:bad_head_argument"))
+
+    def test_released_fork_pr_runs_with_throwaway_caches(self):
+        head = self.pr(9)
+        self.add(9, head, isCrossRepository=True, headRepositoryOwner={"login": "someone"},
+                 author={"login": "someone"}, labels=[{"name": "human-reviewed:ok"}])
+        rc, line, p = self.dispatch("validate-pr", "9", "--head", head,
+                                    CFGMS_TEST_COLLAB_PERM="read", CFGMS_TEST_ACTOR_LOGIN="maint",
+                                    CFGMS_TEST_ACTOR_PERM="admin", CFGMS_TEST_HEAD_OID=head,
+                                    CFGMS_TEST_APPROVALS=f"maint {head}")
+        self.assertEqual((rc, line), (0, f"VALIDATE_DISPATCHED:pr-9:{head[:7]}"), p.stdout + p.stderr)
+        self.assertNotIn("/shared/", self.validations()[0]["mounts"]["/home/agent/.cache/go-build"])
+        # the approval of another commit is no release
+        rc, line, _ = self.dispatch("validate-pr", "9", "--head", head,
+                                    CFGMS_TEST_COLLAB_PERM="read", CFGMS_TEST_ACTOR_LOGIN="maint",
+                                    CFGMS_TEST_ACTOR_PERM="admin", CFGMS_TEST_HEAD_OID=head,
+                                    CFGMS_TEST_APPROVALS="maint " + "0" * 40)
+        self.assertEqual((rc, line), (3, "VALIDATE_REFUSED:external_unreleased"))
+
+    def test_validate_develop(self):
+        tip = self.commit({"src/d.go": "package src\n"}, ref="refs/heads/develop", branch="d")
+        rc, line, p = self.dispatch("validate-develop", "--sha", tip)
+        self.assertEqual((rc, line), (0, f"VALIDATE_DISPATCHED:develop:{tip[:7]}"), p.stdout + p.stderr)
+
+    def test_cleanup_keys_pr_validators_on_the_lease(self):
+        exited = {"status": "exited", "exit_code": 0, "logs": "",
+                  "labels": {"cfg-agent": "true", "run_id": "prv-pr-5-abc", "state": "validate"}}
+        self.seed_containers({
+            "cfg-validate-pr-5": exited,
+            "cfg-validate-pr-6": dict(exited, status="running"),
+        })
+        env = dict(CFGMS_TEST_PROJECT_QUEUE=str(L.FAKES / "project-queue.sh"),
+                   CFGMS_TEST_WORKTREE_BASE=str(self.f.root / "worktrees"))
+        rc, _, p = self.dispatch("cleanup-stale", FSM_FAKE_LEASE="held", **env)
+        self.assertIn("KEPT:validator:cfg-validate-pr-5:lease_HELD", p.stdout, p.stderr)
+        self.assertNotIn("cfg-validate-pr-6", p.stdout)
+        rc, _, p = self.dispatch("cleanup-stale", FSM_FAKE_LEASE="free", **env)
+        self.assertIn("CLEANED:validator:cfg-validate-pr-5", p.stdout, p.stderr)
+        self.assertNotIn("cfg-validate-pr-6", p.stdout, "a running validator is never removed")
+        removed = [r["argv"][-1] for r in self.f.records("docker") if r["argv"][:1] == ["rm"]]
+        self.assertNotIn("cfg-validate-pr-6", removed)
+        leases = [a[1] for a in self.helper("lease-status")]
+        self.assertIn("val-pr-5", leases)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

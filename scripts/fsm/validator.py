@@ -17,16 +17,20 @@ The supervisor builds a private standalone clone of the candidate from `R`:
 The clone is mounted read-only at /fsm/candidate; the image-baked entrypoint
 (`devcontainer/fsm-validate-entrypoint.sh`, PR 2) copies it into a tmpfs
 /workspace, initialises the firewall as root, drops to `agent` and runs
-`make test-agent-complete`. No credential, no `R`, no `A` and no shared cache
-volume is mounted. Verdict = `docker wait` status; evidence = `docker logs`.
+`make test-agent-complete`. No credential, no `R` and no `A` is mounted, and
+none of the shared named volumes of the agent containers. The build caches are
+either the validator-only shared root (`shared_cache`, DESIGN.md §7) or
+per-run directories. Verdict = `docker wait` status; evidence = `docker logs`.
 
-A `(BASE, develop tip, tree)` triple that passed is cached and never validated again.
+A `(BASE, develop tip, tree, image id)` key that passed is cached and never
+validated again.
 """
 
 import json
 import re
 import os
 import time
+from datetime import datetime, timezone
 from pathlib import Path
 
 import basebranch
@@ -48,8 +52,81 @@ FAIL_CONTEXT = 6
 _FAIL_RE = re.compile(r"^(--- FAIL|FAIL\s|panic:|WARNING: DATA RACE|fatal error:|\s+Error Trace:|\s+Error:|make(\[\d+\])?: \*\*\*)")
 
 
+#: The build caches a validator keeps between runs, under the shared root.
+SHARED_CACHE_DIRS = ("go-build", "golangci-lint", "staticcheck")
+#: Where each cache is mounted in the validator container (HOME=/home/agent;
+#: golangci-lint and staticcheck use $HOME/.cache/<tool> by default).
+CACHE_MOUNTS = {
+    "go-build": "/home/agent/.cache/go-build",
+    "golangci-lint": "/home/agent/.cache/golangci-lint",
+    "staticcheck": "/home/agent/.cache/staticcheck",
+    "tmp": "/home/agent/.cache/fsm-tmp",
+}
+#: A shared cache generation that no run has used for this long is removed.
+#: Longer than the longest validator run (timeout + slack), so a run that
+#: started on yesterday's generation is never left without its cache.
+SHARED_KEEP_HOURS = float(os.environ.get("CFGMS_VALIDATOR_SHARED_KEEP_HOURS", "6"))
+
+
 def container_name(target):
     return f"cfg-validate-{target}"
+
+
+def validator_home():
+    """The host folder of the validator: shared cache, PR verdicts, logs.
+    Never mounted into an agent container."""
+    return Path(os.environ.get("CFGMS_VALIDATOR_HOME")
+                or Path.home() / ".cache" / "cfgms-validator")
+
+
+def image_id(docker, image=None):
+    """The id of the validator image, or "" when it cannot be read (a fake
+    without the call, a missing image)."""
+    fn = getattr(docker, "image_id", None)
+    if fn is None:
+        return ""
+    try:
+        out = fn(image or IMAGE) or ""
+    except Exception:
+        return ""
+    out = str(out).strip()
+    return out if re.fullmatch(r"(sha256:)?[0-9a-f]{12,64}", out) else ""
+
+
+def shared_cache(image, now=None, root=None):
+    """The validator-only shared build cache for `image` (an image id), or
+    None when the image id is unknown (the caller then uses per-run caches).
+
+    One generation folder per UTC day and image: `<root>/shared/<day>-<id12>`
+    with go-build, golangci-lint and staticcheck. A new day or a new image
+    starts a new, empty generation (the "wiped daily and on image change"
+    rule). Each use touches `.last-used`; any other generation not used for
+    SHARED_KEEP_HOURS is removed, so a run still on an older generation keeps
+    it. Never mounted into an agent container."""
+    if not image:
+        return None
+    now = time.time() if now is None else now
+    base = Path(root or validator_home()) / "shared"
+    day = datetime.fromtimestamp(now, timezone.utc).strftime("%Y%m%d")
+    short = image.split(":", 1)[-1][:12]
+    gen = base / f"{day}-{short}"
+    safefs.ensure_plain_dir(base)
+    safefs.ensure_plain_dir(gen)
+    for sub in SHARED_CACHE_DIRS:
+        safefs.ensure_plain_dir(gen / sub)
+    stamp = gen / ".last-used"
+    stamp.write_text(str(int(now)))
+    os.utime(stamp, (now, now))
+    for other in base.iterdir():
+        if other.name == gen.name or other.is_symlink() or not other.is_dir():
+            continue
+        try:
+            used = (other / ".last-used").stat().st_mtime
+        except OSError:
+            used = other.lstat().st_mtime
+        if now - used > SHARED_KEEP_HOURS * 3600:
+            safefs.remove_tree(other)
+    return gen
 
 
 def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, base_branch):
@@ -86,11 +163,20 @@ def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, b
 
 
 def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, image=IMAGE, *,
-                base_branch):
+                base_branch, shared_cache=None):
     """`docker run -d` argv for one validator container. No credential of any kind.
     `base_branch` goes in as CFGMS_BASE_BRANCH; the entrypoint keeps it in the
-    scrubbed environment make sees, so the cfgms gates read origin/<base>."""
+    scrubbed environment make sees, so the cfgms gates read origin/<base>.
+
+    Caches: `shared_cache` (a `shared_cache()` generation) gives go-build,
+    golangci-lint and staticcheck; without it go-build is `cache_dir`/go-build
+    (per run). The temp dir is always `cache_dir`/tmp."""
     cache_dir = Path(cache_dir)
+    if shared_cache is not None:
+        mounts = [(Path(shared_cache) / sub, CACHE_MOUNTS[sub]) for sub in SHARED_CACHE_DIRS]
+    else:
+        mounts = [(cache_dir / "go-build", CACHE_MOUNTS["go-build"])]
+    mounts.append((cache_dir / "tmp", CACHE_MOUNTS["tmp"]))
     base_branch = basebranch.check(base_branch, "base branch")
     argv = [
         "run", "-d",
@@ -110,8 +196,10 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
         "--cap-add", "NET_ADMIN",
         "--tmpfs", "/workspace:rw,exec,size=12g",
         "-v", f"{clone_dir}:{CANDIDATE_MOUNT}:ro",
-        "-v", f"{cache_dir / 'go-build'}:/home/agent/.cache/go-build",
-        "-v", f"{cache_dir / 'tmp'}:/home/agent/.cache/fsm-tmp",
+    ]
+    for host, target in mounts:
+        argv += ["-v", f"{host}:{target}"]
+    argv += [
         "-e", "CFGMS_AUTONOMOUS=true",
         "-e", "CFGMS_AGENT_MODE=true",
         "-e", f"CFGMS_FSM_RUN_ID={run_id}",
@@ -123,9 +211,10 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
 
 
 class ValidationCache:
-    """Passing (BASE, develop tip, tree) triples, persisted in the run dir. The
-    develop tip is part of the key because it is the clone's origin/<base>,
-    which merge-base gates compare against."""
+    """Passing (BASE, develop tip, tree[, image id]) keys, persisted in the run
+    dir. The develop tip is part of the key because it is the clone's
+    origin/<base>, which merge-base gates compare against. The image id (when
+    known) is part of it because a new image is a new validator."""
 
     def __init__(self, path):
         self.path = Path(path)
@@ -136,12 +225,17 @@ class ValidationCache:
         except (FileNotFoundError, json.JSONDecodeError):
             return {}
 
-    def hit(self, base, develop, tree):
-        return self._load().get(f"{base}:{develop}:{tree}")
+    @staticmethod
+    def key(base, develop, tree, image=""):
+        k = f"{base}:{develop}:{tree}"
+        return f"{k}:{image}" if image else k
 
-    def record_pass(self, base, develop, tree, info):
+    def hit(self, base, develop, tree, image=""):
+        return self._load().get(self.key(base, develop, tree, image))
+
+    def record_pass(self, base, develop, tree, info, image=""):
         data = self._load()
-        data[f"{base}:{develop}:{tree}"] = info
+        data[self.key(base, develop, tree, image)] = info
         tmp = self.path.with_name(self.path.name + ".tmp")
         tmp.write_text(json.dumps(data, indent=1, sort_keys=True))
         os.replace(tmp, self.path)
