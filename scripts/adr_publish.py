@@ -4,15 +4,16 @@
 The founder approves an ADR's text in a conversation with Reeve. Reeve puts
 that text, word for word, in a cfgms issue, in one marked block that names the
 target path (the format is in README.md, "ADR publish block"). This script,
-run by a person on the host, copies the text to that path byte for byte and
-opens the pull request. No agent writes or changes the text. The pull request
+run on the host by the /orc cycle (`po-act.sh adr-publish-sweep`) or by a
+person, copies the text to that path byte for byte and opens the pull request. No agent writes or changes the text. The pull request
 is class approval (no_story_class.py: an ADR): a person reads and merges it.
 
 Command line (scripts/adr-publish.sh runs this file):
 
   adr_publish.py <issue>
       Publish. Refused when CFGMS_AUTONOMOUS is set (not empty/0/false/no):
-      an agent must not run it. Reads the issue with gh and refuses unless
+      an agent container must not run it; the /orc host cycle (variable
+      unset) runs it through `po-act.sh adr-publish-sweep`. Reads the issue with gh and refuses unless
         - the issue author is Reeve's GitHub App (GraphQL author: Bot
           `cfg-reeve`), and the last editor of the body and every entry of
           the body's edit history are that App too (a person or another
@@ -396,7 +397,7 @@ def write_new_bytes(full, data):
 
 def publish(number):
     if is_autonomous():
-        raise Refusal("autonomous", "CFGMS_AUTONOMOUS is set: a person runs adr-publish on the host")
+        raise Refusal("autonomous", "CFGMS_AUTONOMOUS is set: the /orc cycle or a person runs adr-publish on the host")
     block = issue_block(number)
     branch = "adr/issue-%d" % number
     found = existing(branch)

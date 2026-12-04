@@ -518,10 +518,12 @@ body rules cover that.
 ## ADR publish
 
 The founder approves an ADR's text with Reeve. Reeve puts the text, word for
-word, in a cfgms issue, in one marked block (below). A person runs
-`scripts/adr-publish.sh <issue>` on the host. It copies the text to the path
-in the block, byte for byte, and opens the pull request. No agent writes or
-changes the text, and no owner run is started.
+word, in a cfgms issue, in one marked block (below). The `/orc` cycle on the
+host runs `scripts/adr-publish.sh <issue>` for it (`po-act.sh
+adr-publish-sweep`, below); a person can also run it. It copies the text to
+the path in the block, byte for byte, and opens the pull request. No agent
+writes or changes the text, and no owner run is started. The founder's merge
+of that pull request is the approval.
 
 ### ADR publish block
 
@@ -648,6 +650,39 @@ keyword in a body or a commit message, and a pull request that closes an
 issue takes the story path, where an agent's PASS enqueues it. With no closing
 reference the pull request is a no-story pull request of class approval (an
 ADR): a person reads and merges it. Close the issue by hand after the merge.
+
+### The sweep: po-act.sh adr-publish-sweep
+
+The `/orc` cycle runs `po-act.sh adr-publish-sweep` (no argument) on the
+host, as the founder's gh account. It is refused when `CFGMS_AUTONOMOUS` is
+set (`ADR_PUBLISH_SWEEP_REFUSED:autonomous`, exit 3). It:
+
+- reads the open issues with the label `internal` that Reeve's App
+  (`cfg-reeve[bot]`) filed, in one REST call (the first 100 only; more gives
+  `ADR_PUBLISH_SWEEP_NOTE:first_page_only`). It skips pull requests, other
+  authors and issues without the label, and keeps only issues that the
+  preflight holds as `adr_publish_issue` (its own `adr_publish_hold`);
+- for each issue N, in number order: when a pull request from
+  `adr/issue-<N>` exists (any state) it prints
+  `ADR_PUBLISH_EXISTS:<N>:pr:<pr>:<open|closed|merged>:<url>`; when only the
+  branch exists, `ADR_PUBLISH_EXISTS:<N>:branch_no_pr:adr/issue-<N>` (a
+  publish that stopped after the push: a person looks at it);
+- else runs `adr_publish.py <N>`, with all of the checks above, and prints
+  `ADR_PUBLISHED:<N>:<url>`, `ADR_PUBLISH_EXISTS:<N>:<what>` or
+  `ADR_PUBLISH_REFUSED:<N>:<reason> <detail>` (the reason and detail of
+  `ADR_PUBLISH:refused:`). A refusal does not stop the other issues. The
+  issue stays open, so the next cycle prints the refusal again until Reeve
+  fixes or closes the issue;
+- runs `adr_publish.py` at most 3 times per sweep (a refusal counts); the
+  rest wait for the next cycle: `ADR_PUBLISH_DEFERRED:<N>:cap_3`;
+- prints `ADR_PUBLISH_ERROR:<N>:pr_read_failed` or `:branch_read_failed` when
+  a read for one issue fails, and goes on.
+
+The last line is `ADR_PUBLISH_SWEEP:none` (no ADR issue) or
+`ADR_PUBLISH_SWEEP:done:published=<n>:exists=<n>:refused=<n>:deferred=<n>:error=<n>`
+(exit 0). At the first rate-limit answer it stops with
+`ADR_PUBLISH_SWEEP_ABORTED:rate_limited` (exit 75), as `lock-sweep` does. A
+failed list read gives `ADR_PUBLISH_SWEEP_FAILED:list_read` (exit 1).
 
 `adr-publish.sh verify <pr> [--head <sha>]` is the check that the pull
 request's text equals the issue's text. It passes only when:

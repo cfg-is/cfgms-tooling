@@ -516,7 +516,8 @@ PRIVATE_SECURITY_MARKER_RE = re.compile(r"<!--\s*private-security-draft\s*-->", 
 # is a story under an epic, never an owner's own issue.
 DRAFT_PARENT_EPIC_RE = re.compile(r"parent epic[:#\s]*#?(\d+)", re.IGNORECASE)
 # An ADR publish issue (README "ADR publish"; filed by `pipeline-helper.sh
-# file-adr`): a person copies its text with scripts/adr-publish.sh. No story
+# file-adr`): the /orc cycle (po-act.sh adr-publish-sweep) or a person copies
+# its text with scripts/adr-publish.sh. No story
 # dispatch, owner start or Draft drain builds from it. A line that starts
 # with an adr-publish marker (after optional spaces or tabs, any case, any
 # spacing after `<!--`) counts: wider than adr_publish.py's exact begin line,
@@ -3862,14 +3863,14 @@ def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, 
             })
             continue
 
-        # ADR publish gate: a person copies the text (adr-publish.sh); no
-        # agent builds from it. First, so the reason is always this one.
+        # ADR publish gate: the /orc cycle (po-act.sh adr-publish-sweep) or a
+        # person copies the text (adr-publish.sh); no agent builds from it. First, so the reason is always this one.
         if s.get("adr_publish"):
             recommendations.append({
                 "number": num,
                 "item_id": item_id,
                 "action": "hold",
-                "reason": f"{ADR_PUBLISH_HOLD}: the body holds an adr-publish block; a person publishes it with adr-publish.sh, never a story dispatch or an owner",
+                "reason": f"{ADR_PUBLISH_HOLD}: the body holds an adr-publish block; the /orc cycle publishes it (po-act.sh adr-publish-sweep, adr-publish.sh), never a story dispatch or an owner",
                 "adr_publish": True,
             })
             continue

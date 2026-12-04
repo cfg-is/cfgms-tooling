@@ -2,7 +2,9 @@
 # adr-publish.sh — copy an approved ADR from a Reeve issue to cfgms docs/ and
 # open the pull request; or check that a pull request's text equals the issue's.
 #
-#   adr-publish.sh <issue>                  publish (a person, on the host)
+#   adr-publish.sh <issue>                  publish (on the host: the /orc cycle
+#                                           through po-act.sh adr-publish-sweep,
+#                                           or a person)
 #   adr-publish.sh verify <pr> [--head <sha>]
 #                                           the byte check (read only)
 #
