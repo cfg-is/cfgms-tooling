@@ -84,23 +84,32 @@
 #   merge-queue                     Emit current queue state as JSON
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
-#   adr-publish-sweep               Publish the ADR issues Reeve filed (README "ADR publish"). One REST
-#                                   read of the open `internal` issues by cfg-reeve[bot]; keeps those
-#                                   the preflight holds as adr_publish_issue (adr_publish_hold). For
-#                                   each: a PR from adr/issue-<N> (any state) or that branch exists ->
+#   adr-publish-sweep               Publish the ADR issues Reeve filed (README "ADR publish"). Reads the
+#                                   open issues by cfg-reeve[bot] (type Bot) with label `internal`
+#                                   (REST, pages of 100, at most 20); keeps those whose only label is
+#                                   `internal` and that the preflight holds as adr_publish_issue. For
+#                                   each: a PR from cfg-is:adr/issue-<N> (any state) or that branch ->
 #                                   ADR_PUBLISH_EXISTS:<N>:pr:<pr>:<open|closed|merged>:<url> or
-#                                   ADR_PUBLISH_EXISTS:<N>:branch_no_pr:adr/issue-<N>; else it runs
-#                                   adr_publish.py <N> (all of its checks) -> ADR_PUBLISHED:<N>:<url>,
-#                                   ADR_PUBLISH_EXISTS:<N>:<what> or ADR_PUBLISH_REFUSED:<N>:<reason>
-#                                   <detail> (a refusal does not stop the others). At most 3 runs per
-#                                   sweep; the rest: ADR_PUBLISH_DEFERRED:<N>:cap_3. A failed read of
-#                                   one issue: ADR_PUBLISH_ERROR:<N>:pr_read_failed|branch_read_failed.
+#                                   ADR_PUBLISH_EXISTS:<N>:branch_no_pr:adr/issue-<N>. Else the read-only
+#                                   checks of adr_publish.py (issue_block, no clone); a refusal there ->
+#                                   ADR_PUBLISH_REFUSED:<N>:<reason> <detail> and takes no run. Else one
+#                                   run of adr_publish.py <N> -> ADR_PUBLISHED:<N>:<url>,
+#                                   ADR_PUBLISH_EXISTS:<N>:<what> (no run spent),
+#                                   ADR_PUBLISH_REFUSED:<N>:<reason> <detail>,
+#                                   ADR_PUBLISH_REFUSED:<N>:no_result exit_<rc> <last stderr line> or
+#                                   ADR_PUBLISH_ERROR:<N>:timeout <s>s (process group killed). A refusal
+#                                   does not stop the others. At most 3 runs per sweep; the rest:
+#                                   ADR_PUBLISH_DEFERRED:<N>:cap_3. A failed read for one issue:
+#                                   ADR_PUBLISH_ERROR:<N>:pr_read_failed|branch_read_failed.
 #                                   Last line ADR_PUBLISH_SWEEP:none or
 #                                   ADR_PUBLISH_SWEEP:done:published=<n>:exists=<n>:refused=<n>:
-#                                   deferred=<n>:error=<n> (exit 0). ADR_PUBLISH_SWEEP_ABORTED:rate_limited
-#                                   (exit 75) at the first rate-limit answer; ADR_PUBLISH_SWEEP_FAILED:
-#                                   list_read (exit 1); ADR_PUBLISH_SWEEP_REFUSED:autonomous (exit 3)
-#                                   when CFGMS_AUTONOMOUS is set (not empty/0/false/no)
+#                                   deferred=<n>:error=<n> (exit 0); ADR_PUBLISH_SWEEP_NOTE:list_truncated
+#                                   before it when 20 full pages were read. ADR_PUBLISH_SWEEP_ABORTED:
+#                                   rate_limited (exit 75) at the first rate-limit answer (a gh read, or
+#                                   a gh/git failure inside a check or a publish); ADR_PUBLISH_SWEEP_FAILED:
+#                                   list_read or :config (an import failed) (exit 1);
+#                                   ADR_PUBLISH_SWEEP_REFUSED:autonomous
+#                                   (exit 3) when CFGMS_AUTONOMOUS is set (not empty/0/false/no)
 #   sync                            Fast-forward local base-branch checkout (keeps cron scripts current)
 #   notes-sync                      Commit and push the shared notes folder: one `memory-sync.py once`.
 #                                   Folder CFGMS_MEMORY_DIR (default as for dispatch --epic), git dir
@@ -2770,7 +2779,7 @@ except OSError as e:
       ADR_PY="${CFGMS_TEST_ADR_PUBLISH:-$(dirname "$0")/adr_publish.py}" \
       ADR_LIB="$(dirname "$0")/adr_publish.py" \
       python3 - <<'PYEOF'
-import importlib.util, json, os, re, subprocess, sys
+import importlib.util, json, os, re, signal, subprocess, sys
 
 
 def load(name, path):
@@ -2780,24 +2789,39 @@ def load(name, path):
     return mod
 
 
-ap = load("adr_publish", os.environ["ADR_LIB"])
+# adr_publish.py stops its import on an invalid CFGMS_BASE_BRANCH; the
+# preflight is imported for its hold rule. Either failing is one status line.
+try:
+    ap = load("adr_publish", os.environ["ADR_LIB"])
+except Exception as exc:
+    print("ADR_PUBLISH_SWEEP_FAILED:config (adr_publish.py: %s)" % type(exc).__name__)
+    sys.exit(1)
 repo = os.environ["ADR_SWEEP_REPO"]
 
 if ap.is_autonomous():
     print("ADR_PUBLISH_SWEEP_REFUSED:autonomous (CFGMS_AUTONOMOUS is set: the /orc cycle or a person runs it on the host)")
     sys.exit(3)
 
-# The same rule as the preflight hold: an item whose body has a line that
-# starts with an adr-publish marker never goes to a build path; this sweep is
-# the path that publishes it.
-pf = load("preflight", os.environ["PF"])
+try:
+    # The same rule as the preflight hold: a body line that starts with an
+    # adr-publish marker keeps the item off every build path.
+    pf = load("preflight", os.environ["PF"])
+except Exception as exc:
+    print("ADR_PUBLISH_SWEEP_FAILED:config (po-cycle-preflight.py: %s)" % type(exc).__name__)
+    sys.exit(1)
 
 REEVE_REST_LOGIN = ap.REEVE_LOGIN + "[bot]"   # REST login of Reeve's GitHub App
-MAX_PUBLISH = 3            # adr_publish.py runs per sweep; the next cycle takes the rest
+MAX_PUBLISH = 3            # publish runs per sweep; the next cycle takes the rest
+MAX_PAGES = 20             # of 100 issues each
 RATE_LIMIT_EXIT = 75       # as lock-sweep: stop at the first rate-limit answer, no retry
 # The rate-limit pattern of pipeline-helper.sh lock-sweep (check_rate_limit).
 RATE_LIMIT_RE = re.compile(r'rate.?limit|abuse|secondary rate|HTTP 429|retry-after', re.I)
-PUBLISH_TIMEOUT = 900
+GH_TIMEOUT = 60
+PUBLISH_TIMEOUT = int(os.environ.get("CFGMS_TEST_ADR_PUBLISH_TIMEOUT") or 900)
+# Refusal reasons of adr_publish.py that carry a gh or git error text (its
+# _run and gh_json): only these are read for a rate limit. The detail of
+# another reason is data (a file name such as 044-api-rate-limits.md).
+TOOL_REASON_RE = re.compile(r"[a-z_]+_(?:failed|unreadable)")
 
 
 def abort_rate_limited(text):
@@ -2806,10 +2830,18 @@ def abort_rate_limited(text):
     sys.exit(RATE_LIMIT_EXIT)
 
 
+def tool_rate_limited(reason, detail):
+    return bool(TOOL_REASON_RE.fullmatch(reason or "") and RATE_LIMIT_RE.search(detail or ""))
+
+
 def gh_get(path):
-    """JSON of one REST GET, or None on an error. A rate-limit answer stops
-    the sweep."""
-    r = subprocess.run(["gh", "api", path], capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    """JSON of one REST GET, or None on an error or a timeout. A rate-limit
+    answer stops the sweep."""
+    try:
+        r = subprocess.run(["gh", "api", path], capture_output=True, text=True,
+                           stdin=subprocess.DEVNULL, timeout=GH_TIMEOUT)
+    except (OSError, subprocess.SubprocessError):
+        return None
     if RATE_LIMIT_RE.search(r.stderr or ""):
         abort_rate_limited(r.stderr.strip())
     if r.returncode != 0:
@@ -2820,13 +2852,24 @@ def gh_get(path):
         return None
 
 
-issues = gh_get("repos/%s/issues?creator=%s&state=open&labels=internal&per_page=100"
-                % (repo, REEVE_REST_LOGIN.replace("[", "%5B").replace("]", "%5D")))
-if not isinstance(issues, list):
-    print("ADR_PUBLISH_SWEEP_FAILED:list_read")
-    sys.exit(1)
-if len(issues) >= 100:
-    print("ADR_PUBLISH_SWEEP_NOTE:first_page_only (100 open internal issues by Reeve; the rest are not read)")
+def last_line(text):
+    lines = [l for l in (text or "").splitlines() if l.strip()]
+    return ap._clean(lines[-1]) if lines else ""
+
+
+issues = []
+base = ("repos/%s/issues?creator=%s&state=open&labels=internal&per_page=100"
+        % (repo, REEVE_REST_LOGIN.replace("[", "%5B").replace("]", "%5D")))
+for page_no in range(1, MAX_PAGES + 1):
+    page = gh_get("%s&page=%d" % (base, page_no))
+    if not isinstance(page, list):
+        print("ADR_PUBLISH_SWEEP_FAILED:list_read")
+        sys.exit(1)
+    issues += page
+    if len(page) < 100:
+        break
+else:
+    print("ADR_PUBLISH_SWEEP_NOTE:list_truncated (%d pages read)" % MAX_PAGES)
 
 due = []
 for i in issues:
@@ -2835,7 +2878,10 @@ for i in issues:
     user = i.get("user") or {}
     if user.get("login") != REEVE_REST_LOGIN or user.get("type") != "Bot":
         continue
-    if "internal" not in [l.get("name") for l in (i.get("labels") or []) if isinstance(l, dict)]:
+    # file-adr labels its issue `internal` and nothing else; Reeve's stories,
+    # bugs and epics carry more labels and are never published.
+    names = [l.get("name") if isinstance(l, dict) else None for l in (i.get("labels") or [])]
+    if names != ["internal"]:
         continue
     n = i.get("number")
     if not isinstance(n, int) or not ap.NUM_RE.fullmatch(str(n)):
@@ -2850,9 +2896,10 @@ if not due:
 
 counts = {"published": 0, "exists": 0, "refused": 0, "deferred": 0, "error": 0}
 runs = 0
-for n in sorted(due):
+for n in sorted(set(due)):
     branch = "adr/issue-%d" % n
-    # Cheap skip: a PR from the branch (any state), or the branch alone.
+    # Cheap skip: a PR from the branch of this repository (any state; the
+    # head filter owner:branch leaves out forks), or the branch alone.
     prs = gh_get("repos/%s/pulls?head=%s:%s&state=all&per_page=1" % (repo, ap.OWNER, branch))
     if not isinstance(prs, list):
         print("ADR_PUBLISH_ERROR:%d:pr_read_failed" % n)
@@ -2861,7 +2908,8 @@ for n in sorted(due):
     if prs:
         p = prs[0] if isinstance(prs[0], dict) else {}
         state = "merged" if p.get("merged_at") else str(p.get("state"))
-        print("ADR_PUBLISH_EXISTS:%d:pr:%s:%s:%s" % (n, p.get("number"), ap._clean(state), ap._clean(p.get("html_url"))))
+        print("ADR_PUBLISH_EXISTS:%d:pr:%s:%s:%s" % (n, ap._clean(p.get("number")), ap._clean(state),
+                                                    ap._clean(p.get("html_url"))))
         counts["exists"] += 1
         continue
     refs = gh_get("repos/%s/git/matching-refs/heads/%s" % (repo, branch))
@@ -2877,13 +2925,39 @@ for n in sorted(due):
         print("ADR_PUBLISH_DEFERRED:%d:cap_%d" % (n, MAX_PUBLISH))
         counts["deferred"] += 1
         continue
+    # The read-only checks of publish (author, edits, lock, block), here and
+    # with no clone: an issue they refuse takes no publish run, so refused
+    # issues cannot hold back a good one. publish runs them again.
+    try:
+        ap.issue_block(n)
+    except ap.Refusal as r:
+        if tool_rate_limited(r.reason, r.detail):
+            abort_rate_limited(r.detail)
+        print("ADR_PUBLISH_REFUSED:%d:%s %s" % (n, r.reason, ap._clean(r.detail)))
+        counts["refused"] += 1
+        continue
     runs += 1
     try:
-        r = subprocess.run([sys.executable, os.environ["ADR_PY"], str(n)], capture_output=True, text=True,
-                           stdin=subprocess.DEVNULL, timeout=PUBLISH_TIMEOUT)
-        rc, out, err = r.returncode, r.stdout, r.stderr
+        proc = subprocess.Popen([sys.executable, os.environ["ADR_PY"], str(n)], stdout=subprocess.PIPE,
+                                stderr=subprocess.PIPE, stdin=subprocess.DEVNULL, text=True,
+                                start_new_session=True)
+    except OSError as exc:
+        print("ADR_PUBLISH_ERROR:%d:start_failed %s" % (n, type(exc).__name__))
+        counts["error"] += 1
+        continue
+    try:
+        out, err = proc.communicate(timeout=PUBLISH_TIMEOUT)
     except subprocess.TimeoutExpired:
-        rc, out, err = None, "", ""
+        # publish runs gh and git as children: stop the whole group
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except OSError:
+            pass
+        proc.communicate()
+        print("ADR_PUBLISH_ERROR:%d:timeout %ds" % (n, PUBLISH_TIMEOUT))
+        counts["error"] += 1
+        continue
+    rc = proc.returncode
     lines = [l for l in out.splitlines() if l.startswith("ADR_PUBLISH:")]
     line = lines[-1] if lines else ""
     if line.startswith("ADR_PUBLISH:opened ") and rc == 0:
@@ -2892,15 +2966,18 @@ for n in sorted(due):
     elif line.startswith("ADR_PUBLISH:exists ") and rc == 0:
         print("ADR_PUBLISH_EXISTS:%d:%s" % (n, ap._clean(line.split(" ", 1)[1])))
         counts["exists"] += 1
+        runs -= 1              # nothing was published: no run spent
     elif line.startswith("ADR_PUBLISH:refused:"):
-        if RATE_LIMIT_RE.search(line) or RATE_LIMIT_RE.search(err or ""):
-            abort_rate_limited(line)
-        print("ADR_PUBLISH_REFUSED:%d:%s" % (n, ap._clean(line[len("ADR_PUBLISH:refused:"):])))
+        rest = line[len("ADR_PUBLISH:refused:"):]
+        reason, _, detail = rest.partition(" ")
+        if tool_rate_limited(reason, detail) or RATE_LIMIT_RE.search(err or ""):
+            abort_rate_limited(detail or err)
+        print("ADR_PUBLISH_REFUSED:%d:%s" % (n, ap._clean(rest)))
         counts["refused"] += 1
     else:
         if RATE_LIMIT_RE.search(err or ""):
             abort_rate_limited(err.strip())
-        print("ADR_PUBLISH_REFUSED:%d:no_result %s" % (n, "timeout" if rc is None else "exit_%d" % rc))
+        print("ADR_PUBLISH_REFUSED:%d:no_result exit_%d %s" % (n, rc, last_line(err)))
         counts["refused"] += 1
 
 print("ADR_PUBLISH_SWEEP:done:" + ":".join("%s=%d" % kv for kv in counts.items()))

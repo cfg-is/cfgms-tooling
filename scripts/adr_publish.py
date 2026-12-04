@@ -38,8 +38,9 @@ Command line (scripts/adr-publish.sh runs this file):
       to develop whose body states the text's sha256.
       The CFGMS_AUTONOMOUS refusal is advisory (agents hold the same token);
       the control is the founder's release of the class-approval PR.
-      Idempotent: when a pull request from `adr/issue-<N>` exists (any
-      state) or the branch exists on GitHub, it prints that and changes
+      Idempotent: when a pull request from `adr/issue-<N>` of cfg-is/cfgms
+      exists (any state; a PR from a fork's branch of that name does not
+      count) or the branch exists on GitHub, it prints that and changes
       nothing.
 
       The body says `Refs #N`, never a closing keyword: GitHub links a
@@ -362,12 +363,16 @@ def _pr_body(block, number):
 
 
 def existing(branch, clone=None):
-    """What already exists for this issue: a PR from `branch` (any state) or
-    the branch on GitHub; None when nothing does."""
+    """What already exists for this issue: a PR from `branch` of this
+    repository (any state) or the branch on GitHub; None when nothing does.
+    `gh pr list --head` also lists a PR from a fork's branch of the same
+    name: such a PR (isCrossRepository true) is not ours and does not count,
+    so a fork cannot stop a publish by opening one first."""
     prs = gh_json(["pr", "list", "--repo", REPO, "--head", branch, "--state", "all",
-                   "--json", "number,state,url"], "pr_list")
+                   "--json", "number,state,url,isCrossRepository"], "pr_list")
     if not isinstance(prs, list):
         raise Refusal("pr_list_unreadable")
+    prs = [p for p in prs if isinstance(p, dict) and p.get("isCrossRepository") is not True]
     if prs:
         p = prs[0]
         return "pr #%s %s %s" % (p.get("number"), p.get("state"), p.get("url"))

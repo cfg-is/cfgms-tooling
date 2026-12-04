@@ -511,6 +511,24 @@ class Publish(Base):
         self.assertFalse([c for c in self.gh_calls() if c[:2] in (["repo", "clone"], ["pr", "create"])])
         self.assertFalse(self.remote_has_branch("adr/issue-7"))
 
+    def test_a_fork_pr_with_the_branch_name_does_not_count(self):
+        """gh pr list --head also lists a PR from a fork's adr/issue-7: it is
+        not ours, so publish goes on and opens its own PR."""
+        self.state["prs"] = [{"number": 5, "state": "OPEN", "url": "u", "isCrossRepository": True}]
+        rc, out, _ = self.run_cli("7")
+        self.assertEqual(rc, 0, out)
+        self.assertTrue(out.startswith("ADR_PUBLISH:opened "), out)
+        self.assertTrue(self.remote_has_branch("adr/issue-7"))
+        lists = [c for c in self.gh_calls() if c[:2] == ["pr", "list"]]
+        self.assertTrue(lists and all("isCrossRepository" in c[c.index("--json") + 1] for c in lists))
+
+    def test_a_same_repo_pr_beside_a_fork_pr_counts(self):
+        self.state["prs"] = [{"number": 5, "state": "OPEN", "url": "f", "isCrossRepository": True},
+                             {"number": 6, "state": "CLOSED", "url": "u", "isCrossRepository": False}]
+        rc, out, _ = self.run_cli("7")
+        self.assertEqual((rc, out), (0, "ADR_PUBLISH:exists pr #6 CLOSED u"))
+        self.assertFalse(self.remote_has_branch("adr/issue-7"))
+
     def test_idempotent_when_the_branch_exists(self):
         self.git("push", "-q", self.remote, "develop:refs/heads/adr/issue-7", cwd=self.seed)
         before = self.git("-C", self.remote, "rev-parse", "adr/issue-7")
