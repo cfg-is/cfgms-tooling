@@ -4,15 +4,16 @@
 The founder approves an ADR's text in a conversation with Reeve. Reeve puts
 that text, word for word, in a cfgms issue, in one marked block that names the
 target path (the format is in README.md, "ADR publish block"). This script,
-run by a person on the host, copies the text to that path byte for byte and
-opens the pull request. No agent writes or changes the text. The pull request
+run on the host by the /orc cycle (`po-act.sh adr-publish-sweep`) or by a
+person, copies the text to that path byte for byte and opens the pull request. No agent writes or changes the text. The pull request
 is class approval (no_story_class.py: an ADR): a person reads and merges it.
 
 Command line (scripts/adr-publish.sh runs this file):
 
   adr_publish.py <issue>
       Publish. Refused when CFGMS_AUTONOMOUS is set (not empty/0/false/no):
-      an agent must not run it. Reads the issue with gh and refuses unless
+      an agent container must not run it; the /orc host cycle (variable
+      unset) runs it through `po-act.sh adr-publish-sweep`. Reads the issue with gh and refuses unless
         - the issue author is Reeve's GitHub App (GraphQL author: Bot
           `cfg-reeve`), and the last editor of the body and every entry of
           the body's edit history are that App too (a person or another
@@ -37,8 +38,9 @@ Command line (scripts/adr-publish.sh runs this file):
       to develop whose body states the text's sha256.
       The CFGMS_AUTONOMOUS refusal is advisory (agents hold the same token);
       the control is the founder's release of the class-approval PR.
-      Idempotent: when a pull request from `adr/issue-<N>` exists (any
-      state) or the branch exists on GitHub, it prints that and changes
+      Idempotent: when a pull request from `adr/issue-<N>` of cfg-is/cfgms
+      exists (any state; a PR from a fork's branch of that name does not
+      count) or the branch exists on GitHub, it prints that and changes
       nothing.
 
       The body says `Refs #N`, never a closing keyword: GitHub links a
@@ -361,12 +363,16 @@ def _pr_body(block, number):
 
 
 def existing(branch, clone=None):
-    """What already exists for this issue: a PR from `branch` (any state) or
-    the branch on GitHub; None when nothing does."""
+    """What already exists for this issue: a PR from `branch` of this
+    repository (any state) or the branch on GitHub; None when nothing does.
+    `gh pr list --head` also lists a PR from a fork's branch of the same
+    name: such a PR (isCrossRepository true) is not ours and does not count,
+    so a fork cannot stop a publish by opening one first."""
     prs = gh_json(["pr", "list", "--repo", REPO, "--head", branch, "--state", "all",
-                   "--json", "number,state,url"], "pr_list")
+                   "--limit", "100", "--json", "number,state,url,isCrossRepository"], "pr_list")
     if not isinstance(prs, list):
         raise Refusal("pr_list_unreadable")
+    prs = [p for p in prs if isinstance(p, dict) and p.get("isCrossRepository") is not True]
     if prs:
         p = prs[0]
         return "pr #%s %s %s" % (p.get("number"), p.get("state"), p.get("url"))
@@ -396,7 +402,7 @@ def write_new_bytes(full, data):
 
 def publish(number):
     if is_autonomous():
-        raise Refusal("autonomous", "CFGMS_AUTONOMOUS is set: a person runs adr-publish on the host")
+        raise Refusal("autonomous", "CFGMS_AUTONOMOUS is set: the /orc cycle or a person runs adr-publish on the host")
     block = issue_block(number)
     branch = "adr/issue-%d" % number
     found = existing(branch)
