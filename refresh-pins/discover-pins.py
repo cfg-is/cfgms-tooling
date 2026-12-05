@@ -12,11 +12,18 @@ Discovery sources:
   `docker pull` / `pull_with_retry` pre-pull steps that warm a golang: base
   image ahead of the build — these must move in lockstep with the Dockerfile
   FROM line below but live in a workflow step, not a Dockerfile.
-- **/Dockerfile*      — FROM golang:X tags (toolchain, lockstep) and every other
-  base image (alpine, debian, ...) as its own `kind: "docker"` pin. Globbed from
-  the repo root, not from cmd/ and .claude/tooling/devcontainer/ only: Dockerfile.test-runner
-  sits at the root and was invisible to the earlier globs, so a toolchain bump
-  left the image that runs the integration suites on the old Go version.
+- **/Dockerfile*, **/Containerfile* — FROM golang:X tags (toolchain, lockstep)
+  and every other base image (alpine, debian, ...) as its own `kind: "docker"`
+  pin. Globbed from the repo root, not from cmd/ and .claude/tooling/devcontainer/ only:
+  Dockerfile.test-runner sits at the root and was invisible to the earlier
+  globs, so a toolchain bump left the image that runs the integration suites on
+  the old Go version. A FROM that names a global build arg (`ARG BASE=<ref>`
+  before the first FROM, then `FROM ${BASE}`) resolves to the arg's default, and
+  the location is the ARG line, which is where the pin is edited.
+- the same files — OS packages pinned to a version inside an `apt-get install`
+  / `apt install` / `apk add` command (`procps=2:4.0.4-9`), `kind: "os-package"`.
+  Only tokens of an install command are read, so a `--interval=30s` flag or an
+  ENV assignment is never mistaken for a package pin.
 - **/*.ps1            — every PowerShell script in the repo (windows-setup.ps1
   today). Tool-pin version strings are grepped here the same as the other
   install-surface files; a matched `Url = '...'` line also pulls in its
@@ -106,9 +113,14 @@ def all_dockerfiles(root: Path) -> list[Path]:
     integration suites. A toolchain bump driven by this inventory would have
     left it on the old Go version, so base-image discovery globs from the root
     and filters vendored trees instead of enumerating known locations.
+
+    Containerfile is the same format under the name podman and buildah default
+    to; the test cell's virtual-steward image is built from one, and with a
+    Dockerfile-only glob its base image and package pins were never inventoried.
     """
+    found = set(root.glob("**/Dockerfile*")) | set(root.glob("**/Containerfile*"))
     out: list[Path] = []
-    for f in sorted(root.glob("**/Dockerfile*")):
+    for f in sorted(found):
         if _VENDOR_DIRS & set(f.relative_to(root).parts):
             continue
         if f.is_file():
@@ -146,6 +158,60 @@ _FROM_RE = re.compile(
 )
 
 
+#: ARG <name>[=<default>] — only the default matters for a FROM line.
+_ARG_RE = re.compile(r"^\s*ARG\s+(?P<name>[A-Za-z_][A-Za-z0-9_]*)=(?P<value>\S+)\s*$")
+#: ${NAME} or $NAME inside a FROM reference. ${NAME:-x} and other modifiers are
+#: not matched and leave the reference unresolved.
+_ARG_USE_RE = re.compile(r"\$\{(?P<b>[A-Za-z_][A-Za-z0-9_]*)\}|\$(?P<p>[A-Za-z_][A-Za-z0-9_]*)")
+
+
+def from_refs(lines: list[str], rel: str):
+    """Yield (line_no, ref, locations, resolved) for every FROM line.
+
+    A global build arg (an `ARG name=default` before the first FROM) is the
+    only kind a FROM line can use, so only those are substituted. A reference
+    that still holds a `$` afterwards comes back with resolved=False and the
+    FROM line as its location. A substituted reference names the ARG line(s)
+    as its locations: the version is edited there, not on the FROM line.
+    """
+    global_args: dict[str, tuple[str, int, str]] = {}
+    seen_from = False
+    for i, line in enumerate(lines, 1):
+        if line.lstrip().startswith("#"):
+            continue
+        if not seen_from:
+            a = _ARG_RE.match(line)
+            if a:
+                global_args[a.group("name")] = (a.group("value").strip("\"'"), i, line.strip())
+                continue
+        m = _FROM_RE.match(line)
+        if not m:
+            continue
+        seen_from = True
+        ref = m.group("ref")
+        if "$" not in ref:
+            yield i, ref, [{"file": rel, "line": i, "match": line.strip()}], True
+            continue
+        used: list[str] = []
+
+        def sub(mm, used=used):
+            name = mm.group("b") or mm.group("p")
+            if name not in global_args:
+                return mm.group(0)
+            used.append(name)
+            return global_args[name][0]
+
+        resolved = _ARG_USE_RE.sub(sub, ref)
+        if "$" in resolved or not used:
+            yield i, ref, [{"file": rel, "line": i, "match": line.strip()}], False
+            continue
+        locs = []
+        for name in dict.fromkeys(used):
+            _, n, text = global_args[name]
+            locs.append({"file": rel, "line": n, "match": text})
+        yield i, resolved, locs, True
+
+
 def parse_image_ref(ref: str) -> tuple[str, str, str] | None:
     """Split a Docker image reference into (image, tag, digest).
 
@@ -157,7 +223,16 @@ def parse_image_ref(ref: str) -> tuple[str, str, str] | None:
     after the last slash. Anything earlier is a registry port, which belongs to
     the image. Splitting from the right is what makes a registry host with a
     port parse correctly.
+
+    Docker Hub's long form (`docker.io/library/debian`, `docker.io/org/img`) is
+    shortened to the name the rest of the inventory uses (`debian`, `org/img`):
+    both spellings resolve to the same image, and without this the same tag
+    pinned at two digests in two files is never reported as drift.
     """
+    for prefix in ("docker.io/library/", "docker.io/"):
+        if ref.startswith(prefix):
+            ref = ref[len(prefix):]
+            break
     digest = ""
     if "@" in ref:
         ref, _, digest = ref.partition("@")
@@ -262,23 +337,17 @@ def discover_base_images(root: Path) -> list[dict]:
         except (UnicodeDecodeError, OSError):
             continue
         rel = df.relative_to(root).as_posix()
-        for i, line in enumerate(lines, 1):
-            if line.lstrip().startswith("#"):
-                continue
-            m = _FROM_RE.match(line)
-            if not m:
-                continue
-            ref = m.group("ref")
-
-            # A build-arg-substituted reference (FROM ${BASE}, FROM node:${VER})
-            # cannot be resolved without evaluating the build. Warn on stderr
-            # rather than skipping quietly: a silently dropped FROM line is
-            # exactly the failure this discoverer exists to remove, and stderr
-            # keeps the JSON on stdout parseable.
-            if "$" in ref:
+        for i, ref, locs, ok in from_refs(lines, rel):
+            # A build arg with no global default (FROM ${BASE} with BASE set
+            # only by --build-arg, FROM --platform=... node:${VER} with VER
+            # stage-scoped) cannot be resolved without evaluating the build.
+            # Warn on stderr rather than skipping quietly: a silently dropped
+            # FROM line is exactly the failure this discoverer exists to
+            # remove, and stderr keeps the JSON on stdout parseable.
+            if not ok:
                 print(
                     f"discover-pins: WARNING {rel}:{i} build-arg FROM not "
-                    f"resolvable, image left untracked: {line.strip()}",
+                    f"resolvable, image left untracked: {locs[0]['match']}",
                     file=sys.stderr,
                 )
                 continue
@@ -297,9 +366,12 @@ def discover_base_images(root: Path) -> list[dict]:
             image, tag, digest = parsed
             if image == "golang" or image.endswith("/golang"):
                 continue
-            by_pin.setdefault((image, tag, digest), []).append(
-                {"file": rel, "line": i, "match": line.strip()}
-            )
+            bucket = by_pin.setdefault((image, tag, digest), [])
+            for loc in locs:
+                # Two FROM lines on one ARG (a verify stage and the final stage)
+                # are one place to edit, so one location.
+                if loc not in bucket:
+                    bucket.append(loc)
 
     # The CI image list: one entry per image CI pulls, including compose test
     # services no Dockerfile mentions. golang: entries belong to the
@@ -361,13 +433,9 @@ def discover_golang_digests(root: Path) -> list[dict]:
         except (UnicodeDecodeError, OSError):
             continue
         rel = df.relative_to(root).as_posix()
-        for i, line in enumerate(lines, 1):
-            if line.lstrip().startswith("#"):
+        for _, ref, locs, ok in from_refs(lines, rel):
+            if not ok:
                 continue
-            m = _FROM_RE.match(line)
-            if not m or "$" in m.group("ref"):
-                continue
-            ref = m.group("ref")
             if ref.startswith(CI_MIRROR_REGISTRY + "/"):
                 ref = ref[len(CI_MIRROR_REGISTRY) + 1:]
             parsed = parse_image_ref(ref)
@@ -376,9 +444,10 @@ def discover_golang_digests(root: Path) -> list[dict]:
             _, tag, digest = parsed
             if not tag or not digest:
                 continue
-            by_pin.setdefault((tag, digest), []).append(
-                {"file": rel, "line": i, "match": line.strip()}
-            )
+            bucket = by_pin.setdefault((tag, digest), [])
+            for loc in locs:
+                if loc not in bucket:
+                    bucket.append(loc)
 
     for e in read_ci_images(root):
         if not _is_golang(e["image"]):
@@ -408,6 +477,102 @@ def discover_golang_digests(root: Path) -> list[dict]:
             pin["mirror_name"] = mirrors[(tag, digest)]
             pin["mirror"] = f"{CI_MIRROR_REGISTRY}/{mirrors[(tag, digest)]}:{tag}"
         pins.append(pin)
+    return pins
+
+
+#: The install verbs whose arguments are package names. apt-get and apt use
+#: name=version; apk uses name=version too (name~version is a fuzzy match, not a pin).
+_INSTALL_VERBS = {("apt-get", "install"): "apt", ("apt", "install"): "apt", ("apk", "add"): "apk"}
+_PKG_PIN_RE = re.compile(r"^(?P<name>[a-z0-9][a-z0-9.+-]*)=(?P<version>[A-Za-z0-9.+:~_-]+)$")
+
+
+def _logical_instructions(lines: list[str]):
+    """Yield (first_line_no, last_line_no, text) per instruction, joining `\\` continuations."""
+    buf: list[str] = []
+    start = 0
+    for i, line in enumerate(lines, 1):
+        stripped = line.strip()
+        if not buf and (not stripped or stripped.startswith("#")):
+            continue
+        if not buf:
+            start = i
+        if stripped.startswith("#"):
+            continue  # a comment line inside a continued instruction
+        if stripped.endswith("\\"):
+            buf.append(stripped[:-1])
+            continue
+        buf.append(stripped)
+        yield start, i, " ".join(buf)
+        buf = []
+    if buf:
+        yield start, len(lines), " ".join(buf)
+
+
+def discover_os_packages(root: Path) -> list[dict]:
+    """OS packages pinned to a version in a Dockerfile/Containerfile install command.
+
+    `apt-get install -y procps=2:4.0.4-9` fixes the package version the image
+    ships; nothing else in the sweep looks at it. One `kind: "os-package"` pin
+    per unique (manager, package, version). The image scan, not GHSA, carries
+    their CVEs, so `ecosystem` is None as for base images; `image` names the
+    stage's base so the reader knows which distribution release the version
+    belongs to.
+    """
+    by_pin: dict[tuple[str, str, str], dict] = {}
+    for df in all_dockerfiles(root):
+        try:
+            lines = df.read_text().splitlines()
+        except (UnicodeDecodeError, OSError):
+            continue
+        rel = df.relative_to(root).as_posix()
+        stage_image: dict[int, str] = {}
+        for i, ref, _, ok in from_refs(lines, rel):
+            stage_image[i] = ref if ok else ""
+        for first, last, text in _logical_instructions(lines):
+            if not text.upper().startswith("RUN "):
+                continue
+            base = ""
+            for n in sorted(stage_image):
+                if n < first:
+                    base = stage_image[n]
+            for command in re.split(r"&&|\|\||;", text[4:]):
+                words = command.split()
+                manager = None
+                for k in range(len(words) - 1):
+                    if (words[k], words[k + 1]) in _INSTALL_VERBS:
+                        manager = _INSTALL_VERBS[(words[k], words[k + 1])]
+                        words = words[k + 2:]
+                        break
+                if manager is None:
+                    continue
+                for w in words:
+                    if w.startswith("-"):
+                        continue
+                    m = _PKG_PIN_RE.match(w)
+                    if not m:
+                        continue
+                    line_no = next((n for n in range(first, last + 1) if w in lines[n - 1]), first)
+                    key = (manager, m.group("name"), m.group("version"))
+                    pin = by_pin.setdefault(key, {"image": base, "locations": []})
+                    loc = {"file": rel, "line": line_no, "match": lines[line_no - 1].strip()}
+                    if loc not in pin["locations"]:
+                        pin["locations"].append(loc)
+
+    pins: list[dict] = []
+    for (manager, name, version), d in sorted(by_pin.items()):
+        source = (f"https://packages.debian.org/search?keywords={name}&searchon=names&exact=1"
+                  if manager == "apt" else f"https://pkgs.alpinelinux.org/packages?name={name}")
+        pins.append({
+            "name": f"{manager}:{name}",
+            "kind": "os-package",
+            "manager": manager,
+            "current": version,
+            "image": d["image"] or None,
+            "release_source": source,
+            "ecosystem": None,  # OS-package CVEs come from the image scan, not GHSA
+            "package": name,
+            "locations": d["locations"],
+        })
     return pins
 
 
@@ -957,6 +1122,7 @@ def main() -> int:
     inventory.extend(discover_mcp_pins(root))
     inventory.extend(discover_base_images(root))
     inventory.extend(discover_golang_digests(root))
+    inventory.extend(discover_os_packages(root))
     inventory.extend(discover_go_modules(root))
     inventory.extend(discover_npm_packages(root))
     for d in report_tag_digest_drift(inventory):

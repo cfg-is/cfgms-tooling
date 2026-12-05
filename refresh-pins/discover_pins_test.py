@@ -448,6 +448,76 @@ def main() -> int:
         check(not any("$" in p["name"] for p in argpins),
               "a build-arg FROM never becomes a bogus pin")
 
+        print("Containerfile, global build-arg FROM and OS package pins")
+        crepo = Path(td) / "crepo"
+        (crepo / "image").mkdir(parents=True)
+        (crepo / "go.mod").write_text("module e\n\ngo 1.26\n")
+        (crepo / "image" / "Containerfile").write_text(
+            "# a comment\n"
+            "ARG BASE=docker.io/library/debian:trixie-slim@sha256:" + "8" * 64 + "\n"
+            "FROM ${BASE} AS verify\n"
+            "RUN apt-get update \\\n"
+            " && apt-get install -y --no-install-recommends python3-cryptography=43.0.0-3+deb13u1 \\\n"
+            " && rm -rf /var/lib/apt/lists/*\n"
+            "FROM ${BASE}\n"
+            "ARG STAGE_ONLY=alpine:3.23\n"
+            "FROM ${STAGE_ONLY} AS late\n"
+            "FROM ${NEVER_SET}\n"
+            "RUN apt-get update && apt-get install -y procps=2:4.0.4-9 iproute2=6.15.0-1 curl \\\n"
+            "    # a comment inside the continuation\n"
+            "    tini && apk add --no-cache musl=1.2.5-r0 bash~5.2\n"
+            "ENV FOO=1.2.3\n"
+            "HEALTHCHECK --interval=30s --timeout=5s CMD true\n"
+            "RUN pip install requests==2.32.0\n"
+        )
+        (crepo / "Dockerfile").write_text("FROM debian:trixie-slim@sha256:" + "a" * 64 + "\n")
+        subprocess.run(["git", "init", "-q"], cwd=crepo, check=True)
+        check([f.relative_to(crepo).as_posix() for f in dp.all_dockerfiles(crepo)]
+              == ["Dockerfile", "image/Containerfile"],
+              "Containerfiles are discovered alongside Dockerfiles")
+        clist = dp.discover_base_images(crepo)
+        cpins = {p["name"] for p in clist}
+        deb = [p for p in clist if p["package"] == "debian" and p["digest"] == "sha256:" + "8" * 64]
+        check(len(deb) == 1 and deb[0]["name"] == "docker:debian:trixie-slim",
+              "a FROM ${BASE} resolves to the global ARG default, with docker.io/library/ shortened",
+              f"saw {sorted(cpins)}")
+        check(len(deb) == 1 and [(l["file"], l["line"]) for l in deb[0]["locations"]] == [("image/Containerfile", 2)],
+              "the resolved pin's single location is the ARG line, even with two FROM lines on it",
+              str(deb[0]["locations"] if deb else None))
+        check("docker:alpine:3.23" not in cpins,
+              "an ARG declared after the first FROM is stage-scoped and never resolves a FROM",
+              f"saw {sorted(cpins)}")
+        check(not any("$" in n for n in cpins), "an unset build arg never becomes a pin")
+        drift = dp.report_tag_digest_drift(clist)
+        check(any(d["package"] == "debian" and d["tag"] == "trixie-slim" for d in drift),
+              "the long and short Docker Hub spellings of one tag at two digests are reported as drift",
+              str(drift))
+        run = subprocess.run([sys.executable, "-I", str(_HERE / "discover-pins.py")], cwd=crepo,
+                             capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=60)
+        check("image/Containerfile:9 build-arg FROM not resolvable" in run.stderr
+              and "image/Containerfile:10 build-arg FROM not resolvable" in run.stderr,
+              "an unresolvable build-arg FROM is still warned about on stderr", run.stderr[-500:])
+
+        osp = {p["name"]: p for p in dp.discover_os_packages(crepo)}
+        check(set(osp) == {"apt:python3-cryptography", "apt:procps", "apt:iproute2", "apk:musl"},
+              "only name=version tokens of install commands are package pins (no flags, ENV, pip, fuzzy apk, unpinned)",
+              f"saw {sorted(osp)}")
+        check(osp.get("apt:procps", {}).get("current") == "2:4.0.4-9"
+              and osp.get("apt:python3-cryptography", {}).get("current") == "43.0.0-3+deb13u1",
+              "epoch and +debNuN versions are kept whole")
+        check([(l["file"], l["line"]) for l in osp.get("apt:python3-cryptography", {}).get("locations", [])]
+              == [("image/Containerfile", 5)],
+              "a pin inside a continued RUN points at its own physical line")
+        check(osp.get("apk:musl", {}).get("locations", [{}])[0].get("line") == 13,
+              "a pin after a comment line inside a continuation still finds its line")
+        check(all(p["kind"] == "os-package" and p["ecosystem"] is None for p in osp.values()),
+              "os-package pins carry kind os-package and no GHSA ecosystem")
+        check(osp.get("apt:python3-cryptography", {}).get("image")
+              == "docker.io/library/debian:trixie-slim@sha256:" + "8" * 64,
+              "an os-package pin names its stage's resolved base image", str(osp.get("apt:python3-cryptography")))
+        check(osp.get("apt:procps", {}).get("image") is None,
+              "a pin in a stage whose base cannot be resolved names no image", str(osp.get("apt:procps")))
+
         print("go modules")
         mods = {p["package"] for p in modules}
         check("github.com/spf13/cobra" in mods, "discovers a direct requirement",

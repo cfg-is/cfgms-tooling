@@ -14,8 +14,9 @@
 # The build fails unless the signature verifies for <ver>, linux, amd64.
 # Run:     see testcell/load/README.md.
 
-# Debian trixie-slim, pinned by digest.
-ARG BASE=docker.io/library/debian@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
+# Debian trixie-slim, pinned by digest. The tag is informational (the digest is what resolves) and lets
+# refresh-pins compare the digest with what trixie-slim points at today.
+ARG BASE=docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0
 
 FROM ${BASE} AS verify
 ARG STEWARD_VERSION
