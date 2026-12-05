@@ -384,6 +384,39 @@ class CompareTests(unittest.TestCase):
         self.assertTrue(any("error rate 0.00% -> 20.00%" in r for r in regs))
         self.assertTrue(any("p95 500 ms -> 900 ms" in r for r in regs))
 
+    def drift(self, rev, ms, ts, n=10):
+        return [{"revision": rev, "scenario": "drift", "step": "corrected", "ok": True, "ms": ms, "ts": ts}
+                for _ in range(n)]
+
+    def test_drift_corrected_ceiling(self):
+        # The two lab false alerts: a 60 s interval, baseline landing early (34 s),
+        # candidate later in the same window (56 s): over 1.5x, under 60 s + 30 s.
+        settings = {"scenarios": ["config_push", "drift"], "config_push": {"converge_interval": "60s"}}
+        ceil = driver.latency_ceilings(settings)
+        self.assertEqual(ceil, {"drift/corrected": 90000})
+        s, f = driver.summarize(self.drift("a", 34000, "2026-11-28T00:00:00Z") +
+                                self.drift("b", 56000, "2026-11-29T00:00:00Z"))
+        verdict, _, _, regs, notes = driver.compare(s, f, TH, ceilings=ceil)
+        self.assertEqual((verdict, regs), (driver.OK, []))
+        self.assertTrue(any("within the 90000 ms schedule ceiling" in n for n in notes), notes)
+        # Without the ceiling the same samples are the false regression.
+        self.assertEqual(driver.compare(s, f, TH)[0], driver.REGRESSION)
+        # Past the ceiling (and the ratio) it is still a regression.
+        s, f = driver.summarize(self.drift("a", 34000, "2026-11-28T00:00:00Z") +
+                                self.drift("b", 95000, "2026-11-29T00:00:00Z"))
+        verdict, _, _, regs, _ = driver.compare(s, f, TH, ceilings=ceil)
+        self.assertEqual(verdict, driver.REGRESSION)
+        self.assertTrue(any(r.startswith("drift/corrected: p95 34000 ms -> 95000 ms") for r in regs), regs)
+
+    def test_latency_ceilings_only_with_drift_and_an_interval(self):
+        self.assertEqual(driver.latency_ceilings({"scenarios": ["config_push"],
+                                                  "config_push": {"converge_interval": "60s"}}), {})
+        self.assertEqual(driver.latency_ceilings({"scenarios": ["config_push", "drift"],
+                                                  "config_push": {"converge_interval": None}}), {})
+        self.assertEqual(driver.latency_ceilings({"scenarios": ["config_push", "drift"],
+                                                  "config_push": {"converge_interval": "2m"}}),
+                         {"drift/corrected": 150000})
+
     def test_baseline_skips_revisions_without_enough_samples(self):
         rows = self.series("a", 500, "2026-11-27T00:00:00Z") + \
             self.series("thin", 5000, "2026-11-28T00:00:00Z", n=2) + \
