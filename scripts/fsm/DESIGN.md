@@ -63,7 +63,7 @@ nor with `A` as a work tree). It snapshots a no-follow copy of `A` through
 | `SNAPSHOT` | supervisor | Build the candidate tree from `A`, filter it (§6), scan it (§6.4) |
 | `VALIDATE` | validator container | `make test-agent-complete` on `(BASE, candidate_tree)`; verdict from `docker wait` |
 | `SYNC` | supervisor | Bring the candidate onto current `origin/develop` (issue/branch; fix-pr only when needed, §5.2) |
-| `PUBLISH` | supervisor | Idempotent sub-steps: commit, push, find-or-create PR, landed check |
+| `PUBLISH` | supervisor | Idempotent sub-steps: commit, push, find-or-create PR, landed check, validator status |
 | `REPORT` | supervisor | Board, follow-ups, manifest, ledger, lease release |
 | `NO_OP` | supervisor | fix-pr/resolve with nothing actionable |
 | `REFUSED` | supervisor | PREPARE gate refused or deferred; no WIP; prints `FSM_REFUSED:<target>:<reason>` or `DISPATCH_DEFERRED:<target>:<reason>`; the lease is released only if this run acquired it or was handed it (`--acquire-lease`, `--lease-handoff`) |
@@ -334,6 +334,38 @@ a verdict, not only FSM slices:
 The PR head's own Makefile defines `test-agent-complete`, as for a slice. The
 host's GitHub token posts the status; an agent container holds the same
 token today, so the status is as strong as the other checks on the PR.
+
+Who starts it, and who reads the result:
+
+- FSM publish: after `landed`, the sub-step `status` posts `validator` =
+  success on the published head (its tree passed §7 before publish). Once per
+  head (`publish_step step=status`). A failed post is a `note`; the publish
+  stands and the preflight below asks for a run.
+- `/orc` preflight (`po-cycle-preflight.py`): `validator_status` on each PR
+  summary, and `validator_recommendations`:
+  - `validate_head {pr, head}`: no validator status on the head; a `pending`
+    status older than the run timeout + 15 minutes with no
+    `cfg-validate-pr-<N>` running; an `error` status while this host started
+    at most 2 retries of the head (`~/.cache/cfgms-validator/heads/<sha>.json`).
+    Not for drafts, queued PRs or unreleased external PRs.
+  - `validate_develop {sha}`: the base-branch tip has no result yet (or an
+    `error` with retries left), no PR head waits, the capacity gate has room
+    and no `cfg-validate-develop` runs.
+- The stuck-CI check and `po-act.sh rerun` never count the `validator` status:
+  a long validator run is not a stuck workflow, and a re-run cannot clear it.
+- `pipeline-watch.sh`: `pr_head pr=<N> head=<sha>` for a new PR head and
+  `container_exited name=cfg-validate-pr-<N>` when a validator container ends.
+
+The gate, `CFGMS_VALIDATOR_GATE=1` (default off, for the soak):
+
+- on: the `validator` status counts in the preflight CI verdict and in the
+  watcher's `checks_green` / `checks_red`; `po-act.sh enqueue` refuses unless
+  the head it binds the merge to has `validator` = success
+  (`ENQUEUE_REFUSED:<pr>:validator_<state>`, state `none` when absent); a
+  failed base-branch tip run is a failing `code_health` check `validator`,
+  so the broken-develop path takes it.
+- off: the status is reported (`validator_status`, `validator_recommendations`,
+  a degraded reason for a failed tip) and changes no other decision.
 
 ## 8. AGENT sessions
 

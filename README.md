@@ -771,6 +771,12 @@ the host under `~/.cache/cfgms-validator/logs/`.
 - At most `CFGMS_PR_VALIDATE_MAX` (default 1) PR validators run at once, and
   only when the host capacity gate has room (`VALIDATE_DEFERRED:resources`).
 - `validate-develop --sha <sha>` does the same for the base branch tip.
+- The `/orc` preflight lists `validate_head` and `validate_develop` in
+  `validator_recommendations`. An FSM publish posts `success` on the head it
+  validated, so a slice needs no second run.
+- `CFGMS_VALIDATOR_GATE=1` makes the status count: in the CI verdict, in
+  `po-act.sh enqueue` (refused without `validator` = success on the head) and
+  in the broken-develop check. Off (the default) it is reported only.
 
 See `scripts/fsm/DESIGN.md` §7.1.
 

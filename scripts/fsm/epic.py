@@ -1491,6 +1491,7 @@ class EpicSupervisor(sup.Supervisor):
             pub.push(sha, head)
             number, url = pub.pr(title, body_file, round_body_file=round_file)
             pub.landed(sha, number, tree)
+            pub.status(sha)
         except sup.Interrupted:
             raise
         except (publish.PublishError, gitops.GitError, RuntimeError, subprocess.TimeoutExpired) as exc:

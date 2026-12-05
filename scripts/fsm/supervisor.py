@@ -967,6 +967,7 @@ class Supervisor:
             number, url = pub.pr(subject, body_file, round_body_file=round_file,
                                  wip_ready_title=subject)
             pub.landed(sha, number, tree)
+            pub.status(sha)
         except publish.PublishError as exc:
             self.run.append("note", publish_error=str(exc)[:500])
             return "step_failed", {"step": exc.step}

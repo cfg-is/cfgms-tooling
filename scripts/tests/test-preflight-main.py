@@ -162,6 +162,8 @@ class PreflightMain(unittest.TestCase):
                       "issues": {"7": {"title": "epic 7", "labels": ["epic"]}}}
         self.board = [item(7, "Ready", "epic 7")]
         self.code_health = {"ok": True, "skipped": False, "checks": {}}
+        self.validators = []
+        self.develop_record = {}
         self.old_env = dict(os.environ)
         for name in ("CFGMS_TEST_PIPELINE_HELPER", "CFGMS_OWNER_MAX_RUNS"):
             os.environ.pop(name, None)
@@ -201,6 +203,8 @@ class PreflightMain(unittest.TestCase):
         # not this machine's memory
         pf.host_capacity = lambda: dict(capacity or {"available": None})
         pf.running_containers = lambda: []                         # not this machine's containers
+        pf.running_validator_containers = lambda: list(self.validators)
+        pf.validator_develop_record = lambda: dict(self.develop_record)  # not this host's validator
         self.pf = pf
         return pf.main()
 
@@ -630,6 +634,32 @@ class PreflightMain(unittest.TestCase):
         recs = self.review(self.run_main())
         self.assertNotIn("Blocked", recs[55]["reason"])
         self.assertNotIn("Blocked", recs[56]["reason"])
+
+    def test_validator_recommendations(self):
+        # DESIGN.md §7.1: a head with no validator status gets validate_head;
+        # the base-branch tip waits while a head waits
+        self.world["prs"] = [pr_node(56, "feature/story-8-agent")]
+        self.world["issues"]["8"] = {"title": "story 8"}
+        self.code_health = {"ok": True, "skipped": False, "checks": {}, "develop_sha": "d" * 40}
+        out = self.run_main(capacity={"available": True})
+        self.assertEqual([(r["action"], r.get("pr"), r.get("head")) for r in out["validator_recommendations"]],
+                         [("validate_head", 56, SHA)])
+        self.assertEqual(out["prs_open"][0]["validator_status"]["state"], "none")
+        self.assertFalse(out["validator_gate_live"])
+        # no PR head waiting and a free slot: the tip
+        self.world["prs"] = []
+        out = self.run_main(capacity={"available": True})
+        self.assertEqual([(r["action"], r.get("sha")) for r in out["validator_recommendations"]],
+                         [("validate_develop", "d" * 40)])
+        # a failed tip: reported only while the gate is off
+        self.develop_record = {"sha": "d" * 40, "verdict": "fail"}
+        out = self.run_main(capacity={"available": True})
+        self.assertFalse(out["dispatch_blocked"])
+        self.assertTrue(any("validator: make test-agent-complete failed" in r for r in out["degraded_reasons"]))
+        os.environ["CFGMS_VALIDATOR_GATE"] = "1"
+        out = self.run_main(capacity={"available": True})
+        self.assertTrue(out["dispatch_blocked"])
+        self.assertFalse(out["code_health"]["checks"]["validator"]["ok"])
 
     def test_a_slice_with_no_active_owner_run_needs_a_person(self):
         self.world["prs"] = [pr_node(55, "feature/epic-7-slice-1")]

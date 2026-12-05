@@ -264,7 +264,7 @@ class TestCrashResume(Base):
         self.assertEqual(len(prs), 1)
         self.assertEqual(self.f.remote_head(BRANCH), pushed)
         steps = [r["step"] for r in self.f.state_records(rid, "publish_step")]
-        self.assertEqual(steps, ["commit", "push", "pr", "landed"])
+        self.assertEqual(steps, ["commit", "push", "pr", "landed", "status"])
         self.assertEqual(self.f.path_states(rid)[-1], ("PUBLISH", "published", "REPORT"))
         self.assertEqual(len(self.f.records("docker-agent")), 1)
         self.assertEqual(self.f.manifest(rid)["fsm_final_state"], "REPORT")
@@ -280,7 +280,7 @@ class TestCrashResume(Base):
         prs = self.f.gh()["prs"]
         self.assertEqual(len(prs), 1)
         self.assertEqual(prs[0]["comments"], [])       # its own new PR: no round comment
-        self.assertTrue(self.f.state_records(rid, "publish_step")[-2]["created"])
+        self.assertTrue(self.f.state_records(rid, "publish_step")[-3]["created"])
 
     def test_resume_of_live_run_is_refused(self):
         sess = [[{"op": "write", "path": "src/new.go", "content": "package src\n"}]]

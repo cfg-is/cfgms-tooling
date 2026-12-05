@@ -57,12 +57,17 @@ S="$GH_STATE"
 jqf=""
 args=("$@")
 for ((i = 0; i < ${#args[@]}; i++)); do
-  [[ "${args[$i]}" == "--jq" ]] && jqf="${args[$((i + 1))]}"
+  [[ "${args[$i]}" == "--jq" || "${args[$i]}" == "-q" ]] && jqf="${args[$((i + 1))]}"
 done
 case "$1 $2" in
   "pr view")
     case "$*" in
       *"--json author --jq"*) echo jrdnr ;;
+      *statusCheckRollup*)
+        # a failed workflow check and a failed validator status (rerun test)
+        jq -r "$jqf" <<<'{"statusCheckRollup":[
+          {"name":"unit-tests","conclusion":"FAILURE","detailsUrl":"https://github.com/cfg-is/cfgms/actions/runs/222/job/1"},
+          {"context":"validator","state":"FAILURE","conclusion":"FAILURE","detailsUrl":"https://example.invalid/actions/runs/111/job/2"}]}' ;;
       *headRefOid*)  echo "$HEAD_SHA" ;;
       *baseRefName*) echo "${CFGMS_BASE_BRANCH:-develop}" ;;
       *headRefName*) echo feature/story-12-agent ;;
@@ -77,6 +82,14 @@ case "$1 $2" in
           echo SQUASH > "$S/automerge"
         fi ;;
     esac ;;
+  "api repos/cfg-is/cfgms/commits/"*"/status")
+    # combined commit status; $VALIDATOR_STATE: the validator status, unset: none
+    if [[ -n "${VALIDATOR_STATE:-}" ]]; then
+      resp="{\"statuses\":[{\"context\":\"ci/other\",\"state\":\"success\"},{\"context\":\"validator\",\"state\":\"$VALIDATOR_STATE\"}]}"
+    else
+      resp='{"statuses":[{"context":"ci/other","state":"success"}]}'
+    fi
+    if [[ -n "$jqf" ]]; then jq -r "$jqf" <<<"$resp"; else echo "$resp"; fi ;;
   "api graphql")
     am="$(cat "$S/automerge")"; q="$(cat "$S/queued")"
     if [[ "$q" == 1 ]]; then mqe='{"position":1}'; else mqe=null; fi
@@ -150,6 +163,40 @@ run_enqueue none 0 noarm
 check "nothing armed -> non-zero exit" "$([[ $RC -ne 0 ]] && echo nonzero || echo zero)" "nonzero"
 check "nothing armed -> ENQUEUE_FAILED on stderr" "$(count '^ENQUEUE_FAILED:9999 ' "$TMP/err")" "1"
 check "nothing armed -> no ENQUEUED" "$(count '^ENQUEUED' "$TMP/out")" "0"
+
+# 7. The validator gate (scripts/fsm/DESIGN.md §7.1). Off (the default, the
+#    soak): enqueue does not read the validator status at all.
+VALIDATOR_STATE=failure run_enqueue none 1 noarm
+check "gate off -> exit 0 whatever the validator says" "$RC" "0"
+check "gate off -> ENQUEUED" "$(count '^ENQUEUED:9999$' "$TMP/out")" "1"
+check "gate off -> no status read" "$(count '/status' "$TMP/gh.log")" "0"
+
+# 8. Gate live: validator=success on the head -> enqueued.
+CFGMS_VALIDATOR_GATE=1 VALIDATOR_STATE=success run_enqueue none 1 noarm
+check "gate live, success -> exit 0" "$RC" "0"
+check "gate live, success -> ENQUEUED" "$(count '^ENQUEUED:9999$' "$TMP/out")" "1"
+check "gate live -> the status of the bound head is read" \
+  "$(count "^api repos/cfg-is/cfgms/commits/${SHA}/status" "$TMP/gh.log")" "1"
+
+# 9. Gate live: pending, failure, error, none -> refused before any merge call.
+for st in pending failure error; do
+  CFGMS_VALIDATOR_GATE=1 VALIDATOR_STATE=$st run_enqueue none 1 noarm
+  check "gate live, $st -> exit 3" "$RC" "3"
+  check "gate live, $st -> refused" "$(tail -n1 "$TMP/out")" "ENQUEUE_REFUSED:9999:validator_$st"
+  check "gate live, $st -> no merge call" "$(count '^pr merge' "$TMP/gh.log")" "0"
+done
+CFGMS_VALIDATOR_GATE=1 run_enqueue none 1 noarm
+check "gate live, no validator status -> refused" "$(tail -n1 "$TMP/out")" "ENQUEUE_REFUSED:9999:validator_none"
+
+# 10. rerun re-runs failed workflow runs and never the validator status.
+: > "$TMP/gh.log"
+RC=0
+PATH="$TMP/bin:$PATH" GH_LOG="$TMP/gh.log" GH_STATE="$TMP/state" HEAD_SHA="$SHA" \
+  XDG_CACHE_HOME="$TMP/cache" CFGMS_TEST_DISPATCH="$TMP/dispatch.sh" \
+  bash "$PO_ACT" rerun 9999 >"$TMP/out" 2>"$TMP/err" || RC=$?
+check "rerun -> exit 0" "$RC" "0"
+check "rerun -> the workflow run" "$(cat "$TMP/out")" "RERUN:222"
+check "rerun -> not the validator" "$(count 'run rerun.*111' "$TMP/gh.log")" "0"
 
 [[ $fail -eq 0 ]] || { printf '%d check(s) failed\n' "$fail"; exit 1; }
 echo "all checks passed"

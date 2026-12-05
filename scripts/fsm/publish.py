@@ -10,6 +10,9 @@ publish: idempotent PUBLISH sub-steps (DESIGN.md §9).
   3. pr      -- find-or-create the PR; retitle + mark ready a WIP draft; post
                 one round comment carrying `<!-- cfgms-fsm-round:<run-id> -->`
   4. landed  -- `git ls-remote` head == <sha> == PR headRefOid (retried)
+  5. status  -- the commit status `validator` = success on <sha> (DESIGN.md
+                §7.1): its tree passed the validator before publish. A failed
+                post is a note, never a publish failure.
 
 Every completed sub-step is recorded in state.jsonl (`publish_step`); a
 resumed supervisor skips recorded steps and re-checks remote state before
@@ -31,7 +34,9 @@ import gitops
 
 PUBLIC_URL = "https://github.com/cfg-is/cfgms.git"
 ROUND_MARKER = "<!-- cfgms-fsm-round:{run_id} -->"
-STEPS = ("commit", "push", "pr", "landed")
+STEPS = ("commit", "push", "pr", "landed", "status")
+#: The description of the validator status the publish posts.
+STATUS_DESCRIPTION = "make test-agent-complete passed in the FSM validator before publish"
 
 
 class PublishError(Exception):
@@ -229,3 +234,26 @@ class Publisher:
             if attempt + 1 < self.landed_retries:
                 time.sleep(self.landed_sleep * (attempt + 1))
         raise PublishError("landed", f"remote head / PR head {last} != {sha}")
+
+    # 5 ------------------------------------------------------------------
+    def status(self, sha):
+        """Post `validator` = success on the landed head, once. The run
+        validated this commit's tree, so the PR needs no second validator
+        run. False (and a note) when GitHub did not take it: the publish
+        still stands, and the /orc preflight then recommends validate_head."""
+        if self._done().get("status"):
+            return True
+        post = getattr(self.gh, "post_status", None)
+        ok = False
+        if post is not None:
+            try:
+                ok = bool(post(sha, "success", STATUS_DESCRIPTION))
+            except Exception as exc:  # noqa: BLE001 -- never fails the publish
+                self.run.append("note", status_post_error=f"{type(exc).__name__}"[:100],
+                                **({"scope": self.scope} if self.scope else {}))
+        if not ok:
+            self.run.append("note", status_post_failed=sha,
+                            **({"scope": self.scope} if self.scope else {}))
+            return False
+        self._record("status", sha=sha)
+        return True

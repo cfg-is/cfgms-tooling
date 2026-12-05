@@ -39,6 +39,9 @@ TMP="$(mktemp -d)"; trap 'rm -rf "${TMP}"' EXIT
 export PO_CACHE_DIR="${TMP}/cache"
 # Every probe of the FSM run index reads this sandbox, never the host's runs.
 export CFGMS_FSM_RUNS_DIR="${TMP}/fsm-runs"
+# The validator and PR-head probes are stubbed too (empty unless a test sets them).
+export PIPELINE_WATCH_VALIDATORS_CMD="${PIPELINE_WATCH_VALIDATORS_CMD:-printf ''}"
+export PIPELINE_WATCH_HEADS_CMD="${PIPELINE_WATCH_HEADS_CMD:-printf ''}"
 
 ran=0; fail=0
 check_contains() {
@@ -791,6 +794,62 @@ gapwatch '5125\tpending\n' '' >/dev/null
 out="$(gapwatch '5125\tsuccess\n' '')"
 check_contains "an empty prs_red list is omitted" "${out}" "reason=resume_gap prs_green=5125"
 check_not_contains "an empty prs_red list is omitted (no key)" "${out}" "prs_red"
+
+# --- PR validator: container_exited for a validator container ----------------
+bash "${WATCH}" reset >/dev/null
+vt() { PIPELINE_WATCH_VALIDATORS_CMD="printf '%b' '$1'" bash "${WATCH}" tick-validators 2>&1; }
+out="$(vt 'cfg-validate-pr-7\ncfg-validate-develop\ncfg-validate-77\n')"
+check_eq "first validator tick is silent" "${out}" ""
+out="$(vt 'cfg-validate-develop\n')"
+check_eq "a gone PR validator emits container_exited" "${out}" "EVENT container_exited name=cfg-validate-pr-7"
+out="$(vt '?\n')"
+check_eq "an unreadable runtime emits nothing" "${out}" ""
+out="$(vt '')"
+check_eq "the set survived the unreadable tick" "${out}" "EVENT container_exited name=cfg-validate-develop"
+out="$(bash "${WATCH}" state)"
+check_contains "state lists the validators key" "${out}" "validators="
+# fast_tick runs the validator tick
+vt 'cfg-validate-pr-9\n' >/dev/null
+out="$(PIPELINE_WATCH_VALIDATORS_CMD="printf ''" fast 'sha-v1' '')"
+check_contains "fast tick reports a gone validator" "${out}" "EVENT container_exited name=cfg-validate-pr-9"
+
+# --- PR validator: pr_head once per new head -----------------------------------
+bash "${WATCH}" reset >/dev/null
+H1=1111111111111111111111111111111111111111
+H2=2222222222222222222222222222222222222222
+ht() { PIPELINE_WATCH_HEADS_CMD="printf '%b' '$1'" bash "${WATCH}" tick-heads 2>&1; }
+out="$(ht "7\t${H1}\n")"
+check_eq "first heads tick seeds silently" "${out}" ""
+out="$(ht "7\t${H1}\n")"
+check_eq "same head: nothing" "${out}" ""
+out="$(ht "7\t${H2}\n8\t${H1}\nbad\tline\n")"
+check_contains "a new head emits pr_head" "${out}" "EVENT pr_head pr=7 head=${H2}"
+check_contains "a new PR emits pr_head" "${out}" "EVENT pr_head pr=8 head=${H1}"
+check_not_contains "a malformed row is ignored" "${out}" "bad"
+out="$(ht '')"
+check_eq "an empty probe emits nothing" "${out}" ""
+out="$(ht "7\t${H2}\n8\t${H1}\n")"
+check_eq "an empty probe kept the set" "${out}" ""
+# slow_tick runs the heads tick
+out="$(PIPELINE_WATCH_HEADS_CMD="printf '7\t${H1}\n'" PIPELINE_WATCH_QUEUE_CMD="printf ''" slow '')"
+check_contains "slow tick reports a new head" "${out}" "EVENT pr_head pr=7 head=${H1}"
+
+# --- PR validator: the validator status counts only while the gate is live -----
+mkdir -p "${TMP}/bin"
+cat > "${TMP}/bin/gh" <<'GHEOF'
+#!/usr/bin/env bash
+[[ "$1 $2" == "pr list" ]] || exit 1
+printf '%s\n' '[{"number":5,"isDraft":false,"statusCheckRollup":[
+  {"name":"unit-tests","status":"COMPLETED","conclusion":"SUCCESS"},
+  {"context":"validator","state":"PENDING"}]}]'
+GHEOF
+chmod +x "${TMP}/bin/gh"
+probe() { PATH="${TMP}/bin:${PATH}" PIPELINE_WATCH_PRS_CMD="" \
+  bash -c 'source <(sed -n "/^probe_prs() {/,/^}/p" "$1"); probe_prs' _ "${WATCH}"; }
+out="$(CFGMS_BASE_BRANCH=develop probe)"
+check_eq "gate off: a pending validator does not hold the PR pending" "${out}" "$(printf '5\tsuccess')"
+out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE=1 probe)"
+check_eq "gate live: a pending validator holds the PR pending" "${out}" "$(printf '5\tpending')"
 
 echo "--------------------------------------"
 printf 'ran %d, failed %d\n' "${ran}" "${fail}"

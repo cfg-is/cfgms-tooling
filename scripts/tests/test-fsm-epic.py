@@ -107,6 +107,11 @@ class TestEpicRun(EpicRunCase):
                          [(1, 1, False)])      # SYNC (up to date), then one VALIDATE
         self.assertEqual(self.f.remote_tree(head), v[-1]["tree"])
         self.assertEqual(self.f.records("docker-validate")[0]["validated_tree"], v[0]["tree"])
+        # the validator status on the slice head, posted once (publish step `status`)
+        self.assertEqual([(s["sha"], s["state"], s["context"]) for s in self.f.gh().get("statuses", [])],
+                         [(head, "success", "validator")])
+        st = [r for r in self.recs("publish_step") if r["step"] == "status"]
+        self.assertEqual([(r["sha"], r["scope"]) for r in st], [(head, "s1r1")])
 
         # the owner: two turns; the second one carries the merge event
         t = self.turns()
