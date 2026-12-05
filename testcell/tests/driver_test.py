@@ -393,7 +393,7 @@ class CompareTests(unittest.TestCase):
         # candidate later in the same window (56 s): over 1.5x, under 60 s + 30 s.
         settings = {"scenarios": ["config_push", "drift"], "config_push": {"converge_interval": "60s"}}
         ceil = driver.latency_ceilings(settings)
-        self.assertEqual(ceil, {"drift/corrected": 90000})
+        self.assertEqual(ceil, {"drift/corrected": (90000, 30000)})
         s, f = driver.summarize(self.drift("a", 34000, "2026-11-28T00:00:00Z") +
                                 self.drift("b", 56000, "2026-11-29T00:00:00Z"))
         verdict, _, _, regs, notes = driver.compare(s, f, TH, ceilings=ceil)
@@ -408,6 +408,30 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(verdict, driver.REGRESSION)
         self.assertTrue(any(r.startswith("drift/corrected: p95 34000 ms -> 95000 ms") for r in regs), regs)
 
+    def verdict(self, base_ms, cand_ms, ceil, extra=()):
+        s, f = driver.summarize(self.drift("a", base_ms, "2026-11-28T00:00:00Z") +
+                                self.drift("b", cand_ms, "2026-11-29T00:00:00Z") + list(extra))
+        return driver.compare(s, f, TH, ceilings=ceil)
+
+    def test_drift_ceiling_edges(self):
+        ceil = driver.latency_ceilings({"scenarios": ["config_push", "drift"],
+                                        "config_push": {"converge_interval": "60s"}})
+        # A baseline faster than the schedule (5 s, under the 30 s floor) gets the
+        # plain ratio: a fall back to schedule-only correction is flagged.
+        v, _, _, regs, _ = self.verdict(5000, 85000, ceil)
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertTrue(any(r.startswith("drift/corrected: p95 5000 ms -> 85000 ms") for r in regs), regs)
+        # Exactly at the ceiling is still within it; one ms over is a regression.
+        self.assertEqual(self.verdict(34000, 90000, ceil)[0], driver.OK)
+        self.assertEqual(self.verdict(34000, 90001, ceil)[0], driver.REGRESSION)
+        # Above the ceiling but under 1.5x the baseline: no regression (ratio rules).
+        self.assertEqual(self.verdict(70000, 95000, ceil)[0], driver.OK)
+        # The ceiling applies to drift/corrected only: another step still regresses.
+        other = self.series("a", 500, "2026-11-28T00:00:00Z") + self.series("b", 900, "2026-11-29T00:00:00Z")
+        v, _, _, regs, _ = self.verdict(34000, 56000, ceil, other)
+        self.assertEqual(v, driver.REGRESSION)
+        self.assertEqual([r.split(":")[0] for r in regs], ["api_reads/steward_list"])
+
     def test_latency_ceilings_only_with_drift_and_an_interval(self):
         self.assertEqual(driver.latency_ceilings({"scenarios": ["config_push"],
                                                   "config_push": {"converge_interval": "60s"}}), {})
@@ -415,7 +439,7 @@ class CompareTests(unittest.TestCase):
                                                   "config_push": {"converge_interval": None}}), {})
         self.assertEqual(driver.latency_ceilings({"scenarios": ["config_push", "drift"],
                                                   "config_push": {"converge_interval": "2m"}}),
-                         {"drift/corrected": 150000})
+                         {"drift/corrected": (150000, 60000)})
 
     def test_baseline_skips_revisions_without_enough_samples(self):
         rows = self.series("a", 500, "2026-11-27T00:00:00Z") + \

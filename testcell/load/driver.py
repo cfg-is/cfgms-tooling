@@ -1065,13 +1065,22 @@ DRIFT_CEILING_SLACK_S = 30
 
 
 def latency_ceilings(settings):
-    """{step key: p95 ceiling in ms} for steps whose latency is set by a schedule,
-    not by the code under test. A p95 at or under its ceiling is never a latency
-    regression; above it, the max_p95_ratio test applies as usual."""
+    """{step key: (ceiling ms, baseline floor ms)} for steps whose latency is set by
+    a schedule, not by the code under test. When the baseline p95 is at or above the
+    floor (the baseline itself is schedule-bound: half the interval or more), a
+    candidate p95 at or under the ceiling is not a latency regression. A baseline
+    under the floor (correction got faster than the schedule, e.g. event-driven)
+    gets the plain max_p95_ratio test, so a fall back to schedule-only correction is
+    still flagged. Above the ceiling the ratio test always applies.
+
+    The interval is today's setting; result rows do not record it, so a baseline
+    measured under a different interval is judged against the current one. With
+    drift.correct_seconds at or under the ceiling, every successful sample is under
+    it and only a failed correction (the error rate) can flag the step."""
     secs = interval_seconds((settings.get("config_push") or {}).get("converge_interval"))
     if "drift" not in settings.get("scenarios", ()) or secs is None:
         return {}
-    return {"drift/corrected": (secs + DRIFT_CEILING_SLACK_S) * 1000}
+    return {"drift/corrected": ((secs + DRIFT_CEILING_SLACK_S) * 1000, secs * 500)}
 
 
 def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=None):
@@ -1084,8 +1093,9 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
     error rate rises by more than max_error_rate_increase, its p95 latency grows by more
     than max_p95_ratio, or it ran on the baseline and is missing on the candidate, with
     at least min_samples on the baseline side and, except for a missing step, on the
-    candidate side. A step named in ceilings (latency_ceilings) is a latency
-    regression only when its candidate p95 is also above that ceiling. When no step
+    candidate side. A step named in ceilings (latency_ceilings) whose baseline p95 is
+    at or above the floor is a latency regression only when its candidate p95 is also
+    above the ceiling. When no step
     could be compared at all, the verdict is INSUFFICIENT, never OK."""
     mins = thresholds["min_samples"]
     ceilings = ceilings or {}
@@ -1133,9 +1143,9 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
         if c["error_rate"] - b["error_rate"] > thresholds["max_error_rate_increase"]:
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
         tail = f"p95 {_ms(b['p95_ms'])} -> {_ms(c['p95_ms'])} (baseline {_tail(b)}; candidate {_tail(c)})"
-        ceiling = ceilings.get(key)
+        ceiling, floor = ceilings.get(key, (None, None))
         if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
-            if ceiling is not None and c["p95_ms"] <= ceiling:
+            if ceiling is not None and b["p95_ms"] >= floor and c["p95_ms"] <= ceiling:
                 notes.append(f"{key}: {tail}, within the {_ms(ceiling)} schedule ceiling")
             else:
                 regressions.append(f"{key}: {tail}")
