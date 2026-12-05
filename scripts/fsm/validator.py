@@ -79,6 +79,31 @@ def validator_home():
                 or Path.home() / ".cache" / "cfgms-validator")
 
 
+def mark_head(sha, **fields):
+    """Merge `fields` into <validator home>/heads/<sha>.json (the record the
+    preflight and prvalidate.py read). Best effort: False when it cannot be
+    written."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        return False
+    try:
+        d = validator_home() / "heads"
+        d.mkdir(parents=True, exist_ok=True)
+        path = d / f"{sha}.json"
+        try:
+            rec = json.loads(path.read_text())
+            rec = rec if isinstance(rec, dict) else {}
+        except (OSError, ValueError):
+            rec = {}
+        rec.update(fields)
+        rec["updated"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        tmp = d / f".{sha}.{os.getpid()}.tmp"
+        tmp.write_text(json.dumps(rec, indent=1, sort_keys=True))
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
 def image_id(docker, image=None):
     """The id of the validator image, or "" when it cannot be read (a fake
     without the call, a missing image)."""

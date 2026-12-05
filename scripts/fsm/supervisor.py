@@ -841,7 +841,8 @@ class Supervisor:
         argv = validator.docker_argv(name, self.run.run_id, n, self.mode,
                                      f"pr={p['pr']}" if p.get("pr") else
                                      (f"issue={x['issue']}" if x.get("issue") else ""),
-                                     vdir / "repo", cache_dir, base_branch=p["base_branch"],
+                                     vdir / "repo", cache_dir, image or validator.IMAGE,
+                                     base_branch=p["base_branch"],
                                      shared_cache=shared)
         report.ledger_launch(name, self.mode, x.get("issue"), x.get("pr_number"), x.get("branch"),
                              None, p.get("lease_key"), self.run.run_id, "validate", n)

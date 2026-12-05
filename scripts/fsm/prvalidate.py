@@ -16,10 +16,14 @@ checks (PR state, draft, base, author trust). `start` does, in order:
   2. the clone key: merge base (PR: merge-base(head, base tip); develop: the
      first parent), tree, image id; a passing key in <home>/verdicts.json
      posts `success` again and prints VALIDATE_CACHED;
-  3. capacity: the host capacity gate and CFGMS_PR_VALIDATE_MAX (default 1)
-     running PR/develop validators; full prints VALIDATE_DEFERRED:resources;
-  4. the lease val-<target> (val-pr-N, val-develop); this host's own older run
-     is taken over, another host's run defers;
+  3. capacity, under one host lock held up to the run's owner record: the
+     host capacity gate and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
+     runs (owner records of a living run, and running containers); full
+     prints VALIDATE_DEFERRED:resources;
+  4. the lease val-<target> (val-pr-N, val-develop); a living run of the same
+     head is left alone (VALIDATE_DISPATCHED ... already_running), this
+     host's older run of another head is taken over, another host's run
+     defers;
   5. removes an older container of the same target, posts `pending` on the
      head, and starts the run as a detached host process (own session). The
      run builds the clone, runs the validator container, posts the final
@@ -42,7 +46,11 @@ removed after it (fork PRs, Dependabot PRs).
 Output (one line; exit 0 unless named):
   VALIDATE_DISPATCHED:<target>:<sha7>
   VALIDATE_CACHED:<target>:<sha7>
-  VALIDATE_DEFERRED:resources (<why>) | lease_held | lease_error
+  VALIDATE_DEFERRED:resources (<why>) | lease_held | lease_error | busy | fetch_failed
+
+A head the FSM publish already marked validated (publish `status` step,
+heads/<sha>.json published_by_fsm) posts nothing: VALIDATE_CACHED. A refusal
+is recorded in heads/<sha>.json (refused) for the preflight.
   VALIDATE_REFUSED:<reason>                      exit 3
   VALIDATE_ERROR:<reason>                        exit 1
 """
@@ -80,6 +88,14 @@ EXIT_ERROR = 1
 #: for another run (one run and two retries).
 MAX_ERROR_ATTEMPTS = 3
 LOG_KEEP_DAYS = 14
+#: The synchronous path waits this long for a host lock, then defers (busy).
+LOCK_WAIT_SECS = float(os.environ.get("CFGMS_PRV_LOCK_WAIT_SECS", "20"))
+#: The detached run waits this long for the repository lock.
+RUN_LOCK_WAIT_SECS = 3600
+#: Fetch timeout inside the repository lock.
+FETCH_TIMEOUT_SECS = int(os.environ.get("CFGMS_PRV_FETCH_TIMEOUT_SECS", "300"))
+#: Leftovers older than the lease TTL plus this are removed.
+LEFTOVER_GRACE_SECS = 15 * 60
 VERDICTS_MAX = 2000
 SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 
@@ -90,6 +106,38 @@ class Refused(Exception):
 
 class Deferred(Exception):
     pass
+
+
+def lease_ttl_secs():
+    return (timeout_min() + 30) * 60
+
+
+def pid_alive(pid):
+    """True when process `pid` exists (signal 0 asks, sends nothing)."""
+    if not isinstance(pid, int) or pid <= 1:
+        return False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    return True
+
+
+def owner_live(rec, now=None):
+    """A run's owner record says the run is alive: a token, started within
+    the lease TTL, and its process alive (a record without a process yet
+    counts for 10 minutes)."""
+    now = now or time.time()
+    started = rec.get("started_epoch")
+    if not rec.get("token") or not isinstance(started, (int, float)):
+        return False
+    if now - started > lease_ttl_secs():
+        return False
+    if "pid" in rec:
+        return pid_alive(rec.get("pid"))
+    return now - started < 600
 
 
 def timeout_min():
@@ -125,13 +173,26 @@ class Home:
         return self.root.joinpath(*parts)
 
     @contextlib.contextmanager
-    def lock(self, name="repo"):
+    def lock(self, name="repo", wait=None):
+        """A host lock. Tried without blocking for `wait` seconds (default
+        LOCK_WAIT_SECS); then Deferred("busy")."""
+        wait = LOCK_WAIT_SECS if wait is None else wait
         fh = open(self.p(f"{name}.lock"), "w")
         try:
-            fcntl.flock(fh, fcntl.LOCK_EX)
-            yield
+            deadline = time.monotonic() + wait
+            while True:
+                try:
+                    fcntl.flock(fh, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        raise Deferred("busy")
+                    time.sleep(0.2)
+            try:
+                yield
+            finally:
+                fcntl.flock(fh, fcntl.LOCK_UN)
         finally:
-            fcntl.flock(fh, fcntl.LOCK_UN)
             fh.close()
 
     def _bare(self, name):
@@ -194,6 +255,38 @@ class Home:
 
     def set_owner(self, target, rec):
         self.write_json(rec, "owners", f"{target}.json")
+
+    def owners(self):
+        """{target: record} of every owner record."""
+        out = {}
+        for f in self.p("owners").glob("*.json"):
+            rec = self.read_json("owners", f.name, default={}) or {}
+            if isinstance(rec, dict):
+                out[f.name[:-5]] = rec
+        return out
+
+    def prune_leftovers(self, now=None):
+        """Remove clones, caches, job files and owner records of runs that
+        are not alive and older than the lease TTL plus a grace (S6)."""
+        now = now or time.time()
+        limit = lease_ttl_secs() + LEFTOVER_GRACE_SECS
+        owners = self.owners()
+        live_tokens = {r.get("token") for r in owners.values() if owner_live(r, now)}
+        for target, rec in owners.items():
+            started = rec.get("started_epoch") or 0
+            if not owner_live(rec, now) and now - started > limit:
+                with contextlib.suppress(FileNotFoundError):
+                    self.p("owners", f"{target}.json").unlink()
+        for sub in ("clones", "caches", "jobs"):
+            for f in self.p(sub).iterdir():
+                token = f.name.rsplit("-", 1)[-1].removesuffix(".json")
+                with contextlib.suppress(OSError):
+                    if token in live_tokens or now - f.lstat().st_mtime <= limit:
+                        continue
+                    if f.is_dir() and not f.is_symlink():
+                        safefs.remove_tree(f)
+                    else:
+                        f.unlink()
 
     def clear_owner(self, target, token):
         with self.lock("owners"):
@@ -282,13 +375,13 @@ def prepare(home, t, seed=None):
             # network fetch below brings only what is new
             repo.git("fetch", "-q", "--no-tags", "--no-write-fetch-head", str(seed),
                      f"+{basebranch.remote_ref(t.base_branch)}:refs/prv/seed", check=False,
-                     timeout=1800)
+                     timeout=FETCH_TIMEOUT_SECS)
         specs = [f"+{basebranch.heads_ref(t.base_branch)}:{base_ref}"]
         if t.kind == "pr":
             specs.append(f"+refs/pull/{t.pr}/head:refs/prv/{t.name}")
         try:
-            remote.fetch(*specs)
-        except gitops.GitError as exc:
+            remote.fetch(*specs, timeout=FETCH_TIMEOUT_SECS)
+        except (gitops.GitError, subprocess.TimeoutExpired) as exc:
             raise Deferred(f"fetch_failed ({adapters.one_line(exc)[:120]})")
         base_tip = rev(repo, base_ref)
         if not base_tip:
@@ -371,20 +464,29 @@ def tooling_populate(home, sha):
 
 
 # --- start ------------------------------------------------------------------
-def capacity_gate(svc, t):
-    if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
-        ok, why = adapters.capacity_ok()
-        if not ok:
-            raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
+def live_targets(home, svc):
+    """Targets with a live run on this host: living owner records and
+    running PR/develop validator containers."""
     try:
         names = svc.docker.running_names("cfg-validate-")
     except Exception as exc:
         raise Deferred(f"resources (docker ps failed: {adapters.one_line(exc)[:80]})")
-    mine = [n for n in names
-            if (n.startswith("cfg-validate-pr-") or n == "cfg-validate-develop") and n != t.container]
+    live = {n.removeprefix("cfg-validate-") for n in names
+            if re.fullmatch(r"cfg-validate-(pr-[0-9]+|develop)", n)}
+    live |= {t for t, r in home.owners().items() if owner_live(r)}
+    return live
+
+
+def capacity_gate(home, svc, t):
+    """Call with home.lock("capacity") held, up to the owner record."""
+    if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
+        ok, why = adapters.capacity_ok()
+        if not ok:
+            raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
+    others = live_targets(home, svc) - {t.name}
     limit = max_running()
-    if len(mine) >= limit:
-        raise Deferred(f"resources (validators {len(mine)}/{limit})")
+    if len(others) >= limit:
+        raise Deferred(f"resources (validators {len(others)}/{limit})")
 
 
 def take_lease(svc, t):
@@ -407,6 +509,11 @@ def take_lease(svc, t):
 def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foreground=False):
     """The `start` command. Returns (line, exit code)."""
     home.prune_logs()
+    home.prune_leftovers()
+    if home.head_record(t.sha).get("published_by_fsm"):
+        # the FSM publish validated this tree and posted success: nothing to
+        # run, and no `pending` may overwrite that success
+        return f"VALIDATE_CACHED:{t.name}:{t.sha7} (published_by_fsm)", 0
     key_info = prepare(home, t, seed=seed)
     image = validator.image_id(svc.docker)
     key = home.verdict_key(t.base_branch, key_info["merge_base"], key_info["tree"], image) \
@@ -421,13 +528,23 @@ def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foregr
             home.write_json({"sha": t.sha, "verdict": "pass", "at": now_iso(),
                              "base_branch": t.base_branch}, "develop.json")
         return f"VALIDATE_CACHED:{t.name}:{t.sha7}", 0
-    capacity_gate(svc, t)
-    take_lease(svc, t)
     token = uuid.uuid4().hex[:16]
+    with home.lock("capacity"):
+        cur = home.owner(t.name)
+        if cur.get("sha") == t.sha and owner_live(cur):
+            # this head already runs: leave it, it posts the verdict
+            return f"VALIDATE_DISPATCHED:{t.name}:{t.sha7} (already_running)", 0
+        capacity_gate(home, svc, t)
+        take_lease(svc, t)
+        try:
+            with home.lock("owners"):
+                home.set_owner(t.name, {"token": token, "sha": t.sha, "started": now_iso(),
+                                        "started_epoch": time.time()})
+        except BaseException:
+            svc.helper.lease_release(t.lease_key)
+            raise
     try:
-        with home.lock("owners"):
-            home.set_owner(t.name, {"token": token, "sha": t.sha, "started": now_iso()})
-        svc.docker.rm_force(t.container)          # an older run of the same target
+        svc.docker.rm_force(t.container)          # an older run of another head
         rec = home.head_record(t.sha)
         home.update_head(t.sha, target=t.name, attempts=int(rec.get("attempts", 0)) + 1,
                          last="running")
@@ -485,13 +602,17 @@ def execute(home, svc, job_file):
     def still_owner():
         return home.owner(t.name).get("token") == token
 
+    with home.lock("owners", wait=60):
+        cur = home.owner(t.name)
+        if cur.get("token") == token:
+            home.set_owner(t.name, dict(cur, pid=os.getpid()))
     work = f"{t.name}-{token}"
     clone = home.p("clones", work)
     cache = home.p("caches", work)
     minutes = timeout_min()
     res = None
     try:
-        with home.lock():
+        with home.lock(wait=RUN_LOCK_WAIT_SECS):
             repo = home.repo()
             populate = None
             tsha = tooling_sha(repo, t.sha)
@@ -513,8 +634,14 @@ def execute(home, svc, job_file):
             shared = validator.shared_cache(job.get("image")) if job.get("cache") == "shared" else None
             label = f"pr={t.pr}" if t.pr else "develop=1"
             argv = validator.docker_argv(t.container, f"prv-{t.name}-{t.sha7}", 1, t.kind, label,
-                                         clone / "repo", cache, base_branch=t.base_branch,
-                                         shared_cache=shared)
+                                         clone / "repo", cache, job.get("image") or validator.IMAGE,
+                                         base_branch=t.base_branch, shared_cache=shared)
+            if not still_owner():
+                # a newer run took over: do not start a container under the
+                # same name (run_validator removes that name first)
+                log("superseded before the container started: no run")
+                return {"verdict": "superseded", "exit_code": None, "timed_out": False,
+                        "duration_seconds": 0, "log_tail": ""}
             log(f"validator starts ({'shared' if shared else 'throwaway'} cache)")
             res = validator.run_validator(svc.docker, argv, t.container, minutes,
                                           home.p("logs", f"{t.name}-{t.sha7}.log"))
@@ -561,7 +688,18 @@ def build_parser():
     s.add_argument("--foreground", action="store_true")
     r = sub.add_parser("_run")
     r.add_argument("job")
+    n = sub.add_parser("note-refusal")
+    n.add_argument("--head", required=True)
+    n.add_argument("--target", required=True)
+    n.add_argument("--reason", required=True)
     return ap
+
+
+def note_refusal(home, sha, target, reason):
+    """Record a refusal in heads/<sha>.json for the preflight (S3)."""
+    if SHA_RE.match(sha or "") and re.fullmatch(r"[a-z0-9_.-]{1,80}", reason or "") \
+            and re.fullmatch(r"pr-[0-9]+|develop", target or ""):
+        home.update_head(sha, target=target, refused=reason)
 
 
 def main(argv=None):
@@ -571,6 +709,10 @@ def main(argv=None):
     if a.cmd == "_run":
         execute(home, svc, a.job)
         return 0
+    if a.cmd == "note-refusal":
+        note_refusal(home, a.head, a.target, a.reason)
+        return 0
+    t = None
     try:
         if a.develop:
             if a.pr or a.head:
@@ -587,6 +729,9 @@ def main(argv=None):
                          foreground=a.foreground or os.environ.get("CFGMS_PRV_FOREGROUND") == "1")
     except Refused as exc:
         line, rc = f"VALIDATE_REFUSED:{exc}", EXIT_REFUSED
+        if t is not None:
+            with contextlib.suppress(Exception):
+                note_refusal(home, t.sha, t.name, str(exc))
     except Deferred as exc:
         line, rc = f"VALIDATE_DEFERRED:{exc}", 0
     except basebranch.InvalidBaseBranch:

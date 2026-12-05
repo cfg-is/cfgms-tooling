@@ -1268,7 +1268,7 @@ class EpicSupervisor(sup.Supervisor):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
-                                     vdir / "repo", cache_dir,
+                                     vdir / "repo", cache_dir, image or validator.IMAGE,
                                      base_branch=self.params["base_branch"],
                                      shared_cache=validator.shared_cache(image))
         log_path = self.run.p("logs", f"validate-{seq}.log")

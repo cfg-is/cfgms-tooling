@@ -310,10 +310,28 @@ a verdict, not only FSM slices:
 - Verdict cache: `(base branch, merge base, tree, image id)` in
   `~/.cache/cfgms-validator/verdicts.json`; passes only.
 - Capacity: the host capacity gate, then at most `CFGMS_PR_VALIDATE_MAX`
-  (default 1) running PR and base-branch validators.
-- Lease `val-pr-<N>`. This host's older run of the same PR is taken over: its
-  container is removed and it posts nothing when it ends. Another host's run
-  defers.
+  (default 1) live PR and base-branch runs. A live run is a running
+  validator container or an owner record (`owners/<target>.json`) whose
+  process is alive and which started within the lease TTL, so a run counts
+  before its container starts. The check, the lease and the owner record are
+  one step under the host lock `capacity.lock`.
+- Host locks are tried without blocking for `CFGMS_PRV_LOCK_WAIT_SECS`
+  (default 20 s), then `VALIDATE_DEFERRED:busy`. Fetches inside the lock
+  time out after 300 s (`fetch_failed`).
+- Lease `val-pr-<N>`. A living run of the same head is left alone
+  (`VALIDATE_DISPATCHED:<target>:<sha7> (already_running)`, nothing posted).
+  This host's run of another head of the PR is taken over: its container is
+  removed, and it posts nothing when it ends; a run taken over before its
+  container starts starts none. Another host's run defers.
+- A head the FSM publish marked (`heads/<sha>.json` `published_by_fsm`) is not
+  run: `VALIDATE_CACHED:<target>:<sha7> (published_by_fsm)`, nothing posted,
+  so no `pending` replaces the publish's success.
+- Refusals are recorded in `heads/<sha>.json` (`refused`) for the preflight.
+- The image check never rebuilds: a stale image prints `IMAGE_STALE` on stderr
+  and `VALIDATE_DEFERRED:image_stale`; the next agent launch rebuilds it. The
+  run uses the image id it read, not the tag.
+- Leftover clones, caches, job files and owner records of runs that are not
+  alive and older than the lease TTL + 15 minutes are removed at each start.
 - The run is a detached host process. Container `cfg-validate-pr-<N>`,
   labels `kind=validate`, `mode=pr`, `pr=<N>`. Log:
   `~/.cache/cfgms-validator/logs/pr-<N>-<sha7>.log`.
@@ -328,7 +346,9 @@ a verdict, not only FSM slices:
 - `cleanup-stale` removes an exited `cfg-validate-pr-<N>` or
   `cfg-validate-develop` container only when its lease is free or expired.
 - Outputs: `VALIDATE_DISPATCHED:<target>:<sha7>`,
-  `VALIDATE_CACHED:<target>:<sha7>`, `VALIDATE_DEFERRED:<why>` (exit 0),
+  `VALIDATE_CACHED:<target>:<sha7>`, `VALIDATE_DEFERRED:<why>` (`resources`,
+  `lease_held`, `lease_error`, `busy`, `fetch_failed`, `image_stale`,
+  `github_unreadable`; exit 0),
   `VALIDATE_REFUSED:<reason>` (exit 3), `VALIDATE_ERROR:<reason>` (exit 1).
 
 The PR head's own Makefile defines `test-agent-complete`, as for a slice. The
@@ -339,33 +359,47 @@ Who starts it, and who reads the result:
 
 - FSM publish: after `landed`, the sub-step `status` posts `validator` =
   success on the published head (its tree passed §7 before publish). Once per
-  head (`publish_step step=status`). A failed post is a `note`; the publish
-  stands and the preflight below asks for a run.
+  head (`publish_step step=status`); a resumed run first reads the commit's
+  status and does not post a success that is already there. It also marks
+  the head (`heads/<sha>.json` `published_by_fsm`). A failed post is a
+  `note`; the publish stands and the preflight below asks for a run.
 - `/orc` preflight (`po-cycle-preflight.py`): `validator_status` on each PR
   summary, and `validator_recommendations`:
   - `validate_head {pr, head}`: no validator status on the head; a `pending`
     status older than the run timeout + 15 minutes with no
     `cfg-validate-pr-<N>` running; an `error` status while this host started
     at most 2 retries of the head (`~/.cache/cfgms-validator/heads/<sha>.json`).
-    Not for drafts, queued PRs or unreleased external PRs.
+    Not for drafts, queued PRs, unreleased external PRs (an untrusted
+    Dependabot PR is external), heads marked `published_by_fsm`, or heads
+    refused for a reason a later cycle cannot clear (anything but `draft`,
+    `external_unreleased`, `head_moved`). At most the free validate slots
+    (`CFGMS_PR_VALIDATE_MAX` less the live runs) per cycle.
   - `validate_develop {sha}`: the base-branch tip has no result yet (or an
-    `error` with retries left), no PR head waits, the capacity gate has room
-    and no `cfg-validate-develop` runs.
+    `error` with retries left, or a `running` record older than the lease
+    TTL: its process died), no PR head waits, a slot is free, the capacity
+    gate has room and no `cfg-validate-develop` runs.
 - The stuck-CI check and `po-act.sh rerun` never count the `validator` status:
   a long validator run is not a stuck workflow, and a re-run cannot clear it.
 - `pipeline-watch.sh`: `pr_head pr=<N> head=<sha>` for a new PR head and
   `container_exited name=cfg-validate-pr-<N>` when a validator container ends.
 
-The gate, `CFGMS_VALIDATOR_GATE=1` (default off, for the soak):
+The gate (default off, for the soak) is one host file,
+`~/.config/cfgms/validator-gate` (`CFGMS_VALIDATOR_GATE_FILE`): first word
+`1`, `on` or `live`. `CFGMS_VALIDATOR_GATE=1` or `=0` overrides it.
+`fsm/validatorgate.py` and `lib/validator-gate.sh` read it the same way, for
+the preflight, the FSM, `po-act.sh` and the watcher.
 
-- on: the `validator` status counts in the preflight CI verdict and in the
-  watcher's `checks_green` / `checks_red`; `po-act.sh enqueue` refuses unless
+- on: the `validator` status counts in the preflight CI verdict (an `error`
+  counts as a failure), in the watcher's `checks_green` / `checks_red` and in
+  the LANDING `checks_failed` signal of a slice; `po-act.sh enqueue` refuses unless
   the head it binds the merge to has `validator` = success
   (`ENQUEUE_REFUSED:<pr>:validator_<state>`, state `none` when absent); a
   failed base-branch tip run is a failing `code_health` check `validator`,
   so the broken-develop path takes it.
 - off: the status is reported (`validator_status`, `validator_recommendations`,
-  a degraded reason for a failed tip) and changes no other decision.
+  a degraded reason for a failed tip) and changes no other decision. LANDING
+  computes the check state from the rollup contexts without `validator`
+  (GitHub's own rollup state counts every status).
 
 ## 8. AGENT sessions
 

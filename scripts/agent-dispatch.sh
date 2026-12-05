@@ -2635,6 +2635,38 @@ gate_image_staleness_for_launch() {
   exit 11
 }
 
+# _validator_image_gate -- the image check for validate-pr / validate-develop
+# (scripts/fsm/DESIGN.md §7.1). Like gate_image_staleness_for_launch, but it
+# never rebuilds: a validator request must not hold the cycle for a build.
+# A stale image prints IMAGE_STALE on stderr and VALIDATE_DEFERRED:image_stale
+# (exit 0); the next agent launch rebuilds it. Returns 0 when the image is
+# current (or the check does not apply).
+_validator_image_gate() {
+  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 || return 0
+  if [[ -n "${CFGMS_TEST_REPO_ROOT:-}" && -z "${CFGMS_TEST_IMAGE_STALENESS_CHECK:-}" ]]; then
+    return 0
+  fi
+  local checkout_hash image_hash
+  checkout_hash=$(_image_build_inputs_hash 2>/dev/null) || checkout_hash=""
+  image_hash=$(_image_build_inputs_label 2>/dev/null) || image_hash=""
+  if [[ -n "$checkout_hash" && "$checkout_hash" == "$image_hash" ]]; then
+    return 0
+  fi
+  echo "IMAGE_STALE:${image_hash:-none}:${checkout_hash:-none}" >&2
+  echo "VALIDATE_DEFERRED:image_stale"
+  exit 0
+}
+
+# _vp_refuse <target> <head> <reason> -- print VALIDATE_REFUSED, record the
+# refusal for the preflight (heads/<sha>.json), exit 3.
+_vp_refuse() {
+  echo "VALIDATE_REFUSED:$3"
+  if [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
+    python3 "$PRVALIDATE_PY" note-refusal --target "$1" --head "$2" --reason "$3" >/dev/null 2>&1 || true
+  fi
+  exit 3
+}
+
 # Stream an investigator container's log to disk for the container's lifetime.
 #
 # Writes to <sweep_dir>/container-logs/<mode>.log, where sweep_dir is whatever
@@ -6196,10 +6228,10 @@ for r in runs:
     vp_cross=$(jq -r '.isCrossRepository // false' <<< "$vp_meta")
     vp_author=$(jq -r '.author.login // ""' <<< "$vp_meta")
     vp_labels=$(jq -r '.labels[]?.name' <<< "$vp_meta")
-    [[ "$vp_state" == "OPEN" ]] || { echo "VALIDATE_REFUSED:pr_state_${vp_state:-unknown}"; exit 3; }
-    [[ "$vp_live_head" == "$vp_head" ]] || { echo "VALIDATE_REFUSED:head_moved"; exit 3; }
-    [[ "$vp_draft" != "true" ]] || { echo "VALIDATE_REFUSED:draft"; exit 3; }
-    [[ "$vp_base" == "$CFGMS_BASE_BRANCH" ]] || { echo "VALIDATE_REFUSED:base_not_${CFGMS_BASE_BRANCH}"; exit 3; }
+    [[ "$vp_state" == "OPEN" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" "pr_state_${vp_state:-unknown}"
+    [[ "$vp_live_head" == "$vp_head" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" head_moved
+    [[ "$vp_draft" != "true" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" draft
+    [[ "$vp_base" == "$CFGMS_BASE_BRANCH" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" "base_not_${CFGMS_BASE_BRANCH}"
     # Trust. A push+ author on a branch of this repository: the shared
     # validator cache. The Dependabot app on a manifest-only PR, or a fork or
     # external PR that a person released at exactly this head
@@ -6218,10 +6250,9 @@ for r in runs:
     elif _human_release_ok "$vp_pr" "$vp_labels" "$vp_head"; then
       vp_cache=throwaway
     else
-      echo "VALIDATE_REFUSED:external_unreleased"
-      exit 3
+      _vp_refuse "pr-$vp_pr" "$vp_head" external_unreleased
     fi
-    gate_image_staleness_for_launch
+    _validator_image_gate
     vp_rc=0
     python3 "$PRVALIDATE_PY" start --pr "$vp_pr" --head "$vp_head" --cache "$vp_cache" \
       --base-branch "$CFGMS_BASE_BRANCH" --seed-repo "$REPO_ROOT" \
@@ -6241,7 +6272,7 @@ for r in runs:
       esac
     done
     [[ "$vd_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "VALIDATE_REFUSED:bad_head_argument"; exit 3; }
-    gate_image_staleness_for_launch
+    _validator_image_gate
     vd_rc=0
     python3 "$PRVALIDATE_PY" start --develop "$vd_sha" --cache shared \
       --base-branch "$CFGMS_BASE_BRANCH" --seed-repo "$REPO_ROOT" \

@@ -171,6 +171,8 @@ class TestIssueMode(Base):
         self.assertLessEqual(len(sts[0]["description"]), 140)
         rec = self.f.state_records(rid, "publish_step")[-1]
         self.assertEqual((rec["step"], rec["sha"]), ("status", head))
+        mark = json.loads((self.f.root / "validator-home" / "heads" / f"{head}.json").read_text())
+        self.assertTrue(mark["published_by_fsm"], "the PR validator never runs this head again")
         # a resumed (terminal) run posts nothing again
         self.f.cli("resume", rid)
         self.assertEqual(len(self.f.gh().get("statuses", [])), 1)

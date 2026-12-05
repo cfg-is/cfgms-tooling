@@ -31,6 +31,7 @@ from pathlib import Path
 
 import basebranch
 import gitops
+import validator
 
 PUBLIC_URL = "https://github.com/cfg-is/cfgms.git"
 ROUND_MARKER = "<!-- cfgms-fsm-round:{run_id} -->"
@@ -86,9 +87,9 @@ class Remote:
                 return sha
         return None
 
-    def fetch(self, *refspecs):
+    def fetch(self, *refspecs, timeout=1800):
         self.repo.git("fetch", "-q", "--no-tags", "--no-write-fetch-head", self.url, *refspecs,
-                      extra_env=self._env(), config=self._cfg(), timeout=1800)
+                      extra_env=self._env(), config=self._cfg(), timeout=timeout)
 
     def push(self, sha, branch, expect):
         """expect: None = plain push, "" = branch must not exist, <sha> = lease."""
@@ -245,6 +246,10 @@ class Publisher:
             return True
         post = getattr(self.gh, "post_status", None)
         ok = False
+        read = getattr(self.gh, "status_state", None)
+        if read is not None and read(sha) == "success":
+            # posted before a crash that came before the record: not again
+            post, ok = None, True
         if post is not None:
             try:
                 ok = bool(post(sha, "success", STATUS_DESCRIPTION))
@@ -256,4 +261,7 @@ class Publisher:
                             **({"scope": self.scope} if self.scope else {}))
             return False
         self._record("status", sha=sha)
+        # the PR validator never runs this head again (no `pending` over this
+        # success): prvalidate.py and the preflight read the mark
+        validator.mark_head(sha, published_by_fsm=True, last="pass")
         return True

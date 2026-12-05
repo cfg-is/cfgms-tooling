@@ -269,6 +269,27 @@ class TestCrashResume(Base):
         self.assertEqual(len(self.f.records("docker-agent")), 1)
         self.assertEqual(self.f.manifest(rid)["fsm_final_state"], "REPORT")
 
+    def test_crash_after_the_status_post_does_not_post_it_twice(self):
+        # S7b: the supervisor dies after GitHub took the validator status and
+        # before the `status` step was recorded
+        sess = [[{"op": "write", "path": "src/new.go", "content": "package src\n"}]]
+        rc, out, rid = self.run_mode("issue", 42, sess,
+                                     env_extra={"FSM_FAKE_GH_KILL_ON": "status-after"})
+        self.assertEqual(rc, -9, out)
+        steps = [r["step"] for r in self.f.state_records(rid, "publish_step")]
+        self.assertEqual(steps, ["commit", "push", "pr", "landed"])
+        head = self.f.remote_head(BRANCH)
+        self.assertEqual([(s["sha"], s["state"]) for s in self.f.gh()["statuses"]], [(head, "success")])
+        rc2, out2, _ = self.f.cli("resume", rid, env_extra={"FSM_FAKE_GH_KILL_ON": "status-after"})
+        self.assertEqual(rc2, 0, out2)
+        self.assertEqual(len(self.f.gh()["statuses"]), 1, "not posted again")
+        steps = [r["step"] for r in self.f.state_records(rid, "publish_step")]
+        self.assertEqual(steps, ["commit", "push", "pr", "landed", "status"])
+        self.assertEqual(self.f.path_states(rid)[-1], ("PUBLISH", "published", "REPORT"))
+        # and a resume of the finished run posts nothing either
+        self.f.cli("resume", rid)
+        self.assertEqual(len(self.f.gh()["statuses"]), 1)
+
     def test_crash_after_pr_create_no_round_comment(self):
         sess = [[{"op": "write", "path": "src/new.go", "content": "package src\n"}]]
         rc, out, rid = self.run_mode("issue", 42, sess,

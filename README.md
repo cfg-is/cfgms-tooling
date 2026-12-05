@@ -768,15 +768,19 @@ the host under `~/.cache/cfgms-validator/logs/`.
   with caches made for that run. Dependabot PRs also use run caches.
 - A passing `(base branch, merge base, tree, image id)` is not run again:
   `VALIDATE_CACHED` posts `success` again.
-- At most `CFGMS_PR_VALIDATE_MAX` (default 1) PR validators run at once, and
-  only when the host capacity gate has room (`VALIDATE_DEFERRED:resources`).
+- At most `CFGMS_PR_VALIDATE_MAX` (default 1) PR validator runs at once (a
+  run counts from its start, before its container), and only when the host
+  capacity gate has room (`VALIDATE_DEFERRED:resources`). A stale image
+  defers (`image_stale`); `validate-pr` never rebuilds it.
 - `validate-develop --sha <sha>` does the same for the base branch tip.
 - The `/orc` preflight lists `validate_head` and `validate_develop` in
   `validator_recommendations`. An FSM publish posts `success` on the head it
   validated, so a slice needs no second run.
-- `CFGMS_VALIDATOR_GATE=1` makes the status count: in the CI verdict, in
-  `po-act.sh enqueue` (refused without `validator` = success on the head) and
-  in the broken-develop check. Off (the default) it is reported only.
+- The gate is the host file `~/.config/cfgms/validator-gate` (first word
+  `on`; `CFGMS_VALIDATOR_GATE=1|0` overrides). Live, the status counts: in the
+  CI verdict, in the slice LANDING signal, in `po-act.sh enqueue` (refused
+  without `validator` = success on the head) and in the broken-develop check.
+  Off (the default) it is reported only.
 
 See `scripts/fsm/DESIGN.md` §7.1.
 
