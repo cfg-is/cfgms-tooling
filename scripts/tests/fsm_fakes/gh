@@ -80,6 +80,19 @@ def jq_print(argv, obj):
     print(val if isinstance(val, str) else json.dumps(val))
 
 
+def rollup_contexts(p):
+    """The rollup contexts of a fixture PR: its "contexts", else one check run
+    that matches its "rollup" state."""
+    if "contexts" in p:
+        return p["contexts"]
+    st = p.get("rollup", "PENDING")
+    if st in ("PENDING", "EXPECTED"):
+        return [{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS", "conclusion": None}]
+    if st == "ERROR":
+        return [{"__typename": "StatusContext", "context": "ci/legacy", "state": "ERROR"}]
+    return [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": st}]
+
+
 def main():
     argv = sys.argv[1:]
     texts = []
@@ -138,7 +151,10 @@ def main():
                     "state": p["state"], "headRefOid": head, "isInMergeQueue": bool(p.get("inQueue")),
                     "mergeable": p.get("mergeable", "MERGEABLE"),
                     "commits": {"nodes": [{"commit": {"oid": p.get("rollupOid", head),
-                                                      "statusCheckRollup": {"state": p.get("rollup", "PENDING")}}}]},
+                                                      "statusCheckRollup": {
+                                                          "state": p.get("rollup", "PENDING"),
+                                                          "contexts": {"pageInfo": {"hasNextPage": False},
+                                                                       "nodes": rollup_contexts(p)}}}}]},
                     "comments": {"nodes": [{"createdAt": c.get("createdAt", ""), "body": c.get("body", ""),
                                             "author": c.get("author")} for c in p.get("comments", [])]},
                     "timelineItems": {"nodes": [{"createdAt": p["removedAt"], "reason": p.get("removedReason", "")}]
@@ -239,6 +255,11 @@ def main():
                           and "/" not in a.split("=", 1)[0])
             s.setdefault("statuses", []).append({"sha": path.rsplit("/", 1)[1], **fields})
             save(s)
+            marker = STATE.with_name("killed-once")
+            if os.environ.get("FSM_FAKE_GH_KILL_ON") == "status-after" and not marker.exists():
+                marker.write_text("1")
+                os.kill(os.getppid(), signal.SIGKILL)   # crash after the status is posted
+                time.sleep(5)
             print("{}")
             return 0
         if path.endswith("/status") and "/commits/" in path:
@@ -253,9 +274,11 @@ def main():
                                              for c, v in newest.items()]}
             q = opt(argv, "--jq")
             if q:
-                for v in body["statuses"]:
-                    if v["context"] == "validator":
-                        print(v["state"])
+                states = [v["state"] for v in body["statuses"] if v["context"] == "validator"]
+                if states or '// ""' in q:
+                    print(states[0] if states else "")
+                elif "// \"none\"" in q:
+                    print("none")
                 return 0
             print(json.dumps(body))
             return 0

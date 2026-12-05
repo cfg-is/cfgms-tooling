@@ -3310,11 +3310,59 @@ VALIDATOR_STALE_GRACE_MIN = 15
 VALIDATOR_ERROR_RETRIES = 2
 
 
+#: Head refusals a later cycle may clear by itself (the preflight skips drafts
+#: and unreleased external PRs on its own; a moved head is a new head).
+VALIDATOR_RETRYABLE_REFUSALS = frozenset({"draft", "external_unreleased", "head_moved"})
+
+
+def _validatorgate():
+    spec = importlib.util.spec_from_file_location(
+        "validatorgate", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fsm", "validatorgate.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def validator_gate_live():
-    """CFGMS_VALIDATOR_GATE=1: the validator status counts in the CI verdict
-    and po-act.sh enqueue requires validator=success on the head. Off (the
-    default, the soak) the status is reported but changes nothing."""
-    return os.environ.get("CFGMS_VALIDATOR_GATE", "") == "1"
+    """The validator gate (fsm/validatorgate.py: the host file
+    ~/.config/cfgms/validator-gate, CFGMS_VALIDATOR_GATE=1|0 overrides).
+    Live: the validator status counts in the CI verdict, po-act.sh enqueue
+    requires validator=success on the head, a failed base-branch tip is
+    broken develop. Off (the default, the soak) the status is reported but
+    changes nothing."""
+    return _validatorgate().live()
+
+
+def validator_max_running():
+    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "1")
+    return int(v) if v.isdigit() else 1
+
+
+def validator_live_owner_targets(now=None):
+    """Targets whose owner record (prvalidate.py owners/) names a run started
+    within the lease TTL: runs that hold a validate slot."""
+    now = now or datetime.now(timezone.utc).timestamp()
+    ttl = (validator_timeout_min() + 30) * 60
+    out = set()
+    try:
+        files = list(validator_home().joinpath("owners").glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        rec = _validator_json("owners", f.name)
+        started = rec.get("started_epoch")
+        if rec.get("token") and isinstance(started, (int, float)) and now - started <= ttl:
+            out.add(f.name[:-5])
+    return out
+
+
+def validator_free_slots(validators, now=None):
+    """Free validate slots: CFGMS_PR_VALIDATE_MAX less the live runs (running
+    containers and owner records). None containers: 0 (unknown)."""
+    if validators is None:
+        return 0
+    live = {n.removeprefix("cfg-validate-") for n in validators} | validator_live_owner_targets(now)
+    return max(0, validator_max_running() - len(live))
 
 
 def validator_timeout_min():
@@ -3339,11 +3387,16 @@ def _validator_json(*parts):
     return data if isinstance(data, dict) else {}
 
 
+def validator_head_record(sha):
+    """heads/<sha>.json (prvalidate.py, the FSM publish), or {}."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        return {}
+    return _validator_json("heads", f"{sha}.json")
+
+
 def validator_head_attempts(sha):
     """How many validator runs this host started for the commit."""
-    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
-        return 0
-    n = _validator_json("heads", f"{sha}.json").get("attempts", 0)
+    n = validator_head_record(sha).get("attempts", 0)
     return n if isinstance(n, int) else 0
 
 
@@ -3359,6 +3412,17 @@ def split_validator(checks):
     mine = [c for c in checks or [] if _is_validator_entry(c)]
     newest = _newest_rollup_entries(mine)
     return others, (newest[0] if newest else None)
+
+
+def rollup_for_gate(checks):
+    """The rollup the CI verdict reads while the gate is live: a validator
+    `error` counts as a failure (ci_summary would score it pending)."""
+    out = []
+    for c in checks or []:
+        if _is_validator_entry(c) and (c.get("conclusion") or "").upper() == "ERROR":
+            c = dict(c, conclusion="FAILURE")
+        out.append(c)
+    return out
 
 
 def validator_status(entry):
@@ -3385,7 +3449,8 @@ def running_validator_containers():
 
 
 def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, validators,
-                                      attempts=validator_head_attempts, timeout_min=None):
+                                      attempts=validator_head_attempts, timeout_min=None,
+                                      slots=None, head_record=validator_head_record):
     """`validate_head {pr, head, reason}` for each open PR head that needs a
     validator run (DESIGN.md §7.1):
 
@@ -3397,7 +3462,11 @@ def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, vali
       VALIDATOR_ERROR_RETRIES retries of the head (attempts <= retries).
 
     Not for a draft, a PR in the merge queue, an external PR that no person
-    released, a PR without a head, or a rollup not read to the end."""
+    released (an untrusted Dependabot PR is external), a PR without a head,
+    a rollup not read to the end, a head the FSM publish already marked
+    validated, or a head refused for a reason a later cycle cannot clear.
+    At most `slots` entries (the free validate slots; None: no cap), so one
+    cycle never starts more runs than CFGMS_PR_VALIDATE_MAX allows."""
     timeout_min = timeout_min or validator_timeout_min()
     recs = []
     for s in sorted(pr_summaries, key=lambda x: x["pr"]):
@@ -3407,6 +3476,11 @@ def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, vali
                 or (s.get("ci_summary") or {}).get("incomplete")):
             continue
         if s.get("rollup_oid") and s["rollup_oid"] != head:
+            continue
+        hrec = head_record(head) or {}
+        if hrec.get("published_by_fsm"):
+            continue
+        if hrec.get("refused") and hrec["refused"] not in VALIDATOR_RETRYABLE_REFUSALS:
             continue
         v = s.get("validator_status") or {"state": "none"}
         reason = None
@@ -3424,6 +3498,8 @@ def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, vali
             if n <= VALIDATOR_ERROR_RETRIES:
                 reason = f"validator error; retry {max(n, 1)}/{VALIDATOR_ERROR_RETRIES}"
         if reason:
+            if slots is not None and len(recs) >= slots:
+                break
             recs.append({"action": "validate_head", "pr": s["pr"], "head": head, "reason": reason,
                          "command": f"./.claude/tooling/scripts/agent-dispatch.sh validate-pr {s['pr']} "
                                     f"--head {head}"})
@@ -3436,7 +3512,7 @@ def validator_develop_record():
 
 
 def compute_validate_develop(develop_sha, record, head_recs, capacity, validators,
-                             attempts=validator_head_attempts):
+                             attempts=validator_head_attempts, slots=None, now=None):
     """`validate_develop {sha}` when the base-branch tip has no validator
     result yet, no PR head waits for the validator, the host has capacity,
     and no base-branch validator is running. An `error` result of the tip is
@@ -3445,12 +3521,21 @@ def compute_validate_develop(develop_sha, record, head_recs, capacity, validator
         return None
     if not (capacity or {}).get("available") or validators is None:
         return None
-    if "cfg-validate-develop" in validators:
+    if "cfg-validate-develop" in validators or (slots is not None and slots <= 0):
         return None
     if record.get("sha") == develop_sha:
-        if record.get("verdict") != "infra_error" or attempts(develop_sha) > VALIDATOR_ERROR_RETRIES:
+        verdict = record.get("verdict")
+        if verdict == "running":
+            # a run whose process died: its record ages past the lease TTL
+            at = _parse_iso8601(record.get("at"))
+            now = now or datetime.now(timezone.utc)
+            if at is None or (now - at).total_seconds() <= (validator_timeout_min() + 30) * 60:
+                return None
+            reason = "base branch tip run died (running record past the lease TTL); retry"
+        elif verdict != "infra_error" or attempts(develop_sha) > VALIDATOR_ERROR_RETRIES:
             return None
-        reason = "base branch tip validator error; retry"
+        else:
+            reason = "base branch tip validator error; retry"
     else:
         reason = "base branch tip not validated"
     return {"action": "validate_develop", "sha": develop_sha, "reason": reason,
@@ -5114,6 +5199,7 @@ def _build_pr_summaries(prs):
     the full main() flow (Issue #1786 — external-author gating).
     """
     summaries = []
+    gate_live = validator_gate_live()
     for pr in prs:
         head = pr.get("headRefName", "")
         title = pr.get("title", "")
@@ -5236,7 +5322,7 @@ def _build_pr_summaries(prs):
             "auto_merge_enabled": pr.get("autoMergeRequest") is not None,
             # The validator status counts in the CI verdict only while the
             # gate is live (validator_gate_live); it is reported apart.
-            "ci_summary": ci_summary(rollup if validator_gate_live() else rollup_others,
+            "ci_summary": ci_summary(rollup_for_gate(rollup) if gate_live else rollup_others,
                                      incomplete=pr.get("statusCheckRollup_incomplete", False)),
             # The CI verdict without the validator: the stuck-CI check reads
             # it, so a long validator run is never a stuck workflow.
@@ -5738,10 +5824,13 @@ def main():
     if validators is None:
         degraded_reasons.append("docker ps unavailable — validator containers unknown")
     out["validator_containers"] = validators or []
+    slots = validator_free_slots(validators)
+    out["validator_free_slots"] = slots
     out["validator_recommendations"] = compute_validator_recommendations(
-        pr_summaries, queued_pr_numbers, now, validators)
+        pr_summaries, queued_pr_numbers, now, validators, slots=slots)
     dev = compute_validate_develop(code_health.get("develop_sha"), develop_validation,
-                                   out["validator_recommendations"], out.get("capacity"), validators)
+                                   out["validator_recommendations"], out.get("capacity"), validators,
+                                   slots=slots - len(out["validator_recommendations"]))
     if dev:
         out["validator_recommendations"].append(dev)
 

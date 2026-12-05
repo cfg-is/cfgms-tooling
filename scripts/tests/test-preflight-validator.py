@@ -66,11 +66,13 @@ class Base(unittest.TestCase):
         self.tmp = tempfile.mkdtemp(prefix="pf-validator-")
         self.env = {k: os.environ.get(k) for k in
                     ("CFGMS_TEST_COLLAB_PERM_MAP", "CFGMS_VALIDATOR_GATE", "CFGMS_VALIDATOR_HOME",
-                     "CFGMS_PR_VALIDATE_TIMEOUT_MIN")}
+                     "CFGMS_PR_VALIDATE_TIMEOUT_MIN", "CFGMS_VALIDATOR_GATE_FILE", "CFGMS_PR_VALIDATE_MAX")}
         os.environ["CFGMS_TEST_COLLAB_PERM_MAP"] = json.dumps({"pipeline": "admin", "stranger": "read"})
         os.environ["CFGMS_VALIDATOR_HOME"] = self.tmp
         os.environ.pop("CFGMS_VALIDATOR_GATE", None)
         os.environ["CFGMS_PR_VALIDATE_TIMEOUT_MIN"] = "60"
+        os.environ["CFGMS_VALIDATOR_GATE_FILE"] = os.path.join(self.tmp, "gate")
+        os.environ.pop("CFGMS_PR_VALIDATE_MAX", None)
 
     def tearDown(self):
         for k, v in self.env.items():
@@ -216,6 +218,78 @@ class TestDevelop(Base):
         self.assertEqual(self.pf.validator_develop_record()["sha"], DEV)
         os.remove(os.path.join(self.tmp, "develop.json"))
         self.assertEqual(self.pf.validator_develop_record(), {})
+
+
+class TestReviewFixes(Base):
+    def write(self, rel, data):
+        path = os.path.join(self.tmp, rel)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, "w") as f:
+            json.dump(data, f)
+
+    def test_recommendations_are_capped_to_the_free_slots(self):
+        # B2: one cycle never asks for more runs than CFGMS_PR_VALIDATE_MAX
+        sums = [self.summary(number=n, head_oid=f"{n:040x}") for n in (11, 12, 13)]
+        self.assertEqual(len(self.recs(sums)), 3, "no cap given: all")
+        self.assertEqual([r["pr"] for r in self.pf.compute_validator_recommendations(
+            sums, set(), NOW, [], slots=1)], [11])
+        self.assertEqual(self.pf.compute_validator_recommendations(sums, set(), NOW, [], slots=0), [])
+        self.assertEqual(self.pf.validator_free_slots([]), 1)
+        self.assertEqual(self.pf.validator_free_slots(["cfg-validate-pr-9"]), 0)
+        self.assertEqual(self.pf.validator_free_slots(None), 0, "containers unknown: no slot")
+        os.environ["CFGMS_PR_VALIDATE_MAX"] = "3"
+        import time
+        self.write("owners/pr-9.json", {"token": "x", "started_epoch": time.time()})
+        self.assertEqual(self.pf.validator_free_slots(["cfg-validate-pr-9", "cfg-validate-develop"]), 1)
+        self.write("owners/pr-8.json", {"token": "y", "started_epoch": time.time()})
+        self.assertEqual(self.pf.validator_free_slots([]), 1, "an owner record without a container holds a slot")
+        self.write("owners/pr-8.json", {"token": "y", "started_epoch": time.time() - 10 * 3600})
+        self.assertEqual(self.pf.validator_free_slots([]), 2, "a record past the lease TTL does not")
+        self.assertIsNone(self.pf.compute_validate_develop(DEV, {}, [], {"available": True}, [], slots=0))
+
+    def test_heads_published_by_the_fsm_or_refused_are_skipped(self):
+        s = self.summary()
+        self.write(f"heads/{HEAD}.json", {"published_by_fsm": True})
+        self.assertEqual(self.recs([s]), [], "B1: the publish already posted success")
+        self.write(f"heads/{HEAD}.json", {"refused": "base_not_develop"})
+        self.assertEqual(self.recs([s]), [], "S3: a refusal a later cycle cannot clear")
+        for retry in ("draft", "external_unreleased", "head_moved"):
+            self.write(f"heads/{HEAD}.json", {"refused": retry})
+            self.assertEqual(len(self.recs([s])), 1, retry)
+
+    def test_an_untrusted_dependabot_pr_is_not_validated(self):
+        # S3: the preflight's own Dependabot gate did not trust it, so it is external
+        s = self.summary(author="dependabot[bot]")
+        self.assertFalse(s["is_dependabot"])
+        self.assertEqual(self.recs([s]), [])
+
+    def test_gate_live_counts_a_validator_error_as_a_failure(self):
+        # N2
+        os.environ["CFGMS_VALIDATOR_GATE"] = "1"
+        s = self.summary(rollup=[GREEN, vstatus("error")])
+        self.assertEqual(s["ci_summary"]["overall"], "red")
+        self.assertEqual(s["validator_status"]["state"], "error")
+        self.assertEqual(s["ci_summary_without_validator"]["overall"], "green")
+
+    def test_the_gate_file_is_read(self):
+        # N6: the host file, with the variable as the override
+        self.assertFalse(self.pf.validator_gate_live())
+        with open(os.path.join(self.tmp, "gate"), "w") as f:
+            f.write("on\n")
+        self.assertTrue(self.pf.validator_gate_live())
+        self.assertEqual(self.summary(rollup=[GREEN, vstatus("pending")])["ci_summary"]["overall"], "pending")
+        os.environ["CFGMS_VALIDATOR_GATE"] = "0"
+        self.assertFalse(self.pf.validator_gate_live())
+
+    def test_a_dead_running_record_of_the_tip_is_retried(self):
+        # N5
+        cap = {"available": True}
+        fresh = {"sha": DEV, "verdict": "running", "at": _iso(NOW - timedelta(minutes=30))}
+        self.assertIsNone(self.pf.compute_validate_develop(DEV, fresh, [], cap, [], now=NOW))
+        dead = {"sha": DEV, "verdict": "running", "at": _iso(NOW - timedelta(minutes=60 + 31))}
+        r = self.pf.compute_validate_develop(DEV, dead, [], cap, [], now=NOW)
+        self.assertEqual(r["action"], "validate_develop")
+        self.assertIn("died", r["reason"])
 
 
 if __name__ == "__main__":

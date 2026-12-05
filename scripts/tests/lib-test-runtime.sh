@@ -24,6 +24,8 @@
 
 export CFGMS_CONTAINER_RUNTIME=docker
 export CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent/cfgms-tooling-tests/container-runtime
+# Nor the host's validator gate file (scripts/lib/validator-gate.sh).
+export CFGMS_VALIDATOR_GATE_FILE=/nonexistent/cfgms-tooling-tests/validator-gate
 export TOOLING_TEST_HOST_PATH="${TOOLING_TEST_HOST_PATH:-$PATH}"
 _tooling_test_guard_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/runtime-guard"
 case ":${PATH}:" in

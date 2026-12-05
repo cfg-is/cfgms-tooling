@@ -845,11 +845,18 @@ printf '%s\n' '[{"number":5,"isDraft":false,"statusCheckRollup":[
 GHEOF
 chmod +x "${TMP}/bin/gh"
 probe() { PATH="${TMP}/bin:${PATH}" PIPELINE_WATCH_PRS_CMD="" \
-  bash -c 'source <(sed -n "/^probe_prs() {/,/^}/p" "$1"); probe_prs' _ "${WATCH}"; }
+  bash -c 'source "$2"; source <(sed -n "/^probe_prs() {/,/^}/p" "$1"); probe_prs' \
+    _ "${WATCH}" "${SCRIPT_DIR}/../lib/validator-gate.sh"; }
 out="$(CFGMS_BASE_BRANCH=develop probe)"
 check_eq "gate off: a pending validator does not hold the PR pending" "${out}" "$(printf '5\tsuccess')"
 out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE=1 probe)"
 check_eq "gate live: a pending validator holds the PR pending" "${out}" "$(printf '5\tpending')"
+# the host gate file turns it on; CFGMS_VALIDATOR_GATE=0 overrides the file
+printf 'live\n' > "${TMP}/gate"
+out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE_FILE="${TMP}/gate" probe)"
+check_eq "gate file live: a pending validator holds the PR pending" "${out}" "$(printf '5\tpending')"
+out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE_FILE="${TMP}/gate" CFGMS_VALIDATOR_GATE=0 probe)"
+check_eq "CFGMS_VALIDATOR_GATE=0 overrides the file" "${out}" "$(printf '5\tsuccess')"
 
 echo "--------------------------------------"
 printf 'ran %d, failed %d\n' "${ran}" "${fail}"

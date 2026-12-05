@@ -160,6 +160,9 @@ DISPATCH="${CFGMS_TEST_DISPATCH:-$(dirname "$0")/agent-dispatch.sh}"
 # WORKTREE_BASE below so this script's own value (not agent-dispatch.sh's) wins.
 # shellcheck source=agent-dispatch.sh
 source "$(dirname "$0")/agent-dispatch.sh"
+# The PR validator gate (validator_gate_live; scripts/fsm/DESIGN.md §7.1).
+# shellcheck source=lib/validator-gate.sh
+source "$(dirname "$0")/lib/validator-gate.sh"
 
 WORKTREE_BASE="${CFGMS_TEST_WORKTREE_BASE:-}"
 if [[ -z "$WORKTREE_BASE" ]]; then
@@ -1975,8 +1978,10 @@ except Exception: print('')" 2>/dev/null || echo "")
     fi
     # The PR validator (scripts/fsm/DESIGN.md §7.1): the commit status
     # `validator` must be success on the head the merge is bound to. Read only
-    # with CFGMS_VALIDATOR_GATE=1; during the soak enqueue does not change.
-    if [ "${CFGMS_VALIDATOR_GATE:-}" = "1" ]; then
+    # while the gate is live (validator_gate_live: the host file
+    # ~/.config/cfgms/validator-gate, or CFGMS_VALIDATOR_GATE=1); during the
+    # soak enqueue does not change.
+    if validator_gate_live; then
       enqueue_validator=$(gh api "repos/${REPO}/commits/${head_sha}/status" \
         --jq '[.statuses[]? | select(.context == "validator") | .state][0] // "none"' 2>/dev/null \
         || echo "unreadable")

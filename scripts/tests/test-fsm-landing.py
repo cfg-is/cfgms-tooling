@@ -222,6 +222,39 @@ class TestPrSignals(unittest.TestCase):
                     ).pr_signals(1)
         self.assertEqual((v["comments"], v["removed_at"], v["rollup"]), ([], "", ""))
 
+    def validator_rollup(self, validator_state, ci="SUCCESS", more=False):
+        return {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {
+            "state": "ERROR" if validator_state in ("ERROR", "FAILURE") else "SUCCESS",
+            "contexts": {"pageInfo": {"hasNextPage": more}, "nodes": [
+                {"__typename": "CheckRun", "name": "unit-tests", "status": "COMPLETED", "conclusion": ci},
+                {"__typename": "StatusContext", "context": "validator", "state": validator_state}]}}}}]}
+
+    def test_validator_status_counts_only_while_the_gate_is_live(self):
+        # DESIGN.md §7.1: GitHub's own rollup state counts the validator status
+        old = {k: os.environ.get(k) for k in ("CFGMS_VALIDATOR_GATE", "CFGMS_VALIDATOR_GATE_FILE")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in old.items()])
+        os.environ["CFGMS_VALIDATOR_GATE_FILE"] = str(self.tmp / "no-gate")
+        os.environ.pop("CFGMS_VALIDATOR_GATE", None)
+        for st in ("ERROR", "FAILURE"):
+            v = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup(st))).pr_signals(1)
+            self.assertEqual(v["rollup"], "SUCCESS", st)
+            self.assertEqual(sig(dict(v, comments=[])), "", "gate off: no CHECKS_FAILED")
+        # another failing check still counts
+        v = self.gh(self.pr(mergeable="MERGEABLE",
+                            commits=self.validator_rollup("ERROR", ci="FAILURE"))).pr_signals(1)
+        self.assertEqual(sig(dict(v, comments=[])), L.CHECKS_FAILED)
+        # contexts not read to the end: GitHub's state
+        v = self.gh(self.pr(commits=self.validator_rollup("ERROR", more=True))).pr_signals(1)
+        self.assertEqual(v["rollup"], "ERROR")
+        # the gate file turns it on; the variable overrides the file
+        (self.tmp / "no-gate").write_text("on\n")
+        v = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup("ERROR"))).pr_signals(1)
+        self.assertEqual(sig(dict(v, comments=[])), L.CHECKS_FAILED, "gate live: the validator counts")
+        os.environ["CFGMS_VALIDATOR_GATE"] = "0"
+        v = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup("ERROR"))).pr_signals(1)
+        self.assertEqual(v["rollup"], "SUCCESS")
+
     def test_an_answer_that_cannot_be_read_is_none(self):
         for answer in ("not json", "[]", {"data": None}, {"data": {"repository": None}},
                        {"data": {"repository": {"pullRequest": None}}}, {"errors": [{"message": "x"}]}):

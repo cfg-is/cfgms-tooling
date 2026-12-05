@@ -188,6 +188,14 @@ done
 CFGMS_VALIDATOR_GATE=1 run_enqueue none 1 noarm
 check "gate live, no validator status -> refused" "$(tail -n1 "$TMP/out")" "ENQUEUE_REFUSED:9999:validator_none"
 
+# 9b. The host gate file turns the gate on (lib/validator-gate.sh); the
+#     variable set to 0 overrides it.
+printf 'on\n' > "$TMP/gate"
+CFGMS_VALIDATOR_GATE_FILE="$TMP/gate" VALIDATOR_STATE=pending run_enqueue none 1 noarm
+check "gate file on, pending -> refused" "$(tail -n1 "$TMP/out")" "ENQUEUE_REFUSED:9999:validator_pending"
+CFGMS_VALIDATOR_GATE_FILE="$TMP/gate" CFGMS_VALIDATOR_GATE=0 VALIDATOR_STATE=pending run_enqueue none 1 noarm
+check "gate file on, variable 0 -> enqueued" "$(count '^ENQUEUED:9999$' "$TMP/out")" "1"
+
 # 10. rerun re-runs failed workflow runs and never the validator status.
 : > "$TMP/gh.log"
 RC=0

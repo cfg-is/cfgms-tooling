@@ -37,7 +37,7 @@
 # validator container that ran at the last fast tick is gone (its status is
 # posted); `pr_head pr=<N> head=<sha>` (slow tier) once per new head of an open,
 # non-draft PR, the first run only seeds the set. The `validator` status counts
-# in checks_green / checks_red only while CFGMS_VALIDATOR_GATE=1.
+# in checks_green / checks_red only while the gate is live (validator_gate_live).
 #
 # Drained shutdown: two consecutive `record-cycle drained full_cycle` reports
 # mean two scheduled full cycles in a row found no work. The watcher then emits
@@ -58,6 +58,9 @@ source "${SCRIPT_DIR}/lib/container-runtime.sh"
 # their names: the watcher's readers parse them.
 # shellcheck source=lib/base-branch.sh
 source "${SCRIPT_DIR}/lib/base-branch.sh"
+# The PR validator gate (validator_gate_live).
+# shellcheck source=lib/validator-gate.sh
+source "${SCRIPT_DIR}/lib/validator-gate.sh"
 
 FAST_INTERVAL="${PIPELINE_WATCH_FAST:-60}"
 SLOW_INTERVAL="${PIPELINE_WATCH_SLOW:-300}"
@@ -199,7 +202,7 @@ for pr in json.loads(raw):
         else:
             state = "success"
     print("%s\t%s" % (pr["number"], state))
-' "${CFGMS_VALIDATOR_GATE:-0}" 2>/dev/null || true
+' "$(validator_gate_live && echo 1 || echo 0)" 2>/dev/null || true
 }
 
 # Prints "<pr_number><TAB>queued|open" per open PR against the base branch, drafts

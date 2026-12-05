@@ -167,6 +167,43 @@ class DockerCLI:
         return parts[0], int(parts[1]) if parts[1].lstrip("-").isdigit() else None
 
 
+_FAILED_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
+                            "STARTUP_FAILURE", "STALE"})
+
+
+def rollup_state(rollup, gate=None):
+    """The check state of a commit for the LANDING watcher. While the
+    validator gate is off (validatorgate.live), the `validator` commit status
+    does not count: GitHub's own rollup state does count it, so the state is
+    computed from the contexts. Gate live, or contexts not read to the end:
+    GitHub's state."""
+    import validatorgate
+    state = str((rollup or {}).get("state", "")).upper()
+    gate = validatorgate.live() if gate is None else gate
+    ctx = (rollup or {}).get("contexts") or {}
+    nodes = ctx.get("nodes") or []
+    if gate or not nodes or (ctx.get("pageInfo") or {}).get("hasNextPage"):
+        return state
+    failed = pending = False
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        if n.get("__typename") == "StatusContext" or "context" in n:
+            if n.get("context") == "validator":
+                continue
+            v = str(n.get("state") or "").upper()
+        else:
+            if str(n.get("status") or "").upper() != "COMPLETED":
+                pending = True
+                continue
+            v = str(n.get("conclusion") or "").upper()
+        if v in _FAILED_STATES:
+            failed = True
+        elif v in ("PENDING", "EXPECTED", ""):
+            pending = True
+    return "FAILURE" if failed else "PENDING" if pending else "SUCCESS"
+
+
 class GhCLI:
     """GitHub access through `gh`, authenticated by the supervisor's token."""
 
@@ -237,7 +274,9 @@ class GhCLI:
     _SIGNALS_QUERY = (
         "query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){"
         "pullRequest(number:$n){state headRefOid isInMergeQueue mergeable "
-        "commits(last:1){nodes{commit{oid statusCheckRollup{state}}}} "
+        "commits(last:1){nodes{commit{oid statusCheckRollup{state "
+        "contexts(first:100){pageInfo{hasNextPage} nodes{__typename "
+        "... on StatusContext{context state} ... on CheckRun{name status conclusion}}}}}}} "
         "comments(last:30){nodes{createdAt body author{login}}} "
         "timelineItems(itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT],last:1){nodes{"
         "... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}")
@@ -258,7 +297,7 @@ class GhCLI:
             return {
                 "state": str(pr.get("state", "")).upper(),
                 "head": str(pr.get("headRefOid", "")),
-                "rollup": str((commit.get("statusCheckRollup") or {}).get("state", "")).upper()
+                "rollup": rollup_state(commit.get("statusCheckRollup") or {})
                 if commit.get("oid") == pr.get("headRefOid") else "",
                 "mergeable": str(pr.get("mergeable") or "").upper(),
                 "in_queue": bool(pr.get("isInMergeQueue")),
@@ -331,6 +370,23 @@ class GhCLI:
                          "-f", f"state={state}", "-f", f"context={context or self.STATUS_CONTEXT}",
                          "-f", f"description={desc}"], check=False)
         return proc.returncode == 0
+
+    def status_state(self, sha, context=None):
+        """The newest state of commit status `context` (default `validator`)
+        on `sha`: success, failure, error, pending; "" when there is none or
+        it cannot be read."""
+        if not (isinstance(sha, str) and len(sha) == 40
+                and all(c in "0123456789abcdef" for c in sha)):
+            return ""
+        ctx = context or self.STATUS_CONTEXT
+        if not all(c.isalnum() or c in "-_./" for c in ctx):
+            return ""
+        proc = self._gh(["api", f"repos/{self.repo}/commits/{sha}/status", "--jq",
+                         f'[.statuses[]? | select(.context == "{ctx}") | .state][0] // ""'], check=False)
+        if proc.returncode != 0:
+            return ""
+        out = proc.stdout.decode("utf-8", "replace").strip()
+        return out if out in self.STATUS_STATES else ""
 
     def login(self):
         """Login of the supervisor's own GitHub identity."""
