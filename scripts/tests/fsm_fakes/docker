@@ -321,6 +321,8 @@ def run_validate(clone):
             except OSError:
                 pass
     rec["fail_markers"] = found
+    tooling = clone / ".claude" / "tooling"
+    rec["tooling_files"] = sorted(os.listdir(tooling)) if tooling.is_dir() and not tooling.is_symlink() else []
     return rec
 
 
@@ -398,6 +400,13 @@ def main():
     cmd = argv[0]
     if cmd == "exec":
         return owner_exec(argv)
+    if argv[:2] == ["image", "inspect"]:
+        # the validator image id ($FSM_FAKE_IMAGE_ID); unset: no such image
+        iid = os.environ.get("FSM_FAKE_IMAGE_ID", "")
+        if not iid:
+            return 1
+        print(iid)
+        return 0
     # One command at a time changes the state files: an epic run calls this
     # program from two threads (the owner's turn and the validator).
     _lock = open(STATE / ".lock", "w")
@@ -454,7 +463,8 @@ def main():
                 code = int(codes[idx])
             else:
                 code = 2 if rec["fail_markers"] else 0
-            rec.update({"tool": "docker-validate", "index": idx, "exit": code})
+            rec.update({"tool": "docker-validate", "index": idx, "exit": code, "name": name,
+                        "mounts": mounts, "labels": labels})
             log(rec)
             logs = "make test-agent-complete\n" + "".join(
                 f"FAIL: marker in {f}\n" for f in rec["fail_markers"]) + f"exit {code}\n"

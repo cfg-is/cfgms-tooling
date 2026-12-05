@@ -203,6 +203,9 @@ class Fixture:
             "CFGMS_FSM_PIPELINE_HELPER": str(FAKES / "pipeline-helper.sh"),
             "CFGMS_FSM_AGENT_DISPATCH": str(FAKES / "agent-dispatch.sh"),
             "CFGMS_HOST_ID": "testhost",
+            # never the host's validator gate file or validator folder
+            "CFGMS_VALIDATOR_GATE_FILE": str(self.root / "no-validator-gate"),
+            "CFGMS_VALIDATOR_HOME": str(self.root / "validator-home"),
             "CFGMS_AGENT_TOKEN_CRED": str(self.home / ".config" / "cfgms" / "claude-oauth-token.cred"),
             "CFGMS_SYSTEMD_CREDS_BIN": str(FAKES / "systemd-creds"),
             "CFGMS_FSM_LANDED_RETRY_SECS": "0",

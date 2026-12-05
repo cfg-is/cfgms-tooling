@@ -820,7 +820,8 @@ class Supervisor:
         base, tree = x["base"], x["candidate_tree"]
         develop = x.get("develop") or base
         cache = validator.ValidationCache(self.run.p("validate", "cache.json"))
-        hit = cache.hit(base, develop, tree)
+        image = validator.image_id(self.svc.docker)
+        hit = cache.hit(base, develop, tree, image)
         if hit:
             x["validated"] = {"base": base, "tree": tree, **hit}
             return "pass", {"cache_hit": True, "tree": tree}
@@ -833,11 +834,16 @@ class Supervisor:
         safefs.ensure_plain_dir(cache_dir)
         for sub in ("go-build", "tmp"):
             safefs.ensure_plain_dir(cache_dir / sub)
+        # The validator-only shared build cache (DESIGN.md §7), when the image
+        # id is known; else the per-run go-build above.
+        shared = validator.shared_cache(image)
         name = validator.container_name(p["target"])
         argv = validator.docker_argv(name, self.run.run_id, n, self.mode,
                                      f"pr={p['pr']}" if p.get("pr") else
                                      (f"issue={x['issue']}" if x.get("issue") else ""),
-                                     vdir / "repo", cache_dir, base_branch=p["base_branch"])
+                                     vdir / "repo", cache_dir, image or validator.IMAGE,
+                                     base_branch=p["base_branch"],
+                                     shared_cache=shared)
         report.ledger_launch(name, self.mode, x.get("issue"), x.get("pr_number"), x.get("branch"),
                              None, p.get("lease_key"), self.run.run_id, "validate", n)
         res = validator.run_validator(self.svc.docker, argv, name,
@@ -852,7 +858,7 @@ class Supervisor:
         self.run.append("validate", **info)
         if res["verdict"] == "pass":
             rec = {"validator": name, "validate_seq": n, "duration_seconds": res["duration_seconds"]}
-            cache.record_pass(base, develop, tree, rec)
+            cache.record_pass(base, develop, tree, rec, image)
             x["validated"] = {"base": base, "tree": tree, **rec}
             return "pass", info
         if res["verdict"] == "fail":
@@ -962,6 +968,7 @@ class Supervisor:
             number, url = pub.pr(subject, body_file, round_body_file=round_file,
                                  wip_ready_title=subject)
             pub.landed(sha, number, tree)
+            pub.status(sha)
         except publish.PublishError as exc:
             self.run.append("note", publish_error=str(exc)[:500])
             return "step_failed", {"step": exc.step}

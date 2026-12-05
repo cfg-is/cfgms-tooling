@@ -176,10 +176,16 @@ class TestPrSignals(unittest.TestCase):
         self.tmp = Path(tempfile.mkdtemp(prefix="fsm-landing-"))
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
-    def gh(self, answer, rc=0):
+    def gh(self, answer, rc=0, pages=None):
+        """pages: cursor -> answer for the contexts(after:) page query."""
         p = self.tmp / "gh"
         (self.tmp / "answer").write_text(answer if isinstance(answer, str) else json.dumps(answer))
-        p.write_text(f'#!/usr/bin/env bash\nprintf "%s\\n" "$@" > {self.tmp}/argv\n'
+        paging = ""
+        for cursor, page in (pages or {}).items():
+            (self.tmp / f"page-{cursor}").write_text(json.dumps(page))
+            paging += (f'case " $* " in *" cursor={cursor} "*) echo {cursor} >> {self.tmp}/paged; '
+                       f'cat {self.tmp}/page-{cursor}; exit 0;; esac\n')
+        p.write_text(f'#!/usr/bin/env bash\n{paging}printf "%s\\n" "$@" > {self.tmp}/argv\n'
                      f'cat {self.tmp}/answer\nexit {rc}\n')
         p.chmod(p.stat().st_mode | stat.S_IXUSR)
         return adapters.GhCLI("cfg-is/cfgms", token="t", binary=str(p))
@@ -221,6 +227,84 @@ class TestPrSignals(unittest.TestCase):
                             commits={"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": None}}]})
                     ).pr_signals(1)
         self.assertEqual((v["comments"], v["removed_at"], v["rollup"]), ([], "", ""))
+
+    def validator_rollup(self, validator_state, ci="SUCCESS", more=False):
+        return {"nodes": [{"commit": {"oid": HEAD, "statusCheckRollup": {
+            "state": "ERROR" if validator_state in ("ERROR", "FAILURE") else "SUCCESS",
+            "contexts": {"pageInfo": {"hasNextPage": more, "endCursor": "c1" if more else None},
+                         "nodes": [
+                {"__typename": "CheckRun", "name": "unit-tests", "status": "COMPLETED", "conclusion": ci},
+                {"__typename": "StatusContext", "context": "validator", "state": validator_state}]}}}}]}
+
+    def test_validator_status_counts_only_while_the_gate_is_live(self):
+        # DESIGN.md §7.1: GitHub's own rollup state counts the validator status
+        old = {k: os.environ.get(k) for k in ("CFGMS_VALIDATOR_GATE", "CFGMS_VALIDATOR_GATE_FILE")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in old.items()])
+        os.environ["CFGMS_VALIDATOR_GATE_FILE"] = str(self.tmp / "no-gate")
+        os.environ.pop("CFGMS_VALIDATOR_GATE", None)
+        for st in ("ERROR", "FAILURE"):
+            v = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup(st))).pr_signals(1)
+            self.assertEqual(v["rollup"], "SUCCESS", st)
+            self.assertEqual(sig(dict(v, comments=[])), "", "gate off: no CHECKS_FAILED")
+        # another failing check still counts
+        v = self.gh(self.pr(mergeable="MERGEABLE",
+                            commits=self.validator_rollup("ERROR", ci="FAILURE"))).pr_signals(1)
+        self.assertEqual(sig(dict(v, comments=[])), L.CHECKS_FAILED)
+        # more than 100 contexts and the next page cannot be read: never
+        # GitHub's state (it counts the validator); pending, no CHECKS_FAILED
+        v = self.gh(self.pr(mergeable="MERGEABLE",
+                            commits=self.validator_rollup("ERROR", more=True))).pr_signals(1)
+        self.assertEqual(v["rollup"], "PENDING")
+        self.assertEqual(sig(dict(v, comments=[])), "", "gate off: no CHECKS_FAILED")
+        # ... but a seen failure of another check still counts
+        v = self.gh(self.pr(mergeable="MERGEABLE",
+                            commits=self.validator_rollup("ERROR", ci="FAILURE", more=True))).pr_signals(1)
+        self.assertEqual(v["rollup"], "FAILURE")
+        # the gate file turns it on; the variable overrides the file
+        (self.tmp / "no-gate").write_text("on\n")
+        v = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup("ERROR"))).pr_signals(1)
+        self.assertEqual(sig(dict(v, comments=[])), L.CHECKS_FAILED, "gate live: the validator counts")
+        os.environ["CFGMS_VALIDATOR_GATE"] = "0"
+        v = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup("ERROR"))).pr_signals(1)
+        self.assertEqual(v["rollup"], "SUCCESS")
+
+    def page(self, nodes, cursor=None):
+        return {"data": {"repository": {"object": {"statusCheckRollup": {"contexts": {
+            "pageInfo": {"hasNextPage": bool(cursor), "endCursor": cursor}, "nodes": nodes}}}}}}
+
+    def test_contexts_are_paged_to_the_end_while_the_gate_is_off(self):
+        old = {k: os.environ.get(k) for k in ("CFGMS_VALIDATOR_GATE", "CFGMS_VALIDATOR_GATE_FILE")}
+        self.addCleanup(lambda: [os.environ.pop(k, None) if v is None else os.environ.__setitem__(k, v)
+                                 for k, v in old.items()])
+        os.environ["CFGMS_VALIDATOR_GATE_FILE"] = str(self.tmp / "no-gate")
+        os.environ.pop("CFGMS_VALIDATOR_GATE", None)
+        ok = {"__typename": "CheckRun", "name": "lint", "status": "COMPLETED", "conclusion": "SUCCESS"}
+        bad = dict(ok, conclusion="FAILURE")
+        # every page read, all green apart from the validator: SUCCESS
+        gh = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup("ERROR", more=True)),
+                     pages={"c1": self.page([ok], "c2"), "c2": self.page([ok])})
+        v = gh.pr_signals(1)
+        self.assertEqual(v["rollup"], "SUCCESS")
+        self.assertEqual((self.tmp / "paged").read_text().split(), ["c1", "c2"])
+        argv = (self.tmp / "argv").read_text()
+        self.assertNotIn("cursor=", argv, "the PR read itself has no cursor")
+        q = adapters.GhCLI._CONTEXTS_PAGE_QUERY
+        self.assertIn("contexts(first:100,after:$cursor)", q)
+        self.assertIn("object(oid:$oid)", q)
+        self.assertIn("endCursor", adapters.GhCLI._SIGNALS_QUERY)
+        # a failure on a later page counts
+        (self.tmp / "paged").unlink()
+        v = self.gh(self.pr(mergeable="MERGEABLE", commits=self.validator_rollup("ERROR", more=True)),
+                    pages={"c1": self.page([ok], "c2"), "c2": self.page([bad])}).pr_signals(1)
+        self.assertEqual(sig(dict(v, comments=[])), L.CHECKS_FAILED)
+        # gate live: GitHub's state, no paging
+        (self.tmp / "paged").unlink()
+        (self.tmp / "no-gate").write_text("on\n")
+        v = self.gh(self.pr(commits=self.validator_rollup("ERROR", more=True)),
+                    pages={"c1": self.page([ok])}).pr_signals(1)
+        self.assertEqual(v["rollup"], "ERROR")
+        self.assertFalse((self.tmp / "paged").exists())
 
     def test_an_answer_that_cannot_be_read_is_none(self):
         for answer in ("not json", "[]", {"data": None}, {"data": {"repository": None}},

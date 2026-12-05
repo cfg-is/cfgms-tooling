@@ -800,6 +800,7 @@ query($branch: String!, $prSearch: String!) {
         body
         isDraft
         headRefName
+        baseRefName
         mergeable
         mergeStateStatus
         autoMergeRequest { enabledAt }
@@ -897,11 +898,13 @@ query($branch: String!, $prSearch: String!) {
         commits_nodes = ((n.get("commits") or {}).get("nodes")) or []
         rollup = None
         latest_commit_date = None
+        rollup_oid = ""
         rollup_incomplete = False
         if commits_nodes:
             latest_commit = (commits_nodes[0] or {}).get("commit") or {}
             rollup = latest_commit.get("statusCheckRollup")
             latest_commit_date = latest_commit.get("committedDate")
+            rollup_oid = latest_commit.get("oid") or ""
             rollup, rollup_complete = _complete_rollup_contexts(
                 rollup, latest_commit.get("oid"), rollup_budget)
             rollup_incomplete = not rollup_complete
@@ -911,6 +914,7 @@ query($branch: String!, $prSearch: String!) {
             "body": n.get("body") or "",
             "isDraft": bool(n.get("isDraft")),
             "headRefName": n.get("headRefName", ""),
+            "baseRefName": n.get("baseRefName", ""),
             "mergeable": n.get("mergeable"),
             "mergeStateStatus": n.get("mergeStateStatus"),
             "autoMergeRequest": n.get("autoMergeRequest"),
@@ -951,6 +955,7 @@ query($branch: String!, $prSearch: String!) {
             # failed or over-budget page fetch): ci_summary scores it pending,
             # never green, and the stuck-CI check skips it.
             "statusCheckRollup_incomplete": rollup_incomplete,
+            "rollup_oid": rollup_oid,
             "latest_commit_date": latest_commit_date,
             # Server-bound head binding for the external-PR release check:
             # the current head SHA and the SHA each APPROVED review was
@@ -3297,6 +3302,305 @@ def _newest_run_per_workflow(runs):
     return [r for _, r in newest.values()] + unkeyed
 
 
+#: The commit status the PR validator posts (agent-dispatch.sh validate-pr,
+#: scripts/fsm/prvalidate.py; DESIGN.md §7.1).
+VALIDATOR_CONTEXT = "validator"
+#: A pending validator status older than the run timeout plus this, with no
+#: validator container running for the PR, is stale: the run died.
+VALIDATOR_STALE_GRACE_MIN = 15
+#: `error` verdicts (timeout, docker, missing tooling) retried per head.
+VALIDATOR_ERROR_RETRIES = 2
+
+
+#: Head refusals a later cycle may clear by itself (the preflight skips drafts
+#: and unreleased external PRs on its own; a moved head is a new head).
+VALIDATOR_RETRYABLE_REFUSALS = frozenset({"draft", "external_unreleased", "head_moved"})
+
+
+def _validatorgate():
+    spec = importlib.util.spec_from_file_location(
+        "validatorgate", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fsm", "validatorgate.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def validator_gate_live():
+    """The validator gate (fsm/validatorgate.py: the host file
+    ~/.config/cfgms/validator-gate, CFGMS_VALIDATOR_GATE=1|0 overrides).
+    Live: the validator status counts in the CI verdict, po-act.sh enqueue
+    requires validator=success on the head, a failed base-branch tip is
+    broken develop. Off (the default, the soak) the status is reported but
+    changes nothing."""
+    return _validatorgate().live()
+
+
+def validator_max_running():
+    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "1")
+    return int(v) if v.isdigit() else 1
+
+
+def _validatorowners():
+    spec = importlib.util.spec_from_file_location(
+        "validatorowners", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fsm", "validatorowners.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def validator_live_owner_targets(now=None):
+    """Targets whose owner record (prvalidate.py owners/) names a live run,
+    by the rule prvalidate.py uses (fsm/validatorowners.py: token, within the
+    lease TTL, its pid alive, or no pid yet for 10 minutes)."""
+    owners = _validatorowners()
+    now = now or datetime.now(timezone.utc).timestamp()
+    out = set()
+    try:
+        files = list(validator_home().joinpath("owners").glob("*.json"))
+    except OSError:
+        return out
+    for f in files:
+        if owners.owner_live(_validator_json("owners", f.name), now):
+            out.add(f.name[:-5])
+    return out
+
+
+def validator_live_targets(validators, now=None):
+    """Targets with a live run: running validator containers and live owner
+    records. None when the containers are not known."""
+    if validators is None:
+        return None
+    return {n.removeprefix("cfg-validate-") for n in validators} | validator_live_owner_targets(now)
+
+
+def validator_free_slots(validators, now=None, live=None):
+    """Free validate slots: CFGMS_PR_VALIDATE_MAX less the live runs (running
+    containers and owner records). None containers: 0 (unknown)."""
+    live = validator_live_targets(validators, now) if live is None else live
+    if live is None:
+        return 0
+    return max(0, validator_max_running() - len(live))
+
+
+def validator_timeout_min():
+    return _validatorowners().timeout_min()
+
+
+def validator_home():
+    v = os.environ.get("CFGMS_VALIDATOR_HOME", "")
+    return Path(v) if v else Path.home() / ".cache" / "cfgms-validator"
+
+
+def _validator_json(*parts):
+    """A JSON file under the validator home, or {} (missing or unreadable)."""
+    try:
+        data = json.loads(validator_home().joinpath(*parts).read_text())
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
+
+
+def validator_head_record(sha):
+    """heads/<sha>.json (prvalidate.py, the FSM publish), or {}."""
+    if not re.fullmatch(r"[0-9a-f]{40}", sha or ""):
+        return {}
+    return _validator_json("heads", f"{sha}.json")
+
+
+def validator_head_attempts(sha):
+    """How many validator runs this host started for the commit."""
+    n = validator_head_record(sha).get("attempts", 0)
+    return n if isinstance(n, int) else 0
+
+
+def _is_validator_entry(c):
+    return (isinstance(c, dict) and c.get("__typename") == "StatusContext"
+            and (c.get("context") or c.get("name")) == VALIDATOR_CONTEXT)
+
+
+def split_validator(checks):
+    """(the rollup without the validator status, the newest validator entry
+    or None)."""
+    others = [c for c in checks or [] if not _is_validator_entry(c)]
+    mine = [c for c in checks or [] if _is_validator_entry(c)]
+    newest = _newest_rollup_entries(mine)
+    return others, (newest[0] if newest else None)
+
+
+def rollup_for_gate(checks):
+    """The rollup the CI verdict reads while the gate is live: a validator
+    `error` counts as a failure (ci_summary would score it pending)."""
+    out = []
+    for c in checks or []:
+        if _is_validator_entry(c) and (c.get("conclusion") or "").upper() == "ERROR":
+            c = dict(c, conclusion="FAILURE")
+        out.append(c)
+    return out
+
+
+def validator_status(entry):
+    """{state: none|pending|success|failure|error, at} of a rollup entry."""
+    if not entry:
+        return {"state": "none", "at": None}
+    state = (entry.get("conclusion") or "").lower() or "pending"
+    if state == "expected":
+        state = "pending"
+    return {"state": state, "at": entry.get("startedAt") or entry.get("createdAt")}
+
+
+def running_validator_containers():
+    """Names of running cfg-validate-pr-<N> / cfg-validate-develop
+    containers, or None when docker could not be asked."""
+    try:
+        result = subprocess.run(
+            [_container_binary(), "ps", "--filter", "name=cfg-validate-", "--format", "{{.Names}}"],
+            capture_output=True, text=True, encoding="utf-8", errors="replace", check=True, timeout=10,
+        )
+    except (subprocess.CalledProcessError, subprocess.TimeoutExpired, FileNotFoundError):
+        return None
+    return [n for n in result.stdout.split() if re.fullmatch(r"cfg-validate-(pr-[0-9]+|develop)", n)]
+
+
+def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, validators,
+                                      attempts=validator_head_attempts, timeout_min=None,
+                                      slots=None, head_record=validator_head_record, live=None):
+    """`validate_head {pr, head, reason}` for each open PR head that needs a
+    validator run (DESIGN.md §7.1):
+
+    - no validator status on the head;
+    - a pending status older than the run timeout + VALIDATOR_STALE_GRACE_MIN
+      with no cfg-validate-pr-<N> container running (`validators` None: not
+      known, no stale call);
+    - an `error` status, while this host started at most
+      VALIDATOR_ERROR_RETRIES retries of the head (attempts <= retries).
+
+    Not for a draft, a PR in the merge queue, an external PR that no person
+    released (an untrusted Dependabot PR is external), a PR without a head,
+    a rollup not read to the end, a head the FSM publish already marked
+    validated, or a head refused for a reason a later cycle cannot clear.
+    A non-retryable refusal no longer holds once the PR's base branch differs
+    from the base it was refused on.
+    At most `slots` entries (the free validate slots; None: no cap), so one
+    cycle never starts more runs than CFGMS_PR_VALIDATE_MAX allows. A PR whose
+    own run of an older head holds a slot (`live`, the live targets) takes
+    that slot over: its newest head does not wait for a free one."""
+    live = live or set()
+    used = 0
+    timeout_min = timeout_min or validator_timeout_min()
+    recs = []
+    for s in sorted(pr_summaries, key=lambda x: x["pr"]):
+        head = s.get("head_oid") or ""
+        if (s.get("is_draft") or s["pr"] in queued_pr_numbers or not re.fullmatch(r"[0-9a-f]{40}", head)
+                or (s.get("is_external") and not s.get("is_released"))
+                or (s.get("ci_summary") or {}).get("incomplete")):
+            continue
+        if s.get("rollup_oid") and s["rollup_oid"] != head:
+            continue
+        hrec = head_record(head) or {}
+        if hrec.get("published_by_fsm"):
+            continue
+        if (hrec.get("refused") and hrec["refused"] not in VALIDATOR_RETRYABLE_REFUSALS
+                and not (hrec.get("refused_base") and s.get("base_ref")
+                         and hrec["refused_base"] != s["base_ref"])):
+            continue
+        v = s.get("validator_status") or {"state": "none"}
+        reason = None
+        if v["state"] == "none":
+            reason = "no validator status on the head"
+        elif v["state"] == "pending":
+            at = _parse_iso8601(v.get("at"))
+            if (validators is not None and at is not None
+                    and f"cfg-validate-pr-{s['pr']}" not in validators
+                    and (now - at).total_seconds() / 60 > timeout_min + VALIDATOR_STALE_GRACE_MIN):
+                reason = (f"validator pending since {v['at']} (over {timeout_min + VALIDATOR_STALE_GRACE_MIN}m)"
+                          " with no validator container running")
+        elif v["state"] == "error":
+            n = attempts(head)
+            if n <= VALIDATOR_ERROR_RETRIES:
+                reason = f"validator error; retry {max(n, 1)}/{VALIDATOR_ERROR_RETRIES}"
+        if reason:
+            own = f"pr-{s['pr']}" in live
+            if not own:
+                if slots is not None and used >= slots:
+                    continue
+                used += 1
+            recs.append({"action": "validate_head", "pr": s["pr"], "head": head, "reason": reason,
+                         "command": f"./.claude/tooling/scripts/agent-dispatch.sh validate-pr {s['pr']} "
+                                    f"--head {head}"})
+    return recs
+
+
+VALIDATOR_IMAGE_STALE_DEGRADED_HOURS = 2
+
+
+def validator_image_stale_reasons(pr_summaries, now, head_record=validator_head_record):
+    """A degraded line for each open PR head that validate-pr has deferred
+    for a stale agent image (agent-dispatch.sh note-deferral) for over
+    VALIDATOR_IMAGE_STALE_DEGRADED_HOURS: nothing rebuilt the image."""
+    out = []
+    for s in sorted(pr_summaries, key=lambda x: x["pr"]):
+        rec = head_record(s.get("head_oid") or "") or {}
+        if rec.get("deferred") != "image_stale":
+            continue
+        since = _parse_iso8601(rec.get("deferred_since"))
+        if since and (now - since).total_seconds() > VALIDATOR_IMAGE_STALE_DEGRADED_HOURS * 3600:
+            out.append(f"validator deferred image_stale for PR #{s['pr']} since {rec['deferred_since']}"
+                       f" (over {VALIDATOR_IMAGE_STALE_DEGRADED_HOURS}h): the agent image is not rebuilt")
+    return out
+
+
+def validator_develop_record():
+    """The last base-branch tip run (prvalidate.py develop.json), or {}."""
+    return _validator_json("develop.json")
+
+
+def compute_validate_develop(develop_sha, record, head_recs, capacity, validators,
+                             attempts=validator_head_attempts, slots=None, now=None):
+    """`validate_develop {sha}` when the base-branch tip has no validator
+    result yet, no PR head waits for the validator, the host has capacity,
+    and no base-branch validator is running. An `error` result of the tip is
+    retried like a PR head. None otherwise."""
+    if not re.fullmatch(r"[0-9a-f]{40}", develop_sha or "") or head_recs:
+        return None
+    if not (capacity or {}).get("available") or validators is None:
+        return None
+    if "cfg-validate-develop" in validators or (slots is not None and slots <= 0):
+        return None
+    if record.get("sha") == develop_sha:
+        verdict = record.get("verdict")
+        if verdict == "running":
+            # a run whose process died: its record ages past the lease TTL
+            at = _parse_iso8601(record.get("at"))
+            now = now or datetime.now(timezone.utc)
+            if at is None or (now - at).total_seconds() <= (validator_timeout_min() + 30) * 60:
+                return None
+            reason = "base branch tip run died (running record past the lease TTL); retry"
+        elif verdict != "infra_error" or attempts(develop_sha) > VALIDATOR_ERROR_RETRIES:
+            return None
+        else:
+            reason = "base branch tip validator error; retry"
+    else:
+        reason = "base branch tip not validated"
+    return {"action": "validate_develop", "sha": develop_sha, "reason": reason,
+            "command": f"./.claude/tooling/scripts/agent-dispatch.sh validate-develop --sha {develop_sha}"}
+
+
+def apply_validator_health(code_health, record, degraded_reasons, gate=None):
+    """A failed validator run on the checked base-branch tip. Gate live: a
+    failing code_health check `validator`, so the broken-develop path takes
+    it. Gate off (the soak): a degraded reason only."""
+    gate = validator_gate_live() if gate is None else gate
+    sha = (code_health or {}).get("develop_sha")
+    if not sha or record.get("sha") != sha or record.get("verdict") != "fail":
+        return
+    msg = f"validator: make test-agent-complete failed on {sha[:12]}"
+    if gate and not code_health.get("skipped"):
+        code_health.setdefault("checks", {})["validator"] = {"ok": False, "output": msg}
+        code_health["ok"] = False
+    else:
+        degraded_reasons.append(msg + " (gate off: reported only)")
+
+
 def classify_ci_stuck(ci, runs, now, latest_commit_date=None):
     """Decide whether a PR whose CI rollup is `pending` is actually stuck.
 
@@ -4938,6 +5242,7 @@ def _build_pr_summaries(prs):
     the full main() flow (Issue #1786 — external-author gating).
     """
     summaries = []
+    gate_live = validator_gate_live()
     for pr in prs:
         head = pr.get("headRefName", "")
         title = pr.get("title", "")
@@ -5004,6 +5309,8 @@ def _build_pr_summaries(prs):
         review_verdict_val, review_comment_date = latest_review(comments)
         review_head, review_landing_verdict = latest_review_detail(comments)
         is_draft = bool(pr.get("isDraft"))
+        rollup = pr.get("statusCheckRollup") or []
+        rollup_others, validator_entry = split_validator(rollup)
         wip_session_failed = is_draft and (
             body.startswith(_WIP_SESSION_FAILED_BODY_PREFIXES)
             or (title.startswith("WIP:") and title.endswith(_WIP_SESSION_FAILED_TITLE_SUFFIXES))
@@ -5013,6 +5320,7 @@ def _build_pr_summaries(prs):
             "pr": pr["number"],
             "title": title,
             "head_ref": head,
+            "base_ref": pr.get("baseRefName", "") or "",
             "author_login": author_login,
             "is_external": pr_is_external,
             "is_released": pr_is_released,
@@ -5056,8 +5364,17 @@ def _build_pr_summaries(prs):
             "merge_state_status": pr.get("mergeStateStatus"),
             "mergeable": pr.get("mergeable"),
             "auto_merge_enabled": pr.get("autoMergeRequest") is not None,
-            "ci_summary": ci_summary(pr.get("statusCheckRollup") or [],
+            # The validator status counts in the CI verdict only while the
+            # gate is live (validator_gate_live); it is reported apart.
+            "ci_summary": ci_summary(rollup_for_gate(rollup) if gate_live else rollup_others,
                                      incomplete=pr.get("statusCheckRollup_incomplete", False)),
+            # The CI verdict without the validator: the stuck-CI check reads
+            # it, so a long validator run is never a stuck workflow.
+            "ci_summary_without_validator": ci_summary(
+                rollup_others, incomplete=pr.get("statusCheckRollup_incomplete", False)),
+            "validator_status": validator_status(validator_entry),
+            # the commit the rollup belongs to (the head, read with it)
+            "rollup_oid": pr.get("rollup_oid", ""),
             # Issue #2589: merge-queue awareness.
             # eviction_count is pure (timeline + latest commit); queue_state and
             # failed_run_attempt are injected in main() (queue_state from the
@@ -5182,6 +5499,11 @@ def main():
     out["running_containers"] = containers
     out["capacity"] = host_capacity()
     out["merge_queue"] = merge_queue
+    # The validator's last base-branch tip run (DESIGN.md §7.1).
+    develop_validation = validator_develop_record()
+    out["validator_develop"] = develop_validation
+    out["validator_gate_live"] = validator_gate_live()
+    apply_validator_health(code_health, develop_validation, degraded_reasons)
     out["code_health"] = code_health
     # The host's tools against the pointer on develop (after code_health_check,
     # which may have fetched origin/develop).
@@ -5522,9 +5844,10 @@ def main():
     # reported as degraded.
     now = datetime.now(timezone.utc)
     for s in pr_summaries:
-        if (s.get("ci_summary") or {}).get("overall") != "pending" or s["pr"] in queued_pr_numbers:
+        ci_wo = s.get("ci_summary_without_validator") or s.get("ci_summary") or {}
+        if ci_wo.get("overall") != "pending" or s["pr"] in queued_pr_numbers:
             continue
-        if (s.get("ci_summary") or {}).get("incomplete"):
+        if ci_wo.get("incomplete"):
             # pending only because the rollup could not be read to the end: no
             # rebase or re-run on a partial view
             degraded_reasons.append(
@@ -5534,9 +5857,30 @@ def main():
         if runs is None:
             degraded_reasons.append(f"workflow-run lookup failed for PR #{s['pr']}; stuck-CI check skipped")
             continue
-        s["ci_stuck"] = classify_ci_stuck(s["ci_summary"], runs, now, s.get("latest_commit_date"))
+        s["ci_stuck"] = classify_ci_stuck(s.get("ci_summary_without_validator") or s["ci_summary"],
+                                          runs, now, s.get("latest_commit_date"))
 
     out["prs_open"] = pr_summaries
+
+    # The PR validator (DESIGN.md §7.1): heads without a verdict, stale
+    # pending runs, retried errors; then the base-branch tip when a slot is free.
+    validators = running_validator_containers()
+    if validators is None:
+        degraded_reasons.append("docker ps unavailable — validator containers unknown")
+    out["validator_containers"] = validators or []
+    live_validators = validator_live_targets(validators)
+    slots = validator_free_slots(validators, live=live_validators)
+    out["validator_free_slots"] = slots
+    out["validator_recommendations"] = compute_validator_recommendations(
+        pr_summaries, queued_pr_numbers, now, validators, slots=slots, live=live_validators)
+    taken = sum(1 for r in out["validator_recommendations"]
+                if f"pr-{r['pr']}" not in (live_validators or set()))
+    dev = compute_validate_develop(code_health.get("develop_sha"), develop_validation,
+                                   out["validator_recommendations"], out.get("capacity"), validators,
+                                   slots=slots - taken)
+    degraded_reasons.extend(validator_image_stale_reasons(pr_summaries, now))
+    if dev:
+        out["validator_recommendations"].append(dev)
 
     # Surface external-author PRs as a top-priority cron section (AC7).
     out["external_prs"] = [
@@ -5727,6 +6071,8 @@ def build_summary(out, cache_path):
         "fix_recommendations": out.get("fix_recommendations", []),
         "fsm_runs": out.get("fsm_runs", {"in_flight": [], "resumable": []}),
         "fsm_recommendations": out.get("fsm_recommendations", []),
+        "validator_recommendations": out.get("validator_recommendations", []),
+        "validator_gate_live": out.get("validator_gate_live", False),
     }
 
 

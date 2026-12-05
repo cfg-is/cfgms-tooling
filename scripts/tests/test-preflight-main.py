@@ -28,6 +28,7 @@ from pathlib import Path
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
+import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 sys.path.insert(0, os.path.join(SCRIPT_DIR, "..", "fsm"))
 
 import state as statemod  # noqa: E402
@@ -162,6 +163,9 @@ class PreflightMain(unittest.TestCase):
                       "issues": {"7": {"title": "epic 7", "labels": ["epic"]}}}
         self.board = [item(7, "Ready", "epic 7")]
         self.code_health = {"ok": True, "skipped": False, "checks": {}}
+        self.validators = []
+        self.develop_record = {}
+        self.head_runs = None
         self.old_env = dict(os.environ)
         for name in ("CFGMS_TEST_PIPELINE_HELPER", "CFGMS_OWNER_MAX_RUNS"):
             os.environ.pop(name, None)
@@ -170,6 +174,8 @@ class PreflightMain(unittest.TestCase):
             CFGMS_TEST_PROJECT_QUEUE=str(pq), CFGMS_FSM_RUNS_DIR=str(self.base),
             FAKE_GH_WORLD=str(self.world_file), FAKE_PQ_BOARD=str(self.board_file),
             PO_CACHE_DIR=str(self.root / "cache"),
+            CFGMS_VALIDATOR_GATE_FILE=str(self.root / "no-validator-gate"),
+            CFGMS_VALIDATOR_HOME=str(self.root / "validator-home"),
             CFGMS_TEST_COLLAB_PERM_MAP=json.dumps({"dev": "push"}))
 
     def tearDown(self):
@@ -201,6 +207,10 @@ class PreflightMain(unittest.TestCase):
         # not this machine's memory
         pf.host_capacity = lambda: dict(capacity or {"available": None})
         pf.running_containers = lambda: []                         # not this machine's containers
+        pf.running_validator_containers = lambda: list(self.validators)
+        pf.validator_develop_record = lambda: dict(self.develop_record)  # not this host's validator
+        if self.head_runs is not None:
+            pf._head_workflow_runs = lambda sha: list(self.head_runs)
         self.pf = pf
         return pf.main()
 
@@ -630,6 +640,51 @@ class PreflightMain(unittest.TestCase):
         recs = self.review(self.run_main())
         self.assertNotIn("Blocked", recs[55]["reason"])
         self.assertNotIn("Blocked", recs[56]["reason"])
+
+    def test_validator_recommendations(self):
+        # DESIGN.md §7.1: a head with no validator status gets validate_head;
+        # the base-branch tip waits while a head waits
+        self.world["prs"] = [pr_node(56, "feature/story-8-agent")]
+        self.world["issues"]["8"] = {"title": "story 8"}
+        self.code_health = {"ok": True, "skipped": False, "checks": {}, "develop_sha": "d" * 40}
+        out = self.run_main(capacity={"available": True})
+        self.assertEqual([(r["action"], r.get("pr"), r.get("head")) for r in out["validator_recommendations"]],
+                         [("validate_head", 56, SHA)])
+        self.assertEqual(out["prs_open"][0]["validator_status"]["state"], "none")
+        self.assertFalse(out["validator_gate_live"])
+        # no PR head waiting and a free slot: the tip
+        self.world["prs"] = []
+        out = self.run_main(capacity={"available": True})
+        self.assertEqual([(r["action"], r.get("sha")) for r in out["validator_recommendations"]],
+                         [("validate_develop", "d" * 40)])
+        # a failed tip: reported only while the gate is off
+        self.develop_record = {"sha": "d" * 40, "verdict": "fail"}
+        out = self.run_main(capacity={"available": True})
+        self.assertFalse(out["dispatch_blocked"])
+        self.assertTrue(any("validator: make test-agent-complete failed" in r for r in out["degraded_reasons"]))
+        os.environ["CFGMS_VALIDATOR_GATE"] = "1"
+        out = self.run_main(capacity={"available": True})
+        self.assertTrue(out["dispatch_blocked"])
+        self.assertFalse(out["code_health"]["checks"]["validator"]["ok"])
+
+    def test_gate_live_a_long_pending_validator_is_not_stuck_ci(self):
+        # S7a: the stuck-CI check reads the verdict without the validator
+        green = {"__typename": "CheckRun", "name": "unit-tests", "status": "COMPLETED",
+                 "conclusion": "SUCCESS", "startedAt": "2026-01-01T00:00:00Z"}
+        pending = {"__typename": "StatusContext", "context": "validator", "state": "PENDING",
+                   "createdAt": "2026-01-01T00:00:00Z"}
+        rollup = {"state": "PENDING", "contexts": {"pageInfo": {"hasNextPage": False},
+                                                   "nodes": [green, pending]}}
+        self.world["issues"]["8"] = {"title": "story 8"}
+        self.world["prs"] = [pr_node(56, "feature/story-8-agent", rollup=rollup)]
+        self.head_runs = [{"id": 1, "name": "CI", "status": "completed", "conclusion": "success",
+                           "run_attempt": 1, "updated_at": "2026-01-01T00:10:00Z"}]
+        os.environ["CFGMS_VALIDATOR_GATE"] = "1"
+        out = self.run_main()
+        pr = out["prs_open"][0]
+        self.assertEqual(pr["ci_summary"]["overall"], "pending", "gate live: the validator holds the PR")
+        self.assertIsNone(pr["ci_stuck"], "a long validator run is not a stuck workflow")
+        self.assertNotEqual(self.review(out)[56]["action"], "ci_stuck")
 
     def test_a_slice_with_no_active_owner_run_needs_a_person(self):
         self.world["prs"] = [pr_node(55, "feature/epic-7-slice-1")]

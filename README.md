@@ -753,6 +753,37 @@ For an `adr/issue-<N>` pull request, `review-pr` runs `verify` on the host,
 bound to the reviewed head, and puts the line in the review prompt; the
 reviewer reports it in the verdict comment.
 
+## PR validator
+
+`agent-dispatch.sh validate-pr <PR> --head <sha>` runs the validator
+(`make test-agent-complete` in the firewalled validator container, no
+credential inside) on a PR head and posts the commit status `validator`
+with the host's GitHub token: `pending`, then `success`, `failure` or
+`error`. The description is short and holds no log text. The log stays on
+the host under `~/.cache/cfgms-validator/logs/`.
+
+- Internal PRs run with a validator-only shared build cache
+  (`~/.cache/cfgms-validator/shared/`, new each day and for each image). Fork
+  and external PRs run only after a person released the exact head, and then
+  with caches made for that run. Dependabot PRs also use run caches.
+- A passing `(base branch, merge base, tree, image id)` is not run again:
+  `VALIDATE_CACHED` posts `success` again.
+- At most `CFGMS_PR_VALIDATE_MAX` (default 1) PR validator runs at once (a
+  run counts from its start, before its container), and only when the host
+  capacity gate has room (`VALIDATE_DEFERRED:resources`). A stale image
+  defers (`image_stale`); `validate-pr` never rebuilds it.
+- `validate-develop --sha <sha>` does the same for the base branch tip.
+- The `/orc` preflight lists `validate_head` and `validate_develop` in
+  `validator_recommendations`. An FSM publish posts `success` on the head it
+  validated, so a slice needs no second run.
+- The gate is the host file `~/.config/cfgms/validator-gate` (first word of
+  the first non-blank line `on`; `CFGMS_VALIDATOR_GATE=1|0` overrides). Live, the status counts: in the
+  CI verdict, in the slice LANDING signal, in `po-act.sh enqueue` (refused
+  without `validator` = success on the head) and in the broken-develop check.
+  Off (the default) it is reported only.
+
+See `scripts/fsm/DESIGN.md` §7.1.
+
 ## Tests
 
 From a cfgms checkout:

@@ -56,7 +56,9 @@ def head_oid(branch):
 
 def pr_out(pr):
     d = dict(pr)
-    d["headRefOid"] = head_oid(pr["headRefName"])
+    # a fixture may pin the head (a fork PR has no branch in the remote)
+    d["headRefOid"] = pr.get("headRefOid") or head_oid(pr["headRefName"])
+    d.setdefault("baseRefName", "develop")
     d.setdefault("reviews", [])
     d.setdefault("statusCheckRollup", [])
     d.setdefault("isCrossRepository", False)
@@ -76,6 +78,19 @@ def jq_print(argv, obj):
     if val is None:
         return
     print(val if isinstance(val, str) else json.dumps(val))
+
+
+def rollup_contexts(p):
+    """The rollup contexts of a fixture PR: its "contexts", else one check run
+    that matches its "rollup" state."""
+    if "contexts" in p:
+        return p["contexts"]
+    st = p.get("rollup", "PENDING")
+    if st in ("PENDING", "EXPECTED"):
+        return [{"__typename": "CheckRun", "name": "ci", "status": "IN_PROGRESS", "conclusion": None}]
+    if st == "ERROR":
+        return [{"__typename": "StatusContext", "context": "ci/legacy", "state": "ERROR"}]
+    return [{"__typename": "CheckRun", "name": "ci", "status": "COMPLETED", "conclusion": st}]
 
 
 def main():
@@ -136,7 +151,10 @@ def main():
                     "state": p["state"], "headRefOid": head, "isInMergeQueue": bool(p.get("inQueue")),
                     "mergeable": p.get("mergeable", "MERGEABLE"),
                     "commits": {"nodes": [{"commit": {"oid": p.get("rollupOid", head),
-                                                      "statusCheckRollup": {"state": p.get("rollup", "PENDING")}}}]},
+                                                      "statusCheckRollup": {
+                                                          "state": p.get("rollup", "PENDING"),
+                                                          "contexts": {"pageInfo": {"hasNextPage": False},
+                                                                       "nodes": rollup_contexts(p)}}}}]},
                     "comments": {"nodes": [{"createdAt": c.get("createdAt", ""), "body": c.get("body", ""),
                                             "author": c.get("author")} for c in p.get("comments", [])]},
                     "timelineItems": {"nodes": [{"createdAt": p["removedAt"], "reason": p.get("removedReason", "")}]
@@ -228,6 +246,42 @@ def main():
     if argv[0] == "api":
         path = [a for a in argv[1:] if not a.startswith("-") and "/" in a and "=" not in a]
         path = path[0] if path else ""
+        if "/statuses/" in path and "--method" in argv:
+            # GhCLI.post_status: kept in the state for the tests to read
+            if fail == "status":
+                print("HTTP 502: Bad Gateway", file=sys.stderr)
+                return 1
+            fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-")
+                          and "/" not in a.split("=", 1)[0])
+            s.setdefault("statuses", []).append({"sha": path.rsplit("/", 1)[1], **fields})
+            save(s)
+            marker = STATE.with_name("killed-once")
+            if os.environ.get("FSM_FAKE_GH_KILL_ON") == "status-after" and not marker.exists():
+                marker.write_text("1")
+                os.kill(os.getppid(), signal.SIGKILL)   # crash after the status is posted
+                time.sleep(5)
+            print("{}")
+            return 0
+        if path.endswith("/status") and "/commits/" in path:
+            # combined status of a commit: the newest status per context
+            sha = path.split("/commits/")[1].split("/")[0]
+            newest = {}
+            for st in s.get("statuses", []):
+                if st["sha"] == sha:
+                    newest[st.get("context")] = st
+            body = {"sha": sha, "statuses": [{"context": c, "state": v.get("state"),
+                                              "description": v.get("description")}
+                                             for c, v in newest.items()]}
+            q = opt(argv, "--jq")
+            if q:
+                states = [v["state"] for v in body["statuses"] if v["context"] == "validator"]
+                if states or '// ""' in q:
+                    print(states[0] if states else "")
+                elif "// \"none\"" in q:
+                    print("none")
+                return 0
+            print(json.dumps(body))
+            return 0
         if "/issues/" in path and path.endswith("/labels"):
             # GhCLI.issue_labels / add_issue_label: "labels" on a fixture issue
             iss = s["issues"].get(path.split("/issues/")[1].split("/")[0])

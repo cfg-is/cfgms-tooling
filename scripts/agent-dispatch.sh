@@ -94,6 +94,8 @@ AGENT_SESSIONS_MOUNT="/agent-sessions"
 # agent and validator containers in turn, and between them none is running.
 FSM_RUNINDEX_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fsm/runindex.py"
 FSM_SUPERVISOR_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fsm/supervisor.py"
+# PR and base-branch validator (DESIGN.md §7.1): validate-pr, validate-develop.
+PRVALIDATE_PY="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/fsm/prvalidate.py"
 
 # _fsm_run_status <run_id>
 #   done | abandoned | live | hung | starting | crashed | missing (no run dir)
@@ -1842,6 +1844,18 @@ _is_dependabot_login() {
   [[ "$1" == "dependabot[bot]" || "$1" == "app/dependabot" ]]
 }
 
+# _collab_perm <login>
+#   The account's permission on cfg-is/cfgms (admin, maintain, push, ...), or
+#   empty on any error. Test hook: CFGMS_TEST_COLLAB_PERM.
+_collab_perm() {
+  if [[ -n "${CFGMS_TEST_COLLAB_PERM:-}" ]]; then
+    echo "$CFGMS_TEST_COLLAB_PERM"
+  else
+    gh api "repos/cfg-is/cfgms/collaborators/${1}/permission" \
+      --jq '.permission // ""' 2>/dev/null || echo ""
+  fi
+}
+
 # _check_author_permission <login> [<pr_num>] [<pr_labels_newline_separated>] [<expected_head_sha>]
 # Classifies a PR author as "internal" or "external:<reason>".
 # Trusts push/maintain/admin collaborators (fail-closed on any API error), and
@@ -1869,12 +1883,7 @@ _check_author_permission() {
   fi
 
   local perm
-  if [[ -n "${CFGMS_TEST_COLLAB_PERM:-}" ]]; then
-    perm="$CFGMS_TEST_COLLAB_PERM"
-  else
-    perm=$(gh api "repos/cfg-is/cfgms/collaborators/${login}/permission" \
-      --jq '.permission // ""' 2>/dev/null || echo "")
-  fi
+  perm=$(_collab_perm "$login")
 
   if [[ "$perm" == "push" || "$perm" == "maintain" || "$perm" == "admin" ]]; then
     echo "internal"
@@ -2626,6 +2635,46 @@ gate_image_staleness_for_launch() {
   exit 11
 }
 
+# _validator_image_gate -- the image check for validate-pr / validate-develop
+# (scripts/fsm/DESIGN.md §7.1). Like gate_image_staleness_for_launch, but it
+# never rebuilds: a validator request must not hold the cycle for a build.
+# A stale image prints IMAGE_STALE on stderr and VALIDATE_DEFERRED:image_stale
+# (exit 0); the next agent launch rebuilds it. Returns 0 when the image is
+# current (or the check does not apply).
+_validator_image_gate() {
+  local vg_target="${1:-}" vg_head="${2:-}"
+  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 || return 0
+  if [[ -n "${CFGMS_TEST_REPO_ROOT:-}" && -z "${CFGMS_TEST_IMAGE_STALENESS_CHECK:-}" ]]; then
+    return 0
+  fi
+  local checkout_hash image_hash
+  checkout_hash=$(_image_build_inputs_hash 2>/dev/null) || checkout_hash=""
+  image_hash=$(_image_build_inputs_label 2>/dev/null) || image_hash=""
+  if [[ -n "$checkout_hash" && "$checkout_hash" == "$image_hash" ]]; then
+    return 0
+  fi
+  echo "IMAGE_STALE:${image_hash:-none}:${checkout_hash:-none}" >&2
+  echo "VALIDATE_DEFERRED:image_stale"
+  # recorded: the preflight reports a head deferred for over 2h
+  if [[ "$vg_head" =~ ^[0-9a-f]{40}$ ]]; then
+    python3 "$PRVALIDATE_PY" note-deferral --target "$vg_target" --head "$vg_head" \
+      --reason image_stale >/dev/null 2>&1 || true
+  fi
+  exit 0
+}
+
+# _vp_refuse <target> <head> <reason> -- print VALIDATE_REFUSED, record the
+# refusal and the PR's base ($vp_base, when read) for the preflight
+# (heads/<sha>.json), exit 3.
+_vp_refuse() {
+  echo "VALIDATE_REFUSED:$3"
+  if [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
+    python3 "$PRVALIDATE_PY" note-refusal --target "$1" --head "$2" --reason "$3" \
+      --base "${vp_base:-}" >/dev/null 2>&1 || true
+  fi
+  exit 3
+}
+
 # Stream an investigator container's log to disk for the container's lifetime.
 #
 # Writes to <sweep_dir>/container-logs/<mode>.log, where sweep_dir is whatever
@@ -2767,6 +2816,18 @@ Commands:
                                             Exit 3 on validation failure.
   cleanup-stale-reviews                     Remove exited review containers that did not clean up
                                             their clone directory on exit.
+  validate-pr <PR> --head <sha>             Run the validator (make test-agent-complete in the
+                                            validator container) on the PR head and post the
+                                            commit status `validator` (pending, then success,
+                                            failure or error) with the host's GitHub token.
+                                            Refuses a moved head, a draft, another base and an
+                                            external or fork PR no person released. Detached
+                                            host process; lease val-pr-<N>; replaces an older
+                                            run of the same PR. Prints VALIDATE_DISPATCHED,
+                                            VALIDATE_CACHED, VALIDATE_DEFERRED:<why> or
+                                            VALIDATE_REFUSED:<reason> (exit 3).
+  validate-develop --sha <sha>              The same for the base branch tip (lease val-develop,
+                                            container cfg-validate-develop).
   launch-investigator --sweep-dir <DIR> [--snapshot-dir <DIR>] [--bundle-dir <DIR>] --mode <plan|LANE_ID>
                       [--lane-entrypoint <SCRIPT>] [--harness <ID>] [--model <ID>] [--ollama-key-dir <DIR>]
                                             Launch a read-only investigator container (Issue #3903)
@@ -5966,12 +6027,37 @@ PY
     # a running one of a vanished run is kept: a reap could race a live run.
     while IFS= read -r v_name; do
       [[ -z "$v_name" ]] && continue
+      # PR and base-branch validators have no run dir: their own pass below.
+      [[ "$v_name" =~ ^cfg-validate-(pr-[0-9]+|develop)$ ]] && continue
       v_status=$(_fsm_run_status "$(_fsm_container_run "$v_name")")
       v_running=$(_ledger_docker_inspect '{{.State.Running}}' "$v_name")
       case "$v_status" in
         done|abandoned) ;;
         missing) [[ "$v_running" == "false" ]] || continue ;;
         *) continue ;;
+      esac
+      if docker rm -f "$v_name" >/dev/null 2>&1; then
+        echo "CLEANED:validator:${v_name}"
+        cleaned=$((cleaned + 1))
+      fi
+    done < <(docker ps -a --filter "label=cfg-agent=true" --filter "name=cfg-validate-" \
+               --format '{{.Names}}' 2>/dev/null || true)
+    # --- PR and base-branch validators (cfg-validate-pr-<N>, cfg-validate-develop) ---
+    # prvalidate.py removes its container after it read the verdict. One is
+    # left behind only when that host process died. Keyed on the run's lease
+    # (val-pr-<N>, val-develop): a running container is kept; an exited one
+    # is kept while the lease is held (its process has not read it yet) or
+    # cannot be read; it is removed once the lease is free or expired.
+    pv_helper="${CFGMS_FSM_PIPELINE_HELPER:-${REPO_ROOT}/.claude/tooling/scripts/pipeline-helper.sh}"
+    while IFS= read -r v_name; do
+      [[ "$v_name" =~ ^cfg-validate-(pr-[0-9]+|develop)$ ]] || continue
+      pv_key="val-${BASH_REMATCH[1]}"
+      v_running=$(_ledger_docker_inspect '{{.State.Running}}' "$v_name")
+      [[ "$v_running" == "false" ]] || continue
+      pv_lease=$(bash "$pv_helper" lease-status "$pv_key" 2>/dev/null | tail -n 1 || true)
+      case "$pv_lease" in
+        FREE:*|HELD:*expired=true*) ;;
+        *) echo "KEPT:validator:${v_name}:lease_${pv_lease%%:*}"; continue ;;
       esac
       if docker rm -f "$v_name" >/dev/null 2>&1; then
         echo "CLEANED:validator:${v_name}"
@@ -6122,6 +6208,84 @@ for r in runs:
     bash "${REPO_ROOT}/.claude/tooling/scripts/pipeline-helper.sh" lease-gc 2>/dev/null || true
 
     echo "CLEANUP_STALE_DONE:cleaned=${cleaned}"
+    ;;
+
+  validate-pr)
+    # validate-pr <PR> --head <sha>  (scripts/fsm/DESIGN.md §7.1)
+    # The checks that need GitHub come here; the fetch, the verdict cache,
+    # capacity, the lease and the run are scripts/fsm/prvalidate.py.
+    vp_pr="" vp_head=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --head) vp_head="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        *)
+          if [[ -n "$vp_pr" ]]; then echo "VALIDATE_REFUSED:bad_arguments"; exit 3; fi
+          vp_pr="$1"; shift ;;
+      esac
+    done
+    [[ "$vp_pr" =~ ^[1-9][0-9]*$ ]] || { echo "VALIDATE_REFUSED:bad_pr_argument"; exit 3; }
+    [[ "$vp_head" =~ ^[0-9a-f]{40}$ ]] || { echo "VALIDATE_REFUSED:bad_head_argument"; exit 3; }
+    vp_meta=$(gh pr view "$vp_pr" --repo cfg-is/cfgms \
+      --json state,isDraft,baseRefName,headRefOid,headRepositoryOwner,isCrossRepository,author,labels \
+      2>/dev/null) || { echo "VALIDATE_DEFERRED:github_unreadable"; exit 0; }
+    vp_state=$(jq -r '.state // ""' <<< "$vp_meta")
+    vp_draft=$(jq -r '.isDraft // false' <<< "$vp_meta")
+    vp_base=$(jq -r '.baseRefName // ""' <<< "$vp_meta")
+    vp_live_head=$(jq -r '.headRefOid // ""' <<< "$vp_meta")
+    vp_owner=$(jq -r '.headRepositoryOwner.login // ""' <<< "$vp_meta")
+    vp_cross=$(jq -r '.isCrossRepository // false' <<< "$vp_meta")
+    vp_author=$(jq -r '.author.login // ""' <<< "$vp_meta")
+    vp_labels=$(jq -r '.labels[]?.name' <<< "$vp_meta")
+    [[ "$vp_state" == "OPEN" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" "pr_state_${vp_state:-unknown}"
+    [[ "$vp_live_head" == "$vp_head" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" head_moved
+    [[ "$vp_draft" != "true" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" draft
+    [[ "$vp_base" == "$CFGMS_BASE_BRANCH" ]] || _vp_refuse "pr-$vp_pr" "$vp_head" "base_not_${CFGMS_BASE_BRANCH}"
+    # Trust. A push+ author on a branch of this repository: the shared
+    # validator cache. The Dependabot app on a manifest-only PR, or a fork or
+    # external PR that a person released at exactly this head
+    # (_human_release_ok, the external-PR release): caches made for this run
+    # only. Anything else runs nothing.
+    vp_fork=false
+    if [[ "$vp_cross" == "true" || ( -n "$vp_owner" && "$vp_owner" != "cfg-is" ) ]]; then
+      vp_fork=true
+    fi
+    vp_perm=""
+    [[ -n "$vp_author" ]] && vp_perm=$(_collab_perm "$vp_author")
+    if ! $vp_fork && [[ "$vp_perm" == "push" || "$vp_perm" == "maintain" || "$vp_perm" == "admin" ]]; then
+      vp_cache=shared
+    elif ! $vp_fork && _is_dependabot_login "$vp_author" && _dependabot_pr_trusted "$vp_pr" "$vp_head"; then
+      vp_cache=throwaway
+    elif _human_release_ok "$vp_pr" "$vp_labels" "$vp_head"; then
+      vp_cache=throwaway
+    else
+      _vp_refuse "pr-$vp_pr" "$vp_head" external_unreleased
+    fi
+    _validator_image_gate "pr-$vp_pr" "$vp_head"
+    vp_rc=0
+    python3 "$PRVALIDATE_PY" start --pr "$vp_pr" --head "$vp_head" --cache "$vp_cache" \
+      --base-branch "$CFGMS_BASE_BRANCH" --seed-repo "$REPO_ROOT" \
+      --tooling-src "$REPO_ROOT/.claude/tooling" || vp_rc=$?
+    exit "$vp_rc"
+    ;;
+
+  validate-develop)
+    # validate-develop --sha <sha>  (scripts/fsm/DESIGN.md §7.1): the
+    # validator on the base branch tip after a merge. A failure is read by the
+    # preflight's broken-develop check.
+    vd_sha=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --sha) vd_sha="${2:-}"; shift; [[ $# -gt 0 ]] && shift ;;
+        *) echo "VALIDATE_REFUSED:bad_arguments"; exit 3 ;;
+      esac
+    done
+    [[ "$vd_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "VALIDATE_REFUSED:bad_head_argument"; exit 3; }
+    _validator_image_gate develop "$vd_sha"
+    vd_rc=0
+    python3 "$PRVALIDATE_PY" start --develop "$vd_sha" --cache shared \
+      --base-branch "$CFGMS_BASE_BRANCH" --seed-repo "$REPO_ROOT" \
+      --tooling-src "$REPO_ROOT/.claude/tooling" || vd_rc=$?
+    exit "$vd_rc"
     ;;
 
   check-pr-author)

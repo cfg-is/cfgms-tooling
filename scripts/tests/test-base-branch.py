@@ -41,6 +41,8 @@ import publish  # noqa: E402
 import snapshot  # noqa: E402
 import supervisor  # noqa: E402
 import validator  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
 SCRIPTS = L.TOOLING / "scripts"
 SH_HELPER = SCRIPTS / "lib" / "base-branch.sh"

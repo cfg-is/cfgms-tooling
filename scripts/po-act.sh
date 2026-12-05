@@ -160,6 +160,9 @@ DISPATCH="${CFGMS_TEST_DISPATCH:-$(dirname "$0")/agent-dispatch.sh}"
 # WORKTREE_BASE below so this script's own value (not agent-dispatch.sh's) wins.
 # shellcheck source=agent-dispatch.sh
 source "$(dirname "$0")/agent-dispatch.sh"
+# The PR validator gate (validator_gate_live; scripts/fsm/DESIGN.md §7.1).
+# shellcheck source=lib/validator-gate.sh
+source "$(dirname "$0")/lib/validator-gate.sh"
 
 WORKTREE_BASE="${CFGMS_TEST_WORKTREE_BASE:-}"
 if [[ -z "$WORKTREE_BASE" ]]; then
@@ -1973,6 +1976,23 @@ except Exception: print('')" 2>/dev/null || echo "")
       echo "ENQUEUE_REFUSED:${pr}:external_author"
       exit 3
     fi
+    # The PR validator (scripts/fsm/DESIGN.md §7.1): the commit status
+    # `validator` must be success on the head the merge is bound to. Read only
+    # while the gate is live (validator_gate_live: the host file
+    # ~/.config/cfgms/validator-gate, or CFGMS_VALIDATOR_GATE=1); during the
+    # soak enqueue does not change.
+    if validator_gate_live; then
+      enqueue_validator=$(gh api "repos/${REPO}/commits/${head_sha}/status" \
+        --jq '[.statuses[]? | select(.context == "validator") | .state][0] // "none"' 2>/dev/null \
+        || echo "unreadable")
+      if [[ ! "$enqueue_validator" =~ ^[a-z_]{1,20}$ ]]; then
+        enqueue_validator="unreadable"
+      fi
+      if [ "$enqueue_validator" != "success" ]; then
+        echo "ENQUEUE_REFUSED:${pr}:validator_${enqueue_validator}"
+        exit 3
+      fi
+    fi
     # A pull request with no story (agent-dispatch.sh review-pr, no-story
     # prompt): no story argument, no story or item branch, no closing
     # reference that GitHub reads (any keyword form). Its review names the
@@ -2332,8 +2352,10 @@ EOF
     comment="${2:-}"
     # Same pipefail trap as `diagnose` above: without `|| true` a PR with nothing
     # failing aborts here instead of reaching the no_failing_runs branch.
+    # The validator status is not a workflow: a re-run cannot clear it
+    # (agent-dispatch.sh validate-pr runs it again).
     run_ids=$(gh pr view "$pr" --repo "$REPO" --json statusCheckRollup \
-      -q '.statusCheckRollup[]? | select(.conclusion == "FAILURE") | .detailsUrl' \
+      -q '.statusCheckRollup[]? | select((.context // .name // "") != "validator") | select(.conclusion == "FAILURE") | .detailsUrl' \
       | grep -oE '/runs/[0-9]+' | grep -oE '[0-9]+' | sort -u || true)
     if [ -z "$run_ids" ]; then
       echo "no_failing_runs"

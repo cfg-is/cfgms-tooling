@@ -36,6 +36,8 @@ import fsm_testlib as L  # noqa: E402
 
 import runindex  # noqa: E402
 import state as statemod  # noqa: E402
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
 POACT = L.TOOLING / "scripts" / "po-act.sh"
 DISPATCH = L.TOOLING / "scripts" / "agent-dispatch.sh"

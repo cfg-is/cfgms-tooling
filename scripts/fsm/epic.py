@@ -1243,7 +1243,8 @@ class EpicSupervisor(sup.Supervisor):
         base, tree = cand["parent"], cand["tree"]
         develop = self.x.get("develop") or base
         cache = validator.ValidationCache(self.run.p("validate", "cache.json"))
-        hit = cache.hit(base, develop, tree)
+        image = validator.image_id(self.svc.docker)
+        hit = cache.hit(base, develop, tree, image)
         if hit:
             self._validated(n, rnd, base, tree, hit, cache_hit=True)
             return
@@ -1267,12 +1268,13 @@ class EpicSupervisor(sup.Supervisor):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
-                                     vdir / "repo", cache_dir,
-                                     base_branch=self.params["base_branch"])
+                                     vdir / "repo", cache_dir, image or validator.IMAGE,
+                                     base_branch=self.params["base_branch"],
+                                     shared_cache=validator.shared_cache(image))
         log_path = self.run.p("logs", f"validate-{seq}.log")
         timeout = int(self.params.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN))
         job = {"slice": n, "round": rnd, "base": base, "tree": tree, "develop": develop,
-               "seq": seq, "name": name, "vdir": vdir, "result": None}
+               "seq": seq, "name": name, "vdir": vdir, "result": None, "image": image}
 
         def work():
             try:
@@ -1314,7 +1316,7 @@ class EpicSupervisor(sup.Supervisor):
             rec = {"validator": v["name"], "validate_seq": v["seq"],
                    "duration_seconds": res["duration_seconds"]}
             validator.ValidationCache(self.run.p("validate", "cache.json")).record_pass(
-                v["base"], v["develop"], v["tree"], rec)
+                v["base"], v["develop"], v["tree"], rec, v.get("image", ""))
             self._validated(n, rnd, v["base"], v["tree"], rec)
         elif res["verdict"] == "fail":
             tail = "\n".join(res["log_tail"].splitlines()[-VALIDATE_LOG_LINES:])
@@ -1489,6 +1491,7 @@ class EpicSupervisor(sup.Supervisor):
             pub.push(sha, head)
             number, url = pub.pr(title, body_file, round_body_file=round_file)
             pub.landed(sha, number, tree)
+            pub.status(sha)
         except sup.Interrupted:
             raise
         except (publish.PublishError, gitops.GitError, RuntimeError, subprocess.TimeoutExpired) as exc:

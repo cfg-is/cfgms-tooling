@@ -161,6 +161,53 @@ class TestIssueMode(Base):
         self.assertEqual(canary.read_text(), "CANARY\n")
         self.assertEqual(sorted(os.listdir(canary_dir)), ["keep.txt"])
 
+    def test_publish_posts_the_validator_status_once(self):
+        rc, out, rid = self.run_issue([GOOD])
+        self.assertEqual(rc, 0, out)
+        head = self.f.remote_head(BRANCH)
+        sts = self.f.gh().get("statuses", [])
+        self.assertEqual([(s["sha"], s["state"], s["context"]) for s in sts],
+                         [(head, "success", "validator")])
+        self.assertLessEqual(len(sts[0]["description"]), 140)
+        rec = self.f.state_records(rid, "publish_step")[-1]
+        self.assertEqual((rec["step"], rec["sha"]), ("status", head))
+        mark = json.loads((self.f.root / "validator-home" / "heads" / f"{head}.json").read_text())
+        self.assertTrue(mark["published_by_fsm"], "the PR validator never runs this head again")
+        # a resumed (terminal) run posts nothing again
+        self.f.cli("resume", rid)
+        self.assertEqual(len(self.f.gh().get("statuses", [])), 1)
+
+    def test_a_failed_status_post_does_not_fail_the_publish(self):
+        self.f.plan({"agent": [GOOD]})
+        rc, out, rid = self.f.cli("run", "issue", "42", "--model", "test-model", "--effort", "high",
+                                  "--item-id", "PVTI_lADOtestitem42",
+                                  env_extra={"FSM_FAKE_GH_FAIL": "status"})
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.f.path_states(rid)[-1], ("PUBLISH", "published", "REPORT"))
+        self.assertEqual(self.f.gh().get("statuses", []), [])
+        self.assertNotIn("status", [r["step"] for r in self.f.state_records(rid, "publish_step")])
+        notes = [r for r in self.f.state_records(rid, "note") if "status_post_failed" in r]
+        self.assertEqual(len(notes), 1)
+
+    def test_validator_uses_the_shared_cache_when_the_image_is_known(self):
+        image = "sha256:" + "ab" * 32
+        vhome = self.f.root / "vhome"
+        self.f.plan({"agent": [GOOD]})
+        rc, out, rid = self.f.cli("run", "issue", "42", "--model", "test-model", "--effort", "high",
+                                  "--item-id", "PVTI_lADOtestitem42",
+                                  env_extra={"FSM_FAKE_IMAGE_ID": image,
+                                             "CFGMS_VALIDATOR_HOME": str(vhome)})
+        self.assertEqual(rc, 0, out)
+        mounts = self.validates()[-1]["mounts"]
+        for sub in ("go-build", "golangci-lint", "staticcheck"):
+            self.assertTrue(mounts[f"/home/agent/.cache/{sub}"].startswith(str(vhome / "shared")), sub)
+        self.assertTrue(mounts["/home/agent/.cache/fsm-tmp"].startswith(str(self.f.run_dir(rid))),
+                        "the temp dir stays per run")
+        cache = json.loads((self.f.run_dir(rid) / "validate" / "cache.json").read_text())
+        self.assertTrue(cache and all(k.endswith(":" + image) for k in cache),
+                        "the image id is part of the verdict key")
+        self.assertTrue(list((vhome / "shared").iterdir()), "the shared cache is kept after the run")
+
     def test_validation_fail_fix_pass(self):
         bad = [{"op": "write", "path": "src/new.go", "content": "package src\n// FAIL_VALIDATION\n"}]
         fix = [{"op": "write", "path": "src/new.go", "content": "package src\n"},

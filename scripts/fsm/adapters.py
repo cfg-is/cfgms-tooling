@@ -137,6 +137,18 @@ class DockerCLI:
     def exists(self, name):
         return self._run(["inspect", "--format", "{{.Id}}", name], timeout=60).returncode == 0
 
+    def image_id(self, image):
+        """The id of a local image, or "" when it is not there."""
+        proc = self._run(["image", "inspect", "--format", "{{.Id}}", image], timeout=60)
+        return proc.stdout.decode().strip() if proc.returncode == 0 else ""
+
+    def running_names(self, prefix):
+        """Names of the running containers whose name starts with `prefix`."""
+        proc = self._run(["ps", "--filter", f"name={prefix}", "--format", "{{.Names}}"], timeout=60)
+        if proc.returncode != 0:
+            raise DockerError(f"docker ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
+        return [n for n in proc.stdout.decode().split() if n.startswith(prefix)]
+
     def label(self, name, key):
         """The value of one label of a container, or "" when it has none or
         the container is not there."""
@@ -153,6 +165,46 @@ class DockerCLI:
         if len(parts) != 2:
             return None, None
         return parts[0], int(parts[1]) if parts[1].lstrip("-").isdigit() else None
+
+
+_FAILED_STATES = frozenset({"FAILURE", "ERROR", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED",
+                            "STARTUP_FAILURE", "STALE"})
+
+
+def rollup_state(rollup, gate=None):
+    """The check state of a commit for the LANDING watcher. While the
+    validator gate is off (validatorgate.live), the `validator` commit status
+    does not count: GitHub's own rollup state does count it, so the state is
+    computed from the contexts. Gate live, or no contexts: GitHub's state.
+    Gate off and contexts not read to the end (pr_signals pages through
+    them first): FAILURE only for a seen failure of another check, else
+    PENDING, never GitHub's state."""
+    import validatorgate
+    state = str((rollup or {}).get("state", "")).upper()
+    gate = validatorgate.live() if gate is None else gate
+    ctx = (rollup or {}).get("contexts") or {}
+    nodes = ctx.get("nodes") or []
+    if gate or not nodes:
+        return state
+    partial = bool((ctx.get("pageInfo") or {}).get("hasNextPage"))
+    failed = pending = False
+    for n in nodes:
+        if not isinstance(n, dict):
+            continue
+        if n.get("__typename") == "StatusContext" or "context" in n:
+            if n.get("context") == "validator":
+                continue
+            v = str(n.get("state") or "").upper()
+        else:
+            if str(n.get("status") or "").upper() != "COMPLETED":
+                pending = True
+                continue
+            v = str(n.get("conclusion") or "").upper()
+        if v in _FAILED_STATES:
+            failed = True
+        elif v in ("PENDING", "EXPECTED", ""):
+            pending = True
+    return "FAILURE" if failed else "PENDING" if pending or partial else "SUCCESS"
 
 
 class GhCLI:
@@ -225,10 +277,63 @@ class GhCLI:
     _SIGNALS_QUERY = (
         "query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){"
         "pullRequest(number:$n){state headRefOid isInMergeQueue mergeable "
-        "commits(last:1){nodes{commit{oid statusCheckRollup{state}}}} "
+        "commits(last:1){nodes{commit{oid statusCheckRollup{state "
+        "contexts(first:100){pageInfo{hasNextPage endCursor} nodes{__typename "
+        "... on StatusContext{context state} ... on CheckRun{name status conclusion}}}}}}} "
         "comments(last:30){nodes{createdAt body author{login}}} "
         "timelineItems(itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT],last:1){nodes{"
         "... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}")
+
+    _CONTEXTS_PAGE_QUERY = (
+        "query($owner:String!,$repo:String!,$oid:GitObjectID!,$cursor:String!){"
+        "repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{statusCheckRollup{"
+        "contexts(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{__typename "
+        "... on StatusContext{context state} ... on CheckRun{name status conclusion}}}}}}}}")
+    CONTEXT_PAGES_MAX = 10
+
+    def _all_contexts(self, rollup, oid):
+        """The rollup with every context page read, following
+        contexts(after:) by the commit oid, at most CONTEXT_PAGES_MAX more
+        pages. A page that cannot be read leaves hasNextPage true, and
+        rollup_state then scores it without GitHub's state."""
+        ctx = (rollup or {}).get("contexts") or {}
+        info = ctx.get("pageInfo") or {}
+        if not info.get("hasNextPage") or not oid:
+            return rollup
+        nodes = list(ctx.get("nodes") or [])
+        cursor, more = info.get("endCursor"), True
+        owner, _, repo = self.repo.partition("/")
+        for _ in range(self.CONTEXT_PAGES_MAX):
+            if not cursor:
+                break
+            proc = self._gh(["api", "graphql", "-f", f"query={self._CONTEXTS_PAGE_QUERY}",
+                             "-F", f"owner={owner}", "-F", f"repo={repo}", "-f", f"oid={oid}",
+                             "-f", f"cursor={cursor}"], check=False)
+            if proc.returncode != 0:
+                break
+            try:
+                page = json.loads(proc.stdout.decode())["data"]["repository"]["object"][
+                    "statusCheckRollup"]["contexts"]
+                page_nodes = page["nodes"]
+                info = page.get("pageInfo") or {}
+            except (ValueError, KeyError, TypeError):
+                break
+            if not isinstance(page_nodes, list):
+                break
+            nodes.extend(page_nodes)
+            if not info.get("hasNextPage"):
+                more = False
+                break
+            cursor = info.get("endCursor")
+        return dict(rollup, contexts={"nodes": nodes, "pageInfo": {"hasNextPage": more}})
+
+    def _signals_rollup(self, commit):
+        import validatorgate
+        rollup = commit.get("statusCheckRollup") or {}
+        gate = validatorgate.live()
+        if not gate:
+            rollup = self._all_contexts(rollup, commit.get("oid"))
+        return rollup_state(rollup, gate)
 
     def pr_signals(self, number):
         """One read of what the LANDING watcher needs (landing.signal), or
@@ -246,7 +351,7 @@ class GhCLI:
             return {
                 "state": str(pr.get("state", "")).upper(),
                 "head": str(pr.get("headRefOid", "")),
-                "rollup": str((commit.get("statusCheckRollup") or {}).get("state", "")).upper()
+                "rollup": self._signals_rollup(commit)
                 if commit.get("oid") == pr.get("headRefOid") else "",
                 "mergeable": str(pr.get("mergeable") or "").upper(),
                 "in_queue": bool(pr.get("isInMergeQueue")),
@@ -300,6 +405,42 @@ class GhCLI:
 
     def pr_comment_bodies(self, number):
         return [c["body"] for c in self.pr_comments(number)]
+
+    #: The commit-status context the validator posts (DESIGN.md §7).
+    STATUS_CONTEXT = "validator"
+    STATUS_STATES = ("pending", "success", "failure", "error")
+
+    def post_status(self, sha, state, description, context=None):
+        """Post a commit status on `sha`. No target_url: the log stays on the
+        host. The description is cut to 140 characters (GitHub's limit) and
+        holds no log text. True when GitHub took it."""
+        if state not in self.STATUS_STATES:
+            raise ValueError(f"bad commit status state {state!r}")
+        if not (isinstance(sha, str) and len(sha) == 40
+                and all(c in "0123456789abcdef" for c in sha)):
+            raise ValueError("commit status needs a full commit sha")
+        desc = one_line(description)[:140]
+        proc = self._gh(["api", "--method", "POST", f"repos/{self.repo}/statuses/{sha}",
+                         "-f", f"state={state}", "-f", f"context={context or self.STATUS_CONTEXT}",
+                         "-f", f"description={desc}"], check=False)
+        return proc.returncode == 0
+
+    def status_state(self, sha, context=None):
+        """The newest state of commit status `context` (default `validator`)
+        on `sha`: success, failure, error, pending; "" when there is none or
+        it cannot be read."""
+        if not (isinstance(sha, str) and len(sha) == 40
+                and all(c in "0123456789abcdef" for c in sha)):
+            return ""
+        ctx = context or self.STATUS_CONTEXT
+        if not all(c.isalnum() or c in "-_./" for c in ctx):
+            return ""
+        proc = self._gh(["api", f"repos/{self.repo}/commits/{sha}/status", "--jq",
+                         f'[.statuses[]? | select(.context == "{ctx}") | .state][0] // ""'], check=False)
+        if proc.returncode != 0:
+            return ""
+        out = proc.stdout.decode("utf-8", "replace").strip()
+        return out if out in self.STATUS_STATES else ""
 
     def login(self):
         """Login of the supervisor's own GitHub identity."""

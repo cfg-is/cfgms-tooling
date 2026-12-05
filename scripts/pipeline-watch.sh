@@ -32,6 +32,13 @@
 # matching approval record, scripts/fsm/protected_approval.py). Containers labelled
 # with a run_id are left out of the per-container exit and age tracking.
 #
+# PR validator (scripts/fsm/DESIGN.md §7.1): `container_exited
+# name=cfg-validate-pr-<N>` (or `name=cfg-validate-develop`) once, when a
+# validator container that ran at the last fast tick is gone (its status is
+# posted); `pr_head pr=<N> head=<sha>` (slow tier) once per new head of an open,
+# non-draft PR, the first run only seeds the set. The `validator` status counts
+# in checks_green / checks_red only while the gate is live (validator_gate_live).
+#
 # Drained shutdown: two consecutive `record-cycle drained full_cycle` reports
 # mean two scheduled full cycles in a row found no work. The watcher then emits
 # `EVENT stop reason=drained` and exits, ending the Monitor. Any `record-cycle
@@ -51,6 +58,9 @@ source "${SCRIPT_DIR}/lib/container-runtime.sh"
 # their names: the watcher's readers parse them.
 # shellcheck source=lib/base-branch.sh
 source "${SCRIPT_DIR}/lib/base-branch.sh"
+# The PR validator gate (validator_gate_live).
+# shellcheck source=lib/validator-gate.sh
+source "${SCRIPT_DIR}/lib/validator-gate.sh"
 
 FAST_INTERVAL="${PIPELINE_WATCH_FAST:-60}"
 SLOW_INTERVAL="${PIPELINE_WATCH_SLOW:-300}"
@@ -132,6 +142,32 @@ probe_board() {
     2>/dev/null || printf '\n'
 }
 
+# Prints the names of the running PR and base-branch validator containers, or
+# `?` when the runtime cannot be asked.
+probe_validators() {
+  if [[ -n "${PIPELINE_WATCH_VALIDATORS_CMD:-}" ]]; then
+    eval "${PIPELINE_WATCH_VALIDATORS_CMD}" || true
+    return
+  fi
+  local out
+  if ! out="$(docker ps --filter name=cfg-validate- --format '{{.Names}}' 2>/dev/null)"; then
+    printf '?\n'
+    return
+  fi
+  printf '%s\n' "${out}" | grep -E '^cfg-validate-(pr-[0-9]+|develop)$' || true
+}
+
+# Prints "<pr_number><TAB><head sha>" per open, non-draft PR against the base branch.
+probe_heads() {
+  if [[ -n "${PIPELINE_WATCH_HEADS_CMD:-}" ]]; then
+    eval "${PIPELINE_WATCH_HEADS_CMD}" || true
+    return
+  fi
+  gh pr list --repo cfg-is/cfgms --state open --base "$CFGMS_BASE_BRANCH" --limit 100 \
+    --json number,isDraft,headRefOid \
+    --jq '.[] | select(.isDraft | not) | "\(.number)\t\(.headRefOid)"' 2>/dev/null || true
+}
+
 # Prints "<pr_number><TAB>success|failure|pending" per open PR against the base branch.
 probe_prs() {
   if [[ -n "${PIPELINE_WATCH_PRS_CMD:-}" ]]; then
@@ -147,10 +183,14 @@ if not raw:
     sys.exit(0)
 PENDING = {"PENDING", "QUEUED", "IN_PROGRESS", "WAITING", "REQUESTED", "EXPECTED", ""}
 BAD = {"FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE", "STALE", "ERROR"}
+GATE = sys.argv[1] == "1"
 for pr in json.loads(raw):
     if pr.get("isDraft"):
         continue
     checks = pr.get("statusCheckRollup") or []
+    if not GATE:
+        # the validator status counts only while the gate is live
+        checks = [c for c in checks if c.get("context") != "validator"]
     if not checks:
         state = "pending"
     else:
@@ -162,7 +202,7 @@ for pr in json.loads(raw):
         else:
             state = "success"
     print("%s\t%s" % (pr["number"], state))
-' 2>/dev/null || true
+' "$(validator_gate_live && echo 1 || echo 0)" 2>/dev/null || true
 }
 
 # Prints "<pr_number><TAB>queued|open" per open PR against the base branch, drafts
@@ -261,7 +301,45 @@ fast_tick() {
   done < <(printf '%s\n' "${containers}")
   sset stalled "${stalled}"
 
+  validator_tick
   fsm_tick
+}
+
+# validator_tick — `container_exited` for a PR or base-branch validator
+# container that ran at the last tick and is gone. An unreadable runtime (`?`)
+# keeps the previous set.
+validator_tick() {
+  local rows names="" prev name
+  rows="$(probe_validators)"
+  [[ "${rows}" != "?" ]] || return 0
+  for name in ${rows}; do
+    [[ "${name}" =~ ^cfg-validate-(pr-[0-9]+|develop)$ ]] && names+="${name} "
+  done
+  prev="$(sget validators)"
+  for name in ${prev}; do
+    if [[ " ${names} " != *" ${name} "* ]]; then
+      emit "container_exited name=${name}"
+    fi
+  done
+  sset validators "${names}"
+}
+
+# heads_tick — `pr_head` once per new head of an open, non-draft PR. The first
+# run only seeds the set; an empty probe (unreadable) keeps it.
+heads_tick() {
+  local first_run=0 rows prev num head cur=""
+  [[ -f "${STATE_DIR}/pr_heads" ]] || first_run=1
+  prev="$(sget pr_heads)"
+  rows="$(probe_heads)"
+  [[ -n "${rows}" || ${first_run} -eq 1 ]] || return 0
+  while IFS=$'\t' read -r num head; do
+    [[ "${num:-}" =~ ^[0-9]+$ && "${head:-}" =~ ^[0-9a-f]{40}$ ]] || continue
+    cur+="${num}=${head} "
+    if (( ! first_run )) && [[ " ${prev} " != *" ${num}=${head} "* ]]; then
+      emit "pr_head pr=${num} head=${head}"
+    fi
+  done < <(printf '%s\n' "${rows}")
+  sset pr_heads "${cur}"
 }
 
 # fsm_tick — run-terminal and stale-heartbeat events for FSM runs. State:
@@ -368,6 +446,7 @@ slow_tick() {
   prev_states="$(sget pr_states)"
   cur_states="$(probe_prs)"
   queue_tick
+  heads_tick
   if (( first_run )); then
     sset pr_states "${cur_states}"
     return 0
@@ -631,7 +710,7 @@ cmd_record_cycle() {
 
 cmd_state() {
   local f
-  for f in develop_sha containers stalled fsm_open fsm_stalled fsm_unapproved queue_set board_Ready board_Fix board_Failed drained_streak last_full; do
+  for f in develop_sha containers stalled validators pr_heads fsm_open fsm_stalled fsm_unapproved queue_set board_Ready board_Fix board_Failed drained_streak last_full; do
     printf '%s=%s\n' "${f}" "$(sget "${f}" | tr '\n' ' ')"
   done
 }
@@ -641,6 +720,8 @@ case "${1:-}" in
   tick-fast)    fast_tick ;;   # single tick, for tests
   tick-slow)    slow_tick ;;   # single tick, for tests
   tick-fsm)     fsm_tick ;;    # single FSM-runs tick, for tests
+  tick-validators) validator_tick ;;  # single validator-containers tick, for tests
+  tick-heads)   heads_tick ;;  # single PR-heads tick, for tests
   record-cycle) shift; cmd_record_cycle "$@" ;;
   state)        cmd_state ;;
   reset)        rm -rf "${STATE_DIR}"; printf 'reset %s\n' "${STATE_DIR}" ;;

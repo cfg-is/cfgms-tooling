@@ -363,13 +363,14 @@ test_validator_scrubs_env_and_runs_target() {
     assert_contains "$envdump" "GOFLAGS=-modcacherw" "fixed values win over the launcher's"
     assert_contains "$envdump" "CFGMS_AGENT_MODE=true" "CFGMS_AGENT_MODE set for the Makefile"
     assert_contains "$envdump" "GOCACHE=$V_DIR/home/.cache/go-build" "GOCACHE is the per-run cache mount"
+    assert_contains "$envdump" "CFGMS_VALIDATOR=1" "make sees CFGMS_VALIDATOR=1 (the Makefile keeps the test cache)"
     assert_contains "$envdump" "GOMODCACHE=$V_DIR/home/go/pkg/mod" "GOMODCACHE is the image-baked module cache"
     assert_contains "$envdump" "TMPDIR=$V_DIR/home/.cache/fsm-tmp" "TMPDIR is the per-run temp mount"
     assert_contains "$envdump" "PATH=$V_DIR/bin:/usr/bin:/bin" "PATH is the fixed system/toolchain path"
 
     local extra
     assert_contains "$envdump" "CFGMS_BASE_BRANCH=develop" "no launcher base branch: develop"
-    extra=$(sed 's/=.*//' "$V_DIR/make.env" | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|GOPATH|GOMODCACHE|GOCACHE|GOFLAGS|GOTOOLCHAIN|TRIVY_CACHE_DIR|UV_OFFLINE|CFGMS_AGENT_MODE|CFGMS_AUTONOMOUS|CFGMS_BASE_BRANCH|PWD|OLDPWD|SHLVL|_' || true)
+    extra=$(sed 's/=.*//' "$V_DIR/make.env" | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|GOPATH|GOMODCACHE|GOCACHE|GOFLAGS|GOTOOLCHAIN|TRIVY_CACHE_DIR|UV_OFFLINE|CFGMS_AGENT_MODE|CFGMS_AUTONOMOUS|CFGMS_VALIDATOR|CFGMS_BASE_BRANCH|PWD|OLDPWD|SHLVL|_' || true)
     assert_equals "$extra" "" "make sees only allowlisted names"
 
     assert_equals "$(cat "$V_DIR/make.args")" "test-agent-complete" "runs exactly make test-agent-complete"
