@@ -25,7 +25,9 @@ The main() cases use the stand-ins of test-preflight-main.py.
 
 Run: python3 scripts/tests/test-preflight-owner-retry.py
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import shutil
@@ -106,8 +108,22 @@ def _retry_params(epic, base, kind="diagnosed", diagnosis=None, change=None, pri
     if kind == "diagnosed":
         argv += ["--retry-change", change or f"a change made for epic {epic} before the retry"]
     if note:
-        argv += ["--retry-note-file", str(note)]
+        argv += ["--retry-note-file", str(note),
+                 "--retry-note-sha", retry_rule.sha256_hex(Path(note).read_bytes())]
     return supervisor._params_from_args(supervisor.build_parser().parse_args(argv))
+
+
+def _person_params(epic, base, how="flag"):
+    """run.json of a person's start after a FAILED run (`dispatch --epic <N>
+    --person-start`, or the item at Ready)."""
+    argv = ["run", "epic", str(epic), "--lease-key", f"epic-{epic}", "--lease-handoff", "--detach",
+            "--item-id", f"PVTI_item{epic}", "--canon-dir", str(base), "--memory-dir", str(base),
+            "--person-start", how]
+    return supervisor._params_from_args(supervisor.build_parser().parse_args(argv))
+
+
+RETRY_TEMPLATE = ("po-act.sh dispatch --epic 7 --item-id PVTI_item7 --retry <flake|diagnosed> "
+                  "--diagnosis-file <file> [--change-file <file>] [--note-file <file>]")
 
 
 def _flake_params(epic, base, prior="epic-7-a"):
@@ -130,9 +146,9 @@ class RetryUnit(unittest.TestCase):
     def rows(self):
         return runindex.list_runs(self.base) if self.base.exists() else []
 
-    def recs(self, epics, board, **kw):
+    def recs(self, epics, board, lease_rows=(), **kw):
         return self.pf.compute_owner_start_recommendations(
-            [e if isinstance(e, dict) else _epic(e) for e in epics], board, self.rows(), [],
+            [e if isinstance(e, dict) else _epic(e) for e in epics], board, self.rows(), list(lease_rows),
             retry_states=self.pf.owner_retry_states(self.rows()), **kw)
 
     def one(self, *a, **kw):
@@ -142,6 +158,10 @@ class RetryUnit(unittest.TestCase):
     def escalate(self, run_id, reason="unexplained", detail="the owner log stops with no error"):
         statemod.RunDir(run_id, base=self.base).p(retry_rule.ESCALATION_FILE).write_text(
             json.dumps({"reason": reason, "detail": detail, "run_id": run_id, "at": "now"}))
+
+    def wait(self, run_id, fix):
+        statemod.RunDir(run_id, base=self.base).p(retry_rule.WAIT_FILE).write_text(
+            json.dumps({"fix": fix, "run_id": run_id, "at": "now"}))
 
     # --- the first failure: diagnose, the flake retry is available ---------------------
     def test_a_failure_waits_for_a_diagnosis_with_the_flake_retry_available(self):
@@ -155,8 +175,9 @@ class RetryUnit(unittest.TestCase):
             "failure": {"run_dir": str(r.path), "state": "FAILED", "reason": "owner_error",
                         "supervisor_log": str(r.path / "logs" / "supervisor.log"),
                         "command": "po-act.sh run-failure epic-7-a"},
-            "retry_command": "po-act.sh dispatch --epic 7 --item-id PVTI_item7"})
+            "retry_command": RETRY_TEMPLATE})
         self.assertNotIn("command", rec)              # nothing starts by itself
+        self.assertIn("<", rec["retry_command"])      # a template, never runnable as it is
 
     def test_a_failure_before_the_gates_also_waits_for_a_diagnosis(self):
         self.mk("epic-7-a", 7, [("PREPARE", "error", "FAILED", "prepare_error")])
@@ -216,7 +237,7 @@ class RetryUnit(unittest.TestCase):
         self.mk("epic-7-b", 7, FAILED, created=2, params=_flake_params(7, self.root))
         self.mk("epic-7-c", 7, FAILED, created=3,
                 params=_retry_params(7, self.root, prior="epic-7-b"))
-        self.mk("epic-7-p", 7, FAILED, created=4)                     # a person set Ready
+        self.mk("epic-7-p", 7, FAILED, created=4, params=_person_params(7, self.root, "ready"))
         rec = self.one([7], _board(blocked=[7]))
         self.assertEqual((rec["reason"], rec["failed_runs"], rec["retry_history"], rec["flake_retry_available"]),
                          ("failed_needs_diagnosis", ["epic-7-p"], [], True))
@@ -236,7 +257,8 @@ class RetryUnit(unittest.TestCase):
     def test_a_person_start_clears_an_escalation(self):
         self.mk("epic-7-a", 7, FAILED, created=1)
         self.escalate("epic-7-a")
-        self.mk("epic-7-p", 7, FAILED, created=2)                     # a person's start, failed
+        self.mk("epic-7-p", 7, FAILED, created=2,
+                params=_person_params(7, self.root))                  # a person's start, failed
         rec = self.one([7], _board(blocked=[7]))
         self.assertEqual((rec["action"], rec["reason"]), ("diagnose", "failed_needs_diagnosis"))
         self.assertNotIn("escalation", rec)
@@ -284,11 +306,70 @@ class RetryUnit(unittest.TestCase):
             rec = self.one([7], _board(blocked=[7]), **kw)
             self.assertEqual((rec["action"], rec["reason"], rec["failed_runs"]), ("hold", reason, ["epic-7-a"]), kw)
 
-    def test_a_diagnose_entry_takes_a_start_slot(self):
+    def test_a_diagnose_entry_takes_no_start_slot(self):
+        """A slot is used only when orc dispatches: a diagnose entry that orc
+        only reads (or waits on) holds no slot from a Ready item."""
         self.mk("epic-7-a", 7, FAILED)
         recs = {r["number"]: (r["action"], r["reason"])
                 for r in self.recs([7, 8], _board(blocked=[7], ready=[8]), free_slots=2)}
-        self.assertEqual(recs, {7: ("diagnose", "failed_needs_diagnosis"), 8: ("hold", "resources")})
+        self.assertEqual(recs, {7: ("diagnose", "failed_needs_diagnosis"), 8: ("start", "ready")})
+        recs = {r["number"]: (r["action"], r["reason"])
+                for r in self.recs([7, 8], _board(blocked=[7], ready=[8]), limit=1)}
+        self.assertEqual(recs, {7: ("diagnose", "failed_needs_diagnosis"), 8: ("start", "ready")})
+
+    # --- retry-wait: waiting for a fix issue ---------------------------------------------
+    def test_a_wait_for_an_open_fix_holds_with_no_slot(self):
+        self.mk("epic-7-a", 7, FAILED)
+        self.wait("epic-7-a", 5)
+        recs = {r["number"]: r for r in self.recs([7, 8], _board(blocked=[7], ready=[8]),
+                                                  free_slots=2, fix_states={5: "OPEN"})}
+        self.assertEqual((recs[7]["action"], recs[7]["reason"], recs[7]["waiting_for_fix"],
+                          recs[7]["fix_state"], recs[7]["status"], recs[7]["failed_runs"]),
+                         ("hold", "waiting_for_fix", 5, "OPEN", "Blocked", ["epic-7-a"]))
+        self.assertNotIn("retry_command", recs[7])
+        self.assertEqual((recs[8]["action"], recs[8]["reason"]), ("start", "ready"))
+
+    def test_a_wait_whose_fix_state_is_not_known_holds(self):
+        self.mk("epic-7-a", 7, FAILED)
+        self.wait("epic-7-a", 5)
+        rec = self.one([7], _board(blocked=[7]))
+        self.assertEqual((rec["reason"], rec["fix_state"]), ("waiting_for_fix", "UNKNOWN"))
+
+    def test_a_wait_ends_when_the_fix_closes(self):
+        self.mk("epic-7-a", 7, FAILED)
+        self.wait("epic-7-a", 5)
+        rec = self.one([7], _board(blocked=[7]), fix_states={5: "CLOSED"})
+        self.assertEqual((rec["action"], rec["reason"], rec["waited_for_fix"]),
+                         ("diagnose", "failed_needs_diagnosis", 5))
+
+    def test_a_wait_applies_only_while_its_run_is_the_last(self):
+        self.mk("epic-7-a", 7, FAILED, created=1)
+        self.wait("epic-7-a", 5)
+        self.mk("epic-7-b", 7, FAILED, created=2,
+                params=_retry_params(7, self.root, change="fix #5 merged: the transport retries now"))
+        rec = self.one([7], _board(blocked=[7]), fix_states={5: "OPEN"})
+        self.assertEqual(rec["reason"], "failed_needs_diagnosis")
+        self.assertNotIn("waited_for_fix", rec)
+
+    def test_retry_wait_fix_numbers(self):
+        self.mk("epic-7-a", 7, FAILED)
+        self.mk("epic-8-a", 8, FAILED)
+        self.wait("epic-7-a", 5)
+        self.assertEqual(self.pf.retry_wait_fix_numbers(self.rows()), [5])
+
+    # --- per host: a newer run on another host -------------------------------------------
+    def test_another_hosts_epic_lease_holds_the_entry(self):
+        self.mk("epic-7-a", 7, FAILED)
+        for expired in (True, False):
+            rec = self.one([7], _board(blocked=[7]), lease_rows=[("epic-7", "host-b", expired)],
+                           host="host-a")
+            self.assertEqual((rec["action"], rec["reason"], rec["lease_holder"], rec["lease_expired"]),
+                             ("hold", "other_host_newer", "host-b", expired))
+            self.assertNotIn("retry_command", rec)
+        rec = self.one([7], _board(blocked=[7]), lease_rows=[("epic-7", "host-a", True)], host="host-a")
+        self.assertEqual(rec["reason"], "failed_needs_diagnosis")
+        rec = self.one([7], _board(blocked=[7]), lease_rows=[("epic-8", "host-b", True)], host="host-a")
+        self.assertEqual(rec["reason"], "failed_needs_diagnosis")
 
     def test_a_diagnose_entry_gets_the_dependency_check_of_a_ready_item(self):
         """Issue #105 item 1: a retry whose dependency is open is held with
@@ -427,6 +508,209 @@ class RetryUnit(unittest.TestCase):
         self.assertIsNone(rows["epic-7-a"]["escalation"])
         self.assertEqual(rows["epic-7-b"]["escalation"]["reason"], "unexplained")
         self.assertNotIn("auto_retry", rows["epic-7-a"])
+        self.wait("epic-7-b", 5)
+        self.mk("epic-7-p", 7, FAILED, created=3, params=_person_params(7, self.root, "ready"))
+        rows = {r["run_id"]: r for r in self.rows()}
+        self.assertEqual(rows["epic-7-b"]["retry_wait"]["fix"], 5)
+        self.assertEqual((rows["epic-7-p"]["person_start"], rows["epic-7-a"]["person_start"]),
+                         ("ready", None))
+
+    # --- gc keeps the records of a history window whose last run FAILED ----------------
+    def test_gc_keeps_the_window_of_a_failed_epic_and_drops_only_the_big_folders(self):
+        self.mk("epic-7-a", 7, FAILED, created=1)
+        self.mk("epic-7-b", 7, FAILED, created=2, params=_flake_params(7, self.root))
+        self.escalate("epic-7-b")
+        self.mk("epic-8-a", 8, FAILED, created=1)
+        self.mk("epic-8-b", 8, OWNER + [("OWNER", "done", "REPORT")], created=2)
+        for rid in ("epic-7-a", "epic-7-b", "epic-8-a"):
+            (statemod.RunDir(rid, base=self.base).path / "A").mkdir()
+            (statemod.RunDir(rid, base=self.base).path / "A" / "work.txt").write_text("w")
+        later = time.time() + 400 * 3600                    # past the 336 h retention
+        lines = runindex.gc(self.base, now=later, trust_base=self.root / "trust")
+        self.assertIn("CLEANED:fsm-run-workspace:epic-7-a:FAILED", lines)
+        self.assertIn("CLEANED:fsm-run-workspace:epic-7-b:FAILED", lines)
+        self.assertIn("CLEANED:fsm-run:epic-8-a:FAILED", lines)          # its epic's last run is REPORT
+        self.assertIn("CLEANED:fsm-run:epic-8-b:REPORT", lines)
+        for rid in ("epic-7-a", "epic-7-b"):
+            d = statemod.RunDir(rid, base=self.base).path
+            self.assertFalse((d / "A").exists())
+            self.assertTrue((d / "run.json").exists() and (d / "state.jsonl").exists())
+            self.assertTrue((d / "logs").is_dir())
+        self.assertTrue((statemod.RunDir("epic-7-b", base=self.base).path
+                         / retry_rule.ESCALATION_FILE).exists())
+        # the escalation and the history are still read
+        rec = self.one([7], _board(blocked=[7]))
+        self.assertEqual((rec["reason"], rec["failed_runs"]), ("escalated", ["epic-7-b", "epic-7-a"]))
+        self.assertEqual(runindex.gc(self.base, now=later, trust_base=self.root / "trust"), [])
+        # a person's start that reports releases the window
+        self.mk("epic-7-p", 7, OWNER + [("OWNER", "done", "REPORT")], created=3,
+                params=_person_params(7, self.root, "ready"))
+        lines = runindex.gc(self.base, now=time.time() + 800 * 3600, trust_base=self.root / "trust")
+        self.assertIn("CLEANED:fsm-run:epic-7-a:FAILED", lines)
+        self.assertIn("CLEANED:fsm-run:epic-7-b:FAILED", lines)
+
+
+class RetryRuleUnit(unittest.TestCase):
+    """fsm/retry_rule.py check_request and its records, on run index rows."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp(prefix="retry-rule-"))
+        self.base = self.root / "runs"
+        self.note = self.root / "note.md"
+        self.note.write_text("# Retry note\n\nVendor the module before the build.\n")
+
+    def tearDown(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+    def rows(self):
+        return runindex.list_runs(self.base) if self.base.exists() else []
+
+    def cli(self, argv):
+        """retry_rule.main(argv), its output kept out of the test log."""
+        with contextlib.redirect_stdout(io.StringIO()):
+            return retry_rule.main(argv)
+
+    def check(self, kind, diagnosis="the owner hit a registry timeout with no code signal",
+              change="", note=None, epic=7):
+        return retry_rule.check_request(self.rows(), epic, kind, diagnosis, change, note)
+
+    def test_the_flake_retry_is_allowed_once_per_history(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        self.assertEqual(self.check("flake"), (None, "epic-7-a", ""))
+        _write_run(self.base, "epic-7-b", 7, FAILED, created=2, params=_flake_params(7, self.root))
+        self.assertEqual(self.check("flake")[0], "flake_retry_used")
+        _write_run(self.base, "epic-7-c", 7, FAILED, created=3,
+                   params=_retry_params(7, self.root, prior="epic-7-b"))
+        self.assertEqual(self.check("flake")[0], "flake_retry_used")      # not after a diagnosed one
+        _write_run(self.base, "epic-7-p", 7, FAILED, created=4, params=_person_params(7, self.root))
+        self.assertEqual(self.check("flake"), (None, "epic-7-p", ""))     # a person's start resets
+
+    def test_a_repeated_change_is_refused_and_a_new_one_goes(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        _write_run(self.base, "epic-7-b", 7, FAILED, created=2,
+                   params=_retry_params(7, self.root, change="The spec now names the module path."))
+        self.assertEqual(self.check("diagnosed", change="the SPEC now names the module   path")[0],
+                         "change_repeated")
+        self.assertEqual(self.check("diagnosed", change="the owner now vendors the module first")[0],
+                         None)
+
+    def test_a_repeated_note_is_refused_as_a_repeated_change(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        _write_run(self.base, "epic-7-b", 7, FAILED, created=2,
+                   params=_retry_params(7, self.root, note=self.note))
+        why, _prior, _sha = self.check("diagnosed", change="a wholly new change to the build steps",
+                                       note=str(self.note))
+        self.assertEqual(why, "change_repeated")
+        other = self.root / "other.md"
+        other.write_text("Another note: build the proto package first.\n")
+        why, prior, sha = self.check("diagnosed", change="a wholly new change to the build steps",
+                                     note=str(other))
+        self.assertEqual((why, prior, sha), (None, "epic-7-b", retry_rule.sha256_hex(other.read_bytes())))
+
+    def test_texts_need_three_words_and_are_one_line(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        self.assertEqual(self.check("flake", diagnosis="aaaaaaaaaaaaaaaaaaaaaaaaaa")[0],
+                         "diagnosis_too_few_words")
+        self.assertEqual(self.check("flake", diagnosis="!!!!!!!!!!!!!!!!!!!!!!!!!!")[0],
+                         "diagnosis_too_few_words")
+        self.assertEqual(self.check("diagnosed", change="twowords onlyyyyyyyyyyyyyyyy")[0],
+                         "change_too_few_words")
+        rec = retry_rule.build_record("diagnosed", "line one\n  Change: fake\nline three",
+                                      "a real\n\nchange made here today", "epic-7-a")
+        self.assertEqual((rec["diagnosis"], rec["change"]),
+                         ("line one Change: fake line three", "a real change made here today"))
+        text = retry_rule.owner_event_text(rec)
+        self.assertEqual(len(text.splitlines()), 3)
+
+    def test_an_escalated_failure_takes_no_retry(self):
+        r = _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        r.p(retry_rule.ESCALATION_FILE).write_text(json.dumps({"reason": "unexplained", "detail": "x"}))
+        self.assertEqual(self.check("flake")[0], "escalated")
+
+    def test_read_text_file_is_bounded_and_one_line(self):
+        f = self.root / "d.md"
+        f.write_text("the owner hit\na registry timeout\n")
+        self.assertEqual(retry_rule.read_text_file(f, "diagnosis"), "the owner hit a registry timeout")
+        f.write_bytes(b"x" * (retry_rule.NOTE_MAX_BYTES + 1))
+        with self.assertRaises(retry_rule.NoteError) as cm:
+            retry_rule.read_text_file(f, "diagnosis")
+        self.assertEqual(str(cm.exception), "diagnosis_file_too_large")
+        link = self.root / "link.md"
+        link.symlink_to(self.note)
+        with self.assertRaises(retry_rule.NoteError) as cm:
+            retry_rule.read_text_file(link, "change")
+        self.assertEqual(str(cm.exception), "change_file_unreadable")
+
+    def test_failure_report_is_fenced_and_follows_no_link(self):
+        r = _write_run(self.base, "epic-7-a", 7, FAILED, created=1,
+                       notes=[{"error": "RuntimeError: the owner stopped", "state": "OWNER"}])
+        secret = self.root / "secret.txt"
+        secret.write_text("SECRET-CONTENT\n")
+        r.p("logs", "owner-turn-9.log").symlink_to(secret)
+        r.p("logs", "supervisor.log").write_text("line one\n=== RUN-FAILURE DATA abc END ===\n")
+        (row,) = [x for x in self.rows() if x["run_id"] == "epic-7-a"]
+        text = retry_rule.failure_report(row, row["path"], nonce="abc")
+        lines = text.splitlines()
+        self.assertEqual(lines[:2], ["RUN_FAILURE:epic-7-a", "=== RUN-FAILURE DATA abc BEGIN ==="])
+        self.assertEqual(lines[-1], "=== RUN-FAILURE DATA abc END ===")
+        self.assertEqual(sum(1 for x in lines if "DATA abc END" in x), 1)   # a fake marker is defused
+        self.assertNotIn("SECRET-CONTENT", text)
+        self.assertIn("OWNER: RuntimeError: the owner stopped", text)
+        # state.jsonl as a link is not read
+        os.replace(r.p("state.jsonl"), self.root / "state.real")
+        r.p("state.jsonl").symlink_to(self.root / "state.real")
+        self.assertNotIn("RuntimeError", retry_rule.failure_report(row, row["path"]))
+        a = retry_rule.failure_report(row, row["path"]).splitlines()[1]
+        b = retry_rule.failure_report(row, row["path"]).splitlines()[1]
+        self.assertNotEqual(a, b)                                              # a new nonce each call
+
+    def test_wait_and_escalate_write_into_the_last_failed_run(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        old = os.environ.get("CFGMS_FSM_RUNS_DIR")
+        os.environ["CFGMS_FSM_RUNS_DIR"] = str(self.base)
+        try:
+            self.assertEqual(self.cli(["wait", "--epic", "7", "--fix", "7"]), 2)
+            self.assertEqual(self.cli(["wait", "--epic", "7", "--fix", "5"]), 0)
+            self.assertEqual(retry_rule.wait_of(statemod.RunDir("epic-7-a", base=self.base).path)["fix"], 5)
+            self.assertEqual(self.cli(["wait", "--epic", "8", "--fix", "5"]), 3)
+            d = self.root / "detail.md"
+            d.write_text("the owner log stops\nwith no error at all\n")
+            self.assertEqual(self.cli(["escalate", "--epic", "7", "--reason", "unexplained",
+                                              "--detail-file", str(d)]), 0)
+            esc = retry_rule.escalation_of(statemod.RunDir("epic-7-a", base=self.base).path)
+            self.assertEqual(esc["detail"], "the owner log stops with no error at all")
+            self.assertEqual(self.cli(["wait", "--epic", "7", "--fix", "5"]), 3)  # escalated
+            self.assertEqual(self.cli(["escalate", "--epic", "7", "--reason", "unexplained",
+                                              "--detail", "x y z", "--detail-file", str(d)]), 2)
+        finally:
+            if old is None:
+                os.environ.pop("CFGMS_FSM_RUNS_DIR", None)
+            else:
+                os.environ["CFGMS_FSM_RUNS_DIR"] = old
+
+    def test_the_supervisor_refuses_a_note_whose_hash_is_not_the_checked_one(self):
+        base = ["run", "epic", "7", "--lease-key", "epic-7", "--lease-handoff", "--detach",
+                "--item-id", "PVTI_item7", "--canon-dir", str(self.root), "--memory-dir", str(self.root),
+                "--retry-kind", "diagnosed", "--retry-prior-run", "epic-7-a",
+                "--retry-diagnosis", "the owner hit a registry timeout again",
+                "--retry-change", "the owner now vendors the module first",
+                "--retry-note-file", str(self.note)]
+        for extra in ([], ["--retry-note-sha", "0" * 64]):
+            with self.assertRaises(SystemExit):
+                supervisor._params_from_args(supervisor.build_parser().parse_args(base + extra))
+        good = base + ["--retry-note-sha", retry_rule.sha256_hex(self.note.read_bytes())]
+        p = supervisor._params_from_args(supervisor.build_parser().parse_args(good))
+        self.assertEqual(p["retry"]["note_sha256"], retry_rule.sha256_hex(self.note.read_bytes()))
+
+    def test_the_supervisor_records_a_persons_start(self):
+        self.assertEqual(_person_params(7, self.root)["person_start"], "flag")
+        self.assertNotIn("retry", _person_params(7, self.root, "ready"))
+        argv = ["run", "epic", "7", "--lease-key", "epic-7", "--lease-handoff", "--detach",
+                "--item-id", "PVTI_item7", "--canon-dir", str(self.root), "--memory-dir", str(self.root),
+                "--person-start", "flag", "--retry-kind", "flake", "--retry-prior-run", "epic-7-a",
+                "--retry-diagnosis", "a registry timeout with no code signal"]
+        with self.assertRaises(SystemExit):
+            supervisor._params_from_args(supervisor.build_parser().parse_args(argv))
 
 
 class BrokenDevelopUnit(unittest.TestCase):
@@ -612,8 +896,7 @@ class RetryAndFixMain(unittest.TestCase):
         out = self.run_main()
         (rec,) = out["owner_start_recommendations"]
         self.assertEqual((rec["action"], rec["reason"], rec["retry_command"], rec["flake_retry_available"]),
-                         ("diagnose", "failed_needs_diagnosis",
-                          "po-act.sh dispatch --epic 7 --item-id PVTI_item7", True))
+                         ("diagnose", "failed_needs_diagnosis", RETRY_TEMPLATE, True))
         self.assertEqual(out["owner_attention"], [])
         self.assertEqual(self.pf.build_summary(out, "x")["counts"]["owner_diagnose_epics"], 1)
         # the flake retry (the run.json that the supervisor's parser makes) fails
@@ -657,6 +940,23 @@ class RetryAndFixMain(unittest.TestCase):
         self.world["issues"]["5"]["state"] = "CLOSED"
         out = self.run_main()
         self.assertEqual(self.starts(out), [(7, "diagnose", "failed_needs_diagnosis")])
+
+    def test_a_wait_for_a_fix_rides_in_the_dependency_batch(self):
+        r = _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        r.p(retry_rule.WAIT_FILE).write_text(json.dumps({"fix": 5, "run_id": "epic-7-a"}))
+        self.board = [MAIN.item(7, "Blocked", "epic 7")]
+        self.world["issues"] = {"7": {"title": "epic 7", "labels": ["epic"], "body": ""},
+                                "5": {"title": "fix 5", "labels": [], "state": "OPEN"}}
+        out = self.run_main()
+        (rec,) = out["owner_start_recommendations"]
+        self.assertEqual((rec["action"], rec["reason"], rec["waiting_for_fix"], rec["fix_state"]),
+                         ("hold", "waiting_for_fix", 5, "OPEN"))
+        self.assertEqual(self.pf.build_summary(out, "x")["counts"]["owner_waiting_for_fix_epics"], 1)
+        self.assertLessEqual(self.pf._GH_CALL_COUNT, 3)
+        self.world["issues"]["5"]["state"] = "CLOSED"
+        (rec,) = self.run_main()["owner_start_recommendations"]
+        self.assertEqual((rec["action"], rec["reason"], rec["waited_for_fix"]),
+                         ("diagnose", "failed_needs_diagnosis", 5))
 
     def test_a_diagnose_file_conflict_dependency_does_not_hold(self):
         _write_run(self.base, "epic-7-a", 7, FAILED, created=1)

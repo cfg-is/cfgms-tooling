@@ -10,33 +10,53 @@
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
 #                                   lease + claim (Ready->In Progress) + FSM supervisor run (DESIGN.md §11)
 #   dispatch --branch <BRANCH> [--issue N]   Branch-mode FSM run
-#   dispatch --epic <N> [--item-id ID] [--retry flake|diagnosed --diagnosis TEXT [--change TEXT]
+#   dispatch --epic <N> [--item-id ID] [--person-start | --retry flake|diagnosed
+#                   (--diagnosis TEXT | --diagnosis-file PATH) [--change TEXT | --change-file PATH]
 #                   [--note-file PATH]]   Epic-mode FSM run (one owner session). Canon
 #                                   and memory are host clones: CFGMS_CANON_DIR / CFGMS_MEMORY_DIR,
 #                                   default <cfgms checkout>/../cfgms-canon and ../cfgms-memory.
-#                                   --retry: orc's retry after a FAILED run (canon
-#                                   2026-12-05-retry-with-a-reason-not-by-count; preflight reason
-#                                   failed_needs_diagnosis). `flake`: the one plain retry since the
-#                                   last start by a person, a test for a rare flake. `diagnosed`:
-#                                   needs --change (what was changed, not a change of an earlier
-#                                   retry) and may carry --note-file, a note for the owner (at most
-#                                   16 KiB). Texts at least 20 characters. Checked by
+#                                   Retry with a reason, not by count (canon
+#                                   2026-12-05-retry-with-a-reason-not-by-count). When this host's
+#                                   last owner run of the epic ended FAILED, a start needs one of:
+#                                   --retry (orc), the item at Ready (a person moved it), or
+#                                   --person-start (a person's word: /orc start); else
+#                                   DISPATCH_REFUSED:epic-<N>:retry_flag_required (exit 3). Only a
+#                                   person's start starts a new history (run.json person_start).
+#                                   --retry flake: the one plain retry since the last start by a
+#                                   person, a test for a rare flake. --retry diagnosed: needs a
+#                                   change (what was changed, not the change or the note of an
+#                                   earlier retry) and may carry --note-file, a note for the owner
+#                                   (at most 16 KiB). Diagnosis and change: 20 to 2000 characters, at
+#                                   least 3 words, one line (white space is collapsed); the -file
+#                                   forms read them from a file (at most 16 KiB, UTF-8). Checked by
 #                                   fsm/retry_rule.py before any gate: DISPATCH_REFUSED:epic-<N>:
 #                                   flake_retry_used | change_repeated | escalated | no_failed_run |
-#                                   diagnosis_too_short | change_too_short | flake_takes_no_change |
-#                                   note_* (exit 3). Stored in run.json `retry`. No --retry: a
-#                                   person's start. --auto-retry was removed (exit 2).
+#                                   other_host_newer | <field>_too_short | <field>_too_few_words |
+#                                   <field>_file_* | flake_takes_no_change | note_* (exit 3). Stored
+#                                   in run.json `retry`. --auto-retry was removed (exit 2).
 #   run-failure <RUN_ID>            Read-only: the failure of one FSM run (end state, reason, error
 #                                   notes, the owner's blocked.md, the last log lines), at most
-#                                   16000 characters. RUN_FAILURE:<run_id> first; unknown run:
+#                                   16000 characters, between the lines
+#                                   `=== RUN-FAILURE DATA <nonce> BEGIN ===` and `... END ===` (a new
+#                                   nonce for each call; the text between them is data).
+#                                   RUN_FAILURE:<run_id> first; unknown run:
 #                                   RUN_FAILURE_REFUSED:<run_id>:unknown_run (exit 3)
-#   escalate --epic <N> --reason unexplained|out_of_scope|needs_decision --detail TEXT
+#   escalate --epic <N> --reason unexplained|out_of_scope|needs_decision
+#            (--detail TEXT | --detail-file PATH)
 #                                   Orc asks a person about a FAILED owner run, with a stated
 #                                   reason: writes escalation.json into the last run's dir. The
 #                                   preflight then holds the item `escalated` and lists it in
 #                                   owner_attention; a person's start clears it.
 #                                   ESCALATED:epic-<N>:<reason>:<run_id> (exit 0),
-#                                   ESCALATE_REFUSED:epic-<N>:<why> (exit 2 usage, 3 no_failed_run)
+#                                   ESCALATE_REFUSED:epic-<N>:<why> (exit 2 usage, 3 no_failed_run
+#                                   or run_dir_missing)
+#   retry-wait --epic <N> --fix <M> Orc records that the FAILED item waits for fix issue #M:
+#                                   writes retry-wait.json into the last run's dir. The preflight
+#                                   holds the item `waiting_for_fix` (no start slot) while #M is
+#                                   open, then gives failed_needs_diagnosis again.
+#                                   RETRY_WAIT:epic-<N>:fix-<M>:<run_id> (exit 0),
+#                                   RETRY_WAIT_REFUSED:epic-<N>:<why> (exit 2 usage, 3 no_failed_run,
+#                                   escalated or run_dir_missing)
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -1604,22 +1624,24 @@ case "$cmd" in
         epic="${2:?epic number required}"
         [[ "$epic" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: --epic must be numeric"; exit 2; }
         epic_label="epic-${epic}"
-        # A retry after a FAILED run (canon 2026-12-05-retry-with-a-reason-
-        # not-by-count; the preflight's reason `failed_needs_diagnosis`):
-        #   --retry flake --diagnosis TEXT          the one plain retry, a test
-        #                                           for a suspected rare flake
-        #   --retry diagnosed --diagnosis TEXT --change TEXT [--note-file PATH]
-        #                                           a retry after a diagnosis and
-        #                                           a change; no count
-        # fsm/retry_rule.py checks the request against this host's run index
-        # before any gate (DISPATCH_REFUSED:epic-<N>:<reason>): flake_retry_used,
-        # change_repeated, diagnosis_too_short, no_failed_run, escalated, ...
-        # The supervisor stores it in run.json `retry` and copies the note into
-        # the run dir; epic.py gives it to the owner. No --retry: a person's
-        # start, which starts a new history. `--auto-retry` (the count rule
+        # Retry with a reason, not by count (canon 2026-12-05-retry-with-a-
+        # reason-not-by-count; the preflight's reason `failed_needs_diagnosis`):
+        #   --retry flake --diagnosis[-file] ...      the one plain retry, a test
+        #                                             for a suspected rare flake
+        #   --retry diagnosed --diagnosis[-file] ... --change[-file] ...
+        #     [--note-file PATH]                      a retry after a diagnosis
+        #                                             and a change; no count
+        #   --person-start                            a person's word (/orc start)
+        # fsm/retry_rule.py checks a retry against this host's run index
+        # before any gate (DISPATCH_REFUSED:epic-<N>:<reason>). With no
+        # --retry after a FAILED run, the start must be a person's: the item
+        # at Ready or --person-start (checked below, once the item is known).
+        # The supervisor stores the retry in run.json `retry` (the person's
+        # start in `person_start`) and copies the note into the run dir;
+        # epic.py gives it to the owner. `--auto-retry` (the count rule
         # before 2026-12-05) is refused.
         epic_item="" epic_retry_kind="" epic_diag="" epic_change="" epic_note=""
-        epic_diag_set="" epic_change_set=""
+        epic_diag_set="" epic_change_set="" epic_diag_file="" epic_change_file="" epic_person=""
         shift 2
         while [[ $# -gt 0 ]]; do
           case "$1" in
@@ -1639,34 +1661,76 @@ case "$cmd" in
             --change)
               [[ $# -ge 2 ]] || { echo "ERROR: --change needs a text"; exit 2; }
               epic_change="$2"; epic_change_set=1; shift 2 ;;
+            --diagnosis-file)
+              [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --diagnosis-file needs a path"; exit 2; }
+              epic_diag_file="$2"; shift 2 ;;
+            --change-file)
+              [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --change-file needs a path"; exit 2; }
+              epic_change_file="$2"; shift 2 ;;
             --note-file)
               [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --note-file needs a path"; exit 2; }
               epic_note="$2"
               shift 2 ;;
+            --person-start)
+              epic_person=1; shift ;;
             --auto-retry)
-              echo "ERROR: --auto-retry was removed (canon 2026-12-05-retry-with-a-reason-not-by-count): use --retry flake --diagnosis TEXT for the one plain retry, or --retry diagnosed --diagnosis TEXT --change TEXT [--note-file PATH]"
+              echo "ERROR: --auto-retry was removed (canon 2026-12-05-retry-with-a-reason-not-by-count): use --retry flake --diagnosis-file PATH for the one plain retry, or --retry diagnosed --diagnosis-file PATH --change-file PATH [--note-file PATH]"
               exit 2 ;;
-            *) echo "ERROR: dispatch --epic <N> [--item-id ID] [--retry flake|diagnosed --diagnosis TEXT [--change TEXT] [--note-file PATH]]: unknown argument"; exit 2 ;;
+            *) echo "ERROR: dispatch --epic <N> [--item-id ID] [--person-start | --retry flake|diagnosed --diagnosis[-file] ... [--change[-file] ...] [--note-file PATH]]: unknown argument"; exit 2 ;;
           esac
         done
-        if [[ -z "$epic_retry_kind" && -n "${epic_diag_set}${epic_change_set}${epic_note}" ]]; then
-          echo "ERROR: --diagnosis, --change and --note-file need --retry"; exit 2
+        if [[ -z "$epic_retry_kind" && -n "${epic_diag_set}${epic_change_set}${epic_diag_file}${epic_change_file}${epic_note}" ]]; then
+          echo "ERROR: --diagnosis, --change, their -file forms and --note-file need --retry"; exit 2
         fi
-        if [[ -n "$epic_note" && "$epic_note" != /* ]]; then
-          epic_note="$(pwd)/${epic_note}"
+        if [[ -n "$epic_retry_kind" && -n "$epic_person" ]]; then
+          echo "ERROR: --person-start and --retry exclude each other"; exit 2
         fi
+        if [[ -n "$epic_diag_set" && -n "$epic_diag_file" ]] || [[ -n "$epic_change_set" && -n "$epic_change_file" ]]; then
+          echo "ERROR: give a text or its file, not both"; exit 2
+        fi
+        for epic_v in epic_note epic_diag_file epic_change_file; do
+          if [[ -n "${!epic_v}" && "${!epic_v}" != /* ]]; then
+            printf -v "$epic_v" '%s/%s' "$(pwd)" "${!epic_v}"
+          fi
+        done
         epic_retry=()
         if [[ -n "$epic_retry_kind" ]]; then
-          retry_check_args=(check --epic "$epic" --kind "$epic_retry_kind" --diagnosis "$epic_diag" --change "$epic_change")
+          # The -file forms: read once (bounded, UTF-8, white space collapsed);
+          # the same text is checked and given to the supervisor.
+          for epic_f in diagnosis change; do
+            if [[ "$epic_f" == diagnosis ]]; then epic_fp="$epic_diag_file"; else epic_fp="$epic_change_file"; fi
+            [[ -n "$epic_fp" ]] || continue
+            epic_txt_rc=0
+            epic_txt=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" read-text --name "$epic_f" "$epic_fp") || epic_txt_rc=$?
+            if [[ "$epic_txt_rc" != 0 ]]; then
+              echo "DISPATCH_REFUSED:${epic_label}:${epic_txt:-${epic_f}_file_unreadable}"
+              exit 3
+            fi
+            if [[ "$epic_f" == diagnosis ]]; then epic_diag="$epic_txt"; else epic_change="$epic_txt"; fi
+          done
+          # Per host: a lease of this epic held by another host (expired or not)
+          # was taken after this host's FAILED run (this host's run took the lease
+          # and released it at its end), so the history here is not the newest.
+          epic_ls=$(bash "$PIPELINE_HELPER" lease-status "$epic_label" 2>/dev/null | tail -1 || true)
+          epic_me="${CFGMS_HOST_ID:-$(hostname 2>/dev/null || echo unknown)}"
+          if [[ "$epic_ls" == HELD:* ]]; then
+            epic_lh=$(printf '%s' "$epic_ls" | cut -d: -f3)
+            if [[ -n "$epic_lh" && "$epic_lh" != "$epic_me" ]]; then
+              echo "DISPATCH_REFUSED:${epic_label}:other_host_newer (host ${epic_lh} holds or held the epic lease after this host's FAILED run: the retry history here is not the newest)"
+              exit 3
+            fi
+          fi
+          retry_check_args=(check --epic "$epic" --kind "$epic_retry_kind" "--diagnosis=${epic_diag}" "--change=${epic_change}")
           [[ -n "$epic_note" ]] && retry_check_args+=(--note-file "$epic_note")
           retry_rc=0
           retry_out=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" "${retry_check_args[@]}") || retry_rc=$?
           retry_out="${retry_out##*$'\n'}"
           if [[ "$retry_rc" != 0 || "$retry_out" != RETRY_OK:* ]]; then
             case "$retry_out" in
-              *_too_short) retry_out+=" (at least 20 characters)" ;;
+              *_too_short|*_too_long) retry_out+=" (20 to 2000 characters)" ;;
+              *_too_few_words) retry_out+=" (at least 3 words)" ;;
               flake_retry_used) retry_out+=" (the one plain retry since the last start by a person was used: diagnose, change something, then --retry diagnosed)" ;;
-              change_repeated) retry_out+=" (an earlier retry of this history made the same change: a repeated change is no change)" ;;
+              change_repeated) retry_out+=" (an earlier retry of this history made the same change or gave the same note: a repeated change is no change)" ;;
               escalated) retry_out+=" (the failure is escalated to a person: a person's start clears it)" ;;
               no_failed_run) retry_out+=" (the last owner run of the epic on this host did not end FAILED)" ;;
             esac
@@ -1674,15 +1738,38 @@ case "$cmd" in
             exit 3
           fi
           retry_prior="${retry_out#RETRY_OK:}"
+          retry_sha="${retry_prior#*:}"
           retry_prior="${retry_prior%%:*}"
-          epic_retry=(--retry-kind "$epic_retry_kind" --retry-diagnosis "$epic_diag" --retry-prior-run "$retry_prior")
-          [[ "$epic_retry_kind" == diagnosed ]] && epic_retry+=(--retry-change "$epic_change")
-          [[ -n "$epic_note" ]] && epic_retry+=(--retry-note-file "$epic_note")
+          epic_retry=(--retry-kind "$epic_retry_kind" "--retry-diagnosis=${epic_diag}" --retry-prior-run "$retry_prior")
+          [[ "$epic_retry_kind" == diagnosed ]] && epic_retry+=("--retry-change=${epic_change}")
+          [[ -n "$epic_note" ]] && epic_retry+=(--retry-note-file "$epic_note" --retry-note-sha "$retry_sha")
         fi
         [[ -n "$epic_item" ]] || epic_item=$(_item_for_issue "$epic" || true)
         if [[ -z "${epic_item:-}" ]]; then
           echo "DISPATCH_REFUSED:${epic_label}:no_epic_item"
           exit 3
+        fi
+        if [[ -z "$epic_retry_kind" ]]; then
+          # No --retry: after a FAILED run on this host the start must be a
+          # person's (the item at Ready, or --person-start); else a bare
+          # dispatch would be a plain retry with no limit. A status that
+          # cannot be read is not Ready.
+          epic_last=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" last-failed --epic "$epic" 2>/dev/null || echo "UNKNOWN")
+          if [[ "$epic_last" != NONE ]]; then
+            if [[ -n "$epic_person" ]]; then
+              epic_retry=(--person-start flag)
+            else
+              epic_status=$(bash "$PROJECT_QUEUE" get-item "$epic_item" 2>/dev/null | python3 -c "import json,sys
+try: print(json.load(sys.stdin).get('status') or '')
+except Exception: print('')" 2>/dev/null || true)
+              if [[ "$epic_status" == Ready ]]; then
+                epic_retry=(--person-start ready)
+              else
+                echo "DISPATCH_REFUSED:${epic_label}:retry_flag_required (this host's last owner run of the epic ended FAILED (${epic_last#FAILED:}) and the item is at ${epic_status:-an unknown status}, not Ready: orc uses --retry flake|diagnosed after a diagnosis; a person's start uses --person-start)"
+                exit 3
+              fi
+            fi
+          fi
         fi
         epic_canon="$(_host_clone_dir canon)"
         epic_memory="$(_host_clone_dir memory)"
@@ -2826,25 +2913,47 @@ except OSError as e:
     ;;
 
   escalate)
-    # Usage: po-act.sh escalate --epic <N> --reason <R> --detail <TEXT>
+    # Usage: po-act.sh escalate --epic <N> --reason <R> (--detail <TEXT> | --detail-file <PATH>)
     # (fsm/retry_rule.py escalate; canon 2026-12-05-retry-with-a-reason-not-by-count)
-    esc_epic="" esc_reason="" esc_detail=""
+    esc_epic="" esc_reason="" esc_detail="" esc_detail_file=""
     while [[ $# -gt 0 ]]; do
       case "$1" in
-        --epic|--reason|--detail)
+        --epic|--reason|--detail|--detail-file)
           [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
           case "$1" in
             --epic) esc_epic="$2" ;;
             --reason) esc_reason="$2" ;;
             --detail) esc_detail="$2" ;;
+            --detail-file) esc_detail_file="$2" ;;
           esac
           shift 2 ;;
-        *) echo "ERROR: escalate --epic <N> --reason unexplained|out_of_scope|needs_decision --detail TEXT: unknown argument"; exit 2 ;;
+        *) echo "ERROR: escalate --epic <N> --reason unexplained|out_of_scope|needs_decision (--detail TEXT | --detail-file PATH): unknown argument"; exit 2 ;;
       esac
     done
     [[ "$esc_epic" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: escalate needs --epic <N> (a number)"; exit 2; }
+    if [[ -n "$esc_detail_file" && "$esc_detail_file" != /* ]]; then
+      esc_detail_file="$(pwd)/${esc_detail_file}"
+    fi
     CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" escalate --epic "$esc_epic" \
-      --reason "$esc_reason" --detail "$esc_detail"
+      "--reason=${esc_reason}" "--detail=${esc_detail}" "--detail-file=${esc_detail_file}"
+    ;;
+
+  retry-wait)
+    # Usage: po-act.sh retry-wait --epic <N> --fix <M>
+    # (fsm/retry_rule.py wait; canon 2026-12-05-retry-with-a-reason-not-by-count)
+    rw_epic="" rw_fix=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --epic|--fix)
+          [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
+          [[ "$1" == --epic ]] && rw_epic="$2" || rw_fix="$2"
+          shift 2 ;;
+        *) echo "ERROR: retry-wait --epic <N> --fix <M>: unknown argument"; exit 2 ;;
+      esac
+    done
+    [[ "$rw_epic" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: retry-wait needs --epic <N> (a number)"; exit 2; }
+    [[ "$rw_fix" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: retry-wait needs --fix <M> (the fix issue number)"; exit 2; }
+    CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" wait --epic "$rw_epic" --fix "$rw_fix"
     ;;
 
   block)

@@ -36,13 +36,19 @@ Options:
                            (read-only) and /memory; default CFGMS_CANON_DIR /
                            CFGMS_MEMORY_DIR
   --retry-kind flake|diagnosed --retry-diagnosis TEXT [--retry-change TEXT]
-  --retry-prior-run RUN_ID [--retry-note-file PATH]
+  --retry-prior-run RUN_ID [--retry-note-file PATH --retry-note-sha SHA256]
                            (epic) this run is orc's retry after the FAILED run
                            RUN_ID (po-act.sh dispatch --epic <N> --retry ...,
-                           which checks the request first: fsm/retry_rule.py).
-                           Stored in run.json `retry`, so it outlives a restart;
-                           the note is copied to <run dir>/retry-note.md and
+                           which checks the request first: fsm/retry_rule.py,
+                           and passes the sha256 of the note that it checked;
+                           a note with another hash is refused). Stored in
+                           run.json `retry`, so it outlives a restart; the
+                           note is copied to <run dir>/retry-note.md and
                            epic.py gives it to the owner in its first turn
+  --person-start ready|flag
+                           (epic) a person's start after a FAILED run (po-act.sh:
+                           the item is at Ready, or --person-start): run.json
+                           `person_start`; the run starts a new retry history
   --detach                 (run, resume) setsid and close inherited fds >2;
                            po-act.sh starts every run this way
 
@@ -1274,10 +1280,15 @@ def _params_from_args(a):
         rec = _retry_record_from_args(a)
         if rec:
             p["retry"] = rec
+        person = getattr(a, "person_start", None)
+        if person:
+            if rec:
+                raise SystemExit("--person-start and --retry-kind exclude each other")
+            p["person_start"] = person
     else:
         raise SystemExit(f"unknown mode {mode}")
-    if mode != EPIC_MODE and getattr(a, "retry_kind", None):
-        raise SystemExit("--retry-kind is for epic mode only")
+    if mode != EPIC_MODE and (getattr(a, "retry_kind", None) or getattr(a, "person_start", None)):
+        raise SystemExit("--retry-kind and --person-start are for epic mode only")
     if a.container_target:
         p["target"] = agent_session.validate_target(a.container_target)
     agent_session.validate_target(p["target"])
@@ -1285,15 +1296,26 @@ def _params_from_args(a):
 
 
 def _retry_note_bytes(a):
-    """The bytes of `--retry-note-file`, or None. SystemExit when the note
-    is not taken (retry_rule.read_note)."""
+    """The bytes of `--retry-note-file`, or None, read once (the same bytes
+    are hashed into the record and copied into the run dir). SystemExit when
+    the note is not taken (retry_rule.read_note) or its sha256 is not
+    `--retry-note-sha`, the hash of the note that po-act.sh checked."""
     path = getattr(a, "retry_note_file", None)
+    want = getattr(a, "retry_note_sha", None)
     if not path:
+        if want:
+            raise SystemExit("--retry-note-sha needs --retry-note-file")
         return None
-    try:
-        return retry_rule.read_note(path)
-    except retry_rule.NoteError as exc:
-        raise SystemExit(f"--retry-note-file: {exc}")
+    if not hasattr(a, "_retry_note"):
+        try:
+            data = retry_rule.read_note(path)
+        except retry_rule.NoteError as exc:
+            raise SystemExit(f"--retry-note-file: {exc}")
+        if not want or retry_rule.sha256_hex(data) != want:
+            raise SystemExit("--retry-note-file: its sha256 is not --retry-note-sha "
+                             "(the note changed after the check, or no hash was given)")
+        a._retry_note = data
+    return a._retry_note
 
 
 def _retry_record_from_args(a):
@@ -1301,7 +1323,8 @@ def _retry_record_from_args(a):
     kind = getattr(a, "retry_kind", None)
     if not kind:
         if any(getattr(a, k, None) for k in ("retry_diagnosis", "retry_change",
-                                             "retry_prior_run", "retry_note_file")):
+                                             "retry_prior_run", "retry_note_file",
+                                             "retry_note_sha")):
             raise SystemExit("--retry-* options need --retry-kind")
         return None
     try:
@@ -1523,6 +1546,8 @@ def build_parser():
     r.add_argument("--retry-change")
     r.add_argument("--retry-prior-run")
     r.add_argument("--retry-note-file")
+    r.add_argument("--retry-note-sha")
+    r.add_argument("--person-start", choices=list(retry_rule.PERSON_START))
     r.add_argument("--no-snapshot-tooling", action="store_true")
     r.add_argument("--detach", action="store_true")
     rs = sub.add_parser("resume")
@@ -1553,11 +1578,9 @@ def _main(a):
 
     if a.cmd == "run":
         params = _params_from_args(a)
-        # the retry note, read again: it must be the note whose hash is in
-        # the record (a file that changed in between is not copied)
+        # the retry note: the bytes that were checked and hashed into the
+        # record (_retry_note_bytes reads the file once)
         note = _retry_note_bytes(a) if (params.get("retry") or {}).get("note_sha256") else None
-        if note is not None and retry_rule.sha256_hex(note) != params["retry"]["note_sha256"]:
-            raise SystemExit("--retry-note-file changed while the run started")
         run_id = statemod.new_run_id(params["key"])
         run = statemod.RunDir(run_id)
         run.create(params)

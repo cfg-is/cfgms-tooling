@@ -193,8 +193,18 @@ class TestRunIndex(unittest.TestCase):
         self.assertFalse(reported.path.exists())
         self.assertFalse(story.path.exists())
         self.assertIn("CLEANED:fsm-run-cache:epic-failed:FAILED", lines)
-        # ... and not for ever
+        # ... and not for ever: past the retention the workspace goes. The
+        # epic's last run ended FAILED, so its records and logs stay for orc's
+        # diagnosis (retry_rule.retained_run_ids, canon
+        # 2026-12-05-retry-with-a-reason-not-by-count)
         import time as _t
+        self.assertIn("CLEANED:fsm-run-workspace:epic-failed:FAILED",
+                      runindex.gc(base=self.base, now=_t.time() + 15 * day))
+        self.assertFalse((failed.path / "A").exists())
+        self.assertTrue((failed.path / "run.json").exists())
+        # a later run of the epic that does not end FAILED releases it
+        make_run(self.base, "epic-again", epic, [("PREPARE", "gates_ok", "OWNER"),
+                                                 ("OWNER", "done", "REPORT")], done=True)
         self.assertIn("CLEANED:fsm-run:epic-failed:FAILED",
                       runindex.gc(base=self.base, now=_t.time() + 15 * day))
         self.assertEqual(runindex.launch_status("missing", base=self.base), "NOREC")

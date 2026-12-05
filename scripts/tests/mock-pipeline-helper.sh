@@ -4,7 +4,8 @@
 #
 # Default: every lease-acquire succeeds (ACQUIRED), every release is a no-op.
 # Override per-test with MOCK_LEASE=<held|error> to force the contention/error
-# branches. Only the lease-* subcommands are implemented; anything else is a
+# branches, and MOCK_LEASE_STATUS=<line> to set the lease-status answer. Only the
+# lease-* subcommands are implemented; anything else is a
 # loud failure so a test that needs a real helper call is caught.
 set -euo pipefail
 
@@ -19,7 +20,7 @@ case "$cmd" in
     esac
     ;;
   lease-release) echo "RELEASED:${1:-}"; exit 0 ;;
-  lease-status)  echo "FREE:${1:-}"; exit 0 ;;
+  lease-status)  echo "${MOCK_LEASE_STATUS:-FREE:${1:-}}"; exit 0 ;;
   lease-list)    exit 0 ;;
   lease-gc)      echo "LEASE_GC_DONE:0"; exit 0 ;;
   *)

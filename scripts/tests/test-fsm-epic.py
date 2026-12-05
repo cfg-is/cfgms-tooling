@@ -1115,7 +1115,8 @@ class TestRetryRun(EpicCase):
             "--retry-kind", "diagnosed",
             "--retry-diagnosis", "the owner edited Makefile, which is a protected path",
             "--retry-change", "a retry note that names the protected path and the way around it",
-            "--retry-note-file", str(note)))
+            "--retry-note-file", str(note),
+            "--retry-note-sha", hashlib.sha256(self.NOTE.encode()).hexdigest()))
         rc, out = self.finish()
         self.assertEqual(rc, 1, out)
         rec = json.loads((self.run_dir / "run.json").read_text())["retry"]
@@ -1169,6 +1170,60 @@ class TestRetryRun(EpicCase):
             self.assertIn("retry:", out)
         runs = list(self.f.runs.iterdir()) if self.f.runs.exists() else []
         self.assertFalse(any(d.name.startswith("epic-") for d in runs))
+
+
+class TestRetryNoteDelivery(unittest.TestCase):
+    """epic.EpicSupervisor.deliver_retry_note on a real run dir and owner
+    log: a PREPARE that runs again (in the same process, or after a restart
+    that replays state.jsonl) queues the retry event once."""
+
+    NOTE = b"# Retry note\n\nBuild the proto package first.\n"
+
+    def setUp(self):
+        import tempfile
+        import types
+        import retry_rule
+        import state as statemod
+        self.rr = retry_rule
+        self.tmp = Path(tempfile.mkdtemp(prefix="retry-deliver-"))
+        self.run = statemod.RunDir("epic-900-x", base=self.tmp / "runs")
+        rec = retry_rule.build_record("diagnosed", "the owner built before the proto package existed",
+                                      "a retry note that orders the proto build first",
+                                      "epic-900-a", self.NOTE)
+        self.run.create({"mode": "epic", "epic": 900, "key": "epic-900", "target": "epic-900",
+                         "retry": rec})
+        (self.run.path / retry_rule.NOTE_FILE).write_bytes(self.NOTE)
+        self.cdir = self.run.context_dir
+        self.stub = lambda: types.SimpleNamespace(params=self.run.params(), run=self.run,
+                                                  olog=O.OwnerLog(self.run))
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def events(self):
+        return [r for r in self.run.records() if r.get("type") == "owner_event"]
+
+    def test_a_prepare_that_runs_again_queues_the_event_once(self):
+        sup = self.stub()
+        epic.EpicSupervisor.deliver_retry_note(sup, self.cdir)
+        epic.EpicSupervisor.deliver_retry_note(sup, self.cdir)          # same process
+        epic.EpicSupervisor.deliver_retry_note(self.stub(), self.cdir)  # after a restart
+        evs = self.events()
+        self.assertEqual(len(evs), 1)
+        self.assertTrue(evs[0]["text"].startswith(self.rr.EVENT_PREFIX))
+        self.assertIn("Build the proto package first.", evs[0]["text"])
+        self.assertEqual((self.cdir / self.rr.NOTE_FILE).read_bytes(), self.NOTE)
+
+    def test_a_note_whose_hash_changed_is_left_out(self):
+        (self.run.path / self.rr.NOTE_FILE).write_bytes(b"# another note\n")
+        epic.EpicSupervisor.deliver_retry_note(self.stub(), self.cdir)
+        (ev,) = self.events()
+        self.assertNotIn("another note", ev["text"])
+        self.assertFalse((self.cdir / self.rr.NOTE_FILE).exists())
+        self.assertIn({"type": "note", "retry_note_error": "hash_mismatch"},
+                      [{k: v for k, v in r.items() if k in ("type", "retry_note_error")}
+                       for r in self.run.records() if r.get("retry_note_error")])
 
 
 class TestParts(unittest.TestCase):
