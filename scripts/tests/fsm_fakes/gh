@@ -130,9 +130,11 @@ def main():
     if payload is not None and "updateProjectV2ItemFieldValue" in payload:
         print(json.dumps({"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": "PVTI_fakedraft01"}}}}))
         return 0
-    if argv[:2] == ["api", "graphql"] and "closedByPullRequestsReferences" in " ".join(argv):
+    if (argv[:2] == ["api", "graphql"] and "closedByPullRequestsReferences" in " ".join(argv)
+            and ": issue(number:" not in " ".join(argv)):
         # check_existing_prs_for_issue: open PRs whose body closes the issue
-        # ("closes": [N] on a fixture PR), already shaped like its --jq output
+        # ("closes": [N] on a fixture PR), already shaped like its --jq output.
+        # (The issue batch reads the field too; it is answered below.)
         if fail == "graphql":
             return 1
         num = [a for a in argv if a.startswith("num=")]

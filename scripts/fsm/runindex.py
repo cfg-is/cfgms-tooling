@@ -59,6 +59,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import retry_rule                    # noqa: E402
 import safefs                        # noqa: E402
 import state as statemod             # noqa: E402
 
@@ -313,10 +314,22 @@ def describe(run_id, base=None, now=None):
         "path": str(run.path),
         # run.json could not be read: mode, key and target are not known
         "params_unreadable": params_unreadable,
-        # an epic run that po-act.sh started as the one automatic run after a
-        # FAILED run (`dispatch --epic ... --auto-retry`, run.json
-        # `auto_retry`); the preflight counts the retries from it
-        "auto_retry": params.get("auto_retry") is True,
+        # an epic run that orc started as a retry after a FAILED run
+        # (`dispatch --epic ... --retry flake|diagnosed`, run.json `retry`):
+        # {kind, diagnosis, change, note_sha256, prior_run_id}; None for a
+        # run that a person started (retry_rule.retry_of_params)
+        "retry": retry_rule.retry_of_params(params),
+        # orc's escalation of this FAILED run to a person (`po-act.sh
+        # escalate`, <run dir>/escalation.json): {reason, detail, at}; None
+        # when there is none (retry_rule.escalation_of)
+        "escalation": retry_rule.escalation_of(run.path) if mode == "epic" else None,
+        # orc's record that the item of this FAILED run waits for a fix issue
+        # (`po-act.sh retry-wait`, <run dir>/retry-wait.json): {fix, at}; None
+        # when there is none (retry_rule.wait_of)
+        "retry_wait": retry_rule.wait_of(run.path) if mode == "epic" else None,
+        # "ready" or "flag": a run that a person started after a FAILED run
+        # (po-act.sh dispatch --epic: item at Ready, or --person-start)
+        "person_start": retry_rule.person_start_of(params),
         # an epic run whose `## Protected Paths` section has no matching
         # approval record (fsm/epic.py, fsm/protected_approval.py): the text
         # names `pipeline-helper.sh approve-protected <n> <sha256>`; None otherwise
@@ -411,6 +424,12 @@ def protected_session_dirs(runs, sessions_base=None):
     return out
 
 
+#: The folders of a retained run dir (retry_rule.retained_run_ids) that gc
+#: removes past the retention: the repository, the workspace and the scratch.
+#: run.json, state.jsonl, logs/, out/, context/ and the records stay.
+RETAINED_RUN_DROP = ("R", "A", "validate", "cache", "scan", "tooling")
+
+
 def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=False, now=None,
        trust_base=None):
     """Remove only what belongs to finished runs. Returns output lines.
@@ -419,6 +438,11 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
       retention. An epic run that did not end in REPORT is kept for
       CFGMS_FSM_FAILED_EPIC_RETENTION_HOURS (default 336): its workspace is
       the only copy of the owner's unpublished work.
+      A run of the history window of an epic whose last run ended FAILED
+      (retry_rule.retained_run_ids: orc diagnoses it, or a person has its
+      escalation) is never removed: past the retention only its big folders
+      go (R/, A/, validate/, cache/, scan/, tooling/), and its records and
+      logs stay (CLEANED:fsm-run-workspace:<id>:<state>).
     - the `cache/` dir (validator build cache) of a `done` or `abandoned`,
       not locked run still inside retention: the supervisor drops it at the
       terminal state; this covers a supervisor that died before doing so
@@ -435,6 +459,7 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
     lines = []
     runs = list_runs(base, now=now)
     by_id = {r["run_id"]: r for r in runs}
+    retained = retry_rule.retained_run_ids(runs)
     for r in runs:
         if r["status"] not in FINISHED or r["locked"]:
             continue
@@ -449,6 +474,19 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
                     safefs.remove_tree(cache)
                 if dry_run or not os.path.lexists(cache):
                     lines.append(f"CLEANED:fsm-run-cache:{r['run_id']}:{r['state']}")
+            continue
+        if r["run_id"] in retained:
+            # orc's retry history and the failure that it reads
+            big = [Path(r["path"]) / d for d in RETAINED_RUN_DROP
+                   if os.path.lexists(Path(r["path"]) / d)]
+            if big:
+                if not dry_run:
+                    for d in big:
+                        if os.path.islink(d) or not os.path.isdir(d):
+                            safefs.remove_nofollow(d)
+                        else:
+                            safefs.remove_tree(d)
+                lines.append(f"CLEANED:fsm-run-workspace:{r['run_id']}:{r['state']}")
             continue
         if not dry_run:
             shutil.rmtree(r["path"], ignore_errors=True)

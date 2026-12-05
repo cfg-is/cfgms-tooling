@@ -35,9 +35,20 @@ Options:
   --canon-dir DIR / --memory-dir DIR   (epic) the host clones mounted at /canon
                            (read-only) and /memory; default CFGMS_CANON_DIR /
                            CFGMS_MEMORY_DIR
-  --auto-retry             (epic) this run is the one automatic run after a
-                           FAILED run (preflight owner_retry_states); stored
-                           in run.json, so it outlives a restart
+  --retry-kind flake|diagnosed --retry-diagnosis TEXT [--retry-change TEXT]
+  --retry-prior-run RUN_ID [--retry-note-file PATH --retry-note-sha SHA256]
+                           (epic) this run is orc's retry after the FAILED run
+                           RUN_ID (po-act.sh dispatch --epic <N> --retry ...,
+                           which checks the request first: fsm/retry_rule.py,
+                           and passes the sha256 of the note that it checked;
+                           a note with another hash is refused). Stored in
+                           run.json `retry`, so it outlives a restart; the
+                           note is copied to <run dir>/retry-note.md and
+                           epic.py gives it to the owner in its first turn
+  --person-start ready|flag
+                           (epic) a person's start after a FAILED run (po-act.sh:
+                           the item is at Ready, or --person-start): run.json
+                           `person_start`; the run starts a new retry history
   --detach                 (run, resume) setsid and close inherited fds >2;
                            po-act.sh starts every run this way
 
@@ -73,6 +84,7 @@ import gitops                        # noqa: E402
 import outputs                       # noqa: E402
 import publish                       # noqa: E402
 import report                        # noqa: E402
+import retry_rule                    # noqa: E402
 import safefs                        # noqa: E402
 import secrets_scan                  # noqa: E402
 import snapshot                      # noqa: E402
@@ -1262,16 +1274,64 @@ def _params_from_args(a):
                  canon_dir=_abs(a.canon_dir or os.environ.get("CFGMS_CANON_DIR")),
                  memory_dir=_abs(a.memory_dir or os.environ.get("CFGMS_MEMORY_DIR")),
                  turn_timeout_min=int(os.environ.get("CFGMS_FSM_OWNER_TURN_TIMEOUT_MIN", "180")),
-                 round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")),
-                 # the one automatic run after a FAILED run: the preflight
-                 # reads it from the run index (owner_retry_states)
-                 auto_retry=bool(getattr(a, "auto_retry", False)))
+                 round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")))
+        # orc's retry after a FAILED run: the preflight reads it from the run
+        # index (retry_rule.retry_states)
+        rec = _retry_record_from_args(a)
+        if rec:
+            p["retry"] = rec
+        person = getattr(a, "person_start", None)
+        if person:
+            if rec:
+                raise SystemExit("--person-start and --retry-kind exclude each other")
+            p["person_start"] = person
     else:
         raise SystemExit(f"unknown mode {mode}")
+    if mode != EPIC_MODE and (getattr(a, "retry_kind", None) or getattr(a, "person_start", None)):
+        raise SystemExit("--retry-kind and --person-start are for epic mode only")
     if a.container_target:
         p["target"] = agent_session.validate_target(a.container_target)
     agent_session.validate_target(p["target"])
     return p
+
+
+def _retry_note_bytes(a):
+    """The bytes of `--retry-note-file`, or None, read once (the same bytes
+    are hashed into the record and copied into the run dir). SystemExit when
+    the note is not taken (retry_rule.read_note) or its sha256 is not
+    `--retry-note-sha`, the hash of the note that po-act.sh checked."""
+    path = getattr(a, "retry_note_file", None)
+    want = getattr(a, "retry_note_sha", None)
+    if not path:
+        if want:
+            raise SystemExit("--retry-note-sha needs --retry-note-file")
+        return None
+    if not hasattr(a, "_retry_note"):
+        try:
+            data = retry_rule.read_note(path)
+        except retry_rule.NoteError as exc:
+            raise SystemExit(f"--retry-note-file: {exc}")
+        if not want or retry_rule.sha256_hex(data) != want:
+            raise SystemExit("--retry-note-file: its sha256 is not --retry-note-sha "
+                             "(the note changed after the check, or no hash was given)")
+        a._retry_note = data
+    return a._retry_note
+
+
+def _retry_record_from_args(a):
+    """The run.json `retry` record from the --retry-* options, or None."""
+    kind = getattr(a, "retry_kind", None)
+    if not kind:
+        if any(getattr(a, k, None) for k in ("retry_diagnosis", "retry_change",
+                                             "retry_prior_run", "retry_note_file",
+                                             "retry_note_sha")):
+            raise SystemExit("--retry-* options need --retry-kind")
+        return None
+    try:
+        return retry_rule.build_record(kind, a.retry_diagnosis, a.retry_change,
+                                       a.retry_prior_run, _retry_note_bytes(a))
+    except ValueError as exc:
+        raise SystemExit(f"retry: {exc}")
 
 
 #: Tooling files the supervisor invokes, relative to the tooling root (§11).
@@ -1481,7 +1541,13 @@ def build_parser():
     r.add_argument("--tenant")
     r.add_argument("--canon-dir")
     r.add_argument("--memory-dir")
-    r.add_argument("--auto-retry", action="store_true")
+    r.add_argument("--retry-kind", choices=list(retry_rule.KINDS))
+    r.add_argument("--retry-diagnosis")
+    r.add_argument("--retry-change")
+    r.add_argument("--retry-prior-run")
+    r.add_argument("--retry-note-file")
+    r.add_argument("--retry-note-sha")
+    r.add_argument("--person-start", choices=list(retry_rule.PERSON_START))
     r.add_argument("--no-snapshot-tooling", action="store_true")
     r.add_argument("--detach", action="store_true")
     rs = sub.add_parser("resume")
@@ -1512,9 +1578,14 @@ def _main(a):
 
     if a.cmd == "run":
         params = _params_from_args(a)
+        # the retry note: the bytes that were checked and hashed into the
+        # record (_retry_note_bytes reads the file once)
+        note = _retry_note_bytes(a) if (params.get("retry") or {}).get("note_sha256") else None
         run_id = statemod.new_run_id(params["key"])
         run = statemod.RunDir(run_id)
         run.create(params)
+        if note is not None:
+            safefs.write_file(run.path, retry_rule.NOTE_FILE, note)
         print(f"FSM_RUN:{run_id}", flush=True)
         if not a.no_snapshot_tooling:
             troot, commit, manifest = snapshot_tooling(run, params["tooling_root"])

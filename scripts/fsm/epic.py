@@ -66,6 +66,7 @@ import protected_approval            # noqa: E402
 import owner as O                    # noqa: E402
 import owner_session                 # noqa: E402
 import publish                       # noqa: E402
+import retry_rule                    # noqa: E402
 import safefs                        # noqa: E402
 import slices as S                   # noqa: E402
 import snapshot                      # noqa: E402
@@ -803,6 +804,7 @@ class EpicSupervisor(sup.Supervisor):
         safefs.fresh_dir(self.run.out_dir)
         cdir = self.run.context_dir
         safefs.write_file(cdir, "spec.md", f"# {title}\n\n{body}\n")
+        self.deliver_retry_note(cdir)
         safefs.write_file(cdir, "session.json", json.dumps({
             "run_id": self.run.run_id, "mode": "epic", "kind": "owner", "epic": self.epic,
             "protected_paths": x["allowlist"],
@@ -841,6 +843,35 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("board_write_failed", deferred=True)
         self.run.register_active(p["key"])
         self._phase("gates_ok", OWNER)
+
+    def deliver_retry_note(self, cdir):
+        """A retry run (run.json `retry`, canon 2026-12-05-retry-with-a-
+        reason-not-by-count): tell the owner why this run follows a failed
+        one. The note that orc wrote (the supervisor copied it to the run
+        dir, retry_rule.NOTE_FILE) goes to the context dir, and one owner
+        event gives the diagnosis, the change and the note's text in the
+        first turn. The note is read from the run dir, never from an
+        argument; one whose hash is not the recorded one is left out. A
+        PREPARE that runs again after a crash queues no second event."""
+        rec = retry_rule.retry_of_params(self.params)
+        if not rec:
+            return
+        note_text = None
+        if rec.get("note_sha256"):
+            try:
+                data = retry_rule.read_note(self.run.p(retry_rule.NOTE_FILE))
+            except retry_rule.NoteError as exc:
+                data = None
+                self.run.append("note", retry_note_error=str(exc))
+            if data is not None and retry_rule.sha256_hex(data) == rec["note_sha256"]:
+                safefs.write_file(cdir, retry_rule.NOTE_FILE, data)
+                note_text = data.decode("utf-8")
+            elif data is not None:
+                self.run.append("note", retry_note_error="hash_mismatch")
+        if any(e["text"].startswith(retry_rule.EVENT_PREFIX) for e in self.olog.events):
+            return
+        self.olog.push(retry_rule.owner_event_text(rec, note_text))
+        self.run.append("note", retry_delivered=rec["kind"], retry_note=bool(note_text))
 
     def turn_timeout(self):
         return int(self.params.get("turn_timeout_min", owner_session.DEFAULT_TURN_TIMEOUT_MIN))

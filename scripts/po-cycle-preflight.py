@@ -1012,7 +1012,9 @@ def gh_graphql_issues_batch(numbers):
             alias_lines.append(
                 f'    i{n}: issue(number: {n}) '
                 f'{{ number title body state labels(first: 20) {{ nodes {{ name }} }} '
-                f'parent {{ number }} subIssuesSummary {{ total }} }}'
+                f'parent {{ number }} subIssuesSummary {{ total }} stateReason '
+                f'closedByPullRequestsReferences(first: 10, includeClosedPrs: true) '
+                f'{{ nodes {{ number merged }} }} }}'
             )
             alias_lines.append(
                 f'    p{n}: pullRequest(number: {n}) '
@@ -1049,6 +1051,14 @@ def gh_graphql_issues_batch(numbers):
                 parent = (node.get("parent") or {}).get("number")
                 normalized["parent_info"] = {"parent": parent if isinstance(parent, int) else None,
                                              "sub_issues_total": total}
+            # How an issue was closed (waited_for_fix_state): its state reason
+            # and whether a merged PR closed it; only when both came back.
+            refs = node.get("closedByPullRequestsReferences")
+            if key[0] == "i" and "stateReason" in node and isinstance(refs, dict):
+                normalized["state_reason"] = node.get("stateReason")
+                normalized["closed_by_merged_pr"] = [
+                    pr.get("number") for pr in (refs.get("nodes") or [])
+                    if isinstance(pr, dict) and pr.get("merged") is True]
             # Prefer pullRequest (state=MERGED is more specific than CLOSED).
             if key[0] == "p" or n not in out:
                 out[n] = normalized
@@ -1653,9 +1663,6 @@ OWNER_LIMIT_INVALID = "invalid"
 OWNER_LAUNCH_SLOTS = 2
 #: A run with one of these statuses has an owner now (runindex.UNFINISHED).
 _OWNER_RUN_ACTIVE = ("live", "hung", "starting", "crashed")
-#: Automatic owner runs after a FAILED run before a person decides (founder
-#: rule "owner or orc; keep everything flowing", 2026-11-22): one.
-OWNER_AUTO_RETRIES = 1
 #: The title prefix of the fix issue for a broken develop (agents/po.md,
 #: code-health gate). Exact and case-sensitive.
 BROKEN_DEVELOP_PREFIX = "[broken-develop]"
@@ -1706,61 +1713,63 @@ def names_broken_develop(title):
     return any(k in key for k in _BROKEN_DEVELOP_KEYS)
 
 
+_RETRY_RULE = None
+
+
+def _retry_rule():
+    """fsm/retry_rule.py (loaded once, beside fsm/runindex.py)."""
+    global _RETRY_RULE
+    if _RETRY_RULE is None:
+        path = Path(__file__).resolve().parent / "fsm" / "retry_rule.py"
+        spec = importlib.util.spec_from_file_location("fsm_retry_rule", str(path))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _RETRY_RULE = mod
+    return _RETRY_RULE
+
+
 def owner_retry_states(runs):
-    """{number: {action, run_id, failed_runs}} for each epic (or plain
-    issue: its owner run is an epic-mode run too) whose last owner run on
-    this host ended FAILED. `action` is "retry" while fewer than
-    OWNER_AUTO_RETRIES automatic runs followed the failure, else
-    "exhausted" (a person decides). `failed_runs` are the run ids of the
-    FAILED runs at the end of the history, oldest first.
+    """{number: state} for each epic (or plain issue: its owner run is an
+    epic-mode run too) whose last owner run on this host ended FAILED (not
+    `lease_lost`; a REFUSED run that was a deferral is skipped). Retry with
+    a reason, not by count (canon 2026-12-05-retry-with-a-reason-not-by-count,
+    fsm/retry_rule.py state_for):
 
-    The count is read from the run records, so it survives a restart: an
-    automatic run has `auto_retry` in its run.json (`po-act.sh dispatch
-    --epic <N> --item-id <ID> --auto-retry`, runindex row `auto_retry`).
-    A REFUSED run that was a deferral is skipped (it started no owner and
-    is tried again). A FAILED run with the reason `lease_lost` gets no
-    entry: the run writes no Blocked then, another holder can own the item.
-    A run that was started by a person (no `auto_retry`) starts a new
-    count. A run dir that was collected is not known: with no FAILED run
-    on record, the epic gets no entry, and it stays held for a person."""
-    history = {}
-    for r in sorted(runs or [], key=lambda r: r.get("created") or 0):
-        m = (_EPIC_KEY_RE.match(str(r.get("key") or ""))
-             or _EPIC_KEY_RE.match(str(r.get("target") or "")))
-        if r.get("mode") != "epic" or not m:
-            continue
-        if r.get("state") == "REFUSED" and r.get("refused_deferred") is True:
-            continue
-        history.setdefault(int(m.group(1)), []).append(r)
+    {action, run_id, failed_runs, retry_history, flake_retry_available,
+     escalation, waiting_for_fix, window_run_ids, failure}
 
-    def failed(r):
-        return (r.get("status") == "done" and r.get("state") == "FAILED"
-                and r.get("reason") != "lease_lost")
+    `action` is "diagnose" (orc reads the failure, then retries with a
+    reason, records a wait for a fix issue, or escalates) or "escalated"
+    (orc asked a person, `po-act.sh escalate`). `failed_runs` are newest
+    first. `retry_history` is each retry run since the last run that a
+    person started: {run_id, kind, diagnosis, change, note_sha256,
+    prior_run_id, result}. `flake_retry_available` is True while no `flake`
+    retry has run since that start. `waiting_for_fix` is the fix issue of
+    `po-act.sh retry-wait`, or None. There is no count: a diagnosed retry
+    that fails gives "diagnose" again. Only a person's start (po-act.sh lets
+    a start with no `--retry` follow a FAILED run only with the item at
+    Ready or `--person-start`) starts a new history and clears an
+    escalation. The records are on disk (run.json `retry`, the run dir's
+    escalation.json and retry-wait.json), so they survive a restart, and
+    runindex.gc keeps the run dirs of the window (retained_run_ids)."""
+    return _retry_rule().retry_states(runs)
 
-    out = {}
-    for n, rs in history.items():
-        if not failed(rs[-1]):
-            continue
-        tail = []
-        for r in reversed(rs):
-            if not failed(r):
-                break
-            tail.append(r)
-            if not r.get("auto_retry"):
-                break                  # the failure that a person's run (or the first run) had
-        used = sum(1 for r in tail if r.get("auto_retry"))
-        out[n] = {"action": "retry" if used < OWNER_AUTO_RETRIES else "exhausted",
-                  "run_id": rs[-1].get("run_id"),
-                  "failed_runs": [r.get("run_id") for r in reversed(tail)]}
-    return out
+
+def retry_wait_fix_numbers(runs):
+    """The fix issue numbers that a FAILED item waits for (`po-act.sh
+    retry-wait`, owner_retry_states `waiting_for_fix`): main() reads their
+    states with the dependency states (resolve_dependency_states `extra`),
+    so they cost no GitHub call of their own."""
+    return sorted({st["waiting_for_fix"] for st in owner_retry_states(runs).values()
+                   if st.get("waiting_for_fix")})
 
 
 def retry_dependency_inputs(candidates, retry_states, pipeline_state, blocked_parsed,
                             degraded_reasons):
-    """The parsed bodies of the owner-start candidates that get the
-    automatic run after a FAILED run (`retry_states` action "retry", item at
+    """The parsed bodies of the owner-start candidates whose last run FAILED
+    and waits for orc's diagnosis (`retry_states` action "diagnose", item at
     Blocked and not at Ready): their dependency check is the one of a Ready
-    item. A Blocked item has no parsed Ready body, so main() reads the
+    item, so a retry waits for a fix issue that it depends on. A Blocked item has no parsed Ready body, so main() reads the
     bodies of the open epics at Blocked in its issue batch (no GitHub call
     of their own: the preflight's call budget is 3, Issue #1581), parses
     them with parse_story, the parser of the Ready path, and reads their
@@ -1774,13 +1783,13 @@ def retry_dependency_inputs(candidates, retry_states, pipeline_state, blocked_pa
     blocked = {i.get("number") for i in (pipeline_state or {}).get("blocked") or []}
     nums = sorted({e["number"] for e in candidates or []
                    if e.get("number") is not None and e["number"] in blocked and e["number"] not in ready
-                   and ((retry_states or {}).get(e["number"]) or {}).get("action") == "retry"})
+                   and ((retry_states or {}).get(e["number"]) or {}).get("action") == "diagnose"})
     by_num = {s.get("number"): s for s in blocked_parsed or [] if s.get("number") is not None}
     parsed = [by_num[n] for n in nums if n in by_num]
     unread = [n for n in nums if n not in by_num]
     if unread:
         degraded_reasons.append(
-            "issue body not read for the Blocked item(s) due an automatic run: "
+            "issue body not read for the Blocked item(s) whose failed run waits for a diagnosis: "
             + ", ".join(f"#{n}" for n in unread) + " — held dependency_unknown")
     return parsed
 
@@ -2011,9 +2020,11 @@ def compute_owner_attention(out, runs, lease_rows, holders_unknown=False):
     - the last epic-mode run of the epic on this host is `hung`, is
       `abandoned`, or is `done` in a state other than REPORT and REFUSED
       (FAILED, also a FAILED before the gates). Not a FAILED run of an item
-      at Blocked that gets its one automatic run (owner_retry_states
-      "retry"): the cycle starts that run. When that automatic run failed
-      too ("exhausted"), `why` says so and names the failed runs.
+      at Blocked that waits for orc's diagnosis (owner_retry_states
+      "diagnose"): orc reads the failure and retries with a reason, so it is
+      not a person's item. A FAILED run that orc escalated ("escalated",
+      `po-act.sh escalate`) is: `why` names the reason, the detail and the
+      failed runs, and the entry has `escalation`.
     - the last run ended REFUSED and was not a deferral (for example
       base_branch_missing or item_mismatch): its item is still Ready, so the
       start list offers it again each cycle, and the same gate refuses it.
@@ -2034,8 +2045,8 @@ def compute_owner_attention(out, runs, lease_rows, holders_unknown=False):
         if r.get("mode") == "epic" and m:
             history.setdefault(int(m.group(1)), []).append(r)
     last = {n: rs[-1] for n, rs in history.items()}
-    # A FAILED run of a Blocked item gets one automatic run (owner_retry_
-    # states): nobody is told about the first failure, only the second.
+    # A FAILED run of a Blocked item waits for orc's diagnosis (owner_retry_
+    # states "diagnose"): no person is told. An escalation is a person's item.
     retry = owner_retry_states(runs)
     blocked = {i.get("number") for i in (out.get("pipeline_state") or {}).get("blocked") or []}
     found = {}
@@ -2048,11 +2059,12 @@ def compute_owner_attention(out, runs, lease_rows, holders_unknown=False):
             why = "the run is hung: its supervisor holds the run and gives no heartbeat"
         elif status == "abandoned":
             why = f"the run was abandoned ({reason})"
-        elif auto and auto["action"] == "retry" and auto["run_id"] == r.get("run_id"):
-            continue                   # the cycle starts the automatic run
+        elif auto and auto["action"] == "diagnose" and auto["run_id"] == r.get("run_id"):
+            continue                   # orc diagnoses it (failed_needs_diagnosis)
         elif auto and auto["run_id"] == r.get("run_id"):
-            why = (f"the run ended in {state} ({reason}) after the automatic run that followed a "
-                   f"failed run: a person decides (runs {', '.join(map(str, auto['failed_runs']))})")
+            esc = auto.get("escalation") or {}
+            why = (f"escalated by orc ({esc.get('reason')}): {esc.get('detail', '')} "
+                   f"(failed runs {', '.join(map(str, auto['failed_runs']))})")
         elif status == "done" and state not in ("REPORT", "REFUSED"):
             why = f"the run ended in {state} ({reason})"
         elif status == "done" and state == "REFUSED" and r.get("refused_deferred") is False:
@@ -2066,6 +2078,8 @@ def compute_owner_attention(out, runs, lease_rows, holders_unknown=False):
         if n in open_nums:
             found[n] = {"number": n, "run_id": r.get("run_id"), "run_status": status,
                         "run_state": state, "why": why}
+            if auto and auto.get("escalation") and auto["run_id"] == r.get("run_id"):
+                found[n]["escalation"] = dict(auto["escalation"])
     if not holders_unknown:
         active = active_owner_epics(runs, lease_rows)
         audit_due = {d.get("number") for d in out.get("epics_audit_due") or []}
@@ -2148,7 +2162,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
                                         develop_broken=False, holders_unknown=False,
                                         limit=None, free_slots=None, dependency_holds=None,
                                         file_overlaps=None, capacity_detail=None,
-                                        retry_states=None, develop_fix=None):
+                                        retry_states=None, develop_fix=None, fix_states=None,
+                                        fix_records=None, host=None):
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates; and the Ready private drafts of
@@ -2178,14 +2193,40 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       an item at Reviewing or Done also gets this reason.
     - hold `not_ready`: the item is at another board status. `status` names it.
       Except an item at Blocked whose last owner run ended FAILED
-      (`retry_states`, owner_retry_states): with action "retry" the entry
-      goes on to the next reasons, and a start gets reason `retry`, the
-      command with `--auto-retry`, and `failed_runs`; the dependency
-      reasons below apply to it as to a Ready item (apply_owner_epics reads
-      its body, retry_dependency_inputs), and a held entry keeps `status`
-      and `failed_runs`. With action "exhausted": hold `retry_exhausted`, with
-      `status` and `failed_runs` (the run and its automatic run both
-      failed: a person decides).
+      (`retry_states`, owner_retry_states; canon
+      2026-12-05-retry-with-a-reason-not-by-count). With action "diagnose"
+      the entry goes on to the next reasons; the dependency reasons below
+      apply to it as to a Ready item (apply_owner_epics reads its body,
+      retry_dependency_inputs). Where a Ready item would get `start`, it
+      gets action `diagnose`, reason `failed_needs_diagnosis`: nothing starts
+      by itself. Orc reads the failure (`failure.command`, `po-act.sh
+      run-failure <last_run_id>`) and then completes `retry_command` (a
+      template with `<...>` place holders, never runnable as it is) with
+      `--retry flake --diagnosis-file ...` (only while
+      `flake_retry_available`) or `--retry diagnosed --diagnosis-file ...
+      --change-file ... [--note-file ...]`, or runs `po-act.sh retry-wait`
+      or `po-act.sh escalate`. It is checked against the owner limit and
+      the free slots like a start, but it takes no slot: a slot is used
+      only when orc dispatches (po-act.sh asks the host gate then). With
+      action "escalated": hold `escalated`, with `escalation` {reason,
+      detail, at}. Each of these entries (held or not) keeps `status`
+      (Blocked), `failed_runs` (newest first), `last_run_id`,
+      `retry_history`, `flake_retry_available` and `failure` {run_dir,
+      state, reason, supervisor_log, command}.
+    - hold `other_host_newer` (a "diagnose" entry): `lease_rows` has an
+      `epic-<N>` lease (expired or not) whose holder is not `host` (default
+      CFGMS_HOST_ID or the host name). This host's run released its lease
+      at its end, so that lease was taken after this host's FAILED run: the
+      retry history here is not the newest. The entry has `lease_holder`
+      and `lease_expired`.
+    - hold `waiting_for_fix` (a "diagnose" entry): orc recorded that the
+      item waits for fix issue `waiting_for_fix` (`po-act.sh retry-wait`),
+      and that issue is not known to be closed (`fix_states`: number ->
+      state, as dep_states; a missing number is UNKNOWN). The entry has
+      `fix_state`. No start slot. When the fix issue is CLOSED the entry
+      goes on (to `failed_needs_diagnosis` where a start would be) with
+      `waited_for_fix`, `fix_state` and `waited_for_fix_state`
+      (fix_closure_state, from `fix_records`: number -> issue record).
     - hold `dependency_cycle`, `dependency_open` or `dependency_unknown`: the
       `## Dependencies` of the issue hold it (owner_dependency_hold, the
       same decision as the story dispatch). The entry also has `blocked_by`
@@ -2244,11 +2285,17 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
     in_use = len(active_owner_epics(runs, lease_rows))
     starts = 0
     recs = []
-    # A Blocked item whose last run FAILED gets one automatic run: its
+    # A Blocked item whose last run FAILED waits for orc's diagnosis: its
     # dependencies are checked like a Ready item's (retry_dependency_inputs).
     # Keyed by issue number: a private draft (number None) has no run yet.
     retrying = {n for n, r in (retry_states or {}).items()
-                if r.get("action") == "retry" and by_num.get(n, (None, None))[0] == "Blocked"}
+                if r.get("action") == "diagnose" and by_num.get(n, (None, None))[0] == "Blocked"}
+    me = host or os.environ.get("CFGMS_HOST_ID") or socket.gethostname()
+    other_leases = {}
+    for lkey, holder, expired in lease_rows or []:
+        lm = _EPIC_KEY_RE.match(str(lkey or ""))
+        if lm and holder and holder != me:
+            other_leases[int(lm.group(1))] = (holder, bool(expired))
     for e in sorted(epics or [], key=lambda e: (e.get("number") is None, e.get("number") or 0,
                                                 e.get("item_id") or "")):
         n = e.get("number")
@@ -2268,9 +2315,17 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             rec["reason"] = "no_project_item"
         elif status != "Ready" and n not in retrying:
             rec.update(reason="not_ready", status=status)
-            exhausted = (retry_states or {}).get(n) if status == "Blocked" and not draft else None
-            if exhausted:
-                rec.update(reason="retry_exhausted", failed_runs=list(exhausted["failed_runs"]))
+            st = (retry_states or {}).get(n) if status == "Blocked" and not draft else None
+            if st and st.get("action") == "escalated":
+                rec.update(_retry_fields(st), reason="escalated", escalation=dict(st["escalation"]))
+        elif n in retrying and n in other_leases:
+            rec.update(reason="other_host_newer", lease_holder=other_leases[n][0],
+                       lease_expired=other_leases[n][1])
+        elif (n in retrying and retry_states[n].get("waiting_for_fix")
+              and (fix_states or {}).get(retry_states[n]["waiting_for_fix"]) not in DEP_SATISFIED):
+            fix = retry_states[n]["waiting_for_fix"]
+            rec.update(reason="waiting_for_fix", waiting_for_fix=fix,
+                       fix_state=(fix_states or {}).get(fix) or "UNKNOWN")
         elif dependency_holds is not None and (key not in dependency_holds or dependency_holds[key]):
             hold = dependency_holds.get(key) or {
                 "reason": "dependency_unknown", "blocked_by": [],
@@ -2288,6 +2343,12 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             rec["reason"] = "resources"
             if capacity_detail:
                 rec["resources_detail"] = capacity_detail
+        elif n in retrying:
+            # orc diagnoses first: a slot is taken only when it dispatches
+            rec.update(action="diagnose", reason="failed_needs_diagnosis",
+                       retry_command=(f"po-act.sh dispatch --epic {n} --item-id {item_id} "
+                                      "--retry <flake|diagnosed> --diagnosis-file <file> "
+                                      "[--change-file <file>] [--note-file <file>]"))
         else:
             in_use += 1
             starts += 1
@@ -2295,21 +2356,62 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
                        command=(f"po-act.sh dispatch --draft {item_id}" if draft
                                 else f"po-act.sh dispatch --epic {n} --item-id {item_id}"))
         recs.append(rec)
-    _mark_retry_and_fix(recs, retrying, retry_states, develop_fix if develop_broken else None)
+    _mark_retry_and_fix(recs, retrying, retry_states, develop_fix if develop_broken else None,
+                        fix_states, fix_records)
     return recs
 
 
-def _mark_retry_and_fix(recs, retrying, retry_states, develop_fix):
-    """The automatic run after a FAILED run (`retrying`): status Blocked,
-    `failed_runs`, and a start gets reason `retry` and `--auto-retry`. The
-    fix issue for a broken develop (`develop_fix`): `develop_fix: true`."""
+def _retry_fields(st):
+    """The fields that an owner-start entry of a FAILED run carries
+    (owner_retry_states)."""
+    return {"status": "Blocked", "failed_runs": list(st["failed_runs"]),
+            "last_run_id": st["run_id"],
+            "retry_history": [dict(h) for h in st["retry_history"]],
+            "flake_retry_available": bool(st["flake_retry_available"]),
+            "failure": dict(st["failure"])}
+
+
+def fix_closure_state(state, record):
+    """How the fix issue that orc waited for was closed:
+    - "completed": closed as completed, and a merged PR closed it (or the
+      number is a merged PR);
+    - "completed_no_merged_pr": closed as completed, no merged PR closed it;
+    - "not_planned" or "duplicate": closed without a fix;
+    - "unknown": the state reason or the closing PRs were not read.
+    Only "completed" lets orc name "fix #M merged" as the change."""
+    if state == "MERGED":
+        return "completed"
+    rec = record or {}
+    reason = rec.get("state_reason")
+    if state != "CLOSED" or "closed_by_merged_pr" not in rec or not reason:
+        return "unknown"
+    if reason == "COMPLETED":
+        return "completed" if rec.get("closed_by_merged_pr") else "completed_no_merged_pr"
+    if reason in ("NOT_PLANNED", "DUPLICATE"):
+        return reason.lower()
+    return "unknown"
+
+
+def _mark_retry_and_fix(recs, retrying, retry_states, develop_fix, fix_states=None,
+                        fix_records=None):
+    """A FAILED run that waits for orc's diagnosis (`retrying`): the
+    _retry_fields (compute_owner_start_recommendations gave it action
+    `diagnose` where a start would be; it never starts by itself), and
+    `waited_for_fix` / `waited_for_fix_state` (fix_closure_state) when its
+    fix issue is closed. The fix issue for a broken develop (`develop_fix`):
+    `develop_fix: true`."""
     fix_num = (develop_fix or {}).get("number")
     for rec in recs:
         n = rec.get("number")
         if n in retrying:
-            rec.update(status="Blocked", failed_runs=list(retry_states[n]["failed_runs"]))
-            if rec.get("action") == "start":
-                rec.update(reason="retry", command=rec["command"] + " --auto-retry")
+            st = retry_states[n]
+            fields = _retry_fields(st)
+            fix = st.get("waiting_for_fix")
+            if fix and rec.get("reason") != "waiting_for_fix":
+                fields["waited_for_fix"] = fix
+                fields["waited_for_fix_state"] = fix_closure_state(
+                    (fix_states or {}).get(fix), (fix_records or {}).get(fix))
+            rec.update(fields)
         if fix_num is not None and n == fix_num:
             rec["develop_fix"] = True
 
@@ -2407,10 +2509,11 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     in `dependencies`): the automatic run's dependency check
     (retry_dependency_inputs). Returns (lease_rows, runs, active) for the other readers in main();
     `active` is active_owner_epics, or None when the holders are not known."""
+    lease_rows, runs, holders_unknown = load_owner_holders(degraded_reasons)
     if dependencies is None:
         dependencies = resolve_dependency_states(
-            list(ready_parsed or []) + list(blocked_parsed or []), degraded_reasons)
-    lease_rows, runs, holders_unknown = load_owner_holders(degraded_reasons)
+            list(ready_parsed or []) + list(blocked_parsed or []), degraded_reasons,
+            extra=retry_wait_fix_numbers(runs))
     plain, owner_path = plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, caps)
     out["owner_path_issues"] = sorted(owner_path)
     drafts, draft_path = draft_owner_candidates(ready_parsed, runs, lease_rows, caps)
@@ -2437,7 +2540,8 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
     # While develop is broken only its one fix issue may start (EPIC-DESIGN.md §9).
     develop_broken = dispatch_blocked(code_health)
     out["develop_broken_fix"] = broken_develop_fix(candidates) if develop_broken else None
-    # The automatic run of a Blocked item waits for its dependencies too.
+    # A FAILED run of a Blocked item waits for its dependencies too before
+    # orc retries it.
     retry_states = owner_retry_states(runs)
     retry_parsed = retry_dependency_inputs(
         candidates, retry_states, out.get("pipeline_state"), blocked_parsed, degraded_reasons)
@@ -2446,6 +2550,8 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
         candidates, out.get("pipeline_state"), runs, lease_rows,
         develop_broken=develop_broken, develop_fix=out["develop_broken_fix"],
         retry_states=retry_states,
+        fix_states=dependencies[0],
+        fix_records=dependencies[2] if len(dependencies) > 2 else None,
         holders_unknown=holders_unknown,
         limit=limit,
         free_slots=capacity_free_slots(out.get("capacity")),
@@ -4007,7 +4113,7 @@ def _project_queue_get_item(item_id):
 
 
 def resolve_dependency_states(stories, degraded_reasons, known=None, fetch_issues=None,
-                              get_item=None):
+                              get_item=None, extra=()):
     """(dep_states, draft_dep_states, dep_bodies) for every dependency of the
     parsed `stories`: the inputs of dependency_blockers and
     owner_dependency_hold. The preflight (main) and the owner launch gate
@@ -4024,11 +4130,13 @@ def resolve_dependency_states(stories, degraded_reasons, known=None, fetch_issue
       to dep_states.
     - dep_bodies: number -> issue record (with "body") for each dependency
       whose record was read; dependency_cycle reads its Dependencies.
+    `extra`: more issue numbers whose state goes into dep_states (the fix
+    issues of retry_wait_fix_numbers).
     Each failure adds a line to `degraded_reasons`."""
     fetch_issues = fetch_issues or gh_graphql_issues_batch
     get_item = get_item or _project_queue_get_item
     known = known or {}
-    dep_nums = set()
+    dep_nums = set(int(n) for n in extra or ())
     for s in stories:
         dep_nums.update(s.get("deps_parsed") or [])
 
@@ -5757,8 +5865,16 @@ def main():
     # start reads the same states (apply_owner_epics, owner_dependency_hold).
     # The Blocked epics' dependencies are read in the same calls (one budget).
     blocked_parsed = [parse_story(story_bodies[n]) for n in blocked_epic_nums if n in story_bodies]
+    # The fix issues that a FAILED item waits for (po-act.sh retry-wait) are
+    # read in the same calls. A run index that cannot be read here adds no
+    # number: such an item is then held waiting_for_fix (state UNKNOWN), and
+    # apply_owner_epics reports the unreadable index.
+    try:
+        wait_fixes = retry_wait_fix_numbers(_load_runindex().list_runs())
+    except Exception:
+        wait_fixes = []
     dep_states, draft_dep_states, dep_bodies = resolve_dependency_states(
-        ready_parsed + blocked_parsed, degraded_reasons, known=story_bodies)
+        ready_parsed + blocked_parsed, degraded_reasons, known=story_bodies, extra=wait_fixes)
 
     for s in ready_parsed:
         s["deps_states"] = {str(d): dep_states.get(d, "UNKNOWN") for d in s["deps_parsed"]}
@@ -6055,6 +6171,11 @@ def build_summary(out, cache_path):
             "audit_due_epics": len(out.get("epics_audit_due", [])),
             "owner_start_epics": sum(
                 1 for r in out.get("owner_start_recommendations", []) if r.get("action") == "start"),
+            "owner_diagnose_epics": sum(
+                1 for r in out.get("owner_start_recommendations", []) if r.get("action") == "diagnose"),
+            "owner_waiting_for_fix_epics": sum(
+                1 for r in out.get("owner_start_recommendations", [])
+                if r.get("reason") == "waiting_for_fix"),
             "owner_attention_epics": len(out.get("owner_attention", [])),
             "adr_publish_held": len(out.get("adr_publish_held", [])),
         },
