@@ -20,12 +20,16 @@ follows is decided here, from this host's run index:
 5. Orc may record that the item waits for a fix issue (`wait`): the
    preflight then holds it `waiting_for_fix` while that issue is open.
 
-A dispatch with no `--retry` after a FAILED run is a person's start: po-act.sh
-lets it go only when the item is at Ready (a person moved it) or with
-`--person-start` (a person's word, `/orc start`). run.json records it as
-`person_start` ("ready" or "flag"). Such a run starts a new history: the
-flake retry is available again and an escalation no longer applies. So the
-history window of an epic is the runs since its newest run with no `retry`.
+A dispatch with no `--retry` while the history window is open (it holds a
+FAILED run or a retry run) is a person's start: po-act.sh lets it go only
+when the item is at Ready (a person moved it) or with `--person-start` (a
+person's word, `/orc start`). run.json records it as `person_start` ("ready"
+or "flag"). Only such a run starts a new history: the flake retry is
+available again and an escalation no longer applies. So the history window
+of an epic is the runs since its newest run with `person_start` (all its
+runs when it has none). A run with no `retry` and no `person_start` does not
+end the window: a bare start after an ABANDONED or lease_lost retry does not
+make the flake retry available again.
 
 Records:
   run.json `retry`          {kind, diagnosis, change, note_sha256, prior_run_id}
@@ -56,7 +60,10 @@ CLI (po-act.sh calls it; read-only except `escalate` and `wait`):
       the text of a file, white space collapsed     exit 0
       <name>_file_<why>                             exit 3
   retry_rule.py last-failed --epic N
-      FAILED:<run_id> | NONE                        exit 0
+      FAILED:<run_id>   the last run ended FAILED   exit 0
+      OPEN:<run_id>     the window is open (a FAILED or retry run in it)
+      NONE              a bare start needs no person's start
+      (exit not 0 when the run index cannot be read: po-act.sh fails closed)
   retry_rule.py failure <RUN_ID>    the failure of one run, bounded, fenced
   retry_rule.py escalate --epic N --reason R (--detail TEXT | --detail-file PATH)
       ESCALATED:epic-<N>:<reason>:<run_id>          exit 0
@@ -64,6 +71,12 @@ CLI (po-act.sh calls it; read-only except `escalate` and `wait`):
   retry_rule.py wait --epic N --fix M
       RETRY_WAIT:epic-<N>:fix-<M>:<run_id>          exit 0
       RETRY_WAIT_REFUSED:epic-<N>:<why>             exit 2 (usage) or 3
+  retry_rule.py flake-note --epic N --run RUN_ID --file PATH --scratch DIR --memory DIR
+      copies an orc-written flake note (PATH, a plain file below DIR, at most
+      16 KiB UTF-8) into the shared notes folder as
+      areas/shared/memory/flake-<N>-<RUN_ID>.md, after the owner-note header
+      FLAKE_NOTE:epic-<N>:<RUN_ID>:<relative path>  exit 0
+      FLAKE_NOTE_REFUSED:epic-<N>:<why>             exit 2 (usage) or 3
 """
 
 import argparse
@@ -287,14 +300,23 @@ def _row_retry(row):
 
 def _window(rows):
     """The history window of an epic (rows oldest first): the runs back to
-    its newest run with no `retry` (a person's start), that run included."""
+    its newest run with `person_start`, that run included; all the rows when
+    no run has it. A run with no `retry` that a person did not start (a
+    bare start while the window was clean) does not end the window."""
     window = []
     for r in reversed(rows):
         window.append(r)
-        if not _row_retry(r):
+        if r.get("person_start") in PERSON_START:
             break
     window.reverse()
     return window
+
+
+def window_open(rows):
+    """True when the history window holds a FAILED run (is_failed) or a
+    retry run, finished or not: then a start with no `--retry` must be a
+    person's start (po-act.sh)."""
+    return any(is_failed(r) or _row_retry(r) for r in _window(rows or []))
 
 
 def state_for(rows):
@@ -587,8 +609,16 @@ def cmd_read_text(a):
 
 
 def cmd_last_failed(a):
-    st = state_for(epic_histories(_runindex().list_runs()).get(a.epic) or [])
-    print(f"FAILED:{st['run_id']}" if st else "NONE")
+    # list_runs raises when the runs dir cannot be read: the exit is not 0
+    # and po-act.sh fails closed (UNKNOWN), never NONE.
+    rows = epic_histories(_runindex().list_runs()).get(a.epic) or []
+    st = state_for(rows)
+    if st:
+        print(f"FAILED:{st['run_id']}")
+    elif window_open(rows):
+        print(f"OPEN:{rows[-1].get('run_id')}")
+    else:
+        print("NONE")
     return 0
 
 
@@ -672,6 +702,94 @@ def cmd_wait(a):
     return 0
 
 
+FLAKE_NOTE_DIR = ("areas", "shared", "memory")
+
+
+def _open_dir_chain(base, parts, make=False):
+    """A dir fd for base/parts..., each part opened with O_NOFOLLOW (a link
+    anywhere on the way is refused). `make`: create a missing part (0755)."""
+    fd = os.open(str(base), os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        for part in parts:
+            try:
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            except FileNotFoundError:
+                if not make:
+                    raise
+                os.mkdir(part, 0o755, dir_fd=fd)
+                nfd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = nfd
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def flake_note_text(epic, run_id, body, date=None):
+    """The note: the owner-note header (.claude/agents/owner.md), then orc's text."""
+    return ("area: shared\nauthor: orc\n"
+            f"date: {date or time.strftime('%Y-%m-%d', time.gmtime())}\n"
+            "commit: unknown\nreplaces: none\nexpires: none\n\n"
+            f"# Flake retry of epic {epic}, run {run_id}\n\n" + body.rstrip("\n") + "\n")
+
+
+def cmd_flake_note(a):
+    label = f"epic-{a.epic}"
+    if a.epic <= 0 or not _RUN_ID_RE.match(a.run or ""):
+        print(f"FLAKE_NOTE_REFUSED:{label}:invalid_run_id")
+        return 2
+    scratch = os.path.realpath(a.scratch)
+    src = os.path.abspath(a.file)
+    # the file must be below the scratch dir, with no link on the way: its
+    # real path is its plain path, and both are below the real scratch dir
+    if (os.path.realpath(src) != src
+            or not src.startswith(scratch.rstrip("/") + "/")):
+        print(f"FLAKE_NOTE_REFUSED:{label}:file_outside_scratch (the file must be a plain "
+              f"file below {a.scratch})")
+        return 3
+    try:
+        body = _read_bounded(src, "file").decode("utf-8")
+    except NoteError as exc:
+        print(f"FLAKE_NOTE_REFUSED:{label}:{exc}")
+        return 3
+    row = _runindex().describe(a.run)
+    if row is None or epic_of(row) != a.epic:
+        print(f"FLAKE_NOTE_REFUSED:{label}:unknown_run (no owner run {a.run} of the epic on this host)")
+        return 3
+    name = f"flake-{a.epic}-{a.run}.md"
+    try:
+        dfd = _open_dir_chain(a.memory, FLAKE_NOTE_DIR, make=True)
+    except OSError:
+        print(f"FLAKE_NOTE_REFUSED:{label}:memory_dir_unusable ({a.memory}: not a plain "
+              "directory, or a link on the way)")
+        return 3
+    try:
+        try:
+            os.lstat(name, dir_fd=dfd)
+            print(f"FLAKE_NOTE_REFUSED:{label}:exists ({'/'.join(FLAKE_NOTE_DIR)}/{name})")
+            return 3
+        except FileNotFoundError:
+            pass
+        data = flake_note_text(a.epic, a.run, body).encode("utf-8")
+        tmp = f".{name}.tmp"
+        try:
+            os.unlink(tmp, dir_fd=dfd)
+        except FileNotFoundError:
+            pass
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+        try:
+            os.write(fd, data)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    finally:
+        os.close(dfd)
+    print(f"FLAKE_NOTE:{label}:{a.run}:{'/'.join(FLAKE_NOTE_DIR)}/{name}")
+    return 0
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="retry_rule.py")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -696,9 +814,16 @@ def main(argv=None):
     w = sub.add_parser("wait")
     w.add_argument("--epic", type=int, required=True)
     w.add_argument("--fix", type=int, required=True)
+    fn = sub.add_parser("flake-note")
+    fn.add_argument("--epic", type=int, required=True)
+    fn.add_argument("--run", required=True)
+    fn.add_argument("--file", required=True)
+    fn.add_argument("--scratch", required=True)
+    fn.add_argument("--memory", required=True)
     a = ap.parse_args(argv)
     return {"check": cmd_check, "read-text": cmd_read_text, "last-failed": cmd_last_failed,
-            "failure": cmd_failure, "escalate": cmd_escalate, "wait": cmd_wait}[a.cmd](a)
+            "failure": cmd_failure, "escalate": cmd_escalate, "wait": cmd_wait,
+            "flake-note": cmd_flake_note}[a.cmd](a)
 
 
 if __name__ == "__main__":

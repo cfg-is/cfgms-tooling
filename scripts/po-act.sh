@@ -57,6 +57,14 @@
 #                                   RETRY_WAIT:epic-<N>:fix-<M>:<run_id> (exit 0),
 #                                   RETRY_WAIT_REFUSED:epic-<N>:<why> (exit 2 usage, 3 no_failed_run,
 #                                   escalated or run_dir_missing)
+#   flake-note --epic <N> --run <RUN_ID> --file <PATH>
+#                                   Orc records a flake retry in the shared notes: copies PATH (a
+#                                   plain file below <checkout>/.pipeline-scratch/orc/, no link on
+#                                   the way, at most 16 KiB UTF-8) to
+#                                   <notes folder>/areas/shared/memory/flake-<N>-<RUN_ID>.md after
+#                                   the owner-note header (author orc). notes-sync saves it.
+#                                   FLAKE_NOTE:epic-<N>:<RUN_ID>:<path> (exit 0),
+#                                   FLAKE_NOTE_REFUSED:epic-<N>:<why> (exit 2 usage, 3 refused)
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -1750,10 +1758,12 @@ case "$cmd" in
           exit 3
         fi
         if [[ -z "$epic_retry_kind" ]]; then
-          # No --retry: after a FAILED run on this host the start must be a
-          # person's (the item at Ready, or --person-start); else a bare
-          # dispatch would be a plain retry with no limit. A status that
-          # cannot be read is not Ready.
+          # No --retry: while the epic's history window on this host is open
+          # (a FAILED run or a retry run since the last person's start) the
+          # start must be a person's (the item at Ready, or --person-start);
+          # else a bare dispatch would be a plain retry with no limit. A run
+          # index that cannot be read is UNKNOWN (fails closed), and a status
+          # that cannot be read is not Ready.
           epic_last=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" last-failed --epic "$epic" 2>/dev/null || echo "UNKNOWN")
           if [[ "$epic_last" != NONE ]]; then
             if [[ -n "$epic_person" ]]; then
@@ -1765,7 +1775,7 @@ except Exception: print('')" 2>/dev/null || true)
               if [[ "$epic_status" == Ready ]]; then
                 epic_retry=(--person-start ready)
               else
-                echo "DISPATCH_REFUSED:${epic_label}:retry_flag_required (this host's last owner run of the epic ended FAILED (${epic_last#FAILED:}) and the item is at ${epic_status:-an unknown status}, not Ready: orc uses --retry flake|diagnosed after a diagnosis; a person's start uses --person-start)"
+                echo "DISPATCH_REFUSED:${epic_label}:retry_flag_required (the epic's retry history on this host is open (${epic_last}) and the item is at ${epic_status:-an unknown status}, not Ready: orc uses --retry flake|diagnosed after a diagnosis; a person's start uses --person-start)"
                 exit 3
               fi
             fi
@@ -2954,6 +2964,33 @@ except OSError as e:
     [[ "$rw_epic" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: retry-wait needs --epic <N> (a number)"; exit 2; }
     [[ "$rw_fix" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: retry-wait needs --fix <M> (the fix issue number)"; exit 2; }
     CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" wait --epic "$rw_epic" --fix "$rw_fix"
+    ;;
+
+  flake-note)
+    # Usage: po-act.sh flake-note --epic <N> --run <RUN_ID> --file <PATH>
+    # (fsm/retry_rule.py flake-note; canon 2026-12-05-retry-with-a-reason-not-by-count)
+    fl_epic="" fl_run="" fl_file=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --epic|--run|--file)
+          [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
+          case "$1" in
+            --epic) fl_epic="$2" ;;
+            --run) fl_run="$2" ;;
+            --file) fl_file="$2" ;;
+          esac
+          shift 2 ;;
+        *) echo "ERROR: flake-note --epic <N> --run <RUN_ID> --file <PATH>: unknown argument"; exit 2 ;;
+      esac
+    done
+    [[ "$fl_epic" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: flake-note needs --epic <N> (a number)"; exit 2; }
+    [[ "$fl_run" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "ERROR: flake-note needs --run <RUN_ID>"; exit 2; }
+    [[ -n "$fl_file" ]] || { echo "ERROR: flake-note needs --file <PATH>"; exit 2; }
+    [[ "$fl_file" == /* ]] || fl_file="$(pwd)/${fl_file}"
+    fl_memory="$(_host_clone_dir memory)"
+    CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" flake-note --epic "$fl_epic" \
+      "--run=${fl_run}" "--file=${fl_file}" "--scratch=${REPO_ROOT}/.pipeline-scratch/orc" \
+      "--memory=${fl_memory}"
     ;;
 
   block)

@@ -388,6 +388,30 @@ t9_out=$(run_epic_keep 555 --item-id PVTI_other --person-start) || t9_rc=$?
 check_eq "T9r: --person-start after FAILED exits 0" "$t9_rc" "0"
 check_contains "T9r: --person-start is recorded" "$(cat "${SANDBOX}/supervisor.log")" "--person-start flag"
 check_not_contains "T9r: a person's start has no retry record" "$(cat "${SANDBOX}/supervisor.log")" "--retry-kind"
+# The window ends only at a person's start: a bare run after a flake retry
+# that did not end FAILED (lease_lost) keeps it open.
+fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other) || t9_rc=$?
+check_eq "T9r: a bare dispatch after a retry that did not end FAILED exits 3" "$t9_rc" "3"
+check_contains "T9r: open window: retry_flag_required" "$t9_out" \
+  "DISPATCH_REFUSED:epic-555:retry_flag_required (the epic's retry history on this host is open (OPEN:epic-555-b)"
+check_eq "T9r: open window: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# A run index that cannot be read fails closed: no bare start.
+fresh_runs; plant_run epic-555-a 555 300 report
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other) || t9_rc=$?
+check_eq "T9r: a clean history: a bare dispatch at Blocked exits 0" "$t9_rc" "0"
+check_not_contains "T9r: a clean history: no person's start recorded" "$(cat "${SANDBOX}/supervisor.log")" \
+  "--person-start"
+: > "${SANDBOX}/runs-file"
+t9_rc=0
+t9_out=$(CFGMS_FSM_RUNS_DIR="${SANDBOX}/runs-file" run_epic_keep 555 --item-id PVTI_other) || t9_rc=$?
+check_eq "T9r: an unreadable run index: a bare dispatch at Blocked exits 3" "$t9_rc" "3"
+check_contains "T9r: an unreadable run index fails closed" "$t9_out" \
+  "DISPATCH_REFUSED:epic-555:retry_flag_required (the epic's retry history on this host is open (UNKNOWN)"
+check_eq "T9r: unreadable run index: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+rm -f "${SANDBOX}/runs-file"
 printf 'Ready\n' > "${SANDBOX}/board-status"
 
 fresh_runs
@@ -520,6 +544,47 @@ t9_rc=0
 t9_out=$(poact_plain escalate --epic 555 --reason out_of_scope --detail "the fix is in another epic's area") || t9_rc=$?
 check_eq "T9s: no FAILED run -> exits 3" "$t9_rc" "3"
 check_contains "T9s: no_failed_run" "$t9_out" "ESCALATE_REFUSED:epic-555:no_failed_run"
+
+printf '\n== T9f: flake-note copies the flake note of orc into the shared notes ==\n'
+# po-act.sh's checkout is the stand-in repo (CFGMS_TEST_REPO_ROOT, in the sandbox)
+FL_SCRATCH="${CFGMS_TEST_REPO_ROOT}/.pipeline-scratch/orc"
+mkdir -p "$FL_SCRATCH" "${SANDBOX}/memory"
+fresh_runs
+plant_run epic-555-a 555 100 failed
+printf 'A registry timeout in the image pull, with no code signal.\n' > "${FL_SCRATCH}/flake.md"
+fl_note() { CFGMS_MEMORY_DIR="${SANDBOX}/memory" poact_plain flake-note "$@"; }
+t9_rc=0
+t9_out=$(fl_note --epic 555 --run epic-555-a --file "${FL_SCRATCH}/flake.md") || t9_rc=$?
+check_eq "T9f: exits 0" "$t9_rc" "0"
+check_eq "T9f: FLAKE_NOTE names the note" "$t9_out" "FLAKE_NOTE:epic-555:epic-555-a:areas/shared/memory/flake-555-epic-555-a.md"
+fl_text="$(cat "${SANDBOX}/memory/areas/shared/memory/flake-555-epic-555-a.md")"
+check_contains "T9f: the owner-note header" "$fl_text" $'area: shared\nauthor: orc\ndate: '
+check_contains "T9f: the text of orc" "$fl_text" "A registry timeout in the image pull"
+t9_rc=0
+t9_out=$(fl_note --epic 555 --run epic-555-a --file "${FL_SCRATCH}/flake.md") || t9_rc=$?
+check_eq "T9f: a second note for the same run exits 3" "${t9_rc}:${t9_out%% (*}" "3:FLAKE_NOTE_REFUSED:epic-555:exists"
+printf 'a note outside the scratch folder of orc\n' > "${SANDBOX}/outside.md"
+ln -s "${SANDBOX}/outside.md" "${FL_SCRATCH}/link.md"
+for f in "${SANDBOX}/outside.md" "${FL_SCRATCH}/link.md" "${FL_SCRATCH}/../../../outside.md"; do
+  t9_rc=0
+  t9_out=$(fl_note --epic 555 --run epic-555-b --file "$f") || t9_rc=$?
+  check_eq "T9f: refused outside the scratch folder (${f##*/})" "${t9_rc}:${t9_out%% (*}" \
+    "3:FLAKE_NOTE_REFUSED:epic-555:file_outside_scratch"
+done
+head -c 17000 /dev/zero | tr '\0' 'x' > "${FL_SCRATCH}/big.md"
+t9_rc=0
+t9_out=$(fl_note --epic 555 --run epic-555-a --file "${FL_SCRATCH}/big.md") || t9_rc=$?
+check_eq "T9f: a big file is refused" "${t9_rc}:${t9_out}" "3:FLAKE_NOTE_REFUSED:epic-555:file_too_large"
+t9_rc=0
+t9_out=$(fl_note --epic 555 --run epic-777-a --file "${FL_SCRATCH}/flake.md") || t9_rc=$?
+check_eq "T9f: a run that is not the epic's is refused" "${t9_rc}:${t9_out%% (*}" "3:FLAKE_NOTE_REFUSED:epic-555:unknown_run"
+for bad in "--epic 555 --run epic-555-a" "--epic x --run epic-555-a --file f" "--epic 555 --run ../x --file f" \
+           "--epic 555 --run epic-555-a --file f --bogus"; do
+  t9_rc=0
+  # shellcheck disable=SC2086
+  t9_out=$(fl_note $bad) || t9_rc=$?
+  check_eq "T9f: usage error (${bad}) exits 2" "$t9_rc" "2"
+done
 
 printf '\n== T9t: run-failure prints the failure, read-only and bounded ==\n'
 fresh_runs

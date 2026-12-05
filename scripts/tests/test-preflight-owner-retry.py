@@ -351,6 +351,47 @@ class RetryUnit(unittest.TestCase):
         self.assertEqual(rec["reason"], "failed_needs_diagnosis")
         self.assertNotIn("waited_for_fix", rec)
 
+    def test_a_released_wait_says_how_the_fix_closed(self):
+        """Only `completed` (closed as completed, closed by a merged PR) lets
+        orc name "fix #M merged" as the change."""
+        self.mk("epic-7-a", 7, FAILED)
+        self.wait("epic-7-a", 5)
+        cases = [
+            ("CLOSED", {"state_reason": "COMPLETED", "closed_by_merged_pr": [9]}, "completed"),
+            ("CLOSED", {"state_reason": "COMPLETED", "closed_by_merged_pr": []}, "completed_no_merged_pr"),
+            ("CLOSED", {"state_reason": "NOT_PLANNED", "closed_by_merged_pr": []}, "not_planned"),
+            ("CLOSED", {"state_reason": "DUPLICATE", "closed_by_merged_pr": []}, "duplicate"),
+            ("CLOSED", {"state": "CLOSED"}, "unknown"),
+            ("CLOSED", None, "unknown"),
+            ("MERGED", None, "completed"),
+        ]
+        for state, record, want in cases:
+            records = {5: dict(record, number=5)} if record is not None else {}
+            rec = self.one([7], _board(blocked=[7]), fix_states={5: state}, fix_records=records)
+            self.assertEqual((rec["reason"], rec["waited_for_fix"], rec["waited_for_fix_state"]),
+                             ("failed_needs_diagnosis", 5, want), (state, record))
+
+    def test_the_issue_batch_reads_how_an_issue_closed(self):
+        """stateReason and the closing PRs come with the issue batch (no call
+        of their own); a node without them gives no closure fields."""
+        seen = []
+
+        def fake(query):
+            seen.append(query)
+            return {"data": {"repository": {
+                "i5": {"number": 5, "title": "fix", "body": "", "state": "CLOSED", "labels": {"nodes": []},
+                       "stateReason": "COMPLETED", "closedByPullRequestsReferences": {
+                           "nodes": [{"number": 9, "merged": True}, {"number": 8, "merged": False}]}},
+                "i6": {"number": 6, "title": "old", "body": "", "state": "CLOSED", "labels": {"nodes": []}},
+                "p5": None, "p6": None}}}
+        self.pf.gh_graphql_tolerant = fake
+        got = self.pf.gh_graphql_issues_batch([5, 6])
+        self.assertEqual(len(seen), 1)
+        self.assertIn("stateReason closedByPullRequestsReferences(first: 10, includeClosedPrs: true)", seen[0])
+        self.assertEqual((got[5]["state_reason"], got[5]["closed_by_merged_pr"]), ("COMPLETED", [9]))
+        self.assertNotIn("state_reason", got[6])
+        self.assertEqual(self.pf.fix_closure_state("CLOSED", got[6]), "unknown")
+
     def test_retry_wait_fix_numbers(self):
         self.mk("epic-7-a", 7, FAILED)
         self.mk("epic-8-a", 8, FAILED)
@@ -687,6 +728,114 @@ class RetryRuleUnit(unittest.TestCase):
                 os.environ.pop("CFGMS_FSM_RUNS_DIR", None)
             else:
                 os.environ["CFGMS_FSM_RUNS_DIR"] = old
+
+    @contextlib.contextmanager
+    def runs_env(self, path=None):
+        old = os.environ.get("CFGMS_FSM_RUNS_DIR")
+        os.environ["CFGMS_FSM_RUNS_DIR"] = str(path or self.base)
+        try:
+            yield
+        finally:
+            if old is None:
+                os.environ.pop("CFGMS_FSM_RUNS_DIR", None)
+            else:
+                os.environ["CFGMS_FSM_RUNS_DIR"] = old
+
+    def out(self, argv):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = retry_rule.main(argv)
+        return rc, buf.getvalue().strip()
+
+    def test_a_bare_run_after_a_lease_lost_retry_does_not_reset_the_flake(self):
+        """The window ends only at a person's start: a run with no retry and
+        no person_start (a bare start after a retry that ended lease_lost)
+        does not make the flake retry available again."""
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        _write_run(self.base, "epic-7-b", 7, OWNER + [("OWNER", "lease_lost", "FAILED", "lease_lost")],
+                   created=2, params=_flake_params(7, self.root))
+        _write_run(self.base, "epic-7-c", 7, FAILED, created=3)
+        self.assertEqual(self.check("flake")[0], "flake_retry_used")
+        st = retry_rule.state_for(retry_rule.epic_histories(self.rows())[7])
+        self.assertEqual((st["failed_runs"], [h["run_id"] for h in st["retry_history"]],
+                          st["flake_retry_available"]),
+                         (["epic-7-c", "epic-7-a"], ["epic-7-b"], False))
+        _write_run(self.base, "epic-7-d", 7, FAILED, created=4, params=_person_params(7, self.root))
+        self.assertEqual(self.check("flake"), (None, "epic-7-d", ""))
+
+    def test_an_abandoned_retry_keeps_the_window_open(self):
+        rows = [{"run_id": "a", "status": "done", "state": "FAILED", "reason": "owner_error"},
+                {"run_id": "b", "status": "abandoned", "state": "OWNER", "reason": "",
+                 "retry": {"kind": "flake"}}]
+        self.assertTrue(retry_rule.window_open(rows))
+        self.assertIsNone(retry_rule.state_for(rows))
+        self.assertFalse(retry_rule.window_open(rows + [
+            {"run_id": "c", "status": "done", "state": "REPORT", "person_start": "ready"}]))
+        self.assertFalse(retry_rule.window_open(
+            [{"run_id": "a", "status": "done", "state": "REPORT", "reason": ""}]))
+
+    def test_last_failed_says_open_after_an_unfinished_retry_and_fails_closed(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        with self.runs_env():
+            self.assertEqual(self.out(["last-failed", "--epic", "7"]), (0, "FAILED:epic-7-a"))
+            _write_run(self.base, "epic-7-b", 7, OWNER + [("OWNER", "lease_lost", "FAILED", "lease_lost")],
+                       created=2, params=_flake_params(7, self.root))
+            self.assertEqual(self.out(["last-failed", "--epic", "7"]), (0, "OPEN:epic-7-b"))
+            self.assertEqual(self.out(["last-failed", "--epic", "8"]), (0, "NONE"))
+        not_a_dir = self.root / "runs-file"
+        not_a_dir.write_text("x")
+        with self.runs_env(not_a_dir):
+            with self.assertRaises(OSError):            # the exit is not 0: po-act.sh fails closed
+                self.out(["last-failed", "--epic", "7"])
+
+    def flake_setup(self):
+        _write_run(self.base, "epic-7-a", 7, FAILED, created=1)
+        scratch = self.root / "checkout" / ".pipeline-scratch" / "orc"
+        scratch.mkdir(parents=True)
+        memory = self.root / "memory"
+        memory.mkdir()
+        f = scratch / "retry-7-epic-7-a-flake.md"
+        f.write_text("A registry timeout in the image pull, with no code signal.\n")
+        return scratch, memory, f
+
+    def flake(self, scratch, memory, f, run="epic-7-a", epic="7"):
+        with self.runs_env():
+            return self.out(["flake-note", "--epic", epic, "--run", run, "--file", str(f),
+                             "--scratch", str(scratch), "--memory", str(memory)])
+
+    def test_flake_note_copies_the_file_with_the_owner_header(self):
+        scratch, memory, f = self.flake_setup()
+        rc, line = self.flake(scratch, memory, f)
+        self.assertEqual((rc, line), (0, "FLAKE_NOTE:epic-7:epic-7-a:areas/shared/memory/flake-7-epic-7-a.md"))
+        text = (memory / "areas/shared/memory/flake-7-epic-7-a.md").read_text()
+        head = text.splitlines()[:6]
+        self.assertEqual([h.split(":")[0] for h in head],
+                         ["area", "author", "date", "commit", "replaces", "expires"])
+        self.assertEqual(head[1], "author: orc")
+        self.assertIn("A registry timeout in the image pull", text)
+        self.assertEqual(self.flake(scratch, memory, f)[0], 3)                # exists: no overwrite
+
+    def test_flake_note_refuses_links_outside_paths_big_files_and_unknown_runs(self):
+        scratch, memory, f = self.flake_setup()
+        outside = self.root / "outside.md"
+        outside.write_text("a note outside the scratch folder of orc\n")
+        link = scratch / "link.md"
+        link.symlink_to(outside)
+        big = scratch / "big.md"
+        big.write_text("x " * 9000)
+        dotdot = scratch / ".." / ".." / ".." / "outside.md"
+        for path, why in ((outside, "file_outside_scratch"), (link, "file_outside_scratch"),
+                          (dotdot, "file_outside_scratch"), (big, "file_too_large")):
+            rc, line = self.flake(scratch, memory, path)
+            self.assertEqual(rc, 3, path)
+            self.assertIn(why, line)
+        self.assertIn("unknown_run", self.flake(scratch, memory, f, run="epic-8-a")[1])
+        self.assertIn("unknown_run", self.flake(scratch, memory, f, epic="8")[1])
+        self.assertEqual(self.flake(scratch, memory, f, run="../x")[0], 2)
+        # a link on the way into the notes folder is refused
+        (memory / "areas").symlink_to(self.root)
+        self.assertIn("memory_dir_unusable", self.flake(scratch, memory, f)[1])
+        self.assertFalse((self.root / "shared").exists())
 
     def test_the_supervisor_refuses_a_note_whose_hash_is_not_the_checked_one(self):
         base = ["run", "epic", "7", "--lease-key", "epic-7", "--lease-handoff", "--detach",

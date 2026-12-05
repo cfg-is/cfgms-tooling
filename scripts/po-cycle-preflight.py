@@ -1012,7 +1012,9 @@ def gh_graphql_issues_batch(numbers):
             alias_lines.append(
                 f'    i{n}: issue(number: {n}) '
                 f'{{ number title body state labels(first: 20) {{ nodes {{ name }} }} '
-                f'parent {{ number }} subIssuesSummary {{ total }} }}'
+                f'parent {{ number }} subIssuesSummary {{ total }} stateReason '
+                f'closedByPullRequestsReferences(first: 10, includeClosedPrs: true) '
+                f'{{ nodes {{ number merged }} }} }}'
             )
             alias_lines.append(
                 f'    p{n}: pullRequest(number: {n}) '
@@ -1049,6 +1051,14 @@ def gh_graphql_issues_batch(numbers):
                 parent = (node.get("parent") or {}).get("number")
                 normalized["parent_info"] = {"parent": parent if isinstance(parent, int) else None,
                                              "sub_issues_total": total}
+            # How an issue was closed (waited_for_fix_state): its state reason
+            # and whether a merged PR closed it; only when both came back.
+            refs = node.get("closedByPullRequestsReferences")
+            if key[0] == "i" and "stateReason" in node and isinstance(refs, dict):
+                normalized["state_reason"] = node.get("stateReason")
+                normalized["closed_by_merged_pr"] = [
+                    pr.get("number") for pr in (refs.get("nodes") or [])
+                    if isinstance(pr, dict) and pr.get("merged") is True]
             # Prefer pullRequest (state=MERGED is more specific than CLOSED).
             if key[0] == "p" or n not in out:
                 out[n] = normalized
@@ -2153,7 +2163,7 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
                                         limit=None, free_slots=None, dependency_holds=None,
                                         file_overlaps=None, capacity_detail=None,
                                         retry_states=None, develop_fix=None, fix_states=None,
-                                        host=None):
+                                        fix_records=None, host=None):
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates; and the Ready private drafts of
@@ -2215,7 +2225,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       state, as dep_states; a missing number is UNKNOWN). The entry has
       `fix_state`. No start slot. When the fix issue is CLOSED the entry
       goes on (to `failed_needs_diagnosis` where a start would be) with
-      `waited_for_fix` and `fix_state`.
+      `waited_for_fix`, `fix_state` and `waited_for_fix_state`
+      (fix_closure_state, from `fix_records`: number -> issue record).
     - hold `dependency_cycle`, `dependency_open` or `dependency_unknown`: the
       `## Dependencies` of the issue hold it (owner_dependency_hold, the
       same decision as the story dispatch). The entry also has `blocked_by`
@@ -2345,7 +2356,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
                        command=(f"po-act.sh dispatch --draft {item_id}" if draft
                                 else f"po-act.sh dispatch --epic {n} --item-id {item_id}"))
         recs.append(rec)
-    _mark_retry_and_fix(recs, retrying, retry_states, develop_fix if develop_broken else None)
+    _mark_retry_and_fix(recs, retrying, retry_states, develop_fix if develop_broken else None,
+                        fix_states, fix_records)
     return recs
 
 
@@ -2359,20 +2371,46 @@ def _retry_fields(st):
             "failure": dict(st["failure"])}
 
 
-def _mark_retry_and_fix(recs, retrying, retry_states, develop_fix):
+def fix_closure_state(state, record):
+    """How the fix issue that orc waited for was closed:
+    - "completed": closed as completed, and a merged PR closed it (or the
+      number is a merged PR);
+    - "completed_no_merged_pr": closed as completed, no merged PR closed it;
+    - "not_planned" or "duplicate": closed without a fix;
+    - "unknown": the state reason or the closing PRs were not read.
+    Only "completed" lets orc name "fix #M merged" as the change."""
+    if state == "MERGED":
+        return "completed"
+    rec = record or {}
+    reason = rec.get("state_reason")
+    if state != "CLOSED" or "closed_by_merged_pr" not in rec or not reason:
+        return "unknown"
+    if reason == "COMPLETED":
+        return "completed" if rec.get("closed_by_merged_pr") else "completed_no_merged_pr"
+    if reason in ("NOT_PLANNED", "DUPLICATE"):
+        return reason.lower()
+    return "unknown"
+
+
+def _mark_retry_and_fix(recs, retrying, retry_states, develop_fix, fix_states=None,
+                        fix_records=None):
     """A FAILED run that waits for orc's diagnosis (`retrying`): the
     _retry_fields (compute_owner_start_recommendations gave it action
     `diagnose` where a start would be; it never starts by itself), and
-    `waited_for_fix` / `fix_state` when its fix issue is closed. The fix
-    issue for a broken develop (`develop_fix`): `develop_fix: true`."""
+    `waited_for_fix` / `waited_for_fix_state` (fix_closure_state) when its
+    fix issue is closed. The fix issue for a broken develop (`develop_fix`):
+    `develop_fix: true`."""
     fix_num = (develop_fix or {}).get("number")
     for rec in recs:
         n = rec.get("number")
         if n in retrying:
             st = retry_states[n]
             fields = _retry_fields(st)
-            if st.get("waiting_for_fix") and rec.get("reason") != "waiting_for_fix":
-                fields["waited_for_fix"] = st["waiting_for_fix"]
+            fix = st.get("waiting_for_fix")
+            if fix and rec.get("reason") != "waiting_for_fix":
+                fields["waited_for_fix"] = fix
+                fields["waited_for_fix_state"] = fix_closure_state(
+                    (fix_states or {}).get(fix), (fix_records or {}).get(fix))
             rec.update(fields)
         if fix_num is not None and n == fix_num:
             rec["develop_fix"] = True
@@ -2513,6 +2551,7 @@ def apply_owner_epics(out, code_health, degraded_reasons, ready_parsed=None, prs
         develop_broken=develop_broken, develop_fix=out["develop_broken_fix"],
         retry_states=retry_states,
         fix_states=dependencies[0],
+        fix_records=dependencies[2] if len(dependencies) > 2 else None,
         holders_unknown=holders_unknown,
         limit=limit,
         free_slots=capacity_free_slots(out.get("capacity")),
