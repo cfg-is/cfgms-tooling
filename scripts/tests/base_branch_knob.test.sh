@@ -184,7 +184,7 @@ chmod +x "$TMP/bin/git"
 : > "$TMP/git.log"
 for t in tick-fast tick-slow; do
   run main env PIPELINE_WATCH_CONTAINERS_CMD=true PIPELINE_WATCH_FSM_CMD=true \
-    PIPELINE_WATCH_BOARD_CMD=true PIPELINE_WATCH_REASON_CMD=true PIPELINE_WATCH_PRSTATE_CMD=true \
+    PIPELINE_WATCH_BOARD_CMD=true PIPELINE_WATCH_REASON_CMD=true PIPELINE_WATCH_PRSTATE_CMD=true PIPELINE_WATCH_VALIDATORS_CMD=true \
     bash "$SCRIPTS/pipeline-watch.sh" "$t"
   cat "$GH_LOG" >> "$TMP/gh-watch.log"
 done
