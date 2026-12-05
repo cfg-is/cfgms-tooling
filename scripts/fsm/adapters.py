@@ -175,15 +175,18 @@ def rollup_state(rollup, gate=None):
     """The check state of a commit for the LANDING watcher. While the
     validator gate is off (validatorgate.live), the `validator` commit status
     does not count: GitHub's own rollup state does count it, so the state is
-    computed from the contexts. Gate live, or contexts not read to the end:
-    GitHub's state."""
+    computed from the contexts. Gate live, or no contexts: GitHub's state.
+    Gate off and contexts not read to the end (pr_signals pages through
+    them first): FAILURE only for a seen failure of another check, else
+    PENDING, never GitHub's state."""
     import validatorgate
     state = str((rollup or {}).get("state", "")).upper()
     gate = validatorgate.live() if gate is None else gate
     ctx = (rollup or {}).get("contexts") or {}
     nodes = ctx.get("nodes") or []
-    if gate or not nodes or (ctx.get("pageInfo") or {}).get("hasNextPage"):
+    if gate or not nodes:
         return state
+    partial = bool((ctx.get("pageInfo") or {}).get("hasNextPage"))
     failed = pending = False
     for n in nodes:
         if not isinstance(n, dict):
@@ -201,7 +204,7 @@ def rollup_state(rollup, gate=None):
             failed = True
         elif v in ("PENDING", "EXPECTED", ""):
             pending = True
-    return "FAILURE" if failed else "PENDING" if pending else "SUCCESS"
+    return "FAILURE" if failed else "PENDING" if pending or partial else "SUCCESS"
 
 
 class GhCLI:
@@ -275,11 +278,62 @@ class GhCLI:
         "query($owner:String!,$repo:String!,$n:Int!){repository(owner:$owner,name:$repo){"
         "pullRequest(number:$n){state headRefOid isInMergeQueue mergeable "
         "commits(last:1){nodes{commit{oid statusCheckRollup{state "
-        "contexts(first:100){pageInfo{hasNextPage} nodes{__typename "
+        "contexts(first:100){pageInfo{hasNextPage endCursor} nodes{__typename "
         "... on StatusContext{context state} ... on CheckRun{name status conclusion}}}}}}} "
         "comments(last:30){nodes{createdAt body author{login}}} "
         "timelineItems(itemTypes:[REMOVED_FROM_MERGE_QUEUE_EVENT],last:1){nodes{"
         "... on RemovedFromMergeQueueEvent{createdAt reason}}}}}}")
+
+    _CONTEXTS_PAGE_QUERY = (
+        "query($owner:String!,$repo:String!,$oid:GitObjectID!,$cursor:String!){"
+        "repository(owner:$owner,name:$repo){object(oid:$oid){... on Commit{statusCheckRollup{"
+        "contexts(first:100,after:$cursor){pageInfo{hasNextPage endCursor} nodes{__typename "
+        "... on StatusContext{context state} ... on CheckRun{name status conclusion}}}}}}}}")
+    CONTEXT_PAGES_MAX = 10
+
+    def _all_contexts(self, rollup, oid):
+        """The rollup with every context page read, following
+        contexts(after:) by the commit oid, at most CONTEXT_PAGES_MAX more
+        pages. A page that cannot be read leaves hasNextPage true, and
+        rollup_state then scores it without GitHub's state."""
+        ctx = (rollup or {}).get("contexts") or {}
+        info = ctx.get("pageInfo") or {}
+        if not info.get("hasNextPage") or not oid:
+            return rollup
+        nodes = list(ctx.get("nodes") or [])
+        cursor, more = info.get("endCursor"), True
+        owner, _, repo = self.repo.partition("/")
+        for _ in range(self.CONTEXT_PAGES_MAX):
+            if not cursor:
+                break
+            proc = self._gh(["api", "graphql", "-f", f"query={self._CONTEXTS_PAGE_QUERY}",
+                             "-F", f"owner={owner}", "-F", f"repo={repo}", "-f", f"oid={oid}",
+                             "-f", f"cursor={cursor}"], check=False)
+            if proc.returncode != 0:
+                break
+            try:
+                page = json.loads(proc.stdout.decode())["data"]["repository"]["object"][
+                    "statusCheckRollup"]["contexts"]
+                page_nodes = page["nodes"]
+                info = page.get("pageInfo") or {}
+            except (ValueError, KeyError, TypeError):
+                break
+            if not isinstance(page_nodes, list):
+                break
+            nodes.extend(page_nodes)
+            if not info.get("hasNextPage"):
+                more = False
+                break
+            cursor = info.get("endCursor")
+        return dict(rollup, contexts={"nodes": nodes, "pageInfo": {"hasNextPage": more}})
+
+    def _signals_rollup(self, commit):
+        import validatorgate
+        rollup = commit.get("statusCheckRollup") or {}
+        gate = validatorgate.live()
+        if not gate:
+            rollup = self._all_contexts(rollup, commit.get("oid"))
+        return rollup_state(rollup, gate)
 
     def pr_signals(self, number):
         """One read of what the LANDING watcher needs (landing.signal), or
@@ -297,7 +351,7 @@ class GhCLI:
             return {
                 "state": str(pr.get("state", "")).upper(),
                 "head": str(pr.get("headRefOid", "")),
-                "rollup": rollup_state(commit.get("statusCheckRollup") or {})
+                "rollup": self._signals_rollup(commit)
                 if commit.get("oid") == pr.get("headRefOid") else "",
                 "mergeable": str(pr.get("mergeable") or "").upper(),
                 "in_queue": bool(pr.get("isInMergeQueue")),

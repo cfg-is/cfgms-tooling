@@ -776,8 +776,8 @@ the host under `~/.cache/cfgms-validator/logs/`.
 - The `/orc` preflight lists `validate_head` and `validate_develop` in
   `validator_recommendations`. An FSM publish posts `success` on the head it
   validated, so a slice needs no second run.
-- The gate is the host file `~/.config/cfgms/validator-gate` (first word
-  `on`; `CFGMS_VALIDATOR_GATE=1|0` overrides). Live, the status counts: in the
+- The gate is the host file `~/.config/cfgms/validator-gate` (first word of
+  the first non-blank line `on`; `CFGMS_VALIDATOR_GATE=1|0` overrides). Live, the status counts: in the
   CI verdict, in the slice LANDING signal, in `po-act.sh enqueue` (refused
   without `validator` = success on the head) and in the broken-develop check.
   Off (the default) it is reported only.

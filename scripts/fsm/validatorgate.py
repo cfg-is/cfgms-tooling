@@ -2,8 +2,8 @@
 """validatorgate: whether the PR validator gate is live (DESIGN.md §7.1).
 
 One host file holds the switch: CFGMS_VALIDATOR_GATE_FILE, default
-~/.config/cfgms/validator-gate. Its first word `1`, `on` or `live` turns the
-gate on; anything else, or no file, leaves it off. The environment variable
+~/.config/cfgms/validator-gate. The first word of its first non-blank line,
+`1`, `on` or `live`, turns the gate on; anything else, or no file, leaves it off. The environment variable
 CFGMS_VALIDATOR_GATE=1 or =0 overrides the file. scripts/lib/validator-gate.sh
 reads the same file the same way for the shell scripts (po-act.sh,
 pipeline-watch.sh).
@@ -27,7 +27,11 @@ def live():
     if env in ("1", "0"):
         return env == "1"
     try:
-        words = gate_file().read_text(encoding="utf-8", errors="replace").split()
+        text = gate_file().read_text(encoding="utf-8", errors="replace")
     except OSError:
         return False
-    return bool(words) and words[0].lower() in ON_WORDS
+    for line in text.splitlines():
+        words = line.split()
+        if words:
+            return words[0].lower() in ON_WORDS
+    return False

@@ -311,13 +311,18 @@ a verdict, not only FSM slices:
   `~/.cache/cfgms-validator/verdicts.json`; passes only.
 - Capacity: the host capacity gate, then at most `CFGMS_PR_VALIDATE_MAX`
   (default 1) live PR and base-branch runs. A live run is a running
-  validator container or an owner record (`owners/<target>.json`) whose
-  process is alive and which started within the lease TTL, so a run counts
-  before its container starts. The check, the lease and the owner record are
-  one step under the host lock `capacity.lock`.
+  validator container or a live owner record (`owners/<target>.json`): a
+  token, started within the lease TTL, and its pid alive, or no pid yet and
+  started under 10 minutes ago. So a run counts before its container starts.
+  `fsm/validatorowners.py` holds this rule for prvalidate and the preflight.
+  The check, the lease and the owner record are one step under the host lock
+  `capacity.lock`.
 - Host locks are tried without blocking for `CFGMS_PRV_LOCK_WAIT_SECS`
   (default 20 s), then `VALIDATE_DEFERRED:busy`. Fetches inside the lock
-  time out after 300 s (`fetch_failed`).
+  time out after 300 s (`fetch_failed`). The detached run waits up to an
+  hour for the repository lock and 10 minutes for the others; if a record
+  still cannot be written it logs that, and it still posts the verdict and
+  releases the lease.
 - Lease `val-pr-<N>`. A living run of the same head is left alone
   (`VALIDATE_DISPATCHED:<target>:<sha7> (already_running)`, nothing posted).
   This host's run of another head of the PR is taken over: its container is
@@ -326,10 +331,14 @@ a verdict, not only FSM slices:
 - A head the FSM publish marked (`heads/<sha>.json` `published_by_fsm`) is not
   run: `VALIDATE_CACHED:<target>:<sha7> (published_by_fsm)`, nothing posted,
   so no `pending` replaces the publish's success.
-- Refusals are recorded in `heads/<sha>.json` (`refused`) for the preflight.
+- Refusals are recorded in `heads/<sha>.json` (`refused`, and `refused_base`,
+  the PR's base branch) for the preflight.
 - The image check never rebuilds: a stale image prints `IMAGE_STALE` on stderr
-  and `VALIDATE_DEFERRED:image_stale`; the next agent launch rebuilds it. The
-  run uses the image id it read, not the tag.
+  and `VALIDATE_DEFERRED:image_stale` on stdout, and records `deferred` and
+  `deferred_since` (the first time) in `heads/<sha>.json`; the next agent
+  launch rebuilds it. The run uses the image id it read, not the tag.
+- A run that gets past every check clears `refused` and `deferred` of its
+  head.
 - Leftover clones, caches, job files and owner records of runs that are not
   alive and older than the lease TTL + 15 minutes are removed at each start.
 - The run is a detached host process. Container `cfg-validate-pr-<N>`,
@@ -372,8 +381,12 @@ Who starts it, and who reads the result:
     Not for drafts, queued PRs, unreleased external PRs (an untrusted
     Dependabot PR is external), heads marked `published_by_fsm`, or heads
     refused for a reason a later cycle cannot clear (anything but `draft`,
-    `external_unreleased`, `head_moved`). At most the free validate slots
-    (`CFGMS_PR_VALIDATE_MAX` less the live runs) per cycle.
+    `external_unreleased`, `head_moved`) while the PR's base is still the
+    one it was refused on. At most the free validate slots
+    (`CFGMS_PR_VALIDATE_MAX` less the live runs) per cycle; a PR whose own
+    run of an older head holds a slot takes that slot over and needs no
+    free one.
+  - A degraded line for a PR head deferred `image_stale` for over 2 hours.
   - `validate_develop {sha}`: the base-branch tip has no result yet (or an
     `error` with retries left, or a `running` record older than the lease
     TTL: its process died), no PR head waits, a slot is free, the capacity
@@ -384,8 +397,8 @@ Who starts it, and who reads the result:
   `container_exited name=cfg-validate-pr-<N>` when a validator container ends.
 
 The gate (default off, for the soak) is one host file,
-`~/.config/cfgms/validator-gate` (`CFGMS_VALIDATOR_GATE_FILE`): first word
-`1`, `on` or `live`. `CFGMS_VALIDATOR_GATE=1` or `=0` overrides it.
+`~/.config/cfgms/validator-gate` (`CFGMS_VALIDATOR_GATE_FILE`): the first
+word of its first non-blank line is `1`, `on` or `live`. `CFGMS_VALIDATOR_GATE=1` or `=0` overrides it.
 `fsm/validatorgate.py` and `lib/validator-gate.sh` read it the same way, for
 the preflight, the FSM, `po-act.sh` and the watcher.
 
@@ -399,7 +412,10 @@ the preflight, the FSM, `po-act.sh` and the watcher.
 - off: the status is reported (`validator_status`, `validator_recommendations`,
   a degraded reason for a failed tip) and changes no other decision. LANDING
   computes the check state from the rollup contexts without `validator`
-  (GitHub's own rollup state counts every status).
+  (GitHub's own rollup state counts every status). Over 100 contexts it
+  reads the next pages (`contexts(after:)`, up to 10 more); if it still
+  cannot read them all, the state is `FAILURE` for a seen failure of
+  another check and `PENDING` otherwise, never GitHub's state.
 
 ## 8. AGENT sessions
 
