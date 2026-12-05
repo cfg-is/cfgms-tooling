@@ -1055,7 +1055,35 @@ OK, REGRESSION, INSUFFICIENT = "ok", "regression", "insufficient"
 FAILURE_ONLY_STEPS = {"cell/status", "cell/targets", "cell/kill_switch", "cell/no_targets", "cell/identity"}
 
 
-def compare(summary, last, thresholds, baseline=None, candidate=None):
+# drift/corrected waits for the steward's next scheduled convergence pass, so its
+# time is spread over 0 to converge_interval plus the pass itself and the 5 s poll.
+# Two samples of that window differ by up to the whole interval whatever the code
+# does: a p95 ratio against a baseline that happened to land early flagged a
+# docs-only change twice (39 s -> 62 s, 34 s -> 56 s on a 60 s interval). The
+# step regresses on latency only past interval + this slack.
+DRIFT_CEILING_SLACK_S = 30
+
+
+def latency_ceilings(settings):
+    """{step key: (ceiling ms, baseline floor ms)} for steps whose latency is set by
+    a schedule, not by the code under test. When the baseline p95 is at or above the
+    floor (the baseline itself is schedule-bound: half the interval or more), a
+    candidate p95 at or under the ceiling is not a latency regression. A baseline
+    under the floor (correction got faster than the schedule, e.g. event-driven)
+    gets the plain max_p95_ratio test, so a fall back to schedule-only correction is
+    still flagged. Above the ceiling the ratio test always applies.
+
+    The interval is today's setting; result rows do not record it, so a baseline
+    measured under a different interval is judged against the current one. With
+    drift.correct_seconds at or under the ceiling, every successful sample is under
+    it and only a failed correction (the error rate) can flag the step."""
+    secs = interval_seconds((settings.get("config_push") or {}).get("converge_interval"))
+    if "drift" not in settings.get("scenarios", ()) or secs is None:
+        return {}
+    return {"drift/corrected": ((secs + DRIFT_CEILING_SLACK_S) * 1000, secs * 500)}
+
+
+def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=None):
     """(verdict, baseline, candidate, regressions, notes); verdict is OK, REGRESSION or
     INSUFFICIENT.
 
@@ -1065,9 +1093,12 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
     error rate rises by more than max_error_rate_increase, its p95 latency grows by more
     than max_p95_ratio, or it ran on the baseline and is missing on the candidate, with
     at least min_samples on the baseline side and, except for a missing step, on the
-    candidate side. When no step could be compared at all, the verdict is INSUFFICIENT,
-    never OK."""
+    candidate side. A step named in ceilings (latency_ceilings) whose baseline p95 is
+    at or above the floor is a latency regression only when its candidate p95 is also
+    above the ceiling. When no step
+    could be compared at all, the verdict is INSUFFICIENT, never OK."""
     mins = thresholds["min_samples"]
+    ceilings = ceilings or {}
     revs = sorted((r for r in summary if r != "unknown"), key=lambda r: last[r])
     candidate = candidate or (revs[-1] if revs else None)
     if candidate not in summary:
@@ -1112,8 +1143,12 @@ def compare(summary, last, thresholds, baseline=None, candidate=None):
         if c["error_rate"] - b["error_rate"] > thresholds["max_error_rate_increase"]:
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
         tail = f"p95 {_ms(b['p95_ms'])} -> {_ms(c['p95_ms'])} (baseline {_tail(b)}; candidate {_tail(c)})"
+        ceiling, floor = ceilings.get(key, (None, None))
         if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
-            regressions.append(f"{key}: {tail}")
+            if ceiling is not None and b["p95_ms"] >= floor and c["p95_ms"] <= ceiling:
+                notes.append(f"{key}: {tail}, within the {_ms(ceiling)} schedule ceiling")
+            else:
+                regressions.append(f"{key}: {tail}")
         else:
             notes.append(f"{key}: {tail}")
     if regressions:
@@ -1441,7 +1476,7 @@ def run_compare(settings, out, alert=False, baseline_rev=None, candidate=None):
     rows, problems = read_results(settings["results_dir"])
     summary, last = summarize(rows)
     verdict, base, cand, regs, notes = compare(summary, last, settings["thresholds"],
-                                                baseline_rev, candidate)
+                                                baseline_rev, candidate, latency_ceilings(settings))
     for p in problems:
         print(f"LOAD NOTE {p}", file=out)
     for r in regs:
