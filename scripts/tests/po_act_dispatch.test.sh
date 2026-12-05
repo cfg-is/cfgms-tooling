@@ -217,23 +217,206 @@ t9_rc=0
 t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" run_epic abc) || t9_rc=$?
 check_eq "T9e: a non-numeric epic -> exits 2" "$t9_rc" "2"
 
-printf '\n== T9r: --auto-retry goes to the supervisor (run.json auto_retry) ==\n'
+printf '\n== T9r: --retry: retry with a reason (canon 2026-12-05-retry-with-a-reason-not-by-count) ==\n'
+# run_epic_keep: run_epic without clearing the runs dir (the planted history stays).
+run_epic_keep() {
+  : > "${SANDBOX}/docker.log"; : > "${SANDBOX}/supervisor.log"
+  PATH="${SANDBOX}/bin:${PATH}" \
+  CFGMS_TEST_PIPELINE_HELPER="$MOCK_PIPELINE_HELPER" \
+  CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees" \
+  CFGMS_AGENT_CAPACITY_GATE=off \
+  CFGMS_PO_HOST_CAPS=linux \
+  PO_CACHE_DIR="${SANDBOX}/po-cache" \
+  CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" \
+  bash "$POACT" dispatch --epic "$@" 2>&1
+}
+# plant_run <run_id> <epic> <age_secs> <end: failed|report> [retry kind] [change] [prior]
+# A finished epic run dir as the supervisor leaves it.
+plant_run() {
+  python3 - "${SANDBOX}/runs" "$@" <<'PY'
+import os, sys, time
+sys.path.insert(0, os.environ["FAKE_SUP_FSM_DIR"])
+import state
+base, rid, epic, age, end = sys.argv[1:6]
+kind = sys.argv[6] if len(sys.argv) > 6 else ""
+change = sys.argv[7] if len(sys.argv) > 7 else ""
+prior = sys.argv[8] if len(sys.argv) > 8 else ""
+params = {"mode": "epic", "epic": int(epic), "target": f"epic-{epic}", "key": f"epic-{epic}",
+          "item_id": "PVTI_other"}
+if kind:
+    params["retry"] = {"kind": kind, "diagnosis": "a planted diagnosis of a failed run",
+                       "change": change, "note_sha256": "", "prior_run_id": prior}
+r = state.RunDir(rid, base=base)
+r.create(params)
+r.append("transition", frm="PREPARE", event="gates_ok", to="OWNER", kind="", reason="")
+if end == "failed":
+    r.append("note", error="RuntimeError: the owner container stopped", state="OWNER")
+    r.append("transition", frm="OWNER", event="failed", to="FAILED", kind="", reason="owner_error")
+    r.append("terminal_done", state="FAILED")
+else:
+    r.append("transition", frm="OWNER", event="done", to="REPORT", kind="", reason="")
+    r.append("terminal_done", state="REPORT")
+with open(r.p("logs", "supervisor.log"), "w") as fh:
+    for i in range(int(os.environ.get("PLANT_LOG_LINES", "5"))):
+        fh.write(f"supervisor log line {i} " + os.environ.get("PLANT_LOG_PAD", "") + "\n")
+old = time.time() - float(age)
+for f in ("run.json", "state.jsonl"):
+    os.utime(r.p(f), (old, old))
+PY
+}
+fresh_runs() { rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"; }
+DIAG="the owner hit a registry timeout with no code signal in the log"
+CHANGE="the retry note tells the owner to vendor the module first"
+
+fresh_runs
+plant_run epic-555-a 555 100 failed
 t9_rc=0
-t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" \
-  run_epic 555 --item-id PVTI_other --auto-retry) || t9_rc=$?
-check_eq "T9r: --item-id ID --auto-retry exits 0" "$t9_rc" "0"
-check_eq "T9r: supervisor argv ends with --auto-retry" "$(cat "${SANDBOX}/supervisor.log")" \
-  "run epic 555 --lease-key epic-555 --lease-handoff --detach --item-id PVTI_other --canon-dir ${SANDBOX}/canon --memory-dir ${SANDBOX}/memory --auto-retry"
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry flake --diagnosis "$DIAG") || t9_rc=$?
+check_eq "T9r: a flake retry after a FAILED run exits 0" "$t9_rc" "0"
+check_eq "T9r: the supervisor gets the retry record" "$(cat "${SANDBOX}/supervisor.log")" \
+  "run epic 555 --lease-key epic-555 --lease-handoff --detach --item-id PVTI_other --canon-dir ${SANDBOX}/canon --memory-dir ${SANDBOX}/memory --retry-kind flake --retry-diagnosis ${DIAG} --retry-prior-run epic-555-a"
+
+fresh_runs
+plant_run epic-555-a 555 200 failed
+plant_run epic-555-b 555 100 failed flake "" epic-555-a
 t9_rc=0
-t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" run_epic 4242 --auto-retry) || t9_rc=$?
-check_eq "T9r: --auto-retry with no --item-id exits 0" "$t9_rc" "0"
-check_contains "T9r: the item is looked up, the flag passed on" "$(cat "${SANDBOX}/supervisor.log")" \
-  "--item-id PVTI_fakeitem --canon-dir ${SANDBOX}/canon --memory-dir ${SANDBOX}/memory --auto-retry"
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry flake --diagnosis "$DIAG") || t9_rc=$?
+check_eq "T9r: a second flake retry exits 3" "$t9_rc" "3"
+check_contains "T9r: refused flake_retry_used" "$t9_out" "DISPATCH_REFUSED:epic-555:flake_retry_used"
+check_eq "T9r: flake used: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+
+note="${SANDBOX}/retry-note.md"
+printf '# Retry note\n\nVendor the module before the build.\n' > "$note"
 t9_rc=0
-t9_out=$(CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" \
-  run_epic 555 --item-id PVTI_other --retry) || t9_rc=$?
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry diagnosed --diagnosis "$DIAG" --change "$CHANGE" \
+  --note-file "$note") || t9_rc=$?
+check_eq "T9r: a diagnosed retry after the flake retry exits 0" "$t9_rc" "0"
+check_eq "T9r: diagnosed: argv has the change, the prior run and the note" "$(cat "${SANDBOX}/supervisor.log")" \
+  "run epic 555 --lease-key epic-555 --lease-handoff --detach --item-id PVTI_other --canon-dir ${SANDBOX}/canon --memory-dir ${SANDBOX}/memory --retry-kind diagnosed --retry-diagnosis ${DIAG} --retry-prior-run epic-555-b --retry-change ${CHANGE} --retry-note-file ${note}"
+
+for bad in "--diagnosis|short|--change|${CHANGE}|diagnosis_too_short" \
+           "--diagnosis|${DIAG}|--change|tiny|change_too_short" \
+           "--diagnosis||--change|${CHANGE}|diagnosis_missing" \
+           "--diagnosis|${DIAG}|--change||change_missing"; do
+  IFS='|' read -r f1 v1 f2 v2 want <<< "$bad"
+  t9_rc=0
+  t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry diagnosed "$f1" "$v1" "$f2" "$v2") || t9_rc=$?
+  check_eq "T9r: ${want} -> exits 3" "$t9_rc" "3"
+  check_contains "T9r: ${want} named" "$t9_out" "DISPATCH_REFUSED:epic-555:${want}"
+done
+check_eq "T9r: refused texts: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+
+fresh_runs
+plant_run epic-555-a 555 300 failed
+plant_run epic-555-b 555 200 failed diagnosed "The retry note tells the owner to vendor the module first." epic-555-a
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry diagnosed --diagnosis "$DIAG" --change "$CHANGE") || t9_rc=$?
+check_eq "T9r: a repeated change (case and punctuation aside) exits 3" "$t9_rc" "3"
+check_contains "T9r: refused change_repeated" "$t9_out" "DISPATCH_REFUSED:epic-555:change_repeated"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry diagnosed --diagnosis "$DIAG" \
+  --change "the spec now names the module path that the owner got wrong") || t9_rc=$?
+check_eq "T9r: a new change after a failed diagnosed retry exits 0 (no count)" "$t9_rc" "0"
+check_contains "T9r: the prior run is the newest failed run" "$(cat "${SANDBOX}/supervisor.log")" \
+  "--retry-prior-run epic-555-b"
+
+fresh_runs
+plant_run epic-555-a 555 100 report
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry flake --diagnosis "$DIAG") || t9_rc=$?
+check_eq "T9r: no FAILED run -> exits 3" "$t9_rc" "3"
+check_contains "T9r: refused no_failed_run" "$t9_out" "DISPATCH_REFUSED:epic-555:no_failed_run"
+
+fresh_runs
+plant_run epic-555-a 555 100 failed
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry flake --diagnosis "$DIAG" --change "$CHANGE") || t9_rc=$?
+check_contains "T9r: a flake retry takes no change" "$t9_out" "DISPATCH_REFUSED:epic-555:flake_takes_no_change"
+printf '\x00binary' > "${SANDBOX}/bad-note.md"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry diagnosed --diagnosis "$DIAG" --change "$CHANGE" \
+  --note-file "${SANDBOX}/bad-note.md") || t9_rc=$?
+check_contains "T9r: a note with control characters is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:note_has_control_characters"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry diagnosed --diagnosis "$DIAG" --change "$CHANGE" \
+  --note-file "${SANDBOX}/no-such-note.md") || t9_rc=$?
+check_contains "T9r: a missing note is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:note_unreadable"
+
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --auto-retry) || t9_rc=$?
+check_eq "T9r: --auto-retry is refused as a usage error" "$t9_rc" "2"
+check_contains "T9r: --auto-retry: the refusal says what to use" "$t9_out" "--retry flake --diagnosis TEXT"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --diagnosis "$DIAG") || t9_rc=$?
+check_eq "T9r: --diagnosis without --retry exits 2" "$t9_rc" "2"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry) || t9_rc=$?
+check_eq "T9r: --retry with no kind exits 2" "$t9_rc" "2"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry sometimes --diagnosis "$DIAG") || t9_rc=$?
+check_eq "T9r: an unknown kind exits 2" "$t9_rc" "2"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --bogus) || t9_rc=$?
 check_eq "T9r: an unknown argument exits 2" "$t9_rc" "2"
 check_eq "T9r: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+
+printf '\n== T9s: escalate records a reason; the retry is then refused ==\n'
+poact_plain() {
+  PATH="${SANDBOX}/bin:${PATH}" PO_CACHE_DIR="${SANDBOX}/po-cache" bash "$POACT" "$@" 2>&1
+}
+fresh_runs
+plant_run epic-555-a 555 100 failed
+t9_rc=0
+t9_out=$(poact_plain escalate --epic 555 --reason unexplained --detail "short") || t9_rc=$?
+check_eq "T9s: a short detail exits 2" "$t9_rc" "2"
+check_contains "T9s: detail_too_short" "$t9_out" "ESCALATE_REFUSED:epic-555:detail_too_short"
+t9_rc=0
+t9_out=$(poact_plain escalate --epic 555 --reason bored --detail "the owner log ends with no error at all") || t9_rc=$?
+check_eq "T9s: an unknown reason exits 2" "$t9_rc" "2"
+check_contains "T9s: reason_unknown" "$t9_out" "ESCALATE_REFUSED:epic-555:reason_unknown"
+t9_rc=0
+t9_out=$(poact_plain escalate --epic 555 --reason unexplained --detail "the owner log ends with no error at all") || t9_rc=$?
+check_eq "T9s: escalate exits 0" "$t9_rc" "0"
+check_eq "T9s: ESCALATED names the reason and the run" "$t9_out" "ESCALATED:epic-555:unexplained:epic-555-a"
+check_contains "T9s: escalation.json is in the run dir" "$(cat "${SANDBOX}/runs/epic-555-a/escalation.json")" \
+  '"reason": "unexplained"'
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --retry flake --diagnosis "$DIAG") || t9_rc=$?
+check_contains "T9s: a retry of an escalated failure is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:escalated"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other) || t9_rc=$?
+check_eq "T9s: a person's start still goes (no --retry)" "$t9_rc" "0"
+check_not_contains "T9s: a person's start has no retry record" "$(cat "${SANDBOX}/supervisor.log")" "--retry-kind"
+fresh_runs
+plant_run epic-555-a 555 100 report
+t9_rc=0
+t9_out=$(poact_plain escalate --epic 555 --reason out_of_scope --detail "the fix is in another epic's area") || t9_rc=$?
+check_eq "T9s: no FAILED run -> exits 3" "$t9_rc" "3"
+check_contains "T9s: no_failed_run" "$t9_out" "ESCALATE_REFUSED:epic-555:no_failed_run"
+
+printf '\n== T9t: run-failure prints the failure, read-only and bounded ==\n'
+fresh_runs
+plant_run epic-555-a 555 100 failed
+t9_rc=0
+t9_out=$(poact_plain run-failure epic-555-a) || t9_rc=$?
+check_eq "T9t: exits 0" "$t9_rc" "0"
+check_contains "T9t: first line" "$t9_out" "RUN_FAILURE:epic-555-a"
+check_contains "T9t: end state and reason" "$t9_out" "state: FAILED  reason: owner_error"
+check_contains "T9t: the error note" "$t9_out" "OWNER: RuntimeError: the owner container stopped"
+check_contains "T9t: the supervisor log tail" "$t9_out" "supervisor log line 4"
+fresh_runs
+PLANT_LOG_LINES=5000 PLANT_LOG_PAD="$(printf 'x%.0s' $(seq 1 400))" plant_run epic-555-a 555 100 failed
+t9_out=$(poact_plain run-failure epic-555-a) || true
+check_eq "T9t: a large log is cut (at most 16000 characters and the cut line)" \
+  "$(( ${#t9_out} <= 16100 ))" "1"
+check_contains "T9t: a long line is cut" "$t9_out" " ..."
+t9_rc=0
+t9_out=$(poact_plain run-failure epic-555-nope) || t9_rc=$?
+check_eq "T9t: an unknown run exits 3" "$t9_rc" "3"
+check_contains "T9t: unknown_run" "$t9_out" "RUN_FAILURE_REFUSED:epic-555-nope:unknown_run"
+t9_rc=0
+t9_out=$(poact_plain run-failure '../etc') || t9_rc=$?
+check_eq "T9t: a run id with a path exits 2" "$t9_rc" "2"
 
 printf '\n== T9f: canon and memory default to the folders next to the cfgms checkout ==\n'
 # CFGMS_TEST_REPO_ROOT is ${SANDBOX}/img-repo, so the defaults are

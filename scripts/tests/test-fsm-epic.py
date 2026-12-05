@@ -10,6 +10,7 @@ request, snapshot, answer, validator, sync, push, pull request, merge, event.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-epic.py
 """
+import hashlib
 import json
 import os
 import signal
@@ -1090,6 +1091,84 @@ class TestRefusals(EpicCase):
         self.assertIn("FSM_REFUSED:epic-900:memory_dir_git_not_movable", out)
         self.assertEqual(self.f.records("docker-owner-start"), [])
         self.assertTrue(os.path.lexists(self.memory / ".git"))
+
+
+class TestRetryRun(EpicCase):
+    """Orc's retry after a FAILED run (canon 2026-12-05-retry-with-a-reason-
+    not-by-count): run.json keeps the `retry` record, the supervisor copies
+    the note into the run dir, and the owner gets the diagnosis, the change
+    and the note in its first turn."""
+
+    NOTE = ("# Retry note\n\nThe last run failed: slice 1 edited `Makefile`, a protected path.\n"
+            "Do not touch `Makefile`. Put the build step in `scripts/build.sh` instead.\n")
+
+    def retry_argv(self, *extra):
+        return ("run", "epic", "900", "--item-id", ITEM, "--canon-dir", str(self.canon),
+                "--memory-dir", str(self.memory), "--retry-prior-run", "epic-900-20261205T000000Z-aaaaaa",
+                *extra)
+
+    def test_a_diagnosed_retry_gives_the_owner_its_note(self):
+        note = self.f.root / "retry-note.md"
+        note.write_text(self.NOTE)
+        self.f.plan({"owner": [[], []]})          # a turn that ends, then the nudge: owner_idle
+        self.launch(*self.retry_argv(
+            "--retry-kind", "diagnosed",
+            "--retry-diagnosis", "the owner edited Makefile, which is a protected path",
+            "--retry-change", "a retry note that names the protected path and the way around it",
+            "--retry-note-file", str(note)))
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        rec = json.loads((self.run_dir / "run.json").read_text())["retry"]
+        self.assertEqual(rec, {
+            "kind": "diagnosed", "prior_run_id": "epic-900-20261205T000000Z-aaaaaa",
+            "diagnosis": "the owner edited Makefile, which is a protected path",
+            "change": "a retry note that names the protected path and the way around it",
+            "note_sha256": hashlib.sha256(self.NOTE.encode()).hexdigest()})
+        self.assertEqual((self.run_dir / "retry-note.md").read_text(), self.NOTE)
+        self.assertEqual((self.run_dir / "context" / "retry-note.md").read_text(), self.NOTE)
+        first = self.turns()[0]["text"]
+        self.assertIn("This run is a retry after the failed run epic-900-20261205T000000Z-aaaaaa", first)
+        self.assertIn("Diagnosis: the owner edited Makefile", first)
+        self.assertIn("Change: a retry note that names the protected path", first)
+        self.assertIn("/fsm/context/retry-note.md", first)
+        self.assertIn("Put the build step in `scripts/build.sh` instead.", first)
+        self.assertNotIn("This run is a retry", self.turns()[1]["text"])   # given once
+        self.assertEqual([(r.get("retry_delivered"), r.get("retry_note")) for r in self.recs("note")
+                          if "retry_delivered" in r], [("diagnosed", True)])
+
+    def test_a_flake_retry_tells_the_owner_and_has_no_note(self):
+        self.f.plan({"owner": [[{"op": "exit", "code": 1}], [{"op": "exit", "code": 1}]]})
+        self.launch(*self.retry_argv(
+            "--retry-kind", "flake",
+            "--retry-diagnosis", "a registry timeout during go mod download, no code signal"))
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        rec = json.loads((self.run_dir / "run.json").read_text())["retry"]
+        self.assertEqual((rec["kind"], rec["change"], rec["note_sha256"]), ("flake", "", ""))
+        self.assertFalse((self.run_dir / "retry-note.md").exists())
+        self.assertIn("Orc judged that failure a rare flake", self.turns()[0]["text"])
+
+    def test_a_person_start_has_no_retry_record_and_no_retry_event(self):
+        self.f.plan({"owner": [[{"op": "exit", "code": 1}], [{"op": "exit", "code": 1}]]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        self.assertNotIn("retry", json.loads((self.run_dir / "run.json").read_text()))
+        self.assertNotIn("This run is a retry", self.turns()[0]["text"])
+
+    def test_a_retry_request_that_check_request_would_refuse_never_creates_a_run(self):
+        for extra in (("--retry-kind", "diagnosed", "--retry-diagnosis", "short",
+                       "--retry-change", "a change made before the retry run"),
+                      ("--retry-kind", "diagnosed",
+                       "--retry-diagnosis", "the owner edited a protected path again"),
+                      ("--retry-kind", "flake", "--retry-diagnosis", "a registry timeout, no code signal",
+                       "--retry-change", "a change is not allowed with a flake retry")):
+            self.launch(*self.retry_argv(*extra))
+            rc, out = self.finish()
+            self.assertNotEqual(rc, 0, out)
+            self.assertIn("retry:", out)
+        runs = list(self.f.runs.iterdir()) if self.f.runs.exists() else []
+        self.assertFalse(any(d.name.startswith("epic-") for d in runs))
 
 
 class TestParts(unittest.TestCase):

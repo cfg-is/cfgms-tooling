@@ -59,6 +59,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import retry_rule                    # noqa: E402
 import safefs                        # noqa: E402
 import state as statemod             # noqa: E402
 
@@ -313,10 +314,15 @@ def describe(run_id, base=None, now=None):
         "path": str(run.path),
         # run.json could not be read: mode, key and target are not known
         "params_unreadable": params_unreadable,
-        # an epic run that po-act.sh started as the one automatic run after a
-        # FAILED run (`dispatch --epic ... --auto-retry`, run.json
-        # `auto_retry`); the preflight counts the retries from it
-        "auto_retry": params.get("auto_retry") is True,
+        # an epic run that orc started as a retry after a FAILED run
+        # (`dispatch --epic ... --retry flake|diagnosed`, run.json `retry`):
+        # {kind, diagnosis, change, note_sha256, prior_run_id}; None for a
+        # run that a person started (retry_rule.retry_of_params)
+        "retry": retry_rule.retry_of_params(params),
+        # orc's escalation of this FAILED run to a person (`po-act.sh
+        # escalate`, <run dir>/escalation.json): {reason, detail, at}; None
+        # when there is none (retry_rule.escalation_of)
+        "escalation": retry_rule.escalation_of(run.path) if mode == "epic" else None,
         # an epic run whose `## Protected Paths` section has no matching
         # approval record (fsm/epic.py, fsm/protected_approval.py): the text
         # names `pipeline-helper.sh approve-protected <n> <sha256>`; None otherwise
