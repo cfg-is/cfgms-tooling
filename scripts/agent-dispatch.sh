@@ -2642,6 +2642,7 @@ gate_image_staleness_for_launch() {
 # (exit 0); the next agent launch rebuilds it. Returns 0 when the image is
 # current (or the check does not apply).
 _validator_image_gate() {
+  local vg_target="${1:-}" vg_head="${2:-}"
   command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 || return 0
   if [[ -n "${CFGMS_TEST_REPO_ROOT:-}" && -z "${CFGMS_TEST_IMAGE_STALENESS_CHECK:-}" ]]; then
     return 0
@@ -2654,15 +2655,22 @@ _validator_image_gate() {
   fi
   echo "IMAGE_STALE:${image_hash:-none}:${checkout_hash:-none}" >&2
   echo "VALIDATE_DEFERRED:image_stale"
+  # recorded: the preflight reports a head deferred for over 2h
+  if [[ "$vg_head" =~ ^[0-9a-f]{40}$ ]]; then
+    python3 "$PRVALIDATE_PY" note-deferral --target "$vg_target" --head "$vg_head" \
+      --reason image_stale >/dev/null 2>&1 || true
+  fi
   exit 0
 }
 
 # _vp_refuse <target> <head> <reason> -- print VALIDATE_REFUSED, record the
-# refusal for the preflight (heads/<sha>.json), exit 3.
+# refusal and the PR's base ($vp_base, when read) for the preflight
+# (heads/<sha>.json), exit 3.
 _vp_refuse() {
   echo "VALIDATE_REFUSED:$3"
   if [[ "$2" =~ ^[0-9a-f]{40}$ ]]; then
-    python3 "$PRVALIDATE_PY" note-refusal --target "$1" --head "$2" --reason "$3" >/dev/null 2>&1 || true
+    python3 "$PRVALIDATE_PY" note-refusal --target "$1" --head "$2" --reason "$3" \
+      --base "${vp_base:-}" >/dev/null 2>&1 || true
   fi
   exit 3
 }
@@ -6252,7 +6260,7 @@ for r in runs:
     else
       _vp_refuse "pr-$vp_pr" "$vp_head" external_unreleased
     fi
-    _validator_image_gate
+    _validator_image_gate "pr-$vp_pr" "$vp_head"
     vp_rc=0
     python3 "$PRVALIDATE_PY" start --pr "$vp_pr" --head "$vp_head" --cache "$vp_cache" \
       --base-branch "$CFGMS_BASE_BRANCH" --seed-repo "$REPO_ROOT" \
@@ -6272,7 +6280,7 @@ for r in runs:
       esac
     done
     [[ "$vd_sha" =~ ^[0-9a-f]{40}$ ]] || { echo "VALIDATE_REFUSED:bad_head_argument"; exit 3; }
-    _validator_image_gate
+    _validator_image_gate develop "$vd_sha"
     vd_rc=0
     python3 "$PRVALIDATE_PY" start --develop "$vd_sha" --cache shared \
       --base-branch "$CFGMS_BASE_BRANCH" --seed-repo "$REPO_ROOT" \

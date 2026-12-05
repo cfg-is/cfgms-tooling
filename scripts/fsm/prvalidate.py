@@ -77,6 +77,7 @@ import gitops        # noqa: E402
 import publish       # noqa: E402
 import safefs        # noqa: E402
 import validator     # noqa: E402
+import validatorowners  # noqa: E402
 
 REPO = os.environ.get("CFGMS_REPO", "cfg-is/cfgms")
 TOOLING_URL = os.environ.get("CFGMS_TOOLING_URL", "https://github.com/cfg-is/cfgms-tooling.git")
@@ -92,6 +93,8 @@ LOG_KEEP_DAYS = 14
 LOCK_WAIT_SECS = float(os.environ.get("CFGMS_PRV_LOCK_WAIT_SECS", "20"))
 #: The detached run waits this long for the repository lock.
 RUN_LOCK_WAIT_SECS = 3600
+# every other lock the detached run takes (owners, heads, verdicts)
+DETACHED_LOCK_WAIT_SECS = 600
 #: Fetch timeout inside the repository lock.
 FETCH_TIMEOUT_SECS = int(os.environ.get("CFGMS_PRV_FETCH_TIMEOUT_SECS", "300"))
 #: Leftovers older than the lease TTL plus this are removed.
@@ -108,40 +111,11 @@ class Deferred(Exception):
     pass
 
 
-def lease_ttl_secs():
-    return (timeout_min() + 30) * 60
-
-
-def pid_alive(pid):
-    """True when process `pid` exists (signal 0 asks, sends nothing)."""
-    if not isinstance(pid, int) or pid <= 1:
-        return False
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
-def owner_live(rec, now=None):
-    """A run's owner record says the run is alive: a token, started within
-    the lease TTL, and its process alive (a record without a process yet
-    counts for 10 minutes)."""
-    now = now or time.time()
-    started = rec.get("started_epoch")
-    if not rec.get("token") or not isinstance(started, (int, float)):
-        return False
-    if now - started > lease_ttl_secs():
-        return False
-    if "pid" in rec:
-        return pid_alive(rec.get("pid"))
-    return now - started < 600
-
-
-def timeout_min():
-    return int(os.environ.get("CFGMS_PR_VALIDATE_TIMEOUT_MIN", validator.DEFAULT_TIMEOUT_MIN))
+# liveness is shared with the preflight (validatorowners.py)
+lease_ttl_secs = validatorowners.lease_ttl_secs
+pid_alive = validatorowners.pid_alive
+owner_live = validatorowners.owner_live
+timeout_min = validatorowners.timeout_min
 
 
 def max_running():
@@ -162,6 +136,8 @@ class Home:
     """The validator's host folder (validator.validator_home())."""
 
     def __init__(self, root=None):
+        # the default lock wait; the detached run raises it (execute)
+        self.lock_wait = None
         self.root = Path(root or validator.validator_home())
         safefs.ensure_plain_dir(self.root)
         os.chmod(self.root, 0o700)
@@ -175,8 +151,9 @@ class Home:
     @contextlib.contextmanager
     def lock(self, name="repo", wait=None):
         """A host lock. Tried without blocking for `wait` seconds (default
-        LOCK_WAIT_SECS); then Deferred("busy")."""
-        wait = LOCK_WAIT_SECS if wait is None else wait
+        self.lock_wait, else LOCK_WAIT_SECS); then Deferred("busy")."""
+        if wait is None:
+            wait = LOCK_WAIT_SECS if self.lock_wait is None else self.lock_wait
         fh = open(self.p(f"{name}.lock"), "w")
         try:
             deadline = time.monotonic() + wait
@@ -242,9 +219,14 @@ class Home:
         return self.read_json("heads", f"{sha}.json", default={}) or {}
 
     def update_head(self, sha, **fields):
+        """Set fields of heads/<sha>.json; a None value removes the field."""
         with self.lock("heads"):
             rec = self.head_record(sha)
-            rec.update(fields)
+            for k, v in fields.items():
+                if v is None:
+                    rec.pop(k, None)
+                else:
+                    rec[k] = v
             rec["updated"] = now_iso()
             self.write_json(rec, "heads", f"{sha}.json")
             return rec
@@ -547,7 +529,8 @@ def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foregr
         svc.docker.rm_force(t.container)          # an older run of another head
         rec = home.head_record(t.sha)
         home.update_head(t.sha, target=t.name, attempts=int(rec.get("attempts", 0)) + 1,
-                         last="running")
+                         last="running", refused=None, refused_base=None,
+                         deferred=None, deferred_since=None)
         if t.kind == "develop":
             home.write_json({"sha": t.sha, "verdict": "running", "at": now_iso(),
                              "base_branch": t.base_branch}, "develop.json")
@@ -602,10 +585,16 @@ def execute(home, svc, job_file):
     def still_owner():
         return home.owner(t.name).get("token") == token
 
-    with home.lock("owners", wait=60):
-        cur = home.owner(t.name)
-        if cur.get("token") == token:
-            home.set_owner(t.name, dict(cur, pid=os.getpid()))
+    # nobody waits on the detached run: a busy lock is waited out, never a
+    # reason to end without a verdict (start() uses the short wait)
+    home.lock_wait = DETACHED_LOCK_WAIT_SECS
+    try:
+        with home.lock("owners"):
+            cur = home.owner(t.name)
+            if cur.get("token") == token:
+                home.set_owner(t.name, dict(cur, pid=os.getpid()))
+    except Deferred:
+        log("owners lock busy: the pid is not recorded (the record counts for 10 minutes)")
     work = f"{t.name}-{token}"
     clone = home.p("clones", work)
     cache = home.p("caches", work)
@@ -660,16 +649,23 @@ def execute(home, svc, job_file):
         log("superseded by a newer run: no status, lease kept")
         return res
     state, desc = describe(res, minutes)
-    svc.post(t.sha, state, desc, log=log)
-    if res["verdict"] == "pass" and job.get("key"):
-        home.record_pass(job["key"], {"at": now_iso(), "target": t.name, "sha": t.sha,
-                                      "duration_seconds": res.get("duration_seconds")})
-    home.update_head(t.sha, target=t.name, last=res["verdict"])
-    if t.kind == "develop":
-        home.write_json({"sha": t.sha, "verdict": res["verdict"], "at": now_iso(),
-                         "base_branch": t.base_branch}, "develop.json")
-    home.clear_owner(t.name, token)
-    svc.helper.lease_release(t.lease_key)
+    try:
+        svc.post(t.sha, state, desc, log=log)
+        for what, step in (
+                ("verdict cache", lambda: res["verdict"] == "pass" and job.get("key") and home.record_pass(
+                    job["key"], {"at": now_iso(), "target": t.name, "sha": t.sha,
+                                 "duration_seconds": res.get("duration_seconds")})),
+                ("head record", lambda: home.update_head(t.sha, target=t.name, last=res["verdict"])),
+                ("develop record", lambda: t.kind == "develop" and home.write_json(
+                    {"sha": t.sha, "verdict": res["verdict"], "at": now_iso(),
+                     "base_branch": t.base_branch}, "develop.json")),
+                ("owner record", lambda: home.clear_owner(t.name, token))):
+            try:
+                step()
+            except (Deferred, OSError) as exc:
+                log(f"{what} not written: {type(exc).__name__}: {adapters.one_line(exc)[:120]}")
+    finally:
+        svc.helper.lease_release(t.lease_key)
     return res
 
 
@@ -692,14 +688,36 @@ def build_parser():
     n.add_argument("--head", required=True)
     n.add_argument("--target", required=True)
     n.add_argument("--reason", required=True)
+    n.add_argument("--base", default="")
+    d = sub.add_parser("note-deferral")
+    d.add_argument("--head", required=True)
+    d.add_argument("--target", required=True)
+    d.add_argument("--reason", required=True)
     return ap
 
 
-def note_refusal(home, sha, target, reason):
-    """Record a refusal in heads/<sha>.json for the preflight (S3)."""
-    if SHA_RE.match(sha or "") and re.fullmatch(r"[a-z0-9_.-]{1,80}", reason or "") \
-            and re.fullmatch(r"pr-[0-9]+|develop", target or ""):
-        home.update_head(sha, target=target, refused=reason)
+def _note_ok(sha, target, reason):
+    return bool(SHA_RE.match(sha or "") and re.fullmatch(r"[a-z0-9_.-]{1,80}", reason or "")
+                and re.fullmatch(r"pr-[0-9]+|develop", target or ""))
+
+
+def note_refusal(home, sha, target, reason, base=""):
+    """Record a refusal in heads/<sha>.json for the preflight (S3), with the
+    PR's base branch: a change of base clears it for the preflight."""
+    if _note_ok(sha, target, reason):
+        base = base if re.fullmatch(r"[A-Za-z0-9._/-]{1,200}", base or "") else ""
+        home.update_head(sha, target=target, refused=reason, refused_base=base or None)
+
+
+def note_deferral(home, sha, target, reason, now=None):
+    """Record a deferral (agent-dispatch.sh: image_stale) in heads/<sha>.json.
+    deferred_since keeps the first time for the same reason: the preflight
+    reports a head deferred for long."""
+    if not _note_ok(sha, target, reason):
+        return
+    rec = home.head_record(sha)
+    since = rec.get("deferred_since") if rec.get("deferred") == reason else None
+    home.update_head(sha, target=target, deferred=reason, deferred_since=since or now_iso(now))
 
 
 def main(argv=None):
@@ -710,7 +728,10 @@ def main(argv=None):
         execute(home, svc, a.job)
         return 0
     if a.cmd == "note-refusal":
-        note_refusal(home, a.head, a.target, a.reason)
+        note_refusal(home, a.head, a.target, a.reason, a.base)
+        return 0
+    if a.cmd == "note-deferral":
+        note_deferral(home, a.head, a.target, a.reason)
         return 0
     t = None
     try:

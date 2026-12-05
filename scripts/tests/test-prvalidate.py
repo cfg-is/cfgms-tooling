@@ -349,8 +349,9 @@ class TestSharedCache(unittest.TestCase):
                                     "/c/cache/tmp:/home/agent/.cache/fsm-tmp"])
 
 
-class TestDispatchGates(Base):
-    """agent-dispatch.sh validate-pr: the GitHub checks before prvalidate."""
+class DispatchBase(Base):
+    """Helpers for agent-dispatch.sh validate-pr; no tests of its own, so a
+    suite built on it does not run another suite's tests again."""
 
     def dispatch(self, *args, **extra):
         env = self.env(**{"CFGMS_TEST_REPO_ROOT": str(self.img), "CFGMS_AGENT_CAPACITY_GATE": "off",
@@ -368,6 +369,17 @@ class TestDispatchGates(Base):
         pr.update(fields)
         s["prs"].append(pr)
         self.f.gh(s)
+
+    def owner(self, target, sha, **fields):
+        home = self.vhome / "owners"
+        home.mkdir(parents=True, exist_ok=True)
+        rec = {"token": "t-" + target, "sha": sha, "started_epoch": time.time(), "pid": os.getpid()}
+        rec.update(fields)
+        (home / f"{target}.json").write_text(json.dumps(rec))
+
+
+class TestDispatchGates(DispatchBase):
+    """agent-dispatch.sh validate-pr: the GitHub checks before prvalidate."""
 
     def test_internal_pr_dispatches_with_the_shared_cache(self):
         head = self.pr(7)
@@ -439,15 +451,8 @@ class TestDispatchGates(Base):
         self.assertIn("val-pr-5", leases)
 
 
-class TestReviewFixes(TestDispatchGates):
+class TestReviewFixes(DispatchBase):
     """The adversarial review of the PR validator (B2, S1-S4, S6, N1)."""
-
-    def owner(self, target, sha, **fields):
-        home = self.vhome / "owners"
-        home.mkdir(parents=True, exist_ok=True)
-        rec = {"token": "t-" + target, "sha": sha, "started_epoch": time.time(), "pid": os.getpid()}
-        rec.update(fields)
-        (home / f"{target}.json").write_text(json.dumps(rec))
 
     def test_live_runs_count_against_the_limit_not_only_containers(self):
         # B2: another PR's run has an owner record and a living process, but
@@ -599,6 +604,148 @@ class TestReviewFixes(TestDispatchGates):
         self.start("--pr", "7", "--head", head)
         run = [r["argv"] for r in self.f.records("docker") if r["argv"][:1] == ["run"]][0]
         self.assertIn(IMAGE, run)
+
+
+
+class TestReReview(DispatchBase):
+    """The re-review of the PR validator (should-fix 2, nits 3-5)."""
+
+    def test_prune_keeps_the_folders_of_a_live_run_however_old(self):
+        # nit 3: the live-token clause of prune_leftovers
+        head = self.pr(7)
+        old = time.time() - (5 + 30) * 60 - 16 * 60
+        self.owner("pr-9", "c" * 40, token="livetok")
+        dirs = {}
+        for sub, name in (("clones", "pr-9-livetok"), ("caches", "pr-9-livetok"),
+                          ("clones", "pr-3-deadtok")):
+            d = self.vhome / sub / name
+            d.mkdir(parents=True)
+            os.utime(d, (old, old))
+            dirs[f"{sub}/{name}"] = d
+        (self.vhome / "jobs").mkdir(parents=True, exist_ok=True)
+        job = self.vhome / "jobs" / "pr-9-livetok.json"
+        job.write_text("{}")
+        os.utime(job, (old, old))
+        rc, out, _ = self.start("--pr", "7", "--head", head)
+        self.assertEqual(out, "VALIDATE_DEFERRED:resources (validators 1/1)", "the live run holds the slot")
+        self.assertTrue(dirs["clones/pr-9-livetok"].exists())
+        self.assertTrue(dirs["caches/pr-9-livetok"].exists())
+        self.assertTrue(job.exists())
+        self.assertTrue((self.vhome / "owners" / "pr-9.json").exists())
+        self.assertFalse(dirs["clones/pr-3-deadtok"].exists(), "no live owner: pruned")
+        # the same token once its process is gone: pruned
+        self.owner("pr-9", "c" * 40, token="livetok", pid=2 ** 22 + 12345, started_epoch=old)
+        self.start("--pr", "7", "--head", head)
+        self.assertFalse(dirs["clones/pr-9-livetok"].exists())
+        self.assertFalse(job.exists())
+
+    def test_busy_locks_in_the_detached_run_still_post_and_release(self):
+        # should-fix 2: owners and heads locks held by someone else for the
+        # whole run: the verdict is posted and the lease released anyway
+        import fcntl
+        head = self.pr(7)
+        old = dict(os.environ)
+        os.environ.update(self.env())
+        wait = prvalidate.DETACHED_LOCK_WAIT_SECS
+        prvalidate.DETACHED_LOCK_WAIT_SECS = 0.4
+        held = []
+        try:
+            home = prvalidate.Home()
+            t = prvalidate.Target(pr=7, head=head)
+            info = prvalidate.prepare(home, t)
+            posted, released = [], []
+
+            class Docker:
+                def image_id(self, image): return ""
+                def rm_force(self, n): pass
+                def run_detached(self, argv): pass
+                def wait(self, n, t): return 0
+                def logs_tail(self, n, lines): return "ok"
+                def kill(self, n): pass
+
+            class Gh:
+                def post_status(self, sha, state, desc, ctx): posted.append(state); return True
+
+            class Helper:
+                def lease_release(self, key): released.append(key)
+
+            home.set_owner("pr-7", {"token": "mine", "started_epoch": time.time()})
+            for name in ("owners", "heads"):
+                fh = open(home.p(f"{name}.lock"), "w")
+                fcntl.flock(fh, fcntl.LOCK_EX)
+                held.append(fh)
+            job = {"target": t.to_dict(), "token": "mine", "cache": "throwaway", "image": "",
+                   "key": None, "tooling_src": str(self.tooling), **info}
+            jf = home.p("jobs", "pr-7-mine.json")
+            jf.write_text(json.dumps(job))
+            res = prvalidate.execute(home, prvalidate.Services(Docker(), Gh(), Helper()), jf)
+        finally:
+            for fh in held:
+                fh.close()
+            prvalidate.DETACHED_LOCK_WAIT_SECS = wait
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertEqual(res["verdict"], "pass")
+        self.assertEqual(posted, ["success"])
+        self.assertEqual(released, [t.lease_key])
+
+    def test_the_detached_run_waits_out_a_short_lock(self):
+        # the detached run's default lock wait is the long one
+        old = dict(os.environ)
+        os.environ.update(self.env())
+        try:
+            home = prvalidate.Home()
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertGreaterEqual(prvalidate.DETACHED_LOCK_WAIT_SECS, 300)
+        self.assertIsNone(home.lock_wait, "start() keeps the short wait")
+
+    def test_an_image_stale_deferral_is_recorded_with_its_first_time(self):
+        # nit 4
+        head = self.pr(7)
+        self.add(7, head)
+        stale = {"CFGMS_TEST_IMAGE_STALENESS_CHECK": "1", "FSM_FAKE_IMAGE_LABEL": "0" * 40}
+        rc, line, p = self.dispatch("validate-pr", "7", "--head", head, **stale)
+        self.assertEqual(line, "VALIDATE_DEFERRED:image_stale")
+        rec = json.loads((self.vhome / "heads" / f"{head}.json").read_text())
+        self.assertEqual((rec["deferred"], rec["target"]), ("image_stale", "pr-7"))
+        first = rec["deferred_since"]
+        rec["deferred_since"] = "2020-01-01T00:00:00Z"
+        (self.vhome / "heads" / f"{head}.json").write_text(json.dumps(rec))
+        self.dispatch("validate-pr", "7", "--head", head, **stale)
+        rec = json.loads((self.vhome / "heads" / f"{head}.json").read_text())
+        self.assertEqual(rec["deferred_since"], "2020-01-01T00:00:00Z", "the first time is kept")
+        self.assertTrue(first.endswith("Z"))
+        # a run that gets past every check clears the deferral and old refusals
+        rec.update(refused="base_not_develop", refused_base="release/1")
+        (self.vhome / "heads" / f"{head}.json").write_text(json.dumps(rec))
+        rc, line, p = self.dispatch("validate-pr", "7", "--head", head)
+        self.assertTrue(line.startswith("VALIDATE_DISPATCHED"), p.stdout + p.stderr)
+        rec = json.loads((self.vhome / "heads" / f"{head}.json").read_text())
+        for k in ("deferred", "deferred_since", "refused", "refused_base"):
+            self.assertNotIn(k, rec)
+
+    def test_a_refusal_records_the_base(self):
+        # nit 5: a later base change clears it for the preflight
+        head = self.pr(7)
+        self.add(21, head, baseRefName="release/1")
+        self.dispatch("validate-pr", "21", "--head", head)
+        rec = json.loads((self.vhome / "heads" / f"{head}.json").read_text())
+        self.assertEqual((rec["refused"], rec["refused_base"]), ("base_not_develop", "release/1"))
+
+    def test_the_liveness_rule_is_the_shared_one(self):
+        # should-fix 1: prvalidate and the preflight use validatorowners.py
+        import validatorowners
+        self.assertIs(prvalidate.owner_live, validatorowners.owner_live)
+        now = time.time()
+        live = validatorowners.owner_live
+        self.assertTrue(live({"token": "x", "started_epoch": now, "pid": os.getpid()}, now))
+        self.assertFalse(live({"token": "x", "started_epoch": now, "pid": 2 ** 22 + 12345}, now))
+        self.assertTrue(live({"token": "x", "started_epoch": now - 60}, now), "no pid yet: 10 minutes")
+        self.assertFalse(live({"token": "x", "started_epoch": now - 601}, now))
+        self.assertFalse(live({"started_epoch": now, "pid": os.getpid()}, now), "no token")
+        self.assertFalse(live({"token": "x", "started_epoch": now, "pid": True}, now))
 
 
 if __name__ == "__main__":

@@ -23,6 +23,7 @@ from datetime import datetime, timedelta, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
+import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
 HEAD = "a" * 40
 DEV = "d" * 40
@@ -48,10 +49,11 @@ def _load():
     return m
 
 
-def raw_pr(number=10, rollup=None, author="pipeline", head_oid=HEAD, draft=False, rollup_oid=None):
+def raw_pr(number=10, rollup=None, author="pipeline", head_oid=HEAD, draft=False, rollup_oid=None,
+           base_ref="develop"):
     return {
         "number": number, "title": f"PR #{number}", "body": "", "isDraft": draft,
-        "headRefName": f"feature/story-{number}-agent", "mergeable": "MERGEABLE",
+        "headRefName": f"feature/story-{number}-agent", "baseRefName": base_ref, "mergeable": "MERGEABLE",
         "mergeStateStatus": "CLEAN", "autoMergeRequest": None, "author_login": author, "labels": [],
         "timeline_items": [], "comments": [], "statusCheckRollup": rollup if rollup is not None else [GREEN],
         "latest_commit_date": "2026-12-05T09:00:00Z", "head_oid": head_oid, "approvals": [],
@@ -246,6 +248,70 @@ class TestReviewFixes(Base):
         self.write("owners/pr-8.json", {"token": "y", "started_epoch": time.time() - 10 * 3600})
         self.assertEqual(self.pf.validator_free_slots([]), 2, "a record past the lease TTL does not")
         self.assertIsNone(self.pf.compute_validate_develop(DEV, {}, [], {"available": True}, [], slots=0))
+
+    def test_owner_records_use_the_shared_liveness_rule(self):
+        # should-fix 1: a dead pid frees the slot; no pid yet counts 10 minutes
+        import time
+        os.environ["CFGMS_PR_VALIDATE_MAX"] = "1"
+        self.write("owners/pr-9.json", {"token": "x", "started_epoch": time.time(), "pid": 2 ** 22 + 12345})
+        self.assertEqual(self.pf.validator_free_slots([]), 1, "dead process")
+        self.write("owners/pr-9.json", {"token": "x", "started_epoch": time.time(), "pid": os.getpid()})
+        self.assertEqual(self.pf.validator_free_slots([]), 0, "living process")
+        self.write("owners/pr-9.json", {"token": "x", "started_epoch": time.time() - 700})
+        self.assertEqual(self.pf.validator_free_slots([]), 1, "no pid after 10 minutes")
+        self.assertEqual(self.pf.validator_live_targets(None), None)
+
+    def test_a_prs_own_older_run_does_not_hold_its_newest_head(self):
+        # should-fix 1: pr-11 runs an older head and holds the only slot
+        sums = [self.summary(number=n, head_oid=f"{n:040x}") for n in (11, 12)]
+        recs = self.pf.compute_validator_recommendations(sums, set(), NOW, ["cfg-validate-pr-11"],
+                                                         slots=0, live={"pr-11"})
+        self.assertEqual([r["pr"] for r in recs], [11], "pr-11 takes over its own slot; pr-12 waits")
+        recs = self.pf.compute_validator_recommendations(sums, set(), NOW, [], slots=1, live={"pr-11"})
+        self.assertEqual([r["pr"] for r in recs], [11, 12], "pr-11 uses no free slot")
+
+    def test_a_refusal_no_longer_holds_after_a_base_change(self):
+        # nit 5
+        s = self.summary(number=11, head_oid="b" * 40, base_ref="develop")
+        rec = {"refused": "base_not_develop", "refused_base": "release/1"}
+        recs = self.pf.compute_validator_recommendations([s], set(), NOW, [], head_record=lambda h: rec)
+        self.assertEqual([r["pr"] for r in recs], [11])
+        rec["refused_base"] = "develop"
+        self.assertEqual(self.pf.compute_validator_recommendations(
+            [s], set(), NOW, [], head_record=lambda h: rec), [])
+        rec.pop("refused_base")
+        self.assertEqual(self.pf.compute_validator_recommendations(
+            [s], set(), NOW, [], head_record=lambda h: rec), [], "no base recorded: still refused")
+
+    def test_a_long_image_stale_deferral_is_a_degraded_line(self):
+        # nit 4
+        from datetime import timedelta
+        s = self.summary(number=11, head_oid="b" * 40)
+        old = (NOW - timedelta(hours=3)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        new = (NOW - timedelta(minutes=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        lines = self.pf.validator_image_stale_reasons(
+            [s], NOW, head_record=lambda h: {"deferred": "image_stale", "deferred_since": old})
+        self.assertEqual(len(lines), 1)
+        self.assertIn("PR #11", lines[0])
+        self.assertIn("image_stale", lines[0])
+        self.assertEqual(self.pf.validator_image_stale_reasons(
+            [s], NOW, head_record=lambda h: {"deferred": "image_stale", "deferred_since": new}), [])
+        self.assertEqual(self.pf.validator_image_stale_reasons(
+            [s], NOW, head_record=lambda h: {"deferred": "busy", "deferred_since": old}), [])
+
+    def test_both_gate_readers_take_the_first_non_blank_line(self):
+        # nit 5
+        import subprocess
+        lib = os.path.join(SCRIPT_DIR, "..", "lib", "validator-gate.sh")
+        gate = os.environ["CFGMS_VALIDATOR_GATE_FILE"]
+        for text, want in (("\n\n  on extra\n", True), ("\n off\non\n", False), ("LIVE", True),
+                           ("\n\n", False), ("1", True), ("yes\n", False)):
+            with open(gate, "w") as f:
+                f.write(text)
+            self.assertEqual(self.pf.validator_gate_live(), want, repr(text))
+            rc = subprocess.run(["bash", "-c", f'source "{lib}"; validator_gate_live'],
+                                env=dict(os.environ)).returncode
+            self.assertEqual(rc == 0, want, f"shell: {text!r}")
 
     def test_heads_published_by_the_fsm_or_refused_are_skipped(self):
         s = self.summary()

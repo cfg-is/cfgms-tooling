@@ -800,6 +800,7 @@ query($branch: String!, $prSearch: String!) {
         body
         isDraft
         headRefName
+        baseRefName
         mergeable
         mergeStateStatus
         autoMergeRequest { enabledAt }
@@ -913,6 +914,7 @@ query($branch: String!, $prSearch: String!) {
             "body": n.get("body") or "",
             "isDraft": bool(n.get("isDraft")),
             "headRefName": n.get("headRefName", ""),
+            "baseRefName": n.get("baseRefName", ""),
             "mergeable": n.get("mergeable"),
             "mergeStateStatus": n.get("mergeStateStatus"),
             "autoMergeRequest": n.get("autoMergeRequest"),
@@ -3338,39 +3340,50 @@ def validator_max_running():
     return int(v) if v.isdigit() else 1
 
 
+def _validatorowners():
+    spec = importlib.util.spec_from_file_location(
+        "validatorowners", os.path.join(os.path.dirname(os.path.abspath(__file__)), "fsm", "validatorowners.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
 def validator_live_owner_targets(now=None):
-    """Targets whose owner record (prvalidate.py owners/) names a run started
-    within the lease TTL: runs that hold a validate slot."""
+    """Targets whose owner record (prvalidate.py owners/) names a live run,
+    by the rule prvalidate.py uses (fsm/validatorowners.py: token, within the
+    lease TTL, its pid alive, or no pid yet for 10 minutes)."""
+    owners = _validatorowners()
     now = now or datetime.now(timezone.utc).timestamp()
-    ttl = (validator_timeout_min() + 30) * 60
     out = set()
     try:
         files = list(validator_home().joinpath("owners").glob("*.json"))
     except OSError:
         return out
     for f in files:
-        rec = _validator_json("owners", f.name)
-        started = rec.get("started_epoch")
-        if rec.get("token") and isinstance(started, (int, float)) and now - started <= ttl:
+        if owners.owner_live(_validator_json("owners", f.name), now):
             out.add(f.name[:-5])
     return out
 
 
-def validator_free_slots(validators, now=None):
+def validator_live_targets(validators, now=None):
+    """Targets with a live run: running validator containers and live owner
+    records. None when the containers are not known."""
+    if validators is None:
+        return None
+    return {n.removeprefix("cfg-validate-") for n in validators} | validator_live_owner_targets(now)
+
+
+def validator_free_slots(validators, now=None, live=None):
     """Free validate slots: CFGMS_PR_VALIDATE_MAX less the live runs (running
     containers and owner records). None containers: 0 (unknown)."""
-    if validators is None:
+    live = validator_live_targets(validators, now) if live is None else live
+    if live is None:
         return 0
-    live = {n.removeprefix("cfg-validate-") for n in validators} | validator_live_owner_targets(now)
     return max(0, validator_max_running() - len(live))
 
 
 def validator_timeout_min():
-    for name in ("CFGMS_PR_VALIDATE_TIMEOUT_MIN", "CFGMS_FSM_VALIDATE_TIMEOUT_MIN"):
-        v = os.environ.get(name, "")
-        if v.isdigit() and int(v) > 0:
-            return int(v)
-    return 75
+    return _validatorowners().timeout_min()
 
 
 def validator_home():
@@ -3450,7 +3463,7 @@ def running_validator_containers():
 
 def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, validators,
                                       attempts=validator_head_attempts, timeout_min=None,
-                                      slots=None, head_record=validator_head_record):
+                                      slots=None, head_record=validator_head_record, live=None):
     """`validate_head {pr, head, reason}` for each open PR head that needs a
     validator run (DESIGN.md §7.1):
 
@@ -3465,8 +3478,14 @@ def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, vali
     released (an untrusted Dependabot PR is external), a PR without a head,
     a rollup not read to the end, a head the FSM publish already marked
     validated, or a head refused for a reason a later cycle cannot clear.
+    A non-retryable refusal no longer holds once the PR's base branch differs
+    from the base it was refused on.
     At most `slots` entries (the free validate slots; None: no cap), so one
-    cycle never starts more runs than CFGMS_PR_VALIDATE_MAX allows."""
+    cycle never starts more runs than CFGMS_PR_VALIDATE_MAX allows. A PR whose
+    own run of an older head holds a slot (`live`, the live targets) takes
+    that slot over: its newest head does not wait for a free one."""
+    live = live or set()
+    used = 0
     timeout_min = timeout_min or validator_timeout_min()
     recs = []
     for s in sorted(pr_summaries, key=lambda x: x["pr"]):
@@ -3480,7 +3499,9 @@ def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, vali
         hrec = head_record(head) or {}
         if hrec.get("published_by_fsm"):
             continue
-        if hrec.get("refused") and hrec["refused"] not in VALIDATOR_RETRYABLE_REFUSALS:
+        if (hrec.get("refused") and hrec["refused"] not in VALIDATOR_RETRYABLE_REFUSALS
+                and not (hrec.get("refused_base") and s.get("base_ref")
+                         and hrec["refused_base"] != s["base_ref"])):
             continue
         v = s.get("validator_status") or {"state": "none"}
         reason = None
@@ -3498,12 +3519,34 @@ def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, vali
             if n <= VALIDATOR_ERROR_RETRIES:
                 reason = f"validator error; retry {max(n, 1)}/{VALIDATOR_ERROR_RETRIES}"
         if reason:
-            if slots is not None and len(recs) >= slots:
-                break
+            own = f"pr-{s['pr']}" in live
+            if not own:
+                if slots is not None and used >= slots:
+                    continue
+                used += 1
             recs.append({"action": "validate_head", "pr": s["pr"], "head": head, "reason": reason,
                          "command": f"./.claude/tooling/scripts/agent-dispatch.sh validate-pr {s['pr']} "
                                     f"--head {head}"})
     return recs
+
+
+VALIDATOR_IMAGE_STALE_DEGRADED_HOURS = 2
+
+
+def validator_image_stale_reasons(pr_summaries, now, head_record=validator_head_record):
+    """A degraded line for each open PR head that validate-pr has deferred
+    for a stale agent image (agent-dispatch.sh note-deferral) for over
+    VALIDATOR_IMAGE_STALE_DEGRADED_HOURS: nothing rebuilt the image."""
+    out = []
+    for s in sorted(pr_summaries, key=lambda x: x["pr"]):
+        rec = head_record(s.get("head_oid") or "") or {}
+        if rec.get("deferred") != "image_stale":
+            continue
+        since = _parse_iso8601(rec.get("deferred_since"))
+        if since and (now - since).total_seconds() > VALIDATOR_IMAGE_STALE_DEGRADED_HOURS * 3600:
+            out.append(f"validator deferred image_stale for PR #{s['pr']} since {rec['deferred_since']}"
+                       f" (over {VALIDATOR_IMAGE_STALE_DEGRADED_HOURS}h): the agent image is not rebuilt")
+    return out
 
 
 def validator_develop_record():
@@ -5277,6 +5320,7 @@ def _build_pr_summaries(prs):
             "pr": pr["number"],
             "title": title,
             "head_ref": head,
+            "base_ref": pr.get("baseRefName", "") or "",
             "author_login": author_login,
             "is_external": pr_is_external,
             "is_released": pr_is_released,
@@ -5824,13 +5868,17 @@ def main():
     if validators is None:
         degraded_reasons.append("docker ps unavailable — validator containers unknown")
     out["validator_containers"] = validators or []
-    slots = validator_free_slots(validators)
+    live_validators = validator_live_targets(validators)
+    slots = validator_free_slots(validators, live=live_validators)
     out["validator_free_slots"] = slots
     out["validator_recommendations"] = compute_validator_recommendations(
-        pr_summaries, queued_pr_numbers, now, validators, slots=slots)
+        pr_summaries, queued_pr_numbers, now, validators, slots=slots, live=live_validators)
+    taken = sum(1 for r in out["validator_recommendations"]
+                if f"pr-{r['pr']}" not in (live_validators or set()))
     dev = compute_validate_develop(code_health.get("develop_sha"), develop_validation,
                                    out["validator_recommendations"], out.get("capacity"), validators,
-                                   slots=slots - len(out["validator_recommendations"]))
+                                   slots=slots - taken)
+    degraded_reasons.extend(validator_image_stale_reasons(pr_summaries, now))
     if dev:
         out["validator_recommendations"].append(dev)
 

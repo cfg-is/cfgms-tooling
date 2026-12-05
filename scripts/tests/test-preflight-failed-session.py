@@ -27,6 +27,7 @@ import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
+import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
 
 def _load_preflight():
