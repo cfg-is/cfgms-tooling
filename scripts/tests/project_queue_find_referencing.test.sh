@@ -67,6 +67,11 @@ set_item(4, body="Part of #6490.\nMore text.")                       # PullReque
 set_item(152, title="Draft mentions #6490 in title")                 # DraftIssue, title
 set_item(203, body="Follow-up for #6490 found during review.")       # DraftIssue (203%3==2), body only, status None (203%4==3)
 items[152]["status"] = None
+# Plain substring, no word boundary: '#64901' contains '#6490' and matches
+set_item(30, body="Tracked in #64901 as well.")                      # Issue (30%3==0), status Done (30%4==2)
+# Case-sensitivity: item 0 holds 'wire trigger' in lower case only; item 40
+# holds 'Wire Trigger'. A search for 'Wire Trigger' returns item 40 only.
+set_item(40, title="Rotate the Wire Trigger keys")                   # PullRequest (40%3==1), status Ready (40%4==0)
 # A near miss that must not match '#6490': '#649' alone and '#6409'
 set_item(10, title="Not it: #649 and #6409")
 # Metacharacter text (criterion 5): one exact hit, one partial that must not match
@@ -143,6 +148,8 @@ want = [
      "title": "Epic child: wire trigger (#6490)"},
     {"item_id": "PVTI_004", "issue_num": 1004, "type": "PullRequest", "status": "Ready",
      "title": "Item 4 about #649 and #12"},
+    {"item_id": "PVTI_030", "issue_num": 1030, "type": "Issue", "status": "Done",
+     "title": "Item 30 about #649 and #12"},
     {"item_id": "PVTI_152", "issue_num": None, "type": "DraftIssue", "status": None,
      "title": "Draft mentions #6490 in title"},
     {"item_id": "PVTI_203", "issue_num": None, "type": "DraftIssue", "status": None,
@@ -153,8 +160,29 @@ if got != want:
     print("        want: %s" % json.dumps(want))
     sys.exit(1)
 PYEOF
-then ok "stdout is the JSON array of the 4 matching items with item_id, issue_num, type, status, title"
-else bad "stdout is the JSON array of the 4 matching items"; fi
+then ok "stdout is the JSON array of the 5 matching items with item_id, issue_num, type, status, title"
+else bad "stdout is the JSON array of the 5 matching items"; fi
+if python3 -c 'import json,sys; sys.exit(0 if "PVTI_030" in [g.get("item_id") for g in json.load(open(sys.argv[1]))] else 1)' "$O1" 2>/dev/null
+then ok "plain substring: the item holding only '#64901' is returned for '#6490' (no word boundary)"
+else bad "plain substring: the item holding only '#64901' is returned for '#6490' (no word boundary)"; fi
+
+# --- 1b. Case-sensitive match -------------------------------------------------
+echo "1b. find-referencing 'Wire Trigger' is case-sensitive"
+L1b="$WORK/log1b"; O1b="$WORK/out1b"; E1b="$WORK/err1b"
+run_pq "$L1b" "$O1b" "$E1b" find-referencing 'Wire Trigger'
+if [[ $RC -eq 0 ]]; then ok "exit 0"; else bad "exit 0" "rc=$RC stderr=$(cat "$E1b")"; fi
+if python3 - "$O1b" <<'PYEOF'
+import json, sys
+try:
+    ids = [g.get("item_id") for g in json.load(open(sys.argv[1]))]
+except Exception as e:
+    print("        stdout is not JSON: %s" % e); sys.exit(1)
+if ids != ["PVTI_040"]:
+    print("        got item ids %r, want ['PVTI_040'] (PVTI_000 holds only 'wire trigger')" % ids)
+    sys.exit(1)
+PYEOF
+then ok "the item holding only 'wire trigger' (other case) is not returned; 'Wire Trigger' is"
+else bad "the item holding only 'wire trigger' (other case) is not returned"; fi
 
 # --- 2. Three paged requests, cursor passed as a variable ---------------------
 echo "2. one request per 100-item page, cursor chained through variables"
