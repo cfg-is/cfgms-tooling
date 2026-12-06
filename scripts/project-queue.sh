@@ -20,6 +20,7 @@ Usage: project-queue.sh <subcommand> [args]
 Subcommands:
   create-draft <story_num> <title> <body_file>   Create a draft project item (Status=Draft)
   list-by-status <status>                         List items by status (JSON array)
+  find-referencing <text>                         Items whose title or body contains <text> (JSON array); costs 1 GraphQL point per 100 items: use it instead of gh project item-list to search board text
   get-item <item_id>                              Get full item JSON
   item-for-issue <issue_num>                      Print the project item id of an issue (exit 3 when it has none)
   update-field <item_id> <field> <value>          Update a field value
@@ -242,6 +243,115 @@ while True:
             'item_id': item['id'],
             'issue_num': content.get('number', None),
             'title': content.get('title', '')
+        })
+    page_info = items_data['pageInfo']
+    if not page_info['hasNextPage']:
+        break
+    cursor = page_info['endCursor']
+
+print(json.dumps(results))
+PYEOF
+}
+
+# find-referencing: one full board scan with the list-by-status query shape
+# (items(first:100) whose only nested connection is fieldValues(first:20)), so
+# each page costs 1 GraphQL point. `gh project item-list` nests labels, users,
+# reviewers and pullRequests connections and costs about 101 points per page.
+# The search text is matched in the client as a plain, case-sensitive
+# substring; it never enters the query. Any unreadable page exits 1 with
+# GitHub's error and prints no partial array.
+cmd_find_referencing() {
+    [[ $# -ge 1 && -n "$1" ]] || {
+        printf 'Usage: %s find-referencing <text>\n' "$0" >&2
+        exit 2
+    }
+    local text="$1"
+    _require_yaml
+
+    local project_id
+    project_id=$(_yaml_get project_id)
+
+    GQ_PROJECT_ID="$project_id" GQ_TEXT="$text" python3 - <<'PYEOF'
+import json, os, subprocess, sys
+
+
+def graphql(payload):
+    r = subprocess.run(
+        ['gh', 'api', 'graphql', '--input', '-'],
+        input=json.dumps(payload).encode(),
+        capture_output=True
+    )
+    if r.returncode != 0:
+        print(r.stderr.decode().strip(), file=sys.stderr)
+        sys.exit(1)
+    resp = json.loads(r.stdout)
+    if resp.get('errors'):
+        for e in resp['errors']:
+            print(e.get('message', str(e)), file=sys.stderr)
+        sys.exit(1)
+    return resp['data']
+
+
+project_id = os.environ['GQ_PROJECT_ID']
+text = os.environ['GQ_TEXT']
+
+query = (
+    'query($p:ID!,$cursor:String){'
+    'node(id:$p){'
+    '...on ProjectV2{'
+    'items(first:100,after:$cursor){'
+    'pageInfo{hasNextPage endCursor}'
+    'nodes{'
+    'id '
+    'content{'
+    '__typename '
+    '...on DraftIssue{title body}'
+    '...on Issue{number title body}'
+    '...on PullRequest{number title body}'
+    '}'
+    'fieldValues(first:20){'
+    'nodes{'
+    '...on ProjectV2ItemFieldSingleSelectValue{'
+    'name '
+    'field{...on ProjectV2SingleSelectField{name}}'
+    '}'
+    '}'
+    '}'
+    '}'
+    '}'
+    '}'
+    '}'
+    '}'
+)
+
+results = []
+cursor = None
+while True:
+    variables = {'p': project_id}
+    if cursor:
+        variables['cursor'] = cursor
+    data = graphql({'query': query, 'variables': variables})
+    items_data = data['node']['items']
+    for item in items_data['nodes']:
+        content = item.get('content') or {}
+        title = content.get('title') or ''
+        body = content.get('body') or ''
+        if text not in title and text not in body:
+            continue
+        status_val = None
+        for fv in (item.get('fieldValues') or {}).get('nodes', []):
+            if not fv:
+                continue
+            field = (fv.get('field') or {})
+            if field.get('name', '').lower() == 'status':
+                status_val = fv.get('name')
+                break
+        results.append({
+            'item_id': item['id'],
+            'issue_num': content.get('number', None),
+            'type': content.get('__typename'),
+            'status': status_val,
+            'title': title
         })
     page_info = items_data['pageInfo']
     if not page_info['hasNextPage']:
@@ -839,6 +949,7 @@ shift
 case "$subcommand" in
     create-draft)   cmd_create_draft "$@" ;;
     list-by-status) cmd_list_by_status "$@" ;;
+    find-referencing) cmd_find_referencing "$@" ;;
     get-item)       cmd_get_item "$@" ;;
     item-for-issue) cmd_item_for_issue "$@" ;;
     update-field)   cmd_update_field "$@" ;;
