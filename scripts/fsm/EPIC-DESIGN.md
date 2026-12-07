@@ -989,9 +989,14 @@ owner that wants to leak.
   after `CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS` (default 5); `review-pr`
   waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS` (default 30), then says
   `REVIEW_REFUSED:<pr>:resources (capacity lock busy)`, exit 3. The PR
-  validator holds the lock only until it records its owner, not until its
-  container exists (it starts in the detached run), so a PR validator and
-  another `review` can still both pass at one free slot. Two owners at the
+  validator takes the lock twice: `start` checks capacity under it up to
+  the run's owner record, and the detached run, after its clone build,
+  takes it again (polled for up to 10 minutes), checks capacity (`review`)
+  again under it and holds it until `docker run -d` returned
+  (`prvalidate.start_container`). A full recheck, or the lock still held,
+  defers the run: no verdict, the owner record and the lease are given
+  back, the head record says `deferred` (`resources` or `busy`), and the
+  preflight dispatches the head again. Two owners at the
   same time on one host are not tested. The gate
   measures host resources (memory, disk, CPU load, a count of 2 per CPU, the
   review reserve); it does not measure model usage, so owners that run at

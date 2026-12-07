@@ -18,6 +18,9 @@ reserve free once an agent runs.
     from its capacity check until `docker run -d` returned: two validators
     racing at one free raw slot start one container (agent-dispatch.sh
     review-pr takes the same lock: capacity.test.sh T3b).
+  - the PR validator's detached run checks capacity again under that lock
+    right before `docker run -d`: a PR validator and a slice validator
+    racing at one free raw slot start one container; the loser defers.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-validator-capacity.py
 """
@@ -320,6 +323,132 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.assertEqual(self.admitted, 0)
         self.assertGreater(f._capacity_due, time.time())
         self.assertIn("host capacity lock", f.notes[0][1]["info"])
+
+    # --- the PR validator's detached run (prvalidate.execute) ---------------
+    def pr_run(self, pr=7):
+        """A PR validator whose start() already passed: owner record, lease
+        and head record set, the job written. Returns (home, svc, job_file,
+        target, record) for prvalidate.execute."""
+        p = mock.patch.dict(os.environ, {"CFGMS_AGENT_CAPACITY_GATE": "on"})
+        p.start()
+        self.addCleanup(p.stop)
+        for target, attr, value in (
+                (prvalidate.adapters, "capacity_ok", lambda cmd=None, kind="launch": self.capacity(kind)),
+                (prvalidate.Home, "repo", lambda home: object()),
+                (prvalidate, "tooling_sha", lambda repo, sha: None)):
+            p = mock.patch.object(target, attr, value)
+            p.start()
+            self.addCleanup(p.stop)
+        home = prvalidate.Home(self.tmp / "vhome")
+        head = "c" * 40
+        t = prvalidate.Target(pr=pr, head=head, base_branch="develop")
+        token = "tok" + "0" * 13
+        home.set_owner(t.name, {"token": token, "sha": head, "started": prvalidate.now_iso(),
+                                "started_epoch": time.time()})
+        home.update_head(head, target=t.name, attempts=1, last="running")
+        job = {"target": t.to_dict(), "token": token, "cache": "throwaway", "image": None,
+               "key": None, "tooling_src": "", "merge_base": "a" * 40, "base_tip": "a" * 40,
+               "tree": "b" * 40}
+        job_file = home.p("jobs", f"{t.name}-{token}.json")
+        home.write_json(job, "jobs", job_file.name)
+        rec = types.SimpleNamespace(posts=[], released=[])
+        svc = types.SimpleNamespace(
+            docker=types.SimpleNamespace(running_names=lambda prefix: []),
+            post=lambda sha, state, desc, log=None: rec.posts.append(state),
+            helper=types.SimpleNamespace(lease_release=lambda key: rec.released.append(key)))
+        return home, svc, job_file, t, rec
+
+    def test_a_pr_validator_and_a_slice_validator_racing_at_one_free_slot_start_one_container(self):
+        # start() of the PR validator passed while no container existed; its
+        # container starts only after the clone build, in the detached run.
+        # A slice validator asks in that window: the run checks again under
+        # the host capacity lock right before docker run -d.
+        home, svc, job_file, t, rec = self.pr_run()
+        f = self.fake(1)
+        go = threading.Barrier(2)
+        out = {}
+
+        def slice_validator():
+            go.wait()
+            epic.EpicSupervisor.start_validation(f)
+
+        def pr_validator():
+            go.wait()
+            out["res"] = prvalidate.execute(home, svc, job_file)
+        threads = [threading.Thread(target=slice_validator), threading.Thread(target=pr_validator)]
+        for th in threads:
+            th.start()
+        threads[0].join(10)               # the slice validator's poll returns at once
+        # settled: the PR run ended (deferred), or it holds the only container
+        # (the slice validator deferred), or a second container exists
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline:
+            with self.mu:
+                n = self.containers
+            if "res" in out or n >= 2 or (f._val is None and n == 1):
+                break
+            time.sleep(0.05)
+        time.sleep(0.3)
+        with self.mu:
+            containers, admitted = self.containers, self.admitted
+        self.release_containers.set()
+        for th in threads:
+            th.join(10)
+        if f._val is not None:
+            f._val["thread"].join(10)
+        self.assertEqual(containers, 1, "a PR validator and a slice validator at one free slot: one container")
+        self.assertEqual(admitted, 1, "only one of them may pass the capacity check")
+        if f._val is not None:
+            # the slice validator won: the PR validator's run deferred
+            self.assertEqual(out["res"]["verdict"], "deferred")
+            head = home.head_record(t.sha)
+            self.assertEqual((head.get("last"), head.get("deferred")), ("deferred", "resources"))
+            self.assertEqual(home.owner(t.name), {}, "the owner record is given back")
+            self.assertEqual(rec.released, ["val-pr-7"], "the lease is given back")
+            self.assertEqual(rec.posts, [], "no verdict is posted for a deferred run")
+        else:
+            self.assertEqual(out["res"]["verdict"], "pass")
+        lock = validator.CapacityLock()
+        self.assertTrue(lock.try_acquire(), "the lock is free after both")
+        lock.release()
+
+    def test_the_pr_validator_run_defers_when_the_slot_was_taken(self):
+        home, svc, job_file, t, rec = self.pr_run()
+        self.containers = 1               # another `review` took the last slot
+        res = prvalidate.execute(home, svc, job_file)
+        self.assertEqual(res["verdict"], "deferred")
+        self.assertEqual(self.containers, 1, "no second container")
+        self.assertEqual(home.head_record(t.sha)["deferred"], "resources")
+        self.assertEqual(rec.posts, [])
+        lock = validator.CapacityLock()
+        self.assertTrue(lock.try_acquire(), "the lock is given back after a deferral")
+        lock.release()
+
+    def test_the_pr_validator_run_defers_busy_when_the_lock_stays_held(self):
+        home, svc, job_file, t, rec = self.pr_run()
+        held = validator.CapacityLock()
+        self.assertTrue(held.try_acquire())
+        self.addCleanup(held.release)
+        with mock.patch.object(prvalidate, "DETACHED_LOCK_WAIT_SECS", 0.3):
+            res = prvalidate.execute(home, svc, job_file)
+        self.assertEqual(res["verdict"], "deferred")
+        self.assertEqual(self.admitted, 0, "the gate is not asked without the lock")
+        self.assertEqual(self.containers, 0)
+        self.assertEqual(home.head_record(t.sha)["deferred"], "busy")
+        self.assertEqual(rec.released, ["val-pr-7"])
+
+    def test_the_pr_validator_run_releases_the_lock_when_docker_run_fails(self):
+        home, svc, job_file, t, rec = self.pr_run()
+
+        def broken(*a, **k):
+            raise RuntimeError("no runtime")
+        with mock.patch.object(validator, "run_validator", broken):
+            res = prvalidate.execute(home, svc, job_file)
+        self.assertEqual(res["verdict"], "infra_error")
+        self.assertEqual(rec.posts, ["error"])
+        lock = validator.CapacityLock()
+        self.assertTrue(lock.try_acquire(), "the lock is free after a failed start")
+        lock.release()
 
 
 

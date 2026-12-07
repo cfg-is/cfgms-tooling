@@ -357,6 +357,28 @@ class TestReviewFixes(Base):
         self.assertEqual(r["action"], "validate_develop")
         self.assertIn("died", r["reason"])
 
+    def test_a_run_deferred_before_its_container_is_dispatched_again(self):
+        # Issue #140: the detached run's capacity recheck deferred it; its
+        # fresh `pending` has no run behind it
+        s = self.summary(rollup=[GREEN, vstatus("pending")])
+        for why in ("resources", "busy"):
+            rec = {"last": "deferred", "deferred": why}
+            r = self.pf.compute_validator_recommendations([s], set(), NOW, [], head_record=lambda h: rec)
+            self.assertEqual([x["pr"] for x in r], [10], why)
+            self.assertIn(f"deferred ({why})", r[0]["reason"])
+            self.assertEqual(self.pf.compute_validator_recommendations(
+                [s], set(), NOW, [], head_record=lambda h: rec, live={"pr-10"}), [],
+                "a live run of the PR: not again")
+        running = {"last": "running", "deferred": "resources"}
+        self.assertEqual(self.pf.compute_validator_recommendations(
+            [s], set(), NOW, [], head_record=lambda h: running), [], "a running head waits")
+        stale = {"last": "deferred", "deferred": "image_stale"}
+        self.assertEqual(self.pf.compute_validator_recommendations(
+            [s], set(), NOW, [], head_record=lambda h: stale), [], "only the run deferrals")
+        r = self.pf.compute_validate_develop(DEV, {"sha": DEV, "verdict": "deferred"}, [],
+                                             {"available": True}, [], now=NOW)
+        self.assertIn("deferred", r["reason"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

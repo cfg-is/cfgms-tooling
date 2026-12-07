@@ -3426,6 +3426,12 @@ VALIDATOR_ERROR_RETRIES = 2
 #: and unreleased external PRs on its own; a moved head is a new head).
 VALIDATOR_RETRYABLE_REFUSALS = frozenset({"draft", "external_unreleased", "head_moved"})
 
+#: Deferrals the detached validator run records when its capacity recheck,
+#: right before its container starts, finds the host full (`resources`) or
+#: the capacity lock held (`busy`) (prvalidate.defer_run). Its `pending`
+#: status stays on the head with no run behind it: dispatch it again.
+VALIDATOR_RUN_DEFERRALS = frozenset({"resources", "busy"})
+
 
 def _validatorgate():
     spec = importlib.util.spec_from_file_location(
@@ -3619,7 +3625,11 @@ def compute_validator_recommendations(pr_summaries, queued_pr_numbers, now, vali
             reason = "no validator status on the head"
         elif v["state"] == "pending":
             at = _parse_iso8601(v.get("at"))
-            if (validators is not None and at is not None
+            if (hrec.get("last") == "deferred" and hrec.get("deferred") in VALIDATOR_RUN_DEFERRALS
+                    and f"pr-{s['pr']}" not in live):
+                reason = (f"validator run deferred ({hrec['deferred']}) before its container"
+                          " started; dispatch again")
+            elif (validators is not None and at is not None
                     and f"cfg-validate-pr-{s['pr']}" not in validators
                     and (now - at).total_seconds() / 60 > timeout_min + VALIDATOR_STALE_GRACE_MIN):
                 reason = (f"validator pending since {v['at']} (over {timeout_min + VALIDATOR_STALE_GRACE_MIN}m)"
@@ -3685,6 +3695,10 @@ def compute_validate_develop(develop_sha, record, head_recs, capacity, validator
             if at is None or (now - at).total_seconds() <= (validator_timeout_min() + 30) * 60:
                 return None
             reason = "base branch tip run died (running record past the lease TTL); retry"
+        elif verdict == "deferred":
+            # the run's capacity recheck deferred it before its container
+            # started (prvalidate.defer_run): no verdict, dispatch again
+            reason = "base branch tip run deferred before its container started; retry"
         elif verdict != "infra_error" or attempts(develop_sha) > VALIDATOR_ERROR_RETRIES:
             return None
         else:

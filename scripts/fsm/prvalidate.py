@@ -16,7 +16,8 @@ checks (PR state, draft, base, author trust). `start` does, in order:
   2. the clone key: merge base (PR: merge-base(head, base tip); develop: the
      first parent), tree, image id; a passing key in <home>/verdicts.json
      posts `success` again and prints VALIDATE_CACHED;
-  3. capacity, under one host lock held up to the run's owner record: the
+  3. capacity, under the host capacity lock (<home>/capacity.lock) held up
+     to the run's owner record, and checked again in the run (step 5): the
      host capacity gate (kind `review`: the validator may use the shared
      review reserve) and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
      runs (owner records of a living run, and running containers); full
@@ -27,8 +28,13 @@ checks (PR state, draft, base, author trust). `start` does, in order:
      defers;
   5. removes an older container of the same target, posts `pending` on the
      head, and starts the run as a detached host process (own session). The
-     run builds the clone, runs the validator container, posts the final
-     `success`, `failure` or `error`, and releases the lease.
+     run builds the clone, takes the host capacity lock again, checks step 3
+     again under it and starts the validator container (the lock is released
+     once `docker run -d` returned), posts the final `success`, `failure` or
+     `error`, and releases the lease. A full recheck defers the run: no
+     verdict, the owner record and the lease are given back, and the head
+     record says `deferred` (`resources`, or `busy` when the lock stays
+     held), so the preflight dispatches the head again.
 
 Clone shape (validator.build_clone): HEAD = the merge base, the index and work
 tree = the head's tree (so `git diff --cached` is the PR's change),
@@ -575,6 +581,67 @@ def describe(res, minutes):
     return "error", f"validator infrastructure error: {why}"
 
 
+def capacity_lock(home, wait):
+    """The host capacity lock (validator.CapacityLock, the file start() and
+    the slice validator take), polled without blocking for `wait` seconds;
+    then Deferred("busy"). The caller releases it."""
+    lock = validator.CapacityLock(home.p(validator.CAPACITY_LOCK_NAME))
+    deadline = time.monotonic() + wait
+    while not lock.try_acquire():
+        if time.monotonic() >= deadline:
+            raise Deferred("busy")
+        time.sleep(0.2)
+    return lock
+
+
+def start_container(home, svc, t, argv, minutes):
+    """Check capacity again under the host capacity lock right before
+    `docker run -d`, and hold the lock until the container exists.
+
+    start() checked capacity under the same lock, but its run starts the
+    container only here, after the clone build. A slice validator or a
+    reviewer (kind `review` too) may have taken the last free slot since:
+    the recheck defers this run then (Deferred), instead of both running at
+    one free slot. The lock is released once `docker run -d` returned, or on
+    any other exit."""
+    lock = capacity_lock(home, home.lock_wait if home.lock_wait is not None else LOCK_WAIT_SECS)
+    try:
+        capacity_gate(home, svc, t)
+        return validator.run_validator(svc.docker, argv, t.container, minutes,
+                                       home.p("logs", f"{t.name}-{t.sha7}.log"),
+                                       on_started=lock.release)
+    finally:
+        lock.release()
+
+
+def defer_run(home, svc, t, token, reason, log):
+    """The run deferred before its container started: no verdict. The owner
+    record and the lease are given back so the next cycle starts it again;
+    the head record (and develop.json) say `deferred`, and the preflight
+    dispatches the head again (po-cycle-preflight.py, VALIDATOR_RUN_DEFERRALS).
+    The pending status stays: the next start posts pending again."""
+    res = {"verdict": "deferred", "reason": reason, "exit_code": None, "timed_out": False,
+           "duration_seconds": 0, "log_tail": ""}
+    if home.owner(t.name).get("token") != token:
+        log("superseded by a newer run: no deferral recorded, lease kept")
+        return res
+    try:
+        for what, step in (
+                ("head record", lambda: home.update_head(t.sha, target=t.name, last="deferred")),
+                ("deferral", lambda: note_deferral(home, t.sha, t.name, reason)),
+                ("develop record", lambda: t.kind == "develop" and home.write_json(
+                    {"sha": t.sha, "verdict": "deferred", "reason": reason, "at": now_iso(),
+                     "base_branch": t.base_branch}, "develop.json")),
+                ("owner record", lambda: home.clear_owner(t.name, token))):
+            try:
+                step()
+            except (Deferred, OSError) as exc:
+                log(f"{what} not written: {type(exc).__name__}: {adapters.one_line(exc)[:120]}")
+    finally:
+        svc.helper.lease_release(t.lease_key)
+    return res
+
+
 def execute(home, svc, job_file):
     """Build the clone, run the validator, post the verdict, release the lease."""
     job = json.loads(Path(job_file).read_text())
@@ -602,6 +669,7 @@ def execute(home, svc, job_file):
     cache = home.p("caches", work)
     minutes = timeout_min()
     res = None
+    deferred = None
     try:
         with home.lock(wait=RUN_LOCK_WAIT_SECS):
             repo = home.repo()
@@ -634,8 +702,10 @@ def execute(home, svc, job_file):
                 return {"verdict": "superseded", "exit_code": None, "timed_out": False,
                         "duration_seconds": 0, "log_tail": ""}
             log(f"validator starts ({'shared' if shared else 'throwaway'} cache)")
-            res = validator.run_validator(svc.docker, argv, t.container, minutes,
-                                          home.p("logs", f"{t.name}-{t.sha7}.log"))
+            res = start_container(home, svc, t, argv, minutes)
+    except Deferred as exc:
+        deferred = "busy" if str(exc) == "busy" else "resources"
+        log(f"deferred before the container started: {adapters.one_line(exc)[:200]}")
     except Exception as exc:
         log(f"run error: {type(exc).__name__}: {adapters.one_line(exc)[:300]}")
         res = {"verdict": "infra_error", "exit_code": None, "timed_out": False,
@@ -645,6 +715,8 @@ def execute(home, svc, job_file):
         safefs.remove_tree(cache)
         with contextlib.suppress(FileNotFoundError):
             Path(job_file).unlink()
+    if deferred:
+        return defer_run(home, svc, t, token, deferred, log)
     log(f"verdict {res['verdict']} (exit {res.get('exit_code')})")
     if not still_owner():
         # a newer run of this target took over: it posts and releases

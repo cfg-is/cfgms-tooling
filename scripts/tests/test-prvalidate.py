@@ -257,6 +257,7 @@ class TestSupersede(Base):
             class Docker:
                 def image_id(self, image): return ""
                 def rm_force(self, n): pass
+                def running_names(self, prefix): return []
                 def run_detached(self, argv):
                     # a newer run of the same PR takes over while this one runs
                     home.set_owner("pr-7", {"token": "newer"})
@@ -658,6 +659,7 @@ class TestReReview(DispatchBase):
             class Docker:
                 def image_id(self, image): return ""
                 def rm_force(self, n): pass
+                def running_names(self, prefix): return []
                 def run_detached(self, argv): pass
                 def wait(self, n, t): return 0
                 def logs_tail(self, n, lines): return "ok"

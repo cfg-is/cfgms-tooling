@@ -317,7 +317,12 @@ a verdict, not only FSM slices:
   started under 10 minutes ago. So a run counts before its container starts.
   `fsm/validatorowners.py` holds this rule for prvalidate and the preflight.
   The check, the lease and the owner record are one step under the host lock
-  `capacity.lock`.
+  `capacity.lock`. The detached run checks capacity again under the same
+  lock right before `docker run -d` and holds it until that returned; a
+  full recheck (or the lock held for 10 minutes) defers the run: no
+  verdict, the owner record and the lease are given back, and the head
+  record (`develop.json` for the base branch) says `deferred` with
+  `resources` or `busy`, so the preflight dispatches it again.
 - Host locks are tried without blocking for `CFGMS_PRV_LOCK_WAIT_SECS`
   (default 20 s), then `VALIDATE_DEFERRED:busy`. Fetches inside the lock
   time out after 300 s (`fetch_failed`). The detached run waits up to an
