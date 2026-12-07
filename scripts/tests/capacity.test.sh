@@ -180,7 +180,64 @@ check_rc "unknown --kind exits 2" "$rc" "2"
 
 # review-pr is the only launch path that passes the review kind.
 src="$(cat "$DISPATCH")"
-check_contains "review-pr gate uses the review kind" "$src" '_capacity_gate "${pr_num}" "REVIEW_REFUSED" review'
+check_contains "review-pr gate uses the review kind under the capacity lock" "$src" '_capacity_gate_locked "${pr_num}" "REVIEW_REFUSED" review'
+check_contains "review-pr gives the lock back once docker run -d returned" "$src" '# The container exists: it counts toward the capacity gate now.
+      _capacity_lock_release'
+check_contains "review-pr EXIT trap gives the lock back" "$src" "trap '_capacity_lock_release; [ -n \"\${REVIEW_LEASE_RELEASE_ON_EXIT:-}\" ]"
+
+# T3b: the host capacity lock is one file for review-pr (flock) and the slice
+# validator (fsm/validator.py CapacityLock): while one holds it, the other is
+# refused. A holder must give it back before the next caller is admitted.
+VHOME="$TMP/vhome"
+FSM_DIR="${SCRIPT_DIR}/../fsm"
+lock_env=(CFGMS_VALIDATOR_HOME="$VHOME" CFGMS_CAPACITY_LOCK_WAIT_SECS=0
+          CFGMS_TEST_REPO_ROOT="$TMP" CFGMS_TEST_CAPACITY_RUNNING=0 "${abundant[@]}")
+# shellcheck disable=SC2016
+bash_gate='source "$1" >/dev/null 2>&1 || exit 9
+if _capacity_gate_locked 77 REVIEW_REFUSED review; then echo ADMITTED; else echo REFUSED; fi'
+
+rc=0
+out="$(env "${lock_env[@]}" bash -c "$bash_gate" _ "$DISPATCH" 2>&1)" || rc=$?
+check_contains "lock free: review-pr is admitted" "$out" "ADMITTED"
+check_contains "the lock file is in the validator home" "$(ls "$VHOME" 2>&1)" "capacity.lock"
+
+# Python holds the lock; review-pr (wait 0) is refused.
+# shellcheck disable=SC2016
+py_hold='import subprocess, sys
+sys.path.insert(0, sys.argv[1])
+import validator
+lock = validator.CapacityLock()
+assert lock.try_acquire()
+r = subprocess.run(["bash", "-c", sys.argv[2], "_", sys.argv[3]], capture_output=True, text=True)
+print(r.stdout + r.stderr)
+lock.release()
+r = subprocess.run(["bash", "-c", sys.argv[2], "_", sys.argv[3]], capture_output=True, text=True)
+print("AFTER:" + r.stdout)'
+out="$(env "${lock_env[@]}" python3 -c "$py_hold" "$FSM_DIR" "$bash_gate" "$DISPATCH" 2>&1)" || true
+check_contains "validator holds the lock: review-pr refused" "$out" "REVIEW_REFUSED:77:resources (capacity lock busy)"
+check_contains "validator released the lock: review-pr admitted" "$out" "AFTER:ADMITTED"
+
+# review-pr holds the lock (admitted, container not started yet); the
+# validator cannot take it until _capacity_lock_release.
+# shellcheck disable=SC2016
+bash_hold='source "$1" >/dev/null 2>&1 || exit 9
+_capacity_gate_locked 77 REVIEW_REFUSED review >/dev/null || exit 8
+try='"'"'import sys; sys.path.insert(0, sys.argv[1]); import validator; l = validator.CapacityLock(); print("PY:" + str(l.try_acquire())); l.release()'"'"'
+python3 -c "$try" "$2"
+_capacity_lock_release
+python3 -c "$try" "$2"'
+out="$(env "${lock_env[@]}" bash -c "$bash_hold" _ "$DISPATCH" "$FSM_DIR" 2>&1)" || true
+check_contains "review-pr holds the lock: validator refused" "$(head -1 <<<"$out")" "PY:False"
+check_contains "review-pr released the lock: validator takes it" "$(tail -1 <<<"$out")" "PY:True"
+
+# A full gate gives the lock back (refused with no lock held).
+# shellcheck disable=SC2016
+bash_full='source "$1" >/dev/null 2>&1 || exit 9
+_capacity_gate_locked 77 REVIEW_REFUSED review || true
+echo "FD=${CAPACITY_LOCK_FD:-none}"'
+out="$(env "${lock_env[@]}" CFGMS_TEST_CAPACITY_RUNNING=$(( 2 * NCPU )) bash -c "$bash_full" _ "$DISPATCH" 2>&1)" || true
+check_contains "full gate: review-pr refused for resources" "$out" "REVIEW_REFUSED:77:resources"
+check_contains "full gate: no lock kept" "$out" "FD=none"
 
 # ---------------------------------------------------------------------------
 # T4: po-act dispatch-fix defers when the host is out of capacity (before lease).

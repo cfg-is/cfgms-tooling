@@ -1791,9 +1791,9 @@ except Exception: print('')" 2>/dev/null || true)
         # directory must be outside it) or an agent put one there. It is
         # never trusted: moved away when the notes are set up, else refused.
         _memory_git_gate "$epic_label" DISPATCH_REFUSED DISPATCH_NOTE "$epic_memory" || exit 3
-        # A new owner needs its own slot, one for its validator (the
-        # validator asks the same gate, fsm/epic.py) and the review reserve
-        # that the gate keeps once the owner runs (_capacity_owner_ok).
+        # A new owner needs 1 slot plus the shared review reserve
+        # (_capacity_owner_ok); its validators use that reserve (they ask
+        # kind `review`, fsm/epic.py).
         if ! cap=$(_capacity_owner_ok); then
           echo "DISPATCH_DEFERRED:${epic_label}:resources (${cap})"
           exit 0

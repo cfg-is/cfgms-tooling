@@ -92,6 +92,9 @@ OWNER = "OWNER"
 TICK_SECS = float(os.environ.get("CFGMS_FSM_EPIC_TICK_SECS", "2"))
 LANDING_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_LANDING_POLL_SECS", "60"))
 CAPACITY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_RETRY_SECS", "30"))
+# A busy host capacity lock (another validator or review-pr is between its
+# capacity check and its container start) is tried again sooner.
+CAPACITY_LOCK_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS", "5"))
 #: How often a slice in NEEDS_OWNER(checks_failed) fetches the base branch to
 #: see whether it moved (check_base_moved). A fetch, so not at every poll.
 BASE_MOVED_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS", "600"))
@@ -1284,6 +1287,28 @@ class EpicSupervisor(sup.Supervisor):
         now = time.time()
         if now < self._capacity_due:
             return
+        # The host-wide capacity lock is held from the capacity check until
+        # the validator container exists (or its start failed): a `review`
+        # is admitted at one free raw slot, and its container counts only
+        # once it exists, so without the lock two validators (or a
+        # validator and `review-pr`) could both pass at one free slot.
+        lock = validator.CapacityLock()
+        if not lock.try_acquire():
+            self._capacity_due = now + CAPACITY_LOCK_RETRY_SECS
+            self.note_once(("capacity_lock", n, rnd),
+                           info=f"slice {n}: validator waits for the host capacity lock")
+            return
+        started = False
+        try:
+            started = self._start_validation_locked(lock, n, rnd, base, tree, develop, image, now)
+        finally:
+            if not started:
+                lock.release()
+
+    def _start_validation_locked(self, lock, n, rnd, base, tree, develop, image, now):
+        """start_validation with the capacity lock held. True when the
+        validator thread started: it releases the lock once `docker run -d`
+        has returned."""
         # kind "review": the validator may use the shared review reserve,
         # which the owners' "launch" gate leaves free
         ok, why = self.svc.capacity("review")
@@ -1291,7 +1316,7 @@ class EpicSupervisor(sup.Supervisor):
             self._capacity_due = now + CAPACITY_RETRY_SECS
             self.note_once(("capacity", n, rnd), info=f"slice {n}: validator waits for capacity "
                                                        f"({str(why)[:100]})")
-            return
+            return False
         seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
         vdir = self.run.p("validate", f"v{seq}")
         validator.build_clone(self.repo, vdir / "repo", base, develop, tree, publish.PUBLIC_URL,
@@ -1313,16 +1338,20 @@ class EpicSupervisor(sup.Supervisor):
 
         def work():
             try:
-                job["result"] = validator.run_validator(self.svc.docker, argv, name, timeout, log_path)
+                job["result"] = validator.run_validator(self.svc.docker, argv, name, timeout, log_path,
+                                                        on_started=lock.release)
             except Exception as exc:       # never leave the loop waiting for a dead thread
                 job["result"] = {"verdict": "infra_error", "exit_code": None, "timed_out": False,
                                  "duration_seconds": 0, "log_tail": f"{type(exc).__name__}: {exc}"}
+            finally:
+                lock.release()
 
         job["thread"] = threading.Thread(target=work, name="fsm-validate", daemon=True)
         self.run.append("validate_start", slice=n, round=rnd, validate_seq=seq, validator=name,
                         base=base, tree=tree, develop=develop)
         self._val = job
         job["thread"].start()
+        return True
 
     def _validated(self, n, rnd, base, tree, rec, cache_hit=False):
         fields = {k: rec.get(k) for k in ("validator", "validate_seq", "duration_seconds")}

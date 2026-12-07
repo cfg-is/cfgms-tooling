@@ -14,12 +14,19 @@ reserve free once an agent runs.
     `review` is admitted and `launch` is refused.
   - the call sites ask with the right kind, recorded through svc.capacity or
     a patched adapters.capacity_ok.
+  - the slice validator holds the host capacity lock (validator.CapacityLock)
+    from its capacity check until `docker run -d` returned: two validators
+    racing at one free raw slot start one container (agent-dispatch.sh
+    review-pr takes the same lock: capacity.test.sh T3b).
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-validator-capacity.py
 """
+import functools
 import os
 import sys
 import tempfile
+import threading
+import time
 import types
 import unittest
 from pathlib import Path
@@ -31,6 +38,7 @@ import fsm_testlib as L  # noqa: E402
 import adapters  # noqa: E402
 import supervisor  # noqa: E402
 import epic  # noqa: E402
+import validator  # noqa: E402
 import prvalidate  # noqa: E402
 import slices as S  # noqa: E402
 import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
@@ -131,7 +139,9 @@ class CallSiteKinds(unittest.TestCase):
             book=types.SimpleNamespace(slices={1: sl}),
             svc=types.SimpleNamespace(docker=object(), capacity=rec),
             note_once=lambda key, **kw: notes.append((key, kw)))
-        epic.EpicSupervisor.start_validation(fake)
+        fake._start_validation_locked = functools.partial(epic.EpicSupervisor._start_validation_locked, fake)
+        with mock.patch.dict(os.environ, {"CFGMS_VALIDATOR_HOME": str(self.tmp / "vhome")}):
+            epic.EpicSupervisor.start_validation(fake)
         self.assertEqual(rec.kinds, ["review"])
         self.assertTrue(notes and "validator waits for capacity" in notes[0][1]["info"], notes)
 
@@ -187,6 +197,149 @@ class CallSiteKinds(unittest.TestCase):
             svc.capacity("launch")
         self.assertEqual([k for _, k in calls], ["launch", "review", "launch"])
         self.assertEqual({n for n, _ in calls}, {"agent-dispatch.sh"})
+
+
+class ValidatorCapacityLock(unittest.TestCase):
+    """The slice validator holds the host capacity lock from its capacity
+    check until its container exists (Issue #140 review). A `review` is
+    admitted at one free raw slot and its container counts only once it
+    exists: two validators racing at raw_free=1 must start one container."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="fsm-validator-lock-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.mu = threading.Lock()
+        self.containers = 0           # containers that exist (count toward the gate)
+        self.admitted = 0             # capacity checks that said ok
+        self.release_containers = threading.Event()
+        self.addCleanup(self.release_containers.set)
+        self.clone_delay = 0.3        # the window between the check and docker run -d
+        self.clone_error = None
+        patches = [
+            mock.patch.dict(os.environ, {"CFGMS_VALIDATOR_HOME": str(self.tmp / "vhome")}),
+            mock.patch.object(validator, "image_id", lambda docker: None),
+            mock.patch.object(validator.ValidationCache, "hit", lambda self, *a: None),
+            mock.patch.object(validator, "build_clone", self.build_clone),
+            mock.patch.object(validator, "shared_cache", lambda image: None),
+            mock.patch.object(validator, "docker_argv", lambda name, *a, **k: ["run", "-d", name]),
+            mock.patch.object(validator, "run_validator", self.run_validator),
+            mock.patch.object(epic.safefs, "ensure_plain_dir", lambda p: Path(p).mkdir(parents=True, exist_ok=True)),
+        ]
+        for p in patches:
+            p.start()
+            self.addCleanup(p.stop)
+
+    # one free raw slot: a `review` is admitted while no container exists
+    def capacity(self, kind="launch"):
+        with self.mu:
+            if self.containers < 1:
+                self.admitted += 1
+                return True, "CAPACITY_OK:slots=1"
+            return False, "CAPACITY_FULL:count:slots=0"
+
+    def build_clone(self, *a, **k):
+        time.sleep(self.clone_delay)
+        if self.clone_error:
+            raise self.clone_error
+
+    def run_validator(self, docker, argv, name, timeout, log_path, on_started=None):
+        with self.mu:
+            self.containers += 1      # docker run -d returned: the container exists
+        if on_started:
+            on_started()
+        self.release_containers.wait(10)
+        return {"verdict": "pass", "exit_code": 0, "timed_out": False, "duration_seconds": 0, "log_tail": ""}
+
+    def fake(self, i):
+        d = self.tmp / f"run{i}"
+        (d / "validate").mkdir(parents=True)
+        notes = []
+        sl = types.SimpleNamespace(state=S.VALIDATE, number=1, ctx=types.SimpleNamespace(round=1),
+                                   candidates={1: {"parent": "a" * 40, "tree": "b" * 40}})
+        f = types.SimpleNamespace(
+            _val=None, _capacity_due=0.0, x={}, repo=d, epic=900 + i, notes=notes,
+            params={"base_branch": "develop", "target": f"epic-{900 + i}"},
+            run=types.SimpleNamespace(run_id=f"run-{i}", append=lambda *a, **k: None,
+                                      p=lambda *parts: d.joinpath(*parts)),
+            book=types.SimpleNamespace(slices={1: sl}),
+            svc=types.SimpleNamespace(docker=object(), capacity=self.capacity),
+            tooling_populate=lambda base: None,
+            note_once=lambda key, **kw: notes.append((key, kw)))
+        f._start_validation_locked = functools.partial(epic.EpicSupervisor._start_validation_locked, f)
+        return f
+
+    def test_two_validators_racing_at_one_free_slot_start_one_container(self):
+        fakes = [self.fake(1), self.fake(2)]
+        go = threading.Barrier(2)
+
+        def poll(f):
+            go.wait()
+            epic.EpicSupervisor.start_validation(f)
+        threads = [threading.Thread(target=poll, args=(f,)) for f in fakes]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join(10)
+        started = [f for f in fakes if f._val is not None]
+        for f in started:
+            f._val["thread"].join(0.5)    # still running: the container waits
+        self.assertEqual(self.admitted, 1, "only one validator may pass the capacity check")
+        self.assertEqual(len(started), 1)
+        self.assertEqual(self.containers, 1)
+        waiting = [f for f in fakes if f._val is None][0]
+        self.assertTrue(any("capacity" in k[0] for k, _ in waiting.notes), waiting.notes)
+
+        # Once the first container is counted, the lock is free again and the
+        # waiting validator is refused by the gate, not by the lock.
+        waiting._capacity_due = 0.0
+        waiting.notes.clear()
+        lock = validator.CapacityLock()
+        self.assertTrue(lock.try_acquire())
+        lock.release()
+        epic.EpicSupervisor.start_validation(waiting)
+        self.assertIsNone(waiting._val)
+        self.assertEqual(self.containers, 1)
+
+    def test_a_failed_start_gives_the_lock_back(self):
+        self.clone_delay = 0
+        self.clone_error = RuntimeError("clone failed")
+        f = self.fake(1)
+        with self.assertRaises(RuntimeError):
+            epic.EpicSupervisor.start_validation(f)
+        lock = validator.CapacityLock()
+        self.assertTrue(lock.try_acquire(), "the lock must be free after a failed start")
+        lock.release()
+
+    def test_a_busy_lock_defers_the_validator_without_asking_the_gate(self):
+        held = validator.CapacityLock()
+        self.assertTrue(held.try_acquire())
+        self.addCleanup(held.release)
+        f = self.fake(1)
+        epic.EpicSupervisor.start_validation(f)
+        self.assertIsNone(f._val)
+        self.assertEqual(self.admitted, 0)
+        self.assertGreater(f._capacity_due, time.time())
+        self.assertIn("host capacity lock", f.notes[0][1]["info"])
+
+
+
+class RunValidatorOnStarted(unittest.TestCase):
+    def test_run_validator_calls_on_started_once_docker_run_returned(self):
+        tmp = Path(tempfile.mkdtemp(prefix="fsm-validator-onstarted-"))
+        self.addCleanup(lambda: __import__("shutil").rmtree(tmp, ignore_errors=True))
+        events = []
+
+        class D:
+            def rm_force(self, name):
+                events.append("rm")
+
+            def run_detached(self, argv):
+                events.append("run")
+                raise RuntimeError("no runtime")
+        r = validator.run_validator(D(), ["run", "-d"], "cfg-validate-1", 1, tmp / "v.log",
+                                    on_started=lambda: events.append("started"))
+        self.assertEqual(r["verdict"], "infra_error")
+        self.assertEqual(events, ["rm", "run", "started"])
 
 
 if __name__ == "__main__":

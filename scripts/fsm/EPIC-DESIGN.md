@@ -977,7 +977,22 @@ owner that wants to leak.
   reviewer. A validator can therefore start while every other slot holds
   an owner; it may wait behind one other validator or reviewer that holds
   the reserve, until that one ends. The reserve is shared, not one place
-  for each owner. Two owners at the same time on one host are not tested. The gate
+  for each owner. A `review` is admitted at one free raw slot, and its
+  container counts toward the gate only once it exists, so the slice
+  validator and `review-pr` hold the host-wide capacity lock (`flock` on
+  `<validator home>/capacity.lock`, `CFGMS_VALIDATOR_HOME`, default
+  `~/.cache/cfgms-validator`; the file `prvalidate.py` `Home.lock("capacity")`
+  takes) from the capacity check until the container exists or its start
+  failed (`validator.CapacityLock`, released when `docker run -d` returns;
+  `agent-dispatch.sh` `_capacity_gate_locked`). Two of them cannot both pass
+  at one free slot. A slice validator that finds the lock busy tries again
+  after `CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS` (default 5); `review-pr`
+  waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS` (default 30), then says
+  `REVIEW_REFUSED:<pr>:resources (capacity lock busy)`, exit 3. The PR
+  validator holds the lock only until it records its owner, not until its
+  container exists (it starts in the detached run), so a PR validator and
+  another `review` can still both pass at one free slot. Two owners at the
+  same time on one host are not tested. The gate
   measures host resources (memory, disk, CPU load, a count of 2 per CPU, the
   review reserve); it does not measure model usage, so owners that run at
   the same time can use up the model's usage limits.

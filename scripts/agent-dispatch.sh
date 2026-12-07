@@ -881,6 +881,59 @@ _capacity_gate() {
   return 0
 }
 
+# _capacity_gate_locked <skip_label> <emit_prefix> [launch|review]
+#   _capacity_gate under the host-wide capacity lock: flock on
+#   <validator home>/capacity.lock (CFGMS_VALIDATOR_HOME, default
+#   ~/.cache/cfgms-validator), the file the slice validator (fsm/epic.py,
+#   validator.CapacityLock) and the PR validator (fsm/prvalidate.py
+#   Home.lock("capacity")) take. A `review` is admitted at one free raw slot
+#   and its container counts only once it exists, so the caller keeps the
+#   lock from the check until its container exists, then calls
+#   _capacity_lock_release. On success returns 0 with the lock held; when the
+#   gate is full, the lock stays busy past CFGMS_CAPACITY_LOCK_WAIT_SECS
+#   (default 30) or flock is missing, prints
+#   "<emit_prefix>:<label>:resources (...)" and returns 1 with no lock held.
+#   CFGMS_AGENT_CAPACITY_GATE=off skips the lock with the gate.
+CAPACITY_LOCK_FD=""
+_capacity_gate_locked() {
+  local label="$1" prefix="$2" kind="${3:-launch}" home lock wait
+  [[ "${CFGMS_AGENT_CAPACITY_GATE:-on}" == "off" ]] && return 0
+  if ! command -v flock >/dev/null 2>&1; then
+    echo "${prefix}:${label}:resources (capacity lock unavailable: no flock)"
+    return 1
+  fi
+  home="${CFGMS_VALIDATOR_HOME:-${HOME}/.cache/cfgms-validator}"
+  lock="${home}/capacity.lock"
+  wait="${CFGMS_CAPACITY_LOCK_WAIT_SECS:-30}"
+  [[ "$wait" =~ ^[0-9]+$ ]] || wait=30
+  if ! mkdir -p -m 700 "$home" 2>/dev/null || [[ -L "$lock" ]] \
+      || ! exec {CAPACITY_LOCK_FD}>>"$lock"; then
+    CAPACITY_LOCK_FD=""
+    echo "${prefix}:${label}:resources (capacity lock unavailable)"
+    return 1
+  fi
+  if ! flock -w "$wait" "$CAPACITY_LOCK_FD"; then
+    _capacity_lock_release
+    echo "${prefix}:${label}:resources (capacity lock busy)"
+    return 1
+  fi
+  if ! _capacity_gate "$label" "$prefix" "$kind"; then
+    _capacity_lock_release
+    return 1
+  fi
+  return 0
+}
+
+# _capacity_lock_release: give back the lock _capacity_gate_locked took (no-op
+# when none is held). flock -u unlocks the open file itself, so a child that
+# inherited the descriptor does not keep the lock.
+_capacity_lock_release() {
+  [[ -n "${CAPACITY_LOCK_FD:-}" ]] || return 0
+  flock -u "$CAPACITY_LOCK_FD" 2>/dev/null || true
+  exec {CAPACITY_LOCK_FD}>&- || true
+  CAPACITY_LOCK_FD=""
+}
+
 # ---------------------------------------------------------------------------
 # Tier 1 credential lifecycle helpers (Issue #2124)
 # ---------------------------------------------------------------------------
@@ -4477,8 +4530,11 @@ for i in items:
       esac
     fi
 
-    # Resource admission gate before claiming the lease / cloning.
-    if ! _capacity_gate "${pr_num}" "REVIEW_REFUSED" review; then
+    # Resource admission gate before claiming the lease / cloning. It holds
+    # the host-wide capacity lock (shared with the slice and PR validators)
+    # until the review container exists: `docker run -d` below returned, or
+    # the run exits first (the EXIT trap and process exit give it back).
+    if ! _capacity_gate_locked "${pr_num}" "REVIEW_REFUSED" review; then
       exit 3
     fi
 
@@ -4501,7 +4557,7 @@ for i in items:
       *)      _emit_review_refused "$pr_num" "lease_error" ;;
     esac
     REVIEW_LEASE_RELEASE_ON_EXIT="pr-${pr_num}"
-    trap '[ -n "${REVIEW_LEASE_RELEASE_ON_EXIT:-}" ] && bash "$PIPELINE_HELPER" lease-release "$REVIEW_LEASE_RELEASE_ON_EXIT" >/dev/null 2>&1; true' EXIT
+    trap '_capacity_lock_release; [ -n "${REVIEW_LEASE_RELEASE_ON_EXIT:-}" ] && bash "$PIPELINE_HELPER" lease-release "$REVIEW_LEASE_RELEASE_ON_EXIT" >/dev/null 2>&1; true' EXIT
 
     # Stale clone cleanup (previous run crashed before docker rm got the dir).
     rm -rf "$clone_dir" 2>/dev/null || true
@@ -5017,6 +5073,8 @@ PROMPT_EOF
       --cap-add NET_ADMIN \
       --entrypoint /usr/local/bin/review-entrypoint.sh \
       cfg-agent:latest 2>&1); then
+      # The container exists: it counts toward the capacity gate now.
+      _capacity_lock_release
       # Launch succeeded — the container now owns the pr-<N> lease and releases it
       # on exit. Disarm the host-side release trap. A tokenless dependency
       # reviewer cannot release it: a detached host process waits for the
@@ -5046,6 +5104,7 @@ PROMPT_EOF
       gh api --method POST "repos/cfg-is/cfgms/issues/${pr_num}/labels" \
         -f "labels[]=review-agent" >/dev/null 2>&1 || true
     else
+      _capacity_lock_release
       # Launch failed — the EXIT trap releases the lease.
       echo "LAUNCH_FAILED:${container_name}:${container_id}"
       ledger_append_launch_failed "$container_name" "review"
