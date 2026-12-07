@@ -309,7 +309,8 @@ a verdict, not only FSM slices:
   `error` verdict).
 - Verdict cache: `(base branch, merge base, tree, image id)` in
   `~/.cache/cfgms-validator/verdicts.json`; passes only.
-- Capacity: the host capacity gate, then at most `CFGMS_PR_VALIDATE_MAX`
+- Capacity: the host capacity gate (kind `review`: a validator may use the
+  shared review reserve), then at most `CFGMS_PR_VALIDATE_MAX`
   (default 1) live PR and base-branch runs. A live run is a running
   validator container or a live owner record (`owners/<target>.json`): a
   token, started within the lease TTL, and its pid alive, or no pid yet and
@@ -503,8 +504,9 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   `dispatch --branch` are the one launch path for all modes. Before any side
   effect they apply, in order: the author gate (fix-pr, resolve-conflict,
   `--branch`), the capacity gate (as a `launch`, which leaves
-  `CFGMS_AGENT_REVIEW_RESERVE` slots, default 1, free for `review-pr` whenever
-  anything is running), the image staleness gate (refuse, exit 3,
+  `CFGMS_AGENT_REVIEW_RESERVE` slots, default 1, free for `review-pr` and the
+  slice and PR validators, which ask the `review` kind, whenever anything is
+  running), the image staleness gate (refuse, exit 3,
   when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this
   checkout's `devcontainer` tree; this path never rebuilds or retags the
   image, while review / interactive / investigator launches keep their

@@ -131,14 +131,14 @@ check "M1 live: no fallback" "$(field "$j" memory.fallback)" "False"
 check "M1 live: long-running agents count at live use (used 10240 MB)" "$(field "$j" memory.used_mb)" "10240"
 check "M1 live: no warming agent" "$(field "$j" memory.warming)" "0"
 check "M1 live: 4 memory slots ((27648-10240)//4096)" "$(field "$j" per_slot.mem)" "4"
-check "M1 live: an owner start fits (mem slots >= 2 + review reserve)" \
-  "$(( $(field "$j" per_slot.mem) >= 2 + $(field "$j" review_reserve) ))" "1"
+check "M1 live: an owner start fits (mem slots >= 1 + review reserve)" \
+  "$(( $(field "$j" per_slot.mem) >= 1 + $(field "$j" review_reserve) ))" "1"
 j="$(cap_json CFGMS_AGENT_MEM_MODE=reserve)"
 check "M1 reserve: mode reserve, no fallback" "$(field "$j" memory.mode memory.fallback)" "('reserve', False)"
 check "M1 reserve: 5 x 4096 counted (used 20480 MB)" "$(field "$j" memory.used_mb)" "20480"
 check "M1 reserve: 1 memory slot" "$(field "$j" per_slot.mem)" "1"
-check "M1 reserve: an owner start is held (mem slots < 2 + review reserve)" \
-  "$(( $(field "$j" per_slot.mem) >= 2 + $(field "$j" review_reserve) ))" "0"
+check "M1 reserve: an owner start is held (mem slots < 1 + review reserve)" \
+  "$(( $(field "$j" per_slot.mem) >= 1 + $(field "$j" review_reserve) ))" "0"
 
 # --- M2: 6 agents: reserve binds on memory, live does not. The FULL line says why.
 containers "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD"
@@ -257,7 +257,8 @@ for rt in docker podman; do
     "$(field "$j" running memory.warming_runs)" "(2, 1)"
 done
 rm -rf "$CFGMS_FSM_RUNS_DIR/story-1-a"
-# The preflight plans with the same slots: 4 raw, reserve 1 -> one owner (2 slots).
+# The preflight plans with the same slots: 4 raw, reserve 1 -> three owners
+# (1 launch slot each; the reserve stays free for validators and reviewers).
 containers
 j="$(cap_json)"
 starts="$(printf '%s' "$j" | python3 -c '
@@ -267,13 +268,13 @@ spec.loader.exec_module(pf)
 cap = json.load(sys.stdin)
 cap["raw_free_slots"] = cap["per_slot"]["mem"]          # memory only: the host CPU count does not matter here
 cap["binding"] = "mem"
-epics = [{"number": n, "title": "e", "kind": "epic"} for n in (1, 2, 3)]
-board = {"ready": [{"number": n, "item_id": "I%d" % n} for n in (1, 2, 3)]}
+epics = [{"number": n, "title": "e", "kind": "epic"} for n in (1, 2, 3, 4, 5)]
+board = {"ready": [{"number": n, "item_id": "I%d" % n} for n in (1, 2, 3, 4, 5)]}
 recs = pf.compute_owner_start_recommendations(epics, board, [], [], free_slots=pf.capacity_free_slots(cap),
                                               capacity_detail=pf.capacity_hold_detail(cap))
 print([r["action"] for r in recs], recs[-1].get("resources_detail", "")[:60])' "$PREFLIGHT")"
-check "M7: preflight gives one start of three from 4 slots, holds show the numbers" "$starts" \
-  "['start', 'hold', 'hold'] binding=mem (mem mode=live live_used=10240MB warming=0 burst"
+check "M7: preflight gives three starts of five from 4 slots, holds show the numbers" "$starts" \
+  "['start', 'start', 'start', 'hold', 'hold'] binding=mem (mem mode=live live_used=10240MB warming=0 burst"
 
 # --- M8: podman goes through the runtime abstraction and its time format. ---
 containers "running|$(python3 -c 'import sys,datetime; t=datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone(datetime.timedelta(hours=-5))); print(t.strftime("%Y-%m-%d %H:%M:%S.675678923 -0500 EST"))' $((NOW - 60)))" \

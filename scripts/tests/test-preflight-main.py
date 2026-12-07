@@ -242,18 +242,24 @@ class PreflightMain(unittest.TestCase):
 
     def test_the_capacity_snapshot_reaches_the_owner_starts(self):
         """main() passes out["capacity"].free_slots to the owner starts: a
-        new owner needs 2 slots."""
+        new owner needs 1 launch slot plus the shared review reserve (its
+        validator asks the review kind and may use the reserve)."""
         self.world["epics"] = [{"number": 7, "title": "epic 7"}, {"number": 8, "title": "epic 8"}]
         self.world["issues"]["8"] = {"title": "epic 8", "labels": ["epic"]}
         self.board = [item(7, "Ready", "epic 7"), item(8, "Ready", "epic 8")]
+        out = self.run_main({"available": True, "can_launch": True, "free_slots": 1})
+        self.assertEqual(self.starts(out), [(7, "start", "ready"), (8, "hold", "resources")])
         out = self.run_main({"available": True, "can_launch": True, "free_slots": 3})
-        self.assertEqual(self.starts(out), [(7, "start", "ready"), (8, "hold", "resources")])
-        # an idle host with 2 raw slots and a reserve of 1: no owner (the
-        # validator could never start); 3 raw slots: one
-        out = self.run_main({"available": True, "free_slots": 2, "raw_free_slots": 2, "review_reserve": 1})
+        self.assertEqual(self.starts(out), [(7, "start", "ready"), (8, "start", "ready")])
+        # an idle host with 1 raw slot and a reserve of 1: no owner (the
+        # reserve stays free for a validator or reviewer); 2 raw slots: one
+        # owner; 3 raw slots: two
+        out = self.run_main({"available": True, "free_slots": 1, "raw_free_slots": 1, "review_reserve": 1})
         self.assertEqual(self.starts(out), [(7, "hold", "resources"), (8, "hold", "resources")])
-        out = self.run_main({"available": True, "free_slots": 3, "raw_free_slots": 3, "review_reserve": 1})
+        out = self.run_main({"available": True, "free_slots": 2, "raw_free_slots": 2, "review_reserve": 1})
         self.assertEqual(self.starts(out), [(7, "start", "ready"), (8, "hold", "resources")])
+        out = self.run_main({"available": True, "free_slots": 3, "raw_free_slots": 3, "review_reserve": 1})
+        self.assertEqual(self.starts(out), [(7, "start", "ready"), (8, "start", "ready")])
         out = self.run_main()                                      # no capacity data
         self.assertEqual(self.starts(out), [(7, "start", "ready"), (8, "start", "ready")])
 

@@ -276,7 +276,7 @@ printf '#!/usr/bin/env bash\n[[ "$1" == capacity ]] && { echo "{\\"raw_free_slot
   > "${SANDBOX}/dispatch-full.sh"
 chmod +x "${SANDBOX}/dispatch-full.sh"
 fresh_draft
-d3 "full host" "DISPATCH_DEFERRED:draft-${ITEM}:resources (raw_free_slots=1 need=3" 0 \
+d3 "full host" "DISPATCH_DEFERRED:draft-${ITEM}:resources (raw_free_slots=1 need=2 (owner 1 + review reserve 1)" 0 \
   FAKE_PQ_BODY="$OWNER_BODY" CAPACITY_GATE=on TEST_DISPATCH="${SANDBOX}/dispatch-full.sh"
 check_eq "D10: no lease taken" "$(grep -c '^lease-acquire' "${SANDBOX}/helper.log" || true)" "0"
 

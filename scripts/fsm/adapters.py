@@ -606,12 +606,18 @@ class Helper:
         return proc.returncode == 0, proc.stdout.decode().strip()[-300:]
 
 
-def capacity_ok(cmd=None):
-    """True when the host admits one more container (agent-dispatch.sh capacity)."""
+def capacity_ok(cmd=None, kind="launch"):
+    """True when the host admits one more container (agent-dispatch.sh
+    capacity --kind <kind>). Kind `launch` (an owner or a story) keeps the
+    review reserve free once an agent runs; kind `review` (a slice or PR
+    validator, an acceptance reviewer) may use it."""
+    if kind not in ("launch", "review"):
+        raise ValueError(f"capacity kind must be launch or review, not {kind!r}")
     script = cmd or os.environ.get("CFGMS_FSM_AGENT_DISPATCH") or str(
         TOOLING_ROOT / "scripts" / "agent-dispatch.sh")
     try:
-        proc = subprocess.run(["bash", script, "capacity"], capture_output=True, timeout=120)
+        proc = subprocess.run(["bash", script, "capacity", "--kind", kind],
+                              capture_output=True, timeout=120)
     except (OSError, subprocess.TimeoutExpired):
         return False, "capacity probe failed"
     out = proc.stdout.decode().strip()

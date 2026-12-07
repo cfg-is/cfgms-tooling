@@ -1658,9 +1658,10 @@ def live_story_lease_item_ids(rows=False):
 #: owner_run_limit() for a CFGMS_OWNER_MAX_RUNS that is set and not a whole
 #: number of 0 or more: every start is held (a typo must not remove the brake).
 OWNER_LIMIT_INVALID = "invalid"
-#: Launch slots a new owner needs: its own container and one for its
-#: validator (the same gate; `po-act.sh dispatch --epic` asks for 2).
-OWNER_LAUNCH_SLOTS = 2
+#: Launch slots a new owner needs: its own container. Its validators ask the
+#: `review` kind and share the review reserve, which capacity_free_slots
+#: already takes off (`po-act.sh dispatch --epic` asks for 1 + the reserve).
+OWNER_LAUNCH_SLOTS = 1
 #: A run with one of these statuses has an owner now (runindex.UNFINISHED).
 _OWNER_RUN_ACTIVE = ("live", "hung", "starting", "crashed")
 #: The title prefix of the fix issue for a broken develop (agents/po.md,
@@ -2122,13 +2123,14 @@ def owner_run_limit(environ=None):
 
 
 def capacity_free_slots(capacity):
-    """The launch slots that new owners and their validators can use, from
-    the preflight's capacity snapshot (`agent-dispatch.sh capacity --json`),
-    or None when the snapshot has no number. The gate keeps the review
-    reserve free once one agent runs, also on a host that is idle now, so
-    this is raw_free_slots - review_reserve when the snapshot has both (the
-    same rule as `po-act.sh dispatch --epic`, _capacity_owner_ok); else
-    free_slots."""
+    """The launch slots that new owners can use, from the preflight's
+    capacity snapshot (`agent-dispatch.sh capacity --json`), or None when
+    the snapshot has no number. The `launch` gate keeps the review reserve
+    free once one agent runs, also on a host that is idle now (validators
+    and acceptance reviewers ask the `review` kind and share it), so this is
+    raw_free_slots - review_reserve when the snapshot has both (the same
+    rule as `po-act.sh dispatch --epic`, _capacity_owner_ok: 1 slot plus the
+    reserve per owner); else free_slots."""
     def num(v):
         return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
     c = capacity or {}
@@ -2266,10 +2268,12 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
       no place. `limit` None: no limit.
     - hold `resources`: the `start` entries before this one use all
       `free_slots` (capacity_free_slots: the launch slots that the gate
-      gives while an agent runs). A new owner needs OWNER_LAUNCH_SLOTS (2)
-      of them: its own and one for its validator, so at most
-      `free_slots // 2` epics get `start`. A planning hint:
-      `po-act.sh dispatch --epic` asks the host gate again (for 2 slots).
+      gives while an agent runs). A new owner needs OWNER_LAUNCH_SLOTS (1)
+      of them: its own. Its validators and acceptance reviewers share the
+      review reserve, which `free_slots` already leaves out, so at most
+      `free_slots` epics get `start`. A planning hint:
+      `po-act.sh dispatch --epic` asks the host gate again (for 1 slot plus
+      the review reserve).
       `free_slots` None (no capacity data): not held for this. The entry
       also has `resources_detail` (capacity_hold_detail) when it is given.
     - else `start` (reason `ready`), with the launch command.

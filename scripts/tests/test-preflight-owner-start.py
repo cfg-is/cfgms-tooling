@@ -139,8 +139,9 @@ class OwnerStart(unittest.TestCase):
                          [(7, "hold", "owner_limit_invalid"), (8, "hold", "not_ready")])
 
     def test_free_launch_slots_bound_the_starts(self):
-        """A new owner needs two slots: its own and one for its validator."""
-        for slots, starts in ((0, 0), (1, 0), (2, 1), (3, 1), (5, 2), (6, 3)):
+        """A new owner needs one launch slot (`free_slots` already takes off
+        the review reserve, which its validator shares)."""
+        for slots, starts in ((0, 0), (1, 1), (2, 2), (3, 3), (5, 3)):
             with self.subTest(free_slots=slots):
                 recs = self.recs([9, 7, 8], _board(ready=[7, 8, 9]), free_slots=slots)
                 self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
@@ -174,7 +175,7 @@ class OwnerStart(unittest.TestCase):
                 os.utime(r.p(f), (now - 7200, now - 7200))
             reserved = sum(1 for x in self.rows() if runindex.reserves(x))
             self.assertEqual(reserved, 1)
-            total = 5   # raw slots of the host before reservations
+            total = 3   # raw slots of the host before reservations
 
             def starts(reserved_slots):
                 cap = {"raw_free_slots": total - reserved_slots, "review_reserve": 1}
@@ -214,7 +215,7 @@ class OwnerStart(unittest.TestCase):
         self.assertEqual(d({"binding": "cpu", "memory_detail": "mem mode=live"}), "binding=cpu")
         for cap in (None, {}, {"binding": ""}, {"binding": 3}):
             self.assertIsNone(d(cap), cap)
-        recs = self.recs([7, 8], _board(ready=[7, 8]), free_slots=2, capacity_detail=d(mem))
+        recs = self.recs([7, 8], _board(ready=[7, 8]), free_slots=1, capacity_detail=d(mem))
         self.assertEqual([(r["action"], r.get("resources_detail")) for r in recs],
                          [("start", None), ("hold", d(mem))])
 
@@ -372,7 +373,7 @@ class PlainIssueOwner(unittest.TestCase):
         self.assertEqual(rec["reason"], "degraded")
         (rec,) = self.pf.compute_owner_start_recommendations(cands, _board(ready=[44]), [], [], limit=0)
         self.assertEqual(rec["reason"], "owner_limit")
-        (rec,) = self.pf.compute_owner_start_recommendations(cands, _board(ready=[44]), [], [], free_slots=1)
+        (rec,) = self.pf.compute_owner_start_recommendations(cands, _board(ready=[44]), [], [], free_slots=0)
         self.assertEqual(rec["reason"], "resources")
 
     def test_a_sub_issue_stays_in_the_story_flow(self):
@@ -641,7 +642,7 @@ class DraftOwner(unittest.TestCase):
         self.assertEqual(recs(cands, board, [], [], limit=0)[0]["reason"], "owner_limit")
         self.assertEqual(recs(cands, board, [], [], limit=self.pf.OWNER_LIMIT_INVALID)[0]["reason"],
                          "owner_limit_invalid")
-        self.assertEqual(recs(cands, board, [], [], free_slots=1)[0]["reason"], "resources")
+        self.assertEqual(recs(cands, board, [], [], free_slots=0)[0]["reason"], "resources")
         (rec,) = recs(cands, self.board("PVTI_draftA1", status="drafts"), [], [])
         self.assertEqual((rec["reason"], rec["status"]), ("not_ready", "Draft"))
         (rec,) = recs(cands, _board(), [], [])
@@ -670,7 +671,7 @@ class DraftOwner(unittest.TestCase):
         board = self.board("PVTI_draftA1")
         board["ready"].append(_item(44))
         recs = self.pf.compute_owner_start_recommendations(
-            [{"number": 44, "title": "issue 44", "kind": "issue"}] + cands, board, [], [], free_slots=2)
+            [{"number": 44, "title": "issue 44", "kind": "issue"}] + cands, board, [], [], free_slots=1)
         self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
                          [(44, "start", "ready"), (None, "hold", "resources")])
 
@@ -877,7 +878,7 @@ class OwnerStartWiring(unittest.TestCase):
 
     def test_the_capacity_snapshot_bounds_the_starts(self):
         out = {"epics_undecomposed": [_epic(n) for n in (7, 8, 9)], "pipeline_state": _board(ready=(7, 8, 9)),
-               "capacity": {"available": True, "free_slots": 3, "raw_free_slots": 4}}
+               "capacity": {"available": True, "free_slots": 1, "raw_free_slots": 2}}
         self.pf.apply_owner_epics(out, {"ok": True}, [], ready_parsed=_ready_parsed(self.pf, (7, 8, 9)))
         self.assertEqual([(r["number"], r["action"], r["reason"]) for r in out["owner_start_recommendations"]],
                          [(7, "start", "ready"), (8, "hold", "resources"), (9, "hold", "resources")])

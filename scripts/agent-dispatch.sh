@@ -470,13 +470,15 @@ _capacity_compute() {
   # Prints CAPACITY_OK:slots=<n> / CAPACITY_FULL:<reason>:slots=0 (line mode) or a
   # JSON object (json mode). Returns 0 when at least one slot is free, else 1.
   #
-  # Review slot reserve: a `launch` (dev story, fix, resolve-conflict, resume —
-  # the default kind, used by po-act.sh and the FSM supervisor) is admitted only
-  # while CFGMS_AGENT_REVIEW_RESERVE slots (default 1) stay free after it, so an
-  # acceptance review for a PR that is already green never waits behind long
-  # dev/fix runs. A `review` (review-pr) needs only one free slot. The reserve
-  # is not applied on an idle host (running == 0), so a host whose total
-  # capacity is a single slot can still start dev work.
+  # Review slot reserve: a `launch` (dev story, fix, resolve-conflict, resume,
+  # epic owner — the default kind, used by po-act.sh and the FSM supervisor) is
+  # admitted only while CFGMS_AGENT_REVIEW_RESERVE slots (default 1) stay free
+  # after it, so an acceptance review for a PR that is already green, or a
+  # validator, never waits behind long dev/fix/owner runs. A `review` (review-pr,
+  # the slice validator of fsm/epic.py, the PR validator of fsm/prvalidate.py)
+  # needs only one free slot: they share the reserve. The reserve is not
+  # applied on an idle host (running == 0), so a host whose total capacity is a
+  # single slot can still start dev work.
   local mode="${1:-line}" kind="${2:-launch}" running docker_root
   # Where docker is absent (CI lint/test containers, a non-Docker host) there are
   # by definition zero agent containers running. Guard the probe: without the
@@ -2911,7 +2913,7 @@ Commands:
                                             exited validators and finished FSM run dirs (never an unfinished run's)
   list-running                              List running agent containers
   capacity [--json] [--kind launch|review]  Resource admission gate: CAPACITY_OK:slots=<n> (rc0) / CAPACITY_FULL:<binding>:slots=0 (rc1);
-                                            launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews
+                                            launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews and validators
   list-exited                               List exited agent containers
   inspect-exit    <NUM>                     Print exit code of container
   inspect-detail  <NUM>                     Print stats + last 30 log lines
@@ -3793,8 +3795,9 @@ else:
     # CAPACITY_FULL:<binding>:slots=0 (rc1). `capacity --json` → full detail for
     # the preflight. Used by every launch path to bound host resource use without
     # a hand-tuned container count (RAM/disk 90%, CPU 90%, 2×ncpu backstop).
-    # `--kind review` asks for a review slot; the default kind `launch` keeps
-    # CFGMS_AGENT_REVIEW_RESERVE slots free for reviews.
+    # `--kind review` asks for a review slot (review-pr, slice and PR
+    # validators); the default kind `launch` keeps CFGMS_AGENT_REVIEW_RESERVE
+    # slots free for them.
     cap_mode=line cap_kind=launch
     while [[ $# -gt 0 ]]; do
       case "$1" in

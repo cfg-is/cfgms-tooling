@@ -17,7 +17,8 @@ checks (PR state, draft, base, author trust). `start` does, in order:
      first parent), tree, image id; a passing key in <home>/verdicts.json
      posts `success` again and prints VALIDATE_CACHED;
   3. capacity, under one host lock held up to the run's owner record: the
-     host capacity gate and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
+     host capacity gate (kind `review`: the validator may use the shared
+     review reserve) and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
      runs (owner records of a living run, and running containers); full
      prints VALIDATE_DEFERRED:resources;
   4. the lease val-<target> (val-pr-N, val-develop); a living run of the same
@@ -462,7 +463,8 @@ def live_targets(home, svc):
 def capacity_gate(home, svc, t):
     """Call with home.lock("capacity") held, up to the owner record."""
     if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
-        ok, why = adapters.capacity_ok()
+        # kind "review": a validator may use the shared review reserve
+        ok, why = adapters.capacity_ok(kind="review")
         if not ok:
             raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
     others = live_targets(home, svc) - {t.name}

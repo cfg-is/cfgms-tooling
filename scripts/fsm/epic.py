@@ -688,7 +688,9 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused(f"claude_token_{why}", deferred=(why == "timeout"))
         if not tok and not os.path.isfile(self.svc.credentials_file()):
             raise sup.Refused("creds", deferred=True, exit_code=sup.EXIT_CREDS_DEFERRED)
-        ok, why = self.svc.capacity()
+        # the owner asks kind "launch": once it runs, the review reserve
+        # stays free for its validator (start_validation)
+        ok, why = self.svc.capacity("launch")
         if not ok:
             raise sup.Refused(f"capacity:{why}"[:120], deferred=True)
         # The spec comes from the project item. For an issue-backed item that
@@ -1282,7 +1284,9 @@ class EpicSupervisor(sup.Supervisor):
         now = time.time()
         if now < self._capacity_due:
             return
-        ok, why = self.svc.capacity()
+        # kind "review": the validator may use the shared review reserve,
+        # which the owners' "launch" gate leaves free
+        ok, why = self.svc.capacity("review")
         if not ok:
             self._capacity_due = now + CAPACITY_RETRY_SECS
             self.note_once(("capacity", n, rnd), info=f"slice {n}: validator waits for capacity "
