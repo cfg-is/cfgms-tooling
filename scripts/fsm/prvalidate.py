@@ -238,14 +238,23 @@ class Home:
             self.write_json(rec, "heads", f"{sha}.json")
             return rec
 
+    def count_attempt(self, sha, **fields):
+        """update_head, and count one attempt (start()). The read and the
+        write of `attempts` are one step under the heads lock, so a
+        concurrent give_back_attempt is not lost."""
+        return self._add_attempts(sha, 1, fields)
+
     def give_back_attempt(self, sha, **fields):
         """update_head, and take back the attempt start() counted: a run
         deferred before its container started was no attempt, so it must not
         use up the preflight's error-retry budget (VALIDATOR_ERROR_RETRIES)."""
+        return self._add_attempts(sha, -1, fields)
+
+    def _add_attempts(self, sha, delta, fields):
         with self.lock("heads"):
             rec = self.head_record(sha)
             n = rec.get("attempts", 0)
-            rec["attempts"] = max(0, (n if isinstance(n, int) else 0) - 1)
+            rec["attempts"] = max(0, (n if isinstance(n, int) else 0) + delta)
             for k, v in fields.items():
                 if v is None:
                     rec.pop(k, None)
@@ -296,9 +305,13 @@ class Home:
 
     def clear_owner(self, target, token):
         with self.lock("owners"):
-            if self.owner(target).get("token") == token:
-                with contextlib.suppress(FileNotFoundError):
-                    self.p("owners", f"{target}.json").unlink()
+            self.clear_owner_held(target, token)
+
+    def clear_owner_held(self, target, token):
+        """clear_owner, for a caller that holds the owners lock."""
+        if self.owner(target).get("token") == token:
+            with contextlib.suppress(FileNotFoundError):
+                self.p("owners", f"{target}.json").unlink()
 
     def prune_logs(self, now=None):
         now = now or time.time()
@@ -542,20 +555,21 @@ def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foregr
             # this head already runs: leave it, it posts the verdict
             return f"VALIDATE_DISPATCHED:{t.name}:{t.sha7} (already_running)", 0
         capacity_gate(home, svc, t)
-        take_lease(svc, t)
-        try:
-            with home.lock("owners"):
+        # The lease and the owner record are taken under the owners lock: a
+        # deferring older run (defer_run) compares its token and gives its
+        # lease back under the same lock, so it cannot release this run's.
+        with home.lock("owners"):
+            take_lease(svc, t)
+            try:
                 home.set_owner(t.name, {"token": token, "sha": t.sha, "started": now_iso(),
                                         "started_epoch": time.time()})
-        except BaseException:
-            svc.helper.lease_release(t.lease_key)
-            raise
+            except BaseException:
+                svc.helper.lease_release(t.lease_key)
+                raise
     try:
         svc.docker.rm_force(t.container)          # an older run of another head
-        rec = home.head_record(t.sha)
-        home.update_head(t.sha, target=t.name, attempts=int(rec.get("attempts", 0)) + 1,
-                         last="running", refused=None, refused_base=None,
-                         deferred=None, deferred_since=None)
+        home.count_attempt(t.sha, target=t.name, last="running", refused=None,
+                           refused_base=None, deferred=None, deferred_since=None)
         if t.kind == "develop":
             home.write_json({"sha": t.sha, "verdict": "running", "at": now_iso(),
                              "base_branch": t.base_branch}, "develop.json")
@@ -638,26 +652,40 @@ def defer_run(home, svc, t, token, reason, log):
     dispatches the head again (po-cycle-preflight.py, VALIDATOR_RUN_DEFERRALS).
     The attempt start() counted is given back: a deferral is no attempt and
     does not use up the error-retry budget.
-    The pending status stays: the next start posts pending again."""
+    The pending status stays: the next start posts pending again.
+
+    Compare and release: the token check, the give-back, the owner record
+    and the lease release are one step under the owners lock, which start()
+    holds while it takes the lease and writes its owner record. A newer
+    run cannot take over between the check and the release, so a stale run
+    never gives back the newer run's attempt or releases its lease. If the
+    owners lock cannot be had, nothing is given back and the lease stays
+    (its TTL is the backstop)."""
     res = {"verdict": "deferred", "reason": reason, "exit_code": None, "timed_out": False,
            "duration_seconds": 0, "log_tail": ""}
-    if home.owner(t.name).get("token") != token:
-        log("superseded by a newer run: no deferral recorded, lease kept")
-        return res
     try:
-        for what, step in (
-                ("head record", lambda: home.give_back_attempt(t.sha, target=t.name, last="deferred")),
-                ("deferral", lambda: note_deferral(home, t.sha, t.name, reason)),
-                ("develop record", lambda: t.kind == "develop" and home.write_json(
-                    {"sha": t.sha, "verdict": "deferred", "reason": reason, "at": now_iso(),
-                     "base_branch": t.base_branch}, "develop.json")),
-                ("owner record", lambda: home.clear_owner(t.name, token))):
+        with home.lock("owners"):
+            if home.owner(t.name).get("token") != token:
+                log("superseded by a newer run: no deferral recorded, lease kept")
+                return res
             try:
-                step()
-            except (Deferred, OSError) as exc:
-                log(f"{what} not written: {type(exc).__name__}: {adapters.one_line(exc)[:120]}")
-    finally:
-        svc.helper.lease_release(t.lease_key)
+                for what, step in (
+                        ("head record", lambda: home.give_back_attempt(t.sha, target=t.name,
+                                                                       last="deferred")),
+                        ("deferral", lambda: note_deferral(home, t.sha, t.name, reason)),
+                        ("develop record", lambda: t.kind == "develop" and home.write_json(
+                            {"sha": t.sha, "verdict": "deferred", "reason": reason,
+                             "at": now_iso(), "base_branch": t.base_branch}, "develop.json")),
+                        ("owner record", lambda: home.clear_owner_held(t.name, token))):
+                    try:
+                        step()
+                    except (Deferred, OSError) as exc:
+                        log(f"{what} not written: {type(exc).__name__}: "
+                            f"{adapters.one_line(exc)[:120]}")
+            finally:
+                svc.helper.lease_release(t.lease_key)
+    except Deferred:
+        log("owners lock busy: no deferral recorded, lease kept (its TTL reclaims it)")
     return res
 
 

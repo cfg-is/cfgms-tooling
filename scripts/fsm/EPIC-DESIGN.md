@@ -989,9 +989,15 @@ owner that wants to leak.
   start while the host is full; the clone build, network fetches, token
   and prompt build all run before the lock is taken, so the lock is held
   for the recheck and `docker run -d` only. A slice validator that finds
-  the lock busy, or the recheck full, removes its clone and tries again
-  after `CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS` (default 5) or the
-  capacity retry; `review-pr` waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS`
+  the lock busy (or cannot open or lock its file: an `OSError` is logged
+  and counts as busy) keeps its clone and tries again after
+  `CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS` (default 5), building a new
+  clone only if the slice, its round, its base, develop or its tree
+  changed; one whose recheck finds the host full removes its clone and
+  tries again after the capacity retry. `review-pr` closes the lock
+  descriptor for every docker/podman call it makes while it holds the
+  lock (`_capacity_lock_closed`), so a long-lived docker, podman or
+  conmon child cannot keep the lock if `review-pr` is killed. `review-pr` waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS`
   (default 30), then says `REVIEW_REFUSED:<pr>:resources (capacity lock
   busy)` (or `resources (<gate reason>)` for a full recheck), exit 3,
   with its clone removed and its lease given back. On a host without

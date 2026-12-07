@@ -49,6 +49,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -473,6 +474,7 @@ class EpicSupervisor(sup.Supervisor):
         self._net_due = {}        # slice -> when a failed network step is tried again
         self._net_tries = {}
         self._capacity_due = 0.0
+        self._pending_clone = None  # a clone kept across lock-busy tries
         self._noted = set()
         self._stop = threading.Event()
 
@@ -1282,6 +1284,7 @@ class EpicSupervisor(sup.Supervisor):
         image = validator.image_id(self.svc.docker)
         hit = cache.hit(base, develop, tree, image)
         if hit:
+            self._drop_pending_clone()
             self._validated(n, rnd, base, tree, hit, cache_hit=True)
             return
         now = time.time()
@@ -1294,11 +1297,20 @@ class EpicSupervisor(sup.Supervisor):
         # recheck under the lock, right before `docker run -d`.
         if not self._validator_capacity(n, rnd, now):
             return
-        seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
-        vdir = self.run.p("validate", f"v{seq}")
-        validator.build_clone(self.repo, vdir / "repo", base, develop, tree, publish.PUBLIC_URL,
-                              populate=self.tooling_populate(base),
-                              base_branch=self.params["base_branch"])
+        # A clone built for a try that found the lock busy is kept and used
+        # again while the slice, its round, its base, develop and its tree
+        # are the same; otherwise it is removed and a new one built.
+        key = [n, rnd, base, develop, tree]
+        pend = self._pending_clone
+        if pend and pend["key"] == key and Path(pend["vdir"]).is_dir():
+            seq, vdir = pend["seq"], Path(pend["vdir"])
+        else:
+            self._drop_pending_clone()
+            seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
+            vdir = self.run.p("validate", f"v{seq}")
+            validator.build_clone(self.repo, vdir / "repo", base, develop, tree,
+                                  publish.PUBLIC_URL, populate=self.tooling_populate(base),
+                                  base_branch=self.params["base_branch"])
         # The host-wide capacity lock is held from the recheck until the
         # validator container exists (or its start failed): a `review` is
         # admitted at one free raw slot, and its container counts only once
@@ -1307,20 +1319,38 @@ class EpicSupervisor(sup.Supervisor):
         # The clone build and the tooling populate run before the lock, so
         # the lock is held only for the recheck and `docker run -d`.
         lock = validator.CapacityLock()
-        started = False
+        started = keep = False
         try:
-            if not lock.try_acquire():
+            try:
+                got = lock.try_acquire()
+            except OSError as exc:
+                # the lock file cannot be opened or locked (EACCES, ELOOP,
+                # ENOSPC): treated as a busy lock, tried again later
+                self.log(f"slice {n}: capacity lock: {type(exc).__name__}: {str(exc)[:200]}")
+                got = False
+            if not got:
                 self._capacity_due = now + CAPACITY_LOCK_RETRY_SECS
                 self.note_once(("capacity_lock", n, rnd),
                                info=f"slice {n}: validator waits for the host capacity lock")
+                keep = True
             elif self._validator_capacity(n, rnd, now):
                 started = self._start_validator_container(lock, n, rnd, base, tree, develop,
                                                           image, seq, vdir)
         finally:
             if not started:
                 lock.release()
-                import shutil
-                shutil.rmtree(vdir, ignore_errors=True)
+            if keep:
+                self._pending_clone = {"key": key, "seq": seq, "vdir": str(vdir)}
+            else:
+                self._pending_clone = None
+                if not started:
+                    shutil.rmtree(vdir, ignore_errors=True)
+
+    def _drop_pending_clone(self):
+        """Remove a clone kept from a try that found the lock busy."""
+        pend, self._pending_clone = self._pending_clone, None
+        if pend:
+            shutil.rmtree(pend["vdir"], ignore_errors=True)
 
     def _validator_capacity(self, n, rnd, now):
         """True when the host admits a validator (kind `review`); else the

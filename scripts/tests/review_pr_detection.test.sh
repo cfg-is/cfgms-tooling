@@ -807,6 +807,13 @@ if [[ "${1:-}" == run ]]; then
   # its process ended.
   if [[ -n "${LOCK_PROBE:-}" ]]; then
     python3 "$LOCK_PROBE" >> "$PR_ROOT/lock-at-run.txt"
+    # docker itself must not inherit the lock descriptor (a long-lived
+    # docker/podman/conmon child would keep the lock after a SIGKILL)
+    inherited=no
+    for fd in /proc/$$/fd/*; do
+      [[ "$(readlink "$fd" 2>/dev/null)" == */capacity.lock ]] && inherited=yes
+    done
+    echo "$inherited" >> "$PR_ROOT/lock-fd-at-run.txt"
     sleep 4 </dev/null >/dev/null 2>&1 &
   fi
   [[ -n "${DOCKER_RUN_FAIL:-}" ]] && { echo "docker: no runtime"; exit 125; }
@@ -965,7 +972,7 @@ NCPU_LOCK="$(python3 -c 'import os; print(os.cpu_count() or 1)')"
 run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
   local label="$1" running="$2"; shift 2
   printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' "$(git -C "$PR_ROOT/origin" rev-parse feature/story-4242-agent)" > "$PR_ROOT/meta.json"
-  rm -f "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/lock-at-run.txt" \
+  rm -f "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/lock-at-run.txt" "$PR_ROOT/lock-fd-at-run.txt" \
     "$PR_ROOT/lock-at-lease.txt" "$PR_ROOT/lease-calls.txt"
   env PR_ROOT="$PR_ROOT" GH_FIXTURE="$PR_ROOT/meta.json" \
     PATH="$PR_ROOT/bin:$CONFLICT_STUB_DIR:$PATH" HOME="$PR_ROOT/home" \
@@ -987,6 +994,7 @@ run_lock_launch ok 0
 assert_adv "lock: a review with a free slot is dispatched" 'grep -q "^REVIEW_DISPATCHED:4242:" "$PR_ROOT/launch-lock-ok.out"'
 assert_adv "lock: not held while the lease, clone and prompt are prepared" 'grep -qx FREE "$PR_ROOT/lock-at-lease.txt"'
 assert_adv "lock: held at docker run -d" 'grep -qx HELD "$PR_ROOT/lock-at-run.txt"'
+assert_adv "lock: docker run does not inherit the lock descriptor" '[[ "$(cat "$PR_ROOT/lock-fd-at-run.txt")" == no ]]'
 assert_adv "lock: free after a dispatched review" '[[ "$(lock_free_after)" == FREE ]]'
 
 run_lock_launch dockerfail 0 DOCKER_RUN_FAIL=1

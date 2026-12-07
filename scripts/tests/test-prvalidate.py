@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -836,6 +837,118 @@ class TestDeferralIsNoAttempt(Base):
         self.assertIsNotNone(rec, "the develop tip's infra_error is retried")
         self.assertEqual((rec["action"], rec["sha"]), ("validate_develop", tip))
 
+
+class TestAttemptsAndOwnerRaces(Base):
+    """start() counts its attempt with the read and the write under the heads
+    lock, and defer_run compares its token and gives back its attempt and its
+    lease under the owners lock that start() holds while it takes over."""
+
+    def in_env(self):
+        old = dict(os.environ)
+        os.environ.update(self.env(CFGMS_AGENT_CAPACITY_GATE="off"))
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+
+    def test_a_give_back_while_start_counts_its_attempt_is_not_lost(self):
+        import threading
+        from unittest import mock
+        head = self.pr(7)
+        self.in_env()
+        home = prvalidate.Home()
+        home.update_head(head, target="pr-7", attempts=2, last="deferred")
+        armed, giver = [], []
+        real_head_record = prvalidate.Home.head_record
+
+        def head_record(self_, sha):
+            rec = real_head_record(self_, sha)
+            if armed and threading.current_thread() is threading.main_thread():
+                armed.clear()
+                # a deferring run gives its attempt back after start() read
+                # `attempts` and before it writes it
+                th = threading.Thread(target=lambda: prvalidate.Home().give_back_attempt(sha))
+                th.start()
+                th.join(0.5)
+                giver.append(th)
+            return rec
+
+        class Docker:
+            def image_id(self, image): return ""
+            def rm_force(self, n): armed.append(1)      # the step right before the count
+            def running_names(self, prefix): return []
+
+        class Gh:
+            def post_status(self, sha, state, desc, ctx): return True
+
+        class Helper:
+            def lease_status(self, key): return "free", ""
+            def lease_acquire(self, key, ttl): return True, ""
+            def lease_release(self, key): pass
+
+        svc = prvalidate.Services(Docker(), Gh(), Helper())
+        t = prvalidate.Target(pr=7, head=head)
+        with mock.patch.object(prvalidate.Home, "head_record", head_record), \
+                mock.patch.object(prvalidate, "execute", lambda *a, **k: None):
+            line, code = prvalidate.start(home, svc, t, foreground=True)
+        giver[0].join(30)
+        self.assertEqual(code, 0, line)
+        self.assertEqual(home.head_record(head)["attempts"], 2,
+                         "2 + 1 (start) - 1 (give back): neither update is lost")
+
+    def test_a_stale_deferral_does_not_release_a_newer_runs_lease(self):
+        import threading
+        from unittest import mock
+        head = self.pr(7)
+        self.in_env()
+        home = prvalidate.Home()
+        home.lock_wait = 10
+        t = prvalidate.Target(pr=7, head=head)
+        home.set_owner(t.name, {"token": "stale", "sha": head})
+        home.update_head(head, target=t.name, attempts=1, last="running")
+        events, takers = [], []
+
+        def take_over():
+            # what start() does when it takes over: under the owners lock it
+            # takes the lease and writes its owner record
+            with home.lock("owners"):
+                events.append("newer: lease acquired")
+                home.set_owner(t.name, {"token": "newer", "sha": head})
+                home.count_attempt(head, target=t.name, last="running")
+
+        real_give_back = prvalidate.Home.give_back_attempt
+
+        def give_back(self_, sha, **fields):
+            # a newer start() comes in between the token check and the release
+            th = threading.Thread(target=take_over)
+            th.start()
+            th.join(0.5)
+            takers.append(th)
+            return real_give_back(self_, sha, **fields)
+
+        class Helper:
+            def lease_release(self, key): events.append("stale: lease released")
+
+        svc = types.SimpleNamespace(helper=Helper())
+        with mock.patch.object(prvalidate.Home, "give_back_attempt", give_back):
+            prvalidate.defer_run(home, svc, t, "stale", "busy", lambda m: None)
+        takers[0].join(30)
+        self.assertEqual(events, ["stale: lease released", "newer: lease acquired"],
+                         "the stale run releases before the newer run takes the lease, never after")
+        self.assertEqual(home.owner(t.name).get("token"), "newer")
+        self.assertEqual(home.head_record(head)["attempts"], 1,
+                         "the stale give-back comes before the newer count: 1 - 1 + 1")
+
+    def test_a_deferral_after_a_takeover_gives_nothing_back(self):
+        head = self.pr(7)
+        self.in_env()
+        home = prvalidate.Home()
+        t = prvalidate.Target(pr=7, head=head)
+        home.set_owner(t.name, {"token": "newer", "sha": head})
+        home.update_head(head, target=t.name, attempts=1, last="running")
+        released = []
+        svc = types.SimpleNamespace(helper=types.SimpleNamespace(lease_release=released.append))
+        prvalidate.defer_run(home, svc, t, "stale", "busy", lambda m: None)
+        self.assertEqual(released, [])
+        self.assertEqual(home.head_record(head)["attempts"], 1)
+        self.assertEqual(home.owner(t.name).get("token"), "newer")
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

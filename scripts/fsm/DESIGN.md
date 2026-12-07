@@ -325,6 +325,15 @@ a verdict, not only FSM slices:
   `resources` or `busy`, so the preflight dispatches it again. The
   attempt `start` counted is given back (`Home.give_back_attempt`): a
   deferral is no attempt and does not use up the two error retries.
+  `start` counts its attempt with the read and the write under the heads
+  lock (`Home.count_attempt`), so a concurrent give-back is not lost. The
+  deferring run compares its owner token and gives back its attempt, its
+  owner record and its lease under the owners lock, which `start` holds
+  while it takes the lease and writes its owner record: a run taken over
+  never gives back the newer run's attempt or releases its lease. If that
+  lock cannot be had, nothing is given back and the lease's TTL reclaims it.
+  **Limit:** attempts are counted per head (`heads/<sha>.json`), not per
+  target, so the PR run and the base-branch run of one commit share a count.
 - Host locks are tried without blocking for `CFGMS_PRV_LOCK_WAIT_SECS`
   (default 20 s), then `VALIDATE_DEFERRED:busy`. Fetches inside the lock
   time out after 300 s (`fetch_failed`). The detached run waits up to an

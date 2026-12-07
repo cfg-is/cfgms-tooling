@@ -926,11 +926,27 @@ _capacity_gate_locked() {
     echo "${prefix}:${label}:resources (capacity lock busy)"
     return 1
   fi
-  if ! _capacity_gate "$label" "$prefix" "$kind"; then
+  # the gate's own children (docker ps and the like) do not get the lock fd
+  if ! _capacity_lock_closed _capacity_gate "$label" "$prefix" "$kind"; then
     _capacity_lock_release
     return 1
   fi
   return 0
+}
+
+# _capacity_lock_closed <command...>: run <command> with the capacity lock
+#   descriptor closed for it and its children. docker and podman (and conmon
+#   under podman) would otherwise inherit it: if this script is killed before
+#   _capacity_lock_release, a long-lived inheritor would keep capacity.lock
+#   held, and every validator and review would defer. Bash restores the
+#   descriptor after the command, so the lock stays held here. Every
+#   docker/podman call made while the lock is held goes through this.
+_capacity_lock_closed() {
+  if [[ -n "${CAPACITY_LOCK_FD:-}" ]]; then
+    "$@" {CAPACITY_LOCK_FD}>&-
+  else
+    "$@"
+  fi
 }
 
 # _capacity_lock_open <path>: open <path> for append on CAPACITY_LOCK_FD
@@ -5089,7 +5105,8 @@ PROMPT_EOF
 
     ledger_append_launch "$container_name" "review" "${story_num:-}" "$pr_num" \
       "${pr_branch:-}" "acceptance-review" "pr-${pr_num}"
-    if container_id=$(CLAUDE_CODE_OAUTH_TOKEN="$AGENT_TOKEN_VALUE" docker run -d \
+    # the lock descriptor is closed for docker run (_capacity_lock_closed)
+    if container_id=$(CLAUDE_CODE_OAUTH_TOKEN="$AGENT_TOKEN_VALUE" _capacity_lock_closed docker run -d \
       --name "$container_name" \
       --label "cfg-agent=true" \
       --label "mode=review" \

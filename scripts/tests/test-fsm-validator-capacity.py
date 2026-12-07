@@ -297,11 +297,12 @@ class ValidatorCapacityLock(unittest.TestCase):
     def fake(self, i):
         d = self.tmp / f"run{i}"
         (d / "validate").mkdir(parents=True)
-        notes = []
+        notes, logs = [], []
         sl = types.SimpleNamespace(state=S.VALIDATE, number=1, ctx=types.SimpleNamespace(round=1),
                                    candidates={1: {"parent": "a" * 40, "tree": "b" * 40}})
         f = types.SimpleNamespace(
-            _val=None, _capacity_due=0.0, x={}, repo=d, epic=900 + i, notes=notes,
+            _val=None, _capacity_due=0.0, _pending_clone=None, x={}, repo=d, epic=900 + i,
+            notes=notes, logs=logs, log=logs.append,
             params={"base_branch": "develop", "target": f"epic-{900 + i}"},
             run=types.SimpleNamespace(run_id=f"run-{i}", append=lambda *a, **k: None,
                                       p=lambda *parts: d.joinpath(*parts)),
@@ -309,7 +310,7 @@ class ValidatorCapacityLock(unittest.TestCase):
             svc=types.SimpleNamespace(docker=object(), capacity=self.capacity),
             tooling_populate=lambda base: None,
             note_once=lambda key, **kw: notes.append((key, kw)))
-        for m in ("_validator_capacity", "_start_validator_container"):
+        for m in ("_validator_capacity", "_start_validator_container", "_drop_pending_clone"):
             setattr(f, m, functools.partial(getattr(epic.EpicSupervisor, m), f))
         return f
 
@@ -366,8 +367,69 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.assertEqual(self.containers, 0)
         self.assertGreater(f._capacity_due, time.time())
         self.assertIn("host capacity lock", f.notes[0][1]["info"])
-        self.assertEqual(list((self.tmp / "run1" / "validate").iterdir()), [],
-                         "the clone of a deferred start is removed")
+        self.assertEqual([d.name for d in (self.tmp / "run1" / "validate").iterdir()], ["v1"],
+                         "the clone of a lock-busy try is kept for the next try")
+        self.assertEqual(f._pending_clone["seq"], 1)
+
+    def test_a_lock_busy_retry_uses_the_kept_clone(self):
+        # Steady review traffic: the validator loses the lock race several
+        # times. It builds its clone once, not on every try.
+        self.clone_delay = 0
+        held = REAL_CAPACITY_LOCK()
+        self.assertTrue(held.try_acquire())
+        f = self.fake(1)
+        for _ in range(3):
+            f._capacity_due = 0.0
+            epic.EpicSupervisor.start_validation(f)
+            self.assertIsNone(f._val)
+        held.release()
+        f._capacity_due = 0.0
+        epic.EpicSupervisor.start_validation(f)
+        self.assertIsNotNone(f._val)
+        f._val["thread"].join(0.5)
+        self.assertEqual(len(self.locked_during_clone), 1, "one clone build for four tries")
+        self.assertEqual(self.containers, 1)
+        self.assertEqual([d.name for d in (self.tmp / "run1" / "validate").iterdir()], ["v1"])
+        self.assertIsNone(f._pending_clone)
+
+    def test_a_moved_base_builds_the_clone_again_and_removes_the_old_one(self):
+        self.clone_delay = 0
+        held = REAL_CAPACITY_LOCK()
+        self.assertTrue(held.try_acquire())
+        f = self.fake(1)
+        epic.EpicSupervisor.start_validation(f)
+        self.assertEqual(f._pending_clone["seq"], 1)
+        held.release()
+        f.x["develop"] = "d" * 40             # develop moved while it waited
+        f._capacity_due = 0.0
+        epic.EpicSupervisor.start_validation(f)
+        self.assertIsNotNone(f._val)
+        f._val["thread"].join(0.5)
+        self.assertEqual(len(self.locked_during_clone), 2, "a moved base builds a new clone")
+        self.assertEqual([d.name for d in (self.tmp / "run1" / "validate").iterdir()], ["v1"],
+                         "the stale clone is removed (its number is free again)")
+        self.assertIsNone(f._pending_clone)
+
+    def test_an_oserror_from_the_lock_is_a_busy_lock(self):
+        import errno
+
+        class Broken:
+            held = False
+
+            def try_acquire(self):
+                raise OSError(errno.EACCES, "Permission denied")
+
+            def release(self):
+                pass
+        self.clone_delay = 0
+        f = self.fake(1)
+        with mock.patch.object(validator, "CapacityLock", Broken):
+            epic.EpicSupervisor.start_validation(f)     # must not raise
+        self.assertIsNone(f._val)
+        self.assertEqual(self.containers, 0)
+        self.assertGreater(f._capacity_due, time.time(), "a retry is scheduled")
+        self.assertTrue(any("capacity lock" in m and "PermissionError" in m for m in f.logs), f.logs)
+        self.assertIn("host capacity lock", f.notes[0][1]["info"])
 
     def test_the_clone_is_built_before_the_lock_is_taken(self):
         self.clone_delay = 0
