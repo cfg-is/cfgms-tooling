@@ -526,6 +526,10 @@ the path in the block, byte for byte, and opens the pull request. No agent
 writes or changes the text, and no owner run is started. The founder's merge
 of that pull request is the approval.
 
+ADRs now live in cfgms-canon (`adr/<NNN>-<slug>.md`), and the founder
+publishes one with `scripts/adr-publish.sh --from-canon` ("Publish from
+canon", below). The issue mode stays for issues Reeve already filed.
+
 ### ADR publish block
 
 One block per issue. The start line, the text, the end line, each marker on a
@@ -737,7 +741,7 @@ approval (`agent-dispatch.sh _adr_guard`, used by `review-pr` and
 A story or item branch, a slice, a story argument or a closing reference
 refuses it (`adr_change_needs_no_story_approval`), as does another class
 (`adr_change_not_approval_class`), a name other than exactly `adr/issue-<N>`
-(`adr_branch_malformed`) and a file list that cannot be read whole: the read
+or `adr/<NNN>-canon-<7 lowercase hex>` (`adr_branch_malformed`) and a file list that cannot be read whole: the read
 fails, the rows are not exactly the PR's `changed_files`, or `changed_files`
 is 3000 or more (`adr_files_unknown`). The file list is read only for an
 `adr/` branch. Enqueue reads the head again after the file read and refuses
@@ -749,9 +753,132 @@ may change files under `docs/architecture/decisions/` (owner and story work
 does), and a no-story pull request that does is class approval by
 `no_story_class.py`, as before.
 
-For an `adr/issue-<N>` pull request, `review-pr` runs `verify` on the host,
-bound to the reviewed head, and puts the line in the review prompt; the
-reviewer reports it in the verdict comment.
+`review-pr` runs a host check on an ADR pull request, bound to the reviewed
+head, and puts the line in the review prompt; the reviewer reports it in the
+verdict comment. The branch picks the check (`_adr_verify_mode`): `verify`
+for `adr/issue-<N>`, `verify-canon` for `adr/<NNN>-canon-<7 hex>`
+("verify-canon" below), none for any other branch.
+
+### Publish from canon
+
+```bash
+scripts/adr-publish.sh --from-canon <NNN> <canon-commit> --sha256 <hex>
+```
+
+The founder runs it on the host, with the commit Reeve gives and the sha256
+of the text they read. `--sha256` is required (64 lowercase hex; a call
+without it is a usage error, exit 2, before anything is cloned or pushed).
+It is refused when `CFGMS_AUTONOMOUS` is set. It:
+
+1. makes a fresh clone of cfg-is/cfgms-canon `main` in a temporary folder
+   (`gh repo clone -- --no-checkout --filter=blob:none --single-branch
+   --branch main --no-tags`, hooks off): no working tree, and a blob is
+   fetched only when it is read, so every read is a git object. It never
+   runs git in the shared host clone of canon: Reeve's container can write
+   that clone's `.git/config`, and a config line is a program for the git
+   that reads it (`reeve-launch.sh`);
+2. refuses unless `<canon-commit>` (7 to 40 lowercase hex) is `main` or an
+   ancestor of it (`canon_commit_not_on_main`);
+3. refuses unless that commit, and the last commit up to it that changed the
+   file, have author and committer `cfg-reeve <reeve@cfg.is>`, Reeve's git
+   identity in canon (`REEVE_GIT_NAME`, `REEVE_GIT_EMAIL`;
+   `canon_commit_not_reeve`, `file_change_not_reeve`). These are git
+   identities, which anyone who can push to canon can write; GitHub reports
+   Reeve's canon commits as unsigned. Signing Reeve's commits, or limiting
+   who can push to canon `main`, is a founder decision outside this script;
+4. reads only the root entry `adr` (it must be a real folder) and that
+   folder's own entries, and refuses unless exactly one matches
+   `<NNN>-*.md` (`adr_file_not_found`, `adr_file_ambiguous`), with a plain
+   name `<NNN>-<lowercase words joined by ->.md` (`bad_file_name`), as a
+   regular file, mode 100644, no link (`not_regular_file`). A file in a
+   subfolder of `adr/` or elsewhere is never read;
+5. refuses a rollback: the last commit up to `<canon-commit>` that changed
+   the file must be its last change on canon `main` (`rollback`), so an
+   older commit cannot publish older text over a later canon edit;
+6. reads the blob with `git cat-file blob` (at most 1 MiB), prints
+   `ADR_SHA256:<file>:<hex>`, and refuses when it differs from `--sha256`
+   (`sha256_mismatch`);
+7. applies the issue mode's text rules to the whole file: strict UTF-8
+   (`not_utf8`), and no character of a refused category: control characters
+   but tab and LF, format, line and paragraph separators, private use,
+   unassigned and surrogates (`refused_character`, with the code point and
+   line). CR is refused: cfgms has `*.md text eol=lf`, which would turn CRLF
+   into LF on `git add`. The first line must be `# ADR-<NNN>: <title>`
+   (`heading_mismatch`); the title holds no closing keyword;
+8. clones cfg-is/cfgms `develop` (`--filter=blob:none`: full history, file
+   contents on demand), checks the target path as the issue mode does
+   (`docs/architecture/decisions/<same name>`; add when it is absent,
+   replace when it is a regular file; no other ADR with the number), and
+   runs the drift check (below);
+9. writes the bytes unchanged and commits as the account gh acts as. Before
+   the push it checks that the committed blob (`HEAD:<path>`) is the canon
+   blob and the hash of the written bytes with no filter
+   (`blob_mismatch`): a `.gitattributes` filter the text rules do not see
+   cannot change the copy. It then pushes `adr/<NNN>-canon-<7 hex>` (never
+   forced) and opens the pull request to develop with the same code path as
+   the issue mode. The subject is
+   `docs: add|replace ADR NNN <title> (canon <7 hex>)`; the commit body and
+   the PR body say `Refs cfg-is/cfgms-canon@<sha>`, never a closing keyword,
+   and both end with `Canon-Commit: <40 hex>`.
+
+Output: `ADR_PUBLISHED:<NNN>:<url>`, `ADR_PUBLISH_EXISTS:<NNN>:<what>` (a
+pull request or the branch already exists; exit 0) or
+`ADR_PUBLISH_REFUSED:<NNN>:<reason> <detail>` (exit 1; 2 for usage).
+
+#### The drift check
+
+The develop file must be a version of the canon file, so a change made on
+develop is never overwritten. The check compares content, never commit
+times, and reads only git objects: the blob id of the file at develop
+`HEAD` and the blob ids of `adr/<same name>` in canon history. It keeps no
+state outside git.
+
+The publish record is a develop commit that changed the file and whose
+message is a publish commit's: the subject
+`docs: (add|replace) ADR <NNN> <title> (canon <sha7>)` (a squash merge may
+add ` (#<pr>)`) and a `Canon-Commit: <sha>` line whose first seven
+characters are that sha7 (the last such line counts). cfgms squash merges
+keep the commit message as the squash body (`squash_merge_commit_message` is
+`COMMIT_MESSAGES`, one commit), so the record reaches develop. A
+`Canon-Commit:` line on any other commit (a restore, a cherry-pick with a new
+subject, a hand edit, a commit that did not change the file) is no record.
+
+- The target is not on develop: a new ADR, nothing can differ.
+- With a record (the newest one) naming canon commit R: R must be on canon
+  `main` and hold `adr/<same name>` (else `drift_base_unknown`) and be in
+  the history of `<canon-commit>` (else `rollback`). The develop file must
+  equal `adr/<same name>` at R or at a canon commit after R, up to
+  `<canon-commit>`.
+- With no record (the first publish of the file from canon): the develop
+  file must equal `adr/<same name>` at some canon commit up to
+  `<canon-commit>`. **Reeve's first add of an existing ADR to canon is a
+  pure copy of the develop file, in its own commit; the edit is a later
+  commit.** A first add that already holds the edit is refused: nothing then
+  shows the edit started from the develop text.
+
+On drift it refuses `ADR_PUBLISH_REFUSED:<NNN>:drift ...`. To recover, Reeve
+copies the develop file into canon unchanged, in its own commit, then
+commits the amendment on top, and gives the new commit.
+
+### verify-canon
+
+```bash
+scripts/adr-publish.sh verify-canon <pr> [--head <sha>]
+```
+
+The host check of a `--from-canon` pull request, read only (it runs when
+`CFGMS_AUTONOMOUS` is set). It passes only when: the head is `--head` when
+given, on cfg-is/cfgms, the branch is `adr/<NNN>-canon-<sha7>`, the base is
+develop and nothing is closed; there is one commit, the head, by the token
+account, whose parent is the merge base; its subject is the publish subject
+for that NNN and sha7 (`bad_subject`) and its last `Canon-Commit:` line
+names a commit starting with that sha7 (`trailer_mismatch`); one file
+changed, `docs/architecture/decisions/<NNN>-<name>.md`, added or modified as
+develop needs (`wrong_file`, `wrong_status`); and its blob id at the head
+equals the canon blob at that commit, read from a fresh canon clone with the
+publish rules above (Reeve's commit on `main`, no rollback, the text rules;
+`content_differs`). Output: `ADR_VERIFY:PASS canon=<sha> path=<path>
+sha256=<hex> head=<sha>` or `ADR_VERIFY:FAIL:<reason> <detail>`.
 
 ## PR validator
 
