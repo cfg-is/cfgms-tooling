@@ -1313,11 +1313,12 @@ _lease_holder_state() {
 #     - a state that cannot be read: FSM_RESUME_REFUSED:<run>:<what>_unreadable, 3
 #     - issue/item mode whose item is not In Progress: refused, 3
 #     - capacity: DISPATCH_DEFERRED, 0; stale image: refused, 3
-#     - lease: held here, or free/expired and re-acquired here; held by another
-#       host refuses (that host has the work)
+#     - lease: held here and renewed here (a renewal that fails refuses:
+#       FSM_RESUME_REFUSED:<run>:lease_renew_failed, 3), or free/expired and
+#       re-acquired here; held by another host refuses (that host has the work)
 #   A lease acquired here is released again if the resume fails.
 _fsm_resume() {
-  local run_id="$1" info status lease_key mode issue pr item holder pid i why frc acquired="" item_status ttl
+  local run_id="$1" info status lease_key mode issue pr item holder pid i why frc acquired="" item_status ttl renewed
   [[ "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "FSM_RESUME_REFUSED:${run_id}:invalid_run_id"; return 3; }
   info=$(python3 "$FSM_RUNINDEX" show "$run_id" 2>/dev/null) || { echo "FSM_RESUME_REFUSED:${run_id}:unknown_run"; return 3; }
   IFS=$'\t' read -r status lease_key mode issue pr item <<< "$(printf '%s' "$info" | python3 -c "import json,sys
@@ -1385,11 +1386,20 @@ print(json.load(open(sys.argv[1])).get('memory_dir') or '')" "${FSM_RUNS_BASE}/$
   fi
   if [[ -n "$lease_key" ]]; then
     holder=$(_lease_holder_state "$lease_key")
+    ttl="$LEASE_TTL_PR"
+    [[ "$lease_key" == story-* || "$lease_key" == branch-* ]] && ttl="$LEASE_TTL_STORY"
     case "$holder" in
-      me) ;;
+      me)
+        # Taken before the crash, the lease can be close to its expiry, and
+        # the resumed supervisor skips PREPARE (where a lease is renewed).
+        renewed=$(bash "$PIPELINE_HELPER" lease-renew "$lease_key" "$ttl" 2>/dev/null || true)
+        _cycle_append_lease "renew" "$lease_key" "${renewed:-error}"
+        if [[ "$renewed" != RENEWED:* ]]; then
+          echo "FSM_RESUME_REFUSED:${run_id}:lease_renew_failed"
+          return 3
+        fi
+        ;;
       free|expired)
-        ttl="$LEASE_TTL_PR"
-        [[ "$lease_key" == story-* || "$lease_key" == branch-* ]] && ttl="$LEASE_TTL_STORY"
         _acquire_lease "$lease_key" "$ttl" "$run_id" || return 0
         acquired="$lease_key"
         ;;

@@ -907,6 +907,45 @@ check_eq "T13: not movable -> exits 3, remove it by hand" "${t13_rc}:${t13_out}"
 rm -f "${SANDBOX}/memory/.git"
 rm -rf "${SANDBOX}/notes-git"
 
+printf '\n== T14: resume of a run whose lease this host still holds renews it first ==\n'
+# The lease was taken before the crash and can be close to its expiry; the
+# supervisor's first renewal of a resumed run would come LEASE_RENEW_SECS
+# later, after lease-gc has released it (cfgms-tooling issue #145). The
+# helper stand-in writes its lease-renew call into supervisor.log, so the
+# order of the renewal and the supervisor start reads from one file.
+cat > "${SANDBOX}/renew-helper.sh" <<EOF
+#!/usr/bin/env bash
+if [[ "\$1" == lease-renew ]]; then
+  printf 'helper %s\n' "\$*" >> "${SANDBOX}/supervisor.log"
+  if [[ "\${MOCK_LEASE_RENEW:-ok}" == ok ]]; then echo "RENEWED:\$2:mock-host:exp=9999999999"; exit 0; fi
+  echo "NOT_HOLDER:\$2:other-host"; exit 1
+fi
+exec bash "${MOCK_PIPELINE_HELPER}" "\$@"
+EOF
+chmod +x "${SANDBOX}/renew-helper.sh"
+t14_resume() {
+  : > "${SANDBOX}/supervisor.log"
+  PATH="${SANDBOX}/bin:${PATH}" CFGMS_TEST_PIPELINE_HELPER="${SANDBOX}/renew-helper.sh" \
+  CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees" CFGMS_AGENT_CAPACITY_GATE=off CFGMS_PO_HOST_CAPS=linux \
+  PO_CACHE_DIR="${SANDBOX}/po-cache" CFGMS_AGENT_TOKEN_CRED="${SANDBOX}/token.cred" CFGMS_FSM_START_GRACE_SECS=0 \
+  CFGMS_SYSTEMD_CREDS_BIN="${SANDBOX}/bin/creds-yes" CFGMS_HOST_ID=mock-host \
+  MOCK_LEASE_STATUS="HELD:epic-4242:mock-host:exp=9999999999:expired=false" \
+  bash "$POACT" dispatch resume "$t12_run" 2>&1
+}
+t14_out=$(t14_resume) || true
+t14_log="$(cat "${SANDBOX}/supervisor.log")"
+check_contains "T14a: held here -> lease-renew of the run's key" "$t14_log" "helper lease-renew epic-4242 "
+check_contains "T14a: the supervisor is started" "$t14_log" "resume ${t12_run}"
+check_eq "T14a: the renewal comes before the supervisor start" \
+  "$(grep -nE '^(helper lease-renew|resume )' "${SANDBOX}/supervisor.log" | cut -d' ' -f1-2 | tr '\n' ' ')" \
+  "1:helper lease-renew 2:resume ${t12_run} "
+t14_rc=0
+t14_out=$(MOCK_LEASE_RENEW=not_holder t14_resume) || t14_rc=$?
+check_eq "T14b: renewal not RENEWED -> exits 3" "$t14_rc" "3"
+check_contains "T14b: refused with lease_renew_failed" "$t14_out" "FSM_RESUME_REFUSED:${t12_run}:lease_renew_failed"
+check_contains "T14b: the renewal was asked" "$(cat "${SANDBOX}/supervisor.log")" "helper lease-renew epic-4242 "
+check_not_contains "T14b: the supervisor was not started" "$(cat "${SANDBOX}/supervisor.log")" "resume "
+
 echo ""
 echo "-----------------------------------------"
 printf 'PASS: %d checks\n' "$ran"

@@ -1427,6 +1427,13 @@ def cmd_drive(run_id, services=None, out=None):
             sup = epic.EpicSupervisor(run, services=services, out=out)
         else:
             sup = Supervisor(run, services=services, out=out)
+        # A resumed run (it left PREPARE) skips PREPARE's renewal, and its
+        # lease, taken before the crash, can be close to its expiry: the first
+        # heartbeat tick renews it. A fresh run is left alone: with
+        # --acquire-lease it does not hold the lease before PREPARE.
+        last = run.last_transition()
+        if last and last.get("to") != T.PREPARE:
+            sup._last_renew = 0
         run.start_heartbeat(HEARTBEAT_SECS, on_beat=sup.heartbeat_tick)
         return sup.drive()
     except Interrupted as sig:
