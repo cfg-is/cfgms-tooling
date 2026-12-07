@@ -556,7 +556,7 @@ def slots_for(budget, used, per):
 #                   so FSM starts in one cycle each take a burst. review-pr
 #                   and the slice and PR validators (kind review) recheck the
 #                   gate under the host capacity lock right before
-#                   `docker run -d` and hold it until the container exists
+#                   the container start and hold it until the container exists
 #                   (_capacity_gate_locked, Issue #140), so two of them cannot
 #                   both read the same free slot. Launch paths (kind launch:
 #                   po-act dispatch, the supervisor, fix, resolve, resume)
@@ -4584,7 +4584,7 @@ for i in items:
     # early check takes no lock: it only saves the lease, clone, fetch and
     # prompt build while the host is full. The check that admits the
     # container is the recheck under the host capacity lock right before
-    # `docker run -d` below.
+    # the container start below.
     if ! _capacity_gate "${pr_num}" "REVIEW_REFUSED" review; then
       exit 3
     fi
@@ -5091,11 +5091,11 @@ PROMPT_EOF
     # Recheck capacity under the host-wide capacity lock (shared with the
     # slice and PR validators) and hold it until the review container
     # exists: a `review` is admitted at one free raw slot and its container
-    # counts only once `docker run -d` returned, so without the lock two
+    # counts only once the container start returned, so without the lock two
     # reviews (or a review and a validator) could both pass at one free
     # slot. The lock is taken only here, after the lease, clone, fetch and
     # prompt build, so it is held for seconds, not minutes. It is released
-    # once `docker run -d` returned (both branches below), or on any other
+    # once the container start returned (both branches below), or on any other
     # exit (the EXIT trap and process exit).
     if ! _capacity_gate_locked "${pr_num}" "REVIEW_REFUSED" review; then
       # refused: no container; the EXIT trap releases the lease
@@ -5105,7 +5105,7 @@ PROMPT_EOF
 
     ledger_append_launch "$container_name" "review" "${story_num:-}" "$pr_num" \
       "${pr_branch:-}" "acceptance-review" "pr-${pr_num}"
-    # the lock descriptor is closed for docker run (_capacity_lock_closed)
+    # the lock descriptor is closed for the container start (_capacity_lock_closed)
     if container_id=$(CLAUDE_CODE_OAUTH_TOKEN="$AGENT_TOKEN_VALUE" _capacity_lock_closed docker run -d \
       --name "$container_name" \
       --label "cfg-agent=true" \
