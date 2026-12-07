@@ -933,7 +933,10 @@ class ReviewHook(PRBase):
                       '    resolution=$(resolve_pr_story_or_item', src)
         self.assertIn('adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" "$adr_way")', src)
         self.assertIn('adr_guard=$(_adr_guard "$pr_branch" "$adr_touches" true "$nostory_files")', src)
-        self.assertIn('adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review")', src)
+        self.assertIn('        adr_verify_mode=$(_adr_verify_mode "$pr_branch")\n'
+                      '        if [[ -n "$adr_verify_mode" ]]; then\n'
+                      '          adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review" "$adr_verify_mode")\n', src)
+        self.assertIn("(\\`adr-publish.sh ${adr_verify_mode}\\`)", src)
         self.assertIn("    ${adr_verify_line}\n", src)
         with open(os.path.join(SCRIPTS, "po-act.sh")) as f:
             po = f.read()
@@ -1033,7 +1036,7 @@ T_DEV_NEW = "2026-09-01T00:00:00Z"
 T_CANON_NEW = "2026-10-01T00:00:00Z"
 
 
-class FromCanon(Base):
+class CanonBase(Base):
     """`adr-publish.sh --from-canon`: a canon bare repository (main) beside
     the cfgms one; the stand-in gh clones it for cfg-is/cfgms-canon."""
 
@@ -1047,6 +1050,11 @@ class FromCanon(Base):
         self.git("init", "-q", "--bare", "-b", "main", self.canon_remote)
         self.git("push", "-q", self.canon_remote, "main", cwd=self.canon_seed)
         self.state["canon_remote"] = self.canon_remote
+        # Serve partial clones as GitHub does, so --filter=blob:none is real
+        # here: every blob the script reads is fetched on demand.
+        for repo in (self.canon_remote, self.remote):
+            self.git("-C", repo, "config", "uploadpack.allowFilter", "true")
+            self.git("-C", repo, "config", "uploadpack.allowAnySHA1InWant", "true")
 
     def _env(self, author, committer, date):
         env = dict(self.env)
@@ -1085,7 +1093,18 @@ class FromCanon(Base):
         env = self._env(("t", "t@example.invalid"), ("t", "t@example.invalid"), date)
         return self._commit(self.seed, files, env, message, push=[self.remote, "develop"])
 
-    def publish(self, *args, env_extra=None, script=PY):
+    def digest_of(self, ref):
+        """sha256 of adr/038-example-decision.md at canon `ref`, as the
+        founder reads it; zeros when there is no such file."""
+        r = subprocess.run(["git", "-C", self.canon_remote, "cat-file", "blob", "%s:%s" % (ref, CANON_PATH)],
+                           env=self.env, capture_output=True, timeout=60)
+        return hashlib.sha256(r.stdout).hexdigest() if r.returncode == 0 else "0" * 64
+
+    def publish(self, *args, env_extra=None, script=PY, raw=False):
+        """--from-canon with `args`; `--sha256 <the file's sha256>` is added
+        to a two-argument call unless `raw`."""
+        if not raw and len(args) == 2:
+            args = tuple(args) + ("--sha256", self.digest_of(args[1]))
         rc, out, err = self.run_cli("--from-canon", *args, env_extra=env_extra, script=script)
         return rc, out.splitlines(), err
 
@@ -1099,6 +1118,8 @@ class FromCanon(Base):
             self.assertFalse(self.remote_has_branch(branch))
         return lines
 
+
+class FromCanon(CanonBase):
     # happy path
 
     def test_new_file_is_copied_byte_for_byte(self):
@@ -1133,9 +1154,13 @@ class FromCanon(Base):
         for kw in ("fix", "fixes", "fixed", "close", "closes", "closed", "resolve", "resolves", "resolved"):
             self.assertNotIn(kw + " #", (body + msg).lower(), kw)
         self.assertIsNone(ap.CLOSING_RE.search(body + msg))
-        # the canon clone read main only, through gh
+        # the canon clone read main only, through gh, objects only
         clones = [x for x in self.gh_calls() if x[:2] == ["repo", "clone"]]
         self.assertEqual([x[2] for x in clones], ["cfg-is/cfgms-canon", "cfg-is/cfgms"])
+        canon_args = clones[0][clones[0].index("--") + 1:]
+        for flag in ("--no-checkout", "--filter=blob:none", "--single-branch", "--no-tags"):
+            self.assertIn(flag, canon_args)
+        self.assertEqual(canon_args[canon_args.index("--branch") + 1], "main")
 
     def test_full_sha_and_shell_wrapper(self):
         sha = self.canon_commit({CANON_PATH: CANON_TEXT})
@@ -1143,9 +1168,8 @@ class FromCanon(Base):
         self.assertEqual(rc, 0, "\n".join(lines) + err)
         self.assertEqual(lines[-1], "ADR_PUBLISHED:038:https://github.com/cfg-is/cfgms/pull/999")
 
-    def test_exact_bytes_no_trailing_newline_and_crlf(self):
+    def test_exact_bytes_no_trailing_newline_tab_and_unicode(self):
         for text in (b"# ADR-038: Example Decision\n\nNo newline at the end",
-                     b"# ADR-038: Example Decision\r\n\r\nCRLF line\r\nLast\r\n",
                      "# ADR-038: Example Decision — é\n\ttab\n".encode()):
             with self.subTest(text=text[:40]):
                 sha = self.canon_commit({CANON_PATH: text}, date=T_CANON_ADD)
@@ -1179,11 +1203,78 @@ class FromCanon(Base):
     def test_usage(self):
         for args in ((), ("038",), ("38", "abcdef0"), ("038", "abc"), ("038", "ABCDEF0"),
                      ("038", "abcdef0", "--sha256"), ("038", "abcdef0", "--sha256", "x" * 64),
-                     ("038", "abcdef0", "--sha", "0" * 64), ("038", "abcdef0", "extra")):
-            rc, lines, err = self.publish(*args)
+                     ("038", "abcdef0", "--sha256", "0" * 63), ("038", "abcdef0", "--sha256", "A" * 64),
+                     ("038", "abcdef0", "--sha", "0" * 64), ("038", "abcdef0", "--expect-sha256", "0" * 64),
+                     ("038", "abcdef0", "extra")):
+            rc, lines, err = self.publish(*args, raw=True)
             self.assertEqual(rc, 2, args)
             self.assertIn("usage:", err)
         self.assertEqual(self.gh_calls(), [])
+
+    def test_sha256_is_required(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        rc, lines, err = self.publish("038", sha, raw=True)
+        self.assertEqual(rc, 2, lines)
+        self.assertIn("--sha256 <hex>", err)
+        self.assertEqual(self.gh_calls(), [])
+        with self.assertRaises(ap.Refusal) as cm:
+            ap.publish_from_canon("038", sha, None)
+        self.assertEqual(cm.exception.reason, "sha256_required")
+        self.assertEqual(self.gh_calls(), [])
+
+    # the text: every byte checked, the bytes committed are the canon blob
+
+    def test_crlf_refused_with_cfgms_gitattributes(self):
+        # cfgms develop has `*.md text eol=lf`: `git add` would turn CRLF
+        # into LF, so CR is refused before anything is written
+        self.develop_commit({".gitattributes": b"*.md        text eol=lf\n"}, date=T_DEV_OLD)
+        text = b"# ADR-038: Example Decision\r\n\r\nCRLF line\r\n"
+        sha = self.canon_commit({CANON_PATH: text})
+        lines = self.refused(("038", sha), "refused_character", "adr/038-canon-" + sha[:7])
+        self.assertEqual(lines[0], "ADR_SHA256:%s:%s" % (CANON_NAME, hashlib.sha256(text).hexdigest()))
+        self.assertIn("U+000D", lines[-1])
+
+    def test_committed_blob_must_be_the_canon_blob(self):
+        # a .gitattributes filter the character rules do not see (ident
+        # collapses `$Id: ... $` on `git add`): refused after the commit,
+        # before the push
+        self.develop_commit({".gitattributes": b"*.md ident\n"}, date=T_DEV_OLD)
+        text = b"# ADR-038: Example Decision\n\n$Id: kept as written $\n"
+        sha = self.canon_commit({CANON_PATH: text})
+        self.refused(("038", sha), "blob_mismatch", "adr/038-canon-" + sha[:7])
+        self.assertEqual(self.git("-C", self.remote, "for-each-ref", "--format=%(refname)", "refs/heads").decode().split(), ["refs/heads/develop"])
+
+    def test_whole_text_character_rules(self):
+        for bad, why in ((b"line\rmid\n", "refused_character"), ("zero​width\n".encode(), "refused_character"),
+                         (b"nul\x00\n", "refused_character"), ("sep x\n".encode(), "refused_character"),
+                         ("private\n".encode(), "refused_character"), (b"bad \xff byte\n", "not_utf8"),
+                         (b"\xed\xa0\x80 surrogate\n", "not_utf8")):
+            with self.subTest(bad=bad):
+                text = b"# ADR-038: Example Decision\n\nfine\n" + bad
+                sha = self.canon_commit({CANON_PATH: text}, date=T_CANON_NEW)
+                lines = self.refused(("038", sha), why, "adr/038-canon-" + sha[:7])
+                if why == "refused_character":
+                    self.assertIn("line 4", lines[-1])
+
+    # canon history: no rollback
+
+    def test_older_commit_than_the_last_change_on_main_is_refused(self):
+        c1 = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_ADD)
+        self.canon_commit({CANON_PATH: CANON_TEXT + b"Amendment.\n"}, date=T_CANON_NEW)
+        lines = self.refused(("038", c1), "rollback", "adr/038-canon-" + c1[:7])
+        self.assertIn(c1[:12], lines[-1])
+
+    def test_later_canon_commit_that_leaves_the_file_is_fine(self):
+        c1 = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_ADD)
+        self.canon_commit({"README.md": "later\n"}, date=T_CANON_NEW)
+        rc, lines, err = self.publish("038", c1)
+        self.assertEqual(rc, 0, "\n".join(lines) + err)
+
+    def test_published_from_a_later_canon_commit_is_a_rollback(self):
+        c1 = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_ADD)
+        c2 = self.canon_commit({"README.md": "later\n"}, date=T_CANON_NEW)
+        self._published(c2, CANON_TEXT + b"x\n")
+        self.refused(("038", c1), "rollback")
 
     # canon main and Reeve
 
@@ -1247,9 +1338,15 @@ class FromCanon(Base):
 
     # the drift check
 
-    def test_first_publish_develop_older_than_canon_copy(self):
-        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nOld develop text.\n"}, date=T_DEV_OLD)
-        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_ADD)
+    OLD = b"# ADR-038: Example Decision\n\nOld develop text.\n"
+    CHANGED = b"# ADR-038: Example Decision\n\nChanged on develop.\n"
+
+    def test_first_publish_pure_copy_then_edit(self):
+        # Reeve's first add is a pure copy of the develop file, in its own
+        # commit; the edit is a later commit
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_OLD)
+        self.canon_commit({CANON_PATH: self.OLD}, date=T_CANON_ADD)
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_NEW)
         rc, lines, err = self.publish("038", sha)
         self.assertEqual(rc, 0, "\n".join(lines) + err)
         branch = "adr/038-canon-" + sha[:7]
@@ -1259,21 +1356,86 @@ class FromCanon(Base):
         body = [c for c in self.gh_calls() if c[:2] == ["pr", "create"]][0]
         self.assertIn("first publish", body[body.index("--body") + 1])
 
-    def test_first_publish_develop_changed_after_canon_copy(self):
-        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nOld.\n"}, date=T_DEV_OLD)
+    def test_first_publish_first_add_not_a_pure_copy(self):
+        # the first add already has the edit: develop's text is no canon
+        # version, so nothing shows the edit kept the develop text
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_OLD)
         sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_ADD)
-        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nChanged on develop.\n"}, date=T_DEV_NEW)
         lines = self.refused(("038", sha), "drift", "adr/038-canon-" + sha[:7])
-        self.assertIn("copies the cfgms change into canon first", lines[-1])
+        self.assertIn("in its own commit", lines[-1])
 
-    def test_first_publish_rule_uses_the_first_canon_add(self):
-        # A later canon commit does not move the first-publish line: develop
-        # changed after Reeve's first copy, so the change may not be in canon.
-        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nOld.\n"}, date=T_DEV_OLD)
+    def test_first_publish_develop_changed_after_canon_copy(self):
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_OLD)
+        self.canon_commit({CANON_PATH: self.OLD}, date=T_CANON_ADD)
+        self.develop_commit({CANON_TARGET: self.CHANGED}, date=T_DEV_NEW)
+        sha = self.canon_commit({CANON_PATH: self.OLD + b"More.\n"}, date=T_CANON_NEW)
+        self.refused(("038", sha), "drift", "adr/038-canon-" + sha[:7])
+
+    def test_stale_copy_first_publish(self):
+        # (reviewer probe) develop v1, then a real develop edit v2; Reeve
+        # copies the stale v1 into canon after v2 landed: v2 would be lost.
+        # The old committer-time rule let this through.
+        v1 = b"# ADR-038: Example Decision\n\nv1.\n"
+        self.develop_commit({CANON_TARGET: v1}, date=T_DEV_OLD)
+        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nv2 develop edit.\n"}, date=T_DEV_NEW)
+        self.canon_commit({CANON_PATH: v1}, date=T_CANON_NEW)
+        sha = self.canon_commit({CANON_PATH: v1 + b"Amendment.\n"}, date="2026-11-01T00:00:00Z")
+        self.refused(("038", sha), "drift", "adr/038-canon-" + sha[:7])
+
+    def test_commit_times_do_not_matter(self):
+        # a pure copy committed with an older date than the develop change
+        # (a clock, a rebase): the content decides
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_NEW)
+        self.canon_commit({CANON_PATH: self.OLD}, date=T_DEV_OLD)
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_NEW)
+        self.assertEqual(self.publish("038", sha)[0], 0)
+
+    def test_recovery_after_drift(self):
+        # (reviewer probe, as two canon commits) a refusal, then Reeve copies
+        # the develop file into canon unchanged and amends in a later commit
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_OLD)
+        self.canon_commit({CANON_PATH: self.OLD}, date=T_CANON_ADD)
+        self.develop_commit({CANON_TARGET: self.CHANGED}, date=T_DEV_NEW)
+        first = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_NEW)
+        self.refused(("038", first), "drift")
+        self.canon_commit({CANON_PATH: self.CHANGED}, date="2026-11-01T00:00:00Z")
+        sha = self.canon_commit({CANON_PATH: self.CHANGED + b"Amendment.\n"}, date="2026-11-02T00:00:00Z")
+        rc, lines, err = self.publish("038", sha)
+        self.assertEqual(rc, 0, "\n".join(lines) + err)
+        self.assertEqual(self.remote_file("adr/038-canon-" + sha[:7], CANON_TARGET), self.CHANGED + b"Amendment.\n")
+
+    def test_recovery_copy_and_amendment_in_one_commit_is_refused(self):
+        # (reviewer probe as written) the copy and the amendment in one canon
+        # commit: the develop text is still no canon version
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_OLD)
         self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_ADD)
-        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nChanged.\n"}, date=T_DEV_NEW)
-        sha = self.canon_commit({CANON_PATH: CANON_TEXT + b"More.\n"}, date=T_CANON_NEW)
+        self.develop_commit({CANON_TARGET: self.CHANGED}, date=T_DEV_NEW)
+        sha = self.canon_commit({CANON_PATH: self.CHANGED + b"Amendment.\n"}, date=T_CANON_NEW)
         self.refused(("038", sha), "drift")
+
+    def test_drift_reads_git_objects_not_the_working_tree(self):
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_OLD)
+        c0 = self.canon_commit({CANON_PATH: self.OLD}, date=T_CANON_ADD)
+        self.develop_commit({CANON_TARGET: self.CHANGED}, date=T_DEV_NEW)
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_NEW)
+        canon = os.path.join(self.tmp, "dr-canon")
+        clone = os.path.join(self.tmp, "dr-cfgms")
+        self.git("clone", "-q", "--no-checkout", "file://" + self.canon_remote, canon)
+        self.git("clone", "-q", "-b", "develop", "file://" + self.remote, clone)
+        full = os.path.join(clone, CANON_TARGET)
+        # HEAD has CHANGED (drift); a working tree with canon's text does not hide it
+        with open(full, "wb") as f:
+            f.write(self.OLD)
+        with self.assertRaises(ap.Refusal) as cm:
+            ap.canon_drift(clone, canon, "038", CANON_TARGET, CANON_NAME, sha)
+        self.assertEqual(cm.exception.reason, "drift")
+        # HEAD has a canon version; working-tree bytes do not refuse it
+        self.git("-C", clone, "checkout", "-q", "-f", "HEAD~1")
+        with open(full, "wb") as f:
+            f.write(b"garbage\n")
+        note = ap.canon_drift(clone, canon, "038", CANON_TARGET, CANON_NAME, sha)
+        self.assertIn("first publish", note)
+        self.assertIn(self.git("-C", canon, "rev-parse", c0 + ":" + CANON_PATH).decode()[:12], note)
 
     def _published(self, canon_sha, text, date=T_DEV_NEW):
         msg = ("docs: add ADR 038 Example Decision (canon %s) (#999)\n\nRefs cfg-is/cfgms-canon@%s\n\n"
@@ -1305,10 +1467,235 @@ class FromCanon(Base):
 
     def test_trailer_on_an_unrelated_commit_is_ignored(self):
         # a Canon-Commit line on a commit that did not touch the file does not count
-        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nOld.\n"}, date=T_DEV_OLD)
-        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_ADD)
+        self.develop_commit({CANON_TARGET: self.OLD}, date=T_DEV_OLD)
+        self.canon_commit({CANON_PATH: self.OLD}, date=T_CANON_ADD)
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_NEW)
         self.develop_commit({"README.md": "x\n"}, date=T_DEV_NEW, message="x\n\nCanon-Commit: " + "e" * 40)
         self.assertEqual(self.publish("038", sha)[0], 0)
+
+    V1 = b"# ADR-038: Example Decision\n\nv1.\n"
+    V2 = b"# ADR-038: Example Decision\n\nv2.\n"
+
+    def _two_publishes(self):
+        c1 = self.canon_commit({CANON_PATH: self.V1}, date=T_CANON_ADD)
+        self._published(c1, self.V1, date=T_DEV_NEW)
+        c2 = self.canon_commit({CANON_PATH: self.V2}, date=T_CANON_NEW)
+        self._published(c2, self.V2, date="2026-10-02T00:00:00Z")
+        c3 = self.canon_commit({CANON_PATH: self.V2 + b"Amendment.\n"}, date="2026-11-01T00:00:00Z")
+        return c1, c2, c3
+
+    def test_restore_commit_trailer_is_not_a_record(self):
+        # A develop commit restores v1 and carries v1's Canon-Commit line (a
+        # cherry-pick with a new subject): not a publish record. The record
+        # is the v2 publish, and v1 on develop is a change since then.
+        c1, c2, c3 = self._two_publishes()
+        self.develop_commit({CANON_TARGET: self.V1}, date="2026-10-03T00:00:00Z",
+                            message="Restore ADR 038 text\n\n(cherry picked from commit %s)\n\nCanon-Commit: %s\n"
+                            % ("a" * 40, c1))
+        lines = self.refused(("038", c3), "drift", "adr/038-canon-" + c3[:7])
+        self.assertIn(c2[:12], lines[-1])
+
+    def test_cherry_pick_of_a_publish_commit_is_a_record(self):
+        # the same restore as an exact cherry-pick of the v1 publish (its
+        # subject and trailer): a record of canon c1, and v1 is c1's text
+        c1, c2, c3 = self._two_publishes()
+        self._published(c1, self.V1, date="2026-10-03T00:00:00Z")
+        rc, lines, err = self.publish("038", c3)
+        self.assertEqual(rc, 0, "\n".join(lines) + err)
+
+    def test_trailer_sha7_must_match_the_subject(self):
+        # subject names canon c1, trailer names c0: not a record; the record
+        # is the c1 publish and develop's c0 text is a change since then
+        v0 = b"# ADR-038: Example Decision\n\nv0.\n"
+        self.develop_commit({CANON_TARGET: v0}, date=T_DEV_OLD)
+        c0 = self.canon_commit({CANON_PATH: v0}, date=T_CANON_ADD)
+        c1 = self.canon_commit({CANON_PATH: self.V1}, date=T_CANON_NEW)
+        self._published(c1, self.V1, date="2026-10-02T00:00:00Z")
+        self.develop_commit({CANON_TARGET: v0}, date="2026-10-03T00:00:00Z",
+                            message="docs: add ADR 038 Example Decision (canon %s)\n\nCanon-Commit: %s\n" % (c1[:7], c0))
+        c2 = self.canon_commit({CANON_PATH: self.V2}, date="2026-11-01T00:00:00Z")
+        self.refused(("038", c2), "drift")
+
+    def test_record_subject_rule(self):
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        good = ("docs: add ADR 038 Example Decision (canon 0123456)",
+                "docs: replace ADR 038 Example — Decision (canon 0123456) (#6840)")
+        bad = ("docs: add ADR 038 Example Decision (canon 0123456) extra",
+               "Docs: add ADR 038 Example Decision (canon 0123456)",
+               "docs: add ADR 38 Example Decision (canon 0123456)",
+               "docs: add ADR 038 Example Decision (canon 012345)",
+               "docs: add ADR 038 Example Decision (canon 0123456) (#0)",
+               "Revert \"docs: add ADR 038 Example Decision (canon 0123456)\"")
+        for s in good:
+            self.assertTrue(ap.CANON_SUBJECT_RE.fullmatch(s), s)
+        for s in bad:
+            self.assertIsNone(ap.CANON_SUBJECT_RE.fullmatch(s), s)
+        self.assertEqual(ap._canon_commit_subject("038", "Example Decision", False, sha), good[0])
+
+
+class VerifyCanon(CanonBase, PRBase):
+    """verify-canon: the host check of a --from-canon pull request."""
+
+    def published_canon(self, text=CANON_TEXT):
+        sha = self.canon_commit({CANON_PATH: text})
+        rc, lines, err = self.publish("038", sha)
+        self.assertEqual(rc, 0, "\n".join(lines) + err)
+        self.set_pr(ref="adr/038-canon-" + sha[:7])
+        return sha
+
+    def hand_branch(self, canon_sha, files, message=None, ident=None, branch=None):
+        """adr/038-canon-<sha7> as ONE hand-made commit on develop."""
+        work = os.path.join(self.tmp, "vc")
+        shutil.rmtree(work, ignore_errors=True)
+        self.git("clone", "-q", "-b", "develop", "file://" + self.remote, work)
+        for path, data in files.items():
+            full = os.path.join(work, path)
+            os.makedirs(os.path.dirname(full), exist_ok=True)
+            with open(full, "wb") as f:
+                f.write(data)
+            self.git("add", path, cwd=work)
+        if message is None:
+            message = ("docs: add ADR 038 Example Decision (canon %s)\n\nCanon-Commit: %s\n"
+                       % (canon_sha[:7], canon_sha))
+        env = dict(self.env)
+        env.update(ident or self.TOKEN)
+        subprocess.run(["git", "commit", "-q", "-m", message], cwd=work, env=env, check=True,
+                       capture_output=True, timeout=60)
+        branch = branch or "adr/038-canon-" + canon_sha[:7]
+        self.git("push", "-q", "-f", "origin", "HEAD:refs/heads/" + branch, cwd=work)
+        self.set_pr(ref=branch)
+
+    def vc(self, *extra, env_extra=None):
+        return self.run_cli("verify-canon", "999", *extra, env_extra=env_extra)
+
+    def vc_failed(self, reason):
+        rc, out, _ = self.vc()
+        self.assertEqual(rc, 1, out)
+        self.assertTrue(out.startswith("ADR_VERIFY:FAIL:" + reason), out)
+        return out
+
+    def test_pass_after_publish(self):
+        sha = self.published_canon()
+        rc, out, err = self.vc("--head", self.sha)
+        self.assertEqual(rc, 0, out + err)
+        self.assertEqual(out, "ADR_VERIFY:PASS canon=%s path=%s sha256=%s head=%s"
+                         % (sha, CANON_TARGET, hashlib.sha256(CANON_TEXT).hexdigest(), self.sha))
+        clones = [x for x in self.gh_calls() if x[:2] == ["repo", "clone"]]
+        self.assertIn("--no-checkout", clones[-1])
+
+    def test_pass_for_replace_and_when_autonomous(self):
+        self.develop_commit({CANON_TARGET: b"# ADR-038: Example Decision\n\nOld.\n"})
+        self.canon_commit({CANON_PATH: b"# ADR-038: Example Decision\n\nOld.\n"})
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, date=T_CANON_NEW)
+        self.assertEqual(self.publish("038", sha)[0], 0)
+        self.set_pr(ref="adr/038-canon-" + sha[:7])
+        rc, out, _ = self.vc(env_extra={"CFGMS_AUTONOMOUS": "true"})
+        self.assertEqual(rc, 0, out)
+
+    def test_hand_made_commit_with_the_canon_bytes_passes(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        self.hand_branch(sha, {CANON_TARGET: CANON_TEXT})
+        self.assertEqual(self.vc()[0], 0)
+
+    def test_one_byte_differs(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        self.hand_branch(sha, {CANON_TARGET: CANON_TEXT + b"x"})
+        self.vc_failed("content_differs")
+
+    def test_subject_must_name_the_number_and_canon_commit(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        for subject in ("docs: add ADR 038 Example Decision (canon %s)" % ("0" * 7),
+                        "docs: add ADR 039 Example Decision (canon %s)" % sha[:7],
+                        "docs: ADR 038 (canon %s)" % sha[:7]):
+            with self.subTest(subject=subject):
+                self.hand_branch(sha, {CANON_TARGET: CANON_TEXT},
+                                 message="%s\n\nCanon-Commit: %s\n" % (subject, sha))
+                self.vc_failed("bad_subject")
+
+    def test_trailer_must_name_the_canon_commit(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        other = self.canon_commit({"README.md": "x\n"}, date=T_CANON_NEW)
+        for trailer in ("", "Canon-Commit: %s\n" % other):
+            with self.subTest(trailer=trailer):
+                self.hand_branch(sha, {CANON_TARGET: CANON_TEXT}, message=(
+                    "docs: add ADR 038 Example Decision (canon %s)\n\n%s" % (sha[:7], trailer or "No trailer.\n")))
+                self.vc_failed("trailer_mismatch")
+
+    def test_two_commits(self):
+        self.published_canon()
+        work = os.path.join(self.tmp, "w3")
+        self.git("clone", "-q", "-b", self.state["pr"]["head"]["ref"], "file://" + self.remote, work)
+        self.git("commit", "-q", "--allow-empty", "-m", "change", cwd=work)
+        self.git("push", "-q", "origin", "HEAD:" + self.state["pr"]["head"]["ref"], cwd=work)
+        self.set_pr(ref=self.state["pr"]["head"]["ref"])
+        self.vc_failed("not_one_commit")
+
+    def test_commit_by_another_account(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        self.hand_branch(sha, {CANON_TARGET: CANON_TEXT}, ident={
+            "GIT_AUTHOR_NAME": "someone", "GIT_AUTHOR_EMAIL": "7+someone@users.noreply.github.com",
+            "GIT_COMMITTER_NAME": "someone", "GIT_COMMITTER_EMAIL": "7+someone@users.noreply.github.com"})
+        self.vc_failed("commit_not_token_account")
+
+    def test_wrong_file_and_second_file(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        self.hand_branch(sha, {"docs/architecture/decisions/039-example-decision.md": CANON_TEXT})
+        self.vc_failed("wrong_file")
+        self.hand_branch(sha, {CANON_TARGET: CANON_TEXT, "README.md": b"x\n"})
+        self.vc_failed("not_exactly_one_file")
+
+    def test_canon_file_name_differs(self):
+        sha = self.canon_commit({"adr/038-other-name.md": CANON_TEXT})
+        self.hand_branch(sha, {CANON_TARGET: CANON_TEXT})
+        self.vc_failed("wrong_file")
+
+    def test_status_must_match_develop(self):
+        # develop has no such file: the PR must add it
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT})
+        self.hand_branch(sha, {CANON_TARGET: CANON_TEXT})
+        self.state["files"][0]["status"] = "modified"
+        self.vc_failed("wrong_status")
+
+    def test_later_canon_change_makes_it_a_rollback(self):
+        sha = self.published_canon()
+        self.canon_commit({CANON_PATH: CANON_TEXT + b"Amendment.\n"}, date=T_CANON_NEW)
+        self.vc_failed("rollback")
+
+    def test_canon_commit_not_on_main(self):
+        sha = self.canon_commit({CANON_PATH: CANON_TEXT}, push=False)
+        self.hand_branch(sha, {CANON_TARGET: CANON_TEXT})
+        self.vc_failed("canon_")
+
+    def test_fork_head_moved_and_branch(self):
+        self.published_canon()
+        self.state["pr"]["head"]["repo"]["full_name"] = "someone/cfgms"
+        self.vc_failed("fork_head")
+        self.state["pr"]["head"]["repo"]["full_name"] = "cfg-is/cfgms"
+        rc, out, _ = self.vc("--head", "a" * 40)
+        self.assertTrue(out.startswith("ADR_VERIFY:FAIL:head_moved"), out)
+        self.state["pr"]["head"]["ref"] = "adr/issue-7"
+        self.vc_failed("not_adr_branch")
+
+    def test_closing_reference(self):
+        self.published_canon()
+        self.state["closing"] = 1
+        self.vc_failed("closing_reference")
+
+    def test_review_hook_picks_the_mode_by_branch(self):
+        sha = self.published_canon()
+        branch = self.state["pr"]["head"]["ref"]
+        with open(self.state_file, "w") as f:
+            json.dump(self.state, f)
+
+        def hook(*args):
+            r = subprocess.run(["bash", DISPATCH, "_test-adr-verify-line", "999", self.sha] + list(args),
+                               env=self.env, capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+            return r.stdout.strip()
+
+        self.assertTrue(hook(branch).startswith("ADR_VERIFY:PASS canon=" + sha + " "), hook(branch))
+        self.assertTrue(hook("adr/issue-7").startswith("ADR_VERIFY:FAIL:not_adr_branch"), hook("adr/issue-7"))
+        self.assertEqual(hook("feature/story-1-x"), "")
+        self.assertEqual(hook("adr/038-canon-ABCDEF0"), "")
 
 
 class AdrAnswer(unittest.TestCase):

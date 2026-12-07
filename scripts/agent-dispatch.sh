@@ -1604,14 +1604,31 @@ _adr_guard() {
   echo "ok"
 }
 
-# _adr_verify_line <pr_num> <head_sha>
-#   The byte check of a pull request that adr-publish.sh opened (branch
-#   adr/issue-<N>): adr_publish.py verify, run here on the host, bound to the
-#   reviewed head. Prints one line that starts with ADR_VERIFY:PASS or
-#   ADR_VERIFY:FAIL: (anything else, or no output, is a FAIL).
+# _adr_verify_mode <branch>
+#   The adr_publish.py check for a branch that adr-publish.sh opens:
+#   `verify` for adr/issue-<N> (the issue mode), `verify-canon` for
+#   adr/<NNN>-canon-<7 hex> (--from-canon); nothing for any other branch.
+_adr_verify_mode() {
+  if [[ "$1" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
+    echo "verify"
+  elif [[ "$1" =~ ^adr/[0-9]{3}-canon-[0-9a-f]{7}$ ]]; then
+    echo "verify-canon"
+  fi
+}
+
+# _adr_verify_line <pr_num> <head_sha> [<mode>]
+#   The byte check of a pull request that adr-publish.sh opened:
+#   adr_publish.py <mode> (verify, the default, or verify-canon; see
+#   _adr_verify_mode), run here on the host, bound to the reviewed head.
+#   Prints one line that starts with ADR_VERIFY:PASS or ADR_VERIFY:FAIL:
+#   (anything else, or no output, is a FAIL).
 _adr_verify_line() {
-  local line
-  line=$(python3 "$(dirname "${BASH_SOURCE[0]}")/adr_publish.py" verify "$1" --head "$2" 2>/dev/null </dev/null | tail -n 1 || true)
+  local line mode="${3:-verify}"
+  case "$mode" in
+    verify|verify-canon) ;;
+    *) echo "ADR_VERIFY:FAIL:bad_mode"; return 0 ;;
+  esac
+  line=$(python3 "$(dirname "${BASH_SOURCE[0]}")/adr_publish.py" "$mode" "$1" --head "$2" 2>/dev/null </dev/null | tail -n 1 || true)
   case "$line" in
     ADR_VERIFY:PASS\ *|ADR_VERIFY:FAIL:*) printf '%s\n' "${line//\`/?}" ;;
     *) echo "ADR_VERIFY:FAIL:no_result" ;;
@@ -2913,7 +2930,8 @@ Commands:
                                             adr_change_needs_no_story_approval /
                                             adr_change_not_approval_class / adr_branch_malformed /
                                             adr_files_unknown); an adr/issue-<N> PR's prompt
-                                            carries the host's adr-publish.sh verify line;
+                                            carries the host's adr-publish.sh verify line, an
+                                            adr/<NNN>-canon-<7 hex> PR's its verify-canon line;
                                             else
                                             REVIEW_REFUSED no_story_draft / no_story_product_code /
                                             no_story_bad_mode / no_story_files_unknown /
@@ -4355,6 +4373,7 @@ PYEOF
     nostory_claude_dir=""
     nostory_dependency=""
     adr_verify_line=""
+    adr_verify_mode=""
     review_run_id=""
     review_outbox=""
     case "$resolution" in
@@ -4435,8 +4454,9 @@ PYEOF
         if [[ "$adr_guard" != "ok" ]]; then
           _emit_review_refused "$pr_num" "$adr_guard"
         fi
-        if [[ "$pr_branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
-          adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review")
+        adr_verify_mode=$(_adr_verify_mode "$pr_branch")
+        if [[ -n "$adr_verify_mode" ]]; then
+          adr_verify_line=$(_adr_verify_line "$pr_num" "$pr_head_review" "$adr_verify_mode")
         fi
         if [[ "$nostory_check" == *$'\n'"tooling=yes" ]]; then
           # The base commit comes from the REST API: `gh pr view --json baseRefOid`
@@ -4760,11 +4780,18 @@ count: the pipeline reads only this file.
   \`${pr_head_review}\` (the pipeline then enqueues that commit), or the
   repository owner merges it in GitHub after reading it."
         if [[ -n "$adr_verify_line" ]]; then
+          if [[ "$adr_verify_mode" == "verify-canon" ]]; then
+            adr_verify_source="the approved ADR text of the cfgms-canon commit it names (its \`Canon-Commit:\` line)"
+            adr_verify_change="a change goes through canon and a new publish"
+          else
+            adr_verify_source="the approved ADR text of the issue it names"
+            adr_verify_change="a change goes through a new issue text"
+          fi
           nostory_class_text="${nostory_class_text}
 
 This pull request comes from \`adr-publish.sh\` (branch \`${pr_branch}\`): it must
-copy the approved ADR text of the issue it names, byte for byte, and change
-nothing else. The host ran the byte check (\`adr-publish.sh verify\`) on head
+copy ${adr_verify_source}, byte for byte, and change nothing else. The host ran
+the byte check (\`adr-publish.sh ${adr_verify_mode}\`) on head
 \`${pr_head_review}\` before this review. Its result:
 
     ${adr_verify_line}
@@ -4772,8 +4799,8 @@ nothing else. The host ran the byte check (\`adr-publish.sh verify\`) on head
 Put that line, as it is, in your verdict comment under a line \`ADR copy check:\`.
 A result that does not start with \`ADR_VERIFY:PASS\` is a finding. Do not run
 the check yourself. Do not ask for changes to the ADR text in this pull request:
-the founder approved it, and a change goes through a new issue text. Concerns
-about the text go in the comment as notes for the founder."
+the founder approved it, and ${adr_verify_change}. Concerns about the text go
+in the comment as notes for the founder."
         fi
       else
         nostory_class_text="Its class is AUTO: only \`docs/\` outside ADRs, product intent and \`docs/development/\`. A PASS enqueues it."
@@ -6483,9 +6510,17 @@ for r in runs:
 
   _test-adr-verify-line)
     # Hidden test hook: the line review-pr puts in the prompt of an
-    # adr/issue-<N> pull request (gh is the caller's PATH).
-    [[ $# -eq 2 ]] || { echo "_test-adr-verify-line requires <pr> <head>"; exit 1; }
-    _adr_verify_line "$1" "$2"
+    # adr-publish pull request (gh is the caller's PATH). With <branch>, the
+    # mode is the one review-pr picks for that branch (no line for none).
+    [[ $# -eq 2 || $# -eq 3 ]] || { echo "_test-adr-verify-line requires <pr> <head> [<branch>]"; exit 1; }
+    if [[ $# -eq 3 ]]; then
+      adr_test_mode=$(_adr_verify_mode "$3")
+      if [[ -n "$adr_test_mode" ]]; then
+        _adr_verify_line "$1" "$2" "$adr_test_mode"
+      fi
+    else
+      _adr_verify_line "$1" "$2"
+    fi
     ;;
 
   _test-adr-guard)

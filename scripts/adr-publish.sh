@@ -8,13 +8,18 @@
 #                                           or a person)
 #   adr-publish.sh verify <pr> [--head <sha>]
 #                                           the byte check (read only)
-#   adr-publish.sh --from-canon <NNN> <canon-commit> [--sha256 <hex>]
+#   adr-publish.sh --from-canon <NNN> <canon-commit> --sha256 <hex>
 #                                           publish canon adr/<NNN>-*.md at that
 #                                           commit (on canon main, by Reeve);
-#                                           the founder runs it on the host.
-#                                           Prints ADR_SHA256:<file>:<hex>;
-#                                           refuses on drift (README.md,
+#                                           the founder runs it on the host and
+#                                           gives the sha256 of the text they
+#                                           read (required). Prints
+#                                           ADR_SHA256:<file>:<hex>; refuses on
+#                                           drift or rollback (README.md,
 #                                           "Publish from canon")
+#   adr-publish.sh verify-canon <pr> [--head <sha>]
+#                                           the host check of a --from-canon
+#                                           pull request (read only)
 #
 # The rules, the output lines and the marked-block format are in
 # adr_publish.py and README.md ("ADR publish block", "Publish from canon").
