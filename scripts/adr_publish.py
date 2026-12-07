@@ -67,6 +67,27 @@ Command line (scripts/adr-publish.sh runs this file):
       Prints one line: `ADR_VERIFY:PASS issue=#N path=<path> sha256=<hex>
       head=<sha>` (exit 0) or `ADR_VERIFY:FAIL:<reason> <detail>` (exit 1).
 
+  adr_publish.py --from-canon <NNN> <canon-commit> [--sha256 <hex>]
+      Publish from cfgms-canon, where the approved ADR text lives at
+      adr/<NNN>-<slug>.md. The founder runs it on the host; refused when
+      CFGMS_AUTONOMOUS is set. It makes a fresh clone of canon main (never
+      git in the shared host clone of canon: Reeve's container can write its
+      .git/config) and refuses unless <canon-commit> is on canon main (equal
+      to or an ancestor of origin/main), it and the last commit that changed
+      the file have author and committer Reeve's git identity (cfg-reeve
+      <reeve@cfg.is>), and exactly one entry of that commit's adr/ folder
+      (a real folder; nothing else is read) matches <NNN>-*.md, a regular
+      file (mode 100644, no link) with a plain name. It copies the blob byte
+      for byte to docs/architecture/decisions/<same name>, prints
+      `ADR_SHA256:<file>:<hex>` and refuses when --sha256 differs. Before it
+      writes, the drift check (canon_drift) refuses when the cfgms file on
+      develop is not the version last published from canon. The commit
+      message and PR body end with `Canon-Commit: <sha>`, the drift check's
+      record. Branch `adr/<NNN>-canon-<7 hex>`; the body says `Refs` to the
+      canon commit, no closing keyword. Output: `ADR_PUBLISHED:<NNN>:<url>`,
+      `ADR_PUBLISH_EXISTS:<NNN>:<what>` (exit 0) or
+      `ADR_PUBLISH_REFUSED:<NNN>:<reason> <detail>` (exit 1; 2 for usage).
+
 Output of publish: `ADR_PUBLISH:opened <url>`, `ADR_PUBLISH:exists <what>`
 (exit 0) or `ADR_PUBLISH:refused:<reason> <detail>` (exit 1; 2 for usage).
 """
@@ -400,6 +421,37 @@ def write_new_bytes(full, data):
         f.write(data)
 
 
+def token_ident():
+    """The git author and committer of a publish commit: the token account
+    (its GitHub noreply address), so verify can tell this commit from any
+    other."""
+    login, uid = token_account()
+    email = "%d+%s@users.noreply.github.com" % (uid, login)
+    return {"GIT_AUTHOR_NAME": login, "GIT_COMMITTER_NAME": login,
+            "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email}
+
+
+def write_commit_push_pr(clone, full, path, data, ident, message, branch, subject, body):
+    """Write `data` to `full` (the path `path` of `clone`), commit exactly
+    that one file as `ident`, push `branch` (never forced) and open the pull
+    request to develop. Returns the PR URL. Both publish modes end here."""
+    write_new_bytes(full, data)
+    git(clone, "add", "--", path)
+    staged = git(clone, "diff", "--cached", "--name-only", "-z").split(b"\0")
+    staged = [s for s in staged if s]
+    if staged == []:
+        raise Refusal("no_change", "the file already has this text")
+    if staged != [path.encode()]:
+        raise Refusal("unexpected_change", "%d files" % len(staged))
+    _run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-C", clone,
+          "commit", "--quiet", "--no-verify", "-m", message], what="git", env=ident)
+    git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/" + branch)
+    out = _run(["gh", "pr", "create", "--repo", REPO, "--base", BASE_BRANCH, "--head", branch,
+                "--title", subject, "--body", body], what="pr_create")
+    url = out.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
+    return url[0]
+
+
 def publish(number):
     if is_autonomous():
         raise Refusal("autonomous", "CFGMS_AUTONOMOUS is set: the /orc cycle or a person runs adr-publish on the host")
@@ -413,12 +465,7 @@ def publish(number):
         subject, number, number, block["sha256"])
     if CLOSING_RE.search(message):
         raise Refusal("commit_closing_keyword")
-    login, uid = token_account()
-    # The commit's author and committer are the token account (its GitHub
-    # noreply address), so verify can tell this commit from any other.
-    email = "%d+%s@users.noreply.github.com" % (uid, login)
-    ident = {"GIT_AUTHOR_NAME": login, "GIT_COMMITTER_NAME": login,
-             "GIT_AUTHOR_EMAIL": email, "GIT_COMMITTER_EMAIL": email}
+    ident = token_ident()
     tmp = tempfile.mkdtemp(prefix="adr-publish-")
     try:
         clone = os.path.join(tmp, "cfgms")
@@ -428,21 +475,272 @@ def publish(number):
         if found:
             return "ADR_PUBLISH:exists " + found
         full = _check_target(clone, block)
-        write_new_bytes(full, block["text"])
-        git(clone, "add", "--", block["path"])
-        staged = git(clone, "diff", "--cached", "--name-only", "-z").split(b"\0")
-        staged = [s for s in staged if s]
-        if staged == []:
-            raise Refusal("no_change", "the file already has this text")
-        if staged != [block["path"].encode()]:
-            raise Refusal("unexpected_change", "%d files" % len(staged))
-        _run(["git", "-c", "core.hooksPath=/dev/null", "-c", "commit.gpgSign=false", "-C", clone,
-              "commit", "--quiet", "--no-verify", "-m", message], what="git", env=ident)
-        git(clone, "push", "--quiet", "origin", "HEAD:refs/heads/" + branch)
-        out = _run(["gh", "pr", "create", "--repo", REPO, "--base", BASE_BRANCH, "--head", branch,
-                    "--title", subject, "--body", _pr_body(block, number)], what="pr_create")
-        url = out.decode("utf-8", "replace").strip().splitlines()[-1:] or [""]
-        return "ADR_PUBLISH:opened " + url[0]
+        url = write_commit_push_pr(clone, full, block["path"], block["text"], ident, message, branch,
+                                   subject, _pr_body(block, number))
+        return "ADR_PUBLISH:opened " + url
+    finally:
+        shutil.rmtree(tmp, ignore_errors=True)
+
+
+# ── publish from canon ─────────────────────────────────────────────────────
+#
+# The approved text of an ADR lives in cfgms-canon at adr/<NNN>-<slug>.md
+# (canon decision 2026-12-07-adrs-live-in-canon-and-publish-copies-from-canon).
+# The founder runs `adr-publish.sh --from-canon <NNN> <canon-commit>` on the
+# host; it copies that file byte for byte to docs/architecture/decisions/ and
+# opens the pull request. README.md, "Publish from canon", has the rules.
+
+CANON_REPO = "cfg-is/cfgms-canon"
+CANON_MAIN = "main"
+CANON_ADR_DIR = "adr"
+#: Reeve's git identity in canon (reeve-container-setup.sh sets it: name
+#: cfg-reeve, email reeve@cfg.is). The name is REEVE_LOGIN, Reeve's App login.
+REEVE_GIT_NAME = REEVE_LOGIN
+REEVE_GIT_EMAIL = "reeve@cfg.is"
+CANON_TRAILER = "Canon-Commit"
+# The trailer line in a cfgms develop commit message, anywhere in it (a
+# squash merge keeps the commit message body; other lines may follow it).
+CANON_TRAILER_RE = re.compile(r"(?m)^[ \t]*Canon-Commit:[ \t]*([0-9a-f]{40})[ \t]*$")
+CANON_REF_RE = re.compile(r"[0-9a-f]{7,40}")
+ADR_NUMBER_RE = re.compile(r"[0-9]{3}")
+CANON_NAME_RE = re.compile(r"([0-9]{3})-[a-z0-9]+(?:-[a-z0-9]+)*\.md")
+SHA256_RE = re.compile(r"[0-9a-f]{64}")
+MAX_CANON_TEXT = 1024 * 1024
+
+
+def _git_ok(clone, *args):
+    """True when the git command exits 0, False when it exits 1; any other
+    end is a refusal."""
+    try:
+        r = subprocess.run(["git", "-c", "core.hooksPath=/dev/null", "-C", clone] + list(args),
+                           capture_output=True, timeout=240, stdin=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise Refusal("git_failed", type(exc).__name__)
+    if r.returncode not in (0, 1):
+        raise Refusal("git_failed", "exit %d" % r.returncode)
+    return r.returncode == 0
+
+
+def _ls_tree_entries(clone, treeish):
+    """[(mode, type, sha, name)] of one tree level (no recursion)."""
+    out = git(clone, "ls-tree", "-z", "--end-of-options", treeish)
+    rows = []
+    for row in out.split(b"\0"):
+        if not row:
+            continue
+        meta, _, name = row.partition(b"\t")
+        mode, kind, sha = meta.decode("ascii", "replace").split()
+        rows.append((mode, kind, sha, name.decode("utf-8", "surrogateescape")))
+    return rows
+
+
+def canon_resolve(canon, ref):
+    """The full sha of `ref` (7 to 40 hex) in the canon clone; refuses one
+    that is not a commit on canon main."""
+    if not CANON_REF_RE.fullmatch(ref):
+        raise Refusal("bad_canon_commit", "7 to 40 lowercase hex")
+    if not _git_ok(canon, "rev-parse", "--quiet", "--verify", "--end-of-options", ref + "^{commit}"):
+        raise Refusal("canon_commit_not_on_main", ref)
+    sha = git(canon, "rev-parse", "--verify", "--end-of-options", ref + "^{commit}").decode().strip()
+    if not SHA_RE.fullmatch(sha):
+        raise Refusal("canon_commit_not_on_main", ref)
+    if not _git_ok(canon, "merge-base", "--is-ancestor", sha, "refs/remotes/origin/" + CANON_MAIN):
+        raise Refusal("canon_commit_not_on_main", sha[:12])
+    return sha
+
+
+def canon_adr_entry(canon, commit, number):
+    """(name, blob sha) of the one file adr/<number>-*.md at `commit`. Reads
+    only the adr/ folder: the root entry named adr (a real folder) and its
+    own entries."""
+    root = [e for e in _ls_tree_entries(canon, commit + "^{tree}") if e[3] == CANON_ADR_DIR]
+    if not root:
+        raise Refusal("adr_file_not_found", "no %s/ folder" % CANON_ADR_DIR)
+    mode, kind, tree_sha, _ = root[0]
+    if mode != "040000" or kind != "tree":
+        raise Refusal("canon_adr_folder_not_a_folder", "mode %s" % mode)
+    prefix = number + "-"
+    matches = [e for e in _ls_tree_entries(canon, tree_sha)
+               if e[3].startswith(prefix) and e[3].endswith(".md")]
+    if not matches:
+        raise Refusal("adr_file_not_found", "%s/%s*.md" % (CANON_ADR_DIR, prefix))
+    if len(matches) > 1:
+        raise Refusal("adr_file_ambiguous", "%d files %s/%s*.md" % (len(matches), CANON_ADR_DIR, prefix))
+    mode, kind, sha, name = matches[0]
+    if "/" in name or "\\" in name or ".." in name or not CANON_NAME_RE.fullmatch(name):
+        raise Refusal("bad_file_name", name)
+    if mode != "100644" or kind != "blob" or not SHA_RE.fullmatch(sha):
+        raise Refusal("not_regular_file", "%s mode %s" % (name, mode))
+    return name, sha
+
+
+def _ident_of(canon, commit):
+    out = git(canon, "show", "-s", "--format=%an%x00%ae%x00%cn%x00%ce", "--end-of-options", commit)
+    return out.decode("utf-8", "replace").rstrip("\n").split("\0")
+
+
+def check_reeve_commit(canon, commit, reason):
+    """Refuse unless author and committer of `commit` are Reeve's git
+    identity (REEVE_GIT_NAME, REEVE_GIT_EMAIL)."""
+    who = _ident_of(canon, commit)
+    if who != [REEVE_GIT_NAME, REEVE_GIT_EMAIL, REEVE_GIT_NAME, REEVE_GIT_EMAIL]:
+        raise Refusal(reason, "%s author %s <%s> committer %s <%s>" % ((commit[:12],) + tuple((who + ["?"] * 4)[:4])))
+
+
+def canon_title(number, data):
+    """The title from the first line `# ADR-NNN: <title>` (a CR before the
+    LF is not part of it). The title goes in the commit subject and the PR
+    title, so it must hold no closing keyword and no refused character."""
+    first = data.split(b"\n", 1)[0]
+    if first.endswith(b"\r"):
+        first = first[:-1]
+    try:
+        line = first.decode("utf-8")
+    except UnicodeDecodeError:
+        raise Refusal("heading_mismatch", "first line is not UTF-8")
+    h = HEADING_RE.fullmatch(line)
+    if not h or h.group(1) != number:
+        raise Refusal("heading_mismatch", "first line must be '# ADR-%s: <title>'" % number)
+    title = h.group(2)
+    for ch in title:
+        if unicodedata.category(ch) in _REFUSED_CATEGORIES:
+            raise Refusal("refused_character", "U+%04X in the title" % ord(ch))
+    if CLOSING_RE.search(title):
+        raise Refusal("title_closing_keyword", "the title would close an issue")
+    return title
+
+
+def _commit_time(repo, commit):
+    return int(git(repo, "show", "-s", "--format=%ct", "--end-of-options", commit).decode().strip())
+
+
+def canon_drift(clone, canon, path, name):
+    """The drift check. Passes (returns a one-line note) only when the cfgms
+    file on develop is the version last published from canon:
+
+    - a file not on develop: nothing to differ (a new ADR);
+    - else the latest develop commit that touched the file and carries a
+      `Canon-Commit: <sha>` line names the last publish: the develop bytes
+      must equal adr/<name> at that canon commit (a commit on canon main);
+    - with no such commit (the first publish of the file from canon), no
+      develop commit that touched the file may be newer (committer time) than
+      the canon commit that first added adr/<name>: Reeve copied the develop
+      file into canon then, so a later develop change is not in canon.
+
+    Refuses `drift` (Reeve copies the cfgms change into canon first) or
+    `drift_base_unknown`."""
+    full = os.path.join(clone, path)
+    if not os.path.lexists(full):
+        return "new file: no drift check"
+    with open(full, "rb") as f:
+        develop = f.read()
+    commits = git(clone, "log", "--format=%H", "HEAD", "--", path).decode().split()
+    for c in commits:
+        msg = git(clone, "show", "-s", "--format=%B", c).decode("utf-8", "replace")
+        found = CANON_TRAILER_RE.findall(msg)
+        if not found:
+            continue
+        rec = found[-1]
+        try:
+            rec_sha = canon_resolve(canon, rec)
+            rec_name, rec_blob = canon_adr_entry(canon, rec_sha, name[:3])
+        except Refusal as r:
+            raise Refusal("drift_base_unknown", "develop %s names canon %s: %s" % (c[:12], rec[:12], r.reason))
+        if rec_name != name:
+            raise Refusal("drift_base_unknown", "canon %s has %s, not %s" % (rec[:12], rec_name, name))
+        if git(canon, "cat-file", "blob", rec_blob) != develop:
+            raise Refusal("drift", "%s on develop differs from canon %s, last published by develop %s: "
+                          "Reeve copies the cfgms change into canon first" % (name, rec[:12], c[:12]))
+        return "matches canon %s, last published by develop %s" % (rec[:12], c[:12])
+    canon_path = CANON_ADR_DIR + "/" + name
+    adds = git(canon, "log", "--format=%H", "refs/remotes/origin/" + CANON_MAIN, "--", canon_path).decode().split()
+    if not adds or not commits:
+        raise Refusal("drift_base_unknown", "no history for %s" % name)
+    first = adds[-1]
+    if _commit_time(clone, commits[0]) > _commit_time(canon, first):
+        raise Refusal("drift", "%s changed on develop (%s) after Reeve first copied it into canon (%s): "
+                      "Reeve copies the cfgms change into canon first" % (name, commits[0][:12], first[:12]))
+    return "first publish: develop %s is older than canon %s" % (commits[0][:12], first[:12])
+
+
+def _canon_commit_subject(number, title, replace, canon_sha):
+    verb = "replace" if replace else "add"
+    return "docs: %s ADR %s %s (canon %s)" % (verb, number, title, canon_sha[:7])
+
+
+def _canon_pr_body(path, name, canon_sha, sha256, replace, drift_note):
+    return "\n".join([
+        "Copies `%s/%s` from cfgms-canon commit `%s` to `%s`, byte for byte (%s)."
+        % (CANON_ADR_DIR, name, canon_sha, path, "replaces the file" if replace else "new file"),
+        "No agent wrote or changed the text: the founder ran `adr-publish.sh --from-canon` on the host.",
+        "",
+        "- Canon commit: `%s` (on canon main; it and the last change of the file: Reeve)" % canon_sha,
+        "- Path: `%s`" % path,
+        "- Text sha256: `%s`" % sha256,
+        "- Drift check: %s" % drift_note,
+        "",
+        "Refs %s@%s" % (CANON_REPO, canon_sha),
+        "",
+        "ADR class: a person reads and merges this pull request.",
+        "",
+        "%s: %s" % (CANON_TRAILER, canon_sha),
+    ])
+
+
+def publish_from_canon(number, ref, want_sha256=None, emit=print):
+    """`adr-publish.sh --from-canon <NNN> <canon-commit> [--sha256 <hex>]`.
+    Prints ADR_SHA256:<file>:<hex> through `emit` once the file is chosen;
+    returns the result line."""
+    if is_autonomous():
+        raise Refusal("autonomous", "CFGMS_AUTONOMOUS is set: the founder runs --from-canon on the host")
+    tmp = tempfile.mkdtemp(prefix="adr-publish-canon-")
+    try:
+        # A fresh clone of canon main, never the shared host clone: Reeve's
+        # container can write that clone's .git/config (reeve-launch.sh).
+        canon = os.path.join(tmp, "canon")
+        _run(["gh", "repo", "clone", CANON_REPO, canon, "--", "--quiet", "--single-branch",
+              "--branch", CANON_MAIN, "--no-tags"], what="canon_clone")
+        sha = canon_resolve(canon, ref)
+        check_reeve_commit(canon, sha, "canon_commit_not_reeve")
+        name, blob = canon_adr_entry(canon, sha, number)
+        last = git(canon, "log", "-1", "--format=%H", sha, "--", CANON_ADR_DIR + "/" + name).decode().strip()
+        if not SHA_RE.fullmatch(last):
+            raise Refusal("canon_history_unreadable", name)
+        check_reeve_commit(canon, last, "file_change_not_reeve")
+        size = int(git(canon, "cat-file", "-s", blob).decode().strip())
+        if size > MAX_CANON_TEXT:
+            raise Refusal("text_too_large", "%d bytes" % size)
+        data = git(canon, "cat-file", "blob", blob)
+        digest = hashlib.sha256(data).hexdigest()
+        emit("ADR_SHA256:%s:%s" % (name, digest))
+        if want_sha256 is not None and want_sha256 != digest:
+            raise Refusal("sha256_mismatch", "file %s, given %s" % (digest, want_sha256))
+        title = canon_title(number, data)
+        branch = "adr/%s-canon-%s" % (number, sha[:7])
+        found = existing(branch)
+        if found:
+            return "ADR_PUBLISH_EXISTS:%s:%s" % (number, _clean(found))
+        ident = token_ident()
+        clone = os.path.join(tmp, "cfgms")
+        # Full develop history (no file contents until read) for the drift check.
+        _run(["gh", "repo", "clone", REPO, clone, "--", "--quiet", "--filter=blob:none",
+              "--single-branch", "--branch", BASE_BRANCH, "--no-tags"], what="clone")
+        found = existing(branch, clone)
+        if found:
+            return "ADR_PUBLISH_EXISTS:%s:%s" % (number, _clean(found))
+        path = ADR_DIR + "/" + name
+        replace = os.path.lexists(os.path.join(clone, path))
+        target = {"path": path, "number": number, "replace": replace}
+        full = _check_target(clone, target)
+        note = canon_drift(clone, canon, path, name)
+        subject = _canon_commit_subject(number, title, replace, sha)
+        message = "%s\n\nRefs %s@%s\n\nText: %s/%s of cfgms-canon at %s, sha256 %s.\n\n%s: %s\n" % (
+            subject, CANON_REPO, sha, CANON_ADR_DIR, name, sha, digest, CANON_TRAILER, sha)
+        body = _canon_pr_body(path, name, sha, digest, replace, note)
+        if CLOSING_RE.search(message) or CLOSING_RE.search(body):
+            raise Refusal("commit_closing_keyword")
+        url = write_commit_push_pr(clone, full, path, data, ident, message, branch, subject, body)
+        return "ADR_PUBLISHED:%s:%s" % (number, url)
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
 
@@ -585,10 +883,28 @@ def verify(pr, head=None):
 
 # ── command line ───────────────────────────────────────────────────────────
 
-USAGE = "usage: adr-publish.sh <issue> | adr-publish.sh verify <pr> [--head <sha>]"
+USAGE = ("usage: adr-publish.sh <issue> | adr-publish.sh verify <pr> [--head <sha>]"
+         " | adr-publish.sh --from-canon <NNN> <canon-commit> [--sha256 <hex>]")
+
+
+def _main_from_canon(argv):
+    ok = (len(argv) in (2, 4) and ADR_NUMBER_RE.fullmatch(argv[0]) and CANON_REF_RE.fullmatch(argv[1])
+          and (len(argv) == 2 or (argv[2] == "--sha256" and SHA256_RE.fullmatch(argv[3]))))
+    if not ok:
+        print(USAGE, file=sys.stderr)
+        return 2
+    number = argv[0]
+    try:
+        print(publish_from_canon(number, argv[1], argv[3] if len(argv) == 4 else None))
+        return 0
+    except Refusal as r:
+        print("ADR_PUBLISH_REFUSED:%s:%s %s" % (number, r.reason, _clean(r.detail)))
+        return 1
 
 
 def main(argv):
+    if argv and argv[0] == "--from-canon":
+        return _main_from_canon(argv[1:])
     if len(argv) >= 2 and argv[0] == "verify":
         if not NUM_RE.fullmatch(argv[1]) or len(argv) not in (2, 4) or (len(argv) == 4 and (
                 argv[2] != "--head" or not SHA_RE.fullmatch(argv[3]))):

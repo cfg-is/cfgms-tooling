@@ -1271,7 +1271,7 @@ _review_refusal_hint() {
     adr_change_not_approval_class)
       echo "a PR from an adr/ branch must be class approval (an ADR under docs/architecture/decisions/): it changes only other paths." ;;
     adr_branch_malformed)
-      echo "an adr/ branch must be named adr/issue-<N> (adr-publish.sh names it)." ;;
+      echo "an adr/ branch must be named adr/issue-<N> or adr/<NNN>-canon-<7 hex> (adr-publish.sh names it)." ;;
     review_records_unknown|review_records_unwritable)
       echo "the host's review record folder (CFGMS_REVIEW_RECORD_DIR, default ~/.local/state/cfgms/review-verdicts) is not a directory of this user that only this user can write, or cannot be read; fix its owner or mode (chmod 700), then retry." ;;
     no_project_item_for_story_*)
@@ -1591,7 +1591,9 @@ _adr_guard() {
     echo "adr_change_needs_no_story_approval"
     return 0
   fi
-  if [[ ! "$branch" =~ ^adr/issue-[1-9][0-9]*$ ]]; then
+  # adr/issue-<N>: the issue mode; adr/<NNN>-canon-<7 hex>: the canon mode
+  # (adr-publish.sh --from-canon).
+  if [[ ! "$branch" =~ ^adr/issue-[1-9][0-9]*$ && ! "$branch" =~ ^adr/[0-9]{3}-canon-[0-9a-f]{7}$ ]]; then
     echo "adr_branch_malformed"
     return 0
   fi
