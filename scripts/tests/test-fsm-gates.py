@@ -17,12 +17,14 @@ Run: python3 .claude/tooling/scripts/tests/test-fsm-gates.py
 """
 import json
 import os
+import signal
 import sys
 import unittest
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsm_testlib as L  # noqa: E402
+from fsm_epiclib import EpicCase, DONE, submit, write  # noqa: E402
 
 import snapshot  # noqa: E402
 import validator  # noqa: E402
@@ -105,6 +107,50 @@ exec bash {L.FAKES / 'pipeline-helper.sh'} "$@"
         self.assertEqual(self.f.path_states(rid)[-1], ("PUBLISH", "lease_lost", "FAILED"))
         self.assertEqual(self.f.remote_head(BRANCH), "")
         self.assertEqual(self.helper_calls("lease-release"), [])
+
+
+class TestResumedRunRenewsAtOnce(EpicCase):
+    """A resumed run skips PREPARE (where the lease is renewed). Its first
+    heartbeat tick renews the lease, not LEASE_RENEW_SECS (default 1800 s)
+    after the resume: lease-gc would release the lease in that window and the
+    run would end lease_lost (cfgms-tooling issue #145)."""
+
+    def renews(self):
+        return [r["argv"] for r in self.f.records("pipeline-helper") if r["argv"][0] == "lease-renew"]
+
+    def test_resumed_run_renews_on_the_first_heartbeat_tick(self):
+        self.assertNotIn("CFGMS_FSM_LEASE_RENEW_SECS", self.f.env())    # the default applies
+        self.f.plan({"owner": [[write("src/a.go", "package src\n"), submit(1)], [DONE]]})
+        self.launch("run", "epic", "900", "--item-id", L.ITEM, "--canon-dir", str(self.canon),
+                    "--memory-dir", str(self.memory), "--lease-key", "epic-900")
+        self.wait_pr(1)
+        self.wait_for("the end of turn 1", lambda: self.recs("owner_turn_end"))
+        self.proc.send_signal(signal.SIGTERM)
+        rc, out = self.finish()
+        self.assertEqual(rc, 75, out)
+        run_id = self.run_dir.name
+        self.assertNotEqual(self.recs("transition")[-1]["to"], "PREPARE")
+        before = len(self.renews())
+        self.assertEqual(before, 1, self.renews())                       # PREPARE's renewal
+        self.launch("resume", run_id, env={"CFGMS_FSM_HEARTBEAT_SECS": "0.2"})
+        self.wait_for("a lease renewal after the resume", lambda: len(self.renews()) > before, timeout=15)
+        self.assertEqual(self.renews()[before][1], "epic-900")
+        self.proc.send_signal(signal.SIGTERM)
+        self.finish()
+
+
+class TestFreshRunRenewsOnlyInPrepare(Base):
+    def test_fresh_run_does_not_renew_before_prepare(self):
+        # --acquire-lease: the run does not hold the lease before PREPARE, so a
+        # renewal there would answer NOT_HOLDER and set lease_lost.
+        self.f.plan({"agent": [GOOD + [{"op": "sleep", "secs": 1.0}]]})
+        rc, out, rid = self.f.cli("run", "issue", "42", "--model", "m", "--effort", "e",
+                                  "--item-id", L.ITEM, "--lease-key", "story-42", "--acquire-lease",
+                                  env_extra={"CFGMS_FSM_HEARTBEAT_SECS": "0.2"})
+        self.assertEqual(rc, 0, out)
+        lease = [r["argv"][0] for r in self.f.records("pipeline-helper") if r["argv"][0].startswith("lease-")]
+        self.assertEqual(lease[0], "lease-acquire", lease)
+        self.assertNotIn("lease-renew", lease)
 
 
 class TestSpecSource(Base):
