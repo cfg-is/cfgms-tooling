@@ -750,5 +750,92 @@ class TestReReview(DispatchBase):
         self.assertFalse(live({"token": "x", "started_epoch": now, "pid": True}, now))
 
 
+class TestDeferralIsNoAttempt(Base):
+    """A run deferred before its container started (the recheck under the
+    host capacity lock found the slot taken) is no attempt: it must not use
+    up the preflight's error-retry budget (VALIDATOR_ERROR_RETRIES)."""
+
+    DEFERRALS = 3
+
+    def setUp(self):
+        super().setUp()
+        # capacity --kind review: start() is admitted (odd calls), the run's
+        # recheck right before docker run -d finds the slot taken (even calls)
+        # until the `open` file exists
+        self.counter = self.f.root / "cap-calls"
+        self.open = self.f.root / "cap-open"
+        stub = self.f.root / "agent-dispatch-cap.sh"
+        stub.write_text(
+            '#!/usr/bin/env bash\n'
+            '[[ "$1" == "capacity" ]] || exit 0\n'
+            'n=$(( $(cat "$CAP_COUNTER" 2>/dev/null || echo 0) + 1 ))\n'
+            'echo "$n" > "$CAP_COUNTER"\n'
+            'if (( n % 2 == 0 )) && [[ ! -e "$CAP_OPEN" ]]; then\n'
+            '  echo "CAPACITY_FULL:memory:slots=0"\n'
+            'else\n'
+            '  echo "CAPACITY_OK:slots=1"\n'
+            'fi\n')
+        stub.chmod(0o755)
+        self.cap_env = {"CFGMS_FSM_AGENT_DISPATCH": str(stub), "CAP_COUNTER": str(self.counter),
+                        "CAP_OPEN": str(self.open), "CFGMS_AGENT_CAPACITY_GATE": "on"}
+
+    def preflight(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "preflight_prv", str(L.TOOLING / "scripts" / "po-cycle-preflight.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def defer_then_error(self, *args, sha):
+        for i in range(self.DEFERRALS):
+            rc, out, err = self.start(*args, **self.cap_env)
+            self.assertEqual(rc, 0, out + err)
+            rec = json.loads((self.vhome / "heads" / f"{sha}.json").read_text())
+            self.assertEqual(rec.get("last"), "deferred", f"run {i + 1}: {rec}")
+            self.assertEqual(rec.get("attempts"), 0, f"a deferral is no attempt (run {i + 1})")
+        self.assertEqual(self.validations(), [], "no container while deferred")
+        self.open.write_text("")
+        self.f.plan({"validate": [137]})
+        self.start(*args, **self.cap_env)
+        self.assertEqual(self.statuses(sha)[-1]["state"], "error")
+        rec = json.loads((self.vhome / "heads" / f"{sha}.json").read_text())
+        self.assertEqual(rec.get("attempts"), 1, rec)
+
+    def with_home(self, fn):
+        """fn() with the preflight reading this fixture's validator home."""
+        old = os.environ.get("CFGMS_VALIDATOR_HOME")
+        os.environ["CFGMS_VALIDATOR_HOME"] = str(self.vhome)
+        try:
+            return fn()
+        finally:
+            if old is None:
+                os.environ.pop("CFGMS_VALIDATOR_HOME", None)
+            else:
+                os.environ["CFGMS_VALIDATOR_HOME"] = old
+
+    def test_deferrals_then_an_infra_error_still_retry_the_head(self):
+        head = self.pr(7)
+        self.defer_then_error("--pr", "7", "--head", head, sha=head)
+        pf = self.preflight()
+        summary = {"pr": 7, "head_oid": head, "is_draft": False, "base_ref": "develop",
+                   "validator_status": {"state": "error", "at": "2026-12-05T11:00:00Z"}}
+        recs = self.with_home(lambda: pf.compute_validator_recommendations(
+            [summary], set(), pf.datetime.now(pf.timezone.utc), set()))
+        self.assertEqual([(r["action"], r["pr"]) for r in recs], [("validate_head", 7)], recs)
+        self.assertIn("retry 1/", recs[0]["reason"])
+
+    def test_deferrals_then_an_infra_error_still_retry_the_develop_tip(self):
+        tip = self.commit({"src/d.go": "package src\n"}, ref="refs/heads/develop", branch="d")
+        self.defer_then_error("--develop", tip, sha=tip)
+        pf = self.preflight()
+        dev = self.with_home(pf.validator_develop_record)
+        self.assertEqual((dev["sha"], dev["verdict"]), (tip, "infra_error"))
+        rec = self.with_home(lambda: pf.compute_validate_develop(
+            tip, dev, [], {"available": True}, set()))
+        self.assertIsNotNone(rec, "the develop tip's infra_error is retried")
+        self.assertEqual((rec["action"], rec["sha"]), ("validate_develop", tip))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=1)

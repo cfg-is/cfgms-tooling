@@ -1287,41 +1287,55 @@ class EpicSupervisor(sup.Supervisor):
         now = time.time()
         if now < self._capacity_due:
             return
-        # The host-wide capacity lock is held from the capacity check until
-        # the validator container exists (or its start failed): a `review`
-        # is admitted at one free raw slot, and its container counts only
-        # once it exists, so without the lock two validators (or a
-        # validator and `review-pr`) could both pass at one free slot.
-        lock = validator.CapacityLock()
-        if not lock.try_acquire():
-            self._capacity_due = now + CAPACITY_LOCK_RETRY_SECS
-            self.note_once(("capacity_lock", n, rnd),
-                           info=f"slice {n}: validator waits for the host capacity lock")
-            return
-        started = False
-        try:
-            started = self._start_validation_locked(lock, n, rnd, base, tree, develop, image, now)
-        finally:
-            if not started:
-                lock.release()
-
-    def _start_validation_locked(self, lock, n, rnd, base, tree, develop, image, now):
-        """start_validation with the capacity lock held. True when the
-        validator thread started: it releases the lock once `docker run -d`
-        has returned."""
         # kind "review": the validator may use the shared review reserve,
-        # which the owners' "launch" gate leaves free
-        ok, why = self.svc.capacity("review")
-        if not ok:
-            self._capacity_due = now + CAPACITY_RETRY_SECS
-            self.note_once(("capacity", n, rnd), info=f"slice {n}: validator waits for capacity "
-                                                       f"({str(why)[:100]})")
-            return False
+        # which the owners' "launch" gate leaves free. This early check runs
+        # without the host capacity lock: it only saves a clone build while
+        # the host is full. The check that admits the container is the
+        # recheck under the lock, right before `docker run -d`.
+        if not self._validator_capacity(n, rnd, now):
+            return
         seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
         vdir = self.run.p("validate", f"v{seq}")
         validator.build_clone(self.repo, vdir / "repo", base, develop, tree, publish.PUBLIC_URL,
                               populate=self.tooling_populate(base),
                               base_branch=self.params["base_branch"])
+        # The host-wide capacity lock is held from the recheck until the
+        # validator container exists (or its start failed): a `review` is
+        # admitted at one free raw slot, and its container counts only once
+        # it exists, so without the lock two validators (or a validator and
+        # `review-pr` or the PR validator) could both pass at one free slot.
+        # The clone build and the tooling populate run before the lock, so
+        # the lock is held only for the recheck and `docker run -d`.
+        lock = validator.CapacityLock()
+        started = False
+        try:
+            if not lock.try_acquire():
+                self._capacity_due = now + CAPACITY_LOCK_RETRY_SECS
+                self.note_once(("capacity_lock", n, rnd),
+                               info=f"slice {n}: validator waits for the host capacity lock")
+            elif self._validator_capacity(n, rnd, now):
+                started = self._start_validator_container(lock, n, rnd, base, tree, develop,
+                                                          image, seq, vdir)
+        finally:
+            if not started:
+                lock.release()
+                import shutil
+                shutil.rmtree(vdir, ignore_errors=True)
+
+    def _validator_capacity(self, n, rnd, now):
+        """True when the host admits a validator (kind `review`); else the
+        next try waits CAPACITY_RETRY_SECS."""
+        ok, why = self.svc.capacity("review")
+        if not ok:
+            self._capacity_due = now + CAPACITY_RETRY_SECS
+            self.note_once(("capacity", n, rnd), info=f"slice {n}: validator waits for capacity "
+                                                       f"({str(why)[:100]})")
+        return ok
+
+    def _start_validator_container(self, lock, n, rnd, base, tree, develop, image, seq, vdir):
+        """Start the validator thread, with the capacity lock held and the
+        clone built. True when it started: the thread releases the lock once
+        `docker run -d` has returned."""
         cache_dir = self.run.p("cache")
         safefs.ensure_plain_dir(cache_dir)
         for sub_ in ("go-build", "tmp"):

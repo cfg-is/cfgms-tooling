@@ -979,25 +979,37 @@ owner that wants to leak.
   the reserve, until that one ends. The reserve is shared, not one place
   for each owner. A `review` is admitted at one free raw slot, and its
   container counts toward the gate only once it exists, so the slice
-  validator and `review-pr` hold the host-wide capacity lock (`flock` on
-  `<validator home>/capacity.lock`, `CFGMS_VALIDATOR_HOME`, default
-  `~/.cache/cfgms-validator`; the file `prvalidate.py` `Home.lock("capacity")`
-  takes) from the capacity check until the container exists or its start
-  failed (`validator.CapacityLock`, released when `docker run -d` returns;
-  `agent-dispatch.sh` `_capacity_gate_locked`). Two of them cannot both pass
-  at one free slot. A slice validator that finds the lock busy tries again
-  after `CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS` (default 5); `review-pr`
-  waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS` (default 30), then says
-  `REVIEW_REFUSED:<pr>:resources (capacity lock busy)`, exit 3. The PR
-  validator takes the lock twice: `start` checks capacity under it up to
-  the run's owner record, and the detached run, after its clone build,
-  takes it again (polled for up to 10 minutes), checks capacity (`review`)
-  again under it and holds it until `docker run -d` returned
-  (`prvalidate.start_container`). A full recheck, or the lock still held,
-  defers the run: no verdict, the owner record and the lease are given
-  back, the head record says `deferred` (`resources` or `busy`), and the
-  preflight dispatches the head again. Two owners at the
-  same time on one host are not tested. The gate
+  validator, the PR validator and `review-pr` recheck capacity under the
+  host-wide capacity lock (`flock` on `<validator home>/capacity.lock`,
+  `CFGMS_VALIDATOR_HOME`, default `~/.cache/cfgms-validator`;
+  `validator.CapacityLock`, `agent-dispatch.sh` `_capacity_gate_locked`)
+  right before `docker run -d`, and hold it until that returned or the
+  start failed. Two of them cannot both pass at one free slot. Each first
+  checks capacity without the lock, which only saves the work before the
+  start while the host is full; the clone build, network fetches, token
+  and prompt build all run before the lock is taken, so the lock is held
+  for the recheck and `docker run -d` only. A slice validator that finds
+  the lock busy, or the recheck full, removes its clone and tries again
+  after `CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS` (default 5) or the
+  capacity retry; `review-pr` waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS`
+  (default 30), then says `REVIEW_REFUSED:<pr>:resources (capacity lock
+  busy)` (or `resources (<gate reason>)` for a full recheck), exit 3,
+  with its clone removed and its lease given back. On a host without
+  `flock`, `review-pr` checks without the lock and prints one warning
+  line. The PR validator takes the lock twice: `start` checks capacity
+  under it up to the run's owner record, and the detached run, after its
+  clone build, takes it again (polled for up to 10 minutes), checks
+  capacity (`review`) again under it and holds it until `docker run -d`
+  returned (`prvalidate.start_container`). A full recheck, or the lock
+  still held, defers the run: no verdict, the owner record and the lease
+  are given back, the attempt is given back, the head record says
+  `deferred` (`resources` or `busy`), and the
+  preflight dispatches the head again. Launch paths (kind `launch`:
+  `po-act.sh dispatch` `_capacity_owner_ok`, the supervisor's
+  `capacity_ok(kind="launch")`, fix, resolve and resume) are not
+  serialized by the lock: they check capacity without it, so two launches,
+  or a launch and a `review` start, at the same time can both pass at one
+  free slot. Two owners at the same time on one host are not tested. The gate
   measures host resources (memory, disk, CPU load, a count of 2 per CPU, the
   review reserve); it does not measure model usage, so owners that run at
   the same time can use up the model's usage limits.

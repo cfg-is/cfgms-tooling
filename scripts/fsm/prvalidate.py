@@ -238,6 +238,23 @@ class Home:
             self.write_json(rec, "heads", f"{sha}.json")
             return rec
 
+    def give_back_attempt(self, sha, **fields):
+        """update_head, and take back the attempt start() counted: a run
+        deferred before its container started was no attempt, so it must not
+        use up the preflight's error-retry budget (VALIDATOR_ERROR_RETRIES)."""
+        with self.lock("heads"):
+            rec = self.head_record(sha)
+            n = rec.get("attempts", 0)
+            rec["attempts"] = max(0, (n if isinstance(n, int) else 0) - 1)
+            for k, v in fields.items():
+                if v is None:
+                    rec.pop(k, None)
+                else:
+                    rec[k] = v
+            rec["updated"] = now_iso()
+            self.write_json(rec, "heads", f"{sha}.json")
+            return rec
+
     # run owner (who may post the final status and release the lease) ------
     def owner(self, target):
         return self.read_json("owners", f"{target}.json", default={}) or {}
@@ -619,6 +636,8 @@ def defer_run(home, svc, t, token, reason, log):
     record and the lease are given back so the next cycle starts it again;
     the head record (and develop.json) say `deferred`, and the preflight
     dispatches the head again (po-cycle-preflight.py, VALIDATOR_RUN_DEFERRALS).
+    The attempt start() counted is given back: a deferral is no attempt and
+    does not use up the error-retry budget.
     The pending status stays: the next start posts pending again."""
     res = {"verdict": "deferred", "reason": reason, "exit_code": None, "timed_out": False,
            "duration_seconds": 0, "log_tail": ""}
@@ -627,7 +646,7 @@ def defer_run(home, svc, t, token, reason, log):
         return res
     try:
         for what, step in (
-                ("head record", lambda: home.update_head(t.sha, target=t.name, last="deferred")),
+                ("head record", lambda: home.give_back_attempt(t.sha, target=t.name, last="deferred")),
                 ("deferral", lambda: note_deferral(home, t.sha, t.name, reason)),
                 ("develop record", lambda: t.kind == "develop" and home.write_json(
                     {"sha": t.sha, "verdict": "deferred", "reason": reason, "at": now_iso(),

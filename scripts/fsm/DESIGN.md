@@ -322,7 +322,9 @@ a verdict, not only FSM slices:
   full recheck (or the lock held for 10 minutes) defers the run: no
   verdict, the owner record and the lease are given back, and the head
   record (`develop.json` for the base branch) says `deferred` with
-  `resources` or `busy`, so the preflight dispatches it again.
+  `resources` or `busy`, so the preflight dispatches it again. The
+  attempt `start` counted is given back (`Home.give_back_attempt`): a
+  deferral is no attempt and does not use up the two error retries.
 - Host locks are tried without blocking for `CFGMS_PRV_LOCK_WAIT_SECS`
   (default 20 s), then `VALIDATE_DEFERRED:busy`. Fetches inside the lock
   time out after 300 s (`fetch_failed`). The detached run waits up to an

@@ -239,6 +239,33 @@ out="$(env "${lock_env[@]}" CFGMS_TEST_CAPACITY_RUNNING=$(( 2 * NCPU )) bash -c 
 check_contains "full gate: review-pr refused for resources" "$out" "REVIEW_REFUSED:77:resources"
 check_contains "full gate: no lock kept" "$out" "FD=none"
 
+# The lock file is opened without following a symlink (as the Python side's
+# O_NOFOLLOW): a symlink at the lock path is refused, the target untouched.
+VHOME_LINK="$TMP/vhome-link"; mkdir -p "$VHOME_LINK"
+ln -s "$TMP/lock-target" "$VHOME_LINK/capacity.lock"
+out="$(env "${lock_env[@]}" CFGMS_VALIDATOR_HOME="$VHOME_LINK" bash -c "$bash_gate" _ "$DISPATCH" 2>&1)" || true
+check_contains "symlinked lock file: review-pr refused" "$out" "REVIEW_REFUSED:77:resources (capacity lock unavailable)"
+check_not_contains "symlinked lock file: not admitted" "$out" "ADMITTED"
+check_contains "symlinked lock file: the target is not created" "$(ls "$TMP" 2>&1)" "vhome-link"
+check_not_contains "symlinked lock file: the target is not created (no file)" "$(ls "$TMP" 2>&1)" "lock-target"
+
+# A host without flock: the gate runs without the lock, with one warning line
+# on stderr; the review is not refused.
+NOFLOCK="$TMP/noflock"; mkdir -p "$NOFLOCK"
+IFS=: read -r -a path_dirs <<<"$PATH"
+for d in "${path_dirs[@]}"; do
+  for f in "$d"/*; do
+    n="${f##*/}"
+    [[ "$n" == flock || -e "$NOFLOCK/$n" || ! -x "$f" ]] || ln -s "$f" "$NOFLOCK/$n"
+  done
+done
+out="$(env "${lock_env[@]}" PATH="$NOFLOCK" bash -c "$bash_gate" _ "$DISPATCH" 2>&1)" || true
+check_contains "no flock: review-pr admitted by the gate" "$out" "ADMITTED"
+check_contains "no flock: one warning line" "$out" "WARNING: flock not found"
+check_rc "no flock: exactly one warning line" "$(grep -c 'WARNING: flock not found' <<<"$out")" "1"
+out="$(env "${lock_env[@]}" PATH="$NOFLOCK" CFGMS_TEST_CAPACITY_RUNNING=$(( 2 * NCPU )) bash -c "$bash_gate" _ "$DISPATCH" 2>&1)" || true
+check_contains "no flock: a full gate still refuses" "$out" "REVIEW_REFUSED:77:resources"
+
 # ---------------------------------------------------------------------------
 # T4: po-act dispatch-fix defers when the host is out of capacity (before lease).
 # Mock dispatch: trusted author + capacity reports FULL. Any other call fails.

@@ -142,7 +142,7 @@ class CallSiteKinds(unittest.TestCase):
             book=types.SimpleNamespace(slices={1: sl}),
             svc=types.SimpleNamespace(docker=object(), capacity=rec),
             note_once=lambda key, **kw: notes.append((key, kw)))
-        fake._start_validation_locked = functools.partial(epic.EpicSupervisor._start_validation_locked, fake)
+        fake._validator_capacity = functools.partial(epic.EpicSupervisor._validator_capacity, fake)
         with mock.patch.dict(os.environ, {"CFGMS_VALIDATOR_HOME": str(self.tmp / "vhome")}):
             epic.EpicSupervisor.start_validation(fake)
         self.assertEqual(rec.kinds, ["review"])
@@ -202,18 +202,27 @@ class CallSiteKinds(unittest.TestCase):
         self.assertEqual({n for n, _ in calls}, {"agent-dispatch.sh"})
 
 
+REAL_CAPACITY_LOCK = validator.CapacityLock
+
+
 class ValidatorCapacityLock(unittest.TestCase):
     """The slice validator holds the host capacity lock from its capacity
-    check until its container exists (Issue #140 review). A `review` is
+    recheck until its container exists (Issue #140 review). A `review` is
     admitted at one free raw slot and its container counts only once it
-    exists: two validators racing at raw_free=1 must start one container."""
+    exists: two validators racing at raw_free=1 must start one container.
+    The clone build runs before the lock: an early capacity check without
+    the lock only saves the build while the host is full."""
 
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fsm-validator-lock-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
         self.mu = threading.Lock()
         self.containers = 0           # containers that exist (count toward the gate)
-        self.admitted = 0             # capacity checks that said ok
+        self.admitted = 0             # capacity checks that said ok with the lock held
+        self.early = 0                # capacity checks that said ok without the lock
+        self.holders = 0              # CapacityLock instances that hold the lock
+        self.locked_during_clone = []
+        self.answers = None           # scripted capacity answers (True/False), then the slot rule
         self.release_containers = threading.Event()
         self.addCleanup(self.release_containers.set)
         self.clone_delay = 0.3        # the window between the check and docker run -d
@@ -227,20 +236,52 @@ class ValidatorCapacityLock(unittest.TestCase):
             mock.patch.object(validator, "docker_argv", lambda name, *a, **k: ["run", "-d", name]),
             mock.patch.object(validator, "run_validator", self.run_validator),
             mock.patch.object(epic.safefs, "ensure_plain_dir", lambda p: Path(p).mkdir(parents=True, exist_ok=True)),
+            mock.patch.object(validator, "CapacityLock", self.counting_lock()),
         ]
         for p in patches:
             p.start()
             self.addCleanup(p.stop)
 
+    def counting_lock(self):
+        """validator.CapacityLock that counts its holders, so the fake gate
+        can tell a check under the lock from the early check."""
+        test, real = self, validator.CapacityLock
+
+        class Counting(real):
+            def try_acquire(self):
+                ok = super().try_acquire()
+                if ok:
+                    with test.mu:
+                        test.holders += 1
+                return ok
+
+            def release(self):
+                was = self.held
+                super().release()
+                if was:
+                    with test.mu:
+                        test.holders -= 1
+        return Counting
+
     # one free raw slot: a `review` is admitted while no container exists
     def capacity(self, kind="launch"):
         with self.mu:
-            if self.containers < 1:
-                self.admitted += 1
+            if self.answers:
+                ok = self.answers.pop(0)
+            else:
+                ok = self.containers < 1
+            if ok:
+                if self.holders:
+                    self.admitted += 1
+                else:
+                    self.early += 1
                 return True, "CAPACITY_OK:slots=1"
             return False, "CAPACITY_FULL:count:slots=0"
 
-    def build_clone(self, *a, **k):
+    def build_clone(self, repo, dest, *a, **k):
+        with self.mu:
+            self.locked_during_clone.append(self.holders)
+        Path(dest).mkdir(parents=True, exist_ok=True)
         time.sleep(self.clone_delay)
         if self.clone_error:
             raise self.clone_error
@@ -268,7 +309,8 @@ class ValidatorCapacityLock(unittest.TestCase):
             svc=types.SimpleNamespace(docker=object(), capacity=self.capacity),
             tooling_populate=lambda base: None,
             note_once=lambda key, **kw: notes.append((key, kw)))
-        f._start_validation_locked = functools.partial(epic.EpicSupervisor._start_validation_locked, f)
+        for m in ("_validator_capacity", "_start_validator_container"):
+            setattr(f, m, functools.partial(getattr(epic.EpicSupervisor, m), f))
         return f
 
     def test_two_validators_racing_at_one_free_slot_start_one_container(self):
@@ -313,16 +355,41 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.assertTrue(lock.try_acquire(), "the lock must be free after a failed start")
         lock.release()
 
-    def test_a_busy_lock_defers_the_validator_without_asking_the_gate(self):
-        held = validator.CapacityLock()
+    def test_a_busy_lock_defers_the_validator_without_the_recheck(self):
+        held = REAL_CAPACITY_LOCK()           # another process's hold: not counted
         self.assertTrue(held.try_acquire())
         self.addCleanup(held.release)
         f = self.fake(1)
         epic.EpicSupervisor.start_validation(f)
         self.assertIsNone(f._val)
-        self.assertEqual(self.admitted, 0)
+        self.assertEqual(self.admitted, 0, "no check under the lock")
+        self.assertEqual(self.containers, 0)
         self.assertGreater(f._capacity_due, time.time())
         self.assertIn("host capacity lock", f.notes[0][1]["info"])
+        self.assertEqual(list((self.tmp / "run1" / "validate").iterdir()), [],
+                         "the clone of a deferred start is removed")
+
+    def test_the_clone_is_built_before_the_lock_is_taken(self):
+        self.clone_delay = 0
+        f = self.fake(1)
+        epic.EpicSupervisor.start_validation(f)
+        self.assertIsNotNone(f._val)
+        f._val["thread"].join(0.5)
+        self.assertEqual(self.locked_during_clone, [0], "no capacity lock during the clone build")
+        self.assertEqual((self.early, self.admitted, self.containers), (1, 1, 1))
+
+    def test_a_recheck_that_finds_the_slot_taken_defers_and_removes_the_clone(self):
+        self.clone_delay = 0
+        self.answers = [True, False]      # early check ok, the recheck under the lock full
+        f = self.fake(1)
+        epic.EpicSupervisor.start_validation(f)
+        self.assertIsNone(f._val)
+        self.assertEqual(self.containers, 0)
+        self.assertGreater(f._capacity_due, time.time())
+        self.assertIn("validator waits for capacity", f.notes[0][1]["info"])
+        self.assertEqual(list((self.tmp / "run1" / "validate").iterdir()), [],
+                         "the clone of a deferred start is removed")
+        self.assertEqual(self.holders, 0, "the lock is given back")
 
     # --- the PR validator's detached run (prvalidate.execute) ---------------
     def pr_run(self, pr=7):
