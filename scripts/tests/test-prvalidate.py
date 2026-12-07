@@ -8,6 +8,7 @@ import os
 import subprocess
 import sys
 import time
+import types
 import unittest
 from pathlib import Path
 
@@ -257,6 +258,7 @@ class TestSupersede(Base):
             class Docker:
                 def image_id(self, image): return ""
                 def rm_force(self, n): pass
+                def running_names(self, prefix): return []
                 def run_detached(self, argv):
                     # a newer run of the same PR takes over while this one runs
                     home.set_owner("pr-7", {"token": "newer"})
@@ -658,6 +660,7 @@ class TestReReview(DispatchBase):
             class Docker:
                 def image_id(self, image): return ""
                 def rm_force(self, n): pass
+                def running_names(self, prefix): return []
                 def run_detached(self, argv): pass
                 def wait(self, n, t): return 0
                 def logs_tail(self, n, lines): return "ok"
@@ -747,6 +750,205 @@ class TestReReview(DispatchBase):
         self.assertFalse(live({"started_epoch": now, "pid": os.getpid()}, now), "no token")
         self.assertFalse(live({"token": "x", "started_epoch": now, "pid": True}, now))
 
+
+class TestDeferralIsNoAttempt(Base):
+    """A run deferred before its container started (the recheck under the
+    host capacity lock found the slot taken) is no attempt: it must not use
+    up the preflight's error-retry budget (VALIDATOR_ERROR_RETRIES)."""
+
+    DEFERRALS = 3
+
+    def setUp(self):
+        super().setUp()
+        # capacity --kind review: start() is admitted (odd calls), the run's
+        # recheck right before docker run -d finds the slot taken (even calls)
+        # until the `open` file exists
+        self.counter = self.f.root / "cap-calls"
+        self.open = self.f.root / "cap-open"
+        stub = self.f.root / "agent-dispatch-cap.sh"
+        stub.write_text(
+            '#!/usr/bin/env bash\n'
+            '[[ "$1" == "capacity" ]] || exit 0\n'
+            'n=$(( $(cat "$CAP_COUNTER" 2>/dev/null || echo 0) + 1 ))\n'
+            'echo "$n" > "$CAP_COUNTER"\n'
+            'if (( n % 2 == 0 )) && [[ ! -e "$CAP_OPEN" ]]; then\n'
+            '  echo "CAPACITY_FULL:memory:slots=0"\n'
+            'else\n'
+            '  echo "CAPACITY_OK:slots=1"\n'
+            'fi\n')
+        stub.chmod(0o755)
+        self.cap_env = {"CFGMS_FSM_AGENT_DISPATCH": str(stub), "CAP_COUNTER": str(self.counter),
+                        "CAP_OPEN": str(self.open), "CFGMS_AGENT_CAPACITY_GATE": "on"}
+
+    def preflight(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "preflight_prv", str(L.TOOLING / "scripts" / "po-cycle-preflight.py"))
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        return m
+
+    def defer_then_error(self, *args, sha):
+        for i in range(self.DEFERRALS):
+            rc, out, err = self.start(*args, **self.cap_env)
+            self.assertEqual(rc, 0, out + err)
+            rec = json.loads((self.vhome / "heads" / f"{sha}.json").read_text())
+            self.assertEqual(rec.get("last"), "deferred", f"run {i + 1}: {rec}")
+            self.assertEqual(rec.get("attempts"), 0, f"a deferral is no attempt (run {i + 1})")
+        self.assertEqual(self.validations(), [], "no container while deferred")
+        self.open.write_text("")
+        self.f.plan({"validate": [137]})
+        self.start(*args, **self.cap_env)
+        self.assertEqual(self.statuses(sha)[-1]["state"], "error")
+        rec = json.loads((self.vhome / "heads" / f"{sha}.json").read_text())
+        self.assertEqual(rec.get("attempts"), 1, rec)
+
+    def with_home(self, fn):
+        """fn() with the preflight reading this fixture's validator home."""
+        old = os.environ.get("CFGMS_VALIDATOR_HOME")
+        os.environ["CFGMS_VALIDATOR_HOME"] = str(self.vhome)
+        try:
+            return fn()
+        finally:
+            if old is None:
+                os.environ.pop("CFGMS_VALIDATOR_HOME", None)
+            else:
+                os.environ["CFGMS_VALIDATOR_HOME"] = old
+
+    def test_deferrals_then_an_infra_error_still_retry_the_head(self):
+        head = self.pr(7)
+        self.defer_then_error("--pr", "7", "--head", head, sha=head)
+        pf = self.preflight()
+        summary = {"pr": 7, "head_oid": head, "is_draft": False, "base_ref": "develop",
+                   "validator_status": {"state": "error", "at": "2026-12-05T11:00:00Z"}}
+        recs = self.with_home(lambda: pf.compute_validator_recommendations(
+            [summary], set(), pf.datetime.now(pf.timezone.utc), set()))
+        self.assertEqual([(r["action"], r["pr"]) for r in recs], [("validate_head", 7)], recs)
+        self.assertIn("retry 1/", recs[0]["reason"])
+
+    def test_deferrals_then_an_infra_error_still_retry_the_develop_tip(self):
+        tip = self.commit({"src/d.go": "package src\n"}, ref="refs/heads/develop", branch="d")
+        self.defer_then_error("--develop", tip, sha=tip)
+        pf = self.preflight()
+        dev = self.with_home(pf.validator_develop_record)
+        self.assertEqual((dev["sha"], dev["verdict"]), (tip, "infra_error"))
+        rec = self.with_home(lambda: pf.compute_validate_develop(
+            tip, dev, [], {"available": True}, set()))
+        self.assertIsNotNone(rec, "the develop tip's infra_error is retried")
+        self.assertEqual((rec["action"], rec["sha"]), ("validate_develop", tip))
+
+
+class TestAttemptsAndOwnerRaces(Base):
+    """start() counts its attempt with the read and the write under the heads
+    lock, and defer_run compares its token and gives back its attempt and its
+    lease under the owners lock that start() holds while it takes over."""
+
+    def in_env(self):
+        old = dict(os.environ)
+        os.environ.update(self.env(CFGMS_AGENT_CAPACITY_GATE="off"))
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(old)))
+
+    def test_a_give_back_while_start_counts_its_attempt_is_not_lost(self):
+        import threading
+        from unittest import mock
+        head = self.pr(7)
+        self.in_env()
+        home = prvalidate.Home()
+        home.update_head(head, target="pr-7", attempts=2, last="deferred")
+        armed, giver = [], []
+        real_head_record = prvalidate.Home.head_record
+
+        def head_record(self_, sha):
+            rec = real_head_record(self_, sha)
+            if armed and threading.current_thread() is threading.main_thread():
+                armed.clear()
+                # a deferring run gives its attempt back after start() read
+                # `attempts` and before it writes it
+                th = threading.Thread(target=lambda: prvalidate.Home().give_back_attempt(sha))
+                th.start()
+                th.join(0.5)
+                giver.append(th)
+            return rec
+
+        class Docker:
+            def image_id(self, image): return ""
+            def rm_force(self, n): armed.append(1)      # the step right before the count
+            def running_names(self, prefix): return []
+
+        class Gh:
+            def post_status(self, sha, state, desc, ctx): return True
+
+        class Helper:
+            def lease_status(self, key): return "free", ""
+            def lease_acquire(self, key, ttl): return True, ""
+            def lease_release(self, key): pass
+
+        svc = prvalidate.Services(Docker(), Gh(), Helper())
+        t = prvalidate.Target(pr=7, head=head)
+        with mock.patch.object(prvalidate.Home, "head_record", head_record), \
+                mock.patch.object(prvalidate, "execute", lambda *a, **k: None):
+            line, code = prvalidate.start(home, svc, t, foreground=True)
+        giver[0].join(30)
+        self.assertEqual(code, 0, line)
+        self.assertEqual(home.head_record(head)["attempts"], 2,
+                         "2 + 1 (start) - 1 (give back): neither update is lost")
+
+    def test_a_stale_deferral_does_not_release_a_newer_runs_lease(self):
+        import threading
+        from unittest import mock
+        head = self.pr(7)
+        self.in_env()
+        home = prvalidate.Home()
+        home.lock_wait = 10
+        t = prvalidate.Target(pr=7, head=head)
+        home.set_owner(t.name, {"token": "stale", "sha": head})
+        home.update_head(head, target=t.name, attempts=1, last="running")
+        events, takers = [], []
+
+        def take_over():
+            # what start() does when it takes over: under the owners lock it
+            # takes the lease and writes its owner record
+            with home.lock("owners"):
+                events.append("newer: lease acquired")
+                home.set_owner(t.name, {"token": "newer", "sha": head})
+                home.count_attempt(head, target=t.name, last="running")
+
+        real_give_back = prvalidate.Home.give_back_attempt
+
+        def give_back(self_, sha, **fields):
+            # a newer start() comes in between the token check and the release
+            th = threading.Thread(target=take_over)
+            th.start()
+            th.join(0.5)
+            takers.append(th)
+            return real_give_back(self_, sha, **fields)
+
+        class Helper:
+            def lease_release(self, key): events.append("stale: lease released")
+
+        svc = types.SimpleNamespace(helper=Helper())
+        with mock.patch.object(prvalidate.Home, "give_back_attempt", give_back):
+            prvalidate.defer_run(home, svc, t, "stale", "busy", lambda m: None)
+        takers[0].join(30)
+        self.assertEqual(events, ["stale: lease released", "newer: lease acquired"],
+                         "the stale run releases before the newer run takes the lease, never after")
+        self.assertEqual(home.owner(t.name).get("token"), "newer")
+        self.assertEqual(home.head_record(head)["attempts"], 1,
+                         "the stale give-back comes before the newer count: 1 - 1 + 1")
+
+    def test_a_deferral_after_a_takeover_gives_nothing_back(self):
+        head = self.pr(7)
+        self.in_env()
+        home = prvalidate.Home()
+        t = prvalidate.Target(pr=7, head=head)
+        home.set_owner(t.name, {"token": "newer", "sha": head})
+        home.update_head(head, target=t.name, attempts=1, last="running")
+        released = []
+        svc = types.SimpleNamespace(helper=types.SimpleNamespace(lease_release=released.append))
+        prvalidate.defer_run(home, svc, t, "stale", "busy", lambda m: None)
+        self.assertEqual(released, [])
+        self.assertEqual(home.head_record(head)["attempts"], 1)
+        self.assertEqual(home.owner(t.name).get("token"), "newer")
 
 if __name__ == "__main__":
     unittest.main(verbosity=1)

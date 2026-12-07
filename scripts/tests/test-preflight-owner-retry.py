@@ -302,7 +302,7 @@ class RetryUnit(unittest.TestCase):
     def test_a_diagnose_entry_passes_the_host_gates(self):
         self.mk("epic-7-a", 7, FAILED)
         for kw, reason in (({"develop_broken": True}, "develop_broken"), ({"holders_unknown": True}, "degraded"),
-                           ({"limit": 0}, "owner_limit"), ({"free_slots": 1}, "resources")):
+                           ({"limit": 0}, "owner_limit"), ({"free_slots": 0}, "resources")):
             rec = self.one([7], _board(blocked=[7]), **kw)
             self.assertEqual((rec["action"], rec["reason"], rec["failed_runs"]), ("hold", reason, ["epic-7-a"]), kw)
 

@@ -738,15 +738,15 @@ _capacity_ok() {
 }
 
 # _capacity_owner_ok
-#   The gate for a NEW epic owner. The owner needs its own slot and, later, a
-#   slot for its validator, which asks the same `launch` gate while the owner
-#   runs. Once one agent runs, that gate keeps the review reserve free
+#   The gate for a NEW epic owner. The owner needs its own launch slot. Once
+#   one agent runs, the `launch` gate keeps the review reserve free
 #   (agent-dispatch.sh _capacity_compute: reserve_applied when running >= 1),
-#   also on a host that is idle now. So the host must have
-#   raw_free_slots >= 2 + review_reserve (`capacity --json`). On too few,
-#   echoes the numbers (and, when memory binds, the gate's memory_detail)
-#   and returns 1. The gate of other launches is not
-#   changed.
+#   also on a host that is idle now; the owner's validators (slice and PR)
+#   and acceptance reviewers ask the `review` kind and share that reserve.
+#   So the host must have raw_free_slots >= 1 + review_reserve
+#   (`capacity --json`). On too few, echoes the numbers (and, when memory
+#   binds, the gate's memory_detail) and returns 1. The gate of other
+#   launches is not changed.
 _capacity_owner_ok() {
   local out need
   [[ "${CFGMS_AGENT_CAPACITY_GATE:-on}" == "off" ]] && return 0
@@ -756,10 +756,10 @@ import json, sys
 d = json.loads(sys.stdin.read() or "{}")
 raw, res = d["raw_free_slots"], d["review_reserve"]
 assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (raw, res))
-need = 2 + res
+need = 1 + res
 binding = d.get("binding")
 detail = d.get("memory_detail") if binding == "mem" else None
-print(f"raw_free_slots={raw} need={need} (owner 1 + validator 1 + review reserve {res})"
+print(f"raw_free_slots={raw} need={need} (owner 1 + review reserve {res})"
       + (f" binding=mem ({detail})" if isinstance(detail, str) and detail else ""))
 sys.exit(0 if raw >= need else 1)' 2>/dev/null); then
     echo "${need:-capacity --json gave no raw_free_slots / review_reserve}"
@@ -1791,9 +1791,9 @@ except Exception: print('')" 2>/dev/null || true)
         # directory must be outside it) or an agent put one there. It is
         # never trusted: moved away when the notes are set up, else refused.
         _memory_git_gate "$epic_label" DISPATCH_REFUSED DISPATCH_NOTE "$epic_memory" || exit 3
-        # A new owner needs its own slot, one for its validator (the
-        # validator asks the same gate, fsm/epic.py) and the review reserve
-        # that the gate keeps once the owner runs (_capacity_owner_ok).
+        # A new owner needs 1 slot plus the shared review reserve
+        # (_capacity_owner_ok); its validators use that reserve (they ask
+        # kind `review`, fsm/epic.py).
         if ! cap=$(_capacity_owner_ok); then
           echo "DISPATCH_DEFERRED:${epic_label}:resources (${cap})"
           exit 0

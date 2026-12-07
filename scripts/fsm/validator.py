@@ -26,9 +26,11 @@ A `(BASE, develop tip, tree, image id)` key that passed is cached and never
 validated again.
 """
 
+import fcntl
 import json
 import re
 import os
+import threading
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -77,6 +79,62 @@ def validator_home():
     Never mounted into an agent container."""
     return Path(os.environ.get("CFGMS_VALIDATOR_HOME")
                 or Path.home() / ".cache" / "cfgms-validator")
+
+
+#: The host-wide capacity lock file, in the validator home. prvalidate's
+#: Home.lock("capacity") and `agent-dispatch.sh review-pr` (flock) take the
+#: same file.
+CAPACITY_LOCK_NAME = "capacity.lock"
+
+
+def capacity_lock_path():
+    return validator_home() / CAPACITY_LOCK_NAME
+
+
+class CapacityLock:
+    """The host-wide capacity lock (flock on <validator home>/capacity.lock).
+
+    A validator or reviewer that asks the capacity gate with kind `review` is
+    admitted at one free raw slot, and its container counts toward the gate
+    only once it exists. It holds this lock from its capacity check until its
+    container exists (or its start fails), so two of them cannot both pass at
+    one free slot. try_acquire never blocks; release is idempotent and may be
+    called from another thread (flock belongs to the open file, not the
+    thread)."""
+
+    def __init__(self, path=None):
+        self.path = Path(path) if path else capacity_lock_path()
+        self._fd = None
+        self._guard = threading.Lock()
+
+    def try_acquire(self):
+        """True when the lock is now held; False when another holds it."""
+        self.path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            os.close(fd)
+            return False
+        except BaseException:
+            os.close(fd)
+            raise
+        with self._guard:
+            self._fd = fd
+        return True
+
+    @property
+    def held(self):
+        return self._fd is not None
+
+    def release(self):
+        with self._guard:
+            fd, self._fd = self._fd, None
+        if fd is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
 
 
 def mark_head(sha, **fields):
@@ -266,19 +324,27 @@ class ValidationCache:
         os.replace(tmp, self.path)
 
 
-def run_validator(docker, argv, name, timeout_min, log_path):
+def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     """Start the container, wait with a timeout, capture logs, remove it.
+
+    `on_started` (no arguments) is called once `docker run -d` has returned,
+    whether it started the container or failed: the container then exists
+    (and counts toward the capacity gate) or never will. The caller releases
+    its capacity lock there.
 
     Returns {"verdict": "pass"|"fail"|"infra_error", "exit_code", "timed_out",
              "duration_seconds", "log_tail"}.
     """
     started = time.time()
-    docker.rm_force(name)   # a leftover from a crashed attempt would collide
     try:
+        docker.rm_force(name)   # a leftover from a crashed attempt would collide
         docker.run_detached(argv)
     except Exception as exc:
         return {"verdict": "infra_error", "exit_code": None, "timed_out": False,
                 "duration_seconds": 0, "log_tail": f"docker run failed: {exc}"[:2000]}
+    finally:
+        if on_started is not None:
+            on_started()
     timed_out = False
     try:
         code = docker.wait(name, timeout_min * 60)

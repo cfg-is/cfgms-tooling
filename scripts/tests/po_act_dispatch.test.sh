@@ -714,7 +714,7 @@ check_eq "T9j: state dir inside the memory folder -> refused, exits 3" "${t9_rc}
   "3:DISPATCH_REFUSED:epic-4242:state_dir_in_folder (state directory ${SANDBOX}/memory/st, memory folder ${SANDBOX}/memory)"
 check_eq "T9j: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 
-printf '\n== T9i: a new owner needs owner + validator + the review reserve, a story one slot ==\n'
+printf '\n== T9i: a new owner needs 1 launch slot + the shared review reserve, a story one slot ==\n'
 # The stand-in answers like agent-dispatch.sh capacity: the line, or --json.
 mk_slots() {  # mk_slots <name> <raw_free_slots> <review_reserve> <free_slots line value>
   cat > "${SANDBOX}/dispatch-$1.sh" <<EOF
@@ -728,9 +728,11 @@ exit 0
 EOF
   chmod +x "${SANDBOX}/dispatch-$1.sh"
 }
-mk_slots idle2 2 1 2           # an idle host with 2 raw slots: the review case
+mk_slots idle1 1 1 1           # an idle host with 1 raw slot: only the reserve is left
+mk_slots idle2 2 1 2           # 2 raw slots: the owner's slot + the shared reserve
 mk_slots idle3 3 1 3
 mk_slots noreserve 2 0 2
+mk_slots noreserve1 1 0 1
 mk_slots story1 1 1 1
 run_epic_slots() {  # run_epic_slots <stand-in name>
   rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"
@@ -755,15 +757,15 @@ real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pin
 check_eq "T9i: the real gate: idle -> no reserve; one agent runs -> reserve applied, free = raw - reserve" \
   "$(real_cap 0 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == d["raw_free_slots"], "review_reserve" in d)'):$(real_cap 1 | python3 -c 'import json,sys; d=json.load(sys.stdin); print(d["reserve_applied"], d["free_slots"] == max(0, d["raw_free_slots"] - d["review_reserve"]))')" \
   "False True True:True True"
-t9_rc=0; t9_out=$(run_epic_slots idle2) || t9_rc=$?
-check_eq "T9i: idle host, 2 raw slots, reserve 1 -> deferred (the validator could never start)" "${t9_rc}:${t9_out}" \
-  "0:DISPATCH_DEFERRED:epic-4242:resources (raw_free_slots=2 need=3 (owner 1 + validator 1 + review reserve 1))"
+t9_rc=0; t9_out=$(run_epic_slots idle1) || t9_rc=$?
+check_eq "T9i: idle host, 1 raw slot, reserve 1 -> deferred (the reserve stays free for a validator or reviewer)" "${t9_rc}:${t9_out}" \
+  "0:DISPATCH_DEFERRED:epic-4242:resources (raw_free_slots=1 need=2 (owner 1 + review reserve 1))"
 check_eq "T9i: deferred: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 # When memory binds, the deferral carries the numbers of the memory gate (Issue #75).
 cat > "${SANDBOX}/dispatch-memfull.sh" <<'EOF'
 #!/usr/bin/env bash
 if [[ "$1" == capacity && "${2:-}" == --json ]]; then
-  echo '{"can_launch": true, "free_slots": 1, "raw_free_slots": 2, "review_reserve": 1, "binding": "mem", "memory_detail": "mem mode=live live_used=20000MB warming=1 burst=4096MB"}'
+  echo '{"can_launch": true, "free_slots": 1, "raw_free_slots": 1, "review_reserve": 1, "binding": "mem", "memory_detail": "mem mode=live live_used=20000MB warming=1 burst=4096MB"}'
   exit 0
 fi
 [[ "$1" == capacity ]] && { echo "CAPACITY_OK:slots=1"; exit 0; }
@@ -772,11 +774,16 @@ EOF
 chmod +x "${SANDBOX}/dispatch-memfull.sh"
 t9_rc=0; t9_out=$(run_epic_slots memfull) || t9_rc=$?
 check_eq "T9i: memory binds -> the deferral shows the memory gate's numbers" "${t9_rc}:${t9_out}" \
-  "0:DISPATCH_DEFERRED:epic-4242:resources (raw_free_slots=2 need=3 (owner 1 + validator 1 + review reserve 1) binding=mem (mem mode=live live_used=20000MB warming=1 burst=4096MB))"
+  "0:DISPATCH_DEFERRED:epic-4242:resources (raw_free_slots=1 need=2 (owner 1 + review reserve 1) binding=mem (mem mode=live live_used=20000MB warming=1 burst=4096MB))"
+t9_rc=0; t9_out=$(run_epic_slots idle2) || t9_rc=$?
+check_contains "T9i: 2 raw slots, reserve 1 -> passes the capacity gate, launched" "${t9_rc}:${t9_out}" "FSM_LAUNCHED:epic-4242:"
+check_not_contains "T9i: 2 raw slots, reserve 1 -> not deferred" "$t9_out" "DISPATCH_DEFERRED"
 t9_rc=0; t9_out=$(run_epic_slots idle3) || t9_rc=$?
 check_contains "T9i: 3 raw slots, reserve 1 -> launched" "${t9_rc}:${t9_out}" "FSM_LAUNCHED:epic-4242:"
 t9_rc=0; t9_out=$(run_epic_slots noreserve) || t9_rc=$?
 check_contains "T9i: 2 raw slots, no reserve -> launched" "${t9_rc}:${t9_out}" "FSM_LAUNCHED:epic-4242:"
+t9_rc=0; t9_out=$(run_epic_slots noreserve1) || t9_rc=$?
+check_contains "T9i: 1 raw slot, no reserve -> launched" "${t9_rc}:${t9_out}" "FSM_LAUNCHED:epic-4242:"
 t9_rc=0
 rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"; printf 'Ready\n' > "${SANDBOX}/board-status"
 t9_out=$(PATH="${SANDBOX}/bin:${PATH}" CFGMS_TEST_PIPELINE_HELPER="$MOCK_PIPELINE_HELPER" \

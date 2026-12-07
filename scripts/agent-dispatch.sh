@@ -470,13 +470,15 @@ _capacity_compute() {
   # Prints CAPACITY_OK:slots=<n> / CAPACITY_FULL:<reason>:slots=0 (line mode) or a
   # JSON object (json mode). Returns 0 when at least one slot is free, else 1.
   #
-  # Review slot reserve: a `launch` (dev story, fix, resolve-conflict, resume —
-  # the default kind, used by po-act.sh and the FSM supervisor) is admitted only
-  # while CFGMS_AGENT_REVIEW_RESERVE slots (default 1) stay free after it, so an
-  # acceptance review for a PR that is already green never waits behind long
-  # dev/fix runs. A `review` (review-pr) needs only one free slot. The reserve
-  # is not applied on an idle host (running == 0), so a host whose total
-  # capacity is a single slot can still start dev work.
+  # Review slot reserve: a `launch` (dev story, fix, resolve-conflict, resume,
+  # epic owner — the default kind, used by po-act.sh and the FSM supervisor) is
+  # admitted only while CFGMS_AGENT_REVIEW_RESERVE slots (default 1) stay free
+  # after it, so an acceptance review for a PR that is already green, or a
+  # validator, never waits behind long dev/fix/owner runs. A `review` (review-pr,
+  # the slice validator of fsm/epic.py, the PR validator of fsm/prvalidate.py)
+  # needs only one free slot: they share the reserve. The reserve is not
+  # applied on an idle host (running == 0), so a host whose total capacity is a
+  # single slot can still start dev work.
   local mode="${1:-line}" kind="${2:-launch}" running docker_root
   # Where docker is absent (CI lint/test containers, a non-Docker host) there are
   # by definition zero agent containers running. Guard the probe: without the
@@ -551,10 +553,14 @@ def slots_for(budget, used, per):
 #                   real use, which MemTotal - MemAvailable already holds.
 #                   Slot size: the burst. An FSM start that the gate gives is
 #                   an in-flight run (or its container) at the next decision,
-#                   so FSM starts in one cycle each take a burst. Known limit
-#                   (also before Issue #75): review-pr asks the gate and starts
-#                   its container later with no record between, so two reviews
-#                   that start at the same time can both read the same number.
+#                   so FSM starts in one cycle each take a burst. review-pr
+#                   and the slice and PR validators (kind review) recheck the
+#                   gate under the host capacity lock right before
+#                   the container start and hold it until the container exists
+#                   (_capacity_gate_locked, Issue #140), so two of them cannot
+#                   both read the same free slot. Launch paths (kind launch:
+#                   po-act dispatch, the supervisor, fix, resolve, resume)
+#                   check without the lock.
 #   reserve         used = max(MemTotal - MemAvailable,
 #                              running * CFGMS_AGENT_MEM_MB)
 #                   The strict reservation; slot size CFGMS_AGENT_MEM_MB.
@@ -877,6 +883,105 @@ _capacity_gate() {
     return 1
   }
   return 0
+}
+
+# _capacity_gate_locked <skip_label> <emit_prefix> [launch|review]
+#   _capacity_gate under the host-wide capacity lock: flock on
+#   <validator home>/capacity.lock (CFGMS_VALIDATOR_HOME, default
+#   ~/.cache/cfgms-validator), the file the slice validator (fsm/epic.py,
+#   validator.CapacityLock) and the PR validator (fsm/prvalidate.py
+#   Home.lock("capacity")) take. A `review` is admitted at one free raw slot
+#   and its container counts only once it exists, so the caller keeps the
+#   lock from the check until its container exists, then calls
+#   _capacity_lock_release. On success returns 0 with the lock held; when the
+#   gate is full, the lock stays busy past CFGMS_CAPACITY_LOCK_WAIT_SECS
+#   (default 30) or the lock file cannot be opened safely, prints
+#   "<emit_prefix>:<label>:resources (...)" and returns 1 with no lock held.
+#   Without flock on the host it falls back to the gate without the lock
+#   and prints one warning line to stderr (the review is not refused).
+#   The lock file is opened without following a symlink (as
+#   validator.CapacityLock opens it with O_NOFOLLOW): a symlink at the path,
+#   or a path that is not a regular file once opened, is refused.
+#   CFGMS_AGENT_CAPACITY_GATE=off skips the lock with the gate.
+CAPACITY_LOCK_FD=""
+_capacity_gate_locked() {
+  local label="$1" prefix="$2" kind="${3:-launch}" home lock wait
+  [[ "${CFGMS_AGENT_CAPACITY_GATE:-on}" == "off" ]] && return 0
+  if ! command -v flock >/dev/null 2>&1; then
+    echo "WARNING: flock not found: ${label} checks capacity without the host capacity lock" >&2
+    _capacity_gate "$label" "$prefix" "$kind"
+    return
+  fi
+  home="${CFGMS_VALIDATOR_HOME:-${HOME}/.cache/cfgms-validator}"
+  lock="${home}/capacity.lock"
+  wait="${CFGMS_CAPACITY_LOCK_WAIT_SECS:-30}"
+  [[ "$wait" =~ ^[0-9]+$ ]] || wait=30
+  if ! mkdir -p -m 700 "$home" 2>/dev/null || ! _capacity_lock_open "$lock"; then
+    CAPACITY_LOCK_FD=""
+    echo "${prefix}:${label}:resources (capacity lock unavailable)"
+    return 1
+  fi
+  if ! flock -w "$wait" "$CAPACITY_LOCK_FD"; then
+    _capacity_lock_release
+    echo "${prefix}:${label}:resources (capacity lock busy)"
+    return 1
+  fi
+  # the gate's own children (docker ps and the like) do not get the lock fd
+  if ! _capacity_lock_closed _capacity_gate "$label" "$prefix" "$kind"; then
+    _capacity_lock_release
+    return 1
+  fi
+  return 0
+}
+
+# _capacity_lock_closed <command...>: run <command> with the capacity lock
+#   descriptor closed for it and its children. docker and podman (and conmon
+#   under podman) would otherwise inherit it: if this script is killed before
+#   _capacity_lock_release, a long-lived inheritor would keep capacity.lock
+#   held, and every validator and review would defer. Bash restores the
+#   descriptor after the command, so the lock stays held here. Every
+#   docker/podman call made while the lock is held goes through this.
+_capacity_lock_closed() {
+  if [[ -n "${CAPACITY_LOCK_FD:-}" ]]; then
+    "$@" {CAPACITY_LOCK_FD}>&-
+  else
+    "$@"
+  fi
+}
+
+# _capacity_lock_open <path>: open <path> for append on CAPACITY_LOCK_FD
+#   without following a symlink. Bash cannot pass O_NOFOLLOW, so the check is
+#   made after the open: the opened descriptor must be the regular file at
+#   <path> itself (same device and inode as lstat of <path>, which is not a
+#   symlink). A symlink swapped in before the open is caught because lstat
+#   then names the link, not the file the descriptor reached. Returns 1 with
+#   no descriptor kept otherwise.
+_capacity_lock_open() {
+  local path="$1" fd_id path_id
+  [[ -L "$path" ]] && return 1
+  exec {CAPACITY_LOCK_FD}>>"$path" || { CAPACITY_LOCK_FD=""; return 1; }
+  fd_id=$(stat -L -c '%d:%i:%F' "/proc/self/fd/${CAPACITY_LOCK_FD}" 2>/dev/null \
+          || stat -L -f '%d:%i:%HT' "/dev/fd/${CAPACITY_LOCK_FD}" 2>/dev/null) || fd_id=""
+  path_id=$(stat -c '%d:%i:%F' "$path" 2>/dev/null || stat -f '%d:%i:%HT' "$path" 2>/dev/null) \
+    || path_id=""
+  if [[ -z "$fd_id" || "$fd_id" != "$path_id" || -L "$path" ]] \
+      || [[ "$fd_id" != *":regular file" && "$fd_id" != *":regular empty file" \
+            && "$fd_id" != *":Regular File" ]]; then
+    exec {CAPACITY_LOCK_FD}>&- || true
+    CAPACITY_LOCK_FD=""
+    return 1
+  fi
+  return 0
+}
+
+# _capacity_lock_release: give back the lock _capacity_gate_locked took (no-op
+# when none is held). flock -u unlocks the open file itself, so a child that
+# inherited the descriptor does not keep the lock.
+_capacity_lock_release() {
+  [[ -n "${CAPACITY_LOCK_FD:-}" ]] || return 0
+  flock -u "$CAPACITY_LOCK_FD" 2>/dev/null || true
+  exec {CAPACITY_LOCK_FD}>&- || true
+  CAPACITY_LOCK_FD=""
 }
 
 # ---------------------------------------------------------------------------
@@ -2911,7 +3016,7 @@ Commands:
                                             exited validators and finished FSM run dirs (never an unfinished run's)
   list-running                              List running agent containers
   capacity [--json] [--kind launch|review]  Resource admission gate: CAPACITY_OK:slots=<n> (rc0) / CAPACITY_FULL:<binding>:slots=0 (rc1);
-                                            launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews
+                                            launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews and validators
   list-exited                               List exited agent containers
   inspect-exit    <NUM>                     Print exit code of container
   inspect-detail  <NUM>                     Print stats + last 30 log lines
@@ -3793,8 +3898,9 @@ else:
     # CAPACITY_FULL:<binding>:slots=0 (rc1). `capacity --json` → full detail for
     # the preflight. Used by every launch path to bound host resource use without
     # a hand-tuned container count (RAM/disk 90%, CPU 90%, 2×ncpu backstop).
-    # `--kind review` asks for a review slot; the default kind `launch` keeps
-    # CFGMS_AGENT_REVIEW_RESERVE slots free for reviews.
+    # `--kind review` asks for a review slot (review-pr, slice and PR
+    # validators); the default kind `launch` keeps CFGMS_AGENT_REVIEW_RESERVE
+    # slots free for them.
     cap_mode=line cap_kind=launch
     while [[ $# -gt 0 ]]; do
       case "$1" in
@@ -4474,7 +4580,11 @@ for i in items:
       esac
     fi
 
-    # Resource admission gate before claiming the lease / cloning.
+    # Resource admission gate before claiming the lease / cloning. This
+    # early check takes no lock: it only saves the lease, clone, fetch and
+    # prompt build while the host is full. The check that admits the
+    # container is the recheck under the host capacity lock right before
+    # the container start below.
     if ! _capacity_gate "${pr_num}" "REVIEW_REFUSED" review; then
       exit 3
     fi
@@ -4498,7 +4608,7 @@ for i in items:
       *)      _emit_review_refused "$pr_num" "lease_error" ;;
     esac
     REVIEW_LEASE_RELEASE_ON_EXIT="pr-${pr_num}"
-    trap '[ -n "${REVIEW_LEASE_RELEASE_ON_EXIT:-}" ] && bash "$PIPELINE_HELPER" lease-release "$REVIEW_LEASE_RELEASE_ON_EXIT" >/dev/null 2>&1; true' EXIT
+    trap '_capacity_lock_release; [ -n "${REVIEW_LEASE_RELEASE_ON_EXIT:-}" ] && bash "$PIPELINE_HELPER" lease-release "$REVIEW_LEASE_RELEASE_ON_EXIT" >/dev/null 2>&1; true' EXIT
 
     # Stale clone cleanup (previous run crashed before docker rm got the dir).
     rm -rf "$clone_dir" 2>/dev/null || true
@@ -4970,9 +5080,6 @@ PROMPT_EOF
       review_session_mount=(-v "${review_sessions_dir}:${AGENT_SESSIONS_MOUNT}")
     fi
 
-    ledger_append_launch "$container_name" "review" "${story_num:-}" "$pr_num" \
-      "${pr_branch:-}" "acceptance-review" "pr-${pr_num}"
-
     # Launch headless. Mount the review entrypoint at runtime — no image rebuild
     # required when this script changes.
     agent_token_args
@@ -4980,7 +5087,26 @@ PROMPT_EOF
       rm -rf "$clone_dir"
       _emit_review_refused "$pr_num" "review_token_unavailable"
     fi
-    if container_id=$(CLAUDE_CODE_OAUTH_TOKEN="$AGENT_TOKEN_VALUE" docker run -d \
+
+    # Recheck capacity under the host-wide capacity lock (shared with the
+    # slice and PR validators) and hold it until the review container
+    # exists: a `review` is admitted at one free raw slot and its container
+    # counts only once the container start returned, so without the lock two
+    # reviews (or a review and a validator) could both pass at one free
+    # slot. The lock is taken only here, after the lease, clone, fetch and
+    # prompt build, so it is held for seconds, not minutes. It is released
+    # once the container start returned (both branches below), or on any other
+    # exit (the EXIT trap and process exit).
+    if ! _capacity_gate_locked "${pr_num}" "REVIEW_REFUSED" review; then
+      # refused: no container; the EXIT trap releases the lease
+      rm -rf "$clone_dir"
+      exit 3
+    fi
+
+    ledger_append_launch "$container_name" "review" "${story_num:-}" "$pr_num" \
+      "${pr_branch:-}" "acceptance-review" "pr-${pr_num}"
+    # the lock descriptor is closed for the container start (_capacity_lock_closed)
+    if container_id=$(CLAUDE_CODE_OAUTH_TOKEN="$AGENT_TOKEN_VALUE" _capacity_lock_closed docker run -d \
       --name "$container_name" \
       --label "cfg-agent=true" \
       --label "mode=review" \
@@ -5014,6 +5140,8 @@ PROMPT_EOF
       --cap-add NET_ADMIN \
       --entrypoint /usr/local/bin/review-entrypoint.sh \
       cfg-agent:latest 2>&1); then
+      # The container exists: it counts toward the capacity gate now.
+      _capacity_lock_release
       # Launch succeeded — the container now owns the pr-<N> lease and releases it
       # on exit. Disarm the host-side release trap. A tokenless dependency
       # reviewer cannot release it: a detached host process waits for the
@@ -5043,6 +5171,7 @@ PROMPT_EOF
       gh api --method POST "repos/cfg-is/cfgms/issues/${pr_num}/labels" \
         -f "labels[]=review-agent" >/dev/null 2>&1 || true
     else
+      _capacity_lock_release
       # Launch failed — the EXIT trap releases the lease.
       echo "LAUNCH_FAILED:${container_name}:${container_id}"
       ledger_append_launch_failed "$container_name" "review"

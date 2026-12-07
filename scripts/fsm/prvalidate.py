@@ -16,8 +16,10 @@ checks (PR state, draft, base, author trust). `start` does, in order:
   2. the clone key: merge base (PR: merge-base(head, base tip); develop: the
      first parent), tree, image id; a passing key in <home>/verdicts.json
      posts `success` again and prints VALIDATE_CACHED;
-  3. capacity, under one host lock held up to the run's owner record: the
-     host capacity gate and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
+  3. capacity, under the host capacity lock (<home>/capacity.lock) held up
+     to the run's owner record, and checked again in the run (step 5): the
+     host capacity gate (kind `review`: the validator may use the shared
+     review reserve) and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
      runs (owner records of a living run, and running containers); full
      prints VALIDATE_DEFERRED:resources;
   4. the lease val-<target> (val-pr-N, val-develop); a living run of the same
@@ -26,8 +28,13 @@ checks (PR state, draft, base, author trust). `start` does, in order:
      defers;
   5. removes an older container of the same target, posts `pending` on the
      head, and starts the run as a detached host process (own session). The
-     run builds the clone, runs the validator container, posts the final
-     `success`, `failure` or `error`, and releases the lease.
+     run builds the clone, takes the host capacity lock again, checks step 3
+     again under it and starts the validator container (the lock is released
+     once `docker run -d` returned), posts the final `success`, `failure` or
+     `error`, and releases the lease. A full recheck defers the run: no
+     verdict, the owner record and the lease are given back, and the head
+     record says `deferred` (`resources`, or `busy` when the lock stays
+     held), so the preflight dispatches the head again.
 
 Clone shape (validator.build_clone): HEAD = the merge base, the index and work
 tree = the head's tree (so `git diff --cached` is the PR's change),
@@ -231,6 +238,32 @@ class Home:
             self.write_json(rec, "heads", f"{sha}.json")
             return rec
 
+    def count_attempt(self, sha, **fields):
+        """update_head, and count one attempt (start()). The read and the
+        write of `attempts` are one step under the heads lock, so a
+        concurrent give_back_attempt is not lost."""
+        return self._add_attempts(sha, 1, fields)
+
+    def give_back_attempt(self, sha, **fields):
+        """update_head, and take back the attempt start() counted: a run
+        deferred before its container started was no attempt, so it must not
+        use up the preflight's error-retry budget (VALIDATOR_ERROR_RETRIES)."""
+        return self._add_attempts(sha, -1, fields)
+
+    def _add_attempts(self, sha, delta, fields):
+        with self.lock("heads"):
+            rec = self.head_record(sha)
+            n = rec.get("attempts", 0)
+            rec["attempts"] = max(0, (n if isinstance(n, int) else 0) + delta)
+            for k, v in fields.items():
+                if v is None:
+                    rec.pop(k, None)
+                else:
+                    rec[k] = v
+            rec["updated"] = now_iso()
+            self.write_json(rec, "heads", f"{sha}.json")
+            return rec
+
     # run owner (who may post the final status and release the lease) ------
     def owner(self, target):
         return self.read_json("owners", f"{target}.json", default={}) or {}
@@ -272,9 +305,13 @@ class Home:
 
     def clear_owner(self, target, token):
         with self.lock("owners"):
-            if self.owner(target).get("token") == token:
-                with contextlib.suppress(FileNotFoundError):
-                    self.p("owners", f"{target}.json").unlink()
+            self.clear_owner_held(target, token)
+
+    def clear_owner_held(self, target, token):
+        """clear_owner, for a caller that holds the owners lock."""
+        if self.owner(target).get("token") == token:
+            with contextlib.suppress(FileNotFoundError):
+                self.p("owners", f"{target}.json").unlink()
 
     def prune_logs(self, now=None):
         now = now or time.time()
@@ -462,7 +499,8 @@ def live_targets(home, svc):
 def capacity_gate(home, svc, t):
     """Call with home.lock("capacity") held, up to the owner record."""
     if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
-        ok, why = adapters.capacity_ok()
+        # kind "review": a validator may use the shared review reserve
+        ok, why = adapters.capacity_ok(kind="review")
         if not ok:
             raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
     others = live_targets(home, svc) - {t.name}
@@ -517,20 +555,21 @@ def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foregr
             # this head already runs: leave it, it posts the verdict
             return f"VALIDATE_DISPATCHED:{t.name}:{t.sha7} (already_running)", 0
         capacity_gate(home, svc, t)
-        take_lease(svc, t)
-        try:
-            with home.lock("owners"):
+        # The lease and the owner record are taken under the owners lock: a
+        # deferring older run (defer_run) compares its token and gives its
+        # lease back under the same lock, so it cannot release this run's.
+        with home.lock("owners"):
+            take_lease(svc, t)
+            try:
                 home.set_owner(t.name, {"token": token, "sha": t.sha, "started": now_iso(),
                                         "started_epoch": time.time()})
-        except BaseException:
-            svc.helper.lease_release(t.lease_key)
-            raise
+            except BaseException:
+                svc.helper.lease_release(t.lease_key)
+                raise
     try:
         svc.docker.rm_force(t.container)          # an older run of another head
-        rec = home.head_record(t.sha)
-        home.update_head(t.sha, target=t.name, attempts=int(rec.get("attempts", 0)) + 1,
-                         last="running", refused=None, refused_base=None,
-                         deferred=None, deferred_since=None)
+        home.count_attempt(t.sha, target=t.name, last="running", refused=None,
+                           refused_base=None, deferred=None, deferred_since=None)
         if t.kind == "develop":
             home.write_json({"sha": t.sha, "verdict": "running", "at": now_iso(),
                              "base_branch": t.base_branch}, "develop.json")
@@ -573,6 +612,83 @@ def describe(res, minutes):
     return "error", f"validator infrastructure error: {why}"
 
 
+def capacity_lock(home, wait):
+    """The host capacity lock (validator.CapacityLock, the file start() and
+    the slice validator take), polled without blocking for `wait` seconds;
+    then Deferred("busy"). The caller releases it."""
+    lock = validator.CapacityLock(home.p(validator.CAPACITY_LOCK_NAME))
+    deadline = time.monotonic() + wait
+    while not lock.try_acquire():
+        if time.monotonic() >= deadline:
+            raise Deferred("busy")
+        time.sleep(0.2)
+    return lock
+
+
+def start_container(home, svc, t, argv, minutes):
+    """Check capacity again under the host capacity lock right before
+    `docker run -d`, and hold the lock until the container exists.
+
+    start() checked capacity under the same lock, but its run starts the
+    container only here, after the clone build. A slice validator or a
+    reviewer (kind `review` too) may have taken the last free slot since:
+    the recheck defers this run then (Deferred), instead of both running at
+    one free slot. The lock is released once `docker run -d` returned, or on
+    any other exit."""
+    lock = capacity_lock(home, home.lock_wait if home.lock_wait is not None else LOCK_WAIT_SECS)
+    try:
+        capacity_gate(home, svc, t)
+        return validator.run_validator(svc.docker, argv, t.container, minutes,
+                                       home.p("logs", f"{t.name}-{t.sha7}.log"),
+                                       on_started=lock.release)
+    finally:
+        lock.release()
+
+
+def defer_run(home, svc, t, token, reason, log):
+    """The run deferred before its container started: no verdict. The owner
+    record and the lease are given back so the next cycle starts it again;
+    the head record (and develop.json) say `deferred`, and the preflight
+    dispatches the head again (po-cycle-preflight.py, VALIDATOR_RUN_DEFERRALS).
+    The attempt start() counted is given back: a deferral is no attempt and
+    does not use up the error-retry budget.
+    The pending status stays: the next start posts pending again.
+
+    Compare and release: the token check, the give-back, the owner record
+    and the lease release are one step under the owners lock, which start()
+    holds while it takes the lease and writes its owner record. A newer
+    run cannot take over between the check and the release, so a stale run
+    never gives back the newer run's attempt or releases its lease. If the
+    owners lock cannot be had, nothing is given back and the lease stays
+    (its TTL is the backstop)."""
+    res = {"verdict": "deferred", "reason": reason, "exit_code": None, "timed_out": False,
+           "duration_seconds": 0, "log_tail": ""}
+    try:
+        with home.lock("owners"):
+            if home.owner(t.name).get("token") != token:
+                log("superseded by a newer run: no deferral recorded, lease kept")
+                return res
+            try:
+                for what, step in (
+                        ("head record", lambda: home.give_back_attempt(t.sha, target=t.name,
+                                                                       last="deferred")),
+                        ("deferral", lambda: note_deferral(home, t.sha, t.name, reason)),
+                        ("develop record", lambda: t.kind == "develop" and home.write_json(
+                            {"sha": t.sha, "verdict": "deferred", "reason": reason,
+                             "at": now_iso(), "base_branch": t.base_branch}, "develop.json")),
+                        ("owner record", lambda: home.clear_owner_held(t.name, token))):
+                    try:
+                        step()
+                    except (Deferred, OSError) as exc:
+                        log(f"{what} not written: {type(exc).__name__}: "
+                            f"{adapters.one_line(exc)[:120]}")
+            finally:
+                svc.helper.lease_release(t.lease_key)
+    except Deferred:
+        log("owners lock busy: no deferral recorded, lease kept (its TTL reclaims it)")
+    return res
+
+
 def execute(home, svc, job_file):
     """Build the clone, run the validator, post the verdict, release the lease."""
     job = json.loads(Path(job_file).read_text())
@@ -600,6 +716,7 @@ def execute(home, svc, job_file):
     cache = home.p("caches", work)
     minutes = timeout_min()
     res = None
+    deferred = None
     try:
         with home.lock(wait=RUN_LOCK_WAIT_SECS):
             repo = home.repo()
@@ -632,8 +749,10 @@ def execute(home, svc, job_file):
                 return {"verdict": "superseded", "exit_code": None, "timed_out": False,
                         "duration_seconds": 0, "log_tail": ""}
             log(f"validator starts ({'shared' if shared else 'throwaway'} cache)")
-            res = validator.run_validator(svc.docker, argv, t.container, minutes,
-                                          home.p("logs", f"{t.name}-{t.sha7}.log"))
+            res = start_container(home, svc, t, argv, minutes)
+    except Deferred as exc:
+        deferred = "busy" if str(exc) == "busy" else "resources"
+        log(f"deferred before the container started: {adapters.one_line(exc)[:200]}")
     except Exception as exc:
         log(f"run error: {type(exc).__name__}: {adapters.one_line(exc)[:300]}")
         res = {"verdict": "infra_error", "exit_code": None, "timed_out": False,
@@ -643,6 +762,8 @@ def execute(home, svc, job_file):
         safefs.remove_tree(cache)
         with contextlib.suppress(FileNotFoundError):
             Path(job_file).unlink()
+    if deferred:
+        return defer_run(home, svc, t, token, deferred, log)
     log(f"verdict {res['verdict']} (exit {res.get('exit_code')})")
     if not still_owner():
         # a newer run of this target took over: it posts and releases

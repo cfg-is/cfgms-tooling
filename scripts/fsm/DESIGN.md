@@ -309,14 +309,31 @@ a verdict, not only FSM slices:
   `error` verdict).
 - Verdict cache: `(base branch, merge base, tree, image id)` in
   `~/.cache/cfgms-validator/verdicts.json`; passes only.
-- Capacity: the host capacity gate, then at most `CFGMS_PR_VALIDATE_MAX`
+- Capacity: the host capacity gate (kind `review`: a validator may use the
+  shared review reserve), then at most `CFGMS_PR_VALIDATE_MAX`
   (default 1) live PR and base-branch runs. A live run is a running
   validator container or a live owner record (`owners/<target>.json`): a
   token, started within the lease TTL, and its pid alive, or no pid yet and
   started under 10 minutes ago. So a run counts before its container starts.
   `fsm/validatorowners.py` holds this rule for prvalidate and the preflight.
   The check, the lease and the owner record are one step under the host lock
-  `capacity.lock`.
+  `capacity.lock`. The detached run checks capacity again under the same
+  lock right before `docker run -d` and holds it until that returned; a
+  full recheck (or the lock held for 10 minutes) defers the run: no
+  verdict, the owner record and the lease are given back, and the head
+  record (`develop.json` for the base branch) says `deferred` with
+  `resources` or `busy`, so the preflight dispatches it again. The
+  attempt `start` counted is given back (`Home.give_back_attempt`): a
+  deferral is no attempt and does not use up the two error retries.
+  `start` counts its attempt with the read and the write under the heads
+  lock (`Home.count_attempt`), so a concurrent give-back is not lost. The
+  deferring run compares its owner token and gives back its attempt, its
+  owner record and its lease under the owners lock, which `start` holds
+  while it takes the lease and writes its owner record: a run taken over
+  never gives back the newer run's attempt or releases its lease. If that
+  lock cannot be had, nothing is given back and the lease's TTL reclaims it.
+  **Limit:** attempts are counted per head (`heads/<sha>.json`), not per
+  target, so the PR run and the base-branch run of one commit share a count.
 - Host locks are tried without blocking for `CFGMS_PRV_LOCK_WAIT_SECS`
   (default 20 s), then `VALIDATE_DEFERRED:busy`. Fetches inside the lock
   time out after 300 s (`fetch_failed`). The detached run waits up to an
@@ -503,8 +520,9 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   `dispatch --branch` are the one launch path for all modes. Before any side
   effect they apply, in order: the author gate (fix-pr, resolve-conflict,
   `--branch`), the capacity gate (as a `launch`, which leaves
-  `CFGMS_AGENT_REVIEW_RESERVE` slots, default 1, free for `review-pr` whenever
-  anything is running), the image staleness gate (refuse, exit 3,
+  `CFGMS_AGENT_REVIEW_RESERVE` slots, default 1, free for `review-pr` and the
+  slice and PR validators, which ask the `review` kind, whenever anything is
+  running), the image staleness gate (refuse, exit 3,
   when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this
   checkout's `devcontainer` tree; this path never rebuilds or retags the
   image, while review / interactive / investigator launches keep their

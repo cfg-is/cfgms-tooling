@@ -184,8 +184,10 @@ class Services:
                                     or str(scripts / "project-queue.sh"))
         self.helper = adapters.Helper(os.environ.get("CFGMS_FSM_PIPELINE_HELPER")
                                       or str(scripts / "pipeline-helper.sh"))
-        self.capacity = lambda: adapters.capacity_ok(
-            os.environ.get("CFGMS_FSM_AGENT_DISPATCH") or str(scripts / "agent-dispatch.sh"))
+        # kind "launch" (an owner or a story) or "review" (a validator)
+        self.capacity = lambda kind="launch": adapters.capacity_ok(
+            os.environ.get("CFGMS_FSM_AGENT_DISPATCH") or str(scripts / "agent-dispatch.sh"),
+            kind=kind)
         self.tooling_root = root
 
     def claude_token(self):
@@ -442,7 +444,7 @@ class Supervisor:
         tok, _why = self.svc.claude_token()
         if not tok and not os.path.isfile(self.svc.credentials_file()):
             raise Refused("creds", deferred=True, exit_code=EXIT_CREDS_DEFERRED)
-        ok, why = self.svc.capacity()
+        ok, why = self.svc.capacity("launch")
         if not ok:
             raise Refused(f"capacity:{why}"[:120], deferred=True)
         # the story spec comes from the project item, never from issue text

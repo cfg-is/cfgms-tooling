@@ -49,6 +49,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import stat
 import subprocess
 import sys
@@ -92,6 +93,9 @@ OWNER = "OWNER"
 TICK_SECS = float(os.environ.get("CFGMS_FSM_EPIC_TICK_SECS", "2"))
 LANDING_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_LANDING_POLL_SECS", "60"))
 CAPACITY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_RETRY_SECS", "30"))
+# A busy host capacity lock (another validator or review-pr is between its
+# capacity check and its container start) is tried again sooner.
+CAPACITY_LOCK_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS", "5"))
 #: How often a slice in NEEDS_OWNER(checks_failed) fetches the base branch to
 #: see whether it moved (check_base_moved). A fetch, so not at every poll.
 BASE_MOVED_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS", "600"))
@@ -470,6 +474,7 @@ class EpicSupervisor(sup.Supervisor):
         self._net_due = {}        # slice -> when a failed network step is tried again
         self._net_tries = {}
         self._capacity_due = 0.0
+        self._pending_clone = None  # a clone kept across lock-busy tries
         self._noted = set()
         self._stop = threading.Event()
 
@@ -688,7 +693,9 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused(f"claude_token_{why}", deferred=(why == "timeout"))
         if not tok and not os.path.isfile(self.svc.credentials_file()):
             raise sup.Refused("creds", deferred=True, exit_code=sup.EXIT_CREDS_DEFERRED)
-        ok, why = self.svc.capacity()
+        # the owner asks kind "launch": once it runs, the review reserve
+        # stays free for its validator (start_validation)
+        ok, why = self.svc.capacity("launch")
         if not ok:
             raise sup.Refused(f"capacity:{why}"[:120], deferred=True)
         # The spec comes from the project item. For an issue-backed item that
@@ -1277,22 +1284,88 @@ class EpicSupervisor(sup.Supervisor):
         image = validator.image_id(self.svc.docker)
         hit = cache.hit(base, develop, tree, image)
         if hit:
+            self._drop_pending_clone()
             self._validated(n, rnd, base, tree, hit, cache_hit=True)
             return
         now = time.time()
         if now < self._capacity_due:
             return
-        ok, why = self.svc.capacity()
+        # kind "review": the validator may use the shared review reserve,
+        # which the owners' "launch" gate leaves free. This early check runs
+        # without the host capacity lock: it only saves a clone build while
+        # the host is full. The check that admits the container is the
+        # recheck under the lock, right before `docker run -d`.
+        if not self._validator_capacity(n, rnd, now):
+            return
+        # A clone built for a try that found the lock busy is kept and used
+        # again while the slice, its round, its base, develop and its tree
+        # are the same; otherwise it is removed and a new one built.
+        key = [n, rnd, base, develop, tree]
+        pend = self._pending_clone
+        if pend and pend["key"] == key and Path(pend["vdir"]).is_dir():
+            seq, vdir = pend["seq"], Path(pend["vdir"])
+        else:
+            self._drop_pending_clone()
+            seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
+            vdir = self.run.p("validate", f"v{seq}")
+            validator.build_clone(self.repo, vdir / "repo", base, develop, tree,
+                                  publish.PUBLIC_URL, populate=self.tooling_populate(base),
+                                  base_branch=self.params["base_branch"])
+        # The host-wide capacity lock is held from the recheck until the
+        # validator container exists (or its start failed): a `review` is
+        # admitted at one free raw slot, and its container counts only once
+        # it exists, so without the lock two validators (or a validator and
+        # `review-pr` or the PR validator) could both pass at one free slot.
+        # The clone build and the tooling populate run before the lock, so
+        # the lock is held only for the recheck and `docker run -d`.
+        lock = validator.CapacityLock()
+        started = keep = False
+        try:
+            try:
+                got = lock.try_acquire()
+            except OSError as exc:
+                # the lock file cannot be opened or locked (EACCES, ELOOP,
+                # ENOSPC): treated as a busy lock, tried again later
+                self.log(f"slice {n}: capacity lock: {type(exc).__name__}: {str(exc)[:200]}")
+                got = False
+            if not got:
+                self._capacity_due = now + CAPACITY_LOCK_RETRY_SECS
+                self.note_once(("capacity_lock", n, rnd),
+                               info=f"slice {n}: validator waits for the host capacity lock")
+                keep = True
+            elif self._validator_capacity(n, rnd, now):
+                started = self._start_validator_container(lock, n, rnd, base, tree, develop,
+                                                          image, seq, vdir)
+        finally:
+            if not started:
+                lock.release()
+            if keep:
+                self._pending_clone = {"key": key, "seq": seq, "vdir": str(vdir)}
+            else:
+                self._pending_clone = None
+                if not started:
+                    shutil.rmtree(vdir, ignore_errors=True)
+
+    def _drop_pending_clone(self):
+        """Remove a clone kept from a try that found the lock busy."""
+        pend, self._pending_clone = self._pending_clone, None
+        if pend:
+            shutil.rmtree(pend["vdir"], ignore_errors=True)
+
+    def _validator_capacity(self, n, rnd, now):
+        """True when the host admits a validator (kind `review`); else the
+        next try waits CAPACITY_RETRY_SECS."""
+        ok, why = self.svc.capacity("review")
         if not ok:
             self._capacity_due = now + CAPACITY_RETRY_SECS
             self.note_once(("capacity", n, rnd), info=f"slice {n}: validator waits for capacity "
                                                        f"({str(why)[:100]})")
-            return
-        seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
-        vdir = self.run.p("validate", f"v{seq}")
-        validator.build_clone(self.repo, vdir / "repo", base, develop, tree, publish.PUBLIC_URL,
-                              populate=self.tooling_populate(base),
-                              base_branch=self.params["base_branch"])
+        return ok
+
+    def _start_validator_container(self, lock, n, rnd, base, tree, develop, image, seq, vdir):
+        """Start the validator thread, with the capacity lock held and the
+        clone built. True when it started: the thread releases the lock once
+        `docker run -d` has returned."""
         cache_dir = self.run.p("cache")
         safefs.ensure_plain_dir(cache_dir)
         for sub_ in ("go-build", "tmp"):
@@ -1309,16 +1382,20 @@ class EpicSupervisor(sup.Supervisor):
 
         def work():
             try:
-                job["result"] = validator.run_validator(self.svc.docker, argv, name, timeout, log_path)
+                job["result"] = validator.run_validator(self.svc.docker, argv, name, timeout, log_path,
+                                                        on_started=lock.release)
             except Exception as exc:       # never leave the loop waiting for a dead thread
                 job["result"] = {"verdict": "infra_error", "exit_code": None, "timed_out": False,
                                  "duration_seconds": 0, "log_tail": f"{type(exc).__name__}: {exc}"}
+            finally:
+                lock.release()
 
         job["thread"] = threading.Thread(target=work, name="fsm-validate", daemon=True)
         self.run.append("validate_start", slice=n, round=rnd, validate_seq=seq, validator=name,
                         base=base, tree=tree, develop=develop)
         self._val = job
         job["thread"].start()
+        return True
 
     def _validated(self, n, rnd, base, tree, rec, cache_hit=False):
         fields = {k: rec.get(k) for k in ("validator", "validate_seq", "duration_seconds")}

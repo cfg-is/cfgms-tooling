@@ -800,6 +800,23 @@ STUB
 cat > "$PR_ROOT/bin/docker" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == run ]]; then
+  # the capacity lock tests: is the host capacity lock held at docker run -d,
+  # and a docker run that fails. A short-lived child keeps the inherited fds
+  # (as the detached lease watcher does), so the lock is free after review-pr
+  # returned only if review-pr gave it back (flock -u), not merely because
+  # its process ended.
+  if [[ -n "${LOCK_PROBE:-}" ]]; then
+    python3 "$LOCK_PROBE" >> "$PR_ROOT/lock-at-run.txt"
+    # docker itself must not inherit the lock descriptor (a long-lived
+    # docker/podman/conmon child would keep the lock after a SIGKILL)
+    inherited=no
+    for fd in /proc/$$/fd/*; do
+      [[ "$(readlink "$fd" 2>/dev/null)" == */capacity.lock ]] && inherited=yes
+    done
+    echo "$inherited" >> "$PR_ROOT/lock-fd-at-run.txt"
+    sleep 4 </dev/null >/dev/null 2>&1 &
+  fi
+  [[ -n "${DOCKER_RUN_FAIL:-}" ]] && { echo "docker: no runtime"; exit 125; }
   printf '%s\n' "$@" > "$PR_ROOT/docker-args.txt"
   for a in "$@"; do
     [[ "$a" == *:/workspace:ro ]] && a="${a%:ro}"
@@ -922,6 +939,88 @@ assert_adv "slice container is labelled story=0" 'grep -qx "story=0" "$PR_ROOT/d
 NO_EPIC_ITEM=1 run_prompt_launch feature/epic-77-slice-2 slice-noitem
 assert_adv "slice of an epic with no project item is refused" 'grep -q "REVIEW_REFUSED:4242:no_project_item_for_epic_77" "$PR_ROOT/launch-slice-noitem.out"'
 assert_adv "slice of an epic with no project item starts no container" '[[ -s "$PR_ROOT/launch-slice-noitem.out" && ! -e "$PR_ROOT/docker-args.txt" ]]'
+
+echo
+echo "--- review-pr: the host capacity lock (Issue #140) ---"
+
+# The real review-pr path with the gate on, up to a stubbed docker run -d.
+# The early gate takes no lock; the lock is taken for the recheck right
+# before docker run -d and is free again after every exit.
+LOCK_HOME="$PR_ROOT/vhome"
+cat > "$PR_ROOT/lock-probe.py" <<PROBE
+import sys
+sys.path.insert(0, "${SCRIPT_DIR}/../fsm")
+import validator
+lock = validator.CapacityLock()
+print("FREE" if lock.try_acquire() else "HELD")
+lock.release()
+PROBE
+# a pipeline helper that probes the lock when the lease is taken (right after
+# the early gate, before the clone, fetch and prompt build)
+cat > "$PR_ROOT/bin/lease-lock-helper" <<'STUB'
+#!/usr/bin/env bash
+echo "$*" >> "$PR_ROOT/lease-calls.txt"
+case "$1" in
+  lease-acquire) python3 "$LOCK_PROBE" >> "$PR_ROOT/lock-at-lease.txt"; echo "ACQUIRED:$2" ;;
+  lease-release) sleep 4 </dev/null >/dev/null 2>&1 &  # keeps the inherited fds, as above
+                 echo "RELEASED:$2" ;;
+esac
+exit 0
+STUB
+chmod +x "$PR_ROOT/bin/lease-lock-helper"
+NCPU_LOCK="$(python3 -c 'import os; print(os.cpu_count() or 1)')"
+run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
+  local label="$1" running="$2"; shift 2
+  printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' "$(git -C "$PR_ROOT/origin" rev-parse feature/story-4242-agent)" > "$PR_ROOT/meta.json"
+  rm -f "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/lock-at-run.txt" "$PR_ROOT/lock-fd-at-run.txt" \
+    "$PR_ROOT/lock-at-lease.txt" "$PR_ROOT/lease-calls.txt"
+  env PR_ROOT="$PR_ROOT" GH_FIXTURE="$PR_ROOT/meta.json" \
+    PATH="$PR_ROOT/bin:$CONFLICT_STUB_DIR:$PATH" HOME="$PR_ROOT/home" \
+    CFGMS_TEST_COLLAB_PERM=admin CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" \
+    CFGMS_TEST_REPO_ROOT="$PR_ROOT/repo" CFGMS_ADVERSARIAL_REVIEW_GATE=off \
+    CFGMS_TEST_PIPELINE_HELPER="$PR_ROOT/bin/lease-lock-helper" \
+    CFGMS_AGENT_CAPACITY_GATE=on CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$running" \
+    CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0 \
+    CFGMS_AGENT_MEM_CEIL=1.0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0 \
+    CFGMS_VALIDATOR_HOME="$LOCK_HOME" CFGMS_CAPACITY_LOCK_WAIT_SECS=0 \
+    LOCK_PROBE="$PR_ROOT/lock-probe.py" "$@" \
+    "$DISPATCH" review-pr 4242 >"$PR_ROOT/launch-lock-$label.out" 2>&1 || true
+}
+lock_free_after() {  # the lock is free once review-pr returned
+  CFGMS_VALIDATOR_HOME="$LOCK_HOME" python3 "$PR_ROOT/lock-probe.py"
+}
+
+run_lock_launch ok 0
+assert_adv "lock: a review with a free slot is dispatched" 'grep -q "^REVIEW_DISPATCHED:4242:" "$PR_ROOT/launch-lock-ok.out"'
+assert_adv "lock: not held while the lease, clone and prompt are prepared" 'grep -qx FREE "$PR_ROOT/lock-at-lease.txt"'
+assert_adv "lock: held at docker run -d" 'grep -qx HELD "$PR_ROOT/lock-at-run.txt"'
+assert_adv "lock: docker run does not inherit the lock descriptor" '[[ "$(cat "$PR_ROOT/lock-fd-at-run.txt")" == no ]]'
+assert_adv "lock: free after a dispatched review" '[[ "$(lock_free_after)" == FREE ]]'
+
+run_lock_launch dockerfail 0 DOCKER_RUN_FAIL=1
+assert_adv "lock: a failed docker run is reported" 'grep -q "^LAUNCH_FAILED:" "$PR_ROOT/launch-lock-dockerfail.out"'
+assert_adv "lock: free after a failed docker run" '[[ "$(lock_free_after)" == FREE ]]'
+assert_adv "lock: the lease is released after a failed docker run" 'grep -qx "lease-release pr-4242" "$PR_ROOT/lease-calls.txt"'
+
+run_lock_launch full $(( 2 * NCPU_LOCK ))
+assert_adv "lock: a full host refuses the review early" 'grep -q "^REVIEW_REFUSED:4242:resources" "$PR_ROOT/launch-lock-full.out"'
+assert_adv "lock: an early refusal starts no container and takes no lease" '[[ ! -e "$PR_ROOT/docker-args.txt" && ! -e "$PR_ROOT/lease-calls.txt" ]]'
+assert_adv "lock: free after an early refusal" '[[ "$(lock_free_after)" == FREE ]]'
+
+# The lock is busy at the recheck (a validator starting its container): the
+# early gate passed, the recheck refuses; the lease is given back and the
+# clone removed. The holder releases it after review-pr returned.
+mkdir -p "$LOCK_HOME"
+exec {LOCK_HOLD_FD}>>"$LOCK_HOME/capacity.lock"
+flock -n "$LOCK_HOLD_FD"
+run_lock_launch busy 0
+flock -u "$LOCK_HOLD_FD"
+exec {LOCK_HOLD_FD}>&-
+assert_adv "lock: a busy lock at the recheck refuses the review" 'grep -q "^REVIEW_REFUSED:4242:resources (capacity lock busy)" "$PR_ROOT/launch-lock-busy.out"'
+assert_adv "lock: a recheck refusal starts no container" '[[ ! -e "$PR_ROOT/docker-args.txt" ]]'
+assert_adv "lock: a recheck refusal releases the lease" 'grep -qx "lease-release pr-4242" "$PR_ROOT/lease-calls.txt"'
+assert_adv "lock: a recheck refusal removes the clone" '[[ ! -e "$PR_ROOT/worktrees/review-pr-4242" ]]'
+assert_adv "lock: free after a recheck refusal" '[[ "$(lock_free_after)" == FREE ]]'
 
 echo
 echo "--- review-pr: an internal pull request with no story ---"
