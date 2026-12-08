@@ -702,7 +702,7 @@ SPLICE_EOF
       --label "epic" \
       --body-file "$body_file")
 
-    epic_num=$(echo "$epic_url" | grep -oP '\d+$')
+    epic_num=$(echo "$epic_url" | grep -oE '[0-9]+$')
     # Epics are internal pipeline anchors: tag `internal` and lock to external comment.
     # cap:* capability tags (descriptive) declare which product capability the epic
     # serves; stories inherit them at decomposition. See docs/product/roadmap.md.
@@ -825,7 +825,7 @@ SPLICE_EOF
       --title "$title" \
       --label "community" \
       --body-file "$body_file")
-    issue_num=$(echo "$issue_url" | grep -oP '\d+$')
+    issue_num=$(echo "$issue_url" | grep -oE '[0-9]+$')
     # Community issues stay public + unlocked by design — no lock, no internal label.
     echo "CREATED_COMMUNITY:${issue_num}:${issue_url}"
     ;;
