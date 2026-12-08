@@ -1,0 +1,14 @@
+{
+ "base": {
+  "ref": "develop"
+ },
+ "draft": false,
+ "head": {
+  "ref": "feature/epic-6725-slice-1",
+  "sha": "526c5242dd33dbad97d7518da2c53a7b9c7e3373"
+ },
+ "number": 6883,
+ "state": "open",
+ "title": "sqlitefile: Prepare resolves a file: name the way SQLite does; fleet DNA opens the bare path (Issue #6725)",
+ "updated_at": "2026-12-08T13:14:37Z"
+}

@@ -58,6 +58,9 @@ GATE_6876 = 147276665689        # Build Gate, PR 6876
 MAC_6870 = 147226635675         # macOS cmd/steward shard 3 timeout, PR 6870
 GATE_6870 = 147231775752        # Build Gate, PR 6870
 WIN_TEST = "TestDispatcher_PinnedPrivilegeLookupFailure_IsRetriedNotEnded"
+REST_6883 = 147441773413        # unit-tests-rest, PR 6883 (run 48056032739): SQLITE_BUSY in grant_lifecycle_test.go
+REST_6882 = 147437875986        # unit-tests-rest, PR 6882: another test of that file, same SQLITE_BUSY
+GRANT_FILE = "features/controller/dispatcher/grant_lifecycle_test.go"
 
 
 class ParseRecordedLogs(unittest.TestCase):
@@ -139,14 +142,14 @@ class ParseLines(unittest.TestCase):
             self.assertNotIn("\r", ln)
 
     def test_long_lines_are_capped_and_control_characters_removed(self):
-        f = prf.parse_log(["--- FAIL: TestA (0.00s)\n", "    " + "x\x07‮" * 1000 + "\n"])
+        f = prf.parse_log(["--- FAIL: TestA (0.00s)\n", "    " + "x\x07\u202e" * 1000 + "\n"])
         d = f.tests[0]["details"][0]
         self.assertLessEqual(len(d), prf.LINE_CAP)
         self.assertNotIn("\x07", d)
-        self.assertNotIn("‮", d)
+        self.assertNotIn("\u202e", d)
 
     def test_unprintable_test_names_are_counted_not_reported(self):
-        f = prf.parse_log(["--- FAIL: Test‮evil (0.00s)\n", "--- FAIL: TestOk/sub_case#01 (0.10s)\n"])
+        f = prf.parse_log(["--- FAIL: Test\u202eevil (0.00s)\n", "--- FAIL: TestOk/sub_case#01 (0.10s)\n"])
         self.assertEqual([t["name"] for t in f.tests], ["TestOk/sub_case#01"])
         self.assertEqual(f.unsafe_tests, 1)
         self.assertEqual(f.top_tests(), ["TestOk"])
@@ -172,6 +175,37 @@ class ParseLines(unittest.TestCase):
         f = prf.parse_log(["pkg/a/b.go:10:2: undefined: Foo\n",
                            "/home/runner/go/pkg/mod/x/y.go:1:1: warning: z\n"])
         self.assertEqual(f.files, ["pkg/a/b.go"])
+
+    def test_c1_controls_and_line_separators_are_removed(self):
+        s = prf.sanitize("a\x9b31mb\u2028c\u2029d\x85e")
+        self.assertEqual(s, "a31mbcde")
+
+    def test_unsafe_paths_and_panic_functions_are_dropped_and_counted(self):
+        f = prf.parse_log([
+            "FAIL\tgithub.com/cfgis/cfgms/pkg/\x1b[2Jevil\t0.1s\n",
+            "panic: boom\n",
+            "github.com/cfgis/cfgms/pkg/z.\u00c9vil(0x1)\n",
+            "\t/home/runner/work/cfgms/cfgms/pkg/z/z.go:3 +0x1\n",
+            "github.com/cfgis/cfgms/pkg/z.Other(0x1)\n",
+            "\t/home/runner/work/cfgms/cfgms/pkg/z/\u202ez.go:5 +0x1\n",
+            "github.com/cfgis/cfgms/pkg/z.Good(0x1)\n",
+            "\t/home/runner/work/cfgms/cfgms/pkg/z/z.go:9 +0x1\n",
+        ])
+        self.assertEqual(f.packages, [])
+        self.assertEqual(f.files, ["pkg/z/z.go"])
+        self.assertEqual(f.unsafe_paths, 2)
+        self.assertEqual(f.unsafe_funcs, 1)
+        self.assertEqual(f.panic_func(), "pkg/z.Good")
+
+    def test_created_by_frame_names_the_starting_function(self):
+        f = parse(PANIC_6844)
+        self.assertEqual(f.unsafe_funcs, 0)
+        self.assertIn("features/controller/api.(*grantFireStarter).StartRun", [fr["func"] for fr in f.panics[0]["frames"]])
+
+    def test_gate_finding_without_a_column_names_its_file(self):
+        f = prf.parse_log(["features/x/y.go:12: rule 2: function too complex\n"])
+        self.assertEqual(f.files, ["features/x/y.go"])
+        self.assertTrue(f.has_signal())
 
     def test_excerpt_is_capped(self):
         f = prf.parse_log(["##[error]line %d\n" % i for i in range(500)])
@@ -209,9 +243,15 @@ class InDiff(unittest.TestCase):
         hunk = {"filename": "pkg/q/q_test.go", "patch": "@@ -1,3 +1,4 @@ func TestNew(t *testing.T) {\n+\tx := 1\n"}
         added = {"filename": "pkg/q/r_test.go", "patch": "@@ -0,0 +1,3 @@\n+func TestNew(t *testing.T) {\n+}\n"}
         context_only = {"filename": "pkg/q/s_test.go", "patch": "@@ -1,3 +1,4 @@\n func TestNew(t *testing.T) {\n+\tx := 1\n"}
-        self.assertEqual(prf.in_diff(f, [hunk])["level"], "file")
-        self.assertEqual(prf.in_diff(f, [added])["level"], "file")
-        self.assertEqual(prf.in_diff(f, [context_only])["level"], "none")
+        # pkg/q is not the failed package (pkg/z): a test of the same name there is another test
+        self.assertEqual(prf.in_diff(f, [hunk])["level"], "none")
+        moved = [dict(x, filename=x["filename"].replace("pkg/q/", "pkg/z/")) for x in (hunk, added, context_only)]
+        self.assertEqual(prf.in_diff(f, [moved[0]])["level"], "file")
+        self.assertEqual(prf.in_diff(f, [moved[1]])["level"], "file")
+        self.assertEqual(prf.in_diff(f, [moved[2]])["level"], "package")
+        # only _test.go files hold tests
+        not_test = dict(moved[1], filename="pkg/z/r.go")
+        self.assertEqual(prf.in_diff(f, [not_test])["level"], "package")
 
     def test_bare_test_file_reference_resolves_to_the_failed_package(self):
         f = prf.parse_log(["--- FAIL: TestA (0.00s)\n", "    a_test.go:9: bad\n",
@@ -239,6 +279,29 @@ class SameFailure(unittest.TestCase):
 
     def test_both_budget_timeouts(self):
         self.assertEqual(prf.same_failure(parse(MAC_6870), parse(MAC_6870)), ("same_timeout", []))
+
+    def test_two_tests_of_one_file_hit_the_same_flake(self):
+        # 6883 and 6882 failed different tests of grant_lifecycle_test.go, both on
+        # "database is locked (5) (SQLITE_BUSY)": a weak match, not job_only
+        a, b = parse(REST_6883), parse(REST_6882)
+        self.assertEqual(a.top_tests(), ["TestGrantLifecycle_ResendNeverRevivesOrStretchesTheGrant"])
+        self.assertEqual(b.top_tests(), ["TestGrantLifecycle_CompletionEndsOnlyTheDevicesGrant"])
+        self.assertEqual(prf.same_failure(a, b), ("same_file", [GRANT_FILE]))
+        self.assertEqual(a.first_errors,
+                         ["create execution grant: run store create grant: database is locked (#) (sqlite_busy)"])
+
+    def test_same_error_text(self):
+        a = prf.parse_log(["--- FAIL: TestA (0.00s)\n", "        Error:      Received unexpected error:\n",
+                           "                    open db: database is locked (5) (SQLITE_BUSY)\n"])
+        b = prf.parse_log(["--- FAIL: TestB (0.00s)\n", "        Error:      Received unexpected error:\n",
+                           "                    open db: database is locked (6) (SQLITE_BUSY)\n"])
+        self.assertEqual(prf.same_failure(a, b)[0], "same_error")
+
+    def test_generic_error_text_is_not_a_match(self):
+        a = prf.parse_log(["--- FAIL: TestA (0.00s)\n", "        Error:      Not equal:\n", "            expected: 1\n"])
+        b = prf.parse_log(["--- FAIL: TestB (0.00s)\n", "        Error:      Not equal:\n", "            expected: 2\n"])
+        self.assertEqual(a.first_errors, [])
+        self.assertEqual(prf.same_failure(a, b)[0], "job_only")
 
 
 def ref(match):
@@ -274,6 +337,23 @@ class Classify(unittest.TestCase):
     def test_job_only_matches_are_not_evidence(self):
         for refs in ([ref("job_only")], [ref("log_unreadable")], [ref("not_compared")]):
             self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, refs, refs)[0], prf.UNKNOWN)
+
+    def test_weak_match_counts_only_after_the_diff_check(self):
+        f = parse(REST_6883)
+        for weak in ("same_file", "same_error"):
+            self.assertEqual(prf.classify_leg(f, self.none, [], [ref(weak)])[0], prf.LIKELY_DEVELOP_DEFECT)
+            self.assertEqual(prf.classify_leg(f, self.none, [ref(weak)], [])[0], prf.LIKELY_DEVELOP_DEFECT)
+            self.assertEqual(prf.classify_leg(f, self.file, [ref(weak)], [ref(weak)])[0], prf.IN_SLICE)
+
+    def test_job_time_limit_with_the_package_in_the_diff_is_unknown(self):
+        f = prf.parse_log(["FAIL\tgithub.com/cfgis/cfgms/pkg/x\t1.0s\n",
+                           "##[error]The job running on runner X has exceeded the maximum execution time of 15 minutes.\n"])
+        c, reason = prf.classify_leg(f, self.package, [], [])
+        self.assertEqual(c, prf.UNKNOWN)
+        self.assertIn("time limit", reason)
+        self.assertEqual(prf.classify_leg(f, self.none, [], [])[0], prf.TIMEOUT_BUDGET)
+        # a Go test-binary timeout with no long test is the shard budget, diff or not
+        self.assertEqual(prf.classify_leg(parse(MAC_6870), self.package, [], [])[0], prf.TIMEOUT_BUDGET)
 
     def test_package_only_is_unknown(self):
         c, reason = prf.classify_leg(parse(PANIC_6844), self.package, [], [])
@@ -392,6 +472,35 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("  shard_budget: macos-cmd-steward-3 sum=359.5s budget=300s (over)", out)
         self.assertIn("AGGREGATE:147231775752:run=47992056463:required=yes:legs=147226635675:name=Build Gate", out)
         self.assertTrue(out.rstrip().endswith("CLASSIFICATION:6870:TIMEOUT_BUDGET"), out)
+        # --head: the diff is the compare of the base with that head, not the PR's current files
+        self.assertIn("note: diff: compare develop...6e2697d47a26 (the head given with --head)", out)
+        self.assertIn(["api", "repos/cfg-is/cfgms/compare/develop...6e2697d47a26dc6647d8608a1e3f2af56204159e"], calls)
+        self.assertFalse(any("/pulls/6870/files" in c[1] for c in calls))
+        self.assert_read_only(calls)
+
+    def test_shared_flake_6883_found_through_rerun_records(self):
+        # PR 6883's unit-tests-rest failed a SQLITE_BUSY test. Other open PRs failed
+        # the same test (#6887, #6888) and another test of the same file (#6882);
+        # their later re-runs passed, so only filter=all still shows those failures.
+        r, calls = self.run_cmd("pr6883", "--json", "--head", "c9ee766796736f2bdce89148414c1a429929b039", "6883")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        rep = json.loads(r.stdout)
+        leg = [j for j in rep["legs"] if j["job_id"] == REST_6883][0]
+        self.assertEqual(leg["class"], "LIKELY_DEVELOP_DEFECT")
+        self.assertEqual(leg["diff"]["level"], "none")
+        by_pr = {x["pr"]: x for x in leg["pr_refs"]}
+        self.assertEqual(by_pr[6882]["match"], "same_file")
+        self.assertEqual(by_pr[6882]["common"], [GRANT_FILE])
+        self.assertEqual(by_pr[6882]["job_id"], REST_6882)
+        self.assertEqual(by_pr[6887]["match"], "same_test")
+        self.assertEqual(leg["prs_failed"], 0)
+        # each open PR head's check runs are read once per report, with filter=all
+        reads = [c[1] for c in calls if "/check-runs?filter=all" in c[1]]
+        self.assertTrue(reads)
+        self.assertEqual(len(reads), len(set(reads)))
+        self.assertFalse(any("check_name=" in c[1] for c in calls))
+        # the other failed leg (a Windows API test) keeps the PR class at UNKNOWN
+        self.assertEqual(rep["classification"], "UNKNOWN")
         self.assert_read_only(calls)
 
     def test_green_head(self):
@@ -436,6 +545,55 @@ class EndToEnd(unittest.TestCase):
         self.assertIn("pr-failure <PR_NUM>", r.stdout)
 
 
+class Steps:
+    """Answers given one per call, in order (the last one repeats)."""
+
+    def __init__(self, *steps):
+        self.steps = list(steps)
+
+    def next(self):
+        return self.steps.pop(0) if len(self.steps) > 1 else self.steps[0]
+
+
+class GhLogStream(unittest.TestCase):
+    """Gh.lines with a gh that stops early: the read is reported as partial."""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="pr-failure-gh-")
+        with open(os.path.join(self.tmp, "gh"), "w") as f:
+            f.write('#!/usr/bin/env bash\nprintf -- "--- FAIL: TestX (0.00s)\\n"\nexit "${FAKE_EXIT:-0}"\n')
+        os.chmod(os.path.join(self.tmp, "gh"), 0o755)
+        self.old_path = os.environ.get("PATH", "")
+        os.environ["PATH"] = self.tmp + os.pathsep + self.old_path
+
+    def tearDown(self):
+        os.environ["PATH"] = self.old_path
+        os.environ.pop("FAKE_EXIT", None)
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_non_zero_exit_after_output_is_partial(self):
+        os.environ["FAKE_EXIT"] = "3"
+        status = {}
+        lines = list(prf.Gh().lines("repos/o/cfgms/actions/jobs/1/logs", status))
+        self.assertEqual(lines, ["--- FAIL: TestX (0.00s)\n"])
+        self.assertEqual(status, {"partial": "log read ended with exit 3 after 24 bytes"})
+
+    def test_clean_read(self):
+        status = {}
+        self.assertEqual(len(list(prf.Gh().lines("x/logs", status))), 1)
+        self.assertEqual(status, {})
+
+    def test_read_cap(self):
+        old = prf.LOG_BYTES_CAP
+        prf.LOG_BYTES_CAP = 5
+        try:
+            status = {}
+            self.assertEqual(list(prf.Gh().lines("x/logs", status)), [])
+            self.assertEqual(status, {"truncated": "log read stopped at the 5-byte cap"})
+        finally:
+            prf.LOG_BYTES_CAP = old
+
+
 class ReadErrors(unittest.TestCase):
     """Reads that fail after the head is known are noted, not fatal."""
 
@@ -443,15 +601,107 @@ class ReadErrors(unittest.TestCase):
         def __init__(self, answers, logs):
             self.answers, self.logs = answers, logs
 
-        def json(self, endpoint):
-            if endpoint in self.answers:
-                return self.answers[endpoint]
-            raise prf.GhError("HTTP 404")
+        """Answers by endpoint. An answer that is a list of steps is played in
+        order, one step per call; a GhError step is raised."""
 
-        def lines(self, endpoint):
+        def __init__(self, answers, logs, log_status=None):
+            self.answers, self.logs, self.log_status = answers, logs, log_status or {}
+            self.calls = []
+
+        def json(self, endpoint):
+            self.calls.append(endpoint)
+            a = self.answers.get(endpoint)
+            if isinstance(a, Steps):
+                a = a.next()
+            if isinstance(a, prf.GhError):
+                raise a
+            if a is None:
+                raise prf.GhError("HTTP 404")
+            return a
+
+        def lines(self, endpoint, status=None):
             if endpoint not in self.logs:
                 raise prf.GhError("HTTP 404")
+            if status is not None:
+                status.update(self.log_status.get(endpoint, {}))
             return iter(self.logs[endpoint])
+
+    R = "repos/o/cfgms/"
+    SHA = "c" * 40
+
+    def checks(self, *runs):
+        return {self.R + "commits/%s/check-runs?per_page=100&page=1" % self.SHA: {"check_runs": list(runs)}}
+
+    @staticmethod
+    def check_run(job, name, run_id, conclusion="failure"):
+        return {"id": job, "name": name, "status": "completed", "conclusion": conclusion,
+                "details_url": "https://github.com/o/cfgms/actions/runs/%d/job/%d" % (run_id, job),
+                "app": {"slug": "github-actions"}}
+
+    def base(self):
+        a = {self.R + "pulls/5": {"number": 5, "state": "open", "head": {"sha": self.SHA}, "base": {"ref": "develop"}},
+             self.R + "pulls/5/files?per_page=100&page=1": [],
+             self.R + "rules/branches/develop": [],
+             self.R + "pulls?state=open&base=develop&per_page=30&sort=updated&direction=desc": []}
+        return a
+
+    def test_a_job_with_no_signal_next_to_a_failing_leg_is_a_leg_unless_it_is_a_gate(self):
+        a = self.base()
+        a.update(self.checks(self.check_run(21, "complexity-gate", 9), self.check_run(22, "unit-tests-rest", 9),
+                             self.check_run(23, "unit-tests", 9)))
+        logs = {
+            self.R + "actions/jobs/21/logs": ["##[error]complexity rose in one function\n"],
+            self.R + "actions/jobs/22/logs": ["--- FAIL: TestFlake (0.01s)\n"],
+            self.R + "actions/jobs/23/logs": ["##[error]one or more unit-tests groups did not succeed\n"],
+        }
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        self.assertEqual(sorted(j["raw_name"] for j in rep["legs"]), ["complexity-gate", "unit-tests-rest"])
+        self.assertEqual([(j["raw_name"], j["legs"]) for j in rep["aggregates"]], [("unit-tests", [21, 22])])
+        gate = [j for j in rep["legs"] if j["raw_name"] == "complexity-gate"][0]
+        self.assertEqual(gate["class"], prf.UNKNOWN)
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+
+    def test_a_403_is_retried_once(self):
+        a = self.base()
+        a[self.R + "pulls/5"] = Steps(prf.GhError("HTTP 403: rate limit exceeded"), a[self.R + "pulls/5"])
+        a.update(self.checks())
+        gh = self.Gh(a, {})
+        rep = prf.Report(gh, "o/cfgms", "develop", 5, retry_sleep=0).build()
+        self.assertEqual(rep["failed"], 0)
+        self.assertEqual(gh.calls.count(self.R + "pulls/5"), 2)
+
+    def test_a_404_is_not_retried(self):
+        gh = self.Gh({}, {})
+        with self.assertRaises(prf.ReportFailed):
+            prf.Report(gh, "o/cfgms", "develop", 5, retry_sleep=0).build()
+        self.assertEqual(gh.calls, [self.R + "pulls/5"])
+
+    def test_failed_open_pr_reads_are_counted_not_claimed(self):
+        a = self.base()
+        a.update(self.checks(self.check_run(31, "leg", 9)))
+        a[self.R + "actions/runs/9"] = {"id": 9, "workflow_id": 4}
+        a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"] = {"workflow_runs": []}
+        a[self.R + "actions/workflows/4/runs?branch=develop&event=push&status=failure&per_page=5"] = {"workflow_runs": []}
+        a[self.R + "pulls?state=open&base=develop&per_page=30&sort=updated&direction=desc"] = [
+            {"number": 7, "head": {"sha": "d" * 40}}, {"number": 8, "head": {"sha": "e" * 40}}]
+        a[self.R + "commits/%s/check-runs?filter=all&per_page=100&page=1" % ("d" * 40)] = {"check_runs": []}
+        a[self.R + "commits/%s/check-runs?filter=all&per_page=100&page=1" % ("e" * 40)] = Steps(
+            prf.GhError("HTTP 429"), prf.GhError("HTTP 429"))
+        logs = {self.R + "actions/jobs/31/logs": ["--- FAIL: TestX (0.00s)\n"]}
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        leg = rep["legs"][0]
+        self.assertEqual((leg["prs_checked"], leg["prs_failed"]), (1, 1))
+        text = prf.render_text(rep)
+        self.assertIn("other_open_prs: 0 with this job failed, of 1 pull request heads read (1 reads failed)", text)
+        self.assertIn("note: 1 reads failed while looking for the same failure elsewhere", text)
+
+    def test_a_partial_log_read_is_noted(self):
+        a = self.base()
+        a.update(self.checks(self.check_run(41, "leg", 9)))
+        logs = {self.R + "actions/jobs/41/logs": ["--- FAIL: TestX (0.00s)\n"]}
+        status = {self.R + "actions/jobs/41/logs": {"partial": "log read ended with exit 1 after 24 bytes"}}
+        rep = prf.Report(self.Gh(a, logs, status), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        self.assertIn("  log: partial (log read ended with exit 1 after 24 bytes)", prf.render_text(rep))
 
     def test_unreadable_log_and_lists(self):
         R = "repos/o/cfgms/"
