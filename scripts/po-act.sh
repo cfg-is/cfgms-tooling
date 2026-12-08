@@ -134,14 +134,15 @@
 #   merge-queue                     Emit current queue state as JSON
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
-#   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
+#   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--expect-run <id>]
 #                                   Close out the epic audit of the epic's last owner run on this
 #                                   host (found here; refused while a run of it is not ended or its
 #                                   lease is held, or when the last run did not end in REPORT).
-#                                   COMPLETE: close the epic if open, item Done, marker comment.
+#                                   COMPLETE: item Done, then close the epic if open, marker comment.
 #                                   INCOMPLETE: item Blocked, block comment naming the run, marker +
 #                                   the gap lines of --gaps-file. Comments are REST; the marker is
-#                                   last. Repeat safe. One line per step, last AUDIT_CLOSED:<N>:
+#                                   last; with the marker there, no status is written again. Repeat
+#                                   safe. One line per step, last AUDIT_CLOSED:<N>:
 #                                   <verdict>:run=<id> (or AUDIT_CLOSED_ALREADY: nothing new),
 #                                   AUDIT_CLOSE_FAILED:<N>:<step>:<why> (exit 1, 75 rate limited),
 #                                   AUDIT_CLOSE_REFUSED:... (exit 2 usage, 3). Records a step only
@@ -3070,7 +3071,7 @@ except OSError as e:
     ;;
 
   audit-close)
-    # Usage: po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
+    # Usage: po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--expect-run <id>]
     # (cfgms-tooling #150; the logic and the result lines are in audit_close.py)
     AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PROJECT_QUEUE="$PROJECT_QUEUE" \
       AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \

@@ -3,6 +3,7 @@
 audit_close.py: the closeout of one epic audit (cfgms-tooling issue #150).
 
   po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
+                         [--expect-run <run id>]
 
 po-act.sh runs this file. The /orc main session calls it after the
 `epic-completion-audit` workflow, in place of the 3 to 5 commands of cfgms
@@ -15,13 +16,18 @@ out, the newest by `created`). Refused (exit 3) when a run of the epic is
 not ended (`run_live:<run>:<status>`), when an unexpired `epic-<N>` lease is
 held (`run_live:lease:<holder>`; `pipeline-helper.sh lease-status`), when no
 run ended (`no_ended_run`), and when the last run did not end in REPORT
-(`last_run_not_report:<run>:<state>`).
+(`last_run_not_report:<run>:<state>`). --expect-run: refused when the run
+found is another (`run_mismatch:<found>`). A lease-status answer that is not a
+FREE: or HELD: line for the key stops: AUDIT_CLOSE_FAILED:<N>:lease:error
+(exit 1).
 
 The steps, in this order. The marker goes last: a marker on the epic means
 that every step before it was done, so the preflight never drops an epic from
-`epics_audit_due` while a step is missing.
-  COMPLETE    close the epic when it is open (REST PATCH, state_reason
-              completed), set the item to Done, post the marker.
+`epics_audit_due` while a step is missing. For COMPLETE the epic is closed
+after the status write: `epics_audit_due` lists open epics only, so a closed
+epic whose status write failed would never be listed again.
+  COMPLETE    set the item to Done, close the epic when it is open (REST
+              PATCH, state_reason completed), post the marker.
   INCOMPLETE  refuse a closed epic (`epic_closed`), set the item to Blocked,
               post the block comment (the text of `po-act.sh block`, naming
               the run), post the marker followed by the lines of --gaps-file.
@@ -30,31 +36,38 @@ The item: the run's item id (run.json `item_id`), else `project-queue.sh
 add-issue <N>`. The status write is the only GraphQL step. Every issue read,
 comment and close is REST (`gh api`), so a spent GraphQL limit does not stop
 the comments. A rate-limited step reads the reset (`gh api rate_limit`, which
-counts against no limit), waits for it when it is at most
-CFGMS_AUDIT_CLOSE_MAX_WAIT_SECS away (default 120) and runs once more; else it
-stops: AUDIT_CLOSE_FAILED:<N>:<step>:rate_limited reset=<UTC> (exit 75).
-Another failure: AUDIT_CLOSE_FAILED:<N>:<step>:error (exit 1). Steps:
-issue_read, comments_read, epic_close, item, status, block_comment, marker.
+counts against no limit): the latest reset of the limits that are spent
+(remaining 0). When none is spent (a secondary limit), the wait is the
+retry-after seconds of the error text, else 60 seconds. It waits when that is
+at most CFGMS_AUDIT_CLOSE_MAX_WAIT_SECS away (default 120) and runs once more;
+else it stops: AUDIT_CLOSE_FAILED:<N>:<step>:rate_limited reset=<UTC> (exit 75).
+Another failure: AUDIT_CLOSE_FAILED:<N>:<step>:error (exit 1). Steps: lease,
+issue_read, comments_read, item, status, epic_close, block_comment, marker.
 
 Repeat safe: the comments of the epic are read first (REST, every page). A
 trusted marker (author association OWNER, MEMBER or COLLABORATOR, the rule of
 the preflight) for this run with this verdict, or a trusted block comment
 naming this run, is not posted again. A trusted marker for this run with the
-other verdict refuses (`audited_as:<verdict>`). The status write runs on each
-call (it is idempotent). The last line is AUDIT_CLOSED:<N>:<verdict>:run=<id>
+other verdict refuses (`audited_as:<verdict>`). When the marker is there, the
+item status is not written (AUDIT_STATUS_KEPT): a person may have moved the
+item since, and a replay must not undo that. The last line is AUDIT_CLOSED:<N>:<verdict>:run=<id>
 when the call posted or closed something, else
 AUDIT_CLOSED_ALREADY:<N>:<verdict>:run=<id>.
 
 Each step prints one line: AUDIT_EPIC_CLOSED:<N> | AUDIT_EPIC_ALREADY_CLOSED:<N>,
-AUDIT_STATUS_SET:<N>:<status>, AUDIT_BLOCK_POSTED:<N> | AUDIT_BLOCK_EXISTS:<N>,
+AUDIT_STATUS_SET:<N>:<status> | AUDIT_STATUS_KEPT:<N>:marker_exists,
+AUDIT_BLOCK_POSTED:<N> | AUDIT_BLOCK_EXISTS:<N>,
 AUDIT_MARKER_POSTED:<N>:<verdict>:run=<id> | AUDIT_MARKER_EXISTS:<N>:<verdict>:run=<id>.
 
 Refusals: AUDIT_CLOSE_REFUSED:usage, :<N>:verdict_required,
 :<N>:complete_takes_no_gaps_file, :<N>:incomplete_needs_gaps_file (exit 2);
 :<N>:gaps_file_missing | gaps_file_not_regular | gaps_file_too_large |
-gaps_file_not_utf8 | gaps_file_empty | gaps_file_has_marker | autonomous
-(CFGMS_AUTONOMOUS set, not empty/0/false/no) and the run refusals above
-(exit 3).
+gaps_file_not_utf8 | gaps_file_control_chars (NUL or a C0 control other than
+tab and newline) | gaps_file_empty | gaps_file_has_marker |
+gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES in
+pipeline-helper.sh; the gap text goes into a public comment) |
+gaps_secret_rules_unreadable | autonomous (CFGMS_AUTONOMOUS set, not
+empty/0/false/no) and the run refusals above (exit 3).
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
 AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR.
@@ -87,6 +100,11 @@ GAPS_MAX_BYTES = 16 * 1024
 COMMENT_PAGES_MAX = 50
 PER_PAGE = 100
 CALL_TIMEOUT = 60
+SECONDARY_BACKOFF_SECS = 60
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+RETRY_AFTER_RE = re.compile(r"retry-after:?\s*(\d+)", re.I)
+# The credential shapes are read from pipeline-helper.sh (used, not copied).
+SECRET_RULES_SOURCE = HERE / "pipeline-helper.sh"
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
 
@@ -124,16 +142,20 @@ def parse_args(argv):
     if not argv or not re.fullmatch(r"[1-9][0-9]{0,9}", argv[0]):
         refuse(None, "usage", EXIT_USAGE)
     n = int(argv[0])
-    verdict, gaps = None, None
+    verdict, gaps, expect = None, None, None
     rest = argv[1:]
     while rest:
         flag = rest[0]
-        if flag not in ("--verdict", "--gaps-file") or len(rest) < 2:
+        if flag not in ("--verdict", "--gaps-file", "--expect-run") or len(rest) < 2:
             refuse(None, "usage", EXIT_USAGE)
         if flag == "--verdict":
             verdict = rest[1]
-        else:
+        elif flag == "--gaps-file":
             gaps = rest[1]
+        else:
+            expect = rest[1]
+            if not RUN_ID_RE.match(expect):
+                refuse(None, "usage", EXIT_USAGE)
         rest = rest[2:]
     if verdict not in VERDICTS:
         refuse(n, "verdict_required", EXIT_USAGE)
@@ -141,7 +163,34 @@ def parse_args(argv):
         refuse(n, "complete_takes_no_gaps_file", EXIT_USAGE)
     if verdict == "INCOMPLETE" and gaps is None:
         refuse(n, "incomplete_needs_gaps_file", EXIT_USAGE)
-    return n, verdict, gaps
+    return n, verdict, gaps, expect
+
+
+def secret_rules():
+    """[(name, compiled regex)] of STRICT_SECRET_RULES in pipeline-helper.sh
+    (`'<name>|<flags>|<extended regex>'`, flag i: any case). Empty when the
+    list cannot be read: the caller then refuses (fail closed)."""
+    try:
+        text = SECRET_RULES_SOURCE.read_text(encoding="utf-8")
+    except OSError:
+        return []
+    m = re.search(r"^STRICT_SECRET_RULES=\(\n(.*?)^\)", text, re.M | re.S)
+    if not m:
+        return []
+    rules = []
+    for line in m.group(1).splitlines():
+        line = line.strip()
+        if not (len(line) > 2 and line.startswith("'") and line.endswith("'")):
+            continue
+        parts = line[1:-1].split("|", 2)
+        if len(parts) != 3:
+            return []
+        name, flags, regex = parts
+        try:
+            rules.append((name, re.compile(regex, re.I if "i" in flags else 0)))
+        except re.error:
+            return []
+    return rules
 
 
 def read_gaps(n, path):
@@ -149,7 +198,8 @@ def read_gaps(n, path):
     least one line that is not white space, and no audit marker (a marker in
     the gaps would count for its run in the preflight)."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: a FIFO at the path cannot hang the open
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
         refuse(n, "gaps_file_missing")
     except OSError:
@@ -166,10 +216,18 @@ def read_gaps(n, path):
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         refuse(n, "gaps_file_not_utf8")
+    if any(ord(c) < 0x20 and c not in "\t\n" for c in text):
+        refuse(n, "gaps_file_control_chars")
     if not text.strip():
         refuse(n, "gaps_file_empty")
     if "cfgms-owner-epic-audit" in text:
         refuse(n, "gaps_file_has_marker")
+    rules = secret_rules()
+    if not rules:
+        refuse(n, "gaps_secret_rules_unreadable")
+    for name, regex in rules:
+        if regex.search(text):
+            refuse(n, "gaps_file_secret:%s" % name)
     return text if text.endswith("\n") else text + "\n"
 
 
@@ -188,15 +246,24 @@ def epic_runs(runs, n):
     return out
 
 
-def find_run(n, helper):
+def find_run(n, helper, expect=None):
     runs = epic_runs(runindex.list_runs(), n)
     for r in runs:
         if r.get("status") in runindex.UNFINISHED:
             refuse(n, "run_live:%s:%s" % (r.get("run_id"), r.get("status")))
-    lease = helper_out(helper, "lease-status", "epic-%d" % n)
+    key = "epic-%d" % n
+    lease = helper_out(helper, "lease-status", key)
     parts = lease.split(":")
-    if parts[0] == "HELD" and len(parts) >= 5 and parts[-1] != "expired=true":
-        refuse(n, "run_live:lease:%s" % parts[2])
+    if lease == "FREE:" + key:
+        pass
+    elif (len(parts) == 5 and parts[0] == "HELD" and parts[1] == key
+          and parts[4] in ("expired=true", "expired=false")):
+        if parts[4] == "expired=false":
+            refuse(n, "run_live:lease:%s" % parts[2])
+    else:
+        # empty, timed out, crashed or another shape: not known to be free
+        print("AUDIT_CLOSE_FAILED:%d:lease:error" % n)
+        sys.exit(EXIT_FAILED)
     # owner_run_rows of the preflight: a finished run that never passed its
     # gates had no owner and is not the run an audit covers
     owned = [r for r in runs if r.get("gates_passed")]
@@ -205,6 +272,8 @@ def find_run(n, helper):
     last = sorted(owned, key=lambda r: r.get("created") or 0)[-1]
     if not (last.get("status") == "done" and last.get("state") == "REPORT"):
         refuse(n, "last_run_not_report:%s:%s" % (last.get("run_id"), last.get("state")))
+    if expect is not None and last.get("run_id") != expect:
+        refuse(n, "run_mismatch:%s" % last.get("run_id"))
     return last
 
 
@@ -232,15 +301,22 @@ def run(cmd, step, stdin=None):
     return r.stdout
 
 
-def rate_reset():
-    """The latest reset (epoch) of the core and graphql limits, or None."""
+def rate_reset(error_text):
+    """When to try again (epoch), or None when not known: the latest reset of
+    the limits that are spent (remaining 0). When none is spent (a secondary
+    limit), now plus the retry-after seconds of the error text, else plus
+    SECONDARY_BACKOFF_SECS."""
     try:
         data = json.loads(run(["gh", "api", "rate_limit"], "rate_limit"))
         res = data.get("resources") or {}
-        resets = [int((res.get(k) or {}).get("reset") or 0) for k in ("core", "graphql")]
-        return max(resets) or None
+        spent = [int(v.get("reset") or 0) for v in res.values()
+                 if isinstance(v, dict) and v.get("remaining") == 0]
     except (StepFailed, ValueError, TypeError, AttributeError):
         return None
+    if spent:
+        return max(spent) or None
+    m = RETRY_AFTER_RE.search(error_text or "")
+    return int(time.time()) + (int(m.group(1)) if m else SECONDARY_BACKOFF_SECS)
 
 
 def with_retry(fn, step):
@@ -251,7 +327,7 @@ def with_retry(fn, step):
     except StepFailed as exc:
         if not RATE_LIMIT_RE.search(exc.text):
             raise
-        reset = rate_reset()
+        reset = rate_reset(exc.text)
         try:
             max_wait = float(os.environ.get("CFGMS_AUDIT_CLOSE_MAX_WAIT_SECS", "120"))
         except ValueError:
@@ -325,6 +401,27 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
         refuse(n, "audited_as:%s" % ",".join(other))
     marker_exists = verdict in verdicts
 
+    status = STATUS_OF[verdict]
+    if marker_exists:
+        # the audit was closed out before; a person may have moved the item
+        # since (to Ready, say), and a replay must not undo that
+        print("AUDIT_STATUS_KEPT:%d:marker_exists" % n)
+    else:
+        item_id = run_row.get("item_id") or ""
+        if not item_id:
+            out = with_retry(lambda: run(["bash", pq, "add-issue", str(n)], "item"), "item")
+            try:
+                item_id = json.loads(out).get("item_id") or ""
+            except (ValueError, AttributeError):
+                item_id = ""
+            if not item_id:
+                raise StepFailed("item", "no_item_id")
+        with_retry(lambda: run(["bash", pq, "update-field", item_id, "status", status], "status"),
+                   "status")
+        print("AUDIT_STATUS_SET:%d:%s" % (n, status))
+
+    # after the status write: epics_audit_due lists open epics only, so an
+    # epic closed before a failed status write would never be listed again
     if verdict == "COMPLETE":
         if is_open:
             gh_json(["-X", "PATCH", "repos/%s/issues/%d" % (repo, n)], "epic_close",
@@ -333,19 +430,6 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
             print("AUDIT_EPIC_CLOSED:%d" % n)
         else:
             print("AUDIT_EPIC_ALREADY_CLOSED:%d" % n)
-
-    item_id = run_row.get("item_id") or ""
-    if not item_id:
-        out = with_retry(lambda: run(["bash", pq, "add-issue", str(n)], "item"), "item")
-        try:
-            item_id = json.loads(out).get("item_id") or ""
-        except (ValueError, AttributeError):
-            item_id = ""
-        if not item_id:
-            raise StepFailed("item", "no_item_id")
-    status = STATUS_OF[verdict]
-    with_retry(lambda: run(["bash", pq, "update-field", item_id, "status", status], "status"), "status")
-    print("AUDIT_STATUS_SET:%d:%s" % (n, status))
 
     if verdict == "INCOMPLETE":
         if any(block_reason(run_id) in b for b in bodies):
@@ -367,14 +451,14 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
 
 
 def main(argv):
-    n, verdict, gaps_path = parse_args(argv)
+    n, verdict, gaps_path, expect = parse_args(argv)
     if autonomous():
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
     repo = os.environ.get("AUDIT_CLOSE_REPO") or "cfg-is/cfgms"
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]
-    run_row = find_run(n, helper)
+    run_row = find_run(n, helper, expect)
     try:
         close_out(repo, n, verdict, gaps_text, run_row, pq)
     except StepFailed as exc:

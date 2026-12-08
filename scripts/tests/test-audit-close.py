@@ -80,8 +80,9 @@ if target == "graphql":
     sys.exit(1)
 if target == "rate_limit":
     reset = world.get("reset", 0)
-    print(json.dumps({"resources": {"core": {"remaining": 0, "reset": reset},
-                                    "graphql": {"remaining": 0, "reset": reset}}}))
+    rate = world.get("rate") or {"core": {"remaining": 0, "reset": reset},
+                                 "graphql": {"remaining": 0, "reset": reset}}
+    print(json.dumps({"resources": rate}))
     sys.exit(0)
 prefix = "repos/cfg-is/cfgms/issues/"
 if not target.startswith(prefix):
@@ -270,8 +271,8 @@ class AuditClose(unittest.TestCase):
         self.world(issues={"7": {"state": "closed"}})
         self.audit("7", "--verdict", "COMPLETE")
         self.assertEqual(self.lines, [
-            "AUDIT_EPIC_ALREADY_CLOSED:7",
             "AUDIT_STATUS_SET:7:Done",
+            "AUDIT_EPIC_ALREADY_CLOSED:7",
             "AUDIT_MARKER_POSTED:7:COMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN,
         ])
@@ -285,7 +286,7 @@ class AuditClose(unittest.TestCase):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
         self.audit("7", "--verdict", "COMPLETE")
-        self.assertEqual(self.lines[0], "AUDIT_EPIC_CLOSED:7")
+        self.assertEqual(self.lines[:2], ["AUDIT_STATUS_SET:7:Done", "AUDIT_EPIC_CLOSED:7"])
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
         issue = self.read_world()["issues"]["7"]
         self.assertEqual((issue["state"], issue["state_reason"]), ("closed", "completed"))
@@ -420,8 +421,9 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
         self.assertEqual(self.comments(), first)
         self.assertEqual(self.posts(), [])
+        self.assertEqual(self.pq, [])
         self.assertEqual(self.lines, [
-            "AUDIT_STATUS_SET:7:Blocked",
+            "AUDIT_STATUS_KEPT:7:marker_exists",
             "AUDIT_BLOCK_EXISTS:7",
             "AUDIT_MARKER_EXISTS:7:INCOMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN,
@@ -435,8 +437,8 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.comments(), [marker("COMPLETE")])
         self.assertEqual(self.posts(), [])
         self.assertEqual(self.lines, [
+            "AUDIT_STATUS_KEPT:7:marker_exists",
             "AUDIT_EPIC_ALREADY_CLOSED:7",
-            "AUDIT_STATUS_SET:7:Done",
             "AUDIT_MARKER_EXISTS:7:COMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN,
         ])
@@ -580,6 +582,158 @@ class AuditClose(unittest.TestCase):
         manifest = json.loads((self.cycles / (cycle_id + ".json")).read_text())
         steps = [(s["subcommand"], s["outcome"]) for s in manifest["steps"]]
         self.assertEqual(steps, [("audit-close", "work"), ("audit-close", "no-op")])
+
+    # --- review round 1 (PR #152) ---------------------------------------------
+
+    def test_complete_status_failure_leaves_the_epic_open(self):
+        """epics_audit_due lists open epics only: the epic is closed after
+        the status write, so a failed write leaves it listed for a rerun."""
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(pq_fail={"err": GQL_RATE, "times": -1}, reset=int(time.time()) + 3600)
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=75)
+        self.assertTrue(self.lines[-1].startswith("AUDIT_CLOSE_FAILED:7:status:rate_limited"), self.lines)
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        self.assertEqual(self.comments(), [])
+        w = self.read_world()
+        w.pop("pq_fail")
+        self.world_path.write_text(json.dumps(w))
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines, ["AUDIT_STATUS_SET:7:Done", "AUDIT_EPIC_CLOSED:7",
+                                      "AUDIT_MARKER_POSTED:7:COMPLETE:run=%s" % RUN,
+                                      "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN])
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed")
+
+    def test_a_replay_does_not_write_over_a_later_status(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        w = self.read_world()
+        w["status"]["PVTI_item7"] = "Ready"     # the founder decided
+        self.world_path.write_text(json.dumps(w))
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertEqual(self.read_world()["status"], {"PVTI_item7": "Ready"})
+        self.assertEqual(self.pq, [])
+
+    def test_the_reset_of_the_spent_limit_counts(self):
+        """core is not spent and resets far away; graphql is spent and its
+        reset is due: the step waits for graphql only and runs again."""
+        write_run(self.runs, RUN, 7, REPORT)
+        now = int(time.time())
+        self.world(issues={"7": {"state": "closed"}}, pq_fail={"err": GQL_RATE, "times": 1},
+                   rate={"core": {"remaining": 4000, "reset": now + 3600},
+                         "graphql": {"remaining": 0, "reset": now - 5}})
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        self.assertEqual(len(self.pq), 2)
+
+    def test_a_far_reset_of_the_spent_limit_is_reported(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        now = int(time.time())
+        far = now + 1800
+        self.world(issues={"7": {"state": "closed"}}, pq_fail={"err": GQL_RATE, "times": -1},
+                   rate={"core": {"remaining": 4000, "reset": now + 3500},
+                         "graphql": {"remaining": 0, "reset": far}})
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=75)
+        when = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(far))
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSE_FAILED:7:status:rate_limited reset=%s" % when)
+
+    def test_a_secondary_limit_backs_off(self):
+        """No limit is spent: a secondary limit. The wait is the retry-after
+        of the error, else 60 s; a wait over the maximum stops."""
+        write_run(self.runs, RUN, 7, REPORT)
+        now = int(time.time())
+        rate = {"core": {"remaining": 4000, "reset": now + 3600},
+                "graphql": {"remaining": 4000, "reset": now + 3600}}
+        self.world(issues={"7": {"state": "closed"}}, rate=rate,
+                   pq_fail={"err": "You have exceeded a secondary rate limit. retry-after: 0", "times": 1})
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        self.world(issues={"7": {"state": "closed"}}, rate=rate,
+                   pq_fail={"err": "You have exceeded a secondary rate limit.", "times": 1})
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=75,
+                   env_extra={"CFGMS_AUDIT_CLOSE_MAX_WAIT_SECS": "30"})
+        self.assertTrue(self.lines[-1].startswith("AUDIT_CLOSE_FAILED:7:status:rate_limited reset="),
+                        self.lines)
+        self.assertNotIn("unknown", self.lines[-1])
+
+    def test_an_unreadable_lease_answer_stops(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        for answer in ("", "ERROR: boom", "HELD:epic-7:host-b", "FREE:epic-8",
+                       "HELD:epic-7:host-b:exp=1:expired=maybe"):
+            self.world(leases={"epic-7": answer})
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=1)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_FAILED:7:lease:error"], answer)
+            self.assertEqual((self.gh, self.pq), ([], []))
+
+    def test_a_later_run_that_never_passed_its_gates_is_not_picked(self):
+        write_run(self.runs, RUN, 7, REPORT, age=10000)
+        write_run(self.runs, "epic-7-20261208T000000Z-000009", 7,
+                  [("PREPARE", "refused", "REFUSED", "deps_open")], age=100)
+        self.world(issues={"7": {"state": "closed"}})
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_expect_run(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "closed"}})
+        self.audit("7", "--verdict", "COMPLETE", "--expect-run", "epic-7-other", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:run_mismatch:%s" % RUN])
+        self.assertEqual((self.gh, self.pq), ([], []))
+        self.audit("7", "--verdict", "COMPLETE", "--expect-run", "bad id", expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:usage"])
+        self.audit("7", "--verdict", "COMPLETE", "--expect-run", RUN)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def gaps_bytes(self, data):
+        p = self.root / "scratch" / "audit-7.md"
+        p.write_bytes(data)
+        return str(p)
+
+    def refused_gaps(self, path, reason):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", path, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:%s" % reason])
+        self.assertEqual((self.gh, self.pq), ([], []))
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+
+    def test_gaps_file_checks(self):
+        self.refused_gaps(self.gaps_bytes(b"x" * (16 * 1024 + 1)), "gaps_file_too_large")
+        self.refused_gaps(self.gaps_bytes(b"gap \xff\xfe\n"), "gaps_file_not_utf8")
+        self.refused_gaps(self.gaps_bytes(b"gap\x00\n"), "gaps_file_control_chars")
+        self.refused_gaps(self.gaps_bytes(b"gap\x1b[31m red\n"), "gaps_file_control_chars")
+        token = "ghp_" + "A1b2C3d4" * 5
+        self.refused_gaps(self.gaps("The token %s leaked.\n" % token), "gaps_file_secret:github-token")
+        self.refused_gaps(self.gaps("-----BEGIN RSA PRIVATE KEY-----\n"), "gaps_file_secret:private-key")
+        link = self.root / "scratch" / "link.md"
+        os.symlink(self.gaps(), link)
+        self.refused_gaps(str(link), "gaps_file_not_regular")
+
+    def test_a_fifo_gaps_path_does_not_hang(self):
+        fifo = self.root / "scratch" / "fifo.md"
+        os.mkfifo(fifo)
+        self.refused_gaps(str(fifo), "gaps_file_not_regular")
+
+    def test_tabs_in_gaps_are_kept(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps("a\tgap\n"))
+        self.assertEqual(self.comments()[-1], marker("INCOMPLETE") + "\na\tgap\n")
+
+    def test_secret_rules_are_read_from_pipeline_helper(self):
+        """The rule list is pipeline-helper.sh's own; an empty list would
+        let every gap text through, so the parser must find all of them."""
+        sys.path.insert(0, os.path.join(SCRIPT_DIR, ".."))
+        import importlib
+        ac = importlib.import_module("audit_close")
+        names = [n for n, _ in ac.secret_rules()]
+        src = Path(SCRIPT_DIR, "..", "pipeline-helper.sh").read_text()
+        block = src.split("STRICT_SECRET_RULES=(\n", 1)[1].split("\n)", 1)[0]
+        expected = [l.strip()[1:].split("|", 1)[0] for l in block.splitlines() if l.strip().startswith("'")]
+        self.assertEqual(names, expected)
+        self.assertGreaterEqual(len(names), 10)
+
 
 
 if __name__ == "__main__":
