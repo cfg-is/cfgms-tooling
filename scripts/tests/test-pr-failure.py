@@ -87,6 +87,9 @@ class ParseRecordedLogs(unittest.TestCase):
         self.assertIn("features/controller/api", f.dirs())
         self.assertTrue(any("shard 3: the features/controller/api test binary exited 2" in ln for ln in f.excerpt))
         self.assertIsNone(f.timeout_kind())
+        # the stack ends at the first log line that other tests print after it
+        self.assertTrue(any("trigger_grant_start.go:66" in ln for ln in f.excerpt))
+        self.assertFalse(any("HMAC key is ephemeral" in ln for ln in f.excerpt), f.excerpt)
 
     def test_timeout_with_no_long_test_is_a_budget_timeout(self):
         f = parse(MAC_6870)

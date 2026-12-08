@@ -85,6 +85,9 @@ _COMPILE = re.compile(r"^(?:\./)?([\w./-]+\.go):(\d+):\d+: (.*)$")
 _TEST_FILE_REF = re.compile(r"^\s+(\w+_test\.go):(\d+):")
 _JOB_URL = re.compile(r"/actions/runs/(\d+)/job/(\d+)")
 _SAFE_NAME = re.compile(r"^[A-Za-z0-9_./#=+,:\-\[\]]{1,200}$")
+# A line of a Go panic stack: a frame's path line (indented), a call, a goroutine
+# header, `created by`, `[signal ...]`, a blank line or `exit status N`.
+_STACK_LINE = re.compile(r"^(?:\s|goroutine \d+ \[|created by |\[signal |exit status \d+$|$|[\w./*()\-\[\]{}]+\(.*\)$)")
 _SCRIPT_ECHO = re.compile(r"^(?:\x1b)?\[36;1m")
 _GO_DUR = re.compile(r"([\d.]+)(h|ms|µs|us|ns|m|s)")
 
@@ -291,7 +294,9 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
             state = None
         if state and state[0] == "panic":
             p, n, prev, running = state[1], state[2], state[3], state[4]
-            if n >= PANIC_LINES or _FAIL_PKG.match(line) or line.startswith(("=== RUN", "--- ", "ok ", "PASS")):
+            if n >= PANIC_LINES or _FAIL_PKG.match(line) or line.startswith(("=== RUN", "--- ", "ok ", "PASS")) \
+                    or (not p.get("timeout") and not _STACK_LINE.match(line)):
+                # the stack ended: other output (a log line) is not part of it
                 state = None
             elif p.get("timeout") and not running and line.strip() != "running tests:":
                 # After the running-tests list a timeout prints every goroutine:
