@@ -40,6 +40,7 @@ from pathlib import Path
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PO_ACT = os.path.join(SCRIPT_DIR, "..", "po-act.sh")
 GUARD = os.path.join(SCRIPT_DIR, "runtime-guard")
+BASH = shutil.which("bash")
 sys.path.insert(0, os.path.join(SCRIPT_DIR, "..", "fsm"))
 
 import state as statemod  # noqa: E402
@@ -236,7 +237,7 @@ class AuditClose(unittest.TestCase):
     def po_act(self, *args, expect_rc=0, env_extra=None):
         for log in (self.gh_log, self.pq_log, self.ph_log):
             log.write_text("")
-        r = subprocess.run(["bash", PO_ACT] + list(args), capture_output=True, text=True,
+        r = subprocess.run([BASH, PO_ACT] + list(args), capture_output=True, text=True,
                            env=self.env(env_extra), timeout=120)
         self.assertEqual(r.returncode, expect_rc, r.stdout + r.stderr)
         self.lines = r.stdout.splitlines()
@@ -721,19 +722,70 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps("a\tgap\n"))
         self.assertEqual(self.comments()[-1], marker("INCOMPLETE") + "\na\tgap\n")
 
-    def test_secret_rules_are_read_from_pipeline_helper(self):
-        """The rule list is pipeline-helper.sh's own; an empty list would
-        let every gap text through, so the parser must find all of them."""
-        sys.path.insert(0, os.path.join(SCRIPT_DIR, ".."))
-        import importlib
-        ac = importlib.import_module("audit_close")
-        names = [n for n, _ in ac.secret_rules()]
-        src = Path(SCRIPT_DIR, "..", "pipeline-helper.sh").read_text()
-        block = src.split("STRICT_SECRET_RULES=(\n", 1)[1].split("\n)", 1)[0]
-        expected = [l.strip()[1:].split("|", 1)[0] for l in block.splitlines() if l.strip().startswith("'")]
-        self.assertEqual(names, expected)
-        self.assertGreaterEqual(len(names), 10)
+    def secret_check(self, text):
+        r = subprocess.run(["bash", os.path.join(SCRIPT_DIR, "..", "pipeline-helper.sh"), "secret-check"],
+                           input=text, capture_output=True, text=True, env=self.env(), timeout=60)
+        return r.returncode, r.stdout.strip()
 
+    def test_secret_check_covers_every_rule(self):
+        """The gap check is pipeline-helper.sh's own grep loop. Each rule of
+        the array, as bash expands it, must fire on a sample of its shape, so
+        a rule the check dropped would fail here."""
+        r = subprocess.run(["bash", os.path.join(SCRIPT_DIR, "..", "pipeline-helper.sh"),
+                            "_test-secret-rules"], capture_output=True, text=True, env=self.env(), timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        names = [line.split("|", 1)[0] for line in r.stdout.splitlines() if line]
+        samples = {
+            "private-key": "-----BEGIN OPENSSH PRIVATE KEY-----",
+            "github-token": "ghp_" + "a1B2" * 9,
+            "github-fine-grained-pat": "github_pat_" + "a1B2_" * 5,
+            "aws-access-key-id": "AKIA" + "ABCD1234EFGH5678",
+            "slack-token": "xoxb-" + "1234567890ab",
+            "anthropic-api-key": "sk-ant-" + "abcdefghij12",
+            "openai-project-key": "sk-proj-" + "abcdefghij" * 2,
+            "google-api-key": "AIza" + "a" * 35,
+            "gitlab-pat": "glpat-" + "abcdefghij" * 2,
+            "stripe-live-key": "sk_live_" + "abcdefghij" * 2,
+            "npm-token": "npm_" + "a" * 36,
+            "jwt": "eyJ" + "a" * 20 + "." + "b" * 20 + ".c",
+        }
+        self.assertEqual(sorted(names), sorted(samples), "a new rule needs a sample here")
+        for name in names:
+            self.assertEqual(self.secret_check("gap %s here\n" % samples[name]), (1, "SECRET_RULE:" + name), name)
+        self.assertEqual(self.secret_check("a plain gap line\n"), (0, "SECRET_CLEAN"))
+
+    def test_a_check_that_does_not_run_refuses(self):
+        """No bash for the check: the gap text is not known clean."""
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        broken = self.root / "nobash"
+        broken.mkdir()
+        (broken / "bash").write_text("#!/bin/sh\nexit 127\n")
+        (broken / "bash").chmod(0o755)
+        # po-act.sh itself runs under the real bash; only the PATH bash of
+        # audit_close.py's subprocesses is the broken one
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), expect_rc=3,
+                   env_extra={"PATH": os.pathsep.join([str(broken), str(self.root / "bin"), GUARD,
+                                                       os.environ["PATH"]])})
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:gaps_secret_check_failed"])
+        self.assertEqual((self.gh, self.pq), ([], []))
+
+    def test_a_complete_replay_keeps_a_reopened_epic_open(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE")
+        w = self.read_world()
+        w["issues"]["7"]["state"] = "open"      # the founder reopened it
+        self.world_path.write_text(json.dumps(w))
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "open")
+        self.assertEqual([c for c in self.gh if c["argv"][:3] == ["api", "-X", "PATCH"]], [])
+        self.assertEqual(self.lines, [
+            "AUDIT_STATUS_KEPT:7:marker_exists",
+            "AUDIT_EPIC_KEPT:7:marker_exists",
+            "AUDIT_MARKER_EXISTS:7:COMPLETE:run=%s" % RUN,
+            "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN,
+        ])
 
 
 if __name__ == "__main__":

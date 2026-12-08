@@ -50,11 +50,13 @@ the preflight) for this run with this verdict, or a trusted block comment
 naming this run, is not posted again. A trusted marker for this run with the
 other verdict refuses (`audited_as:<verdict>`). When the marker is there, the
 item status is not written (AUDIT_STATUS_KEPT): a person may have moved the
-item since, and a replay must not undo that. The last line is AUDIT_CLOSED:<N>:<verdict>:run=<id>
+item since, and a replay must not undo that. For the same reason a COMPLETE
+replay does not close an epic that is open again (AUDIT_EPIC_KEPT). The last line is AUDIT_CLOSED:<N>:<verdict>:run=<id>
 when the call posted or closed something, else
 AUDIT_CLOSED_ALREADY:<N>:<verdict>:run=<id>.
 
-Each step prints one line: AUDIT_EPIC_CLOSED:<N> | AUDIT_EPIC_ALREADY_CLOSED:<N>,
+Each step prints one line: AUDIT_EPIC_CLOSED:<N> | AUDIT_EPIC_ALREADY_CLOSED:<N> |
+AUDIT_EPIC_KEPT:<N>:marker_exists,
 AUDIT_STATUS_SET:<N>:<status> | AUDIT_STATUS_KEPT:<N>:marker_exists,
 AUDIT_BLOCK_POSTED:<N> | AUDIT_BLOCK_EXISTS:<N>,
 AUDIT_MARKER_POSTED:<N>:<verdict>:run=<id> | AUDIT_MARKER_EXISTS:<N>:<verdict>:run=<id>.
@@ -64,9 +66,9 @@ Refusals: AUDIT_CLOSE_REFUSED:usage, :<N>:verdict_required,
 :<N>:gaps_file_missing | gaps_file_not_regular | gaps_file_too_large |
 gaps_file_not_utf8 | gaps_file_control_chars (NUL or a C0 control other than
 tab and newline) | gaps_file_empty | gaps_file_has_marker |
-gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES in
-pipeline-helper.sh; the gap text goes into a public comment) |
-gaps_secret_rules_unreadable | autonomous (CFGMS_AUTONOMOUS set, not
+gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES, checked
+by `pipeline-helper.sh secret-check`; the gap text goes into a public
+comment) | gaps_secret_check_failed (the check did not run) | autonomous (CFGMS_AUTONOMOUS set, not
 empty/0/false/no) and the run refusals above (exit 3).
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
@@ -103,8 +105,9 @@ CALL_TIMEOUT = 60
 SECONDARY_BACKOFF_SECS = 60
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 RETRY_AFTER_RE = re.compile(r"retry-after:?\s*(\d+)", re.I)
-# The credential shapes are read from pipeline-helper.sh (used, not copied).
-SECRET_RULES_SOURCE = HERE / "pipeline-helper.sh"
+# The credential-shape check of pipeline-helper.sh (secret-check), used, not
+# copied: always the helper beside this file, never a test stand-in.
+SECRET_CHECK_HELPER = HERE / "pipeline-helper.sh"
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
 
@@ -166,31 +169,18 @@ def parse_args(argv):
     return n, verdict, gaps, expect
 
 
-def secret_rules():
-    """[(name, compiled regex)] of STRICT_SECRET_RULES in pipeline-helper.sh
-    (`'<name>|<flags>|<extended regex>'`, flag i: any case). Empty when the
-    list cannot be read: the caller then refuses (fail closed)."""
+def secret_rule_hit(text):
+    """(rc, line) of `pipeline-helper.sh secret-check` over `text`: the
+    STRICT_SECRET_RULES check of the helper itself (one regex engine, grep -E),
+    always the real helper beside this file. rc 0 SECRET_CLEAN, 1
+    SECRET_RULE:<name>, anything else: the check did not run."""
     try:
-        text = SECRET_RULES_SOURCE.read_text(encoding="utf-8")
-    except OSError:
-        return []
-    m = re.search(r"^STRICT_SECRET_RULES=\(\n(.*?)^\)", text, re.M | re.S)
-    if not m:
-        return []
-    rules = []
-    for line in m.group(1).splitlines():
-        line = line.strip()
-        if not (len(line) > 2 and line.startswith("'") and line.endswith("'")):
-            continue
-        parts = line[1:-1].split("|", 2)
-        if len(parts) != 3:
-            return []
-        name, flags, regex = parts
-        try:
-            rules.append((name, re.compile(regex, re.I if "i" in flags else 0)))
-        except re.error:
-            return []
-    return rules
+        r = subprocess.run(["bash", str(SECRET_CHECK_HELPER), "secret-check"], input=text,
+                           capture_output=True, text=True, timeout=CALL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return None, ""
+    lines = (r.stdout or "").strip().splitlines()
+    return r.returncode, (lines[-1] if lines else "")
 
 
 def read_gaps(n, path):
@@ -222,12 +212,11 @@ def read_gaps(n, path):
         refuse(n, "gaps_file_empty")
     if "cfgms-owner-epic-audit" in text:
         refuse(n, "gaps_file_has_marker")
-    rules = secret_rules()
-    if not rules:
-        refuse(n, "gaps_secret_rules_unreadable")
-    for name, regex in rules:
-        if regex.search(text):
-            refuse(n, "gaps_file_secret:%s" % name)
+    rc, line = secret_rule_hit(text)
+    if rc == 1 and re.fullmatch(r"SECRET_RULE:[a-z0-9-]+", line):
+        refuse(n, "gaps_file_secret:%s" % line.split(":", 1)[1])
+    if not (rc == 0 and line == "SECRET_CLEAN"):
+        refuse(n, "gaps_secret_check_failed")
     return text if text.endswith("\n") else text + "\n"
 
 
@@ -423,7 +412,10 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
     # after the status write: epics_audit_due lists open epics only, so an
     # epic closed before a failed status write would never be listed again
     if verdict == "COMPLETE":
-        if is_open:
+        if marker_exists and is_open:
+            # closed out before, and open now: a person reopened it
+            print("AUDIT_EPIC_KEPT:%d:marker_exists" % n)
+        elif is_open:
             gh_json(["-X", "PATCH", "repos/%s/issues/%d" % (repo, n)], "epic_close",
                     {"state": "closed", "state_reason": "completed"})
             changed = True
