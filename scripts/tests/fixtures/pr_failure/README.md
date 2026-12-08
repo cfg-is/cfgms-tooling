@@ -32,7 +32,8 @@ them with `fake_gh.py`, so no test calls GitHub.
    what the orchestrator saw while the PR was red.
 3. Each log was read with
    `gh api repos/cfg-is/cfgms/actions/jobs/<id>/logs --allow-escape-sequences`.
-   The log keeps its real lines, byte for byte. Only lines far from a failure
+   The log keeps its real lines (git stores the CRLF line ends of the Windows
+   logs as LF; a test covers CRLF input). Only lines far from a failure
    line (`--- FAIL`, `panic:`, `FAIL <pkg>`, `##[error]`, a cross mark,
    `SHARD_BUDGET`) were removed: the logs keep 15 lines before and 60 lines
    after each failure line, and the first and last 15 lines.
