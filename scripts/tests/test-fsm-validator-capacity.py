@@ -91,7 +91,13 @@ class RealGateKind(unittest.TestCase):
             "CFGMS_AGENT_REVIEW_RESERVE": "1",
             "CFGMS_AGENT_MEM_MB": "0", "CFGMS_AGENT_DISK_GB": "0", "CFGMS_AGENT_CPU_LOAD": "0",
             "CFGMS_AGENT_MEM_CEIL": "1.0", "CFGMS_AGENT_DISK_CEIL": "1.0", "CFGMS_AGENT_CPU_CEIL": "1.0",
+            "CFGMS_AGENT_OWNER_LIMIT": "0",
         }
+        # The override must come from each test, never from the caller's shell.
+        env_patch = mock.patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("CFGMS_AGENT_CAPACITY_GATE", None)
 
     def ask(self, **kw):
         with mock.patch.dict(os.environ, self.env):
@@ -109,6 +115,29 @@ class RealGateKind(unittest.TestCase):
         ok, why = self.ask()
         self.assertFalse(ok, why)
         self.assertIn("review_reserve", why)
+
+    def test_the_override_reaches_the_fsm_capacity_probe(self):
+        # Issue #149: `po-act.sh dispatch --epic` with
+        # CFGMS_AGENT_CAPACITY_GATE=off passed its own gate, then the FSM
+        # (this probe, which runs agent-dispatch.sh capacity) still said
+        # CAPACITY_FULL. The gate itself reads the override now.
+        self.env["CFGMS_TEST_CAPACITY_RUNNING"] = str(2 * (os.cpu_count() or 1))   # no raw slot
+        ok, why = self.ask(kind="launch")
+        self.assertFalse(ok, why)
+        self.env["CFGMS_AGENT_CAPACITY_GATE"] = "off"
+        for kind in ("launch", "review"):
+            ok, why = self.ask(kind=kind)
+            self.assertTrue(ok, why)
+            self.assertIn("(gate off)", why)
+
+    def test_the_owner_limit_holds_a_launch_and_never_a_review(self):
+        self.env["CFGMS_TEST_CAPACITY_RUNNING"] = "3"
+        self.env["CFGMS_AGENT_OWNER_LIMIT"] = "3"
+        ok, why = self.ask(kind="launch")
+        self.assertFalse(ok, why)
+        self.assertIn("owner_limit", why)
+        ok, why = self.ask(kind="review")
+        self.assertTrue(ok, why)
 
     def test_the_kind_reaches_the_gate_as_an_argument(self):
         log = self.tmp / "argv.log"

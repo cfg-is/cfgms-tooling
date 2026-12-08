@@ -103,8 +103,12 @@ containers() {
     i=$((i + 1)); echo "c$i" >> "$FAKE_STATE/ids"; echo "$row" >> "$FAKE_STATE/inspect"
   done
 }
-# Only memory is measured here: disk and CPU cannot bind.
-NEUTRAL=(CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0)
+# Only memory is measured here: disk, CPU and the owner limit cannot bind.
+# The slot math below is written for a 0.90 memory ceiling; the default
+# (0.75: MemAvailable above 25%, Issue #149) is tested in capacity.test.sh T7d
+# and in M14 below.
+NEUTRAL=(CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0
+         CFGMS_AGENT_OWNER_LIMIT=0 CFGMS_AGENT_MEM_CEIL=0.90)
 cap_json() { env "${NEUTRAL[@]}" "$@" bash "$DISPATCH" capacity --json 2>/dev/null || true; }
 field() {   # field <json> <dotted.path>...: one value, or a tuple of several
   printf '%s' "$1" | python3 -c '
@@ -268,6 +272,7 @@ spec.loader.exec_module(pf)
 cap = json.load(sys.stdin)
 cap["raw_free_slots"] = cap["per_slot"]["mem"]          # memory only: the host CPU count does not matter here
 cap["binding"] = "mem"
+cap["owner_free_slots"] = max(0, cap["raw_free_slots"] - cap["review_reserve"])   # the same rule from these slots
 epics = [{"number": n, "title": "e", "kind": "epic"} for n in (1, 2, 3, 4, 5)]
 board = {"ready": [{"number": n, "item_id": "I%d" % n} for n in (1, 2, 3, 4, 5)]}
 recs = pf.compute_owner_start_recommendations(epics, board, [], [], free_slots=pf.capacity_free_slots(cap),
@@ -371,6 +376,17 @@ check "M13 with the flag: the seams are used" "$(field "$j" memory.total_mb memo
 j="$(cap_json CFGMS_TEST_SEAMS= "${SEAMED[@]}")"
 check "M13 without the flag: the real meminfo, clock and running count are used" \
   "$(field "$j" running memory.warming_containers),$(( $(field "$j" memory.total_mb) > 2 ))" "(1, 1),1"
+
+# --- M14: the default ceiling keeps MemAvailable above 25% of MemTotal (Issue #149).
+# 30 GiB host: budget 0.75 x 30720 = 23040 MB.
+containers "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD" "running|$OLD"
+j="$(cap_json CFGMS_AGENT_MEM_CEIL=)"
+check "M14 default ceiling: budget 23040 MB, 10240 used, 3 slots" \
+  "$(field "$j" memory.budget_mb memory.used_mb per_slot.mem)" "(23040, 10240, 3)"
+printf 'MemTotal:       31457280 kB\nMemAvailable:    7340032 kB\n' > "$TMP/meminfo-under25"
+rc=0; out="$(env "${NEUTRAL[@]}" CFGMS_AGENT_MEM_CEIL= CFGMS_TEST_MEMINFO="$TMP/meminfo-under25" bash "$DISPATCH" capacity 2>/dev/null)" || rc=$?
+check_contains "M14 MemAvailable 7 GiB of 30 (under 25%): held on memory" "$out" "CAPACITY_FULL:mem:slots=0"
+check "M14 under 25%: exit 1" "$rc" "1"
 
 echo ""
 if [[ "$fail" -eq 0 ]]; then printf 'capacity_memory.test.sh: PASS (%d checks)\n' "$ran"; exit 0

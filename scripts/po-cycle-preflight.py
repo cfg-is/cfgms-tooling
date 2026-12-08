@@ -2130,10 +2130,14 @@ def capacity_free_slots(capacity):
     and acceptance reviewers ask the `review` kind and share it), so this is
     raw_free_slots - review_reserve when the snapshot has both (the same
     rule as `po-act.sh dispatch --epic`, _capacity_owner_ok: 1 slot plus the
-    reserve per owner); else free_slots."""
+    reserve per owner); else free_slots. A snapshot that gives
+    owner_free_slots (the same rule, also held by the owner limit
+    CFGMS_AGENT_OWNER_LIMIT, Issue #149) is read first."""
     def num(v):
         return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
     c = capacity or {}
+    if num(c.get("owner_free_slots")) is not None:
+        return c["owner_free_slots"]
     raw, reserve = num(c.get("raw_free_slots")), num(c.get("review_reserve"))
     if raw is not None and reserve is not None:
         return max(0, raw - reserve)
@@ -2144,13 +2148,14 @@ def capacity_hold_detail(capacity):
     """A short text of the numbers the host gate used, for a `resources`
     hold: the binding resource and, when memory binds, the gate's
     memory_detail (mode, live use, warming agents, burst, budget, and the
-    fallback to the strict reservation with its reason). None when the
+    fallback to the strict reservation with its reason), or when CPU binds,
+    its cpu_detail (5-minute load, fresh agents, budget). None when the
     snapshot has no binding."""
     c = capacity or {}
     binding = c.get("binding")
     if not isinstance(binding, str) or not binding:
         return None
-    detail = c.get("memory_detail") if binding == "mem" else None
+    detail = c.get({"mem": "memory_detail", "cpu": "cpu_detail"}.get(binding, ""))
     return f"binding={binding}" + (f" ({detail})" if isinstance(detail, str) and detail else "")
 
 

@@ -947,11 +947,19 @@ owner that wants to leak.
 - **Capacity**: one owner container counts as one agent. Each running
   validator counts as in a story run. One validator runs at a time in an epic
   run; a second slice waits, and a validator waits when the host is full.
-  Founder decision: as many owners run at one time as the host has resources
-  for. The host resource gate of `po-act.sh dispatch --epic` decides
-  (`DISPATCH_DEFERRED:epic-<N>:resources`), not a count. There is no
-  default owner count: `CFGMS_OWNER_MAX_RUNS` is only a brake that a person
-  sets (preflight row, section 9). An owner needs 1 launch slot plus the
+  Owners run at one time as the host's measured use allows, up to a hard
+  owner limit. The host resource gate of `po-act.sh dispatch --epic`
+  decides (`DISPATCH_DEFERRED:epic-<N>:resources`). It admits from measured
+  use (Issue #149): the 5-minute load plus 1.5 for each agent started in
+  the last `CFGMS_AGENT_FRESH_SECONDS` (180) stays under
+  `CFGMS_AGENT_CPU_CEIL` (0.65) of the cores, and `MemAvailable` stays above
+  25% of `MemTotal` (`CFGMS_AGENT_MEM_CEIL` 0.75). The owner limit
+  `CFGMS_AGENT_OWNER_LIMIT` (default 12; 0 means none) is a count, because
+  it bounds model usage, which does not grow with the host. It counts every
+  agent container and in-flight run and holds launches only, never a review
+  or a validator (`DISPATCH_DEFERRED:epic-<N>:resources (owner_limit:
+  running=<n> limit=<n>)`). `CFGMS_OWNER_MAX_RUNS` stays a separate brake
+  that a person sets (preflight row, section 9). An owner needs 1 launch slot plus the
   shared review reserve (founder decision 2026-12-06). The owner launch
   asks the `launch` kind of the gate. Once one agent runs, that kind keeps
   the review reserve free (`agent-dispatch.sh` `_capacity_compute`:
@@ -965,14 +973,19 @@ owner that wants to leak.
   says `DISPATCH_DEFERRED:epic-<N>:resources (raw_free_slots=<n> need=<n>
   (owner 1 + review reserve <n>))`, exit 0. The gate of story, fix and
   review launches is not changed. The preflight uses the same rule: it
-  gives `start` to at most `raw_free_slots - review_reserve` epics.
+  gives `start` to at most `owner_free_slots` epics (`min(owner_slots,
+  raw_free_slots - review_reserve)` from the gate; a snapshot without it:
+  `raw_free_slots - review_reserve`). The reserve comes off the shared
+  slots, which come from measured use, so it holds an owner start only
+  near a ceiling.
   **The smallest host for one owner**, from the gate's numbers with the
   defaults (4 GiB and 8 GiB of disk for each agent, a CPU load of 1.5 for
-  each agent, ceilings of 90%, at most 2 agents for each CPU, a review
-  reserve of 1) on an idle host: 2 raw slots, so at least 4 CPUs (0.9 x 4 /
-  1.5 = 2.4), at least 8.9 GiB of memory (2 x 4 GiB under the 90% ceiling;
-  more when other programs use memory) and 16 GiB of disk free under the
-  90% ceiling.
+  each fresh agent under 65% of the cores, `MemAvailable` above 25%, disk
+  under 90%, at most 2 agents for each CPU, a review reserve of 1) on an
+  idle host: 2 raw slots, so at least 5 CPUs (0.65 x 5 / 1.5 = 2.2), at
+  least 10.7 GiB of memory (2 x 4 GiB under the 75% ceiling; more when
+  other programs use memory) and 16 GiB of disk free under the 90%
+  ceiling.
   **Limits:** owners can fill every slot except the reserve, and once an
   agent runs the reserve stays free for a validator or an acceptance
   reviewer. A validator can therefore start while every other slot holds
@@ -1050,9 +1063,10 @@ owner that wants to leak.
   - `reserve`: the strict rule from before: used = max(live use, agents ×
     `CFGMS_AGENT_MEM_MB`), one slot = `CFGMS_AGENT_MEM_MB`.
 
-  The budget stays `CFGMS_AGENT_MEM_CEIL` (default 0.90) × `MemTotal`. The
-  preflight plans `max(0, raw_free_slots - review_reserve)` owner
-  starts from these slots (one launch slot for each owner): it takes off the
+  The budget is `CFGMS_AGENT_MEM_CEIL` (default 0.75, so `MemAvailable`
+  stays above 25% of `MemTotal`; Issue #149) × `MemTotal`. The
+  preflight plans `owner_free_slots` (at most `raw_free_slots -
+  review_reserve`) owner starts from these slots (one launch slot for each owner): it takes off the
   review reserve also on an idle host, where the gate itself does not apply
   it, because the owner's validators and reviewers use the reserve while the
   owner runs.
