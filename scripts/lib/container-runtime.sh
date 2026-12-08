@@ -84,7 +84,10 @@ else
     command docker info --format '{{.DockerRootDir}}' 2>/dev/null || echo /var/lib/docker
   }
 fi
-CFGMS_CONTAINER_RUN=("$CFGMS_CONTAINER_RUNTIME" run "${CFGMS_CONTAINER_RUN_ARGS[@]}")
+# ${arr[@]+"${arr[@]}"}: bash 3.2 (macOS /bin/bash) treats an empty array as
+# unset under `set -u`; the guarded form expands to nothing there and is
+# identical to "${arr[@]}" on bash 4.4+.
+CFGMS_CONTAINER_RUN=("$CFGMS_CONTAINER_RUNTIME" run ${CFGMS_CONTAINER_RUN_ARGS[@]+"${CFGMS_CONTAINER_RUN_ARGS[@]}"})
 
 # container_label_rows LABEL[,LABEL...] [ps filter args...] prints
 # "<name><TAB><value>[<TAB><value>...]" for each container `ps` selects (pass

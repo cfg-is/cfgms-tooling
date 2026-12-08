@@ -1519,7 +1519,7 @@ resolve_pr_story_or_item() {
     return 0
   fi
   local body_num
-  body_num=$(echo "$pr_body" | grep -oP '(?:Fixes|Closes|Resolves)\s+#\K[0-9]+' | head -1 || true)
+  body_num=$(echo "$pr_body" | grep -oE '(Fixes|Closes|Resolves)[[:space:]]+#[0-9]+' | head -1 | grep -oE '[0-9]+$' || true)
   if [[ -n "$body_num" ]]; then
     echo "STORY:${body_num}"
     return 0
@@ -3550,7 +3550,7 @@ case "$cmd" in
     fi
 
     # Extract issue number from body or branch name.
-    issue_num=$(echo "$pr_body" | grep -oP 'Fixes #\K[0-9]+' | head -1 || true)
+    issue_num=$(echo "$pr_body" | grep -oE 'Fixes #[0-9]+' | head -1 | grep -oE '[0-9]+$' || true)
     if [[ -z "$issue_num" ]] && [[ "$pr_branch" =~ story-([0-9]+) ]]; then
       issue_num="${BASH_REMATCH[1]}"
     fi
@@ -4110,8 +4110,8 @@ PYEOF
     fi
 
     # Claude version comparison
-    host_version=$(claude --version 2>/dev/null | grep -oP '[\d.]+' | head -1 || echo "unknown")
-    container_version=$(docker run --rm --entrypoint claude cfg-agent:latest --version 2>/dev/null | grep -oP '[\d.]+' | head -1 || echo "unknown")
+    host_version=$(claude --version 2>/dev/null | grep -oE '[0-9.]+' | head -1 || echo "unknown")
+    container_version=$(docker run --rm --entrypoint claude cfg-agent:latest --version 2>/dev/null | grep -oE '[0-9.]+' | head -1 || echo "unknown")
     echo "INFO:claude_version:host=${host_version} container=${container_version}"
     if [[ "$host_version" != "unknown" && "$container_version" != "unknown" && "$host_version" != "$container_version" ]]; then
       echo "WARN:claude_version:Host Claude (${host_version}) differs from container (${container_version}). Run /agent-setup rebuild"
@@ -4130,7 +4130,7 @@ PYEOF
     # cfg CLI version check. `cfg version` prints to stderr, so stderr is read
     # too; discarding it made this report "unknown" for a working binary.
     cfg_version=$(docker run --rm --entrypoint cfg cfg-agent:latest version 2>&1 \
-      | grep -oP '(?<=Version: )\S+(?=,)' || echo "unknown")
+      | grep -oE 'Version: [^[:space:]]+,' | sed -E 's/^Version: //; s/,$//' || echo "unknown")
     echo "INFO:cfg_version:${cfg_version}"
     if [[ "$cfg_version" == "unknown" ]]; then
       echo "WARN:cfg_version:cfg binary missing or version check failed — run /agent-setup rebuild"
@@ -4143,7 +4143,7 @@ PYEOF
     # host-vs-container diff above it: there is no host-side `codex` install
     # to compare against in every dev environment the way Claude Code is
     # installed for interactive use.
-    codex_version=$(docker run --rm --entrypoint codex cfg-agent:latest --version 2>/dev/null | grep -oP '[\d.]+' | head -1 || echo "unknown")
+    codex_version=$(docker run --rm --entrypoint codex cfg-agent:latest --version 2>/dev/null | grep -oE '[0-9.]+' | head -1 || echo "unknown")
     echo "INFO:codex_version:${codex_version}"
     if [[ "$codex_version" == "unknown" ]]; then
       echo "WARN:codex_version:codex binary missing or version check failed — run /agent-setup rebuild"
@@ -4153,7 +4153,7 @@ PYEOF
     # OpenCode CLI version check (Issue #3936) — the third subscription agent
     # harness the security review harness dispatches. Same single
     # binary-presence probe pattern as the codex check above.
-    opencode_version=$(docker run --rm --entrypoint opencode cfg-agent:latest --version 2>/dev/null | grep -oP '[\d.]+' | head -1 || echo "unknown")
+    opencode_version=$(docker run --rm --entrypoint opencode cfg-agent:latest --version 2>/dev/null | grep -oE '[0-9.]+' | head -1 || echo "unknown")
     echo "INFO:opencode_version:${opencode_version}"
     if [[ "$opencode_version" == "unknown" ]]; then
       echo "WARN:opencode_version:opencode binary missing or version check failed — run /agent-setup rebuild"
@@ -6058,7 +6058,7 @@ PY
 
       # Check issue state
       issue_json=$(gh issue view "$num" --repo cfg-is/cfgms --json state 2>/dev/null || echo '{"state":"UNKNOWN"}')
-      state=$(echo "$issue_json" | grep -oP '"state"\s*:\s*"\K[^"]+' || echo "UNKNOWN")
+      state=$(echo "$issue_json" | grep -oE '"state"[[:space:]]*:[[:space:]]*"[^"]+' | sed -E 's/^.*"//' || echo "UNKNOWN")
 
       # `docker inspect` reports "true"/"false"; the wrapper yields "" if the
       # container vanished between the ps listing and here. Only the literal
