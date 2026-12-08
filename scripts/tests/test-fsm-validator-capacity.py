@@ -48,6 +48,7 @@ import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
 AGENT_DISPATCH = L.TOOLING / "scripts" / "agent-dispatch.sh"
 GUARD = L.TESTS / "runtime-guard"
+NCPU = 4   # the injected core count (CFGMS_TEST_NCPU)
 
 
 class Recorder:
@@ -75,11 +76,18 @@ class RealGateKind(unittest.TestCase):
             d.mkdir()
         (rtbin / "docker").write_text(f'#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "{rtroot}"\nexit 0\n')
         (rtbin / "docker").chmod(0o755)
-        ncpu = os.cpu_count() or 1
+        ncpu = NCPU
+        meminfo = self.tmp / "meminfo"
+        meminfo.write_text("MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n")
         # Every dimension except the 2xncpu count backstop is neutralized
         # (capacity.test.sh T3c), and the running count is pinned so that
-        # exactly one raw slot is free while agents run.
+        # exactly one raw slot is free while agents run. The host figures
+        # (cores, load, memory, disk, clock) are injected: nothing is read
+        # from the live host.
         self.env = {
+            "CFGMS_TEST_NCPU": str(NCPU), "CFGMS_TEST_LOADAVG": "0.5 0.5 0.5",
+            "CFGMS_TEST_MEMINFO": str(meminfo), "CFGMS_TEST_NOW": "1796040000",
+            "CFGMS_TEST_DISK": "1000000000000 100000000000",
             "PATH": f"{rtbin}:{GUARD}:{os.environ.get('PATH', '')}",
             "CFGMS_CONTAINER_RUNTIME": "docker",
             "CFGMS_CONTAINER_RUNTIME_FILE": "/nonexistent/cfgms-tooling-tests/container-runtime",
@@ -121,7 +129,7 @@ class RealGateKind(unittest.TestCase):
         # CFGMS_AGENT_CAPACITY_GATE=off passed its own gate, then the FSM
         # (this probe, which runs agent-dispatch.sh capacity) still said
         # CAPACITY_FULL. The gate itself reads the override now.
-        self.env["CFGMS_TEST_CAPACITY_RUNNING"] = str(2 * (os.cpu_count() or 1))   # no raw slot
+        self.env["CFGMS_TEST_CAPACITY_RUNNING"] = str(2 * NCPU)   # no raw slot
         ok, why = self.ask(kind="launch")
         self.assertFalse(ok, why)
         self.env["CFGMS_AGENT_CAPACITY_GATE"] = "off"

@@ -36,6 +36,19 @@ check_rc() {
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
+# Every case reads injected host figures, never the live host's load, memory,
+# disk, core count, clock or containers (a busy host made T1 read
+# CAPACITY_FULL:mem from live memory). A case that needs other figures sets
+# them itself. 16 cores, 5-min load 0.5, 31 GiB with 24 GiB available,
+# 1 TB disk with 100 GB used.
+printf 'MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n' > "$TMP/meminfo-base"
+export CFGMS_TEST_NCPU=16 CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_MEMINFO="$TMP/meminfo-base" \
+       CFGMS_TEST_NOW=1796040000 CFGMS_TEST_DISK="1000000000000 100000000000"
+unset CFGMS_AGENT_MEM_CEIL CFGMS_AGENT_CPU_CEIL CFGMS_AGENT_DISK_CEIL CFGMS_AGENT_MEM_MB CFGMS_AGENT_DISK_GB \
+      CFGMS_AGENT_CPU_LOAD CFGMS_AGENT_OWNER_LIMIT CFGMS_AGENT_REVIEW_RESERVE CFGMS_AGENT_FRESH_SECONDS \
+      CFGMS_AGENT_MEM_MODE CFGMS_AGENT_MEM_BURST_MB CFGMS_AGENT_MEM_WARMUP_SECONDS CFGMS_AGENT_CAPACITY_GATE \
+      CFGMS_TEST_CAPACITY_RUNNING 2>/dev/null || true
+
 # The gate counts agent containers (`ps`), reads their start times
 # (`inspect`) and measures the disk that holds the runtime's images (`info`).
 # A fake docker answers all three from files: $FAKE_STATE/ids (one container
@@ -143,7 +156,7 @@ check_rc "cpu-forced-full exits 1" "$rc" "1"
 # The owner limit is off here (CFGMS_AGENT_OWNER_LIMIT=0): the backstop is the
 # shared dimension under test. T7 tests the owner limit.
 # ---------------------------------------------------------------------------
-NCPU="$(python3 -c 'import os; print(os.cpu_count() or 1)')"
+NCPU="$CFGMS_TEST_NCPU"
 abundant=(CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0
           CFGMS_AGENT_MEM_CEIL=1.0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0
           CFGMS_AGENT_OWNER_LIMIT=0)

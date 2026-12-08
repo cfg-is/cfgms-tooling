@@ -968,7 +968,7 @@ esac
 exit 0
 STUB
 chmod +x "$PR_ROOT/bin/lease-lock-helper"
-NCPU_LOCK="$(python3 -c 'import os; print(os.cpu_count() or 1)')"
+NCPU_LOCK=4   # injected (CFGMS_TEST_NCPU): the gate reads no live host figure here
 run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
   local label="$1" running="$2"; shift 2
   printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' "$(git -C "$PR_ROOT/origin" rev-parse feature/story-4242-agent)" > "$PR_ROOT/meta.json"
@@ -980,6 +980,7 @@ run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
     CFGMS_TEST_REPO_ROOT="$PR_ROOT/repo" CFGMS_ADVERSARIAL_REVIEW_GATE=off \
     CFGMS_TEST_PIPELINE_HELPER="$PR_ROOT/bin/lease-lock-helper" \
     CFGMS_AGENT_CAPACITY_GATE=on CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$running" \
+    CFGMS_TEST_NCPU="$NCPU_LOCK" CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_DISK="1000000000000 100000000000" \
     CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0 \
     CFGMS_AGENT_MEM_CEIL=1.0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0 \
     CFGMS_VALIDATOR_HOME="$LOCK_HOME" CFGMS_CAPACITY_LOCK_WAIT_SECS=0 \

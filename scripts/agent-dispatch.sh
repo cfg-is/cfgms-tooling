@@ -857,10 +857,23 @@ def nearest_existing(path):
     return path
 
 disk_slot = 999
+# Test seam: CFGMS_TEST_DISK "<total bytes> <used bytes>" stands for every
+# measured filesystem (read only with CFGMS_TEST_SEAMS=1), so a test does
+# not depend on the host's free disk.
+_disk_seam = None
+if SEAMS and os.environ.get("CFGMS_TEST_DISK"):
+    try:
+        _t, _u = (int(x) for x in os.environ["CFGMS_TEST_DISK"].split())
+        if _t > 0 and 0 <= _u <= _t:
+            _disk_seam = (_t, _u)
+    except Exception:
+        _disk_seam = None
+if _disk_seam:
+    disk_slot = max(0, slots_for(disk_ceil * _disk_seam[0], _disk_seam[1], per_disk))
 # The FSM run dirs (candidate repos, workspaces, per-run validator caches) are
 # measured too: they grow with every run on this host.
-for raw in {os.environ.get("CAP_WORKTREE", ""), os.environ.get("CAP_DOCKER_ROOT", ""),
-            os.environ.get("CAP_FSM_RUNS", "")}:
+for raw in ([] if _disk_seam else {os.environ.get("CAP_WORKTREE", ""), os.environ.get("CAP_DOCKER_ROOT", ""),
+            os.environ.get("CAP_FSM_RUNS", "")}):
     if not raw: continue
     p = nearest_existing(raw)
     if not p: continue

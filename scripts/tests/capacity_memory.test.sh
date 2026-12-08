@@ -89,6 +89,10 @@ printf 'MemTotal:       31457280 kB\nMemFree:         1000000 kB\nMemAvailable: 
 export CFGMS_TEST_MEMINFO="$MEMINFO"
 NOW=1796040000                       # 2026-11-30T... UTC, a fixed clock
 export CFGMS_TEST_NOW="$NOW"
+# The other host figures are injected too, never read from the live host:
+# 16 cores, 5-min load 0.5, 1 TB disk with 100 GB used (M13 drops the seam
+# flag on purpose to prove the seams are ignored without it).
+export CFGMS_TEST_NCPU=16 CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_DISK="1000000000000 100000000000"
 
 iso() { python3 -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z"))' "$1"; }
 OLD="$(iso $((NOW - 7200)))"         # 2 h ago: past the warm-up window
