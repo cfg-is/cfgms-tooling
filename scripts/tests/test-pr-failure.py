@@ -1,0 +1,489 @@
+#!/usr/bin/env python3
+"""
+Tests: scripts/pr_failure.py, `po-act.sh pr-failure <PR>` (cfgms-tooling #151).
+
+A read-only report on why a cfgms pull request's checks are red: the failed
+jobs, their failing tests and first error lines, whether the failing files are
+in the diff, whether the same failure is on merge-queue / base-branch runs or on
+other open pull requests, and a class (IN_SLICE, LIKELY_DEVELOP_DEFECT,
+TIMEOUT_BUDGET, UNKNOWN).
+
+The job logs and GitHub answers are recorded fixtures
+(scripts/tests/fixtures/pr_failure/README.md). The end-to-end cases run the real
+command with fixtures/pr_failure/fake_gh.py as `gh` on PATH. No test calls
+GitHub.
+
+Run: python3 scripts/tests/test-pr-failure.py
+"""
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import unittest
+
+SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
+SCRIPTS = os.path.dirname(SCRIPT_DIR)
+FIX = os.path.join(SCRIPT_DIR, "fixtures", "pr_failure")
+LOGS = os.path.join(FIX, "logs")
+POACT = os.path.join(SCRIPTS, "po-act.sh")
+TOOL = os.path.join(SCRIPTS, "pr_failure.py")
+
+spec = importlib.util.spec_from_file_location("pr_failure", TOOL)
+prf = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(prf)
+
+
+def log_path(job_id):
+    return os.path.join(LOGS, "repos_cfg_is_cfgms_actions_jobs_%d_logs.log" % job_id)
+
+
+def parse(job_id):
+    with open(log_path(job_id), encoding="utf-8", errors="replace") as f:
+        return prf.parse_log(f)
+
+
+def files_of(case, pr):
+    with open(os.path.join(FIX, case, "repos_cfg_is_cfgms_pulls_%d_files_per_page_100_page_1.json" % pr)) as f:
+        return json.load(f)
+
+
+PANIC_6844 = 146675399282       # unit-tests-api, nil pointer panic in a goroutine
+AGG_6844 = 146682237151         # unit-tests, the aggregate
+WIN_6876 = 147271595389         # Windows controller leg, PR 6876
+WIN_6875 = 147285894631         # the same leg and test, PR 6875
+GATE_6876 = 147276665689        # Build Gate, PR 6876
+MAC_6870 = 147226635675         # macOS cmd/steward shard 3 timeout, PR 6870
+GATE_6870 = 147231775752        # Build Gate, PR 6870
+WIN_TEST = "TestDispatcher_PinnedPrivilegeLookupFailure_IsRetriedNotEnded"
+
+
+class ParseRecordedLogs(unittest.TestCase):
+    def test_failing_test_with_its_assertion_lines(self):
+        f = parse(WIN_6876)
+        self.assertEqual([t["name"] for t in f.tests], [WIN_TEST])
+        details = "\n".join(f.tests[0]["details"])
+        for want in ("Error:", "Not equal:", "expected: 1", "actual  : 0", "maintenance re-queues it"):
+            self.assertIn(want, details)
+        self.assertEqual(f.packages, ["features/controller/dispatcher"])
+        self.assertIn("features/controller/dispatcher/dispatcher_pin_prepare_test.go", f.files)
+        self.assertIsNone(f.timeout_kind())
+        self.assertEqual(f.top_tests(), [WIN_TEST])
+
+    def test_goroutine_panic_names_the_frames_in_this_repository(self):
+        f = parse(PANIC_6844)
+        self.assertEqual(f.tests, [])
+        self.assertEqual(len(f.panics), 1)
+        self.assertEqual(f.panics[0]["message"], "runtime error: invalid memory address or nil pointer dereference")
+        funcs = [fr["func"] for fr in f.panics[0]["frames"]]
+        self.assertEqual(funcs[0], "features/controller/api.(*AutomationRunStore).Get")
+        self.assertIn("features/controller/api.(*grantFireStarter).endRun", funcs)
+        self.assertIn({"func": "features/controller/api.(*grantFireStarter).endRun",
+                       "file": "features/controller/api/trigger_grant_start.go", "line": 76},
+                      f.panics[0]["frames"])
+        self.assertEqual(f.panic_func(), "features/controller/api.(*AutomationRunStore).Get")
+        self.assertIn("features/controller/api", f.dirs())
+        self.assertTrue(any("shard 3: the features/controller/api test binary exited 2" in ln for ln in f.excerpt))
+        self.assertIsNone(f.timeout_kind())
+
+    def test_timeout_with_no_long_test_is_a_budget_timeout(self):
+        f = parse(MAC_6870)
+        self.assertEqual(f.timeout["after"], "6m0s")
+        self.assertEqual([n for n, _ in f.timeout["running"]],
+                         ["TestStoredIdentityReconnect_FallsBackToPreviousAddress",
+                          "TestStoredIdentityReconnect_FallsBackToPreviousAddress/previous_address_reachable"])
+        self.assertEqual([s for _, s in f.timeout["running"]], [0.0, 0.0])
+        self.assertEqual(f.timeout_kind(), "budget")
+        self.assertEqual(f.packages, ["cmd/steward"])
+        self.assertEqual(f.budget, {"shard": "macos-cmd-steward-3", "sum": 359.5, "budget": 300.0})
+        # the goroutine dump after the running-tests list is not a failing file
+        self.assertEqual(f.files, [])
+        self.assertIsNone(f.panic_func())
+        self.assertEqual(f.top_tests(), [])
+
+    def test_cgo_warnings_in_the_module_cache_are_not_failures(self):
+        f = parse(MAC_6870)
+        self.assertFalse(any("/pkg/mod/" in ln for ln in f.excerpt), f.excerpt)
+
+    def test_aggregate_logs_have_no_signal_of_their_own(self):
+        for job in (AGG_6844, GATE_6876, GATE_6870):
+            f = parse(job)
+            self.assertFalse(f.has_signal(), job)
+        self.assertIn("##[error]macOS leg result 'failure' is not acceptable", parse(GATE_6870).excerpt)
+
+    def test_a_steps_own_script_text_is_not_output(self):
+        # the runner prints the step's script in cyan before it runs it
+        f = parse(AGG_6844)
+        self.assertFalse(any("echo" in ln for ln in f.excerpt), f.excerpt)
+
+
+class ParseLines(unittest.TestCase):
+    def test_prefixes_bom_crlf_and_ansi(self):
+        lines = [
+            "﻿2026-12-08T07:27:22.8968341Z --- FAIL: TestA (0.05s)\r\n",
+            "job\tstep\t2026-12-08T07:27:22.9Z     a_test.go:12: \x1b[31mboom\x1b[0m\r\n",
+            "2026-12-08T07:27:22.9061061Z FAIL\tgithub.com/cfgis/cfgms/pkg/x\t1.620s\n",
+        ]
+        f = prf.parse_log(lines)
+        self.assertEqual([t["name"] for t in f.tests], ["TestA"])
+        self.assertEqual(f.tests[0]["details"], ["    a_test.go:12: boom"])
+        self.assertEqual(f.packages, ["pkg/x"])
+        self.assertEqual(f.test_file_refs, ["a_test.go"])
+        for ln in f.excerpt:
+            self.assertNotIn("\x1b", ln)
+            self.assertNotIn("\r", ln)
+
+    def test_long_lines_are_capped_and_control_characters_removed(self):
+        f = prf.parse_log(["--- FAIL: TestA (0.00s)\n", "    " + "x\x07‮" * 1000 + "\n"])
+        d = f.tests[0]["details"][0]
+        self.assertLessEqual(len(d), prf.LINE_CAP)
+        self.assertNotIn("\x07", d)
+        self.assertNotIn("‮", d)
+
+    def test_unprintable_test_names_are_counted_not_reported(self):
+        f = prf.parse_log(["--- FAIL: Test‮evil (0.00s)\n", "--- FAIL: TestOk/sub_case#01 (0.10s)\n"])
+        self.assertEqual([t["name"] for t in f.tests], ["TestOk/sub_case#01"])
+        self.assertEqual(f.unsafe_tests, 1)
+        self.assertEqual(f.top_tests(), ["TestOk"])
+
+    def test_a_test_running_long_at_the_alarm_hung(self):
+        f = prf.parse_log([
+            "panic: test timed out after 10m0s\n",
+            "\trunning tests:\n",
+            "\t\tTestSlow (9m58s)\n",
+            "\n",
+            "FAIL\tgithub.com/cfgis/cfgms/pkg/y\t600.1s\n",
+        ])
+        self.assertEqual(f.timeout_kind(), "hung")
+        self.assertEqual(f.top_tests(), ["TestSlow"])
+        self.assertEqual(f.timeout["running"], [["TestSlow", 598.0]])
+
+    def test_job_time_limit(self):
+        f = prf.parse_log(["##[error]The job running on runner X has exceeded the maximum execution time of 15 minutes.\n"])
+        self.assertTrue(f.job_timeout)
+        self.assertEqual(f.timeout_kind(), "budget")
+
+    def test_compile_errors_name_their_files(self):
+        f = prf.parse_log(["pkg/a/b.go:10:2: undefined: Foo\n",
+                           "/home/runner/go/pkg/mod/x/y.go:1:1: warning: z\n"])
+        self.assertEqual(f.files, ["pkg/a/b.go"])
+
+    def test_excerpt_is_capped(self):
+        f = prf.parse_log(["##[error]line %d\n" % i for i in range(500)])
+        self.assertEqual(len(f.excerpt), prf.ERROR_LINES_PER_LEG)
+
+    def test_go_durations(self):
+        self.assertEqual(prf.go_duration("0s"), 0.0)
+        self.assertEqual(prf.go_duration("1m30.5s"), 90.5)
+        self.assertEqual(prf.go_duration("1h2m"), 3720.0)
+        self.assertAlmostEqual(prf.go_duration("15ms"), 0.015)
+        self.assertIsNone(prf.go_duration("soon"))
+
+
+class InDiff(unittest.TestCase):
+    def test_failing_file_outside_the_diff(self):
+        d = prf.in_diff(parse(WIN_6876), files_of("pr6876", 6876))
+        self.assertEqual(d["level"], "none")
+        self.assertIn("features/controller/dispatcher/dispatcher_pin_prepare_test.go", d["files_not_in_diff"])
+
+    def test_failing_file_in_the_diff(self):
+        files = [{"filename": "features/controller/dispatcher/dispatcher_pin_prepare_test.go", "patch": ""}]
+        d = prf.in_diff(parse(WIN_6876), files)
+        self.assertEqual(d["level"], "file")
+        self.assertEqual(d["files"], ["features/controller/dispatcher/dispatcher_pin_prepare_test.go"])
+
+    def test_package_but_not_the_panic_files(self):
+        # PR 6844 changed features/controller/api, but not the files of the panic
+        d = prf.in_diff(parse(PANIC_6844), files_of("pr6844", 6844))
+        self.assertEqual(d["level"], "package")
+        self.assertEqual(d["packages"], ["features/controller/api"])
+        self.assertEqual(d["files"], [])
+
+    def test_failing_test_changed_in_the_patch(self):
+        f = prf.parse_log(["--- FAIL: TestNew (0.00s)\n", "FAIL\tgithub.com/cfgis/cfgms/pkg/z\t0.1s\n"])
+        hunk = {"filename": "pkg/q/q_test.go", "patch": "@@ -1,3 +1,4 @@ func TestNew(t *testing.T) {\n+\tx := 1\n"}
+        added = {"filename": "pkg/q/r_test.go", "patch": "@@ -0,0 +1,3 @@\n+func TestNew(t *testing.T) {\n+}\n"}
+        context_only = {"filename": "pkg/q/s_test.go", "patch": "@@ -1,3 +1,4 @@\n func TestNew(t *testing.T) {\n+\tx := 1\n"}
+        self.assertEqual(prf.in_diff(f, [hunk])["level"], "file")
+        self.assertEqual(prf.in_diff(f, [added])["level"], "file")
+        self.assertEqual(prf.in_diff(f, [context_only])["level"], "none")
+
+    def test_bare_test_file_reference_resolves_to_the_failed_package(self):
+        f = prf.parse_log(["--- FAIL: TestA (0.00s)\n", "    a_test.go:9: bad\n",
+                           "FAIL\tgithub.com/cfgis/cfgms/pkg/w\t0.1s\n"])
+        self.assertEqual(prf.in_diff(f, [{"filename": "pkg/w/a_test.go"}])["level"], "file")
+        self.assertEqual(prf.in_diff(f, [{"filename": "pkg/v/a_test.go"}])["level"], "none")
+
+    def test_renamed_file_counts_by_its_old_name(self):
+        f = prf.parse_log(["pkg/a/old.go:1:1: undefined: X\n"])
+        d = prf.in_diff(f, [{"filename": "pkg/a/new.go", "previous_filename": "pkg/a/old.go"}])
+        self.assertEqual(d["level"], "file")
+
+
+class SameFailure(unittest.TestCase):
+    def test_same_test_on_another_pr(self):
+        self.assertEqual(prf.same_failure(parse(WIN_6876), parse(WIN_6875)), ("same_test", [WIN_TEST]))
+
+    def test_different_failures(self):
+        self.assertEqual(prf.same_failure(parse(WIN_6876), parse(PANIC_6844))[0], "job_only")
+        self.assertEqual(prf.same_failure(parse(WIN_6876), parse(MAC_6870))[0], "job_only")
+
+    def test_same_panic_site(self):
+        self.assertEqual(prf.same_failure(parse(PANIC_6844), parse(PANIC_6844)),
+                         ("same_panic", ["features/controller/api.(*AutomationRunStore).Get"]))
+
+    def test_both_budget_timeouts(self):
+        self.assertEqual(prf.same_failure(parse(MAC_6870), parse(MAC_6870)), ("same_timeout", []))
+
+
+def ref(match):
+    return {"match": match, "job_id": 1, "common": []}
+
+
+class Classify(unittest.TestCase):
+    none = {"level": "none"}
+    file = {"level": "file"}
+    package = {"level": "package"}
+
+    def test_budget_timeout(self):
+        self.assertEqual(prf.classify_leg(parse(MAC_6870), self.file, [], [])[0], prf.TIMEOUT_BUDGET)
+
+    def test_hung_test_is_not_a_budget_timeout(self):
+        f = prf.parse_log(["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestSlow (9m58s)\n"])
+        self.assertEqual(prf.classify_leg(f, self.none, [], [])[0], prf.UNKNOWN)
+        self.assertEqual(prf.classify_leg(f, self.none, [], [ref("same_test")])[0], prf.LIKELY_DEVELOP_DEFECT)
+
+    def test_same_failure_on_develop_or_queue_wins_over_the_diff(self):
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [ref("same_test")], [])[0],
+                         prf.LIKELY_DEVELOP_DEFECT)
+
+    def test_failing_file_in_the_diff(self):
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [])[0], prf.IN_SLICE)
+        # another open PR with the same failure does not outweigh the diff
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [ref("same_test")])[0], prf.IN_SLICE)
+
+    def test_same_failure_on_another_open_pr(self):
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, [], [ref("same_test")])[0],
+                         prf.LIKELY_DEVELOP_DEFECT)
+
+    def test_job_only_matches_are_not_evidence(self):
+        for refs in ([ref("job_only")], [ref("log_unreadable")], [ref("not_compared")]):
+            self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, refs, refs)[0], prf.UNKNOWN)
+
+    def test_package_only_is_unknown(self):
+        c, reason = prf.classify_leg(parse(PANIC_6844), self.package, [], [])
+        self.assertEqual(c, prf.UNKNOWN)
+        self.assertIn("package", reason)
+
+    def test_overall(self):
+        self.assertEqual(prf.overall([]), prf.NONE)
+        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.IN_SLICE]), prf.IN_SLICE)
+        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.UNKNOWN, prf.LIKELY_DEVELOP_DEFECT]), prf.UNKNOWN)
+        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET, prf.LIKELY_DEVELOP_DEFECT]), prf.LIKELY_DEVELOP_DEFECT)
+        self.assertEqual(prf.overall([prf.TIMEOUT_BUDGET]), prf.TIMEOUT_BUDGET)
+
+
+class EndToEnd(unittest.TestCase):
+    """The real command, through po-act.sh, with fake_gh.py as gh."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.mkdtemp(prefix="pr-failure-test-")
+        cls.bin = os.path.join(cls.tmp, "bin")
+        os.makedirs(cls.bin)
+        with open(os.path.join(cls.bin, "gh"), "w") as f:
+            f.write('#!/usr/bin/env bash\nexec python3 "%s" "$@"\n' % os.path.join(FIX, "fake_gh.py"))
+        os.chmod(os.path.join(cls.bin, "gh"), 0o755)
+
+    @classmethod
+    def tearDownClass(cls):
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def run_cmd(self, case, *args, via_poact=True):
+        calls = os.path.join(self.tmp, "calls-%s-%d.log" % (case, len(os.listdir(self.tmp))))
+        env = dict(os.environ)
+        env.update({
+            "PATH": self.bin + os.pathsep + env.get("PATH", ""),
+            "FAKE_GH_DIR": os.path.join(FIX, case) + os.pathsep + LOGS,
+            "FAKE_GH_LOG": calls,
+            "FAKE_GH_RECORD": "",
+            "CFGMS_NO_TSS_REEXEC": "1",
+            "PO_CACHE_DIR": os.path.join(self.tmp, "po"),
+            "CFGMS_BASE_BRANCH": "develop",
+        })
+        cmd = (["bash", POACT, "pr-failure"] if via_poact else ["python3", TOOL, "--repo", "cfg-is/cfgms",
+                                                                "--base", "develop"]) + list(args)
+        r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
+        made = []
+        if os.path.exists(calls):
+            with open(calls) as f:
+                made = [json.loads(ln) for ln in f if ln.strip()]
+        return r, made
+
+    def assert_read_only(self, calls):
+        self.assertTrue(calls, "no gh call was made")
+        for argv in calls:
+            self.assertEqual(argv[0], "api", argv)
+            for a in argv[2:]:
+                self.assertEqual(a, "--allow-escape-sequences", argv)
+            self.assertNotIn("-X", argv)
+
+    def test_develop_race_panic_6844(self):
+        r, calls = self.run_cmd("pr6844", "6844")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        self.assertIn("PR_FAILURE:6844:head=e7dbd7583810:failed=2:legs=1:aggregates=1:pending=0", out)
+        self.assertIn("LEG:146675399282:run=47832656707:required=no:name=unit-tests-api", out)
+        self.assertIn("  panic: features/controller/api.(*AutomationRunStore).Get "
+                      "(features/controller/api/automation_run_binding.go:194)", out)
+        self.assertIn("  in_diff: package (packages features/controller/api;", out)
+        self.assertIn("AGGREGATE:146682237151:run=47832656707:required=yes:legs=146675399282:name=unit-tests", out)
+        self.assertTrue(out.rstrip().endswith("CLASSIFICATION:6844:UNKNOWN"), out)
+        self.assert_read_only(calls)
+
+    def test_data_block_holds_the_log_text(self):
+        r, _ = self.run_cmd("pr6844", "6844")
+        lines = r.stdout.splitlines()
+        begin = [i for i, ln in enumerate(lines) if ln.startswith("=== PR-FAILURE DATA ") and ln.endswith(" BEGIN ===")]
+        end = [i for i, ln in enumerate(lines) if ln.startswith("=== PR-FAILURE DATA ") and ln.endswith(" END ===")]
+        self.assertEqual(len(begin), 1)
+        self.assertEqual(len(end), 1)
+        self.assertEqual(lines[begin[0]].split()[3], lines[end[0]].split()[3])
+        block = "\n".join(lines[begin[0] + 1:end[0]])
+        self.assertIn("panic: runtime error: invalid memory address or nil pointer dereference", block)
+        self.assertIn("trigger_grant_start.go:76", block)
+        # log text never appears outside the block
+        outside = "\n".join(lines[:begin[0]] + lines[end[0] + 1:])
+        self.assertNotIn("goroutine", outside)
+        self.assertLessEqual(len(block), prf.DATA_CAP + 200)
+
+    def test_a_new_nonce_for_each_call(self):
+        a, _ = self.run_cmd("pr6844", "6844")
+        b, _ = self.run_cmd("pr6844", "6844")
+        na = [ln for ln in a.stdout.splitlines() if ln.endswith(" BEGIN ===")][0]
+        nb = [ln for ln in b.stdout.splitlines() if ln.endswith(" BEGIN ===")][0]
+        self.assertNotEqual(na, nb)
+
+    def test_same_failure_on_another_open_pr_6876(self):
+        r, calls = self.run_cmd("pr6876", "6876")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        self.assertIn("LEG:147271595389:run=48005729758:required=no:"
+                      "name=Windows Unit Tests (controller, cert, controlplane, sqlite)", out)
+        self.assertIn("  tests: " + WIN_TEST, out)
+        self.assertIn("  in_diff: none", out)
+        self.assertIn("#6875 job 147285894631 same_test " + WIN_TEST, out)
+        self.assertIn("AGGREGATE:147276665689:run=48005729758:required=yes:legs=147271595389:name=Build Gate", out)
+        self.assertTrue(out.rstrip().endswith("CLASSIFICATION:6876:LIKELY_DEVELOP_DEFECT"), out)
+        self.assert_read_only(calls)
+
+    def test_shard_timeout_6870_on_an_older_head(self):
+        r, calls = self.run_cmd("pr6870", "--head", "6e2697d47a26dc6647d8608a1e3f2af56204159e", "6870")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        self.assertIn("note: --head is not the pull request's current head", out)
+        self.assertIn("LEG:147226635675:run=47992056463:required=no:name=macOS Unit Tests (cmd/steward, shard 3/4)", out)
+        self.assertIn("  timeout: after 6m0s, budget;", out)
+        self.assertIn("  shard_budget: macos-cmd-steward-3 sum=359.5s budget=300s (over)", out)
+        self.assertIn("AGGREGATE:147231775752:run=47992056463:required=yes:legs=147226635675:name=Build Gate", out)
+        self.assertTrue(out.rstrip().endswith("CLASSIFICATION:6870:TIMEOUT_BUDGET"), out)
+        self.assert_read_only(calls)
+
+    def test_green_head(self):
+        r, calls = self.run_cmd("green6875", "6875")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(r.stdout.splitlines(), ["PR_FAILURE:6875:head=015bff64cc3e:no_failed_jobs:pending=0",
+                                                 "CLASSIFICATION:6875:NONE"])
+        self.assert_read_only(calls)
+
+    def test_json(self):
+        r, _ = self.run_cmd("pr6876", "--json", "6876")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        rep = json.loads(r.stdout)
+        self.assertEqual(rep["classification"], "LIKELY_DEVELOP_DEFECT")
+        self.assertEqual(rep["head"], "383a7d896162f174af1fb0f8f231dab7069c421d")
+        leg = rep["legs"][0]
+        self.assertEqual(leg["job_id"], WIN_6876)
+        self.assertEqual(leg["class"], "LIKELY_DEVELOP_DEFECT")
+        self.assertEqual([t["name"] for t in leg["log"]["tests"]], [WIN_TEST])
+        self.assertEqual(leg["pr_refs"][0]["pr"], 6875)
+        self.assertEqual(rep["aggregates"][0]["legs"], [WIN_6876])
+
+    def test_unreadable_pull_request(self):
+        r, _ = self.run_cmd("green6875", "999")
+        self.assertEqual(r.returncode, 1)
+        self.assertTrue(r.stdout.startswith("PR_FAILURE_FAILED:999:pr_read "), r.stdout)
+
+    def test_usage(self):
+        for args in ([], ["abc"], ["0"], ["--head", "xyz", "6876"], ["6876", "6877"]):
+            r, calls = self.run_cmd("pr6876", *args)
+            self.assertEqual(r.returncode, 2, (args, r.stdout, r.stderr))
+            self.assertEqual(calls, [], args)
+
+    def test_direct_run_matches_poact(self):
+        a, _ = self.run_cmd("pr6876", "--json", "6876")
+        b, _ = self.run_cmd("pr6876", "--json", "6876", via_poact=False)
+        self.assertEqual(json.loads(a.stdout), json.loads(b.stdout))
+
+    def test_poact_help_lists_the_subcommand(self):
+        r = subprocess.run(["bash", POACT, "help"], capture_output=True, text=True,
+                           env=dict(os.environ, CFGMS_NO_TSS_REEXEC="1"), timeout=60)
+        self.assertIn("pr-failure <PR_NUM>", r.stdout)
+
+
+class ReadErrors(unittest.TestCase):
+    """Reads that fail after the head is known are noted, not fatal."""
+
+    class Gh:
+        def __init__(self, answers, logs):
+            self.answers, self.logs = answers, logs
+
+        def json(self, endpoint):
+            if endpoint in self.answers:
+                return self.answers[endpoint]
+            raise prf.GhError("HTTP 404")
+
+        def lines(self, endpoint):
+            if endpoint not in self.logs:
+                raise prf.GhError("HTTP 404")
+            return iter(self.logs[endpoint])
+
+    def test_unreadable_log_and_lists(self):
+        R = "repos/o/cfgms/"
+        sha = "a" * 40
+        gh = self.Gh({
+            R + "pulls/5": {"number": 5, "state": "open", "head": {"sha": sha}},
+            R + "commits/%s/check-runs?per_page=100&page=1" % sha: {"check_runs": [
+                {"id": 11, "name": "leg", "status": "completed", "conclusion": "failure",
+                 "details_url": "https://github.com/o/cfgms/actions/runs/7/job/11", "app": {"slug": "github-actions"}},
+                {"id": 12, "name": "CodeQL", "status": "completed", "conclusion": "failure",
+                 "details_url": "https://github.com/o/cfgms/runs/12", "app": {"slug": "github-code-scanning"}},
+                {"id": 13, "name": "other", "status": "in_progress", "conclusion": None,
+                 "details_url": "https://github.com/o/cfgms/actions/runs/8/job/13", "app": {"slug": "github-actions"}},
+            ]},
+        }, {})
+        rep = prf.Report(gh, "o/cfgms", "develop", 5).build()
+        self.assertEqual(rep["failed"], 2)
+        self.assertEqual(rep["pending"], 1)
+        by_name = {j["raw_name"]: j for j in rep["legs"]}
+        self.assertEqual(by_name["leg"]["class"], prf.UNKNOWN)
+        self.assertEqual(by_name["leg"]["reason"], "the job log could not be read")
+        self.assertEqual(by_name["CodeQL"]["class"], prf.UNKNOWN)
+        self.assertIn("not a GitHub Actions job", by_name["CodeQL"]["reason"])
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+        text = prf.render_text(rep)
+        self.assertIn("  log: unreadable (HTTP 404)", text)
+        self.assertIn("note: diff unreadable", text)
+        self.assertIn("note: required checks unreadable", text)
+
+    def test_unreadable_checks_is_fatal(self):
+        gh = self.Gh({"repos/o/cfgms/pulls/5": {"number": 5, "head": {"sha": "b" * 40}}}, {})
+        with self.assertRaises(prf.ReportFailed) as cm:
+            prf.Report(gh, "o/cfgms", "develop", 5).build()
+        self.assertEqual(cm.exception.step, "checks_read")
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=1)

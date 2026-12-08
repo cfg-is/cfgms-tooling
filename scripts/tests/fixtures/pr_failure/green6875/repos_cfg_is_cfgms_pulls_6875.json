@@ -1,0 +1,14 @@
+{
+ "base": {
+  "ref": "develop"
+ },
+ "draft": false,
+ "head": {
+  "ref": "feature/epic-6721-slice-1",
+  "sha": "015bff64cc3e7af500028d87cbd9ceae7d2182c0"
+ },
+ "number": 6875,
+ "state": "open",
+ "title": "oskeychain: run every Linux kernel keyring call on one locked OS thread (Issue #6721)",
+ "updated_at": "2026-12-08T11:53:19Z"
+}

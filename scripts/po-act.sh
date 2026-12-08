@@ -129,6 +129,15 @@
 #                                   (AUTOMERGE_METHOD_FIXED:) else ENQUEUE_FAILED.
 #   dequeue <PR_NUM>                Remove PR from merge queue
 #   diagnose <PR_NUM>               Extract FAIL/panic lines from PR's failed CI jobs
+#   pr-failure <PR_NUM> [--head SHA] [--json]
+#                                   Read-only (pr_failure.py): each failed job of the PR's head, its
+#                                   failing tests and first error lines (in a nonce data block),
+#                                   whether the failing files are in the diff, whether the same job
+#                                   and test failed on merge-queue / base-branch runs or other open
+#                                   PRs; a leg class and CLASSIFICATION:<pr>:IN_SLICE |
+#                                   LIKELY_DEVELOP_DEFECT | TIMEOUT_BUDGET | UNKNOWN | NONE (exit 0).
+#                                   An aggregate (Build Gate, unit-tests) is listed with its legs.
+#                                   PR_FAILURE_FAILED:<pr>:pr_read|checks_read (exit 1), usage (exit 2)
 #   rerun <PR_NUM> [comment_body]   Rerun failed CI jobs; optional audit comment
 #   log <ISSUE_OR_EPIC> <text>      Post timestamped session log (reads stdin if text is -)
 #   merge-queue                     Emit current queue state as JSON
@@ -2531,6 +2540,11 @@ except Exception: print('')" 2>/dev/null || echo "")
     done <<EOF
 $mq_runs
 EOF
+    ;;
+
+  pr-failure)
+    # Read-only report on a red PR (cfgms-tooling #151); the logic is in pr_failure.py.
+    python3 "$(dirname "$0")/pr_failure.py" --repo "$REPO" --base "$CFGMS_BASE_BRANCH" "$@"
     ;;
 
   rerun)

@@ -1,0 +1,58 @@
+[
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "pipeline/orc-md-red-green-audit-notes",
+   "sha": "344f70e1667b7cb9bb50c3b9eb5ce665f3017b3f"
+  },
+  "number": 6879,
+  "state": "open",
+  "title": "orc: red and green PR events, audit notes go to cfgms-memory, REST fallback and interim capacity override (no story)",
+  "updated_at": "2026-12-08T11:54:13Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6872-slice-1",
+   "sha": "383a7d896162f174af1fb0f8f231dab7069c421d"
+  },
+  "number": 6876,
+  "state": "open",
+  "title": "cmd/steward: build the steward once in TestStatusPrintsBakedRootFingerprints (Issue #6872)",
+  "updated_at": "2026-12-08T11:53:42Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6721-slice-1",
+   "sha": "015bff64cc3e7af500028d87cbd9ceae7d2182c0"
+  },
+  "number": 6875,
+  "state": "open",
+  "title": "oskeychain: run every Linux kernel keyring call on one locked OS thread (Issue #6721)",
+  "updated_at": "2026-12-08T11:53:19Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6537-slice-4",
+   "sha": "81c01fe900894f06ece617235e5db975e04d33fd"
+  },
+  "number": 6869,
+  "state": "open",
+  "title": "controller/api: operators publish a script version through two tapped routes (Issue #6537)",
+  "updated_at": "2026-12-08T11:49:20Z"
+ }
+]

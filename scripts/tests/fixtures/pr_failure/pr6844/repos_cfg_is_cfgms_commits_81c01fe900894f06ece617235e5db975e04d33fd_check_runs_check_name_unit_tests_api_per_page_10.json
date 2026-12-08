@@ -1,0 +1,18 @@
+{
+ "check_runs": [
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T07:02:57Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953196/job/147272178213",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272178213,
+   "name": "unit-tests-api",
+   "started_at": "2026-12-08T06:53:34Z",
+   "status": "completed"
+  }
+ ],
+ "total_count": 1
+}

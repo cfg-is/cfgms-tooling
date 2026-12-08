@@ -1,0 +1,77 @@
+[
+ {
+  "parameters": {
+   "do_not_enforce_on_create": false,
+   "required_status_checks": [
+    {
+     "context": "unit-tests"
+    },
+    {
+     "context": "integration-tests"
+    },
+    {
+     "context": "Build Gate"
+    },
+    {
+     "context": "security-deployment-gate"
+    },
+    {
+     "context": "Controller Integration Tests (Linux)"
+    },
+    {
+     "context": "zizmor"
+    },
+    {
+     "context": "CLA signature check"
+    },
+    {
+     "context": "trivy-scan"
+    },
+    {
+     "context": "CodeQL"
+    },
+    {
+     "context": "frontend-checks"
+    },
+    {
+     "context": "fleet-e2e-tests"
+    },
+    {
+     "context": "steward-compat-e2e"
+    }
+   ],
+   "strict_required_status_checks_policy": false
+  },
+  "ruleset_id": 11647684,
+  "ruleset_source": "cfg-is/cfgms",
+  "ruleset_source_type": "Repository",
+  "type": "required_status_checks"
+ },
+ {
+  "parameters": {
+   "check_response_timeout_minutes": 30,
+   "grouping_strategy": "ALLGREEN",
+   "max_entries_to_build": 2,
+   "max_entries_to_merge": 5,
+   "merge_method": "SQUASH",
+   "min_entries_to_merge": 1,
+   "min_entries_to_merge_wait_minutes": 0
+  },
+  "ruleset_id": 11647684,
+  "ruleset_source": "cfg-is/cfgms",
+  "ruleset_source_type": "Repository",
+  "type": "merge_queue"
+ },
+ {
+  "ruleset_id": 11647684,
+  "ruleset_source": "cfg-is/cfgms",
+  "ruleset_source_type": "Repository",
+  "type": "deletion"
+ },
+ {
+  "ruleset_id": 11647684,
+  "ruleset_source": "cfg-is/cfgms",
+  "ruleset_source_type": "Repository",
+  "type": "non_fast_forward"
+ }
+]

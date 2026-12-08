@@ -1,0 +1,18 @@
+{
+ "check_runs": [
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T07:31:03Z",
+   "conclusion": "failure",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48010086541/job/147285894631",
+   "head_sha": "015bff64cc3e7af500028d87cbd9ceae7d2182c0",
+   "id": 147285894631,
+   "name": "Windows Unit Tests (controller, cert, controlplane, sqlite)",
+   "started_at": "2026-12-08T07:23:14Z",
+   "status": "completed"
+  }
+ ],
+ "total_count": 1
+}
