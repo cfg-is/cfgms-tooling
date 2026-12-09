@@ -754,6 +754,25 @@ class AuditClose(unittest.TestCase):
             self.assertEqual(self.secret_check("gap %s here\n" % samples[name]), (1, "SECRET_RULE:" + name), name)
         self.assertEqual(self.secret_check("a plain gap line\n"), (0, "SECRET_CLEAN"))
 
+    def test_a_failing_grep_refuses(self):
+        """grep fails (exit 2) inside secret-check: not a clean answer, so
+        the gap text with a token shape is refused, never posted."""
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        bad = self.root / "badgrep"
+        bad.mkdir()
+        (bad / "grep").write_text("#!/bin/sh\nexit 2\n")
+        (bad / "grep").chmod(0o755)
+        path = os.pathsep.join([str(bad), str(self.root / "bin"), GUARD, os.environ["PATH"]])
+        env = self.env({"PATH": path})
+        r = subprocess.run([BASH, os.path.join(SCRIPT_DIR, "..", "pipeline-helper.sh"), "secret-check"],
+                           input="ghp_" + "a1B2" * 9 + "\n", capture_output=True, text=True, env=env, timeout=60)
+        self.assertEqual((r.returncode, r.stdout.strip()), (2, "SECRET_CHECK_FAILED:grep"))
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file",
+                   self.gaps("token ghp_" + "a1B2" * 9 + "\n"), expect_rc=3, env_extra={"PATH": path})
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:gaps_secret_check_failed"])
+        self.assertEqual((self.gh, self.pq), ([], []))
+
     def test_a_check_that_does_not_run_refuses(self):
         """No bash for the check: the gap text is not known clean."""
         write_run(self.runs, RUN, 7, REPORT)
