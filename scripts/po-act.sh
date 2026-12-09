@@ -1753,6 +1753,11 @@ case "$cmd" in
               echo "DISPATCH_REFUSED:${epic_label}:other_host_newer (host ${epic_lh} holds or held the epic lease after this host's FAILED run: the retry history here is not the newest)"
               exit 3
             fi
+          elif [[ "$epic_ls" != FREE:* ]]; then
+            # Neither FREE nor HELD (LEASE_STATUS_ERROR, no answer): another host's
+            # lease cannot be ruled out, so the retry does not go on (Issue #154).
+            echo "DISPATCH_REFUSED:${epic_label}:epic_lease_unknown"
+            exit 3
           fi
           retry_check_args=(check --epic "$epic" --kind "$epic_retry_kind" "--diagnosis=${epic_diag}" "--change=${epic_change}")
           [[ -n "$epic_note" ]] && retry_check_args+=(--note-file "$epic_note")

@@ -133,7 +133,7 @@ Distributed leases (multi-host cron coordination — atomic git-ref lock):
   lease-acquire <key> [ttl_seconds]              Try to claim <key>; ACQUIRED/RECLAIMED (rc0), HELD (rc1), ACQUIRE_ERROR (rc2)
   lease-release <key>                            Release <key> (idempotent)
   lease-renew <key> [ttl_seconds]                Extend a lease this host holds; RENEWED (rc0), NOT_HOLDER (rc1), RENEW_ERROR (rc2)
-  lease-status <key>                             HELD:<holder>:exp:expired | FREE
+  lease-status <key>                             HELD:<holder>:exp:expired | FREE (rc0; FREE only on HTTP 404), LEASE_STATUS_ERROR:<key>:<reason> (rc2)
   lease-list                                     TSV of all live leases: key, holder, exp, expired
   lease-gc                                       Delete all expired lease refs (run from cleanup-stale)
 
@@ -1626,15 +1626,33 @@ PYEOF
     ;;
 
   lease-status)
-    # lease-status <key>  →  HELD:<key>:<holder>:exp=<exp>:expired=<bool> | FREE:<key>
+    # lease-status <key>  →  HELD:<key>:<holder>:exp=<exp>:expired=<bool> (rc0)
+    #                      | FREE:<key> (rc0, only on a confirmed HTTP 404 for the ref)
+    #                      | LEASE_STATUS_ERROR:<key>:<reason> (rc2, the ref could not be read)
     key=$(printf '%s' "${1:?Usage: lease-status <key>}" | tr -c 'A-Za-z0-9._-' '-')
     owner="${REPO%%/*}"; name="${REPO##*/}"
-    # Key off exit status, not stdout: gh api writes the 404 body to stdout and
-    # ignores --jq on error, so an empty-stdout test would misread a free key.
-    if ! cur_sha=$(gh api "repos/${owner}/${name}/git/ref/cfgms-lease/${key}" --jq '.object.sha' 2>/dev/null); then
-      cur_sha=""
+    # FREE is decided from the HTTP status, never from empty output: gh api writes
+    # the error body to stdout, ignores --jq on error and prints
+    # "gh: <message> (HTTP <code>)" on stderr. Any failure that is not a 404
+    # (5xx, rate limit, transport) means "not known", not "free" (Issue #154).
+    err_file=$(mktemp) || { echo "LEASE_STATUS_ERROR:${key}:no_temp_file"; exit 2; }
+    ls_rc=0
+    cur_sha=$(gh api "repos/${owner}/${name}/git/ref/cfgms-lease/${key}" --jq '.object.sha' 2>"$err_file") || ls_rc=$?
+    ls_err=$(tr '\n' ' ' < "$err_file"); rm -f "$err_file"
+    if [ "$ls_rc" -ne 0 ]; then
+      ls_http=$(printf '%s' "$ls_err" | grep -oE 'HTTP [0-9]{3}' | tail -1 | cut -d' ' -f2 || true)
+      case "$ls_http" in
+        404) echo "FREE:${key}"; exit 0 ;;
+        429) ls_reason="rate_limited" ;;
+        403) if printf '%s' "$ls_err" | grep -qi 'rate limit'; then ls_reason="rate_limited"; else ls_reason="http_403"; fi ;;
+        "") ls_reason="transport" ;;
+        *) ls_reason="http_${ls_http}" ;;
+      esac
+      echo "LEASE_STATUS_ERROR:${key}:${ls_reason}"; exit 2
     fi
-    if [ -z "$cur_sha" ]; then echo "FREE:${key}"; exit 0; fi
+    if ! printf '%s' "$cur_sha" | grep -qxE '[0-9a-f]{40}([0-9a-f]{24})?'; then
+      echo "LEASE_STATUS_ERROR:${key}:unparseable"; exit 2
+    fi
     cur_msg=$(gh api "repos/${owner}/${name}/git/commits/${cur_sha}" --jq '.message' 2>/dev/null || true)
     cur_exp=$(printf '%s' "$cur_msg" | grep -oE 'exp=[0-9]+' | head -1 | cut -d= -f2)
     cur_holder=$(printf '%s' "$cur_msg" | grep -oE 'holder=[^ ]+' | head -1 | cut -d= -f2)

@@ -359,6 +359,15 @@ t9_out=$(MOCK_LEASE_STATUS="HELD:epic-555:host-b:exp=1:expired=true" CFGMS_HOST_
 check_eq "T9r: another host's epic lease -> exits 3" "$t9_rc" "3"
 check_contains "T9r: other_host_newer" "$t9_out" "DISPATCH_REFUSED:epic-555:other_host_newer"
 check_eq "T9r: other host: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# a lease-status read that failed (neither FREE nor HELD) cannot rule out another
+# host's lease, so the retry is refused (Issue #154)
+t9_rc=0
+t9_out=$(MOCK_LEASE_STATUS="LEASE_STATUS_ERROR:epic-555:http_502" CFGMS_HOST_ID=host-a \
+  run_epic_keep 555 --item-id PVTI_other --retry diagnosed --diagnosis "$DIAG" \
+  --change "the owner now builds the proto package first") || t9_rc=$?
+check_eq "T9r: a lease-status error -> exits 3" "$t9_rc" "3"
+check_contains "T9r: epic_lease_unknown" "$t9_out" "DISPATCH_REFUSED:epic-555:epic_lease_unknown"
+check_eq "T9r: lease unknown: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 t9_rc=0
 t9_out=$(MOCK_LEASE_STATUS="HELD:epic-555:host-a:exp=1:expired=true" CFGMS_HOST_ID=host-a \
   run_epic_keep 555 --item-id PVTI_other --retry diagnosed --diagnosis "$DIAG" \
