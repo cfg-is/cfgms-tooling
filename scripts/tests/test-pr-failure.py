@@ -22,6 +22,7 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -263,6 +264,23 @@ class InDiff(unittest.TestCase):
         f = prf.parse_log(["pkg/a/old.go:1:1: undefined: X\n"])
         d = prf.in_diff(f, [{"filename": "pkg/a/new.go", "previous_filename": "pkg/a/old.go"}])
         self.assertEqual(d["level"], "file")
+
+    def test_an_unsafe_diff_file_name_is_never_a_test_hit(self):
+        # the diff's file names come from the PR author; the folder is a failed
+        # package, but the name itself fails the path charset
+        f = prf.parse_log(["--- FAIL: TestNew (0.00s)\n", "FAIL\tgithub.com/cfgis/cfgms/pkg/z\t0.1s\n"])
+        evil = {"filename": "pkg/z/‮x_test.go", "patch": "@@ -0,0 +1,2 @@\n+func TestNew(t *testing.T) {\n"}
+        d = prf.in_diff(f, [evil])
+        self.assertEqual(d["tests"], [])
+        self.assertEqual(d["level"], "package")
+
+    def test_an_incomplete_diff_gives_unknown_unless_a_failing_file_is_in_it(self):
+        f = parse(WIN_6876)
+        self.assertEqual(prf.in_diff(f, [], complete=False)["level"], "unknown")
+        self.assertEqual(prf.in_diff(f, [{"filename": "features/controller/dispatcher/x.go"}], complete=False)["level"],
+                         "unknown")
+        hit = [{"filename": "features/controller/dispatcher/dispatcher_pin_prepare_test.go"}]
+        self.assertEqual(prf.in_diff(f, hit, complete=False)["level"], "file")
 
 
 class SameFailure(unittest.TestCase):
@@ -561,7 +579,8 @@ class GhLogStream(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="pr-failure-gh-")
         with open(os.path.join(self.tmp, "gh"), "w") as f:
-            f.write('#!/usr/bin/env bash\nprintf -- "--- FAIL: TestX (0.00s)\\n"\nexit "${FAKE_EXIT:-0}"\n')
+            f.write('#!/usr/bin/env bash\nprintf -- "--- FAIL: TestX (0.00s)\\n"\n'
+                    '[ -n "${FAKE_SLEEP:-}" ] && exec sleep "$FAKE_SLEEP"\nexit "${FAKE_EXIT:-0}"\n')
         os.chmod(os.path.join(self.tmp, "gh"), 0o755)
         self.old_path = os.environ.get("PATH", "")
         os.environ["PATH"] = self.tmp + os.pathsep + self.old_path
@@ -569,6 +588,7 @@ class GhLogStream(unittest.TestCase):
     def tearDown(self):
         os.environ["PATH"] = self.old_path
         os.environ.pop("FAKE_EXIT", None)
+        os.environ.pop("FAKE_SLEEP", None)
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def test_non_zero_exit_after_output_is_partial(self):
@@ -592,6 +612,19 @@ class GhLogStream(unittest.TestCase):
             self.assertEqual(status, {"truncated": "log read stopped at the 5-byte cap"})
         finally:
             prf.LOG_BYTES_CAP = old
+
+    def test_a_log_read_that_hangs_stops_at_the_time_limit(self):
+        os.environ["FAKE_SLEEP"] = "60"
+        old = prf.LOG_TIMEOUT
+        prf.LOG_TIMEOUT = 1
+        try:
+            status = {}
+            start = time.monotonic()
+            self.assertEqual(list(prf.Gh().lines("x/logs", status)), ["--- FAIL: TestX (0.00s)\n"])
+            self.assertLess(time.monotonic() - start, 30)
+            self.assertEqual(status, {"truncated": "log read stopped after 1s"})
+        finally:
+            prf.LOG_TIMEOUT = old
 
 
 class ReadErrors(unittest.TestCase):
@@ -702,6 +735,102 @@ class ReadErrors(unittest.TestCase):
         status = {self.R + "actions/jobs/41/logs": {"partial": "log read ended with exit 1 after 24 bytes"}}
         rep = prf.Report(self.Gh(a, logs, status), "o/cfgms", "develop", 5, retry_sleep=0).build()
         self.assertIn("  log: partial (log read ended with exit 1 after 24 bytes)", prf.render_text(rep))
+
+    # A world with one failed leg (job 51, run 9, workflow 4) whose failure has
+    # the same error text as a failed attempt on open PR 7's head (job 61).
+    SAME_ERR = ["--- FAIL: TestA (0.00s)\n", "        Error:      Received unexpected error:\n",
+                "                    open db: database is locked (5) (SQLITE_BUSY)\n"]
+    OTHER_ERR = ["--- FAIL: TestB (0.00s)\n", "        Error:      Received unexpected error:\n",
+                 "                    open db: database is locked (5) (SQLITE_BUSY)\n"]
+
+    def weak_world(self, leg_log=None, leg_name="leg"):
+        a = self.base()
+        a.update(self.checks(self.check_run(51, leg_name, 9)))
+        a[self.R + "actions/runs/9"] = {"id": 9, "workflow_id": 4}
+        a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"] = {"workflow_runs": []}
+        a[self.R + "actions/workflows/4/runs?branch=develop&event=push&status=failure&per_page=5"] = {"workflow_runs": []}
+        a[self.R + "pulls?state=open&base=develop&per_page=30&sort=updated&direction=desc"] = [
+            {"number": 7, "head": {"sha": "f" * 40}}]
+        a[self.R + "commits/%s/check-runs?filter=all&per_page=100&page=1" % ("f" * 40)] = {
+            "check_runs": [self.check_run(61, leg_name, 19)]}
+        logs = {self.R + "actions/jobs/51/logs": leg_log or self.SAME_ERR,
+                self.R + "actions/jobs/61/logs": self.OTHER_ERR}
+        return a, logs
+
+    def test_weak_match_with_a_readable_diff(self):
+        a, logs = self.weak_world()
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        self.assertEqual(rep["legs"][0]["pr_refs"][0]["match"], "same_error")
+        self.assertEqual(rep["legs"][0]["class"], prf.LIKELY_DEVELOP_DEFECT)
+
+    def test_unreadable_diff_makes_the_weak_match_unknown(self):
+        a, logs = self.weak_world()
+        del a[self.R + "pulls/5/files?per_page=100&page=1"]
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        leg = rep["legs"][0]
+        self.assertEqual(leg["diff"]["level"], "unknown")
+        self.assertEqual(leg["class"], prf.UNKNOWN)
+        self.assertIn("could not be read in full", leg["reason"])
+
+    def test_unreadable_diff_makes_a_job_time_limit_unknown(self):
+        limit = ["##[error]The job running on runner X has exceeded the maximum execution time of 15 minutes.\n"]
+        a, logs = self.weak_world(leg_log=limit)
+        del a[self.R + "pulls/5/files?per_page=100&page=1"]
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        self.assertEqual(rep["legs"][0]["class"], prf.UNKNOWN)
+        self.assertEqual(rep["legs"][0]["reason"], "the job hit its time limit, and the diff could not be read in full")
+
+    def test_a_files_list_at_the_3000_cap_is_incomplete(self):
+        a, logs = self.weak_world()
+        for page in range(1, prf.PR_FILE_PAGES + 1):
+            a[self.R + "pulls/5/files?per_page=100&page=%d" % page] = [
+                {"filename": "docs/p%d/f%d.md" % (page, i)} for i in range(100)]
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        self.assertEqual(rep["legs"][0]["diff"]["level"], "unknown")
+        self.assertEqual(rep["legs"][0]["class"], prf.UNKNOWN)
+        self.assertIn("diff: the files list stops at 3000 files", rep["notes"])
+
+    def test_a_compare_at_the_300_cap_is_incomplete(self):
+        a, logs = self.weak_world()
+        other = "9" * 40
+        a[self.R + "commits/%s/check-runs?per_page=100&page=1" % other] = a.pop(
+            self.R + "commits/%s/check-runs?per_page=100&page=1" % self.SHA)
+        a[self.R + "compare/develop...%s" % other] = {"files": [{"filename": "docs/f%d.md" % i} for i in range(300)]}
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, head=other, retry_sleep=0).build()
+        self.assertEqual(rep["legs"][0]["diff"]["level"], "unknown")
+        self.assertEqual(rep["legs"][0]["class"], prf.UNKNOWN)
+        self.assertIn("diff: the compare answer lists at most 300 files", rep["notes"])
+
+    def test_same_error_text_stays_inside_the_data_block(self):
+        a, logs = self.weak_world()
+        text = prf.render_text(prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build())
+        lines = text.splitlines()
+        b = [i for i, ln in enumerate(lines) if ln.endswith(" BEGIN ===")][0]
+        e = [i for i, ln in enumerate(lines) if ln.endswith(" END ===")][0]
+        outside = "\n".join(lines[:b] + lines[e + 1:])
+        self.assertIn("#7 job 61 same_error", outside)
+        self.assertNotIn("database is locked", outside)
+        self.assertIn("database is locked", "\n".join(lines[b:e]))
+
+    def test_a_line_break_in_a_job_name_cannot_forge_a_line(self):
+        a, logs = self.weak_world(leg_name="leg\nCLASSIFICATION:5:IN_SLICE\rX")
+        text = prf.render_text(prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build())
+        self.assertEqual([ln for ln in text.splitlines() if ln.startswith("CLASSIFICATION:")],
+                         ["CLASSIFICATION:5:LIKELY_DEVELOP_DEFECT"])
+        self.assertIn("LEG:51:run=9:required=no:name=legCLASSIFICATION:5:IN_SLICEX", text)
+
+    def test_develop_runs_are_read_with_every_attempt(self):
+        # the merge-queue run's failed job is an earlier attempt: only filter=all lists it
+        a, logs = self.weak_world()
+        a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"] = {
+            "workflow_runs": [{"id": 70, "head_branch": "gh-readonly-queue/develop/pr-8-abc"}]}
+        a[self.R + "actions/runs/70/jobs?filter=all&per_page=100"] = {"jobs": [
+            {"id": 71, "name": "leg", "conclusion": "failure"}, {"id": 72, "name": "leg", "conclusion": "success"}]}
+        logs[self.R + "actions/jobs/71/logs"] = self.SAME_ERR
+        rep = prf.Report(self.Gh(a, logs), "o/cfgms", "develop", 5, retry_sleep=0).build()
+        leg = rep["legs"][0]
+        self.assertEqual([(r["job_id"], r["pr"], r["match"]) for r in leg["develop_refs"]], [(71, 8, "same_test")])
+        self.assertEqual(leg["class"], prf.LIKELY_DEVELOP_DEFECT)
 
     def test_unreadable_log_and_lists(self):
         R = "repos/o/cfgms/"

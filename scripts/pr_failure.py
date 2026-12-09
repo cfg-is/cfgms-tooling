@@ -53,6 +53,7 @@ import re
 import secrets
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 
@@ -81,6 +82,9 @@ REFS_SHOWN = 3
 GH_TIMEOUT = 120
 LOG_BYTES_CAP = 64 * 1024 * 1024
 RETRY_SLEEP = 2.0         # seconds before the one retry of a 403 / 429 read
+PR_FILE_PAGES = 30        # pulls/N/files pages of 100 (GitHub lists at most 3000 files)
+COMPARE_FILES = 300       # GitHub's compare answer lists at most 300 files
+LOG_TIMEOUT = 300         # seconds one job log read may take
 
 # Failed jobs that only report the result of other jobs of their run. A job is
 # an aggregate only when its name is here or is a required check of the base
@@ -90,7 +94,9 @@ AGGREGATE_NAMES = {"unit-tests", "Build Gate", "integration-tests", "test-summar
 
 _TS = re.compile(r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z ?")
 _ANSI = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\x1b[()][A-Za-z0-9]|\[[0-9;]*m")
-_CTRL = re.compile(r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
+# Control characters, line breaks included (a job name is one line), and
+# invisible / bidi format characters. A tab is made a space first.
+_CTRL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f\u200b-\u200f\u2028\u2029\u202a-\u202e\u2066-\u2069\ufeff]")
 _SAFE_PATH = re.compile(r"^[A-Za-z0-9_./-]{1,300}$")
 _SAFE_FUNC = re.compile(r"^[A-Za-z0-9_./*()\[\]{},\-]{1,200}$")
 _RETRYABLE = re.compile(r"\b(?:403|429)\b|rate limit", re.I)
@@ -137,7 +143,8 @@ class Gh:
         """The text lines of a job log, read as a stream (a log can be many MB).
 
         status (a dict), when given, gets "truncated" (the read stopped at
-        LOG_BYTES_CAP) and "partial" (gh exited non-zero after some output).
+        LOG_BYTES_CAP or after LOG_TIMEOUT seconds) and "partial" (gh exited
+        non-zero after some output).
         """
         status = status if status is not None else {}
         try:
@@ -145,6 +152,15 @@ class Gh:
                                  stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
         except OSError as e:
             raise GhError(type(e).__name__)
+        timed_out = threading.Event()
+
+        def stop():
+            timed_out.set()
+            p.kill()
+
+        timer = threading.Timer(LOG_TIMEOUT, stop)
+        timer.daemon = True
+        timer.start()
         read = 0
         cut = False
         try:
@@ -155,11 +171,16 @@ class Gh:
                     break
                 yield raw.decode("utf-8", "replace")
         finally:
+            timer.cancel()
             if p.poll() is None:
                 p.kill()
             p.stdout.close()
             rc = p.wait()
-        if cut:
+        if timed_out.is_set():
+            if read == 0:
+                raise GhError("log read timed out after %ds" % LOG_TIMEOUT)
+            status["truncated"] = "log read stopped after %ds" % LOG_TIMEOUT
+        elif cut:
             status["truncated"] = "log read stopped at the %d-byte cap" % LOG_BYTES_CAP
         elif rc != 0:
             if read == 0:
@@ -501,8 +522,14 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
 
 # --- diff -----------------------------------------------------------------
 
-def in_diff(facts, files):
-    """Where the failure meets the diff: level "file", "package" or "none"."""
+def in_diff(facts, files, complete=True):
+    """Where the failure meets the diff: level "file", "package", "none" or
+    "unknown".
+
+    complete is False when the diff could not be read or its list may be cut
+    at GitHub's cap. Then a failing file found in the list is still "file",
+    but no other level can be known: the result is "unknown".
+    """
     names = set()
     for f in files:
         if f.get("filename"):
@@ -532,7 +559,12 @@ def in_diff(facts, files):
                 break
     pkg_hits = [d for d in fail_dirs if d in diff_dirs]
     outside = [f for f in facts.files if f not in names]
-    level = "file" if (hits or test_hits) else ("package" if pkg_hits else "none")
+    if hits or test_hits:
+        level = "file"
+    elif not complete:
+        level = "unknown"
+    else:
+        level = "package" if pkg_hits else "none"
     return {"level": level, "files": hits, "tests": test_hits, "packages": pkg_hits,
             "files_not_in_diff": outside[:10]}
 
@@ -580,12 +612,16 @@ def classify_leg(facts, diff, develop_refs, pr_refs):
     """(class, reason) for one failed leg.
 
     In order: a shard that ran out of time; a strong match on a merge-queue or
-    base-branch run; a failing file or test in the diff; a strong match on
-    another open pull request, or a weak match anywhere (a weak match counts
-    only after the diff check); else UNKNOWN.
+    base-branch run; a failing file or test in the diff; a diff that could not
+    be read in full (UNKNOWN); a strong match on another open pull request, or
+    a weak match anywhere (a weak match counts only after the diff check);
+    else UNKNOWN.
     """
     kind = facts.timeout_kind()
+    unknown_diff = diff["level"] == "unknown"
     if kind == "budget" and not facts.tests and facts.panic_func() is None:
+        if facts.timeout is None and unknown_diff:
+            return UNKNOWN, "the job hit its time limit, and the diff could not be read in full"
         if facts.timeout is None and diff["level"] != "none":
             return UNKNOWN, ("the job hit its time limit, and a failing file or package is in the diff: "
                              "the slice may have made it slower")
@@ -594,6 +630,10 @@ def classify_leg(facts, diff, develop_refs, pr_refs):
         return LIKELY_DEVELOP_DEFECT, "the same failure is on a merge-queue or base-branch run"
     if diff["level"] == "file":
         return IN_SLICE, "a failing file or test is in the diff"
+    if facts.read_error:
+        return UNKNOWN, "the job log could not be read"
+    if unknown_diff:
+        return UNKNOWN, "the diff could not be read in full, so a failing file may be in it"
     if _matched(pr_refs):
         return LIKELY_DEVELOP_DEFECT, "the same failure is on another open pull request, and no failing file is in the diff"
     weak = _matched(develop_refs, WEAK) + _matched(pr_refs, WEAK)
@@ -816,16 +856,23 @@ class Report:
         return refs, read, failed
 
     def diff_files(self, pr, head):
-        """The files of the diff: the PR's files, or for another head (--head) the compare of base...head."""
+        """(files, complete): the PR's files, or for another head (--head) the
+        compare of base...head. complete is False when the list may be cut
+        (GitHub lists at most 3000 PR files and 300 compare files)."""
         if head == (pr.get("head") or {}).get("sha"):
-            return self.paged("pulls/%d/files" % self.pr, cap_pages=30)
+            files = self.paged("pulls/%d/files" % self.pr, cap_pages=PR_FILE_PAGES)
+            if len(files) >= PR_FILE_PAGES * 100:
+                self.notes.append("diff: the files list stops at %d files" % (PR_FILE_PAGES * 100))
+                return files, False
+            return files, True
         base_ref = (pr.get("base") or {}).get("ref") or self.base
         data = self.read_json(self.api("compare/%s...%s" % (urllib.parse.quote(base_ref, safe=""), head)))
         self.notes.append("diff: compare %s...%s (the head given with --head)" % (sanitize(base_ref, 100), head[:12]))
         files = data.get("files") or []
-        if len(files) >= 300:
-            self.notes.append("diff: the compare answer lists at most 300 files")
-        return files
+        if len(files) >= COMPARE_FILES:
+            self.notes.append("diff: the compare answer lists at most %d files" % COMPARE_FILES)
+            return files, False
+        return files, True
 
     def build(self):
         try:
@@ -838,9 +885,9 @@ class Report:
         except GhError as e:
             raise ReportFailed("checks_read", str(e))
         try:
-            files = self.diff_files(pr, head)
+            files, diff_complete = self.diff_files(pr, head)
         except GhError as e:
-            files = []
+            files, diff_complete = [], False
             self.notes.append("diff unreadable: %s" % e)
         required = self.required_contexts()
 
@@ -883,7 +930,7 @@ class Report:
                 j["pr_refs"], j["prs_checked"], j["prs_failed"] = [], 0, 0
                 j["class"], j["reason"] = UNKNOWN, "not a GitHub Actions job: no log to read"
                 continue
-            j["diff"] = in_diff(f, files)
+            j["diff"] = in_diff(f, files, complete=diff_complete)
             j["develop_refs"], j["develop_checked"], j["develop_failed"] = self.develop_refs(j["raw_name"], j["run_id"], f)
             j["pr_refs"], j["prs_checked"], j["prs_failed"] = self.pr_refs(j["raw_name"], f)
             read_failures += j["develop_failed"] + j["prs_failed"]
