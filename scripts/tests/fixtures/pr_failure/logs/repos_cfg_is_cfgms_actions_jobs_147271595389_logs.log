@@ -1,0 +1,156 @@
+﻿2026-12-08T06:52:18.6831364Z Current runner version: '2.338.2'
+2026-12-08T06:52:18.6852422Z ##[group]Runner Image Provisioner
+2026-12-08T06:52:18.6853075Z Hosted Compute Agent
+2026-12-08T06:52:18.6853509Z Version: 20261111.635
+2026-12-08T06:52:18.6853965Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-08T06:52:18.6854594Z Build Date: 2026-11-11T01:49:01Z
+2026-12-08T06:52:18.6855265Z Worker ID: {739caefe-8c7f-4879-b0bf-7eba1b23a0f6}
+2026-12-08T06:52:18.6855801Z Region: westus3
+2026-12-08T06:52:18.6856227Z Cloud: Azure
+2026-12-08T06:52:18.6856636Z ##[endgroup]
+2026-12-08T06:52:18.6857683Z ##[group]Operating System
+2026-12-08T06:52:18.6858150Z Microsoft Windows Server 2025
+2026-12-08T06:52:18.6858602Z 10.0.26100
+2026-12-08T06:52:18.6859013Z Datacenter
+2026-12-08T06:52:18.6859394Z ##[endgroup]
+2026-12-08T06:56:55.3322138Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-char-empty shell=bash]
+2026-12-08T06:56:55.3323748Z 2026/12/08 06:54:04 [WARN] Received script terminal event with empty steward_id — ignoring [event_type=script_completed]
+2026-12-08T06:56:55.3325070Z 2026/12/08 06:54:04 [WARN] Received script terminal event with no execution_id [event_type=script_completed device_id=device-1]
+2026-12-08T06:56:55.3326138Z 2026/12/08 06:54:04 [WARN] Received script terminal event with no execution_id [event_type=script_completed device_id=device-1]
+2026-12-08T06:56:55.3326909Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3327484Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3328222Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-char-idem shell=bash]
+2026-12-08T06:56:55.3329147Z 2026/12/08 06:54:04 [INFO] Script execution completed [device_id=device-1 execution_id=exec-char-idem state=failed]
+2026-12-08T06:56:55.3330472Z 2026/12/08 06:54:04 [INFO] Re-queued idempotent execution after failure [device_id=device-1 execution_id=496c1133-8d07-4297-803f-db4abc0be6fa]
+2026-12-08T06:56:55.3331712Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=496c1133-8d07-4297-803f-db4abc0be6fa shell=bash]
+2026-12-08T06:56:55.3332497Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3333013Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3334000Z 2026/12/08 06:54:04 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=exec-lk error=pinned script requires an API scope: privilege lookup failed]
+2026-12-08T06:56:55.3335513Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-lk shell=bash]
+2026-12-08T06:56:55.3336211Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3336808Z --- FAIL: TestDispatcher_PinnedPrivilegeLookupFailure_IsRetriedNotEnded (0.02s)
+2026-12-08T06:56:55.3339224Z     dispatcher_pin_prepare_test.go:221: 
+2026-12-08T06:56:55.3340194Z         	Error Trace:	D:/a/cfgms/cfgms/features/controller/dispatcher/dispatcher_pin_prepare_test.go:191
+2026-12-08T06:56:55.3341702Z         	            				D:/a/cfgms/cfgms/features/controller/dispatcher/dispatcher_pin_prepare_test.go:221
+2026-12-08T06:56:55.3342424Z         	Error:      	Not equal: 
+2026-12-08T06:56:55.3343009Z         	            	expected: 1
+2026-12-08T06:56:55.3343460Z         	            	actual  : 0
+2026-12-08T06:56:55.3344124Z         	Test:       	TestDispatcher_PinnedPrivilegeLookupFailure_IsRetriedNotEnded
+2026-12-08T06:56:55.3345033Z         	Messages:   	maintenance re-queues it
+2026-12-08T06:56:55.3345540Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3346413Z 2026/12/08 06:54:04 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=exec-sc error=pinned script requires an API scope]
+2026-12-08T06:56:55.3347524Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T06:56:55.3348299Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3348965Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3349895Z 2026/12/08 06:54:04 [INFO] Device lock released for cancelled execution [device_id=device-1 execution_id=3e55c748-4420-491a-b8ba-273be20e2e6d]
+2026-12-08T06:56:55.3352179Z 2026/12/08 06:54:04 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=3e55c748-4420-491a-b8ba-273be20e2e6d error=pinned script differs from the evaluated script: pinned version is missing or damaged: failed to resolve pinned script "pinned-idem": script not found in the library chain: pinned-idem (version 1.0.0): key: configuration not found]
+2026-12-08T06:56:55.3354593Z 2026/12/08 06:54:04 [INFO] Not recording undelivered execution: its job is already terminal [execution_id=3e55c748-4420-491a-b8ba-273be20e2e6d job_id=5a47759f-7fc0-4cef-89b0-62c19dcfe9bb]
+2026-12-08T06:56:55.3356112Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T06:56:55.3356852Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3357434Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3358377Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=a2c8cfd6-079d-4652-849c-a7077675a876 shell=bash]
+2026-12-08T06:56:55.3359516Z 2026/12/08 06:54:04 [INFO] Script execution completed [device_id=device-1 execution_id=a2c8cfd6-079d-4652-849c-a7077675a876 state=failed]
+2026-12-08T06:56:55.3360713Z 2026/12/08 06:54:04 [INFO] Re-queued idempotent execution after failure [device_id=device-1 execution_id=64aad0bf-1c36-4c63-8eea-b514ccd5727a]
+2026-12-08T06:56:55.3362992Z 2026/12/08 06:54:04 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=64aad0bf-1c36-4c63-8eea-b514ccd5727a error=pinned script differs from the evaluated script: pinned version is missing or damaged: failed to resolve pinned script "pinned-idem": script not found in the library chain: pinned-idem (version 1.0.0): key: configuration not found]
+2026-12-08T06:56:55.3364910Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3365452Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3366949Z 2026/12/08 06:54:04 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=exec-u error=failed to resolve script "not-in-library" from repository: script not found in the library chain: not-in-library (version latest): key: configuration not found]
+2026-12-08T06:56:55.3368312Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3368836Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3370817Z 2026/12/08 06:54:04 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=exec-step error=pinned script differs from the evaluated script: pinned version is missing or damaged: failed to resolve pinned script "pinned-idem": script not found in the library chain: pinned-idem (version 1.0.0): key: configuration not found]
+2026-12-08T06:56:55.3372475Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3372998Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3373949Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-001 shell=bash]
+2026-12-08T06:56:55.3374620Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3375277Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3376026Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-001 shell=bash]
+2026-12-08T06:56:55.3377000Z 2026/12/08 06:54:04 [INFO] Script execution completed [device_id=device-1 execution_id=exec-001 state=completed]
+2026-12-08T06:56:55.3377930Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-002 shell=bash]
+2026-12-08T06:56:55.3378598Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3379121Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=50ms]
+2026-12-08T06:56:55.3379675Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3380201Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3380963Z 2026/12/08 06:54:04 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-001 shell=bash]
+2026-12-08T06:56:55.3381657Z 2026/12/08 06:54:04 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3382175Z 2026/12/08 06:54:04 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3383369Z 2026/12/08 06:54:04 [ERROR] Failed to send execute_script command [device_id=device-1 execution_id=exec-big error=script exceeds maximum inline size of 1 MB (execution_id=exec-big, size=1048577 bytes)]
+2026-12-08T06:56:55.3384442Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3385120Z 2026/12/08 06:54:05 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3385878Z 2026/12/08 06:54:05 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-001 shell=bash]
+2026-12-08T06:56:55.3386840Z 2026/12/08 06:54:05 [INFO] Script execution completed [device_id=device-1 execution_id=exec-001 state=completed]
+2026-12-08T06:56:55.3387588Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3388120Z 2026/12/08 06:54:05 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3388889Z 2026/12/08 06:54:05 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-001 shell=bash]
+2026-12-08T06:56:55.3389809Z 2026/12/08 06:54:05 [INFO] Script execution completed [device_id=device-1 execution_id=exec-001 state=failed]
+2026-12-08T06:56:55.3390532Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3391062Z 2026/12/08 06:54:05 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3391896Z 2026/12/08 06:54:05 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-001 shell=bash]
+2026-12-08T06:56:55.3393379Z 2026/12/08 06:54:05 [ERROR] Failed to acknowledge completion; recording terminal outcome anyway [device_id=device-2 execution_id=exec-001 error=failed to acknowledge completion: execution exec-001 not found for device device-2]
+2026-12-08T06:56:55.3394644Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3395313Z 2026/12/08 06:54:05 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3396291Z 2026/12/08 06:54:05 [ERROR] Failed to send execute_script command [device_id=device-1 execution_id=exec-001 error=send command: simulated network failure]
+2026-12-08T06:56:55.3475140Z 2026/12/08 06:54:05 [WARN] Ignoring late result for a job that is already terminal [device_id=device-1 execution_id=exec-late job_id=job-late run_id=run-late-script recorded_status=cancelled]
+2026-12-08T06:56:55.3475959Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3476503Z 2026/12/08 06:54:05 [INFO] Sent execute_script command [device_id=steward-1 execution_id=exec-lib shell=bash]
+2026-12-08T06:56:55.3477320Z 2026/12/08 06:54:05 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3478975Z 2026/12/08 06:54:05 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=b5be7bda-0c1a-432b-a0c4-c72493bd8bc6 error=pinned script differs from the evaluated script: pinned version is missing or damaged: failed to resolve pinned script "pinned-idem": stored script is damaged: failed to parse script: yaml: line 1: did not find expected ',' or ']']
+2026-12-08T06:56:55.3481536Z 2026/12/08 06:54:05 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T06:56:55.3482268Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3482811Z 2026/12/08 06:54:05 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3485247Z 2026/12/08 06:54:05 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=cab17316-2126-4316-90a5-e15825a5296b error=pinned script differs from the evaluated script: pinned version is missing or damaged: failed to resolve pinned script "pinned-idem": script not found in the library chain: pinned-idem (version 1.0.0): key: configuration not found]
+2026-12-08T06:56:55.3487705Z 2026/12/08 06:54:05 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T06:56:55.3488420Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3488931Z 2026/12/08 06:54:05 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T06:56:55.3490135Z 2026/12/08 06:54:05 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=dc7a3797-92bd-4ca5-82d2-298e0108c541 error=pinned script differs from the evaluated script: approval hash differs]
+2026-12-08T06:56:55.3491743Z 2026/12/08 06:54:05 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T06:56:55.3492786Z 2026/12/08 06:54:05 [INFO] Job dispatcher stopped
+2026-12-08T06:56:55.3493303Z FAIL
+2026-12-08T06:56:55.3493877Z FAIL	github.com/cfgis/cfgms/features/controller/dispatcher	1.866s
+2026-12-08T06:56:55.3494450Z ok  	github.com/cfgis/cfgms/features/controller/fleet	3.689s
+2026-12-08T06:56:55.3495010Z ok  	github.com/cfgis/cfgms/features/controller/fleet/selector	0.024s
+2026-12-08T06:56:55.3495578Z ok  	github.com/cfgis/cfgms/features/controller/fleet/storage	7.092s
+2026-12-08T06:56:55.3496220Z ok  	github.com/cfgis/cfgms/features/controller/health	3.395s
+2026-12-08T06:56:55.3496746Z ok  	github.com/cfgis/cfgms/features/controller/heartbeat	0.446s
+2026-12-08T06:56:55.3497328Z ok  	github.com/cfgis/cfgms/features/controller/initialization	53.205s
+2026-12-08T06:56:55.3498381Z ok  	github.com/cfgis/cfgms/features/controller/modules/approval	1.127s
+2026-12-08T06:56:55.3498979Z ok  	github.com/cfgis/cfgms/features/controller/modules/cache	1.946s
+2026-12-08T06:56:55.3499588Z ok  	github.com/cfgis/cfgms/features/controller/modules/resolution	4.312s
+2026-12-08T06:56:55.3500245Z ok  	github.com/cfgis/cfgms/features/controller/modules/sources/git	30.691s
+2026-12-08T06:56:55.3500847Z ok  	github.com/cfgis/cfgms/features/controller/osquery	2.594s
+2026-12-08T06:56:55.3501366Z ok  	github.com/cfgis/cfgms/features/controller/push	0.064s
+2026-12-08T06:56:55.3501903Z ok  	github.com/cfgis/cfgms/features/controller/registration	1.913s
+2026-12-08T06:56:55.3502447Z ok  	github.com/cfgis/cfgms/features/controller/run	3.232s
+2026-12-08T07:02:12.9361036Z ok  	github.com/cfgis/cfgms/features/controller/server	389.919s
+2026-12-08T07:02:12.9363435Z ok  	github.com/cfgis/cfgms/features/controller/service	49.030s
+2026-12-08T07:02:12.9364195Z ok  	github.com/cfgis/cfgms/features/controller/tagstore	7.661s
+2026-12-08T07:02:12.9364805Z ok  	github.com/cfgis/cfgms/features/controller/transport	276.221s
+2026-12-08T07:02:12.9365334Z ok  	github.com/cfgis/cfgms/pkg/cert	75.692s
+2026-12-08T07:02:12.9365778Z ok  	github.com/cfgis/cfgms/pkg/cert/bundle	0.183s
+2026-12-08T07:02:12.9366549Z ok  	github.com/cfgis/cfgms/pkg/cert/interfaces	0.087s
+2026-12-08T07:02:12.9367186Z ok  	github.com/cfgis/cfgms/pkg/controlplane/interfaces	4.818s
+2026-12-08T07:02:12.9367807Z ok  	github.com/cfgis/cfgms/pkg/controlplane/internaldelivery	16.001s
+2026-12-08T07:02:12.9368349Z ok  	github.com/cfgis/cfgms/pkg/controlplane/providers/grpc	100.007s
+2026-12-08T07:02:12.9368844Z ok  	github.com/cfgis/cfgms/pkg/controlplane/providers/internal/pendingcmd	0.023s
+2026-12-08T07:02:12.9369375Z ok  	github.com/cfgis/cfgms/pkg/controlplane/providers/memory	0.033s
+2026-12-08T07:02:12.9369770Z ok  	github.com/cfgis/cfgms/pkg/controlplane/signerchain	4.726s
+2026-12-08T07:02:12.9370165Z ok  	github.com/cfgis/cfgms/pkg/controlplane/types	0.762s
+2026-12-08T07:02:12.9370529Z ok  	github.com/cfgis/cfgms/pkg/storage/providers/sqlite	162.219s
+2026-12-08T07:02:12.9370834Z FAIL
+2026-12-08T07:02:14.3041698Z make: *** [Makefile:706: test-go-group-windows-controller] Error 1
+2026-12-08T07:02:14.3110812Z ##[error]Process completed with exit code 2.
+2026-12-08T07:02:14.3338684Z Post job cleanup.
+2026-12-08T07:02:14.4738987Z [command]"C:\Program Files\Git\bin\git.exe" version
+2026-12-08T07:02:14.5059138Z git version 2.56.1.windows.1
+2026-12-08T07:02:14.5113464Z Temporarily overriding HOME='D:\a\_temp\228565d2-a1fe-4cb2-92b4-6d8101d3c0cd' before making global git config changes
+2026-12-08T07:02:14.5114505Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T07:02:14.5123033Z [command]"C:\Program Files\Git\bin\git.exe" config --global --add safe.directory D:\a\cfgms\cfgms
+2026-12-08T07:02:14.5470368Z Removing SSH command configuration
+2026-12-08T07:02:14.5480094Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T07:02:14.5840656Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :\""
+2026-12-08T07:02:15.0252215Z Removing HTTP extra header
+2026-12-08T07:02:15.0260736Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T07:02:15.0565398Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "sh -c \"git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :\""
+2026-12-08T07:02:15.5293105Z Removing includeIf entries pointing to credentials config files
+2026-12-08T07:02:15.5302469Z [command]"C:\Program Files\Git\bin\git.exe" config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T07:02:15.5600426Z [command]"C:\Program Files\Git\bin\git.exe" submodule foreach --recursive "git config --local --show-origin --name-only --get-regexp remote.origin.url"
+2026-12-08T07:02:16.0225927Z Cleaning up orphan processes

@@ -1,0 +1,109 @@
+{
+ "check_runs": [
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:56:53Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953185/job/147272085028",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272085028,
+   "name": "golangci-lint (windows)",
+   "started_at": "2026-12-08T06:53:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:53:26Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953152/job/147272084987",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272084987,
+   "name": "steward-compat-e2e",
+   "started_at": "2026-12-08T06:53:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:53:30Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953233/job/147272084845",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272084845,
+   "name": "No pipeline/agent label references in executable code",
+   "started_at": "2026-12-08T06:53:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:53:31Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953138/job/147272084713",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272084713,
+   "name": "changes",
+   "started_at": "2026-12-08T06:53:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:55:06Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953077/job/147272084625",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272084625,
+   "name": "CodeQL Analysis (javascript-typescript)",
+   "started_at": "2026-12-08T06:53:21Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:53:32Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953222/job/147272084546",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272084546,
+   "name": "frontend-checks",
+   "started_at": "2026-12-08T06:53:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:53:23Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953152/job/147272084477",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272084477,
+   "name": "fleet-e2e-tests",
+   "started_at": "2026-12-08T06:53:21Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T06:59:50Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48005953077/job/147272084332",
+   "head_sha": "81c01fe900894f06ece617235e5db975e04d33fd",
+   "id": 147272084332,
+   "name": "CodeQL Analysis (go)",
+   "started_at": "2026-12-08T06:53:22Z",
+   "status": "completed"
+  }
+ ],
+ "total_count": 108
+}

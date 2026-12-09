@@ -1,0 +1,10 @@
+{
+ "conclusion": "success",
+ "event": "pull_request",
+ "head_branch": "feature/epic-6725-slice-1",
+ "head_sha": "c9ee766796736f2bdce89148414c1a429929b039",
+ "id": 48056032461,
+ "name": "Cross-Platform Build Validation (PR)",
+ "run_attempt": 2,
+ "workflow_id": 339748641
+}
