@@ -136,6 +136,11 @@ Distributed leases (multi-host cron coordination — atomic git-ref lock):
   lease-status <key>                             HELD:<holder>:exp:expired | FREE (rc0; FREE only on HTTP 404), LEASE_STATUS_ERROR:<key>:<reason> (rc2)
   lease-list                                     TSV of all live leases: key, holder, exp, expired
   lease-gc                                       Delete all expired lease refs (run from cleanup-stale)
+
+Secret check:
+  secret-check                                   Check text on stdin against the strict credential shapes
+                                                 (STRICT_SECRET_RULES); SECRET_RULE:<name> (rc1),
+                                                 SECRET_CLEAN (rc0), SECRET_CHECK_FAILED:<why> (rc2)
 USAGE
   exit 1
 }
@@ -289,19 +294,41 @@ sys.exit(1 if secrets_scan.credential_name_hit(sys.argv[1]) else 0)
     return 1
   fi
 
+  local hit_rc=0
+  name=$(strict_secret_rule_hit "$copy") || hit_rc=$?
+  if [ "$hit_rc" -eq 0 ]; then
+    echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
+  elif [ "$hit_rc" -ne 1 ]; then
+    echo "ERROR: ${verb} refused — the secret check could not run (grep failed)"; return 1
+  fi
+}
+
+# strict_secret_rule_hit <file> — prints the name of the first
+# STRICT_SECRET_RULES rule that matches <file> and returns 0; returns 1 when
+# none matches; returns 2 when grep fails (exit 2 or more, also 127 for no
+# grep): the text is then not known clean, and callers refuse. The one regex
+# engine for these rules (grep -E, C locale): strict_stage_body and the
+# secret-check verb both use it.
+strict_secret_rule_hit() {
+  local f="$1" rule name rest flags re grc
   for rule in "${STRICT_SECRET_RULES[@]}"; do
     name="${rule%%|*}"
     rest="${rule#*|}"
     flags="${rest%%|*}"
     re="${rest#*|}"
+    grc=0
     if [ "$flags" = "i" ]; then
-      if LC_ALL=C grep -qiE -e "$re" -- "$copy"; then
-        echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
-      fi
-    elif LC_ALL=C grep -qE -e "$re" -- "$copy"; then
-      echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
+      LC_ALL=C grep -qiE -e "$re" -- "$f" || grc=$?
+    else
+      LC_ALL=C grep -qE -e "$re" -- "$f" || grc=$?
     fi
+    case "$grc" in
+      0) printf '%s\n' "$name"; return 0 ;;
+      1) ;;
+      *) return 2 ;;
+    esac
   done
+  return 1
 }
 
 # strict_refuse_autonomous <verb> — autonomous agents may not create issues
@@ -1703,6 +1730,32 @@ PYEOF
     done < <(bash "$0" lease-list)
     echo "LEASE_GC_DONE:${gced} LEASE_GC_SKIPPED:${skipped}"
     exit 0
+    ;;
+
+  secret-check)
+    # secret-check  →  reads text on stdin and checks it against
+    # STRICT_SECRET_RULES (strict_secret_rule_hit). SECRET_RULE:<name> (exit 1)
+    # on a match, SECRET_CLEAN (exit 0) on none, SECRET_CHECK_FAILED:<why>
+    # (exit 2) when it cannot check. Never prints the matched text.
+    [ "${#STRICT_SECRET_RULES[@]}" -gt 0 ] || { echo "SECRET_CHECK_FAILED:no_rules"; exit 2; }
+    sc_copy=$(mktemp) || { echo "SECRET_CHECK_FAILED:mktemp"; exit 2; }
+    STRICT_BODY_COPY="$sc_copy"
+    trap strict_cleanup_copy EXIT
+    chmod 600 "$sc_copy"
+    cat > "$sc_copy" || { echo "SECRET_CHECK_FAILED:read"; exit 2; }
+    sc_rc=0
+    sc_name=$(strict_secret_rule_hit "$sc_copy") || sc_rc=$?
+    case "$sc_rc" in
+      0) echo "SECRET_RULE:${sc_name}"; exit 1 ;;
+      1) echo "SECRET_CLEAN"; exit 0 ;;
+      *) echo "SECRET_CHECK_FAILED:grep"; exit 2 ;;
+    esac
+    ;;
+
+  _test-secret-rules)
+    # Hidden test hook (scripts/tests/test-audit-close.py): the rule list as
+    # bash expands it, one rule per line.
+    printf '%s\n' "${STRICT_SECRET_RULES[@]}"
     ;;
 
   *)

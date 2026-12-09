@@ -336,6 +336,19 @@ secret_case jwt "ey""J$(printf 'a%.0s' {1..22}).$(printf 'b%.0s' {1..22}).sig"
 reset; rc=0; out=$(run create-tooling-issue "title" "$SCR/near.md") || rc=$?
 check "near-miss text (too short for any rule) is accepted" "$rc" "rc=$rc out=$out"
 
+# A grep that fails (exit 2) is no "no match": the body is not known clean.
+BADGREP="$TMP/badgrep"; mkdir -p "$BADGREP"
+printf '#!/bin/sh\nexit 2\n' > "$BADGREP/grep"; chmod +x "$BADGREP/grep"
+reset; rc=0; out=$(PATH="$BADGREP:$PATH" bash "$HELPER" create-tooling-issue "title" "$BODY" 2>&1) || rc=$?
+[[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"secret check could not run"* ]]
+check "a failing grep refuses the body (strict_stage_body fails closed)" $? "rc=$rc calls=$(calls) out=$out"
+reset; rc=0; out=$(printf 'gh''p_%s\n' "$(printf 'A%.0s' {1..36})" | PATH="$BADGREP:$PATH" bash "$HELPER" secret-check 2>&1) || rc=$?
+[[ $rc -eq 2 ]] && [[ "$out" == "SECRET_CHECK_FAILED:grep" ]]
+check "secret-check: a failing grep gives SECRET_CHECK_FAILED:grep (rc 2)" $? "rc=$rc out=$out"
+reset; rc=0; out=$(printf 'plain text\n' | PATH="$BADGREP:$PATH" bash "$HELPER" secret-check 2>&1) || rc=$?
+[[ $rc -eq 2 ]] && [[ "$out" == "SECRET_CHECK_FAILED:grep" ]]
+check "secret-check: a failing grep never says SECRET_CLEAN" $? "rc=$rc out=$out"
+
 head -c 65536 /dev/zero | tr '\0' 'a' > "$SCR/max.md"
 reset; rc=0; out=$(run create-tooling-issue "title" "$SCR/max.md") || rc=$?
 check "body file of exactly 65536 bytes is accepted" "$rc" "rc=$rc out=$out"
