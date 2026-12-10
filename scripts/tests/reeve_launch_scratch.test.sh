@@ -250,6 +250,8 @@ check "\$STATE_DIR/scratch exists with mode 700 before run" \
   "$(yes_no grep -qx 'scratch 700' "$LOG.state")" "$(cat "$LOG.state" 2>/dev/null || true)"
 check "mount point \$STATE_DIR/cfgms/.pipeline-scratch exists before run" \
   "$(yes_no grep -qx 'mountpoint ok' "$LOG.state")" "$(cat "$LOG.state" 2>/dev/null || true)"
+check "claude command carries crossSessionInbound accept" \
+  "$(yes_no grep -qF -- 'claude --dangerously-skip-permissions --settings "{\"crossSessionInbound\":\"accept\"}" --remote-control reeve' <<<"$run_args")" "$run_args"
 check "the launcher's pkill reached the stand-in" \
   "$(yes_no grep -qx 'pkill -KILL -f reeve-launch.sh _refresh-loop' "$LOG")" "$(cat "$LOG" 2>/dev/null || true)"
 

@@ -43,6 +43,11 @@
 # session: a file it writes into ~/.claude can run on the host later. The
 # mounts and the two tokens limit what it does to GitHub, not to this host.
 #
+# Reeve accepts peer messages from other sessions: the launch command passes
+# --settings with crossSessionInbound set to accept (only for this session; the
+# shared ~/.claude/settings.json is not changed). A peer message is data, not a
+# founder decision.
+#
 # The host never runs git in cfgms-canon: the container can write that
 # clone's .git/config, and a config line (a filter, a credential helper) is a
 # program for the git that reads it. The container checks and updates canon
@@ -298,7 +303,7 @@ cmd_start() {
     --cap-add NET_ADMIN
     --entrypoint /bin/bash
     "$IMAGE"
-    -c 'setup-env.sh && runuser -u agent -- reeve-container-setup.sh && exec runuser -u agent -- env PATH="/home/agent/.local/reeve-bin:$PATH" claude --dangerously-skip-permissions --remote-control reeve --agent reeve "$@"'
+    -c 'setup-env.sh && runuser -u agent -- reeve-container-setup.sh && exec runuser -u agent -- env PATH="/home/agent/.local/reeve-bin:$PATH" claude --dangerously-skip-permissions --settings "{\"crossSessionInbound\":\"accept\"}" --remote-control reeve --agent reeve "$@"'
     _ "${claude_args[@]}")
 
   tmux new-session -d -s "$TMUX_SESSION" -x 200 -y 50 "${run[@]}" \
