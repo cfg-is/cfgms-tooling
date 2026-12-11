@@ -69,10 +69,38 @@ tab and newline) | gaps_file_empty | gaps_file_has_marker |
 gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES, checked
 by `pipeline-helper.sh secret-check`; the gap text goes into a public
 comment) | gaps_secret_check_failed (the check did not run) | autonomous (CFGMS_AUTONOMOUS set, not
-empty/0/false/no) and the run refusals above (exit 3).
+empty/0/false/no), held_open, no_canon_or_memory_dir (below) and the run
+refusals above (exit 3).
+
+Held questions (cfgms-tooling #162; canon decisions/2026-12-09-an-epic-
+closes-only-when-each-held-question-is-settled.md). For COMPLETE only, after
+the comments are read and before the first write: every regular top-level
+<memory>/held/*.md file of epic N (no link followed; held/settled/ and other
+subfolders are not read) needs a settle marker on issue N, else the call
+prints AUDIT_HELD_OPEN:<N>:<held file name> per open file (sorted), then
+AUDIT_CLOSE_REFUSED:<N>:held_open (exit 3), and writes nothing. The epic of
+a held file: the `epic:` key of its front matter (a `---` block of
+`key: value` lines at the top); with no front matter or no numeric `epic:`,
+the number after the date in the file name (YYYY-MM-DD-<number>-...). A file
+with neither belongs to no epic. The settle comment: a comment on issue N
+whose user.login is exactly cfg-reeve[bot] and whose user.type is Bot (never
+the author association). Each line of it that is exactly (white space around
+it aside) a marker settles one held file:
+  <!-- held-settled file="<held file name>" outcome="answered|superseded|follow-up" X="..." -->
+with X by outcome, and no other attribute, none repeated:
+  answered    decision="<file>": a plain file name (no `/`, no `..`) of a
+              regular file (no link) in <canon>/decisions/
+  superseded  reason="<one sentence>", not empty
+  follow-up   item="<issue or project item>", not empty
+A value holds no `"` and no `-->`. A marker that breaks a rule settles
+nothing; text outside the markers is not read. The canon or memory folder
+not a directory, <memory>/held not a readable directory, or a held file that
+cannot be read: AUDIT_CLOSE_REFUSED:<N>:no_canon_or_memory_dir (exit 3),
+nothing written. INCOMPLETE does not run this check.
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
-AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR.
+AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR, AUDIT_CLOSE_CANON_DIR and
+AUDIT_CLOSE_MEMORY_DIR (po-act.sh _host_clone_dir canon / memory).
 """
 import json
 import os
@@ -108,6 +136,14 @@ RETRY_AFTER_RE = re.compile(r"retry-after:?\s*(\d+)", re.I)
 # The credential-shape check of pipeline-helper.sh (secret-check), used, not
 # copied: always the helper beside this file, never a test stand-in.
 SECRET_CHECK_HELPER = HERE / "pipeline-helper.sh"
+# Held questions (cfgms-tooling #162): the settle comment of Reeve's App.
+REEVE_LOGIN = "cfg-reeve[bot]"
+SETTLE_LINE_RE = re.compile(r'^<!-- held-settled((?: [a-z-]+="[^"]*")+) -->$')
+SETTLE_ATTR_RE = re.compile(r' ([a-z-]+)="([^"]*)"')
+SETTLE_EXTRA = {"answered": "decision", "superseded": "reason", "follow-up": "item"}
+HELD_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-(\d+)(?:-|\.md$)")
+HELD_FM_EPIC_RE = re.compile(r"""^epic:\s*["']?#?(\d+)["']?\s*$""")
+HELD_READ_BYTES = 64 * 1024
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
 
@@ -359,6 +395,139 @@ def trusted_bodies(comments):
             if isinstance(c, dict) and c.get("author_association") in TRUSTED]
 
 
+# --- held questions (cfgms-tooling #162) ----------------------------------
+
+class NoDirs(Exception):
+    """The canon or memory folder, or <memory>/held, cannot be read."""
+
+
+def held_epics(name, text):
+    """The epics a held file belongs to: the `epic:` values of its front
+    matter; with no front matter or no `epic:` key, the number after the date
+    in the file name. An `epic:` value that is not a number does not count,
+    and then the file name decides."""
+    epics = set()
+    lines = text.splitlines()
+    if lines and lines[0].lstrip("﻿").rstrip() == "---":
+        for line in lines[1:]:
+            if line.rstrip() == "---":
+                break
+            m = HELD_FM_EPIC_RE.match(line)
+            if m:
+                epics.add(int(m.group(1)))
+    if not epics:
+        m = HELD_NAME_RE.match(name)
+        if m:
+            epics.add(int(m.group(1)))
+    return epics
+
+
+def read_held(memory_dir, n):
+    """The names of the top-level held/*.md files of epic N: regular files
+    only, no link followed. NoDirs when held/ or one of its files cannot be
+    read."""
+    held_dir = os.path.join(memory_dir, "held")
+    try:
+        if not stat.S_ISDIR(os.stat(held_dir).st_mode):
+            raise NoDirs()
+        entries = sorted(os.listdir(held_dir))
+    except OSError:
+        raise NoDirs()
+    names = []
+    for name in entries:
+        if not name.endswith(".md"):
+            continue
+        path = os.path.join(held_dir, name)
+        try:
+            if not stat.S_ISREG(os.lstat(path).st_mode):
+                continue
+            fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError:
+            raise NoDirs()
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                continue
+            data = os.read(fd, HELD_READ_BYTES)
+        except OSError:
+            raise NoDirs()
+        finally:
+            os.close(fd)
+        if n in held_epics(name, data.decode("utf-8", "replace")):
+            names.append(name)
+    return names
+
+
+def is_reeve(c):
+    user = c.get("user") if isinstance(c, dict) else None
+    return (isinstance(user, dict) and user.get("login") == REEVE_LOGIN
+            and user.get("type") == "Bot")
+
+
+def settle_marker(line):
+    """The attributes of one held-settled marker line, or None when the line
+    is not a marker or breaks a rule of the format."""
+    m = SETTLE_LINE_RE.match(line.strip())
+    if not m:
+        return None
+    attrs = {}
+    for key, value in SETTLE_ATTR_RE.findall(m.group(1)):
+        if key in attrs or "-->" in value:
+            return None
+        attrs[key] = value
+    outcome = attrs.get("outcome")
+    if outcome not in SETTLE_EXTRA or set(attrs) != {"file", "outcome", SETTLE_EXTRA[outcome]}:
+        return None
+    if not attrs["file"] or not attrs[SETTLE_EXTRA[outcome]].strip():
+        return None
+    return attrs
+
+
+def decision_exists(canon_dir, name):
+    """A plain file name (no `/`, no `..`) of a regular file (no link) in
+    <canon>/decisions/."""
+    if name != name.strip() or "/" in name or "\\" in name or ".." in name or name in ("", "."):
+        return False
+    try:
+        return stat.S_ISREG(os.lstat(os.path.join(canon_dir, "decisions", name)).st_mode)
+    except (OSError, ValueError):
+        return False
+
+
+def settled_files(comments, canon_dir):
+    """The held file names that a valid marker of cfg-reeve[bot] settles."""
+    out = set()
+    for c in comments:
+        if not is_reeve(c):
+            continue
+        for line in str(c.get("body") or "").split("\n"):
+            attrs = settle_marker(line)
+            if attrs is None:
+                continue
+            if attrs["outcome"] == "answered" and not decision_exists(canon_dir, attrs["decision"]):
+                continue
+            out.add(attrs["file"])
+    return out
+
+
+def check_held(n, comments):
+    """Refuse (exit 3, before any write) while a held file of epic N has no
+    settle marker from Reeve's App."""
+    canon_dir = os.environ.get("AUDIT_CLOSE_CANON_DIR") or ""
+    memory_dir = os.environ.get("AUDIT_CLOSE_MEMORY_DIR") or ""
+    if not (canon_dir and memory_dir and os.path.isdir(canon_dir) and os.path.isdir(memory_dir)):
+        refuse(n, "no_canon_or_memory_dir")
+    try:
+        held = read_held(memory_dir, n)
+    except NoDirs:
+        refuse(n, "no_canon_or_memory_dir")
+    settled = settled_files(comments, canon_dir)
+    open_ = sorted(h for h in held if h not in settled)
+    if open_:
+        for name in open_:
+            print("AUDIT_HELD_OPEN:%d:%s" % (n, name))
+        refuse(n, "held_open")
+
+
 def post_comment(repo, n, body, step):
     gh_json(["-X", "POST", "repos/%s/issues/%d/comments" % (repo, n)], step, {"body": body})
 
@@ -379,7 +548,11 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
     if verdict == "INCOMPLETE" and not is_open:
         refuse(n, "epic_closed")
 
-    bodies = trusted_bodies(read_comments(repo, n))
+    comments = read_comments(repo, n)
+    if verdict == "COMPLETE":
+        # before the first write: a refused close changes nothing
+        check_held(n, comments)
+    bodies = trusted_bodies(comments)
     verdicts = set()
     for body in bodies:
         for m in MARKER_RE.finditer(body):

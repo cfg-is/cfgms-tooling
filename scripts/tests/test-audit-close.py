@@ -49,8 +49,8 @@ RATE = "gh: API rate limit exceeded for user ID 1. (HTTP 403)"
 GQL_RATE = "GraphQL: API rate limit already exceeded for user ID 1."
 
 # The stand-in gh. world keys: issues {N: {state}}, comments {N: [{author_association,
-# body}]}, assoc (author association of a new comment), fail [{match, err, times}],
-# reset (epoch of the rate-limit reset).
+# body, user {login, type}}]}, assoc / poster (author association / user of a new
+# comment), fail [{match, err, times}], reset (epoch of the rate-limit reset).
 GH_FAKE = r'''#!/usr/bin/env python3
 import json, os, sys
 path = os.environ["FAKE_GH_WORLD"]
@@ -105,7 +105,8 @@ elif method == "GET" and sub.startswith("comments?"):
 elif method == "POST" and sub == "comments":
     body = json.loads(stdin)["body"]
     world.setdefault("comments", {}).setdefault(num, []).append(
-        {"author_association": world.get("assoc", "OWNER"), "body": body})
+        {"author_association": world.get("assoc", "OWNER"), "body": body,
+         "user": world.get("poster", {"login": "orc-operator", "type": "User"})})
     save()
     print(json.dumps({"id": 1, "body": body}))
 elif method == "PATCH" and sub == "":
@@ -184,7 +185,7 @@ def write_run(base, run_id, epic, transitions, done=True, age=10000):
     return r
 
 
-class AuditClose(unittest.TestCase):
+class Harness(unittest.TestCase):
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="audit-close-"))
         for d in ("bin", "home", "cache", "runs", "scratch", "tmp"):
@@ -204,6 +205,12 @@ class AuditClose(unittest.TestCase):
         self.pq_log = self.root / "pq.log"
         self.ph_log = self.root / "ph.log"
         self.cycles = self.root / "cache" / "cycles"
+        # the canon and memory host clones (po-act.sh _host_clone_dir reads
+        # CFGMS_CANON_DIR / CFGMS_MEMORY_DIR)
+        self.canon = self.root / "canon"
+        self.memory = self.root / "memory"
+        (self.canon / "decisions").mkdir(parents=True)
+        (self.memory / "held" / "settled").mkdir(parents=True)
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -225,6 +232,7 @@ class AuditClose(unittest.TestCase):
                    CFGMS_CONTAINER_RUNTIME_FILE="/nonexistent/cfgms-tooling-tests/container-runtime",
                    CFGMS_BASE_BRANCH="develop", CLAUDE_CODE_SESSION_ID="audit-close-test",
                    CFGMS_FSM_RUNS_DIR=str(self.runs),
+                   CFGMS_CANON_DIR=str(self.canon), CFGMS_MEMORY_DIR=str(self.memory),
                    CFGMS_TEST_PROJECT_QUEUE=str(self.root / "pq.sh"),
                    CFGMS_TEST_PIPELINE_HELPER=str(self.root / "ph.sh"),
                    CFGMS_AUDIT_CLOSE_MAX_WAIT_SECS="0",
@@ -265,6 +273,8 @@ class AuditClose(unittest.TestCase):
             self.assertNotEqual(c["argv"][:2], ["api", "graphql"], c)
             self.assertNotEqual(c["argv"][:1], ["issue"], c)
 
+
+class AuditClose(Harness):
     # --- COMPLETE -----------------------------------------------------------
 
     def test_complete_on_a_closed_epic(self):
@@ -805,6 +815,301 @@ class AuditClose(unittest.TestCase):
             "AUDIT_MARKER_EXISTS:7:COMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN,
         ])
+
+
+REEVE = {"login": "cfg-reeve[bot]", "type": "Bot"}
+HELD = "2026-12-01-6563-real-browser-test-path.md"
+DECISION = "2026-12-09-an-epic-closes-only-when-each-held-question-is-settled.md"
+
+
+def settle(file=HELD, outcome="answered", **attrs):
+    """One held-settled marker line (issue #162). With no attribute given, an
+    answered marker naming DECISION."""
+    if outcome == "answered" and not attrs:
+        attrs = {"decision": DECISION}
+    extra = "".join(' %s="%s"' % (k, v) for k, v in attrs.items())
+    return '<!-- held-settled file="%s" outcome="%s"%s -->' % (file, outcome, extra)
+
+
+def comment(body, user=REEVE, assoc="NONE"):
+    return {"author_association": assoc, "body": body, "user": dict(user)}
+
+
+class HeldSettled(Harness):
+    """cfgms-tooling #162: COMPLETE does not close epic N while a top-level
+    held file of epic N has no valid settle marker from cfg-reeve[bot]."""
+
+    def held(self, name=HELD, epic=7, body="# A held question\n"):
+        p = self.memory / "held" / name
+        if epic is None:
+            p.write_text(body)
+        else:
+            p.write_text("---\nepic: %s\narea: controller\noutcome: held\n---\n\n%s" % (epic, body))
+        return name
+
+    def decision(self, name=DECISION):
+        (self.canon / "decisions" / name).write_text("# A decision\n")
+        return name
+
+    def fresh_run(self):
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        write_run(self.runs, RUN, 7, REPORT)
+
+    def assert_nothing_written(self):
+        self.assertEqual(self.posts(), [])
+        self.assertEqual([c for c in self.gh if c["argv"][:3] == ["api", "-X", "PATCH"]], [])
+        self.assertEqual(self.pq, [])
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        self.assertNotIn("status", self.read_world())
+
+    def assert_held_open(self, *names):
+        self.assertEqual(self.lines, ["AUDIT_HELD_OPEN:7:%s" % n for n in sorted(names)]
+                         + ["AUDIT_CLOSE_REFUSED:7:held_open"])
+        self.assert_nothing_written()
+
+    def complete(self, comments=(), expect_rc=0):
+        self.fresh_run()
+        self.world(comments={"7": list(comments)})
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=expect_rc)
+
+    # [REQUIRED TEST] front matter epic: N, no settle comment
+    def test_a_held_file_of_the_epic_blocks_the_close(self):
+        # the file name names another epic: the front matter decides
+        name = self.held("2026-12-01-9999-question.md", epic=7)
+        self.complete(expect_rc=3)
+        self.assert_held_open(name)
+
+    # [REQUIRED TEST] no front matter: the number after the date
+    def test_a_held_file_without_front_matter_blocks_by_its_name(self):
+        name = self.held("2026-12-10-7-dna-read-debate.md", epic=None,
+                         body="# Open debate (epic #7)\n\nNo front matter.\n")
+        self.complete(expect_rc=3)
+        self.assert_held_open(name)
+
+    def test_every_open_held_file_is_named_sorted(self):
+        a = self.held("2026-12-02-7-b.md", epic=None)
+        b = self.held("2026-12-01-7-a.md")
+        c = self.held("2026-12-03-1-c.md", epic=7)
+        self.complete(expect_rc=3)
+        self.assert_held_open(a, b, c)
+
+    # [REQUIRED TEST] a valid answered marker by Reeve's App
+    def test_an_answered_marker_from_reeve_settles_the_hold(self):
+        self.held()
+        self.decision()
+        self.complete([comment("Settled by canon.\n\n" + settle() + "\n")])
+        self.assertEqual(self.lines[:2], ["AUDIT_STATUS_SET:7:Done", "AUDIT_EPIC_CLOSED:7"])
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_one_comment_settles_many_holds_and_a_second_page_is_read(self):
+        a = self.held("2026-12-01-7-a.md")
+        b = self.held("2026-12-02-7-b.md", epic=None)
+        self.decision()
+        filler = [comment("c%d" % k, user={"login": "x", "type": "User"}) for k in range(100)]
+        self.complete(filler + [comment(settle(a) + "\n" + settle(b, "superseded", reason="Gone.") + "\n")])
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    # [REQUIRED TEST] the same marker by any other author
+    def test_a_marker_from_another_author_does_not_settle(self):
+        self.held()
+        self.decision()
+        for user, assoc in (({"login": "jrdnr", "type": "User"}, "OWNER"),
+                            ({"login": "jrdnr", "type": "User"}, "MEMBER"),
+                            ({"login": "github-actions[bot]", "type": "Bot"}, "NONE"),
+                            ({"login": "cfg-reeve[bot]", "type": "User"}, "OWNER"),
+                            ({"login": "cfg-reeve", "type": "Bot"}, "NONE"),
+                            ({"login": "CFG-REEVE[bot]", "type": "Bot"}, "NONE"),
+                            ({"login": "cfg-reeve[bot] ", "type": "Bot"}, "NONE"),
+                            ({"login": "cfg-reeve[bot]"}, "OWNER"),
+                            ({}, "OWNER")):
+            self.complete([comment(settle() + "\n", user=user, assoc=assoc)], expect_rc=3)
+            self.assert_held_open(HELD)
+        # no user object at all, and a user that is not an object
+        self.complete([{"author_association": "OWNER", "body": settle()}], expect_rc=3)
+        self.assert_held_open(HELD)
+        self.complete([{"author_association": "OWNER", "body": settle(), "user": "cfg-reeve[bot]"}],
+                      expect_rc=3)
+        self.assert_held_open(HELD)
+
+    # [REQUIRED TEST] a bad decision, or a marker for another held file
+    def test_an_answered_marker_needs_a_plain_decision_file_in_canon(self):
+        self.held()
+        self.decision()
+        (self.canon / "decisions" / "sub").mkdir()
+        (self.canon / "decisions" / "sub" / "x.md").write_text("x\n")
+        (self.canon / "outside.md").write_text("x\n")
+        os.symlink(self.canon / "decisions" / DECISION, self.canon / "decisions" / "link.md")
+        for decision in ("missing.md", "sub/x.md", "../outside.md", "..", ".", "sub", "link.md", "",
+                         " ", "./" + DECISION, DECISION + "/", "sub\\x.md"):
+            self.complete([comment(settle(decision=decision) + "\n")], expect_rc=3)
+            self.assert_held_open(HELD)
+        # no decision attribute
+        self.complete([comment('<!-- held-settled file="%s" outcome="answered" -->\n' % HELD)],
+                      expect_rc=3)
+        self.assert_held_open(HELD)
+
+    def test_a_marker_for_another_held_file_does_not_settle(self):
+        self.held()
+        other = self.held("2026-12-02-7-other.md")
+        self.decision()
+        self.complete([comment(settle(other) + "\n")], expect_rc=3)
+        self.assert_held_open(HELD)
+        for name in ("held/" + HELD, "settled/" + HELD, HELD.upper(), HELD[:-3], " " + HELD):
+            self.complete([comment(settle(other) + "\n" + settle(name) + "\n")], expect_rc=3)
+            self.assert_held_open(HELD)
+
+    # [REQUIRED TEST] superseded / follow-up
+    def test_superseded_and_follow_up_markers_settle(self):
+        self.held()
+        self.complete([comment(settle(outcome="superseded", reason="Epic 7 dropped the page.") + "\n")])
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+        self.complete([comment(settle(outcome="follow-up", item="cfg-is/cfgms#123") + "\n")])
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    def test_superseded_and_follow_up_need_their_attribute(self):
+        self.held()
+        for line in ('<!-- held-settled file="%s" outcome="superseded" -->' % HELD,
+                     settle(outcome="superseded", reason=""),
+                     settle(outcome="superseded", reason="   "),
+                     settle(outcome="superseded", item="#1"),
+                     '<!-- held-settled file="%s" outcome="follow-up" -->' % HELD,
+                     settle(outcome="follow-up", item=""),
+                     settle(outcome="follow-up", reason="later")):
+            self.complete([comment(line + "\n")], expect_rc=3)
+            self.assert_held_open(HELD)
+
+    def test_a_broken_marker_does_not_settle(self):
+        self.held()
+        self.decision()
+        for body in ("see " + settle(),                                   # not on its own line
+                     settle() + " ok",                                     # text after it
+                     settle().replace("<!-- ", "<!--"),                    # pattern broken
+                     settle(outcome="decided"),                            # unknown outcome
+                     settle(outcome="answered", decision=DECISION, reason="x"),   # extra attribute
+                     settle(outcome="superseded", reason="a --> b"),       # --> in a value
+                     settle().replace('file="%s"' % HELD,
+                                      'file="%s" file="%s"' % (HELD, HELD)),  # repeated attribute
+                     settle().replace('"', "'"),                           # other quotes
+                     settle(file="")):
+            self.complete([comment(body + "\n")], expect_rc=3)
+            self.assert_held_open(HELD)
+
+    def test_a_marker_line_may_carry_surrounding_white_space_and_crlf(self):
+        self.held()
+        self.decision()
+        self.complete([comment("Settled.\r\n  " + settle() + "  \r\nthanks\r\n")])
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    # [REQUIRED TEST] another epic's held file, and held/settled/
+    def test_other_epics_and_settled_files_do_not_block(self):
+        self.held("2026-12-01-8-other-epic.md", epic=8)
+        self.held("2026-12-01-7-named-7-but-epic-8.md", epic=8)
+        self.held("2026-12-01-70-other.md", epic=None)
+        (self.memory / "held" / "settled" / "2026-12-01-7-done.md").write_text("---\nepic: 7\n---\n")
+        (self.memory / "held" / "notes-7.txt").write_text("epic: 7\n")
+        (self.memory / "held" / "2026-12-01-no-number.md").write_text("# no epic\n")
+        (self.memory / "held" / ".gitkeep").write_text("")
+        self.complete()
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    def test_a_link_in_held_is_not_read(self):
+        target = self.root / "scratch" / "target.md"
+        target.write_text("---\nepic: 7\n---\n")
+        os.symlink(target, self.memory / "held" / "2026-12-01-8-link.md")
+        self.complete()
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    # [REQUIRED TEST] canon or memory folder not a directory
+    def test_no_canon_or_memory_dir_refuses(self):
+        self.held()
+        canon, memory = str(self.canon), str(self.memory)
+        notdir = self.root / "scratch" / "file"
+        notdir.write_text("x\n")
+        held_file = self.root / "memfile"
+        held_file.mkdir()
+        (held_file / "held").write_text("not a dir\n")
+        for extra in ({"CFGMS_CANON_DIR": str(self.root / "nope")},
+                      {"CFGMS_CANON_DIR": str(notdir)},
+                      {"CFGMS_MEMORY_DIR": str(self.root / "nope")},
+                      {"CFGMS_MEMORY_DIR": str(notdir)},
+                      {"CFGMS_MEMORY_DIR": str(held_file)},
+                      {"CFGMS_MEMORY_DIR": str(self.root / "scratch")}):   # no held/
+            self.fresh_run()
+            self.world()
+            env = {"CFGMS_CANON_DIR": canon, "CFGMS_MEMORY_DIR": memory}
+            env.update(extra)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3, env_extra=env)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:no_canon_or_memory_dir"], extra)
+            self.assert_nothing_written()
+
+    def test_an_unreadable_held_file_refuses(self):
+        if os.geteuid() == 0:
+            self.skipTest("root reads a mode-000 file")
+        p = self.memory / "held" / self.held("2026-12-01-8-other.md", epic=8)
+        p.chmod(0)
+        try:
+            self.complete(expect_rc=3)
+        finally:
+            p.chmod(0o644)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:no_canon_or_memory_dir"])
+        self.assert_nothing_written()
+
+    def test_the_variables_come_from_po_act(self):
+        """audit_close.py reads AUDIT_CLOSE_CANON_DIR / AUDIT_CLOSE_MEMORY_DIR
+        only (never CFGMS_*): run straight, without them, it refuses."""
+        self.held("2026-12-01-8-other.md", epic=8)
+        self.fresh_run()
+        self.world()
+        for log in (self.gh_log, self.pq_log, self.ph_log):
+            log.write_text("")
+        env = self.env({"AUDIT_CLOSE_PROJECT_QUEUE": str(self.root / "pq.sh"),
+                        "AUDIT_CLOSE_PIPELINE_HELPER": str(self.root / "ph.sh")})
+        r = subprocess.run([sys.executable, os.path.join(SCRIPT_DIR, "..", "audit_close.py"),
+                            "7", "--verdict", "COMPLETE"], capture_output=True, text=True,
+                           env=env, timeout=120)
+        self.assertEqual((r.returncode, r.stdout.splitlines()),
+                         (3, ["AUDIT_CLOSE_REFUSED:7:no_canon_or_memory_dir"]), r.stderr)
+
+    def test_a_failed_comment_read_writes_nothing(self):
+        self.held()
+        self.fresh_run()
+        self.world(fail=[{"match": "comments?", "err": "gh: Server Error (HTTP 502)", "times": -1}])
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=1)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_FAILED:7:comments_read:error"])
+        self.assert_nothing_written()
+
+    # [REQUIRED TEST] INCOMPLETE does not run the check
+    def test_incomplete_with_an_open_held_file_is_unchanged(self):
+        self.held()
+        self.fresh_run()
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertEqual(self.lines, [
+            "AUDIT_STATUS_SET:7:Blocked",
+            "AUDIT_BLOCK_POSTED:7",
+            "AUDIT_MARKER_POSTED:7:INCOMPLETE:run=%s" % RUN,
+            "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN,
+        ])
+        self.assertEqual(self.comments()[-1], marker("INCOMPLETE") + "\n"
+                         "The CLI verb `cfg x` is missing.\nThe web page lacks the filter.\n")
+        self.assertEqual(self.read_world()["status"], {"PVTI_item7": "Blocked"})
+
+    def test_a_replay_after_a_settled_close_still_checks(self):
+        self.held()
+        self.decision()
+        self.complete([comment(settle() + "\n")])
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+        # a new hold after the close, and the founder reopens: no second close
+        self.held("2026-12-11-7-new.md", epic=None)
+        w = self.read_world()
+        w["issues"]["7"]["state"] = "OPEN"
+        w.pop("status")
+        self.world_path.write_text(json.dumps(w))
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_HELD_OPEN:7:2026-12-11-7-new.md",
+                                      "AUDIT_CLOSE_REFUSED:7:held_open"])
+        self.assert_nothing_written()
 
 
 if __name__ == "__main__":
