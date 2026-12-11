@@ -124,6 +124,8 @@ def _nancy_findings_log():
         "2026-12-09T21:32:52.0000002Z ┣━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫",
         "2026-12-09T21:32:52.0000003Z ┃ [1/2]pkg:golang/golang.org/x/net@v0.47.0  ┃ 1 known vulnerabilities affecting installed version ┃",
         "2026-12-09T21:32:52.0000004Z ┃ [2/2]pkg:golang/github.com/quic-go/quic-go@v0.57.1  ┃ 1 known vulnerabilities affecting installed version ┃",
+        # A vulnerability title row that quotes a coordinate: not an advisory.
+        "2026-12-09T21:32:52.0000005Z ┃ [CVE-2026-1111] Bypass when used with pkg:golang/evil.example/forged@v9.9.9 ┃",
     ]) + "\n" + _nancy_table(2)
 
 
@@ -159,17 +161,21 @@ class FakeGh:
     failed) or a value (for example a non-JSON string).
     """
 
-    def __init__(self, runs=None, jobs=None, logs=None, alerts=None, fail=None):
+    def __init__(self, runs=None, jobs=None, logs=None, alerts=None, fail=None, seconds_per_call=0):
         self.runs = runs or {}
         self.jobs = jobs or {}
         self.logs = logs or {}
         self.alerts = alerts or []
         self.fail = fail or {}
         self.calls = []
+        # A fake clock: each call takes `seconds_per_call` (the reader's deadline).
+        self.now = 0.0
+        self.seconds_per_call = seconds_per_call
 
     def __call__(self, *args, check=True):
         path = next(a for a in args if str(a).startswith("repos/"))
         self.calls.append(path)
+        self.now += self.seconds_per_call
         for frag, ans in self.fail.items():
             if frag in path:
                 if isinstance(ans, Exception):
@@ -218,6 +224,7 @@ class DependencyScanTest(unittest.TestCase):
 
     def _scan(self, fake):
         self.pf.gh = fake
+        self.pf._depscan_now = lambda: fake.now
         out, degraded = {}, []
         self.pf.apply_develop_dependency_scan(out, degraded)
         return out["develop_dependency_scan"], degraded
@@ -233,12 +240,81 @@ class DependencyScanTest(unittest.TestCase):
         job = _job("trivy-scan (scan)", "failure", failed=["Fail on security findings"])
         gate = _job("trivy-scan (schedule)", "failure", failed=["Check scan result"])
         fake = FakeGh(jobs={"security-scan.yml": _security_jobs(
-            **{"trivy-scan (scan)": job, "trivy-scan (schedule)": gate})})
+            **{"trivy-scan (scan)": job, "trivy-scan (schedule)": gate})},
+            logs={job["id"]: _trivy_image_log(fatal=False)},
+            alerts=[_alert(1700, "trivy-vulnerabilities", STDLIB_TEXT)])
         key, degraded = self._scan(fake)
-        self.assertEqual(self.pf.classify_dependency_scan_job("trivy-scan (scan)", job), "findings")
+        self.assertEqual(self.pf.classify_dependency_scan_job(
+            "trivy-scan (scan)", job, _trivy_image_log(fatal=False)), "findings")
         self.assertEqual(self._verdicts(key)["trivy-scan (scan)"], "findings")
         self.assertIs(key["advisory_red"], True)
         self.assertEqual(self._depscan_lines(degraded), [])
+
+    def test_trivy_fs_fatal_is_infrastructure(self):
+        # Run Trivy Scan runs Trivy a second time inside an `if`: a Trivy
+        # error there also ends in `Fail on security findings`.
+        job = _job("trivy-scan (scan)", "failure", failed=["Fail on security findings"])
+        fake = FakeGh(jobs={"security-scan.yml": _security_jobs(**{"trivy-scan (scan)": job})},
+                      logs={job["id"]: _trivy_image_log(fatal=True)},
+                      alerts=[_alert(1700, "trivy-vulnerabilities", STDLIB_TEXT)])
+        key, degraded = self._scan(fake)
+        self.assertEqual(self._verdicts(key)["trivy-scan (scan)"], "infrastructure")
+        self.assertIs(key["advisory_red"], False)
+        self.assertEqual(len(self._depscan_lines(degraded)), 1)
+        self.assertEqual(self.pf.classify_dependency_scan_job("trivy-scan (scan)", job), "infrastructure")
+
+    def test_findings_other_without_vulnerability_advisory(self):
+        # The image scan is red, but its category holds only a misconfiguration
+        # alert: red on secret/config findings, not on an advisory.
+        job = _job("Scan Controller Image", "failure", failed=["Run Trivy vulnerability scanner"])
+        fake = FakeGh(jobs={"docker-security.yml": _docker_jobs(**{"Scan Controller Image": job})},
+                      logs={job["id"]: _trivy_image_log()},
+                      alerts=[_alert(1397, "container-controller", MISCONFIG_TEXT),
+                              _alert(1676, "container-steward", STDLIB_TEXT)])
+        key, degraded = self._scan(fake)
+        self.assertEqual(self._verdicts(key)["Scan Controller Image"], "findings_other")
+        self.assertIs(key["advisory_red"], False)
+        self.assertEqual(self._depscan_lines(degraded), [])
+        out = {"cycle_generated_at": "x", "degraded": False, "degraded_reasons": [],
+               "develop_dependency_scan": key}
+        self.assertEqual(self.pf.build_summary(out, "/nonexistent")["develop_dependency_scan"],
+                         {"advisory_red": False, "red_jobs": ["Scan Controller Image"]})
+
+    def test_trivy_findings_unconfirmed_when_alerts_unread(self):
+        job = _job("Scan Controller Image", "failure", failed=["Run Trivy vulnerability scanner"])
+        fake = FakeGh(jobs={"docker-security.yml": _docker_jobs(**{"Scan Controller Image": job})},
+                      logs={job["id"]: _trivy_image_log()},
+                      fail={"code-scanning/alerts": RuntimeError("gh api failed (rc=1): HTTP 502")})
+        key, degraded = self._scan(fake)
+        self.assertEqual(self._verdicts(key)["Scan Controller Image"], "infrastructure")
+        self.assertIs(key["advisory_red"], False)
+        self.assertTrue(any("alerts not read" in d for d in degraded), degraded)
+
+    def test_deadline_overrun(self):
+        # Each read takes 50 s against a 120 s budget: the trivy findings job's
+        # log is read at 150 s, so the reads after it are skipped.
+        job = _job("trivy-scan (scan)", "failure", failed=["Fail on security findings"])
+        nancy = _job("Weekly Dependency CVE Scan", "failure",
+                     failed=["Scan dependency graph for known vulnerabilities"])
+        fake = FakeGh(jobs={"security-scan.yml": _security_jobs(**{"trivy-scan (scan)": job}),
+                            "dependency-pin-check.yml": [nancy]},
+                      logs={job["id"]: _trivy_image_log(), nancy["id"]: _nancy_findings_log()},
+                      alerts=[_alert(1700, "trivy-vulnerabilities", STDLIB_TEXT)],
+                      seconds_per_call=50)
+        key, degraded = self._scan(fake)
+        self.assertIs(key["advisory_red"], False)
+        self.assertTrue(any("budget" in d for d in degraded), degraded)
+        self.assertLessEqual(len(fake.calls), 4, fake.calls)
+
+    def test_nancy_pairs_capped(self):
+        rows = "\n".join(f"2026-12-09T21:32:52.0Z ┃ [{i}/250]pkg:golang/example.com/m{i}@v1.0.{i} ┃ x ┃"
+                         for i in range(1, 251))
+        job = _job("nancy-scan", "failure", failed=["Run Nancy Scan"])
+        fake = FakeGh(jobs={"security-scan.yml": _security_jobs(**{"nancy-scan": job})},
+                      logs={job["id"]: rows + "\n" + _nancy_table(250)})
+        key, degraded = self._scan(fake)
+        self.assertEqual(len(key["advisories"]), self.pf.DEPSCAN_NANCY_MAX_PAIRS)
+        self.assertTrue(any("cut to" in d for d in degraded), degraded)
 
     def test_trivy_fs_infrastructure(self):
         job = _job("trivy-scan (scan)", "failure", failed=["Run Trivy Scan"])
@@ -255,7 +331,8 @@ class DependencyScanTest(unittest.TestCase):
     def test_image_scan_findings(self):
         job = _job("Scan Controller Image", "failure", failed=["Run Trivy vulnerability scanner"])
         fake = FakeGh(jobs={"docker-security.yml": _docker_jobs(**{"Scan Controller Image": job})},
-                      logs={job["id"]: _trivy_image_log(fatal=False)})
+                      logs={job["id"]: _trivy_image_log(fatal=False)},
+                      alerts=[_alert(1675, "container-controller", STDLIB_TEXT)])
         key, _ = self._scan(fake)
         self.assertEqual(self.pf.classify_dependency_scan_job(
             "Scan Controller Image", job, _trivy_image_log(fatal=False)), "findings")
@@ -415,8 +492,11 @@ class DependencyScanTest(unittest.TestCase):
         fake = FakeGh(
             jobs={"security-scan.yml": _security_jobs(**{"trivy-scan (scan)": trivy}),
                   "docker-security.yml": _docker_jobs(**{"Scan Controller Image": ctrl})},
-            logs={ctrl["id"]: _trivy_image_log()})
+            logs={ctrl["id"]: _trivy_image_log(), trivy["id"]: _trivy_image_log()},
+            alerts=[_alert(1675, "container-controller", STDLIB_TEXT),
+                    _alert(1700, "trivy-vulnerabilities", STDLIB_TEXT)])
         self.pf.gh = fake
+        self.pf._depscan_now = lambda: fake.now
         out = {"cycle_generated_at": "2026-12-11T00:00:00Z", "degraded": False,
                "degraded_reasons": []}
         self.pf.apply_develop_dependency_scan(out, out["degraded_reasons"])
