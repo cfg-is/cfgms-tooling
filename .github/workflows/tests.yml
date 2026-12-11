@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.27.4'
+  GO_VERSION: '1.27.5'
   # The cfgms base branch the tooling targets (scripts/lib/base-branch.sh).
   CFGMS_BASE_BRANCH: ${{ vars.CFGMS_BASE_BRANCH || 'develop' }}
 
