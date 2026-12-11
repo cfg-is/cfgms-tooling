@@ -1034,8 +1034,23 @@ class BrokenDevelopUnit(unittest.TestCase):
 
 class RetryAndFixMain(unittest.TestCase):
     """main() as the cycle runs it (the stand-ins of test-preflight-main.py)."""
-    setUp = MAIN.PreflightMain.setUp
-    tearDown = MAIN.PreflightMain.tearDown
+    def setUp(self):
+        MAIN.PreflightMain.setUp(self)
+        # The develop dependency-scan REST reads (cfgms-tooling #165) are
+        # outside the #1581 gh call budget these tests hold main() to;
+        # test-preflight-dependency-scan.py covers them and their own budget.
+        self._load_preflight = MAIN._load_preflight
+
+        def load():
+            pf = self._load_preflight()
+            pf.apply_develop_dependency_scan = lambda out, reasons: None
+            return pf
+        MAIN._load_preflight = load
+
+    def tearDown(self):
+        MAIN._load_preflight = self._load_preflight
+        MAIN.PreflightMain.tearDown(self)
+
     run_main = MAIN.PreflightMain.run_main
     starts = MAIN.PreflightMain.starts
 
