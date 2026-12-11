@@ -832,7 +832,9 @@ def settle(file=HELD, outcome="answered", **attrs):
 
 
 def comment(body, user=REEVE, assoc="NONE"):
-    return {"author_association": assoc, "body": body, "user": dict(user)}
+    """A comment as the REST API returns it: not edited since it was made."""
+    return {"author_association": assoc, "body": body, "user": dict(user),
+            "created_at": "2026-12-11T10:00:00Z", "updated_at": "2026-12-11T10:00:00Z"}
 
 
 class HeldSettled(Harness):
@@ -984,6 +986,7 @@ class HeldSettled(Harness):
         self.decision()
         for body in ("see " + settle(),                                   # not on its own line
                      settle() + " ok",                                     # text after it
+                     " " + settle(),                                  # not space, tab or CR
                      settle().replace("<!-- ", "<!--"),                    # pattern broken
                      settle(outcome="decided"),                            # unknown outcome
                      settle(outcome="answered", decision=DECISION, reason="x"),   # extra attribute
@@ -1014,9 +1017,18 @@ class HeldSettled(Harness):
         self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
 
     def test_odd_epic_values_still_block(self):
-        """Review of PR #164: an `epic:` value in another shape must not fall
-        back to a file name of another epic (or of none)."""
-        for value in ("7  # dna", "8, 7", "[7]", "\n  - 7", "cfg-is/cfgms#7", "epic-7", "'#7'"):
+        """Review of PR #164: an `epic:` value that does not parse refuses the
+        close of every epic and names the file; it never falls back to a file
+        name of another epic (or of none)."""
+        for value in ("7  # dna", "8, 7", "8, 9", "[7]", "[8]", "\n  - 7", "", "cfg-is/cfgms#7",
+                      "epic-7", "epic-8", "seven", "'7\"", "7.0"):
+            for name in ("2026-12-10-9-q.md", "2026-12-10-dna-q.md"):
+                (self.memory / "held" / name).write_text("---\nepic: %s\narea: x\n---\n# q\n" % value)
+                self.complete(expect_rc=3)
+                self.assert_held_open(name)
+                (self.memory / "held" / name).unlink()
+        # one number, plain, #, or quoted: that epic (here 7)
+        for value in ("7", "#7", "'#7'", '"7"', "  7  ", "007"):
             for name in ("2026-12-10-9-q.md", "2026-12-10-dna-q.md"):
                 (self.memory / "held" / name).write_text("---\nepic: %s\narea: x\n---\n# q\n" % value)
                 self.complete(expect_rc=3)
@@ -1028,6 +1040,35 @@ class HeldSettled(Harness):
             self.complete(expect_rc=3)
             self.assert_held_open(name)
             (self.memory / "held" / name).unlink()
+        # a parsed epic: of another epic does not block 7, whatever the name says
+        for value in ("8", "#8", '"8"'):
+            name = "2026-12-10-7-q.md"
+            (self.memory / "held" / name).write_text("---\nepic: %s\n---\n" % value)
+            self.complete()
+            self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+            (self.memory / "held" / name).unlink()
+
+    def test_an_unparsed_epic_value_is_settled_by_a_marker(self):
+        name = "2026-12-10-9-q.md"
+        (self.memory / "held" / name).write_text("---\nepic: 8, 9\n---\n")
+        self.complete([comment(settle(name, "superseded", reason="Not this epic.") + "\n")])
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    def test_an_edited_reeve_comment_does_not_settle(self):
+        """A collaborator can edit a comment by cfg-reeve[bot]; the author
+        stays Reeve. Reeve posts a new comment instead of editing one."""
+        self.held()
+        self.decision()
+        edited = comment(settle() + "\n")
+        edited["updated_at"] = "2026-12-11T10:05:00Z"
+        no_created = comment(settle() + "\n")
+        del no_created["created_at"]
+        no_times = comment(settle() + "\n")
+        del no_times["created_at"]
+        del no_times["updated_at"]
+        for c in (edited, no_created, no_times):
+            self.complete([c], expect_rc=3)
+            self.assert_held_open(HELD)
 
     def test_an_unclosed_front_matter_is_not_front_matter(self):
         """A rule at the top with no closing `---`: the body is not read as

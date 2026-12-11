@@ -149,7 +149,9 @@
 #                                   in an open cycle, so it needs no cycle-end. COMPLETE is refused,
 #                                   before any write, while a top-level held/*.md of epic N (the
 #                                   memory clone) has no settle marker from cfg-reeve[bot] (type
-#                                   Bot) on issue N: one AUDIT_HELD_OPEN:<N>:<file> line per open
+#                                   Bot; an edited comment does not count) on issue N (a held file
+#                                   whose epic: does not parse blocks every epic): one
+#                                   AUDIT_HELD_OPEN:<N>:<file> line per open
 #                                   file, then AUDIT_CLOSE_REFUSED:<N>:held_open (exit 3). A marker
 #                                   line: <!-- held-settled file="<held file>" outcome="answered|
 #                                   superseded|follow-up" decision=|reason=|item="..." -->

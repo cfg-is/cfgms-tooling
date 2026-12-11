@@ -80,13 +80,19 @@ subfolders are not read) needs a settle marker on issue N, else the call
 prints AUDIT_HELD_OPEN:<N>:<held file name> per open file (sorted), then
 AUDIT_CLOSE_REFUSED:<N>:held_open (exit 3), and writes nothing. The epic of
 a held file: the `epic:` key of its front matter (a `---` block of
-`key: value` lines at the top, closed by `---` within 64 lines; every number
-in the `epic:` value counts, the key matched in any case); with no front
-matter or no number in `epic:`, the number after the date in the file name
-(YYYY-MM-DD-<number>-...). A file with neither belongs to no epic. The settle comment: a comment on issue N
-whose user.login is exactly cfg-reeve[bot] and whose user.type is Bot (never
-the author association). Each line of it that is exactly (white space around
-it aside) a marker settles one held file:
+`key: value` lines at the top, closed by `---` within 64 lines; the key in
+any case, white space before the colon allowed); with no front matter or no
+`epic:` key, the number after the date in the file name
+(YYYY-MM-DD-<number>-...). A file with neither belongs to no epic. An
+`epic:` value that is not one number (`7`, `#7`, `"7"`) does not parse: the
+file then blocks the close of every epic (it is named in AUDIT_HELD_OPEN)
+until a marker settles it. The settle comment: a comment on issue N whose
+user.login is exactly cfg-reeve[bot] and whose user.type is Bot (never the
+author association), and whose updated_at equals its created_at: a
+collaborator can edit any comment and the author stays the same, so an
+edited comment does not count (Reeve posts a new comment instead of editing
+one). Each line of it that is exactly a marker (spaces, tabs and CR around
+it aside) settles one held file:
   <!-- held-settled file="<held file name>" outcome="answered|superseded|follow-up" X="..." -->
 with X by outcome, and no other attribute, none repeated:
   answered    decision="<file>": a plain file name (no `/`, no `..`) of a
@@ -144,7 +150,9 @@ SETTLE_ATTR_RE = re.compile(r' ([a-z-]+)="([^"]*)"')
 SETTLE_EXTRA = {"answered": "decision", "superseded": "reason", "follow-up": "item"}
 HELD_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-(\d+)(?:-|\.md$)")
 HELD_FM_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$")
+HELD_FM_EPIC_VALUE_RE = re.compile(r"""^\s*(["']?)#?([0-9]+)\1\s*$""")
 HELD_FM_MAX_LINES = 64
+ANY_EPIC = object()     # an epic: value that does not parse: blocks every epic
 HELD_READ_BYTES = 64 * 1024
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
@@ -404,13 +412,13 @@ class NoDirs(Exception):
 
 
 def held_epics(name, text):
-    """The epics a held file belongs to: the `epic:` values of its front
-    matter; with no front matter or no `epic:` key, the number after the date
-    in the file name. Front matter is a `---` block that is closed within
+    """The epics a held file belongs to, or ANY_EPIC. The `epic:` values of
+    its front matter (the key in any case, white space before the colon
+    allowed); with no front matter or no `epic:` key, the number after the
+    date in the file name. Front matter is a `---` block closed within
     HELD_FM_MAX_LINES lines (else a rule at the top, not front matter). Fail
-    closed: every number in the `epic:` value counts (`7`, `#7`, `[7]`,
-    `8, 7`, `epic-7`, a block list); a value with no number leaves the file
-    name to decide."""
+    closed: an `epic:` value that is not one number (`7`, `#7`, `"7"`) is
+    ANY_EPIC, so the file blocks the close of every epic until settled."""
     epics = set()
     lines = text.splitlines()
     front = []
@@ -419,19 +427,14 @@ def held_epics(name, text):
             if line.rstrip() == "---":
                 front = lines[1:i]
                 break
-    in_epic = False
     for line in front:
         m = HELD_FM_KEY_RE.match(line)
-        if m:
-            in_epic = m.group(1).lower() == "epic"
-            value = m.group(2)
-        elif in_epic and line[:1] in (" ", "\t"):
-            value = line            # a block list or folded value of epic:
-        else:
-            in_epic = False
+        if not m or m.group(1).lower() != "epic":
             continue
-        if in_epic:
-            epics.update(int(d) for d in re.findall(r"[0-9]+", value))
+        v = HELD_FM_EPIC_VALUE_RE.match(m.group(2))
+        if not v:
+            return ANY_EPIC
+        epics.add(int(v.group(2)))
     if not epics:
         m = HELD_NAME_RE.match(name)
         if m:
@@ -469,21 +472,29 @@ def read_held(memory_dir, n):
             raise NoDirs()
         finally:
             os.close(fd)
-        if n in held_epics(name, data.decode("utf-8", "replace")):
+        epics = held_epics(name, data.decode("utf-8", "replace"))
+        if epics is ANY_EPIC or n in epics:
             names.append(name)
     return names
 
 
 def is_reeve(c):
+    """A comment Reeve's App wrote and nobody edited since: a collaborator
+    can edit another author's comment and the author stays the same, so an
+    edited comment (updated_at not created_at, or either missing) does not
+    count. Reeve posts a new comment instead of editing one."""
     user = c.get("user") if isinstance(c, dict) else None
+    created = c.get("created_at") if isinstance(c, dict) else None
     return (isinstance(user, dict) and user.get("login") == REEVE_LOGIN
-            and user.get("type") == "Bot")
+            and user.get("type") == "Bot"
+            and isinstance(created, str) and created != ""
+            and c.get("updated_at") == created)
 
 
 def settle_marker(line):
     """The attributes of one held-settled marker line, or None when the line
     is not a marker or breaks a rule of the format."""
-    m = SETTLE_LINE_RE.match(line.strip())
+    m = SETTLE_LINE_RE.match(line.strip(" \t\r"))
     if not m:
         return None
     attrs = {}
