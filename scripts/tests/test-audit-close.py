@@ -1013,6 +1013,29 @@ class HeldSettled(Harness):
         self.complete()
         self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
 
+    def test_odd_epic_values_still_block(self):
+        """Review of PR #164: an `epic:` value in another shape must not fall
+        back to a file name of another epic (or of none)."""
+        for value in ("7  # dna", "8, 7", "[7]", "\n  - 7", "cfg-is/cfgms#7", "epic-7", "'#7'"):
+            for name in ("2026-12-10-9-q.md", "2026-12-10-dna-q.md"):
+                (self.memory / "held" / name).write_text("---\nepic: %s\narea: x\n---\n# q\n" % value)
+                self.complete(expect_rc=3)
+                self.assert_held_open(name)
+                (self.memory / "held" / name).unlink()
+        for key in ("Epic", "epic "):
+            name = "2026-12-10-9-q.md"
+            (self.memory / "held" / name).write_text("---\n%s: 7\n---\n" % key)
+            self.complete(expect_rc=3)
+            self.assert_held_open(name)
+            (self.memory / "held" / name).unlink()
+
+    def test_an_unclosed_front_matter_is_not_front_matter(self):
+        """A rule at the top with no closing `---`: the body is not read as
+        front matter, so the file name decides."""
+        name = self.held("2026-12-10-7-q.md", epic=None, body="---\nprose\n\nepic: 12\n")
+        self.complete(expect_rc=3)
+        self.assert_held_open(name)
+
     def test_a_link_in_held_is_not_read(self):
         target = self.root / "scratch" / "target.md"
         target.write_text("---\nepic: 7\n---\n")

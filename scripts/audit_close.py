@@ -80,9 +80,10 @@ subfolders are not read) needs a settle marker on issue N, else the call
 prints AUDIT_HELD_OPEN:<N>:<held file name> per open file (sorted), then
 AUDIT_CLOSE_REFUSED:<N>:held_open (exit 3), and writes nothing. The epic of
 a held file: the `epic:` key of its front matter (a `---` block of
-`key: value` lines at the top); with no front matter or no numeric `epic:`,
-the number after the date in the file name (YYYY-MM-DD-<number>-...). A file
-with neither belongs to no epic. The settle comment: a comment on issue N
+`key: value` lines at the top, closed by `---` within 64 lines; every number
+in the `epic:` value counts, the key matched in any case); with no front
+matter or no number in `epic:`, the number after the date in the file name
+(YYYY-MM-DD-<number>-...). A file with neither belongs to no epic. The settle comment: a comment on issue N
 whose user.login is exactly cfg-reeve[bot] and whose user.type is Bot (never
 the author association). Each line of it that is exactly (white space around
 it aside) a marker settles one held file:
@@ -142,7 +143,8 @@ SETTLE_LINE_RE = re.compile(r'^<!-- held-settled((?: [a-z-]+="[^"]*")+) -->$')
 SETTLE_ATTR_RE = re.compile(r' ([a-z-]+)="([^"]*)"')
 SETTLE_EXTRA = {"answered": "decision", "superseded": "reason", "follow-up": "item"}
 HELD_NAME_RE = re.compile(r"^\d{4}-\d{2}-\d{2}-(\d+)(?:-|\.md$)")
-HELD_FM_EPIC_RE = re.compile(r"""^epic:\s*["']?#?(\d+)["']?\s*$""")
+HELD_FM_KEY_RE = re.compile(r"^([A-Za-z_][A-Za-z0-9_-]*)\s*:(.*)$")
+HELD_FM_MAX_LINES = 64
 HELD_READ_BYTES = 64 * 1024
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
@@ -404,17 +406,32 @@ class NoDirs(Exception):
 def held_epics(name, text):
     """The epics a held file belongs to: the `epic:` values of its front
     matter; with no front matter or no `epic:` key, the number after the date
-    in the file name. An `epic:` value that is not a number does not count,
-    and then the file name decides."""
+    in the file name. Front matter is a `---` block that is closed within
+    HELD_FM_MAX_LINES lines (else a rule at the top, not front matter). Fail
+    closed: every number in the `epic:` value counts (`7`, `#7`, `[7]`,
+    `8, 7`, `epic-7`, a block list); a value with no number leaves the file
+    name to decide."""
     epics = set()
     lines = text.splitlines()
+    front = []
     if lines and lines[0].lstrip("﻿").rstrip() == "---":
-        for line in lines[1:]:
+        for i, line in enumerate(lines[1:HELD_FM_MAX_LINES + 1], 1):
             if line.rstrip() == "---":
+                front = lines[1:i]
                 break
-            m = HELD_FM_EPIC_RE.match(line)
-            if m:
-                epics.add(int(m.group(1)))
+    in_epic = False
+    for line in front:
+        m = HELD_FM_KEY_RE.match(line)
+        if m:
+            in_epic = m.group(1).lower() == "epic"
+            value = m.group(2)
+        elif in_epic and line[:1] in (" ", "\t"):
+            value = line            # a block list or folded value of epic:
+        else:
+            in_epic = False
+            continue
+        if in_epic:
+            epics.update(int(d) for d in re.findall(r"[0-9]+", value))
     if not epics:
         m = HELD_NAME_RE.match(name)
         if m:
