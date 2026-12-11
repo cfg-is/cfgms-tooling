@@ -24,6 +24,32 @@ Code-health gate: phase 1 also runs `make check-architecture` and
 fails, the summary sets `dispatch_blocked: true` and the PO must escalate
 the broken-develop state via po-act.sh block instead of dispatching new work
 that would inherit the broken base.
+
+develop_dependency_scan: whether the newest completed schedule or
+workflow_dispatch runs of security-scan.yml, docker-security.yml and
+dependency-pin-check.yml on develop are red on an advisory (REST reads only).
+  jobs          one entry per scan job (trivy-scan (scan), nancy-scan, Scan
+                Controller Image, Scan Steward Image, Weekly Dependency CVE
+                Scan): {workflow, job, run_id, head_sha, created_at,
+                conclusion, verdict}; verdict is findings, findings_other,
+                infrastructure, green or no_run (no run: run_id etc. are
+                null). findings_other: a Trivy job red on findings with no
+                vulnerability advisory in its category (secret or
+                misconfiguration findings only)
+  advisory_red  true when at least one job's verdict is findings (a Trivy
+                job needs a vulnerability advisory in its category)
+  advisories    [{id, package, installed, fixed, severity, categories}], one
+                per distinct (id, package, installed): from open Trivy
+                code-scanning alerts on develop that have an
+                `Installed Version:` line, and from the pkg:golang coordinates
+                in a Nancy findings job's log (categories ["nancy"], at most
+                DEPSCAN_NANCY_MAX_PAIRS)
+A job that is red for an infrastructure reason, or has no run, adds a
+degraded_reasons line (workflow file, job, run id); a failed REST read adds a
+line naming the call and never sets advisory_red. The reads stop at
+DEPSCAN_DEADLINE_S; an overrun adds a line and keeps advisory_red false. A
+red scan does not block dispatch. The summary carries {advisory_red,
+red_jobs}; red_jobs lists the jobs with verdict findings or findings_other.
 """
 
 import importlib.util
@@ -34,6 +60,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -5518,6 +5545,380 @@ def _build_pr_summaries(prs):
     return summaries
 
 
+# --- develop dependency scans (cfgms-tooling #165) ---------------------------
+#
+# Each scan job of the scheduled dependency scans on develop: the workflow
+# file, the job display name the REST jobs API returns, its kind, the one step
+# that fails on findings, and the code-scanning category its SARIF upload
+# uses (None: Nancy uploads no SARIF). The `trivy-scan (schedule)` gate job is
+# not here: it fails whenever the scan job fails, and on a secret-scan failure.
+DEPENDENCY_SCAN_JOBS = (
+    ("security-scan.yml", "trivy-scan (scan)", "trivy_fs", "Fail on security findings",
+     "trivy-vulnerabilities"),
+    ("security-scan.yml", "nancy-scan", "nancy", "Run Nancy Scan", None),
+    ("docker-security.yml", "Scan Controller Image", "trivy_image", "Run Trivy vulnerability scanner",
+     "container-controller"),
+    ("docker-security.yml", "Scan Steward Image", "trivy_image", "Run Trivy vulnerability scanner",
+     "container-steward"),
+    ("dependency-pin-check.yml", "Weekly Dependency CVE Scan", "nancy",
+     "Scan dependency graph for known vulnerabilities", None),
+)
+_DEPSCAN_BY_JOB = {job: (kind, step) for _wf, job, kind, step, _cat in DEPENDENCY_SCAN_JOBS}
+_DEPSCAN_CATEGORY = {job: cat for _wf, job, _kind, _step, cat in DEPENDENCY_SCAN_JOBS}
+DEPSCAN_RUN_EVENTS = ("schedule", "workflow_dispatch")
+DEPSCAN_ALERT_MAX_PAGES = 10
+DEPSCAN_NANCY_MAX_PAIRS = 200
+# Wall-clock budget of all dependency-scan reads of one preflight. A read
+# that would start after it is skipped (each gh call has its own 60 s timeout).
+DEPSCAN_DEADLINE_S = 120
+_DEPSCAN_FIELD_MAX = 200
+# Verdicts that make a job red. `findings_other`: a Trivy job red on findings
+# with no vulnerability advisory in its category (secret or misconfiguration
+# findings only); it is listed in red_jobs but does not set advisory_red.
+DEPSCAN_RED_VERDICTS = ("findings", "findings_other")
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# A Trivy log line at FATAL level: the runner's timestamp (optional), Trivy's
+# own timestamp, then the level field.
+_TRIVY_FATAL_RE = re.compile(
+    r"^(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d)\s+FATAL\b",
+    re.MULTILINE)
+# Nancy's summary row (Nancy v2.1.1 prints it on every completed scan).
+_NANCY_VULN_ROW_RE = re.compile(
+    r"^(?:\S+\s+)?┃\s*Vulnerable Dependencies\s*┃\s*(\d+)\s*┃", re.MULTILINE)
+# A vulnerable package row: `┃ [n/m]pkg:golang/<module>@<version> ┃`. Only the
+# coordinate right after the [n/m] marker counts, so a vulnerability title
+# row that quotes a coordinate does not add an advisory.
+_NANCY_COORD_RE = re.compile(r"┃\s*\[\d+/\d+\]pkg:golang/([A-Za-z0-9._~+\-/]+)@([A-Za-z0-9._+\-]+)")
+
+
+def _strip_ansi(text):
+    return _ANSI_RE.sub("", text or "")
+
+
+def _depscan_failed_steps(job):
+    """Steps whose conclusion is a failure. A step that ran with
+    continue-on-error reports conclusion `success` (its outcome is the
+    failure), so it is not counted here."""
+    return [s.get("name") for s in (job.get("steps") or [])
+            if isinstance(s, dict) and s.get("conclusion") in ("failure", "cancelled", "timed_out")]
+
+
+def dependency_scan_needs_log(job_name, job):
+    """True when classify_dependency_scan_job needs the job's log to decide:
+    a scan job that failed on exactly its findings step."""
+    kind, step = _DEPSCAN_BY_JOB.get(job_name, (None, None))
+    if kind is None or not isinstance(job, dict):
+        return False
+    return job.get("conclusion") == "failure" and _depscan_failed_steps(job) == [step]
+
+
+def classify_dependency_scan_job(job_name, job, log_text=None):
+    """One verdict for one scan job: `findings`, `infrastructure`, `green` or
+    `no_run`. Pure: reads the REST job object and, for a job that failed on
+    its findings step, the job log (None: not read, or the read failed — then
+    the job is infrastructure, never findings).
+
+    findings only when the job failed on its findings step and nothing else:
+      trivy_fs     `Fail on security findings` is the only failed step and
+                   the log has no line at FATAL level (`Run Trivy Scan` runs
+                   Trivy a second time inside an `if`, so a Trivy error there
+                   also ends in `Fail on security findings`);
+      trivy_image  `Run Trivy vulnerability scanner` is the only failed step
+                   and the log has no line at FATAL level;
+      nancy        the scan step is the only failed step and the log has the
+                   summary row `Vulnerable Dependencies ┃ N ┃` with N > 0.
+    Any other failure, and a cancelled, timed_out or startup_failure job, is
+    infrastructure. A skipped or absent job is no_run. Whether a Trivy
+    finding is a vulnerability is decided later from the code-scanning alerts
+    (confirm_trivy_findings).
+    """
+    if job_name not in _DEPSCAN_BY_JOB:
+        raise ValueError(f"not a dependency scan job: {job_name!r}")
+    if not isinstance(job, dict):
+        return "no_run"
+    conclusion = job.get("conclusion")
+    if conclusion == "skipped":
+        return "no_run"
+    if conclusion == "success":
+        return "green"
+    if conclusion != "failure":
+        return "infrastructure"
+    kind, step = _DEPSCAN_BY_JOB[job_name]
+    if _depscan_failed_steps(job) != [step]:
+        return "infrastructure"
+    if log_text is None:
+        return "infrastructure"
+    text = _strip_ansi(log_text)
+    if kind in ("trivy_fs", "trivy_image"):
+        return "infrastructure" if _TRIVY_FATAL_RE.search(text) else "findings"
+    counts = [int(n) for n in _NANCY_VULN_ROW_RE.findall(text)]
+    return "findings" if counts and max(counts) > 0 else "infrastructure"
+
+
+def confirm_trivy_findings(job_name, verdict, advisories):
+    """The final verdict of a Trivy job with verdict `findings`: `findings`
+    when `advisories` (None: the alerts were not read) holds a vulnerability
+    advisory in the job's category; `findings_other` when the alerts were
+    read and hold none (the job failed on secret or misconfiguration
+    findings); `infrastructure` when the alerts were not read (unknown).
+    Any other verdict, and a Nancy job, is returned unchanged."""
+    category = _DEPSCAN_CATEGORY.get(job_name)
+    if verdict != "findings" or category is None:
+        return verdict
+    if advisories is None:
+        return "infrastructure"
+    if any(category in a.get("categories", []) for a in advisories):
+        return "findings"
+    return "findings_other"
+
+
+def _depscan_field(value):
+    """A short single-line text field from scanner output, or None."""
+    if value is None:
+        return None
+    value = "".join(ch for ch in str(value) if ch.isprintable()).strip()
+    return value[:_DEPSCAN_FIELD_MAX] or None
+
+
+def nancy_log_advisories(log_text):
+    """`(module, version)` pairs, in log order and without repeats, from
+    Nancy's vulnerable package rows (`┃ [n/m]pkg:golang/<module>@<version>`)."""
+    seen, pairs = set(), []
+    for line in _strip_ansi(log_text).splitlines():
+        for module, version in _NANCY_COORD_RE.findall(line):
+            pair = (_depscan_field(module), _depscan_field(version))
+            if pair not in seen:
+                seen.add(pair)
+                pairs.append(pair)
+    return pairs
+
+
+def trivy_alert_advisory(alert):
+    """`{id, package, installed, fixed, severity}` from an open Trivy
+    code-scanning alert, or None when its message has no `Installed Version:`
+    line (a misconfiguration or secret finding: its text is left out)."""
+    inst = (alert or {}).get("most_recent_instance") or {}
+    text = ((inst.get("message") or {}).get("text")) or ""
+    fields = {}
+    for line in text.splitlines():
+        line = line.strip()
+        for label, key in (("Package:", "package"), ("Installed Version:", "installed"),
+                           ("Severity:", "severity"), ("Fixed Version:", "fixed")):
+            if line.startswith(label) and key not in fields:
+                fields[key] = line[len(label):]
+        if line.startswith("Vulnerability ") and "id" not in fields:
+            fields["id"] = line[len("Vulnerability "):]
+    if "installed" not in fields:
+        return None
+    return {k: _depscan_field(fields.get(k)) for k in ("id", "package", "installed", "fixed", "severity")}
+
+
+_DEPSCAN_FAILED = object()
+
+
+def _depscan_now():
+    return time.monotonic()
+
+
+class _DepscanReader:
+    """The REST reads of one dependency-scan pass: each failed read adds a
+    degraded_reasons line that names the call; a read that would start after
+    the deadline is skipped and marks the pass `overran`."""
+
+    def __init__(self, degraded_reasons):
+        self.reasons = degraded_reasons
+        self.deadline = _depscan_now() + DEPSCAN_DEADLINE_S
+        self.overran = False
+
+    def get(self, path, *extra):
+        """The read's answer, or _DEPSCAN_FAILED."""
+        if _depscan_now() > self.deadline:
+            if not self.overran:
+                self.reasons.append(
+                    f"develop dependency scan: over its {DEPSCAN_DEADLINE_S} s budget; "
+                    "remaining reads skipped, advisory_red forced false")
+            self.overran = True
+            return _DEPSCAN_FAILED
+        try:
+            return gh("api", *extra, path)
+        except Exception as e:  # noqa: BLE001 — a failed read must never break the preflight
+            self.reasons.append(f"develop dependency scan: gh api {path} failed: {str(e)[:300]}")
+            return _DEPSCAN_FAILED
+
+    def newest_run(self, workflow):
+        """The newest completed schedule or workflow_dispatch run of
+        `workflow` on develop; None when there is none; _DEPSCAN_FAILED when
+        the read failed."""
+        path = (f"repos/{REPO}/actions/workflows/{workflow}/runs"
+                f"?branch=develop&status=completed&per_page=20")
+        data = self.get(path)
+        if data is _DEPSCAN_FAILED:
+            return _DEPSCAN_FAILED
+        if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
+            self.reasons.append(f"develop dependency scan: gh api {path} gave no run list")
+            return _DEPSCAN_FAILED
+        runs = [r for r in data["workflow_runs"]
+                if isinstance(r, dict) and r.get("event") in DEPSCAN_RUN_EVENTS
+                and r.get("head_branch", "develop") == "develop"
+                and r.get("status", "completed") == "completed" and r.get("id")]
+        if not runs:
+            return None
+        return max(runs, key=lambda r: str(r.get("created_at") or ""))
+
+    def jobs(self, run_id):
+        """{job name: job} of a run, or None when the read failed."""
+        path = f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100"
+        data = self.get(path)
+        if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+            return {j.get("name"): j for j in data["jobs"] if isinstance(j, dict)}
+        if data is not _DEPSCAN_FAILED:
+            self.reasons.append(f"develop dependency scan: gh api {path} gave no job list")
+        return None
+
+    def job_log(self, job_id):
+        """A job's log text, or None when the read failed. gh refuses a log
+        with terminal escape sequences unless --allow-escape-sequences is
+        passed; a gh too old to know that flag does not filter, so it is
+        retried without it."""
+        path = f"repos/{REPO}/actions/jobs/{job_id}/logs"
+        mark = len(self.reasons)
+        text = self.get(path, "--allow-escape-sequences")
+        if text is _DEPSCAN_FAILED and len(self.reasons) > mark and "unknown flag" in self.reasons[-1]:
+            del self.reasons[mark:]
+            text = self.get(path)
+        if text is _DEPSCAN_FAILED:
+            return None
+        if not isinstance(text, str) or not text:
+            # gh parses a log that happens to be JSON; such a log is not a scan log.
+            self.reasons.append(f"develop dependency scan: gh api {path} gave no log text")
+            return None
+        return text
+
+    def alert_advisories(self):
+        """Advisories from every page of open Trivy alerts on develop, keyed
+        by (id, package, installed), each with the categories that hold it;
+        None when a page could not be read."""
+        by_key = {}
+        for page in range(1, DEPSCAN_ALERT_MAX_PAGES + 1):
+            path = (f"repos/{REPO}/code-scanning/alerts?ref=refs/heads/develop&state=open"
+                    f"&tool_name=Trivy&per_page=100&page={page}")
+            data = self.get(path)
+            if data is None:  # empty body: no alerts
+                break
+            if not isinstance(data, list):
+                if data is not _DEPSCAN_FAILED:
+                    self.reasons.append(f"develop dependency scan: gh api {path} gave no alert list")
+                return None
+            for alert in data:
+                adv = trivy_alert_advisory(alert) if isinstance(alert, dict) else None
+                if adv is None:
+                    continue
+                key = (adv["id"], adv["package"], adv["installed"])
+                entry = by_key.setdefault(key, dict(adv, categories=[]))
+                cat = _depscan_field(((alert.get("most_recent_instance") or {}).get("category")))
+                if cat and cat not in entry["categories"]:
+                    entry["categories"].append(cat)
+            if len(data) < 100:
+                break
+        else:
+            self.reasons.append(
+                f"develop dependency scan: more than {DEPSCAN_ALERT_MAX_PAGES} pages of Trivy alerts; "
+                "advisories list is incomplete")
+        for entry in by_key.values():
+            entry["categories"].sort()
+        return by_key
+
+
+def develop_dependency_scan(degraded_reasons):
+    """The `develop_dependency_scan` key: whether the newest scheduled
+    dependency scans of develop are red on an advisory, and which advisories.
+    Never raises; every failed REST read adds a degraded_reasons line and
+    never sets advisory_red."""
+    rd = _DepscanReader(degraded_reasons)
+    jobs_out = []
+    nancy_pairs = []
+    by_workflow = {}
+    for workflow, job_name, _kind, _step, _cat in DEPENDENCY_SCAN_JOBS:
+        by_workflow.setdefault(workflow, []).append(job_name)
+    for workflow, names in by_workflow.items():
+        run = rd.newest_run(workflow)
+        jobs = None
+        if isinstance(run, dict) and run.get("conclusion") == "success":
+            # A successful run has no failed job: every scan job is green
+            # without a jobs read (the call budget of a green develop is the
+            # run lists plus one alerts page). A scan job skipped inside a
+            # successful run reads as green here.
+            jobs = {name: {"conclusion": "success"} for name in names}
+        elif isinstance(run, dict):
+            jobs = rd.jobs(run["id"])
+        for job_name in names:
+            entry = {"workflow": workflow, "job": job_name, "run_id": None, "head_sha": None,
+                     "created_at": None, "conclusion": None, "verdict": "no_run"}
+            if run is None:
+                entry["detail"] = "no completed schedule or workflow_dispatch run on develop"
+            elif run is _DEPSCAN_FAILED or jobs is None:
+                # The run or its jobs could not be read: unknown, so
+                # infrastructure (the failed read has its own line too).
+                entry["verdict"] = "infrastructure"
+                entry["detail"] = "run or jobs not read"
+            else:
+                entry.update(run_id=run.get("id"), head_sha=run.get("head_sha"),
+                             created_at=run.get("created_at"))
+                job = jobs.get(job_name)
+                entry["conclusion"] = (job or {}).get("conclusion")
+                log_text = None
+                if dependency_scan_needs_log(job_name, job) and job.get("id"):
+                    log_text = rd.job_log(job["id"])
+                entry["verdict"] = classify_dependency_scan_job(job_name, job, log_text)
+                if entry["verdict"] == "findings" and _DEPSCAN_BY_JOB[job_name][0] == "nancy":
+                    nancy_pairs.extend(nancy_log_advisories(log_text))
+                entry["detail"] = ("job absent or skipped" if entry["verdict"] == "no_run"
+                                   else f"conclusion {entry['conclusion']}")
+            jobs_out.append(entry)
+
+    advisories = rd.alert_advisories()
+    alert_list = None if advisories is None else list(advisories.values())
+    for entry in jobs_out:
+        verdict = confirm_trivy_findings(entry["job"], entry["verdict"], alert_list)
+        if verdict != entry["verdict"] and verdict == "infrastructure":
+            entry["detail"] = "Trivy findings not confirmed: code-scanning alerts not read"
+        entry["verdict"] = verdict
+    for entry in jobs_out:
+        detail = entry.pop("detail", "")
+        if entry["verdict"] in ("infrastructure", "no_run"):
+            degraded_reasons.append(
+                f"develop dependency scan: {entry['workflow']} job '{entry['job']}' run "
+                f"{entry['run_id'] if entry['run_id'] is not None else 'none'}: "
+                f"{entry['verdict']} ({detail})")
+
+    advisories = advisories or {}
+    unique_pairs = list(dict.fromkeys(nancy_pairs))
+    if len(unique_pairs) > DEPSCAN_NANCY_MAX_PAIRS:
+        degraded_reasons.append(
+            f"develop dependency scan: {len(unique_pairs)} Nancy advisories, list cut to "
+            f"{DEPSCAN_NANCY_MAX_PAIRS}")
+        unique_pairs = unique_pairs[:DEPSCAN_NANCY_MAX_PAIRS]
+    for module, version in unique_pairs:
+        advisories.setdefault((None, module, version), {
+            "id": None, "package": module, "installed": version, "fixed": None,
+            "severity": None, "categories": ["nancy"]})
+    return {
+        "jobs": jobs_out,
+        "advisory_red": (not rd.overran) and any(e["verdict"] == "findings" for e in jobs_out),
+        "advisories": list(advisories.values()),
+    }
+
+
+def apply_develop_dependency_scan(out, degraded_reasons):
+    """Set out["develop_dependency_scan"]; never raises."""
+    try:
+        out["develop_dependency_scan"] = develop_dependency_scan(degraded_reasons)
+    except Exception as e:  # noqa: BLE001 — the preflight must still finish
+        degraded_reasons.append(f"develop dependency scan failed: {str(e)[:300]}")
+        out["develop_dependency_scan"] = {"jobs": [], "advisory_red": False, "advisories": []}
+
+
 def main():
     degraded_reasons = []
     out = {
@@ -5544,6 +5945,9 @@ def main():
         # Code health gates dispatch — runs in parallel with gh queries so the
         # critical-path delay is min(gh, build) not gh+build.
         code_health_future = ex.submit(code_health_check)
+        # develop's scheduled dependency scans (REST reads; never raises).
+        depscan_out, depscan_reasons = {}, []
+        depscan_future = ex.submit(apply_develop_dependency_scan, depscan_out, depscan_reasons)
 
         try:
             draft_issues = draft_future.result() or []
@@ -5608,6 +6012,14 @@ def main():
                 "skipped_reason": f"code_health_check raised: {e}",
                 "checks": {},
             }
+
+        try:
+            depscan_future.result()
+        except Exception as e:  # apply_develop_dependency_scan does not raise; belt and braces
+            depscan_reasons.append(f"develop dependency scan failed: {e}")
+        out["develop_dependency_scan"] = depscan_out.get(
+            "develop_dependency_scan", {"jobs": [], "advisory_red": False, "advisories": []})
+        degraded_reasons.extend(depscan_reasons)
 
     # Auto-close project items whose linked PRs have been merged (done-on-merge).
     done_on_merge_count = auto_close_merged_items(
@@ -6163,6 +6575,16 @@ def build_summary(out, cache_path):
             ],
         },
         "dispatch_blocked": dispatch_blocked(code_health),
+        # develop's newest scheduled dependency scans: red on an advisory, and
+        # the scan jobs red on findings: verdict findings, or findings_other
+        # (secret/misconfiguration only; full entries and advisories in the cache)
+        "develop_dependency_scan": {
+            "advisory_red": bool((out.get("develop_dependency_scan") or {}).get("advisory_red")),
+            "red_jobs": [
+                e.get("job") for e in (out.get("develop_dependency_scan") or {}).get("jobs") or []
+                if e.get("verdict") in DEPSCAN_RED_VERDICTS
+            ],
+        },
         # while develop is broken: the one owner start that may go on (its fix
         # issue, broken_develop_fix); None when develop is not broken
         "develop_broken_fix": out.get("develop_broken_fix"),

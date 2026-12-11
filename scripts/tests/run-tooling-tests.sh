@@ -1868,6 +1868,9 @@ mod.gh_graphql_tolerant = fake_tolerant
 
 # Stub code_health_check so we don't run make + go build in the test.
 mod.code_health_check = lambda: {'ok': True, 'skipped': True, 'skipped_reason': 'stub', 'develop_sha': None, 'checks': {}}
+# The develop dependency-scan REST reads (cfgms-tooling #165) are outside this
+# budget; test-preflight-dependency-scan.py covers them and their own budget.
+mod.apply_develop_dependency_scan = lambda out, reasons: None
 
 mod._GH_CALL_COUNT = 0
 data = mod.main()
