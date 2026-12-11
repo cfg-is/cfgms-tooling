@@ -146,7 +146,20 @@
 #                                   <verdict>:run=<id> (or AUDIT_CLOSED_ALREADY: nothing new),
 #                                   AUDIT_CLOSE_FAILED:<N>:<step>:<why> (exit 1, 75 rate limited),
 #                                   AUDIT_CLOSE_REFUSED:... (exit 2 usage, 3). Records a step only
-#                                   in an open cycle, so it needs no cycle-end. See audit_close.py.
+#                                   in an open cycle, so it needs no cycle-end. COMPLETE is refused,
+#                                   before any write, while a top-level held/*.md of epic N (the
+#                                   memory clone) has no settle marker from cfg-reeve[bot] (type
+#                                   Bot; an edited comment does not count) on issue N (a held file
+#                                   whose epic: does not parse blocks every epic): one
+#                                   AUDIT_HELD_OPEN:<N>:<file> line per open
+#                                   file, then AUDIT_CLOSE_REFUSED:<N>:held_open (exit 3). A marker
+#                                   line: <!-- held-settled file="<held file>" outcome="answered|
+#                                   superseded|follow-up" decision=|reason=|item="..." -->
+#                                   (decision: a file in <canon>/decisions/). The canon or memory
+#                                   folder not a directory, or held/ unreadable:
+#                                   AUDIT_CLOSE_REFUSED:<N>:no_canon_or_memory_dir (exit 3). Passes
+#                                   AUDIT_CLOSE_CANON_DIR / AUDIT_CLOSE_MEMORY_DIR from
+#                                   _host_clone_dir. See audit_close.py.
 #   adr-publish-sweep               Publish the ADR issues Reeve filed (README "ADR publish"). Reads the
 #                                   open issues by cfg-reeve[bot] (type Bot) with label `internal`
 #                                   (REST, pages of 100, at most 20); keeps those whose only label is
@@ -3073,8 +3086,11 @@ except OSError as e:
   audit-close)
     # Usage: po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--expect-run <id>]
     # (cfgms-tooling #150; the logic and the result lines are in audit_close.py)
+    # (cfgms-tooling #162: the canon and memory host clones, for the held check)
     AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PROJECT_QUEUE="$PROJECT_QUEUE" \
       AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
+      AUDIT_CLOSE_CANON_DIR="$(_host_clone_dir canon)" \
+      AUDIT_CLOSE_MEMORY_DIR="$(_host_clone_dir memory)" \
       python3 "$(dirname "$0")/audit_close.py" "$@"
     ;;
 
