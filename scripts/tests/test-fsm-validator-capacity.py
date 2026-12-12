@@ -99,7 +99,7 @@ class RealGateKind(unittest.TestCase):
             "CFGMS_AGENT_REVIEW_RESERVE": "1",
             "CFGMS_AGENT_MEM_MB": "0", "CFGMS_AGENT_DISK_GB": "0", "CFGMS_AGENT_CPU_LOAD": "0",
             "CFGMS_AGENT_MEM_CEIL": "1.0", "CFGMS_AGENT_DISK_CEIL": "1.0", "CFGMS_AGENT_CPU_CEIL": "1.0",
-            "CFGMS_AGENT_OWNER_LIMIT": "0",
+            "CFGMS_AGENT_LAUNCH_LIMIT": "0",
         }
         # The override must come from each test, never from the caller's shell.
         env_patch = mock.patch.dict(os.environ)
@@ -138,12 +138,12 @@ class RealGateKind(unittest.TestCase):
             self.assertTrue(ok, why)
             self.assertIn("(gate off)", why)
 
-    def test_the_owner_limit_holds_a_launch_and_never_a_review(self):
+    def test_the_launch_limit_holds_a_launch_and_never_a_review(self):
         self.env["CFGMS_TEST_CAPACITY_RUNNING"] = "3"
-        self.env["CFGMS_AGENT_OWNER_LIMIT"] = "3"
+        self.env["CFGMS_AGENT_LAUNCH_LIMIT"] = "3"
         ok, why = self.ask(kind="launch")
         self.assertFalse(ok, why)
-        self.assertIn("owner_limit", why)
+        self.assertIn("launch_limit", why)
         ok, why = self.ask(kind="review")
         self.assertTrue(ok, why)
 

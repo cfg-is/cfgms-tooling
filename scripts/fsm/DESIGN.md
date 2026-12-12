@@ -523,7 +523,7 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   `CFGMS_AGENT_REVIEW_RESERVE` slots, default 1, free for `review-pr` and the
   slice and PR validators, which ask the `review` kind, whenever anything is
   running and the host is near a ceiling, and holds launches at
-  `CFGMS_AGENT_OWNER_LIMIT` agents, default 12; `CFGMS_AGENT_CAPACITY_GATE=off`
+  `CFGMS_AGENT_LAUNCH_LIMIT` agents, default 12; `CFGMS_AGENT_CAPACITY_GATE=off`
   admits every caller of the gate, the FSM capacity probe included), the image staleness gate (refuse, exit 3,
   when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this
   checkout's `devcontainer` tree; this path never rebuilds or retags the

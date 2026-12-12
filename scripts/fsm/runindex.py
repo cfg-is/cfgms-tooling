@@ -128,7 +128,10 @@ def container_for(mode, target, epic=None):
 def idle_window_secs():
     """The window of `reserves`: CFGMS_AGENT_MEM_WARMUP_SECONDS, the same
     setting and the same rule as the memory gate of agent-dispatch.sh (a
-    finite number > 0; any other value uses the default 600)."""
+    finite number > 0; any other value uses the default 600). The default
+    stays 600 here while the memory gate's is 300 (Issue #149): a run
+    between containers (a clone build, a sync) can take longer than 300 s
+    and must keep its reservation until it starts its container."""
     raw = os.environ.get("CFGMS_AGENT_MEM_WARMUP_SECONDS")
     try:
         v = float(raw)

@@ -948,18 +948,23 @@ owner that wants to leak.
   validator counts as in a story run. One validator runs at a time in an epic
   run; a second slice waits, and a validator waits when the host is full.
   Owners run at one time as the host's measured use allows, up to a hard
-  owner limit. The host resource gate of `po-act.sh dispatch --epic`
+  launch limit. The host resource gate of `po-act.sh dispatch --epic`
   decides (`DISPATCH_DEFERRED:epic-<N>:resources`). It admits from measured
-  use (Issue #149): the 5-minute load plus 1.5 for each agent started in
-  the last `CFGMS_AGENT_FRESH_SECONDS` (180) stays under
-  `CFGMS_AGENT_CPU_CEIL` (0.65) of the cores, and `MemAvailable` stays above
-  25% of `MemTotal` (`CFGMS_AGENT_MEM_CEIL` 0.75). The owner limit
-  `CFGMS_AGENT_OWNER_LIMIT` (default 12; 0 means none) is a count, because
+  use at launch time (Issue #149): the 5-minute load plus 1.5 for each
+  agent started in the last `CFGMS_AGENT_FRESH_SECONDS` (300) is under
+  `CFGMS_AGENT_CPU_CEIL` (0.65) of the cores, and `MemAvailable` less
+  `CFGMS_AGENT_MEM_BURST_MB` (1024) for each agent started in the last
+  `CFGMS_AGENT_MEM_WARMUP_SECONDS` (300) is above 25% of `MemTotal`
+  (`CFGMS_AGENT_MEM_CEIL` 0.75). The launch limit
+  `CFGMS_AGENT_LAUNCH_LIMIT` (default 12; 0 means none) is a count, because
   it bounds model usage, which does not grow with the host. It counts every
-  agent container and in-flight run and holds launches only, never a review
-  or a validator (`DISPATCH_DEFERRED:epic-<N>:resources (owner_limit:
-  running=<n> limit=<n>)`). `CFGMS_OWNER_MAX_RUNS` stays a separate brake
-  that a person sets (preflight row, section 9). An owner needs 1 launch slot plus the
+  agent container (reviewers and validators too) and in-flight run, and
+  holds every launch-kind start (owner, story, fix, resolve-conflict,
+  resume), never a review or a validator
+  (`DISPATCH_DEFERRED:epic-<N>:resources (launch_limit: running=<n>
+  limit=<n>)`). `CFGMS_OWNER_MAX_RUNS` is a different brake: a person sets
+  it, only the preflight reads it, and it counts the epics that owners hold
+  (preflight row, section 9). An owner needs 1 launch slot plus the
   shared review reserve (founder decision 2026-12-06). The owner launch
   asks the `launch` kind of the gate. Once one agent runs, that kind keeps
   the review reserve free (`agent-dispatch.sh` `_capacity_compute`:
@@ -973,19 +978,19 @@ owner that wants to leak.
   says `DISPATCH_DEFERRED:epic-<N>:resources (raw_free_slots=<n> need=<n>
   (owner 1 + review reserve <n>))`, exit 0. The gate of story, fix and
   review launches is not changed. The preflight uses the same rule: it
-  gives `start` to at most `owner_free_slots` epics (`min(owner_slots,
+  gives `start` to at most `owner_free_slots` epics (`min(launch_slots,
   raw_free_slots - review_reserve)` from the gate; a snapshot without it:
   `raw_free_slots - review_reserve`). The reserve comes off the shared
   slots, which come from measured use, so it holds an owner start only
   near a ceiling.
   **The smallest host for one owner**, from the gate's numbers with the
-  defaults (4 GiB and 8 GiB of disk for each agent, a CPU load of 1.5 for
-  each fresh agent under 65% of the cores, `MemAvailable` above 25%, disk
-  under 90%, at most 2 agents for each CPU, a review reserve of 1) on an
-  idle host: 2 raw slots, so at least 5 CPUs (0.65 x 5 / 1.5 = 2.2), at
-  least 10.7 GiB of memory (2 x 4 GiB under the 75% ceiling; more when
-  other programs use memory) and 16 GiB of disk free under the 90%
-  ceiling.
+  defaults (a CPU load of 1.5 for each fresh agent under 65% of the cores,
+  a 1 GiB burst for each fresh agent above 25% `MemAvailable`, 8 GiB of
+  disk for each agent under 90%, at most 2 agents for each CPU, a review
+  reserve of 1) on an idle host: 2 raw slots. Memory and CPU admit while
+  measured use is under the ceiling, so: at least 3 CPUs (0.65 x 3 = 1.95,
+  2 starts begin under it), 75% of `MemTotal` more than 1 GiB above the
+  memory in use, and 16 GiB of disk free under the 90% ceiling.
   **Limits:** owners can fill every slot except the reserve, and once an
   agent runs the reserve stays free for a validator or an acceptance
   reviewer. A validator can therefore start while every other slot holds
@@ -1043,18 +1048,22 @@ owner that wants to leak.
     leaves out reclaimable page cache). A warming agent is an agent container
     (label `cfg-agent=true`) whose `.State.StartedAt` (`docker inspect` /
     `podman inspect` through `CFGMS_CONTAINER_RUNTIME`) is less than
-    `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 600) ago, a container that is
+    `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 300; Issue #149) ago, a container that is
     `restarting`, a container whose start time is in the future (clock
     skew), and each in-flight FSM run between containers that keeps a slot
     reserved (`runindex.py reserved`). A run that has not moved inside the
-    same window (only `lease` and `note` records since) is idle and keeps
+    same setting's window (only `lease` and `note` records since; the run
+    index keeps its own default of 600 s, because a run between containers
+    can take longer than 300 s) is idle and keeps
     no reservation, unless a slice of it waits in `VALIDATE` for its
     validator to start (`validate_waiting`): an epic run resumed after a host restart waits for a
     pull request signal before its owner container starts again, and that
     start does not ask the gate, so it is counted only once its container
     runs (the same known limit as `review-pr` below). A paused container counts by its
-    start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default
-    `CFGMS_AGENT_MEM_MB`, 4096). One memory slot is one burst. An FSM start
+    start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default 1024, never
+    above `CFGMS_AGENT_MEM_MB`; Issue #149: 7-8 owners used about 6.5 GB
+    together). One memory slot is one burst, and a start is admitted while
+    used is under the budget. An FSM start
     that the gate gives is an in-flight run (or its container) at the next
     decision, so FSM starts in one cycle each take a burst. Known limit
     (also before this gate): `review-pr` asks the gate, then clones and

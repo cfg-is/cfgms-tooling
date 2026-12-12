@@ -2131,8 +2131,8 @@ def capacity_free_slots(capacity):
     raw_free_slots - review_reserve when the snapshot has both (the same
     rule as `po-act.sh dispatch --epic`, _capacity_owner_ok: 1 slot plus the
     reserve per owner); else free_slots. A snapshot that gives
-    owner_free_slots (the same rule, also held by the owner limit
-    CFGMS_AGENT_OWNER_LIMIT, Issue #149) is read first."""
+    owner_free_slots (the same rule, also held by the gate's launch limit
+    CFGMS_AGENT_LAUNCH_LIMIT, Issue #149) is read first."""
     def num(v):
         return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
     c = capacity or {}

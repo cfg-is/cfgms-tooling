@@ -450,20 +450,25 @@ print(json.dumps(rec, separators=(",", ":")))
 # Resource-based admission gate, from the host's measured use at launch time
 # (Issue #149). A new agent container is admitted only if launching one keeps
 # the host within its ceilings:
-#   - memory: MemAvailable stays above 25% of MemTotal (CFGMS_AGENT_MEM_CEIL,
-#     default 0.75 of MemTotal in use), counting measured use plus a burst
-#     reservation for each recently started agent (CFGMS_AGENT_MEM_MODE=live;
-#     `reserve` keeps a fixed reservation per agent — see the memory section);
+#   - memory: MemAvailable, less a burst reservation (CFGMS_AGENT_MEM_BURST_MB,
+#     default 1024) for each agent started in the last
+#     CFGMS_AGENT_MEM_WARMUP_SECONDS (default 300), is above 25% of MemTotal
+#     (CFGMS_AGENT_MEM_CEIL, default 0.75 of MemTotal in use) at launch time
+#     (CFGMS_AGENT_MEM_MODE=live; `reserve` keeps a fixed reservation per
+#     agent — see the memory section);
 #   - disk under 90% (reservation-based — a container holds its disk for its
 #     whole life);
 #   - CPU: the measured 5-minute load average plus CFGMS_AGENT_CPU_LOAD for
-#     each FRESH agent (started within CFGMS_AGENT_FRESH_SECONDS, default 180:
-#     the load average has not caught up with it yet) stays under
+#     each FRESH agent (started within CFGMS_AGENT_FRESH_SECONDS, default 300:
+#     the load average has not caught up with it yet) is under
 #     CFGMS_AGENT_CPU_CEIL (default 0.65) of the cores. An agent past that
 #     window counts at its measured load only: owners mostly wait on the model
 #     and burst only for builds and tests.
+# Memory and CPU admit a start while measured use is under the ceiling
+# (slots_under); the strict memory fallback (`reserve`) and disk keep the
+# rule that a whole reservation must fit.
 # Per-host and self-tuning: the same fractions fit any host size. Two counts
-# stay: CFGMS_AGENT_OWNER_LIMIT (default 12) holds launch-kind starts, because
+# stay: CFGMS_AGENT_LAUNCH_LIMIT (default 12) holds launch-kind starts, because
 # model usage, not the host, is often the real limit and it does not grow with
 # the host; a 2×ncpu count is a runaway-loop backstop for every kind.
 #
@@ -495,7 +500,7 @@ _capacity_compute() {
   # shared slots (memory, disk, CPU, backstop count), which come from measured
   # use: it holds an owner start only when those leave no more than the
   # reserve, that is when the host is near a ceiling, never when measured use
-  # is well under them. The owner limit (CFGMS_AGENT_OWNER_LIMIT) holds only
+  # is well under them. The launch limit (CFGMS_AGENT_LAUNCH_LIMIT) holds only
   # launches and is not reduced by the reserve: reviews never wait on it.
   local mode="${1:-line}" kind="${2:-launch}" running docker_root
   # Where docker is absent (CI lint/test containers, a non-Docker host) there are
@@ -541,6 +546,26 @@ _capacity_compute() {
   python3 - <<'PY'
 import os
 import shutil
+import sys
+# CFGMS_AGENT_CAPACITY_GATE=off admits whatever happens below: a setting that
+# makes the computation raise (e.g. CFGMS_AGENT_REVIEW_RESERVE=nan) must not
+# turn the override into a refusal, since the FSM probe (fsm/adapters.py
+# capacity_ok) reads this answer. The hook prints the admitted answer and
+# exits 0; SystemExit does not reach it.
+GATE_OFF = os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") == "off"
+if GATE_OFF:
+    def _gate_off_hook(exc_type, exc, tb):
+        if os.environ.get("CAP_MODE") == "json":
+            import json
+            print(json.dumps({"can_launch": True, "free_slots": 1, "raw_free_slots": 1,
+                              "review_reserve": 0, "owner_free_slots": 1, "gate": "off",
+                              "binding": "unknown", "kind": os.environ.get("CAP_KIND", "launch"),
+                              "error": "internal_error:" + exc_type.__name__}))
+        else:
+            print(f"CAPACITY_OK:slots=1 (gate off; internal_error:{exc_type.__name__})")
+        sys.stdout.flush()
+        os._exit(0)
+    sys.excepthook = _gate_off_hook
 def f(k, d):
     try: return float(os.environ[k])
     except Exception: return d
@@ -567,6 +592,15 @@ def slots_for(budget, used, per):
     if per <= 0: return 999
     return int((budget - used) // per)
 
+def slots_under(budget, used, per):
+    # Admission from measured use (Issue #149): a start is admitted while the
+    # measured use (plus the reservation of fresh agents) is under `budget`,
+    # so the count is the starts that each still begin under it:
+    # ceil((budget - used) / per) when used < budget, else 0.
+    if per <= 0: return 999
+    if not used < budget: return 0
+    return int(math.ceil((budget - used) / per))
+
 # ---- Memory -------------------------------------------------------------
 # Two modes (CFGMS_AGENT_MEM_MODE):
 #   live (default)  used = (MemTotal - MemAvailable)
@@ -579,7 +613,11 @@ def slots_for(budget, used, per):
 #                   run that waits for an outside signal reserves nothing). Its memory use lags its start, so it holds a
 #                   burst reservation; an agent past the window counts at its
 #                   real use, which MemTotal - MemAvailable already holds.
-#                   Slot size: the burst. An FSM start that the gate gives is
+#                   Slot size: the burst (default 1024 MB, window 300 s).
+#                   A start is admitted while used is under the budget
+#                   (slots_under): MemAvailable less the bursts of fresh
+#                   agents stays above (1 - CFGMS_AGENT_MEM_CEIL) = 25% of
+#                   MemTotal at launch time. An FSM start that the gate gives is
 #                   an in-flight run (or its container) at the next decision,
 #                   so FSM starts in one cycle each take a burst. review-pr
 #                   and the slice and PR validators (kind review) recheck the
@@ -628,8 +666,13 @@ def setting(k, d, allow_zero=False):
 # CFGMS_AGENT_CPU_LOAD=0 do for theirs).
 per_mem_mb = setting("CFGMS_AGENT_MEM_MB", 4096, allow_zero=True)
 per_mem = per_mem_mb * MIB
-burst = setting("CFGMS_AGENT_MEM_BURST_MB", per_mem_mb) * MIB
-warmup = setting("CFGMS_AGENT_MEM_WARMUP_SECONDS", 600)
+# The burst of a fresh agent defaults to 1024 MB (never above
+# CFGMS_AGENT_MEM_MB, so CFGMS_AGENT_MEM_MB=0 still means "memory does not
+# bind"). Issue #149: 7-8 owners used about 6.5 GB of host memory together,
+# under 1 GB each, so the old 4096 MB burst for 600 s held starts on a host
+# with 24 GB available. The window is the CPU fresh window's default.
+burst = setting("CFGMS_AGENT_MEM_BURST_MB", min(1024, per_mem_mb)) * MIB
+warmup = setting("CFGMS_AGENT_MEM_WARMUP_SECONDS", 300)
 probe_timeout = setting("CFGMS_AGENT_MEM_PROBE_TIMEOUT", 10)
 mode_req = (os.environ.get("CFGMS_AGENT_MEM_MODE") or "live").strip().lower()
 reserved_runs = int(float(os.environ.get("CAP_RESERVED", "0") or 0))
@@ -800,7 +843,10 @@ def compute_memory():
         used_mem = max(live_used or 0, reserved_mem)
         slot_mem = per_mem
     budget_mem = mem_ceil * mt
-    slot = max(0, slots_for(budget_mem, used_mem, slot_mem))
+    # live: admitted while under the budget; reserve (the strict fallback):
+    # each agent's full reservation must fit.
+    slot = max(0, slots_under(budget_mem, used_mem, slot_mem) if mem_mode == "live"
+               else slots_for(budget_mem, used_mem, slot_mem))
     rec = mem_record(mode=mem_mode, fallback=fallback is not None, fallback_reason=fallback,
                      total_mb=_mb(mt), live_used_mb=_mb(live_used), warming=warming,
                      warming_containers=warming_containers if mem_mode == "live" else None,
@@ -889,22 +935,27 @@ slots["disk"] = disk_slot
 # below real capacity. The gate reads the measured 5-minute load average
 # (run-queue depth, smoothed over the build bursts) and adds
 # `per_cpu_load` for each FRESH agent only: one started less than
-# CFGMS_AGENT_FRESH_SECONDS ago (default 180), plus each in-flight FSM run
+# CFGMS_AGENT_FRESH_SECONDS ago (default 300: the 5-minute average shows
+# about 63% of a load that started 300 s ago), plus each in-flight FSM run
 # between containers that keeps a slot reserved (it starts its container
 # without asking the gate again). The load average lags such a start, so
 # the estimate keeps a burst of launches in one cycle from all reading the
 # same stale-low load. An agent past that window counts at its measured load
 # only (Issue #149: `running * per_cpu_load` for every running agent held a
-# 16-core host at 9 agents while its load was 0.7 to 8). When the start times
-# cannot be read, every running agent counts as fresh (fail closed). Where
-# getloadavg is unavailable (non-Linux) the load is the reservation estimate
-# `running * per_cpu_load`. The load and core count have test seams
+# 16-core host at 9 agents while its load was 0.7 to 8). A start is admitted
+# while that estimate is under CFGMS_AGENT_CPU_CEIL x cores (slots_under).
+# When the start times cannot be read, every running agent counts as fresh:
+# a deliberate fail-closed choice. On a busy host that can leave no raw slot,
+# which holds reviews and validators too until the runtime answers again;
+# the memory gate falls back to its strict reservation for the same reason.
+# Where getloadavg is unavailable (non-Linux) the load is the reservation
+# estimate `running * per_cpu_load`. The load and core count have test seams
 # (CFGMS_TEST_LOADAVG "<1m> <5m> <15m>", CFGMS_TEST_NCPU), read only with
 # CFGMS_TEST_SEAMS=1.
 per_cpu_load = f("CFGMS_AGENT_CPU_LOAD", 1.5)
-fresh_window = f("CFGMS_AGENT_FRESH_SECONDS", 180)
+fresh_window = f("CFGMS_AGENT_FRESH_SECONDS", 300)
 if not math.isfinite(fresh_window) or fresh_window < 0:
-    fresh_window = 180.0
+    fresh_window = 300.0
 cpu_fallback = None
 loadavg = None
 if SEAMS and os.environ.get("CFGMS_TEST_LOADAVG"):
@@ -934,7 +985,7 @@ else:
 fresh = fresh_containers + reserved_runs
 used_cpu = load5 + fresh * per_cpu_load
 budget_cpu = cpu_ceil * ncpu
-slots["cpu"] = max(0, slots_for(budget_cpu, used_cpu, per_cpu_load))
+slots["cpu"] = max(0, slots_under(budget_cpu, used_cpu, per_cpu_load))
 cpu = {"ncpu": ncpu, "ceil": cpu_ceil, "budget": round(budget_cpu, 2),
        "load1": round(loadavg[0], 2) if loadavg else None,
        "load5": round(load5, 2), "fresh": fresh, "fresh_containers": fresh_containers,
@@ -950,31 +1001,36 @@ slots["count"] = max(0, int(2 * ncpu) - running)
 raw_free = min(slots.values()) if slots else 0
 reason = min(slots, key=slots.get) if slots else "unknown"
 kind = os.environ.get("CAP_KIND", "launch")
-# Owner limit: a count, not a fraction of the host, because it bounds model
-# usage, which does not grow with the host. It counts every agent container
-# and in-flight run (`running`) and holds only launch-kind starts; reviews and
-# validators never wait on it. 0 (or less) means no limit.
-owner_limit = f("CFGMS_AGENT_OWNER_LIMIT", 12)
-owner_limit = int(owner_limit) if math.isfinite(owner_limit) else 12
-owner_slots = max(0, owner_limit - running) if owner_limit > 0 else 999
+# Launch limit (CFGMS_AGENT_LAUNCH_LIMIT, default 12; 0 or less: no limit): a
+# count, not a fraction of the host, because it bounds model usage, which
+# does not grow with the host. It counts every agent container (owners,
+# stories, fixes, reviewers, validators) and in-flight run (`running`), and
+# holds every launch-kind start (epic owner, story, fix, resolve-conflict,
+# resume); reviews and validators never wait on it. It is not
+# CFGMS_OWNER_MAX_RUNS: that one is a brake a person sets, read only by the
+# preflight, on the number of epics owners hold.
+launch_limit = f("CFGMS_AGENT_LAUNCH_LIMIT", 12)
+launch_limit = int(launch_limit) if math.isfinite(launch_limit) else 12
+launch_slots = max(0, launch_limit - running) if launch_limit > 0 else 999
 # Review slot reserve (see _capacity_compute header). It comes off the shared
 # slots only, so it holds an owner start only near a ceiling.
-reserve = max(0, int(f("CFGMS_AGENT_REVIEW_RESERVE", 1)))
+reserve = f("CFGMS_AGENT_REVIEW_RESERVE", 1)
+reserve = max(0, int(reserve)) if math.isfinite(reserve) else 1
 reserve_applied = kind != "review" and running >= 1 and reserve > 0
 free = raw_free
 if reserve_applied:
     free = max(0, raw_free - reserve)
     if free < 1 and raw_free >= 1:
         reason = "review_reserve"
-if kind != "review" and owner_slots < free:
-    free = owner_slots
+if kind != "review" and launch_slots < free:
+    free = launch_slots
     if free < 1:
-        reason = "owner_limit"
+        reason = "launch_limit"
 # A new epic owner needs its own launch slot and leaves the reserve for its
 # validators and reviewers, also on a host that is idle now
 # (po-act.sh _capacity_owner_ok, po-cycle-preflight.py capacity_free_slots).
-owner_free = max(0, min(owner_slots, raw_free - reserve))
-gate = "off" if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") == "off" else "on"
+owner_free = max(0, min(launch_slots, raw_free - reserve))
+gate = "off" if GATE_OFF else "on"
 if gate == "off":
     # The one override: computed as usual, then admitted.
     free = max(free, 1)
@@ -985,7 +1041,7 @@ if os.environ.get("CAP_MODE") == "json":
                       "binding": reason, "running": running, "per_slot": slots,
                       "kind": kind, "review_reserve": reserve,
                       "reserve_applied": reserve_applied, "raw_free_slots": raw_free,
-                      "owner_limit": owner_limit, "owner_slots": owner_slots,
+                      "launch_limit": launch_limit, "launch_slots": launch_slots,
                       "owner_free_slots": owner_free, "gate": gate,
                       "cpu": cpu, "cpu_detail": cpu_detail,
                       "memory": memory, "memory_detail": mem_detail}))
@@ -997,8 +1053,8 @@ else:
         print(f"CAPACITY_FULL:{reason}:slots=0 ({mem_detail})")
     elif reason == "cpu":
         print(f"CAPACITY_FULL:{reason}:slots=0 ({cpu_detail})")
-    elif reason == "owner_limit":
-        print(f"CAPACITY_FULL:{reason}:slots=0 (running={running} limit={owner_limit})")
+    elif reason == "launch_limit":
+        print(f"CAPACITY_FULL:{reason}:slots=0 (running={running} limit={launch_limit})")
     else:
         print(f"CAPACITY_FULL:{reason}:slots=0")
 raise SystemExit(0 if free >= 1 else 1)
@@ -3153,10 +3209,11 @@ Commands:
   list-running                              List running agent containers
   capacity [--json] [--kind launch|review]  Resource admission gate: CAPACITY_OK:slots=<n> (rc0) / CAPACITY_FULL:<binding>:slots=0 (rc1);
                                             launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews and validators
-                                            near a ceiling and is held at CFGMS_AGENT_OWNER_LIMIT agents (default 12).
+                                            near a ceiling and is held at CFGMS_AGENT_LAUNCH_LIMIT agents (default 12).
                                             Ceilings from measured use: 5-min load < CFGMS_AGENT_CPU_CEIL (0.65) x cores, counting
-                                            CFGMS_AGENT_CPU_LOAD (1.5) per agent started < CFGMS_AGENT_FRESH_SECONDS (180) ago;
-                                            MemAvailable > (1 - CFGMS_AGENT_MEM_CEIL (0.75)) x MemTotal. CFGMS_AGENT_CAPACITY_GATE=off admits.
+                                            CFGMS_AGENT_CPU_LOAD (1.5) per agent started < CFGMS_AGENT_FRESH_SECONDS (300) ago;
+                                            MemAvailable > (1 - CFGMS_AGENT_MEM_CEIL (0.75)) x MemTotal, counting CFGMS_AGENT_MEM_BURST_MB
+                                            (1024) per agent started < CFGMS_AGENT_MEM_WARMUP_SECONDS (300) ago. CFGMS_AGENT_CAPACITY_GATE=off admits.
   list-exited                               List exited agent containers
   inspect-exit    <NUM>                     Print exit code of container
   inspect-detail  <NUM>                     Print stats + last 30 log lines
