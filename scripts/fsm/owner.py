@@ -42,6 +42,7 @@ failed turn.
 
 from dataclasses import dataclass
 
+import owner_session
 import slices as S
 
 # --- steps ------------------------------------------------------------------
@@ -185,6 +186,17 @@ def base_moved_text(number, rnd, pr, base):
     return (f"slice {int(number)} round {int(rnd)}: {S.NEEDS_OWNER}{where}: its checks failed and "
             f"origin/{base} has moved since. Fetch origin/{base}, merge it, commit the merge, "
             f"and submit the slice again.")
+
+
+def orc_note_text(number, rnd, pr, rel_path):
+    """The event line of an orc wake (wake.py, `po-act.sh wake`): orc wrote a
+    note below the run's memory folder for slice `number`. `rel_path` is the
+    note's path relative to that folder (owner_session.MEMORY_MOUNT in the
+    container), checked by wake.rel_path_ok. The note's text is never part of
+    the event."""
+    where = f" (pull request #{int(pr)})" if pr else ""
+    return (f"slice {int(number)} round {int(rnd)}{where}: orc wrote a note for you. "
+            f"Read {owner_session.MEMORY_MOUNT}/{rel_path}.")
 
 
 def given_up(s):

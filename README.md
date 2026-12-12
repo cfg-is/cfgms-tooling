@@ -784,6 +784,44 @@ the host under `~/.cache/cfgms-validator/logs/`.
 
 See `scripts/fsm/DESIGN.md` §7.1.
 
+## Waking a live owner: po-act.sh wake
+
+An owner cannot read failed CI logs from its container. Orc can, and writes
+what it found as a note below the run's memory folder (the owner has it at
+`/memory`). Then:
+
+```bash
+./.claude/tooling/scripts/po-act.sh wake <RUN_ID> --slice <N> --note-file <path>
+```
+
+starts one owner turn with the event "slice N round R (pull request #P): orc
+wrote a note for you. Read /memory/<path>.". The event holds only numbers and
+the note's path, never its text.
+
+- `po-act.sh` checks the run and the note, then writes one request file
+  (slice, the note's path relative to the memory folder, its SHA-256) into
+  `<run dir>/wake-requests/`, outside the folders the owner container mounts:
+  `FSM_WAKE_QUEUED:<RUN_ID>:<N>` (exit 0).
+- It refuses with one `FSM_WAKE_REFUSED:<RUN_ID>:<reason>` line (exit 3, no
+  request written): `invalid_run_id`, `unknown_run`, `not_epic`,
+  `not_live:<status>`, `lease_not_held` (this host does not hold the run's
+  lease), `invalid_slice`, `note_not_in_memory` (not a regular file below the
+  run's `memory_dir`, or a symlink in any part), `note_path_invalid` (a
+  character outside `[A-Za-z0-9._/-]` or a `..` part), and the note reasons
+  of `retry_rule._read_bounded` (`note_too_large` above 16 KiB,
+  `note_not_text`, `note_empty`, `note_has_control_characters`,
+  `note_unreadable`).
+- The supervisor takes the request in its owner loop and removes it. It
+  delivers it when the slice is in `NEEDS_OWNER`, fewer than 2 orc wakes
+  (`ORC_WAKE_LIMIT`) reached that slice in its current round, the note still
+  has the same SHA-256, and the run's secret scan finds nothing in it:
+  `FSM_WAKE_DELIVERED:<RUN_ID>:<N>` in `supervisor.log`. Else it drops it:
+  `FSM_WAKE_DROPPED:<RUN_ID>:<N>:<reason>` with `slice_not_waiting`,
+  `orc_wake_limit`, `note_changed` or `note_secret_detected` (the finding is
+  not logged), or `bad_request` for a request file that is not well formed
+  (slice 0). The count is read back from `state.jsonl` at a resume.
+- A wake changes no slice state, round, round budget or wake budget.
+
 ## Tests
 
 From a cfgms checkout:

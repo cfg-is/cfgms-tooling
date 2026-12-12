@@ -75,6 +75,7 @@ import state as statemod             # noqa: E402
 import submit                        # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
+import wake                          # noqa: E402
 import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
@@ -101,6 +102,10 @@ CAPACITY_LOCK_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_LOCK_RE
 BASE_MOVED_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS", "600"))
 BUSY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BUSY_RETRY_SECS", "30"))
 DONE_CAP = 64 * 1024
+#: Orc wakes (`po-act.sh wake`, wake.py) delivered to the owner per slice and
+#: round. A wake changes no slice state and spends no round and no wake of
+#: the slice's own budget, so this bounds the turns orc can start.
+ORC_WAKE_LIMIT = 2
 
 #: "1": start the owner with the host's credentials file when the long-life
 #: token is there and cannot be read. For a host that has no other way.
@@ -458,6 +463,7 @@ class EpicSupervisor(sup.Supervisor):
         self._trusted = {}        # GitHub login -> may post a review verdict
         self._publish_started = {}  # (slice, round) -> when its publish began
         self.containers = 0       # owner containers started in this run
+        self.orc_wakes = {}       # (slice, round) -> orc wakes delivered (ORC_WAKE_LIMIT)
         for rec in run.records():
             if rec.get("type") == "slice_validated":
                 self.validated[(rec["slice"], rec["round"])] = rec
@@ -466,6 +472,10 @@ class EpicSupervisor(sup.Supervisor):
                 self.pushed_at[rec["slice"]] = rec.get("started") or rec["ts"]
             elif rec.get("type") == "owner_container":
                 self.containers += 1
+            elif rec.get("type") == "note" and isinstance(rec.get("orc_wake"), dict):
+                w = rec["orc_wake"]
+                key = (w.get("slice"), w.get("round"))
+                self.orc_wakes[key] = self.orc_wakes.get(key, 0) + 1
         self._turn = None         # {"turn", "kind", "thread", "result", "submits"}
         self._val = None          # {"slice", "round", "tree", "base", "develop", "seq", ...}
         self._landing_due = {}
@@ -1831,6 +1841,57 @@ class EpicSupervisor(sup.Supervisor):
         self._base_tips[n] = (rnd, tip, True)
         self.olog.push(O.base_moved_text(n, rnd, s.pr, self.params["base_branch"]))
 
+    # --- orc wakes (po-act.sh wake) --------------------------------------------------------
+    def handle_wakes(self):
+        """The requests of `po-act.sh wake` (wake.py): each is removed, then
+        delivered or dropped (wake_one)."""
+        for name, req in wake.take_requests(self.run.path):
+            try:
+                self.wake_one(req)
+            except sup.Interrupted:
+                raise
+            except Exception as exc:
+                self.run.append("note", error=f"{type(exc).__name__}: {str(exc)[:300]}",
+                                state="orc_wake", request=name)
+                self.log(f"orc wake: {type(exc).__name__} (state.jsonl has the note)")
+
+    def _drop_wake(self, n, reason, rel=""):
+        self.run.append("note", orc_wake_dropped={"slice": n, "reason": reason, "path": rel})
+        self.log(f"FSM_WAKE_DROPPED:{self.run.run_id}:{n}:{reason}")
+
+    def wake_one(self, req):
+        """Deliver one orc wake, or drop it. Delivered: the slice is in
+        NEEDS_OWNER, fewer than ORC_WAKE_LIMIT orc wakes reached it in its
+        current round, the note is still a regular file with the recorded
+        SHA-256, and the run's secret scanner finds nothing in it. Then one
+        owner event (owner.orc_note_text) is queued. The slice's state, round,
+        round budget and wakes do not change. The `orc_wake` note is written
+        before the event: a restart between the two counts a wake that did
+        not reach the owner, never the other way."""
+        if req is None:
+            return self._drop_wake(0, "bad_request")
+        n, rel = req["slice"], req["path"]
+        s = self.book.get(n)
+        if s is None or s.state != S.NEEDS_OWNER:
+            return self._drop_wake(n, "slice_not_waiting", rel)
+        rnd = s.ctx.round
+        if self.orc_wakes.get((n, rnd), 0) >= ORC_WAKE_LIMIT:
+            return self._drop_wake(n, "orc_wake_limit", rel)
+        try:
+            data = wake.read_note(self.params["memory_dir"], rel)
+        except wake.Refused:
+            data = None
+        if data is None or retry_rule.sha256_hex(data) != req["sha256"]:
+            return self._drop_wake(n, "note_changed", rel)
+        if self.scanner().scan_texts({"orc_note": data.decode("utf-8")},
+                                     scan_dir=self.run.p("scan")):
+            # the finding is never logged or recorded
+            return self._drop_wake(n, "note_secret_detected", rel)
+        self.orc_wakes[(n, rnd)] = self.orc_wakes.get((n, rnd), 0) + 1
+        self.run.append("note", orc_wake={"slice": n, "round": rnd, "path": rel})
+        self.olog.push(O.orc_note_text(n, rnd, s.pr, rel))
+        self.log(f"FSM_WAKE_DELIVERED:{self.run.run_id}:{n}")
+
     def trusted_login(self, login):
         """True when `login` may write to the repository: its review verdict
         counts. Only an answer GitHub gave is remembered: a lookup that failed
@@ -2004,6 +2065,7 @@ class EpicSupervisor(sup.Supervisor):
             self.handle_submits()
             self.step_slices()
             self.poll_landing()
+            self.handle_wakes()
             self.collect_turn()
             if self._turn is None:
                 step = O.next_step(self.facts())
