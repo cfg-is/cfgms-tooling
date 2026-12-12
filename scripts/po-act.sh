@@ -760,9 +760,10 @@ _capacity_ok() {
 #   also on a host that is idle now; the owner's validators (slice and PR)
 #   and acceptance reviewers ask the `review` kind and share that reserve.
 #   So the host must have raw_free_slots >= 1 + review_reserve
-#   (`capacity --json`). On too few, echoes the numbers (and, when memory
-#   binds, the gate's memory_detail) and returns 1. The gate of other
-#   launches is not changed.
+#   (`capacity --json`), and the launch limit must leave a place
+#   (launch_slots >= 1, CFGMS_AGENT_LAUNCH_LIMIT). On too few, echoes the
+#   numbers (and, when memory or CPU binds, the gate's memory_detail or
+#   cpu_detail) and returns 1. The gate of other launches is not changed.
 _capacity_owner_ok() {
   local out need
   [[ "${CFGMS_AGENT_CAPACITY_GATE:-on}" == "off" ]] && return 0
@@ -774,9 +775,13 @@ raw, res = d["raw_free_slots"], d["review_reserve"]
 assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (raw, res))
 need = 1 + res
 binding = d.get("binding")
-detail = d.get("memory_detail") if binding == "mem" else None
+detail = d.get({"mem": "memory_detail", "cpu": "cpu_detail"}.get(binding, ""))
+launch = d.get("launch_slots")
+if raw >= need and isinstance(launch, int) and not isinstance(launch, bool) and launch < 1:
+    print("launch_limit: running=%s limit=%s" % (d.get("running"), d.get("launch_limit")))
+    sys.exit(1)
 print(f"raw_free_slots={raw} need={need} (owner 1 + review reserve {res})"
-      + (f" binding=mem ({detail})" if isinstance(detail, str) and detail else ""))
+      + (f" binding={binding} ({detail})" if isinstance(detail, str) and detail else ""))
 sys.exit(0 if raw >= need else 1)' 2>/dev/null); then
     echo "${need:-capacity --json gave no raw_free_slots / review_reserve}"
     return 1

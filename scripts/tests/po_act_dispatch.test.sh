@@ -751,7 +751,13 @@ mkdir -p "${SANDBOX}/capbin"
 printf '#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "%s"\nexit 0\n' "$SANDBOX" > "${SANDBOX}/capbin/docker"
 chmod +x "${SANDBOX}/capbin/docker"
 real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pinned running count
+  # Injected host figures (cores, load, memory, disk, clock, runs): nothing
+  # is read from the live host.
+  printf 'MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n' > "${SANDBOX}/cap-meminfo"
+  mkdir -p "${SANDBOX}/cap-runs"
   PATH="${SANDBOX}/capbin:${PATH}" CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$1" \
+    CFGMS_TEST_NCPU=16 CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_MEMINFO="${SANDBOX}/cap-meminfo" \
+    CFGMS_TEST_NOW=1796040000 CFGMS_TEST_DISK="1000000000000 100000000000" CFGMS_FSM_RUNS_DIR="${SANDBOX}/cap-runs" \
     bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
 }
 check_eq "T9i: the real gate: idle -> no reserve; one agent runs -> reserve applied, free = raw - reserve" \

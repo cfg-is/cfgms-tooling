@@ -48,6 +48,7 @@ import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
 AGENT_DISPATCH = L.TOOLING / "scripts" / "agent-dispatch.sh"
 GUARD = L.TESTS / "runtime-guard"
+NCPU = 4   # the injected core count (CFGMS_TEST_NCPU)
 
 
 class Recorder:
@@ -75,11 +76,18 @@ class RealGateKind(unittest.TestCase):
             d.mkdir()
         (rtbin / "docker").write_text(f'#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "{rtroot}"\nexit 0\n')
         (rtbin / "docker").chmod(0o755)
-        ncpu = os.cpu_count() or 1
+        ncpu = NCPU
+        meminfo = self.tmp / "meminfo"
+        meminfo.write_text("MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n")
         # Every dimension except the 2xncpu count backstop is neutralized
         # (capacity.test.sh T3c), and the running count is pinned so that
-        # exactly one raw slot is free while agents run.
+        # exactly one raw slot is free while agents run. The host figures
+        # (cores, load, memory, disk, clock) are injected: nothing is read
+        # from the live host.
         self.env = {
+            "CFGMS_TEST_NCPU": str(NCPU), "CFGMS_TEST_LOADAVG": "0.5 0.5 0.5",
+            "CFGMS_TEST_MEMINFO": str(meminfo), "CFGMS_TEST_NOW": "1796040000",
+            "CFGMS_TEST_DISK": "1000000000000 100000000000",
             "PATH": f"{rtbin}:{GUARD}:{os.environ.get('PATH', '')}",
             "CFGMS_CONTAINER_RUNTIME": "docker",
             "CFGMS_CONTAINER_RUNTIME_FILE": "/nonexistent/cfgms-tooling-tests/container-runtime",
@@ -91,7 +99,13 @@ class RealGateKind(unittest.TestCase):
             "CFGMS_AGENT_REVIEW_RESERVE": "1",
             "CFGMS_AGENT_MEM_MB": "0", "CFGMS_AGENT_DISK_GB": "0", "CFGMS_AGENT_CPU_LOAD": "0",
             "CFGMS_AGENT_MEM_CEIL": "1.0", "CFGMS_AGENT_DISK_CEIL": "1.0", "CFGMS_AGENT_CPU_CEIL": "1.0",
+            "CFGMS_AGENT_LAUNCH_LIMIT": "0",
         }
+        # The override must come from each test, never from the caller's shell.
+        env_patch = mock.patch.dict(os.environ)
+        env_patch.start()
+        self.addCleanup(env_patch.stop)
+        os.environ.pop("CFGMS_AGENT_CAPACITY_GATE", None)
 
     def ask(self, **kw):
         with mock.patch.dict(os.environ, self.env):
@@ -109,6 +123,29 @@ class RealGateKind(unittest.TestCase):
         ok, why = self.ask()
         self.assertFalse(ok, why)
         self.assertIn("review_reserve", why)
+
+    def test_the_override_reaches_the_fsm_capacity_probe(self):
+        # Issue #149: `po-act.sh dispatch --epic` with
+        # CFGMS_AGENT_CAPACITY_GATE=off passed its own gate, then the FSM
+        # (this probe, which runs agent-dispatch.sh capacity) still said
+        # CAPACITY_FULL. The gate itself reads the override now.
+        self.env["CFGMS_TEST_CAPACITY_RUNNING"] = str(2 * NCPU)   # no raw slot
+        ok, why = self.ask(kind="launch")
+        self.assertFalse(ok, why)
+        self.env["CFGMS_AGENT_CAPACITY_GATE"] = "off"
+        for kind in ("launch", "review"):
+            ok, why = self.ask(kind=kind)
+            self.assertTrue(ok, why)
+            self.assertIn("(gate off)", why)
+
+    def test_the_launch_limit_holds_a_launch_and_never_a_review(self):
+        self.env["CFGMS_TEST_CAPACITY_RUNNING"] = "3"
+        self.env["CFGMS_AGENT_LAUNCH_LIMIT"] = "3"
+        ok, why = self.ask(kind="launch")
+        self.assertFalse(ok, why)
+        self.assertIn("launch_limit", why)
+        ok, why = self.ask(kind="review")
+        self.assertTrue(ok, why)
 
     def test_the_kind_reaches_the_gate_as_an_argument(self):
         log = self.tmp / "argv.log"

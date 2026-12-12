@@ -610,7 +610,9 @@ def capacity_ok(cmd=None, kind="launch"):
     """True when the host admits one more container (agent-dispatch.sh
     capacity --kind <kind>). Kind `launch` (an owner or a story) keeps the
     review reserve free once an agent runs; kind `review` (a slice or PR
-    validator, an acceptance reviewer) may use it."""
+    validator, an acceptance reviewer) may use it. The gate reads
+    CFGMS_AGENT_CAPACITY_GATE=off itself (inherited from the caller's
+    environment), so the override reaches this probe too (Issue #149)."""
     if kind not in ("launch", "review"):
         raise ValueError(f"capacity kind must be launch or review, not {kind!r}")
     script = cmd or os.environ.get("CFGMS_FSM_AGENT_DISPATCH") or str(
