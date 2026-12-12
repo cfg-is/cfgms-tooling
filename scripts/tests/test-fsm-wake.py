@@ -4,15 +4,19 @@ Tests: orc wakes a live epic owner with a note (`po-act.sh wake`,
 scripts/fsm/wake.py, epic.py handle_wakes; cfgms-tooling #170).
 
   * a slice in NEEDS_OWNER with no wake left and no event waiting: a wake
-    request makes the next loop pass queue one owner event that names the note
-    below /memory, and one `events` turn follows. The slice's state, round,
-    round budget and wakes do not change;
+    request makes the next loop pass copy the note to the read-only
+    context/orc-notes/<sha256>.md and queue one owner event that names that
+    copy, and one `events` turn follows. The slice's state, round, round
+    budget and wakes do not change;
   * at most epic.ORC_WAKE_LIMIT wakes per slice and round, counted from the
     run's records, so a supervisor restart does not reset it; a new round of
-    the slice has its own count;
+    the slice has its own count, and a request of the old round is dropped
+    (round_changed);
   * a request for a slice that does not wait for the owner, a note that
-    changed after the request and a note that holds a credential value are
-    dropped and queue nothing;
+    changed after the request, a note of another epic's folder and a note
+    that holds a credential value are dropped and queue nothing;
+  * requests left at a restart and at the end of the run are dropped; a
+    request file that cannot be removed is recorded once;
   * wake.py's own path checks.
 
 Same harness as test-fsm-epic.py (fsm_epiclib.py).
@@ -31,11 +35,14 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fsm_testlib import FSM, CLAUDE_TOKEN  # noqa: E402
+from fsm_testlib import FSM, CLAUDE_TOKEN, TOOLING  # noqa: E402
 from fsm_epiclib import EpicCase, submit, write  # noqa: E402
 
+import agent_session  # noqa: E402
 import epic  # noqa: E402
+import owner as O  # noqa: E402
 import retry_rule  # noqa: E402
+import state as statemod  # noqa: E402
 import wake  # noqa: E402
 
 WAKE = FSM / "wake.py"
@@ -44,6 +51,8 @@ WAKE = FSM / "wake.py"
 ENV = {"CFGMS_FSM_TRUFFLEHOG": "off"}
 NOTE_REL = "areas/shared/epics/900/orc-ci-100-abc1234.md"
 NOTE = "# CI log of slice 1\n\nThe test TestHello failed: want 1, got 2.\n"
+NOTE_SHA = retry_rule.sha256_hex(NOTE.encode())
+COPY = f"/fsm/context/orc-notes/{NOTE_SHA}.md"
 
 
 class WakeCase(EpicCase):
@@ -89,6 +98,13 @@ class WakeCase(EpicCase):
         self.assertEqual((p.returncode, p.stdout.strip()),
                          (0, f"FSM_WAKE_QUEUED:{self.run_dir.name}:{n}"), p.stderr)
 
+    def raw_request(self, rnd, rel=NOTE_REL, sha=NOTE_SHA, n=1):
+        """A request as po-act wrote it at an earlier moment."""
+        return wake.write_request(self.run_dir, n, rnd, rel, sha)
+
+    def copy_of(self, sha=NOTE_SHA):
+        return self.run_dir / "context" / "orc-notes" / f"{sha}.md"
+
     def dropped(self):
         return [r["orc_wake_dropped"] for r in self.recs("note") if "orc_wake_dropped" in r]
 
@@ -131,17 +147,28 @@ class TestDeliver(WakeCase):
         self.wait_for("the woken turn", lambda: len(self.recs("owner_turn_start")) == starts + 1)
         new = self.recs("owner_event")[events:]
         self.assertEqual(len(new), 1, f"{new}{self.debug()}")
-        self.assertIn(f"/memory/{NOTE_REL}", new[0]["text"])
+        # the event points at the supervisor's read-only copy, not at the memory file
         self.assertEqual(new[0]["text"], f"slice 1 round 1 (pull request #{pr['number']}): orc wrote a "
-                                         f"note for you. Read /memory/{NOTE_REL}.")
+                                         f"note for you. Read {COPY}.")
         self.assertNotIn("TestHello", new[0]["text"])            # never the note's text
         self.assertEqual(self.recs("owner_turn_start")[-1]["kind"], "events")
+        copy = self.copy_of()
+        self.assertEqual(retry_rule.sha256_hex(copy.read_bytes()), NOTE_SHA)
+        self.assertFalse(copy.is_symlink())
+        self.assertEqual(copy.stat().st_mode & 0o777, 0o644)
+        # the copy is below the context dir, which the owner container mounts read-only
+        runs = [a for r in self.f.records("docker") for a in [r.get("argv", [])]
+                if a[:1] == ["run"] and "cfg-owner-900" in a]
+        self.assertTrue(runs)
+        self.assertTrue(all(f"{self.run_dir / 'context'}:{agent_session.CONTEXT_MOUNT}:ro" in a
+                            for a in runs), runs)
+        self.assertEqual(O.ORC_NOTES_DIR, f"{agent_session.CONTEXT_MOUNT}/{wake.NOTES_DIR}")
         self.quiet()
         self.assertEqual(len(self.recs("owner_turn_start")), starts + 1, self.debug())
-        self.assertIn(f"Read /memory/{NOTE_REL}.", self.turns()[-1]["text"])
+        self.assertIn(f"Read {COPY}.", self.turns()[-1]["text"])
         self.assertEqual(self.slice_facts(), before, self.debug())
         self.assertEqual([r["orc_wake"] for r in self.recs("note") if "orc_wake" in r],
-                         [{"slice": 1, "round": 1, "path": NOTE_REL}])
+                         [{"slice": 1, "round": 1, "path": NOTE_REL, "sha256": NOTE_SHA}])
         self.assertIn(f"FSM_WAKE_DELIVERED:{self.run_dir.name}:1",
                       (self.run_dir / "logs" / "supervisor.log").read_text())
         self.assertFalse(list((self.run_dir / "wake-requests").iterdir()))   # taken
@@ -174,14 +201,20 @@ class TestDeliver(WakeCase):
         self.f.plan({"owner": [[write("src/a.go", "package src\n"), submit(1)]] + [[]] * (idx - 1)
                      + [[{"op": "wait_flag", "name": "round2"},
                          write("src/a.go", "package src\n// v2\n"), submit(1)]]})
+        # a request left from before the restart is dropped when the loop starts
+        self.note()
+        self.raw_request(1)
         self.launch("resume", run_id, env=ENV)
+        self.wait_for("the stale request", lambda: self.dropped())
+        self.assertEqual(self.dropped(), [{"slice": 1, "reason": "stale_at_start", "path": NOTE_REL}])
+        self.assertEqual(len(self.orc_events()), 1)
         self.request(self.note())
         self.wait_for("the second wake", lambda: len(self.orc_events()) == 2)
         self.wait_for("its turn", lambda: len(self.turns()) == idx + 1)
         # a third one in round 1, after the restart: the count was read back
         self.request(self.note())
-        self.wait_for("the third request", lambda: self.dropped())
-        self.assertEqual(self.dropped(), [{"slice": 1, "reason": "orc_wake_limit", "path": NOTE_REL}])
+        self.wait_for("the third request", lambda: len(self.dropped()) == 2)
+        self.assertEqual(self.dropped()[-1], {"slice": 1, "reason": "orc_wake_limit", "path": NOTE_REL})
         self.assertEqual(len(self.orc_events()), 2)
         # round 2: its checks fail, the owner is woken by the slice; then orc may wake it
         self.flag("round2")
@@ -190,6 +223,11 @@ class TestDeliver(WakeCase):
         self.set_pr(pr["number"], rollup="FAILURE", rollupOid=self.f.remote_head("feature/epic-900-slice-1"))
         self.wait_for("NEEDS_OWNER in round 2", lambda: self.slice_facts()[:2] == ("NEEDS_OWNER", 2))
         self.quiet()
+        # a request that po-act wrote while the slice was in round 1
+        self.raw_request(1)
+        self.wait_for("the round 1 request", lambda: len(self.dropped()) == 3)
+        self.assertEqual(self.dropped()[-1], {"slice": 1, "reason": "round_changed", "path": NOTE_REL})
+        self.assertEqual(len(self.orc_events()), 2)
         self.request(self.note())
         self.wait_for("the wake of round 2", lambda: len(self.orc_events()) == 3)
         self.assertTrue(self.orc_events()[-1]["text"].startswith("slice 1 round 2 "))
@@ -219,14 +257,21 @@ class TestDrop(WakeCase):
         p = self.note()
         sha = retry_rule.sha256_hex(p.read_bytes())
         p.write_text(NOTE + "a later line\n")
-        wake.write_request(self.run_dir, 1, NOTE_REL, sha)
+        self.raw_request(1, sha=sha)
         self.wait_for("the changed note", lambda: len(self.dropped()) == 2)
         self.assertEqual(self.dropped()[-1]["reason"], "note_changed")
+
+        # a note of another epic's folder (a request written by hand)
+        other = "areas/shared/epics/901/orc-ci-1-x.md"
+        self.raw_request(1, rel=other, sha=retry_rule.sha256_hex(self.note(other).read_bytes()))
+        self.wait_for("another epic's note", lambda: len(self.dropped()) == 3)
+        self.assertEqual(self.dropped()[-1], {"slice": 1, "reason": "note_not_in_epic_folder",
+                                              "path": other})
 
         # the note holds a credential value the run's containers get
         secret_rel = "areas/shared/epics/900/orc-ci-100-def5678.md"
         self.request(self.note(secret_rel, f"token in the log: {CLAUDE_TOKEN}\n"))
-        self.wait_for("the note with a secret", lambda: len(self.dropped()) == 3)
+        self.wait_for("the note with a secret", lambda: len(self.dropped()) == 4)
         self.assertEqual(self.dropped()[-1], {"slice": 1, "reason": "note_secret_detected",
                                               "path": secret_rel})
         time.sleep(1)
@@ -242,19 +287,65 @@ class TestDrop(WakeCase):
             self.assertNotIn(CLAUDE_TOKEN, text, where)
             self.assertNotIn(CLAUDE_TOKEN[:24], text, where)
         self.assertEqual(list((self.run_dir / "scan").rglob("*.txt")), [])
+        self.assertFalse((self.run_dir / "context" / "orc-notes").exists())   # nothing copied
+
+    def test_a_request_file_that_cannot_be_removed_is_recorded_once(self):
+        self.f.plan({"owner": [[write("src/a.go", "package src\n"), submit(1)]]})
+        self.launch(env=ENV)
+        self.wait_pr(1)
+        self.quiet()
+        stuck = self.run_dir / "wake-requests" / "1-1-0123456789abcdef.json"
+        stuck.mkdir(parents=True)                 # unlink(2) fails on a directory
+        (stuck / "x").write_text("x")
+        self.wait_for("the record", lambda: self.dropped())
+        time.sleep(1)                             # many more loop passes
+        self.assertEqual(self.dropped(), [{"slice": 0, "reason": "not_removable", "path": ""}])
+        self.assertIsNone(self.proc.poll())       # the loop goes on
+        self.assertEqual((self.run_dir / "logs" / "supervisor.log").read_text().count(
+            "FSM_WAKE_DROPPED:" + self.run_dir.name + ":0:not_removable"), 1)
+
+
+class TestRunEnd(EpicCase):
+    """The end of a run drops what is left (shutdown), with a real run dir and
+    the fakes of fsm_testlib on PATH."""
+
+    def test_shutdown_drops_requests_left(self):
+        saved = dict(os.environ)
+        self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
+        os.environ.update(self.f.env(**ENV))
+        run = statemod.RunDir("epic-900-end", base=self.f.runs)
+        run.create({"mode": "epic", "epic": 900, "memory_dir": str(self.memory),
+                    "tooling_root": str(TOOLING), "remote_url": str(self.f.remote), "key": "epic-900"})
+        p = self.memory / NOTE_REL
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(NOTE)
+        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
+        (run.path / "logs").mkdir(exist_ok=True)
+        devnull = open(os.devnull, "w")
+        self.addCleanup(devnull.close)
+        sv = epic.EpicSupervisor(run, out=devnull)
+        sv.shutdown()
+        drops = [r["orc_wake_dropped"] for r in run.records() if "orc_wake_dropped" in r]
+        self.assertEqual(drops, [{"slice": 1, "reason": "run_ended", "path": NOTE_REL}])
+        self.assertEqual(list((run.path / "wake-requests").iterdir()), [])
 
 
 class TestPaths(unittest.TestCase):
-    """wake.py's own checks, without a run."""
+    """wake.py's own checks, without a supervisor."""
 
     def setUp(self):
         self.root = Path(tempfile.mkdtemp(prefix="fsm-wake-"))
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.root)], check=False))
         self.mem = self.root / "memory"
-        (self.mem / "areas" / "a").mkdir(parents=True)
+        self.ep = self.mem / "areas" / "a" / "epics" / "900"
+        self.ep.mkdir(parents=True)
         self.run_dir = self.root / "run"
-        self.run_dir.mkdir()
-        (self.run_dir / "run.json").write_text(json.dumps({"memory_dir": str(self.mem)}))
+        (self.run_dir / "context" / "slices" / "3").mkdir(parents=True)
+        (self.run_dir / "context" / "slices" / "1").mkdir(parents=True)
+        for n, rnd in ((1, 1), (3, 2)):
+            (self.run_dir / "context" / "slices" / str(n) / "status.json").write_text(
+                json.dumps({"slice": n, "round": rnd, "state": "NEEDS_OWNER"}))
+        (self.run_dir / "run.json").write_text(json.dumps({"memory_dir": str(self.mem), "epic": 900}))
 
     def call(self, note, n="1"):
         return subprocess.run([sys.executable, str(WAKE), "request", "--run-id", "epic-900-x",
@@ -272,69 +363,92 @@ class TestPaths(unittest.TestCase):
         self.assertEqual(self.requests(), [])
 
     def test_refusals(self):
-        good = self.mem / "areas" / "a" / "n.md"
+        good = self.ep / "orc-n.md"
         good.write_text("a note\n")
         for bad in ("0", "-1", "x", "", "1.5"):
             self.refused(good, "invalid_slice", bad)
+        self.refused(good, "unknown_slice", "2")                     # no status.json
         self.refused(self.root / "outside.md", "note_not_in_memory")
         (self.root / "outside.md").write_text("x\n")
         self.refused(self.root / "outside.md", "note_not_in_memory")
-        os.symlink(good, self.mem / "areas" / "link.md")
-        self.refused(self.mem / "areas" / "link.md", "note_not_in_memory")
+        os.symlink(good, self.ep / "orc-link.md")
+        self.refused(self.ep / "orc-link.md", "note_not_in_memory")
         os.symlink(self.mem / "areas" / "a", self.mem / "areas" / "dirlink")
-        self.refused(self.mem / "areas" / "dirlink" / "n.md", "note_not_in_memory")
-        self.refused(self.mem / "areas" / "a", "note_not_in_memory")            # a directory
-        self.refused(self.mem / "areas" / "a" / "missing.md", "note_not_in_memory")
-        self.refused(f"{self.mem}/areas/../areas/a/n.md", "note_path_invalid")
-        sp = self.mem / "areas" / "a" / "with space.md"
-        sp.write_text("x\n")
-        self.refused(sp, "note_path_invalid")
-        big = self.mem / "areas" / "a" / "big.md"
+        self.refused(self.mem / "areas" / "dirlink" / "epics" / "900" / "orc-n.md", "note_not_in_memory")
+        (self.ep / "orc-dir.md").mkdir()
+        self.refused(self.ep / "orc-dir.md", "note_not_in_memory")          # a directory
+        self.refused(self.ep / "orc-missing.md", "note_not_in_memory")
+        self.refused(f"{self.mem}/areas/a/epics/../epics/900/orc-n.md", "note_path_invalid")
+        for name in ("orc-with space.md", "n.md", "orc-n.txt"):
+            (self.ep / name).write_text("x\n")
+            self.refused(self.ep / name, "note_path_invalid")              # base name orc-*.md
+        long = self.ep / ("orc-" + "x" * 200 + ".md")
+        long.write_text("x\n")
+        self.refused(long, "note_path_invalid")                            # over 200 characters
+        # outside the epic's own areas/*/epics/<N>/ folder
+        for rel in ("areas/a/epics/901/orc-n.md", "areas/a/orc-n.md", "orc-n.md",
+                    "areas/a/epics/900/sub/orc-n.md", "x/a/epics/900/orc-n.md"):
+            p = self.mem / rel
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_text("x\n")
+            self.refused(p, "note_not_in_epic_folder")
+        big = self.ep / "orc-big.md"
         big.write_text("x" * (retry_rule.NOTE_MAX_BYTES + 1))
         self.refused(big, "note_too_large")
-        ctl = self.mem / "areas" / "a" / "ctl.md"
+        ctl = self.ep / "orc-ctl.md"
         ctl.write_text("a\x1b[31m\n")
         self.refused(ctl, "note_has_control_characters")
-        bin_ = self.mem / "areas" / "a" / "bin.md"
+        bin_ = self.ep / "orc-bin.md"
         bin_.write_bytes(b"\xff\xfe")
         self.refused(bin_, "note_not_text")
+        (self.run_dir / "run.json").write_text(json.dumps({"memory_dir": str(self.mem)}))
+        self.refused(good, "no_memory_dir")                                # no epic in run.json
 
     def test_a_request_is_written_whole_and_taken_once(self):
-        good = self.mem / "areas" / "a" / "n.md"
+        good = self.ep / "orc-n.md"
         good.write_text("a note\n")
         p = self.call(good, "3")
         self.assertEqual((p.returncode, p.stdout.strip()), (0, "FSM_WAKE_QUEUED:epic-900-x:3"))
         files = self.requests()
         self.assertEqual(len(files), 1)
         self.assertEqual(files[0].stat().st_mode & 0o777, 0o600)
-        self.assertEqual(json.loads(files[0].read_text())["sha256"],
-                         retry_rule.sha256_hex(b"a note\n"))
+        want = {"slice": 3, "round": 2, "path": "areas/a/epics/900/orc-n.md",
+                "sha256": retry_rule.sha256_hex(b"a note\n")}
+        self.assertEqual({k: v for k, v in json.loads(files[0].read_text()).items() if k != "at"}, want)
         # a writer's temp file is not a request; a file that is not a request is dropped
         (self.run_dir / "wake-requests" / ".half.tmp").write_text("{")
         (self.run_dir / "wake-requests" / "junk.json").write_text("{}")
         got = wake.take_requests(self.run_dir)
-        self.assertEqual([r for _, r in got if r], [{"slice": 3, "path": "areas/a/n.md",
-                                                       "sha256": retry_rule.sha256_hex(b"a note\n")}])
-        self.assertEqual([n for n, r in got if r is None], ["junk.json"])
+        self.assertEqual([r for _, r, _ in got if r], [want])
+        self.assertEqual([n for n, r, _ in got if r is None], ["junk.json"])
+        self.assertTrue(all(removed for _, _, removed in got))
         self.assertEqual(sorted(x.name for x in (self.run_dir / "wake-requests").iterdir()), [".half.tmp"])
         self.assertEqual(wake.take_requests(self.run_dir), [])
 
+    def test_a_file_that_cannot_be_removed_is_reported_and_skipped(self):
+        d = self.run_dir / "wake-requests" / "1-1-0123456789abcdef.json"
+        d.mkdir(parents=True)
+        got = wake.take_requests(self.run_dir)
+        self.assertEqual(got, [(d.name, None, False)])
+        self.assertEqual(wake.take_requests(self.run_dir, skip={d.name}), [])
+
     def test_a_link_swapped_in_after_the_check_is_not_followed(self):
-        good = self.mem / "areas" / "a" / "n.md"
+        good = self.ep / "orc-n.md"
         good.write_text("a note\n")
-        self.assertEqual(wake.read_note(self.mem, "areas/a/n.md"), b"a note\n")
+        rel = "areas/a/epics/900/orc-n.md"
+        self.assertEqual(wake.read_note(self.mem, rel), b"a note\n")
         (self.root / "elsewhere").mkdir()
-        (self.root / "elsewhere" / "n.md").write_text("not the note\n")
-        os.rename(self.mem / "areas" / "a", self.mem / "areas" / "old")
-        os.symlink(self.root / "elsewhere", self.mem / "areas" / "a")
+        (self.root / "elsewhere" / "orc-n.md").write_text("not the note\n")
+        os.rename(self.ep, self.mem / "areas" / "a" / "epics" / "old")
+        os.symlink(self.root / "elsewhere", self.ep)
         with self.assertRaises(wake.Refused) as cm:
-            wake.read_note(self.mem, "areas/a/n.md")
+            wake.read_note(self.mem, rel)
         self.assertEqual(str(cm.exception), "note_not_in_memory")
 
     def test_a_fifo_in_the_notes_place_does_not_block_the_read(self):
-        # the owner can write the memory folder: a FIFO swapped in between the
-        # check and the open must not hang the supervisor's loop
-        fifo = self.mem / "areas" / "a" / "n.md"
+        # every owner can write the memory folder: a FIFO swapped in between
+        # the check and the open must not hang the supervisor's loop
+        fifo = self.ep / "orc-n.md"
         os.mkfifo(fifo)
         self.refused(fifo, "note_not_in_memory")
         p = subprocess.run([sys.executable, "-c", "import sys; sys.path.insert(0, sys.argv[1]); "
@@ -343,7 +457,12 @@ class TestPaths(unittest.TestCase):
                            capture_output=True, text=True, timeout=20)
         self.assertEqual(p.stdout.strip(), "note_not_a_file", p.stderr)
 
-    def test_the_limit(self):
+    def test_the_event_text(self):
+        sha = "a" * 64
+        self.assertEqual(O.orc_note_text(3, 2, 123, sha), "slice 3 round 2 (pull request #123): orc wrote "
+                         f"a note for you. Read /fsm/context/orc-notes/{sha}.md.")
+        with self.assertRaises(ValueError):
+            O.orc_note_text(3, 2, 123, "../x")
         self.assertEqual(epic.ORC_WAKE_LIMIT, 2)
 
 

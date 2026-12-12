@@ -54,7 +54,10 @@ export MOCK_LEASE_STATUS="$HELD_HERE"
 # make_run <run_id> <mode> <live|crashed> [lease_key]
 make_run() {
   local d="$TMP/runs/$1"
-  mkdir -p "$d/context" "$d/out" "$d/logs"
+  mkdir -p "$d/context/slices/1" "$d/context/slices/2" "$d/out" "$d/logs"
+  # what the supervisor writes for each slice (slice 2 is in round 3)
+  printf '{"slice": 1, "round": 1, "state": "NEEDS_OWNER"}\n' > "$d/context/slices/1/status.json"
+  printf '{"slice": 2, "round": 3, "state": "NEEDS_OWNER"}\n' > "$d/context/slices/2/status.json"
   python3 - "$d/run.json" "$2" "$MEM" "${4-epic-900}" <<'PY'
 import json, sys
 json.dump({"mode": sys.argv[2], "key": "epic-900", "epic": 900, "memory_dir": sys.argv[3],
@@ -122,17 +125,29 @@ for bad in 0 -1 x 1.5; do
 done
 printf 'x\n' > "$TMP/outside.md"
 refused "note_not_in_memory (outside)" "epic-900-live" note_not_in_memory epic-900-live --slice 1 --note-file "$TMP/outside.md"
-ln -s "$NOTE" "$MEM/areas/shared/link.md"
-refused "note_not_in_memory (a symlink)" "epic-900-live" note_not_in_memory epic-900-live --slice 1 --note-file "$MEM/areas/shared/link.md"
-ln -s "$MEM/areas/shared/epics" "$MEM/areas/dirlink"
+EP="$MEM/areas/shared/epics/900"
+ln -s "$NOTE" "$EP/orc-link.md"
+refused "note_not_in_memory (a symlink)" "epic-900-live" note_not_in_memory epic-900-live --slice 1 --note-file "$EP/orc-link.md"
+mkdir -p "$MEM/areas/other"
+ln -s "$MEM/areas/shared/epics" "$MEM/areas/other/epics"
 refused "note_not_in_memory (a symlinked folder)" "epic-900-live" note_not_in_memory epic-900-live --slice 1 \
-  --note-file "$MEM/areas/dirlink/900/orc-ci-100-abc1234.md"
+  --note-file "$MEM/areas/other/epics/900/orc-ci-100-abc1234.md"
 refused "note_path_invalid (..)" "epic-900-live" note_path_invalid epic-900-live --slice 1 \
   --note-file "$MEM/areas/shared/../shared/epics/900/orc-ci-100-abc1234.md"
-printf 'x\n' > "$MEM/areas/shared/a b.md"
-refused "note_path_invalid (a space)" "epic-900-live" note_path_invalid epic-900-live --slice 1 --note-file "$MEM/areas/shared/a b.md"
-head -c 16385 /dev/zero | tr '\0' 'x' > "$MEM/areas/shared/big.md"
-refused "note_too_large" "epic-900-live" note_too_large epic-900-live --slice 1 --note-file "$MEM/areas/shared/big.md"
+printf 'x\n' > "$EP/orc-a b.md"
+refused "note_path_invalid (a space)" "epic-900-live" note_path_invalid epic-900-live --slice 1 --note-file "$EP/orc-a b.md"
+printf 'x\n' > "$EP/notes.md"
+refused "note_path_invalid (not orc-*.md)" "epic-900-live" note_path_invalid epic-900-live --slice 1 --note-file "$EP/notes.md"
+mkdir -p "$MEM/areas/shared/epics/901"
+printf 'x\n' > "$MEM/areas/shared/epics/901/orc-x.md"
+refused "note_not_in_epic_folder (another epic)" "epic-900-live" note_not_in_epic_folder epic-900-live --slice 1 \
+  --note-file "$MEM/areas/shared/epics/901/orc-x.md"
+printf 'x\n' > "$MEM/areas/shared/orc-x.md"
+refused "note_not_in_epic_folder (not below epics/)" "epic-900-live" note_not_in_epic_folder epic-900-live --slice 1 \
+  --note-file "$MEM/areas/shared/orc-x.md"
+head -c 16385 /dev/zero | tr '\0' 'x' > "$EP/orc-big.md"
+refused "note_too_large" "epic-900-live" note_too_large epic-900-live --slice 1 --note-file "$EP/orc-big.md"
+refused "unknown_slice" "epic-900-live" unknown_slice epic-900-live --slice 7 --note-file "$NOTE"
 
 printf '\n== a valid call ==\n'
 wake epic-900-live --slice 1 --note-file "$NOTE"
@@ -140,15 +155,18 @@ check "queued line" "$out" "FSM_WAKE_QUEUED:epic-900-live:1"
 check "exits 0" "$rc" "0"
 check "one request file" "$(requests epic-900-live)" "1"
 req="$(find "$TMP/runs/epic-900-live/wake-requests" -maxdepth 1 -type f ! -name '.*' | head -1)"
-check "the request: slice, path, sha256" \
-  "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["slice"], d["path"], d["sha256"])' "$req")" \
-  "1 areas/shared/epics/900/orc-ci-100-abc1234.md $(sha256sum "$NOTE" | cut -d' ' -f1)"
+check "the request: slice, round, path, sha256" \
+  "$(python3 -c 'import json,sys; d=json.load(open(sys.argv[1])); print(d["slice"], d["round"], d["path"], d["sha256"])' "$req")" \
+  "1 1 areas/shared/epics/900/orc-ci-100-abc1234.md $(sha256sum "$NOTE" | cut -d' ' -f1)"
 check "the request is outside context/ and out/" "${req#"$TMP/runs/epic-900-live/"}" "wake-requests/${req##*/}"
 # a relative path is taken from the current folder
 rc=0
 out="$(cd "$MEM/areas/shared" && bash "$PO_ACT" wake epic-900-live --slice 2 --note-file epics/900/orc-ci-100-abc1234.md 2>&1)" || rc=$?
 check "a relative path: queued" "${rc}:${out}" "0:FSM_WAKE_QUEUED:epic-900-live:2"
 check "two request files" "$(requests epic-900-live)" "2"
+check "slice 2's request records its round 3" \
+  "$(python3 -c 'import json,sys; print(sorted(json.load(open(p))["round"] for p in sys.argv[1:]))' \
+     "$TMP/runs/epic-900-live/wake-requests/"*.json)" "[1, 3]"
 
 printf '\n== usage ==\n'
 wake epic-900-live --slice 1

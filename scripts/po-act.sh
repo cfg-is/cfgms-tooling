@@ -66,24 +66,34 @@
 #                                   FLAKE_NOTE:epic-<N>:<RUN_ID>:<path> (exit 0),
 #                                   FLAKE_NOTE_REFUSED:epic-<N>:<why> (exit 2 usage, 3 refused)
 #   wake <RUN_ID> --slice <N> --note-file <PATH>
-#                                   Orc starts one owner turn in a live epic run: the owner gets an
-#                                   event "slice <N> round <R> (pull request #<PR>): orc wrote a note
-#                                   for you. Read /memory/<rel path>." PATH: a regular file below the
-#                                   run's memory_dir (run.json), no link in any part, relative path of
-#                                   [A-Za-z0-9._/-] with no `..`, at most 16 KiB UTF-8 with no control
-#                                   characters. Writes one request into <run dir>/wake-requests/:
-#                                   FSM_WAKE_QUEUED:<RUN_ID>:<N> (exit 0). FSM_WAKE_REFUSED:<RUN_ID>:
+#                                   Orc asks for one owner turn in a live epic run about a note it
+#                                   wrote. PATH: <memory_dir>/areas/<area>/epics/<epic>/orc-*.md (the
+#                                   run's memory_dir and epic, run.json), a regular file, no link in
+#                                   any part, relative path at most 200 characters of [A-Za-z0-9._/-]
+#                                   with no `..`, at most 16 KiB UTF-8 with no control characters.
+#                                   Asynchronous: it writes one request (slice, the slice's round,
+#                                   path, SHA-256) into <run dir>/wake-requests/ and prints
+#                                   FSM_WAKE_QUEUED:<RUN_ID>:<N> (exit 0); the result is a line in
+#                                   the run's supervisor.log. FSM_WAKE_REFUSED:<RUN_ID>:
 #                                   invalid_run_id | unknown_run | not_epic | not_live:<status> |
-#                                   lease_not_held | invalid_slice | note_not_in_memory |
-#                                   note_path_invalid | note_too_large | note_not_text | note_empty |
+#                                   lease_not_held | invalid_slice | unknown_slice | no_memory_dir |
+#                                   note_not_in_memory | note_path_invalid | note_not_in_epic_folder |
+#                                   note_too_large | note_not_text | note_empty | note_not_a_file |
 #                                   note_has_control_characters | note_unreadable (exit 3; 2 usage).
-#                                   The supervisor delivers it only while slice N is NEEDS_OWNER, at
-#                                   most 2 times per slice and round (ORC_WAKE_LIMIT), when the note
-#                                   still has the same SHA-256 and holds no credential value; else
-#                                   supervisor.log has FSM_WAKE_DROPPED:<RUN_ID>:<N>:slice_not_waiting |
-#                                   orc_wake_limit | note_changed | note_secret_detected. Delivered:
-#                                   FSM_WAKE_DELIVERED:<RUN_ID>:<N>. A wake changes no slice state,
-#                                   round or wake budget.
+#                                   The supervisor delivers it while slice N is NEEDS_OWNER in the
+#                                   recorded round, at most 2 times per slice and round
+#                                   (ORC_WAKE_LIMIT), when the note still has the same SHA-256 and
+#                                   holds no credential value: it copies the note to
+#                                   /fsm/context/orc-notes/<sha256>.md (read-only for the owner) and
+#                                   queues the event "slice <N> round <R> (pull request #<PR>): orc
+#                                   wrote a note for you. Read /fsm/context/orc-notes/<sha256>.md.";
+#                                   FSM_WAKE_DELIVERED:<RUN_ID>:<N>. An open owner turn gets it in the
+#                                   next turn. Else FSM_WAKE_DROPPED:<RUN_ID>:<N>:slice_not_waiting |
+#                                   round_changed | orc_wake_limit | note_changed |
+#                                   note_secret_detected | note_not_in_epic_folder | bad_request |
+#                                   not_removable | stale_at_start (a request from before a supervisor
+#                                   restart) | run_ended. A wake changes no slice state, round or wake
+#                                   budget.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
