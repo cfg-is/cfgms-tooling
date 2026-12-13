@@ -245,47 +245,62 @@ def parse_request(data):
 
 
 def take_requests(run_dir, skip=frozenset()):
-    """Every request in <run_dir>/wake-requests/, oldest first:
-    [(file name, request or None, removed)]. Each file is removed before it
-    is returned; `removed` is False when it could not be removed (the caller
-    must not act on it and passes its name in `skip` from then on). None: the
-    file was not a well-formed request. A temp file of a writer (a dot name)
-    is left alone: it becomes a request only by its rename. OSError when the
-    folder is there and cannot be read."""
+    """The requests in <run_dir>/wake-requests/, oldest first, one at a time:
+    yields (file name, request or None, removed). A file is read and removed
+    only when the caller asks for the next one, so a caller that stops (an
+    error, an interrupt) leaves the rest on disk for a later call. `removed`
+    is False when the file could not be removed (the caller must not act on
+    it and passes its name in `skip` from then on). None: the file was not a
+    well-formed request. A temp file of a writer (a dot name) is left alone:
+    it becomes a request only by its rename. OSError when the folder is there
+    and cannot be read; no folder: nothing."""
     try:
         dfd = _request_dir_fd(run_dir)
     except FileNotFoundError:
-        return []
-    out = []
+        return
     try:
-        for name in sorted(os.listdir(dfd)):
-            if name.startswith(".") or name in skip:
-                continue
-            req = None
-            try:
-                # O_NONBLOCK: a FIFO in the folder must not stop the loop
-                fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
-            except OSError:
-                fd = None
-            if fd is not None:
-                try:
-                    if stat.S_ISREG(os.fstat(fd).st_mode) and _NAME_RE.match(name):
-                        data = os.read(fd, REQUEST_MAX_BYTES + 1)
-                        if len(data) <= REQUEST_MAX_BYTES:
-                            req = parse_request(data)
-                finally:
-                    os.close(fd)
-            try:
-                os.unlink(name, dir_fd=dfd)
-                removed = True
-            except FileNotFoundError:
-                continue            # gone meanwhile: nothing to take
-            except OSError:
-                removed = False     # a directory, or no permission
-            out.append((name, req, removed))
+        names = sorted(os.listdir(dfd))
     finally:
         os.close(dfd)
-    return out
+    for name in names:
+        if name.startswith(".") or name in skip:
+            continue
+        try:
+            dfd = _request_dir_fd(run_dir)
+        except FileNotFoundError:
+            return
+        try:
+            taken = _take_one(dfd, name)
+        finally:
+            os.close(dfd)
+        if taken is not None:
+            yield taken
+
+
+def _take_one(dfd, name):
+    """Read and remove one request file: (name, request or None, removed),
+    or None when it is gone meanwhile."""
+    req = None
+    try:
+        # O_NONBLOCK: a FIFO in the folder must not stop the loop
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+    except OSError:
+        fd = None
+    if fd is not None:
+        try:
+            if stat.S_ISREG(os.fstat(fd).st_mode) and _NAME_RE.match(name):
+                data = os.read(fd, REQUEST_MAX_BYTES + 1)
+                if len(data) <= REQUEST_MAX_BYTES:
+                    req = parse_request(data)
+        finally:
+            os.close(fd)
+    try:
+        os.unlink(name, dir_fd=dfd)
+    except FileNotFoundError:
+        return None             # gone meanwhile: nothing to take
+    except OSError:
+        return (name, req, False)   # a directory, or no permission
+    return (name, req, True)
 
 
 # --- CLI -----------------------------------------------------------------------------

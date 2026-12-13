@@ -1844,32 +1844,34 @@ class EpicSupervisor(sup.Supervisor):
 
     # --- orc wakes (po-act.sh wake) --------------------------------------------------------
     def _wake_requests(self):
-        """wake.take_requests, with a request file that cannot be removed
-        recorded once and never read again, and a folder that cannot be read
-        noted once (the loop goes on)."""
-        try:
-            taken = wake.take_requests(self.run.path, skip=self._wake_stuck)
-        except OSError as exc:
-            self.note_once(("wake_dir", type(exc).__name__),
-                           warning=f"{wake.REQUEST_DIR}/ cannot be read: {type(exc).__name__}")
-            return []
-        out = []
-        for name, req, removed in taken:
+        """wake.take_requests, one request at a time (a request is removed
+        only when the one before it is handled), with a request file that
+        cannot be removed recorded once and never read again, and a folder
+        that cannot be read noted once (the loop goes on)."""
+        taken = wake.take_requests(self.run.path, skip=self._wake_stuck)
+        while True:
+            try:
+                name, req, removed = next(taken)
+            except StopIteration:
+                return
+            except OSError as exc:
+                self.note_once(("wake_dir", type(exc).__name__),
+                               warning=f"{wake.REQUEST_DIR}/ cannot be read: {type(exc).__name__}")
+                return
             if removed:
-                out.append((name, req))
+                yield name, req
                 continue
             self._wake_stuck.add(name)
-            self.run.append("note", orc_wake_dropped={"slice": 0, "reason": "not_removable",
-                                                      "path": ""}, request=name)
-            self.log(f"FSM_WAKE_DROPPED:{self.run.run_id}:0:not_removable")
-        return out
+            self._drop_wake(0, "not_removable", request=name)
 
     def handle_wakes(self, stale_before_ns=None):
         """The requests of `po-act.sh wake` (wake.py): each is removed, then
         delivered or dropped (wake_one). A request whose file name says it was
         written before `stale_before_ns` is dropped (stale_at_start). Any
-        error while one is handled drops it with internal_error: every request
-        ends in one FSM_WAKE_DELIVERED or FSM_WAKE_DROPPED line."""
+        error while one is handled drops it with internal_error, and an
+        interrupt drops it with run_ended (the requests not yet taken stay on
+        disk for shutdown): every request ends in one FSM_WAKE_DELIVERED or
+        FSM_WAKE_DROPPED line."""
         for name, req in self._wake_requests():
             n, rel = (req["slice"], req["path"]) if req else (0, "")
             if req is not None and stale_before_ns is not None \
@@ -1879,11 +1881,21 @@ class EpicSupervisor(sup.Supervisor):
             try:
                 self.wake_one(req)
             except sup.Interrupted:
+                self._drop_wake(n, "run_ended", rel)
                 raise
             except Exception as exc:
-                self.log(f"orc wake: {type(exc).__name__} (state.jsonl has the note)")
                 self._drop_wake(n, "internal_error", rel,
                                 error=f"{type(exc).__name__}: {str(exc)[:300]}")
+                self._wake_log(f"orc wake: {type(exc).__name__} while a request was handled"
+                               f" (dropped as internal_error)")
+
+    def _wake_log(self, line):
+        """Supervisor.log, where a log file that cannot be written (a full
+        disk) does not stop the wake handling: the line is on stdout first."""
+        try:
+            self.log(line)
+        except OSError:
+            pass
 
     def start_wakes(self):
         """At the start of the owner loop: a request written before this
@@ -1904,14 +1916,16 @@ class EpicSupervisor(sup.Supervisor):
             self._drop_wake(req["slice"] if req else 0, reason, req["path"] if req else "")
 
     def _drop_wake(self, n, reason, rel="", **extra):
-        # the log line first: it is the result po-act's caller reads, and it
-        # must be there even when the record cannot be written
-        self.log(f"FSM_WAKE_DROPPED:{self.run.run_id}:{n}:{reason}")
+        # the log line first (stdout, then supervisor.log): it is the result
+        # po-act's caller reads, and it must be there even when the record
+        # cannot be written. Neither failure stops the wake handling.
+        self._wake_log(f"FSM_WAKE_DROPPED:{self.run.run_id}:{n}:{reason}")
         try:
             self.run.append("note", orc_wake_dropped={"slice": n, "reason": reason, "path": rel},
                             **extra)
         except OSError as exc:
-            self.log(f"orc wake: the drop was not recorded: {type(exc).__name__}")
+            self._wake_log(f"orc wake: the drop was not recorded in state.jsonl:"
+                           f" {type(exc).__name__}")
 
     def wake_one(self, req):
         """Deliver one orc wake, or drop it. Delivered: the note is in the
@@ -1957,12 +1971,13 @@ class EpicSupervisor(sup.Supervisor):
         # counted only once the event is queued: a failure before this point
         # spends no wake (handle_wakes drops it with internal_error)
         self.orc_wakes[(n, rnd)] = self.orc_wakes.get((n, rnd), 0) + 1
-        self.log(f"FSM_WAKE_DELIVERED:{self.run.run_id}:{n}")
+        self._wake_log(f"FSM_WAKE_DELIVERED:{self.run.run_id}:{n}")
         try:
             self.run.append("note", orc_wake={"slice": n, "round": rnd, "path": rel, "sha256": sha})
         except OSError as exc:
             # the event is queued; only the count after a restart misses it
-            self.log(f"orc wake: the delivery was not recorded: {type(exc).__name__}")
+            self._wake_log(f"orc wake: the delivery was not recorded in state.jsonl:"
+                           f" {type(exc).__name__}")
 
     def trusted_login(self, login):
         """True when `login` may write to the repository: its review verdict

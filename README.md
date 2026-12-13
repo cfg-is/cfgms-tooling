@@ -835,8 +835,12 @@ asynchronous: it only queues a request. The result is a line in the run's
   removed: recorded once, never read again), `internal_error` (an error
   while delivering, for example a full disk; no wake is spent),
   `stale_at_start` (a request written before the current supervisor took
-  the run lock, so meant for an earlier one) or `run_ended`. Every request
-  ends in one `FSM_WAKE_DELIVERED` or `FSM_WAKE_DROPPED` line.
+  the run lock, so meant for an earlier one) or `run_ended` (also the
+  request in hand when the supervisor is stopped). Every request ends in one
+  `FSM_WAKE_DELIVERED` or `FSM_WAKE_DROPPED` line, on stdout and in
+  `supervisor.log`. The supervisor takes requests one at a time, so a
+  request it has not taken yet stays on disk if it stops; a log file it
+  cannot write does not stop the wake handling.
 - A wake sent while a resumed run is still restoring (it is live, but its
   owner loop has not started) is queued and handled when the loop starts.
 - A wake is counted only after its event is queued. The count is read back

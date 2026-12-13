@@ -23,6 +23,7 @@ Same harness as test-fsm-epic.py (fsm_epiclib.py).
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-wake.py
 """
+import io
 import json
 import os
 import signal
@@ -333,23 +334,89 @@ class TestRunEnd(EpicCase):
     """The end of a run drops what is left (shutdown), with a real run dir and
     the fakes of fsm_testlib on PATH."""
 
-    def supervisor(self):
+    def supervisor(self, waiting=False):
+        """A supervisor in this process. waiting: slice 1 (pull request #5)
+        is in NEEDS_OWNER in round 1, as state.jsonl tells it."""
         saved = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
         os.environ.update(self.f.env(**ENV))
         run = statemod.RunDir("epic-900-end", base=self.f.runs)
         run.create({"mode": "epic", "epic": 900, "memory_dir": str(self.memory),
                     "tooling_root": str(TOOLING), "remote_url": str(self.f.remote), "key": "epic-900"})
+        (run.path / "logs").mkdir(exist_ok=True)
+        if waiting:
+            run.append("slice_pr", slice=1, pr=5, branch="fsm/epic-900/slice-1")
+            run.append("slice_transition", slice=1, to="NEEDS_OWNER", reason="test",
+                       ctx={"slice": 1, "round": 1, "published": True})
         p = self.memory / NOTE_REL
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(NOTE)
-        devnull = open(os.devnull, "w")
-        self.addCleanup(devnull.close)
-        return run, epic.EpicSupervisor(run, out=devnull)
+        self.out = io.StringIO()
+        return run, epic.EpicSupervisor(run, out=self.out)
 
     @staticmethod
     def drops(run):
         return [r["orc_wake_dropped"] for r in run.records() if "orc_wake_dropped" in r]
+
+    def result_lines(self):
+        return [ln.split("] ", 1)[1] for ln in self.out.getvalue().splitlines()
+                if "FSM_WAKE_DELIVERED:" in ln or "FSM_WAKE_DROPPED:" in ln]
+
+    def test_a_failure_in_the_event_push_spends_no_wake(self):
+        run, sv = self.supervisor(waiting=True)
+        real_push = sv.olog.push
+
+        def full_disk(_text):
+            raise OSError(28, "No space left on device")
+        sv.olog.push = full_disk
+        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
+        sv.handle_wakes()
+        self.assertEqual(self.drops(run), [{"slice": 1, "reason": "internal_error", "path": NOTE_REL}])
+        self.assertEqual(sv.orc_wakes, {})
+        sv.olog.push = real_push
+        for _ in range(3):
+            wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
+            time.sleep(0.002)
+        sv.handle_wakes()
+        self.assertEqual(sv.orc_wakes, {(1, 1): 2})
+        self.assertEqual(self.result_lines(), [
+            f"FSM_WAKE_DROPPED:{run.run_id}:1:internal_error",
+            f"FSM_WAKE_DELIVERED:{run.run_id}:1", f"FSM_WAKE_DELIVERED:{run.run_id}:1",
+            f"FSM_WAKE_DROPPED:{run.run_id}:1:orc_wake_limit"])
+
+    def test_a_log_file_that_cannot_be_written_loses_no_request(self):
+        run, sv = self.supervisor(waiting=True)
+        # supervisor.log cannot be opened for append, and the copy cannot be written
+        (run.path / "logs" / "supervisor.log").mkdir()
+        run.context_dir.mkdir(parents=True, exist_ok=True)
+        (run.context_dir / "orc-notes").write_text("not a folder\n")
+        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
+        time.sleep(0.002)
+        wake.write_request(run.path, 2, 1, NOTE_REL, NOTE_SHA)
+        sv.handle_wakes()
+        self.assertEqual(self.drops(run), [{"slice": 1, "reason": "internal_error", "path": NOTE_REL},
+                                           {"slice": 2, "reason": "slice_not_waiting", "path": NOTE_REL}])
+        self.assertEqual(self.result_lines(), [f"FSM_WAKE_DROPPED:{run.run_id}:1:internal_error",
+                                               f"FSM_WAKE_DROPPED:{run.run_id}:2:slice_not_waiting"])
+        self.assertEqual(list((run.path / "wake-requests").iterdir()), [])
+
+    def test_an_interrupt_mid_batch_leaves_every_request_one_line(self):
+        run, sv = self.supervisor(waiting=True)
+
+        def interrupted(_text):
+            raise epic.sup.Interrupted("SIGTERM")
+        sv.olog.push = interrupted
+        for n in (1, 2, 3):
+            wake.write_request(run.path, n, 1, NOTE_REL, NOTE_SHA)
+            time.sleep(0.002)
+        with self.assertRaises(epic.sup.Interrupted):
+            sv.handle_wakes()
+        sv.shutdown()
+        self.assertEqual(sorted(d["slice"] for d in self.drops(run)), [1, 2, 3])
+        self.assertEqual({d["reason"] for d in self.drops(run)}, {"run_ended"})
+        self.assertEqual(sorted(self.result_lines()),
+                         [f"FSM_WAKE_DROPPED:{run.run_id}:{n}:run_ended" for n in (1, 2, 3)])
+        self.assertEqual(sv.orc_wakes, {})
 
     def test_shutdown_drops_requests_left(self):
         run, sv = self.supervisor()
@@ -464,19 +531,19 @@ class TestPaths(unittest.TestCase):
         # a writer's temp file is not a request; a file that is not a request is dropped
         (self.run_dir / "wake-requests" / ".half.tmp").write_text("{")
         (self.run_dir / "wake-requests" / "junk.json").write_text("{}")
-        got = wake.take_requests(self.run_dir)
+        got = list(wake.take_requests(self.run_dir))
         self.assertEqual([r for _, r, _ in got if r], [want])
         self.assertEqual([n for n, r, _ in got if r is None], ["junk.json"])
         self.assertTrue(all(removed for _, _, removed in got))
         self.assertEqual(sorted(x.name for x in (self.run_dir / "wake-requests").iterdir()), [".half.tmp"])
-        self.assertEqual(wake.take_requests(self.run_dir), [])
+        self.assertEqual(list(wake.take_requests(self.run_dir)), [])
 
     def test_a_file_that_cannot_be_removed_is_reported_and_skipped(self):
         d = self.run_dir / "wake-requests" / "1-1-0123456789abcdef.json"
         d.mkdir(parents=True)
-        got = wake.take_requests(self.run_dir)
+        got = list(wake.take_requests(self.run_dir))
         self.assertEqual(got, [(d.name, None, False)])
-        self.assertEqual(wake.take_requests(self.run_dir, skip={d.name}), [])
+        self.assertEqual(list(wake.take_requests(self.run_dir, skip={d.name})), [])
 
     def test_a_link_swapped_in_after_the_check_is_not_followed(self):
         good = self.ep / "orc-n.md"
