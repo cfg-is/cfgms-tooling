@@ -667,17 +667,32 @@ the two writers below make an approval:
     private copy (mode 600) and checks it with the rules of `write` (no
     control character, `section_paths` with no problem, the section hash);
     a failure prints `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts
-    nothing. Then it starts one judge session with the FSM agent-session
+    nothing; so does a path on the deny list (`NEVER_APPROVE`, empty until
+    the founder sets it). One judge run per section hash: before the judge
+    starts, the run claims the hash with a file made exclusively in
+    `~/.local/state/cfgms/protected-judge-verdicts/` (mode 700 / 600) and
+    stores the verdict there; a second run for the same hash prints
+    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing,
+    whatever the first verdict was, so the author cannot retry until a
+    judge approves. A changed section is a new hash. Then it starts one
+    judge session with the FSM agent-session
     launcher (`agent_session.docker_argv` and `run_session`, kind and
     container `cfg-agent-protected-judge-<n>`, the fixed image-baked prompt
     `devcontainer/fsm/prompts/protected-judge.md`, credential, model and
-    effort from `supervisor.Services`, 15-minute timeout). `run_session`
-    refuses a GitHub credential in the argv or the environment, so the
-    judge cannot write to GitHub. The judge gets a new empty workspace and
+    effort from `supervisor.Services`, 15-minute timeout, no Go caches).
+    `run_session` refuses a GitHub credential in the argv or the
+    environment, so the judge cannot write to GitHub. The session is
+    read-only: the entrypoint runs it without
+    `--dangerously-skip-permissions`, with Read under `/fsm/context` as its
+    only tool, `--permission-mode dontAsk` and no MCP server, and writes its
+    final answer to `out/verdict.txt`. The judge gets a new empty workspace and
     a context directory with only `body.md` (the checked copy),
     `paths.txt` and one `base-<k>.txt` per path (the path on the base
     branch through `gh api`, or `ABSENT ON <branch>`): nothing from the
-    caller's prompt, environment or session. Only the regular file
+    caller's prompt, environment or session. In each file the `<` of a
+    context-file tag is written `&lt;` (on the host and again in the
+    entrypoint's renderer), so the body cannot close or forge its wrapper
+    in the prompt. Only the regular file
     `out/verdict.txt` (read with no-follow) whose whole content is
     `JUDGE_APPROVE` (an optional trailing newline) from a session that
     exited 0 is an approve; any other text, `JUDGE_REJECT:<reason>`, no
@@ -688,8 +703,9 @@ the two writers below make an approval:
     appends one JSON line (`issue`, `repo`, `paths`, `sha256`, `verdict`,
     `reason`, `at`) to `~/.local/state/cfgms/protected-judge.log` (mode
     600, the home from the password database, not inside
-    `protected-approvals/`; test seam `CFGMS_TEST_PROTECTED_JUDGE_LOG` with
-    `CFGMS_TEST_SEAMS=1`).
+    `protected-approvals/`). The log and the verdicts have no seam of their
+    own: they sit beside the approval directory, so only the approval-record
+    seam moves them, and it moves the records with them.
   - `pipeline-helper.sh approve-protected <n> <sha256>` reads the live body
     of `cfg-is/cfgms#<n>` with `gh`, checks it with the rules of
     `strict-protected-paths.py body-list` (no NUL or other control

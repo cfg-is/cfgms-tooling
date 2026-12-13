@@ -122,7 +122,9 @@ def claude_credential_args(token_present, credentials_file=None):
 
 def docker_argv(*, name, mode, kind, seq, run_id, workspace, context_dir, out_dir, session_dir,
                 trust, model, effort, target_labels=(), cred_args=(), agent_cred_dir=None,
-                tenant=None, metrics_dir=None, image=IMAGE, base_branch):
+                tenant=None, metrics_dir=None, image=IMAGE, base_branch, go_caches=True):
+    """`go_caches=False` leaves out the shared read-write Go build and module
+    caches (the protected judge builds nothing and must not write them)."""
     base_branch = basebranch.check(base_branch, "base branch")
     argv = [
         "run", "-d",
@@ -143,9 +145,12 @@ def docker_argv(*, name, mode, kind, seq, run_id, workspace, context_dir, out_di
         "-v", f"{out_dir}:{OUT_MOUNT}",
         "-v", f"{session_dir}:{SESSIONS_MOUNT}",
         "-v", f"{trust}:/home/agent/.claude.json",
-        "-v", "cfgms-go-build-cache:/home/agent/.cache/go-build",
-        "-v", "cfgms-go-mod-cache:/home/agent/go/pkg/mod",
     ]
+    if go_caches:
+        argv += [
+            "-v", "cfgms-go-build-cache:/home/agent/.cache/go-build",
+            "-v", "cfgms-go-mod-cache:/home/agent/go/pkg/mod",
+        ]
     argv += list(cred_args)
     if metrics_dir:
         argv += ["-v", f"{metrics_dir}:{METRICS_MOUNT}:ro"]

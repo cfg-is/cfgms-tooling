@@ -14,41 +14,61 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
 
 1. Input. The copy is checked with the rules of `protected-approval.py
    write`: no control character, the paths of `section_paths` with no
-   problem, and the section hash. A failure prints
+   problem, and the section hash; then no path may be on the deny list
+   (`NEVER_APPROVE`, empty today). A failure prints
    `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1) and starts no judge.
-2. Context. A new empty workspace, an empty `out/` and a context directory
+2. One judge run per section hash. The first run for a hash claims it
+   (`<state>/protected-judge-verdicts/<owner>__<name>-<n>-<sha256>.json`,
+   created exclusively, mode 600) before the judge starts, and stores the
+   verdict there. A later run for the same hash prints
+   `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` (exit 1) and starts
+   nothing, whatever that verdict was: the author of a section cannot ask
+   again until a judge approves. A changed section is a new hash. A person
+   can still override with `approve-protected <n> <sha256>`.
+3. Context. A new empty workspace, an empty `out/` and a context directory
    holding only `body.md` (the checked copy), `paths.txt` (one path per
    line) and `base-<k>.txt` per path: the path's content on the base branch
-   (`gh api` contents of <repo>), or the line `ABSENT ON <branch>`. Nothing
-   comes from the caller's prompt, environment or session.
-3. The judge. One session through the FSM agent-session launcher
-   (agent_session.docker_argv + run_session), kind `protected-judge`, so the
-   image-baked entrypoint runs the fixed prompt
-   `devcontainer/fsm/prompts/protected-judge.md`. Credential, model and
-   effort come from supervisor.Services; the container is
-   `cfg-agent-protected-judge-<n>`; the timeout is 15 minutes. run_session
-   refuses a GitHub credential in the argv or the docker environment, so the
-   judge cannot write to GitHub.
-4. The verdict. Only the regular file `out/verdict.txt` (no link) is read.
+   (`gh api` contents of <repo>), or the line `ABSENT ON <branch>`. In each
+   file the `<` of a context-file tag is written `&lt;` (`escape_wrapper`),
+   so a file cannot close or forge the wrapper the entrypoint puts around
+   it. Nothing comes from the caller's prompt, environment or session.
+4. The judge. One session through the FSM agent-session launcher
+   (agent_session.docker_argv + run_session, no Go caches), kind
+   `protected-judge`, so the image-baked entrypoint runs the fixed prompt
+   `devcontainer/fsm/prompts/protected-judge.md` with Read under
+   /fsm/context as its only tool, and writes the session's final answer to
+   `out/verdict.txt`. Credential, model and effort come from
+   supervisor.Services; the container is `cfg-agent-protected-judge-<n>`;
+   the timeout is 15 minutes. run_session refuses a GitHub credential in the
+   argv or the docker environment.
+5. The verdict. Only the regular file `out/verdict.txt` (no link) is read.
    Its whole content `JUDGE_APPROVE`, with an optional trailing newline, of
    a session that exited 0 is an approve. Everything else is a reject.
-5. On approve the live body is read again and the existing writer runs:
+6. On approve the live body is read again and the existing writer runs:
    `protected-approval.py write <repo> <n> <new copy> <judged hash>`. A
    section that changed while the judge ran ends in `hash_mismatch` and no
    record. Exit 0 prints `PROTECTED_JUDGED:#<n>:approved:<sha256>` and the
    writer's lines; a reject prints `PROTECTED_JUDGED:#<n>:rejected:<reason>`
    (escaped, one line) and exits 1.
-6. Every judged run appends one JSON line (`issue`, `repo`, `paths`,
-   `sha256`, `verdict`, `reason`, `at`) to
-   `<home>/.local/state/cfgms/protected-judge.log` (mode 600; the home from
-   the password database). With CFGMS_TEST_SEAMS=1,
-   CFGMS_TEST_PROTECTED_JUDGE_LOG names another file and
-   CFGMS_TEST_PROTECTED_JUDGE_TIMEOUT_SECS another timeout.
+7. Every judged run appends one JSON line (`issue`, `repo`, `paths`,
+   `sha256`, `verdict`, `reason`, `at`) to `<state>/protected-judge.log`
+   (mode 600).
+
+`<state>` is the parent of the approval directory
+(`protected_approval.approval_dir()`): `~/.local/state/cfgms`, the home from
+the password database. There is no separate seam. Only the approval-record
+seam (CFGMS_TEST_SEAMS=1 with CFGMS_TEST_PROTECTED_APPROVAL_DIR) moves the
+state, and it moves the records with it, so a seam can never change the
+verdicts, the log or the records that the owner start reads. With that seam
+on, CFGMS_TEST_PROTECTED_JUDGE_TIMEOUT_SECS sets a shorter timeout.
 """
+import collections
 import datetime
+import fnmatch
 import importlib.util
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -61,7 +81,6 @@ _SCRIPTS = os.path.dirname(_HERE)
 _TOOLING = os.path.dirname(_SCRIPTS)
 sys.path.insert(0, os.path.join(_SCRIPTS, "fsm"))
 
-import adapters  # noqa: E402
 import agent_session  # noqa: E402
 import basebranch  # noqa: E402
 import outputs  # noqa: E402
@@ -75,11 +94,20 @@ VERDICT_FILE = "verdict.txt"
 VERDICT_MAX_BYTES = 4096
 BASE_MAX_BYTES = 256 * 1024
 REASON_MAX = 300
-LOG_SUBPATH = (".local", "state", "cfgms", "protected-judge.log")
-SEAM_LOG_ENV = "CFGMS_TEST_PROTECTED_JUDGE_LOG"
+LOG_NAME = "protected-judge.log"
+VERDICTS_NAME = "protected-judge-verdicts"
 SEAM_TIMEOUT_ENV = "CFGMS_TEST_PROTECTED_JUDGE_TIMEOUT_SECS"
 APPROVE = "JUDGE_APPROVE"
 REJECT_PREFIX = "JUDGE_REJECT:"
+
+#: Paths (fnmatch patterns) that the judge may never approve: a section that
+#: lists one is rejected before any judge starts. Empty until the founder
+#: decides the list; `approve-protected` stays the person's override.
+NEVER_APPROVE = ()
+
+_WRAPPER_TAG = re.compile(r"<(\s*/?\s*context-file)", re.IGNORECASE)
+
+JudgeState = collections.namedtuple("JudgeState", "log verdicts seam")
 
 
 def _load(name, file):
@@ -101,26 +129,33 @@ def in_container():
     return os.path.exists("/.dockerenv") or os.path.exists("/run/.containerenv")
 
 
-def seam_on(env):
-    return env.get(PA.SEAM_FLAG) == "1"
-
-
-def log_path(env=None):
-    """(path, seam) of the verdict log: the seam file only with
-    CFGMS_TEST_SEAMS=1."""
-    env = os.environ if env is None else env
-    seam = env.get(SEAM_LOG_ENV) or ""
-    if seam_on(env) and seam:
-        return seam, True
-    return os.path.join(PA.host_home(), *LOG_SUBPATH), False
+def judge_state(env=None):
+    """Where the verdict log and the verdicts live: beside the approval
+    records, and moved only by the approval-record seam."""
+    directory, seam = PA.approval_dir(os.environ if env is None else env)
+    parent = os.path.dirname(os.path.normpath(directory))
+    return JudgeState(os.path.join(parent, LOG_NAME), os.path.join(parent, VERDICTS_NAME), seam)
 
 
 def timeout_min(env=None):
     env = os.environ if env is None else env
     secs = env.get(SEAM_TIMEOUT_ENV) or ""
-    if seam_on(env) and secs:
+    if judge_state(env).seam and secs.isdigit():
         return max(1, int(secs)) / 60
     return TIMEOUT_MIN
+
+
+def denied_paths(paths, deny=None):
+    """The paths of `paths` that match a pattern of the deny list."""
+    deny = NEVER_APPROVE if deny is None else deny
+    return [p for p in paths if any(fnmatch.fnmatchcase(p, d) for d in deny)]
+
+
+def escape_wrapper(text):
+    """`text` with the `<` of every context-file tag (any case, any spacing
+    around the slash) written `&lt;`: the same rule as the entrypoint's
+    fsa_escape_wrapper, applied on the host too so it holds for any image."""
+    return _WRAPPER_TAG.sub(r"&lt;\1", text)
 
 
 def one_line(text):
@@ -129,10 +164,14 @@ def one_line(text):
     return s[:REASON_MAX]
 
 
-def append_log(entry, env=None):
+def _now():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def append_log(entry):
     """Append one JSON line to the verdict log (mode 600, never through a
     link). Returns an error text, or None."""
-    path, _ = log_path(env)
+    path = judge_state().log
     try:
         os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
         fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NOCTTY,
@@ -152,11 +191,62 @@ def append_log(entry, env=None):
     return None
 
 
+# --- one run per section hash -----------------------------------------------
+
+def _verdict_name(repo, issue, sha):
+    return f"{repo.replace('/', '__')}-{issue}-{sha}.json"
+
+
+class AlreadyJudged(Exception):
+    pass
+
+
+def claim(repo, issue, sha):
+    """Claim the section hash before the judge starts: create its verdict
+    file exclusively (directory mode 700, file mode 600, no link followed).
+    Raises AlreadyJudged with the stored verdict when the file exists, and
+    Rejected when the directory cannot be trusted."""
+    d = judge_state().verdicts
+    try:
+        PA._ensure_dir(d)                          # real dir of this user, mode 700
+    except (PA.ApprovalError, OSError) as exc:
+        raise Rejected(f"the verdict directory cannot be used ({safe(exc)})")
+    name = _verdict_name(repo, issue, sha)
+    try:
+        dfd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as exc:
+        raise Rejected(f"the verdict directory cannot be opened ({type(exc).__name__})")
+    try:
+        try:
+            fd = os.open(name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600,
+                         dir_fd=dfd)
+        except FileExistsError:
+            text, _ = outputs.read_nofollow(d, name, 64 * 1024)
+            try:
+                prior = json.loads(text or "")
+            except ValueError:
+                prior = {}
+            raise AlreadyJudged(prior.get("verdict") if isinstance(prior, dict) else None)
+        except OSError as exc:
+            raise Rejected(f"the verdict file cannot be made ({type(exc).__name__})")
+        with os.fdopen(fd, "w") as fh:
+            json.dump({"issue": issue, "repo": repo, "sha256": sha, "verdict": "started",
+                       "at": _now()}, fh)
+    finally:
+        os.close(dfd)
+
+
+def store_verdict(repo, issue, sha, verdict_word, reason):
+    safefs.write_file(judge_state().verdicts, _verdict_name(repo, issue, sha), json.dumps(
+        {"issue": issue, "repo": repo, "sha256": sha, "verdict": verdict_word,
+         "reason": reason, "at": _now()}) + "\n")
+
+
 # --- input ------------------------------------------------------------------
 
 def check_body(body):
     """(paths, sha256) of the section of `body`, checked with the rules of
-    `protected-approval.py write`. Raises Rejected."""
+    `protected-approval.py write`, then the deny list. Raises Rejected."""
     sp = PACLI._strict()
     if sp.has_control(body):
         raise Rejected("the body has a NUL or another control character")
@@ -166,6 +256,10 @@ def check_body(body):
     h = PACLI._hash(body)
     if h is None:
         raise Rejected("the body has no `## Protected Paths` section")
+    denied = denied_paths(paths)
+    if denied:
+        raise Rejected("the judge may never approve: " + ", ".join(safe(p) for p in denied)
+                       + " (a person can, with approve-protected)")
     return paths, h
 
 
@@ -201,12 +295,18 @@ def base_content(repo, branch, path):
     return text
 
 
-def build_context(ctx, raw_body, paths, repo, branch):
-    """body.md is the checked copy byte for byte."""
-    safefs.write_file(ctx, "body.md", raw_body)
+def base_contents(repo, branch, paths):
+    """Every base file, read before the hash is claimed (a read failure is
+    not a verdict). Raises Rejected."""
+    return [base_content(repo, branch, p) for p in paths]
+
+
+def build_context(ctx, body, paths, bases):
+    """body.md is the checked copy, with only the wrapper tags escaped."""
+    safefs.write_file(ctx, "body.md", escape_wrapper(body).encode("utf-8", "surrogateescape"))
     safefs.write_file(ctx, "paths.txt", "".join(p + "\n" for p in paths))
-    for k, p in enumerate(paths, 1):
-        safefs.write_file(ctx, f"base-{k}.txt", base_content(repo, branch, p))
+    for k, text in enumerate(bases, 1):
+        safefs.write_file(ctx, f"base-{k}.txt", escape_wrapper(text))
 
 
 # --- the judge --------------------------------------------------------------
@@ -229,7 +329,7 @@ def launch(issue, root, branch):
         workspace=os.path.join(root, "workspace"), context_dir=os.path.join(root, "context"),
         out_dir=os.path.join(root, "out"), session_dir=sdir, trust=trust, model=model,
         effort=effort, target_labels=[f"issue={issue}"], cred_args=cred_args,
-        base_branch=branch)
+        base_branch=branch, go_caches=False)
     try:
         gh_token = svc.gh.token()
     except Exception:
@@ -273,6 +373,33 @@ def rejected(issue, reason):
     return 1
 
 
+def judge_and_record(repo, issue, root, branch, judged):
+    """(reason or None, writer lines). The hash is claimed already."""
+    try:
+        res = launch(issue, root, branch)
+    except agent_session.CredentialLeak as exc:
+        res = {"launch_failed": True, "error": f"credential check: {exc}"}
+    except Exception as exc:                     # every failure is a reject
+        res = {"launch_failed": True, "error": type(exc).__name__}
+    reason = verdict(res, os.path.join(root, "out"))
+    if reason is not None:
+        return reason, []
+    try:
+        fresh = read_live_body(repo, issue, os.path.join(root, "live-body.md"))
+        rc, w_out = write_record(repo, issue, fresh, judged)
+    except Rejected as exc:
+        return str(exc), []
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        return f"the record could not be written ({type(exc).__name__})", []
+    if rc == 0:
+        return None, [ln for ln in w_out.splitlines()
+                      if ln.startswith(("APPROVED:", "APPROVAL_RECORD:", "TEST SEAM:"))]
+    print(w_out.rstrip("\n"))
+    if rc == 5:
+        return "hash_mismatch: the section changed while the judge ran; nothing was approved", []
+    return f"the approval record could not be written (exit {rc})", []
+
+
 def cmd_run(repo, issue, body_file):
     if PACLI.autonomous():
         print("refused: CFGMS_AUTONOMOUS is set (autonomous agents do not judge Protected Paths)")
@@ -282,61 +409,46 @@ def cmd_run(repo, issue, body_file):
               "reaches the host. Run protected-judge on the host that runs the owner.")
         return 6
     with open(body_file, "rb") as fh:
-        raw = fh.read()
-    body = raw.decode("utf-8", "surrogateescape")          # as protected-approval.py reads it
+        body = fh.read().decode("utf-8", "surrogateescape")   # as protected-approval.py reads it
+    branch = basebranch.name()
     try:
         paths, judged = check_body(body)
+        bases = base_contents(repo, branch, paths)
+        claim(repo, issue, judged)
     except Rejected as exc:
         return rejected(issue, exc)
-    branch = basebranch.name()
+    except AlreadyJudged as exc:
+        print(f"PROTECTED_JUDGE_REFUSED:#{issue}:already judged ({safe(exc.args[0] or 'unknown')}) "
+              f"for section {judged}: one judge run per section; a changed section is a new "
+              f"hash. A person can override with approve-protected {issue} <sha256>")
+        return 1
     root = tempfile.mkdtemp(prefix=f"cfgms-protected-judge-{issue}-")
     try:
         for d in ("workspace", "context", "out"):
             os.mkdir(os.path.join(root, d), 0o700)
-        try:
-            build_context(os.path.join(root, "context"), raw, paths, repo, branch)
-        except Rejected as exc:
-            return rejected(issue, exc)
-        try:
-            res = launch(issue, root, branch)
-        except agent_session.CredentialLeak as exc:
-            res = {"launch_failed": True, "error": f"credential check: {exc}"}
-        except Exception as exc:                     # every failure is a reject
-            res = {"launch_failed": True, "error": type(exc).__name__}
-        reason = verdict(res, os.path.join(root, "out"))
-        lines = []
-        if reason is None:
-            try:
-                fresh = read_live_body(repo, issue, os.path.join(root, "live-body.md"))
-                rc, w_out = write_record(repo, issue, fresh, judged)
-            except Rejected as exc:
-                rc, w_out, reason = None, "", str(exc)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                rc, w_out, reason = None, "", f"the record could not be written ({type(exc).__name__})"
-            if rc == 0:
-                lines = [ln for ln in w_out.splitlines()
-                         if ln.startswith(("APPROVED:", "APPROVAL_RECORD:", "TEST SEAM:"))]
-            elif rc == 5:
-                print(w_out.rstrip("\n"))
-                reason = "hash_mismatch: the section changed while the judge ran; nothing was approved"
-            elif rc is not None:
-                print(w_out.rstrip("\n"))
-                reason = f"the approval record could not be written (exit {rc})"
-        entry = {"issue": issue, "repo": repo, "paths": paths, "sha256": judged,
-                 "verdict": "approved" if reason is None else "rejected",
-                 "reason": "" if reason is None else one_line(reason),
-                 "at": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}
-        log_err = append_log(entry)
-        if log_err:
-            print(f"WARNING: {safe(log_err)}")
-        if reason is not None:
-            return rejected(issue, reason)
-        print(f"PROTECTED_JUDGED:#{issue}:approved:{judged}")
-        for ln in lines:
-            print(ln)
-        return 0
+        build_context(os.path.join(root, "context"), body, paths, bases)
+        reason, lines = judge_and_record(repo, issue, root, branch, judged)
+    except Exception as exc:                         # the hash is claimed: record a reject
+        reason, lines = f"the judge run failed ({type(exc).__name__})", []
     finally:
         safefs.remove_tree(root)
+    word = "approved" if reason is None else "rejected"
+    short = "" if reason is None else one_line(reason)
+    try:
+        store_verdict(repo, issue, judged, word, short)
+    except OSError as exc:
+        print(f"WARNING: the verdict could not be stored ({type(exc).__name__}); "
+              "the claim still blocks a second run")
+    log_err = append_log({"issue": issue, "repo": repo, "paths": paths, "sha256": judged,
+                          "verdict": word, "reason": short, "at": _now()})
+    if log_err:
+        print(f"WARNING: {safe(log_err)}")
+    if reason is not None:
+        return rejected(issue, reason)
+    print(f"PROTECTED_JUDGED:#{issue}:approved:{judged}")
+    for ln in lines:
+        print(ln)
+    return 0
 
 
 def main(argv):

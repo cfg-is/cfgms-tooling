@@ -423,16 +423,32 @@ person, as a manual override) approved it on the host:
     record written there never reaches the host). It reads the live body
     with `gh` into a private copy and checks it with the `approve-protected`
     rules (no control character, exact ASCII paths); a failure prints
-    `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts nothing.
+    `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts nothing. A path on
+    the deny list (`NEVER_APPROVE` in `scripts/lib/protected-judge.py`,
+    empty today) is rejected the same way.
+  - One judge run per section hash. Before the judge starts, the run claims
+    the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
+    made exclusively, mode 600) and stores the verdict there. A second run
+    for the same hash, whatever the first verdict was, prints
+    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing, so
+    the author cannot ask again until a judge approves. A changed section is
+    a new hash. `approve-protected` stays the person's override.
   - It starts one new judge session with the FSM agent-session launcher
     (`scripts/fsm/agent_session.py`, container
     `cfg-agent-protected-judge-<n>`, 15-minute timeout, no GitHub
-    credential) and the fixed prompt
+    credential, no Go caches) and the fixed prompt
     `devcontainer/fsm/prompts/protected-judge.md`. The judge gets an empty
     workspace and a context directory with only `body.md`, `paths.txt` and
     one `base-<k>.txt` per path (the path's content on the base branch, or
-    `ABSENT ON <branch>`). Nothing comes from the caller's prompt,
-    environment or session. Logic: `scripts/lib/protected-judge.py`.
+    `ABSENT ON <branch>`). In each file the `<` of a context-file tag is
+    written `&lt;` (on the host, and again by the entrypoint for every
+    session kind), so the issue body cannot close or forge the wrapper
+    around it. Nothing comes from the caller's prompt, environment or
+    session. Logic: `scripts/lib/protected-judge.py`.
+  - The judge session is read-only: no `--dangerously-skip-permissions`;
+    its only tool is Read under `/fsm/context`, with `--permission-mode
+    dontAsk` and no MCP server. Its final answer is the verdict, which the
+    entrypoint writes to `out/verdict.txt`.
   - Only the regular file `out/verdict.txt` whose whole content is
     `JUDGE_APPROVE` (an optional trailing newline) from a session that
     exited 0 is an approve. Then it reads the body again and runs the
@@ -443,7 +459,10 @@ person, as a manual override) approved it on the host:
     `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1).
   - Every judged run appends one JSON line (`issue`, `repo`, `paths`,
     `sha256`, `verdict`, `reason`, `at`) to
-    `~/.local/state/cfgms/protected-judge.log` (mode 600).
+    `~/.local/state/cfgms/protected-judge.log` (mode 600). The log and the
+    verdicts sit beside the approval directory and have no seam of their
+    own: only the approval-record test seam moves them, together with the
+    records.
 - Approval record. GitHub cannot show who wrote a section (agents and the
   founder use one account, and `edit-body`, `append-section`,
   `create-story`, `create-epic`, `materialize-issue` and `project-queue.sh`

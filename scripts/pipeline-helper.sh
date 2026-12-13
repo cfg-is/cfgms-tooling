@@ -113,6 +113,10 @@ Protected-path filing and approval:
                                                  PROTECTED_JUDGED:#<n>:rejected:<reason> (exit 1). Every verdict
                                                  is appended to ~/.local/state/cfgms/protected-judge.log for a
                                                  person to review (and revert). Refused inside a container.
+                                                 One judge run per section hash: a second run for a hash
+                                                 that has a verdict prints PROTECTED_JUDGE_REFUSED:#<n>:
+                                                 already judged ... and starts nothing. The judge session
+                                                 is read-only (Read under /fsm/context only).
   approve-protected <issue_num> <sha256>         A person's manual override (NEVER allow by a settings rule):
                                                  reads the live `## Protected Paths` section with gh, checks it
                                                  with the file-fix-protected rules (exact ASCII paths, no control

@@ -26,6 +26,7 @@ set -euo pipefail
 # --- Fixed locations (not taken from the environment) -----------------------
 FSA_WORKSPACE=/workspace
 FSA_CONTEXT_DIR=/fsm/context
+FSA_OUT_DIR=/fsm/out
 FSA_PROMPT_DIR=/usr/local/share/cfgms-agent/fsm/prompts
 FSA_RESOLV_CONF=/etc/resolv.conf
 FSA_SESSIONS_MOUNT=/agent-sessions
@@ -108,6 +109,28 @@ elif isinstance(item, str) and re.fullmatch(r"[A-Za-z0-9]{1,12}", item):
 PY
 }
 
+# fsa_escape_wrapper -- stdin to stdout with every `<context-file` and
+# `</context-file` (any case, any spacing around the slash) made
+# `&lt;context-file` / `&lt;/context-file`, so a context file cannot close
+# its own wrapper or open a forged one. The text stays; only the tag breaks.
+fsa_escape_wrapper() {
+    sed -E 's#<([[:space:]]*/?[[:space:]]*[Cc][Oo][Nn][Tt][Ee][Xx][Tt]-[Ff][Ii][Ll][Ee])#\&lt;\1#g'
+}
+
+# fsa_session_args <template> -- the claude permission and tool flags, one per
+# line. The protected judge (Issue #179) gets Read under /fsm/context only, no
+# shell, no write, no MCP, and anything else is denied without a prompt; its
+# final answer is the verdict, which this entrypoint writes to
+# /fsm/out/verdict.txt. Build sessions keep --dangerously-skip-permissions.
+fsa_session_args() {
+    if [[ "$1" == "${FSA_PROMPT_DIR}/protected-judge.md" ]]; then
+        printf '%s\n' --tools Read --allowedTools "Read(//fsm/context/**)" \
+            --permission-mode dontAsk --strict-mcp-config --disable-slash-commands
+    else
+        printf '%s\n' --dangerously-skip-permissions
+    fi
+}
+
 # fsa_render_prompt <template> <context_dir>
 # Prints the session prompt: the kind template, the shared rules (common.md
 # next to the template), then the context files -- inlined while they fit the
@@ -121,7 +144,8 @@ fsa_render_prompt() {
     [[ -n "$ref" ]] || ref="Issue #<issue number> or Item #<item id> from ${FSA_CONTEXT_DIR}/session.json"
 
     out=$(cat "$template")
-    if [[ -f "$common" ]]; then
+    # The judge is not a build session: the build rules are not its rules.
+    if [[ -f "$common" && "$(basename "$template")" != "protected-judge.md" ]]; then
         out+=$'\n\n'"$(cat "$common")"
     fi
     shopt -u patsub_replacement 2>/dev/null || true
@@ -165,7 +189,7 @@ fsa_render_prompt() {
             out+=$'\n'"- ${FSA_CONTEXT_DIR}/${base} (${size} bytes): not inlined -- read it with the Read tool."$'\n'
             continue
         fi
-        body=$(cat "$f")
+        body=$(fsa_escape_wrapper < "$f")
         out+=$'\n'"<context-file path=\"${FSA_CONTEXT_DIR}/${base}\">"$'\n'"${body}"$'\n'"</context-file>"$'\n'
     done
     printf '%s\n' "$out"
@@ -305,4 +329,10 @@ export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
 # --- 5. One session; its exit code is the container's ------------------------
 cd "$FSA_WORKSPACE"
 echo "Starting Claude session (kind=${CFGMS_FSM_KIND:-?}, seq=${CFGMS_FSM_SEQ:-?}, model=${model}, effort=${CFGMS_FSM_EFFORT:-default})..."
-exec claude --dangerously-skip-permissions --model "$model" "${effort_args[@]}" -p "$prompt"
+mapfile -t session_args < <(fsa_session_args "$template")
+if [[ "$template" == "${FSA_PROMPT_DIR}/protected-judge.md" ]]; then
+    # The judge has no write tool: its final answer is the verdict file.
+    exec claude "${session_args[@]}" --model "$model" "${effort_args[@]}" -p "$prompt" \
+        > "${FSA_OUT_DIR}/verdict.txt"
+fi
+exec claude "${session_args[@]}" --model "$model" "${effort_args[@]}" -p "$prompt"

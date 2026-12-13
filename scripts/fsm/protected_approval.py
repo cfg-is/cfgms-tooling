@@ -40,7 +40,8 @@ Writers
     prompt, input only as data, no GitHub credential) judges the live
     section; on its approve the record is written with the hash of the
     section the judge saw, so a section that changed meanwhile is not
-    approved. Every verdict goes to `~/.local/state/cfgms/protected-judge.log`.
+    approved. One judge run per section hash; every verdict goes to
+    `~/.local/state/cfgms/protected-judge.log`.
     `pipeline-helper.sh approve-protected <n> <sha256>`: a person's manual
     override (no settings allow rule may cover it; a person answers a
     prompt). `protected-status <n>` prints the hash with the paths, so a
