@@ -103,10 +103,16 @@ SCOPE_PATH_EXTENSIONS = (
     "go", "md", "proto", "sh", "yaml", "yml", "json", "toml", "ts", "tsx",
     "ps1", "wxs", "py", "mod", "sum", "sql", "txt", "js", "mjs", "cjs", "jsx",
 )
-#: Longest first: a regex alternation takes the first branch that matches, and
-#: BARE_PATH_RE has no right-hand boundary, so with `ts` before `tsx` a bare
-#: `web/src/App.tsx` was captured as `web/src/App.ts` (and `jsx` as `js`).
+#: Longest first, so the longer of two listed extensions wins (`tsx` over `ts`).
+#: BARE_PATH_RE also carries a right-hand boundary (_SCOPE_EXT_END); together
+#: they stop a bare path being cut at a listed prefix of its real extension.
 _SCOPE_EXT_ALTERNATION = "|".join(sorted(SCOPE_PATH_EXTENSIONS, key=len, reverse=True))
+#: The extension must end the path: no further name character, and no `.`
+#: that starts another extension. Without it, unlisted extensions that start
+#: with a listed one were cut short: `x.jsp` -> `x.js`, `x.js.map` -> `x.js`,
+#: `x.jsonc` -> `x.json`, `x.mdx` -> `x.md`, `x.pyi` -> `x.py`,
+#: `x.sqlite` -> `x.sql`. A sentence-ending `.` is still allowed.
+_SCOPE_EXT_END = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
 BACKTICK_PATH_RE = re.compile(
     r"`((?:[^`\n]+\.(?:" + _SCOPE_EXT_ALTERNATION + r"))"
     r"|(?:[a-zA-Z0-9_./-]*/)?(?:Makefile|Dockerfile(?:\.[\w-]+)?|\.nancy-ignore))`"
@@ -114,6 +120,7 @@ BACKTICK_PATH_RE = re.compile(
 BARE_PATH_RE = re.compile(
     r"(?:^|[\s(\[])"
     r"([a-zA-Z0-9_./-]+/[a-zA-Z0-9_./-]+\.(?:" + _SCOPE_EXT_ALTERNATION + r"))"
+    + _SCOPE_EXT_END
 )
 #: A path may be written with the line it refers to (`handlers.go:114`, or a
 #: `:114-126` range). Both PATH regexes above end at the extension, so the colon
