@@ -65,6 +65,39 @@
 #                                   the owner-note header (author orc). notes-sync saves it.
 #                                   FLAKE_NOTE:epic-<N>:<RUN_ID>:<path> (exit 0),
 #                                   FLAKE_NOTE_REFUSED:epic-<N>:<why> (exit 2 usage, 3 refused)
+#   wake <RUN_ID> --slice <N> --note-file <PATH>
+#                                   Orc asks for one owner turn in a live epic run about a note it
+#                                   wrote. PATH: <memory_dir>/areas/<area>/epics/<epic>/orc-*.md (the
+#                                   run's memory_dir and epic, run.json), a regular file, no link in
+#                                   any part, relative path at most 200 characters of [A-Za-z0-9._/-]
+#                                   with no `..`, at most 16 KiB UTF-8 with no control characters.
+#                                   Asynchronous: it writes one request (slice, the slice's round,
+#                                   path, SHA-256) into <run dir>/wake-requests/ and prints
+#                                   FSM_WAKE_QUEUED:<RUN_ID>:<N> (exit 0); the result is a line in
+#                                   the run's supervisor.log. FSM_WAKE_REFUSED:<RUN_ID>:
+#                                   invalid_run_id | unknown_run | not_epic | not_live:<status> |
+#                                   lease_not_held | invalid_slice | unknown_slice | no_memory_dir |
+#                                   note_not_in_memory | note_path_invalid | note_not_in_epic_folder |
+#                                   note_too_large | note_not_text | note_empty | note_not_a_file |
+#                                   note_has_control_characters | note_unreadable (exit 3; 2 usage).
+#                                   The supervisor delivers it while slice N is NEEDS_OWNER in the
+#                                   recorded round, at most 2 times per slice and round
+#                                   (ORC_WAKE_LIMIT), when the note still has the same SHA-256 and
+#                                   holds no credential value: it copies the note to
+#                                   /fsm/context/orc-notes/<sha256>.md (read-only for the owner) and
+#                                   queues the event "slice <N> round <R> (pull request #<PR>): orc
+#                                   wrote a note for you. Read /fsm/context/orc-notes/<sha256>.md.";
+#                                   FSM_WAKE_DELIVERED:<RUN_ID>:<N>. An open owner turn gets it in the
+#                                   next turn. Else FSM_WAKE_DROPPED:<RUN_ID>:<N>:slice_not_waiting |
+#                                   round_changed | orc_wake_limit | note_changed |
+#                                   note_secret_detected | note_not_in_epic_folder | bad_request |
+#                                   not_removable | internal_error (the delivery failed; no wake
+#                                   spent) | stale_at_start (written before the current supervisor
+#                                   took the run lock) | run_ended (the run ended, got a signal or
+#                                   was abandoned). At most one result line per request; README
+#                                   lists the signal windows that leave none. A wake sent while a
+#                                   resumed run restores is handled when its owner loop starts. A
+#                                   wake changes no slice state, round or wake budget.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -972,6 +1005,9 @@ FSM_DIR="$(cd "$(dirname "$0")" && pwd)/fsm"
 FSM_SUPERVISOR="${CFGMS_TEST_FSM_SUPERVISOR:-${FSM_DIR}/supervisor.py}"
 FSM_RUNINDEX="${FSM_DIR}/runindex.py"
 FSM_RETRY="${FSM_DIR}/retry_rule.py"
+FSM_WAKE="${FSM_DIR}/wake.py"
+# A run id (state.py _RUN_ID_RE): dispatch resume and wake.
+FSM_RUN_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 FSM_RUNS_BASE="${CFGMS_FSM_RUNS_DIR:-${HOME}/.cache/cfgms-fsm-runs}"
 FSM_LAUNCH_WAIT_SECS="${CFGMS_FSM_LAUNCH_WAIT_SECS:-120}"
 FSM_PREPARE_WAIT_SECS="${CFGMS_FSM_PREPARE_WAIT_SECS:-600}"
@@ -1326,6 +1362,16 @@ _lease_holder_state() {
   esac
 }
 
+# _fsm_run_fields <runindex.py show JSON> <key>...
+#   The values of the keys, tab separated, `-` for an empty or missing one.
+_fsm_run_fields() {
+  local info="$1"
+  shift
+  printf '%s' "$info" | python3 -c "import json,sys
+d = json.load(sys.stdin)
+print('\t'.join(str(d.get(k) or '-') for k in sys.argv[1:]))" "$@"
+}
+
 # _fsm_resume <run_id>
 #   Resume a crashed run (not finished, run lock free). The PREPARE gates are
 #   re-run first and nothing starts until all pass:
@@ -1340,11 +1386,9 @@ _lease_holder_state() {
 #   A lease acquired here is released again if the resume fails.
 _fsm_resume() {
   local run_id="$1" info status lease_key mode issue pr item holder pid i why frc acquired="" item_status ttl renewed
-  [[ "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "FSM_RESUME_REFUSED:${run_id}:invalid_run_id"; return 3; }
+  [[ "$run_id" =~ $FSM_RUN_ID_RE ]] || { echo "FSM_RESUME_REFUSED:${run_id}:invalid_run_id"; return 3; }
   info=$(python3 "$FSM_RUNINDEX" show "$run_id" 2>/dev/null) || { echo "FSM_RESUME_REFUSED:${run_id}:unknown_run"; return 3; }
-  IFS=$'\t' read -r status lease_key mode issue pr item <<< "$(printf '%s' "$info" | python3 -c "import json,sys
-d = json.load(sys.stdin)
-print('\t'.join(str(d.get(k) or '-') for k in ('status', 'lease_key', 'mode', 'issue', 'pr', 'item_id')))")"
+  IFS=$'\t' read -r status lease_key mode issue pr item <<< "$(_fsm_run_fields "$info" status lease_key mode issue pr item_id)"
   [[ "$lease_key" == "-" ]] && lease_key=""
   [[ "$issue" == "-" ]] && issue=""
   [[ "$pr" == "-" ]] && pr=""
@@ -3022,6 +3066,40 @@ except OSError as e:
     CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" flake-note --epic "$fl_epic" \
       "--run=${fl_run}" "--file=${fl_file}" "--scratch=${REPO_ROOT}/.pipeline-scratch/orc" \
       "--memory=${fl_memory}"
+    ;;
+
+  wake)
+    # Usage: po-act.sh wake <RUN_ID> --slice <N> --note-file <PATH>
+    # Orc starts one owner turn in a live epic run: an event that points the
+    # owner at a note below the run's memory folder (fsm/wake.py; cfgms-tooling #170).
+    wk_run="${1:-}"
+    shift || true
+    wk_slice="" wk_note=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --slice|--note-file)
+          [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
+          [[ "$1" == --slice ]] && wk_slice="$2" || wk_note="$2"
+          shift 2 ;;
+        *) echo "ERROR: wake <RUN_ID> --slice <N> --note-file <PATH>: unknown argument"; exit 2 ;;
+      esac
+    done
+    [[ -n "$wk_note" ]] || { echo "ERROR: wake needs --note-file <PATH>"; exit 2; }
+    if [[ ! "$wk_run" =~ $FSM_RUN_ID_RE ]]; then
+      echo "FSM_WAKE_REFUSED:$(printf '%s' "$wk_run" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-128):invalid_run_id"
+      exit 3
+    fi
+    wk_info=$(python3 "$FSM_RUNINDEX" show "$wk_run" 2>/dev/null) || { echo "FSM_WAKE_REFUSED:${wk_run}:unknown_run"; exit 3; }
+    IFS=$'\t' read -r wk_status wk_mode wk_lease <<< "$(_fsm_run_fields "$wk_info" status mode lease_key)"
+    [[ "$wk_mode" == "epic" ]] || { echo "FSM_WAKE_REFUSED:${wk_run}:not_epic"; exit 3; }
+    [[ "$wk_status" == "live" ]] || { echo "FSM_WAKE_REFUSED:${wk_run}:not_live:${wk_status}"; exit 3; }
+    if [[ "$wk_lease" == "-" || "$(_lease_holder_state "$wk_lease")" != "me" ]]; then
+      echo "FSM_WAKE_REFUSED:${wk_run}:lease_not_held"
+      exit 3
+    fi
+    [[ "$wk_note" == /* ]] || wk_note="$(pwd)/${wk_note}"
+    python3 "$FSM_WAKE" request --run-id "$wk_run" --run-dir "${FSM_RUNS_BASE}/${wk_run}" \
+      "--slice=${wk_slice}" "--note-file=${wk_note}"
     ;;
 
   block)

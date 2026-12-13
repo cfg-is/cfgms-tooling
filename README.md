@@ -784,6 +784,91 @@ the host under `~/.cache/cfgms-validator/logs/`.
 
 See `scripts/fsm/DESIGN.md` §7.1.
 
+## Waking a live owner: po-act.sh wake
+
+An owner cannot read failed CI logs from its container. Orc can, and writes
+what it found as a note in the epic's own folder of the memory clone,
+`<memory_dir>/areas/<area>/epics/<epic>/orc-*.md`. Then:
+
+```bash
+./.claude/tooling/scripts/po-act.sh wake <RUN_ID> --slice <N> --note-file <path>
+```
+
+asks the supervisor for one owner turn about the note. The command is
+asynchronous: it only queues a request. The result is a line in the run's
+`logs/supervisor.log`: `FSM_WAKE_DELIVERED` or `FSM_WAKE_DROPPED`.
+
+- `po-act.sh` checks the run and the note, then writes one request file
+  (slice, the slice's round from its `status.json`, the note's path relative
+  to the memory folder, its SHA-256) into `<run dir>/wake-requests/`, outside
+  the folders the owner container mounts: `FSM_WAKE_QUEUED:<RUN_ID>:<N>`
+  (exit 0).
+- It refuses with one `FSM_WAKE_REFUSED:<RUN_ID>:<reason>` line (exit 3, no
+  request written): `invalid_run_id`, `unknown_run`, `not_epic`,
+  `not_live:<status>`, `lease_not_held` (this host does not hold the run's
+  lease), `invalid_slice`, `unknown_slice` (no status.json for the slice),
+  `no_memory_dir` (run.json has no memory_dir or epic), `note_not_in_memory`
+  (not a regular file below the run's `memory_dir`, or a symlink in any
+  part), `note_path_invalid` (longer than 200 characters, a character outside
+  `[A-Za-z0-9._/-]`, a `..` part, or a base name that is not `orc-*.md`),
+  `note_not_in_epic_folder` (not directly in `areas/<area>/epics/<epic>/`),
+  and the note reasons of `retry_rule._read_bounded` (`note_too_large` above
+  16 KiB, `note_not_text`, `note_empty`, `note_not_a_file` (for example a
+  FIFO), `note_has_control_characters`, `note_unreadable`).
+- The supervisor takes the request in its owner loop and removes it. It
+  delivers it when the slice is in `NEEDS_OWNER` in the round the request
+  recorded, fewer than 2 orc wakes (`ORC_WAKE_LIMIT`) reached that slice in
+  that round, the note still has the same SHA-256, and the run's secret scan
+  finds nothing in it. It copies the checked bytes to
+  `<run dir>/context/orc-notes/<sha256>.md`, which the owner has read-only at
+  `/fsm/context/orc-notes/`, and queues the event "slice N round R (pull
+  request #P): orc wrote a note for you. Read
+  /fsm/context/orc-notes/<sha256>.md.". Every owner container mounts the
+  memory clone read-write, so the owner is pointed at the copy, not at the
+  memory file. The event holds only numbers and the SHA-256, never note text.
+  An owner turn that is open gets the event in its next turn.
+- Else it drops it: `FSM_WAKE_DROPPED:<RUN_ID>:<N>:<reason>` with
+  `slice_not_waiting`, `round_changed`, `orc_wake_limit`, `note_changed`,
+  `note_secret_detected` (the finding is not logged),
+  `note_not_in_epic_folder`, `bad_request` (a request file that is not well
+  formed; slice 0), `not_removable` (a request file that could not be
+  removed: recorded once, never read again), `internal_error` (an error
+  while delivering, for example a full disk; no wake is spent),
+  `stale_at_start` (a request written before the current supervisor took
+  the run lock, so meant for an earlier one) or `run_ended` (the run ended,
+  was stopped by a signal, or was abandoned). The line is on stdout and in
+  `supervisor.log`, and an `orc_wake_dropped` or `orc_wake` record is in
+  `state.jsonl`. The supervisor takes requests one at a time, so a request
+  it has not taken yet stays on disk if it stops; a log file it cannot write
+  does not stop the wake handling.
+- A signal (SIGTERM, SIGHUP, SIGINT) drops every request left with
+  `run_ended`, also when the run is resumed later: send the wake again
+  after the resume. `supervisor.py abandon` drops the requests left in an
+  abandoned run with `run_ended`.
+- Each request gets at most one result line (`FSM_WAKE_DELIVERED` or
+  `FSM_WAKE_DROPPED`). It gets exactly one, except in these known limits:
+  - A signal in the short window after the supervisor removes the request
+    file and before it starts to handle that request: that request gets no
+    line and no record.
+  - A signal in the short window after the supervisor marks the request as
+    answered and before the line is written: that request gets no line.
+  - A second signal while the supervisor drops the requests left after the
+    first: the request in hand can get no line; the rest stay on disk and
+    get a line at the next start (`stale_at_start`) or at an abandon
+    (`run_ended`).
+  - A kill that Python cannot catch (SIGKILL, a power loss): the request in
+    hand gets no line; the rest stay on disk as above.
+  - stdout cannot be written: the line is lost (it is then not written to
+    `supervisor.log` either). A `supervisor.log` that cannot be written
+    alone loses only that copy.
+  In each case the wake is delivered at most once. When orc finds no line
+  for a request, it can send the wake again.
+- A wake sent while a resumed run is still restoring (it is live, but its
+  owner loop has not started) is queued and handled when the loop starts.
+- A wake is counted only after its event is queued. The count is read back
+  from `state.jsonl` at a resume.
+- A wake changes no slice state, round, round budget or wake budget.
+
 ## Tests
 
 From a cfgms checkout:

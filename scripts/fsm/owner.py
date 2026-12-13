@@ -130,6 +130,8 @@ def next_step(f):
 # --- event texts ------------------------------------------------------------
 
 SLICES_DIR = "/fsm/context/slices"
+#: The delivered copies of orc's notes (epic.py wake_one, wake.NOTES_DIR).
+ORC_NOTES_DIR = "/fsm/context/orc-notes"
 
 _REASON_TEXT = {
     "validation": "the validator failed. Read {dir}/validate.log",
@@ -185,6 +187,19 @@ def base_moved_text(number, rnd, pr, base):
     return (f"slice {int(number)} round {int(rnd)}: {S.NEEDS_OWNER}{where}: its checks failed and "
             f"origin/{base} has moved since. Fetch origin/{base}, merge it, commit the merge, "
             f"and submit the slice again.")
+
+
+def orc_note_text(number, rnd, pr, sha256):
+    """The event line of an orc wake (wake.py, `po-act.sh wake`): orc wrote a
+    note for slice `number`, and the supervisor copied its checked bytes to
+    ORC_NOTES_DIR/<sha256>.md (read-only in the container). The note's text
+    is never part of the event."""
+    if not (isinstance(sha256, str) and len(sha256) == 64
+            and all(c in "0123456789abcdef" for c in sha256)):
+        raise ValueError("not a SHA-256")
+    where = f" (pull request #{int(pr)})" if pr else ""
+    return (f"slice {int(number)} round {int(rnd)}{where}: orc wrote a note for you. "
+            f"Read {ORC_NOTES_DIR}/{sha256}.md.")
 
 
 def given_up(s):
