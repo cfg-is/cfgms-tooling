@@ -101,9 +101,12 @@ FILE_CONFLICT_LINE_RE = re.compile(
 #: `files_parsed`).
 SCOPE_PATH_EXTENSIONS = (
     "go", "md", "proto", "sh", "yaml", "yml", "json", "toml", "ts", "tsx",
-    "ps1", "wxs", "py", "mod", "sum", "sql", "txt",
+    "ps1", "wxs", "py", "mod", "sum", "sql", "txt", "js", "mjs", "cjs", "jsx",
 )
-_SCOPE_EXT_ALTERNATION = "|".join(SCOPE_PATH_EXTENSIONS)
+#: Longest first: a regex alternation takes the first branch that matches, and
+#: BARE_PATH_RE has no right-hand boundary, so with `ts` before `tsx` a bare
+#: `web/src/App.tsx` was captured as `web/src/App.ts` (and `jsx` as `js`).
+_SCOPE_EXT_ALTERNATION = "|".join(sorted(SCOPE_PATH_EXTENSIONS, key=len, reverse=True))
 BACKTICK_PATH_RE = re.compile(
     r"`((?:[^`\n]+\.(?:" + _SCOPE_EXT_ALTERNATION + r"))"
     r"|(?:[a-zA-Z0-9_./-]*/)?(?:Makefile|Dockerfile(?:\.[\w-]+)?|\.nancy-ignore))`"
