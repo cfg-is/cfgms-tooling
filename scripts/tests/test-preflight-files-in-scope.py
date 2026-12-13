@@ -697,5 +697,53 @@ class TestTxtExtension(unittest.TestCase):
         )
 
 
+class TestJavaScriptExtensions(unittest.TestCase):
+    """`js` was absent from the extension alternation, so a body whose only
+    Files In Scope entry was a `.js` workflow file parsed as declaring no
+    files ("Files In Scope had content but no file paths detected")."""
+
+    def test_backticked_js_path_parses(self):
+        self.assertEqual(
+            scope("- `.claude/workflows/epic-completion-audit.js` — fix the audit.\n"),
+            [".claude/workflows/epic-completion-audit.js"],
+        )
+
+    def test_bare_js_path_parses(self):
+        self.assertEqual(
+            scope("- .claude/workflows/epic-completion-audit.js — fix the audit.\n"),
+            [".claude/workflows/epic-completion-audit.js"],
+        )
+
+    def test_js_path_with_trailing_line_reference_parses_to_same_path(self):
+        self.assertEqual(
+            scope("- `.claude/workflows/epic-completion-audit.js:40-52` — fix the audit.\n"),
+            [".claude/workflows/epic-completion-audit.js"],
+        )
+
+    def test_mjs_cjs_jsx_paths_parse(self):
+        self.assertEqual(
+            scope("- `web/scripts/build.mjs` — a\n- `web/scripts/legacy.cjs` — b\n- `web/src/App.jsx` — c\n"),
+            ["web/scripts/build.mjs", "web/scripts/legacy.cjs", "web/src/App.jsx"],
+        )
+
+    def test_js_only_body_is_not_reported_as_declaring_no_files(self):
+        parsed = PF.parse_story(story("- `.claude/workflows/epic-completion-audit.js` — fix the audit."))
+        self.assertEqual(parsed["files_parsed"], [".claude/workflows/epic-completion-audit.js"])
+
+    def test_bare_json_path_is_not_truncated_to_js(self):
+        self.assertEqual(scope("- web/package.json — bump\n"), ["web/package.json"])
+
+
+class TestLongerExtensionWins(unittest.TestCase):
+    """A bare path whose extension has a shorter listed prefix (`tsx`/`ts`,
+    `jsx`/`js`) keeps its full extension."""
+
+    def test_bare_tsx_path_is_not_truncated_to_ts(self):
+        self.assertEqual(scope("- web/src/App.tsx — x\n"), ["web/src/App.tsx"])
+
+    def test_bare_jsx_path_is_not_truncated_to_js(self):
+        self.assertEqual(scope("- web/src/App.jsx — x\n"), ["web/src/App.jsx"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
