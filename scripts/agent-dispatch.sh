@@ -3205,7 +3205,8 @@ Commands:
   cleanup-issue   <NUM>                     Remove container and clone for a specific issue
   cleanup-container <NAME>                  Remove container and associated clone by name
   cleanup-stale                             Remove containers/clones for closed, blocked, or failed stories,
-                                            exited validators and finished FSM run dirs (never an unfinished run's)
+                                            exited validators and finished FSM run dirs (never an unfinished run's),
+                                            and validator shared-cache generations idle past CFGMS_VALIDATOR_SHARED_KEEP_HOURS
   list-running                              List running agent containers
   capacity [--json] [--kind launch|review]  Resource admission gate: CAPACITY_OK:slots=<n> (rc0) / CAPACITY_FULL:<binding>:slots=0 (rc1);
                                             launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews and validators
@@ -6413,7 +6414,8 @@ for r in runs:
 ' 2>/dev/null || true)
     # Finished runs only (terminal_done recorded, lock free, idle past
     # CFGMS_FSM_RUN_RETENTION_HOURS), plus stale active-index entries, launch
-    # logs and per-session trust dirs of runs that are not in flight.
+    # logs and per-session trust dirs of runs that are not in flight, and the
+    # validator shared-cache generations idle past the keep time.
     while IFS= read -r gc_line; do
       [[ -z "$gc_line" ]] && continue
       echo "$gc_line"
