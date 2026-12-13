@@ -30,6 +30,7 @@ import fcntl
 import json
 import re
 import os
+import stat
 import threading
 import time
 from datetime import datetime, timezone
@@ -184,8 +185,8 @@ def shared_cache(image, now=None, root=None):
     with go-build, golangci-lint and staticcheck. A new day or a new image
     starts a new, empty generation (the "wiped daily and on image change"
     rule). Each use touches `.last-used`; any other generation not used for
-    SHARED_KEEP_HOURS is removed, so a run still on an older generation keeps
-    it. Never mounted into an agent container."""
+    SHARED_KEEP_HOURS is removed (`prune_shared`), so a run still on an older
+    generation keeps it. Never mounted into an agent container."""
     if not image:
         return None
     now = time.time() if now is None else now
@@ -200,16 +201,74 @@ def shared_cache(image, now=None, root=None):
     stamp = gen / ".last-used"
     stamp.write_text(str(int(now)))
     os.utime(stamp, (now, now))
-    for other in base.iterdir():
-        if other.name == gen.name or other.is_symlink() or not other.is_dir():
+    prune_shared(now=now, root=root, exclude=(gen.name,))
+    return gen
+
+
+def _tree_bytes(path):
+    """The bytes of the regular files under `path`, counted the way
+    safefs.remove_tree counts what it frees: no symlink is followed."""
+    total = 0
+    if os.path.islink(path):
+        return 0
+    for top, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(top, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+def prune_shared(now=None, root=None, exclude=(), dry_run=False):
+    """Remove the generations of `<root>/shared/` that no run has used for
+    SHARED_KEEP_HOURS. The one prune rule: `shared_cache` (each validator
+    start) and `runindex.gc` (cleanup-stale, every orc cycle) both call it.
+
+    An entry is a generation only when it is a real directory (a symlink or a
+    file is skipped and left alone). Its last use is the mtime of its
+    `.last-used` (not followed), else the folder's own lstat mtime. A
+    generation is removed with safefs.remove_tree (never follows a link) and
+    reported only when it is gone afterwards. A `shared/` that is missing or
+    is not a real directory (a symlink) prunes nothing.
+
+    Returns [(generation name, bytes freed)]. With `dry_run` nothing is
+    removed and the bytes are those a removal would free."""
+    now = time.time() if now is None else now
+    base = Path(root or validator_home()) / "shared"
+    try:
+        if not stat.S_ISDIR(os.lstat(base).st_mode):
+            return []
+        entries = sorted(os.scandir(base), key=lambda e: e.name)
+    except OSError:
+        return []
+    removed = []
+    for entry in entries:
+        if entry.name in exclude:
             continue
         try:
-            used = (other / ".last-used").stat().st_mtime
+            if not entry.is_dir(follow_symlinks=False):
+                continue
         except OSError:
-            used = other.lstat().st_mtime
+            continue
+        other = base / entry.name
+        try:
+            used = os.stat(other / ".last-used", follow_symlinks=False).st_mtime
+        except OSError:
+            try:
+                used = os.lstat(other).st_mtime
+            except OSError:
+                continue
         if now - used > SHARED_KEEP_HOURS * 3600:
-            safefs.remove_tree(other)
-    return gen
+            if dry_run:
+                removed.append((entry.name, _tree_bytes(other)))
+                continue
+            freed, _errors = safefs.remove_tree(other)
+            if not os.path.lexists(other):
+                removed.append((entry.name, freed))
+    return removed
 
 
 def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, base_branch):

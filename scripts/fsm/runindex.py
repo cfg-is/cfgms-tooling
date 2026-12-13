@@ -62,6 +62,7 @@ if str(HERE) not in sys.path:
 import retry_rule                    # noqa: E402
 import safefs                        # noqa: E402
 import state as statemod             # noqa: E402
+import validator                     # noqa: E402
 
 TERMINAL = ("REPORT", "NO_OP", "REFUSED", "FAILED")
 IN_FLIGHT = ("live", "hung", "starting")
@@ -434,7 +435,7 @@ RETAINED_RUN_DROP = ("R", "A", "validate", "cache", "scan", "tooling")
 
 
 def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=False, now=None,
-       trust_base=None):
+       trust_base=None, validator_root=None):
     """Remove only what belongs to finished runs. Returns output lines.
 
     - run dirs: `done` or `abandoned`, not locked, last activity older than
@@ -453,6 +454,10 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
     - FSM trust dirs (<trust base>/fsm/<container>-<seq>, the per-session
       .claude.json) older than the trust retention whose container is not an
       unfinished run's; review / interactive trust dirs are never touched
+    - validator shared-cache generations (<validator root>/shared/<gen>, the
+      root defaults to validator.validator_home()) no run has used for
+      CFGMS_VALIDATOR_SHARED_KEEP_HOURS, by the same rule a validator start
+      uses (validator.prune_shared): CLEANED:validator-shared:<gen>:<bytes>
     Nothing of a live, hung, starting or crashed run is touched: a crashed run
     is resumable and keeps its run dir until a resume finishes it or it is
     abandoned.
@@ -550,6 +555,8 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
             else:
                 shutil.rmtree(p, ignore_errors=True)
         lines.append(f"CLEANED:fsm-trust:{name}")
+    for gen, freed in validator.prune_shared(now=now, root=validator_root, dry_run=dry_run):
+        lines.append(f"CLEANED:validator-shared:{gen}:{freed}")
     return lines
 
 
