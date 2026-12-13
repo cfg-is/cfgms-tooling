@@ -400,6 +400,34 @@ class TestRunEnd(EpicCase):
                                                f"FSM_WAKE_DROPPED:{run.run_id}:2:slice_not_waiting"])
         self.assertEqual(list((run.path / "wake-requests").iterdir()), [])
 
+    def drive_interrupted(self, run, sv):
+        """drive() of a run in OWNER whose owner loop handles the wake
+        requests once; a SIGTERM (Interrupted) ends it, as the signal
+        handler of supervisor.py raises it."""
+        run.append("transition", to=epic.OWNER, ctx={})
+
+        def loop():
+            sv.handle_wakes()
+            raise epic.sup.Interrupted("SIGTERM")
+        sv.loop = loop
+        with self.assertRaises(epic.sup.Interrupted):
+            sv.drive()
+        self.assertEqual(list((run.path / "wake-requests").iterdir()), [])
+
+    def interrupt_on_record(self, run, key, reason=None):
+        """run.append raises Interrupted once, at the first record with `key`
+        (and that drop reason): a signal after the result line is out."""
+        real = run.append
+        fired = []
+
+        def append(kind, **fields):
+            rec = fields.get(key)
+            if rec is not None and not fired and (reason is None or rec.get("reason") == reason):
+                fired.append(1)
+                raise epic.sup.Interrupted("SIGTERM")
+            return real(kind, **fields)
+        run.append = append
+
     def test_an_interrupt_mid_batch_leaves_every_request_one_line(self):
         run, sv = self.supervisor(waiting=True)
 
@@ -409,14 +437,47 @@ class TestRunEnd(EpicCase):
         for n in (1, 2, 3):
             wake.write_request(run.path, n, 1, NOTE_REL, NOTE_SHA)
             time.sleep(0.002)
-        with self.assertRaises(epic.sup.Interrupted):
-            sv.handle_wakes()
-        sv.shutdown()
+        self.drive_interrupted(run, sv)
         self.assertEqual(sorted(d["slice"] for d in self.drops(run)), [1, 2, 3])
         self.assertEqual({d["reason"] for d in self.drops(run)}, {"run_ended"})
         self.assertEqual(sorted(self.result_lines()),
                          [f"FSM_WAKE_DROPPED:{run.run_id}:{n}:run_ended" for n in (1, 2, 3)])
         self.assertEqual(sv.orc_wakes, {})
+
+    def test_an_interrupt_after_the_delivered_line_adds_no_second_line(self):
+        run, sv = self.supervisor(waiting=True)
+        self.interrupt_on_record(run, "orc_wake")
+        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
+        time.sleep(0.002)
+        wake.write_request(run.path, 2, 1, NOTE_REL, NOTE_SHA)
+        self.drive_interrupted(run, sv)
+        self.assertEqual(self.result_lines(), [f"FSM_WAKE_DELIVERED:{run.run_id}:1",
+                                               f"FSM_WAKE_DROPPED:{run.run_id}:2:run_ended"])
+
+    def test_an_interrupt_after_a_drop_line_adds_no_second_line(self):
+        run, sv = self.supervisor(waiting=True)
+        self.interrupt_on_record(run, "orc_wake_dropped", reason="slice_not_waiting")
+        wake.write_request(run.path, 3, 1, NOTE_REL, NOTE_SHA)
+        time.sleep(0.002)
+        wake.write_request(run.path, 2, 1, NOTE_REL, NOTE_SHA)
+        self.drive_interrupted(run, sv)
+        self.assertEqual(self.result_lines(), [f"FSM_WAKE_DROPPED:{run.run_id}:3:slice_not_waiting",
+                                               f"FSM_WAKE_DROPPED:{run.run_id}:2:run_ended"])
+
+    def test_abandon_drops_requests_left(self):
+        run, _sv = self.supervisor()
+        for n in (1, 2):
+            wake.write_request(run.path, n, 1, NOTE_REL, NOTE_SHA)
+            time.sleep(0.002)
+        out = io.StringIO()
+        self.assertEqual(epic.sup.cmd_abandon(run.run_id, "test", out=out), 0)
+        lines = [ln for ln in out.getvalue().splitlines() if ln.startswith("FSM_WAKE_")]
+        self.assertEqual(lines, [f"FSM_WAKE_DROPPED:{run.run_id}:{n}:run_ended" for n in (1, 2)])
+        self.assertEqual(self.drops(run), [{"slice": n, "reason": "run_ended", "path": NOTE_REL}
+                                           for n in (1, 2)])
+        self.assertIn(f"FSM_WAKE_DROPPED:{run.run_id}:1:run_ended",
+                      (run.path / "logs" / "supervisor.log").read_text())
+        self.assertEqual(list((run.path / "wake-requests").iterdir()), [])
 
     def test_shutdown_drops_requests_left(self):
         run, sv = self.supervisor()

@@ -835,12 +835,34 @@ asynchronous: it only queues a request. The result is a line in the run's
   removed: recorded once, never read again), `internal_error` (an error
   while delivering, for example a full disk; no wake is spent),
   `stale_at_start` (a request written before the current supervisor took
-  the run lock, so meant for an earlier one) or `run_ended` (also the
-  request in hand when the supervisor is stopped). Every request ends in one
-  `FSM_WAKE_DELIVERED` or `FSM_WAKE_DROPPED` line, on stdout and in
-  `supervisor.log`. The supervisor takes requests one at a time, so a
-  request it has not taken yet stays on disk if it stops; a log file it
-  cannot write does not stop the wake handling.
+  the run lock, so meant for an earlier one) or `run_ended` (the run ended,
+  was stopped by a signal, or was abandoned). The line is on stdout and in
+  `supervisor.log`, and an `orc_wake_dropped` or `orc_wake` record is in
+  `state.jsonl`. The supervisor takes requests one at a time, so a request
+  it has not taken yet stays on disk if it stops; a log file it cannot write
+  does not stop the wake handling.
+- A signal (SIGTERM, SIGHUP, SIGINT) drops every request left with
+  `run_ended`, also when the run is resumed later: send the wake again
+  after the resume. `supervisor.py abandon` drops the requests left in an
+  abandoned run with `run_ended`.
+- Each request gets at most one result line (`FSM_WAKE_DELIVERED` or
+  `FSM_WAKE_DROPPED`). It gets exactly one, except in these known limits:
+  - A signal in the short window after the supervisor removes the request
+    file and before it starts to handle that request: that request gets no
+    line and no record.
+  - A signal in the short window after the supervisor marks the request as
+    answered and before the line is written: that request gets no line.
+  - A second signal while the supervisor drops the requests left after the
+    first: the request in hand can get no line; the rest stay on disk and
+    get a line at the next start (`stale_at_start`) or at an abandon
+    (`run_ended`).
+  - A kill that Python cannot catch (SIGKILL, a power loss): the request in
+    hand gets no line; the rest stay on disk as above.
+  - stdout cannot be written: the line is lost (it is then not written to
+    `supervisor.log` either). A `supervisor.log` that cannot be written
+    alone loses only that copy.
+  In each case the wake is delivered at most once. When orc finds no line
+  for a request, it can send the wake again.
 - A wake sent while a resumed run is still restoring (it is live, but its
   owner loop has not started) is queued and handled when the loop starts.
 - A wake is counted only after its event is queued. The count is read back

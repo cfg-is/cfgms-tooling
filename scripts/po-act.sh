@@ -93,10 +93,11 @@
 #                                   note_secret_detected | note_not_in_epic_folder | bad_request |
 #                                   not_removable | internal_error (the delivery failed; no wake
 #                                   spent) | stale_at_start (written before the current supervisor
-#                                   took the run lock) | run_ended (also the request in hand when the
-#                                   supervisor is stopped). A wake sent while a resumed run
-#                                   restores is handled when its owner loop starts. A wake changes no
-#                                   slice state, round or wake budget.
+#                                   took the run lock) | run_ended (the run ended, got a signal or
+#                                   was abandoned). At most one result line per request; README
+#                                   lists the signal windows that leave none. A wake sent while a
+#                                   resumed run restores is handled when its owner loop starts. A
+#                                   wake changes no slice state, round or wake budget.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;

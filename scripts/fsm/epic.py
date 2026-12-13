@@ -465,6 +465,7 @@ class EpicSupervisor(sup.Supervisor):
         self.containers = 0       # owner containers started in this run
         self.orc_wakes = {}       # (slice, round) -> orc wakes delivered (ORC_WAKE_LIMIT)
         self._wake_stuck = set()  # request files that could not be removed
+        self._wake_answered = False  # the request in hand has its result line
         for rec in run.records():
             if rec.get("type") == "slice_validated":
                 self.validated[(rec["slice"], rec["round"])] = rec
@@ -613,6 +614,19 @@ class EpicSupervisor(sup.Supervisor):
 
     # --- main ---------------------------------------------------------------------
     def drive(self):
+        """_drive; a signal (Interrupted) drops the orc wake requests left
+        (run_ended), so each still ends in one line when this run is not
+        resumed. The containers are left as an interrupt leaves them."""
+        try:
+            return self._drive()
+        except sup.Interrupted:
+            try:
+                self.clear_wakes("run_ended")
+            except Exception as exc:
+                self._wake_log(f"orc wake: requests not cleared: {type(exc).__name__}")
+            raise
+
+    def _drive(self):
         self.restore()
         if self.state == T.PREPARE:
             try:
@@ -1870,24 +1884,35 @@ class EpicSupervisor(sup.Supervisor):
         written before `stale_before_ns` is dropped (stale_at_start). Any
         error while one is handled drops it with internal_error, and an
         interrupt drops it with run_ended (the requests not yet taken stay on
-        disk for shutdown): every request ends in one FSM_WAKE_DELIVERED or
-        FSM_WAKE_DROPPED line."""
+        disk for drive() to drop), each only when its result line is not out
+        yet: every request ends in one FSM_WAKE_DELIVERED or FSM_WAKE_DROPPED
+        line (README: the signal windows that remain)."""
         for name, req in self._wake_requests():
             n, rel = (req["slice"], req["path"]) if req else (0, "")
             if req is not None and stale_before_ns is not None \
                     and wake.request_time_ns(name) < stale_before_ns:
                 self._drop_wake(n, "stale_at_start", rel)
                 continue
+            self._wake_answered = False
             try:
                 self.wake_one(req)
             except sup.Interrupted:
-                self._drop_wake(n, "run_ended", rel)
+                if not self._wake_answered:
+                    self._drop_wake(n, "run_ended", rel)
                 raise
             except Exception as exc:
-                self._drop_wake(n, "internal_error", rel,
-                                error=f"{type(exc).__name__}: {str(exc)[:300]}")
+                if not self._wake_answered:
+                    self._drop_wake(n, "internal_error", rel,
+                                    error=f"{type(exc).__name__}: {str(exc)[:300]}")
                 self._wake_log(f"orc wake: {type(exc).__name__} while a request was handled"
-                               f" (dropped as internal_error)")
+                               f" (its result line was written once)")
+
+    def _wake_result(self, line):
+        """The one result line of the request in hand (FSM_WAKE_DELIVERED or
+        FSM_WAKE_DROPPED). Marked first, so a signal can never add a second
+        line for it (at worst it leaves none: README)."""
+        self._wake_answered = True
+        self._wake_log(line)
 
     def _wake_log(self, line):
         """Supervisor.log, where a log file that cannot be written (a full
@@ -1919,7 +1944,7 @@ class EpicSupervisor(sup.Supervisor):
         # the log line first (stdout, then supervisor.log): it is the result
         # po-act's caller reads, and it must be there even when the record
         # cannot be written. Neither failure stops the wake handling.
-        self._wake_log(f"FSM_WAKE_DROPPED:{self.run.run_id}:{n}:{reason}")
+        self._wake_result(f"FSM_WAKE_DROPPED:{self.run.run_id}:{n}:{reason}")
         try:
             self.run.append("note", orc_wake_dropped={"slice": n, "reason": reason, "path": rel},
                             **extra)
@@ -1971,7 +1996,7 @@ class EpicSupervisor(sup.Supervisor):
         # counted only once the event is queued: a failure before this point
         # spends no wake (handle_wakes drops it with internal_error)
         self.orc_wakes[(n, rnd)] = self.orc_wakes.get((n, rnd), 0) + 1
-        self._wake_log(f"FSM_WAKE_DELIVERED:{self.run.run_id}:{n}")
+        self._wake_result(f"FSM_WAKE_DELIVERED:{self.run.run_id}:{n}")
         try:
             self.run.append("note", orc_wake={"slice": n, "round": rnd, "path": rel, "sha256": sha})
         except OSError as exc:

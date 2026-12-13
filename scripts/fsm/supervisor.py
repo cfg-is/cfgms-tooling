@@ -91,6 +91,7 @@ import snapshot                      # noqa: E402
 import state as statemod             # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
+import wake                          # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_REFUSED, EXIT_LOCKED = 0, 1, 2, 3, 4
 EXIT_CREDS_DEFERRED, EXIT_INTERRUPTED = 10, 75
@@ -1499,12 +1500,37 @@ def cmd_abandon(run_id, reason, out=None):
                     run.append("note", owner_container_removed=name)
             except Exception as exc:      # no runtime, a timeout: the abandon still ends
                 run.append("note", warning=f"{name} not removed: {type(exc).__name__}")
+        _abandon_wakes(run, out)
         run.append("terminal_done", state="ABANDONED")
         drop_run_cache(run)
         print(f"FSM_ABANDONED:{run_id}:{reason}:lease={lease}", file=out, flush=True)
         return EXIT_OK
     finally:
         run.release_lock()
+
+
+def _abandon_wakes(run, out):
+    """No supervisor runs an abandoned run again: each orc wake request
+    (po-act.sh wake) left in it gets its one result line now, run_ended (a
+    file that cannot be removed: not_removable), on `out` and in
+    supervisor.log, and its orc_wake_dropped record."""
+    try:
+        taken = list(wake.take_requests(run.path))
+    except OSError as exc:
+        run.append("note", warning=f"wake requests not cleared: {type(exc).__name__}")
+        return
+    for name, req, removed in taken:
+        n, rel = (req["slice"], req["path"]) if req else (0, "")
+        reason = "run_ended" if removed else "not_removable"
+        line = f"FSM_WAKE_DROPPED:{run.run_id}:{n}:{reason}"
+        print(line, file=out, flush=True)
+        try:
+            with open(run.p("logs", "supervisor.log"), "a") as fh:
+                fh.write(f"[fsm {statemod.now_iso()}] {line}\n")
+        except OSError:
+            pass
+        run.append("note", orc_wake_dropped={"slice": n, "reason": reason, "path": rel},
+                   request=name)
 
 
 def _detach():
