@@ -9,7 +9,8 @@ checks the final argv and environment before every launch; it is the guard the
 revert-proof test exercises.
 
 Container names stay today's (`cfg-agent-<N>`, `cfg-agent-item-<LAST12>`,
-`cfg-agent-pr-fix-<N>`, `cfg-agent-resolve-conflict-<N>`) so preflight,
+`cfg-agent-pr-fix-<N>`, `cfg-agent-resolve-conflict-<N>`; the judge of
+`pipeline-helper.sh protected-judge` is `cfg-agent-protected-judge-<N>`) so preflight,
 cleanup and isoagents keep recognising them; labels add `run_id`, `state`,
 `kind` and `seq`.
 
@@ -74,6 +75,10 @@ def container_name(mode, target):
         return f"cfg-agent-resolve-conflict-{target}"
     if mode == "item":
         return f"cfg-agent-item-{target}"
+    if mode == "protected-judge":
+        # never the owner's `cfg-agent-<N>`: run_session force-removes a
+        # container with its own name before it starts
+        return f"cfg-agent-protected-judge-{target}"
     return f"cfg-agent-{target}"
 
 

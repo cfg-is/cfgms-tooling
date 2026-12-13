@@ -2,8 +2,9 @@
 """Write or show the host's approval record of an issue's `## Protected Paths`
 section (fsm/protected_approval.py; EPIC-DESIGN.md section 7).
 
-Used by pipeline-helper.sh `file-fix-protected`, `approve-protected` and
-`protected-status`. The record directory is
+Used by pipeline-helper.sh `approve-protected` and `protected-status`, and
+by `lib/protected-judge.py` (pipeline-helper.sh `protected-judge`), which
+runs `write` on its judge's approve. `file-fix-protected` writes no record. The record directory is
 `protected_approval.approval_dir()`: `~/.local/state/cfgms/protected-approvals`
 (the home from the password database), or the test seam directory only with
 CFGMS_TEST_SEAMS=1.
@@ -27,8 +28,8 @@ record stores it and the owner start refuses a record of another one):
       the same bytes it then hashes. Refused (exit 1) when <sha256> is not
       exactly 64 lowercase hex characters, and (exit 5, `hash_mismatch`)
       when it is not that section's full hash (hmac.compare_digest):
-      the person approves the section that `status` showed them, not one
-      that changed after. Then writes the record. Prints
+      the approval is of the section that `status` showed (or that the
+      judge saw), not one that changed after. Then writes the record. Prints
       `APPROVED:#<n>:<path>` for each path and `APPROVAL_RECORD:<file>`.
       Exit 0; 3 the section is refused (one `refused: ...` line per
       problem); 4 a control character; 1 the record cannot be written or a

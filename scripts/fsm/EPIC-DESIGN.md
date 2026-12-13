@@ -528,11 +528,12 @@ still add a `## Protected Paths` section to the issue — and removes the
 marker line, or layer 2 ignores the section. That is the intended path.
 `pipeline-helper.sh file-fix` refuses a body with the section (any heading
 form this reader takes); a body with the section is filed with
-`file-fix-protected`, which no allow rule covers, so a person answers its
-permission prompt (README, "Strict filing helpers"). A section that gets
-into a body in any other way unlocks nothing until a person runs
-`pipeline-helper.sh approve-protected <n> <sha256>` (section 7, "Approval
-record").
+`file-fix-protected`, which writes no approval record (README, "Strict
+filing helpers"). The section, however it got into the body, unlocks
+nothing until `pipeline-helper.sh protected-judge <n>` gets an approve from
+its independent judge, or a person runs
+`pipeline-helper.sh approve-protected <n> <sha256>` as a manual override
+(section 7, "Approval record").
 
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`
@@ -573,15 +574,16 @@ and read from the epic's project item:
 
 `## Protected Paths` unlocks any protected path it lists, exactly as
 written (each path in backticks, see the parser limits below), **only when
-this host holds a person's approval record of that section** (below).
+this host holds an approval record of that section** (below), written
+on the verdict of an independent judge or by a person.
 
 **Approval record.** Agents and the founder use one GitHub account, and
 several helpers that the product repository allows without a prompt write
 issue and draft bodies (`pipeline-helper.sh edit-body`, `append-section`,
 `create-story`, `create-epic`, `materialize-issue`, `project-queue.sh
 create-draft` / `materialize`). GitHub cannot show who wrote a
-`## Protected Paths` section. So the control is at the reader, and there is
-one kind of writer of an approval:
+`## Protected Paths` section. So the control is at the reader, and only
+the two writers below make an approval:
 
 - The record: one file per issue, `<dir>/<n>.json`, with `issue`, `repo`
   (the repository of the issue, `cfg-is/cfgms`), `sha256` (of the
@@ -616,7 +618,7 @@ one kind of writer of an approval:
   interactive (live) container (`agent-dispatch.sh:3290`) mount the host's
   `~/.claude` read-write. From there an agent can change
   `~/.claude/settings.json` (add an allow rule) or add a host hook, and so
-  run `approve-protected` on the host with no prompt. Until the owner runs
+  run `approve-protected` or `protected-judge` on the host with no prompt. Until the owner runs
   as its own user (the orc-user move, cut-over part 3), the record guards
   only against mistakes, not against an agent that sets out to approve a
   section.
@@ -653,12 +655,41 @@ one kind of writer of an approval:
   decorated one is the section the reader takes, so it changes the hash.
 - The writers. Both go through `lib/protected-approval.py write <repo> <n>
   <body_file> <sha256>`, which needs the hash argument and refuses when
-  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too), and
-  **the product repository must not add a settings allow rule for
-  either**: a person answers the permission prompt each time.
-  - `pipeline-helper.sh file-fix-protected` writes the record of the issue
-    it created, after the issue exists, from the private copy of the body
-    that it checked and published (the hash comes from that copy).
+  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too). The
+  founder is not an approval step (decision of 2026-12-13: a judge agent
+  now, its own GitHub identity later); they read the verdict log afterwards
+  and may revert a verdict. `file-fix-protected` writes no record: it
+  prints `PROTECTED_APPROVAL:#<n>:pending: run pipeline-helper.sh
+  protected-judge <n>`.
+  - `pipeline-helper.sh protected-judge <n>` (`lib/protected-judge.py`).
+    It refuses under `CFGMS_AUTONOMOUS` and inside a container (a record
+    written there never reaches the host). It reads the live body into a
+    private copy (mode 600) and checks it with the rules of `write` (no
+    control character, `section_paths` with no problem, the section hash);
+    a failure prints `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts
+    nothing. Then it starts one judge session with the FSM agent-session
+    launcher (`agent_session.docker_argv` and `run_session`, kind and
+    container `cfg-agent-protected-judge-<n>`, the fixed image-baked prompt
+    `devcontainer/fsm/prompts/protected-judge.md`, credential, model and
+    effort from `supervisor.Services`, 15-minute timeout). `run_session`
+    refuses a GitHub credential in the argv or the environment, so the
+    judge cannot write to GitHub. The judge gets a new empty workspace and
+    a context directory with only `body.md` (the checked copy),
+    `paths.txt` and one `base-<k>.txt` per path (the path on the base
+    branch through `gh api`, or `ABSENT ON <branch>`): nothing from the
+    caller's prompt, environment or session. Only the regular file
+    `out/verdict.txt` (read with no-follow) whose whole content is
+    `JUDGE_APPROVE` (an optional trailing newline) from a session that
+    exited 0 is an approve; any other text, `JUDGE_REJECT:<reason>`, no
+    file, a link, a non-zero exit, a timeout or a launch failure is a
+    reject. On approve it reads the live body again and runs `write` with
+    the hash of the section the judge saw: a section that changed while the
+    judge ran ends in `hash_mismatch` and no record. Every judged run
+    appends one JSON line (`issue`, `repo`, `paths`, `sha256`, `verdict`,
+    `reason`, `at`) to `~/.local/state/cfgms/protected-judge.log` (mode
+    600, the home from the password database, not inside
+    `protected-approvals/`; test seam `CFGMS_TEST_PROTECTED_JUDGE_LOG` with
+    `CFGMS_TEST_SEAMS=1`).
   - `pipeline-helper.sh approve-protected <n> <sha256>` reads the live body
     of `cfg-is/cfgms#<n>` with `gh`, checks it with the rules of
     `strict-protected-paths.py body-list` (no NUL or other control
@@ -670,7 +701,9 @@ one kind of writer of an approval:
     `APPROVED:#<n>:<path>` per path and writes the record. It writes nothing
     when a check fails. The hash binds the approval to the section the
     person saw in `protected-status`: a section changed after that is
-    refused.
+    refused. It is a person's manual override: **the product repository
+    must not add a settings allow rule for it**, so a person answers the
+    permission prompt each time.
   - `pipeline-helper.sh protected-status <n>` only reads:
     `PROTECTED_STATUS:#<n>:approved`, `not_approved`, `changed`,
     `no_section` or `invalid (<why>)`; with a section also
@@ -681,16 +714,16 @@ one kind of writer of an approval:
     escaped (`protected_approval.safe`), so a body cannot send control
     sequences to the terminal of the person who checks it.
 - Caveat: a local allow rule such as `Bash(pipeline-helper.sh:*)` or
-  `Bash(python3:*)` in a host settings file defeats this control (records
+  `Bash(python3:*)` in a host settings file defeats the manual override (records
   then only guard against mistakes). Reeve and live containers can write
   such a rule through their read-write `~/.claude` mount (see the mounts
   above), so until cut-over part 3 the records guard only against
   mistakes.
 - Run the writers on the host that runs the owner start. A record written
-  inside a container stays in the container (the helper prints a note when
-  it runs in one).
+  inside a container stays in the container (`approve-protected` prints a
+  note when it runs in one; `protected-judge` refuses to run in one).
 - **An issue that already has a `## Protected Paths` section needs one
-  `protected-status` check and one `approve-protected` run before its owner
+  `protected-judge` run (or one `approve-protected` run) before its owner
   starts**; so does an issue whose
   section was changed after its approval.
 - Test seam: `CFGMS_TEST_PROTECTED_APPROVAL_DIR` names another directory,

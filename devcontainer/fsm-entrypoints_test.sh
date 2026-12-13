@@ -229,10 +229,13 @@ test_prompt_template_and_effort_guards() {
     local r
     r=$( source_agent; FSA_PROMPT_DIR="$PROMPTS"
          for t in "$PROMPTS/implement.md" "$PROMPTS/fix.md" "$PROMPTS/resolve.md" \
-                  "$PROMPTS/common.md" "/workspace/implement.md" "$PROMPTS/../fsm/prompts/fix.md"; do
+                  "$PROMPTS/protected-judge.md" \
+                  "$PROMPTS/common.md" "/workspace/implement.md" "$PROMPTS/../fsm/prompts/fix.md" \
+                  "/workspace/protected-judge.md" "$PROMPTS/../prompts/protected-judge.md"; do
              if fsa_prompt_template_ok "$t"; then echo "ok"; else echo "no"; fi
          done | tr '\n' ' ' )
-    assert_equals "$r" "ok ok ok no no no " "only the three baked templates are accepted"
+    assert_equals "$r" "ok ok ok ok no no no no no " \
+        "only the four baked templates (protected-judge.md included) are accepted; a path outside the prompt directory is refused"
 
     r=$( source_agent
          for m in sonnet opus claude-sonnet-4-6 claude-opus-5-5 'claude-opus-5-5[1m]' \

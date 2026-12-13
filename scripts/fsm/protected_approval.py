@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """
-protected_approval: the host's record that a person approved the
-`## Protected Paths` section of one issue (EPIC-DESIGN.md section 7).
+protected_approval: the host's record that the `## Protected Paths` section
+of one issue was approved, by an independent judge or by a person
+(EPIC-DESIGN.md section 7).
 
 An owner run may change a protected path only when its issue body unlocks it
 (`epic.protected_allowlist`). Agents and the founder use one GitHub account,
@@ -28,15 +29,23 @@ The record
     file mode 600, written atomically (a temp file in the same directory, then
     one rename).
 
-Writers (no settings allow rule may cover them; a person answers a prompt)
-    `pipeline-helper.sh file-fix-protected` and
-    `pipeline-helper.sh approve-protected <n> <sha256>`, both through
-    `lib/protected-approval.py write`. Both refuse when CFGMS_AUTONOMOUS is set.
-    `write` takes the full section hash (64 lowercase hex characters; a
-    shorter prefix can be forced to collide) and refuses when it does not
-    equal the hash of the section it reads (`hmac.compare_digest`);
-    `protected-status <n>` prints it with the paths, so a person sees
-    what `approve-protected <n> <sha256>` approves.
+Writers
+    Both go through `lib/protected-approval.py write`, and both refuse when
+    CFGMS_AUTONOMOUS is set. `write` takes the full section hash (64
+    lowercase hex characters; a shorter prefix can be forced to collide)
+    and refuses when it does not equal the hash of the section it reads
+    (`hmac.compare_digest`).
+    `pipeline-helper.sh protected-judge <n>` (`lib/protected-judge.py`):
+    one fresh judge session (the FSM agent-session launcher, a fixed
+    prompt, input only as data, no GitHub credential) judges the live
+    section; on its approve the record is written with the hash of the
+    section the judge saw, so a section that changed meanwhile is not
+    approved. Every verdict goes to `~/.local/state/cfgms/protected-judge.log`.
+    `pipeline-helper.sh approve-protected <n> <sha256>`: a person's manual
+    override (no settings allow rule may cover it; a person answers a
+    prompt). `protected-status <n>` prints the hash with the paths, so a
+    person sees what `approve-protected <n> <sha256>` approves.
+    `file-fix-protected` writes no record.
 
 Reader
     `epic.protected_allowlist` at the owner start, through `check`. Every

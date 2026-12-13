@@ -174,7 +174,8 @@ fsa_render_prompt() {
 # fsa_prompt_template_ok <path> -- the template must be one of the baked ones.
 fsa_prompt_template_ok() {
     case "$1" in
-        "${FSA_PROMPT_DIR}/implement.md" | "${FSA_PROMPT_DIR}/fix.md" | "${FSA_PROMPT_DIR}/resolve.md")
+        "${FSA_PROMPT_DIR}/implement.md" | "${FSA_PROMPT_DIR}/fix.md" | "${FSA_PROMPT_DIR}/resolve.md" | \
+        "${FSA_PROMPT_DIR}/protected-judge.md")
             [[ -f "$1" && ! -L "$1" ]] ;;
         *) return 1 ;;
     esac
