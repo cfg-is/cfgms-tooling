@@ -734,6 +734,34 @@ class TestJavaScriptExtensions(unittest.TestCase):
         self.assertEqual(scope("- web/package.json — bump\n"), ["web/package.json"])
 
 
+class TestBarePathRightBoundary(unittest.TestCase):
+    """A bare path whose extension is not listed, but starts with a listed one,
+    is not cut short to the listed prefix. Each of these fails without the
+    right-hand boundary on BARE_PATH_RE."""
+
+    def test_unlisted_extensions_with_a_listed_prefix_are_not_captured(self):
+        for line in (
+            "- web/x.jsp — y\n",
+            "- web/dist/x.js.map — y\n",
+            "- .vscode/settings.jsonc — y\n",
+            "- docs/page.mdx — y\n",
+            "- scripts/stub.pyi — y\n",
+            "- data/store.sqlite — y\n",
+            "- web/tsconfig.tsbuildinfo — y\n",
+        ):
+            with self.subTest(line=line):
+                self.assertEqual(scope(line), [])
+
+    def test_sentence_ending_period_still_allows_the_path(self):
+        self.assertEqual(scope("- web/src/main.ts.\n"), ["web/src/main.ts"])
+
+    def test_path_followed_by_punctuation_still_parses(self):
+        self.assertEqual(
+            scope("- web/src/a.go, web/src/b.go; (web/src/c.go)\n"),
+            ["web/src/a.go", "web/src/b.go", "web/src/c.go"],
+        )
+
+
 class TestLongerExtensionWins(unittest.TestCase):
     """A bare path whose extension has a shorter listed prefix (`tsx`/`ts`,
     `jsx`/`js`) keeps its full extension."""
