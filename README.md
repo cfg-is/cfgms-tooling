@@ -832,10 +832,15 @@ asynchronous: it only queues a request. The result is a line in the run's
   `note_secret_detected` (the finding is not logged),
   `note_not_in_epic_folder`, `bad_request` (a request file that is not well
   formed; slice 0), `not_removable` (a request file that could not be
-  removed: recorded once, never read again), `stale_at_start` (a request
-  found when the owner loop starts, for example after a restart) or
-  `run_ended`.
-- The count is read back from `state.jsonl` at a resume.
+  removed: recorded once, never read again), `internal_error` (an error
+  while delivering, for example a full disk; no wake is spent),
+  `stale_at_start` (a request written before the current supervisor took
+  the run lock, so meant for an earlier one) or `run_ended`. Every request
+  ends in one `FSM_WAKE_DELIVERED` or `FSM_WAKE_DROPPED` line.
+- A wake sent while a resumed run is still restoring (it is live, but its
+  owner loop has not started) is queued and handled when the loop starts.
+- A wake is counted only after its event is queued. The count is read back
+  from `state.jsonl` at a resume.
 - A wake changes no slice state, round, round budget or wake budget.
 
 ## Tests

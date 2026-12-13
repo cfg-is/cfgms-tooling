@@ -193,6 +193,14 @@ def _request_dir_fd(run_dir, make=False):
     return retry_rule._open_dir_chain(run_dir, [REQUEST_DIR], make=make)
 
 
+def request_time_ns(name):
+    """When the request was written (time.time_ns), from its file name; 0 for
+    a name that does not hold one."""
+    if not _NAME_RE.match(name or ""):
+        return 0
+    return int(name.split("-", 1)[0])
+
+
 def write_request(run_dir, number, rnd, rel, sha256):
     """Write one request atomically (a temp file, then a rename) into
     <run_dir>/wake-requests/. Returns the file name."""

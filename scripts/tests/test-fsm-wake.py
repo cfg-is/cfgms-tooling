@@ -289,6 +289,30 @@ class TestDrop(WakeCase):
         self.assertEqual(list((self.run_dir / "scan").rglob("*.txt")), [])
         self.assertFalse((self.run_dir / "context" / "orc-notes").exists())   # nothing copied
 
+    def test_a_failure_while_delivering_drops_with_internal_error_and_spends_no_wake(self):
+        pr = self.to_needs_owner()
+        events = len(self.recs("owner_event"))
+        # the copy cannot be written: context/orc-notes is a file
+        blocker = self.run_dir / "context" / "orc-notes"
+        blocker.write_text("not a folder\n")
+        self.request(self.note())
+        self.wait_for("the failed request", lambda: self.dropped())
+        self.assertEqual(self.dropped(), [{"slice": 1, "reason": "internal_error", "path": NOTE_REL}])
+        self.assertIn(f"FSM_WAKE_DROPPED:{self.run_dir.name}:1:internal_error",
+                      (self.run_dir / "logs" / "supervisor.log").read_text())
+        self.assertEqual(len(self.recs("owner_event")), events)
+        self.assertEqual([r for r in self.recs("note") if "orc_wake" in r], [])
+        self.assertIsNone(self.proc.poll())
+        # no wake was spent: two more are delivered
+        blocker.unlink()
+        self.request(self.note())
+        self.wait_for("the first delivered wake", lambda: len(self.orc_events()) == 1)
+        self.quiet()
+        self.request(self.note())
+        self.wait_for("the second delivered wake", lambda: len(self.orc_events()) == 2)
+        self.assertTrue(self.orc_events()[-1]["text"].startswith(
+            f"slice 1 round 1 (pull request #{pr['number']}): "))
+
     def test_a_request_file_that_cannot_be_removed_is_recorded_once(self):
         self.f.plan({"owner": [[write("src/a.go", "package src\n"), submit(1)]]})
         self.launch(env=ENV)
@@ -309,7 +333,7 @@ class TestRunEnd(EpicCase):
     """The end of a run drops what is left (shutdown), with a real run dir and
     the fakes of fsm_testlib on PATH."""
 
-    def test_shutdown_drops_requests_left(self):
+    def supervisor(self):
         saved = dict(os.environ)
         self.addCleanup(lambda: (os.environ.clear(), os.environ.update(saved)))
         os.environ.update(self.f.env(**ENV))
@@ -319,15 +343,37 @@ class TestRunEnd(EpicCase):
         p = self.memory / NOTE_REL
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(NOTE)
-        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
-        (run.path / "logs").mkdir(exist_ok=True)
         devnull = open(os.devnull, "w")
         self.addCleanup(devnull.close)
-        sv = epic.EpicSupervisor(run, out=devnull)
+        return run, epic.EpicSupervisor(run, out=devnull)
+
+    @staticmethod
+    def drops(run):
+        return [r["orc_wake_dropped"] for r in run.records() if "orc_wake_dropped" in r]
+
+    def test_shutdown_drops_requests_left(self):
+        run, sv = self.supervisor()
+        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
         sv.shutdown()
-        drops = [r["orc_wake_dropped"] for r in run.records() if "orc_wake_dropped" in r]
-        self.assertEqual(drops, [{"slice": 1, "reason": "run_ended", "path": NOTE_REL}])
+        self.assertEqual(self.drops(run), [{"slice": 1, "reason": "run_ended", "path": NOTE_REL}])
         self.assertEqual(list((run.path / "wake-requests").iterdir()), [])
+
+    def test_at_loop_start_only_requests_from_before_the_lock_are_stale(self):
+        # A request written to an earlier supervisor is dropped; one written
+        # after this supervisor took the run lock (a wake sent while a resumed
+        # run restores) is handled like any other request.
+        run, sv = self.supervisor()
+        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
+        time.sleep(0.05)
+        run.acquire_lock()
+        self.addCleanup(run.release_lock)
+        time.sleep(0.05)
+        wake.write_request(run.path, 1, 1, NOTE_REL, NOTE_SHA)
+        sv.start_wakes()
+        self.assertEqual(self.drops(run), [{"slice": 1, "reason": "stale_at_start", "path": NOTE_REL},
+                                           {"slice": 1, "reason": "slice_not_waiting", "path": NOTE_REL}])
+        log = (run.path / "logs" / "supervisor.log").read_text()
+        self.assertIn(f"FSM_WAKE_DROPPED:{run.run_id}:1:slice_not_waiting", log)
 
 
 class TestPaths(unittest.TestCase):
