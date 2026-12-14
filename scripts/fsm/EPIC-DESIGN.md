@@ -135,7 +135,11 @@ token.
   submit resets the count. Two
   turns in
   a row that end in an error or a timeout end it as
-  `FAILED(owner_turn_failed)`. A failed turn whose output ends with Claude
+  `FAILED(owner_turn_failed)`. A turn that reaches the time limit after an
+  accepted submit is not a failed turn: one turn exec runs on while the
+  owner's background helpers finish, each one resuming the owner in the same
+  `claude -p`, so an owner that ends its turn early can still reach the limit.
+  The owner is still told that the turn was stopped. A failed turn whose output ends with Claude
   Code's login error (`Failed to authenticate`, the one wording that was
   measured) ends the run at once as `FAILED(claude_login_failed)`: the
   credential is fixed for the life of the container, so a second turn gets
