@@ -12,6 +12,7 @@ is a pure function; it starts nothing and reads no file.
     done.md, every slice ended, one is MERGED    -> REPORT
     a turn ended with Claude's login error        -> FAILED(claude_login_failed)
     two turns in a row failed                    -> FAILED(owner_turn_failed)
+      (a turn that timed out after an accepted submit is not a failed turn)
     no turn yet                                  -> TURN(start)
     done.md, but not acceptable, nothing in flight -> TURN(done_refused) once
     events are waiting                           -> TURN(events)
@@ -302,14 +303,21 @@ class OwnerLog:
             self.open_turn = {"turn": rec["turn"], "kind": rec["kind"], "upto": rec["upto"]}
         elif kind == "owner_turn_end":
             self._close(rec["turn"], rec["upto"], rec["ok"], rec["progress"], rec["kind"],
-                        bool(rec.get("login_failed")))
+                        bool(rec.get("login_failed")), bool(rec.get("timed_out")))
 
-    def _close(self, turn, upto, ok, progress, kind, login_failed=False):
+    def _close(self, turn, upto, ok, progress, kind, login_failed=False, timed_out=False):
         self.turns = turn
         self.open_turn = None
         self.login_failed = login_failed and not ok
         if ok:
             self.delivered = max(self.delivered, upto)
+            self.failed_turns = 0
+        elif timed_out and progress:
+            # Not a failed turn. One turn exec runs on while the owner's
+            # background helpers finish (each one resumes the owner in the
+            # same `claude -p`), so an owner that ends its turn early can
+            # still reach the time limit. A turn with an accepted submit made
+            # progress; only its events stay undelivered.
             self.failed_turns = 0
         else:
             self.failed_turns += 1
@@ -382,7 +390,8 @@ class OwnerLog:
                         ok=bool(ok), progress=bool(progress), exit_code=exit_code,
                         timed_out=bool(timed_out), seconds=int(seconds),
                         login_failed=login_failed)
-        self._close(t["turn"], t["upto"], bool(ok), bool(progress), t["kind"], login_failed)
+        self._close(t["turn"], t["upto"], bool(ok), bool(progress), t["kind"], login_failed,
+                    bool(timed_out))
         if not ok:
             self.push(TURN_TIMEOUT_TEXT if timed_out else TURN_FAILED_TEXT)
 
