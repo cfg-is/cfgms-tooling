@@ -5,7 +5,8 @@ scripts/lib/container-runtime.sh).
 
   * the selection order: environment, host setting file, docker;
   * an unknown runtime is refused, by both twins;
-  * podman gets the keep-id options on `run`/`create`, docker gets none;
+  * podman gets the keep-id options and `--init` on `run`/`create`, docker
+    gets none; `--init` reaps zombies (PID 1 is otherwise `runuser`);
   * DockerCLI runs the selected program and adds the options to a detached run;
   * the image secret scan runs the selected program WITHOUT the keep-id
     options (it must read the scan folder as the container's root);
@@ -37,7 +38,7 @@ import adapters  # noqa: E402
 import runtime  # noqa: E402
 import secrets_scan  # noqa: E402
 
-KEEP_ID = ["--user", "0", "--userns=keep-id:uid=1000,gid=1000"]
+KEEP_ID = ["--init", "--user", "0", "--userns=keep-id:uid=1000,gid=1000"]
 
 
 class Case(unittest.TestCase):
@@ -126,6 +127,19 @@ class TestRunArgs(Case):
         self.assertEqual(runtime.with_agent_run_args(["create", "img"]), ["create"] + KEEP_ID + ["img"])
         for argv in (["ps", "-a"], ["rm", "-f", "run"], ["logs", "x"], []):
             self.assertEqual(runtime.with_agent_run_args(argv), argv)
+
+    def test_podman_run_gets_an_init_that_reaps_zombies(self):
+        # PID 1 must reap orphans: without --init it is the entrypoint's
+        # `runuser`, and a long owner run fills podman's pids limit with
+        # zombies (epic 6900 run died on `fork: Resource temporarily unavailable`).
+        self.select("podman")
+        self.assertIn("--init", runtime.with_agent_run_args(["run", "-d", "img"]))
+        self.assertIn("--init", runtime.with_agent_run_args(["create", "img"]))
+        p = self.shell('printf "%s\\n" "${CFGMS_CONTAINER_RUN[@]}"')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("--init", p.stdout.split())
+        launcher = (TESTS.parent / "reeve-launch.sh").read_text()
+        self.assertRegex(launcher, r"podman\) RUNTIME_RUN_ARGS=\(--init ")
 
     def test_docker_cli_runs_the_selected_program(self):
         for rt, want in (("docker", "docker run -d --name n img"),

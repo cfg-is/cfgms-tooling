@@ -104,11 +104,13 @@ fi
 RUNTIME="${RUNTIME:-docker}"
 # In rootless podman the host user is root in the container. These options make
 # the host user and the image's `agent` user (uid 1000) the same user, and keep
-# the container starting as its own root for the firewall setup.
+# the container starting as its own root for the firewall setup. `--init` makes
+# PID 1 podman's init, which reaps orphaned processes (the entrypoint's
+# `runuser` never does, and zombies then fill the pids limit).
 RUNTIME_RUN_ARGS=()
 case "$RUNTIME" in
   docker) ;;
-  podman) RUNTIME_RUN_ARGS=(--user 0 --userns=keep-id:uid=1000,gid=1000) ;;
+  podman) RUNTIME_RUN_ARGS=(--init --user 0 --userns=keep-id:uid=1000,gid=1000) ;;
   *) echo "ERROR: unknown container runtime '$RUNTIME' (use docker or podman)" >&2; exit 2 ;;
 esac
 
