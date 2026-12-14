@@ -424,8 +424,19 @@ person, as a manual override) approved it on the host:
     with `gh` into a private copy and checks it with the `approve-protected`
     rules (no control character, exact ASCII paths); a failure prints
     `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts nothing. A path on
-    the deny list (`NEVER_APPROVE` in `scripts/lib/protected-judge.py`,
-    empty today) is rejected the same way.
+    the deny list (`NEVER_APPROVE` in `scripts/lib/protected-judge.py`) is
+    rejected the same way. The founder's decision of 2026-12-14: the judge
+    may approve any protected path except the gate itself and
+    `.github/workflows/`. The list holds every file that decides, writes or
+    checks a protected-path approval (the judge prompt, the agent
+    entrypoint and `devcontainer/Dockerfile`, `protected-judge.py`,
+    `protected-approval.py`, `strict-protected-paths.py`,
+    `fsm/protected_approval.py`, `fsm/agent_session.py`, `fsm/epic.py`,
+    `fsm/outputs.py`, `fsm/snapshot.py`, `po-cycle-preflight.py` and
+    `pipeline-helper.sh`), each also under `.claude/tooling/`, plus
+    `.claude/settings.json`, `.claude/settings.local.json` and
+    `.github/workflows/*` (any depth). Only `approve-protected` (a person)
+    can approve those.
   - One judge run per section hash. Before the judge starts, the run claims
     the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
     made exclusively, mode 600) and stores the verdict there. A second run

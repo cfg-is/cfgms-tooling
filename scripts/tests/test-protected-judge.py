@@ -512,7 +512,61 @@ class TestDenyList(unittest.TestCase):
         mod = judge_module()
         self.assertEqual(mod.denied_paths(["go.mod"], deny=("go.mod",)), ["go.mod"])
         self.assertEqual(mod.denied_paths(["a/b.md", "go.mod"], deny=("a/*",)), ["a/b.md"])
-        self.assertEqual(mod.denied_paths(["go.mod"]), [])     # empty today
+        self.assertEqual(mod.denied_paths(["go.mod"]), [])     # an ordinary protected path
+
+    def test_each_gate_file_is_listed_in_both_forms(self):
+        """The founder's decision of 2026-12-14: the judge may approve any
+        protected path except the gate itself and `.github/workflows/`."""
+        mod = judge_module()
+        for p in GATE_FILES:
+            with self.subTest(path=p):
+                self.assertEqual(mod.denied_paths([p]), [p])
+                self.assertEqual(mod.denied_paths([".claude/tooling/" + p]), [".claude/tooling/" + p])
+        for p in (".claude/settings.json", ".claude/settings.local.json",
+                  ".github/workflows/ci.yml", ".github/workflows/sub/dir/x.yml"):
+            with self.subTest(path=p):
+                self.assertEqual(mod.denied_paths([p]), [p])
+        # near misses stay judgeable
+        for p in (".github/dependabot.yml", ".claude/agents/techlead.md", "go.mod",
+                  "scripts/lib/protected-judge.py.bak", "docs/scripts/pipeline-helper.sh"):
+            with self.subTest(path=p):
+                self.assertEqual(mod.denied_paths([p]), [])
+
+
+#: Every gate file of the judge, in the tooling-repository form.
+GATE_FILES = (
+    "devcontainer/fsm/prompts/protected-judge.md",
+    "devcontainer/fsm-agent-entrypoint.sh",
+    "devcontainer/Dockerfile",
+    "scripts/lib/protected-judge.py",
+    "scripts/lib/protected-approval.py",
+    "scripts/lib/strict-protected-paths.py",
+    "scripts/fsm/protected_approval.py",
+    "scripts/fsm/agent_session.py",
+    "scripts/fsm/epic.py",
+    "scripts/fsm/outputs.py",
+    "scripts/fsm/snapshot.py",
+    "scripts/po-cycle-preflight.py",
+    "scripts/pipeline-helper.sh",
+)
+
+
+class TestNeverApproveRun(JudgeCase):
+    def test_a_section_with_a_gate_path_is_rejected_and_starts_no_judge(self):
+        for p in ("scripts/lib/protected-judge.py", ".claude/tooling/scripts/pipeline-helper.sh",
+                  ".claude/settings.json", ".github/workflows/tests.yml",
+                  ".github/workflows/nested/deep/release.yml"):
+            with self.subTest(path=p):
+                self.fresh()
+                self.set_gh([BODY.replace("- `go.mod`\n", f"- `go.mod`\n- `{p}`\n")])
+                rc, out = self.judge(approve_plan())
+                self.assertNotEqual(rc, 0, out)
+                self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:rejected:", out)
+                self.assertIn("the judge may never approve", out)
+                self.assertIn(p, out)
+                self.assertEqual(self.runs(), [], out)
+                self.assertFalse(self.claims.exists(), out)
+                self.assertFalse(self.record().exists(), out)
 
 
 def judge_module():

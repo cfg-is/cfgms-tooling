@@ -667,8 +667,13 @@ the two writers below make an approval:
     private copy (mode 600) and checks it with the rules of `write` (no
     control character, `section_paths` with no problem, the section hash);
     a failure prints `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts
-    nothing; so does a path on the deny list (`NEVER_APPROVE`, empty until
-    the founder sets it). One judge run per section hash: before the judge
+    nothing; so does a path on the deny list (`NEVER_APPROVE`; the
+    founder's decision of 2026-12-14: the judge may approve any protected
+    path except the gate itself and `.github/workflows/`, so the list holds
+    every file that decides, writes or checks an approval, in the tooling
+    and the `.claude/tooling/` form, `.claude/settings.json`,
+    `.claude/settings.local.json` and `.github/workflows/*`; a person can
+    still approve those with `approve-protected`). One judge run per section hash: before the judge
     starts, the run claims the hash with a file made exclusively in
     `~/.local/state/cfgms/protected-judge-verdicts/` (mode 700 / 600) and
     stores the verdict there; a second run for the same hash prints

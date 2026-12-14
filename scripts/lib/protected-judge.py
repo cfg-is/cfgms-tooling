@@ -15,7 +15,9 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
 1. Input. The copy is checked with the rules of `protected-approval.py
    write`: no control character, the paths of `section_paths` with no
    problem, and the section hash; then no path may be on the deny list
-   (`NEVER_APPROVE`, empty today). A failure prints
+   (`NEVER_APPROVE`: the judge's own gate files in the tooling and the
+   cfgms form, `.claude/settings*.json` and `.github/workflows/*`). A
+   failure prints
    `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1) and starts no judge.
 2. One judge run per section hash. The first run for a hash claims it
    (`<state>/protected-judge-verdicts/<owner>__<name>-<n>-<sha256>.json`,
@@ -100,10 +102,34 @@ SEAM_TIMEOUT_ENV = "CFGMS_TEST_PROTECTED_JUDGE_TIMEOUT_SECS"
 APPROVE = "JUDGE_APPROVE"
 REJECT_PREFIX = "JUDGE_REJECT:"
 
-#: Paths (fnmatch patterns) that the judge may never approve: a section that
-#: lists one is rejected before any judge starts. Empty until the founder
-#: decides the list; `approve-protected` stays the person's override.
-NEVER_APPROVE = ()
+#: The judge's own gate files, in the tooling-repository form; NEVER_APPROVE
+#: lists each one also under `.claude/tooling/` (the cfgms form).
+GATE_FILES = (
+    "devcontainer/fsm/prompts/protected-judge.md",  # the judge's rules
+    "devcontainer/fsm-agent-entrypoint.sh",         # renders the prompt, sets the judge's tools
+    "devcontainer/Dockerfile",                      # bakes the prompt and the entrypoint
+    "scripts/lib/protected-judge.py",               # this file: decides and writes
+    "scripts/lib/protected-approval.py",            # the record writer
+    "scripts/lib/strict-protected-paths.py",        # checks the section's paths
+    "scripts/fsm/protected_approval.py",            # record format, hash, reader check
+    "scripts/fsm/agent_session.py",                 # the judge's container and credential refusal
+    "scripts/fsm/epic.py",                          # owner start: honours a record
+    "scripts/fsm/outputs.py",                       # section reader, follow-up strip
+    "scripts/fsm/snapshot.py",                      # PROTECTED_GLOBS: what is protected
+    "scripts/po-cycle-preflight.py",                # extract_section: the hashed section
+    "scripts/pipeline-helper.sh",                   # the verbs
+)
+
+#: Paths (fnmatch patterns; `*` matches `/` too) that the judge may never
+#: approve: a section that lists one is rejected before any judge starts.
+#: The founder's decision of 2026-12-14: any protected path except the gate
+#: itself and `.github/workflows/`. `approve-protected` stays the person's
+#: override.
+NEVER_APPROVE = GATE_FILES + tuple(".claude/tooling/" + p for p in GATE_FILES) + (
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".github/workflows/*",
+)
 
 _WRAPPER_TAG = re.compile(r"<(\s*/?\s*context-file)", re.IGNORECASE)
 
