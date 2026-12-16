@@ -26,6 +26,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
@@ -89,12 +90,51 @@ class TestStopALiveRun(StopCase):
         self.assert_stopped(rc, out)
 
 
+class TestSupervisorAge(unittest.TestCase):
+    """supports_stop: stop_request.py next to supervisor.py, older than the
+    process. This test process stands in for the supervisor."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)], check=False))
+        self.script = self.tmp / "scripts" / "fsm" / "supervisor.py"
+        self.script.parent.mkdir(parents=True)
+        self.script.write_text("")
+
+    def test_no_stop_request_py_is_too_old(self):
+        self.assertFalse(stop_request.supports_stop(os.getpid(), self.script))
+
+    def test_a_stop_request_py_newer_than_the_process_is_too_old(self):
+        sib = self.script.parent / "stop_request.py"
+        sib.write_text("")
+        os.utime(sib, (time.time() + 60, time.time() + 60))
+        self.assertFalse(stop_request.supports_stop(os.getpid(), self.script))
+        os.utime(sib, (time.time() - 10 ** 6, time.time() - 10 ** 6))
+        self.assertTrue(stop_request.supports_stop(os.getpid(), self.script))
+
+    def test_no_lock_or_a_free_lock_is_refused(self):
+        with self.assertRaises(stop_request.Refused) as cm:
+            stop_request.lock_holder(self.tmp, "epic-900-x")
+        self.assertEqual(str(cm.exception), "no_lock")
+        (self.tmp / "lock").write_text(f"{os.getpid()}\n")
+        with self.assertRaises(stop_request.Refused) as cm:
+            stop_request.lock_holder(self.tmp, "epic-900-x")
+        self.assertEqual(str(cm.exception), "not_running")
+
+
 class TestRequestFile(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())
         self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)], check=False))
         self.run_dir = self.tmp / "epic-900-x"
         self.run_dir.mkdir()
+        # the live supervisor that holds the run lock, with stop support
+        # (found and checked from /proc: po_act_stop_run.test.sh)
+        for name, value in (("lock_holder", (1, Path("/x/scripts/fsm/supervisor.py"), 1)),
+                            ("supports_stop", True)):
+            patcher = mock.patch.object(stop_request, name, return_value=value)
+            patcher.start()
+            self.addCleanup(patcher.stop)
 
     def cli(self, *args):
         fields = dict(run_id="epic-900-x", run_dir=str(self.run_dir), reason="", reason_file="")

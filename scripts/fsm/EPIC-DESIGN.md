@@ -1248,6 +1248,18 @@ owner that wants to leak.
   `FAILED(stopped_by_orc)`, `FSM_STOP_ENDED_OTHERWISE:<run>:<state>:<reason>`
   when it was already ending another way (for example REPORT), or
   `FSM_STOP_PENDING:<run>`.
+  A run started before stop-run existed cannot read the file: its
+  supervisor runs the run's tooling snapshot, and a resume runs the same
+  snapshot. `stop_request.py` sees this from the process (the lock's PID,
+  checked in `/proc/locks` to hold the lock and to be this user's
+  `supervisor.py`; its code is new enough when `stop_request.py` is next to
+  that `supervisor.py` and older than the process). Then it sends that one
+  process SIGTERM through a pidfd (`FSM_STOP_SIGNALLED:<run>:<pid>`); the
+  supervisor records the interruption and exits, as after a crash;
+  `po-act.sh` waits for the lock, runs `supervisor.py abandon --reason
+  stopped_by_orc` (the owner container is removed, the lease released, the
+  run ends ABANDONED, which opens no `--retry` window) and sets the item
+  `Blocked`: `FSM_STOPPED:<run>:abandoned`.
   The supervisor stays the only writer of the run: its owner loop
   (`stop_requested`) reads the file on each pass, records the reason once
   (a note with `stopped_by_orc` and an `error` text, which `po-act.sh
