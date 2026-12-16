@@ -367,32 +367,57 @@ class GhCLI:
             return None
 
     #: Check-run conclusions that count as a failed job.
-    FAILED_JOB_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure"})
+    #: Check-run conclusions that count as a failed job; a job that failed
+    #: by itself sorts before one that was cancelled (a fail-fast sibling).
+    FAILED_JOB_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "cancelled")
+    #: The most pages of check runs read (100 a page).
+    CHECK_RUN_PAGES = 5
+    #: The most bytes of one job log kept (its tail).
+    JOB_LOG_CAP = 8 * 1024 * 1024
 
-    def failed_check_jobs(self, sha):
-        """The failed GitHub Actions jobs of a commit: [{"id", "name",
-        "conclusion"}] (a check run of GitHub Actions has the job's id).
-        None when the list cannot be read."""
-        proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/commits/{sha}/check-runs",
-                         "-f", "per_page=100"], check=False)
-        if proc.returncode != 0:
-            return None
+    def failed_check_jobs(self, sha, timeout=60):
+        """The failed GitHub Actions jobs of a commit: ([{"id", "name",
+        "conclusion"}], complete), failed ones before cancelled ones (a
+        check run of GitHub Actions has the job's id). `complete` is False
+        when not every check run could be listed. None when the list cannot
+        be read."""
+        runs, total = [], None
         try:
-            runs = json.loads(proc.stdout.decode())["check_runs"]
-            return [{"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
+            for page in range(1, self.CHECK_RUN_PAGES + 1):
+                proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/commits/{sha}/check-runs",
+                                 "-f", "per_page=100", "-f", f"page={page}"],
+                                timeout=timeout, check=False)
+                if proc.returncode != 0:
+                    return None
+                data = json.loads(proc.stdout.decode())
+                total = int(data["total_count"])
+                batch = data["check_runs"]
+                runs.extend(batch)
+                if len(batch) < 100 or len(runs) >= total:
+                    break
+            jobs = [{"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
                      "conclusion": str(r.get("conclusion") or "")}
                     for r in runs
                     if ((r.get("app") or {}).get("slug") == "github-actions"
                         and str(r.get("conclusion") or "") in self.FAILED_JOB_CONCLUSIONS)]
-        except (ValueError, KeyError, TypeError, AttributeError):
+        except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
             return None
+        jobs.sort(key=lambda j: self.FAILED_JOB_CONCLUSIONS.index(j["conclusion"]))
+        return jobs, len(runs) >= (total or 0)
 
-    def job_log(self, job_id, timeout=120):
-        """The log of one GitHub Actions job as bytes, or None when it cannot
-        be read (GitHub serves it only to a signed-in request)."""
-        proc = self._gh(["api", f"repos/{self.repo}/actions/jobs/{int(job_id)}/logs"],
-                        timeout=timeout, check=False)
-        return proc.stdout if proc.returncode == 0 else None
+    def job_log(self, job_id, timeout=60):
+        """The last JOB_LOG_CAP bytes of the log of one GitHub Actions job,
+        or None when it cannot be read in `timeout` seconds (GitHub serves it
+        only to a signed-in request). A job log holds colour codes, which
+        `gh api` refuses to print without --allow-escape-sequences; the
+        caller (cilog.py) removes them."""
+        try:
+            proc = self._gh(["api", "--allow-escape-sequences",
+                             f"repos/{self.repo}/actions/jobs/{int(job_id)}/logs"],
+                            timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return None
+        return proc.stdout[-self.JOB_LOG_CAP:] if proc.returncode == 0 else None
 
     def create_pr(self, branch, base, title, body_file, draft=False):
         args = ["pr", "create", "--repo", self.repo, "--head", branch, "--base", base,

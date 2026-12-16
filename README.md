@@ -838,7 +838,8 @@ See `scripts/fsm/DESIGN.md` §7.1.
 
 ## Waking a live owner: po-act.sh wake
 
-An owner cannot read GitHub from its container. When its checks fail, the
+An owner cannot read CI job logs from its container (GitHub serves them
+only to a signed-in request). When its checks fail, the
 supervisor copies the failed CI job logs to `/fsm/context/slices/<n>/checks.log`
 for it (`scripts/fsm/cilog.py`). When orc finds more (a develop defect, a
 cause outside the log), it writes what it found as a note in the epic's own folder of the memory clone,

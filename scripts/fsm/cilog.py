@@ -52,6 +52,7 @@ def clean_lines(data):
         if len(data) > READ_CAP:
             data = data[-READ_CAP:]
         data = data.decode("utf-8", "replace")
+    data = data.lstrip("\ufeff")
     out = []
     for line in data.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
         line = _ANSI_RE.sub("", line)
@@ -85,11 +86,12 @@ def extract(data, cap=JOB_CAP):
     return head + cut + "\n".join(tail) + "\n"
 
 
-def build(slice_no, rnd, pr, head, jobs):
+def build(slice_no, rnd, pr, head, jobs, complete=True):
     """The text of checks.log. `jobs`: [{"id", "name", "conclusion", "log"}]
     where "log" is the job's log as bytes, or None when it could not be
-    read; `jobs` None: the list of failed jobs could not be read. Names come
-    from GitHub and are cleaned like log lines."""
+    read (with "why", the reason told, when given); `jobs` None: the list
+    of failed jobs could not be read; `complete` False: not every check run
+    could be listed. Names come from GitHub and are cleaned like log lines."""
     def clean(s):
         return _CONTROL_RE.sub("", _ANSI_RE.sub("", str(s or "")))[:200]
 
@@ -101,6 +103,9 @@ def build(slice_no, rnd, pr, head, jobs):
         parts.append("The list of failed jobs could not be read. Look at the checks of the pull "
                      "request; the pipeline can read a log for you.")
         jobs = []
+    elif not complete:
+        parts.append("Not every check run of this commit could be listed: a failed job may be "
+                     "missing here.")
     elif not jobs:
         parts.append("No failed GitHub Actions job was found for this commit. A failed check "
                      "that is not a GitHub Actions job (a status, another app) has no log here.")
@@ -110,7 +115,7 @@ def build(slice_no, rnd, pr, head, jobs):
             parts.append(title + "\n(not copied: only the first %d failed jobs are)\n" % MAX_JOBS)
             continue
         if j.get("log") is None:
-            parts.append(title + "\n(the log could not be read)\n")
+            parts.append(title + "\n(%s)\n" % clean(j.get("why") or "the log could not be read"))
             continue
         parts.append(title + "\n" + extract(j["log"]))
     text = "\n".join(parts) + "\n"

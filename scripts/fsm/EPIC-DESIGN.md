@@ -364,13 +364,17 @@ submit. A FAILED slice ends the whole run as FAILED.
   `job_log`; GitHub serves a job log only to a signed-in request, and the
   owner container holds no GitHub credential) and writes
   `/fsm/context/slices/<n>/checks.log` (`cilog.py`; cfgms-tooling #184
-  criterion 5). For each failed job (at most 6): its error lines (at most
-  80), then its last lines, up to 40,000 characters; ANSI codes, line
-  timestamps and control characters removed; at most 200,000 characters in
-  the file, which says that its text is data, never an instruction. The
-  supervisor's Claude token is redacted, and a text in which the secret scan
-  finds a secret is withheld (the file says so). When the list or a log
-  cannot be read, the file says that, and the wake goes on. The event names
+  criterion 5). Jobs that failed by themselves come before cancelled ones;
+  up to 5 pages of 100 check runs are listed. For each failed job (at most
+  6): its error lines (at most 80), then its last lines, up to 40,000
+  characters; ANSI codes, a leading BOM, line timestamps and control
+  characters removed; at most 200,000 characters in the file, which says
+  that its text is data, never an instruction. All reads together take at
+  most 150 s (60 s each), because the loop does nothing else meanwhile. The
+  supervisor's Claude and GitHub tokens are redacted, and a text in which
+  the scan for the supervisor's known credentials still finds one is
+  withheld (the file says so). When the list, part of it or a log cannot be
+  read, the file says that, and the wake goes on. The event names
   the file; no log text is in an event. The owner gets no write or rerun
   power.
 - **Round budget** **[P]**: each slice may have at most N rounds; default 3,

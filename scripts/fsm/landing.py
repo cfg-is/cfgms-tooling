@@ -3,10 +3,10 @@
 landing: what happened to the pull request of a published slice (epic-mode
 design §4, LANDING).
 
-After PUBLISH the supervisor only watches. The owner reads the checks, the
-review and the queue itself; the one thing the supervisor copies for it is
-the failed CI job logs (epic.py write_checks_log, cilog.py), which GitHub
-serves only to a signed-in request. The
+After PUBLISH the supervisor only watches. The one thing it copies for the
+owner is the failed CI job logs (epic.py write_checks_log, cilog.py): GitHub
+serves a job log only to a signed-in request, and the owner container holds
+no GitHub credential. The
 supervisor needs to know one thing, when to wake the owner, and `signal()`
 answers it from one read of the pull request:
 

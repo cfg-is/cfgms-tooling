@@ -53,11 +53,12 @@ class TestLanding(EpicCase):
         # whose log GitHub refuses, one passed job, one job of another app
         st = self.f.gh()
         st["check_runs"] = {head1: [
+            {"id": 505, "name": "sibling", "conclusion": "cancelled"},
             {"id": 501, "name": "unit-tests", "conclusion": "failure"},
             {"id": 502, "name": "windows", "conclusion": "timed_out"},
             {"id": 503, "name": "lint", "conclusion": "success"},
             {"id": 504, "name": "other-app", "conclusion": "failure", "app": "some-app"}]}
-        st["job_logs"] = {"501": ("2026-12-16T02:00:00.1234567Z \x1b[31mok   pkg/a\x1b[0m\n"
+        st["job_logs"] = {"501": ("\ufeff2026-12-16T02:00:00.1234567Z \x1b[31mok   pkg/a\x1b[0m\n"
                                   "2026-12-16T02:00:01.0000000Z --- FAIL: TestThing (0.01s)\n"
                                   "2026-12-16T02:00:01.0000000Z     a_test.go:9: expected 1, got 2\n"
                                   "2026-12-16T02:00:01.5000000Z     tokens " + CLAUDE_TOKEN + " " + GH_TOKEN + "\n"
@@ -72,6 +73,9 @@ class TestLanding(EpicCase):
         self.assertIn("--- FAIL: TestThing (0.01s)", log)
         self.assertIn("a_test.go:9: expected 1, got 2", log)
         self.assertIn("=== windows (job 502, timed_out) ===\n(the log could not be read)", log)
+        # a job that failed by itself comes before a cancelled one
+        self.assertLess(log.index("=== unit-tests"), log.index("=== sibling (job 505, cancelled)"))
+        self.assertIn("\nok   pkg/a\n", log)                 # BOM and timestamp gone
         self.assertNotIn("lint", log)
         self.assertNotIn("other-app", log)
         self.assertNotIn("\x1b", log)

@@ -256,9 +256,12 @@ def main():
                 return 1
             sha = path.split("/commits/")[1].split("/")[0]
             runs = s.get("check_runs", {}).get(sha, [])
+            fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
+            per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
             print(json.dumps({"total_count": len(runs), "check_runs": [
                 {"id": r["id"], "name": r["name"], "status": "completed", "conclusion": r["conclusion"],
-                 "app": {"slug": r.get("app", "github-actions")}} for r in runs]}))
+                 "app": {"slug": r.get("app", "github-actions")}}
+                for r in runs[(page - 1) * per:page * per]]}))
             return 0
         if "/actions/jobs/" in path and path.endswith("/logs"):
             # GhCLI.job_log: "job_logs" in the state, by job id
@@ -266,6 +269,11 @@ def main():
             text = s.get("job_logs", {}).get(job)
             if fail == "job-log" or text is None:
                 print("HTTP 403: Must have admin rights to Repository.", file=sys.stderr)
+                return 1
+            if "\x1b" in text and "--allow-escape-sequences" not in argv:
+                # real gh (2.107) refuses to print a terminal escape sequence
+                print("the response contains terminal escape sequences; pass "
+                      "--allow-escape-sequences to output it anyway", file=sys.stderr)
                 return 1
             sys.stdout.write(text)
             return 0

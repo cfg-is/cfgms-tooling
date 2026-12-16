@@ -20,6 +20,9 @@ class TestClean(unittest.TestCase):
                                   b"plain\n\n\n")
         self.assertEqual(lines, ["red a\tb", "plain"])
 
+    def test_a_leading_bom_goes_and_the_first_timestamp_with_it(self):
+        self.assertEqual(cilog.clean_lines("\ufeff2026-12-16T02:00:00.1Z first\n".encode()), ["first"])
+
     def test_bad_utf8_is_replaced_not_fatal(self):
         self.assertEqual(cilog.clean_lines(b"a\xffb"), ["a�b"])
 
@@ -65,6 +68,18 @@ class TestBuild(unittest.TestCase):
     def test_no_failed_job_and_an_unreadable_list_are_told_apart(self):
         self.assertIn("No failed GitHub Actions job was found", cilog.build(1, 1, 1, "a" * 40, []))
         self.assertIn("The list of failed jobs could not be read", cilog.build(1, 1, 1, "a" * 40, None))
+
+    def test_an_incomplete_list_is_said_and_not_called_empty(self):
+        out = cilog.build(1, 1, 1, "a" * 40, [], complete=False)
+        self.assertIn("Not every check run of this commit could be listed", out)
+        self.assertNotIn("No failed GitHub Actions job was found", out)
+        self.assertNotIn("No failed GitHub Actions job was found", cilog.build(1, 1, 1, "a" * 40, None))
+
+    def test_the_reason_a_log_was_not_read_is_told(self):
+        j = self.job(1, None)
+        j["why"] = "not read: the time for reading logs ran out"
+        out = cilog.build(1, 1, 1, "a" * 40, [j])
+        self.assertIn("=== job-1 (job 1, failure) ===\n(not read: the time for reading logs ran out)", out)
 
     def test_only_max_jobs_are_copied_the_rest_are_named(self):
         jobs = [self.job(i) for i in range(cilog.MAX_JOBS + 2)]
