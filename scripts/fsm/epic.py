@@ -72,6 +72,7 @@ import safefs                        # noqa: E402
 import slices as S                   # noqa: E402
 import snapshot                      # noqa: E402
 import state as statemod             # noqa: E402
+import stop_request                  # noqa: E402
 import submit                        # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
@@ -171,6 +172,8 @@ NET_RETRIES = 30
 #: cfgms checkout has them. A definition of the same name in the workspace
 #: does not replace them.
 HARNESS_AGENTS = ("owner", "judge")
+#: The end reason of a run that orc ended (`po-act.sh stop-run`, stop_request.py).
+STOPPED_BY_ORC = "stopped_by_orc"
 
 
 def slice_branch(epic, number):
@@ -2158,6 +2161,22 @@ class EpicSupervisor(sup.Supervisor):
                  f"seconds={res['duration_seconds']} submits={t['submits']}"
                  f"{' ' + res['error'] if res['error'] else ''}")
 
+    def stop_requested(self):
+        """True when orc asked to end this run (`po-act.sh stop-run`,
+        stop_request.py). The reason is recorded once, as a note with an
+        `error` text that `po-act.sh run-failure` shows. The loop then ends
+        the run as FAILED(stopped_by_orc): the normal end stops the owner
+        container and a running turn, releases the lease and sets the
+        project item Blocked."""
+        reason = stop_request.read_request(self.run.path)
+        if reason is None:
+            return False
+        if not any(r.get("type") == "note" and "stopped_by_orc" in r for r in self.run.records()):
+            self.run.append("note", state="owner", stopped_by_orc=reason,
+                            error=f"orc ended the run: {reason}")
+            self.log(f"orc ended the run: {reason}")
+        return True
+
     # --- the loop ----------------------------------------------------------------------------
     def loop(self):
         self.try_fetch_develop()      # after a restart GitHub may be away; the last known tip stays
@@ -2179,6 +2198,8 @@ class EpicSupervisor(sup.Supervisor):
             self.step_slices()
             self.poll_landing()
             self.handle_wakes()
+            if self.stop_requested():
+                return T.FAILED, STOPPED_BY_ORC
             self.collect_turn()
             if self._turn is None:
                 step = O.next_step(self.facts())
