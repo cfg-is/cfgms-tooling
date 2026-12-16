@@ -366,6 +366,34 @@ class GhCLI:
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             return None
 
+    #: Check-run conclusions that count as a failed job.
+    FAILED_JOB_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure"})
+
+    def failed_check_jobs(self, sha):
+        """The failed GitHub Actions jobs of a commit: [{"id", "name",
+        "conclusion"}] (a check run of GitHub Actions has the job's id).
+        None when the list cannot be read."""
+        proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/commits/{sha}/check-runs",
+                         "-f", "per_page=100"], check=False)
+        if proc.returncode != 0:
+            return None
+        try:
+            runs = json.loads(proc.stdout.decode())["check_runs"]
+            return [{"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
+                     "conclusion": str(r.get("conclusion") or "")}
+                    for r in runs
+                    if ((r.get("app") or {}).get("slug") == "github-actions"
+                        and str(r.get("conclusion") or "") in self.FAILED_JOB_CONCLUSIONS)]
+        except (ValueError, KeyError, TypeError, AttributeError):
+            return None
+
+    def job_log(self, job_id, timeout=120):
+        """The log of one GitHub Actions job as bytes, or None when it cannot
+        be read (GitHub serves it only to a signed-in request)."""
+        proc = self._gh(["api", f"repos/{self.repo}/actions/jobs/{int(job_id)}/logs"],
+                        timeout=timeout, check=False)
+        return proc.stdout if proc.returncode == 0 else None
+
     def create_pr(self, branch, base, title, body_file, draft=False):
         args = ["pr", "create", "--repo", self.repo, "--head", branch, "--base", base,
                 "--title", title, "--body-file", str(body_file)]

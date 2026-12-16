@@ -3,8 +3,9 @@
 wake: orc starts one owner turn in a live epic run, with an event that points
 the owner at a note that orc wrote.
 
-The owner cannot read failed CI logs from its container. Orc can, and writes
-what it found as a note in the epic's own folder of the shared memory clone,
+The owner cannot read GitHub from its container. The failed CI job logs are
+copied for it at checks_failed (epic.py write_checks_log, cilog.py). When orc
+finds more, it writes what it found as a note in the epic's own folder of the shared memory clone,
 `<memory_dir>/areas/<area>/epics/<N>/orc-*.md`. Then
 
     po-act.sh wake <RUN_ID> --slice <N> --note-file <path>

@@ -61,6 +61,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import cilog                         # noqa: E402
 import landing                       # noqa: E402
 import outputs                       # noqa: E402
 import protected_approval            # noqa: E402
@@ -1759,6 +1760,7 @@ class EpicSupervisor(sup.Supervisor):
                     info = {"pr": s.pr}
                     if sig == "checks_failed":
                         info.update(self.base_tip_stake(s.number))
+                        self.write_checks_log(s, view.get("head") or "")
                     self.stake(s.number, sig, info=info)
                 elif ("wakes", s.number, s.ctx.round) not in self._noted:
                     self.note_once(("wakes", s.number, s.ctx.round), warning=f"slice {s.number} round "
@@ -1774,6 +1776,41 @@ class EpicSupervisor(sup.Supervisor):
                 self.check_base_moved(s)
         else:
             self.close_moved(s)
+
+    def write_checks_log(self, s, head):
+        """Before the owner is woken for checks_failed: the failed CI job
+        logs of the head commit, read on the host (the owner has no GitHub
+        credential), cleaned and capped (cilog.build), into the slice's
+        context folder as checks.log. Never stops the wake: when nothing can
+        be read, the file says so. A text in which the secret scan finds a
+        secret is not written; the file says that it was withheld."""
+        n = s.number
+        try:
+            jobs = self.svc.gh.failed_check_jobs(head) if head else None
+            for j in (jobs or [])[:cilog.MAX_JOBS]:
+                j["log"] = self.svc.gh.job_log(j["id"])
+            text = cilog.build(n, s.ctx.round, s.pr, head, jobs)
+            token, _ = self.svc.claude_token()
+            for secret in (token, self.svc.gh.token()):
+                if secret:
+                    text = text.replace(secret, "[REDACTED]")
+            if self.scanner().scan_texts({cilog.FILE_NAME: text}):
+                text = (f"The CI failure logs of slice {n} round {s.ctx.round} were withheld: "
+                        "the secret scan found a secret in them.\n")
+                self.note_once(("checks_log_secret", n, s.ctx.round),
+                               warning=f"slice {n}: checks.log withheld (secret scan)")
+        except sup.Interrupted:
+            raise
+        except Exception as exc:
+            self.note_once(("checks_log", n, type(exc).__name__),
+                           warning=f"slice {n}: CI logs not read: {type(exc).__name__}: {str(exc)[:200]}")
+            text = (f"The CI failure logs of slice {n} round {s.ctx.round} could not be read "
+                    "by the supervisor.\n")
+        try:
+            safefs.write_file(self.slice_dir(n), cilog.FILE_NAME, text, mode=0o644)
+        except OSError as exc:
+            self.note_once(("checks_log_write", n, type(exc).__name__),
+                           warning=f"slice {n}: checks.log not written: {type(exc).__name__}")
 
     def base_tip_stake(self, n):
         """The base-branch tip to stake when slice `n` enters

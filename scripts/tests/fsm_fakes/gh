@@ -248,6 +248,27 @@ def main():
     if argv[0] == "api":
         path = [a for a in argv[1:] if not a.startswith("-") and "/" in a and "=" not in a]
         path = path[0] if path else ""
+        if "/commits/" in path and path.endswith("/check-runs"):
+            # GhCLI.failed_check_jobs: "check_runs" in the state, by commit sha
+            # (each {"id", "name", "conclusion", "app": "github-actions"})
+            if fail == "check-runs":
+                print("HTTP 502: Bad Gateway", file=sys.stderr)
+                return 1
+            sha = path.split("/commits/")[1].split("/")[0]
+            runs = s.get("check_runs", {}).get(sha, [])
+            print(json.dumps({"total_count": len(runs), "check_runs": [
+                {"id": r["id"], "name": r["name"], "status": "completed", "conclusion": r["conclusion"],
+                 "app": {"slug": r.get("app", "github-actions")}} for r in runs]}))
+            return 0
+        if "/actions/jobs/" in path and path.endswith("/logs"):
+            # GhCLI.job_log: "job_logs" in the state, by job id
+            job = path.split("/actions/jobs/")[1].split("/")[0]
+            text = s.get("job_logs", {}).get(job)
+            if fail == "job-log" or text is None:
+                print("HTTP 403: Must have admin rights to Repository.", file=sys.stderr)
+                return 1
+            sys.stdout.write(text)
+            return 0
         if "/statuses/" in path and "--method" in argv:
             # GhCLI.post_status: kept in the state for the tests to read
             if fail == "status":
