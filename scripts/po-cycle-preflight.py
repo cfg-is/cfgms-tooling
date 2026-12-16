@@ -31,13 +31,12 @@ dependency-pin-check.yml on develop are red on an advisory (REST reads only).
   jobs          one entry per scan job (trivy-scan (scan), nancy-scan, Scan
                 Controller Image, Scan Steward Image, Weekly Dependency CVE
                 Scan): {workflow, job, run_id, head_sha, created_at,
-                conclusion, verdict}; verdict is findings, findings_other,
-                infrastructure, green or no_run (no run: run_id etc. are
-                null). findings_other: a Trivy job red on findings with no
-                vulnerability advisory in its category (secret or
-                misconfiguration findings only)
-  advisory_red  true when at least one job's verdict is findings (a Trivy
-                job needs a vulnerability advisory in its category)
+                conclusion, verdict}; verdict is findings, infrastructure,
+                green or no_run (no run: run_id etc. are null). A run whose
+                conclusion is success makes each of its jobs green without
+                a jobs read; that assumes no job-level continue-on-error in
+                the three workflows
+  advisory_red  true when at least one job's verdict is findings
   advisories    [{id, package, installed, fixed, severity, categories}], one
                 per distinct (id, package, installed): from open Trivy
                 code-scanning alerts on develop that have an
@@ -59,7 +58,7 @@ degraded_reasons line (workflow file, job, run id); a failed REST read adds a
 line naming the call and never sets advisory_red. The reads stop at
 DEPSCAN_DEADLINE_S; an overrun adds a line and keeps advisory_red false. A
 red scan does not block dispatch. The summary carries {advisory_red,
-red_jobs}; red_jobs lists the jobs with verdict findings or findings_other.
+red_jobs}; red_jobs lists the jobs with verdict findings.
 """
 
 import importlib.util
@@ -5589,7 +5588,6 @@ DEPENDENCY_SCAN_JOBS = (
      "Scan dependency graph for known vulnerabilities", None),
 )
 _DEPSCAN_BY_JOB = {job: (kind, step) for _wf, job, kind, step, _cat in DEPENDENCY_SCAN_JOBS}
-_DEPSCAN_CATEGORY = {job: cat for _wf, job, _kind, _step, cat in DEPENDENCY_SCAN_JOBS}
 DEPSCAN_RUN_EVENTS = ("schedule", "workflow_dispatch")
 DEPSCAN_ALERT_MAX_PAGES = 10
 DEPSCAN_NANCY_MAX_PAIRS = 200
@@ -5597,11 +5595,6 @@ DEPSCAN_NANCY_MAX_PAIRS = 200
 # that would start after it is skipped (each gh call has its own 60 s timeout).
 DEPSCAN_DEADLINE_S = 120
 _DEPSCAN_FIELD_MAX = 200
-# Verdicts that make a job red. `findings_other`: a Trivy job red on findings
-# with no vulnerability advisory in its category (secret or misconfiguration
-# findings only); it is listed in red_jobs but does not set advisory_red.
-DEPSCAN_RED_VERDICTS = ("findings", "findings_other")
-
 _ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 # A Trivy log line at FATAL level: the runner's timestamp (optional), Trivy's
 # own timestamp, then the level field.
@@ -5611,10 +5604,15 @@ _TRIVY_FATAL_RE = re.compile(
 # Nancy's summary row (Nancy v2.1.1 prints it on every completed scan).
 _NANCY_VULN_ROW_RE = re.compile(
     r"^(?:\S+\s+)?┃\s*Vulnerable Dependencies\s*┃\s*(\d+)\s*┃", re.MULTILINE)
-# A vulnerable package row: `┃ [n/m]pkg:golang/<module>@<version> ┃`. Only the
-# coordinate right after the [n/m] marker counts, so a vulnerability title
-# row that quotes a coordinate does not add an advisory.
-_NANCY_COORD_RE = re.compile(r"┃\s*\[\d+/\d+\]pkg:golang/([A-Za-z0-9._~+\-/]+)@([A-Za-z0-9._+\-]+)")
+# A vulnerable package: Nancy v2.1.1 (auditlogtextformatter.go
+# logVulnerablePackage) prints the coordinate alone on its line, in bold red,
+# then a line `N known vulnerabilities affecting installed version `. With
+# the escape sequences gone, the line is the runner's timestamp (optional)
+# and the bare coordinate; a table row (`┃ …`) that quotes a coordinate, such
+# as a vulnerability title, does not match (nancy_log_advisories).
+_RUNNER_TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s?")
+_NANCY_COORD_RE = re.compile(r"^\s*pkg:golang/([A-Za-z0-9._~+\-/]+)@([A-Za-z0-9._+\-]+)\s*$")
+_NANCY_KNOWN_VULNS_RE = re.compile(r"^\s*\d+ known vulnerabilities affecting installed version\s*$")
 
 
 def _strip_ansi(text):
@@ -5654,9 +5652,7 @@ def classify_dependency_scan_job(job_name, job, log_text=None):
       nancy        the scan step is the only failed step and the log has the
                    summary row `Vulnerable Dependencies ┃ N ┃` with N > 0.
     Any other failure, and a cancelled, timed_out or startup_failure job, is
-    infrastructure. A skipped or absent job is no_run. Whether a Trivy
-    finding is a vulnerability is decided later from the code-scanning alerts
-    (confirm_trivy_findings).
+    infrastructure. A skipped or absent job is no_run.
     """
     if job_name not in _DEPSCAN_BY_JOB:
         raise ValueError(f"not a dependency scan job: {job_name!r}")
@@ -5681,23 +5677,6 @@ def classify_dependency_scan_job(job_name, job, log_text=None):
     return "findings" if counts and max(counts) > 0 else "infrastructure"
 
 
-def confirm_trivy_findings(job_name, verdict, advisories):
-    """The final verdict of a Trivy job with verdict `findings`: `findings`
-    when `advisories` (None: the alerts were not read) holds a vulnerability
-    advisory in the job's category; `findings_other` when the alerts were
-    read and hold none (the job failed on secret or misconfiguration
-    findings); `infrastructure` when the alerts were not read (unknown).
-    Any other verdict, and a Nancy job, is returned unchanged."""
-    category = _DEPSCAN_CATEGORY.get(job_name)
-    if verdict != "findings" or category is None:
-        return verdict
-    if advisories is None:
-        return "infrastructure"
-    if any(category in a.get("categories", []) for a in advisories):
-        return "findings"
-    return "findings_other"
-
-
 def _depscan_field(value):
     """A short single-line text field from scanner output, or None."""
     if value is None:
@@ -5708,15 +5687,20 @@ def _depscan_field(value):
 
 def nancy_log_advisories(log_text):
     """`(module, version)` pairs, in log order and without repeats, from
-    Nancy's vulnerable package rows (`┃ [n/m]pkg:golang/<module>@<version>`)."""
-    seen, pairs = set(), []
-    for line in _strip_ansi(log_text).splitlines():
-        for module, version in _NANCY_COORD_RE.findall(line):
-            pair = (_depscan_field(module), _depscan_field(version))
-            if pair not in seen:
-                seen.add(pair)
-                pairs.append(pair)
-    return pairs
+    Nancy v2.1.1's vulnerable package lines: a line that is only
+    `pkg:golang/<module>@<version>` (after the escape sequences and the
+    runner's timestamp) and is followed by the line `N known
+    vulnerabilities affecting installed version`. Nancy also prints bare
+    coordinate lines for non-vulnerable packages (logPackage) and for
+    packages it cannot scan (logInvalidSemVerWarning), without that line,
+    so a coordinate without it is not an advisory."""
+    lines = [_RUNNER_TS_RE.sub("", ln) for ln in _strip_ansi(log_text).splitlines()]
+    pairs = []
+    for i, line in enumerate(lines[:-1]):
+        m = _NANCY_COORD_RE.match(line)
+        if m and _NANCY_KNOWN_VULNS_RE.match(lines[i + 1]):
+            pairs.append((_depscan_field(m.group(1)), _depscan_field(m.group(2))))
+    return list(dict.fromkeys(pairs))
 
 
 def trivy_alert_advisory(alert):
@@ -5929,13 +5913,9 @@ def develop_dependency_scan(degraded_reasons, state=None):
                                    else f"conclusion {entry['conclusion']}")
             jobs_out.append(entry)
 
+    # A failed alerts read adds its own degraded_reasons line and leaves the
+    # Trivy advisories empty; a Trivy job's findings verdict stands.
     advisories = rd.alert_advisories()
-    alert_list = None if advisories is None else list(advisories.values())
-    for entry in jobs_out:
-        verdict = confirm_trivy_findings(entry["job"], entry["verdict"], alert_list)
-        if verdict != entry["verdict"] and verdict == "infrastructure":
-            entry["detail"] = "Trivy findings not confirmed: code-scanning alerts not read"
-        entry["verdict"] = verdict
     details = []
     for entry in jobs_out:
         detail = entry.pop("detail", "")
@@ -6011,12 +5991,16 @@ def _depscan_write_cache(key, details, notes, degraded_reasons):
     path = _depscan_cache_path()
     data = {"read_at": key["read_at"], "jobs": key["jobs"], "advisory_red": key["advisory_red"],
             "advisories": key["advisories"], "job_details": details, "notes": notes}
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
         path.parent.mkdir(parents=True, exist_ok=True)
-        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
         tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
         os.replace(tmp, path)
-    except OSError as e:
+    except (OSError, TypeError, ValueError) as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
         degraded_reasons.append(f"develop dependency scan: cache file not written: {str(e)[:200]}")
 
 
@@ -6708,13 +6692,13 @@ def build_summary(out, cache_path):
         },
         "dispatch_blocked": dispatch_blocked(code_health),
         # develop's newest scheduled dependency scans: red on an advisory, and
-        # the scan jobs red on findings: verdict findings, or findings_other
-        # (secret/misconfiguration only; full entries and advisories in the cache)
+        # the scan jobs with verdict findings (full entries and advisories in
+        # the cache)
         "develop_dependency_scan": {
             "advisory_red": bool((out.get("develop_dependency_scan") or {}).get("advisory_red")),
             "red_jobs": [
                 e.get("job") for e in (out.get("develop_dependency_scan") or {}).get("jobs") or []
-                if e.get("verdict") in DEPSCAN_RED_VERDICTS
+                if e.get("verdict") == "findings"
             ],
         },
         # while develop is broken: the one owner start that may go on (its fix

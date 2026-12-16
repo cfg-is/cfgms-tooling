@@ -121,16 +121,41 @@ def _nancy_table(vulnerable):
     ]) + "\n"
 
 
+def _nancy_vulnerable(ts, coordinate, title):
+    """One vulnerable package as Nancy v2.1.1 prints it (auditlogtextformatter.go
+    logVulnerablePackage): the coordinate alone in bold red, the count line in
+    red (with its trailing space), then a bold table per vulnerability."""
+    return [
+        f"{ts}1Z {ESC}[1;31m{coordinate}{ESC}[0m",
+        f"{ts}2Z {ESC}[31m1 known vulnerabilities affecting installed version{ESC}[0m ",
+        f"{ts}3Z ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓",
+        f"{ts}4Z ┃ {ESC}[31m{title}{ESC}[0m ┃",
+        f"{ts}5Z ┣━━━━━━━━━━━━━━━━━━━━┳━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫",
+        f"{ts}6Z ┃ Description        ┃ A crafted input can exhaust memory.                         ┃",
+        f"{ts}7Z ┣━━━━━━━━━━━━━━━━━━━━╋━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫",
+        f"{ts}8Z ┃ OSS Index ID       ┃ CVE-2026-1111                                               ┃",
+        f"{ts}9Z ┗━━━━━━━━━━━━━━━━━━━━┻━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛",
+    ]
+
+
 def _nancy_findings_log():
-    return "\n".join([
-        "2026-12-09T21:32:52.0000000Z ┏━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┓",
-        "2026-12-09T21:32:52.0000001Z ┃ 2 Vulnerable Packages                                              ┃",
-        "2026-12-09T21:32:52.0000002Z ┣━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┫",
-        "2026-12-09T21:32:52.0000003Z ┃ [1/2]pkg:golang/golang.org/x/net@v0.47.0  ┃ 1 known vulnerabilities affecting installed version ┃",
-        "2026-12-09T21:32:52.0000004Z ┃ [2/2]pkg:golang/github.com/quic-go/quic-go@v0.57.1  ┃ 1 known vulnerabilities affecting installed version ┃",
-        # A vulnerability title row that quotes a coordinate: not an advisory.
-        "2026-12-09T21:32:52.0000005Z ┃ [CVE-2026-1111] Bypass when used with pkg:golang/evil.example/forged@v9.9.9 ┃",
-    ]) + "\n" + _nancy_table(2)
+    lines = [
+        # Non-vulnerable packages (logPackage): bare coordinates in bold green
+        # with no count line after them; not advisories.
+        f"2026-12-09T21:32:51.0000001Z {ESC}[1;32mpkg:golang/github.com/google/uuid@v1.6.0{ESC}[0m",
+        f"2026-12-09T21:32:51.0000002Z {ESC}[1;32mpkg:golang/gopkg.in/yaml.v3@v3.0.1{ESC}[0m",
+        "2026-12-09T21:32:51.0000003Z ",
+        "2026-12-09T21:32:51.0000004Z 112 Non Vulnerable Packages",
+        "2026-12-09T21:32:51.0000005Z ",
+    ]
+    lines += _nancy_vulnerable("2026-12-09T21:32:52.000000", "pkg:golang/golang.org/x/net@v0.47.0",
+                               "[CVE-2026-1111] Uncontrolled Resource Consumption")
+    # A vulnerability title row that quotes a coordinate: not an advisory.
+    lines += _nancy_vulnerable("2026-12-09T21:32:52.100000", "pkg:golang/github.com/quic-go/quic-go@v0.57.1",
+                               "[CVE-2026-2222] Bypass when used with pkg:golang/evil.example/forged@v9.9.9")
+    lines += ["2026-12-09T21:32:52.9000000Z ", "2026-12-09T21:32:52.9000001Z 2 Vulnerable Packages",
+              "2026-12-09T21:32:52.9000002Z "]
+    return "\n".join(lines) + "\n" + _nancy_table(2)
 
 
 def _nancy_token_log():
@@ -296,32 +321,37 @@ class DependencyScanTest(unittest.TestCase):
         self.assertEqual(len(self._depscan_lines(degraded)), 1)
         self.assertEqual(self.pf.classify_dependency_scan_job("trivy-scan (scan)", job), "infrastructure")
 
-    def test_findings_other_without_vulnerability_advisory(self):
-        # The image scan is red, but its category holds only a misconfiguration
-        # alert: red on secret/config findings, not on an advisory.
+    def test_trivy_findings_without_advisory_in_category(self):
+        # The image scan failed on findings, but its category holds only a
+        # misconfiguration alert: the verdict is still findings (the four
+        # verdicts of #165), with no advisory from that category.
         job = _job("Scan Controller Image", "failure", failed=["Run Trivy vulnerability scanner"])
         fake = FakeGh(jobs={"docker-security.yml": _docker_jobs(**{"Scan Controller Image": job})},
                       logs={job["id"]: _trivy_image_log()},
                       alerts=[_alert(1397, "container-controller", MISCONFIG_TEXT),
                               _alert(1676, "container-steward", STDLIB_TEXT)])
         key, degraded = self._scan(fake)
-        self.assertEqual(self._verdicts(key)["Scan Controller Image"], "findings_other")
-        self.assertIs(key["advisory_red"], False)
+        self.assertEqual(self._verdicts(key)["Scan Controller Image"], "findings")
+        self.assertIs(key["advisory_red"], True)
         self.assertEqual(self._depscan_lines(degraded), [])
+        self.assertFalse([a for a in key["advisories"] if "container-controller" in a["categories"]])
         out = {"cycle_generated_at": "x", "degraded": False, "degraded_reasons": [],
                "develop_dependency_scan": key}
         self.assertEqual(self.pf.build_summary(out, "/nonexistent")["develop_dependency_scan"],
-                         {"advisory_red": False, "red_jobs": ["Scan Controller Image"]})
+                         {"advisory_red": True, "red_jobs": ["Scan Controller Image"]})
 
-    def test_trivy_findings_unconfirmed_when_alerts_unread(self):
+    def test_trivy_findings_stand_when_alerts_unread(self):
         job = _job("Scan Controller Image", "failure", failed=["Run Trivy vulnerability scanner"])
         fake = FakeGh(jobs={"docker-security.yml": _docker_jobs(**{"Scan Controller Image": job})},
                       logs={job["id"]: _trivy_image_log()},
                       fail={"code-scanning/alerts": RuntimeError("gh api failed (rc=1): HTTP 502")})
         key, degraded = self._scan(fake)
-        self.assertEqual(self._verdicts(key)["Scan Controller Image"], "infrastructure")
-        self.assertIs(key["advisory_red"], False)
-        self.assertTrue(any("alerts not read" in d for d in degraded), degraded)
+        self.assertEqual(self._verdicts(key)["Scan Controller Image"], "findings")
+        self.assertIs(key["advisory_red"], True)
+        self.assertEqual(key["advisories"], [])
+        lines = self._depscan_lines(degraded)
+        self.assertEqual(len(lines), 1, lines)
+        self.assertIn("code-scanning/alerts", lines[0])
 
     def test_deadline_overrun(self):
         # Each read takes 50 s against a 120 s budget: the trivy findings job's
@@ -340,8 +370,10 @@ class DependencyScanTest(unittest.TestCase):
         self.assertLessEqual(len(fake.calls), 4, fake.calls)
 
     def test_nancy_pairs_capped(self):
-        rows = "\n".join(f"2026-12-09T21:32:52.0Z ┃ [{i}/250]pkg:golang/example.com/m{i}@v1.0.{i} ┃ x ┃"
-                         for i in range(1, 251))
+        rows = "\n".join(
+            f"2026-12-09T21:32:52.0Z {ESC}[1;31mpkg:golang/example.com/m{i}@v1.0.{i}{ESC}[0m\n"
+            f"2026-12-09T21:32:52.1Z {ESC}[31m1 known vulnerabilities affecting installed version{ESC}[0m "
+            for i in range(1, 251))
         job = _job("nancy-scan", "failure", failed=["Run Nancy Scan"])
         fake = FakeGh(jobs={"security-scan.yml": _security_jobs(**{"nancy-scan": job})},
                       logs={job["id"]: rows + "\n" + _nancy_table(250)})
@@ -587,6 +619,14 @@ class DependencyScanTest(unittest.TestCase):
         fake = FakeGh(fail={"workflows/docker-security.yml/runs": "<html>not json</html>"})
         self._scan(fake)
         self.assertFalse(os.path.exists(self._cache_file()))
+
+    def test_cache_write_failure_leaves_no_temp_file(self):
+        # A directory where the cache file goes: os.replace fails.
+        os.mkdir(self._cache_file())
+        key, degraded = self._scan(FakeGh())
+        self.assertIs(key["from_cache"], False)
+        self.assertTrue(any("cache file not written" in d for d in degraded), degraded)
+        self.assertEqual(sorted(os.listdir(self.cache)), ["develop-dependency-scan.json"])
 
     def test_cache_reuse_keeps_degraded(self):
         trivy = _job("trivy-scan (scan)", "failure", failed=["Run Trivy Scan"])
