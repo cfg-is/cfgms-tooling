@@ -67,8 +67,9 @@ when it has events for you.
 - Run every command whose result you need in the FOREGROUND, or in a helper
   that you wait for.
 - NEVER end your turn to wait for a helper, a background task or a
-  notification. Nothing resumes that turn. The next turn comes only with the
-  supervisor's events."
+  notification. A helper that finishes in those few seconds may still resume
+  you, but do not rely on it. The next turn comes only with the supervisor's
+  events."
 
 # fot_read_owner <owner.json>
 # Prints five lines: epic, session_id, model, effort, timeout_min. Prints

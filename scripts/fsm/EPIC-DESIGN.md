@@ -464,7 +464,8 @@ Events since your last turn:
 ```
 
 The owner does not wait inside a turn: the prompt tells it to end the turn
-when it has nothing to do until a result arrives. The wake-up from the
+when it has nothing to do until a supervisor result arrives (not a
+helper's: a helper that still runs when the turn ends is stopped, §2). The wake-up from the
 supervisor is the path that must always work.
 
 ## 6. Other outputs of the owner

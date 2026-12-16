@@ -256,7 +256,7 @@ test_scripts_wait_and_run_as_designed() {
 test_turn_ends_when_the_owner_ends_it() {
     # Issue #183. A stand-in `claude` on PATH records its environment and
     # arguments; fot_run_claude is the one place the turn starts the session.
-    local bin="$WORK/bin" rec="$WORK/claude-env" out rc code
+    local bin="$WORK/bin" rec="$WORK/claude-env" out got code
     mkdir -p "$bin"
     cat > "$bin/claude" <<'SH'
 #!/usr/bin/env bash
@@ -272,17 +272,20 @@ SH
            exec 9<"$OWNER_TURN"
            PATH="$bin:$PATH" FOT_TEST_RECORD="$rec" CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 \
                fot_run_claude 1 --model fable -p "hello"; echo "rc=$?" )
-    rc=$(cat "$rec" 2>/dev/null || true)
+    got=$(cat "$rec" 2>/dev/null || true)
     assert_contains "$out" "rc=0" "the session ran"
-    assert_contains "$rc" "CEILING=30000" "the session waits at most 30 s for helpers (not 0, no limit)"
-    assert_not_contains "$rc" "CEILING=0" "a ceiling of 0 from the caller does not reach the session"
-    assert_contains "$rc" "AGENT_MODE=true" "agent mode is set for the session"
-    assert_contains "$rc" "ARGS=--model fable -p hello" "the arguments reach claude unchanged"
-    assert_contains "$rc" "FD9=closed" "the session does not get the turn lock"
+    assert_contains "$got" "CEILING=30000" "the session waits at most 30 s for helpers (not 0, no limit)"
+    assert_not_contains "$got" "CEILING=0" "a ceiling of 0 from the caller does not reach the session"
+    assert_contains "$got" "AGENT_MODE=true" "agent mode is set for the session"
+    assert_contains "$got" "ARGS=--model fable -p hello" "the arguments reach claude unchanged"
+    assert_contains "$got" "FD9=closed" "the session does not get the turn lock"
     code=$(grep -v '^[[:space:]]*#' "$OWNER_TURN")
     assert_contains "$code" 'prompt+=$'"'"'\n\n'"'"'"${FOT_TURN_END_RULE}"' "the first prompt ends with the owner's turn-end rule"
     assert_not_contains "$code" 'AC_HEADLESS_NO_BG_WAIT_RULE' "the one-shot rule does not reach the owner"
     assert_not_contains "$code" 'CEILING_MS=0' "no ceiling of 0 in the turn script"
+    assert_contains "$code" 'fot_run_claude "$timeout_min" --dangerously-skip-permissions' "the turn starts the session through fot_run_claude"
+    assert_equals "$(grep -c 'claude "\$@"' <<< "$code")$(grep -cE '^[[:space:]]*(timeout|claude)[[:space:]]' <<< "$code")" "11" \
+        "fot_run_claude is the only place claude is started (its one timeout line; no other timeout or claude line)"
     out=$( source_turn; printf '%s' "$FOT_TURN_END_RULE" | tr '\n' ' ' | tr -s ' ' )
     assert_contains "$out" "STOPPED about 30 seconds later" "the rule says a running helper is stopped"
     assert_contains "$out" "Let every helper finish before you end your turn" "the rule says to let helpers finish"
