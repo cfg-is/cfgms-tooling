@@ -37,6 +37,34 @@ def save(s):
     os.replace(tmp, STATE)                 # a reader never sees half a file
 
 
+def kill_supervisor():
+    """SIGKILL the supervisor that ran this gh: a real crash. True when sent.
+
+    Under the host gh usage shim (cfgms-tooling #172; CFGMS_GH_SHIM_DEPTH is
+    set) the shim is this process's parent and the supervisor its parent's
+    parent, read from /proc/<ppid>/stat field 4. That target must be a
+    supervisor.py process; otherwise nothing is killed and the caller fails
+    the command (a wrong target is a test failure, not a stray kill)."""
+    if not os.environ.get("CFGMS_GH_SHIM_DEPTH"):
+        os.kill(os.getppid(), signal.SIGKILL)
+        return True
+    try:
+        with open(f"/proc/{os.getppid()}/stat") as f:
+            stat = f.read()
+        target = int(stat[stat.rindex(")") + 2:].split()[1])   # field 4: ppid
+        with open(f"/proc/{target}/cmdline", "rb") as f:
+            cmdline = f.read()
+    except (OSError, ValueError, IndexError) as e:
+        print(f"fake gh: cannot find the supervisor above the gh shim: {e}", file=sys.stderr)
+        return False
+    if b"supervisor.py" not in cmdline:
+        print(f"fake gh: refusing to kill pid {target}: its cmdline has no supervisor.py",
+              file=sys.stderr)
+        return False
+    os.kill(target, signal.SIGKILL)
+    return True
+
+
 def opt(argv, name, default=None):
     if name in argv:
         i = argv.index(name)
@@ -235,7 +263,8 @@ def main():
         marker = STATE.with_name("killed-once")
         if os.environ.get("FSM_FAKE_GH_KILL_ON") == "pr-create" and not marker.exists():
             marker.write_text("1")
-            os.kill(os.getppid(), signal.SIGKILL)
+            if not kill_supervisor():
+                return 1
             time.sleep(5)
             return 1
         n = s["next"]
@@ -247,7 +276,8 @@ def main():
         save(s)
         if os.environ.get("FSM_FAKE_GH_KILL_ON") == "pr-create-after" and not marker.exists():
             marker.write_text("1")
-            os.kill(os.getppid(), signal.SIGKILL)       # crash after the PR exists
+            if not kill_supervisor():                  # crash after the PR exists
+                return 1
             time.sleep(5)
         print(f"https://github.com/cfg-is/cfgms/pull/{n}")
         return 0
@@ -295,7 +325,8 @@ def main():
             marker = STATE.with_name("killed-once")
             if os.environ.get("FSM_FAKE_GH_KILL_ON") == "status-after" and not marker.exists():
                 marker.write_text("1")
-                os.kill(os.getppid(), signal.SIGKILL)   # crash after the status is posted
+                if not kill_supervisor():              # crash after the status is posted
+                    return 1
                 time.sleep(5)
             print("{}")
             return 0

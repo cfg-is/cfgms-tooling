@@ -12,6 +12,10 @@ set -euo pipefail
 # `docker` function that every call below goes through.
 # shellcheck source=lib/container-runtime.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" pipeline-helper; fi
 
 REPO="cfg-is/cfgms"
 
@@ -150,6 +154,14 @@ Distributed leases (multi-host cron coordination — atomic git-ref lock):
   lease-status <key>                             HELD:<holder>:exp:expired | FREE
   lease-list                                     TSV of all live leases: key, holder, exp, expired
   lease-gc                                       Delete all expired lease refs (run from cleanup-stale)
+
+GitHub API usage (host log; README "GitHub API usage log"):
+  gh-usage snapshot                              Append one `gh api rate_limit` snapshot (core, graphql) and
+                                                 delete log files older than 14 days; prints nothing on success
+                                                 (the watcher runs it once per slow tick)
+  gh-usage report [--since <N>m|<N>h]            Commands per host tool and root, rate-limit failures per tool,
+                                                 budget used from the snapshots and the other-callers estimate
+                                                 (default --since 1h)
 
 Secret check:
   secret-check                                   Check text on stdin against the strict credential shapes
@@ -1769,6 +1781,16 @@ PYEOF
       1) echo "SECRET_CLEAN"; exit 0 ;;
       *) echo "SECRET_CHECK_FAILED:grep"; exit 2 ;;
     esac
+    ;;
+
+  gh-usage)
+    # gh-usage snapshot | report [--since <N>m|<N>h]  →  scripts/gh_usage.py
+    # (the host usage log, cfgms-tooling #172).
+    case "${1:-}" in
+      snapshot|report) ;;
+      *) echo "Usage: gh-usage snapshot | report [--since <N>m|<N>h]"; exit 2 ;;
+    esac
+    exec python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gh_usage.py" "$@"
     ;;
 
   _test-secret-rules)

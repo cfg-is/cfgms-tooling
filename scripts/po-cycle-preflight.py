@@ -61,6 +61,20 @@ review_record = importlib.util.module_from_spec(_RR_SPEC)
 _RR_SPEC.loader.exec_module(review_record)
 
 
+def _load_gh_usage():
+    """gh_usage.py (the host gh usage log, cfgms-tooling #172), or None. Loaded
+    only when run as a script, and a missing or broken file never stops the
+    preflight."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "gh_usage", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gh_usage.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
 def _review_record_counts(pr_num, head):
     """(clean passes, fails) of the review runs the host recorded for this
     PR and head (review_record.py), or None when they cannot be trusted."""
@@ -6231,6 +6245,11 @@ def build_summary(out, cache_path):
 
 
 if __name__ == "__main__":
+    # Count this run's gh commands in the host usage log (host only; orc also
+    # runs the preflight directly, outside any shell helper).
+    gh_usage = _load_gh_usage()
+    if gh_usage is not None:
+        gh_usage.activate("preflight")
     mode = "cache"
     for arg in sys.argv[1:]:
         if arg in ("-s", "--stdout"):

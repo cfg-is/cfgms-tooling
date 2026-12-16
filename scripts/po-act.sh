@@ -298,6 +298,12 @@ source "$(dirname "$0")/agent-dispatch.sh"
 # The PR validator gate (validator_gate_live; scripts/fsm/DESIGN.md §7.1).
 # shellcheck source=lib/validator-gate.sh
 source "$(dirname "$0")/lib/validator-gate.sh"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# agent-dispatch.sh activates only when it runs directly, so sourcing it above
+# does not make it the root of po-act.sh's own commands.
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(dirname "$0")/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" po-act; fi
 
 WORKTREE_BASE="${CFGMS_TEST_WORKTREE_BASE:-}"
 if [[ -z "$WORKTREE_BASE" ]]; then

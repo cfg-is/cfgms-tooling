@@ -924,6 +924,74 @@ asynchronous: it only queues a request. The result is a line in the run's
   from `state.jsonl` at a resume.
 - A wake changes no slice state, round, round budget or wake budget.
 
+## GitHub API usage log
+
+Every host pipeline helper uses the same GitHub login. The host counts the
+`gh` commands its helpers run, so that a rate-limit block can be traced to a
+tool.
+
+- **What is counted.** The shell entries (`pipeline-helper.sh`,
+  `project-queue.sh`, `po-act.sh`, `pipeline-watch.sh`, `agent-dispatch.sh`,
+  `pr-review-helper.sh`, `pr-security-findings.sh`, `rebase-pr.sh`,
+  `refresh-pipeline-fields.sh`, `adr-publish.sh`) source
+  `scripts/lib/gh-usage.sh`; `po-cycle-preflight.py` and `fsm/supervisor.py`
+  call `gh_usage.activate()`. Each puts `scripts/lib/gh-shim` first on `PATH`
+  and sets `CFGMS_GH_TOOL` (the innermost helper) and `CFGMS_GH_TOOL_ROOT`
+  (the first helper in the chain). Their children (Python helpers, the
+  supervisor's `gh` calls for owner containers) inherit both. One `gh`
+  command is one count.
+- **Host only.** Nothing is counted inside a container: the lib and
+  `activate()` do nothing when `/.dockerenv` or `/run/.containerenv`
+  exists, and `agent-dispatch.sh` passes no new variable, mount or `PATH`
+  into a container. Calls from containers, from a Claude session's own Bash
+  tool and from scripts outside `scripts/` are measured only as one total
+  (the estimate below).
+- **The shim** runs the next `gh` on `PATH` with stdin and stdout passed
+  straight through (never read) and copies stderr through as it arrives,
+  keeping only its last 4 KiB to classify a rate-limit failure. The caller
+  gets gh's exact bytes on each stream and its exit status; when a caller
+  merges the two streams (`2>&1`), their order can differ from a direct
+  call. The shim waits for `gh` to exit, then reads what is left on stderr
+  for at most about 1 s, so a child of `gh` that keeps stderr open does not
+  hold the caller. SIGTERM, SIGINT and SIGHUP are
+  forwarded, and on Linux `gh` gets SIGTERM when the shim dies. A log write
+  that fails changes nothing.
+- **Log directory**:
+  `${CFGMS_GH_USAGE_DIR:-${XDG_STATE_HOME:-~/.local/state}/cfgms/gh-usage}`
+  (mode 700, files 600; not mounted into any container). Files older than 14
+  days are deleted at each snapshot.
+  - `calls-<UTC date>.jsonl`, one line per command: `ts`, `tool`, `root`,
+    `kind` (`graphql`, `rate_limit`, `rest` for any other `gh api`, `local`
+    for `gh auth token`, else `cli:<subcommand>`), `exit`, and `rate_limit`
+    (`primary` or `secondary`) only when a failed command hit a rate limit.
+    No arguments, no output text.
+  - `snapshots-<UTC date>.jsonl`: `ts` and `core` / `graphql` with `limit`,
+    `used`, `remaining`, `reset`, from `gh api rate_limit` (which does not
+    count against the budget).
+- **Snapshots.** `pipeline-helper.sh gh-usage snapshot` writes one; the
+  watcher (`pipeline-watch.sh`) runs it once per slow tick (default 300 s,
+  `PIPELINE_WATCH_SLOW`) and prints no event for it. Snapshots exist only
+  while the watcher runs.
+- **Report.** `pipeline-helper.sh gh-usage report [--since <N>m|<N>h]`
+  (default `1h`) prints the commands per tool and per root, the rate-limit
+  failures per tool, the host-logged commands (all except kinds `rate_limit`
+  and `local`), the snapshot span (the first and the last snapshot in the
+  window), the budget used per resource over that span (the sum of increases
+  of `used` between snapshots with the same `reset`; across a reset the later
+  `used` counts and the total is marked a lower bound) and **other callers
+  (estimate)** = core used + graphql used − the host-logged commands in the
+  same span (after the first snapshot, up to the last). That one number is
+  everything else on the login (containers, interactive sessions, unlisted
+  scripts); it is an estimate, printed unclamped: a negative value means host
+  commands cost less than one point each on average (commands that use no
+  budget, such as local or config commands, calls refused while rate-limited,
+  or calls that never reached the API). With fewer than two snapshots in the
+  window it reports no budget.
+- **Tests.** `run-tooling-tests.sh` exports `CFGMS_GH_USAGE_DIR` to a temp
+  dir, so a tooling run leaves the host log unchanged;
+  `CFGMS_GH_USAGE_CONTAINER_FILES` (colon-separated paths) replaces the two
+  container marker files in tests.
+
 ## Tests
 
 From a cfgms checkout:

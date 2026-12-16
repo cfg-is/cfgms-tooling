@@ -121,6 +121,17 @@ fi
 export TOOLING_TEST_RUNTIME_GUARD_LOG
 export TOOLING_TEST_RUNTIME_GUARD_SUITE="run-tooling-tests.sh"
 
+# No test writes to the host's gh usage log (cfgms-tooling #172): the gh shim
+# of every helper a test runs logs to this temp dir for the whole run, also
+# when the caller has CFGMS_GH_USAGE_DIR set. A nested run keeps the outer
+# run's dir (TOOLING_TEST_GH_USAGE_DIR); the run that made it removes it.
+if [[ -z "${TOOLING_TEST_GH_USAGE_DIR:-}" ]]; then
+    TOOLING_TEST_GH_USAGE_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TOOLING_TEST_GH_USAGE_DIR"' EXIT
+fi
+export TOOLING_TEST_GH_USAGE_DIR
+export CFGMS_GH_USAGE_DIR="$TOOLING_TEST_GH_USAGE_DIR"
+
 # Test 8: create-clone deletes stale remote branch before cloning
 test_create_clone_stale_branch_deletion() {
     log_test "Testing create-clone deletes stale remote branch..."

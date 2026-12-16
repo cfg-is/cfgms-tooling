@@ -27,6 +27,10 @@ REPO_URL="https://github.com/${REPO}.git"
 
 # shellcheck source=lib/base-branch.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" rebase-pr; fi
 
 pr="${1:?PR number required (rebase-pr.sh <PR_NUM>)}"
 

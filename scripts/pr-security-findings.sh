@@ -54,6 +54,11 @@
 
 set -euo pipefail
 
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" pr-security-findings; fi
+
 if [ $# -ne 1 ]; then
     echo "usage: $0 <PR_NUM>" >&2
     exit 2

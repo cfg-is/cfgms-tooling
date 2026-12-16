@@ -1351,6 +1351,9 @@ TOOLING_SNAPSHOT_FILES = (
     # po-cycle-preflight.py imports it and agent-dispatch.sh runs it (the
     # deterministic gate of a Dependabot PR)
     "scripts/dependabot_gate.py",
+    # the host gh usage log (#172): supervisor.py and the preflight activate
+    # it, and the gh shim in scripts/lib/gh-shim records through it
+    "scripts/gh_usage.py",
 )
 #: Directories copied whole (sourced libraries and the supervisor itself).
 TOOLING_SNAPSHOT_DIRS = ("scripts/lib", "scripts/fsm")
@@ -1648,5 +1651,22 @@ def _main(a):
     return cmd_drive(a.run_id)
 
 
+def _load_gh_usage():
+    """scripts/gh_usage.py (the host gh usage log, cfgms-tooling #172), or
+    None: a missing or broken file never stops a run."""
+    try:
+        spec = importlib.util.spec_from_file_location("gh_usage", HERE.parent / "gh_usage.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
 if __name__ == "__main__":
+    # Count the gh commands of this run (made for its owner and agent
+    # containers) in the host usage log; host only, nothing reaches a container.
+    gh_usage = _load_gh_usage()
+    if gh_usage is not None:
+        gh_usage.activate("fsm-supervisor")
     sys.exit(main())

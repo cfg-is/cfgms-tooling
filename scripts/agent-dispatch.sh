@@ -3477,6 +3477,15 @@ orphan_clone_pass() {
 # script (po-act.sh) — they match only when agent-dispatch.sh is run directly.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
 
+# Count this helper's gh commands in the host usage log (host only; #172).
+# Only here, when run directly: po-act.sh sources this file and counts its
+# commands as po-act. It changes this host process's PATH and two CFGMS_GH_*
+# variables; nothing new is passed into any container (every `docker run`
+# below names its -e/-v arguments).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" agent-dispatch; fi
+
 [[ $# -ge 1 ]] || usage
 
 cmd="$1"; shift
