@@ -37,6 +37,39 @@ FOT_READY_FILE=/tmp/fsm-owner-ready
 FOT_TURN_MAX_BYTES=65536
 FOT_OWNER_AGENT=owner
 
+# The turn ends when the owner ends it (founder decision 2026-12-16, Issue
+# #183). In `claude -p`, CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS is how long the
+# session waits for background helper sub agents after the owner's last
+# message; 0 means no limit. With 0, a helper that finished resumed the owner
+# inside the same exec, so the turn ran on, under the same time limit, after
+# the owner had ended it (epic 6900, run edcf6f: four turn ends, then the
+# 180-minute kill). With this ceiling, `claude -p` exits at most this long
+# after the owner's last message, and a helper that still runs is stopped.
+# owner_session.py OWNER_BG_WAIT_CEILING_MS sets the same value on the
+# container (a test compares them).
+FOT_BG_WAIT_CEILING_MS=30000
+
+# The rule the owner's first prompt ends with. Owner-specific: the one-shot
+# rule of agent-context.sh (AC_HEADLESS_NO_BG_WAIT_RULE) says the session is
+# "never woken up again", which is false for an owner.
+FOT_TURN_END_RULE="## How your turn ends (mandatory)
+
+You run headless (\`claude -p\`). Your turn ENDS when you send a message with
+no tool call. The supervisor starts your next turn, in this same session,
+when it has events for you.
+
+- A helper sub agent that still runs when your turn ends is STOPPED about
+  $(( FOT_BG_WAIT_CEILING_MS / 1000 )) seconds later, and its work that is not
+  saved is lost. A background command (\`run_in_background\`, a background
+  Monitor, \`&\`) is stopped a few seconds after your turn ends.
+- Let every helper finish before you end your turn. When a helper must stop
+  early, have it commit its work in \`/workspace\` first.
+- Run every command whose result you need in the FOREGROUND, or in a helper
+  that you wait for.
+- NEVER end your turn to wait for a helper, a background task or a
+  notification. Nothing resumes that turn. The next turn comes only with the
+  supervisor's events."
+
 # fot_read_owner <owner.json>
 # Prints five lines: epic, session_id, model, effort, timeout_min. Prints
 # nothing and returns 1 when the file is not a regular file or a field has a
@@ -116,6 +149,18 @@ fot_first_prompt() {
     printf '%s\n' "$out"
 }
 
+# fot_run_claude <timeout_min> <claude arguments...>
+# Runs the session under the turn's time limit, with the owner's environment.
+# Not `exec`: the script holds the turn lock (fd 9) until the session has
+# ended. 9<&- keeps the lock out of the session, so a helper process it
+# leaves behind cannot hold the lock after the turn.
+fot_run_claude() {
+    local timeout_min="$1"
+    shift
+    CFGMS_AGENT_MODE=true CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS="$FOT_BG_WAIT_CEILING_MS" \
+        timeout --signal=TERM --kill-after=60 "${timeout_min}m" claude "$@" 9<&-
+}
+
 if [[ "${CFGMS_FSM_OWNER_TURN_SOURCE_ONLY:-}" == "1" ]]; then
     return 0 2>/dev/null || exit 0
 fi
@@ -156,9 +201,6 @@ if ! flock -n 9; then
     exit 75
 fi
 
-# shellcheck source=./agent-context.sh
-source "$(dirname "${BASH_SOURCE[0]}")/agent-context.sh"
-
 session_args=()
 if fot_session_exists "$HOME" "$session_id"; then
     session_args=(--resume "$session_id")
@@ -168,7 +210,7 @@ if fot_session_exists "$HOME" "$session_id"; then
 else
     session_args=(--session-id "$session_id")
     prompt=$(fot_first_prompt "$FOT_PROMPT" "$epic" "$text")
-    prompt+=$'\n\n'"${AC_HEADLESS_NO_BG_WAIT_RULE}"
+    prompt+=$'\n\n'"${FOT_TURN_END_RULE}"
     mode=start
 fi
 
@@ -182,17 +224,10 @@ if [[ -n "$effort" ]] && [[ "$(claude --help 2>/dev/null || true)" == *"--effort
     effort_args=(--effort "$effort")
 fi
 
-export CFGMS_AGENT_MODE=true
-export CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0
-
 cd "$FOT_WORKSPACE"
 echo "Owner turn ${turn} (${mode}, epic=${epic}, model=${model}, effort=${effort:-default}, limit=${timeout_min}min)..."
-# Not `exec`: this script holds the turn lock (fd 9) until the session has
-# ended. 9>&- keeps the lock out of the session, so a helper process it leaves
-# behind cannot hold the lock after the turn.
 rc=0
 SECONDS=0
-timeout --signal=TERM --kill-after=60 "${timeout_min}m" \
-    claude --dangerously-skip-permissions --model "$model" "${effort_args[@]}" \
-    "${agent_args[@]}" "${session_args[@]}" -p "$prompt" 9<&- || rc=$?
+fot_run_claude "$timeout_min" --dangerously-skip-permissions --model "$model" "${effort_args[@]}" \
+    "${agent_args[@]}" "${session_args[@]}" -p "$prompt" || rc=$?
 exit "$(fot_exit_code "$rc" "$SECONDS" "$(( timeout_min * 60 ))")"

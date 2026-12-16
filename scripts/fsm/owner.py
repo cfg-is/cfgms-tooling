@@ -313,11 +313,10 @@ class OwnerLog:
             self.delivered = max(self.delivered, upto)
             self.failed_turns = 0
         elif timed_out and progress:
-            # Not a failed turn. One turn exec runs on while the owner's
-            # background helpers finish (each one resumes the owner in the
-            # same `claude -p`), so an owner that ends its turn early can
-            # still reach the time limit. A turn with an accepted submit made
-            # progress; only its events stay undelivered.
+            # Not a failed turn. A turn with an accepted submit made
+            # progress; only its events stay undelivered. (Added when a turn
+            # could run on after the owner ended it; since Issue #183 the
+            # turn ends at most OWNER_BG_WAIT_CEILING_MS after that.)
             self.failed_turns = 0
         else:
             self.failed_turns += 1
