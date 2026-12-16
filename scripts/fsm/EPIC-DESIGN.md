@@ -1219,7 +1219,32 @@ owner that wants to leak.
   (another error in PREPARE, for example a disk error);
   `FAILED(owner_error)` (an error in the supervisor's loop, a credential
   found where none may be); `FAILED(owner_container)` (the container or a
-  turn cannot be started); `FAILED(lease_lost)`. A refused or deferred run
+  turn cannot be started); `FAILED(lease_lost)`; `FAILED(stopped_by_orc)`:
+  orc ended a live run with `po-act.sh stop-run <RUN_ID> (--reason TEXT |
+  --reason-file PATH)` (`fsm/stop_request.py`; founder decision
+  2026-12-16). `po-act.sh` takes only a live epic run whose lease this host
+  holds, and a reason by the rule of a retry diagnosis (made one line, then
+  20 to 2000 characters, 3 words); it writes `<run dir>/stop-request.json`,
+  outside the owner's mounts, and waits up to `CFGMS_STOP_WAIT_SECS` (120)
+  for the end: `FSM_STOPPED:<run>` when the run ended
+  `FAILED(stopped_by_orc)`, `FSM_STOP_ENDED_OTHERWISE:<run>:<state>:<reason>`
+  when it was already ending another way (for example REPORT), or
+  `FSM_STOP_PENDING:<run>`.
+  The supervisor stays the only writer of the run: its owner loop
+  (`stop_requested`) reads the file on each pass, records the reason once
+  (a note with `stopped_by_orc` and an `error` text, which `po-act.sh
+  run-failure` shows) and ends the run through the normal FAILED end, also
+  while a turn runs: the owner container stops, the lease is released and
+  the item is set `Blocked`. So the epic's retry history is open, and the
+  next start needs `--retry` or a person's start. The loop pass in which the
+  request arrives still does its slice work before the check, and a slice
+  pull request that is open stays open (it can still merge; close it if it
+  must not). The file stays: a run that crashes before its FAILED transition
+  reads it again when resumed, and stops; a crash after the transition and
+  before the `Blocked` write leaves the item `In Progress`, as for every
+  FAILED end. A crashed
+  run is not taken (`dispatch resume`, or `supervisor.py abandon`, which
+  ends it ABANDONED and writes no board status). A refused or deferred run
   records whether it was a deferral (a `refused_deferred` note; the run
   index row has it), for the preflight's `owner_attention`.
 - **Board**: the run sets the epic's project item to `In Progress` as its
