@@ -118,15 +118,23 @@
 #                                   FSM_STOP_PENDING:<RUN_ID> (the request stays; a resume of a run
 #                                   that crashed before its end reads it and stops). Exit 0 for all.
 #                                   A slice PR that is open stays open; the stop does not close it.
-#                                   A supervisor too old to read the request (its run's tooling
-#                                   snapshot predates stop-run; a resume runs the same snapshot):
+#                                   An old run (its tooling snapshot has no stop_request.py; a
+#                                   resume runs the same snapshot, so it never reads the request):
 #                                   the lock holder is checked (this user's <python> .../scripts/fsm/
-#                                   supervisor.py, holding the lock in /proc/locks; else refused
-#                                   no_lock, not_running or supervisor_not_found) and sent SIGTERM
-#                                   (FSM_STOP_SIGNALLED:<RUN_ID>:<pid>); it exits as after a crash,
-#                                   then `supervisor.py abandon --reason stopped_by_orc` (container
-#                                   removed, lease released, ABANDONED; no --retry window) and the
-#                                   item is set Blocked: FSM_STOPPED:<RUN_ID>:abandoned.
+#                                   supervisor.py holding the lock in /proc/locks; else refused
+#                                   old_<why>: old_no_lock, old_not_running, old_lock_unreadable,
+#                                   old_lock_pid_unreadable, old_supervisor_not_found, old_no_pidfd)
+#                                   and sent SIGTERM (FSM_STOP_SIGNALLED:<RUN_ID>:<pid>;
+#                                   FSM_STOP_SIGNAL_FAILED:<RUN_ID>:<why>, exit 3). It exits as
+#                                   after a crash; then `supervisor.py abandon --reason
+#                                   stopped_by_orc` (owner and validator containers removed, lease
+#                                   released, ABANDONED; no --retry window) and the item is set
+#                                   Blocked: FSM_STOPPED:<RUN_ID>:abandoned. Not ended:
+#                                   FSM_STOP_SIGNALLED_NOT_ENDED:<RUN_ID>:still_live (the signal
+#                                   was lost; stop-run again) or :abandon_failed (item Blocked;
+#                                   stop-run again takes the crashed run and repeats the abandon).
+#                                   A signal can cut a push or a PR creation: look for a branch or
+#                                   a PR that the run did not record.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -3152,48 +3160,73 @@ except OSError as e:
       exit 3
     fi
     sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || { echo "FSM_STOP_REFUSED:${sr_run}:unknown_run"; exit 3; }
-    IFS=$'\t' read -r sr_status sr_mode sr_lease <<< "$(_fsm_run_fields "$sr_info" status mode lease_key)"
+    IFS=$'\t' read -r sr_status sr_mode sr_lease sr_item <<< "$(_fsm_run_fields "$sr_info" status mode lease_key item_id)"
+    sr_dir="${FSM_RUNS_BASE}/${sr_run}"
     [[ "$sr_mode" == "epic" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_epic"; exit 3; }
-    [[ "$sr_status" == "live" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_live:${sr_status}"; exit 3; }
-    if [[ "$sr_lease" == "-" || "$(_lease_holder_state "$sr_lease")" != "me" ]]; then
+    # A crashed run whose supervisor was too old to read a stop request it
+    # has (it was signalled, and its abandon did not finish): the abandon
+    # is done again. A resume would run the same old snapshot.
+    sr_retry=""
+    if [[ "$sr_status" == "crashed" && -f "${sr_dir}/stop-request.json" ]] \
+        && python3 "$FSM_STOP" old-run --run-dir "$sr_dir"; then
+      sr_retry=1
+    fi
+    [[ "$sr_status" == "live" || -n "$sr_retry" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_live:${sr_status}"; exit 3; }
+    sr_lstate=$([[ "$sr_lease" == "-" ]] && echo none || _lease_holder_state "$sr_lease")
+    if [[ "$sr_lstate" != "me" && ( -z "$sr_retry" || "$sr_lstate" == "other" ) ]]; then
       echo "FSM_STOP_REFUSED:${sr_run}:lease_not_held"
       exit 3
     fi
-    if [[ -n "$sr_reason_file" && "$sr_reason_file" != /* ]]; then
-      sr_reason_file="$(pwd)/${sr_reason_file}"
-    fi
-    sr_out=$(python3 "$FSM_STOP" request --run-id "$sr_run" --run-dir "${FSM_RUNS_BASE}/${sr_run}" \
-      "--reason=${sr_reason}" "--reason-file=${sr_reason_file}") || { sr_rc=$?; printf '%s\n' "$sr_out"; exit "$sr_rc"; }
-    printf '%s\n' "$sr_out"
-    sr_wait="${CFGMS_STOP_WAIT_SECS:-120}"
-    [[ "$sr_wait" =~ ^[0-9]+$ ]] || sr_wait=120
-    SECONDS=0
-    if [[ "$sr_out" == FSM_STOP_SIGNALLED:* ]]; then
-      # A supervisor too old to read the request was sent SIGTERM
-      # (stop_request.py). It exits as after a crash; then the run is
-      # abandoned (owner container removed, lease released) and its item
-      # set Blocked.
-      sr_status=live
-      while (( SECONDS < sr_wait )); do
-        sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""
-        [[ -n "$sr_info" ]] && IFS=$'\t' read -r sr_status sr_item <<< "$(_fsm_run_fields "$sr_info" status item_id)"
-        [[ "$sr_status" == "live" || "$sr_status" == "starting" || "$sr_status" == "hung" ]] || break
-        sleep 2
-      done
-      case "$sr_status" in
-        crashed) ;;
-        done|abandoned) echo "FSM_STOP_ENDED_OTHERWISE:${sr_run}:${sr_status}:-"; exit 0 ;;
-        *) echo "FSM_STOP_PENDING:${sr_run}"; exit 0 ;;
-      esac
-      sr_ab=$(CFGMS_FSM_PIPELINE_HELPER="$PIPELINE_HELPER" python3 "$FSM_SUPERVISOR" abandon "$sr_run" \
-        --reason stopped_by_orc 2>&1) || { printf '%s\n' "$sr_ab"; echo "FSM_STOP_PENDING:${sr_run}"; exit 0; }
-      printf '%s\n' "$sr_ab"
+
+    # _sr_abandon: end a run whose old supervisor has exited (FSM_STOPPED:
+    # <run>:abandoned), then set its item Blocked. When the abandon fails:
+    # FSM_STOP_SIGNALLED_NOT_ENDED:<run>:abandon_failed (stop-run again
+    # repeats it), and the item is set Blocked too: no supervisor runs it.
+    _sr_abandon() {
+      local ab rc=0
+      ab=$(CFGMS_FSM_PIPELINE_HELPER="$PIPELINE_HELPER" python3 "$FSM_SUPERVISOR" abandon "$sr_run" \
+        --reason stopped_by_orc 2>&1) || rc=$?
+      [[ -n "$ab" ]] && printf '%s\n' "$ab"
       if [[ -n "${sr_item:-}" && "$sr_item" != "-" ]]; then
         bash "$PROJECT_QUEUE" update-field "$sr_item" status "Blocked" >/dev/null 2>&1 \
           || echo "FSM_STOP_WARNING:${sr_run}:item_not_blocked"
       fi
-      echo "FSM_STOPPED:${sr_run}:abandoned"
+      if [[ "$rc" != 0 ]]; then
+        echo "FSM_STOP_SIGNALLED_NOT_ENDED:${sr_run}:abandon_failed"
+      else
+        echo "FSM_STOPPED:${sr_run}:abandoned"
+      fi
       exit 0
+    }
+    [[ -n "$sr_retry" ]] && _sr_abandon
+
+    if [[ -n "$sr_reason_file" && "$sr_reason_file" != /* ]]; then
+      sr_reason_file="$(pwd)/${sr_reason_file}"
+    fi
+    sr_rc=0
+    sr_out=$(python3 "$FSM_STOP" request --run-id "$sr_run" --run-dir "$sr_dir" \
+      "--reason=${sr_reason}" "--reason-file=${sr_reason_file}") || sr_rc=$?
+    printf '%s\n' "$sr_out"
+    [[ "$sr_rc" == 0 ]] || exit "$sr_rc"
+    sr_wait="${CFGMS_STOP_WAIT_SECS:-120}"
+    [[ "$sr_wait" =~ ^[0-9]+$ ]] || sr_wait=120
+    SECONDS=0
+    if [[ "$sr_out" == FSM_STOP_SIGNALLED:* ]]; then
+      # An old supervisor was sent SIGTERM (stop_request.py). It exits as
+      # after a crash; then the run is abandoned and its item set Blocked.
+      while (( SECONDS < sr_wait )); do
+        sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""
+        [[ -n "$sr_info" ]] && IFS=$'\t' read -r sr_status sr_state sr_why <<< "$(_fsm_run_fields "$sr_info" status state reason)"
+        [[ "$sr_status" == "live" || "$sr_status" == "starting" || "$sr_status" == "hung" ]] || break
+        sleep 2
+      done
+      case "$sr_status" in
+        crashed) _sr_abandon ;;
+        done|abandoned) echo "FSM_STOP_ENDED_OTHERWISE:${sr_run}:${sr_state}:${sr_why}"; exit 0 ;;
+        # still running: the signal was lost in a step that catches every
+        # exception, or the supervisor is slow to exit. stop-run again.
+        *) echo "FSM_STOP_SIGNALLED_NOT_ENDED:${sr_run}:still_live"; exit 0 ;;
+      esac
     fi
     while (( SECONDS < sr_wait )); do
       sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""

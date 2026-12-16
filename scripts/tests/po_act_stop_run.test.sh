@@ -57,13 +57,14 @@ export CFGMS_STOP_WAIT_SECS=0
 export MOCK_LEASE_STATUS="HELD:epic-900:mock-host:exp=9999999999:expired=false"
 REASON="Slice PR 6883 conflicts with develop and the founder holds it, so the run cannot move."
 
-# Two stand-in supervisors: "new" has stop_request.py next to it (older than
-# the process), "old" has none.
-for v in new old; do
-  mkdir -p "$TMP/tool-$v/scripts/fsm"
-  cat > "$TMP/tool-$v/scripts/fsm/supervisor.py" <<'PY'
-import fcntl, os, sys, time
+# The stand-in supervisor: it holds the run lock and writes its pid into it.
+# CFGMS_TEST_DEAF=1: it ignores SIGTERM (a signal lost in the old loop).
+mkdir -p "$TMP/tool/scripts/fsm"
+cat > "$TMP/tool/scripts/fsm/supervisor.py" <<'PY'
+import fcntl, os, signal, sys, time
 # supervisor.py resume <run_id> <lock> <ready>
+if os.environ.get("CFGMS_TEST_DEAF"):
+    signal.signal(signal.SIGTERM, signal.SIG_IGN)
 fd = os.open(sys.argv[3], os.O_RDWR | os.O_CREAT, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 os.ftruncate(fd, 0)
@@ -71,17 +72,20 @@ os.write(fd, f"{os.getpid()}\n".encode())
 open(sys.argv[4], "w").close()
 time.sleep(300)
 PY
-done
-: > "$TMP/tool-new/scripts/fsm/stop_request.py"
-touch -d '1 hour ago' "$TMP/tool-new/scripts/fsm/stop_request.py"
 
 # A stand-in `supervisor.py abandon <run> --reason R`: records its argv and
-# ends the run ABANDONED, as the real one does.
+# ends the run ABANDONED, as the real one does. With a file
+# <runs>/abandon-fails it fails once (the file is removed), as the real one
+# does when a live supervisor still holds the run.
 cat > "$TMP/abandon.py" <<'PY'
 import json, os, sys
 runs = os.environ["CFGMS_FSM_RUNS_DIR"]
 with open(os.path.join(runs, "abandon-calls"), "a") as f:
     f.write(" ".join(sys.argv[1:]) + "\n")
+if os.path.exists(os.path.join(runs, "abandon-fails")):
+    os.remove(os.path.join(runs, "abandon-fails"))
+    print(f"FSM_ABANDON_SKIPPED:{sys.argv[2]}:locked")
+    sys.exit(4)
 d = os.path.join(runs, sys.argv[2])
 with open(os.path.join(d, "state.jsonl"), "a") as f:
     f.write(json.dumps({"type": "abandoned", "reason": sys.argv[4]}) + "\n")
@@ -98,7 +102,9 @@ chmod +x "$TMP/project-queue.sh"
 export CFGMS_TEST_PROJECT_QUEUE="$TMP/project-queue.sh"
 
 # make_run <run_id> <mode> <live|crashed|done> [lease_key] [new|old]
-# A live run's lock holder writes its pid into <dir>/holder.pid.
+# A live run's lock holder writes its pid into <dir>/holder.pid. "old": the
+# run has a tooling snapshot with no stop_request.py, and its supervisor runs
+# from that snapshot; "new" (the default): no snapshot.
 make_run() {
   local d="$TMP/runs/$1"
   mkdir -p "$d/context" "$d/out" "$d/logs"
@@ -112,7 +118,13 @@ PY
   date +%s > "$d/heartbeat"
   case "$3" in
     live)
-      python3 "$TMP/tool-${5:-new}/scripts/fsm/supervisor.py" resume "$1" "$d/lock" "$d/holder.ready" &
+      local sup="$TMP/tool/scripts/fsm/supervisor.py"
+      if [[ "${5:-new}" == old ]]; then
+        mkdir -p "$d/tooling/.claude/tooling/scripts/fsm"
+        cp "$sup" "$d/tooling/.claude/tooling/scripts/fsm/supervisor.py"
+        sup="$d/tooling/.claude/tooling/scripts/fsm/supervisor.py"
+      fi
+      python3 "$sup" resume "$1" "$d/lock" "$d/holder.ready" &
       HOLDER_PIDS+=("$!")
       echo "$!" > "$d/holder.pid"
       for _ in $(seq 1 100); do [[ -e "$d/holder.ready" ]] && break; sleep 0.1; done
@@ -219,7 +231,7 @@ ends_while_waiting epic-903-live FAILED owner_idle
 check "a run that failed for another reason is not reported as stopped" "$out" \
   "$(printf 'FSM_STOP_QUEUED:epic-903-live\nFSM_STOP_ENDED_OTHERWISE:epic-903-live:FAILED:owner_idle')"
 
-printf '\n== a supervisor too old to read the request ==\n'
+printf '\n== an old run: its supervisor cannot read the request ==\n'
 make_run epic-904-live epic live epic-900 old
 old_pid=$(cat "$TMP/runs/epic-904-live/holder.pid")
 rc=0
@@ -232,7 +244,7 @@ check "the item is set Blocked" "$(cat "$TMP/runs/project-queue-calls")" "update
 check "the request file records the reason" "$(has_request epic-904-live)" "yes"
 
 printf '\n== a lock holder that is not a supervisor is never signalled ==\n'
-make_run epic-905-live epic live
+make_run epic-905-live epic live epic-900 old
 d905="$TMP/runs/epic-905-live"
 kill "$(cat "$d905/holder.pid")"
 wait "$(cat "$d905/holder.pid")" 2>/dev/null || true
@@ -248,8 +260,51 @@ PY
 other=$!
 HOLDER_PIDS+=("$other")
 for _ in $(seq 1 100); do [[ -e "$d905/holder2.ready" ]] && break; sleep 0.1; done
-refused "not a supervisor" epic-905-live supervisor_not_found epic-905-live --reason "$REASON"
+refused "not a supervisor" epic-905-live old_supervisor_not_found epic-905-live --reason "$REASON"
 check "the holder still runs" "$(kill -0 "$other" 2>/dev/null && echo alive || echo gone)" "alive"
+
+printf '\n== the pid in the lock is a supervisor of another run ==\n'
+make_run epic-906-live epic live epic-900 old
+d906="$TMP/runs/epic-906-live"
+kill "$(cat "$d906/holder.pid")"
+wait "$(cat "$d906/holder.pid")" 2>/dev/null || true
+other_sup=$(cat "$TMP/runs/epic-900-live/holder.pid")
+python3 - "$d906/lock" "$d906/holder2.ready" "$other_sup" <<'PY' &
+import fcntl, os, sys, time
+fd = os.open(sys.argv[1], os.O_RDWR)
+fcntl.flock(fd, fcntl.LOCK_EX)
+os.ftruncate(fd, 0)
+os.write(fd, f"{sys.argv[3]}\n".encode())
+open(sys.argv[2], "w").close()
+time.sleep(300)
+PY
+HOLDER_PIDS+=("$!")
+for _ in $(seq 1 100); do [[ -e "$d906/holder2.ready" ]] && break; sleep 0.1; done
+refused "another run's supervisor" epic-906-live old_supervisor_not_found epic-906-live --reason "$REASON"
+check "that supervisor still runs" "$(kill -0 "$other_sup" 2>/dev/null && echo alive || echo gone)" "alive"
+
+printf '\n== an old supervisor that does not exit ==\n'
+CFGMS_TEST_DEAF=1 make_run epic-907-live epic live epic-900 old
+rc=0
+out="$(CFGMS_STOP_WAIT_SECS=3 bash "$PO_ACT" stop-run epic-907-live --reason "$REASON" 2>&1)" || rc=$?
+check "signalled, not ended" "$out" "$(printf 'FSM_STOP_SIGNALLED:epic-907-live:%s\nFSM_STOP_SIGNALLED_NOT_ENDED:epic-907-live:still_live' "$(cat "$TMP/runs/epic-907-live/holder.pid")")"
+check "exits 0" "$rc" "0"
+
+printf '\n== the abandon fails, then stop-run again ==\n'
+make_run epic-908-live epic live epic-900 old
+: > "$TMP/runs/abandon-fails"
+: > "$TMP/runs/project-queue-calls"
+rc=0
+out="$(CFGMS_STOP_WAIT_SECS=30 bash "$PO_ACT" stop-run epic-908-live --reason "$REASON" 2>&1)" || rc=$?
+check "signalled, abandon failed" "$(printf '%s' "$out" | sed -n '2,3p')" \
+  "$(printf 'FSM_ABANDON_SKIPPED:epic-908-live:locked\nFSM_STOP_SIGNALLED_NOT_ENDED:epic-908-live:abandon_failed')"
+check "the item is set Blocked anyway" "$(cat "$TMP/runs/project-queue-calls")" "update-field PVTI_900 status Blocked"
+rc=0
+out="$(bash "$PO_ACT" stop-run epic-908-live 2>&1)" || rc=$?
+check "the crashed old run is abandoned again, with no new reason" "$out" \
+  "$(printf 'FSM_ABANDONED:epic-908-live:stopped_by_orc:lease=released\nFSM_STOPPED:epic-908-live:abandoned')"
+check "exits 0" "$rc" "0"
+refused "a crashed run with no request" "epic-900-crashed" "not_live:crashed" epic-900-crashed --reason "$REASON"
 
 printf '\n== usage ==\n'
 stop epic-900-live --reason "$REASON" --extra

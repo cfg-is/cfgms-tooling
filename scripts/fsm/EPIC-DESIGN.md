@@ -1250,16 +1250,24 @@ owner that wants to leak.
   `FSM_STOP_PENDING:<run>`.
   A run started before stop-run existed cannot read the file: its
   supervisor runs the run's tooling snapshot, and a resume runs the same
-  snapshot. `stop_request.py` sees this from the process (the lock's PID,
-  checked in `/proc/locks` to hold the lock and to be this user's
-  `supervisor.py`; its code is new enough when `stop_request.py` is next to
-  that `supervisor.py` and older than the process). Then it sends that one
-  process SIGTERM through a pidfd (`FSM_STOP_SIGNALLED:<run>:<pid>`); the
-  supervisor records the interruption and exits, as after a crash;
-  `po-act.sh` waits for the lock, runs `supervisor.py abandon --reason
-  stopped_by_orc` (the owner container is removed, the lease released, the
-  run ends ABANDONED, which opens no `--retry` window) and sets the item
-  `Blocked`: `FSM_STOPPED:<run>:abandoned`.
+  snapshot. Such a run is known exactly: its snapshot has `supervisor.py`
+  and no `stop_request.py` (snapshot files never change). For it,
+  `stop_request.py` finds the supervisor (the lock's PID, which must be this
+  user's `supervisor.py` and hold the lock in `/proc/locks`; else refused
+  `old_<why>`, and nothing is signalled), writes the file (it records the
+  reason) and sends that one process SIGTERM through a pidfd
+  (`FSM_STOP_SIGNALLED:<run>:<pid>`). The supervisor records the
+  interruption and exits, as after a crash. `po-act.sh` waits for that,
+  runs `supervisor.py abandon --reason stopped_by_orc` (the owner and
+  validator containers of the run are removed, the lease released, the run
+  ends ABANDONED, which opens no `--retry` window) and sets the item
+  `Blocked`: `FSM_STOPPED:<run>:abandoned`. Not ended:
+  `FSM_STOP_SIGNALLED_NOT_ENDED:<run>:still_live` (the signal landed in a
+  step that catches every exception; stop-run again) or `:abandon_failed`
+  (the item is set Blocked; stop-run again takes the crashed run, which has
+  a request file, and repeats the abandon). A signal can land anywhere in
+  the old loop: a push or a pull request creation that it cuts can leave a
+  branch or a pull request that the run did not record.
   The supervisor stays the only writer of the run: its owner loop
   (`stop_requested`) reads the file on each pass, records the reason once
   (a note with `stopped_by_orc` and an `error` text, which `po-act.sh

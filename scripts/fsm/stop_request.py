@@ -31,28 +31,42 @@ The reason is made one line (each run of white space one space), then must
 be 20 to 2000 characters, at least 3 words, with no control characters
 (retry_rule.text_problem, the rule of a retry diagnosis).
 
-A supervisor that is too old. A run's supervisor runs the tooling that was
-there when the run started (its snapshot), and a resume runs the same
-snapshot again. A supervisor whose code has no stop support never reads the
-file. `request` finds this out from the process itself: the run lock names
-its PID, and the process must be `<python> <dir>/supervisor.py ...` of
-this user that holds the lock (the kernel's lock table, /proc/locks, says
-so). Its code is new enough when <dir> has
-stop_request.py and that file is older than the process. When it is not,
-`request` still writes the file (it records the reason) and then sends that
-one process SIGTERM (through a pidfd, so a PID that was reused is never
-signalled). The supervisor handles SIGTERM as an interruption: it records
-it, releases the lock and exits, as after a crash. po-act.sh then waits for
-the lock to be free and runs `supervisor.py abandon <ID> --reason
-stopped_by_orc`, which removes the owner container, releases the lease and
-ends the run ABANDONED, and sets the item Blocked. An ABANDONED run does not
-open the --retry window.
+A run whose supervisor is too old. A run's supervisor runs the run's own
+tooling snapshot (<run dir>/tooling/.claude/tooling), and a resume runs the
+same snapshot again, so a run started before stop-run existed never reads
+the file, and a resume does not change that. Such a run is known exactly:
+its snapshot has no scripts/fsm/stop_request.py (snapshot files never
+change after the run starts). A run with no snapshot, or whose snapshot has
+the file, takes the request as above.
+
+For an old run, `request` finds the supervisor process: the PID in the run
+lock must be a process of this user, `<python> .../scripts/fsm/supervisor.py
+...`, that holds the flock on that lock file (/proc/locks). When it cannot be
+shown, the request is refused (FSM_STOP_REFUSED:<ID>:old_<why>) and nothing
+is signalled. When it is, the file is written (it records the reason) and
+that one process is sent SIGTERM through a pidfd, checked again with the
+pidfd open, so a PID that was reused is never signalled. The old supervisor
+handles SIGTERM as an interruption: it records it, releases the lock and
+exits, as after a crash. A signal can land anywhere in its loop: in a step
+that catches every exception it can be lost (the run stays live; stop-run
+again), and a push or a pull request creation that it interrupts can leave
+a branch or a pull request that the run did not record.
+
+po-act.sh then waits for the run to leave "live", runs `supervisor.py
+abandon <ID> --reason stopped_by_orc` (the owner container and a validator
+container of the run are removed, the lease is released, the run ends
+ABANDONED, which opens no --retry window) and sets the item Blocked. A
+crashed old run that has a request file can be stopped again: po-act.sh
+then runs the abandon only (`old-run` below says which runs those are).
 
 CLI:
     stop_request.py request --run-id ID --run-dir DIR (--reason TEXT | --reason-file PATH)
         FSM_STOP_QUEUED:<ID> (exit 0), FSM_STOP_SIGNALLED:<ID>:<pid> (exit 0,
-        a supervisor too old was sent SIGTERM) or FSM_STOP_REFUSED:<ID>:<reason>
-        (exit 3)
+        an old supervisor was sent SIGTERM), FSM_STOP_REFUSED:<ID>:<reason>
+        (exit 3), or FSM_STOP_SIGNAL_FAILED:<ID>:<why> (exit 3: the request
+        was written, the signal could not be sent)
+    stop_request.py old-run --run-dir DIR
+        exit 0 when the run's snapshot has no stop support, 1 when it has
 """
 
 import argparse
@@ -163,17 +177,17 @@ def _proc_uid(pid):
     return None
 
 
-def _proc_start_epoch(pid):
-    """The start time of a process as a Unix time, or None."""
-    try:
-        with open(f"/proc/{int(pid)}/stat") as f:
-            fields = f.read().rsplit(")", 1)[1].split()
-        ticks = int(fields[19])                 # field 22: starttime, in clock ticks
-        with open("/proc/stat") as f:
-            btime = next(int(l.split()[1]) for l in f if l.startswith("btime "))
-        return btime + ticks / os.sysconf("SC_CLK_TCK")
-    except (OSError, ValueError, IndexError, StopIteration):
-        return None
+def snapshot_too_old(run_dir):
+    """True when the run's tooling snapshot has no stop support: it is there
+    (scripts/fsm/supervisor.py) and has no scripts/fsm/stop_request.py."""
+    fsm = Path(run_dir) / "tooling" / ".claude" / "tooling" / "scripts" / "fsm"
+
+    def regular(path):
+        try:
+            return stat.S_ISREG(os.lstat(path).st_mode)
+        except OSError:
+            return False
+    return regular(fsm / "supervisor.py") and not regular(fsm / "stop_request.py")
 
 
 def holds_flock(pid, inode):
@@ -200,11 +214,11 @@ def _is_supervisor(pid, inode):
                 and _proc_uid(pid) == os.getuid() and holds_flock(pid, inode))
 
 
-def lock_holder(run_dir, run_id):
-    """(pid, script path, lock inode) of the supervisor that holds the run
-    lock, checked: the lock is held, and the PID written in it is a process
-    of this user, `<python> <path>/supervisor.py ...`, that holds the flock
-    on that lock file. Refused otherwise."""
+def lock_holder(run_dir):
+    """(pid, lock inode) of the supervisor that holds the run lock, checked:
+    the lock is held, and the PID written in it is a process of this user,
+    `<python> <path>/supervisor.py ...`, that holds the flock on that lock
+    file. Refused otherwise."""
     lock = Path(run_dir) / "lock"
     try:
         fd = os.open(str(lock), os.O_RDONLY | os.O_NOFOLLOW)
@@ -228,25 +242,14 @@ def lock_holder(run_dir, run_id):
     pid = int(text)
     if not _is_supervisor(pid, inode):
         raise Refused("supervisor_not_found")
-    return pid, Path(_proc_argv(pid)[1]), inode
-
-
-def supports_stop(pid, script):
-    """True when the supervisor process `pid` runs code that reads a stop
-    request: stop_request.py is next to its supervisor.py and is older than
-    the process (a process that started earlier loaded the code before it)."""
-    sibling = script.parent / "stop_request.py"
-    try:
-        st = os.stat(sibling, follow_symlinks=False)
-    except OSError:
-        return False
-    started = _proc_start_epoch(pid)
-    return started is not None and stat.S_ISREG(st.st_mode) and st.st_mtime <= started
+    return pid, inode
 
 
 def signal_old_supervisor(pid, inode):
     """SIGTERM to `pid` through a pidfd, after it is checked again with that
     pidfd open (so a PID that was reused in between is never signalled)."""
+    if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+        raise Refused("no_pidfd")
     try:
         pfd = os.pidfd_open(pid)
     except OSError:
@@ -276,11 +279,22 @@ def cmd_request(a, out=None, err=None):
         run_dir = Path(a.run_dir)
         if run_dir.name != run_id:
             raise Refused("run_dir_mismatch")
-        pid, script, inode = lock_holder(run_dir, run_id)
-        old = not supports_stop(pid, script)
+        old = snapshot_too_old(run_dir)
+        if old:
+            try:
+                pid, inode = lock_holder(run_dir)
+                if not (hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")):
+                    raise Refused("no_pidfd")
+            except Refused as exc:
+                raise Refused(f"old_{exc}")
         write_request(run_dir, reason)
         if old:
-            signal_old_supervisor(pid, inode)
+            try:
+                signal_old_supervisor(pid, inode)
+            except (Refused, OSError) as exc:
+                why = str(exc) if isinstance(exc, Refused) else errno.errorcode.get(exc.errno, "oserror")
+                print(f"FSM_STOP_SIGNAL_FAILED:{run_id}:{why}", file=out, flush=True)
+                return 3
             print(f"FSM_STOP_SIGNALLED:{run_id}:{pid}", file=out, flush=True)
             return 0
     except Refused as exc:
@@ -302,7 +316,11 @@ def main(argv=None):
     rq.add_argument("--run-dir", required=True)
     rq.add_argument("--reason", default="")
     rq.add_argument("--reason-file", default="")
+    od = sub.add_parser("old-run")
+    od.add_argument("--run-dir", required=True)
     a = ap.parse_args(argv)
+    if a.cmd == "old-run":
+        return 0 if snapshot_too_old(a.run_dir) else 1
     return cmd_request(a)
 
 
