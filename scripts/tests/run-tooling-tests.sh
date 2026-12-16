@@ -3420,9 +3420,11 @@ FIXTURE
         [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
         return
     fi
-    # A zombie (state Z) has exited; only a live process fails the test.
-    if [[ -z "$sleeper" ]] || { kill -0 "$sleeper" 2>/dev/null \
-            && [[ "$(awk '{print $3}' "/proc/$sleeper/stat" 2>/dev/null)" != "Z" ]]; }; then
+    # Live means a readable state that is not Z (zombie: it has exited);
+    # a stat file that is gone means the process is gone.
+    local sleeper_state=""
+    [[ -n "$sleeper" ]] && sleeper_state=$(awk '{print $3}' "/proc/$sleeper/stat" 2>/dev/null || true)
+    if [[ -z "$sleeper" ]] || [[ -n "$sleeper_state" && "$sleeper_state" != "Z" ]]; then
         [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
         log_fail "the running suite's process (${sleeper:-no pid}) was not stopped"
         return
