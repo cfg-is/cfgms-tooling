@@ -1794,7 +1794,8 @@ class EpicSupervisor(sup.Supervisor):
         n = s.number
         deadline = time.monotonic() + CHECKS_LOG_BUDGET_SECS
         try:
-            listed = self.svc.gh.failed_check_jobs(head, timeout=CHECKS_LOG_READ_SECS) if head else None
+            listed = (self.svc.gh.failed_check_jobs(head, timeout=CHECKS_LOG_READ_SECS, deadline=deadline)
+                      if head else None)
             jobs, complete = listed if listed else (None, True)
             for j in (jobs or [])[:cilog.MAX_JOBS]:
                 left = deadline - time.monotonic()

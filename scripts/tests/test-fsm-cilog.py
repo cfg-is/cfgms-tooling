@@ -5,13 +5,21 @@ writes for the owner as /fsm/context/slices/<n>/checks.log.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-cilog.py
 """
+import json
+import os
 import sys
+import tempfile
+import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "fsm"))
 
+import adapters  # noqa: E402
 import cilog  # noqa: E402
+
+FAKE_GH = Path(__file__).resolve().parent / "fsm_fakes" / "gh"
 
 
 class TestClean(unittest.TestCase):
@@ -100,6 +108,47 @@ class TestBuild(unittest.TestCase):
         jobs = [self.job(i, big.encode()) for i in range(cilog.MAX_JOBS)]
         out = cilog.build(1, 1, 1, "a" * 40, jobs)
         self.assertLessEqual(len(out), cilog.TOTAL_CAP + 100)
+
+
+class TestGhReads(unittest.TestCase):
+    """GhCLI.failed_check_jobs and job_log against the fake gh, which
+    answers like the GitHub API (pages; a log with colour codes is refused
+    without --allow-escape-sequences)."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.state = Path(self.tmp.name) / "gh.json"
+        runs = [{"id": i, "name": f"j{i}", "conclusion": "success"} for i in range(150)]
+        runs[3]["conclusion"] = "cancelled"
+        runs[140]["conclusion"] = "failure"              # on page 2
+        self.state.write_text(json.dumps({"prs": [], "issues": {}, "permissions": {}, "next": 1,
+                                          "check_runs": {"a" * 40: runs},
+                                          "job_logs": {"140": "\x1b[31m--- FAIL: T\x1b[0m\n"}}))
+        env = mock.patch.dict(os.environ, {"FSM_FAKE_GH_STATE": str(self.state)})
+        env.start()
+        self.addCleanup(env.stop)
+        self.addCleanup(self.tmp.cleanup)
+        self.gh = adapters.GhCLI("cfg-is/cfgms", token="t", binary=str(FAKE_GH))
+
+    def test_page_two_is_read_and_failed_jobs_come_first(self):
+        jobs, complete = self.gh.failed_check_jobs("a" * 40)
+        self.assertTrue(complete)
+        self.assertEqual([(j["id"], j["conclusion"]) for j in jobs], [(140, "failure"), (3, "cancelled")])
+
+    def test_a_page_limit_makes_the_list_incomplete(self):
+        with mock.patch.object(adapters.GhCLI, "CHECK_RUN_PAGES", 1):
+            jobs, complete = self.gh.failed_check_jobs("a" * 40)
+        self.assertFalse(complete)
+        self.assertEqual([j["id"] for j in jobs], [3])
+
+    def test_a_passed_deadline_or_a_refused_list_reads_nothing(self):
+        self.assertIsNone(self.gh.failed_check_jobs("a" * 40, deadline=time.monotonic() - 1))
+        with mock.patch.dict(os.environ, {"FSM_FAKE_GH_FAIL": "check-runs"}):
+            self.assertIsNone(self.gh.failed_check_jobs("a" * 40))
+
+    def test_a_log_with_colour_codes_is_read(self):
+        self.assertEqual(self.gh.job_log(140), b"\x1b[31m--- FAIL: T\x1b[0m\n")
+        self.assertIsNone(self.gh.job_log(141))              # GitHub refuses
 
 
 if __name__ == "__main__":

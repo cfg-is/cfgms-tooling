@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import runtime
@@ -375,35 +376,48 @@ class GhCLI:
     #: The most bytes of one job log kept (its tail).
     JOB_LOG_CAP = 8 * 1024 * 1024
 
-    def failed_check_jobs(self, sha, timeout=60):
+    def failed_check_jobs(self, sha, timeout=60, deadline=None):
         """The failed GitHub Actions jobs of a commit: ([{"id", "name",
         "conclusion"}], complete), failed ones before cancelled ones (a
         check run of GitHub Actions has the job's id). `complete` is False
-        when not every check run could be listed. None when the list cannot
-        be read."""
+        when not every check run was listed: more than CHECK_RUN_PAGES
+        pages, a later page could not be read, or `deadline` (a
+        time.monotonic() value) passed. Each page read takes at most
+        `timeout` seconds and ends by `deadline`. None when the first page
+        cannot be read."""
         runs, total = [], None
-        try:
-            for page in range(1, self.CHECK_RUN_PAGES + 1):
+        for page in range(1, self.CHECK_RUN_PAGES + 1):
+            left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if left < 1:
+                break
+            try:
                 proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/commits/{sha}/check-runs",
                                  "-f", "per_page=100", "-f", f"page={page}"],
-                                timeout=timeout, check=False)
+                                timeout=left, check=False)
                 if proc.returncode != 0:
-                    return None
-                data = json.loads(proc.stdout.decode())
-                total = int(data["total_count"])
-                batch = data["check_runs"]
-                runs.extend(batch)
-                if len(batch) < 100 or len(runs) >= total:
                     break
-            jobs = [{"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
-                     "conclusion": str(r.get("conclusion") or "")}
-                    for r in runs
-                    if ((r.get("app") or {}).get("slug") == "github-actions"
-                        and str(r.get("conclusion") or "") in self.FAILED_JOB_CONCLUSIONS)]
-        except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                data = json.loads(proc.stdout.decode())
+                batch = [r for r in data["check_runs"] if isinstance(r, dict)]
+                total = int(data["total_count"])
+            except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                break
+            runs.extend(batch)
+            if len(batch) < 100 or len(runs) >= total:
+                break
+        if total is None:
             return None
+        jobs = []
+        for r in runs:
+            conclusion = str(r.get("conclusion") or "")
+            if ((r.get("app") or {}).get("slug") == "github-actions"
+                    and conclusion in self.FAILED_JOB_CONCLUSIONS):
+                try:
+                    jobs.append({"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
+                                 "conclusion": conclusion})
+                except (KeyError, TypeError, ValueError):
+                    continue
         jobs.sort(key=lambda j: self.FAILED_JOB_CONCLUSIONS.index(j["conclusion"]))
-        return jobs, len(runs) >= (total or 0)
+        return jobs, len(runs) >= total
 
     def job_log(self, job_id, timeout=60):
         """The last JOB_LOG_CAP bytes of the log of one GitHub Actions job,
