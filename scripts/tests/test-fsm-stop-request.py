@@ -89,6 +89,42 @@ class TestStopALiveRun(StopCase):
         self.assert_stopped(rc, out)
 
 
+class TestOldRun(unittest.TestCase):
+    """snapshot_too_old: the run's tooling snapshot has supervisor.py and no
+    stop_request.py. The signal path is tested in po_act_stop_run.test.sh."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(lambda: subprocess.run(["rm", "-rf", str(self.tmp)], check=False))
+        self.fsm = self.tmp / "tooling" / ".claude" / "tooling" / "scripts" / "fsm"
+
+    def test_no_snapshot_is_not_old(self):
+        self.assertFalse(stop_request.snapshot_too_old(self.tmp))
+
+    def test_a_snapshot_without_stop_request_py_is_old(self):
+        self.fsm.mkdir(parents=True)
+        (self.fsm / "supervisor.py").write_text("")
+        self.assertTrue(stop_request.snapshot_too_old(self.tmp))
+        self.assertEqual(stop_request.main(["old-run", "--run-dir", str(self.tmp)]), 0)
+        (self.fsm / "stop_request.py").write_text("")
+        self.assertFalse(stop_request.snapshot_too_old(self.tmp))
+        self.assertEqual(stop_request.main(["old-run", "--run-dir", str(self.tmp)]), 1)
+
+    def test_an_old_run_with_no_supervisor_is_refused_and_no_file_is_written(self):
+        self.fsm.mkdir(parents=True)
+        (self.fsm / "supervisor.py").write_text("")
+        run_dir = self.tmp
+        for lock, why in ((None, "old_no_lock"), (f"{os.getpid()}\n", "old_not_running")):
+            if lock:
+                (run_dir / "lock").write_text(lock)
+            out = io.StringIO()
+            rc = stop_request.cmd_request(stop_request.argparse.Namespace(
+                run_id=run_dir.name, run_dir=str(run_dir), reason=REASON, reason_file=""),
+                out=out, err=io.StringIO())
+            self.assertEqual((rc, out.getvalue().strip()), (3, f"FSM_STOP_REFUSED:{run_dir.name}:{why}"))
+            self.assertIsNone(stop_request.read_request(run_dir))
+
+
 class TestRequestFile(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp())

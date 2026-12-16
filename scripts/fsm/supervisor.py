@@ -1500,6 +1500,16 @@ def cmd_abandon(run_id, reason, out=None):
                     run.append("note", owner_container_removed=name)
             except Exception as exc:      # no runtime, a timeout: the abandon still ends
                 run.append("note", warning=f"{name} not removed: {type(exc).__name__}")
+            # a validator the run started (a supervisor that was stopped by a
+            # signal did not stop it): `run -d`, no --rm, 4 GB and 4 CPUs
+            try:
+                docker = adapters.DockerCLI()
+                for vname in docker.running_names("cfg-validate-"):
+                    if docker.label(vname, "run_id") == run_id:
+                        docker.rm_force(vname)
+                        run.append("note", validator_container_removed=vname)
+            except Exception as exc:
+                run.append("note", warning=f"validator containers not checked: {type(exc).__name__}")
         _abandon_wakes(run, out)
         run.append("terminal_done", state="ABANDONED")
         drop_run_cache(run)
