@@ -67,7 +67,7 @@ when it has events for you.
 - Run every command whose result you need in the FOREGROUND, or in a helper
   that you wait for.
 - NEVER end your turn to wait for a helper, a background task or a
-  notification. A helper that finishes in those few seconds may still resume
+  notification. A helper that finishes before it is stopped may still resume
   you, but do not rely on it. The next turn comes only with the supervisor's
   events."
 
