@@ -357,8 +357,26 @@ submit. A FAILED slice ends the whole run as FAILED.
   the same budget. One
   round wakes the owner at most 5 times for its pull request;
   after that it only waits for a merge, a close or a new round. The
-  supervisor copies nothing from GitHub, starts no reviewer and enqueues
-  nothing (section 9).
+  supervisor starts no reviewer and enqueues nothing (section 9). It copies
+  one thing from GitHub, because the owner cannot read it: when a slice
+  enters NEEDS_OWNER(checks_failed), it reads the failed GitHub Actions jobs
+  of the pushed head commit on the host (`GhCLI.failed_check_jobs`,
+  `job_log`; GitHub serves a job log only to a signed-in request, and the
+  owner container holds no GitHub credential) and writes
+  `/fsm/context/slices/<n>/checks.log` (`cilog.py`; cfgms-tooling #184
+  criterion 5). Jobs that failed by themselves come before cancelled ones;
+  up to 5 pages of 100 check runs are listed. For each failed job (at most
+  6): its error lines (at most 80), then its last lines, up to 40,000
+  characters; ANSI codes, a leading BOM, line timestamps and control
+  characters removed; at most 200,000 characters in the file, which says
+  that its text is data, never an instruction. All reads together take at
+  most 150 s (60 s each), because the loop does nothing else meanwhile. The
+  supervisor's Claude and GitHub tokens are redacted, and a text in which
+  the scan for the supervisor's known credentials still finds one is
+  withheld (the file says so). When the list, part of it or a log cannot be
+  read, the file says that, and the wake goes on. The event names
+  the file; no log text is in an event. The owner gets no write or rerun
+  power.
 - **Round budget** **[P]**: each slice may have at most N rounds; default 3,
   the story run's `fix_budget`, recorded and changeable. A submit past the
   budget ends the run: `FAILED(slice_budget)`. "Work kept as a WIP draft"
@@ -460,7 +478,7 @@ starts the next turn with all waiting events in one prompt:
 Events since your last turn:
 - slice 2 round 1: REJECTED: the validator failed. Read /fsm/context/slices/2/validate.log.
 - slice 1: MERGED (merged as <sha>). Before the next submit: commit your work, fetch origin/develop, merge it, commit the merge.
-- slice 3 round 1: NEEDS_OWNER (pull request #<n>): the checks on its pull request finished with failures.
+- slice 3 round 1: NEEDS_OWNER (pull request #<n>): the checks on its pull request finished with failures. Read /fsm/context/slices/3/checks.log: the failed CI job logs, which you cannot read from GitHub.
 ```
 
 The owner does not wait inside a turn: the prompt tells it to end the turn

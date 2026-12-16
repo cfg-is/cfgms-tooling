@@ -61,6 +61,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import cilog                         # noqa: E402
 import landing                       # noqa: E402
 import outputs                       # noqa: E402
 import protected_approval            # noqa: E402
@@ -98,6 +99,10 @@ CAPACITY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_RETRY_SECS",
 # A busy host capacity lock (another validator or review-pr is between its
 # capacity check and its container start) is tried again sooner.
 CAPACITY_LOCK_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS", "5"))
+#: The most seconds that write_checks_log spends reading CI jobs and logs
+#: (the loop waits meanwhile), and the most for one read.
+CHECKS_LOG_BUDGET_SECS = 150
+CHECKS_LOG_READ_SECS = 60
 #: How often a slice in NEEDS_OWNER(checks_failed) fetches the base branch to
 #: see whether it moved (check_base_moved). A fetch, so not at every poll.
 BASE_MOVED_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS", "600"))
@@ -1759,6 +1764,7 @@ class EpicSupervisor(sup.Supervisor):
                     info = {"pr": s.pr}
                     if sig == "checks_failed":
                         info.update(self.base_tip_stake(s.number))
+                        self.write_checks_log(s, view.get("head") or "")
                     self.stake(s.number, sig, info=info)
                 elif ("wakes", s.number, s.ctx.round) not in self._noted:
                     self.note_once(("wakes", s.number, s.ctx.round), warning=f"slice {s.number} round "
@@ -1774,6 +1780,51 @@ class EpicSupervisor(sup.Supervisor):
                 self.check_base_moved(s)
         else:
             self.close_moved(s)
+
+    def write_checks_log(self, s, head):
+        """Before the owner is woken for checks_failed: the failed CI job
+        logs of the head commit, read on the host (the owner has no GitHub
+        credential), cleaned and capped (cilog.build), into the slice's
+        context folder as checks.log. All reads together take at most
+        CHECKS_LOG_BUDGET_SECS, because the loop does nothing else meanwhile
+        (a stop request included). Never stops the wake: what cannot be read
+        is said in the file. The supervisor's known credentials are redacted,
+        and a text in which the credential scan still finds one is withheld;
+        the file says so."""
+        n = s.number
+        deadline = time.monotonic() + CHECKS_LOG_BUDGET_SECS
+        try:
+            listed = (self.svc.gh.failed_check_jobs(head, timeout=CHECKS_LOG_READ_SECS, deadline=deadline)
+                      if head else None)
+            jobs, complete = listed if listed else (None, True)
+            for j in (jobs or [])[:cilog.MAX_JOBS]:
+                left = deadline - time.monotonic()
+                if left < 5:
+                    j["log"], j["why"] = None, "not read: the time for reading logs ran out"
+                    continue
+                j["log"] = self.svc.gh.job_log(j["id"], timeout=min(CHECKS_LOG_READ_SECS, left))
+            text = cilog.build(n, s.ctx.round, s.pr, head, jobs, complete=complete)
+            token, _ = self.svc.claude_token()
+            for secret in (token, self.svc.gh.token()):
+                if secret:
+                    text = text.replace(secret, "[REDACTED]")
+            if self.scanner().scan_texts({cilog.FILE_NAME: text}):
+                text = (f"The CI failure logs of slice {n} round {s.ctx.round} were withheld: "
+                        "the credential scan found a credential in them.\n")
+                self.note_once(("checks_log_secret", n, s.ctx.round),
+                               warning=f"slice {n}: checks.log withheld (credential scan)")
+        except sup.Interrupted:
+            raise
+        except Exception as exc:
+            self.note_once(("checks_log", n, type(exc).__name__),
+                           warning=f"slice {n}: CI logs not read: {type(exc).__name__}: {str(exc)[:200]}")
+            text = (f"The CI failure logs of slice {n} round {s.ctx.round} could not be read "
+                    "by the supervisor.\n")
+        try:
+            safefs.write_file(self.slice_dir(n), cilog.FILE_NAME, text, mode=0o644)
+        except (OSError, safefs.UnsafePath) as exc:
+            self.note_once(("checks_log_write", n, type(exc).__name__),
+                           warning=f"slice {n}: checks.log not written: {type(exc).__name__}")
 
     def base_tip_stake(self, n):
         """The base-branch tip to stake when slice `n` enters
