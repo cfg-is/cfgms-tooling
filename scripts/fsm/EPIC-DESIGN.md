@@ -67,6 +67,22 @@ token.
   transcript yet, and `claude -p --resume <uuid>` when it has. The session
   files sit in a session dir on the host, so the thread survives a container
   restart. A lock allows one turn at a time.
+- **The turn ends when the owner ends it** **[F]** (founder decision
+  2026-12-16, Issue #183): a message with no tool call ends the turn.
+  `claude -p` waits for background helper sub agents at most
+  `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (30000 ms; `FOT_BG_WAIT_CEILING_MS`
+  in `fsm-owner-turn.sh` and `OWNER_BG_WAIT_CEILING_MS` in
+  `owner_session.py`, the same value) after the owner's last message, then
+  exits. A helper that finishes inside that time resumes the owner in the
+  same turn. A helper that still runs then is stopped, and its work that is
+  not committed is lost; a background command is stopped a few seconds after
+  the turn ends. Before this, the ceiling was 0 (no limit): each finished
+  helper resumed the owner in the same exec, so a turn ran on under one time
+  limit after the owner had ended it (epic 6900, run `edcf6f`, turn 2: four
+  ends, then the 180-minute kill). The owner's first prompt ends with the
+  owner's own turn-end rule (`FOT_TURN_END_RULE`), not the one-shot
+  `AC_HEADLESS_NO_BG_WAIT_RULE`, which says the session is never woken
+  again. The epic prompt (step 1) and `owner.md` in `cfgms` say the same.
 - **Claude login**: the long-lived inference token, as for dev agents. When
   the host has no token file, the host's credentials file is mounted instead.
   When the token file is there and the supervisor cannot read it, the launch
@@ -135,7 +151,10 @@ token.
   submit resets the count. Two
   turns in
   a row that end in an error or a timeout end it as
-  `FAILED(owner_turn_failed)`. A failed turn whose output ends with Claude
+  `FAILED(owner_turn_failed)`. A turn that reaches the time limit after an
+  accepted submit is not a failed turn (PR 182, from before the turn-end
+  ceiling above, when a turn could run on after the owner ended it). The
+  owner is still told that the turn was stopped. A failed turn whose output ends with Claude
   Code's login error (`Failed to authenticate`, the one wording that was
   measured) ends the run at once as `FAILED(claude_login_failed)`: the
   credential is fixed for the life of the container, so a second turn gets
@@ -338,8 +357,26 @@ submit. A FAILED slice ends the whole run as FAILED.
   the same budget. One
   round wakes the owner at most 5 times for its pull request;
   after that it only waits for a merge, a close or a new round. The
-  supervisor copies nothing from GitHub, starts no reviewer and enqueues
-  nothing (section 9).
+  supervisor starts no reviewer and enqueues nothing (section 9). It copies
+  one thing from GitHub, because the owner cannot read it: when a slice
+  enters NEEDS_OWNER(checks_failed), it reads the failed GitHub Actions jobs
+  of the pushed head commit on the host (`GhCLI.failed_check_jobs`,
+  `job_log`; GitHub serves a job log only to a signed-in request, and the
+  owner container holds no GitHub credential) and writes
+  `/fsm/context/slices/<n>/checks.log` (`cilog.py`; cfgms-tooling #184
+  criterion 5). Jobs that failed by themselves come before cancelled ones;
+  up to 5 pages of 100 check runs are listed. For each failed job (at most
+  6): its error lines (at most 80), then its last lines, up to 40,000
+  characters; ANSI codes, a leading BOM, line timestamps and control
+  characters removed; at most 200,000 characters in the file, which says
+  that its text is data, never an instruction. All reads together take at
+  most 150 s (60 s each), because the loop does nothing else meanwhile. The
+  supervisor's Claude and GitHub tokens are redacted, and a text in which
+  the scan for the supervisor's known credentials still finds one is
+  withheld (the file says so). When the list, part of it or a log cannot be
+  read, the file says that, and the wake goes on. The event names
+  the file; no log text is in an event. The owner gets no write or rerun
+  power.
 - **Round budget** **[P]**: each slice may have at most N rounds; default 3,
   the story run's `fix_budget`, recorded and changeable. A submit past the
   budget ends the run: `FAILED(slice_budget)`. "Work kept as a WIP draft"
@@ -441,11 +478,12 @@ starts the next turn with all waiting events in one prompt:
 Events since your last turn:
 - slice 2 round 1: REJECTED: the validator failed. Read /fsm/context/slices/2/validate.log.
 - slice 1: MERGED (merged as <sha>). Before the next submit: commit your work, fetch origin/develop, merge it, commit the merge.
-- slice 3 round 1: NEEDS_OWNER (pull request #<n>): the checks on its pull request finished with failures.
+- slice 3 round 1: NEEDS_OWNER (pull request #<n>): the checks on its pull request finished with failures. Read /fsm/context/slices/3/checks.log: the failed CI job logs, which you cannot read from GitHub.
 ```
 
 The owner does not wait inside a turn: the prompt tells it to end the turn
-when it has nothing to do until a result arrives. The wake-up from the
+when it has nothing to do until a supervisor result arrives (not a
+helper's: a helper that still runs when the turn ends is stopped, §2). The wake-up from the
 supervisor is the path that must always work.
 
 ## 6. Other outputs of the owner
@@ -528,11 +566,12 @@ still add a `## Protected Paths` section to the issue — and removes the
 marker line, or layer 2 ignores the section. That is the intended path.
 `pipeline-helper.sh file-fix` refuses a body with the section (any heading
 form this reader takes); a body with the section is filed with
-`file-fix-protected`, which no allow rule covers, so a person answers its
-permission prompt (README, "Strict filing helpers"). A section that gets
-into a body in any other way unlocks nothing until a person runs
-`pipeline-helper.sh approve-protected <n> <sha256>` (section 7, "Approval
-record").
+`file-fix-protected`, which writes no approval record (README, "Strict
+filing helpers"). The section, however it got into the body, unlocks
+nothing until `pipeline-helper.sh protected-judge <n>` gets an approve from
+its independent judge, or a person runs
+`pipeline-helper.sh approve-protected <n> <sha256>` as a manual override
+(section 7, "Approval record").
 
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`
@@ -573,15 +612,16 @@ and read from the epic's project item:
 
 `## Protected Paths` unlocks any protected path it lists, exactly as
 written (each path in backticks, see the parser limits below), **only when
-this host holds a person's approval record of that section** (below).
+this host holds an approval record of that section** (below), written
+on the verdict of an independent judge or by a person.
 
 **Approval record.** Agents and the founder use one GitHub account, and
 several helpers that the product repository allows without a prompt write
 issue and draft bodies (`pipeline-helper.sh edit-body`, `append-section`,
 `create-story`, `create-epic`, `materialize-issue`, `project-queue.sh
 create-draft` / `materialize`). GitHub cannot show who wrote a
-`## Protected Paths` section. So the control is at the reader, and there is
-one kind of writer of an approval:
+`## Protected Paths` section. So the control is at the reader, and only
+the two writers below make an approval:
 
 - The record: one file per issue, `<dir>/<n>.json`, with `issue`, `repo`
   (the repository of the issue, `cfg-is/cfgms`), `sha256` (of the
@@ -616,7 +656,7 @@ one kind of writer of an approval:
   interactive (live) container (`agent-dispatch.sh:3290`) mount the host's
   `~/.claude` read-write. From there an agent can change
   `~/.claude/settings.json` (add an allow rule) or add a host hook, and so
-  run `approve-protected` on the host with no prompt. Until the owner runs
+  run `approve-protected` or `protected-judge` on the host with no prompt. Until the owner runs
   as its own user (the orc-user move, cut-over part 3), the record guards
   only against mistakes, not against an agent that sets out to approve a
   section.
@@ -653,12 +693,62 @@ one kind of writer of an approval:
   decorated one is the section the reader takes, so it changes the hash.
 - The writers. Both go through `lib/protected-approval.py write <repo> <n>
   <body_file> <sha256>`, which needs the hash argument and refuses when
-  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too), and
-  **the product repository must not add a settings allow rule for
-  either**: a person answers the permission prompt each time.
-  - `pipeline-helper.sh file-fix-protected` writes the record of the issue
-    it created, after the issue exists, from the private copy of the body
-    that it checked and published (the hash comes from that copy).
+  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too). The
+  founder is not an approval step (decision of 2026-12-13: a judge agent
+  now, its own GitHub identity later); they read the verdict log afterwards
+  and may revert a verdict. `file-fix-protected` writes no record: it
+  prints `PROTECTED_APPROVAL:#<n>:pending: run pipeline-helper.sh
+  protected-judge <n>`.
+  - `pipeline-helper.sh protected-judge <n>` (`lib/protected-judge.py`).
+    It refuses under `CFGMS_AUTONOMOUS` and inside a container (a record
+    written there never reaches the host). It reads the live body into a
+    private copy (mode 600) and checks it with the rules of `write` (no
+    control character, `section_paths` with no problem, the section hash);
+    a failure prints `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts
+    nothing; so does a path on the deny list (`NEVER_APPROVE`; the
+    founder's decision of 2026-12-14: the judge may approve any protected
+    path except the gate itself and `.github/workflows/`, so the list holds
+    every file that decides, writes or checks an approval, in the tooling
+    and the `.claude/tooling/` form, `.claude/settings.json`,
+    `.claude/settings.local.json` and `.github/workflows/*`; a person can
+    still approve those with `approve-protected`). One judge run per section hash: before the judge
+    starts, the run claims the hash with a file made exclusively in
+    `~/.local/state/cfgms/protected-judge-verdicts/` (mode 700 / 600) and
+    stores the verdict there; a second run for the same hash prints
+    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing,
+    whatever the first verdict was, so the author cannot retry until a
+    judge approves. A changed section is a new hash. Then it starts one
+    judge session with the FSM agent-session
+    launcher (`agent_session.docker_argv` and `run_session`, kind and
+    container `cfg-agent-protected-judge-<n>`, the fixed image-baked prompt
+    `devcontainer/fsm/prompts/protected-judge.md`, credential, model and
+    effort from `supervisor.Services`, 15-minute timeout, no Go caches).
+    `run_session` refuses a GitHub credential in the argv or the
+    environment, so the judge cannot write to GitHub. The session is
+    read-only: the entrypoint runs it without
+    `--dangerously-skip-permissions`, with Read under `/fsm/context` as its
+    only tool, `--permission-mode dontAsk` and no MCP server, and writes its
+    final answer to `out/verdict.txt`. The judge gets a new empty workspace and
+    a context directory with only `body.md` (the checked copy),
+    `paths.txt` and one `base-<k>.txt` per path (the path on the base
+    branch through `gh api`, or `ABSENT ON <branch>`): nothing from the
+    caller's prompt, environment or session. In each file the `<` of a
+    context-file tag is written `&lt;` (on the host and again in the
+    entrypoint's renderer), so the body cannot close or forge its wrapper
+    in the prompt. Only the regular file
+    `out/verdict.txt` (read with no-follow) whose whole content is
+    `JUDGE_APPROVE` (an optional trailing newline) from a session that
+    exited 0 is an approve; any other text, `JUDGE_REJECT:<reason>`, no
+    file, a link, a non-zero exit, a timeout or a launch failure is a
+    reject. On approve it reads the live body again and runs `write` with
+    the hash of the section the judge saw: a section that changed while the
+    judge ran ends in `hash_mismatch` and no record. Every judged run
+    appends one JSON line (`issue`, `repo`, `paths`, `sha256`, `verdict`,
+    `reason`, `at`) to `~/.local/state/cfgms/protected-judge.log` (mode
+    600, the home from the password database, not inside
+    `protected-approvals/`). The log and the verdicts have no seam of their
+    own: they sit beside the approval directory, so only the approval-record
+    seam moves them, and it moves the records with them.
   - `pipeline-helper.sh approve-protected <n> <sha256>` reads the live body
     of `cfg-is/cfgms#<n>` with `gh`, checks it with the rules of
     `strict-protected-paths.py body-list` (no NUL or other control
@@ -670,7 +760,9 @@ one kind of writer of an approval:
     `APPROVED:#<n>:<path>` per path and writes the record. It writes nothing
     when a check fails. The hash binds the approval to the section the
     person saw in `protected-status`: a section changed after that is
-    refused.
+    refused. It is a person's manual override: **the product repository
+    must not add a settings allow rule for it**, so a person answers the
+    permission prompt each time.
   - `pipeline-helper.sh protected-status <n>` only reads:
     `PROTECTED_STATUS:#<n>:approved`, `not_approved`, `changed`,
     `no_section` or `invalid (<why>)`; with a section also
@@ -681,16 +773,16 @@ one kind of writer of an approval:
     escaped (`protected_approval.safe`), so a body cannot send control
     sequences to the terminal of the person who checks it.
 - Caveat: a local allow rule such as `Bash(pipeline-helper.sh:*)` or
-  `Bash(python3:*)` in a host settings file defeats this control (records
+  `Bash(python3:*)` in a host settings file defeats the manual override (records
   then only guard against mistakes). Reeve and live containers can write
   such a rule through their read-write `~/.claude` mount (see the mounts
   above), so until cut-over part 3 the records guard only against
   mistakes.
 - Run the writers on the host that runs the owner start. A record written
-  inside a container stays in the container (the helper prints a note when
-  it runs in one).
+  inside a container stays in the container (`approve-protected` prints a
+  note when it runs in one; `protected-judge` refuses to run in one).
 - **An issue that already has a `## Protected Paths` section needs one
-  `protected-status` check and one `approve-protected` run before its owner
+  `protected-judge` run (or one `approve-protected` run) before its owner
   starts**; so does an issue whose
   section was changed after its approval.
 - Test seam: `CFGMS_TEST_PROTECTED_APPROVAL_DIR` names another directory,
@@ -947,11 +1039,24 @@ owner that wants to leak.
 - **Capacity**: one owner container counts as one agent. Each running
   validator counts as in a story run. One validator runs at a time in an epic
   run; a second slice waits, and a validator waits when the host is full.
-  Founder decision: as many owners run at one time as the host has resources
-  for. The host resource gate of `po-act.sh dispatch --epic` decides
-  (`DISPATCH_DEFERRED:epic-<N>:resources`), not a count. There is no
-  default owner count: `CFGMS_OWNER_MAX_RUNS` is only a brake that a person
-  sets (preflight row, section 9). An owner needs 1 launch slot plus the
+  Owners run at one time as the host's measured use allows, up to a hard
+  launch limit. The host resource gate of `po-act.sh dispatch --epic`
+  decides (`DISPATCH_DEFERRED:epic-<N>:resources`). It admits from measured
+  use at launch time (Issue #149): the 5-minute load plus 1.5 for each
+  agent started in the last `CFGMS_AGENT_FRESH_SECONDS` (300) is under
+  `CFGMS_AGENT_CPU_CEIL` (0.65) of the cores, and `MemAvailable` less
+  `CFGMS_AGENT_MEM_BURST_MB` (1024) for each agent started in the last
+  `CFGMS_AGENT_MEM_WARMUP_SECONDS` (300) is above 25% of `MemTotal`
+  (`CFGMS_AGENT_MEM_CEIL` 0.75). The launch limit
+  `CFGMS_AGENT_LAUNCH_LIMIT` (default 12; 0 means none) is a count, because
+  it bounds model usage, which does not grow with the host. It counts every
+  agent container (reviewers and validators too) and in-flight run, and
+  holds every launch-kind start (owner, story, fix, resolve-conflict,
+  resume), never a review or a validator
+  (`DISPATCH_DEFERRED:epic-<N>:resources (launch_limit: running=<n>
+  limit=<n>)`). `CFGMS_OWNER_MAX_RUNS` is a different brake: a person sets
+  it, only the preflight reads it, and it counts the epics that owners hold
+  (preflight row, section 9). An owner needs 1 launch slot plus the
   shared review reserve (founder decision 2026-12-06). The owner launch
   asks the `launch` kind of the gate. Once one agent runs, that kind keeps
   the review reserve free (`agent-dispatch.sh` `_capacity_compute`:
@@ -965,14 +1070,19 @@ owner that wants to leak.
   says `DISPATCH_DEFERRED:epic-<N>:resources (raw_free_slots=<n> need=<n>
   (owner 1 + review reserve <n>))`, exit 0. The gate of story, fix and
   review launches is not changed. The preflight uses the same rule: it
-  gives `start` to at most `raw_free_slots - review_reserve` epics.
+  gives `start` to at most `owner_free_slots` epics (`min(launch_slots,
+  raw_free_slots - review_reserve)` from the gate; a snapshot without it:
+  `raw_free_slots - review_reserve`). The reserve comes off the shared
+  slots, which come from measured use, so it holds an owner start only
+  near a ceiling.
   **The smallest host for one owner**, from the gate's numbers with the
-  defaults (4 GiB and 8 GiB of disk for each agent, a CPU load of 1.5 for
-  each agent, ceilings of 90%, at most 2 agents for each CPU, a review
-  reserve of 1) on an idle host: 2 raw slots, so at least 4 CPUs (0.9 x 4 /
-  1.5 = 2.4), at least 8.9 GiB of memory (2 x 4 GiB under the 90% ceiling;
-  more when other programs use memory) and 16 GiB of disk free under the
-  90% ceiling.
+  defaults (a CPU load of 1.5 for each fresh agent under 65% of the cores,
+  a 1 GiB burst for each fresh agent above 25% `MemAvailable`, 8 GiB of
+  disk for each agent under 90%, at most 2 agents for each CPU, a review
+  reserve of 1) on an idle host: 2 raw slots. Memory and CPU admit while
+  measured use is under the ceiling, so: at least 3 CPUs (0.65 x 3 = 1.95,
+  2 starts begin under it), 75% of `MemTotal` more than 1 GiB above the
+  memory in use, and 16 GiB of disk free under the 90% ceiling.
   **Limits:** owners can fill every slot except the reserve, and once an
   agent runs the reserve stays free for a validator or an acceptance
   reviewer. A validator can therefore start while every other slot holds
@@ -1030,18 +1140,22 @@ owner that wants to leak.
     leaves out reclaimable page cache). A warming agent is an agent container
     (label `cfg-agent=true`) whose `.State.StartedAt` (`docker inspect` /
     `podman inspect` through `CFGMS_CONTAINER_RUNTIME`) is less than
-    `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 600) ago, a container that is
+    `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 300; Issue #149) ago, a container that is
     `restarting`, a container whose start time is in the future (clock
     skew), and each in-flight FSM run between containers that keeps a slot
     reserved (`runindex.py reserved`). A run that has not moved inside the
-    same window (only `lease` and `note` records since) is idle and keeps
+    same setting's window (only `lease` and `note` records since; the run
+    index keeps its own default of 600 s, because a run between containers
+    can take longer than 300 s) is idle and keeps
     no reservation, unless a slice of it waits in `VALIDATE` for its
     validator to start (`validate_waiting`): an epic run resumed after a host restart waits for a
     pull request signal before its owner container starts again, and that
     start does not ask the gate, so it is counted only once its container
     runs (the same known limit as `review-pr` below). A paused container counts by its
-    start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default
-    `CFGMS_AGENT_MEM_MB`, 4096). One memory slot is one burst. An FSM start
+    start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default 1024, never
+    above `CFGMS_AGENT_MEM_MB`; Issue #149: 7-8 owners used about 6.5 GB
+    together). One memory slot is one burst, and a start is admitted while
+    used is under the budget. An FSM start
     that the gate gives is an in-flight run (or its container) at the next
     decision, so FSM starts in one cycle each take a burst. Known limit
     (also before this gate): `review-pr` asks the gate, then clones and
@@ -1050,9 +1164,10 @@ owner that wants to leak.
   - `reserve`: the strict rule from before: used = max(live use, agents ×
     `CFGMS_AGENT_MEM_MB`), one slot = `CFGMS_AGENT_MEM_MB`.
 
-  The budget stays `CFGMS_AGENT_MEM_CEIL` (default 0.90) × `MemTotal`. The
-  preflight plans `max(0, raw_free_slots - review_reserve)` owner
-  starts from these slots (one launch slot for each owner): it takes off the
+  The budget is `CFGMS_AGENT_MEM_CEIL` (default 0.75, so `MemAvailable`
+  stays above 25% of `MemTotal`; Issue #149) × `MemTotal`. The
+  preflight plans `owner_free_slots` (at most `raw_free_slots -
+  review_reserve`) owner starts from these slots (one launch slot for each owner): it takes off the
   review reserve also on an idle host, where the gate itself does not apply
   it, because the owner's validators and reviewers use the reserve while the
   owner runs.
@@ -1122,7 +1237,52 @@ owner that wants to leak.
   (another error in PREPARE, for example a disk error);
   `FAILED(owner_error)` (an error in the supervisor's loop, a credential
   found where none may be); `FAILED(owner_container)` (the container or a
-  turn cannot be started); `FAILED(lease_lost)`. A refused or deferred run
+  turn cannot be started); `FAILED(lease_lost)`; `FAILED(stopped_by_orc)`:
+  orc ended a live run with `po-act.sh stop-run <RUN_ID> (--reason TEXT |
+  --reason-file PATH)` (`fsm/stop_request.py`; founder decision
+  2026-12-16). `po-act.sh` takes only a live epic run whose lease this host
+  holds, and a reason by the rule of a retry diagnosis (made one line, then
+  20 to 2000 characters, 3 words); it writes `<run dir>/stop-request.json`,
+  outside the owner's mounts, and waits up to `CFGMS_STOP_WAIT_SECS` (120)
+  for the end: `FSM_STOPPED:<run>` when the run ended
+  `FAILED(stopped_by_orc)`, `FSM_STOP_ENDED_OTHERWISE:<run>:<state>:<reason>`
+  when it was already ending another way (for example REPORT), or
+  `FSM_STOP_PENDING:<run>`.
+  A run started before stop-run existed cannot read the file: its
+  supervisor runs the run's tooling snapshot, and a resume runs the same
+  snapshot. Such a run is known exactly: its snapshot has `supervisor.py`
+  and no `stop_request.py` (snapshot files never change). For it,
+  `stop_request.py` finds the supervisor (the lock's PID, which must be this
+  user's `supervisor.py` and hold the lock in `/proc/locks`; else refused
+  `old_<why>`, and nothing is signalled), writes the file (it records the
+  reason) and sends that one process SIGTERM through a pidfd
+  (`FSM_STOP_SIGNALLED:<run>:<pid>`). The supervisor records the
+  interruption and exits, as after a crash. `po-act.sh` waits for that,
+  runs `supervisor.py abandon --reason stopped_by_orc` (the owner and
+  validator containers of the run are removed, the lease released, the run
+  ends ABANDONED, which opens no `--retry` window) and sets the item
+  `Blocked`: `FSM_STOPPED:<run>:abandoned`. Not ended:
+  `FSM_STOP_SIGNALLED_NOT_ENDED:<run>:still_live` (the signal landed in a
+  step that catches every exception; stop-run again) or `:abandon_failed`
+  (the item is set Blocked; stop-run again takes the crashed run, which has
+  a request file, and repeats the abandon). A signal can land anywhere in
+  the old loop: a push or a pull request creation that it cuts can leave a
+  branch or a pull request that the run did not record.
+  The supervisor stays the only writer of the run: its owner loop
+  (`stop_requested`) reads the file on each pass, records the reason once
+  (a note with `stopped_by_orc` and an `error` text, which `po-act.sh
+  run-failure` shows) and ends the run through the normal FAILED end, also
+  while a turn runs: the owner container stops, the lease is released and
+  the item is set `Blocked`. So the epic's retry history is open, and the
+  next start needs `--retry` or a person's start. The loop pass in which the
+  request arrives still does its slice work before the check, and a slice
+  pull request that is open stays open (it can still merge; close it if it
+  must not). The file stays: a run that crashes before its FAILED transition
+  reads it again when resumed, and stops; a crash after the transition and
+  before the `Blocked` write leaves the item `In Progress`, as for every
+  FAILED end. A crashed
+  run is not taken (`dispatch resume`, or `supervisor.py abandon`, which
+  ends it ABANDONED and writes no board status). A refused or deferred run
   records whether it was a deferral (a `refused_deferred` note; the run
   index row has it), for the preflight's `owner_attention`.
 - **Board**: the run sets the epic's project item to `In Progress` as its

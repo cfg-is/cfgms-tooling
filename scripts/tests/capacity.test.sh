@@ -2,8 +2,9 @@
 # Tests for the resource-based admission gate (agent-dispatch.sh capacity) and its
 # integration into po-act.sh dispatch paths. The gate replaces the hand-tuned
 # container-count cap: a new agent is admitted only while the host stays under its
-# ceilings (RAM/disk 90% reservation, CPU 75% of cores by measured 1-min load,
-# 2xncpu backstop).
+# ceilings from measured use (MemAvailable above 25%, disk 90% reservation, 5-min
+# load plus fresh agents under 65% of cores), the owner limit (launches) and the
+# 2xncpu backstop (Issue #149).
 set -euo pipefail
 # Never reach the host's real container runtime (lib-test-runtime.sh).
 # shellcheck source=/dev/null
@@ -35,19 +36,45 @@ check_rc() {
 
 TMP="$(mktemp -d)"; trap 'rm -rf "$TMP"' EXIT
 
-# The gate counts agent containers (`ps`) and measures the disk that holds
-# the runtime's images (`info`). A fake docker answers both: no agent
-# containers, and a scratch directory as the image root.
+# Every case reads injected host figures, never the live host's load, memory,
+# disk, core count, clock or containers (a busy host made T1 read
+# CAPACITY_FULL:mem from live memory). A case that needs other figures sets
+# them itself. 16 cores, 5-min load 0.5, 31 GiB with 24 GiB available,
+# 1 TB disk with 100 GB used.
+printf 'MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n' > "$TMP/meminfo-base"
+export CFGMS_TEST_NCPU=16 CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_MEMINFO="$TMP/meminfo-base" \
+       CFGMS_TEST_NOW=1796040000 CFGMS_TEST_DISK="1000000000000 100000000000"
+unset CFGMS_AGENT_MEM_CEIL CFGMS_AGENT_CPU_CEIL CFGMS_AGENT_DISK_CEIL CFGMS_AGENT_MEM_MB CFGMS_AGENT_DISK_GB \
+      CFGMS_AGENT_CPU_LOAD CFGMS_AGENT_LAUNCH_LIMIT CFGMS_AGENT_REVIEW_RESERVE CFGMS_AGENT_FRESH_SECONDS \
+      CFGMS_AGENT_MEM_MODE CFGMS_AGENT_MEM_BURST_MB CFGMS_AGENT_MEM_WARMUP_SECONDS CFGMS_AGENT_CAPACITY_GATE \
+      CFGMS_TEST_CAPACITY_RUNNING 2>/dev/null || true
+
+# The gate counts agent containers (`ps`), reads their start times
+# (`inspect`) and measures the disk that holds the runtime's images (`info`).
+# A fake docker answers all three from files: $FAKE_STATE/ids (one container
+# id per line; none by default) and $FAKE_STATE/inspect (the status|startedAt
+# rows). FAKE_INSPECT_RC makes the start-time inspect fail.
 RT_BIN="$TMP/rtbin"; mkdir -p "$RT_BIN" "$TMP/rtroot"
+export FAKE_STATE="$TMP/state"; mkdir -p "$FAKE_STATE"
 cat > "$RT_BIN/docker" <<DOCKER_EOF
 #!/usr/bin/env bash
 case "\$1" in
   info) echo "$TMP/rtroot" ;;
+  ps) cat "\$FAKE_STATE/ids" 2>/dev/null ;;
+  inspect)
+    if [[ "\$*" == *".Config.Labels"* ]]; then
+      sed 's#.*#/agent\t#' "\$FAKE_STATE/ids" 2>/dev/null
+      exit 0
+    fi
+    cat "\$FAKE_STATE/inspect" 2>/dev/null
+    exit "\${FAKE_INSPECT_RC:-0}" ;;
 esac
 exit 0
 DOCKER_EOF
 chmod +x "$RT_BIN/docker"
 export PATH="$RT_BIN:$PATH"
+# The FSM run index reads an empty directory, never the host's runs.
+export CFGMS_FSM_RUNS_DIR="$TMP/runs"; mkdir -p "$CFGMS_FSM_RUNS_DIR"
 
 echo ""
 echo "capacity.test.sh — resource admission gate"
@@ -126,10 +153,13 @@ check_rc "cpu-forced-full exits 1" "$rc" "1"
 #   - The reserve does not apply on an idle host (running == 0), so a host whose
 #     total capacity is one slot can still start dev work.
 #   - CFGMS_AGENT_REVIEW_RESERVE=0 restores the old behavior.
+# The owner limit is off here (CFGMS_AGENT_LAUNCH_LIMIT=0): the backstop is the
+# shared dimension under test. T7 tests the owner limit.
 # ---------------------------------------------------------------------------
-NCPU="$(python3 -c 'import os; print(os.cpu_count() or 1)')"
+NCPU="$CFGMS_TEST_NCPU"
 abundant=(CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0
-          CFGMS_AGENT_MEM_CEIL=1.0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0)
+          CFGMS_AGENT_MEM_CEIL=1.0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0
+          CFGMS_AGENT_LAUNCH_LIMIT=0)
 one_left=$(( 2 * NCPU - 1 ))
 two_left=$(( 2 * NCPU - 2 ))
 
@@ -265,6 +295,182 @@ check_contains "no flock: one warning line" "$out" "WARNING: flock not found"
 check_rc "no flock: exactly one warning line" "$(grep -c 'WARNING: flock not found' <<<"$out")" "1"
 out="$(env "${lock_env[@]}" PATH="$NOFLOCK" CFGMS_TEST_CAPACITY_RUNNING=$(( 2 * NCPU )) bash -c "$bash_gate" _ "$DISPATCH" 2>&1)" || true
 check_contains "no flock: a full gate still refuses" "$out" "REVIEW_REFUSED:77:resources"
+
+# ---------------------------------------------------------------------------
+# T7: the gate admits from measured use (Issue #149). A 16-core / 31 GiB host
+# through the seams (CFGMS_TEST_NCPU, CFGMS_TEST_LOADAVG, CFGMS_TEST_MEMINFO,
+# CFGMS_TEST_NOW); containers and their start times through the fake docker.
+# Defaults under test: CPU ceiling 0.65 x 16 = 10.4, 1.5 per fresh agent,
+# fresh window 180 s, MemAvailable floor 25% (ceiling 0.75), owner limit 12,
+# review reserve 1, burst 4096 MB for an agent started < 600 s ago.
+# ---------------------------------------------------------------------------
+NOW=1796040000
+iso() { python3 -c 'import sys,datetime; print(datetime.datetime.fromtimestamp(int(sys.argv[1]), datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.123456789Z"))' "$1"; }
+OLD="$(iso $((NOW - 7200)))"      # 2 h ago: neither fresh nor warming
+FRESH="$(iso $((NOW - 60)))"      # 1 min ago: fresh (CPU) and warming (memory)
+PAST_FRESH="$(iso $((NOW - 400)))" # past the 300 s fresh and warm-up windows
+containers() {   # containers <n> <startedAt>: n running containers c1..cn
+  : > "$FAKE_STATE/ids"; : > "$FAKE_STATE/inspect"
+  local i
+  for ((i = 1; i <= $1; i++)); do echo "c$i" >> "$FAKE_STATE/ids"; echo "running|$2" >> "$FAKE_STATE/inspect"; done
+}
+# 31 GiB total, 24 GiB available: the measured host of the issue.
+printf 'MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n' > "$TMP/meminfo-quiet"
+# 7 GiB available: under the 25% floor.
+printf 'MemTotal:       32505856 kB\nMemAvailable:    7340032 kB\n' > "$TMP/meminfo-low"
+host=(CFGMS_TEST_NCPU=16 CFGMS_TEST_NOW="$NOW" CFGMS_TEST_MEMINFO="$TMP/meminfo-quiet" CFGMS_AGENT_DISK_GB=0)
+unset CFGMS_TEST_CAPACITY_RUNNING
+cap() { env "${host[@]}" "$@" bash "$DISPATCH" capacity 2>/dev/null; }
+capj() { env "${host[@]}" "$@" bash "$DISPATCH" capacity --json 2>/dev/null || true; }
+field() {   # field <json> <dotted.path>...: one value, or a tuple of several
+  printf '%s' "$1" | python3 -c '
+import json, sys
+d = json.load(sys.stdin)
+def get(path):
+    v = d
+    for k in path.split("."):
+        v = v[k]
+    return v
+vals = [get(p) for p in sys.argv[1:]]
+print(vals[0] if len(vals) == 1 else tuple(vals))' "${@:2}"
+}
+
+# T7a: quiet host, 9 owners running for hours, 5-min load 0.7: admitted.
+# The old floor (9 x 1.5 = 13.5 > 0.9 x 16 - 1.5) said CAPACITY_FULL:cpu here.
+containers 9 "$OLD"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7")" || rc=$?
+check_contains "T7a quiet host, 9 idle owners: admitted up to the owner limit (12 - 9)" "$out" "CAPACITY_OK:slots=3"
+check_rc "T7a quiet host: exit 0" "$rc" "0"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7")"
+check_contains "T7a: no running agent is fresh, CPU used is the 5-min load" \
+  "$(field "$j" cpu.fresh cpu.used cpu.budget per_slot.cpu)" "(0, 0.7, 10.4, 7)"
+check_contains "T7a: the owner limit binds the launch, not CPU" "$(field "$j" launch_slots owner_free_slots)" "(3, 3)"
+# The same host at the issue's highest 5-min load (8.4) keeps one CPU slot.
+j="$(capj CFGMS_TEST_LOADAVG="0.7 8.4 8.4")"
+check_contains "T7a: the 5-min load is read, not the 1-min load" "$(field "$j" cpu.load5 per_slot.cpu)" "(8.4, 2)"
+# 11 running: one owner left; 12 running: the owner limit holds.
+containers 11 "$OLD"
+out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7")" || true
+check_contains "T7a quiet host, 11 running: the last owner place" "$out" "CAPACITY_OK:slots=1"
+
+# T7b: the owner limit holds a launch, never a review, and is a setting.
+containers 12 "$OLD"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7")" || rc=$?
+check_contains "T7b 12 running: launch held by the owner limit" "$out" "CAPACITY_FULL:launch_limit:slots=0 (running=12 limit=12)"
+check_rc "T7b owner limit: exit 1" "$rc" "1"
+out="$(env "${host[@]}" CFGMS_TEST_LOADAVG="0.7 0.7 0.7" bash "$DISPATCH" capacity --kind review 2>/dev/null)" || rc=$?
+check_contains "T7b 12 running: a review is not held by the owner limit" "$out" "CAPACITY_OK"
+out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_AGENT_LAUNCH_LIMIT=14)" || true
+check_contains "T7b CFGMS_AGENT_LAUNCH_LIMIT=14: two more owners" "$out" "CAPACITY_OK:slots=2"
+out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_AGENT_LAUNCH_LIMIT=0)" || true
+check_contains "T7b CFGMS_AGENT_LAUNCH_LIMIT=0: no owner limit, the shared slots decide (7 CPU - reserve 1)" "$out" "CAPACITY_OK:slots=6"
+
+# T7c: a burst of fresh launches is held; the guard counts fresh agents only.
+# Memory does not bind here (CFGMS_AGENT_MEM_MB=0), so CPU is the binding.
+host+=(CFGMS_AGENT_MEM_MB=0)
+containers 7 "$FRESH"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.5 0.5 0.5")" || rc=$?
+check_contains "T7c 7 agents started 1 min ago: held on CPU (0.5 + 7 x 1.5 > 10.4)" "$out" "CAPACITY_FULL:cpu:slots=0"
+check_contains "T7c: the held line shows the numbers" "$out" "cpu load5=0.5 fresh=7 per_agent=1.5 used=11.0 budget=10.4"
+check_rc "T7c burst held: exit 1" "$rc" "1"
+containers 7 "$PAST_FRESH"
+j="$(capj CFGMS_TEST_LOADAVG="0.5 0.5 0.5")"
+check_contains "T7c the same agents 400 s old: past the fresh window, CPU admits" \
+  "$(field "$j" cpu.fresh per_slot.cpu can_launch)" "(0, 7, True)"
+containers 7 "$FRESH"
+j="$(capj CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_AGENT_FRESH_SECONDS=30)"
+check_contains "T7c CFGMS_AGENT_FRESH_SECONDS=30: a 60 s old agent is not fresh" "$(field "$j" cpu.fresh cpu.fresh_seconds)" "(0, 30)"
+# An in-flight FSM run between containers counts as fresh.
+containers 0 "$OLD"
+mkdir -p "$CFGMS_FSM_RUNS_DIR/story-1-a"; echo '{"mode": "issue", "target": "1"}' > "$CFGMS_FSM_RUNS_DIR/story-1-a/run.json"
+j="$(capj CFGMS_TEST_LOADAVG="0.5 0.5 0.5")"
+check_contains "T7c an in-flight FSM run with no container yet is fresh" "$(field "$j" cpu.fresh_runs cpu.fresh)" "(1, 1)"
+rm -rf "$CFGMS_FSM_RUNS_DIR/story-1-a"
+# Start times that cannot be read: every running agent counts as fresh.
+containers 9 "$OLD"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7" FAKE_INSPECT_RC=1)" || rc=$?
+check_contains "T7c start times unreadable: fail closed, every agent fresh" "$out" "CAPACITY_FULL:cpu:slots=0"
+check_contains "T7c start times unreadable: the line names why" "$out" "fallback=start_time_probe_failed"
+# A load that cannot be read uses the reservation estimate (running x 1.5).
+j="$(capj CFGMS_TEST_LOADAVG="bogus")"
+check_contains "T7c load unreadable: running x 1.5, noted" "$(field "$j" cpu.load5 cpu.fallback)" "(13.5, 'loadavg_unreadable')"
+
+# T7d: low MemAvailable holds; 24 GiB available admits (T7a).
+unset 'host[${#host[@]}-1]'   # memory measured again
+containers 3 "$OLD"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_TEST_MEMINFO="$TMP/meminfo-low")" || rc=$?
+check_contains "T7d MemAvailable 7 GiB of 31 (under 25%): held on memory" "$out" "CAPACITY_FULL:mem:slots=0"
+check_rc "T7d low memory: exit 1" "$rc" "1"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7")"
+check_contains "T7d MemAvailable 24 GiB: budget 0.75 x 31744 MB, 17 burst slots of 1024 MB (admitted while under)" \
+  "$(field "$j" memory.budget_mb memory.used_mb per_slot.mem)" "(23808, 7168, 17)"
+
+# T7e: the review reserve holds an owner start only near a ceiling.
+containers 4 "$OLD"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_AGENT_MEM_MB=0)"
+check_contains "T7e quiet host: the reserve is applied but does not hold (7 CPU slots - 1)" \
+  "$(field "$j" reserve_applied free_slots can_launch)" "(True, 6, True)"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 9.5 9.5")" || rc=$?
+check_contains "T7e near the CPU ceiling (load5 9.5 of 10.4: 1 slot left): the reserve holds the owner" "$out" "CAPACITY_FULL:review_reserve:slots=0"
+out="$(env "${host[@]}" CFGMS_TEST_LOADAVG="0.7 9.5 9.5" bash "$DISPATCH" capacity --kind review 2>/dev/null)" || true
+check_contains "T7e near the CPU ceiling: a review takes the reserved slot" "$out" "CAPACITY_OK:slots=1"
+
+# T7f: CFGMS_AGENT_CAPACITY_GATE=off reaches the gate itself, so every caller
+# of `agent-dispatch.sh capacity` (po-act.sh, fsm/adapters.py capacity_ok,
+# review-pr) is admitted. Before Issue #149 only callers that checked the
+# variable themselves were.
+containers 12 "$FRESH"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_CAPACITY_GATE=off)" || rc=$?
+check_contains "T7f gate off: a full host is admitted, the line says so" "$out" "CAPACITY_OK:slots=1 (gate off)"
+check_rc "T7f gate off: exit 0" "$rc" "0"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_CAPACITY_GATE=off)"
+check_contains "T7f gate off: JSON can launch, owner slot, gate off, real binding kept" \
+  "$(field "$j" can_launch owner_free_slots gate binding)" "(True, 1, 'off', 'cpu')"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_AGENT_MEM_MB=0)"
+check_contains "T7f gate on (default): the same host is full" "$(field "$j" can_launch gate)" "(False, 'on')"
+
+# T7g: the review scenarios of PR #157 (orc), with every default (no
+# CFGMS_AGENT_MEM_BURST_MB override): 16 cores, 31 GiB, 5-min load 0.7.
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7")"
+check_contains "T7g defaults: burst 1024 MB for agents started in the last 300 s" \
+  "$(field "$j" memory.burst_mb memory.warmup_seconds cpu.fresh_seconds)" "(1024, 300, 300)"
+# (C) 12 GiB available (39%), 4 idle agents: admitted.
+printf 'MemTotal:       32505856 kB\nMemAvailable:   12582912 kB\n' > "$TMP/meminfo-12g"
+containers 4 "$OLD"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_TEST_MEMINFO="$TMP/meminfo-12g")" || rc=$?
+check_contains "T7g (C) 12 GiB available, 4 idle agents: admitted (5 memory slots - reserve 1)" "$out" "CAPACITY_OK:slots=4"
+check_rc "T7g (C): exit 0" "$rc" "0"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7" CFGMS_TEST_MEMINFO="$TMP/meminfo-12g")"
+check_contains "T7g (C): an owner start fits" "$(field "$j" owner_free_slots)" "4"
+# (B) the issue's measured host: 24 GiB available, 7 old agents and 3
+# started 4, 7 and 9 minutes ago: admitted up to the launch limit (12 - 10).
+: > "$FAKE_STATE/ids"; : > "$FAKE_STATE/inspect"
+for i in 1 2 3 4 5 6 7; do echo "c$i" >> "$FAKE_STATE/ids"; echo "running|$OLD" >> "$FAKE_STATE/inspect"; done
+for age in 240 420 540; do
+  echo "c$age" >> "$FAKE_STATE/ids"; echo "running|$(iso $((NOW - age)))" >> "$FAKE_STATE/inspect"
+done
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7")" || rc=$?
+check_contains "T7g (B) 24 GiB available, 7 old + 3 recent agents: admitted to the launch limit" "$out" "CAPACITY_OK:slots=2"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7")"
+check_contains "T7g (B): only the 240 s old agent is fresh; owner starts fit" \
+  "$(field "$j" memory.warming cpu.fresh owner_free_slots)" "(1, 1, 2)"
+# (H) 4 agents started 200 s ago, live use 7 of 31 GiB: admitted.
+containers 4 "$(iso $((NOW - 200)))"
+rc=0; out="$(cap CFGMS_TEST_LOADAVG="0.7 0.7 0.7")" || rc=$?
+check_contains "T7g (H) 4 agents started 200 s ago, 7 of 31 GiB used: admitted" "$out" "CAPACITY_OK:slots=2"
+j="$(capj CFGMS_TEST_LOADAVG="0.7 0.7 0.7")"
+check_contains "T7g (H): memory used 7168 + 4 x 1024, 13 memory slots; CPU binds (0.7 + 4 x 1.5)" \
+  "$(field "$j" memory.used_mb per_slot.mem per_slot.cpu binding)" "(11264, 13, 3, 'cpu')"
+
+# T7h: with the gate off, a setting that breaks the computation still admits
+# (the FSM probe reads this answer).
+for bad in CFGMS_AGENT_REVIEW_RESERVE=nan CFGMS_AGENT_CPU_LOAD=nan CFGMS_AGENT_CPU_CEIL=inf; do
+  rc=0; out="$(cap CFGMS_AGENT_CAPACITY_GATE=off "$bad")" || rc=$?
+  check_contains "T7h gate off, $bad: admitted" "$rc:$out" "0:CAPACITY_OK:slots="
+  rc=0; out="$(env "${host[@]}" CFGMS_AGENT_CAPACITY_GATE=off "$bad" bash "$DISPATCH" capacity --json 2>/dev/null)" || rc=$?
+  check_contains "T7h gate off, $bad: JSON admits" "$rc:$(field "$out" can_launch gate)" "0:(True, 'off')"
+done
+containers 0 "$OLD"
 
 # ---------------------------------------------------------------------------
 # T4: po-act dispatch-fix defers when the host is out of capacity (before lease).

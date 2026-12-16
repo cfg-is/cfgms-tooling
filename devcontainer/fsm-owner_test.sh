@@ -253,6 +253,46 @@ test_scripts_wait_and_run_as_designed() {
     fi
 }
 
+test_turn_ends_when_the_owner_ends_it() {
+    # Issue #183. A stand-in `claude` on PATH records its environment and
+    # arguments; fot_run_claude is the one place the turn starts the session.
+    local bin="$WORK/bin" rec="$WORK/claude-env" out got code
+    mkdir -p "$bin"
+    cat > "$bin/claude" <<'SH'
+#!/usr/bin/env bash
+{
+    echo "CEILING=${CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS:-unset}"
+    echo "AGENT_MODE=${CFGMS_AGENT_MODE:-unset}"
+    echo "ARGS=$*"
+    if { true >&9; } 2>/dev/null; then echo "FD9=open"; else echo "FD9=closed"; fi
+} > "$FOT_TEST_RECORD"
+SH
+    chmod +x "$bin/claude"
+    out=$( source_turn
+           exec 9<"$OWNER_TURN"
+           PATH="$bin:$PATH" FOT_TEST_RECORD="$rec" CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0 \
+               fot_run_claude 1 --model fable -p "hello"; echo "rc=$?" )
+    got=$(cat "$rec" 2>/dev/null || true)
+    assert_contains "$out" "rc=0" "the session ran"
+    assert_contains "$got" "CEILING=30000" "the session waits at most 30 s for helpers (not 0, no limit)"
+    assert_not_contains "$got" "CEILING=0" "a ceiling of 0 from the caller does not reach the session"
+    assert_contains "$got" "AGENT_MODE=true" "agent mode is set for the session"
+    assert_contains "$got" "ARGS=--model fable -p hello" "the arguments reach claude unchanged"
+    assert_contains "$got" "FD9=closed" "the session does not get the turn lock"
+    code=$(grep -v '^[[:space:]]*#' "$OWNER_TURN")
+    assert_contains "$code" 'prompt+=$'"'"'\n\n'"'"'"${FOT_TURN_END_RULE}"' "the first prompt ends with the owner's turn-end rule"
+    assert_not_contains "$code" 'AC_HEADLESS_NO_BG_WAIT_RULE' "the one-shot rule does not reach the owner"
+    assert_not_contains "$code" 'CEILING_MS=0' "no ceiling of 0 in the turn script"
+    assert_contains "$code" 'fot_run_claude "$timeout_min" --dangerously-skip-permissions' "the turn starts the session through fot_run_claude"
+    assert_equals "$(grep -c 'claude "\$@"' <<< "$code")$(grep -cE '^[[:space:]]*(timeout|claude)[[:space:]]' <<< "$code")" "11" \
+        "fot_run_claude is the only place claude is started (its one timeout line; no other timeout or claude line)"
+    out=$( source_turn; printf '%s' "$FOT_TURN_END_RULE" | tr '\n' ' ' | tr -s ' ' )
+    assert_contains "$out" "STOPPED about 30 seconds later" "the rule says a running helper is stopped"
+    assert_contains "$out" "Let every helper finish before you end your turn" "the rule says to let helpers finish"
+    assert_contains "$out" "in this same session" "the rule says the next turn continues the session"
+    assert_not_contains "$out" "never woken up again" "the rule does not say the owner is never woken"
+}
+
 run_test "A1 — owner.json is read" test_owner_file_is_read
 run_test "A2 — malformed owner.json is refused" test_owner_file_is_refused_when_malformed
 run_test "A3 — turn number" test_turn_number
@@ -262,6 +302,7 @@ run_test "B3 — first prompt" test_first_prompt
 run_test "B4 — exit code of a turn" test_exit_code
 run_test "C1 — epic prompt content" test_epic_prompt_content
 run_test "C2 — scripts: wait, lock, limit, harness agent" test_scripts_wait_and_run_as_designed
+run_test "D1 — the turn ends when the owner ends it (Issue #183)" test_turn_ends_when_the_owner_ends_it
 
 echo ""
 echo "============================================================"

@@ -402,8 +402,8 @@ no argument that widens what they do, so they are safe to allow by prefix:
 
 `file-fix` refuses a body that has a `## Protected Paths` section. That
 section lets an owner run change protected paths (`epic.protected_allowlist`,
-`scripts/fsm/EPIC-DESIGN.md`), and it is added only on the founder's release.
-The control is where the issue is defined, not at merge:
+`scripts/fsm/EPIC-DESIGN.md`), but only after an independent judge (or a
+person, as a manual override) approved it on the host:
 
 - `file-fix-protected <title> <body_file> [--cap <tag>]...` files a body
   that has the section, and only such a body. It runs every `file-fix`
@@ -412,18 +412,68 @@ The control is where the issue is defined, not at merge:
   allowed): no glob, no directory, no `.`/`..`, and only paths the section
   parser reads, because the owner run unlocks exact paths only. It prints
   `PROTECTED_PATHS:#<number>:<path>` for each path after the issue line,
-  then writes this host's approval record of the new issue's section
-  (`APPROVAL_RECORD:<file>`; see "Approval record" below).
-- Who runs it: the founder, or Reeve on the founder's release. Reeve runs
-  with no permission prompts and is trusted like the founder's own session
-  (`scripts/reeve-launch.sh`); it records the founder's decision in canon.
-  Any other session gets a permission prompt: **no settings allow rule may
-  cover `file-fix-protected`**, so a person's answer to the prompt is the
-  approval. A rule `pipeline-helper.sh file-fix *` does not match it (the
-  rule needs a space after `file-fix`). Reeve runs in a container: the
-  approval record it writes stays in the container, so the founder runs
-  `protected-status <n>` and `approve-protected <n> <sha256>` on the host
-  for an issue that Reeve filed.
+  then `PROTECTED_APPROVAL:#<number>:pending: run pipeline-helper.sh
+  protected-judge <number>`. It writes no approval record. A rule
+  `pipeline-helper.sh file-fix *` does not match it (the rule needs a space
+  after `file-fix`).
+- `protected-judge <issue_num>` judges the live section and, on approve,
+  writes this host's approval record. The founder is not an approval step;
+  they read the verdict log afterwards and may revert a verdict.
+  - It refuses when `CFGMS_AUTONOMOUS` is set and inside a container (a
+    record written there never reaches the host). It reads the live body
+    with `gh` into a private copy and checks it with the `approve-protected`
+    rules (no control character, exact ASCII paths); a failure prints
+    `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts nothing. A path on
+    the deny list (`NEVER_APPROVE` in `scripts/lib/protected-judge.py`) is
+    rejected the same way. The founder's decision of 2026-12-14: the judge
+    may approve any protected path except the gate itself and
+    `.github/workflows/`. The list holds every file that decides, writes or
+    checks a protected-path approval (the judge prompt, the agent
+    entrypoint and `devcontainer/Dockerfile`, `protected-judge.py`,
+    `protected-approval.py`, `strict-protected-paths.py`,
+    `fsm/protected_approval.py`, `fsm/agent_session.py`, `fsm/epic.py`,
+    `fsm/outputs.py`, `fsm/snapshot.py`, `po-cycle-preflight.py` and
+    `pipeline-helper.sh`), each also under `.claude/tooling/`, plus
+    `.claude/settings.json`, `.claude/settings.local.json` and
+    `.github/workflows/*` (any depth). Only `approve-protected` (a person)
+    can approve those.
+  - One judge run per section hash. Before the judge starts, the run claims
+    the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
+    made exclusively, mode 600) and stores the verdict there. A second run
+    for the same hash, whatever the first verdict was, prints
+    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing, so
+    the author cannot ask again until a judge approves. A changed section is
+    a new hash. `approve-protected` stays the person's override.
+  - It starts one new judge session with the FSM agent-session launcher
+    (`scripts/fsm/agent_session.py`, container
+    `cfg-agent-protected-judge-<n>`, 15-minute timeout, no GitHub
+    credential, no Go caches) and the fixed prompt
+    `devcontainer/fsm/prompts/protected-judge.md`. The judge gets an empty
+    workspace and a context directory with only `body.md`, `paths.txt` and
+    one `base-<k>.txt` per path (the path's content on the base branch, or
+    `ABSENT ON <branch>`). In each file the `<` of a context-file tag is
+    written `&lt;` (on the host, and again by the entrypoint for every
+    session kind), so the issue body cannot close or forge the wrapper
+    around it. Nothing comes from the caller's prompt, environment or
+    session. Logic: `scripts/lib/protected-judge.py`.
+  - The judge session is read-only: no `--dangerously-skip-permissions`;
+    its only tool is Read under `/fsm/context`, with `--permission-mode
+    dontAsk` and no MCP server. Its final answer is the verdict, which the
+    entrypoint writes to `out/verdict.txt`.
+  - Only the regular file `out/verdict.txt` whose whole content is
+    `JUDGE_APPROVE` (an optional trailing newline) from a session that
+    exited 0 is an approve. Then it reads the body again and runs the
+    record writer with the hash of the section the judge saw: a section
+    that changed meanwhile ends in `hash_mismatch` and no record. Output:
+    `PROTECTED_JUDGED:#<n>:approved:<sha256>` and the writer's
+    `APPROVED:` / `APPROVAL_RECORD:` lines (exit 0), or
+    `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1).
+  - Every judged run appends one JSON line (`issue`, `repo`, `paths`,
+    `sha256`, `verdict`, `reason`, `at`) to
+    `~/.local/state/cfgms/protected-judge.log` (mode 600). The log and the
+    verdicts sit beside the approval directory and have no seam of their
+    own: only the approval-record test seam moves them, together with the
+    records.
 - Approval record. GitHub cannot show who wrote a section (agents and the
   founder use one account, and `edit-body`, `append-section`,
   `create-story`, `create-epic`, `materialize-issue` and `project-queue.sh`
@@ -443,24 +493,26 @@ The control is where the issue is defined, not at merge:
     `changed` (the section changed since approval), `no_section` or
     `invalid (<why>)`; with a section it also prints
     `PROTECTED_HASH:#<n>:<sha256>` and `PROTECTED_PATH:#<n>:<path>` per
-    path, so a person sees what they approve.
-  - `approve-protected <issue_num> <sha256>` reads the live issue body with
-    `gh`, checks the section with the `file-fix-protected` rules (exact
-    ASCII paths, no control characters), refuses unless `<sha256>` is the
-    full section hash (64 lowercase hex characters; no prefix), prints
-    `APPROVED:#<n>:<path>` per path and writes the record. **Every issue
-    that already has a `## Protected Paths` section needs one
-    `approve-protected` run before its owner starts**, and again after any
-    change to its section.
+    path.
+  - `approve-protected <issue_num> <sha256>` is a person's manual
+    override. It reads the live issue body with `gh`, checks the section
+    with the `file-fix-protected` rules (exact ASCII paths, no control
+    characters), refuses unless `<sha256>` is the full section hash (64
+    lowercase hex characters; no prefix), prints `APPROVED:#<n>:<path>` per
+    path and writes the record.
+  - The writers are `protected-judge` and `approve-protected`, both
+    through `scripts/lib/protected-approval.py write`. Run one of them once
+    for every issue that has a `## Protected Paths` section before its owner
+    starts, and again after any change to its section.
   - Output escapes every character that is not printable ASCII.
-  - **No settings allow rule may cover `file-fix-protected` or
-    `approve-protected`.** Both refuse when `CFGMS_AUTONOMOUS` is set. Run
-    them on the host that runs the owner. A local allow rule such as
-    `Bash(pipeline-helper.sh:*)` or `Bash(python3:*)` in a host settings
-    file defeats this control (records then only guard against mistakes).
-    Reeve and live containers mount the host's `~/.claude` read-write and
-    can add such a rule or a host hook, so until the owner runs as its own
-    user (cut-over part 3) the records guard only against mistakes.
+  - **No settings allow rule may cover `approve-protected`.** Both writers
+    refuse when `CFGMS_AUTONOMOUS` is set. Run them on the host that runs
+    the owner. A local allow rule such as `Bash(pipeline-helper.sh:*)` or
+    `Bash(python3:*)` in a host settings file defeats the manual override
+    (records then only guard against mistakes). Reeve and live containers
+    mount the host's `~/.claude` read-write and can add such a rule or a
+    host hook, so until the owner runs as its own user (cut-over part 3)
+    the records guard only against mistakes.
 - Both verbs find the section with the owner run's reader
   (`scripts/lib/strict-protected-paths.py` calls `extract_section` and the
   heading predicate of `outputs.strip_protected_paths`, which use
@@ -783,6 +835,94 @@ the host under `~/.cache/cfgms-validator/logs/`.
   Off (the default) it is reported only.
 
 See `scripts/fsm/DESIGN.md` §7.1.
+
+## Waking a live owner: po-act.sh wake
+
+An owner cannot read CI job logs from its container (GitHub serves them
+only to a signed-in request). When its checks fail, the
+supervisor copies the failed CI job logs to `/fsm/context/slices/<n>/checks.log`
+for it (`scripts/fsm/cilog.py`). When orc finds more (a develop defect, a
+cause outside the log), it writes what it found as a note in the epic's own folder of the memory clone,
+`<memory_dir>/areas/<area>/epics/<epic>/orc-*.md`. Then:
+
+```bash
+./.claude/tooling/scripts/po-act.sh wake <RUN_ID> --slice <N> --note-file <path>
+```
+
+asks the supervisor for one owner turn about the note. The command is
+asynchronous: it only queues a request. The result is a line in the run's
+`logs/supervisor.log`: `FSM_WAKE_DELIVERED` or `FSM_WAKE_DROPPED`.
+
+- `po-act.sh` checks the run and the note, then writes one request file
+  (slice, the slice's round from its `status.json`, the note's path relative
+  to the memory folder, its SHA-256) into `<run dir>/wake-requests/`, outside
+  the folders the owner container mounts: `FSM_WAKE_QUEUED:<RUN_ID>:<N>`
+  (exit 0).
+- It refuses with one `FSM_WAKE_REFUSED:<RUN_ID>:<reason>` line (exit 3, no
+  request written): `invalid_run_id`, `unknown_run`, `not_epic`,
+  `not_live:<status>`, `lease_not_held` (this host does not hold the run's
+  lease), `invalid_slice`, `unknown_slice` (no status.json for the slice),
+  `no_memory_dir` (run.json has no memory_dir or epic), `note_not_in_memory`
+  (not a regular file below the run's `memory_dir`, or a symlink in any
+  part), `note_path_invalid` (longer than 200 characters, a character outside
+  `[A-Za-z0-9._/-]`, a `..` part, or a base name that is not `orc-*.md`),
+  `note_not_in_epic_folder` (not directly in `areas/<area>/epics/<epic>/`),
+  and the note reasons of `retry_rule._read_bounded` (`note_too_large` above
+  16 KiB, `note_not_text`, `note_empty`, `note_not_a_file` (for example a
+  FIFO), `note_has_control_characters`, `note_unreadable`).
+- The supervisor takes the request in its owner loop and removes it. It
+  delivers it when the slice is in `NEEDS_OWNER` in the round the request
+  recorded, fewer than 2 orc wakes (`ORC_WAKE_LIMIT`) reached that slice in
+  that round, the note still has the same SHA-256, and the run's secret scan
+  finds nothing in it. It copies the checked bytes to
+  `<run dir>/context/orc-notes/<sha256>.md`, which the owner has read-only at
+  `/fsm/context/orc-notes/`, and queues the event "slice N round R (pull
+  request #P): orc wrote a note for you. Read
+  /fsm/context/orc-notes/<sha256>.md.". Every owner container mounts the
+  memory clone read-write, so the owner is pointed at the copy, not at the
+  memory file. The event holds only numbers and the SHA-256, never note text.
+  An owner turn that is open gets the event in its next turn.
+- Else it drops it: `FSM_WAKE_DROPPED:<RUN_ID>:<N>:<reason>` with
+  `slice_not_waiting`, `round_changed`, `orc_wake_limit`, `note_changed`,
+  `note_secret_detected` (the finding is not logged),
+  `note_not_in_epic_folder`, `bad_request` (a request file that is not well
+  formed; slice 0), `not_removable` (a request file that could not be
+  removed: recorded once, never read again), `internal_error` (an error
+  while delivering, for example a full disk; no wake is spent),
+  `stale_at_start` (a request written before the current supervisor took
+  the run lock, so meant for an earlier one) or `run_ended` (the run ended,
+  was stopped by a signal, or was abandoned). The line is on stdout and in
+  `supervisor.log`, and an `orc_wake_dropped` or `orc_wake` record is in
+  `state.jsonl`. The supervisor takes requests one at a time, so a request
+  it has not taken yet stays on disk if it stops; a log file it cannot write
+  does not stop the wake handling.
+- A signal (SIGTERM, SIGHUP, SIGINT) drops every request left with
+  `run_ended`, also when the run is resumed later: send the wake again
+  after the resume. `supervisor.py abandon` drops the requests left in an
+  abandoned run with `run_ended`.
+- Each request gets at most one result line (`FSM_WAKE_DELIVERED` or
+  `FSM_WAKE_DROPPED`). It gets exactly one, except in these known limits:
+  - A signal in the short window after the supervisor removes the request
+    file and before it starts to handle that request: that request gets no
+    line and no record.
+  - A signal in the short window after the supervisor marks the request as
+    answered and before the line is written: that request gets no line.
+  - A second signal while the supervisor drops the requests left after the
+    first: the request in hand can get no line; the rest stay on disk and
+    get a line at the next start (`stale_at_start`) or at an abandon
+    (`run_ended`).
+  - A kill that Python cannot catch (SIGKILL, a power loss): the request in
+    hand gets no line; the rest stay on disk as above.
+  - stdout cannot be written: the line is lost (it is then not written to
+    `supervisor.log` either). A `supervisor.log` that cannot be written
+    alone loses only that copy.
+  In each case the wake is delivered at most once. When orc finds no line
+  for a request, it can send the wake again.
+- A wake sent while a resumed run is still restoring (it is live, but its
+  owner loop has not started) is queued and handled when the loop starts.
+- A wake is counted only after its event is queued. The count is read back
+  from `state.jsonl` at a resume.
+- A wake changes no slice state, round, round budget or wake budget.
 
 ## Tests
 

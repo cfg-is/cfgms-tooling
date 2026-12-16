@@ -174,16 +174,24 @@ class Fixture:
     def plan(self, plan):
         self.plan_file.write_text(json.dumps(plan))
 
-    def records(self, tool=None):
-        if not self.log.exists():
+    @staticmethod
+    def _complete_records(path):
+        """The JSON records of a fake-tool log, one per line. A last line with
+        no newline is still being written by a fake and is left out; a
+        complete line that is not JSON raises (cfgms-tooling #189)."""
+        if not path.exists():
             return []
-        out = [json.loads(l) for l in self.log.read_text().splitlines() if l.strip()]
+        lines = path.read_text().split("\n")
+        # after the split, the last item is "" when the text ends with a
+        # newline, else the line still being written: drop it either way
+        return [json.loads(l) for l in lines[:-1] if l.strip()]
+
+    def records(self, tool=None):
+        out = self._complete_records(self.log)
         return [r for r in out if tool is None or r.get("tool") == tool]
 
     def git_calls(self):
-        if not self.gitlog.exists():
-            return []
-        return [json.loads(l) for l in self.gitlog.read_text().splitlines() if l.strip()]
+        return self._complete_records(self.gitlog)
 
     # --- env + CLI ------------------------------------------------------------
     def env(self, **extra):

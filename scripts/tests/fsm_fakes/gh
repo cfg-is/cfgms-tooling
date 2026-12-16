@@ -108,9 +108,15 @@ def main():
         payload = sys.stdin.read()
         texts.append(payload)
     if LOG:
-        with open(LOG, "a") as fh:
-            fh.write(json.dumps({"tool": "gh", "argv": argv, "texts": texts,
-                                 "gh_token_env": bool(os.environ.get("GH_TOKEN"))}) + "\n")
+        # one os.write of the whole line on an O_APPEND descriptor: a reader
+        # or another fake never sees part of a record (cfgms-tooling #189)
+        line = json.dumps({"tool": "gh", "argv": argv, "texts": texts,
+                           "gh_token_env": bool(os.environ.get("GH_TOKEN"))}) + "\n"
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
     s = load()
     if argv[:2] == ["api", "user"]:
         print(os.environ.get("FSM_FAKE_GH_LOGIN", "fsm-bot"))
@@ -248,6 +254,35 @@ def main():
     if argv[0] == "api":
         path = [a for a in argv[1:] if not a.startswith("-") and "/" in a and "=" not in a]
         path = path[0] if path else ""
+        if "/commits/" in path and path.endswith("/check-runs"):
+            # GhCLI.failed_check_jobs: "check_runs" in the state, by commit sha
+            # (each {"id", "name", "conclusion", "app": "github-actions"})
+            if fail == "check-runs":
+                print("HTTP 502: Bad Gateway", file=sys.stderr)
+                return 1
+            sha = path.split("/commits/")[1].split("/")[0]
+            runs = s.get("check_runs", {}).get(sha, [])
+            fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
+            per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
+            print(json.dumps({"total_count": len(runs), "check_runs": [
+                {"id": r["id"], "name": r["name"], "status": "completed", "conclusion": r["conclusion"],
+                 "app": {"slug": r.get("app", "github-actions")}}
+                for r in runs[(page - 1) * per:page * per]]}))
+            return 0
+        if "/actions/jobs/" in path and path.endswith("/logs"):
+            # GhCLI.job_log: "job_logs" in the state, by job id
+            job = path.split("/actions/jobs/")[1].split("/")[0]
+            text = s.get("job_logs", {}).get(job)
+            if fail == "job-log" or text is None:
+                print("HTTP 403: Must have admin rights to Repository.", file=sys.stderr)
+                return 1
+            if "\x1b" in text and "--allow-escape-sequences" not in argv:
+                # real gh (2.107) refuses to print a terminal escape sequence
+                print("the response contains terminal escape sequences; pass "
+                      "--allow-escape-sequences to output it anyway", file=sys.stderr)
+                return 1
+            sys.stdout.write(text)
+            return 0
         if "/statuses/" in path and "--method" in argv:
             # GhCLI.post_status: kept in the state for the tests to read
             if fail == "status":

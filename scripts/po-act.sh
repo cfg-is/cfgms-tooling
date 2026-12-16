@@ -65,6 +65,78 @@
 #                                   the owner-note header (author orc). notes-sync saves it.
 #                                   FLAKE_NOTE:epic-<N>:<RUN_ID>:<path> (exit 0),
 #                                   FLAKE_NOTE_REFUSED:epic-<N>:<why> (exit 2 usage, 3 refused)
+#   wake <RUN_ID> --slice <N> --note-file <PATH>
+#                                   Orc asks for one owner turn in a live epic run about a note it
+#                                   wrote. PATH: <memory_dir>/areas/<area>/epics/<epic>/orc-*.md (the
+#                                   run's memory_dir and epic, run.json), a regular file, no link in
+#                                   any part, relative path at most 200 characters of [A-Za-z0-9._/-]
+#                                   with no `..`, at most 16 KiB UTF-8 with no control characters.
+#                                   Asynchronous: it writes one request (slice, the slice's round,
+#                                   path, SHA-256) into <run dir>/wake-requests/ and prints
+#                                   FSM_WAKE_QUEUED:<RUN_ID>:<N> (exit 0); the result is a line in
+#                                   the run's supervisor.log. FSM_WAKE_REFUSED:<RUN_ID>:
+#                                   invalid_run_id | unknown_run | not_epic | not_live:<status> |
+#                                   lease_not_held | invalid_slice | unknown_slice | no_memory_dir |
+#                                   note_not_in_memory | note_path_invalid | note_not_in_epic_folder |
+#                                   note_too_large | note_not_text | note_empty | note_not_a_file |
+#                                   note_has_control_characters | note_unreadable (exit 3; 2 usage).
+#                                   The supervisor delivers it while slice N is NEEDS_OWNER in the
+#                                   recorded round, at most 2 times per slice and round
+#                                   (ORC_WAKE_LIMIT), when the note still has the same SHA-256 and
+#                                   holds no credential value: it copies the note to
+#                                   /fsm/context/orc-notes/<sha256>.md (read-only for the owner) and
+#                                   queues the event "slice <N> round <R> (pull request #<PR>): orc
+#                                   wrote a note for you. Read /fsm/context/orc-notes/<sha256>.md.";
+#                                   FSM_WAKE_DELIVERED:<RUN_ID>:<N>. An open owner turn gets it in the
+#                                   next turn. Else FSM_WAKE_DROPPED:<RUN_ID>:<N>:slice_not_waiting |
+#                                   round_changed | orc_wake_limit | note_changed |
+#                                   note_secret_detected | note_not_in_epic_folder | bad_request |
+#                                   not_removable | internal_error (the delivery failed; no wake
+#                                   spent) | stale_at_start (written before the current supervisor
+#                                   took the run lock) | run_ended (the run ended, got a signal or
+#                                   was abandoned). At most one result line per request; README
+#                                   lists the signal windows that leave none. A wake sent while a
+#                                   resumed run restores is handled when its owner loop starts. A
+#                                   wake changes no slice state, round or wake budget.
+#   stop-run <RUN_ID> (--reason TEXT | --reason-file PATH)
+#                                   Orc ends a live epic run cleanly (fsm/stop_request.py). Checks:
+#                                   a run id, a run this host knows (unknown_run), epic mode
+#                                   (not_epic), status live (not_live:<status>; a crashed run takes
+#                                   `dispatch resume`; a hung run is looked at first: its supervisor
+#                                   holds the lock but is not moving), its lease held here
+#                                   (lease_not_held), a reason of 20-2000 characters and 3 words
+#                                   (reason_*; white space and new lines are made one space). Refusal:
+#                                   FSM_STOP_REFUSED:<RUN_ID>:<reason>, exit 3. Else it writes the
+#                                   request (FSM_STOP_QUEUED:<RUN_ID>). The supervisor ends the run
+#                                   at its next loop pass as FAILED(stopped_by_orc): the owner
+#                                   container and a running turn stop, the lease is released, the
+#                                   item is set Blocked, so the next start needs --retry or a
+#                                   person's start. It waits up to CFGMS_STOP_WAIT_SECS (default 120)
+#                                   for that: FSM_STOPPED:<RUN_ID> (it ended FAILED(stopped_by_orc)),
+#                                   FSM_STOP_ENDED_OTHERWISE:<RUN_ID>:<state>:<reason> (it was
+#                                   already ending another way, for example REPORT), or
+#                                   FSM_STOP_PENDING:<RUN_ID> (the request stays; a resume of a run
+#                                   that crashed before its end reads it and stops). Exit 0 for all.
+#                                   A slice PR that is open stays open; the stop does not close it.
+#                                   An old run (its tooling snapshot has no stop_request.py; a
+#                                   resume runs the same snapshot, so it never reads the request):
+#                                   the lock holder is checked (this user's <python> .../scripts/fsm/
+#                                   supervisor.py holding the lock in /proc/locks; else refused
+#                                   old_<why>: old_no_lock, old_not_running, old_lock_unreadable,
+#                                   old_lock_pid_unreadable, old_supervisor_not_found, old_no_pidfd)
+#                                   and sent SIGTERM (FSM_STOP_SIGNALLED:<RUN_ID>:<pid>;
+#                                   FSM_STOP_SIGNAL_FAILED:<RUN_ID>:<why>, exit 3). It exits as
+#                                   after a crash; then `supervisor.py abandon --reason
+#                                   stopped_by_orc` (owner and validator containers removed, lease
+#                                   released, ABANDONED; no --retry window) and the item is set
+#                                   Blocked: FSM_STOPPED:<RUN_ID>:abandoned. Not ended:
+#                                   FSM_STOP_SIGNALLED_NOT_ENDED:<RUN_ID>:still_live (the signal
+#                                   was lost; stop-run again) or :abandon_failed (item Blocked;
+#                                   `stop-run <RUN_ID>` again, no reason needed, takes the crashed
+#                                   run, which has the request, and repeats the abandon; its lease
+#                                   must be held here, free or expired).
+#                                   A signal can cut a push or a PR creation: look for a branch or
+#                                   a PR that the run did not record.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -760,9 +832,10 @@ _capacity_ok() {
 #   also on a host that is idle now; the owner's validators (slice and PR)
 #   and acceptance reviewers ask the `review` kind and share that reserve.
 #   So the host must have raw_free_slots >= 1 + review_reserve
-#   (`capacity --json`). On too few, echoes the numbers (and, when memory
-#   binds, the gate's memory_detail) and returns 1. The gate of other
-#   launches is not changed.
+#   (`capacity --json`), and the launch limit must leave a place
+#   (launch_slots >= 1, CFGMS_AGENT_LAUNCH_LIMIT). On too few, echoes the
+#   numbers (and, when memory or CPU binds, the gate's memory_detail or
+#   cpu_detail) and returns 1. The gate of other launches is not changed.
 _capacity_owner_ok() {
   local out need
   [[ "${CFGMS_AGENT_CAPACITY_GATE:-on}" == "off" ]] && return 0
@@ -774,9 +847,13 @@ raw, res = d["raw_free_slots"], d["review_reserve"]
 assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (raw, res))
 need = 1 + res
 binding = d.get("binding")
-detail = d.get("memory_detail") if binding == "mem" else None
+detail = d.get({"mem": "memory_detail", "cpu": "cpu_detail"}.get(binding, ""))
+launch = d.get("launch_slots")
+if raw >= need and isinstance(launch, int) and not isinstance(launch, bool) and launch < 1:
+    print("launch_limit: running=%s limit=%s" % (d.get("running"), d.get("launch_limit")))
+    sys.exit(1)
 print(f"raw_free_slots={raw} need={need} (owner 1 + review reserve {res})"
-      + (f" binding=mem ({detail})" if isinstance(detail, str) and detail else ""))
+      + (f" binding={binding} ({detail})" if isinstance(detail, str) and detail else ""))
 sys.exit(0 if raw >= need else 1)' 2>/dev/null); then
     echo "${need:-capacity --json gave no raw_free_slots / review_reserve}"
     return 1
@@ -967,6 +1044,10 @@ FSM_DIR="$(cd "$(dirname "$0")" && pwd)/fsm"
 FSM_SUPERVISOR="${CFGMS_TEST_FSM_SUPERVISOR:-${FSM_DIR}/supervisor.py}"
 FSM_RUNINDEX="${FSM_DIR}/runindex.py"
 FSM_RETRY="${FSM_DIR}/retry_rule.py"
+FSM_WAKE="${FSM_DIR}/wake.py"
+FSM_STOP="${FSM_DIR}/stop_request.py"
+# A run id (state.py _RUN_ID_RE): dispatch resume and wake.
+FSM_RUN_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 FSM_RUNS_BASE="${CFGMS_FSM_RUNS_DIR:-${HOME}/.cache/cfgms-fsm-runs}"
 FSM_LAUNCH_WAIT_SECS="${CFGMS_FSM_LAUNCH_WAIT_SECS:-120}"
 FSM_PREPARE_WAIT_SECS="${CFGMS_FSM_PREPARE_WAIT_SECS:-600}"
@@ -1321,6 +1402,16 @@ _lease_holder_state() {
   esac
 }
 
+# _fsm_run_fields <runindex.py show JSON> <key>...
+#   The values of the keys, tab separated, `-` for an empty or missing one.
+_fsm_run_fields() {
+  local info="$1"
+  shift
+  printf '%s' "$info" | python3 -c "import json,sys
+d = json.load(sys.stdin)
+print('\t'.join(str(d.get(k) or '-') for k in sys.argv[1:]))" "$@"
+}
+
 # _fsm_resume <run_id>
 #   Resume a crashed run (not finished, run lock free). The PREPARE gates are
 #   re-run first and nothing starts until all pass:
@@ -1335,11 +1426,9 @@ _lease_holder_state() {
 #   A lease acquired here is released again if the resume fails.
 _fsm_resume() {
   local run_id="$1" info status lease_key mode issue pr item holder pid i why frc acquired="" item_status ttl renewed
-  [[ "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "FSM_RESUME_REFUSED:${run_id}:invalid_run_id"; return 3; }
+  [[ "$run_id" =~ $FSM_RUN_ID_RE ]] || { echo "FSM_RESUME_REFUSED:${run_id}:invalid_run_id"; return 3; }
   info=$(python3 "$FSM_RUNINDEX" show "$run_id" 2>/dev/null) || { echo "FSM_RESUME_REFUSED:${run_id}:unknown_run"; return 3; }
-  IFS=$'\t' read -r status lease_key mode issue pr item <<< "$(printf '%s' "$info" | python3 -c "import json,sys
-d = json.load(sys.stdin)
-print('\t'.join(str(d.get(k) or '-') for k in ('status', 'lease_key', 'mode', 'issue', 'pr', 'item_id')))")"
+  IFS=$'\t' read -r status lease_key mode issue pr item <<< "$(_fsm_run_fields "$info" status lease_key mode issue pr item_id)"
   [[ "$lease_key" == "-" ]] && lease_key=""
   [[ "$issue" == "-" ]] && issue=""
   [[ "$pr" == "-" ]] && pr=""
@@ -3017,6 +3106,151 @@ except OSError as e:
     CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" flake-note --epic "$fl_epic" \
       "--run=${fl_run}" "--file=${fl_file}" "--scratch=${REPO_ROOT}/.pipeline-scratch/orc" \
       "--memory=${fl_memory}"
+    ;;
+
+  wake)
+    # Usage: po-act.sh wake <RUN_ID> --slice <N> --note-file <PATH>
+    # Orc starts one owner turn in a live epic run: an event that points the
+    # owner at a note below the run's memory folder (fsm/wake.py; cfgms-tooling #170).
+    wk_run="${1:-}"
+    shift || true
+    wk_slice="" wk_note=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --slice|--note-file)
+          [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
+          [[ "$1" == --slice ]] && wk_slice="$2" || wk_note="$2"
+          shift 2 ;;
+        *) echo "ERROR: wake <RUN_ID> --slice <N> --note-file <PATH>: unknown argument"; exit 2 ;;
+      esac
+    done
+    [[ -n "$wk_note" ]] || { echo "ERROR: wake needs --note-file <PATH>"; exit 2; }
+    if [[ ! "$wk_run" =~ $FSM_RUN_ID_RE ]]; then
+      echo "FSM_WAKE_REFUSED:$(printf '%s' "$wk_run" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-128):invalid_run_id"
+      exit 3
+    fi
+    wk_info=$(python3 "$FSM_RUNINDEX" show "$wk_run" 2>/dev/null) || { echo "FSM_WAKE_REFUSED:${wk_run}:unknown_run"; exit 3; }
+    IFS=$'\t' read -r wk_status wk_mode wk_lease <<< "$(_fsm_run_fields "$wk_info" status mode lease_key)"
+    [[ "$wk_mode" == "epic" ]] || { echo "FSM_WAKE_REFUSED:${wk_run}:not_epic"; exit 3; }
+    [[ "$wk_status" == "live" ]] || { echo "FSM_WAKE_REFUSED:${wk_run}:not_live:${wk_status}"; exit 3; }
+    if [[ "$wk_lease" == "-" || "$(_lease_holder_state "$wk_lease")" != "me" ]]; then
+      echo "FSM_WAKE_REFUSED:${wk_run}:lease_not_held"
+      exit 3
+    fi
+    [[ "$wk_note" == /* ]] || wk_note="$(pwd)/${wk_note}"
+    python3 "$FSM_WAKE" request --run-id "$wk_run" --run-dir "${FSM_RUNS_BASE}/${wk_run}" \
+      "--slice=${wk_slice}" "--note-file=${wk_note}"
+    ;;
+
+  stop-run)
+    # Usage: po-act.sh stop-run <RUN_ID> (--reason TEXT | --reason-file PATH)
+    # Orc ends a live epic run cleanly (fsm/stop_request.py; header above).
+    sr_run="${1:-}"
+    shift || true
+    sr_reason="" sr_reason_file=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --reason|--reason-file)
+          [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
+          [[ "$1" == --reason ]] && sr_reason="$2" || sr_reason_file="$2"
+          shift 2 ;;
+        *) echo "ERROR: stop-run <RUN_ID> (--reason TEXT | --reason-file PATH): unknown argument"; exit 2 ;;
+      esac
+    done
+    if [[ ! "$sr_run" =~ $FSM_RUN_ID_RE ]]; then
+      echo "FSM_STOP_REFUSED:$(printf '%s' "$sr_run" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-128):invalid_run_id"
+      exit 3
+    fi
+    sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || { echo "FSM_STOP_REFUSED:${sr_run}:unknown_run"; exit 3; }
+    IFS=$'\t' read -r sr_status sr_mode sr_lease sr_item <<< "$(_fsm_run_fields "$sr_info" status mode lease_key item_id)"
+    sr_dir="${FSM_RUNS_BASE}/${sr_run}"
+    [[ "$sr_mode" == "epic" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_epic"; exit 3; }
+    # A crashed run whose supervisor was too old to read a stop request it
+    # has (it was signalled, and its abandon did not finish): the abandon
+    # is done again. A resume would run the same old snapshot.
+    sr_retry=""
+    if [[ "$sr_status" == "crashed" && -f "${sr_dir}/stop-request.json" ]] \
+        && python3 "$FSM_STOP" old-run --run-dir "$sr_dir"; then
+      sr_retry=1
+    fi
+    [[ "$sr_status" == "live" || -n "$sr_retry" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_live:${sr_status}"; exit 3; }
+    sr_lstate=$([[ "$sr_lease" == "-" ]] && echo none || _lease_holder_state "$sr_lease")
+    # a retry (the run has no supervisor) also takes a lease that is free
+    # or expired; never another host's, and never one that cannot be read
+    if [[ "$sr_lstate" != "me" && ( -z "$sr_retry" || ( "$sr_lstate" != "free" && "$sr_lstate" != "expired" ) ) ]]; then
+      echo "FSM_STOP_REFUSED:${sr_run}:lease_not_held"
+      exit 3
+    fi
+
+    # _sr_abandon: end a run whose old supervisor has exited (FSM_STOPPED:
+    # <run>:abandoned), then set its item Blocked. When the abandon fails:
+    # FSM_STOP_SIGNALLED_NOT_ENDED:<run>:abandon_failed (stop-run again
+    # repeats it), and the item is set Blocked too: no supervisor runs it.
+    _sr_abandon() {
+      local ab rc=0
+      ab=$(CFGMS_FSM_PIPELINE_HELPER="$PIPELINE_HELPER" python3 "$FSM_SUPERVISOR" abandon "$sr_run" \
+        --reason stopped_by_orc 2>&1) || rc=$?
+      [[ -n "$ab" ]] && printf '%s\n' "$ab"
+      if [[ -n "${sr_item:-}" && "$sr_item" != "-" ]]; then
+        bash "$PROJECT_QUEUE" update-field "$sr_item" status "Blocked" >/dev/null 2>&1 \
+          || echo "FSM_STOP_WARNING:${sr_run}:item_not_blocked"
+      fi
+      if [[ "$rc" != 0 ]]; then
+        echo "FSM_STOP_SIGNALLED_NOT_ENDED:${sr_run}:abandon_failed"
+      else
+        echo "FSM_STOPPED:${sr_run}:abandoned"
+      fi
+      exit 0
+    }
+    [[ -n "$sr_retry" ]] && _sr_abandon
+
+    if [[ -n "$sr_reason_file" && "$sr_reason_file" != /* ]]; then
+      sr_reason_file="$(pwd)/${sr_reason_file}"
+    fi
+    sr_rc=0
+    sr_out=$(python3 "$FSM_STOP" request --run-id "$sr_run" --run-dir "$sr_dir" \
+      "--reason=${sr_reason}" "--reason-file=${sr_reason_file}") || sr_rc=$?
+    printf '%s\n' "$sr_out"
+    [[ "$sr_rc" == 0 ]] || exit "$sr_rc"
+    sr_wait="${CFGMS_STOP_WAIT_SECS:-120}"
+    [[ "$sr_wait" =~ ^[0-9]+$ ]] || sr_wait=120
+    SECONDS=0
+    if [[ "$sr_out" == FSM_STOP_SIGNALLED:* ]]; then
+      # An old supervisor was sent SIGTERM (stop_request.py). It exits as
+      # after a crash; then the run is abandoned and its item set Blocked.
+      while (( SECONDS < sr_wait )); do
+        sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""
+        [[ -n "$sr_info" ]] && IFS=$'\t' read -r sr_status sr_state sr_why <<< "$(_fsm_run_fields "$sr_info" status state reason)"
+        [[ "$sr_status" == "live" || "$sr_status" == "starting" || "$sr_status" == "hung" ]] || break
+        sleep 2
+      done
+      case "$sr_status" in
+        crashed) _sr_abandon ;;
+        done|abandoned) echo "FSM_STOP_ENDED_OTHERWISE:${sr_run}:${sr_state}:${sr_why}"; exit 0 ;;
+        # still running: the signal was lost in a step that catches every
+        # exception, or the supervisor is slow to exit. stop-run again.
+        *) echo "FSM_STOP_SIGNALLED_NOT_ENDED:${sr_run}:still_live"; exit 0 ;;
+      esac
+    fi
+    while (( SECONDS < sr_wait )); do
+      sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""
+      if [[ -n "$sr_info" ]]; then
+        IFS=$'\t' read -r sr_status sr_state sr_why <<< "$(_fsm_run_fields "$sr_info" status state reason)"
+        # Only a finished run counts. A run that ended another way (it was
+        # already at its end when the request came) is said so: its item and
+        # retry history are not those of a stop.
+        if [[ "$sr_status" == "done" || "$sr_status" == "abandoned" ]]; then
+          if [[ "$sr_state" == "FAILED" && "$sr_why" == "stopped_by_orc" ]]; then
+            echo "FSM_STOPPED:${sr_run}"
+          else
+            echo "FSM_STOP_ENDED_OTHERWISE:${sr_run}:${sr_state}:${sr_why}"
+          fi
+          exit 0
+        fi
+      fi
+      sleep 2
+    done
+    echo "FSM_STOP_PENDING:${sr_run}"
     ;;
 
   block)

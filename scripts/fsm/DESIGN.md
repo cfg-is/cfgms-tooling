@@ -263,8 +263,13 @@ the shared named volumes of the agent containers:
   `~/.cache/cfgms-validator/shared/<UTC day>-<image id>/`
   (`CFGMS_VALIDATOR_HOME`, `validator.shared_cache`). A new day or a new
   image starts an empty generation; a generation that no run used for
-  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default 6) is removed. No agent
-  container mounts it.
+  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default 6) is removed. Its last use
+  is the mtime of its `.last-used`, else of the folder; a symlink in
+  `shared/` is never followed or removed. Two callers apply this one rule
+  (`validator.prune_shared`): each validator start, and `cleanup-stale`
+  through `runindex.py gc` every orchestrator cycle, so idle generations go
+  also on a host that runs no validation (`CLEANED:validator-shared:<gen>:<bytes>`).
+  No agent container mounts it.
 - Otherwise go-build is per run, `<run>/cache/go-build`.
 
 The temp dir is always per run (`<run>/cache/tmp`). The supervisor removes
@@ -522,7 +527,9 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   `--branch`), the capacity gate (as a `launch`, which leaves
   `CFGMS_AGENT_REVIEW_RESERVE` slots, default 1, free for `review-pr` and the
   slice and PR validators, which ask the `review` kind, whenever anything is
-  running), the image staleness gate (refuse, exit 3,
+  running and the host is near a ceiling, and holds launches at
+  `CFGMS_AGENT_LAUNCH_LIMIT` agents, default 12; `CFGMS_AGENT_CAPACITY_GATE=off`
+  admits every caller of the gate, the FSM capacity probe included), the image staleness gate (refuse, exit 3,
   when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this
   checkout's `devcontainer` tree; this path never rebuilds or retags the
   image, while review / interactive / investigator launches keep their
@@ -582,7 +589,11 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   is free and that have been idle for `CFGMS_FSM_RUN_RETENTION_HOURS` (24 h),
   the `cache/` dir of finished, unlocked runs still inside retention (a
   supervisor that died before dropping it at the terminal state), plus stale `active/` entries, old launch logs and the FSM trust dirs
-  (`<trust base>/fsm/`) of runs that are not unfinished. Nothing of an
+  (`<trust base>/fsm/`) of runs that are not unfinished. Through
+  `runindex.py gc` it also removes the validator shared-cache generations
+  (`<validator home>/shared/<gen>`, §7) idle past
+  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS`, by the same rule a validator start
+  uses. Nothing of an
   unfinished run (in flight or crashed) is removed: not its run dir, its
   containers, its session or trust dirs. A container whose run state cannot
   be read counts as owned; a running validator is removed only when its run

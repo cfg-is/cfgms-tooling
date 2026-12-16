@@ -128,9 +128,18 @@ FILE_CONFLICT_LINE_RE = re.compile(
 #: `files_parsed`).
 SCOPE_PATH_EXTENSIONS = (
     "go", "md", "proto", "sh", "yaml", "yml", "json", "toml", "ts", "tsx",
-    "ps1", "wxs", "py", "mod", "sum", "sql", "txt",
+    "ps1", "wxs", "py", "mod", "sum", "sql", "txt", "js", "mjs", "cjs", "jsx",
 )
-_SCOPE_EXT_ALTERNATION = "|".join(SCOPE_PATH_EXTENSIONS)
+#: Longest first, so the longer of two listed extensions wins (`tsx` over `ts`).
+#: BARE_PATH_RE also carries a right-hand boundary (_SCOPE_EXT_END); together
+#: they stop a bare path being cut at a listed prefix of its real extension.
+_SCOPE_EXT_ALTERNATION = "|".join(sorted(SCOPE_PATH_EXTENSIONS, key=len, reverse=True))
+#: The extension must end the path: no further name character, and no `.`
+#: that starts another extension. Without it, unlisted extensions that start
+#: with a listed one were cut short: `x.jsp` -> `x.js`, `x.js.map` -> `x.js`,
+#: `x.jsonc` -> `x.json`, `x.mdx` -> `x.md`, `x.pyi` -> `x.py`,
+#: `x.sqlite` -> `x.sql`. A sentence-ending `.` is still allowed.
+_SCOPE_EXT_END = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
 BACKTICK_PATH_RE = re.compile(
     r"`((?:[^`\n]+\.(?:" + _SCOPE_EXT_ALTERNATION + r"))"
     r"|(?:[a-zA-Z0-9_./-]*/)?(?:Makefile|Dockerfile(?:\.[\w-]+)?|\.nancy-ignore))`"
@@ -138,6 +147,7 @@ BACKTICK_PATH_RE = re.compile(
 BARE_PATH_RE = re.compile(
     r"(?:^|[\s(\[])"
     r"([a-zA-Z0-9_./-]+/[a-zA-Z0-9_./-]+\.(?:" + _SCOPE_EXT_ALTERNATION + r"))"
+    + _SCOPE_EXT_END
 )
 #: A path may be written with the line it refers to (`handlers.go:114`, or a
 #: `:114-126` range). Both PATH regexes above end at the extension, so the colon
@@ -2157,10 +2167,14 @@ def capacity_free_slots(capacity):
     and acceptance reviewers ask the `review` kind and share it), so this is
     raw_free_slots - review_reserve when the snapshot has both (the same
     rule as `po-act.sh dispatch --epic`, _capacity_owner_ok: 1 slot plus the
-    reserve per owner); else free_slots."""
+    reserve per owner); else free_slots. A snapshot that gives
+    owner_free_slots (the same rule, also held by the gate's launch limit
+    CFGMS_AGENT_LAUNCH_LIMIT, Issue #149) is read first."""
     def num(v):
         return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
     c = capacity or {}
+    if num(c.get("owner_free_slots")) is not None:
+        return c["owner_free_slots"]
     raw, reserve = num(c.get("raw_free_slots")), num(c.get("review_reserve"))
     if raw is not None and reserve is not None:
         return max(0, raw - reserve)
@@ -2171,13 +2185,14 @@ def capacity_hold_detail(capacity):
     """A short text of the numbers the host gate used, for a `resources`
     hold: the binding resource and, when memory binds, the gate's
     memory_detail (mode, live use, warming agents, burst, budget, and the
-    fallback to the strict reservation with its reason). None when the
+    fallback to the strict reservation with its reason), or when CPU binds,
+    its cpu_detail (5-minute load, fresh agents, budget). None when the
     snapshot has no binding."""
     c = capacity or {}
     binding = c.get("binding")
     if not isinstance(binding, str) or not binding:
         return None
-    detail = c.get("memory_detail") if binding == "mem" else None
+    detail = c.get({"mem": "memory_detail", "cpu": "cpu_detail"}.get(binding, ""))
     return f"binding={binding}" + (f" ({detail})" if isinstance(detail, str) and detail else "")
 
 

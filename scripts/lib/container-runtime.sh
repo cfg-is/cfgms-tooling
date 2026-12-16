@@ -24,7 +24,9 @@
 # `agent`. `--userns=keep-id:uid=1000,gid=1000` makes the host user and `agent`
 # the same user; `--user 0` keeps the container starting as its own root, which
 # every entrypoint needs for the firewall setup before it drops to `agent`.
-# Both options are added to every `run` and `create`.
+# `--init` makes PID 1 podman's init, which reaps orphaned processes; the
+# entrypoints' `runuser` never does, and zombies then fill the pids limit.
+# All three options are added to every `run` and `create`.
 #
 # Podman and `build`. Podman writes OCI-format images by default, and that
 # format has no SHELL instruction: podman prints a warning and runs every RUN
@@ -58,7 +60,7 @@ unset _cfgms_runtime_setting
 export CFGMS_CONTAINER_RUNTIME
 
 if [[ "$CFGMS_CONTAINER_RUNTIME" == "podman" ]]; then
-  CFGMS_CONTAINER_RUN_ARGS=(--user 0 "--userns=keep-id:uid=${CFGMS_AGENT_UID},gid=${CFGMS_AGENT_GID}")
+  CFGMS_CONTAINER_RUN_ARGS=(--init --user 0 "--userns=keep-id:uid=${CFGMS_AGENT_UID},gid=${CFGMS_AGENT_GID}")
   docker() {
     case "${1:-}" in
       run|create)

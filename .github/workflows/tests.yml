@@ -22,7 +22,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.27.4'
+  GO_VERSION: '1.27.5'
   # The cfgms base branch the tooling targets (scripts/lib/base-branch.sh).
   CFGMS_BASE_BRANCH: ${{ vars.CFGMS_BASE_BRANCH || 'develop' }}
 
@@ -63,4 +63,7 @@ jobs:
         run: python3 .claude/tooling/testcell/tests/verify_steward_sig_test.py -v
 
       - name: Run tooling test suite
-        run: ./.claude/tooling/scripts/tests/run-tooling-tests.sh
+        # exec: the runner replaces the step shell, so the SIGINT/SIGTERM that
+        # Actions sends on cancel or timeout reaches the runner's stop trap,
+        # which names the suites still running (cfgms-tooling #190)
+        run: exec ./.claude/tooling/scripts/tests/run-tooling-tests.sh

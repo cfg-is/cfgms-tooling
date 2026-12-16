@@ -244,6 +244,45 @@ class TestEpicRun(RunCase):
         self.take(1, "submitted")
         self.assertEqual(self.step(), O.Step(O.FAILED, reason="slice_budget"))
 
+    def test_a_timed_out_turn_with_progress_is_not_a_failed_turn(self):
+        # One `claude -p` exec runs on while background helpers finish, so an
+        # owner that ends its turn early can still reach the time limit
+        # (epic 6900: two such turns with 11 submits ended the run).
+        self.turn(O.START, progress=True)
+        self.take(1, "submitted", "ok", "up_to_date", "fail")
+        for _ in range(O.TURN_FAILURE_LIMIT + 1):
+            st = self.step()
+            self.assertEqual(st.step, O.TURN)
+            self.log.begin_turn(st.kind)
+            self.log.end_turn(ok=False, progress=True, exit_code=124, timed_out=True)
+            self.assertEqual(self.log.failed_turns, 0)
+            self.log.push("next event")
+        self.assertNotEqual(self.step().step, O.FAILED)
+        again = O.OwnerLog(self.run)                # the supervisor restarted
+        self.assertEqual(again.failed_turns, 0)
+        # The owner is still told that the turn was stopped.
+        self.assertIn(O.TURN_TIMEOUT_TEXT, self.log.pending())
+
+    def test_a_timed_out_turn_without_progress_still_counts(self):
+        self.turn(O.START, progress=True)
+        self.take(1, "submitted", "ok", "up_to_date", "fail")
+        for _ in range(O.TURN_FAILURE_LIMIT):
+            st = self.step()
+            self.log.begin_turn(st.kind)
+            self.log.end_turn(ok=False, progress=False, exit_code=124, timed_out=True)
+        self.assertEqual(self.step(), O.Step(O.FAILED, reason="owner_turn_failed"))
+        self.assertEqual(O.OwnerLog(self.run).failed_turns, O.TURN_FAILURE_LIMIT)
+
+    def test_an_error_turn_with_progress_still_counts(self):
+        # Only the time limit is forgiven: a crash is a crash.
+        self.turn(O.START, progress=True)
+        self.take(1, "submitted", "ok", "up_to_date", "fail")
+        for _ in range(O.TURN_FAILURE_LIMIT):
+            st = self.step()
+            self.log.begin_turn(st.kind)
+            self.log.end_turn(ok=False, progress=True, exit_code=134)
+        self.assertEqual(self.step(), O.Step(O.FAILED, reason="owner_turn_failed"))
+
     def test_two_failed_turns_in_a_row_fail_the_run_and_one_does_not(self):
         self.turn(O.START, ok=False)
         self.assertEqual(self.log.pending(), [O.TURN_FAILED_TEXT])

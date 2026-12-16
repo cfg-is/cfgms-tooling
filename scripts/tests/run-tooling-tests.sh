@@ -2966,6 +2966,98 @@ pipeline_suite_failure_lines() {
     printf '%s\n' "$1" | grep -E '^[[:space:]]*(FAIL|not ok)([^[:alnum:]_]|$)|^FAIL:' || true
 }
 
+# Timing and stop report shared by the two parallel suite loops
+# (test_claude_pipeline_suites, run_devcontainer_suites; cfgms-tooling #190).
+#
+# Each suite subshell calls parallel_suite_mark_start first and
+# parallel_suite_mark_end after its suite exits: they write <tmpdir>/<i>.start
+# (epoch seconds) and <tmpdir>/<i>.secs (whole seconds it ran). The result
+# line of each suite ends with " in <N>s" (parallel_suite_secs).
+#
+# While a loop runs, parallel_suite_stop_trap_set sets a trap on SIGTERM and
+# SIGINT (GitHub Actions sends both when it cancels or times out a job; bash
+# runs the trap while it waits in `wait`). The trap prints
+# "still running at stop: <file> (<N>s)" for each suite that started and has
+# no <i>.rc, stops the suite subshells and every process under them, and
+# exits 143 (SIGTERM) or 130 (SIGINT). parallel_suite_stop_trap_clear removes
+# it when the loop ends normally.
+PARALLEL_STOP_TMPDIR=""
+PARALLEL_STOP_SUITES=()
+PARALLEL_STOP_PIDS=()
+
+parallel_suite_mark_start() {
+    date +%s > "$1/$2.start"
+}
+
+parallel_suite_mark_end() {
+    local start now
+    start=$(cat "$1/$2.start" 2>/dev/null || echo "")
+    now=$(date +%s)
+    [[ "$start" =~ ^[0-9]+$ ]] || start=$now
+    printf '%s' "$((now - start))" > "$1/$2.secs"
+}
+
+# parallel_suite_secs <tmpdir> <i>: the whole seconds suite <i> ran, or "?"
+parallel_suite_secs() {
+    local secs
+    secs=$(cat "$1/$2.secs" 2>/dev/null || echo "")
+    [[ "$secs" =~ ^[0-9]+$ ]] && printf '%s' "$secs" || printf '?'
+}
+
+# parallel_suite_kill_tree <pid>: SIGKILL to <pid> and every process under it
+# (found by parent PID, never by name). Each process is stopped (SIGSTOP)
+# before its children are listed, so it cannot fork a new child that the walk
+# misses.
+parallel_suite_kill_tree() {
+    local pid="$1" child
+    kill -STOP "$pid" 2>/dev/null || true
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+        parallel_suite_kill_tree "$child"
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+}
+
+parallel_suite_on_stop() {
+    local code="$1" i=0 suite start now pid
+    trap - TERM INT
+    now=$(date +%s)
+    for suite in "${PARALLEL_STOP_SUITES[@]}"; do
+        i=$((i + 1))
+        [[ -f "$PARALLEL_STOP_TMPDIR/$i.start" && ! -f "$PARALLEL_STOP_TMPDIR/$i.rc" ]] || continue
+        start=$(cat "$PARALLEL_STOP_TMPDIR/$i.start" 2>/dev/null || echo "$now")
+        [[ "$start" =~ ^[0-9]+$ ]] || start=$now
+        echo "still running at stop: ${suite##*/} ($((now - start))s)"
+    done
+    # Only a suite with no <i>.rc, whose recorded PID is still a child of
+    # this shell: a PID from a finished suite may now belong to another
+    # program, which must never be killed.
+    for i in "${!PARALLEL_STOP_PIDS[@]}"; do
+        pid=${PARALLEL_STOP_PIDS[$i]}
+        [[ -f "$PARALLEL_STOP_TMPDIR/$i.rc" ]] && continue
+        [[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$BASHPID" ]] || continue
+        parallel_suite_kill_tree "$pid"
+    done
+    [[ -n "$PARALLEL_STOP_TMPDIR" ]] && rm -rf "$PARALLEL_STOP_TMPDIR"
+    exit "$code"
+}
+
+# parallel_suite_stop_trap_set <tmpdir> <suite>...
+parallel_suite_stop_trap_set() {
+    PARALLEL_STOP_TMPDIR="$1"
+    shift
+    PARALLEL_STOP_SUITES=("$@")
+    PARALLEL_STOP_PIDS=()
+    trap 'parallel_suite_on_stop 143' TERM
+    trap 'parallel_suite_on_stop 130' INT
+}
+
+parallel_suite_stop_trap_clear() {
+    trap - TERM INT
+    PARALLEL_STOP_TMPDIR=""
+    PARALLEL_STOP_SUITES=()
+    PARALLEL_STOP_PIDS=()
+}
+
 test_claude_pipeline_suites() {
     # The self-contained suites under .claude/tooling/scripts/tests/ (30 as of
     # 2026-09-18, up from the 21 measured 2026-08-20) guard the dispatch
@@ -3022,11 +3114,13 @@ test_claude_pipeline_suites() {
     local tmpdir
     tmpdir=$(mktemp -d)
 
+    parallel_suite_stop_trap_set "$tmpdir" "${suites[@]}"
     local i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
         (
             set +e
+            parallel_suite_mark_start "$tmpdir" "$i"
             export TOOLING_TEST_RUNTIME_GUARD_SUITE="${suite##*/}"
             if [[ "$suite" == *.py ]]; then
                 out=$(timeout 180 python3 "$suite" 2>&1)
@@ -3034,6 +3128,7 @@ test_claude_pipeline_suites() {
                 out=$(timeout 180 bash "$suite" 2>&1)
             fi
             rc=$?
+            parallel_suite_mark_end "$tmpdir" "$i"
             set -e
             printf '%s' "$out" > "$tmpdir/$i.out"
             # Write-then-rename: `printf > file` truncates before it writes, so a
@@ -3042,13 +3137,15 @@ test_claude_pipeline_suites() {
             # sees either no file or a complete one — never a truncated one.
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
+        PARALLEL_STOP_PIDS[i]=$!
         if (( i % parallel == 0 )); then
             wait
         fi
     done
     wait
+    parallel_suite_stop_trap_clear
 
-    local rc out
+    local rc out took
     i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
@@ -3056,23 +3153,24 @@ test_claude_pipeline_suites() {
         log_test "Testing ${base}..."
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
+        took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
 
         case "$(pipeline_suite_result_kind "$rc")" in
             pass)
-                log_pass "${base}"
+                log_pass "${base}: pass${took}"
                 ;;
             timeout)
-                log_fail "${base}: timed out after 180s"
+                log_fail "${base}: timed out after 180s${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             missing)
-                log_fail "${base}: no exit status recorded — the suite subshell died before writing one"
+                log_fail "${base}: no exit status recorded — the suite subshell died before writing one${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             *)
-                log_fail "${base}: exit ${rc}"
+                log_fail "${base}: exit ${rc}${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
@@ -3146,11 +3244,13 @@ run_devcontainer_suites() {
         cfgms_vars+=("$v")
     done
 
+    parallel_suite_stop_trap_set "$tmpdir" "${suites[@]}"
     local i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
         (
             set +e
+            parallel_suite_mark_start "$tmpdir" "$i"
             for v in "${cfgms_vars[@]}"; do
                 unset "$v"
             done
@@ -3161,18 +3261,21 @@ run_devcontainer_suites() {
             export TOOLING_TEST_RUNTIME_GUARD_SUITE="${suite##*/}"
             out=$(timeout 180 bash "$suite" 2>&1)
             rc=$?
+            parallel_suite_mark_end "$tmpdir" "$i"
             set -e
             printf '%s' "$out" > "$tmpdir/$i.out"
             # Write-then-rename: see test_claude_pipeline_suites above for why.
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
+        PARALLEL_STOP_PIDS[i]=$!
         if (( i % parallel == 0 )); then
             wait
         fi
     done
     wait
+    parallel_suite_stop_trap_clear
 
-    local rc out base
+    local rc out base took
     i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
@@ -3180,31 +3283,32 @@ run_devcontainer_suites() {
         log_test "Testing ${base}..."
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
+        took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
 
         # Exit 77 is the suite's explicit skip signal ("SKIP: <tool> not
         # installed"). Handled here, before pipeline_suite_result_kind, which
         # would class it as a failure. Any other non-zero status still fails.
         if [[ "$rc" == "77" ]]; then
-            log_skip "${base}: $(grep -m1 '^SKIP:' <<<"$out" || echo 'suite exited 77 (skip)')"
+            log_skip "${base}: $(grep -m1 '^SKIP:' <<<"$out" || echo 'suite exited 77 (skip)')${took}"
             continue
         fi
 
         case "$(pipeline_suite_result_kind "$rc")" in
             pass)
-                log_pass "${base}"
+                log_pass "${base}: pass${took}"
                 ;;
             timeout)
-                log_fail "${base}: timed out after 180s"
+                log_fail "${base}: timed out after 180s${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             missing)
-                log_fail "${base}: no exit status recorded — the suite subshell died before writing one"
+                log_fail "${base}: no exit status recorded — the suite subshell died before writing one${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             *)
-                log_fail "${base}: exit ${rc}"
+                log_fail "${base}: exit ${rc}${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
@@ -3212,6 +3316,124 @@ run_devcontainer_suites() {
     done
 
     rm -rf "$tmpdir"
+}
+
+# cfgms-tooling #190: each parallel suite's result line carries its duration,
+# and both loops use the shared timing helper and stop trap.
+test_parallel_suite_durations_printed() {
+    log_test "Testing parallel suite runner: each result line carries the suite's duration..."
+
+    local dir
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"; trap - RETURN' RETURN
+
+    printf '#!/usr/bin/env bash\nsleep 1\nexit 0\n' > "$dir/sleeps-then-passes_test.sh"
+    printf '#!/usr/bin/env bash\necho "intentional failure"\nexit 1\n' > "$dir/always-fails_test.sh"
+
+    local pass_before=$PASS_COUNT fail_before=$FAIL_COUNT out
+    out=$(run_devcontainer_suites "$dir" 2>&1)
+    PASS_COUNT=$pass_before
+    FAIL_COUNT=$fail_before
+
+    local pass_lines fail_lines secs
+    pass_lines=$(grep -cE 'sleeps-then-passes_test\.sh: pass in [0-9]+s' <<<"$out" || true)
+    fail_lines=$(grep -cE 'always-fails_test\.sh: exit 1 in [0-9]+s' <<<"$out" || true)
+    if [[ "$pass_lines" != "1" || "$fail_lines" != "1" ]]; then
+        log_fail "expected one duration line per suite (pass: ${pass_lines}, fail: ${fail_lines}); output: ${out}"
+        return
+    fi
+    secs=$(grep -oE 'sleeps-then-passes_test\.sh: pass in [0-9]+s' <<<"$out" | grep -oE '[0-9]+s$' | tr -d s)
+    if (( secs < 1 )); then
+        log_fail "the suite that sleeps 1 s is reported as ${secs}s"
+        return
+    fi
+
+    local runner body
+    for runner in test_claude_pipeline_suites run_devcontainer_suites; do
+        body=$(declare -f "$runner")
+        if ! grep -q 'parallel_suite_mark_start "\$tmpdir" "\$i"' <<<"$body" \
+            || ! grep -q 'parallel_suite_mark_end "\$tmpdir" "\$i"' <<<"$body" \
+            || ! grep -q 'parallel_suite_secs "\$tmpdir" "\$i"' <<<"$body"; then
+            log_fail "${runner} does not call the shared timing helpers"
+            return
+        fi
+        if ! grep -q 'parallel_suite_stop_trap_set "\$tmpdir" "\${suites\[@\]}"' <<<"$body" \
+            || ! grep -q 'parallel_suite_stop_trap_clear' <<<"$body"; then
+            log_fail "${runner} does not set and clear the shared stop trap"
+            return
+        fi
+    done
+
+    log_pass "parallel suite runner: '<file>: <result> in <N>s' per suite; both loops use the shared helpers"
+}
+
+# cfgms-tooling #190: on SIGTERM the parallel loop names the suites still
+# running, stops them and their children, and exits 143.
+test_parallel_suite_stop_names_running_suites() {
+    log_test "Testing parallel suite runner: SIGTERM names the running suites and stops them..."
+
+    local dir
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"; trap - RETURN' RETURN
+    mkdir "$dir/suites"
+
+    cat > "$dir/suites/sleeps-long_test.sh" <<FIXTURE
+#!/usr/bin/env bash
+sleep 60 &
+echo \$! > "$dir/sleeper.pid"
+wait
+FIXTURE
+
+    {
+        printf 'set -euo pipefail\n'
+        printf 'RED=%q GREEN=%q YELLOW=%q BLUE=%q NC=%q\n' "$RED" "$GREEN" "$YELLOW" "$BLUE" "$NC"
+        printf 'PASS_COUNT=0 FAIL_COUNT=0\n'
+        printf 'PARALLEL_STOP_TMPDIR="" PARALLEL_STOP_SUITES=() PARALLEL_STOP_PIDS=()\n'
+        declare -f log_test log_pass log_fail log_skip pipeline_suite_result_kind \
+            pipeline_suite_failure_lines parallel_suite_mark_start parallel_suite_mark_end \
+            parallel_suite_secs parallel_suite_kill_tree parallel_suite_on_stop \
+            parallel_suite_stop_trap_set parallel_suite_stop_trap_clear run_devcontainer_suites
+        printf 'run_devcontainer_suites "$1"\n'
+    } > "$dir/loop.sh"
+
+    local child rc=0 i out
+    REPO_ROOT="$REPO_ROOT" bash "$dir/loop.sh" "$dir/suites" > "$dir/out" 2>&1 &
+    child=$!
+    for i in $(seq 1 50); do [[ -s "$dir/sleeper.pid" ]] && break; sleep 0.1; done
+    sleep 2
+    kill -TERM "$child" 2>/dev/null || true
+    for i in $(seq 1 100); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$child" 2>/dev/null; then
+        parallel_suite_kill_tree "$child"
+        log_fail "the loop did not exit within 10 s of SIGTERM"
+        return
+    fi
+    wait "$child" || rc=$?
+    out=$(cat "$dir/out")
+
+    local sleeper
+    sleeper=$(cat "$dir/sleeper.pid" 2>/dev/null || echo "")
+    if [[ "$rc" != "143" ]]; then
+        log_fail "the loop exited ${rc} on SIGTERM, not 143; output: ${out}"
+        [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
+        return
+    fi
+    if ! grep -qE '^still running at stop: sleeps-long_test\.sh \([0-9]+s\)$' <<<"$out"; then
+        log_fail "no 'still running at stop' line for the running suite; output: ${out}"
+        [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
+        return
+    fi
+    # Live means a readable state that is not Z (zombie: it has exited);
+    # a stat file that is gone means the process is gone.
+    local sleeper_state=""
+    [[ -n "$sleeper" ]] && sleeper_state=$(awk '{print $3}' "/proc/$sleeper/stat" 2>/dev/null || true)
+    if [[ -z "$sleeper" ]] || [[ -n "$sleeper_state" && "$sleeper_state" != "Z" ]]; then
+        [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
+        log_fail "the running suite's process (${sleeper:-no pid}) was not stopped"
+        return
+    fi
+
+    log_pass "parallel suite runner: SIGTERM names the running suite, stops it and its children, exits 143"
 }
 
 test_devcontainer_suites() {
@@ -3696,6 +3918,8 @@ TOOLING_TABLE=(
     "test_claude_pipeline_suites:claude-tooling"
     "test_devcontainer_suite_discovery:devinfra"
     "test_devcontainer_suite_skip_status:devinfra"
+    "test_parallel_suite_durations_printed:devinfra"
+    "test_parallel_suite_stop_names_running_suites:devinfra"
     "test_devcontainer_suites:devinfra"
 )
 

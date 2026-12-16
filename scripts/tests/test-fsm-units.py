@@ -272,6 +272,38 @@ class TestSecrets(RepoCase):
         self.assertIsNotNone(secrets_scan.scanner_hook("image"))
 
 
+class TestFakeLogReader(unittest.TestCase):
+    """Fixture.records() and git_calls() read a fake-tool log while a fake
+    may still append to it (cfgms-tooling #189)."""
+
+    def setUp(self):
+        self.f = L.Fixture("fsm-log")
+
+    def tearDown(self):
+        self.f.cleanup()
+
+    def test_a_half_written_last_line_is_left_out(self):
+        complete = (json.dumps({"tool": "gh", "argv": ["a"]}) + "\n"
+                    + json.dumps({"tool": "docker", "argv": ["b"]}) + "\n")
+        cut = '{"tool": "gh", "argv": ["lease-re'
+        self.f.log.write_text(complete + cut)
+        self.assertEqual(self.f.records(), [{"tool": "gh", "argv": ["a"]},
+                                            {"tool": "docker", "argv": ["b"]}])
+        self.assertEqual(self.f.records("gh"), [{"tool": "gh", "argv": ["a"]}])
+        self.f.gitlog.write_text(json.dumps({"argv": ["status"]}) + "\n"
+                                 + json.dumps({"argv": ["fetch"]}) + "\n" + '{"cwd": "/x", "ar')
+        self.assertEqual(self.f.git_calls(), [{"argv": ["status"]}, {"argv": ["fetch"]}])
+
+    def test_a_complete_line_that_is_not_json_still_raises(self):
+        self.f.log.write_text(json.dumps({"tool": "gh"}) + "\n" + "not json at all\n")
+        with self.assertRaises(json.JSONDecodeError):
+            self.f.records()
+
+    def test_no_log_is_no_records(self):
+        self.assertEqual(self.f.records(), [])
+        self.assertEqual(self.f.git_calls(), [])
+
+
 class TestOutputs(unittest.TestCase):
     def setUp(self):
         self.f = L.Fixture("fsm-out")

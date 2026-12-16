@@ -12,6 +12,7 @@ is a pure function; it starts nothing and reads no file.
     done.md, every slice ended, one is MERGED    -> REPORT
     a turn ended with Claude's login error        -> FAILED(claude_login_failed)
     two turns in a row failed                    -> FAILED(owner_turn_failed)
+      (a turn that timed out after an accepted submit is not a failed turn)
     no turn yet                                  -> TURN(start)
     done.md, but not acceptable, nothing in flight -> TURN(done_refused) once
     events are waiting                           -> TURN(events)
@@ -130,6 +131,8 @@ def next_step(f):
 # --- event texts ------------------------------------------------------------
 
 SLICES_DIR = "/fsm/context/slices"
+#: The delivered copies of orc's notes (epic.py wake_one, wake.NOTES_DIR).
+ORC_NOTES_DIR = "/fsm/context/orc-notes"
 
 _REASON_TEXT = {
     "validation": "the validator failed. Read {dir}/validate.log",
@@ -140,7 +143,8 @@ _REASON_TEXT = {
     "secret_detected": "the secret scan stopped the push. Read {dir}/rejected.md",
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
-    "checks_failed": "the checks on its pull request finished with failures",
+    "checks_failed": ("the checks on its pull request finished with failures. Read "
+                      "{dir}/checks.log: the failed CI job logs, which you cannot read from GitHub"),
     "review_findings": "the review on its pull request has findings",
     "queue_kicked": ("the merge queue removed its pull request. Read why on the pull request. "
                      "A new round is needed only when the cause is in this slice; a re-enqueue "
@@ -185,6 +189,19 @@ def base_moved_text(number, rnd, pr, base):
     return (f"slice {int(number)} round {int(rnd)}: {S.NEEDS_OWNER}{where}: its checks failed and "
             f"origin/{base} has moved since. Fetch origin/{base}, merge it, commit the merge, "
             f"and submit the slice again.")
+
+
+def orc_note_text(number, rnd, pr, sha256):
+    """The event line of an orc wake (wake.py, `po-act.sh wake`): orc wrote a
+    note for slice `number`, and the supervisor copied its checked bytes to
+    ORC_NOTES_DIR/<sha256>.md (read-only in the container). The note's text
+    is never part of the event."""
+    if not (isinstance(sha256, str) and len(sha256) == 64
+            and all(c in "0123456789abcdef" for c in sha256)):
+        raise ValueError("not a SHA-256")
+    where = f" (pull request #{int(pr)})" if pr else ""
+    return (f"slice {int(number)} round {int(rnd)}{where}: orc wrote a note for you. "
+            f"Read {ORC_NOTES_DIR}/{sha256}.md.")
 
 
 def given_up(s):
@@ -287,14 +304,20 @@ class OwnerLog:
             self.open_turn = {"turn": rec["turn"], "kind": rec["kind"], "upto": rec["upto"]}
         elif kind == "owner_turn_end":
             self._close(rec["turn"], rec["upto"], rec["ok"], rec["progress"], rec["kind"],
-                        bool(rec.get("login_failed")))
+                        bool(rec.get("login_failed")), bool(rec.get("timed_out")))
 
-    def _close(self, turn, upto, ok, progress, kind, login_failed=False):
+    def _close(self, turn, upto, ok, progress, kind, login_failed=False, timed_out=False):
         self.turns = turn
         self.open_turn = None
         self.login_failed = login_failed and not ok
         if ok:
             self.delivered = max(self.delivered, upto)
+            self.failed_turns = 0
+        elif timed_out and progress:
+            # Not a failed turn. A turn with an accepted submit made
+            # progress; only its events stay undelivered. (Added when a turn
+            # could run on after the owner ended it; since Issue #183 the
+            # turn ends at most OWNER_BG_WAIT_CEILING_MS after that.)
             self.failed_turns = 0
         else:
             self.failed_turns += 1
@@ -367,7 +390,8 @@ class OwnerLog:
                         ok=bool(ok), progress=bool(progress), exit_code=exit_code,
                         timed_out=bool(timed_out), seconds=int(seconds),
                         login_failed=login_failed)
-        self._close(t["turn"], t["upto"], bool(ok), bool(progress), t["kind"], login_failed)
+        self._close(t["turn"], t["upto"], bool(ok), bool(progress), t["kind"], login_failed,
+                    bool(timed_out))
         if not ok:
             self.push(TURN_TIMEOUT_TEXT if timed_out else TURN_FAILED_TEXT)
 

@@ -111,8 +111,15 @@ class TestRunIndex(unittest.TestCase):
     def setUp(self):
         self.root = Path(L.tempfile.mkdtemp(prefix="fsm-idx-"))
         self.base = self.root / "runs"
+        # gc prunes the validator shared cache: never the host's real one
+        self._vhome = os.environ.get("CFGMS_VALIDATOR_HOME")
+        os.environ["CFGMS_VALIDATOR_HOME"] = str(self.root / "validator-home")
 
     def tearDown(self):
+        if self._vhome is None:
+            os.environ.pop("CFGMS_VALIDATOR_HOME", None)
+        else:
+            os.environ["CFGMS_VALIDATOR_HOME"] = self._vhome
         L.shutil.rmtree(self.root, ignore_errors=True)
 
     def test_classification(self):
@@ -511,6 +518,99 @@ class TestRunIndex(unittest.TestCase):
         notes = [x for x in r.records() if x.get("type") == "note" and "cache_dropped" in x]
         self.assertEqual([n["cache_dropped"] for n in notes], [True])
         self.assertTrue(r.p("state.jsonl").is_file())
+
+    def _shared_root(self, now):
+        """A temp validator root whose shared/ holds an old generation, a
+        fresh one and an old one with no .last-used. Returns (root, gens,
+        expected bytes of each removable generation)."""
+        vroot = self.root / "vroot"
+        shared = vroot / "shared"
+        old_t = now - 7 * 3600            # past the 6h keep time
+        new_t = now - 1 * 3600            # inside it
+        gens = {"old": shared / "20261201-aaaaaaaaaaaa",
+                "fresh": shared / "20261213-bbbbbbbbbbbb",
+                "nostamp": shared / "20261130-cccccccccccc"}
+        for key, g in gens.items():
+            (g / "go-build" / "ab").mkdir(parents=True)
+            (g / "go-build" / "ab" / "entry").write_text("x" * (100 if key == "old" else 40))
+            (g / "staticcheck").mkdir()
+        (gens["old"] / ".last-used").write_text("123")
+        os.utime(gens["old"] / ".last-used", (old_t, old_t))
+        (gens["fresh"] / ".last-used").write_text("456")
+        os.utime(gens["fresh"] / ".last-used", (new_t, new_t))
+        os.utime(gens["nostamp"], (old_t, old_t))
+        return vroot, gens, {gens["old"].name: 103, gens["nostamp"].name: 40}
+
+    def test_gc_prunes_validator_shared_generations_idle_past_keep_time(self):
+        now = time.time()
+        vroot, gens, want = self._shared_root(now)
+        lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust", validator_root=vroot)
+        self.assertFalse(os.path.lexists(gens["old"]))
+        self.assertFalse(os.path.lexists(gens["nostamp"]))
+        self.assertEqual((gens["fresh"] / "go-build" / "ab" / "entry").read_text(), "x" * 40)
+        self.assertTrue((gens["fresh"] / ".last-used").is_file())
+        got = sorted(l for l in lines if l.startswith("CLEANED:validator-shared:"))
+        self.assertEqual(got, sorted(f"CLEANED:validator-shared:{n}:{b}" for n, b in want.items()))
+
+    def test_gc_dry_run_reports_validator_shared_generations_and_removes_none(self):
+        now = time.time()
+        vroot, gens, want = self._shared_root(now)
+        lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust", validator_root=vroot,
+                            dry_run=True)
+        got = sorted(l for l in lines if l.startswith("CLEANED:validator-shared:"))
+        self.assertEqual(got, sorted(f"CLEANED:validator-shared:{n}:{b}" for n, b in want.items()))
+        for g in gens.values():
+            self.assertTrue((g / "go-build" / "ab" / "entry").is_file(), g.name)
+
+    def test_gc_never_follows_a_symlink_in_validator_shared(self):
+        now = time.time()
+        old_t = now - 7 * 3600
+        vroot = self.root / "vroot"
+        (vroot / "shared").mkdir(parents=True)
+        outside = self.root / "outside"
+        (outside / "go-build").mkdir(parents=True)
+        (outside / "go-build" / "keep").write_text("host data")
+        (outside / ".last-used").write_text("1")
+        for p in (outside / ".last-used", outside / "go-build", outside):
+            os.utime(p, (old_t, old_t))
+        link = vroot / "shared" / "20261201-dddddddddddd"
+        os.symlink(outside, link)
+        # an old generation holding a link to the same host folder: the link
+        # goes with the generation, the folder it points at stays
+        gen = vroot / "shared" / "20261201-eeeeeeeeeeee"
+        gen.mkdir()
+        os.symlink(outside, gen / "go-build")
+        os.utime(gen, (old_t, old_t), follow_symlinks=False)
+        for dry in (True, False):
+            lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust",
+                                validator_root=vroot, dry_run=dry)
+            shared = [l for l in lines if l.startswith("CLEANED:validator-shared:")]
+            self.assertEqual(shared, [f"CLEANED:validator-shared:{gen.name}:0"], dry)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), str(outside))
+        self.assertFalse(os.path.lexists(gen))
+        self.assertEqual((outside / "go-build" / "keep").read_text(), "host data")
+        self.assertEqual((outside / ".last-used").read_text(), "1")
+        self.assertEqual(sorted(os.listdir(outside)), [".last-used", "go-build"])
+
+    def test_gc_leaves_a_symlinked_validator_shared_folder_alone(self):
+        now = time.time()
+        old_t = now - 7 * 3600
+        target = self.root / "elsewhere"
+        (target / "20261201-ffffffffffff" / "go-build").mkdir(parents=True)
+        os.utime(target / "20261201-ffffffffffff", (old_t, old_t))
+        vroot = self.root / "vroot"
+        vroot.mkdir()
+        os.symlink(target, vroot / "shared")
+        lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust", validator_root=vroot)
+        self.assertEqual([l for l in lines if "validator-shared" in l], [])
+        self.assertTrue((target / "20261201-ffffffffffff" / "go-build").is_dir())
+
+    def test_gc_without_validator_shared_folder_is_quiet(self):
+        lines = runindex.gc(self.base, trust_base=self.root / "trust",
+                            validator_root=self.root / "no-such-root")
+        self.assertEqual([l for l in lines if "validator-shared" in l], [])
+        self.assertFalse((self.root / "no-such-root").exists())
 
     def test_protected_session_dirs(self):
         live = make_run(self.base, "story-4-live", {"key": "story-4"}, [("PREPARE", "gates_ok", "AGENT")],

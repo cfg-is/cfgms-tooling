@@ -14,7 +14,7 @@
 # Stage 0 (builder): compile cfg binary in an isolated stage so the source tree
 # and .git history are never baked into the final image's layers.
 # CLI_BINARY=cfg  Entry point: ./cmd/cfg
-FROM ghcr.io/cfg-is/ci-mirror/golang:1.27.4-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d AS cfg-builder
+FROM ghcr.io/cfg-is/ci-mirror/golang:1.27.5-trixie@sha256:523e75d7317f946a01ec5c2be132f9b54a7440a23c82cc1c05410652921e8001 AS cfg-builder
 RUN apt-get update && apt-get install -y --no-install-recommends git ca-certificates \
     && rm -rf /var/lib/apt/lists/*
 WORKDIR /build
@@ -32,7 +32,7 @@ RUN set -eu; \
        ./cmd/cfg
 
 # Stage 1 (runtime): main agent container with full tooling
-FROM ghcr.io/cfg-is/ci-mirror/golang:1.27.4-trixie@sha256:f18c3d73a184fb0582828510722e723b63a93f7188d11dd223d9be6f6880e65d
+FROM ghcr.io/cfg-is/ci-mirror/golang:1.27.5-trixie@sha256:523e75d7317f946a01ec5c2be132f9b54a7440a23c82cc1c05410652921e8001
 
 # Declare TARGETARCH so BuildKit auto-populates it from the build platform.
 # Must be declared inside the consuming stage; an undeclared ${TARGETARCH}
@@ -155,7 +155,7 @@ RUN set -eu; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     ARCHIVE="trivy_${TRIVY_VERSION#v}_${TRIVY_ARCH}.tar.gz"; \
-    curl -sSfL -o "/tmp/${ARCHIVE}" \
+    curl -sSfL --retry 5 --retry-all-errors --retry-delay 5 -o "/tmp/${ARCHIVE}" \
       "https://github.com/aquasecurity/trivy/releases/download/${TRIVY_VERSION}/${ARCHIVE}"; \
     printf '%s  /tmp/%s\n' "${TRIVY_SHA256}" "${ARCHIVE}" | sha256sum -c -; \
     tar -xzf "/tmp/${ARCHIVE}" -C /tmp trivy; \
@@ -170,7 +170,7 @@ RUN set -eu; \
       arm64) NANCY_ARCH='linux-arm64' ;; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
-    curl -L "https://github.com/sonatype-nexus-community/nancy/releases/download/v2.1.1/nancy-v2.1.1-${NANCY_ARCH}" \
+    curl -sSfL --retry 5 --retry-all-errors --retry-delay 5 "https://github.com/sonatype-nexus-community/nancy/releases/download/v2.1.1/nancy-v2.1.1-${NANCY_ARCH}" \
        -o "$GOPATH/bin/nancy" \
     && chmod +x "$GOPATH/bin/nancy"
 
@@ -191,7 +191,7 @@ RUN set -eu; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     ARCHIVE="trufflehog_${TRUFFLEHOG_VERSION#v}_linux_${TARGETARCH}.tar.gz"; \
-    curl -sSfL -o "/tmp/${ARCHIVE}" \
+    curl -sSfL --retry 5 --retry-all-errors --retry-delay 5 -o "/tmp/${ARCHIVE}" \
       "https://github.com/trufflesecurity/trufflehog/releases/download/${TRUFFLEHOG_VERSION}/${ARCHIVE}"; \
     printf '%s  /tmp/%s\n' "${TRUFFLEHOG_SHA256}" "${ARCHIVE}" | sha256sum -c -; \
     tar -xzf "/tmp/${ARCHIVE}" -C /tmp trufflehog; \
@@ -299,6 +299,11 @@ RUN npm install -g "opencode-ai@${OPENCODE_CLI_VERSION}"
 #
 # Per-architecture checksums from the `sha256sum.txt` release asset at
 # https://github.com/ollama/ollama/releases/download/v<ver>/sha256sum.txt
+#
+# The ~1.4GB download resumes after a connection reset: `-C -` continues
+# the partial file, curl retries within one call, and the loop starts a new
+# call (which resumes from the file's size) up to 5 times. The SHA-256 check
+# still runs on the finished file, so a bad resume fails the build.
 ARG OLLAMA_CLI_VERSION=0.33.3
 RUN set -eu; \
     case "$TARGETARCH" in \
@@ -307,8 +312,13 @@ RUN set -eu; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     ARCHIVE="ollama-linux-${OLLAMA_ARCH}.tar.zst"; \
-    curl -sSfL -o "/tmp/${ARCHIVE}" \
-      "https://github.com/ollama/ollama/releases/download/v${OLLAMA_CLI_VERSION}/${ARCHIVE}"; \
+    attempt=1; \
+    until curl -sSfL --retry 5 --retry-all-errors --retry-delay 5 -C - -o "/tmp/${ARCHIVE}" \
+      "https://github.com/ollama/ollama/releases/download/v${OLLAMA_CLI_VERSION}/${ARCHIVE}"; do \
+      if [ "$attempt" -ge 5 ]; then echo "ollama download failed after ${attempt} attempts" >&2; exit 1; fi; \
+      attempt=$((attempt + 1)); \
+      sleep 10; \
+    done; \
     printf '%s  /tmp/%s\n' "${OLLAMA_SHA256}" "${ARCHIVE}" | sha256sum -c -; \
     zstd -dc "/tmp/${ARCHIVE}" | tar -xf - -C /tmp bin/ollama; \
     install -m 0755 /tmp/bin/ollama /usr/local/bin/ollama; \
@@ -463,7 +473,7 @@ RUN set -eu; \
       *) echo "Unsupported TARGETARCH: ${TARGETARCH}" >&2; exit 1 ;; \
     esac; \
     ARTIFACT="uv-${UV_TRIPLE}.tar.gz"; \
-    curl -sSfL -o /tmp/uv.tgz \
+    curl -sSfL --retry 5 --retry-all-errors --retry-delay 5 -o /tmp/uv.tgz \
       "https://github.com/astral-sh/uv/releases/download/${UV_VERSION}/${ARTIFACT}"; \
     printf '%s  /tmp/uv.tgz\n' "${UV_SHA256}" | sha256sum -c -; \
     tar -xzf /tmp/uv.tgz -C /tmp; \
