@@ -145,29 +145,40 @@ check "the request holds the reason" \
 check "the request is outside context/ and out/" \
   "$(find "$TMP/runs/epic-900-live" -name stop-request.json | sed "s|$TMP/runs/epic-900-live/||")" "stop-request.json"
 
-printf '\n== a valid call, the run ends while po-act waits ==\n'
-make_run epic-901-live epic live
-d="$TMP/runs/epic-901-live"
-# The stand-in supervisor: once the request is there, it ends the run (a
-# terminal record) and gives up the run lock.
-python3 - "$d" "$(cat "$d/holder.pid")" <<'PY' &
-import os, signal, sys, time
-d, pid = sys.argv[1], int(sys.argv[2])
+# ends_while_waiting <run_id> <to> <reason>: a stand-in supervisor that, once
+# the request is there, ends the run (a transition and a terminal record) and
+# gives up the run lock. Sets $out and $rc of the stop-run call.
+ends_while_waiting() {
+  make_run "$1" epic live
+  local d="$TMP/runs/$1" ender
+  python3 - "$d" "$(cat "$d/holder.pid")" "$2" "$3" <<'EOF' &
+import json, os, signal, sys, time
+d, pid, to, why = sys.argv[1], int(sys.argv[2]), sys.argv[3], sys.argv[4]
 for _ in range(300):
     if os.path.exists(os.path.join(d, "stop-request.json")):
         with open(os.path.join(d, "state.jsonl"), "a") as f:
-            f.write('{"type": "transition", "to": "FAILED", "reason": "stopped_by_orc"}\n')
-            f.write('{"type": "terminal_done", "state": "FAILED"}\n')
+            f.write(json.dumps({"type": "transition", "to": to, "reason": why}) + "\n")
+            f.write(json.dumps({"type": "terminal_done", "state": to}) + "\n")
         os.kill(pid, signal.SIGTERM)
         break
     time.sleep(0.1)
-PY
-ender=$!
-rc=0
-out="$(CFGMS_STOP_WAIT_SECS=30 bash "$PO_ACT" stop-run epic-901-live --reason-file "$TMP/reason.md" 2>&1)" || rc=$?
-wait "$ender" || true
-check "queued, then stopped" "$out" "$(printf 'FSM_STOP_QUEUED:epic-901-live\nFSM_STOPPED:epic-901-live:done')"
+EOF
+  ender=$!
+  rc=0
+  out="$(CFGMS_STOP_WAIT_SECS=30 bash "$PO_ACT" stop-run "$1" --reason-file "$TMP/reason.md" 2>&1)" || rc=$?
+  wait "$ender" || true
+}
+
+printf '\n== a valid call, the run ends while po-act waits ==\n'
+ends_while_waiting epic-901-live FAILED stopped_by_orc
+check "queued, then stopped" "$out" "$(printf 'FSM_STOP_QUEUED:epic-901-live\nFSM_STOPPED:epic-901-live')"
 check "exits 0" "$rc" "0"
+ends_while_waiting epic-902-live REPORT ""
+check "a run that was ending anyway is not reported as stopped" "$out" \
+  "$(printf 'FSM_STOP_QUEUED:epic-902-live\nFSM_STOP_ENDED_OTHERWISE:epic-902-live:REPORT:-')"
+ends_while_waiting epic-903-live FAILED owner_idle
+check "a run that failed for another reason is not reported as stopped" "$out" \
+  "$(printf 'FSM_STOP_QUEUED:epic-903-live\nFSM_STOP_ENDED_OTHERWISE:epic-903-live:FAILED:owner_idle')"
 
 printf '\n== usage ==\n'
 stop epic-900-live --reason "$REASON" --extra

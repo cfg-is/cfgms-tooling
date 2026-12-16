@@ -22,11 +22,14 @@ and a running turn are stopped, the lease is released, and the epic's project
 item is set to Blocked. So the epic's retry history is open, and the next
 start needs a reason (`--retry`) or a person's start.
 
-The file is not removed: a run that crashes before it ended reads it again
-when it is resumed, and stops again.
+The file is not removed: a run that crashes before its FAILED transition
+reads it again when it is resumed, and stops again. (A crash after that
+transition and before the Blocked write leaves the item In Progress, as for
+every FAILED end.) A slice pull request that is open stays open.
 
-The reason is one line, 20 to 2000 characters, at least 3 words, no control
-characters (retry_rule.text_problem, the rule of a retry diagnosis).
+The reason is made one line (each run of white space one space), then must
+be 20 to 2000 characters, at least 3 words, with no control characters
+(retry_rule.text_problem, the rule of a retry diagnosis).
 
 CLI:
     stop_request.py request --run-id ID --run-dir DIR (--reason TEXT | --reason-file PATH)

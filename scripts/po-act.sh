@@ -102,17 +102,22 @@
 #                                   Orc ends a live epic run cleanly (fsm/stop_request.py). Checks:
 #                                   a run id, a run this host knows (unknown_run), epic mode
 #                                   (not_epic), status live (not_live:<status>; a crashed run takes
-#                                   `dispatch resume`), its lease held here (lease_not_held), a
-#                                   reason of 20-2000 characters and 3 words (reason_*). Refusal:
+#                                   `dispatch resume`; a hung run is looked at first: its supervisor
+#                                   holds the lock but is not moving), its lease held here
+#                                   (lease_not_held), a reason of 20-2000 characters and 3 words
+#                                   (reason_*; white space and new lines are made one space). Refusal:
 #                                   FSM_STOP_REFUSED:<RUN_ID>:<reason>, exit 3. Else it writes the
 #                                   request (FSM_STOP_QUEUED:<RUN_ID>). The supervisor ends the run
 #                                   at its next loop pass as FAILED(stopped_by_orc): the owner
 #                                   container and a running turn stop, the lease is released, the
 #                                   item is set Blocked, so the next start needs --retry or a
 #                                   person's start. It waits up to CFGMS_STOP_WAIT_SECS (default 120)
-#                                   for that: FSM_STOPPED:<RUN_ID>:<status>, or
-#                                   FSM_STOP_PENDING:<RUN_ID> (the request stays; a resume of a
-#                                   crashed run reads it and stops). Exit 0 for both.
+#                                   for that: FSM_STOPPED:<RUN_ID> (it ended FAILED(stopped_by_orc)),
+#                                   FSM_STOP_ENDED_OTHERWISE:<RUN_ID>:<state>:<reason> (it was
+#                                   already ending another way, for example REPORT), or
+#                                   FSM_STOP_PENDING:<RUN_ID> (the request stays; a resume of a run
+#                                   that crashed before its end reads it and stops). Exit 0 for all.
+#                                   A slice PR that is open stays open; the stop does not close it.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -3156,9 +3161,16 @@ except OSError as e:
     while (( SECONDS < sr_wait )); do
       sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""
       if [[ -n "$sr_info" ]]; then
-        IFS=$'\t' read -r sr_status <<< "$(_fsm_run_fields "$sr_info" status)"
-        if [[ "$sr_status" != "live" ]]; then
-          echo "FSM_STOPPED:${sr_run}:${sr_status}"
+        IFS=$'\t' read -r sr_status sr_state sr_why <<< "$(_fsm_run_fields "$sr_info" status state reason)"
+        # Only a finished run counts. A run that ended another way (it was
+        # already at its end when the request came) is said so: its item and
+        # retry history are not those of a stop.
+        if [[ "$sr_status" == "done" || "$sr_status" == "abandoned" ]]; then
+          if [[ "$sr_state" == "FAILED" && "$sr_why" == "stopped_by_orc" ]]; then
+            echo "FSM_STOPPED:${sr_run}"
+          else
+            echo "FSM_STOP_ENDED_OTHERWISE:${sr_run}:${sr_state}:${sr_why}"
+          fi
           exit 0
         fi
       fi

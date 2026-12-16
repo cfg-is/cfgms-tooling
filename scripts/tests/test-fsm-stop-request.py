@@ -62,6 +62,9 @@ class StopCase(EpicCase):
         self.assertIn(["lease-release", "epic-900"],
                       [r["argv"] for r in self.f.records("pipeline-helper")])
         self.assertEqual([r["state"] for r in self.recs("terminal_done")], ["FAILED"])
+        # the owner container is removed
+        self.assertIn(["rm", "-f", "cfg-owner-900"],
+                      [r["argv"][:3] for r in self.f.records("docker")])
 
 
 class TestStopALiveRun(StopCase):
