@@ -61,6 +61,12 @@ READY_TIMEOUT_SECS = 120
 TURN_TIMED_OUT = 124
 TURN_BUSY = 75
 TURN_TEXT_CAP = 60000
+#: How long `claude -p` waits for the owner's background helpers after the
+#: owner's last message (0 would mean no limit). The turn ends when the owner
+#: ends it; a helper that still runs then is stopped (founder decision
+#: 2026-12-16, Issue #183). fsm-owner-turn.sh FOT_BG_WAIT_CEILING_MS sets the
+#: same value for the session; a test compares them.
+OWNER_BG_WAIT_CEILING_MS = 30000
 OUTPUT_LINE_MAX = 2000
 
 #: Options of the owner `run` argv that take a value, and the options and
@@ -166,7 +172,7 @@ def docker_argv(*, epic, run_id, workspace, context_dir, out_dir, session_dir, t
         "-e", f"CFGMS_FSM_OUT={agent_session.OUT_MOUNT}",
         "-e", f"CFGMS_BASE_BRANCH={base_branch}",
         "-e", f"CLAUDE_CODE_SUBAGENT_MODEL={SUBAGENT_MODEL}",
-        "-e", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0",
+        "-e", f"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS={OWNER_BG_WAIT_CEILING_MS}",
         "--cap-add", "NET_ADMIN",
         "--entrypoint", OWNER_ENTRYPOINT,
         image,

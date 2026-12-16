@@ -67,6 +67,22 @@ token.
   transcript yet, and `claude -p --resume <uuid>` when it has. The session
   files sit in a session dir on the host, so the thread survives a container
   restart. A lock allows one turn at a time.
+- **The turn ends when the owner ends it** **[F]** (founder decision
+  2026-12-16, Issue #183): a message with no tool call ends the turn.
+  `claude -p` waits for background helper sub agents at most
+  `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (30000 ms; `FOT_BG_WAIT_CEILING_MS`
+  in `fsm-owner-turn.sh` and `OWNER_BG_WAIT_CEILING_MS` in
+  `owner_session.py`, the same value) after the owner's last message, then
+  exits. A helper that finishes inside that time resumes the owner in the
+  same turn. A helper that still runs then is stopped, and its work that is
+  not committed is lost; a background command is stopped a few seconds after
+  the turn ends. Before this, the ceiling was 0 (no limit): each finished
+  helper resumed the owner in the same exec, so a turn ran on under one time
+  limit after the owner had ended it (epic 6900, run `edcf6f`, turn 2: four
+  ends, then the 180-minute kill). The owner's first prompt ends with the
+  owner's own turn-end rule (`FOT_TURN_END_RULE`), not the one-shot
+  `AC_HEADLESS_NO_BG_WAIT_RULE`, which says the session is never woken
+  again. The epic prompt (step 1) and `owner.md` in `cfgms` say the same.
 - **Claude login**: the long-lived inference token, as for dev agents. When
   the host has no token file, the host's credentials file is mounted instead.
   When the token file is there and the supervisor cannot read it, the launch
@@ -136,10 +152,9 @@ token.
   turns in
   a row that end in an error or a timeout end it as
   `FAILED(owner_turn_failed)`. A turn that reaches the time limit after an
-  accepted submit is not a failed turn: one turn exec runs on while the
-  owner's background helpers finish, each one resuming the owner in the same
-  `claude -p`, so an owner that ends its turn early can still reach the limit.
-  The owner is still told that the turn was stopped. A failed turn whose output ends with Claude
+  accepted submit is not a failed turn (PR 182, from before the turn-end
+  ceiling above, when a turn could run on after the owner ended it). The
+  owner is still told that the turn was stopped. A failed turn whose output ends with Claude
   Code's login error (`Failed to authenticate`, the one wording that was
   measured) ends the run at once as `FAILED(claude_login_failed)`: the
   credential is fixed for the life of the container, so a second turn gets
@@ -449,7 +464,8 @@ Events since your last turn:
 ```
 
 The owner does not wait inside a turn: the prompt tells it to end the turn
-when it has nothing to do until a result arrives. The wake-up from the
+when it has nothing to do until a supervisor result arrives (not a
+helper's: a helper that still runs when the turn ends is stopped, §2). The wake-up from the
 supervisor is the path that must always work.
 
 ## 6. Other outputs of the owner
