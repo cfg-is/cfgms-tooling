@@ -44,6 +44,16 @@ dependency-pin-check.yml on develop are red on an advisory (REST reads only).
                 `Installed Version:` line, and from the pkg:golang coordinates
                 in a Nancy findings job's log (categories ["nancy"], at most
                 DEPSCAN_NANCY_MAX_PAIRS)
+  read_at       UTC time (ISO) of the read the key comes from
+  from_cache    true when the key came from the cache file
+Cache: the scans run once a day, so the preflight reads them at most once an
+hour. After a read in which no REST call failed it writes the key to
+develop-dependency-scan.json in cache_dir() (honours $PO_CACHE_DIR), with
+read_at. A cycle reuses that file, with no scan gh call, when it parses and
+read_at is less than 60 minutes ago (a read_at in the future is stale); it
+then rebuilds the degraded_reasons lines of the infrastructure and no_run
+jobs from the cached jobs. A missing, unparsable or stale file leads to a
+fresh read. So orc may see a red scan up to 60 minutes late.
 A job that is red for an infrastructure reason, or has no run, adds a
 degraded_reasons line (workflow file, job, run id); a failed REST read adds a
 line naming the call and never sets advisory_red. The reads stop at
@@ -5745,6 +5755,19 @@ class _DepscanReader:
         self.reasons = degraded_reasons
         self.deadline = _depscan_now() + DEPSCAN_DEADLINE_S
         self.overran = False
+        # True once a REST read failed or gave an answer of the wrong shape:
+        # such a pass is not written to the cache file.
+        self.failed = False
+        # Lines that are not read failures; a reused cache file repeats them.
+        self.notes = []
+
+    def fail(self, line):
+        self.reasons.append(line)
+        self.failed = True
+
+    def note(self, line):
+        self.reasons.append(line)
+        self.notes.append(line)
 
     def get(self, path, *extra):
         """The read's answer, or _DEPSCAN_FAILED."""
@@ -5754,11 +5777,12 @@ class _DepscanReader:
                     f"develop dependency scan: over its {DEPSCAN_DEADLINE_S} s budget; "
                     "remaining reads skipped, advisory_red forced false")
             self.overran = True
+            self.failed = True
             return _DEPSCAN_FAILED
         try:
             return gh("api", *extra, path)
         except Exception as e:  # noqa: BLE001 — a failed read must never break the preflight
-            self.reasons.append(f"develop dependency scan: gh api {path} failed: {str(e)[:300]}")
+            self.fail(f"develop dependency scan: gh api {path} failed: {str(e)[:300]}")
             return _DEPSCAN_FAILED
 
     def newest_run(self, workflow):
@@ -5771,7 +5795,7 @@ class _DepscanReader:
         if data is _DEPSCAN_FAILED:
             return _DEPSCAN_FAILED
         if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
-            self.reasons.append(f"develop dependency scan: gh api {path} gave no run list")
+            self.fail(f"develop dependency scan: gh api {path} gave no run list")
             return _DEPSCAN_FAILED
         runs = [r for r in data["workflow_runs"]
                 if isinstance(r, dict) and r.get("event") in DEPSCAN_RUN_EVENTS
@@ -5788,7 +5812,7 @@ class _DepscanReader:
         if isinstance(data, dict) and isinstance(data.get("jobs"), list):
             return {j.get("name"): j for j in data["jobs"] if isinstance(j, dict)}
         if data is not _DEPSCAN_FAILED:
-            self.reasons.append(f"develop dependency scan: gh api {path} gave no job list")
+            self.fail(f"develop dependency scan: gh api {path} gave no job list")
         return None
 
     def job_log(self, job_id):
@@ -5797,16 +5821,17 @@ class _DepscanReader:
         passed; a gh too old to know that flag does not filter, so it is
         retried without it."""
         path = f"repos/{REPO}/actions/jobs/{job_id}/logs"
-        mark = len(self.reasons)
+        mark, failed = len(self.reasons), self.failed
         text = self.get(path, "--allow-escape-sequences")
         if text is _DEPSCAN_FAILED and len(self.reasons) > mark and "unknown flag" in self.reasons[-1]:
             del self.reasons[mark:]
+            self.failed = failed
             text = self.get(path)
         if text is _DEPSCAN_FAILED:
             return None
         if not isinstance(text, str) or not text:
             # gh parses a log that happens to be JSON; such a log is not a scan log.
-            self.reasons.append(f"develop dependency scan: gh api {path} gave no log text")
+            self.fail(f"develop dependency scan: gh api {path} gave no log text")
             return None
         return text
 
@@ -5823,7 +5848,7 @@ class _DepscanReader:
                 break
             if not isinstance(data, list):
                 if data is not _DEPSCAN_FAILED:
-                    self.reasons.append(f"develop dependency scan: gh api {path} gave no alert list")
+                    self.fail(f"develop dependency scan: gh api {path} gave no alert list")
                 return None
             for alert in data:
                 adv = trivy_alert_advisory(alert) if isinstance(alert, dict) else None
@@ -5837,7 +5862,7 @@ class _DepscanReader:
             if len(data) < 100:
                 break
         else:
-            self.reasons.append(
+            self.note(
                 f"develop dependency scan: more than {DEPSCAN_ALERT_MAX_PAGES} pages of Trivy alerts; "
                 "advisories list is incomplete")
         for entry in by_key.values():
@@ -5845,11 +5870,23 @@ class _DepscanReader:
         return by_key
 
 
-def develop_dependency_scan(degraded_reasons):
+def _depscan_job_line(entry, detail):
+    """The degraded_reasons line of a job with verdict infrastructure or no_run."""
+    return (f"develop dependency scan: {entry['workflow']} job '{entry['job']}' run "
+            f"{entry['run_id'] if entry['run_id'] is not None else 'none'}: "
+            f"{entry['verdict']} ({detail})")
+
+
+def develop_dependency_scan(degraded_reasons, state=None):
     """The `develop_dependency_scan` key: whether the newest scheduled
     dependency scans of develop are red on an advisory, and which advisories.
     Never raises; every failed REST read adds a degraded_reasons line and
-    never sets advisory_red."""
+    never sets advisory_red.
+
+    `state`, when given, receives what the cache file needs: `failed` (a REST
+    read failed, was skipped or gave the wrong shape), `details` (the detail
+    of each job's degraded_reasons line, in `jobs` order) and `notes` (the
+    other lines of the pass, which are not read failures)."""
     rd = _DepscanReader(degraded_reasons)
     jobs_out = []
     nancy_pairs = []
@@ -5899,25 +5936,25 @@ def develop_dependency_scan(degraded_reasons):
         if verdict != entry["verdict"] and verdict == "infrastructure":
             entry["detail"] = "Trivy findings not confirmed: code-scanning alerts not read"
         entry["verdict"] = verdict
+    details = []
     for entry in jobs_out:
         detail = entry.pop("detail", "")
+        details.append(detail)
         if entry["verdict"] in ("infrastructure", "no_run"):
-            degraded_reasons.append(
-                f"develop dependency scan: {entry['workflow']} job '{entry['job']}' run "
-                f"{entry['run_id'] if entry['run_id'] is not None else 'none'}: "
-                f"{entry['verdict']} ({detail})")
+            degraded_reasons.append(_depscan_job_line(entry, detail))
 
     advisories = advisories or {}
     unique_pairs = list(dict.fromkeys(nancy_pairs))
     if len(unique_pairs) > DEPSCAN_NANCY_MAX_PAIRS:
-        degraded_reasons.append(
-            f"develop dependency scan: {len(unique_pairs)} Nancy advisories, list cut to "
-            f"{DEPSCAN_NANCY_MAX_PAIRS}")
+        rd.note(f"develop dependency scan: {len(unique_pairs)} Nancy advisories, list cut to "
+                f"{DEPSCAN_NANCY_MAX_PAIRS}")
         unique_pairs = unique_pairs[:DEPSCAN_NANCY_MAX_PAIRS]
     for module, version in unique_pairs:
         advisories.setdefault((None, module, version), {
             "id": None, "package": module, "installed": version, "fixed": None,
             "severity": None, "categories": ["nancy"]})
+    if state is not None:
+        state.update(failed=rd.failed, details=details, notes=list(rd.notes))
     return {
         "jobs": jobs_out,
         "advisory_red": (not rd.overran) and any(e["verdict"] == "findings" for e in jobs_out),
@@ -5925,13 +5962,92 @@ def develop_dependency_scan(degraded_reasons):
     }
 
 
-def apply_develop_dependency_scan(out, degraded_reasons):
-    """Set out["develop_dependency_scan"]; never raises."""
+# The cache of the scan reads (founder decision A, 2026-12-16): the scans run
+# once a day, so the preflight reads them at most once an hour and orc may see
+# a red scan up to 60 minutes late.
+DEPSCAN_CACHE_FILE_NAME = "develop-dependency-scan.json"
+DEPSCAN_CACHE_MAX_AGE_S = 3600
+_DEPSCAN_TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _depscan_utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _depscan_cache_path():
+    return cache_dir() / DEPSCAN_CACHE_FILE_NAME
+
+
+def _depscan_read_cache():
+    """The cached pass `{key, details, notes}` when the cache file parses and
+    its `read_at` is less than DEPSCAN_CACHE_MAX_AGE_S ago (a `read_at` in the
+    future is stale); else None (a missing, unparsable or stale file)."""
     try:
-        out["develop_dependency_scan"] = develop_dependency_scan(degraded_reasons)
+        data = json.loads(_depscan_cache_path().read_text(encoding="utf-8"))
+        read_at = datetime.strptime(data["read_at"], _DEPSCAN_TIME_FMT).replace(tzinfo=timezone.utc)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    age = (_depscan_utcnow() - read_at).total_seconds()
+    if not 0 <= age < DEPSCAN_CACHE_MAX_AGE_S:
+        return None
+    jobs, advisories = data.get("jobs"), data.get("advisories")
+    if (not isinstance(jobs, list) or not isinstance(advisories, list)
+            or not isinstance(data.get("advisory_red"), bool)
+            or not all(isinstance(j, dict) and {"workflow", "job", "run_id", "verdict"} <= set(j)
+                       for j in jobs)):
+        return None
+    details = data.get("job_details")
+    if not isinstance(details, list) or len(details) != len(jobs):
+        details = ["cached"] * len(jobs)
+    notes = [n for n in (data.get("notes") or []) if isinstance(n, str)]
+    key = {"jobs": jobs, "advisory_red": data["advisory_red"], "advisories": advisories,
+           "read_at": data["read_at"]}
+    return {"key": key, "details": [str(d) for d in details], "notes": notes}
+
+
+def _depscan_write_cache(key, details, notes, degraded_reasons):
+    """Write one pass to the cache file (atomic replace). A failed write adds
+    a degraded_reasons line."""
+    path = _depscan_cache_path()
+    data = {"read_at": key["read_at"], "jobs": key["jobs"], "advisory_red": key["advisory_red"],
+            "advisories": key["advisories"], "job_details": details, "notes": notes}
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except OSError as e:
+        degraded_reasons.append(f"develop dependency scan: cache file not written: {str(e)[:200]}")
+
+
+def apply_develop_dependency_scan(out, degraded_reasons):
+    """Set out["develop_dependency_scan"]; never raises.
+
+    A fresh cache file is reused with no scan gh call; the degraded_reasons
+    lines of its infrastructure and no_run jobs are rebuilt from it. Otherwise
+    the scans are read, and the pass is written to the cache file only when no
+    REST read failed."""
+    try:
+        cached = _depscan_read_cache()
+        if cached is not None:
+            key = dict(cached["key"], from_cache=True)
+            degraded_reasons.extend(cached["notes"])
+            for entry, detail in zip(key["jobs"], cached["details"]):
+                if entry.get("verdict") in ("infrastructure", "no_run"):
+                    degraded_reasons.append(_depscan_job_line(entry, detail))
+            out["develop_dependency_scan"] = key
+            return
+        read_at = _depscan_utcnow().strftime(_DEPSCAN_TIME_FMT)
+        state = {}
+        key = develop_dependency_scan(degraded_reasons, state)
+        key.update(read_at=read_at, from_cache=False)
+        out["develop_dependency_scan"] = key
+        if state.get("failed") is False:
+            _depscan_write_cache(key, state["details"], state["notes"], degraded_reasons)
     except Exception as e:  # noqa: BLE001 — the preflight must still finish
         degraded_reasons.append(f"develop dependency scan failed: {str(e)[:300]}")
-        out["develop_dependency_scan"] = {"jobs": [], "advisory_red": False, "advisories": []}
+        out["develop_dependency_scan"] = {"jobs": [], "advisory_red": False, "advisories": [],
+                                          "read_at": None, "from_cache": False}
 
 
 def main():
@@ -6033,7 +6149,8 @@ def main():
         except Exception as e:  # apply_develop_dependency_scan does not raise; belt and braces
             depscan_reasons.append(f"develop dependency scan failed: {e}")
         out["develop_dependency_scan"] = depscan_out.get(
-            "develop_dependency_scan", {"jobs": [], "advisory_red": False, "advisories": []})
+            "develop_dependency_scan", {"jobs": [], "advisory_red": False, "advisories": [],
+                                        "read_at": None, "from_cache": False})
         degraded_reasons.extend(depscan_reasons)
 
     # Auto-close project items whose linked PRs have been merged (done-on-merge).

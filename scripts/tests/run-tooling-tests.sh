@@ -1775,15 +1775,19 @@ test_create_clone_item() {
     rm -rf "$tmp_dir"
 }
 
-test_preflight_gh_call_budget() {
-    log_test "Testing po-cycle-preflight.py: ≤3 direct gh invocations per cycle (Issue #1581)..."
-
+# One preflight gh-call-budget case: $1 is `fresh_cache` (a scan cache file
+# read a minute ago: the #1581 budget of 3) or `scan_refresh` (no scan cache,
+# a green develop: the scan reads add exactly their 4 calls, then a second
+# preflight reuses the cache file). Prints the case's output; its exit code is
+# the case's result.
+_preflight_gh_call_budget_case() {
+    local mode="$1"
     local preflight_script
     preflight_script="${REPO_ROOT_W}/.claude/tooling/scripts/po-cycle-preflight.py"
 
     if [[ ! -f "$preflight_script" ]]; then
-        log_fail "po-cycle-preflight.py: not found at $preflight_script"
-        return
+        echo "po-cycle-preflight.py: not found at $preflight_script"
+        return 1
     fi
 
     local tmp_dir
@@ -1822,60 +1826,113 @@ MOCKEOF
     local tmp_py
     tmp_py=$(mktemp)
     cat > "$tmp_py" << PYEOF
-import os, sys, importlib.util
+import os, sys, json, time, importlib.util
 os.environ['CFGMS_TEST_PROJECT_QUEUE'] = '${mock_pq}'
+# The develop dependency-scan cache (cfgms-tooling #165) lives in the temp dir.
+os.environ['PO_CACHE_DIR'] = '${tmp_dir}/po-cache'
+MODE = '${mode}'
+SCAN_CACHE = os.path.join(os.environ['PO_CACHE_DIR'], 'develop-dependency-scan.json')
+REPO_PATH = 'repos/cfg-is/cfgms/'
+SCAN_WORKFLOWS = ('security-scan.yml', 'docker-security.yml', 'dependency-pin-check.yml')
 
-spec = importlib.util.spec_from_file_location('preflight', '${preflight_script}')
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
 
-# Stub the four gh entrypoints so no network call is made. Each stub records
-# the request via the real counter (incremented inside gh / gh_graphql_tolerant
-# before they return), so we measure call sites, not network requests.
-def fake_gh(*args, check=True):
-    mod._GH_CALL_COUNT += 1
-    a = list(args)
-    # gh api graphql query=...
-    if a[:2] == ['api', 'graphql']:
-        query = ''
-        for tok in a:
-            if tok.startswith('query='):
-                query = tok[len('query='):]
-        if 'mergeQueue' in query:
-            # pipeline_overview shape
+def load():
+    """A new preflight module: one module is one preflight process."""
+    spec = importlib.util.spec_from_file_location('preflight', '${preflight_script}')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Stub the four gh entrypoints so no network call is made. Each stub records
+    # the request via the real counter (incremented inside gh / gh_graphql_tolerant
+    # before they return), so we measure call sites, not network requests.
+    def fake_gh(*args, check=True):
+        mod._GH_CALL_COUNT += 1
+        a = list(args)
+        # gh api graphql query=...
+        if a[:2] == ['api', 'graphql']:
+            query = ''
+            for tok in a:
+                if tok.startswith('query='):
+                    query = tok[len('query='):]
+            if 'mergeQueue' in query:
+                # pipeline_overview shape
+                return {'data': {'repository': {
+                    'issues': {'nodes': []},
+                    'mergeQueue': {'entries': {'nodes': []}},
+                }, 'storyPRs': {'nodes': []}, 'bodyRefs': {'nodes': []}}}
+            return {'data': {'repository': {}}}
+        # The #165 REST paths, answered as a green develop: each scan
+        # workflow's newest schedule run succeeded, no open Trivy alert.
+        path = next((str(t) for t in a if str(t).startswith(REPO_PATH)), '')
+        for i, wf in enumerate(SCAN_WORKFLOWS):
+            if path.startswith(f'{REPO_PATH}actions/workflows/{wf}/runs?'):
+                return {'total_count': 1, 'workflow_runs': [{
+                    'id': 48000000000 + i, 'event': 'schedule', 'status': 'completed',
+                    'conclusion': 'success', 'head_branch': 'develop', 'head_sha': 'a' * 40,
+                    'created_at': '2026-12-16T03:00:00Z'}]}
+        if path.startswith(f'{REPO_PATH}actions/runs/') and '/jobs' in path:
+            return {'total_count': 0, 'jobs': []}
+        if path.startswith(f'{REPO_PATH}code-scanning/alerts?'):
+            return []
+        return None
+
+    def fake_tolerant(query):
+        mod._GH_CALL_COUNT += 1
+        # Aliased issues batch — return CLOSED state for #9002 so dep gating works.
+        if 'i9002' in query:
             return {'data': {'repository': {
-                'issues': {'nodes': []},
-                'mergeQueue': {'entries': {'nodes': []}},
-            }, 'storyPRs': {'nodes': []}, 'bodyRefs': {'nodes': []}}}
-        return {'data': {'repository': {}}}
-    return None
-
-def fake_tolerant(query):
-    mod._GH_CALL_COUNT += 1
-    # Aliased issues batch — return CLOSED state for #9002 so dep gating works.
-    if 'i9002' in query:
+                'i9002': {'number': 9002, 'title': 'dep', 'body': '', 'state': 'CLOSED', 'labels': {'nodes': []}},
+            }}}
+        # Aliased issues batch for story bodies
         return {'data': {'repository': {
-            'i9002': {'number': 9002, 'title': 'dep', 'body': '', 'state': 'CLOSED', 'labels': {'nodes': []}},
+            'i9001': {'number': 9001, 'title': 'ready', 'body': '## Dependencies\n#9002\n', 'state': 'OPEN', 'labels': {'nodes': []}},
+            'i9003': {'number': 9003, 'title': 'in-progress', 'body': '', 'state': 'OPEN', 'labels': {'nodes': []}},
         }}}
-    # Aliased issues batch for story bodies
-    return {'data': {'repository': {
-        'i9001': {'number': 9001, 'title': 'ready', 'body': '## Dependencies\n#9002\n', 'state': 'OPEN', 'labels': {'nodes': []}},
-        'i9003': {'number': 9003, 'title': 'in-progress', 'body': '', 'state': 'OPEN', 'labels': {'nodes': []}},
-    }}}
 
-mod.gh = fake_gh
-mod.gh_graphql_tolerant = fake_tolerant
+    mod.gh = fake_gh
+    mod.gh_graphql_tolerant = fake_tolerant
+    # Stub code_health_check so we don't run make + go build in the test.
+    mod.code_health_check = lambda: {'ok': True, 'skipped': True, 'skipped_reason': 'stub', 'develop_sha': None, 'checks': {}}
+    return mod
 
-# Stub code_health_check so we don't run make + go build in the test.
-mod.code_health_check = lambda: {'ok': True, 'skipped': True, 'skipped_reason': 'stub', 'develop_sha': None, 'checks': {}}
-# The develop dependency-scan REST reads (cfgms-tooling #165) are outside this
-# budget; test-preflight-dependency-scan.py covers them and their own budget.
-mod.apply_develop_dependency_scan = lambda out, reasons: None
 
-mod._GH_CALL_COUNT = 0
-data = mod.main()
-print(f'GH_CALL_COUNT={mod._GH_CALL_COUNT}')
-assert mod._GH_CALL_COUNT <= 3, f'gh call budget exceeded: {mod._GH_CALL_COUNT} > 3'
+def run():
+    mod = load()
+    mod._GH_CALL_COUNT = 0
+    data = mod.main()
+    return mod._GH_CALL_COUNT, data['develop_dependency_scan']
+
+
+BUDGET = 3          # Issue #1581
+SCAN_REFRESH = 4    # a green develop: 3 runs lists and 1 Trivy alerts page
+
+if MODE == 'fresh_cache':
+    # A scan cache file read a minute ago, every scan job green.
+    read_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
+    os.makedirs(os.environ['PO_CACHE_DIR'], exist_ok=True)
+    with open(SCAN_CACHE, 'w') as f:
+        json.dump({'read_at': read_at, 'advisory_red': False, 'advisories': [], 'jobs': [
+            {'workflow': wf, 'job': job, 'run_id': 1, 'head_sha': 'a' * 40, 'created_at': read_at,
+             'conclusion': 'success', 'verdict': 'green'}
+            for wf, job in (('security-scan.yml', 'trivy-scan (scan)'), ('security-scan.yml', 'nancy-scan'),
+                            ('docker-security.yml', 'Scan Controller Image'),
+                            ('docker-security.yml', 'Scan Steward Image'),
+                            ('dependency-pin-check.yml', 'Weekly Dependency CVE Scan'))]}, f)
+    count, scan = run()
+    print(f'GH_CALL_COUNT={count}')
+    assert scan.get('from_cache') is True, f'the fresh scan cache was not used: {scan}'
+    assert count <= BUDGET, f'gh call budget exceeded: {count} > {BUDGET}'
+else:
+    assert not os.path.exists(SCAN_CACHE)
+    count, scan = run()
+    print(f'GH_CALL_COUNT={count}')
+    assert scan.get('from_cache') is False, scan
+    assert count == BUDGET + SCAN_REFRESH, f'scan refresh: {count} gh calls, expected exactly {BUDGET} + {SCAN_REFRESH}'
+    assert os.path.exists(SCAN_CACHE), 'the scan refresh wrote no cache file'
+    count, scan = run()
+    print(f'GH_CALL_COUNT_SECOND={count}')
+    assert scan.get('from_cache') is True, scan
+    assert count == BUDGET, f'second run: {count} gh calls, expected exactly {BUDGET}'
 print('PASS')
 PYEOF
 
@@ -1886,9 +1943,17 @@ PYEOF
     printf '#!/bin/sh\n[ "$1" = info ] && echo "%s"\nexit 0\n' "$tmp_dir" > "${tmp_dir}/bin/docker"
     chmod +x "${tmp_dir}/bin/docker"
 
-    local output exit_code=0
-    output=$(PATH="${tmp_dir}/bin:${PATH}" python3 "$tmp_py" 2>&1) || exit_code=$?
+    local exit_code=0
+    PATH="${tmp_dir}/bin:${PATH}" python3 "$tmp_py" 2>&1 || exit_code=$?
     rm -f "$tmp_py"
+    return "$exit_code"
+}
+
+test_preflight_gh_call_budget() {
+    log_test "Testing po-cycle-preflight.py: ≤3 direct gh invocations per cycle with a fresh scan cache (Issue #1581)..."
+
+    local output exit_code=0
+    output=$(_preflight_gh_call_budget_case fresh_cache) || exit_code=$?
 
     if [[ $exit_code -eq 0 ]] && echo "$output" | grep -q "^PASS$"; then
         local count
@@ -1896,6 +1961,22 @@ PYEOF
         log_pass "preflight gh call budget: ${count} (≤3 enforced by AC #1581)"
     else
         log_fail "preflight gh call budget: exceeded or test crashed (exit $exit_code): $output"
+    fi
+}
+
+test_preflight_gh_call_budget_scan_refresh() {
+    log_test "Testing po-cycle-preflight.py: a scan refresh adds exactly 4 gh calls, the next cycle reuses the cache (cfgms-tooling #165)..."
+
+    local output exit_code=0
+    output=$(_preflight_gh_call_budget_case scan_refresh) || exit_code=$?
+
+    if [[ $exit_code -eq 0 ]] && echo "$output" | grep -q "^PASS$"; then
+        local first second
+        first=$(echo "$output" | grep -oE 'GH_CALL_COUNT=[0-9]+' | head -1)
+        second=$(echo "$output" | grep -oE 'GH_CALL_COUNT_SECOND=[0-9]+' | head -1)
+        log_pass "preflight gh call budget, scan refresh: ${first} (exactly 3 + 4), then ${second} (exactly 3)"
+    else
+        log_fail "preflight gh call budget, scan refresh: wrong count or test crashed (exit $exit_code): $output"
     fi
 }
 
@@ -3910,6 +3991,7 @@ TOOLING_TABLE=(
     "test_done_on_merge:claude-tooling"
     "test_preflight_forged_acceptance_review:claude-tooling"
     "test_preflight_gh_call_budget:claude-tooling"
+    "test_preflight_gh_call_budget_scan_refresh:claude-tooling"
     "test_dispatch_creds_gate:claude-tooling"
     "test_dispatch_image_gate_hermetic:claude-tooling"
     "test_preflight_acceptance_review_comment_match:claude-tooling"

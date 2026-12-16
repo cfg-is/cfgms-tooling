@@ -16,8 +16,12 @@ Every REST answer here is recorded (shapes from runs 48410301142 and
 Run: python3 scripts/tests/test-preflight-dependency-scan.py
 """
 import importlib.util
+import json
 import os
+import shutil
+import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
@@ -168,6 +172,7 @@ class FakeGh:
         self.alerts = alerts or []
         self.fail = fail or {}
         self.calls = []
+        self.argv = []  # every call's full argument list
         # A fake clock: each call takes `seconds_per_call` (the reader's deadline).
         self.now = 0.0
         self.seconds_per_call = seconds_per_call
@@ -175,6 +180,7 @@ class FakeGh:
     def __call__(self, *args, check=True):
         path = next(a for a in args if str(a).startswith("repos/"))
         self.calls.append(path)
+        self.argv.append(args)
         self.now += self.seconds_per_call
         for frag, ans in self.fail.items():
             if frag in path:
@@ -221,6 +227,33 @@ def _docker_jobs(**over):
 class DependencyScanTest(unittest.TestCase):
     def setUp(self):
         self.pf = _load_preflight()
+        # Each test has its own empty cache directory (cache_dir() honours it).
+        self.cache = tempfile.mkdtemp(prefix="pf-depscan-")
+        self._old_cache_env = os.environ.get("PO_CACHE_DIR")
+        os.environ["PO_CACHE_DIR"] = self.cache
+
+    def tearDown(self):
+        if self._old_cache_env is None:
+            os.environ.pop("PO_CACHE_DIR", None)
+        else:
+            os.environ["PO_CACHE_DIR"] = self._old_cache_env
+        shutil.rmtree(self.cache, ignore_errors=True)
+
+    def _cache_file(self):
+        return os.path.join(self.cache, "develop-dependency-scan.json")
+
+    def _spoil_cache(self):
+        with open(self._cache_file(), "w", encoding="utf-8") as f:
+            f.write("{not json")
+
+    def _set_read_at(self, minutes_ago):
+        """Set the cache file's read_at to `minutes_ago` (negative: ahead)."""
+        with open(self._cache_file(), encoding="utf-8") as f:
+            data = json.load(f)
+        at = datetime.now(timezone.utc) - timedelta(minutes=minutes_ago)
+        data["read_at"] = at.strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(self._cache_file(), "w", encoding="utf-8") as f:
+            json.dump(data, f)
 
     def _scan(self, fake):
         self.pf.gh = fake
@@ -408,7 +441,9 @@ class DependencyScanTest(unittest.TestCase):
         self.assertEqual(sum("/runs?" in c for c in fake.calls), 3)
         self.assertEqual(sum("code-scanning/alerts" in c for c in fake.calls), 1)
         # One red image scan: one jobs read (its run only) and one log read
-        # (the failed job only).
+        # (the failed job only). The first read wrote the cache file; without
+        # it this is a fresh read again.
+        os.remove(self._cache_file())
         ctrl = _job("Scan Controller Image", "failure", failed=["Run Trivy vulnerability scanner"])
         fake = FakeGh(jobs={"docker-security.yml": _docker_jobs(**{"Scan Controller Image": ctrl})},
                       logs={ctrl["id"]: _trivy_image_log()})
@@ -508,6 +543,100 @@ class DependencyScanTest(unittest.TestCase):
              "develop_dependency_scan": {"jobs": [], "advisory_red": False, "advisories": []}},
             "/nonexistent/preflight.json")
         self.assertEqual(green["develop_dependency_scan"], {"advisory_red": False, "red_jobs": []})
+
+    # --- the cache: at most one read an hour (founder decision A, 2026-12-16) ---
+
+    def test_cache_reuse(self):
+        first, _ = self._scan(FakeGh())
+        self.assertIs(first["from_cache"], False)
+        self.assertTrue(first["read_at"])
+        self.assertTrue(os.path.exists(self._cache_file()))
+
+        # 10 minutes old: reused, no gh call at all.
+        self._set_read_at(10)
+        fake = FakeGh()
+        key, _ = self._scan(fake)
+        self.assertEqual(fake.calls, [])
+        self.assertIs(key["from_cache"], True)
+        self.assertEqual(key["jobs"], first["jobs"])
+        self.assertEqual(key["advisory_red"], first["advisory_red"])
+        self.assertEqual(key["advisories"], first["advisories"])
+
+        # 61 minutes old, a read_at in the future, and a file that is not
+        # JSON: each leads to a fresh read (3 run lists and 1 alerts page).
+        for label, spoil in (("61 min old", lambda: self._set_read_at(61)),
+                             ("future read_at", lambda: self._set_read_at(-5)),
+                             ("not JSON", self._spoil_cache)):
+            with self.subTest(label):
+                spoil()
+                fake = FakeGh()
+                key, _ = self._scan(fake)
+                self.assertEqual(len(fake.calls), 4, fake.calls)
+                self.assertIs(key["from_cache"], False)
+                with open(self._cache_file(), encoding="utf-8") as f:
+                    self.assertEqual(json.load(f)["read_at"], key["read_at"])
+
+        # A fresh read in which a REST call failed writes no cache file.
+        os.remove(self._cache_file())
+        fake = FakeGh(fail={"code-scanning/alerts": RuntimeError("gh api failed (rc=1): HTTP 502")})
+        key, degraded = self._scan(fake)
+        self.assertIs(key["from_cache"], False)
+        self.assertTrue(any("code-scanning/alerts" in d for d in degraded), degraded)
+        self.assertFalse(os.path.exists(self._cache_file()))
+        # ... and a run list that is not JSON does not either.
+        fake = FakeGh(fail={"workflows/docker-security.yml/runs": "<html>not json</html>"})
+        self._scan(fake)
+        self.assertFalse(os.path.exists(self._cache_file()))
+
+    def test_cache_reuse_keeps_degraded(self):
+        trivy = _job("trivy-scan (scan)", "failure", failed=["Run Trivy Scan"])
+        pr_run = _run(99, event="pull_request", created="2026-12-11T09:00:00Z")
+        fake = FakeGh(jobs={"security-scan.yml": _security_jobs(**{"trivy-scan (scan)": trivy})},
+                      runs={"docker-security.yml": [pr_run]})
+        key, degraded = self._scan(fake)
+        written = self._depscan_lines(degraded)
+        self.assertEqual(len(written), 3, written)  # 1 infrastructure + 2 no_run
+        self.assertIs(key["from_cache"], False)
+        self.assertTrue(os.path.exists(self._cache_file()))
+
+        def no_gh(*args, check=True):
+            raise AssertionError(f"a fresh cache makes no gh call: {args}")
+        self.pf.gh = no_gh
+        out, again = {}, []
+        self.pf.apply_develop_dependency_scan(out, again)
+        self.assertIs(out["develop_dependency_scan"]["from_cache"], True)
+        self.assertEqual(self._depscan_lines(again), written)
+        self.assertEqual(self._verdicts(out["develop_dependency_scan"])["trivy-scan (scan)"],
+                         "infrastructure")
+
+    def test_log_read_flags(self):
+        job = _job("nancy-scan", "failure", failed=["Run Nancy Scan"])
+        log = _nancy_findings_log()
+        # The recorded Nancy row colours the count with escape sequences.
+        self.assertIn(f"┃ {ESC}[1;31m2{ESC}[0m", log)
+        fake = FakeGh(jobs={"security-scan.yml": _security_jobs(**{"nancy-scan": job})},
+                      logs={job["id"]: log})
+
+        def gh_like(*args, check=True):
+            # gh api refuses a log with escape sequences (exit 1) unless it is
+            # given --allow-escape-sequences.
+            if str(args[-1]).endswith("/logs") and "--allow-escape-sequences" not in args:
+                raise RuntimeError("gh api failed (rc=1): response contains terminal escape sequences")
+            return fake(*args, check=check)
+        self.pf._depscan_now = lambda: fake.now
+        self.pf.gh = gh_like
+        out, degraded = {}, []
+        self.pf.apply_develop_dependency_scan(out, degraded)
+        key = out["develop_dependency_scan"]
+        log_reads = [a for a in fake.argv if str(a[-1]).endswith("/logs")]
+        self.assertEqual(len(log_reads), 1, fake.argv)
+        self.assertIn("--allow-escape-sequences", log_reads[0])
+        self.assertEqual(self._verdicts(key)["nancy-scan"], "findings")
+        self.assertIs(key["advisory_red"], True)
+        self.assertEqual(self._depscan_lines(degraded), [])
+        # The row is matched with escape sequences around the count.
+        self.assertEqual(self.pf.classify_dependency_scan_job("nancy-scan", job, _nancy_table(2)),
+                         "findings")
 
 
 if __name__ == "__main__":
