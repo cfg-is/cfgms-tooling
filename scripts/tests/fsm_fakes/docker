@@ -38,9 +38,14 @@ STATE.mkdir(parents=True, exist_ok=True)
 
 
 def log(rec):
+    """One os.write of the whole line on an O_APPEND descriptor: a reader or
+    another fake never sees part of a record (cfgms-tooling #189)."""
     if LOG:
-        with open(LOG, "a") as fh:
-            fh.write(json.dumps(rec) + "\n")
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, (json.dumps(rec) + "\n").encode())
+        finally:
+            os.close(fd)
 
 
 def load(name, default):
