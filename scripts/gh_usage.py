@@ -335,18 +335,26 @@ def cmd_report(argv):
               else "budget used: one snapshot in window, no interval to measure")
         print("other callers (estimate): unknown (needs two snapshots in window)")
         return 0
+    # The budget is measured from the first to the last snapshot, so only the
+    # host commands in that span are set against it: a command at or before
+    # the first snapshot is in its `used` already, one after the last in none.
+    first, last = snaps[0]["_ts"], snaps[-1]["_ts"]
+    span_host = sum(1 for c in calls
+                    if first < c["_ts"] <= last and c.get("kind") not in ("rate_limit", "local"))
     used = budget_used(snaps)
     lower = any(lb for _, lb in used.values())
-    print(f"budget used ({len(snaps)} snapshots):")
+    print(f"snapshot span: {_ts(first)} .. {_ts(last)}")
+    print(f"budget used over the span ({len(snaps)} snapshots):")
     for k in RESOURCES:
         n, lb = used[k]
-        print(f"  {k}: {n}" + (" (lower bound: the window spans a reset)" if lb else ""))
+        print(f"  {k}: {n}" + (" (lower bound: the span crosses a reset)" if lb else ""))
+    print(f"host-logged commands in the span: {span_host}")
     total = sum(n for n, _ in used.values())
-    other = total - host
+    other = total - span_host
     print(f"other callers (estimate): {other}"
-          + (" (lower bound: the window spans a reset)" if lower else "")
-          + " = budget used - host-logged commands; containers, interactive sessions and"
-            " unlisted scripts")
+          + (" (lower bound: the span crosses a reset)" if lower else "")
+          + " = budget used - host-logged commands in the span; containers, interactive"
+            " sessions and unlisted scripts")
     return 0
 
 

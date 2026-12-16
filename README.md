@@ -949,7 +949,11 @@ tool.
 - **The shim** runs the next `gh` on `PATH` with stdin and stdout passed
   straight through (never read) and copies stderr through as it arrives,
   keeping only its last 4 KiB to classify a rate-limit failure. The caller
-  gets gh's exact bytes and exit status. SIGTERM, SIGINT and SIGHUP are
+  gets gh's exact bytes on each stream and its exit status; when a caller
+  merges the two streams (`2>&1`), their order can differ from a direct
+  call. The shim waits for `gh` to exit, then reads what is left on stderr
+  for at most about 1 s, so a child of `gh` that keeps stderr open does not
+  hold the caller. SIGTERM, SIGINT and SIGHUP are
   forwarded, and on Linux `gh` gets SIGTERM when the shim dies. A log write
   that fails changes nothing.
 - **Log directory**:
@@ -971,14 +975,18 @@ tool.
 - **Report.** `pipeline-helper.sh gh-usage report [--since <N>m|<N>h]`
   (default `1h`) prints the commands per tool and per root, the rate-limit
   failures per tool, the host-logged commands (all except kinds `rate_limit`
-  and `local`), the budget used per resource (the sum of increases of `used`
-  between snapshots with the same `reset`; across a reset the later `used`
-  counts and the total is marked a lower bound) and **other callers
-  (estimate)** = core used + graphql used − host-logged commands. That one
-  number is everything else on the login (containers, interactive sessions,
-  unlisted scripts); it is an estimate, printed unclamped: a negative value
-  means host commands cost more than one point each. With fewer than two
-  snapshots in the window it reports no budget.
+  and `local`), the snapshot span (the first and the last snapshot in the
+  window), the budget used per resource over that span (the sum of increases
+  of `used` between snapshots with the same `reset`; across a reset the later
+  `used` counts and the total is marked a lower bound) and **other callers
+  (estimate)** = core used + graphql used − the host-logged commands in the
+  same span (after the first snapshot, up to the last). That one number is
+  everything else on the login (containers, interactive sessions, unlisted
+  scripts); it is an estimate, printed unclamped: a negative value means host
+  commands cost less than one point each on average (commands that use no
+  budget, such as local or config commands, calls refused while rate-limited,
+  or calls that never reached the API). With fewer than two snapshots in the
+  window it reports no budget.
 - **Tests.** `run-tooling-tests.sh` exports `CFGMS_GH_USAGE_DIR` to a temp
   dir, so a tooling run leaves the host log unchanged;
   `CFGMS_GH_USAGE_CONTAINER_FILES` (colon-separated paths) replaces the two

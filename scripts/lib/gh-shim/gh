@@ -8,7 +8,10 @@ and appends one line to the host usage log (scripts/gh_usage.py).
   - stdin and stdout are inherited, never read: `gh auth token` output does
     not pass through here.
   - stderr is copied to this process's stderr as it arrives; only its last
-    4 KiB is kept, to classify a rate-limit failure.
+    4 KiB is kept, to classify a rate-limit failure. After gh exits the rest
+    is read for at most DRAIN_SECS, so a child of gh that keeps stderr open
+    does not hold the caller. Bytes are exact per stream; under 2>&1 the
+    order of the two streams can differ from a direct call.
   - the exit status is gh's own (a gh killed by a signal kills the shim with
     the same signal).
   - SIGTERM, SIGINT and SIGHUP are forwarded to gh; on Linux gh gets SIGTERM
@@ -17,11 +20,17 @@ and appends one line to the host usage log (scripts/gh_usage.py).
 """
 
 import os
+import select
 import signal
 import subprocess
 import sys
+import time
 
 TAIL_BYTES = 4096
+# After gh exits, how long the shim still reads stderr (a child of gh may
+# hold it open), and how often it checks whether gh has exited meanwhile.
+DRAIN_SECS = 1.0
+POLL_SECS = 0.05
 DEPTH_VAR = "CFGMS_GH_SHIM_DEPTH"
 MAX_DEPTH = 3
 # Every copy of this shim carries this line. A second copy on PATH (an FSM
@@ -119,9 +128,29 @@ def main():
         return 126 if isinstance(e, PermissionError) else 127
     child["p"] = p
 
+    # Copy stderr while gh runs. Once gh has exited, read what is left for at
+    # most DRAIN_SECS: a child of gh that keeps stderr open must not hold the
+    # caller until it exits.
     tail = b""
     fd = p.stderr.fileno()
+    deadline = None
     while True:
+        if deadline is None and p.poll() is not None:
+            deadline = time.monotonic() + DRAIN_SECS
+        if deadline is None:
+            wait = POLL_SECS
+        else:
+            wait = deadline - time.monotonic()
+            if wait <= 0:
+                break
+        try:
+            ready, _, _ = select.select([fd], [], [], wait)
+        except InterruptedError:
+            continue
+        except (OSError, ValueError):
+            break
+        if not ready:
+            continue
         try:
             chunk = os.read(fd, 65536)
         except InterruptedError:

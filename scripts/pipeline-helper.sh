@@ -164,7 +164,7 @@ GitHub API usage (host log; README "GitHub API usage log"):
                                                  (default --since 1h)
 
 Secret check:
-  secret-check                                 Check text on stdin against the strict credential shapes
+  secret-check                                   Check text on stdin against the strict credential shapes
                                                  (STRICT_SECRET_RULES); SECRET_RULE:<name> (rc1),
                                                  SECRET_CLEAN (rc0), SECRET_CHECK_FAILED:<why> (rc2)
 USAGE

@@ -247,7 +247,9 @@ put(d, "snapshots", 120, S(1, 100, 1, 200))               # outside the window
 put(d, "snapshots", 55, S(10, 100, 100, 200))
 put(d, "snapshots", 35, S(15, 100, 130, 200))
 put(d, "snapshots", 5, S(4, 101, 150, 200))               # core reset: lower bound
+put(d2, "calls", 58, C("alpha", "graphql"))              # in the window, before the span
 put(d2, "calls", 20, C("alpha", "graphql"))
+put(d2, "calls", 2, C("alpha", "rest"))                   # in the window, after the span
 put(d2, "snapshots", 50, S(10, 100, 100, 200))
 put(d2, "snapshots", 5, S(12, 100, 103, 200))
 PY
@@ -266,7 +268,10 @@ PY
   check "test_snapshot_and_report: other callers (estimate) = 59 used - 3 host commands" $? "${out}"
   out="$(CFGMS_GH_USAGE_DIR="$f2" PATH="${FAKE_PATH}" bash "${SCRIPTS}/pipeline-helper.sh" gh-usage report --since 1h 2>&1)"
   [[ "${out}" == *"other callers (estimate): 4 = "* && "${out}" != *"lower bound"* ]]
-  check "test_snapshot_and_report: a window with no reset is exact (5 used - 1)" $? "${out}"
+  check "test_snapshot_and_report: a window with no reset is exact (5 used - 1 in the span)" $? "${out}"
+  [[ "${out}" == *"host-logged commands (excluding rate_limit and local): 3"* \
+     && "${out}" == *"host-logged commands in the span: 1"* && "${out}" == *"snapshot span: "*" .. "* ]]
+  check "test_snapshot_and_report: calls before the first and after the last snapshot are left out of the estimate" $? "${out}"
   out="$(CFGMS_GH_USAGE_DIR="${TMP}/t-empty" PATH="${FAKE_PATH}" bash "${SCRIPTS}/pipeline-helper.sh" gh-usage report 2>&1)"
   [[ "${out}" == *"no snapshots in window"* ]]; check "test_snapshot_and_report: no snapshots in window" $? "${out}"
   rc=0; CFGMS_GH_USAGE_DIR="$f" bash "${SCRIPTS}/pipeline-helper.sh" gh-usage report --since 5d >/dev/null 2>&1 || rc=$?
@@ -329,6 +334,41 @@ EOF
   [[ "$(cat "${TMP}/sig.got" 2>/dev/null)" == "term" ]]
   check "test_shim_finds_real_gh_and_forwards_signals: SIGTERM is forwarded to gh" $?
   check_eq "test_shim_finds_real_gh_and_forwards_signals: the shim exits with gh's status" "${rc}" "143"
+  # A gh that is really killed by SIGTERM (no trap): the caller sees the same
+  # death by signal through the shim as from gh itself (Python reports -15
+  # for a signal death, 143 for an exit with that code).
+  mkdir -p "${TMP}/killbin"
+  printf '#!/usr/bin/env bash\nkill -TERM $$\nsleep 5\n' > "${TMP}/killbin/gh"
+  chmod +x "${TMP}/killbin/gh"
+  local codes
+  codes="$(CFGMS_GH_USAGE_DIR="${TMP}/t-killed" python3 -c '
+import os, subprocess, sys
+fake, shim = sys.argv[1], sys.argv[2]
+direct = subprocess.run([os.path.join(fake, "gh"), "pr", "view", "1"]).returncode
+env = dict(os.environ, PATH=shim + os.pathsep + fake + os.pathsep + os.environ["PATH"])
+shimmed = subprocess.run([os.path.join(shim, "gh"), "pr", "view", "1"], env=env).returncode
+print(direct, shimmed)' "${TMP}/killbin" "${SHIM_DIR}")"
+  check_eq "test_shim_finds_real_gh_and_forwards_signals: gh killed by SIGTERM, the caller sees the same signal death" "${codes}" "-15 -15"
+  check_eq "test_shim_finds_real_gh_and_forwards_signals: a signal death is logged as exit 143" \
+    "$(field "${TMP}/t-killed" '[x["exit"] for x in r]')" "[143]"
+}
+
+test_shim_does_not_wait_for_held_stderr() {
+  # gh exits at once but leaves a child that holds stderr open for 3 s: the
+  # shim waits for gh, reads what is left for at most about 1 s, and returns.
+  mkdir -p "${TMP}/holdbin"
+  printf '#!/usr/bin/env bash\nprintf "early\\n" >&2\n( sleep 3 ) >/dev/null &\nexit 0\n' > "${TMP}/holdbin/gh"
+  chmod +x "${TMP}/holdbin/gh"
+  local t0 t1 rc=0
+  t0="$(date +%s%N)"
+  PATH="${SHIM_DIR}:${TMP}/holdbin:${PATH}" CFGMS_GH_USAGE_DIR="${TMP}/t-hold" \
+    "${SHIM_DIR}/gh" pr view 1 >/dev/null 2>"${TMP}/hold.err" || rc=$?
+  t1="$(date +%s%N)"
+  local ms=$(( (t1 - t0) / 1000000 ))
+  [[ "${rc}" -eq 0 && "${ms}" -lt 1500 ]]
+  check "test_shim_does_not_wait_for_held_stderr: returns within 1.5 s (took ${ms} ms, exit ${rc})" $?
+  check_eq "test_shim_does_not_wait_for_held_stderr: stderr written before the exit is copied" "$(cat "${TMP}/hold.err")" "early"
+  check_eq "test_shim_does_not_wait_for_held_stderr: the command is logged" "$(calls "${TMP}/t-hold" | wc -l | tr -d ' ')" "1"
 }
 
 # A failed check must not stop the suite: each check records its own result.
@@ -343,6 +383,7 @@ test_snapshot_and_report
 test_failed_log_write_changes_nothing
 test_second_shim_copy_is_skipped
 test_shim_finds_real_gh_and_forwards_signals
+test_shim_does_not_wait_for_held_stderr
 
 echo "------------------------------------"
 printf 'ran %d, failed %d\n' "${ran}" "${fail}"
