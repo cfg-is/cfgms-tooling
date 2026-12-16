@@ -3001,14 +3001,16 @@ parallel_suite_secs() {
     [[ "$secs" =~ ^[0-9]+$ ]] && printf '%s' "$secs" || printf '?'
 }
 
-# parallel_suite_kill_tree <pid>: SIGTERM, then SIGKILL, to <pid> and every
-# process under it (found by parent PID, never by name).
+# parallel_suite_kill_tree <pid>: SIGKILL to <pid> and every process under it
+# (found by parent PID, never by name). Each process is stopped (SIGSTOP)
+# before its children are listed, so it cannot fork a new child that the walk
+# misses.
 parallel_suite_kill_tree() {
     local pid="$1" child
+    kill -STOP "$pid" 2>/dev/null || true
     for child in $(pgrep -P "$pid" 2>/dev/null || true); do
         parallel_suite_kill_tree "$child"
     done
-    kill -TERM "$pid" 2>/dev/null || true
     kill -KILL "$pid" 2>/dev/null || true
 }
 
@@ -3023,7 +3025,13 @@ parallel_suite_on_stop() {
         [[ "$start" =~ ^[0-9]+$ ]] || start=$now
         echo "still running at stop: ${suite##*/} ($((now - start))s)"
     done
-    for pid in "${PARALLEL_STOP_PIDS[@]}"; do
+    # Only a suite with no <i>.rc, whose recorded PID is still a child of
+    # this shell: a PID from a finished suite may now belong to another
+    # program, which must never be killed.
+    for i in "${!PARALLEL_STOP_PIDS[@]}"; do
+        pid=${PARALLEL_STOP_PIDS[$i]}
+        [[ -f "$PARALLEL_STOP_TMPDIR/$i.rc" ]] && continue
+        [[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$BASHPID" ]] || continue
         parallel_suite_kill_tree "$pid"
     done
     [[ -n "$PARALLEL_STOP_TMPDIR" ]] && rm -rf "$PARALLEL_STOP_TMPDIR"
@@ -3126,7 +3134,7 @@ test_claude_pipeline_suites() {
             # sees either no file or a complete one — never a truncated one.
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
-        PARALLEL_STOP_PIDS+=("$!")
+        PARALLEL_STOP_PIDS[i]=$!
         if (( i % parallel == 0 )); then
             wait
         fi
@@ -3256,7 +3264,7 @@ run_devcontainer_suites() {
             # Write-then-rename: see test_claude_pipeline_suites above for why.
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
-        PARALLEL_STOP_PIDS+=("$!")
+        PARALLEL_STOP_PIDS[i]=$!
         if (( i % parallel == 0 )); then
             wait
         fi
@@ -3412,7 +3420,9 @@ FIXTURE
         [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
         return
     fi
-    if [[ -z "$sleeper" ]] || kill -0 "$sleeper" 2>/dev/null; then
+    # A zombie (state Z) has exited; only a live process fails the test.
+    if [[ -z "$sleeper" ]] || { kill -0 "$sleeper" 2>/dev/null \
+            && [[ "$(awk '{print $3}' "/proc/$sleeper/stat" 2>/dev/null)" != "Z" ]]; }; then
         [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
         log_fail "the running suite's process (${sleeper:-no pid}) was not stopped"
         return
