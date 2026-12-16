@@ -58,19 +58,21 @@ export MOCK_LEASE_STATUS="HELD:epic-900:mock-host:exp=9999999999:expired=false"
 REASON="Slice PR 6883 conflicts with develop and the founder holds it, so the run cannot move."
 
 # The stand-in supervisor: it holds the run lock and writes its pid into it.
-# CFGMS_TEST_DEAF=1: it ignores SIGTERM (a signal lost in the old loop).
+# CFGMS_TEST_DEAF=1: it ignores SIGTERM (a signal lost in the old loop) and
+# exits by itself after 10 s, so it does not outlive the suite.
 mkdir -p "$TMP/tool/scripts/fsm"
 cat > "$TMP/tool/scripts/fsm/supervisor.py" <<'PY'
 import fcntl, os, signal, sys, time
 # supervisor.py resume <run_id> <lock> <ready>
-if os.environ.get("CFGMS_TEST_DEAF"):
+deaf = bool(os.environ.get("CFGMS_TEST_DEAF"))
+if deaf:
     signal.signal(signal.SIGTERM, signal.SIG_IGN)
 fd = os.open(sys.argv[3], os.O_RDWR | os.O_CREAT, 0o600)
 fcntl.flock(fd, fcntl.LOCK_EX)
 os.ftruncate(fd, 0)
 os.write(fd, f"{os.getpid()}\n".encode())
 open(sys.argv[4], "w").close()
-time.sleep(300)
+time.sleep(10 if deaf else 300)
 PY
 
 # A stand-in `supervisor.py abandon <run> --reason R`: records its argv and
@@ -124,7 +126,7 @@ PY
         cp "$sup" "$d/tooling/.claude/tooling/scripts/fsm/supervisor.py"
         sup="$d/tooling/.claude/tooling/scripts/fsm/supervisor.py"
       fi
-      python3 "$sup" resume "$1" "$d/lock" "$d/holder.ready" &
+      python3 "$sup" resume "$1" "$d/lock" "$d/holder.ready" >/dev/null 2>&1 &
       HOLDER_PIDS+=("$!")
       echo "$!" > "$d/holder.pid"
       for _ in $(seq 1 100); do [[ -e "$d/holder.ready" ]] && break; sleep 0.1; done
@@ -248,7 +250,7 @@ make_run epic-905-live epic live epic-900 old
 d905="$TMP/runs/epic-905-live"
 kill "$(cat "$d905/holder.pid")"
 wait "$(cat "$d905/holder.pid")" 2>/dev/null || true
-python3 - "$d905/lock" "$d905/holder2.ready" <<'PY' &
+python3 - "$d905/lock" "$d905/holder2.ready" <<'PY' >/dev/null 2>&1 &
 import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR)
 fcntl.flock(fd, fcntl.LOCK_EX)
@@ -269,7 +271,7 @@ d906="$TMP/runs/epic-906-live"
 kill "$(cat "$d906/holder.pid")"
 wait "$(cat "$d906/holder.pid")" 2>/dev/null || true
 other_sup=$(cat "$TMP/runs/epic-900-live/holder.pid")
-python3 - "$d906/lock" "$d906/holder2.ready" "$other_sup" <<'PY' &
+python3 - "$d906/lock" "$d906/holder2.ready" "$other_sup" <<'PY' >/dev/null 2>&1 &
 import fcntl, os, sys, time
 fd = os.open(sys.argv[1], os.O_RDWR)
 fcntl.flock(fd, fcntl.LOCK_EX)
@@ -301,10 +303,17 @@ check "signalled, abandon failed" "$(printf '%s' "$out" | sed -n '2,3p')" \
 check "the item is set Blocked anyway" "$(cat "$TMP/runs/project-queue-calls")" "update-field PVTI_900 status Blocked"
 rc=0
 out="$(bash "$PO_ACT" stop-run epic-908-live 2>&1)" || rc=$?
-check "the crashed old run is abandoned again, with no new reason" "$out" \
+check "the crashed old run is abandoned again (no reason needed: the request has it)" "$out" \
   "$(printf 'FSM_ABANDONED:epic-908-live:stopped_by_orc:lease=released\nFSM_STOPPED:epic-908-live:abandoned')"
 check "exits 0" "$rc" "0"
 refused "a crashed run with no request" "epic-900-crashed" "not_live:crashed" epic-900-crashed --reason "$REASON"
+make_run epic-909-live epic live epic-900 old
+kill "$(cat "$TMP/runs/epic-909-live/holder.pid")"
+wait "$(cat "$TMP/runs/epic-909-live/holder.pid")" 2>/dev/null || true
+printf '{"reason": "x"}\n' > "$TMP/runs/epic-909-live/stop-request.json"
+MOCK_LEASE_STATUS="garbage" stop epic-909-live
+check "a retry with an unreadable lease is refused" "$out" "FSM_STOP_REFUSED:epic-909-live:lease_not_held"
+check "a retry with an unreadable lease: exits 3" "$rc" "3"
 
 printf '\n== usage ==\n'
 stop epic-900-live --reason "$REASON" --extra

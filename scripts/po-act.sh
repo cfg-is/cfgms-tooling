@@ -132,7 +132,9 @@
 #                                   Blocked: FSM_STOPPED:<RUN_ID>:abandoned. Not ended:
 #                                   FSM_STOP_SIGNALLED_NOT_ENDED:<RUN_ID>:still_live (the signal
 #                                   was lost; stop-run again) or :abandon_failed (item Blocked;
-#                                   stop-run again takes the crashed run and repeats the abandon).
+#                                   `stop-run <RUN_ID>` again, no reason needed, takes the crashed
+#                                   run, which has the request, and repeats the abandon; its lease
+#                                   must be held here, free or expired).
 #                                   A signal can cut a push or a PR creation: look for a branch or
 #                                   a PR that the run did not record.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
@@ -3173,7 +3175,9 @@ except OSError as e:
     fi
     [[ "$sr_status" == "live" || -n "$sr_retry" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_live:${sr_status}"; exit 3; }
     sr_lstate=$([[ "$sr_lease" == "-" ]] && echo none || _lease_holder_state "$sr_lease")
-    if [[ "$sr_lstate" != "me" && ( -z "$sr_retry" || "$sr_lstate" == "other" ) ]]; then
+    # a retry (the run has no supervisor) also takes a lease that is free
+    # or expired; never another host's, and never one that cannot be read
+    if [[ "$sr_lstate" != "me" && ( -z "$sr_retry" || ( "$sr_lstate" != "free" && "$sr_lstate" != "expired" ) ) ]]; then
       echo "FSM_STOP_REFUSED:${sr_run}:lease_not_held"
       exit 3
     fi
