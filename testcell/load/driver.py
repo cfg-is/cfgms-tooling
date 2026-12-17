@@ -16,7 +16,8 @@ Configuration lives in the cell composition (see cell.py) under "load":
     "job_selector": "tag:vsteward",
     "config_push": {"base_path": "/var/lib", "file_name": "cfgms-load-marker",
                     "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120},
-    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
+    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "min_p95_delta_ms": 25,
+                   "max_error_rate_increase": 0.05},
     "alert_sink": "/var/lib/cfgms-testcell/state/alerts.jsonl",
     "cell_name": "lab",
     "kill_switch": "/var/lib/cfgms-testcell/state/KILL",
@@ -210,7 +211,8 @@ DEFAULTS = {
                     "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120,
                     "converge_known_gap": None, "converge_interval": None},
     "drift": {"correct_seconds": 150},
-    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
+    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "min_p95_delta_ms": 25,
+                   "max_error_rate_increase": 0.05},
 }
 # An issue reference: owner/repo#N or #N.
 KNOWN_GAP_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,38}/[A-Za-z0-9._-]{1,100})?#[0-9]{1,7}$")
@@ -312,6 +314,7 @@ def load_settings(comp):
     s["drift"] = dr
     th = dict(DEFAULTS["thresholds"], **(raw.get("thresholds") or {}))
     if not _int_in(th["min_samples"], 1, 100000) or not _num_in(th["max_p95_ratio"], 1.0, 100.0) or \
+            not _int_in(th["min_p95_delta_ms"], 0, 3600000) or \
             not _num_in(th["max_error_rate_increase"], 0.0, 1.0):
         raise cell.CompositionError("load.thresholds are out of range")
     s["thresholds"] = th
@@ -1091,7 +1094,9 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
     now, also after a rollback), and the default baseline is the other revision with
     enough samples whose most recent result is the latest. A step regresses when its
     error rate rises by more than max_error_rate_increase, its p95 latency grows by more
-    than max_p95_ratio, or it ran on the baseline and is missing on the candidate, with
+    than max_p95_ratio and by more than min_p95_delta_ms milliseconds (a few ms of
+    jitter on a fast step is not a regression), or it ran on the baseline and is
+    missing on the candidate, with
     at least min_samples on the baseline side and, except for a missing step, on the
     candidate side. A step named in ceilings (latency_ceilings) whose baseline p95 is
     at or above the floor is a latency regression only when its candidate p95 is also
@@ -1144,7 +1149,9 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
         tail = f"p95 {_ms(b['p95_ms'])} -> {_ms(c['p95_ms'])} (baseline {_tail(b)}; candidate {_tail(c)})"
         ceiling, floor = ceilings.get(key, (None, None))
-        if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
+        delta_floor = thresholds.get("min_p95_delta_ms", 0)
+        if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"] \
+                and c["p95_ms"] - b["p95_ms"] > delta_floor:
             if ceiling is not None and b["p95_ms"] >= floor and c["p95_ms"] <= ceiling:
                 notes.append(f"{key}: {tail}, within the {_ms(ceiling)} schedule ceiling")
             else:

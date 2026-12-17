@@ -158,7 +158,9 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
   running now, also after a rollback. The baseline is the other revision with at
   least `min_samples` whose results are most recent. A step regresses when:
   - its error rate rises by more than `max_error_rate_increase`;
-  - its p95 latency grows by more than `max_p95_ratio`; or
+  - its p95 latency grows by more than `max_p95_ratio` and by more than
+    `min_p95_delta_ms` milliseconds (default 25), so a fast step's few ms of jitter
+    (21 ms to 32 ms on a DNA read) is not a regression; or
   - it ran on the baseline and never on the candidate.
 
   **Small samples.** Below 20 latency samples, a nearest-rank p95 is the slowest
