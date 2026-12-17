@@ -1150,8 +1150,11 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
         tail = f"p95 {_ms(b['p95_ms'])} -> {_ms(c['p95_ms'])} (baseline {_tail(b)}; candidate {_tail(c)})"
         ceiling, floor = ceilings.get(key, (None, None))
         delta_floor = thresholds.get("min_p95_delta_ms", 0)
-        if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"] \
-                and c["p95_ms"] - b["p95_ms"] > delta_floor:
+        ratio_breach = bool(b["p95_ms"] and c["p95_ms"]
+                            and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"])
+        if ratio_breach and c["p95_ms"] - b["p95_ms"] <= delta_floor:
+            notes.append(f"{key}: {tail}, under the {_ms(delta_floor)} floor")
+        elif ratio_breach:
             if ceiling is not None and b["p95_ms"] >= floor and c["p95_ms"] <= ceiling:
                 notes.append(f"{key}: {tail}, within the {_ms(ceiling)} schedule ceiling")
             else:
