@@ -1546,7 +1546,8 @@ class TestSliceSubmitPoll(unittest.TestCase):
         loader = importlib.machinery.SourceFileLoader("slice_submit_poll", str(path))
         spec = importlib.util.spec_from_loader("slice_submit_poll", loader)
         mod = importlib.util.module_from_spec(spec)
-        loader.exec_module(mod)
+        # no __pycache__ in the source tree
+        exec(compile(path.read_text(), str(path), "exec"), mod.__dict__)
         self.assertGreater(mod.ANSWER_POLL_SECS, 0)
         self.assertLessEqual(mod.ANSWER_POLL_SECS, 0.1)
         # the wait loop sleeps the poll interval; the withdraw grace keeps its 1 s steps
