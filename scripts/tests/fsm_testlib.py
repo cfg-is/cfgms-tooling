@@ -55,8 +55,10 @@ def git(cwd, *args, env=None, check=True):
 
 
 class Fixture:
-    def __init__(self, name="fsm"):
-        self.root = Path(tempfile.mkdtemp(prefix=f"{name}-"))
+    def __init__(self, name="fsm", base=None):
+        # base: the directory the fixture is made in (None: the system's
+        # temporary directory)
+        self.root = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=base))
         self.home = self.root / "home"
         self.home.mkdir()
         self.approvals = self.root / "protected-approvals"
