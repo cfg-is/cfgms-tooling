@@ -4,7 +4,9 @@ GitHub does to a pull request and for what the owner's turn does."""
 
 import json
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -44,6 +46,43 @@ def _memory_tmp():
 
 MEMORY_TMP = _memory_tmp()
 
+#: A fixture left in MEMORY_TMP is removed once it is this old. Nothing clears
+#: /dev/shm but a reboot, and a fixture can be left there: the runner's
+#: `timeout 180` ends a suite before its cleanups run, and a fake still at
+#: work can write fake.log again after Fixture.cleanup. No suite run takes
+#: near this long, so a fixture of a suite that runs now is never removed.
+FIXTURE_MAX_AGE_SECS = 6 * 3600
+FIXTURE_PREFIX = "fsm-epic-"
+
+
+def sweep_old_fixtures(base, max_age=FIXTURE_MAX_AGE_SECS, uid=None, now=None):
+    """Remove the epic fixtures in `base` that this user owns and that were
+    last changed more than `max_age` seconds ago. Returns the removed paths."""
+    uid = os.getuid() if uid is None else uid
+    now = time.time() if now is None else now
+    removed = []
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return removed
+    for name in names:
+        if not name.startswith(FIXTURE_PREFIX):
+            continue
+        p = os.path.join(base, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or now - st.st_mtime <= max_age:
+            continue
+        shutil.rmtree(p, ignore_errors=True)
+        removed.append(p)
+    return removed
+
+
+if MEMORY_TMP is not None:
+    sweep_old_fixtures(MEMORY_TMP)
+
 
 def real_git_dir(root):
     """A directory whose `git` is the real git, for the front of PATH.
@@ -76,7 +115,7 @@ DONE = {"op": "out", "name": "done.md", "content": "Every criterion is delivered
 
 class EpicCase(unittest.TestCase):
     def setUp(self):
-        self.f = Fixture("fsm-epic", base=MEMORY_TMP)
+        self.f = Fixture(FIXTURE_PREFIX.rstrip("-"), base=MEMORY_TMP)
         self.addCleanup(self.f.cleanup)
         self.canon, self.memory = self.f.root / "canon", self.f.root / "memory"
         self.canon.mkdir()

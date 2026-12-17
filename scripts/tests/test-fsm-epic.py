@@ -24,6 +24,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, TOOLING, git  # noqa: E402,F401
 from fsm_epiclib import EpicCase, EpicRunCase, DONE, EPIC_BODY, PRIVATE, submit, write  # noqa: E402,F401
+import fsm_epiclib  # noqa: E402
 
 import epic  # noqa: E402,F401
 import owner as O  # noqa: E402,F401
@@ -631,6 +632,12 @@ class TestRefusals(EpicCase):
                     "--memory-dir", str(self.memory), "--lease-key", "epic-900", how,
                     env=env)
 
+    def script_calls(self):
+        """The subcommands of the pipeline-helper.sh and project-queue.sh
+        calls the run made (a fake logs each call before it hangs)."""
+        return [r["argv"][0] for r in self.f.records()
+                if r.get("tool") in ("pipeline-helper", "project-queue") and r.get("argv")]
+
     def assert_deferred(self, reason):
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
@@ -666,6 +673,10 @@ class TestRefusals(EpicCase):
                 self.launch_with_lease(env, how)
                 self.assert_deferred(reason)
                 self.assertLess(time.time() - t0, 25)   # the hung call was stopped, not waited for
+                if env.get("FSM_FAKE_HANG"):
+                    # the run reached the call that hangs: no earlier call
+                    # ran out of the short time first
+                    self.assertIn(env["FSM_FAKE_HANG"], self.script_calls())
                 self.tearDown()
 
     def test_a_lease_that_another_host_holds_is_not_released(self):
@@ -688,6 +699,7 @@ class TestRefusals(EpicCase):
         self.assertEqual(rc, 0, out)
         self.assertIn("DISPATCH_DEFERRED:epic-900:github_timeout", out)
         self.assertLess(time.time() - t0, 25)
+        self.assertIn("lease-status", self.script_calls())     # the hung call was reached
         self.assertEqual(self.board_writes(), [])
         self.assertIn("timeout", [r.get("lease_not_released") for r in self.recs("note")])
         self.assertNotIn(["lease-release", "epic-900"],
@@ -1485,6 +1497,41 @@ class TestParts(unittest.TestCase):
         self.assertIn("Adds x.", text)
         for bad in ("[skip ci]", "[CI SKIP]", "FSM run: `", "<!--", "Fixes #12"):
             self.assertNotIn(bad, text)
+
+
+class TestFixtureSweep(unittest.TestCase):
+    """fsm_epiclib.sweep_old_fixtures: a fixture left in /dev/shm is removed
+    once it is old; a fixture of a suite that runs now and another user's
+    fixture are kept."""
+
+    def test_only_an_old_fixture_of_this_user_is_removed(self):
+        import shutil
+        import tempfile
+        base = Path(tempfile.mkdtemp(prefix="sweep-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        now = time.time()
+        old = now - fsm_epiclib.FIXTURE_MAX_AGE_SECS - 60
+        dirs = {}
+        for name in ("old", "fresh", "other"):
+            d = base / f"{fsm_epiclib.FIXTURE_PREFIX}{name}"
+            (d / "runs").mkdir(parents=True)
+            (d / "fake.log").write_text("{}\n")
+            dirs[name] = d
+        unrelated = base / "something-else"
+        unrelated.mkdir()
+        os.utime(dirs["old"], (old, old))
+        os.utime(unrelated, (old, old))
+        # as old as "old", but owned by another user
+        os.utime(dirs["other"], (old, old))
+        removed = fsm_epiclib.sweep_old_fixtures(str(base), now=now,
+                                                 uid=os.getuid() + 1)
+        self.assertEqual(removed, [])
+        self.assertTrue(dirs["other"].is_dir())
+        removed = fsm_epiclib.sweep_old_fixtures(str(base), now=now)
+        self.assertEqual(sorted(removed), sorted([str(dirs["old"]), str(dirs["other"])]))
+        self.assertFalse(dirs["old"].exists())
+        self.assertTrue(dirs["fresh"].is_dir())         # a suite that runs now keeps it
+        self.assertTrue(unrelated.is_dir())             # not an epic fixture
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
