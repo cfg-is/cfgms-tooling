@@ -1533,5 +1533,31 @@ class TestFixtureSweep(unittest.TestCase):
         self.assertTrue(dirs["fresh"].is_dir())         # a suite that runs now keeps it
         self.assertTrue(unrelated.is_dir())             # not an epic fixture
 
+
+class TestSliceSubmitPoll(unittest.TestCase):
+    """devcontainer/fsm/slice-submit reads its answer every ANSWER_POLL_SECS
+    (cfgms-tooling #158): the owner's turn goes on only when the command
+    returns, and every submit of these suites waits for it."""
+
+    def test_the_answer_is_read_every_tenth_of_a_second(self):
+        import importlib.machinery
+        import importlib.util
+        path = TOOLING / "devcontainer" / "fsm" / "slice-submit"
+        loader = importlib.machinery.SourceFileLoader("slice_submit_poll", str(path))
+        spec = importlib.util.spec_from_loader("slice_submit_poll", loader)
+        mod = importlib.util.module_from_spec(spec)
+        # no __pycache__ in the source tree
+        exec(compile(path.read_text(), str(path), "exec"), mod.__dict__)
+        self.assertGreater(mod.ANSWER_POLL_SECS, 0)
+        self.assertLessEqual(mod.ANSWER_POLL_SECS, 0.1)
+        # the wait loop sleeps the poll interval; the withdraw grace keeps its 1 s steps
+        src = path.read_text()
+        loop = src.split("deadline = time.monotonic() + max(1, args.wait)", 1)[1]
+        loop, grace = loop.split("# Withdraw", 1)
+        self.assertIn("time.sleep(ANSWER_POLL_SECS)", loop)
+        self.assertNotIn("time.sleep(1)", loop)
+        self.assertIn("time.sleep(1)", grace)
+        self.assertEqual(mod.WITHDRAW_GRACE_SECS, 10)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

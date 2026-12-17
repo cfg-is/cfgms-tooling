@@ -48,6 +48,11 @@ CLAIM_CAP = 64 * 1024
 SUBJECT_MAX_CHARS = 150
 DEFAULT_WAIT_SECS = 900
 WITHDRAW_GRACE_SECS = 10
+#: Seconds between two reads of the answer file while the command waits. A
+#: read is one open and one JSON parse of a small file the supervisor writes
+#: whole (safefs.write_file); the supervisor answers in well under a second,
+#: and the owner's turn goes on only when this command returns.
+ANSWER_POLL_SECS = 0.1
 
 
 def fail(code, text):
@@ -238,7 +243,7 @@ def main(argv=None):
         if code is not None:
             remove(final)
             return code
-        time.sleep(1)
+        time.sleep(ANSWER_POLL_SECS)
     # Withdraw the request: a supervisor that comes back later must not take a
     # snapshot of a workspace that has moved on.
     withdrawn = os.path.join(submit_dir, f".{os.path.basename(final)}-{request_id}.withdrawn")

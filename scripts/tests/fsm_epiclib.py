@@ -245,7 +245,7 @@ class EpicCase(unittest.TestCase):
 
     def wait_submits(self, n):
         """The owner's slice-submit logs its answer when it returns, and it
-        reads the answer once a second: the supervisor can publish a slice
+        checks for the answer every ANSWER_POLL_SECS (0.1 s): the supervisor can publish a slice
         before the last submit of the turn is in the log."""
         return self.wait_for(f"{n} answered submits", lambda: len(self.submits()) >= n)
 
