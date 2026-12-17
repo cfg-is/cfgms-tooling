@@ -89,6 +89,7 @@ class TestEpicChain(EpicRunCase):
         ]})
         dev = self.develop_moves_before_turn_1()
         pr = self.wait_pr(1)
+        self.wait_submits(4)
         outs = [s["output"] for s in self.submits()]
         self.assertEqual([s["exit"] for s in self.submits()], [0, 2, 2, 0])
         self.assertIn(f"has fetched origin/develop commit {dev[:12]} and git has no merge of it",
