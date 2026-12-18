@@ -1885,6 +1885,9 @@ def load():
             return {'total_count': 0, 'jobs': []}
         if path.startswith(f'{REPO_PATH}code-scanning/alerts?'):
             return []
+        # cve_signal's open Dependabot alerts (#193): --slurp, one empty page.
+        if path.startswith(f'{REPO_PATH}dependabot/alerts?'):
+            return [[]]
         return None
 
     def fake_tolerant(query):
@@ -1914,7 +1917,9 @@ def run():
     return mod._GH_CALL_COUNT, data['develop_dependency_scan']
 
 
-BUDGET = 3          # Issue #1581
+# Issue #1581 (3), plus 1 for the open Dependabot alerts read of cve_signal
+# (cfgms-tooling #193), made on every cycle.
+BUDGET = 4
 SCAN_REFRESH = 4    # a green develop: 3 runs lists and 1 Trivy alerts page
 
 if MODE == 'fresh_cache':
@@ -1961,7 +1966,7 @@ PYEOF
 }
 
 test_preflight_gh_call_budget() {
-    log_test "Testing po-cycle-preflight.py: ≤3 direct gh invocations per cycle with a fresh scan cache (Issue #1581)..."
+    log_test "Testing po-cycle-preflight.py: ≤4 direct gh invocations per cycle with a fresh scan cache (Issue #1581, +1 Dependabot read #193)..."
 
     local output exit_code=0
     output=$(_preflight_gh_call_budget_case fresh_cache) || exit_code=$?
@@ -1969,7 +1974,7 @@ test_preflight_gh_call_budget() {
     if [[ $exit_code -eq 0 ]] && echo "$output" | grep -q "^PASS$"; then
         local count
         count=$(echo "$output" | grep -oE 'GH_CALL_COUNT=[0-9]+' | head -1)
-        log_pass "preflight gh call budget: ${count} (≤3 enforced by AC #1581)"
+        log_pass "preflight gh call budget: ${count} (≤4: AC #1581 plus the Dependabot read of #193)"
     else
         log_fail "preflight gh call budget: exceeded or test crashed (exit $exit_code): $output"
     fi
@@ -1985,7 +1990,7 @@ test_preflight_gh_call_budget_scan_refresh() {
         local first second
         first=$(echo "$output" | grep -oE 'GH_CALL_COUNT=[0-9]+' | head -1)
         second=$(echo "$output" | grep -oE 'GH_CALL_COUNT_SECOND=[0-9]+' | head -1)
-        log_pass "preflight gh call budget, scan refresh: ${first} (exactly 3 + 4), then ${second} (exactly 3)"
+        log_pass "preflight gh call budget, scan refresh: ${first} (exactly 4 + 4), then ${second} (exactly 4)"
     else
         log_fail "preflight gh call budget, scan refresh: wrong count or test crashed (exit $exit_code): $output"
     fi
