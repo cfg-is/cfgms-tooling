@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# rebase-pr.sh — rebase a PR against origin/<base branch> (CFGMS_BASE_BRANCH, default develop) in a fresh /tmp clone.
+# rebase-pr.sh — rebase a PR against origin/<base branch> (CFGMS_BASE_BRANCH, default main) in a fresh /tmp clone.
 #
 # Wraps the cd/rm/git clone/git rebase recipe so an /orc cycle does not hang on
 # unallowlisted compound commands. Per memory feedback_rebase_via_fresh_clone.md:

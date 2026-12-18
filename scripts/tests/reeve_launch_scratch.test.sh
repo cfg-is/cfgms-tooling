@@ -215,7 +215,7 @@ launch() {
   if ! guard; then echo "FAIL: guard refused before a launch" >&2; exit 1; fi
   env -i PATH="$BIN" HOME="$H" FAKE_LOG="$LOG" FAKE_UNEXPECTED="$UNEXPECTED" FAKE_TMP="$TMP" \
     FAKE_LAUNCH="$LAUNCH" FAKE_CRED="$H/.config/cfgms/reeve-app-key.cred" \
-    FAKE_BASE="${LAUNCH_BASE:-develop}" ${LAUNCH_BASE:+CFGMS_BASE_BRANCH="$LAUNCH_BASE"} \
+    FAKE_BASE="${LAUNCH_BASE:-main}" ${LAUNCH_BASE:+CFGMS_BASE_BRANCH="$LAUNCH_BASE"} \
     XDG_STATE_HOME="$TMP/state" XDG_RUNTIME_DIR="$TMP/run" \
     CFGMS_CONTAINER_RUNTIME=docker CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent \
     CFGMS_REEVE_ROOT="$TMP/root" CFGMS_REEVE_CC_MEMORY="$TMP/ccmem" \
@@ -276,12 +276,13 @@ check "mount point as a symlink: refused, no container" \
   "$(yes_no test "$rc" -ne 0 -a ! -f "$LOG.run" -a -n "$(grep -F 'symbolic link' <<<"$out" || true)")" "rc=$rc out=$out"
 no_unexpected "mount point symlink"
 
-# The clone follows the base branch: CFGMS_BASE_BRANCH=main fetches and checks
-# out main (the git stand-in takes only the FAKE_BASE commands).
+# The clone follows the base branch: an explicit CFGMS_BASE_BRANCH=develop
+# fetches and checks out develop (the git stand-in takes only the FAKE_BASE
+# commands); the launches above, with no CFGMS_BASE_BRANCH, used main.
 setup_env
-rc=0; out=$(LAUNCH_BASE=main launch) || rc=$?
-check "start with CFGMS_BASE_BRANCH=main succeeds" "$(yes_no test "$rc" -eq 0)" "rc=$rc out=$out"
-no_unexpected "base main (the clone fetched and checked out main)"
+rc=0; out=$(LAUNCH_BASE=develop launch) || rc=$?
+check "start with CFGMS_BASE_BRANCH=develop succeeds" "$(yes_no test "$rc" -eq 0)" "rc=$rc out=$out"
+no_unexpected "base develop (the clone fetched and checked out develop)"
 
 echo "----------------------------"
 printf 'ran %d, failed %d\n' "$ran" "$fail"

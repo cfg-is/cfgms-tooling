@@ -4,7 +4,7 @@
 # patterns so Claude Code can invoke them without triggering approval prompts.
 set -euo pipefail
 
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop) that doc-scan
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main) that doc-scan
 # diffs against. The ruleset ID below names the base-branch ruleset, which
 # stays the same ruleset when its condition moves to another branch.
 # shellcheck source=lib/base-branch.sh

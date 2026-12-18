@@ -994,7 +994,7 @@ class EpicSupervisor(sup.Supervisor):
             self._net_due.pop(n, None)
         if res.wakes_owner and not quiet:
             self.olog.push(O.slice_event_text(n, s.ctx.round, s.state, s.reason, pr=s.pr,
-                                              commit=commit))
+                                              commit=commit, base=self.params["base_branch"]))
         for m, r in res.cascade:
             self._after(m, r)
         self._cancel_stale_validation()
@@ -1108,9 +1108,7 @@ class EpicSupervisor(sup.Supervisor):
             # request stays as it is, a rejected round stays rejected.
             if self.repeats(last, parent.commit, lambda t: self.same_tree(t, parent.commit)):
                 what = (f"Round {s.ctx.round} goes on." if s.state not in S.OWNER_TURN
-                        else f"Slice {n} stays {s.state}: round {s.ctx.round} used this tree "
-                             f"on this develop commit. Change the workspace, or merge a "
-                             f"newer origin/develop (commit the merge), and submit again.")
+                        else O.repeat_text(n, s.ctx.round, s.state, self.params["base_branch"]))
                 self.answer(req, False, round_no=s.ctx.round,
                             reason=f"the workspace has no change since this slice's last "
                                    f"snapshot. {what}")
@@ -1245,22 +1243,15 @@ class EpicSupervisor(sup.Supervisor):
         A diff against the wrong one would undo, or bring again, the develop
         commits between the two."""
         m = stood.builds_on
+        b = self.params["base_branch"]
         if self.repo.is_ancestor(base, stood.commit):
             under = self.repo.out("merge-base", stood.commit, self.x["develop"], check=False)
             if under == base:
                 return stood
-            raise ParentUnclear(
-                f"--builds-on {m}: /workspace is built on develop commit {base[:12]}. Slice {m} "
-                f"was submitted on a newer one ({under[:12]}). Merge origin/develop into "
-                f"/workspace, commit the merge, and submit again")
+            raise ParentUnclear(O.parent_newer_text(m, base, under, b))
         tree, conflicted = self.merge_onto(base, stood.commit)
         if conflicted:
-            raise ParentUnclear(
-                f"--builds-on {m}: slice {m} as it was submitted does not apply on develop "
-                f"commit {base[:12]}, which /workspace is built on (" + ", ".join(conflicted[:10])
-                + f"). Submit slice {m} again first, with the files of slice {m} only: put "
-                  f"the files of this slice away for that submit (a branch, a stash), then "
-                  f"bring them back and submit this slice")
+            raise ParentUnclear(O.parent_conflict_text(m, base, conflicted, b))
         # A fixed date: the same slice m on the same base is the same commit
         # at every submit, so "the same parent" can be read from the id.
         built = self.repo.commit_tree(tree, [base], "fsm slice parent (internal)\n",
@@ -1539,11 +1530,8 @@ class EpicSupervisor(sup.Supervisor):
             return
         merged, conflicted = self.merge_onto(dev, cand["commit"])
         if conflicted:
-            self.write_rejected(n, "Conflicts with develop", [
-                f"Round {rnd} does not apply on the develop commit `{dev}`. Files:", ""] +
-                [f"- `{c}`" for c in conflicted] +
-                ["", "Fetch origin/develop, merge it in the workspace, fix the conflicts, "
-                     "commit the merge, and submit the slice again."])
+            self.write_rejected(n, *O.sync_conflict_rejected(rnd, dev, conflicted,
+                                                             self.params["base_branch"]))
             self.stake(n, "conflict", info={"develop": dev, "conflicted": conflicted})
             return
         commit = self.repo.commit_tree(merged, [dev], "fsm slice candidate (internal)\n")

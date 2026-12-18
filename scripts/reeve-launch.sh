@@ -66,7 +66,7 @@ CONTAINER_SETUP="${CFGMS_REEVE_CONTAINER_SETUP:-$(dirname "$(realpath "$0")")/re
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cfgms/reeve"
 TOKEN_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/cfgms-reeve"
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop): the branch the
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main): the branch the
 # launcher's clone checks out.
 # shellcheck source=lib/base-branch.sh
 source "$(dirname "$(realpath "$0")")/lib/base-branch.sh"

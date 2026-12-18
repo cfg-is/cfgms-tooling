@@ -69,7 +69,7 @@ case "$1 $2" in
           {"name":"unit-tests","conclusion":"FAILURE","detailsUrl":"https://github.com/cfg-is/cfgms/actions/runs/222/job/1"},
           {"context":"validator","state":"FAILURE","conclusion":"FAILURE","detailsUrl":"https://example.invalid/actions/runs/111/job/2"}]}' ;;
       *headRefOid*)  echo "$HEAD_SHA" ;;
-      *baseRefName*) echo "${CFGMS_BASE_BRANCH:-develop}" ;;
+      *baseRefName*) echo "${CFGMS_BASE_BRANCH:-main}" ;;
       *headRefName*) echo feature/story-12-agent ;;
       *)             echo '' ;;
     esac ;;

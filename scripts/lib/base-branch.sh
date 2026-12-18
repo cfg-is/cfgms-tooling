@@ -5,7 +5,7 @@
 #
 # The value, first match wins:
 #   1. CFGMS_BASE_BRANCH in the environment
-#   2. develop
+#   2. main (develop is retired: frozen and read-only)
 #
 # The value must be a plain branch name: letters, digits and . _ - in
 # components joined by single /, at most 100 characters, no "..", not ending
@@ -20,7 +20,7 @@
 #   CFGMS_BASE_REF       refs/remotes/origin/<branch>, the name clones and
 #                        workspaces give the fetched base
 
-CFGMS_BASE_BRANCH_DEFAULT=develop
+CFGMS_BASE_BRANCH_DEFAULT=main
 
 # cfgms_base_branch_valid <value>: exit 0 when <value> is an accepted name.
 # The letters and digits are listed one by one, not as ranges: under a UTF-8

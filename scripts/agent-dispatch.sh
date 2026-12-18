@@ -61,7 +61,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/atomic-lock.sh"
 # shellcheck source=lib/container-runtime.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
 
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop): clones start
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main): clones start
 # from it, and fix/resolve agents work only on PRs based on it.
 # shellcheck source=lib/base-branch.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"

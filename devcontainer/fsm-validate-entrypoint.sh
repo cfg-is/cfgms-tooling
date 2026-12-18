@@ -43,12 +43,12 @@ FSV_TMPDIR="${FSV_HOME}/.cache/fsm-tmp"
 FSV_FIREWALL_HARNESS=validator
 
 # fsv_base_branch -- the launcher's CFGMS_BASE_BRANCH (validator.py sets the
-# run's base branch), else develop. A value that is not a plain branch name
+# run's base branch), else main. A value that is not a plain branch name
 # (the rule of scripts/lib/base-branch.sh) fails: nothing runs.
 # The letters and digits are listed one by one (not as ranges, which match
 # non-ASCII characters under a UTF-8 locale), and the check runs with LC_ALL=C.
 fsv_base_branch() {
-    local LC_ALL=C v="${CFGMS_BASE_BRANCH:-develop}"
+    local LC_ALL=C v="${CFGMS_BASE_BRANCH:-main}"
     local a='ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789'
     local re="^[${a}][${a}._-]*(/[${a}][${a}._-]*)*\$"
     if [[ ${#v} -ge 1 && ${#v} -le 100 \

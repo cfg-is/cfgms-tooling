@@ -1504,7 +1504,7 @@ _BASEBRANCH = None
 
 
 def base_branch():
-    """The cfgms base branch: CFGMS_BASE_BRANCH, default develop, checked by
+    """The cfgms base branch: CFGMS_BASE_BRANCH, default main, checked by
     fsm/basebranch.py (InvalidBaseBranch on a value that is not a plain
     branch name: the cycle stops rather than read another branch). Read at
     each call, from the environment of the run."""
@@ -5877,10 +5877,11 @@ class _DepscanReader:
 
     def newest_run(self, workflow):
         """The newest completed schedule or workflow_dispatch run of
-        `workflow` on develop; None when there is none; _DEPSCAN_FAILED when
-        the read failed."""
+        `workflow` on the base branch (base_branch()); None when there is
+        none; _DEPSCAN_FAILED when the read failed."""
+        base = base_branch()
         path = (f"repos/{REPO}/actions/workflows/{workflow}/runs"
-                f"?branch=develop&status=completed&per_page=20")
+                f"?branch={base}&status=completed&per_page=20")
         data = self.get(path)
         if data is _DEPSCAN_FAILED:
             return _DEPSCAN_FAILED
@@ -5889,7 +5890,7 @@ class _DepscanReader:
             return _DEPSCAN_FAILED
         runs = [r for r in data["workflow_runs"]
                 if isinstance(r, dict) and r.get("event") in DEPSCAN_RUN_EVENTS
-                and r.get("head_branch", "develop") == "develop"
+                and r.get("head_branch", base) == base
                 and r.get("status", "completed") == "completed" and r.get("id")]
         if not runs:
             return None
@@ -5926,12 +5927,13 @@ class _DepscanReader:
         return text
 
     def alert_advisories(self):
-        """Advisories from every page of open Trivy alerts on develop, keyed
-        by (id, package, installed), each with the categories that hold it;
-        None when a page could not be read."""
+        """Advisories from every page of open Trivy alerts on the base
+        branch (base_branch()), keyed by (id, package, installed), each with
+        the categories that hold it; None when a page could not be read."""
+        base = base_branch()
         by_key = {}
         for page in range(1, DEPSCAN_ALERT_MAX_PAGES + 1):
-            path = (f"repos/{REPO}/code-scanning/alerts?ref=refs/heads/develop&state=open"
+            path = (f"repos/{REPO}/code-scanning/alerts?ref=refs/heads/{base}&state=open"
                     f"&tool_name=Trivy&per_page=100&page={page}")
             data = self.get(path)
             if data is None:  # empty body: no alerts
@@ -6064,14 +6066,18 @@ def _depscan_cache_path():
     return cache_dir() / DEPSCAN_CACHE_FILE_NAME
 
 
-def _depscan_read_cache():
-    """The cached pass `{key, details, notes}` when the cache file parses and
-    its `read_at` is less than DEPSCAN_CACHE_MAX_AGE_S ago (a `read_at` in the
-    future is stale); else None (a missing, unparsable or stale file)."""
+def _depscan_read_cache(base):
+    """The cached pass `{key, details, notes}` when the cache file parses, was
+    written for the base branch `base` (a file with no or another `base` is
+    stale: it holds another branch's scans) and its `read_at` is less than
+    DEPSCAN_CACHE_MAX_AGE_S ago (a `read_at` in the future is stale); else
+    None (a missing, unparsable or stale file)."""
     try:
         data = json.loads(_depscan_cache_path().read_text(encoding="utf-8"))
         read_at = datetime.strptime(data["read_at"], _DEPSCAN_TIME_FMT).replace(tzinfo=timezone.utc)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    if data.get("base") != base:
         return None
     age = (_depscan_utcnow() - read_at).total_seconds()
     if not 0 <= age < DEPSCAN_CACHE_MAX_AGE_S:
@@ -6091,11 +6097,12 @@ def _depscan_read_cache():
     return {"key": key, "details": [str(d) for d in details], "notes": notes}
 
 
-def _depscan_write_cache(key, details, notes, degraded_reasons):
-    """Write one pass to the cache file (atomic replace). A failed write adds
-    a degraded_reasons line."""
+def _depscan_write_cache(key, details, notes, degraded_reasons, base):
+    """Write one pass, read on the base branch `base`, to the cache file
+    (atomic replace). A failed write adds a degraded_reasons line."""
     path = _depscan_cache_path()
-    data = {"read_at": key["read_at"], "jobs": key["jobs"], "advisory_red": key["advisory_red"],
+    data = {"base": base,
+            "read_at": key["read_at"], "jobs": key["jobs"], "advisory_red": key["advisory_red"],
             "advisories": key["advisories"], "job_details": details, "notes": notes}
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -6118,7 +6125,8 @@ def apply_develop_dependency_scan(out, degraded_reasons):
     the scans are read, and the pass is written to the cache file only when no
     REST read failed."""
     try:
-        cached = _depscan_read_cache()
+        base = base_branch()
+        cached = _depscan_read_cache(base)
         if cached is not None:
             key = dict(cached["key"], from_cache=True)
             degraded_reasons.extend(cached["notes"])
@@ -6133,7 +6141,7 @@ def apply_develop_dependency_scan(out, degraded_reasons):
         key.update(read_at=read_at, from_cache=False)
         out["develop_dependency_scan"] = key
         if state.get("failed") is False:
-            _depscan_write_cache(key, state["details"], state["notes"], degraded_reasons)
+            _depscan_write_cache(key, state["details"], state["notes"], degraded_reasons, base)
     except Exception as e:  # noqa: BLE001 — the preflight must still finish
         degraded_reasons.append(f"develop dependency scan failed: {str(e)[:300]}")
         out["develop_dependency_scan"] = {"jobs": [], "advisory_red": False, "advisories": [],

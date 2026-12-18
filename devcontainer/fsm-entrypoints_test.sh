@@ -372,7 +372,7 @@ test_validator_scrubs_env_and_runs_target() {
     assert_contains "$envdump" "PATH=$V_DIR/bin:/usr/bin:/bin" "PATH is the fixed system/toolchain path"
 
     local extra
-    assert_contains "$envdump" "CFGMS_BASE_BRANCH=develop" "no launcher base branch: develop"
+    assert_contains "$envdump" "CFGMS_BASE_BRANCH=main" "no launcher base branch: main"
     extra=$(sed 's/=.*//' "$V_DIR/make.env" | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|GOPATH|GOMODCACHE|GOCACHE|GOFLAGS|GOTOOLCHAIN|TRIVY_CACHE_DIR|UV_OFFLINE|CFGMS_AGENT_MODE|CFGMS_AUTONOMOUS|CFGMS_VALIDATOR|CFGMS_BASE_BRANCH|PWD|OLDPWD|SHLVL|_' || true)
     assert_equals "$extra" "" "make sees only allowlisted names"
 
@@ -386,9 +386,9 @@ test_validator_scrubs_env_and_runs_target() {
 test_validator_base_branch() {
     setup_validator v-main 0
     local rc=0
-    (cd "$WORK" && CFGMS_BASE_BRANCH=main PATH="/usr/bin:/bin" "$V_EP" >/dev/null 2>&1) || rc=$?
-    assert_equals "$rc" "0" "base main: exit code is make's (0)"
-    assert_contains "$(cat "$V_DIR/make.env" 2>/dev/null)" "CFGMS_BASE_BRANCH=main" \
+    (cd "$WORK" && CFGMS_BASE_BRANCH=develop PATH="/usr/bin:/bin" "$V_EP" >/dev/null 2>&1) || rc=$?
+    assert_equals "$rc" "0" "base develop (explicit): exit code is make's (0)"
+    assert_contains "$(cat "$V_DIR/make.env" 2>/dev/null)" "CFGMS_BASE_BRANCH=develop" \
         "the launcher's base branch reaches make"
 
     local bad out i=0

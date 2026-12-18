@@ -17,8 +17,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
-# The base branch the preflight reads (CFGMS_BASE_BRANCH, default develop).
-BASE = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+# The base branch the preflight reads (CFGMS_BASE_BRANCH, default main).
+BASE = os.environ.get("CFGMS_BASE_BRANCH") or "main"
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")

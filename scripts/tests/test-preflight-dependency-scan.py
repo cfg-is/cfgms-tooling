@@ -25,6 +25,8 @@ from datetime import datetime, timedelta, timezone
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 PREFLIGHT_PATH = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
+# The base branch the scan reads (CFGMS_BASE_BRANCH, default main).
+BASE = os.environ.get("CFGMS_BASE_BRANCH") or "main"
 import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
 
@@ -84,7 +86,7 @@ def _job(name, conclusion="success", failed=(), job_id=None):
 def _run(run_id, event="schedule", created="2026-12-10T23:37:45Z", sha="693bd48e" * 5,
          conclusion="success"):
     return {"id": run_id, "event": event, "status": "completed", "conclusion": conclusion,
-            "head_branch": "develop", "head_sha": sha, "created_at": created}
+            "head_branch": BASE, "head_sha": sha, "created_at": created}
 
 
 def _trivy_image_log(fatal=False):
@@ -169,7 +171,7 @@ def _nancy_token_log():
 def _alert(number, category, text):
     return {"number": number, "state": "open", "tool": {"name": "Trivy"},
             "rule": {"id": "CVE-2026-97053"},
-            "most_recent_instance": {"ref": "refs/heads/develop", "category": category,
+            "most_recent_instance": {"ref": f"refs/heads/{BASE}", "category": category,
                                      "message": {"text": text}}}
 
 
@@ -293,6 +295,29 @@ class DependencyScanTest(unittest.TestCase):
 
     def _depscan_lines(self, degraded):
         return [d for d in degraded if "dependency scan" in d]
+
+    def test_reads_the_base_branch(self):
+        """The run lists and the alert pages name the base branch, not a
+        literal develop; develop is read only when set explicitly."""
+        for env, want in ((None, "main"), ("main", "main"), ("develop", "develop")):
+            old = os.environ.pop("CFGMS_BASE_BRANCH", None)
+            if env is not None:
+                os.environ["CFGMS_BASE_BRANCH"] = env
+            try:
+                shutil.rmtree(self.cache, ignore_errors=True)
+                os.makedirs(self.cache)
+                fake = FakeGh(runs={wf: [dict(_run(RUN_IDS[wf]), head_branch=want)] for wf in RUN_IDS})
+                key, _ = self._scan(fake)
+            finally:
+                os.environ.pop("CFGMS_BASE_BRANCH", None)
+                if old is not None:
+                    os.environ["CFGMS_BASE_BRANCH"] = old
+            runs = [c for c in fake.calls if "/actions/workflows/" in c]
+            alerts = [c for c in fake.calls if "/code-scanning/alerts" in c]
+            self.assertTrue(runs and alerts, env)
+            self.assertTrue(all(f"?branch={want}&" in c for c in runs), (env, runs))
+            self.assertTrue(all(f"ref=refs/heads/{want}&" in c for c in alerts), (env, alerts))
+            self.assertNotIn("no_run", self._verdicts(key).values(), env)
 
     def test_trivy_fs_findings(self):
         job = _job("trivy-scan (scan)", "failure", failed=["Fail on security findings"])
@@ -619,6 +644,48 @@ class DependencyScanTest(unittest.TestCase):
         fake = FakeGh(fail={"workflows/docker-security.yml/runs": "<html>not json</html>"})
         self._scan(fake)
         self.assertFalse(os.path.exists(self._cache_file()))
+
+    def _scan_on(self, fake, base):
+        old = os.environ.get("CFGMS_BASE_BRANCH")
+        os.environ["CFGMS_BASE_BRANCH"] = base
+        try:
+            return self._scan(fake)
+        finally:
+            if old is None:
+                os.environ.pop("CFGMS_BASE_BRANCH", None)
+            else:
+                os.environ["CFGMS_BASE_BRANCH"] = old
+
+    def test_cache_is_per_base_branch(self):
+        """A cache written for develop is not reused when the base is main,
+        nor is a file with no base; the fresh read is written for main."""
+        first, _ = self._scan_on(FakeGh(), "develop")
+        self.assertIs(first["from_cache"], False)
+        with open(self._cache_file(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["base"], "develop")
+        self._set_read_at(10)
+        again, _ = self._scan_on(FakeGh(), "develop")
+        self.assertIs(again["from_cache"], True)
+
+        fake = FakeGh()
+        key, _ = self._scan_on(fake, "main")
+        self.assertIs(key["from_cache"], False)
+        self.assertEqual(len(fake.calls), 4, fake.calls)
+        self.assertTrue(all("develop" not in c for c in fake.calls), fake.calls)
+        with open(self._cache_file(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["base"], "main")
+
+        # a file with no base (written before the base was recorded): stale
+        with open(self._cache_file(), encoding="utf-8") as f:
+            data = json.load(f)
+        del data["base"]
+        with open(self._cache_file(), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self._set_read_at(10)
+        fake = FakeGh()
+        key, _ = self._scan_on(fake, "main")
+        self.assertIs(key["from_cache"], False)
+        self.assertEqual(len(fake.calls), 4, fake.calls)
 
     def test_cache_write_failure_leaves_no_temp_file(self):
         # A directory where the cache file goes: os.replace fails.

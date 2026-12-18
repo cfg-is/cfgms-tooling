@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Tests: the shell scripts read the cfgms base branch from CFGMS_BASE_BRANCH
-# (scripts/lib/base-branch.sh; default develop) and refuse a value that is not
+# (scripts/lib/base-branch.sh; default main) and refuse a value that is not
 # a plain branch name before they act.
 #
 # Each case runs the real script with CFGMS_BASE_BRANCH=main and checks that
@@ -62,9 +62,9 @@ case "$1 $2" in
       *"--json author --jq"*) echo internal-user ;;
       *headRepositoryOwner*)
         printf '{"number":424242,"headRefName":"%s","baseRefName":"%s","state":"OPEN","isDraft":false,"headRepositoryOwner":{"login":"cfg-is"}}\n' \
-          "${FAKE_HEAD:-feature/story-1-x}" "${FAKE_BASE:-develop}" ;;
+          "${FAKE_HEAD:-feature/story-1-x}" "${FAKE_BASE:-main}" ;;
       *headRefOid*)  echo aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ;;
-      *baseRefName*) echo "${FAKE_BASE:-develop}" ;;
+      *baseRefName*) echo "${FAKE_BASE:-main}" ;;
       *headRefName*) echo "${FAKE_HEAD:-feature/story-12-agent}" ;;
     esac ;;
   "pr list") echo '[]' ;;
@@ -108,7 +108,9 @@ check "merge-queue: the branch is a GraphQL variable (main)" "$(has "$GH_LOG" "-
 check "merge-queue: the query names the variable" "$(has "$GH_LOG" 'mergeQueue(branch: $branch)')" "yes"
 check "merge-queue: no literal develop in the query" "$(has "$GH_LOG" 'develop')" "no"
 run - bash "$SCRIPTS/po-act.sh" merge-queue
-check "merge-queue: default branch develop" "$(has "$GH_LOG" "-f branch=develop")" "yes"
+check "merge-queue: default branch main" "$(has "$GH_LOG" "-f branch=main")" "yes"
+run develop bash "$SCRIPTS/po-act.sh" merge-queue
+check "merge-queue: explicit develop is taken" "$(has "$GH_LOG" "-f branch=develop")" "yes"
 run "$BAD" bash "$SCRIPTS/po-act.sh" merge-queue
 check "merge-queue: invalid value exits 2" "$RC" "2"
 check "merge-queue: invalid value says why" "$(grep -c 'not a plain branch name' <<<"$OUT" || true)" "1"
@@ -121,8 +123,10 @@ check "enqueue (base main): a PR to develop is refused" "$(grep -c '^ENQUEUE_REF
 check "enqueue (base main): refused with exit 3" "$RC" "3"
 enq main main
 check "enqueue (base main): a PR to main is enqueued" "$(grep -c '^ENQUEUED:9999$' <<<"$OUT" || true)" "1"
-enq - main
-check "enqueue (default): a PR to main is refused" "$(grep -c '^ENQUEUE_REFUSED:9999:base_not_develop_main$' <<<"$OUT" || true)" "1"
+enq - develop
+check "enqueue (default): a PR to develop is refused" "$(grep -c '^ENQUEUE_REFUSED:9999:base_not_main_develop$' <<<"$OUT" || true)" "1"
+enq develop main
+check "enqueue (base develop): a PR to main is refused" "$(grep -c '^ENQUEUE_REFUSED:9999:base_not_develop_main$' <<<"$OUT" || true)" "1"
 # a protected head passes no base check: base main, head release/* or develop
 for h in release/v9.9.9 develop main; do
   run main env FAKE_BASE=main FAKE_HEAD="$h" CFGMS_TEST_DISPATCH="$TMP/dispatch.sh" bash "$SCRIPTS/po-act.sh" enqueue 9999 12
@@ -147,7 +151,9 @@ run main bash "$TMP/host/.claude/tooling/scripts/po-act.sh" sync
 check "sync (base main, on main): SYNC_OK" "$(grep -c '^SYNC_OK$' <<<"$OUT" || true)" "1"
 check "sync (base main): fast-forwarded to origin main" "$(g -C "$TMP/host" rev-parse HEAD)" "$want"
 run - bash "$TMP/host/.claude/tooling/scripts/po-act.sh" sync
-check "sync (default develop, on main): skipped" "$(grep -c '^SYNC_SKIP:on branch main (not develop)$' <<<"$OUT" || true)" "1"
+check "sync (default main, on main): SYNC_OK" "$(grep -c '^SYNC_OK$' <<<"$OUT" || true)" "1"
+run develop bash "$TMP/host/.claude/tooling/scripts/po-act.sh" sync
+check "sync (base develop, on main): skipped" "$(grep -c '^SYNC_SKIP:on branch main (not develop)$' <<<"$OUT" || true)" "1"
 
 # ── rebase-pr.sh ──────────────────────────────────────────────────────────
 cat > "$TMP/bin/git" <<EOF
@@ -251,7 +257,11 @@ check "cleanup-stale-branch (base main): stale against main" "$(grep -c "^STALE:
 RC=0
 OUT="$(cd "$TMP/docs" && env -u CFGMS_BASE_BRANCH PATH="$TMP/bin:$PATH" \
   bash "$TOOLING/cleanup-stale-branch/cleanup-stale-branch.sh" merged-one --dry-run 2>&1)" || RC=$?
-check "cleanup-stale-branch (default): base develop, absent here" "$(grep -c "base branch 'develop' not found" <<<"$OUT" || true)" "1"
+check "cleanup-stale-branch (default): stale against main" "$(grep -c "^STALE: 'merged-one' — ancestor of main$" <<<"$OUT" || true)" "1"
+RC=0
+OUT="$(cd "$TMP/docs" && CFGMS_BASE_BRANCH=develop PATH="$TMP/bin:$PATH" \
+  bash "$TOOLING/cleanup-stale-branch/cleanup-stale-branch.sh" merged-one --dry-run 2>&1)" || RC=$?
+check "cleanup-stale-branch (base develop): absent here" "$(grep -c "base branch 'develop' not found" <<<"$OUT" || true)" "1"
 RC=0
 OUT="$(cd "$TMP/docs" && CFGMS_BASE_BRANCH="$BAD" bash "$TOOLING/cleanup-stale-branch/cleanup-stale-branch.sh" merged-one --dry-run 2>&1)" || RC=$?
 check "cleanup-stale-branch: invalid value exits 2" "$RC" "2"
