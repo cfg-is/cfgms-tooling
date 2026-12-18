@@ -312,11 +312,15 @@ make_candidate() {
 
 # setup_validator <name> <make-exit> [firewall=up|down]
 # Builds $WORK/<name>/ with a patched entrypoint copy, a fake bin dir, a home,
-# a candidate and an empty workspace. Sets V_DIR/V_EP.
+# a candidate, an empty workspace and a fake cgroup dir holding the limits
+# validator.py sets (--cpus=4 --memory=4g). Sets V_DIR/V_EP.
 setup_validator() {
     local name="$1" make_rc="$2" fw="${3:-up}"
     V_DIR="$WORK/$name"
-    mkdir -p "$V_DIR/bin" "$V_DIR/home/.cache/go-build" "$V_DIR/home/.cache/fsm-tmp" "$V_DIR/workspace"
+    mkdir -p "$V_DIR/bin" "$V_DIR/home/.cache/go-build" "$V_DIR/home/.cache/fsm-tmp" "$V_DIR/workspace" \
+        "$V_DIR/cgroup"
+    printf '400000 100000\n' > "$V_DIR/cgroup/cpu.max"
+    printf '%s\n' $((4 * 1024 * 1024 * 1024)) > "$V_DIR/cgroup/memory.max"
     make_candidate "$V_DIR/candidate"
     if [[ "$fw" == "up" ]]; then
         printf 'nameserver 127.0.0.1\n' > "$V_DIR/resolv.conf"
@@ -341,17 +345,18 @@ EOF
         -e "s|^FSV_RESOLV_CONF=.*|FSV_RESOLV_CONF=$V_DIR/resolv.conf|" \
         -e "s|^FSV_HOME=.*|FSV_HOME=$V_DIR/home|" \
         -e "s|^FSV_PATH=.*|FSV_PATH=$V_DIR/bin:/usr/bin:/bin|" \
+        -e "s|^FSV_CGROUP_DIR=.*|FSV_CGROUP_DIR=$V_DIR/cgroup|" \
         "$VALIDATE_EP" > "$V_EP"
     chmod +x "$V_EP"
     local patched
     patched=$(grep -c "^FSV_[A-Z_]*=$V_DIR" "$V_EP" || true)
-    [[ "$patched" -eq 5 ]] || _fail "test setup: expected 5 patched FSV_* constants, got $patched"
+    [[ "$patched" -eq 6 ]] || _fail "test setup: expected 6 patched FSV_* constants, got $patched"
 }
 
 test_validator_scrubs_env_and_runs_target() {
     setup_validator v-pass 0
     local rc=0 out
-    out=$(cd "$WORK" && CFGMS_BASE_BRANCH= GH_TOKEN=ghp_leak GITHUB_TOKEN=leak FOO_SECRET=s3cret CLAUDE_CODE_OAUTH_TOKEN=tok \
+    out=$(cd "$WORK" && CFGMS_BASE_BRANCH= CFGMS_API_TEST_SHARDS=16 GH_TOKEN=ghp_leak GITHUB_TOKEN=leak FOO_SECRET=s3cret CLAUDE_CODE_OAUTH_TOKEN=tok \
           GOFLAGS=-mod=mod PATH="/usr/bin:/bin" "$V_EP" 2>&1) || rc=$?
     assert_equals "$rc" "0" "exit code is make's (0)"
     assert_contains "$out" "running make test-agent-complete" "logs the target"
@@ -373,7 +378,9 @@ test_validator_scrubs_env_and_runs_target() {
 
     local extra
     assert_contains "$envdump" "CFGMS_BASE_BRANCH=main" "no launcher base branch: main"
-    extra=$(sed 's/=.*//' "$V_DIR/make.env" | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|GOPATH|GOMODCACHE|GOCACHE|GOFLAGS|GOTOOLCHAIN|TRIVY_CACHE_DIR|UV_OFFLINE|CFGMS_AGENT_MODE|CFGMS_AUTONOMOUS|CFGMS_VALIDATOR|CFGMS_BASE_BRANCH|PWD|OLDPWD|SHLVL|_' || true)
+    assert_contains "$envdump" "CFGMS_API_TEST_SHARDS=4" "4 CPUs / 4 GiB cgroup: make sees 4 api.test shards"
+    assert_not_contains "$envdump" "CFGMS_API_TEST_SHARDS=16" "the launcher's CFGMS_API_TEST_SHARDS does not reach make"
+    extra=$(sed 's/=.*//' "$V_DIR/make.env" | grep -vxE 'PATH|HOME|USER|LOGNAME|SHELL|LANG|TMPDIR|GOPATH|GOMODCACHE|GOCACHE|GOFLAGS|GOTOOLCHAIN|TRIVY_CACHE_DIR|UV_OFFLINE|CFGMS_AGENT_MODE|CFGMS_AUTONOMOUS|CFGMS_VALIDATOR|CFGMS_BASE_BRANCH|CFGMS_API_TEST_SHARDS|PWD|OLDPWD|SHLVL|_' || true)
     assert_equals "$extra" "" "make sees only allowlisted names"
 
     assert_equals "$(cat "$V_DIR/make.args")" "test-agent-complete" "runs exactly make test-agent-complete"
@@ -402,6 +409,93 @@ test_validator_base_branch() {
         [[ -f "$V_DIR/make.env" ]] && _fail "base ${bad}: make must not run" \
             || echo "    ✓ base ${bad}: make did not run"
     done
+}
+
+# fake_cgroup <cpu.max|-> <memory.max|-> -- a fresh fake cgroup dir; "-"
+# leaves that file out. Prints its path.
+fake_cgroup() {
+    local dir
+    dir=$(mktemp -d "$WORK/cgroup.XXXXXX")
+    [[ "$1" == "-" ]] || printf '%s\n' "$1" > "$dir/cpu.max"
+    [[ "$2" == "-" ]] || printf '%s\n' "$2" > "$dir/memory.max"
+    printf '%s' "$dir"
+}
+
+# shards_for <cpu.max|-> <memory.max|-> -- fsv_api_test_shards against a fake
+# cgroup dir. Prints the shard count or nothing.
+shards_for() {
+    local dir
+    dir=$(fake_cgroup "$1" "$2")
+    ( CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1 source "$VALIDATE_EP"; FSV_CGROUP_DIR="$dir"
+      fsv_api_test_shards 2>/dev/null )
+}
+
+# env_shards_for <cpu.max|-> <memory.max|-> -- the CFGMS_API_TEST_SHARDS line
+# fsv_env_assignments prints for a fake cgroup dir, or nothing.
+env_shards_for() {
+    local dir
+    dir=$(fake_cgroup "$1" "$2")
+    ( CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1 source "$VALIDATE_EP"; FSV_CGROUP_DIR="$dir"
+      unset CFGMS_BASE_BRANCH; fsv_env_assignments 2>/dev/null | grep '^CFGMS_API_TEST_SHARDS=' || true )
+}
+
+# env_matches_for <cpu.max|-> <memory.max|-> [NAME=VALUE...] -- "match" when
+# fsv_env_matches accepts an environment of exactly fsv_env_assignments' lines
+# plus the given extra assignments, else "nomatch".
+env_matches_for() {
+    local dir
+    dir=$(fake_cgroup "$1" "$2")
+    shift 2
+    local -a e
+    mapfile -t e < <( CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1 source "$VALIDATE_EP"; FSV_CGROUP_DIR="$dir"
+                      unset CFGMS_BASE_BRANCH; fsv_env_assignments 2>/dev/null )
+    env -i "${e[@]}" "$@" /bin/bash -c \
+        'CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1; source "$1"; shift
+         if fsv_env_matches "$@"; then echo match; else echo nomatch; fi' \
+        _ "$VALIDATE_EP" "${e[@]}"
+}
+
+test_validator_api_test_shards() {
+    local gib=$((1024 * 1024 * 1024))
+    assert_equals "$(shards_for '400000 100000' $((4 * gib)))" "4" "4 CPUs / 4 GiB: 4 shards"
+    assert_equals "$(shards_for '400000 100000' $((2 * gib)))" "2" "4 CPUs / 2 GiB: 2 shards"
+    assert_equals "$(shards_for '1600000 100000' $((30 * gib)))" "8" "16 CPUs / 30 GiB: 8 shards (the cap)"
+    assert_equals "$(shards_for '400000 100000' $((512 * 1024 * 1024)))" "1" "4 CPUs / 512 MiB: 1 shard"
+    assert_equals "$(shards_for '400000 100000' $((gib - 1)))" "1" "4 CPUs / 1 GiB - 1 byte: 1 shard"
+    assert_equals "$(shards_for '50000 100000' max)" "1" "half a CPU: at least 1 shard"
+    assert_equals "$(shards_for '250000 100000' max)" "2" "2.5 CPUs, memory max: rounds down to 2"
+    assert_equals "$(shards_for 'max 100000' $((3 * gib)))" "3" "cpu max, 3 GiB: 3 shards"
+    assert_equals "$(shards_for 'max 100000' max)" "" "both max: no value"
+    assert_equals "$(env_shards_for 'max 100000' max)" "" "both max: no CFGMS_API_TEST_SHARDS in the env"
+    assert_equals "$(shards_for - $((2 * gib)))" "2" "cpu.max missing: CPUs unlimited, memory gives 2"
+    assert_equals "$(shards_for '300000 100000' -)" "3" "memory.max missing: memory unlimited, CPUs give 3"
+    assert_equals "$(shards_for - -)" "" "both files missing: no value"
+    assert_equals "$(env_shards_for - -)" "" "both files missing: no CFGMS_API_TEST_SHARDS in the env"
+    assert_equals "$(shards_for 'max 100000' 99999999999999999999)" "" "a 20-digit memory.max counts as unlimited"
+    assert_equals "$(env_shards_for '400000 100000' $((4 * gib)))" "CFGMS_API_TEST_SHARDS=4" \
+        "fsv_env_assignments carries the computed value"
+
+    local bad out
+    for bad in 'abc' '4;rm -rf /' '$(id)' '400000' '400000 0' '400000 x' '-400000 100000' \
+               '400000 100000 1' '４00000 100000'; do
+        out=$(shards_for "$bad" $((4 * gib)))
+        assert_equals "$out" "1" "cpu.max $(printf '%q' "$bad"): unrecognised content yields 1"
+        out=$(env_shards_for "$bad" $((4 * gib)))
+        assert_equals "$out" "CFGMS_API_TEST_SHARDS=1" "cpu.max $(printf '%q' "$bad"): only a digit reaches the env"
+    done
+    for bad in 'abc' '4G' '$(id)' '-1' '1e9' '٤'; do
+        out=$(env_shards_for '400000 100000' "$bad")
+        assert_equals "$out" "CFGMS_API_TEST_SHARDS=1" "memory.max $(printf '%q' "$bad"): yields 1, never its text"
+    done
+
+    assert_equals "$(env_matches_for '400000 100000' $((4 * gib)))" "match" \
+        "fsv_env_matches accepts the env carrying the derived value"
+    assert_equals "$(env_matches_for '400000 100000' $((4 * gib)) CFGMS_API_TEST_SHARDS=8)" "nomatch" \
+        "fsv_env_matches refuses a different CFGMS_API_TEST_SHARDS"
+    assert_equals "$(env_matches_for 'max 100000' max)" "match" \
+        "fsv_env_matches accepts the env with no derived value"
+    assert_equals "$(env_matches_for 'max 100000' max CFGMS_API_TEST_SHARDS=8)" "nomatch" \
+        "fsv_env_matches refuses a CFGMS_API_TEST_SHARDS the entrypoint did not derive"
 }
 
 test_validator_propagates_failure() {
@@ -569,6 +663,7 @@ run_test "B3 — template path and effort guards" test_prompt_template_and_effor
 run_test "C1 — no git/GitHub writes in either entrypoint" test_entrypoints_have_no_git_or_github_writes
 run_test "D1 — validator scrubs env, copies candidate, runs the target" test_validator_scrubs_env_and_runs_target
 run_test "D1b — validator passes the validated base branch to make" test_validator_base_branch
+run_test "D1c — validator derives api.test shards from the cgroup limits" test_validator_api_test_shards
 run_test "D2 — validator exit code is make's" test_validator_propagates_failure
 run_test "D3 — validator fails closed" test_validator_fails_closed
 run_test "D4 — validator root phase touches no candidate" test_validator_root_phase_touches_no_candidate

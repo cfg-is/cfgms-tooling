@@ -14,7 +14,9 @@
 #   /home/agent/.cache/fsm-tmp          per-run temp dir
 #
 # make sees CFGMS_VALIDATOR=1: the cfgms Makefile keeps the build and test
-# cache (no `go clean -testcache`) only in this container.
+# cache (no `go clean -testcache`) only in this container. make also sees
+# CFGMS_API_TEST_SHARDS, derived from the container's cgroup CPU and memory
+# limits (fsv_api_test_shards), when either is set.
 #
 # Order of operations:
 #   1. as root: init-firewall.sh (a validator egress fragment with no model
@@ -41,6 +43,79 @@ FSV_PATH=/go/bin:/usr/local/go/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr
 FSV_GOCACHE="${FSV_HOME}/.cache/go-build"
 FSV_TMPDIR="${FSV_HOME}/.cache/fsm-tmp"
 FSV_FIREWALL_HARNESS=validator
+FSV_CGROUP_DIR=/sys/fs/cgroup
+FSV_API_SHARDS_MAX=8
+# Memory budget per api.test shard: one -race api.test shard plus its share of
+# the link. An estimate, not a measurement: 8 shards in a 4 GiB container were
+# OOM-killed, so a shard needs more than 512 MiB; 1 GiB is the working figure.
+FSV_API_SHARD_BYTES=1073741824
+
+# fsv_cgroup_line <file> -- the first line of a cgroup interface file, or
+# nothing when the file is missing or unreadable. Never fails.
+fsv_cgroup_line() {
+    local line=""
+    [[ -r "$1" ]] || return 0
+    { IFS= read -r line || true; } < "$1" 2>/dev/null || true
+    printf '%s' "$line"
+}
+
+# fsv_api_test_shards -- the api.test shard count for the cfgms Makefile
+# (CFGMS_API_TEST_SHARDS), from this container's own cgroup v2 limits. The
+# Makefile's default is $(nproc), which inside the container is the host's
+# core count: --cpus is a CFS quota, not a cpuset.
+#   cpus   = floor(quota / period) of cpu.max, at least 1
+#   memory = floor(memory.max / FSV_API_SHARD_BYTES), at least 1
+#   shards = min(cpus, memory), clamped to 1..FSV_API_SHARDS_MAX
+# A missing file or "max" leaves that dimension unlimited. With both unlimited
+# nothing is printed, and the Makefile's default applies. Content that is not
+# the cgroup v2 format yields 1: the slowest run, but never an OOM kill and
+# never a failed start. Values longer than 18 digits (beyond 2^59) count as
+# unlimited, so the arithmetic cannot overflow. Prints one digit or nothing;
+# like fsv_base_branch, the digits are listed one by one under LC_ALL=C.
+# Called as root before the drop and again as agent: cpu.max and memory.max
+# are world-readable (0644), so both passes compute the same value.
+fsv_api_test_shards() {
+    local LC_ALL=C d='0123456789' cpu mem quota period
+    local num="^[${d}]{1,18}\$" big="^[${d}]{19,}\$"
+    local bad=0 cpus="" mems="" n=""
+    cpu="$(fsv_cgroup_line "${FSV_CGROUP_DIR}/cpu.max")"
+    mem="$(fsv_cgroup_line "${FSV_CGROUP_DIR}/memory.max")"
+    if [[ -n "$cpu" ]]; then
+        quota="${cpu%% *}"
+        period="${cpu#* }"
+        if [[ "$cpu" != *" "* || ! "$period" =~ $num ]] || (( 10#$period == 0 )); then
+            bad=1
+        elif [[ "$quota" =~ $num ]]; then
+            cpus=$(( 10#$quota / 10#$period ))
+            (( cpus >= 1 )) || cpus=1
+        elif [[ "$quota" != max && ! "$quota" =~ $big ]]; then
+            bad=1
+        fi
+    fi
+    if [[ -n "$mem" ]]; then
+        if [[ "$mem" =~ $num ]]; then
+            mems=$(( 10#$mem / FSV_API_SHARD_BYTES ))
+            (( mems >= 1 )) || mems=1
+        elif [[ "$mem" != max && ! "$mem" =~ $big ]]; then
+            bad=1
+        fi
+    fi
+    if (( bad )); then
+        echo "WARNING: unrecognised cgroup cpu.max/memory.max content; api.test shards = 1" >&2
+        n=1
+    elif [[ -n "$cpus" || -n "$mems" ]]; then
+        n="${cpus:-$mems}"
+        if [[ -n "$mems" ]] && (( mems < n )); then
+            n="$mems"
+        fi
+        (( n <= FSV_API_SHARDS_MAX )) || n="$FSV_API_SHARDS_MAX"
+        (( n >= 1 )) || n=1
+    fi
+    if [[ "$n" =~ ^[12345678]$ ]]; then
+        printf '%s\n' "$n"
+    fi
+    return 0
+}
 
 # fsv_base_branch -- the launcher's CFGMS_BASE_BRANCH (validator.py sets the
 # run's base branch), else main. A value that is not a plain branch name
@@ -65,12 +140,14 @@ fsv_base_branch() {
 # Values are constants, except TMPDIR/GOCACHE, which fall back to private
 # directories when the per-run mounts are missing or not writable, and
 # CFGMS_BASE_BRANCH, which is the validated launcher value (fsv_base_branch):
-# the cfgms gates read the base as origin/<base>.
+# the cfgms gates read the base as origin/<base>. CFGMS_API_TEST_SHARDS is
+# printed only when fsv_api_test_shards derives a value from the cgroup limits.
 fsv_env_assignments() {
-    local tmpdir="$FSV_TMPDIR" gocache="$FSV_GOCACHE" base
+    local tmpdir="$FSV_TMPDIR" gocache="$FSV_GOCACHE" base shards
     [[ -d "$tmpdir" && -w "$tmpdir" ]] || tmpdir=/tmp
     [[ -d "$gocache" && -w "$gocache" ]] || gocache="${FSV_HOME}/.cache/fsm-go-build"
     base="$(fsv_base_branch)" || return 1
+    shards="$(fsv_api_test_shards)"
     printf '%s\n' \
         "PATH=${FSV_PATH}" \
         "HOME=${FSV_HOME}" \
@@ -90,6 +167,9 @@ fsv_env_assignments() {
         "CFGMS_AUTONOMOUS=true" \
         "CFGMS_VALIDATOR=1" \
         "CFGMS_BASE_BRANCH=${base}"
+    if [[ -n "$shards" ]]; then
+        printf '%s\n' "CFGMS_API_TEST_SHARDS=${shards}"
+    fi
 }
 
 # fsv_env_matches <NAME=VALUE>...

@@ -333,6 +333,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
     if target_label:
         argv += ["--label", target_label]
     argv += [
+        # The entrypoint derives CFGMS_API_TEST_SHARDS from these two limits.
         "--memory=4g", "--cpus=4", "--stop-timeout=60",
         "--pids-limit", "8192", "--security-opt", "no-new-privileges",
         "--cap-add", "NET_ADMIN",
