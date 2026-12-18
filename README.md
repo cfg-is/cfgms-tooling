@@ -348,9 +348,10 @@ third (`head_already_reviewed`) once two are clean, or
 (`head_and_body_already_reviewed`) once one FAILED with the current body. The
 preflight recommends the next review or the enqueue from the same records.
 
-The body hash is the lowercase hex sha256 of the PR body with trailing
-newlines removed (`review_record.py body_sha256`; in bash
-`printf '%s' "$body" | sha256sum`, with the body read through `$(...)`). A
+The body hash is the lowercase hex sha256 of the PR body in UTF-8, with NUL
+characters and trailing newlines removed and a lone surrogate read as U+FFFD.
+It has one implementation, `review_record.py body_sha256`; bash callers pipe
+the body into `review_record.py hash`. A
 FAIL that is only about the PR body is repaired by a body edit, without a new
 commit: for class claude_dir and dependency the runs of the older body no
 longer count, and for a slice or a no-story PR of another class review-pr and

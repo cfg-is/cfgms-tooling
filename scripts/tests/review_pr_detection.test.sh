@@ -882,6 +882,18 @@ if [[ "${1:-}" == inspect && -n "${DOCKER_INSPECT_OUT:-}" ]]; then
   echo "inspect" >> "$PR_ROOT/docker-wait.txt"
   echo "$DOCKER_INSPECT_OUT"; exit "${DOCKER_INSPECT_RC:-0}"
 fi
+# a review run's containers after a failed docker run: DOCKER_RUN_STATE is
+# the state of the one container listed (none when unset); "fail" fails the
+# read. docker rm calls are logged.
+if [[ "${1:-}" == ps && "$*" == *"label=review_run="* ]]; then
+  [[ "${DOCKER_RUN_STATE:-}" == fail ]] && exit 1
+  [[ -n "${DOCKER_RUN_STATE:-}" ]] && echo "c0ffee ${DOCKER_RUN_STATE}"
+  exit 0
+fi
+if [[ "${1:-}" == rm ]]; then
+  echo "$*" >> "$PR_ROOT/docker-rm.txt"
+  exit 0
+fi
 exit 0
 STUB
 chmod +x "$PR_ROOT/bin/docker"
@@ -1174,6 +1186,26 @@ run_nostory approval-rec false "" ".claude/settings.json\t\tmodified"
 assert_adv "approval: the run is recorded and labelled, no verdict folder is mounted" \
   "grep -qE '^REVIEW_RUN:4242:r[0-9]{8}T[0-9]{6}Z-4242-[0-9a-f]{16}:${NOSTORY_HEAD}\$' '$PR_ROOT/launch-approval-rec.out' && grep -qE '^review_run=r[0-9TZ-]+[0-9a-f]{16}\$' '$PR_ROOT/docker-args.txt' && ! grep -qF ':/review-verdict' '$PR_ROOT/docker-args.txt'"
 rm -rf "$PR_ROOT/records"
+# docker run -d fails: the run's record is dropped only when no review ran
+# (no container with its label, or only a `created` one, which is removed)
+run_fail_case() {  # run_fail_case <label> <DOCKER_RUN_STATE or "">
+  rm -rf "$PR_ROOT/records" "$PR_ROOT/docker-rm.txt"
+  DOCKER_RUN_FAIL=1 DOCKER_RUN_STATE="$2" run_nostory "$1" false "" ".claude/settings.json\t\tmodified"
+}
+pending_runs() { find "$PR_ROOT/records/pending" -name 'r*.json' 2>/dev/null | wc -l; }
+run_fail_case runfail-none ""
+assert_adv "failed docker run, no container: reported, the record is cancelled" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-none.out' && grep -q '^REVIEW_RUN:4242:' '$PR_ROOT/launch-runfail-none.out' && [[ \$(pending_runs) == 0 ]] && [[ -z \$(ls -A '$PR_ROOT/records/outbox') ]]"
+run_fail_case runfail-created created
+assert_adv "failed docker run, only a created container: removed by its id, the record is cancelled" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-created.out' && [[ \$(pending_runs) == 0 ]] && grep -qx 'rm c0ffee' '$PR_ROOT/docker-rm.txt'"
+run_fail_case runfail-running running
+assert_adv "failed docker run, but a container is running: the record is kept, nothing removed" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-running.out' && [[ \$(pending_runs) == 1 ]] && [[ ! -e '$PR_ROOT/docker-rm.txt' ]]"
+run_fail_case runfail-unknown fail
+assert_adv "failed docker run, containers cannot be listed: the record is kept" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-unknown.out' && [[ \$(pending_runs) == 1 ]]"
+rm -rf "$PR_ROOT/records" "$PR_ROOT/docker-rm.txt"
 
 # approval: the settings files, ADRs, product intent
 for ap in .claude/settings.json .claude/settings.local.json docs/architecture/decisions/031-x.md docs/product/vision.md; do

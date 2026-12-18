@@ -61,10 +61,11 @@ is the same, "unknown" when there is no record for that PR and head, the
 newest one has no body hash, or the folders cannot be trusted. A caller
 treats "unknown" as "not changed".
 
-The body hash (body_sha256) is the lowercase hex sha256 of the PR body with
-trailing newlines removed, as `gh pr view <N> --json body --jq .body` prints
-it. In bash: printf '%s' "$body" | sha256sum | cut -d' ' -f1, with $body read
-through $(...), which removes the trailing newlines.
+The body hash (body_sha256) is the lowercase hex sha256 of the PR body in
+UTF-8, with NUL characters and trailing newlines removed and a lone
+surrogate (or an invalid UTF-8 byte) read as U+FFFD. It has one
+implementation, body_sha256 here: the bash callers pipe the body into
+`review_record.py hash`.
 
 Fail closed:
 
@@ -88,6 +89,8 @@ Command line:
                                        print "yes", "no" or "unknown".
   review_record.py cancel <run_id>     drop the pending record and the outbox of
                                        a run whose container never started.
+  review_record.py hash                print the body hash of the PR body read
+                                       on stdin.
   review_record.py collect             collect only; prints the number of runs
                                        it closed, or "unknown".
 """
@@ -122,10 +125,26 @@ class Untrusted(Exception):
     pass
 
 
+def _normal_body(body):
+    """The PR body as every caller sees it: a str in which a lone surrogate
+    (a "\\ud800" escape in JSON) is U+FFFD, as gh and other Go JSON readers
+    decode it; bytes are read as UTF-8 with each invalid byte as U+FFFD.
+    NUL characters are removed (bash drops them from a $(...) value), then
+    trailing newlines."""
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", "replace")
+    body = body or ""
+    # A valid surrogate pair stays one character; a lone one becomes U+FFFD.
+    body = body.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return body.replace("\0", "").rstrip("\n")
+
+
 def body_sha256(body):
-    """The body hash: lowercase hex sha256 of the PR body (UTF-8) with
-    trailing newlines removed."""
-    return hashlib.sha256((body or "").rstrip("\n").encode("utf-8")).hexdigest()
+    """The body hash: lowercase hex sha256 of the PR body (str or bytes) in
+    UTF-8, NUL characters removed, trailing newlines removed. Never raises.
+    The only implementation: the bash callers pipe the body into
+    `review_record.py hash`."""
+    return hashlib.sha256(_normal_body(body).encode("utf-8")).hexdigest()
 
 
 def _body_of(rec):
@@ -534,6 +553,9 @@ def main(argv):
             cancel(argv[2])
         except (OSError, Untrusted):
             return 1
+        return 0
+    if len(argv) == 2 and argv[1] == "hash":
+        print(body_sha256(sys.stdin.buffer.read()))
         return 0
     if len(argv) == 2 and argv[1] == "base":
         print(base_dir())

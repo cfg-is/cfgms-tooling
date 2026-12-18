@@ -1875,11 +1875,10 @@ _no_story_files_check() {
 }
 
 # _body_sha256 <body>
-#   The body hash of a PR body (review_record.py body_sha256): the lowercase
-#   hex sha256 of the body with trailing newlines removed. <body> must come
-#   from $(...), which removes them.
+#   The body hash of a PR body, from its one implementation
+#   (review_record.py hash, body_sha256): the body goes in on stdin.
 _body_sha256() {
-  printf '%s' "$1" | sha256sum | cut -d' ' -f1
+  printf '%s' "$1" | python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" hash
 }
 
 # _pr_body_sha256 <pr_num>
@@ -5465,10 +5464,29 @@ PROMPT_EOF
       # Launch failed — the EXIT trap releases the lease.
       echo "LAUNCH_FAILED:${container_name}:${container_id}"
       ledger_append_launch_failed "$container_name" "review"
-      # No review ran: drop its pending record, so the next review-pr does
-      # not read it as the newest run of this head.
-      if [[ -n "$review_run_id" ]]; then
-        python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" cancel "$review_run_id" >/dev/null 2>&1 || true
+      # The run's pending record is dropped only when no review ran: no
+      # container carries its review_run label, or each one only reached
+      # `created` (it is then removed by its exact id). A container that
+      # started keeps the record, so its run is collected as usual; when the
+      # containers cannot be listed, the record is kept too.
+      if [[ -n "$review_run_id" ]] && run_containers=$(docker ps -a --filter "label=review_run=${review_run_id}" \
+           --format '{{.ID}} {{.State}}' 2>/dev/null); then
+        run_started=false
+        run_created=()
+        while read -r run_cid run_state; do
+          [[ -n "$run_cid" ]] || continue
+          if [[ "$run_state" == created && "$run_cid" =~ ^[0-9a-f]{1,64}$ ]]; then
+            run_created+=("$run_cid")
+          else
+            run_started=true
+          fi
+        done <<< "$run_containers"
+        if ! $run_started; then
+          for run_cid in "${run_created[@]}"; do
+            docker rm "$run_cid" >/dev/null 2>&1 || true
+          done
+          python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" cancel "$review_run_id" >/dev/null 2>&1 || true
+        fi
       fi
       rm -rf "$clone_dir"
       echo "CLEANED:clone:${clone_dir}"

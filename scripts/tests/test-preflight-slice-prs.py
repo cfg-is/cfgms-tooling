@@ -911,6 +911,36 @@ class FailedHeadBodyEdit(unittest.TestCase):
         finally:
             os.chmod(self.records, 0o700)
 
+    def test_a_lone_surrogate_body_does_not_stop_the_preflight(self):
+        body = json.loads('"the claim \\ud800"')
+        self.started("the claim �")
+        summaries = self.pf._build_pr_summaries([raw_pr(body=body, comments=[review("FAIL")])])
+        self.assertEqual(summaries[0]["body_sha256"], self.pf.review_record.body_sha256("the claim �"))
+        for pr in self.cases("FAIL", body):
+            self.assertEqual(self.rec(pr)["action"], "skip")
+
+    def test_a_body_hash_error_fails_closed(self):
+        """Should the body hash raise, the preflight goes on: a FAIL of the
+        head stands, and a claude_dir count cannot be read."""
+        self.started("the claim: one file")
+        rr = self.pf.review_record
+        real = rr.body_sha256
+
+        def broken(body):
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "test")
+        rr.body_sha256 = broken
+        try:
+            summaries = self.pf._build_pr_summaries([raw_pr(body="the claim: two files")])
+            self.assertEqual(summaries[0]["body_sha256"], "")
+            for pr in self.cases("FAIL", "the claim: two files"):
+                self.assertEqual(self.rec(pr)["action"], "skip")
+            pr = raw_pr(head=NOSTORY, body="x", comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]}
+            r = self.rec(pr)
+            self.assertEqual(r["action"], "skip")
+            self.assertIn("cannot be read or trusted", r["reason"])
+        finally:
+            rr.body_sha256 = real
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -457,7 +457,7 @@ class BodyHash(unittest.TestCase):
             meta_file = os.path.join(tmp, "meta.json")
             with open(meta_file, "w", encoding="utf-8") as fh:
                 json.dump({"body": FIXED_BODY}, fh)
-            # the bash form, with the body read through $(...)
+            # a plain sha256 of the body read through $(...): the same value
             r = subprocess.run(["bash", "-c", 'body=$(cat "$1"); printf \'%s\' "$body" | sha256sum | cut -d\' \' -f1',
                                 "_", body_file], capture_output=True, text=True)
             self.assertEqual(r.stdout.strip(), FIXED_BODY_SHA)
@@ -466,6 +466,39 @@ class BodyHash(unittest.TestCase):
                                 '_body_sha256 "$body"', "_", DISPATCH, meta_file],
                                capture_output=True, text=True)
             self.assertEqual(r.stdout.strip().splitlines()[-1], FIXED_BODY_SHA)
+            # the hash subcommand, the body on stdin
+            r = subprocess.run([sys.executable, PATH, "hash"], input=FIXED_BODY.encode("utf-8"),
+                               capture_output=True)
+            self.assertEqual(r.stdout.decode().strip(), FIXED_BODY_SHA)
+
+    def bash_hash(self, printf_format):
+        """agent-dispatch.sh _body_sha256 of the body printf <format> makes,
+        read through $(...) as review-pr and po-act.sh read a body."""
+        r = subprocess.run(["bash", "-c", 'source "$1" 2>/dev/null; body=$(printf "$2" 2>/dev/null); '
+                            '_body_sha256 "$body" 2>/dev/null', "_", DISPATCH, printf_format],
+                           capture_output=True, text=True)
+        return r.stdout.strip().splitlines()[-1]
+
+    def test_a_nul_is_dropped_in_both_paths(self):
+        want = rr.body_sha256("a\0b\n\n")
+        self.assertEqual(want, rr.body_sha256("ab"))
+        self.assertEqual(self.bash_hash("a\\0b\\n\\n"), want)
+        r = subprocess.run([sys.executable, PATH, "hash"], input=b"a\0b\n", capture_output=True)
+        self.assertEqual(r.stdout.decode().strip(), want)
+
+    def test_a_lone_surrogate_never_raises_and_matches_the_bash_path(self):
+        # GitHub's "\ud800" reaches bash through gh (Go JSON) as U+FFFD
+        want = rr.body_sha256("x\ud800y")
+        self.assertRegex(want, rr.BODY_RE)
+        self.assertEqual(want, rr.body_sha256("x�y"))
+        self.assertEqual(want, rr.body_sha256(json.loads('"x\\ud800y"')))
+        self.assertEqual(self.bash_hash("x\\357\\277\\275y"), want)
+        # an invalid UTF-8 byte on stdin is U+FFFD too
+        r = subprocess.run([sys.executable, PATH, "hash"], input=b"x\xffy", capture_output=True)
+        self.assertEqual(r.stdout.decode().strip(), want)
+        # a valid surrogate pair is one character, not two U+FFFD
+        self.assertEqual(rr.body_sha256("😀"), rr.body_sha256("\U0001F600"))
+        self.assertNotEqual(rr.body_sha256("\U0001F600"), rr.body_sha256("��"))
 
 
 class BodyRecords(Base):

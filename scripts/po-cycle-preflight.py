@@ -158,6 +158,17 @@ def _review_record_counts(pr_num, head, body_sha=None):
         return None
 
 
+def _body_hash(body):
+    """The body hash of a PR body (review_record.py body_sha256), or "" when
+    it cannot be computed. "" is no body hash: body-changed is "unknown" (a
+    FAIL of the head stands) and the claude_dir and dependency counts cannot
+    be read, so an error fails closed and never stops the preflight."""
+    try:
+        return review_record.body_sha256(body)
+    except Exception:  # fail closed: no body hash
+        return ""
+
+
 def _review_body_changed(pr_num, head, body_sha):
     """review_record.py body-changed for this PR and head: "yes" when the
     host's newest review run of the head was started with another PR body,
@@ -5622,7 +5633,7 @@ def _build_pr_summaries(prs):
             # The body hash of the PR body (review_record.py body_sha256): a
             # FAIL of the head stands only while the body is the one the
             # host's newest review run of the head saw (_reviewed_head).
-            "body_sha256": review_record.body_sha256(body),
+            "body_sha256": _body_hash(body),
             "latest_review_landing_verdict": review_landing_verdict,
             "closing_issue_numbers": [n for n in pr.get("closing_issue_numbers", []) if isinstance(n, int)],
             # Queue removals after the latest verdict comment. For a slice:
