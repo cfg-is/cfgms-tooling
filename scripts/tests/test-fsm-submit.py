@@ -36,7 +36,7 @@ RID = "0123456789abcdef0123456789abcdef"
 # The command reads CFGMS_BASE_BRANCH from the environment it inherits; the
 # workspace names the base under the same branch (the suite runs with the base
 # branch of the host: develop, or main).
-BRANCH = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+BRANCH = os.environ.get("CFGMS_BASE_BRANCH") or "main"
 BASE_REF = f"refs/remotes/origin/{BRANCH}"
 
 

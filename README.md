@@ -31,7 +31,8 @@ git submodule update --init
 ## Base branch
 
 The cfgms branch the pipeline merges into is one value, `CFGMS_BASE_BRANCH`
-(default `develop`). Every script that clones, fetches, rebases onto, checks
+(default `main`; `develop` is retired, frozen and read-only, and is used only
+when set explicitly). Every script that clones, fetches, rebases onto, checks
 the base of, or queries the merge queue of that branch reads it from:
 
 - `scripts/lib/base-branch.sh` for the shell scripts (`agent-dispatch.sh`,
@@ -55,27 +56,25 @@ base is not this branch, and a protected head (`develop`, `main`, the base,
 The FSM:
 
 - A new run takes `CFGMS_FSM_BASE_BRANCH` if it is set (the older FSM-only
-  override), else `CFGMS_BASE_BRANCH`, else `develop`, and writes it into its
+  override), else `CFGMS_BASE_BRANCH`, else `main`, and writes it into its
   `run.json`. A resumed run keeps the base it started with.
 - The workspace and validator clones name the fetched base
   `refs/remotes/origin/<base>`. The run's base also goes into the agent,
   owner and validator containers as `CFGMS_BASE_BRANCH`. `slice-submit` reads
   `origin/$CFGMS_BASE_BRANCH`, and the validator entrypoint keeps the value
   (checked) in the scrubbed environment that `make` sees. The entrypoint and
-  `slice-submit` are baked into the agent image, so a value other than
-  `develop` needs the image rebuilt from this commit.
+  `slice-submit` are baked into the agent image, so an image built before
+  `main` became the default falls back to `develop` when `CFGMS_BASE_BRANCH`
+  is unset: rebuild the image.
 
 Tooling CI checks out cfgms at the repository variable `CFGMS_BASE_BRANCH`
-(default `develop`) and runs the suite with it.
+(default `main`) and runs the suite with it.
 
-**Before `CFGMS_BASE_BRANCH=main` is set:** the cfgms `Makefile` (the
-complexity and duplication gates) and `scripts/complexity/gittree.go` read
-`origin/develop` by name. While the base is `develop` nothing changes. For
-`main`, cfgms must first read its base from the same value, for example a
-Makefile `BASE_BRANCH ?= $(or $(CFGMS_BASE_BRANCH),develop)` passed to the
-complexity tool, so that the validator clone (which then holds only
-`origin/main`) and a host checkout gate against `origin/main`. The validator
-container already passes `CFGMS_BASE_BRANCH` to `make`.
+The cfgms `Makefile` (the complexity and duplication gates, `test-frontend`)
+and `scripts/complexity/gittree.go` read their base from `CFGMS_BASE_BRANCH`
+too, so the validator clone (which holds only `origin/<base>`) and a host
+checkout gate against the same branch. The validator container passes
+`CFGMS_BASE_BRANCH` to `make`.
 
 ## Changing the tooling
 

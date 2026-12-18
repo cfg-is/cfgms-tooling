@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """
-Tests: the cfgms base branch knob, CFGMS_BASE_BRANCH (default develop).
+Tests: the cfgms base branch knob, CFGMS_BASE_BRANCH (default main).
 
   - scripts/fsm/basebranch.py and scripts/lib/base-branch.sh accept and refuse
     the same values (one table, both helpers);
   - name() / fsm_name(): CFGMS_FSM_BASE_BRANCH first for the FSM, then
-    CFGMS_BASE_BRANCH, then develop; an invalid value is refused;
+    CFGMS_BASE_BRANCH, then main; an invalid value is refused;
   - the FSM pieces that name the base: the supervisor's run params, the
     workspace and validator clones (refs/remotes/origin/<base>), the
     container argvs (CFGMS_BASE_BRANCH=<base>), the owner argv check, the
@@ -119,28 +119,45 @@ class TestRule(unittest.TestCase):
             self.assertEqual((p.returncode, p.stdout), (0, v + "\n"))
             self.assertEqual(sh_accepts(v)[:2], (True, v))
 
-    def test_shell_default_is_develop(self):
+    def test_shell_default_is_main(self):
         p = subprocess.run(["bash", "-c", 'unset CFGMS_BASE_BRANCH; source "$1" && '
                             'printf "%s %s" "$CFGMS_BASE_BRANCH" "$CFGMS_BASE_REF"', "_",
                             str(SH_HELPER)], capture_output=True, text=True,
                            env={"PATH": os.environ["PATH"]})
-        self.assertEqual(p.stdout, "develop refs/remotes/origin/develop")
+        self.assertEqual(p.stdout, "main refs/remotes/origin/main")
         ok, out, _ = sh_accepts("")
         self.assertTrue(ok)
+        self.assertEqual(out, "main")
+        # develop is retired but still taken when set explicitly
+        ok, out, _ = sh_accepts("develop")
+        self.assertTrue(ok)
         self.assertEqual(out, "develop")
+
+    def test_entrypoint_default_is_main(self):
+        ep = L.TOOLING / "devcontainer" / "fsm-validate-entrypoint.sh"
+        for env, want in (({}, "main"), ({"CFGMS_BASE_BRANCH": ""}, "main"),
+                          ({"CFGMS_BASE_BRANCH": "develop"}, "develop")):
+            p = subprocess.run(["bash", "-c", 'eval "$(sed -n "/^fsv_base_branch() {/,/^}/p" "$1")"'
+                                ' && fsv_base_branch', "_", str(ep)],
+                               env=dict({"PATH": os.environ["PATH"]}, **env),
+                               capture_output=True, text=True)
+            self.assertEqual((p.returncode, p.stdout), (0, want + "\n"), env)
 
 
 class TestNames(unittest.TestCase):
     def test_name(self):
-        self.assertEqual(basebranch.name({}), "develop")
-        self.assertEqual(basebranch.name({"CFGMS_BASE_BRANCH": ""}), "develop")
+        self.assertEqual(basebranch.DEFAULT, "main")
+        self.assertEqual(basebranch.name({}), "main")
+        self.assertEqual(basebranch.name({"CFGMS_BASE_BRANCH": ""}), "main")
         self.assertEqual(basebranch.name({"CFGMS_BASE_BRANCH": "main"}), "main")
+        self.assertEqual(basebranch.name({"CFGMS_BASE_BRANCH": "develop"}), "develop")
         with self.assertRaises(basebranch.InvalidBaseBranch):
             basebranch.name({"CFGMS_BASE_BRANCH": "main;x"})
 
     def test_fsm_name_precedence(self):
-        self.assertEqual(basebranch.fsm_name({}), "develop")
+        self.assertEqual(basebranch.fsm_name({}), "main")
         self.assertEqual(basebranch.fsm_name({"CFGMS_BASE_BRANCH": "main"}), "main")
+        self.assertEqual(basebranch.fsm_name({"CFGMS_BASE_BRANCH": "develop"}), "develop")
         self.assertEqual(basebranch.fsm_name({"CFGMS_BASE_BRANCH": "main",
                                               "CFGMS_FSM_BASE_BRANCH": "develop"}), "develop")
         self.assertEqual(basebranch.fsm_name({"CFGMS_FSM_BASE_BRANCH": "main"}), "main")
@@ -171,7 +188,8 @@ class TestSupervisorParams(unittest.TestCase):
             return supervisor._params_from_args(self.args())
 
     def test_base_branch_of_a_new_run(self):
-        self.assertEqual(self.params({})["base_branch"], "develop")
+        self.assertEqual(self.params({})["base_branch"], "main")
+        self.assertEqual(self.params({"CFGMS_BASE_BRANCH": "develop"})["base_branch"], "develop")
         self.assertEqual(self.params({"CFGMS_BASE_BRANCH": "main"})["base_branch"], "main")
         self.assertEqual(self.params({"CFGMS_BASE_BRANCH": "main",
                                       "CFGMS_FSM_BASE_BRANCH": "develop"})["base_branch"], "develop")
@@ -343,7 +361,8 @@ class TestAdrPublish(unittest.TestCase):
                               env=env, capture_output=True, text=True)
 
     def test_base_follows_the_knob(self):
-        self.assertEqual(self.base_of(None).stdout.strip(), "develop")
+        self.assertEqual(self.base_of(None).stdout.strip(), "main")
+        self.assertEqual(self.base_of("develop").stdout.strip(), "develop")
         self.assertEqual(self.base_of("main").stdout.strip(), "main")
         p = self.base_of("main;x")
         self.assertNotEqual(p.returncode, 0)
@@ -367,6 +386,8 @@ class TestTestcell(unittest.TestCase):
             with mock.patch.dict(os.environ, {"CFGMS_BASE_BRANCH": "main"}):
                 self.assertEqual(cellconfig.load_config(str(p)).branch, "main")
             with mock.patch.dict(os.environ, {"CFGMS_BASE_BRANCH": ""}):
+                self.assertEqual(cellconfig.load_config(str(p)).branch, "main")
+            with mock.patch.dict(os.environ, {"CFGMS_BASE_BRANCH": "develop"}):
                 self.assertEqual(cellconfig.load_config(str(p)).branch, "develop")
             raw["branch"] = "release/v1"
             p.write_text(json.dumps(raw))

@@ -35,7 +35,7 @@ args="\$*"
 case "\$args" in
   *headRefOid*) echo "$SHA" ;;
   *"--json author,labels"*) echo '{"author":{"login":"outsider"},"labels":[]}' ;;
-  *baseRefName*) echo "${CFGMS_BASE_BRANCH:-develop}" ;;
+  *baseRefName*) echo "${CFGMS_BASE_BRANCH:-main}" ;;
   *headRefName*) echo feature/story-12-agent ;;
   *) : ;;
 esac
@@ -167,7 +167,7 @@ check "missing pipeline.yaml refusal names it exactly" \
 # origin; the docker stub records its argv.
 ML="$TMP/mount-launch"
 mkdir -p "$ML"
-git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$ML/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-main}" "$ML/origin"
 git -C "$ML/origin" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
 git -C "$ML/origin" branch feature/story-4242-agent
 git clone -q "$ML/origin" "$ML/repo"
@@ -191,7 +191,7 @@ check "review-pr mounts \${REPO_ROOT}/.claude/pipeline.yaml at /opt/cfgms-truste
 check "no mount sources pipeline.yaml from the PR clone" \
   '! grep -E ":/opt/cfgms-trusted/.claude/pipeline.yaml" "$ML/docker-args.txt" | grep -qvxF "$ML/repo/.claude/pipeline.yaml:/opt/cfgms-trusted/.claude/pipeline.yaml:ro"'
 check "review-pr passes the base branch into the container" \
-  'grep -qxF "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH:-develop}" "$ML/docker-args.txt"'
+  'grep -qxF "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH:-main}" "$ML/docker-args.txt"'
 
 # The same launch with CFGMS_BASE_BRANCH=main: the container gets main, and the
 # review prompt names main as the base.

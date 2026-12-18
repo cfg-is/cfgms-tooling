@@ -3,7 +3,7 @@
 # is one approvable command. Companion to po-cycle-preflight.py.
 #
 # All actions target the cfg-is/cfgms repo and the merge queue of the base branch
-# (CFGMS_BASE_BRANCH, default develop; lib/base-branch.sh, read through
+# (CFGMS_BASE_BRANCH, default main; lib/base-branch.sh, read through
 # agent-dispatch.sh).
 #
 # Subcommands:

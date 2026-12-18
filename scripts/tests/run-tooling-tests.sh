@@ -147,13 +147,13 @@ test_create_clone_stale_branch_deletion() {
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
     # Create a bare "remote" repo with a develop branch
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # Create a stale feature branch on the remote that carries NO work of its
     # own: it points at an older develop commit, and develop has moved on since.
@@ -164,7 +164,7 @@ test_create_clone_stale_branch_deletion() {
     marker_sha=$(git -C "$host_dir" rev-parse "$branch_name")
     git -C "$host_dir" push origin "$branch_name" >/dev/null 2>&1
     git -C "$host_dir" commit --allow-empty -m "develop moves on" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # A pre-push hook that always fails. Deleting a branch pushes no code, so
     # the delete must not run it (--no-verify); if it did, create-clone fails.
@@ -202,7 +202,7 @@ test_create_clone_stale_branch_deletion() {
     # New clone HEAD must match develop on remote (not the stale marker commit)
     local clone_head develop_sha
     clone_head=$(git -C "$worktree_dir/story-${story_num}" rev-parse HEAD 2>/dev/null || echo "missing")
-    develop_sha=$(git -C "$remote_dir" rev-parse "${CFGMS_BASE_BRANCH:-develop}" 2>/dev/null || echo "unknown")
+    develop_sha=$(git -C "$remote_dir" rev-parse "${CFGMS_BASE_BRANCH:-main}" 2>/dev/null || echo "unknown")
     if [[ "$clone_head" == "$develop_sha" && "$clone_head" != "$marker_sha" ]]; then
         log_pass "create-clone: New branch based on develop HEAD, not stale marker commit"
     else
@@ -228,13 +228,13 @@ test_create_clone_refuses_branch_with_work() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # The dead agent's work: two commits on the story branch, not on develop.
     git -C "$host_dir" checkout -b "$branch_name" >/dev/null 2>&1
@@ -243,7 +243,7 @@ test_create_clone_refuses_branch_with_work() {
     local work_sha
     work_sha=$(git -C "$host_dir" rev-parse HEAD)
     git -C "$host_dir" push origin "$branch_name" >/dev/null 2>&1
-    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
     mkdir -p "$worktree_dir"
 
     local output exit_code=0
@@ -293,13 +293,13 @@ test_create_clone_keep_remote() {
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
     # Create a bare "remote" repo with a develop branch
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # Create a stale feature branch on the remote
     git -C "$host_dir" checkout -b "$branch_name" >/dev/null 2>&1
@@ -307,7 +307,7 @@ test_create_clone_keep_remote() {
     local stale_sha
     stale_sha=$(git -C "$host_dir" rev-parse HEAD)
     git -C "$host_dir" push origin "$branch_name" >/dev/null 2>&1
-    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 
@@ -355,13 +355,13 @@ test_create_clone_deletion_failure() {
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
     # Create a bare "remote" repo with a develop branch
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # Create a stale feature branch on the remote with no commits of its own, so
     # the work guard (Issue #4272) lets it through to the delete under test.
@@ -426,13 +426,13 @@ test_create_clone_duplicate_pr_gate() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 
@@ -1740,13 +1740,13 @@ test_create_clone_item() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 
@@ -1879,7 +1879,7 @@ def load():
             if path.startswith(f'{REPO_PATH}actions/workflows/{wf}/runs?'):
                 return {'total_count': 1, 'workflow_runs': [{
                     'id': 48000000000 + i, 'event': 'schedule', 'status': 'completed',
-                    'conclusion': 'success', 'head_branch': 'develop', 'head_sha': 'a' * 40,
+                    'conclusion': 'success', 'head_branch': os.environ.get('CFGMS_BASE_BRANCH') or 'main', 'head_sha': 'a' * 40,
                     'created_at': '2026-12-16T03:00:00Z'}]}
         if path.startswith(f'{REPO_PATH}actions/runs/') and '/jobs' in path:
             return {'total_count': 0, 'jobs': []}
@@ -2091,13 +2091,13 @@ test_agent_dispatch_create_clone_item() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 

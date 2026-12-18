@@ -1459,7 +1459,7 @@ _BASEBRANCH = None
 
 
 def base_branch():
-    """The cfgms base branch: CFGMS_BASE_BRANCH, default develop, checked by
+    """The cfgms base branch: CFGMS_BASE_BRANCH, default main, checked by
     fsm/basebranch.py (InvalidBaseBranch on a value that is not a plain
     branch name: the cycle stops rather than read another branch). Read at
     each call, from the environment of the run."""
@@ -5819,10 +5819,11 @@ class _DepscanReader:
 
     def newest_run(self, workflow):
         """The newest completed schedule or workflow_dispatch run of
-        `workflow` on develop; None when there is none; _DEPSCAN_FAILED when
-        the read failed."""
+        `workflow` on the base branch (base_branch()); None when there is
+        none; _DEPSCAN_FAILED when the read failed."""
+        base = base_branch()
         path = (f"repos/{REPO}/actions/workflows/{workflow}/runs"
-                f"?branch=develop&status=completed&per_page=20")
+                f"?branch={base}&status=completed&per_page=20")
         data = self.get(path)
         if data is _DEPSCAN_FAILED:
             return _DEPSCAN_FAILED
@@ -5831,7 +5832,7 @@ class _DepscanReader:
             return _DEPSCAN_FAILED
         runs = [r for r in data["workflow_runs"]
                 if isinstance(r, dict) and r.get("event") in DEPSCAN_RUN_EVENTS
-                and r.get("head_branch", "develop") == "develop"
+                and r.get("head_branch", base) == base
                 and r.get("status", "completed") == "completed" and r.get("id")]
         if not runs:
             return None
@@ -5868,12 +5869,13 @@ class _DepscanReader:
         return text
 
     def alert_advisories(self):
-        """Advisories from every page of open Trivy alerts on develop, keyed
-        by (id, package, installed), each with the categories that hold it;
-        None when a page could not be read."""
+        """Advisories from every page of open Trivy alerts on the base
+        branch (base_branch()), keyed by (id, package, installed), each with
+        the categories that hold it; None when a page could not be read."""
+        base = base_branch()
         by_key = {}
         for page in range(1, DEPSCAN_ALERT_MAX_PAGES + 1):
-            path = (f"repos/{REPO}/code-scanning/alerts?ref=refs/heads/develop&state=open"
+            path = (f"repos/{REPO}/code-scanning/alerts?ref=refs/heads/{base}&state=open"
                     f"&tool_name=Trivy&per_page=100&page={page}")
             data = self.get(path)
             if data is None:  # empty body: no alerts

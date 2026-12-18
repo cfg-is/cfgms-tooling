@@ -54,7 +54,7 @@ source "${SCRIPT_DIR}/lib/atomic-lock.sh"
 # Container runtime selection (docker or rootless podman); defines `docker`.
 # shellcheck source=lib/container-runtime.sh
 source "${SCRIPT_DIR}/lib/container-runtime.sh"
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop) whose tip, PRs
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main) whose tip, PRs
 # and merge queue are watched. The state key and event name `develop_sha` keep
 # their names: the watcher's readers parse them.
 # shellcheck source=lib/base-branch.sh
