@@ -71,10 +71,13 @@ Tooling CI checks out cfgms at the repository variable `CFGMS_BASE_BRANCH`
 (default `main`) and runs the suite with it.
 
 The cfgms `Makefile` (the complexity and duplication gates, `test-frontend`)
-and `scripts/complexity/gittree.go` read their base from `CFGMS_BASE_BRANCH`
-too, so the validator clone (which holds only `origin/<base>`) and a host
-checkout gate against the same branch. The validator container passes
-`CFGMS_BASE_BRANCH` to `make`.
+and `scripts/complexity/gittree.go` read `CFGMS_BASE_BRANCH`, but on the cfgms
+side they still default to `develop` (`CFGMS_BASE_BRANCH ?= develop`,
+`defaultBaseBranch = "develop"`); a cfgms change to make `main` their default
+is being filed. Until it lands, a host or interactive run of those targets
+must have `CFGMS_BASE_BRANCH=main` set. The validator container passes the
+run's `CFGMS_BASE_BRANCH` to `make`, so the validator clone (which holds only
+`origin/<base>`) gates against the run's base.
 
 ## Changing the tooling
 

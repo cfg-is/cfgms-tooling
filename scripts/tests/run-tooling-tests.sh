@@ -1927,7 +1927,8 @@ if MODE == 'fresh_cache':
     read_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
     os.makedirs(os.environ['PO_CACHE_DIR'], exist_ok=True)
     with open(SCAN_CACHE, 'w') as f:
-        json.dump({'read_at': read_at, 'advisory_red': False, 'advisories': [], 'jobs': [
+        json.dump({'base': os.environ.get('CFGMS_BASE_BRANCH') or 'main',
+                   'read_at': read_at, 'advisory_red': False, 'advisories': [], 'jobs': [
             {'workflow': wf, 'job': job, 'run_id': 1, 'head_sha': 'a' * 40, 'created_at': read_at,
              'conclusion': 'success', 'verdict': 'green'}
             for wf, job in (('security-scan.yml', 'trivy-scan (scan)'), ('security-scan.yml', 'nancy-scan'),

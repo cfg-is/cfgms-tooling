@@ -133,6 +133,21 @@ class TestRule(unittest.TestCase):
         self.assertTrue(ok)
         self.assertEqual(out, "develop")
 
+    def test_slice_submit_default_is_main(self):
+        """slice-submit's base_branch() with CFGMS_BASE_BRANCH cleared (CI
+        always exports it): main; empty is main; develop when set."""
+        ss = L.TOOLING / "devcontainer" / "fsm" / "slice-submit"
+        code = ("import importlib.machinery,importlib.util,sys;"
+                "ld=importlib.machinery.SourceFileLoader('slice_submit',sys.argv[1]);"
+                "s=importlib.util.spec_from_loader('slice_submit',ld);"
+                "m=importlib.util.module_from_spec(s);ld.exec_module(m);print(m.base_branch())")
+        for env, want in (({}, "main"), ({"CFGMS_BASE_BRANCH": ""}, "main"),
+                          ({"CFGMS_BASE_BRANCH": "develop"}, "develop")):
+            p = subprocess.run([sys.executable, "-I", "-c", code, str(ss)],
+                               env=dict({"PATH": os.environ["PATH"]}, **env),
+                               capture_output=True, text=True)
+            self.assertEqual((p.returncode, p.stdout), (0, want + "\n"), (env, p.stderr))
+
     def test_entrypoint_default_is_main(self):
         ep = L.TOOLING / "devcontainer" / "fsm-validate-entrypoint.sh"
         for env, want in (({}, "main"), ({"CFGMS_BASE_BRANCH": ""}, "main"),

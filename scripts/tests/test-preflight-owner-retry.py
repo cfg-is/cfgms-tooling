@@ -71,7 +71,8 @@ def _seed_fresh_depscan_cache(cache):
                             ("dependency-pin-check.yml", "Weekly Dependency CVE Scan"))]
     cache.mkdir(parents=True, exist_ok=True)
     (cache / "develop-dependency-scan.json").write_text(json.dumps(
-        {"read_at": read_at, "jobs": jobs, "advisory_red": False, "advisories": []}))
+        {"base": os.environ.get("CFGMS_BASE_BRANCH") or "main",
+         "read_at": read_at, "jobs": jobs, "advisory_red": False, "advisories": []}))
 
 
 MAIN = _load("pf_main_harness", os.path.join(SCRIPT_DIR, "test-preflight-main.py"))

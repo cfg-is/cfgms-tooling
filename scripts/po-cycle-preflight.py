@@ -6008,14 +6008,18 @@ def _depscan_cache_path():
     return cache_dir() / DEPSCAN_CACHE_FILE_NAME
 
 
-def _depscan_read_cache():
-    """The cached pass `{key, details, notes}` when the cache file parses and
-    its `read_at` is less than DEPSCAN_CACHE_MAX_AGE_S ago (a `read_at` in the
-    future is stale); else None (a missing, unparsable or stale file)."""
+def _depscan_read_cache(base):
+    """The cached pass `{key, details, notes}` when the cache file parses, was
+    written for the base branch `base` (a file with no or another `base` is
+    stale: it holds another branch's scans) and its `read_at` is less than
+    DEPSCAN_CACHE_MAX_AGE_S ago (a `read_at` in the future is stale); else
+    None (a missing, unparsable or stale file)."""
     try:
         data = json.loads(_depscan_cache_path().read_text(encoding="utf-8"))
         read_at = datetime.strptime(data["read_at"], _DEPSCAN_TIME_FMT).replace(tzinfo=timezone.utc)
     except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    if data.get("base") != base:
         return None
     age = (_depscan_utcnow() - read_at).total_seconds()
     if not 0 <= age < DEPSCAN_CACHE_MAX_AGE_S:
@@ -6035,11 +6039,12 @@ def _depscan_read_cache():
     return {"key": key, "details": [str(d) for d in details], "notes": notes}
 
 
-def _depscan_write_cache(key, details, notes, degraded_reasons):
-    """Write one pass to the cache file (atomic replace). A failed write adds
-    a degraded_reasons line."""
+def _depscan_write_cache(key, details, notes, degraded_reasons, base):
+    """Write one pass, read on the base branch `base`, to the cache file
+    (atomic replace). A failed write adds a degraded_reasons line."""
     path = _depscan_cache_path()
-    data = {"read_at": key["read_at"], "jobs": key["jobs"], "advisory_red": key["advisory_red"],
+    data = {"base": base,
+            "read_at": key["read_at"], "jobs": key["jobs"], "advisory_red": key["advisory_red"],
             "advisories": key["advisories"], "job_details": details, "notes": notes}
     tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
     try:
@@ -6062,7 +6067,8 @@ def apply_develop_dependency_scan(out, degraded_reasons):
     the scans are read, and the pass is written to the cache file only when no
     REST read failed."""
     try:
-        cached = _depscan_read_cache()
+        base = base_branch()
+        cached = _depscan_read_cache(base)
         if cached is not None:
             key = dict(cached["key"], from_cache=True)
             degraded_reasons.extend(cached["notes"])
@@ -6077,7 +6083,7 @@ def apply_develop_dependency_scan(out, degraded_reasons):
         key.update(read_at=read_at, from_cache=False)
         out["develop_dependency_scan"] = key
         if state.get("failed") is False:
-            _depscan_write_cache(key, state["details"], state["notes"], degraded_reasons)
+            _depscan_write_cache(key, state["details"], state["notes"], degraded_reasons, base)
     except Exception as e:  # noqa: BLE001 — the preflight must still finish
         degraded_reasons.append(f"develop dependency scan failed: {str(e)[:300]}")
         out["develop_dependency_scan"] = {"jobs": [], "advisory_red": False, "advisories": [],

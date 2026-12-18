@@ -139,7 +139,7 @@ _REASON_TEXT = {
     "export_rejected": "the snapshot was refused (a filter or the secret scan). Read {dir}/rejected.md",
     "bad_request": "the submit request was refused. Read {dir}/rejected.md",
     "no_change": "the workspace has no change since this slice's last snapshot",
-    "conflict": "it does not apply on the current develop. Read {dir}/rejected.md",
+    "conflict": "it does not apply on the current {base}. Read {dir}/rejected.md",
     "secret_detected": "the secret scan stopped the push. Read {dir}/rejected.md",
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
@@ -149,7 +149,7 @@ _REASON_TEXT = {
     "queue_kicked": ("the merge queue removed its pull request. Read why on the pull request. "
                      "A new round is needed only when the cause is in this slice; a re-enqueue "
                      "is done by the pipeline, not by you"),
-    "conflicting": ("its pull request conflicts with develop. Fetch origin/develop, merge it, "
+    "conflicting": ("its pull request conflicts with {base}. Fetch origin/{base}, merge it, "
                     "commit the merge, and submit the slice again"),
     "interrupted": "the supervisor restarted while it took the snapshot. Submit this slice again",
     "branch_moved": "its branch on GitHub is not what the supervisor pushed. Read {dir}/rejected.md",
@@ -157,11 +157,12 @@ _REASON_TEXT = {
 }
 
 
-def slice_event_text(number, rnd, state, reason="", pr=0, commit=""):
+def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
     """One event line for a slice transition that wakes the owner.
 
     Every part comes from the supervisor's own records: numbers, a state name,
-    a reason code looked up in a fixed table, a commit id.
+    a reason code looked up in a fixed table, a commit id, and `base`, the
+    run's checked base branch name (basebranch.check), never text from GitHub.
     """
     d = f"{SLICES_DIR}/{int(number)}"
     head = f"slice {int(number)} round {int(rnd)}: {state}"
@@ -170,7 +171,7 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit=""):
     if state == S.MERGED:
         tail = f"merged as {commit[:40]}" if _is_sha(commit) else "merged"
         return (f"slice {int(number)}: MERGED ({tail}). Before the next submit: commit your "
-                f"work, fetch origin/develop, merge it, commit the merge.{late}")
+                f"work, fetch origin/{base}, merge it, commit the merge.{late}")
     if state == S.CLOSED:
         return (f"slice {int(number)}: CLOSED (its pull request #{int(pr)} was closed "
                 f"without a merge).{late}")
@@ -178,7 +179,45 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit=""):
     if text is None:
         return f"{head}. Read {d}/status.json"
     where = f" (pull request #{int(pr)})" if pr and state == S.NEEDS_OWNER else ""
-    return f"{head}{where}: {text.format(dir=d)}."
+    return f"{head}{where}: {text.format(dir=d, base=base)}."
+
+
+def repeat_text(number, rnd, state, base):
+    """The answer to a submit that repeats the tree and base of the round the
+    slice is in, while the slice waits on the owner. `base` is the run's
+    checked base branch name."""
+    return (f"Slice {int(number)} stays {state}: round {int(rnd)} used this tree on this "
+            f"{base} commit. Change the workspace, or merge a newer origin/{base} (commit "
+            f"the merge), and submit again.")
+
+
+def parent_newer_text(m, base_sha, under, base):
+    """--builds-on m refused: slice m was submitted on a newer base commit
+    than the one /workspace is built on."""
+    return (f"--builds-on {int(m)}: /workspace is built on {base} commit {base_sha[:12]}. "
+            f"Slice {int(m)} was submitted on a newer one ({under[:12]}). Merge origin/{base} "
+            f"into /workspace, commit the merge, and submit again")
+
+
+def parent_conflict_text(m, base_sha, conflicted, base):
+    """--builds-on m refused: slice m does not apply on the base commit
+    /workspace is built on."""
+    m = int(m)
+    return (f"--builds-on {m}: slice {m} as it was submitted does not apply on {base} "
+            f"commit {base_sha[:12]}, which /workspace is built on (" + ", ".join(conflicted[:10])
+            + f"). Submit slice {m} again first, with the files of slice {m} only: put "
+              f"the files of this slice away for that submit (a branch, a stash), then "
+              f"bring them back and submit this slice")
+
+
+def sync_conflict_rejected(rnd, dev, conflicted, base):
+    """(title, lines) of rejected.md for a round that does not apply on the
+    current base commit `dev`."""
+    return (f"Conflicts with {base}",
+            [f"Round {int(rnd)} does not apply on the {base} commit `{dev}`. Files:", ""]
+            + [f"- `{c}`" for c in conflicted]
+            + ["", f"Fetch origin/{base}, merge it in the workspace, fix the conflicts, "
+                   "commit the merge, and submit the slice again."])
 
 
 def base_moved_text(number, rnd, pr, base):

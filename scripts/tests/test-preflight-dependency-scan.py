@@ -645,6 +645,48 @@ class DependencyScanTest(unittest.TestCase):
         self._scan(fake)
         self.assertFalse(os.path.exists(self._cache_file()))
 
+    def _scan_on(self, fake, base):
+        old = os.environ.get("CFGMS_BASE_BRANCH")
+        os.environ["CFGMS_BASE_BRANCH"] = base
+        try:
+            return self._scan(fake)
+        finally:
+            if old is None:
+                os.environ.pop("CFGMS_BASE_BRANCH", None)
+            else:
+                os.environ["CFGMS_BASE_BRANCH"] = old
+
+    def test_cache_is_per_base_branch(self):
+        """A cache written for develop is not reused when the base is main,
+        nor is a file with no base; the fresh read is written for main."""
+        first, _ = self._scan_on(FakeGh(), "develop")
+        self.assertIs(first["from_cache"], False)
+        with open(self._cache_file(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["base"], "develop")
+        self._set_read_at(10)
+        again, _ = self._scan_on(FakeGh(), "develop")
+        self.assertIs(again["from_cache"], True)
+
+        fake = FakeGh()
+        key, _ = self._scan_on(fake, "main")
+        self.assertIs(key["from_cache"], False)
+        self.assertEqual(len(fake.calls), 4, fake.calls)
+        self.assertTrue(all("develop" not in c for c in fake.calls), fake.calls)
+        with open(self._cache_file(), encoding="utf-8") as f:
+            self.assertEqual(json.load(f)["base"], "main")
+
+        # a file with no base (written before the base was recorded): stale
+        with open(self._cache_file(), encoding="utf-8") as f:
+            data = json.load(f)
+        del data["base"]
+        with open(self._cache_file(), "w", encoding="utf-8") as f:
+            json.dump(data, f)
+        self._set_read_at(10)
+        fake = FakeGh()
+        key, _ = self._scan_on(fake, "main")
+        self.assertIs(key["from_cache"], False)
+        self.assertEqual(len(fake.calls), 4, fake.calls)
+
     def test_cache_write_failure_leaves_no_temp_file(self):
         # A directory where the cache file goes: os.replace fails.
         os.mkdir(self._cache_file())
