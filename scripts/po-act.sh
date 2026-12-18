@@ -167,11 +167,13 @@
 #                                   hooks/ folder whose frontmatter block is the same
 #                                   at base and head, and docs/ outside the approval
 #                                   folders) also needs two clean agent reviews of that
-#                                   head from two review runs, read from the host's
+#                                   head from two review runs started with the current
+#                                   PR body, read from the host's
 #                                   review records (review_record.py), and no FAIL
-#                                   recorded for it
+#                                   recorded for it with that body
 #                                   (claude_dir_needs_two_clean_reviews (have N at
-#                                   <sha7>), claude_dir_review_records_unknown).
+#                                   <sha7>), claude_dir_review_records_unknown,
+#                                   pr_body_unknown).
 #                                   A no-story PR of class approval (anything else
 #                                   under .claude/: settings, hooks/ folders, non-.md
 #                                   files, a changed frontmatter block; ADRs, product
@@ -188,6 +190,7 @@
 #                                   class (dependabot_pr_not_dependency_class),
 #                                   after ONE clean
 #                                   recorded review run of that head and no FAIL
+#                                   (both with the current PR body)
 #                                   (dependency_needs_one_clean_review (have N at
 #                                   <sha7>), dependency_review_records_unknown);
 #                                   product code: no_story_product_code; a moved tooling pointer
@@ -2370,9 +2373,10 @@ except Exception: print('')" 2>/dev/null || echo "")
     # A no-story PR: its class at this head. auto: the agent review decides.
     # claude_dir (the tooling pointer and .md files under .claude/ outside any
     # hooks/ folder whose frontmatter block is the same at base and head): two
-    # independent clean agent reviews of this head,
-    # read from the host's review records (review_record.py), never from
-    # GitHub; a FAIL recorded for this head refuses. approval (anything else
+    # independent clean agent reviews of this head started with the current
+    # PR body, read from the host's review records (review_record.py), never
+    # from GitHub; a FAIL recorded for this head and body refuses, and runs
+    # started with an older body count for nothing. approval (anything else
     # under .claude/: settings, hooks/ folders, non-.md files, a changed
     # frontmatter block; ADRs, product intent,
     # docs/development/): a person must have released this head
@@ -2380,7 +2384,8 @@ except Exception: print('')" 2>/dev/null || echo "")
     # release also stands against an agent FAIL: for approval enqueue reads
     # no verdict. dependency (only dependency manifests): the Dependabot
     # app's PR at this head (_dependabot_pr_trusted), else product code; then
-    # one clean recorded review run of this head and no FAIL.
+    # one clean recorded review run of this head and no FAIL, both with the
+    # current PR body. A body that cannot be read refuses (pr_body_unknown).
     if $enqueue_no_story; then
       # The first line only (no `| head`: under pipefail its early close kills the script).
       enqueue_check=$(_no_story_files_check "$pr" "$head_sha")
@@ -2397,7 +2402,11 @@ except Exception: print('')" 2>/dev/null || echo "")
       case "$enqueue_class" in
         "auto "*) ;;
         "claude_dir "*)
-          enqueue_reviews=$(_review_record_count "$pr" "$head_sha")
+          if ! enqueue_body_sha=$(_pr_body_sha256 "$pr"); then
+            echo "ENQUEUE_REFUSED:${pr}:pr_body_unknown"
+            exit 3
+          fi
+          enqueue_reviews=$(_review_record_count "$pr" "$head_sha" "$enqueue_body_sha")
           if [[ ! "$enqueue_reviews" =~ ^pass=([0-9]+)\ fail=([0-9]+)$ ]]; then
             echo "ENQUEUE_REFUSED:${pr}:claude_dir_review_records_unknown (at ${head_sha:0:7})"
             exit 3
@@ -2406,7 +2415,7 @@ except Exception: print('')" 2>/dev/null || echo "")
           enqueue_fail="${BASH_REMATCH[2]}"
           if [[ "$enqueue_fail" != "0" ]]; then
             echo "ENQUEUE_REFUSED:${pr}:claude_dir_needs_two_clean_reviews (have ${enqueue_pass} at ${head_sha:0:7})"
-            echo "  ${enqueue_fail} review run(s) FAILED this head; a FAIL blocks it. A new commit gets new reviews."
+            echo "  ${enqueue_fail} review run(s) FAILED this head with this PR body; a FAIL blocks it. A new commit or a body edit gets new reviews."
             exit 3
           fi
           if (( enqueue_pass < 2 )); then
@@ -2419,7 +2428,11 @@ except Exception: print('')" 2>/dev/null || echo "")
             echo "ENQUEUE_REFUSED:${pr}:no_story_product_code (${enqueue_class#dependency }): only the Dependabot app's manifest-only PR merges without an issue"
             exit 3
           fi
-          enqueue_reviews=$(_review_record_count "$pr" "$head_sha")
+          if ! enqueue_body_sha=$(_pr_body_sha256 "$pr"); then
+            echo "ENQUEUE_REFUSED:${pr}:pr_body_unknown"
+            exit 3
+          fi
+          enqueue_reviews=$(_review_record_count "$pr" "$head_sha" "$enqueue_body_sha")
           if [[ ! "$enqueue_reviews" =~ ^pass=([0-9]+)\ fail=([0-9]+)$ ]]; then
             echo "ENQUEUE_REFUSED:${pr}:dependency_review_records_unknown (at ${head_sha:0:7})"
             exit 3
