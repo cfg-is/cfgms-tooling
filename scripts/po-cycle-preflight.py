@@ -6089,7 +6089,9 @@ def _cve_sweep_marker(marker_path):
         return empty
     if not isinstance(data, dict):
         return empty
-    handled = data.get("handled_scan_runs", [])
+    handled = data.get("handled_scan_runs")
+    if handled is None:  # a null field counts as missing, not as a bad marker
+        handled = []
     if not isinstance(handled, list) or not all(
             isinstance(r, int) and not isinstance(r, bool) for r in handled):
         return empty
@@ -6142,8 +6144,14 @@ def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
     open_count, newest_at = None, None
     try:
         open_count, newest_at = _dependabot_open_alerts()
-    except (RuntimeError, subprocess.TimeoutExpired) as e:
-        cause = " ".join(str(e).split())[:120]
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+        # gh()'s RuntimeError starts with the command (about 100 characters
+        # for this URL); keep the text after "): ", the stderr, so the cap
+        # keeps the cause (HTTP 403, rate limit), not the URL.
+        text = str(e)
+        if isinstance(e, RuntimeError) and "): " in text:
+            text = text.split("): ", 1)[1]
+        cause = " ".join(text.split())[:120]
         degraded_reasons.append(f"cve signal unreadable: dependabot: {cause}")
     if open_count:
         newest_dt = _parse_iso8601(newest_at)
