@@ -312,9 +312,14 @@ any container could post it. The count comes from host records instead
 files mode 600):
 
 1. `agent-dispatch.sh review-pr` starts a review run: the host writes
-   `pending/<run_id>.json` (PR, head) and makes `outbox/<run_id>/`. Only that
-   folder is mounted, read-write, into that one container, at
-   `/review-verdict`. `runs/` and `pending/` are never mounted.
+   `pending/<run_id>.json` (PR, head, the body hash of the PR body, start
+   time) and makes `outbox/<run_id>/`. Only that folder is mounted,
+   read-write, into that one container, at `/review-verdict`. `runs/` and
+   `pending/` are never mounted. (review-pr records every review run of a
+   slice and of a no-story PR of any class the same way, with the container
+   label; only claude_dir and dependency get the `/review-verdict` mount. A
+   run without it is closed as NONE: its record only says which body the
+   run saw.)
 2. The reviewer writes `/review-verdict/verdict.json`
    (`{"pr", "head", "verdict": "PASS"|"FAIL", "findings"}`) and posts its
    comment. It never enqueues.
@@ -328,16 +333,36 @@ files mode 600):
    its exit code. `review_record.py count` does this collect step first. One
    collect runs at a time (a lock on `<base>/.collect.lock`), and a counted
    record is never replaced: a later NONE cannot overwrite a FAIL or a PASS.
-4. `po-act.sh enqueue <PR> --head <sha>` counts distinct runs at that head:
-   any FAIL refuses, and fewer than two PASS refuses, with
+4. `po-act.sh enqueue <PR> --head <sha>` counts distinct runs at that head
+   that were started with the current PR body: any FAIL refuses, and fewer
+   than two PASS refuses, with
    `ENQUEUE_REFUSED:<PR>:claude_dir_needs_two_clean_reviews (have <N> at <sha7>)`.
    A folder or record that cannot be trusted (a link, another owner, group or
    other write, a record with group or other bits) refuses with
-   `claude_dir_review_records_unknown`. Records of an older head do not count.
+   `claude_dir_review_records_unknown`; a body that cannot be read with
+   `pr_body_unknown`. Records of an older head, of an older body, or with no
+   body hash do not count.
 
 review-pr starts a second run after one clean run of the head, and refuses a
-third (`head_already_reviewed`) once two are clean or one FAILED. The preflight
-recommends the next review or the enqueue from the same records.
+third (`head_already_reviewed`) once two are clean, or
+(`head_and_body_already_reviewed`) once one FAILED with the current body. The
+preflight recommends the next review or the enqueue from the same records.
+
+The body hash is the lowercase hex sha256 of the PR body in UTF-8, with NUL
+characters and trailing newlines removed and a lone surrogate read as U+FFFD.
+It has one implementation, `review_record.py body_sha256`; bash callers pipe
+the body into `review_record.py hash`. A
+FAIL that is only about the PR body is repaired by a body edit, without a new
+commit: for class claude_dir and dependency the runs of the older body no
+longer count, and for a slice or a no-story PR of another class review-pr and
+the preflight ask `review_record.py body-changed <pr> <head> <body_sha256>`.
+When the newest trusted review comment FAILED the head and the host's newest
+review run of that head saw another body (`yes`), the head is reviewed again;
+when it saw the same body (`no`), review-pr refuses
+`head_and_body_already_reviewed`; with no record of the head, a record from
+before body hashes, or a folder that cannot be trusted (`unknown`) it refuses
+`head_already_reviewed`. For a slice or a no-story PR of another class, a PASS
+is never reviewed again for a body edit.
 
 Limit: host sessions share the user account, so the record folder guards
 against containers and mistakes, not against a host session (until cut-over

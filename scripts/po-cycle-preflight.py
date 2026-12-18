@@ -144,15 +144,60 @@ def _load_gh_usage():
         return None
 
 
-def _review_record_counts(pr_num, head):
+def _review_record_counts(pr_num, head, body_sha=None):
     """(clean passes, fails) of the review runs the host recorded for this
-    PR and head (review_record.py), or None when they cannot be trusted."""
+    PR and head (review_record.py), and, given a body hash, started with that
+    PR body; or None when they cannot be trusted."""
     if not isinstance(head, str) or not review_record.HEAD_RE.match(head):
         return None
+    if body_sha is not None and not review_record.BODY_RE.match(body_sha):
+        return None
     try:
-        return review_record.count(str(pr_num), head)
+        return review_record.count(str(pr_num), head, body_sha)
     except Exception:  # fail closed: any read or parse error counts nothing
         return None
+
+
+def _body_hash(body):
+    """The body hash of a PR body (review_record.py body_sha256), or "" when
+    it cannot be computed. "" is no body hash: body-changed is "unknown" (a
+    FAIL of the head stands) and the claude_dir and dependency counts cannot
+    be read, so an error fails closed and never stops the preflight."""
+    try:
+        return review_record.body_sha256(body)
+    except Exception:  # fail closed: no body hash
+        return ""
+
+
+def _review_body_changed(pr_num, head, body_sha):
+    """review_record.py body-changed for this PR and head: "yes" when the
+    host's newest review run of the head was started with another PR body,
+    "no" when with this one, "unknown" when there is no such run or the
+    records cannot be trusted. agent-dispatch.sh `_slice_review_is_stale`
+    asks the same question; a caller treats "unknown" as "not changed"."""
+    if (not isinstance(head, str) or not review_record.HEAD_RE.match(head)
+            or not isinstance(body_sha, str) or not review_record.BODY_RE.match(body_sha)):
+        return "unknown"
+    try:
+        return review_record.body_changed(str(pr_num), head, body_sha)
+    except Exception:  # fail closed: any read or parse error is "unknown"
+        return "unknown"
+
+
+def _reviewed_head(pr):
+    """True when the newest review verdict (PASS or FAIL) names the PR's head
+    commit and still stands. A FAIL of the head does not stand once the PR
+    body changed since the host's newest review run of that head: a FAIL
+    that is only about the body is repaired by a body edit, without a new
+    commit. A PASS always stands. The same rule as agent-dispatch.sh
+    `_slice_review_is_stale`."""
+    head = pr.get("head_oid") or ""
+    verdict = pr.get("latest_review_verdict")
+    if not (head and verdict in ("pass", "fail") and pr.get("latest_review_head") == head):
+        return False
+    if verdict == "fail" and _review_body_changed(pr["pr"], head, pr.get("body_sha256")) == "yes":
+        return False
+    return True
 
 REPO = "cfg-is/cfgms"
 
@@ -4995,7 +5040,7 @@ def _slice_review_rec(pr, in_queue, owner_active=True):
         return rec(r["action"], r["reason"], **more)
 
     closes = ", ".join(f"#{n}" for n in pr.get("closing_issue_numbers") or [])
-    reviewed = bool(head) and verdict in ("pass", "fail") and pr.get("latest_review_head") == head
+    reviewed = _reviewed_head(pr)
     if in_queue or pr.get("auto_merge_enabled"):
         # On its way to a merge.
         where = "in the merge queue" if in_queue else "auto-merge armed"
@@ -5032,6 +5077,8 @@ def _slice_review_rec(pr, in_queue, owner_active=True):
             why = "no acceptance review yet"
         elif verdict not in ("pass", "fail"):
             why = "its review comment has no verdict"
+        elif head and pr.get("latest_review_head") == head:
+            why = "its review FAILED this commit and the PR body changed since that review run"
         else:
             why = "its review is for another commit (or names none)"
         if overall == "green":
@@ -5113,7 +5160,11 @@ def _no_story_review_rec(pr, in_queue):
     manifests): from the Dependabot app (`is_dependabot`), one clean review
     of the head recorded by the host, then the enqueue; from anyone else it
     is product code. Product code: skip, it needs an issue. There is no fix
-    cycle: a FAIL needs a person or a new commit.
+    cycle: a FAIL needs a person, a new commit, or (a FAIL about the body
+    only) a body edit: a FAIL of the head stands only while the PR body is
+    the one the host's newest review run of the head saw (_reviewed_head;
+    for claude_dir and dependency only runs started with the current body
+    count).
     """
     overall = pr["ci_summary"]["overall"]
     ms = (pr.get("merge_state_status") or "").upper()
@@ -5146,7 +5197,7 @@ def _no_story_review_rec(pr, in_queue):
                    f"{why} + checks green + mergeable — run "
                    f"`./.claude/tooling/scripts/po-act.sh enqueue {pr['pr']} --head {head}`", head=head)
 
-    reviewed = bool(head) and verdict in ("pass", "fail") and pr.get("latest_review_head") == head
+    reviewed = _reviewed_head(pr)
     if in_queue or pr.get("auto_merge_enabled"):
         # In the queue or armed, any class. Only a review of THIS head, or a
         # release of it, lets it ride: a push after the pipeline armed it (a new
@@ -5186,17 +5237,18 @@ def _no_story_review_rec(pr, in_queue):
     if cls in (no_story_class.CLAUDE_DIR, no_story_class.DEPENDENCY):
         # claude_dir: two clean reviews of this head from two review runs;
         # dependency: one. As the host recorded them; a comment on the PR does
-        # not count. A person's release is not this class's way.
+        # not count. A person's release is not this class's way. Only runs
+        # started with the current PR body count, as in review-pr and enqueue.
         need = 2 if cls == no_story_class.CLAUDE_DIR else 1
         n_clean = "two clean reviews" if need == 2 else "one clean review"
-        counts = _review_record_counts(pr["pr"], head)
+        counts = _review_record_counts(pr["pr"], head, pr.get("body_sha256"))
         if counts is None:
             return rec("skip", f"class {cls}, but the host's review records cannot be read or trusted "
                                "(review_record.py, CFGMS_REVIEW_RECORD_DIR): fix the folder's owner or mode")
         passes, fails = counts
         if fails:
-            return rec("skip", f"class {cls}: a review FAILED this commit ({head[:7]}) — it needs a new "
-                               "commit by its author (it gets new reviews)")
+            return rec("skip", f"class {cls}: a review FAILED this commit ({head[:7]}) with this PR body — "
+                               "it needs a new commit by its author or a body edit (it gets new reviews)")
         if passes < need:
             why = (f"class {cls} needs {n_clean} of this commit"
                    f"{' from two review runs' if need == 2 else ' from a recorded review run'} "
@@ -5231,6 +5283,8 @@ def _no_story_review_rec(pr, in_queue):
             why = "no acceptance review yet"
         elif verdict not in ("pass", "fail"):
             why = "its review comment has no verdict"
+        elif head and pr.get("latest_review_head") == head:
+            why = "its review FAILED this commit and the PR body changed since that review run"
         else:
             why = "its review is for another commit (or names none)"
         if overall == "green":
@@ -5576,6 +5630,10 @@ def _build_pr_summaries(prs):
             "latest_review_verdict": review_verdict_val,
             "latest_review_comment_date": review_comment_date,
             "latest_review_head": review_head,
+            # The body hash of the PR body (review_record.py body_sha256): a
+            # FAIL of the head stands only while the body is the one the
+            # host's newest review run of the head saw (_reviewed_head).
+            "body_sha256": _body_hash(body),
             "latest_review_landing_verdict": review_landing_verdict,
             "closing_issue_numbers": [n for n in pr.get("closing_issue_numbers", []) if isinstance(n, int)],
             # Queue removals after the latest verdict comment. For a slice:
