@@ -34,13 +34,12 @@ TENANT = "load-synthetic"
 # Generated per run: no static secret in the tests.
 CRED = "cfgag_" + secrets.token_hex(6) + "_" + secrets.token_urlsafe(24)
 PUBLIC = "https://controller-api.example:8443"
-RUN, RESULT = "run-0001", "result-0001"
+RUN = "run-0001"
 
 
 def grant_comp(tmp, enabled, **over):
     load = {"scenarios": enabled,
             "grant": {"api_url": PUBLIC, "credential": {"systemd_credential": "load-grant"}},
-            "script_run": {"script_id": "load-probe", "version": "1.0.0"},
             "web_session": {"authenticator": "load-operator"},
             "workflow_run": {"workflow": "load-probe-workflow", "version": "1.0.0"}}
     load.update(over)
@@ -58,12 +57,8 @@ def steps(rows):
 class FakeController:
     """The automation grant routes the scenarios call, answered from tables."""
 
-    def __init__(self, run_tenant=TENANT, result_statuses=("running", "completed"), script_status=201,
-                 device_count=1, failed_jobs=0):
+    def __init__(self, run_tenant=TENANT):
         self.requests, self.run_tenant = [], run_tenant
-        self.result_statuses = list(result_statuses)
-        self.script_status = script_status
-        self.device_count, self.failed_jobs = device_count, failed_jobs
 
     def handle(self, method, path, headers, body):
         self.requests.append({"method": method, "path": path, "auth": headers.get("Authorization"),
@@ -80,14 +75,6 @@ class FakeController:
             if rest.endswith("/dna"):
                 return 200, {"data": {"attributes": {"os": "linux"}}}
             return 200, {"data": {"id": rest, "tenant_id": TENANT}}
-        if method == "POST" and path == base + "/scripts":
-            if self.script_status != 201:
-                return self.script_status, {"error": {"code": "SCRIPT_NOT_APPROVED", "message": f"no {CRED}"}}
-            return 201, {"data": {"run_id": RESULT, "tenant_id": TENANT, "device_count": self.device_count,
-                                  "version": body["version"], "script_id": body["script_id"]}}
-        if method == "GET" and path == f"{base}/results/{RESULT}":
-            st = self.result_statuses.pop(0) if len(self.result_statuses) > 1 else self.result_statuses[0]
-            return 200, {"data": {"run_id": RESULT, "status": st, "failed_jobs": self.failed_jobs}}
         return 404, {"error": {"code": "NOT_FOUND", "message": "x"}}
 
     def paths(self, method=None):
@@ -292,7 +279,7 @@ class FenceTests(Base):
 
     def test_an_empty_fence_means_no_action_in_any_scenario(self):
         ctl = FakeController()
-        every = ["api_reads", "config_push", "api_read", "script_run", "web_session", "workflow_run"]
+        every = ["api_reads", "config_push", "api_read", "web_session", "workflow_run"]
         for rows, controller in (([], CONTROLLER), (ROWS, {})):
             with self.subTest(rows=len(rows), controller=controller):
                 cli, out = self.cycle(grant_comp(self.tmp, every), rows=rows,
@@ -308,8 +295,7 @@ class FenceTests(Base):
 
     def test_each_scenario_alone_does_nothing_without_targets(self):
         ctl = FakeController()
-        comp = grant_comp(self.tmp, ["api_reads", "config_push", "api_read", "script_run", "web_session",
-                                     "workflow_run"])
+        comp = grant_comp(self.tmp, ["api_reads", "config_push", "api_read", "web_session", "workflow_run"])
         cli = FakeCLI(self.clock)
         ctx = driver.Context(comp, driver.load_settings(comp), cli, self.clock, self.clock.sleep,
                              driver.Recorder(os.path.join(self.tmp, "results")), "abc1234",
@@ -611,8 +597,8 @@ class SecretTests(Base):
         def boom_after_read(target):
             return CRED
         self.use_windows_store(boom_after_read)
-        ctl = FakeController(script_status=403)     # the refusal echoes the credential
-        comp = grant_comp(self.tmp, ["api_read", "script_run", "web_session"],
+        ctl = WorkflowController(start_status=403)     # the refusal echoes the credential
+        comp = grant_comp(self.tmp, ["api_read", "workflow_run", "web_session"],
                           grant={"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}})
         out = io.StringIO()
         with contextlib.redirect_stdout(out), contextlib.redirect_stderr(out):
@@ -644,8 +630,8 @@ class SecretTests(Base):
         self.assertIn("cfgag_<redacted>", row["detail"])
 
     def test_a_refusal_echoing_the_credential_is_redacted_and_argv_never_holds_it(self):
-        ctl = FakeController(script_status=403)
-        comp = grant_comp(self.tmp, ["script_run", "web_session"])
+        ctl = WorkflowController(start_status=403)
+        comp = grant_comp(self.tmp, ["workflow_run", "web_session"])
         cli, rows = self.cycle(comp, transport=self.with_server(ctl))
         self.assertNotIn(CRED, json.dumps(rows))
         self.assertNotIn(CRED, json.dumps(cli.calls))
@@ -694,7 +680,7 @@ class ScenarioTests(Base):
 
     def test_a_run_bound_to_another_tenant_is_never_used(self):
         ctl = FakeController(run_tenant="other")
-        _, rows = self.cycle(grant_comp(self.tmp, ["api_read", "script_run"]), transport=self.with_server(ctl))
+        _, rows = self.cycle(grant_comp(self.tmp, ["api_read", "workflow_run"]), transport=self.with_server(ctl))
         self.assertEqual(ctl.paths(), ["/api/v1/automation/runs", "/api/v1/automation/runs"])
         self.assertEqual([(r["step"], r["ok"], r["detail"]) for r in rows],
                          [("run_begin", False, "tenant-mismatch")] * 2)
@@ -712,46 +698,14 @@ class ScenarioTests(Base):
                              transport=self.with_server(ctl))
         self.assertEqual([(r["step"], r["ok"], r["detail"]) for r in rows][1], ("stewards", False, "tenant-mismatch"))
 
-    def test_script_run_runs_on_one_fenced_steward_and_waits_for_the_result(self):
-        ctl = FakeController(result_statuses=("pending", "running", "completed"))
-        comp = grant_comp(self.tmp, ["script_run"], script_run={"script_id": "load-probe", "version": "1.2.3",
-                                                                 "params": {"marker": "x"}})
-        _, rows = self.cycle(comp, transport=self.with_server(ctl))
-        self.assertEqual(steps(rows), ["script_run/run_begin", "script_run/submit", "script_run/complete",
-                                       "script_run/run_end"])
-        self.assertTrue(all(r["ok"] for r in rows), rows)
-        self.assertGreaterEqual(rows[2]["ms"], 15000)     # three 5 s polls
-        submit = [r for r in ctl.requests if r["path"].endswith("/scripts")][0]["body"]
-        self.assertEqual(submit, {"target": f"id:{SID1}", "script_id": "load-probe", "version": "1.2.3",
-                                  "params": {"marker": "x"}})
-
-    def test_script_run_refusal_and_timeout(self):
-        ctl = FakeController(script_status=403)
-        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
-        self.assertEqual([(r["step"], r["ok"], r["detail"]) for r in rows][1], ("submit", False, "SCRIPT_NOT_APPROVED"))
-        self.assertEqual(steps(rows)[-1], "script_run/run_end")
-        os.remove(os.path.join(self.tmp, "results", os.listdir(os.path.join(self.tmp, "results"))[0]))
-        ctl = FakeController(result_statuses=("running",))
-        comp = grant_comp(self.tmp, ["script_run"], script_run={"script_id": "p", "version": "1.0.0",
-                                                                 "timeout_seconds": 30})
-        _, rows = self.cycle(comp, transport=self.with_server(ctl))
-        complete = [r for r in rows if r["step"] == "complete"][0]
-        self.assertFalse(complete["ok"])
-        self.assertIn("not finished after 30s (last status running)", complete["detail"])
-
-    def test_script_run_without_targets_sends_nothing(self):
-        ctl = FakeController()
-        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), rows=[], transport=self.with_server(ctl))
-        self.assertEqual(ctl.requests, [])
-        self.assertEqual(steps(rows), ["cell/no_targets"])
-
-    def test_script_run_is_not_a_default_scenario(self):
-        self.assertNotIn("script_run", driver.DEFAULTS["scenarios"])
-        comp = composition(self.tmp)
-        del comp["load"]["scenarios"]
-        self.assertNotIn("script_run", driver.load_settings(comp)["scenarios"])
-        readme = (Path(__file__).resolve().parents[1] / "load" / "README.md").read_text()
-        self.assertIn("cfg-is/cfgms#6537", readme)
+    def test_script_run_is_no_longer_a_scenario(self):
+        # The grant script route is gone from cfgms (a grant cannot start the reserved
+        # script-run-<id> workflow), so a config that still names it fails at load.
+        self.assertNotIn("script_run", driver.SCENARIOS)
+        self.assertNotIn("script_run", driver.RUNNERS)
+        with self.assertRaises(cell.CompositionError) as cm:
+            driver.load_settings(grant_comp(self.tmp, ["api_read", "script_run"]))
+        self.assertIn("load.scenarios must be a non-empty list of", str(cm.exception))
 
     def test_web_session_logs_in_with_the_second_authenticator(self):
         cli, rows = self.cycle(grant_comp(self.tmp, ["web_session"]))
@@ -766,12 +720,6 @@ class ScenarioTests(Base):
             {"scenarios": ["api_read"], "grant": None},
             {"grant": {"api_url": PUBLIC, "credential": {"systemd_credential": "g"}, "token": "inline"}},
             {"grant": {"api_url": PUBLIC, "credential": {"systemd_credential": "g"}, "ca_file": "relative"}},
-            {"script_run": {"script_id": "p", "version": "latest"}},
-            {"script_run": {"script_id": "p", "version": "v1.0.0"}},
-            {"script_run": {"script_id": "../p", "version": "1.0.0"}},
-            {"script_run": {"script_id": "p", "version": "1.0.0", "params": {"a": 1}}},
-            {"script_run": {"script_id": "p", "version": "1.0.0", "timeout_seconds": 7200}},
-            {"script_run": {"script_id": "p", "version": "1.0.0", "extra": True}},
             {"api_read": {"operations": ["stewards", "stewards"]}},
             {"api_read": {"operations": ["live_query"]}},
             {"web_session": {"authenticator": "bad name"}},
@@ -785,19 +733,6 @@ class ScenarioTests(Base):
         comp["controller_cli"] = ["cfg"]
         with self.assertRaises(cell.CompositionError):
             driver.load_settings(comp)
-
-    def test_script_run_timeout_range_ends_where_the_cycle_budget_does(self):
-        # The per-field maximum is the most the budget passes with script_run alone,
-        # so a value in the documented range is never refused by the budget alone.
-        self.assertEqual(driver.scenarios.SCRIPT_RUN_TIMEOUT_MAX,
-                         driver.UNIT_TIMEOUT_SECONDS - driver.CYCLE_MARGIN_SECONDS - 1)
-        sr = {"script_id": "p", "version": "1.0.0"}
-        top = driver.load_settings(grant_comp(self.tmp, ["script_run"],
-                                              script_run={**sr, "timeout_seconds": 899}))
-        self.assertEqual(top["script_run"]["timeout_seconds"], 899)
-        with self.assertRaises(cell.CompositionError) as cm:
-            driver.load_settings(grant_comp(self.tmp, ["script_run"], script_run={**sr, "timeout_seconds": 900}))
-        self.assertIn("load.script_run.timeout_seconds must be an integer from 30 to 899", str(cm.exception))
 
     def test_steps_recorded_only_on_failure_are_exempt_from_the_missing_step_rule(self):
         for step in ("cell/targets", "cell/kill_switch", "cell/no_targets"):
@@ -1099,16 +1034,6 @@ class WorkflowRunTests(Base):
         over["workflow_run"]["timeout_seconds"] = 470     # 300 + 120 + 470 + 300 = 1190
         driver.load_settings(grant_comp(self.tmp, ["config_push", "workflow_run"], **over))
 
-    def test_the_cycle_budget_counts_the_script_timeout(self):
-        over = {"grant": {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}},
-                "script_run": {"script_id": "load-probe", "version": "1.0.0", "timeout_seconds": 899}}
-        driver.load_settings(grant_comp(self.tmp, ["script_run"], **over))   # 899 + 300 = 1199
-        # With config_push (300 + 120) also enabled, the same 899 s is over the budget.
-        with self.assertRaises(cell.CompositionError) as cm:
-            driver.load_settings(grant_comp(self.tmp, ["config_push", "script_run"], **over))
-        self.assertIn("load.script_run.timeout_seconds 899 s", str(cm.exception))
-        self.assertIn("TimeoutStartSec", str(cm.exception))
-
     def start_answer(self, **data):
         """A controller whose start answer has these data fields replaced."""
         ctl = WorkflowController()
@@ -1184,22 +1109,6 @@ class WorkflowRunTests(Base):
         # The last read starts 25 s into a 30 s budget: its HTTP timeout is what is left.
         self.assertLess(min(timeouts), grant.HTTP_TIMEOUT_S)
         self.assertTrue(all(1 <= t <= grant.HTTP_TIMEOUT_S for t in timeouts), timeouts)
-
-    def test_a_script_run_answer_with_a_non_string_run_id_is_malformed(self):
-        ctl = FakeController()
-        orig = ctl.handle
-
-        def handle(method, path, headers, body):
-            status, doc = orig(method, path, headers, body)
-            if method == "POST" and path.endswith("/scripts"):
-                doc["data"]["run_id"] = 12345
-            return status, doc
-        ctl.handle = handle
-        over = {"grant": {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}}}
-        rows = self.cycle(grant_comp(self.tmp, ["script_run"], **over), transport=self.with_server(ctl))[1]
-        submit = [r for r in rows if r["step"] == "submit"][0]
-        self.assertEqual((submit["ok"], submit["detail"]), (False, "malformed-response"))
-        self.assertFalse(any("/results/" in p for p in ctl.paths()))
 
     def test_versions_with_leading_zeros_are_refused(self):
         grant_sec = {"api_url": PUBLIC, "credential": {"windows_target": "cfgms-load-grant"}}
@@ -1279,7 +1188,7 @@ class RedirectingController:
     case, with a redirect instead."""
 
     def __init__(self):
-        self.ctl, self.rule = FakeController(), None
+        self.ctl, self.rule = WorkflowController(), None
         self.srv = Loopback(raw=self.raw)
 
     def raw(self, h, body):
@@ -1314,16 +1223,17 @@ class ReviewFindingTests(Base):
             ("POST", "/api/v1/automation/runs", "api_read", "run_begin"),
             ("GET", f"/runs/{RUN}/stewards", "api_read", "stewards"),
             ("POST", f"/runs/{RUN}/end", "api_read", "run_end"),
-            ("POST", f"/runs/{RUN}/scripts", "script_run", "submit"),
-            ("GET", f"/results/{RESULT}", "script_run", "complete"),
+            ("POST", f"/runs/{RUN}/workflows/load-probe-workflow", "workflow_run", "start"),
+            ("GET", f"/executions/{EXEC}", "workflow_run", "completed"),
         ]
         for code in (301, 302, 303, 307, 308):
             for where, loc in locations.items():
                 for method, suffix, scenario, step in paths:
                     with self.subTest(code=code, location=where, path=suffix):
-                        rc.ctl, rc.rule = FakeController(), (method, suffix, code, loc)
+                        rc.ctl, rc.rule = WorkflowController(), (method, suffix, code, loc)
                         comp = grant_comp(self.tmp, [scenario], api_read={"operations": ["stewards"]},
-                                          script_run={"script_id": "p", "version": "1.0.0", "timeout_seconds": 30})
+                                          workflow_run={"workflow": "load-probe-workflow", "version": "1.0.0",
+                                                        "timeout_seconds": 30})
                         _, rows = self.cycle(comp, transport=transport)
                         [row] = [r for r in rows if (r["scenario"], r["step"]) == (scenario, step)]
                         self.assertFalse(row["ok"])
@@ -1353,20 +1263,6 @@ class ReviewFindingTests(Base):
         with self.assertRaises(fence.Stopped):
             driver.fenced_targets(ctx, ROWS)
         self.assertEqual(cli.calls, [])
-
-    def test_a_script_run_on_more_than_one_device_is_a_failed_submit(self):
-        ctl = FakeController(device_count=2)
-        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
-        submit = [r for r in rows if r["step"] == "submit"][0]
-        self.assertFalse(submit["ok"])
-        self.assertIn("unexpected-run", submit["detail"])
-        self.assertFalse(any("/results/" in p for p in ctl.paths()))
-
-    def test_a_completed_run_with_failed_jobs_is_a_failed_completion(self):
-        ctl = FakeController(result_statuses=("completed",), failed_jobs=1)
-        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
-        complete = [r for r in rows if r["step"] == "complete"][0]
-        self.assertEqual((complete["ok"], complete["detail"]), (False, "run completed; failed jobs: 1"))
 
     def test_controller_cli_may_not_turn_off_tls_verification(self):
         for flag in (["--tls-insecure"], ["--tls-insecure=true"], ["--TLS-Insecure"]):
@@ -1460,13 +1356,6 @@ class SecondReviewTests(Base):
         for bad in ("relative/KILL", "/x\nKILL", "/x\x00"):
             with self.subTest(bad=bad), self.assertRaises(cell.CompositionError):
                 driver.load_settings(composition(self.tmp, kill_switch=bad))
-
-    def test_a_successful_submit_names_the_result_run(self):
-        ctl = FakeController(result_statuses=("completed",))
-        _, rows = self.cycle(grant_comp(self.tmp, ["script_run"]), transport=self.with_server(ctl))
-        submit = [r for r in rows if r["step"] == "submit"][0]
-        self.assertEqual((submit["ok"], submit["detail"]), (True, f"result run {RESULT}"))
-
 
 class TargetCountTests(Base):
     JOB_LINE = "Job ID:       b13b0aa9-2561-46f2-acd5-d1787acca0a8\nStatus:       pending\n"

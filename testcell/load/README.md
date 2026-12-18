@@ -12,7 +12,7 @@ real host, address or key.
 | 4 | Footprint sampler (`footprint.py`) and a first measurement | done (first figure below) |
 | 3 | Cell composition (`cell.py`): N virtual stewards with pinned MACs and persistent state, plus the cell's real stewards | done |
 | 7 | Dedicated tenant, its own registration token, steward tags (`cell.py tag`) | done |
-| 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, drift, grant reads, web sessions, grant workflow runs; grant script runs merged dark | partial: `script_run` waits for a script publish route (cfg-is/cfgms#6537) |
+| 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, drift, grant reads, web sessions, grant workflow runs | partial: no live queries (an open founder decision, below) and no library script runs (no fenced grant path on cfgms main; see the `workflow_run` contract) |
 | 5 | Runner (`driver.py run`, `driver.py cycle`): restart-safe across deploys, results keyed by revision; systemd units, kill switch, retention, deploy pause | done; the units not yet run on a live harness host |
 | 6 | One compare and alerts (`driver.py compare --alert`): driver step results and the Prometheus `load` queries, one verdict | done; the Prometheus part not yet run against a live cell |
 
@@ -143,7 +143,6 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
 | `drift` | no | Hand-made drift, then the time until the steward corrects it. Runs after `config_push` in the same cycle (the composition must list `config_push` first). One target steward per cycle, by rotation; its container comes from the cell's own status rows and must carry the cell label. A steward whose `config_push/converge` row in this cycle was not ok is skipped: one `inject` row in the `not_measured` state (a `LOAD NOTE` line, not a finding), nothing changed. `inject`: reads the marker file's mode inside the container (`podman exec <name> stat -c %a -- <path>`), and when it is the pushed `644`, sets it to `600` (see Safety for the exact call); the content is not touched. A file that is missing or not at `644` beforehand is a failed `inject` row and nothing is changed. `corrected`: reads the mode from the container every 5 seconds until it is `644` again: ok with the time from the change, or failed after `drift.correct_seconds`, after which the driver sets `644` itself so the cell is not left drifted (also on an error or SIGTERM; see Safety). Both failures are `LOAD FINDING` lines in `cycle`. The evidence is the file inside the container, not a steward-reported value, and only an octal mode is ever quoted. The file module has no monitor (only Hyper-V modules implement one on develop), so the correction comes from the steward's scheduled convergence pass, which runs every `converge_interval` (default 30 minutes). `drift` therefore needs `config_push.converge_interval` (30s to 10m, for example `"60s"`), which `config_push` writes into each steward's pushed config as `steward.converge_interval`; a steward applies a changed interval at once. `drift.correct_seconds` (default 150, 45 to 1800; `drift` takes no other key) must be at least that interval plus 15 s and less than `interval_seconds`, and `config_push.timeout_seconds + converge_seconds + correct_seconds + 300`, plus the timeouts of any other enabled scenario with a long wait (see Cycle budget under Safety), must stay below the load unit's `TimeoutStartSec` (1200 s). The 300 s is a rough margin, not a measured bound: the other scenarios' API reads, the uploads and the cell status read are not counted, so a cell running many of them should leave more room. With the defaults (`timeout_seconds` 300, `converge_seconds` 120), a `10m` interval needs a `correct_seconds` of at least 615, and 300 + 120 + 615 + 300 = 1335 is refused: lower the push timeouts or use a shorter interval. Keep `converge_seconds` at or above `converge_interval` too: a steward whose DNA has not shown the pushed file within `converge_seconds` is `not_measured` for `drift` in that cycle, and with a shorter `converge_seconds` that will often be the case. The time measured is mostly where the steward was in its interval when the change was made, so expect it to spread from 0 to the interval. Detection on the controller side is not measured: the controller's compliance and drift views (`GET /api/v1/stewards/{id}/compliance`, `/api/v1/entities/drifted`) have no controller CLI command |
 | `api_read` | no | as the automation grant: `run_begin` on the load tenant, `stewards`, `steward` and `steward_dna` for one target steward (rotating), `run_end` |
 | `web_session` | no | `session`: one `steward status id:<target ids>` call through `controller_cli` with its `--authenticator` replaced by `load.web_session.authenticator`, so the step is a full web-session ceremony (csrf, passkey login, the read, logout) for a second identity |
-| `script_run` | no, merged dark | as the grant: `run_begin`, `submit` one library script on one target steward (rotating), `complete` (polled until the run ends; ok only when it completed with no failed job), `run_end` |
 | `workflow_run` | no | as the grant: `run_begin` on the load tenant, `start` one pinned, approved workflow version (`POST .../runs/{run}/workflows/{name}` with `load.workflow_run.version` and a fresh per-cycle nonce as the `load_nonce` input), `completed` (the execution is read every 5 seconds until it ends; ok only when it ended `completed` and its variables carry this cycle's nonce, so an earlier execution never passes; failed after `load.workflow_run.timeout_seconds`, default 120, 30 to 600, and counted in the cycle budget; each read's HTTP timeout is cut to what is left of it), `run_end`. `load.workflow_run.version` is the exact version as the controller writes it, with no leading zeros (`1.0.0`, not `01.0.0`). A failed `start` or `completed` is a `LOAD FINDING` line in `cycle`. Only a known status word, a controller error code or a fixed reason is ever quoted, never a value the workflow produced. The workflow has to exist and be approved first; see the `workflow_run` contract below |
 
 - **Restart-safe.** `run` keeps no state: every cycle reads the revision and the cell
@@ -204,7 +203,7 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
   alerts are warnings and never page.
 - **Live queries** are not part of the mix.
 
-`api_read`, `script_run` and `workflow_run` need `load.grant`. It has `api_url`, `credential`, and an
+`api_read` and `workflow_run` need `load.grant`. It has `api_url`, `credential`, and an
 optional `ca_file`, which defaults to the composition's `controller_ca`. Every new
 section is validated strictly: unknown keys, missing fields and out-of-range values
 are errors.
@@ -289,7 +288,7 @@ certificate: it is public and not a secret, so a plain file is right for it.
   mode within one `converge_interval`.
 - **SIGTERM in any scenario.** Every scenario runs with SIGTERM raising `Terminated`
   (`term.py`), so a stop mid-scenario still runs its cleanup: the drift restore
-  above, and for `api_read`, `script_run` and `workflow_run` the grant run's `end`
+  above, and for `api_read` and `workflow_run` the grant run's `end`
   call and its `run_end` row (one HTTP call, at most 30 s, inside `TimeoutStopSec`).
   A SIGTERM during that `end` call is noted and ends the cycle after it, including
   one handled while the previous SIGTERM handler is put back. The run is ended
@@ -300,12 +299,10 @@ certificate: it is public and not a secret, so a plain file is right for it.
   then writes the rows taken so far and exits 1 without a compare.
 - **Cycle budget.** `load_settings` adds every enabled scenario's longest wait
   (`config_push.timeout_seconds + converge_seconds`, `drift.correct_seconds`,
-  `script_run.timeout_seconds`, `workflow_run.timeout_seconds`) plus a 300 s margin,
-  and refuses a composition whose sum is not below the unit's `TimeoutStartSec`
-  (1200 s). The margin is a rough allowance for the reads, uploads and the cell
-  status read, not a measured bound. `script_run.timeout_seconds` (default 300)
-  accepts 30 to 899 s, the most the budget passes with no other long wait; with
-  other long waits enabled the budget is the binding limit.
+  `workflow_run.timeout_seconds`) plus a 300 s margin, and refuses a composition
+  whose sum is not below the unit's `TimeoutStartSec` (1200 s). The margin is a
+  rough allowance for the reads, uploads and the cell status read, not a measured
+  bound.
 - **Target fence.** Every scenario takes its targets from `fence.py` only. A steward
   is a target only when the composition declares its container, the steward's own
   identity names `load_tenant`, the controller places it in `load_tenant` (one
@@ -344,14 +341,6 @@ certificate: it is public and not a secret, so a plain file is right for it.
     `/api/v1/jobs` routes are list, create and get (cfgms
     `features/controller/api/routes_jobs.go`). The job only writes the marker file on
     the fenced stewards.
-  - A `script_run` result run keeps the jobs it already dispatched. The driver still
-    ends the grant run (the one call made after a stop), and the controller then
-    cancels that run's commands that are not dispatched yet. Its queue guard refuses
-    a command whose grant run has ended (`handlers_automation_script_run.go`,
-    `registerAutomationQueueGuards`). An operator cancels the rest with
-    `cfg steward run-cancel <result-run-id>` (`DELETE /api/v1/runs/{id}`). The
-    result run ID is in the detail of the `script_run/submit` result row
-    (`result run <id>`).
 - **Children.** Every controller CLI and podman child runs without stdin and with a
   timeout. Both get an allowlisted environment (`cell.CHILD_ENV_NAMES` plus `XDG_*`
   and `LC_*`): profile, OS secret storage, proxy and podman connection variables, and
@@ -388,24 +377,6 @@ certificate: it is public and not a secret, so a plain file is right for it.
 only on failure, so `compare` does not count their absence on the candidate as a
 regression.
 
-### `script_run` contract
-
-`script_run` is not in the default scenarios and cannot run live until the product
-has a script publish route (cfg-is/cfgms#6537). Once it can, a run succeeds only when
-all of this holds:
-
-- the library version has `# cfgms-preapproved: automation` in its leading comment
-  block (cfgms `features/modules/stdlib/script/preapproval.go`);
-- it is signed with `rsa-sha256`, `rsa-sha512`, `ecdsa-sha256` or `ecdsa-sha384` over
-  the content bytes only (`features/modules/stdlib/script/signing.go`, `config.go`);
-- the owner tenant's policy has `steward.script_signing` with trust mode
-  `trusted_keys` plus the key's thumbprint;
-- each target steward has that thumbprint in its local `steward.cfg` (set in the
-  virtual steward image, not by the driver).
-
-`load.script_run.version` is the exact approved version; the driver never asks for
-the latest.
-
 ### `workflow_run` contract
 
 `workflow_run` is not in the default scenarios. It runs through the automation grant's
@@ -416,22 +387,28 @@ sets it up once:
 1. **The workflow.** It declares one string input, `load_nonce`, and only steps that
    restricted automation allows and that have no side effect outside the run, for
    example a single `delay` step (cfgms `features/workflow/engine_restricted.go`).
+   It must set `preapproved_for_automation: true`: a grant start of a version without
+   it answers `409 APPROVAL_PENDING`, whatever the library mode (cfgms
+   `features/controller/api/content_approval_evaluator.go`, `EvaluateWorkflow`).
    Give `load_nonce` a default of `""`: `cfg workflow run` stores the definition and
-   then starts it with no inputs, and a required input would fail that start. For
-   example:
+   then starts it with no inputs, and a required input would fail that start. The
+   file may be flat or nested under `workflow:` (cfgms `cmd/cfg/cmd/workflow.go`,
+   `parseWorkflowFile`). For example:
 
    ```yaml
-   name: cfgms-load-workflow-check
-   version: 1.0.0
-   inputs:
-     - name: load_nonce
-       type: string
-       default: ""
-   steps:
-     - name: pause
-       type: delay
-       delay:
-         duration: 1s
+   workflow:
+     name: cfgms-load-workflow-check
+     version: 1.0.0
+     preapproved_for_automation: true
+     inputs:
+       - name: load_nonce
+         type: string
+         default: ""
+     steps:
+       - name: pause
+         type: delay
+         delay:
+           duration: 1s
    ```
 
 2. **Store it** in the load tenant's library or an ancestor's, no higher than the
@@ -448,7 +425,20 @@ sets it up once:
    new version, a new approval and a new `version` here.
 
 Until then the `start` step fails with the controller's code (for example
-`WORKFLOW_NOT_FOUND` or `CONTENT_NOT_APPROVED`) and nothing runs.
+`WORKFLOW_NOT_FOUND`, `CONTENT_NOT_APPROVED` or `APPROVAL_PENDING`) and nothing runs.
+
+**No library script load.** The load driver does not run library scripts. A grant
+cannot start the reserved `script-run-<id>` workflow: `EvaluateWorkflow` needs
+`preapproved_for_automation`, and the reserved content never carries it (a copy that
+adds it has another content hash and is refused with `SCRIPT_RUN_WORKFLOW_RESERVED`).
+A grant can run a library script as a restricted script step of an opted-in
+workflow, but that step takes its devices only from literal `devices` or
+`device_filter` in the workflow content: a restricted step refuses `target_input`
+(cfgms `features/workflow/nodes/script_node.go`, `restrictedStepKeys`). So the driver
+cannot hand it the fenced targets of a cycle. Do not point `workflow_run` at a
+workflow with a script step: its devices would come from the workflow, outside the
+target fence. Fenced script load needs a product change first: a grant path that
+takes the targets as a run input.
 
 ### Unattended runs
 
@@ -676,7 +666,7 @@ needs a drop-in (`systemctl edit <unit>`).
    ```
 
    The load service loads `load-grant` with `LoadCredentialEncrypted=`. If no grant
-   scenario (`api_read`, `script_run`, `workflow_run`) is enabled, clear it with a drop-in holding an
+   scenario (`api_read`, `workflow_run`) is enabled, clear it with a drop-in holding an
    empty `LoadCredentialEncrypted=` line; otherwise the unit does not start without the
    file. The relay runs with `DynamicUser=yes` and loads `observer-key`.
 5. **Controller CLI identity.** Create and register the cfg CLI's software
@@ -971,7 +961,7 @@ What the scenarios feed, read from cfgms `develop` and `scenarios.py`:
   | `fleet` | `POST /api/v1/fleet/resolve`: the `id:` selector of `steward status` and `steward dna` | `api_reads`, `web_session` |
   | `stewards` | `GET /api/v1/stewards`, `/stewards/{id}`, `/stewards/{id}/dna`; `PUT /stewards/{id}/config` (`config upload`) | `api_reads`, `config_push`, `web_session` |
   | `jobs` | `POST /api/v1/jobs`, `GET /api/v1/jobs/{id}` (`job submit`, `job status`) | `config_push` |
-  | `automation` | `/api/v1/automation/runs/...` (grant run, reads, script run, workflow run) | `api_read`, `script_run`, `workflow_run` (all off by default) |
+  | `automation` | `/api/v1/automation/runs/...` (grant run, reads, workflow run) | `api_read`, `workflow_run` (both off by default) |
   | `config` | none | the series stays empty unless something else on the cell calls a `/api/v1/config/...` route |
 
   `steward list` also reads `/api/v1/registration/pending` (class `registration`),
