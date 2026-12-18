@@ -18,6 +18,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -295,6 +296,81 @@ def check_mirror_consumers(tmp: Path) -> None:
     check(("scripts/blob.bin", 1) not in locs,
           "a tracked file that is not UTF-8 is skipped",
           f"saw {locs}")
+
+    check_mirror_consumer_edges(tmp)
+
+
+def check_mirror_consumer_edges(tmp: Path) -> None:
+    """Exact-ref matching, several digests per tag, list line first, odd names (#195)."""
+    print("mirror consumers: exact refs, several digests per tag, list line first, non-UTF-8 names (#195)")
+    d = "sha256:" + "1" * 64
+    f_ = "sha256:" + "3" * 64
+    g = "sha256:" + "4" * 64
+    ref = "ghcr.io/cfg-is/ci-mirror/postgres:15-alpine@"
+    root = tmp / "mirroredges"
+    (root / "scripts").mkdir(parents=True)
+    (root / ".github").mkdir()
+    (root / ".github/ci-images.yml").write_text(
+        "- upstream: postgres:15-alpine@" + d + "\n"
+        "  mirror: postgres\n"
+        "- upstream: postgres:15-alpine@" + f_ + "\n"
+        "  mirror: postgres\n"
+    )
+    # A bare FROM of the same image: the list line must still come first.
+    (root / "Dockerfile.base").write_text("FROM postgres:15-alpine@" + d + "\n")
+    (root / "scripts/near.sh").write_text(
+        "docker pull " + ref + d + "c\n"                      # 65 hex: not the ref
+        "docker pull evil.io/" + ref + d + "\n"                # longer registry: not the ref
+        "x evil.io/" + ref + d + " " + ref + d + "\n"          # near-miss and real ref: counts once
+        "docker pull " + ref + f_ + "\n"                       # the second list digest: no warning
+        "docker pull " + ref + g + "\n"                        # in no list entry: warning
+    )
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "--", ".github/ci-images.yml", "Dockerfile.base",
+                    "scripts/near.sh"], cwd=root, check=True)
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        pins = dp.discover_base_images(root)
+    stderr = err.getvalue()
+    by_digest = {p["digest"]: p for p in pins if p["package"] == "postgres"}
+    dl = [(l["file"], l["line"]) for l in by_digest.get(d, {}).get("locations", [])]
+    fl = [(l["file"], l["line"]) for l in by_digest.get(f_, {}).get("locations", [])]
+    check(dl[:1] == [(".github/ci-images.yml", 1)],
+          "the list line comes first even when a bare FROM names the same image",
+          f"saw {dl}")
+    check(sorted(dl) == sorted([(".github/ci-images.yml", 1), ("Dockerfile.base", 1),
+                                ("scripts/near.sh", 3)]),
+          "a 65-hex digest or a longer registry prefix is not the ref; a line with both a near-miss and the ref counts once",
+          f"saw {dl}")
+    check(fl == [(".github/ci-images.yml", 3), ("scripts/near.sh", 4)],
+          "a second list digest for the same mirror name and tag keeps its own consumers",
+          f"saw {fl}")
+    warns = [l for l in stderr.splitlines() if "mirror ref" in l]
+    check(len(warns) == 1 and "scripts/near.sh:5 mirror ref postgres:15-alpine pinned at " + g in warns[0],
+          "only a digest in no list entry for the name and tag is warned about",
+          f"saw {warns}")
+
+    # A tracked file whose name is not UTF-8 does not crash the scan.
+    oroot = tmp / "oddname"
+    (oroot / ".github").mkdir(parents=True)
+    (oroot / ".github/ci-images.yml").write_text(
+        "- upstream: postgres:15-alpine@" + d + "\n  mirror: postgres\n")
+    odd = os.fsdecode(b"odd\xff.txt")
+    (oroot / odd).write_text("docker pull " + ref + d + "\n")
+    subprocess.run(["git", "init", "-q"], cwd=oroot, check=True)
+    subprocess.run([b"git", b"add", b"--", b".github/ci-images.yml", b"odd\xff.txt"],
+                   cwd=oroot, check=True)
+    try:
+        with contextlib.redirect_stderr(io.StringIO()):
+            opins = dp.discover_base_images(oroot)
+        olocs = [l["file"] for p in opins for l in p["locations"]]
+        crashed = None
+    except Exception as ex:  # the failure under test is any crash
+        olocs, crashed = [], repr(ex)
+    check(crashed is None and odd in olocs,
+          "a tracked file whose name is not UTF-8 is read, not a crash",
+          f"crash {crashed}, saw {olocs}")
 
 
 def main() -> int:

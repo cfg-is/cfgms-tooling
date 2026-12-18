@@ -70,6 +70,7 @@ to anchor.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -320,39 +321,48 @@ def _is_golang(image: str) -> bool:
 
 #: A mirror reference with a digest anywhere in a line:
 #: ghcr.io/cfg-is/ci-mirror/<mirror_name>:<tag>@sha256:<64 hex>.
+#: No registry or path character may come just before it
+#: (evil.io/ghcr.io/cfg-is/... is another image) and no hex character after the
+#: digest (a 65th hex digit makes it another digest).
 _MIRROR_REF_RE = re.compile(
-    _MIRROR_PREFIX
-    + r"(?P<name>[^\s:@\"'`]+):(?P<tag>[^\s:@\"'`]+)@(?P<digest>sha256:[0-9a-f]{64})(?![0-9a-f])"
+    r"(?<![A-Za-z0-9._\-/:@])"
+    + _MIRROR_PREFIX
+    + r"(?P<name>[^\s:@\"'`]+):(?P<tag>[^\s:@\"'`]+)@(?P<digest>sha256:[0-9a-f]{64})(?![0-9a-fA-F])"
 )
 
 
 def tracked_files(root: Path) -> list[Path]:
-    """Files `git ls-files` lists in root. A submodule is a gitlink, not a file."""
+    """Files `git ls-files` lists in root. A submodule is a gitlink, not a file.
+
+    Read as bytes and decoded with os.fsdecode: a tracked name that is not
+    UTF-8 must not crash the run.
+    """
     result = subprocess.run(
-        ["git", "ls-files", "-z"], cwd=root, capture_output=True, text=True,
+        ["git", "ls-files", "-z"], cwd=root, capture_output=True,
     )
     if result.returncode != 0:
         return []
-    return [root / p for p in result.stdout.split("\0") if p]
+    return [root / os.fsdecode(p) for p in result.stdout.split(b"\0") if p]
 
 
 def mirror_consumers(root: Path, entries: list[dict]) -> dict[tuple[str, str, str], list[dict]]:
     """Every tracked line that names a list entry's mirror reference.
 
-    Keyed by (image, tag, digest) of the entry. A line names the entry when it
-    contains the exact text <registry>/<mirror_name>:<tag>@<digest>; a
-    Dockerfile FROM, a compose image:, a workflow pull and a script line all
-    count. A line naming the entry's mirror name and tag at another digest is
-    not a location; it is reported on stderr instead, since it makes no pin
-    and report_tag_digest_drift() never sees it. .github/ci-images.yml itself
-    is the list, not a consumer. Files that are not UTF-8 are skipped.
+    Keyed by (image, tag, digest) of the entry. A line names the entry when a
+    _MIRROR_REF_RE match in it has the entry's mirror name, tag and digest
+    exactly; a Dockerfile FROM, a compose image:, a workflow pull and a script
+    line all count, and a line counts once per entry. A line naming the
+    entry's mirror name and tag at a digest no list entry has is not a
+    location; it is reported on stderr instead, since it makes no pin and
+    report_tag_digest_drift() never sees it. .github/ci-images.yml itself is
+    the list, not a consumer. Files that are not UTF-8 are skipped.
     """
-    exact: dict[str, tuple[str, str, str]] = {}
-    by_name_tag: dict[tuple[str, str], str] = {}
+    exact: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    by_name_tag: dict[tuple[str, str], set[str]] = {}
     for e in entries:
         key = (e["image"], e["tag"], e["digest"])
-        exact[f"{CI_MIRROR_REGISTRY}/{e['mirror_name']}:{e['tag']}@{e['digest']}"] = key
-        by_name_tag[(e["mirror_name"], e["tag"])] = e["digest"]
+        exact[(e["mirror_name"], e["tag"], e["digest"])] = key
+        by_name_tag.setdefault((e["mirror_name"], e["tag"]), set()).add(e["digest"])
     out: dict[tuple[str, str, str], list[dict]] = {}
     if not exact:
         return out
@@ -367,18 +377,20 @@ def mirror_consumers(root: Path, entries: list[dict]) -> dict[tuple[str, str, st
         for i, line in enumerate(lines, 1):
             if CI_MIRROR_REGISTRY not in line:
                 continue
-            for ref, key in exact.items():
-                if ref in line:
+            for m in _MIRROR_REF_RE.finditer(line):
+                name, tag, digest = m.group("name"), m.group("tag"), m.group("digest")
+                key = exact.get((name, tag, digest))
+                if key is not None:
                     loc = {"file": rel, "line": i, "match": line.strip()}
                     bucket = out.setdefault(key, [])
                     if loc not in bucket:
                         bucket.append(loc)
-            for m in _MIRROR_REF_RE.finditer(line):
-                listed = by_name_tag.get((m.group("name"), m.group("tag")))
-                if listed is not None and listed != m.group("digest"):
+                    continue
+                listed = by_name_tag.get((name, tag))
+                if listed:
                     print(f"discover-pins: WARNING {rel}:{i} mirror ref "
-                          f"{m.group('name')}:{m.group('tag')} pinned at {m.group('digest')}, "
-                          f"{CI_IMAGES_PATH} entry has {listed}",
+                          f"{name}:{tag} pinned at {digest}, "
+                          f"{CI_IMAGES_PATH} entry has {' or '.join(sorted(listed))}",
                           file=sys.stderr)
     for bucket in out.values():
         bucket.sort(key=lambda loc: (loc["file"], loc["line"]))
@@ -464,7 +476,9 @@ def discover_base_images(root: Path) -> list[dict]:
     for e in entries:
         key = (e["image"], e["tag"], e["digest"])
         bucket = by_pin.setdefault(key, [])
-        bucket.append({"file": CI_IMAGES_PATH, "line": e["line"], "match": e["match"]})
+        # The list line is where the bump starts, so it is always first, even
+        # ahead of a bare Dockerfile FROM of the same image.
+        bucket.insert(0, {"file": CI_IMAGES_PATH, "line": e["line"], "match": e["match"]})
         for loc in consumers.get(key, []):
             if loc not in bucket:
                 bucket.append(loc)
