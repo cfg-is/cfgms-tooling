@@ -250,12 +250,23 @@ class PreflightMain(unittest.TestCase):
 
     def test_cve_signal_is_in_main_the_cached_output_and_the_summary(self):
         # cfgms-tooling #193: one open Dependabot alert and no marker: a sweep is due.
-        self.world["dependabot_pages"] = [[{"number": 1, "state": "open",
-                                            "created_at": "2026-12-17T08:30:00Z"}]]
+        self.world["dependabot_pages"] = [[{
+            "number": 1, "state": "open", "created_at": "2026-12-17T08:30:00Z",
+            "dependency": {"package": {"ecosystem": "go", "name": "golang.org/x/net"},
+                           "manifest_path": "go.mod"},
+            "security_advisory": {"ghsa_id": "GHSA-4v7x-pqxf-cx7m", "severity": "high"},
+            "security_vulnerability": {"first_patched_version": {"identifier": "0.33.0"}}}]]
         out = self.run_main()
         signal = out["cve_signal"]
         self.assertEqual(set(signal), {"dependabot_open", "dependabot_newest_at", "needs_cve_sweep",
-                                       "reasons", "summary"})
+                                       "reasons", "summary", "dependabot_new_alerts",
+                                       "dependabot_new_truncated"})
+        # cfgms-tooling #201: the new alerts, with checked fields, for /orc
+        new_alert = {"number": 1, "created_at": "2026-12-17T08:30:00Z", "ecosystem": "go",
+                     "package": "golang.org/x/net", "manifest": "go.mod",
+                     "ghsa": "GHSA-4v7x-pqxf-cx7m", "severity": "high", "patched": "0.33.0"}
+        self.assertEqual(signal["dependabot_new_alerts"], [new_alert])
+        self.assertIs(signal["dependabot_new_truncated"], False)
         self.assertEqual(signal["dependabot_open"], 1)
         self.assertEqual(signal["dependabot_newest_at"], "2026-12-17T08:30:00Z")
         self.assertIs(signal["needs_cve_sweep"], True)
@@ -265,6 +276,7 @@ class PreflightMain(unittest.TestCase):
         cache_path = self.root / "cache" / "preflight.json"
         cached = json.loads(cache_path.read_text())
         self.assertEqual(cached["cve_signal"], signal)            # po-act.sh state '.cve_signal'
+        self.assertEqual(cached["cve_signal"]["dependabot_new_alerts"], [new_alert])
         self.assertEqual(json.loads(printed.getvalue())["cve_signal"], signal)
         self.assertEqual(self.pf.build_summary(out, cache_path)["cve_signal"], signal)
 
