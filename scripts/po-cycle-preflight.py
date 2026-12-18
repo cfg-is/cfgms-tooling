@@ -6127,6 +6127,19 @@ _DEPENDABOT_FIELD_PATTERNS = {
     "patched": re.compile(r"[A-Za-z0-9.+_-]{1,64}"),
 }
 DEPENDABOT_NEW_ALERTS_MAX = 50
+# created_at as GitHub writes it. fromisoformat alone accepts any separator
+# character and fractions of any length, so the raw string is checked first.
+_DEPENDABOT_TIME_RE = re.compile(
+    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})")
+
+
+def _alert_time(raw):
+    """The aware datetime of an alert's created_at, or None when it is not a
+    string in the plain ISO form above or has no offset."""
+    if not isinstance(raw, str) or not _DEPENDABOT_TIME_RE.fullmatch(raw):
+        return None
+    dt = _parse_iso8601(raw)
+    return dt if dt is not None and dt.tzinfo is not None else None
 
 
 def _dig(obj, *keys):
@@ -6164,12 +6177,13 @@ def _dependabot_alert_entry(alert):
 def _dependabot_new_alerts(alerts, seen):
     """(entries, truncated): the alerts later than `seen` (every alert when
     seen is None), sorted by created_at then number, at most
-    DEPENDABOT_NEW_ALERTS_MAX. An alert whose created_at does not parse with
-    an offset is not listed."""
+    DEPENDABOT_NEW_ALERTS_MAX. An alert whose created_at is not a plain ISO
+    time with an offset is not listed, and it never counts as the newest
+    alert either, so it raises no dependabot_new reason."""
     new = []
     for a in alerts:
-        dt = _parse_iso8601(a.get("created_at"))
-        if dt is None or dt.tzinfo is None or not isinstance(a.get("created_at"), str):
+        dt = _alert_time(a.get("created_at"))
+        if dt is None:
             continue
         if seen is None or dt > seen:
             entry = _dependabot_alert_entry(a)
@@ -6193,8 +6207,8 @@ def _dependabot_open_alerts():
         raise RuntimeError("an alert is not a JSON object")
     newest_at, newest_dt = None, None
     for a in alerts:
-        dt = _parse_iso8601(a.get("created_at"))
-        if dt is not None and dt.tzinfo is not None and (newest_dt is None or dt > newest_dt):
+        dt = _alert_time(a.get("created_at"))
+        if dt is not None and (newest_dt is None or dt > newest_dt):
             newest_at, newest_dt = a.get("created_at"), dt
     return len(alerts), newest_at, alerts
 
@@ -6230,8 +6244,10 @@ def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
         cause = " ".join(text.split())[:120]
         degraded_reasons.append(f"cve signal unreadable: dependabot: {cause}")
     if open_count:
-        newest_dt = _parse_iso8601(newest_at)
-        if seen is None or (newest_dt is not None and newest_dt > seen):
+        # newest_at is set only from a checked created_at, so a reason always
+        # names a time and dependabot_new_alerts lists that alert.
+        newest_dt = _alert_time(newest_at)
+        if newest_dt is not None and (seen is None or newest_dt > seen):
             reasons.append(f"dependabot_new:{newest_at}")
     # The new alerts themselves (tooling #201), from the same read: /orc reads
     # alert details only from here and makes no alerts read of its own.
