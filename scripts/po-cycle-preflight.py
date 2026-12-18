@@ -6130,7 +6130,7 @@ DEPENDABOT_NEW_ALERTS_MAX = 50
 # created_at as GitHub writes it. fromisoformat alone accepts any separator
 # character and fractions of any length, so the raw string is checked first.
 _DEPENDABOT_TIME_RE = re.compile(
-    r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,9})?(Z|[+-]\d{2}:\d{2})")
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})")
 
 
 def _alert_time(raw):
@@ -6252,6 +6252,12 @@ def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
     # The new alerts themselves (tooling #201), from the same read: /orc reads
     # alert details only from here and makes no alerts read of its own.
     new_alerts, new_truncated = _dependabot_new_alerts(alerts, seen)
+    # An open alert with no valid created_at can raise no reason and is not
+    # listed; say so, so a malformed read is seen and not silently dropped.
+    untimed = sum(1 for a in alerts if _alert_time(a.get("created_at")) is None)
+    if untimed:
+        degraded_reasons.append(
+            f"cve signal: dependabot: {untimed} open alert(s) without a valid created_at, not swept")
 
     if reasons:
         summary = f"cve_signal: sweep due ({', '.join(reasons)})"
