@@ -12,7 +12,7 @@ real host, address or key.
 | 4 | Footprint sampler (`footprint.py`) and a first measurement | done (first figure below) |
 | 3 | Cell composition (`cell.py`): N virtual stewards with pinned MACs and persistent state, plus the cell's real stewards | done |
 | 7 | Dedicated tenant, its own registration token, steward tags (`cell.py tag`) | done |
-| 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, drift, grant reads, web sessions, grant workflow runs | partial: no live queries (an open founder decision, below) and no library script runs (a grant cannot start one on cfgms main; see the `workflow_run` contract) |
+| 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, drift, grant reads, web sessions, grant workflow runs | partial: no live queries (an open founder decision, below) and no library script runs (no fenced grant path on cfgms main; see the `workflow_run` contract) |
 | 5 | Runner (`driver.py run`, `driver.py cycle`): restart-safe across deploys, results keyed by revision; systemd units, kill switch, retention, deploy pause | done; the units not yet run on a live harness host |
 | 6 | One compare and alerts (`driver.py compare --alert`): driver step results and the Prometheus `load` queries, one verdict | done; the Prometheus part not yet run against a live cell |
 
@@ -392,7 +392,8 @@ sets it up once:
    `features/controller/api/content_approval_evaluator.go`, `EvaluateWorkflow`).
    Give `load_nonce` a default of `""`: `cfg workflow run` stores the definition and
    then starts it with no inputs, and a required input would fail that start. The
-   document root is `workflow:` (cfgms `features/workflow/parser.go`). For example:
+   file may be flat or nested under `workflow:` (cfgms `cmd/cfg/cmd/workflow.go`,
+   `parseWorkflowFile`). For example:
 
    ```yaml
    workflow:
@@ -430,9 +431,14 @@ Until then the `start` step fails with the controller's code (for example
 cannot start the reserved `script-run-<id>` workflow: `EvaluateWorkflow` needs
 `preapproved_for_automation`, and the reserved content never carries it (a copy that
 adds it has another content hash and is refused with `SCRIPT_RUN_WORKFLOW_RESERVED`).
-Do not point `workflow_run` at a workflow with a script step: the scenario sends no
-targets, so the step's devices would come from the workflow itself, outside the
-target fence. Script load needs a product route first.
+A grant can run a library script as a restricted script step of an opted-in
+workflow, but that step takes its devices only from literal `devices` or
+`device_filter` in the workflow content: a restricted step refuses `target_input`
+(cfgms `features/workflow/nodes/script_node.go`, `restrictedStepKeys`). So the driver
+cannot hand it the fenced targets of a cycle. Do not point `workflow_run` at a
+workflow with a script step: its devices would come from the workflow, outside the
+target fence. Fenced script load needs a product change first: a grant path that
+takes the targets as a run input.
 
 ### Unattended runs
 
