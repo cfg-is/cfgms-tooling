@@ -1436,6 +1436,8 @@ _review_refusal_hint() {
       echo "no Fixes/Closes/Resolves #N in the body and no feature/story-N branch — manually associate a story or skip." ;;
     no_story_draft)
       echo "a PR with no story is reviewed only when it is not a draft — mark it ready for review." ;;
+    head_and_body_already_reviewed*)
+      echo "the newest review FAILED this head and the PR body is the same as in the host's newest review run of it: edit the PR body (a FAIL about the body only) or push a new commit, then retry." ;;
     no_story_product_code*)
       echo "a PR with no story may change only the .claude/tooling pointer, .claude/ and docs/ (no_story_class.py), or, from the Dependabot app on a dependabot/ branch of this repository, only go.mod, go.sum, package.json and package-lock.json files (class dependency); a change of product code, scripts, workflows, Makefile, go.mod or a top-level file needs an issue (Fixes #N) and goes the story way." ;;
     dependabot_pr_not_dependency_class*)
@@ -1546,10 +1548,22 @@ _review_is_stale() {
   return 0
 }
 
-# _slice_review_is_stale <pr_num> <head_sha>
+# _slice_review_is_stale <pr_num> <head_sha> [<body_sha256>]
 #   Exit 0 when the head commit is already reviewed: the newest trusted
 #   acceptance-review comment that carries a verdict names <head_sha> in a
-#   "Reviewed head:" line. Exit 1 otherwise.
+#   "Reviewed head:" line. It then prints the refusal reason:
+#   head_and_body_already_reviewed when that verdict is FAIL and the host's
+#   newest review run of this head saw the same PR body (review_record.py
+#   body-changed says "no"), else head_already_reviewed. Exit 1 otherwise.
+#
+# A FAIL of the head is not stale when the PR body changed since the host's
+# newest review run of that head (body-changed says "yes"): a FAIL that is
+# only about the body is repaired by a body edit, without a new commit. A
+# PASS is never reviewed again for a body edit. "unknown" (no host record of
+# this head, a record from before body hashes, or a folder that cannot be
+# trusted) counts as "not changed": the re-review is refused. The preflight
+# asks the same body-changed question (po-cycle-preflight.py
+# _review_body_changed).
 #
 # A slice of an owner-run epic is not judged by commit and comment times as in
 # _review_is_stale: the owner can submit a new round while a reviewer works,
@@ -1565,19 +1579,21 @@ _review_is_stale() {
 #
 # Fails open like _review_is_stale: missing data means "reviewable".
 _slice_review_is_stale() {
-  local pr_num="$1" head="$2"
-  local pr_json newest="" newest_head="" c_date c_author c_head
+  local pr_num="$1" head="$2" body_sha="${3:-}"
+  local pr_json newest="" newest_head="" newest_verdict="" c_date c_author c_head c_verdict changed
   [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
   pr_json=$(gh pr view "$pr_num" --repo cfg-is/cfgms --json comments 2>/dev/null) || return 1
   [[ -n "$pr_json" ]] || return 1
-  while IFS=$'\t' read -r c_date c_author c_head; do
+  while IFS=$'\t' read -r c_date c_author c_head c_verdict; do
     [[ -n "$c_date" && -n "$c_author" ]] || continue
     # A comment author, not the PR author: no pr_num, so neither a release
     # nor the Dependabot PR rule can make it trusted.
     [[ "$(_check_author_permission "$c_author")" == "internal" ]] || continue
     # Not older: of two comments with the same time the later one in the list
     # decides, as in the preflight.
-    if [[ ! "$c_date" < "$newest" ]]; then newest="$c_date"; newest_head="$c_head"; fi
+    if [[ ! "$c_date" < "$newest" ]]; then
+      newest="$c_date"; newest_head="$c_head"; newest_verdict="$c_verdict"
+    fi
   done < <(echo "$pr_json" | jq -r '
       .comments[]
       | (.body // "") as $b | ($b | ascii_downcase) as $l
@@ -1585,9 +1601,20 @@ _slice_review_is_stale() {
       | select($b | test("acceptance review\\s*[\u2014\u2013-]\\s*(pass|fail)"; "i"))
       | [.createdAt, (.author.login // ""),
          ([$b | match("(^|\\n)[ \\t]*Reviewed head:[ \\t]*`?(?<h>[0-9a-f]{40})`?[ \\t\\r]*(\\n|$)"; "gi")
-             | .captures[] | select(.name == "h") | .string] | first // "-")]
+             | .captures[] | select(.name == "h") | .string] | first // "-"),
+         ($b | capture("acceptance review\\s*[\u2014\u2013-]\\s*(?<v>pass|fail)"; "i") | .v | ascii_downcase)]
       | @tsv' 2>/dev/null)
-  [[ "$newest_head" == "$head" ]]
+  [[ "$newest_head" == "$head" ]] || return 1
+  if [[ "$newest_verdict" == "fail" && "$body_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    changed=$(_review_body_changed "$pr_num" "$head" "$body_sha")
+    [[ "$changed" == "yes" ]] && return 1
+    if [[ "$changed" == "no" ]]; then
+      echo "head_and_body_already_reviewed"
+      return 0
+    fi
+  fi
+  echo "head_already_reviewed"
+  return 0
 }
 
 # Reduce a gh error message (read on stdin) to one printable line for a
@@ -1847,13 +1874,39 @@ _no_story_files_check() {
     || echo "unknown"
 }
 
-# _review_record_count <pr_num> <head_sha>
-#   The host's review records for a no-story PR of class claude_dir
-#   (review_record.py): prints "pass=<n> fail=<m>", the distinct review runs
-#   whose verdict for exactly <head_sha> is a clean PASS or a FAIL, or
+# _body_sha256 <body>
+#   The body hash of a PR body (review_record.py body_sha256): the lowercase
+#   hex sha256 of the body with trailing newlines removed. <body> must come
+#   from $(...), which removes them.
+_body_sha256() {
+  printf '%s' "$1" | sha256sum | cut -d' ' -f1
+}
+
+# _pr_body_sha256 <pr_num>
+#   The body hash of the PR's current body, read from GitHub. Exit 1 when the
+#   body cannot be read.
+_pr_body_sha256() {
+  local body
+  body=$(gh pr view "$1" --repo cfg-is/cfgms --json body --jq '.body // ""' 2>/dev/null) || return 1
+  _body_sha256 "$body"
+}
+
+# _review_record_count <pr_num> <head_sha> [<body_sha256>]
+#   The host's review records for a no-story PR of class claude_dir or
+#   dependency (review_record.py): prints "pass=<n> fail=<m>", the distinct
+#   review runs whose verdict for exactly <head_sha> is a clean PASS or a
+#   FAIL, and, given a body hash, that were started with that PR body; or
 #   "unknown" when the record folder cannot be trusted or read.
 _review_record_count() {
-  python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" count "$1" "$2" 2>/dev/null || echo "unknown"
+  python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" count "$@" 2>/dev/null || echo "unknown"
+}
+
+# _review_body_changed <pr_num> <head_sha> <body_sha256>
+#   review_record.py body-changed: "yes" when the host's newest review run of
+#   this PR and head was started with another PR body, "no" when with this
+#   one, "unknown" when there is no such run or the folder cannot be trusted.
+_review_body_changed() {
+  python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" body-changed "$1" "$2" "$3" 2>/dev/null || echo "unknown"
 }
 
 # _tooling_pointer_check <base_sha> <head_sha>
@@ -3085,9 +3138,11 @@ Commands:
                                             to /review-verdict/verdict.json and the host counts it
                                             after the container is gone; run review-pr once
                                             more after a clean PASS; after two clean runs of the
-                                            head po-act.sh enqueue --head <sha> enqueues it
-                                            (REVIEW_REFUSED head_already_reviewed once two are
-                                            clean or one FAILED, review_records_unknown);
+                                            head with the current PR body po-act.sh enqueue
+                                            --head <sha> enqueues it (REVIEW_REFUSED
+                                            head_already_reviewed once two are clean,
+                                            head_and_body_already_reviewed once one FAILED with
+                                            the current body, review_records_unknown);
                                             dependency (only go.mod, go.sum, package.json,
                                             package-lock.json files) from the Dependabot app
                                             (_dependabot_pr_trusted): recorded like claude_dir,
@@ -3104,6 +3159,13 @@ Commands:
                                             adr_change_not_approval_class / adr_branch_malformed /
                                             adr_files_unknown); an adr/issue-<N> PR's prompt
                                             carries the host's adr-publish.sh verify line;
+                                            a slice, or a no-story PR of another class, whose
+                                            newest review names the head is refused
+                                            head_already_reviewed, or
+                                            head_and_body_already_reviewed when that review
+                                            FAILED and the PR body is the same as in the host's
+                                            newest review run of the head (a FAILed head whose
+                                            body changed is reviewed again);
                                             else
                                             REVIEW_REFUSED no_story_draft / no_story_product_code /
                                             no_story_bad_mode / no_story_files_unknown /
@@ -4446,6 +4508,10 @@ PYEOF
     pr_branch=$(echo "$pr_meta" | jq -r '.headRefName')
     fork_owner=$(echo "$pr_meta" | jq -r '.headRepositoryOwner.login // empty')
     pr_body=$(echo "$pr_meta" | jq -r '.body // ""')
+    # The body hash of the body read with the head (review_record.py): the
+    # host records it for each review run, and a FAILed head is reviewed
+    # again only when the body changed since its newest run.
+    pr_body_sha=$(_body_sha256 "$pr_body")
     pr_labels=$(echo "$pr_meta" | jq -r '.labels[].name')
     pr_author_login=$(echo "$pr_meta" | jq -r '.author.login // empty')
     pr_head_review=$(echo "$pr_meta" | jq -r '.headRefOid // empty')
@@ -4501,14 +4567,16 @@ PYEOF
     _is_dependabot_login "$pr_author_login" && early_resolution="REFUSED:no_story_link"
     if [[ "$early_resolution" == SLICE:* || "$early_resolution" == "REFUSED:no_story_link" ]]; then
       # A slice or a PR with no story: reviewed means "the newest review names
-      # this head commit".
+      # this head commit", unless that review FAILED and the PR body changed
+      # since the host's newest review run of the head (_slice_review_is_stale).
       # A no-story PR of class claude_dir (two review runs of one head) or
       # dependency (one): its host review records decide below, not the
       # newest comment.
-      if [[ "$review_force" != "true" ]] && _slice_review_is_stale "$pr_num" "$pr_head_review" \
+      if [[ "$review_force" != "true" ]] \
+         && stale_reason=$(_slice_review_is_stale "$pr_num" "$pr_head_review" "$pr_body_sha") \
          && ! { [[ "$early_resolution" == "REFUSED:no_story_link" ]] \
                 && [[ "$(_no_story_files_check "$pr_num" "$pr_head_review")" =~ ^(claude_dir|dependency)\  ]]; }; then
-        _emit_review_refused "$pr_num" "head_already_reviewed"
+        _emit_review_refused "$pr_num" "${stale_reason:-head_already_reviewed}"
       fi
     elif [[ "$review_force" != "true" ]] && _review_is_stale "$pr_num"; then
       _emit_review_refused "$pr_num" "no_new_commit_since_review"
@@ -4596,15 +4664,17 @@ PYEOF
           "auto "*) nostory_approval="" ;;
           "claude_dir "*)
             nostory_claude_dir="${nostory_files#claude_dir }"
-            # Two clean reviews of this head from two runs, from the host's
-            # records (review_record.py). A third run is not started once two
-            # are clean, nor after a FAIL of this head (a new commit is needed).
+            # Two clean reviews of this head from two runs started with the
+            # current PR body, from the host's records (review_record.py). A
+            # third run is not started once two are clean, nor after a FAIL of
+            # this head and body (a new commit or a body edit is needed). Runs
+            # started with an older body count for nothing.
             if [[ "$review_force" != "true" ]]; then
-              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review")
+              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review" "$pr_body_sha")
               case "$nostory_reviews" in
                 "pass=0 fail=0"|"pass=1 fail=0") ;;
                 pass=*" fail=0") _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: two clean reviews recorded at ${pr_head_review:0:7})" ;;
-                pass=*" fail="*) _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: a review FAILED ${pr_head_review:0:7})" ;;
+                pass=*" fail="*) _emit_review_refused "$pr_num" "head_and_body_already_reviewed (claude_dir: a review FAILED ${pr_head_review:0:7} with this PR body)" ;;
                 *) _emit_review_refused "$pr_num" "review_records_unknown" ;;
               esac
             fi
@@ -4616,14 +4686,15 @@ PYEOF
               _emit_review_refused "$pr_num" "no_story_product_code (${nostory_files#dependency })"
             fi
             nostory_dependency="${nostory_files#dependency }"
-            # One clean review of this head, from the host's records
-            # (review_record.py). No second run once it is clean or FAILED.
+            # One clean review of this head, started with the current PR body,
+            # from the host's records (review_record.py). No second run once
+            # it is clean or FAILED with this body.
             if [[ "$review_force" != "true" ]]; then
-              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review")
+              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review" "$pr_body_sha")
               case "$nostory_reviews" in
                 "pass=0 fail=0") ;;
                 pass=*" fail=0") _emit_review_refused "$pr_num" "head_already_reviewed (dependency: a clean review recorded at ${pr_head_review:0:7})" ;;
-                pass=*" fail="*) _emit_review_refused "$pr_num" "head_already_reviewed (dependency: a review FAILED ${pr_head_review:0:7})" ;;
+                pass=*" fail="*) _emit_review_refused "$pr_num" "head_and_body_already_reviewed (dependency: a review FAILED ${pr_head_review:0:7} with this PR body)" ;;
                 *) _emit_review_refused "$pr_num" "review_records_unknown" ;;
               esac
             fi
@@ -5254,25 +5325,6 @@ PROMPT_EOF
       review_lease_args=(-e "CFGMS_LEASE_KEY=pr-${pr_num}")
     fi
 
-    # Class claude_dir or dependency: the host records this review run (review_record.py)
-    # and gives this container, and no other, a folder for its verdict file.
-    # Only <base>/outbox/<run_id> is mounted; the counted records in
-    # <base>/runs/ and the pending records are never mounted, and the host
-    # writes the counted record itself after this container is gone.
-    review_outbox_mount=()
-    if [[ -n "$nostory_claude_dir" || -n "$nostory_dependency" ]]; then
-      if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" start "$pr_num" "$pr_head_review" 2>/dev/null) \
-         || [[ ! "$review_rec" =~ ^(r[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16})\ (/.+)$ ]] \
-         || [[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]; then
-        rm -rf "$clone_dir"
-        _emit_review_refused "$pr_num" "review_records_unwritable"
-      fi
-      review_run_id="${BASH_REMATCH[1]}"
-      review_outbox="${BASH_REMATCH[2]}"
-      review_outbox_mount=(-v "${review_outbox}:/review-verdict" --label "review_run=${review_run_id}")
-      echo "REVIEW_RUN:${pr_num}:${review_run_id}:${pr_head_review}"
-    fi
-
     # Determine story label: 0 for item-branch PRs (no linked issue).
     review_story_label="${story_num:-0}"
     if $is_item_branch || $is_slice || $is_nostory; then
@@ -5308,6 +5360,37 @@ PROMPT_EOF
       # refused: no container; the EXIT trap releases the lease
       rm -rf "$clone_dir"
       exit 3
+    fi
+
+    # A slice or a no-story PR (any class): the host records this review run
+    # (review_record.py) with the body hash of the PR body it was started
+    # with, and labels the container review_run=<run_id> so `collect` can read
+    # its exit code. Class claude_dir or dependency: this container, and no
+    # other, also gets a folder for its verdict file. Only
+    # <base>/outbox/<run_id> is mounted; the counted records in <base>/runs/
+    # and the pending records are never mounted, and the host writes the
+    # counted record itself after this container is gone. A slice or another
+    # class has no verdict folder: its run is closed as NONE (its verdict is
+    # the review comment) and the record says which body the run saw. The run
+    # is started after every refusal before the container start, and
+    # cancelled when the container start fails, so a run that never ran
+    # leaves no record (body-changed reads the newest record of the head).
+    review_outbox_mount=()
+    if $is_slice || $is_nostory; then
+      if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" start "$pr_num" "$pr_head_review" "$pr_body_sha" 2>/dev/null) \
+         || [[ ! "$review_rec" =~ ^(r[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16})\ (/.+)$ ]] \
+         || [[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]; then
+        rm -rf "$clone_dir"
+        _emit_review_refused "$pr_num" "review_records_unwritable"
+      fi
+      review_run_id="${BASH_REMATCH[1]}"
+      review_outbox="${BASH_REMATCH[2]}"
+      if [[ -n "$nostory_claude_dir" || -n "$nostory_dependency" ]]; then
+        review_outbox_mount=(-v "${review_outbox}:/review-verdict" --label "review_run=${review_run_id}")
+      else
+        review_outbox_mount=(--label "review_run=${review_run_id}")
+      fi
+      echo "REVIEW_RUN:${pr_num}:${review_run_id}:${pr_head_review}"
     fi
 
     ledger_append_launch "$container_name" "review" "${story_num:-}" "$pr_num" \
@@ -5382,6 +5465,11 @@ PROMPT_EOF
       # Launch failed — the EXIT trap releases the lease.
       echo "LAUNCH_FAILED:${container_name}:${container_id}"
       ledger_append_launch_failed "$container_name" "review"
+      # No review ran: drop its pending record, so the next review-pr does
+      # not read it as the newest run of this head.
+      if [[ -n "$review_run_id" ]]; then
+        python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" cancel "$review_run_id" >/dev/null 2>&1 || true
+      fi
       rm -rf "$clone_dir"
       echo "CLEANED:clone:${clone_dir}"
       exit 1

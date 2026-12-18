@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host records of agent review runs, for a no-story PR of class claude_dir or dependency.
+"""Host records of agent review runs, for a slice PR and for every no-story PR.
 
 Agents and people share one GitHub account, so a PASS comment or a label on
 the PR proves nothing: every agent container holds the token that wrote it.
@@ -9,9 +9,12 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
 
   <base>/pending/<run_id>.json  written by the host when `agent-dispatch.sh
                                 review-pr` starts a review container for a
-                                claude_dir or dependency PR: {"repo", "pr", "head",
-                                "run_id", "started_at"}.
-  <base>/outbox/<run_id>/       made by the host at the same time and mounted
+                                slice PR or a no-story PR (any class): {"repo",
+                                "pr", "head", "body", "run_id", "started_at"}.
+                                "body" is the body hash (body_sha256) of the PR
+                                body the run was started with.
+  <base>/outbox/<run_id>/       made by the host at the same time. For a
+                                claude_dir or dependency PR it is mounted
                                 read-write into THAT review container only
                                 (at /review-verdict). The reviewer writes its
                                 verdict there as `verdict.json`:
@@ -19,12 +22,16 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
                                 "findings": <count>}.
   <base>/runs/<run_id>.json     the COUNTED record. Only the host writes it
                                 (`collect`), after the review container is
-                                gone: {"repo", "pr", "head", "run_id",
-                                "verdict": "PASS"|"FAIL"|"NONE", "findings",
-                                "collected_at"}. The PR and head come from the
-                                host's pending record, never from the
-                                container. No container mounts runs/ or
-                                pending/.
+                                gone: {"repo", "pr", "head", "body", "run_id",
+                                "started_at", "verdict": "PASS"|"FAIL"|"NONE",
+                                "findings", "collected_at"}. The PR, head,
+                                body hash and start time come from the host's
+                                pending record, never from the container. No
+                                container mounts runs/ or pending/. A run of a
+                                slice PR or of a no-story PR of another class
+                                has no outbox mount, so it is closed as NONE:
+                                its verdict is the review comment, and the
+                                record only says which body the run saw.
 
 `collect` turns each pending run whose container is gone (docker shows no
 running container with label review_run=<run_id>; with no container at all,
@@ -42,8 +49,24 @@ One collect runs at a time: collect holds an exclusive lock on
 hard link, so an existing record is never replaced (a run is closed once; a
 later NONE never replaces a PASS or a FAIL).
 
-`count` collects first, then counts, for one PR and head: a run is counted
-once, by its run id, which must equal the record's file name. Fail closed:
+`count` collects first, then counts, for one PR and head (and, given a body
+hash, only the runs started with that body; a record without a body hash
+never matches one): a run is counted once, by its run id, which must equal
+the record's file name.
+
+`body-changed` reads the newest record (pending or counted, newest by
+started_at) of one PR and head and says whether the PR body changed since
+that run: "yes" when its body hash differs from the given one, "no" when it
+is the same, "unknown" when there is no record for that PR and head, the
+newest one has no body hash, or the folders cannot be trusted. A caller
+treats "unknown" as "not changed".
+
+The body hash (body_sha256) is the lowercase hex sha256 of the PR body with
+trailing newlines removed, as `gh pr view <N> --json body --jq .body` prints
+it. In bash: printf '%s' "$body" | sha256sum | cut -d' ' -f1, with $body read
+through $(...), which removes the trailing newlines.
+
+Fail closed:
 
   - <base>, runs/, pending/ and outbox/ must be directories (not links) owned
     by this user and not writable by group or others; else "unknown";
@@ -54,16 +77,23 @@ once, by its run id, which must equal the record's file name. Fail closed:
     owner is the container's user and is not checked.
 
 Command line:
-  review_record.py start <pr> <head>   make the pending record and the outbox;
+  review_record.py start <pr> <head> <body_sha256>
+                                       make the pending record and the outbox;
                                        prints "<run_id> <outbox dir>"; exit 1
                                        when <base> is not trusted.
-  review_record.py count <pr> <head>   collect, then print "pass=<n> fail=<m>"
-                                       for that head, or "unknown".
+  review_record.py count <pr> <head> [<body_sha256>]
+                                       collect, then print "pass=<n> fail=<m>"
+                                       for that head (and body), or "unknown".
+  review_record.py body-changed <pr> <head> <body_sha256>
+                                       print "yes", "no" or "unknown".
+  review_record.py cancel <run_id>     drop the pending record and the outbox of
+                                       a run whose container never started.
   review_record.py collect             collect only; prints the number of runs
                                        it closed, or "unknown".
 """
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -83,11 +113,26 @@ LOCK_FILE = ".collect.lock"
 RUN_ID_RE = re.compile(r"^r[0-9]{8}T[0-9]{6}Z-[1-9][0-9]{0,9}-[0-9a-f]{16}$")
 HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
 PR_RE = re.compile(r"^[1-9][0-9]{0,9}$")
+BODY_RE = re.compile(r"^[0-9a-f]{64}$")
+STARTED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 _LIVE_STATES = ("created", "running", "restarting", "paused", "removing")
 
 
 class Untrusted(Exception):
     pass
+
+
+def body_sha256(body):
+    """The body hash: lowercase hex sha256 of the PR body (UTF-8) with
+    trailing newlines removed."""
+    return hashlib.sha256((body or "").rstrip("\n").encode("utf-8")).hexdigest()
+
+
+def _body_of(rec):
+    """The record's body hash, or None when it has none (a record from before
+    body hashes, or a bad value)."""
+    b = rec.get("body")
+    return b if isinstance(b, str) and BODY_RE.match(b) else None
 
 
 def base_dir():
@@ -192,7 +237,9 @@ def _stamp(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def start(pr, head):
+def start(pr, head, body=None):
+    if body is not None and not BODY_RE.match(body):
+        raise ValueError("body hash is not 64 lowercase hex characters")
     base = os.path.abspath(base_dir())
     os.makedirs(os.path.dirname(base), mode=0o700, exist_ok=True)
     _mkdir_trusted(base)
@@ -203,9 +250,11 @@ def start(pr, head):
     run_id = "r%s-%s-%s" % (now.strftime("%Y%m%dT%H%M%SZ"), pr, secrets.token_hex(8))
     box = os.path.join(outbox, run_id)
     os.mkdir(box, 0o700)
-    _write_private(pending, run_id + ".json", {
-        "repo": REPO, "pr": int(pr), "head": head, "run_id": run_id,
-        "started_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    rec = {"repo": REPO, "pr": int(pr), "head": head, "run_id": run_id,
+           "started_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if body is not None:
+        rec["body"] = body
+    _write_private(pending, run_id + ".json", rec)
     return run_id, box
 
 
@@ -344,14 +393,42 @@ def _collect_locked(base):
             verdict, findings = _verdict_of(box, rec["pr"], rec["head"])
         else:
             verdict, findings = "NONE", None
-        published = _publish_once(runs, name, {
-            "repo": REPO, "pr": rec["pr"], "head": rec["head"], "run_id": run_id,
-            "verdict": verdict, "findings": findings, "collected_at": _stamp(_now())})
+        counted = {"repo": REPO, "pr": rec["pr"], "head": rec["head"], "run_id": run_id,
+                   "verdict": verdict, "findings": findings, "collected_at": _stamp(_now())}
+        if _body_of(rec):
+            counted["body"] = rec["body"]
+        if isinstance(rec.get("started_at"), str) and STARTED_RE.match(rec["started_at"]):
+            counted["started_at"] = rec["started_at"]
+        published = _publish_once(runs, name, counted)
         _remove(path)
         shutil.rmtree(box, ignore_errors=True)
         if published:
             closed += 1
     return closed
+
+
+def cancel(run_id):
+    """Drop the pending record and the outbox of a run whose container never
+    started. Raises Untrusted when the folders cannot be trusted. Holds the
+    collect lock, so a collect never closes a run while it is dropped."""
+    if not RUN_ID_RE.match(run_id):
+        raise ValueError("bad run id")
+    base = base_dir()
+    _trusted_dir(base)
+    runs, pending, outbox = _paths(base)
+    for d in (pending, outbox):
+        _trusted_dir(d)
+    try:
+        lock = os.open(os.path.join(base, LOCK_FILE),
+                       os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NOCTTY, 0o600)
+    except OSError as e:
+        raise Untrusted("%s: %s" % (LOCK_FILE, e.strerror))
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _remove(os.path.join(pending, run_id + ".json"))
+        shutil.rmtree(os.path.join(outbox, run_id), ignore_errors=True)
+    finally:
+        os.close(lock)
 
 
 def _remove(path):
@@ -361,9 +438,10 @@ def _remove(path):
         pass
 
 
-def count(pr, head):
-    """(passes, fails) of distinct counted runs for this PR and head; raises
-    Untrusted when the folders cannot be trusted."""
+def count(pr, head, body=None):
+    """(passes, fails) of distinct counted runs for this PR and head, and,
+    when body is given, started with that body hash; raises Untrusted when
+    the folders cannot be trusted."""
     collect()
     base = base_dir()
     if not os.path.lexists(base):
@@ -386,11 +464,61 @@ def count(pr, head):
         if (rec is None or rec.get("repo") != REPO or rec.get("run_id") != run_id
                 or not _is_int(rec.get("pr")) or rec["pr"] != int(pr) or rec.get("head") != head):
             continue
+        if body is not None and _body_of(rec) != body:
+            continue
         if rec.get("verdict") == "FAIL":
             fails.add(run_id)
         elif rec.get("verdict") == "PASS" and _is_int(rec.get("findings")) and rec["findings"] == 0:
             passes.add(run_id)
     return len(passes), len(fails)
+
+
+def _records(folder, pr, head):
+    """{run_id: record} of the records in folder for this PR and head."""
+    out = {}
+    if not os.path.lexists(folder):
+        return out
+    _trusted_dir(folder)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as e:
+        raise Untrusted("%s: %s" % (folder, e.strerror))
+    for name in names:
+        run_id = name[:-len(".json")] if name.endswith(".json") else ""
+        if not RUN_ID_RE.match(run_id):
+            continue
+        rec = _json(_read_bounded(os.path.join(folder, name), RECORD_MAX, True))
+        if (rec is None or rec.get("repo") != REPO or rec.get("run_id") != run_id
+                or not _is_int(rec.get("pr")) or rec["pr"] != int(pr) or rec.get("head") != head):
+            continue
+        out[run_id] = rec
+    return out
+
+
+def body_changed(pr, head, body):
+    """"yes" when the newest run of this PR and head (pending or counted,
+    newest by started_at) was started with another body hash, "no" when with
+    this one, "unknown" when there is no such run or it has no body hash.
+    Raises Untrusted when the folders cannot be trusted."""
+    base = base_dir()
+    if not os.path.lexists(base):
+        return "unknown"
+    _trusted_dir(base)
+    runs, pending, _ = _paths(base)
+    recs = _records(pending, pr, head)
+    # A counted record is the same run, closed: it wins over its pending one.
+    recs.update(_records(runs, pr, head))
+    newest, newest_key = None, None
+    for run_id, rec in recs.items():
+        started = rec.get("started_at")
+        if not (isinstance(started, str) and STARTED_RE.match(started)):
+            started = ""
+        key = (started, run_id)
+        if newest_key is None or key > newest_key:
+            newest, newest_key = rec, key
+    if newest is None or _body_of(newest) is None:
+        return "unknown"
+    return "no" if _body_of(newest) == body else "yes"
 
 
 def main(argv):
@@ -401,26 +529,43 @@ def main(argv):
             print("unknown")
             return 1
         return 0
+    if len(argv) == 3 and argv[1] == "cancel" and RUN_ID_RE.match(argv[2]):
+        try:
+            cancel(argv[2])
+        except (OSError, Untrusted):
+            return 1
+        return 0
     if len(argv) == 2 and argv[1] == "base":
         print(base_dir())
         return 0
-    if len(argv) != 4 or argv[1] not in ("start", "count") or not PR_RE.match(argv[2]) \
-            or not HEAD_RE.match(argv[3]):
-        sys.stderr.write("usage: review_record.py start|count <pr> <head sha> | collect | base\n")
-        if len(argv) > 1 and argv[1] == "count":
+    sizes = {"start": (5,), "count": (4, 5), "body-changed": (5,)}
+    if len(argv) < 4 or argv[1] not in sizes or len(argv) not in sizes[argv[1]] \
+            or not PR_RE.match(argv[2]) or not HEAD_RE.match(argv[3]) \
+            or (len(argv) == 5 and not BODY_RE.match(argv[4])):
+        sys.stderr.write("usage: review_record.py start <pr> <head sha> <body sha256>"
+                         " | count <pr> <head sha> [<body sha256>]"
+                         " | body-changed <pr> <head sha> <body sha256> | collect | base\n")
+        if len(argv) > 1 and argv[1] in ("count", "body-changed"):
             print("unknown")
         return 2
-    cmd, pr, head = argv[1:]
+    cmd, pr, head = argv[1:4]
+    body = argv[4] if len(argv) == 5 else None
+    if cmd == "body-changed":
+        try:
+            print(body_changed(pr, head, body))
+        except (OSError, Untrusted):
+            print("unknown")
+        return 0
     if cmd == "start":
         try:
-            run_id, box = start(pr, head)
+            run_id, box = start(pr, head, body)
         except (OSError, Untrusted) as e:
             sys.stderr.write("review_record.py start: untrusted or unwritable record folder (%s)\n" % e)
             return 1
         print("%s %s" % (run_id, box))
         return 0
     try:
-        p, f = count(pr, head)
+        p, f = count(pr, head, body)
     except (OSError, Untrusted):
         print("unknown")
         return 0
