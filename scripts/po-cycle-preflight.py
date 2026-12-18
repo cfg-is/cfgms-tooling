@@ -73,6 +73,18 @@ open Dependabot alerts of the repo with --paginate --slurp).
                         marker has no seen time and an alert is open
   summary               "cve_signal: sweep due (<reasons>)" or
                         "cve_signal: none (dependabot open <N|unknown>)"
+  dependabot_new_alerts the open alerts later than the marker's
+                        dependabot_seen_at (every open alert with no seen
+                        time), from the same read: [{number, created_at,
+                        ecosystem, package, manifest, ghsa, severity,
+                        patched}], sorted by created_at then number, at most
+                        50. The alert data is untrusted: each string field is
+                        null unless it matches its pattern in full
+                        (_DEPENDABOT_FIELD_PATTERNS); an alert whose
+                        created_at does not parse with an offset is left out.
+                        [] when the read failed. /orc reads alert details only
+                        from here, never with an alerts read of its own
+  dependabot_new_truncated  true when alerts past the 50 were dropped
 The marker is .pipeline-scratch/orc/cve-sweep-marker.json under the cfgms
 repo root ({handled_scan_runs: [run ids], dependabot_seen_at: ISO}); the orc
 main session writes it after a sweep and the preflight only reads it, so a
@@ -6104,10 +6116,74 @@ def _cve_sweep_marker(marker_path):
     return set(handled), seen
 
 
+# The fields of a listed Dependabot alert (tooling #201). The alert data is
+# untrusted: a string field is kept only when it matches its pattern in full.
+_DEPENDABOT_FIELD_PATTERNS = {
+    "package": re.compile(r"[A-Za-z0-9@][A-Za-z0-9._/@+-]{0,199}"),
+    "ecosystem": re.compile(r"[a-z0-9_-]{1,32}"),
+    "manifest": re.compile(r"[A-Za-z0-9._/-]{1,200}"),
+    "ghsa": re.compile(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}"),
+    "severity": re.compile(r"low|medium|high|critical"),
+    "patched": re.compile(r"[A-Za-z0-9.+_-]{1,64}"),
+}
+DEPENDABOT_NEW_ALERTS_MAX = 50
+
+
+def _dig(obj, *keys):
+    """obj[k1][k2]... or None when a level is missing or not an object."""
+    for k in keys:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(k)
+    return obj
+
+
+def _checked_field(name, value):
+    """value when it is a string that matches the field's pattern in full, else None."""
+    if isinstance(value, str) and _DEPENDABOT_FIELD_PATTERNS[name].fullmatch(value):
+        return value
+    return None
+
+
+def _dependabot_alert_entry(alert):
+    """One dependabot_new_alerts entry from a REST alert, every field checked."""
+    number = alert.get("number")
+    return {
+        "number": number if isinstance(number, int) and not isinstance(number, bool) else None,
+        "created_at": alert.get("created_at"),
+        "ecosystem": _checked_field("ecosystem", _dig(alert, "dependency", "package", "ecosystem")),
+        "package": _checked_field("package", _dig(alert, "dependency", "package", "name")),
+        "manifest": _checked_field("manifest", _dig(alert, "dependency", "manifest_path")),
+        "ghsa": _checked_field("ghsa", _dig(alert, "security_advisory", "ghsa_id")),
+        "severity": _checked_field("severity", _dig(alert, "security_advisory", "severity")),
+        "patched": _checked_field("patched", _dig(alert, "security_vulnerability",
+                                                  "first_patched_version", "identifier")),
+    }
+
+
+def _dependabot_new_alerts(alerts, seen):
+    """(entries, truncated): the alerts later than `seen` (every alert when
+    seen is None), sorted by created_at then number, at most
+    DEPENDABOT_NEW_ALERTS_MAX. An alert whose created_at does not parse with
+    an offset is not listed."""
+    new = []
+    for a in alerts:
+        dt = _parse_iso8601(a.get("created_at"))
+        if dt is None or dt.tzinfo is None or not isinstance(a.get("created_at"), str):
+            continue
+        if seen is None or dt > seen:
+            entry = _dependabot_alert_entry(a)
+            new.append((dt, entry["number"] if entry["number"] is not None else -1, entry))
+    new.sort(key=lambda t: (t[0], t[1]))
+    entries = [e for _dt, _n, e in new]
+    return entries[:DEPENDABOT_NEW_ALERTS_MAX], len(entries) > DEPENDABOT_NEW_ALERTS_MAX
+
+
 def _dependabot_open_alerts():
-    """(count, newest created_at string or None) of the open Dependabot alerts
-    of REPO: one gh() call; gh follows the pages and --slurp gives one JSON
-    array of pages. Raises RuntimeError on output of the wrong shape."""
+    """(count, newest created_at string or None, alerts) of the open
+    Dependabot alerts of REPO: one gh() call; gh follows the pages and --slurp
+    gives one JSON array of pages. Raises RuntimeError on output of the wrong
+    shape."""
     pages = gh("api", "--paginate", "--slurp",
                f"repos/{REPO}/dependabot/alerts?state=open&per_page=100")
     if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
@@ -6120,7 +6196,7 @@ def _dependabot_open_alerts():
         dt = _parse_iso8601(a.get("created_at"))
         if dt is not None and dt.tzinfo is not None and (newest_dt is None or dt > newest_dt):
             newest_at, newest_dt = a.get("created_at"), dt
-    return len(alerts), newest_at
+    return len(alerts), newest_at, alerts
 
 
 def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
@@ -6141,9 +6217,9 @@ def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
                 and job.get("run_id") not in handled):
             reasons.append(f"scan_findings:{job.get('workflow')}:{job.get('job')}:{job.get('run_id')}")
 
-    open_count, newest_at = None, None
+    open_count, newest_at, alerts = None, None, []
     try:
-        open_count, newest_at = _dependabot_open_alerts()
+        open_count, newest_at, alerts = _dependabot_open_alerts()
     except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
         # gh()'s RuntimeError starts with the command (about 100 characters
         # for this URL); keep the text after "): ", the stderr, so the cap
@@ -6157,6 +6233,9 @@ def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
         newest_dt = _parse_iso8601(newest_at)
         if seen is None or (newest_dt is not None and newest_dt > seen):
             reasons.append(f"dependabot_new:{newest_at}")
+    # The new alerts themselves (tooling #201), from the same read: /orc reads
+    # alert details only from here and makes no alerts read of its own.
+    new_alerts, new_truncated = _dependabot_new_alerts(alerts, seen)
 
     if reasons:
         summary = f"cve_signal: sweep due ({', '.join(reasons)})"
@@ -6168,6 +6247,8 @@ def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
         "needs_cve_sweep": bool(reasons),
         "reasons": reasons,
         "summary": summary,
+        "dependabot_new_alerts": new_alerts,
+        "dependabot_new_truncated": new_truncated,
     }
 
 
