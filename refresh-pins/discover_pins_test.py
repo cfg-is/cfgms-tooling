@@ -322,6 +322,8 @@ def check_mirror_consumer_edges(tmp: Path) -> None:
         "docker pull " + ref + d + "c\n"                      # 65 hex: not the ref
         "docker pull evil.io/" + ref + d + "\n"                # longer registry: not the ref
         "x evil.io/" + ref + d + " " + ref + d + "\n"          # near-miss and real ref: counts once
+        "img=${PG_IMAGE:-" + ref + d + "}\n"                   # shell default: is the ref
+        "uses: docker://" + ref + d + "\n"                     # docker:// form: is the ref
         "docker pull " + ref + f_ + "\n"                       # the second list digest: no warning
         "docker pull " + ref + g + "\n"                        # in no list entry: warning
     )
@@ -340,14 +342,15 @@ def check_mirror_consumer_edges(tmp: Path) -> None:
           "the list line comes first even when a bare FROM names the same image",
           f"saw {dl}")
     check(sorted(dl) == sorted([(".github/ci-images.yml", 1), ("Dockerfile.base", 1),
-                                ("scripts/near.sh", 3)]),
+                                ("scripts/near.sh", 3), ("scripts/near.sh", 4),
+                                ("scripts/near.sh", 5)]),
           "a 65-hex digest or a longer registry prefix is not the ref; a line with both a near-miss and the ref counts once",
           f"saw {dl}")
-    check(fl == [(".github/ci-images.yml", 3), ("scripts/near.sh", 4)],
+    check(fl == [(".github/ci-images.yml", 3), ("scripts/near.sh", 6)],
           "a second list digest for the same mirror name and tag keeps its own consumers",
           f"saw {fl}")
     warns = [l for l in stderr.splitlines() if "mirror ref" in l]
-    check(len(warns) == 1 and "scripts/near.sh:5 mirror ref postgres:15-alpine pinned at " + g in warns[0],
+    check(len(warns) == 1 and "scripts/near.sh:7 mirror ref postgres:15-alpine pinned at " + g in warns[0],
           "only a digest in no list entry for the name and tag is warned about",
           f"saw {warns}")
 

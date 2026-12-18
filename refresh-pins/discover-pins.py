@@ -321,11 +321,12 @@ def _is_golang(image: str) -> bool:
 
 #: A mirror reference with a digest anywhere in a line:
 #: ghcr.io/cfg-is/ci-mirror/<mirror_name>:<tag>@sha256:<64 hex>.
-#: No registry or path character may come just before it
-#: (evil.io/ghcr.io/cfg-is/... is another image) and no hex character after the
-#: digest (a 65th hex digit makes it another digest).
+#: No registry or path segment may come just before it
+#: (evil.io/ghcr.io/cfg-is/... is another image), and no hex character after
+#: the digest (a 65th hex digit makes it another digest). A "-", ":" or "//"
+#: just before it is allowed: ${VAR:-<ref>} and docker://<ref> are real uses.
 _MIRROR_REF_RE = re.compile(
-    r"(?<![A-Za-z0-9._\-/:@])"
+    r"(?<![A-Za-z0-9._])(?<![A-Za-z0-9._-]/)"
     + _MIRROR_PREFIX
     + r"(?P<name>[^\s:@\"'`]+):(?P<tag>[^\s:@\"'`]+)@(?P<digest>sha256:[0-9a-f]{64})(?![0-9a-fA-F])"
 )
