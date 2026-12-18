@@ -14,7 +14,9 @@ Run: python3 .claude/skills/refresh-pins/scripts/discover_pins_test.py
 """
 from __future__ import annotations
 
+import contextlib
 import importlib.util
+import io
 import json
 import subprocess
 import sys
@@ -214,6 +216,87 @@ def check_completeness_against_real_repo() -> None:
               "missing: " + "; ".join(missing))
 
 
+def check_mirror_consumers(tmp: Path) -> None:
+    """A list-backed pin lists every tracked line naming its mirror ref (#195).
+
+    The shared fixture never runs `git add`, so it has no tracked consumer;
+    this builds its own repo and tracks exactly the files it means to.
+    """
+    print("CI-mirrored image pin lists every consumer of its mirror ref (#195)")
+    d = "sha256:" + "1" * 64
+    e = "sha256:" + "2" * 64
+    ref_d = "ghcr.io/cfg-is/ci-mirror/postgres:15-alpine@" + d
+    ref_e = "ghcr.io/cfg-is/ci-mirror/postgres:15-alpine@" + e
+    root = tmp / "mirrorrepo"
+    (root / ".github/workflows").mkdir(parents=True)
+    (root / "scripts").mkdir()
+    (root / ".github/ci-images.yml").write_text(
+        "# header naming " + ref_d + "\n"
+        "- upstream: postgres:15-alpine@" + d + "\n"
+        "  mirror: postgres\n"
+    )
+    (root / "docker-compose.test.yml").write_text(
+        "services:\n"
+        "  postgres:\n"
+        "    image: " + ref_d + "\n"
+    )
+    (root / "Dockerfile").write_text(
+        "# test image\n"
+        "FROM " + ref_d + "\n"
+    )
+    (root / ".github/workflows/ci.yml").write_text(
+        "jobs:\n"
+        "  a:\n"
+        "    steps:\n"
+        "    - run: |\n"
+        "        pull_with_retry " + ref_d + "\n"
+    )
+    # Another digest for the same mirror name and tag: a warning, not a location.
+    (root / "scripts/old.sh").write_text("docker pull " + ref_e + "\n")
+    # A tracked file that is not UTF-8 is skipped, as grep_files() does.
+    (root / "scripts/blob.bin").write_bytes(b"\xff\xfe" + ref_d.encode() + b"\n")
+    subprocess.run(["git", "init", "-q"], cwd=root, check=True)
+    subprocess.run(["git", "add", "--", ".github/ci-images.yml", "docker-compose.test.yml",
+                    "Dockerfile", ".github/workflows/ci.yml", "scripts/old.sh",
+                    "scripts/blob.bin"], cwd=root, check=True)
+    # Untracked: never read.
+    (root / "untracked.yml").write_text("image: " + ref_d + "\n")
+
+    err = io.StringIO()
+    with contextlib.redirect_stderr(err):
+        pins = dp.discover_base_images(root)
+    stderr = err.getvalue()
+
+    pg = [p for p in pins if p["package"] == "postgres"]
+    check(len(pg) == 1 and pg[0]["name"] == "docker:postgres:15-alpine",
+          "exactly one pin for the mirrored image, none for its mirror ref",
+          f"saw {[p['name'] for p in pins]}")
+    locs = [(l["file"], l["line"]) for l in pg[0]["locations"]] if pg else []
+    check(locs == [(".github/ci-images.yml", 2),
+                   (".github/workflows/ci.yml", 5),
+                   ("Dockerfile", 2),
+                   ("docker-compose.test.yml", 3)],
+          "the list line comes first, then each tracked consumer line sorted by file and line",
+          f"saw {locs}")
+    check(bool(pg) and len(pg[0]["locations"]) > 1
+          and pg[0]["locations"][1]["match"] == "pull_with_retry " + ref_d,
+          "a consumer location's match is the stripped line",
+          f"saw {pg and pg[0]['locations']}")
+    check(("scripts/old.sh", 1) not in locs,
+          "a tracked line naming the mirror ref at another digest is not a location",
+          f"saw {locs}")
+    check("discover-pins: WARNING scripts/old.sh:1 mirror ref postgres:15-alpine pinned at "
+          + e + ", .github/ci-images.yml entry has " + d in stderr,
+          "a consumer at another digest is warned about on stderr with its file and line",
+          f"saw {stderr!r}")
+    check(("untracked.yml", 1) not in locs,
+          "an untracked file naming the mirror ref is not a location",
+          f"saw {locs}")
+    check(("scripts/blob.bin", 1) not in locs,
+          "a tracked file that is not UTF-8 is skipped",
+          f"saw {locs}")
+
+
 def main() -> int:
     with tempfile.TemporaryDirectory() as td:
         root = make_repo(Path(td))
@@ -286,6 +369,8 @@ def main() -> int:
                   for l in toolchain["locations"]),
               "golang: list entry joins the go-toolchain lockstep locations[]",
               f"saw {[l for l in toolchain['locations'] if 'ci-images' in l['file']]}")
+
+        check_mirror_consumers(Path(td))
 
         print("golang digest pins (#5015)")
         gpins = dp.discover_golang_digests(root)
