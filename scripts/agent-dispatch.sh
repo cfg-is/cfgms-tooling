@@ -5481,10 +5481,14 @@ PROMPT_EOF
             run_started=true
           fi
         done <<< "$run_containers"
+        # A remove that fails means the container may have started since it
+        # was listed: keep the record.
         if ! $run_started; then
           for run_cid in "${run_created[@]}"; do
-            docker rm "$run_cid" >/dev/null 2>&1 || true
+            docker rm "$run_cid" >/dev/null 2>&1 || run_started=true
           done
+        fi
+        if ! $run_started; then
           python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" cancel "$review_run_id" >/dev/null 2>&1 || true
         fi
       fi

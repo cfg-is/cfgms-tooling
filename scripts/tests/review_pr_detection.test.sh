@@ -892,7 +892,7 @@ if [[ "${1:-}" == ps && "$*" == *"label=review_run="* ]]; then
 fi
 if [[ "${1:-}" == rm ]]; then
   echo "$*" >> "$PR_ROOT/docker-rm.txt"
-  exit 0
+  exit "${DOCKER_RM_RC:-0}"
 fi
 exit 0
 STUB
@@ -1199,6 +1199,9 @@ assert_adv "failed docker run, no container: reported, the record is cancelled" 
 run_fail_case runfail-created created
 assert_adv "failed docker run, only a created container: removed by its id, the record is cancelled" \
   "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-created.out' && [[ \$(pending_runs) == 0 ]] && grep -qx 'rm c0ffee' '$PR_ROOT/docker-rm.txt'"
+DOCKER_RM_RC=1 run_fail_case runfail-rmfail created
+assert_adv "failed docker run, the created container cannot be removed (it may have started): the record is kept" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-rmfail.out' && grep -qx 'rm c0ffee' '$PR_ROOT/docker-rm.txt' && [[ \$(pending_runs) == 1 ]]"
 run_fail_case runfail-running running
 assert_adv "failed docker run, but a container is running: the record is kept, nothing removed" \
   "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-running.out' && [[ \$(pending_runs) == 1 ]] && [[ ! -e '$PR_ROOT/docker-rm.txt' ]]"
