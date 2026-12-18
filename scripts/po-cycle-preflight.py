@@ -59,6 +59,27 @@ line naming the call and never sets advisory_red. The reads stop at
 DEPSCAN_DEADLINE_S; an overrun adds a line and keeps advisory_red false. A
 red scan does not block dispatch. The summary carries {advisory_red,
 red_jobs}; red_jobs lists the jobs with verdict findings.
+
+cve_signal: whether a new CVE signal needs a sweep (one gh call per cycle, the
+open Dependabot alerts of the repo with --paginate --slurp).
+  dependabot_open       count of open Dependabot alerts (null: read failed)
+  dependabot_newest_at  newest alert created_at (null: no alerts or read failed)
+  needs_cve_sweep       true when reasons is not empty
+  reasons               scan_findings:<workflow>:<job>:<run_id> for a
+                        develop_dependency_scan job with verdict findings
+                        whose run_id is not in the marker's handled_scan_runs;
+                        dependabot_new:<newest_at> when the newest alert is
+                        later than the marker's dependabot_seen_at, or the
+                        marker has no seen time and an alert is open
+  summary               "cve_signal: sweep due (<reasons>)" or
+                        "cve_signal: none (dependabot open <N|unknown>)"
+The marker is .pipeline-scratch/orc/cve-sweep-marker.json under the cfgms
+repo root ({handled_scan_runs: [run ids], dependabot_seen_at: ISO}); the orc
+main session writes it after a sweep and the preflight only reads it, so a
+signal is true once and not on every cycle. A missing or malformed marker
+counts as empty. A failed Dependabot read adds one degraded_reasons line
+`cve signal unreadable: dependabot: <cause>` and gives no reason. A CVE
+signal does not block dispatch. The summary carries the same object.
 """
 
 import importlib.util
@@ -352,7 +373,8 @@ def cache_dir():
 CACHE_FILE_NAME = "preflight.json"
 
 # Counter for direct `gh` subprocess invocations made by this module. Tested
-# (Issue #1581) to enforce ≤3 per cycle — the GraphQL-batched design must not
+# (Issue #1581) to enforce ≤3 per cycle, plus 1 for the Dependabot read of
+# cve_signal (cfgms-tooling #193) — the GraphQL-batched design must not
 # regress back to per-issue / per-PR fan-out.
 _GH_CALL_COUNT = 0
 
@@ -6048,6 +6070,107 @@ def apply_develop_dependency_scan(out, degraded_reasons):
                                           "read_at": None, "from_cache": False}
 
 
+# The once-per-signal marker (cfgms-tooling #193): the orc main session writes
+# it after a CVE sweep; the preflight only reads it. Under the same cfgms repo
+# root code_health_check uses.
+CVE_SWEEP_MARKER_PATH = (Path(__file__).resolve().parents[3] / ".pipeline-scratch" / "orc"
+                         / "cve-sweep-marker.json")
+
+
+def _cve_sweep_marker(marker_path):
+    """(handled_scan_runs set, dependabot_seen_at datetime or None) from the
+    marker. A missing marker, one that is not valid JSON, or one whose fields
+    have the wrong type counts as empty."""
+    empty = (set(), None)
+    try:
+        with open(marker_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    handled = data.get("handled_scan_runs")
+    if handled is None:  # a null field counts as missing, not as a bad marker
+        handled = []
+    if not isinstance(handled, list) or not all(
+            isinstance(r, int) and not isinstance(r, bool) for r in handled):
+        return empty
+    seen_raw = data.get("dependabot_seen_at")
+    seen = None
+    if seen_raw is not None:
+        seen = _parse_iso8601(seen_raw) if isinstance(seen_raw, str) else None
+        if seen is None or seen.tzinfo is None:
+            return empty
+    return set(handled), seen
+
+
+def _dependabot_open_alerts():
+    """(count, newest created_at string or None) of the open Dependabot alerts
+    of REPO: one gh() call; gh follows the pages and --slurp gives one JSON
+    array of pages. Raises RuntimeError on output of the wrong shape."""
+    pages = gh("api", "--paginate", "--slurp",
+               f"repos/{REPO}/dependabot/alerts?state=open&per_page=100")
+    if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
+        raise RuntimeError(f"output is not a JSON list of pages: {type(pages).__name__}")
+    alerts = [a for page in pages for a in page]
+    if not all(isinstance(a, dict) for a in alerts):
+        raise RuntimeError("an alert is not a JSON object")
+    newest_at, newest_dt = None, None
+    for a in alerts:
+        dt = _parse_iso8601(a.get("created_at"))
+        if dt is not None and dt.tzinfo is not None and (newest_dt is None or dt > newest_dt):
+            newest_at, newest_dt = a.get("created_at"), dt
+    return len(alerts), newest_at
+
+
+def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
+    """The `cve_signal` key: whether a new CVE signal needs a sweep.
+
+    `dependency_scan` is the develop_dependency_scan key (possibly None). A
+    reason is a #165 job with verdict findings whose run_id is not in the
+    marker's handled_scan_runs, or a newest open Dependabot alert later than
+    the marker's dependabot_seen_at (or no seen time and an alert open).
+    Never raises: a failed Dependabot read adds one degraded_reasons line and
+    gives no reason."""
+    marker = CVE_SWEEP_MARKER_PATH if marker_path is None else marker_path
+    handled, seen = _cve_sweep_marker(marker)
+    reasons = []
+    jobs = (dependency_scan or {}).get("jobs") if isinstance(dependency_scan, dict) else None
+    for job in jobs if isinstance(jobs, list) else []:
+        if (isinstance(job, dict) and job.get("verdict") == "findings"
+                and job.get("run_id") not in handled):
+            reasons.append(f"scan_findings:{job.get('workflow')}:{job.get('job')}:{job.get('run_id')}")
+
+    open_count, newest_at = None, None
+    try:
+        open_count, newest_at = _dependabot_open_alerts()
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+        # gh()'s RuntimeError starts with the command (about 100 characters
+        # for this URL); keep the text after "): ", the stderr, so the cap
+        # keeps the cause (HTTP 403, rate limit), not the URL.
+        text = str(e)
+        if isinstance(e, RuntimeError) and "): " in text:
+            text = text.split("): ", 1)[1]
+        cause = " ".join(text.split())[:120]
+        degraded_reasons.append(f"cve signal unreadable: dependabot: {cause}")
+    if open_count:
+        newest_dt = _parse_iso8601(newest_at)
+        if seen is None or (newest_dt is not None and newest_dt > seen):
+            reasons.append(f"dependabot_new:{newest_at}")
+
+    if reasons:
+        summary = f"cve_signal: sweep due ({', '.join(reasons)})"
+    else:
+        summary = f"cve_signal: none (dependabot open {'unknown' if open_count is None else open_count})"
+    return {
+        "dependabot_open": open_count,
+        "dependabot_newest_at": newest_at,
+        "needs_cve_sweep": bool(reasons),
+        "reasons": reasons,
+        "summary": summary,
+    }
+
+
 def main():
     degraded_reasons = []
     out = {
@@ -6150,6 +6273,10 @@ def main():
             "develop_dependency_scan", {"jobs": [], "advisory_red": False, "advisories": [],
                                         "read_at": None, "from_cache": False})
         degraded_reasons.extend(depscan_reasons)
+
+    # Whether a new CVE signal (a #165 findings run or a new Dependabot alert)
+    # needs a sweep; one gh call, never raises.
+    out["cve_signal"] = cve_signal_status(out.get("develop_dependency_scan"), degraded_reasons)
 
     # Auto-close project items whose linked PRs have been merged (done-on-merge).
     done_on_merge_count = auto_close_merged_items(
@@ -6715,6 +6842,8 @@ def build_summary(out, cache_path):
                 if e.get("verdict") == "findings"
             ],
         },
+        # whether a new CVE signal needs a sweep (the full key, as in the cache)
+        "cve_signal": out.get("cve_signal"),
         # while develop is broken: the one owner start that may go on (its fix
         # issue, broken_develop_fix); None when develop is not broken
         "develop_broken_fix": out.get("develop_broken_fix"),

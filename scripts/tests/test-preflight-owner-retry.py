@@ -1125,7 +1125,8 @@ class RetryAndFixMain(unittest.TestCase):
         self.assertEqual((rec["action"], rec["reason"], rec["waiting_for_fix"], rec["fix_state"]),
                          ("hold", "waiting_for_fix", 5, "OPEN"))
         self.assertEqual(self.pf.build_summary(out, "x")["counts"]["owner_waiting_for_fix_epics"], 1)
-        self.assertLessEqual(self.pf._GH_CALL_COUNT, 3)
+        # Issue #1581 (3), plus 1 for cve_signal's Dependabot alerts read (cfgms-tooling #193)
+        self.assertLessEqual(self.pf._GH_CALL_COUNT, 4)
         self.world["issues"]["5"]["state"] = "CLOSED"
         (rec,) = self.run_main()["owner_start_recommendations"]
         self.assertEqual((rec["action"], rec["reason"], rec["waited_for_fix"]),
@@ -1153,7 +1154,8 @@ class RetryAndFixMain(unittest.TestCase):
                         out["degraded_reasons"])
 
     def test_a_retry_item_keeps_the_gh_call_budget(self):
-        """Issue #1581: at most 3 gh calls per preflight. The Blocked
+        """Issue #1581: at most 4 gh calls per preflight (3, plus the
+        Dependabot alerts read of cve_signal, cfgms-tooling #193). The Blocked
         epic's body rides in the issue batch and its dependency state in the
         dependency batch, so a retry item adds no call."""
         self.world["epics"] = [{"number": 7, "title": "epic 7"}, {"number": 8, "title": "epic 8"}]
@@ -1169,7 +1171,8 @@ class RetryAndFixMain(unittest.TestCase):
         self.board = [MAIN.item(7, "Blocked", "epic 7"), MAIN.item(8, "Ready", "epic 8")]
         out = self.run_main()
         self.assertEqual(self.starts(out), [(7, "hold", "dependency_open"), (8, "start", "ready")])
-        self.assertLessEqual(self.pf._GH_CALL_COUNT, 3)
+        # Issue #1581 (3), plus 1 for cve_signal's Dependabot alerts read (cfgms-tooling #193)
+        self.assertLessEqual(self.pf._GH_CALL_COUNT, 4)
         self.assertEqual(self.pf._GH_CALL_COUNT, without)
 
     def test_broken_develop_starts_only_the_fix(self):
