@@ -12,7 +12,7 @@ real host, address or key.
 | 4 | Footprint sampler (`footprint.py`) and a first measurement | done (first figure below) |
 | 3 | Cell composition (`cell.py`): N virtual stewards with pinned MACs and persistent state, plus the cell's real stewards | done |
 | 7 | Dedicated tenant, its own registration token, steward tags (`cell.py tag`) | done |
-| 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, drift, grant reads, web sessions, grant workflow runs | done; a grant runs a library script only as a step of a workflow, so there is no separate script scenario (see the `workflow_run` contract) |
+| 2 | Workload scenarios (`driver.py`, `scenarios.py`): CLI reads, config push, drift, grant reads, web sessions, grant workflow runs | partial: no live queries (an open founder decision, below) and no library script runs (a grant cannot start one on cfgms main; see the `workflow_run` contract) |
 | 5 | Runner (`driver.py run`, `driver.py cycle`): restart-safe across deploys, results keyed by revision; systemd units, kill switch, retention, deploy pause | done; the units not yet run on a live harness host |
 | 6 | One compare and alerts (`driver.py compare --alert`): driver step results and the Prometheus `load` queries, one verdict | done; the Prometheus part not yet run against a live cell |
 
@@ -387,22 +387,27 @@ sets it up once:
 1. **The workflow.** It declares one string input, `load_nonce`, and only steps that
    restricted automation allows and that have no side effect outside the run, for
    example a single `delay` step (cfgms `features/workflow/engine_restricted.go`).
+   It must set `preapproved_for_automation: true`: a grant start of a version without
+   it answers `409 APPROVAL_PENDING`, whatever the library mode (cfgms
+   `features/controller/api/content_approval_evaluator.go`, `EvaluateWorkflow`).
    Give `load_nonce` a default of `""`: `cfg workflow run` stores the definition and
-   then starts it with no inputs, and a required input would fail that start. For
-   example:
+   then starts it with no inputs, and a required input would fail that start. The
+   document root is `workflow:` (cfgms `features/workflow/parser.go`). For example:
 
    ```yaml
-   name: cfgms-load-workflow-check
-   version: 1.0.0
-   inputs:
-     - name: load_nonce
-       type: string
-       default: ""
-   steps:
-     - name: pause
-       type: delay
-       delay:
-         duration: 1s
+   workflow:
+     name: cfgms-load-workflow-check
+     version: 1.0.0
+     preapproved_for_automation: true
+     inputs:
+       - name: load_nonce
+         type: string
+         default: ""
+     steps:
+       - name: pause
+         type: delay
+         delay:
+           duration: 1s
    ```
 
 2. **Store it** in the load tenant's library or an ancestor's, no higher than the
@@ -419,13 +424,15 @@ sets it up once:
    new version, a new approval and a new `version` here.
 
 Until then the `start` step fails with the controller's code (for example
-`WORKFLOW_NOT_FOUND` or `CONTENT_NOT_APPROVED`) and nothing runs.
+`WORKFLOW_NOT_FOUND`, `CONTENT_NOT_APPROVED` or `APPROVAL_PENDING`) and nothing runs.
 
-A grant runs a library script only as a restricted script step of a workflow that
-opts in with `preapproved_for_automation`; point `workflow_run` at such a workflow.
-A grant cannot start the reserved `script-run-<id>` workflow (cfgms main:
-`content_approval_evaluator.go` `EvaluateWorkflow` needs
-`preapproved_for_automation`, which the reserved content never carries).
+**No library script load.** The load driver does not run library scripts. A grant
+cannot start the reserved `script-run-<id>` workflow: `EvaluateWorkflow` needs
+`preapproved_for_automation`, and the reserved content never carries it (a copy that
+adds it has another content hash and is refused with `SCRIPT_RUN_WORKFLOW_RESERVED`).
+Do not point `workflow_run` at a workflow with a script step: the scenario sends no
+targets, so the step's devices would come from the workflow itself, outside the
+target fence. Script load needs a product route first.
 
 ### Unattended runs
 
