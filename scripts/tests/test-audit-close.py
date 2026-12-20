@@ -79,6 +79,12 @@ if rest[:1] == ["-X"]:
 target = rest[0]
 if target == "graphql":
     sys.exit(1)
+if target == "user":
+    if world.get("me_fail"):
+        sys.stderr.write("gh: Bad credentials (HTTP 401)\n")
+        sys.exit(1)
+    print(json.dumps({"login": world.get("me", "orc-bot")}))
+    sys.exit(0)
 if target == "rate_limit":
     reset = world.get("reset", 0)
     rate = world.get("rate") or {"core": {"remaining": 0, "reset": reset},
@@ -95,7 +101,7 @@ if method == "GET" and sub == "":
     if issue is None:
         sys.stderr.write("gh: Not Found (HTTP 404)\n")
         sys.exit(1)
-    print(json.dumps({"number": int(num), "state": issue["state"]}))
+    print(json.dumps({"number": int(num), "state": issue["state"], "body": issue.get("body", "")}))
 elif method == "GET" and sub.startswith("comments?"):
     from urllib.parse import parse_qs
     q = parse_qs(sub.split("?", 1)[1])
@@ -105,7 +111,8 @@ elif method == "GET" and sub.startswith("comments?"):
 elif method == "POST" and sub == "comments":
     body = json.loads(stdin)["body"]
     world.setdefault("comments", {}).setdefault(num, []).append(
-        {"author_association": world.get("assoc", "OWNER"), "body": body})
+        {"author_association": world.get("assoc", "OWNER"), "body": body,
+         "user": {"login": world.get("me", "orc-bot")}})
     save()
     print(json.dumps({"id": 1, "body": body}))
 elif method == "PATCH" and sub == "":
@@ -849,12 +856,35 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.comments(), [
             "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s -->" % (RUN, BASE)])
 
+    def test_mode_is_written_into_the_marker(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "closed"}})
+        self.audit("7", "--verdict", "COMPLETE", "--base", BASE, "--mode", "incremental")
+        self.assertEqual(self.comments(), [
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=incremental -->" % (RUN, BASE)])
+
+    def test_another_scope_for_the_same_run_posts_a_newer_marker(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "out")
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in",
+                   "--base", BASE)
+        self.assertEqual(self.lines[-2:], ["AUDIT_MARKER_POSTED:7:INCOMPLETE:run=%s" % RUN,
+                                           "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN])
+        bodies = self.comments()
+        self.assertEqual(len(bodies), 4)
+        self.assertIn("scope=in", bodies[-1].splitlines()[0])
+        # the same call again: the newest marker matches, nothing new
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in",
+                   "--base", BASE)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN)
+
     def test_scope_and_base_usage(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
         self.audit("7", "--verdict", "COMPLETE", "--scope", "in", expect_rc=2)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_takes_no_scope"])
-        for args in (("--scope", "maybe"), ("--base", "abc"), ("--base", BASE.upper()),
+        for args in (("--scope", "maybe"), ("--base", "abc"), ("--base", BASE.upper()), ("--mode", "partial"),
                      ("--base", BASE + "0"), ("--scope",)):
             self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), *args,
                        expect_rc=2)

@@ -75,6 +75,7 @@ case "$1 ${2:-}" in
   "issue view") echo "[]" ;;
   "api graphql") exit 0 ;;                       # duplicate-PR guard: no closing PR
   "pr list") exit 0 ;;                           # duplicate-PR guard: no title match
+  "api user") echo '{"login":"orc-bot"}' ;;      # epic_audit.py: audit-close's identity
   "api repos/cfg-is/cfgms/issues/"*)
     case "$2" in
       */77) echo "open" ;;
@@ -419,31 +420,68 @@ printf 'Ready\n' > "${SANDBOX}/board-status"
 
 # --audit-fix (canon 2026-12-20-pipeline-speed-plan item 2): after an epic
 # audit whose gaps are all in scope, orc starts the fix run with no person's
-# start, also while the retry window is open; out-of-scope gaps keep the gate.
-fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
-printf 'Blocked\n' > "${SANDBOX}/board-status"
+# start, also while the retry window is open; once per person's start.
+# Out-of-scope gaps keep the gate. The marker counts only from the login that
+# audit-close posts as (gh api user: orc-bot here) and binds the base sha.
+AB=0123456789abcdef0123456789abcdef01234567
 audit_comments="${SANDBOX}/audit-comments.json"
-printf '[{"author_association":"OWNER","body":"<!-- cfgms-owner-epic-audit run=epic-555-b verdict=INCOMPLETE scope=in -->\\nthe CLI verb is missing"}]\n' > "$audit_comments"
+audit_marker() {  # audit_marker <scope> [login]
+  printf '[{"author_association":"OWNER","user":{"login":"%s"},"body":"<!-- cfgms-owner-epic-audit run=epic-555-b verdict=INCOMPLETE scope=%s base=%s -->\\ngap"}]\n' \
+    "${2:-orc-bot}" "$1" "$AB" > "$audit_comments"
+}
+audit_history() { fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a; }
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+audit_history; audit_marker in
+printf 'Blocked\n' > "${SANDBOX}/board-status"
 t9_rc=0
-t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b) || t9_rc=$?
+t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$AB") || t9_rc=$?
 check_eq "T9a: --audit-fix on an in-scope audit exits 0 with the window open" "$t9_rc" "0"
 check_contains "T9a: the owner run starts" "$(cat "${SANDBOX}/supervisor.log")" "run epic 555 --lease-key epic-555"
 check_not_contains "T9a: no person's start is recorded" "$(cat "${SANDBOX}/supervisor.log")" "--person-start"
 check_not_contains "T9a: no retry record" "$(cat "${SANDBOX}/supervisor.log")" "--retry-kind"
-# the started run is in the index now: plant the audited history again
-fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
-printf '[{"author_association":"OWNER","body":"<!-- cfgms-owner-epic-audit run=epic-555-b verdict=INCOMPLETE scope=out -->\\ngap"}]\n' > "$audit_comments"
+check_contains "T9a: the fix run is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "fix"'
+# a second automatic fix run without a person's start is refused
+audit_history; audit_marker in
 t9_rc=0
-t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b) || t9_rc=$?
-check_eq "T9a: --audit-fix on an out-of-scope audit exits 3" "$t9_rc" "3"
-check_contains "T9a: refused audit_fix_not_in_scope" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_not_in_scope"
-check_eq "T9a: out of scope: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$AB") || t9_rc=$?
+check_eq "T9a: a second --audit-fix exits 3" "$t9_rc" "3"
+check_contains "T9a: refused audit_fix_audit_fix_used" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_audit_fix_used"
+check_eq "T9a: second fix: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# the founder's start resets it
+audit_history
 t9_rc=0
-t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-a) || t9_rc=$?
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --person-start) || t9_rc=$?
+check_eq "T9a: the person's start exits 0" "$t9_rc" "0"
+check_contains "T9a: the person's start is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "person"'
+audit_history; audit_marker in
+sleep 1
+t9_rc=0
+t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$AB") || t9_rc=$?
+check_eq "T9a: after a person's start one --audit-fix goes again" "$t9_rc" "0"
+# the refusals
+for case_ in "out|orc-bot|$AB|audit_fix_not_in_scope" \
+             "in|a-collaborator|$AB|audit_fix_not_audited" \
+             "in|orc-bot|ffffffffffffffffffffffffffffffffffffffff|audit_fix_base_mismatch"; do
+  IFS='|' read -r sc who base want <<< "$case_"
+  audit_history; audit_marker "$sc" "$who"
+  rm -rf "${SANDBOX}/po-cache/audit-fix"
+  t9_rc=0
+  t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$base") || t9_rc=$?
+  check_eq "T9a: ${want} exits 3" "$t9_rc" "3"
+  check_contains "T9a: ${want}" "$t9_out" "DISPATCH_REFUSED:epic-555:${want}"
+  check_eq "T9a: ${want}: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+done
+audit_history; audit_marker in
+t9_rc=0
+t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-a --audit-base "$AB") || t9_rc=$?
 check_contains "T9a: a run that is not the last is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_not_last_run:epic-555-b"
-t9_rc=0
-t9_out=$(run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --person-start) || t9_rc=$?
-check_eq "T9a: --audit-fix with --person-start exits 2" "$t9_rc" "2"
+for args in "--audit-fix epic-555-b --audit-base $AB --person-start" "--audit-fix epic-555-b" \
+            "--audit-fix epic-555-b --audit-base abc" "--audit-base $AB"; do
+  t9_rc=0
+  # shellcheck disable=SC2086
+  t9_out=$(run_epic_keep 555 --item-id PVTI_other $args) || t9_rc=$?
+  check_eq "T9a: usage ${args} exits 2" "$t9_rc" "2"
+done
 printf 'Ready\n' > "${SANDBOX}/board-status"
 
 fresh_runs
