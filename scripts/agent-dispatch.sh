@@ -2500,6 +2500,30 @@ _resolve_codex_version() {
   echo "$resolved"
 }
 
+# _rt <prog|""> <args...> — `command <prog>`, or the `docker` function when empty.
+_rt() {
+  local prog="$1"; shift
+  if [[ -n "$prog" ]]; then command "$prog" "$@"; else docker "$@"; fi
+}
+
+# _image_backup_tags [prog] — cfg-agent backup tags, oldest first.
+_image_backup_tags() {
+  local out
+  out=$(_rt "${1:-}" images cfg-agent --format '{{.Tag}}' 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
+  printf '%s\n' "$out" | grep -E '^backup-[0-9]{14}$' | sort || true
+}
+
+# _image_backup_trim [prog] — keep the newest backup tag. Plain rmi: an image
+# in use is refused, kept and logged.
+_image_backup_trim() {
+  local t out
+  for t in $(_image_backup_tags "${1:-}" 2>/dev/null | sed '$d'); do
+    out=$(_rt "${1:-}" rmi "cfg-agent:${t}" 2>&1) \
+      || echo "BACKUP_KEPT:cfg-agent:${t}:$(printf '%s' "$out" | head -n1)" >&2
+  done
+  return 0
+}
+
 # _image_rebuild__body <checkout_hash> — the guarded section of a rebuild:
 # re-checks freshness (another launch may have rebuilt while this one waited
 # on the lock), tags the current image as a timestamped backup so a bad build
@@ -2508,17 +2532,6 @@ _resolve_codex_version() {
 #
 # Test hook: CFGMS_TEST_IMAGE_REBUILD_CMD replaces `docker build` for
 # hermetic tests, same shape as CFGMS_TEST_SMOKE_RUN_CMD above.
-_image_backup_trim() {
-  # Keep the newest backup tag. Plain rmi: an image in use is refused and kept.
-  local t out
-  for t in $(docker images cfg-agent --format '{{.Tag}}' 2>/dev/null \
-      | grep -E '^backup-[0-9]{14}$' | sort | sed '$d'); do
-    out=$(docker rmi "cfg-agent:${t}" 2>&1) \
-      || echo "BACKUP_KEPT:cfg-agent:${t}:$(printf '%s' "$out" | head -n1)" >&2
-  done
-  return 0
-}
-
 _image_rebuild__body() {
   local checkout_hash="$1"
 
@@ -2810,8 +2823,9 @@ _image_rebuild() {
 # cfg-agent image and its layers behind, and BuildKit cache accumulates with
 # nothing to age it out, so the host's disk climbs until the capacity gate
 # (CFGMS_AGENT_DISK_CEIL) refuses launches. `cleanup-stale` (PO Step 1.5) calls
-# _docker_prune_reclaim every cycle; it is a no-op until disk usage reaches
-# CFGMS_AGENT_DOCKER_PRUNE_AT.
+# _docker_prune_reclaim every cycle. Each store (Docker root, podman graph
+# root) is pruned only when its own disk reaches CFGMS_AGENT_DOCKER_PRUNE_AT;
+# the prune first trims backup tags to the newest.
 #
 # Knobs (env-overridable, same style as CFGMS_AGENT_DISK_CEIL):
 #   CFGMS_AGENT_DOCKER_PRUNE_AT         disk fraction that triggers a prune (0.80,
@@ -2832,8 +2846,8 @@ _image_rebuild() {
 # GO_CACHE_TRIMMED:skipped=<reason>; best-effort, never fails the prune.
 #
 # Never removed: any image used by a container (docker refuses, running or
-# stopped), the current cfg-agent:latest (pinned for the duration by a
-# throwaway container, because `image prune -a` has no exclusion list), or any
+# stopped), cfg-agent:latest and the newest backup tag (pinned for the duration
+# by throwaway containers, because `image prune -a` has no exclusion list), or any
 # volume (no --volumes, no `system prune`). The prune holds IMAGE_REBUILD_LOCK
 # non-blocking: if a rebuild holds it, the prune is skipped, never queued.
 # ---------------------------------------------------------------------------
@@ -2887,12 +2901,19 @@ print(round(float(m.group(1)) * u[m.group(2).upper()]) if m else 0)
 ' 2>/dev/null || echo 0
 }
 
-_docker_prune_disk_frac() {
-  if [[ -n "${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}" ]]; then
-    echo "$CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC"; return
+_store_disk_frac() {
+  # _store_disk_frac docker|podman — used fraction of the disk holding that store.
+  local root t
+  if [[ "$1" == podman ]]; then
+    t="${CFGMS_TEST_PODMAN_PRUNE_DISK_FRAC:-${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}}"
+    [[ -n "$t" ]] && { echo "$t"; return; }
+    root=$(command podman info --format '{{.Store.GraphRoot}}' 2>/dev/null) \
+      || root="${HOME}/.local/share/containers/storage"
+  else
+    t="${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}"
+    [[ -n "$t" ]] && { echo "$t"; return; }
+    root=$(command docker info --format '{{.DockerRootDir}}' 2>/dev/null) || root=/var/lib/docker
   fi
-  local root
-  root=$(container_runtime_root)
   CAP_ROOT="$root" python3 -c '
 import os, shutil
 p = os.path.abspath(os.environ["CAP_ROOT"])
@@ -2903,32 +2924,79 @@ print(du.used / du.total)
 ' 2>/dev/null || echo 0
 }
 
-_docker_prune_body() {
-  local image_age="$1" cache_age="$2" guard="cfg-prune-guard" img_out cache_out images=0 cache=0
-  # A guard orphaned by a killed run would pin latest forever; clear it first.
-  docker rm -f "$guard" >/dev/null 2>&1 || true
-  if docker image inspect cfg-agent:latest >/dev/null 2>&1; then
-    if ! docker create --name "$guard" --entrypoint /bin/true cfg-agent:latest >/dev/null 2>&1; then
-      echo "DOCKER_PRUNED:skipped=guard_failed"
-      return 0
+_store_over_trigger() {
+  # _store_over_trigger docker|podman — 0 when that store's disk is at PRUNE_AT.
+  local frac
+  frac=$(_store_disk_frac "$1")
+  DP_FRAC="${frac:-0}" DP_AT="${CFGMS_AGENT_DOCKER_PRUNE_AT:-0.80}" python3 -c \
+    'import os, sys; sys.exit(0 if float(os.environ["DP_FRAC"]) >= float(os.environ["DP_AT"]) else 1)' 2>/dev/null
+}
+
+# _prune_guards <prog> <name=ref>... — pins each present ref with a stopped
+# container (an empty ref is skipped). Fails closed: a lookup error (exit not
+# 0 or 1) or a failed create drops the guards made so far, sets
+# _prune_guard_why and returns 1.
+_prune_guards() {
+  local prog="$1" pair name ref rc out
+  shift
+  _prune_guard_names=()
+  for pair in "$@"; do
+    name="${pair%%=*}"; ref="${pair#*=}"
+    command "$prog" rm -f "$name" >/dev/null 2>&1 || true
+    [[ -n "$ref" ]] || continue
+    rc=0
+    if [[ "$prog" == podman ]]; then out=$(command podman image exists "$ref" 2>&1) || rc=$?
+    else out=$(command docker image inspect "$ref" 2>&1 >/dev/null) || rc=$?; fi
+    [[ "$rc" == 1 ]] && continue
+    if [[ "$rc" != 0 ]]; then
+      _prune_guards_drop "$prog"
+      _prune_guard_why="lookup_failed:${rc}:$(printf '%s' "$out" | head -n1)"; return 1
     fi
-  else
-    guard=""
+    if ! command "$prog" create --name "$name" --entrypoint /bin/true "$ref" >/dev/null 2>&1; then
+      _prune_guards_drop "$prog"
+      _prune_guard_why="guard_failed"; return 1
+    fi
+    _prune_guard_names+=("$name")
+  done
+}
+
+_prune_guards_drop() {
+  local g
+  for g in "${_prune_guard_names[@]}"; do command "$1" rm -f "$g" >/dev/null 2>&1 || true; done
+  _prune_guard_names=()
+}
+
+# _prune_body_start <prog> <prefix> <line> [name=ref...] — lists backups and
+# pins latest, the newest backup and the extra refs. Prints <line>:skipped=...
+# and returns 1 when it fails closed.
+_prune_body_start() {
+  local prog="$1" prefix="$2" line="$3" err newest
+  shift 3
+  if ! err=$(_image_backup_tags "$prog" 2>&1 >/dev/null); then
+    echo "${line}:skipped=list_failed:$(printf '%s' "$err" | head -n1)"; return 1
   fi
-  img_out=$(docker image prune -a -f --filter "until=${image_age}" 2>/dev/null || true)
-  cache_out=$(docker builder prune -f --filter "until=${cache_age}" 2>/dev/null || true)
-  [[ -n "$guard" ]] && { docker rm -f "$guard" >/dev/null 2>&1 || true; }
+  newest=$(_image_backup_tags "$prog" 2>/dev/null | tail -n1)
+  if ! _prune_guards "$prog" "${prefix}=cfg-agent:latest" \
+      "${prefix}-backup=${newest:+cfg-agent:${newest}}" "$@"; then
+    echo "${line}:skipped=${_prune_guard_why}"; return 1
+  fi
+}
+
+_docker_prune_body() {
+  local image_age="$1" cache_age="$2" img_out cache_out images=0 cache=0
+  _prune_body_start docker cfg-prune-guard DOCKER_PRUNED || return 0
+  img_out=$(command docker image prune -a -f --filter "until=${image_age}" 2>/dev/null || true)
+  cache_out=$(command docker builder prune -f --filter "until=${cache_age}" 2>/dev/null || true)
+  _prune_guards_drop docker
   images=$(printf '%s' "$img_out" | _docker_prune_size_bytes)
   cache=$(printf '%s' "$cache_out" | _docker_prune_size_bytes)
   echo "DOCKER_PRUNED:images=${images:-0}:cache=${cache:-0}"
 }
 
-# Podman: same trigger, ages and lock. `podman image prune` skips images any
-# container uses; guard containers pin the tags below. Build cache is the
-# dangling images, pruned at any age; the build lock covers a running build.
-# Prints counts; podman reports no bytes.
-_PODMAN_PRUNE_KEEP=(cfg-agent:latest cfgms-test-runner:latest)
-
+# Podman: same ages and lock; its own trigger. `podman image prune` skips
+# images any container uses; guards pin latest, the newest backup and
+# cfgms-test-runner:latest. Build cache is the dangling images, pruned at any
+# age; the build lock covers a running build. Prints counts (no bytes).
 _podman_prune_run() {
   # _podman_prune_run <label> <podman args...> — sets _podman_n to the removed-ID count.
   local label="$1" out
@@ -2942,44 +3010,37 @@ _podman_prune_run() {
 }
 
 _podman_prune_body() {
-  local image_age="$1" cache_age="$2" ref g i=0 images cache
-  local -a guards=()
-  for ref in "${_PODMAN_PRUNE_KEEP[@]}"; do
-    g="cfg-podman-prune-guard-$i"; i=$((i + 1))
-    command podman rm -f "$g" >/dev/null 2>&1 || true
-    command podman image exists "$ref" >/dev/null 2>&1 || continue
-    if ! command podman create --name "$g" --entrypoint /bin/true "$ref" >/dev/null 2>&1; then
-      for g in "${guards[@]}"; do command podman rm -f "$g" >/dev/null 2>&1 || true; done
-      echo "PODMAN_PRUNED:skipped=guard_failed"
-      return 0
-    fi
-    guards+=("$g")
-  done
+  local image_age="$1" images cache
+  _prune_body_start podman cfg-podman-prune-guard PODMAN_PRUNED \
+    "cfg-podman-prune-guard-runner=cfgms-test-runner:latest" || return 0
   _podman_prune_run cache image prune -f; cache=$_podman_n
   _podman_prune_run images image prune -a -f --filter "until=${image_age}"; images=$_podman_n
-  for g in "${guards[@]}"; do command podman rm -f "$g" >/dev/null 2>&1 || true; done
+  _prune_guards_drop podman
   echo "PODMAN_PRUNED:images=${images:-0}:cache=${cache:-0}"
 }
 
 _prune_all_runtimes() {
-  # Under podman, `docker` is podman: the Docker body would prune it twice.
-  local rt=0
-  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 && rt=1
-  [[ "$rt" == 1 && "$CFGMS_CONTAINER_RUNTIME" == docker ]] && { _docker_prune_body "$@" || true; }
-  command -v podman >/dev/null 2>&1 && { _podman_prune_body "$@" || true; }
-  [[ "$rt" == 1 ]] && { _docker_go_cache_trim || true; }
+  # _prune_all_runtimes <image_age> <cache_age> <docker 0|1> <podman 0|1>
+  # Under the build lock. Under podman, `docker` is podman: no Docker body.
+  if [[ "$3" == 1 ]]; then
+    _image_backup_trim docker; _docker_prune_body "$1" "$2" || true
+  fi
+  if [[ "$4" == 1 ]]; then
+    _image_backup_trim podman; _podman_prune_body "$1" "$2" || true
+  fi
+  if [[ "$CFGMS_CONTAINER_RUNTIME" == docker && "$3" == 1 ]] \
+      || [[ "$CFGMS_CONTAINER_RUNTIME" == podman && "$4" == 1 ]]; then
+    _docker_go_cache_trim || true
+  fi
   return 0
 }
 
 _docker_prune_reclaim() {
-  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || return 0
-  local at frac image_age cache_age
-  at="${CFGMS_AGENT_DOCKER_PRUNE_AT:-0.80}"
-  frac=$(_docker_prune_disk_frac)
-  if ! DP_FRAC="${frac:-0}" DP_AT="$at" python3 -c \
-      'import os, sys; sys.exit(0 if float(os.environ["DP_FRAC"]) >= float(os.environ["DP_AT"]) else 1)' 2>/dev/null; then
-    return 0
-  fi
+  local run_d=0 run_p=0 image_age cache_age
+  if [[ "$CFGMS_CONTAINER_RUNTIME" == docker ]] && command -v docker >/dev/null 2>&1 \
+      && _store_over_trigger docker; then run_d=1; fi
+  if command -v podman >/dev/null 2>&1 && _store_over_trigger podman; then run_p=1; fi
+  [[ "$run_d" == 1 || "$run_p" == 1 ]] || return 0
   image_age=$(_docker_prune_age "${CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE:-}" 168h)
   cache_age=$(_docker_prune_age "${CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE:-}" 168h)
 
@@ -2987,7 +3048,7 @@ _docker_prune_reclaim() {
   if command -v flock >/dev/null 2>&1; then
     (
       flock -n 200 || { echo "DOCKER_PRUNED:skipped=build_in_progress"; exit 0; }
-      _prune_all_runtimes "$image_age" "$cache_age"
+      _prune_all_runtimes "$image_age" "$cache_age" "$run_d" "$run_p"
     ) 200>"$IMAGE_REBUILD_LOCK"
   else
     local lockfile="${IMAGE_REBUILD_LOCK}.held"
@@ -2996,7 +3057,7 @@ _docker_prune_reclaim() {
       return 0
     fi
     _image_rebuild_write_holder "$lockfile"
-    _prune_all_runtimes "$image_age" "$cache_age" || true
+    _prune_all_runtimes "$image_age" "$cache_age" "$run_d" "$run_p" || true
     rm -f "$lockfile" 2>/dev/null || true
   fi
 }
