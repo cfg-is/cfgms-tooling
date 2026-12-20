@@ -668,7 +668,10 @@ def flake_tests(data):
         if last.get("actor") != trusted:
             continue
         since = last["at"]
-        if any(e["at"] > since and e.get("actor") != trusted for e in renames):
+        # an untrusted rename or body edit at or after the label time counts
+        # against the issue: a tie in the second-resolution timestamps
+        # cannot show which came first
+        if any(e["at"] >= since and e.get("actor") != trusted for e in renames):
             continue
         tests = set()
         title = str(it.get("title") or "")
@@ -677,7 +680,7 @@ def flake_tests(data):
         if pkg:
             tests.update((pkg, t) for t in _GO_TEST_RE.findall(title))
         body_ok = it.get("edits_complete") is True and all(
-            e["at"] <= since or e.get("editor") == trusted for e in edits)
+            e["at"] < since or e.get("editor") == trusted for e in edits)
         if body_ok:
             for p, t in _FLAKY_TEST_LINE_RE.findall(str(it.get("body") or "")):
                 p = norm_pkg(p)

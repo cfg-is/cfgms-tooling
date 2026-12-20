@@ -176,6 +176,18 @@ class TestFlakeTests(unittest.TestCase):
         self.assertEqual(got, {(X, "TestTitleKept"): [2], ("pkg/y", "TestBodyTrusted"): [3],
                                ("pkg/y", "TestTrustedEdit"): [3], ("pkg/z", "TestEditsCut"): [4]})
 
+    def test_an_untrusted_edit_or_rename_at_the_label_time_counts_against_it(self):
+        got = validator.flake_tests(listing(
+            issue(1, "pkg/x: TestTitleKept", "Flaky test: pkg/x TestBodySameSecond",
+                  edits=[{"at": LABELLED_AT, "editor": "owner-bot"}]),
+            issue(2, "pkg/y: TestRenamedSameSecond",
+                  renames=[{"at": LABELLED_AT, "actor": "owner-bot"}]),
+            issue(3, "pkg/z: TestTrustedSameSecond", "Flaky test: pkg/z TestBodyTrusted",
+                  edits=[{"at": LABELLED_AT, "editor": TRUSTED}]),
+        ))
+        self.assertEqual(got, {(X, "TestTitleKept"): [1], ("pkg/z", "TestBodyTrusted"): [3],
+                               ("pkg/z", "TestTrustedSameSecond"): [3]})
+
     def test_a_malformed_list_or_timeline_raises(self):
         for bad in (None, [], {"issues": []}, {"trusted": "", "issues": []},
                     listing({"number": "7"}),
