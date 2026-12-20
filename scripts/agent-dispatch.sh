@@ -2844,7 +2844,7 @@ _docker_go_cache_age_minutes() {
 }
 
 _docker_go_cache_trim() {
-  # Runs under the build lock (called from _docker_prune_body). Always returns 0.
+  # Runs under the build lock (called from _prune_all_runtimes). Always returns 0.
   local mins out before after
   mins=$(_docker_go_cache_age_minutes "${CFGMS_AGENT_GO_CACHE_MAX_AGE:-}")
   if ! docker image inspect cfg-agent:latest >/dev/null 2>&1; then
@@ -2905,15 +2905,61 @@ _docker_prune_body() {
   fi
   img_out=$(docker image prune -a -f --filter "until=${image_age}" 2>/dev/null || true)
   cache_out=$(docker builder prune -f --filter "until=${cache_age}" 2>/dev/null || true)
-  _docker_go_cache_trim || true
   [[ -n "$guard" ]] && { docker rm -f "$guard" >/dev/null 2>&1 || true; }
   images=$(printf '%s' "$img_out" | _docker_prune_size_bytes)
   cache=$(printf '%s' "$cache_out" | _docker_prune_size_bytes)
   echo "DOCKER_PRUNED:images=${images:-0}:cache=${cache:-0}"
 }
 
+# Podman: same trigger, ages and lock. `podman image prune` skips images any
+# container uses; guard containers pin the tags below. Build cache is the
+# dangling (intermediate) images. Prints counts; podman reports no bytes.
+_PODMAN_PRUNE_KEEP=(cfg-agent:latest cfgms-test-runner:latest)
+
+_podman_prune_run() {
+  # _podman_prune_run <label> <podman args...> — sets _podman_n to the removed-ID count.
+  local label="$1" out
+  shift
+  _podman_n=0
+  if ! out=$(command podman "$@" 2>&1); then
+    echo "PODMAN_PRUNE_FAILED:${label}:$(printf '%s' "$out" | head -n1)"
+    return 0
+  fi
+  _podman_n=$(printf '%s\n' "$out" | grep -cE '^[0-9a-f]{12,64}$' || true)
+}
+
+_podman_prune_body() {
+  local image_age="$1" cache_age="$2" ref g i=0 images cache
+  local -a guards=()
+  for ref in "${_PODMAN_PRUNE_KEEP[@]}"; do
+    g="cfg-podman-prune-guard-$i"; i=$((i + 1))
+    command podman rm -f "$g" >/dev/null 2>&1 || true
+    command podman image exists "$ref" >/dev/null 2>&1 || continue
+    if ! command podman create --name "$g" --entrypoint /bin/true "$ref" >/dev/null 2>&1; then
+      for g in "${guards[@]}"; do command podman rm -f "$g" >/dev/null 2>&1 || true; done
+      echo "PODMAN_PRUNED:skipped=guard_failed"
+      return 0
+    fi
+    guards+=("$g")
+  done
+  _podman_prune_run cache image prune -f --filter "until=${cache_age}"; cache=$_podman_n
+  _podman_prune_run images image prune -a -f --filter "until=${image_age}"; images=$_podman_n
+  for g in "${guards[@]}"; do command podman rm -f "$g" >/dev/null 2>&1 || true; done
+  echo "PODMAN_PRUNED:images=${images:-0}:cache=${cache:-0}"
+}
+
+_prune_all_runtimes() {
+  # Under podman, `docker` is podman: the Docker body would prune it twice.
+  local rt=0
+  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 && rt=1
+  [[ "$rt" == 1 && "$CFGMS_CONTAINER_RUNTIME" == docker ]] && { _docker_prune_body "$@" || true; }
+  command -v podman >/dev/null 2>&1 && { _podman_prune_body "$@" || true; }
+  [[ "$rt" == 1 ]] && { _docker_go_cache_trim || true; }
+  return 0
+}
+
 _docker_prune_reclaim() {
-  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 || return 0
+  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 || command -v podman >/dev/null 2>&1 || return 0
   local at frac image_age cache_age
   at="${CFGMS_AGENT_DOCKER_PRUNE_AT:-0.80}"
   frac=$(_docker_prune_disk_frac)
@@ -2928,7 +2974,7 @@ _docker_prune_reclaim() {
   if command -v flock >/dev/null 2>&1; then
     (
       flock -n 200 || { echo "DOCKER_PRUNED:skipped=build_in_progress"; exit 0; }
-      _docker_prune_body "$image_age" "$cache_age"
+      _prune_all_runtimes "$image_age" "$cache_age"
     ) 200>"$IMAGE_REBUILD_LOCK"
   else
     local lockfile="${IMAGE_REBUILD_LOCK}.held"
@@ -2937,7 +2983,7 @@ _docker_prune_reclaim() {
       return 0
     fi
     _image_rebuild_write_holder "$lockfile"
-    _docker_prune_body "$image_age" "$cache_age" || true
+    _prune_all_runtimes "$image_age" "$cache_age" || true
     rm -f "$lockfile" 2>/dev/null || true
   fi
 }

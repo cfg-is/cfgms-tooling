@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Hermetic tests for the automatic Docker space reclaim run from cleanup-stale
-# (Issue #4861). A `docker` shim earlier on PATH records every invocation and
+# Hermetic tests for the automatic Docker and podman space reclaim run from
+# cleanup-stale (Issue #4861). `docker` and `podman` shims on PATH record every invocation and
 # returns canned output — the repo's shell-test convention (see cleanup_reap),
 # not a mock of a CFGMS component.
 set -euo pipefail
@@ -39,7 +39,28 @@ esac
 exit 0
 SHIM
 chmod +x "$TMP/bin/docker"
-cp "$TMP/bin/docker" "$TMP/bin/podman"   # a leak to podman lands in the shim too
+mkdir -p "$TMP/pbin"
+cat > "$TMP/pbin/podman" <<'SHIM'
+#!/usr/bin/env bash
+printf '%s\n' "$*" >> "$PODMAN_LOG"
+case "$1 $2" in
+  "image exists") [[ " ${PODMAN_MISSING:-} " == *" $3 "* ]] && exit 1; exit 0 ;;
+  "create --name") [[ -n "${PODMAN_GUARD_FAIL:-}" ]] && exit 125; exit 0 ;;
+  "image prune")
+    [[ -n "${PODMAN_PRUNE_FAIL:-}" ]] && { echo "Error: boom"; exit 125; }
+    echo "WARN[0000] a warning line"
+    n=2; [[ " $* " == *" -a "* ]] && n=3
+    for i in $(seq "$n"); do printf '%064d\n' "$i"; done ;;
+  "run --rm") echo "300 100" ;;
+esac
+exit 0
+SHIM
+chmod +x "$TMP/pbin/podman"
+# A PATH with no podman at all (the runtime guard has one too).
+mkdir -p "$TMP/sys"
+for t in bash env python3 flock mkdir dirname rm cat head grep sed tail cut seq; do
+  p="$(command -v "$t" 2>/dev/null)" && ln -s "$p" "$TMP/sys/$t"
+done
 
 # Source only the prune functions so no subcommand dispatch runs.
 FUNCS="$(sed -n '/^_docker_prune_age()/,/^# gate_image_staleness_for_launch/p' "$DISPATCH" | sed '$d')"
@@ -50,10 +71,10 @@ FUNCS="source '$(dirname "$DISPATCH")/lib/container-runtime.sh'"$'\n'"$FUNCS"
 run_prune() {
   # run_prune <disk-frac> [extra env...] — prints stdout; log in $DOCKER_LOG
   local frac="$1"; shift
-  : > "$TMP/docker.log"
-  # The shim is `docker`: pin the runtime, or on a podman host (the host
-  # setting file) the prunes run against the real podman store.
-  env PATH="$TMP/bin:$PATH" DOCKER_LOG="$TMP/docker.log" CFGMS_CONTAINER_RUNTIME=docker \
+  : > "$TMP/docker.log"; : > "$TMP/podman.log"
+  # Pin the runtime, or on a podman host (the host setting file) the Docker
+  # prune runs against the real podman store. Extra env may override PATH.
+  env PATH="$TMP/bin:$TMP/pbin:$PATH" DOCKER_LOG="$TMP/docker.log" PODMAN_LOG="$TMP/podman.log" CFGMS_CONTAINER_RUNTIME=docker \
     CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC="$frac" IMAGE_REBUILD_LOCK="$TMP/rebuild.lock" "$@" \
     bash -c "set -euo pipefail; _image_rebuild_write_holder() { :; }; ${FUNCS}"$'\n_docker_prune_reclaim'
 }
@@ -152,6 +173,55 @@ if command -v flock >/dev/null 2>&1; then
   )
   read -r fail ran < "$TMP/counts"
 fi
+
+echo ""
+echo "== podman reclaim =="
+out="$(run_prune 0.50)"; plog="$(cat "$TMP/podman.log")"
+check_not_contains "podman: below threshold, no line" "$out" "PODMAN_PRUNED"
+check_not_contains "podman: below threshold, no prune" "$plog" "prune"
+out="$(run_prune 0.85)"; plog="$(cat "$TMP/podman.log")"
+check_contains "podman: counts removed IDs" "$out" "PODMAN_PRUNED:images=3:cache=2"
+check_contains "podman: docker prune still runs" "$out" "DOCKER_PRUNED:images="
+check_contains "podman: unused images older than the age" "$plog" "image prune -a -f --filter until=168h"
+check_contains "podman: dangling build cache older than the age" "$plog" "image prune -f --filter until=168h"
+check_not_contains "podman: never --external (build containers keep theirs)" "$plog" "--external"
+check_not_contains "podman: never rmi" "$plog" "rmi"
+check_not_contains "podman: never volumes" "$plog" "volume"
+check_not_contains "podman: never system prune" "$plog" "system prune"
+for ref in cfg-agent:latest cfgms-test-runner:latest; do
+  check_contains "podman: $ref pinned by a guard" "$plog" "--entrypoint /bin/true $ref"
+done
+first_create="$(grep -n '^create --name' "$TMP/podman.log" | tail -1 | cut -d: -f1)"
+first_prune="$(grep -n '^image prune' "$TMP/podman.log" | head -1 | cut -d: -f1)"
+last_prune="$(grep -n '^image prune' "$TMP/podman.log" | tail -1 | cut -d: -f1)"
+last_rm="$(grep -n '^rm -f cfg-podman-prune-guard' "$TMP/podman.log" | tail -1 | cut -d: -f1)"
+ran=$((ran + 1))
+if [[ -n "$first_create" && -n "$last_rm" && "$first_create" -lt "$first_prune" && "$last_prune" -lt "$last_rm" ]]; then
+  printf '  ok    podman: guards created before prune and removed after\n'
+else printf '  FAIL  podman guard ordering create=%s prune=%s..%s rm=%s\n' "$first_create" "$first_prune" "$last_prune" "$last_rm"; fail=$((fail + 1)); fi
+run_prune 0.85 CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE=24h CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE=48h >/dev/null; plog="$(cat "$TMP/podman.log")"
+check_contains "podman: image age env honoured" "$plog" "image prune -a -f --filter until=24h"
+check_contains "podman: cache age env honoured" "$plog" "image prune -f --filter until=48h"
+run_prune 0.85 PODMAN_MISSING=cfgms-test-runner:latest >/dev/null; plog="$(cat "$TMP/podman.log")"
+check_not_contains "podman: absent tag gets no guard" "$plog" "/bin/true cfgms-test-runner:latest"
+check_contains "podman: absent tag still prunes" "$plog" "image prune -a"
+out="$(run_prune 0.85 PODMAN_GUARD_FAIL=1)"; plog="$(cat "$TMP/podman.log")"
+check_contains "podman: guard failure skips" "$out" "PODMAN_PRUNED:skipped=guard_failed"
+check_not_contains "podman: guard failure, no prune" "$plog" "image prune"
+if out="$(run_prune 0.85 PODMAN_PRUNE_FAIL=1)"; then rc=0; else rc=1; fi
+check_contains "podman: failure printed" "$out" "PODMAN_PRUNE_FAILED:images:Error: boom"
+check_contains "podman: failure still reports" "$out" "PODMAN_PRUNED:images=0:cache=0"
+check_contains "podman: failure keeps docker prune" "$out" "DOCKER_PRUNED:images="
+check_contains "podman: failure keeps go cache trim" "$out" "GO_CACHE_TRIMMED:before="
+check_contains "podman: failure exits 0" "rc=$rc" "rc=0"
+out="$(run_prune 0.85 PATH="$TMP/bin:$TMP/sys")"
+check_not_contains "podman absent: skipped quietly" "$out" "PODMAN"
+check_contains "podman absent: docker prune runs" "$out" "DOCKER_PRUNED:images="
+out="$(run_prune 0.85 CFGMS_CONTAINER_RUNTIME=podman)"; plog="$(cat "$TMP/podman.log")"; log="$(cat "$TMP/docker.log")"
+check_not_contains "runtime podman: no docker prune" "$out" "DOCKER_PRUNED"
+check_contains "runtime podman: podman prune" "$out" "PODMAN_PRUNED:images=3:cache=2"
+check_contains "runtime podman: go cache trim via podman" "$plog" "cfgms-go-build-cache"
+check_not_contains "runtime podman: docker untouched" "$log" "prune"
 
 echo ""
 echo "== wired into cleanup-stale =="
