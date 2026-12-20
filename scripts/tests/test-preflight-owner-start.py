@@ -127,6 +127,26 @@ class OwnerStart(unittest.TestCase):
         self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
                          [(7, "start", "ready"), (8, "hold", "owner_limit"), (9, "hold", "owner_limit")])
 
+    def test_a_flake_issue_gets_the_place_before_a_lower_numbered_epic(self):
+        epics = [_epic(7), _epic(8), dict(_epic(9), flaky=True)]
+        recs = self.pf.compute_owner_start_recommendations(
+            epics, _board(ready=[7, 8, 9]), self.rows(), [], limit=1)
+        self.assertEqual([(r["number"], r["action"], r["reason"], r.get("flaky")) for r in recs],
+                         [(9, "start", "ready", True), (7, "hold", "owner_limit", None),
+                          (8, "hold", "owner_limit", None)])
+
+    def test_the_flaky_label_is_read_from_the_epic_query_and_the_issue(self):
+        self.assertTrue(self.pf.has_flaky_label({"nodes": [{"name": "epic"}, {"name": "flaky"}]}))
+        self.assertTrue(self.pf.has_flaky_label(["Flaky"]))
+        self.assertFalse(self.pf.has_flaky_label({"nodes": [{"name": "flake"}]}))
+        self.assertFalse(self.pf.has_flaky_label(None))
+        st = self.pf.parse_story({"number": 5, "title": "t", "state": "OPEN", "body": "",
+                                  "labels": [{"name": "bug"}, {"name": "flaky"}]})
+        self.assertTrue(st["is_flaky"])
+        st = self.pf.parse_story({"number": 5, "title": "t", "state": "OPEN", "body": "",
+                                  "labels": [{"name": "bug"}]})
+        self.assertFalse(st["is_flaky"])
+
     def test_no_limit_starts_every_ready_epic_also_while_an_owner_runs(self):
         self.make_run(5)                                 # an owner runs now
         recs = self.recs([8, 7], _board(ready=[7, 8]))
@@ -362,6 +382,16 @@ class PlainIssueOwner(unittest.TestCase):
         self.assertEqual(rec, {"number": 44, "title": "issue 44", "kind": "issue", "item_id": "PVTI_item44",
                                "action": "start", "reason": "ready",
                                "command": "po-act.sh dispatch --epic 44 --item-id PVTI_item44"})
+
+    def test_a_flaky_plain_issue_is_marked_and_starts_first(self):
+        cands, _ = self.cands([_issue(44), _issue(50, labels=("internal", "bug", "flaky"))],
+                              {44: self.NONE, 50: self.NONE})
+        self.assertEqual(cands, [{"number": 44, "title": "issue 44", "kind": "issue"},
+                                 {"number": 50, "title": "issue 50", "kind": "issue", "flaky": True}])
+        recs = self.pf.compute_owner_start_recommendations(cands, _board(ready=[44, 50]), [], [],
+                                                           free_slots=1)
+        self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
+                         [(50, "start", "ready"), (44, "hold", "resources")])
 
     def test_the_same_start_rules_apply(self):
         cands, _ = self.cands([_issue(44)], {44: self.NONE})

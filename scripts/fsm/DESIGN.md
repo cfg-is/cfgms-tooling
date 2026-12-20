@@ -290,6 +290,20 @@ exit 137 or no status: the 4 GiB OOM killer) or a Go test timeout
 (`validator.killed_without_failure`). A real hang in the candidate is then
 found in the merge queue.
 
+A `fail` whose every failure is a `--- FAIL` test (`validator.failing_tests`:
+no kill, timeout, race, build failure or failure without a test) and whose
+every failing top-level test is named in an open cfgms issue with the
+`flaky` label (`validator.flake_tests`: a test name in the title, or a
+`Flaky test: <name>` body line) runs once more with the same argv: the whole
+`make test-agent-complete`, since make stopped at the failing recipe and the
+stages after it never ran (the kept Go test cache answers the packages that
+passed). A passing rerun is `pass`, with a note that names the flake issues.
+A rerun whose failures are again only known flakes stays `fail`; the tests
+that failed both times go to `<validator home>/flakes/repeats.jsonl` for
+quarantine. Any other rerun failure is a plain `fail`; an infra_error rerun
+keeps the first `fail`. The flake list is read with the supervisor's `gh`
+only after a failed run; when it cannot be read, nothing is rerun.
+
 A slice gets `CFGMS_VALIDATOR_SKIP_GO_RACE=1`, which the entrypoint passes to
 `make`, only when every path its tree changes against its base is on the
 non-Go allowlist (`validator.skip_go_race`, `validator.non_go_path`):

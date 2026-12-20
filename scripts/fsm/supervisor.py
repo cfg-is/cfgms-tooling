@@ -863,7 +863,9 @@ class Supervisor:
                              None, p.get("lease_key"), self.run.run_id, "validate", n)
         res = validator.run_validator(self.svc.docker, argv, name,
                                       int(p.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN)),
-                                      self.run.p("logs", f"validate-{n}.log"))
+                                      self.run.p("logs", f"validate-{n}.log"),
+                                      flakes=getattr(getattr(self.svc, "gh", None),
+                                                     "open_flake_issues", None))
         report.ledger_exit(name, self.mode, res["exit_code"], self.run.run_id, "validate", n,
                            res["duration_seconds"])
         shutil.rmtree(vdir / "repo", ignore_errors=True)

@@ -454,7 +454,7 @@ class ValidationCache:
         os.replace(tmp, self.path)
 
 
-def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
+def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, flakes=None):
     """Start the container, wait with a timeout, capture logs, remove it.
 
     `on_started` (no arguments) is called once `docker run -d` has returned,
@@ -462,14 +462,38 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     (and counts toward the capacity gate) or never will. The caller releases
     its capacity lock there.
 
+    `flakes` (no arguments) returns the open flake issues
+    ([{number, title, body}], GhCLI.open_flake_issues); it is called only
+    for a run that failed. When every failure of that run is a test named in
+    an open flake issue (`failing_tests`, `flake_tests`), the same argv runs
+    once more (the flake rerun, `_flake_rerun`). None, or a list that cannot
+    be read: no rerun.
+
     Returns {"verdict": "pass"|"fail"|"infra_error", "infra_kind", "exit_code",
-             "timed_out", "duration_seconds", "log_tail"}.
+             "timed_out", "duration_seconds", "log_tail"}, plus "flake_rerun"
+    when a flake rerun ran.
     `infra_kind` says why an infra_error is one: "killed" (the container
     or a process in it was killed, exit 137 or `killed_without_failure`:
     an OOM or a Go test timeout), "timeout" (the validator's own time
     limit), "docker" (docker could not start or wait for the container,
     exit 125/126/127). It is "" for pass and fail.
     """
+    res, raw = _run_once(docker, argv, name, timeout_min, on_started)
+    if res["verdict"] == "fail" and flakes is not None:
+        rerun = _flake_rerun(docker, argv, name, timeout_min, res, raw, flakes)
+        if rerun is not None:
+            res = rerun
+    log = res.get("_log")
+    if log is not None:
+        Path(log_path).write_text(log)
+    return {k: v for k, v in res.items() if not k.startswith("_")}
+
+
+def _run_once(docker, argv, name, timeout_min, on_started=None):
+    """One validator container run. Returns (result, raw log): the result of
+    run_validator plus "_log" (the text for the log file, None when docker
+    could not start the container) and "_note"/"_excerpt"/"_tail" (the parts
+    of log_tail); the raw log is what the classifiers read."""
     started = time.time()
     try:
         docker.rm_force(name)   # a leftover from a crashed attempt would collide
@@ -477,7 +501,7 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     except Exception as exc:
         return {"verdict": "infra_error", "infra_kind": "docker", "exit_code": None,
                 "timed_out": False, "duration_seconds": 0,
-                "log_tail": f"docker run failed: {exc}"[:2000]}
+                "log_tail": f"docker run failed: {exc}"[:2000], "_log": None}, ""
     finally:
         if on_started is not None:
             on_started()
@@ -495,12 +519,12 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     failed = not (code == 0 and not timed_out)
     tail = docker.logs_tail(name, FAIL_LOG_LINES if failed else LOG_TAIL_LINES)
     docker.rm_force(name)
+    raw = tail
     # classified on the log itself, before the excerpt is put in front of it
     killed = failed and code is not None and killed_without_failure(tail)
     excerpt = failure_excerpt(tail) if failed else ""
     if excerpt:
         tail = excerpt + "\n\n=== log ===\n" + tail
-    Path(log_path).write_text(tail)
     kind = ""
     if timed_out:
         verdict, kind = "infra_error", "timeout"
@@ -524,7 +548,196 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
         verdict = "fail"
     return {"verdict": verdict, "infra_kind": kind, "exit_code": code, "timed_out": timed_out,
             "duration_seconds": int(time.time() - started),
-            "log_tail": _summary(tail_note, excerpt, tail)}
+            "log_tail": _summary(tail_note, excerpt, tail),
+            "_log": tail, "_note": tail_note, "_excerpt": excerpt, "_tail": tail}, raw
+
+
+#: The label that marks an open cfgms issue as a flake issue.
+FLAKY_LABEL = "flaky"
+#: A Go test name: `Test` and then an upper-case letter, a digit or `_`.
+_GO_TEST_RE = re.compile(r"\bTest[A-Z0-9_][A-Za-z0-9_]*")
+#: A body line that names one more test of a flake issue.
+_FLAKY_TEST_LINE_RE = re.compile(r"^\s*Flaky test:\s*`?(Test[A-Z0-9_][A-Za-z0-9_]*)`?\s*$",
+                                 re.M | re.I)
+#: A go test failure line (any depth; the top-level name is before the first /).
+_TEST_FAIL_RE = re.compile(r"^\s*--- FAIL: (\S+)")
+_RACE_RE = re.compile(r"^\s*WARNING: DATA RACE")
+_MAKE_ERROR_RE = re.compile(r"^make(\[\d+\])?: \*\*\*")
+
+
+def flake_tests(issues):
+    """{test name: [issue numbers]} of open flake issues: every Go test name
+    in an issue's title, and the name on each `Flaky test: <name>` body line.
+    TestMain is no test. An issue whose `state` is given and is not OPEN
+    names nothing. Raises ValueError when `issues` is not a list of issues
+    with an int `number` (the caller then reruns nothing)."""
+    if not isinstance(issues, list):
+        raise ValueError("flake issue list is not a list")
+    out = {}
+    for it in issues:
+        if not isinstance(it, dict) or not isinstance(it.get("number"), int) \
+                or isinstance(it.get("number"), bool):
+            raise ValueError("flake issue without a number")
+        if str(it.get("state") or "OPEN").upper() != "OPEN":
+            continue
+        names = set(_GO_TEST_RE.findall(str(it.get("title") or "")))
+        names.update(_FLAKY_TEST_LINE_RE.findall(str(it.get("body") or "")))
+        names.discard("TestMain")
+        for n in names:
+            out.setdefault(n, set()).add(it["number"])
+    return {k: sorted(v) for k, v in sorted(out.items())}
+
+
+def failing_tests(text):
+    """The top-level names of the failing tests of a failed run, when every
+    failure in the log is a `--- FAIL` test failure; None otherwise.
+
+    A go test package result `FAIL\\t<pkg>` and a failed api.test shard must
+    each follow at least one `--- FAIL` line in their own output (since the
+    previous package result or shard line). None when: a package or shard
+    failed with no failing test (a build failure, a panic outside a test, a
+    lint or script error has no such line at all), its output has a kill or
+    Go timeout line (`_KILL_RE`), a shard has no exit status, a make recipe
+    was killed, any data race is reported, or a `--- FAIL` line is left with
+    no result line after it."""
+    names, section, bad = set(), set(), False
+    for ln in text.splitlines():
+        if _RACE_RE.match(ln):
+            return None
+        m = _TEST_FAIL_RE.match(ln)
+        if m:
+            section.add(m.group(1).split("/", 1)[0])
+            continue
+        if _PKG_FAIL_RE.match(ln):
+            parts = ln.split("\t")
+            if not section or bad or len(parts) < 2 or " " in parts[1].strip():
+                return None
+            names |= section
+            section, bad = set(), False
+            continue
+        if _PKG_DONE_RE.match(ln):
+            if section:
+                return None
+            bad = False
+            continue
+        if _SHARD_EXIT_RE.match(ln):
+            if not section or bad:
+                return None
+            names |= section
+            section, bad = set(), False
+            continue
+        if _SHARD_NOSTATUS_RE.match(ln) or _MAKE_KILLED_RE.match(ln):
+            return None
+        if _SHARD_START_RE.match(ln):
+            if section:
+                return None
+            bad = False
+            continue
+        if _KILL_RE.search(ln):
+            bad = True
+    if section:
+        return None
+    return names or None
+
+
+def _issue_list(tests):
+    return sorted({n for nums in tests.values() for n in nums})
+
+
+def _refs(nums):
+    return ", ".join(f"#{n}" for n in nums)
+
+
+def record_flake_repeat(name, tests):
+    """Append {at, validator, tests: {name: [issues]}} to
+    <validator home>/flakes/repeats.jsonl: tests that failed on a run and on
+    its flake rerun, for quarantine. Best effort: False when not written."""
+    try:
+        d = validator_home() / "flakes"
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+               "validator": name, "tests": tests}
+        with open(d / "repeats.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, sort_keys=True) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes):
+    """The flake rerun of a failed run, or None when there is none.
+
+    It runs only when every failure of the first run is a test failure
+    (`failing_tests`) and every failing test is named in an open flake issue
+    (`flake_tests` of `flakes()`). The rerun is the same argv: the same
+    image, limits and `make test-agent-complete`. It is the whole make, not
+    the named tests alone: make stops at the failing recipe, so the groups
+    and stages after it never ran in the first run. The Go test cache (kept
+    in the validator) answers every package that passed.
+
+    - rerun passes: verdict pass, with a note that names the flake issues.
+    - rerun is an infra_error: the first run's fail stands.
+    - rerun fails and every failure is again a test of an open flake issue:
+      fail (the stages after it did not run), outcome "repeat"; the tests
+      that failed in both runs are recorded for quarantine
+      (`record_flake_repeat`).
+    - rerun fails otherwise: a plain fail on the rerun's log.
+    A flake list that cannot be read adds a note to the first result and
+    reruns nothing."""
+    names = failing_tests(first_raw)
+    if not names:
+        return None
+    try:
+        known = flake_tests(flakes())
+    except Exception as exc:
+        note = (f"validator: the flake list could not be read ({type(exc).__name__}): "
+                "no flake rerun")
+        return dict(first, log_tail=_summary((first["_note"] + "\n" + note).strip(),
+                                             first["_excerpt"], first["_tail"]))
+    if not names <= set(known):
+        return None
+    hit = {t: known[t] for t in sorted(names)}
+    issues = _issue_list(hit)
+    second, second_raw = _run_once(docker, argv, name, timeout_min)
+    info = {"tests": hit, "issues": issues, "first_exit_code": first["exit_code"],
+            "repeated": []}
+    log = ((first.get("_log") or "") + "\n\n=== flake rerun ===\n" + (second.get("_log") or
+                                                                       second["log_tail"]))
+    duration = first["duration_seconds"] + second["duration_seconds"]
+    which = f"{', '.join(sorted(names))} ({_refs(issues)})"
+    if second["verdict"] == "pass":
+        note = (f"validator: flake rerun passed. The first run failed only in tests named in "
+                f"open flake issues: {which}; the rerun of the same validator passed.")
+        return dict(second, duration_seconds=duration, _log=log,
+                    log_tail=_summary(note, "", second["_tail"]),
+                    flake_rerun=dict(info, outcome="pass"))
+    if second["verdict"] not in ("pass", "fail"):
+        note = (f"validator: the flake rerun for {which} ended in infra_error "
+                f"({second.get('infra_kind') or 'unknown'}); the first run's failure stands.")
+        return dict(first, duration_seconds=duration, _log=log,
+                    log_tail=_summary((first["_note"] + "\n" + note).strip(),
+                                      first["_excerpt"], first["_tail"]),
+                    flake_rerun=dict(info, outcome="rerun_infra_error"))
+    again = failing_tests(second_raw)
+    if again and again <= set(known):
+        repeated = {t: known[t] for t in sorted(again & names)}
+        if repeated:
+            record_flake_repeat(name, repeated)
+        hit2 = {t: known[t] for t in sorted(again)}
+        note = (f"validator: known flakes failed on the run and on its flake rerun: "
+                f"{', '.join(sorted(again))} ({_refs(_issue_list(hit2))}). No other test "
+                "failed, but make stopped at them, so the stages after them did not run. "
+                "They wait for quarantine (recorded on the validator host).")
+        return dict(second, duration_seconds=duration, _log=log,
+                    log_tail=_summary((second["_note"] + "\n" + note).strip(),
+                                      second["_excerpt"], second["_tail"]),
+                    flake_rerun=dict(info, outcome="repeat", repeated=sorted(repeated)))
+    note = (f"validator: the first run failed only in known flakes ({which}); the flake "
+            "rerun failed with other failures, shown below.")
+    return dict(second, duration_seconds=duration, _log=log,
+                log_tail=_summary((second["_note"] + "\n" + note).strip(),
+                                  second["_excerpt"], second["_tail"]),
+                flake_rerun=dict(info, outcome="fail"))
 
 
 def killed_without_failure(text):

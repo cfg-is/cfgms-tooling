@@ -530,6 +530,18 @@ class GhCLI:
                          "-f", f"labels[]={label}"], check=False)
         return proc.returncode == 0
 
+    def open_flake_issues(self, label="flaky"):
+        """[{number, title, body, state}] of the open issues with the flake
+        label (validator.flake_tests reads them). Only a person or the
+        pipeline with triage rights can set a label. Raises when gh fails:
+        the validator then reruns nothing."""
+        rows = self._json(["issue", "list", "--repo", self.repo, "--label", label,
+                           "--state", "open", "--json", "number,title,body,state",
+                           "--limit", "500"])
+        if not isinstance(rows, list):
+            raise RuntimeError("gh issue list returned no list")
+        return rows
+
     def permission(self, login):
         proc = self._gh(["api", f"repos/{self.repo}/collaborators/{login}/permission",
                          "--jq", ".permission"], check=False)

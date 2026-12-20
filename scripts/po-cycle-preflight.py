@@ -666,6 +666,23 @@ DRAFT_PARENT_EPIC_RE = re.compile(r"parent epic[:#\s]*#?(\d+)", re.IGNORECASE)
 ADR_PUBLISH_MARKER_RE = re.compile(r"^[ \t]*<!--\s*adr-publish", re.IGNORECASE | re.MULTILINE)
 ADR_PUBLISH_HOLD = "adr_publish_issue"
 
+# The label of an open flake issue (the FSM validator reruns its tests once,
+# fsm/validator.py flake_tests). Owner starts take flake issues first
+# (compute_owner_start_recommendations), canon 2026-12-20 pipeline speed plan.
+FLAKY_LABEL = "flaky"
+
+
+def has_flaky_label(labels):
+    """True when a GraphQL labels value ({nodes: [{name}]}, or a list of
+    names or {name} dicts) holds FLAKY_LABEL."""
+    if isinstance(labels, dict):
+        labels = labels.get("nodes")
+    for lab in labels or []:
+        name = lab.get("name") if isinstance(lab, dict) else lab
+        if isinstance(name, str) and name.lower() == FLAKY_LABEL:
+            return True
+    return False
+
 
 def adr_publish_hold(body):
     """ADR_PUBLISH_HOLD when `body` holds an adr-publish marker, else None."""
@@ -923,7 +940,7 @@ def gh_graphql_pipeline_overview():
 query($branch: String!, $prSearch: String!) {
   repository(owner: "cfg-is", name: "cfgms") {
     issues(first: 100, labels: ["epic"], states: OPEN) {
-      nodes { number title subIssuesSummary { total completed } }
+      nodes { number title subIssuesSummary { total completed } labels(first: 20) { nodes { name } } }
     }
     mergeQueue(branch: $branch) {
       entries(first: 50) {
@@ -2080,7 +2097,10 @@ def plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, c
                                "hold_reason": "parent_unknown"})
             owner_path.add(n)
             continue
-        candidates.append({"number": n, "title": st.get("title", ""), "kind": "issue"})
+        cand = {"number": n, "title": st.get("title", ""), "kind": "issue"}
+        if st.get("is_flaky"):
+            cand["flaky"] = True
+        candidates.append(cand)
         owner_path.add(n)
     return candidates, owner_path
 
@@ -2313,7 +2333,9 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates; and the Ready private drafts of
-    draft_owner_candidates), sorted by number, the drafts last by item ID:
+    draft_owner_candidates), sorted flake issues first (`flaky: true`, the
+    `flaky` label: the entry keeps `flaky`), then by number, the drafts last
+    by item ID, so start slots go to flake fixes before feature work:
     {number, title, kind, item_id, action, reason}. `kind` is "epic" (the
     `epic` label), "issue" (a plain issue: a feature or a bug fix) or
     "draft" (a private draft with the owner-flow marker: `number` is None,
@@ -2444,8 +2466,9 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
         lm = _EPIC_KEY_RE.match(str(lkey or ""))
         if lm and holder and holder != me:
             other_leases[int(lm.group(1))] = (holder, bool(expired))
-    for e in sorted(epics or [], key=lambda e: (e.get("number") is None, e.get("number") or 0,
-                                                e.get("item_id") or "")):
+    # flake fixes first (the `flaky` label), then by number, drafts last
+    for e in sorted(epics or [], key=lambda e: (not e.get("flaky"), e.get("number") is None,
+                                                e.get("number") or 0, e.get("item_id") or "")):
         n = e.get("number")
         draft = e.get("kind") == "draft"
         key = owner_candidate_key(e)
@@ -2455,6 +2478,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             status, item_id = by_num.get(n, (None, None))
         rec = {"number": n, "title": e.get("title", ""), "kind": e.get("kind", "epic"),
                "item_id": item_id if not draft else e.get("item_id"), "action": "hold"}
+        if e.get("flaky"):
+            rec["flaky"] = True
         if (file_overlaps or {}).get(key):
             rec["file_overlap_with"] = list(file_overlaps[key])
         if e.get("hold_reason"):
@@ -3363,6 +3388,8 @@ def parse_story(issue):
         # the pipeline's own issues carry `internal` (an outside party cannot
         # set a label): only such a plain issue may get an owner
         "is_internal": "internal" in label_names,
+        # an open flake issue: owners start it before feature work
+        "is_flaky": FLAKY_LABEL in label_names,
         "parse_ok": len(warnings) == 0,
         "parse_warnings": warnings,
         "deps_parsed": deps_parsed,
@@ -6499,6 +6526,8 @@ def main():
             "sub_issues_total": (e.get("subIssuesSummary") or {}).get("total", 0),
             "sub_issues_completed": (e.get("subIssuesSummary") or {}).get("completed", 0),
             "body_referencing_issues": body_refs.get(e["number"], 0),
+            # an open flake issue: owner starts take it first
+            **({"flaky": True} if has_flaky_label(e.get("labels")) else {}),
         }
         for e in epics_summary
     ]

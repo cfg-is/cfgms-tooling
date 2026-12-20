@@ -323,7 +323,7 @@ class ValidatorCapacityLock(unittest.TestCase):
         if self.clone_error:
             raise self.clone_error
 
-    def run_validator(self, docker, argv, name, timeout, log_path, on_started=None):
+    def run_validator(self, docker, argv, name, timeout, log_path, on_started=None, flakes=None):
         with self.mu:
             self.containers += 1      # docker run -d returned: the container exists
         if on_started:

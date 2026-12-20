@@ -640,7 +640,9 @@ def start_container(home, svc, t, argv, minutes):
         capacity_gate(home, svc, t)
         return validator.run_validator(svc.docker, argv, t.container, minutes,
                                        home.p("logs", f"{t.name}-{t.sha7}.log"),
-                                       on_started=lock.release)
+                                       on_started=lock.release,
+                                       flakes=getattr(getattr(svc, "gh", None),
+                                                      "open_flake_issues", None))
     finally:
         lock.release()
 
