@@ -60,7 +60,11 @@ class EpicAudit(ac.AuditClose):
         self.git_env = dict(os.environ, GIT_AUTHOR_NAME="t", GIT_AUTHOR_EMAIL="t@example.invalid",
                             GIT_COMMITTER_NAME="t", GIT_COMMITTER_EMAIL="t@example.invalid",
                             HOME=str(self.root / "home"))
+        self.origin = self.root / "origin.git"
+        subprocess.run(["git", "init", "-q", "--bare", "-b", "main", str(self.origin)],
+                       check=True, capture_output=True, env=self.git_env)
         self.git("init", "-q", "-b", "main")
+        self.git("remote", "add", "origin", str(self.origin))
         self.base = self.commit("docs/a.md", "one\n")
 
     # --- helpers ------------------------------------------------------------------
@@ -76,6 +80,7 @@ class EpicAudit(ac.AuditClose):
         p.write_text(text)
         self.git("add", path)
         self.git("commit", "-q", "-m", "c")
+        self.git("push", "-q", "origin", "main")
         self.git("update-ref", "refs/remotes/origin/main", "HEAD")
         return self.git("rev-parse", "HEAD")
 
@@ -141,8 +146,28 @@ class EpicAudit(ac.AuditClose):
         self.assertIn("=== EPIC-AUDIT DATA %s BEGIN changed files ===\nfeatures/x/y.go\n" % nonce, text)
         self.assertIn("The CLI verb is missing.", text)
         self.assertNotIn("spoofed", text)
+        rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
+        self.assertEqual((rec["run"], rec["mode"], rec["since"]), (RUN, "incremental", self.base))
         self.context()
         self.assertNotIn(nonce, self.ctx_text())
+
+    def test_the_context_fetches_origin_main_first(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": [c(mk(PREV, "INCOMPLETE", " scope=in base=" + self.base, "g"))]})
+        # origin/main is stale here; the fetch brings the new commit
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.commit("pkg/b.go", "package b\n")
+        self.git("update-ref", "refs/remotes/origin/main", self.base)
+        self.context()
+        self.assertTrue(self.lines[0].endswith(":mode=incremental:why=-"), self.lines)
+        self.assertIn("pkg/b.go", self.ctx_text())
+        # a failed fetch: a full audit, recorded as full
+        self.git("remote", "set-url", "origin", str(self.root / "no-such-repo.git"))
+        self.context()
+        self.assertTrue(self.lines[0].endswith(":since=none:prev=%s:verdicts=0:done=no:mode=full:why=fetch_failed"
+                                               % PREV), self.lines)
+        rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
+        self.assertEqual(rec["mode"], "full")
 
     def full_reason(self, comments, why, issue_body=""):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -282,13 +307,31 @@ class EpicAudit(ac.AuditClose):
         self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
 
     def test_one_fix_run_per_person_start(self):
+        ac.write_run(self.runs, PREV, 7, ac.REPORT, age=90000)
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         self.world(comments={"7": [self.in_scope()]})
         self.assertEqual(self.ea("fix-record", "7", PREV), ["AUDIT_LEDGER:7:fix:%s" % PREV])
+        self.assertTrue((self.runs / PREV / "audit-fix.json").is_file())
+        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:audit_fix_used"])
+        # the run record counts without the ledger (the larger count wins)
+        (self.ledger / "epic-7.jsonl").unlink()
         self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:audit_fix_used"])
         time.sleep(0.01)
         self.assertEqual(self.ea("person-record", "7"), ["AUDIT_LEDGER:7:person:-"])
         self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_a_record_for_the_checked_run_does_not_count(self):
+        # a deferred launch is tried again for the same audited run
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": [self.in_scope()]})
+        self.assertEqual(self.ea("fix-record", "7", RUN), ["AUDIT_LEDGER:7:fix:%s" % RUN])
+        self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_fix_record_fails_closed(self):
+        self.assertEqual(self.ea("fix-record", "7", RUN, expect_rc=1), ["AUDIT_LEDGER_FAILED:7:no_run"])
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.ledger.write_text("a file, not a dir")
+        self.assertEqual(self.ea("fix-record", "7", RUN, expect_rc=1), ["AUDIT_LEDGER_FAILED:7:ledger"])
 
     def test_fix_check_needs_the_last_run_to_be_the_audited_one(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT, age=90000)

@@ -18,7 +18,9 @@
 #                                   scope (newest marker verdict=INCOMPLETE scope=in base=SHA, posted
 #                                   by audit-close's identity; epic_audit.py fix-check); it needs no
 #                                   person's start, once per person's start (ledger in the cache
-#                                   dir, audit-fix/epic-<N>.jsonl). Refused:
+#                                   dir, audit-fix/epic-<N>.jsonl, and audit-fix.json in the audited
+#                                   run's dir, written before the launch; when either cannot be
+#                                   written: audit_fix_record_failed). Refused:
 #                                   DISPATCH_REFUSED:epic-<N>:audit_fix_<reason> (exit 3).
 #                                   Canon
 #                                   and memory are host clones: CFGMS_CANON_DIR / CFGMS_MEMORY_DIR,
@@ -245,7 +247,9 @@
 #                                   (exit 1); the audit mode is full when the previous audit was
 #                                   COMPLETE, redacted, without a base, after two incremental ones,
 #                                   or when its base is not reachable or a Files In Scope path
-#                                   changed (`:mode=<m>:why=<reason>`). Read-only.
+#                                   changed, or origin main cannot be fetched first
+#                                   (`:mode=<m>:why=<reason>`). Records the mode for audit-close
+#                                   (cache dir, audit-context/epic-<N>.json); fetches, else read-only.
 #   audit-diff <sha>                The files changed from <sha> (exactly 40 hex, a commit, an
 #                                   ancestor of origin/main) to origin/main, then AUDIT_DIFF:<n>;
 #                                   git runs with fixed arguments. AUDIT_DIFF_REFUSED:<why> (exit 3).
@@ -1877,6 +1881,15 @@ case "$cmd" in
             echo "DISPATCH_REFUSED:${epic_label}:audit_fix_${epic_fix_why:-check_failed}"
             exit 3
           fi
+          # Fail closed: the automatic fix run is recorded (ledger and the
+          # audited run's dir) before it starts; no record, no start. A
+          # deferred launch is tried again for the same audited run, which
+          # fix-check does not count.
+          if ! CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+               python3 "$(dirname "$0")/epic_audit.py" fix-record "$epic" "$epic_audit_fix" >/dev/null 2>&1; then
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_record_failed"
+            exit 3
+          fi
         fi
         if [[ -n "$epic_diag_set" && -n "$epic_diag_file" ]] || [[ -n "$epic_change_set" && -n "$epic_change_file" ]]; then
           echo "ERROR: give a text or its file, not both"; exit 2
@@ -1991,13 +2004,11 @@ except Exception: print('')" 2>/dev/null || true)
         rc=0; _fsm_launch "$epic_label" epic "$epic" "$epic_label" --item-id "$epic_item" \
           --canon-dir "$epic_canon" --memory-dir "$epic_memory" ${epic_retry[@]+"${epic_retry[@]}"} || rc=$?
         trap - ERR
-        # One automatic fix run per person's start: record the start in the
-        # ledger once the run is launched (not deferred).
+        # One automatic fix run per person's start: record a person's start in
+        # the ledger once the run is launched (not deferred); run.json
+        # person_start records it as well.
         if [[ "$rc" == 0 ]] && ! _fsm_log_token DISPATCH_DEFERRED >/dev/null; then
-          if [[ -n "$epic_audit_fix" ]]; then
-            AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" python3 "$(dirname "$0")/epic_audit.py" \
-              fix-record "$epic" "$epic_audit_fix" || true
-          elif [[ -n "$epic_person" ]]; then
+          if [[ -n "$epic_person" ]]; then
             AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" python3 "$(dirname "$0")/epic_audit.py" \
               person-record "$epic" || true
           fi
@@ -3401,6 +3412,7 @@ except OSError as e:
     # (cfgms-tooling #150; the logic and the result lines are in audit_close.py)
     AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PROJECT_QUEUE="$PROJECT_QUEUE" \
       AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
+      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
       python3 "$(dirname "$0")/audit_close.py" "$@"
     ;;
 
@@ -3412,6 +3424,7 @@ except OSError as e:
     fi
     _notes_paths
     AUDIT_CLOSE_REPO="$REPO" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
+      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
       python3 "$(dirname "$0")/epic_audit.py" context "$1" --memory "$notes_dir" \
       --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md"
     ;;

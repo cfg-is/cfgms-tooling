@@ -423,41 +423,65 @@ printf 'Ready\n' > "${SANDBOX}/board-status"
 # start, also while the retry window is open; once per person's start.
 # Out-of-scope gaps keep the gate. The marker counts only from the login that
 # audit-close posts as (gh api user: orc-bot here) and binds the base sha.
+# The fix run is recorded before it starts (ledger + the audited run's dir).
 AB=0123456789abcdef0123456789abcdef01234567
 audit_comments="${SANDBOX}/audit-comments.json"
-audit_marker() {  # audit_marker <scope> [login]
-  printf '[{"author_association":"OWNER","user":{"login":"%s"},"body":"<!-- cfgms-owner-epic-audit run=epic-555-b verdict=INCOMPLETE scope=%s base=%s -->\\ngap"}]\n' \
-    "${2:-orc-bot}" "$1" "$AB" > "$audit_comments"
+audit_marker() {  # audit_marker <scope> [login] [run]
+  printf '[{"author_association":"OWNER","user":{"login":"%s"},"body":"<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=%s base=%s -->\\ngap"}]\n' \
+    "${2:-orc-bot}" "${3:-epic-555-b}" "$1" "$AB" > "$audit_comments"
 }
-audit_history() { fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a; }
+# audit_history [last]: a FAILED run, a retry that ended REPORT, and with
+# `last` the fix run after it, ended REPORT too
+audit_history() {
+  fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
+  if [[ -n "${1:-}" ]]; then plant_run "$1" 555 100 report; fi
+}
+audit_fix() {  # audit_fix <run> [base]
+  t9_rc=0
+  t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix "$1" --audit-base "${2:-$AB}") || t9_rc=$?
+}
 rm -rf "${SANDBOX}/po-cache/audit-fix"
 audit_history; audit_marker in
 printf 'Blocked\n' > "${SANDBOX}/board-status"
-t9_rc=0
-t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$AB") || t9_rc=$?
+audit_fix epic-555-b
 check_eq "T9a: --audit-fix on an in-scope audit exits 0 with the window open" "$t9_rc" "0"
 check_contains "T9a: the owner run starts" "$(cat "${SANDBOX}/supervisor.log")" "run epic 555 --lease-key epic-555"
 check_not_contains "T9a: no person's start is recorded" "$(cat "${SANDBOX}/supervisor.log")" "--person-start"
 check_not_contains "T9a: no retry record" "$(cat "${SANDBOX}/supervisor.log")" "--retry-kind"
 check_contains "T9a: the fix run is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "fix"'
-# a second automatic fix run without a person's start is refused
-audit_history; audit_marker in
-t9_rc=0
-t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$AB") || t9_rc=$?
+check_contains "T9a: the fix run is in the audited run's dir" "$(cat "${SANDBOX}/runs/epic-555-b/audit-fix.json")" '"run": "epic-555-b"'
+# the fix run ended and was audited in scope again: a second automatic fix
+# run without a person's start is refused, by the ledger alone ...
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+audit_fix epic-555-c
 check_eq "T9a: a second --audit-fix exits 3" "$t9_rc" "3"
 check_contains "T9a: refused audit_fix_audit_fix_used" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_audit_fix_used"
 check_eq "T9a: second fix: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# ... and by the run record alone, with the ledger gone
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+printf '{"run": "epic-555-b", "epic": 555, "at": %s}\n' "$(date +%s)" > "${SANDBOX}/runs/epic-555-b/audit-fix.json"
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+audit_fix epic-555-c
+check_contains "T9a: the run record counts without the ledger" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_audit_fix_used"
 # the founder's start resets it
 audit_history
 t9_rc=0
 t9_out=$(run_epic_keep 555 --item-id PVTI_other --person-start) || t9_rc=$?
 check_eq "T9a: the person's start exits 0" "$t9_rc" "0"
 check_contains "T9a: the person's start is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "person"'
-audit_history; audit_marker in
 sleep 1
-t9_rc=0
-t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$AB") || t9_rc=$?
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+audit_fix epic-555-c
 check_eq "T9a: after a person's start one --audit-fix goes again" "$t9_rc" "0"
+# fail closed: the record cannot be written -> no start
+audit_history; audit_marker in
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+chmod a-w "${SANDBOX}/runs/epic-555-b"
+audit_fix epic-555-b
+chmod u+w "${SANDBOX}/runs/epic-555-b"
+check_eq "T9a: an unwritable record exits 3" "$t9_rc" "3"
+check_contains "T9a: audit_fix_record_failed" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_record_failed"
+check_eq "T9a: no record: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 # the refusals
 for case_ in "out|orc-bot|$AB|audit_fix_not_in_scope" \
              "in|a-collaborator|$AB|audit_fix_not_audited" \
@@ -465,15 +489,13 @@ for case_ in "out|orc-bot|$AB|audit_fix_not_in_scope" \
   IFS='|' read -r sc who base want <<< "$case_"
   audit_history; audit_marker "$sc" "$who"
   rm -rf "${SANDBOX}/po-cache/audit-fix"
-  t9_rc=0
-  t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --audit-base "$base") || t9_rc=$?
+  audit_fix epic-555-b "$base"
   check_eq "T9a: ${want} exits 3" "$t9_rc" "3"
   check_contains "T9a: ${want}" "$t9_out" "DISPATCH_REFUSED:epic-555:${want}"
   check_eq "T9a: ${want}: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 done
 audit_history; audit_marker in
-t9_rc=0
-t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-a --audit-base "$AB") || t9_rc=$?
+audit_fix epic-555-a
 check_contains "T9a: a run that is not the last is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_not_last_run:epic-555-b"
 for args in "--audit-fix epic-555-b --audit-base $AB --person-start" "--audit-fix epic-555-b" \
             "--audit-fix epic-555-b --audit-base abc" "--audit-base $AB"; do

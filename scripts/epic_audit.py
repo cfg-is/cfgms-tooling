@@ -63,6 +63,18 @@ ledger_unreadable. Usage: AUDIT_FIX_REFUSED:usage (exit 2).
 
 The ledger: <AUDIT_FIX_DIR>/epic-<N>.jsonl, one JSON line per fix or person
 start ({kind, run, at}); AUDIT_FIX_DIR is set by po-act.sh (its cache dir).
+fix-record also writes `audit-fix.json` into the audited run's dir; fix-check
+counts the automatic fix runs since the last person's start in both and the
+larger count wins. fix-record runs before the launch and fails closed: when
+either record cannot be written the fix run does not start. A record for
+the run being checked does not count (a deferred launch is tried again; a
+launched fix run is the last run then, so not_last_run refuses).
+
+The context fetches origin main first (`git fetch origin
++refs/heads/main:refs/remotes/origin/main`); a failed fetch means a full
+audit. With AUDIT_CONTEXT_DIR set it records {run, mode, since} in
+<AUDIT_CONTEXT_DIR>/epic-<N>.json (the old record is removed first), and
+audit_close.py takes `--mode` from that record.
 
 Environment: AUDIT_CLOSE_REPO, AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR,
 AUDIT_FIX_DIR, CFGMS_AUDIT_POSTER.
@@ -84,6 +96,7 @@ sys.path.insert(0, str(HERE / "fsm"))
 
 import audit_close  # noqa: E402
 import runindex  # noqa: E402
+import safefs  # noqa: E402
 
 FULL_MARKER_RE = re.compile(
     r"<!-- cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)((?: [a-z]+=[A-Za-z0-9._-]+)*) -->")
@@ -272,8 +285,16 @@ def fence(nonce, what, text):
         nonce, what, text, "" if text.endswith("\n") else "\n", nonce, what)
 
 
+def fetch_main(repo_dir):
+    """True when origin main was fetched into origin/main."""
+    return git(repo_dir, "fetch", "--quiet", "--no-tags", "origin",
+               "+refs/heads/main:refs/remotes/origin/main")[0] == 0
+
+
 def audit_mode(found, repo_dir, scope_pats):
     """(mode, why, since, changed)."""
+    if not fetch_main(repo_dir):
+        return "full", "fetch_failed", None, None
     if not found:
         return "full", "no_previous_audit", None, None
     prev = found[-1]
@@ -328,6 +349,15 @@ def cmd_context(argv):
     found = markers(comments, login)
     prev = found[-1] if found else None
     body = str(issue.get("body") or "") if isinstance(issue, dict) else ""
+    record_dir = os.environ.get("AUDIT_CONTEXT_DIR") or ""
+    if record_dir:
+        try:
+            os.unlink(str(Path(record_dir) / ("epic-%d.json" % n)))
+        except FileNotFoundError:
+            pass
+        except OSError:
+            print("AUDIT_CONTEXT_FAILED:%d:record" % n)
+            return EXIT_FAILED
     mode, why, since, changed = audit_mode(found, repo_dir, files_in_scope(body))
 
     nonce = secrets.token_hex(8)
@@ -374,6 +404,14 @@ def cmd_context(argv):
     with os.fdopen(fd, "w") as fh:
         fh.write("".join(parts))
     os.replace(str(tmp), str(out))
+    if record_dir:
+        try:
+            Path(record_dir).mkdir(parents=True, exist_ok=True)
+            safefs.write_file(record_dir, "epic-%d.json" % n, json.dumps(
+                {"run": run_id, "mode": mode, "since": since, "at": time.time()}) + "\n")
+        except (OSError, ValueError):
+            print("AUDIT_CONTEXT_FAILED:%d:record" % n)
+            return EXIT_FAILED
     print("AUDIT_CONTEXT:%d:%s:run=%s:since=%s:prev=%s:verdicts=%d:done=%s:mode=%s:why=%s" % (
         n, out, run_id, since or "none", prev["run"] if prev else "none", len(verdicts),
         "yes" if done is not None else "no", mode, why or "-"))
@@ -431,26 +469,70 @@ def ledger(n):
     return out
 
 
+AUDIT_FIX_FILE = "audit-fix.json"
+
+
 def ledger_add(n, kind, run):
+    """Append to the ledger; for a fix, also write audit-fix.json into the
+    audited run's dir. Fails closed: exit 1 when either cannot be written."""
     p = ledger_path(n)
     if p is None:
         print("AUDIT_LEDGER_FAILED:%d:no_dir" % n)
         return EXIT_FAILED
-    p.parent.mkdir(parents=True, exist_ok=True)
-    fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
-    with os.fdopen(fd, "a") as fh:
-        fh.write(json.dumps({"kind": kind, "run": run, "at": time.time()}) + "\n")
+    at = time.time()
+    if kind == "fix":
+        row = runindex.describe(run)
+        if not row or not row.get("path"):
+            print("AUDIT_LEDGER_FAILED:%d:no_run" % n)
+            return EXIT_FAILED
+        try:
+            safefs.write_file(row["path"], AUDIT_FIX_FILE,
+                              json.dumps({"run": run, "epic": n, "at": at}) + "\n")
+        except (OSError, ValueError):
+            print("AUDIT_LEDGER_FAILED:%d:run_record" % n)
+            return EXIT_FAILED
+    try:
+        p.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "a") as fh:
+            fh.write(json.dumps({"kind": kind, "run": run, "at": at}) + "\n")
+    except OSError:
+        print("AUDIT_LEDGER_FAILED:%d:ledger" % n)
+        return EXIT_FAILED
     print("AUDIT_LEDGER:%d:%s:%s" % (n, kind, run or "-"))
     return 0
 
 
-def fix_used(runs, entries):
+def run_fix_records(runs):
+    """The audit-fix.json records in the run dirs ({run, at})."""
+    out = []
+    for r in runs:
+        if not r.get("path"):
+            continue
+        text = read_nofollow(Path(r["path"]) / AUDIT_FIX_FILE, 4096)
+        try:
+            data = json.loads(text) if text else None
+        except ValueError:
+            data = None
+        if isinstance(data, dict) and data.get("run") == r.get("run_id"):
+            out.append({"run": data["run"], "at": data.get("at")})
+    return out
+
+
+def fix_used(runs, entries, current):
     """True when an automatic fix run was started after the last person's
-    start (a person_start run, or a person entry)."""
+    start (a person_start run, or a person entry): the larger of the counts
+    in the ledger and in the run dirs. A record for `current` (the audited
+    run being checked) does not count."""
     person = [float(r.get("created") or 0) for r in runs if r.get("person_start")]
     person += [float(e.get("at") or 0) for e in entries if e.get("kind") == "person"]
     last_person = max(person) if person else 0.0
-    return any(e.get("kind") == "fix" and float(e.get("at") or 0) > last_person for e in entries)
+
+    def count(recs):
+        return len({e.get("run") for e in recs if e.get("run") != current
+                    and float(e.get("at") or 0) > last_person})
+    ledger_count = count([e for e in entries if e.get("kind") == "fix"])
+    return max(ledger_count, count(run_fix_records(runs))) >= 1
 
 
 # --- fix-check -------------------------------------------------------------------
@@ -491,7 +573,7 @@ def cmd_fix_check(argv):
     entries = ledger(n)
     if entries is None:
         return refused("ledger_unreadable")
-    if fix_used(runs, entries):
+    if fix_used(runs, entries, run_id):
         return refused("audit_fix_used")
     try:
         login = poster_login()

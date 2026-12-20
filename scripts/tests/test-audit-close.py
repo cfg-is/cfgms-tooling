@@ -172,7 +172,7 @@ BLOCK_TEXT = ("Epic audit of owner run %s: INCOMPLETE. No new owner run starts u
 
 
 def marker(verdict, run=RUN):
-    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s -->" % (run, verdict)
+    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s mode=full -->" % (run, verdict)
 
 
 def write_run(base, run_id, epic, transitions, done=True, age=10000):
@@ -832,7 +832,7 @@ class AuditClose(unittest.TestCase):
         self.assertNotIn("until the founder decides", block)
         self.assertNotIn("Escalated to founder", block)
         self.assertTrue(mark.startswith(
-            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=in base=%s -->\n" % (RUN, BASE)),
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=in base=%s mode=full -->\n" % (RUN, BASE)),
             mark)
         # a repeat call finds its own block comment and marker
         self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(),
@@ -847,21 +847,46 @@ class AuditClose(unittest.TestCase):
         block, mark = self.comments()
         self.assertIn(BLOCK_TEXT, block)
         self.assertTrue(mark.startswith(
-            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=out -->\n" % RUN), mark)
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=out mode=full -->\n" % RUN), mark)
 
     def test_complete_records_the_base(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world(issues={"7": {"state": "closed"}})
         self.audit("7", "--verdict", "COMPLETE", "--base", BASE)
         self.assertEqual(self.comments(), [
-            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s -->" % (RUN, BASE)])
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (RUN, BASE)])
+
+    def context_record(self, run, mode):
+        d = self.root / "cache" / "audit-context"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "epic-7.json").write_text(json.dumps({"run": run, "mode": mode, "since": BASE}))
 
     def test_mode_is_written_into_the_marker(self):
         write_run(self.runs, RUN, 7, REPORT)
+        self.context_record(RUN, "incremental")
         self.world(issues={"7": {"state": "closed"}})
         self.audit("7", "--verdict", "COMPLETE", "--base", BASE, "--mode", "incremental")
         self.assertEqual(self.comments(), [
             "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=incremental -->" % (RUN, BASE)])
+
+    def test_mode_comes_from_the_context_record(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "closed"}})
+        # no record: full; a declared incremental mode is refused
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
+        # a record for another run: full
+        self.context_record("epic-7-20261201T000000Z-000001", "incremental")
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
+        # the run's record says incremental: full is refused, no --mode takes it
+        self.context_record(RUN, "incremental")
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:incremental"])
+        self.assertEqual(self.comments(), [])
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.comments(), [
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE mode=incremental -->" % RUN])
 
     def test_another_scope_for_the_same_run_posts_a_newer_marker(self):
         write_run(self.runs, RUN, 7, REPORT)

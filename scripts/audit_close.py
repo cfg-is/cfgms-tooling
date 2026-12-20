@@ -43,6 +43,10 @@ audit checks what changed since it (epic_audit.py context). --mode: whether
 this audit was incremental; epic_audit.py makes the audit after two
 incremental ones in a row a full one. The marker:
   <!-- cfgms-owner-epic-audit run=<id> verdict=<V>[ scope=in|out][ base=<sha>][ mode=<m>] -->
+With AUDIT_CONTEXT_DIR set (po-act.sh sets it), the mode comes from the
+record epic_audit.py context wrote for this run (<dir>/epic-<N>.json); no
+record, or one for another run, means full. A --mode that disagrees is
+refused (`mode_mismatch:<recorded>`); without --mode the recorded one is used.
 A marker with a repeated key counts as no marker. For one run the newest
 marker wins: a call whose verdict and scope differ from the newest marker
 of the run posts a new marker (and block comment) after it.
@@ -434,6 +438,33 @@ def newest_marker(bodies, run_id):
     return newest
 
 
+def context_mode(n, run_id, mode):
+    """The audit mode: the one audit-context recorded for `run_id`."""
+    d = os.environ.get("AUDIT_CONTEXT_DIR") or ""
+    if not d:
+        return mode
+    recorded = "full"
+    try:
+        fd = os.open(os.path.join(d, "epic-%d.json" % n), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        fd = None
+    except OSError:
+        refuse(n, "context_record_unreadable")
+    if fd is not None:
+        with os.fdopen(fd) as fh:
+            try:
+                rec = json.loads(fh.read(4096))
+            except ValueError:
+                rec = None
+        if not isinstance(rec, dict):
+            refuse(n, "context_record_unreadable")
+        if rec.get("run") == run_id and rec.get("mode") in MODES:
+            recorded = rec["mode"]
+    if mode is not None and mode != recorded:
+        refuse(n, "mode_mismatch:%s" % recorded)
+    return recorded
+
+
 def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None):
     run_id = run_row["run_id"]
     changed = False
@@ -519,6 +550,7 @@ def main(argv):
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]
     run_row = find_run(n, helper, expect)
+    mode = context_mode(n, run_row["run_id"], mode)
     try:
         close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode)
     except StepFailed as exc:
