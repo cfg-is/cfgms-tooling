@@ -75,6 +75,8 @@ _PKG_DONE_RE = re.compile(r"^(ok|\?) +\t\S")
 _SHARD_START_RE = re.compile(r"^\s*Compiling the features/controller/api test binary once")
 _SHARD_EXIT_RE = re.compile(r"^❌ shard \d+: the features/controller/api test binary exited (\d+)")
 _SHARD_NOSTATUS_RE = re.compile(r"^❌ shard \d+: no readable exit status")
+#: The last line of a test binary run whose tests all passed.
+_BINARY_PASS_RE = re.compile(r"^PASS$")
 #: A make recipe whose shell was killed (no Go result line follows).
 _MAKE_KILLED_RE = re.compile(r"^make(\[\d+\])?: \*\*\* .*(\] Killed|Error 137)$")
 
@@ -100,14 +102,16 @@ SKIP_GO_RACE_ENV = "CFGMS_VALIDATOR_SKIP_GO_RACE"
 # runs Go. Every path that is not on the allowlist runs Go. A Go test that
 # starts reading an allowlisted path must take it off the list here; until
 # then the merge queue, which runs every group, finds it.
-#: Top-level trees with no Go input: CI workflows (the merge queue runs them),
+#: Top-level trees with no Go input: GitHub metadata (minus the workflows),
 #: the web source (Go embeds only web/dist, built after the Go groups) and the
-#: agent configuration (minus `_NON_GO_EXCEPT`).
+#: agent configuration (minus `_NON_GO_EXCEPT`). Go tests that walk the
+#: repository read only *.go files (checked on develop).
 _NON_GO_TREES = (".github/", "web/", ".claude/")
 #: Paths under `_NON_GO_TREES` that Go embeds or reads, or that are not plain
-#: files: the embedded web build, the agent definitions a Go test reads, and
-#: the tooling submodule pointer.
-_NON_GO_EXCEPT = ("web/dist/", ".claude/agents/", ".claude/tooling/")
+#: files: the workflows (Go tests check workflow wiring against the
+#: Makefile), the embedded web build, the agent definitions a Go test reads
+#: (scripts/complexity/wiring_test.go) and the tooling submodule pointer.
+_NON_GO_EXCEPT = (".github/workflows/", "web/dist/", ".claude/agents/", ".claude/tooling/")
 _NON_GO_EXACT_EXCEPT = (".claude/tooling",)
 #: Image files anywhere outside the excepted trees and test fixture trees.
 _IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp")
@@ -532,8 +536,10 @@ def killed_without_failure(text):
       - a go test `FAIL\\t<pkg>` line, by a kill/timeout line (`_KILL_RE`)
         in that package's output (since the previous package result line);
       - an api.test shard that exited non-zero, by exit 137 (SIGKILL) or a
-        kill/timeout line in the shard output printed before it; a shard
-        with no readable exit status is explained by itself;
+        kill/timeout line in the shard output printed before it (after the
+        previous shard status line or `PASS` line, so one shard's kill line
+        never explains another shard); a shard with no readable exit status
+        is explained by itself;
       - a make recipe that was `Killed` or ended with `Error 137`.
     A run with no such failure line at all (a lint or build-script error)
     is False: the kill lines then belong to passing output."""
@@ -562,7 +568,9 @@ def killed_without_failure(text):
         if _SHARD_NOSTATUS_RE.match(ln) or _MAKE_KILLED_RE.match(ln):
             failures += 1
             continue
-        if _SHARD_START_RE.match(ln):
+        if _SHARD_START_RE.match(ln) or _BINARY_PASS_RE.match(ln):
+            # a new shard section, or the end of a passing api.test run: a
+            # kill line before it explains no later shard
             shard_marker = False
             continue
         if _KILL_RE.search(ln):
@@ -572,9 +580,10 @@ def killed_without_failure(text):
 
 def non_go_path(path):
     """True when `path` is on the non-Go allowlist (see `_NON_GO_TREES`):
-    under .github/, web/ (not web/dist/) or .claude/ (not .claude/agents/,
-    not the .claude/tooling submodule), or an image file outside test
-    fixture directories. A `*.go` file is never on it."""
+    under .github/ (not .github/workflows/), web/ (not web/dist/) or
+    .claude/ (not .claude/agents/, not the .claude/tooling submodule), or an
+    image file outside test fixture directories. A `*.go` file is never on
+    it."""
     if path.endswith(".go"):
         return False
     if path in _NON_GO_EXACT_EXCEPT or path.startswith(_NON_GO_EXCEPT):

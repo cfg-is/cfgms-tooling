@@ -209,6 +209,20 @@ class TestEpicRun(EpicRunCase):
         self.assertEqual(self.status(1)["round"], 2)        # the owner's new round
         self.assertEqual(self.status(1)["state"], "MERGED")
 
+    def test_an_oom_kill_then_a_docker_error_on_the_same_head_still_ends_the_run(self):
+        # only two kills in a row go back to the owner; a docker error on the
+        # retry keeps today's behaviour
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 125], "validate_logs": [self.OOM_LOG]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual([(r["verdict"], r.get("infra_kind")) for r in self.recs("validate")],
+                         [("infra_error", "killed"), ("infra_error", "docker")])
+        self.assertEqual(self.status(1)["state"], "FAILED")
+
     def test_a_docker_error_repeated_on_the_same_head_still_ends_the_run(self):
         self.f.plan({"owner": [
             [write("src/hello.go", "package src\n"), submit(1)],

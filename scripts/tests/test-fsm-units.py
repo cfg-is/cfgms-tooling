@@ -541,6 +541,11 @@ class TestValidatorAndAgentArgv(RepoCase):
              "panic: boom", "FAIL\tgithub.com/x/d\t0.2s"],
             # a build error
             ["# github.com/x/a", "a.go:3:1: syntax error", "FAIL\tgithub.com/x/a [build failed]"],
+            # shard 0 passed with a kill line in its output; shard 1 panicked
+            ["  Compiling the features/controller/api test binary once...",
+             "    stop_test.go:9: child exited: signal: killed", "PASS",
+             "panic: boom", "goroutine 1 [running]:",
+             "❌ shard 1: the features/controller/api test binary exited 2"],
             # a shard exited 1 with no kill and no timeout
             ["  Compiling the features/controller/api test binary once...", "FAIL",
              "❌ shard 3: the features/controller/api test binary exited 1"],
@@ -559,7 +564,8 @@ class TestValidatorAndAgentArgv(RepoCase):
     def test_skip_go_race_only_when_every_path_is_on_the_allowlist(self):
         cases = {
             # on the allowlist: nothing Go builds, embeds or reads in a test
-            ".github/workflows/ci.yml": True,
+            ".github/ISSUE_TEMPLATE/bug.md": True,
+            ".github/dependabot.yml": True,
             "web/src/app.ts": True,
             "web/package.json": True,
             ".claude/commands/orc.md": True,
@@ -568,6 +574,7 @@ class TestValidatorAndAgentArgv(RepoCase):
             "docs/img/flow.svg": True,
             # off the allowlist: Go runs
             "src/new.go": False,
+            ".github/workflows/test-suite.yml": False,   # Go tests check workflow wiring
             "web/embed.go": False,
             "web/dist/index.html": False,          # //go:embed all:dist
             ".claude/agents/reviewer.md": False,   # scripts/complexity/wiring_test.go reads one

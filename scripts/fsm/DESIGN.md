@@ -294,7 +294,7 @@ A slice gets `CFGMS_VALIDATOR_SKIP_GO_RACE=1`, which the entrypoint passes to
 `make`, only when every path its tree changes against its base is on the
 non-Go allowlist (`validator.skip_go_race`, `validator.non_go_path`):
 
-- `.github/**` (the merge queue runs the workflows);
+- `.github/**` except `.github/workflows/**` (a workflow change runs Go);
 - `web/**` except `web/dist/**` (Go embeds only the built `web/dist`);
 - `.claude/**` except `.claude/agents/**` (a Go test reads an agent
   definition) and the `.claude/tooling` submodule pointer;
@@ -304,7 +304,8 @@ non-Go allowlist (`validator.skip_go_race`, `validator.non_go_path`):
 A `*.go` file is never on it. `*.md`, `docs/**`, `CLAUDE.md`, `Makefile`,
 `*.yaml`, `*.sql`, `*.ps1`, `scripts/**`, `build/**`, `examples/**` and
 `test/**` are not, because cfgms Go code embeds them (`//go:embed`) or its
-tests read them. Any path off the list runs the groups, and so do an empty
+tests read them. Go tests that walk the whole repository read only `*.go`
+files. Any path off the list runs the groups, and so do an empty
 diff and a diff that cannot be read. The Go `-race` groups are skipped only once the
 cfgms Makefile reads that variable; until then it changes nothing.
 Merge-queue CI always runs every group. The recipe of
