@@ -164,11 +164,10 @@ class TestWipPush(EpicRunCase):
         self.assertIn("push_failed", results, self.wip_notes())
         self.assertNotIn("pushed", results)
 
-    def test_a_delivered_epic_deletes_every_wip_branch(self):
-        # an earlier run's WIP and an earlier run's own branch; the epic is delivered now
+    def test_report_keeps_the_wip_branches(self):
+        """REPORT is not the epic's close: an INCOMPLETE audit can send a
+        follow-up run, which needs the branches."""
         self.f.commit_on(WIP, {"src/old.go": "package src\n// old\n"})
-        self.f.commit_on(f"{WIP}-epic-900-old", {"src/older.go": "package src\n"})
-        self.f.commit_on("feature/epic-901-wip", {"src/x.go": "package src\n"})
         self.f.plan({"owner": [
             [write("src/hello.go", "package src\n// hello\n"), submit(1)],
             [DONE],
@@ -181,12 +180,8 @@ class TestWipPush(EpicRunCase):
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.f.path_states(self.run_dir.name)[-1][-1], "REPORT")
-        left = git(self.f.remote, "for-each-ref", "--format=%(refname)", "refs/heads/feature/")
-        self.assertNotIn("epic-900-wip", left)
-        self.assertIn("refs/heads/feature/epic-901-wip", left)   # another epic's: kept
-        deleted = [r["wip_deleted"] for r in self.recs("note") if "wip_deleted" in r]
-        self.assertEqual({d["result"] for d in deleted}, {"deleted"}, deleted)
-        self.assertEqual(len(deleted), 3, deleted)      # shared, old run's, this run's own
+        self.assertTrue(self.f.remote_head(WIP))
+        self.assertTrue(self.f.remote_head(f"{WIP}-{self.run_dir.name}"))
 
     def test_a_failed_run_keeps_its_wip_branch(self):
         self.f.plan({"owner": [[write("src/a.go", "package src\n"), BLOCKED]]})
@@ -239,6 +234,65 @@ class TestWipPush(EpicRunCase):
         self.assertEqual([[h["branch"] for h in f] for f in found], [[WIP, own]], found)
         texts = [t["text"] for t in self.turns()[before:]]
         self.assertTrue(any(WIP in x and own in x for x in texts), texts)
+
+    def assert_kept(self, files, ops, kept):
+        """An earlier run's tip (`files` on the base) is kept when this run's
+        workspace, changed by `ops`, does not carry it; the run pushes to a
+        branch of its own."""
+        earlier = self.f.commit_on(WIP, files, message="WIP of an earlier run")
+        self.f.plan({"owner": [ops + [BLOCKED]]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)                      # owner_blocked
+        self.assertEqual(self.f.remote_head(WIP), earlier)
+        pushed = [n for n in self.wip_notes() if n["result"] == "pushed"]
+        self.assertEqual([n["branch"] for n in pushed], [f"{WIP}-{self.run_dir.name}"],
+                         self.wip_notes())
+        self.assertEqual(pushed[0]["kept_files"], kept)
+        return earlier
+
+    def test_an_earlier_edit_of_an_existing_file_is_kept(self):
+        earlier = self.assert_kept({"src/util.go": self.UTIL1},
+                                   [write("src/a.go", "package src\n")], ["src/util.go"])
+        self.assertIn("develop moved", self.f.remote_show(earlier, "src/util.go"))
+
+    def test_an_earlier_delete_of_an_existing_file_is_kept(self):
+        s = self.f.seed
+        git(s, "fetch", "-q", "origin")
+        git(s, "checkout", "-q", "-B", WIP, "origin/develop")
+        git(s, "rm", "-q", "src/app.go")
+        git(s, "commit", "-qm", "WIP of an earlier run")
+        git(s, "push", "-q", "origin", f"{WIP}:{WIP}")
+        earlier = git(s, "rev-parse", "HEAD")
+        self.f.plan({"owner": [[write("src/a.go", "package src\n"), BLOCKED]]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)                      # owner_blocked
+        self.assertEqual(self.f.remote_head(WIP), earlier)
+        pushed = [n for n in self.wip_notes() if n["result"] == "pushed"]
+        self.assertEqual([(n["branch"], n["kept_files"]) for n in pushed],
+                         [(f"{WIP}-{self.run_dir.name}", ["src/app.go"])], self.wip_notes())
+
+    def test_this_runs_own_change_to_the_same_file_is_no_loss(self):
+        """The earlier run edited src/util.go; this run edits it in its own
+        way. That is this run's work: the shared branch moves on."""
+        earlier = self.f.commit_on(WIP, {"src/util.go": self.UTIL1})
+        self.f.plan({"owner": [[write("src/util.go", self.U_MINE), BLOCKED]]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)                      # owner_blocked
+        head = self.f.remote_head(WIP)
+        self.assertEqual(git(self.f.remote, "rev-parse", f"{head}^"), earlier)
+        pushed = [n for n in self.wip_notes() if n["result"] == "pushed"]
+        self.assertEqual([n["branch"] for n in pushed], [WIP], self.wip_notes())
+
+    def test_wip_branch_names(self):
+        rid = "epic-900-20261220T131346Z-8eaf1c"
+        self.assertTrue(epic.is_wip_branch(900, WIP))
+        self.assertTrue(epic.is_wip_branch(900, epic.run_wip_branch(900, rid)))
+        for name in (f"{WIP}-notes", f"{WIP}-epic-900-old", f"{WIP}-epic-901-20261220T131346Z-8eaf1c",
+                     f"{WIP}-{rid}x", f"{WIP}/x", "feature/epic-9000-wip", "feature/epic-90-wip"):
+            self.assertFalse(epic.is_wip_branch(900, name), name)
 
     def test_this_runs_own_tip_is_replaced_by_its_next_turn(self):
         """A file the owner removes in a later turn of the same run does not

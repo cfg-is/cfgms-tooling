@@ -112,13 +112,6 @@ class Remote:
         args += [self.url, f"{sha}:{ref}"]
         self.repo.git(*args, extra_env=self._env(), config=self._cfg(), timeout=1800)
 
-    def delete(self, branch, expect):
-        """Delete `branch` only while its head is `expect` (a lease): a
-        branch that someone moved since it was read is left alone."""
-        ref = f"refs/heads/{branch}"
-        self.repo.git("push", "-q", "--no-verify", f"--force-with-lease={ref}:{expect}",
-                      self.url, f":{ref}", extra_env=self._env(), config=self._cfg(), timeout=300)
-
 
 def commit_message(subject, issue=None, run_id="", coauthor=None):
     lines = [subject, ""]

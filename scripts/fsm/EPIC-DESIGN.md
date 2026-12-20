@@ -1332,9 +1332,11 @@ owner that wants to leak.
   copy of one in canon or memory. The snapshot is measured against the
   base tip the run knows now, else the one the workspace was made from.
 - **Which branch:** the shared `feature/epic-<N>-wip`, unless its head is
-  an earlier run's commit with a file (added or changed against the base)
-  that this run's snapshot does not have at all. Pushing over it would hide
-  that file from the next run, so the run then pushes to
+  an earlier run's commit with a change (an add, an edit or a delete
+  against the base) that this run's snapshot does not carry: the snapshot
+  has the base version of that path (for an add or an edit, also no file).
+  Pushing over it would hide that change from the next run, so the run
+  then pushes to
   `feature/epic-<N>-wip-<run id>` instead, for the rest of the run (the
   first commit there has the kept head as its parent), and the `wip_push`
   note names the kept branch and files. A file the owner removes in a later
@@ -1346,10 +1348,10 @@ owner that wants to leak.
   lease is lost pushes nothing.
 - **The next run** is told at PREPARE: one owner event in the first turn
   names every WIP branch of the epic and its commit, and says to fetch
-  them. No pull request is opened for them. When a run reaches REPORT (the
-  epic is delivered), the supervisor deletes every `feature/epic-<N>-wip*`
-  branch of the epic, each with a lease on the head it just read (one
-  `wip_deleted` note each); a FAILED run keeps them. The snapshot and the
+  them. No pull request is opened for them. The branches stay after every
+  run, REPORT included: an INCOMPLETE epic audit leads to a follow-up run
+  that needs them. Deleting them belongs to the epic's close (`po-act.sh
+  audit-close <N> --verdict COMPLETE`); not built **[P]**. The snapshot and the
   push run on the supervisor's loop, as a submit's snapshot does: the loop
   does nothing else meanwhile. Tested with the fake owner
   (`test-fsm-epic-wip.py`); not run on GitHub yet.

@@ -44,8 +44,9 @@ wait while the old process still runs.
 Work in progress: at the end of each owner turn, and when the run ends
 FAILED, the workspace is snapshot and pushed to feature/epic-<N>-wip, never
 forced (push_wip). A later run of the epic is told where it is
-(deliver_wip_note). No pull request is opened for it. A run that reaches
-REPORT deletes every WIP branch of the epic (delete_wip); a FAILED run keeps them.
+(deliver_wip_note). No pull request is opened for it. The branches stay
+after the run (REPORT included): they are for the epic's next run until the
+epic is closed.
 
 Not in this module: the owner's read-only GitHub token, ledger and board
 records.
@@ -208,9 +209,12 @@ def run_wip_branch(epic, run_id):
 
 
 def is_wip_branch(epic, name):
-    """True for wip_branch(epic) and every run_wip_branch of the epic."""
-    return bool(re.fullmatch(re.escape(wip_branch(epic)) + r"(-[A-Za-z0-9][A-Za-z0-9._-]*)?",
-                             name or ""))
+    """True for wip_branch(epic) and for run_wip_branch(epic, <run id>) where
+    the run id has the exact shape of state.new_run_id for this epic's key
+    (`epic-<N>-<YYYYMMDD>T<HHMMSS>Z-<6 hex>`). A person's branch such as
+    `feature/epic-<N>-wip-notes` is not one."""
+    run_id = rf"epic-{int(epic)}-[0-9]{{8}}T[0-9]{{6}}Z-[0-9a-f]{{6}}"
+    return bool(re.fullmatch(re.escape(wip_branch(epic)) + rf"(-{run_id})?", name or ""))
 
 
 #: The first words of the owner event that names an earlier run's work in
@@ -2330,32 +2334,6 @@ class EpicSupervisor(sup.Supervisor):
                      f"{' ' + result['sha'][:12] if result.get('sha') else ''}"
                      f"{' ' + result['error'] if result.get('error') else ''}")
 
-    def delete_wip(self):
-        """REPORT (the owner's done.md is accepted: every slice ended, one at
-        least merged): the epic is delivered, so every WIP branch of the epic
-        (wip_heads) is deleted on GitHub. A run that ends FAILED keeps them
-        for the next run. Each delete holds a lease on the head just read, so
-        a branch moved in between stays. A failure is a note. Never raises."""
-        if self.lease_lost:
-            return
-        results = []
-        try:
-            heads = self.wip_heads()
-        except Exception as exc:
-            heads = []
-            results.append({"result": "error", "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
-        for branch, sha in heads:
-            try:
-                self.remote.delete(branch, sha)
-                results.append({"result": "deleted", "branch": branch, "sha": sha})
-            except Exception as exc:
-                results.append({"result": "error", "branch": branch,
-                                "error": f"{type(exc).__name__}: {str(exc)[:300]}"})
-        for r in results:
-            self.run.append("note", wip_deleted=r)
-            self.log(f"work-in-progress branch {r.get('branch', '')}: {r['result']}"
-                     f"{' ' + r['error'] if r.get('error') else ''}")
-
     def _wip_pushed_by_run(self):
         """{sha: branch} of the WIP commits this run pushed (its notes)."""
         out = {}
@@ -2379,15 +2357,28 @@ class EpicSupervisor(sup.Supervisor):
             raise RuntimeError("the branch head was not fetched")
         return current
 
+    def _blob_at(self, tree, path):
+        """The object id at `path` in `tree`, or None when it has none."""
+        out = self.repo.git("rev-parse", "--verify", "--quiet", f"{tree}:{path}", check=False)
+        if out.returncode != 0:
+            return None
+        return out.stdout.decode().strip() or None
+
     def _wip_lost(self, base_tree, tip, tree):
-        """The paths that `tip` adds or changes against `base_tree` and that
-        `tree` does not have at all: what a push of `tree` over `tip` would
-        hide from the next run."""
+        """What a push of `tree` over `tip` would hide from the next run: each
+        path that `tip` changed against `base_tree` (an add, an edit or a
+        delete) where `tree` still has the base version: the same blob as
+        the base, or, for a path that `tip` added or edited, no file at all.
+        A path that `tree` changed in its own way is this run's work, not a
+        loss. A gitlink (.claude/tooling) is not work of the owner: a WIP
+        snapshot never changes one (snapshot.filter_entries refuses it)."""
         lost = []
         for e in snapshot.diff_entries(self.repo, base_tree, self.repo.tree_of(tip)):
-            if e.status == "D":
+            if "160000" in (e.old_mode, e.new_mode):
                 continue
-            if self.repo.git("cat-file", "-e", f"{tree}:{e.path}", check=False).returncode != 0:
+            base_blob = None if e.status == "A" else e.old_sha
+            now = self._blob_at(tree, e.path)
+            if now == base_blob or (now is None and e.status != "D"):
                 lost.append(e.path)
         return lost
 
@@ -2615,7 +2606,12 @@ class EpicSupervisor(sup.Supervisor):
         return done
 
     def fin_report(self):
-        self.delete_wip()
+        # The WIP branches stay: REPORT is not the end of the epic. The epic
+        # audit can find it INCOMPLETE and a follow-up run then needs them.
+        # The epic is closed by `po-act.sh audit-close <N> --verdict COMPLETE`
+        # (scripts/audit_close.py), outside the supervisor.
+        # TODO: delete every feature/epic-<N>-wip* branch there (wip_heads
+        # names them; is_wip_branch is the match rule).
         self._keep_claim("done.md")
         self.file_followups()
         merged = sorted(s.number for s in self.book.slices.values() if s.state == S.MERGED)
