@@ -210,6 +210,45 @@ class TestClassifier(unittest.TestCase):
                               f"      - uses: actions/checkout@{SHA_B}")
         self.assertIn("comment", why)
 
+    def why(self, old, new):
+        return W.classify_pair(old, new) or ""
+
+    def test_a_version_key_downgrade_is_refused(self):
+        self.assertIn("lower", self.why("  GO_VERSION: 1.27.5", "  GO_VERSION: 1.27.4"))
+        self.assertIn("lower", self.why("  NODE_VERSION: 22", "  NODE_VERSION: 20"))
+        self.assertIsNone(W.classify_pair("  GO_VERSION: 1.27.5", "  GO_VERSION: 1.27.6"))
+
+    def test_an_image_tag_downgrade_is_refused_with_and_without_a_digest(self):
+        self.assertIn("lower", self.why("    image: alpine:3.20", "    image: alpine:3.19"))
+        self.assertIn("lower", self.why(f"    image: postgres:16.3@sha256:{D1}",
+                                        f"    image: postgres:16.2@sha256:{D2}"))
+        self.assertIsNone(W.classify_pair(f"    image: postgres:16.2@sha256:{D1}",
+                                          f"    image: postgres:16.3@sha256:{D2}"))
+
+    def test_a_pair_that_does_not_compare_is_refused(self):
+        self.assertIn("do not compare", self.why("      tag: v1", "      tag: v1-rc.evil"))
+        self.assertIn("do not compare", self.why("      container: node:20-bookworm",
+                                                 "      container: node:22-bullseye"))
+
+    def test_an_unknown_docker_option_before_the_image_is_refused(self):
+        self.assertIn("not a pin line", self.why("        run: docker run --unknown x img:1.0",
+                                                 "        run: docker run --unknown x img:1.1"))
+        self.assertIn("not a pin line", self.why("        run: docker run --unknown=x img:1.0",
+                                                 "        run: docker run --unknown=x img:1.1"))
+
+    def test_dash_a_takes_a_value_for_run(self):
+        self.assertIsNone(W.classify_pair("        run: docker run -a stdout img:1.0",
+                                          "        run: docker run -a stdout img:1.1"))
+        # `img:1.0` after `-a` is the option's value, not the image
+        self.assertIn("not a pin line", self.why("        run: docker run -a img:1.0 other:1.0",
+                                                 "        run: docker run -a img:1.1 other:1.0"))
+
+    def test_echo_docker_run_is_not_an_image_position(self):
+        self.assertIn("not a pin line", self.why("        run: echo docker run img:1.0",
+                                                 "        run: echo docker run img:1.1"))
+        self.assertIsNone(W.classify_pair("        run: make a && docker run img:1.0",
+                                          "        run: make a && docker run img:1.1"))
+
     def test_versions_are_ascii(self):
         self.assertFalse(W.is_version("1.\u0662\u0662"))
         self.assertFalse(W.is_version("v\u0665"))
