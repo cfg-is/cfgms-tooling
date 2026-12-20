@@ -2449,14 +2449,17 @@ class EpicSupervisor(sup.Supervisor):
             if not wip_blocking(snap.violations):
                 break
         blocking = wip_blocking(snap.violations)
+        # whatever the allowlist: never a workflow file on a pushed branch. A
+        # CI file that is not pin-only (workflow_pins) is a violation rather
+        # than an entry, so both are checked and named the same way.
+        refused = sorted({v.path for v in blocking if v.path.startswith(WIP_REFUSED_PREFIXES)}
+                         | {e.path for e in snap.entries if e.path.startswith(WIP_REFUSED_PREFIXES)})
+        if refused:
+            return {"result": "refused", "github": refused[:20]}
         if blocking:
             return {"result": "refused", "violations": [v.path for v in blocking][:20]}
         if not snap.entries:
             return {"result": "no_change"}
-        refused = [e.path for e in snap.entries if e.path.startswith(WIP_REFUSED_PREFIXES)]
-        if refused:
-            # whatever the allowlist: never a workflow file on a pushed branch
-            return {"result": "refused", "github": refused[:20]}
         base_tree = self.repo.tree_of(base)
         findings = self.scanner().scan_candidate(self.repo, base_tree, snap.tree, snap.entries,
                                                  scan_dir=self.run.p("scan"))
