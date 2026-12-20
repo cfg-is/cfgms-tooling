@@ -290,6 +290,41 @@ exit 137 or no status: the 4 GiB OOM killer) or a Go test timeout
 (`validator.killed_without_failure`). A real hang in the candidate is then
 found in the merge queue.
 
+A `fail` whose every failure is a `--- FAIL` test (`validator.failing_tests`:
+no kill, timeout, race, panic, `fatal error:`, build or lint failure, and
+nothing between the last package result and make's own trailing error
+lines) is matched on (package, top-level test), the package taken from the
+`FAIL\t<pkg>` line (module prefix stripped; an api.test shard failure is
+`features/controller/api`). Each pair must be named in an open cfgms issue
+that carries both the `flaky` and `internal` labels, whose latest `flaky`
+labelled event was made by the trusted identity (the login the audit marker
+posts as: `CFGMS_AUDIT_POSTER`, else `gh api user`; `epic_audit.poster_login`),
+and whose title nobody else renamed after it (`validator.flake_tests`). The
+names are the title's tests under its scope when the scope is a package
+(`pkg/x: TestA flakes`), and `Flaky test: <package> <TestName>` body lines
+when every body edit after the label was by the trusted identity. A name
+without a package never matches. Such a run runs once more with the same
+argv: the PR validator first renews its lease `val-<target>` for a full
+TTL and marks its owner record `renewed_epoch` (`prvalidate.renew_for_rerun`;
+not renewed: the first `fail` stands), then the host capacity lock and the
+`review` capacity gate must admit it (`validator.capacity_rerun_gate`, at
+most `CFGMS_VALIDATOR_RERUN_GATE_WAIT_SECS`, default 600; not admitted: the
+first `fail` stands). The rerun is the whole `make test-agent-complete`,
+since make stopped at the failing recipe and the stages after it never ran
+(the kept Go test cache answers the packages that passed). A passing rerun
+is `pass`, with a note that names the flake issues. A rerun whose failures
+are again only known flakes stays `fail`; the log tail starts and ends with
+a note that names each such test and its issues, so the owner's
+`validate.log` shows it. The tests that failed both times go to
+`<validator home>/flakes/repeats.jsonl` as `{package, test, issues}`; the
+preflight reads that file (bounded, bad lines skipped) into
+`flake_quarantine_candidates` (package, test, issues, count, last run) for
+orc to hand to techlead. Any other rerun failure is a plain `fail`; an
+infra_error rerun keeps the first `fail`. The flake list (one GraphQL read:
+labels, the newest 100 label and rename events, body edit authors) is read
+with the supervisor's `gh` only after a failed run; when it, the timeline
+or the trusted login cannot be read, nothing is rerun.
+
 A slice gets `CFGMS_VALIDATOR_SKIP_GO_RACE=1`, which the entrypoint passes to
 `make`, only when every path its tree changes against its base is on the
 non-Go allowlist (`validator.skip_go_race`, `validator.non_go_path`):

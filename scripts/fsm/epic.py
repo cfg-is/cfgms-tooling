@@ -1508,11 +1508,13 @@ class EpicSupervisor(sup.Supervisor):
         timeout = int(self.params.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN))
         job = {"slice": n, "round": rnd, "base": base, "tree": tree, "develop": develop,
                "seq": seq, "name": name, "vdir": vdir, "result": None, "image": image}
+        # the open flake issues, read only if the run fails (validator flake rerun)
+        flakes = getattr(getattr(self.svc, "gh", None), "open_flake_issues", None)
 
         def work():
             try:
                 job["result"] = validator.run_validator(self.svc.docker, argv, name, timeout, log_path,
-                                                        on_started=lock.release)
+                                                        on_started=lock.release, flakes=flakes)
             except Exception as exc:       # never leave the loop waiting for a dead thread
                 job["result"] = {"verdict": "infra_error", "exit_code": None, "timed_out": False,
                                  "duration_seconds": 0, "log_tail": f"{type(exc).__name__}: {exc}"}

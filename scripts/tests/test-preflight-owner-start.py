@@ -127,6 +127,26 @@ class OwnerStart(unittest.TestCase):
         self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
                          [(7, "start", "ready"), (8, "hold", "owner_limit"), (9, "hold", "owner_limit")])
 
+    def test_a_flake_issue_gets_the_place_before_a_lower_numbered_epic(self):
+        epics = [_epic(7), _epic(8), dict(_epic(9), flaky=True)]
+        recs = self.pf.compute_owner_start_recommendations(
+            epics, _board(ready=[7, 8, 9]), self.rows(), [], limit=1)
+        self.assertEqual([(r["number"], r["action"], r["reason"], r.get("flaky")) for r in recs],
+                         [(9, "start", "ready", True), (7, "hold", "owner_limit", None),
+                          (8, "hold", "owner_limit", None)])
+
+    def test_the_flaky_label_is_read_from_the_epic_query_and_the_issue(self):
+        self.assertTrue(self.pf.has_flaky_label({"nodes": [{"name": "epic"}, {"name": "flaky"}]}))
+        self.assertTrue(self.pf.has_flaky_label(["Flaky"]))
+        self.assertFalse(self.pf.has_flaky_label({"nodes": [{"name": "flake"}]}))
+        self.assertFalse(self.pf.has_flaky_label(None))
+        st = self.pf.parse_story({"number": 5, "title": "t", "state": "OPEN", "body": "",
+                                  "labels": [{"name": "bug"}, {"name": "flaky"}]})
+        self.assertTrue(st["is_flaky"])
+        st = self.pf.parse_story({"number": 5, "title": "t", "state": "OPEN", "body": "",
+                                  "labels": [{"name": "bug"}]})
+        self.assertFalse(st["is_flaky"])
+
     def test_no_limit_starts_every_ready_epic_also_while_an_owner_runs(self):
         self.make_run(5)                                 # an owner runs now
         recs = self.recs([8, 7], _board(ready=[7, 8]))
@@ -319,6 +339,74 @@ class OwnerStart(unittest.TestCase):
         self.assertEqual((rec["action"], rec["item_id"]), ("start", "PVTI_ready"))
 
 
+class FlakeQuarantineCandidates(unittest.TestCase):
+    """The preflight reads the validator's flake repeat record
+    (<validator home>/flakes/repeats.jsonl) safely for orc."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+        self.root = Path(tempfile.mkdtemp(prefix="pf-flake-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.path = self.root / "repeats.jsonl"
+
+    def write(self, *lines):
+        self.path.write_text("".join(ln + "\n" for ln in lines))
+
+    def test_a_missing_file_gives_nothing(self):
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [])
+
+    def test_one_entry_per_test_with_count_and_last_run(self):
+        self.write('{"at": "2026-12-20T01:00:00Z", "validator": "cfg-validate-epic-7", '
+                   '"tests": [{"package": "pkg/x", "test": "TestSlowLease", "issues": [7001]}]}',
+                   "not json",
+                   '["a list"]',
+                   '{"tests": {"TestOldFormat": [1]}}',
+                   '{"tests": [{"package": "pkg/x", "test": "bad name", "issues": [1]}, '
+                   '{"package": "pkg/x", "test": "TestNoIssue", "issues": []}, '
+                   '{"package": "pkg/x", "test": "TestBadIssue", "issues": ["7"]}, '
+                   '{"test": "TestNoPkg", "issues": [1]}, "x", '
+                   '{"package": "/abs", "test": "TestBadPkg", "issues": [1]}]}',
+                   '{"at": "2026-12-20T03:00:00Z", "validator": "cfg-validate-epic-9", '
+                   '"tests": [{"package": "pkg/x", "test": "TestSlowLease", "issues": [7001, 7002]}, '
+                   '{"package": "pkg/y", "test": "TestSlowLease", "issues": [7003]}, '
+                   '{"package": "cmd/steward", "test": "TestRepair_BakedHost", "issues": [6407]}]}')
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [
+            {"package": "cmd/steward", "test": "TestRepair_BakedHost", "issues": [6407],
+             "count": 1, "last_at": "2026-12-20T03:00:00Z",
+             "last_validator": "cfg-validate-epic-9"},
+            {"package": "pkg/x", "test": "TestSlowLease", "issues": [7001, 7002], "count": 2,
+             "last_at": "2026-12-20T03:00:00Z", "last_validator": "cfg-validate-epic-9"},
+            {"package": "pkg/y", "test": "TestSlowLease", "issues": [7003], "count": 1,
+             "last_at": "2026-12-20T03:00:00Z", "last_validator": "cfg-validate-epic-9"},
+        ])
+
+    def test_only_the_end_of_a_large_file_is_read(self):
+        old = '{"at": "2026-12-01T00:00:00Z", "tests": [{"package": "p", "test": "TestOld", "issues": [1]}]}'
+        new = '{"at": "2026-12-20T00:00:00Z", "tests": [{"package": "p", "test": "TestNew", "issues": [2]}]}'
+        self.write(*([old] * 50 + [new]))
+        got = self.pf.flake_quarantine_candidates(self.path, max_bytes=len(new) + 10)
+        self.assertEqual([e["test"] for e in got], ["TestNew"])
+
+    def test_a_symlink_or_a_directory_is_not_read(self):
+        real = self.root / "real.jsonl"
+        real.write_text('{"tests": [{"package": "p", "test": "TestA", "issues": [1]}]}\n')
+        self.path.symlink_to(real)
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [])
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.root), [])
+
+    def test_the_default_path_is_in_the_validator_home(self):
+        home = self.root / "home"
+        (home / "flakes").mkdir(parents=True)
+        (home / "flakes" / "repeats.jsonl").write_text('{"tests": [{"package": "p", "test": "TestA", "issues": [5]}]}\n')
+        old = os.environ.get("CFGMS_VALIDATOR_HOME")
+        os.environ["CFGMS_VALIDATOR_HOME"] = str(home)
+        try:
+            got = self.pf.flake_quarantine_candidates()
+        finally:
+            os.environ["CFGMS_VALIDATOR_HOME"] = old
+        self.assertEqual([(e["test"], e["issues"]) for e in got], [("TestA", [5])])
+
+
 def _issue(n, labels=("internal",), state="OPEN"):
     return {"number": n, "title": f"issue {n}", "body": "", "state": state,
             "labels": [{"name": l} for l in labels]}
@@ -362,6 +450,16 @@ class PlainIssueOwner(unittest.TestCase):
         self.assertEqual(rec, {"number": 44, "title": "issue 44", "kind": "issue", "item_id": "PVTI_item44",
                                "action": "start", "reason": "ready",
                                "command": "po-act.sh dispatch --epic 44 --item-id PVTI_item44"})
+
+    def test_a_flaky_plain_issue_is_marked_and_starts_first(self):
+        cands, _ = self.cands([_issue(44), _issue(50, labels=("internal", "bug", "flaky"))],
+                              {44: self.NONE, 50: self.NONE})
+        self.assertEqual(cands, [{"number": 44, "title": "issue 44", "kind": "issue"},
+                                 {"number": 50, "title": "issue 50", "kind": "issue", "flaky": True}])
+        recs = self.pf.compute_owner_start_recommendations(cands, _board(ready=[44, 50]), [], [],
+                                                           free_slots=1)
+        self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
+                         [(50, "start", "ready"), (44, "hold", "resources")])
 
     def test_the_same_start_rules_apply(self):
         cands, _ = self.cands([_issue(44)], {44: self.NONE})

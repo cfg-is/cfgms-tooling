@@ -44,16 +44,21 @@ def pid_alive(pid):
 
 
 def owner_live(rec, now=None):
-    """A run's owner record says the run is alive: a token, started within
-    the lease TTL, and its process alive (a record without a pid yet counts
-    for NO_PID_GRACE_SECS)."""
+    """A run's owner record says the run is alive: a token, started (or
+    renewed for a flake rerun: `renewed_epoch`, prvalidate.renew_for_rerun)
+    within the lease TTL, and its process alive (a record without a pid yet
+    counts for NO_PID_GRACE_SECS)."""
     if not isinstance(rec, dict):
         return False
     now = now or time.time()
     started = rec.get("started_epoch")
     if not rec.get("token") or not isinstance(started, (int, float)):
         return False
-    if now - started > lease_ttl_secs():
+    renewed = rec.get("renewed_epoch")
+    last = started
+    if isinstance(renewed, (int, float)) and not isinstance(renewed, bool):
+        last = max(started, renewed)
+    if now - last > lease_ttl_secs():
         return False
     if "pid" in rec:
         return pid_alive(rec.get("pid"))

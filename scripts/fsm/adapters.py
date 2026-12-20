@@ -530,6 +530,88 @@ class GhCLI:
                          "-f", f"labels[]={label}"], check=False)
         return proc.returncode == 0
 
+    FLAKE_QUERY = """
+query($owner: String!, $name: String!, $label: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, states: OPEN, labels: [$label]) {
+      totalCount
+      nodes {
+        number title body state
+        labels(first: 50) { nodes { name } }
+        timelineItems(last: 100, itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT]) {
+          nodes {
+            __typename
+            ... on LabeledEvent { createdAt actor { login } label { name } }
+            ... on RenamedTitleEvent { createdAt actor { login } }
+          }
+        }
+        userContentEdits(first: 100) { totalCount nodes { editedAt editor { login } } }
+      }
+    }
+  }
+}"""
+
+    def open_flake_issues(self, label="flaky", poster=None):
+        """{"trusted": login, "issues": [...]} for validator.flake_tests: the
+        open issues with the flake label, each {number, title, body, state,
+        labels: [names], label_events: [{at, actor, label}], renames:
+        [{at, actor}], edits: [{at, editor}], edits_complete}, and the
+        trusted identity: the login audit-close posts as
+        (epic_audit.poster_login: CFGMS_AUDIT_POSTER, else `gh api user`).
+        `poster` (no arguments) replaces that lookup in tests.
+
+        Raises when gh fails, the login is unknown, or more than 100 issues
+        carry the label: the validator then reruns nothing. One GraphQL call
+        (the newest 100 label and rename events of each issue; an issue with
+        more than 100 body edits gets edits_complete False)."""
+        if poster is None:
+            import sys
+            scripts = str(TOOLING_ROOT / "scripts")
+            if scripts not in sys.path:
+                sys.path.insert(0, scripts)
+            import epic_audit
+            poster = epic_audit.poster_login
+        trusted = poster()
+        if not isinstance(trusted, str) or not trusted:
+            raise RuntimeError("no trusted login")
+        owner, name = self.repo.split("/", 1)
+        data = self._json(["api", "graphql", "-f", f"query={self.FLAKE_QUERY}",
+                           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"label={label}"])
+        issues = (((data or {}).get("data") or {}).get("repository") or {}).get("issues")
+        if not isinstance(issues, dict) or not isinstance(issues.get("nodes"), list):
+            raise RuntimeError("flake issue query returned no issues")
+        if (issues.get("totalCount") or 0) > len(issues["nodes"]):
+            raise RuntimeError("more flake issues than one page")
+
+        def login(v):
+            return (v or {}).get("login") if isinstance(v, dict) else None
+
+        out = []
+        for n in issues["nodes"]:
+            if not isinstance(n, dict):
+                raise RuntimeError("flake issue query returned a bad node")
+            events = ((n.get("timelineItems") or {}).get("nodes"))
+            edits = n.get("userContentEdits") or {}
+            if not isinstance(events, list) or not isinstance(edits.get("nodes"), list):
+                raise RuntimeError(f"flake issue #{n.get('number')}: no timeline")
+            out.append({
+                "number": n.get("number"), "title": n.get("title") or "",
+                "body": n.get("body") or "", "state": n.get("state") or "",
+                "labels": [x.get("name") for x in ((n.get("labels") or {}).get("nodes") or [])
+                           if isinstance(x, dict)],
+                "label_events": [{"at": e.get("createdAt"), "actor": login(e.get("actor")),
+                                  "label": ((e.get("label") or {}).get("name"))}
+                                 for e in events if isinstance(e, dict)
+                                 and e.get("__typename") == "LabeledEvent"],
+                "renames": [{"at": e.get("createdAt"), "actor": login(e.get("actor"))}
+                            for e in events if isinstance(e, dict)
+                            and e.get("__typename") == "RenamedTitleEvent"],
+                "edits": [{"at": e.get("editedAt"), "editor": login(e.get("editor"))}
+                          for e in edits["nodes"] if isinstance(e, dict)],
+                "edits_complete": (edits.get("totalCount") or 0) <= len(edits["nodes"]),
+            })
+        return {"trusted": trusted, "issues": out}
+
     def permission(self, login):
         proc = self._gh(["api", f"repos/{self.repo}/collaborators/{login}/permission",
                          "--jq", ".permission"], check=False)
