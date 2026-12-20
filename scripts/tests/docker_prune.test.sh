@@ -183,7 +183,8 @@ out="$(run_prune 0.85)"; plog="$(cat "$TMP/podman.log")"
 check_contains "podman: counts removed IDs" "$out" "PODMAN_PRUNED:images=3:cache=2"
 check_contains "podman: docker prune still runs" "$out" "DOCKER_PRUNED:images="
 check_contains "podman: unused images older than the age" "$plog" "image prune -a -f --filter until=168h"
-check_contains "podman: dangling build cache older than the age" "$plog" "image prune -f --filter until=168h"
+check_contains "podman: dangling images pruned at any age" $'\n'"$plog"$'\n' $'\nimage prune -f\n'
+check_not_contains "podman: no age filter on dangling" "$plog" "image prune -f --filter"
 check_not_contains "podman: never --external (build containers keep theirs)" "$plog" "--external"
 check_not_contains "podman: never rmi" "$plog" "rmi"
 check_not_contains "podman: never volumes" "$plog" "volume"
@@ -201,7 +202,17 @@ if [[ -n "$first_create" && -n "$last_rm" && "$first_create" -lt "$first_prune" 
 else printf '  FAIL  podman guard ordering create=%s prune=%s..%s rm=%s\n' "$first_create" "$first_prune" "$last_prune" "$last_rm"; fail=$((fail + 1)); fi
 run_prune 0.85 CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE=24h CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE=48h >/dev/null; plog="$(cat "$TMP/podman.log")"
 check_contains "podman: image age env honoured" "$plog" "image prune -a -f --filter until=24h"
-check_contains "podman: cache age env honoured" "$plog" "image prune -f --filter until=48h"
+check_not_contains "podman: cache age does not hold dangling" "$plog" "until=48h"
+if command -v flock >/dev/null 2>&1; then
+  (
+    exec 200>"$TMP/rebuild.lock"; flock 200
+    out="$(run_prune 0.95)"; plog="$(cat "$TMP/podman.log")"
+    check_contains "podman: running build skips" "$out" "skipped=build_in_progress"
+    check_not_contains "podman: running build, no prune" "$plog" "prune"
+    echo "$fail $ran" > "$TMP/counts"
+  )
+  read -r fail ran < "$TMP/counts"
+fi
 run_prune 0.85 PODMAN_MISSING=cfgms-test-runner:latest >/dev/null; plog="$(cat "$TMP/podman.log")"
 check_not_contains "podman: absent tag gets no guard" "$plog" "/bin/true cfgms-test-runner:latest"
 check_contains "podman: absent tag still prunes" "$plog" "image prune -a"

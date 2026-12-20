@@ -2508,6 +2508,17 @@ _resolve_codex_version() {
 #
 # Test hook: CFGMS_TEST_IMAGE_REBUILD_CMD replaces `docker build` for
 # hermetic tests, same shape as CFGMS_TEST_SMOKE_RUN_CMD above.
+_image_backup_trim() {
+  # Keep the newest backup tag. Plain rmi: an image in use is refused and kept.
+  local t out
+  for t in $(docker images cfg-agent --format '{{.Tag}}' 2>/dev/null \
+      | grep -E '^backup-[0-9]{14}$' | sort | sed '$d'); do
+    out=$(docker rmi "cfg-agent:${t}" 2>&1) \
+      || echo "BACKUP_KEPT:cfg-agent:${t}:$(printf '%s' "$out" | head -n1)" >&2
+  done
+  return 0
+}
+
 _image_rebuild__body() {
   local checkout_hash="$1"
 
@@ -2521,6 +2532,7 @@ _image_rebuild__body() {
   if docker image inspect cfg-agent:latest >/dev/null 2>&1; then
     docker tag cfg-agent:latest "cfg-agent:backup-$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
   fi
+  _image_backup_trim
 
   local build_exit=0
   if [[ -n "${CFGMS_TEST_IMAGE_REBUILD_CMD:-}" ]]; then
@@ -2913,7 +2925,8 @@ _docker_prune_body() {
 
 # Podman: same trigger, ages and lock. `podman image prune` skips images any
 # container uses; guard containers pin the tags below. Build cache is the
-# dangling (intermediate) images. Prints counts; podman reports no bytes.
+# dangling images, pruned at any age; the build lock covers a running build.
+# Prints counts; podman reports no bytes.
 _PODMAN_PRUNE_KEEP=(cfg-agent:latest cfgms-test-runner:latest)
 
 _podman_prune_run() {
@@ -2942,7 +2955,7 @@ _podman_prune_body() {
     fi
     guards+=("$g")
   done
-  _podman_prune_run cache image prune -f --filter "until=${cache_age}"; cache=$_podman_n
+  _podman_prune_run cache image prune -f; cache=$_podman_n
   _podman_prune_run images image prune -a -f --filter "until=${image_age}"; images=$_podman_n
   for g in "${guards[@]}"; do command podman rm -f "$g" >/dev/null 2>&1 || true; done
   echo "PODMAN_PRUNED:images=${images:-0}:cache=${cache:-0}"
