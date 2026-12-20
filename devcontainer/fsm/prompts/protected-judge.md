@@ -50,6 +50,42 @@ Approve only when all of these are true:
 In any other case, reject. When you are not sure, reject: a rejected issue
 goes back to be made clearer, and nothing is lost.
 
+## Workflow files
+
+A path under `.github/workflows/` is a GitHub Actions workflow. An owner
+run may change a workflow file only on its pin lines: a `uses:` ref, an
+image tag or digest, or a version or checksum value. Every other workflow
+change is built in an interactive session with the founder, never by an
+owner run.
+
+Approve a workflow path only when all of these are also true:
+
+4. The body describes a version, SHA, digest or checksum pin bump of that
+   file: which pins change, from what to what (or to the latest release),
+   and why. A body that adds, removes or changes a step, a job, a trigger,
+   a permission, an `env:` or `with:` value, a `run:` command, a secret, or
+   an action or image name is not a pin bump: reject it.
+5. The file exists in its `base-<k>.txt` (not `ABSENT ON <branch>`).
+
+The host checked two fixed forms before it started you. The workflow item
+in `## Protected Paths` reads (with the path in backticks):
+
+```
+- <path> -- pin-only: version, SHA, digest or checksum pins
+```
+
+and `## Out of Scope` holds the line:
+
+```
+- Every other line of these workflow files.
+```
+
+Those forms do not make a body a pin bump; judge the goal and the acceptance
+criteria. After an approval, the FSM checks every slice diff and refuses
+any changed workflow line that is not a pin, whatever this verdict says. So
+approve only the pin bump the body describes, and reject a body whose goal
+needs any other workflow change.
+
 ## The verdict
 
 End the session with a final answer of exactly one line, and nothing else

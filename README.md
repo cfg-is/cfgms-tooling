@@ -452,18 +452,31 @@ person, as a manual override) approved it on the host:
     rules (no control character, exact ASCII paths); a failure prints
     `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts nothing. A path on
     the deny list (`NEVER_APPROVE` in `scripts/lib/protected-judge.py`) is
-    rejected the same way. The founder's decision of 2026-12-14: the judge
-    may approve any protected path except the gate itself and
-    `.github/workflows/`. The list holds every file that decides, writes or
-    checks a protected-path approval (the judge prompt, the agent
-    entrypoint and `devcontainer/Dockerfile`, `protected-judge.py`,
+    rejected the same way. Canon 2026-12-20: the judge may approve any
+    protected path except the gate files and `.claude/settings*.json`. The
+    list holds every file that decides, writes or checks a protected-path
+    approval (the judge prompt, the agent entrypoint and
+    `devcontainer/Dockerfile`, `protected-judge.py`,
     `protected-approval.py`, `strict-protected-paths.py`,
     `fsm/protected_approval.py`, `fsm/agent_session.py`, `fsm/epic.py`,
-    `fsm/outputs.py`, `fsm/snapshot.py`, `po-cycle-preflight.py` and
-    `pipeline-helper.sh`), each also under `.claude/tooling/`, plus
-    `.claude/settings.json`, `.claude/settings.local.json` and
-    `.github/workflows/*` (any depth). Only `approve-protected` (a person)
-    can approve those.
+    `fsm/outputs.py`, `fsm/snapshot.py`, `fsm/workflow_pins.py`,
+    `po-cycle-preflight.py` and `pipeline-helper.sh`), each also under
+    `.claude/tooling/`, plus `.claude/settings.json` and
+    `.claude/settings.local.json`. Only `approve-protected` (a person) can
+    approve those.
+  - A `.github/workflows/` path is judged only for a pin bump. Before any
+    judge starts (and before a hash is claimed), the section is rejected
+    unless each workflow item reads exactly
+    ``- `<path>` -- pin-only: version, SHA, digest or checksum pins``
+    (the separator may be ` -- `, ` — `, ` – ` or ` - `; the line is inside
+    the hashed section), `## Out of Scope` holds the line
+    `- Every other line of these workflow files.` (any case, the list
+    marker and the final period optional), and the file exists on the base
+    branch. The judge prompt then approves a workflow path only when the
+    body describes a version, SHA, digest or checksum pin bump. Whatever
+    the verdict, every owner slice snapshot refuses a workflow change that
+    is not pin-only (`scripts/fsm/workflow_pins.py`). Every other workflow
+    change is built in an interactive session.
   - One judge run per section hash. Before the judge starts, the run claims
     the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
     made exclusively, mode 600) and stores the verdict there. A second run

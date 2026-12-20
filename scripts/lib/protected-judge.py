@@ -16,9 +16,16 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
    write`: no control character, the paths of `section_paths` with no
    problem, and the section hash; then no path may be on the deny list
    (`NEVER_APPROVE`: the judge's own gate files in the tooling and the
-   cfgms form, `.claude/settings*.json` and `.github/workflows/*`). A
-   failure prints
-   `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1) and starts no judge.
+   cfgms form, and `.claude/settings*.json`). A section that lists a
+   `.github/workflows/` path must also pass `workflow_precheck`: each
+   workflow item reads `- <path> -- pin-only: version, SHA, digest or
+   checksum pins`, the path in backticks (PIN_ONLY_STATEMENT), `## Out of Scope` holds the line
+   `- Every other line of these workflow files.` (WORKFLOW_FENCE), and,
+   once the base files are read, the workflow file exists on the base
+   branch. The FSM snapshot then lets the owner run change only pin lines
+   of it (`fsm/workflow_pins.py`). A failure prints
+   `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1), claims no hash and
+   starts no judge.
 2. One judge run per section hash. The first run for a hash claims it
    (`<state>/protected-judge-verdicts/<owner>__<name>-<n>-<sha256>.json`,
    created exclusively, mode 600) before the judge starts, and stores the
@@ -89,6 +96,7 @@ import outputs  # noqa: E402
 import protected_approval as PA  # noqa: E402
 import safefs  # noqa: E402
 import supervisor  # noqa: E402
+import workflow_pins  # noqa: E402
 
 KIND = "protected-judge"
 TIMEOUT_MIN = 15
@@ -116,20 +124,39 @@ GATE_FILES = (
     "scripts/fsm/epic.py",                          # owner start: honours a record
     "scripts/fsm/outputs.py",                       # section reader, follow-up strip
     "scripts/fsm/snapshot.py",                      # PROTECTED_GLOBS: what is protected
+    "scripts/fsm/workflow_pins.py",                 # workflow files change only on pin lines
     "scripts/po-cycle-preflight.py",                # extract_section: the hashed section
     "scripts/pipeline-helper.sh",                   # the verbs
 )
 
 #: Paths (fnmatch patterns; `*` matches `/` too) that the judge may never
 #: approve: a section that lists one is rejected before any judge starts.
-#: The founder's decision of 2026-12-14: any protected path except the gate
-#: itself and `.github/workflows/`. `approve-protected` stays the person's
-#: override.
+#: Canon 2026-12-20 (the pipeline never waits for the founder's button): any
+#: protected path except the gate files and `.claude/settings*.json`. A
+#: `.github/workflows/` path is judged only for a pin bump
+#: (`workflow_precheck`), and the FSM snapshot lets an owner run change only
+#: its pin lines (`fsm/workflow_pins.py`). `approve-protected` stays the
+#: person's override.
 NEVER_APPROVE = GATE_FILES + tuple(".claude/tooling/" + p for p in GATE_FILES) + (
     ".claude/settings.json",
     ".claude/settings.local.json",
-    ".github/workflows/*",
 )
+
+#: The fixed reason a `## Protected Paths` item for a workflow path must
+#: carry, after one of the separators the section parser takes (` -- `,
+#: ` — `, ` – `, ` - `). It is inside the hashed section, so an approval
+#: record binds it:
+#:   - `.github/workflows/ci.yml` -- pin-only: version, SHA, digest or checksum pins
+PIN_ONLY_STATEMENT = "pin-only: version, SHA, digest or checksum pins"
+
+#: The fence line a body with a workflow path must hold in `## Out of Scope`
+#: (one line, a list marker and a final period optional, any case):
+#:   - Every other line of these workflow files.
+WORKFLOW_FENCE = "every other line of these workflow files"
+OUT_OF_SCOPE = "Out of Scope"
+
+_ITEM_REASON = re.compile(r"^\s*[-*+]\s+`([^`]+)`(?:\s+(?:—|–|--|-)\s+(.*?))?\s*$")
+_FENCE_LINE = re.compile(r"^\s*(?:[-*+]\s+)?(.*?)\.?\s*$")
 
 _WRAPPER_TAG = re.compile(r"<(\s*/?\s*context-file)", re.IGNORECASE)
 
@@ -286,7 +313,48 @@ def check_body(body):
     if denied:
         raise Rejected("the judge may never approve: " + ", ".join(safe(p) for p in denied)
                        + " (a person can, with approve-protected)")
+    workflow_precheck(body, paths)
     return paths, h
+
+
+def workflow_precheck(body, paths):
+    """A section that lists a `.github/workflows/` path is judged only when
+    the body says, in the fixed forms, that the change is a pin bump: each
+    workflow item's reason is exactly PIN_ONLY_STATEMENT, and `## Out of
+    Scope` has the WORKFLOW_FENCE line. Raises Rejected. Deterministic: it
+    runs before any judge session and claims no hash."""
+    workflows = [p for p in paths if workflow_pins.is_workflow_path(p)]
+    if not workflows:
+        return
+    pf = outputs._preflight()
+    text = body.replace("\r\n", "\n").replace("\r", "\n")
+    section = pf.extract_section(text, outputs.PROTECTED_SECTION) or ""
+    reasons = {}
+    for line in section.split("\n"):
+        m = _ITEM_REASON.match(line)
+        if m:
+            reasons.setdefault(m.group(1), (m.group(2) or "").strip())
+    missing = [p for p in workflows if reasons.get(p) != PIN_ONLY_STATEMENT]
+    if missing:
+        raise Rejected("a workflow path is judged only for a pin bump: the item for "
+                       + ", ".join(safe(p) for p in missing)
+                       + f" must read `<path>` -- {PIN_ONLY_STATEMENT} (other workflow changes "
+                       "are built in an interactive session)")
+    fence = pf.extract_section(text, OUT_OF_SCOPE)
+    lines = [_FENCE_LINE.match(ln).group(1).strip().lower() for ln in (fence or "").split("\n")]
+    if WORKFLOW_FENCE not in lines:
+        raise Rejected(f"a workflow path is judged only for a pin bump: `## {OUT_OF_SCOPE}` must "
+                       f"hold the line `- Every other line of these workflow files.`")
+
+
+def workflow_bases_present(paths, bases, branch):
+    """A workflow path must exist on the base branch: a pin bump changes a
+    file that is there. Raises Rejected."""
+    absent = [p for p, b in zip(paths, bases)
+              if workflow_pins.is_workflow_path(p) and b == f"ABSENT ON {branch}\n"]
+    if absent:
+        raise Rejected("a workflow path is judged only for a pin bump of an existing file: "
+                       + ", ".join(safe(p) for p in absent) + f" is absent on {branch}")
 
 
 def read_live_body(repo, issue, dest):
@@ -440,6 +508,7 @@ def cmd_run(repo, issue, body_file):
     try:
         paths, judged = check_body(body)
         bases = base_contents(repo, branch, paths)
+        workflow_bases_present(paths, bases, branch)
         claim(repo, issue, judged)
     except Rejected as exc:
         return rejected(issue, exc)
