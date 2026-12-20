@@ -35,13 +35,16 @@ import transitions as T  # noqa: E402
 
 
 def all_ctxs():
-    for rb, vr, builds_on, merged, synced, published, wakes in itertools.product(
-            (0, 1), (0, 1), (0, 1), (False, True), (False, True), (False, True), (0, 1)):
+    for rb, vr, builds_on, merged, synced, published, wakes, free in itertools.product(
+            (0, 1), (0, 1), (0, 1), (False, True), (False, True), (False, True), (0, 1),
+            (("", []), ("b1", []), ("b1", ["b1"]))):
         yield S.SliceCtx(slice=2, round_budget=rb, validator_retries=vr, builds_on=builds_on,
-                         parent_merged=merged, synced=synced, published=published, wakes=wakes)
+                         parent_merged=merged, synced=synced, published=published, wakes=wakes,
+                         free_base=free[0], free_bases=list(free[1]))
 
 
-_SUBMIT = [("round_left", "SNAPSHOT", "", "round"), ("round_spent", "FAILED", "slice_budget", "")]
+_SUBMIT = [("free_resubmit", "SNAPSHOT", "", "free_round"),
+           ("round_left", "SNAPSHOT", "", "round"), ("round_spent", "FAILED", "slice_budget", "")]
 _MERGED = [("published", "MERGED", "earlier_round_merged", "")]
 _CLOSED = [("published", "CLOSED", "earlier_round_closed", "")]
 _ON = "on_unmerged_parent"
@@ -274,19 +277,23 @@ class TestTable(unittest.TestCase):
 
 
 class TestTermination(unittest.TestCase):
-    """No reachable cycle: every loop in the table consumes a round."""
+    """No reachable cycle: every loop in the table consumes a round, or a
+    free round on a base commit the slice never had one on (two bases here)."""
 
     def key(self, st, c):
         return (st, c.round_budget, c.validator_retries, c.builds_on, c.parent_merged, c.synced,
-                c.published, c.wakes)
+                c.published, c.wakes, tuple(c.free_bases))
 
     def successors(self, st, c):
         out = []
         for event in S.EVENTS:
             if (st, event) not in S.TABLE:
                 continue
-            for builds_on, merged in ((0, False), (1, False), (1, True)):
+            frees = ("", "b1", "b2") if event == "submitted" else ("",)
+            for (builds_on, merged), free in itertools.product(
+                    ((0, False), (1, False), (1, True)), frees):
                 c2 = S.SliceCtx.from_dict(c.to_dict())
+                c2.free_base = free
                 try:
                     r = S.transition(st, event, c2)
                 except S.InvalidTransition:
@@ -457,10 +464,12 @@ class TestBook(BookCase):
         self.walk(1, "submitted", "ok")
         with self.assertRaises(ValueError):                                 # nothing to sync yet
             self.book.set_candidate(1, "c" * 40, "2" * 40, "d" * 40, synced=True)
-        self.book.set_candidate(1, "a" * 40, "1" * 40, "b" * 40)            # the snapshot
-        self.book.set_candidate(1, "c" * 40, "2" * 40, "d" * 40, synced=True)   # what SYNC made
+        self.book.set_candidate(1, "a" * 40, "1" * 40, "b" * 40, patch_id="f" * 40)  # the snapshot
+        self.book.set_candidate(1, "c" * 40, "2" * 40, "d" * 40, synced=True,       # what SYNC made
+                                patch_id="0" * 40)
         want = {"commit": "c" * 40, "tree": "2" * 40, "parent": "d" * 40,
-                "snap_commit": "a" * 40, "snap_tree": "1" * 40, "snap_parent": "b" * 40}
+                "snap_commit": "a" * 40, "snap_tree": "1" * 40, "snap_parent": "b" * 40,
+                "snap_patch_id": "f" * 40}
         again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
         for book in (self.book, again):
             self.assertEqual(book.get(1).candidates[1], want)
@@ -483,9 +492,71 @@ class TestBook(BookCase):
         again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
         self.assertEqual(again.get(1).candidates[1],
                          {"commit": "c" * 40, "tree": "2" * 40, "parent": "d" * 40,
-                          "snap_commit": "a" * 40, "snap_tree": "1" * 40, "snap_parent": "b" * 40})
+                          "snap_commit": "a" * 40, "snap_tree": "1" * 40, "snap_parent": "b" * 40,
+                          "snap_patch_id": ""})            # not recorded: computed or a round
         self.assertEqual(S.resolve_parent(again, 2, "9" * 40, 1, lambda sha: True),
                          S.Parent("a" * 40, 1))
+
+    def test_a_free_resubmit_uses_no_round_once_per_base_and_never_adds_rounds(self):
+        b1, b2 = "1" * 40, "2" * 40
+        self.walk(1, "submitted", "ok", "up_to_date", "fail")
+        self.assertEqual(self.book.get(1).ctx.round_budget, S.DEFAULT_ROUND_BUDGET - 1)
+        # a free round on b1: no round of the budget, a new round number
+        res = self.book.take(1, "submitted", free_base=b1)
+        c = self.book.get(1).ctx
+        self.assertEqual((res.state, res.consume, res.guard, c.round, c.round_budget, c.free_bases,
+                          c.free_base), (S.SNAPSHOT, "free_round", "free_resubmit", 2,
+                                         S.DEFAULT_ROUND_BUDGET - 1, [b1], ""))
+        self.walk(1, "ok", "up_to_date", "fail")
+        # b1 again: refused by the book, a round is taken
+        res = self.book.take(1, "submitted", free_base=b1)
+        c = self.book.get(1).ctx
+        self.assertEqual((res.consume, c.round, c.round_budget, c.free_bases),
+                         ("round", 3, S.DEFAULT_ROUND_BUDGET - 2, [b1]))
+        self.walk(1, "ok", "up_to_date", "fail")
+        self.book.take(1, "submitted")
+        self.walk(1, "ok", "up_to_date", "fail")
+        self.assertEqual(self.book.get(1).ctx.round_budget, 0)
+        # at 0 rounds: a free round on a new base still goes through ...
+        res = self.book.take(1, "submitted", free_base=b2)
+        self.assertEqual((res.state, self.book.get(1).ctx.round_budget), (S.SNAPSHOT, 0))
+        self.walk(1, "ok", "up_to_date", "fail")
+        # ... and the same base again, or none, ends the slice
+        res = self.book.take(1, "submitted", free_base=b2)
+        self.assertEqual((res.state, res.reason), (S.FAILED, "slice_budget"))
+        # every record keeps the free bases and no pending request
+        again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
+        self.assertEqual((again.get(1).ctx.free_bases, again.get(1).ctx.free_base), ([b1, b2], ""))
+        for r in self.run.records():
+            if r.get("type") == "slice_transition":
+                self.assertEqual(r["ctx"]["free_base"], "")
+
+    def test_a_refused_event_leaves_no_free_request_behind(self):
+        self.walk(1, "submitted", "ok")                        # SNAPSHOT -> SYNC
+        with self.assertRaises(S.InvalidTransition):
+            self.book.take(1, "submitted", free_base="1" * 40)  # SYNC takes no submit
+        self.assertEqual(self.book.get(1).ctx.free_base, "")
+        self.assertEqual(S.transition(S.REJECTED, "submitted", S.SliceCtx(round_budget=0)).state,
+                         S.FAILED)
+
+    def test_a_free_round_tells_the_slices_that_build_on_it(self):
+        self.walk(1, "submitted", "ok")
+        self.book.set_candidate(1, "a" * 40, "1" * 40, "b" * 40)
+        self.book.take(2, "submitted", builds_on=1)
+        self.book.take(2, "ok")
+        self.assertEqual(self.book.get(2).state, S.VALIDATE)
+        self.book.take(1, "up_to_date")
+        self.book.take(1, "fail")
+        res = self.book.take(1, "submitted", free_base="3" * 40)
+        self.assertEqual(res.consume, "free_round")
+        self.assertEqual([(m, r.state) for m, r in res.cascade], [(2, S.STALE)])
+
+    def test_latest_candidate(self):
+        self.assertIsNone(self.book.latest_candidate(1))
+        self.walk(1, "submitted", "ok")
+        self.book.set_candidate(1, "a" * 40, "1" * 40, "b" * 40, patch_id="f" * 40)
+        self.walk(1, "up_to_date", "fail", "submitted", "violation")    # round 2: no snapshot
+        self.assertEqual(self.book.latest_candidate(1)["snap_patch_id"], "f" * 40)
 
     def test_published_slice_merges_while_a_later_round_is_on_its_way(self):
         # the pull request of round 1 merges in every state round 2 passes through

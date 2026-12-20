@@ -1214,8 +1214,16 @@ class EpicSupervisor(sup.Supervisor):
                             reason=f"the workspace has no change since this slice's last "
                                    f"snapshot. {what}")
                 return "no_change"
-        res = self.stake(n, "submitted", builds_on=parent.builds_on if parent else 0)
+        # The owner merged a newer base and the slice's own diff is the same
+        # patch: the new round uses no round of the budget (canon
+        # 2026-12-09). Computed here from git; any doubt takes a round.
+        free = self.free_resubmit(n, parent) if parent is not None and not bad else None
+        res = self.stake(n, "submitted", builds_on=parent.builds_on if parent else 0,
+                         free_base=free["base"] if free else "",
+                         info={"free_request": dict(free)} if free else None)
         s = self.book.get(n)
+        if res.consume != "free_round":
+            free = None              # the book refused it (one per base): a round was taken
         if res.state == S.FAILED:
             self.answer(req, False, reason=f"slice {n} has no round left.")
             return "budget"
@@ -1241,6 +1249,16 @@ class EpicSupervisor(sup.Supervisor):
             self.answer(req, False, round_no=rnd, reason=f"the snapshot was refused. {where}")
             return "rejected"
         self.run.append("snapshot", slice=n, round=rnd, **snap.summary())
+        if free and snap.tree != free["tree"]:
+            # The free round was granted for the tree read a moment ago. The
+            # workspace changed since: this snapshot is not that patch.
+            self.write_rejected(n, "Snapshot refused", [
+                "- the workspace changed while the supervisor took the snapshot.", "",
+                "Submit the slice again when the workspace is ready."])
+            self.stake(n, "bad_request", quiet=True, info={"reason": "changed_during_submit"})
+            self.answer(req, False, round_no=rnd, reason=f"the workspace changed during the "
+                                                         f"submit. {where}")
+            return "rejected"
         sc = self.scanner()
         findings = sc.scan_candidate(self.repo, base_tree, snap.tree, snap.entries,
                                      scan_dir=self.run.p("scan"))
@@ -1281,14 +1299,17 @@ class EpicSupervisor(sup.Supervisor):
             return "no_change"
         commit = self.repo.commit_tree(snap.tree, [parent.commit], "fsm slice candidate (internal)\n")
         self.repo.update_ref(f"refs/fsm/slices/{n}/r{rnd}", commit)
-        self.book.set_candidate(n, commit, snap.tree, parent.commit)
+        self.book.set_candidate(n, commit, snap.tree, parent.commit,
+                                patch_id=free["patch_id"] if free else self.patch_id(parent.commit, snap.tree))
         self.wtext(f"slice-{n}-r{rnd}-subject.txt", req.subject)
         self.wtext(f"slice-{n}-r{rnd}-claim.md", public_claim(req.claim))
         if not self.rtext(f"slice-{n}-subject.txt"):
             self.wtext(f"slice-{n}-subject.txt", req.subject)   # the first one is the PR title
         self.stake(n, "ok", info={"tree": snap.tree, "files": len(snap.entries)})
         self.answer(req, True, round_no=rnd, files=len(snap.entries), commit=commit,
-                    parent=parent.commit)
+                    parent=parent.commit,
+                    reason=("the slice's own diff is the same as in its last snapshot, on a "
+                            "newer base: this round used no round of the budget.") if free else "")
         return "accepted"
 
     def tag_resolver(self):
@@ -1375,6 +1396,11 @@ class EpicSupervisor(sup.Supervisor):
 
     def same_tree(self, tree, parent_commit):
         """True when the workspace, as a snapshot on `parent_commit`, is `tree`."""
+        got = self.workspace_tree(parent_commit)
+        return bool(got) and got == tree
+
+    def workspace_tree(self, parent_commit):
+        """The tree of the workspace as a snapshot on `parent_commit`, or ""."""
         try:
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace,
                                      self.repo.tree_of(parent_commit),
@@ -1382,8 +1408,62 @@ class EpicSupervisor(sup.Supervisor):
                                      extra_protected=self.x.get("gate_scripts", []),
                                      protected_reason=PROTECTED_REASON)
         except snapshot.SnapshotTooLarge:
-            return False
-        return snap.tree == tree
+            return ""
+        return snap.tree
+
+    def patch_id(self, parent_commit, tree):
+        """`git patch-id --stable` of the diff `parent_commit` -> `tree`, or ""
+        when the diff is empty or git fails. Line numbers and whitespace do
+        not change it, so the same change on a newer base has the same id."""
+        try:
+            diff = self.repo.git("diff-tree", "-p", "--no-color", "--no-renames", "--full-index",
+                                 "--binary", parent_commit, tree, check=False)
+            if diff.returncode != 0 or not diff.stdout.strip():
+                return ""
+            out = self.repo.git("patch-id", "--stable", input_bytes=diff.stdout, check=False)
+        except (gitops.GitError, OSError, subprocess.SubprocessError):
+            return ""
+        words = out.stdout.decode("ascii", "replace").split() if out.returncode == 0 else []
+        return words[0] if words and re.fullmatch(r"[0-9a-f]{40}", words[0]) else ""
+
+    def free_resubmit(self, n, parent):
+        """The facts of a free resubmit of slice `n` on `parent`, or None.
+
+        Free (canon 2026-12-09, "develop-merge-with-unchanged-slice-diff-costs-
+        no-round"): the base moved forward, from the parent of the slice's
+        latest snapshot to a newer commit that has it as an ancestor, and the
+        workspace's diff on the new base is the same patch (`git patch-id
+        --stable`) as that snapshot's diff on its own base. Every value comes
+        from git and the supervisor's own records, none from the owner's
+        request. Anything missing, any git error, any difference: None, and
+        the submit takes a round. The book allows one free round per base."""
+        try:
+            prev = self.book.latest_candidate(n)
+            if not prev:
+                return None
+            prev_parent, prev_tree = prev.get("snap_parent", ""), prev.get("snap_tree", "")
+            if not prev_parent or not prev_tree or prev_parent == parent.commit:
+                return None                   # no earlier diff, or the base did not move
+            if not self.repo.is_ancestor(prev_parent, parent.commit):
+                return None                   # not a newer base: an older one or another line
+            s = self.book.get(n)
+            if parent.commit in s.ctx.free_bases:
+                return None                   # this base had its free round
+            prev_pid = prev.get("snap_patch_id") or self.patch_id(prev_parent, prev_tree)
+            if not prev_pid:
+                return None
+            tree = self.workspace_tree(parent.commit)
+            if not tree:
+                return None
+            pid = self.patch_id(parent.commit, tree)
+            if pid != prev_pid:
+                return None
+            return {"base": parent.commit, "previous_base": prev_parent, "tree": tree,
+                    "patch_id": pid}
+        except Exception as exc:
+            self.log(f"slice {n}: free resubmit not checked: {type(exc).__name__}: "
+                     f"{str(exc)[:200]}")
+            return None
 
     # --- 2. the validator ---------------------------------------------------------------
     def _val_current(self):

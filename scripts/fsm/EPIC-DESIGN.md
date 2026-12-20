@@ -385,6 +385,24 @@ submit. A FAILED slice ends the whole run as FAILED.
   also kept 336 hours. An alert to orc of its own: not
   built; `pipeline-watch` reports that the run ended. Whether 3 fits larger
   slices is not measured **[T]**.
+- **A free resubmit** **[P]** (canon 2026-12-09,
+  `develop-merge-with-unchanged-slice-diff-costs-no-round`): a new round
+  whose slice diff is the same patch as the slice's latest snapshot, on a
+  newer base, uses no round of the budget, also at 0 rounds left. It still
+  goes through SNAPSHOT, SYNC and the full validation. "The same patch":
+  `git patch-id --stable` of the diff from the parent commit to the snapshot
+  tree, each on its own base. The supervisor computes it from its own
+  snapshot and records it on every `slice_candidate` record
+  (`snap_patch_id`); for an older record without it, the supervisor computes
+  it from the recorded `snap_parent` and `snap_tree`. "A newer base": the
+  new parent commit is not the parent of that snapshot and has it as an
+  ancestor. One free round per base commit (`free_bases` in the slice
+  context); a free round never adds rounds. A missing snapshot, any git
+  error or any difference takes a round. A workspace that changes between
+  the check and the snapshot → REJECTED (`changed_during_submit`), and that
+  base has had its free round. A slice that builds on an unmerged slice gets
+  no free round: its parent is a snapshot commit, not a newer `develop`
+  commit.
 
 Cases that the table above does not show. All **[P]**.
 
