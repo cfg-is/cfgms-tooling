@@ -441,7 +441,11 @@ Cases that the table above does not show. All **[P]**.
 - **The validator cannot run, runs into its time limit of 75 minutes, or
   fails only because a process in it was killed (OOM) or a Go test timed out,
   with no `--- FAIL` line** (`infra_error`): one retry, then the whole run ends as
-  `FAILED(validator_error)`. It does not use a round.
+  `FAILED(validator_error)`. It does not use a round. One exception: when an
+  OOM kill or a Go test timeout (`infra_kind` "killed") comes back on the
+  retry of the same head, the slice is REJECTED to the owner instead, with
+  "OOM/timeout repeated on the same head; likely the candidate" at the top
+  of `validate.log`. The owner's next submit uses a round as usual.
 - **GitHub cannot be reached** in SYNC or PUBLISH: the step is tried again
   with a growing wait, up to 30 times; then the slice is FAILED. A submit at
   such a time is refused and uses no round.

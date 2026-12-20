@@ -16,6 +16,8 @@ $FSM_FAKE_STATE, and simulates:
                      HEAD; verdict from $FSM_FAKE_PLAN["validate"] (list of
                      exit codes) or, by default, exit 2 when any work-tree
                      file contains FAIL_VALIDATION
+                     $FSM_FAKE_PLAN["validate_logs"] (list of strings) adds
+                     log text to the run of the same index
 
 The simulated agent uses /usr/bin/git directly: it plays the agent, so its git
 calls are not the supervisor's and stay out of the git-wrapper log.
@@ -473,6 +475,9 @@ def main():
             log(rec)
             logs = "make test-agent-complete\n" + "".join(
                 f"FAIL: marker in {f}\n" for f in rec["fail_markers"]) + f"exit {code}\n"
+            extra = pl.get("validate_logs") or []
+            if idx < len(extra) and extra[idx]:
+                logs += extra[idx]
             for hook in pl.get("validate_hooks", {}).get(str(idx), []):
                 push_develop(hook)
             fill_validate_cache(mounts, pl)

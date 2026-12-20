@@ -422,6 +422,7 @@ class TestValidatorAndAgentArgv(RepoCase):
         r = validator.run_validator(D(), ["run", "-d"], "cfg-validate-1", 1, self.run / "v.log")
         self.assertEqual(r["verdict"], "infra_error")
         self.assertTrue(r["timed_out"])
+        self.assertEqual(r["infra_kind"], "timeout")
         self.assertEqual([c[0] for c in calls], ["rm", "run", "wait", "kill", "rm"])
 
     def test_failed_validation_keeps_failure_lines_beyond_the_tail(self):
@@ -481,6 +482,16 @@ class TestValidatorAndAgentArgv(RepoCase):
         self.assertEqual(r["verdict"], "infra_error")
         self.assertEqual(r["exit_code"], 2)
         self.assertIn("killed or timed out", r["log_tail"])
+        self.assertEqual(r["infra_kind"], "killed")
+
+    def test_infra_kind_names_the_cause(self):
+        self.assertEqual(self.verdict_for([], code=137)["infra_kind"], "killed")
+        for code in (125, 126, 127):
+            with self.subTest(code=code):
+                r = self.verdict_for([], code=code)
+                self.assertEqual((r["verdict"], r["infra_kind"]), ("infra_error", "docker"))
+        self.assertEqual(self.verdict_for(["--- FAIL: TestX (0.0s)"])["infra_kind"], "")
+        self.assertEqual(self.verdict_for([], code=0)["infra_kind"], "")
 
     def test_a_compile_killed_is_an_infra_error(self):
         r = self.verdict_for(["# github.com/x/api", "compile: signal: killed",
@@ -545,32 +556,61 @@ class TestValidatorAndAgentArgv(RepoCase):
         r = self.verdict_for(["    stop_test.go:9: child exited: signal: killed"], code=0)
         self.assertEqual(r["verdict"], "pass")
 
-    def test_go_change_names_go_sources_modules_and_testdata(self):
+    def test_skip_go_race_only_when_every_path_is_on_the_allowlist(self):
         cases = {
-            "docs/readme.md": False,
-            "web/src/app.ts": False,
+            # on the allowlist: nothing Go builds, embeds or reads in a test
+            ".github/workflows/ci.yml": True,
+            "web/src/app.ts": True,
+            "web/package.json": True,
+            ".claude/commands/orc.md": True,
+            ".claude/settings.json": True,
+            "assets/logo.png": True,
+            "docs/img/flow.svg": True,
+            # off the allowlist: Go runs
+            "src/new.go": False,
+            "web/embed.go": False,
+            "web/dist/index.html": False,          # //go:embed all:dist
+            ".claude/agents/reviewer.md": False,   # scripts/complexity/wiring_test.go reads one
+            ".claude/tooling": False,              # the submodule pointer
+            "docs/readme.md": False,               # Go tests read docs/
+            "README.md": False,
+            "CLAUDE.md": False,
             "Makefile": False,
-            "src/new.go": True,
-            "go.mod": True,
-            "tools/go.sum": True,
-            "pkg/x/testdata/case.json": True,
+            "go.mod": False,
+            "features/x/schema.sql": False,
+            "features/x/policy.yaml": False,
+            "pkg/x/testdata/logo.png": False,
+            "test/fixtures/logo.png": False,
+            "scripts/check.sh": False,
         }
         for path, want in cases.items():
             with self.subTest(path=path):
-                f = self.A / path
-                f.parent.mkdir(parents=True, exist_ok=True)
-                f.write_text("x\n")
-                tree = self.snap().tree
-                self.assertEqual(validator.go_change(self.R, self.base, tree), want)
-                f.unlink()
+                self.assertEqual(validator.non_go_path(path), want)
 
-    def test_go_change_counts_a_deleted_go_file(self):
-        (self.A / "src" / "gone.go").parent.mkdir(parents=True, exist_ok=True)
-        (self.A / "src" / "gone.go").write_text("package src\n")
-        with_go = self.R.commit_tree(self.snap().tree, [self.base], "add gone.go\n")
-        (self.A / "src" / "gone.go").unlink()
-        self.assertTrue(validator.go_change(self.R, with_go, self.snap().tree))
-        self.assertFalse(validator.go_change(self.R, self.base, self.base_tree))
+    def test_skip_go_race_reads_the_diff_and_fails_closed(self):
+        def tree_with(path):
+            f = self.A / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x\n")
+            t = self.snap().tree
+            f.unlink()
+            return t
+        self.assertTrue(validator.skip_go_race(self.R, self.base, tree_with("web/src/app.ts")))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("docs/readme.md")))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("src/new.go")))
+        # one Go path among non-Go paths: Go runs
+        (self.A / "web").mkdir(exist_ok=True)
+        (self.A / "web" / "a.ts").write_text("x\n")
+        (self.A / "src").mkdir(exist_ok=True)
+        (self.A / "src" / "b.go").write_text("package src\n")
+        self.assertFalse(validator.skip_go_race(self.R, self.base, self.snap().tree))
+        # a deleted Go file
+        with_go = self.R.commit_tree(self.snap().tree, [self.base], "add b.go\n")
+        (self.A / "src" / "b.go").unlink()
+        self.assertFalse(validator.skip_go_race(self.R, with_go, self.snap().tree))
+        # no change, or a diff that cannot be read: Go runs
+        self.assertFalse(validator.skip_go_race(self.R, self.base, self.base_tree))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, "0" * 40))
 
     def test_validator_argv_asks_to_skip_the_go_race_groups_only_when_told(self):
         def argv(**kw):
