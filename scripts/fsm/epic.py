@@ -1398,9 +1398,10 @@ class EpicSupervisor(sup.Supervisor):
         for sub_ in ("go-build", "tmp"):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
-        # A slice whose every changed path (base -> tree) is on the non-Go
-        # allowlist skips the Go race groups here; the merge queue still runs
-        # every group. A diff that cannot be read runs them.
+        # A slice whose every changed path (base -> tree) is web/ source
+        # skips the Go race groups here. Nothing else runs them for such a
+        # change (the merge queue does not run the Go unit groups); the
+        # scheduled run is the backstop. A diff that cannot be read runs them.
         skip_go_race = validator.skip_go_race(self.repo, base, tree)
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
                                      vdir / "repo", cache_dir, image or validator.IMAGE,

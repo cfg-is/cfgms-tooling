@@ -81,42 +81,24 @@ _BINARY_PASS_RE = re.compile(r"^PASS$")
 _MAKE_KILLED_RE = re.compile(r"^make(\[\d+\])?: \*\*\* .*(\] Killed|Error 137)$")
 
 #: Set in the validator container when every path the candidate changes is
-#: on the non-Go allowlist (`skip_go_race`). The cfgms Makefile is to read it
-#: and skip its Go -race test groups; until it does, the variable changes
-#: nothing. Merge-queue CI always runs every group.
+#: a web/ source file (`skip_go_race`). The cfgms Makefile is to read it and
+#: skip its Go -race test groups; until it does, the variable changes
+#: nothing. Nothing else runs those groups for such a change: the merge
+#: queue does not run the Go unit groups (test-suite.yml runs them only on
+#: dispatch, schedule and tags), so the scheduled run is the backstop.
 SKIP_GO_RACE_ENV = "CFGMS_VALIDATOR_SKIP_GO_RACE"
 
-# The non-Go allowlist (`non_go_path`). A path is on it only when no Go code
-# in cfgms builds, embeds (//go:embed) or reads it in a test. Checked against
-# cfgms develop (2026-12-20):
-#   //go:embed reads *.yaml (cmd/cfg/cmd/templates, features/controller/
-#     registration, features/modules/stdlib/*/module.yaml), *.sql
-#     (fleet/storage, entitygraph/providers/database), *.ps1
-#     (modules/extended/activedirectory/scripts) and web/dist (web/embed.go);
-#   Go tests read docs/** (*.md, deployment/*.cfg and compose files,
-#     examples/), CLAUDE.md, CODEOWNERS, Makefile, .claude/agents/*.md
-#     (scripts/complexity/wiring_test.go), module README.md files,
-#     docker-compose.test.yml, examples/, build/, scripts/, test/fixtures/
-#     and features/workflow/examples/*.yaml.
-# None of those is on the allowlist, so a slice touching *.md or docs/ still
-# runs Go. Every path that is not on the allowlist runs Go. A Go test that
-# starts reading an allowlisted path must take it off the list here; until
-# then the merge queue, which runs every group, finds it.
-#: Top-level trees with no Go input: GitHub metadata (minus the workflows),
-#: the web source (Go embeds only web/dist, built after the Go groups) and the
-#: agent configuration (minus `_NON_GO_EXCEPT`). Go tests that walk the
-#: repository read only *.go files (checked on develop).
-_NON_GO_TREES = (".github/", "web/", ".claude/")
-#: Paths under `_NON_GO_TREES` that Go embeds or reads, or that are not plain
-#: files: the workflows (Go tests check workflow wiring against the
-#: Makefile), the embedded web build, the agent definitions a Go test reads
-#: (scripts/complexity/wiring_test.go) and the tooling submodule pointer.
-_NON_GO_EXCEPT = (".github/workflows/", "web/dist/", ".claude/agents/", ".claude/tooling/")
-_NON_GO_EXACT_EXCEPT = (".claude/tooling",)
-#: Image files anywhere outside the excepted trees and test fixture trees.
-_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp")
-#: Directory names whose files Go tests read as fixtures.
-_FIXTURE_DIRS = ("testdata", "test", "fixtures")
+# The skip allowlist (`web_only_path`) is web/ source only, by the founder's
+# decision of 2026-12-20. Excluded inside web/:
+#   web/dist/**  -- web/embed.go embeds it (//go:embed all:dist), and
+#                   features/controller/api/spa.go serves it;
+#   *.go         -- web/embed.go is Go source.
+# Checked on cfgms develop: no //go:embed other than web/embed.go names web/,
+# and no Go file opens, reads or walks a path under web/ (the repository
+# walkers read only *.go files). Every other path, an empty diff and a diff
+# that cannot be read run the Go groups.
+_WEB_TREE = "web/"
+_WEB_EXCEPT = ("web/dist/",)
 
 
 #: The build caches a validator keeps between runs, under the shared root.
@@ -373,7 +355,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
     """`docker run -d` argv for one validator container. No credential of any kind.
     `base_branch` goes in as CFGMS_BASE_BRANCH; the entrypoint keeps it in the
     scrubbed environment make sees, so the cfgms gates read origin/<base>.
-    `skip_go_race` (every changed path on the non-Go allowlist, `skip_go_race()`) adds
+    `skip_go_race` (every changed path is web/ source, `skip_go_race()`) adds
     SKIP_GO_RACE_ENV=1, which the entrypoint also passes to make.
 
     Caches: `shared_cache` (a `shared_cache()` generation) gives go-build,
@@ -578,25 +560,17 @@ def killed_without_failure(text):
     return failures > 0
 
 
-def non_go_path(path):
-    """True when `path` is on the non-Go allowlist (see `_NON_GO_TREES`):
-    under .github/ (not .github/workflows/), web/ (not web/dist/) or
-    .claude/ (not .claude/agents/, not the .claude/tooling submodule), or an
-    image file outside test fixture directories. A `*.go` file is never on
-    it."""
+def web_only_path(path):
+    """True when `path` is a web/ source file: under web/, not under
+    web/dist/ (embedded by web/embed.go) and not a `*.go` file."""
     if path.endswith(".go"):
         return False
-    if path in _NON_GO_EXACT_EXCEPT or path.startswith(_NON_GO_EXCEPT):
-        return False
-    if path.startswith(_NON_GO_TREES):
-        return True
-    parts = path.split("/")
-    return path.lower().endswith(_IMAGE_EXTS) and not any(d in _FIXTURE_DIRS for d in parts[:-1])
+    return path.startswith(_WEB_TREE) and not path.startswith(_WEB_EXCEPT)
 
 
 def skip_go_race(repo, base, tree):
     """True only when the tree changes at least one path against `base` and
-    every changed path is on the non-Go allowlist (`non_go_path`). Added,
+    every changed path is a web/ source file (`web_only_path`). Added,
     deleted and modified paths count (`git diff-tree -r --no-renames`, so a
     rename names both paths). Fails closed: a diff that cannot be read, or
     no change at all, is False (the Go groups run)."""
@@ -605,7 +579,7 @@ def skip_go_race(repo, base, tree):
     except Exception:
         return False
     paths = [raw.decode("utf-8", "surrogateescape") for raw in out.split(b"\0") if raw]
-    return bool(paths) and all(non_go_path(p) for p in paths)
+    return bool(paths) and all(web_only_path(p) for p in paths)
 
 
 def failure_excerpt(text):

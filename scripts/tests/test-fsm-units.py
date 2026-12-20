@@ -561,38 +561,35 @@ class TestValidatorAndAgentArgv(RepoCase):
         r = self.verdict_for(["    stop_test.go:9: child exited: signal: killed"], code=0)
         self.assertEqual(r["verdict"], "pass")
 
-    def test_skip_go_race_only_when_every_path_is_on_the_allowlist(self):
+    def test_skip_go_race_only_for_web_source(self):
         cases = {
-            # on the allowlist: nothing Go builds, embeds or reads in a test
-            ".github/ISSUE_TEMPLATE/bug.md": True,
-            ".github/dependabot.yml": True,
+            # web/ source: the skip applies
             "web/src/app.ts": True,
             "web/package.json": True,
-            ".claude/commands/orc.md": True,
-            ".claude/settings.json": True,
-            "assets/logo.png": True,
-            "docs/img/flow.svg": True,
-            # off the allowlist: Go runs
-            "src/new.go": False,
-            ".github/workflows/test-suite.yml": False,   # Go tests check workflow wiring
-            "web/embed.go": False,
+            "web/package-lock.json": True,
+            "web/src/assets/logo.svg": True,
+            "web/.gitignore": True,
+            # everything else runs Go
+            "web/embed.go": False,                 # Go source
+            "web/x_test.go": False,
             "web/dist/index.html": False,          # //go:embed all:dist
-            ".claude/agents/reviewer.md": False,   # scripts/complexity/wiring_test.go reads one
-            ".claude/tooling": False,              # the submodule pointer
-            "docs/readme.md": False,               # Go tests read docs/
+            "web/dist/app/main.js": False,
+            "web": False,
+            "webapp/x.ts": False,
+            ".github/ISSUE_TEMPLATE/bug.md": False,
+            ".github/workflows/test-suite.yml": False,
+            ".claude/commands/orc.md": False,
+            ".claude/tooling": False,
+            "assets/logo.png": False,
+            "docs/readme.md": False,
             "README.md": False,
-            "CLAUDE.md": False,
             "Makefile": False,
             "go.mod": False,
-            "features/x/schema.sql": False,
-            "features/x/policy.yaml": False,
-            "pkg/x/testdata/logo.png": False,
-            "test/fixtures/logo.png": False,
-            "scripts/check.sh": False,
+            "src/new.go": False,
         }
         for path, want in cases.items():
             with self.subTest(path=path):
-                self.assertEqual(validator.non_go_path(path), want)
+                self.assertEqual(validator.web_only_path(path), want)
 
     def test_skip_go_race_reads_the_diff_and_fails_closed(self):
         def tree_with(path):
@@ -604,6 +601,8 @@ class TestValidatorAndAgentArgv(RepoCase):
             return t
         self.assertTrue(validator.skip_go_race(self.R, self.base, tree_with("web/src/app.ts")))
         self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("docs/readme.md")))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with(".github/dependabot.yml")))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("web/dist/index.html")))
         self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("src/new.go")))
         # one Go path among non-Go paths: Go runs
         (self.A / "web").mkdir(exist_ok=True)
