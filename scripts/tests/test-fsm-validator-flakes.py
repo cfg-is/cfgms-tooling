@@ -41,13 +41,38 @@ def fail_log(*tests, pkg="github.com/cfgis/cfgms/pkg/x"):
     return "\n".join(["ok  \tgithub.com/cfgis/cfgms/pkg/a\t1.0s"] + lines + MAKE_FAIL)
 
 
+FLAKY = [{"name": "bug"}, {"name": "flaky"}]
+
+
+def issue(number, title, body="", labels=FLAKY, state="OPEN"):
+    return {"number": number, "title": title, "body": body, "labels": labels, "state": state}
+
+
 FLAKE_ISSUES = [
-    {"number": 6407, "title": "cmd/steward: the alarm link sometimes never registers in "
-                              "TestRepair_BakedHost bad_signature on Windows", "body": ""},
-    {"number": 7001, "title": "pkg/x: two timing flakes",
-     "body": "Seen on queue runs.\nFlaky test: TestSlowLease\nFlaky test: `TestOther`\n"
-             "Not a flake: TestNotListed is mentioned only in prose.\n"},
+    issue(6407, "cmd/steward: the alarm link sometimes never registers in "
+                "TestRepair_BakedHost bad_signature on Windows"),
+    issue(7001, "pkg/x: two timing flakes",
+          "Seen on queue runs.\nFlaky test: TestSlowLease\nFlaky test: `TestOther`\n"
+          "Not a flake: TestNotListed is mentioned only in prose.\n"),
 ]
+
+
+class AdmitGate:
+    """A rerun gate that admits; records that it was asked and released."""
+
+    def __init__(self, admit=True):
+        self.admit, self.asked, self.released = admit, 0, 0
+
+    def __call__(self):
+        self.asked += 1
+        if not self.admit:
+            return None, "CAPACITY_FULL:count:slots=0"
+        gate = self
+
+        class Held:
+            def release(self):
+                gate.released += 1
+        return Held(), ""
 
 
 class FakeDocker:
@@ -79,14 +104,23 @@ class TestFlakeTests(unittest.TestCase):
 
     def test_a_closed_issue_or_test_main_names_nothing(self):
         got = validator.flake_tests([
-            {"number": 1, "title": "TestClosed flakes", "state": "CLOSED", "body": ""},
-            {"number": 2, "title": "TestMain leaks a server; Testing is not a test", "body": ""},
+            issue(1, "TestClosed flakes", state="CLOSED"),
+            issue(2, "TestMain leaks a server; Testing is not a test"),
         ])
         self.assertEqual(got, {})
 
+    def test_only_open_issues_with_the_flaky_label_count(self):
+        got = validator.flake_tests([
+            issue(1, "TestNoLabel flakes", "Flaky test: TestBodyOnly", labels=[{"name": "bug"}]),
+            issue(2, "TestNoLabels", labels=[]),
+            {"number": 3, "title": "TestLabelsMissing", "body": "", "state": "OPEN"},
+            {"number": 4, "title": "TestStateMissing", "body": "", "labels": FLAKY},
+            issue(5, "TestPlainNames", labels=["flaky"]),
+        ])
+        self.assertEqual(got, {"TestPlainNames": [5]})
+
     def test_two_issues_naming_one_test(self):
-        got = validator.flake_tests([{"number": 9, "title": "TestA flakes", "body": ""},
-                                     {"number": 3, "title": "TestA again", "body": ""}])
+        got = validator.flake_tests([issue(9, "TestA flakes"), issue(3, "TestA again")])
         self.assertEqual(got, {"TestA": [3, 9]})
 
 
@@ -155,11 +189,38 @@ class TestFlakeRerun(unittest.TestCase):
             return issues
         return fetch
 
-    def run_v(self, runs, flakes=None):
+    def run_v(self, runs, flakes=None, gate=None):
         d = FakeDocker(runs)
+        self.gate = gate or AdmitGate()
         argv = ["run", "-d", "--memory=4g", "--cpus=4", "--entrypoint", "x", "img"]
-        r = validator.run_validator(d, argv, "cfg-validate-1", 1, self.log, flakes=flakes)
+        r = validator.run_validator(d, argv, "cfg-validate-1", 1, self.log, flakes=flakes,
+                                    rerun_gate=self.gate)
         return r, d
+
+    def test_the_rerun_goes_through_the_capacity_gate(self):
+        r, d = self.run_v([(2, fail_log("TestSlowLease")), (0, "ok")], self.flakes())
+        self.assertEqual((r["verdict"], self.gate.asked), ("pass", 1))
+        self.assertGreaterEqual(self.gate.released, 1)
+
+    def test_no_capacity_keeps_the_first_fail_and_starts_no_rerun(self):
+        r, d = self.run_v([(2, fail_log("TestSlowLease")), (0, "ok")], self.flakes(),
+                          gate=AdmitGate(admit=False))
+        self.assertEqual((r["verdict"], r["exit_code"], len(d.argvs)), ("fail", 2, 1))
+        self.assertEqual(r["flake_rerun"]["outcome"], "rerun_no_capacity")
+        self.assertIn("did not start: no capacity", r["log_tail"])
+        self.assertIn("--- FAIL: TestSlowLease", r["log_tail"])
+
+    def test_a_gate_that_raises_keeps_the_first_fail(self):
+        def boom():
+            raise RuntimeError("probe")
+        r, d = self.run_v([(2, fail_log("TestSlowLease")), (0, "ok")], self.flakes(), gate=boom)
+        self.assertEqual((r["verdict"], len(d.argvs)), ("fail", 1))
+
+    def test_a_body_name_in_an_issue_without_the_label_starts_no_rerun(self):
+        unlabelled = [issue(7001, "pkg/x flakes", "Flaky test: TestSlowLease",
+                            labels=[{"name": "bug"}])]
+        r, d = self.run_v([(2, fail_log("TestSlowLease")), (0, "ok")], self.flakes(unlabelled))
+        self.assertEqual((r["verdict"], len(d.argvs), self.gate.asked), ("fail", 1, 0))
 
     def repeats(self):
         p = self.home / "flakes" / "repeats.jsonl"
@@ -230,7 +291,15 @@ class TestFlakeRerun(unittest.TestCase):
         self.assertEqual(r["flake_rerun"]["outcome"], "repeat")
         self.assertEqual(r["flake_rerun"]["repeated"], ["TestSlowLease"])
         self.assertIn("quarantine", r["log_tail"])
-        self.assertIn("#7001", r["log_tail"])
+        # the owner's validate.log holds only the last lines of the tail
+        # (epic.py VALIDATE_LOG_LINES): the note must be at its end too
+        last = "\n".join(r["log_tail"].splitlines()[-3:])
+        self.assertIn("KNOWN FLAKES, NOT THIS CHANGE", last)
+        self.assertIn("TestSlowLease (#7001)", last)
+        self.assertIn("TestSlowLease (#7001)", r["log_tail"].splitlines()[0]
+                      + r["log_tail"][:2000])
+        self.assertIn("KNOWN FLAKES, NOT THIS CHANGE", self.log.read_text())
+        self.assertLessEqual(len(r["log_tail"]), 20000)
         rec = self.repeats()
         self.assertEqual(len(rec), 1)
         self.assertEqual(rec[0]["tests"], {"TestSlowLease": [7001]})
@@ -250,6 +319,58 @@ class TestFlakeRerun(unittest.TestCase):
         self.assertEqual(r["exit_code"], 2)
         self.assertEqual(r["flake_rerun"]["outcome"], "rerun_infra_error")
         self.assertIn("--- FAIL: TestSlowLease", r["log_tail"])
+
+
+class TestCapacityRerunGate(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.lock_path = Path(self.tmp.name) / "capacity.lock"
+        self.now = [0.0]
+        self.sleeps = []
+
+    def gate(self, answers, wait=60, poll=15):
+        answers = list(answers)
+
+        def capacity():
+            return answers.pop(0) if answers else (False, "CAPACITY_FULL")
+
+        def sleep(s):
+            self.sleeps.append(s)
+            self.now[0] += s
+        return validator.capacity_rerun_gate(
+            wait=wait, poll=poll, capacity=capacity,
+            lock_factory=lambda: validator.CapacityLock(self.lock_path),
+            sleep=sleep, clock=lambda: self.now[0])
+
+    def test_admitted_returns_the_held_lock(self):
+        held, why = self.gate([(True, "CAPACITY_OK")])
+        self.assertEqual(why, "")
+        self.assertTrue(held.held)
+        self.assertFalse(validator.CapacityLock(self.lock_path).try_acquire())
+        held.release()
+        self.assertTrue(validator.CapacityLock(self.lock_path).try_acquire())
+
+    def test_admitted_after_a_refusal(self):
+        held, _ = self.gate([(False, "CAPACITY_FULL"), (True, "CAPACITY_OK")])
+        self.assertIsNotNone(held)
+        self.assertEqual(self.sleeps, [15])
+        held.release()
+
+    def test_never_admitted_gives_up_after_the_wait_and_releases_the_lock(self):
+        held, why = self.gate([], wait=60, poll=15)
+        self.assertIsNone(held)
+        self.assertEqual(why, "CAPACITY_FULL")
+        self.assertEqual(sum(self.sleeps), 60)
+        self.assertTrue(validator.CapacityLock(self.lock_path).try_acquire())
+
+    def test_a_busy_lock_is_waited_out_then_refused(self):
+        other = validator.CapacityLock(self.lock_path)
+        self.assertTrue(other.try_acquire())
+        self.addCleanup(other.release)
+        held, why = self.gate([(True, "CAPACITY_OK")], wait=30, poll=15)
+        self.assertIsNone(held)
+        self.assertEqual(why, "capacity lock busy")
 
 
 if __name__ == "__main__":

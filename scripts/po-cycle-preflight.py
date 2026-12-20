@@ -100,6 +100,7 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
 import time
@@ -3845,6 +3846,74 @@ def validator_develop_record():
     return _validator_json("develop.json")
 
 
+#: The validator's record of known flakes that failed on a run and on its
+#: flake rerun (fsm/validator.py record_flake_repeat).
+FLAKE_REPEATS_FILE = ("flakes", "repeats.jsonl")
+#: Only the last this many bytes of the record are read.
+FLAKE_REPEATS_MAX_BYTES = 256 * 1024
+_FLAKE_TEST_NAME_RE = re.compile(r"Test[A-Z0-9_][A-Za-z0-9_]{0,200}")
+
+
+def flake_quarantine_candidates(path=None, max_bytes=FLAKE_REPEATS_MAX_BYTES):
+    """[{test, issues, count, last_at, last_validator}], one per test in the
+    validator's flake repeat record, sorted by test name: the known flakes
+    that failed twice in a row on a validator, for quarantine. Orc hands each
+    to techlead.
+
+    Read safely: a missing or unreadable file, or one that is not a regular
+    file (a symlink is not followed), gives []. Only the last `max_bytes`
+    are read (a partial first line is dropped). A line that is not JSON, not
+    an object, or has no valid test name and issue numbers is skipped.
+    `count` is the number of records that name the test; `issues` are the
+    issue numbers of its latest record."""
+    p = Path(path) if path else validator_home().joinpath(*FLAKE_REPEATS_FILE)
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        start = max(0, st.st_size - max_bytes)
+        os.lseek(fd, start, os.SEEK_SET)
+        data = b""
+        while len(data) < st.st_size - start:
+            chunk = os.read(fd, st.st_size - start - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    lines = data.decode("utf-8", "replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    seen = {}
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or not isinstance(rec.get("tests"), dict):
+            continue
+        at = rec.get("at") if isinstance(rec.get("at"), str) else ""
+        who = rec.get("validator") if isinstance(rec.get("validator"), str) else ""
+        for test, issues in rec["tests"].items():
+            if not isinstance(test, str) or not _FLAKE_TEST_NAME_RE.fullmatch(test):
+                continue
+            if not isinstance(issues, list) or not issues or not all(
+                    isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in issues):
+                continue
+            e = seen.setdefault(test, {"test": test, "issues": [], "count": 0,
+                                       "last_at": "", "last_validator": ""})
+            e["count"] += 1
+            if at >= e["last_at"]:
+                e.update(issues=sorted(set(issues)), last_at=at[:40], last_validator=who[:80])
+    return [seen[k] for k in sorted(seen)]
+
+
 def compute_validate_develop(develop_sha, record, head_recs, capacity, validators,
                              attempts=validator_head_attempts, slots=None, now=None):
     """`validate_develop {sha}` when the base-branch tip has no validator
@@ -6494,6 +6563,9 @@ def main():
     develop_validation = validator_develop_record()
     out["validator_develop"] = develop_validation
     out["validator_gate_live"] = validator_gate_live()
+    # known flakes that failed twice in a row on a validator: orc hands each
+    # to techlead for quarantine (fsm/validator.py record_flake_repeat)
+    out["flake_quarantine_candidates"] = flake_quarantine_candidates()
     apply_validator_health(code_health, develop_validation, degraded_reasons)
     out["code_health"] = code_health
     # The host's tools against the pointer on develop (after code_health_check,
@@ -7054,6 +7126,7 @@ def build_summary(out, cache_path):
         # Draft body that could not be read (adr_publish_unknown): no build
         # path takes it, and a held Draft is not in the Draft drain list
         "adr_publish_held": out.get("adr_publish_held", []),
+        "flake_quarantine_candidates": out.get("flake_quarantine_candidates", []),
         "counts": {
             "ready": len(out.get("ready_stories", [])),
             "in_progress": len(out.get("in_progress_stories", [])),

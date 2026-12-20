@@ -294,14 +294,21 @@ A `fail` whose every failure is a `--- FAIL` test (`validator.failing_tests`:
 no kill, timeout, race, build failure or failure without a test) and whose
 every failing top-level test is named in an open cfgms issue with the
 `flaky` label (`validator.flake_tests`: a test name in the title, or a
-`Flaky test: <name>` body line) runs once more with the same argv: the whole
-`make test-agent-complete`, since make stopped at the failing recipe and the
-stages after it never ran (the kept Go test cache answers the packages that
-passed). A passing rerun is `pass`, with a note that names the flake issues.
-A rerun whose failures are again only known flakes stays `fail`; the tests
-that failed both times go to `<validator home>/flakes/repeats.jsonl` for
-quarantine. Any other rerun failure is a plain `fail`; an infra_error rerun
-keeps the first `fail`. The flake list is read with the supervisor's `gh`
+`Flaky test: <name>` body line; an issue without the label names nothing)
+runs once more with the same argv, after the host capacity lock and the
+`review` capacity gate admit it (`validator.capacity_rerun_gate`, at most
+`CFGMS_VALIDATOR_RERUN_GATE_WAIT_SECS`, default 600; not admitted: the first
+`fail` stands). The rerun is the whole `make test-agent-complete`, since make
+stopped at the failing recipe and the stages after it never ran (the kept Go
+test cache answers the packages that passed). A passing rerun is `pass`,
+with a note that names the flake issues. A rerun whose failures are again
+only known flakes stays `fail`; the log tail starts and ends with a note
+that names each such test and its issues, so the owner's `validate.log`
+shows it. The tests that failed both times go to
+`<validator home>/flakes/repeats.jsonl`; the preflight reads that file
+(bounded, bad lines skipped) into `flake_quarantine_candidates` (test,
+issues, count, last run) for orc to hand to techlead. Any other rerun
+failure is a plain `fail`; an infra_error rerun keeps the first `fail`. The flake list is read with the supervisor's `gh`
 only after a failed run; when it cannot be read, nothing is rerun.
 
 A slice gets `CFGMS_VALIDATOR_SKIP_GO_RACE=1`, which the entrypoint passes to

@@ -454,7 +454,8 @@ class ValidationCache:
         os.replace(tmp, self.path)
 
 
-def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, flakes=None):
+def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, flakes=None,
+                  rerun_gate=None):
     """Start the container, wait with a timeout, capture logs, remove it.
 
     `on_started` (no arguments) is called once `docker run -d` has returned,
@@ -466,7 +467,9 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, fl
     ([{number, title, body}], GhCLI.open_flake_issues); it is called only
     for a run that failed. When every failure of that run is a test named in
     an open flake issue (`failing_tests`, `flake_tests`), the same argv runs
-    once more (the flake rerun, `_flake_rerun`). None, or a list that cannot
+    once more (the flake rerun, `_flake_rerun`) once the host capacity gate
+    admits it (`rerun_gate`, default `capacity_rerun_gate`: a bounded wait;
+    not admitted keeps the first fail). None, or a list that cannot
     be read: no rerun.
 
     Returns {"verdict": "pass"|"fail"|"infra_error", "infra_kind", "exit_code",
@@ -480,7 +483,7 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, fl
     """
     res, raw = _run_once(docker, argv, name, timeout_min, on_started)
     if res["verdict"] == "fail" and flakes is not None:
-        rerun = _flake_rerun(docker, argv, name, timeout_min, res, raw, flakes)
+        rerun = _flake_rerun(docker, argv, name, timeout_min, res, raw, flakes, rerun_gate)
         if rerun is not None:
             res = rerun
     log = res.get("_log")
@@ -565,12 +568,25 @@ _RACE_RE = re.compile(r"^\s*WARNING: DATA RACE")
 _MAKE_ERROR_RE = re.compile(r"^make(\[\d+\])?: \*\*\*")
 
 
+def _has_flaky_label(labels):
+    """True when `labels` ([{name}] or [name], as gh returns them) holds
+    FLAKY_LABEL."""
+    if not isinstance(labels, list):
+        return False
+    for lab in labels:
+        name = lab.get("name") if isinstance(lab, dict) else lab
+        if isinstance(name, str) and name.lower() == FLAKY_LABEL:
+            return True
+    return False
+
+
 def flake_tests(issues):
     """{test name: [issue numbers]} of open flake issues: every Go test name
     in an issue's title, and the name on each `Flaky test: <name>` body line.
-    TestMain is no test. An issue whose `state` is given and is not OPEN
-    names nothing. Raises ValueError when `issues` is not a list of issues
-    with an int `number` (the caller then reruns nothing)."""
+    TestMain is no test. Only an issue whose `state` is OPEN and whose
+    `labels` hold FLAKY_LABEL counts; any other issue names nothing, whatever
+    its title or body say. Raises ValueError when `issues` is not a list of
+    issues with an int `number` (the caller then reruns nothing)."""
     if not isinstance(issues, list):
         raise ValueError("flake issue list is not a list")
     out = {}
@@ -578,7 +594,7 @@ def flake_tests(issues):
         if not isinstance(it, dict) or not isinstance(it.get("number"), int) \
                 or isinstance(it.get("number"), bool):
             raise ValueError("flake issue without a number")
-        if str(it.get("state") or "OPEN").upper() != "OPEN":
+        if str(it.get("state") or "").upper() != "OPEN" or not _has_flaky_label(it.get("labels")):
             continue
         names = set(_GO_TEST_RE.findall(str(it.get("title") or "")))
         names.update(_FLAKY_TEST_LINE_RE.findall(str(it.get("body") or "")))
@@ -664,7 +680,58 @@ def record_flake_repeat(name, tests):
         return False
 
 
-def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes):
+def _note_first_and_last(note, res):
+    """The log tail of `res` with `note` at its start and again at its end,
+    at most 20000 characters: the slice validator and the story supervisor
+    show the owner only the last lines of the log tail."""
+    head = _summary((res["_note"] + "\n" + note).strip(), res["_excerpt"], res["_tail"])
+    keep = max(0, 20000 - len(note) - 2)
+    return (head[:keep] + "\n\n" + note)[-20000:]
+
+
+#: How long a flake rerun waits for the host capacity gate before the first
+#: run's fail stands (seconds), and how often it asks.
+RERUN_GATE_WAIT_SECS = int(os.environ.get("CFGMS_VALIDATOR_RERUN_GATE_WAIT_SECS", "600"))
+RERUN_GATE_POLL_SECS = 15
+
+
+def capacity_rerun_gate(wait=None, poll=RERUN_GATE_POLL_SECS, capacity=None, lock_factory=None,
+                        sleep=time.sleep, clock=time.monotonic):
+    """The capacity gate for a flake rerun, as for any validator start: the
+    host capacity lock (CapacityLock) and then the capacity gate with kind
+    `review` (adapters.capacity_ok), asked again every `poll` seconds for at
+    most `wait` seconds (RERUN_GATE_WAIT_SECS). Returns (the held lock, "")
+    when admitted: the caller releases it once `docker run -d` returned.
+    Returns (None, reason) when not admitted in time; it never waits
+    longer. A gate that raises counts as not admitted."""
+    if capacity is None:
+        import adapters
+
+        def capacity():
+            return adapters.capacity_ok(kind="review")
+    lock_factory = lock_factory or CapacityLock
+    deadline = clock() + (RERUN_GATE_WAIT_SECS if wait is None else wait)
+    why = "capacity lock busy"
+    while True:
+        lock = lock_factory()
+        try:
+            got = lock.try_acquire()
+        except OSError as exc:
+            got, why = False, f"capacity lock: {type(exc).__name__}"
+        if got:
+            try:
+                ok, why = capacity()
+            except Exception as exc:
+                ok, why = False, f"capacity probe: {type(exc).__name__}"
+            if ok:
+                return lock, ""
+            lock.release()
+        if clock() >= deadline:
+            return None, str(why or "no capacity")[:200]
+        sleep(poll)
+
+
+def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes, gate=None):
     """The flake rerun of a failed run, or None when there is none.
 
     It runs only when every failure of the first run is a test failure
@@ -676,6 +743,9 @@ def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes):
     in the validator) answers every package that passed.
 
     - rerun passes: verdict pass, with a note that names the flake issues.
+    - the capacity gate does not admit the rerun in time (`gate`, default
+      `capacity_rerun_gate`): the first run's fail stands, outcome
+      "rerun_no_capacity".
     - rerun is an infra_error: the first run's fail stands.
     - rerun fails and every failure is again a test of an open flake issue:
       fail (the stages after it did not run), outcome "repeat"; the tests
@@ -698,13 +768,27 @@ def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes):
         return None
     hit = {t: known[t] for t in sorted(names)}
     issues = _issue_list(hit)
-    second, second_raw = _run_once(docker, argv, name, timeout_min)
     info = {"tests": hit, "issues": issues, "first_exit_code": first["exit_code"],
             "repeated": []}
+    which = f"{', '.join(sorted(names))} ({_refs(issues)})"
+    try:
+        held, why = (gate or capacity_rerun_gate)()
+    except Exception as exc:
+        held, why = None, f"capacity gate: {type(exc).__name__}"
+    if held is None:
+        note = (f"validator: the first run failed only in known flakes ({which}), but the "
+                f"flake rerun did not start: no capacity ({why}). The failure stands.")
+        return dict(first, log_tail=_summary((first["_note"] + "\n" + note).strip(),
+                                             first["_excerpt"], first["_tail"]),
+                    _log=(first.get("_log") or "") + "\n\n" + note + "\n",
+                    flake_rerun=dict(info, outcome="rerun_no_capacity"))
+    try:
+        second, second_raw = _run_once(docker, argv, name, timeout_min, on_started=held.release)
+    finally:
+        held.release()
     log = ((first.get("_log") or "") + "\n\n=== flake rerun ===\n" + (second.get("_log") or
                                                                        second["log_tail"]))
     duration = first["duration_seconds"] + second["duration_seconds"]
-    which = f"{', '.join(sorted(names))} ({_refs(issues)})"
     if second["verdict"] == "pass":
         note = (f"validator: flake rerun passed. The first run failed only in tests named in "
                 f"open flake issues: {which}; the rerun of the same validator passed.")
@@ -723,14 +807,16 @@ def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes):
         repeated = {t: known[t] for t in sorted(again & names)}
         if repeated:
             record_flake_repeat(name, repeated)
-        hit2 = {t: known[t] for t in sorted(again)}
-        note = (f"validator: known flakes failed on the run and on its flake rerun: "
-                f"{', '.join(sorted(again))} ({_refs(_issue_list(hit2))}). No other test "
-                "failed, but make stopped at them, so the stages after them did not run. "
-                "They wait for quarantine (recorded on the validator host).")
-        return dict(second, duration_seconds=duration, _log=log,
-                    log_tail=_summary((second["_note"] + "\n" + note).strip(),
-                                      second["_excerpt"], second["_tail"]),
+        twice = "; ".join(f"{t} ({_refs(known[t])})" for t in sorted(repeated)) or "none"
+        once = "; ".join(f"{t} ({_refs(known[t])})" for t in sorted(again - names))
+        note = ("validator: KNOWN FLAKES, NOT THIS CHANGE. These tests are named in open "
+                f"`flaky` issues and failed on the run and again on its flake rerun: {twice}."
+                + (f" Known flakes that failed only on the rerun: {once}." if once else "")
+                + " No other test failed. They wait for quarantine (recorded on the validator "
+                "host); do not try to fix them in this change. The verdict stays fail because "
+                "make stopped at them, so the stages after them did not run.")
+        return dict(second, duration_seconds=duration, _log=log + "\n\n" + note + "\n",
+                    log_tail=_note_first_and_last(note, second),
                     flake_rerun=dict(info, outcome="repeat", repeated=sorted(repeated)))
     note = (f"validator: the first run failed only in known flakes ({which}); the flake "
             "rerun failed with other failures, shown below.")
