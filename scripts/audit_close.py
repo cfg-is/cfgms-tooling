@@ -3,6 +3,7 @@
 audit_close.py: the closeout of one epic audit (cfgms-tooling issue #150).
 
   po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
+                         [--scope in|out] [--base <sha>] [--mode full|incremental]
                          [--expect-run <run id>]
 
 po-act.sh runs this file. The /orc main session calls it after the
@@ -31,6 +32,24 @@ epic whose status write failed would never be listed again.
   INCOMPLETE  refuse a closed epic (`epic_closed`), set the item to Blocked,
               post the block comment (the text of `po-act.sh block`, naming
               the run), post the marker followed by the lines of --gaps-file.
+
+--scope (INCOMPLETE only; canon decisions/2026-12-20-pipeline-speed-plan.md
+item 2): `in` when every gap is inside the epic's declared scope. The block
+comment then says that orc starts a fix run (`po-act.sh dispatch --epic <N>
+--audit-fix <run id>`, which epic_audit.py fix-check allows only on this
+marker), not that the founder decides. `out` (or no --scope) keeps the
+founder's gate. --base: the 40-hex origin commit the audit verified; the next
+audit checks what changed since it (epic_audit.py context). --mode: whether
+this audit was incremental; epic_audit.py makes the audit after two
+incremental ones in a row a full one. The marker:
+  <!-- cfgms-owner-epic-audit run=<id> verdict=<V>[ scope=in|out][ base=<sha>][ mode=<m>] -->
+With AUDIT_CONTEXT_DIR set (po-act.sh sets it), the mode comes from the
+record epic_audit.py context wrote for this run (<dir>/epic-<N>.json); no
+record, or one for another run, means full. A --mode that disagrees is
+refused (`mode_mismatch:<recorded>`); without --mode the recorded one is used.
+A marker with a repeated key counts as no marker. For one run the newest
+marker wins: a call whose verdict and scope differ from the newest marker
+of the run posts a new marker (and block comment) after it.
 
 The item: the run's item id (run.json `item_id`), else `project-queue.sh
 add-issue <N>`. The status write is the only GraphQL step. Every issue read,
@@ -62,7 +81,8 @@ AUDIT_BLOCK_POSTED:<N> | AUDIT_BLOCK_EXISTS:<N>,
 AUDIT_MARKER_POSTED:<N>:<verdict>:run=<id> | AUDIT_MARKER_EXISTS:<N>:<verdict>:run=<id>.
 
 Refusals: AUDIT_CLOSE_REFUSED:usage, :<N>:verdict_required,
-:<N>:complete_takes_no_gaps_file, :<N>:incomplete_needs_gaps_file (exit 2);
+:<N>:complete_takes_no_gaps_file, :<N>:incomplete_needs_gaps_file,
+:<N>:complete_takes_no_scope (exit 2);
 :<N>:gaps_file_missing | gaps_file_not_regular | gaps_file_too_large |
 gaps_file_not_utf8 | gaps_file_control_chars (NUL or a C0 control other than
 tab and newline) | gaps_file_empty | gaps_file_has_marker |
@@ -104,6 +124,12 @@ PER_PAGE = 100
 CALL_TIMEOUT = 60
 SECONDARY_BACKOFF_SECS = 60
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
+SCOPES = ("in", "out")
+MODES = ("full", "incremental")
+FULL_MARKER_RE = re.compile(
+    r"<!-- cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)((?: [a-z]+=[A-Za-z0-9._-]+)*) -->")
+ATTR_RE = re.compile(r" ([a-z]+)=([A-Za-z0-9._-]+)")
+BASE_RE = re.compile(r"^[0-9a-f]{40}$")
 RETRY_AFTER_RE = re.compile(r"retry-after:?\s*(\d+)", re.I)
 # The credential-shape check of pipeline-helper.sh (secret-check), used, not
 # copied: always the helper beside this file, never a test stand-in.
@@ -124,19 +150,27 @@ def refuse(n, reason, rc=EXIT_REFUSED):
     sys.exit(rc)
 
 
-def marker(run_id, verdict):
-    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s -->" % (run_id, verdict)
+def marker(run_id, verdict, scope=None, base=None, mode=None):
+    attrs = "".join(" %s=%s" % (k, v) for k, v in (("scope", scope), ("base", base), ("mode", mode))
+                    if v)
+    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s%s -->" % (run_id, verdict, attrs)
 
 
-def block_reason(run_id):
+def block_reason(run_id, scope=None):
+    if scope == "in":
+        return ("Epic audit of owner run %s: INCOMPLETE. Every gap is inside the epic's "
+                "scope: orc starts a fix run." % run_id)
     return ("Epic audit of owner run %s: INCOMPLETE. No new owner run starts until "
             "the founder decides." % run_id)
 
 
-def block_body(run_id):
-    # The body of `po-act.sh block <N> <reason>`.
+def block_body(run_id, scope=None):
+    # The body of `po-act.sh block <N> <reason>`; an in-scope audit goes to
+    # orc's fix run, not to the founder.
     ts = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%MZ")
-    return "## Pipeline blocked — %s\n\n%s\n\n_Escalated to founder by PO cycle._\n" % (ts, block_reason(run_id))
+    tail = ("_A fix run by orc; no founder start._" if scope == "in"
+            else "_Escalated to founder by PO cycle._")
+    return "## Pipeline blocked — %s\n\n%s\n\n%s\n" % (ts, block_reason(run_id, scope), tail)
 
 
 # --- arguments -----------------------------------------------------------
@@ -145,16 +179,29 @@ def parse_args(argv):
     if not argv or not re.fullmatch(r"[1-9][0-9]{0,9}", argv[0]):
         refuse(None, "usage", EXIT_USAGE)
     n = int(argv[0])
-    verdict, gaps, expect = None, None, None
+    verdict, gaps, expect, scope, base, mode = None, None, None, None, None, None
     rest = argv[1:]
     while rest:
         flag = rest[0]
-        if flag not in ("--verdict", "--gaps-file", "--expect-run") or len(rest) < 2:
+        if (flag not in ("--verdict", "--gaps-file", "--expect-run", "--scope", "--base", "--mode")
+                or len(rest) < 2):
             refuse(None, "usage", EXIT_USAGE)
         if flag == "--verdict":
             verdict = rest[1]
         elif flag == "--gaps-file":
             gaps = rest[1]
+        elif flag == "--scope":
+            scope = rest[1]
+            if scope not in SCOPES:
+                refuse(None, "usage", EXIT_USAGE)
+        elif flag == "--mode":
+            mode = rest[1]
+            if mode not in MODES:
+                refuse(None, "usage", EXIT_USAGE)
+        elif flag == "--base":
+            base = rest[1]
+            if not BASE_RE.match(base):
+                refuse(None, "usage", EXIT_USAGE)
         else:
             expect = rest[1]
             if not RUN_ID_RE.match(expect):
@@ -166,7 +213,9 @@ def parse_args(argv):
         refuse(n, "complete_takes_no_gaps_file", EXIT_USAGE)
     if verdict == "INCOMPLETE" and gaps is None:
         refuse(n, "incomplete_needs_gaps_file", EXIT_USAGE)
-    return n, verdict, gaps, expect
+    if verdict == "COMPLETE" and scope is not None:
+        refuse(n, "complete_takes_no_scope", EXIT_USAGE)
+    return n, verdict, gaps, expect, scope, base, mode
 
 
 def secret_rule_hit(text):
@@ -370,7 +419,53 @@ def autonomous():
     return v not in ("", "0", "false", "no")
 
 
-def close_out(repo, n, verdict, gaps_text, run_row, pq):
+def newest_marker(bodies, run_id):
+    """The attributes of the newest well-formed marker for `run_id` in
+    `bodies`, or None. A marker with a repeated key is no marker."""
+    newest = None
+    for body in bodies:
+        for m in FULL_MARKER_RE.finditer(body):
+            if m.group(1) != run_id:
+                continue
+            attrs = {}
+            for k, v in ATTR_RE.findall(m.group(2) or ""):
+                if k in attrs:
+                    attrs = None
+                    break
+                attrs[k] = v
+            if attrs is not None:
+                newest = attrs
+    return newest
+
+
+def context_mode(n, run_id, mode):
+    """The audit mode: the one audit-context recorded for `run_id`."""
+    d = os.environ.get("AUDIT_CONTEXT_DIR") or ""
+    if not d:
+        return mode
+    recorded = "full"
+    try:
+        fd = os.open(os.path.join(d, "epic-%d.json" % n), os.O_RDONLY | os.O_NOFOLLOW)
+    except FileNotFoundError:
+        fd = None
+    except OSError:
+        refuse(n, "context_record_unreadable")
+    if fd is not None:
+        with os.fdopen(fd) as fh:
+            try:
+                rec = json.loads(fh.read(4096))
+            except ValueError:
+                rec = None
+        if not isinstance(rec, dict):
+            refuse(n, "context_record_unreadable")
+        if rec.get("run") == run_id and rec.get("mode") in MODES:
+            recorded = rec["mode"]
+    if mode is not None and mode != recorded:
+        refuse(n, "mode_mismatch:%s" % recorded)
+    return recorded
+
+
+def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None):
     run_id = run_row["run_id"]
     changed = False
 
@@ -388,7 +483,11 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
     other = sorted(verdicts - {verdict})
     if other:
         refuse(n, "audited_as:%s" % ",".join(other))
-    marker_exists = verdict in verdicts
+    # the newest marker of the run wins: the same verdict with another scope
+    # is a new close-out, posted after the old marker
+    last = newest_marker(bodies, run_id)
+    marker_exists = (last is not None and last.get("verdict") == verdict
+                     and last.get("scope") == scope)
 
     status = STATUS_OF[verdict]
     if marker_exists:
@@ -424,17 +523,17 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
             print("AUDIT_EPIC_ALREADY_CLOSED:%d" % n)
 
     if verdict == "INCOMPLETE":
-        if any(block_reason(run_id) in b for b in bodies):
+        if any(block_reason(run_id, scope) in b for b in bodies):
             print("AUDIT_BLOCK_EXISTS:%d" % n)
         else:
-            post_comment(repo, n, block_body(run_id), "block_comment")
+            post_comment(repo, n, block_body(run_id, scope), "block_comment")
             changed = True
             print("AUDIT_BLOCK_POSTED:%d" % n)
 
     if marker_exists:
         print("AUDIT_MARKER_EXISTS:%d:%s:run=%s" % (n, verdict, run_id))
     else:
-        body = marker(run_id, verdict) + ("\n" + gaps_text if gaps_text else "")
+        body = marker(run_id, verdict, scope, base, mode) + ("\n" + gaps_text if gaps_text else "")
         post_comment(repo, n, body, "marker")
         changed = True
         print("AUDIT_MARKER_POSTED:%d:%s:run=%s" % (n, verdict, run_id))
@@ -443,7 +542,7 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq):
 
 
 def main(argv):
-    n, verdict, gaps_path, expect = parse_args(argv)
+    n, verdict, gaps_path, expect, scope, base, mode = parse_args(argv)
     if autonomous():
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
@@ -451,8 +550,9 @@ def main(argv):
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]
     run_row = find_run(n, helper, expect)
+    mode = context_mode(n, run_row["run_id"], mode)
     try:
-        close_out(repo, n, verdict, gaps_text, run_row, pq)
+        close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode)
     except StepFailed as exc:
         if RATE_LIMIT_RE.search(exc.text):
             reset = getattr(exc, "reset", None)
