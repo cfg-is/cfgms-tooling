@@ -70,7 +70,7 @@ class TestFreeRound(EpicRunCase):
         # the full validation ran again, on the new tree
         self.assertEqual(len(self.recs("validate_start")), 2)
         pids = self.snap_patch_ids(1)
-        self.assertRegex(pids[1], r"^[0-9a-f]{40}$")
+        self.assertRegex(pids[1], r"^verbatim:[0-9a-f]{40}$")
         self.assertEqual(pids[2], pids[1])
         free = [r for r in self.recs("slice_transition")
                 if r["slice"] == 1 and r["round"] == 2 and r["event"] == "submitted"][0]
@@ -102,22 +102,76 @@ class TestFreeRound(EpicRunCase):
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
 
-    def test_the_same_patch_on_the_same_base_uses_a_round(self):
-        # Only white space differs: the same patch-id. The base did not move,
-        # so the resubmit is a fix attempt and takes a round.
+    def test_the_same_patch_on_the_same_base_gets_no_free_round(self):
+        # The same patch on the same base is the same tree: refused as "no
+        # change" before any round is taken, free or not, and no validator.
         self.f.plan({"owner": [
             [write("src/a.go", "package src\n// FAIL_VALIDATION\n"), submit(1)],
-            [write("src/a.go", "package src\n//   FAIL_VALIDATION\n"), submit(1)],
+            [submit(1, expect=1)],
             [BLOCKED],
         ]})
         self.launch()
-        rc, out = self.finish()
-        self.assertEqual([s["exit"] for s in self.submits()], [0, 0])
+        self.finish()
+        self.assertEqual([s["exit"] for s in self.submits()], [0, 1])
+        self.assertIn("no change since this slice's last snapshot", self.submits()[1]["output"])
+        self.assertEqual(self.submitted(1), [(1, "round_left")])
+        self.assertEqual(self.status(1)["rounds_left"], 2)
+        self.assertEqual(len(self.recs("validate_start")), 1)
+
+    def white_space_change_on_a_moved_base(self, before, after):
+        self.f.plan({"owner": [
+            [write("src/a.go", before), submit(1), {"op": "wait_pr", "slice": 1},
+             {"op": "wait_flag", "name": "moved"},
+             write("src/new_on_develop.go", self.NEW), write("src/a.go", after), submit(1)],
+            [DONE],
+        ]})
+        self.launch()
+        self.wait_pr(1)
+        self.f.commit_on("develop", {"src/new_on_develop.go": self.NEW})
+        self.flag("moved")
+        self.wait_for("round 2 published", lambda: len(self.recs("slice_published")) == 2)
         self.assertEqual(self.submitted(1), [(1, "round_left"), (2, "round_left")])
-        pids = self.snap_patch_ids(1)
-        self.assertRegex(pids[1], r"^[0-9a-f]{40}$")
-        self.assertEqual(pids[2], pids[1])
         self.assertEqual(self.status(1)["rounds_left"], 1)
+        pids = self.snap_patch_ids(1)
+        self.assertNotEqual(pids[2], pids[1])
+        self.merge(self.open_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+
+    def test_a_dedent_on_a_moved_base_uses_a_round(self):
+        # one line moves out of the block by its indent only (as in Python)
+        self.white_space_change_on_a_moved_base(
+            "def a(x):\n    if x:\n        b()\n        c()\n",
+            "def a(x):\n    if x:\n        b()\n    c()\n")
+
+    def test_tabs_for_spaces_on_a_moved_base_uses_a_round(self):
+        self.white_space_change_on_a_moved_base("package src\n\nvar A = 1\n\nfunc B() {\n    C()\n}\n",
+                                                "package src\n\nvar A = 1\n\nfunc B() {\n\tC()\n}\n")
+
+    def test_a_base_that_is_not_the_tip_uses_a_round(self):
+        # develop moved twice; the owner merges only the first commit. The
+        # diff is unchanged, but only a submit on the tip is free: stepping
+        # one commit at a time would give a free round for each.
+        d1 = {"src/new_on_develop.go": self.NEW}
+        self.f.plan({"owner": [
+            [write("src/a.go", A), submit(1), {"op": "wait_pr", "slice": 1},
+             {"op": "wait_flag", "name": "moved"},
+             write("src/new_on_develop.go", self.NEW), submit(1, base="develop~1")],
+            [DONE],
+        ]})
+        self.launch()
+        self.wait_pr(1)
+        self.f.commit_on("develop", d1)
+        self.f.commit_on("develop", {"docs/later.md": "later\n"})
+        self.flag("moved")
+        self.wait_for("round 2 published", lambda: len(self.recs("slice_published")) == 2)
+        self.assertEqual(self.submitted(1), [(1, "round_left"), (2, "round_left")])
+        self.assertEqual(self.status(1)["rounds_left"], 1)
+        pids = self.snap_patch_ids(1)
+        self.assertEqual(pids[2], pids[1])              # the same patch: the tip rule decided
+        self.merge(self.open_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
 
     def test_no_earlier_snapshot_uses_a_round(self):
         # Round 1 is refused at the snapshot (a protected path): no snapshot
@@ -171,8 +225,9 @@ class _Probe:
     patch_id = epic.EpicSupervisor.patch_id
     free_resubmit = epic.EpicSupervisor.free_resubmit
 
-    def __init__(self, repo, book, ws_tree):
+    def __init__(self, repo, book, ws_tree, tip):
         self.repo, self.book, self.ws_tree, self.logs = repo, book, ws_tree, []
+        self.x = {"develop": tip}                  # the base branch tip, as fetch_develop sets it
 
     def workspace_tree(self, parent_commit):
         return self.ws_tree
@@ -212,43 +267,59 @@ class TestOldRecordFallback(unittest.TestCase):
         (self.tmp / "gitconfig").write_text("")
         self.repo = gitops.Repo(w / ".git", self.tmp, self.tmp / "gitconfig")
 
-    def old_round(self, run_id, snap_tree, snap_parent):
+    def old_round(self, run_id, snap_tree, snap_parent, **extra):
         """Round 1 of slice 1, validated and failed, with a candidate record
-        of an older supervisor (no snap_ values, no snap_patch_id). Returns
-        the book as a restarted supervisor reads it."""
+        of an older supervisor (no snap_ values; no snap_patch_id unless
+        `extra` gives one). Returns the book as a restarted supervisor reads
+        it."""
         run = state.RunDir(run_id, base=self.tmp / "runs")
         run.create({"mode": "epic"})
         book = S.SliceBook(run)
         book.take(1, "submitted")
         book.take(1, "ok")
         run.append("slice_candidate", slice=1, round=1, commit="c" * 40, tree=snap_tree,
-                   parent=snap_parent)
+                   parent=snap_parent, **extra)
         book.take(1, "up_to_date")
         book.take(1, "fail")
-        again = S.SliceBook(run)
-        self.assertEqual(again.latest_candidate(1)["snap_patch_id"], "")
-        return again
+        return S.SliceBook(run)
 
     def test_an_old_record_and_an_unchanged_diff_on_a_moved_base_is_free(self):
-        book = self.old_round("epic-900-old", self.t0, self.base0)
-        probe = _Probe(self.repo, book, self.t1)
-        free = probe.free_resubmit(1, S.Parent(self.d1, 0))
-        self.assertIsNotNone(free, probe.logs)
-        self.assertEqual((free["base"], free["previous_base"], free["tree"]),
-                         (self.d1, self.base0, self.t1))
-        self.assertEqual(free["patch_id"], probe.patch_id(self.base0, self.t0))
-        self.assertRegex(free["patch_id"], r"^[0-9a-f]{40}$")
-        res = book.take(1, "submitted", free_base=free["base"])
-        c = book.get(1).ctx
-        self.assertEqual((res.consume, c.round, c.round_budget),
-                         ("free_round", 2, S.DEFAULT_ROUND_BUDGET - 1))
+        # no snap_patch_id, and one of another mode (`--stable`, no prefix):
+        # both are computed again from snap_parent and snap_tree
+        for i, extra in enumerate(({}, {"snap_patch_id": "0" * 40})):
+            with self.subTest(extra=extra):
+                book = self.old_round(f"epic-900-old{i}", self.t0, self.base0, **extra)
+                probe = _Probe(self.repo, book, self.t1, self.d1)
+                free = probe.free_resubmit(1, S.Parent(self.d1, 0))
+                self.assertIsNotNone(free, probe.logs)
+                self.assertEqual((free["base"], free["previous_base"], free["tree"]),
+                                 (self.d1, self.base0, self.t1))
+                self.assertEqual(free["patch_id"], probe.patch_id(self.base0, self.t0))
+                self.assertRegex(free["patch_id"], r"^verbatim:[0-9a-f]{40}$")
+                res = book.take(1, "submitted", free_base=free["base"])
+                c = book.get(1).ctx
+                self.assertEqual((res.consume, c.round, c.round_budget),
+                                 ("free_round", 2, S.DEFAULT_ROUND_BUDGET - 1))
+
+    def test_a_base_that_is_not_the_tip_is_not_free(self):
+        book = self.old_round("epic-900-notip", self.t0, self.base0)
+        probe = _Probe(self.repo, book, self.t1, "f" * 40)
+        self.assertIsNone(probe.free_resubmit(1, S.Parent(self.d1, 0)))
+        probe = _Probe(self.repo, book, self.t1, "")
+        self.assertIsNone(probe.free_resubmit(1, S.Parent(self.d1, 0)))
+
+    def test_patch_id_keeps_white_space_and_ignores_line_numbers(self):
+        probe = _Probe(self.repo, None, "", "")
+        self.assertEqual(probe.patch_id(self.base0, self.t0), probe.patch_id(self.d1, self.t1))
+        self.assertEqual(probe.patch_id(self.base0, self.base0 + "^{tree}"), "")   # empty diff
+        self.assertEqual(probe.patch_id(self.base0, "e" * 40), "")                 # git fails
 
     def test_an_old_record_that_git_cannot_resolve_takes_a_round(self):
         missing = "e" * 40
         for i, (snap_tree, snap_parent) in enumerate(((missing, self.base0), (self.t0, missing))):
             with self.subTest(snap_tree=snap_tree, snap_parent=snap_parent):
                 book = self.old_round(f"epic-900-bad{i}", snap_tree, snap_parent)
-                probe = _Probe(self.repo, book, self.t1)
+                probe = _Probe(self.repo, book, self.t1, self.d1)
                 self.assertIsNone(probe.free_resubmit(1, S.Parent(self.d1, 0)))
                 res = book.take(1, "submitted")
                 c = book.get(1).ctx

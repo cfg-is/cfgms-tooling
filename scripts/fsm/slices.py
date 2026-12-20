@@ -19,7 +19,7 @@ a new round. A `submitted` event consumes one round of `round_budget`
 slice terminates.
 
 Free resubmit. One kind of new round uses no round of the budget: the owner
-merged a newer base commit (or resolved a conflict with it) and the slice's
+merged the base branch tip (or resolved a conflict with it) and the slice's
 own diff is the same patch as before. The supervisor decides that from git
 data it computes itself (epic.py `free_resubmit`) and names the new base in
 `take(..., free_base=)`. The book allows it once per base commit
@@ -451,8 +451,9 @@ class Slice:
         #: a round. A slice that builds on this one is measured against
         #: `snap_commit`, or a merge of it onto a later develop commit
         #: (epic.parent_for_workspace); the "no change" rule reads both.
-        #: `snap_patch_id` is the `git patch-id --stable` of the snapshot's
-        #: diff (snap_parent -> snap_tree); "" when it was not computed.
+        #: `snap_patch_id` is the `git patch-id --verbatim` of the snapshot's
+        #: diff (snap_parent -> snap_tree), as "verbatim:<id>"; "" when it
+        #: was not computed.
         self.candidates = {}
         self.pr = 0
         self.branch = ""

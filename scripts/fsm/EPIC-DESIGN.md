@@ -390,13 +390,18 @@ submit. A FAILED slice ends the whole run as FAILED.
   whose slice diff is the same patch as the slice's latest snapshot, on a
   newer base, uses no round of the budget, also at 0 rounds left. It still
   goes through SNAPSHOT, SYNC and the full validation. "The same patch":
-  `git patch-id --stable` of the diff from the parent commit to the snapshot
-  tree, each on its own base. The supervisor computes it from its own
-  snapshot and records it on every `slice_candidate` record
-  (`snap_patch_id`); for an older record without it, the supervisor computes
-  it from the recorded `snap_parent` and `snap_tree`. "A newer base": the
-  new parent commit is not the parent of that snapshot and has it as an
-  ancestor. One free round per base commit (`free_bases` in the slice
+  `git patch-id --verbatim` of the diff from the parent commit to the
+  snapshot tree, each on its own base. It ignores line numbers and keeps
+  white space, so a dedent or a tab for spaces is a change. The supervisor
+  computes it from its own snapshot and records it on every
+  `slice_candidate` record (`snap_patch_id`, as `verbatim:<id>`); for a
+  record without it, or with a value of another mode, the supervisor
+  computes it from the recorded `snap_parent` and `snap_tree`. A git with no
+  `--verbatim` (older than 2.39) gives no id, so a round. "A newer base": the
+  new parent commit is the base branch tip the supervisor fetched for this
+  submit, is not the parent of that snapshot, and has it as an ancestor. A
+  base between the two takes a round, so stepping the base one commit at a
+  time gives no free rounds. One free round per base commit (`free_bases` in the slice
   context); a free round never adds rounds. A missing snapshot, any git
   error or any difference takes a round. A workspace that changes between
   the check and the snapshot → REJECTED (`changed_during_submit`), and that

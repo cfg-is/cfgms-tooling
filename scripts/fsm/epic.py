@@ -166,6 +166,9 @@ VALIDATE_LOG_LINES = 200
 #: First line of validate.log when a slice is REJECTED because an OOM kill or
 #: a Go test timeout came back on the validator's free retry of the same head.
 REPEATED_KILL_NOTE = "OOM/timeout repeated on the same head; likely the candidate"
+#: The mode of a recorded snap_patch_id (`git patch-id --verbatim`). A value
+#: without it is of another mode and is computed again, never compared.
+PATCH_ID_PREFIX = "verbatim:"
 #: Files in canon and memory smaller than this are not compared with the
 #: candidate: an empty file or a one-line file is equal to many public files.
 PRIVATE_MIN_BYTES = 64
@@ -1412,35 +1415,45 @@ class EpicSupervisor(sup.Supervisor):
         return snap.tree
 
     def patch_id(self, parent_commit, tree):
-        """`git patch-id --stable` of the diff `parent_commit` -> `tree`, or ""
-        when the diff is empty or git fails. Line numbers and whitespace do
-        not change it, so the same change on a newer base has the same id."""
+        """`git patch-id --verbatim` of the diff `parent_commit` -> `tree`,
+        as PATCH_ID_PREFIX + the id, or "" when the diff is empty or git fails
+        (a git older than 2.39 has no --verbatim: "", so a round is taken).
+        Line numbers do not change it, so the same change on a newer base has
+        the same id. White space does: a dedent or a tab for spaces is a
+        change. The prefix names the mode; a stored value without it (an
+        older mode) is never compared."""
         try:
             diff = self.repo.git("diff-tree", "-p", "--no-color", "--no-renames", "--full-index",
                                  "--binary", parent_commit, tree, check=False)
             if diff.returncode != 0 or not diff.stdout.strip():
                 return ""
-            out = self.repo.git("patch-id", "--stable", input_bytes=diff.stdout, check=False)
+            out = self.repo.git("patch-id", "--verbatim", input_bytes=diff.stdout, check=False)
         except (gitops.GitError, OSError, subprocess.SubprocessError):
             return ""
         words = out.stdout.decode("ascii", "replace").split() if out.returncode == 0 else []
-        return words[0] if words and re.fullmatch(r"[0-9a-f]{40}", words[0]) else ""
+        ok = words and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", words[0])
+        return PATCH_ID_PREFIX + words[0] if ok else ""
 
     def free_resubmit(self, n, parent):
         """The facts of a free resubmit of slice `n` on `parent`, or None.
 
         Free (canon 2026-12-09, "develop-merge-with-unchanged-slice-diff-costs-
         no-round"): the base moved forward, from the parent of the slice's
-        latest snapshot to a newer commit that has it as an ancestor, and the
-        workspace's diff on the new base is the same patch (`git patch-id
-        --stable`) as that snapshot's diff on its own base. Every value comes
-        from git and the supervisor's own records, none from the owner's
-        request. Anything missing, any git error, any difference: None, and
-        the submit takes a round. The book allows one free round per base."""
+        latest snapshot to the base branch tip the supervisor fetched (which
+        has it as an ancestor), and the workspace's diff on the new base is
+        the same patch (`git patch-id --verbatim`) as that snapshot's diff on
+        its own base. Only the tip: an owner cannot step the base one commit
+        at a time for a free round each. Every value comes from git and the
+        supervisor's own records, none from the owner's request. Anything
+        missing, any git error, any difference: None, and the submit takes a
+        round. The book allows one free round per base."""
         try:
             prev = self.book.latest_candidate(n)
             if not prev:
                 return None
+            tip = self.x.get("develop")
+            if parent.builds_on or not tip or parent.commit != tip:
+                return None                   # only a submit on the base branch tip
             prev_parent, prev_tree = prev.get("snap_parent", ""), prev.get("snap_tree", "")
             if not prev_parent or not prev_tree or prev_parent == parent.commit:
                 return None                   # no earlier diff, or the base did not move
@@ -1449,7 +1462,10 @@ class EpicSupervisor(sup.Supervisor):
             s = self.book.get(n)
             if parent.commit in s.ctx.free_bases:
                 return None                   # this base had its free round
-            prev_pid = prev.get("snap_patch_id") or self.patch_id(prev_parent, prev_tree)
+            prev_pid = prev.get("snap_patch_id", "")
+            if not prev_pid.startswith(PATCH_ID_PREFIX):
+                # not recorded, or recorded in another mode: computed again
+                prev_pid = self.patch_id(prev_parent, prev_tree)
             if not prev_pid:
                 return None
             tree = self.workspace_tree(parent.commit)
