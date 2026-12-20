@@ -306,6 +306,22 @@ class TestWipPush(EpicRunCase):
         self.assertIn("develop moved", self.f.remote_show(head, "src/util.go"))
         self.assertEqual(self.f.remote_head(f"{WIP}-{self.run_dir.name}"), "")
 
+    def test_an_earlier_edit_of_a_file_the_base_changed_too_is_kept(self):
+        """Run 1 edited src/util.go; the base then changed src/util.go as
+        well. Run 2, on the new base, does not touch it: its tree has the new
+        base's util.go, and run 1's edit would be hidden. It is kept."""
+        mine = "package src\n\n// run 1\nfunc U() int {\n\treturn 9\n}\n"
+        earlier = self.f.commit_on(WIP, {"src/util.go": mine}, message="WIP of an earlier run")
+        self.f.commit_on("develop", {"src/util.go": self.UTIL1}, message="base moved")
+        self.f.plan({"owner": [[write("src/a.go", "package src\n"), BLOCKED]]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)                      # owner_blocked
+        self.assertEqual(self.f.remote_head(WIP), earlier)
+        pushed = [n for n in self.wip_notes() if n["result"] == "pushed"]
+        self.assertEqual([(n["branch"], n["kept_files"]) for n in pushed],
+                         [(f"{WIP}-{self.run_dir.name}", ["src/util.go"])], self.wip_notes())
+
     def test_wip_branch_names(self):
         rid = "epic-900-20261220T131346Z-8eaf1c"
         self.assertTrue(epic.is_wip_branch(900, WIP))

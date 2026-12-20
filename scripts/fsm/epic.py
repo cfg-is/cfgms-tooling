@@ -2364,21 +2364,24 @@ class EpicSupervisor(sup.Supervisor):
             return None
         return out.stdout.decode().strip() or None
 
-    def _wip_lost(self, base_tree, tip, tree):
+    def _wip_lost(self, base_tree, tip, tree, current_base_tree):
         """What a push of `tree` over `tip` would hide from the next run: each
-        path that `tip` changed against `base_tree` (an add, an edit or a
-        delete) where `tree` still has the base version: the same blob as
-        the base, or, for a path that `tip` added or edited, no file at all.
-        A path that `tree` changed in its own way is this run's work, not a
-        loss. A gitlink (.claude/tooling) is not work of the owner: a WIP
-        snapshot never changes one (snapshot.filter_entries refuses it)."""
+        path that `tip` changed against `base_tree` (its merge base: an add,
+        an edit or a delete) where `tree` has no change of its own there: the
+        blob of `base_tree` or of `current_base_tree` (the base the run is on
+        now, which may have changed the same path since), or, for a path
+        that `tip` added or edited, no file at all. A path that `tree`
+        changed in its own way is this run's work, not a loss. A gitlink
+        (.claude/tooling) is not work of the owner: a WIP snapshot never
+        changes one (snapshot.filter_entries refuses it)."""
         lost = []
         for e in snapshot.diff_entries(self.repo, base_tree, self.repo.tree_of(tip)):
             if "160000" in (e.old_mode, e.new_mode):
                 continue
-            base_blob = None if e.status == "A" else e.old_sha
+            unchanged = {None if e.status == "A" else e.old_sha,
+                         self._blob_at(current_base_tree, e.path)} - {None}
             now = self._blob_at(tree, e.path)
-            if now == base_blob or (now is None and e.status != "D"):
+            if now in unchanged or (now is None and e.status != "D"):
                 lost.append(e.path)
         return lost
 
@@ -2445,7 +2448,7 @@ class EpicSupervisor(sup.Supervisor):
                 # tip (the safe side).
                 mb = self.repo.out("merge-base", kept, base, check=False)
                 if _COMMIT_RE.fullmatch(mb):
-                    lost = self._wip_lost(self.repo.tree_of(mb), kept, snap.tree)
+                    lost = self._wip_lost(self.repo.tree_of(mb), kept, snap.tree, base_tree)
                 else:
                     lost = ["(no merge base with the base branch)"]
                 if lost:
