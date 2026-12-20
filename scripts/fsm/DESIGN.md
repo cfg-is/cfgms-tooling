@@ -295,7 +295,33 @@ The entrypoint (`devcontainer/fsm-validate-entrypoint.sh`, image-baked) runs
 `init-firewall.sh` as root, drops to `agent`, and runs
 `make test-agent-complete` with a scrubbed environment. It sources nothing
 from the candidate tree. Verdict = `docker wait` exit status; evidence =
-`docker logs` (tail stored in the run dir). The recipe of
+`docker logs` (tail stored in the run dir). A non-zero status is
+`infra_error`, not `fail`, when the log shows that every failure is a process
+killed in the container (`signal: killed`, a `Killed` job line, a shard with
+exit 137 or no status: the 4 GiB OOM killer) or a Go test timeout
+(`panic: test timed out`), and no `--- FAIL` or data race line
+(`validator.killed_without_failure`). A real hang in the candidate is then
+found in the merge queue.
+
+A slice gets `CFGMS_VALIDATOR_SKIP_GO_RACE=1`, which the entrypoint passes to
+`make`, only when every path its tree changes against its base is on the
+non-Go allowlist (`validator.skip_go_race`, `validator.non_go_path`):
+
+- `.github/**` except `.github/workflows/**` (a workflow change runs Go);
+- `web/**` except `web/dist/**` (Go embeds only the built `web/dist`);
+- `.claude/**` except `.claude/agents/**` (a Go test reads an agent
+  definition) and the `.claude/tooling` submodule pointer;
+- image files (`png`, `jpg`, `jpeg`, `gif`, `svg`, `ico`, `webp`) outside
+  `testdata/`, `test/` and `fixtures/` directories.
+
+A `*.go` file is never on it. `*.md`, `docs/**`, `CLAUDE.md`, `Makefile`,
+`*.yaml`, `*.sql`, `*.ps1`, `scripts/**`, `build/**`, `examples/**` and
+`test/**` are not, because cfgms Go code embeds them (`//go:embed`) or its
+tests read them. Go tests that walk the whole repository read only `*.go`
+files. Any path off the list runs the groups, and so do an empty
+diff and a diff that cannot be read. The Go `-race` groups are skipped only once the
+cfgms Makefile reads that variable; until then it changes nothing.
+Merge-queue CI always runs every group. The recipe of
 `test-agent-complete` comes from the candidate's `Makefile`, which the
 protected-path filter (§6.2) keeps equal to the base unless the story scopes it.
 

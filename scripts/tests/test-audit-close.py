@@ -79,6 +79,12 @@ if rest[:1] == ["-X"]:
 target = rest[0]
 if target == "graphql":
     sys.exit(1)
+if target == "user":
+    if world.get("me_fail"):
+        sys.stderr.write("gh: Bad credentials (HTTP 401)\n")
+        sys.exit(1)
+    print(json.dumps({"login": world.get("me", "orc-bot")}))
+    sys.exit(0)
 if target == "rate_limit":
     reset = world.get("reset", 0)
     rate = world.get("rate") or {"core": {"remaining": 0, "reset": reset},
@@ -95,7 +101,7 @@ if method == "GET" and sub == "":
     if issue is None:
         sys.stderr.write("gh: Not Found (HTTP 404)\n")
         sys.exit(1)
-    print(json.dumps({"number": int(num), "state": issue["state"]}))
+    print(json.dumps({"number": int(num), "state": issue["state"], "body": issue.get("body", "")}))
 elif method == "GET" and sub.startswith("comments?"):
     from urllib.parse import parse_qs
     q = parse_qs(sub.split("?", 1)[1])
@@ -105,7 +111,8 @@ elif method == "GET" and sub.startswith("comments?"):
 elif method == "POST" and sub == "comments":
     body = json.loads(stdin)["body"]
     world.setdefault("comments", {}).setdefault(num, []).append(
-        {"author_association": world.get("assoc", "OWNER"), "body": body})
+        {"author_association": world.get("assoc", "OWNER"), "body": body,
+         "user": {"login": world.get("me", "orc-bot")}})
     save()
     print(json.dumps({"id": 1, "body": body}))
 elif method == "PATCH" and sub == "":
@@ -165,7 +172,7 @@ BLOCK_TEXT = ("Epic audit of owner run %s: INCOMPLETE. No new owner run starts u
 
 
 def marker(verdict, run=RUN):
-    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s -->" % (run, verdict)
+    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s mode=full -->" % (run, verdict)
 
 
 def write_run(base, run_id, epic, transitions, done=True, age=10000):
@@ -805,6 +812,112 @@ class AuditClose(unittest.TestCase):
             "AUDIT_MARKER_EXISTS:7:COMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN,
         ])
+
+    # --- scope and base (canon 2026-12-20-pipeline-speed-plan item 2) ---------
+
+    def test_incomplete_in_scope_goes_to_a_fix_run_not_the_founder(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(),
+                   "--scope", "in", "--base", BASE)
+        self.assertEqual(self.lines, [
+            "AUDIT_STATUS_SET:7:Blocked",
+            "AUDIT_BLOCK_POSTED:7",
+            "AUDIT_MARKER_POSTED:7:INCOMPLETE:run=%s" % RUN,
+            "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN,
+        ])
+        block, mark = self.comments()
+        self.assertIn("Epic audit of owner run %s: INCOMPLETE. Every gap is inside the "
+                      "epic's scope: orc starts a fix run." % RUN, block)
+        self.assertNotIn("until the founder decides", block)
+        self.assertNotIn("Escalated to founder", block)
+        self.assertTrue(mark.startswith(
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=in base=%s mode=full -->\n" % (RUN, BASE)),
+            mark)
+        # a repeat call finds its own block comment and marker
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(),
+                   "--scope", "in", "--base", BASE)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN)
+        self.assertEqual(self.posts(), [])
+
+    def test_incomplete_out_of_scope_keeps_the_founder_gate(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "out")
+        block, mark = self.comments()
+        self.assertIn(BLOCK_TEXT, block)
+        self.assertTrue(mark.startswith(
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=out mode=full -->\n" % RUN), mark)
+
+    def test_complete_records_the_base(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "closed"}})
+        self.audit("7", "--verdict", "COMPLETE", "--base", BASE)
+        self.assertEqual(self.comments(), [
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (RUN, BASE)])
+
+    def context_record(self, run, mode):
+        d = self.root / "cache" / "audit-context"
+        d.mkdir(parents=True, exist_ok=True)
+        (d / "epic-7.json").write_text(json.dumps({"run": run, "mode": mode, "since": BASE}))
+
+    def test_mode_is_written_into_the_marker(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.context_record(RUN, "incremental")
+        self.world(issues={"7": {"state": "closed"}})
+        self.audit("7", "--verdict", "COMPLETE", "--base", BASE, "--mode", "incremental")
+        self.assertEqual(self.comments(), [
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=incremental -->" % (RUN, BASE)])
+
+    def test_mode_comes_from_the_context_record(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "closed"}})
+        # no record: full; a declared incremental mode is refused
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
+        # a record for another run: full
+        self.context_record("epic-7-20261201T000000Z-000001", "incremental")
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
+        # the run's record says incremental: full is refused, no --mode takes it
+        self.context_record(RUN, "incremental")
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:incremental"])
+        self.assertEqual(self.comments(), [])
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.comments(), [
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE mode=incremental -->" % RUN])
+
+    def test_another_scope_for_the_same_run_posts_a_newer_marker(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "out")
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in",
+                   "--base", BASE)
+        self.assertEqual(self.lines[-2:], ["AUDIT_MARKER_POSTED:7:INCOMPLETE:run=%s" % RUN,
+                                           "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN])
+        bodies = self.comments()
+        self.assertEqual(len(bodies), 4)
+        self.assertIn("scope=in", bodies[-1].splitlines()[0])
+        # the same call again: the newest marker matches, nothing new
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in",
+                   "--base", BASE)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN)
+
+    def test_scope_and_base_usage(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", "--scope", "in", expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_takes_no_scope"])
+        for args in (("--scope", "maybe"), ("--base", "abc"), ("--base", BASE.upper()), ("--mode", "partial"),
+                     ("--base", BASE + "0"), ("--scope",)):
+            self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), *args,
+                       expect_rc=2)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:usage"], args)
+        self.assertEqual(self.gh, [])
+
+
+BASE = "0123456789abcdef0123456789abcdef01234567"
 
 
 if __name__ == "__main__":

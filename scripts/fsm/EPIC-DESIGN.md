@@ -379,9 +379,10 @@ submit. A FAILED slice ends the whole run as FAILED.
   power.
 - **Round budget** **[P]**: each slice may have at most N rounds; default 3,
   the story run's `fix_budget`, recorded and changeable. A submit past the
-  budget ends the run: `FAILED(slice_budget)`. "Work kept as a WIP draft"
-  (§10): not built; the run dir of a failed or crashed epic run, with the
-  workspace, is kept 336 hours instead. An alert to orc of its own: not
+  budget ends the run: `FAILED(slice_budget)`. The owner's work is kept on
+  GitHub instead of in a WIP draft pull request (see "Work in progress" in
+  §8); the run dir of a failed or crashed epic run, with the workspace, is
+  also kept 336 hours. An alert to orc of its own: not
   built; `pipeline-watch` reports that the run ended. Whether 3 fits larger
   slices is not measured **[T]**.
 
@@ -438,9 +439,14 @@ Cases that the table above does not show. All **[P]**.
   a PR does not block `done.md`. Nothing of it is on GitHub.
 - **After a supervisor restart** the slice book sends the parent events that
   the crash cut off (`SliceBook.reconcile`).
-- **The validator cannot run, or runs into its time limit of 75 minutes**
-  (`infra_error`): one retry, then the whole run ends as
-  `FAILED(validator_error)`. It does not use a round.
+- **The validator cannot run, runs into its time limit of 75 minutes, or
+  fails only because a process in it was killed (OOM) or a Go test timed out,
+  with no `--- FAIL` line** (`infra_error`): one retry, then the whole run ends as
+  `FAILED(validator_error)`. It does not use a round. One exception: when an
+  OOM kill or a Go test timeout (`infra_kind` "killed") comes back on the
+  retry of the same head, the slice is REJECTED to the owner instead, with
+  "OOM/timeout repeated on the same head; likely the candidate" at the top
+  of `validate.log`. The owner's next submit uses a round as usual.
 - **GitHub cannot be reached** in SYNC or PUBLISH: the step is tried again
   with a growing wait, up to 30 times; then the slice is FAILED. A submit at
   such a time is refused and uses no round.
@@ -1350,6 +1356,50 @@ owner that wants to leak.
 - **Session lost** (no transcript): the turn script starts a new session
   with the first-turn prompt and the same events. `state.md` in memory is
   the safety net for exactly this.
+- **Work in progress** **[F]** (canon `2026-12-20-pipeline-speed-plan`,
+  item 3): a new run starts from a fresh clone of the base branch, so before
+  this, what an earlier run had not submitted as a slice was lost (cfgms
+  epic 6892: the owner's local commits were gone in the retry run). At the
+  end of each owner turn, and once more when the run ends FAILED, the
+  supervisor snapshots the workspace as a submit does (the owner's `.git` is
+  never read: committed and uncommitted changes alike) and pushes it as one
+  commit (`WIP: epic <N> owner work in progress`, `FSM-Run:` trailer, no
+  `#<N>`) to `feature/epic-<N>-wip`. It is not pushed, and a `wip_push`
+  note says why, when the snapshot has a violation other than a file left
+  out (a protected path, a credential-like name, a link that leaves the
+  repository, the changed-bytes cap, a workspace over the file or size
+  cap), when it changes anything under `.github/` (always, also when
+  `## Protected Paths` unlocks it: a workflow file on a pushed branch can
+  run on that push with the repository's secrets, and a WIP commit is not
+  validated), when the secret scan finds a credential, or when a file is a
+  copy of one in canon or memory. The snapshot is measured against the
+  base tip the run knows now, else the one the workspace was made from.
+- **Which branch:** the shared `feature/epic-<N>-wip`, unless its head is
+  an earlier run's commit with a change (an add, an edit or a delete
+  against its merge base with this run's base, so a base that moved since
+  is not counted) that this run's snapshot does not carry: the snapshot
+  has the merge-base version or the current base version of that path
+  (for an add or an edit, also no file). No merge base: the head is kept.
+  Pushing over it would hide that change from the next run, so the run
+  then pushes to
+  `feature/epic-<N>-wip-<run id>` instead, for the rest of the run (the
+  first commit there has the kept head as its parent), and the `wip_push`
+  note names the kept branch and files. A file the owner removes in a later
+  turn of the same run does not do this: the head is the run's own. The
+  parent is the target branch's head on GitHub (fetched), so each push is a
+  fast-forward; it is a plain push, never forced, and a rejected push is a
+  `wip_push` note (`push_failed`), never an error of the run. No change
+  from the base, or the same tree as the head, pushes nothing. A run whose
+  lease is lost pushes nothing.
+- **The next run** is told at PREPARE: one owner event in the first turn
+  names every WIP branch of the epic and its commit, and says to fetch
+  them. No pull request is opened for them. The branches stay after every
+  run, REPORT included: an INCOMPLETE epic audit leads to a follow-up run
+  that needs them. Deleting them belongs to the epic's close (`po-act.sh
+  audit-close <N> --verdict COMPLETE`); not built **[P]**. The snapshot and the
+  push run on the supervisor's loop, as a submit's snapshot does: the loop
+  does nothing else meanwhile. Tested with the fake owner
+  (`test-fsm-epic-wip.py`); not run on GitHub yet.
 
 ## 9. What other parts must learn (contracts, §12)
 
@@ -1357,7 +1407,7 @@ owner that wants to leak.
 |---|---|---|
 | run index | an `epic-<N>` run: its owner container, the OWNER state, the 336-hour retention | built |
 | preflight | the epic's project item is in flight while the run is | built (general run view) |
-| preflight | an epic that an owner holds is in `epics_owner_run`, not in `epics_undecomposed`. Held means: an epic-mode run in this host's run index that is not ended, or that ended after its gates passed, until the run dir is collected (24 hours after REPORT, 336 hours otherwise); or an unexpired `epic-<N>` lease (seen from every host, released when the run ends). A run refused at a gate holds nothing. Each entry has `run_id`, `run_status`, `run_state` and `run_ended_at` (all null when only a lease holds the epic). `epics_audit_due` lists `{number, run_id, run_ended_at}` for each open epic with no sub-issues whose last run on this host (of those that passed the gates) ended in REPORT, while the run dir is kept and no unexpired `epic-<N>` lease holds the epic, and the epic audit has not audited that run. The audit posts the marker `<!-- cfgms-owner-epic-audit run=<run_id> verdict=COMPLETE|INCOMPLETE -->` on the epic (the `/orc` epic audit in `cfgms`, through `po-act.sh audit-close`, which posts it last: after the item status, and after the epic close (COMPLETE) or the block comment (INCOMPLETE). The status write comes before the close because this list holds open epics only). The preflight reads the last 100 comments of each listed epic, in one GraphQL call for up to 20 epics (no call when no epic is listed), and drops the epic when a marker names the entry's `run_id`. Only a comment whose author association is OWNER, MEMBER or COLLABORATOR counts; in such a comment, a marker anywhere in the body counts, also inside a code block or a quote. `run=<id>` matches the whole run id: a marker for a longer id that starts with the same text is for another run, and a marker for an older run does not count. When the comments of an epic cannot be read, the epic stays in the list (fail closed) and a `degraded_reasons` line names it. An audited epic whose item is `Ready` again gets `start` in `owner_start_recommendations` with the usual holds. It is the signal for the epic audit | built in the tooling. The `/orc` cycle in `cfgms` reads `epics_audit_due` for the epic audit and never decomposes an epic. The PO flow that chose epics by "no sub-issues" is removed from `cfgms` |
+| preflight | an epic that an owner holds is in `epics_owner_run`, not in `epics_undecomposed`. Held means: an epic-mode run in this host's run index that is not ended, or that ended after its gates passed, until the run dir is collected (24 hours after REPORT, 336 hours otherwise); or an unexpired `epic-<N>` lease (seen from every host, released when the run ends). A run refused at a gate holds nothing. Each entry has `run_id`, `run_status`, `run_state` and `run_ended_at` (all null when only a lease holds the epic). `epics_audit_due` lists `{number, run_id, run_ended_at}` for each open epic with no sub-issues whose last run on this host (of those that passed the gates) ended in REPORT, while the run dir is kept and no unexpired `epic-<N>` lease holds the epic, and the epic audit has not audited that run. The audit posts the marker `<!-- cfgms-owner-epic-audit run=<run_id> verdict=COMPLETE|INCOMPLETE -->` on the epic (the `/orc` epic audit in `cfgms`, through `po-act.sh audit-close`, which posts it last: after the item status, and after the epic close (COMPLETE) or the block comment (INCOMPLETE). The status write comes before the close because this list holds open epics only). The preflight reads the last 100 comments of each listed epic, in one GraphQL call for up to 20 epics (no call when no epic is listed), and drops the epic when a marker names the entry's `run_id`. Only a comment whose author association is OWNER, MEMBER or COLLABORATOR counts; in such a comment, a marker anywhere in the body counts, also inside a code block or a quote. `run=<id>` matches the whole run id: a marker for a longer id that starts with the same text is for another run, and a marker for an older run does not count. When the comments of an epic cannot be read, the epic stays in the list (fail closed) and a `degraded_reasons` line names it. An audited epic whose item is `Ready` again gets `start` in `owner_start_recommendations` with the usual holds. It is the signal for the epic audit. The audit reads `po-act.sh audit-context <N>` first (`scripts/epic_audit.py context`): the run's `owner-done.md` and the judge verdict files (claims the owner can write: context, never authority), and the newest marker posted by audit-close's identity (`gh api user`, a trusted association; a repeated key is no marker) with its gap lines. The audit is incremental from the marker's `base=<sha>` only when that commit is an ancestor of origin/main, the previous audit was not COMPLETE and not redacted (`security gap` line), the two newest markers are not both `mode=incremental`, and no `## Files In Scope` path of the epic changed; else it is full. `po-act.sh audit-diff <sha>` lists the changed files with fixed git arguments. `audit-close --scope in --base <sha> --mode <m>` writes the marker; the newest marker of a run wins. `po-act.sh dispatch --epic <N> --audit-fix <run_id> --audit-base <sha>` starts the fix run with no person's start (`epic_audit.py fix-check`: the epic open, no live run or held lease, the run the last one and REPORT, its newest counted marker `verdict=INCOMPLETE scope=in base=<sha>`), once per person's start (ledger `<cache>/audit-fix/epic-<N>.jsonl` and `audit-fix.json` in the audited run's dir, written before the launch, fail closed; the larger count wins). audit-context fetches origin main first (a failed fetch: full) and records the mode; audit-close refuses a `--mode` that disagrees with it. `scope=out` or no scope keeps the person's start | built in the tooling. The `/orc` cycle in `cfgms` reads `epics_audit_due` for the epic audit and never decomposes an epic. The PO flow that chose epics by "no sub-issues" is removed from `cfgms` |
 | preflight | `owner_start_recommendations`: one entry for each open epic that has no sub-issues and that no owner holds (the epics in `epics_undecomposed`), sorted by number: `{number, title, item_id, action, reason}`. The founder, through Reeve, sets the epic's project item to `Ready` when an owner may build the epic. Each epic gets the first reason that applies. `hold` / `no_project_item`: the preflight found no item for the epic. It reads the statuses Draft, Ready, Fix, In Progress, Failed and Blocked, so an item at Reviewing or Done also gets this reason. `hold` / `not_ready`: the item is at another status (`status` names it). `hold` / `develop_broken`: the code-health gate blocks dispatch. `hold` / `degraded`: the number of epics that owners hold is not known. That is so when the lease list could not be read (`pipeline-helper.sh lease-list` now exits 1 when its API call fails; before, a failed call looked like "no lease"), when the run index could not be read, or when a run that is not ended has a `run.json` that cannot be read. `hold` / `owner_limit_invalid`: `CFGMS_OWNER_MAX_RUNS` is set to a value that is not a whole number of 0 or more; every start is held, so that a typo does not remove the brake, and one `degraded_reasons` line names the variable (its value cut to 40 printable characters). `hold` / `owner_limit`: `CFGMS_OWNER_MAX_RUNS` is a whole number, and the epics that owners hold now, plus the `start` entries before this one, are at or above it (0 starts no owner). Held now means an epic-mode run on this host that is live, hung, starting or crashed, or an unexpired `epic-<N>` lease; a run that ended holds no place. Not set or empty: no limit. `hold` / `resources`: a new owner needs 1 launch slot plus the shared review reserve (its validators and acceptance reviewers ask the `review` kind and use the reserve, section 8), so at most `raw_free_slots - review_reserve` epics get `start` (from `agent-dispatch.sh capacity --json`; the reserve is taken off also when the host is idle now, because the gate applies it once the owner runs; when the snapshot lacks those two numbers, `free_slots`). This is a planning hint: `po-act.sh dispatch --epic` asks the host gate again, for 1 slot plus the review reserve. When the snapshot has no `free_slots` number, no epic is held for it. Else `start` / `ready`, with `command`: `po-act.sh dispatch --epic <N> --item-id <ITEM_ID>`. The summary counts the `start` entries as `owner_start_epics`. A Ready epic item gets `hold` in `dispatch_recommendations` (the story path), with a reason that names this list. The candidates are the open epics with no sub-issues that no ACTIVE owner holds: the epics in `epics_undecomposed`, and the epics in `epics_owner_run` whose last run on this host ended (`epics_owner_run`, `epics_undecomposed` and `epics_audit_due` are as before for their other readers). A run sets the item to `In Progress` and, when it fails, to `Blocked` (board row), so those epics get `hold` / `not_ready`. A `Ready` item of an epic whose run ended means that a person asks for a new run: it gets `start`. When the `In Progress` write failed, the item is still `Ready` after the run ended, and the epic gets `start` again: the supervisor log says to set the item by hand. `owner_attention` is the list of epics that nobody is told about, `{number, run_id, run_status, run_state, why}`, open epics only: the last epic-mode run on this host is `hung`, is `abandoned`, or ended in a state other than REPORT or REFUSED (also a FAILED before the gates); or it ended REFUSED and was not a deferral (for example `base_branch_missing` or `item_mismatch`: the start list offers the epic again each cycle and the same gate refuses it); or the last 3 runs of the epic whose run dirs are still there all ended as deferrals with the same reason (a refused epic run is kept 336 hours, runindex `gc`). The run index row says whether a REFUSED run was a deferral (`refused_deferred`, from a note that the epic run writes); a run dir from before that note is not listed, because it is not known. A single deferral is not listed: it is tried again. Or the epic has no sub-issues, its item is `In Progress`, no active run and no lease holds it, and it is not in `epics_audit_due`. The summary counts it as `owner_attention_epics`. `dispatch_blocked` is in the cached output too (`po-act.sh state '.dispatch_blocked'`). An epic item is never in `stalled_dispatches` (an epic is known by its `epic` label or by the open-epic list), and `auto_close_merged_items` never sets an epic item `Done`; when the open epics are not known, it sets no item `Done` in that cycle | built in the tooling. The `/orc` cycle in `cfgms` reads this list and runs the `start` commands |
 | preflight | a plain issue at `Ready` (no `epic` label) with the `internal` label and a required environment of linux that this host has gets an owner when it has no parent issue (a story under an epic stays in the story flow), no sub-issues, no open pull request that links it as a story (a `feature/story-<N>` branch or a closing reference), no unfinished FSM run or live story lease on it, and no owner holds it (`plain_issue_owner_candidates`). Its entry in `owner_start_recommendations` has `kind: "issue"` (an epic: `kind: "epic"`) and goes through the same rules. The parent state comes with the issue batch that the preflight already makes (`parent` and `subIssuesSummary` in `gh_graphql_issues_batch`, so no GitHub call of its own: the call budget is 3); a number whose parent state is not in the answer gets `hold` / `parent_unknown` there and is held from the story dispatch too. Without `internal`: `hold` / `not_internal`, and the story dispatch keeps it as before; another environment (for example `needs-windows`): no entry, the story routing keeps it. Such an issue gets `hold` in `dispatch_recommendations` with a reason that names the owner path (`owner_path: true`); `owner_path_issues` lists the numbers. The owner run adds the `epic` label at its gates (section 8) | built in the tooling; tested with stand-ins (unit and `main()`), not run on GitHub yet |
 | preflight | dependencies of an owner start (section 8, **Dependencies**), for both kinds: `hold` / `dependency_cycle`, `dependency_open` or `dependency_unknown`, with `blocked_by` (issue numbers), `dependency_detail`, and `blocked_by_drafts` / `cycle` when they apply. **Order of the hold reasons:** `parent_unknown`, `not_internal` and the draft holds (from the candidate), `no_project_item`, `not_ready` or `escalated` (an item at `Blocked` whose FAILED run orc escalated to a person; an item whose FAILED run waits for orc's diagnosis passes on, the row on the retry after a FAILED run), then `other_host_newer` and `waiting_for_fix` (only such an item), then the dependency reasons (`dependency_cycle`, else `dependency_open`, else `dependency_unknown`), then `develop_broken` or `develop_broken_fix_unclear` (the one `[broken-develop]` fix issue passes on, the row on the start while `develop` is broken), `degraded`, `owner_limit_invalid`, `owner_limit`, `resources`. The reasons that stay until a person changes the issue or its item come first; the dependency reasons come before the reasons of the whole host, so the summary names the real cause of the wait, and a held entry takes no start slot. The states are the ones the story dispatch reads in the same cycle (no new GitHub call; the bodies of the open epics at `Blocked` ride in the same issue batch, and their dependency states in the same dependency batch, so a Blocked item that waits for a diagnosis adds no call to the budget of 3, Issue #1581); a Ready candidate that has no parsed Ready item gets `dependency_unknown`. A file-conflict dependency is no hold, open or of unknown state: the entry has `file_overlap_with` (section 8; founder rule, live test since 2026-11-29) | built in the tooling; tested with stand-ins (unit and `main()`), not run on GitHub yet |
@@ -1501,8 +1551,9 @@ result files; the launch path, the `## Protected Paths` and `## Files In
 Scope` input, follow-ups as
 deferred fix issues, run index support; Docker or Podman as the runtime.
 
-Not built: the owner's read-only GitHub token; a WIP draft of a failed run's
-work; ledger records; slice events in `pipeline-watch` (a slice
+Not built: the owner's read-only GitHub token; a WIP draft pull request
+(the work in progress is pushed to `feature/epic-<N>-wip`, §8, with no pull
+request); ledger records; slice events in `pipeline-watch` (a slice
 PR gives the general `checks_green` event); a slice section in the `cfgms`
 prompts; a cost limit per epic.
 

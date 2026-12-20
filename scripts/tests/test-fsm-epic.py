@@ -113,6 +113,9 @@ class TestEpicRun(EpicRunCase):
                          [(1, 1, False)])      # SYNC (up to date), then one VALIDATE
         self.assertEqual(self.f.remote_tree(head), v[-1]["tree"])
         self.assertEqual(self.f.records("docker-validate")[0]["validated_tree"], v[0]["tree"])
+        # a Go change: the validator runs the Go race groups
+        self.assertEqual([r["skip_go_race"] for r in self.recs("validate_start")], [False])
+        self.assertNotIn("CFGMS_VALIDATOR_SKIP_GO_RACE=1", self.f.records("docker-validate")[0]["env"])
         # the validator status on the slice head, posted once (publish step `status`)
         self.assertEqual([(s["sha"], s["state"], s["context"]) for s in self.f.gh().get("statuses", [])],
                          [(head, "success", "validator")])
@@ -155,6 +158,87 @@ class TestEpicRun(EpicRunCase):
                          "Every criterion is delivered.")
         self.assertNotIn(PRIVATE[:30], self.f.remote_all_text())
 
+    def test_a_slice_with_no_go_change_asks_the_validator_to_skip_the_go_race_groups(self):
+        self.f.plan({"owner": [
+            [write("web/src/hello.ts", "export const hello = 1;\n"), submit(1, subject="web: say hello")],
+            [DONE],
+        ]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["skip_go_race"] for r in self.recs("validate_start")], [True])
+        self.assertIn("CFGMS_VALIDATOR_SKIP_GO_RACE=1", self.f.records("docker-validate")[0]["env"])
+
+    #: make's log when a go test binary was OOM-killed: no --- FAIL line
+    OOM_LOG = ("signal: killed\nFAIL\tgithub.com/x/api\t40.1s\n"
+               "make[1]: *** [Makefile:613: test-go-group-rest] Error 1\n")
+
+    def test_an_oom_kill_gets_one_free_retry_on_the_same_head(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 0], "validate_logs": [self.OOM_LOG]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        v = [(r["verdict"], r.get("infra_kind")) for r in self.recs("validate")]
+        self.assertEqual(v, [("infra_error", "killed"), ("pass", "")])
+        self.assertEqual(self.status(1)["round"], 1)       # no round charged
+        self.assertEqual(len(self.turns()), 2)              # the owner never heard of it
+
+    def test_an_oom_kill_repeated_on_the_same_head_goes_back_to_the_owner(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [write("src/hello.go", "package src\n// no leak\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 2], "validate_logs": [self.OOM_LOG, self.OOM_LOG]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        path = [(r["event"], r["to"]) for r in self.recs("slice_transition")
+                if r["slice"] == 1 and r["round"] == 1]
+        self.assertIn(("infra_error", "VALIDATE"), path)
+        self.assertEqual(path[-1], ("fail", "REJECTED"))
+        t = self.turns()
+        self.assertIn("slice 1 round 1: REJECTED: the validator failed.", t[1]["text"])
+        log = (self.run_dir / "context" / "slices" / "1" / "validate.log").read_text()
+        self.assertIn("OOM/timeout repeated on the same head; likely the candidate", log)
+        self.assertIn("signal: killed", log)
+        self.assertEqual(self.status(1)["round"], 2)        # the owner's new round
+        self.assertEqual(self.status(1)["state"], "MERGED")
+
+    def test_an_oom_kill_then_a_docker_error_on_the_same_head_still_ends_the_run(self):
+        # only two kills in a row go back to the owner; a docker error on the
+        # retry keeps today's behaviour
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 125], "validate_logs": [self.OOM_LOG]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual([(r["verdict"], r.get("infra_kind")) for r in self.recs("validate")],
+                         [("infra_error", "killed"), ("infra_error", "docker")])
+        self.assertEqual(self.status(1)["state"], "FAILED")
+
+    def test_a_docker_error_repeated_on_the_same_head_still_ends_the_run(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [DONE],
+        ], "validate": [125, 125]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual([(r["verdict"], r.get("infra_kind")) for r in self.recs("validate")],
+                         [("infra_error", "docker"), ("infra_error", "docker")])
+        self.assertEqual(self.status(1)["state"], "FAILED")
+
     def test_failed_validation_goes_back_to_the_owner_who_repairs_it(self):
         self.f.plan({"owner": [
             [write("src/hello.go", "package src\n// FAIL_VALIDATION\n"), submit(1)],
@@ -174,7 +258,13 @@ class TestEpicRun(EpicRunCase):
         self.assertIn("FAIL: marker in src/hello.go", log)
         head = self.f.remote_head("feature/epic-900-slice-1")
         self.assertIn("repaired", self.f.remote_show(head, "src/hello.go"))
-        self.assertNotIn("FAIL_VALIDATION", self.f.remote_all_text())   # round 1 was never pushed
+        # round 1 was never pushed to the slice or the base branch; only the
+        # owner's work-in-progress branch (push_wip) keeps the unvalidated tree
+        published = git(self.f.remote, "log", "-p", "--format=%B", "refs/heads/develop",
+                        "refs/heads/feature/epic-900-slice-1")
+        self.assertNotIn("FAIL_VALIDATION", published)
+        self.assertIn("FAIL_VALIDATION", git(self.f.remote, "log", "-p", "--format=%B",
+                                             "refs/heads/feature/epic-900-wip"))
         self.assertEqual(self.status(1)["round"], 2)
         self.assertEqual(len(self.f.gh()["prs"]), 1)
 

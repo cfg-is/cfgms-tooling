@@ -10,9 +10,19 @@
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
 #                                   lease + claim (Ready->In Progress) + FSM supervisor run (DESIGN.md §11)
 #   dispatch --branch <BRANCH> [--issue N]   Branch-mode FSM run
-#   dispatch --epic <N> [--item-id ID] [--person-start | --retry flake|diagnosed
+#   dispatch --epic <N> [--item-id ID] [--person-start | --audit-fix RUN_ID --audit-base SHA | --retry flake|diagnosed
 #                   (--diagnosis TEXT | --diagnosis-file PATH) [--change TEXT | --change-file PATH]
-#                   [--note-file PATH]]   Epic-mode FSM run (one owner session). Canon
+#                   [--note-file PATH]]   Epic-mode FSM run (one owner session).
+#                                   --audit-fix RUN_ID --audit-base SHA: the fix run after an audit of
+#                                   RUN_ID (at origin commit SHA) whose gaps are all in the epic's
+#                                   scope (newest marker verdict=INCOMPLETE scope=in base=SHA, posted
+#                                   by audit-close's identity; epic_audit.py fix-check); it needs no
+#                                   person's start, once per person's start (ledger in the cache
+#                                   dir, audit-fix/epic-<N>.jsonl, and audit-fix.json in the audited
+#                                   run's dir, written before the launch; when either cannot be
+#                                   written: audit_fix_record_failed). Refused:
+#                                   DISPATCH_REFUSED:epic-<N>:audit_fix_<reason> (exit 3).
+#                                   Canon
 #                                   and memory are host clones: CFGMS_CANON_DIR / CFGMS_MEMORY_DIR,
 #                                   default <cfgms checkout>/../cfgms-canon and ../cfgms-memory.
 #                                   Retry with a reason, not by count (canon
@@ -209,7 +219,12 @@
 #   merge-queue                     Emit current queue state as JSON
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
-#   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--expect-run <id>]
+#   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--scope in|out]
+#               [--base <sha>] [--expect-run <id>]
+#                                   --scope in (INCOMPLETE): every gap is inside the epic's scope;
+#                                   the block comment says orc starts a fix run (dispatch --epic <N>
+#                                   --audit-fix <run id>). --base: the origin commit the audit
+#                                   verified, in the marker, for the next audit's `since`.
 #                                   Close out the epic audit of the epic's last owner run on this
 #                                   host (found here; refused while a run of it is not ended or its
 #                                   lease is held, or when the last run did not end in REPORT).
@@ -222,6 +237,22 @@
 #                                   AUDIT_CLOSE_FAILED:<N>:<step>:<why> (exit 1, 75 rate limited),
 #                                   AUDIT_CLOSE_REFUSED:... (exit 2 usage, 3). Records a step only
 #                                   in an open cycle, so it needs no cycle-end. See audit_close.py.
+#   audit-context <N>               What the epic audit reads (epic_audit.py context): the last owner
+#                                   run's owner-done.md, the judge verdicts of the epic in the notes
+#                                   folder, the previous audit marker (verdict, scope, base) and its
+#                                   gaps, fenced with a nonce, written to
+#                                   .pipeline-scratch/audit/context-<N>.md. Last line
+#                                   AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:
+#                                   verdicts=<n>:done=<yes|no>; AUDIT_CONTEXT_FAILED:<N>:comments_read
+#                                   (exit 1); the audit mode is full when the previous audit was
+#                                   COMPLETE, redacted, without a base, after two incremental ones,
+#                                   or when its base is not reachable or a Files In Scope path
+#                                   changed, or origin main cannot be fetched first
+#                                   (`:mode=<m>:why=<reason>`). Records the mode for audit-close
+#                                   (cache dir, audit-context/epic-<N>.json); fetches, else read-only.
+#   audit-diff <sha>                The files changed from <sha> (exactly 40 hex, a commit, an
+#                                   ancestor of origin/main) to origin/main, then AUDIT_DIFF:<n>;
+#                                   git runs with fixed arguments. AUDIT_DIFF_REFUSED:<why> (exit 3).
 #   adr-publish-sweep               Publish the ADR issues Reeve filed (README "ADR publish"). Reads the
 #                                   open issues by cfg-reeve[bot] (type Bot) with label `internal`
 #                                   (REST, pages of 100, at most 20); keeps those whose only label is
@@ -546,7 +577,8 @@ _cycle_step_manifest_path() {
   [[ "$subcommand" != "cycle-report" ]] || return 0
   # audit-close runs in the main session after the cycle that listed the
   # epic has ended (orc.md "Epic audit"); it must not reopen that cycle.
-  [[ "$subcommand" != "audit-close" ]] || return 0
+  # audit-context runs there too, before the audit.
+  [[ "$subcommand" != "audit-close" && "$subcommand" != "audit-context" && "$subcommand" != "audit-diff" ]] || return 0
   [[ -f "$CYCLE_CLOSED_PTR" ]] || return 0
   read -r closed_id closed_at < "$CYCLE_CLOSED_PTR" 2>/dev/null || return 0
   [[ -n "$closed_id" ]] && [[ "$closed_at" =~ ^[0-9]+$ ]] || return 0
@@ -1774,6 +1806,13 @@ case "$cmd" in
         # before 2026-12-05) is refused.
         epic_item="" epic_retry_kind="" epic_diag="" epic_change="" epic_note=""
         epic_diag_set="" epic_change_set="" epic_diag_file="" epic_change_file="" epic_person=""
+        # --audit-fix <run id>: the fix run after an epic audit whose gaps are
+        # all inside the epic's scope (canon decisions/2026-12-20-pipeline-
+        # speed-plan.md item 2): no founder start. epic_audit.py fix-check
+        # allows it only on that run's trusted `verdict=INCOMPLETE scope=in`
+        # marker; then a start with no --retry is not refused
+        # retry_flag_required. Out-of-scope gaps keep the person's start.
+        epic_audit_fix="" epic_audit_base=""
         shift 2
         while [[ $# -gt 0 ]]; do
           case "$1" in
@@ -1805,6 +1844,12 @@ case "$cmd" in
               shift 2 ;;
             --person-start)
               epic_person=1; shift ;;
+            --audit-fix)
+              [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --audit-fix needs the audited run id"; exit 2; }
+              epic_audit_fix="$2"; shift 2 ;;
+            --audit-base)
+              [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --audit-base needs the audit's origin commit"; exit 2; }
+              epic_audit_base="$2"; shift 2 ;;
             --auto-retry)
               echo "ERROR: --auto-retry was removed (canon 2026-12-05-retry-with-a-reason-not-by-count): use --retry flake --diagnosis-file PATH for the one plain retry, or --retry diagnosed --diagnosis-file PATH --change-file PATH [--note-file PATH]"
               exit 2 ;;
@@ -1816,6 +1861,35 @@ case "$cmd" in
         fi
         if [[ -n "$epic_retry_kind" && -n "$epic_person" ]]; then
           echo "ERROR: --person-start and --retry exclude each other"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" && -n "${epic_retry_kind}${epic_person}" ]]; then
+          echo "ERROR: --audit-fix excludes --retry and --person-start"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" && ! "$epic_audit_base" =~ ^[0-9a-f]{40}$ ]] || \
+           [[ -z "$epic_audit_fix" && -n "$epic_audit_base" ]]; then
+          echo "ERROR: --audit-fix needs --audit-base <40-hex sha>, and --audit-base needs --audit-fix"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" ]]; then
+          epic_fix_rc=0
+          epic_fix_out=$(AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" \
+            CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+            python3 "$(dirname "$0")/epic_audit.py" \
+            fix-check "$epic" "$epic_audit_fix" "$epic_audit_base" 2>/dev/null) || epic_fix_rc=$?
+          epic_fix_out="${epic_fix_out##*$'\n'}"
+          if [[ "$epic_fix_rc" != 0 || "$epic_fix_out" != "AUDIT_FIX_OK:${epic_label}:${epic_audit_fix}" ]]; then
+            epic_fix_why="${epic_fix_out#AUDIT_FIX_REFUSED:}"
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_${epic_fix_why:-check_failed}"
+            exit 3
+          fi
+          # Fail closed: the automatic fix run is recorded (ledger and the
+          # audited run's dir) before it starts; no record, no start. A
+          # deferred launch is tried again for the same audited run, which
+          # fix-check does not count.
+          if ! CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+               python3 "$(dirname "$0")/epic_audit.py" fix-record "$epic" "$epic_audit_fix" >/dev/null 2>&1; then
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_record_failed"
+            exit 3
+          fi
         fi
         if [[ -n "$epic_diag_set" && -n "$epic_diag_file" ]] || [[ -n "$epic_change_set" && -n "$epic_change_file" ]]; then
           echo "ERROR: give a text or its file, not both"; exit 2
@@ -1881,7 +1955,7 @@ case "$cmd" in
           echo "DISPATCH_REFUSED:${epic_label}:no_epic_item"
           exit 3
         fi
-        if [[ -z "$epic_retry_kind" ]]; then
+        if [[ -z "$epic_retry_kind" && -z "$epic_audit_fix" ]]; then
           # No --retry: while the epic's history window on this host is open
           # (a FAILED run or a retry run since the last person's start) the
           # start must be a person's (the item at Ready, or --person-start);
@@ -1930,6 +2004,15 @@ except Exception: print('')" 2>/dev/null || true)
         rc=0; _fsm_launch "$epic_label" epic "$epic" "$epic_label" --item-id "$epic_item" \
           --canon-dir "$epic_canon" --memory-dir "$epic_memory" ${epic_retry[@]+"${epic_retry[@]}"} || rc=$?
         trap - ERR
+        # One automatic fix run per person's start: record a person's start in
+        # the ledger once the run is launched (not deferred); run.json
+        # person_start records it as well.
+        if [[ "$rc" == 0 ]] && ! _fsm_log_token DISPATCH_DEFERRED >/dev/null; then
+          if [[ -n "$epic_person" ]]; then
+            AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" python3 "$(dirname "$0")/epic_audit.py" \
+              person-record "$epic" || true
+          fi
+        fi
         _fsm_outcome "$rc" "$epic_label" "DISPATCHED_EPIC:${epic}" DISPATCH_REFUSED DISPATCH_DEFERRED \
           "$epic_label"
         ;;
@@ -3324,11 +3407,36 @@ except OSError as e:
     ;;
 
   audit-close)
-    # Usage: po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--expect-run <id>]
+    # Usage: po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
+    #        [--scope in|out] [--base <sha>] [--expect-run <id>]
     # (cfgms-tooling #150; the logic and the result lines are in audit_close.py)
     AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PROJECT_QUEUE="$PROJECT_QUEUE" \
       AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
+      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
       python3 "$(dirname "$0")/audit_close.py" "$@"
+    ;;
+
+  audit-context)
+    # Usage: po-act.sh audit-context <N> (epic_audit.py context; read-only)
+    if [[ "$#" -ne 1 || ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+      echo "AUDIT_CONTEXT_REFUSED:usage"
+      exit 2
+    fi
+    _notes_paths
+    AUDIT_CLOSE_REPO="$REPO" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
+      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
+      python3 "$(dirname "$0")/epic_audit.py" context "$1" --memory "$notes_dir" \
+      --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md"
+    ;;
+
+  audit-diff)
+    # Usage: po-act.sh audit-diff <sha> (epic_audit.py diff; read-only). The
+    # sha is checked here and in epic_audit.py; no other argument reaches git.
+    if [[ "$#" -ne 1 || ! "$1" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "AUDIT_DIFF_REFUSED:usage"
+      exit 2
+    fi
+    python3 "$(dirname "$0")/epic_audit.py" diff "$1" --repo-dir "$REPO_ROOT"
     ;;
 
   adr-publish-sweep)
