@@ -14,9 +14,19 @@ starts no container and runs no git command. The supervisor drives it.
 Where a story run starts a fix or resolve session, a slice stops in a state
 that hands the work back to the owner: REJECTED, STALE or NEEDS_OWNER. The
 owner repairs its workspace and submits the same slice number again. That is
-a new round. Every `submitted` event consumes one round of `round_budget`
+a new round. A `submitted` event consumes one round of `round_budget`
 (default 3); every loop in the table passes through `submitted`, so each
 slice terminates.
+
+Free resubmit. One kind of new round uses no round of the budget: the owner
+merged the base branch tip (or resolved a conflict with it) and the slice's
+own diff is the same patch as before. The supervisor decides that from git
+data it computes itself (epic.py `free_resubmit`) and names the new base in
+`take(..., free_base=)`. The book allows it once per base commit
+(`free_bases`); a second request on the same base takes a round. A free round
+never adds to `round_budget`. A slice still terminates: each free round needs
+a base commit it never had a free round on, and the run's base branch has a
+finite number of commits.
 
 Table rules are those of transitions.py: `TABLE` maps (state, event) to an
 ordered list of edges, `transition()` takes the first edge whose guard holds,
@@ -107,6 +117,11 @@ class SliceCtx:
     synced: bool = False           # candidate is on the develop tip it will be published on
     published: bool = False        # a PR exists for this slice
     wakes: int = DEFAULT_WAKE_BUDGET  # wakes for the pull request left in this round
+    #: Base commits on which this slice had a free resubmit (one each).
+    free_bases: list = field(default_factory=list)
+    #: The base commit of a free resubmit the supervisor asks for. Set by
+    #: SliceBook.take for one `submitted` transition only; always "" in a record.
+    free_base: str = ""
 
     def to_dict(self):
         return asdict(self)
@@ -123,6 +138,7 @@ def _waits_for_parent(c):
 
 GUARDS = {
     "always": lambda c: True,
+    "free_resubmit": lambda c: bool(c.free_base) and c.free_base not in c.free_bases,
     "round_left": lambda c: c.round_budget > 0,
     "round_spent": lambda c: c.round_budget <= 0,
     "synced": lambda c: c.synced,
@@ -140,13 +156,15 @@ class Edge:
     guard: str
     to: str
     reason: str = ""
-    consume: str = ""          # "round" | "validator_retry" | "wake"
+    consume: str = ""          # "round" | "free_round" | "validator_retry" | "wake"
     sets_synced: bool = False
     sets_published: bool = False
     sets_parent_merged: bool = False
 
 
 _SUBMIT = [
+    # Checked first: a free resubmit is allowed at 0 rounds left too.
+    Edge("free_resubmit", SNAPSHOT, consume="free_round"),
     Edge("round_left", SNAPSHOT, consume="round"),
     Edge("round_spent", FAILED, reason="slice_budget"),
 ]
@@ -305,10 +323,14 @@ def apply(result, ctx, *, builds_on=0, parent_merged=False, parent_round=0):
 
     `builds_on`, `parent_merged` and `parent_round` are read only for a
     `round` consumption: a new round starts from the new submit request, not
-    from the old round.
+    from the old round. A `free_round` is a new round that leaves
+    `round_budget` as it is and records its base in `free_bases`.
     """
-    if result.consume == "round":
-        ctx.round_budget -= 1
+    if result.consume in ("round", "free_round"):
+        if result.consume == "round":
+            ctx.round_budget -= 1
+        else:
+            ctx.free_bases = list(ctx.free_bases) + [ctx.free_base]
         ctx.round += 1
         ctx.validator_retries = DEFAULT_VALIDATOR_RETRIES
         ctx.wakes = DEFAULT_WAKE_BUDGET
@@ -326,6 +348,7 @@ def apply(result, ctx, *, builds_on=0, parent_merged=False, parent_round=0):
         ctx.published = True
     if result.sets_parent_merged:
         ctx.parent_merged = True
+    ctx.free_base = ""
     return ctx
 
 
@@ -428,6 +451,9 @@ class Slice:
         #: a round. A slice that builds on this one is measured against
         #: `snap_commit`, or a merge of it onto a later develop commit
         #: (epic.parent_for_workspace); the "no change" rule reads both.
+        #: `snap_patch_id` is the `git patch-id --verbatim` of the snapshot's
+        #: diff (snap_parent -> snap_tree), as "verbatim:<id>"; "" when it
+        #: was not computed.
         self.candidates = {}
         self.pr = 0
         self.branch = ""
@@ -473,6 +499,8 @@ class SliceBook:
             old = s.candidates.get(rec["round"])
             for k in ("commit", "tree", "parent"):
                 cand[f"snap_{k}"] = rec.get(f"snap_{k}") or (old[f"snap_{k}"] if old else rec[k])
+            cand["snap_patch_id"] = rec.get("snap_patch_id") or (
+                old.get("snap_patch_id", "") if old else "")
             s.candidates[rec["round"]] = cand
             s.candidate = rec["commit"]
         else:
@@ -514,11 +542,22 @@ class SliceBook:
             cur = self.get(cur.ctx.builds_on) if cur.ctx.builds_on else None
         return builds_on, parent.ctx.round
 
-    def take(self, number, event, info=None, *, builds_on=0, _from_book=False):
+    def latest_candidate(self, number):
+        """The candidate of the latest round of slice `number` that recorded
+        a snapshot, or None."""
+        s = self.get(number)
+        if s is None or not s.candidates:
+            return None
+        return s.candidates[max(s.candidates)]
+
+    def take(self, number, event, info=None, *, builds_on=0, free_base="", _from_book=False):
         """Take `event` on slice `number`, record it, return the Result.
 
-        `builds_on` describes the new round and is read only for a
-        `submitted` event. Parent events come from the book only.
+        `builds_on` and `free_base` describe the new round and are read only
+        for a `submitted` event. `free_base` is the base commit of a free
+        resubmit that the supervisor verified (epic.py `free_resubmit`); the
+        book allows one per base commit. Parent events come from the book
+        only.
         """
         if event in PARENT_EVENTS and not _from_book:
             raise InvalidTransition(f"{event!r} is sent by the book, not by a caller")
@@ -528,7 +567,12 @@ class SliceBook:
         parent_round = 0
         if event == "submitted":
             builds_on, parent_round = self._parent_facts(number, builds_on)
-        res = transition(frm, event, s.ctx)      # raises before anything changes
+        s.ctx.free_base = str(free_base or "") if event == "submitted" else ""
+        try:
+            res = transition(frm, event, s.ctx)      # raises before anything changes
+        except InvalidTransition:
+            s.ctx.free_base = ""
+            raise
         apply(res, s.ctx, builds_on=builds_on, parent_round=parent_round)
         s.state = res.state
         s.reason = info.pop("reason", "") or res.reason
@@ -544,17 +588,17 @@ class SliceBook:
                 number, "parent_new_round" if res.reason == "earlier_round_merged" else "parent_merged")
         elif res.state in (CLOSED, FAILED):
             res.cascade = self._parent_event(number, "parent_closed")
-        elif res.consume == "round" or res.state == STALE:
+        elif res.consume in ("round", "free_round") or res.state == STALE:
             # STALE too: what stood on this slice stood on a round that is gone
             res.cascade = self._parent_event(number, "parent_new_round")
         return res
 
-    def set_candidate(self, number, commit, tree, parent, synced=False):
+    def set_candidate(self, number, commit, tree, parent, synced=False, patch_id=""):
         """Record the candidate of the slice's current round.
 
-        A call without `synced` records the snapshot. A call with
-        `synced=True` records what SYNC made of it and keeps the snapshot
-        values of the round."""
+        A call without `synced` records the snapshot, and `patch_id` is the
+        patch-id of its diff. A call with `synced=True` records what SYNC
+        made of it and keeps the snapshot values of the round."""
         s = self._slice(number)
         cand = {"commit": commit, "tree": tree, "parent": parent}
         old = s.candidates.get(s.ctx.round) if synced else None
@@ -562,6 +606,7 @@ class SliceBook:
             raise ValueError(f"slice {number} round {s.ctx.round}: no snapshot to sync")
         for k in ("commit", "tree", "parent"):
             cand[f"snap_{k}"] = old[f"snap_{k}"] if old else cand[k]
+        cand["snap_patch_id"] = old.get("snap_patch_id", "") if old else (patch_id or "")
         s.candidates[s.ctx.round] = cand
         s.candidate = commit
         self.run.append("slice_candidate", slice=number, round=s.ctx.round, **cand)
