@@ -469,7 +469,7 @@ def main():
             else:
                 code = 2 if rec["fail_markers"] else 0
             rec.update({"tool": "docker-validate", "index": idx, "exit": code, "name": name,
-                        "mounts": mounts, "labels": labels})
+                        "mounts": mounts, "labels": labels, "env": env})
             log(rec)
             logs = "make test-agent-complete\n" + "".join(
                 f"FAIL: marker in {f}\n" for f in rec["fail_markers"]) + f"exit {code}\n"

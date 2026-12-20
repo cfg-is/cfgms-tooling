@@ -142,6 +142,9 @@ fsv_base_branch() {
 # CFGMS_BASE_BRANCH, which is the validated launcher value (fsv_base_branch):
 # the cfgms gates read the base as origin/<base>. CFGMS_API_TEST_SHARDS is
 # printed only when fsv_api_test_shards derives a value from the cgroup limits.
+# CFGMS_VALIDATOR_SKIP_GO_RACE=1 is printed only when the launcher set exactly
+# that value (validator.py: the candidate changes no Go input), for the cfgms
+# Makefile to skip its Go -race test groups. Any other value is dropped.
 fsv_env_assignments() {
     local tmpdir="$FSV_TMPDIR" gocache="$FSV_GOCACHE" base shards
     [[ -d "$tmpdir" && -w "$tmpdir" ]] || tmpdir=/tmp
@@ -169,6 +172,9 @@ fsv_env_assignments() {
         "CFGMS_BASE_BRANCH=${base}"
     if [[ -n "$shards" ]]; then
         printf '%s\n' "CFGMS_API_TEST_SHARDS=${shards}"
+    fi
+    if [[ "${CFGMS_VALIDATOR_SKIP_GO_RACE:-}" == "1" ]]; then
+        printf '%s\n' "CFGMS_VALIDATOR_SKIP_GO_RACE=1"
     fi
 }
 

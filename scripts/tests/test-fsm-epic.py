@@ -109,6 +109,9 @@ class TestEpicRun(EpicRunCase):
                          [(1, 1, False)])      # SYNC (up to date), then one VALIDATE
         self.assertEqual(self.f.remote_tree(head), v[-1]["tree"])
         self.assertEqual(self.f.records("docker-validate")[0]["validated_tree"], v[0]["tree"])
+        # a Go change: the validator runs the Go race groups
+        self.assertEqual([r["skip_go_race"] for r in self.recs("validate_start")], [False])
+        self.assertNotIn("CFGMS_VALIDATOR_SKIP_GO_RACE=1", self.f.records("docker-validate")[0]["env"])
         # the validator status on the slice head, posted once (publish step `status`)
         self.assertEqual([(s["sha"], s["state"], s["context"]) for s in self.f.gh().get("statuses", [])],
                          [(head, "success", "validator")])
@@ -150,6 +153,19 @@ class TestEpicRun(EpicRunCase):
         self.assertEqual((self.run_dir / "owner-done.md").read_text().strip(),
                          "Every criterion is delivered.")
         self.assertNotIn(PRIVATE[:30], self.f.remote_all_text())
+
+    def test_a_slice_with_no_go_change_asks_the_validator_to_skip_the_go_race_groups(self):
+        self.f.plan({"owner": [
+            [write("docs/hello.md", "# hello\n"), submit(1, subject="docs: say hello")],
+            [DONE],
+        ]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["skip_go_race"] for r in self.recs("validate_start")], [True])
+        self.assertIn("CFGMS_VALIDATOR_SKIP_GO_RACE=1", self.f.records("docker-validate")[0]["env"])
 
     def test_failed_validation_goes_back_to_the_owner_who_repairs_it(self):
         self.f.plan({"owner": [

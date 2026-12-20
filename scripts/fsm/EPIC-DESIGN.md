@@ -438,8 +438,9 @@ Cases that the table above does not show. All **[P]**.
   a PR does not block `done.md`. Nothing of it is on GitHub.
 - **After a supervisor restart** the slice book sends the parent events that
   the crash cut off (`SliceBook.reconcile`).
-- **The validator cannot run, or runs into its time limit of 75 minutes**
-  (`infra_error`): one retry, then the whole run ends as
+- **The validator cannot run, runs into its time limit of 75 minutes, or
+  fails only because a process in it was killed (OOM) or a Go test timed out,
+  with no `--- FAIL` line** (`infra_error`): one retry, then the whole run ends as
   `FAILED(validator_error)`. It does not use a round.
 - **GitHub cannot be reached** in SYNC or PUBLISH: the step is tried again
   with a growing wait, up to 30 times; then the slice is FAILED. A submit at

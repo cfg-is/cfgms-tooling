@@ -54,6 +54,37 @@ FAIL_EXCERPT_MAX = 300
 FAIL_CONTEXT = 6
 _FAIL_RE = re.compile(r"^(--- FAIL|FAIL\s|panic:|WARNING: DATA RACE|fatal error:|\s+Error Trace:|\s+Error:|make(\[\d+\])?: \*\*\*)")
 
+# A failed run whose only failures are processes killed inside the container
+# (the 4 GiB cgroup's OOM killer sends SIGKILL) or Go test binaries that hit
+# their -timeout is an infra_error, not a verdict on the candidate
+# (`killed_without_failure`). A test failure or a data race anywhere in the
+# log is always a fail.
+_REAL_FAIL_RE = re.compile(r"^\s*(--- FAIL|WARNING: DATA RACE)")
+#: A line that says a process was killed or a test binary timed out: go test's
+#: `signal: killed` (a test binary or `compile`), bash's job line for a killed
+#: child, go test's own kill after the timeout, and Go's timeout panic.
+_KILL_RE = re.compile(r"signal: killed\b"
+                      r"|^(/usr)?(/bin/)?(ba)?sh: line \d+: +\d+ Killed\b"
+                      r"|^Killed$"
+                      r"|^\*\*\* Test killed\b"
+                      r"|^panic: test timed out after ")
+#: go test's per-package result lines (package-list mode).
+_PKG_FAIL_RE = re.compile(r"^FAIL\t\S")
+_PKG_DONE_RE = re.compile(r"^(ok|\?) +\t\S")
+#: The cfgms Makefile's api.test shards (test-framework-api-sharded).
+_SHARD_START_RE = re.compile(r"^\s*Compiling the features/controller/api test binary once")
+_SHARD_EXIT_RE = re.compile(r"^❌ shard \d+: the features/controller/api test binary exited (\d+)")
+_SHARD_NOSTATUS_RE = re.compile(r"^❌ shard \d+: no readable exit status")
+#: A make recipe whose shell was killed (no Go result line follows).
+_MAKE_KILLED_RE = re.compile(r"^make(\[\d+\])?: \*\*\* .*(\] Killed|Error 137)$")
+
+#: Set in the validator container when the candidate changes no Go input
+#: (`go_change`). The cfgms Makefile is to read it and skip its Go -race test
+#: groups; until it does, the variable changes nothing. Merge-queue CI always
+#: runs every group.
+SKIP_GO_RACE_ENV = "CFGMS_VALIDATOR_SKIP_GO_RACE"
+_GO_FILES = ("go.mod", "go.sum", "go.work", "go.work.sum")
+
 
 #: The build caches a validator keeps between runs, under the shared root.
 SHARED_CACHE_DIRS = ("go-build", "golangci-lint", "staticcheck")
@@ -305,10 +336,12 @@ def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, b
 
 
 def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, image=IMAGE, *,
-                base_branch, shared_cache=None):
+                base_branch, shared_cache=None, skip_go_race=False):
     """`docker run -d` argv for one validator container. No credential of any kind.
     `base_branch` goes in as CFGMS_BASE_BRANCH; the entrypoint keeps it in the
     scrubbed environment make sees, so the cfgms gates read origin/<base>.
+    `skip_go_race` (a candidate with no Go change, `go_change`) adds
+    SKIP_GO_RACE_ENV=1, which the entrypoint also passes to make.
 
     Caches: `shared_cache` (a `shared_cache()` generation) gives go-build,
     golangci-lint and staticcheck; without it go-build is `cache_dir`/go-build
@@ -347,6 +380,10 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
         "-e", "CFGMS_AGENT_MODE=true",
         "-e", f"CFGMS_FSM_RUN_ID={run_id}",
         "-e", f"CFGMS_BASE_BRANCH={base_branch}",
+    ]
+    if skip_go_race:
+        argv += ["-e", f"{SKIP_GO_RACE_ENV}=1"]
+    argv += [
         "--entrypoint", VALIDATE_ENTRYPOINT,
         image,
     ]
@@ -419,6 +456,8 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     failed = not (code == 0 and not timed_out)
     tail = docker.logs_tail(name, FAIL_LOG_LINES if failed else LOG_TAIL_LINES)
     docker.rm_force(name)
+    # classified on the log itself, before the excerpt is put in front of it
+    killed = failed and code is not None and killed_without_failure(tail)
     excerpt = failure_excerpt(tail) if failed else ""
     if excerpt:
         tail = excerpt + "\n\n=== log ===\n" + tail
@@ -432,11 +471,79 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     elif code in (125, 126, 127, 137) :
         # docker-level failure or OOM kill: not a verdict on the candidate
         verdict = "infra_error"
+    elif killed:
+        # make exited non-zero, but only because a process in the container
+        # was killed (OOM) or a test binary timed out: no test failed
+        verdict = "infra_error"
+        tail_note = ("validator: infra_error: a process was killed or timed out in the "
+                     "container and no test failed (no --- FAIL line)")
     else:
         verdict = "fail"
     return {"verdict": verdict, "exit_code": code, "timed_out": timed_out,
             "duration_seconds": int(time.time() - started),
             "log_tail": _summary(tail_note, excerpt, tail)}
+
+
+def killed_without_failure(text):
+    """True when every failure in a failed run's log is a killed process or a
+    Go test timeout, and there is at least one such failure.
+
+    False when any test failed (`--- FAIL`) or a race was reported, anywhere
+    in the log. Otherwise each failure the log reports must be explained:
+      - a go test `FAIL\\t<pkg>` line, by a kill/timeout line (`_KILL_RE`)
+        in that package's output (since the previous package result line);
+      - an api.test shard that exited non-zero, by exit 137 (SIGKILL) or a
+        kill/timeout line in the shard output printed before it; a shard
+        with no readable exit status is explained by itself;
+      - a make recipe that was `Killed` or ended with `Error 137`.
+    A run with no such failure line at all (a lint or build-script error)
+    is False: the kill lines then belong to passing output."""
+    lines = text.splitlines()
+    if any(_REAL_FAIL_RE.match(ln) for ln in lines):
+        return False
+    failures = 0
+    pkg_marker = shard_marker = False
+    for ln in lines:
+        if _PKG_FAIL_RE.match(ln):
+            if not pkg_marker:
+                return False
+            failures += 1
+            pkg_marker = False
+            continue
+        if _PKG_DONE_RE.match(ln):
+            pkg_marker = False
+            continue
+        m = _SHARD_EXIT_RE.match(ln)
+        if m:
+            if m.group(1) != "137" and not shard_marker:
+                return False
+            failures += 1
+            shard_marker = False
+            continue
+        if _SHARD_NOSTATUS_RE.match(ln) or _MAKE_KILLED_RE.match(ln):
+            failures += 1
+            continue
+        if _SHARD_START_RE.match(ln):
+            shard_marker = False
+            continue
+        if _KILL_RE.search(ln):
+            pkg_marker = shard_marker = True
+    return failures > 0
+
+
+def go_change(repo, base, tree):
+    """True when the tree changes a Go input against `base` (a commit or
+    tree): a `*.go` file, a `go.mod`/`go.sum`/`go.work`/`go.work.sum`, or any
+    file under a `testdata` directory. Added, deleted and modified paths
+    count (`git diff-tree -r --no-renames`, so a rename names both paths)."""
+    out = repo.git("diff-tree", "-r", "-z", "--no-renames", "--name-only", base, tree).stdout
+    for raw in out.split(b"\0"):
+        if not raw:
+            continue
+        parts = raw.decode("utf-8", "surrogateescape").split("/")
+        if parts[-1].endswith(".go") or parts[-1] in _GO_FILES or "testdata" in parts[:-1]:
+            return True
+    return False
 
 
 def failure_excerpt(text):

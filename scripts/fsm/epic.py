@@ -1395,10 +1395,19 @@ class EpicSupervisor(sup.Supervisor):
         for sub_ in ("go-build", "tmp"):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
+        # A slice that changes no Go input (base -> tree) skips the Go race
+        # groups here; the merge queue still runs every group. A diff that
+        # cannot be read runs them.
+        try:
+            skip_go_race = not validator.go_change(self.repo, base, tree)
+        except Exception as exc:
+            self.log(f"slice {n}: go change check: {type(exc).__name__}: {str(exc)[:200]}")
+            skip_go_race = False
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
                                      vdir / "repo", cache_dir, image or validator.IMAGE,
                                      base_branch=self.params["base_branch"],
-                                     shared_cache=validator.shared_cache(image))
+                                     shared_cache=validator.shared_cache(image),
+                                     skip_go_race=skip_go_race)
         log_path = self.run.p("logs", f"validate-{seq}.log")
         timeout = int(self.params.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN))
         job = {"slice": n, "round": rnd, "base": base, "tree": tree, "develop": develop,
@@ -1416,7 +1425,7 @@ class EpicSupervisor(sup.Supervisor):
 
         job["thread"] = threading.Thread(target=work, name="fsm-validate", daemon=True)
         self.run.append("validate_start", slice=n, round=rnd, validate_seq=seq, validator=name,
-                        base=base, tree=tree, develop=develop)
+                        base=base, tree=tree, develop=develop, skip_go_race=skip_go_race)
         self._val = job
         job["thread"].start()
         return True
