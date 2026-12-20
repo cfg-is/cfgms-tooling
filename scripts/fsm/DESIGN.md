@@ -300,9 +300,9 @@ source file (`validator.skip_go_race`, `validator.web_only_path`): under
 file. Every other path, an empty diff and a diff that cannot be read run the
 groups. The Go `-race` groups are skipped only once the cfgms Makefile reads
 that variable; until then it changes nothing. Nothing else runs these groups
-for a skipped change: the merge queue does not run the Go unit groups
-(`test-suite.yml` runs them only on dispatch, schedule and tags), so the
-scheduled run is the backstop. The recipe of
+for a skipped change: neither the merge queue nor any scheduled workflow
+runs them. The next change that is not web/-only runs them in the
+validator. The recipe of
 `test-agent-complete` comes from the candidate's `Makefile`, which the
 protected-path filter (§6.2) keeps equal to the base unless the story scopes it.
 

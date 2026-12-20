@@ -83,9 +83,9 @@ _MAKE_KILLED_RE = re.compile(r"^make(\[\d+\])?: \*\*\* .*(\] Killed|Error 137)$"
 #: Set in the validator container when every path the candidate changes is
 #: a web/ source file (`skip_go_race`). The cfgms Makefile is to read it and
 #: skip its Go -race test groups; until it does, the variable changes
-#: nothing. Nothing else runs those groups for such a change: the merge
-#: queue does not run the Go unit groups (test-suite.yml runs them only on
-#: dispatch, schedule and tags), so the scheduled run is the backstop.
+#: nothing. Nothing else runs those groups for such a change: neither the
+#: merge queue nor any scheduled workflow runs them. The next change that is
+#: not web/-only runs them in the validator.
 SKIP_GO_RACE_ENV = "CFGMS_VALIDATOR_SKIP_GO_RACE"
 
 # The skip allowlist (`web_only_path`) is web/ source only, by the founder's
