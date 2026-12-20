@@ -46,6 +46,7 @@ from pathlib import Path, PurePosixPath
 import basebranch
 import gitops
 import safefs
+import workflow_pins
 from secrets_scan import credential_name_hit
 
 DEFAULT_MAX_FILES = int(os.environ.get("CFGMS_FSM_SNAPSHOT_MAX_FILES", "300000"))
@@ -456,7 +457,9 @@ def normalize_allow_path(path):
 
 def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS,
                    protected_reason=PROTECTED_REASON):
-    """§6.2 filters. Returns a list of Violation."""
+    """§6.2 filters. Returns a list of Violation. A `.github/workflows/` file
+    may change only on pin lines (`workflow_pins`), whatever `allowlist`
+    names."""
     allow = {a for a in (normalize_allow_path(x) for x in allowlist) if a}
     violations = []
     for e in entries:
@@ -476,6 +479,13 @@ def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS,
         if e.status != "D" and credential_name_hit(p):
             violations.append(Violation(p, "credential-like file name"))
             continue
+        # A workflow file changes only on pin lines, whatever the allowlist
+        # or an approval record says (workflow_pins: fails closed).
+        if workflow_pins.is_workflow_path(p):
+            reasons = workflow_pins.entry_reasons(repo, e)
+            if reasons:
+                violations.append(Violation(p, workflow_pins.violation_reason(reasons)))
+                continue
         if is_protected(p, protected) and p not in allow:
             violations.append(Violation(p, protected_reason))
     return violations

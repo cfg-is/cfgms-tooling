@@ -683,6 +683,17 @@ the two writers below make an approval:
   adds `protected_paths_unapproved`; the `runindex.py rows` flags column
   says it, and `pipeline-watch.sh` emits `protected_paths_unapproved
   name=<c> run=<id>` once for a run that is not terminal.
+- Workflow files change only on pin lines. A record unlocks a path as a
+  whole file, and nothing that approves a record sees a diff. So every
+  slice snapshot (`snapshot.filter_entries`, `workflow_pins.py`) refuses a
+  change to a `.github/workflows/` file that is not pin-only, whatever the
+  record or Files In Scope says: a new, deleted, renamed or mode-changed
+  workflow file, and every changed line that is not a pin (a `uses:` ref,
+  an image tag or digest, or a version or checksum value under the same
+  key; removed and added lines paired in order within a hunk). It fails
+  closed: a diff it cannot get or read refuses the file. The refusal in
+  `rejected.md` names the file and the line and says that workflow changes
+  other than pins are built in an interactive session.
 - The hash: `protected_approval.section_hash`. The section is the one the
   preflight's `extract_section` takes from the body with CRLF and CR made
   LF; its text is normalised once (`normalise_section`: CRLF and CR to LF,

@@ -213,7 +213,15 @@ AGENT(fix):
   `.claude/**` (workflows, agents, commands, skills, settings, model routing),
   `.gitattributes`, `.gitignore`, `.gitmodules`, `go.mod`, `go.sum`,
   `web/package*.json`, `CODEOWNERS`, and the `scripts/` gate scripts the
-  Makefile's `test-commit` calls.
+  Makefile's `test-commit` calls;
+- any change to a `.github/workflows/` file that is not pin-only
+  (`workflow_pins.py`), whatever Files In Scope or an approval record
+  unlocks: a new, deleted, renamed or mode-changed workflow file, and every
+  changed line that is not a pin (a `uses:` ref, an image tag or digest, or
+  a version or checksum value under the same key; removed and added lines
+  paired in order within a hunk). The check fails closed: a diff it cannot
+  get or read refuses the file. Every other workflow change is built in an
+  interactive session.
 Ignored files the agent created (dropped by the base ignore rules) are listed in
 the failure context so a resulting build failure is explainable.
 
