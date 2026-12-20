@@ -237,13 +237,16 @@
 #                                   AUDIT_CLOSE_FAILED:<N>:<step>:<why> (exit 1, 75 rate limited),
 #                                   AUDIT_CLOSE_REFUSED:... (exit 2 usage, 3). Records a step only
 #                                   in an open cycle, so it needs no cycle-end. See audit_close.py.
+#                                   COMPLETE is refused while a held question of the epic is open
+#                                   (no canon decision names its held/ file): AUDIT_CLOSE_REFUSED:<N>:held_open.
 #   audit-context <N>               What the epic audit reads (epic_audit.py context): the last owner
 #                                   run's owner-done.md, the judge verdicts of the epic in the notes
 #                                   folder, the previous audit marker (verdict, scope, base) and its
 #                                   gaps, fenced with a nonce, written to
 #                                   .pipeline-scratch/audit/context-<N>.md. Last line
 #                                   AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:
-#                                   verdicts=<n>:done=<yes|no>; AUDIT_CONTEXT_FAILED:<N>:comments_read
+#                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown> (open held questions,
+#                                   listed in the file; any means INCOMPLETE); AUDIT_CONTEXT_FAILED:<N>:comments_read
 #                                   (exit 1); the audit mode is full when the previous audit was
 #                                   COMPLETE, redacted, without a base, after two incremental ones,
 #                                   or when its base is not reachable or a Files In Scope path
@@ -3413,6 +3416,7 @@ except OSError as e:
     AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PROJECT_QUEUE="$PROJECT_QUEUE" \
       AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
       AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
+      AUDIT_CLOSE_MEMORY_DIR="$(_host_clone_dir memory)" AUDIT_CLOSE_CANON_DIR="$(_host_clone_dir canon)" \
       python3 "$(dirname "$0")/audit_close.py" "$@"
     ;;
 
@@ -3426,7 +3430,7 @@ except OSError as e:
     AUDIT_CLOSE_REPO="$REPO" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
       AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
       python3 "$(dirname "$0")/epic_audit.py" context "$1" --memory "$notes_dir" \
-      --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md"
+      --canon "$(_host_clone_dir canon)" --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md"
     ;;
 
   audit-diff)

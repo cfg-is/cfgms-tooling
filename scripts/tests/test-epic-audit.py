@@ -137,7 +137,7 @@ class EpicAudit(ac.AuditClose):
         self.context()
         path = self.work / ".pipeline-scratch" / "audit" / "context-7.md"
         self.assertEqual(self.lines, [
-            "AUDIT_CONTEXT:7:%s:run=%s:since=%s:prev=%s:verdicts=2:done=yes:mode=incremental:why=-"
+            "AUDIT_CONTEXT:7:%s:run=%s:since=%s:prev=%s:verdicts=2:done=yes:mode=incremental:why=-:held=0"
             % (path, RUN, self.base, PREV)])
         text = self.ctx_text()
         nonce = re.search(r"EPIC-AUDIT DATA ([0-9a-f]{16}) BEGIN done\.md", text).group(1)
@@ -159,12 +159,12 @@ class EpicAudit(ac.AuditClose):
         self.commit("pkg/b.go", "package b\n")
         self.git("update-ref", "refs/remotes/origin/main", self.base)
         self.context()
-        self.assertTrue(self.lines[0].endswith(":mode=incremental:why=-"), self.lines)
+        self.assertTrue(self.lines[0].endswith(":mode=incremental:why=-:held=0"), self.lines)
         self.assertIn("pkg/b.go", self.ctx_text())
         # a failed fetch: a full audit, recorded as full
         self.git("remote", "set-url", "origin", str(self.root / "no-such-repo.git"))
         self.context()
-        self.assertTrue(self.lines[0].endswith(":since=none:prev=%s:verdicts=0:done=no:mode=full:why=fetch_failed"
+        self.assertTrue(self.lines[0].endswith(":since=none:prev=%s:verdicts=0:done=no:mode=full:why=fetch_failed:held=0"
                                                % PREV), self.lines)
         rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
         self.assertEqual(rec["mode"], "full")
@@ -173,7 +173,7 @@ class EpicAudit(ac.AuditClose):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         self.world(comments={"7": comments}, issues={"7": {"state": "OPEN", "body": issue_body}})
         self.context()
-        self.assertTrue(self.lines[0].endswith(":mode=full:why=%s" % why), self.lines)
+        self.assertTrue(self.lines[0].endswith(":mode=full:why=%s:held=0" % why), self.lines)
         self.assertIn(":since=none:", self.lines[0])
 
     def test_full_without_a_previous_audit(self):
@@ -204,7 +204,7 @@ class EpicAudit(ac.AuditClose):
         self.git("update-ref", "refs/remotes/origin/main", "main")
         self.world(comments={"7": [c(mk(PREV, "INCOMPLETE", " base=" + side, "g"))]})
         self.context()
-        self.assertTrue(self.lines[0].endswith(":mode=full:why=since_unreachable"), self.lines)
+        self.assertTrue(self.lines[0].endswith(":mode=full:why=since_unreachable:held=0"), self.lines)
 
     def test_full_when_a_files_in_scope_path_changed(self):
         self.commit("features/x/y.go", "package y\n")
@@ -230,6 +230,21 @@ class EpicAudit(ac.AuditClose):
         self.context()
         self.assertTrue(":verdicts=0:done=no:" in self.lines[0], self.lines)
         self.assertNotIn("outside", self.ctx_text())
+
+    def test_context_lists_the_open_held_questions(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world()
+        self.held_file("2026-12-20-7-open.md")
+        self.held_file("2026-12-20-7-settled.md")
+        self.held_file("2026-12-20-8-other.md", epic=8)
+        (self.decisions / "d.md").write_text("Settles held/2026-12-20-7-settled.md\n")
+        self.context()
+        self.assertTrue(self.lines[0].endswith(":held=1"), self.lines)
+        self.assertIn("## Open held questions (any one, or unknown, means INCOMPLETE)\n\n"
+                      "- held/2026-12-20-7-open.md\n", self.ctx_text())
+        self.po("audit-context", "7", extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
+        self.assertTrue(self.lines[0].endswith(":held=unknown"), self.lines)
+        self.assertIn("unknown: no_canon_dir", self.ctx_text())
 
     def test_context_failures(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)

@@ -90,9 +90,13 @@ gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES, checked
 by `pipeline-helper.sh secret-check`; the gap text goes into a public
 comment) | gaps_secret_check_failed (the check did not run) | autonomous (CFGMS_AUTONOMOUS set, not
 empty/0/false/no) and the run refusals above (exit 3).
+COMPLETE is refused while a held question of the epic is open (canon
+2026-12-09-an-epic-closes-only-when-each-held-question-is-settled; open_held):
+:<N>:held_open (<file>, ...) | :<N>:held_unknown:<why> (exit 3).
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
-AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR.
+AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR, AUDIT_CLOSE_MEMORY_DIR,
+AUDIT_CLOSE_CANON_DIR.
 """
 import json
 import os
@@ -134,6 +138,9 @@ RETRY_AFTER_RE = re.compile(r"retry-after:?\s*(\d+)", re.I)
 # The credential-shape check of pipeline-helper.sh (secret-check), used, not
 # copied: always the helper beside this file, never a test stand-in.
 SECRET_CHECK_HELPER = HERE / "pipeline-helper.sh"
+HELD_DATED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9]+)-")
+HELD_MAX = 64 * 1024
+DECISION_MAX = 256 * 1024
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
 
@@ -414,6 +421,85 @@ def post_comment(repo, n, body, step):
 
 # --- main -----------------------------------------------------------------
 
+def _read_text(path, cap):
+    """Text of a regular file (no link), at most `cap` bytes; None otherwise."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        return os.read(fd, cap).decode("utf-8", errors="replace")
+    finally:
+        os.close(fd)
+
+
+def _front_matter(text):
+    lines = (text or "").split("\n")
+    if not lines or lines[0].strip() != "---":
+        return None
+    fm = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return fm
+        k, sep, v = line.partition(":")
+        if sep:
+            fm[k.strip()] = v.strip().strip("'\"")
+    return None
+
+
+def _names_epic(name, n):
+    m = HELD_DATED_RE.match(name)
+    return m.group(1) == str(n) if m else ("-%d-" % n) in name
+
+
+def open_held(n, memory, canon):
+    """(open held file names, None) or (None, why). A held file is
+    <memory>/held/*.md with `epic: n` and `outcome: held` (or a name that
+    names epic n and no readable front matter); it is settled when a canon
+    decisions/*.md names its file name."""
+    held_dir = os.path.join(memory or "", "held")
+    dec_dir = os.path.join(canon or "", "decisions")
+    if not memory or not os.path.isdir(held_dir):
+        return None, "no_memory_dir"
+    if not canon or not os.path.isdir(dec_dir):
+        return None, "no_canon_dir"
+    try:
+        held_names = sorted(os.listdir(held_dir))
+        dec_names = sorted(os.listdir(dec_dir))
+    except OSError:
+        return None, "unreadable"
+    found = []
+    for name in held_names:
+        if not name.endswith(".md"):
+            continue
+        fm = _front_matter(_read_text(os.path.join(held_dir, name), HELD_MAX))
+        epic = (fm or {}).get("epic", "")
+        outcome = (fm or {}).get("outcome", "")
+        if re.fullmatch(r"[0-9]+", epic) and outcome in ("held", "decided", "sent-back"):
+            if int(epic) == n and outcome == "held":
+                found.append(name)
+        elif _names_epic(name, n):
+            found.append(name)
+    if not found:
+        return [], None
+    canon_text = "\n".join(_read_text(os.path.join(dec_dir, d), DECISION_MAX) or ""
+                           for d in dec_names if d.endswith(".md"))
+    return [name for name in found if not re.search(
+        r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_-])" % re.escape(name), canon_text)], None
+
+
+def held_gate(n):
+    """Refuse (change nothing) while a held question of epic n is open."""
+    names, why = open_held(n, os.environ.get("AUDIT_CLOSE_MEMORY_DIR"),
+                           os.environ.get("AUDIT_CLOSE_CANON_DIR"))
+    if why:
+        refuse(n, "held_unknown:%s" % why)
+    if names:
+        refuse(n, "held_open (%s)" % ", ".join(re.sub(r"[^A-Za-z0-9._-]", "?", x) for x in names))
+
+
 def autonomous():
     v = (os.environ.get("CFGMS_AUTONOMOUS") or "").strip().lower()
     return v not in ("", "0", "false", "no")
@@ -546,6 +632,8 @@ def main(argv):
     if autonomous():
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
+    if verdict == "COMPLETE":
+        held_gate(n)
     repo = os.environ.get("AUDIT_CLOSE_REPO") or "cfg-is/cfgms"
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]

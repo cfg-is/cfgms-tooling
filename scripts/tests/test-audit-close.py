@@ -211,6 +211,10 @@ class AuditClose(unittest.TestCase):
         self.pq_log = self.root / "pq.log"
         self.ph_log = self.root / "ph.log"
         self.cycles = self.root / "cache" / "cycles"
+        self.held = self.root / "memory" / "held"
+        self.decisions = self.root / "canon" / "decisions"
+        self.held.mkdir(parents=True)
+        self.decisions.mkdir(parents=True)
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -232,6 +236,8 @@ class AuditClose(unittest.TestCase):
                    CFGMS_CONTAINER_RUNTIME_FILE="/nonexistent/cfgms-tooling-tests/container-runtime",
                    CFGMS_BASE_BRANCH="develop", CLAUDE_CODE_SESSION_ID="audit-close-test",
                    CFGMS_FSM_RUNS_DIR=str(self.runs),
+                   CFGMS_MEMORY_DIR=str(self.root / "memory"),
+                   CFGMS_CANON_DIR=str(self.root / "canon"),
                    CFGMS_TEST_PROJECT_QUEUE=str(self.root / "pq.sh"),
                    CFGMS_TEST_PIPELINE_HELPER=str(self.root / "ph.sh"),
                    CFGMS_AUDIT_CLOSE_MAX_WAIT_SECS="0",
@@ -307,6 +313,81 @@ class AuditClose(unittest.TestCase):
         self.world(issues={"7": {"state": "closed"}})
         self.audit("7", "--verdict", "COMPLETE")
         self.assertEqual(self.comments(), [marker("COMPLETE")])
+
+    # --- held questions (canon 2026-12-09-an-epic-closes-only-when-each-held-question-is-settled)
+
+    def held_file(self, name, epic=7, outcome="held", text=None):
+        (self.held / name).write_text(text if text is not None else (
+            "---\nepic: %d\narea: web\noutcome: %s\nreversible: yes\n---\n\n# Q?\n" % (epic, outcome)))
+
+    def assert_refused_unchanged(self, line):
+        self.assertEqual(self.lines, [line])
+        self.assertEqual(self.gh, [])
+        self.assertEqual(self.pq, [])
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        self.assertEqual(self.comments(), [])
+
+    def test_complete_refuses_an_open_held_question(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-20-7-root-cert.md")
+        self.held_file("2026-12-20-7-other.md")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged(
+            "AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-other.md, 2026-12-20-7-root-cert.md)")
+
+    def test_complete_closes_when_canon_names_the_held_file(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-20-7-root-cert.md")
+        (self.decisions / "2026-12-21-root-cert.md").write_text(
+            "---\nsource: Settles held question cfgms-memory held/2026-12-20-7-root-cert.md.\n---\n")
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed")
+
+    def test_a_decision_naming_a_longer_file_does_not_settle(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-20-7-root-cert.md")
+        (self.decisions / "d.md").write_text("held/x-2026-12-20-7-root-cert.md\n")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)")
+
+    def test_held_of_another_epic_and_settled_outcomes_are_ignored(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-20-8-other-epic.md", epic=8)
+        self.held_file("2026-12-20-7-decided.md", outcome="decided")
+        self.held_file("2026-12-20-7-sent-back.md", outcome="sent-back")
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_an_unparsable_held_file_naming_the_epic_refuses(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-20-7-broken.md", text="no front matter\n")
+        # the date part of a name is not an epic number
+        self.held_file("2026-07-20-9-broken.md", text="no front matter\n")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-broken.md)")
+
+    def test_a_missing_memory_or_canon_dir_refuses(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3,
+                   env_extra={"CFGMS_MEMORY_DIR": str(self.root / "no-memory")})
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:no_memory_dir")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3,
+                   env_extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:no_canon_dir")
+
+    def test_incomplete_is_not_held_back(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-20-7-root-cert.md")
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN)
 
     def test_complete_takes_no_gaps_file(self):
         write_run(self.runs, RUN, 7, REPORT)
