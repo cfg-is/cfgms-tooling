@@ -17,6 +17,11 @@ check_contains() {
   if [[ "$hay" == *"$needle"* ]]; then printf '  ok    %s\n' "$d"
   else printf '  FAIL  %s\n        want substr: %q\n        actual:      %q\n' "$d" "$needle" "$hay"; fail=$((fail + 1)); fi
 }
+check_eq_d() {
+  local d="$1" got="$2" want="$3"; ran=$((ran + 1))
+  if [[ "$got" == "$want" ]]; then printf '  ok    %s\n' "$d"
+  else printf '  FAIL  %s\n        want: %q\n        got:  %q\n' "$d" "$want" "$got"; fail=$((fail + 1)); fi
+}
 check_not_contains() {
   local d="$1" hay="$2" needle="$3"; ran=$((ran + 1))
   if [[ "$hay" != *"$needle"* ]]; then printf '  ok    %s\n' "$d"
@@ -271,6 +276,12 @@ check_not_contains "docker: newest backup not removed" "$log" "rmi cfg-agent:bac
 check_not_contains "podman: newest backup not removed" "$plog" "rmi cfg-agent:backup-20261219162845"
 run_prune 0.50 >/dev/null; log="$(cat "$TMP/docker.log")$(cat "$TMP/podman.log")"
 check_not_contains "under the trigger: no backup trim" "$log" "rmi"
+three="backup-20261210000000 backup-20261211000000 backup-20261212000000"
+run_prune 0.85 DOCKER_TAGS="latest $three" PODMAN_TAGS="latest $three" >/dev/null
+for f in docker podman; do
+  rmis="$(grep "^rmi" "$TMP/$f.log" | tr "\n" " ")"
+  check_eq_d "$f: 3 backups, the oldest 2 removed" "$rmis" "rmi cfg-agent:backup-20261210000000 rmi cfg-agent:backup-20261211000000 "
+done
 if command -v flock >/dev/null 2>&1; then
   (
     exec 200>"$TMP/rebuild.lock"; flock 200
