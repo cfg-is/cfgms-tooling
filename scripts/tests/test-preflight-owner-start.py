@@ -357,29 +357,39 @@ class FlakeQuarantineCandidates(unittest.TestCase):
 
     def test_one_entry_per_test_with_count_and_last_run(self):
         self.write('{"at": "2026-12-20T01:00:00Z", "validator": "cfg-validate-epic-7", '
-                   '"tests": {"TestSlowLease": [7001]}}',
+                   '"tests": [{"package": "pkg/x", "test": "TestSlowLease", "issues": [7001]}]}',
                    "not json",
                    '["a list"]',
-                   '{"tests": {"bad name": [1], "TestNoIssue": [], "TestBadIssue": ["7"]}}',
+                   '{"tests": {"TestOldFormat": [1]}}',
+                   '{"tests": [{"package": "pkg/x", "test": "bad name", "issues": [1]}, '
+                   '{"package": "pkg/x", "test": "TestNoIssue", "issues": []}, '
+                   '{"package": "pkg/x", "test": "TestBadIssue", "issues": ["7"]}, '
+                   '{"test": "TestNoPkg", "issues": [1]}, "x", '
+                   '{"package": "/abs", "test": "TestBadPkg", "issues": [1]}]}',
                    '{"at": "2026-12-20T03:00:00Z", "validator": "cfg-validate-epic-9", '
-                   '"tests": {"TestSlowLease": [7001, 7002], "TestRepair_BakedHost": [6407]}}')
+                   '"tests": [{"package": "pkg/x", "test": "TestSlowLease", "issues": [7001, 7002]}, '
+                   '{"package": "pkg/y", "test": "TestSlowLease", "issues": [7003]}, '
+                   '{"package": "cmd/steward", "test": "TestRepair_BakedHost", "issues": [6407]}]}')
         self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [
-            {"test": "TestRepair_BakedHost", "issues": [6407], "count": 1,
+            {"package": "cmd/steward", "test": "TestRepair_BakedHost", "issues": [6407],
+             "count": 1, "last_at": "2026-12-20T03:00:00Z",
+             "last_validator": "cfg-validate-epic-9"},
+            {"package": "pkg/x", "test": "TestSlowLease", "issues": [7001, 7002], "count": 2,
              "last_at": "2026-12-20T03:00:00Z", "last_validator": "cfg-validate-epic-9"},
-            {"test": "TestSlowLease", "issues": [7001, 7002], "count": 2,
+            {"package": "pkg/y", "test": "TestSlowLease", "issues": [7003], "count": 1,
              "last_at": "2026-12-20T03:00:00Z", "last_validator": "cfg-validate-epic-9"},
         ])
 
     def test_only_the_end_of_a_large_file_is_read(self):
-        old = '{"at": "2026-12-01T00:00:00Z", "tests": {"TestOld": [1]}}'
-        new = '{"at": "2026-12-20T00:00:00Z", "tests": {"TestNew": [2]}}'
+        old = '{"at": "2026-12-01T00:00:00Z", "tests": [{"package": "p", "test": "TestOld", "issues": [1]}]}'
+        new = '{"at": "2026-12-20T00:00:00Z", "tests": [{"package": "p", "test": "TestNew", "issues": [2]}]}'
         self.write(*([old] * 50 + [new]))
         got = self.pf.flake_quarantine_candidates(self.path, max_bytes=len(new) + 10)
         self.assertEqual([e["test"] for e in got], ["TestNew"])
 
     def test_a_symlink_or_a_directory_is_not_read(self):
         real = self.root / "real.jsonl"
-        real.write_text('{"tests": {"TestA": [1]}}\n')
+        real.write_text('{"tests": [{"package": "p", "test": "TestA", "issues": [1]}]}\n')
         self.path.symlink_to(real)
         self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [])
         self.assertEqual(self.pf.flake_quarantine_candidates(self.root), [])
@@ -387,7 +397,7 @@ class FlakeQuarantineCandidates(unittest.TestCase):
     def test_the_default_path_is_in_the_validator_home(self):
         home = self.root / "home"
         (home / "flakes").mkdir(parents=True)
-        (home / "flakes" / "repeats.jsonl").write_text('{"tests": {"TestA": [5]}}\n')
+        (home / "flakes" / "repeats.jsonl").write_text('{"tests": [{"package": "p", "test": "TestA", "issues": [5]}]}\n')
         old = os.environ.get("CFGMS_VALIDATOR_HOME")
         os.environ["CFGMS_VALIDATOR_HOME"] = str(home)
         try:

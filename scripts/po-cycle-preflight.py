@@ -3852,11 +3852,13 @@ FLAKE_REPEATS_FILE = ("flakes", "repeats.jsonl")
 #: Only the last this many bytes of the record are read.
 FLAKE_REPEATS_MAX_BYTES = 256 * 1024
 _FLAKE_TEST_NAME_RE = re.compile(r"Test[A-Z0-9_][A-Za-z0-9_]{0,200}")
+_FLAKE_PKG_RE = re.compile(r"\.|[a-z0-9][A-Za-z0-9_.-]{0,100}(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}){0,20}")
 
 
 def flake_quarantine_candidates(path=None, max_bytes=FLAKE_REPEATS_MAX_BYTES):
-    """[{test, issues, count, last_at, last_validator}], one per test in the
-    validator's flake repeat record, sorted by test name: the known flakes
+    """[{package, test, issues, count, last_at, last_validator}], one per
+    (package, test) in the validator's flake repeat record ({at, validator,
+    tests: [{package, test, issues}]}), sorted: the known flakes
     that failed twice in a row on a validator, for quarantine. Orc hands each
     to techlead.
 
@@ -3896,18 +3898,23 @@ def flake_quarantine_candidates(path=None, max_bytes=FLAKE_REPEATS_MAX_BYTES):
             rec = json.loads(ln)
         except ValueError:
             continue
-        if not isinstance(rec, dict) or not isinstance(rec.get("tests"), dict):
+        if not isinstance(rec, dict) or not isinstance(rec.get("tests"), list):
             continue
         at = rec.get("at") if isinstance(rec.get("at"), str) else ""
         who = rec.get("validator") if isinstance(rec.get("validator"), str) else ""
-        for test, issues in rec["tests"].items():
+        for t in rec["tests"]:
+            if not isinstance(t, dict):
+                continue
+            test, pkg, issues = t.get("test"), t.get("package"), t.get("issues")
             if not isinstance(test, str) or not _FLAKE_TEST_NAME_RE.fullmatch(test):
+                continue
+            if not isinstance(pkg, str) or not _FLAKE_PKG_RE.fullmatch(pkg):
                 continue
             if not isinstance(issues, list) or not issues or not all(
                     isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in issues):
                 continue
-            e = seen.setdefault(test, {"test": test, "issues": [], "count": 0,
-                                       "last_at": "", "last_validator": ""})
+            e = seen.setdefault((pkg, test), {"package": pkg, "test": test, "issues": [],
+                                              "count": 0, "last_at": "", "last_validator": ""})
             e["count"] += 1
             if at >= e["last_at"]:
                 e.update(issues=sorted(set(issues)), last_at=at[:40], last_validator=who[:80])

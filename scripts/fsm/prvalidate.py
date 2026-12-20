@@ -625,7 +625,33 @@ def capacity_lock(home, wait):
     return lock
 
 
-def start_container(home, svc, t, argv, minutes):
+def renew_for_rerun(home, svc, t, token):
+    """Before a flake rerun (validator.run_validator `before_rerun`): renew
+    the lease val-<target> for a full TTL (timeout + 30 min, which covers the
+    rerun's capacity wait, at most RERUN_GATE_WAIT_SECS = 10 min by default,
+    and the rerun itself), and set `renewed_epoch` in this run's owner
+    record, so owner_live and the leftover prune count the run alive for
+    another TTL. False (no rerun) when the lease is not renewed, a newer run
+    owns the target, or the owners lock is busy."""
+    ttl = (timeout_min() + 30) * 60
+    try:
+        rs, _ = svc.helper.lease_renew(t.lease_key, ttl)
+    except Exception:
+        return False
+    if rs != "renewed":
+        return False
+    try:
+        with home.lock("owners"):
+            cur = home.owner(t.name)
+            if cur.get("token") != token:
+                return False
+            home.set_owner(t.name, dict(cur, renewed_epoch=time.time()))
+    except (Deferred, OSError):
+        return False
+    return True
+
+
+def start_container(home, svc, t, argv, minutes, token=None):
     """Check capacity again under the host capacity lock right before
     `docker run -d`, and hold the lock until the container exists.
 
@@ -634,7 +660,10 @@ def start_container(home, svc, t, argv, minutes):
     reviewer (kind `review` too) may have taken the last free slot since:
     the recheck defers this run then (Deferred), instead of both running at
     one free slot. The lock is released once `docker run -d` returned, or on
-    any other exit."""
+    any other exit.
+
+    A flake rerun first renews the run's lease and owner record
+    (renew_for_rerun with `token`; without a token there is no rerun)."""
     lock = capacity_lock(home, home.lock_wait if home.lock_wait is not None else LOCK_WAIT_SECS)
     try:
         capacity_gate(home, svc, t)
@@ -642,7 +671,9 @@ def start_container(home, svc, t, argv, minutes):
                                        home.p("logs", f"{t.name}-{t.sha7}.log"),
                                        on_started=lock.release,
                                        flakes=getattr(getattr(svc, "gh", None),
-                                                      "open_flake_issues", None))
+                                                      "open_flake_issues", None),
+                                       before_rerun=lambda: token is not None
+                                       and renew_for_rerun(home, svc, t, token))
     finally:
         lock.release()
 
@@ -751,7 +782,7 @@ def execute(home, svc, job_file):
                 return {"verdict": "superseded", "exit_code": None, "timed_out": False,
                         "duration_seconds": 0, "log_tail": ""}
             log(f"validator starts ({'shared' if shared else 'throwaway'} cache)")
-            res = start_container(home, svc, t, argv, minutes)
+            res = start_container(home, svc, t, argv, minutes, token=token)
     except Deferred as exc:
         deferred = "busy" if str(exc) == "busy" else "resources"
         log(f"deferred before the container started: {adapters.one_line(exc)[:200]}")
