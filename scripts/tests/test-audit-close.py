@@ -385,13 +385,43 @@ class AuditClose(unittest.TestCase):
                    env_extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
         self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:no_canon_dir")
 
-    def body_world(self, line, editors=("orc-bot",), total=None):
+    def body_world(self, line, editors=("orc-bot",), total=None, author="orc-bot"):
+        def actor(login):
+            # GraphQL: Reeve's App is the Bot `cfg-reeve` (REST cfg-reeve[bot])
+            return {"__typename": "Bot" if login == "cfg-reeve" else "User", "login": login}
         body = "## Scope\n\n%s\n" % line
         self.world(issues={"7": {"state": "OPEN", "body": body}},
-                   gql_issue={"body": body, "author": {"login": "orc-bot"},
+                   gql_issue={"body": body, "author": actor(author),
                               "userContentEdits": {
                                   "totalCount": len(editors) if total is None else total,
-                                  "nodes": [{"editor": {"login": e}} for e in editors]}})
+                                  "nodes": [{"editor": actor(e)} for e in editors]}})
+
+    def test_a_body_line_written_by_reeve_settles(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.held_file("2026-12-20-7-root-cert.md")
+        self.body_world("Settled held question: held/2026-12-20-7-root-cert.md",
+                        editors=("cfg-reeve", "orc-bot", "cfg-reeve"), author="cfg-reeve")
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_a_body_by_another_login_does_not_settle(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.held_file("2026-12-20-7-root-cert.md")
+        line = "Settled held question: held/2026-12-20-7-root-cert.md"
+        refused = ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"]
+        for author, editors in (("cfg-reeve", ("cfg-reeve", "random-user")),
+                                ("random-user", ("cfg-reeve",))):
+            self.body_world(line, editors, author=author)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+            self.assertEqual(self.lines, refused)
+            self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        # a User that only shares Reeve's login is not Reeve's App
+        w = self.read_world()
+        w["gql_issue"]["author"] = {"__typename": "User", "login": "cfg-reeve"}
+        w["gql_issue"]["userContentEdits"] = {"totalCount": 0, "nodes": []}
+        self.world_path.write_text(json.dumps(w))
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, refused)
 
     def test_complete_closes_when_a_trusted_body_line_settles_the_held_file(self):
         write_run(self.runs, RUN, 7, REPORT)
