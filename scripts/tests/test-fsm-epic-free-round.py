@@ -24,8 +24,9 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fsm_testlib import git  # noqa: E402  (also puts scripts/fsm on sys.path)
+from fsm_testlib import FSM, ITEM, git  # noqa: E402  (also puts scripts/fsm on sys.path)
 from fsm_epiclib import DONE, EpicRunCase, submit, write  # noqa: E402
+import fsm_epiclib  # noqa: E402
 
 import epic  # noqa: E402
 import gitops  # noqa: E402
@@ -34,6 +35,26 @@ import state  # noqa: E402
 
 A = "package src\n// a\n"
 BLOCKED = {"op": "out", "name": "blocked.md", "content": "stop\n"}
+
+#: The real supervisor program, with EpicSupervisor.stake wrapped: right
+#: after a free `submitted` transition (free_resubmit has read the workspace)
+#: it writes one more file into the workspace, before the real snapshot.
+LATE_WRITE_SUPERVISOR = '''\
+import os, runpy, sys
+fsm = os.environ["FSM_TEST_FSM_DIR"]
+sys.path.insert(0, fsm)
+import epic
+_stake = epic.EpicSupervisor.stake
+def stake(self, n, event, info=None, quiet=False, **kw):
+    res = _stake(self, n, event, info, quiet, **kw)
+    if event == "submitted" and kw.get("free_base"):
+        with open(os.path.join(str(self.run.workspace), "src", "late.go"), "w") as fh:
+            fh.write("package src\\n// written after the free-round check\\n")
+    return res
+epic.EpicSupervisor.stake = stake
+sys.argv = [os.path.join(fsm, "supervisor.py")] + sys.argv[1:]
+runpy.run_path(sys.argv[0], run_name="__main__")
+'''
 
 
 class TestFreeRound(EpicRunCase):
@@ -79,6 +100,45 @@ class TestFreeRound(EpicRunCase):
         self.merge(self.open_pr(1))
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
+
+    def test_a_workspace_that_changes_after_the_free_round_check_is_rejected(self):
+        # The free round was granted for the tree free_resubmit read. The
+        # workspace changes before the real snapshot: REJECTED
+        # (changed_during_submit). The round used was the free one: the
+        # budget is as before, and this base has had its free round.
+        wrapper = self.f.root / "late-write-supervisor.py"
+        wrapper.write_text(LATE_WRITE_SUPERVISOR)
+        self.addCleanup(setattr, fsm_epiclib, "SUPERVISOR", fsm_epiclib.SUPERVISOR)
+        fsm_epiclib.SUPERVISOR = wrapper
+        self.f.plan({"owner": [
+            [write("src/a.go", A), submit(1), {"op": "wait_pr", "slice": 1},
+             {"op": "wait_flag", "name": "moved"},
+             write("src/new_on_develop.go", self.NEW), submit(1, expect=1)],
+            [BLOCKED],
+        ]})
+        # run from this checkout: a run-dir copy of the tooling would be
+        # started with execv and would not have the wrapped stake
+        self.launch("run", "epic", "900", "--item-id", ITEM, "--canon-dir", str(self.canon),
+                    "--memory-dir", str(self.memory), "--no-snapshot-tooling",
+                    env={"FSM_TEST_FSM_DIR": str(FSM)})
+        self.wait_pr(1)
+        dev = self.f.commit_on("develop", {"src/new_on_develop.go": self.NEW})
+        self.flag("moved")
+        self.finish()
+        self.assertEqual([s["exit"] for s in self.submits()], [0, 1])
+        self.assertIn("the workspace changed during the submit", self.submits()[1]["output"])
+        self.assertEqual(self.path_of(1)[-2:], [(2, "submitted", "SNAPSHOT"),
+                                                (2, "bad_request", "REJECTED")])
+        self.assertEqual(self.submitted(1), [(1, "round_left"), (2, "free_resubmit")])
+        last = [r for r in self.recs("slice_transition") if r["slice"] == 1][-1]
+        self.assertEqual(last["reason"], "changed_during_submit")
+        self.assertEqual(last["ctx"]["free_bases"], [dev])
+        st = self.status(1)
+        self.assertEqual((st["state"], st["round"], st["rounds_left"]), ("REJECTED", 2, 2))
+        self.assertNotIn(2, self.snap_patch_ids(1))          # no candidate for round 2
+        self.assertEqual(len(self.recs("validate_start")), 1)
+        rejected = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("the workspace changed while the supervisor took the snapshot", rejected)
 
     def test_a_changed_diff_on_a_moved_base_uses_a_round(self):
         self.f.plan({"owner": [
