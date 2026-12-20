@@ -1323,19 +1323,35 @@ owner that wants to leak.
   commit (`WIP: epic <N> owner work in progress`, `FSM-Run:` trailer, no
   `#<N>`) to `feature/epic-<N>-wip`. It is not pushed, and a `wip_push`
   note says why, when the snapshot has a violation other than a file left
-  out (a protected path such as a workflow file, a credential-like name,
-  the changed-bytes cap), when the secret scan finds a credential, or when
-  a file is a copy of one in canon or memory. The snapshot is measured
-  against the base tip the run knows now, else the one the workspace was
-  made from. The parent is the branch's head on GitHub (fetched), else that
-  base commit, so each push is a fast-forward; it is a plain push, never
-  forced, and a rejected push is a `wip_push` note (`push_failed`), never
-  an error of the run. No change from the base, or the same tree as the
-  head, pushes nothing. A run whose lease is lost pushes nothing. At
-  PREPARE, when the branch exists, one owner event in the first turn names
-  the branch and its commit and says to fetch it. No pull request is opened
-  for the branch and nothing deletes it **[P]**: a person or a later change
-  removes it when the epic is closed. Tested with the fake owner
+  out (a protected path, a credential-like name, a link that leaves the
+  repository, the changed-bytes cap, a workspace over the file or size
+  cap), when it changes anything under `.github/` (always, also when
+  `## Protected Paths` unlocks it: a workflow file on a pushed branch can
+  run on that push with the repository's secrets, and a WIP commit is not
+  validated), when the secret scan finds a credential, or when a file is a
+  copy of one in canon or memory. The snapshot is measured against the
+  base tip the run knows now, else the one the workspace was made from.
+- **Which branch:** the shared `feature/epic-<N>-wip`, unless its head is
+  an earlier run's commit with a file (added or changed against the base)
+  that this run's snapshot does not have at all. Pushing over it would hide
+  that file from the next run, so the run then pushes to
+  `feature/epic-<N>-wip-<run id>` instead, for the rest of the run (the
+  first commit there has the kept head as its parent), and the `wip_push`
+  note names the kept branch and files. A file the owner removes in a later
+  turn of the same run does not do this: the head is the run's own. The
+  parent is the target branch's head on GitHub (fetched), so each push is a
+  fast-forward; it is a plain push, never forced, and a rejected push is a
+  `wip_push` note (`push_failed`), never an error of the run. No change
+  from the base, or the same tree as the head, pushes nothing. A run whose
+  lease is lost pushes nothing.
+- **The next run** is told at PREPARE: one owner event in the first turn
+  names every WIP branch of the epic and its commit, and says to fetch
+  them. No pull request is opened for them. When a run reaches REPORT (the
+  epic is delivered), the supervisor deletes every `feature/epic-<N>-wip*`
+  branch of the epic, each with a lease on the head it just read (one
+  `wip_deleted` note each); a FAILED run keeps them. The snapshot and the
+  push run on the supervisor's loop, as a submit's snapshot does: the loop
+  does nothing else meanwhile. Tested with the fake owner
   (`test-fsm-epic-wip.py`); not run on GitHub yet.
 
 ## 9. What other parts must learn (contracts, §12)
