@@ -214,13 +214,16 @@ AGENT(fix):
   `.gitattributes`, `.gitignore`, `.gitmodules`, `go.mod`, `go.sum`,
   `web/package*.json`, `CODEOWNERS`, and the `scripts/` gate scripts the
   Makefile's `test-commit` calls;
-- any change to a `.github/workflows/` file that is not pin-only
+- any change to a CI file (`.github/workflows/**`, `.github/actions/**`,
+  `.github/scripts/**`, `.github/ci-images.yml`) that is not pin-only
   (`workflow_pins.py`), whatever Files In Scope or an approval record
-  unlocks: a new, deleted, renamed or mode-changed workflow file, and every
+  unlocks: a new, deleted, renamed or mode-changed CI file, and every
   changed line that is not a pin (a `uses:` ref, an image tag or digest, or
   a version or checksum value under the same key; removed and added lines
-  paired in order within a hunk). The check fails closed: a diff it cannot
-  get or read refuses the file. Every other workflow change is built in an
+  paired in order within a hunk). A story run passes no tag resolver, so
+  it refuses every changed `uses:` ref (an owner slice verifies them; see
+  EPIC-DESIGN.md section 7). The check fails closed: a diff it cannot get
+  or read refuses the file. Every other CI change is built in an
   interactive session.
 Ignored files the agent created (dropped by the base ignore rules) are listed in
 the failure context so a resulting build failure is explainable.

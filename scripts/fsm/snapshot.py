@@ -456,10 +456,13 @@ def normalize_allow_path(path):
 
 
 def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS,
-                   protected_reason=PROTECTED_REASON):
-    """§6.2 filters. Returns a list of Violation. A `.github/workflows/` file
-    may change only on pin lines (`workflow_pins`), whatever `allowlist`
-    names."""
+                   protected_reason=PROTECTED_REASON, ref_resolver=None):
+    """§6.2 filters. Returns a list of Violation. A CI file
+    (`workflow_pins.is_ci_path`: workflows, composite actions,
+    `.github/scripts/`, `.github/ci-images.yml`) may change only on pin
+    lines, whatever `allowlist` names. `ref_resolver` verifies changed
+    `uses:` refs against GitHub (`workflow_pins.gh_tag_resolver`); None
+    refuses them."""
     allow = {a for a in (normalize_allow_path(x) for x in allowlist) if a}
     violations = []
     for e in entries:
@@ -479,10 +482,10 @@ def filter_entries(repo, entries, allowlist=(), protected=PROTECTED_GLOBS,
         if e.status != "D" and credential_name_hit(p):
             violations.append(Violation(p, "credential-like file name"))
             continue
-        # A workflow file changes only on pin lines, whatever the allowlist
-        # or an approval record says (workflow_pins: fails closed).
-        if workflow_pins.is_workflow_path(p):
-            reasons = workflow_pins.entry_reasons(repo, e)
+        # A CI file changes only on pin lines, whatever the allowlist or an
+        # approval record says (workflow_pins: fails closed).
+        if workflow_pins.is_ci_path(p):
+            reasons = workflow_pins.entry_reasons(repo, e, ref_resolver)
             if reasons:
                 violations.append(Violation(p, workflow_pins.violation_reason(reasons)))
                 continue
@@ -529,11 +532,13 @@ def changed_bytes(repo, entries):
 
 
 def snapshot(repo, run_path, workspace, base_tree, allowlist=(), extra_protected=(),
-             max_changed=DEFAULT_MAX_CHANGED_BYTES, protected_reason=PROTECTED_REASON, **caps):
+             max_changed=DEFAULT_MAX_CHANGED_BYTES, protected_reason=PROTECTED_REASON,
+             ref_resolver=None, **caps):
     tree, info = build_tree(repo, run_path, workspace, base_tree, **caps)
     entries = diff_entries(repo, base_tree, tree)
     protected = tuple(PROTECTED_GLOBS) + tuple(extra_protected)
-    violations = filter_entries(repo, entries, allowlist, protected, protected_reason)
+    violations = filter_entries(repo, entries, allowlist, protected, protected_reason,
+                                ref_resolver=ref_resolver)
     for p in info["oversize"]:
         violations.append(Violation(p, "file at or above the per-file size cap (left out)"))
     for p, kind in info["specials"]:

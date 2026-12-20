@@ -78,6 +78,7 @@ import submit                        # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
 import wake                          # noqa: E402
+import workflow_pins                 # noqa: E402
 import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
@@ -1131,7 +1132,8 @@ class EpicSupervisor(sup.Supervisor):
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace, base_tree,
                                      allowlist=self.x.get("allowlist", []),
                                      extra_protected=self.x.get("gate_scripts", []),
-                                     protected_reason=PROTECTED_REASON)
+                                     protected_reason=PROTECTED_REASON,
+                                     ref_resolver=self.tag_resolver())
         except snapshot.SnapshotTooLarge as exc:
             self.write_rejected(n, "Snapshot refused", [f"- {exc}", "",
                                 "Remove build output and large generated files from the workspace."])
@@ -1188,6 +1190,14 @@ class EpicSupervisor(sup.Supervisor):
         self.answer(req, True, round_no=rnd, files=len(snap.entries), commit=commit,
                     parent=parent.commit)
         return "accepted"
+
+    def tag_resolver(self):
+        """The resolver that verifies a changed `uses:` ref in a CI file
+        against GitHub with the supervisor's credential (one per run, its
+        answers cached). Any gh error refuses the line."""
+        if getattr(self, "_tag_resolver", None) is None:
+            self._tag_resolver = workflow_pins.gh_tag_resolver(self.svc.gh.api_json)
+        return self._tag_resolver
 
     def private_text(self):
         p = PrivateText(self.params["canon_dir"], self.params["memory_dir"])

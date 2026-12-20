@@ -237,6 +237,11 @@ class GhCLI:
     def _json(self, args):
         return json.loads(self._gh(args).stdout.decode() or "null")
 
+    def api_json(self, path):
+        """GET `path` of the REST API (any repository the token can read).
+        Raises on a gh error (an unknown tag is a 404)."""
+        return self._json(["api", "-X", "GET", path])
+
     PR_FIELDS = ("number,isDraft,headRefOid,headRefName,title,url,body,state,author,mergeable,"
                  "isCrossRepository")
 

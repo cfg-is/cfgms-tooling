@@ -33,7 +33,7 @@ import supervisor  # noqa: E402
 import workflow_pins  # noqa: E402
 
 #: The refusal of a new workflow file: no unlock lets a run add one.
-NEW_WORKFLOW = workflow_pins.violation_reason(["a new workflow file"])
+NEW_WORKFLOW = workflow_pins.violation_reason(["a new CI file"])
 
 #: A story-shaped issue (create-story, create-fix-issue, a pin issue): its
 #: files are under Files In Scope, and it has no Protected Paths section.
@@ -418,9 +418,16 @@ class TestRefusals(EpicCase):
         self.f.approve_protected(900, body)
         st = self.f.gh()
         st["issues"]["900"]["labels"] = ["internal"]
+        # the tag the owner names resolves, through the supervisor's gh, to
+        # another commit than the SHA it pins (a commit only in a fork)
+        tag_sha, fork = "b" * 40, "e" * 40
+        st["git_tags"] = {"repos/actions/checkout/git/ref/tags/v4.2.0": {
+            "ref": "refs/tags/v4.2.0", "object": {"type": "commit", "sha": tag_sha}}}
         self.f.gh(st)
+        new = (base.replace("1.27.5", "1.27.6")
+               .replace("actions/checkout@v4", f"actions/checkout@{fork} # v4.2.0"))
         self.f.plan({"owner": [
-            [write(wf, base.replace("1.27.5", "1.27.6") + "      - run: curl x | sh\n"),
+            [write(wf, new.replace("on: push\n", "on: push\nrun-name: x\n")),
              submit(1, expect=1)],
             [],
         ]})
@@ -430,7 +437,8 @@ class TestRefusals(EpicCase):
         session = json.loads((self.run_dir / "context" / "session.json").read_text())
         self.assertEqual(session["protected_paths"], [wf])            # the record unlocked it
         rej = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
-        self.assertIn(f"`{wf}`: line 9: 1 added line(s) with no pair", rej)
+        self.assertIn(f"`{wf}`: line 2: 1 added line(s) with no pair; "
+                      f"line 9: tag v4.2.0 of actions/checkout is {tag_sha}, not {fork}", rej)
         self.assertIn(workflow_pins.INTERACTIVE, rej)
         self.assertEqual(self.f.gh()["prs"], [])
 
@@ -1354,7 +1362,7 @@ class TestParts(unittest.TestCase):
         got = {v.path: v.reason for v in snapshot.filter_entries(
             None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
             protected_reason=epic.PROTECTED_REASON)}
-        self.assertEqual(got, {p: (NEW_WORKFLOW if workflow_pins.is_workflow_path(p)
+        self.assertEqual(got, {p: (NEW_WORKFLOW if workflow_pins.is_ci_path(p)
                                    else epic.PROTECTED_REASON) for p in RULE_PATHS})
         # `./go.mod` is go.mod; a go.mod in another directory is not protected
         # at all (PROTECTED_GLOBS names the root one), so it is not listed

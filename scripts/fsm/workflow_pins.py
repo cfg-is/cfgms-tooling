@@ -1,7 +1,14 @@
-"""Pin-only check for `.github/workflows/` changes in an FSM run.
+"""Pin-only check for CI file changes in an FSM run.
 
-A pipeline run (an owner slice or a story run) may change a GitHub Actions
-workflow file only on pin lines. Every other workflow change is built in an
+The CI paths (`is_ci_path`) are what GitHub Actions runs with the
+repository's secrets: `.github/workflows/**` (workflows, reusable ones
+included), `.github/actions/**` (composite actions), `.github/scripts/**`
+(scripts that `run:` steps call) and `.github/ci-images.yml` (the image list
+a workflow with `packages: write` mirrors). "Workflow file" below means any
+of them.
+
+A pipeline run (an owner slice or a story run) may change a CI file only on
+pin lines. Every other change is built in an
 interactive session (canon: 2026-12-20 "the pipeline never waits for the
 founder's button" and 2026-12-11 "version and digest only edits to protected
 files need no per-issue approval": the tooling checks the diff and proves
@@ -30,7 +37,14 @@ the key, the quotes and every other character of the line stay the same):
 1. `uses: <owner>/<repo>[/<path>]@<ref>`: only `<ref>` changes, to a full
    40-hex commit SHA or a version tag (`v4`, `v4.1.1`); the action name is
    the same. A trailing comment may change only when both the old and the
-   new comment are absent or a bare version (`# v4.1.1`).
+   new comment are absent or a bare version (`# v4.1.1`). The new ref must
+   also be verifiable (`verify_uses`): a version tag must be a tag of that
+   same `<owner>/<repo>`, and a SHA needs a trailing `# <tag>` comment whose
+   tag in `<owner>/<repo>` resolves (annotated tags peeled) to exactly that
+   SHA. A commit that exists only in a fork can be named through the parent
+   repository, so a bare SHA proves nothing. The check asks GitHub through
+   a resolver the caller passes (`gh_tag_resolver`); with no resolver, or on
+   any error or mismatch, the line is refused.
 2. `<key>: <value>`: the key is the same and is a pin key (one of its
    `-`/`_`/`.` parts is version, sha, sha1, sha256, sha384, sha512, digest,
    checksum, hash or tag); the new value is a version (`1.2.3`, `v1.62.0`,
@@ -38,10 +52,11 @@ the key, the quotes and every other character of the line stay the same):
    characters, optionally `sha256:`); the old value is one plain token. The
    same comment rule applies.
 3. An image reference `<name>:<tag>`, `<name>@sha256:<digest>` or both, on a
-   line with an `image:` or `container:` key, `docker://`, or the word
-   `docker` or `podman`: only the tag or digest changes (the same image
-   name, the same number of references, the rest of the line the same); the
-   new tag is a version, the new digest 64 lowercase hex.
+   line with an `image:`, `container:` or `upstream:` key, `docker://`, or
+   the word `docker` or `podman`: only the tag or digest changes (the same
+   image name, the same number of references, the rest of the line the
+   same); a changed tag must be a version, a digest is 64 lowercase hex and
+   a reference that had a digest keeps one.
 
 Anything else fails: an added or removed line with no pair, a changed
 action or image name, a `run:`, `env:`, `with:` or `if:` change, a value
@@ -53,7 +68,10 @@ import re
 #: The text every refusal ends with (rejected.md, read by the owner).
 INTERACTIVE = "workflow changes other than pins are built in an interactive session"
 
-WORKFLOW_PREFIX = ".github/workflows/"
+#: The CI paths (lower case): every path under one of the prefixes, and the
+#: exact files.
+CI_PREFIXES = (".github/workflows/", ".github/actions/", ".github/scripts/")
+CI_FILES = (".github/ci-images.yml",)
 MAX_BLOB_BYTES = 1024 * 1024
 MAX_REPORTED = 20
 REGULAR_MODES = ("100644", "100755")
@@ -85,7 +103,9 @@ _IMG_RE = re.compile(
     r"|@sha256:[0-9a-f]{64})"
     r"(?![A-Za-z0-9_.:@-])")
 _IMG_CONTEXT_RE = re.compile(
-    r"(?:^|[\s\"'-])(?:image|container):|docker://|\b(?:docker|podman)\b")
+    r"(?:^|[\s\"'-])(?:image|container|upstream):|docker://|\b(?:docker|podman)\b")
+_REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
+_TAG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
 
 
@@ -93,11 +113,11 @@ class Unreadable(Exception):
     """The diff could not be got or read: the check fails closed."""
 
 
-def is_workflow_path(path):
-    """True for a path under `.github/workflows/`, in any case (refusing more
-    is the safe direction)."""
+def is_ci_path(path):
+    """True for a CI path (module docstring), in any case (refusing more is
+    the safe direction)."""
     p = (path or "").lower()
-    return p.startswith(WORKFLOW_PREFIX) or p == WORKFLOW_PREFIX.rstrip("/")
+    return (p in CI_FILES or any(p.startswith(x) or p == x.rstrip("/") for x in CI_PREFIXES))
 
 
 def is_version(v):
@@ -182,11 +202,13 @@ def _image(old, new):
     for (_name, a), (_n2, b) in zip(po, pn):
         if a == b:
             continue
-        tag, _, digest = b.partition("@sha256:")
-        if tag:
-            if not is_version(tag[1:]):
-                return True, "the new image tag is not a version"
-        if digest and not _DIGEST_RE.match(digest):
+        old_tag, old_at, _old_digest = a.partition("@sha256:")
+        tag, at, digest = b.partition("@sha256:")
+        if tag != old_tag and not (tag and is_version(tag[1:])):
+            return True, "the new image tag is not a version"
+        if old_at and not at:
+            return True, "the image reference loses its digest"
+        if at and not _DIGEST_RE.match(digest):
             return True, "the new image digest is not 64 hex"
     return True, None
 
@@ -203,11 +225,96 @@ def classify_pair(old, new):
             return "the line has a control character"
     if old == new:
         return "the line pair does not change"
-    for rule in (_uses, _kv, _image):
+    for rule in (_uses, _image, _kv):
         applies, why = rule(old, new)
         if applies:
             return why
     return "not a pin line (only a `uses:` ref, an image tag or digest, or a version/checksum value may change)"
+
+
+MAX_PEEL = 5
+
+
+class Unverified(Exception):
+    """A tag could not be resolved to a commit of the named repository."""
+
+
+def gh_tag_resolver(api):
+    """A resolver `(owner, repo, tag) -> commit SHA` over `api(path) ->
+    parsed JSON` (the GitHub REST API with the caller's credential, e.g.
+    `adapters.GhCLI.api_json`). It reads `repos/<o>/<r>/git/ref/tags/<tag>`
+    (an exact ref) and peels annotated tags with `git/tags/<sha>`. Raises
+    Unverified (or the api's own error) on anything else; results are
+    cached per run."""
+    cache = {}
+
+    def resolve(owner, repo, tag):
+        if not (_REPO_PART_RE.match(owner) and _REPO_PART_RE.match(repo)
+                and _TAG_NAME_RE.match(tag)) or ".." in (owner + repo + tag):
+            raise Unverified("not a plain owner, repository or tag name")
+        key = (owner.lower(), repo.lower(), tag)
+        if key in cache:
+            return cache[key]
+        ref = api(f"repos/{owner}/{repo}/git/ref/tags/{tag}")
+        if not isinstance(ref, dict) or ref.get("ref") != f"refs/tags/{tag}":
+            raise Unverified(f"no tag {tag} in {owner}/{repo}")
+        obj = ref.get("object")
+        for _ in range(MAX_PEEL):
+            if not isinstance(obj, dict):
+                raise Unverified("an unexpected answer")
+            kind, sha = obj.get("type"), obj.get("sha")
+            if not (isinstance(sha, str) and _FULL_SHA_RE.match(sha)):
+                raise Unverified("an unexpected answer")
+            if kind == "commit":
+                cache[key] = sha
+                return sha
+            if kind != "tag":
+                raise Unverified(f"tag {tag} names a {kind}")
+            peeled = api(f"repos/{owner}/{repo}/git/tags/{sha}")
+            obj = peeled.get("object") if isinstance(peeled, dict) else None
+        raise Unverified("too many tag levels")
+    return resolve
+
+
+def uses_pin(line):
+    """(owner, repo, ref, comment or None) of a `uses:` line, or None."""
+    m = _USES_RE.match(line[:-1] if line.endswith("\r") else line)
+    if not m:
+        return None
+    owner, repo = m.group("name").split("/")[:2]
+    comment = (m.group("comment") or "").strip() or None
+    return owner, repo, m.group("ref"), comment
+
+
+def verify_uses(pins, resolver):
+    """[(line, reason)] for the accepted `uses:` pairs `pins` ([(line,
+    owner, repo, ref, comment)]) whose new ref cannot be verified as a tag of
+    that repository (module docstring, rule 1). Fails closed."""
+    bad = []
+    for n, owner, repo, ref, comment in pins:
+        where = f"{owner}/{repo}"
+        if resolver is None:
+            bad.append((n, f"the `uses:` ref of {where} cannot be verified here "
+                           "(no GitHub tag resolver on this path)"))
+            continue
+        sha = bool(_FULL_SHA_RE.match(ref))
+        if sha and not (comment and _COMMENT_PIN_RE.match(comment)):
+            bad.append((n, f"a SHA pin of {where} needs a trailing `# <tag>` comment naming "
+                           "the tag it is"))
+            continue
+        if not sha and comment and comment != ref:
+            bad.append((n, f"the comment `# {comment}` names another tag than the ref {ref}"))
+            continue
+        tag = comment if sha else ref
+        try:
+            got = resolver(owner, repo, tag)
+        except Exception as exc:                       # fail closed
+            why = str(exc) if isinstance(exc, Unverified) else type(exc).__name__
+            bad.append((n, f"tag {tag} of {where} could not be verified ({why})"))
+            continue
+        if sha and got != ref:
+            bad.append((n, f"tag {tag} of {where} is {got}, not {ref}"))
+    return bad
 
 
 def _lines(data):
@@ -287,9 +394,11 @@ def apply_hunks(old_lines, hunks):
     return out
 
 
-def check_texts(old_data, new_data, diff_text):
+def check_texts(old_data, new_data, diff_text, pins=None):
     """[(new line number, reason)] for a modified workflow file: empty when
-    every change is a pin pair. Raises Unreadable."""
+    every change is a pin pair. Each accepted `uses:` pair is appended to
+    `pins` as (line, owner, repo, ref, comment) for `verify_uses`. Raises
+    Unreadable."""
     old_text, old_lines = _lines(old_data)
     new_text, new_lines = _lines(new_data)
     hunks = parse_diff(diff_text)
@@ -308,6 +417,8 @@ def check_texts(old_data, new_data, diff_text):
             why = classify_pair(a, b)
             if why:
                 bad.append((h["ns"] + k, why))
+            elif pins is not None and uses_pin(b) is not None:
+                pins.append((h["ns"] + k,) + uses_pin(b))
     return bad
 
 
@@ -327,17 +438,18 @@ def git_diff(repo, old_sha, new_sha):
     return proc.stdout.decode("utf-8", "strict")
 
 
-def entry_reasons(repo, e):
-    """[reason] for one changed workflow entry (`snapshot.Entry`): empty when
-    the change is pin-only. Every failure, including a git error, is a
-    reason: the check fails closed."""
+def entry_reasons(repo, e, resolver=None):
+    """[reason] for one changed CI entry (`snapshot.Entry`): empty when the
+    change is pin-only. `resolver` verifies `uses:` refs (`gh_tag_resolver`);
+    None refuses every changed `uses:` line. Every failure, including a git
+    or network error, is a reason: the check fails closed."""
     try:
         if e.status == "A":
-            return ["a new workflow file"]
+            return ["a new CI file"]
         if e.status == "D":
-            return ["a deleted workflow file"]
+            return ["a deleted CI file"]
         if e.status != "M":
-            return [f"a workflow change of type {e.status}"]
+            return [f"a CI file change of type {e.status}"]
         if e.old_mode != e.new_mode:
             return [f"a mode change ({e.old_mode} -> {e.new_mode})"]
         if e.new_mode not in REGULAR_MODES:
@@ -345,7 +457,9 @@ def entry_reasons(repo, e):
         old, new = _blob(repo, e.old_sha), _blob(repo, e.new_sha)
         _lines(old)                                # binary or not UTF-8: Unreadable
         _lines(new)
-        bad = check_texts(old, new, git_diff(repo, e.old_sha, e.new_sha))
+        pins = []
+        bad = check_texts(old, new, git_diff(repo, e.old_sha, e.new_sha), pins)
+        bad = sorted(bad + verify_uses(pins, resolver))
     except Unreadable as exc:
         return [f"the diff could not be checked ({exc})"]
     except Exception as exc:                       # fail closed
@@ -357,5 +471,5 @@ def entry_reasons(repo, e):
 
 
 def violation_reason(reasons):
-    """The one violation text for a workflow file."""
+    """The one violation text for a CI file."""
     return "; ".join(reasons) + f". Not pin-only: {INTERACTIVE}"

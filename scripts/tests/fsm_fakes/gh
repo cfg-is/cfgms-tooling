@@ -284,6 +284,15 @@ def main():
     if argv[0] == "api":
         path = [a for a in argv[1:] if not a.startswith("-") and "/" in a and "=" not in a]
         path = path[0] if path else ""
+        if "/git/ref/tags/" in path or "/git/tags/" in path:
+            # GhCLI.api_json from workflow_pins.gh_tag_resolver: "git_tags" in
+            # the state, by API path; a missing path is a 404
+            ans = s.get("git_tags", {}).get(path)
+            if ans is None:
+                print("gh: Not Found (HTTP 404)", file=sys.stderr)
+                return 1
+            print(json.dumps(ans))
+            return 0
         if "/commits/" in path and path.endswith("/check-runs"):
             # GhCLI.failed_check_jobs: "check_runs" in the state, by commit sha
             # (each {"id", "name", "conclusion", "app": "github-actions"})

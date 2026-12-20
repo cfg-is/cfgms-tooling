@@ -683,17 +683,28 @@ the two writers below make an approval:
   adds `protected_paths_unapproved`; the `runindex.py rows` flags column
   says it, and `pipeline-watch.sh` emits `protected_paths_unapproved
   name=<c> run=<id>` once for a run that is not terminal.
-- Workflow files change only on pin lines. A record unlocks a path as a
-  whole file, and nothing that approves a record sees a diff. So every
-  slice snapshot (`snapshot.filter_entries`, `workflow_pins.py`) refuses a
-  change to a `.github/workflows/` file that is not pin-only, whatever the
-  record or Files In Scope says: a new, deleted, renamed or mode-changed
-  workflow file, and every changed line that is not a pin (a `uses:` ref,
-  an image tag or digest, or a version or checksum value under the same
-  key; removed and added lines paired in order within a hunk). It fails
-  closed: a diff it cannot get or read refuses the file. The refusal in
-  `rejected.md` names the file and the line and says that workflow changes
-  other than pins are built in an interactive session.
+- CI files change only on pin lines. The CI paths
+  (`workflow_pins.is_ci_path`) are `.github/workflows/**`,
+  `.github/actions/**`, `.github/scripts/**` and `.github/ci-images.yml`:
+  what GitHub Actions runs with the repository's secrets. A record unlocks
+  a path as a whole file, and nothing that approves a record sees a diff.
+  So every slice snapshot (`snapshot.filter_entries`, `workflow_pins.py`)
+  refuses a change to a CI file that is not pin-only, whatever the record
+  or Files In Scope says: a new, deleted, renamed or mode-changed CI file,
+  and every changed line that is not a pin (a `uses:` ref, an image tag or
+  digest, or a version or checksum value under the same key; removed and
+  added lines paired in order within a hunk). A changed `uses:` ref must
+  also be verifiable: the owner slice submit passes a resolver
+  (`epic.tag_resolver`, the supervisor's `gh`) that reads
+  `repos/<o>/<r>/git/ref/tags/<tag>` and peels annotated tags; a tag ref
+  must exist in that action repository, and a SHA ref needs a trailing
+  `# <tag>` comment whose tag resolves to exactly that SHA (a commit only
+  in a fork can be named through the parent repository). A story run
+  passes no resolver, so it refuses every changed `uses:` ref. It fails
+  closed: a diff it cannot get or read, no resolver, a network or API
+  error, or a mismatch refuses the file. The refusal in `rejected.md` names
+  the file and the line and says that workflow changes other than pins
+  are built in an interactive session.
 - The hash: `protected_approval.section_hash`. The section is the one the
   preflight's `extract_section` takes from the body with CRLF and CR made
   LF; its text is normalised once (`normalise_section`: CRLF and CR to LF,
@@ -722,15 +733,16 @@ the two writers below make an approval:
     decides, writes or checks an approval, in the tooling and the
     `.claude/tooling/` form, `.claude/settings.json` and
     `.claude/settings.local.json`; a person can still approve those with
-    `approve-protected`). A `.github/workflows/` path is judged only for a
-    pin bump: `workflow_precheck` rejects the section, the same way and
-    before any hash is claimed, unless each workflow item's reason is
-    exactly `pin-only: version, SHA, digest or checksum pins`, `## Out of
-    Scope` holds the line `- Every other line of these workflow files.`,
-    and the file exists on the base branch; the judge prompt approves it
-    only for a pin bump that the body describes; and the slice snapshot
-    refuses every workflow line that is not a pin (the workflow-file item
-    above). One judge run per section hash: before the judge
+    `approve-protected`). A CI path is judged only for a pin bump:
+    `workflow_precheck` rejects the section, the same way and before any
+    hash is claimed, unless each CI item's reason is exactly `pin-only:
+    version, SHA, digest or checksum pins; every other line of these
+    workflow files is out of scope` (the statement and the fence in one
+    line of the hashed section, so an edit after approval voids the
+    record) and the file exists on the base branch; the judge prompt
+    approves it only for a pin bump that the body describes; and the slice
+    snapshot refuses every CI line that is not a verifiable pin (the
+    CI-file item above). One judge run per section hash: before the judge
     starts, the run claims the hash with a file made exclusively in
     `~/.local/state/cfgms/protected-judge-verdicts/` (mode 700 / 600) and
     stores the verdict there; a second run for the same hash prints

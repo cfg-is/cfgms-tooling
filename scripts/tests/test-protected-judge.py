@@ -534,25 +534,27 @@ class TestDenyList(unittest.TestCase):
             with self.subTest(path=p):
                 self.assertEqual(mod.denied_paths([p]), [])
 
-    def test_the_prompt_names_the_fixed_forms(self):
+    def test_the_prompt_names_the_fixed_form(self):
         mod = judge_module()
         prompt = (L.TOOLING / "devcontainer" / "fsm" / "prompts" / "protected-judge.md").read_text()
         self.assertIn(f"- <path> -- {mod.PIN_ONLY_STATEMENT}", prompt)
-        self.assertIn("- Every other line of these workflow files.", prompt)
-        self.assertEqual(mod.WORKFLOW_FENCE, "every other line of these workflow files")
+        self.assertEqual(mod.PIN_ONLY_STATEMENT,
+                         "pin-only: version, SHA, digest or checksum pins; "
+                         "every other line of these workflow files is out of scope")
 
 
-#: A pin-bump body for a workflow path, in the forms the pre-check needs.
+#: A pin-bump body for a workflow path, in the form the pre-check needs: the
+#: pin-only statement and the fence are one item reason, inside the hashed
+#: `## Protected Paths` section.
 WF = ".github/workflows/ci.yml"
-WF_ITEM = f"- `{WF}` -- pin-only: version, SHA, digest or checksum pins\n"
+STATEMENT = ("pin-only: version, SHA, digest or checksum pins; "
+             "every other line of these workflow files is out of scope")
+WF_ITEM = f"- `{WF}` -- {STATEMENT}\n"
 WF_BODY = f"""## Goal
 Bump the actions/checkout pin in ci.yml to v7.0.2.
 
 ## Acceptance Criteria
 - [ ] ci.yml pins actions/checkout to the v7.0.2 commit SHA
-
-## Out of Scope
-- Every other line of these workflow files.
 
 ## Protected Paths
 {WF_ITEM}"""
@@ -560,8 +562,8 @@ WF_FILES = dict(BASE_FILES, **{WF: "on: push\n"})
 
 
 class TestWorkflowPrecheck(unittest.TestCase):
-    """The deterministic pre-check: a section with a workflow path is judged
-    only when the body uses both fixed forms."""
+    """The deterministic pre-check: a section with a CI path is judged only
+    when each CI item carries the fixed reason."""
 
     def check(self, body):
         return judge_module().check_body(body)
@@ -573,64 +575,68 @@ class TestWorkflowPrecheck(unittest.TestCase):
         for p in parts:
             self.assertIn(p, str(cm.exception))
 
-    def test_the_fixed_forms_pass(self):
+    def test_the_fixed_form_passes(self):
         paths, _h = self.check(WF_BODY)
         self.assertEqual(paths, [WF])
         for sep in ("--", "—", "–", "-"):
             self.check(WF_BODY.replace(" -- pin-only", f" {sep} pin-only"))
         self.check(WF_BODY.replace("\n", "\r\n"))                       # CRLF
-        self.check(WF_BODY.replace("- Every other line of these workflow files.",
-                                   "* every other line of these workflow files"))
-        self.check(WF_BODY.replace("## Out of Scope\n", "## Out of Scope\n- Anything in src/.\n"))
         self.check(WF_BODY + "- `go.mod` -- a pin too\n")               # with another path
 
-    def test_no_workflow_path_needs_no_form(self):
+    def test_every_ci_path_needs_the_form(self):
+        for p in (".github/actions/sign-scripts/action.yml", ".github/scripts/install-trivy.sh",
+                  ".github/ci-images.yml", ".GITHUB/Workflows/x.yml"):
+            with self.subTest(path=p):
+                self.assert_rejected(WF_BODY + f"- `{p}`\n", p, "pin-only")
+                self.check(WF_BODY + f"- `{p}` -- {STATEMENT}\n")
+
+    def test_no_ci_path_needs_no_form(self):
         self.assertEqual(self.check(BODY)[0], [".claude/agents/techlead.md", "go.mod"])
+        self.check(BODY + "- `.github/dependabot.yml` -- bump\n")
 
     def test_missing_statement(self):
         self.assert_rejected(WF_BODY.replace(WF_ITEM, f"- `{WF}`\n"), "pin-only", WF)
         self.assert_rejected(WF_BODY.replace(WF_ITEM, f"- `{WF}` -- bump the pin\n"), "pin-only")
 
-    def test_altered_statement(self):
-        for reason in ("pin-only: version, SHA, digest or checksum pins, and a new step",
-                       "Pin-only: version, SHA, digest or checksum pins",
-                       "pin-only: version, SHA, digest or checksum",
-                       "not pin-only: version, SHA, digest or checksum pins"):
+    def test_missing_or_altered_fence(self):
+        for reason in ("pin-only: version, SHA, digest or checksum pins",
+                       "pin-only: version, SHA, digest or checksum pins; every other line is out of scope",
+                       STATEMENT + ", except a new step",
+                       STATEMENT + ".",
+                       STATEMENT.replace("out of scope", "in scope"),
+                       "Pin-only" + STATEMENT[len("pin-only"):],
+                       "not " + STATEMENT):
             with self.subTest(reason=reason):
                 self.assert_rejected(WF_BODY.replace(WF_ITEM, f"- `{WF}` -- {reason}\n"), "pin-only")
 
-    def test_statement_outside_the_section_does_not_count(self):
-        body = WF_BODY.replace(WF_ITEM, f"- `{WF}`\n").replace(
-            "## Goal\n", f"## Goal\n{WF_ITEM}")
+    def test_form_outside_the_section_does_not_count(self):
+        # the fence or the statement elsewhere in the body (an `## Out of
+        # Scope` line, the goal) is not in the hashed section
+        for where in ("## Goal\n", "## Acceptance Criteria\n"):
+            with self.subTest(where=where):
+                body = WF_BODY.replace(WF_ITEM, f"- `{WF}`\n").replace(where, f"{where}{WF_ITEM}")
+                self.assert_rejected(body, "pin-only")
+        body = (WF_BODY.replace(WF_ITEM, f"- `{WF}` -- pin-only: version, SHA, digest or checksum pins\n")
+                + "\n## Out of Scope\n- Every other line of these workflow files.\n")
         self.assert_rejected(body, "pin-only")
+
+    def test_an_edit_of_the_form_after_approval_changes_the_hash(self):
+        import outputs
+        import protected_approval as PA
+        pf = outputs._preflight()
+        edited = WF_BODY.replace("is out of scope", "is in scope")
+        self.assertNotEqual(PA.section_hash(WF_BODY, pf), PA.section_hash(edited, pf))
 
     def test_one_of_two_workflow_paths_without_the_statement(self):
         other = ".github/workflows/release.yml"
         self.assert_rejected(WF_BODY + f"- `{other}` -- release\n", other)
-        self.check(WF_BODY + f"- `{other}` -- pin-only: version, SHA, digest or checksum pins\n")
+        self.check(WF_BODY + f"- `{other}` -- {STATEMENT}\n")
 
-    def test_case_variant_workflow_path_needs_the_statement(self):
-        self.assert_rejected(WF_BODY + "- `.GITHUB/Workflows/x.yml`\n", ".GITHUB/Workflows/x.yml")
-
-    def test_missing_fence(self):
-        no_fence = WF_BODY.replace("## Out of Scope\n- Every other line of these workflow files.\n\n", "")
-        self.assert_rejected(no_fence, "Out of Scope", "Every other line of these workflow files.")
-        self.assert_rejected(WF_BODY.replace("- Every other line of these workflow files.",
-                                             "- Nothing else."), "Out of Scope")
-        self.assert_rejected(WF_BODY.replace("- Every other line of these workflow files.",
-                                             "- Every other line of these workflow files, except a new step."),
-                             "Out of Scope")
-
-    def test_fence_in_another_section_does_not_count(self):
-        body = WF_BODY.replace("## Out of Scope\n- Every other line of these workflow files.\n\n", "")
-        body = body.replace("## Goal\n", "## Goal\n- Every other line of these workflow files.\n")
-        self.assert_rejected(body, "Out of Scope")
-
-    def test_statement_and_fence_do_not_open_a_gate_file(self):
+    def test_the_form_does_not_open_a_gate_file(self):
         for p in ("scripts/fsm/workflow_pins.py", ".claude/tooling/scripts/fsm/snapshot.py",
                   ".claude/settings.json", "scripts/lib/protected-judge.py"):
             with self.subTest(path=p):
-                self.assert_rejected(WF_BODY + f"- `{p}` -- pin-only: version, SHA, digest or checksum pins\n",
+                self.assert_rejected(WF_BODY + f"- `{p}` -- {STATEMENT}\n",
                                      "the judge may never approve", p)
 
     def test_absent_base_file_is_rejected(self):
@@ -639,6 +645,9 @@ class TestWorkflowPrecheck(unittest.TestCase):
             mod.workflow_bases_present([WF, "go.mod"], ["ABSENT ON develop\n", "x\n"], "develop")
         self.assertIn("absent on develop", str(cm.exception))
         mod.workflow_bases_present([WF, "go.mod"], ["on: push\n", "ABSENT ON develop\n"], "develop")
+        with self.assertRaises(mod.Rejected):
+            mod.workflow_bases_present([".github/actions/a/action.yml"], ["ABSENT ON develop\n"],
+                                       "develop")
 
 
 class TestWorkflowPrecheckRun(JudgeCase):
@@ -666,7 +675,7 @@ class TestWorkflowPrecheckRun(JudgeCase):
 
     def test_missing_fence_starts_no_judge(self):
         self.assert_rejected_before_judge(
-            WF_BODY.replace("- Every other line of these workflow files.", "- Nothing."), "Out of Scope")
+            WF_BODY.replace("; every other line of these workflow files is out of scope", ""), "pin-only")
 
     def test_a_new_workflow_file_starts_no_judge(self):
         self.assert_rejected_before_judge(WF_BODY, "absent on develop", files=BASE_FILES)
@@ -690,6 +699,7 @@ GATE_FILES = (
     "scripts/fsm/outputs.py",
     "scripts/fsm/snapshot.py",
     "scripts/fsm/workflow_pins.py",
+    "scripts/fsm/adapters.py",
     "scripts/po-cycle-preflight.py",
     "scripts/pipeline-helper.sh",
 )

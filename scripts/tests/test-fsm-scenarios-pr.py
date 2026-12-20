@@ -203,7 +203,7 @@ class TestFilters(Base):
               {"op": "write", "path": "src/new.go", "content": "package src\n"}]
         rc, out, rid = self.run_issue([s1, s2], body=body)
         self.assertEqual(rc, 0, out)
-        self.assert_rejected_then_fixed(rid, "a new workflow file")
+        self.assert_rejected_then_fixed(rid, "a new CI file")
 
     def test_gitlink_change(self):
         s1 = [{"op": "nested_repo", "path": "vendor/sub"}]

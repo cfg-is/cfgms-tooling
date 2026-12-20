@@ -460,23 +460,33 @@ person, as a manual override) approved it on the host:
     `protected-approval.py`, `strict-protected-paths.py`,
     `fsm/protected_approval.py`, `fsm/agent_session.py`, `fsm/epic.py`,
     `fsm/outputs.py`, `fsm/snapshot.py`, `fsm/workflow_pins.py`,
-    `po-cycle-preflight.py` and `pipeline-helper.sh`), each also under
+    `fsm/adapters.py`, `po-cycle-preflight.py` and `pipeline-helper.sh`), each also under
     `.claude/tooling/`, plus `.claude/settings.json` and
     `.claude/settings.local.json`. Only `approve-protected` (a person) can
     approve those.
-  - A `.github/workflows/` path is judged only for a pin bump. Before any
-    judge starts (and before a hash is claimed), the section is rejected
-    unless each workflow item reads exactly
-    ``- `<path>` -- pin-only: version, SHA, digest or checksum pins``
-    (the separator may be ` -- `, ` — `, ` – ` or ` - `; the line is inside
-    the hashed section), `## Out of Scope` holds the line
-    `- Every other line of these workflow files.` (any case, the list
-    marker and the final period optional), and the file exists on the base
-    branch. The judge prompt then approves a workflow path only when the
-    body describes a version, SHA, digest or checksum pin bump. Whatever
-    the verdict, every owner slice snapshot refuses a workflow change that
-    is not pin-only (`scripts/fsm/workflow_pins.py`). Every other workflow
-    change is built in an interactive session.
+  - A CI path is judged only for a pin bump. The CI paths are
+    `.github/workflows/**`, `.github/actions/**` (composite actions),
+    `.github/scripts/**` (scripts that workflow steps run) and
+    `.github/ci-images.yml` (the image list a `packages: write` workflow
+    mirrors). Before any judge starts (and before a hash is claimed), the
+    section is rejected unless each CI item reads exactly (the separator
+    may be ` -- `, ` — `, ` – ` or ` - `):
+
+    ```
+    - `<path>` -- pin-only: version, SHA, digest or checksum pins; every other line of these workflow files is out of scope
+    ```
+
+    The statement and the fence are one line inside the hashed section, so
+    an edit of either after an approval voids the record. The file must
+    also exist on the base branch. The judge prompt then approves a CI path
+    only when the body describes a version, SHA, digest or checksum pin
+    bump. Whatever the verdict, every slice snapshot refuses a CI change
+    that is not pin-only (`scripts/fsm/workflow_pins.py`), and an owner
+    slice verifies each changed `uses:` ref against GitHub with the
+    supervisor's credential: a tag must be a tag of that action
+    repository, and a SHA needs a trailing `# <tag>` comment whose tag
+    resolves (annotated tags peeled) to that SHA. Every other CI change is
+    built in an interactive session.
   - One judge run per section hash. Before the judge starts, the run claims
     the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
     made exclusively, mode 600) and stores the verdict there. A second run
