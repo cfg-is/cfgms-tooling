@@ -500,8 +500,11 @@ person, as a manual override) approved it on the host:
     hash value changes only to hex of the same length, a version value only
     between versions (`0`, `1`, `true`, `false` are not versions), and an
     image only at its image position (an `image:`/`container:` value, the
-    image argument of `docker|podman run|create|pull`, `build --from`), never
-    an option value, a registry port or a URL. Every other CI change is
+    image argument of `docker|podman run|create|pull` at a command start
+    after known options only, `build --from`), never an option value, a
+    registry port or a URL. A version value or image tag never goes down
+    either (the same suffix, numbers compared; a pair that does not compare
+    is refused). Every other CI change is
     built in an interactive session.
   - One judge run per section hash. Before the judge starts, the run claims
     the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file

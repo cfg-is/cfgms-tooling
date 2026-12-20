@@ -57,17 +57,20 @@ the key, the quotes and every other character of the line stay the same):
    characters, optionally `sha256:`) of the same form and length as the old
    hex value. A version key (a part is version or tag) takes only a version
    (`1.2.3`, `v1.62.0`, `1.25.x`, `3.19-alpine`) over an old version; `0`,
-   `1`, `true` and `false` are never versions here (switches). The same
+   `1`, `true` and `false` are never versions here (switches). The version
+   does not go down: the numbers are compared, the suffix (`-alpine`) stays
+   the same, and a pair that does not compare is refused. The same
    comment rule applies.
 3. An image reference `[<registry>[:<port>]/]<name>:<tag>`,
    `...@sha256:<digest>` or both, only at an image position: the value of an
    `image:`, `container:` or `upstream:` key or of `uses: docker://`, the
-   image argument of `docker|podman run|create|pull` (the first argument
-   that is not an option or an option's value), or the `--from` value of
+   image argument of `docker|podman run|create|pull` at the start of a
+   command (the first argument after known options and their values; an
+   unknown option refuses the line), or the `--from` value of
    `docker|podman build`. Only the tag or digest changes (the same image
    name and registry, the rest of the line the same); a changed tag must be
-   a version, a digest is 64 lowercase hex and a reference that had a
-   digest keeps one. An option value (`--user app:0`, `-p 80:80`,
+   a version that does not go down (as for a version value), a digest is 64
+   lowercase hex and a reference that had a digest keeps one. An option value (`--user app:0`, `-p 80:80`,
    `--add-host`), a registry port or a URL is never an image position.
 
 Anything else fails: an added or removed line with no pair, a changed
@@ -96,6 +99,9 @@ _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMENT_PIN_RE = re.compile(rf"^[ \t]*{_VERSION}[ \t]*$")
 #: A version that orders: `v4`, `4.2.2` (ASCII digits and dots only).
 _ORDERED_RE = re.compile(r"^v?([0-9]+(?:\.[0-9]+)*)$")
+#: A version with an optional `.x` and suffix, for values and image tags.
+_SUFFIXED_RE = re.compile(r"^(?P<num>v?[0-9]+(?:\.[0-9]+)*)(?:\.x)?"
+                          r"(?P<suffix>[-+][0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)?$")
 #: Values that are switches, never versions, for a version key.
 _NOT_VERSIONS = frozenset(("0", "1", "true", "false"))
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9._+:/-]+$")
@@ -126,14 +132,30 @@ _IMG_KEY_RE = re.compile(
     rf"^{_LEAD}(?:(?:image|container|upstream):(?P<sp>[ \t]+)(?P<q>[\"']?)"
     r"|uses:[ \t]+(?P<q2>[\"']?)docker://)"
     rf"(?P<ref>[^\s\"'#]+)(?:(?P=q)|(?P=q2)){_TAIL}$")
-#: A container command; its arguments end at a shell separator.
-_IMG_CMD_RE = re.compile(r"(?:^|(?<=[\s;&|(]))(?:docker|podman)[ \t]+(?P<sub>run|create|pull|build)(?=[ \t]|$)")
+#: A container command at the start of a command: the line start (after the
+#: indent and a list `- `, or after a `run:` key), or after `&&`, `||`,
+#: `;`, `|` or `(`. `echo docker run ...` is not one.
+_IMG_CMD_RE = re.compile(
+    r"(?:^[ \t]*(?:-[ \t]+)?(?:run:[ \t]+)?|(?:&&|\|\||[;|(])[ \t]*)"
+    r"(?:docker|podman)[ \t]+(?P<sub>run|create|pull|build)(?=[ \t]|$)")
 _SHELL_END = frozenset((";", "&&", "||", "|", "&", ")"))
-#: Options of run/create/pull that take no value (any other option without
-#: `=` takes the next argument as its value).
-_FLAG_OPTS = frozenset(("--rm", "-d", "--detach", "-i", "--interactive", "-t", "--tty",
-                        "-it", "-ti", "--init", "-q", "--quiet", "-a", "--all-tags",
-                        "--read-only", "--privileged", "-P", "--publish-all"))
+#: The options known before the image, per subcommand: (options that take
+#: no value, options that take one). Any other option refuses the line: the
+#: image position is never guessed.
+_RUN_OPTS = (frozenset(("--rm", "-d", "--detach", "-i", "--interactive", "-t", "--tty",
+                        "-it", "-ti", "--init", "--read-only", "--privileged", "-P",
+                        "--publish-all")),
+             frozenset(("-a", "--attach", "-e", "--env", "--env-file", "-v", "--volume",
+                        "-p", "--publish", "-u", "--user", "-w", "--workdir", "--name",
+                        "--network", "--add-host", "--entrypoint", "--platform",
+                        "--pull", "-m", "--memory", "--cpus", "--shm-size", "--label",
+                        "-l", "--mount", "--tmpfs", "--cap-add", "--cap-drop",
+                        "--security-opt", "--hostname", "-h", "--ulimit", "--gpus")))
+_FLAG_OPTS = {
+    "run": _RUN_OPTS,
+    "create": _RUN_OPTS,
+    "pull": (frozenset(("-q", "--quiet", "-a", "--all-tags")), frozenset(("--platform",))),
+}
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _TAG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
 _HUNK_RE = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$")
@@ -159,6 +181,20 @@ def version_key(v):
     or None when `v` is not one."""
     m = _ORDERED_RE.match(v or "")
     return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def _not_lower_value(old, new):
+    """For a version value or an image tag: True when both are versions with
+    the same suffix (`-alpine`, `-bookworm`; a trailing `.x` is dropped) and
+    the numbers do not go down. A side that does not compare is False."""
+    parts = []
+    for v in (old, new):
+        m = _SUFFIXED_RE.match(v or "")
+        if not m:
+            return False
+        parts.append((m.group("num"), m.group("suffix") or ""))
+    (a, sa), (b, sb) = parts
+    return sa == sb and _not_lower(a, b)
 
 
 def _not_lower(old, new):
@@ -247,6 +283,9 @@ def _kv(old, new):
             return True, f"the old `{key}` value is not a version"
         if new_v in _NOT_VERSIONS or not is_version(new_v):
             return True, f"the new `{key}` value is not a version"
+        if not _not_lower_value(old_v, new_v):
+            return True, (f"the new `{key}` value {new_v} is lower than {old_v}, "
+                          "or the two do not compare")
     if not _comment_ok(a, b):
         return True, "the trailing comment changes and is not a bare version"
     return True, None
@@ -272,16 +311,22 @@ def _image_positions(line):
                 elif tok == "--from" and i + 1 < len(args):
                     spans.append(args[i + 1][1:])
             continue
-        i = 0
+        flags, values = _FLAG_OPTS[c.group("sub")]
+        i, known = 0, True
         while i < len(args):
             tok = args[i][0]
-            if tok == "--":
-                i += 1
-                break
             if not tok.startswith("-"):
                 break
-            i += 1 if ("=" in tok or tok in _FLAG_OPTS) else 2
-        if i < len(args):
+            if tok in flags:
+                i += 1
+            elif tok in values:
+                i += 2
+            elif "=" in tok and tok.split("=", 1)[0] in values:
+                i += 1
+            else:
+                known = False                  # never guess the position
+                break
+        if known and i < len(args):
             spans.append(args[i][1:])
     return [(s, e) for s, e in spans if _IMG_REF_RE.match(line[s:e])]
 
@@ -312,6 +357,9 @@ def _image(old, new):
         tag, at, digest = b.partition("@sha256:")
         if tag != old_tag and not (tag and is_version(tag[1:])):
             return True, "the new image tag is not a version"
+        if tag != old_tag and not _not_lower_value(old_tag[1:], tag[1:]):
+            return True, (f"the new image tag {tag[1:]} is lower than {old_tag[1:] or 'none'}, "
+                          "or the two do not compare")
         if old_at and not at:
             return True, "the image reference loses its digest"
         if at and not _DIGEST_RE.match(digest):

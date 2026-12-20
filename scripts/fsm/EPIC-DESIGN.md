@@ -703,7 +703,8 @@ the two writers below make an approval:
   stays a SHA, and the version (the comment of a SHA, else the tag) never
   goes down; a version that does not compare refuses. A hash value changes
   only to hex of the same length, a version value only between versions,
-  and an image only at its image position. A story run
+  and an image only at its image position; a version value or image tag
+  never goes down either. A story run
   passes no resolver, so it refuses every changed `uses:` ref. It fails
   closed: a diff it cannot get or read, no resolver, a network or API
   error, or a mismatch refuses the file. The refusal in `rejected.md` names
