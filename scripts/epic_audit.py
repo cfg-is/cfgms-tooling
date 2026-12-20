@@ -28,8 +28,8 @@ origin/main.
     that passed its gates) and its `owner-done.md` (fsm/epic.py fin_report);
   - the judge verdicts: regular files <memory>/areas/<area>/epics/<N>/
     verdicts/*.md, no link followed, at most VERDICTS_MAX;
-  - the open held questions of the epic (audit_close.open_held): any
-    one means INCOMPLETE;
+  - the open held questions of the epic (audit_close.open_held and
+    body_settles): any one means INCOMPLETE;
   - the previous audit: the newest counted marker (verdict, scope, base,
     mode) and its gap lines;
   - the mode. `incremental` (since = the previous marker's base) only when
@@ -320,6 +320,10 @@ def audit_mode(found, repo_dir, scope_pats):
     return "incremental", None, base, changed
 
 
+def body_of(issue):
+    return str(issue.get("body") or "") if isinstance(issue, dict) else ""
+
+
 def cmd_context(argv):
     if (len(argv) != 9 or not NUM_RE.fullmatch(argv[0]) or argv[1] != "--memory"
             or argv[3] != "--canon" or argv[5] != "--repo-dir" or argv[7] != "--out"):
@@ -349,6 +353,9 @@ def cmd_context(argv):
         done = read_nofollow(Path(last["path"]) / "owner-done.md", DONE_MAX)
     verdicts = verdict_files(memory, n)
     held, held_why = audit_close.open_held(n, memory, canon)
+    if held:
+        settled = audit_close.body_settles(repo, n, held, body_of(issue))
+        held = [h for h in held if h not in settled]
     found = markers(comments, login)
     prev = found[-1] if found else None
     body = str(issue.get("body") or "") if isinstance(issue, dict) else ""

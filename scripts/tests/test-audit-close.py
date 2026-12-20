@@ -78,7 +78,10 @@ if rest[:1] == ["-X"]:
     method, rest = rest[1], rest[2:]
 target = rest[0]
 if target == "graphql":
-    sys.exit(1)
+    if "gql_issue" not in world:
+        sys.exit(1)
+    print(json.dumps({"data": {"repository": {"issue": world["gql_issue"]}}}))
+    sys.exit(0)
 if target == "user":
     if world.get("me_fail"):
         sys.stderr.write("gh: Bad credentials (HTTP 401)\n")
@@ -322,7 +325,7 @@ class AuditClose(unittest.TestCase):
 
     def assert_refused_unchanged(self, line):
         self.assertEqual(self.lines, [line])
-        self.assertEqual(self.gh, [])
+        self.assertEqual([c for c in self.gh if "-X" in c["argv"]], [])
         self.assertEqual(self.pq, [])
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
         self.assertEqual(self.comments(), [])
@@ -381,6 +384,44 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3,
                    env_extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
         self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:no_canon_dir")
+
+    def body_world(self, line, editors=("orc-bot",), total=None):
+        body = "## Scope\n\n%s\n" % line
+        self.world(issues={"7": {"state": "OPEN", "body": body}},
+                   gql_issue={"body": body, "author": {"login": "orc-bot"},
+                              "userContentEdits": {
+                                  "totalCount": len(editors) if total is None else total,
+                                  "nodes": [{"editor": {"login": e}} for e in editors]}})
+
+    def test_complete_closes_when_a_trusted_body_line_settles_the_held_file(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.held_file("2026-12-20-7-root-cert.md")
+        self.body_world("Settled held question: held/2026-12-20-7-root-cert.md (moved to #9)")
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_a_body_line_naming_another_file_does_not_settle(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.held_file("2026-12-20-7-root-cert.md")
+        self.body_world("Settled held question: held/2026-12-20-7-other.md")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"])
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        self.assertEqual(self.comments(), [])
+
+    def test_an_untrusted_or_unchecked_body_edit_does_not_settle(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.held_file("2026-12-20-7-root-cert.md")
+        line = "Settled held question: held/2026-12-20-7-root-cert.md"
+        for editors, total in ((("orc-bot", "mallory"), None), (("orc-bot",), 101)):
+            self.body_world(line, editors, total)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"])
+            self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        # the edit history cannot be read: not settled
+        self.world(issues={"7": {"state": "OPEN", "body": line + "\n"}})
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"])
 
     def test_incomplete_is_not_held_back(self):
         write_run(self.runs, RUN, 7, REPORT)

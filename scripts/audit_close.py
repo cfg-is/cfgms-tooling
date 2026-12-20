@@ -92,6 +92,8 @@ comment) | gaps_secret_check_failed (the check did not run) | autonomous (CFGMS_
 empty/0/false/no) and the run refusals above (exit 3).
 COMPLETE is refused while a held question of the epic is open (canon
 2026-12-09-an-epic-closes-only-when-each-held-question-is-settled; open_held):
+settled only when a canon decision, or a `Settled held question:` line of a
+trusted epic body (body_settles), names its file;
 :<N>:held_open (<file>, ...) | :<N>:held_unknown:<why> (exit 3).
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
@@ -141,6 +143,10 @@ SECRET_CHECK_HELPER = HERE / "pipeline-helper.sh"
 HELD_DATED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9]+)-")
 HELD_MAX = 64 * 1024
 DECISION_MAX = 256 * 1024
+SETTLED_PREFIX = "Settled held question:"
+BODY_EDITS_QUERY = ("query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, "
+                    "name: $name) { issue(number: $n) { body author { login } "
+                    "userContentEdits(first: 100) { totalCount nodes { editor { login } } } } } }")
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
 
@@ -490,12 +496,46 @@ def open_held(n, memory, canon):
         r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_-])" % re.escape(name), canon_text)], None
 
 
-def held_gate(n):
+def body_settles(repo, n, names, rest_body=None):
+    """The `names` that a `Settled held question: <file>` line of epic n's
+    body names, when the body is trusted: its author and every body edit
+    (complete list) are the identity audit-close posts as (the #219 rule of
+    validator.flake_tests, epic_audit.poster_login), and the REST body equals
+    the GraphQL one. Any read or check that fails: none (fail closed)."""
+    import epic_audit  # noqa: E402 (epic_audit imports this module)
+    owner, _, name = repo.partition("/")
+    try:
+        if rest_body is None:
+            rest_body = gh_json(["repos/%s/issues/%d" % (repo, n)], "issue_read").get("body")
+        trusted = epic_audit.poster_login()
+        issue = gh_json(["graphql", "-f", "query=%s" % BODY_EDITS_QUERY, "-F", "owner=%s" % owner,
+                         "-F", "name=%s" % name, "-F", "n=%d" % n],
+                        "body_edits")["data"]["repository"]["issue"]
+        edits = issue["userContentEdits"]
+        nodes = edits["nodes"]
+        ok = (isinstance(nodes, list) and (edits.get("totalCount") or 0) <= len(nodes)
+              and (issue.get("author") or {}).get("login") == trusted
+              and all(((e or {}).get("editor") or {}).get("login") == trusted for e in nodes)
+              and isinstance(issue.get("body"), str) and issue["body"] == (rest_body or ""))
+    except (StepFailed, KeyError, TypeError, AttributeError):
+        return set()
+    if not ok:
+        return set()
+    lines = [ln[len(SETTLED_PREFIX):] for ln in issue["body"].splitlines()
+             if ln.startswith(SETTLED_PREFIX)]
+    return {x for x in names if any(re.search(
+        r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_-])" % re.escape(x), ln) for ln in lines)}
+
+
+def held_gate(n, repo):
     """Refuse (change nothing) while a held question of epic n is open."""
     names, why = open_held(n, os.environ.get("AUDIT_CLOSE_MEMORY_DIR"),
                            os.environ.get("AUDIT_CLOSE_CANON_DIR"))
     if why:
         refuse(n, "held_unknown:%s" % why)
+    if names:
+        settled = body_settles(repo, n, names)
+        names = [x for x in names if x not in settled]
     if names:
         refuse(n, "held_open (%s)" % ", ".join(re.sub(r"[^A-Za-z0-9._-]", "?", x) for x in names))
 
@@ -632,9 +672,9 @@ def main(argv):
     if autonomous():
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
-    if verdict == "COMPLETE":
-        held_gate(n)
     repo = os.environ.get("AUDIT_CLOSE_REPO") or "cfg-is/cfgms"
+    if verdict == "COMPLETE":
+        held_gate(n, repo)
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]
     run_row = find_run(n, helper, expect)
