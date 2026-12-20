@@ -3529,7 +3529,8 @@ FIXTURE
         declare -f log_test log_pass log_fail log_skip pipeline_suite_result_kind \
             pipeline_suite_failure_lines parallel_suite_mark_start parallel_suite_mark_end \
             parallel_suite_secs parallel_suite_kill_tree parallel_suite_on_stop \
-            parallel_suite_stop_trap_set parallel_suite_stop_trap_clear run_devcontainer_suites
+            parallel_suite_stop_trap_set parallel_suite_stop_trap_clear parallel_suite_throttle \
+            run_devcontainer_suites
         printf 'run_devcontainer_suites "$1"\n'
     } > "$dir/loop.sh"
 
