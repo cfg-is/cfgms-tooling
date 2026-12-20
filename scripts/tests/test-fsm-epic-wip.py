@@ -286,6 +286,26 @@ class TestWipPush(EpicRunCase):
         pushed = [n for n in self.wip_notes() if n["result"] == "pushed"]
         self.assertEqual([n["branch"] for n in pushed], [WIP], self.wip_notes())
 
+    def test_a_moved_base_is_not_an_earlier_runs_work(self):
+        """Run 1 added src/old.go on the old base; the base then changed
+        src/util.go. Run 2, on the new base, carries old.go: the base's own
+        change is no loss, and the shared branch moves on."""
+        earlier = self.f.commit_on(WIP, {"src/old.go": "package src\n// old\n"},
+                                   message="WIP of an earlier run")
+        self.f.commit_on("develop", {"src/util.go": self.UTIL1}, message="base moved")
+        self.f.plan({"owner": [[write("src/old.go", "package src\n// old\n"),
+                                write("src/a.go", "package src\n"), BLOCKED]]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)                      # owner_blocked
+        pushed = [n for n in self.wip_notes() if n["result"] == "pushed"]
+        self.assertEqual([n["branch"] for n in pushed], [WIP], self.wip_notes())
+        self.assertNotIn("kept_files", pushed[0])
+        head = self.f.remote_head(WIP)
+        self.assertEqual(git(self.f.remote, "rev-parse", f"{head}^"), earlier)
+        self.assertIn("develop moved", self.f.remote_show(head, "src/util.go"))
+        self.assertEqual(self.f.remote_head(f"{WIP}-{self.run_dir.name}"), "")
+
     def test_wip_branch_names(self):
         rid = "epic-900-20261220T131346Z-8eaf1c"
         self.assertTrue(epic.is_wip_branch(900, WIP))

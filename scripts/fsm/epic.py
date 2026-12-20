@@ -2438,7 +2438,16 @@ class EpicSupervisor(sup.Supervisor):
         else:
             kept = self._wip_head(shared)
             if kept and kept not in mine:
-                lost = self._wip_lost(base_tree, kept, snap.tree)
+                # The tip's own changes are measured against the base it was
+                # built on (its merge base with this run's base), not against
+                # this run's base: what the base changed since is not the
+                # earlier run's work. No merge base, or git fails: keep the
+                # tip (the safe side).
+                mb = self.repo.out("merge-base", kept, base, check=False)
+                if _COMMIT_RE.fullmatch(mb):
+                    lost = self._wip_lost(self.repo.tree_of(mb), kept, snap.tree)
+                else:
+                    lost = ["(no merge base with the base branch)"]
                 if lost:
                     branch = own
         current = self._wip_head(branch)

@@ -1333,8 +1333,10 @@ owner that wants to leak.
   base tip the run knows now, else the one the workspace was made from.
 - **Which branch:** the shared `feature/epic-<N>-wip`, unless its head is
   an earlier run's commit with a change (an add, an edit or a delete
-  against the base) that this run's snapshot does not carry: the snapshot
-  has the base version of that path (for an add or an edit, also no file).
+  against its merge base with this run's base, so a base that moved since
+  is not counted) that this run's snapshot does not carry: the snapshot
+  has the merge-base version of that path (for an add or an edit, also no
+  file). No merge base: the head is kept.
   Pushing over it would hide that change from the next run, so the run
   then pushes to
   `feature/epic-<N>-wip-<run id>` instead, for the rest of the run (the
