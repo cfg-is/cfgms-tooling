@@ -79,6 +79,9 @@ case "$1 ${2:-}" in
     case "$2" in
       */77) echo "open" ;;
       */78) echo "closed" ;;
+      */555) echo '{"number":555,"state":"open"}' ;;           # epic_audit.py fix-check
+      */555/comments*page=1) if [[ -n "${FAKE_AUDIT_COMMENTS:-}" ]]; then cat "$FAKE_AUDIT_COMMENTS"; else echo '[]'; fi ;;
+      */555/comments*) echo '[]' ;;
       *) echo '{"message":"Not Found"}'; exit 1 ;;
     esac ;;
   *) echo "MOCK_GH_UNEXPECTED:$*" >&2; exit 1 ;;
@@ -412,6 +415,35 @@ check_contains "T9r: an unreadable run index fails closed" "$t9_out" \
   "DISPATCH_REFUSED:epic-555:retry_flag_required (the epic's retry history on this host is open (UNKNOWN)"
 check_eq "T9r: unreadable run index: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 rm -f "${SANDBOX}/runs-file"
+printf 'Ready\n' > "${SANDBOX}/board-status"
+
+# --audit-fix (canon 2026-12-20-pipeline-speed-plan item 2): after an epic
+# audit whose gaps are all in scope, orc starts the fix run with no person's
+# start, also while the retry window is open; out-of-scope gaps keep the gate.
+fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
+printf 'Blocked\n' > "${SANDBOX}/board-status"
+audit_comments="${SANDBOX}/audit-comments.json"
+printf '[{"author_association":"OWNER","body":"<!-- cfgms-owner-epic-audit run=epic-555-b verdict=INCOMPLETE scope=in -->\\nthe CLI verb is missing"}]\n' > "$audit_comments"
+t9_rc=0
+t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b) || t9_rc=$?
+check_eq "T9a: --audit-fix on an in-scope audit exits 0 with the window open" "$t9_rc" "0"
+check_contains "T9a: the owner run starts" "$(cat "${SANDBOX}/supervisor.log")" "run epic 555 --lease-key epic-555"
+check_not_contains "T9a: no person's start is recorded" "$(cat "${SANDBOX}/supervisor.log")" "--person-start"
+check_not_contains "T9a: no retry record" "$(cat "${SANDBOX}/supervisor.log")" "--retry-kind"
+# the started run is in the index now: plant the audited history again
+fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
+printf '[{"author_association":"OWNER","body":"<!-- cfgms-owner-epic-audit run=epic-555-b verdict=INCOMPLETE scope=out -->\\ngap"}]\n' > "$audit_comments"
+t9_rc=0
+t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b) || t9_rc=$?
+check_eq "T9a: --audit-fix on an out-of-scope audit exits 3" "$t9_rc" "3"
+check_contains "T9a: refused audit_fix_not_in_scope" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_not_in_scope"
+check_eq "T9a: out of scope: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+t9_rc=0
+t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-a) || t9_rc=$?
+check_contains "T9a: a run that is not the last is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_not_last_run:epic-555-b"
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --audit-fix epic-555-b --person-start) || t9_rc=$?
+check_eq "T9a: --audit-fix with --person-start exits 2" "$t9_rc" "2"
 printf 'Ready\n' > "${SANDBOX}/board-status"
 
 fresh_runs

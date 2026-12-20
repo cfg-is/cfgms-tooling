@@ -806,6 +806,64 @@ class AuditClose(unittest.TestCase):
             "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN,
         ])
 
+    # --- scope and base (canon 2026-12-20-pipeline-speed-plan item 2) ---------
+
+    def test_incomplete_in_scope_goes_to_a_fix_run_not_the_founder(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(),
+                   "--scope", "in", "--base", BASE)
+        self.assertEqual(self.lines, [
+            "AUDIT_STATUS_SET:7:Blocked",
+            "AUDIT_BLOCK_POSTED:7",
+            "AUDIT_MARKER_POSTED:7:INCOMPLETE:run=%s" % RUN,
+            "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN,
+        ])
+        block, mark = self.comments()
+        self.assertIn("Epic audit of owner run %s: INCOMPLETE. Every gap is inside the "
+                      "epic's scope: orc starts a fix run." % RUN, block)
+        self.assertNotIn("until the founder decides", block)
+        self.assertNotIn("Escalated to founder", block)
+        self.assertTrue(mark.startswith(
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=in base=%s -->\n" % (RUN, BASE)),
+            mark)
+        # a repeat call finds its own block comment and marker
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(),
+                   "--scope", "in", "--base", BASE)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN)
+        self.assertEqual(self.posts(), [])
+
+    def test_incomplete_out_of_scope_keeps_the_founder_gate(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "out")
+        block, mark = self.comments()
+        self.assertIn(BLOCK_TEXT, block)
+        self.assertTrue(mark.startswith(
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=out -->\n" % RUN), mark)
+
+    def test_complete_records_the_base(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "closed"}})
+        self.audit("7", "--verdict", "COMPLETE", "--base", BASE)
+        self.assertEqual(self.comments(), [
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s -->" % (RUN, BASE)])
+
+    def test_scope_and_base_usage(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", "--scope", "in", expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_takes_no_scope"])
+        for args in (("--scope", "maybe"), ("--base", "abc"), ("--base", BASE.upper()),
+                     ("--base", BASE + "0"), ("--scope",)):
+            self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), *args,
+                       expect_rc=2)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:usage"], args)
+        self.assertEqual(self.gh, [])
+
+
+BASE = "0123456789abcdef0123456789abcdef01234567"
+
 
 if __name__ == "__main__":
     unittest.main()
