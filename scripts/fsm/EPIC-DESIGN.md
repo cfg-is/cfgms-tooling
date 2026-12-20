@@ -379,9 +379,10 @@ submit. A FAILED slice ends the whole run as FAILED.
   power.
 - **Round budget** **[P]**: each slice may have at most N rounds; default 3,
   the story run's `fix_budget`, recorded and changeable. A submit past the
-  budget ends the run: `FAILED(slice_budget)`. "Work kept as a WIP draft"
-  (§10): not built; the run dir of a failed or crashed epic run, with the
-  workspace, is kept 336 hours instead. An alert to orc of its own: not
+  budget ends the run: `FAILED(slice_budget)`. The owner's work is kept on
+  GitHub instead of in a WIP draft pull request (see "Work in progress" in
+  §8); the run dir of a failed or crashed epic run, with the workspace, is
+  also kept 336 hours. An alert to orc of its own: not
   built; `pipeline-watch` reports that the run ended. Whether 3 fits larger
   slices is not measured **[T]**.
 
@@ -1317,6 +1318,50 @@ owner that wants to leak.
 - **Session lost** (no transcript): the turn script starts a new session
   with the first-turn prompt and the same events. `state.md` in memory is
   the safety net for exactly this.
+- **Work in progress** **[F]** (canon `2026-12-20-pipeline-speed-plan`,
+  item 3): a new run starts from a fresh clone of the base branch, so before
+  this, what an earlier run had not submitted as a slice was lost (cfgms
+  epic 6892: the owner's local commits were gone in the retry run). At the
+  end of each owner turn, and once more when the run ends FAILED, the
+  supervisor snapshots the workspace as a submit does (the owner's `.git` is
+  never read: committed and uncommitted changes alike) and pushes it as one
+  commit (`WIP: epic <N> owner work in progress`, `FSM-Run:` trailer, no
+  `#<N>`) to `feature/epic-<N>-wip`. It is not pushed, and a `wip_push`
+  note says why, when the snapshot has a violation other than a file left
+  out (a protected path, a credential-like name, a link that leaves the
+  repository, the changed-bytes cap, a workspace over the file or size
+  cap), when it changes anything under `.github/` (always, also when
+  `## Protected Paths` unlocks it: a workflow file on a pushed branch can
+  run on that push with the repository's secrets, and a WIP commit is not
+  validated), when the secret scan finds a credential, or when a file is a
+  copy of one in canon or memory. The snapshot is measured against the
+  base tip the run knows now, else the one the workspace was made from.
+- **Which branch:** the shared `feature/epic-<N>-wip`, unless its head is
+  an earlier run's commit with a change (an add, an edit or a delete
+  against its merge base with this run's base, so a base that moved since
+  is not counted) that this run's snapshot does not carry: the snapshot
+  has the merge-base version or the current base version of that path
+  (for an add or an edit, also no file). No merge base: the head is kept.
+  Pushing over it would hide that change from the next run, so the run
+  then pushes to
+  `feature/epic-<N>-wip-<run id>` instead, for the rest of the run (the
+  first commit there has the kept head as its parent), and the `wip_push`
+  note names the kept branch and files. A file the owner removes in a later
+  turn of the same run does not do this: the head is the run's own. The
+  parent is the target branch's head on GitHub (fetched), so each push is a
+  fast-forward; it is a plain push, never forced, and a rejected push is a
+  `wip_push` note (`push_failed`), never an error of the run. No change
+  from the base, or the same tree as the head, pushes nothing. A run whose
+  lease is lost pushes nothing.
+- **The next run** is told at PREPARE: one owner event in the first turn
+  names every WIP branch of the epic and its commit, and says to fetch
+  them. No pull request is opened for them. The branches stay after every
+  run, REPORT included: an INCOMPLETE epic audit leads to a follow-up run
+  that needs them. Deleting them belongs to the epic's close (`po-act.sh
+  audit-close <N> --verdict COMPLETE`); not built **[P]**. The snapshot and the
+  push run on the supervisor's loop, as a submit's snapshot does: the loop
+  does nothing else meanwhile. Tested with the fake owner
+  (`test-fsm-epic-wip.py`); not run on GitHub yet.
 
 ## 9. What other parts must learn (contracts, §12)
 
@@ -1468,8 +1513,9 @@ result files; the launch path, the `## Protected Paths` and `## Files In
 Scope` input, follow-ups as
 deferred fix issues, run index support; Docker or Podman as the runtime.
 
-Not built: the owner's read-only GitHub token; a WIP draft of a failed run's
-work; ledger records; slice events in `pipeline-watch` (a slice
+Not built: the owner's read-only GitHub token; a WIP draft pull request
+(the work in progress is pushed to `feature/epic-<N>-wip`, §8, with no pull
+request); ledger records; slice events in `pipeline-watch` (a slice
 PR gives the general `checks_green` event); a slice section in the `cfgms`
 prompts; a cost limit per epic.
 
