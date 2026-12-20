@@ -161,12 +161,12 @@ class TestSpecSource(Base):
 
     def test_spec_from_item_not_issue(self):
         body = L.STORY_BODY.replace("- `src/new.go` — new file",
-                                    "- `src/new.go` — new file\n- `.github/workflows/x.yml` — CI")
+                                    "- `src/new.go` — new file\n- `.github/labeler.yml` — CI")
         self.f.add_issue(42, "src: add N", body)
         s = self.f.gh()
         s["issues"]["42"]["body"] = "issue text that must not be used"
         self.f.gh(s)
-        sess = [[{"op": "write", "path": ".github/workflows/x.yml", "content": "on: push\n"}]]
+        sess = [[{"op": "write", "path": ".github/labeler.yml", "content": "x: y\n"}]]
         rc, out, rid = self.run_issue(sess)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("violation", [p[1] for p in self.f.path_states(rid)])

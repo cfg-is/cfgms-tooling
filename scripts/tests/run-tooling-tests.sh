@@ -3156,6 +3156,26 @@ parallel_suite_stop_trap_clear() {
     PARALLEL_STOP_PIDS=()
 }
 
+# parallel_suite_throttle <max>: return once fewer than <max> suite
+# subshells run, so the next suite starts as soon as any one ends. The two
+# loops used to start <max> suites and then `wait` for all of them: each
+# batch took as long as its slowest suite. Measured on the CI logs of
+# 2026-12-20 (107 suites, 4 CPUs): the batches add up to 774 s on a fast
+# runner and 974 s on a slow one, against a 20-minute job limit; a rolling
+# slot gives 348 s and 456 s for the same suite times. `wait -n` needs bash
+# 4.3; an older bash waits for all, as before. The stop trap still runs
+# while either `wait` blocks.
+parallel_suite_throttle() {
+    local max="$1"
+    while (( $(jobs -rp | wc -l) >= max )); do
+        if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+            wait -n || true
+        else
+            wait || true
+        fi
+    done
+}
+
 test_claude_pipeline_suites() {
     # The self-contained suites under .claude/tooling/scripts/tests/ (30 as of
     # 2026-09-18, up from the 21 measured 2026-08-20) guard the dispatch
@@ -3175,8 +3195,9 @@ test_claude_pipeline_suites() {
     # Each suite owns its own assertions and exits non-zero on failure; this
     # records one pass/fail per suite rather than per assertion.
     #
-    # Suites run CPU-count-wide batches in parallel rather than one after
-    # another (Issue #4151: this loop alone was ~218s of the ~244s script-test
+    # Up to CPU-count suites run at a time, each next one starting when any
+    # one ends (parallel_suite_throttle), rather than one after another
+    # (Issue #4151: this loop alone was ~218s of the ~244s script-test
     # phase). Safe because every suite here uses its own `mktemp -d` rather
     # than a fixed shared path or real repo mutation (verified by inspection
     # 2026-09-18) — confirm that still holds before raising the batch size or
@@ -3236,9 +3257,7 @@ test_claude_pipeline_suites() {
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
         PARALLEL_STOP_PIDS[i]=$!
-        if (( i % parallel == 0 )); then
-            wait
-        fi
+        parallel_suite_throttle "$parallel"
     done
     wait
     parallel_suite_stop_trap_clear
@@ -3366,9 +3385,7 @@ run_devcontainer_suites() {
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
         PARALLEL_STOP_PIDS[i]=$!
-        if (( i % parallel == 0 )); then
-            wait
-        fi
+        parallel_suite_throttle "$parallel"
     done
     wait
     parallel_suite_stop_trap_clear
@@ -3460,7 +3477,29 @@ test_parallel_suite_durations_printed() {
             log_fail "${runner} does not set and clear the shared stop trap"
             return
         fi
+        if ! grep -q 'parallel_suite_throttle "\$parallel"' <<<"$body" \
+            || grep -q 'i % parallel' <<<"$body"; then
+            log_fail "${runner} does not start each suite in a rolling slot (parallel_suite_throttle)"
+            return
+        fi
     done
+
+    # A rolling slot: with 2 slots, a 3 s job and two 1 s jobs, the third
+    # job starts when a 1 s job ends, not when the 3 s job ends.
+    local t0 started
+    t0=$(date +%s)
+    ( sleep 3 ) &
+    parallel_suite_throttle 2
+    ( sleep 1 ) &
+    parallel_suite_throttle 2
+    started=$(( $(date +%s) - t0 ))
+    ( sleep 1 ) &
+    parallel_suite_throttle 2
+    wait
+    if (( started > 2 )); then
+        log_fail "parallel_suite_throttle waited ${started}s for a free slot: it waits for the whole batch"
+        return
+    fi
 
     log_pass "parallel suite runner: '<file>: <result> in <N>s' per suite; both loops use the shared helpers"
 }
@@ -3490,7 +3529,8 @@ FIXTURE
         declare -f log_test log_pass log_fail log_skip pipeline_suite_result_kind \
             pipeline_suite_failure_lines parallel_suite_mark_start parallel_suite_mark_end \
             parallel_suite_secs parallel_suite_kill_tree parallel_suite_on_stop \
-            parallel_suite_stop_trap_set parallel_suite_stop_trap_clear run_devcontainer_suites
+            parallel_suite_stop_trap_set parallel_suite_stop_trap_clear parallel_suite_throttle \
+            run_devcontainer_suites
         printf 'run_devcontainer_suites "$1"\n'
     } > "$dir/loop.sh"
 

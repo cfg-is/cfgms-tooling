@@ -452,18 +452,60 @@ person, as a manual override) approved it on the host:
     rules (no control character, exact ASCII paths); a failure prints
     `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts nothing. A path on
     the deny list (`NEVER_APPROVE` in `scripts/lib/protected-judge.py`) is
-    rejected the same way. The founder's decision of 2026-12-14: the judge
-    may approve any protected path except the gate itself and
-    `.github/workflows/`. The list holds every file that decides, writes or
-    checks a protected-path approval (the judge prompt, the agent
-    entrypoint and `devcontainer/Dockerfile`, `protected-judge.py`,
+    rejected the same way. Canon 2026-12-20: the judge may approve any
+    protected path except the gate files, `.claude/settings*.json`, the
+    Dependabot configuration (`.github/dependabot.yml`) and the CodeQL
+    configuration (`.github/codeql/codeql-config.yml`); those two are
+    founder-only and built in an interactive session. The CodeQL extension
+    pack (`.github/codeql/extensions/**`, where false-positive fixes go)
+    stays judgeable. The
+    list holds every file that decides, writes or checks a protected-path
+    approval (the judge prompt, the agent entrypoint and
+    `devcontainer/Dockerfile`, `protected-judge.py`,
     `protected-approval.py`, `strict-protected-paths.py`,
     `fsm/protected_approval.py`, `fsm/agent_session.py`, `fsm/epic.py`,
-    `fsm/outputs.py`, `fsm/snapshot.py`, `po-cycle-preflight.py` and
-    `pipeline-helper.sh`), each also under `.claude/tooling/`, plus
-    `.claude/settings.json`, `.claude/settings.local.json` and
-    `.github/workflows/*` (any depth). Only `approve-protected` (a person)
-    can approve those.
+    `fsm/outputs.py`, `fsm/snapshot.py`, `fsm/workflow_pins.py`,
+    `fsm/adapters.py`, `fsm/gitops.py` (the blobs and the diff the pin
+    check reads), `fsm/supervisor.py` (runs the story-run snapshot),
+    `po-cycle-preflight.py` and `pipeline-helper.sh`), each also under
+    `.claude/tooling/`, plus `.claude/settings.json` and
+    `.claude/settings.local.json`. Only `approve-protected` (a person) can
+    approve those.
+  - A CI path is judged only for a pin bump. The CI paths are
+    `.github/workflows/**`, `.github/actions/**` (composite actions),
+    `.github/scripts/**` (scripts that workflow steps run) and
+    `.github/ci-images.yml` (the image list a `packages: write` workflow
+    mirrors). Before any judge starts (and before a hash is claimed), the
+    section is rejected unless every line of the section that names a CI
+    path is an item that reads exactly (the separator may be ` -- `, ` — `,
+    ` – ` or ` - `; a second item for the same path in any other form
+    rejects):
+
+    ```
+    - `<path>` -- pin-only: version, SHA, digest or checksum pins; every other line of these workflow files is out of scope
+    ```
+
+    The statement and the fence are one line inside the hashed section, so
+    an edit of either after an approval voids the record. The file must
+    also exist on the base branch. The judge prompt then approves a CI path
+    only when the body describes a version, SHA, digest or checksum pin
+    bump. Whatever the verdict, every slice snapshot refuses a CI change
+    that is not pin-only (`scripts/fsm/workflow_pins.py`), and an owner
+    slice verifies each changed `uses:` ref against GitHub with the
+    supervisor's credential: a tag must be a tag of that action
+    repository, and a SHA needs a trailing `# <version>` comment whose tag
+    resolves (annotated tags peeled) to that SHA. A SHA ref stays a SHA
+    (never a movable tag), and the version (the comment of a SHA, else the
+    tag) never goes down; a version that does not compare is refused. A
+    hash value changes only to hex of the same length, a version value only
+    between versions (`0`, `1`, `true`, `false` are not versions), and an
+    image only at its image position (an `image:`/`container:` value, the
+    image argument of `docker|podman run|create|pull` at a command start
+    after known options only, `build --from`), never an option value, a
+    registry port or a URL. A version value or image tag never goes down
+    either (the same suffix, numbers compared; a pair that does not compare
+    is refused). Every other CI change is
+    built in an interactive session.
   - One judge run per section hash. Before the judge starts, the run claims
     the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
     made exclusively, mode 600) and stores the verdict there. A second run

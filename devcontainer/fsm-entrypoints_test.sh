@@ -634,6 +634,9 @@ test_judge_prompt_rules() {
     assert_not_contains "$out" "says why" "judge: no exception for an issue that explains itself"
     assert_contains "$out" "JUDGE_APPROVE" "judge: names the approve verdict"
     assert_contains "$out" "JUDGE_REJECT:" "judge: names the reject verdict"
+    assert_contains "$out" "is not a pin bump: reject it" "judge: a workflow path is approved only for a pin bump"
+    assert_contains "$out" "pin-only: version, SHA, digest or checksum pins; every other line of these workflow files is out of scope" "judge: names the fixed pin-only form, fence included"
+    assert_contains "$out" ".github/actions/" "judge: composite actions are workflow files"
 }
 
 # --- Dockerfile and staleness coverage ----------------------------------------------
