@@ -218,9 +218,10 @@ AGENT(fix):
   `.github/scripts/**`, `.github/ci-images.yml`) that is not pin-only
   (`workflow_pins.py`), whatever Files In Scope or an approval record
   unlocks: a new, deleted, renamed or mode-changed CI file, and every
-  changed line that is not a pin (a `uses:` ref, an image tag or digest, or
-  a version or checksum value under the same key; removed and added lines
-  paired in order within a hunk). A story run passes no tag resolver, so
+  changed line that is not a pin (a `uses:` ref that stays a SHA and does
+  not go down in version, an image tag or digest at an image position, or
+  a version or same-length checksum value under the same key; removed and
+  added lines paired in order within a hunk). A story run passes no tag resolver, so
   it refuses every changed `uses:` ref (an owner slice verifies them; see
   EPIC-DESIGN.md section 7). The check fails closed: a diff it cannot get
   or read refuses the file. Every other CI change is built in an

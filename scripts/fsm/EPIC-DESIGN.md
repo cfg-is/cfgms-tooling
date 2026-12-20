@@ -698,8 +698,12 @@ the two writers below make an approval:
   (`epic.tag_resolver`, the supervisor's `gh`) that reads
   `repos/<o>/<r>/git/ref/tags/<tag>` and peels annotated tags; a tag ref
   must exist in that action repository, and a SHA ref needs a trailing
-  `# <tag>` comment whose tag resolves to exactly that SHA (a commit only
-  in a fork can be named through the parent repository). A story run
+  `# <version>` comment whose tag resolves to exactly that SHA (a commit
+  only in a fork can be named through the parent repository). A SHA ref
+  stays a SHA, and the version (the comment of a SHA, else the tag) never
+  goes down; a version that does not compare refuses. A hash value changes
+  only to hex of the same length, a version value only between versions,
+  and an image only at its image position. A story run
   passes no resolver, so it refuses every changed `uses:` ref. It fails
   closed: a diff it cannot get or read, no resolver, a network or API
   error, or a mismatch refuses the file. The refusal in `rejected.md` names
@@ -731,11 +735,13 @@ the two writers below make an approval:
     2026-12-20: the judge may approve any protected path except the gate
     files and `.claude/settings*.json`, so the list holds every file that
     decides, writes or checks an approval, in the tooling and the
-    `.claude/tooling/` form, `.claude/settings.json` and
-    `.claude/settings.local.json`; a person can still approve those with
-    `approve-protected`). A CI path is judged only for a pin bump:
-    `workflow_precheck` rejects the section, the same way and before any
-    hash is claimed, unless each CI item's reason is exactly `pin-only:
+    `.claude/tooling/` form, `.claude/settings.json`,
+    `.claude/settings.local.json`, and the founder-only
+    `.github/dependabot.yml` and `.github/codeql/codeql-config.yml`; a
+    person can still approve those with `approve-protected`). A CI path is
+    judged only for a pin bump: `workflow_precheck` rejects the section,
+    the same way and before any hash is claimed, unless every section line
+    that names a CI path is an item whose reason is exactly `pin-only:
     version, SHA, digest or checksum pins; every other line of these
     workflow files is out of scope` (the statement and the fence in one
     line of the hashed section, so an edit after approval voids the

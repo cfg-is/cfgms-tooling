@@ -524,11 +524,16 @@ class TestDenyList(unittest.TestCase):
             with self.subTest(path=p):
                 self.assertEqual(mod.denied_paths([p]), [p])
                 self.assertEqual(mod.denied_paths([".claude/tooling/" + p]), [".claude/tooling/" + p])
-        for p in (".claude/settings.json", ".claude/settings.local.json"):
+        for p in (".claude/settings.json", ".claude/settings.local.json",
+                  ".github/dependabot.yml", ".github/dependabot.yaml",
+                  ".github/codeql/codeql-config.yml", ".github/codeql/codeql-config.yaml"):
             with self.subTest(path=p):
                 self.assertEqual(mod.denied_paths([p]), [p])
-        # near misses, and workflow paths, are not on the deny list
-        for p in (".github/dependabot.yml", ".claude/agents/techlead.md", "go.mod",
+        # near misses, workflow paths and the CodeQL extension pack (where
+        # false-positive fixes go) are not on the deny list
+        for p in (".claude/agents/techlead.md", "go.mod",
+                  ".github/codeql/extensions/cfgms-models/qlpack.yml",
+                  ".github/codeql/extensions/cfgms-models/models/x.model.yml",
                   "scripts/lib/protected-judge.py.bak", "docs/scripts/pipeline-helper.sh",
                   ".github/workflows/ci.yml", ".github/workflows/sub/dir/x.yml"):
             with self.subTest(path=p):
@@ -592,7 +597,7 @@ class TestWorkflowPrecheck(unittest.TestCase):
 
     def test_no_ci_path_needs_no_form(self):
         self.assertEqual(self.check(BODY)[0], [".claude/agents/techlead.md", "go.mod"])
-        self.check(BODY + "- `.github/dependabot.yml` -- bump\n")
+        self.check(BODY + "- `.github/labeler.yml` -- bump\n")
 
     def test_missing_statement(self):
         self.assert_rejected(WF_BODY.replace(WF_ITEM, f"- `{WF}`\n"), "pin-only", WF)
@@ -619,6 +624,14 @@ class TestWorkflowPrecheck(unittest.TestCase):
         body = (WF_BODY.replace(WF_ITEM, f"- `{WF}` -- pin-only: version, SHA, digest or checksum pins\n")
                 + "\n## Out of Scope\n- Every other line of these workflow files.\n")
         self.assert_rejected(body, "pin-only")
+
+    def test_a_second_item_for_the_path_in_another_form_is_rejected(self):
+        for extra in (f"- `{WF}` -- add a deploy step\n", f"- `{WF}`\n",
+                      f"* `{WF}` -- {STATEMENT}, and the run: lines\n"):
+            with self.subTest(extra=extra):
+                self.assert_rejected(WF_BODY + extra, "pin-only", WF)
+                self.assert_rejected(WF_BODY.replace(WF_ITEM, extra + WF_ITEM), "pin-only", WF)
+        self.check(WF_BODY + WF_ITEM)                                   # the same form twice
 
     def test_an_edit_of_the_form_after_approval_changes_the_hash(self):
         import outputs
@@ -700,6 +713,8 @@ GATE_FILES = (
     "scripts/fsm/snapshot.py",
     "scripts/fsm/workflow_pins.py",
     "scripts/fsm/adapters.py",
+    "scripts/fsm/gitops.py",
+    "scripts/fsm/supervisor.py",
     "scripts/po-cycle-preflight.py",
     "scripts/pipeline-helper.sh",
 )

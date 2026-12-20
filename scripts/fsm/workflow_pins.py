@@ -37,7 +37,13 @@ the key, the quotes and every other character of the line stay the same):
 1. `uses: <owner>/<repo>[/<path>]@<ref>`: only `<ref>` changes, to a full
    40-hex commit SHA or a version tag (`v4`, `v4.1.1`); the action name is
    the same. A trailing comment may change only when both the old and the
-   new comment are absent or a bare version (`# v4.1.1`). The new ref must
+   new comment are absent or a bare version (`# v4.1.1`). A new SHA ref
+   carries a `# <version>` comment, and a ref that was a SHA stays a SHA (a
+   SHA turned into a tag is a movable pin). The version never goes down:
+   the old version (the old comment of a SHA ref, else the old tag) and the
+   new one (likewise) are both plain versions (`v4`, `4.2.2`: ASCII digits
+   and dots) and the new one is not lower; a ref or comment that is not
+   comparable is refused. A tag may become a SHA. The new ref must
    also be verifiable (`verify_uses`): a version tag must be a tag of that
    same `<owner>/<repo>`, and a SHA needs a trailing `# <tag>` comment whose
    tag in `<owner>/<repo>` resolves (annotated tags peeled) to exactly that
@@ -45,18 +51,24 @@ the key, the quotes and every other character of the line stay the same):
    repository, so a bare SHA proves nothing. The check asks GitHub through
    a resolver the caller passes (`gh_tag_resolver`); with no resolver, or on
    any error or mismatch, the line is refused.
-2. `<key>: <value>`: the key is the same and is a pin key (one of its
-   `-`/`_`/`.` parts is version, sha, sha1, sha256, sha384, sha512, digest,
-   checksum, hash or tag); the new value is a version (`1.2.3`, `v1.62.0`,
-   `1.25.x`, `3.19-alpine`) or a hex digest (7 to 128 lowercase hex
-   characters, optionally `sha256:`); the old value is one plain token. The
-   same comment rule applies.
-3. An image reference `<name>:<tag>`, `<name>@sha256:<digest>` or both, on a
-   line with an `image:`, `container:` or `upstream:` key, `docker://`, or
-   the word `docker` or `podman`: only the tag or digest changes (the same
-   image name, the same number of references, the rest of the line the
-   same); a changed tag must be a version, a digest is 64 lowercase hex and
-   a reference that had a digest keeps one.
+2. `<key>: <value>`: the key is the same and is a pin key. A hash key (one
+   of its `-`/`_`/`.` parts is sha, sha1, sha256, sha384, sha512, digest,
+   checksum or hash) takes only a hex value (7 to 128 lowercase hex
+   characters, optionally `sha256:`) of the same form and length as the old
+   hex value. A version key (a part is version or tag) takes only a version
+   (`1.2.3`, `v1.62.0`, `1.25.x`, `3.19-alpine`) over an old version; `0`,
+   `1`, `true` and `false` are never versions here (switches). The same
+   comment rule applies.
+3. An image reference `[<registry>[:<port>]/]<name>:<tag>`,
+   `...@sha256:<digest>` or both, only at an image position: the value of an
+   `image:`, `container:` or `upstream:` key or of `uses: docker://`, the
+   image argument of `docker|podman run|create|pull` (the first argument
+   that is not an option or an option's value), or the `--from` value of
+   `docker|podman build`. Only the tag or digest changes (the same image
+   name and registry, the rest of the line the same); a changed tag must be
+   a version, a digest is 64 lowercase hex and a reference that had a
+   digest keeps one. An option value (`--user app:0`, `-p 80:80`,
+   `--add-host`), a registry port or a URL is never an image position.
 
 Anything else fails: an added or removed line with no pair, a changed
 action or image name, a `run:`, `env:`, `with:` or `if:` change, a value
@@ -76,16 +88,22 @@ MAX_BLOB_BYTES = 1024 * 1024
 MAX_REPORTED = 20
 REGULAR_MODES = ("100644", "100755")
 
-_VERSION = r"v?\d+(?:\.(?:\d+|x))*(?:[-+][0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)*"
+_VERSION = r"v?[0-9]+(?:\.(?:[0-9]+|x))*(?:[-+][0-9A-Za-z]+(?:\.[0-9A-Za-z]+)*)*"
 _VERSION_RE = re.compile(rf"^{_VERSION}$")
 _HEX_RE = re.compile(r"^(?:sha256:)?[0-9a-f]{7,128}$")
 _FULL_SHA_RE = re.compile(r"^[0-9a-f]{40}$")
 _DIGEST_RE = re.compile(r"^[0-9a-f]{64}$")
 _COMMENT_PIN_RE = re.compile(rf"^[ \t]*{_VERSION}[ \t]*$")
+#: A version that orders: `v4`, `4.2.2` (ASCII digits and dots only).
+_ORDERED_RE = re.compile(r"^v?([0-9]+(?:\.[0-9]+)*)$")
+#: Values that are switches, never versions, for a version key.
+_NOT_VERSIONS = frozenset(("0", "1", "true", "false"))
 _TOKEN_RE = re.compile(r"^[A-Za-z0-9._+:/-]+$")
 
-PIN_KEY_PARTS = frozenset(("version", "sha", "sha1", "sha256", "sha384", "sha512",
-                           "digest", "checksum", "hash", "tag"))
+HASH_KEY_PARTS = frozenset(("sha", "sha1", "sha256", "sha384", "sha512",
+                            "digest", "checksum", "hash"))
+VERSION_KEY_PARTS = frozenset(("version", "tag"))
+PIN_KEY_PARTS = HASH_KEY_PARTS | VERSION_KEY_PARTS
 
 _LEAD = r"(?P<lead>[ \t]*(?:-[ \t]+)?)"
 _TAIL = r"(?P<tail>(?P<csp>[ \t]+)#(?P<comment>.*)|[ \t]*)"
@@ -96,17 +114,29 @@ _USES_RE = re.compile(
 _KV_RE = re.compile(
     rf"^{_LEAD}(?P<key>[A-Za-z_][A-Za-z0-9_.-]*):(?P<sp>[ \t]+)(?P<q>[\"']?)"
     rf"(?P<val>[^\s\"'#]+)(?P=q){_TAIL}$")
-_IMG_RE = re.compile(
-    r"(?<![A-Za-z0-9_.:@-])"
-    r"(?P<name>[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*)"
+#: One whole image reference: an optional registry (with an optional port),
+#: the path, then a tag, a digest or both.
+_IMG_REF_RE = re.compile(
+    r"^(?P<name>(?:[a-z0-9][a-z0-9.-]*(?::[0-9]{1,5})?/)?"
+    r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*)"
     r"(?P<pin>:[A-Za-z0-9_][A-Za-z0-9_.-]{0,127}(?:@sha256:[0-9a-f]{64})?"
-    r"|@sha256:[0-9a-f]{64})"
-    r"(?![A-Za-z0-9_.:@-])")
-_IMG_CONTEXT_RE = re.compile(
-    r"(?:^|[\s\"'-])(?:image|container|upstream):|docker://|\b(?:docker|podman)\b")
+    r"|@sha256:[0-9a-f]{64})$")
+#: An image key line: the value is the image position.
+_IMG_KEY_RE = re.compile(
+    rf"^{_LEAD}(?:(?:image|container|upstream):(?P<sp>[ \t]+)(?P<q>[\"']?)"
+    r"|uses:[ \t]+(?P<q2>[\"']?)docker://)"
+    rf"(?P<ref>[^\s\"'#]+)(?:(?P=q)|(?P=q2)){_TAIL}$")
+#: A container command; its arguments end at a shell separator.
+_IMG_CMD_RE = re.compile(r"(?:^|(?<=[\s;&|(]))(?:docker|podman)[ \t]+(?P<sub>run|create|pull|build)(?=[ \t]|$)")
+_SHELL_END = frozenset((";", "&&", "||", "|", "&", ")"))
+#: Options of run/create/pull that take no value (any other option without
+#: `=` takes the next argument as its value).
+_FLAG_OPTS = frozenset(("--rm", "-d", "--detach", "-i", "--interactive", "-t", "--tty",
+                        "-it", "-ti", "--init", "-q", "--quiet", "-a", "--all-tags",
+                        "--read-only", "--privileged", "-P", "--publish-all"))
 _REPO_PART_RE = re.compile(r"^[A-Za-z0-9_.-]+$")
 _TAG_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._+-]*$")
-_HUNK_RE = re.compile(r"^@@ -(\d+)(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?$")
+_HUNK_RE = re.compile(r"^@@ -([0-9]+)(?:,([0-9]+))? \+([0-9]+)(?:,([0-9]+))? @@(?: .*)?$")
 
 
 class Unreadable(Exception):
@@ -124,12 +154,28 @@ def is_version(v):
     return bool(_VERSION_RE.match(v))
 
 
-def is_pin_value(v):
-    return is_version(v) or bool(_HEX_RE.match(v))
+def version_key(v):
+    """The order key of a plain version (`v4` -> (4,), `4.2.2` -> (4, 2, 2)),
+    or None when `v` is not one."""
+    m = _ORDERED_RE.match(v or "")
+    return tuple(int(x) for x in m.group(1).split(".")) if m else None
+
+
+def _not_lower(old, new):
+    """True when both are plain versions and `new` is not lower (`v4` is 4.0.0)."""
+    a, b = version_key(old), version_key(new)
+    if a is None or b is None:
+        return False
+    n = max(len(a), len(b))
+    return b + (0,) * (n - len(b)) >= a + (0,) * (n - len(a))
+
+
+def _key_parts(key):
+    return {part for part in re.split(r"[-_.]", key.lower()) if part}
 
 
 def is_pin_key(key):
-    return any(part in PIN_KEY_PARTS for part in re.split(r"[-_.]", key.lower()) if part)
+    return bool(_key_parts(key) & PIN_KEY_PARTS)
 
 
 def _comment_ok(old, new):
@@ -160,6 +206,19 @@ def _uses(old, new):
         return True, "the new ref is not a full commit SHA or a version tag"
     if not _comment_ok(a, b):
         return True, "the trailing comment changes and is not a bare version"
+    old_sha, new_sha = bool(_FULL_SHA_RE.match(a.group("ref"))), bool(_FULL_SHA_RE.match(ref))
+    if old_sha and not new_sha:
+        return True, "a SHA pin may change only to another SHA pin, not to a tag"
+    new_comment = (b.group("comment") or "").strip()
+    if new_sha and not new_comment:
+        return True, "a SHA pin needs a trailing `# <version>` comment"
+    old_v = (a.group("comment") or "").strip() if old_sha else a.group("ref")
+    new_v = new_comment if new_sha else ref
+    if version_key(old_v) is None or version_key(new_v) is None:
+        return True, (f"the versions are not comparable ({old_v or 'none'} -> {new_v}): "
+                      "each side needs a plain version")
+    if not _not_lower(old_v, new_v):
+        return True, f"the new version {new_v} is lower than {old_v}"
     return True, None
 
 
@@ -174,30 +233,77 @@ def _kv(old, new):
         return False, None
     if not is_pin_key(key):
         return True, f"`{key}` is not a version, checksum or digest key"
-    if not _TOKEN_RE.match(a.group("val")):
+    old_v, new_v = a.group("val"), b.group("val")
+    if not _TOKEN_RE.match(old_v):
         return True, f"the old `{key}` value is not a plain token"
-    if not is_pin_value(b.group("val")):
-        return True, f"the new `{key}` value is not a version or hex digest"
+    if _key_parts(key) & HASH_KEY_PARTS:
+        if not _HEX_RE.match(old_v):
+            return True, f"the old `{key}` value is not hex"
+        if not (_HEX_RE.match(new_v) and len(new_v) == len(old_v)
+                and new_v.startswith("sha256:") == old_v.startswith("sha256:")):
+            return True, f"the new `{key}` value is not hex of the same form and same length as the old"
+    else:
+        if old_v in _NOT_VERSIONS or not is_version(old_v):
+            return True, f"the old `{key}` value is not a version"
+        if new_v in _NOT_VERSIONS or not is_version(new_v):
+            return True, f"the new `{key}` value is not a version"
     if not _comment_ok(a, b):
         return True, "the trailing comment changes and is not a bare version"
     return True, None
 
 
-def _img_skeleton(line):
-    pins = []
+def _image_positions(line):
+    """[(start, end)] of the image references at an image position of the
+    line (module docstring, rule 3)."""
+    m = _IMG_KEY_RE.match(line)
+    if m:
+        return [m.span("ref")] if _IMG_REF_RE.match(m.group("ref")) else []
+    spans = []
+    for c in _IMG_CMD_RE.finditer(line):
+        args = []
+        for t in re.finditer(r"\S+", line[c.end():]):
+            if t.group() in _SHELL_END:
+                break
+            args.append((t.group(), c.end() + t.start(), c.end() + t.end()))
+        if c.group("sub") == "build":
+            for i, (tok, s, e) in enumerate(args):
+                if tok.startswith("--from="):
+                    spans.append((s + len("--from="), e))
+                elif tok == "--from" and i + 1 < len(args):
+                    spans.append(args[i + 1][1:])
+            continue
+        i = 0
+        while i < len(args):
+            tok = args[i][0]
+            if tok == "--":
+                i += 1
+                break
+            if not tok.startswith("-"):
+                break
+            i += 1 if ("=" in tok or tok in _FLAG_OPTS) else 2
+        if i < len(args):
+            spans.append(args[i][1:])
+    return [(s, e) for s, e in spans if _IMG_REF_RE.match(line[s:e])]
 
-    def sub(m):
-        pins.append((m.group("name"), m.group("pin")))
-        return m.group("name") + "\0"
-    return _IMG_RE.sub(sub, line), pins
+
+def _img_skeleton(line):
+    """The line with the pin of each image reference at an image position
+    replaced by NUL, and the [(name, pin)] taken out."""
+    pins, out, pos = [], [], 0
+    for s, e in sorted(set(_image_positions(line))):
+        r = _IMG_REF_RE.match(line[s:e])
+        cut = s + len(r.group("name"))
+        out.append(line[pos:cut] + "\0")
+        pins.append((r.group("name"), r.group("pin")))
+        pos = e
+    out.append(line[pos:])
+    return "".join(out), pins
 
 
 def _image(old, new):
     so, po = _img_skeleton(old)
     sn, pn = _img_skeleton(new)
     if not po or so != sn or len(po) != len(pn):
-        return False, None
-    if not _IMG_CONTEXT_RE.search(so.replace("\0", "")):
         return False, None
     for (_name, a), (_n2, b) in zip(po, pn):
         if a == b:

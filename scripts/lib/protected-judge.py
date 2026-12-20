@@ -128,6 +128,8 @@ GATE_FILES = (
     "scripts/fsm/snapshot.py",                      # PROTECTED_GLOBS: what is protected
     "scripts/fsm/workflow_pins.py",                 # CI files change only on pin lines
     "scripts/fsm/adapters.py",                      # GhCLI.api_json: verifies uses: refs
+    "scripts/fsm/gitops.py",                        # the blobs and the diff the pin check reads
+    "scripts/fsm/supervisor.py",                    # runs the story-run snapshot and its checks
     "scripts/po-cycle-preflight.py",                # extract_section: the hashed section
     "scripts/pipeline-helper.sh",                   # the verbs
 )
@@ -135,14 +137,21 @@ GATE_FILES = (
 #: Paths (fnmatch patterns; `*` matches `/` too) that the judge may never
 #: approve: a section that lists one is rejected before any judge starts.
 #: Canon 2026-12-20 (the pipeline never waits for the founder's button): any
-#: protected path except the gate files and `.claude/settings*.json`. A CI
-#: path (`workflow_pins.is_ci_path`) is judged only for a pin bump
-#: (`workflow_precheck`), and the FSM snapshot lets an owner run change only
-#: its pin lines (`fsm/workflow_pins.py`). `approve-protected` stays the
-#: person's override.
+#: protected path except the gate files, `.claude/settings*.json`, the
+#: Dependabot configuration and the CodeQL configuration (founder-only,
+#: built in an interactive session; the CodeQL extension pack under
+#: `.github/codeql/extensions/`, where false-positive fixes go, stays
+#: judgeable). A CI path (`workflow_pins.is_ci_path`) is judged only for a
+#: pin bump (`workflow_precheck`), and the FSM snapshot lets an owner run
+#: change only its pin lines (`fsm/workflow_pins.py`). `approve-protected`
+#: stays the person's override.
 NEVER_APPROVE = GATE_FILES + tuple(".claude/tooling/" + p for p in GATE_FILES) + (
     ".claude/settings.json",
     ".claude/settings.local.json",
+    ".github/dependabot.yml",
+    ".github/dependabot.yaml",
+    ".github/codeql/codeql-config.yml",
+    ".github/codeql/codeql-config.yaml",
 )
 
 #: The fixed reason a `## Protected Paths` item for a CI path must carry,
@@ -317,8 +326,10 @@ def check_body(body):
 
 def workflow_precheck(body, paths):
     """A section that lists a CI path (`workflow_pins.is_ci_path`) is judged
-    only when each such item's reason is exactly PIN_ONLY_STATEMENT (the
-    pin-only statement and the fence, inside the hashed section). Raises
+    only when every line of the section that names that path (a path listed
+    twice counts twice, in any form) is an item whose reason is exactly
+    PIN_ONLY_STATEMENT (the pin-only statement and the fence, inside the
+    hashed section). Raises
     Rejected. Deterministic: it runs before any judge session and claims no
     hash."""
     workflows = [p for p in paths if workflow_pins.is_ci_path(p)]
@@ -327,12 +338,15 @@ def workflow_precheck(body, paths):
     pf = outputs._preflight()
     text = body.replace("\r\n", "\n").replace("\r", "\n")
     section = pf.extract_section(text, outputs.PROTECTED_SECTION) or ""
-    reasons = {}
+    ok, bad = set(), set()
     for line in section.split("\n"):
         m = _ITEM_REASON.match(line)
-        if m:
-            reasons.setdefault(m.group(1), (m.group(2) or "").strip())
-    missing = [p for p in workflows if reasons.get(p) != PIN_ONLY_STATEMENT]
+        fixed = bool(m) and (m.group(2) or "").strip() == PIN_ONLY_STATEMENT
+        for p in workflows:
+            # every line that names the path, in any form, is an item for it
+            if p in line:
+                (ok if fixed and m.group(1) == p else bad).add(p)
+    missing = [p for p in workflows if p in bad or p not in ok]
     if missing:
         raise Rejected("a CI path is judged only for a pin bump: the item for "
                        + ", ".join(safe(p) for p in missing)

@@ -57,10 +57,12 @@ here they are all called workflow files: `.github/workflows/` (workflows),
 `.github/actions/` (composite actions), `.github/scripts/` (scripts that
 workflow steps run) and `.github/ci-images.yml` (the CI image list). An
 owner run may change a workflow file only on its pin lines: a `uses:` ref
-(verified as a tag of the same action repository), an image tag or
-digest, or a version or checksum value. Every other change to these files
-is built in an interactive session with the founder, never by an owner
-run.
+(verified as a tag of the same action repository; a SHA stays a SHA and
+the version never goes down), an image tag or digest, or a version or
+checksum value. Every other change to these files is built in an
+interactive session with the founder, never by an owner run. The
+Dependabot and CodeQL configurations never reach you: the host rejects
+them first.
 
 Approve a workflow path only when all of these are also true:
 
@@ -71,8 +73,9 @@ Approve a workflow path only when all of these are also true:
    an action or image name is not a pin bump: reject it.
 5. The file exists in its `base-<k>.txt` (not `ABSENT ON <branch>`).
 
-The host checked one fixed form before it started you. The item of each
-workflow path in `## Protected Paths` reads (with the path in backticks):
+The host checked one fixed form before it started you. Every item of a
+workflow path in `## Protected Paths` reads (with the path in backticks;
+a second item for the path in another form was rejected):
 
 ```
 - <path> -- pin-only: version, SHA, digest or checksum pins; every other line of these workflow files is out of scope
