@@ -390,6 +390,26 @@ test_validator_scrubs_env_and_runs_target() {
     assert_equals "$(cat "$V_DIR/workspace/file.txt")" "candidate" "workspace holds the candidate tree"
 }
 
+test_validator_skip_go_race() {
+    local v rc env
+    setup_validator v-skip 0
+    rc=0
+    (cd "$WORK" && CFGMS_VALIDATOR_SKIP_GO_RACE=1 PATH="/usr/bin:/bin" "$V_EP" >/dev/null 2>&1) || rc=$?
+    assert_equals "$rc" "0" "skip go race: exit code is make's (0)"
+    assert_contains "$(cat "$V_DIR/make.env" 2>/dev/null)" "CFGMS_VALIDATOR_SKIP_GO_RACE=1" \
+        "the launcher's CFGMS_VALIDATOR_SKIP_GO_RACE=1 reaches make"
+    for v in '' 0 yes ' 1' '1;id' '$(id)' 11; do
+        setup_validator "v-skip-$RANDOM" 0
+        rc=0
+        (cd "$WORK" && CFGMS_VALIDATOR_SKIP_GO_RACE="$v" PATH="/usr/bin:/bin" "$V_EP" >/dev/null 2>&1) || rc=$?
+        assert_equals "$rc" "0" "skip go race $(printf '%q' "$v"): exit code is make's (0)"
+        env=$(cat "$V_DIR/make.env" 2>/dev/null || echo MISSING)
+        assert_not_contains "$env" "MISSING" "skip go race $(printf '%q' "$v"): fake make ran"
+        assert_not_contains "$env" "CFGMS_VALIDATOR_SKIP_GO_RACE" \
+            "skip go race $(printf '%q' "$v"): any value but 1 never reaches make"
+    done
+}
+
 test_validator_base_branch() {
     setup_validator v-main 0
     local rc=0
@@ -663,6 +683,7 @@ run_test "B3 — template path and effort guards" test_prompt_template_and_effor
 run_test "C1 — no git/GitHub writes in either entrypoint" test_entrypoints_have_no_git_or_github_writes
 run_test "D1 — validator scrubs env, copies candidate, runs the target" test_validator_scrubs_env_and_runs_target
 run_test "D1b — validator passes the validated base branch to make" test_validator_base_branch
+run_test "D1d — validator passes only CFGMS_VALIDATOR_SKIP_GO_RACE=1 to make" test_validator_skip_go_race
 run_test "D1c — validator derives api.test shards from the cgroup limits" test_validator_api_test_shards
 run_test "D2 — validator exit code is make's" test_validator_propagates_failure
 run_test "D3 — validator fails closed" test_validator_fails_closed

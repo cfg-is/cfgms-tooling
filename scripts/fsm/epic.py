@@ -155,6 +155,9 @@ class TokenUnreadable(Exception):
         super().__init__(why)
         self.why = why
 VALIDATE_LOG_LINES = 200
+#: First line of validate.log when a slice is REJECTED because an OOM kill or
+#: a Go test timeout came back on the validator's free retry of the same head.
+REPEATED_KILL_NOTE = "OOM/timeout repeated on the same head; likely the candidate"
 #: Files in canon and memory smaller than this are not compared with the
 #: candidate: an empty file or a one-line file is equal to many public files.
 PRIVATE_MIN_BYTES = 64
@@ -1395,10 +1398,15 @@ class EpicSupervisor(sup.Supervisor):
         for sub_ in ("go-build", "tmp"):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
+        # A slice whose every changed path (base -> tree) is on the non-Go
+        # allowlist skips the Go race groups here; the merge queue still runs
+        # every group. A diff that cannot be read runs them.
+        skip_go_race = validator.skip_go_race(self.repo, base, tree)
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
                                      vdir / "repo", cache_dir, image or validator.IMAGE,
                                      base_branch=self.params["base_branch"],
-                                     shared_cache=validator.shared_cache(image))
+                                     shared_cache=validator.shared_cache(image),
+                                     skip_go_race=skip_go_race)
         log_path = self.run.p("logs", f"validate-{seq}.log")
         timeout = int(self.params.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN))
         job = {"slice": n, "round": rnd, "base": base, "tree": tree, "develop": develop,
@@ -1416,7 +1424,7 @@ class EpicSupervisor(sup.Supervisor):
 
         job["thread"] = threading.Thread(target=work, name="fsm-validate", daemon=True)
         self.run.append("validate_start", slice=n, round=rnd, validate_seq=seq, validator=name,
-                        base=base, tree=tree, develop=develop)
+                        base=base, tree=tree, develop=develop, skip_go_race=skip_go_race)
         self._val = job
         job["thread"].start()
         return True
@@ -1438,10 +1446,17 @@ class EpicSupervisor(sup.Supervisor):
         import shutil
         shutil.rmtree(v["vdir"] / "repo", ignore_errors=True)
         current = (not v.get("cancelled")) and self._still(v)
+        kind = res.get("infra_kind", "")
+        # A second OOM kill or Go test timeout on the same head (slice,
+        # round, base, tree) is most likely the candidate's (a leak, a
+        # deadlock): it goes back to the owner instead of ending the run.
+        repeated = (current and res["verdict"] == "infra_error" and kind == "killed"
+                    and self._killed_before(n, rnd, v["base"], v["tree"]))
         self.run.append("validate", slice=n, round=rnd, verdict=res["verdict"],
-                        exit_code=res["exit_code"], validator=v["name"], validate_seq=v["seq"],
-                        tree=v["tree"], base=v["base"], timed_out=res["timed_out"],
-                        duration_seconds=res["duration_seconds"], discarded=not current)
+                        infra_kind=kind, exit_code=res["exit_code"], validator=v["name"],
+                        validate_seq=v["seq"], tree=v["tree"], base=v["base"],
+                        timed_out=res["timed_out"], duration_seconds=res["duration_seconds"],
+                        discarded=not current, repeated_kill=repeated)
         if not current:
             return
         if res["verdict"] == "pass":
@@ -1450,15 +1465,29 @@ class EpicSupervisor(sup.Supervisor):
             validator.ValidationCache(self.run.p("validate", "cache.json")).record_pass(
                 v["base"], v["develop"], v["tree"], rec, v.get("image", ""))
             self._validated(n, rnd, v["base"], v["tree"], rec)
-        elif res["verdict"] == "fail":
+        elif res["verdict"] == "fail" or repeated:
             tail = "\n".join(res["log_tail"].splitlines()[-VALIDATE_LOG_LINES:])
+            note = (f"{REPEATED_KILL_NOTE}: the validator ran this head twice and a process "
+                    "was killed (out of memory) or a Go test timed out both times, with no "
+                    "--- FAIL line. Look for a leak or a hang in the change.\n\n"
+                    if repeated else "")
             safefs.write_file(self.slice_dir(n), "validate.log",
-                              f"round {rnd}: `make test-agent-complete` exited "
+                              f"{note}round {rnd}: `make test-agent-complete` exited "
                               f"{res['exit_code']}. Log tail:\n\n{tail}\n", mode=0o644)
-            self.stake(n, "fail", info={"exit_code": res["exit_code"]})
+            self.stake(n, "fail", info={"exit_code": res["exit_code"], "repeated_kill": repeated})
         else:
             self.stake(n, "infra_error", info={"exit_code": res["exit_code"],
                                                "timed_out": res["timed_out"]})
+
+    def _killed_before(self, n, rnd, base, tree):
+        """True when an earlier validator run of this slice, round, base and
+        tree was an infra_error of kind "killed" (read from the run's
+        records, so a supervisor restart keeps it)."""
+        return any(r.get("type") == "validate" and r.get("slice") == n and r.get("round") == rnd
+                   and r.get("base") == base and r.get("tree") == tree
+                   and r.get("verdict") == "infra_error" and r.get("infra_kind") == "killed"
+                   and not r.get("discarded")
+                   for r in self.run.records())
 
     def _still(self, v):
         self._val = v
