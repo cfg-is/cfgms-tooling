@@ -170,7 +170,13 @@ class TestEpicRun(EpicRunCase):
         self.assertIn("FAIL: marker in src/hello.go", log)
         head = self.f.remote_head("feature/epic-900-slice-1")
         self.assertIn("repaired", self.f.remote_show(head, "src/hello.go"))
-        self.assertNotIn("FAIL_VALIDATION", self.f.remote_all_text())   # round 1 was never pushed
+        # round 1 was never pushed to the slice or the base branch; only the
+        # owner's work-in-progress branch (push_wip) keeps the unvalidated tree
+        published = git(self.f.remote, "log", "-p", "--format=%B", "refs/heads/develop",
+                        "refs/heads/feature/epic-900-slice-1")
+        self.assertNotIn("FAIL_VALIDATION", published)
+        self.assertIn("FAIL_VALIDATION", git(self.f.remote, "log", "-p", "--format=%B",
+                                             "refs/heads/feature/epic-900-wip"))
         self.assertEqual(self.status(1)["round"], 2)
         self.assertEqual(len(self.f.gh()["prs"]), 1)
 

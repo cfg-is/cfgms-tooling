@@ -41,8 +41,13 @@ answered "submit again". A turn that was open is run again with the same
 events (at least once, never zero times); the turn script's lock makes that
 wait while the old process still runs.
 
+Work in progress: at the end of each owner turn, and when the run ends
+FAILED, the workspace is snapshot and pushed to feature/epic-<N>-wip, never
+forced (push_wip). A later run of the epic is told where it is
+(deliver_wip_note). No pull request is opened for it.
+
 Not in this module: the owner's read-only GitHub token, ledger and board
-records, and the WIP draft of a failed run's unpublished work.
+records.
 """
 
 import hashlib
@@ -183,6 +188,40 @@ STOPPED_BY_ORC = "stopped_by_orc"
 
 def slice_branch(epic, number):
     return f"feature/epic-{int(epic)}-slice-{int(number)}"
+
+
+def wip_branch(epic):
+    """The branch on GitHub that keeps the owner's work in progress
+    (push_wip). No pull request is opened for it; no workflow of cfgms runs
+    on a push to it (their push triggers name develop, main or tags only)."""
+    return f"feature/epic-{int(epic)}-wip"
+
+
+#: The first words of the owner event that names an earlier run's work in
+#: progress (deliver_wip_note); a PREPARE that runs again queues no second one.
+WIP_EVENT_PREFIX = "Work in progress of an earlier run of this epic"
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def wip_blocking(violations):
+    """The snapshot violations that stop a WIP push. A file that the
+    snapshot left out (over the size cap, a special file, a nested
+    repository) is not in the tree, so it does not stop it; every other
+    violation is a path that must never reach GitHub unchecked (a protected
+    path such as a workflow file, a credential-like name, a link that leaves
+    the repository, the changed-bytes cap)."""
+    return [v for v in violations
+            if not v.reason.endswith("(left out)") and not v.reason.startswith("nested git")]
+
+
+def wip_event_text(branch, sha):
+    """The owner event for an earlier run's WIP commit. Every part is the
+    supervisor's own: a fixed branch name and a checked commit id."""
+    return (f"{WIP_EVENT_PREFIX} is on GitHub: branch {branch}, commit {sha[:12]}. This "
+            f"/workspace is a fresh clone and does not have it. Run `git fetch origin {branch}` "
+            f"and take what still applies (`git diff HEAD FETCH_HEAD`, `git checkout FETCH_HEAD -- "
+            f"<path>`) before you build it again. The supervisor pushes your workspace to that "
+            f"branch at the end of each turn.")
 
 
 #: Parts of git's error text (LC_ALL=C, lower case) for a gate fetch that
@@ -841,10 +880,12 @@ class EpicSupervisor(sup.Supervisor):
                                        develop, p["branch"], publish.PUBLIC_URL,
                                        populate=self.tooling_populate(develop),
                                        base_branch=p["base_branch"])
+        x["workspace_develop"] = develop
         safefs.fresh_dir(self.run.out_dir)
         cdir = self.run.context_dir
         safefs.write_file(cdir, "spec.md", f"# {title}\n\n{body}\n")
         self.deliver_retry_note(cdir)
+        self.deliver_wip_note()
         safefs.write_file(cdir, "session.json", json.dumps({
             "run_id": self.run.run_id, "mode": "epic", "kind": "owner", "epic": self.epic,
             "protected_paths": x["allowlist"],
@@ -912,6 +953,27 @@ class EpicSupervisor(sup.Supervisor):
             return
         self.olog.push(retry_rule.owner_event_text(rec, note_text))
         self.run.append("note", retry_delivered=rec["kind"], retry_note=bool(note_text))
+
+    def deliver_wip_note(self):
+        """An earlier run of this epic left work in progress on GitHub
+        (wip_branch, push_wip): one owner event in the first turn says where
+        it is. The new workspace is a fresh clone of the base branch, and the
+        owner, not the supervisor, decides what of it still applies. A branch
+        that cannot be read is a note; the run goes on. A PREPARE that runs
+        again queues no second event."""
+        if any(e["text"].startswith(WIP_EVENT_PREFIX) for e in self.olog.events):
+            return
+        branch = wip_branch(self.epic)
+        try:
+            sha = self.remote.ls_remote(f"refs/heads/{branch}") or ""
+        except (gitops.GitError, subprocess.TimeoutExpired) as exc:
+            self.run.append("note", wip_push={"result": "not_read", "why": "prepare",
+                                              "error": str(exc)[:300]})
+            return
+        if not _COMMIT_RE.fullmatch(sha):
+            return
+        self.olog.push(wip_event_text(branch, sha))
+        self.run.append("note", wip_found={"branch": branch, "sha": sha})
 
     def turn_timeout(self):
         return int(self.params.get("turn_timeout_min", owner_session.DEFAULT_TURN_TIMEOUT_MIN))
@@ -2199,6 +2261,107 @@ class EpicSupervisor(sup.Supervisor):
         self.log(f"owner turn {t['turn']} ended: exit={res['exit_code']} "
                  f"seconds={res['duration_seconds']} submits={t['submits']}"
                  f"{' ' + res['error'] if res['error'] else ''}")
+        self.push_wip(f"turn {t['turn']}")
+
+    # --- work in progress ------------------------------------------------------------------
+    def push_wip(self, why):
+        """Push the owner's workspace to wip_branch(epic) on GitHub, so that
+        a run that crashes, fails or is stopped loses nothing the owner did:
+        a later run starts from a fresh clone (snapshot.materialize_workspace)
+        and is told where the branch is (deliver_wip_note).
+
+        The workspace's own .git is never read (gitops: the agent's git
+        directory is not trusted). What is pushed is a snapshot of its files,
+        as a submit takes it: committed and uncommitted changes alike, one
+        supervisor commit per turn. The snapshot passes the checks of a
+        submit first (snapshot filters, the secret scan, the private-text
+        rule); a workspace that fails one is not pushed, and the note says
+        which. The parent is the branch's head on GitHub (fetched when this
+        run does not have it), else the base-branch commit: every push is a
+        fast-forward. It is a plain push, never forced: a branch that someone
+        else moved in between rejects it, and that is a note, not an error
+        of the run. Never raises."""
+        if self.lease_lost or not self.x.get("workspace_develop"):
+            return
+        try:
+            result = self._push_wip(wip_branch(self.epic))
+        except sup.Interrupted:
+            raise
+        except Exception as exc:
+            result = {"result": "error", "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        result["why"] = why
+        try:
+            self.run.append("note", wip_push=result)
+        except OSError:
+            pass
+        if result["result"] in ("pushed", "push_failed", "refused", "error"):
+            self.log(f"work in progress ({why}): {result['result']}"
+                     f"{' ' + result['sha'][:12] if result.get('sha') else ''}"
+                     f"{' ' + result['error'] if result.get('error') else ''}")
+
+    def _push_wip(self, branch):
+        if not Path(self.run.workspace).is_dir():
+            return {"result": "no_workspace"}
+        # The base the snapshot is measured against: the base-branch tip the
+        # run knows now, else the one the workspace was made from. A workspace
+        # on an older tip shows the newer base commits as its own changes,
+        # and they can touch protected paths.
+        bases = []
+        for c in (self.x.get("develop"), self.x.get("workspace_develop")):
+            if c and c not in bases:
+                bases.append(c)
+        snap = base = None
+        for c in bases:
+            try:
+                snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace,
+                                         self.repo.tree_of(c),
+                                         allowlist=self.x.get("allowlist", []),
+                                         extra_protected=self.x.get("gate_scripts", []),
+                                         protected_reason=PROTECTED_REASON)
+            except snapshot.SnapshotTooLarge as exc:
+                return {"result": "refused", "error": str(exc)[:300]}
+            base = c
+            if not wip_blocking(snap.violations):
+                break
+        blocking = wip_blocking(snap.violations)
+        if blocking:
+            return {"result": "refused", "violations": [v.path for v in blocking][:20]}
+        if not snap.entries:
+            return {"result": "no_change"}
+        base_tree = self.repo.tree_of(base)
+        findings = self.scanner().scan_candidate(self.repo, base_tree, snap.tree, snap.entries,
+                                                 scan_dir=self.run.p("scan"))
+        if findings:
+            return {"result": "refused", "secrets": len(findings)}
+        private = self.private_text()
+        copies = [e.path for e in snap.entries
+                  if e.status != "D" and e.new_mode != "160000"
+                  and self.blob_is_private(private, e.new_sha)]
+        if copies:
+            return {"result": "refused", "private": copies[:20]}
+        current = self.remote.ls_remote(f"refs/heads/{branch}") or ""
+        parent = base
+        if current:
+            if not _COMMIT_RE.fullmatch(current):
+                return {"result": "error", "error": "the branch head is not a commit id"}
+            if not self.repo.has_object(current):
+                self.remote.fetch(f"+refs/heads/{branch}:refs/fsm/wip", timeout=600)
+            if self.repo.rev(current) != current:
+                return {"result": "error", "error": "the branch head was not fetched"}
+            if self.repo.tree_of(current) == snap.tree:
+                return {"result": "unchanged", "sha": current}
+            parent = current
+        msg = (f"WIP: epic {int(self.epic)} owner work in progress\n\n"
+               f"The owner's workspace at the end of an owner turn, as the supervisor\n"
+               f"snapshot it. Not validated; not for merge.\n\n"
+               f"FSM-Run: {self.run.run_id}\n")
+        sha = self.repo.commit_tree(snap.tree, [parent], msg, ident=publish.AGENT_IDENT)
+        try:
+            self.remote.push(sha, branch, None)
+        except gitops.GitError as exc:
+            return {"result": "push_failed", "sha": sha, "parent": parent,
+                    "error": str(exc)[:300]}
+        return {"result": "pushed", "sha": sha, "parent": parent, "files": len(snap.entries)}
 
     def stop_requested(self):
         """True when orc asked to end this run (`po-act.sh stop-run`,
@@ -2351,6 +2514,9 @@ class EpicSupervisor(sup.Supervisor):
         self.log(f"Epic #{self.epic}: the owner is done. Merged slices: {merged}")
 
     def fin_failed(self):
+        # the last turn may have been cut off (a stop request, a host error)
+        # before collect_turn pushed it
+        self.push_wip("run end")
         self._keep_claim("blocked.md")
         self.file_followups()
         self.log(f"Epic #{self.epic} run failed ({self.x.get('final_reason', 'failed')}). "
