@@ -4124,6 +4124,7 @@ case "$cmd" in
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
       -e "CFGMS_AUTONOMOUS=true" \
+      -e "CLAUDE_CODE_SUBAGENT_MODEL=sonnet" \
       -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       --cap-add NET_ADMIN \
       --entrypoint /bin/bash \

@@ -34,6 +34,9 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from helper_reason import parse_reason  # noqa: E402
+
 # Multipliers applied to a model's base *input* rate. CACHE_READ_MULT is the
 # default; a model may override it with "cache_read" in pricing.json.
 CACHE_READ_MULT = 0.1
@@ -633,6 +636,9 @@ def extract_agent_spawns(path: Path) -> list[dict[str, Any]]:
                         "tool": block.get("name"),
                         "role": tool_input.get("subagent_type") or tool_input.get("skill"),
                         "description": tool_input.get("description") or tool_input.get("args"),
+                        # Never the prompt text: only the parsed Opus reason.
+                        "requested_model": tool_input.get("model"),
+                        "reason": parse_reason(tool_input.get("prompt")),
                     }
                 # A tool_result row identifies WHICH pending spawn it answers.
                 for block in content:
@@ -654,6 +660,52 @@ def extract_agent_spawns(path: Path) -> list[dict[str, Any]]:
                     spawns.append(spawn)
 
     return spawns
+
+
+def _family(model: Any) -> str:
+    low = str(model or "").lower()
+    for fam in ("opus", "sonnet", "haiku"):
+        if fam in low:
+            return fam
+    return "unknown"
+
+
+def helper_report(roots: list[Path], since: datetime | None) -> dict[str, Any]:
+    """Helpers (Agent spawns) per model family, and the redo rate.
+
+    Read from the transcripts; no separate log. The model is the one the result
+    resolved to, else the one requested. Redo rate = Opus helpers whose brief
+    carries `opus-after:` divided by Sonnet helpers.
+    """
+    per_model: dict[str, int] = defaultdict(int)
+    per_class: dict[str, int] = defaultdict(int)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*.jsonl")):
+            try:
+                spawns = extract_agent_spawns(path)
+            except OSError:
+                continue
+            for sp in spawns:
+                if sp.get("tool") not in ("Agent", "Task"):
+                    continue
+                ts = _parse_time(sp.get("ts"))
+                if since is not None and (ts is None or ts < since):
+                    continue
+                fam = _family(sp.get("model") or sp.get("requested_model"))
+                per_model[fam] += 1
+                reason = sp.get("reason")
+                if fam == "opus":
+                    per_class[reason[0] if reason and reason[0] in ("class", "after") else "no-reason"] += 1
+    sonnet = per_model.get("sonnet", 0)
+    redo = per_class.get("after", 0)
+    return {
+        "helpers_per_model": dict(per_model),
+        "opus_by_reason": dict(per_class),
+        "sonnet_redos": redo,
+        "redo_rate": round(redo / sonnet, 3) if sonnet else None,
+    }
 
 
 def _find_session_transcript(session: str, roots: list[Path]) -> Path | None:
@@ -1336,6 +1388,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--helper-report",
+        action="store_true",
+        help="Report helper spawns per model and the redo rate (Sonnet then opus-after), as JSON.",
+    )
+    parser.add_argument(
         "--sessions-dir",
         type=Path,
         default=DEFAULT_SESSIONS_DIR,
@@ -1370,6 +1427,14 @@ def main(argv: list[str] | None = None) -> int:
     if not any(root.is_dir() for root in roots):
         print(f"No transcript directory found in: {[str(r) for r in roots]}", file=sys.stderr)
         return 2
+
+    if args.helper_report:
+        since = (
+            datetime.now(timezone.utc) - timedelta(days=args.since) if args.since is not None else None
+        )
+        json.dump(helper_report(roots, since), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
 
     if args.cycle_manifest is not None:
         try:

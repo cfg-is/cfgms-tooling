@@ -164,6 +164,10 @@ def docker_argv(*, name, mode, kind, seq, run_id, workspace, context_dir, out_di
             argv += ["-e", f"CFGMS_TENANT={tenant}"]
     argv += [
         "-e", "CFGMS_AUTONOMOUS=true",
+        # Default for a helper that names no model; it does not override a
+        # pinned agent or an explicit model (Claude Code docs, "Choose a model").
+        # The helper-model gate refuses a helper with no model without it.
+        "-e", "CLAUDE_CODE_SUBAGENT_MODEL=sonnet",
         "-e", "CFGMS_AGENT_MODE=true",
         "-e", f"CFGMS_FSM_RUN_ID={run_id}",
         "-e", f"CFGMS_FSM_KIND={kind}",
