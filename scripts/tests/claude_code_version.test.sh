@@ -82,6 +82,7 @@ export CFGMS_TEST_REPO_ROOT="$FIXTURE_REPO"
 export CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees"
 export CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger"
 mkdir -p "$CFGMS_TEST_WORKTREE_BASE"
+export CFGMS_CLAUDE_CODE_MIN=""   # no minimum, except in the minimum cases
 
 # shellcheck source=/dev/null
 source "$DISPATCH"
@@ -154,6 +155,20 @@ fallback_case "no dist-tags at all"       0 '{"name":"@anthropic-ai/claude-code"
 # jq -r prints it as the four characters n-u-l-l, which would otherwise be
 # installed as @anthropic-ai/claude-code@null and labelled "null".
 fallback_case 'stable tag is the string "null"' 0 "$(registry_body '"null"')"
+
+printf '\n== resolve: never older than the minimum ==\n'
+min_case() {  # min_case <desc> <min> <curl-rc> <stable-json> <want>
+  local out
+  out=$(CFGMS_CLAUDE_CODE_MIN="$2" FAKE_CURL_RC="$3" FAKE_REGISTRY_BODY="$(registry_body "$4")" \
+    _resolve_claude_code_version) || true
+  check_eq "minimum: $1" "$out" "$5"
+}
+min_case "an older stable gives the minimum"      2.1.100 0 '"2.1.99"'  2.1.100
+min_case "a newer stable stays"                   2.1.99  0 '"2.1.100"' 2.1.100
+min_case "an unresolved registry gives the minimum" 2.1.100 22 '"2.1.99"' 2.1.100
+default_min=$(unset CFGMS_CLAUDE_CODE_MIN
+  FAKE_CURL_RC=0 FAKE_REGISTRY_BODY="$(registry_body '"2.1.352"')" _resolve_claude_code_version)
+check_eq "minimum: the default replaces 2.1.352" "$default_min" "2.1.354"
 
 printf '\n== resolve: no curl on PATH still falls back, never fails ==\n'
 # A PATH holding only jq: `curl` becomes unresolvable (a shell function would
