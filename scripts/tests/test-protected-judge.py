@@ -50,6 +50,8 @@ Let the owner run change the techlead agent file.
 """
 
 BODY_CHANGED = BODY.replace("- `go.mod`\n", "- `go.mod`\n- `go.sum`\n")
+BODY_GOAL_EDIT = BODY.replace("the techlead agent file", "every agent file")
+BODY_NOTES = BODY + "\n## Founder Notes\nkeep it small\n"
 
 BASE_FILES = {"go.mod": "module example.com/x\n"}   # .claude/agents/techlead.md is absent
 
@@ -182,16 +184,16 @@ class JudgeCase(unittest.TestCase):
             return []
         return [json.loads(l) for l in self.judge_log.read_text().splitlines() if l.strip()]
 
-    def section_hash(self, body):
+    def body_hash(self, body):
         import outputs
         import protected_approval as PA
-        return PA.section_hash(body, outputs._preflight())
+        return PA.approval_hash(body, outputs._preflight())
 
 
 class TestApprove(JudgeCase):
     def test_an_approve_writes_the_record_of_the_live_section(self):
         rc, out = self.judge(approve_plan())
-        h = self.section_hash(BODY)
+        h = self.body_hash(BODY)
         self.assertEqual(rc, 0, out)
         self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{h}", out.splitlines())
         self.assertIn(f"APPROVED:#{ISSUE}:go.mod", out)
@@ -264,6 +266,13 @@ class TestReject(JudgeCase):
 
 
 class TestHashBinding(JudgeCase):
+    def test_a_body_edited_outside_the_section_while_the_judge_ran_is_not_approved(self):
+        self.set_gh([BODY, BODY_GOAL_EDIT])
+        rc, out = self.judge(approve_plan())
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("hash_mismatch", out)
+        self.assertFalse(self.record().exists(), out)
+
     def test_a_section_changed_while_the_judge_ran_is_not_approved(self):
         self.set_gh([BODY, BODY_CHANGED])
         rc, out = self.judge(approve_plan())
@@ -373,7 +382,7 @@ class TestVerdictLog(JudgeCase):
         self.assertEqual(lines[0]["issue"], ISSUE)
         self.assertEqual(lines[0]["repo"], "cfg-is/cfgms")
         self.assertEqual(lines[0]["paths"], [".claude/agents/techlead.md", "go.mod"])
-        self.assertEqual(lines[0]["sha256"], self.section_hash(BODY))
+        self.assertEqual(lines[0]["sha256"], self.body_hash(BODY))
         self.assertEqual(lines[0]["verdict"], "approved")
         self.assertRegex(lines[0]["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(stat.S_IMODE(self.judge_log.stat().st_mode), 0o600)
@@ -428,7 +437,7 @@ class TestOneRunPerSection(JudgeCase):
         rc, out = self.judge(first_plan + approve_plan())
         self.assertNotEqual(rc, 0, out)
         self.assertIn(f"PROTECTED_JUDGE_REFUSED:#{ISSUE}:already judged", out)
-        self.assertIn(self.section_hash(BODY), out)
+        self.assertIn(self.body_hash(BODY), out)
         self.assertNotIn(":approved:", out)
         self.assertEqual(len(self.runs()), runs, out)          # no container started
         self.assertEqual(len(self.log_lines()), lines, out)    # no verdict logged
@@ -445,13 +454,31 @@ class TestOneRunPerSection(JudgeCase):
     def test_a_judge_that_failed_is_final_too(self):
         self.assert_retry_refused([[{"op": "exit", "code": 2}]], 1)
 
+    def test_a_body_edited_outside_the_section_is_a_new_hash_and_gets_a_judge(self):
+        rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
+        self.assertEqual(rc, 1, out)
+        self.set_gh([BODY_GOAL_EDIT])
+        rc, out = self.judge([[]] + approve_plan())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY_GOAL_EDIT)}", out)
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_a_founder_notes_edit_is_the_same_hash_and_is_refused(self):
+        rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
+        self.assertEqual(rc, 1, out)
+        self.set_gh([BODY_NOTES])
+        rc, out = self.judge([[]] + approve_plan())
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn(f"PROTECTED_JUDGE_REFUSED:#{ISSUE}:already judged", out)
+        self.assertEqual(len(self.runs()), 1)
+
     def test_a_changed_section_is_a_new_hash_and_gets_a_judge(self):
         rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
         self.assertEqual(rc, 1, out)
         self.set_gh([BODY_CHANGED])
         rc, out = self.judge([[]] + approve_plan())
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.section_hash(BODY_CHANGED)}", out)
+        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY_CHANGED)}", out)
         self.assertEqual(len(self.runs()), 2)
 
     def test_the_verdict_file_is_private(self):
@@ -463,7 +490,7 @@ class TestOneRunPerSection(JudgeCase):
         self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
         rec = json.loads(files[0].read_text())
         self.assertEqual((rec["issue"], rec["sha256"], rec["verdict"]),
-                         (ISSUE, self.section_hash(BODY), "approved"))
+                         (ISSUE, self.body_hash(BODY), "approved"))
 
 
 FORGED = """## Goal
@@ -638,7 +665,7 @@ class TestWorkflowPrecheck(unittest.TestCase):
         import protected_approval as PA
         pf = outputs._preflight()
         edited = WF_BODY.replace("is out of scope", "is in scope")
-        self.assertNotEqual(PA.section_hash(WF_BODY, pf), PA.section_hash(edited, pf))
+        self.assertNotEqual(PA.approval_hash(WF_BODY, pf), PA.approval_hash(edited, pf))
 
     def test_one_of_two_workflow_paths_without_the_statement(self):
         other = ".github/workflows/release.yml"

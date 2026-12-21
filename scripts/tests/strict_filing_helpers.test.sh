@@ -794,7 +794,7 @@ import os, sys
 sys.dont_write_bytecode = True
 sys.path.insert(0, os.environ["FSM"])
 import outputs, protected_approval as PA
-print(PA.section_hash(open(sys.argv[1], encoding="utf-8").read(), outputs._preflight()))
+print(PA.approval_hash(open(sys.argv[1], encoding="utf-8").read(), outputs._preflight()))
 EOF
 }
 rec_field() { # rec_field <record file> <key | __keys__>: the value as JSON
@@ -848,7 +848,7 @@ pp_body "$SCR/ppesc.md" '## Protected Paths\n- `go.mod`\n\x1b[2K\n'
 refuse_ap "approve-protected refuses a control character (no record)" "control character" "$SCR/ppesc.md" 42 "$H"
 refuse_ap "approve-protected refuses a body without the section (no record)" "no \`## Protected Paths\` section" "$BODY" 42 "$H"
 refuse_ap "approve-protected refuses two section headings (no record)" "headings" "$SCR/pptwo.md" 42 "$H"
-AP_ARGS="needs one issue number and the full section hash (64 lowercase hex characters)"
+AP_ARGS="needs one issue number and the full body hash (64 lowercase hex characters)"
 refuse_ap "approve-protected refuses a missing issue number" "$AP_ARGS" "$SCR/ppgood.md"
 refuse_ap "approve-protected refuses a missing hash" "$AP_ARGS" "$SCR/ppgood.md" 42
 refuse_ap "approve-protected refuses a non-number" "$AP_ARGS" "$SCR/ppgood.md" "42;x" "$H"
@@ -916,8 +916,12 @@ status "$SCR/ppgood.md" 42
 check "protected-status: approved" $? "rc=$rc out=$out"
 { printf 'A new line above the section.\n\n'; cat "$SCR/ppgood.md"; } > "$SCR/ppelse.md"
 status "$SCR/ppelse.md" 42
+[[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:changed" ]]
+check "protected-status: an edit outside the section after approval -> changed" $? "rc=$rc out=$out"
+{ cat "$SCR/ppgood.md"; printf '\n## Founder Notes\nkeep it small\n'; } > "$SCR/ppnotes.md"
+status "$SCR/ppnotes.md" 42
 [[ $rc -eq 0 && "$first" == "PROTECTED_STATUS:#42:approved" ]]
-check "protected-status: an edit outside the section keeps the approval" $? "rc=$rc out=$out"
+check "protected-status: an edit only in Founder Notes keeps the approval" $? "rc=$rc out=$out"
 sed 's/`go.mod`/`go.sum`/' "$SCR/ppgood.md" > "$SCR/ppchg.md"
 status "$SCR/ppchg.md" 42
 [[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:changed" && "$out" == *"PROTECTED_HASH:#42:${H_OTHER}"* ]]
@@ -945,6 +949,21 @@ EOF
 status "$SCR/ppgood.md" 42
 [[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:invalid (record names another repository)" ]]
 check "protected-status: a record of another repository -> invalid" $? "rc=$rc out=$out"
+# an old section-hash record (no "format") needs a new judgement
+python3 -I - "$APPROVALS/42.json" <<'EOF'
+import json, os, sys
+p = sys.argv[1]
+r = json.load(open(p))
+r["repo"] = "cfg-is/cfgms"
+del r["format"]
+os.unlink(p)
+fd = os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+os.write(fd, json.dumps(r).encode())
+os.close(fd)
+EOF
+status "$SCR/ppgood.md" 42
+[[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:needs_new_judgement" ]]
+check "protected-status: an old-format record -> needs_new_judgement" $? "rc=$rc out=$out"
 # terminal-safe output: control and non-ASCII characters print escaped
 pp_body "$SCR/ppstatesc.md" '## Protected Paths\n- `go.mod`\n- `docs/a\xe2\x80\xaeb.md`\n\x1b]0;x\x07\n'
 status "$SCR/ppstatesc.md" 42

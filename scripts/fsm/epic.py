@@ -360,10 +360,11 @@ def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue
     symlinks and credential-like names come before the allowlist.
 
     `## Protected Paths` unlocks a path only when this host holds a person's
-    approval record for `issue` whose hash equals the hash of the section
-    read now (`protected_approval.check`), and the path is one the record
-    lists. The approval state is `protected_approval.APPROVED`, NO_SECTION,
-    NO_RECORD, CHANGED or INVALID; any state but APPROVED unlocks nothing
+    approval record for `issue` whose hash equals the hash of the body
+    read now (`protected_approval.check`: all but `## Founder Notes`), and
+    the path is one the record lists. The approval state is
+    `protected_approval.APPROVED`, NO_SECTION, NO_RECORD, CHANGED,
+    OLD_FORMAT or INVALID; any state but APPROVED unlocks nothing
     through the section, and so does `issue` None. `approval_dir` None is
     the host's directory (`protected_approval.approval_dir`); a test passes
     its own.
@@ -904,8 +905,11 @@ class EpicSupervisor(sup.Supervisor):
             # The run still starts; the section unlocks nothing.
             text = protected_approval.NOT_APPROVED_TEXT.format(issue=self.epic)
             why = {protected_approval.NO_RECORD: "no approval record",
-                   protected_approval.CHANGED: "section changed since approval"}.get(
+                   protected_approval.CHANGED: "body changed after approval",
+                   protected_approval.OLD_FORMAT: "old record format: needs a new judgement"}.get(
                        pp_state, f"record not usable: {pp_detail}")
+            if pp_state in (protected_approval.CHANGED, protected_approval.OLD_FORMAT):
+                self.log(f"PROTECTED_STALE:#{self.epic}:{why}")
             self.run.append("note", protected_paths_unapproved=f"{text} ({why})"[:400])
             self.log(f"{text} ({why})"[:400])
             x["protected_paths_unapproved"] = f"{text} ({why})"[:400]

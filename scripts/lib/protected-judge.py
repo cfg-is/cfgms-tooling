@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Judge the `## Protected Paths` section of an issue with one fresh,
+"""Judge an issue body with a `## Protected Paths` section with one fresh,
 independent judge session, and on its approve write the host's approval
 record (fsm/protected_approval.py; EPIC-DESIGN.md section 7). Issue #179.
+The judge reads the whole body; the record holds the body hash
+(`protected_approval.approval_hash`: all but `## Founder Notes`).
 
 Used by `pipeline-helper.sh protected-judge <issue_num>`, which reads the
 live body into a private copy (mode 600) and runs
@@ -14,7 +16,7 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
 
 1. Input. The copy is checked with the rules of `protected-approval.py
    write`: no control character, the paths of `section_paths` with no
-   problem, and the section hash; then no path may be on the deny list
+   problem, and the body hash; then no path may be on the deny list
    (`NEVER_APPROVE`: the judge's own gate files in the tooling and the
    cfgms form, and `.claude/settings*.json`). A section that lists a CI
    path (`workflow_pins.is_ci_path`: `.github/workflows/`,
@@ -28,13 +30,13 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
    (`fsm/workflow_pins.py`). A failure prints
    `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1), claims no hash and
    starts no judge.
-2. One judge run per section hash. The first run for a hash claims it
+2. One judge run per body hash. The first run for a hash claims it
    (`<state>/protected-judge-verdicts/<owner>__<name>-<n>-<sha256>.json`,
    created exclusively, mode 600) before the judge starts, and stores the
    verdict there. A later run for the same hash prints
    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` (exit 1) and starts
    nothing, whatever that verdict was: the author of a section cannot ask
-   again until a judge approves. A changed section is a new hash. A person
+   again until a judge approves. A changed body is a new hash. A person
    can still override with `approve-protected <n> <sha256>`.
 3. Context. A new empty workspace, an empty `out/` and a context directory
    holding only `body.md` (the checked copy), `paths.txt` (one path per
@@ -57,7 +59,7 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
    a session that exited 0 is an approve. Everything else is a reject.
 6. On approve the live body is read again and the existing writer runs:
    `protected-approval.py write <repo> <n> <new copy> <judged hash>`. A
-   section that changed while the judge ran ends in `hash_mismatch` and no
+   body that changed while the judge ran ends in `hash_mismatch` and no
    record. Exit 0 prints `PROTECTED_JUDGED:#<n>:approved:<sha256>` and the
    writer's lines; a reject prints `PROTECTED_JUDGED:#<n>:rejected:<reason>`
    (escaped, one line) and exits 1.
@@ -251,7 +253,7 @@ def append_log(entry):
     return None
 
 
-# --- one run per section hash -----------------------------------------------
+# --- one run per body hash --------------------------------------------------
 
 def _verdict_name(repo, issue, sha):
     return f"{repo.replace('/', '__')}-{issue}-{sha}.json"
@@ -262,7 +264,7 @@ class AlreadyJudged(Exception):
 
 
 def claim(repo, issue, sha):
-    """Claim the section hash before the judge starts: create its verdict
+    """Claim the body hash before the judge starts: create its verdict
     file exclusively (directory mode 700, file mode 600, no link followed).
     Raises AlreadyJudged with the stored verdict when the file exists, and
     Rejected when the directory cannot be trusted."""
@@ -496,7 +498,7 @@ def judge_and_record(repo, issue, root, branch, judged):
                       if ln.startswith(("APPROVED:", "APPROVAL_RECORD:", "TEST SEAM:"))]
     print(w_out.rstrip("\n"))
     if rc == 5:
-        return "hash_mismatch: the section changed while the judge ran; nothing was approved", []
+        return "hash_mismatch: the body changed while the judge ran; nothing was approved", []
     return f"the approval record could not be written (exit {rc})", []
 
 
@@ -520,7 +522,7 @@ def cmd_run(repo, issue, body_file):
         return rejected(issue, exc)
     except AlreadyJudged as exc:
         print(f"PROTECTED_JUDGE_REFUSED:#{issue}:already judged ({safe(exc.args[0] or 'unknown')}) "
-              f"for section {judged}: one judge run per section; a changed section is a new "
+              f"for body {judged}: one judge run per body; a changed body is a new "
               f"hash. A person can override with approve-protected {issue} <sha256>")
         return 1
     root = tempfile.mkdtemp(prefix=f"cfgms-protected-judge-{issue}-")

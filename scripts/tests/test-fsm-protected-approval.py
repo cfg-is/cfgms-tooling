@@ -9,8 +9,9 @@ Tests: the host's approval record of a `## Protected Paths` section
     unlocks nothing (fails closed);
   * a record with the hash of the section read now: the section unlocks its
     paths, and only the paths the record lists;
-  * an edit outside the section, CRLF line ends and trailing spaces keep the
-    approval; a changed path does not;
+  * CRLF line ends, trailing spaces and an edit inside `## Founder Notes`
+    keep the approval; any other edit of the body does not; an old
+    section-hash record needs a new judgement;
   * the owner follow-up marker still wins over a record;
   * Files In Scope still unlocks the root dependency manifests without a
     record;
@@ -101,14 +102,41 @@ class TestReader(Base):
         added = dec + "\n## Protected Paths\n- `.claude/agents/owner.md`\n"
         self.assertEqual(self.allow(added)[:2], (["go.mod"], PA.CHANGED))
 
-    def test_an_edit_outside_the_section_and_line_end_changes_keep_the_approval(self):
+    def test_an_edit_outside_the_section_after_approval_unlocks_nothing(self):
         self.approve()
-        for same in ("A new first paragraph.\n\n" + BODY,
-                     BODY + "\n## Notes\nmore text\n",
-                     BODY.replace("\n", "\r\n"),
+        for edited in ("A new first paragraph.\n\n" + BODY,
+                       BODY + "\n## Notes\nmore text\n",
+                       BODY.replace("Change the owner rules.", "Change every rule."),
+                       BODY.replace("- `src/a.go`\n", "- `src/b.go`\n"),
+                       BODY + "\n## Founder Notes (copy)\nnot the notes section\n"):
+            with self.subTest(edited=repr(edited[-60:])):
+                self.assertEqual(self.allow(edited)[:2], (["go.mod"], PA.CHANGED))
+
+    def test_an_edit_inside_founder_notes_keeps_the_approval(self):
+        noted = BODY.replace("## Protected Paths", "## Founder Notes\nkeep it small\n\n## Protected Paths")
+        self.approve(body=noted)
+        for same in (noted.replace("keep it small", "keep it small; ship today"),
+                     noted.replace("## Founder Notes\nkeep it small\n\n", ""),
+                     noted.replace("## Founder Notes", "## founder notes"),
+                     noted + "\n## Founder Notes\na second note\n"):
+            with self.subTest(same=repr(same[:90])):
+                self.assertEqual(self.allow(same)[1], PA.APPROVED)
+        # an edit of the next section is still an edit
+        self.assertEqual(self.allow(noted.replace("Makefile", "Makefile2"))[1], PA.CHANGED)
+        self.assertEqual(self.allow(noted.replace("Change the owner", "Change all the owner"))[1],
+                         PA.CHANGED)
+
+    def test_crlf_and_lf_bodies_have_the_same_hash(self):
+        for other in (BODY.replace("\n", "\r\n"), BODY.replace("\n", "\r")):
+            with self.subTest(other=repr(other[:30])):
+                self.assertEqual(PA.approval_hash(BODY, PF), PA.approval_hash(other, PF))
+
+    def test_line_end_and_trailing_space_changes_keep_the_approval(self):
+        self.approve()
+        for same in (BODY.replace("\n", "\r\n"),
                      BODY.replace("\n", "\r"),
                      BODY.replace("- `Makefile`\n", "- `Makefile`   \t\n"),
-                     BODY.replace("## Protected Paths\n", "## Protected Paths\n\n\n")):
+                     "\n\n" + BODY + "\n\n"):
             with self.subTest(same=repr(same[:60])):
                 paths, state, _ = self.allow(same)
                 self.assertEqual(state, PA.APPROVED)
@@ -249,6 +277,22 @@ class TestReader(Base):
                 self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
 
 
+class TestOldFormat(Base):
+    def test_an_old_section_hash_record_needs_a_new_judgement(self):
+        rec = self.approve()
+        old = {k: v for k, v in rec.items() if k != "format"}
+        f = os.path.join(self.dir, "900.json")
+        for bad in (old, dict(old, format=1), dict(old, format=True), dict(old, format="2")):
+            with self.subTest(rec=bad.get("format")):
+                os.unlink(f)
+                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.write(fd, json.dumps(bad).encode())
+                os.close(fd)
+                paths, state, why = self.allow()
+                self.assertEqual((paths, state), (["go.mod"], PA.OLD_FORMAT))
+                self.assertIn("needs a new judgement", why)
+
+
 class TestWriter(Base):
     def test_the_record_is_written_atomically_with_private_modes(self):
         rec = self.approve()
@@ -257,11 +301,12 @@ class TestWriter(Base):
         self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o600)
         self.assertEqual(sorted(os.listdir(self.dir)), ["900.json"])     # no temp file left
         self.assertEqual(json.loads(Path(f).read_text()), rec)
-        self.assertEqual(sorted(rec), ["approved_at", "issue", "paths", "repo", "sha256"])
+        self.assertEqual(sorted(rec), ["approved_at", "format", "issue", "paths", "repo", "sha256"])
+        self.assertEqual(rec["format"], 2)
         self.assertEqual(rec["issue"], 900)
         self.assertEqual(rec["repo"], REPO)
         self.assertEqual(rec["paths"], PATHS)
-        self.assertEqual(rec["sha256"], PA.section_hash(BODY, PF))
+        self.assertEqual(rec["sha256"], PA.approval_hash(BODY, PF))
         # a second approval replaces it
         old = os.stat(f).st_ino
         self.approve(body=BODY.replace("`Makefile`", "`go.mod`"), paths=[".claude/settings.json", "go.mod"])
@@ -307,7 +352,7 @@ class TestWriter(Base):
         self.assertTrue(all(" " <= c <= "~" for c in PA.safe("".join(map(chr, range(0, 0x3000, 7))))))
 
     def test_normalisation(self):
-        n = PA.normalise_section
+        n = PA.normalise
         self.assertEqual(n("\n\n- `a`  \r\n- `b`\t\r\r\n\n"), "- `a`\n- `b`")
         self.assertEqual(n("- `a`\n\n- `b`"), "- `a`\n\n- `b`")           # inner blank line kept
         self.assertNotEqual(n("- `a`"), n("- `b`"))
@@ -318,8 +363,8 @@ class TestFullHash(Base):
     """`write` takes the full 64-hex section hash. A 12-hex (48-bit) prefix
     can be forced to collide: A and B below are a found pair with the same
     first 12 hex characters, and B unlocks one more path."""
-    A = "## Protected Paths\n\n- `Makefile` -- r0000000000135e77"
-    B = "## Protected Paths\n\n- `Makefile` -- r000000000065f2f6\n- `.github/workflows/ci.yml` -- x"
+    A = "## Protected Paths\n\n- `Makefile` -- r00000000001ab730"
+    B = "## Protected Paths\n\n- `Makefile` -- r0000010000334799\n- `.github/workflows/ci.yml` -- x"
     LIB = TOOLING / "scripts" / "lib" / "protected-approval.py"
 
     def write_cli(self, body, want):
@@ -334,18 +379,18 @@ class TestFullHash(Base):
         return r.returncode, r.stdout + r.stderr
 
     def test_the_pair_shares_a_12_hex_prefix_but_not_the_hash(self):
-        ha, hb = PA.section_hash(self.A, PF), PA.section_hash(self.B, PF)
+        ha, hb = PA.approval_hash(self.A, PF), PA.approval_hash(self.B, PF)
         self.assertEqual(ha[:12], hb[:12])
         self.assertNotEqual(ha, hb)
 
     def test_b_with_the_full_hash_of_a_is_refused(self):
-        rc, out = self.write_cli(self.B, PA.section_hash(self.A, PF))
+        rc, out = self.write_cli(self.B, PA.approval_hash(self.A, PF))
         self.assertEqual(rc, 5, out)
         self.assertIn("hash_mismatch", out)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "900.json")))
 
     def test_only_the_full_lowercase_hash_is_taken(self):
-        ha = PA.section_hash(self.A, PF)
+        ha = PA.approval_hash(self.A, PF)
         for bad in (ha[:12], ha[:63], ha + "0", ha.upper(), " " + ha, ha + "\n", "g" * 64, ""):
             with self.subTest(bad=bad):
                 rc, out = self.write_cli(self.A, bad)
@@ -359,7 +404,7 @@ class TestFullHash(Base):
         self.assertEqual(PA.check(900, self.B, PF, self.dir, REPO)[0], PA.CHANGED)
 
     def test_same_hash_needs_two_full_hashes(self):
-        ha, hb = PA.section_hash(self.A, PF), PA.section_hash(self.B, PF)
+        ha, hb = PA.approval_hash(self.A, PF), PA.approval_hash(self.B, PF)
         self.assertTrue(PA.same_hash(ha, ha))
         self.assertFalse(PA.same_hash(ha, hb))
         self.assertFalse(PA.same_hash(ha[:12], hb[:12]))
@@ -455,7 +500,8 @@ class TestOwnerStartWithoutApproval(EpicCase):
         session, log, notes, desc = self.run_refused()
         self.assertEqual(len(notes), 1)
         self.assertIn("approve-protected 900", notes[0])
-        self.assertIn("(section changed since approval)", notes[0])
+        self.assertIn("(body changed after approval)", notes[0])
+        self.assertIn("PROTECTED_STALE:#900:body changed after approval", log)
 
     def test_the_approved_run_unlocks_and_notes_nothing(self):
         self.f.plan({"owner": [[write("Makefile", "all:\n"), write("go.mod", "module example.com/y\n"),

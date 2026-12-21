@@ -1,20 +1,26 @@
 #!/usr/bin/env python3
 """
-protected_approval: the host's record that the `## Protected Paths` section
-of one issue was approved, by an independent judge or by a person
-(EPIC-DESIGN.md section 7).
+protected_approval: the host's record that one issue body with a
+`## Protected Paths` section was approved, by an independent judge or by a
+person (EPIC-DESIGN.md section 7).
 
 An owner run may change a protected path only when its issue body unlocks it
 (`epic.protected_allowlist`). Agents and the founder use one GitHub account,
 and several prompt-free helpers write issue bodies, so GitHub cannot show who
 wrote a `## Protected Paths` section. The control is at the reader: the
 section unlocks something only when this host holds an approval record for
-that issue whose hash equals the hash of the section that the owner start
-reads now.
+that issue whose hash equals the body hash (`approval_hash`) of the body
+that the owner start reads now.
+
+The hash
+    The whole body except each `## Founder Notes` section (heading to the
+    next `## ` heading), normalised (`normalise`). Any other edit after the
+    approval voids it. A record without `"format": 2` (the old
+    section-only hash) is OLD_FORMAT: it needs a new judgement.
 
 The record
     One JSON file for each issue, `<dir>/<issue>.json`:
-    `{"issue": <n>, "repo": "<owner>/<name>", "sha256": "<hex>",
+    `{"format": 2, "issue": <n>, "repo": "<owner>/<name>", "sha256": "<hex>",
     "paths": [...], "approved_at": "<UTC>"}`. `repo` is the repository of
     the issue; the reader refuses a record of another repository. Every
     path is printable ASCII.
@@ -31,16 +37,16 @@ The record
 
 Writers
     Both go through `lib/protected-approval.py write`, and both refuse when
-    CFGMS_AUTONOMOUS is set. `write` takes the full section hash (64
+    CFGMS_AUTONOMOUS is set. `write` takes the full body hash (64
     lowercase hex characters; a shorter prefix can be forced to collide)
-    and refuses when it does not equal the hash of the section it reads
+    and refuses when it does not equal the hash of the body it reads
     (`hmac.compare_digest`).
     `pipeline-helper.sh protected-judge <n>` (`lib/protected-judge.py`):
     one fresh judge session (the FSM agent-session launcher, a fixed
     prompt, input only as data, no GitHub credential) judges the live
-    section; on its approve the record is written with the hash of the
-    section the judge saw, so a section that changed meanwhile is not
-    approved. One judge run per section hash; every verdict goes to
+    body; on its approve the record is written with the hash of the
+    body the judge saw, so a body that changed meanwhile is not
+    approved. One judge run per body hash; every verdict goes to
     `~/.local/state/cfgms/protected-judge.log`.
     `pipeline-helper.sh approve-protected <n> <sha256>`: a person's manual
     override (no settings allow rule may cover it; a person answers a
@@ -72,6 +78,9 @@ import stat
 import tempfile
 
 SECTION = "Protected Paths"
+NOTES_SECTION = "Founder Notes"
+#: The record format: 2 is the body hash. A record without it is OLD_FORMAT.
+FORMAT = 2
 RECORD_SUBDIR = (".local", "state", "cfgms", "protected-approvals")
 SEAM_FLAG = "CFGMS_TEST_SEAMS"
 SEAM_DIR_ENV = "CFGMS_TEST_PROTECTED_APPROVAL_DIR"
@@ -84,6 +93,7 @@ APPROVED = "approved"
 NO_SECTION = "no_section"
 NO_RECORD = "no_record"
 CHANGED = "changed"
+OLD_FORMAT = "old_format"
 INVALID = "invalid"
 
 NOT_APPROVED_TEXT = ("Protected Paths section is not approved: run "
@@ -93,6 +103,10 @@ NOT_APPROVED_TEXT = ("Protected Paths section is not approved: run "
 
 class ApprovalError(Exception):
     """A record or its directory cannot be trusted or written."""
+
+
+class OldFormat(ApprovalError):
+    """A record of the old section-only hash: it needs a new judgement."""
 
 
 def safe(text):
@@ -132,8 +146,8 @@ def same_hash(a, b):
 
 # --- the hash ---------------------------------------------------------------
 
-def normalise_section(text):
-    """The one normalisation of the section text that writer and reader hash:
+def normalise(text):
+    """The one normalisation of the text that writer and reader hash:
     CRLF and CR made LF, trailing whitespace of each line removed, leading
     and trailing blank lines removed."""
     lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
@@ -153,12 +167,30 @@ def section_text(body, pf):
     return pf.extract_section(lf, SECTION)
 
 
-def section_hash(body, pf):
-    """sha256 hex of the normalised section, or None when there is none."""
-    sec = section_text(body, pf)
-    if sec is None:
+def strip_founder_notes(body, pf):
+    """`body` (line ends LF) without each `## Founder Notes` section: from
+    its heading (`pf.SECTION_RE`, exact name, any case) to the next heading.
+    A decorated heading is not stripped (it stays in the hash)."""
+    heads = list(pf.SECTION_RE.finditer(body))
+    out, pos = [], 0
+    for i, m in enumerate(heads):
+        if m.group(1).strip().lower() != NOTES_SECTION.lower():
+            continue
+        end = heads[i + 1].start() if i + 1 < len(heads) else len(body)
+        out.append(body[pos:m.start()])
+        pos = end
+    out.append(body[pos:])
+    return "".join(out)
+
+
+def approval_hash(body, pf):
+    """sha256 hex of the normalised body without its Founder Notes, or None
+    when the body has no `## Protected Paths` section."""
+    if section_text(body, pf) is None:
         return None
-    return hashlib.sha256(normalise_section(sec).encode("utf-8", "surrogateescape")).hexdigest()
+    lf = (body or "").replace("\r\n", "\n").replace("\r", "\n")
+    text = normalise(strip_founder_notes(lf, pf))
+    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 
 # --- the directory ----------------------------------------------------------
@@ -258,23 +290,28 @@ def read_record(issue, directory):
         raise ApprovalError("record has no valid repo")
     if not isinstance(rec.get("approved_at"), str):
         raise ApprovalError("record has no approved_at")
+    if rec.get("format") != FORMAT or isinstance(rec.get("format"), bool):
+        raise OldFormat("old record format (section hash): needs a new judgement")
     return rec
 
 
 def check(issue, body, pf, directory, repo):
-    """(state, record or None, detail) for the section of `body` of issue
-    `issue` in repository `repo`: APPROVED (a valid record of `issue` and
-    `repo` with the same hash), NO_SECTION,
-    NO_RECORD, CHANGED (a record with another hash) or INVALID (any error;
-    detail says why). Only APPROVED may unlock anything."""
+    """(state, record or None, detail) for `body` of issue `issue` in
+    repository `repo`: APPROVED (a valid record of `issue` and `repo` with
+    the same body hash), NO_SECTION, NO_RECORD, CHANGED (a record with
+    another hash: the body changed), OLD_FORMAT (a section-hash record:
+    needs a new judgement) or INVALID (any error; detail says why). Only
+    APPROVED may unlock anything."""
     try:
-        h = section_hash(body, pf)
+        h = approval_hash(body, pf)
     except Exception as exc:                         # fail closed
-        return INVALID, None, f"section cannot be read ({type(exc).__name__})"
+        return INVALID, None, f"body cannot be read ({type(exc).__name__})"
     if h is None:
         return NO_SECTION, None, ""
     try:
         rec = read_record(issue, directory)
+    except OldFormat as exc:
+        return OLD_FORMAT, None, str(exc)
     except ApprovalError as exc:
         return INVALID, None, str(exc)
     except Exception as exc:                         # fail closed
@@ -308,12 +345,12 @@ def _ensure_dir(d):
 
 
 def write_record(issue, body, pf, paths, directory, *, repo, now=None):
-    """Write the record of `issue` in repository `repo` for the section of
-    `body`, atomically
+    """Write the record of `issue` in repository `repo` for `body`
+    (`approval_hash`), atomically
     (temp file mode 600 in the same directory, fsync, one rename, fsync of
     the directory). Returns the record. Raises ApprovalError."""
     name = _record_name(issue)
-    h = section_hash(body, pf)
+    h = approval_hash(body, pf)
     if h is None:
         raise ApprovalError("the body has no `## Protected Paths` section")
     paths = list(paths)
@@ -324,7 +361,7 @@ def write_record(issue, body, pf, paths, directory, *, repo, now=None):
     if not valid_repo(repo):
         raise ApprovalError("invalid repository name")
     now = now or datetime.datetime.now(datetime.timezone.utc)
-    rec = {"issue": issue, "repo": repo, "sha256": h, "paths": paths,
+    rec = {"format": FORMAT, "issue": issue, "repo": repo, "sha256": h, "paths": paths,
            "approved_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
     try:
         _ensure_dir(directory)

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
-"""Write or show the host's approval record of an issue's `## Protected Paths`
-section (fsm/protected_approval.py; EPIC-DESIGN.md section 7).
+"""Write or show the host's approval record of an issue body with a
+`## Protected Paths` section (fsm/protected_approval.py; EPIC-DESIGN.md
+section 7). The hash covers the whole body except `## Founder Notes`.
 
 Used by pipeline-helper.sh `approve-protected` and `protected-status`, and
 by `lib/protected-judge.py` (pipeline-helper.sh `protected-judge`), which
@@ -17,7 +18,7 @@ Command line (<repo> is `<owner>/<name>`, the repository of the issue; the
 record stores it and the owner start refuses a record of another one):
 
   protected-approval.py hash <body_file>
-      Prints the full section hash, 64 lowercase hex characters (exit 0), or
+      Prints the full body hash, 64 lowercase hex characters (exit 0), or
       `no_section` (exit 3).
 
   protected-approval.py write <repo> <issue> <body_file> <sha256>
@@ -27,8 +28,8 @@ record stores it and the owner start refuses a record of another one):
       every line one exact path in backticks; printable ASCII paths), from
       the same bytes it then hashes. Refused (exit 1) when <sha256> is not
       exactly 64 lowercase hex characters, and (exit 5, `hash_mismatch`)
-      when it is not that section's full hash (hmac.compare_digest):
-      the approval is of the section that `status` showed (or that the
+      when it is not that body's full hash (hmac.compare_digest):
+      the approval is of the body that `status` showed (or that the
       judge saw), not one that changed after. Then writes the record. Prints
       `APPROVED:#<n>:<path>` for each path and `APPROVAL_RECORD:<file>`.
       Exit 0; 3 the section is refused (one `refused: ...` line per
@@ -37,9 +38,9 @@ record stores it and the owner start refuses a record of another one):
 
   protected-approval.py status <repo> <issue> <body_file>
       Read-only. Prints `PROTECTED_STATUS:#<n>:<state>`: `approved`,
-      `not_approved` (no record), `changed` (a record of another section
-      text: the section changed since approval), `no_section`, or
-      `invalid (<why>)`. When there is a section it then prints
+      `not_approved` (no record), `changed` (the body changed after
+      approval), `needs_new_judgement` (an old section-hash record),
+      `no_section`, or `invalid (<why>)`. When there is a section it then prints
       `PROTECTED_HASH:#<n>:<sha256>` (the full hash) and `PROTECTED_PATH:#<n>:<path>` for
       each path the owner start reads from it, and
       `PROTECTED_REFUSED:#<n>:<problem>` for each reason `write` would
@@ -93,7 +94,7 @@ def autonomous(env=None):
 
 
 def _hash(body):
-    return PA.section_hash(body, outputs._preflight())
+    return PA.approval_hash(body, outputs._preflight())
 
 
 def cmd_hash(body_file):
@@ -110,7 +111,7 @@ def cmd_write(repo, issue, body_file, want):
         print("refused: CFGMS_AUTONOMOUS is set (autonomous agents do not approve Protected Paths)")
         return 6
     if not PA.valid_sha256(want):
-        print("error: the hash must be the full section hash, 64 lowercase hex characters "
+        print("error: the hash must be the full body hash, 64 lowercase hex characters "
               "(from protected-status)")
         return 1
     sp = _strict()
@@ -125,7 +126,7 @@ def cmd_write(repo, issue, body_file, want):
         return 3
     have = _hash(body)
     if not PA.same_hash(have, want):
-        print(f"hash_mismatch: the section hash is now {safe(have)}, not {want}; "
+        print(f"hash_mismatch: the body hash is now {safe(have)}, not {want}; "
               "run protected-status again and check the paths")
         return 5
     directory, seam = PA.approval_dir()
@@ -152,6 +153,7 @@ def cmd_status(repo, issue, body_file):
         return 3
     state, _, detail = PA.check(issue, body, pf, directory, repo)
     word = {PA.APPROVED: "approved", PA.NO_RECORD: "not_approved", PA.CHANGED: "changed",
+            PA.OLD_FORMAT: "needs_new_judgement",
             PA.NO_SECTION: "no_section"}.get(state, f"invalid ({detail})")
     print(f"PROTECTED_STATUS:#{issue}:{safe(word)}")
     if state != PA.NO_SECTION:
