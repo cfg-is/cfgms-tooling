@@ -9,8 +9,9 @@ Tests: the host's approval record of a `## Protected Paths` section
     unlocks nothing (fails closed);
   * a record with the hash of the section read now: the section unlocks its
     paths, and only the paths the record lists;
-  * an edit outside the section, CRLF line ends and trailing spaces keep the
-    approval; a changed path does not;
+  * CRLF line ends and trailing spaces keep the approval; any edit of the
+    body, Founder Notes included, does not; an old
+    section-hash record needs a new judgement;
   * the owner follow-up marker still wins over a record;
   * Files In Scope still unlocks the root dependency manifests without a
     record;
@@ -47,6 +48,7 @@ BODY = ("## Goal\nChange the owner rules.\n\n"
         "## Protected Paths\n- `.claude/settings.json` — the founder released it\n- `Makefile`\n\n"
         "## Files In Scope\n- `go.mod`\n- `src/a.go`\n")
 PATHS = [".claude/settings.json", "Makefile"]
+TITLE = "Change the owner rules"
 REPO = supervisor.REPO
 
 
@@ -56,11 +58,12 @@ class Base(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.tmp, True)
         self.dir = os.path.join(self.tmp, "state", "protected-approvals")
 
-    def approve(self, issue=900, body=BODY, paths=PATHS, repo=REPO):
-        return PA.write_record(issue, body, PF, paths, self.dir, repo=repo)
+    def approve(self, issue=900, body=BODY, paths=PATHS, repo=REPO, title=TITLE):
+        return PA.write_record(issue, title, body, PF, paths, self.dir, repo=repo)
 
-    def allow(self, body=BODY, issue=900):
-        return epic.protected_allowlist_checked(str(TOOLING), body, issue=issue, approval_dir=self.dir)
+    def allow(self, body=BODY, issue=900, title=TITLE):
+        return epic.protected_allowlist_checked(str(TOOLING), body, issue=issue, title=title,
+                                                approval_dir=self.dir)
 
 
 class TestReader(Base):
@@ -76,7 +79,8 @@ class TestReader(Base):
         paths, state, _ = self.allow()
         self.assertEqual(state, PA.APPROVED)
         self.assertEqual(paths, PATHS + ["go.mod"])
-        self.assertEqual(epic.protected_allowlist(str(TOOLING), BODY, issue=900, approval_dir=self.dir),
+        self.assertEqual(epic.protected_allowlist(str(TOOLING), BODY, issue=900, title=TITLE,
+                                                  approval_dir=self.dir),
                          PATHS + ["go.mod"])
 
     def test_without_an_issue_number_nothing_is_unlocked(self):
@@ -101,19 +105,65 @@ class TestReader(Base):
         added = dec + "\n## Protected Paths\n- `.claude/agents/owner.md`\n"
         self.assertEqual(self.allow(added)[:2], (["go.mod"], PA.CHANGED))
 
-    def test_an_edit_outside_the_section_and_line_end_changes_keep_the_approval(self):
+    def test_an_edit_outside_the_section_after_approval_unlocks_nothing(self):
         self.approve()
-        for same in ("A new first paragraph.\n\n" + BODY,
-                     BODY + "\n## Notes\nmore text\n",
-                     BODY.replace("\n", "\r\n"),
-                     BODY.replace("\n", "\r"),
+        for edited in ("A new first paragraph.\n\n" + BODY,
+                       BODY + "\n## Notes\nmore text\n",
+                       BODY.replace("Change the owner rules.", "Change every rule."),
+                       BODY.replace("- `src/a.go`\n", "- `src/b.go`\n"),
+                       BODY + "\n## Founder Notes\nnot in the approved body\n"):
+            with self.subTest(edited=repr(edited[-60:])):
+                self.assertEqual(self.allow(edited)[:2], (["go.mod"], PA.CHANGED))
+
+    def test_an_edit_only_in_founder_notes_unlocks_nothing(self):
+        """An owner reads Founder Notes as the founder's words."""
+        noted = BODY.replace("## Protected Paths", "## Founder Notes\nkeep it small\n\n## Protected Paths")
+        self.approve(body=noted)
+        self.assertEqual(self.allow(noted)[1], PA.APPROVED)
+        for edited in (noted.replace("keep it small", "keep it small; also change CI"),
+                       noted.replace("## Founder Notes\nkeep it small\n\n", ""),
+                       noted + "\n## Founder Notes\na second note\n"):
+            with self.subTest(edited=repr(edited[:90])):
+                self.assertEqual(self.allow(edited)[:2], (["go.mod"], PA.CHANGED))
+
+    def test_crlf_and_lf_bodies_have_the_same_hash(self):
+        self.assertEqual(PA.approval_hash(TITLE, BODY, PF),
+                         PA.approval_hash(TITLE, BODY.replace("\n", "\r\n"), PF))
+
+    def test_a_title_edit_after_approval_unlocks_nothing(self):
+        self.approve()
+        for title in ("Change every rule", TITLE + " ", "", "change the owner rules"):
+            with self.subTest(title=title):
+                self.assertEqual(self.allow(title=title)[:2], (["go.mod"], PA.CHANGED))
+        self.assertEqual(self.allow(title=None)[:2], (["go.mod"], PA.INVALID))
+        self.assertEqual(self.allow()[1], PA.APPROVED)
+
+    def test_a_title_cannot_move_text_into_the_body(self):
+        """The title is hashed as a JSON string: no line end can shift text
+        between the title and the body."""
+        self.assertNotEqual(PA.approval_hash("a", "b\n## Protected Paths\n- `x`\n", PF),
+                            PA.approval_hash("a\nb", "## Protected Paths\n- `x`\n", PF))
+
+    def test_other_whitespace_and_a_lone_cr_change_the_hash(self):
+        h = PA.approval_hash(TITLE, BODY, PF)
+        for ch in ("\N{NO-BREAK SPACE}", "\u2028", "\x0c", "\x1f", "\x0b"):
+            with self.subTest(ch=repr(ch)):
+                self.assertNotEqual(PA.approval_hash(TITLE, BODY.replace("- `Makefile`\n",
+                                                                         "- `Makefile`" + ch + "\n"), PF), h)
+                self.assertNotEqual(PA.approval_hash(TITLE, BODY.replace("Change the owner rules.\n",
+                                                                         "Change the owner rules." + ch + "\n"), PF), h)
+        # a lone CR (not CRLF) stays a CR
+        self.assertNotEqual(PA.approval_hash(TITLE, BODY.replace("\n", "\r"), PF), h)
+        self.assertNotEqual(PA.approval_hash(TITLE, BODY.replace("## Goal\n", "## Goal\r\r\n"), PF), h)
+
+    def test_line_end_and_trailing_space_changes_keep_the_approval(self):
+        self.approve()
+        for same in (BODY.replace("\n", "\r\n"),
                      BODY.replace("- `Makefile`\n", "- `Makefile`   \t\n"),
-                     BODY.replace("## Protected Paths\n", "## Protected Paths\n\n\n")):
+                     "\n\n" + BODY + "\n\n"):
             with self.subTest(same=repr(same[:60])):
                 paths, state, _ = self.allow(same)
                 self.assertEqual(state, PA.APPROVED)
-                # (Files In Scope is read from the raw body: with CR-only
-                # line ends it yields nothing, as before this change)
                 self.assertEqual(paths[:2], PATHS)
 
     def test_a_record_of_another_issue_unlocks_nothing(self):
@@ -183,12 +233,12 @@ class TestReader(Base):
         os.rmdir(self.dir)
         os.symlink(real, self.dir)
         self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
-        self.assertEqual(PA.check(900, BODY, PF, real, REPO)[0], PA.APPROVED)   # the same record, not linked
+        self.assertEqual(PA.check(900, TITLE, BODY, PF, real, REPO)[0], PA.APPROVED)   # the same record, not linked
 
     def test_the_owner_followup_marker_still_wins_over_a_record(self):
         body = "<!-- owner-followup -->\n\n" + BODY
         self.approve(body=body)
-        self.assertEqual(PA.check(900, body, PF, self.dir, REPO)[0], PA.APPROVED)
+        self.assertEqual(PA.check(900, TITLE, body, PF, self.dir, REPO)[0], PA.APPROVED)
         self.assertEqual(self.allow(body)[:2], (["go.mod"], PA.NO_SECTION))
 
     def test_a_body_without_the_section_needs_no_record(self):
@@ -201,7 +251,7 @@ class TestReader(Base):
         class Broken:
             def extract_section(self, *a):
                 raise RuntimeError("boom")
-        self.assertEqual(PA.check(900, BODY, Broken(), self.dir, REPO)[0], PA.INVALID)
+        self.assertEqual(PA.check(900, TITLE, BODY, Broken(), self.dir, REPO)[0], PA.INVALID)
         orig = PA.read_record
         PA.read_record = lambda *a: (_ for _ in ()).throw(OSError("io"))
         try:
@@ -238,8 +288,8 @@ class TestReader(Base):
                 self.assertEqual(why, "record has no repo field" if bad is None
                                  else "record has no valid repo")
         self.put_record(rec)
-        self.assertEqual(PA.check(900, BODY, PF, self.dir, "acme-corp/other")[0], PA.INVALID)
-        self.assertEqual(PA.check(900, BODY, PF, self.dir, REPO)[0], PA.APPROVED)
+        self.assertEqual(PA.check(900, TITLE, BODY, PF, self.dir, "acme-corp/other")[0], PA.INVALID)
+        self.assertEqual(PA.check(900, TITLE, BODY, PF, self.dir, REPO)[0], PA.APPROVED)
 
     def test_a_record_with_a_path_that_is_not_ascii_unlocks_nothing(self):
         rec = self.approve()
@@ -247,6 +297,22 @@ class TestReader(Base):
             with self.subTest(paths=bad):
                 self.put_record(dict(rec, paths=bad))
                 self.assertEqual(self.allow()[:2], (["go.mod"], PA.INVALID))
+
+
+class TestOldFormat(Base):
+    def test_an_old_section_hash_record_needs_a_new_judgement(self):
+        rec = self.approve()
+        old = {k: v for k, v in rec.items() if k != "format"}
+        f = os.path.join(self.dir, "900.json")
+        for bad in (old, dict(old, format=1), dict(old, format=True), dict(old, format="2")):
+            with self.subTest(rec=bad.get("format")):
+                os.unlink(f)
+                fd = os.open(f, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                os.write(fd, json.dumps(bad).encode())
+                os.close(fd)
+                paths, state, why = self.allow()
+                self.assertEqual((paths, state), (["go.mod"], PA.OLD_FORMAT))
+                self.assertIn("needs a new judgement", why)
 
 
 class TestWriter(Base):
@@ -257,11 +323,12 @@ class TestWriter(Base):
         self.assertEqual(stat.S_IMODE(os.stat(f).st_mode), 0o600)
         self.assertEqual(sorted(os.listdir(self.dir)), ["900.json"])     # no temp file left
         self.assertEqual(json.loads(Path(f).read_text()), rec)
-        self.assertEqual(sorted(rec), ["approved_at", "issue", "paths", "repo", "sha256"])
+        self.assertEqual(sorted(rec), ["approved_at", "format", "issue", "paths", "repo", "sha256"])
+        self.assertEqual(rec["format"], 2)
         self.assertEqual(rec["issue"], 900)
         self.assertEqual(rec["repo"], REPO)
         self.assertEqual(rec["paths"], PATHS)
-        self.assertEqual(rec["sha256"], PA.section_hash(BODY, PF))
+        self.assertEqual(rec["sha256"], PA.approval_hash(TITLE, BODY, PF))
         # a second approval replaces it
         old = os.stat(f).st_ino
         self.approve(body=BODY.replace("`Makefile`", "`go.mod`"), paths=[".claude/settings.json", "go.mod"])
@@ -307,8 +374,11 @@ class TestWriter(Base):
         self.assertTrue(all(" " <= c <= "~" for c in PA.safe("".join(map(chr, range(0, 0x3000, 7))))))
 
     def test_normalisation(self):
-        n = PA.normalise_section
-        self.assertEqual(n("\n\n- `a`  \r\n- `b`\t\r\r\n\n"), "- `a`\n- `b`")
+        n = PA.normalise
+        self.assertEqual(n("\n\n- `a`  \r\n- `b`\t \r\n\n"), "- `a`\n- `b`")
+        self.assertEqual(n("- `a`\r- `b`"), "- `a`\r- `b`")               # a lone CR stays
+        for ch in ("\N{NO-BREAK SPACE}", "\u2028", "\x0c", "\x1f"):
+            self.assertEqual(n("- `a`" + ch), "- `a`" + ch)                 # only space and tab go
         self.assertEqual(n("- `a`\n\n- `b`"), "- `a`\n\n- `b`")           # inner blank line kept
         self.assertNotEqual(n("- `a`"), n("- `b`"))
         self.assertNotEqual(n("- `a`"), n("  - `a`"))                     # leading space is kept
@@ -318,15 +388,15 @@ class TestFullHash(Base):
     """`write` takes the full 64-hex section hash. A 12-hex (48-bit) prefix
     can be forced to collide: A and B below are a found pair with the same
     first 12 hex characters, and B unlocks one more path."""
-    A = "## Protected Paths\n\n- `Makefile` -- r0000000000135e77"
-    B = "## Protected Paths\n\n- `Makefile` -- r000000000065f2f6\n- `.github/workflows/ci.yml` -- x"
+    A = "## Protected Paths\n\n- `Makefile` -- r000000000152021b"
+    B = "## Protected Paths\n\n- `Makefile` -- r00000100002a8f88\n- `.github/workflows/ci.yml` -- x"
     LIB = TOOLING / "scripts" / "lib" / "protected-approval.py"
 
     def write_cli(self, body, want):
         import subprocess
         f = os.path.join(self.tmp, "body.md")
         with open(f, "w", encoding="utf-8") as fh:
-            fh.write(body)
+            json.dump({"title": TITLE, "body": body}, fh)
         env = {k: v for k, v in os.environ.items() if k != "CFGMS_AUTONOMOUS"}
         env.update(CFGMS_TEST_SEAMS="1", CFGMS_TEST_PROTECTED_APPROVAL_DIR=self.dir)
         r = subprocess.run([sys.executable, "-I", str(self.LIB), "write", REPO, "900", f, want],
@@ -334,18 +404,18 @@ class TestFullHash(Base):
         return r.returncode, r.stdout + r.stderr
 
     def test_the_pair_shares_a_12_hex_prefix_but_not_the_hash(self):
-        ha, hb = PA.section_hash(self.A, PF), PA.section_hash(self.B, PF)
+        ha, hb = PA.approval_hash(TITLE, self.A, PF), PA.approval_hash(TITLE, self.B, PF)
         self.assertEqual(ha[:12], hb[:12])
         self.assertNotEqual(ha, hb)
 
     def test_b_with_the_full_hash_of_a_is_refused(self):
-        rc, out = self.write_cli(self.B, PA.section_hash(self.A, PF))
+        rc, out = self.write_cli(self.B, PA.approval_hash(TITLE, self.A, PF))
         self.assertEqual(rc, 5, out)
         self.assertIn("hash_mismatch", out)
         self.assertFalse(os.path.exists(os.path.join(self.dir, "900.json")))
 
     def test_only_the_full_lowercase_hash_is_taken(self):
-        ha = PA.section_hash(self.A, PF)
+        ha = PA.approval_hash(TITLE, self.A, PF)
         for bad in (ha[:12], ha[:63], ha + "0", ha.upper(), " " + ha, ha + "\n", "g" * 64, ""):
             with self.subTest(bad=bad):
                 rc, out = self.write_cli(self.A, bad)
@@ -355,11 +425,11 @@ class TestFullHash(Base):
         rc, out = self.write_cli(self.A, ha)
         self.assertEqual(rc, 0, out)
         self.assertIn("APPROVED:#900:Makefile", out)
-        self.assertEqual(PA.check(900, self.A, PF, self.dir, REPO)[0], PA.APPROVED)
-        self.assertEqual(PA.check(900, self.B, PF, self.dir, REPO)[0], PA.CHANGED)
+        self.assertEqual(PA.check(900, TITLE, self.A, PF, self.dir, REPO)[0], PA.APPROVED)
+        self.assertEqual(PA.check(900, TITLE, self.B, PF, self.dir, REPO)[0], PA.CHANGED)
 
     def test_same_hash_needs_two_full_hashes(self):
-        ha, hb = PA.section_hash(self.A, PF), PA.section_hash(self.B, PF)
+        ha, hb = PA.approval_hash(TITLE, self.A, PF), PA.approval_hash(TITLE, self.B, PF)
         self.assertTrue(PA.same_hash(ha, ha))
         self.assertFalse(PA.same_hash(ha, hb))
         self.assertFalse(PA.same_hash(ha[:12], hb[:12]))
@@ -455,7 +525,15 @@ class TestOwnerStartWithoutApproval(EpicCase):
         session, log, notes, desc = self.run_refused()
         self.assertEqual(len(notes), 1)
         self.assertIn("approve-protected 900", notes[0])
-        self.assertIn("(section changed since approval)", notes[0])
+        self.assertIn("(title or body changed after approval)", notes[0])
+        self.assertIn("PROTECTED_STALE:#900:title or body changed after approval", log)
+
+    def test_a_title_changed_after_approval(self):
+        """The owner start hashes the title it writes to spec.md."""
+        self.f.approve_protected(900, EPIC_BODY, title="Epic: another title")
+        session, log, notes, desc = self.run_refused()
+        self.assertIn("(title or body changed after approval)", notes[0])
+        self.assertIn("PROTECTED_STALE:#900:title or body changed after approval", log)
 
     def test_the_approved_run_unlocks_and_notes_nothing(self):
         self.f.plan({"owner": [[write("Makefile", "all:\n"), write("go.mod", "module example.com/y\n"),

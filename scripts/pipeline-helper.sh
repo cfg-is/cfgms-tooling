@@ -108,28 +108,28 @@ Protected-path filing and approval:
                                                  approval record (run protected-judge <n> next).
   protected-judge <issue_num>                    Starts one fresh, independent judge session (the FSM agent
                                                  launcher, prompt devcontainer/fsm/prompts/protected-judge.md,
-                                                 no GitHub credential) on the live section. Its input is only
+                                                 no GitHub credential) on the live title and body. Its input is only
                                                  the checked body, the paths and their base-branch content.
                                                  On the judge's JUDGE_APPROVE it reads the body again and writes
-                                                 the approval record bound to the judged hash; a section that
+                                                 the approval record bound to the judged hash; an issue that
                                                  changed meanwhile is not approved. Prints
                                                  PROTECTED_JUDGED:#<n>:approved:<sha256> (exit 0) or
                                                  PROTECTED_JUDGED:#<n>:rejected:<reason> (exit 1). Every verdict
                                                  is appended to ~/.local/state/cfgms/protected-judge.log for a
                                                  person to review (and revert). Refused inside a container.
-                                                 One judge run per section hash: a second run for a hash
+                                                 One judge run per body hash: a second run for a hash
                                                  that has a verdict prints PROTECTED_JUDGE_REFUSED:#<n>:
                                                  already judged ... and starts nothing. The judge session
                                                  is read-only (Read under /fsm/context only).
   approve-protected <issue_num> <sha256>         A person's manual override (NEVER allow by a settings rule):
                                                  reads the live `## Protected Paths` section with gh, checks it
                                                  with the file-fix-protected rules (exact ASCII paths, no control
-                                                 characters), refuses unless <sha256> is the full section hash,
+                                                 characters), refuses unless <sha256> is the full body hash,
                                                  64 lowercase hex characters (protected-status prints it with
                                                  the paths), prints APPROVED:#<n>:<path> per path and writes the
                                                  approval record.
   An owner run's `## Protected Paths` section unlocks nothing unless this host holds an approval
-  record for that issue and repository with the same section text
+  record for that issue and repository with the same title-and-body hash. Any edit voids it
   (~/.local/state/cfgms/protected-approvals/<n>.json,
   mode 600; see EPIC-DESIGN.md section 7). protected-judge and approve-protected write it, and
   both refuse when CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record
@@ -137,7 +137,8 @@ Protected-path filing and approval:
 
 Protected-path status (read-only):
   protected-status <issue_num>                   PROTECTED_STATUS:#<n>:approved | not_approved | changed |
-                                                 no_section | invalid (<why>), from the live issue body; with
+                                                 needs_new_judgement | no_section | invalid (<why>), from the
+                                                 live issue body; with
                                                  a section also PROTECTED_HASH:#<n>:<sha256>,
                                                  PROTECTED_PATH:#<n>:<path> per path and
                                                  PROTECTED_REFUSED:#<n>:<problem> per reason approve-protected
@@ -1239,15 +1240,15 @@ for k in ("node_id", "html_url"):
     # approve-protected writes this host's approval record of an issue's
     # `## Protected Paths` section (fsm/protected_approval.py); without it the
     # owner start honours nothing in the section. No settings allow rule may
-    # cover it: a person answers a prompt. It takes the full section hash
+    # cover it: a person answers a prompt. It takes the full body hash
     # (64 lowercase hex characters; a short prefix can be forced to collide)
     # that protected-status printed with the paths, and refuses when the
-    # live section does not have that hash.
+    # live body does not have that hash.
     # protected-status only reads.
     verb="$cmd"
     if [ "$verb" = "approve-protected" ]; then
       if [ $# -ne 2 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] || ! [[ "$2" =~ ^[0-9a-f]{64}$ ]]; then
-        echo "ERROR: ${verb} refused — needs one issue number and the full section hash (64 lowercase hex characters)"
+        echo "ERROR: ${verb} refused — needs one issue number and the full body hash (64 lowercase hex characters)"
         echo "Usage: ${verb} <issue_num> <sha256>   (protected-status <issue_num> prints the hash and the paths)"
         exit 1
       fi
@@ -1264,7 +1265,7 @@ for k in ("node_id", "html_url"):
     STRICT_BODY_COPY="$pp_copy"
     trap strict_cleanup_copy EXIT
     chmod 600 "$pp_copy"
-    if ! gh issue view "$issue_num" --repo "$REPO" --json body -q .body > "$pp_copy"; then
+    if ! gh issue view "$issue_num" --repo "$REPO" --json title,body > "$pp_copy"; then
       echo "ERROR: ${verb} — could not read the body of ${REPO}#${issue_num}"
       exit 1
     fi
@@ -1278,7 +1279,7 @@ for k in ("node_id", "html_url"):
     pa_out=$(python3 -I "$pa_script" write "$REPO" "$issue_num" "$pp_copy" "$pp_hash" 2>&1) || rc=$?
     if [ "$rc" -eq 5 ]; then
       printf '%s\n' "$pa_out"
-      echo "ERROR: approve-protected refused — the '## Protected Paths' section of #${issue_num} does not match hash ${pp_hash}; nothing was approved. Run protected-status ${issue_num} and check the paths again."
+      echo "ERROR: approve-protected refused — the body of #${issue_num} does not match hash ${pp_hash}; nothing was approved. Run protected-status ${issue_num} and check the body again."
       exit 1
     elif [ "$rc" -eq 4 ]; then
       echo "ERROR: approve-protected refused — the body of #${issue_num} has a NUL or another control character (only tab and line ends are allowed); nothing was approved"
@@ -1298,10 +1299,10 @@ for k in ("node_id", "html_url"):
 
   protected-judge)
     # Starts one fresh, independent judge session (lib/protected-judge.py,
-    # through the FSM agent-session launcher) on the live `## Protected Paths`
-    # section of an issue. Only its exact JUDGE_APPROVE writes this host's
-    # approval record, through the same writer as approve-protected, bound to
-    # the hash of the section the judge saw. A person is not asked; every
+    # through the FSM agent-session launcher) on the live body of an issue
+    # with a `## Protected Paths` section. Only its exact JUDGE_APPROVE writes
+    # this host's approval record, through the same writer as
+    # approve-protected, bound to the hash of the body the judge saw. A person is not asked; every
     # verdict goes to ~/.local/state/cfgms/protected-judge.log for review.
     if [ $# -ne 1 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]; then
       echo "ERROR: protected-judge refused — needs exactly one issue number"
@@ -1319,7 +1320,7 @@ for k in ("node_id", "html_url"):
     STRICT_BODY_COPY="$pp_copy"
     trap strict_cleanup_copy EXIT
     chmod 600 "$pp_copy"
-    if ! gh issue view "$issue_num" --repo "$REPO" --json body -q .body > "$pp_copy"; then
+    if ! gh issue view "$issue_num" --repo "$REPO" --json title,body > "$pp_copy"; then
       echo "ERROR: protected-judge — could not read the body of ${REPO}#${issue_num}"
       exit 1
     fi

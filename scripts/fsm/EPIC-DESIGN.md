@@ -652,9 +652,9 @@ create-draft` / `materialize`). GitHub cannot show who wrote a
 `## Protected Paths` section. So the control is at the reader, and only
 the two writers below make an approval:
 
-- The record: one file per issue, `<dir>/<n>.json`, with `issue`, `repo`
-  (the repository of the issue, `cfg-is/cfgms`), `sha256` (of the
-  normalised section text), `paths` (printable ASCII only) and
+- The record: one file per issue, `<dir>/<n>.json`, with `format` (2),
+  `issue`, `repo` (the repository of the issue, `cfg-is/cfgms`), `sha256`
+  (the body hash below), `paths` (printable ASCII only) and
   `approved_at` (UTC).
   `<dir>` is `~/.local/state/cfgms/protected-approvals`, beside the trusted
   state of notes-sync (`memory-git`, `memory-sync`); the home directory
@@ -691,9 +691,12 @@ the two writers below make an approval:
   section.
 - The reader: `protected_allowlist_checked` in `epic.py`, at the owner
   start, from the body it reads then. The section unlocks a path only when
-  a record of this issue exists, its hash equals the hash of the section
+  a record of this issue exists, its hash equals the hash of the body
   read now, and the record lists the path. Any other case unlocks nothing
-  through the section: no record, a record of another section text, a file
+  through the section: no record, a record of another body
+  (`PROTECTED_STALE:#<n>:title or body changed after approval` in the run log), a
+  record without `format` 2 (an old section-hash record: needs a new
+  judgement), a file
   that is not a regular file of this user with mode 600 (a link, a loose
   mode), a directory that is not a real directory of this user with mode
   700, JSON that does not parse, a record that names another issue or
@@ -704,8 +707,8 @@ the two writers below make an approval:
   `protected_paths_unapproved`) say `Protected Paths section is not
   approved: run `pipeline-helper.sh protected-status <n>`, check the paths,
   then `pipeline-helper.sh approve-protected <n> <sha256>`` with the reason
-  (`no approval record`, `section changed since approval`, or `record not
-  usable: <why>`). The owner follow-up marker rule and the Files In Scope
+  (`no approval record`, `title or body changed after approval`, `old record
+  format: needs a new judgement`, or `record not usable: <why>`). The owner follow-up marker rule and the Files In Scope
   manifests are not changed: a marker body unlocks nothing through the
   section with or without a record, and Files In Scope needs no record.
   The REASON column of `runindex.py list` (`agent-dispatch.sh fsm-status`)
@@ -739,14 +742,16 @@ the two writers below make an approval:
   error, or a mismatch refuses the file. The refusal in `rejected.md` names
   the file and the line and says that workflow changes other than pins
   are built in an interactive session.
-- The hash: `protected_approval.section_hash`. The section is the one the
-  preflight's `extract_section` takes from the body with CRLF and CR made
-  LF; its text is normalised once (`normalise_section`: CRLF and CR to LF,
-  trailing whitespace of each line removed, leading and trailing blank
-  lines removed) and hashed with SHA-256. A change of any path, or of any
-  other text in the section, changes the hash; an edit elsewhere in the
-  body does not. A new exact `## Protected Paths` heading before or after a
-  decorated one is the section the reader takes, so it changes the hash.
+- The hash: `protected_approval.approval_hash`, of the title and the
+  whole body, Founder Notes included: what the owner's spec.md holds
+  (`# <title>`, then the body) and what the judge reads (`body.md`, the
+  same form). Both come from one read: `gh issue view --json title,body`,
+  or the board item at the owner start. The text hashed with SHA-256 is
+  `title <title as a JSON string>`, a line end, then the body normalised
+  once (`normalise`: CRLF to LF, trailing spaces and tabs of each line
+  removed, leading and trailing empty lines removed; a lone CR, a no-break
+  space or any other character stays). Any other edit changes the hash. A body
+  with no `## Protected Paths` section has no hash.
 - The writers. Both go through `lib/protected-approval.py write <repo> <n>
   <body_file> <sha256>`, which needs the hash argument and refuses when
   `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too). The
@@ -759,7 +764,7 @@ the two writers below make an approval:
     It refuses under `CFGMS_AUTONOMOUS` and inside a container (a record
     written there never reaches the host). It reads the live body into a
     private copy (mode 600) and checks it with the rules of `write` (no
-    control character, `section_paths` with no problem, the section hash);
+    control character, `section_paths` with no problem, the body hash);
     a failure prints `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts
     nothing; so does a path on the deny list (`NEVER_APPROVE`; canon
     2026-12-20: the judge may approve any protected path except the gate
@@ -778,13 +783,13 @@ the two writers below make an approval:
     record) and the file exists on the base branch; the judge prompt
     approves it only for a pin bump that the body describes; and the slice
     snapshot refuses every CI line that is not a verifiable pin (the
-    CI-file item above). One judge run per section hash: before the judge
+    CI-file item above). One judge run per body hash: before the judge
     starts, the run claims the hash with a file made exclusively in
     `~/.local/state/cfgms/protected-judge-verdicts/` (mode 700 / 600) and
     stores the verdict there; a second run for the same hash prints
     `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing,
     whatever the first verdict was, so the author cannot retry until a
-    judge approves. A changed section is a new hash. Then it starts one
+    judge approves. A changed body is a new hash. Then it starts one
     judge session with the FSM agent-session
     launcher (`agent_session.docker_argv` and `run_session`, kind and
     container `cfg-agent-protected-judge-<n>`, the fixed image-baked prompt
@@ -808,7 +813,7 @@ the two writers below make an approval:
     exited 0 is an approve; any other text, `JUDGE_REJECT:<reason>`, no
     file, a link, a non-zero exit, a timeout or a launch failure is a
     reject. On approve it reads the live body again and runs `write` with
-    the hash of the section the judge saw: a section that changed while the
+    the hash of the body the judge saw: a body that changed while the
     judge ran ends in `hash_mismatch` and no record. Every judged run
     appends one JSON line (`issue`, `repo`, `paths`, `sha256`, `verdict`,
     `reason`, `at`) to `~/.local/state/cfgms/protected-judge.log` (mode
@@ -821,12 +826,12 @@ the two writers below make an approval:
     `strict-protected-paths.py body-list` (no NUL or other control
     character, one section, every line one exact path in backticks: no
     glob, no directory, printable ASCII only), refuses unless `<sha256>` is
-    the full section hash (exactly 64 lowercase hex characters, compared
+    the full body hash (exactly 64 lowercase hex characters, compared
     with `hmac.compare_digest`; a 12-character prefix was forced to collide
     in 23 seconds, so no prefix is taken), prints
     `APPROVED:#<n>:<path>` per path and writes the record. It writes nothing
-    when a check fails. The hash binds the approval to the section the
-    person saw in `protected-status`: a section changed after that is
+    when a check fails. The hash binds the approval to the body the
+    person saw in `protected-status`: a body changed after that is
     refused. It is a person's manual override: **the product repository
     must not add a settings allow rule for it**, so a person answers the
     permission prompt each time.
