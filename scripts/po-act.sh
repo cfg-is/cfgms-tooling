@@ -238,7 +238,7 @@
 #                                   AUDIT_CLOSE_REFUSED:... (exit 2 usage, 3). Records a step only
 #                                   in an open cycle, so it needs no cycle-end. See audit_close.py.
 #                                   COMPLETE is refused while a held question of the epic is open
-#                                   (neither a canon decision nor a trusted epic body line
+#                                   (neither a canon decision nor a Reeve-written epic body line
 #                                   `Settled held question: <file>` names its held/ file):
 #                                   AUDIT_CLOSE_REFUSED:<N>:held_open.
 #   audit-context <N>               What the epic audit reads (epic_audit.py context): the last owner

@@ -92,8 +92,8 @@ comment) | gaps_secret_check_failed (the check did not run) | autonomous (CFGMS_
 empty/0/false/no) and the run refusals above (exit 3).
 COMPLETE is refused while a held question of the epic is open (canon
 2026-12-09-an-epic-closes-only-when-each-held-question-is-settled; open_held):
-settled only when a canon decision, or a `Settled held question:` line of a
-trusted epic body (body_settles), names its file;
+settled only when a canon decision, or a `Settled held question:` line of an
+epic body written only by Reeve's App (body_settles), names its file;
 :<N>:held_open (<file>, ...) | :<N>:held_unknown:<why> (exit 3).
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
@@ -140,7 +140,6 @@ RETRY_AFTER_RE = re.compile(r"retry-after:?\s*(\d+)", re.I)
 # The credential-shape check of pipeline-helper.sh (secret-check), used, not
 # copied: always the helper beside this file, never a test stand-in.
 SECRET_CHECK_HELPER = HERE / "pipeline-helper.sh"
-HELD_DATED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9]+)-")
 HELD_MAX = 64 * 1024
 DECISION_MAX = 256 * 1024
 SETTLED_PREFIX = "Settled held question:"
@@ -428,8 +427,9 @@ def post_comment(repo, n, body, step):
 
 # --- main -----------------------------------------------------------------
 
-def _read_text(path, cap):
-    """Text of a regular file (no link), at most `cap` bytes; None otherwise."""
+def _read_text(path, cap, strict=False):
+    """Text of a regular file (no link), at most `cap` bytes; None when it is
+    not one or (strict) not UTF-8."""
     try:
         fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
@@ -437,14 +437,20 @@ def _read_text(path, cap):
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             return None
-        return os.read(fd, cap).decode("utf-8", errors="replace")
+        data = os.read(fd, cap)
     finally:
         os.close(fd)
+    try:
+        return data.decode("utf-8", errors="strict" if strict else "replace")
+    except UnicodeDecodeError:
+        return None
 
 
 def _front_matter(text):
-    lines = (text or "").split("\n")
-    if not lines or lines[0].strip() != "---":
+    """{key: value} of the front matter (BOM and a trailing ` # comment`
+    dropped), or None when there is none."""
+    lines = (text or "").lstrip("\ufeff").split("\n")
+    if lines[0].strip() != "---":
         return None
     fm = {}
     for line in lines[1:]:
@@ -452,20 +458,32 @@ def _front_matter(text):
             return fm
         k, sep, v = line.partition(":")
         if sep:
-            fm[k.strip()] = v.strip().strip("'\"")
+            fm[k.strip()] = re.sub(r"\s+#.*$", "", v.strip()).strip().strip("'\"")
     return None
 
 
-def _names_epic(name, n):
-    m = HELD_DATED_RE.match(name)
-    return m.group(1) == str(n) if m else ("-%d-" % n) in name
+def _held_meta(path):
+    """(epic, outcome) of a held file, or None when it cannot be read or parsed."""
+    fm = _front_matter(_read_text(path, HELD_MAX, strict=True))
+    if fm is None:
+        return None
+    epic, outcome = fm.get("epic", ""), fm.get("outcome", "").lower()
+    if not re.fullmatch(r"[0-9]+", epic) or outcome not in ("held", "decided", "sent-back"):
+        return None
+    return int(epic), outcome
+
+
+def _names(text, name):
+    """True when `name` is a whole token of `text` (not part of a longer name)."""
+    return re.search(r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_~-]|\.[A-Za-z0-9])" % re.escape(name),
+                     text) is not None
 
 
 def open_held(n, memory, canon):
     """(open held file names, None) or (None, why). A held file is
-    <memory>/held/*.md with `epic: n` and `outcome: held` (or a name that
-    names epic n and no readable front matter); it is settled when a canon
-    decisions/*.md names its file name."""
+    <memory>/held/*.md with `epic: n` and `outcome: held`; any held/*.md that
+    cannot be read or parsed makes the answer unknown. It is settled when a
+    canon decisions/*.md names its file name."""
     held_dir = os.path.join(memory or "", "held")
     dec_dir = os.path.join(canon or "", "decisions")
     if not memory or not os.path.isdir(held_dir):
@@ -481,49 +499,36 @@ def open_held(n, memory, canon):
     for name in held_names:
         if not name.endswith(".md"):
             continue
-        fm = _front_matter(_read_text(os.path.join(held_dir, name), HELD_MAX))
-        epic = (fm or {}).get("epic", "")
-        outcome = (fm or {}).get("outcome", "")
-        if re.fullmatch(r"[0-9]+", epic) and outcome in ("held", "decided", "sent-back"):
-            if int(epic) == n and outcome == "held":
-                found.append(name)
-        elif _names_epic(name, n):
+        meta = _held_meta(os.path.join(held_dir, name))
+        if meta is None:
+            return None, "unparsable (%s)" % re.sub(r"[^A-Za-z0-9._-]", "?", name)
+        if meta == (n, "held"):
             found.append(name)
     if not found:
         return [], None
     canon_text = "\n".join(_read_text(os.path.join(dec_dir, d), DECISION_MAX) or ""
                            for d in dec_names if d.endswith(".md"))
-    return [name for name in found if not re.search(
-        r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_-])" % re.escape(name), canon_text)], None
+    return [name for name in found if not _names(canon_text, name)], None
 
 
 def body_settles(repo, n, names, rest_body=None):
-    """The `names` that a `Settled held question: <file>` line of epic n's
-    body names, when the body is trusted: its author and every body edit
-    (complete list) are a pipeline identity, the login audit-close and
-    techlead post as (epic_audit.poster_login) or Reeve's App
-    (adr_publish._is_reeve) — the #219 rule of validator.flake_tests — and the
-    REST body equals the GraphQL one. Any read or check that fails: none."""
+    """The `names` that a line of epic n's body starting `Settled held
+    question:` names, when only Reeve's App (adr_publish._is_reeve) wrote the
+    body: author and every edit (complete list; the #219 rule), and the REST
+    body equals the GraphQL one. Any read or check that fails: none."""
     owner, _, name = repo.partition("/")
     try:
         import adr_publish  # noqa: E402
-        import epic_audit  # noqa: E402 (epic_audit imports this module)
         if rest_body is None:
             rest_body = gh_json(["repos/%s/issues/%d" % (repo, n)], "issue_read").get("body")
-        poster = epic_audit.poster_login()
-
-        def trusted(actor):
-            return isinstance(actor, dict) and (
-                adr_publish._is_reeve(actor)
-                or (actor.get("__typename") == "User" and actor.get("login") == poster))
         issue = gh_json(["graphql", "-f", "query=%s" % BODY_EDITS_QUERY, "-F", "owner=%s" % owner,
                          "-F", "name=%s" % name, "-F", "n=%d" % n],
                         "body_edits")["data"]["repository"]["issue"]
         edits = issue["userContentEdits"]
         nodes = edits["nodes"]
         ok = (isinstance(nodes, list) and (edits.get("totalCount") or 0) <= len(nodes)
-              and trusted(issue.get("author"))
-              and all(isinstance(e, dict) and trusted(e.get("editor")) for e in nodes)
+              and adr_publish._is_reeve(issue.get("author"))
+              and all(isinstance(e, dict) and adr_publish._is_reeve(e.get("editor")) for e in nodes)
               and isinstance(issue.get("body"), str) and issue["body"] == (rest_body or ""))
     except Exception:  # noqa: BLE001 -- any failure leaves the question open
         return set()
@@ -531,8 +536,7 @@ def body_settles(repo, n, names, rest_body=None):
         return set()
     lines = [ln[len(SETTLED_PREFIX):] for ln in issue["body"].splitlines()
              if ln.startswith(SETTLED_PREFIX)]
-    return {x for x in names if any(re.search(
-        r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_-])" % re.escape(x), ln) for ln in lines)}
+    return {x for x in names if any(_names(ln, x) for ln in lines)}
 
 
 def held_gate(n, repo):

@@ -246,6 +246,15 @@ class EpicAudit(ac.AuditClose):
         self.assertTrue(self.lines[0].endswith(":held=unknown"), self.lines)
         self.assertIn("unknown: no_canon_dir", self.ctx_text())
 
+    def test_context_applies_the_body_settle(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.held_file("2026-12-20-7-open.md")
+        self.held_file("2026-12-20-7-by-body.md")
+        self.body_world("Settled held question: held/2026-12-20-7-by-body.md")
+        self.context()
+        self.assertTrue(self.lines[0].endswith(":held=1"), self.lines)
+        self.assertNotIn("by-body", self.ctx_text())
+
     def test_context_failures(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         self.world(fail=[{"match": "comments", "err": "boom", "times": 5}])

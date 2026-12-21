@@ -353,7 +353,13 @@ class AuditClose(unittest.TestCase):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
         self.held_file("2026-12-20-7-root-cert.md")
-        (self.decisions / "d.md").write_text("held/x-2026-12-20-7-root-cert.md\n")
+        for d, text in (("d.md", "held/x-2026-12-20-7-root-cert.md\n"),
+                        ("e.md", "held/2026-12-20-7-root-cert.md.orig\n"),
+                        ("f.md", "held/2026-12-20-7-root-cert.md-old\nheld/2026-12-20-7-root-cert.md~\n"),
+                        ("g.md.orig", "held/2026-12-20-7-root-cert.md\n"),
+                        ("h.md~", "held/2026-12-20-7-root-cert.md\n"),
+                        ("i.txt", "held/2026-12-20-7-root-cert.md\n")):
+            (self.decisions / d).write_text(text)
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
         self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)")
 
@@ -361,19 +367,47 @@ class AuditClose(unittest.TestCase):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
         self.held_file("2026-12-20-8-other-epic.md", epic=8)
+        self.held_file("2026-12-20-77-other-epic.md", epic=77)
         self.held_file("2026-12-20-7-decided.md", outcome="decided")
         self.held_file("2026-12-20-7-sent-back.md", outcome="sent-back")
         self.audit("7", "--verdict", "COMPLETE")
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
 
-    def test_an_unparsable_held_file_naming_the_epic_refuses(self):
+    def test_lenient_front_matter_is_read(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
-        self.held_file("2026-12-20-7-broken.md", text="no front matter\n")
-        # the date part of a name is not an epic number
-        self.held_file("2026-07-20-9-broken.md", text="no front matter\n")
+        self.held_file("a.md", text="﻿---\nepic: 7 # the epic\noutcome: Held\n---\n")
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-broken.md)")
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_open (a.md)")
+
+    def test_any_unparsable_held_file_refuses(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        cases = {
+            "no-front-matter.md": "no front matter\n",
+            "list-epic.md": "---\nepic: [7]\noutcome: held\n---\n",
+            "odd-outcome.md": "---\nepic: 7\noutcome: maybe\n---\n",
+            "no-outcome.md": "---\nepic: 9\n---\n",
+            "unclosed.md": "---\nepic: 9\noutcome: held\n",
+        }
+        for name, text in sorted(cases.items()):
+            self.world()
+            self.held_file(name, text=text)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+            self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (%s)" % name)
+            (self.held / name).unlink()
+        self.world()
+        (self.held / "binary.md").write_bytes(b"---\nepic: 9\narea: \xff\xfe\noutcome: held\n---\n")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (binary.md)")
+        (self.held / "binary.md").unlink()
+        self.held_file("target.txt", epic=9)
+        (self.held / "link.md").symlink_to(self.held / "target.txt")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (link.md)")
+        (self.held / "link.md").unlink()
+        (self.held / "dir.md").mkdir()
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (dir.md)")
 
     def test_a_missing_memory_or_canon_dir_refuses(self):
         write_run(self.runs, RUN, 7, REPORT)
@@ -385,73 +419,78 @@ class AuditClose(unittest.TestCase):
                    env_extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
         self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:no_canon_dir")
 
-    def body_world(self, line, editors=("orc-bot",), total=None, author="orc-bot"):
+    def body_world(self, line, editors=("cfg-reeve",), total=None, author="cfg-reeve",
+                   rest_line=None):
         def actor(login):
             # GraphQL: Reeve's App is the Bot `cfg-reeve` (REST cfg-reeve[bot])
             return {"__typename": "Bot" if login == "cfg-reeve" else "User", "login": login}
         body = "## Scope\n\n%s\n" % line
-        self.world(issues={"7": {"state": "OPEN", "body": body}},
+        rest = body if rest_line is None else "## Scope\n\n%s\n" % rest_line
+        self.world(issues={"7": {"state": "OPEN", "body": rest}},
                    gql_issue={"body": body, "author": actor(author),
                               "userContentEdits": {
                                   "totalCount": len(editors) if total is None else total,
                                   "nodes": [{"editor": actor(e)} for e in editors]}})
 
+    LINE = "Settled held question: held/2026-12-20-7-root-cert.md (moved to #9)"
+    REFUSED = ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"]
+
+    def assert_body_refused(self, *args, **kw):
+        self.body_world(*args, **kw)
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, self.REFUSED)
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        self.assertEqual(self.comments(), [])
+
     def test_a_body_line_written_by_reeve_settles(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.held_file("2026-12-20-7-root-cert.md")
-        self.body_world("Settled held question: held/2026-12-20-7-root-cert.md",
-                        editors=("cfg-reeve", "orc-bot", "cfg-reeve"), author="cfg-reeve")
+        self.body_world(self.LINE, editors=("cfg-reeve", "cfg-reeve"))
         self.audit("7", "--verdict", "COMPLETE")
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
 
-    def test_a_body_by_another_login_does_not_settle(self):
+    def test_a_body_by_anyone_but_reeve_does_not_settle(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.held_file("2026-12-20-7-root-cert.md")
-        line = "Settled held question: held/2026-12-20-7-root-cert.md"
-        refused = ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"]
-        for author, editors in (("cfg-reeve", ("cfg-reeve", "random-user")),
-                                ("random-user", ("cfg-reeve",))):
-            self.body_world(line, editors, author=author)
-            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-            self.assertEqual(self.lines, refused)
-            self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        # the poster login (orc-bot) too: an owner may hold its token
+        for author, editors in (("cfg-reeve", ("cfg-reeve", "orc-bot")),
+                                ("orc-bot", ("cfg-reeve",)),
+                                ("random-user", ()),
+                                ("cfg-reeve", ("random-user",))):
+            self.assert_body_refused(self.LINE, editors, author=author)
         # a User that only shares Reeve's login is not Reeve's App
+        self.body_world(self.LINE)
         w = self.read_world()
         w["gql_issue"]["author"] = {"__typename": "User", "login": "cfg-reeve"}
-        w["gql_issue"]["userContentEdits"] = {"totalCount": 0, "nodes": []}
         self.world_path.write_text(json.dumps(w))
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, refused)
-
-    def test_complete_closes_when_a_trusted_body_line_settles_the_held_file(self):
-        write_run(self.runs, RUN, 7, REPORT)
-        self.held_file("2026-12-20-7-root-cert.md")
-        self.body_world("Settled held question: held/2026-12-20-7-root-cert.md (moved to #9)")
-        self.audit("7", "--verdict", "COMPLETE")
-        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        self.assertEqual(self.lines, self.REFUSED)
 
     def test_a_body_line_naming_another_file_does_not_settle(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.held_file("2026-12-20-7-root-cert.md")
-        self.body_world("Settled held question: held/2026-12-20-7-other.md")
-        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"])
-        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
-        self.assertEqual(self.comments(), [])
+        self.assert_body_refused("Settled held question: held/2026-12-20-7-other.md")
+        self.assert_body_refused("Settled held question: held/2026-12-20-7-root-cert.md.orig")
 
-    def test_an_untrusted_or_unchecked_body_edit_does_not_settle(self):
+    def test_the_line_must_start_with_the_prefix(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.held_file("2026-12-20-7-root-cert.md")
-        line = "Settled held question: held/2026-12-20-7-root-cert.md"
-        for editors, total in ((("orc-bot", "mallory"), None), (("orc-bot",), 101)):
-            self.body_world(line, editors, total)
-            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"])
-            self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        self.assert_body_refused("Not yet. " + self.LINE)
+        self.assert_body_refused("- " + self.LINE)
+
+    def test_the_rest_body_must_equal_the_graphql_body(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.held_file("2026-12-20-7-root-cert.md")
+        self.assert_body_refused(self.LINE, rest_line="(line removed since)")
+
+    def test_an_incomplete_or_unreadable_edit_history_does_not_settle(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.held_file("2026-12-20-7-root-cert.md")
+        self.assert_body_refused(self.LINE, ("cfg-reeve",), total=101)
         # the edit history cannot be read: not settled
-        self.world(issues={"7": {"state": "OPEN", "body": line + "\n"}})
+        self.world(issues={"7": {"state": "OPEN", "body": self.LINE + "\n"}})
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"])
+        self.assertEqual(self.lines, self.REFUSED)
 
     def test_incomplete_is_not_held_back(self):
         write_run(self.runs, RUN, 7, REPORT)
