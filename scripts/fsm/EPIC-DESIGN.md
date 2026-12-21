@@ -99,10 +99,10 @@ token.
   group and the account is (the files of the run then get group `tss`).
   `CFGMS_FSM_ALLOW_CREDENTIALS_FILE=1` starts the
   owner with the credentials file. The owner does not need remote control.
-- **Models** **[F]**: the owner runs on Opus (`claude-opus-5-5`), set by an
-  `owner` segment in `model-routing.yaml` (read from the harness path, so the
-  owner cannot change its own model). A run that resumes keeps the model its
-  owner session started with; only a new run reads the segment. The container sets
+- **Models** **[F]**: the owner's model is the `owner` line of cfgms
+  `.claude/model-routing.yaml` (read from the harness path, so the owner
+  cannot change its own model). A new run reads it; a running or resumed
+  run keeps the model in its run snapshot. The container sets
   `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`: a helper with no model of its own
   runs on Sonnet. Order per the Claude Code docs: a model the owner passes
   for one call, then the `model:` line of the helper's definition, then this
