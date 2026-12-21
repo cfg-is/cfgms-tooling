@@ -718,6 +718,10 @@ def context_mode(n, run_id, mode):
             recorded = rec["mode"]
             if BASE_RE.match(str(rec.get("base") or "")):
                 base = rec["base"]
+    if why:
+        # no record of this audit (a replay after the record was used up): the
+        # mode the caller names is all there is; a COMPLETE is refused later
+        return (mode or recorded), None, why
     if mode is not None and mode != recorded:
         refuse(n, "mode_mismatch:%s" % recorded)
     return recorded, base, why
@@ -749,13 +753,14 @@ def in_scope(path, pats):
     return False
 
 
-def head_check(base, body):
+def head_check(n, base, body):
     """None when a COMPLETE from an audit at origin commit `base` may close
     the epic now, else the reason. origin/main is fetched; `base` must be on
     it. Commits that landed since only matter when one changed a path of the
     epic's `## Files In Scope` (head_moved): on a busy main unrelated PRs do
     not stop a close, a change inside the scope means audit again. An epic
-    with no Files In Scope cannot be attributed, so it closes."""
+    with no Files In Scope cannot be attributed, so it closes, and says so
+    (AUDIT_HEAD_UNCHECKED) when commits landed since `base`."""
     d = os.environ.get("AUDIT_CLOSE_REPO_DIR") or ""
 
     def git(*args):
@@ -775,8 +780,11 @@ def head_check(base, body):
     if r is None or r.returncode != 0:
         return "head_unknown"
     pats = files_in_scope(body)
-    if pats and any(in_scope(f, pats) for f in r.stdout.splitlines() if f):
+    changed = [f for f in r.stdout.splitlines() if f]
+    if pats and any(in_scope(f, pats) for f in changed):
         return "head_moved"
+    if not pats and changed:
+        print("AUDIT_HEAD_UNCHECKED:%d:no_files_in_scope" % n)
     return None
 
 
@@ -785,6 +793,18 @@ def full_hint(n):
     from a repeat audit: the next audit-context makes a full audit."""
     d = os.environ.get("AUDIT_CONTEXT_DIR") or ""
     return os.path.join(d, "epic-%d-full.json" % n) if d else None
+
+
+def is_ancestor(old, new):
+    d = os.environ.get("AUDIT_CLOSE_REPO_DIR") or ""
+    if not d:
+        return False
+    try:
+        r = subprocess.run(["git", "-C", d, "merge-base", "--is-ancestor", old, new],
+                           capture_output=True, timeout=CALL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
 
 
 def newer_head(new, old):
@@ -808,7 +828,7 @@ def newer_head(new, old):
 
 
 def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None,
-              closeout_text=None, record_why=None):
+              closeout_text=None, record_why=None, base_given=False):
     run_id = run_row["run_id"]
     changed = False
 
@@ -853,9 +873,9 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
                 except OSError:
                     pass
             refuse(n, "complete_needs_full_audit")
-        if not base:
+        if not base or not base_given:
             refuse(n, "complete_needs_base")
-        why = head_check(base, str(issue.get("body") or ""))
+        why = head_check(n, base, str(issue.get("body") or ""))
         if why:
             refuse(n, "complete_" + why)
 
@@ -932,13 +952,18 @@ def main(argv):
     if verdict == "COMPLETE" and mode is None:
         refuse(n, "complete_needs_mode", EXIT_USAGE)
     mode, rec_base, record_why = context_mode(n, run_row["run_id"], mode)
+    base_given = bool(base)
     if base and rec_base and base != rec_base:
-        refuse(n, "base_mismatch:%s" % rec_base)
-    base = rec_base or base
+        # the audit's own base (the workflow's baseSha) may be newer than the
+        # record's, never older: a second audit-context moves the record up
+        if not is_ancestor(rec_base, base):
+            refuse(n, "base_mismatch:%s" % rec_base)
+    else:
+        base = rec_base or base
     hint = full_hint(n)
     try:
         close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode, closeout_text,
-                  record_why)
+                  record_why, base_given)
         # a record serves one close-out
         for path in ([record_path(n)] if not record_why and record_path(n) else []) + \
                 ([hint] if hint and not record_why and mode in ("full", "light") else []):

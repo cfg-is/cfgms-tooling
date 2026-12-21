@@ -298,6 +298,8 @@ class AuditClose(unittest.TestCase):
         if record and "--verdict" in args[:-1] and args[args.index("--verdict") + 1] == "COMPLETE":
             if "--mode" not in args:
                 args += ["--mode", "full"]
+            if "--base" not in args:
+                args += ["--base", FXHEAD]
             run = args[args.index("--expect-run") + 1] if "--expect-run" in args else RUN
             if not self.own_record:
                 self.context_record(run, args[args.index("--mode") + 1], base=FXHEAD, own=False)
@@ -1223,6 +1225,57 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
         self.assertFalse(self.hint().exists())
 
+    def test_a_complete_needs_the_base_the_audit_used_and_it_may_be_newer_than_the_record(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        newer = self.fx_commit("docs/b.md", "b\n")
+        # no --base: refused, nothing written
+        self.context_record(RUN, "full", base=FXHEAD)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3, record=False)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_base"])
+        self.assertEqual((self.posts(), self.pq), ([], []))
+        # a second audit-context moved the record up past the audit's base: refused
+        self.context_record(RUN, "full", base=newer)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", "--base", FXHEAD, expect_rc=3, record=False)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:base_mismatch:%s" % newer])
+        self.assertEqual(self.posts(), [])
+        # the audit used a newer base than the record: the audit's base is the one recorded
+        self.context_record(RUN, "full", base=FXHEAD)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", "--base", newer, record=False)
+        self.assertIn("verdict=COMPLETE base=%s" % newer, self.comments()[-1])
+
+    def test_replaying_an_incomplete_after_its_record_was_used_up_is_already_done(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.context_record(RUN, "incremental", base=FXHEAD)
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--mode", "incremental")
+        self.assertFalse((self.root / "cache" / "audit-context" / "epic-7.json").exists())
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--mode", "incremental")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN)
+        self.assertEqual(len(self.read_world()["comments"]["7"]), 2)
+
+    def test_a_close_with_no_files_in_scope_says_that_the_head_was_not_checked(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertNotIn("AUDIT_HEAD_UNCHECKED:7:no_files_in_scope", self.lines)  # nothing landed since
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        write_run(self.runs, RUN, 7, REPORT)
+        self.own_record = False
+        self.fx_commit("docs/other.md", "x\n")
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[0], "AUDIT_HEAD_UNCHECKED:7:no_files_in_scope")
+        # an epic with a Files In Scope section is checked: no such line
+        self.own_record = False
+        self.world(issues={"7": {"state": "OPEN", "body": self.SCOPE_BODY}})
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        write_run(self.runs, RUN, 7, REPORT)
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertNotIn("AUDIT_HEAD_UNCHECKED:7:no_files_in_scope", self.lines)
+
     def test_an_audit_with_no_record_keeps_the_note(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
@@ -1271,7 +1324,7 @@ class AuditClose(unittest.TestCase):
         self.context_record(RUN, "full", base=FXHEAD)
         self.refused_complete("complete_needs_context:other_run", "--expect-run", self.MANUAL)
         self.context_record(self.MANUAL, "full", base=FXHEAD)
-        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", "--expect-run", self.MANUAL, record=False)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", "--base", FXHEAD, "--expect-run", self.MANUAL, record=False)
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % self.MANUAL)
 
     def test_a_complete_needs_the_mode_of_the_workflow(self):
@@ -1340,7 +1393,7 @@ class AuditClose(unittest.TestCase):
         shutil.rmtree(self.runs)
         self.runs.mkdir()
         write_run(self.runs, RUN, 7, REPORT)
-        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3, record=False)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", "--base", "f" * 40, expect_rc=3, record=False)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_head_unknown"])
 
     # --- a later audit of the same run ----------------------------------------------------
@@ -1350,7 +1403,8 @@ class AuditClose(unittest.TestCase):
         write_run(self.runs, RUN, 7, REPORT)
         self.context_record(RUN, mode, base=record_base)
         self.world(comments={"7": comments})
-        return self.audit("7", "--verdict", verdict, *extra, "--mode", mode, expect_rc=expect_rc, record=False)
+        base = ["--base", record_base] if record_base and verdict == "COMPLETE" else []
+        return self.audit("7", "--verdict", verdict, *extra, "--mode", mode, *base, expect_rc=expect_rc, record=False)
 
     def old(self, verdict, base, extra=""):
         return {"author_association": "OWNER", "user": {"login": "orc-bot"},
@@ -1500,11 +1554,11 @@ class AuditClose(unittest.TestCase):
         self.world(issues={"7": {"state": "closed"}})
         # no record: full; a declared incremental mode is refused
         self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3, record=False)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
-        # a record for another run: full
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_context:no_record"])
+        # a record for another run: none for this audit
         self.context_record("epic-7-20261201T000000Z-000001", "incremental")
         self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_context:other_run"])
         # the run's record says incremental: full is refused
         self.context_record(RUN, "incremental")
         self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3)

@@ -330,7 +330,8 @@ class EpicAudit(ac.AuditClose):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         self.context_record(RUN, mode, base=record_base)
         self.world(comments={"7": comments})
-        return self.po("audit-close", "7", "--verdict", verdict, *extra, "--mode", mode, expect_rc=expect_rc)
+        base = ["--base", record_base] if record_base and verdict == "COMPLETE" else []
+        return self.po("audit-close", "7", "--verdict", verdict, *extra, "--mode", mode, *base, expect_rc=expect_rc)
 
     def test_a_newer_head_replaces_an_incomplete_with_a_complete(self):
         newer = self.commit("pkg/b.go", "package b\n")
@@ -386,7 +387,8 @@ class EpicAudit(ac.AuditClose):
         manual = "manual-20261221T1030"
         self.context_record(manual, "full", base=newer)
         self.world(comments={"7": [c(mk(manual, "INCOMPLETE", " scope=in base=" + self.base, "g"))]})
-        self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", manual, "--mode", "full")
+        self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", manual, "--mode", "full",
+                "--base", newer)
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % manual)
 
     def test_context_for_a_manual_audit_records_that_run(self):
@@ -408,11 +410,13 @@ class EpicAudit(ac.AuditClose):
         self.context()
         self.assertIn(":mode=incremental:", self.lines[0])
         self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", RUN, "--mode", "incremental",
-                expect_rc=3)
+                "--base", self.base, expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_full_audit"])
         self.context()
         self.assertIn(":mode=full:why=full_before_close:", self.lines[0])
-        self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", RUN, "--mode", "full")
+        head = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())["base"]
+        self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", RUN, "--mode", "full",
+                "--base", head)
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
         self.assertFalse((self.root / "cache" / "audit-context" / "epic-7-full.json").exists())
 
