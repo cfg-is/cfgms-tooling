@@ -56,14 +56,14 @@ def result(verdict, exit_code=0, infra_kind=""):
 
 
 class FakeDocker:
-    """kill / rm_force / running_names / label of adapters.DockerCLI."""
+    """kill / rm_force / container_names / label of adapters.DockerCLI."""
 
     def __init__(self):
         self.mu = threading.Lock()
         self.killed = []
         self.removed = []
         self.events = {}          # container name -> Event that ends its run
-        self.leftovers = {}       # running container name -> run_id label
+        self.leftovers = {}       # container name -> (run_id label, status)
 
     def event(self, name):
         with self.mu:
@@ -78,12 +78,16 @@ class FakeDocker:
         self.removed.append(name)
         self.leftovers.pop(name, None)
 
-    def running_names(self, prefix):
-        return [n for n in self.leftovers if n.startswith(prefix)]
+    def container_names(self, prefix, *, label="", all_states=False):
+        key, _, value = label.partition("=")
+        assert key in ("", "run_id")
+        return [n for n, (rid, status) in self.leftovers.items()
+                if n.startswith(prefix) and (all_states or status == "running")
+                and (not label or rid == value)]
 
     def label(self, name, key):
         assert key == "run_id"
-        return self.leftovers[name]
+        return self.leftovers[name][0]
 
 
 class FakeLock:
@@ -109,6 +113,8 @@ class Case(unittest.TestCase):
         self.argvs = []           # docker_argv calls: {"name", "tmp_dir"}
         self.others = []          # live runs that wait for their first validator
         self.capacity_ok = True
+        self.clones = []          # build_clone destinations
+        self.during_clone = None  # called while a clone is built
         self.addCleanup(self.end_all)
         patches = [
             mock.patch.object(validator, "image_id", lambda docker: None),
@@ -158,6 +164,9 @@ class Case(unittest.TestCase):
 
     # --- the fakes -------------------------------------------------------------------
     def build_clone(self, repo, dest, *a, **k):
+        self.clones.append(str(dest))
+        if self.during_clone:
+            self.during_clone()
         Path(dest).mkdir(parents=True, exist_ok=True)
 
     def docker_argv(self, name, *a, tmp_dir=None, **k):
@@ -407,13 +416,20 @@ class StopAndResume(Case):
         self.start_all()
         old = dict(self.sup._vals)
         # a crash: the supervisor is gone, its two containers still run
-        self.docker.leftovers = {self.name(1): RUN_ID, self.name(2): RUN_ID,
-                                 "cfg-validate-epic-901-v1": "epic-901-other"}
+        self.docker.leftovers = {self.name(1): (RUN_ID, "running"),
+                                 self.name(2): (RUN_ID, "running"),
+                                 # exited, never collected; the one name of older code
+                                 "cfg-validate-epic-900": (RUN_ID, "exited"),
+                                 "cfg-validate-epic-901-v1": ("epic-901-other", "running"),
+                                 "cfg-validate-epic-902-v1": ("epic-902-other", "exited")}
         (self.run.p("cache") / "tmp").mkdir()        # an older supervisor's one temp folder
         again = self.supervisor(2)
         again.remove_leftover_validators()
-        self.assertEqual(sorted(self.docker.removed), [self.name(1), self.name(2)])
-        self.assertIn("cfg-validate-epic-901-v1", self.docker.leftovers, "another run's stays")
+        self.assertEqual(sorted(self.docker.removed),
+                         ["cfg-validate-epic-900", self.name(1), self.name(2)])
+        self.assertEqual(sorted(self.docker.leftovers),
+                         ["cfg-validate-epic-901-v1", "cfg-validate-epic-902-v1"],
+                         "other runs' stay, running or exited")
         self.assertFalse((self.run.p("cache") / "tmp-v").exists())
         self.assertFalse((self.run.p("cache") / "tmp").exists())
         self.assertTrue(all(not (v["vdir"] / "repo").exists() for v in old.values()))
@@ -437,12 +453,35 @@ class Fairness(Case):
         self.start_all()
         self.assertEqual([v["slice"] for v in self.sup._vals.values()], [1],
                          "the first one never waits for other runs")
+        self.assertEqual(len(self.clones), 1, "no clone is built for a start that must wait")
         notes = [r.get("info", "") for r in self.recs("note")]
         self.assertTrue(any("a second validator waits" in t for t in notes), notes)
         self.others = []
         self.sup._capacity_due = 0
         self.sup.start_validation()
         self.assertEqual(sorted(v["slice"] for v in self.sup._vals.values()), [1, 3])
+
+    def test_a_run_that_starts_to_wait_during_the_clone_build_gets_the_slot(self):
+        # run Y begins to wait for its first validator while this run builds
+        # the clone of its second: checked again under the capacity lock
+        self.to_validate(1)
+        self.to_validate(3)
+        self.sup.start_validation()
+        self.assertEqual(len(self.sup._vals), 1)
+
+        def y_waits():
+            self.others = ["epic-777-y"]
+        self.during_clone = y_waits
+        self.sup.start_validation()
+        self.assertEqual([v["slice"] for v in self.sup._vals.values()], [1], "no second container")
+        self.assertEqual(len(self.argvs), 1)
+        self.assertIsNotNone(self.sup._pending_clone, "the built clone is kept")
+        self.during_clone = None
+        self.others = []
+        self.sup._capacity_due = 0
+        self.sup.start_validation()
+        self.assertEqual(sorted(v["slice"] for v in self.sup._vals.values()), [1, 3])
+        self.assertEqual(len(self.clones), 2, "the kept clone is used, not built again")
 
     def test_an_unreadable_run_list_holds_the_second_one(self):
         self.to_validate(1)

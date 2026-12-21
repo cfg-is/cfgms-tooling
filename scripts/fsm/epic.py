@@ -1542,12 +1542,14 @@ class EpicSupervisor(sup.Supervisor):
 
     def remove_leftover_validators(self):
         """At a (re)start: remove the validator containers an earlier
-        supervisor of this run left (a crash or a signal), found by the
-        `run_id` label, so none runs on beside the ones this process starts.
-        No other process drives this run (the run lock), so none of them is
-        in use. Their temp folders go with them."""
+        supervisor of this run left (a crash or a signal), running or
+        exited, found by the `run_id` label, so none runs on beside the ones
+        this process starts and none stays on disk. No other process drives
+        this run (the run lock), so none of them is in use. Their temp
+        folders go with them."""
         try:
-            names = self.svc.docker.running_names("cfg-validate-")
+            names = self.svc.docker.container_names(
+                "cfg-validate-", label=f"run_id={self.run.run_id}", all_states=True)
         except Exception as exc:
             self.run.append("note", warning=f"validator containers not checked: {type(exc).__name__}")
             names = []
@@ -1666,6 +1668,10 @@ class EpicSupervisor(sup.Supervisor):
                 self._capacity_due = now + CAPACITY_LOCK_RETRY_SECS
                 self.note_once(("capacity_lock", n, rnd),
                                info=f"slice {n}: validator waits for the host capacity lock")
+                keep = True
+            elif self._vals and self._others_wait_for_a_first(n, rnd, time.time()):
+                # another run began to wait for its first validator while
+                # this clone was built: the slot is its; the clone is kept
                 keep = True
             elif self._validator_capacity(n, rnd, now):
                 started = self._start_validator_container(lock, n, rnd, base, tree, develop,
