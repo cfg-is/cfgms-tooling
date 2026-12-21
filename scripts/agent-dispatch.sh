@@ -1997,7 +1997,8 @@ _human_release_ok() {
   [[ -n "$actor_login" ]] || return 1
   if [[ "$not_self" == "not_token_account" ]]; then
     token_login=$(_token_login)
-    [[ -n "$token_login" && "${token_login,,}" != "${actor_login,,}" ]] || return 1
+    # tr, not ${var,,}: bash 3.2 (macOS /bin/bash) has no case conversion.
+    [[ -n "$token_login" && "$(printf '%s' "$token_login" | tr '[:upper:]' '[:lower:]')" != "$(printf '%s' "$actor_login" | tr '[:upper:]' '[:lower:]')" ]] || return 1
   fi
   _release_covers_head "$pr_num" "$actor_login" "$head" || return 1
   if [[ -n "${CFGMS_TEST_ACTOR_PERM+x}" ]]; then
@@ -2962,7 +2963,7 @@ _prune_guards() {
 
 _prune_guards_drop() {
   local g
-  for g in "${_prune_guard_names[@]}"; do command "$1" rm -f "$g" >/dev/null 2>&1 || true; done
+  for g in ${_prune_guard_names[@]+"${_prune_guard_names[@]}"}; do command "$1" rm -f "$g" >/dev/null 2>&1 || true; done
   _prune_guard_names=()
 }
 
@@ -3585,7 +3586,7 @@ orphan_clone_decision() {
   if grep -qxF -- "$cname" <<< "$names"; then
     printf 'ignore\n'; return 0
   fi
-  mtime=$(stat -c %Y "$dir" 2>/dev/null) || mtime=""
+  mtime=$(stat -c %Y "$dir" 2>/dev/null || stat -f %m "$dir" 2>/dev/null) || mtime=""
   if [[ ! "$mtime" =~ ^[0-9]+$ ]]; then
     printf 'keep\tmtime_unknown\n'; return 0
   fi
@@ -5568,7 +5569,7 @@ PROMPT_EOF
             if st=$("$rt" inspect -f "{{.State.Status}}" "$2" 2>&1); then
               [[ "$st" == exited || "$st" == dead ]] || exit 0
             else
-              [[ "${st,,}" == *"no such"* ]] || exit 0
+              [[ "$(printf "%s" "$st" | tr "[:upper:]" "[:lower:]")" == *"no such"* ]] || exit 0
             fi
           fi
           bash "$3" lease-release "$4" >/dev/null 2>&1' \
@@ -5604,7 +5605,7 @@ PROMPT_EOF
         # A remove that fails means the container may have started since it
         # was listed: keep the record.
         if ! $run_started; then
-          for run_cid in "${run_created[@]}"; do
+          for run_cid in ${run_created[@]+"${run_created[@]}"}; do
             docker rm "$run_cid" >/dev/null 2>&1 || run_started=true
           done
         fi

@@ -13,7 +13,8 @@ validator_gate_live() {
   [[ -f "$f" ]] || return 1
   # the first word of the first non-blank line, like validatorgate.py
   w=$(awk 'NF { print $1; exit }' "$f" 2>/dev/null) || w=""
-  case "${w,,}" in
+  # tr, not ${w,,}: bash 3.2 (macOS /bin/bash) has no case conversion.
+  case "$(printf '%s' "$w" | tr '[:upper:]' '[:lower:]')" in
     1|on|live) return 0 ;;
   esac
   return 1
