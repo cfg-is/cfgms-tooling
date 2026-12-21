@@ -12,6 +12,7 @@ is a pure function; it starts nothing and reads no file.
     done.md, every slice ended, one is MERGED    -> REPORT
     a turn ended with Claude's login error        -> FAILED(claude_login_failed)
     two turns in a row failed                    -> FAILED(owner_turn_failed)
+      (a turn that timed out after an accepted submit is not a failed turn)
     no turn yet                                  -> TURN(start)
     done.md, but not acceptable, nothing in flight -> TURN(done_refused) once
     events are waiting                           -> TURN(events)
@@ -130,22 +131,25 @@ def next_step(f):
 # --- event texts ------------------------------------------------------------
 
 SLICES_DIR = "/fsm/context/slices"
+#: The delivered copies of orc's notes (epic.py wake_one, wake.NOTES_DIR).
+ORC_NOTES_DIR = "/fsm/context/orc-notes"
 
 _REASON_TEXT = {
     "validation": "the validator failed. Read {dir}/validate.log",
     "export_rejected": "the snapshot was refused (a filter or the secret scan). Read {dir}/rejected.md",
     "bad_request": "the submit request was refused. Read {dir}/rejected.md",
     "no_change": "the workspace has no change since this slice's last snapshot",
-    "conflict": "it does not apply on the current develop. Read {dir}/rejected.md",
+    "conflict": "it does not apply on the current {base}. Read {dir}/rejected.md",
     "secret_detected": "the secret scan stopped the push. Read {dir}/rejected.md",
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
-    "checks_failed": "the checks on its pull request finished with failures",
+    "checks_failed": ("the checks on its pull request finished with failures. Read "
+                      "{dir}/checks.log: the failed CI job logs, which you cannot read from GitHub"),
     "review_findings": "the review on its pull request has findings",
     "queue_kicked": ("the merge queue removed its pull request. Read why on the pull request. "
                      "A new round is needed only when the cause is in this slice; a re-enqueue "
                      "is done by the pipeline, not by you"),
-    "conflicting": ("its pull request conflicts with develop. Fetch origin/develop, merge it, "
+    "conflicting": ("its pull request conflicts with {base}. Fetch origin/{base}, merge it, "
                     "commit the merge, and submit the slice again"),
     "interrupted": "the supervisor restarted while it took the snapshot. Submit this slice again",
     "branch_moved": "its branch on GitHub is not what the supervisor pushed. Read {dir}/rejected.md",
@@ -153,11 +157,12 @@ _REASON_TEXT = {
 }
 
 
-def slice_event_text(number, rnd, state, reason="", pr=0, commit=""):
+def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
     """One event line for a slice transition that wakes the owner.
 
     Every part comes from the supervisor's own records: numbers, a state name,
-    a reason code looked up in a fixed table, a commit id.
+    a reason code looked up in a fixed table, a commit id, and `base`, the
+    run's checked base branch name (basebranch.check), never text from GitHub.
     """
     d = f"{SLICES_DIR}/{int(number)}"
     head = f"slice {int(number)} round {int(rnd)}: {state}"
@@ -166,7 +171,7 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit=""):
     if state == S.MERGED:
         tail = f"merged as {commit[:40]}" if _is_sha(commit) else "merged"
         return (f"slice {int(number)}: MERGED ({tail}). Before the next submit: commit your "
-                f"work, fetch origin/develop, merge it, commit the merge.{late}")
+                f"work, fetch origin/{base}, merge it, commit the merge.{late}")
     if state == S.CLOSED:
         return (f"slice {int(number)}: CLOSED (its pull request #{int(pr)} was closed "
                 f"without a merge).{late}")
@@ -174,7 +179,45 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit=""):
     if text is None:
         return f"{head}. Read {d}/status.json"
     where = f" (pull request #{int(pr)})" if pr and state == S.NEEDS_OWNER else ""
-    return f"{head}{where}: {text.format(dir=d)}."
+    return f"{head}{where}: {text.format(dir=d, base=base)}."
+
+
+def repeat_text(number, rnd, state, base):
+    """The answer to a submit that repeats the tree and base of the round the
+    slice is in, while the slice waits on the owner. `base` is the run's
+    checked base branch name."""
+    return (f"Slice {int(number)} stays {state}: round {int(rnd)} used this tree on this "
+            f"{base} commit. Change the workspace, or merge a newer origin/{base} (commit "
+            f"the merge), and submit again.")
+
+
+def parent_newer_text(m, base_sha, under, base):
+    """--builds-on m refused: slice m was submitted on a newer base commit
+    than the one /workspace is built on."""
+    return (f"--builds-on {int(m)}: /workspace is built on {base} commit {base_sha[:12]}. "
+            f"Slice {int(m)} was submitted on a newer one ({under[:12]}). Merge origin/{base} "
+            f"into /workspace, commit the merge, and submit again")
+
+
+def parent_conflict_text(m, base_sha, conflicted, base):
+    """--builds-on m refused: slice m does not apply on the base commit
+    /workspace is built on."""
+    m = int(m)
+    return (f"--builds-on {m}: slice {m} as it was submitted does not apply on {base} "
+            f"commit {base_sha[:12]}, which /workspace is built on (" + ", ".join(conflicted[:10])
+            + f"). Submit slice {m} again first, with the files of slice {m} only: put "
+              f"the files of this slice away for that submit (a branch, a stash), then "
+              f"bring them back and submit this slice")
+
+
+def sync_conflict_rejected(rnd, dev, conflicted, base):
+    """(title, lines) of rejected.md for a round that does not apply on the
+    current base commit `dev`."""
+    return (f"Conflicts with {base}",
+            [f"Round {int(rnd)} does not apply on the {base} commit `{dev}`. Files:", ""]
+            + [f"- `{c}`" for c in conflicted]
+            + ["", f"Fetch origin/{base}, merge it in the workspace, fix the conflicts, "
+                   "commit the merge, and submit the slice again."])
 
 
 def base_moved_text(number, rnd, pr, base):
@@ -185,6 +228,19 @@ def base_moved_text(number, rnd, pr, base):
     return (f"slice {int(number)} round {int(rnd)}: {S.NEEDS_OWNER}{where}: its checks failed and "
             f"origin/{base} has moved since. Fetch origin/{base}, merge it, commit the merge, "
             f"and submit the slice again.")
+
+
+def orc_note_text(number, rnd, pr, sha256):
+    """The event line of an orc wake (wake.py, `po-act.sh wake`): orc wrote a
+    note for slice `number`, and the supervisor copied its checked bytes to
+    ORC_NOTES_DIR/<sha256>.md (read-only in the container). The note's text
+    is never part of the event."""
+    if not (isinstance(sha256, str) and len(sha256) == 64
+            and all(c in "0123456789abcdef" for c in sha256)):
+        raise ValueError("not a SHA-256")
+    where = f" (pull request #{int(pr)})" if pr else ""
+    return (f"slice {int(number)} round {int(rnd)}{where}: orc wrote a note for you. "
+            f"Read {ORC_NOTES_DIR}/{sha256}.md.")
 
 
 def given_up(s):
@@ -287,14 +343,20 @@ class OwnerLog:
             self.open_turn = {"turn": rec["turn"], "kind": rec["kind"], "upto": rec["upto"]}
         elif kind == "owner_turn_end":
             self._close(rec["turn"], rec["upto"], rec["ok"], rec["progress"], rec["kind"],
-                        bool(rec.get("login_failed")))
+                        bool(rec.get("login_failed")), bool(rec.get("timed_out")))
 
-    def _close(self, turn, upto, ok, progress, kind, login_failed=False):
+    def _close(self, turn, upto, ok, progress, kind, login_failed=False, timed_out=False):
         self.turns = turn
         self.open_turn = None
         self.login_failed = login_failed and not ok
         if ok:
             self.delivered = max(self.delivered, upto)
+            self.failed_turns = 0
+        elif timed_out and progress:
+            # Not a failed turn. A turn with an accepted submit made
+            # progress; only its events stay undelivered. (Added when a turn
+            # could run on after the owner ended it; since Issue #183 the
+            # turn ends at most OWNER_BG_WAIT_CEILING_MS after that.)
             self.failed_turns = 0
         else:
             self.failed_turns += 1
@@ -367,7 +429,8 @@ class OwnerLog:
                         ok=bool(ok), progress=bool(progress), exit_code=exit_code,
                         timed_out=bool(timed_out), seconds=int(seconds),
                         login_failed=login_failed)
-        self._close(t["turn"], t["upto"], bool(ok), bool(progress), t["kind"], login_failed)
+        self._close(t["turn"], t["upto"], bool(ok), bool(progress), t["kind"], login_failed,
+                    bool(timed_out))
         if not ok:
             self.push(TURN_TIMEOUT_TEXT if timed_out else TURN_FAILED_TEXT)
 

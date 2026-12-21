@@ -30,6 +30,7 @@ import fcntl
 import json
 import re
 import os
+import stat
 import threading
 import time
 from datetime import datetime, timezone
@@ -52,6 +53,70 @@ FAIL_LOG_LINES = 50000
 FAIL_EXCERPT_MAX = 300
 FAIL_CONTEXT = 6
 _FAIL_RE = re.compile(r"^(--- FAIL|FAIL\s|panic:|WARNING: DATA RACE|fatal error:|\s+Error Trace:|\s+Error:|make(\[\d+\])?: \*\*\*)")
+
+# A failed run whose only failures are processes killed inside the container
+# (the 4 GiB cgroup's OOM killer sends SIGKILL) or Go test binaries that hit
+# their -timeout is an infra_error, not a verdict on the candidate
+# (`killed_without_failure`). A test failure or a data race anywhere in the
+# log is always a fail.
+_REAL_FAIL_RE = re.compile(r"^\s*(--- FAIL|WARNING: DATA RACE)")
+#: A line that says a process was killed or a test binary timed out: go test's
+#: `signal: killed` (a test binary or `compile`), bash's job line for a killed
+#: child, go test's own kill after the timeout, and Go's timeout panic.
+_KILL_RE = re.compile(r"signal: killed\b"
+                      r"|^(/usr)?(/bin/)?(ba)?sh: line \d+: +\d+ Killed\b"
+                      r"|^Killed$"
+                      r"|^\*\*\* Test killed\b"
+                      r"|^panic: test timed out after ")
+#: go test's per-package result lines (package-list mode).
+_PKG_FAIL_RE = re.compile(r"^FAIL\t\S")
+_PKG_DONE_RE = re.compile(r"^(ok|\?) +\t\S")
+#: The cfgms Makefile's api.test shards (test-framework-api-sharded).
+_SHARD_START_RE = re.compile(r"^\s*Compiling the features/controller/api test binary once")
+_SHARD_EXIT_RE = re.compile(r"^❌ shard \d+: the features/controller/api test binary exited (\d+)")
+_SHARD_NOSTATUS_RE = re.compile(r"^❌ shard \d+: no readable exit status")
+#: The last line of a test binary run whose tests all passed.
+_BINARY_PASS_RE = re.compile(r"^PASS$")
+#: A make recipe whose shell was killed (no Go result line follows).
+_MAKE_KILLED_RE = re.compile(r"^make(\[\d+\])?: \*\*\* .*(\] Killed|Error 137)$")
+
+#: Set in the validator container when every path the candidate changes is
+#: on the non-Go allowlist (`skip_go_race`). The cfgms Makefile is to read it
+#: and skip its Go -race test groups; until it does, the variable changes
+#: nothing. Merge-queue CI always runs every group.
+SKIP_GO_RACE_ENV = "CFGMS_VALIDATOR_SKIP_GO_RACE"
+
+# The non-Go allowlist (`non_go_path`). A path is on it only when no Go code
+# in cfgms builds, embeds (//go:embed) or reads it in a test. Checked against
+# cfgms develop (2026-12-20):
+#   //go:embed reads *.yaml (cmd/cfg/cmd/templates, features/controller/
+#     registration, features/modules/stdlib/*/module.yaml), *.sql
+#     (fleet/storage, entitygraph/providers/database), *.ps1
+#     (modules/extended/activedirectory/scripts) and web/dist (web/embed.go);
+#   Go tests read docs/** (*.md, deployment/*.cfg and compose files,
+#     examples/), CLAUDE.md, CODEOWNERS, Makefile, .claude/agents/*.md
+#     (scripts/complexity/wiring_test.go), module README.md files,
+#     docker-compose.test.yml, examples/, build/, scripts/, test/fixtures/
+#     and features/workflow/examples/*.yaml.
+# None of those is on the allowlist, so a slice touching *.md or docs/ still
+# runs Go. Every path that is not on the allowlist runs Go. A Go test that
+# starts reading an allowlisted path must take it off the list here; until
+# then the merge queue, which runs every group, finds it.
+#: Top-level trees with no Go input: GitHub metadata (minus the workflows),
+#: the web source (Go embeds only web/dist, built after the Go groups) and the
+#: agent configuration (minus `_NON_GO_EXCEPT`). Go tests that walk the
+#: repository read only *.go files (checked on develop).
+_NON_GO_TREES = (".github/", "web/", ".claude/")
+#: Paths under `_NON_GO_TREES` that Go embeds or reads, or that are not plain
+#: files: the workflows (Go tests check workflow wiring against the
+#: Makefile), the embedded web build, the agent definitions a Go test reads
+#: (scripts/complexity/wiring_test.go) and the tooling submodule pointer.
+_NON_GO_EXCEPT = (".github/workflows/", "web/dist/", ".claude/agents/", ".claude/tooling/")
+_NON_GO_EXACT_EXCEPT = (".claude/tooling",)
+#: Image files anywhere outside the excepted trees and test fixture trees.
+_IMAGE_EXTS = (".png", ".jpg", ".jpeg", ".gif", ".svg", ".ico", ".webp")
+#: Directory names whose files Go tests read as fixtures.
+_FIXTURE_DIRS = ("testdata", "test", "fixtures")
 
 
 #: The build caches a validator keeps between runs, under the shared root.
@@ -184,8 +249,8 @@ def shared_cache(image, now=None, root=None):
     with go-build, golangci-lint and staticcheck. A new day or a new image
     starts a new, empty generation (the "wiped daily and on image change"
     rule). Each use touches `.last-used`; any other generation not used for
-    SHARED_KEEP_HOURS is removed, so a run still on an older generation keeps
-    it. Never mounted into an agent container."""
+    SHARED_KEEP_HOURS is removed (`prune_shared`), so a run still on an older
+    generation keeps it. Never mounted into an agent container."""
     if not image:
         return None
     now = time.time() if now is None else now
@@ -200,16 +265,74 @@ def shared_cache(image, now=None, root=None):
     stamp = gen / ".last-used"
     stamp.write_text(str(int(now)))
     os.utime(stamp, (now, now))
-    for other in base.iterdir():
-        if other.name == gen.name or other.is_symlink() or not other.is_dir():
+    prune_shared(now=now, root=root, exclude=(gen.name,))
+    return gen
+
+
+def _tree_bytes(path):
+    """The bytes of the regular files under `path`, counted the way
+    safefs.remove_tree counts what it frees: no symlink is followed."""
+    total = 0
+    if os.path.islink(path):
+        return 0
+    for top, _dirs, files in os.walk(path, followlinks=False):
+        for name in files:
+            try:
+                st = os.lstat(os.path.join(top, name))
+            except OSError:
+                continue
+            if stat.S_ISREG(st.st_mode):
+                total += st.st_size
+    return total
+
+
+def prune_shared(now=None, root=None, exclude=(), dry_run=False):
+    """Remove the generations of `<root>/shared/` that no run has used for
+    SHARED_KEEP_HOURS. The one prune rule: `shared_cache` (each validator
+    start) and `runindex.gc` (cleanup-stale, every orc cycle) both call it.
+
+    An entry is a generation only when it is a real directory (a symlink or a
+    file is skipped and left alone). Its last use is the mtime of its
+    `.last-used` (not followed), else the folder's own lstat mtime. A
+    generation is removed with safefs.remove_tree (never follows a link) and
+    reported only when it is gone afterwards. A `shared/` that is missing or
+    is not a real directory (a symlink) prunes nothing.
+
+    Returns [(generation name, bytes freed)]. With `dry_run` nothing is
+    removed and the bytes are those a removal would free."""
+    now = time.time() if now is None else now
+    base = Path(root or validator_home()) / "shared"
+    try:
+        if not stat.S_ISDIR(os.lstat(base).st_mode):
+            return []
+        entries = sorted(os.scandir(base), key=lambda e: e.name)
+    except OSError:
+        return []
+    removed = []
+    for entry in entries:
+        if entry.name in exclude:
             continue
         try:
-            used = (other / ".last-used").stat().st_mtime
+            if not entry.is_dir(follow_symlinks=False):
+                continue
         except OSError:
-            used = other.lstat().st_mtime
+            continue
+        other = base / entry.name
+        try:
+            used = os.stat(other / ".last-used", follow_symlinks=False).st_mtime
+        except OSError:
+            try:
+                used = os.lstat(other).st_mtime
+            except OSError:
+                continue
         if now - used > SHARED_KEEP_HOURS * 3600:
-            safefs.remove_tree(other)
-    return gen
+            if dry_run:
+                removed.append((entry.name, _tree_bytes(other)))
+                continue
+            freed, _errors = safefs.remove_tree(other)
+            if not os.path.lexists(other):
+                removed.append((entry.name, freed))
+    return removed
 
 
 def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, base_branch):
@@ -246,10 +369,12 @@ def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, b
 
 
 def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, image=IMAGE, *,
-                base_branch, shared_cache=None):
+                base_branch, shared_cache=None, skip_go_race=False):
     """`docker run -d` argv for one validator container. No credential of any kind.
     `base_branch` goes in as CFGMS_BASE_BRANCH; the entrypoint keeps it in the
     scrubbed environment make sees, so the cfgms gates read origin/<base>.
+    `skip_go_race` (every changed path on the non-Go allowlist, `skip_go_race()`) adds
+    SKIP_GO_RACE_ENV=1, which the entrypoint also passes to make.
 
     Caches: `shared_cache` (a `shared_cache()` generation) gives go-build,
     golangci-lint and staticcheck; without it go-build is `cache_dir`/go-build
@@ -274,6 +399,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
     if target_label:
         argv += ["--label", target_label]
     argv += [
+        # The entrypoint derives CFGMS_API_TEST_SHARDS from these two limits.
         "--memory=4g", "--cpus=4", "--stop-timeout=60",
         "--pids-limit", "8192", "--security-opt", "no-new-privileges",
         "--cap-add", "NET_ADMIN",
@@ -287,6 +413,10 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
         "-e", "CFGMS_AGENT_MODE=true",
         "-e", f"CFGMS_FSM_RUN_ID={run_id}",
         "-e", f"CFGMS_BASE_BRANCH={base_branch}",
+    ]
+    if skip_go_race:
+        argv += ["-e", f"{SKIP_GO_RACE_ENV}=1"]
+    argv += [
         "--entrypoint", VALIDATE_ENTRYPOINT,
         image,
     ]
@@ -324,7 +454,8 @@ class ValidationCache:
         os.replace(tmp, self.path)
 
 
-def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
+def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, flakes=None,
+                  rerun_gate=None, before_rerun=None):
     """Start the container, wait with a timeout, capture logs, remove it.
 
     `on_started` (no arguments) is called once `docker run -d` has returned,
@@ -332,16 +463,51 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     (and counts toward the capacity gate) or never will. The caller releases
     its capacity lock there.
 
-    Returns {"verdict": "pass"|"fail"|"infra_error", "exit_code", "timed_out",
-             "duration_seconds", "log_tail"}.
+    `flakes` (no arguments) returns the flake issues and the trusted
+    identity ({"trusted", "issues"}, GhCLI.open_flake_issues); it is called
+    only for a run that failed. When every failure of that run is a test
+    named, with its package, in a flake issue the trusted identity vouches
+    for (`failing_tests`, `flake_tests`), the same argv runs once more (the
+    flake rerun, `_flake_rerun`): after `before_rerun` (no arguments; False
+    keeps the first fail: the PR validator renews its lease there) and once
+    the host capacity gate admits it (`rerun_gate`, default
+    `capacity_rerun_gate`: a bounded wait; not admitted keeps the first
+    fail). None, or a list that cannot be read: no rerun.
+
+    Returns {"verdict": "pass"|"fail"|"infra_error", "infra_kind", "exit_code",
+             "timed_out", "duration_seconds", "log_tail"}, plus "flake_rerun"
+    when a flake rerun ran.
+    `infra_kind` says why an infra_error is one: "killed" (the container
+    or a process in it was killed, exit 137 or `killed_without_failure`:
+    an OOM or a Go test timeout), "timeout" (the validator's own time
+    limit), "docker" (docker could not start or wait for the container,
+    exit 125/126/127). It is "" for pass and fail.
     """
+    res, raw = _run_once(docker, argv, name, timeout_min, on_started)
+    if res["verdict"] == "fail" and flakes is not None:
+        rerun = _flake_rerun(docker, argv, name, timeout_min, res, raw, flakes, rerun_gate,
+                             before_rerun)
+        if rerun is not None:
+            res = rerun
+    log = res.get("_log")
+    if log is not None:
+        Path(log_path).write_text(log)
+    return {k: v for k, v in res.items() if not k.startswith("_")}
+
+
+def _run_once(docker, argv, name, timeout_min, on_started=None):
+    """One validator container run. Returns (result, raw log): the result of
+    run_validator plus "_log" (the text for the log file, None when docker
+    could not start the container) and "_note"/"_excerpt"/"_tail" (the parts
+    of log_tail); the raw log is what the classifiers read."""
     started = time.time()
     try:
         docker.rm_force(name)   # a leftover from a crashed attempt would collide
         docker.run_detached(argv)
     except Exception as exc:
-        return {"verdict": "infra_error", "exit_code": None, "timed_out": False,
-                "duration_seconds": 0, "log_tail": f"docker run failed: {exc}"[:2000]}
+        return {"verdict": "infra_error", "infra_kind": "docker", "exit_code": None,
+                "timed_out": False, "duration_seconds": 0,
+                "log_tail": f"docker run failed: {exc}"[:2000], "_log": None}, ""
     finally:
         if on_started is not None:
             on_started()
@@ -359,24 +525,515 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None):
     failed = not (code == 0 and not timed_out)
     tail = docker.logs_tail(name, FAIL_LOG_LINES if failed else LOG_TAIL_LINES)
     docker.rm_force(name)
+    raw = tail
+    # classified on the log itself, before the excerpt is put in front of it
+    killed = failed and code is not None and killed_without_failure(tail)
     excerpt = failure_excerpt(tail) if failed else ""
     if excerpt:
         tail = excerpt + "\n\n=== log ===\n" + tail
-    Path(log_path).write_text(tail)
+    kind = ""
     if timed_out:
-        verdict = "infra_error"
+        verdict, kind = "infra_error", "timeout"
     elif code is None:
-        verdict = "infra_error"
+        verdict, kind = "infra_error", "docker"
     elif code == 0:
         verdict = "pass"
-    elif code in (125, 126, 127, 137) :
-        # docker-level failure or OOM kill: not a verdict on the candidate
-        verdict = "infra_error"
+    elif code in (125, 126, 127):
+        # docker-level failure: not a verdict on the candidate
+        verdict, kind = "infra_error", "docker"
+    elif code == 137:
+        # the container itself was OOM-killed
+        verdict, kind = "infra_error", "killed"
+    elif killed:
+        # make exited non-zero, but only because a process in the container
+        # was killed (OOM) or a test binary timed out: no test failed
+        verdict, kind = "infra_error", "killed"
+        tail_note = ("validator: infra_error: a process was killed or timed out in the "
+                     "container and no test failed (no --- FAIL line)")
     else:
         verdict = "fail"
-    return {"verdict": verdict, "exit_code": code, "timed_out": timed_out,
+    return {"verdict": verdict, "infra_kind": kind, "exit_code": code, "timed_out": timed_out,
             "duration_seconds": int(time.time() - started),
-            "log_tail": _summary(tail_note, excerpt, tail)}
+            "log_tail": _summary(tail_note, excerpt, tail),
+            "_log": tail, "_note": tail_note, "_excerpt": excerpt, "_tail": tail}, raw
+
+
+#: The label that marks an open cfgms issue as a flake issue.
+FLAKY_LABEL = "flaky"
+#: A Go test name: `Test` and then an upper-case letter, a digit or `_`.
+_GO_TEST_RE = re.compile(r"\bTest[A-Z0-9_][A-Za-z0-9_]*")
+#: A go test failure line (any depth; the top-level name is before the first /).
+_TEST_FAIL_RE = re.compile(r"^\s*--- FAIL: (\S+)")
+_RACE_RE = re.compile(r"^\s*WARNING: DATA RACE")
+_MAKE_ERROR_RE = re.compile(r"^make(\[\d+\])?: \*\*\*")
+
+
+#: The other label a flake issue must carry: the pipeline's own issues have
+#: it, and an outside party cannot set a label.
+INTERNAL_LABEL = "internal"
+#: The cfgms Go module: a package is named relative to it (`pkg/x`).
+GO_MODULE = "github.com/cfgis/cfgms"
+#: The package the api.test shards test (test-framework-api-sharded).
+API_SHARD_PKG = "features/controller/api"
+#: A package as a flake issue names it: a module-relative path.
+_PKG_RE = re.compile(r"[a-z0-9][A-Za-z0-9_.-]*(/[A-Za-z0-9_][A-Za-z0-9_.-]*)*")
+#: A title whose scope (before the first `: `) is a package.
+_TITLE_SCOPE_RE = re.compile(r"^\s*(\S+?):\s")
+#: A body line that names one test of a flake issue: `Flaky test: <pkg> <TestName>`.
+_FLAKY_TEST_LINE_RE = re.compile(
+    r"^\s*Flaky test:\s*`?(\S+?)`?\s+`?(Test[A-Z0-9_][A-Za-z0-9_]*)`?\s*$", re.M | re.I)
+#: A line in a failed log that is a failure, but not of a test: a runtime
+#: fatal error, a panic, a compile, vet or lint finding at a .go position, a
+#: package header of build output, a Makefile error mark, a tool error.
+_NON_TEST_FAIL_RE = re.compile(r"^(fatal error:|panic:|\S+\.go:\d+(:\d+)?: |# \S|❌ |Error\b|ERROR\b"
+                               r"|level=error)")
+#: make lines that may follow its error lines at the end of the log.
+_MAKE_TRAILER_RE = re.compile(r"^make(\[\d+\])?: (\*\*\*|Target .* not remade|Leaving directory"
+                              r"|Entering directory)")
+
+
+def norm_pkg(pkg):
+    """A package as a module-relative path (`pkg/x`), from an import path
+    (`github.com/cfgis/cfgms/pkg/x`) or `./pkg/x`; None when it is not a
+    plain package path (a pattern with `...`, another module's path is kept
+    as it is but still has to be a plain path)."""
+    p = (pkg or "").strip().strip("`")
+    if p.startswith(GO_MODULE + "/"):
+        p = p[len(GO_MODULE) + 1:]
+    elif p == GO_MODULE:
+        return "."
+    if p.startswith("./"):
+        p = p[2:]
+    p = p.rstrip("/")
+    if "..." in p or ".." in p.split("/") or not _PKG_RE.fullmatch(p):
+        return None
+    return p
+
+
+def _labels(it):
+    out = set()
+    for lab in it.get("labels") or []:
+        name = lab.get("name") if isinstance(lab, dict) else lab
+        if isinstance(name, str):
+            out.add(name.lower())
+    return out
+
+
+def _events(it, key):
+    """The list `key` of an issue (label_events, renames, edits); ValueError
+    when it is missing or malformed: the timeline was not read."""
+    v = it.get(key)
+    if not isinstance(v, list) or not all(isinstance(e, dict) and isinstance(e.get("at"), str)
+                                          for e in v):
+        raise ValueError(f"flake issue #{it.get('number')}: no {key}")
+    return v
+
+
+def flake_tests(data):
+    """{(package, test name): [issue numbers]} of the flake issues the
+    trusted identity vouches for.
+
+    `data` is {"trusted": login, "issues": [...]} (GhCLI.open_flake_issues).
+    An issue counts only when all hold:
+      - its state is OPEN and its labels hold FLAKY_LABEL and INTERNAL_LABEL;
+      - the most recent `labeled` event for FLAKY_LABEL was made by
+        `trusted` (the identity audit-close posts as, epic_audit.poster_login);
+      - no title rename after that event was made by anyone else.
+    Its tests: when the title's scope (before the first `: `) is a package,
+    every Go test name in the title, in that package. And each body line
+    `Flaky test: <package> <TestName>`, but only when every edit of the body
+    after the label event was made by `trusted` and the edit list is
+    complete. A test with no package never counts. TestMain is no test.
+    Raises ValueError when `data` or any issue's timeline is malformed (the
+    caller then reruns nothing)."""
+    if not isinstance(data, dict):
+        raise ValueError("flake issue list is not a dict")
+    trusted, issues = data.get("trusted"), data.get("issues")
+    if not isinstance(trusted, str) or not trusted or not isinstance(issues, list):
+        raise ValueError("flake issue list has no trusted identity or no issues")
+    out = {}
+    for it in issues:
+        if not isinstance(it, dict) or not isinstance(it.get("number"), int) \
+                or isinstance(it.get("number"), bool):
+            raise ValueError("flake issue without a number")
+        labels, renames, edits = _events(it, "label_events"), _events(it, "renames"), \
+            _events(it, "edits")
+        if str(it.get("state") or "").upper() != "OPEN" \
+                or not {FLAKY_LABEL, INTERNAL_LABEL} <= _labels(it):
+            continue
+        flaky = [e for e in labels if str(e.get("label") or "").lower() == FLAKY_LABEL]
+        if not flaky:
+            continue
+        last = max(flaky, key=lambda e: e["at"])
+        if last.get("actor") != trusted:
+            continue
+        since = last["at"]
+        # an untrusted rename or body edit at or after the label time counts
+        # against the issue: a tie in the second-resolution timestamps
+        # cannot show which came first
+        if any(e["at"] >= since and e.get("actor") != trusted for e in renames):
+            continue
+        tests = set()
+        title = str(it.get("title") or "")
+        m = _TITLE_SCOPE_RE.match(title)
+        pkg = norm_pkg(m.group(1)) if m else None
+        if pkg:
+            tests.update((pkg, t) for t in _GO_TEST_RE.findall(title))
+        body_ok = it.get("edits_complete") is True and all(
+            e["at"] < since or e.get("editor") == trusted for e in edits)
+        if body_ok:
+            for p, t in _FLAKY_TEST_LINE_RE.findall(str(it.get("body") or "")):
+                p = norm_pkg(p)
+                if p:
+                    tests.add((p, t))
+        for key in tests:
+            if key[1] != "TestMain":
+                out.setdefault(key, set()).add(it["number"])
+    return {k: sorted(v) for k, v in sorted(out.items())}
+
+
+def failing_tests(text):
+    """{(package, top-level test name)} of the failing tests of a failed run,
+    when every failure in the log is a `--- FAIL` test failure; None
+    otherwise.
+
+    A go test package result `FAIL\\t<pkg>` (its package) and a failed
+    api.test shard (API_SHARD_PKG) must each follow at least one `--- FAIL`
+    line in their own output (since the previous package result or shard
+    line). None when: a package or shard failed with no failing test, its
+    output has a kill or Go timeout line (`_KILL_RE`), a shard has no exit
+    status, a make recipe was killed, any data race is reported, any line
+    is a failure that is no test's (`_NON_TEST_FAIL_RE`: a fatal error, any
+    panic, a compile, vet or lint finding, a Makefile error mark), a
+    `--- FAIL` line is left with no result line, a package result names no
+    plain package, or make's error lines are not one group at the end of the
+    log with only blank or `FAIL` lines between the last result and them."""
+    names, section, bad = set(), set(), False
+    lines = text.splitlines()
+    first_make = next((i for i, ln in enumerate(lines) if _MAKE_ERROR_RE.match(ln)), None)
+    if first_make is None:
+        return None
+    if not all(_MAKE_TRAILER_RE.match(ln) or not ln.strip() for ln in lines[first_make:]) \
+            or any(_MAKE_KILLED_RE.match(ln) for ln in lines[first_make:]):
+        return None
+    last_result = None
+    for i, ln in enumerate(lines[:first_make]):
+        if _RACE_RE.match(ln):
+            return None
+        m = _TEST_FAIL_RE.match(ln)
+        if m:
+            section.add(m.group(1).split("/", 1)[0])
+            continue
+        if _PKG_FAIL_RE.match(ln):
+            parts = ln.split("\t")
+            pkg = norm_pkg(parts[1]) if len(parts) >= 2 and " " not in parts[1].strip() else None
+            if not section or bad or not pkg:
+                return None
+            names |= {(pkg, t) for t in section}
+            section, bad, last_result = set(), False, i
+            continue
+        if _PKG_DONE_RE.match(ln):
+            if section:
+                return None
+            bad, last_result = False, i
+            continue
+        if _SHARD_EXIT_RE.match(ln):
+            if not section or bad:
+                return None
+            names |= {(API_SHARD_PKG, t) for t in section}
+            section, bad, last_result = set(), False, i
+            continue
+        if _SHARD_NOSTATUS_RE.match(ln) or _MAKE_KILLED_RE.match(ln) \
+                or _NON_TEST_FAIL_RE.match(ln):
+            return None
+        if _SHARD_START_RE.match(ln):
+            if section:
+                return None
+            bad = False
+            continue
+        if _KILL_RE.search(ln):
+            bad = True
+    if section or last_result is None:
+        return None
+    if not all(not ln.strip() or ln.strip() == "FAIL" for ln in lines[last_result + 1:first_make]):
+        return None
+    return names or None
+
+
+def _label(key):
+    return f"{key[0]}.{key[1]}"
+
+
+def _issue_list(tests):
+    return sorted({n for nums in tests.values() for n in nums})
+
+
+def _refs(nums):
+    return ", ".join(f"#{n}" for n in nums)
+
+
+def record_flake_repeat(name, tests):
+    """Append {at, validator, tests: [{package, test, issues}]} to
+    <validator home>/flakes/repeats.jsonl for `tests` ({(package, test):
+    [issues]}): tests that failed on a run and on its flake rerun, for
+    quarantine. Best effort: False when not written."""
+    try:
+        d = validator_home() / "flakes"
+        d.mkdir(parents=True, exist_ok=True)
+        rec = {"at": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+               "validator": name,
+               "tests": [{"package": p, "test": t, "issues": nums}
+                         for (p, t), nums in sorted(tests.items())]}
+        with open(d / "repeats.jsonl", "a", encoding="utf-8") as f:
+            f.write(json.dumps(rec, sort_keys=True) + "\n")
+        return True
+    except OSError:
+        return False
+
+
+def _note_first_and_last(note, res):
+    """The log tail of `res` with `note` at its start and again at its end,
+    at most 20000 characters: the slice validator and the story supervisor
+    show the owner only the last lines of the log tail."""
+    head = _summary((res["_note"] + "\n" + note).strip(), res["_excerpt"], res["_tail"])
+    keep = max(0, 20000 - len(note) - 2)
+    return (head[:keep] + "\n\n" + note)[-20000:]
+
+
+#: How long a flake rerun waits for the host capacity gate before the first
+#: run's fail stands (seconds), and how often it asks.
+RERUN_GATE_WAIT_SECS = int(os.environ.get("CFGMS_VALIDATOR_RERUN_GATE_WAIT_SECS", "600"))
+RERUN_GATE_POLL_SECS = 15
+
+
+def capacity_rerun_gate(wait=None, poll=RERUN_GATE_POLL_SECS, capacity=None, lock_factory=None,
+                        sleep=time.sleep, clock=time.monotonic):
+    """The capacity gate for a flake rerun, as for any validator start: the
+    host capacity lock (CapacityLock) and then the capacity gate with kind
+    `review` (adapters.capacity_ok), asked again every `poll` seconds for at
+    most `wait` seconds (RERUN_GATE_WAIT_SECS). Returns (the held lock, "")
+    when admitted: the caller releases it once `docker run -d` returned.
+    Returns (None, reason) when not admitted in time; it never waits
+    longer. A gate that raises counts as not admitted."""
+    if capacity is None:
+        import adapters
+
+        def capacity():
+            return adapters.capacity_ok(kind="review")
+    lock_factory = lock_factory or CapacityLock
+    deadline = clock() + (RERUN_GATE_WAIT_SECS if wait is None else wait)
+    why = "capacity lock busy"
+    while True:
+        lock = lock_factory()
+        try:
+            got = lock.try_acquire()
+        except OSError as exc:
+            got, why = False, f"capacity lock: {type(exc).__name__}"
+        if got:
+            try:
+                ok, why = capacity()
+            except Exception as exc:
+                ok, why = False, f"capacity probe: {type(exc).__name__}"
+            if ok:
+                return lock, ""
+            lock.release()
+        if clock() >= deadline:
+            return None, str(why or "no capacity")[:200]
+        sleep(poll)
+
+
+def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes, gate=None,
+                 before_rerun=None):
+    """The flake rerun of a failed run, or None when there is none.
+
+    It runs only when every failure of the first run is a test failure
+    (`failing_tests`) and every failing test is named in an open flake issue
+    (`flake_tests` of `flakes()`). The rerun is the same argv: the same
+    image, limits and `make test-agent-complete`. It is the whole make, not
+    the named tests alone: make stops at the failing recipe, so the groups
+    and stages after it never ran in the first run. The Go test cache (kept
+    in the validator) answers every package that passed.
+
+    - rerun passes: verdict pass, with a note that names the flake issues.
+    - `before_rerun` (the PR validator renews its lease and its owner
+      record there, before the capacity wait) returns False or raises: the
+      first run's fail stands, outcome "rerun_no_lease".
+    - the capacity gate does not admit the rerun in time (`gate`, default
+      `capacity_rerun_gate`): the first run's fail stands, outcome
+      "rerun_no_capacity".
+    - rerun is an infra_error: the first run's fail stands.
+    - rerun fails and every failure is again a test of an open flake issue:
+      fail (the stages after it did not run), outcome "repeat"; the tests
+      that failed in both runs are recorded for quarantine
+      (`record_flake_repeat`).
+    - rerun fails otherwise: a plain fail on the rerun's log.
+    A flake list that cannot be read adds a note to the first result and
+    reruns nothing."""
+    names = failing_tests(first_raw)
+    if not names:
+        return None
+    try:
+        known = flake_tests(flakes())
+    except Exception as exc:
+        note = (f"validator: the flake list could not be read ({type(exc).__name__}): "
+                "no flake rerun")
+        return dict(first, log_tail=_summary((first["_note"] + "\n" + note).strip(),
+                                             first["_excerpt"], first["_tail"]))
+    if not names <= set(known):
+        return None
+    hit = {_label(k): known[k] for k in sorted(names)}
+    issues = _issue_list(hit)
+    info = {"tests": hit, "issues": issues, "first_exit_code": first["exit_code"],
+            "repeated": []}
+    which = f"{', '.join(sorted(hit))} ({_refs(issues)})"
+    renewed = True
+    if before_rerun is not None:
+        try:
+            renewed = bool(before_rerun())
+        except Exception:
+            renewed = False
+    if not renewed:
+        note = (f"validator: the first run failed only in known flakes ({which}), but the "
+                "validator's lease could not be renewed for a flake rerun. The failure stands.")
+        return dict(first, log_tail=_summary((first["_note"] + "\n" + note).strip(),
+                                             first["_excerpt"], first["_tail"]),
+                    _log=(first.get("_log") or "") + "\n\n" + note + "\n",
+                    flake_rerun=dict(info, outcome="rerun_no_lease"))
+    try:
+        held, why = (gate or capacity_rerun_gate)()
+    except Exception as exc:
+        held, why = None, f"capacity gate: {type(exc).__name__}"
+    if held is None:
+        note = (f"validator: the first run failed only in known flakes ({which}), but the "
+                f"flake rerun did not start: no capacity ({why}). The failure stands.")
+        return dict(first, log_tail=_summary((first["_note"] + "\n" + note).strip(),
+                                             first["_excerpt"], first["_tail"]),
+                    _log=(first.get("_log") or "") + "\n\n" + note + "\n",
+                    flake_rerun=dict(info, outcome="rerun_no_capacity"))
+    try:
+        second, second_raw = _run_once(docker, argv, name, timeout_min, on_started=held.release)
+    finally:
+        held.release()
+    log = ((first.get("_log") or "") + "\n\n=== flake rerun ===\n" + (second.get("_log") or
+                                                                       second["log_tail"]))
+    duration = first["duration_seconds"] + second["duration_seconds"]
+    if second["verdict"] == "pass":
+        note = (f"validator: flake rerun passed. The first run failed only in tests named in "
+                f"open flake issues: {which}; the rerun of the same validator passed.")
+        return dict(second, duration_seconds=duration, _log=log,
+                    log_tail=_summary(note, "", second["_tail"]),
+                    flake_rerun=dict(info, outcome="pass"))
+    if second["verdict"] not in ("pass", "fail"):
+        note = (f"validator: the flake rerun for {which} ended in infra_error "
+                f"({second.get('infra_kind') or 'unknown'}); the first run's failure stands.")
+        return dict(first, duration_seconds=duration, _log=log,
+                    log_tail=_summary((first["_note"] + "\n" + note).strip(),
+                                      first["_excerpt"], first["_tail"]),
+                    flake_rerun=dict(info, outcome="rerun_infra_error"))
+    again = failing_tests(second_raw)
+    if again and again <= set(known):
+        repeated = {k: known[k] for k in sorted(again & names)}
+        if repeated:
+            record_flake_repeat(name, repeated)
+        twice = "; ".join(f"{_label(k)} ({_refs(known[k])})" for k in sorted(repeated)) or "none"
+        once = "; ".join(f"{_label(k)} ({_refs(known[k])})" for k in sorted(again - names))
+        note = ("validator: KNOWN FLAKES, NOT THIS CHANGE. These tests are named in open "
+                f"`flaky` issues and failed on the run and again on its flake rerun: {twice}."
+                + (f" Known flakes that failed only on the rerun: {once}." if once else "")
+                + " No other test failed. They wait for quarantine (recorded on the validator "
+                "host); do not try to fix them in this change. The verdict stays fail because "
+                "make stopped at them, so the stages after them did not run.")
+        return dict(second, duration_seconds=duration, _log=log + "\n\n" + note + "\n",
+                    log_tail=_note_first_and_last(note, second),
+                    flake_rerun=dict(info, outcome="repeat",
+                                     repeated=[_label(k) for k in sorted(repeated)]))
+    note = (f"validator: the first run failed only in known flakes ({which}); the flake "
+            "rerun failed with other failures, shown below.")
+    return dict(second, duration_seconds=duration, _log=log,
+                log_tail=_summary((second["_note"] + "\n" + note).strip(),
+                                  second["_excerpt"], second["_tail"]),
+                flake_rerun=dict(info, outcome="fail"))
+
+
+def killed_without_failure(text):
+    """True when every failure in a failed run's log is a killed process or a
+    Go test timeout, and there is at least one such failure.
+
+    False when any test failed (`--- FAIL`) or a race was reported, anywhere
+    in the log. Otherwise each failure the log reports must be explained:
+      - a go test `FAIL\\t<pkg>` line, by a kill/timeout line (`_KILL_RE`)
+        in that package's output (since the previous package result line);
+      - an api.test shard that exited non-zero, by exit 137 (SIGKILL) or a
+        kill/timeout line in the shard output printed before it (after the
+        previous shard status line or `PASS` line, so one shard's kill line
+        never explains another shard); a shard with no readable exit status
+        is explained by itself;
+      - a make recipe that was `Killed` or ended with `Error 137`.
+    A run with no such failure line at all (a lint or build-script error)
+    is False: the kill lines then belong to passing output."""
+    lines = text.splitlines()
+    if any(_REAL_FAIL_RE.match(ln) for ln in lines):
+        return False
+    failures = 0
+    pkg_marker = shard_marker = False
+    for ln in lines:
+        if _PKG_FAIL_RE.match(ln):
+            if not pkg_marker:
+                return False
+            failures += 1
+            pkg_marker = False
+            continue
+        if _PKG_DONE_RE.match(ln):
+            pkg_marker = False
+            continue
+        m = _SHARD_EXIT_RE.match(ln)
+        if m:
+            if m.group(1) != "137" and not shard_marker:
+                return False
+            failures += 1
+            shard_marker = False
+            continue
+        if _SHARD_NOSTATUS_RE.match(ln) or _MAKE_KILLED_RE.match(ln):
+            failures += 1
+            continue
+        if _SHARD_START_RE.match(ln) or _BINARY_PASS_RE.match(ln):
+            # a new shard section, or the end of a passing api.test run: a
+            # kill line before it explains no later shard
+            shard_marker = False
+            continue
+        if _KILL_RE.search(ln):
+            pkg_marker = shard_marker = True
+    return failures > 0
+
+
+def non_go_path(path):
+    """True when `path` is on the non-Go allowlist (see `_NON_GO_TREES`):
+    under .github/ (not .github/workflows/), web/ (not web/dist/) or
+    .claude/ (not .claude/agents/, not the .claude/tooling submodule), or an
+    image file outside test fixture directories. A `*.go` file is never on
+    it."""
+    if path.endswith(".go"):
+        return False
+    if path in _NON_GO_EXACT_EXCEPT or path.startswith(_NON_GO_EXCEPT):
+        return False
+    if path.startswith(_NON_GO_TREES):
+        return True
+    parts = path.split("/")
+    return path.lower().endswith(_IMAGE_EXTS) and not any(d in _FIXTURE_DIRS for d in parts[:-1])
+
+
+def skip_go_race(repo, base, tree):
+    """True only when the tree changes at least one path against `base` and
+    every changed path is on the non-Go allowlist (`non_go_path`). Added,
+    deleted and modified paths count (`git diff-tree -r --no-renames`, so a
+    rename names both paths). Fails closed: a diff that cannot be read, or
+    no change at all, is False (the Go groups run)."""
+    try:
+        out = repo.git("diff-tree", "-r", "-z", "--no-renames", "--name-only", base, tree).stdout
+    except Exception:
+        return False
+    paths = [raw.decode("utf-8", "surrogateescape") for raw in out.split(b"\0") if raw]
+    return bool(paths) and all(non_go_path(p) for p in paths)
 
 
 def failure_excerpt(text):

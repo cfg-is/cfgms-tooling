@@ -42,6 +42,11 @@ export CFGMS_FSM_RUNS_DIR="${TMP}/fsm-runs"
 # The validator and PR-head probes are stubbed too (empty unless a test sets them).
 export PIPELINE_WATCH_VALIDATORS_CMD="${PIPELINE_WATCH_VALIDATORS_CMD:-printf ''}"
 export PIPELINE_WATCH_HEADS_CMD="${PIPELINE_WATCH_HEADS_CMD:-printf ''}"
+# The slow tier's gh-usage snapshot (#172) is a no-op unless a test runs it;
+# the watcher's own gh usage log goes to the sandbox, as on a host.
+export PIPELINE_WATCH_SNAPSHOT_CMD="${PIPELINE_WATCH_SNAPSHOT_CMD:-:}"
+export CFGMS_GH_USAGE_DIR="${TMP}/gh-usage"
+export CFGMS_GH_USAGE_CONTAINER_FILES="${TMP}/no-such-container-marker"
 
 ran=0; fail=0
 check_contains() {
@@ -857,6 +862,37 @@ out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE_FILE="${TMP}/gate" probe)"
 check_eq "gate file live: a pending validator holds the PR pending" "${out}" "$(printf '5\tpending')"
 out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE_FILE="${TMP}/gate" CFGMS_VALIDATOR_GATE=0 probe)"
 check_eq "CFGMS_VALIDATOR_GATE=0 overrides the file" "${out}" "$(printf '5\tsuccess')"
+
+# --- slow tick: one gh-usage snapshot, no event line (#172) -------------------
+# The real path: the watcher runs pipeline-helper.sh gh-usage snapshot, which
+# asks a fake gh for rate_limit and appends one snapshot line.
+mkdir -p "${TMP}/snapbin"
+cat > "${TMP}/snapbin/gh" <<'GHEOF'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "api rate_limit" ]]; then
+  printf 'rate_limit\n' >> "${SNAP_GH_LOG}"
+  printf '%s\n' '{"resources":{"core":{"limit":5000,"used":10,"remaining":4990,"reset":1797442528},"graphql":{"limit":5000,"used":40,"remaining":4960,"reset":1797440666}}}'
+  exit 0
+fi
+exit 1
+GHEOF
+chmod +x "${TMP}/snapbin/gh"
+export SNAP_GH_LOG="${TMP}/snap-gh.log"
+: > "${SNAP_GH_LOG}"
+rm -rf "${CFGMS_GH_USAGE_DIR}"
+out="$(PATH="${TMP}/snapbin:${PATH}" PIPELINE_WATCH_SNAPSHOT_CMD="" PIPELINE_WATCH_QUEUE_CMD="printf ''" slow '')"
+check_eq "one slow tick asks gh for rate_limit once" "$(wc -l < "${SNAP_GH_LOG}" | tr -d ' ')" "1"
+snap_lines="$(cat "${CFGMS_GH_USAGE_DIR}"/snapshots-*.jsonl 2>/dev/null | wc -l | tr -d ' ')"
+check_eq "one slow tick appends one gh-usage snapshot" "${snap_lines}" "1"
+check_contains "the snapshot holds the graphql numbers" \
+  "$(cat "${CFGMS_GH_USAGE_DIR}"/snapshots-*.jsonl 2>/dev/null)" '"graphql":{"limit":5000,"remaining":4960,"reset":1797440666,"used":40}'
+check_not_contains "the snapshot prints no event line" "${out}" "snapshot"
+check_not_contains "the snapshot prints no rate_limit line" "${out}" "rate_limit"
+# Whatever the snapshot command prints is discarded: it is not an event.
+out="$(PIPELINE_WATCH_SNAPSHOT_CMD="printf 'EVENT bogus_snapshot\n'; printf 'snapshot_stderr_marker\n' >&2" \
+  PIPELINE_WATCH_QUEUE_CMD="printf ''" slow '')"
+check_not_contains "snapshot output never becomes an event line" "${out}" "bogus_snapshot"
+check_not_contains "snapshot stderr is discarded too" "${out}" "snapshot_stderr_marker"
 
 echo "--------------------------------------"
 printf 'ran %d, failed %d\n' "${ran}" "${fail}"

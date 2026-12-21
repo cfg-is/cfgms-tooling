@@ -213,7 +213,20 @@ AGENT(fix):
   `.claude/**` (workflows, agents, commands, skills, settings, model routing),
   `.gitattributes`, `.gitignore`, `.gitmodules`, `go.mod`, `go.sum`,
   `web/package*.json`, `CODEOWNERS`, and the `scripts/` gate scripts the
-  Makefile's `test-commit` calls.
+  Makefile's `test-commit` calls;
+- any change to a CI file (`.github/workflows/**`, `.github/actions/**`,
+  `.github/scripts/**`, `.github/ci-images.yml`) that is not pin-only
+  (`workflow_pins.py`), whatever Files In Scope or an approval record
+  unlocks: a new, deleted, renamed or mode-changed CI file, and every
+  changed line that is not a pin (a `uses:` ref that stays a SHA and does
+  not go down in version, an image tag (not lower) or digest at an image
+  position, or a version (not lower) or same-length checksum value under
+  the same key; removed and
+  added lines paired in order within a hunk). A story run passes no tag resolver, so
+  it refuses every changed `uses:` ref (an owner slice verifies them; see
+  EPIC-DESIGN.md section 7). The check fails closed: a diff it cannot get
+  or read refuses the file. Every other CI change is built in an
+  interactive session.
 Ignored files the agent created (dropped by the base ignore rules) are listed in
 the failure context so a resulting build failure is explainable.
 
@@ -263,8 +276,13 @@ the shared named volumes of the agent containers:
   `~/.cache/cfgms-validator/shared/<UTC day>-<image id>/`
   (`CFGMS_VALIDATOR_HOME`, `validator.shared_cache`). A new day or a new
   image starts an empty generation; a generation that no run used for
-  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default 6) is removed. No agent
-  container mounts it.
+  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default 6) is removed. Its last use
+  is the mtime of its `.last-used`, else of the folder; a symlink in
+  `shared/` is never followed or removed. Two callers apply this one rule
+  (`validator.prune_shared`): each validator start, and `cleanup-stale`
+  through `runindex.py gc` every orchestrator cycle, so idle generations go
+  also on a host that runs no validation (`CLEANED:validator-shared:<gen>:<bytes>`).
+  No agent container mounts it.
 - Otherwise go-build is per run, `<run>/cache/go-build`.
 
 The temp dir is always per run (`<run>/cache/tmp`). The supervisor removes
@@ -277,7 +295,68 @@ The entrypoint (`devcontainer/fsm-validate-entrypoint.sh`, image-baked) runs
 `init-firewall.sh` as root, drops to `agent`, and runs
 `make test-agent-complete` with a scrubbed environment. It sources nothing
 from the candidate tree. Verdict = `docker wait` exit status; evidence =
-`docker logs` (tail stored in the run dir). The recipe of
+`docker logs` (tail stored in the run dir). A non-zero status is
+`infra_error`, not `fail`, when the log shows that every failure is a process
+killed in the container (`signal: killed`, a `Killed` job line, a shard with
+exit 137 or no status: the 4 GiB OOM killer) or a Go test timeout
+(`panic: test timed out`), and no `--- FAIL` or data race line
+(`validator.killed_without_failure`). A real hang in the candidate is then
+found in the merge queue.
+
+A `fail` whose every failure is a `--- FAIL` test (`validator.failing_tests`:
+no kill, timeout, race, panic, `fatal error:`, build or lint failure, and
+nothing between the last package result and make's own trailing error
+lines) is matched on (package, top-level test), the package taken from the
+`FAIL\t<pkg>` line (module prefix stripped; an api.test shard failure is
+`features/controller/api`). Each pair must be named in an open cfgms issue
+that carries both the `flaky` and `internal` labels, whose latest `flaky`
+labelled event was made by the trusted identity (the login the audit marker
+posts as: `CFGMS_AUDIT_POSTER`, else `gh api user`; `epic_audit.poster_login`),
+and whose title nobody else renamed after it (`validator.flake_tests`). The
+names are the title's tests under its scope when the scope is a package
+(`pkg/x: TestA flakes`), and `Flaky test: <package> <TestName>` body lines
+when every body edit after the label was by the trusted identity. A name
+without a package never matches. Such a run runs once more with the same
+argv: the PR validator first renews its lease `val-<target>` for a full
+TTL and marks its owner record `renewed_epoch` (`prvalidate.renew_for_rerun`;
+not renewed: the first `fail` stands), then the host capacity lock and the
+`review` capacity gate must admit it (`validator.capacity_rerun_gate`, at
+most `CFGMS_VALIDATOR_RERUN_GATE_WAIT_SECS`, default 600; not admitted: the
+first `fail` stands). The rerun is the whole `make test-agent-complete`,
+since make stopped at the failing recipe and the stages after it never ran
+(the kept Go test cache answers the packages that passed). A passing rerun
+is `pass`, with a note that names the flake issues. A rerun whose failures
+are again only known flakes stays `fail`; the log tail starts and ends with
+a note that names each such test and its issues, so the owner's
+`validate.log` shows it. The tests that failed both times go to
+`<validator home>/flakes/repeats.jsonl` as `{package, test, issues}`; the
+preflight reads that file (bounded, bad lines skipped) into
+`flake_quarantine_candidates` (package, test, issues, count, last run) for
+orc to hand to techlead. Any other rerun failure is a plain `fail`; an
+infra_error rerun keeps the first `fail`. The flake list (one GraphQL read:
+labels, the newest 100 label and rename events, body edit authors) is read
+with the supervisor's `gh` only after a failed run; when it, the timeline
+or the trusted login cannot be read, nothing is rerun.
+
+A slice gets `CFGMS_VALIDATOR_SKIP_GO_RACE=1`, which the entrypoint passes to
+`make`, only when every path its tree changes against its base is on the
+non-Go allowlist (`validator.skip_go_race`, `validator.non_go_path`):
+
+- `.github/**` except `.github/workflows/**` (a workflow change runs Go);
+- `web/**` except `web/dist/**` (Go embeds only the built `web/dist`);
+- `.claude/**` except `.claude/agents/**` (a Go test reads an agent
+  definition) and the `.claude/tooling` submodule pointer;
+- image files (`png`, `jpg`, `jpeg`, `gif`, `svg`, `ico`, `webp`) outside
+  `testdata/`, `test/` and `fixtures/` directories.
+
+A `*.go` file is never on it. `*.md`, `docs/**`, `CLAUDE.md`, `Makefile`,
+`*.yaml`, `*.sql`, `*.ps1`, `scripts/**`, `build/**`, `examples/**` and
+`test/**` are not, because cfgms Go code embeds them (`//go:embed`) or its
+tests read them. Go tests that walk the whole repository read only `*.go`
+files. Any path off the list runs the groups, and so do an empty
+diff and a diff that cannot be read. The Go `-race` groups are skipped only once the
+cfgms Makefile reads that variable; until then it changes nothing.
+Merge-queue CI always runs every group. The recipe of
 `test-agent-complete` comes from the candidate's `Makefile`, which the
 protected-path filter (§6.2) keeps equal to the base unless the story scopes it.
 
@@ -522,7 +601,9 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   `--branch`), the capacity gate (as a `launch`, which leaves
   `CFGMS_AGENT_REVIEW_RESERVE` slots, default 1, free for `review-pr` and the
   slice and PR validators, which ask the `review` kind, whenever anything is
-  running), the image staleness gate (refuse, exit 3,
+  running and the host is near a ceiling, and holds launches at
+  `CFGMS_AGENT_LAUNCH_LIMIT` agents, default 12; `CFGMS_AGENT_CAPACITY_GATE=off`
+  admits every caller of the gate, the FSM capacity probe included), the image staleness gate (refuse, exit 3,
   when `cfg-agent:latest`'s `cfgms.build_inputs_hash` label is not this
   checkout's `devcontainer` tree; this path never rebuilds or retags the
   image, while review / interactive / investigator launches keep their
@@ -582,7 +663,11 @@ A crash between sub-steps resumes at the first incomplete one (§11).
   is free and that have been idle for `CFGMS_FSM_RUN_RETENTION_HOURS` (24 h),
   the `cache/` dir of finished, unlocked runs still inside retention (a
   supervisor that died before dropping it at the terminal state), plus stale `active/` entries, old launch logs and the FSM trust dirs
-  (`<trust base>/fsm/`) of runs that are not unfinished. Nothing of an
+  (`<trust base>/fsm/`) of runs that are not unfinished. Through
+  `runindex.py gc` it also removes the validator shared-cache generations
+  (`<validator home>/shared/<gen>`, §7) idle past
+  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS`, by the same rule a validator start
+  uses. Nothing of an
   unfinished run (in flight or crashed) is removed: not its run dir, its
   containers, its session or trust dirs. A container whose run state cannot
   be read counts as owned; a running validator is removed only when its run

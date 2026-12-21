@@ -91,6 +91,13 @@ if "git/matching-refs/cfgms-lease/" in text:
 if "git/commits/" in text:
     print("lease holder=other-host exp=9999999999")
     sys.exit(0)
+if "dependabot/alerts" in text:
+    # the open Dependabot alerts (cfgms-tooling #193): --slurp gives one array of pages
+    if world.get("dependabot_fails"):
+        print("gh: HTTP 403", file=sys.stderr)
+        sys.exit(1)
+    print(json.dumps(world.get("dependabot_pages", [[]])))
+    sys.exit(0)
 sys.exit(1)
 '''
 
@@ -212,6 +219,7 @@ class PreflightMain(unittest.TestCase):
         pf.running_containers = lambda: []                         # not this machine's containers
         pf.running_validator_containers = lambda: list(self.validators)
         pf.validator_develop_record = lambda: dict(self.develop_record)  # not this host's validator
+        pf.CVE_SWEEP_MARKER_PATH = self.root / "orc" / "cve-sweep-marker.json"  # not this host's marker
         if self.head_runs is not None:
             pf._head_workflow_runs = lambda sha: list(self.head_runs)
         self.pf = pf
@@ -239,6 +247,55 @@ class PreflightMain(unittest.TestCase):
         self.assertIs(json.loads(printed.getvalue())["dispatch_blocked"], True)
         self.code_health = {"ok": False, "skipped": True, "skipped_reason": "no checkout"}
         self.assertIs(self.run_main()["dispatch_blocked"], False)
+
+    def test_cve_signal_is_in_main_the_cached_output_and_the_summary(self):
+        # cfgms-tooling #193: one open Dependabot alert and no marker: a sweep is due.
+        self.world["dependabot_pages"] = [[{
+            "number": 1, "state": "open", "created_at": "2026-12-17T08:30:00Z",
+            "dependency": {"package": {"ecosystem": "go", "name": "golang.org/x/net"},
+                           "manifest_path": "go.mod"},
+            "security_advisory": {"ghsa_id": "GHSA-4v7x-pqxf-cx7m", "severity": "high"},
+            "security_vulnerability": {"first_patched_version": {"identifier": "0.33.0"}}}]]
+        out = self.run_main()
+        signal = out["cve_signal"]
+        self.assertEqual(set(signal), {"dependabot_open", "dependabot_newest_at", "needs_cve_sweep",
+                                       "reasons", "summary", "dependabot_new_alerts",
+                                       "dependabot_new_truncated"})
+        # cfgms-tooling #201: the new alerts, with checked fields, for /orc
+        new_alert = {"number": 1, "created_at": "2026-12-17T08:30:00Z", "ecosystem": "go",
+                     "package": "golang.org/x/net", "manifest": "go.mod",
+                     "ghsa": "GHSA-4v7x-pqxf-cx7m", "severity": "high", "patched": "0.33.0"}
+        self.assertEqual(signal["dependabot_new_alerts"], [new_alert])
+        self.assertIs(signal["dependabot_new_truncated"], False)
+        self.assertEqual(signal["dependabot_open"], 1)
+        self.assertEqual(signal["dependabot_newest_at"], "2026-12-17T08:30:00Z")
+        self.assertIs(signal["needs_cve_sweep"], True)
+        self.assertEqual(signal["reasons"], ["dependabot_new:2026-12-17T08:30:00Z"])
+        with contextlib.redirect_stdout(io.StringIO()) as printed:
+            self.pf.write_output(out, "cache")
+        cache_path = self.root / "cache" / "preflight.json"
+        cached = json.loads(cache_path.read_text())
+        self.assertEqual(cached["cve_signal"], signal)            # po-act.sh state '.cve_signal'
+        self.assertEqual(cached["cve_signal"]["dependabot_new_alerts"], [new_alert])
+        self.assertEqual(json.loads(printed.getvalue())["cve_signal"], signal)
+        self.assertEqual(self.pf.build_summary(out, cache_path)["cve_signal"], signal)
+
+        # The marker orc writes after a sweep: the same alert is no new signal.
+        marker = self.root / "orc" / "cve-sweep-marker.json"
+        marker.parent.mkdir(parents=True)
+        marker.write_text(json.dumps({"handled_scan_runs": [],
+                                      "dependabot_seen_at": "2026-12-17T08:30:00Z"}))
+        signal = self.run_main()["cve_signal"]
+        self.assertIs(signal["needs_cve_sweep"], False)
+        self.assertEqual(signal["summary"], "cve_signal: none (dependabot open 1)")
+
+        # A failed alerts read: one degraded line, no sweep.
+        self.world["dependabot_fails"] = True
+        out = self.run_main()
+        self.assertIsNone(out["cve_signal"]["dependabot_open"])
+        self.assertIs(out["cve_signal"]["needs_cve_sweep"], False)
+        self.assertEqual(len([r for r in out["degraded_reasons"]
+                              if r.startswith("cve signal unreadable: dependabot")]), 1)
 
     def test_the_capacity_snapshot_reaches_the_owner_starts(self):
         """main() passes out["capacity"].free_slots to the owner starts: a

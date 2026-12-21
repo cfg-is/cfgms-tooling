@@ -75,10 +75,14 @@ case "$1 ${2:-}" in
   "issue view") echo "[]" ;;
   "api graphql") exit 0 ;;                       # duplicate-PR guard: no closing PR
   "pr list") exit 0 ;;                           # duplicate-PR guard: no title match
+  "api user") echo '{"login":"orc-bot"}' ;;      # epic_audit.py: audit-close's identity
   "api repos/cfg-is/cfgms/issues/"*)
     case "$2" in
       */77) echo "open" ;;
       */78) echo "closed" ;;
+      */555) echo '{"number":555,"state":"open"}' ;;           # epic_audit.py fix-check
+      */555/comments*page=1) if [[ -n "${FAKE_AUDIT_COMMENTS:-}" ]]; then cat "$FAKE_AUDIT_COMMENTS"; else echo '[]'; fi ;;
+      */555/comments*) echo '[]' ;;
       *) echo '{"message":"Not Found"}'; exit 1 ;;
     esac ;;
   *) echo "MOCK_GH_UNEXPECTED:$*" >&2; exit 1 ;;
@@ -412,6 +416,94 @@ check_contains "T9r: an unreadable run index fails closed" "$t9_out" \
   "DISPATCH_REFUSED:epic-555:retry_flag_required (the epic's retry history on this host is open (UNKNOWN)"
 check_eq "T9r: unreadable run index: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 rm -f "${SANDBOX}/runs-file"
+printf 'Ready\n' > "${SANDBOX}/board-status"
+
+# --audit-fix (canon 2026-12-20-pipeline-speed-plan item 2): after an epic
+# audit whose gaps are all in scope, orc starts the fix run with no person's
+# start, also while the retry window is open; once per person's start.
+# Out-of-scope gaps keep the gate. The marker counts only from the login that
+# audit-close posts as (gh api user: orc-bot here) and binds the base sha.
+# The fix run is recorded before it starts (ledger + the audited run's dir).
+AB=0123456789abcdef0123456789abcdef01234567
+audit_comments="${SANDBOX}/audit-comments.json"
+audit_marker() {  # audit_marker <scope> [login] [run]
+  printf '[{"author_association":"OWNER","user":{"login":"%s"},"body":"<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=%s base=%s -->\\ngap"}]\n' \
+    "${2:-orc-bot}" "${3:-epic-555-b}" "$1" "$AB" > "$audit_comments"
+}
+# audit_history [last]: a FAILED run, a retry that ended REPORT, and with
+# `last` the fix run after it, ended REPORT too
+audit_history() {
+  fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
+  if [[ -n "${1:-}" ]]; then plant_run "$1" 555 100 report; fi
+}
+audit_fix() {  # audit_fix <run> [base]
+  t9_rc=0
+  t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix "$1" --audit-base "${2:-$AB}") || t9_rc=$?
+}
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+audit_history; audit_marker in
+printf 'Blocked\n' > "${SANDBOX}/board-status"
+audit_fix epic-555-b
+check_eq "T9a: --audit-fix on an in-scope audit exits 0 with the window open" "$t9_rc" "0"
+check_contains "T9a: the owner run starts" "$(cat "${SANDBOX}/supervisor.log")" "run epic 555 --lease-key epic-555"
+check_not_contains "T9a: no person's start is recorded" "$(cat "${SANDBOX}/supervisor.log")" "--person-start"
+check_not_contains "T9a: no retry record" "$(cat "${SANDBOX}/supervisor.log")" "--retry-kind"
+check_contains "T9a: the fix run is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "fix"'
+check_contains "T9a: the fix run is in the audited run's dir" "$(cat "${SANDBOX}/runs/epic-555-b/audit-fix.json")" '"run": "epic-555-b"'
+# the fix run ended and was audited in scope again: a second automatic fix
+# run without a person's start is refused, by the ledger alone ...
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+audit_fix epic-555-c
+check_eq "T9a: a second --audit-fix exits 3" "$t9_rc" "3"
+check_contains "T9a: refused audit_fix_audit_fix_used" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_audit_fix_used"
+check_eq "T9a: second fix: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# ... and by the run record alone, with the ledger gone
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+printf '{"run": "epic-555-b", "epic": 555, "at": %s}\n' "$(date +%s)" > "${SANDBOX}/runs/epic-555-b/audit-fix.json"
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+audit_fix epic-555-c
+check_contains "T9a: the run record counts without the ledger" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_audit_fix_used"
+# the founder's start resets it
+audit_history
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --person-start) || t9_rc=$?
+check_eq "T9a: the person's start exits 0" "$t9_rc" "0"
+check_contains "T9a: the person's start is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "person"'
+sleep 1
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+audit_fix epic-555-c
+check_eq "T9a: after a person's start one --audit-fix goes again" "$t9_rc" "0"
+# fail closed: the record cannot be written -> no start
+audit_history; audit_marker in
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+chmod a-w "${SANDBOX}/runs/epic-555-b"
+audit_fix epic-555-b
+chmod u+w "${SANDBOX}/runs/epic-555-b"
+check_eq "T9a: an unwritable record exits 3" "$t9_rc" "3"
+check_contains "T9a: audit_fix_record_failed" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_record_failed"
+check_eq "T9a: no record: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# the refusals
+for case_ in "out|orc-bot|$AB|audit_fix_not_in_scope" \
+             "in|a-collaborator|$AB|audit_fix_not_audited" \
+             "in|orc-bot|ffffffffffffffffffffffffffffffffffffffff|audit_fix_base_mismatch"; do
+  IFS='|' read -r sc who base want <<< "$case_"
+  audit_history; audit_marker "$sc" "$who"
+  rm -rf "${SANDBOX}/po-cache/audit-fix"
+  audit_fix epic-555-b "$base"
+  check_eq "T9a: ${want} exits 3" "$t9_rc" "3"
+  check_contains "T9a: ${want}" "$t9_out" "DISPATCH_REFUSED:epic-555:${want}"
+  check_eq "T9a: ${want}: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+done
+audit_history; audit_marker in
+audit_fix epic-555-a
+check_contains "T9a: a run that is not the last is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_not_last_run:epic-555-b"
+for args in "--audit-fix epic-555-b --audit-base $AB --person-start" "--audit-fix epic-555-b" \
+            "--audit-fix epic-555-b --audit-base abc" "--audit-base $AB"; do
+  t9_rc=0
+  # shellcheck disable=SC2086
+  t9_out=$(run_epic_keep 555 --item-id PVTI_other $args) || t9_rc=$?
+  check_eq "T9a: usage ${args} exits 2" "$t9_rc" "2"
+done
 printf 'Ready\n' > "${SANDBOX}/board-status"
 
 fresh_runs
@@ -751,7 +843,13 @@ mkdir -p "${SANDBOX}/capbin"
 printf '#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "%s"\nexit 0\n' "$SANDBOX" > "${SANDBOX}/capbin/docker"
 chmod +x "${SANDBOX}/capbin/docker"
 real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pinned running count
+  # Injected host figures (cores, load, memory, disk, clock, runs): nothing
+  # is read from the live host.
+  printf 'MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n' > "${SANDBOX}/cap-meminfo"
+  mkdir -p "${SANDBOX}/cap-runs"
   PATH="${SANDBOX}/capbin:${PATH}" CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$1" \
+    CFGMS_TEST_NCPU=16 CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_MEMINFO="${SANDBOX}/cap-meminfo" \
+    CFGMS_TEST_NOW=1796040000 CFGMS_TEST_DISK="1000000000000 100000000000" CFGMS_FSM_RUNS_DIR="${SANDBOX}/cap-runs" \
     bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
 }
 check_eq "T9i: the real gate: idle -> no reserve; one agent runs -> reserve applied, free = raw - reserve" \

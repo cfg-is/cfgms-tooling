@@ -401,24 +401,29 @@ class NoStoryPullRequests(unittest.TestCase):
     def tearDown(self):
         os.environ.pop("CFGMS_TEST_COLLAB_PERM_MAP", None)
         os.environ.pop("CFGMS_TEST_TOKEN_LOGIN", None)
-        os.environ.pop("CFGMS_REVIEW_RECORD_DIR", None)
+        os.environ["CFGMS_REVIEW_RECORD_DIR"] = preflight_testenv.REVIEW_RECORD_DIR
         os.environ.pop("CFGMS_REVIEW_RECORD_DOCKER", None)
         self.records_tmp.cleanup()
         self.pf._perm_cache.clear()
 
     _seq = 0
 
-    def record(self, verdict, head=HEAD, pr=6382, findings=0):
-        """A counted review record, as the host's collect step writes it."""
+    def record(self, verdict, head=HEAD, pr=6382, findings=0, body=""):
+        """A counted review record, as the host's collect step writes it, of
+        a run started with the PR body `body` (None: a record from before body
+        hashes)."""
         NoStoryPullRequests._seq += 1
         run_id = "r20261201T000000Z-%d-%016x" % (pr, NoStoryPullRequests._seq)
         runs = os.path.join(self.records, "runs")
         os.makedirs(runs, mode=0o700, exist_ok=True)
         os.chmod(self.records, 0o700)
         fd = os.open(os.path.join(runs, run_id + ".json"), os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        rec = {"repo": "cfg-is/cfgms", "pr": pr, "head": head, "run_id": run_id,
+               "verdict": verdict, "findings": findings, "started_at": "2026-12-01T00:00:00Z"}
+        if body is not None:
+            rec["body"] = self.pf.review_record.body_sha256(body)
         with os.fdopen(fd, "w") as fh:
-            json.dump({"repo": "cfg-is/cfgms", "pr": pr, "head": head, "run_id": run_id,
-                       "verdict": verdict, "findings": findings}, fh)
+            json.dump(rec, fh)
         return run_id
 
     def rec(self, pr, queued=()):
@@ -716,7 +721,7 @@ class NoStoryPullRequests(unittest.TestCase):
     def test_dependabot_body_and_closing_refs_name_no_story(self):
         # upstream text: a "Fixes #12" in the body or a closing reference
         # never makes a Dependabot PR a story PR
-        self.record("PASS")
+        self.record("PASS", body="Fixes #12")
         pr = self.dependabot(comments=[review("PASS")])
         pr["body"] = "Fixes #12"
         pr["closing_issue_numbers"] = [12]
@@ -782,6 +787,159 @@ class NoStoryPullRequests(unittest.TestCase):
         # a released external PR gets no story from it, but is not no-story either
         s, _ = self.rec(self.released(raw_pr(head=NOSTORY, author="stranger") | {"closing_issue_numbers": [12]}))
         self.assertFalse(s["is_no_story"])
+
+    # -- a FAIL of the head and a PR body edit (cfgms-tooling #205) --
+
+    def test_claude_dir_counts_only_runs_of_the_current_body(self):
+        files = {"files": [".claude/agents/x.md"]}
+        self.record("PASS", body="b1")
+        self.record("FAIL", findings=1, body="b1")
+        # body b1: the FAIL blocks
+        _, r = self.rec(raw_pr(head=NOSTORY, body="b1", comments=[review("FAIL")]) | files)
+        self.assertEqual(r["action"], "skip")
+        self.assertIn("a review FAILED this commit (aaaaaaa) with this PR body", r["reason"])
+        # body b2: nothing of b1 counts, a review is recommended
+        _, r = self.rec(raw_pr(head=NOSTORY, body="b2", comments=[review("FAIL")]) | files)
+        self.assertEqual(r["action"], "spawn_acceptance_reviewer")
+        self.assertIn("(have 0 at aaaaaaa)", r["reason"])
+        self.record("PASS", body="b2")
+        _, r = self.rec(raw_pr(head=NOSTORY, body="b2", comments=[review("PASS")]) | files)
+        self.assertIn("(have 1 at aaaaaaa)", r["reason"])
+        self.record("PASS", body="b2")
+        _, r = self.rec(raw_pr(head=NOSTORY, body="b2", comments=[review("PASS")]) | files)
+        self.assertEqual((r["action"], r["head"]), ("enqueue_merge", HEAD))
+        # a record from before body hashes never counts
+        self.record("PASS", body=None)
+        self.record("PASS", body=None)
+        _, r = self.rec(raw_pr(head=NOSTORY, body="b3", comments=[review("PASS")]) | files)
+        self.assertIn("(have 0 at aaaaaaa)", r["reason"])
+
+
+class FailedHeadBodyEdit(unittest.TestCase):
+    """A slice or an approval-class no-story PR whose newest review FAILED its
+    head: a new review is recommended once the PR body differs from the body
+    of the host's newest review run of that head (review_record.py
+    body-changed), never for a PASS, and not when there is no host record or
+    the records cannot be trusted. agent-dispatch.sh review-pr asks the same
+    question (review_pr_detection.test.sh)."""
+
+    def setUp(self):
+        self.pf = _load()
+        self.pf._perm_cache.clear()
+        os.environ["CFGMS_TEST_COLLAB_PERM_MAP"] = json.dumps({"pipeline": "admin", "hostbot": "admin"})
+        os.environ["CFGMS_TEST_TOKEN_LOGIN"] = "hostbot"
+        self.records_tmp = tempfile.TemporaryDirectory()
+        os.chmod(self.records_tmp.name, 0o700)
+        self.records = os.path.join(self.records_tmp.name, "review-verdicts")
+        os.environ["CFGMS_REVIEW_RECORD_DIR"] = self.records
+        os.environ["CFGMS_REVIEW_RECORD_DOCKER"] = shutil.which("true") or "/bin/true"
+
+    def tearDown(self):
+        os.environ.pop("CFGMS_TEST_COLLAB_PERM_MAP", None)
+        os.environ.pop("CFGMS_TEST_TOKEN_LOGIN", None)
+        os.environ["CFGMS_REVIEW_RECORD_DIR"] = preflight_testenv.REVIEW_RECORD_DIR
+        os.environ.pop("CFGMS_REVIEW_RECORD_DOCKER", None)
+        self.records_tmp.cleanup()
+        self.pf._perm_cache.clear()
+
+    def started(self, body, head=HEAD, pr=6382):
+        """A review run of the head, started by review-pr with this PR body."""
+        rr = self.pf.review_record
+        return rr.start(str(pr), head, rr.body_sha256(body))
+
+    def rec(self, pr):
+        summaries = self.pf._build_pr_summaries([pr])
+        recs = self.pf.compute_review_recommendations(summaries, set(), set(), set())
+        return recs[0]
+
+    def cases(self, verdict, body):
+        """The slice and the approval-class no-story PR, FAIL or PASS of HEAD."""
+        return (raw_pr(body=body, comments=[review(verdict)]),
+                raw_pr(head=NOSTORY, body=body, comments=[review(verdict)]) | {"files": [".claude/settings.json"]})
+
+    def test_a_fail_of_the_head_after_a_body_edit_gets_a_review(self):
+        self.started("the claim: one file")
+        for pr in self.cases("FAIL", "the claim: two files"):
+            r = self.rec(pr)
+            self.assertEqual(r["action"], "spawn_acceptance_reviewer", r)
+            self.assertIn("its review FAILED this commit and the PR body changed since that review run",
+                          r["reason"])
+
+    def test_a_fail_of_the_head_with_the_same_body_is_not_reviewed_again(self):
+        self.started("the claim: one file")
+        for pr in self.cases("FAIL", "the claim: one file"):
+            r = self.rec(pr)
+            self.assertEqual(r["action"], "skip", r)
+            self.assertIn("FAILED", r["reason"])
+
+    def test_the_newest_run_of_the_head_decides(self):
+        rr = self.pf.review_record
+        old, _ = self.started("the claim: one file")
+        new, _ = self.started("the claim: two files")
+        for run_id, stamp in ((old, "2026-12-01T00:00:00Z"), (new, "2026-12-01T00:00:01Z")):
+            path = os.path.join(self.records, "pending", run_id + ".json")
+            with open(path) as fh:
+                data = json.load(fh)
+            data["started_at"] = stamp
+            with open(path, "w") as fh:
+                json.dump(data, fh)
+        self.assertEqual(rr.body_changed("6382", HEAD, rr.body_sha256("the claim: two files")), "no")
+        for pr in self.cases("FAIL", "the claim: two files"):
+            self.assertEqual(self.rec(pr)["action"], "skip")
+        for pr in self.cases("FAIL", "the claim: one file"):
+            self.assertEqual(self.rec(pr)["action"], "spawn_acceptance_reviewer")
+
+    def test_a_pass_of_the_head_is_never_reviewed_again_for_a_body_edit(self):
+        self.started("the claim: one file")
+        for pr in self.cases("PASS", "the claim: two files"):
+            self.assertNotEqual(self.rec(pr)["action"], "spawn_acceptance_reviewer")
+
+    def test_no_host_record_of_the_head_is_not_changed(self):
+        self.started("the claim: one file", head=OLD_HEAD)
+        self.started("the claim: one file", pr=6383)
+        for pr in self.cases("FAIL", "the claim: two files"):
+            self.assertEqual(self.rec(pr)["action"], "skip")
+
+    def test_untrusted_records_are_not_changed(self):
+        self.started("the claim: one file")
+        os.chmod(self.records, 0o777)
+        try:
+            self.assertEqual(self.pf._review_body_changed(
+                6382, HEAD, self.pf.review_record.body_sha256("the claim: two files")), "unknown")
+            for pr in self.cases("FAIL", "the claim: two files"):
+                self.assertEqual(self.rec(pr)["action"], "skip")
+        finally:
+            os.chmod(self.records, 0o700)
+
+    def test_a_lone_surrogate_body_does_not_stop_the_preflight(self):
+        body = json.loads('"the claim \\ud800"')
+        self.started("the claim �")
+        summaries = self.pf._build_pr_summaries([raw_pr(body=body, comments=[review("FAIL")])])
+        self.assertEqual(summaries[0]["body_sha256"], self.pf.review_record.body_sha256("the claim �"))
+        for pr in self.cases("FAIL", body):
+            self.assertEqual(self.rec(pr)["action"], "skip")
+
+    def test_a_body_hash_error_fails_closed(self):
+        """Should the body hash raise, the preflight goes on: a FAIL of the
+        head stands, and a claude_dir count cannot be read."""
+        self.started("the claim: one file")
+        rr = self.pf.review_record
+        real = rr.body_sha256
+
+        def broken(body):
+            raise UnicodeEncodeError("utf-8", "x", 0, 1, "test")
+        rr.body_sha256 = broken
+        try:
+            summaries = self.pf._build_pr_summaries([raw_pr(body="the claim: two files")])
+            self.assertEqual(summaries[0]["body_sha256"], "")
+            for pr in self.cases("FAIL", "the claim: two files"):
+                self.assertEqual(self.rec(pr)["action"], "skip")
+            pr = raw_pr(head=NOSTORY, body="x", comments=[review("PASS")]) | {"files": [".claude/agents/x.md"]}
+            r = self.rec(pr)
+            self.assertEqual(r["action"], "skip")
+            self.assertIn("cannot be read or trusted", r["reason"])
+        finally:
+            rr.body_sha256 = real
 
 
 if __name__ == "__main__":

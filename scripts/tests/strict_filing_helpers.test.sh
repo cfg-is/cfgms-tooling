@@ -336,6 +336,19 @@ secret_case jwt "ey""J$(printf 'a%.0s' {1..22}).$(printf 'b%.0s' {1..22}).sig"
 reset; rc=0; out=$(run create-tooling-issue "title" "$SCR/near.md") || rc=$?
 check "near-miss text (too short for any rule) is accepted" "$rc" "rc=$rc out=$out"
 
+# A grep that fails (exit 2) is no "no match": the body is not known clean.
+BADGREP="$TMP/badgrep"; mkdir -p "$BADGREP"
+printf '#!/bin/sh\nexit 2\n' > "$BADGREP/grep"; chmod +x "$BADGREP/grep"
+reset; rc=0; out=$(PATH="$BADGREP:$PATH" bash "$HELPER" create-tooling-issue "title" "$BODY" 2>&1) || rc=$?
+[[ $rc -ne 0 ]] && no_calls && [[ "$out" == *"secret check could not run"* ]]
+check "a failing grep refuses the body (strict_stage_body fails closed)" $? "rc=$rc calls=$(calls) out=$out"
+reset; rc=0; out=$(printf 'gh''p_%s\n' "$(printf 'A%.0s' {1..36})" | PATH="$BADGREP:$PATH" bash "$HELPER" secret-check 2>&1) || rc=$?
+[[ $rc -eq 2 ]] && [[ "$out" == "SECRET_CHECK_FAILED:grep" ]]
+check "secret-check: a failing grep gives SECRET_CHECK_FAILED:grep (rc 2)" $? "rc=$rc out=$out"
+reset; rc=0; out=$(printf 'plain text\n' | PATH="$BADGREP:$PATH" bash "$HELPER" secret-check 2>&1) || rc=$?
+[[ $rc -eq 2 ]] && [[ "$out" == "SECRET_CHECK_FAILED:grep" ]]
+check "secret-check: a failing grep never says SECRET_CLEAN" $? "rc=$rc out=$out"
+
 head -c 65536 /dev/zero | tr '\0' 'a' > "$SCR/max.md"
 reset; rc=0; out=$(run create-tooling-issue "title" "$SCR/max.md") || rc=$?
 check "body file of exactly 65536 bytes is accepted" "$rc" "rc=$rc out=$out"
@@ -793,30 +806,17 @@ print(json.dumps(sorted(r) if sys.argv[2] == "__keys__" else r[sys.argv[2]]))' "
 rm -rf "$TMP/approvals"
 reset; rc=0; out=$(run file-fix-protected "Fix: p" "$SCR/ppgood.md") || rc=$?
 REC="$APPROVALS/555.json"
-[[ $rc -eq 0 && -f "$REC" && "$out" == *"APPROVAL_RECORD:$REC"* ]]
-check "file-fix-protected writes the approval record of the new issue (#555)" $? "rc=$rc out=$out"
-[[ "$(rec_field "$REC" issue)" == 555 \
-   && "$(rec_field "$REC" sha256)" == "\"$(sec_hash "$SCR/ppgood.md")\"" \
-   && "$(rec_field "$REC" paths)" == '[".claude/agents/techlead.md", "go.mod"]' \
-   && "$(rec_field "$REC" repo)" == '"cfg-is/cfgms"' \
-   && "$(rec_field "$REC" __keys__)" == '["approved_at", "issue", "paths", "repo", "sha256"]' ]]
-check "file-fix-protected: the record has the issue, the repo, the section hash and the paths" $? "$(cat "$REC" 2>/dev/null)"
-[[ "$(stat -c '%a' "$REC")" == 600 && "$(stat -c '%a' "$APPROVALS")" == 700 ]]
-check "approval record mode 600, directory mode 700" $? "$(stat -c '%a %n' "$REC" "$APPROVALS" 2>&1)"
-[[ -z "$(find "$APPROVALS" -name '.*.tmp' 2>/dev/null)" ]]
-check "no temp file is left in the approval directory" $? "$(ls -la "$APPROVALS")"
+[[ $rc -eq 0 && ! -e "$REC" && ! -e "$APPROVALS" && "$out" != *"APPROVAL_RECORD:"* ]]
+check "file-fix-protected writes no approval record (#555): protected-judge writes it" $? "rc=$rc out=$out"
+[[ "$(printf '%s\n' "$out" | grep '^PROTECTED_APPROVAL:')" == "PROTECTED_APPROVAL:#555:pending: run pipeline-helper.sh protected-judge 555" ]]
+check "file-fix-protected prints PROTECTED_APPROVAL:#555:pending and names protected-judge" $? "$out"
 rm -rf "$TMP/approvals"
 reset; rc=0; out=$(run file-fix "Fix: plain" "$BODY") || rc=$?
-[[ $rc -eq 0 && ! -e "$APPROVALS" ]]
-check "file-fix writes no approval record" $? "rc=$rc out=$out"
+[[ $rc -eq 0 && ! -e "$APPROVALS" && "$out" != *"PROTECTED_APPROVAL:"* ]]
+check "file-fix writes no approval record and prints no PROTECTED_APPROVAL line" $? "rc=$rc out=$out"
 reset; rc=0; out=$(run file-fix-protected "Fix: p" "$SCR/ppglob.md") || rc=$?
-[[ $rc -ne 0 && ! -e "$APPROVALS" ]]
-check "file-fix-protected that refuses writes no record" $? "rc=$rc"
-# the record directory cannot be made: the issue exists, the helper says so
-mkdir -p "$TMP/approvals"; : > "$APPROVALS"
-reset; rc=0; out=$(run file-fix-protected "Fix: p" "$SCR/ppgood.md") || rc=$?
-[[ $rc -ne 0 && "$out" == *"#555 exists but its approval record could not be written"*"approve-protected 555"* ]]
-check "file-fix-protected: a record that cannot be written is an error that names approve-protected" $? "rc=$rc out=$out"
+[[ $rc -ne 0 && ! -e "$APPROVALS" && "$out" != *"PROTECTED_APPROVAL:"* ]]
+check "file-fix-protected that refuses writes no record and prints no pending line" $? "rc=$rc"
 rm -rf "$TMP/approvals"
 
 # approve-protected: the live body comes from gh issue view (FAKE_ISSUE_BODY)
@@ -833,6 +833,8 @@ grep -q '"issue", "view", "42", "--repo", "cfg-is/cfgms", "--json", "body"' "$LO
 check "approve-protected reads the live body of cfg-is/cfgms#42" $? "$(calls)"
 [[ "$(rec_field "$REC" sha256)" == "\"$(sec_hash "$SCR/ppgood.md")\"" && "$(stat -c '%a' "$REC")" == 600 ]]
 check "approve-protected: record hash is the section's, mode 600" $? "$(cat "$REC")"
+[[ "$(stat -c '%a' "$APPROVALS")" == 700 && -z "$(find "$APPROVALS" -name '.*.tmp' 2>/dev/null)" ]]
+check "approval directory mode 700, no temp file left" $? "$(ls -la "$APPROVALS" 2>&1)"
 refuse_ap() { # <desc> <expected text> <body file> [args...]
   local desc="$1" want="$2"; shift 2
   rm -rf "$TMP/approvals"

@@ -10,7 +10,8 @@
 # Two probe tiers keep the poll cheap:
 #   fast (default 60s)  — local only: git ls-remote, docker ps, container age,
 #                         FSM run index (scripts/fsm/runindex.py rows).
-#   slow (default 300s) — GitHub: board status counts, PR check rollups.
+#   slow (default 300s) — GitHub: board status counts, PR check rollups, and
+#                         one `pipeline-helper.sh gh-usage snapshot` (silent).
 #                         `project-queue.sh list-by-status` costs ~15s per call,
 #                         which is why board polling is not on the fast tier.
 #
@@ -53,7 +54,7 @@ source "${SCRIPT_DIR}/lib/atomic-lock.sh"
 # Container runtime selection (docker or rootless podman); defines `docker`.
 # shellcheck source=lib/container-runtime.sh
 source "${SCRIPT_DIR}/lib/container-runtime.sh"
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop) whose tip, PRs
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main) whose tip, PRs
 # and merge queue are watched. The state key and event name `develop_sha` keep
 # their names: the watcher's readers parse them.
 # shellcheck source=lib/base-branch.sh
@@ -61,6 +62,9 @@ source "${SCRIPT_DIR}/lib/base-branch.sh"
 # The PR validator gate (validator_gate_live).
 # shellcheck source=lib/validator-gate.sh
 source "${SCRIPT_DIR}/lib/validator-gate.sh"
+# Count the watcher's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+if [[ -f "${SCRIPT_DIR}/lib/gh-usage.sh" ]]; then source "${SCRIPT_DIR}/lib/gh-usage.sh" watcher; fi
 
 FAST_INTERVAL="${PIPELINE_WATCH_FAST:-60}"
 SLOW_INTERVAL="${PIPELINE_WATCH_SLOW:-300}"
@@ -140,6 +144,16 @@ probe_board() {
     | grep -m1 '^\[' \
     | python3 -c 'import json,sys; d=sys.stdin.read().strip(); print(len(json.loads(d)) if d else 0)' \
     2>/dev/null || printf '\n'
+}
+
+# Records one GitHub rate_limit snapshot in the host usage log (#172). Its
+# output is discarded: every printed line is an event, and this is not one.
+probe_snapshot() {
+  if [[ -n "${PIPELINE_WATCH_SNAPSHOT_CMD:-}" ]]; then
+    eval "${PIPELINE_WATCH_SNAPSHOT_CMD}" >/dev/null 2>&1 || true
+    return 0
+  fi
+  "${SCRIPT_DIR}/pipeline-helper.sh" gh-usage snapshot >/dev/null 2>&1 || true
 }
 
 # Prints the names of the running PR and base-branch validator containers, or
@@ -427,6 +441,10 @@ queue_tick() {
 # GitHub probes. Runs every SLOW_INTERVAL.
 slow_tick() {
   local status count prev num state prev_states cur_states line
+
+  # The budget snapshot for `pipeline-helper.sh gh-usage report`: once per
+  # slow tick, no event line.
+  probe_snapshot
 
   for status in Ready Fix Failed; do
     count="$(probe_board "${status}")"

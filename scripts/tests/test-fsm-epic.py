@@ -24,11 +24,16 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from fsm_testlib import ITEM, CLAUDE_TOKEN, GH_TOKEN, TOOLING, git  # noqa: E402,F401
 from fsm_epiclib import EpicCase, EpicRunCase, DONE, EPIC_BODY, PRIVATE, submit, write  # noqa: E402,F401
+import fsm_epiclib  # noqa: E402
 
 import epic  # noqa: E402,F401
 import owner as O  # noqa: E402,F401
 import snapshot  # noqa: E402
 import supervisor  # noqa: E402
+import workflow_pins  # noqa: E402
+
+#: The refusal of a new workflow file: no unlock lets a run add one.
+NEW_WORKFLOW = workflow_pins.violation_reason(["a new CI file"])
 
 #: A story-shaped issue (create-story, create-fix-issue, a pin issue): its
 #: files are under Files In Scope, and it has no Protected Paths section.
@@ -108,6 +113,9 @@ class TestEpicRun(EpicRunCase):
                          [(1, 1, False)])      # SYNC (up to date), then one VALIDATE
         self.assertEqual(self.f.remote_tree(head), v[-1]["tree"])
         self.assertEqual(self.f.records("docker-validate")[0]["validated_tree"], v[0]["tree"])
+        # a Go change: the validator runs the Go race groups
+        self.assertEqual([r["skip_go_race"] for r in self.recs("validate_start")], [False])
+        self.assertNotIn("CFGMS_VALIDATOR_SKIP_GO_RACE=1", self.f.records("docker-validate")[0]["env"])
         # the validator status on the slice head, posted once (publish step `status`)
         self.assertEqual([(s["sha"], s["state"], s["context"]) for s in self.f.gh().get("statuses", [])],
                          [(head, "success", "validator")])
@@ -150,6 +158,87 @@ class TestEpicRun(EpicRunCase):
                          "Every criterion is delivered.")
         self.assertNotIn(PRIVATE[:30], self.f.remote_all_text())
 
+    def test_a_slice_with_no_go_change_asks_the_validator_to_skip_the_go_race_groups(self):
+        self.f.plan({"owner": [
+            [write("web/src/hello.ts", "export const hello = 1;\n"), submit(1, subject="web: say hello")],
+            [DONE],
+        ]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual([r["skip_go_race"] for r in self.recs("validate_start")], [True])
+        self.assertIn("CFGMS_VALIDATOR_SKIP_GO_RACE=1", self.f.records("docker-validate")[0]["env"])
+
+    #: make's log when a go test binary was OOM-killed: no --- FAIL line
+    OOM_LOG = ("signal: killed\nFAIL\tgithub.com/x/api\t40.1s\n"
+               "make[1]: *** [Makefile:613: test-go-group-rest] Error 1\n")
+
+    def test_an_oom_kill_gets_one_free_retry_on_the_same_head(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 0], "validate_logs": [self.OOM_LOG]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        v = [(r["verdict"], r.get("infra_kind")) for r in self.recs("validate")]
+        self.assertEqual(v, [("infra_error", "killed"), ("pass", "")])
+        self.assertEqual(self.status(1)["round"], 1)       # no round charged
+        self.assertEqual(len(self.turns()), 2)              # the owner never heard of it
+
+    def test_an_oom_kill_repeated_on_the_same_head_goes_back_to_the_owner(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [write("src/hello.go", "package src\n// no leak\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 2], "validate_logs": [self.OOM_LOG, self.OOM_LOG]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        path = [(r["event"], r["to"]) for r in self.recs("slice_transition")
+                if r["slice"] == 1 and r["round"] == 1]
+        self.assertIn(("infra_error", "VALIDATE"), path)
+        self.assertEqual(path[-1], ("fail", "REJECTED"))
+        t = self.turns()
+        self.assertIn("slice 1 round 1: REJECTED: the validator failed.", t[1]["text"])
+        log = (self.run_dir / "context" / "slices" / "1" / "validate.log").read_text()
+        self.assertIn("OOM/timeout repeated on the same head; likely the candidate", log)
+        self.assertIn("signal: killed", log)
+        self.assertEqual(self.status(1)["round"], 2)        # the owner's new round
+        self.assertEqual(self.status(1)["state"], "MERGED")
+
+    def test_an_oom_kill_then_a_docker_error_on_the_same_head_still_ends_the_run(self):
+        # only two kills in a row go back to the owner; a docker error on the
+        # retry keeps today's behaviour
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 125], "validate_logs": [self.OOM_LOG]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual([(r["verdict"], r.get("infra_kind")) for r in self.recs("validate")],
+                         [("infra_error", "killed"), ("infra_error", "docker")])
+        self.assertEqual(self.status(1)["state"], "FAILED")
+
+    def test_a_docker_error_repeated_on_the_same_head_still_ends_the_run(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [DONE],
+        ], "validate": [125, 125]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertNotEqual(rc, 0, out)
+        self.assertEqual([(r["verdict"], r.get("infra_kind")) for r in self.recs("validate")],
+                         [("infra_error", "docker"), ("infra_error", "docker")])
+        self.assertEqual(self.status(1)["state"], "FAILED")
+
     def test_failed_validation_goes_back_to_the_owner_who_repairs_it(self):
         self.f.plan({"owner": [
             [write("src/hello.go", "package src\n// FAIL_VALIDATION\n"), submit(1)],
@@ -169,7 +258,13 @@ class TestEpicRun(EpicRunCase):
         self.assertIn("FAIL: marker in src/hello.go", log)
         head = self.f.remote_head("feature/epic-900-slice-1")
         self.assertIn("repaired", self.f.remote_show(head, "src/hello.go"))
-        self.assertNotIn("FAIL_VALIDATION", self.f.remote_all_text())   # round 1 was never pushed
+        # round 1 was never pushed to the slice or the base branch; only the
+        # owner's work-in-progress branch (push_wip) keeps the unvalidated tree
+        published = git(self.f.remote, "log", "-p", "--format=%B", "refs/heads/develop",
+                        "refs/heads/feature/epic-900-slice-1")
+        self.assertNotIn("FAIL_VALIDATION", published)
+        self.assertIn("FAIL_VALIDATION", git(self.f.remote, "log", "-p", "--format=%B",
+                                             "refs/heads/feature/epic-900-wip"))
         self.assertEqual(self.status(1)["round"], 2)
         self.assertEqual(len(self.f.gh()["prs"]), 1)
 
@@ -401,6 +496,42 @@ class TestRefusals(EpicCase):
         self.assertEqual(self.f.gh()["prs"], [])
         self.assertEqual(self.f.remote_head("feature/epic-900-slice-1"), "")
 
+    def test_an_approved_workflow_path_changes_only_on_pin_lines(self):
+        """An approval record unlocks `.github/workflows/ci.yml` as a whole
+        file; the snapshot still refuses every line that is not a pin."""
+        wf = ".github/workflows/ci.yml"
+        base = ("on: push\nenv:\n  GO_VERSION: '1.27.5'\njobs:\n  t:\n    runs-on: ubuntu-latest\n"
+                "    steps:\n      - uses: actions/checkout@v4\n")
+        self.f.commit_on("develop", {wf: base})
+        body = f"## Goal\nBump the Go pin.\n\n## Protected Paths\n- `{wf}` -- pin bump\n"
+        self.f.add_issue(900, "ci: bump the Go pin", body)
+        self.f.approve_protected(900, body)
+        st = self.f.gh()
+        st["issues"]["900"]["labels"] = ["internal"]
+        # the tag the owner names resolves, through the supervisor's gh, to
+        # another commit than the SHA it pins (a commit only in a fork)
+        tag_sha, fork = "b" * 40, "e" * 40
+        st["git_tags"] = {"repos/actions/checkout/git/ref/tags/v4.2.0": {
+            "ref": "refs/tags/v4.2.0", "object": {"type": "commit", "sha": tag_sha}}}
+        self.f.gh(st)
+        new = (base.replace("1.27.5", "1.27.6")
+               .replace("actions/checkout@v4", f"actions/checkout@{fork} # v4.2.0"))
+        self.f.plan({"owner": [
+            [write(wf, new.replace("on: push\n", "on: push\nrun-name: x\n")),
+             submit(1, expect=1)],
+            [],
+        ]})
+        self.launch()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        session = json.loads((self.run_dir / "context" / "session.json").read_text())
+        self.assertEqual(session["protected_paths"], [wf])            # the record unlocked it
+        rej = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn(f"`{wf}`: line 2: 1 added line(s) with no pair; "
+                      f"line 9: tag v4.2.0 of actions/checkout is {tag_sha}, not {fork}", rej)
+        self.assertIn(workflow_pins.INTERACTIVE, rej)
+        self.assertEqual(self.f.gh()["prs"], [])
+
     def test_files_in_scope_of_a_story_shaped_issue_allows_its_protected_paths(self):
         """Owner run epic-6512 (a pin issue) was refused for go.mod and go.sum,
         which its body listed under Files In Scope, not Protected Paths."""
@@ -598,6 +729,10 @@ class TestRefusals(EpicCase):
         self.launch()
         pr = self.wait_pr(1)
         self.assertEqual((self.status(1)["round"], self.status(1)["state"]), (2, "LANDING"))
+        # the same submit again is answered while the slice is still
+        # LANDING: the merge waits for its answer (a merge first makes the
+        # answer "slice 1 is MERGED")
+        self.wait_submits(3)
         self.merge(pr)
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
@@ -627,6 +762,12 @@ class TestRefusals(EpicCase):
                     "--memory-dir", str(self.memory), "--lease-key", "epic-900", how,
                     env=env)
 
+    def script_calls(self):
+        """The subcommands of the pipeline-helper.sh and project-queue.sh
+        calls the run made (a fake logs each call before it hangs)."""
+        return [r["argv"][0] for r in self.f.records()
+                if r.get("tool") in ("pipeline-helper", "project-queue") and r.get("argv")]
+
     def assert_deferred(self, reason):
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
@@ -643,7 +784,9 @@ class TestRefusals(EpicCase):
         """A fetch that cannot reach the remote, and a lease or project item
         call that does not answer in time, can work at the next cycle: the
         run is deferred, writes nothing to the board and releases the lease."""
-        slow = {"CFGMS_FSM_SCRIPT_TIMEOUT_SECS": "2"}
+        # 1 s, the least the setting takes: the hung call sleeps 30 s, so a
+        # run that ends at once proves the call was stopped
+        slow = {"CFGMS_FSM_SCRIPT_TIMEOUT_SECS": "1"}
         cases = [
             # nothing listens on port 1: "Failed to connect to 127.0.0.1 port 1"
             ("base_branch_fetch_failed", {"CFGMS_FSM_REMOTE_URL": "https://127.0.0.1:1/cfgms.git"},
@@ -660,6 +803,10 @@ class TestRefusals(EpicCase):
                 self.launch_with_lease(env, how)
                 self.assert_deferred(reason)
                 self.assertLess(time.time() - t0, 25)   # the hung call was stopped, not waited for
+                if env.get("FSM_FAKE_HANG"):
+                    # the run reached the call that hangs: no earlier call
+                    # ran out of the short time first
+                    self.assertIn(env["FSM_FAKE_HANG"], self.script_calls())
                 self.tearDown()
 
     def test_a_lease_that_another_host_holds_is_not_released(self):
@@ -677,11 +824,12 @@ class TestRefusals(EpicCase):
         """The lease cannot be read, also not at the end: the run is deferred
         and ends; the lease is not released (it ends at its TTL)."""
         t0 = time.time()
-        self.launch_with_lease({"FSM_FAKE_HANG": "lease-status", "CFGMS_FSM_SCRIPT_TIMEOUT_SECS": "2"})
+        self.launch_with_lease({"FSM_FAKE_HANG": "lease-status", "CFGMS_FSM_SCRIPT_TIMEOUT_SECS": "1"})
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
         self.assertIn("DISPATCH_DEFERRED:epic-900:github_timeout", out)
         self.assertLess(time.time() - t0, 25)
+        self.assertIn("lease-status", self.script_calls())     # the hung call was reached
         self.assertEqual(self.board_writes(), [])
         self.assertIn("timeout", [r.get("lease_not_released") for r in self.recs("note")])
         self.assertNotIn(["lease-release", "epic-900"],
@@ -1304,7 +1452,8 @@ class TestParts(unittest.TestCase):
         got = {v.path: v.reason for v in snapshot.filter_entries(
             None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
             protected_reason=epic.PROTECTED_REASON)}
-        self.assertEqual(got, {p: epic.PROTECTED_REASON for p in RULE_PATHS})
+        self.assertEqual(got, {p: (NEW_WORKFLOW if workflow_pins.is_ci_path(p)
+                                   else epic.PROTECTED_REASON) for p in RULE_PATHS})
         # `./go.mod` is go.mod; a go.mod in another directory is not protected
         # at all (PROTECTED_GLOBS names the root one), so it is not listed
         self.assertEqual(approved_allowlist(
@@ -1322,9 +1471,12 @@ class TestParts(unittest.TestCase):
         body = _section("Protected Paths", RULE_PATHS + MANIFESTS)
         allow = approved_allowlist(str(TOOLING), body)
         self.assertEqual(sorted(allow), sorted(RULE_PATHS + MANIFESTS))
-        self.assertEqual(snapshot.filter_entries(
+        # ... except that a workflow file changes only on pin lines, whatever
+        # unlocks it (workflow_pins): a new one is refused
+        got = {v.path: v.reason for v in snapshot.filter_entries(
             None, [_added(p) for p in RULE_PATHS + MANIFESTS], allow,
-            protected_reason=epic.PROTECTED_REASON), [])
+            protected_reason=epic.PROTECTED_REASON)}
+        self.assertEqual(got, {".github/workflows/ci.yml": NEW_WORKFLOW})
 
     def test_some_protected_paths_can_never_be_unlocked_and_a_bare_root_path_is_not_read(self):
         never = (".gitignore", ".gitattributes", ".gitmodules", "CODEOWNERS", "docs/CODEOWNERS")
@@ -1371,7 +1523,7 @@ class TestParts(unittest.TestCase):
         got = {v.path: v.reason for v in snapshot.filter_entries(
             None, entries, allow, protected_reason=epic.PROTECTED_REASON)}
         self.assertEqual(got, {
-            ".github/workflows/ci.yml": epic.PROTECTED_REASON,   # a glob or a directory: exact only
+            ".github/workflows/ci.yml": NEW_WORKFLOW,            # refused before the allowlist
             ".git/hooks/pre-push.sh": "path under .git/",
             ".claude/tooling": "gitlink (submodule) change",
             ".netrc": "credential-like file name",
@@ -1479,6 +1631,67 @@ class TestParts(unittest.TestCase):
         self.assertIn("Adds x.", text)
         for bad in ("[skip ci]", "[CI SKIP]", "FSM run: `", "<!--", "Fixes #12"):
             self.assertNotIn(bad, text)
+
+
+class TestFixtureSweep(unittest.TestCase):
+    """fsm_epiclib.sweep_old_fixtures: a fixture left in /dev/shm is removed
+    once it is old; a fixture of a suite that runs now and another user's
+    fixture are kept."""
+
+    def test_only_an_old_fixture_of_this_user_is_removed(self):
+        import shutil
+        import tempfile
+        base = Path(tempfile.mkdtemp(prefix="sweep-"))
+        self.addCleanup(shutil.rmtree, base, True)
+        now = time.time()
+        old = now - fsm_epiclib.FIXTURE_MAX_AGE_SECS - 60
+        dirs = {}
+        for name in ("old", "fresh", "other"):
+            d = base / f"{fsm_epiclib.FIXTURE_PREFIX}{name}"
+            (d / "runs").mkdir(parents=True)
+            (d / "fake.log").write_text("{}\n")
+            dirs[name] = d
+        unrelated = base / "something-else"
+        unrelated.mkdir()
+        os.utime(dirs["old"], (old, old))
+        os.utime(unrelated, (old, old))
+        # as old as "old", but owned by another user
+        os.utime(dirs["other"], (old, old))
+        removed = fsm_epiclib.sweep_old_fixtures(str(base), now=now,
+                                                 uid=os.getuid() + 1)
+        self.assertEqual(removed, [])
+        self.assertTrue(dirs["other"].is_dir())
+        removed = fsm_epiclib.sweep_old_fixtures(str(base), now=now)
+        self.assertEqual(sorted(removed), sorted([str(dirs["old"]), str(dirs["other"])]))
+        self.assertFalse(dirs["old"].exists())
+        self.assertTrue(dirs["fresh"].is_dir())         # a suite that runs now keeps it
+        self.assertTrue(unrelated.is_dir())             # not an epic fixture
+
+
+class TestSliceSubmitPoll(unittest.TestCase):
+    """devcontainer/fsm/slice-submit reads its answer every ANSWER_POLL_SECS
+    (cfgms-tooling #158): the owner's turn goes on only when the command
+    returns, and every submit of these suites waits for it."""
+
+    def test_the_answer_is_read_every_tenth_of_a_second(self):
+        import importlib.machinery
+        import importlib.util
+        path = TOOLING / "devcontainer" / "fsm" / "slice-submit"
+        loader = importlib.machinery.SourceFileLoader("slice_submit_poll", str(path))
+        spec = importlib.util.spec_from_loader("slice_submit_poll", loader)
+        mod = importlib.util.module_from_spec(spec)
+        # no __pycache__ in the source tree
+        exec(compile(path.read_text(), str(path), "exec"), mod.__dict__)
+        self.assertGreater(mod.ANSWER_POLL_SECS, 0)
+        self.assertLessEqual(mod.ANSWER_POLL_SECS, 0.1)
+        # the wait loop sleeps the poll interval; the withdraw grace keeps its 1 s steps
+        src = path.read_text()
+        loop = src.split("deadline = time.monotonic() + max(1, args.wait)", 1)[1]
+        loop, grace = loop.split("# Withdraw", 1)
+        self.assertIn("time.sleep(ANSWER_POLL_SECS)", loop)
+        self.assertNotIn("time.sleep(1)", loop)
+        self.assertIn("time.sleep(1)", grace)
+        self.assertEqual(mod.WITHDRAW_GRACE_SECS, 10)
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

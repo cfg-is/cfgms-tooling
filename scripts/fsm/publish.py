@@ -87,6 +87,18 @@ class Remote:
                 return sha
         return None
 
+    def list_heads(self, pattern):
+        """[(sha, "refs/heads/<name>")] of the branches whose ref matches the
+        ls-remote `pattern` (a glob, matched at the end of the ref)."""
+        proc = self.repo.git("ls-remote", "--heads", self.url, pattern, extra_env=self._env(),
+                             config=self._cfg(), timeout=300)
+        out = []
+        for line in proc.stdout.decode().splitlines():
+            sha, _, name = line.partition("\t")
+            if name.startswith("refs/heads/"):
+                out.append((sha, name))
+        return out
+
     def fetch(self, *refspecs, timeout=1800):
         self.repo.git("fetch", "-q", "--no-tags", "--no-write-fetch-head", self.url, *refspecs,
                       extra_env=self._env(), config=self._cfg(), timeout=timeout)

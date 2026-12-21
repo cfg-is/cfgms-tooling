@@ -773,6 +773,40 @@ assert_adv "slice with a reviewed head, --force → goes on to the lease" 'grep 
 slice_meta "[{\"createdAt\":\"2026-07-30T10:00:00Z\",\"author\":{\"login\":\"jrdnr\"},\"body\":\"<!-- cfgms-acceptance-review -->\\n## Acceptance Review — PASS\\nReviewed head: 3333333333333333333333333333333333333333\\n\"}]"
 out=$(run_adv_slice slicefresh)
 assert_adv "slice whose review names another commit → goes on to the lease" 'grep -q "lease-acquire pr-4242" "$ADV_ROOT/calls-slicefresh.log"'
+
+# A FAIL of the head and a PR body edit (cfgms-tooling #205): the host's
+# newest review run of the head (review_record.py) saw one body; the PR body
+# (slice_meta: "the claim") is the same or another.
+slice_verdict() {  # slice_verdict <PASS|FAIL>: the newest review names the head
+  slice_meta "[{\"createdAt\":\"2026-07-30T10:00:00Z\",\"author\":{\"login\":\"jrdnr\"},\"body\":\"<!-- cfgms-acceptance-review -->\\n## Acceptance Review — $1\\nReviewed head: ${ADV_SLICE_HEAD}\\n\"}]"
+}
+slice_record() {  # slice_record <PR body the run was started with>: one host review run of the head
+  rm -rf "$ADV_ROOT/records"
+  CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" python3 "$SCRIPT_DIR/../review_record.py" start 4242 \
+    "$ADV_SLICE_HEAD" "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)" >/dev/null
+}
+slice_verdict FAIL
+slice_record "the claim"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicesamebody)
+assert_adv "slice FAIL of the head, same PR body → refused head_and_body_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_and_body_already_reviewed"* ]]'
+assert_adv "slice FAIL of the head, same PR body → no lease taken" '! grep -q "lease-acquire" "$ADV_ROOT/calls-slicesamebody.log"'
+slice_record "the old claim"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicenewbody)
+assert_adv "slice FAIL of the head, PR body edited → goes on to the lease" 'grep -q "lease-acquire pr-4242" "$ADV_ROOT/calls-slicenewbody.log" && [[ "$out" != *already_reviewed* ]]'
+slice_verdict PASS
+slice_record "the old claim"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicepassbody)
+assert_adv "slice PASS of the head, PR body edited → still refused head_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_already_reviewed"* ]] && ! grep -q "lease-acquire" "$ADV_ROOT/calls-slicepassbody.log"'
+slice_verdict FAIL
+rm -rf "$ADV_ROOT/records"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicenorecord)
+assert_adv "slice FAIL of the head, no host record of the head → refused head_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_already_reviewed"* ]] && ! grep -q "lease-acquire" "$ADV_ROOT/calls-slicenorecord.log"'
+slice_record "the old claim"
+chmod 777 "$ADV_ROOT/records"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice sliceuntrusted)
+chmod 700 "$ADV_ROOT/records"
+assert_adv "slice FAIL of the head, untrusted record folder → refused head_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_already_reviewed"* ]] && ! grep -q "lease-acquire" "$ADV_ROOT/calls-sliceuntrusted.log"'
+rm -rf "$ADV_ROOT/records"
 printf '%s' "$ADV_STORY_META" > "$ADV_ROOT/meta.json"
 
 
@@ -784,7 +818,7 @@ echo "--- review-pr: prompts use the trusted gate path (Issue #5386) ---"
 PR_ROOT=$(mktemp -d)
 trap 'rm -rf "$STALE_STUB_DIR" "$CONFLICT_STUB_DIR" "$ADV_ROOT" "$PR_ROOT"' EXIT
 mkdir -p "$PR_ROOT/bin" "$PR_ROOT/home"
-git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$PR_ROOT/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-main}" "$PR_ROOT/origin"
 git -C "$PR_ROOT/origin" config user.email t@example.com
 git -C "$PR_ROOT/origin" config user.name t
 git -C "$PR_ROOT/origin" commit -q --allow-empty -m init
@@ -859,6 +893,18 @@ fi
 if [[ "${1:-}" == inspect && -n "${DOCKER_INSPECT_OUT:-}" ]]; then
   echo "inspect" >> "$PR_ROOT/docker-wait.txt"
   echo "$DOCKER_INSPECT_OUT"; exit "${DOCKER_INSPECT_RC:-0}"
+fi
+# a review run's containers after a failed docker run: DOCKER_RUN_STATE is
+# the state of the one container listed (none when unset); "fail" fails the
+# read. docker rm calls are logged.
+if [[ "${1:-}" == ps && "$*" == *"label=review_run="* ]]; then
+  [[ "${DOCKER_RUN_STATE:-}" == fail ]] && exit 1
+  [[ -n "${DOCKER_RUN_STATE:-}" ]] && echo "c0ffee ${DOCKER_RUN_STATE}"
+  exit 0
+fi
+if [[ "${1:-}" == rm ]]; then
+  echo "$*" >> "$PR_ROOT/docker-rm.txt"
+  exit "${DOCKER_RM_RC:-0}"
 fi
 exit 0
 STUB
@@ -980,7 +1026,7 @@ esac
 exit 0
 STUB
 chmod +x "$PR_ROOT/bin/lease-lock-helper"
-NCPU_LOCK="$(python3 -c 'import os; print(os.cpu_count() or 1)')"
+NCPU_LOCK=4   # injected (CFGMS_TEST_NCPU): the gate reads no live host figure here
 run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
   local label="$1" running="$2"; shift 2
   printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' "$(git -C "$PR_ROOT/origin" rev-parse feature/story-4242-agent)" > "$PR_ROOT/meta.json"
@@ -992,6 +1038,7 @@ run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
     CFGMS_TEST_REPO_ROOT="$PR_ROOT/repo" CFGMS_ADVERSARIAL_REVIEW_GATE=off \
     CFGMS_TEST_PIPELINE_HELPER="$PR_ROOT/bin/lease-lock-helper" \
     CFGMS_AGENT_CAPACITY_GATE=on CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$running" \
+    CFGMS_TEST_NCPU="$NCPU_LOCK" CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_DISK="1000000000000 100000000000" \
     CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0 \
     CFGMS_AGENT_MEM_CEIL=1.0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0 \
     CFGMS_VALIDATOR_HOME="$LOCK_HOME" CFGMS_CAPACITY_LOCK_WAIT_SECS=0 \
@@ -1104,12 +1151,14 @@ refused claude-untrusted "review_records_unknown"
 assert_adv "claude-untrusted: no pending run is recorded" "[[ ! -e '$PR_ROOT/records/pending' ]]"
 rm -rf "$PR_ROOT/records"
 # two clean counted runs of the head: a third run is refused; a FAIL too
-rec_run() {  # rec_run <n> <verdict>
+rec_run() {  # rec_run <n> <verdict> [<PR body the run was started with>]
   mkdir -p "$PR_ROOT/records/runs"
   chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
   local id="r20261201T000000Z-4242-000000000000000$1"
-  printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"%s","verdict":"%s","findings":0}' \
-    "$NOSTORY_HEAD" "$id" "$2" > "$PR_ROOT/records/runs/$id.json"
+  local body_sha
+  body_sha=$(printf '%s' "${3:-Bump the tooling pointer to c6a0f1a.}" | sha256sum | cut -d' ' -f1)
+  printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","body":"%s","run_id":"%s","verdict":"%s","findings":0,"started_at":"2026-12-01T00:00:0%sZ"}' \
+    "$NOSTORY_HEAD" "$body_sha" "$id" "$2" "$1" > "$PR_ROOT/records/runs/$id.json"
   chmod 600 "$PR_ROOT/records/runs/$id.json"
 }
 rec_run 1 PASS
@@ -1121,8 +1170,57 @@ refused claude-two "head_already_reviewed (claude_dir: two clean reviews recorde
 rm -rf "$PR_ROOT/records"
 rec_run 1 FAIL
 run_nostory claude-fail false "" ".claude/agents/x.md\t\tmodified"
-refused claude-fail "head_already_reviewed (claude_dir: a review FAILED ${NOSTORY_HEAD:0:7})"
+refused claude-fail "head_and_body_already_reviewed (claude_dir: a review FAILED ${NOSTORY_HEAD:0:7} with this PR body)"
 rm -rf "$PR_ROOT/records"
+# A PASS and a FAIL of the head with an older PR body (b1), then the body is
+# edited (cfgms-tooling #205): runs of b1 count for nothing, a review starts.
+rec_run 1 PASS "the claim: one file"
+rec_run 2 FAIL "the claim: one file"
+NS_BODY="the claim: one file" run_nostory claude-b1 false "" ".claude/agents/x.md\t\tmodified"
+refused claude-b1 "head_and_body_already_reviewed (claude_dir: a review FAILED ${NOSTORY_HEAD:0:7} with this PR body)"
+NS_BODY="the claim: two files" run_nostory claude-b2 false "" ".claude/agents/x.md\t\tmodified"
+assert_adv "claude_dir: a FAIL with an older PR body does not block, the run starts with the new body" \
+  "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-claude-b2.out' && ! grep -q 'REVIEW_REFUSED' '$PR_ROOT/launch-claude-b2.out'"
+b2_sha=$(printf '%s' "the claim: two files" | sha256sum | cut -d' ' -f1)
+assert_adv "claude_dir: the run is recorded with the body hash of the new body" \
+  "grep -qF '\"body\": \"${b2_sha}\"' '$PR_ROOT'/records/pending/*.json"
+rm -rf "$PR_ROOT/records"
+# a record from before body hashes (no "body") never counts and never blocks
+mkdir -p "$PR_ROOT/records/runs"; chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
+printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"r20261201T000000Z-4242-0000000000000009","verdict":"FAIL","findings":1}' \
+  "$NOSTORY_HEAD" > "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000009.json"
+chmod 600 "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000009.json"
+run_nostory claude-nobody false "" ".claude/agents/x.md\t\tmodified"
+assert_adv "claude_dir: a FAIL record with no body hash does not block" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-claude-nobody.out'"
+rm -rf "$PR_ROOT/records"
+# approval: every review run is recorded, with no verdict folder mounted
+run_nostory approval-rec false "" ".claude/settings.json\t\tmodified"
+assert_adv "approval: the run is recorded and labelled, no verdict folder is mounted" \
+  "grep -qE '^REVIEW_RUN:4242:r[0-9]{8}T[0-9]{6}Z-4242-[0-9a-f]{16}:${NOSTORY_HEAD}\$' '$PR_ROOT/launch-approval-rec.out' && grep -qE '^review_run=r[0-9TZ-]+[0-9a-f]{16}\$' '$PR_ROOT/docker-args.txt' && ! grep -qF ':/review-verdict' '$PR_ROOT/docker-args.txt'"
+rm -rf "$PR_ROOT/records"
+# docker run -d fails: the run's record is dropped only when no review ran
+# (no container with its label, or only a `created` one, which is removed)
+run_fail_case() {  # run_fail_case <label> <DOCKER_RUN_STATE or "">
+  rm -rf "$PR_ROOT/records" "$PR_ROOT/docker-rm.txt"
+  DOCKER_RUN_FAIL=1 DOCKER_RUN_STATE="$2" run_nostory "$1" false "" ".claude/settings.json\t\tmodified"
+}
+pending_runs() { find "$PR_ROOT/records/pending" -name 'r*.json' 2>/dev/null | wc -l; }
+run_fail_case runfail-none ""
+assert_adv "failed docker run, no container: reported, the record is cancelled" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-none.out' && grep -q '^REVIEW_RUN:4242:' '$PR_ROOT/launch-runfail-none.out' && [[ \$(pending_runs) == 0 ]] && [[ -z \$(ls -A '$PR_ROOT/records/outbox') ]]"
+run_fail_case runfail-created created
+assert_adv "failed docker run, only a created container: removed by its id, the record is cancelled" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-created.out' && [[ \$(pending_runs) == 0 ]] && grep -qx 'rm c0ffee' '$PR_ROOT/docker-rm.txt'"
+DOCKER_RM_RC=1 run_fail_case runfail-rmfail created
+assert_adv "failed docker run, the created container cannot be removed (it may have started): the record is kept" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-rmfail.out' && grep -qx 'rm c0ffee' '$PR_ROOT/docker-rm.txt' && [[ \$(pending_runs) == 1 ]]"
+run_fail_case runfail-running running
+assert_adv "failed docker run, but a container is running: the record is kept, nothing removed" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-running.out' && [[ \$(pending_runs) == 1 ]] && [[ ! -e '$PR_ROOT/docker-rm.txt' ]]"
+run_fail_case runfail-unknown fail
+assert_adv "failed docker run, containers cannot be listed: the record is kept" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-unknown.out' && [[ \$(pending_runs) == 1 ]]"
+rm -rf "$PR_ROOT/records" "$PR_ROOT/docker-rm.txt"
 
 # approval: the settings files, ADRs, product intent
 for ap in .claude/settings.json .claude/settings.local.json docs/architecture/decisions/031-x.md docs/product/vision.md; do
@@ -1257,8 +1355,9 @@ refused dep-badname "review_input_unavailable"
 rm -rf "$PR_ROOT/records"
 mkdir -p "$PR_ROOT/records/runs"
 chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
-printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"r20261201T000000Z-4242-0000000000000001","verdict":"PASS","findings":0}' \
-  "$DEP_HEAD" > "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
+printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","body":"%s","run_id":"r20261201T000000Z-4242-0000000000000001","verdict":"PASS","findings":0}' \
+  "$DEP_HEAD" "$(printf '%s' "Bump the tooling pointer to c6a0f1a." | sha256sum | cut -d' ' -f1)" \
+  > "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
 chmod 600 "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
 NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none \
   run_nostory dep-one false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
@@ -1379,7 +1478,7 @@ SHA_A="$REL_SHA_A"; SHA_B="$REL_SHA_B"
 SHA_C=cccccccccccccccccccccccccccccccccccccccc
 
 # Throwaway origin whose PR branch tip is the SHA the clone will find.
-git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$BH_ROOT/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-main}" "$BH_ROOT/origin"
 git -C "$BH_ROOT/origin" config user.email t@example.com
 git -C "$BH_ROOT/origin" config user.name t
 git -C "$BH_ROOT/origin" commit -q --allow-empty -m init
@@ -1393,7 +1492,7 @@ cp "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" "$BH_ROOT/repo/.claude/t
 bh_run() {
   local author="$1" fixture_head="$2" live="$3" approved="$4"; shift 4
   printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","baseRefName":"%s","labels":[{"name":"human-reviewed:ok"}],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"%s"},"mergeStateStatus":"CLEAN"}' \
-    "$fixture_head" "${CFGMS_BASE_BRANCH:-develop}" "$author" > "$BH_ROOT/pr.json"
+    "$fixture_head" "${CFGMS_BASE_BRANCH:-main}" "$author" > "$BH_ROOT/pr.json"
   rm -f "$BH_ROOT/docker-run.log"; rm -rf "$BH_ROOT/wt"/*
   ADV_CALLS=/dev/null BH_ROOT="$BH_ROOT" B_FIXTURE="$BH_ROOT/pr.json" B_HEAD_NOW="$live" \
     B_LIST="${B_LIST:-}" PATH="$BH_ROOT/bin:$PATH" HOME="$BH_ROOT/home" \

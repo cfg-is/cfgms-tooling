@@ -31,7 +31,8 @@ git submodule update --init
 ## Base branch
 
 The cfgms branch the pipeline merges into is one value, `CFGMS_BASE_BRANCH`
-(default `develop`). Every script that clones, fetches, rebases onto, checks
+(default `main`; `develop` is retired, frozen and read-only, and is used only
+when set explicitly). Every script that clones, fetches, rebases onto, checks
 the base of, or queries the merge queue of that branch reads it from:
 
 - `scripts/lib/base-branch.sh` for the shell scripts (`agent-dispatch.sh`,
@@ -55,27 +56,28 @@ base is not this branch, and a protected head (`develop`, `main`, the base,
 The FSM:
 
 - A new run takes `CFGMS_FSM_BASE_BRANCH` if it is set (the older FSM-only
-  override), else `CFGMS_BASE_BRANCH`, else `develop`, and writes it into its
+  override), else `CFGMS_BASE_BRANCH`, else `main`, and writes it into its
   `run.json`. A resumed run keeps the base it started with.
 - The workspace and validator clones name the fetched base
   `refs/remotes/origin/<base>`. The run's base also goes into the agent,
   owner and validator containers as `CFGMS_BASE_BRANCH`. `slice-submit` reads
   `origin/$CFGMS_BASE_BRANCH`, and the validator entrypoint keeps the value
   (checked) in the scrubbed environment that `make` sees. The entrypoint and
-  `slice-submit` are baked into the agent image, so a value other than
-  `develop` needs the image rebuilt from this commit.
+  `slice-submit` are baked into the agent image, so an image built before
+  `main` became the default falls back to `develop` when `CFGMS_BASE_BRANCH`
+  is unset: rebuild the image.
 
 Tooling CI checks out cfgms at the repository variable `CFGMS_BASE_BRANCH`
-(default `develop`) and runs the suite with it.
+(default `main`) and runs the suite with it.
 
-**Before `CFGMS_BASE_BRANCH=main` is set:** the cfgms `Makefile` (the
-complexity and duplication gates) and `scripts/complexity/gittree.go` read
-`origin/develop` by name. While the base is `develop` nothing changes. For
-`main`, cfgms must first read its base from the same value, for example a
-Makefile `BASE_BRANCH ?= $(or $(CFGMS_BASE_BRANCH),develop)` passed to the
-complexity tool, so that the validator clone (which then holds only
-`origin/main`) and a host checkout gate against `origin/main`. The validator
-container already passes `CFGMS_BASE_BRANCH` to `make`.
+The cfgms `Makefile` (the complexity and duplication gates, `test-frontend`)
+and `scripts/complexity/gittree.go` read `CFGMS_BASE_BRANCH`, but on the cfgms
+side they still default to `develop` (`CFGMS_BASE_BRANCH ?= develop`,
+`defaultBaseBranch = "develop"`); a cfgms change to make `main` their default
+is being filed. Until it lands, a host or interactive run of those targets
+must have `CFGMS_BASE_BRANCH=main` set. The validator container passes the
+run's `CFGMS_BASE_BRANCH` to `make`, so the validator clone (which holds only
+`origin/<base>`) gates against the run's base.
 
 ## Changing the tooling
 
@@ -312,9 +314,14 @@ any container could post it. The count comes from host records instead
 files mode 600):
 
 1. `agent-dispatch.sh review-pr` starts a review run: the host writes
-   `pending/<run_id>.json` (PR, head) and makes `outbox/<run_id>/`. Only that
-   folder is mounted, read-write, into that one container, at
-   `/review-verdict`. `runs/` and `pending/` are never mounted.
+   `pending/<run_id>.json` (PR, head, the body hash of the PR body, start
+   time) and makes `outbox/<run_id>/`. Only that folder is mounted,
+   read-write, into that one container, at `/review-verdict`. `runs/` and
+   `pending/` are never mounted. (review-pr records every review run of a
+   slice and of a no-story PR of any class the same way, with the container
+   label; only claude_dir and dependency get the `/review-verdict` mount. A
+   run without it is closed as NONE: its record only says which body the
+   run saw.)
 2. The reviewer writes `/review-verdict/verdict.json`
    (`{"pr", "head", "verdict": "PASS"|"FAIL", "findings"}`) and posts its
    comment. It never enqueues.
@@ -328,16 +335,36 @@ files mode 600):
    its exit code. `review_record.py count` does this collect step first. One
    collect runs at a time (a lock on `<base>/.collect.lock`), and a counted
    record is never replaced: a later NONE cannot overwrite a FAIL or a PASS.
-4. `po-act.sh enqueue <PR> --head <sha>` counts distinct runs at that head:
-   any FAIL refuses, and fewer than two PASS refuses, with
+4. `po-act.sh enqueue <PR> --head <sha>` counts distinct runs at that head
+   that were started with the current PR body: any FAIL refuses, and fewer
+   than two PASS refuses, with
    `ENQUEUE_REFUSED:<PR>:claude_dir_needs_two_clean_reviews (have <N> at <sha7>)`.
    A folder or record that cannot be trusted (a link, another owner, group or
    other write, a record with group or other bits) refuses with
-   `claude_dir_review_records_unknown`. Records of an older head do not count.
+   `claude_dir_review_records_unknown`; a body that cannot be read with
+   `pr_body_unknown`. Records of an older head, of an older body, or with no
+   body hash do not count.
 
 review-pr starts a second run after one clean run of the head, and refuses a
-third (`head_already_reviewed`) once two are clean or one FAILED. The preflight
-recommends the next review or the enqueue from the same records.
+third (`head_already_reviewed`) once two are clean, or
+(`head_and_body_already_reviewed`) once one FAILED with the current body. The
+preflight recommends the next review or the enqueue from the same records.
+
+The body hash is the lowercase hex sha256 of the PR body in UTF-8, with NUL
+characters and trailing newlines removed and a lone surrogate read as U+FFFD.
+It has one implementation, `review_record.py body_sha256`; bash callers pipe
+the body into `review_record.py hash`. A
+FAIL that is only about the PR body is repaired by a body edit, without a new
+commit: for class claude_dir and dependency the runs of the older body no
+longer count, and for a slice or a no-story PR of another class review-pr and
+the preflight ask `review_record.py body-changed <pr> <head> <body_sha256>`.
+When the newest trusted review comment FAILED the head and the host's newest
+review run of that head saw another body (`yes`), the head is reviewed again;
+when it saw the same body (`no`), review-pr refuses
+`head_and_body_already_reviewed`; with no record of the head, a record from
+before body hashes, or a folder that cannot be trusted (`unknown`) it refuses
+`head_already_reviewed`. For a slice or a no-story PR of another class, a PASS
+is never reviewed again for a body edit.
 
 Limit: host sessions share the user account, so the record folder guards
 against containers and mistakes, not against a host session (until cut-over
@@ -402,8 +429,8 @@ no argument that widens what they do, so they are safe to allow by prefix:
 
 `file-fix` refuses a body that has a `## Protected Paths` section. That
 section lets an owner run change protected paths (`epic.protected_allowlist`,
-`scripts/fsm/EPIC-DESIGN.md`), and it is added only on the founder's release.
-The control is where the issue is defined, not at merge:
+`scripts/fsm/EPIC-DESIGN.md`), but only after an independent judge (or a
+person, as a manual override) approved it on the host:
 
 - `file-fix-protected <title> <body_file> [--cap <tag>]...` files a body
   that has the section, and only such a body. It runs every `file-fix`
@@ -412,18 +439,110 @@ The control is where the issue is defined, not at merge:
   allowed): no glob, no directory, no `.`/`..`, and only paths the section
   parser reads, because the owner run unlocks exact paths only. It prints
   `PROTECTED_PATHS:#<number>:<path>` for each path after the issue line,
-  then writes this host's approval record of the new issue's section
-  (`APPROVAL_RECORD:<file>`; see "Approval record" below).
-- Who runs it: the founder, or Reeve on the founder's release. Reeve runs
-  with no permission prompts and is trusted like the founder's own session
-  (`scripts/reeve-launch.sh`); it records the founder's decision in canon.
-  Any other session gets a permission prompt: **no settings allow rule may
-  cover `file-fix-protected`**, so a person's answer to the prompt is the
-  approval. A rule `pipeline-helper.sh file-fix *` does not match it (the
-  rule needs a space after `file-fix`). Reeve runs in a container: the
-  approval record it writes stays in the container, so the founder runs
-  `protected-status <n>` and `approve-protected <n> <sha256>` on the host
-  for an issue that Reeve filed.
+  then `PROTECTED_APPROVAL:#<number>:pending: run pipeline-helper.sh
+  protected-judge <number>`. It writes no approval record. A rule
+  `pipeline-helper.sh file-fix *` does not match it (the rule needs a space
+  after `file-fix`).
+- `protected-judge <issue_num>` judges the live section and, on approve,
+  writes this host's approval record. The founder is not an approval step;
+  they read the verdict log afterwards and may revert a verdict.
+  - It refuses when `CFGMS_AUTONOMOUS` is set and inside a container (a
+    record written there never reaches the host). It reads the live body
+    with `gh` into a private copy and checks it with the `approve-protected`
+    rules (no control character, exact ASCII paths); a failure prints
+    `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts nothing. A path on
+    the deny list (`NEVER_APPROVE` in `scripts/lib/protected-judge.py`) is
+    rejected the same way. Canon 2026-12-20: the judge may approve any
+    protected path except the gate files, `.claude/settings*.json`, the
+    Dependabot configuration (`.github/dependabot.yml`) and the CodeQL
+    configuration (`.github/codeql/codeql-config.yml`); those two are
+    founder-only and built in an interactive session. The CodeQL extension
+    pack (`.github/codeql/extensions/**`, where false-positive fixes go)
+    stays judgeable. The
+    list holds every file that decides, writes or checks a protected-path
+    approval (the judge prompt, the agent entrypoint and
+    `devcontainer/Dockerfile`, `protected-judge.py`,
+    `protected-approval.py`, `strict-protected-paths.py`,
+    `fsm/protected_approval.py`, `fsm/agent_session.py`, `fsm/epic.py`,
+    `fsm/outputs.py`, `fsm/snapshot.py`, `fsm/workflow_pins.py`,
+    `fsm/adapters.py`, `fsm/gitops.py` (the blobs and the diff the pin
+    check reads), `fsm/supervisor.py` (runs the story-run snapshot),
+    `po-cycle-preflight.py` and `pipeline-helper.sh`), each also under
+    `.claude/tooling/`, plus `.claude/settings.json` and
+    `.claude/settings.local.json`. Only `approve-protected` (a person) can
+    approve those.
+  - A CI path is judged only for a pin bump. The CI paths are
+    `.github/workflows/**`, `.github/actions/**` (composite actions),
+    `.github/scripts/**` (scripts that workflow steps run) and
+    `.github/ci-images.yml` (the image list a `packages: write` workflow
+    mirrors). Before any judge starts (and before a hash is claimed), the
+    section is rejected unless every line of the section that names a CI
+    path is an item that reads exactly (the separator may be ` -- `, ` — `,
+    ` – ` or ` - `; a second item for the same path in any other form
+    rejects):
+
+    ```
+    - `<path>` -- pin-only: version, SHA, digest or checksum pins; every other line of these workflow files is out of scope
+    ```
+
+    The statement and the fence are one line inside the hashed section, so
+    an edit of either after an approval voids the record. The file must
+    also exist on the base branch. The judge prompt then approves a CI path
+    only when the body describes a version, SHA, digest or checksum pin
+    bump. Whatever the verdict, every slice snapshot refuses a CI change
+    that is not pin-only (`scripts/fsm/workflow_pins.py`), and an owner
+    slice verifies each changed `uses:` ref against GitHub with the
+    supervisor's credential: a tag must be a tag of that action
+    repository, and a SHA needs a trailing `# <version>` comment whose tag
+    resolves (annotated tags peeled) to that SHA. A SHA ref stays a SHA
+    (never a movable tag), and the version (the comment of a SHA, else the
+    tag) never goes down; a version that does not compare is refused. A
+    hash value changes only to hex of the same length, a version value only
+    between versions (`0`, `1`, `true`, `false` are not versions), and an
+    image only at its image position (an `image:`/`container:` value, the
+    image argument of `docker|podman run|create|pull` at a command start
+    after known options only, `build --from`), never an option value, a
+    registry port or a URL. A version value or image tag never goes down
+    either (the same suffix, numbers compared; a pair that does not compare
+    is refused). Every other CI change is
+    built in an interactive session.
+  - One judge run per section hash. Before the judge starts, the run claims
+    the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
+    made exclusively, mode 600) and stores the verdict there. A second run
+    for the same hash, whatever the first verdict was, prints
+    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing, so
+    the author cannot ask again until a judge approves. A changed section is
+    a new hash. `approve-protected` stays the person's override.
+  - It starts one new judge session with the FSM agent-session launcher
+    (`scripts/fsm/agent_session.py`, container
+    `cfg-agent-protected-judge-<n>`, 15-minute timeout, no GitHub
+    credential, no Go caches) and the fixed prompt
+    `devcontainer/fsm/prompts/protected-judge.md`. The judge gets an empty
+    workspace and a context directory with only `body.md`, `paths.txt` and
+    one `base-<k>.txt` per path (the path's content on the base branch, or
+    `ABSENT ON <branch>`). In each file the `<` of a context-file tag is
+    written `&lt;` (on the host, and again by the entrypoint for every
+    session kind), so the issue body cannot close or forge the wrapper
+    around it. Nothing comes from the caller's prompt, environment or
+    session. Logic: `scripts/lib/protected-judge.py`.
+  - The judge session is read-only: no `--dangerously-skip-permissions`;
+    its only tool is Read under `/fsm/context`, with `--permission-mode
+    dontAsk` and no MCP server. Its final answer is the verdict, which the
+    entrypoint writes to `out/verdict.txt`.
+  - Only the regular file `out/verdict.txt` whose whole content is
+    `JUDGE_APPROVE` (an optional trailing newline) from a session that
+    exited 0 is an approve. Then it reads the body again and runs the
+    record writer with the hash of the section the judge saw: a section
+    that changed meanwhile ends in `hash_mismatch` and no record. Output:
+    `PROTECTED_JUDGED:#<n>:approved:<sha256>` and the writer's
+    `APPROVED:` / `APPROVAL_RECORD:` lines (exit 0), or
+    `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1).
+  - Every judged run appends one JSON line (`issue`, `repo`, `paths`,
+    `sha256`, `verdict`, `reason`, `at`) to
+    `~/.local/state/cfgms/protected-judge.log` (mode 600). The log and the
+    verdicts sit beside the approval directory and have no seam of their
+    own: only the approval-record test seam moves them, together with the
+    records.
 - Approval record. GitHub cannot show who wrote a section (agents and the
   founder use one account, and `edit-body`, `append-section`,
   `create-story`, `create-epic`, `materialize-issue` and `project-queue.sh`
@@ -443,24 +562,26 @@ The control is where the issue is defined, not at merge:
     `changed` (the section changed since approval), `no_section` or
     `invalid (<why>)`; with a section it also prints
     `PROTECTED_HASH:#<n>:<sha256>` and `PROTECTED_PATH:#<n>:<path>` per
-    path, so a person sees what they approve.
-  - `approve-protected <issue_num> <sha256>` reads the live issue body with
-    `gh`, checks the section with the `file-fix-protected` rules (exact
-    ASCII paths, no control characters), refuses unless `<sha256>` is the
-    full section hash (64 lowercase hex characters; no prefix), prints
-    `APPROVED:#<n>:<path>` per path and writes the record. **Every issue
-    that already has a `## Protected Paths` section needs one
-    `approve-protected` run before its owner starts**, and again after any
-    change to its section.
+    path.
+  - `approve-protected <issue_num> <sha256>` is a person's manual
+    override. It reads the live issue body with `gh`, checks the section
+    with the `file-fix-protected` rules (exact ASCII paths, no control
+    characters), refuses unless `<sha256>` is the full section hash (64
+    lowercase hex characters; no prefix), prints `APPROVED:#<n>:<path>` per
+    path and writes the record.
+  - The writers are `protected-judge` and `approve-protected`, both
+    through `scripts/lib/protected-approval.py write`. Run one of them once
+    for every issue that has a `## Protected Paths` section before its owner
+    starts, and again after any change to its section.
   - Output escapes every character that is not printable ASCII.
-  - **No settings allow rule may cover `file-fix-protected` or
-    `approve-protected`.** Both refuse when `CFGMS_AUTONOMOUS` is set. Run
-    them on the host that runs the owner. A local allow rule such as
-    `Bash(pipeline-helper.sh:*)` or `Bash(python3:*)` in a host settings
-    file defeats this control (records then only guard against mistakes).
-    Reeve and live containers mount the host's `~/.claude` read-write and
-    can add such a rule or a host hook, so until the owner runs as its own
-    user (cut-over part 3) the records guard only against mistakes.
+  - **No settings allow rule may cover `approve-protected`.** Both writers
+    refuse when `CFGMS_AUTONOMOUS` is set. Run them on the host that runs
+    the owner. A local allow rule such as `Bash(pipeline-helper.sh:*)` or
+    `Bash(python3:*)` in a host settings file defeats the manual override
+    (records then only guard against mistakes). Reeve and live containers
+    mount the host's `~/.claude` read-write and can add such a rule or a
+    host hook, so until the owner runs as its own user (cut-over part 3)
+    the records guard only against mistakes.
 - Both verbs find the section with the owner run's reader
   (`scripts/lib/strict-protected-paths.py` calls `extract_section` and the
   heading predicate of `outputs.strip_protected_paths`, which use
@@ -783,6 +904,162 @@ the host under `~/.cache/cfgms-validator/logs/`.
   Off (the default) it is reported only.
 
 See `scripts/fsm/DESIGN.md` §7.1.
+
+## Waking a live owner: po-act.sh wake
+
+An owner cannot read CI job logs from its container (GitHub serves them
+only to a signed-in request). When its checks fail, the
+supervisor copies the failed CI job logs to `/fsm/context/slices/<n>/checks.log`
+for it (`scripts/fsm/cilog.py`). When orc finds more (a develop defect, a
+cause outside the log), it writes what it found as a note in the epic's own folder of the memory clone,
+`<memory_dir>/areas/<area>/epics/<epic>/orc-*.md`. Then:
+
+```bash
+./.claude/tooling/scripts/po-act.sh wake <RUN_ID> --slice <N> --note-file <path>
+```
+
+asks the supervisor for one owner turn about the note. The command is
+asynchronous: it only queues a request. The result is a line in the run's
+`logs/supervisor.log`: `FSM_WAKE_DELIVERED` or `FSM_WAKE_DROPPED`.
+
+- `po-act.sh` checks the run and the note, then writes one request file
+  (slice, the slice's round from its `status.json`, the note's path relative
+  to the memory folder, its SHA-256) into `<run dir>/wake-requests/`, outside
+  the folders the owner container mounts: `FSM_WAKE_QUEUED:<RUN_ID>:<N>`
+  (exit 0).
+- It refuses with one `FSM_WAKE_REFUSED:<RUN_ID>:<reason>` line (exit 3, no
+  request written): `invalid_run_id`, `unknown_run`, `not_epic`,
+  `not_live:<status>`, `lease_not_held` (this host does not hold the run's
+  lease), `invalid_slice`, `unknown_slice` (no status.json for the slice),
+  `no_memory_dir` (run.json has no memory_dir or epic), `note_not_in_memory`
+  (not a regular file below the run's `memory_dir`, or a symlink in any
+  part), `note_path_invalid` (longer than 200 characters, a character outside
+  `[A-Za-z0-9._/-]`, a `..` part, or a base name that is not `orc-*.md`),
+  `note_not_in_epic_folder` (not directly in `areas/<area>/epics/<epic>/`),
+  and the note reasons of `retry_rule._read_bounded` (`note_too_large` above
+  16 KiB, `note_not_text`, `note_empty`, `note_not_a_file` (for example a
+  FIFO), `note_has_control_characters`, `note_unreadable`).
+- The supervisor takes the request in its owner loop and removes it. It
+  delivers it when the slice is in `NEEDS_OWNER` in the round the request
+  recorded, fewer than 2 orc wakes (`ORC_WAKE_LIMIT`) reached that slice in
+  that round, the note still has the same SHA-256, and the run's secret scan
+  finds nothing in it. It copies the checked bytes to
+  `<run dir>/context/orc-notes/<sha256>.md`, which the owner has read-only at
+  `/fsm/context/orc-notes/`, and queues the event "slice N round R (pull
+  request #P): orc wrote a note for you. Read
+  /fsm/context/orc-notes/<sha256>.md.". Every owner container mounts the
+  memory clone read-write, so the owner is pointed at the copy, not at the
+  memory file. The event holds only numbers and the SHA-256, never note text.
+  An owner turn that is open gets the event in its next turn.
+- Else it drops it: `FSM_WAKE_DROPPED:<RUN_ID>:<N>:<reason>` with
+  `slice_not_waiting`, `round_changed`, `orc_wake_limit`, `note_changed`,
+  `note_secret_detected` (the finding is not logged),
+  `note_not_in_epic_folder`, `bad_request` (a request file that is not well
+  formed; slice 0), `not_removable` (a request file that could not be
+  removed: recorded once, never read again), `internal_error` (an error
+  while delivering, for example a full disk; no wake is spent),
+  `stale_at_start` (a request written before the current supervisor took
+  the run lock, so meant for an earlier one) or `run_ended` (the run ended,
+  was stopped by a signal, or was abandoned). The line is on stdout and in
+  `supervisor.log`, and an `orc_wake_dropped` or `orc_wake` record is in
+  `state.jsonl`. The supervisor takes requests one at a time, so a request
+  it has not taken yet stays on disk if it stops; a log file it cannot write
+  does not stop the wake handling.
+- A signal (SIGTERM, SIGHUP, SIGINT) drops every request left with
+  `run_ended`, also when the run is resumed later: send the wake again
+  after the resume. `supervisor.py abandon` drops the requests left in an
+  abandoned run with `run_ended`.
+- Each request gets at most one result line (`FSM_WAKE_DELIVERED` or
+  `FSM_WAKE_DROPPED`). It gets exactly one, except in these known limits:
+  - A signal in the short window after the supervisor removes the request
+    file and before it starts to handle that request: that request gets no
+    line and no record.
+  - A signal in the short window after the supervisor marks the request as
+    answered and before the line is written: that request gets no line.
+  - A second signal while the supervisor drops the requests left after the
+    first: the request in hand can get no line; the rest stay on disk and
+    get a line at the next start (`stale_at_start`) or at an abandon
+    (`run_ended`).
+  - A kill that Python cannot catch (SIGKILL, a power loss): the request in
+    hand gets no line; the rest stay on disk as above.
+  - stdout cannot be written: the line is lost (it is then not written to
+    `supervisor.log` either). A `supervisor.log` that cannot be written
+    alone loses only that copy.
+  In each case the wake is delivered at most once. When orc finds no line
+  for a request, it can send the wake again.
+- A wake sent while a resumed run is still restoring (it is live, but its
+  owner loop has not started) is queued and handled when the loop starts.
+- A wake is counted only after its event is queued. The count is read back
+  from `state.jsonl` at a resume.
+- A wake changes no slice state, round, round budget or wake budget.
+
+## GitHub API usage log
+
+Every host pipeline helper uses the same GitHub login. The host counts the
+`gh` commands its helpers run, so that a rate-limit block can be traced to a
+tool.
+
+- **What is counted.** The shell entries (`pipeline-helper.sh`,
+  `project-queue.sh`, `po-act.sh`, `pipeline-watch.sh`, `agent-dispatch.sh`,
+  `pr-review-helper.sh`, `pr-security-findings.sh`, `rebase-pr.sh`,
+  `refresh-pipeline-fields.sh`, `adr-publish.sh`) source
+  `scripts/lib/gh-usage.sh`; `po-cycle-preflight.py` and `fsm/supervisor.py`
+  call `gh_usage.activate()`. Each puts `scripts/lib/gh-shim` first on `PATH`
+  and sets `CFGMS_GH_TOOL` (the innermost helper) and `CFGMS_GH_TOOL_ROOT`
+  (the first helper in the chain). Their children (Python helpers, the
+  supervisor's `gh` calls for owner containers) inherit both. One `gh`
+  command is one count.
+- **Host only.** Nothing is counted inside a container: the lib and
+  `activate()` do nothing when `/.dockerenv` or `/run/.containerenv`
+  exists, and `agent-dispatch.sh` passes no new variable, mount or `PATH`
+  into a container. Calls from containers, from a Claude session's own Bash
+  tool and from scripts outside `scripts/` are measured only as one total
+  (the estimate below).
+- **The shim** runs the next `gh` on `PATH` with stdin and stdout passed
+  straight through (never read) and copies stderr through as it arrives,
+  keeping only its last 4 KiB to classify a rate-limit failure. The caller
+  gets gh's exact bytes on each stream and its exit status; when a caller
+  merges the two streams (`2>&1`), their order can differ from a direct
+  call. The shim waits for `gh` to exit, then reads what is left on stderr
+  for at most about 1 s, so a child of `gh` that keeps stderr open does not
+  hold the caller. SIGTERM, SIGINT and SIGHUP are
+  forwarded, and on Linux `gh` gets SIGTERM when the shim dies. A log write
+  that fails changes nothing.
+- **Log directory**:
+  `${CFGMS_GH_USAGE_DIR:-${XDG_STATE_HOME:-~/.local/state}/cfgms/gh-usage}`
+  (mode 700, files 600; not mounted into any container). Files older than 14
+  days are deleted at each snapshot.
+  - `calls-<UTC date>.jsonl`, one line per command: `ts`, `tool`, `root`,
+    `kind` (`graphql`, `rate_limit`, `rest` for any other `gh api`, `local`
+    for `gh auth token`, else `cli:<subcommand>`), `exit`, and `rate_limit`
+    (`primary` or `secondary`) only when a failed command hit a rate limit.
+    No arguments, no output text.
+  - `snapshots-<UTC date>.jsonl`: `ts` and `core` / `graphql` with `limit`,
+    `used`, `remaining`, `reset`, from `gh api rate_limit` (which does not
+    count against the budget).
+- **Snapshots.** `pipeline-helper.sh gh-usage snapshot` writes one; the
+  watcher (`pipeline-watch.sh`) runs it once per slow tick (default 300 s,
+  `PIPELINE_WATCH_SLOW`) and prints no event for it. Snapshots exist only
+  while the watcher runs.
+- **Report.** `pipeline-helper.sh gh-usage report [--since <N>m|<N>h]`
+  (default `1h`) prints the commands per tool and per root, the rate-limit
+  failures per tool, the host-logged commands (all except kinds `rate_limit`
+  and `local`), the snapshot span (the first and the last snapshot in the
+  window), the budget used per resource over that span (the sum of increases
+  of `used` between snapshots with the same `reset`; across a reset the later
+  `used` counts and the total is marked a lower bound) and **other callers
+  (estimate)** = core used + graphql used − the host-logged commands in the
+  same span (after the first snapshot, up to the last). That one number is
+  everything else on the login (containers, interactive sessions, unlisted
+  scripts); it is an estimate, printed unclamped: a negative value means host
+  commands cost less than one point each on average (commands that use no
+  budget, such as local or config commands, calls refused while rate-limited,
+  or calls that never reached the API). With fewer than two snapshots in the
+  window it reports no budget.
+- **Tests.** `run-tooling-tests.sh` exports `CFGMS_GH_USAGE_DIR` to a temp
+  dir, so a tooling run leaves the host log unchanged;
+  `CFGMS_GH_USAGE_CONTAINER_FILES` (colon-separated paths) replaces the two
+  container marker files in tests.
 
 ## Tests
 

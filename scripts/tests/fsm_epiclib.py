@@ -4,7 +4,9 @@ GitHub does to a pull request and for what the owner's turn does."""
 
 import json
 import os
+import shutil
 import signal
+import stat
 import subprocess
 import sys
 import time
@@ -13,7 +15,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
-from fsm_testlib import Fixture, ITEM, SUPERVISOR, CLAUDE_TOKEN, GH_TOKEN, git  # noqa: E402
+from fsm_testlib import Fixture, ITEM, SUPERVISOR, CLAUDE_TOKEN, GH_TOKEN, REAL_GIT, git  # noqa: E402
 
 
 EPIC_BODY = """## Goal
@@ -25,6 +27,78 @@ The service says hello.
 FAST = {"CFGMS_FSM_EPIC_TICK_SECS": "0.05", "CFGMS_FSM_EPIC_LANDING_POLL_SECS": "0.2",
         "CFGMS_FSM_EPIC_BUSY_RETRY_SECS": "0.2", "CFGMS_FSM_EPIC_CAPACITY_RETRY_SECS": "0.2"}
 PRIVATE = "PRIVATE canon text that must never leave the host. " * 4
+
+
+def _memory_tmp():
+    """A memory-backed directory for the fixtures, or None (the system's
+    temporary directory). A run writes its state records with fsync: in a
+    one-slice run on the pipeline host's disk, 49 fsync calls took 0.95 s
+    (measured for cfgms-tooling #158). On tmpfs the same calls return at once."""
+    d = "/dev/shm"
+    try:
+        st = os.statvfs(d)
+    except OSError:
+        return None
+    if not os.access(d, os.W_OK | os.X_OK) or st.f_bavail * st.f_frsize < 512 * 1024 * 1024:
+        return None
+    return d
+
+
+MEMORY_TMP = _memory_tmp()
+
+#: A fixture left in MEMORY_TMP is removed once it is this old. Nothing clears
+#: /dev/shm but a reboot, and a fixture can be left there: the runner's
+#: `timeout 180` ends a suite before its cleanups run, and a fake still at
+#: work can write fake.log again after Fixture.cleanup. No suite run takes
+#: near this long, so a fixture of a suite that runs now is never removed.
+FIXTURE_MAX_AGE_SECS = 6 * 3600
+FIXTURE_PREFIX = "fsm-epic-"
+
+
+def sweep_old_fixtures(base, max_age=FIXTURE_MAX_AGE_SECS, uid=None, now=None):
+    """Remove the epic fixtures in `base` that this user owns and that were
+    last changed more than `max_age` seconds ago. Returns the removed paths."""
+    uid = os.getuid() if uid is None else uid
+    now = time.time() if now is None else now
+    removed = []
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return removed
+    for name in names:
+        if not name.startswith(FIXTURE_PREFIX):
+            continue
+        p = os.path.join(base, name)
+        try:
+            st = os.lstat(p)
+        except OSError:
+            continue
+        if not stat.S_ISDIR(st.st_mode) or st.st_uid != uid or now - st.st_mtime <= max_age:
+            continue
+        shutil.rmtree(p, ignore_errors=True)
+        removed.append(p)
+    return removed
+
+
+if MEMORY_TMP is not None:
+    sweep_old_fixtures(MEMORY_TMP)
+
+
+def real_git_dir(root):
+    """A directory whose `git` is the real git, for the front of PATH.
+
+    The `git` of fsm_fakes is a Python wrapper that logs each call to
+    FSM_FAKE_GITLOG and then runs the real git: about 22 ms more per call than
+    the real git alone. test-fsm-epic.py made 2077 such calls; in its
+    one-slice run, 69 git calls took 3.2 s of the run's 5.8 s (measured for
+    cfgms-tooling #158). No epic-run suite reads that log (Fixture.git_calls);
+    the supervisor runs the same real git either way."""
+    d = Path(root) / "real-git"
+    d.mkdir(exist_ok=True)
+    link = d / "git"
+    if not link.is_symlink():
+        link.symlink_to(REAL_GIT)
+    return d
 
 
 def write(path, content):
@@ -41,7 +115,7 @@ DONE = {"op": "out", "name": "done.md", "content": "Every criterion is delivered
 
 class EpicCase(unittest.TestCase):
     def setUp(self):
-        self.f = Fixture("fsm-epic")
+        self.f = Fixture(FIXTURE_PREFIX.rstrip("-"), base=MEMORY_TMP)
         self.addCleanup(self.f.cleanup)
         self.canon, self.memory = self.f.root / "canon", self.f.root / "memory"
         self.canon.mkdir()
@@ -65,9 +139,13 @@ class EpicCase(unittest.TestCase):
     def launch(self, *args, env=None):
         argv = args or ("run", "epic", "900", "--item-id", ITEM, "--canon-dir", str(self.canon),
                         "--memory-dir", str(self.memory))
+        e = self.f.env(**dict(FAST, **dict({"FSM_FAKE_STORY_LEASE": "free"}, **(env or {}))))
+        if "PATH" not in (env or {}):
+            # the fakes stay; only git is the real one (real_git_dir)
+            e["PATH"] = f"{real_git_dir(self.f.root)}:{e['PATH']}"
         self.proc = subprocess.Popen([sys.executable, str(SUPERVISOR)] + list(argv),
                                      stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                                     env=self.f.env(**dict(FAST, **dict({"FSM_FAKE_STORY_LEASE": "free"}, **(env or {})))),
+                                     env=e,
                                      cwd=str(self.f.root))   # no story run on the epic's item
         return self.proc
 
@@ -164,6 +242,12 @@ class EpicCase(unittest.TestCase):
 
     def submits(self):
         return self.f.records("slice-submit")
+
+    def wait_submits(self, n):
+        """The owner's slice-submit logs its answer when it returns, and it
+        checks for the answer every ANSWER_POLL_SECS (0.1 s): the supervisor can publish a slice
+        before the last submit of the turn is in the log."""
+        return self.wait_for(f"{n} answered submits", lambda: len(self.submits()) >= n)
 
     def changed(self, sha):
         return sorted(git(self.f.remote, "diff", "--name-only", "refs/heads/develop", sha).split())

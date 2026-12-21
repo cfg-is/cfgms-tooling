@@ -172,6 +172,8 @@ class SettingsTests(unittest.TestCase):
             {"config_push": {"base_path": "/var/../etc"}},
             {"config_push": {"file_name": "../x"}},
             {"thresholds": {"max_p95_ratio": 0.5}},
+            {"thresholds": {"min_p95_delta_ms": -1}},
+            {"thresholds": {"min_p95_delta_ms": 2.5}},
             {"alert_sink": ""},
         ]
         with tempfile.TemporaryDirectory() as tmp:
@@ -383,6 +385,41 @@ class CompareTests(unittest.TestCase):
         self.assertEqual(len(regs), 2)
         self.assertTrue(any("error rate 0.00% -> 20.00%" in r for r in regs))
         self.assertTrue(any("p95 500 ms -> 900 ms" in r for r in regs))
+
+    def test_p95_absolute_floor(self):
+        # The lab false alert: a 21 ms read went to 32 ms (1.52x, +11 ms).
+        th = dict(TH, min_p95_delta_ms=25)
+        rows = self.series("a", 21, "2026-11-28T00:00:00Z") + self.series("b", 32, "2026-11-29T00:00:00Z")
+        s, f = driver.summarize(rows)
+        verdict, _, _, regs, notes = driver.compare(s, f, th)
+        self.assertEqual((verdict, regs), (driver.OK, []))
+        self.assertTrue(any("p95 21 ms -> 32 ms" in n and n.endswith(", under the 25 ms floor")
+                            for n in notes), notes)
+        # A step that stays inside the ratio gets the plain line, without the floor.
+        s2, f2 = driver.summarize(self.series("a", 21, "2026-11-28T00:00:00Z") +
+                                  self.series("b", 22, "2026-11-29T00:00:00Z"))
+        notes2 = driver.compare(s2, f2, th)[4]
+        self.assertFalse(any("floor" in n for n in notes2), notes2)
+        # Without the floor the same samples are the regression.
+        self.assertEqual(driver.compare(s, f, TH)[0], driver.REGRESSION)
+        # Exactly at the floor is not a regression; one ms past it is.
+        s, f = driver.summarize(self.series("a", 21, "2026-11-28T00:00:00Z") +
+                                self.series("b", 46, "2026-11-29T00:00:00Z"))
+        self.assertEqual(driver.compare(s, f, th)[0], driver.OK)
+        s, f = driver.summarize(self.series("a", 21, "2026-11-28T00:00:00Z") +
+                                self.series("b", 47, "2026-11-29T00:00:00Z"))
+        self.assertEqual(driver.compare(s, f, th)[0], driver.REGRESSION)
+        # A slow step past the ratio is far past the floor: still a regression.
+        s, f = driver.summarize(self.series("a", 500, "2026-11-28T00:00:00Z") +
+                                self.series("b", 900, "2026-11-29T00:00:00Z"))
+        self.assertEqual(driver.compare(s, f, th)[0], driver.REGRESSION)
+
+    def test_default_floor_loaded(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            th = driver.load_settings(composition(tmp, thresholds={"max_p95_ratio": 2.0}))["thresholds"]
+            self.assertEqual((th["min_p95_delta_ms"], th["max_p95_ratio"]), (25, 2.0))
+            th = driver.load_settings(composition(tmp, thresholds={"min_p95_delta_ms": 0}))["thresholds"]
+            self.assertEqual((th["min_p95_delta_ms"], th["max_p95_ratio"]), (0, 1.5))
 
     def drift(self, rev, ms, ts, n=10):
         return [{"revision": rev, "scenario": "drift", "step": "corrected", "ok": True, "ms": ms, "ts": ts}

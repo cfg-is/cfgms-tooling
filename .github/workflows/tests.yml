@@ -1,7 +1,7 @@
 name: tooling-tests
 
 # The tooling operates on a cfgms checkout, so each run checks out cfgms
-# (the base branch: the repository variable CFGMS_BASE_BRANCH, default develop;
+# (the base branch: the repository variable CFGMS_BASE_BRANCH, default main;
 # or the cfgms-ref input on a manual run) and mounts this commit at
 # .claude/tooling, the same layout cfgms uses through its submodule.
 
@@ -22,9 +22,9 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  GO_VERSION: '1.27.4'
+  GO_VERSION: '1.27.5'
   # The cfgms base branch the tooling targets (scripts/lib/base-branch.sh).
-  CFGMS_BASE_BRANCH: ${{ vars.CFGMS_BASE_BRANCH || 'develop' }}
+  CFGMS_BASE_BRANCH: ${{ vars.CFGMS_BASE_BRANCH || 'main' }}
 
 jobs:
   tooling-tests:
@@ -38,7 +38,7 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: cfg-is/cfgms
-          ref: ${{ inputs.cfgms-ref || vars.CFGMS_BASE_BRANCH || 'develop' }}
+          ref: ${{ inputs.cfgms-ref || vars.CFGMS_BASE_BRANCH || 'main' }}
           persist-credentials: false
           fetch-depth: 0
 
@@ -63,4 +63,7 @@ jobs:
         run: python3 .claude/tooling/testcell/tests/verify_steward_sig_test.py -v
 
       - name: Run tooling test suite
-        run: ./.claude/tooling/scripts/tests/run-tooling-tests.sh
+        # exec: the runner replaces the step shell, so the SIGINT/SIGTERM that
+        # Actions sends on cancel or timeout reaches the runner's stop trap,
+        # which names the suites still running (cfgms-tooling #190)
+        run: exec ./.claude/tooling/scripts/tests/run-tooling-tests.sh

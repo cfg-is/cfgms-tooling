@@ -41,8 +41,15 @@ answered "submit again". A turn that was open is run again with the same
 events (at least once, never zero times); the turn script's lock makes that
 wait while the old process still runs.
 
+Work in progress: at the end of each owner turn, and when the run ends
+FAILED, the workspace is snapshot and pushed to feature/epic-<N>-wip, never
+forced (push_wip). A later run of the epic is told where it is
+(deliver_wip_note). No pull request is opened for it. The branches stay
+after the run (REPORT included): they are for the epic's next run until the
+epic is closed.
+
 Not in this module: the owner's read-only GitHub token, ledger and board
-records, and the WIP draft of a failed run's unpublished work.
+records.
 """
 
 import hashlib
@@ -61,6 +68,7 @@ HERE = Path(__file__).resolve().parent
 if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
+import cilog                         # noqa: E402
 import landing                       # noqa: E402
 import outputs                       # noqa: E402
 import protected_approval            # noqa: E402
@@ -72,9 +80,12 @@ import safefs                        # noqa: E402
 import slices as S                   # noqa: E402
 import snapshot                      # noqa: E402
 import state as statemod             # noqa: E402
+import stop_request                  # noqa: E402
 import submit                        # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
+import wake                          # noqa: E402
+import workflow_pins                 # noqa: E402
 import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
@@ -96,11 +107,19 @@ CAPACITY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_RETRY_SECS",
 # A busy host capacity lock (another validator or review-pr is between its
 # capacity check and its container start) is tried again sooner.
 CAPACITY_LOCK_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_CAPACITY_LOCK_RETRY_SECS", "5"))
+#: The most seconds that write_checks_log spends reading CI jobs and logs
+#: (the loop waits meanwhile), and the most for one read.
+CHECKS_LOG_BUDGET_SECS = 150
+CHECKS_LOG_READ_SECS = 60
 #: How often a slice in NEEDS_OWNER(checks_failed) fetches the base branch to
 #: see whether it moved (check_base_moved). A fetch, so not at every poll.
 BASE_MOVED_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS", "600"))
 BUSY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BUSY_RETRY_SECS", "30"))
 DONE_CAP = 64 * 1024
+#: Orc wakes (`po-act.sh wake`, wake.py) delivered to the owner per slice and
+#: round. A wake changes no slice state and spends no round and no wake of
+#: the slice's own budget, so this bounds the turns orc can start.
+ORC_WAKE_LIMIT = 2
 
 #: "1": start the owner with the host's credentials file when the long-life
 #: token is there and cannot be read. For a host that has no other way.
@@ -144,6 +163,12 @@ class TokenUnreadable(Exception):
         super().__init__(why)
         self.why = why
 VALIDATE_LOG_LINES = 200
+#: First line of validate.log when a slice is REJECTED because an OOM kill or
+#: a Go test timeout came back on the validator's free retry of the same head.
+REPEATED_KILL_NOTE = "OOM/timeout repeated on the same head; likely the candidate"
+#: The mode of a recorded snap_patch_id (`git patch-id --verbatim`). A value
+#: without it is of another mode and is computed again, never compared.
+PATCH_ID_PREFIX = "verbatim:"
 #: Files in canon and memory smaller than this are not compared with the
 #: candidate: an empty file or a one-line file is equal to many public files.
 PRIVATE_MIN_BYTES = 64
@@ -166,10 +191,70 @@ NET_RETRIES = 30
 #: cfgms checkout has them. A definition of the same name in the workspace
 #: does not replace them.
 HARNESS_AGENTS = ("owner", "judge")
+#: The end reason of a run that orc ended (`po-act.sh stop-run`, stop_request.py).
+STOPPED_BY_ORC = "stopped_by_orc"
 
 
 def slice_branch(epic, number):
     return f"feature/epic-{int(epic)}-slice-{int(number)}"
+
+
+def wip_branch(epic):
+    """The branch on GitHub that keeps the owner's work in progress
+    (push_wip). No pull request is opened for it. A change under .github/
+    is never pushed to it, whatever the epic's allowlist says
+    (WIP_REFUSED_PREFIXES): a workflow file on a pushed branch can run on
+    that push with the repository's secrets, before any validation."""
+    return f"feature/epic-{int(epic)}-wip"
+
+
+def run_wip_branch(epic, run_id):
+    """The WIP branch of one run, used when the shared one (wip_branch)
+    holds an earlier run's files that this run's workspace does not have:
+    pushing there would hide them from the next run (push_wip)."""
+    return f"{wip_branch(epic)}-{run_id}"
+
+
+def is_wip_branch(epic, name):
+    """True for wip_branch(epic) and for run_wip_branch(epic, <run id>) where
+    the run id has the exact shape of state.new_run_id for this epic's key
+    (`epic-<N>-<YYYYMMDD>T<HHMMSS>Z-<6 hex>`). A person's branch such as
+    `feature/epic-<N>-wip-notes` is not one."""
+    run_id = rf"epic-{int(epic)}-[0-9]{{8}}T[0-9]{{6}}Z-[0-9a-f]{{6}}"
+    return bool(re.fullmatch(re.escape(wip_branch(epic)) + rf"(-{run_id})?", name or ""))
+
+
+#: The first words of the owner event that names an earlier run's work in
+#: progress (deliver_wip_note); a PREPARE that runs again queues no second one.
+WIP_EVENT_PREFIX = "Work in progress of an earlier run of this epic"
+_COMMIT_RE = re.compile(r"[0-9a-f]{40}")
+#: A WIP push with a change under these paths is refused whole, also when the
+#: epic's `## Protected Paths` unlocks them for slices (a slice is validated
+#: before it is pushed; a WIP commit is not).
+WIP_REFUSED_PREFIXES = (".github/",)
+
+
+def wip_blocking(violations):
+    """The snapshot violations that stop a WIP push. A file that the
+    snapshot left out (over the size cap, a special file, a nested
+    repository) is not in the tree, so it does not stop it; every other
+    violation is a path that must never reach GitHub unchecked (a protected
+    path, a credential-like name, a link that leaves the repository, the
+    changed-bytes cap)."""
+    return [v for v in violations
+            if not v.reason.endswith("(left out)") and not v.reason.startswith("nested git")]
+
+
+def wip_event_text(heads):
+    """The owner event for the WIP branches of earlier runs: `heads` is
+    [(branch, sha)]. Every part is the supervisor's own: branch names it
+    checked (is_wip_branch) and checked commit ids."""
+    names = "; ".join(f"branch {b}, commit {s[:12]}" for b, s in heads)
+    return (f"{WIP_EVENT_PREFIX} is on GitHub: {names}. This /workspace is a fresh clone "
+            f"and does not have it. For each branch, run `git fetch origin <branch>` and take "
+            f"what still applies (`git diff HEAD FETCH_HEAD`, `git checkout FETCH_HEAD -- "
+            f"<path>`) before you build it again. The supervisor pushes your workspace to "
+            f"such a branch at the end of each turn.")
 
 
 #: Parts of git's error text (LC_ALL=C, lower case) for a gate fetch that
@@ -458,6 +543,9 @@ class EpicSupervisor(sup.Supervisor):
         self._trusted = {}        # GitHub login -> may post a review verdict
         self._publish_started = {}  # (slice, round) -> when its publish began
         self.containers = 0       # owner containers started in this run
+        self.orc_wakes = {}       # (slice, round) -> orc wakes delivered (ORC_WAKE_LIMIT)
+        self._wake_stuck = set()  # request files that could not be removed
+        self._wake_answered = False  # the request in hand has its result line
         for rec in run.records():
             if rec.get("type") == "slice_validated":
                 self.validated[(rec["slice"], rec["round"])] = rec
@@ -466,6 +554,10 @@ class EpicSupervisor(sup.Supervisor):
                 self.pushed_at[rec["slice"]] = rec.get("started") or rec["ts"]
             elif rec.get("type") == "owner_container":
                 self.containers += 1
+            elif rec.get("type") == "note" and isinstance(rec.get("orc_wake"), dict):
+                w = rec["orc_wake"]
+                key = (w.get("slice"), w.get("round"))
+                self.orc_wakes[key] = self.orc_wakes.get(key, 0) + 1
         self._turn = None         # {"turn", "kind", "thread", "result", "submits"}
         self._val = None          # {"slice", "round", "tree", "base", "develop", "seq", ...}
         self._landing_due = {}
@@ -602,6 +694,19 @@ class EpicSupervisor(sup.Supervisor):
 
     # --- main ---------------------------------------------------------------------
     def drive(self):
+        """_drive; a signal (Interrupted) drops the orc wake requests left
+        (run_ended), so each still ends in one line when this run is not
+        resumed. The containers are left as an interrupt leaves them."""
+        try:
+            return self._drive()
+        except sup.Interrupted:
+            try:
+                self.clear_wakes("run_ended")
+            except Exception as exc:
+                self._wake_log(f"orc wake: requests not cleared: {type(exc).__name__}")
+            raise
+
+    def _drive(self):
         self.restore()
         if self.state == T.PREPARE:
             try:
@@ -808,10 +913,12 @@ class EpicSupervisor(sup.Supervisor):
                                        develop, p["branch"], publish.PUBLIC_URL,
                                        populate=self.tooling_populate(develop),
                                        base_branch=p["base_branch"])
+        x["workspace_develop"] = develop
         safefs.fresh_dir(self.run.out_dir)
         cdir = self.run.context_dir
         safefs.write_file(cdir, "spec.md", f"# {title}\n\n{body}\n")
         self.deliver_retry_note(cdir)
+        self.deliver_wip_note()
         safefs.write_file(cdir, "session.json", json.dumps({
             "run_id": self.run.run_id, "mode": "epic", "kind": "owner", "epic": self.epic,
             "protected_paths": x["allowlist"],
@@ -879,6 +986,36 @@ class EpicSupervisor(sup.Supervisor):
             return
         self.olog.push(retry_rule.owner_event_text(rec, note_text))
         self.run.append("note", retry_delivered=rec["kind"], retry_note=bool(note_text))
+
+    def deliver_wip_note(self):
+        """An earlier run of this epic left work in progress on GitHub
+        (wip_branch and every run_wip_branch, push_wip): one owner event in
+        the first turn names every such branch. The new workspace is a fresh
+        clone of the base branch, and the owner, not the supervisor, decides
+        what of it still applies. Branches that cannot be listed are a note;
+        the run goes on. A PREPARE that runs again queues no second event."""
+        if any(e["text"].startswith(WIP_EVENT_PREFIX) for e in self.olog.events):
+            return
+        try:
+            heads = self.wip_heads()
+        except (gitops.GitError, subprocess.TimeoutExpired) as exc:
+            self.run.append("note", wip_push={"result": "not_read", "why": "prepare",
+                                              "error": str(exc)[:300]})
+            return
+        if not heads:
+            return
+        self.olog.push(wip_event_text(heads))
+        self.run.append("note", wip_found=[{"branch": b, "sha": s} for b, s in heads])
+
+    def wip_heads(self):
+        """[(branch, sha)] of the epic's WIP branches on GitHub, the shared
+        one first, then by name. Raises on a failed read."""
+        found = []
+        for sha, ref in self.remote.list_heads(f"refs/heads/{wip_branch(self.epic)}*"):
+            name = ref[len("refs/heads/"):]
+            if is_wip_branch(self.epic, name) and _COMMIT_RE.fullmatch(sha):
+                found.append((name, sha))
+        return sorted(found, key=lambda h: (h[0] != wip_branch(self.epic), h[0]))
 
     def turn_timeout(self):
         return int(self.params.get("turn_timeout_min", owner_session.DEFAULT_TURN_TIMEOUT_MIN))
@@ -961,7 +1098,7 @@ class EpicSupervisor(sup.Supervisor):
             self._net_due.pop(n, None)
         if res.wakes_owner and not quiet:
             self.olog.push(O.slice_event_text(n, s.ctx.round, s.state, s.reason, pr=s.pr,
-                                              commit=commit))
+                                              commit=commit, base=self.params["base_branch"]))
         for m, r in res.cascade:
             self._after(m, r)
         self._cancel_stale_validation()
@@ -1075,15 +1212,21 @@ class EpicSupervisor(sup.Supervisor):
             # request stays as it is, a rejected round stays rejected.
             if self.repeats(last, parent.commit, lambda t: self.same_tree(t, parent.commit)):
                 what = (f"Round {s.ctx.round} goes on." if s.state not in S.OWNER_TURN
-                        else f"Slice {n} stays {s.state}: round {s.ctx.round} used this tree "
-                             f"on this develop commit. Change the workspace, or merge a "
-                             f"newer origin/develop (commit the merge), and submit again.")
+                        else O.repeat_text(n, s.ctx.round, s.state, self.params["base_branch"]))
                 self.answer(req, False, round_no=s.ctx.round,
                             reason=f"the workspace has no change since this slice's last "
                                    f"snapshot. {what}")
                 return "no_change"
-        res = self.stake(n, "submitted", builds_on=parent.builds_on if parent else 0)
+        # The owner merged a newer base and the slice's own diff is the same
+        # patch: the new round uses no round of the budget (canon
+        # 2026-12-09). Computed here from git; any doubt takes a round.
+        free = self.free_resubmit(n, parent) if parent is not None and not bad else None
+        res = self.stake(n, "submitted", builds_on=parent.builds_on if parent else 0,
+                         free_base=free["base"] if free else "",
+                         info={"free_request": dict(free)} if free else None)
         s = self.book.get(n)
+        if res.consume != "free_round":
+            free = None              # the book refused it (one per base): a round was taken
         if res.state == S.FAILED:
             self.answer(req, False, reason=f"slice {n} has no round left.")
             return "budget"
@@ -1100,7 +1243,8 @@ class EpicSupervisor(sup.Supervisor):
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace, base_tree,
                                      allowlist=self.x.get("allowlist", []),
                                      extra_protected=self.x.get("gate_scripts", []),
-                                     protected_reason=PROTECTED_REASON)
+                                     protected_reason=PROTECTED_REASON,
+                                     ref_resolver=self.tag_resolver())
         except snapshot.SnapshotTooLarge as exc:
             self.write_rejected(n, "Snapshot refused", [f"- {exc}", "",
                                 "Remove build output and large generated files from the workspace."])
@@ -1108,6 +1252,16 @@ class EpicSupervisor(sup.Supervisor):
             self.answer(req, False, round_no=rnd, reason=f"the snapshot was refused. {where}")
             return "rejected"
         self.run.append("snapshot", slice=n, round=rnd, **snap.summary())
+        if free and snap.tree != free["tree"]:
+            # The free round was granted for the tree read a moment ago. The
+            # workspace changed since: this snapshot is not that patch.
+            self.write_rejected(n, "Snapshot refused", [
+                "- the workspace changed while the supervisor took the snapshot.", "",
+                "Submit the slice again when the workspace is ready."])
+            self.stake(n, "bad_request", quiet=True, info={"reason": "changed_during_submit"})
+            self.answer(req, False, round_no=rnd, reason=f"the workspace changed during the "
+                                                         f"submit. {where}")
+            return "rejected"
         sc = self.scanner()
         findings = sc.scan_candidate(self.repo, base_tree, snap.tree, snap.entries,
                                      scan_dir=self.run.p("scan"))
@@ -1148,15 +1302,26 @@ class EpicSupervisor(sup.Supervisor):
             return "no_change"
         commit = self.repo.commit_tree(snap.tree, [parent.commit], "fsm slice candidate (internal)\n")
         self.repo.update_ref(f"refs/fsm/slices/{n}/r{rnd}", commit)
-        self.book.set_candidate(n, commit, snap.tree, parent.commit)
+        self.book.set_candidate(n, commit, snap.tree, parent.commit,
+                                patch_id=free["patch_id"] if free else self.patch_id(parent.commit, snap.tree))
         self.wtext(f"slice-{n}-r{rnd}-subject.txt", req.subject)
         self.wtext(f"slice-{n}-r{rnd}-claim.md", public_claim(req.claim))
         if not self.rtext(f"slice-{n}-subject.txt"):
             self.wtext(f"slice-{n}-subject.txt", req.subject)   # the first one is the PR title
         self.stake(n, "ok", info={"tree": snap.tree, "files": len(snap.entries)})
         self.answer(req, True, round_no=rnd, files=len(snap.entries), commit=commit,
-                    parent=parent.commit)
+                    parent=parent.commit,
+                    reason=("the slice's own diff is the same as in its last snapshot, on a "
+                            "newer base: this round used no round of the budget.") if free else "")
         return "accepted"
+
+    def tag_resolver(self):
+        """The resolver that verifies a changed `uses:` ref in a CI file
+        against GitHub with the supervisor's credential (one per run, its
+        answers cached). Any gh error refuses the line."""
+        if getattr(self, "_tag_resolver", None) is None:
+            self._tag_resolver = workflow_pins.gh_tag_resolver(self.svc.gh.api_json)
+        return self._tag_resolver
 
     def private_text(self):
         p = PrivateText(self.params["canon_dir"], self.params["memory_dir"])
@@ -1212,22 +1377,15 @@ class EpicSupervisor(sup.Supervisor):
         A diff against the wrong one would undo, or bring again, the develop
         commits between the two."""
         m = stood.builds_on
+        b = self.params["base_branch"]
         if self.repo.is_ancestor(base, stood.commit):
             under = self.repo.out("merge-base", stood.commit, self.x["develop"], check=False)
             if under == base:
                 return stood
-            raise ParentUnclear(
-                f"--builds-on {m}: /workspace is built on develop commit {base[:12]}. Slice {m} "
-                f"was submitted on a newer one ({under[:12]}). Merge origin/develop into "
-                f"/workspace, commit the merge, and submit again")
+            raise ParentUnclear(O.parent_newer_text(m, base, under, b))
         tree, conflicted = self.merge_onto(base, stood.commit)
         if conflicted:
-            raise ParentUnclear(
-                f"--builds-on {m}: slice {m} as it was submitted does not apply on develop "
-                f"commit {base[:12]}, which /workspace is built on (" + ", ".join(conflicted[:10])
-                + f"). Submit slice {m} again first, with the files of slice {m} only: put "
-                  f"the files of this slice away for that submit (a branch, a stash), then "
-                  f"bring them back and submit this slice")
+            raise ParentUnclear(O.parent_conflict_text(m, base, conflicted, b))
         # A fixed date: the same slice m on the same base is the same commit
         # at every submit, so "the same parent" can be read from the id.
         built = self.repo.commit_tree(tree, [base], "fsm slice parent (internal)\n",
@@ -1241,6 +1399,11 @@ class EpicSupervisor(sup.Supervisor):
 
     def same_tree(self, tree, parent_commit):
         """True when the workspace, as a snapshot on `parent_commit`, is `tree`."""
+        got = self.workspace_tree(parent_commit)
+        return bool(got) and got == tree
+
+    def workspace_tree(self, parent_commit):
+        """The tree of the workspace as a snapshot on `parent_commit`, or ""."""
         try:
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace,
                                      self.repo.tree_of(parent_commit),
@@ -1248,8 +1411,75 @@ class EpicSupervisor(sup.Supervisor):
                                      extra_protected=self.x.get("gate_scripts", []),
                                      protected_reason=PROTECTED_REASON)
         except snapshot.SnapshotTooLarge:
-            return False
-        return snap.tree == tree
+            return ""
+        return snap.tree
+
+    def patch_id(self, parent_commit, tree):
+        """`git patch-id --verbatim` of the diff `parent_commit` -> `tree`,
+        as PATCH_ID_PREFIX + the id, or "" when the diff is empty or git fails
+        (a git older than 2.39 has no --verbatim: "", so a round is taken).
+        Line numbers do not change it, so the same change on a newer base has
+        the same id. White space does: a dedent or a tab for spaces is a
+        change. The prefix names the mode; a stored value without it (an
+        older mode) is never compared."""
+        try:
+            diff = self.repo.git("diff-tree", "-p", "--no-color", "--no-renames", "--full-index",
+                                 "--binary", parent_commit, tree, check=False)
+            if diff.returncode != 0 or not diff.stdout.strip():
+                return ""
+            out = self.repo.git("patch-id", "--verbatim", input_bytes=diff.stdout, check=False)
+        except (gitops.GitError, OSError, subprocess.SubprocessError):
+            return ""
+        words = out.stdout.decode("ascii", "replace").split() if out.returncode == 0 else []
+        ok = words and re.fullmatch(r"[0-9a-f]{40}|[0-9a-f]{64}", words[0])
+        return PATCH_ID_PREFIX + words[0] if ok else ""
+
+    def free_resubmit(self, n, parent):
+        """The facts of a free resubmit of slice `n` on `parent`, or None.
+
+        Free (canon 2026-12-09, "develop-merge-with-unchanged-slice-diff-costs-
+        no-round"): the base moved forward, from the parent of the slice's
+        latest snapshot to the base branch tip the supervisor fetched (which
+        has it as an ancestor), and the workspace's diff on the new base is
+        the same patch (`git patch-id --verbatim`) as that snapshot's diff on
+        its own base. Only the tip: an owner cannot step the base one commit
+        at a time for a free round each. Every value comes from git and the
+        supervisor's own records, none from the owner's request. Anything
+        missing, any git error, any difference: None, and the submit takes a
+        round. The book allows one free round per base."""
+        try:
+            prev = self.book.latest_candidate(n)
+            if not prev:
+                return None
+            tip = self.x.get("develop")
+            if parent.builds_on or not tip or parent.commit != tip:
+                return None                   # only a submit on the base branch tip
+            prev_parent, prev_tree = prev.get("snap_parent", ""), prev.get("snap_tree", "")
+            if not prev_parent or not prev_tree or prev_parent == parent.commit:
+                return None                   # no earlier diff, or the base did not move
+            if not self.repo.is_ancestor(prev_parent, parent.commit):
+                return None                   # not a newer base: an older one or another line
+            s = self.book.get(n)
+            if parent.commit in s.ctx.free_bases:
+                return None                   # this base had its free round
+            prev_pid = prev.get("snap_patch_id", "")
+            if not prev_pid.startswith(PATCH_ID_PREFIX):
+                # not recorded, or recorded in another mode: computed again
+                prev_pid = self.patch_id(prev_parent, prev_tree)
+            if not prev_pid:
+                return None
+            tree = self.workspace_tree(parent.commit)
+            if not tree:
+                return None
+            pid = self.patch_id(parent.commit, tree)
+            if pid != prev_pid:
+                return None
+            return {"base": parent.commit, "previous_base": prev_parent, "tree": tree,
+                    "patch_id": pid}
+        except Exception as exc:
+            self.log(f"slice {n}: free resubmit not checked: {type(exc).__name__}: "
+                     f"{str(exc)[:200]}")
+            return None
 
     # --- 2. the validator ---------------------------------------------------------------
     def _val_current(self):
@@ -1371,19 +1601,26 @@ class EpicSupervisor(sup.Supervisor):
         for sub_ in ("go-build", "tmp"):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
+        # A slice whose every changed path (base -> tree) is on the non-Go
+        # allowlist skips the Go race groups here; the merge queue still runs
+        # every group. A diff that cannot be read runs them.
+        skip_go_race = validator.skip_go_race(self.repo, base, tree)
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
                                      vdir / "repo", cache_dir, image or validator.IMAGE,
                                      base_branch=self.params["base_branch"],
-                                     shared_cache=validator.shared_cache(image))
+                                     shared_cache=validator.shared_cache(image),
+                                     skip_go_race=skip_go_race)
         log_path = self.run.p("logs", f"validate-{seq}.log")
         timeout = int(self.params.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN))
         job = {"slice": n, "round": rnd, "base": base, "tree": tree, "develop": develop,
                "seq": seq, "name": name, "vdir": vdir, "result": None, "image": image}
+        # the open flake issues, read only if the run fails (validator flake rerun)
+        flakes = getattr(getattr(self.svc, "gh", None), "open_flake_issues", None)
 
         def work():
             try:
                 job["result"] = validator.run_validator(self.svc.docker, argv, name, timeout, log_path,
-                                                        on_started=lock.release)
+                                                        on_started=lock.release, flakes=flakes)
             except Exception as exc:       # never leave the loop waiting for a dead thread
                 job["result"] = {"verdict": "infra_error", "exit_code": None, "timed_out": False,
                                  "duration_seconds": 0, "log_tail": f"{type(exc).__name__}: {exc}"}
@@ -1392,7 +1629,7 @@ class EpicSupervisor(sup.Supervisor):
 
         job["thread"] = threading.Thread(target=work, name="fsm-validate", daemon=True)
         self.run.append("validate_start", slice=n, round=rnd, validate_seq=seq, validator=name,
-                        base=base, tree=tree, develop=develop)
+                        base=base, tree=tree, develop=develop, skip_go_race=skip_go_race)
         self._val = job
         job["thread"].start()
         return True
@@ -1414,10 +1651,17 @@ class EpicSupervisor(sup.Supervisor):
         import shutil
         shutil.rmtree(v["vdir"] / "repo", ignore_errors=True)
         current = (not v.get("cancelled")) and self._still(v)
+        kind = res.get("infra_kind", "")
+        # A second OOM kill or Go test timeout on the same head (slice,
+        # round, base, tree) is most likely the candidate's (a leak, a
+        # deadlock): it goes back to the owner instead of ending the run.
+        repeated = (current and res["verdict"] == "infra_error" and kind == "killed"
+                    and self._killed_before(n, rnd, v["base"], v["tree"]))
         self.run.append("validate", slice=n, round=rnd, verdict=res["verdict"],
-                        exit_code=res["exit_code"], validator=v["name"], validate_seq=v["seq"],
-                        tree=v["tree"], base=v["base"], timed_out=res["timed_out"],
-                        duration_seconds=res["duration_seconds"], discarded=not current)
+                        infra_kind=kind, exit_code=res["exit_code"], validator=v["name"],
+                        validate_seq=v["seq"], tree=v["tree"], base=v["base"],
+                        timed_out=res["timed_out"], duration_seconds=res["duration_seconds"],
+                        discarded=not current, repeated_kill=repeated)
         if not current:
             return
         if res["verdict"] == "pass":
@@ -1426,15 +1670,29 @@ class EpicSupervisor(sup.Supervisor):
             validator.ValidationCache(self.run.p("validate", "cache.json")).record_pass(
                 v["base"], v["develop"], v["tree"], rec, v.get("image", ""))
             self._validated(n, rnd, v["base"], v["tree"], rec)
-        elif res["verdict"] == "fail":
+        elif res["verdict"] == "fail" or repeated:
             tail = "\n".join(res["log_tail"].splitlines()[-VALIDATE_LOG_LINES:])
+            note = (f"{REPEATED_KILL_NOTE}: the validator ran this head twice and a process "
+                    "was killed (out of memory) or a Go test timed out both times, with no "
+                    "--- FAIL line. Look for a leak or a hang in the change.\n\n"
+                    if repeated else "")
             safefs.write_file(self.slice_dir(n), "validate.log",
-                              f"round {rnd}: `make test-agent-complete` exited "
+                              f"{note}round {rnd}: `make test-agent-complete` exited "
                               f"{res['exit_code']}. Log tail:\n\n{tail}\n", mode=0o644)
-            self.stake(n, "fail", info={"exit_code": res["exit_code"]})
+            self.stake(n, "fail", info={"exit_code": res["exit_code"], "repeated_kill": repeated})
         else:
             self.stake(n, "infra_error", info={"exit_code": res["exit_code"],
                                                "timed_out": res["timed_out"]})
+
+    def _killed_before(self, n, rnd, base, tree):
+        """True when an earlier validator run of this slice, round, base and
+        tree was an infra_error of kind "killed" (read from the run's
+        records, so a supervisor restart keeps it)."""
+        return any(r.get("type") == "validate" and r.get("slice") == n and r.get("round") == rnd
+                   and r.get("base") == base and r.get("tree") == tree
+                   and r.get("verdict") == "infra_error" and r.get("infra_kind") == "killed"
+                   and not r.get("discarded")
+                   for r in self.run.records())
 
     def _still(self, v):
         self._val = v
@@ -1506,11 +1764,8 @@ class EpicSupervisor(sup.Supervisor):
             return
         merged, conflicted = self.merge_onto(dev, cand["commit"])
         if conflicted:
-            self.write_rejected(n, "Conflicts with develop", [
-                f"Round {rnd} does not apply on the develop commit `{dev}`. Files:", ""] +
-                [f"- `{c}`" for c in conflicted] +
-                ["", "Fetch origin/develop, merge it in the workspace, fix the conflicts, "
-                     "commit the merge, and submit the slice again."])
+            self.write_rejected(n, *O.sync_conflict_rejected(rnd, dev, conflicted,
+                                                             self.params["base_branch"]))
             self.stake(n, "conflict", info={"develop": dev, "conflicted": conflicted})
             return
         commit = self.repo.commit_tree(merged, [dev], "fsm slice candidate (internal)\n")
@@ -1731,6 +1986,7 @@ class EpicSupervisor(sup.Supervisor):
                     info = {"pr": s.pr}
                     if sig == "checks_failed":
                         info.update(self.base_tip_stake(s.number))
+                        self.write_checks_log(s, view.get("head") or "")
                     self.stake(s.number, sig, info=info)
                 elif ("wakes", s.number, s.ctx.round) not in self._noted:
                     self.note_once(("wakes", s.number, s.ctx.round), warning=f"slice {s.number} round "
@@ -1746,6 +2002,51 @@ class EpicSupervisor(sup.Supervisor):
                 self.check_base_moved(s)
         else:
             self.close_moved(s)
+
+    def write_checks_log(self, s, head):
+        """Before the owner is woken for checks_failed: the failed CI job
+        logs of the head commit, read on the host (the owner has no GitHub
+        credential), cleaned and capped (cilog.build), into the slice's
+        context folder as checks.log. All reads together take at most
+        CHECKS_LOG_BUDGET_SECS, because the loop does nothing else meanwhile
+        (a stop request included). Never stops the wake: what cannot be read
+        is said in the file. The supervisor's known credentials are redacted,
+        and a text in which the credential scan still finds one is withheld;
+        the file says so."""
+        n = s.number
+        deadline = time.monotonic() + CHECKS_LOG_BUDGET_SECS
+        try:
+            listed = (self.svc.gh.failed_check_jobs(head, timeout=CHECKS_LOG_READ_SECS, deadline=deadline)
+                      if head else None)
+            jobs, complete = listed if listed else (None, True)
+            for j in (jobs or [])[:cilog.MAX_JOBS]:
+                left = deadline - time.monotonic()
+                if left < 5:
+                    j["log"], j["why"] = None, "not read: the time for reading logs ran out"
+                    continue
+                j["log"] = self.svc.gh.job_log(j["id"], timeout=min(CHECKS_LOG_READ_SECS, left))
+            text = cilog.build(n, s.ctx.round, s.pr, head, jobs, complete=complete)
+            token, _ = self.svc.claude_token()
+            for secret in (token, self.svc.gh.token()):
+                if secret:
+                    text = text.replace(secret, "[REDACTED]")
+            if self.scanner().scan_texts({cilog.FILE_NAME: text}):
+                text = (f"The CI failure logs of slice {n} round {s.ctx.round} were withheld: "
+                        "the credential scan found a credential in them.\n")
+                self.note_once(("checks_log_secret", n, s.ctx.round),
+                               warning=f"slice {n}: checks.log withheld (credential scan)")
+        except sup.Interrupted:
+            raise
+        except Exception as exc:
+            self.note_once(("checks_log", n, type(exc).__name__),
+                           warning=f"slice {n}: CI logs not read: {type(exc).__name__}: {str(exc)[:200]}")
+            text = (f"The CI failure logs of slice {n} round {s.ctx.round} could not be read "
+                    "by the supervisor.\n")
+        try:
+            safefs.write_file(self.slice_dir(n), cilog.FILE_NAME, text, mode=0o644)
+        except (OSError, safefs.UnsafePath) as exc:
+            self.note_once(("checks_log_write", n, type(exc).__name__),
+                           warning=f"slice {n}: checks.log not written: {type(exc).__name__}")
 
     def base_tip_stake(self, n):
         """The base-branch tip to stake when slice `n` enters
@@ -1830,6 +2131,154 @@ class EpicSupervisor(sup.Supervisor):
                    quiet=True)
         self._base_tips[n] = (rnd, tip, True)
         self.olog.push(O.base_moved_text(n, rnd, s.pr, self.params["base_branch"]))
+
+    # --- orc wakes (po-act.sh wake) --------------------------------------------------------
+    def _wake_requests(self):
+        """wake.take_requests, one request at a time (a request is removed
+        only when the one before it is handled), with a request file that
+        cannot be removed recorded once and never read again, and a folder
+        that cannot be read noted once (the loop goes on)."""
+        taken = wake.take_requests(self.run.path, skip=self._wake_stuck)
+        while True:
+            try:
+                name, req, removed = next(taken)
+            except StopIteration:
+                return
+            except OSError as exc:
+                self.note_once(("wake_dir", type(exc).__name__),
+                               warning=f"{wake.REQUEST_DIR}/ cannot be read: {type(exc).__name__}")
+                return
+            if removed:
+                yield name, req
+                continue
+            self._wake_stuck.add(name)
+            self._drop_wake(0, "not_removable", request=name)
+
+    def handle_wakes(self, stale_before_ns=None):
+        """The requests of `po-act.sh wake` (wake.py): each is removed, then
+        delivered or dropped (wake_one). A request whose file name says it was
+        written before `stale_before_ns` is dropped (stale_at_start). Any
+        error while one is handled drops it with internal_error, and an
+        interrupt drops it with run_ended (the requests not yet taken stay on
+        disk for drive() to drop), each only when its result line is not out
+        yet: every request ends in one FSM_WAKE_DELIVERED or FSM_WAKE_DROPPED
+        line (README: the signal windows that remain)."""
+        for name, req in self._wake_requests():
+            n, rel = (req["slice"], req["path"]) if req else (0, "")
+            if req is not None and stale_before_ns is not None \
+                    and wake.request_time_ns(name) < stale_before_ns:
+                self._drop_wake(n, "stale_at_start", rel)
+                continue
+            self._wake_answered = False
+            try:
+                self.wake_one(req)
+            except sup.Interrupted:
+                if not self._wake_answered:
+                    self._drop_wake(n, "run_ended", rel)
+                raise
+            except Exception as exc:
+                if not self._wake_answered:
+                    self._drop_wake(n, "internal_error", rel,
+                                    error=f"{type(exc).__name__}: {str(exc)[:300]}")
+                self._wake_log(f"orc wake: {type(exc).__name__} while a request was handled"
+                               f" (its result line was written once)")
+
+    def _wake_result(self, line):
+        """The one result line of the request in hand (FSM_WAKE_DELIVERED or
+        FSM_WAKE_DROPPED). Marked first, so a signal can never add a second
+        line for it (at worst it leaves none: README)."""
+        self._wake_answered = True
+        self._wake_log(line)
+
+    def _wake_log(self, line):
+        """Supervisor.log, where a log file that cannot be written (a full
+        disk) does not stop the wake handling: the line is on stdout first."""
+        try:
+            self.log(line)
+        except OSError:
+            pass
+
+    def start_wakes(self):
+        """At the start of the owner loop: a request written before this
+        supervisor took the run lock was meant for an earlier supervisor and
+        is dropped; one written since (a wake sent while this resumed run was
+        getting ready) is handled. `po-act.sh wake` takes a request only
+        while some supervisor holds the lock, and acquire_lock writes the lock
+        file, so its mtime is when this one took it."""
+        try:
+            locked_ns = self.run.p("lock").stat().st_mtime_ns
+        except OSError:
+            locked_ns = 0
+        self.handle_wakes(stale_before_ns=locked_ns)
+
+    def clear_wakes(self, reason):
+        """Drop every request there is: at the end of the run."""
+        for _name, req in self._wake_requests():
+            self._drop_wake(req["slice"] if req else 0, reason, req["path"] if req else "")
+
+    def _drop_wake(self, n, reason, rel="", **extra):
+        # the log line first (stdout, then supervisor.log): it is the result
+        # po-act's caller reads, and it must be there even when the record
+        # cannot be written. Neither failure stops the wake handling.
+        self._wake_result(f"FSM_WAKE_DROPPED:{self.run.run_id}:{n}:{reason}")
+        try:
+            self.run.append("note", orc_wake_dropped={"slice": n, "reason": reason, "path": rel},
+                            **extra)
+        except OSError as exc:
+            self._wake_log(f"orc wake: the drop was not recorded in state.jsonl:"
+                           f" {type(exc).__name__}")
+
+    def wake_one(self, req):
+        """Deliver one orc wake, or drop it. Delivered: the note is in the
+        epic's own folder, the slice is in NEEDS_OWNER in the round the
+        request recorded, fewer than ORC_WAKE_LIMIT orc wakes reached it in
+        that round, the note is still a regular file with the recorded
+        SHA-256, and the run's secret scanner finds nothing in it. The checked
+        bytes are copied to context/orc-notes/<sha256>.md (read-only in the
+        container: every owner container has the memory clone read-write, so
+        the owner must read the copy), then one owner event
+        (owner.orc_note_text) points there. The slice's state, round, round
+        budget and wakes do not change. A wake is counted (and its `orc_wake`
+        note written) only after the event is queued: a failure before that
+        spends no wake. A restart between the event and the note can give
+        the slice one more wake than ORC_WAKE_LIMIT in that round."""
+        if req is None:
+            return self._drop_wake(0, "bad_request")
+        n, rel, sha = req["slice"], req["path"], req["sha256"]
+        if not wake.in_epic_folder(rel, self.epic):
+            return self._drop_wake(n, "note_not_in_epic_folder", rel)
+        s = self.book.get(n)
+        if s is None or s.state != S.NEEDS_OWNER:
+            return self._drop_wake(n, "slice_not_waiting", rel)
+        rnd = s.ctx.round
+        if req["round"] != rnd:
+            return self._drop_wake(n, "round_changed", rel)
+        if self.orc_wakes.get((n, rnd), 0) >= ORC_WAKE_LIMIT:
+            return self._drop_wake(n, "orc_wake_limit", rel)
+        try:
+            data = wake.read_note(self.params["memory_dir"], rel)
+        except wake.Refused:
+            data = None
+        if data is None or retry_rule.sha256_hex(data) != sha:
+            return self._drop_wake(n, "note_changed", rel)
+        if self.scanner().scan_texts({"orc_note": data.decode("utf-8")},
+                                     scan_dir=self.run.p("scan")):
+            # the finding is never logged or recorded
+            return self._drop_wake(n, "note_secret_detected", rel)
+        ndir = self.run.context_dir / wake.NOTES_DIR
+        os.makedirs(ndir, mode=0o755, exist_ok=True)
+        safefs.write_file(ndir, wake.copy_name(sha), data, mode=0o644)
+        self.olog.push(O.orc_note_text(n, rnd, s.pr, sha))
+        # counted only once the event is queued: a failure before this point
+        # spends no wake (handle_wakes drops it with internal_error)
+        self.orc_wakes[(n, rnd)] = self.orc_wakes.get((n, rnd), 0) + 1
+        self._wake_result(f"FSM_WAKE_DELIVERED:{self.run.run_id}:{n}")
+        try:
+            self.run.append("note", orc_wake={"slice": n, "round": rnd, "path": rel, "sha256": sha})
+        except OSError as exc:
+            # the event is queued; only the count after a restart misses it
+            self._wake_log(f"orc wake: the delivery was not recorded in state.jsonl:"
+                           f" {type(exc).__name__}")
 
     def trusted_login(self, login):
         """True when `login` may write to the repository: its review verdict
@@ -1984,6 +2433,201 @@ class EpicSupervisor(sup.Supervisor):
         self.log(f"owner turn {t['turn']} ended: exit={res['exit_code']} "
                  f"seconds={res['duration_seconds']} submits={t['submits']}"
                  f"{' ' + res['error'] if res['error'] else ''}")
+        self.push_wip(f"turn {t['turn']}")
+
+    # --- work in progress ------------------------------------------------------------------
+    def push_wip(self, why):
+        """Push the owner's workspace to wip_branch(epic) on GitHub, so that
+        a run that crashes, fails or is stopped loses nothing the owner did:
+        a later run starts from a fresh clone (snapshot.materialize_workspace)
+        and is told where the branch is (deliver_wip_note).
+
+        The workspace's own .git is never read (gitops: the agent's git
+        directory is not trusted). What is pushed is a snapshot of its files,
+        as a submit takes it: committed and uncommitted changes alike, one
+        supervisor commit per turn. The snapshot passes the checks of a
+        submit first (snapshot filters, the secret scan, the private-text
+        rule); a workspace that fails one is not pushed, and the note says
+        which. The parent is the branch's head on GitHub (fetched when this
+        run does not have it), else the base-branch commit: every push is a
+        fast-forward. It is a plain push, never forced: a branch that someone
+        else moved in between rejects it, and that is a note, not an error
+        of the run. Never raises."""
+        if self.lease_lost or not self.x.get("workspace_develop"):
+            return
+        try:
+            result = self._push_wip()
+        except sup.Interrupted:
+            raise
+        except Exception as exc:
+            result = {"result": "error", "error": f"{type(exc).__name__}: {str(exc)[:300]}"}
+        result["why"] = why
+        try:
+            self.run.append("note", wip_push=result)
+        except OSError:
+            pass
+        if result["result"] in ("pushed", "push_failed", "refused", "error"):
+            self.log(f"work in progress ({why}): {result['result']}"
+                     f"{' ' + result['sha'][:12] if result.get('sha') else ''}"
+                     f"{' ' + result['error'] if result.get('error') else ''}")
+
+    def _wip_pushed_by_run(self):
+        """{sha: branch} of the WIP commits this run pushed (its notes)."""
+        out = {}
+        for r in self.run.records():
+            w = r.get("wip_push") if r.get("type") == "note" else None
+            if isinstance(w, dict) and w.get("result") == "pushed" and w.get("sha"):
+                out[w["sha"]] = w.get("branch", "")
+        return out
+
+    def _wip_head(self, branch):
+        """The head of `branch` on GitHub, fetched into this run's repository,
+        or "" when the branch is not there."""
+        current = self.remote.ls_remote(f"refs/heads/{branch}") or ""
+        if not current:
+            return ""
+        if not _COMMIT_RE.fullmatch(current):
+            raise RuntimeError("the branch head is not a commit id")
+        if not self.repo.has_object(current):
+            self.remote.fetch(f"+refs/heads/{branch}:refs/fsm/wip", timeout=600)
+        if self.repo.rev(current) != current:
+            raise RuntimeError("the branch head was not fetched")
+        return current
+
+    def _blob_at(self, tree, path):
+        """The object id at `path` in `tree`, or None when it has none."""
+        out = self.repo.git("rev-parse", "--verify", "--quiet", f"{tree}:{path}", check=False)
+        if out.returncode != 0:
+            return None
+        return out.stdout.decode().strip() or None
+
+    def _wip_lost(self, base_tree, tip, tree, current_base_tree):
+        """What a push of `tree` over `tip` would hide from the next run: each
+        path that `tip` changed against `base_tree` (its merge base: an add,
+        an edit or a delete) where `tree` has no change of its own there: the
+        blob of `base_tree` or of `current_base_tree` (the base the run is on
+        now, which may have changed the same path since), or, for a path
+        that `tip` added or edited, no file at all. A path that `tree`
+        changed in its own way is this run's work, not a loss. A gitlink
+        (.claude/tooling) is not work of the owner: a WIP snapshot never
+        changes one (snapshot.filter_entries refuses it)."""
+        lost = []
+        for e in snapshot.diff_entries(self.repo, base_tree, self.repo.tree_of(tip)):
+            if "160000" in (e.old_mode, e.new_mode):
+                continue
+            unchanged = {None if e.status == "A" else e.old_sha,
+                         self._blob_at(current_base_tree, e.path)} - {None}
+            now = self._blob_at(tree, e.path)
+            if now in unchanged or (now is None and e.status != "D"):
+                lost.append(e.path)
+        return lost
+
+    def _push_wip(self):
+        if not Path(self.run.workspace).is_dir():
+            return {"result": "no_workspace"}
+        # The base the snapshot is measured against: the base-branch tip the
+        # run knows now, else the one the workspace was made from. A workspace
+        # on an older tip shows the newer base commits as its own changes,
+        # and they can touch protected paths.
+        bases = []
+        for c in (self.x.get("develop"), self.x.get("workspace_develop")):
+            if c and c not in bases:
+                bases.append(c)
+        snap = base = None
+        for c in bases:
+            try:
+                snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace,
+                                         self.repo.tree_of(c),
+                                         allowlist=self.x.get("allowlist", []),
+                                         extra_protected=self.x.get("gate_scripts", []),
+                                         protected_reason=PROTECTED_REASON)
+            except snapshot.SnapshotTooLarge as exc:
+                return {"result": "refused", "error": str(exc)[:300]}
+            base = c
+            if not wip_blocking(snap.violations):
+                break
+        blocking = wip_blocking(snap.violations)
+        # whatever the allowlist: never a workflow file on a pushed branch. A
+        # CI file that is not pin-only (workflow_pins) is a violation rather
+        # than an entry, so both are checked and named the same way.
+        refused = sorted({v.path for v in blocking if v.path.startswith(WIP_REFUSED_PREFIXES)}
+                         | {e.path for e in snap.entries if e.path.startswith(WIP_REFUSED_PREFIXES)})
+        if refused:
+            return {"result": "refused", "github": refused[:20]}
+        if blocking:
+            return {"result": "refused", "violations": [v.path for v in blocking][:20]}
+        if not snap.entries:
+            return {"result": "no_change"}
+        base_tree = self.repo.tree_of(base)
+        findings = self.scanner().scan_candidate(self.repo, base_tree, snap.tree, snap.entries,
+                                                 scan_dir=self.run.p("scan"))
+        if findings:
+            return {"result": "refused", "secrets": len(findings)}
+        private = self.private_text()
+        copies = [e.path for e in snap.entries
+                  if e.status != "D" and e.new_mode != "160000"
+                  and self.blob_is_private(private, e.new_sha)]
+        if copies:
+            return {"result": "refused", "private": copies[:20]}
+        # Where to push: the shared branch, unless its head is an earlier
+        # run's work that this workspace does not have (a file there that is
+        # missing here). Then this run uses a branch of its own from then on,
+        # so the next run is still told of both (deliver_wip_note).
+        mine = self._wip_pushed_by_run()
+        shared, own = wip_branch(self.epic), run_wip_branch(self.epic, self.run.run_id)
+        branch, lost, kept = shared, [], ""
+        if own in mine.values():
+            branch = own
+        else:
+            kept = self._wip_head(shared)
+            if kept and kept not in mine:
+                # The tip's own changes are measured against the base it was
+                # built on (its merge base with this run's base), not against
+                # this run's base: what the base changed since is not the
+                # earlier run's work. No merge base, or git fails: keep the
+                # tip (the safe side).
+                mb = self.repo.out("merge-base", kept, base, check=False)
+                if _COMMIT_RE.fullmatch(mb):
+                    lost = self._wip_lost(self.repo.tree_of(mb), kept, snap.tree, base_tree)
+                else:
+                    lost = ["(no merge base with the base branch)"]
+                if lost:
+                    branch = own
+        current = self._wip_head(branch)
+        # the first commit of a run's own branch has the kept tip as its
+        # parent: the history links the two runs' work
+        parent = current or (kept if lost else base)
+        if current and self.repo.tree_of(current) == snap.tree:
+            return {"result": "unchanged", "sha": current, "branch": branch}
+        msg = (f"WIP: epic {int(self.epic)} owner work in progress\n\n"
+               f"The owner's workspace at the end of an owner turn, as the supervisor\n"
+               f"snapshot it. Not validated; not for merge.\n\n"
+               f"FSM-Run: {self.run.run_id}\n")
+        sha = self.repo.commit_tree(snap.tree, [parent], msg, ident=publish.AGENT_IDENT)
+        out = {"sha": sha, "parent": parent, "branch": branch}
+        if lost:
+            out["kept_branch"], out["kept_files"] = shared, lost[:20]
+        try:
+            self.remote.push(sha, branch, None)
+        except gitops.GitError as exc:
+            return dict(out, result="push_failed", error=str(exc)[:300])
+        return dict(out, result="pushed", files=len(snap.entries))
+
+    def stop_requested(self):
+        """True when orc asked to end this run (`po-act.sh stop-run`,
+        stop_request.py). The reason is recorded once, as a note with an
+        `error` text that `po-act.sh run-failure` shows. The loop then ends
+        the run as FAILED(stopped_by_orc): the normal end stops the owner
+        container and a running turn, releases the lease and sets the
+        project item Blocked."""
+        reason = stop_request.read_request(self.run.path)
+        if reason is None:
+            return False
+        if not any(r.get("type") == "note" and "stopped_by_orc" in r for r in self.run.records()):
+            self.run.append("note", state="owner", stopped_by_orc=reason,
+                            error=f"orc ended the run: {reason}")
+            self.log(f"orc ended the run: {reason}")
+        return True
 
     # --- the loop ----------------------------------------------------------------------------
     def loop(self):
@@ -1996,6 +2640,7 @@ class EpicSupervisor(sup.Supervisor):
                 self.stake(s.number, "bad_request", info={"reason": "interrupted"})
             self.write_status(s.number)
         self.handle_submits(stale=True)
+        self.start_wakes()
         while True:
             if self.lease_lost:
                 return T.FAILED, "lease_lost"
@@ -2004,6 +2649,9 @@ class EpicSupervisor(sup.Supervisor):
             self.handle_submits()
             self.step_slices()
             self.poll_landing()
+            self.handle_wakes()
+            if self.stop_requested():
+                return T.FAILED, STOPPED_BY_ORC
             self.collect_turn()
             if self._turn is None:
                 step = O.next_step(self.facts())
@@ -2032,8 +2680,13 @@ class EpicSupervisor(sup.Supervisor):
             time.sleep(TICK_SECS)
 
     def shutdown(self):
-        """Stop what this run started: the validator and the owner container."""
+        """Stop what this run started: the validator and the owner container.
+        Orc wake requests left now are dropped (run_ended)."""
         self._stop.set()
+        try:
+            self.clear_wakes("run_ended")
+        except Exception as exc:
+            self.run.append("note", warning=f"wake requests not cleared: {type(exc).__name__}")
         if self._val is not None:
             try:
                 self.svc.docker.kill(self._val["name"])
@@ -2105,12 +2758,21 @@ class EpicSupervisor(sup.Supervisor):
         return done
 
     def fin_report(self):
+        # The WIP branches stay: REPORT is not the end of the epic. The epic
+        # audit can find it INCOMPLETE and a follow-up run then needs them.
+        # The epic is closed by `po-act.sh audit-close <N> --verdict COMPLETE`
+        # (scripts/audit_close.py), outside the supervisor.
+        # TODO: delete every feature/epic-<N>-wip* branch there (wip_heads
+        # names them; is_wip_branch is the match rule).
         self._keep_claim("done.md")
         self.file_followups()
         merged = sorted(s.number for s in self.book.slices.values() if s.state == S.MERGED)
         self.log(f"Epic #{self.epic}: the owner is done. Merged slices: {merged}")
 
     def fin_failed(self):
+        # the last turn may have been cut off (a stop request, a host error)
+        # before collect_turn pushed it
+        self.push_wip("run end")
         self._keep_claim("blocked.md")
         self.file_followups()
         self.log(f"Epic #{self.epic} run failed ({self.x.get('final_reason', 'failed')}). "

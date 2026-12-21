@@ -7,6 +7,9 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+if [[ -f "${SCRIPT_DIR}/lib/gh-usage.sh" ]]; then source "${SCRIPT_DIR}/lib/gh-usage.sh" project-queue; fi
 PIPELINE_YAML="${SCRIPT_DIR}/../../pipeline.yaml"
 REPO_OWNER="cfg-is"
 REPO_NAME="cfgms"

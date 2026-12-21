@@ -18,6 +18,7 @@ import json
 import os
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import runtime
@@ -236,6 +237,11 @@ class GhCLI:
     def _json(self, args):
         return json.loads(self._gh(args).stdout.decode() or "null")
 
+    def api_json(self, path):
+        """GET `path` of the REST API (any repository the token can read).
+        Raises on a gh error (an unknown tag is a 404)."""
+        return self._json(["api", "-X", "GET", path])
+
     PR_FIELDS = ("number,isDraft,headRefOid,headRefName,title,url,body,state,author,mergeable,"
                  "isCrossRepository")
 
@@ -366,6 +372,72 @@ class GhCLI:
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             return None
 
+    #: Check-run conclusions that count as a failed job.
+    #: Check-run conclusions that count as a failed job; a job that failed
+    #: by itself sorts before one that was cancelled (a fail-fast sibling).
+    FAILED_JOB_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "cancelled")
+    #: The most pages of check runs read (100 a page).
+    CHECK_RUN_PAGES = 5
+    #: The most bytes of one job log kept (its tail).
+    JOB_LOG_CAP = 8 * 1024 * 1024
+
+    def failed_check_jobs(self, sha, timeout=60, deadline=None):
+        """The failed GitHub Actions jobs of a commit: ([{"id", "name",
+        "conclusion"}], complete), failed ones before cancelled ones (a
+        check run of GitHub Actions has the job's id). `complete` is False
+        when not every check run was listed: more than CHECK_RUN_PAGES
+        pages, a later page could not be read, or `deadline` (a
+        time.monotonic() value) passed. Each page read takes at most
+        `timeout` seconds and ends by `deadline`. None when the first page
+        cannot be read."""
+        runs, total = [], None
+        for page in range(1, self.CHECK_RUN_PAGES + 1):
+            left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if left < 1:
+                break
+            try:
+                proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/commits/{sha}/check-runs",
+                                 "-f", "per_page=100", "-f", f"page={page}"],
+                                timeout=left, check=False)
+                if proc.returncode != 0:
+                    break
+                data = json.loads(proc.stdout.decode())
+                batch = [r for r in data["check_runs"] if isinstance(r, dict)]
+                total = int(data["total_count"])
+            except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                break
+            runs.extend(batch)
+            if len(batch) < 100 or len(runs) >= total:
+                break
+        if total is None:
+            return None
+        jobs = []
+        for r in runs:
+            conclusion = str(r.get("conclusion") or "")
+            if ((r.get("app") or {}).get("slug") == "github-actions"
+                    and conclusion in self.FAILED_JOB_CONCLUSIONS):
+                try:
+                    jobs.append({"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
+                                 "conclusion": conclusion})
+                except (KeyError, TypeError, ValueError):
+                    continue
+        jobs.sort(key=lambda j: self.FAILED_JOB_CONCLUSIONS.index(j["conclusion"]))
+        return jobs, len(runs) >= total
+
+    def job_log(self, job_id, timeout=60):
+        """The last JOB_LOG_CAP bytes of the log of one GitHub Actions job,
+        or None when it cannot be read in `timeout` seconds (GitHub serves it
+        only to a signed-in request). A job log holds colour codes, which
+        `gh api` refuses to print without --allow-escape-sequences; the
+        caller (cilog.py) removes them."""
+        try:
+            proc = self._gh(["api", "--allow-escape-sequences",
+                             f"repos/{self.repo}/actions/jobs/{int(job_id)}/logs"],
+                            timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return None
+        return proc.stdout[-self.JOB_LOG_CAP:] if proc.returncode == 0 else None
+
     def create_pr(self, branch, base, title, body_file, draft=False):
         args = ["pr", "create", "--repo", self.repo, "--head", branch, "--base", base,
                 "--title", title, "--body-file", str(body_file)]
@@ -462,6 +534,88 @@ class GhCLI:
         proc = self._gh(["api", "--method", "POST", f"repos/{self.repo}/issues/{int(number)}/labels",
                          "-f", f"labels[]={label}"], check=False)
         return proc.returncode == 0
+
+    FLAKE_QUERY = """
+query($owner: String!, $name: String!, $label: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, states: OPEN, labels: [$label]) {
+      totalCount
+      nodes {
+        number title body state
+        labels(first: 50) { nodes { name } }
+        timelineItems(last: 100, itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT]) {
+          nodes {
+            __typename
+            ... on LabeledEvent { createdAt actor { login } label { name } }
+            ... on RenamedTitleEvent { createdAt actor { login } }
+          }
+        }
+        userContentEdits(first: 100) { totalCount nodes { editedAt editor { login } } }
+      }
+    }
+  }
+}"""
+
+    def open_flake_issues(self, label="flaky", poster=None):
+        """{"trusted": login, "issues": [...]} for validator.flake_tests: the
+        open issues with the flake label, each {number, title, body, state,
+        labels: [names], label_events: [{at, actor, label}], renames:
+        [{at, actor}], edits: [{at, editor}], edits_complete}, and the
+        trusted identity: the login audit-close posts as
+        (epic_audit.poster_login: CFGMS_AUDIT_POSTER, else `gh api user`).
+        `poster` (no arguments) replaces that lookup in tests.
+
+        Raises when gh fails, the login is unknown, or more than 100 issues
+        carry the label: the validator then reruns nothing. One GraphQL call
+        (the newest 100 label and rename events of each issue; an issue with
+        more than 100 body edits gets edits_complete False)."""
+        if poster is None:
+            import sys
+            scripts = str(TOOLING_ROOT / "scripts")
+            if scripts not in sys.path:
+                sys.path.insert(0, scripts)
+            import epic_audit
+            poster = epic_audit.poster_login
+        trusted = poster()
+        if not isinstance(trusted, str) or not trusted:
+            raise RuntimeError("no trusted login")
+        owner, name = self.repo.split("/", 1)
+        data = self._json(["api", "graphql", "-f", f"query={self.FLAKE_QUERY}",
+                           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"label={label}"])
+        issues = (((data or {}).get("data") or {}).get("repository") or {}).get("issues")
+        if not isinstance(issues, dict) or not isinstance(issues.get("nodes"), list):
+            raise RuntimeError("flake issue query returned no issues")
+        if (issues.get("totalCount") or 0) > len(issues["nodes"]):
+            raise RuntimeError("more flake issues than one page")
+
+        def login(v):
+            return (v or {}).get("login") if isinstance(v, dict) else None
+
+        out = []
+        for n in issues["nodes"]:
+            if not isinstance(n, dict):
+                raise RuntimeError("flake issue query returned a bad node")
+            events = ((n.get("timelineItems") or {}).get("nodes"))
+            edits = n.get("userContentEdits") or {}
+            if not isinstance(events, list) or not isinstance(edits.get("nodes"), list):
+                raise RuntimeError(f"flake issue #{n.get('number')}: no timeline")
+            out.append({
+                "number": n.get("number"), "title": n.get("title") or "",
+                "body": n.get("body") or "", "state": n.get("state") or "",
+                "labels": [x.get("name") for x in ((n.get("labels") or {}).get("nodes") or [])
+                           if isinstance(x, dict)],
+                "label_events": [{"at": e.get("createdAt"), "actor": login(e.get("actor")),
+                                  "label": ((e.get("label") or {}).get("name"))}
+                                 for e in events if isinstance(e, dict)
+                                 and e.get("__typename") == "LabeledEvent"],
+                "renames": [{"at": e.get("createdAt"), "actor": login(e.get("actor"))}
+                            for e in events if isinstance(e, dict)
+                            and e.get("__typename") == "RenamedTitleEvent"],
+                "edits": [{"at": e.get("editedAt"), "editor": login(e.get("editor"))}
+                          for e in edits["nodes"] if isinstance(e, dict)],
+                "edits_complete": (edits.get("totalCount") or 0) <= len(edits["nodes"]),
+            })
+        return {"trusted": trusted, "issues": out}
 
     def permission(self, login):
         proc = self._gh(["api", f"repos/{self.repo}/collaborators/{login}/permission",
@@ -610,7 +764,9 @@ def capacity_ok(cmd=None, kind="launch"):
     """True when the host admits one more container (agent-dispatch.sh
     capacity --kind <kind>). Kind `launch` (an owner or a story) keeps the
     review reserve free once an agent runs; kind `review` (a slice or PR
-    validator, an acceptance reviewer) may use it."""
+    validator, an acceptance reviewer) may use it. The gate reads
+    CFGMS_AGENT_CAPACITY_GATE=off itself (inherited from the caller's
+    environment), so the override reaches this probe too (Issue #149)."""
     if kind not in ("launch", "review"):
         raise ValueError(f"capacity kind must be launch or review, not {kind!r}")
     script = cmd or os.environ.get("CFGMS_FSM_AGENT_DISPATCH") or str(

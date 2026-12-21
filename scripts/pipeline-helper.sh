@@ -12,6 +12,10 @@ set -euo pipefail
 # `docker` function that every call below goes through.
 # shellcheck source=lib/container-runtime.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" pipeline-helper; fi
 
 REPO="cfg-is/cfgms"
 
@@ -95,27 +99,41 @@ Strict filing (safe to allow by prefix — no argument can widen what they do):
                                                  token and CFGMS_AUTONOMOUS rules as file-fix. Prints
                                                  CREATED_ADR_ISSUE:<n>:<url> and ADR_CHECKED:#<n>:<path>:<sha256>.
 
-Protected-path filing (NEVER allow by a settings rule — a person must answer the prompt):
+Protected-path filing and approval:
   file-fix-protected <title> <body_file> [--cap <tag>]...
-                                                 file-fix for a body WITH a `## Protected Paths` section
-                                                 (the founder's release, run by Reeve or the founder). The
+                                                 file-fix for a body WITH a `## Protected Paths` section. The
                                                  section must list exact ASCII paths, one per line, in
                                                  backticks. Prints PROTECTED_PATHS:#<n>:<path> per unlocked
-                                                 path, then writes this host's approval record for the new issue.
-  approve-protected <issue_num> <sha256>         Approve the live `## Protected Paths` section of an issue:
-                                                 reads the body with gh, checks it with the file-fix-protected
-                                                 rules (exact ASCII paths, no control characters), refuses
-                                                 unless <sha256> is the full section hash, 64 lowercase hex
-                                                 characters (protected-status prints it with the paths), prints
-                                                 APPROVED:#<n>:<path> per path and writes the approval record.
-                                                 Run it once for an issue that got its section another way,
-                                                 and again after any change to the section.
+                                                 path and PROTECTED_APPROVAL:#<n>:pending; it writes no
+                                                 approval record (run protected-judge <n> next).
+  protected-judge <issue_num>                    Starts one fresh, independent judge session (the FSM agent
+                                                 launcher, prompt devcontainer/fsm/prompts/protected-judge.md,
+                                                 no GitHub credential) on the live section. Its input is only
+                                                 the checked body, the paths and their base-branch content.
+                                                 On the judge's JUDGE_APPROVE it reads the body again and writes
+                                                 the approval record bound to the judged hash; a section that
+                                                 changed meanwhile is not approved. Prints
+                                                 PROTECTED_JUDGED:#<n>:approved:<sha256> (exit 0) or
+                                                 PROTECTED_JUDGED:#<n>:rejected:<reason> (exit 1). Every verdict
+                                                 is appended to ~/.local/state/cfgms/protected-judge.log for a
+                                                 person to review (and revert). Refused inside a container.
+                                                 One judge run per section hash: a second run for a hash
+                                                 that has a verdict prints PROTECTED_JUDGE_REFUSED:#<n>:
+                                                 already judged ... and starts nothing. The judge session
+                                                 is read-only (Read under /fsm/context only).
+  approve-protected <issue_num> <sha256>         A person's manual override (NEVER allow by a settings rule):
+                                                 reads the live `## Protected Paths` section with gh, checks it
+                                                 with the file-fix-protected rules (exact ASCII paths, no control
+                                                 characters), refuses unless <sha256> is the full section hash,
+                                                 64 lowercase hex characters (protected-status prints it with
+                                                 the paths), prints APPROVED:#<n>:<path> per path and writes the
+                                                 approval record.
   An owner run's `## Protected Paths` section unlocks nothing unless this host holds an approval
   record for that issue and repository with the same section text
   (~/.local/state/cfgms/protected-approvals/<n>.json,
-  mode 600; see EPIC-DESIGN.md section 7). Both commands above write it, and both refuse when
-  CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record written inside a
-  container does not reach the host.
+  mode 600; see EPIC-DESIGN.md section 7). protected-judge and approve-protected write it, and
+  both refuse when CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record
+  written inside a container does not reach the host.
 
 Protected-path status (read-only):
   protected-status <issue_num>                   PROTECTED_STATUS:#<n>:approved | not_approved | changed |
@@ -136,6 +154,19 @@ Distributed leases (multi-host cron coordination — atomic git-ref lock):
   lease-status <key>                             HELD:<holder>:exp:expired | FREE
   lease-list                                     TSV of all live leases: key, holder, exp, expired
   lease-gc                                       Delete all expired lease refs (run from cleanup-stale)
+
+GitHub API usage (host log; README "GitHub API usage log"):
+  gh-usage snapshot                              Append one `gh api rate_limit` snapshot (core, graphql) and
+                                                 delete log files older than 14 days; prints nothing on success
+                                                 (the watcher runs it once per slow tick)
+  gh-usage report [--since <N>m|<N>h]            Commands per host tool and root, rate-limit failures per tool,
+                                                 budget used from the snapshots and the other-callers estimate
+                                                 (default --since 1h)
+
+Secret check:
+  secret-check                                   Check text on stdin against the strict credential shapes
+                                                 (STRICT_SECRET_RULES); SECRET_RULE:<name> (rc1),
+                                                 SECRET_CLEAN (rc0), SECRET_CHECK_FAILED:<why> (rc2)
 USAGE
   exit 1
 }
@@ -143,7 +174,7 @@ USAGE
 # ── Strict filing checks (create-tooling-issue, file-fix, file-fix-protected)
 # These subcommands exist so that one permission rule per subcommand,
 # matched by prefix on the command line, cannot be widened by appending
-# arguments (file-fix-protected has no allow rule: it always prompts). Every check below runs before any network call.
+# arguments. Every check below runs before any network call.
 
 # The only repository create-tooling-issue writes to. A constant: nothing is
 # read from the environment, the git remote, or the arguments.
@@ -289,19 +320,41 @@ sys.exit(1 if secrets_scan.credential_name_hit(sys.argv[1]) else 0)
     return 1
   fi
 
+  local hit_rc=0
+  name=$(strict_secret_rule_hit "$copy") || hit_rc=$?
+  if [ "$hit_rc" -eq 0 ]; then
+    echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
+  elif [ "$hit_rc" -ne 1 ]; then
+    echo "ERROR: ${verb} refused — the secret check could not run (grep failed)"; return 1
+  fi
+}
+
+# strict_secret_rule_hit <file> — prints the name of the first
+# STRICT_SECRET_RULES rule that matches <file> and returns 0; returns 1 when
+# none matches; returns 2 when grep fails (exit 2 or more, also 127 for no
+# grep): the text is then not known clean, and callers refuse. The one regex
+# engine for these rules (grep -E, C locale): strict_stage_body and the
+# secret-check verb both use it.
+strict_secret_rule_hit() {
+  local f="$1" rule name rest flags re grc
   for rule in "${STRICT_SECRET_RULES[@]}"; do
     name="${rule%%|*}"
     rest="${rule#*|}"
     flags="${rest%%|*}"
     re="${rest#*|}"
+    grc=0
     if [ "$flags" = "i" ]; then
-      if LC_ALL=C grep -qiE -e "$re" -- "$copy"; then
-        echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
-      fi
-    elif LC_ALL=C grep -qE -e "$re" -- "$copy"; then
-      echo "ERROR: ${verb} refused — body_file matches secret rule '${name}'"; return 1
+      LC_ALL=C grep -qiE -e "$re" -- "$f" || grc=$?
+    else
+      LC_ALL=C grep -qE -e "$re" -- "$f" || grc=$?
     fi
+    case "$grc" in
+      0) printf '%s\n' "$name"; return 0 ;;
+      1) ;;
+      *) return 2 ;;
+    esac
   done
+  return 1
 }
 
 # strict_refuse_autonomous <verb> — autonomous agents may not create issues
@@ -891,14 +944,15 @@ SPLICE_EOF
     # issue. create-fix-issue itself is unchanged for its existing callers.
     #
     # A `## Protected Paths` section in an issue body lets an owner run change
-    # protected paths (`epic.protected_allowlist`). That section is added only
-    # on the founder's release, so the control sits where the issue is defined:
-    #   file-fix            refuses a body with the section. The product repo
-    #                       allows it by prefix (no prompt).
+    # protected paths (`epic.protected_allowlist`), but only once this host
+    # holds an approval record of that section. The record is not written
+    # here: `protected-judge <n>` starts an independent judge that writes it,
+    # and `approve-protected <n> <sha256>` is a person's manual override.
+    #   file-fix            refuses a body with the section, so a body with
+    #                       the section always goes through the command below.
     #   file-fix-protected  takes a body with the section, and only with it.
-    #                       No allow rule may cover it, so a person answers a
-    #                       permission prompt for every run. It is for the
-    #                       founder's release, run by Reeve or by the founder.
+    #                       It runs every check, files the issue and prints
+    #                       PROTECTED_APPROVAL:#<n>:pending.
     # Both read the body with the reader the owner run uses
     # (lib/strict-protected-paths.py), so the two cannot read it differently.
     verb="$cmd"
@@ -971,7 +1025,7 @@ SPLICE_EOF
       pp_out=$(python3 -I "$pp_script" body-check "$body_copy" 2>&1) || pp_rc=$?
       if [ "$pp_rc" -eq 3 ]; then
         echo "ERROR: file-fix refused — body has a '## Protected Paths' section (the section that lets an owner run change protected paths)."
-        echo "       A protected-path unlock is the founder's release: file it with file-fix-protected, which always asks a person."
+        echo "       File a protected-path unlock with file-fix-protected; protected-judge then judges it."
         exit 1
       elif [ "$pp_rc" -eq 4 ]; then
         echo "ERROR: file-fix refused — body has a NUL or another control character (only tab and line ends are allowed)"
@@ -1022,21 +1076,11 @@ SPLICE_EOF
       while IFS= read -r p; do
         [ -n "$p" ] && echo "PROTECTED_PATHS:#${issue_num}:${p}"
       done <<< "$pp_out"
-      # The approval record of this host (fsm/protected_approval.py): the
-      # owner start honours the section only when the record's hash equals
-      # the section it reads. Written from the private copy that was checked
-      # and published, after the issue exists.
-      # The hash comes from the same private copy: the person approved this
-      # body when they answered the prompt for this command.
-      if ! pp_hash=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" hash "$body_copy" 2>&1) \
-          || ! rec_out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" write \
-               "$REPO" "$issue_num" "$body_copy" "$pp_hash" 2>&1); then
-        printf '%s\n' "${rec_out:-$pp_hash}"
-        echo "ERROR: file-fix-protected — issue #${issue_num} exists but its approval record could not be written; run: pipeline-helper.sh protected-status ${issue_num}, then approve-protected ${issue_num} <sha256>"
-        exit 1
-      fi
-      printf '%s\n' "$rec_out" | grep -E '^(APPROVAL_RECORD:|TEST SEAM:)' || true
-      strict_container_note
+      # No approval record here: the owner start honours the section only
+      # with this host's record (fsm/protected_approval.py), and the record is
+      # written by an independent judge (protected-judge) or, as a manual
+      # override, by a person (approve-protected).
+      echo "PROTECTED_APPROVAL:#${issue_num}:pending: run pipeline-helper.sh protected-judge ${issue_num}"
     fi
     if [ "$pin" = 1 ]; then
       if [ -z "$issue_num" ] || ! gh api "repos/${REPO}/issues/${issue_num}/labels" \
@@ -1250,6 +1294,38 @@ for k in ("node_id", "html_url"):
     fi
     printf '%s\n' "$pa_out"
     strict_container_note
+    ;;
+
+  protected-judge)
+    # Starts one fresh, independent judge session (lib/protected-judge.py,
+    # through the FSM agent-session launcher) on the live `## Protected Paths`
+    # section of an issue. Only its exact JUDGE_APPROVE writes this host's
+    # approval record, through the same writer as approve-protected, bound to
+    # the hash of the section the judge saw. A person is not asked; every
+    # verdict goes to ~/.local/state/cfgms/protected-judge.log for review.
+    if [ $# -ne 1 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]; then
+      echo "ERROR: protected-judge refused — needs exactly one issue number"
+      echo "Usage: protected-judge <issue_num>"
+      exit 1
+    fi
+    strict_refuse_autonomous protected-judge || exit 1
+    if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+      echo "ERROR: protected-judge refused — this runs inside a container: an approval record written here never reaches the host. Run it on the host that runs the owner."
+      exit 1
+    fi
+    issue_num="$1"
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    pp_copy=$(mktemp) || { echo "ERROR: protected-judge — cannot make a private copy in the temp dir"; exit 1; }
+    STRICT_BODY_COPY="$pp_copy"
+    trap strict_cleanup_copy EXIT
+    chmod 600 "$pp_copy"
+    if ! gh issue view "$issue_num" --repo "$REPO" --json body -q .body > "$pp_copy"; then
+      echo "ERROR: protected-judge — could not read the body of ${REPO}#${issue_num}"
+      exit 1
+    fi
+    rc=0
+    python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-judge.py" run "$REPO" "$issue_num" "$pp_copy" || rc=$?
+    exit "$rc"
     ;;
 
   # ── Lock maintenance (run from the PO cron) ──────────────────────
@@ -1685,6 +1761,42 @@ PYEOF
     done < <(bash "$0" lease-list)
     echo "LEASE_GC_DONE:${gced} LEASE_GC_SKIPPED:${skipped}"
     exit 0
+    ;;
+
+  secret-check)
+    # secret-check  →  reads text on stdin and checks it against
+    # STRICT_SECRET_RULES (strict_secret_rule_hit). SECRET_RULE:<name> (exit 1)
+    # on a match, SECRET_CLEAN (exit 0) on none, SECRET_CHECK_FAILED:<why>
+    # (exit 2) when it cannot check. Never prints the matched text.
+    [ "${#STRICT_SECRET_RULES[@]}" -gt 0 ] || { echo "SECRET_CHECK_FAILED:no_rules"; exit 2; }
+    sc_copy=$(mktemp) || { echo "SECRET_CHECK_FAILED:mktemp"; exit 2; }
+    STRICT_BODY_COPY="$sc_copy"
+    trap strict_cleanup_copy EXIT
+    chmod 600 "$sc_copy"
+    cat > "$sc_copy" || { echo "SECRET_CHECK_FAILED:read"; exit 2; }
+    sc_rc=0
+    sc_name=$(strict_secret_rule_hit "$sc_copy") || sc_rc=$?
+    case "$sc_rc" in
+      0) echo "SECRET_RULE:${sc_name}"; exit 1 ;;
+      1) echo "SECRET_CLEAN"; exit 0 ;;
+      *) echo "SECRET_CHECK_FAILED:grep"; exit 2 ;;
+    esac
+    ;;
+
+  gh-usage)
+    # gh-usage snapshot | report [--since <N>m|<N>h]  →  scripts/gh_usage.py
+    # (the host usage log, cfgms-tooling #172).
+    case "${1:-}" in
+      snapshot|report) ;;
+      *) echo "Usage: gh-usage snapshot | report [--since <N>m|<N>h]"; exit 2 ;;
+    esac
+    exec python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gh_usage.py" "$@"
+    ;;
+
+  _test-secret-rules)
+    # Hidden test hook (scripts/tests/test-audit-close.py): the rule list as
+    # bash expands it, one rule per line.
+    printf '%s\n' "${STRICT_SECRET_RULES[@]}"
     ;;
 
   *)

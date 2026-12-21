@@ -4,11 +4,15 @@
 # patterns so Claude Code can invoke them without triggering approval prompts.
 set -euo pipefail
 
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop) that doc-scan
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main) that doc-scan
 # diffs against. The ruleset ID below names the base-branch ruleset, which
 # stays the same ruleset when its condition moves to another branch.
 # shellcheck source=lib/base-branch.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" pr-review-helper; fi
 
 usage() {
   cat <<'EOF'

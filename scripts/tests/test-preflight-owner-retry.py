@@ -59,6 +59,22 @@ def _load_preflight():
     return _load("preflight", PREFLIGHT_PATH)
 
 
+def _seed_fresh_depscan_cache(cache):
+    """A develop-dependency-scan.json read a minute ago, every scan job green."""
+    read_at = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() - 60))
+    jobs = [{"workflow": wf, "job": job, "run_id": 1, "head_sha": "a" * 40,
+             "created_at": read_at, "conclusion": "success", "verdict": "green"}
+            for wf, job in (("security-scan.yml", "trivy-scan (scan)"),
+                            ("security-scan.yml", "nancy-scan"),
+                            ("docker-security.yml", "Scan Controller Image"),
+                            ("docker-security.yml", "Scan Steward Image"),
+                            ("dependency-pin-check.yml", "Weekly Dependency CVE Scan"))]
+    cache.mkdir(parents=True, exist_ok=True)
+    (cache / "develop-dependency-scan.json").write_text(json.dumps(
+        {"base": os.environ.get("CFGMS_BASE_BRANCH") or "main",
+         "read_at": read_at, "jobs": jobs, "advisory_red": False, "advisories": []}))
+
+
 MAIN = _load("pf_main_harness", os.path.join(SCRIPT_DIR, "test-preflight-main.py"))
 
 OWNER = [("PREPARE", "gates_ok", "OWNER")]
@@ -1034,8 +1050,17 @@ class BrokenDevelopUnit(unittest.TestCase):
 
 class RetryAndFixMain(unittest.TestCase):
     """main() as the cycle runs it (the stand-ins of test-preflight-main.py)."""
-    setUp = MAIN.PreflightMain.setUp
-    tearDown = MAIN.PreflightMain.tearDown
+    def setUp(self):
+        MAIN.PreflightMain.setUp(self)
+        # The develop dependency scans (cfgms-tooling #165) are read at most
+        # once an hour: a fresh scan cache in PO_CACHE_DIR (set by
+        # PreflightMain.setUp) keeps them out of the #1581 gh call budget
+        # these tests hold main() to, as in a cycle within the hour.
+        _seed_fresh_depscan_cache(Path(os.environ["PO_CACHE_DIR"]))
+
+    def tearDown(self):
+        MAIN.PreflightMain.tearDown(self)
+
     run_main = MAIN.PreflightMain.run_main
     starts = MAIN.PreflightMain.starts
 
@@ -1101,7 +1126,8 @@ class RetryAndFixMain(unittest.TestCase):
         self.assertEqual((rec["action"], rec["reason"], rec["waiting_for_fix"], rec["fix_state"]),
                          ("hold", "waiting_for_fix", 5, "OPEN"))
         self.assertEqual(self.pf.build_summary(out, "x")["counts"]["owner_waiting_for_fix_epics"], 1)
-        self.assertLessEqual(self.pf._GH_CALL_COUNT, 3)
+        # Issue #1581 (3), plus 1 for cve_signal's Dependabot alerts read (cfgms-tooling #193)
+        self.assertLessEqual(self.pf._GH_CALL_COUNT, 4)
         self.world["issues"]["5"]["state"] = "CLOSED"
         (rec,) = self.run_main()["owner_start_recommendations"]
         self.assertEqual((rec["action"], rec["reason"], rec["waited_for_fix"]),
@@ -1129,7 +1155,8 @@ class RetryAndFixMain(unittest.TestCase):
                         out["degraded_reasons"])
 
     def test_a_retry_item_keeps_the_gh_call_budget(self):
-        """Issue #1581: at most 3 gh calls per preflight. The Blocked
+        """Issue #1581: at most 4 gh calls per preflight (3, plus the
+        Dependabot alerts read of cve_signal, cfgms-tooling #193). The Blocked
         epic's body rides in the issue batch and its dependency state in the
         dependency batch, so a retry item adds no call."""
         self.world["epics"] = [{"number": 7, "title": "epic 7"}, {"number": 8, "title": "epic 8"}]
@@ -1145,7 +1172,8 @@ class RetryAndFixMain(unittest.TestCase):
         self.board = [MAIN.item(7, "Blocked", "epic 7"), MAIN.item(8, "Ready", "epic 8")]
         out = self.run_main()
         self.assertEqual(self.starts(out), [(7, "hold", "dependency_open"), (8, "start", "ready")])
-        self.assertLessEqual(self.pf._GH_CALL_COUNT, 3)
+        # Issue #1581 (3), plus 1 for cve_signal's Dependabot alerts read (cfgms-tooling #193)
+        self.assertLessEqual(self.pf._GH_CALL_COUNT, 4)
         self.assertEqual(self.pf._GH_CALL_COUNT, without)
 
     def test_broken_develop_starts_only_the_fix(self):

@@ -47,7 +47,9 @@ You cannot publish anything yourself. The supervisor on the host does it for
 you, one slice at a time. A slice is one reviewable change that is complete
 by itself: it builds, its tests pass, and it can merge alone.
 
-1. Make the change in `/workspace`. Let every helper finish. A helper that
+1. Make the change in `/workspace`. Let every helper finish before you end
+   your turn: a helper that still runs when your turn ends is stopped, and
+   its work that is not committed is lost. A helper that
    works in its own worktree may not start on your branch. Commit your
    work first, name that commit in the brief as the start, and say how the
    result comes back to you (a commit on a named local branch, or a patch

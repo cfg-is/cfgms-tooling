@@ -14,7 +14,7 @@ change /workspace, and let every helper finish, before this command returns.
   --subject    the commit subject, without an issue reference
   --builds-on  an earlier slice this one needs, while that slice is not merged
 
-The base branch is $CFGMS_BASE_BRANCH (develop when unset; the supervisor sets
+The base branch is $CFGMS_BASE_BRANCH (main when unset; the supervisor sets
 it on the owner container). Below, origin/develop stands for origin/<base>.
 
 The command reads from git which origin/develop commit /workspace is built on
@@ -48,6 +48,11 @@ CLAIM_CAP = 64 * 1024
 SUBJECT_MAX_CHARS = 150
 DEFAULT_WAIT_SECS = 900
 WITHDRAW_GRACE_SECS = 10
+#: Seconds between two reads of the answer file while the command waits. A
+#: read is one open and one JSON parse of a small file the supervisor writes
+#: whole (safefs.write_file); the supervisor answers in well under a second,
+#: and the owner's turn goes on only when this command returns.
+ANSWER_POLL_SECS = 0.1
 
 
 def fail(code, text):
@@ -62,9 +67,9 @@ _BASE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*
 
 def base_branch():
     """The run's base branch: CFGMS_BASE_BRANCH (the supervisor sets it on the
-    owner container), else develop. A value that is not a plain branch name
+    owner container), else main. A value that is not a plain branch name
     sends nothing (exit 2)."""
-    v = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+    v = os.environ.get("CFGMS_BASE_BRANCH") or "main"
     if not (1 <= len(v) <= 100 and _BASE_RE.fullmatch(v) and ".." not in v
             and not v.endswith(".lock") and not v.endswith(".") and v != "HEAD"):
         fail(2, "CFGMS_BASE_BRANCH is not a plain branch name. No request was sent.")
@@ -238,7 +243,7 @@ def main(argv=None):
         if code is not None:
             remove(final)
             return code
-        time.sleep(1)
+        time.sleep(ANSWER_POLL_SECS)
     # Withdraw the request: a supervisor that comes back later must not take a
     # snapshot of a workspace that has moved on.
     withdrawn = os.path.join(submit_dir, f".{os.path.basename(final)}-{request_id}.withdrawn")

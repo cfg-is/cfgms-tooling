@@ -24,6 +24,74 @@ Code-health gate: phase 1 also runs `make check-architecture` and
 fails, the summary sets `dispatch_blocked: true` and the PO must escalate
 the broken-develop state via po-act.sh block instead of dispatching new work
 that would inherit the broken base.
+
+develop_dependency_scan: whether the newest completed schedule or
+workflow_dispatch runs of security-scan.yml, docker-security.yml and
+dependency-pin-check.yml on develop are red on an advisory (REST reads only).
+  jobs          one entry per scan job (trivy-scan (scan), nancy-scan, Scan
+                Controller Image, Scan Steward Image, Weekly Dependency CVE
+                Scan): {workflow, job, run_id, head_sha, created_at,
+                conclusion, verdict}; verdict is findings, infrastructure,
+                green or no_run (no run: run_id etc. are null). A run whose
+                conclusion is success makes each of its jobs green without
+                a jobs read; that assumes no job-level continue-on-error in
+                the three workflows
+  advisory_red  true when at least one job's verdict is findings
+  advisories    [{id, package, installed, fixed, severity, categories}], one
+                per distinct (id, package, installed): from open Trivy
+                code-scanning alerts on develop that have an
+                `Installed Version:` line, and from the pkg:golang coordinates
+                in a Nancy findings job's log (categories ["nancy"], at most
+                DEPSCAN_NANCY_MAX_PAIRS)
+  read_at       UTC time (ISO) of the read the key comes from
+  from_cache    true when the key came from the cache file
+Cache: the scans run once a day, so the preflight reads them at most once an
+hour. After a read in which no REST call failed it writes the key to
+develop-dependency-scan.json in cache_dir() (honours $PO_CACHE_DIR), with
+read_at. A cycle reuses that file, with no scan gh call, when it parses and
+read_at is less than 60 minutes ago (a read_at in the future is stale); it
+then rebuilds the degraded_reasons lines of the infrastructure and no_run
+jobs from the cached jobs. A missing, unparsable or stale file leads to a
+fresh read. So orc may see a red scan up to 60 minutes late.
+A job that is red for an infrastructure reason, or has no run, adds a
+degraded_reasons line (workflow file, job, run id); a failed REST read adds a
+line naming the call and never sets advisory_red. The reads stop at
+DEPSCAN_DEADLINE_S; an overrun adds a line and keeps advisory_red false. A
+red scan does not block dispatch. The summary carries {advisory_red,
+red_jobs}; red_jobs lists the jobs with verdict findings.
+
+cve_signal: whether a new CVE signal needs a sweep (one gh call per cycle, the
+open Dependabot alerts of the repo with --paginate --slurp).
+  dependabot_open       count of open Dependabot alerts (null: read failed)
+  dependabot_newest_at  newest alert created_at (null: no alerts or read failed)
+  needs_cve_sweep       true when reasons is not empty
+  reasons               scan_findings:<workflow>:<job>:<run_id> for a
+                        develop_dependency_scan job with verdict findings
+                        whose run_id is not in the marker's handled_scan_runs;
+                        dependabot_new:<newest_at> when the newest alert is
+                        later than the marker's dependabot_seen_at, or the
+                        marker has no seen time and an alert is open
+  summary               "cve_signal: sweep due (<reasons>)" or
+                        "cve_signal: none (dependabot open <N|unknown>)"
+  dependabot_new_alerts the open alerts later than the marker's
+                        dependabot_seen_at (every open alert with no seen
+                        time), from the same read: [{number, created_at,
+                        ecosystem, package, manifest, ghsa, severity,
+                        patched}], sorted by created_at then number, at most
+                        50. The alert data is untrusted: each string field is
+                        null unless it matches its pattern in full
+                        (_DEPENDABOT_FIELD_PATTERNS); an alert whose
+                        created_at does not parse with an offset is left out.
+                        [] when the read failed. /orc reads alert details only
+                        from here, never with an alerts read of its own
+  dependabot_new_truncated  true when alerts past the 50 were dropped
+The marker is .pipeline-scratch/orc/cve-sweep-marker.json under the cfgms
+repo root ({handled_scan_runs: [run ids], dependabot_seen_at: ISO}); the orc
+main session writes it after a sweep and the preflight only reads it, so a
+signal is true once and not on every cycle. A missing or malformed marker
+counts as empty. A failed Dependabot read adds one degraded_reasons line
+`cve signal unreadable: dependabot: <cause>` and gives no reason. A CVE
+signal does not block dispatch. The summary carries the same object.
 """
 
 import importlib.util
@@ -32,8 +100,10 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import sys
+import time
 import unicodedata
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -61,15 +131,74 @@ review_record = importlib.util.module_from_spec(_RR_SPEC)
 _RR_SPEC.loader.exec_module(review_record)
 
 
-def _review_record_counts(pr_num, head):
+def _load_gh_usage():
+    """gh_usage.py (the host gh usage log, cfgms-tooling #172), or None. Loaded
+    only when run as a script, and a missing or broken file never stops the
+    preflight."""
+    try:
+        spec = importlib.util.spec_from_file_location(
+            "gh_usage", os.path.join(os.path.dirname(os.path.abspath(__file__)), "gh_usage.py"))
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
+def _review_record_counts(pr_num, head, body_sha=None):
     """(clean passes, fails) of the review runs the host recorded for this
-    PR and head (review_record.py), or None when they cannot be trusted."""
+    PR and head (review_record.py), and, given a body hash, started with that
+    PR body; or None when they cannot be trusted."""
     if not isinstance(head, str) or not review_record.HEAD_RE.match(head):
         return None
+    if body_sha is not None and not review_record.BODY_RE.match(body_sha):
+        return None
     try:
-        return review_record.count(str(pr_num), head)
+        return review_record.count(str(pr_num), head, body_sha)
     except Exception:  # fail closed: any read or parse error counts nothing
         return None
+
+
+def _body_hash(body):
+    """The body hash of a PR body (review_record.py body_sha256), or "" when
+    it cannot be computed. "" is no body hash: body-changed is "unknown" (a
+    FAIL of the head stands) and the claude_dir and dependency counts cannot
+    be read, so an error fails closed and never stops the preflight."""
+    try:
+        return review_record.body_sha256(body)
+    except Exception:  # fail closed: no body hash
+        return ""
+
+
+def _review_body_changed(pr_num, head, body_sha):
+    """review_record.py body-changed for this PR and head: "yes" when the
+    host's newest review run of the head was started with another PR body,
+    "no" when with this one, "unknown" when there is no such run or the
+    records cannot be trusted. agent-dispatch.sh `_slice_review_is_stale`
+    asks the same question; a caller treats "unknown" as "not changed"."""
+    if (not isinstance(head, str) or not review_record.HEAD_RE.match(head)
+            or not isinstance(body_sha, str) or not review_record.BODY_RE.match(body_sha)):
+        return "unknown"
+    try:
+        return review_record.body_changed(str(pr_num), head, body_sha)
+    except Exception:  # fail closed: any read or parse error is "unknown"
+        return "unknown"
+
+
+def _reviewed_head(pr):
+    """True when the newest review verdict (PASS or FAIL) names the PR's head
+    commit and still stands. A FAIL of the head does not stand once the PR
+    body changed since the host's newest review run of that head: a FAIL
+    that is only about the body is repaired by a body edit, without a new
+    commit. A PASS always stands. The same rule as agent-dispatch.sh
+    `_slice_review_is_stale`."""
+    head = pr.get("head_oid") or ""
+    verdict = pr.get("latest_review_verdict")
+    if not (head and verdict in ("pass", "fail") and pr.get("latest_review_head") == head):
+        return False
+    if verdict == "fail" and _review_body_changed(pr["pr"], head, pr.get("body_sha256")) == "yes":
+        return False
+    return True
 
 REPO = "cfg-is/cfgms"
 
@@ -101,9 +230,18 @@ FILE_CONFLICT_LINE_RE = re.compile(
 #: `files_parsed`).
 SCOPE_PATH_EXTENSIONS = (
     "go", "md", "proto", "sh", "yaml", "yml", "json", "toml", "ts", "tsx",
-    "ps1", "wxs", "py", "mod", "sum", "sql", "txt",
+    "ps1", "wxs", "py", "mod", "sum", "sql", "txt", "js", "mjs", "cjs", "jsx",
 )
-_SCOPE_EXT_ALTERNATION = "|".join(SCOPE_PATH_EXTENSIONS)
+#: Longest first, so the longer of two listed extensions wins (`tsx` over `ts`).
+#: BARE_PATH_RE also carries a right-hand boundary (_SCOPE_EXT_END); together
+#: they stop a bare path being cut at a listed prefix of its real extension.
+_SCOPE_EXT_ALTERNATION = "|".join(sorted(SCOPE_PATH_EXTENSIONS, key=len, reverse=True))
+#: The extension must end the path: no further name character, and no `.`
+#: that starts another extension. Without it, unlisted extensions that start
+#: with a listed one were cut short: `x.jsp` -> `x.js`, `x.js.map` -> `x.js`,
+#: `x.jsonc` -> `x.json`, `x.mdx` -> `x.md`, `x.pyi` -> `x.py`,
+#: `x.sqlite` -> `x.sql`. A sentence-ending `.` is still allowed.
+_SCOPE_EXT_END = r"(?![A-Za-z0-9_-]|\.[A-Za-z0-9])"
 BACKTICK_PATH_RE = re.compile(
     r"`((?:[^`\n]+\.(?:" + _SCOPE_EXT_ALTERNATION + r"))"
     r"|(?:[a-zA-Z0-9_./-]*/)?(?:Makefile|Dockerfile(?:\.[\w-]+)?|\.nancy-ignore))`"
@@ -111,6 +249,7 @@ BACKTICK_PATH_RE = re.compile(
 BARE_PATH_RE = re.compile(
     r"(?:^|[\s(\[])"
     r"([a-zA-Z0-9_./-]+/[a-zA-Z0-9_./-]+\.(?:" + _SCOPE_EXT_ALTERNATION + r"))"
+    + _SCOPE_EXT_END
 )
 #: A path may be written with the line it refers to (`handlers.go:114`, or a
 #: `:114-126` range). Both PATH regexes above end at the extension, so the colon
@@ -292,7 +431,8 @@ def cache_dir():
 CACHE_FILE_NAME = "preflight.json"
 
 # Counter for direct `gh` subprocess invocations made by this module. Tested
-# (Issue #1581) to enforce ≤3 per cycle — the GraphQL-batched design must not
+# (Issue #1581) to enforce ≤3 per cycle, plus 1 for the Dependabot read of
+# cve_signal (cfgms-tooling #193) — the GraphQL-batched design must not
 # regress back to per-issue / per-PR fan-out.
 _GH_CALL_COUNT = 0
 
@@ -526,6 +666,23 @@ DRAFT_PARENT_EPIC_RE = re.compile(r"parent epic[:#\s]*#?(\d+)", re.IGNORECASE)
 # reason is ADR_PUBLISH_HOLD; the summary lists every hold (adr_publish_held).
 ADR_PUBLISH_MARKER_RE = re.compile(r"^[ \t]*<!--\s*adr-publish", re.IGNORECASE | re.MULTILINE)
 ADR_PUBLISH_HOLD = "adr_publish_issue"
+
+# The label of an open flake issue (the FSM validator reruns its tests once,
+# fsm/validator.py flake_tests). Owner starts take flake issues first
+# (compute_owner_start_recommendations), canon 2026-12-20 pipeline speed plan.
+FLAKY_LABEL = "flaky"
+
+
+def has_flaky_label(labels):
+    """True when a GraphQL labels value ({nodes: [{name}]}, or a list of
+    names or {name} dicts) holds FLAKY_LABEL."""
+    if isinstance(labels, dict):
+        labels = labels.get("nodes")
+    for lab in labels or []:
+        name = lab.get("name") if isinstance(lab, dict) else lab
+        if isinstance(name, str) and name.lower() == FLAKY_LABEL:
+            return True
+    return False
 
 
 def adr_publish_hold(body):
@@ -784,7 +941,7 @@ def gh_graphql_pipeline_overview():
 query($branch: String!, $prSearch: String!) {
   repository(owner: "cfg-is", name: "cfgms") {
     issues(first: 100, labels: ["epic"], states: OPEN) {
-      nodes { number title subIssuesSummary { total completed } }
+      nodes { number title subIssuesSummary { total completed } labels(first: 20) { nodes { name } } }
     }
     mergeQueue(branch: $branch) {
       entries(first: 50) {
@@ -1365,7 +1522,7 @@ _BASEBRANCH = None
 
 
 def base_branch():
-    """The cfgms base branch: CFGMS_BASE_BRANCH, default develop, checked by
+    """The cfgms base branch: CFGMS_BASE_BRANCH, default main, checked by
     fsm/basebranch.py (InvalidBaseBranch on a value that is not a plain
     branch name: the cycle stops rather than read another branch). Read at
     each call, from the environment of the run."""
@@ -1941,7 +2098,10 @@ def plain_issue_owner_candidates(ready_parsed, prs, parents, runs, lease_rows, c
                                "hold_reason": "parent_unknown"})
             owner_path.add(n)
             continue
-        candidates.append({"number": n, "title": st.get("title", ""), "kind": "issue"})
+        cand = {"number": n, "title": st.get("title", ""), "kind": "issue"}
+        if st.get("is_flaky"):
+            cand["flaky"] = True
+        candidates.append(cand)
         owner_path.add(n)
     return candidates, owner_path
 
@@ -2130,10 +2290,14 @@ def capacity_free_slots(capacity):
     and acceptance reviewers ask the `review` kind and share it), so this is
     raw_free_slots - review_reserve when the snapshot has both (the same
     rule as `po-act.sh dispatch --epic`, _capacity_owner_ok: 1 slot plus the
-    reserve per owner); else free_slots."""
+    reserve per owner); else free_slots. A snapshot that gives
+    owner_free_slots (the same rule, also held by the gate's launch limit
+    CFGMS_AGENT_LAUNCH_LIMIT, Issue #149) is read first."""
     def num(v):
         return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
     c = capacity or {}
+    if num(c.get("owner_free_slots")) is not None:
+        return c["owner_free_slots"]
     raw, reserve = num(c.get("raw_free_slots")), num(c.get("review_reserve"))
     if raw is not None and reserve is not None:
         return max(0, raw - reserve)
@@ -2144,13 +2308,14 @@ def capacity_hold_detail(capacity):
     """A short text of the numbers the host gate used, for a `resources`
     hold: the binding resource and, when memory binds, the gate's
     memory_detail (mode, live use, warming agents, burst, budget, and the
-    fallback to the strict reservation with its reason). None when the
+    fallback to the strict reservation with its reason), or when CPU binds,
+    its cpu_detail (5-minute load, fresh agents, budget). None when the
     snapshot has no binding."""
     c = capacity or {}
     binding = c.get("binding")
     if not isinstance(binding, str) or not binding:
         return None
-    detail = c.get("memory_detail") if binding == "mem" else None
+    detail = c.get({"mem": "memory_detail", "cpu": "cpu_detail"}.get(binding, ""))
     return f"binding={binding}" + (f" ({detail})" if isinstance(detail, str) and detail else "")
 
 
@@ -2169,7 +2334,9 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
     """One entry for each epic in `epics` (owner_start_candidates: open, no
     sub-issues, no active owner; and the plain Ready issues of
     plain_issue_owner_candidates; and the Ready private drafts of
-    draft_owner_candidates), sorted by number, the drafts last by item ID:
+    draft_owner_candidates), sorted flake issues first (`flaky: true`, the
+    `flaky` label: the entry keeps `flaky`), then by number, the drafts last
+    by item ID, so start slots go to flake fixes before feature work:
     {number, title, kind, item_id, action, reason}. `kind` is "epic" (the
     `epic` label), "issue" (a plain issue: a feature or a bug fix) or
     "draft" (a private draft with the owner-flow marker: `number` is None,
@@ -2300,8 +2467,9 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
         lm = _EPIC_KEY_RE.match(str(lkey or ""))
         if lm and holder and holder != me:
             other_leases[int(lm.group(1))] = (holder, bool(expired))
-    for e in sorted(epics or [], key=lambda e: (e.get("number") is None, e.get("number") or 0,
-                                                e.get("item_id") or "")):
+    # flake fixes first (the `flaky` label), then by number, drafts last
+    for e in sorted(epics or [], key=lambda e: (not e.get("flaky"), e.get("number") is None,
+                                                e.get("number") or 0, e.get("item_id") or "")):
         n = e.get("number")
         draft = e.get("kind") == "draft"
         key = owner_candidate_key(e)
@@ -2311,6 +2479,8 @@ def compute_owner_start_recommendations(epics, pipeline_state, runs, lease_rows,
             status, item_id = by_num.get(n, (None, None))
         rec = {"number": n, "title": e.get("title", ""), "kind": e.get("kind", "epic"),
                "item_id": item_id if not draft else e.get("item_id"), "action": "hold"}
+        if e.get("flaky"):
+            rec["flaky"] = True
         if (file_overlaps or {}).get(key):
             rec["file_overlap_with"] = list(file_overlaps[key])
         if e.get("hold_reason"):
@@ -3219,6 +3389,8 @@ def parse_story(issue):
         # the pipeline's own issues carry `internal` (an outside party cannot
         # set a label): only such a plain issue may get an owner
         "is_internal": "internal" in label_names,
+        # an open flake issue: owners start it before feature work
+        "is_flaky": FLAKY_LABEL in label_names,
         "parse_ok": len(warnings) == 0,
         "parse_warnings": warnings,
         "deps_parsed": deps_parsed,
@@ -3672,6 +3844,81 @@ def validator_image_stale_reasons(pr_summaries, now, head_record=validator_head_
 def validator_develop_record():
     """The last base-branch tip run (prvalidate.py develop.json), or {}."""
     return _validator_json("develop.json")
+
+
+#: The validator's record of known flakes that failed on a run and on its
+#: flake rerun (fsm/validator.py record_flake_repeat).
+FLAKE_REPEATS_FILE = ("flakes", "repeats.jsonl")
+#: Only the last this many bytes of the record are read.
+FLAKE_REPEATS_MAX_BYTES = 256 * 1024
+_FLAKE_TEST_NAME_RE = re.compile(r"Test[A-Z0-9_][A-Za-z0-9_]{0,200}")
+_FLAKE_PKG_RE = re.compile(r"\.|[a-z0-9][A-Za-z0-9_.-]{0,100}(/[A-Za-z0-9_][A-Za-z0-9_.-]{0,100}){0,20}")
+
+
+def flake_quarantine_candidates(path=None, max_bytes=FLAKE_REPEATS_MAX_BYTES):
+    """[{package, test, issues, count, last_at, last_validator}], one per
+    (package, test) in the validator's flake repeat record ({at, validator,
+    tests: [{package, test, issues}]}), sorted: the known flakes
+    that failed twice in a row on a validator, for quarantine. Orc hands each
+    to techlead.
+
+    Read safely: a missing or unreadable file, or one that is not a regular
+    file (a symlink is not followed), gives []. Only the last `max_bytes`
+    are read (a partial first line is dropped). A line that is not JSON, not
+    an object, or has no valid test name and issue numbers is skipped.
+    `count` is the number of records that name the test; `issues` are the
+    issue numbers of its latest record."""
+    p = Path(path) if path else validator_home().joinpath(*FLAKE_REPEATS_FILE)
+    try:
+        fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return []
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            return []
+        start = max(0, st.st_size - max_bytes)
+        os.lseek(fd, start, os.SEEK_SET)
+        data = b""
+        while len(data) < st.st_size - start:
+            chunk = os.read(fd, st.st_size - start - len(data))
+            if not chunk:
+                break
+            data += chunk
+    except OSError:
+        return []
+    finally:
+        os.close(fd)
+    lines = data.decode("utf-8", "replace").splitlines()
+    if start > 0 and lines:
+        lines = lines[1:]
+    seen = {}
+    for ln in lines:
+        try:
+            rec = json.loads(ln)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or not isinstance(rec.get("tests"), list):
+            continue
+        at = rec.get("at") if isinstance(rec.get("at"), str) else ""
+        who = rec.get("validator") if isinstance(rec.get("validator"), str) else ""
+        for t in rec["tests"]:
+            if not isinstance(t, dict):
+                continue
+            test, pkg, issues = t.get("test"), t.get("package"), t.get("issues")
+            if not isinstance(test, str) or not _FLAKE_TEST_NAME_RE.fullmatch(test):
+                continue
+            if not isinstance(pkg, str) or not _FLAKE_PKG_RE.fullmatch(pkg):
+                continue
+            if not isinstance(issues, list) or not issues or not all(
+                    isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in issues):
+                continue
+            e = seen.setdefault((pkg, test), {"package": pkg, "test": test, "issues": [],
+                                              "count": 0, "last_at": "", "last_validator": ""})
+            e["count"] += 1
+            if at >= e["last_at"]:
+                e.update(issues=sorted(set(issues)), last_at=at[:40], last_validator=who[:80])
+    return [seen[k] for k in sorted(seen)]
 
 
 def compute_validate_develop(develop_sha, record, head_recs, capacity, validators,
@@ -4896,7 +5143,7 @@ def _slice_review_rec(pr, in_queue, owner_active=True):
         return rec(r["action"], r["reason"], **more)
 
     closes = ", ".join(f"#{n}" for n in pr.get("closing_issue_numbers") or [])
-    reviewed = bool(head) and verdict in ("pass", "fail") and pr.get("latest_review_head") == head
+    reviewed = _reviewed_head(pr)
     if in_queue or pr.get("auto_merge_enabled"):
         # On its way to a merge.
         where = "in the merge queue" if in_queue else "auto-merge armed"
@@ -4933,6 +5180,8 @@ def _slice_review_rec(pr, in_queue, owner_active=True):
             why = "no acceptance review yet"
         elif verdict not in ("pass", "fail"):
             why = "its review comment has no verdict"
+        elif head and pr.get("latest_review_head") == head:
+            why = "its review FAILED this commit and the PR body changed since that review run"
         else:
             why = "its review is for another commit (or names none)"
         if overall == "green":
@@ -5014,7 +5263,11 @@ def _no_story_review_rec(pr, in_queue):
     manifests): from the Dependabot app (`is_dependabot`), one clean review
     of the head recorded by the host, then the enqueue; from anyone else it
     is product code. Product code: skip, it needs an issue. There is no fix
-    cycle: a FAIL needs a person or a new commit.
+    cycle: a FAIL needs a person, a new commit, or (a FAIL about the body
+    only) a body edit: a FAIL of the head stands only while the PR body is
+    the one the host's newest review run of the head saw (_reviewed_head;
+    for claude_dir and dependency only runs started with the current body
+    count).
     """
     overall = pr["ci_summary"]["overall"]
     ms = (pr.get("merge_state_status") or "").upper()
@@ -5047,7 +5300,7 @@ def _no_story_review_rec(pr, in_queue):
                    f"{why} + checks green + mergeable — run "
                    f"`./.claude/tooling/scripts/po-act.sh enqueue {pr['pr']} --head {head}`", head=head)
 
-    reviewed = bool(head) and verdict in ("pass", "fail") and pr.get("latest_review_head") == head
+    reviewed = _reviewed_head(pr)
     if in_queue or pr.get("auto_merge_enabled"):
         # In the queue or armed, any class. Only a review of THIS head, or a
         # release of it, lets it ride: a push after the pipeline armed it (a new
@@ -5087,17 +5340,18 @@ def _no_story_review_rec(pr, in_queue):
     if cls in (no_story_class.CLAUDE_DIR, no_story_class.DEPENDENCY):
         # claude_dir: two clean reviews of this head from two review runs;
         # dependency: one. As the host recorded them; a comment on the PR does
-        # not count. A person's release is not this class's way.
+        # not count. A person's release is not this class's way. Only runs
+        # started with the current PR body count, as in review-pr and enqueue.
         need = 2 if cls == no_story_class.CLAUDE_DIR else 1
         n_clean = "two clean reviews" if need == 2 else "one clean review"
-        counts = _review_record_counts(pr["pr"], head)
+        counts = _review_record_counts(pr["pr"], head, pr.get("body_sha256"))
         if counts is None:
             return rec("skip", f"class {cls}, but the host's review records cannot be read or trusted "
                                "(review_record.py, CFGMS_REVIEW_RECORD_DIR): fix the folder's owner or mode")
         passes, fails = counts
         if fails:
-            return rec("skip", f"class {cls}: a review FAILED this commit ({head[:7]}) — it needs a new "
-                               "commit by its author (it gets new reviews)")
+            return rec("skip", f"class {cls}: a review FAILED this commit ({head[:7]}) with this PR body — "
+                               "it needs a new commit by its author or a body edit (it gets new reviews)")
         if passes < need:
             why = (f"class {cls} needs {n_clean} of this commit"
                    f"{' from two review runs' if need == 2 else ' from a recorded review run'} "
@@ -5132,6 +5386,8 @@ def _no_story_review_rec(pr, in_queue):
             why = "no acceptance review yet"
         elif verdict not in ("pass", "fail"):
             why = "its review comment has no verdict"
+        elif head and pr.get("latest_review_head") == head:
+            why = "its review FAILED this commit and the PR body changed since that review run"
         else:
             why = "its review is for another commit (or names none)"
         if overall == "green":
@@ -5477,6 +5733,10 @@ def _build_pr_summaries(prs):
             "latest_review_verdict": review_verdict_val,
             "latest_review_comment_date": review_comment_date,
             "latest_review_head": review_head,
+            # The body hash of the PR body (review_record.py body_sha256): a
+            # FAIL of the head stands only while the body is the one the
+            # host's newest review run of the head saw (_reviewed_head).
+            "body_sha256": _body_hash(body),
             "latest_review_landing_verdict": review_landing_verdict,
             "closing_issue_numbers": [n for n in pr.get("closing_issue_numbers", []) if isinstance(n, int)],
             # Queue removals after the latest verdict comment. For a slice:
@@ -5518,6 +5778,671 @@ def _build_pr_summaries(prs):
     return summaries
 
 
+# --- develop dependency scans (cfgms-tooling #165) ---------------------------
+#
+# Each scan job of the scheduled dependency scans on develop: the workflow
+# file, the job display name the REST jobs API returns, its kind, the one step
+# that fails on findings, and the code-scanning category its SARIF upload
+# uses (None: Nancy uploads no SARIF). The `trivy-scan (schedule)` gate job is
+# not here: it fails whenever the scan job fails, and on a secret-scan failure.
+DEPENDENCY_SCAN_JOBS = (
+    ("security-scan.yml", "trivy-scan (scan)", "trivy_fs", "Fail on security findings",
+     "trivy-vulnerabilities"),
+    ("security-scan.yml", "nancy-scan", "nancy", "Run Nancy Scan", None),
+    ("docker-security.yml", "Scan Controller Image", "trivy_image", "Run Trivy vulnerability scanner",
+     "container-controller"),
+    ("docker-security.yml", "Scan Steward Image", "trivy_image", "Run Trivy vulnerability scanner",
+     "container-steward"),
+    ("dependency-pin-check.yml", "Weekly Dependency CVE Scan", "nancy",
+     "Scan dependency graph for known vulnerabilities", None),
+)
+_DEPSCAN_BY_JOB = {job: (kind, step) for _wf, job, kind, step, _cat in DEPENDENCY_SCAN_JOBS}
+DEPSCAN_RUN_EVENTS = ("schedule", "workflow_dispatch")
+DEPSCAN_ALERT_MAX_PAGES = 10
+DEPSCAN_NANCY_MAX_PAIRS = 200
+# Wall-clock budget of all dependency-scan reads of one preflight. A read
+# that would start after it is skipped (each gh call has its own 60 s timeout).
+DEPSCAN_DEADLINE_S = 120
+_DEPSCAN_FIELD_MAX = 200
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+# A Trivy log line at FATAL level: the runner's timestamp (optional), Trivy's
+# own timestamp, then the level field.
+_TRIVY_FATAL_RE = re.compile(
+    r"^(?:\d{4}-\d\d-\d\dT[\d:.]+Z\s+)?\d{4}-\d\d-\d\dT[\d:.]+(?:Z|[+-]\d\d:?\d\d)\s+FATAL\b",
+    re.MULTILINE)
+# Nancy's summary row (Nancy v2.1.1 prints it on every completed scan).
+_NANCY_VULN_ROW_RE = re.compile(
+    r"^(?:\S+\s+)?┃\s*Vulnerable Dependencies\s*┃\s*(\d+)\s*┃", re.MULTILINE)
+# A vulnerable package: Nancy v2.1.1 (auditlogtextformatter.go
+# logVulnerablePackage) prints the coordinate alone on its line, in bold red,
+# then a line `N known vulnerabilities affecting installed version `. With
+# the escape sequences gone, the line is the runner's timestamp (optional)
+# and the bare coordinate; a table row (`┃ …`) that quotes a coordinate, such
+# as a vulnerability title, does not match (nancy_log_advisories).
+_RUNNER_TS_RE = re.compile(r"^\d{4}-\d\d-\d\dT[\d:.]+Z\s?")
+_NANCY_COORD_RE = re.compile(r"^\s*pkg:golang/([A-Za-z0-9._~+\-/]+)@([A-Za-z0-9._+\-]+)\s*$")
+_NANCY_KNOWN_VULNS_RE = re.compile(r"^\s*\d+ known vulnerabilities affecting installed version\s*$")
+
+
+def _strip_ansi(text):
+    return _ANSI_RE.sub("", text or "")
+
+
+def _depscan_failed_steps(job):
+    """Steps whose conclusion is a failure. A step that ran with
+    continue-on-error reports conclusion `success` (its outcome is the
+    failure), so it is not counted here."""
+    return [s.get("name") for s in (job.get("steps") or [])
+            if isinstance(s, dict) and s.get("conclusion") in ("failure", "cancelled", "timed_out")]
+
+
+def dependency_scan_needs_log(job_name, job):
+    """True when classify_dependency_scan_job needs the job's log to decide:
+    a scan job that failed on exactly its findings step."""
+    kind, step = _DEPSCAN_BY_JOB.get(job_name, (None, None))
+    if kind is None or not isinstance(job, dict):
+        return False
+    return job.get("conclusion") == "failure" and _depscan_failed_steps(job) == [step]
+
+
+def classify_dependency_scan_job(job_name, job, log_text=None):
+    """One verdict for one scan job: `findings`, `infrastructure`, `green` or
+    `no_run`. Pure: reads the REST job object and, for a job that failed on
+    its findings step, the job log (None: not read, or the read failed — then
+    the job is infrastructure, never findings).
+
+    findings only when the job failed on its findings step and nothing else:
+      trivy_fs     `Fail on security findings` is the only failed step and
+                   the log has no line at FATAL level (`Run Trivy Scan` runs
+                   Trivy a second time inside an `if`, so a Trivy error there
+                   also ends in `Fail on security findings`);
+      trivy_image  `Run Trivy vulnerability scanner` is the only failed step
+                   and the log has no line at FATAL level;
+      nancy        the scan step is the only failed step and the log has the
+                   summary row `Vulnerable Dependencies ┃ N ┃` with N > 0.
+    Any other failure, and a cancelled, timed_out or startup_failure job, is
+    infrastructure. A skipped or absent job is no_run.
+    """
+    if job_name not in _DEPSCAN_BY_JOB:
+        raise ValueError(f"not a dependency scan job: {job_name!r}")
+    if not isinstance(job, dict):
+        return "no_run"
+    conclusion = job.get("conclusion")
+    if conclusion == "skipped":
+        return "no_run"
+    if conclusion == "success":
+        return "green"
+    if conclusion != "failure":
+        return "infrastructure"
+    kind, step = _DEPSCAN_BY_JOB[job_name]
+    if _depscan_failed_steps(job) != [step]:
+        return "infrastructure"
+    if log_text is None:
+        return "infrastructure"
+    text = _strip_ansi(log_text)
+    if kind in ("trivy_fs", "trivy_image"):
+        return "infrastructure" if _TRIVY_FATAL_RE.search(text) else "findings"
+    counts = [int(n) for n in _NANCY_VULN_ROW_RE.findall(text)]
+    return "findings" if counts and max(counts) > 0 else "infrastructure"
+
+
+def _depscan_field(value):
+    """A short single-line text field from scanner output, or None."""
+    if value is None:
+        return None
+    value = "".join(ch for ch in str(value) if ch.isprintable()).strip()
+    return value[:_DEPSCAN_FIELD_MAX] or None
+
+
+def nancy_log_advisories(log_text):
+    """`(module, version)` pairs, in log order and without repeats, from
+    Nancy v2.1.1's vulnerable package lines: a line that is only
+    `pkg:golang/<module>@<version>` (after the escape sequences and the
+    runner's timestamp) and is followed by the line `N known
+    vulnerabilities affecting installed version`. Nancy also prints bare
+    coordinate lines for non-vulnerable packages (logPackage) and for
+    packages it cannot scan (logInvalidSemVerWarning), without that line,
+    so a coordinate without it is not an advisory."""
+    lines = [_RUNNER_TS_RE.sub("", ln) for ln in _strip_ansi(log_text).splitlines()]
+    pairs = []
+    for i, line in enumerate(lines[:-1]):
+        m = _NANCY_COORD_RE.match(line)
+        if m and _NANCY_KNOWN_VULNS_RE.match(lines[i + 1]):
+            pairs.append((_depscan_field(m.group(1)), _depscan_field(m.group(2))))
+    return list(dict.fromkeys(pairs))
+
+
+def trivy_alert_advisory(alert):
+    """`{id, package, installed, fixed, severity}` from an open Trivy
+    code-scanning alert, or None when its message has no `Installed Version:`
+    line (a misconfiguration or secret finding: its text is left out)."""
+    inst = (alert or {}).get("most_recent_instance") or {}
+    text = ((inst.get("message") or {}).get("text")) or ""
+    fields = {}
+    for line in text.splitlines():
+        line = line.strip()
+        for label, key in (("Package:", "package"), ("Installed Version:", "installed"),
+                           ("Severity:", "severity"), ("Fixed Version:", "fixed")):
+            if line.startswith(label) and key not in fields:
+                fields[key] = line[len(label):]
+        if line.startswith("Vulnerability ") and "id" not in fields:
+            fields["id"] = line[len("Vulnerability "):]
+    if "installed" not in fields:
+        return None
+    return {k: _depscan_field(fields.get(k)) for k in ("id", "package", "installed", "fixed", "severity")}
+
+
+_DEPSCAN_FAILED = object()
+
+
+def _depscan_now():
+    return time.monotonic()
+
+
+class _DepscanReader:
+    """The REST reads of one dependency-scan pass: each failed read adds a
+    degraded_reasons line that names the call; a read that would start after
+    the deadline is skipped and marks the pass `overran`."""
+
+    def __init__(self, degraded_reasons):
+        self.reasons = degraded_reasons
+        self.deadline = _depscan_now() + DEPSCAN_DEADLINE_S
+        self.overran = False
+        # True once a REST read failed or gave an answer of the wrong shape:
+        # such a pass is not written to the cache file.
+        self.failed = False
+        # Lines that are not read failures; a reused cache file repeats them.
+        self.notes = []
+
+    def fail(self, line):
+        self.reasons.append(line)
+        self.failed = True
+
+    def note(self, line):
+        self.reasons.append(line)
+        self.notes.append(line)
+
+    def get(self, path, *extra):
+        """The read's answer, or _DEPSCAN_FAILED."""
+        if _depscan_now() > self.deadline:
+            if not self.overran:
+                self.reasons.append(
+                    f"develop dependency scan: over its {DEPSCAN_DEADLINE_S} s budget; "
+                    "remaining reads skipped, advisory_red forced false")
+            self.overran = True
+            self.failed = True
+            return _DEPSCAN_FAILED
+        try:
+            return gh("api", *extra, path)
+        except Exception as e:  # noqa: BLE001 — a failed read must never break the preflight
+            self.fail(f"develop dependency scan: gh api {path} failed: {str(e)[:300]}")
+            return _DEPSCAN_FAILED
+
+    def newest_run(self, workflow):
+        """The newest completed schedule or workflow_dispatch run of
+        `workflow` on the base branch (base_branch()); None when there is
+        none; _DEPSCAN_FAILED when the read failed."""
+        base = base_branch()
+        path = (f"repos/{REPO}/actions/workflows/{workflow}/runs"
+                f"?branch={base}&status=completed&per_page=20")
+        data = self.get(path)
+        if data is _DEPSCAN_FAILED:
+            return _DEPSCAN_FAILED
+        if not isinstance(data, dict) or not isinstance(data.get("workflow_runs"), list):
+            self.fail(f"develop dependency scan: gh api {path} gave no run list")
+            return _DEPSCAN_FAILED
+        runs = [r for r in data["workflow_runs"]
+                if isinstance(r, dict) and r.get("event") in DEPSCAN_RUN_EVENTS
+                and r.get("head_branch", base) == base
+                and r.get("status", "completed") == "completed" and r.get("id")]
+        if not runs:
+            return None
+        return max(runs, key=lambda r: str(r.get("created_at") or ""))
+
+    def jobs(self, run_id):
+        """{job name: job} of a run, or None when the read failed."""
+        path = f"repos/{REPO}/actions/runs/{run_id}/jobs?per_page=100"
+        data = self.get(path)
+        if isinstance(data, dict) and isinstance(data.get("jobs"), list):
+            return {j.get("name"): j for j in data["jobs"] if isinstance(j, dict)}
+        if data is not _DEPSCAN_FAILED:
+            self.fail(f"develop dependency scan: gh api {path} gave no job list")
+        return None
+
+    def job_log(self, job_id):
+        """A job's log text, or None when the read failed. gh refuses a log
+        with terminal escape sequences unless --allow-escape-sequences is
+        passed; a gh too old to know that flag does not filter, so it is
+        retried without it."""
+        path = f"repos/{REPO}/actions/jobs/{job_id}/logs"
+        mark, failed = len(self.reasons), self.failed
+        text = self.get(path, "--allow-escape-sequences")
+        if text is _DEPSCAN_FAILED and len(self.reasons) > mark and "unknown flag" in self.reasons[-1]:
+            del self.reasons[mark:]
+            self.failed = failed
+            text = self.get(path)
+        if text is _DEPSCAN_FAILED:
+            return None
+        if not isinstance(text, str) or not text:
+            # gh parses a log that happens to be JSON; such a log is not a scan log.
+            self.fail(f"develop dependency scan: gh api {path} gave no log text")
+            return None
+        return text
+
+    def alert_advisories(self):
+        """Advisories from every page of open Trivy alerts on the base
+        branch (base_branch()), keyed by (id, package, installed), each with
+        the categories that hold it; None when a page could not be read."""
+        base = base_branch()
+        by_key = {}
+        for page in range(1, DEPSCAN_ALERT_MAX_PAGES + 1):
+            path = (f"repos/{REPO}/code-scanning/alerts?ref=refs/heads/{base}&state=open"
+                    f"&tool_name=Trivy&per_page=100&page={page}")
+            data = self.get(path)
+            if data is None:  # empty body: no alerts
+                break
+            if not isinstance(data, list):
+                if data is not _DEPSCAN_FAILED:
+                    self.fail(f"develop dependency scan: gh api {path} gave no alert list")
+                return None
+            for alert in data:
+                adv = trivy_alert_advisory(alert) if isinstance(alert, dict) else None
+                if adv is None:
+                    continue
+                key = (adv["id"], adv["package"], adv["installed"])
+                entry = by_key.setdefault(key, dict(adv, categories=[]))
+                cat = _depscan_field(((alert.get("most_recent_instance") or {}).get("category")))
+                if cat and cat not in entry["categories"]:
+                    entry["categories"].append(cat)
+            if len(data) < 100:
+                break
+        else:
+            self.note(
+                f"develop dependency scan: more than {DEPSCAN_ALERT_MAX_PAGES} pages of Trivy alerts; "
+                "advisories list is incomplete")
+        for entry in by_key.values():
+            entry["categories"].sort()
+        return by_key
+
+
+def _depscan_job_line(entry, detail):
+    """The degraded_reasons line of a job with verdict infrastructure or no_run."""
+    return (f"develop dependency scan: {entry['workflow']} job '{entry['job']}' run "
+            f"{entry['run_id'] if entry['run_id'] is not None else 'none'}: "
+            f"{entry['verdict']} ({detail})")
+
+
+def develop_dependency_scan(degraded_reasons, state=None):
+    """The `develop_dependency_scan` key: whether the newest scheduled
+    dependency scans of develop are red on an advisory, and which advisories.
+    Never raises; every failed REST read adds a degraded_reasons line and
+    never sets advisory_red.
+
+    `state`, when given, receives what the cache file needs: `failed` (a REST
+    read failed, was skipped or gave the wrong shape), `details` (the detail
+    of each job's degraded_reasons line, in `jobs` order) and `notes` (the
+    other lines of the pass, which are not read failures)."""
+    rd = _DepscanReader(degraded_reasons)
+    jobs_out = []
+    nancy_pairs = []
+    by_workflow = {}
+    for workflow, job_name, _kind, _step, _cat in DEPENDENCY_SCAN_JOBS:
+        by_workflow.setdefault(workflow, []).append(job_name)
+    for workflow, names in by_workflow.items():
+        run = rd.newest_run(workflow)
+        jobs = None
+        if isinstance(run, dict) and run.get("conclusion") == "success":
+            # A successful run has no failed job: every scan job is green
+            # without a jobs read (the call budget of a green develop is the
+            # run lists plus one alerts page). A scan job skipped inside a
+            # successful run reads as green here.
+            jobs = {name: {"conclusion": "success"} for name in names}
+        elif isinstance(run, dict):
+            jobs = rd.jobs(run["id"])
+        for job_name in names:
+            entry = {"workflow": workflow, "job": job_name, "run_id": None, "head_sha": None,
+                     "created_at": None, "conclusion": None, "verdict": "no_run"}
+            if run is None:
+                entry["detail"] = "no completed schedule or workflow_dispatch run on develop"
+            elif run is _DEPSCAN_FAILED or jobs is None:
+                # The run or its jobs could not be read: unknown, so
+                # infrastructure (the failed read has its own line too).
+                entry["verdict"] = "infrastructure"
+                entry["detail"] = "run or jobs not read"
+            else:
+                entry.update(run_id=run.get("id"), head_sha=run.get("head_sha"),
+                             created_at=run.get("created_at"))
+                job = jobs.get(job_name)
+                entry["conclusion"] = (job or {}).get("conclusion")
+                log_text = None
+                if dependency_scan_needs_log(job_name, job) and job.get("id"):
+                    log_text = rd.job_log(job["id"])
+                entry["verdict"] = classify_dependency_scan_job(job_name, job, log_text)
+                if entry["verdict"] == "findings" and _DEPSCAN_BY_JOB[job_name][0] == "nancy":
+                    nancy_pairs.extend(nancy_log_advisories(log_text))
+                entry["detail"] = ("job absent or skipped" if entry["verdict"] == "no_run"
+                                   else f"conclusion {entry['conclusion']}")
+            jobs_out.append(entry)
+
+    # A failed alerts read adds its own degraded_reasons line and leaves the
+    # Trivy advisories empty; a Trivy job's findings verdict stands.
+    advisories = rd.alert_advisories()
+    details = []
+    for entry in jobs_out:
+        detail = entry.pop("detail", "")
+        details.append(detail)
+        if entry["verdict"] in ("infrastructure", "no_run"):
+            degraded_reasons.append(_depscan_job_line(entry, detail))
+
+    advisories = advisories or {}
+    unique_pairs = list(dict.fromkeys(nancy_pairs))
+    if len(unique_pairs) > DEPSCAN_NANCY_MAX_PAIRS:
+        rd.note(f"develop dependency scan: {len(unique_pairs)} Nancy advisories, list cut to "
+                f"{DEPSCAN_NANCY_MAX_PAIRS}")
+        unique_pairs = unique_pairs[:DEPSCAN_NANCY_MAX_PAIRS]
+    for module, version in unique_pairs:
+        advisories.setdefault((None, module, version), {
+            "id": None, "package": module, "installed": version, "fixed": None,
+            "severity": None, "categories": ["nancy"]})
+    if state is not None:
+        state.update(failed=rd.failed, details=details, notes=list(rd.notes))
+    return {
+        "jobs": jobs_out,
+        "advisory_red": (not rd.overran) and any(e["verdict"] == "findings" for e in jobs_out),
+        "advisories": list(advisories.values()),
+    }
+
+
+# The cache of the scan reads (founder decision A, 2026-12-16): the scans run
+# once a day, so the preflight reads them at most once an hour and orc may see
+# a red scan up to 60 minutes late.
+DEPSCAN_CACHE_FILE_NAME = "develop-dependency-scan.json"
+DEPSCAN_CACHE_MAX_AGE_S = 3600
+_DEPSCAN_TIME_FMT = "%Y-%m-%dT%H:%M:%SZ"
+
+
+def _depscan_utcnow():
+    return datetime.now(timezone.utc)
+
+
+def _depscan_cache_path():
+    return cache_dir() / DEPSCAN_CACHE_FILE_NAME
+
+
+def _depscan_read_cache(base):
+    """The cached pass `{key, details, notes}` when the cache file parses, was
+    written for the base branch `base` (a file with no or another `base` is
+    stale: it holds another branch's scans) and its `read_at` is less than
+    DEPSCAN_CACHE_MAX_AGE_S ago (a `read_at` in the future is stale); else
+    None (a missing, unparsable or stale file)."""
+    try:
+        data = json.loads(_depscan_cache_path().read_text(encoding="utf-8"))
+        read_at = datetime.strptime(data["read_at"], _DEPSCAN_TIME_FMT).replace(tzinfo=timezone.utc)
+    except (OSError, ValueError, TypeError, KeyError, IndexError, AttributeError):
+        return None
+    if data.get("base") != base:
+        return None
+    age = (_depscan_utcnow() - read_at).total_seconds()
+    if not 0 <= age < DEPSCAN_CACHE_MAX_AGE_S:
+        return None
+    jobs, advisories = data.get("jobs"), data.get("advisories")
+    if (not isinstance(jobs, list) or not isinstance(advisories, list)
+            or not isinstance(data.get("advisory_red"), bool)
+            or not all(isinstance(j, dict) and {"workflow", "job", "run_id", "verdict"} <= set(j)
+                       for j in jobs)):
+        return None
+    details = data.get("job_details")
+    if not isinstance(details, list) or len(details) != len(jobs):
+        details = ["cached"] * len(jobs)
+    notes = [n for n in (data.get("notes") or []) if isinstance(n, str)]
+    key = {"jobs": jobs, "advisory_red": data["advisory_red"], "advisories": advisories,
+           "read_at": data["read_at"]}
+    return {"key": key, "details": [str(d) for d in details], "notes": notes}
+
+
+def _depscan_write_cache(key, details, notes, degraded_reasons, base):
+    """Write one pass, read on the base branch `base`, to the cache file
+    (atomic replace). A failed write adds a degraded_reasons line."""
+    path = _depscan_cache_path()
+    data = {"base": base,
+            "read_at": key["read_at"], "jobs": key["jobs"], "advisory_red": key["advisory_red"],
+            "advisories": key["advisories"], "job_details": details, "notes": notes}
+    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        tmp.write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
+        os.replace(tmp, path)
+    except (OSError, TypeError, ValueError) as e:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+        degraded_reasons.append(f"develop dependency scan: cache file not written: {str(e)[:200]}")
+
+
+def apply_develop_dependency_scan(out, degraded_reasons):
+    """Set out["develop_dependency_scan"]; never raises.
+
+    A fresh cache file is reused with no scan gh call; the degraded_reasons
+    lines of its infrastructure and no_run jobs are rebuilt from it. Otherwise
+    the scans are read, and the pass is written to the cache file only when no
+    REST read failed."""
+    try:
+        base = base_branch()
+        cached = _depscan_read_cache(base)
+        if cached is not None:
+            key = dict(cached["key"], from_cache=True)
+            degraded_reasons.extend(cached["notes"])
+            for entry, detail in zip(key["jobs"], cached["details"]):
+                if entry.get("verdict") in ("infrastructure", "no_run"):
+                    degraded_reasons.append(_depscan_job_line(entry, detail))
+            out["develop_dependency_scan"] = key
+            return
+        read_at = _depscan_utcnow().strftime(_DEPSCAN_TIME_FMT)
+        state = {}
+        key = develop_dependency_scan(degraded_reasons, state)
+        key.update(read_at=read_at, from_cache=False)
+        out["develop_dependency_scan"] = key
+        if state.get("failed") is False:
+            _depscan_write_cache(key, state["details"], state["notes"], degraded_reasons, base)
+    except Exception as e:  # noqa: BLE001 — the preflight must still finish
+        degraded_reasons.append(f"develop dependency scan failed: {str(e)[:300]}")
+        out["develop_dependency_scan"] = {"jobs": [], "advisory_red": False, "advisories": [],
+                                          "read_at": None, "from_cache": False}
+
+
+# The once-per-signal marker (cfgms-tooling #193): the orc main session writes
+# it after a CVE sweep; the preflight only reads it. Under the same cfgms repo
+# root code_health_check uses.
+CVE_SWEEP_MARKER_PATH = (Path(__file__).resolve().parents[3] / ".pipeline-scratch" / "orc"
+                         / "cve-sweep-marker.json")
+
+
+def _cve_sweep_marker(marker_path):
+    """(handled_scan_runs set, dependabot_seen_at datetime or None) from the
+    marker. A missing marker, one that is not valid JSON, or one whose fields
+    have the wrong type counts as empty."""
+    empty = (set(), None)
+    try:
+        with open(marker_path, encoding="utf-8") as f:
+            data = json.load(f)
+    except (OSError, ValueError):
+        return empty
+    if not isinstance(data, dict):
+        return empty
+    handled = data.get("handled_scan_runs")
+    if handled is None:  # a null field counts as missing, not as a bad marker
+        handled = []
+    if not isinstance(handled, list) or not all(
+            isinstance(r, int) and not isinstance(r, bool) for r in handled):
+        return empty
+    seen_raw = data.get("dependabot_seen_at")
+    seen = None
+    if seen_raw is not None:
+        seen = _parse_iso8601(seen_raw) if isinstance(seen_raw, str) else None
+        if seen is None or seen.tzinfo is None:
+            return empty
+    return set(handled), seen
+
+
+# The fields of a listed Dependabot alert (tooling #201). The alert data is
+# untrusted: a string field is kept only when it matches its pattern in full.
+_DEPENDABOT_FIELD_PATTERNS = {
+    "package": re.compile(r"[A-Za-z0-9@][A-Za-z0-9._/@+-]{0,199}"),
+    "ecosystem": re.compile(r"[a-z0-9_-]{1,32}"),
+    "manifest": re.compile(r"[A-Za-z0-9._/-]{1,200}"),
+    "ghsa": re.compile(r"GHSA(-[23456789cfghjmpqrvwx]{4}){3}"),
+    "severity": re.compile(r"low|medium|high|critical"),
+    "patched": re.compile(r"[A-Za-z0-9.+_-]{1,64}"),
+}
+DEPENDABOT_NEW_ALERTS_MAX = 50
+# created_at as GitHub writes it. fromisoformat alone accepts any separator
+# character and fractions of any length, so the raw string is checked first.
+_DEPENDABOT_TIME_RE = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,9})?(Z|[+-][0-9]{2}:[0-9]{2})")
+
+
+def _alert_time(raw):
+    """The aware datetime of an alert's created_at, or None when it is not a
+    string in the plain ISO form above or has no offset."""
+    if not isinstance(raw, str) or not _DEPENDABOT_TIME_RE.fullmatch(raw):
+        return None
+    dt = _parse_iso8601(raw)
+    return dt if dt is not None and dt.tzinfo is not None else None
+
+
+def _dig(obj, *keys):
+    """obj[k1][k2]... or None when a level is missing or not an object."""
+    for k in keys:
+        if not isinstance(obj, dict):
+            return None
+        obj = obj.get(k)
+    return obj
+
+
+def _checked_field(name, value):
+    """value when it is a string that matches the field's pattern in full, else None."""
+    if isinstance(value, str) and _DEPENDABOT_FIELD_PATTERNS[name].fullmatch(value):
+        return value
+    return None
+
+
+def _dependabot_alert_entry(alert):
+    """One dependabot_new_alerts entry from a REST alert, every field checked."""
+    number = alert.get("number")
+    return {
+        "number": number if isinstance(number, int) and not isinstance(number, bool) else None,
+        "created_at": alert.get("created_at"),
+        "ecosystem": _checked_field("ecosystem", _dig(alert, "dependency", "package", "ecosystem")),
+        "package": _checked_field("package", _dig(alert, "dependency", "package", "name")),
+        "manifest": _checked_field("manifest", _dig(alert, "dependency", "manifest_path")),
+        "ghsa": _checked_field("ghsa", _dig(alert, "security_advisory", "ghsa_id")),
+        "severity": _checked_field("severity", _dig(alert, "security_advisory", "severity")),
+        "patched": _checked_field("patched", _dig(alert, "security_vulnerability",
+                                                  "first_patched_version", "identifier")),
+    }
+
+
+def _dependabot_new_alerts(alerts, seen):
+    """(entries, truncated): the alerts later than `seen` (every alert when
+    seen is None), sorted by created_at then number, at most
+    DEPENDABOT_NEW_ALERTS_MAX. An alert whose created_at is not a plain ISO
+    time with an offset is not listed, and it never counts as the newest
+    alert either, so it raises no dependabot_new reason."""
+    new = []
+    for a in alerts:
+        dt = _alert_time(a.get("created_at"))
+        if dt is None:
+            continue
+        if seen is None or dt > seen:
+            entry = _dependabot_alert_entry(a)
+            new.append((dt, entry["number"] if entry["number"] is not None else -1, entry))
+    new.sort(key=lambda t: (t[0], t[1]))
+    entries = [e for _dt, _n, e in new]
+    return entries[:DEPENDABOT_NEW_ALERTS_MAX], len(entries) > DEPENDABOT_NEW_ALERTS_MAX
+
+
+def _dependabot_open_alerts():
+    """(count, newest created_at string or None, alerts) of the open
+    Dependabot alerts of REPO: one gh() call; gh follows the pages and --slurp
+    gives one JSON array of pages. Raises RuntimeError on output of the wrong
+    shape."""
+    pages = gh("api", "--paginate", "--slurp",
+               f"repos/{REPO}/dependabot/alerts?state=open&per_page=100")
+    if not isinstance(pages, list) or not all(isinstance(p, list) for p in pages):
+        raise RuntimeError(f"output is not a JSON list of pages: {type(pages).__name__}")
+    alerts = [a for page in pages for a in page]
+    if not all(isinstance(a, dict) for a in alerts):
+        raise RuntimeError("an alert is not a JSON object")
+    newest_at, newest_dt = None, None
+    for a in alerts:
+        dt = _alert_time(a.get("created_at"))
+        if dt is not None and (newest_dt is None or dt > newest_dt):
+            newest_at, newest_dt = a.get("created_at"), dt
+    return len(alerts), newest_at, alerts
+
+
+def cve_signal_status(dependency_scan, degraded_reasons, marker_path=None):
+    """The `cve_signal` key: whether a new CVE signal needs a sweep.
+
+    `dependency_scan` is the develop_dependency_scan key (possibly None). A
+    reason is a #165 job with verdict findings whose run_id is not in the
+    marker's handled_scan_runs, or a newest open Dependabot alert later than
+    the marker's dependabot_seen_at (or no seen time and an alert open).
+    Never raises: a failed Dependabot read adds one degraded_reasons line and
+    gives no reason."""
+    marker = CVE_SWEEP_MARKER_PATH if marker_path is None else marker_path
+    handled, seen = _cve_sweep_marker(marker)
+    reasons = []
+    jobs = (dependency_scan or {}).get("jobs") if isinstance(dependency_scan, dict) else None
+    for job in jobs if isinstance(jobs, list) else []:
+        if (isinstance(job, dict) and job.get("verdict") == "findings"
+                and job.get("run_id") not in handled):
+            reasons.append(f"scan_findings:{job.get('workflow')}:{job.get('job')}:{job.get('run_id')}")
+
+    open_count, newest_at, alerts = None, None, []
+    try:
+        open_count, newest_at, alerts = _dependabot_open_alerts()
+    except (RuntimeError, subprocess.TimeoutExpired, OSError) as e:
+        # gh()'s RuntimeError starts with the command (about 100 characters
+        # for this URL); keep the text after "): ", the stderr, so the cap
+        # keeps the cause (HTTP 403, rate limit), not the URL.
+        text = str(e)
+        if isinstance(e, RuntimeError) and "): " in text:
+            text = text.split("): ", 1)[1]
+        cause = " ".join(text.split())[:120]
+        degraded_reasons.append(f"cve signal unreadable: dependabot: {cause}")
+    if open_count:
+        # newest_at is set only from a checked created_at, so a reason always
+        # names a time and dependabot_new_alerts lists that alert.
+        newest_dt = _alert_time(newest_at)
+        if newest_dt is not None and (seen is None or newest_dt > seen):
+            reasons.append(f"dependabot_new:{newest_at}")
+    # The new alerts themselves (tooling #201), from the same read: /orc reads
+    # alert details only from here and makes no alerts read of its own.
+    new_alerts, new_truncated = _dependabot_new_alerts(alerts, seen)
+    # An open alert with no valid created_at can raise no reason and is not
+    # listed; say so, so a malformed read is seen and not silently dropped.
+    untimed = sum(1 for a in alerts if _alert_time(a.get("created_at")) is None)
+    if untimed:
+        degraded_reasons.append(
+            f"cve signal: dependabot: {untimed} open alert(s) without a valid created_at, not swept")
+
+    if reasons:
+        summary = f"cve_signal: sweep due ({', '.join(reasons)})"
+    else:
+        summary = f"cve_signal: none (dependabot open {'unknown' if open_count is None else open_count})"
+    return {
+        "dependabot_open": open_count,
+        "dependabot_newest_at": newest_at,
+        "needs_cve_sweep": bool(reasons),
+        "reasons": reasons,
+        "summary": summary,
+        "dependabot_new_alerts": new_alerts,
+        "dependabot_new_truncated": new_truncated,
+    }
+
+
 def main():
     degraded_reasons = []
     out = {
@@ -5544,6 +6469,9 @@ def main():
         # Code health gates dispatch — runs in parallel with gh queries so the
         # critical-path delay is min(gh, build) not gh+build.
         code_health_future = ex.submit(code_health_check)
+        # develop's scheduled dependency scans (REST reads; never raises).
+        depscan_out, depscan_reasons = {}, []
+        depscan_future = ex.submit(apply_develop_dependency_scan, depscan_out, depscan_reasons)
 
         try:
             draft_issues = draft_future.result() or []
@@ -5609,6 +6537,19 @@ def main():
                 "checks": {},
             }
 
+        try:
+            depscan_future.result()
+        except Exception as e:  # apply_develop_dependency_scan does not raise; belt and braces
+            depscan_reasons.append(f"develop dependency scan failed: {e}")
+        out["develop_dependency_scan"] = depscan_out.get(
+            "develop_dependency_scan", {"jobs": [], "advisory_red": False, "advisories": [],
+                                        "read_at": None, "from_cache": False})
+        degraded_reasons.extend(depscan_reasons)
+
+    # Whether a new CVE signal (a #165 findings run or a new Dependabot alert)
+    # needs a sweep; one gh call, never raises.
+    out["cve_signal"] = cve_signal_status(out.get("develop_dependency_scan"), degraded_reasons)
+
     # Auto-close project items whose linked PRs have been merged (done-on-merge).
     done_on_merge_count = auto_close_merged_items(
         degraded_reasons,
@@ -5629,6 +6570,9 @@ def main():
     develop_validation = validator_develop_record()
     out["validator_develop"] = develop_validation
     out["validator_gate_live"] = validator_gate_live()
+    # known flakes that failed twice in a row on a validator: orc hands each
+    # to techlead for quarantine (fsm/validator.py record_flake_repeat)
+    out["flake_quarantine_candidates"] = flake_quarantine_candidates()
     apply_validator_health(code_health, develop_validation, degraded_reasons)
     out["code_health"] = code_health
     # The host's tools against the pointer on develop (after code_health_check,
@@ -5661,6 +6605,8 @@ def main():
             "sub_issues_total": (e.get("subIssuesSummary") or {}).get("total", 0),
             "sub_issues_completed": (e.get("subIssuesSummary") or {}).get("completed", 0),
             "body_referencing_issues": body_refs.get(e["number"], 0),
+            # an open flake issue: owner starts take it first
+            **({"flaky": True} if has_flaky_label(e.get("labels")) else {}),
         }
         for e in epics_summary
     ]
@@ -6163,6 +7109,18 @@ def build_summary(out, cache_path):
             ],
         },
         "dispatch_blocked": dispatch_blocked(code_health),
+        # develop's newest scheduled dependency scans: red on an advisory, and
+        # the scan jobs with verdict findings (full entries and advisories in
+        # the cache)
+        "develop_dependency_scan": {
+            "advisory_red": bool((out.get("develop_dependency_scan") or {}).get("advisory_red")),
+            "red_jobs": [
+                e.get("job") for e in (out.get("develop_dependency_scan") or {}).get("jobs") or []
+                if e.get("verdict") == "findings"
+            ],
+        },
+        # whether a new CVE signal needs a sweep (the full key, as in the cache)
+        "cve_signal": out.get("cve_signal"),
         # while develop is broken: the one owner start that may go on (its fix
         # issue, broken_develop_fix); None when develop is not broken
         "develop_broken_fix": out.get("develop_broken_fix"),
@@ -6175,6 +7133,7 @@ def build_summary(out, cache_path):
         # Draft body that could not be read (adr_publish_unknown): no build
         # path takes it, and a held Draft is not in the Draft drain list
         "adr_publish_held": out.get("adr_publish_held", []),
+        "flake_quarantine_candidates": out.get("flake_quarantine_candidates", []),
         "counts": {
             "ready": len(out.get("ready_stories", [])),
             "in_progress": len(out.get("in_progress_stories", [])),
@@ -6216,6 +7175,11 @@ def build_summary(out, cache_path):
 
 
 if __name__ == "__main__":
+    # Count this run's gh commands in the host usage log (host only; orc also
+    # runs the preflight directly, outside any shell helper).
+    gh_usage = _load_gh_usage()
+    if gh_usage is not None:
+        gh_usage.activate("preflight")
     mode = "cache"
     for arg in sys.argv[1:]:
         if arg in ("-s", "--stdout"):

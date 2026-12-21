@@ -121,6 +121,17 @@ fi
 export TOOLING_TEST_RUNTIME_GUARD_LOG
 export TOOLING_TEST_RUNTIME_GUARD_SUITE="run-tooling-tests.sh"
 
+# No test writes to the host's gh usage log (cfgms-tooling #172): the gh shim
+# of every helper a test runs logs to this temp dir for the whole run, also
+# when the caller has CFGMS_GH_USAGE_DIR set. A nested run keeps the outer
+# run's dir (TOOLING_TEST_GH_USAGE_DIR); the run that made it removes it.
+if [[ -z "${TOOLING_TEST_GH_USAGE_DIR:-}" ]]; then
+    TOOLING_TEST_GH_USAGE_DIR="$(mktemp -d)"
+    trap 'rm -rf "$TOOLING_TEST_GH_USAGE_DIR"' EXIT
+fi
+export TOOLING_TEST_GH_USAGE_DIR
+export CFGMS_GH_USAGE_DIR="$TOOLING_TEST_GH_USAGE_DIR"
+
 # Test 8: create-clone deletes stale remote branch before cloning
 test_create_clone_stale_branch_deletion() {
     log_test "Testing create-clone deletes stale remote branch..."
@@ -136,13 +147,13 @@ test_create_clone_stale_branch_deletion() {
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
     # Create a bare "remote" repo with a develop branch
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # Create a stale feature branch on the remote that carries NO work of its
     # own: it points at an older develop commit, and develop has moved on since.
@@ -153,7 +164,7 @@ test_create_clone_stale_branch_deletion() {
     marker_sha=$(git -C "$host_dir" rev-parse "$branch_name")
     git -C "$host_dir" push origin "$branch_name" >/dev/null 2>&1
     git -C "$host_dir" commit --allow-empty -m "develop moves on" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # A pre-push hook that always fails. Deleting a branch pushes no code, so
     # the delete must not run it (--no-verify); if it did, create-clone fails.
@@ -191,7 +202,7 @@ test_create_clone_stale_branch_deletion() {
     # New clone HEAD must match develop on remote (not the stale marker commit)
     local clone_head develop_sha
     clone_head=$(git -C "$worktree_dir/story-${story_num}" rev-parse HEAD 2>/dev/null || echo "missing")
-    develop_sha=$(git -C "$remote_dir" rev-parse "${CFGMS_BASE_BRANCH:-develop}" 2>/dev/null || echo "unknown")
+    develop_sha=$(git -C "$remote_dir" rev-parse "${CFGMS_BASE_BRANCH:-main}" 2>/dev/null || echo "unknown")
     if [[ "$clone_head" == "$develop_sha" && "$clone_head" != "$marker_sha" ]]; then
         log_pass "create-clone: New branch based on develop HEAD, not stale marker commit"
     else
@@ -217,13 +228,13 @@ test_create_clone_refuses_branch_with_work() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # The dead agent's work: two commits on the story branch, not on develop.
     git -C "$host_dir" checkout -b "$branch_name" >/dev/null 2>&1
@@ -232,7 +243,7 @@ test_create_clone_refuses_branch_with_work() {
     local work_sha
     work_sha=$(git -C "$host_dir" rev-parse HEAD)
     git -C "$host_dir" push origin "$branch_name" >/dev/null 2>&1
-    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
     mkdir -p "$worktree_dir"
 
     local output exit_code=0
@@ -282,13 +293,13 @@ test_create_clone_keep_remote() {
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
     # Create a bare "remote" repo with a develop branch
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # Create a stale feature branch on the remote
     git -C "$host_dir" checkout -b "$branch_name" >/dev/null 2>&1
@@ -296,7 +307,7 @@ test_create_clone_keep_remote() {
     local stale_sha
     stale_sha=$(git -C "$host_dir" rev-parse HEAD)
     git -C "$host_dir" push origin "$branch_name" >/dev/null 2>&1
-    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" checkout "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 
@@ -344,13 +355,13 @@ test_create_clone_deletion_failure() {
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
     # Create a bare "remote" repo with a develop branch
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     # Create a stale feature branch on the remote with no commits of its own, so
     # the work guard (Issue #4272) lets it through to the delete under test.
@@ -415,13 +426,13 @@ test_create_clone_duplicate_pr_gate() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 
@@ -1729,13 +1740,13 @@ test_create_clone_item() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 
@@ -1775,15 +1786,19 @@ test_create_clone_item() {
     rm -rf "$tmp_dir"
 }
 
-test_preflight_gh_call_budget() {
-    log_test "Testing po-cycle-preflight.py: ≤3 direct gh invocations per cycle (Issue #1581)..."
-
+# One preflight gh-call-budget case: $1 is `fresh_cache` (a scan cache file
+# read a minute ago: the #1581 budget of 3) or `scan_refresh` (no scan cache,
+# a green develop: the scan reads add exactly their 4 calls, then a second
+# preflight reuses the cache file). Prints the case's output; its exit code is
+# the case's result.
+_preflight_gh_call_budget_case() {
+    local mode="$1"
     local preflight_script
     preflight_script="${REPO_ROOT_W}/.claude/tooling/scripts/po-cycle-preflight.py"
 
     if [[ ! -f "$preflight_script" ]]; then
-        log_fail "po-cycle-preflight.py: not found at $preflight_script"
-        return
+        echo "po-cycle-preflight.py: not found at $preflight_script"
+        return 1
     fi
 
     local tmp_dir
@@ -1822,57 +1837,119 @@ MOCKEOF
     local tmp_py
     tmp_py=$(mktemp)
     cat > "$tmp_py" << PYEOF
-import os, sys, importlib.util
+import os, sys, json, time, importlib.util
 os.environ['CFGMS_TEST_PROJECT_QUEUE'] = '${mock_pq}'
+# The develop dependency-scan cache (cfgms-tooling #165) lives in the temp dir.
+os.environ['PO_CACHE_DIR'] = '${tmp_dir}/po-cache'
+MODE = '${mode}'
+SCAN_CACHE = os.path.join(os.environ['PO_CACHE_DIR'], 'develop-dependency-scan.json')
+REPO_PATH = 'repos/cfg-is/cfgms/'
+SCAN_WORKFLOWS = ('security-scan.yml', 'docker-security.yml', 'dependency-pin-check.yml')
 
-spec = importlib.util.spec_from_file_location('preflight', '${preflight_script}')
-mod = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(mod)
 
-# Stub the four gh entrypoints so no network call is made. Each stub records
-# the request via the real counter (incremented inside gh / gh_graphql_tolerant
-# before they return), so we measure call sites, not network requests.
-def fake_gh(*args, check=True):
-    mod._GH_CALL_COUNT += 1
-    a = list(args)
-    # gh api graphql query=...
-    if a[:2] == ['api', 'graphql']:
-        query = ''
-        for tok in a:
-            if tok.startswith('query='):
-                query = tok[len('query='):]
-        if 'mergeQueue' in query:
-            # pipeline_overview shape
+def load():
+    """A new preflight module: one module is one preflight process."""
+    spec = importlib.util.spec_from_file_location('preflight', '${preflight_script}')
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    # Stub the four gh entrypoints so no network call is made. Each stub records
+    # the request via the real counter (incremented inside gh / gh_graphql_tolerant
+    # before they return), so we measure call sites, not network requests.
+    def fake_gh(*args, check=True):
+        mod._GH_CALL_COUNT += 1
+        a = list(args)
+        # gh api graphql query=...
+        if a[:2] == ['api', 'graphql']:
+            query = ''
+            for tok in a:
+                if tok.startswith('query='):
+                    query = tok[len('query='):]
+            if 'mergeQueue' in query:
+                # pipeline_overview shape
+                return {'data': {'repository': {
+                    'issues': {'nodes': []},
+                    'mergeQueue': {'entries': {'nodes': []}},
+                }, 'storyPRs': {'nodes': []}, 'bodyRefs': {'nodes': []}}}
+            return {'data': {'repository': {}}}
+        # The #165 REST paths, answered as a green develop: each scan
+        # workflow's newest schedule run succeeded, no open Trivy alert.
+        path = next((str(t) for t in a if str(t).startswith(REPO_PATH)), '')
+        for i, wf in enumerate(SCAN_WORKFLOWS):
+            if path.startswith(f'{REPO_PATH}actions/workflows/{wf}/runs?'):
+                return {'total_count': 1, 'workflow_runs': [{
+                    'id': 48000000000 + i, 'event': 'schedule', 'status': 'completed',
+                    'conclusion': 'success', 'head_branch': os.environ.get('CFGMS_BASE_BRANCH') or 'main', 'head_sha': 'a' * 40,
+                    'created_at': '2026-12-16T03:00:00Z'}]}
+        if path.startswith(f'{REPO_PATH}actions/runs/') and '/jobs' in path:
+            return {'total_count': 0, 'jobs': []}
+        if path.startswith(f'{REPO_PATH}code-scanning/alerts?'):
+            return []
+        # cve_signal's open Dependabot alerts (#193): --slurp, one empty page.
+        if path.startswith(f'{REPO_PATH}dependabot/alerts?'):
+            return [[]]
+        return None
+
+    def fake_tolerant(query):
+        mod._GH_CALL_COUNT += 1
+        # Aliased issues batch — return CLOSED state for #9002 so dep gating works.
+        if 'i9002' in query:
             return {'data': {'repository': {
-                'issues': {'nodes': []},
-                'mergeQueue': {'entries': {'nodes': []}},
-            }, 'storyPRs': {'nodes': []}, 'bodyRefs': {'nodes': []}}}
-        return {'data': {'repository': {}}}
-    return None
-
-def fake_tolerant(query):
-    mod._GH_CALL_COUNT += 1
-    # Aliased issues batch — return CLOSED state for #9002 so dep gating works.
-    if 'i9002' in query:
+                'i9002': {'number': 9002, 'title': 'dep', 'body': '', 'state': 'CLOSED', 'labels': {'nodes': []}},
+            }}}
+        # Aliased issues batch for story bodies
         return {'data': {'repository': {
-            'i9002': {'number': 9002, 'title': 'dep', 'body': '', 'state': 'CLOSED', 'labels': {'nodes': []}},
+            'i9001': {'number': 9001, 'title': 'ready', 'body': '## Dependencies\n#9002\n', 'state': 'OPEN', 'labels': {'nodes': []}},
+            'i9003': {'number': 9003, 'title': 'in-progress', 'body': '', 'state': 'OPEN', 'labels': {'nodes': []}},
         }}}
-    # Aliased issues batch for story bodies
-    return {'data': {'repository': {
-        'i9001': {'number': 9001, 'title': 'ready', 'body': '## Dependencies\n#9002\n', 'state': 'OPEN', 'labels': {'nodes': []}},
-        'i9003': {'number': 9003, 'title': 'in-progress', 'body': '', 'state': 'OPEN', 'labels': {'nodes': []}},
-    }}}
 
-mod.gh = fake_gh
-mod.gh_graphql_tolerant = fake_tolerant
+    mod.gh = fake_gh
+    mod.gh_graphql_tolerant = fake_tolerant
+    # Stub code_health_check so we don't run make + go build in the test.
+    mod.code_health_check = lambda: {'ok': True, 'skipped': True, 'skipped_reason': 'stub', 'develop_sha': None, 'checks': {}}
+    return mod
 
-# Stub code_health_check so we don't run make + go build in the test.
-mod.code_health_check = lambda: {'ok': True, 'skipped': True, 'skipped_reason': 'stub', 'develop_sha': None, 'checks': {}}
 
-mod._GH_CALL_COUNT = 0
-data = mod.main()
-print(f'GH_CALL_COUNT={mod._GH_CALL_COUNT}')
-assert mod._GH_CALL_COUNT <= 3, f'gh call budget exceeded: {mod._GH_CALL_COUNT} > 3'
+def run():
+    mod = load()
+    mod._GH_CALL_COUNT = 0
+    data = mod.main()
+    return mod._GH_CALL_COUNT, data['develop_dependency_scan']
+
+
+# Issue #1581 (3), plus 1 for the open Dependabot alerts read of cve_signal
+# (cfgms-tooling #193), made on every cycle.
+BUDGET = 4
+SCAN_REFRESH = 4    # a green develop: 3 runs lists and 1 Trivy alerts page
+
+if MODE == 'fresh_cache':
+    # A scan cache file read a minute ago, every scan job green.
+    read_at = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime(time.time() - 60))
+    os.makedirs(os.environ['PO_CACHE_DIR'], exist_ok=True)
+    with open(SCAN_CACHE, 'w') as f:
+        json.dump({'base': os.environ.get('CFGMS_BASE_BRANCH') or 'main',
+                   'read_at': read_at, 'advisory_red': False, 'advisories': [], 'jobs': [
+            {'workflow': wf, 'job': job, 'run_id': 1, 'head_sha': 'a' * 40, 'created_at': read_at,
+             'conclusion': 'success', 'verdict': 'green'}
+            for wf, job in (('security-scan.yml', 'trivy-scan (scan)'), ('security-scan.yml', 'nancy-scan'),
+                            ('docker-security.yml', 'Scan Controller Image'),
+                            ('docker-security.yml', 'Scan Steward Image'),
+                            ('dependency-pin-check.yml', 'Weekly Dependency CVE Scan'))]}, f)
+    count, scan = run()
+    print(f'GH_CALL_COUNT={count}')
+    assert scan.get('from_cache') is True, f'the fresh scan cache was not used: {scan}'
+    assert count <= BUDGET, f'gh call budget exceeded: {count} > {BUDGET}'
+else:
+    assert not os.path.exists(SCAN_CACHE)
+    count, scan = run()
+    print(f'GH_CALL_COUNT={count}')
+    assert scan.get('from_cache') is False, scan
+    assert count == BUDGET + SCAN_REFRESH, f'scan refresh: {count} gh calls, expected exactly {BUDGET} + {SCAN_REFRESH}'
+    assert os.path.exists(SCAN_CACHE), 'the scan refresh wrote no cache file'
+    count, scan = run()
+    print(f'GH_CALL_COUNT_SECOND={count}')
+    assert scan.get('from_cache') is True, scan
+    assert count == BUDGET, f'second run: {count} gh calls, expected exactly {BUDGET}'
 print('PASS')
 PYEOF
 
@@ -1883,16 +1960,40 @@ PYEOF
     printf '#!/bin/sh\n[ "$1" = info ] && echo "%s"\nexit 0\n' "$tmp_dir" > "${tmp_dir}/bin/docker"
     chmod +x "${tmp_dir}/bin/docker"
 
-    local output exit_code=0
-    output=$(PATH="${tmp_dir}/bin:${PATH}" python3 "$tmp_py" 2>&1) || exit_code=$?
+    local exit_code=0
+    PATH="${tmp_dir}/bin:${PATH}" python3 "$tmp_py" 2>&1 || exit_code=$?
     rm -f "$tmp_py"
+    return "$exit_code"
+}
+
+test_preflight_gh_call_budget() {
+    log_test "Testing po-cycle-preflight.py: ≤4 direct gh invocations per cycle with a fresh scan cache (Issue #1581, +1 Dependabot read #193)..."
+
+    local output exit_code=0
+    output=$(_preflight_gh_call_budget_case fresh_cache) || exit_code=$?
 
     if [[ $exit_code -eq 0 ]] && echo "$output" | grep -q "^PASS$"; then
         local count
         count=$(echo "$output" | grep -oE 'GH_CALL_COUNT=[0-9]+' | head -1)
-        log_pass "preflight gh call budget: ${count} (≤3 enforced by AC #1581)"
+        log_pass "preflight gh call budget: ${count} (≤4: AC #1581 plus the Dependabot read of #193)"
     else
         log_fail "preflight gh call budget: exceeded or test crashed (exit $exit_code): $output"
+    fi
+}
+
+test_preflight_gh_call_budget_scan_refresh() {
+    log_test "Testing po-cycle-preflight.py: a scan refresh adds exactly 4 gh calls, the next cycle reuses the cache (cfgms-tooling #165)..."
+
+    local output exit_code=0
+    output=$(_preflight_gh_call_budget_case scan_refresh) || exit_code=$?
+
+    if [[ $exit_code -eq 0 ]] && echo "$output" | grep -q "^PASS$"; then
+        local first second
+        first=$(echo "$output" | grep -oE 'GH_CALL_COUNT=[0-9]+' | head -1)
+        second=$(echo "$output" | grep -oE 'GH_CALL_COUNT_SECOND=[0-9]+' | head -1)
+        log_pass "preflight gh call budget, scan refresh: ${first} (exactly 4 + 4), then ${second} (exactly 4)"
+    else
+        log_fail "preflight gh call budget, scan refresh: wrong count or test crashed (exit $exit_code): $output"
     fi
 }
 
@@ -1991,13 +2092,13 @@ test_agent_dispatch_create_clone_item() {
     local dispatch_script
     dispatch_script="${REPO_ROOT}/.claude/tooling/scripts/agent-dispatch.sh"
 
-    git init --bare -b "${CFGMS_BASE_BRANCH:-develop}" "$remote_dir" >/dev/null 2>&1
-    git init -b "${CFGMS_BASE_BRANCH:-develop}" "$host_dir" >/dev/null 2>&1
+    git init --bare -b "${CFGMS_BASE_BRANCH:-main}" "$remote_dir" >/dev/null 2>&1
+    git init -b "${CFGMS_BASE_BRANCH:-main}" "$host_dir" >/dev/null 2>&1
     git -C "$host_dir" config user.email "test@test.com"
     git -C "$host_dir" config user.name "Test"
     git -C "$host_dir" remote add origin "$remote_dir"
     git -C "$host_dir" commit --allow-empty -m "initial commit" >/dev/null 2>&1
-    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-develop}" >/dev/null 2>&1
+    git -C "$host_dir" push origin "${CFGMS_BASE_BRANCH:-main}" >/dev/null 2>&1
 
     mkdir -p "$worktree_dir"
 
@@ -2963,6 +3064,118 @@ pipeline_suite_failure_lines() {
     printf '%s\n' "$1" | grep -E '^[[:space:]]*(FAIL|not ok)([^[:alnum:]_]|$)|^FAIL:' || true
 }
 
+# Timing and stop report shared by the two parallel suite loops
+# (test_claude_pipeline_suites, run_devcontainer_suites; cfgms-tooling #190).
+#
+# Each suite subshell calls parallel_suite_mark_start first and
+# parallel_suite_mark_end after its suite exits: they write <tmpdir>/<i>.start
+# (epoch seconds) and <tmpdir>/<i>.secs (whole seconds it ran). The result
+# line of each suite ends with " in <N>s" (parallel_suite_secs).
+#
+# While a loop runs, parallel_suite_stop_trap_set sets a trap on SIGTERM and
+# SIGINT (GitHub Actions sends both when it cancels or times out a job; bash
+# runs the trap while it waits in `wait`). The trap prints
+# "still running at stop: <file> (<N>s)" for each suite that started and has
+# no <i>.rc, stops the suite subshells and every process under them, and
+# exits 143 (SIGTERM) or 130 (SIGINT). parallel_suite_stop_trap_clear removes
+# it when the loop ends normally.
+PARALLEL_STOP_TMPDIR=""
+PARALLEL_STOP_SUITES=()
+PARALLEL_STOP_PIDS=()
+
+parallel_suite_mark_start() {
+    date +%s > "$1/$2.start"
+}
+
+parallel_suite_mark_end() {
+    local start now
+    start=$(cat "$1/$2.start" 2>/dev/null || echo "")
+    now=$(date +%s)
+    [[ "$start" =~ ^[0-9]+$ ]] || start=$now
+    printf '%s' "$((now - start))" > "$1/$2.secs"
+}
+
+# parallel_suite_secs <tmpdir> <i>: the whole seconds suite <i> ran, or "?"
+parallel_suite_secs() {
+    local secs
+    secs=$(cat "$1/$2.secs" 2>/dev/null || echo "")
+    [[ "$secs" =~ ^[0-9]+$ ]] && printf '%s' "$secs" || printf '?'
+}
+
+# parallel_suite_kill_tree <pid>: SIGKILL to <pid> and every process under it
+# (found by parent PID, never by name). Each process is stopped (SIGSTOP)
+# before its children are listed, so it cannot fork a new child that the walk
+# misses.
+parallel_suite_kill_tree() {
+    local pid="$1" child
+    kill -STOP "$pid" 2>/dev/null || true
+    for child in $(pgrep -P "$pid" 2>/dev/null || true); do
+        parallel_suite_kill_tree "$child"
+    done
+    kill -KILL "$pid" 2>/dev/null || true
+}
+
+parallel_suite_on_stop() {
+    local code="$1" i=0 suite start now pid
+    trap - TERM INT
+    now=$(date +%s)
+    for suite in "${PARALLEL_STOP_SUITES[@]}"; do
+        i=$((i + 1))
+        [[ -f "$PARALLEL_STOP_TMPDIR/$i.start" && ! -f "$PARALLEL_STOP_TMPDIR/$i.rc" ]] || continue
+        start=$(cat "$PARALLEL_STOP_TMPDIR/$i.start" 2>/dev/null || echo "$now")
+        [[ "$start" =~ ^[0-9]+$ ]] || start=$now
+        echo "still running at stop: ${suite##*/} ($((now - start))s)"
+    done
+    # Only a suite with no <i>.rc, whose recorded PID is still a child of
+    # this shell: a PID from a finished suite may now belong to another
+    # program, which must never be killed.
+    for i in "${!PARALLEL_STOP_PIDS[@]}"; do
+        pid=${PARALLEL_STOP_PIDS[$i]}
+        [[ -f "$PARALLEL_STOP_TMPDIR/$i.rc" ]] && continue
+        [[ "$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')" == "$BASHPID" ]] || continue
+        parallel_suite_kill_tree "$pid"
+    done
+    [[ -n "$PARALLEL_STOP_TMPDIR" ]] && rm -rf "$PARALLEL_STOP_TMPDIR"
+    exit "$code"
+}
+
+# parallel_suite_stop_trap_set <tmpdir> <suite>...
+parallel_suite_stop_trap_set() {
+    PARALLEL_STOP_TMPDIR="$1"
+    shift
+    PARALLEL_STOP_SUITES=("$@")
+    PARALLEL_STOP_PIDS=()
+    trap 'parallel_suite_on_stop 143' TERM
+    trap 'parallel_suite_on_stop 130' INT
+}
+
+parallel_suite_stop_trap_clear() {
+    trap - TERM INT
+    PARALLEL_STOP_TMPDIR=""
+    PARALLEL_STOP_SUITES=()
+    PARALLEL_STOP_PIDS=()
+}
+
+# parallel_suite_throttle <max>: return once fewer than <max> suite
+# subshells run, so the next suite starts as soon as any one ends. The two
+# loops used to start <max> suites and then `wait` for all of them: each
+# batch took as long as its slowest suite. Measured on the CI logs of
+# 2026-12-20 (107 suites, 4 CPUs): the batches add up to 774 s on a fast
+# runner and 974 s on a slow one, against a 20-minute job limit; a rolling
+# slot gives 348 s and 456 s for the same suite times. `wait -n` needs bash
+# 4.3; an older bash waits for all, as before. The stop trap still runs
+# while either `wait` blocks.
+parallel_suite_throttle() {
+    local max="$1"
+    while (( $(jobs -rp | wc -l) >= max )); do
+        if (( BASH_VERSINFO[0] > 4 || (BASH_VERSINFO[0] == 4 && BASH_VERSINFO[1] >= 3) )); then
+            wait -n || true
+        else
+            wait || true
+        fi
+    done
+}
+
 test_claude_pipeline_suites() {
     # The self-contained suites under .claude/tooling/scripts/tests/ (30 as of
     # 2026-09-18, up from the 21 measured 2026-08-20) guard the dispatch
@@ -2982,8 +3195,9 @@ test_claude_pipeline_suites() {
     # Each suite owns its own assertions and exits non-zero on failure; this
     # records one pass/fail per suite rather than per assertion.
     #
-    # Suites run CPU-count-wide batches in parallel rather than one after
-    # another (Issue #4151: this loop alone was ~218s of the ~244s script-test
+    # Up to CPU-count suites run at a time, each next one starting when any
+    # one ends (parallel_suite_throttle), rather than one after another
+    # (Issue #4151: this loop alone was ~218s of the ~244s script-test
     # phase). Safe because every suite here uses its own `mktemp -d` rather
     # than a fixed shared path or real repo mutation (verified by inspection
     # 2026-09-18) — confirm that still holds before raising the batch size or
@@ -3019,11 +3233,13 @@ test_claude_pipeline_suites() {
     local tmpdir
     tmpdir=$(mktemp -d)
 
+    parallel_suite_stop_trap_set "$tmpdir" "${suites[@]}"
     local i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
         (
             set +e
+            parallel_suite_mark_start "$tmpdir" "$i"
             export TOOLING_TEST_RUNTIME_GUARD_SUITE="${suite##*/}"
             if [[ "$suite" == *.py ]]; then
                 out=$(timeout 180 python3 "$suite" 2>&1)
@@ -3031,6 +3247,7 @@ test_claude_pipeline_suites() {
                 out=$(timeout 180 bash "$suite" 2>&1)
             fi
             rc=$?
+            parallel_suite_mark_end "$tmpdir" "$i"
             set -e
             printf '%s' "$out" > "$tmpdir/$i.out"
             # Write-then-rename: `printf > file` truncates before it writes, so a
@@ -3039,13 +3256,13 @@ test_claude_pipeline_suites() {
             # sees either no file or a complete one — never a truncated one.
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
-        if (( i % parallel == 0 )); then
-            wait
-        fi
+        PARALLEL_STOP_PIDS[i]=$!
+        parallel_suite_throttle "$parallel"
     done
     wait
+    parallel_suite_stop_trap_clear
 
-    local rc out
+    local rc out took
     i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
@@ -3053,23 +3270,24 @@ test_claude_pipeline_suites() {
         log_test "Testing ${base}..."
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
+        took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
 
         case "$(pipeline_suite_result_kind "$rc")" in
             pass)
-                log_pass "${base}"
+                log_pass "${base}: pass${took}"
                 ;;
             timeout)
-                log_fail "${base}: timed out after 180s"
+                log_fail "${base}: timed out after 180s${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             missing)
-                log_fail "${base}: no exit status recorded — the suite subshell died before writing one"
+                log_fail "${base}: no exit status recorded — the suite subshell died before writing one${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             *)
-                log_fail "${base}: exit ${rc}"
+                log_fail "${base}: exit ${rc}${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
@@ -3143,11 +3361,13 @@ run_devcontainer_suites() {
         cfgms_vars+=("$v")
     done
 
+    parallel_suite_stop_trap_set "$tmpdir" "${suites[@]}"
     local i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
         (
             set +e
+            parallel_suite_mark_start "$tmpdir" "$i"
             for v in "${cfgms_vars[@]}"; do
                 unset "$v"
             done
@@ -3158,18 +3378,19 @@ run_devcontainer_suites() {
             export TOOLING_TEST_RUNTIME_GUARD_SUITE="${suite##*/}"
             out=$(timeout 180 bash "$suite" 2>&1)
             rc=$?
+            parallel_suite_mark_end "$tmpdir" "$i"
             set -e
             printf '%s' "$out" > "$tmpdir/$i.out"
             # Write-then-rename: see test_claude_pipeline_suites above for why.
             printf '%s' "$rc" > "$tmpdir/$i.rc.partial" && mv "$tmpdir/$i.rc.partial" "$tmpdir/$i.rc"
         ) &
-        if (( i % parallel == 0 )); then
-            wait
-        fi
+        PARALLEL_STOP_PIDS[i]=$!
+        parallel_suite_throttle "$parallel"
     done
     wait
+    parallel_suite_stop_trap_clear
 
-    local rc out base
+    local rc out base took
     i=0
     for suite in "${suites[@]}"; do
         i=$((i + 1))
@@ -3177,31 +3398,32 @@ run_devcontainer_suites() {
         log_test "Testing ${base}..."
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
+        took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
 
         # Exit 77 is the suite's explicit skip signal ("SKIP: <tool> not
         # installed"). Handled here, before pipeline_suite_result_kind, which
         # would class it as a failure. Any other non-zero status still fails.
         if [[ "$rc" == "77" ]]; then
-            log_skip "${base}: $(grep -m1 '^SKIP:' <<<"$out" || echo 'suite exited 77 (skip)')"
+            log_skip "${base}: $(grep -m1 '^SKIP:' <<<"$out" || echo 'suite exited 77 (skip)')${took}"
             continue
         fi
 
         case "$(pipeline_suite_result_kind "$rc")" in
             pass)
-                log_pass "${base}"
+                log_pass "${base}: pass${took}"
                 ;;
             timeout)
-                log_fail "${base}: timed out after 180s"
+                log_fail "${base}: timed out after 180s${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             missing)
-                log_fail "${base}: no exit status recorded — the suite subshell died before writing one"
+                log_fail "${base}: no exit status recorded — the suite subshell died before writing one${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
             *)
-                log_fail "${base}: exit ${rc}"
+                log_fail "${base}: exit ${rc}${took}"
                 pipeline_suite_failure_lines "$out"
                 echo "$out" | tail -20
                 ;;
@@ -3209,6 +3431,147 @@ run_devcontainer_suites() {
     done
 
     rm -rf "$tmpdir"
+}
+
+# cfgms-tooling #190: each parallel suite's result line carries its duration,
+# and both loops use the shared timing helper and stop trap.
+test_parallel_suite_durations_printed() {
+    log_test "Testing parallel suite runner: each result line carries the suite's duration..."
+
+    local dir
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"; trap - RETURN' RETURN
+
+    printf '#!/usr/bin/env bash\nsleep 1\nexit 0\n' > "$dir/sleeps-then-passes_test.sh"
+    printf '#!/usr/bin/env bash\necho "intentional failure"\nexit 1\n' > "$dir/always-fails_test.sh"
+
+    local pass_before=$PASS_COUNT fail_before=$FAIL_COUNT out
+    out=$(run_devcontainer_suites "$dir" 2>&1)
+    PASS_COUNT=$pass_before
+    FAIL_COUNT=$fail_before
+
+    local pass_lines fail_lines secs
+    pass_lines=$(grep -cE 'sleeps-then-passes_test\.sh: pass in [0-9]+s' <<<"$out" || true)
+    fail_lines=$(grep -cE 'always-fails_test\.sh: exit 1 in [0-9]+s' <<<"$out" || true)
+    if [[ "$pass_lines" != "1" || "$fail_lines" != "1" ]]; then
+        log_fail "expected one duration line per suite (pass: ${pass_lines}, fail: ${fail_lines}); output: ${out}"
+        return
+    fi
+    secs=$(grep -oE 'sleeps-then-passes_test\.sh: pass in [0-9]+s' <<<"$out" | grep -oE '[0-9]+s$' | tr -d s)
+    if (( secs < 1 )); then
+        log_fail "the suite that sleeps 1 s is reported as ${secs}s"
+        return
+    fi
+
+    local runner body
+    for runner in test_claude_pipeline_suites run_devcontainer_suites; do
+        body=$(declare -f "$runner")
+        if ! grep -q 'parallel_suite_mark_start "\$tmpdir" "\$i"' <<<"$body" \
+            || ! grep -q 'parallel_suite_mark_end "\$tmpdir" "\$i"' <<<"$body" \
+            || ! grep -q 'parallel_suite_secs "\$tmpdir" "\$i"' <<<"$body"; then
+            log_fail "${runner} does not call the shared timing helpers"
+            return
+        fi
+        if ! grep -q 'parallel_suite_stop_trap_set "\$tmpdir" "\${suites\[@\]}"' <<<"$body" \
+            || ! grep -q 'parallel_suite_stop_trap_clear' <<<"$body"; then
+            log_fail "${runner} does not set and clear the shared stop trap"
+            return
+        fi
+        if ! grep -q 'parallel_suite_throttle "\$parallel"' <<<"$body" \
+            || grep -q 'i % parallel' <<<"$body"; then
+            log_fail "${runner} does not start each suite in a rolling slot (parallel_suite_throttle)"
+            return
+        fi
+    done
+
+    # A rolling slot: with 2 slots, a 3 s job and two 1 s jobs, the third
+    # job starts when a 1 s job ends, not when the 3 s job ends.
+    local t0 started
+    t0=$(date +%s)
+    ( sleep 3 ) &
+    parallel_suite_throttle 2
+    ( sleep 1 ) &
+    parallel_suite_throttle 2
+    started=$(( $(date +%s) - t0 ))
+    ( sleep 1 ) &
+    parallel_suite_throttle 2
+    wait
+    if (( started > 2 )); then
+        log_fail "parallel_suite_throttle waited ${started}s for a free slot: it waits for the whole batch"
+        return
+    fi
+
+    log_pass "parallel suite runner: '<file>: <result> in <N>s' per suite; both loops use the shared helpers"
+}
+
+# cfgms-tooling #190: on SIGTERM the parallel loop names the suites still
+# running, stops them and their children, and exits 143.
+test_parallel_suite_stop_names_running_suites() {
+    log_test "Testing parallel suite runner: SIGTERM names the running suites and stops them..."
+
+    local dir
+    dir=$(mktemp -d)
+    trap 'rm -rf "$dir"; trap - RETURN' RETURN
+    mkdir "$dir/suites"
+
+    cat > "$dir/suites/sleeps-long_test.sh" <<FIXTURE
+#!/usr/bin/env bash
+sleep 60 &
+echo \$! > "$dir/sleeper.pid"
+wait
+FIXTURE
+
+    {
+        printf 'set -euo pipefail\n'
+        printf 'RED=%q GREEN=%q YELLOW=%q BLUE=%q NC=%q\n' "$RED" "$GREEN" "$YELLOW" "$BLUE" "$NC"
+        printf 'PASS_COUNT=0 FAIL_COUNT=0\n'
+        printf 'PARALLEL_STOP_TMPDIR="" PARALLEL_STOP_SUITES=() PARALLEL_STOP_PIDS=()\n'
+        declare -f log_test log_pass log_fail log_skip pipeline_suite_result_kind \
+            pipeline_suite_failure_lines parallel_suite_mark_start parallel_suite_mark_end \
+            parallel_suite_secs parallel_suite_kill_tree parallel_suite_on_stop \
+            parallel_suite_stop_trap_set parallel_suite_stop_trap_clear parallel_suite_throttle \
+            run_devcontainer_suites
+        printf 'run_devcontainer_suites "$1"\n'
+    } > "$dir/loop.sh"
+
+    local child rc=0 i out
+    REPO_ROOT="$REPO_ROOT" bash "$dir/loop.sh" "$dir/suites" > "$dir/out" 2>&1 &
+    child=$!
+    for i in $(seq 1 50); do [[ -s "$dir/sleeper.pid" ]] && break; sleep 0.1; done
+    sleep 2
+    kill -TERM "$child" 2>/dev/null || true
+    for i in $(seq 1 100); do kill -0 "$child" 2>/dev/null || break; sleep 0.1; done
+    if kill -0 "$child" 2>/dev/null; then
+        parallel_suite_kill_tree "$child"
+        log_fail "the loop did not exit within 10 s of SIGTERM"
+        return
+    fi
+    wait "$child" || rc=$?
+    out=$(cat "$dir/out")
+
+    local sleeper
+    sleeper=$(cat "$dir/sleeper.pid" 2>/dev/null || echo "")
+    if [[ "$rc" != "143" ]]; then
+        log_fail "the loop exited ${rc} on SIGTERM, not 143; output: ${out}"
+        [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
+        return
+    fi
+    if ! grep -qE '^still running at stop: sleeps-long_test\.sh \([0-9]+s\)$' <<<"$out"; then
+        log_fail "no 'still running at stop' line for the running suite; output: ${out}"
+        [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
+        return
+    fi
+    # Live means a readable state that is not Z (zombie: it has exited);
+    # a stat file that is gone means the process is gone.
+    local sleeper_state=""
+    [[ -n "$sleeper" ]] && sleeper_state=$(awk '{print $3}' "/proc/$sleeper/stat" 2>/dev/null || true)
+    if [[ -z "$sleeper" ]] || [[ -n "$sleeper_state" && "$sleeper_state" != "Z" ]]; then
+        [[ -n "$sleeper" ]] && kill -KILL "$sleeper" 2>/dev/null || true
+        log_fail "the running suite's process (${sleeper:-no pid}) was not stopped"
+        return
+    fi
+
+    log_pass "parallel suite runner: SIGTERM names the running suite, stops it and its children, exits 143"
 }
 
 test_devcontainer_suites() {
@@ -3685,6 +4048,7 @@ TOOLING_TABLE=(
     "test_done_on_merge:claude-tooling"
     "test_preflight_forged_acceptance_review:claude-tooling"
     "test_preflight_gh_call_budget:claude-tooling"
+    "test_preflight_gh_call_budget_scan_refresh:claude-tooling"
     "test_dispatch_creds_gate:claude-tooling"
     "test_dispatch_image_gate_hermetic:claude-tooling"
     "test_preflight_acceptance_review_comment_match:claude-tooling"
@@ -3693,6 +4057,8 @@ TOOLING_TABLE=(
     "test_claude_pipeline_suites:claude-tooling"
     "test_devcontainer_suite_discovery:devinfra"
     "test_devcontainer_suite_skip_status:devinfra"
+    "test_parallel_suite_durations_printed:devinfra"
+    "test_parallel_suite_stop_names_running_suites:devinfra"
     "test_devcontainer_suites:devinfra"
 )
 

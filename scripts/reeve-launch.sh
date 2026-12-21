@@ -43,6 +43,11 @@
 # session: a file it writes into ~/.claude can run on the host later. The
 # mounts and the two tokens limit what it does to GitHub, not to this host.
 #
+# Reeve accepts peer messages from other sessions: the launch command passes
+# --settings with crossSessionInbound set to accept (only for this session; the
+# shared ~/.claude/settings.json is not changed). A peer message is data, not a
+# founder decision.
+#
 # The host never runs git in cfgms-canon: the container can write that
 # clone's .git/config, and a config line (a filter, a credential helper) is a
 # program for the git that reads it. The container checks and updates canon
@@ -61,7 +66,7 @@ CONTAINER_SETUP="${CFGMS_REEVE_CONTAINER_SETUP:-$(dirname "$(realpath "$0")")/re
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cfgms/reeve"
 TOKEN_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/cfgms-reeve"
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop): the branch the
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main): the branch the
 # launcher's clone checks out.
 # shellcheck source=lib/base-branch.sh
 source "$(dirname "$(realpath "$0")")/lib/base-branch.sh"
@@ -99,11 +104,13 @@ fi
 RUNTIME="${RUNTIME:-docker}"
 # In rootless podman the host user is root in the container. These options make
 # the host user and the image's `agent` user (uid 1000) the same user, and keep
-# the container starting as its own root for the firewall setup.
+# the container starting as its own root for the firewall setup. `--init` makes
+# PID 1 podman's init, which reaps orphaned processes (the entrypoint's
+# `runuser` never does, and zombies then fill the pids limit).
 RUNTIME_RUN_ARGS=()
 case "$RUNTIME" in
   docker) ;;
-  podman) RUNTIME_RUN_ARGS=(--user 0 --userns=keep-id:uid=1000,gid=1000) ;;
+  podman) RUNTIME_RUN_ARGS=(--init --user 0 --userns=keep-id:uid=1000,gid=1000) ;;
   *) echo "ERROR: unknown container runtime '$RUNTIME' (use docker or podman)" >&2; exit 2 ;;
 esac
 
@@ -298,7 +305,7 @@ cmd_start() {
     --cap-add NET_ADMIN
     --entrypoint /bin/bash
     "$IMAGE"
-    -c 'setup-env.sh && runuser -u agent -- reeve-container-setup.sh && exec runuser -u agent -- env PATH="/home/agent/.local/reeve-bin:$PATH" claude --dangerously-skip-permissions --remote-control reeve --agent reeve "$@"'
+    -c 'setup-env.sh && runuser -u agent -- reeve-container-setup.sh && exec runuser -u agent -- env PATH="/home/agent/.local/reeve-bin:$PATH" claude --dangerously-skip-permissions --settings "{\"crossSessionInbound\":\"accept\"}" --remote-control reeve --agent reeve "$@"'
     _ "${claude_args[@]}")
 
   tmux new-session -d -s "$TMUX_SESSION" -x 200 -y 50 "${run[@]}" \

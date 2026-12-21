@@ -3,16 +3,26 @@
 # is one approvable command. Companion to po-cycle-preflight.py.
 #
 # All actions target the cfg-is/cfgms repo and the merge queue of the base branch
-# (CFGMS_BASE_BRANCH, default develop; lib/base-branch.sh, read through
+# (CFGMS_BASE_BRANCH, default main; lib/base-branch.sh, read through
 # agent-dispatch.sh).
 #
 # Subcommands:
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
 #                                   lease + claim (Ready->In Progress) + FSM supervisor run (DESIGN.md §11)
 #   dispatch --branch <BRANCH> [--issue N]   Branch-mode FSM run
-#   dispatch --epic <N> [--item-id ID] [--person-start | --retry flake|diagnosed
+#   dispatch --epic <N> [--item-id ID] [--person-start | --audit-fix RUN_ID --audit-base SHA | --retry flake|diagnosed
 #                   (--diagnosis TEXT | --diagnosis-file PATH) [--change TEXT | --change-file PATH]
-#                   [--note-file PATH]]   Epic-mode FSM run (one owner session). Canon
+#                   [--note-file PATH]]   Epic-mode FSM run (one owner session).
+#                                   --audit-fix RUN_ID --audit-base SHA: the fix run after an audit of
+#                                   RUN_ID (at origin commit SHA) whose gaps are all in the epic's
+#                                   scope (newest marker verdict=INCOMPLETE scope=in base=SHA, posted
+#                                   by audit-close's identity; epic_audit.py fix-check); it needs no
+#                                   person's start, once per person's start (ledger in the cache
+#                                   dir, audit-fix/epic-<N>.jsonl, and audit-fix.json in the audited
+#                                   run's dir, written before the launch; when either cannot be
+#                                   written: audit_fix_record_failed). Refused:
+#                                   DISPATCH_REFUSED:epic-<N>:audit_fix_<reason> (exit 3).
+#                                   Canon
 #                                   and memory are host clones: CFGMS_CANON_DIR / CFGMS_MEMORY_DIR,
 #                                   default <cfgms checkout>/../cfgms-canon and ../cfgms-memory.
 #                                   Retry with a reason, not by count (canon
@@ -65,6 +75,78 @@
 #                                   the owner-note header (author orc). notes-sync saves it.
 #                                   FLAKE_NOTE:epic-<N>:<RUN_ID>:<path> (exit 0),
 #                                   FLAKE_NOTE_REFUSED:epic-<N>:<why> (exit 2 usage, 3 refused)
+#   wake <RUN_ID> --slice <N> --note-file <PATH>
+#                                   Orc asks for one owner turn in a live epic run about a note it
+#                                   wrote. PATH: <memory_dir>/areas/<area>/epics/<epic>/orc-*.md (the
+#                                   run's memory_dir and epic, run.json), a regular file, no link in
+#                                   any part, relative path at most 200 characters of [A-Za-z0-9._/-]
+#                                   with no `..`, at most 16 KiB UTF-8 with no control characters.
+#                                   Asynchronous: it writes one request (slice, the slice's round,
+#                                   path, SHA-256) into <run dir>/wake-requests/ and prints
+#                                   FSM_WAKE_QUEUED:<RUN_ID>:<N> (exit 0); the result is a line in
+#                                   the run's supervisor.log. FSM_WAKE_REFUSED:<RUN_ID>:
+#                                   invalid_run_id | unknown_run | not_epic | not_live:<status> |
+#                                   lease_not_held | invalid_slice | unknown_slice | no_memory_dir |
+#                                   note_not_in_memory | note_path_invalid | note_not_in_epic_folder |
+#                                   note_too_large | note_not_text | note_empty | note_not_a_file |
+#                                   note_has_control_characters | note_unreadable (exit 3; 2 usage).
+#                                   The supervisor delivers it while slice N is NEEDS_OWNER in the
+#                                   recorded round, at most 2 times per slice and round
+#                                   (ORC_WAKE_LIMIT), when the note still has the same SHA-256 and
+#                                   holds no credential value: it copies the note to
+#                                   /fsm/context/orc-notes/<sha256>.md (read-only for the owner) and
+#                                   queues the event "slice <N> round <R> (pull request #<PR>): orc
+#                                   wrote a note for you. Read /fsm/context/orc-notes/<sha256>.md.";
+#                                   FSM_WAKE_DELIVERED:<RUN_ID>:<N>. An open owner turn gets it in the
+#                                   next turn. Else FSM_WAKE_DROPPED:<RUN_ID>:<N>:slice_not_waiting |
+#                                   round_changed | orc_wake_limit | note_changed |
+#                                   note_secret_detected | note_not_in_epic_folder | bad_request |
+#                                   not_removable | internal_error (the delivery failed; no wake
+#                                   spent) | stale_at_start (written before the current supervisor
+#                                   took the run lock) | run_ended (the run ended, got a signal or
+#                                   was abandoned). At most one result line per request; README
+#                                   lists the signal windows that leave none. A wake sent while a
+#                                   resumed run restores is handled when its owner loop starts. A
+#                                   wake changes no slice state, round or wake budget.
+#   stop-run <RUN_ID> (--reason TEXT | --reason-file PATH)
+#                                   Orc ends a live epic run cleanly (fsm/stop_request.py). Checks:
+#                                   a run id, a run this host knows (unknown_run), epic mode
+#                                   (not_epic), status live (not_live:<status>; a crashed run takes
+#                                   `dispatch resume`; a hung run is looked at first: its supervisor
+#                                   holds the lock but is not moving), its lease held here
+#                                   (lease_not_held), a reason of 20-2000 characters and 3 words
+#                                   (reason_*; white space and new lines are made one space). Refusal:
+#                                   FSM_STOP_REFUSED:<RUN_ID>:<reason>, exit 3. Else it writes the
+#                                   request (FSM_STOP_QUEUED:<RUN_ID>). The supervisor ends the run
+#                                   at its next loop pass as FAILED(stopped_by_orc): the owner
+#                                   container and a running turn stop, the lease is released, the
+#                                   item is set Blocked, so the next start needs --retry or a
+#                                   person's start. It waits up to CFGMS_STOP_WAIT_SECS (default 120)
+#                                   for that: FSM_STOPPED:<RUN_ID> (it ended FAILED(stopped_by_orc)),
+#                                   FSM_STOP_ENDED_OTHERWISE:<RUN_ID>:<state>:<reason> (it was
+#                                   already ending another way, for example REPORT), or
+#                                   FSM_STOP_PENDING:<RUN_ID> (the request stays; a resume of a run
+#                                   that crashed before its end reads it and stops). Exit 0 for all.
+#                                   A slice PR that is open stays open; the stop does not close it.
+#                                   An old run (its tooling snapshot has no stop_request.py; a
+#                                   resume runs the same snapshot, so it never reads the request):
+#                                   the lock holder is checked (this user's <python> .../scripts/fsm/
+#                                   supervisor.py holding the lock in /proc/locks; else refused
+#                                   old_<why>: old_no_lock, old_not_running, old_lock_unreadable,
+#                                   old_lock_pid_unreadable, old_supervisor_not_found, old_no_pidfd)
+#                                   and sent SIGTERM (FSM_STOP_SIGNALLED:<RUN_ID>:<pid>;
+#                                   FSM_STOP_SIGNAL_FAILED:<RUN_ID>:<why>, exit 3). It exits as
+#                                   after a crash; then `supervisor.py abandon --reason
+#                                   stopped_by_orc` (owner and validator containers removed, lease
+#                                   released, ABANDONED; no --retry window) and the item is set
+#                                   Blocked: FSM_STOPPED:<RUN_ID>:abandoned. Not ended:
+#                                   FSM_STOP_SIGNALLED_NOT_ENDED:<RUN_ID>:still_live (the signal
+#                                   was lost; stop-run again) or :abandon_failed (item Blocked;
+#                                   `stop-run <RUN_ID>` again, no reason needed, takes the crashed
+#                                   run, which has the request, and repeats the abandon; its lease
+#                                   must be held here, free or expired).
+#                                   A signal can cut a push or a PR creation: look for a branch or
+#                                   a PR that the run did not record.
 #   dispatch --draft <ITEM_ID>      Owner start for a Ready private draft (ADR-015 --defer) with the
 #                                   <!-- owner-flow --> marker: host gates, lease draft-<ITEM_ID>,
 #                                   convert the draft to a locked internal issue N (materialize-issue;
@@ -95,11 +177,13 @@
 #                                   hooks/ folder whose frontmatter block is the same
 #                                   at base and head, and docs/ outside the approval
 #                                   folders) also needs two clean agent reviews of that
-#                                   head from two review runs, read from the host's
+#                                   head from two review runs started with the current
+#                                   PR body, read from the host's
 #                                   review records (review_record.py), and no FAIL
-#                                   recorded for it
+#                                   recorded for it with that body
 #                                   (claude_dir_needs_two_clean_reviews (have N at
-#                                   <sha7>), claude_dir_review_records_unknown).
+#                                   <sha7>), claude_dir_review_records_unknown,
+#                                   pr_body_unknown).
 #                                   A no-story PR of class approval (anything else
 #                                   under .claude/: settings, hooks/ folders, non-.md
 #                                   files, a changed frontmatter block; ADRs, product
@@ -116,6 +200,7 @@
 #                                   class (dependabot_pr_not_dependency_class),
 #                                   after ONE clean
 #                                   recorded review run of that head and no FAIL
+#                                   (both with the current PR body)
 #                                   (dependency_needs_one_clean_review (have N at
 #                                   <sha7>), dependency_review_records_unknown);
 #                                   product code: no_story_product_code; a moved tooling pointer
@@ -134,6 +219,40 @@
 #   merge-queue                     Emit current queue state as JSON
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
+#   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--scope in|out]
+#               [--base <sha>] [--expect-run <id>]
+#                                   --scope in (INCOMPLETE): every gap is inside the epic's scope;
+#                                   the block comment says orc starts a fix run (dispatch --epic <N>
+#                                   --audit-fix <run id>). --base: the origin commit the audit
+#                                   verified, in the marker, for the next audit's `since`.
+#                                   Close out the epic audit of the epic's last owner run on this
+#                                   host (found here; refused while a run of it is not ended or its
+#                                   lease is held, or when the last run did not end in REPORT).
+#                                   COMPLETE: item Done, then close the epic if open, marker comment.
+#                                   INCOMPLETE: item Blocked, block comment naming the run, marker +
+#                                   the gap lines of --gaps-file. Comments are REST; the marker is
+#                                   last; with the marker there, no status is written again. Repeat
+#                                   safe. One line per step, last AUDIT_CLOSED:<N>:
+#                                   <verdict>:run=<id> (or AUDIT_CLOSED_ALREADY: nothing new),
+#                                   AUDIT_CLOSE_FAILED:<N>:<step>:<why> (exit 1, 75 rate limited),
+#                                   AUDIT_CLOSE_REFUSED:... (exit 2 usage, 3). Records a step only
+#                                   in an open cycle, so it needs no cycle-end. See audit_close.py.
+#   audit-context <N>               What the epic audit reads (epic_audit.py context): the last owner
+#                                   run's owner-done.md, the judge verdicts of the epic in the notes
+#                                   folder, the previous audit marker (verdict, scope, base) and its
+#                                   gaps, fenced with a nonce, written to
+#                                   .pipeline-scratch/audit/context-<N>.md. Last line
+#                                   AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:
+#                                   verdicts=<n>:done=<yes|no>; AUDIT_CONTEXT_FAILED:<N>:comments_read
+#                                   (exit 1); the audit mode is full when the previous audit was
+#                                   COMPLETE, redacted, without a base, after two incremental ones,
+#                                   or when its base is not reachable or a Files In Scope path
+#                                   changed, or origin main cannot be fetched first
+#                                   (`:mode=<m>:why=<reason>`). Records the mode for audit-close
+#                                   (cache dir, audit-context/epic-<N>.json); fetches, else read-only.
+#   audit-diff <sha>                The files changed from <sha> (exactly 40 hex, a commit, an
+#                                   ancestor of origin/main) to origin/main, then AUDIT_DIFF:<n>;
+#                                   git runs with fixed arguments. AUDIT_DIFF_REFUSED:<why> (exit 3).
 #   adr-publish-sweep               Publish the ADR issues Reeve filed (README "ADR publish"). Reads the
 #                                   open issues by cfg-reeve[bot] (type Bot) with label `internal`
 #                                   (REST, pages of 100, at most 20); keeps those whose only label is
@@ -213,6 +332,12 @@ source "$(dirname "$0")/agent-dispatch.sh"
 # The PR validator gate (validator_gate_live; scripts/fsm/DESIGN.md §7.1).
 # shellcheck source=lib/validator-gate.sh
 source "$(dirname "$0")/lib/validator-gate.sh"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# agent-dispatch.sh activates only when it runs directly, so sourcing it above
+# does not make it the root of po-act.sh's own commands.
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(dirname "$0")/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" po-act; fi
 
 WORKTREE_BASE="${CFGMS_TEST_WORKTREE_BASE:-}"
 if [[ -z "$WORKTREE_BASE" ]]; then
@@ -450,6 +575,10 @@ _cycle_step_manifest_path() {
     return 0
   fi
   [[ "$subcommand" != "cycle-report" ]] || return 0
+  # audit-close runs in the main session after the cycle that listed the
+  # epic has ended (orc.md "Epic audit"); it must not reopen that cycle.
+  # audit-context runs there too, before the audit.
+  [[ "$subcommand" != "audit-close" && "$subcommand" != "audit-context" && "$subcommand" != "audit-diff" ]] || return 0
   [[ -f "$CYCLE_CLOSED_PTR" ]] || return 0
   read -r closed_id closed_at < "$CYCLE_CLOSED_PTR" 2>/dev/null || return 0
   [[ -n "$closed_id" ]] && [[ "$closed_at" =~ ^[0-9]+$ ]] || return 0
@@ -744,9 +873,10 @@ _capacity_ok() {
 #   also on a host that is idle now; the owner's validators (slice and PR)
 #   and acceptance reviewers ask the `review` kind and share that reserve.
 #   So the host must have raw_free_slots >= 1 + review_reserve
-#   (`capacity --json`). On too few, echoes the numbers (and, when memory
-#   binds, the gate's memory_detail) and returns 1. The gate of other
-#   launches is not changed.
+#   (`capacity --json`), and the launch limit must leave a place
+#   (launch_slots >= 1, CFGMS_AGENT_LAUNCH_LIMIT). On too few, echoes the
+#   numbers (and, when memory or CPU binds, the gate's memory_detail or
+#   cpu_detail) and returns 1. The gate of other launches is not changed.
 _capacity_owner_ok() {
   local out need
   [[ "${CFGMS_AGENT_CAPACITY_GATE:-on}" == "off" ]] && return 0
@@ -758,9 +888,13 @@ raw, res = d["raw_free_slots"], d["review_reserve"]
 assert all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in (raw, res))
 need = 1 + res
 binding = d.get("binding")
-detail = d.get("memory_detail") if binding == "mem" else None
+detail = d.get({"mem": "memory_detail", "cpu": "cpu_detail"}.get(binding, ""))
+launch = d.get("launch_slots")
+if raw >= need and isinstance(launch, int) and not isinstance(launch, bool) and launch < 1:
+    print("launch_limit: running=%s limit=%s" % (d.get("running"), d.get("launch_limit")))
+    sys.exit(1)
 print(f"raw_free_slots={raw} need={need} (owner 1 + review reserve {res})"
-      + (f" binding=mem ({detail})" if isinstance(detail, str) and detail else ""))
+      + (f" binding={binding} ({detail})" if isinstance(detail, str) and detail else ""))
 sys.exit(0 if raw >= need else 1)' 2>/dev/null); then
     echo "${need:-capacity --json gave no raw_free_slots / review_reserve}"
     return 1
@@ -951,6 +1085,10 @@ FSM_DIR="$(cd "$(dirname "$0")" && pwd)/fsm"
 FSM_SUPERVISOR="${CFGMS_TEST_FSM_SUPERVISOR:-${FSM_DIR}/supervisor.py}"
 FSM_RUNINDEX="${FSM_DIR}/runindex.py"
 FSM_RETRY="${FSM_DIR}/retry_rule.py"
+FSM_WAKE="${FSM_DIR}/wake.py"
+FSM_STOP="${FSM_DIR}/stop_request.py"
+# A run id (state.py _RUN_ID_RE): dispatch resume and wake.
+FSM_RUN_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 FSM_RUNS_BASE="${CFGMS_FSM_RUNS_DIR:-${HOME}/.cache/cfgms-fsm-runs}"
 FSM_LAUNCH_WAIT_SECS="${CFGMS_FSM_LAUNCH_WAIT_SECS:-120}"
 FSM_PREPARE_WAIT_SECS="${CFGMS_FSM_PREPARE_WAIT_SECS:-600}"
@@ -1305,6 +1443,16 @@ _lease_holder_state() {
   esac
 }
 
+# _fsm_run_fields <runindex.py show JSON> <key>...
+#   The values of the keys, tab separated, `-` for an empty or missing one.
+_fsm_run_fields() {
+  local info="$1"
+  shift
+  printf '%s' "$info" | python3 -c "import json,sys
+d = json.load(sys.stdin)
+print('\t'.join(str(d.get(k) or '-') for k in sys.argv[1:]))" "$@"
+}
+
 # _fsm_resume <run_id>
 #   Resume a crashed run (not finished, run lock free). The PREPARE gates are
 #   re-run first and nothing starts until all pass:
@@ -1319,11 +1467,9 @@ _lease_holder_state() {
 #   A lease acquired here is released again if the resume fails.
 _fsm_resume() {
   local run_id="$1" info status lease_key mode issue pr item holder pid i why frc acquired="" item_status ttl renewed
-  [[ "$run_id" =~ ^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$ ]] || { echo "FSM_RESUME_REFUSED:${run_id}:invalid_run_id"; return 3; }
+  [[ "$run_id" =~ $FSM_RUN_ID_RE ]] || { echo "FSM_RESUME_REFUSED:${run_id}:invalid_run_id"; return 3; }
   info=$(python3 "$FSM_RUNINDEX" show "$run_id" 2>/dev/null) || { echo "FSM_RESUME_REFUSED:${run_id}:unknown_run"; return 3; }
-  IFS=$'\t' read -r status lease_key mode issue pr item <<< "$(printf '%s' "$info" | python3 -c "import json,sys
-d = json.load(sys.stdin)
-print('\t'.join(str(d.get(k) or '-') for k in ('status', 'lease_key', 'mode', 'issue', 'pr', 'item_id')))")"
+  IFS=$'\t' read -r status lease_key mode issue pr item <<< "$(_fsm_run_fields "$info" status lease_key mode issue pr item_id)"
   [[ "$lease_key" == "-" ]] && lease_key=""
   [[ "$issue" == "-" ]] && issue=""
   [[ "$pr" == "-" ]] && pr=""
@@ -1660,6 +1806,13 @@ case "$cmd" in
         # before 2026-12-05) is refused.
         epic_item="" epic_retry_kind="" epic_diag="" epic_change="" epic_note=""
         epic_diag_set="" epic_change_set="" epic_diag_file="" epic_change_file="" epic_person=""
+        # --audit-fix <run id>: the fix run after an epic audit whose gaps are
+        # all inside the epic's scope (canon decisions/2026-12-20-pipeline-
+        # speed-plan.md item 2): no founder start. epic_audit.py fix-check
+        # allows it only on that run's trusted `verdict=INCOMPLETE scope=in`
+        # marker; then a start with no --retry is not refused
+        # retry_flag_required. Out-of-scope gaps keep the person's start.
+        epic_audit_fix="" epic_audit_base=""
         shift 2
         while [[ $# -gt 0 ]]; do
           case "$1" in
@@ -1691,6 +1844,12 @@ case "$cmd" in
               shift 2 ;;
             --person-start)
               epic_person=1; shift ;;
+            --audit-fix)
+              [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --audit-fix needs the audited run id"; exit 2; }
+              epic_audit_fix="$2"; shift 2 ;;
+            --audit-base)
+              [[ $# -ge 2 && -n "$2" ]] || { echo "ERROR: --audit-base needs the audit's origin commit"; exit 2; }
+              epic_audit_base="$2"; shift 2 ;;
             --auto-retry)
               echo "ERROR: --auto-retry was removed (canon 2026-12-05-retry-with-a-reason-not-by-count): use --retry flake --diagnosis-file PATH for the one plain retry, or --retry diagnosed --diagnosis-file PATH --change-file PATH [--note-file PATH]"
               exit 2 ;;
@@ -1702,6 +1861,35 @@ case "$cmd" in
         fi
         if [[ -n "$epic_retry_kind" && -n "$epic_person" ]]; then
           echo "ERROR: --person-start and --retry exclude each other"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" && -n "${epic_retry_kind}${epic_person}" ]]; then
+          echo "ERROR: --audit-fix excludes --retry and --person-start"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" && ! "$epic_audit_base" =~ ^[0-9a-f]{40}$ ]] || \
+           [[ -z "$epic_audit_fix" && -n "$epic_audit_base" ]]; then
+          echo "ERROR: --audit-fix needs --audit-base <40-hex sha>, and --audit-base needs --audit-fix"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" ]]; then
+          epic_fix_rc=0
+          epic_fix_out=$(AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" \
+            CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+            python3 "$(dirname "$0")/epic_audit.py" \
+            fix-check "$epic" "$epic_audit_fix" "$epic_audit_base" 2>/dev/null) || epic_fix_rc=$?
+          epic_fix_out="${epic_fix_out##*$'\n'}"
+          if [[ "$epic_fix_rc" != 0 || "$epic_fix_out" != "AUDIT_FIX_OK:${epic_label}:${epic_audit_fix}" ]]; then
+            epic_fix_why="${epic_fix_out#AUDIT_FIX_REFUSED:}"
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_${epic_fix_why:-check_failed}"
+            exit 3
+          fi
+          # Fail closed: the automatic fix run is recorded (ledger and the
+          # audited run's dir) before it starts; no record, no start. A
+          # deferred launch is tried again for the same audited run, which
+          # fix-check does not count.
+          if ! CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+               python3 "$(dirname "$0")/epic_audit.py" fix-record "$epic" "$epic_audit_fix" >/dev/null 2>&1; then
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_record_failed"
+            exit 3
+          fi
         fi
         if [[ -n "$epic_diag_set" && -n "$epic_diag_file" ]] || [[ -n "$epic_change_set" && -n "$epic_change_file" ]]; then
           echo "ERROR: give a text or its file, not both"; exit 2
@@ -1767,7 +1955,7 @@ case "$cmd" in
           echo "DISPATCH_REFUSED:${epic_label}:no_epic_item"
           exit 3
         fi
-        if [[ -z "$epic_retry_kind" ]]; then
+        if [[ -z "$epic_retry_kind" && -z "$epic_audit_fix" ]]; then
           # No --retry: while the epic's history window on this host is open
           # (a FAILED run or a retry run since the last person's start) the
           # start must be a person's (the item at Ready, or --person-start);
@@ -1816,6 +2004,15 @@ except Exception: print('')" 2>/dev/null || true)
         rc=0; _fsm_launch "$epic_label" epic "$epic" "$epic_label" --item-id "$epic_item" \
           --canon-dir "$epic_canon" --memory-dir "$epic_memory" ${epic_retry[@]+"${epic_retry[@]}"} || rc=$?
         trap - ERR
+        # One automatic fix run per person's start: record a person's start in
+        # the ledger once the run is launched (not deferred); run.json
+        # person_start records it as well.
+        if [[ "$rc" == 0 ]] && ! _fsm_log_token DISPATCH_DEFERRED >/dev/null; then
+          if [[ -n "$epic_person" ]]; then
+            AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" python3 "$(dirname "$0")/epic_audit.py" \
+              person-record "$epic" || true
+          fi
+        fi
         _fsm_outcome "$rc" "$epic_label" "DISPATCHED_EPIC:${epic}" DISPATCH_REFUSED DISPATCH_DEFERRED \
           "$epic_label"
         ;;
@@ -2259,9 +2456,10 @@ except Exception: print('')" 2>/dev/null || echo "")
     # A no-story PR: its class at this head. auto: the agent review decides.
     # claude_dir (the tooling pointer and .md files under .claude/ outside any
     # hooks/ folder whose frontmatter block is the same at base and head): two
-    # independent clean agent reviews of this head,
-    # read from the host's review records (review_record.py), never from
-    # GitHub; a FAIL recorded for this head refuses. approval (anything else
+    # independent clean agent reviews of this head started with the current
+    # PR body, read from the host's review records (review_record.py), never
+    # from GitHub; a FAIL recorded for this head and body refuses, and runs
+    # started with an older body count for nothing. approval (anything else
     # under .claude/: settings, hooks/ folders, non-.md files, a changed
     # frontmatter block; ADRs, product intent,
     # docs/development/): a person must have released this head
@@ -2269,7 +2467,8 @@ except Exception: print('')" 2>/dev/null || echo "")
     # release also stands against an agent FAIL: for approval enqueue reads
     # no verdict. dependency (only dependency manifests): the Dependabot
     # app's PR at this head (_dependabot_pr_trusted), else product code; then
-    # one clean recorded review run of this head and no FAIL.
+    # one clean recorded review run of this head and no FAIL, both with the
+    # current PR body. A body that cannot be read refuses (pr_body_unknown).
     if $enqueue_no_story; then
       # The first line only (no `| head`: under pipefail its early close kills the script).
       enqueue_check=$(_no_story_files_check "$pr" "$head_sha")
@@ -2286,7 +2485,11 @@ except Exception: print('')" 2>/dev/null || echo "")
       case "$enqueue_class" in
         "auto "*) ;;
         "claude_dir "*)
-          enqueue_reviews=$(_review_record_count "$pr" "$head_sha")
+          if ! enqueue_body_sha=$(_pr_body_sha256 "$pr"); then
+            echo "ENQUEUE_REFUSED:${pr}:pr_body_unknown"
+            exit 3
+          fi
+          enqueue_reviews=$(_review_record_count "$pr" "$head_sha" "$enqueue_body_sha")
           if [[ ! "$enqueue_reviews" =~ ^pass=([0-9]+)\ fail=([0-9]+)$ ]]; then
             echo "ENQUEUE_REFUSED:${pr}:claude_dir_review_records_unknown (at ${head_sha:0:7})"
             exit 3
@@ -2295,7 +2498,7 @@ except Exception: print('')" 2>/dev/null || echo "")
           enqueue_fail="${BASH_REMATCH[2]}"
           if [[ "$enqueue_fail" != "0" ]]; then
             echo "ENQUEUE_REFUSED:${pr}:claude_dir_needs_two_clean_reviews (have ${enqueue_pass} at ${head_sha:0:7})"
-            echo "  ${enqueue_fail} review run(s) FAILED this head; a FAIL blocks it. A new commit gets new reviews."
+            echo "  ${enqueue_fail} review run(s) FAILED this head with this PR body; a FAIL blocks it. A new commit or a body edit gets new reviews."
             exit 3
           fi
           if (( enqueue_pass < 2 )); then
@@ -2308,7 +2511,11 @@ except Exception: print('')" 2>/dev/null || echo "")
             echo "ENQUEUE_REFUSED:${pr}:no_story_product_code (${enqueue_class#dependency }): only the Dependabot app's manifest-only PR merges without an issue"
             exit 3
           fi
-          enqueue_reviews=$(_review_record_count "$pr" "$head_sha")
+          if ! enqueue_body_sha=$(_pr_body_sha256 "$pr"); then
+            echo "ENQUEUE_REFUSED:${pr}:pr_body_unknown"
+            exit 3
+          fi
+          enqueue_reviews=$(_review_record_count "$pr" "$head_sha" "$enqueue_body_sha")
           if [[ ! "$enqueue_reviews" =~ ^pass=([0-9]+)\ fail=([0-9]+)$ ]]; then
             echo "ENQUEUE_REFUSED:${pr}:dependency_review_records_unknown (at ${head_sha:0:7})"
             exit 3
@@ -3003,6 +3210,151 @@ except OSError as e:
       "--memory=${fl_memory}"
     ;;
 
+  wake)
+    # Usage: po-act.sh wake <RUN_ID> --slice <N> --note-file <PATH>
+    # Orc starts one owner turn in a live epic run: an event that points the
+    # owner at a note below the run's memory folder (fsm/wake.py; cfgms-tooling #170).
+    wk_run="${1:-}"
+    shift || true
+    wk_slice="" wk_note=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --slice|--note-file)
+          [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
+          [[ "$1" == --slice ]] && wk_slice="$2" || wk_note="$2"
+          shift 2 ;;
+        *) echo "ERROR: wake <RUN_ID> --slice <N> --note-file <PATH>: unknown argument"; exit 2 ;;
+      esac
+    done
+    [[ -n "$wk_note" ]] || { echo "ERROR: wake needs --note-file <PATH>"; exit 2; }
+    if [[ ! "$wk_run" =~ $FSM_RUN_ID_RE ]]; then
+      echo "FSM_WAKE_REFUSED:$(printf '%s' "$wk_run" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-128):invalid_run_id"
+      exit 3
+    fi
+    wk_info=$(python3 "$FSM_RUNINDEX" show "$wk_run" 2>/dev/null) || { echo "FSM_WAKE_REFUSED:${wk_run}:unknown_run"; exit 3; }
+    IFS=$'\t' read -r wk_status wk_mode wk_lease <<< "$(_fsm_run_fields "$wk_info" status mode lease_key)"
+    [[ "$wk_mode" == "epic" ]] || { echo "FSM_WAKE_REFUSED:${wk_run}:not_epic"; exit 3; }
+    [[ "$wk_status" == "live" ]] || { echo "FSM_WAKE_REFUSED:${wk_run}:not_live:${wk_status}"; exit 3; }
+    if [[ "$wk_lease" == "-" || "$(_lease_holder_state "$wk_lease")" != "me" ]]; then
+      echo "FSM_WAKE_REFUSED:${wk_run}:lease_not_held"
+      exit 3
+    fi
+    [[ "$wk_note" == /* ]] || wk_note="$(pwd)/${wk_note}"
+    python3 "$FSM_WAKE" request --run-id "$wk_run" --run-dir "${FSM_RUNS_BASE}/${wk_run}" \
+      "--slice=${wk_slice}" "--note-file=${wk_note}"
+    ;;
+
+  stop-run)
+    # Usage: po-act.sh stop-run <RUN_ID> (--reason TEXT | --reason-file PATH)
+    # Orc ends a live epic run cleanly (fsm/stop_request.py; header above).
+    sr_run="${1:-}"
+    shift || true
+    sr_reason="" sr_reason_file=""
+    while [[ $# -gt 0 ]]; do
+      case "$1" in
+        --reason|--reason-file)
+          [[ $# -ge 2 ]] || { echo "ERROR: $1 needs a value"; exit 2; }
+          [[ "$1" == --reason ]] && sr_reason="$2" || sr_reason_file="$2"
+          shift 2 ;;
+        *) echo "ERROR: stop-run <RUN_ID> (--reason TEXT | --reason-file PATH): unknown argument"; exit 2 ;;
+      esac
+    done
+    if [[ ! "$sr_run" =~ $FSM_RUN_ID_RE ]]; then
+      echo "FSM_STOP_REFUSED:$(printf '%s' "$sr_run" | tr -c 'A-Za-z0-9._-' '_' | cut -c1-128):invalid_run_id"
+      exit 3
+    fi
+    sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || { echo "FSM_STOP_REFUSED:${sr_run}:unknown_run"; exit 3; }
+    IFS=$'\t' read -r sr_status sr_mode sr_lease sr_item <<< "$(_fsm_run_fields "$sr_info" status mode lease_key item_id)"
+    sr_dir="${FSM_RUNS_BASE}/${sr_run}"
+    [[ "$sr_mode" == "epic" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_epic"; exit 3; }
+    # A crashed run whose supervisor was too old to read a stop request it
+    # has (it was signalled, and its abandon did not finish): the abandon
+    # is done again. A resume would run the same old snapshot.
+    sr_retry=""
+    if [[ "$sr_status" == "crashed" && -f "${sr_dir}/stop-request.json" ]] \
+        && python3 "$FSM_STOP" old-run --run-dir "$sr_dir"; then
+      sr_retry=1
+    fi
+    [[ "$sr_status" == "live" || -n "$sr_retry" ]] || { echo "FSM_STOP_REFUSED:${sr_run}:not_live:${sr_status}"; exit 3; }
+    sr_lstate=$([[ "$sr_lease" == "-" ]] && echo none || _lease_holder_state "$sr_lease")
+    # a retry (the run has no supervisor) also takes a lease that is free
+    # or expired; never another host's, and never one that cannot be read
+    if [[ "$sr_lstate" != "me" && ( -z "$sr_retry" || ( "$sr_lstate" != "free" && "$sr_lstate" != "expired" ) ) ]]; then
+      echo "FSM_STOP_REFUSED:${sr_run}:lease_not_held"
+      exit 3
+    fi
+
+    # _sr_abandon: end a run whose old supervisor has exited (FSM_STOPPED:
+    # <run>:abandoned), then set its item Blocked. When the abandon fails:
+    # FSM_STOP_SIGNALLED_NOT_ENDED:<run>:abandon_failed (stop-run again
+    # repeats it), and the item is set Blocked too: no supervisor runs it.
+    _sr_abandon() {
+      local ab rc=0
+      ab=$(CFGMS_FSM_PIPELINE_HELPER="$PIPELINE_HELPER" python3 "$FSM_SUPERVISOR" abandon "$sr_run" \
+        --reason stopped_by_orc 2>&1) || rc=$?
+      [[ -n "$ab" ]] && printf '%s\n' "$ab"
+      if [[ -n "${sr_item:-}" && "$sr_item" != "-" ]]; then
+        bash "$PROJECT_QUEUE" update-field "$sr_item" status "Blocked" >/dev/null 2>&1 \
+          || echo "FSM_STOP_WARNING:${sr_run}:item_not_blocked"
+      fi
+      if [[ "$rc" != 0 ]]; then
+        echo "FSM_STOP_SIGNALLED_NOT_ENDED:${sr_run}:abandon_failed"
+      else
+        echo "FSM_STOPPED:${sr_run}:abandoned"
+      fi
+      exit 0
+    }
+    [[ -n "$sr_retry" ]] && _sr_abandon
+
+    if [[ -n "$sr_reason_file" && "$sr_reason_file" != /* ]]; then
+      sr_reason_file="$(pwd)/${sr_reason_file}"
+    fi
+    sr_rc=0
+    sr_out=$(python3 "$FSM_STOP" request --run-id "$sr_run" --run-dir "$sr_dir" \
+      "--reason=${sr_reason}" "--reason-file=${sr_reason_file}") || sr_rc=$?
+    printf '%s\n' "$sr_out"
+    [[ "$sr_rc" == 0 ]] || exit "$sr_rc"
+    sr_wait="${CFGMS_STOP_WAIT_SECS:-120}"
+    [[ "$sr_wait" =~ ^[0-9]+$ ]] || sr_wait=120
+    SECONDS=0
+    if [[ "$sr_out" == FSM_STOP_SIGNALLED:* ]]; then
+      # An old supervisor was sent SIGTERM (stop_request.py). It exits as
+      # after a crash; then the run is abandoned and its item set Blocked.
+      while (( SECONDS < sr_wait )); do
+        sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""
+        [[ -n "$sr_info" ]] && IFS=$'\t' read -r sr_status sr_state sr_why <<< "$(_fsm_run_fields "$sr_info" status state reason)"
+        [[ "$sr_status" == "live" || "$sr_status" == "starting" || "$sr_status" == "hung" ]] || break
+        sleep 2
+      done
+      case "$sr_status" in
+        crashed) _sr_abandon ;;
+        done|abandoned) echo "FSM_STOP_ENDED_OTHERWISE:${sr_run}:${sr_state}:${sr_why}"; exit 0 ;;
+        # still running: the signal was lost in a step that catches every
+        # exception, or the supervisor is slow to exit. stop-run again.
+        *) echo "FSM_STOP_SIGNALLED_NOT_ENDED:${sr_run}:still_live"; exit 0 ;;
+      esac
+    fi
+    while (( SECONDS < sr_wait )); do
+      sr_info=$(python3 "$FSM_RUNINDEX" show "$sr_run" 2>/dev/null) || sr_info=""
+      if [[ -n "$sr_info" ]]; then
+        IFS=$'\t' read -r sr_status sr_state sr_why <<< "$(_fsm_run_fields "$sr_info" status state reason)"
+        # Only a finished run counts. A run that ended another way (it was
+        # already at its end when the request came) is said so: its item and
+        # retry history are not those of a stop.
+        if [[ "$sr_status" == "done" || "$sr_status" == "abandoned" ]]; then
+          if [[ "$sr_state" == "FAILED" && "$sr_why" == "stopped_by_orc" ]]; then
+            echo "FSM_STOPPED:${sr_run}"
+          else
+            echo "FSM_STOP_ENDED_OTHERWISE:${sr_run}:${sr_state}:${sr_why}"
+          fi
+          exit 0
+        fi
+      fi
+      sleep 2
+    done
+    echo "FSM_STOP_PENDING:${sr_run}"
+    ;;
+
   block)
     # Usage: po-act.sh block <ISSUE_NUM|ITEM_ID> <reason>
     # Sets project status to Blocked. For a public issue, also posts an escalation
@@ -3052,6 +3404,39 @@ except OSError as e:
       bash "$PROJECT_QUEUE" update-field "$arg" status "$new_status" >/dev/null 2>&1 || true
     fi
     echo "UNBLOCKED:$arg${mode:+ ($mode)}"
+    ;;
+
+  audit-close)
+    # Usage: po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
+    #        [--scope in|out] [--base <sha>] [--expect-run <id>]
+    # (cfgms-tooling #150; the logic and the result lines are in audit_close.py)
+    AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PROJECT_QUEUE="$PROJECT_QUEUE" \
+      AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
+      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
+      python3 "$(dirname "$0")/audit_close.py" "$@"
+    ;;
+
+  audit-context)
+    # Usage: po-act.sh audit-context <N> (epic_audit.py context; read-only)
+    if [[ "$#" -ne 1 || ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+      echo "AUDIT_CONTEXT_REFUSED:usage"
+      exit 2
+    fi
+    _notes_paths
+    AUDIT_CLOSE_REPO="$REPO" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
+      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
+      python3 "$(dirname "$0")/epic_audit.py" context "$1" --memory "$notes_dir" \
+      --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md"
+    ;;
+
+  audit-diff)
+    # Usage: po-act.sh audit-diff <sha> (epic_audit.py diff; read-only). The
+    # sha is checked here and in epic_audit.py; no other argument reaches git.
+    if [[ "$#" -ne 1 || ! "$1" =~ ^[0-9a-f]{40}$ ]]; then
+      echo "AUDIT_DIFF_REFUSED:usage"
+      exit 2
+    fi
+    python3 "$(dirname "$0")/epic_audit.py" diff "$1" --repo-dir "$REPO_ROOT"
     ;;
 
   adr-publish-sweep)

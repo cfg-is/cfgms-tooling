@@ -272,6 +272,38 @@ class TestSecrets(RepoCase):
         self.assertIsNotNone(secrets_scan.scanner_hook("image"))
 
 
+class TestFakeLogReader(unittest.TestCase):
+    """Fixture.records() and git_calls() read a fake-tool log while a fake
+    may still append to it (cfgms-tooling #189)."""
+
+    def setUp(self):
+        self.f = L.Fixture("fsm-log")
+
+    def tearDown(self):
+        self.f.cleanup()
+
+    def test_a_half_written_last_line_is_left_out(self):
+        complete = (json.dumps({"tool": "gh", "argv": ["a"]}) + "\n"
+                    + json.dumps({"tool": "docker", "argv": ["b"]}) + "\n")
+        cut = '{"tool": "gh", "argv": ["lease-re'
+        self.f.log.write_text(complete + cut)
+        self.assertEqual(self.f.records(), [{"tool": "gh", "argv": ["a"]},
+                                            {"tool": "docker", "argv": ["b"]}])
+        self.assertEqual(self.f.records("gh"), [{"tool": "gh", "argv": ["a"]}])
+        self.f.gitlog.write_text(json.dumps({"argv": ["status"]}) + "\n"
+                                 + json.dumps({"argv": ["fetch"]}) + "\n" + '{"cwd": "/x", "ar')
+        self.assertEqual(self.f.git_calls(), [{"argv": ["status"]}, {"argv": ["fetch"]}])
+
+    def test_a_complete_line_that_is_not_json_still_raises(self):
+        self.f.log.write_text(json.dumps({"tool": "gh"}) + "\n" + "not json at all\n")
+        with self.assertRaises(json.JSONDecodeError):
+            self.f.records()
+
+    def test_no_log_is_no_records(self):
+        self.assertEqual(self.f.records(), [])
+        self.assertEqual(self.f.git_calls(), [])
+
+
 class TestOutputs(unittest.TestCase):
     def setUp(self):
         self.f = L.Fixture("fsm-out")
@@ -390,6 +422,7 @@ class TestValidatorAndAgentArgv(RepoCase):
         r = validator.run_validator(D(), ["run", "-d"], "cfg-validate-1", 1, self.run / "v.log")
         self.assertEqual(r["verdict"], "infra_error")
         self.assertTrue(r["timed_out"])
+        self.assertEqual(r["infra_kind"], "timeout")
         self.assertEqual([c[0] for c in calls], ["rm", "run", "wait", "kill", "rm"])
 
     def test_failed_validation_keeps_failure_lines_beyond_the_tail(self):
@@ -430,6 +463,172 @@ class TestValidatorAndAgentArgv(RepoCase):
         self.assertEqual(r["verdict"], "pass")
         self.assertEqual(asked, [validator.LOG_TAIL_LINES])
         self.assertNotIn("failure lines", r["log_tail"])
+
+    def verdict_for(self, lines, code=2):
+        log = "\n".join(lines + ["make[1]: *** [Makefile:613: test-go-group-rest] Error 1",
+                                 "make: *** [Makefile:1776: test-commit] Error 2"])
+
+        class D:
+            def rm_force(self, n): pass
+            def run_detached(self, argv): pass
+            def wait(self, n, t): return code
+            def kill(self, n): pass
+            def logs_tail(self, n, lines): return log
+        return validator.run_validator(D(), ["run", "-d"], "cfg-validate-1", 1, self.run / "v.log")
+
+    def test_a_go_test_binary_killed_with_no_fail_line_is_an_infra_error(self):
+        r = self.verdict_for(["ok  \tgithub.com/x/a\t1.0s", "signal: killed",
+                              "FAIL\tgithub.com/x/b\t40.1s", "ok  \tgithub.com/x/c\t2.0s", "FAIL"])
+        self.assertEqual(r["verdict"], "infra_error")
+        self.assertEqual(r["exit_code"], 2)
+        self.assertIn("killed or timed out", r["log_tail"])
+        self.assertEqual(r["infra_kind"], "killed")
+
+    def test_infra_kind_names_the_cause(self):
+        self.assertEqual(self.verdict_for([], code=137)["infra_kind"], "killed")
+        for code in (125, 126, 127):
+            with self.subTest(code=code):
+                r = self.verdict_for([], code=code)
+                self.assertEqual((r["verdict"], r["infra_kind"]), ("infra_error", "docker"))
+        self.assertEqual(self.verdict_for(["--- FAIL: TestX (0.0s)"])["infra_kind"], "")
+        self.assertEqual(self.verdict_for([], code=0)["infra_kind"], "")
+
+    def test_a_compile_killed_is_an_infra_error(self):
+        r = self.verdict_for(["# github.com/x/api", "compile: signal: killed",
+                              "FAIL\tgithub.com/x/api [build failed]"])
+        self.assertEqual(r["verdict"], "infra_error")
+
+    def test_a_go_test_timeout_with_a_long_goroutine_dump_is_an_infra_error(self):
+        r = self.verdict_for(["ok  \tgithub.com/x/a\t1.0s", "panic: test timed out after 10m0s",
+                              "\trunning tests:", "\t\tTestHang (10m0s)", ""]
+                             + [f"goroutine {i} [chan receive]:" for i in range(3000)]
+                             + ["FAIL\tgithub.com/x/b\t600.1s"])
+        self.assertEqual(r["verdict"], "infra_error")
+
+    def test_a_test_killed_by_go_test_after_its_timeout_is_an_infra_error(self):
+        r = self.verdict_for(["*** Test killed with quit: ran too long (11m0s).",
+                              "FAIL\tgithub.com/x/b\t660.0s"])
+        self.assertEqual(r["verdict"], "infra_error")
+
+    def test_an_api_shard_killed_or_without_a_status_is_an_infra_error(self):
+        compiling = "  Compiling the features/controller/api test binary once (shards exec it)..."
+        for lines in (
+            [compiling, "/bin/bash: line 1: 4321 Killed                  \"/tmp/x/api.test\" -test.short",
+             "PASS", "❌ shard 2: the features/controller/api test binary exited 137"],
+            [compiling, "PASS", "❌ shard 1: no readable exit status - the shard was launched but never "
+                                "recorded a result (killed by the OOM killer or a signal, or its output "
+                                "could not be written). Failing closed."],
+            [compiling, "panic: test timed out after 10m0s", "goroutine 1 [running]:",
+             "❌ shard 0: the features/controller/api test binary exited 2"],
+        ):
+            with self.subTest(lines=lines[1]):
+                self.assertEqual(self.verdict_for(lines)["verdict"], "infra_error")
+
+    def test_a_recipe_killed_with_no_package_line_is_an_infra_error(self):
+        r = self.verdict_for(["ok  \tgithub.com/x/a\t1.0s",
+                              "make[1]: *** [Makefile:613: test-go-group-controller-core] Killed"])
+        self.assertEqual(r["verdict"], "infra_error")
+
+    def test_a_real_fail_line_anywhere_is_still_a_fail(self):
+        for lines in (
+            # a test failed, another package was killed
+            ["--- FAIL: TestReal (0.01s)", "FAIL", "FAIL\tgithub.com/x/a\t1.0s",
+             "signal: killed", "FAIL\tgithub.com/x/b\t40.1s"],
+            ["    --- FAIL: TestReal/sub (0.01s)", "signal: killed", "FAIL\tgithub.com/x/b\t40.1s"],
+            ["WARNING: DATA RACE", "signal: killed", "FAIL\tgithub.com/x/b\t40.1s"],
+            # one package killed, another failed with no kill (a panic outside a test)
+            ["signal: killed", "FAIL\tgithub.com/x/b\t40.1s", "ok  \tgithub.com/x/c\t1.0s",
+             "panic: boom", "FAIL\tgithub.com/x/d\t0.2s"],
+            # a build error
+            ["# github.com/x/a", "a.go:3:1: syntax error", "FAIL\tgithub.com/x/a [build failed]"],
+            # shard 0 passed with a kill line in its output; shard 1 panicked
+            ["  Compiling the features/controller/api test binary once...",
+             "    stop_test.go:9: child exited: signal: killed", "PASS",
+             "panic: boom", "goroutine 1 [running]:",
+             "❌ shard 1: the features/controller/api test binary exited 2"],
+            # a shard exited 1 with no kill and no timeout
+            ["  Compiling the features/controller/api test binary once...", "FAIL",
+             "❌ shard 3: the features/controller/api test binary exited 1"],
+            # a lint failure after a passing verbose test logged a killed child
+            ["=== RUN   TestStop", "    stop_test.go:9: child exited: signal: killed",
+             "--- PASS: TestStop (0.10s)", "ok  \tgithub.com/x/a\t1.0s",
+             "pkg/x/a.go:9:2: ineffectual assignment to err (ineffassign)"],
+        ):
+            with self.subTest(lines=lines[0]):
+                self.assertEqual(self.verdict_for(lines)["verdict"], "fail")
+
+    def test_an_exit_code_zero_with_kill_lines_is_a_pass(self):
+        r = self.verdict_for(["    stop_test.go:9: child exited: signal: killed"], code=0)
+        self.assertEqual(r["verdict"], "pass")
+
+    def test_skip_go_race_only_when_every_path_is_on_the_allowlist(self):
+        cases = {
+            # on the allowlist: nothing Go builds, embeds or reads in a test
+            ".github/ISSUE_TEMPLATE/bug.md": True,
+            ".github/dependabot.yml": True,
+            "web/src/app.ts": True,
+            "web/package.json": True,
+            ".claude/commands/orc.md": True,
+            ".claude/settings.json": True,
+            "assets/logo.png": True,
+            "docs/img/flow.svg": True,
+            # off the allowlist: Go runs
+            "src/new.go": False,
+            ".github/workflows/test-suite.yml": False,   # Go tests check workflow wiring
+            "web/embed.go": False,
+            "web/dist/index.html": False,          # //go:embed all:dist
+            ".claude/agents/reviewer.md": False,   # scripts/complexity/wiring_test.go reads one
+            ".claude/tooling": False,              # the submodule pointer
+            "docs/readme.md": False,               # Go tests read docs/
+            "README.md": False,
+            "CLAUDE.md": False,
+            "Makefile": False,
+            "go.mod": False,
+            "features/x/schema.sql": False,
+            "features/x/policy.yaml": False,
+            "pkg/x/testdata/logo.png": False,
+            "test/fixtures/logo.png": False,
+            "scripts/check.sh": False,
+        }
+        for path, want in cases.items():
+            with self.subTest(path=path):
+                self.assertEqual(validator.non_go_path(path), want)
+
+    def test_skip_go_race_reads_the_diff_and_fails_closed(self):
+        def tree_with(path):
+            f = self.A / path
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text("x\n")
+            t = self.snap().tree
+            f.unlink()
+            return t
+        self.assertTrue(validator.skip_go_race(self.R, self.base, tree_with("web/src/app.ts")))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("docs/readme.md")))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("src/new.go")))
+        # one Go path among non-Go paths: Go runs
+        (self.A / "web").mkdir(exist_ok=True)
+        (self.A / "web" / "a.ts").write_text("x\n")
+        (self.A / "src").mkdir(exist_ok=True)
+        (self.A / "src" / "b.go").write_text("package src\n")
+        self.assertFalse(validator.skip_go_race(self.R, self.base, self.snap().tree))
+        # a deleted Go file
+        with_go = self.R.commit_tree(self.snap().tree, [self.base], "add b.go\n")
+        (self.A / "src" / "b.go").unlink()
+        self.assertFalse(validator.skip_go_race(self.R, with_go, self.snap().tree))
+        # no change, or a diff that cannot be read: Go runs
+        self.assertFalse(validator.skip_go_race(self.R, self.base, self.base_tree))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, "0" * 40))
+
+    def test_validator_argv_asks_to_skip_the_go_race_groups_only_when_told(self):
+        def argv(**kw):
+            return validator.docker_argv("cfg-validate-7", "run1", 1, "epic", "epic=7", "/c/repo",
+                                         Path("/c/cache"), base_branch="develop", **kw)
+        self.assertNotIn(f"{validator.SKIP_GO_RACE_ENV}=1", argv())
+        self.assertNotIn(f"{validator.SKIP_GO_RACE_ENV}=1", argv(skip_go_race=False))
+        a = argv(skip_go_race=True)
+        i = a.index(f"{validator.SKIP_GO_RACE_ENV}=1")
+        self.assertEqual(a[i - 1], "-e")
+        self.assertLess(i, a.index("--entrypoint"))
 
     def agent_argv(self, **kw):
         base = dict(name="cfg-agent-7", mode="issue", kind="implement", seq=1, run_id="r",

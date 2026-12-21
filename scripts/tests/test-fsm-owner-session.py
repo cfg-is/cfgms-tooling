@@ -72,6 +72,19 @@ class TestArgv(unittest.TestCase):
         OS.assert_owner_argv(argv(cred_args=["-v", f"/c/creds.json:{OS.CREDENTIALS_MOUNT}"]),
                              "/h/cfgms-canon", "/h/cfgms-memory")
 
+    def test_the_turn_ends_when_the_owner_ends_it(self):
+        # Issue #183: a ceiling of 0 let `claude -p` wait for helpers with no
+        # limit, so the turn ran on after the owner ended it. The container
+        # and the turn script must both set the same small ceiling.
+        a = argv()
+        envs = [a[i + 1] for i, x in enumerate(a) if x == "-e"]
+        ceiling = [e for e in envs if e.startswith("CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=")]
+        self.assertEqual(ceiling, [f"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS={OS.OWNER_BG_WAIT_CEILING_MS}"])
+        self.assertGreater(OS.OWNER_BG_WAIT_CEILING_MS, 0)
+        self.assertLessEqual(OS.OWNER_BG_WAIT_CEILING_MS, 60000)
+        turn = (TOOLING / "devcontainer" / "fsm-owner-turn.sh").read_text(encoding="utf-8")
+        self.assertIn(f"\nFOT_BG_WAIT_CEILING_MS={OS.OWNER_BG_WAIT_CEILING_MS}\n", turn)
+
     def test_no_model_session_or_prompt_in_the_run_argv(self):
         joined = " ".join(argv())
         for bad in ("CFGMS_FSM_MODEL", "CFGMS_FSM_PROMPT", "session", "GH_TOKEN", "GITHUB_TOKEN",

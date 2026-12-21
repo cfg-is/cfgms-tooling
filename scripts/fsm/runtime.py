@@ -59,10 +59,15 @@ def binary():
 
 
 def agent_run_args(runtime=None):
-    """Options every `run` needs when the container drops to the `agent` user
-    and writes bind-mounted host folders. Empty for docker."""
+    """Options every podman `run` gets. Empty for docker.
+
+    `--user 0` and keep-id: the container drops to the `agent` user and writes
+    bind-mounted host folders. `--init`: PID 1 is then podman's init, which
+    reaps orphaned processes. Without it PID 1 is the entrypoint's `runuser`,
+    which never reaps, and a long owner run fills the container with zombies
+    until podman's pids limit stops every fork."""
     if (runtime or name()) == PODMAN:
-        return ["--user", "0", f"--userns=keep-id:uid={AGENT_UID},gid={AGENT_GID}"]
+        return ["--init", "--user", "0", f"--userns=keep-id:uid={AGENT_UID},gid={AGENT_GID}"]
     return []
 
 

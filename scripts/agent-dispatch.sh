@@ -61,7 +61,7 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/atomic-lock.sh"
 # shellcheck source=lib/container-runtime.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
 
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop): clones start
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main): clones start
 # from it, and fix/resolve agents work only on PRs based on it.
 # shellcheck source=lib/base-branch.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
@@ -447,23 +447,41 @@ print(json.dumps(rec, separators=(",", ":")))
 }
 
 # ---------------------------------------------------------------------------
-# Resource-based admission gate (replaces the hand-tuned container count).
-# A new agent container is admitted only if launching one keeps the host within
-# its ceilings: RAM under 90% (by default measured use plus a burst reservation
-# for each recently started agent, CFGMS_AGENT_MEM_MODE=live; `reserve` keeps a
-# fixed reservation per agent — see the memory section below), disk under 90%
-# (reservation-based — a container holds its disk for its whole life), and the measured 1-min
-# CPU load average under 90% of cores (utilization-based — agents are bursty, so
-# a static per-core reservation caps the host far below real capacity). Per-host
-# and self-tuning — a big box runs more, a laptop fewer, and it adapts to
-# whatever else is already running. A coarse 2×ncpu count ceiling is a
-# runaway-loop backstop, not the primary limit.
+# Resource-based admission gate, from the host's measured use at launch time
+# (Issue #149). A new agent container is admitted only if launching one keeps
+# the host within its ceilings:
+#   - memory: MemAvailable, less a burst reservation (CFGMS_AGENT_MEM_BURST_MB,
+#     default 1024) for each agent started in the last
+#     CFGMS_AGENT_MEM_WARMUP_SECONDS (default 300), is above 25% of MemTotal
+#     (CFGMS_AGENT_MEM_CEIL, default 0.75 of MemTotal in use) at launch time
+#     (CFGMS_AGENT_MEM_MODE=live; `reserve` keeps a fixed reservation per
+#     agent — see the memory section);
+#   - disk under 90% (reservation-based — a container holds its disk for its
+#     whole life);
+#   - CPU: the measured 5-minute load average plus CFGMS_AGENT_CPU_LOAD for
+#     each FRESH agent (started within CFGMS_AGENT_FRESH_SECONDS, default 300:
+#     the load average has not caught up with it yet) is under
+#     CFGMS_AGENT_CPU_CEIL (default 0.65) of the cores. An agent past that
+#     window counts at its measured load only: owners mostly wait on the model
+#     and burst only for builds and tests.
+# Memory and CPU admit a start while measured use is under the ceiling
+# (slots_under); the strict memory fallback (`reserve`) and disk keep the
+# rule that a whole reservation must fit.
+# Per-host and self-tuning: the same fractions fit any host size. Two counts
+# stay: CFGMS_AGENT_LAUNCH_LIMIT (default 12) holds launch-kind starts, because
+# model usage, not the host, is often the real limit and it does not grow with
+# the host; a 2×ncpu count is a runaway-loop backstop for every kind.
+#
+# CFGMS_AGENT_CAPACITY_GATE=off is the one override: the gate computes as
+# usual, then admits (CAPACITY_OK ... (gate off), JSON "gate": "off"). Every
+# launch path asks this function (po-act.sh, the FSM capacity probe
+# fsm/adapters.py capacity_ok, review-pr), so the override reaches them all.
 #
 # All thresholds are env-overridable; the per-agent RAM/disk figures default to
 # the docker run reservations (--memory=4g, plus a disk allowance covering the
 # clone + go build/mod cache growth). The CPU gate uses CFGMS_AGENT_CPU_LOAD
-# (expected sustained cores per agent, ~1.5) against live load, not the
-# container's --cpus limit.
+# (expected load of one agent while it starts, ~1.5) against live load, not
+# the container's --cpus limit.
 # ---------------------------------------------------------------------------
 _capacity_compute() {
   # _capacity_compute <line|json> [launch|review]
@@ -478,7 +496,12 @@ _capacity_compute() {
   # the slice validator of fsm/epic.py, the PR validator of fsm/prvalidate.py)
   # needs only one free slot: they share the reserve. The reserve is not
   # applied on an idle host (running == 0), so a host whose total capacity is a
-  # single slot can still start dev work.
+  # single slot can still start dev work. The reserve is taken from the
+  # shared slots (memory, disk, CPU, backstop count), which come from measured
+  # use: it holds an owner start only when those leave no more than the
+  # reserve, that is when the host is near a ceiling, never when measured use
+  # is well under them. The launch limit (CFGMS_AGENT_LAUNCH_LIMIT) holds only
+  # launches and is not reduced by the reserve: reviews never wait on it.
   local mode="${1:-line}" kind="${2:-launch}" running docker_root
   # Where docker is absent (CI lint/test containers, a non-Docker host) there are
   # by definition zero agent containers running. Guard the probe: without the
@@ -523,21 +546,60 @@ _capacity_compute() {
   python3 - <<'PY'
 import os
 import shutil
+import sys
+# CFGMS_AGENT_CAPACITY_GATE=off admits whatever happens below: a setting that
+# makes the computation raise (e.g. CFGMS_AGENT_REVIEW_RESERVE=nan) must not
+# turn the override into a refusal, since the FSM probe (fsm/adapters.py
+# capacity_ok) reads this answer. The hook prints the admitted answer and
+# exits 0; SystemExit does not reach it.
+GATE_OFF = os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") == "off"
+if GATE_OFF:
+    def _gate_off_hook(exc_type, exc, tb):
+        if os.environ.get("CAP_MODE") == "json":
+            import json
+            print(json.dumps({"can_launch": True, "free_slots": 1, "raw_free_slots": 1,
+                              "review_reserve": 0, "owner_free_slots": 1, "gate": "off",
+                              "binding": "unknown", "kind": os.environ.get("CAP_KIND", "launch"),
+                              "error": "internal_error:" + exc_type.__name__}))
+        else:
+            print(f"CAPACITY_OK:slots=1 (gate off; internal_error:{exc_type.__name__})")
+        sys.stdout.flush()
+        os._exit(0)
+    sys.excepthook = _gate_off_hook
 def f(k, d):
     try: return float(os.environ[k])
     except Exception: return d
 per_cpu  = f("CFGMS_AGENT_CPUS", 4)
 per_disk = f("CFGMS_AGENT_DISK_GB", 8) * 1024**3
-mem_ceil  = f("CFGMS_AGENT_MEM_CEIL", 0.90)
+# MemAvailable must stay above (1 - CFGMS_AGENT_MEM_CEIL) of MemTotal: 25%.
+mem_ceil  = f("CFGMS_AGENT_MEM_CEIL", 0.75)
 disk_ceil = f("CFGMS_AGENT_DISK_CEIL", 0.90)
-cpu_ceil  = f("CFGMS_AGENT_CPU_CEIL", 0.90)
+# The 5-minute load must stay under CFGMS_AGENT_CPU_CEIL of the cores: 65%.
+cpu_ceil  = f("CFGMS_AGENT_CPU_CEIL", 0.65)
 running = int(float(os.environ.get("CAP_RUNNING", "0") or 0))
 ncpu = os.cpu_count() or 1
+if os.environ.get("CFGMS_TEST_SEAMS") == "1":
+    # Test seam: a fixed core count, so the slot math is host-independent.
+    try:
+        _n = int(os.environ["CFGMS_TEST_NCPU"])
+        if _n >= 1:
+            ncpu = _n
+    except Exception:
+        pass
 
 def slots_for(budget, used, per):
     # how many more `per`-sized units fit under `budget` given current `used`
     if per <= 0: return 999
     return int((budget - used) // per)
+
+def slots_under(budget, used, per):
+    # Admission from measured use (Issue #149): a start is admitted while the
+    # measured use (plus the reservation of fresh agents) is under `budget`,
+    # so the count is the starts that each still begin under it:
+    # ceil((budget - used) / per) when used < budget, else 0.
+    if per <= 0: return 999
+    if not used < budget: return 0
+    return int(math.ceil((budget - used) / per))
 
 # ---- Memory -------------------------------------------------------------
 # Two modes (CFGMS_AGENT_MEM_MODE):
@@ -551,7 +613,11 @@ def slots_for(budget, used, per):
 #                   run that waits for an outside signal reserves nothing). Its memory use lags its start, so it holds a
 #                   burst reservation; an agent past the window counts at its
 #                   real use, which MemTotal - MemAvailable already holds.
-#                   Slot size: the burst. An FSM start that the gate gives is
+#                   Slot size: the burst (default 1024 MB, window 300 s).
+#                   A start is admitted while used is under the budget
+#                   (slots_under): MemAvailable less the bursts of fresh
+#                   agents stays above (1 - CFGMS_AGENT_MEM_CEIL) = 25% of
+#                   MemTotal at launch time. An FSM start that the gate gives is
 #                   an in-flight run (or its container) at the next decision,
 #                   so FSM starts in one cycle each take a burst. review-pr
 #                   and the slice and PR validators (kind review) recheck the
@@ -600,8 +666,13 @@ def setting(k, d, allow_zero=False):
 # CFGMS_AGENT_CPU_LOAD=0 do for theirs).
 per_mem_mb = setting("CFGMS_AGENT_MEM_MB", 4096, allow_zero=True)
 per_mem = per_mem_mb * MIB
-burst = setting("CFGMS_AGENT_MEM_BURST_MB", per_mem_mb) * MIB
-warmup = setting("CFGMS_AGENT_MEM_WARMUP_SECONDS", 600)
+# The burst of a fresh agent defaults to 1024 MB (never above
+# CFGMS_AGENT_MEM_MB, so CFGMS_AGENT_MEM_MB=0 still means "memory does not
+# bind"). Issue #149: 7-8 owners used about 6.5 GB of host memory together,
+# under 1 GB each, so the old 4096 MB burst for 600 s held starts on a host
+# with 24 GB available. The window is the CPU fresh window's default.
+burst = setting("CFGMS_AGENT_MEM_BURST_MB", min(1024, per_mem_mb)) * MIB
+warmup = setting("CFGMS_AGENT_MEM_WARMUP_SECONDS", 300)
 probe_timeout = setting("CFGMS_AGENT_MEM_PROBE_TIMEOUT", 10)
 mode_req = (os.environ.get("CFGMS_AGENT_MEM_MODE") or "live").strip().lower()
 reserved_runs = int(float(os.environ.get("CAP_RESERVED", "0") or 0))
@@ -669,39 +740,63 @@ def parse_started(s):
     if t < 0: return None
     return t
 
-def probe_warming():
-    # (warming container count, fallback reason or None)
+_probe_cache = []
+
+def probe_ages():
+    # (ages, fallback reason or None). One entry per live agent container: its
+    # age in seconds since its start (negative: a start in the future, clock
+    # skew), or 0.0 for a restarting container (it starts again from the
+    # beginning). A container that stopped since the listing has no entry.
+    # The runtime is asked once; memory (warm-up window) and CPU (fresh
+    # window) both read the answer.
+    if _probe_cache:
+        return _probe_cache[0]
+    _probe_cache.append(_probe_ages())
+    return _probe_cache[0]
+
+def _probe_ages():
     ids = [x for x in os.environ.get("CAP_CONTAINER_IDS", "").split(",") if x]
     if os.environ.get("CAP_RUNTIME_PRESENT") != "1" or not ids:
-        return 0, None
+        return [], None
     try:
         p = subprocess.run([os.environ.get("CAP_RUNTIME") or "docker", "inspect", "--format",
                             "{{.State.Status}}|{{.State.StartedAt}}", *ids],
                            capture_output=True, text=True, timeout=probe_timeout)
     except subprocess.TimeoutExpired:
-        return 0, "start_time_probe_timeout"
+        return [], "start_time_probe_timeout"
     except Exception:
-        return 0, "start_time_probe_failed"
+        return [], "start_time_probe_failed"
     if p.returncode != 0:
-        return 0, "start_time_probe_failed"
+        return [], "start_time_probe_failed"
     rows = [r for r in p.stdout.splitlines() if r.strip()]
     if len(rows) != len(ids):
-        return 0, "start_time_rows_mismatch"
-    warm = 0
+        return [], "start_time_rows_mismatch"
+    ages = []
     for r in rows:
         status, _, started = r.partition("|")
         status = status.strip().lower()
         if status in ("exited", "dead", "removing", "stopped"):
             continue            # stopped since the listing: holds no memory
         if status == "restarting":
-            warm += 1           # it builds its memory again from the start
+            ages.append(0.0)    # it builds its memory again from the start
             continue
         t = parse_started(started)
         if t is None:
-            return 0, "start_time_unreadable"
-        if now - t < warmup:    # a start in the future (clock skew) is recent
-            warm += 1
-    return warm, None
+            return [], "start_time_unreadable"
+        ages.append(now - t)
+    return ages, None
+
+def count_recent(ages, window):
+    # agents started less than `window` seconds ago (a start in the future,
+    # clock skew, is recent)
+    return sum(1 for a in ages if a < window)
+
+def probe_warming():
+    # (warming container count, fallback reason or None)
+    ages, why = probe_ages()
+    if why:
+        return 0, why
+    return count_recent(ages, warmup), None
 
 def _mb(v):
     return None if v is None else int(v // MIB)
@@ -748,7 +843,10 @@ def compute_memory():
         used_mem = max(live_used or 0, reserved_mem)
         slot_mem = per_mem
     budget_mem = mem_ceil * mt
-    slot = max(0, slots_for(budget_mem, used_mem, slot_mem))
+    # live: admitted while under the budget; reserve (the strict fallback):
+    # each agent's full reservation must fit.
+    slot = max(0, slots_under(budget_mem, used_mem, slot_mem) if mem_mode == "live"
+               else slots_for(budget_mem, used_mem, slot_mem))
     rec = mem_record(mode=mem_mode, fallback=fallback is not None, fallback_reason=fallback,
                      total_mb=_mb(mt), live_used_mb=_mb(live_used), warming=warming,
                      warming_containers=warming_containers if mem_mode == "live" else None,
@@ -805,10 +903,23 @@ def nearest_existing(path):
     return path
 
 disk_slot = 999
+# Test seam: CFGMS_TEST_DISK "<total bytes> <used bytes>" stands for every
+# measured filesystem (read only with CFGMS_TEST_SEAMS=1), so a test does
+# not depend on the host's free disk.
+_disk_seam = None
+if SEAMS and os.environ.get("CFGMS_TEST_DISK"):
+    try:
+        _t, _u = (int(x) for x in os.environ["CFGMS_TEST_DISK"].split())
+        if _t > 0 and 0 <= _u <= _t:
+            _disk_seam = (_t, _u)
+    except Exception:
+        _disk_seam = None
+if _disk_seam:
+    disk_slot = max(0, slots_for(disk_ceil * _disk_seam[0], _disk_seam[1], per_disk))
 # The FSM run dirs (candidate repos, workspaces, per-run validator caches) are
 # measured too: they grow with every run on this host.
-for raw in {os.environ.get("CAP_WORKTREE", ""), os.environ.get("CAP_DOCKER_ROOT", ""),
-            os.environ.get("CAP_FSM_RUNS", "")}:
+for raw in ([] if _disk_seam else {os.environ.get("CAP_WORKTREE", ""), os.environ.get("CAP_DOCKER_ROOT", ""),
+            os.environ.get("CAP_FSM_RUNS", "")}):
     if not raw: continue
     p = nearest_existing(raw)
     if not p: continue
@@ -819,50 +930,131 @@ for raw in {os.environ.get("CAP_WORKTREE", ""), os.environ.get("CAP_DOCKER_ROOT"
         pass
 slots["disk"] = disk_slot
 # CPU: utilization-based, NOT a static per-agent core reservation. Agent
-# containers are bursty (short build/test spikes) and mostly I/O- and
-# network-bound (git clone, waiting on CI), so reserving a full `--cpus=4`
-# slice each caps the host far below real capacity — a 16-core box that ran
-# 5-7 agents fine would refuse a 4th. Instead gate on the measured 1-min load
-# average (actual run-queue depth). `per_cpu_load` is the expected *sustained*
-# load one agent contributes (bursty, ~1.5 cores), and blending with
-# `running * per_cpu_load` guards the same-cycle thundering herd: load average
-# lags fresh launches by ~1 min, so the estimate keeps a burst of dispatches in
-# one cron cycle from all reading the same stale-low load. Falls back to the
-# reservation estimate where getloadavg is unavailable (non-Linux).
+# containers are bursty (short build/test spikes) and mostly wait on the model,
+# git and CI, so reserving a full `--cpus=4` slice each caps the host far
+# below real capacity. The gate reads the measured 5-minute load average
+# (run-queue depth, smoothed over the build bursts) and adds
+# `per_cpu_load` for each FRESH agent only: one started less than
+# CFGMS_AGENT_FRESH_SECONDS ago (default 300: the 5-minute average shows
+# about 63% of a load that started 300 s ago), plus each in-flight FSM run
+# between containers that keeps a slot reserved (it starts its container
+# without asking the gate again). The load average lags such a start, so
+# the estimate keeps a burst of launches in one cycle from all reading the
+# same stale-low load. An agent past that window counts at its measured load
+# only (Issue #149: `running * per_cpu_load` for every running agent held a
+# 16-core host at 9 agents while its load was 0.7 to 8). A start is admitted
+# while that estimate is under CFGMS_AGENT_CPU_CEIL x cores (slots_under).
+# When the start times cannot be read, every running agent counts as fresh:
+# a deliberate fail-closed choice. On a busy host that can leave no raw slot,
+# which holds reviews and validators too until the runtime answers again;
+# the memory gate falls back to its strict reservation for the same reason.
+# Where getloadavg is unavailable (non-Linux) the load is the reservation
+# estimate `running * per_cpu_load`. The load and core count have test seams
+# (CFGMS_TEST_LOADAVG "<1m> <5m> <15m>", CFGMS_TEST_NCPU), read only with
+# CFGMS_TEST_SEAMS=1.
 per_cpu_load = f("CFGMS_AGENT_CPU_LOAD", 1.5)
+fresh_window = f("CFGMS_AGENT_FRESH_SECONDS", 300)
+if not math.isfinite(fresh_window) or fresh_window < 0:
+    fresh_window = 300.0
+cpu_fallback = None
+loadavg = None
+if SEAMS and os.environ.get("CFGMS_TEST_LOADAVG"):
+    try:
+        loadavg = [float(x) for x in os.environ["CFGMS_TEST_LOADAVG"].split()]
+        if len(loadavg) != 3 or not all(math.isfinite(x) and x >= 0 for x in loadavg):
+            loadavg = None
+    except Exception:
+        loadavg = None
+else:
+    try:
+        loadavg = list(os.getloadavg())
+    except Exception:
+        loadavg = None
+if loadavg is None:
+    cpu_fallback = "loadavg_unreadable"
+load5 = loadavg[1] if loadavg else running * per_cpu_load
 try:
-    load1 = os.getloadavg()[0]
-except Exception:
-    load1 = running * per_cpu_load
-used_cpu = max(load1, running * per_cpu_load)
-slots["cpu"] = max(0, slots_for(cpu_ceil * ncpu, used_cpu, per_cpu_load))
-# Runaway backstop: never more than 2×ncpu agents regardless of headroom.
+    ages, why = probe_ages()
+except Exception as e:
+    ages, why = [], "internal_error:" + type(e).__name__
+if why:
+    fresh_containers = max(0, running - reserved_runs)
+    cpu_fallback = cpu_fallback or why
+else:
+    fresh_containers = count_recent(ages, fresh_window)
+fresh = fresh_containers + reserved_runs
+used_cpu = load5 + fresh * per_cpu_load
+budget_cpu = cpu_ceil * ncpu
+slots["cpu"] = max(0, slots_under(budget_cpu, used_cpu, per_cpu_load))
+cpu = {"ncpu": ncpu, "ceil": cpu_ceil, "budget": round(budget_cpu, 2),
+       "load1": round(loadavg[0], 2) if loadavg else None,
+       "load5": round(load5, 2), "fresh": fresh, "fresh_containers": fresh_containers,
+       "fresh_runs": reserved_runs, "fresh_seconds": int(fresh_window),
+       "per_agent_load": per_cpu_load, "used": round(used_cpu, 2),
+       "fallback": cpu_fallback, "slots": slots["cpu"]}
+cpu_detail = (f"cpu load5={cpu['load5']} fresh={fresh} per_agent={per_cpu_load} "
+              f"used={cpu['used']} budget={cpu['budget']} ({cpu_ceil} x {ncpu} cores)"
+              + (f" fallback={cpu_fallback}" if cpu_fallback else ""))
+# Runaway backstop: never more than 2 x ncpu agents regardless of headroom.
 slots["count"] = max(0, int(2 * ncpu) - running)
 
 raw_free = min(slots.values()) if slots else 0
 reason = min(slots, key=slots.get) if slots else "unknown"
-# Review slot reserve (see _capacity_compute header).
 kind = os.environ.get("CAP_KIND", "launch")
-reserve = max(0, int(f("CFGMS_AGENT_REVIEW_RESERVE", 1)))
+# Launch limit (CFGMS_AGENT_LAUNCH_LIMIT, default 12; 0 or less: no limit): a
+# count, not a fraction of the host, because it bounds model usage, which
+# does not grow with the host. It counts every agent container (owners,
+# stories, fixes, reviewers, validators) and in-flight run (`running`), and
+# holds every launch-kind start (epic owner, story, fix, resolve-conflict,
+# resume); reviews and validators never wait on it. It is not
+# CFGMS_OWNER_MAX_RUNS: that one is a brake a person sets, read only by the
+# preflight, on the number of epics owners hold.
+launch_limit = f("CFGMS_AGENT_LAUNCH_LIMIT", 12)
+launch_limit = int(launch_limit) if math.isfinite(launch_limit) else 12
+launch_slots = max(0, launch_limit - running) if launch_limit > 0 else 999
+# Review slot reserve (see _capacity_compute header). It comes off the shared
+# slots only, so it holds an owner start only near a ceiling.
+reserve = f("CFGMS_AGENT_REVIEW_RESERVE", 1)
+reserve = max(0, int(reserve)) if math.isfinite(reserve) else 1
 reserve_applied = kind != "review" and running >= 1 and reserve > 0
 free = raw_free
 if reserve_applied:
     free = max(0, raw_free - reserve)
     if free < 1 and raw_free >= 1:
         reason = "review_reserve"
+if kind != "review" and launch_slots < free:
+    free = launch_slots
+    if free < 1:
+        reason = "launch_limit"
+# A new epic owner needs its own launch slot and leaves the reserve for its
+# validators and reviewers, also on a host that is idle now
+# (po-act.sh _capacity_owner_ok, po-cycle-preflight.py capacity_free_slots).
+owner_free = max(0, min(launch_slots, raw_free - reserve))
+gate = "off" if GATE_OFF else "on"
+if gate == "off":
+    # The one override: computed as usual, then admitted.
+    free = max(free, 1)
+    owner_free = max(owner_free, 1)
 if os.environ.get("CAP_MODE") == "json":
     import json
     print(json.dumps({"can_launch": free >= 1, "free_slots": free,
                       "binding": reason, "running": running, "per_slot": slots,
                       "kind": kind, "review_reserve": reserve,
                       "reserve_applied": reserve_applied, "raw_free_slots": raw_free,
+                      "launch_limit": launch_limit, "launch_slots": launch_slots,
+                      "owner_free_slots": owner_free, "gate": gate,
+                      "cpu": cpu, "cpu_detail": cpu_detail,
                       "memory": memory, "memory_detail": mem_detail}))
 else:
     if free >= 1:
-        print(f"CAPACITY_OK:slots={free}")
+        print(f"CAPACITY_OK:slots={free}" + (" (gate off)" if gate == "off" else ""))
     elif reason == "mem":
         # the numbers the memory gate used, so a held start says why
         print(f"CAPACITY_FULL:{reason}:slots=0 ({mem_detail})")
+    elif reason == "cpu":
+        print(f"CAPACITY_FULL:{reason}:slots=0 ({cpu_detail})")
+    elif reason == "launch_limit":
+        print(f"CAPACITY_FULL:{reason}:slots=0 (running={running} limit={launch_limit})")
     else:
         print(f"CAPACITY_FULL:{reason}:slots=0")
 raise SystemExit(0 if free >= 1 else 1)
@@ -1244,6 +1436,8 @@ _review_refusal_hint() {
       echo "no Fixes/Closes/Resolves #N in the body and no feature/story-N branch — manually associate a story or skip." ;;
     no_story_draft)
       echo "a PR with no story is reviewed only when it is not a draft — mark it ready for review." ;;
+    head_and_body_already_reviewed*)
+      echo "the newest review FAILED this head and the PR body is the same as in the host's newest review run of it: edit the PR body (a FAIL about the body only) or push a new commit, then retry." ;;
     no_story_product_code*)
       echo "a PR with no story may change only the .claude/tooling pointer, .claude/ and docs/ (no_story_class.py), or, from the Dependabot app on a dependabot/ branch of this repository, only go.mod, go.sum, package.json and package-lock.json files (class dependency); a change of product code, scripts, workflows, Makefile, go.mod or a top-level file needs an issue (Fixes #N) and goes the story way." ;;
     dependabot_pr_not_dependency_class*)
@@ -1354,10 +1548,22 @@ _review_is_stale() {
   return 0
 }
 
-# _slice_review_is_stale <pr_num> <head_sha>
+# _slice_review_is_stale <pr_num> <head_sha> [<body_sha256>]
 #   Exit 0 when the head commit is already reviewed: the newest trusted
 #   acceptance-review comment that carries a verdict names <head_sha> in a
-#   "Reviewed head:" line. Exit 1 otherwise.
+#   "Reviewed head:" line. It then prints the refusal reason:
+#   head_and_body_already_reviewed when that verdict is FAIL and the host's
+#   newest review run of this head saw the same PR body (review_record.py
+#   body-changed says "no"), else head_already_reviewed. Exit 1 otherwise.
+#
+# A FAIL of the head is not stale when the PR body changed since the host's
+# newest review run of that head (body-changed says "yes"): a FAIL that is
+# only about the body is repaired by a body edit, without a new commit. A
+# PASS is never reviewed again for a body edit. "unknown" (no host record of
+# this head, a record from before body hashes, or a folder that cannot be
+# trusted) counts as "not changed": the re-review is refused. The preflight
+# asks the same body-changed question (po-cycle-preflight.py
+# _review_body_changed).
 #
 # A slice of an owner-run epic is not judged by commit and comment times as in
 # _review_is_stale: the owner can submit a new round while a reviewer works,
@@ -1373,19 +1579,21 @@ _review_is_stale() {
 #
 # Fails open like _review_is_stale: missing data means "reviewable".
 _slice_review_is_stale() {
-  local pr_num="$1" head="$2"
-  local pr_json newest="" newest_head="" c_date c_author c_head
+  local pr_num="$1" head="$2" body_sha="${3:-}"
+  local pr_json newest="" newest_head="" newest_verdict="" c_date c_author c_head c_verdict changed
   [[ "$head" =~ ^[0-9a-f]{40}$ ]] || return 1
   pr_json=$(gh pr view "$pr_num" --repo cfg-is/cfgms --json comments 2>/dev/null) || return 1
   [[ -n "$pr_json" ]] || return 1
-  while IFS=$'\t' read -r c_date c_author c_head; do
+  while IFS=$'\t' read -r c_date c_author c_head c_verdict; do
     [[ -n "$c_date" && -n "$c_author" ]] || continue
     # A comment author, not the PR author: no pr_num, so neither a release
     # nor the Dependabot PR rule can make it trusted.
     [[ "$(_check_author_permission "$c_author")" == "internal" ]] || continue
     # Not older: of two comments with the same time the later one in the list
     # decides, as in the preflight.
-    if [[ ! "$c_date" < "$newest" ]]; then newest="$c_date"; newest_head="$c_head"; fi
+    if [[ ! "$c_date" < "$newest" ]]; then
+      newest="$c_date"; newest_head="$c_head"; newest_verdict="$c_verdict"
+    fi
   done < <(echo "$pr_json" | jq -r '
       .comments[]
       | (.body // "") as $b | ($b | ascii_downcase) as $l
@@ -1393,9 +1601,20 @@ _slice_review_is_stale() {
       | select($b | test("acceptance review\\s*[\u2014\u2013-]\\s*(pass|fail)"; "i"))
       | [.createdAt, (.author.login // ""),
          ([$b | match("(^|\\n)[ \\t]*Reviewed head:[ \\t]*`?(?<h>[0-9a-f]{40})`?[ \\t\\r]*(\\n|$)"; "gi")
-             | .captures[] | select(.name == "h") | .string] | first // "-")]
+             | .captures[] | select(.name == "h") | .string] | first // "-"),
+         ($b | capture("acceptance review\\s*[\u2014\u2013-]\\s*(?<v>pass|fail)"; "i") | .v | ascii_downcase)]
       | @tsv' 2>/dev/null)
-  [[ "$newest_head" == "$head" ]]
+  [[ "$newest_head" == "$head" ]] || return 1
+  if [[ "$newest_verdict" == "fail" && "$body_sha" =~ ^[0-9a-f]{64}$ ]]; then
+    changed=$(_review_body_changed "$pr_num" "$head" "$body_sha")
+    [[ "$changed" == "yes" ]] && return 1
+    if [[ "$changed" == "no" ]]; then
+      echo "head_and_body_already_reviewed"
+      return 0
+    fi
+  fi
+  echo "head_already_reviewed"
+  return 0
 }
 
 # Reduce a gh error message (read on stdin) to one printable line for a
@@ -1655,13 +1874,38 @@ _no_story_files_check() {
     || echo "unknown"
 }
 
-# _review_record_count <pr_num> <head_sha>
-#   The host's review records for a no-story PR of class claude_dir
-#   (review_record.py): prints "pass=<n> fail=<m>", the distinct review runs
-#   whose verdict for exactly <head_sha> is a clean PASS or a FAIL, or
+# _body_sha256 <body>
+#   The body hash of a PR body, from its one implementation
+#   (review_record.py hash, body_sha256): the body goes in on stdin.
+_body_sha256() {
+  printf '%s' "$1" | python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" hash
+}
+
+# _pr_body_sha256 <pr_num>
+#   The body hash of the PR's current body, read from GitHub. Exit 1 when the
+#   body cannot be read.
+_pr_body_sha256() {
+  local body
+  body=$(gh pr view "$1" --repo cfg-is/cfgms --json body --jq '.body // ""' 2>/dev/null) || return 1
+  _body_sha256 "$body"
+}
+
+# _review_record_count <pr_num> <head_sha> [<body_sha256>]
+#   The host's review records for a no-story PR of class claude_dir or
+#   dependency (review_record.py): prints "pass=<n> fail=<m>", the distinct
+#   review runs whose verdict for exactly <head_sha> is a clean PASS or a
+#   FAIL, and, given a body hash, that were started with that PR body; or
 #   "unknown" when the record folder cannot be trusted or read.
 _review_record_count() {
-  python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" count "$1" "$2" 2>/dev/null || echo "unknown"
+  python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" count "$@" 2>/dev/null || echo "unknown"
+}
+
+# _review_body_changed <pr_num> <head_sha> <body_sha256>
+#   review_record.py body-changed: "yes" when the host's newest review run of
+#   this PR and head was started with another PR body, "no" when with this
+#   one, "unknown" when there is no such run or the folder cannot be trusted.
+_review_body_changed() {
+  python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" body-changed "$1" "$2" "$3" 2>/dev/null || echo "unknown"
 }
 
 # _tooling_pointer_check <base_sha> <head_sha>
@@ -2256,6 +2500,30 @@ _resolve_codex_version() {
   echo "$resolved"
 }
 
+# _rt <prog|""> <args...> — `command <prog>`, or the `docker` function when empty.
+_rt() {
+  local prog="$1"; shift
+  if [[ -n "$prog" ]]; then command "$prog" "$@"; else docker "$@"; fi
+}
+
+# _image_backup_tags [prog] — cfg-agent backup tags, oldest first.
+_image_backup_tags() {
+  local out
+  out=$(_rt "${1:-}" images cfg-agent --format '{{.Tag}}' 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
+  printf '%s\n' "$out" | grep -E '^backup-[0-9]{14}$' | sort || true
+}
+
+# _image_backup_trim [prog] — keep the newest backup tag. Plain rmi: an image
+# in use is refused, kept and logged.
+_image_backup_trim() {
+  local t out
+  for t in $(_image_backup_tags "${1:-}" 2>/dev/null | sed '$d'); do
+    out=$(_rt "${1:-}" rmi "cfg-agent:${t}" 2>&1) \
+      || echo "BACKUP_KEPT:cfg-agent:${t}:$(printf '%s' "$out" | head -n1)" >&2
+  done
+  return 0
+}
+
 # _image_rebuild__body <checkout_hash> — the guarded section of a rebuild:
 # re-checks freshness (another launch may have rebuilt while this one waited
 # on the lock), tags the current image as a timestamped backup so a bad build
@@ -2277,6 +2545,7 @@ _image_rebuild__body() {
   if docker image inspect cfg-agent:latest >/dev/null 2>&1; then
     docker tag cfg-agent:latest "cfg-agent:backup-$(date +%Y%m%d%H%M%S)" 2>/dev/null || true
   fi
+  _image_backup_trim
 
   local build_exit=0
   if [[ -n "${CFGMS_TEST_IMAGE_REBUILD_CMD:-}" ]]; then
@@ -2554,8 +2823,9 @@ _image_rebuild() {
 # cfg-agent image and its layers behind, and BuildKit cache accumulates with
 # nothing to age it out, so the host's disk climbs until the capacity gate
 # (CFGMS_AGENT_DISK_CEIL) refuses launches. `cleanup-stale` (PO Step 1.5) calls
-# _docker_prune_reclaim every cycle; it is a no-op until disk usage reaches
-# CFGMS_AGENT_DOCKER_PRUNE_AT.
+# _docker_prune_reclaim every cycle. Each store (Docker root, podman graph
+# root) is pruned only when its own disk reaches CFGMS_AGENT_DOCKER_PRUNE_AT;
+# the prune first trims backup tags to the newest.
 #
 # Knobs (env-overridable, same style as CFGMS_AGENT_DISK_CEIL):
 #   CFGMS_AGENT_DOCKER_PRUNE_AT         disk fraction that triggers a prune (0.80,
@@ -2576,8 +2846,8 @@ _image_rebuild() {
 # GO_CACHE_TRIMMED:skipped=<reason>; best-effort, never fails the prune.
 #
 # Never removed: any image used by a container (docker refuses, running or
-# stopped), the current cfg-agent:latest (pinned for the duration by a
-# throwaway container, because `image prune -a` has no exclusion list), or any
+# stopped), cfg-agent:latest and the newest backup tag (pinned for the duration
+# by throwaway containers, because `image prune -a` has no exclusion list), or any
 # volume (no --volumes, no `system prune`). The prune holds IMAGE_REBUILD_LOCK
 # non-blocking: if a rebuild holds it, the prune is skipped, never queued.
 # ---------------------------------------------------------------------------
@@ -2600,7 +2870,7 @@ _docker_go_cache_age_minutes() {
 }
 
 _docker_go_cache_trim() {
-  # Runs under the build lock (called from _docker_prune_body). Always returns 0.
+  # Runs under the build lock (called from _prune_all_runtimes). Always returns 0.
   local mins out before after
   mins=$(_docker_go_cache_age_minutes "${CFGMS_AGENT_GO_CACHE_MAX_AGE:-}")
   if ! docker image inspect cfg-agent:latest >/dev/null 2>&1; then
@@ -2631,12 +2901,19 @@ print(round(float(m.group(1)) * u[m.group(2).upper()]) if m else 0)
 ' 2>/dev/null || echo 0
 }
 
-_docker_prune_disk_frac() {
-  if [[ -n "${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}" ]]; then
-    echo "$CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC"; return
+_store_disk_frac() {
+  # _store_disk_frac docker|podman — used fraction of the disk holding that store.
+  local root t
+  if [[ "$1" == podman ]]; then
+    t="${CFGMS_TEST_PODMAN_PRUNE_DISK_FRAC:-${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}}"
+    [[ -n "$t" ]] && { echo "$t"; return; }
+    root=$(command podman info --format '{{.Store.GraphRoot}}' 2>/dev/null) \
+      || root="${HOME}/.local/share/containers/storage"
+  else
+    t="${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}"
+    [[ -n "$t" ]] && { echo "$t"; return; }
+    root=$(command docker info --format '{{.DockerRootDir}}' 2>/dev/null) || root=/var/lib/docker
   fi
-  local root
-  root=$(container_runtime_root)
   CAP_ROOT="$root" python3 -c '
 import os, shutil
 p = os.path.abspath(os.environ["CAP_ROOT"])
@@ -2647,36 +2924,123 @@ print(du.used / du.total)
 ' 2>/dev/null || echo 0
 }
 
-_docker_prune_body() {
-  local image_age="$1" cache_age="$2" guard="cfg-prune-guard" img_out cache_out images=0 cache=0
-  # A guard orphaned by a killed run would pin latest forever; clear it first.
-  docker rm -f "$guard" >/dev/null 2>&1 || true
-  if docker image inspect cfg-agent:latest >/dev/null 2>&1; then
-    if ! docker create --name "$guard" --entrypoint /bin/true cfg-agent:latest >/dev/null 2>&1; then
-      echo "DOCKER_PRUNED:skipped=guard_failed"
-      return 0
+_store_over_trigger() {
+  # _store_over_trigger docker|podman — 0 when that store's disk is at PRUNE_AT.
+  local frac
+  frac=$(_store_disk_frac "$1")
+  DP_FRAC="${frac:-0}" DP_AT="${CFGMS_AGENT_DOCKER_PRUNE_AT:-0.80}" python3 -c \
+    'import os, sys; sys.exit(0 if float(os.environ["DP_FRAC"]) >= float(os.environ["DP_AT"]) else 1)' 2>/dev/null
+}
+
+# _prune_guards <prog> <name=ref>... — pins each present ref with a stopped
+# container (an empty ref is skipped). Fails closed: a lookup error (exit not
+# 0 or 1) or a failed create drops the guards made so far, sets
+# _prune_guard_why and returns 1.
+_prune_guards() {
+  local prog="$1" pair name ref rc out
+  shift
+  _prune_guard_names=()
+  for pair in "$@"; do
+    name="${pair%%=*}"; ref="${pair#*=}"
+    command "$prog" rm -f "$name" >/dev/null 2>&1 || true
+    [[ -n "$ref" ]] || continue
+    rc=0
+    if [[ "$prog" == podman ]]; then out=$(command podman image exists "$ref" 2>&1) || rc=$?
+    else out=$(command docker image inspect "$ref" 2>&1 >/dev/null) || rc=$?; fi
+    [[ "$rc" == 1 ]] && continue
+    if [[ "$rc" != 0 ]]; then
+      _prune_guards_drop "$prog"
+      _prune_guard_why="lookup_failed:${rc}:$(printf '%s' "$out" | head -n1)"; return 1
     fi
-  else
-    guard=""
+    if ! command "$prog" create --name "$name" --entrypoint /bin/true "$ref" >/dev/null 2>&1; then
+      _prune_guards_drop "$prog"
+      _prune_guard_why="guard_failed"; return 1
+    fi
+    _prune_guard_names+=("$name")
+  done
+}
+
+_prune_guards_drop() {
+  local g
+  for g in "${_prune_guard_names[@]}"; do command "$1" rm -f "$g" >/dev/null 2>&1 || true; done
+  _prune_guard_names=()
+}
+
+# _prune_body_start <prog> <prefix> <line> [name=ref...] — lists backups and
+# pins latest, the newest backup and the extra refs. Prints <line>:skipped=...
+# and returns 1 when it fails closed.
+_prune_body_start() {
+  local prog="$1" prefix="$2" line="$3" err newest
+  shift 3
+  if ! err=$(_image_backup_tags "$prog" 2>&1 >/dev/null); then
+    echo "${line}:skipped=list_failed:$(printf '%s' "$err" | head -n1)"; return 1
   fi
-  img_out=$(docker image prune -a -f --filter "until=${image_age}" 2>/dev/null || true)
-  cache_out=$(docker builder prune -f --filter "until=${cache_age}" 2>/dev/null || true)
-  _docker_go_cache_trim || true
-  [[ -n "$guard" ]] && { docker rm -f "$guard" >/dev/null 2>&1 || true; }
+  newest=$(_image_backup_tags "$prog" 2>/dev/null | tail -n1)
+  if ! _prune_guards "$prog" "${prefix}=cfg-agent:latest" \
+      "${prefix}-backup=${newest:+cfg-agent:${newest}}" "$@"; then
+    echo "${line}:skipped=${_prune_guard_why}"; return 1
+  fi
+}
+
+_docker_prune_body() {
+  local image_age="$1" cache_age="$2" img_out cache_out images=0 cache=0
+  _prune_body_start docker cfg-prune-guard DOCKER_PRUNED || return 0
+  img_out=$(command docker image prune -a -f --filter "until=${image_age}" 2>/dev/null || true)
+  cache_out=$(command docker builder prune -f --filter "until=${cache_age}" 2>/dev/null || true)
+  _prune_guards_drop docker
   images=$(printf '%s' "$img_out" | _docker_prune_size_bytes)
   cache=$(printf '%s' "$cache_out" | _docker_prune_size_bytes)
   echo "DOCKER_PRUNED:images=${images:-0}:cache=${cache:-0}"
 }
 
-_docker_prune_reclaim() {
-  command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1 || return 0
-  local at frac image_age cache_age
-  at="${CFGMS_AGENT_DOCKER_PRUNE_AT:-0.80}"
-  frac=$(_docker_prune_disk_frac)
-  if ! DP_FRAC="${frac:-0}" DP_AT="$at" python3 -c \
-      'import os, sys; sys.exit(0 if float(os.environ["DP_FRAC"]) >= float(os.environ["DP_AT"]) else 1)' 2>/dev/null; then
+# Podman: same ages and lock; its own trigger. `podman image prune` skips
+# images any container uses; guards pin latest, the newest backup and
+# cfgms-test-runner:latest. Build cache is the dangling images, pruned at any
+# age; the build lock covers a running build. Prints counts (no bytes).
+_podman_prune_run() {
+  # _podman_prune_run <label> <podman args...> — sets _podman_n to the removed-ID count.
+  local label="$1" out
+  shift
+  _podman_n=0
+  if ! out=$(command podman "$@" 2>&1); then
+    echo "PODMAN_PRUNE_FAILED:${label}:$(printf '%s' "$out" | head -n1)"
     return 0
   fi
+  _podman_n=$(printf '%s\n' "$out" | grep -cE '^[0-9a-f]{12,64}$' || true)
+}
+
+_podman_prune_body() {
+  local image_age="$1" images cache
+  _prune_body_start podman cfg-podman-prune-guard PODMAN_PRUNED \
+    "cfg-podman-prune-guard-runner=cfgms-test-runner:latest" || return 0
+  _podman_prune_run cache image prune -f; cache=$_podman_n
+  _podman_prune_run images image prune -a -f --filter "until=${image_age}"; images=$_podman_n
+  _prune_guards_drop podman
+  echo "PODMAN_PRUNED:images=${images:-0}:cache=${cache:-0}"
+}
+
+_prune_all_runtimes() {
+  # _prune_all_runtimes <image_age> <cache_age> <docker 0|1> <podman 0|1>
+  # Under the build lock. Under podman, `docker` is podman: no Docker body.
+  if [[ "$3" == 1 ]]; then
+    _image_backup_trim docker; _docker_prune_body "$1" "$2" || true
+  fi
+  if [[ "$4" == 1 ]]; then
+    _image_backup_trim podman; _podman_prune_body "$1" "$2" || true
+  fi
+  if [[ "$CFGMS_CONTAINER_RUNTIME" == docker && "$3" == 1 ]] \
+      || [[ "$CFGMS_CONTAINER_RUNTIME" == podman && "$4" == 1 ]]; then
+    _docker_go_cache_trim || true
+  fi
+  return 0
+}
+
+_docker_prune_reclaim() {
+  local run_d=0 run_p=0 image_age cache_age
+  if [[ "$CFGMS_CONTAINER_RUNTIME" == docker ]] && command -v docker >/dev/null 2>&1 \
+      && _store_over_trigger docker; then run_d=1; fi
+  if command -v podman >/dev/null 2>&1 && _store_over_trigger podman; then run_p=1; fi
+  [[ "$run_d" == 1 || "$run_p" == 1 ]] || return 0
   image_age=$(_docker_prune_age "${CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE:-}" 168h)
   cache_age=$(_docker_prune_age "${CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE:-}" 168h)
 
@@ -2684,7 +3048,7 @@ _docker_prune_reclaim() {
   if command -v flock >/dev/null 2>&1; then
     (
       flock -n 200 || { echo "DOCKER_PRUNED:skipped=build_in_progress"; exit 0; }
-      _docker_prune_body "$image_age" "$cache_age"
+      _prune_all_runtimes "$image_age" "$cache_age" "$run_d" "$run_p"
     ) 200>"$IMAGE_REBUILD_LOCK"
   else
     local lockfile="${IMAGE_REBUILD_LOCK}.held"
@@ -2693,7 +3057,7 @@ _docker_prune_reclaim() {
       return 0
     fi
     _image_rebuild_write_holder "$lockfile"
-    _docker_prune_body "$image_age" "$cache_age" || true
+    _prune_all_runtimes "$image_age" "$cache_age" "$run_d" "$run_p" || true
     rm -f "$lockfile" 2>/dev/null || true
   fi
 }
@@ -2893,9 +3257,11 @@ Commands:
                                             to /review-verdict/verdict.json and the host counts it
                                             after the container is gone; run review-pr once
                                             more after a clean PASS; after two clean runs of the
-                                            head po-act.sh enqueue --head <sha> enqueues it
-                                            (REVIEW_REFUSED head_already_reviewed once two are
-                                            clean or one FAILED, review_records_unknown);
+                                            head with the current PR body po-act.sh enqueue
+                                            --head <sha> enqueues it (REVIEW_REFUSED
+                                            head_already_reviewed once two are clean,
+                                            head_and_body_already_reviewed once one FAILED with
+                                            the current body, review_records_unknown);
                                             dependency (only go.mod, go.sum, package.json,
                                             package-lock.json files) from the Dependabot app
                                             (_dependabot_pr_trusted): recorded like claude_dir,
@@ -2912,6 +3278,13 @@ Commands:
                                             adr_change_not_approval_class / adr_branch_malformed /
                                             adr_files_unknown); an adr/issue-<N> PR's prompt
                                             carries the host's adr-publish.sh verify line;
+                                            a slice, or a no-story PR of another class, whose
+                                            newest review names the head is refused
+                                            head_already_reviewed, or
+                                            head_and_body_already_reviewed when that review
+                                            FAILED and the PR body is the same as in the host's
+                                            newest review run of the head (a FAILed head whose
+                                            body changed is reviewed again);
                                             else
                                             REVIEW_REFUSED no_story_draft / no_story_product_code /
                                             no_story_bad_mode / no_story_files_unknown /
@@ -3013,10 +3386,16 @@ Commands:
   cleanup-issue   <NUM>                     Remove container and clone for a specific issue
   cleanup-container <NAME>                  Remove container and associated clone by name
   cleanup-stale                             Remove containers/clones for closed, blocked, or failed stories,
-                                            exited validators and finished FSM run dirs (never an unfinished run's)
+                                            exited validators and finished FSM run dirs (never an unfinished run's),
+                                            and validator shared-cache generations idle past CFGMS_VALIDATOR_SHARED_KEEP_HOURS
   list-running                              List running agent containers
   capacity [--json] [--kind launch|review]  Resource admission gate: CAPACITY_OK:slots=<n> (rc0) / CAPACITY_FULL:<binding>:slots=0 (rc1);
                                             launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews and validators
+                                            near a ceiling and is held at CFGMS_AGENT_LAUNCH_LIMIT agents (default 12).
+                                            Ceilings from measured use: 5-min load < CFGMS_AGENT_CPU_CEIL (0.65) x cores, counting
+                                            CFGMS_AGENT_CPU_LOAD (1.5) per agent started < CFGMS_AGENT_FRESH_SECONDS (300) ago;
+                                            MemAvailable > (1 - CFGMS_AGENT_MEM_CEIL (0.75)) x MemTotal, counting CFGMS_AGENT_MEM_BURST_MB
+                                            (1024) per agent started < CFGMS_AGENT_MEM_WARMUP_SECONDS (300) ago. CFGMS_AGENT_CAPACITY_GATE=off admits.
   list-exited                               List exited agent containers
   inspect-exit    <NUM>                     Print exit code of container
   inspect-detail  <NUM>                     Print stats + last 30 log lines
@@ -3278,6 +3657,15 @@ orphan_clone_pass() {
 # BASH_SOURCE[0] is this file whenever it's sourced; $0 stays the top-level
 # script (po-act.sh) — they match only when agent-dispatch.sh is run directly.
 if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
+
+# Count this helper's gh commands in the host usage log (host only; #172).
+# Only here, when run directly: po-act.sh sources this file and counts its
+# commands as po-act. It changes this host process's PATH and two CFGMS_GH_*
+# variables; nothing new is passed into any container (every `docker run`
+# below names its -e/-v arguments).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" agent-dispatch; fi
 
 [[ $# -ge 1 ]] || usage
 
@@ -4239,6 +4627,10 @@ PYEOF
     pr_branch=$(echo "$pr_meta" | jq -r '.headRefName')
     fork_owner=$(echo "$pr_meta" | jq -r '.headRepositoryOwner.login // empty')
     pr_body=$(echo "$pr_meta" | jq -r '.body // ""')
+    # The body hash of the body read with the head (review_record.py): the
+    # host records it for each review run, and a FAILed head is reviewed
+    # again only when the body changed since its newest run.
+    pr_body_sha=$(_body_sha256 "$pr_body")
     pr_labels=$(echo "$pr_meta" | jq -r '.labels[].name')
     pr_author_login=$(echo "$pr_meta" | jq -r '.author.login // empty')
     pr_head_review=$(echo "$pr_meta" | jq -r '.headRefOid // empty')
@@ -4294,14 +4686,16 @@ PYEOF
     _is_dependabot_login "$pr_author_login" && early_resolution="REFUSED:no_story_link"
     if [[ "$early_resolution" == SLICE:* || "$early_resolution" == "REFUSED:no_story_link" ]]; then
       # A slice or a PR with no story: reviewed means "the newest review names
-      # this head commit".
+      # this head commit", unless that review FAILED and the PR body changed
+      # since the host's newest review run of the head (_slice_review_is_stale).
       # A no-story PR of class claude_dir (two review runs of one head) or
       # dependency (one): its host review records decide below, not the
       # newest comment.
-      if [[ "$review_force" != "true" ]] && _slice_review_is_stale "$pr_num" "$pr_head_review" \
+      if [[ "$review_force" != "true" ]] \
+         && stale_reason=$(_slice_review_is_stale "$pr_num" "$pr_head_review" "$pr_body_sha") \
          && ! { [[ "$early_resolution" == "REFUSED:no_story_link" ]] \
                 && [[ "$(_no_story_files_check "$pr_num" "$pr_head_review")" =~ ^(claude_dir|dependency)\  ]]; }; then
-        _emit_review_refused "$pr_num" "head_already_reviewed"
+        _emit_review_refused "$pr_num" "${stale_reason:-head_already_reviewed}"
       fi
     elif [[ "$review_force" != "true" ]] && _review_is_stale "$pr_num"; then
       _emit_review_refused "$pr_num" "no_new_commit_since_review"
@@ -4389,15 +4783,17 @@ PYEOF
           "auto "*) nostory_approval="" ;;
           "claude_dir "*)
             nostory_claude_dir="${nostory_files#claude_dir }"
-            # Two clean reviews of this head from two runs, from the host's
-            # records (review_record.py). A third run is not started once two
-            # are clean, nor after a FAIL of this head (a new commit is needed).
+            # Two clean reviews of this head from two runs started with the
+            # current PR body, from the host's records (review_record.py). A
+            # third run is not started once two are clean, nor after a FAIL of
+            # this head and body (a new commit or a body edit is needed). Runs
+            # started with an older body count for nothing.
             if [[ "$review_force" != "true" ]]; then
-              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review")
+              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review" "$pr_body_sha")
               case "$nostory_reviews" in
                 "pass=0 fail=0"|"pass=1 fail=0") ;;
                 pass=*" fail=0") _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: two clean reviews recorded at ${pr_head_review:0:7})" ;;
-                pass=*" fail="*) _emit_review_refused "$pr_num" "head_already_reviewed (claude_dir: a review FAILED ${pr_head_review:0:7})" ;;
+                pass=*" fail="*) _emit_review_refused "$pr_num" "head_and_body_already_reviewed (claude_dir: a review FAILED ${pr_head_review:0:7} with this PR body)" ;;
                 *) _emit_review_refused "$pr_num" "review_records_unknown" ;;
               esac
             fi
@@ -4409,14 +4805,15 @@ PYEOF
               _emit_review_refused "$pr_num" "no_story_product_code (${nostory_files#dependency })"
             fi
             nostory_dependency="${nostory_files#dependency }"
-            # One clean review of this head, from the host's records
-            # (review_record.py). No second run once it is clean or FAILED.
+            # One clean review of this head, started with the current PR body,
+            # from the host's records (review_record.py). No second run once
+            # it is clean or FAILED with this body.
             if [[ "$review_force" != "true" ]]; then
-              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review")
+              nostory_reviews=$(_review_record_count "$pr_num" "$pr_head_review" "$pr_body_sha")
               case "$nostory_reviews" in
                 "pass=0 fail=0") ;;
                 pass=*" fail=0") _emit_review_refused "$pr_num" "head_already_reviewed (dependency: a clean review recorded at ${pr_head_review:0:7})" ;;
-                pass=*" fail="*) _emit_review_refused "$pr_num" "head_already_reviewed (dependency: a review FAILED ${pr_head_review:0:7})" ;;
+                pass=*" fail="*) _emit_review_refused "$pr_num" "head_and_body_already_reviewed (dependency: a review FAILED ${pr_head_review:0:7} with this PR body)" ;;
                 *) _emit_review_refused "$pr_num" "review_records_unknown" ;;
               esac
             fi
@@ -5047,25 +5444,6 @@ PROMPT_EOF
       review_lease_args=(-e "CFGMS_LEASE_KEY=pr-${pr_num}")
     fi
 
-    # Class claude_dir or dependency: the host records this review run (review_record.py)
-    # and gives this container, and no other, a folder for its verdict file.
-    # Only <base>/outbox/<run_id> is mounted; the counted records in
-    # <base>/runs/ and the pending records are never mounted, and the host
-    # writes the counted record itself after this container is gone.
-    review_outbox_mount=()
-    if [[ -n "$nostory_claude_dir" || -n "$nostory_dependency" ]]; then
-      if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" start "$pr_num" "$pr_head_review" 2>/dev/null) \
-         || [[ ! "$review_rec" =~ ^(r[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16})\ (/.+)$ ]] \
-         || [[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]; then
-        rm -rf "$clone_dir"
-        _emit_review_refused "$pr_num" "review_records_unwritable"
-      fi
-      review_run_id="${BASH_REMATCH[1]}"
-      review_outbox="${BASH_REMATCH[2]}"
-      review_outbox_mount=(-v "${review_outbox}:/review-verdict" --label "review_run=${review_run_id}")
-      echo "REVIEW_RUN:${pr_num}:${review_run_id}:${pr_head_review}"
-    fi
-
     # Determine story label: 0 for item-branch PRs (no linked issue).
     review_story_label="${story_num:-0}"
     if $is_item_branch || $is_slice || $is_nostory; then
@@ -5101,6 +5479,37 @@ PROMPT_EOF
       # refused: no container; the EXIT trap releases the lease
       rm -rf "$clone_dir"
       exit 3
+    fi
+
+    # A slice or a no-story PR (any class): the host records this review run
+    # (review_record.py) with the body hash of the PR body it was started
+    # with, and labels the container review_run=<run_id> so `collect` can read
+    # its exit code. Class claude_dir or dependency: this container, and no
+    # other, also gets a folder for its verdict file. Only
+    # <base>/outbox/<run_id> is mounted; the counted records in <base>/runs/
+    # and the pending records are never mounted, and the host writes the
+    # counted record itself after this container is gone. A slice or another
+    # class has no verdict folder: its run is closed as NONE (its verdict is
+    # the review comment) and the record says which body the run saw. The run
+    # is started after every refusal before the container start, and
+    # cancelled when the container start fails, so a run that never ran
+    # leaves no record (body-changed reads the newest record of the head).
+    review_outbox_mount=()
+    if $is_slice || $is_nostory; then
+      if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" start "$pr_num" "$pr_head_review" "$pr_body_sha" 2>/dev/null) \
+         || [[ ! "$review_rec" =~ ^(r[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16})\ (/.+)$ ]] \
+         || [[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]; then
+        rm -rf "$clone_dir"
+        _emit_review_refused "$pr_num" "review_records_unwritable"
+      fi
+      review_run_id="${BASH_REMATCH[1]}"
+      review_outbox="${BASH_REMATCH[2]}"
+      if [[ -n "$nostory_claude_dir" || -n "$nostory_dependency" ]]; then
+        review_outbox_mount=(-v "${review_outbox}:/review-verdict" --label "review_run=${review_run_id}")
+      else
+        review_outbox_mount=(--label "review_run=${review_run_id}")
+      fi
+      echo "REVIEW_RUN:${pr_num}:${review_run_id}:${pr_head_review}"
     fi
 
     ledger_append_launch "$container_name" "review" "${story_num:-}" "$pr_num" \
@@ -5175,6 +5584,34 @@ PROMPT_EOF
       # Launch failed — the EXIT trap releases the lease.
       echo "LAUNCH_FAILED:${container_name}:${container_id}"
       ledger_append_launch_failed "$container_name" "review"
+      # The run's pending record is dropped only when no review ran: no
+      # container carries its review_run label, or each one only reached
+      # `created` (it is then removed by its exact id). A container that
+      # started keeps the record, so its run is collected as usual; when the
+      # containers cannot be listed, the record is kept too.
+      if [[ -n "$review_run_id" ]] && run_containers=$(docker ps -a --filter "label=review_run=${review_run_id}" \
+           --format '{{.ID}} {{.State}}' 2>/dev/null); then
+        run_started=false
+        run_created=()
+        while read -r run_cid run_state; do
+          [[ -n "$run_cid" ]] || continue
+          if [[ "$run_state" == created && "$run_cid" =~ ^[0-9a-f]{1,64}$ ]]; then
+            run_created+=("$run_cid")
+          else
+            run_started=true
+          fi
+        done <<< "$run_containers"
+        # A remove that fails means the container may have started since it
+        # was listed: keep the record.
+        if ! $run_started; then
+          for run_cid in "${run_created[@]}"; do
+            docker rm "$run_cid" >/dev/null 2>&1 || run_started=true
+          done
+        fi
+        if ! $run_started; then
+          python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" cancel "$review_run_id" >/dev/null 2>&1 || true
+        fi
+      fi
       rm -rf "$clone_dir"
       echo "CLEANED:clone:${clone_dir}"
       exit 1
@@ -6216,7 +6653,8 @@ for r in runs:
 ' 2>/dev/null || true)
     # Finished runs only (terminal_done recorded, lock free, idle past
     # CFGMS_FSM_RUN_RETENTION_HOURS), plus stale active-index entries, launch
-    # logs and per-session trust dirs of runs that are not in flight.
+    # logs and per-session trust dirs of runs that are not in flight, and the
+    # validator shared-cache generations idle past the keep time.
     while IFS= read -r gc_line; do
       [[ -z "$gc_line" ]] && continue
       echo "$gc_line"
