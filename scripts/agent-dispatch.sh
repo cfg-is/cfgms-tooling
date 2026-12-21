@@ -3248,6 +3248,8 @@ Commands:
   create-clone-branch <BRANCH>              Clone repo and checkout/create branch
   create-clone-pr <PR_NUM>                  Clone repo and checkout PR branch
   review-pr       <PR_NUM>                  Dispatch headless Acceptance Reviewer for an open PR.
+                                            Prints REVIEW_DEFERRED:<PR>:<context>:missing|pending (exit 0)
+                                            and starts nothing while a required check has not reported.
                                             Auto-detects story from "Fixes #N" or branch name;
                                             a slice gets the slice prompt; a non-draft PR with no
                                             story and no closing reference (internal, or released)
@@ -4612,8 +4614,9 @@ PYEOF
       --json state,headRefName,headRefOid,body,labels,headRepositoryOwner,author,mergeStateStatus,isDraft 2>/dev/null) || {
       _emit_review_refused "$pr_num" "pr_not_found"
     }
+    # The credential gate is cheap and starts nothing: it stays first. The
+    # image gate (a possible rebuild) comes after the deferral below.
     gate_credentials_for_launch
-    gate_image_staleness_for_launch
     # Trusted gate sources (Issue #5386). The merge gate must run a copy the PR
     # cannot change, so the review container gets the harness checkout's
     # scripts and agent definition read-only under TRUSTED_ROOT, plus the
@@ -4981,6 +4984,28 @@ for i in items:
         *) _emit_review_refused "$pr_num" "adversarial_review_error" ;;
       esac
     fi
+
+    # Checks last of the cheap steps: every refusal above (state, fork, author,
+    # merge_conflicts, draft, story, adversarial hold, ...) comes first, so a
+    # PR that cannot be reviewed keeps its own line (a conflicted PR runs no
+    # workflow: its checks are missing for good). An open PR of this repo whose
+    # required contexts have not all reported on its head then gets no review
+    # yet: no image rebuild, lease or container. A failed
+    # context or a read error does not defer. --force skips it. Exit 0: the
+    # call did not fail, the next cycle asks again.
+    if [[ "$review_force" != "true" \
+          && "$(echo "$pr_meta" | jq -r '.state')" == "OPEN" \
+          && "$(echo "$pr_meta" | jq -r '.headRepositoryOwner.login // "cfg-is"')" == "cfg-is" ]]; then
+      defer_head=$(echo "$pr_meta" | jq -r '.headRefOid // empty')
+      if [[ "$defer_head" =~ ^[0-9a-f]{40}$ ]]; then
+        defer_line=$("$(dirname "${BASH_SOURCE[0]}")/pr-review-helper.sh" required-wait "$defer_head" 2>/dev/null | head -1) || defer_line=""
+        if [[ "$defer_line" =~ ^REQUIRED_WAIT:(pending|missing):(.+)$ ]]; then
+          echo "REVIEW_DEFERRED:${pr_num}:${BASH_REMATCH[2]}:${BASH_REMATCH[1]}"
+          exit 0
+        fi
+      fi
+    fi
+    gate_image_staleness_for_launch
 
     # Resource admission gate before claiming the lease / cloning. This
     # early check takes no lock: it only saves the lease, clone, fetch and

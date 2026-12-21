@@ -6,8 +6,7 @@ Tests: epic_audit.py (canon decisions/2026-12-20-pipeline-speed-plan.md item 2).
                                   files, the previous marker and gaps) and the
                                   audit mode: incremental only from a reachable
                                   base, never after a COMPLETE or redacted
-                                  audit, never three times in a row, never when
-                                  a Files In Scope path changed
+                                  audit; light for a one-PR fix issue
   po-act.sh audit-diff <sha>      the changed files, fixed git arguments
   epic_audit.py fix-check         the gate of `dispatch --epic <N> --audit-fix`:
                                   the newest marker of the run, posted by
@@ -24,6 +23,7 @@ import importlib.util
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import time
@@ -190,12 +190,6 @@ class EpicAudit(ac.AuditClose):
     def test_full_without_a_base(self):
         self.full_reason([c(mk(PREV, "INCOMPLETE", "", "gap"))], "no_base")
 
-    def test_full_every_third_audit(self):
-        older = "epic-7-20261130T000000Z-000000"
-        self.full_reason([c(mk(older, "INCOMPLETE", " scope=in base=%s mode=incremental" % self.base, "g")),
-                          c(mk(PREV, "INCOMPLETE", " scope=in base=%s mode=incremental" % self.base, "g"))],
-                         "every_third")
-
     def test_full_when_the_base_is_unknown_or_not_an_ancestor(self):
         self.full_reason([c(mk(PREV, "INCOMPLETE", " base=" + "f" * 40, "g"))], "since_unreachable")
         self.git("checkout", "-q", "-b", "side", self.base)
@@ -206,11 +200,74 @@ class EpicAudit(ac.AuditClose):
         self.context()
         self.assertTrue(self.lines[0].endswith(":mode=full:why=since_unreachable:held=0"), self.lines)
 
-    def test_full_when_a_files_in_scope_path_changed(self):
+    def incremental_reason(self, comments, issue_body=""):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": comments}, issues={"7": {"state": "OPEN", "body": issue_body}})
+        self.context()
+        self.assertTrue(":mode=incremental:why=-:" in self.lines[0], self.lines)
+
+    def test_repeat_audits_stay_incremental(self):
+        # no third full audit and no full audit for a changed Files In Scope path:
+        # the one full audit comes before the close (audit-close)
+        older = "epic-7-20261130T000000Z-000000"
         self.commit("features/x/y.go", "package y\n")
-        self.full_reason([c(mk(PREV, "INCOMPLETE", " base=" + self.base, "g"))],
-                         "files_in_scope_changed",
-                         issue_body="## Goal\nx\n\n## Files In Scope\n- `features/x/` — the code\n\n## Out\n")
+        self.incremental_reason(
+            [c(mk(older, "INCOMPLETE", " scope=in base=%s mode=incremental" % self.base, "g")),
+             c(mk(PREV, "INCOMPLETE", " scope=in base=%s mode=incremental" % self.base, "g"))],
+            issue_body="## Goal\nx\n\n## Files In Scope\n- `features/x/` -- the code\n\n## Out\n")
+
+    def test_full_after_audit_close_refused_a_complete(self):
+        cache = self.root / "cache" / "audit-context"
+        cache.mkdir(parents=True)
+        (cache / "epic-7-full.json").write_text("{}")
+        self.full_reason([c(mk(PREV, "INCOMPLETE", " scope=in base=" + self.base, "g"))],
+                         "full_before_close")
+
+    def test_the_record_holds_the_origin_commit(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world()
+        head = self.commit("pkg/b.go", "package b\n")
+        self.context()
+        rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
+        self.assertEqual(rec["base"], head)
+
+    # --- the light audit of a one-PR fix issue ---------------------------------------
+
+    def fix_run(self, slices, labels=("bug", "internal"), extra_runs=()):
+        shutil.rmtree(self.runs, ignore_errors=True)
+        self.runs.mkdir()
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        (self.runs / RUN / "epic-result.json").write_text(json.dumps({"slices": slices}))
+        for run in extra_runs:
+            ac.write_run(self.runs, run, 7, ac.REPORT, age=90000)
+            (self.runs / run / "epic-result.json").write_text(json.dumps({"slices": slices}))
+        self.world(issues={"7": {"state": "OPEN", "labels": list(labels)}},
+                   comments={"7": [c(mk(PREV, "INCOMPLETE", " scope=in base=" + self.base, "g"))]})
+        self.context()
+        return self.lines[0]
+
+    def test_a_one_slice_fix_issue_gets_the_light_audit(self):
+        line = self.fix_run([{"slice": 1, "state": "MERGED"}])
+        self.assertIn(":since=none:", line)
+        self.assertTrue(line.endswith(":mode=light:why=-:held=0"), line)
+        rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
+        self.assertEqual(rec["mode"], "light")
+
+    def test_the_light_audit_is_for_one_merged_slice_of_a_fix_issue_only(self):
+        merged = {"slice": 1, "state": "MERGED"}
+        for name, line in (
+                ("two slices", self.fix_run([merged, dict(merged, slice=2)])),
+                ("slice not merged", self.fix_run([{"slice": 1, "state": "CLOSED"}])),
+                ("an epic", self.fix_run([merged], labels=("bug", "epic"))),
+                ("no bug label", self.fix_run([merged], labels=("internal",))),
+                ("two runs", self.fix_run([merged], extra_runs=("epic-7-20261130T000000Z-000000",)))):
+            self.assertIn(":mode=incremental:", line, name)
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(issues={"7": {"state": "OPEN", "labels": ["bug"]}})
+        self.context()
+        self.assertIn(":mode=full:why=no_previous_audit:", self.lines[0])
 
     def test_a_marker_with_a_repeated_key_is_no_marker(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -265,6 +322,103 @@ class EpicAudit(ac.AuditClose):
         self.assertEqual(self.lines, ["AUDIT_CONTEXT_FAILED:7:poster"])
         self.po("audit-context", "x", expect_rc=2)
         self.assertEqual(self.lines, ["AUDIT_CONTEXT_REFUSED:usage"])
+
+    # --- a later audit of the same run (audit-close) ---------------------------------
+
+    def reaudit(self, comments, record_base, verdict, *extra, mode="full", expect_rc=0):
+        shutil.rmtree(self.runs / RUN, ignore_errors=True)
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.context_record(RUN, mode, base=record_base)
+        self.world(comments={"7": comments})
+        base = ["--base", record_base] if record_base and verdict == "COMPLETE" else []
+        return self.po("audit-close", "7", "--verdict", verdict, *extra, "--mode", mode, *base, expect_rc=expect_rc)
+
+    def test_a_newer_head_replaces_an_incomplete_with_a_complete(self):
+        newer = self.commit("pkg/b.go", "package b\n")
+        self.reaudit([c(mk(RUN, "INCOMPLETE", " scope=in base=" + self.base, "g"))], newer, "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        world = self.read_world()
+        self.assertEqual(world["issues"]["7"]["state"], "closed")
+        self.assertEqual(world["status"], {"PVTI_item7": "Done"})
+        self.assertIn("verdict=COMPLETE base=%s mode=full" % newer, world["comments"]["7"][-1]["body"])
+
+    def test_the_same_or_an_older_head_does_not_replace_an_incomplete(self):
+        newer = self.commit("pkg/b.go", "package b\n")
+        old = c(mk(RUN, "INCOMPLETE", " scope=in base=" + newer, "g"))
+        for name, base in (("same", newer), ("older", self.base), ("none", None)):
+            self.reaudit([old], base, "COMPLETE", expect_rc=3)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:audited_as:INCOMPLETE"], name)
+            self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN", name)
+        self.git("checkout", "-q", "-b", "side", self.base)
+        side = self.commit("side.md", "x\n")
+        self.git("checkout", "-q", "main")
+        self.reaudit([old], side, "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:audited_as:INCOMPLETE"])
+
+    def test_an_old_marker_without_a_base_is_replaced_by_a_known_head(self):
+        self.reaudit([c(mk(RUN, "INCOMPLETE", "", "g"))], self.base, "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_a_complete_is_never_replaced(self):
+        newer = self.commit("pkg/b.go", "package b\n")
+        done = c(mk(RUN, "COMPLETE", " base=" + self.base))
+        self.reaudit([done], newer, "INCOMPLETE", "--gaps-file", self.gaps(), expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:audited_as:COMPLETE"])
+        self.assertEqual(len(self.read_world()["comments"]["7"]), 1)
+        self.reaudit([c(mk(RUN, "INCOMPLETE", " base=" + self.base, "g")), done], newer, "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN)
+
+    def test_an_incomplete_at_a_newer_head_is_a_new_marker(self):
+        newer = self.commit("pkg/b.go", "package b\n")
+        old = c(mk(RUN, "INCOMPLETE", " scope=in base=" + self.base, "old gap"))
+        self.reaudit([old], newer, "INCOMPLETE", "--gaps-file", self.gaps("new gap\n"), "--scope", "in",
+                     mode="incremental")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN)
+        self.assertEqual(len(self.read_world()["comments"]["7"]), 3)
+        # the same audit again: nothing new
+        self.context_record(RUN, "incremental", base=newer)
+        self.po("audit-close", "7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps("new gap\n"),
+                "--scope", "in", "--mode", "incremental")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN)
+        self.assertEqual(len(self.read_world()["comments"]["7"]), 3)
+
+    def test_a_manual_audit_at_a_newer_head_closes(self):
+        newer = self.commit("pkg/b.go", "package b\n")
+        manual = "manual-20261221T1030"
+        self.context_record(manual, "full", base=newer)
+        self.world(comments={"7": [c(mk(manual, "INCOMPLETE", " scope=in base=" + self.base, "g"))]})
+        self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", manual, "--mode", "full",
+                "--base", newer)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % manual)
+
+    def test_context_for_a_manual_audit_records_that_run(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world()
+        manual = "manual-20261221T1030"
+        self.po("audit-context", "7", "--run", manual)
+        self.assertIn(":run=%s:" % manual, self.lines[0])
+        rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
+        self.assertEqual(rec["run"], manual)
+        self.po("audit-context", "7", "--run", "latest", expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CONTEXT_REFUSED:usage"])
+
+    # --- the full audit that follows a refused COMPLETE ----------------------------------
+
+    def test_a_refused_repeat_complete_makes_the_next_context_full(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": [c(mk(PREV, "INCOMPLETE", " scope=in base=" + self.base, "g"))]})
+        self.context()
+        self.assertIn(":mode=incremental:", self.lines[0])
+        self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", RUN, "--mode", "incremental",
+                "--base", self.base, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_full_audit"])
+        self.context()
+        self.assertIn(":mode=full:why=full_before_close:", self.lines[0])
+        head = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())["base"]
+        self.po("audit-close", "7", "--verdict", "COMPLETE", "--expect-run", RUN, "--mode", "full",
+                "--base", head)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        self.assertFalse((self.root / "cache" / "audit-context" / "epic-7-full.json").exists())
 
     # --- audit-diff -------------------------------------------------------------
 
