@@ -33,16 +33,22 @@ class GateTest(unittest.TestCase):
         cls.project = str(root)
         cls.transcript = root / "session.jsonl"
         rows = []
-        for tid, desc, model, aid in (
-            ("t1", "parser-helper", "claude-sonnet-5-5", "a111"),
-            ("t2", "opus-helper", "claude-opus-5-5", "a222"),
+        for tid, desc, model, aid, status in (
+            ("t1", "parser-helper", "claude-sonnet-5-5", "a111", "completed"),
+            ("t2", "opus-helper", "claude-opus-5-5", "a222", "completed"),
+            ("t3", "Fix the parser grammar", "claude-sonnet-5-5", "a333", "completed"),
+            ("t4", "slow background job", "claude-sonnet-5-5", "a444", "async_launched"),
+            ("t5", "finished background job", "claude-sonnet-5-5", "a555", "async_launched"),
         ):
             rows.append({"type": "assistant", "message": {"content": [
                 {"type": "tool_use", "id": tid, "name": "Agent",
                  "input": {"description": desc, "prompt": "x"}}]}})
             rows.append({"type": "user", "message": {"content": [
                 {"type": "tool_result", "tool_use_id": tid, "content": "ok"}]},
-                "toolUseResult": {"agentId": aid, "resolvedModel": model}})
+                "toolUseResult": {"agentId": aid, "resolvedModel": model,
+                                  "status": status}})
+        rows.append({"type": "queue-operation", "content":
+                     "<task-notification>\n<task-id>a555</task-id>\n<status>completed</status>"})
         cls.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
 
     @classmethod
@@ -100,6 +106,28 @@ class GateTest(unittest.TestCase):
         by_id = "Build.\nopus-after: a111 -- Sonnet failed the tests"
         self.assertEqual(self.call("opus", prompt=by_id).returncode, 0)
 
+    def test_opus_after_by_quoted_multi_word_description(self):
+        q = 'Build.\nopus-after: "Fix the parser grammar" -- Sonnet left it red'
+        self.assertEqual(self.call("opus", prompt=q).returncode, 0)
+        unquoted = "Build.\nopus-after: Fix the parser grammar -- Sonnet left it red"
+        self.assertEqual(self.call("opus", prompt=unquoted).returncode, 2)
+        wrong = 'Build.\nopus-after: "Fix the other grammar" -- failed'
+        r = self.call("opus", prompt=wrong)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("agentId", r.stderr)
+        self.assertIn("double quotes", r.stderr)
+
+    def test_opus_after_refused_while_helper_still_running(self):
+        run = 'Build.\nopus-after: "slow background job" -- failed'
+        r = self.call("opus", prompt=run)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("still running", r.stderr)
+        self.assertEqual(self.call("opus", prompt="Build.\nopus-after: a444 -- x").returncode, 2)
+
+    def test_opus_after_accepted_once_background_helper_finished(self):
+        done = 'Build.\nopus-after: "finished background job" -- failed'
+        self.assertEqual(self.call("opus", prompt=done).returncode, 0)
+
     def test_opus_after_refused_for_unknown_or_opus_helper(self):
         ghost = "Build.\nopus-after: ghost -- Sonnet failed"
         self.assertEqual(self.call("opus", prompt=ghost).returncode, 2)
@@ -126,10 +154,15 @@ class GateTest(unittest.TestCase):
         self.assertEqual(self.call("haiku", sub="").returncode, 0)
 
     def test_pinned_agents_untouched(self):
-        self.assertEqual(self.call("opus", st="judge").returncode, 0)
         self.assertEqual(self.call("", st="judge", sub="").returncode, 0)
-        self.assertEqual(self.call("opus", st="pr-reviewer").returncode, 0)
+        self.assertEqual(self.call("", st="pr-reviewer", sub="").returncode, 0)
+        self.assertEqual(self.call("sonnet", st="pr-reviewer").returncode, 0)
         self.assertEqual(self.call("opus", st="fork").returncode, 0)
+
+    def test_pinned_agent_with_explicit_opus_is_gated(self):
+        self.assertEqual(self.call("opus", st="pr-reviewer").returncode, 2)
+        self.assertEqual(self.call("opus", st="judge").returncode, 2)
+        self.assertEqual(self.call("opus", st="pr-reviewer", prompt=CLASS).returncode, 0)
 
     def test_agent_without_pin_is_gated(self):
         self.assertEqual(self.call("opus", st="free").returncode, 2)

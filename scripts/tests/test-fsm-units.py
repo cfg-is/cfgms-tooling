@@ -656,6 +656,11 @@ class TestValidatorAndAgentArgv(RepoCase):
             agent_session.assert_no_github_credentials(argv + ["-e", "X=ghp_tok123"],
                                                        {"_FSM_GH_TOKEN_VALUE": "ghp_tok123"})
 
+    def test_agent_argv_sets_the_helper_default_model_next_to_autonomous(self):
+        argv = self.agent_argv()
+        self.assertIn("CLAUDE_CODE_SUBAGENT_MODEL=sonnet", argv)
+        self.assertIn("CFGMS_AUTONOMOUS=true", argv)
+
     def test_container_names(self):
         n = agent_session.container_name
         self.assertEqual([n("issue", "7"), n("item", "abc"), n("fix-pr", "9"),
