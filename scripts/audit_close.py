@@ -3,8 +3,8 @@
 audit_close.py: the closeout of one epic audit (cfgms-tooling issue #150).
 
   po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
-                         [--scope in|out] [--base <sha>] [--mode full|incremental]
-                         [--expect-run <run id>]
+                         [--scope in|out] [--closeout-file <path>] [--expect-run <run id>]
+                         [--base <sha>] [--mode full|incremental|light]
 
 po-act.sh runs this file. The /orc main session calls it after the
 `epic-completion-audit` workflow, in place of the 3 to 5 commands of cfgms
@@ -38,15 +38,31 @@ item 2): `in` when every gap is inside the epic's declared scope. The block
 comment then says that orc starts a fix run (`po-act.sh dispatch --epic <N>
 --audit-fix <run id>`, which epic_audit.py fix-check allows only on this
 marker), not that the founder decides. `out` (or no --scope) keeps the
-founder's gate. --base: the 40-hex origin commit the audit verified; the next
-audit checks what changed since it (epic_audit.py context). --mode: whether
-this audit was incremental; epic_audit.py makes the audit after two
-incremental ones in a row a full one. The marker:
+founder's gate. The base (the origin commit the audit verified; the next audit
+checks what changed since it) and the mode come from the record that
+epic_audit.py context wrote, so orc passes neither. --base is read only when
+there is no record; one that differs from the record is refused
+(`base_mismatch:<recorded>`). The marker:
   <!-- cfgms-owner-epic-audit run=<id> verdict=<V>[ scope=in|out][ base=<sha>][ mode=<m>] -->
 With AUDIT_CONTEXT_DIR set (po-act.sh sets it), the mode comes from the
 record epic_audit.py context wrote for this run (<dir>/epic-<N>.json); no
 record, or one for another run, means full. A --mode that disagrees is
 refused (`mode_mismatch:<recorded>`); without --mode the recorded one is used.
+
+COMPLETE closes only after a `full` audit, or the `light` audit of a fix
+issue with one merged slice (epic_audit.py context decides): a repeat
+(`incremental`) audit that finds COMPLETE is refused
+(`complete_needs_full_audit`) and leaves <dir>/epic-<N>-full.json, so the next
+audit-context makes a full audit. Any recorded full or light audit removes it.
+--closeout-file (COMPLETE): the closeout comment, checked like the gaps file
+and posted before the epic is closed. --expect-run manual-<yyyymmddThhmm>: an
+audit that the founder asked for; it needs no ended run (a live run or lease
+still refuses) and takes the epic's record. A later audit of the same run
+replaces an INCOMPLETE marker when its base is a newer origin commit
+(AUDIT_CLOSE_REPO_DIR: a descendant of the old base) and for an INCOMPLETE
+with the same scope when the base differs; a COMPLETE is never replaced
+(`audited_as:COMPLETE`), and an INCOMPLETE that does not follow is refused
+(`audited_as:INCOMPLETE`).
 A marker with a repeated key counts as no marker. For one run the newest
 marker wins: a call whose verdict and scope differ from the newest marker
 of the run posts a new marker (and block comment) after it.
@@ -93,7 +109,9 @@ empty/0/false/no) and the run refusals above (exit 3).
 COMPLETE is refused while a held question of the epic is open (canon
 2026-12-09-an-epic-closes-only-when-each-held-question-is-settled; open_held):
 settled only when a canon decision, or a `Settled held question:` line of an
-epic body written only by Reeve's App (body_settles), names its file;
+epic body written only by Reeve's App (body_settles), names its file (also for
+a held file that cannot be parsed, when its name `<date>-<epic>-...` ties it
+to the epic; one without such an answer still refuses);
 :<N>:held_open (<file>, ...) | :<N>:held_unknown:<why> (exit 3).
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
@@ -131,7 +149,9 @@ CALL_TIMEOUT = 60
 SECONDARY_BACKOFF_SECS = 60
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SCOPES = ("in", "out")
-MODES = ("full", "incremental")
+MODES = ("full", "incremental", "light")
+# The run id of an audit that the founder asked for (orc.md "Epic audit").
+MANUAL_RUN_RE = re.compile(r"^manual-[0-9]{8}T[0-9]{4}Z?$")
 FULL_MARKER_RE = re.compile(
     r"<!-- cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)((?: [a-z]+=[A-Za-z0-9._-]+)*) -->")
 ATTR_RE = re.compile(r" ([a-z]+)=([A-Za-z0-9._-]+)")
@@ -192,17 +212,20 @@ def parse_args(argv):
     if not argv or not re.fullmatch(r"[1-9][0-9]{0,9}", argv[0]):
         refuse(None, "usage", EXIT_USAGE)
     n = int(argv[0])
-    verdict, gaps, expect, scope, base, mode = None, None, None, None, None, None
+    verdict, gaps, expect, scope, base, mode, closeout = None, None, None, None, None, None, None
     rest = argv[1:]
     while rest:
         flag = rest[0]
-        if (flag not in ("--verdict", "--gaps-file", "--expect-run", "--scope", "--base", "--mode")
+        if (flag not in ("--verdict", "--gaps-file", "--expect-run", "--scope", "--base", "--mode",
+                         "--closeout-file")
                 or len(rest) < 2):
             refuse(None, "usage", EXIT_USAGE)
         if flag == "--verdict":
             verdict = rest[1]
         elif flag == "--gaps-file":
             gaps = rest[1]
+        elif flag == "--closeout-file":
+            closeout = rest[1]
         elif flag == "--scope":
             scope = rest[1]
             if scope not in SCOPES:
@@ -228,7 +251,9 @@ def parse_args(argv):
         refuse(n, "incomplete_needs_gaps_file", EXIT_USAGE)
     if verdict == "COMPLETE" and scope is not None:
         refuse(n, "complete_takes_no_scope", EXIT_USAGE)
-    return n, verdict, gaps, expect, scope, base, mode
+    if verdict == "INCOMPLETE" and closeout is not None:
+        refuse(n, "incomplete_takes_no_closeout_file", EXIT_USAGE)
+    return n, verdict, gaps, expect, scope, base, mode, closeout
 
 
 def secret_rule_hit(text):
@@ -245,40 +270,40 @@ def secret_rule_hit(text):
     return r.returncode, (lines[-1] if lines else "")
 
 
-def read_gaps(n, path):
-    """The gap text: a plain UTF-8 file (no link), at most 16 KiB, with at
+def read_gaps(n, path, what="gaps_file"):
+    """The gap text (`what` names the refusals; the closeout text too): a plain UTF-8 file (no link), at most 16 KiB, with at
     least one line that is not white space, and no audit marker (a marker in
     the gaps would count for its run in the preflight)."""
     try:
         # O_NONBLOCK: a FIFO at the path cannot hang the open
         fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except FileNotFoundError:
-        refuse(n, "gaps_file_missing")
+        refuse(n, what + "_missing")
     except OSError:
-        refuse(n, "gaps_file_not_regular")
+        refuse(n, what + "_not_regular")
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
-            refuse(n, "gaps_file_not_regular")
+            refuse(n, what + "_not_regular")
         data = os.read(fd, GAPS_MAX_BYTES + 1)
     finally:
         os.close(fd)
     if len(data) > GAPS_MAX_BYTES:
-        refuse(n, "gaps_file_too_large")
+        refuse(n, what + "_too_large")
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         refuse(n, "gaps_file_not_utf8")
     if any(ord(c) < 0x20 and c not in "\t\n" for c in text):
-        refuse(n, "gaps_file_control_chars")
+        refuse(n, what + "_control_chars")
     if not text.strip():
-        refuse(n, "gaps_file_empty")
+        refuse(n, what + "_empty")
     if "cfgms-owner-epic-audit" in text:
-        refuse(n, "gaps_file_has_marker")
+        refuse(n, what + "_has_marker")
     rc, line = secret_rule_hit(text)
     if rc == 1 and re.fullmatch(r"SECRET_RULE:[a-z0-9-]+", line):
-        refuse(n, "gaps_file_secret:%s" % line.split(":", 1)[1])
+        refuse(n, what + "_secret:%s" % line.split(":", 1)[1])
     if not (rc == 0 and line == "SECRET_CLEAN"):
-        refuse(n, "gaps_secret_check_failed")
+        refuse(n, what.split("_")[0] + "_secret_check_failed")
     return text if text.endswith("\n") else text + "\n"
 
 
@@ -317,6 +342,11 @@ def find_run(n, helper, expect=None):
         sys.exit(EXIT_FAILED)
     # owner_run_rows of the preflight: a finished run that never passed its
     # gates had no owner and is not the run an audit covers
+    if expect is not None and MANUAL_RUN_RE.match(expect):
+        # an audit that the founder asked for: it needs no ended run (the
+        # live checks above still hold); the item comes from the newest run
+        newest = sorted(runs, key=lambda r: r.get("created") or 0)[-1] if runs else {}
+        return {"run_id": expect, "item_id": newest.get("item_id") or ""}
     owned = [r for r in runs if r.get("gates_passed")]
     if not owned:
         refuse(n, "no_ended_run")
@@ -491,13 +521,15 @@ def _names(text, name):
                      text) is not None
 
 
-def open_held(n, memory, canon):
+def open_held(n, memory, canon, settle=None):
     """(open held file names, None) or (None, why). A held file is
     <memory>/held/*.md with `epic: n` and `outcome: held`; any held/*.md that
     cannot be read or parsed makes the answer unknown for the epic it names (by
     front matter or by the name form <date>-<epic>-; for every epic when it
     names none, for both when they differ). It is settled when a
-    canon decisions/*.md names its file name."""
+    canon decisions/*.md names its file name. An unparsable file that the name
+    form ties to the epic is settled the same way, or when settle([name])
+    (the `Settled held question:` line of the epic body) names it."""
     held_dir = os.path.join(memory or "", "held")
     dec_dir = os.path.join(canon or "", "decisions")
     if not memory or not os.path.isdir(held_dir):
@@ -509,19 +541,26 @@ def open_held(n, memory, canon):
         dec_names = sorted(os.listdir(dec_dir))
     except OSError:
         return None, "unreadable"
-    found = []
+    found, bad = [], []
     for name in held_names:
         if not name.endswith(".md"):
             continue
         epics, outcome = _held_meta(name, os.path.join(held_dir, name))
         if epics is None or (outcome is None and n in epics):
+            m = HELD_NAME_RE.match(name)
+            if m and int(m.group(1)) == n:
+                bad.append(name)
+                continue
             return None, "unparsable (%s)" % re.sub(r"[^A-Za-z0-9._-]", "?", name)
         if outcome == "held" and n in epics:
             found.append(name)
-    if not found:
+    if not found and not bad:
         return [], None
     canon_text = "\n".join(_read_text(os.path.join(dec_dir, d), DECISION_MAX) or ""
                            for d in dec_names if d.endswith(".md"))
+    for name in bad:
+        if not _names(canon_text, name) and not (settle and name in settle([name])):
+            return None, "unparsable (%s)" % re.sub(r"[^A-Za-z0-9._-]", "?", name)
     return [name for name in found if not _names(canon_text, name)], None
 
 
@@ -590,7 +629,8 @@ def body_settles(repo, n, names, rest_body=None):
 def held_gate(n, repo):
     """Refuse (change nothing) while a held question of epic n is open."""
     names, why = open_held(n, os.environ.get("AUDIT_CLOSE_MEMORY_DIR"),
-                           os.environ.get("AUDIT_CLOSE_CANON_DIR"))
+                           os.environ.get("AUDIT_CLOSE_CANON_DIR"),
+                           lambda ns: body_settles(repo, n, ns))
     if why:
         refuse(n, "held_unknown:%s" % why)
     if names:
@@ -625,11 +665,13 @@ def newest_marker(bodies, run_id):
 
 
 def context_mode(n, run_id, mode):
-    """The audit mode: the one audit-context recorded for `run_id`."""
+    """(mode, base): the mode and the origin commit that audit-context
+    recorded for `run_id` (for a manual run id, the epic's record). Without
+    a record the mode is full and there is no base."""
     d = os.environ.get("AUDIT_CONTEXT_DIR") or ""
     if not d:
-        return mode
-    recorded = "full"
+        return mode, None
+    recorded, base = "full", None
     try:
         fd = os.open(os.path.join(d, "epic-%d.json" % n), os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
@@ -644,14 +686,44 @@ def context_mode(n, run_id, mode):
                 rec = None
         if not isinstance(rec, dict):
             refuse(n, "context_record_unreadable")
-        if rec.get("run") == run_id and rec.get("mode") in MODES:
+        if (rec.get("run") == run_id or MANUAL_RUN_RE.match(run_id)) and rec.get("mode") in MODES:
             recorded = rec["mode"]
+            if BASE_RE.match(str(rec.get("base") or "")):
+                base = rec["base"]
     if mode is not None and mode != recorded:
         refuse(n, "mode_mismatch:%s" % recorded)
-    return recorded
+    return recorded, base
 
 
-def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None):
+def full_hint(n):
+    """The path of the note `audit-close` leaves when it refused a COMPLETE
+    from a repeat audit: the next audit-context makes a full audit."""
+    d = os.environ.get("AUDIT_CONTEXT_DIR") or ""
+    return os.path.join(d, "epic-%d-full.json" % n) if d else None
+
+
+def newer_head(new, old):
+    """True when an audit at origin commit `new` follows one at `old`: `new`
+    is known, differs and (with AUDIT_CLOSE_REPO_DIR) descends from `old`."""
+    if not new:
+        return False
+    if not old:
+        return True
+    if new == old:
+        return False
+    d = os.environ.get("AUDIT_CLOSE_REPO_DIR") or ""
+    if not d:
+        return True
+    try:
+        r = subprocess.run(["git", "-C", d, "merge-base", "--is-ancestor", old, new],
+                           capture_output=True, timeout=CALL_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired):
+        return False
+    return r.returncode == 0
+
+
+def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None,
+              closeout_text=None):
     run_id = run_row["run_id"]
     changed = False
 
@@ -667,13 +739,19 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
             if m.group(1) == run_id:
                 verdicts.add(m.group(2) or "unknown")
     other = sorted(verdicts - {verdict})
-    if other:
+    # A COMPLETE is never replaced. An INCOMPLETE is replaced by an audit at a
+    # newer origin commit (a repeat audit of the same run); without one it is
+    # refused.
+    last = newest_marker(bodies, run_id)
+    if other and not (other == ["INCOMPLETE"] and verdict == "COMPLETE"
+                      and newer_head(base, (last or {}).get("base"))):
         refuse(n, "audited_as:%s" % ",".join(other))
     # the newest marker of the run wins: the same verdict with another scope
-    # is a new close-out, posted after the old marker
-    last = newest_marker(bodies, run_id)
+    # (INCOMPLETE: or another base) is a new close-out, posted after the old
+    # marker
     marker_exists = (last is not None and last.get("verdict") == verdict
-                     and last.get("scope") == scope)
+                     and (verdict == "COMPLETE"
+                          or (last.get("scope") == scope and last.get("base") == base)))
 
     status = STATUS_OF[verdict]
     if marker_exists:
@@ -701,6 +779,9 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
             # closed out before, and open now: a person reopened it
             print("AUDIT_EPIC_KEPT:%d:marker_exists" % n)
         elif is_open:
+            if closeout_text and not any(b.strip() == closeout_text.strip() for b in bodies):
+                post_comment(repo, n, closeout_text, "closeout")
+                print("AUDIT_CLOSEOUT_POSTED:%d" % n)
             gh_json(["-X", "PATCH", "repos/%s/issues/%d" % (repo, n)], "epic_close",
                     {"state": "closed", "state_reason": "completed"})
             changed = True
@@ -728,19 +809,41 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
 
 
 def main(argv):
-    n, verdict, gaps_path, expect, scope, base, mode = parse_args(argv)
+    n, verdict, gaps_path, expect, scope, base, mode, closeout_path = parse_args(argv)
     if autonomous():
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
+    closeout_text = (read_gaps(n, closeout_path, "closeout_file")
+                     if closeout_path is not None else None)
     repo = os.environ.get("AUDIT_CLOSE_REPO") or "cfg-is/cfgms"
     if verdict == "COMPLETE":
         held_gate(n, repo)
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]
     run_row = find_run(n, helper, expect)
-    mode = context_mode(n, run_row["run_id"], mode)
+    mode, rec_base = context_mode(n, run_row["run_id"], mode)
+    if base and rec_base and base != rec_base:
+        refuse(n, "base_mismatch:%s" % rec_base)
+    base = rec_base or base
+    hint = full_hint(n)
+    if verdict == "COMPLETE" and mode not in ("full", "light"):
+        # Only a full audit (or the light audit of a one-PR fix issue) closes
+        # an epic; a repeat audit never does. The next audit-context makes a
+        # full audit.
+        if hint:
+            try:
+                Path(hint).parent.mkdir(parents=True, exist_ok=True)
+                Path(hint).write_text(json.dumps({"run": run_row["run_id"], "at": time.time()}) + "\n")
+            except OSError:
+                pass
+        refuse(n, "complete_needs_full_audit")
     try:
-        close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode)
+        close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode, closeout_text)
+        if hint and mode in ("full", "light"):
+            try:
+                os.unlink(hint)
+            except OSError:
+                pass
     except StepFailed as exc:
         if RATE_LIMIT_RE.search(exc.text):
             reset = getattr(exc, "reset", None)

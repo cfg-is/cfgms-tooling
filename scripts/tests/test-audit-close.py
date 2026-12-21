@@ -104,7 +104,8 @@ if method == "GET" and sub == "":
     if issue is None:
         sys.stderr.write("gh: Not Found (HTTP 404)\n")
         sys.exit(1)
-    print(json.dumps({"number": int(num), "state": issue["state"], "body": issue.get("body", "")}))
+    print(json.dumps({"number": int(num), "state": issue["state"], "body": issue.get("body", ""),
+                      "labels": [{"name": l} for l in issue.get("labels", [])]}))
 elif method == "GET" and sub.startswith("comments?"):
     from urllib.parse import parse_qs
     q = parse_qs(sub.split("?", 1)[1])
@@ -1110,18 +1111,181 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.comments(), [
             "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (RUN, BASE)])
 
-    def context_record(self, run, mode):
+    def context_record(self, run, mode, base=None):
         d = self.root / "cache" / "audit-context"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "epic-7.json").write_text(json.dumps({"run": run, "mode": mode, "since": BASE}))
+        (d / "epic-7.json").write_text(json.dumps({"run": run, "mode": mode, "since": BASE, "base": base}))
+
+    def hint(self):
+        return self.root / "cache" / "audit-context" / "epic-7-full.json"
 
     def test_mode_is_written_into_the_marker(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.context_record(RUN, "incremental")
-        self.world(issues={"7": {"state": "closed"}})
-        self.audit("7", "--verdict", "COMPLETE", "--base", BASE, "--mode", "incremental")
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--base", BASE,
+                   "--mode", "incremental")
+        self.assertTrue(self.comments()[-1].startswith(
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE base=%s mode=incremental -->\n" % (RUN, BASE)))
+
+    # --- a repeat audit never closes; the recorder fills base and mode ----------
+
+    def test_the_marker_takes_base_and_mode_from_the_record(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.context_record(RUN, "incremental", base=BASE2)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in")
+        self.assertTrue(self.comments()[-1].startswith(
+            "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=in base=%s mode=incremental -->\n"
+            % (RUN, BASE2)))
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--base", BASE,
+                   expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:base_mismatch:%s" % BASE2])
+
+    def test_a_repeat_audit_cannot_close_and_leaves_a_note(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.context_record(RUN, "incremental", base=BASE)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_full_audit"])
+        self.assertEqual((self.posts(), self.pq), ([], []))
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+        self.assertTrue(self.hint().is_file())
+
+    def test_a_full_or_light_audit_may_close_and_clears_the_note(self):
+        for mode in ("full", "light"):
+            write_run(self.runs, RUN, 7, REPORT)
+            self.context_record(RUN, mode, base=BASE)
+            self.hint().write_text("{}")
+            self.world()
+            self.audit("7", "--verdict", "COMPLETE")
+            self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed", mode)
+            self.assertEqual(self.comments(), [
+                "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=%s -->" % (RUN, BASE, mode)])
+            self.assertFalse(self.hint().exists(), mode)
+            shutil.rmtree(self.runs)
+            self.runs.mkdir()
+
+    def test_an_incomplete_full_audit_also_clears_the_note(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.context_record(RUN, "full", base=BASE)
+        self.hint().write_text("{}")
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertFalse(self.hint().exists())
+
+    def test_the_mode_light_needs_a_record_that_says_light(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "light", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
+
+    # --- the closeout comment ------------------------------------------------------
+
+    def closeout(self, text):
+        p = self.root / "scratch" / "closeout-7.md"
+        p.write_text(text)
+        return str(p)
+
+    def test_the_closeout_comment_is_posted_before_the_close(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", "--closeout-file", self.closeout("All criteria met: a.go:3.\n"))
+        self.assertEqual(self.lines[:3], ["AUDIT_STATUS_SET:7:Done", "AUDIT_CLOSEOUT_POSTED:7", "AUDIT_EPIC_CLOSED:7"])
+        self.assertEqual(self.comments(), ["All criteria met: a.go:3.\n", marker("COMPLETE")])
+        patch = [i for i, c in enumerate(self.gh) if c["argv"][1:3] == ["-X", "PATCH"]]
+        first_post = [i for i, c in enumerate(self.gh) if c["argv"][1:3] == ["-X", "POST"]][0]
+        self.assertLess(first_post, patch[0])
+
+    def test_the_closeout_comment_is_checked_and_complete_only(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        token = "ghp_" + "A1b2C3d4" * 5
+        self.audit("7", "--verdict", "COMPLETE", "--closeout-file", self.closeout("leak %s\n" % token),
+                   expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:closeout_file_secret:github-token"])
+        self.audit("7", "--verdict", "COMPLETE", "--closeout-file", self.closeout("<!-- cfgms-owner-epic-audit run=x -->\n"),
+                   expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:closeout_file_has_marker"])
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(),
+                   "--closeout-file", self.closeout("x\n"), expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:incomplete_takes_no_closeout_file"])
+        self.assertEqual(self.posts(), [])
+
+    # --- an audit that the founder asked for --------------------------------------
+
+    MANUAL = "manual-20261221T1030"
+
+    def test_a_manual_run_id_audits_an_epic_with_no_ended_run(self):
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", "--expect-run", self.MANUAL)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % self.MANUAL)
         self.assertEqual(self.comments(), [
-            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=incremental -->" % (RUN, BASE)])
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE mode=full -->" % self.MANUAL])
+        self.assertEqual(self.pq, [["add-issue", "7"], ["update-field", "PVTI_added7", "status", "Done"]])
+
+    def test_a_manual_run_id_audits_a_failed_run_and_uses_its_item(self):
+        write_run(self.runs, RUN, 7, FAILED)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--expect-run", self.MANUAL)
+        self.assertEqual(self.pq, [["update-field", "PVTI_item7", "status", "Blocked"]])
+        self.assertIn("run=%s verdict=INCOMPLETE" % self.MANUAL, self.comments()[-1])
+
+    def test_a_manual_run_id_still_refuses_a_live_run_and_a_bad_form(self):
+        write_run(self.runs, RUN, 7, OWNER, done=False, age=5)
+        self.world()
+        self.audit("7", "--verdict", "COMPLETE", "--expect-run", self.MANUAL, expect_rc=3)
+        self.assertTrue(self.lines[0].startswith("AUDIT_CLOSE_REFUSED:7:run_live:"), self.lines)
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        self.audit("7", "--verdict", "COMPLETE", "--expect-run", "manual-today", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:no_ended_run"])
+        self.assertEqual(self.posts(), [])
+
+    # --- an unparsable held file that the name ties to the epic ----------------------
+
+    def test_an_unparsable_held_file_named_by_canon_is_settled(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-10-7-dna-debate.md", text="A debate, no front matter.\n")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (2026-12-10-7-dna-debate.md)")
+        (self.decisions / "d.md").write_text("The answer to held/2026-12-10-7-dna-debate.md is no.\n")
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_canon_naming_a_longer_file_does_not_settle_an_unparsable_one(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.held_file("2026-12-10-7-dna-debate.md", text="no front matter\n")
+        (self.decisions / "d.md").write_text("held/2026-12-10-7-dna-debate.md.bak\n")
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (2026-12-10-7-dna-debate.md)")
+
+    def test_canon_does_not_settle_an_unparsable_file_the_name_does_not_tie(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        for name, text in (("dna-debate.md", "no front matter\n"),
+                           ("2026-12-10-dna-debate.md", "no front matter\n"),
+                           ("2026-12-10-9-dna-debate.md", "---\nepic: 7\nboth: unknown\n---\n")):
+            self.held_file(name, text=text)
+            (self.decisions / "d.md").write_text("held/%s\n" % name)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+            self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (%s)" % name)
+            (self.held / name).unlink()
+
+    def test_a_reeve_body_line_settles_an_unparsable_held_file(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        name = "2026-12-10-7-dna-debate.md"
+        self.held_file(name, text="no front matter\n")
+        line = "Settled held question: held/%s (answered in canon)" % name
+        self.body_world(line)
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        # a line that a non-Reeve wrote does not settle it
+        self.body_world(line, author="jrdnr", edits=[("jrdnr", self.B(line))])
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (%s)" % name])
 
     def test_mode_comes_from_the_context_record(self):
         write_run(self.runs, RUN, 7, REPORT)
@@ -1138,9 +1302,9 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:incremental"])
         self.assertEqual(self.comments(), [])
-        self.audit("7", "--verdict", "COMPLETE")
-        self.assertEqual(self.comments(), [
-            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE mode=incremental -->" % RUN])
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertIn("verdict=INCOMPLETE mode=incremental -->", self.comments()[-1])
 
     def test_another_scope_for_the_same_run_posts_a_newer_marker(self):
         write_run(self.runs, RUN, 7, REPORT)
@@ -1172,6 +1336,7 @@ class AuditClose(unittest.TestCase):
 
 
 BASE = "0123456789abcdef0123456789abcdef01234567"
+BASE2 = "89abcdef0123456789abcdef0123456789abcdef"
 
 
 if __name__ == "__main__":
