@@ -145,7 +145,7 @@ DECISION_MAX = 256 * 1024
 SETTLED_PREFIX = "Settled held question:"
 BODY_EDITS_QUERY = ("query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, "
                     "name: $name) { issue(number: $n) { body author { __typename login } "
-                    "userContentEdits(first: 100) { totalCount nodes { editor { __typename login } } } "
+                    "userContentEdits(first: 100) { totalCount nodes { editor { __typename login } diff } } "
                     "} } }")
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
@@ -462,15 +462,27 @@ def _front_matter(text):
     return None
 
 
-def _held_meta(path):
-    """(epic, outcome) of a held file, or None when it cannot be read or parsed."""
-    fm = _front_matter(_read_text(path, HELD_MAX, strict=True))
-    if fm is None:
-        return None
-    epic, outcome = fm.get("epic", ""), fm.get("outcome", "").lower()
-    if not re.fullmatch(r"[0-9]+", epic) or outcome not in ("held", "decided", "sent-back"):
-        return None
-    return int(epic), outcome
+HELD_NAME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9]+)-")
+
+
+def _held_meta(name, path):
+    """(epics, outcome) of a held file. `epics` is the set of epic numbers the
+    file is unknown for (outcome None), the set of its one epic with its
+    outcome, or None when no epic can be read (unknown for every epic). The
+    front matter `epic:` and the judge's name form `<date>-<epic>-` must agree
+    when both are readable; if they differ the file is unknown for both."""
+    fm = _front_matter(_read_text(path, HELD_MAX, strict=True)) or {}
+    e_fm = fm.get("epic", "")
+    e_fm = int(e_fm) if re.fullmatch(r"[0-9]+", e_fm) else None
+    m = HELD_NAME_RE.match(name)
+    e_name = int(m.group(1)) if m else None
+    epics = {e for e in (e_fm, e_name) if e is not None}
+    if not epics:
+        return None, None
+    outcome = fm.get("outcome", "").lower()
+    if len(epics) == 1 and e_fm is not None and outcome in ("held", "decided", "sent-back"):
+        return epics, outcome
+    return epics, None
 
 
 def _names(text, name):
@@ -482,7 +494,9 @@ def _names(text, name):
 def open_held(n, memory, canon):
     """(open held file names, None) or (None, why). A held file is
     <memory>/held/*.md with `epic: n` and `outcome: held`; any held/*.md that
-    cannot be read or parsed makes the answer unknown. It is settled when a
+    cannot be read or parsed makes the answer unknown for the epic it names (by
+    front matter or by the name form <date>-<epic>-; for every epic when it
+    names none, for both when they differ). It is settled when a
     canon decisions/*.md names its file name."""
     held_dir = os.path.join(memory or "", "held")
     dec_dir = os.path.join(canon or "", "decisions")
@@ -499,10 +513,10 @@ def open_held(n, memory, canon):
     for name in held_names:
         if not name.endswith(".md"):
             continue
-        meta = _held_meta(os.path.join(held_dir, name))
-        if meta is None:
+        epics, outcome = _held_meta(name, os.path.join(held_dir, name))
+        if epics is None or (outcome is None and n in epics):
             return None, "unparsable (%s)" % re.sub(r"[^A-Za-z0-9._-]", "?", name)
-        if meta == (n, "held"):
+        if outcome == "held" and n in epics:
             found.append(name)
     if not found:
         return [], None
@@ -511,11 +525,53 @@ def open_held(n, memory, canon):
     return [name for name in found if not _names(canon_text, name)], None
 
 
+def _settled_lines(body):
+    return [ln for ln in body.splitlines() if ln.startswith(SETTLED_PREFIX)]
+
+
+def reeve_added_lines(issue, rest_body, is_reeve):
+    """The `Settled held question:` lines of the body that Reeve's App added.
+    A line counts when the version before a Reeve edit lacks it, that edit's
+    body (the `diff` field, the body after the edit) has it, and every later
+    version, up to the current body, has it byte for byte. The version before
+    the oldest edit is not readable, so the oldest edit counts only when
+    Reeve's App also wrote the original. An incomplete or unreadable edit
+    history, or a REST body that differs from the GraphQL one: none."""
+    edits = issue["userContentEdits"]
+    nodes = edits["nodes"]
+    body = issue.get("body")
+    if (not isinstance(nodes, list) or not isinstance(body, str) or body != (rest_body or "")
+            or not isinstance(edits.get("totalCount"), int) or edits["totalCount"] > len(nodes)):
+        return set()
+    # the API lists the newest edit first
+    versions = []  # (editor is Reeve, set of lines)
+    for e in reversed(nodes):
+        if not isinstance(e, dict) or not isinstance(e.get("diff"), str):
+            return set()
+        versions.append((is_reeve(e.get("editor")), set(_settled_lines(e["diff"]))))
+    if versions and nodes[0].get("diff") != body:
+        return set()  # the newest edit is not the current body
+    original_reeve = is_reeve(issue.get("author"))
+    out = set()
+    for line in _settled_lines(body):
+        first = next((i for i, (_, ls) in enumerate(versions) if line in ls), None)
+        if first is None:
+            ok = original_reeve and not versions
+        elif first == 0:
+            ok = versions[0][0] and original_reeve
+        else:
+            ok = versions[first][0]
+        if ok and first is not None and not all(line in ls for _, ls in versions[first:]):
+            ok = False
+        if ok:
+            out.add(line)
+    return out
+
+
 def body_settles(repo, n, names, rest_body=None):
-    """The `names` that a line of epic n's body starting `Settled held
-    question:` names, when only Reeve's App (adr_publish._is_reeve) wrote the
-    body: author and every edit (complete list; the #219 rule), and the REST
-    body equals the GraphQL one. Any read or check that fails: none."""
+    """The `names` that a line starting `Settled held question:` of epic n's
+    body names, counting only the lines Reeve's App added
+    (reeve_added_lines). Any read or check that fails: none."""
     owner, _, name = repo.partition("/")
     try:
         import adr_publish  # noqa: E402
@@ -524,18 +580,10 @@ def body_settles(repo, n, names, rest_body=None):
         issue = gh_json(["graphql", "-f", "query=%s" % BODY_EDITS_QUERY, "-F", "owner=%s" % owner,
                          "-F", "name=%s" % name, "-F", "n=%d" % n],
                         "body_edits")["data"]["repository"]["issue"]
-        edits = issue["userContentEdits"]
-        nodes = edits["nodes"]
-        ok = (isinstance(nodes, list) and (edits.get("totalCount") or 0) <= len(nodes)
-              and adr_publish._is_reeve(issue.get("author"))
-              and all(isinstance(e, dict) and adr_publish._is_reeve(e.get("editor")) for e in nodes)
-              and isinstance(issue.get("body"), str) and issue["body"] == (rest_body or ""))
+        lines = [ln[len(SETTLED_PREFIX):]
+                 for ln in reeve_added_lines(issue, rest_body, adr_publish._is_reeve)]
     except Exception:  # noqa: BLE001 -- any failure leaves the question open
         return set()
-    if not ok:
-        return set()
-    lines = [ln[len(SETTLED_PREFIX):] for ln in issue["body"].splitlines()
-             if ln.startswith(SETTLED_PREFIX)]
     return {x for x in names if any(_names(ln, x) for ln in lines)}
 
 

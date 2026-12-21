@@ -386,7 +386,7 @@ class AuditClose(unittest.TestCase):
             "no-front-matter.md": "no front matter\n",
             "list-epic.md": "---\nepic: [7]\noutcome: held\n---\n",
             "odd-outcome.md": "---\nepic: 7\noutcome: maybe\n---\n",
-            "no-outcome.md": "---\nepic: 9\n---\n",
+            "no-outcome.md": "---\nepic: 7\n---\n",
             "unclosed.md": "---\nepic: 9\noutcome: held\n",
         }
         for name, text in sorted(cases.items()):
@@ -419,21 +419,28 @@ class AuditClose(unittest.TestCase):
                    env_extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
         self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:no_canon_dir")
 
-    def body_world(self, line, editors=("cfg-reeve",), total=None, author="cfg-reeve",
-                   rest_line=None):
+    LINE = "Settled held question: held/2026-12-20-7-root-cert.md (moved to #9)"
+    REFUSED = ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"]
+
+    @staticmethod
+    def B(line, extra=""):
+        return "## Scope\n\n%s\n%s" % (line or "nothing yet", extra)
+
+    def body_world(self, line, author="cfg-reeve", edits=None, total=None, rest_body=None,
+                   null_diff=False, current=None):
+        """Epic 7 whose body history is `edits`, oldest first: (login, body)."""
         def actor(login):
             # GraphQL: Reeve's App is the Bot `cfg-reeve` (REST cfg-reeve[bot])
             return {"__typename": "Bot" if login == "cfg-reeve" else "User", "login": login}
-        body = "## Scope\n\n%s\n" % line
-        rest = body if rest_line is None else "## Scope\n\n%s\n" % rest_line
-        self.world(issues={"7": {"state": "OPEN", "body": rest}},
+        if edits is None:
+            edits = [("cfg-reeve", self.B(line))]
+        body = current or (edits[-1][1] if edits else self.B(line))
+        nodes = [{"editor": actor(e), "diff": None if null_diff else d} for e, d in reversed(edits)]
+        self.world(issues={"7": {"state": "OPEN", "body": body if rest_body is None else rest_body}},
                    gql_issue={"body": body, "author": actor(author),
                               "userContentEdits": {
-                                  "totalCount": len(editors) if total is None else total,
-                                  "nodes": [{"editor": actor(e)} for e in editors]}})
-
-    LINE = "Settled held question: held/2026-12-20-7-root-cert.md (moved to #9)"
-    REFUSED = ["AUDIT_CLOSE_REFUSED:7:held_open (2026-12-20-7-root-cert.md)"]
+                                  "totalCount": len(nodes) if total is None else total,
+                                  "nodes": nodes}})
 
     def assert_body_refused(self, *args, **kw):
         self.body_world(*args, **kw)
@@ -442,55 +449,111 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
         self.assertEqual(self.comments(), [])
 
-    def test_a_body_line_written_by_reeve_settles(self):
-        write_run(self.runs, RUN, 7, REPORT)
-        self.held_file("2026-12-20-7-root-cert.md")
-        self.body_world(self.LINE, editors=("cfg-reeve", "cfg-reeve"))
+    def assert_body_settles(self, *args, **kw):
+        self.body_world(*args, **kw)
         self.audit("7", "--verdict", "COMPLETE")
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
 
-    def test_a_body_by_anyone_but_reeve_does_not_settle(self):
+    def body_case(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.held_file("2026-12-20-7-root-cert.md")
-        # the poster login (orc-bot) too: an owner may hold its token
-        for author, editors in (("cfg-reeve", ("cfg-reeve", "orc-bot")),
-                                ("orc-bot", ("cfg-reeve",)),
-                                ("random-user", ()),
-                                ("cfg-reeve", ("random-user",))):
-            self.assert_body_refused(self.LINE, editors, author=author)
+
+    def test_a_body_line_reeve_added_settles(self):
+        self.body_case()
+        L, B = self.LINE, self.B
+        self.assert_body_settles(L)
+        # a non-Reeve author and later non-Reeve edits are fine: the line is judged
+        self.assert_body_settles(L, author="jrdnr", edits=[
+            ("jrdnr", B(None)), ("cfg-reeve", B(L)), ("jrdnr", B(L, "more\n"))])
+
+    def test_a_body_line_with_no_edits_settles_only_when_reeve_wrote_the_body(self):
+        self.body_case()
+        self.assert_body_settles(self.LINE, edits=[])
+        self.assert_body_refused(self.LINE, author="jrdnr", edits=[])
+
+    def test_a_line_that_a_non_reeve_added_does_not_settle(self):
+        self.body_case()
+        L, B = self.LINE, self.B
+        # first appears in a non-Reeve edit, even if Reeve edits after it
+        self.assert_body_refused(L, edits=[("cfg-reeve", B(None)), ("jrdnr", B(L)),
+                                           ("cfg-reeve", B(L, "y\n"))])
+        self.assert_body_refused(L, edits=[("jrdnr", B(L)), ("cfg-reeve", B(L, "y\n"))])
+        # the poster login too: an owner may hold its token
+        self.assert_body_refused(L, author="orc-bot", edits=[("orc-bot", B(L))])
         # a User that only shares Reeve's login is not Reeve's App
-        self.body_world(self.LINE)
+        self.body_world(L)
         w = self.read_world()
-        w["gql_issue"]["author"] = {"__typename": "User", "login": "cfg-reeve"}
+        w["gql_issue"]["userContentEdits"]["nodes"][0]["editor"] = {"__typename": "User",
+                                                                    "login": "cfg-reeve"}
         self.world_path.write_text(json.dumps(w))
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
         self.assertEqual(self.lines, self.REFUSED)
 
+    def test_the_oldest_edit_counts_only_when_reeve_wrote_the_original(self):
+        self.body_case()
+        # the original body of a non-Reeve author is not readable: it may hold the line
+        self.assert_body_refused(self.LINE, author="jrdnr", edits=[("cfg-reeve", self.B(self.LINE))])
+
+    def test_a_line_changed_or_removed_later_does_not_settle(self):
+        self.body_case()
+        L, B = self.LINE, self.B
+        # the changed line is a new line that a non-Reeve wrote
+        self.assert_body_refused(L, edits=[("cfg-reeve", B(None)), ("cfg-reeve", B(L)),
+                                           ("jrdnr", B(L + " (not really)"))])
+        # removed and put back by someone else
+        self.assert_body_refused(L, edits=[("cfg-reeve", B(None)), ("cfg-reeve", B(L)),
+                                           ("jrdnr", B(None)), ("jrdnr", B(L))])
+
     def test_a_body_line_naming_another_file_does_not_settle(self):
-        write_run(self.runs, RUN, 7, REPORT)
-        self.held_file("2026-12-20-7-root-cert.md")
+        self.body_case()
         self.assert_body_refused("Settled held question: held/2026-12-20-7-other.md")
         self.assert_body_refused("Settled held question: held/2026-12-20-7-root-cert.md.orig")
 
     def test_the_line_must_start_with_the_prefix(self):
-        write_run(self.runs, RUN, 7, REPORT)
-        self.held_file("2026-12-20-7-root-cert.md")
+        self.body_case()
         self.assert_body_refused("Not yet. " + self.LINE)
         self.assert_body_refused("- " + self.LINE)
 
     def test_the_rest_body_must_equal_the_graphql_body(self):
-        write_run(self.runs, RUN, 7, REPORT)
-        self.held_file("2026-12-20-7-root-cert.md")
-        self.assert_body_refused(self.LINE, rest_line="(line removed since)")
+        self.body_case()
+        self.assert_body_refused(self.LINE, rest_body="(line removed since)")
 
     def test_an_incomplete_or_unreadable_edit_history_does_not_settle(self):
-        write_run(self.runs, RUN, 7, REPORT)
-        self.held_file("2026-12-20-7-root-cert.md")
-        self.assert_body_refused(self.LINE, ("cfg-reeve",), total=101)
+        self.body_case()
+        self.assert_body_refused(self.LINE, total=101)
+        self.assert_body_refused(self.LINE, null_diff=True)
+        # the newest edit is not the current body
+        self.assert_body_refused(self.LINE, edits=[("cfg-reeve", self.B(self.LINE))],
+                                 current=self.B(self.LINE, "x\n"))
         # the edit history cannot be read: not settled
         self.world(issues={"7": {"state": "OPEN", "body": self.LINE + "\n"}})
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
         self.assertEqual(self.lines, self.REFUSED)
+
+    def test_a_bad_held_file_is_unknown_only_for_the_epic_it_names(self):
+        cases = (  # name, text, unknown for epic 7?
+            ("2026-12-10-9-no-outcome.md", "---\nepic: 9\n---\n", False),
+            ("2026-12-10-9-odd.md", "---\nepic: 9\noutcome: maybe\n---\n", False),
+            ("2026-12-10-7-no-front-matter.md", "text only\n", True),
+            ("x.md", "---\nepic: 7\n---\n", True),
+            ("2026-12-10-8-name-only.md", "---\nepic: [7]\noutcome: held\n---\n", False),
+            ("2026-12-10-9-clash.md", "---\nepic: 7\noutcome: held\n---\n", True),
+            ("2026-12-10-7-clash.md", "---\nepic: 9\noutcome: held\n---\n", True),
+            ("no-epic-anywhere.md", "no front matter\n", True),
+        )
+        write_run(self.runs, RUN, 7, REPORT)
+        for name, text, unknown in cases:
+            self.world()
+            self.held_file(name, text=text)
+            if unknown:
+                self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+                self.assert_refused_unchanged(
+                    "AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (%s)" % name)
+            else:
+                self.audit("7", "--verdict", "COMPLETE")
+                self.assertEqual(self.lines[-1],
+                                 "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN, name)
+            (self.held / name).unlink()
 
     def test_incomplete_is_not_held_back(self):
         write_run(self.runs, RUN, 7, REPORT)
