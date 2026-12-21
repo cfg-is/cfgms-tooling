@@ -253,6 +253,7 @@ class ValidatorCapacityLock(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fsm-validator-lock-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.REAL_RUN_VALIDATOR = validator.run_validator
         self.mu = threading.Lock()
         self.containers = 0           # containers that exist (count toward the gate)
         self.admitted = 0             # capacity checks that said ok with the lock held
@@ -323,13 +324,24 @@ class ValidatorCapacityLock(unittest.TestCase):
         if self.clone_error:
             raise self.clone_error
 
-    def run_validator(self, docker, argv, name, timeout, log_path, on_started=None, flakes=None):
+    def run_validator(self, docker, argv, name, timeout, log_path, on_started=None, flakes=None,
+                      rerun_gate=None, before_rerun=None):
+        # Takes every keyword the real validator.run_validator takes (the
+        # test below checks it): a callee that rejects one makes the PR
+        # validator's run end in an infra_error with no container, which
+        # looks like a lost slot race.
         with self.mu:
             self.containers += 1      # docker run -d returned: the container exists
         if on_started:
             on_started()
         self.release_containers.wait(10)
         return {"verdict": "pass", "exit_code": 0, "timed_out": False, "duration_seconds": 0, "log_tail": ""}
+
+    def test_the_fake_run_validator_takes_every_keyword_of_the_real_one(self):
+        import inspect
+        real = set(inspect.signature(self.REAL_RUN_VALIDATOR).parameters) - {"docker", "argv", "name", "log_path"}
+        fake = set(inspect.signature(self.run_validator).parameters) - {"docker", "argv", "name", "log_path"}
+        self.assertEqual(real - fake - {"timeout_min"}, set(), "the fake lacks keywords of the real run_validator")
 
     def fake(self, i):
         d = self.tmp / f"run{i}"

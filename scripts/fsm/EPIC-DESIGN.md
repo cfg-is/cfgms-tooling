@@ -106,7 +106,15 @@ token.
   `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`: a helper with no model of its own
   runs on Sonnet. Order per the Claude Code docs: a model the owner passes
   for one call, then the `model:` line of the helper's definition, then this
-  variable, then the owner's model. The judge runs on Opus (`model: opus` in
+  variable, then the owner's model. Founder's rule (2026-12-21): helpers run
+  on Sonnet. A helper you make up starts on Opus only with a brief line
+  `opus-class: authorization|trust|crypto|concurrency -- <what>` or
+  `opus-after: <agentId or "quoted description"> -- <what failed>` (a finished earlier
+  helper of this session); `scripts/helper_model_gate.py`
+  (PreToolUse on Agent) refuses any other Opus start, and refuses a helper with no
+  model when the variable is not Sonnet. A pinned agent started with no model is
+  not gated; with an explicit Opus it is. `token_report.py --helper-report` shows helpers per model and the redo
+  rate. The judge runs on Opus (`model: opus` in
   `judge.md`) **[F]**. The code resolves the `owner` segment and passes the
   harness copies of `owner.md` and `judge.md` to the session; what the
   segment and `judge.md` say is in `cfgms` **[not verified]**. The run does

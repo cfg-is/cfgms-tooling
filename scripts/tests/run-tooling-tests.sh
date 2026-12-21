@@ -684,6 +684,31 @@ test_token_report_suite() {
     rm -f "$out_file"
 }
 
+# Coverage suite for the helper-model gate (.claude/tooling/scripts/helper_model_gate.py):
+# helpers run on Sonnet; Opus needs an opus-class: or opus-after: line.
+test_helper_model_gate_suite() {
+    log_test "Testing helper-model gate (test_helper_model_gate.py)..."
+
+    local test_script=".claude/tooling/scripts/tests/test_helper_model_gate.py"
+
+    if [[ ! -f "$test_script" ]]; then
+        log_fail "test_helper_model_gate.py: Not found"
+        return
+    fi
+
+    local out_file rc=0
+    out_file=$(mktemp)
+    python3 "$test_script" >"$out_file" 2>&1 || rc=$?
+
+    if [[ $rc -eq 0 ]]; then
+        log_pass "test_helper_model_gate.py: All helper-model gate tests passed"
+    else
+        log_fail "test_helper_model_gate.py: Helper-model gate tests failed (exit $rc)"
+        sed 's/^/    /' "$out_file" >&2
+    fi
+    rm -f "$out_file"
+}
+
 # Coverage suite for the usage database (.claude/tooling/metrics/usage_db.py): schema,
 # writes, and query paths backing the usage-report skill. Same convention and
 # same silent-gap rationale as test_bench_suite above (Issue #4300).
@@ -4028,6 +4053,7 @@ TOOLING_TABLE=(
     "test_security_review_cli:security-review"
     "test_bench_suite:claude-tooling"
     "test_token_report_suite:claude-tooling"
+    "test_helper_model_gate_suite:claude-tooling"
     "test_usage_db_suite:claude-tooling"
     "test_verify_pin_clean_suite:claude-tooling"
     "test_pr_security_findings:claude-tooling"

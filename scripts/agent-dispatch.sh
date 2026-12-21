@@ -2464,19 +2464,23 @@ _image_build_inputs_label() {
 # already knows, and a plain `docker build` with no args has no way to learn
 # what `@stable` resolved to inside the layer.
 #
-# Falls back to the literal string "stable" if the registry can't be
-# resolved from this host -- the build must not fail just because this host
-# (not the build's own network) can't reach npm; passing "stable" through
-# unchanged lets the Dockerfile's own `@stable` install path (used by a bare
-# `docker build` too) resolve it the normal way, and the label will truthfully
-# read "stable" rather than claim a version this shell never actually verified.
+# With no minimum, an unresolved registry gives the literal "stable": the build
+# must not fail because this host cannot reach npm, and the Dockerfile resolves
+# `@stable` itself. The label then truthfully reads "stable".
+#
+# Never older than CFGMS_CLAUDE_CODE_MIN (set it empty for no minimum): an older
+# `stable` or an unresolved registry gives the minimum. 2.1.354 is the first
+# version here that knows Opus 5.6; an older one runs `opus` as 5.5.
 _resolve_claude_code_version() {
-  local resolved
+  local resolved min="${CFGMS_CLAUDE_CODE_MIN-2.1.354}"
   resolved=$(curl -fsSL "https://registry.npmjs.org/@anthropic-ai/claude-code" 2>/dev/null \
     | jq -r '.["dist-tags"].stable // empty' 2>/dev/null) || true
   if [[ -z "$resolved" || "$resolved" == "null" ]]; then
-    echo "stable"
+    echo "${min:-stable}"
     return 0
+  fi
+  if [[ -n "$min" && "$resolved" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    resolved=$(printf '%s\n' "$min" "$resolved" | sort -V | tail -n 1)
   fi
   echo "$resolved"
 }
@@ -3244,6 +3248,8 @@ Commands:
   create-clone-branch <BRANCH>              Clone repo and checkout/create branch
   create-clone-pr <PR_NUM>                  Clone repo and checkout PR branch
   review-pr       <PR_NUM>                  Dispatch headless Acceptance Reviewer for an open PR.
+                                            Prints REVIEW_DEFERRED:<PR>:<context>:missing|pending (exit 0)
+                                            and starts nothing while a required check has not reported.
                                             Auto-detects story from "Fixes #N" or branch name;
                                             a slice gets the slice prompt; a non-draft PR with no
                                             story and no closing reference (internal, or released)
@@ -4120,6 +4126,7 @@ case "$cmd" in
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
       -e "CFGMS_AUTONOMOUS=true" \
+      -e "CLAUDE_CODE_SUBAGENT_MODEL=sonnet" \
       -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       --cap-add NET_ADMIN \
       --entrypoint /bin/bash \
@@ -4607,8 +4614,9 @@ PYEOF
       --json state,headRefName,headRefOid,body,labels,headRepositoryOwner,author,mergeStateStatus,isDraft 2>/dev/null) || {
       _emit_review_refused "$pr_num" "pr_not_found"
     }
+    # The credential gate is cheap and starts nothing: it stays first. The
+    # image gate (a possible rebuild) comes after the deferral below.
     gate_credentials_for_launch
-    gate_image_staleness_for_launch
     # Trusted gate sources (Issue #5386). The merge gate must run a copy the PR
     # cannot change, so the review container gets the harness checkout's
     # scripts and agent definition read-only under TRUSTED_ROOT, plus the
@@ -4976,6 +4984,28 @@ for i in items:
         *) _emit_review_refused "$pr_num" "adversarial_review_error" ;;
       esac
     fi
+
+    # Checks last of the cheap steps: every refusal above (state, fork, author,
+    # merge_conflicts, draft, story, adversarial hold, ...) comes first, so a
+    # PR that cannot be reviewed keeps its own line (a conflicted PR runs no
+    # workflow: its checks are missing for good). An open PR of this repo whose
+    # required contexts have not all reported on its head then gets no review
+    # yet: no image rebuild, lease or container. A failed
+    # context or a read error does not defer. --force skips it. Exit 0: the
+    # call did not fail, the next cycle asks again.
+    if [[ "$review_force" != "true" \
+          && "$(echo "$pr_meta" | jq -r '.state')" == "OPEN" \
+          && "$(echo "$pr_meta" | jq -r '.headRepositoryOwner.login // "cfg-is"')" == "cfg-is" ]]; then
+      defer_head=$(echo "$pr_meta" | jq -r '.headRefOid // empty')
+      if [[ "$defer_head" =~ ^[0-9a-f]{40}$ ]]; then
+        defer_line=$("$(dirname "${BASH_SOURCE[0]}")/pr-review-helper.sh" required-wait "$defer_head" 2>/dev/null | head -1) || defer_line=""
+        if [[ "$defer_line" =~ ^REQUIRED_WAIT:(pending|missing):(.+)$ ]]; then
+          echo "REVIEW_DEFERRED:${pr_num}:${BASH_REMATCH[2]}:${BASH_REMATCH[1]}"
+          exit 0
+        fi
+      fi
+    fi
+    gate_image_staleness_for_launch
 
     # Resource admission gate before claiming the lease / cloning. This
     # early check takes no lock: it only saves the lease, clone, fetch and

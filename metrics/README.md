@@ -12,6 +12,9 @@ Part of epic #3026 (pipeline cost engineering); this directory is story #3027.
 # Where does the money go?
 .claude/tooling/metrics/token_report.py --composition
 
+# Helpers per model, and the redo rate (Sonnet helpers followed by opus-after)
+.claude/tooling/metrics/token_report.py --helper-report --since 7
+
 # Spend by model, by pipeline segment, by day
 .claude/tooling/metrics/token_report.py --group-by model
 .claude/tooling/metrics/token_report.py --group-by segment --top 20
@@ -66,7 +69,10 @@ single dev-agent run, or per role across a whole cron cycle.
 
 Prices live in `pricing.json`, not in code. A model absent from that table is
 reported as `UNPRICED`: its tokens are counted and its dollars are **not**
-guessed, and the row is flagged with `*`.
+guessed, and the row is flagged with `*`. Names match exactly (a `-YYYYMMDD`
+date and a `[1m]` suffix are ignored); cache-read rate and the haiku
+long-prompt tier are per model. `usage_db.py` stores `cost_usd`: after a price
+change, re-ingest with `usage_db.py ingest --full` to fix old rows.
 
 Run the tests with `python3 .claude/tooling/metrics/tests/test_token_report.py`.
 
