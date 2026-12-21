@@ -3624,8 +3624,10 @@ def validator_gate_live():
 
 
 def validator_max_running():
-    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "1")
-    return int(v) if v.isdigit() else 1
+    """CFGMS_PR_VALIDATE_MAX, default 2: a bound on PR and base-branch runs.
+    The host capacity gate, which each run asks, is the real limit."""
+    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "2")
+    return int(v) if v.isdigit() else 2
 
 
 def _validatorowners():

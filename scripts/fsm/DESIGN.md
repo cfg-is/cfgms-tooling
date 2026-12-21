@@ -390,7 +390,7 @@ a verdict, not only FSM slices:
   `~/.cache/cfgms-validator/verdicts.json`; passes only.
 - Capacity: the host capacity gate (kind `review`: a validator may use the
   shared review reserve), then at most `CFGMS_PR_VALIDATE_MAX`
-  (default 1) live PR and base-branch runs. A live run is a running
+  (default 2) live PR and base-branch runs. A live run is a running
   validator container or a live owner record (`owners/<target>.json`): a
   token, started within the lease TTL, and its pid alive, or no pid yet and
   started under 10 minutes ago. So a run counts before its container starts.

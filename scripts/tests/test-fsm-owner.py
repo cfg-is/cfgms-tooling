@@ -148,21 +148,21 @@ class TestEpicRun(RunCase):
         self.take(2, "submitted", "ok", builds_on=1)
         self.book.set_candidate(2, "2" * 40, "t" * 40, "1" * 40)
         self.assertEqual(self.step(), O.Step(O.WAIT))
-        self.take(1, "fail")                       # slice 1 REJECTED -> wakes
-        self.take(2, "pass")                       # slice 2 waits for its parent: quiet
-        self.assertEqual(self.book.get(2).state, S.WAIT_PARENT)
+        # slice 1 REJECTED -> wakes; slice 2 stood on it: STALE at once
+        # (its validator, if one runs, is killed)
+        self.take(1, "fail")
+        self.assertEqual(self.book.get(2).state, S.STALE)
         n, texts = self.turn(O.EVENTS, progress=True)
         self.assertEqual(n, 2)
         self.assertEqual(texts, ["slice 1 round 1: REJECTED: the validator failed. "
-                                 "Read /fsm/context/slices/1/validate.log."])
-        # turn 2: the owner repaired slice 1 -> new round; slice 2 goes STALE at once
+                                 "Read /fsm/context/slices/1/validate.log.",
+                                 "slice 2 round 1: STALE: the slice it builds on was rejected. "
+                                 "Submit that slice again first, then this one."])
+        # turn 2: the owner repaired slice 1 -> new round; slice 2 is STALE already
         self.take(1, "submitted", "ok")
         self.book.set_candidate(1, "3" * 40, "t" * 40, "b" * 40)
-        self.assertEqual(self.book.get(2).state, S.STALE)
-        self.assertEqual(self.log.pending(),
-                         ["slice 2 round 1: STALE: the slice it builds on has a new round. "
-                          "Submit this slice again."])
-        self.turn(O.EVENTS, progress=True)
+        self.assertEqual(self.log.pending(), [])
+        self.assertEqual(self.step(), O.Step(O.WAIT))
         self.take(2, "submitted", "ok", builds_on=1)
         self.book.set_candidate(2, "4" * 40, "t" * 40, "3" * 40)
         self.take(1, "up_to_date", "pass", "published")
