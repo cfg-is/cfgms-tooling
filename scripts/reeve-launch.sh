@@ -221,9 +221,8 @@ prepare_cfgms_clone() {
 cmd_start() {
   need_tss start "$@"
 
-  # A new session starts with Reeve's read-first list. A continued session
-  # keeps its own thread and gets no new prompt.
-  local claude_args=("Start of session. Do your read-first list. Then tell the founder, in a few short lines, what waits for them.")
+  # No start prompt: Reeve waits for the founder and reads only on demand.
+  local claude_args=()
   case "${1:-}" in
     --continue) claude_args=(--continue) ;;
     --resume)
