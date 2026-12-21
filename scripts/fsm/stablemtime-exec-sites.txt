@@ -1,0 +1,110 @@
+# Test files of cfgms that start a process (exec.Command, exec.CommandContext,
+# os.StartProcess, syscall.Exec), with the most calls reviewed per file.
+# scripts/fsm/stablemtime.py reads this: a candidate tree with a test file that
+# is not listed, or has more calls than listed, gets the real file times, so
+# Go's test cache cannot reuse a result for it. See STABLE-MTIMES.md.
+#
+# Reviewed against cfgms develop on 2026-12-21. To add a file, read what its
+# subprocess reads: only files the test opened itself, files the test wrote to a
+# temporary directory, the test binary again, or a tool of the validator image
+# is fine. A subprocess that reads repository files the test did not open (a
+# script, a Makefile, git history, another package's sources) is not fine
+# unless the test opens or stats those files itself or the repository root.
+#
+# test/unit/build/* start bash, make and git on repository files. They stay
+# correct only because the package stats the repository root (8 stats in one
+# measured run), whose time changes with any change to the tree: a one-byte
+# change to a script it runs made it run again. Do not rely on that elsewhere.
+# Regenerate the lines with:
+#   python3 scripts/fsm/stablemtime.py sites <git dir> <tree id>
+1 cmd/cfg/cmd/controller_upgrade_windows_test.go
+1 cmd/cfg/cmd/credential_store_windows_test.go
+1 cmd/cfgms-steward-launcher/lifecycle_test.go
+2 cmd/cfgms-steward-launcher/lifecycle_windows_test.go
+2 cmd/steward/baked_root_test.go
+1 cmd/steward/libpq_integration_test.go
+1 features/controller/api/no_isadmin_test.go
+1 features/controller/api/relay_chain_test.go
+2 features/controller/config/config_windows_test.go
+2 features/controller/cutover/integration_test.go
+1 features/modules/adapter/client_test.go
+2 features/modules/extended/osquery/exec_test.go
+1 features/modules/hyperv/cluster_integration_test.go
+1 features/modules/stdlib/file/bootconfig_guard_windows_test.go
+2 features/modules/stdlib/file/junction_windows_test.go
+1 features/modules/stdlib/file/nofollow_windows_test.go
+1 features/modules/stdlib/hostname/executor_darwin_test.go
+1 features/modules/stdlib/hostname/executor_windows_test.go
+4 features/modules/stdlib/script/executor_unix_test.go
+8 features/modules/stdlib/script/executor_windows_test.go
+1 features/modules/stdlib/script/staging_dir_windows_test.go
+3 features/modules/stdlib/service/module_test.go
+1 features/modules/stdlib/time/executor_darwin_test.go
+2 features/modules/stdlib/time/executor_windows_test.go
+2 features/modules/stdlib/user/executor_darwin_test.go
+1 features/modules/stdlib/user/executor_linux_test.go
+1 features/steward/commands/process_action_test.go
+1 features/steward/commands/script_relay_wire_unix_test.go
+1 features/steward/execution/executor_required_modules_test.go
+2 features/steward/factory/bundle_test.go
+1 features/steward/launcherupdate/build_helpers_test.go
+1 features/steward/launcherupdate/guard_e2e_test.go
+1 features/steward/launcherupdate/helper_windows_test.go
+1 features/steward/launcherupdate/launchd_plist_test.go
+5 features/steward/launcherupdate/mechanism_linux_test.go
+2 features/steward/launcherupdate/mechanism_windows_test.go
+1 features/steward/launcherupdate/rollout_e2e_darwin_test.go
+3 features/steward/launcherupdate/rollout_e2e_linux_test.go
+1 features/steward/modules/install/perms_test.go
+1 features/steward/modules/runtime/runtime_env_test.go
+2 features/steward/modules/runtime/runtime_test.go
+1 features/steward/monitor_e2e_windows_test.go
+2 features/steward/script_relay/helper_test.go
+2 features/steward/script_relay/helper_unix_test.go
+4 features/steward/script_relay/relay_peer_unix_test.go
+1 features/steward/telemetry/collector_linux_test.go
+1 features/workflow/entra_user_e2e_test.go
+1 features/workflow/runtime/runtime_env_test.go
+2 features/workflow/runtime/runtime_test.go
+1 features/workflow/testmain_test.go
+1 pkg/logging/subscribers/systemlog/subscriber_windows_test.go
+4 pkg/modules/trust/identity_test.go
+1 pkg/modules/trust/trust_registry_internal_test.go
+2 pkg/secrets/providers/oskeychain/provider_darwin_test.go
+1 pkg/secrets/providers/sops/cas_lock_process_test.go
+1 pkg/security/bootconfig_windows_test.go
+2 pkg/security/fileaccess_windows_test.go
+1 pkg/security/repair_takeover_windows_test.go
+1 pkg/storage/interfaces/config/atomic_lock_process_test.go
+1 pkg/storage/providers/database/schema_compat_apply_test.go
+1 pkg/storage/providers/flatfile/concurrent_processes_test.go
+2 pkg/storage/providers/sqlite/concurrent_processes_test.go
+2 pkg/testutil/gitenv_test.go
+1 pkg/testutil/gitserver_test.go
+1 scripts/check-binary-artifacts/main_test.go
+1 scripts/complexity/check_test.go
+1 scripts/complexity/gittree_test.go
+6 test/e2e/compat/build_script_test.go
+4 test/e2e/compat/harness_test.go
+2 test/e2e/compat/upgrade_from_floor_test.go
+7 test/e2e/fleet/install_package_test.go
+4 test/e2e/fleet/rotation_test.go
+1 test/e2e/fleet/setup_test.go
+2 test/e2e/ha/leader_election_real_test.go
+1 test/e2e/ha/network_partition_real_test.go
+1 test/e2e/hyperv/cluster_cascade_idiomatic_test.go
+1 test/e2e/hyperv/cluster_cascade_test.go
+3 test/e2e/hyperv/role_cascade_test.go
+2 test/integration/docker_test.go
+2 test/integration/ha/setup_test.go
+2 test/integration/hyperv_provision_timeout_recovery_windows_test.go
+4 test/integration/msi_install_windows_test.go
+2 test/integration/transport/module_distribution_test.go
+4 test/integration/transport/module_execution_test.go
+1 test/integration/transport/tls_security_test.go
+1 test/unit/build/binary_artifact_check_test.go
+1 test/unit/build/binary_artifact_gate_test.go
+3 test/unit/build/prepush_hook_env_test.go
+4 test/unit/build/security_gate_makefile_test.go
+1 test/unit/build/stdlib_completeness_test.go
+1 test/unit/build/stdlib_payload_boundary_test.go

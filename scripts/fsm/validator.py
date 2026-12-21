@@ -39,6 +39,7 @@ from pathlib import Path
 import basebranch
 import gitops
 import safefs
+import stablemtime
 
 VALIDATE_ENTRYPOINT = "/usr/local/bin/fsm-validate-entrypoint.sh"
 CANDIDATE_MOUNT = "/fsm/candidate"
@@ -359,13 +360,35 @@ def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, b
     v.git("config", "user.email", "cfgms-validator@localhost")
     if populate:
         populate(dest)
+    info_times = "off"
+    if stablemtime.enabled():
+        def vgit(*a, check=True):
+            return v.git(*a, check=check, **wt).stdout
+        # file times from the content ids: Go's test cache then keys on content,
+        # but only when every subprocess-starting test file is on the reviewed list
+        def agit(*a, check=True):      # no work tree: pathspecs then start at the tree top
+            return v.git(*a, check=check).stdout
+        try:
+            unlisted = stablemtime.audit(agit, tree)
+        except (OSError, ValueError, gitops.GitError) as exc:
+            unlisted = [(f"audit failed: {type(exc).__name__}", 0, 0)]
+        if unlisted:
+            info_times = "off: unlisted subprocess tests " + ", ".join(x[0] for x in unlisted[:3])
+        else:
+            stablemtime.apply(dest, tree, vgit)
+            try:
+                stablemtime.refresh(vgit)
+            except gitops.GitError:
+                pass                  # a stale index only costs a re-hash
+            info_times = "on"
     staged = v.out("write-tree", **wt)
     if staged != tree:
         raise RuntimeError(f"validator clone index {staged} != candidate tree {tree}")
     head = v.out("rev-parse", "HEAD")
     if head != base:
         raise RuntimeError(f"validator clone HEAD {head} != BASE {base}")
-    return {"clone": str(dest), "base": base, "develop": develop, "tree": tree}
+    return {"clone": str(dest), "base": base, "develop": develop, "tree": tree,
+            "stable_mtimes": info_times}
 
 
 def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, image=IMAGE, *,
