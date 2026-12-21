@@ -30,6 +30,7 @@ import fcntl
 import json
 import re
 import os
+import posixpath
 import stat
 import threading
 import time
@@ -80,25 +81,25 @@ _BINARY_PASS_RE = re.compile(r"^PASS$")
 #: A make recipe whose shell was killed (no Go result line follows).
 _MAKE_KILLED_RE = re.compile(r"^make(\[\d+\])?: \*\*\* .*(\] Killed|Error 137)$")
 
-#: Set in the validator container when every path the candidate changes is
-#: a web/ source file (`skip_go_race`). The cfgms Makefile is to read it and
-#: skip its Go -race test groups; until it does, the variable changes
-#: nothing. Nothing else runs those groups for such a change: neither the
-#: merge queue nor any scheduled workflow runs them. The next change that is
-#: not web/-only runs them in the validator.
+#: Set in the validator container when `skip_go_race` is True. The cfgms
+#: Makefile is to read it and skip its Go -race test groups.
 SKIP_GO_RACE_ENV = "CFGMS_VALIDATOR_SKIP_GO_RACE"
 
-# The skip allowlist (`web_only_path`) is web/ source only, by the founder's
-# decision of 2026-12-20. Excluded inside web/:
-#   web/dist/**  -- web/embed.go embeds it (//go:embed all:dist), and
-#                   features/controller/api/spa.go serves it;
-#   *.go         -- web/embed.go is Go source.
-# Checked on cfgms develop: no //go:embed other than web/embed.go names web/,
-# and no Go file opens, reads or walks a path under web/ (the repository
-# walkers read only *.go files). Every other path, an empty diff and a diff
-# that cannot be read run the Go groups.
 _WEB_TREE = "web/"
 _WEB_EXCEPT = ("web/dist/",)
+#: Path components that hold Go test fixtures.
+_FIXTURE_DIRS = ("testdata", "fixtures")
+#: Go files that may name a web/ path.
+_GO_WEB_GREP = ("web/", 'web"', "web`", "go:embed")
+_EMBED_RE = re.compile(r"^[ \t]*//go:embed(?:[ \t]+(.*))?$", re.M)
+_EMBED_ARG_RE = re.compile(r'"((?:[^"\\]|\\.)*)"|`([^`]*)`|(\S+)')
+#: A literal that reaches web/ from the repository root or a package dir.
+_PATH_LEAD_RE = re.compile(r"^(?:\.{0,2}/)*")
+#: A call that opens, reads or walks the literal it is passed.
+_FILE_CALL_RE = re.compile(r"(?:Join|Open\w*|Read\w*|Stat|Lstat|Walk\w*|Glob|DirFS|Sub)\([^()]*$")
+_GLOB_CHARS = re.compile(r"[*?\[{%]")
+#: The next plain string argument of a call.
+_NEXT_ARG_RE = re.compile(r'\s*,\s*"([^"\\]*)"')
 
 
 #: The build caches a validator keeps between runs, under the shared root.
@@ -355,7 +356,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
     """`docker run -d` argv for one validator container. No credential of any kind.
     `base_branch` goes in as CFGMS_BASE_BRANCH; the entrypoint keeps it in the
     scrubbed environment make sees, so the cfgms gates read origin/<base>.
-    `skip_go_race` (every changed path is web/ source, `skip_go_race()`) adds
+    `skip_go_race` (the first value of `skip_go_race()`) adds
     SKIP_GO_RACE_ENV=1, which the entrypoint also passes to make.
 
     Caches: `shared_cache` (a `shared_cache()` generation) gives go-build,
@@ -561,25 +562,139 @@ def killed_without_failure(text):
 
 
 def web_only_path(path):
-    """True when `path` is a web/ source file: under web/, not under
-    web/dist/ (embedded by web/embed.go) and not a `*.go` file."""
-    if path.endswith(".go"):
+    """True when `path` is under web/, not under web/dist/, not a `*.go`
+    file and not in a testdata/ or fixtures/ directory."""
+    if path.endswith(".go") or any(d in _FIXTURE_DIRS for d in path.split("/")[:-1]):
         return False
     return path.startswith(_WEB_TREE) and not path.startswith(_WEB_EXCEPT)
 
 
+class _Doubt(Exception):
+    pass
+
+
+def _go_literals(src):
+    """(literal, code before it, source after it) for each string literal.
+    Raises _Doubt when a literal or comment does not end."""
+    out, code, i, n = [], [], 0, len(src)
+    while i < n:
+        c = src[i]
+        if src.startswith("//", i):
+            j = src.find("\n", i)
+            i = n if j < 0 else j
+        elif src.startswith("/*", i):
+            j = src.find("*/", i + 2)
+            if j < 0:
+                raise _Doubt("unterminated comment")
+            i = j + 2
+        elif c in "\"'`":
+            j = i + 1
+            while j < n and src[j] != c:
+                if c != "`" and src[j] == "\n":
+                    raise _Doubt("unterminated literal")
+                j += 2 if c != "`" and src[j] == "\\" else 1
+            if j >= n:
+                raise _Doubt("unterminated literal")
+            if c != "'":
+                out.append((src[i + 1:j], "".join(code[-200:]), src[j + 1:j + 400]))
+            code.append('""')
+            i = j + 1
+        else:
+            code.append(c)
+            i += 1
+    return out
+
+
+def _web_ref(rel, whole_tree_ok):
+    """The web/ path prefix `rel` (repository-relative) names, or None."""
+    m = _GLOB_CHARS.search(rel)
+    cut = rel[:m.start()] if m else rel
+    ref = posixpath.normpath(cut) if cut else "."
+    if ref == "web":
+        return "web" if (m or whole_tree_ok) else None
+    return ref if ref.startswith(_WEB_TREE) else None
+
+
+def go_web_refs(repo, tree):
+    """Path prefixes under web/ that Go code in `tree` embeds or names:
+    //go:embed patterns (relative to the file's directory), literals that
+    start with web/ (after any ./, ../ or /), and every literal in a Go
+    file under web/ (relative to its directory). A literal naming the
+    whole web/ tree as bare "web" (or "." in web/) counts only when passed
+    to a file call (`_FILE_CALL_RE`). Raises on any git error or doubt."""
+    args = ["grep", "-l", "-z", "-I", "-F"]
+    for p in _GO_WEB_GREP:
+        args += ["-e", p]
+    g = repo.git(*args, tree, "--", "*.go", check=False)
+    if g.returncode not in (0, 1) or g.stderr.strip():
+        # git grep exits 1 when it cannot read a blob; stderr says so.
+        raise _Doubt(f"git grep exit {g.returncode}: {g.stderr[:200]!r}")
+    pfx = f"{tree}:".encode()
+    hits = set()
+    for raw in g.stdout.split(b"\0"):
+        if raw:
+            if not raw.startswith(pfx):
+                raise _Doubt("git grep output")
+            hits.add(raw[len(pfx):].decode("utf-8", "surrogateescape"))
+    blobs = {}
+    for ent in repo.git("ls-tree", "-r", "-z", "--full-tree", tree).stdout.split(b"\0"):
+        if ent:
+            meta, _, name = ent.partition(b"\t")
+            path = name.decode("utf-8", "surrogateescape")
+            if path.endswith(".go") and (path in hits or path.startswith(_WEB_TREE)):
+                blobs[path] = meta.split()[2].decode()
+    if not hits <= set(blobs):
+        raise _Doubt("grep hit not in tree")
+    refs = set()
+    for path, sha in sorted(blobs.items()):
+        src = repo.git("cat-file", "blob", sha).stdout.decode("utf-8", "surrogateescape")
+        d = posixpath.dirname(path)
+        for m in _EMBED_RE.finditer(src):
+            pats = _EMBED_ARG_RE.findall(m.group(1) or "")
+            if not pats:
+                raise _Doubt(f"empty //go:embed in {path}")
+            for q in pats:
+                pat = next(x for x in q if x)
+                pat = pat[4:] if pat.startswith("all:") else pat
+                refs.add(_web_ref(posixpath.join(d, pat), True))
+        in_web = path.startswith(_WEB_TREE)
+        for lit, before, after in _go_literals(src):
+            call = bool(_FILE_CALL_RE.search(before))
+            if in_web and "://" not in lit and not lit.startswith("/"):
+                refs.add(_web_ref(posixpath.join(d, lit), call))
+            rest = lit[_PATH_LEAD_RE.match(lit).end():]
+            if call and rest == "web":
+                # filepath.Join(root, "web", "a", "b") names web/a/b.
+                pos = 0
+                while m := _NEXT_ARG_RE.match(after, pos):
+                    rest, pos = rest + "/" + m.group(1), m.end()
+            if rest == "web" or rest.startswith(_WEB_TREE):
+                refs.add(_web_ref(rest, call or lit != "web"))
+    refs.discard(None)
+    return refs
+
+
 def skip_go_race(repo, base, tree):
-    """True only when the tree changes at least one path against `base` and
-    every changed path is a web/ source file (`web_only_path`). Added,
-    deleted and modified paths count (`git diff-tree -r --no-renames`, so a
-    rename names both paths). Fails closed: a diff that cannot be read, or
-    no change at all, is False (the Go groups run)."""
+    """(skip, why). Skip only when the tree changes at least one path
+    against `base`, every changed path is `web_only_path`, and no changed
+    path starts with a `go_web_refs` prefix of the candidate tree. Fails
+    closed: any git error, parse doubt or empty diff runs the groups."""
     try:
         out = repo.git("diff-tree", "-r", "-z", "--no-renames", "--name-only", base, tree).stdout
-    except Exception:
-        return False
-    paths = [raw.decode("utf-8", "surrogateescape") for raw in out.split(b"\0") if raw]
-    return bool(paths) and all(web_only_path(p) for p in paths)
+        paths = [raw.decode("utf-8", "surrogateescape") for raw in out.split(b"\0") if raw]
+        if not paths:
+            return False, "empty diff"
+        off = next((p for p in paths if not web_only_path(p)), None)
+        if off is not None:
+            return False, f"not web/ source: {off}"
+        refs = go_web_refs(repo, tree)
+        for p in paths:
+            ref = next((r for r in sorted(refs) if p.startswith(r)), None)
+            if ref is not None:
+                return False, f"Go reads {ref}: {p}"
+    except Exception as exc:
+        return False, f"check failed: {type(exc).__name__}: {str(exc)[:200]}"
+    return True, "web/ source no Go code reads"
 
 
 def failure_excerpt(text):

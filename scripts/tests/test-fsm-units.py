@@ -569,7 +569,10 @@ class TestValidatorAndAgentArgv(RepoCase):
             "web/package-lock.json": True,
             "web/src/assets/logo.svg": True,
             "web/.gitignore": True,
+            "web/src/test/setup.ts": True,
             # everything else runs Go
+            "web/x/testdata/y": False,             # Go test fixtures
+            "web/fixtures/z": False,
             "web/embed.go": False,                 # Go source
             "web/x_test.go": False,
             "web/dist/index.html": False,          # //go:embed all:dist
@@ -591,32 +594,102 @@ class TestValidatorAndAgentArgv(RepoCase):
             with self.subTest(path=path):
                 self.assertEqual(validator.web_only_path(path), want)
 
-    def test_skip_go_race_reads_the_diff_and_fails_closed(self):
-        def tree_with(path):
+    def tree_of(self, files):
+        """The workspace tree with `files` ({path: text}) added."""
+        for path, text in files.items():
             f = self.A / path
             f.parent.mkdir(parents=True, exist_ok=True)
-            f.write_text("x\n")
-            t = self.snap().tree
-            f.unlink()
-            return t
-        self.assertTrue(validator.skip_go_race(self.R, self.base, tree_with("web/src/app.ts")))
-        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("docs/readme.md")))
-        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with(".github/dependabot.yml")))
-        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("web/dist/index.html")))
-        self.assertFalse(validator.skip_go_race(self.R, self.base, tree_with("src/new.go")))
-        # one Go path among non-Go paths: Go runs
-        (self.A / "web").mkdir(exist_ok=True)
-        (self.A / "web" / "a.ts").write_text("x\n")
-        (self.A / "src").mkdir(exist_ok=True)
-        (self.A / "src" / "b.go").write_text("package src\n")
-        self.assertFalse(validator.skip_go_race(self.R, self.base, self.snap().tree))
+            f.write_text(text)
+        t = self.snap().tree
+        for path in files:
+            (self.A / path).unlink()
+        return t
+
+    def mktree(self, entries, missing=False):
+        args = ["mktree", "--missing"] if missing else ["mktree"]
+        lines = "".join(f"{mode} {kind} {sha}\t{name}\n" for mode, kind, sha, name in entries)
+        return self.R.git(*args, input_bytes=lines.encode()).stdout.decode().strip()
+
+    def blob(self, text):
+        return self.R.git("hash-object", "-w", "--stdin", input_bytes=text.encode()).stdout.decode().strip()
+
+    def skips(self, change, go=None):
+        """skip_go_race for a candidate that adds `change` ({path: text}) to
+        a base that already holds `go`."""
+        go = go or {}
+        base = self.R.commit_tree(self.tree_of(go), [self.base], "go\n") if go else self.base
+        return validator.skip_go_race(self.R, base, self.tree_of({**go, **change}))[0]
+
+    WEB_CHANGE = {"web/src/a.ts": "x\n"}
+    EMBED_GO = 'package web\n\nimport "embed"\n\n//go:embed all:dist\nvar Assets embed.FS\n'
+
+    def test_skip_go_race_reads_the_diff_and_fails_closed(self):
+        self.assertTrue(self.skips(self.WEB_CHANGE))
+        for path in ("docs/readme.md", ".github/dependabot.yml", "web/dist/index.html",
+                     "web/embed.go", "web/x/testdata/y", "web/fixtures/z", "src/new.go"):
+            with self.subTest(path=path):
+                self.assertFalse(self.skips({path: "x\n"}))
+        # one Go path among web paths: Go runs
+        self.assertFalse(self.skips({**self.WEB_CHANGE, "src/b.go": "package src\n"}))
         # a deleted Go file
-        with_go = self.R.commit_tree(self.snap().tree, [self.base], "add b.go\n")
-        (self.A / "src" / "b.go").unlink()
-        self.assertFalse(validator.skip_go_race(self.R, with_go, self.snap().tree))
+        with_go = self.R.commit_tree(self.tree_of({"src/b.go": "package src\n"}), [self.base], "b\n")
+        self.assertFalse(validator.skip_go_race(self.R, with_go, self.base_tree)[0])
         # no change, or a diff that cannot be read: Go runs
-        self.assertFalse(validator.skip_go_race(self.R, self.base, self.base_tree))
-        self.assertFalse(validator.skip_go_race(self.R, self.base, "0" * 40))
+        self.assertFalse(validator.skip_go_race(self.R, self.base, self.base_tree)[0])
+        self.assertFalse(validator.skip_go_race(self.R, self.base, "0" * 40)[0])
+
+    def test_skip_go_race_runs_when_go_code_reads_the_changed_path(self):
+        runs = {
+            "os.ReadFile": 'package p\nfunc f() { os.ReadFile("web/src/x.json") }\n',
+            "../ prefix": 'package p\nvar p = "../../web/src/x.json"\n',
+            "raw string": "package p\nvar p = `web/src/x.json`\n",
+            "glob": 'package p\nvar p = "web/*/x.json"\n',
+            "filepath.Join": 'package p\nvar p = filepath.Join(root, "web", "src", "x.json")\n',
+            "Join, dynamic tail": 'package p\nvar p = filepath.Join(root, "web", name)\n',
+            "ReadDir web": 'package p\nvar e, _ = os.ReadDir("web")\n',
+        }
+        for name, src in runs.items():
+            with self.subTest(name=name):
+                self.assertFalse(self.skips({"web/src/x.json": "{}\n"}, go={"pkg/p/p.go": src}))
+        # a Go file under web/ embeds or reads relative to its own directory
+        for src in ("package web\n//go:embed src/*\nvar A embed.FS\n",
+                    'package web\n//go:embed "src"\nvar A embed.FS\n',
+                    'package web\nfunc f() { os.ReadFile("src/a.ts") }\n'):
+            with self.subTest(src=src):
+                self.assertFalse(self.skips({"web/src/a.ts": "y\n"}, go={"web/assets.go": src}))
+
+    def test_skip_go_race_ignores_go_text_that_reads_no_web_path(self):
+        go = {
+            "web/embed.go": self.EMBED_GO,  # all:dist covers web/dist/** only
+            "pkg/p/p.go": ("package p\n"
+                           "// reads web/src/a.ts in a comment only\n"
+                           "/* web/src/a.ts */\n"
+                           'var tags = []string{"prod", "web"}\n'
+                           'const kind = "web"\n'
+                           'var route = "/api/v1/web/"\n'
+                           'var sel = "msp-a/servers/web/all"\n'
+                           'var other = filepath.Join(root, "web", "node_modules", "x.go")\n'
+                           "var r = '\"'\n"),
+        }
+        self.assertTrue(self.skips(self.WEB_CHANGE, go=go))
+        self.assertFalse(self.skips({"web/node_modules/x.go.txt": "x\n"}, go=go))
+
+    def test_skip_go_race_fails_closed_on_doubt(self):
+        # an unterminated literal or comment, or an empty //go:embed
+        for path, src in (("pkg/p/p.go", 'package p\nvar p = "web/x\n'),
+                          ("pkg/p/p.go", "package p\nvar p = `web/x\n"),
+                          ("pkg/p/p.go", "package p\n/* web/x\n"),
+                          ("web/a.go", "package web\n//go:embed\nvar A embed.FS\n")):
+            with self.subTest(src=src):
+                self.assertFalse(self.skips(self.WEB_CHANGE, go={path: src}))
+        # git cannot read a Go blob the candidate tree names
+        web = self.mktree([("100644", "blob", self.blob("x\n"), "a.ts")])
+        for go, missing in ((self.blob("package p\n"), False), ("1" * 40, True)):
+            base = self.R.commit_tree(self.mktree([("100644", "blob", go, "p.go")], missing), [], "b\n")
+            tree = self.mktree([("100644", "blob", go, "p.go"), ("040000", "tree", web, "web")], missing)
+            with self.subTest(missing=missing):
+                skip, why = validator.skip_go_race(self.R, base, tree)
+                self.assertEqual(skip, not missing, why)
 
     def test_validator_argv_asks_to_skip_the_go_race_groups_only_when_told(self):
         def argv(**kw):

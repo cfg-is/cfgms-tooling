@@ -294,15 +294,12 @@ again an OOM kill or a Go test timeout, the slice is REJECTED to the owner
 leak or hang in the candidate still goes back to its owner.
 
 A slice gets `CFGMS_VALIDATOR_SKIP_GO_RACE=1`, which the entrypoint passes to
-`make`, only when every path its tree changes against its base is a `web/`
-source file (`validator.skip_go_race`, `validator.web_only_path`): under
-`web/`, not under `web/dist/` (embedded by `web/embed.go`) and not a `*.go`
-file. Every other path, an empty diff and a diff that cannot be read run the
-groups. The Go `-race` groups are skipped only once the cfgms Makefile reads
-that variable; until then it changes nothing. Nothing else runs these groups
-for a skipped change: neither the merge queue nor any scheduled workflow
-runs them. The next change that is not web/-only runs them in the
-validator. The recipe of
+`make`, only when every changed path is under `web/`, not under `web/dist/`,
+not a `*.go` file, not in a `testdata/` or `fixtures/` directory, and no Go
+file in the candidate tree names it (`validator.skip_go_race`): a
+`//go:embed` pattern, or a string literal that is a `web/` path. Any git
+error, parse doubt or empty diff runs the groups. Nothing else runs these
+groups for a skipped change. The recipe of
 `test-agent-complete` comes from the candidate's `Makefile`, which the
 protected-path filter (§6.2) keeps equal to the base unless the story scopes it.
 

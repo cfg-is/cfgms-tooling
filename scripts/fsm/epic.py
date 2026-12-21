@@ -1398,12 +1398,8 @@ class EpicSupervisor(sup.Supervisor):
         for sub_ in ("go-build", "tmp"):
             safefs.ensure_plain_dir(cache_dir / sub_)
         name = validator.container_name(self.params["target"])
-        # A slice whose every changed path (base -> tree) is web/ source
-        # skips the Go race groups here. Nothing else runs them for such a
-        # change (neither the merge queue nor a scheduled workflow); the next
-        # change that is not web/-only runs them in the validator. A diff
-        # that cannot be read runs them.
-        skip_go_race = validator.skip_go_race(self.repo, base, tree)
+        skip_go_race, why = validator.skip_go_race(self.repo, base, tree)
+        self.log(f"slice {n}: Go race groups {'skipped' if skip_go_race else 'run'} ({why})"[:400])
         argv = validator.docker_argv(name, self.run.run_id, seq, "epic", f"epic={self.epic}",
                                      vdir / "repo", cache_dir, image or validator.IMAGE,
                                      base_branch=self.params["base_branch"],
