@@ -34,7 +34,11 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-# Multipliers applied to a model's base *input* rate.
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from helper_reason import parse_reason  # noqa: E402
+
+# Multipliers applied to a model's base *input* rate. CACHE_READ_MULT is the
+# default; a model may override it with "cache_read" in pricing.json.
 CACHE_READ_MULT = 0.1
 CACHE_WRITE_5M_MULT = 1.25
 CACHE_WRITE_1H_MULT = 2.0
@@ -67,14 +71,14 @@ GROUP_KEYS = ("model", "segment", "session", "day", "skill", "agent", "project",
 # --------------------------------------------------------------------------
 
 
+_MODEL_SUFFIX_RE = re.compile(r"^(?P<name>.+?)(?:-\d{8})?(?:\[[^\]]*\])?$")
+
+
 class Pricing:
-    """Resolves per-million-token rates for a model at a point in time."""
+    """Resolves per-million-token rates for a model."""
 
     def __init__(self, models: dict[str, dict[str, Any]]):
-        # Longest prefix first so claude-opus-4-8 wins over a hypothetical
-        # claude-opus prefix entry.
         self._models = models
-        self._prefixes = sorted(models, key=len, reverse=True)
         self.unpriced: set[str] = set()
 
     @classmethod
@@ -83,28 +87,39 @@ class Pricing:
             return cls(json.load(handle)["models"])
 
     def _entry(self, model: str) -> dict[str, Any] | None:
-        for prefix in self._prefixes:
-            if model.startswith(prefix):
-                return self._models[prefix]
-        return None
+        # Exact name; only a -YYYYMMDD date and a [1m]-style suffix are ignored.
+        match = _MODEL_SUFFIX_RE.match(model)
+        return self._models.get(match.group("name")) if match else None
 
-    def rates(self, model: str, when: datetime | None, speed: str | None) -> tuple[float, float] | None:
-        """Return (input_rate, output_rate) per million tokens, or None if unpriced."""
+    def _unpriced(self, model: str) -> None:
+        if model not in self.unpriced:
+            self.unpriced.add(model)
+            print(f"warning: model {model!r} is not in pricing.json; UNPRICED", file=sys.stderr)
+
+    def cache_read_mult(self, model: str) -> float:
+        entry = self._entry(model)
+        return float((entry or {}).get("cache_read", CACHE_READ_MULT))
+
+    def rates(
+        self, model: str, when: datetime | None, speed: str | None, prompt_tokens: int = 0
+    ) -> tuple[float, float] | None:
+        """Return (input_rate, output_rate) per million tokens, or None if unpriced.
+
+        prompt_tokens is the whole prompt (input + cache reads + cache writes);
+        it selects a model's long-prompt tier.
+        """
         entry = self._entry(model)
         if entry is None:
-            self.unpriced.add(model)
+            self._unpriced(model)
             return None
 
         if speed == "fast" and "fast" in entry:
             fast = entry["fast"]
             return float(fast["input"]), float(fast["output"])
 
-        intro = entry.get("intro")
-        if intro and when is not None:
-            until = datetime.fromisoformat(intro["intro_until"]).replace(tzinfo=timezone.utc)
-            # intro_until is inclusive of the whole day.
-            if when <= until + timedelta(days=1):
-                return float(intro["input"]), float(intro["output"])
+        tier = entry.get("long_prompt")
+        if tier and prompt_tokens > int(tier["over_tokens"]):
+            return float(tier["input"]), float(tier["output"])
 
         return float(entry["input"]), float(entry["output"])
 
@@ -136,16 +151,18 @@ def compute_cost(
     when: datetime | None,
     speed: str | None,
 ) -> float | None:
-    rates = pricing.rates(model, when, speed)
+    write_5m, write_1h = split_cache_write(usage)
+    cache_read = int(usage.get("cache_read_input_tokens") or 0)
+    prompt = int(usage.get("input_tokens") or 0) + cache_read + write_5m + write_1h
+    rates = pricing.rates(model, when, speed, prompt)
     if rates is None:
         return None
     input_rate, output_rate = rates
-    write_5m, write_1h = split_cache_write(usage)
     dollars = (
         int(usage.get("input_tokens") or 0) * input_rate
         + write_5m * input_rate * CACHE_WRITE_5M_MULT
         + write_1h * input_rate * CACHE_WRITE_1H_MULT
-        + int(usage.get("cache_read_input_tokens") or 0) * input_rate * CACHE_READ_MULT
+        + cache_read * input_rate * pricing.cache_read_mult(model)
         + int(usage.get("output_tokens") or 0) * output_rate
     )
     return dollars / 1_000_000
@@ -619,6 +636,9 @@ def extract_agent_spawns(path: Path) -> list[dict[str, Any]]:
                         "tool": block.get("name"),
                         "role": tool_input.get("subagent_type") or tool_input.get("skill"),
                         "description": tool_input.get("description") or tool_input.get("args"),
+                        # Never the prompt text: only the parsed Opus reason.
+                        "requested_model": tool_input.get("model"),
+                        "reason": parse_reason(tool_input.get("prompt")),
                     }
                 # A tool_result row identifies WHICH pending spawn it answers.
                 for block in content:
@@ -640,6 +660,52 @@ def extract_agent_spawns(path: Path) -> list[dict[str, Any]]:
                     spawns.append(spawn)
 
     return spawns
+
+
+def _family(model: Any) -> str:
+    low = str(model or "").lower()
+    for fam in ("opus", "sonnet", "haiku"):
+        if fam in low:
+            return fam
+    return "unknown"
+
+
+def helper_report(roots: list[Path], since: datetime | None) -> dict[str, Any]:
+    """Helpers (Agent spawns) per model family, and the redo rate.
+
+    Read from the transcripts; no separate log. The model is the one the result
+    resolved to, else the one requested. Redo rate = Opus helpers whose brief
+    carries `opus-after:` divided by Sonnet helpers.
+    """
+    per_model: dict[str, int] = defaultdict(int)
+    per_class: dict[str, int] = defaultdict(int)
+    for root in roots:
+        if not root.is_dir():
+            continue
+        for path in sorted(root.rglob("*.jsonl")):
+            try:
+                spawns = extract_agent_spawns(path)
+            except OSError:
+                continue
+            for sp in spawns:
+                if sp.get("tool") not in ("Agent", "Task"):
+                    continue
+                ts = _parse_time(sp.get("ts"))
+                if since is not None and (ts is None or ts < since):
+                    continue
+                fam = _family(sp.get("model") or sp.get("requested_model"))
+                per_model[fam] += 1
+                reason = sp.get("reason")
+                if fam == "opus":
+                    per_class[reason[0] if reason and reason[0] in ("class", "after") else "no-reason"] += 1
+    sonnet = per_model.get("sonnet", 0)
+    redo = per_class.get("after", 0)
+    return {
+        "helpers_per_model": dict(per_model),
+        "opus_by_reason": dict(per_class),
+        "sonnet_redos": redo,
+        "redo_rate": round(redo / sonnet, 3) if sonnet else None,
+    }
 
 
 def _find_session_transcript(session: str, roots: list[Path]) -> Path | None:
@@ -905,8 +971,18 @@ def read_carry_cost_est(roots: list[Path], pricing: Pricing) -> tuple[float, int
                 message = row.get("message") or {}
                 usage = message.get("usage") or {}
                 model = message.get("model") or ""
-                resolved = pricing.rates(model, _parse_time(row.get("timestamp")), usage.get("speed"))
-                rates.append((resolved[0] * CACHE_READ_MULT / 1_000_000) if resolved else 0.0)
+                w5, w1 = split_cache_write(usage)
+                prompt = (
+                    int(usage.get("input_tokens") or 0)
+                    + int(usage.get("cache_read_input_tokens") or 0)
+                    + w5
+                    + w1
+                )
+                resolved = pricing.rates(
+                    model, _parse_time(row.get("timestamp")), usage.get("speed"), prompt
+                )
+                mult = pricing.cache_read_mult(model)
+                rates.append((resolved[0] * mult / 1_000_000) if resolved else 0.0)
 
             # suffix[k] = cost per token of being in context for calls k..end.
             suffix = [0.0] * (len(rates) + 1)
@@ -1135,14 +1211,15 @@ def render_composition(calls: list[tuple[Call, str]], pricing: Pricing, out) -> 
 
     This is the view that tells you *what* to optimize. Fresh input, cache
     writes, and cache reads are all priced off the input rate but at 1x, 1.25x,
-    2x, and 0.1x respectively, so a workload can be dominated by a component
+    2x, and the model's cache-read multiplier respectively, so a workload can be dominated by a component
     that looks small in raw token counts -- or vice versa.
     """
     components: dict[str, float] = defaultdict(float)
     tokens: dict[str, int] = defaultdict(int)
 
     for call, _ in calls:
-        rates = pricing.rates(call.model, call.timestamp, call.speed)
+        prompt = call.input_tokens + call.cache_read + call.cache_write_5m + call.cache_write_1h
+        rates = pricing.rates(call.model, call.timestamp, call.speed, prompt)
         if rates is None:
             continue
         input_rate, output_rate = rates
@@ -1150,7 +1227,7 @@ def render_composition(calls: list[tuple[Call, str]], pricing: Pricing, out) -> 
             ("fresh input", call.input_tokens, input_rate),
             ("cache write 5m", call.cache_write_5m, input_rate * CACHE_WRITE_5M_MULT),
             ("cache write 1h", call.cache_write_1h, input_rate * CACHE_WRITE_1H_MULT),
-            ("cache read", call.cache_read, input_rate * CACHE_READ_MULT),
+            ("cache read", call.cache_read, input_rate * pricing.cache_read_mult(call.model)),
             ("output", call.output_tokens, output_rate),
         ):
             components[label] += count * rate / 1_000_000
@@ -1311,6 +1388,11 @@ def build_parser() -> argparse.ArgumentParser:
         ),
     )
     parser.add_argument(
+        "--helper-report",
+        action="store_true",
+        help="Report helper spawns per model and the redo rate (Sonnet then opus-after), as JSON.",
+    )
+    parser.add_argument(
         "--sessions-dir",
         type=Path,
         default=DEFAULT_SESSIONS_DIR,
@@ -1345,6 +1427,14 @@ def main(argv: list[str] | None = None) -> int:
     if not any(root.is_dir() for root in roots):
         print(f"No transcript directory found in: {[str(r) for r in roots]}", file=sys.stderr)
         return 2
+
+    if args.helper_report:
+        since = (
+            datetime.now(timezone.utc) - timedelta(days=args.since) if args.since is not None else None
+        )
+        json.dump(helper_report(roots, since), sys.stdout, indent=2)
+        sys.stdout.write("\n")
+        return 0
 
     if args.cycle_manifest is not None:
         try:

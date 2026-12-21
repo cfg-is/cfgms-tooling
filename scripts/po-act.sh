@@ -220,11 +220,17 @@
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
 #   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--scope in|out]
-#               [--base <sha>] [--expect-run <id>]
+#               [--closeout-file <path>] [--expect-run <id>]
 #                                   --scope in (INCOMPLETE): every gap is inside the epic's scope;
 #                                   the block comment says orc starts a fix run (dispatch --epic <N>
-#                                   --audit-fix <run id>). --base: the origin commit the audit
-#                                   verified, in the marker, for the next audit's `since`.
+#                                   --audit-fix <run id>). The marker records the origin commit and
+#                                   the mode that audit-context recorded (--base/--mode need no flag).
+#                                   COMPLETE closes only after a full (or light) audit:
+#                                   AUDIT_CLOSE_REFUSED:<N>:complete_needs_full_audit, and the next
+#                                   audit-context is full. --closeout-file: posted before the close.
+#                                   --expect-run manual-<UTC yyyymmddThhmm>: an audit the founder asked
+#                                   for. A later audit at a newer origin commit replaces an INCOMPLETE
+#                                   of the same run; a COMPLETE is never replaced.
 #                                   Close out the epic audit of the epic's last owner run on this
 #                                   host (found here; refused while a run of it is not ended or its
 #                                   lease is held, or when the last run did not end in REPORT).
@@ -237,19 +243,23 @@
 #                                   AUDIT_CLOSE_FAILED:<N>:<step>:<why> (exit 1, 75 rate limited),
 #                                   AUDIT_CLOSE_REFUSED:... (exit 2 usage, 3). Records a step only
 #                                   in an open cycle, so it needs no cycle-end. See audit_close.py.
-#   audit-context <N>               What the epic audit reads (epic_audit.py context): the last owner
+#                                   COMPLETE is refused while a held question of the epic is open
+#                                   (neither a canon decision nor a Reeve-written epic body line
+#                                   `Settled held question: <file>` names its held/ file):
+#                                   AUDIT_CLOSE_REFUSED:<N>:held_open.
+#   audit-context <N> [--run manual-<UTC>]  What the epic audit reads (epic_audit.py context): the last owner
 #                                   run's owner-done.md, the judge verdicts of the epic in the notes
 #                                   folder, the previous audit marker (verdict, scope, base) and its
 #                                   gaps, fenced with a nonce, written to
 #                                   .pipeline-scratch/audit/context-<N>.md. Last line
 #                                   AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:
-#                                   verdicts=<n>:done=<yes|no>; AUDIT_CONTEXT_FAILED:<N>:comments_read
-#                                   (exit 1); the audit mode is full when the previous audit was
-#                                   COMPLETE, redacted, without a base, after two incremental ones,
-#                                   or when its base is not reachable or a Files In Scope path
-#                                   changed, or origin main cannot be fetched first
-#                                   (`:mode=<m>:why=<reason>`). Records the mode for audit-close
-#                                   (cache dir, audit-context/epic-<N>.json); fetches, else read-only.
+#                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown> (open held questions,
+#                                   listed in the file; any means INCOMPLETE); AUDIT_CONTEXT_FAILED:<N>:comments_read
+#                                   (exit 1); the audit mode is light (a fix issue, one merged slice),
+#                                   incremental (the previous audit was INCOMPLETE with a base that
+#                                   origin main descends from), else full (`:mode=<m>:why=<reason>`).
+#                                   Records the mode and origin commit for audit-close (cache dir,
+#                                   audit-context/epic-<N>.json); fetches, else read-only.
 #   audit-diff <sha>                The files changed from <sha> (exactly 40 hex, a commit, an
 #                                   ancestor of origin/main) to origin/main, then AUDIT_DIFF:<n>;
 #                                   git runs with fixed arguments. AUDIT_DIFF_REFUSED:<why> (exit 3).
@@ -3408,17 +3418,18 @@ except OSError as e:
 
   audit-close)
     # Usage: po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
-    #        [--scope in|out] [--base <sha>] [--expect-run <id>]
+    #        [--scope in|out] [--closeout-file <path>] [--expect-run <id>]
     # (cfgms-tooling #150; the logic and the result lines are in audit_close.py)
     AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PROJECT_QUEUE="$PROJECT_QUEUE" \
       AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
-      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
+      AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" AUDIT_CLOSE_REPO_DIR="$REPO_ROOT" \
+      AUDIT_CLOSE_MEMORY_DIR="$(_host_clone_dir memory)" AUDIT_CLOSE_CANON_DIR="$(_host_clone_dir canon)" \
       python3 "$(dirname "$0")/audit_close.py" "$@"
     ;;
 
   audit-context)
     # Usage: po-act.sh audit-context <N> (epic_audit.py context; read-only)
-    if [[ "$#" -ne 1 || ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ ( "$#" -ne 1 && ! ( "$#" -eq 3 && "$2" == "--run" && "$3" =~ ^manual-[0-9]{8}T[0-9]{4}Z?$ ) ) || ! "$1" =~ ^[1-9][0-9]*$ ]]; then
       echo "AUDIT_CONTEXT_REFUSED:usage"
       exit 2
     fi
@@ -3426,7 +3437,7 @@ except OSError as e:
     AUDIT_CLOSE_REPO="$REPO" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
       AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
       python3 "$(dirname "$0")/epic_audit.py" context "$1" --memory "$notes_dir" \
-      --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md"
+      --canon "$(_host_clone_dir canon)" --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md" ${3:+--run "$3"}
     ;;
 
   audit-diff)

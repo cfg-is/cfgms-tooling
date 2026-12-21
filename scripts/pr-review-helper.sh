@@ -25,6 +25,7 @@ Commands:
   ci-details     <NUM>   Get CI failure details (head branch + recent runs)
   pr-overview    <NUM>   Fetch PR metadata (title, body, base, head, files)
   pr-checks      <NUM>   Run gh pr checks --required
+  required-wait  <SHA>   One line: is every required context on SHA reported and done
   pr-diff        <NUM>   Get full PR diff
 EOF
   exit 1
@@ -172,6 +173,75 @@ case "$cmd" in
     fi
 
     echo "PR_CHECKS_DONE"
+    ;;
+
+  required-wait)
+    # One line for the commit <SHA>: REQUIRED_WAIT:ok | failed:<ctx> |
+    # pending:<ctx> | missing:<ctx> | unknown. The required contexts come from
+    # the same ruleset as pr-checks. Statuses and check runs are read for <SHA>
+    # only (100 per page, all pages), so an older head never counts. A failed
+    # context wins over a missing or pending one. The `validator` context
+    # counts only while its gate is live (lib/validator-gate.sh). Any read
+    # error: unknown. Used by agent-dispatch.sh review-pr to start no review
+    # before the checks have reported.
+    [[ $# -eq 1 && "$1" =~ ^[0-9a-f]{40}$ ]] || { echo "required-wait requires a 40-character commit sha"; exit 1; }
+    rw_sha="$1"
+    rw_repo="${GH_REPO:-cfg-is/cfgms}"
+    # shellcheck source=lib/validator-gate.sh
+    source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/validator-gate.sh"
+    rw_required=$(gh api "repos/${rw_repo}/rulesets/${CFGMS_DEVELOP_RULESET_ID:-11647684}" \
+      --jq '.rules[]|select(.type=="required_status_checks").parameters.required_status_checks[].context' \
+      2>/dev/null) || rw_required=""
+    rw_statuses=""; rw_runs=""
+    if [[ -z "$rw_required" ]] \
+       || ! rw_statuses=$(gh api --paginate "repos/${rw_repo}/commits/${rw_sha}/statuses?per_page=100" \
+            --jq '.[]|[.context,.state]|@tsv' 2>/dev/null) \
+       || ! rw_runs=$(gh api --paginate "repos/${rw_repo}/commits/${rw_sha}/check-runs?per_page=100" \
+            --jq '.check_runs[]|[.name,.status,.conclusion]|@tsv' 2>/dev/null); then
+      echo "REQUIRED_WAIT:unknown"
+      exit 0
+    fi
+    rw_skip_validator=true
+    validator_gate_live && rw_skip_validator=false
+    # Statuses come newest first: the first row of a context is its state.
+    rw_first_bad=""; rw_failed=""
+    while IFS= read -r ctx; do
+      [[ -n "$ctx" ]] || continue
+      [[ "$ctx" == validator && "$rw_skip_validator" == true ]] && continue
+      st=$(printf '%s\n' "$rw_statuses" | awk -F'\t' -v c="$ctx" '$1 == c { print $2; exit }')
+      runs=$(printf '%s\n' "$rw_runs" | awk -F'\t' -v c="$ctx" '$1 == c')
+      verdict=missing
+      case "$st" in
+        success) verdict=ok ;;
+        pending) verdict=pending ;;
+        failure|error) verdict=failed ;;
+      esac
+      if [[ -n "$runs" ]]; then
+        run_v=ok
+        while IFS=$'\t' read -r _n r_status r_concl; do
+          if [[ "$r_status" != completed ]]; then run_v=pending
+          else
+            case "$r_concl" in
+              success|skipped|neutral) ;;
+              *) run_v=failed; break ;;
+            esac
+          fi
+        done <<< "$runs"
+        # Merge: failed > pending > ok > missing.
+        case "$run_v:$verdict" in
+          failed:*|*:failed) verdict=failed ;;
+          pending:*|*:pending) verdict=pending ;;
+          *) verdict=ok ;;
+        esac
+      fi
+      case "$verdict" in
+        failed) rw_failed="$ctx"; break ;;
+        pending|missing) [[ -n "$rw_first_bad" ]] || rw_first_bad="${verdict}:${ctx}" ;;
+      esac
+    done <<< "$rw_required"
+    if [[ -n "$rw_failed" ]]; then echo "REQUIRED_WAIT:failed:${rw_failed}"
+    elif [[ -n "$rw_first_bad" ]]; then echo "REQUIRED_WAIT:${rw_first_bad}"
+    else echo "REQUIRED_WAIT:ok"; fi
     ;;
 
   pr-diff)
