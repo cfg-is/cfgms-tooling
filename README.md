@@ -156,7 +156,7 @@ in it cannot change what agents run or what the founder decided. One function,
     releases the `pr-<N>` lease only when the wait returns 0 or the runtime
     shows the container exited or gone ("no such", any case); on another
     wait error the lease stays and TTL reclaim is the backstop. That process
-    is handed the runtime binary (docker or podman), since it does not
+    is handed the runtime binary (podman), since it does not
     inherit the dispatch script's `docker()` shim;
   - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
     messages) and is mounted read-only, and there are no Go cache volumes;

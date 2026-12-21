@@ -238,11 +238,11 @@ else
 fi
 
 printf '\n== orphan clones: a failed container listing reaps nothing ==\n'
-# A daemon that is down makes `docker ps` exit non-zero with no names on
-# stdout. Stand in for it with a docker that does exactly that, first on PATH.
+# A runtime that fails makes `ps` exit non-zero with no names on stdout.
+# Stand in for it with a podman that does exactly that, first on PATH.
 mkdir -p "${TEST_TMP}/bin"
-printf '#!/bin/sh\necho "Cannot connect to the Docker daemon" >&2\nexit 1\n' > "${TEST_TMP}/bin/docker"
-chmod +x "${TEST_TMP}/bin/docker"
+printf '#!/bin/sh\necho "Error: cannot connect" >&2\nexit 1\n' > "${TEST_TMP}/bin/podman"
+chmod +x "${TEST_TMP}/bin/podman"
 mk_clone review-pr-509 clean old
 out="$(PATH="${TEST_TMP}/bin:$PATH" orphan_clone_pass "$WT" "$NOW" "$GRACE")"
 [[ -d "${WT}/review-pr-509" ]] && ok "orphan survives a failed listing" || bad "orphan survives a failed listing" "$out"
@@ -333,23 +333,19 @@ decides "kept-by-gate clone (unpushed commit) also kept by the orphan pass"  sto
 decides "clean/pushed clone is reapable by the orphan pass instead"         story-604 "" "reap story 604"
 
 printf '\n== cleanup-stale-reviews keeps its 30-minute grace under both runtimes ==\n'
-# docker prints FinishedAt as RFC 3339; podman as Go's time.Time String
+# podman prints FinishedAt as Go's time.Time String
 # ("2026-12-02 21:59:50.108787233 +0100 CET"), which GNU `date -d` rejects.
 # Read through `date -d`, a podman time became 0, so a review container that
 # exited a minute ago was reaped at once with no grace. A zero FinishedAt
 # (year 0001) is unknown and kept, never "epoch, therefore ancient".
 SR="${TEST_TMP}/stale-reviews"
 mkdir -p "${SR}/bin" "${SR}/home"
-cat > "${SR}/bin/docker" <<'SREOF'
+cat > "${SR}/bin/podman" <<'SREOF'
 #!/usr/bin/env bash
 prog="$(basename "$0")"
 echo "$prog $*" >> "$SR_LOG"
-when() {   # when <minutes ago>: a FinishedAt in this runtime's own form
-  if [[ "$prog" == podman ]]; then
-    TZ=Europe/Paris date -d "-$1 minutes" '+%Y-%m-%d %H:%M:%S.%N %z %Z'
-  else
-    date -u -d "-$1 minutes" '+%Y-%m-%dT%H:%M:%S.%NZ'
-  fi
+when() {   # when <minutes ago>: a FinishedAt in podman's form
+  TZ=Europe/Paris date -d "-$1 minutes" '+%Y-%m-%d %H:%M:%S.%N %z %Z'
 }
 case "$1" in
   ps) printf 'cfg-agent-review-pr-701\ncfg-agent-review-pr-702\ncfg-agent-review-pr-703\n' ;;
@@ -359,8 +355,7 @@ case "$1" in
         case "$4" in
           *-701) when 1 ;;
           *-702) when 120 ;;
-          *-703) if [[ "$prog" == podman ]]; then echo '0001-01-01 00:00:00 +0000 UTC'
-                 else echo '0001-01-01T00:00:00Z'; fi ;;
+          *-703) echo '0001-01-01 00:00:00 +0000 UTC' ;;
         esac ;;
       '{{.State.ExitCode}}') echo 0 ;;
       *Config.Labels*) echo "mode=review,pr=${4##*-}," ;;
@@ -371,9 +366,8 @@ case "$1" in
   *) exit 125 ;;
 esac
 SREOF
-chmod +x "${SR}/bin/docker"
-cp "${SR}/bin/docker" "${SR}/bin/podman"
-for rt in docker podman; do
+chmod +x "${SR}/bin/podman"
+for rt in podman; do
   export SR_LOG="${SR}/${rt}.log"
   : > "$SR_LOG"
   out="$(PATH="${SR}/bin:$PATH" HOME="${SR}/home" CFGMS_CONTAINER_RUNTIME="$rt" \

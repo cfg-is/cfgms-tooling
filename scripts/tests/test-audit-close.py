@@ -228,7 +228,7 @@ class AuditClose(unittest.TestCase):
         env.update(PATH=os.pathsep.join([str(self.root / "bin"), GUARD, os.environ["PATH"]]),
                    HOME=str(self.root / "home"), PO_CACHE_DIR=str(self.root / "cache"),
                    CFGMS_CYCLE_DIR=str(self.cycles),
-                   CFGMS_NO_TSS_REEXEC="1", CFGMS_CONTAINER_RUNTIME="docker",
+                   CFGMS_NO_TSS_REEXEC="1", CFGMS_CONTAINER_RUNTIME="podman",
                    CFGMS_CONTAINER_RUNTIME_FILE="/nonexistent/cfgms-tooling-tests/container-runtime",
                    CFGMS_BASE_BRANCH="develop", CLAUDE_CODE_SESSION_ID="audit-close-test",
                    CFGMS_FSM_RUNS_DIR=str(self.runs),

@@ -2,7 +2,7 @@
 
 Builds a real git repository + bare remote with a cfgms-shaped tree, an
 isolated HOME/runs/ledger/sessions layout under a temporary directory, and an
-environment whose PATH starts with scripts/tests/fsm_fakes (fake docker, gh,
+environment whose PATH starts with scripts/tests/fsm_fakes (fake podman, gh,
 git wrapper, systemd-creds, trufflehog, claude, make). Nothing here touches
 real docker, real claude or GitHub.
 """

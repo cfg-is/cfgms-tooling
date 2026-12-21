@@ -336,6 +336,9 @@ rm -rf "$AC3_LANE_DIR" "$AC3_PLAN_DIR" "$AC3_OUT_DIR" "$AC3_CLAUDE_BIN"
 # ----------------------------------------------------------------------------
 
 FAKEBIN="$(mktemp -d)"
+# A detached run as the podman fakes log it: the runtime adds keep-id, --user 0
+# and --init to every run (scripts/lib/container-runtime.sh).
+RUN_DETACHED="run --init --user 0 --userns=keep-id:uid=1000,gid=1000 -d"
 SANDBOX="$(mktemp -d)"
 STUB_CLAUDE_BIN_DIR="$(mktemp -d)"
 # Every real `launch` call below now materializes a real snapshot.py
@@ -625,7 +628,7 @@ write_win_shim "$STUB_CLAUDE_BIN_DIR" claude
 # and lowercase mapped to _ and uppercase>, defaulting to "complete", which
 # the docker stub forwards to the real lane process as STUB_CLAUDE_OUTCOME
 # for the stub `claude` binary to read.
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
@@ -755,7 +758,7 @@ fi
 echo "$*" >> "${DOCKER_CALL_LOG:-/dev/null}"
 echo "fake-container-id-${mode}-$RANDOM-$$"
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 
 # Stub systemctl (Issue #4005 test hygiene): agent-dispatch.sh's ollama
 # credential-mount case below asserts a fixed fallback mount path
@@ -1221,7 +1224,7 @@ else
 fi
 check_contains "the failure names CFGMS_SECURITY_REVIEW_LANES" "$noroster_out" "CFGMS_SECURITY_REVIEW_LANES"
 check_not_contains "no report path is printed as if the sweep completed cleanly" "$noroster_out" "report/consolidated.md"
-check_not_contains "no container is ever dispatched" "$(cat "${SUB_NOROSTER}/docker_calls.log" 2>/dev/null || true)" "run -d"
+check_not_contains "no container is ever dispatched" "$(cat "${SUB_NOROSTER}/docker_calls.log" 2>/dev/null || true)" "$RUN_DETACHED"
 if [[ -d "${SUB_NOROSTER}/base" ]] && find "${SUB_NOROSTER}/base" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
   bad "no sweep directory is created when the roster is unset" "found a file under ${SUB_NOROSTER}/base"
 else
@@ -1768,7 +1771,7 @@ if [[ "$roster_bad_rc" -ne 0 ]]; then
 else
   bad "a malformed roster entry exits non-zero" "exited 0"
 fi
-check_not_contains "a malformed roster entry never dispatches a container" "$(cat "${SUB_ROSTER_BAD}/docker_calls.log" 2>/dev/null || true)" "run -d"
+check_not_contains "a malformed roster entry never dispatches a container" "$(cat "${SUB_ROSTER_BAD}/docker_calls.log" 2>/dev/null || true)" "$RUN_DETACHED"
 check_not_contains "a malformed roster entry does not print the report path as if the sweep completed cleanly" "$roster_bad_out" "report/consolidated.md"
 
 # ----------------------------------------------------------------------------
@@ -1794,7 +1797,7 @@ STATE_DIR2="${SANDBOX2}/docker-state"
 mkdir -p "$STATE_DIR2" "${SANDBOX2}/HOME/.claude"
 echo '{}' > "${SANDBOX2}/HOME/.claude/.credentials.json"
 
-cat > "${FAKEBIN2}/docker" <<'STUB'
+cat > "${FAKEBIN2}/podman" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="${DOCKER_STATE_DIR:?}"
@@ -1940,7 +1943,7 @@ fi
 
 echo "fake-container-id-${mode}-$RANDOM-$$"
 STUB
-chmod +x "${FAKEBIN2}/docker"
+chmod +x "${FAKEBIN2}/podman"
 
 run_cli2() {
   local sub="$1"; shift
@@ -2136,7 +2139,7 @@ fi
 check_contains "resume reports the tampered path" "$tamper_resume_out" "pkg/example/file.go"
 check_contains "resume reports it as a snapshot verification failure" "$tamper_resume_out" "snapshot verification failed"
 check_not_contains "resume never prints the report path as if it completed cleanly" "$tamper_resume_out" "report/consolidated.md"
-check_not_contains "no container was dispatched for the tampered resume" "$(cat "${SUB_TAMPER}/docker_calls.log" 2>/dev/null || true)" "run -d"
+check_not_contains "no container was dispatched for the tampered resume" "$(cat "${SUB_TAMPER}/docker_calls.log" 2>/dev/null || true)" "$RUN_DETACHED"
 
 lane_step_files_after="$(find "${SWEEP_DIR_TAMPER}/lanes" -name 'step-*' | sort)"
 check_eq "no new step files appear under lanes/<lane>/ after the tampered resume" "$lane_step_files_after" "$lane_step_files_before"
@@ -2271,7 +2274,7 @@ echo '{}' > "${MP_SANDBOX}/HOME/.claude/.credentials.json"
 # -- the reverse of launch order the required test asks for. Every other
 # `docker run` (the roster's one finder lane) finishes immediately too: this
 # test only cares about planner ordering.
-cat > "${MP_FAKEBIN}/docker" <<STUB
+cat > "${MP_FAKEBIN}/podman" <<STUB
 #!/usr/bin/env bash
 set -euo pipefail
 case "\${1:-}" in
@@ -2332,7 +2335,7 @@ else
 fi
 echo "\$cid"
 STUB
-chmod +x "${MP_FAKEBIN}/docker"
+chmod +x "${MP_FAKEBIN}/podman"
 
 set +e
 PATH="${MP_FAKEBIN}:${PATH}" \
@@ -2448,7 +2451,7 @@ echo '{}' > "${CF_SANDBOX}/HOME/.claude/.credentials.json"
 # step-*.json file. `docker wait` reports exit code 126 and `docker logs`
 # carries the stderr a real crashed container leaves behind for `docker
 # logs` to show before `cleanup` reaps it.
-cat > "${CF_FAKEBIN}/docker" <<'STUB'
+cat > "${CF_FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
@@ -2459,7 +2462,7 @@ esac
 if [[ "${1:-}" != "run" ]]; then exit 0; fi
 echo "cid-planner-crash-$RANDOM"
 STUB
-chmod +x "${CF_FAKEBIN}/docker"
+chmod +x "${CF_FAKEBIN}/podman"
 
 set +e
 CF_OUT=$(PATH="${CF_FAKEBIN}:${PATH}" \
@@ -2728,12 +2731,12 @@ write_win_shim "$ADV_BIN" gh
 # The adversarial run waits for the investigator containers the stub
 # dispatcher below reports (stub-cid): a fake docker answers each `wait` with
 # exit code 0, so no real runtime is asked.
-cat >"${ADV_BIN}/docker" <<'STUB'
+cat >"${ADV_BIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == wait ]]; then shift; for _ in "$@"; do echo 0; done; fi
 exit 0
 STUB
-chmod +x "${ADV_BIN}/docker"
+chmod +x "${ADV_BIN}/podman"
 write_win_shim "$ADV_BIN" docker
 
 ADV_RUN_DIR="${ADV_BASE}/sweep-a/adversarial/pr-77/adv-pr77-${ADV_HEAD:0:12}"

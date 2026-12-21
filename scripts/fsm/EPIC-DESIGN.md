@@ -58,7 +58,7 @@ token.
   (The Go build and module caches are named volumes; they outlive the
   container.) Memory and CPU
   need (limit `--memory=4g --cpus=4`) is not measured **[T]**.
-- **Container runtime**: Docker or rootless Podman, chosen by `runtime.py`.
+- **Container runtime**: rootless Podman (`runtime.py`).
 - **A turn is one `exec` in the container** **[P]**: `fsm-owner-turn.sh
   <turn>`. The turn number is the only value passed. Session id, model,
   effort, time limit and the events of the turn come from files the
@@ -1173,7 +1173,7 @@ owner that wants to leak.
   clone only if the slice, its round, its base, develop or its tree
   changed; one whose recheck finds the host full removes its clone and
   tries again after the capacity retry. `review-pr` closes the lock
-  descriptor for every docker/podman call it makes while it holds the
+  descriptor for every podman call it makes while it holds the
   lock (`_capacity_lock_closed`), so a long-lived docker, podman or
   conmon child cannot keep the lock if `review-pr` is killed. `review-pr` waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS`
   (default 30), then says `REVIEW_REFUSED:<pr>:resources (capacity lock
@@ -1572,7 +1572,7 @@ the epic driver (snapshot, filters, private-text rule, validation, sync,
 publish, later rounds, moved branches, restart); the LANDING watcher and the
 result files; the launch path, the `## Protected Paths` and `## Files In
 Scope` input, follow-ups as
-deferred fix issues, run index support; Docker or Podman as the runtime.
+deferred fix issues, run index support; Podman as the runtime.
 
 Not built: the owner's read-only GitHub token; a WIP draft pull request
 (the work in progress is pushed to `feature/epic-<N>-wip`, §8, with no pull

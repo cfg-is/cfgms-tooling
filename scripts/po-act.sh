@@ -1107,7 +1107,7 @@ FSM_LAST_STATUS=""
 _fsm_image_gate() {
   local label="$1" prefix="$2" checkout image
   if ! command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null 2>&1; then
-    echo "${prefix}:${label}:image_unavailable (docker not found)"
+    echo "${prefix}:${label}:image_unavailable (podman not found)"
     return 1
   fi
   checkout=$(_image_build_inputs_hash)

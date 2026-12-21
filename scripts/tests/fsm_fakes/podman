@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake `docker` for the FSM supervisor tests.
+"""Fake `podman` for the FSM supervisor tests (its records keep the tool name "docker").
 
 Records every invocation (argv + whether GitHub credentials were in the client
 environment) to $FSM_FAKE_LOG as JSON lines, keeps container state under

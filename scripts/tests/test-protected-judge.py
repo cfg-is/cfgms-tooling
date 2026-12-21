@@ -14,7 +14,7 @@ nothing from the caller; that the input checks refuse before any container
 starts; and that every judged run appends one line to the verdict log.
 
 No network and no real container: the fake docker of the FSM suites
-(scripts/tests/fsm_fakes/docker, through fsm_testlib) plays the judge, and a
+(scripts/tests/fsm_fakes/podman, through fsm_testlib) plays the judge, and a
 stand-in `gh` keeps the issue body and the base-branch files. A small
 `docker` wrapper in front of the fake copies the context mount the judge
 gets and, for the timeout case, never returns from `docker wait`.
@@ -94,7 +94,7 @@ sys.exit(1)
 '''
 
 DOCKER_WRAPPER = r'''#!/usr/bin/env python3
-"""In front of the FSM fake docker: copies the /fsm/context mount of a `run`
+"""In front of the FSM fake podman: copies the /fsm/context mount of a `run`
 to $PJ_CONTEXT_COPY, and with $PJ_WAIT_HANG never returns from `wait`."""
 import os, shutil, sys, time
 argv = sys.argv[1:]
@@ -120,7 +120,7 @@ class JudgeCase(unittest.TestCase):
         self.fx = L.Fixture("pjudge")
         self.bin = self.fx.root / "pj-bin"
         self.bin.mkdir()
-        for name, text in (("gh", GH_STAND_IN), ("docker", DOCKER_WRAPPER)):
+        for name, text in (("gh", GH_STAND_IN), ("podman", DOCKER_WRAPPER)):
             p = self.bin / name
             p.write_text(text)
             p.chmod(0o755)
@@ -148,9 +148,9 @@ class JudgeCase(unittest.TestCase):
         e.update({
             "PATH": f"{self.bin}:{e['PATH']}",
             "PJ_GH_STATE": str(self.gh_state),
-            "PJ_FAKE_DOCKER": str(L.FAKES / "docker"),
+            "PJ_FAKE_DOCKER": str(L.FAKES / "podman"),
             "PJ_CONTEXT_COPY": str(self.context_copy),
-            "CFGMS_CONTAINER_RUNTIME": "docker",
+            "CFGMS_CONTAINER_RUNTIME": "podman",
             "CFGMS_BASE_BRANCH": "develop",
         })
         e.pop("CFGMS_AUTONOMOUS", None)

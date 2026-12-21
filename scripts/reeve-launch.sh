@@ -93,26 +93,13 @@ REFRESH_SECS=2700 # 45 minutes; a token lives 60
 API="https://api.github.com"
 ACCEPT="Accept: application/vnd.github+json"
 
-# The container program: the same host setting as the pipeline scripts
-# (cfgms-tooling scripts/lib/container-runtime.sh). First match wins:
-# CFGMS_CONTAINER_RUNTIME, then the first word of
-# ~/.config/cfgms/container-runtime, then docker.
-RUNTIME="${CFGMS_CONTAINER_RUNTIME:-}"
-if [[ -z "$RUNTIME" && -r "${CFGMS_CONTAINER_RUNTIME_FILE:-$HOME/.config/cfgms/container-runtime}" ]]; then
-  read -r RUNTIME _ < "${CFGMS_CONTAINER_RUNTIME_FILE:-$HOME/.config/cfgms/container-runtime}" || true
-fi
-RUNTIME="${RUNTIME:-docker}"
-# In rootless podman the host user is root in the container. These options make
-# the host user and the image's `agent` user (uid 1000) the same user, and keep
-# the container starting as its own root for the firewall setup. `--init` makes
-# PID 1 podman's init, which reaps orphaned processes (the entrypoint's
-# `runuser` never does, and zombies then fill the pids limit).
-RUNTIME_RUN_ARGS=()
-case "$RUNTIME" in
-  docker) ;;
-  podman) RUNTIME_RUN_ARGS=(--init --user 0 --userns=keep-id:uid=1000,gid=1000) ;;
-  *) echo "ERROR: unknown container runtime '$RUNTIME' (use docker or podman)" >&2; exit 2 ;;
-esac
+# The container program is podman (lib/container-runtime.sh, which stops on a
+# host that still selects docker). CFGMS_CONTAINER_RUN_ARGS: keep-id, --user 0
+# and --init for every `run`.
+# shellcheck source=lib/container-runtime.sh
+source "$(dirname "$(realpath "$0")")/lib/container-runtime.sh"
+RUNTIME=podman
+RUNTIME_RUN_ARGS=("${CFGMS_CONTAINER_RUN_ARGS[@]}")
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }

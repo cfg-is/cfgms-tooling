@@ -1,13 +1,10 @@
 #!/usr/bin/env python3
 """
-runtime: which container program the host uses -- docker (default) or
-rootless podman. The Python twin of scripts/lib/container-runtime.sh; the two
-must select the same program from the same inputs.
+runtime: the container program is rootless podman. The Python twin of
+scripts/lib/container-runtime.sh.
 
-Selection, first match wins:
-  1. CFGMS_CONTAINER_RUNTIME in the environment
-  2. the first word of ~/.config/cfgms/container-runtime (a host setting)
-  3. docker
+Docker is not supported: a host that still selects it (CFGMS_CONTAINER_RUNTIME,
+or the first word of ~/.config/cfgms/container-runtime) gets UnknownRuntime.
 
 Rootless podman and users: the host user is root inside the container and the
 image's `agent` user (uid 1000) is some other, unprivileged host id, so
@@ -20,9 +17,7 @@ entrypoint needs for the firewall setup before it drops to `agent`.
 import os
 from pathlib import Path
 
-DOCKER = "docker"
 PODMAN = "podman"
-RUNTIMES = (DOCKER, PODMAN)
 
 #: uid and gid of `agent` in the cfg-agent image (devcontainer/Dockerfile).
 AGENT_UID = 1000
@@ -39,7 +34,7 @@ def setting_file():
 
 
 def name():
-    """The selected runtime: "docker" or "podman"."""
+    """"podman". Raises UnknownRuntime when the host selects anything else."""
     value = os.environ.get("CFGMS_CONTAINER_RUNTIME", "")
     if not value:
         try:
@@ -47,34 +42,32 @@ def name():
             value = words[0] if words else ""
         except OSError:
             value = ""
-    value = value or DOCKER
-    if value not in RUNTIMES:
-        raise UnknownRuntime(f"unknown container runtime {value!r} (use docker or podman)")
-    return value
+    if value and value != PODMAN:
+        raise UnknownRuntime(f"container runtime {value!r} is not supported; "
+                             "the tooling runs on podman only")
+    return PODMAN
 
 
 def binary():
-    """The program to execute. It has the same name as the runtime."""
+    """The program to execute."""
     return name()
 
 
-def agent_run_args(runtime=None):
-    """Options every podman `run` gets. Empty for docker.
+def agent_run_args():
+    """Options every `run` and `create` gets.
 
     `--user 0` and keep-id: the container drops to the `agent` user and writes
     bind-mounted host folders. `--init`: PID 1 is then podman's init, which
     reaps orphaned processes. Without it PID 1 is the entrypoint's `runuser`,
     which never reaps, and a long owner run fills the container with zombies
     until podman's pids limit stops every fork."""
-    if (runtime or name()) == PODMAN:
-        return ["--init", "--user", "0", f"--userns=keep-id:uid={AGENT_UID},gid={AGENT_GID}"]
-    return []
+    return ["--init", "--user", "0", f"--userns=keep-id:uid={AGENT_UID},gid={AGENT_GID}"]
 
 
-def with_agent_run_args(argv, runtime=None):
+def with_agent_run_args(argv):
     """`argv` (starting with `run` or `create`) with agent_run_args() inserted
     after the subcommand. Any other argv is returned unchanged."""
     argv = list(argv)
     if argv and argv[0] in ("run", "create"):
-        return argv[:1] + agent_run_args(runtime) + argv[1:]
+        return argv[:1] + agent_run_args() + argv[1:]
     return argv
