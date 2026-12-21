@@ -40,27 +40,34 @@ cat > "$T/docker" <<'STUB'
 echo "$*" >> "$DOCKER_LOG"
 exit 0
 STUB
-chmod +x "$T/gh" "$T/docker"
+# The project item lookup of a story or slice PR.
+cat > "$T/.claude/tooling/scripts/project-queue.sh" <<'STUB'
+#!/usr/bin/env bash
+[[ "$1" == item-for-issue ]] && { echo PVTI_test; exit 0; }
+echo '{"item_id":"PVTI_test"}'
+STUB
+chmod +x "$T/gh" "$T/docker" "$T/.claude/tooling/scripts/project-queue.sh"
 
 fail=0; ran=0
 # run_case <desc> <branch> <statuses> <runs> <expect-regex> <deferred yes|no> [env...]
-# EXTRA_ARG is added to the call. A review that goes on is made to stop at
-# once: the PR is DIRTY, so review-pr refuses merge_conflicts right after the
-# check, before any container work.
+# EXTRA_ARG is added to the call; MERGE, DRAFT and BODY shape the PR. A review
+# that goes on is made to stop at the lease (MOCK_LEASE=held), before any clone
+# or container work: REVIEW_REFUSED:...:lease_held.
 run_case() {
   local desc="$1" branch="$2" statuses="$3" runs="$4" expect="$5" deferred="$6"; shift 6
   ran=$((ran + 1))
-  printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"DIRTY"}' \
-    "$branch" "$HEAD" > "$T/meta.json"
+  printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"%s","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"%s","isDraft":%s}' \
+    "$branch" "$HEAD" "${BODY:-Fixes #4242}" "${MERGE:-CLEAN}" "${DRAFT:-false}" > "$T/meta.json"
   : > "$T/gh.log"; : > "$T/docker.log"
   local out rc=0
   out=$(env GH_FIXTURE="$T/meta.json" GH_LOG="$T/gh.log" DOCKER_LOG="$T/docker.log" GH_HEAD="$HEAD" \
         GH_RULES='ctxA\nctxB\nvalidator' GH_STATUSES="$statuses" GH_RUNS="$runs" \
         PATH="$T:$PATH" CFGMS_TEST_CREDS_STATUS=CREDS_OK:test CFGMS_TEST_REPO_ROOT="$T" \
-        CFGMS_VALIDATOR_GATE=1 "$@" "$DISPATCH" review-pr ${EXTRA_ARG:-} 4242 2>&1 | head -3) || rc=$?
+        CFGMS_VALIDATOR_GATE=1 CFGMS_ADVERSARIAL_REVIEW_GATE=off MOCK_LEASE=held "$@" "$DISPATCH" review-pr ${EXTRA_ARG:-} 4242 2>&1 | head -3) || rc=$?
   local first="${out%%$'\n'*}" good=true
   [[ "$first" =~ $expect ]] || good=false
-  if [[ "$deferred" == yes && -s "$T/docker.log" ]]; then good=false; fi
+  # Nothing started: docker may be asked (ps), never told to run or build.
+  if [[ "$deferred" == yes ]] && grep -qE '^(run|build|create|start) ' "$T/docker.log"; then good=false; fi
   if [[ "$deferred" == yes && "$rc" != 0 ]]; then good=false; fi
   if $good; then printf '  ok    %s\n' "$desc"
   else printf '  FAIL  %s\n        expected=%q got=%q\n' "$desc" "$expect" "$first"; fail=$((fail + 1)); fi
@@ -68,7 +75,7 @@ run_case() {
 
 echo "review-pr defers while a required check has not reported"
 GREEN_S='ctxA\tsuccess\nctxB\tsuccess\nvalidator\tsuccess\n'
-GOON='^REVIEW_REFUSED:4242:merge_conflicts'
+GOON='^REVIEW_REFUSED:4242:lease_held'
 run_case "missing context -> REVIEW_DEFERRED ...:missing" feature/story-4242-agent \
   'ctxA\tsuccess\nctxB\tsuccess\n' '' '^REVIEW_DEFERRED:4242:validator:missing$' yes
 run_case "pending status -> REVIEW_DEFERRED ...:pending" feature/story-4242-agent \
@@ -89,6 +96,13 @@ EXTRA_ARG=--force run_case "--force skips the wait" feature/story-4242-agent \
   'ctxA\tsuccess\n' '' "$GOON" no
 run_case "validator gate off: validator is not waited for" feature/story-4242-agent \
   'ctxA\tsuccess\nctxB\tsuccess\n' '' "$GOON" no CFGMS_VALIDATOR_GATE=0
+
+# A PR that review-pr refuses without a container keeps that line, also when
+# its checks are missing (a conflicted PR runs no workflow at all).
+MERGE=DIRTY run_case "DIRTY with missing checks -> merge_conflicts, not deferred" feature/story-4242-agent \
+  '' '' '^REVIEW_REFUSED:4242:merge_conflicts' no
+DRAFT=true BODY=x run_case "draft no-story PR with missing checks -> no_story_draft" chore/x \
+  '' '' '^REVIEW_REFUSED:4242:no_story_draft' no
 
 # Only the PR head counts: any other sha reads all green in the stand-in, the
 # head itself has nothing.
