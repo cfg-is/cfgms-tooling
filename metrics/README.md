@@ -12,6 +12,9 @@ Part of epic #3026 (pipeline cost engineering); this directory is story #3027.
 # Where does the money go?
 .claude/tooling/metrics/token_report.py --composition
 
+# Helpers per model, and the redo rate (Sonnet helpers followed by opus-after)
+.claude/tooling/metrics/token_report.py --helper-report --since 7
+
 # Spend by model, by pipeline segment, by day
 .claude/tooling/metrics/token_report.py --group-by model
 .claude/tooling/metrics/token_report.py --group-by segment --top 20

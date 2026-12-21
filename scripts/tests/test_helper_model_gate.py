@@ -1,0 +1,161 @@
+#!/usr/bin/env python3
+"""Tests for scripts/helper_model_gate.py (PreToolUse(Agent) helper-model gate).
+
+Run: python3 .claude/tooling/scripts/tests/test_helper_model_gate.py
+Each case runs the real script as a hook process.
+"""
+from __future__ import annotations
+
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+GATE = Path(__file__).resolve().parents[1] / "helper_model_gate.py"
+BRIEF = "Build the parser and its tests.\nReturn a commit."
+CLASS = "Build it.\nopus-class: crypto -- key wrap review\nReturn a commit."
+AFTER = "Build it.\nopus-after: parser-helper -- Sonnet broke the grammar twice\nReturn a commit."
+
+
+class GateTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory()
+        root = Path(cls.tmp.name)
+        agents = root / ".claude" / "agents"
+        agents.mkdir(parents=True)
+        (agents / "judge.md").write_text("---\nname: judge\nmodel: opus\n---\nbody\n")
+        (agents / "pr-reviewer.md").write_text("---\nname: pr-reviewer\nmodel: sonnet\n---\n")
+        (agents / "free.md").write_text("---\nname: free\n---\nmodel: opus\n")
+        cls.project = str(root)
+        cls.transcript = root / "session.jsonl"
+        rows = []
+        for tid, desc, model, aid in (
+            ("t1", "parser-helper", "claude-sonnet-5-5", "a111"),
+            ("t2", "opus-helper", "claude-opus-5-5", "a222"),
+        ):
+            rows.append({"type": "assistant", "message": {"content": [
+                {"type": "tool_use", "id": tid, "name": "Agent",
+                 "input": {"description": desc, "prompt": "x"}}]}})
+            rows.append({"type": "user", "message": {"content": [
+                {"type": "tool_result", "tool_use_id": tid, "content": "ok"}]},
+                "toolUseResult": {"agentId": aid, "resolvedModel": model}})
+        cls.transcript.write_text("\n".join(json.dumps(r) for r in rows) + "\n")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_gate(self, stdin, auto="true", sub="sonnet", transcript=True):
+        env = {k: v for k, v in os.environ.items()
+               if k not in ("CFGMS_AUTONOMOUS", "CLAUDE_CODE_SUBAGENT_MODEL")}
+        env["CLAUDE_PROJECT_DIR"] = self.project
+        if auto:
+            env["CFGMS_AUTONOMOUS"] = auto
+        if sub:
+            env["CLAUDE_CODE_SUBAGENT_MODEL"] = sub
+        if not isinstance(stdin, str):
+            stdin = json.dumps(stdin)
+        return subprocess.run([sys.executable, str(GATE)], input=stdin, env=env,
+                              capture_output=True, text=True)
+
+    def call(self, model="", st="general-purpose", prompt=BRIEF, **kw):
+        ti = {"description": "d", "prompt": prompt}
+        if st:
+            ti["subagent_type"] = st
+        if model:
+            ti["model"] = model
+        return self.run_gate({"tool_input": ti, "transcript_path": str(self.transcript)}, **kw)
+
+    def test_plain_opus_refused_and_message_names_form(self):
+        r = self.call("opus")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("opus-class:", r.stderr)
+        self.assertIn("opus-after:", r.stderr)
+
+    def test_full_opus_id_and_missing_type_refused(self):
+        self.assertEqual(self.call("claude-opus-5-5").returncode, 2)
+        self.assertEqual(self.call("Opus", st="").returncode, 2)
+
+    def test_old_model_reason_line_no_longer_accepted(self):
+        old = "Build.\nModel reason: the grammar rewrite failed twice on Sonnet"
+        self.assertEqual(self.call("opus", prompt=old).returncode, 2)
+
+    def test_bad_class_refused(self):
+        for line in ("opus-class: speed -- faster", "opus-class: crypto", "opus-class: crypto --",
+                     "opus-class:  -- x", "  opus-class: crypto -- indented is no line"):
+            r = self.call("opus", prompt="Build.\n" + line)
+            self.assertEqual(r.returncode, 2, line)
+
+    def test_each_class_accepted(self):
+        for c in ("authorization", "trust", "crypto", "concurrency"):
+            r = self.call("opus", prompt=f"Build.\nopus-class: {c} -- reason here")
+            self.assertEqual(r.returncode, 0, c)
+
+    def test_opus_after_accepted_for_real_sonnet_helper_by_name_and_id(self):
+        self.assertEqual(self.call("opus", prompt=AFTER).returncode, 0)
+        by_id = "Build.\nopus-after: a111 -- Sonnet failed the tests"
+        self.assertEqual(self.call("opus", prompt=by_id).returncode, 0)
+
+    def test_opus_after_refused_for_unknown_or_opus_helper(self):
+        ghost = "Build.\nopus-after: ghost -- Sonnet failed"
+        self.assertEqual(self.call("opus", prompt=ghost).returncode, 2)
+        was_opus = "Build.\nopus-after: opus-helper -- it failed"
+        self.assertEqual(self.call("opus", prompt=was_opus).returncode, 2)
+
+    def test_opus_after_unverified_when_transcript_unreadable(self):
+        ti = {"model": "opus", "prompt": AFTER, "subagent_type": "general-purpose"}
+        r = self.run_gate({"tool_input": ti, "transcript_path": "/nonexistent/x.jsonl"})
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(self.run_gate({"tool_input": ti}).returncode, 0)
+
+    def test_unnamed_model_runs_on_sonnet_or_is_refused(self):
+        self.assertEqual(self.call("").returncode, 0)
+        self.assertEqual(self.call("inherit").returncode, 0)
+        r = self.call("", sub="")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("model: sonnet", r.stderr)
+        self.assertEqual(self.call("", sub="opus").returncode, 2)
+        self.assertEqual(self.call("inherit", sub="").returncode, 2)
+
+    def test_sonnet_and_haiku_pass(self):
+        self.assertEqual(self.call("sonnet").returncode, 0)
+        self.assertEqual(self.call("haiku", sub="").returncode, 0)
+
+    def test_pinned_agents_untouched(self):
+        self.assertEqual(self.call("opus", st="judge").returncode, 0)
+        self.assertEqual(self.call("", st="judge", sub="").returncode, 0)
+        self.assertEqual(self.call("opus", st="pr-reviewer").returncode, 0)
+        self.assertEqual(self.call("opus", st="fork").returncode, 0)
+
+    def test_agent_without_pin_is_gated(self):
+        self.assertEqual(self.call("opus", st="free").returncode, 2)
+        self.assertEqual(self.call("opus", st="../agents/judge").returncode, 2)
+
+    def test_not_autonomous_not_gated(self):
+        self.assertEqual(self.call("opus", auto="").returncode, 0)
+
+    def test_malformed_input_fails_safe(self):
+        for bad in ("", '{"tool_input": {"model": "opus"', '["opus"]', '{"tool_input": "opus"}',
+                    '{"tool_input": {"model": ["opus"], "prompt": 5}}', "null", "\x00"):
+            self.assertEqual(self.run_gate(bad).returncode, 0, bad)
+
+    def test_opus_with_non_string_prompt_is_refused_not_crashed(self):
+        bad = {"tool_input": {"model": "opus", "prompt": ["opus-class: crypto -- x"]}}
+        self.assertEqual(self.run_gate(bad).returncode, 2)
+
+    def test_unparseable_transcript_lines_do_not_crash_the_gate(self):
+        broken = Path(self.tmp.name) / "broken.jsonl"
+        broken.write_text('"Agent" "agentId" not json\n')
+        ti = {"model": "opus", "prompt": CLASS, "subagent_type": "general-purpose"}
+        self.assertEqual(self.run_gate({"tool_input": ti, "transcript_path": str(broken)}).returncode, 0)
+
+    def test_class_form_with_extra_text_accepted(self):
+        self.assertEqual(self.call("opus", prompt=CLASS).returncode, 0)
+
+
+if __name__ == "__main__":
+    unittest.main()

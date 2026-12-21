@@ -33,6 +33,7 @@ from token_report import (  # noqa: E402
     compute_cost,
     correlate_cycle_manifest,
     extract_agent_spawns,
+    helper_report,
     group_key,
     parse_transcript,
     story_cost_report,
@@ -1101,6 +1102,48 @@ class TestReadCarryCostEstimate(unittest.TestCase):
         carry, reads = read_carry_cost_est([root], Pricing.load())
         self.assertEqual(reads, 1)
         self.assertEqual(carry, 0.0)
+
+
+class HelperReportTest(unittest.TestCase):
+    """Helpers per model and the redo rate come from the transcripts."""
+
+    def _spawn(self, n, model, prompt, aid):
+        return [
+            json.dumps({"type": "assistant", "timestamp": "2026-12-21T10:00:00Z", "message": {
+                "role": "assistant", "content": [{"type": "tool_use", "id": n, "name": "Agent",
+                "input": {"description": "h" + n, "subagent_type": "general-purpose",
+                          "model": model, "prompt": prompt}}]}}),
+            json.dumps({"type": "user", "timestamp": "2026-12-21T10:00:01Z", "message": {
+                "role": "user", "content": [{"type": "tool_result", "tool_use_id": n,
+                                              "content": "ok"}]},
+                "toolUseResult": {"agentId": aid, "resolvedModel": "claude-" + model + "-5-5"}}),
+        ]
+
+    def test_counts_per_model_and_redo_rate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            rows = (
+                self._spawn("1", "sonnet", "a", "a1")
+                + self._spawn("2", "sonnet", "b", "a2")
+                + self._spawn("3", "opus", "x\nopus-after: h1 -- failed", "a3")
+                + self._spawn("4", "opus", "x\nopus-class: crypto -- kdf", "a4")
+                + self._spawn("5", "opus", "no reason line", "a5")
+            )
+            (proj / "s.jsonl").write_text("\n".join(rows) + "\n")
+            rep = helper_report([Path(tmp)], None)
+        self.assertEqual(rep["helpers_per_model"], {"sonnet": 2, "opus": 3})
+        self.assertEqual(rep["opus_by_reason"], {"after": 1, "class": 1, "no-reason": 1})
+        self.assertEqual(rep["sonnet_redos"], 1)
+        self.assertEqual(rep["redo_rate"], 0.5)
+
+    def test_report_holds_no_prompt_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            (proj / "s.jsonl").write_text(
+                "\n".join(self._spawn("1", "sonnet", "SECRET-BRIEF", "a1")) + "\n")
+            self.assertNotIn("SECRET-BRIEF", json.dumps(helper_report([Path(tmp)], None)))
 
 
 if __name__ == "__main__":
