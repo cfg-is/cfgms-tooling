@@ -1,14 +1,15 @@
 #!/usr/bin/env python3
-"""Judge an issue body with a `## Protected Paths` section with one fresh,
+"""Judge an issue with a `## Protected Paths` section with one fresh,
 independent judge session, and on its approve write the host's approval
 record (fsm/protected_approval.py; EPIC-DESIGN.md section 7). Issue #179.
-The judge reads the whole body; the record holds the body hash
-(`protected_approval.approval_hash`).
+The judge reads the title and the whole body, as the owner's spec.md has
+them; the record holds their hash (`protected_approval.approval_hash`).
 
 Used by `pipeline-helper.sh protected-judge <issue_num>`, which reads the
-live body into a private copy (mode 600) and runs
+live title and body (`gh issue view --json title,body`) into a private copy
+(mode 600) and runs
 
-  protected-judge.py run <repo> <issue> <body_file>
+  protected-judge.py run <repo> <issue> <issue_json>
 
 Refused (exit 6, nothing written, nothing started) when CFGMS_AUTONOMOUS is
 set (not empty/0/false/no) or inside a container (`/.dockerenv`,
@@ -16,7 +17,7 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
 
 1. Input. The copy is checked with the rules of `protected-approval.py
    write`: no control character, the paths of `section_paths` with no
-   problem, and the body hash; then no path may be on the deny list
+   problem, and the hash; then no path may be on the deny list
    (`NEVER_APPROVE`: the judge's own gate files in the tooling and the
    cfgms form, and `.claude/settings*.json`). A section that lists a CI
    path (`workflow_pins.is_ci_path`: `.github/workflows/`,
@@ -30,16 +31,17 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
    (`fsm/workflow_pins.py`). A failure prints
    `PROTECTED_JUDGED:#<n>:rejected:<reason>` (exit 1), claims no hash and
    starts no judge.
-2. One judge run per body hash. The first run for a hash claims it
+2. One judge run per hash. The first run for a hash claims it
    (`<state>/protected-judge-verdicts/<owner>__<name>-<n>-<sha256>.json`,
    created exclusively, mode 600) before the judge starts, and stores the
    verdict there. A later run for the same hash prints
    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` (exit 1) and starts
    nothing, whatever that verdict was: the author of a section cannot ask
-   again until a judge approves. A changed body is a new hash. A person
+   again until a judge approves. A changed title or body is a new hash. A person
    can still override with `approve-protected <n> <sha256>`.
 3. Context. A new empty workspace, an empty `out/` and a context directory
-   holding only `body.md` (the checked copy), `paths.txt` (one path per
+   holding only `body.md` (`# <title>`, a blank line, then the checked
+   body: what the owner's spec.md holds), `paths.txt` (one path per
    line) and `base-<k>.txt` per path: the path's content on the base branch
    (`gh api` contents of <repo>), or the line `ABSENT ON <branch>`. In each
    file the `<` of a context-file tag is written `&lt;` (`escape_wrapper`),
@@ -57,9 +59,9 @@ set (not empty/0/false/no) or inside a container (`/.dockerenv`,
 5. The verdict. Only the regular file `out/verdict.txt` (no link) is read.
    Its whole content `JUDGE_APPROVE`, with an optional trailing newline, of
    a session that exited 0 is an approve. Everything else is a reject.
-6. On approve the live body is read again and the existing writer runs:
-   `protected-approval.py write <repo> <n> <new copy> <judged hash>`. A
-   body that changed while the judge ran ends in `hash_mismatch` and no
+6. On approve the live title and body are read again and the existing
+   writer runs: `protected-approval.py write <repo> <n> <new copy> <judged
+   hash>`. A title or body that changed while the judge ran ends in `hash_mismatch` and no
    record. Exit 0 prints `PROTECTED_JUDGED:#<n>:approved:<sha256>` and the
    writer's lines; a reject prints `PROTECTED_JUDGED:#<n>:rejected:<reason>`
    (escaped, one line) and exits 1.
@@ -306,16 +308,16 @@ def store_verdict(repo, issue, sha, verdict_word, reason):
 
 # --- input ------------------------------------------------------------------
 
-def check_body(body):
-    """(paths, sha256) of the section of `body`, checked with the rules of
+def check_issue(title, body):
+    """(paths, sha256) of `title` and `body`, checked with the rules of
     `protected-approval.py write`, then the deny list. Raises Rejected."""
     sp = PACLI._strict()
-    if sp.has_control(body):
-        raise Rejected("the body has a NUL or another control character")
+    if PACLI.bad_text(sp, title, body):
+        raise Rejected("the title or body has a NUL or another control character")
     paths, problems = sp.section_paths(body)
     if problems:
         raise Rejected("; ".join(problems))          # section_paths escapes what it quotes
-    h = PACLI._hash(body)
+    h = PACLI._hash(title, body)
     if h is None:
         raise Rejected("the body has no `## Protected Paths` section")
     denied = denied_paths(paths)
@@ -365,15 +367,15 @@ def workflow_bases_present(paths, bases, branch):
                        + ", ".join(safe(p) for p in absent) + f" is absent on {branch}")
 
 
-def read_live_body(repo, issue, dest):
-    """The live issue body into `dest` (mode 600), as pipeline-helper.sh
-    reads it. Raises Rejected."""
+def read_live_issue(repo, issue, dest):
+    """The live title and body into `dest` (mode 600), as pipeline-helper.sh
+    reads them. Raises Rejected."""
     fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
     with os.fdopen(fd, "wb") as fh:
-        proc = subprocess.run(["gh", "issue", "view", str(issue), "--repo", repo, "--json", "body",
-                               "-q", ".body"], stdout=fh, stderr=subprocess.PIPE, timeout=120)
+        proc = subprocess.run(["gh", "issue", "view", str(issue), "--repo", repo, "--json",
+                               "title,body"], stdout=fh, stderr=subprocess.PIPE, timeout=120)
     if proc.returncode != 0:
-        raise Rejected(f"the body of {repo}#{issue} could not be read again")
+        raise Rejected(f"the issue {repo}#{issue} could not be read again")
     return dest
 
 
@@ -403,9 +405,11 @@ def base_contents(repo, branch, paths):
     return [base_content(repo, branch, p) for p in paths]
 
 
-def build_context(ctx, body, paths, bases):
-    """body.md is the checked copy, with only the wrapper tags escaped."""
-    safefs.write_file(ctx, "body.md", escape_wrapper(body).encode("utf-8", "surrogateescape"))
+def build_context(ctx, title, body, paths, bases):
+    """body.md is `# <title>`, a blank line and the checked body (as the
+    owner's spec.md), with only the wrapper tags escaped."""
+    safefs.write_file(ctx, "body.md", escape_wrapper(f"# {title}\n\n{body}").encode(
+        "utf-8", "surrogatepass"))
     safefs.write_file(ctx, "paths.txt", "".join(p + "\n" for p in paths))
     for k, text in enumerate(bases, 1):
         safefs.write_file(ctx, f"base-{k}.txt", escape_wrapper(text))
@@ -460,10 +464,10 @@ def verdict(res, out_dir):
     return f"{VERDICT_FILE} is not a verdict"
 
 
-def write_record(repo, issue, body_file, judged_hash):
+def write_record(repo, issue, issue_file, judged_hash):
     """The existing writer, unchanged. (rc, output)."""
     proc = subprocess.run([sys.executable, "-I", os.path.join(_HERE, "protected-approval.py"),
-                           "write", repo, str(issue), body_file, judged_hash],
+                           "write", repo, str(issue), issue_file, judged_hash],
                           capture_output=True, timeout=120)
     return proc.returncode, (proc.stdout + proc.stderr).decode("utf-8", "replace")
 
@@ -487,7 +491,7 @@ def judge_and_record(repo, issue, root, branch, judged):
     if reason is not None:
         return reason, []
     try:
-        fresh = read_live_body(repo, issue, os.path.join(root, "live-body.md"))
+        fresh = read_live_issue(repo, issue, os.path.join(root, "live-issue.json"))
         rc, w_out = write_record(repo, issue, fresh, judged)
     except Rejected as exc:
         return str(exc), []
@@ -498,11 +502,11 @@ def judge_and_record(repo, issue, root, branch, judged):
                       if ln.startswith(("APPROVED:", "APPROVAL_RECORD:", "TEST SEAM:"))]
     print(w_out.rstrip("\n"))
     if rc == 5:
-        return "hash_mismatch: the body changed while the judge ran; nothing was approved", []
+        return "hash_mismatch: the issue changed while the judge ran; nothing was approved", []
     return f"the approval record could not be written (exit {rc})", []
 
 
-def cmd_run(repo, issue, body_file):
+def cmd_run(repo, issue, issue_file):
     if PACLI.autonomous():
         print("refused: CFGMS_AUTONOMOUS is set (autonomous agents do not judge Protected Paths)")
         return 6
@@ -510,11 +514,10 @@ def cmd_run(repo, issue, body_file):
         print("refused: this runs inside a container: an approval record written here never "
               "reaches the host. Run protected-judge on the host that runs the owner.")
         return 6
-    with open(body_file, "rb") as fh:
-        body = fh.read().decode("utf-8", "surrogateescape")   # as protected-approval.py reads it
+    title, body = PACLI._read(issue_file)               # as protected-approval.py reads it
     branch = basebranch.name()
     try:
-        paths, judged = check_body(body)
+        paths, judged = check_issue(title, body)
         bases = base_contents(repo, branch, paths)
         workflow_bases_present(paths, bases, branch)
         claim(repo, issue, judged)
@@ -522,14 +525,14 @@ def cmd_run(repo, issue, body_file):
         return rejected(issue, exc)
     except AlreadyJudged as exc:
         print(f"PROTECTED_JUDGE_REFUSED:#{issue}:already judged ({safe(exc.args[0] or 'unknown')}) "
-              f"for body {judged}: one judge run per body; a changed body is a new "
+              f"for {judged}: one judge run per hash; a changed title or body is a new "
               f"hash. A person can override with approve-protected {issue} <sha256>")
         return 1
     root = tempfile.mkdtemp(prefix=f"cfgms-protected-judge-{issue}-")
     try:
         for d in ("workspace", "context", "out"):
             os.mkdir(os.path.join(root, d), 0o700)
-        build_context(os.path.join(root, "context"), body, paths, bases)
+        build_context(os.path.join(root, "context"), title, body, paths, bases)
         reason, lines = judge_and_record(repo, issue, root, branch, judged)
     except Exception as exc:                         # the hash is claimed: record a reject
         reason, lines = f"the judge run failed ({type(exc).__name__})", []
@@ -557,7 +560,7 @@ def cmd_run(repo, issue, body_file):
 def main(argv):
     if len(argv) == 4 and argv[0] == "run":
         return cmd_run(PACLI._repo(argv[1]), PACLI._issue(argv[2]), argv[3])
-    print("usage: protected-judge.py run <repo> <issue> <body_file>", file=sys.stderr)
+    print("usage: protected-judge.py run <repo> <issue> <issue_json>", file=sys.stderr)
     return 1
 
 

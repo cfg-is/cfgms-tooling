@@ -694,7 +694,7 @@ the two writers below make an approval:
   a record of this issue exists, its hash equals the hash of the body
   read now, and the record lists the path. Any other case unlocks nothing
   through the section: no record, a record of another body
-  (`PROTECTED_STALE:#<n>:body changed after approval` in the run log), a
+  (`PROTECTED_STALE:#<n>:title or body changed after approval` in the run log), a
   record without `format` 2 (an old section-hash record: needs a new
   judgement), a file
   that is not a regular file of this user with mode 600 (a link, a loose
@@ -707,7 +707,7 @@ the two writers below make an approval:
   `protected_paths_unapproved`) say `Protected Paths section is not
   approved: run `pipeline-helper.sh protected-status <n>`, check the paths,
   then `pipeline-helper.sh approve-protected <n> <sha256>`` with the reason
-  (`no approval record`, `body changed after approval`, `old record
+  (`no approval record`, `title or body changed after approval`, `old record
   format: needs a new judgement`, or `record not usable: <why>`). The owner follow-up marker rule and the Files In Scope
   manifests are not changed: a marker body unlocks nothing through the
   section with or without a record, and Files In Scope needs no record.
@@ -742,12 +742,15 @@ the two writers below make an approval:
   error, or a mismatch refuses the file. The refusal in `rejected.md` names
   the file and the line and says that workflow changes other than pins
   are built in an interactive session.
-- The hash: `protected_approval.approval_hash`, of the whole body (the
-  judge reads the whole body too), Founder Notes included: an owner reads
-  them as the founder's words. The body is normalised once (`normalise`:
-  CRLF and CR to LF, trailing whitespace of each line removed, leading and
-  trailing blank lines removed) and hashed with SHA-256. Any edit changes
-  the hash. A body
+- The hash: `protected_approval.approval_hash`, of the title and the
+  whole body, Founder Notes included: what the owner's spec.md holds
+  (`# <title>`, then the body) and what the judge reads (`body.md`, the
+  same form). Both come from one read: `gh issue view --json title,body`,
+  or the board item at the owner start. The text hashed with SHA-256 is
+  `title <title as a JSON string>`, a line end, then the body normalised
+  once (`normalise`: CRLF to LF, trailing spaces and tabs of each line
+  removed, leading and trailing empty lines removed; a lone CR, a no-break
+  space or any other character stays). Any other edit changes the hash. A body
   with no `## Protected Paths` section has no hash.
 - The writers. Both go through `lib/protected-approval.py write <repo> <n>
   <body_file> <sha256>`, which needs the hash argument and refuses when

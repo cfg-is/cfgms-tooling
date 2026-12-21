@@ -549,7 +549,7 @@ person, as a manual override) approved it on the host:
   can write one without a prompt). So the owner start honours
   `## Protected Paths` only when the host holds a record for that issue and
   repository whose hash equals the hash of the body it reads now (the
-  whole body, Founder Notes included; any edit voids it, and an old
+  title and whole body, Founder Notes included; any edit voids it, and an old
   section-hash record needs a new judgement):
   `~/.local/state/cfgms/protected-approvals/<n>.json` (directory 700, file
   600, written atomically; no container mounts it). Without a matching
@@ -561,7 +561,7 @@ person, as a manual override) approved it on the host:
   `protected_paths_unapproved`. Details: `scripts/fsm/EPIC-DESIGN.md`
   section 7, "Approval record".
   - `protected-status <issue_num>` only reads: `approved`, `not_approved`,
-    `changed` (the body changed after approval), `needs_new_judgement`
+    `changed` (the title or body changed after approval), `needs_new_judgement`
     (an old section-hash record), `no_section` or `invalid (<why>)`; with a section it also prints
     `PROTECTED_HASH:#<n>:<sha256>` and `PROTECTED_PATH:#<n>:<path>` per
     path.

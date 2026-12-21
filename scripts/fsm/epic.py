@@ -336,15 +336,16 @@ def is_owner_followup_body(body):
     return False
 
 
-def protected_allowlist(tooling_root, body, extra_protected=(), *, issue=None, approval_dir=None):
+def protected_allowlist(tooling_root, body, extra_protected=(), *, issue=None, title=None,
+                        approval_dir=None):
     """The protected paths an owner run may change (design §7), each once.
     `protected_allowlist_checked` without the approval state."""
-    return protected_allowlist_checked(tooling_root, body, extra_protected,
-                                       issue=issue, approval_dir=approval_dir)[0]
+    return protected_allowlist_checked(tooling_root, body, extra_protected, issue=issue,
+                                       title=title, approval_dir=approval_dir)[0]
 
 
 def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue=None,
-                                approval_dir=None):
+                                title=None, approval_dir=None):
     """(paths, approval state, detail): the protected paths an owner run may
     change (design §7), each once: every protected path of the body's
     `## Protected Paths` section, then each path of its `## Files In Scope`
@@ -361,11 +362,12 @@ def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue
 
     `## Protected Paths` unlocks a path only when this host holds a person's
     approval record for `issue` whose hash equals the hash of the body
-    read now (`protected_approval.check`), and
+    read now with `title`, the title the owner start writes to spec.md
+    (`protected_approval.check`), and
     the path is one the record lists. The approval state is
     `protected_approval.APPROVED`, NO_SECTION, NO_RECORD, CHANGED,
     OLD_FORMAT or INVALID; any state but APPROVED unlocks nothing
-    through the section, and so does `issue` None. `approval_dir` None is
+    through the section, and so do `issue` None and `title` None. `approval_dir` None is
     the host's directory (`protected_approval.approval_dir`); a test passes
     its own.
 
@@ -383,9 +385,11 @@ def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue
             if section is not None:
                 if issue is None:
                     state, detail = protected_approval.INVALID, "no issue number"
+                elif not isinstance(title, str):
+                    state, detail = protected_approval.INVALID, "no issue title"
                 else:
                     d = approval_dir if approval_dir is not None else protected_approval.approval_dir()[0]
-                    state, rec, detail = protected_approval.check(issue, body, pf, d, sup.REPO)
+                    state, rec, detail = protected_approval.check(issue, title, body, pf, d, sup.REPO)
                     if state == protected_approval.APPROVED:
                         approved = {snapshot.normalize_allow_path(p) for p in rec["paths"]}
                         named = [p for p in pf.extract_scope_paths(section)
@@ -900,12 +904,12 @@ class EpicSupervisor(sup.Supervisor):
             self.log(f"TEST SEAM: Protected Paths approval records are read from {adir}")
         x["allowlist"], pp_state, pp_detail = protected_allowlist_checked(
             self.svc.tooling_root, body, extra_protected=x["gate_scripts"],
-            issue=item.get("issue_num"), approval_dir=adir)
+            issue=item.get("issue_num"), title=title, approval_dir=adir)
         if pp_state not in (protected_approval.APPROVED, protected_approval.NO_SECTION):
             # The run still starts; the section unlocks nothing.
             text = protected_approval.NOT_APPROVED_TEXT.format(issue=self.epic)
             why = {protected_approval.NO_RECORD: "no approval record",
-                   protected_approval.CHANGED: "body changed after approval",
+                   protected_approval.CHANGED: "title or body changed after approval",
                    protected_approval.OLD_FORMAT: "old record format: needs a new judgement"}.get(
                        pp_state, f"record not usable: {pp_detail}")
             if pp_state in (protected_approval.CHANGED, protected_approval.OLD_FORMAT):

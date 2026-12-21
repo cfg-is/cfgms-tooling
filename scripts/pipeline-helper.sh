@@ -108,10 +108,10 @@ Protected-path filing and approval:
                                                  approval record (run protected-judge <n> next).
   protected-judge <issue_num>                    Starts one fresh, independent judge session (the FSM agent
                                                  launcher, prompt devcontainer/fsm/prompts/protected-judge.md,
-                                                 no GitHub credential) on the live body. Its input is only
+                                                 no GitHub credential) on the live title and body. Its input is only
                                                  the checked body, the paths and their base-branch content.
                                                  On the judge's JUDGE_APPROVE it reads the body again and writes
-                                                 the approval record bound to the judged body hash; a body that
+                                                 the approval record bound to the judged hash; an issue that
                                                  changed meanwhile is not approved. Prints
                                                  PROTECTED_JUDGED:#<n>:approved:<sha256> (exit 0) or
                                                  PROTECTED_JUDGED:#<n>:rejected:<reason> (exit 1). Every verdict
@@ -129,7 +129,7 @@ Protected-path filing and approval:
                                                  the paths), prints APPROVED:#<n>:<path> per path and writes the
                                                  approval record.
   An owner run's `## Protected Paths` section unlocks nothing unless this host holds an approval
-  record for that issue and repository with the same whole-body hash. Any edit voids it
+  record for that issue and repository with the same title-and-body hash. Any edit voids it
   (~/.local/state/cfgms/protected-approvals/<n>.json,
   mode 600; see EPIC-DESIGN.md section 7). protected-judge and approve-protected write it, and
   both refuse when CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record
@@ -1265,7 +1265,7 @@ for k in ("node_id", "html_url"):
     STRICT_BODY_COPY="$pp_copy"
     trap strict_cleanup_copy EXIT
     chmod 600 "$pp_copy"
-    if ! gh issue view "$issue_num" --repo "$REPO" --json body -q .body > "$pp_copy"; then
+    if ! gh issue view "$issue_num" --repo "$REPO" --json title,body > "$pp_copy"; then
       echo "ERROR: ${verb} — could not read the body of ${REPO}#${issue_num}"
       exit 1
     fi
@@ -1320,7 +1320,7 @@ for k in ("node_id", "html_url"):
     STRICT_BODY_COPY="$pp_copy"
     trap strict_cleanup_copy EXIT
     chmod 600 "$pp_copy"
-    if ! gh issue view "$issue_num" --repo "$REPO" --json body -q .body > "$pp_copy"; then
+    if ! gh issue view "$issue_num" --repo "$REPO" --json title,body > "$pp_copy"; then
       echo "ERROR: protected-judge — could not read the body of ${REPO}#${issue_num}"
       exit 1
     fi

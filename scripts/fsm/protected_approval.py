@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
-protected_approval: the host's record that one issue body with a
-`## Protected Paths` section was approved, by an independent judge or by a
+protected_approval: the host's record that one issue (title and body) with
+a `## Protected Paths` section was approved, by an independent judge or by a
 person (EPIC-DESIGN.md section 7).
 
 An owner run may change a protected path only when its issue body unlocks it
@@ -9,12 +9,13 @@ An owner run may change a protected path only when its issue body unlocks it
 and several prompt-free helpers write issue bodies, so GitHub cannot show who
 wrote a `## Protected Paths` section. The control is at the reader: the
 section unlocks something only when this host holds an approval record for
-that issue whose hash equals the body hash (`approval_hash`) of the body
-that the owner start reads now.
+that issue whose hash equals the hash (`approval_hash`) of the title and
+body that the owner start reads now and writes to spec.md.
 
 The hash
-    The whole body, Founder Notes included, normalised (`normalise`). Any
-    edit after the approval voids it. A record without `"format": 2` (the old
+    The title and the whole body, Founder Notes included, the body
+    normalised (`normalise`). Any edit of either after the approval voids
+    it. A record without `"format": 2` (the old
     section-only hash) is OLD_FORMAT: it needs a new judgement.
 
 The record
@@ -77,7 +78,7 @@ import stat
 import tempfile
 
 SECTION = "Protected Paths"
-#: The record format: 2 is the body hash. A record without it is OLD_FORMAT.
+#: The record format: 2 is the title-and-body hash. A record without it is OLD_FORMAT.
 FORMAT = 2
 RECORD_SUBDIR = (".local", "state", "cfgms", "protected-approvals")
 SEAM_FLAG = "CFGMS_TEST_SEAMS"
@@ -145,11 +146,12 @@ def same_hash(a, b):
 # --- the hash ---------------------------------------------------------------
 
 def normalise(text):
-    """The one normalisation of the text that writer and reader hash:
-    CRLF and CR made LF, trailing whitespace of each line removed, leading
-    and trailing blank lines removed."""
-    lines = (text or "").replace("\r\n", "\n").replace("\r", "\n").split("\n")
-    lines = [ln.rstrip() for ln in lines]
+    """The one normalisation of the body that writer and reader hash: CRLF
+    made LF (a lone CR stays), trailing spaces and tabs of each line removed
+    (no other character: a no-break space or a form feed stays), leading and
+    trailing empty lines removed."""
+    lines = (text or "").replace("\r\n", "\n").split("\n")
+    lines = [ln.rstrip(" \t") for ln in lines]
     while lines and not lines[0]:
         lines.pop(0)
     while lines and not lines[-1]:
@@ -165,13 +167,18 @@ def section_text(body, pf):
     return pf.extract_section(lf, SECTION)
 
 
-def approval_hash(body, pf):
-    """sha256 hex of the whole normalised body, or None when the body has
+def canonical(title, body):
+    """The one text that is hashed: the title as a JSON string (so it holds
+    no line end), a line end, then the normalised body."""
+    return "title " + json.dumps(title or "") + "\n" + normalise(body)
+
+
+def approval_hash(title, body, pf):
+    """sha256 hex of `canonical(title, body)`, or None when the body has
     no `## Protected Paths` section."""
     if section_text(body, pf) is None:
         return None
-    text = normalise(body)
-    return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
+    return hashlib.sha256(canonical(title, body).encode("utf-8", "surrogatepass")).hexdigest()
 
 
 # --- the directory ----------------------------------------------------------
@@ -276,15 +283,15 @@ def read_record(issue, directory):
     return rec
 
 
-def check(issue, body, pf, directory, repo):
-    """(state, record or None, detail) for `body` of issue `issue` in
+def check(issue, title, body, pf, directory, repo):
+    """(state, record or None, detail) for `title` and `body` of issue `issue` in
     repository `repo`: APPROVED (a valid record of `issue` and `repo` with
     the same body hash), NO_SECTION, NO_RECORD, CHANGED (a record with
     another hash: the body changed), OLD_FORMAT (a section-hash record:
     needs a new judgement) or INVALID (any error; detail says why). Only
     APPROVED may unlock anything."""
     try:
-        h = approval_hash(body, pf)
+        h = approval_hash(title, body, pf)
     except Exception as exc:                         # fail closed
         return INVALID, None, f"body cannot be read ({type(exc).__name__})"
     if h is None:
@@ -325,13 +332,13 @@ def _ensure_dir(d):
     _check_dir(d)
 
 
-def write_record(issue, body, pf, paths, directory, *, repo, now=None):
-    """Write the record of `issue` in repository `repo` for `body`
-    (`approval_hash`), atomically
+def write_record(issue, title, body, pf, paths, directory, *, repo, now=None):
+    """Write the record of `issue` in repository `repo` for `title` and
+    `body` (`approval_hash`), atomically
     (temp file mode 600 in the same directory, fsync, one rename, fsync of
     the directory). Returns the record. Raises ApprovalError."""
     name = _record_name(issue)
-    h = approval_hash(body, pf)
+    h = approval_hash(title, body, pf)
     if h is None:
         raise ApprovalError("the body has no `## Protected Paths` section")
     paths = list(paths)
