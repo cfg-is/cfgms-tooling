@@ -1078,6 +1078,7 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.lines, [
             "AUDIT_STATUS_SET:7:Blocked",
             "AUDIT_BLOCK_POSTED:7",
+            "AUDIT_BASE:7:%s" % BASE,
             "AUDIT_MARKER_POSTED:7:INCOMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN,
         ])
@@ -1135,6 +1136,9 @@ class AuditClose(unittest.TestCase):
         self.context_record(RUN, "incremental", base=BASE2)
         self.world()
         self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in")
+        self.assertEqual(self.lines[-3:], ["AUDIT_BASE:7:%s" % BASE2,
+                                           "AUDIT_MARKER_POSTED:7:INCOMPLETE:run=%s" % RUN,
+                                           "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN])
         self.assertTrue(self.comments()[-1].startswith(
             "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=in base=%s mode=incremental -->\n"
             % (RUN, BASE2)))

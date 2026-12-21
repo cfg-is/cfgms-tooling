@@ -90,7 +90,8 @@ replay does not close an epic that is open again (AUDIT_EPIC_KEPT). The last lin
 when the call posted or closed something, else
 AUDIT_CLOSED_ALREADY:<N>:<verdict>:run=<id>.
 
-Each step prints one line: AUDIT_EPIC_CLOSED:<N> | AUDIT_EPIC_ALREADY_CLOSED:<N> |
+Each step prints one line (AUDIT_BASE:<N>:<sha>, before the marker line, when
+the audit has a base: the one that `dispatch --audit-base` takes): AUDIT_EPIC_CLOSED:<N> | AUDIT_EPIC_ALREADY_CLOSED:<N> |
 AUDIT_EPIC_KEPT:<N>:marker_exists,
 AUDIT_STATUS_SET:<N>:<status> | AUDIT_STATUS_KEPT:<N>:marker_exists,
 AUDIT_BLOCK_POSTED:<N> | AUDIT_BLOCK_EXISTS:<N>,
@@ -797,6 +798,8 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
             changed = True
             print("AUDIT_BLOCK_POSTED:%d" % n)
 
+    if base:
+        print("AUDIT_BASE:%d:%s" % (n, base))  # orc passes it as `dispatch --audit-base`
     if marker_exists:
         print("AUDIT_MARKER_EXISTS:%d:%s:run=%s" % (n, verdict, run_id))
     else:
