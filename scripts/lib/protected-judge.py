@@ -3,7 +3,7 @@
 independent judge session, and on its approve write the host's approval
 record (fsm/protected_approval.py; EPIC-DESIGN.md section 7). Issue #179.
 The judge reads the whole body; the record holds the body hash
-(`protected_approval.approval_hash`: all but `## Founder Notes`).
+(`protected_approval.approval_hash`).
 
 Used by `pipeline-helper.sh protected-judge <issue_num>`, which reads the
 live body into a private copy (mode 600) and runs

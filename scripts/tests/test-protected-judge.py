@@ -463,14 +463,14 @@ class TestOneRunPerSection(JudgeCase):
         self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY_GOAL_EDIT)}", out)
         self.assertEqual(len(self.runs()), 2)
 
-    def test_a_founder_notes_edit_is_the_same_hash_and_is_refused(self):
+    def test_a_founder_notes_edit_is_a_new_hash_and_gets_a_judge(self):
         rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
         self.assertEqual(rc, 1, out)
         self.set_gh([BODY_NOTES])
         rc, out = self.judge([[]] + approve_plan())
-        self.assertNotEqual(rc, 0, out)
-        self.assertIn(f"PROTECTED_JUDGE_REFUSED:#{ISSUE}:already judged", out)
-        self.assertEqual(len(self.runs()), 1)
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY_NOTES)}", out)
+        self.assertEqual(len(self.runs()), 2)
 
     def test_a_changed_section_is_a_new_hash_and_gets_a_judge(self):
         rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])

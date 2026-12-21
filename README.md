@@ -549,7 +549,7 @@ person, as a manual override) approved it on the host:
   can write one without a prompt). So the owner start honours
   `## Protected Paths` only when the host holds a record for that issue and
   repository whose hash equals the hash of the body it reads now (the
-  whole body except `## Founder Notes`; any other edit voids it, and an old
+  whole body, Founder Notes included; any edit voids it, and an old
   section-hash record needs a new judgement):
   `~/.local/state/cfgms/protected-approvals/<n>.json` (directory 700, file
   600, written atomically; no container mounts it). Without a matching
@@ -574,7 +574,7 @@ person, as a manual override) approved it on the host:
   - The writers are `protected-judge` and `approve-protected`, both
     through `scripts/lib/protected-approval.py write`. Run one of them once
     for every issue that has a `## Protected Paths` section before its owner
-    starts, and again after any edit of its body outside `## Founder Notes`.
+    starts, and again after any edit of its body.
   - Output escapes every character that is not printable ASCII.
   - **No settings allow rule may cover `approve-protected`.** Both writers
     refuse when `CFGMS_AUTONOMOUS` is set. Run them on the host that runs

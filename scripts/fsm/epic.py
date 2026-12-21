@@ -361,7 +361,7 @@ def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue
 
     `## Protected Paths` unlocks a path only when this host holds a person's
     approval record for `issue` whose hash equals the hash of the body
-    read now (`protected_approval.check`: all but `## Founder Notes`), and
+    read now (`protected_approval.check`), and
     the path is one the record lists. The approval state is
     `protected_approval.APPROVED`, NO_SECTION, NO_RECORD, CHANGED,
     OLD_FORMAT or INVALID; any state but APPROVED unlocks nothing

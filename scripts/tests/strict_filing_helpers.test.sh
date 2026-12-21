@@ -920,8 +920,8 @@ status "$SCR/ppelse.md" 42
 check "protected-status: an edit outside the section after approval -> changed" $? "rc=$rc out=$out"
 { cat "$SCR/ppgood.md"; printf '\n## Founder Notes\nkeep it small\n'; } > "$SCR/ppnotes.md"
 status "$SCR/ppnotes.md" 42
-[[ $rc -eq 0 && "$first" == "PROTECTED_STATUS:#42:approved" ]]
-check "protected-status: an edit only in Founder Notes keeps the approval" $? "rc=$rc out=$out"
+[[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:changed" ]]
+check "protected-status: an edit only in Founder Notes -> changed" $? "rc=$rc out=$out"
 sed 's/`go.mod`/`go.sum`/' "$SCR/ppgood.md" > "$SCR/ppchg.md"
 status "$SCR/ppchg.md" 42
 [[ $rc -ne 0 && "$first" == "PROTECTED_STATUS:#42:changed" && "$out" == *"PROTECTED_HASH:#42:${H_OTHER}"* ]]

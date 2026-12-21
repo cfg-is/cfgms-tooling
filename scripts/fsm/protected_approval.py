@@ -13,9 +13,8 @@ that issue whose hash equals the body hash (`approval_hash`) of the body
 that the owner start reads now.
 
 The hash
-    The whole body except each `## Founder Notes` section (heading to the
-    next `## ` heading), normalised (`normalise`). Any other edit after the
-    approval voids it. A record without `"format": 2` (the old
+    The whole body, Founder Notes included, normalised (`normalise`). Any
+    edit after the approval voids it. A record without `"format": 2` (the old
     section-only hash) is OLD_FORMAT: it needs a new judgement.
 
 The record
@@ -78,7 +77,6 @@ import stat
 import tempfile
 
 SECTION = "Protected Paths"
-NOTES_SECTION = "Founder Notes"
 #: The record format: 2 is the body hash. A record without it is OLD_FORMAT.
 FORMAT = 2
 RECORD_SUBDIR = (".local", "state", "cfgms", "protected-approvals")
@@ -167,29 +165,12 @@ def section_text(body, pf):
     return pf.extract_section(lf, SECTION)
 
 
-def strip_founder_notes(body, pf):
-    """`body` (line ends LF) without each `## Founder Notes` section: from
-    its heading (`pf.SECTION_RE`, exact name, any case) to the next heading.
-    A decorated heading is not stripped (it stays in the hash)."""
-    heads = list(pf.SECTION_RE.finditer(body))
-    out, pos = [], 0
-    for i, m in enumerate(heads):
-        if m.group(1).strip().lower() != NOTES_SECTION.lower():
-            continue
-        end = heads[i + 1].start() if i + 1 < len(heads) else len(body)
-        out.append(body[pos:m.start()])
-        pos = end
-    out.append(body[pos:])
-    return "".join(out)
-
-
 def approval_hash(body, pf):
-    """sha256 hex of the normalised body without its Founder Notes, or None
-    when the body has no `## Protected Paths` section."""
+    """sha256 hex of the whole normalised body, or None when the body has
+    no `## Protected Paths` section."""
     if section_text(body, pf) is None:
         return None
-    lf = (body or "").replace("\r\n", "\n").replace("\r", "\n")
-    text = normalise(strip_founder_notes(lf, pf))
+    text = normalise(body)
     return hashlib.sha256(text.encode("utf-8", "surrogateescape")).hexdigest()
 
 

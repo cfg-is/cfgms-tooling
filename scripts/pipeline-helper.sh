@@ -129,8 +129,8 @@ Protected-path filing and approval:
                                                  the paths), prints APPROVED:#<n>:<path> per path and writes the
                                                  approval record.
   An owner run's `## Protected Paths` section unlocks nothing unless this host holds an approval
-  record for that issue and repository with the same body hash: the whole body except
-  `## Founder Notes`. Any other edit voids it (~/.local/state/cfgms/protected-approvals/<n>.json,
+  record for that issue and repository with the same whole-body hash. Any edit voids it
+  (~/.local/state/cfgms/protected-approvals/<n>.json,
   mode 600; see EPIC-DESIGN.md section 7). protected-judge and approve-protected write it, and
   both refuse when CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record
   written inside a container does not reach the host.

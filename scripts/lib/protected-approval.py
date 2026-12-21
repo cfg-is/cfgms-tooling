@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Write or show the host's approval record of an issue body with a
 `## Protected Paths` section (fsm/protected_approval.py; EPIC-DESIGN.md
-section 7). The hash covers the whole body except `## Founder Notes`.
+section 7). The hash covers the whole body.
 
 Used by pipeline-helper.sh `approve-protected` and `protected-status`, and
 by `lib/protected-judge.py` (pipeline-helper.sh `protected-judge`), which

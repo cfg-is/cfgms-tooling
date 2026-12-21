@@ -743,11 +743,11 @@ the two writers below make an approval:
   the file and the line and says that workflow changes other than pins
   are built in an interactive session.
 - The hash: `protected_approval.approval_hash`, of the whole body (the
-  judge reads the whole body too). Line ends are made LF, each
-  `## Founder Notes` section (exact heading, to the next `## ` heading) is
-  removed, the rest is normalised once (`normalise`: trailing whitespace of
-  each line removed, leading and trailing blank lines removed) and hashed
-  with SHA-256. Any edit outside Founder Notes changes the hash. A body
+  judge reads the whole body too), Founder Notes included: an owner reads
+  them as the founder's words. The body is normalised once (`normalise`:
+  CRLF and CR to LF, trailing whitespace of each line removed, leading and
+  trailing blank lines removed) and hashed with SHA-256. Any edit changes
+  the hash. A body
   with no `## Protected Paths` section has no hash.
 - The writers. Both go through `lib/protected-approval.py write <repo> <n>
   <body_file> <sha256>`, which needs the hash argument and refuses when

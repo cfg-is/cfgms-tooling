@@ -9,8 +9,8 @@ Tests: the host's approval record of a `## Protected Paths` section
     unlocks nothing (fails closed);
   * a record with the hash of the section read now: the section unlocks its
     paths, and only the paths the record lists;
-  * CRLF line ends, trailing spaces and an edit inside `## Founder Notes`
-    keep the approval; any other edit of the body does not; an old
+  * CRLF line ends and trailing spaces keep the approval; any edit of the
+    body, Founder Notes included, does not; an old
     section-hash record needs a new judgement;
   * the owner follow-up marker still wins over a record;
   * Files In Scope still unlocks the root dependency manifests without a
@@ -108,23 +108,20 @@ class TestReader(Base):
                        BODY + "\n## Notes\nmore text\n",
                        BODY.replace("Change the owner rules.", "Change every rule."),
                        BODY.replace("- `src/a.go`\n", "- `src/b.go`\n"),
-                       BODY + "\n## Founder Notes (copy)\nnot the notes section\n"):
+                       BODY + "\n## Founder Notes\nnot in the approved body\n"):
             with self.subTest(edited=repr(edited[-60:])):
                 self.assertEqual(self.allow(edited)[:2], (["go.mod"], PA.CHANGED))
 
-    def test_an_edit_inside_founder_notes_keeps_the_approval(self):
+    def test_an_edit_only_in_founder_notes_unlocks_nothing(self):
+        """An owner reads Founder Notes as the founder's words."""
         noted = BODY.replace("## Protected Paths", "## Founder Notes\nkeep it small\n\n## Protected Paths")
         self.approve(body=noted)
-        for same in (noted.replace("keep it small", "keep it small; ship today"),
-                     noted.replace("## Founder Notes\nkeep it small\n\n", ""),
-                     noted.replace("## Founder Notes", "## founder notes"),
-                     noted + "\n## Founder Notes\na second note\n"):
-            with self.subTest(same=repr(same[:90])):
-                self.assertEqual(self.allow(same)[1], PA.APPROVED)
-        # an edit of the next section is still an edit
-        self.assertEqual(self.allow(noted.replace("Makefile", "Makefile2"))[1], PA.CHANGED)
-        self.assertEqual(self.allow(noted.replace("Change the owner", "Change all the owner"))[1],
-                         PA.CHANGED)
+        self.assertEqual(self.allow(noted)[1], PA.APPROVED)
+        for edited in (noted.replace("keep it small", "keep it small; also change CI"),
+                       noted.replace("## Founder Notes\nkeep it small\n\n", ""),
+                       noted + "\n## Founder Notes\na second note\n"):
+            with self.subTest(edited=repr(edited[:90])):
+                self.assertEqual(self.allow(edited)[:2], (["go.mod"], PA.CHANGED))
 
     def test_crlf_and_lf_bodies_have_the_same_hash(self):
         for other in (BODY.replace("\n", "\r\n"), BODY.replace("\n", "\r")):
