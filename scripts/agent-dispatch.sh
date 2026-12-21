@@ -4613,6 +4613,9 @@ PYEOF
       --json state,headRefName,headRefOid,body,labels,headRepositoryOwner,author,mergeStateStatus,isDraft 2>/dev/null) || {
       _emit_review_refused "$pr_num" "pr_not_found"
     }
+    # The credential gate is cheap and starts nothing: it stays first. The
+    # image gate (a possible rebuild) comes after the deferral below.
+    gate_credentials_for_launch
     # Trusted gate sources (Issue #5386). The merge gate must run a copy the PR
     # cannot change, so the review container gets the harness checkout's
     # scripts and agent definition read-only under TRUSTED_ROOT, plus the
@@ -4986,7 +4989,7 @@ for i in items:
     # PR that cannot be reviewed keeps its own line (a conflicted PR runs no
     # workflow: its checks are missing for good). An open PR of this repo whose
     # required contexts have not all reported on its head then gets no review
-    # yet: no credential gate, image rebuild, lease or container. A failed
+    # yet: no image rebuild, lease or container. A failed
     # context or a read error does not defer. --force skips it. Exit 0: the
     # call did not fail, the next cycle asks again.
     if [[ "$review_force" != "true" \
@@ -5001,7 +5004,6 @@ for i in items:
         fi
       fi
     fi
-    gate_credentials_for_launch
     gate_image_staleness_for_launch
 
     # Resource admission gate before claiming the lease / cloning. This
