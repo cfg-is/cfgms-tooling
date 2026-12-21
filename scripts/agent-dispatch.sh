@@ -2464,12 +2464,9 @@ _image_build_inputs_label() {
 # already knows, and a plain `docker build` with no args has no way to learn
 # what `@stable` resolved to inside the layer.
 #
-# Falls back to the literal string "stable" if the registry can't be
-# resolved from this host -- the build must not fail just because this host
-# (not the build's own network) can't reach npm; passing "stable" through
-# unchanged lets the Dockerfile's own `@stable` install path (used by a bare
-# `docker build` too) resolve it the normal way, and the label will truthfully
-# read "stable" rather than claim a version this shell never actually verified.
+# With no minimum, an unresolved registry gives the literal "stable": the build
+# must not fail because this host cannot reach npm, and the Dockerfile resolves
+# `@stable` itself. The label then truthfully reads "stable".
 #
 # Never older than CFGMS_CLAUDE_CODE_MIN (set it empty for no minimum): an older
 # `stable` or an unresolved registry gives the minimum. 2.1.354 is the first
