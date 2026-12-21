@@ -29,6 +29,8 @@ class GateTest(unittest.TestCase):
         agents.mkdir(parents=True)
         (agents / "judge.md").write_text("---\nname: judge\nmodel: opus\n---\nbody\n")
         (agents / "pr-reviewer.md").write_text("---\nname: pr-reviewer\nmodel: sonnet\n---\n")
+        (agents / "developer.md").write_text('---\nname: developer\nmodel: "Opus"\n---\n')
+        (agents / "custom-opus.md").write_text("---\nname: custom-opus\nmodel: opus  # pinned\n---\n")
         (agents / "free.md").write_text("---\nname: free\n---\nmodel: opus\n")
         cls.project = str(root)
         cls.transcript = root / "session.jsonl"
@@ -161,8 +163,28 @@ class GateTest(unittest.TestCase):
 
     def test_pinned_agent_with_explicit_opus_is_gated(self):
         self.assertEqual(self.call("opus", st="pr-reviewer").returncode, 2)
-        self.assertEqual(self.call("opus", st="judge").returncode, 2)
         self.assertEqual(self.call("opus", st="pr-reviewer", prompt=CLASS).returncode, 0)
+
+    def test_explicit_opus_on_opus_pinned_agent_passes_without_reason(self):
+        for st in ("judge", "developer", "custom-opus"):  # read from the definition, quoted or not
+            self.assertEqual(self.call("opus", st=st, sub="").returncode, 0, st)
+            self.assertEqual(self.call("claude-opus-5-5", st=st).returncode, 0, st)
+
+    def test_opus_pin_does_not_open_other_agents(self):
+        self.assertEqual(self.call("opus", st="pr-reviewer").returncode, 2)
+        self.assertEqual(self.call("opus", st="free").returncode, 2)
+        self.assertEqual(self.call("opus", st="general-purpose").returncode, 2)
+
+    def test_unreadable_definition_allows(self):
+        d = Path(self.project) / ".claude" / "agents" / "locked.md"
+        d.write_text("---\nmodel: sonnet\n---\n")
+        d.chmod(0)
+        try:
+            if os.access(d, os.R_OK):
+                self.skipTest("running as a user that ignores file modes")  # justified: root
+            self.assertEqual(self.call("opus", st="locked").returncode, 0)
+        finally:
+            d.chmod(0o644)
 
     def test_agent_without_pin_is_gated(self):
         self.assertEqual(self.call("opus", st="free").returncode, 2)

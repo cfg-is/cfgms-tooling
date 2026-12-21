@@ -33,21 +33,28 @@ FORM = (
 )
 
 
-def pins_model(project_dir: str, subagent_type: object) -> bool:
+def pins_model(project_dir: str, subagent_type: object) -> str | None:
+    """The `model:` an agent definition pins, lower case; "?" if it cannot be read."""
     if not isinstance(subagent_type, str) or not re.fullmatch(r"[A-Za-z0-9_-]+", subagent_type):
-        return False
+        return None
     path = Path(project_dir) / ".claude" / "agents" / f"{subagent_type}.md"
     if not path.is_file():
-        return False
+        return None
+    try:
+        lines = path.read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return "?"
     fences = 0
-    for line in path.read_text(encoding="utf-8", errors="replace").splitlines():
+    for line in lines:
         if line.strip() == "---":
             fences += 1
             if fences == 2:
-                return False
-        elif fences == 1 and re.match(r"model:[ \t]*[^ \t#]", line):
-            return True
-    return False
+                return None
+        elif fences == 1:
+            m = re.match(r"model:[ \t]*([^ \t#]+)", line)
+            if m:
+                return m.group(1).strip("\"'").lower()
+    return None
 
 
 _FINISHED = re.compile(rb'<task-id>([^<]+)</task-id>|<agent-message from="([^"]+)"')
@@ -119,14 +126,15 @@ def decide(payload: object, env: dict[str, str]) -> str | None:
         return None
     model = (model or "").strip().lower()
     project = env.get("CLAUDE_PROJECT_DIR") or str(Path(__file__).resolve().parents[3])
-    pinned = st not in ("", None, "general-purpose") and pins_model(project, st)
+    pin = pins_model(project, st) if st not in ("", None, "general-purpose") else None
+    pinned = pin is not None
     if model in ("", "inherit"):
         sub = env.get("CLAUDE_CODE_SUBAGENT_MODEL", "").lower()
         if pinned or "sonnet" in sub or "haiku" in sub:
             return None
         return "BLOCKED: helpers run on Sonnet. Pass model: sonnet on this Agent call."
-    if "opus" not in model:
-        return None
+    if "opus" not in model or pin == "?" or (pin and "opus" in pin):
+        return None  # not Opus, or Opus asked of an agent that already runs on Opus
     reason = parse_reason(ti.get("prompt"))
     if reason is None:
         return f"BLOCKED: helpers run on Sonnet. For Opus add one line to the brief: {FORM}. Or pass model: sonnet."
