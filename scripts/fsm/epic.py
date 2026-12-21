@@ -85,6 +85,7 @@ import submit                        # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
 import wake                          # noqa: E402
+import warm                          # noqa: E402
 import workflow_pins                 # noqa: E402
 import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
@@ -574,6 +575,13 @@ class EpicSupervisor(sup.Supervisor):
         self._pending_clone = None  # a clone kept across lock-busy tries
         self._noted = set()
         self._stop = threading.Event()
+        self.warm = warm.Warmer(run, self.svc.docker, self.name, self.transcript, self.log,
+                                 stopped=self._stop)
+
+    def transcript(self):
+        """The host path of the owner session's transcript, or None."""
+        sdir, sid = self.x.get("session_dir"), self.olog.session_id
+        return Path(sdir) / "-workspace" / f"{sid}.jsonl" if sdir and sid else None
 
     # --- phase records ------------------------------------------------------------
     def _phase(self, event, to, reason=""):
@@ -2395,8 +2403,18 @@ class EpicSupervisor(sup.Supervisor):
         owner_session.write_turn_file(self.run.context_dir, turn, text)
         job = {"turn": turn, "kind": kind, "result": None, "submits": 0}
         timeout = self.turn_timeout()
+        states = self.facts().states
+        merged = sum(s == S.MERGED for s in states)
 
         def work():
+            # a keep-alive that runs now ends first (seconds; never two calls
+            # on the session at once), then a compact when one is due
+            self.warm.join()
+            if kind != O.START:
+                try:
+                    self.warm.compact_if_due(merged, states)
+                except Exception as exc:      # never stops the turn
+                    self.log(f"owner compact: skipped ({type(exc).__name__})")
             # "busy": an earlier process of this turn still holds the turn
             # lock (after a supervisor restart). Wait for it, but not longer
             # than one turn may take: a process the owner left behind can hold
@@ -2435,6 +2453,7 @@ class EpicSupervisor(sup.Supervisor):
         self.olog.end_turn(ok=res["ok"], progress=t["submits"] > 0, exit_code=res["exit_code"],
                            timed_out=res["timed_out"], seconds=res["duration_seconds"],
                            login_failed=login_failed)
+        self.warm.turn_ended()
         if login_failed:
             self.run.append("note", state="owner_turn", error=LOGIN_FAILED_TEXT)
             self.log(f"owner turn {t['turn']}: {LOGIN_FAILED_TEXT}")
@@ -2685,6 +2704,8 @@ class EpicSupervisor(sup.Supervisor):
                         self.run.append("note", error=f"{type(exc).__name__}: {str(exc)[:800]}",
                                         state="owner_container")
                         return T.FAILED, "owner_container"
+                elif step.step == O.WAIT:
+                    self.warm.tick()
             time.sleep(TICK_SECS)
 
     def shutdown(self):
@@ -2707,6 +2728,7 @@ class EpicSupervisor(sup.Supervisor):
             self.run.append("note", warning=f"owner container not removed: {type(exc).__name__}")
         if self._turn is not None:
             self._turn["thread"].join(30)
+        self.warm.join(30)
 
     # --- terminal handlers ----------------------------------------------------------------------
     def _keep_claim(self, name):
