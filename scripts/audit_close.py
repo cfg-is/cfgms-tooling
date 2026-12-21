@@ -90,9 +90,15 @@ gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES, checked
 by `pipeline-helper.sh secret-check`; the gap text goes into a public
 comment) | gaps_secret_check_failed (the check did not run) | autonomous (CFGMS_AUTONOMOUS set, not
 empty/0/false/no) and the run refusals above (exit 3).
+COMPLETE is refused while a held question of the epic is open (canon
+2026-12-09-an-epic-closes-only-when-each-held-question-is-settled; open_held):
+settled only when a canon decision, or a `Settled held question:` line of an
+epic body written only by Reeve's App (body_settles), names its file;
+:<N>:held_open (<file>, ...) | :<N>:held_unknown:<why> (exit 3).
 
 Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
-AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR.
+AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR, AUDIT_CLOSE_MEMORY_DIR,
+AUDIT_CLOSE_CANON_DIR.
 """
 import json
 import os
@@ -134,6 +140,13 @@ RETRY_AFTER_RE = re.compile(r"retry-after:?\s*(\d+)", re.I)
 # The credential-shape check of pipeline-helper.sh (secret-check), used, not
 # copied: always the helper beside this file, never a test stand-in.
 SECRET_CHECK_HELPER = HERE / "pipeline-helper.sh"
+HELD_MAX = 64 * 1024
+DECISION_MAX = 256 * 1024
+SETTLED_PREFIX = "Settled held question:"
+BODY_EDITS_QUERY = ("query($owner: String!, $name: String!, $n: Int!) { repository(owner: $owner, "
+                    "name: $name) { issue(number: $n) { body author { __typename login } "
+                    "userContentEdits(first: 100) { totalCount nodes { editor { __typename login } diff } } "
+                    "} } }")
 
 EXIT_USAGE, EXIT_REFUSED, EXIT_FAILED, EXIT_RATE = 2, 3, 1, 75
 
@@ -414,6 +427,179 @@ def post_comment(repo, n, body, step):
 
 # --- main -----------------------------------------------------------------
 
+def _read_text(path, cap, strict=False):
+    """Text of a regular file (no link), at most `cap` bytes; None when it is
+    not one or (strict) not UTF-8."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        data = os.read(fd, cap)
+    finally:
+        os.close(fd)
+    try:
+        return data.decode("utf-8", errors="strict" if strict else "replace")
+    except UnicodeDecodeError:
+        return None
+
+
+def _front_matter(text):
+    """{key: value} of the front matter (BOM and a trailing ` # comment`
+    dropped), or None when there is none."""
+    lines = (text or "").lstrip("\ufeff").split("\n")
+    if lines[0].strip() != "---":
+        return None
+    fm = {}
+    for line in lines[1:]:
+        if line.strip() == "---":
+            return fm
+        k, sep, v = line.partition(":")
+        if sep:
+            fm[k.strip()] = re.sub(r"\s+#.*$", "", v.strip()).strip().strip("'\"")
+    return None
+
+
+HELD_NAME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-([0-9]+)-")
+
+
+def _held_meta(name, path):
+    """(epics, outcome) of a held file. `epics` is the set of epic numbers the
+    file is unknown for (outcome None), the set of its one epic with its
+    outcome, or None when no epic can be read (unknown for every epic). The
+    front matter `epic:` and the judge's name form `<date>-<epic>-` must agree
+    when both are readable; if they differ the file is unknown for both."""
+    fm = _front_matter(_read_text(path, HELD_MAX, strict=True)) or {}
+    e_fm = fm.get("epic", "")
+    e_fm = int(e_fm) if re.fullmatch(r"[0-9]+", e_fm) else None
+    m = HELD_NAME_RE.match(name)
+    e_name = int(m.group(1)) if m else None
+    epics = {e for e in (e_fm, e_name) if e is not None}
+    if not epics:
+        return None, None
+    outcome = fm.get("outcome", "").lower()
+    if len(epics) == 1 and e_fm is not None and outcome in ("held", "decided", "sent-back"):
+        return epics, outcome
+    return epics, None
+
+
+def _names(text, name):
+    """True when `name` is a whole token of `text` (not part of a longer name)."""
+    return re.search(r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_~-]|\.[A-Za-z0-9])" % re.escape(name),
+                     text) is not None
+
+
+def open_held(n, memory, canon):
+    """(open held file names, None) or (None, why). A held file is
+    <memory>/held/*.md with `epic: n` and `outcome: held`; any held/*.md that
+    cannot be read or parsed makes the answer unknown for the epic it names (by
+    front matter or by the name form <date>-<epic>-; for every epic when it
+    names none, for both when they differ). It is settled when a
+    canon decisions/*.md names its file name."""
+    held_dir = os.path.join(memory or "", "held")
+    dec_dir = os.path.join(canon or "", "decisions")
+    if not memory or not os.path.isdir(held_dir):
+        return None, "no_memory_dir"
+    if not canon or not os.path.isdir(dec_dir):
+        return None, "no_canon_dir"
+    try:
+        held_names = sorted(os.listdir(held_dir))
+        dec_names = sorted(os.listdir(dec_dir))
+    except OSError:
+        return None, "unreadable"
+    found = []
+    for name in held_names:
+        if not name.endswith(".md"):
+            continue
+        epics, outcome = _held_meta(name, os.path.join(held_dir, name))
+        if epics is None or (outcome is None and n in epics):
+            return None, "unparsable (%s)" % re.sub(r"[^A-Za-z0-9._-]", "?", name)
+        if outcome == "held" and n in epics:
+            found.append(name)
+    if not found:
+        return [], None
+    canon_text = "\n".join(_read_text(os.path.join(dec_dir, d), DECISION_MAX) or ""
+                           for d in dec_names if d.endswith(".md"))
+    return [name for name in found if not _names(canon_text, name)], None
+
+
+def _settled_lines(body):
+    return [ln for ln in body.splitlines() if ln.startswith(SETTLED_PREFIX)]
+
+
+def reeve_added_lines(issue, rest_body, is_reeve):
+    """The `Settled held question:` lines of the body that Reeve's App added.
+    A line counts when the version before a Reeve edit lacks it, that edit's
+    body (the `diff` field, the body after the edit) has it, and every later
+    version, up to the current body, has it byte for byte. The version before
+    the oldest edit is not readable, so the oldest edit counts only when
+    Reeve's App also wrote the original. An incomplete or unreadable edit
+    history, or a REST body that differs from the GraphQL one: none."""
+    edits = issue["userContentEdits"]
+    nodes = edits["nodes"]
+    body = issue.get("body")
+    if (not isinstance(nodes, list) or not isinstance(body, str) or body != (rest_body or "")
+            or not isinstance(edits.get("totalCount"), int) or edits["totalCount"] > len(nodes)):
+        return set()
+    # the API lists the newest edit first
+    versions = []  # (editor is Reeve, set of lines)
+    for e in reversed(nodes):
+        if not isinstance(e, dict) or not isinstance(e.get("diff"), str):
+            return set()
+        versions.append((is_reeve(e.get("editor")), set(_settled_lines(e["diff"]))))
+    if versions and nodes[0].get("diff") != body:
+        return set()  # the newest edit is not the current body
+    original_reeve = is_reeve(issue.get("author"))
+    out = set()
+    for line in _settled_lines(body):
+        first = next((i for i, (_, ls) in enumerate(versions) if line in ls), None)
+        if first is None:
+            ok = original_reeve and not versions
+        elif first == 0:
+            ok = versions[0][0] and original_reeve
+        else:
+            ok = versions[first][0]
+        if ok and first is not None and not all(line in ls for _, ls in versions[first:]):
+            ok = False
+        if ok:
+            out.add(line)
+    return out
+
+
+def body_settles(repo, n, names, rest_body=None):
+    """The `names` that a line starting `Settled held question:` of epic n's
+    body names, counting only the lines Reeve's App added
+    (reeve_added_lines). Any read or check that fails: none."""
+    owner, _, name = repo.partition("/")
+    try:
+        import adr_publish  # noqa: E402
+        if rest_body is None:
+            rest_body = gh_json(["repos/%s/issues/%d" % (repo, n)], "issue_read").get("body")
+        issue = gh_json(["graphql", "-f", "query=%s" % BODY_EDITS_QUERY, "-F", "owner=%s" % owner,
+                         "-F", "name=%s" % name, "-F", "n=%d" % n],
+                        "body_edits")["data"]["repository"]["issue"]
+        lines = [ln[len(SETTLED_PREFIX):]
+                 for ln in reeve_added_lines(issue, rest_body, adr_publish._is_reeve)]
+    except Exception:  # noqa: BLE001 -- any failure leaves the question open
+        return set()
+    return {x for x in names if any(_names(ln, x) for ln in lines)}
+
+
+def held_gate(n, repo):
+    """Refuse (change nothing) while a held question of epic n is open."""
+    names, why = open_held(n, os.environ.get("AUDIT_CLOSE_MEMORY_DIR"),
+                           os.environ.get("AUDIT_CLOSE_CANON_DIR"))
+    if why:
+        refuse(n, "held_unknown:%s" % why)
+    if names:
+        settled = body_settles(repo, n, names)
+        names = [x for x in names if x not in settled]
+    if names:
+        refuse(n, "held_open (%s)" % ", ".join(re.sub(r"[^A-Za-z0-9._-]", "?", x) for x in names))
+
+
 def autonomous():
     v = (os.environ.get("CFGMS_AUTONOMOUS") or "").strip().lower()
     return v not in ("", "0", "false", "no")
@@ -547,6 +733,8 @@ def main(argv):
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
     repo = os.environ.get("AUDIT_CLOSE_REPO") or "cfg-is/cfgms"
+    if verdict == "COMPLETE":
+        held_gate(n, repo)
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]
     run_row = find_run(n, helper, expect)

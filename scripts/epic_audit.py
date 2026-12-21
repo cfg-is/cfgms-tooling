@@ -4,7 +4,7 @@ epic_audit.py: what the epic audit reads, the diff it checks, and the gate of
 its fix run (canon decisions/2026-12-20-pipeline-speed-plan.md, item 2).
 
   po-act.sh audit-context <N>
-      epic_audit.py context <N> --memory <dir> --repo-dir <dir> --out <file>
+      epic_audit.py context <N> --memory <dir> --canon <dir> --repo-dir <dir> --out <file>
   po-act.sh audit-diff <sha>
       epic_audit.py diff <sha> --repo-dir <dir>
   po-act.sh dispatch --epic <N> --audit-fix <run id> --audit-base <sha>
@@ -28,6 +28,8 @@ origin/main.
     that passed its gates) and its `owner-done.md` (fsm/epic.py fin_report);
   - the judge verdicts: regular files <memory>/areas/<area>/epics/<N>/
     verdicts/*.md, no link followed, at most VERDICTS_MAX;
+  - the open held questions of the epic (audit_close.open_held and
+    body_settles): any one means INCOMPLETE;
   - the previous audit: the newest counted marker (verdict, scope, base,
     mode) and its gap lines;
   - the mode. `incremental` (since = the previous marker's base) only when
@@ -40,7 +42,7 @@ origin/main.
       changed since the base is in the epic's `## Files In Scope`);
     and the files changed since the base (incremental only).
 Each text is fenced with a nonce new for each call. Last line:
-  AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason|->
+  AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason|->:held=<n|unknown>
 AUDIT_CONTEXT_FAILED:<N>:<comments_read|issue_read|poster> (exit 1).
 
 diff: the files changed from <sha> to origin/main, one per line, then
@@ -318,12 +320,16 @@ def audit_mode(found, repo_dir, scope_pats):
     return "incremental", None, base, changed
 
 
+def body_of(issue):
+    return str(issue.get("body") or "") if isinstance(issue, dict) else ""
+
+
 def cmd_context(argv):
-    if (len(argv) != 7 or not NUM_RE.fullmatch(argv[0]) or argv[1] != "--memory"
-            or argv[3] != "--repo-dir" or argv[5] != "--out"):
+    if (len(argv) != 9 or not NUM_RE.fullmatch(argv[0]) or argv[1] != "--memory"
+            or argv[3] != "--canon" or argv[5] != "--repo-dir" or argv[7] != "--out"):
         print("AUDIT_CONTEXT_REFUSED:usage")
         return EXIT_USAGE
-    n, memory, repo_dir, out = int(argv[0]), argv[2], argv[4], Path(argv[6])
+    n, memory, canon, repo_dir, out = int(argv[0]), argv[2], argv[4], argv[6], Path(argv[8])
     repo = os.environ.get("AUDIT_CLOSE_REPO") or "cfg-is/cfgms"
     try:
         login = poster_login()
@@ -346,6 +352,10 @@ def cmd_context(argv):
     if last and last.get("path"):
         done = read_nofollow(Path(last["path"]) / "owner-done.md", DONE_MAX)
     verdicts = verdict_files(memory, n)
+    held, held_why = audit_close.open_held(n, memory, canon)
+    if held:
+        settled = audit_close.body_settles(repo, n, held, body_of(issue))
+        held = [h for h in held if h not in settled]
     found = markers(comments, login)
     prev = found[-1] if found else None
     body = str(issue.get("body") or "") if isinstance(issue, dict) else ""
@@ -376,7 +386,16 @@ def cmd_context(argv):
             a.get("mode", "full")))
     else:
         parts.append("- previous audit: none\n")
-    parts.append("- judge verdicts: %d\n\n" % len(verdicts))
+    parts.append("- judge verdicts: %d\n" % len(verdicts))
+    parts.append("- open held questions: %s\n\n" % (len(held) if held_why is None else
+                                                    "unknown (%s)" % held_why))
+    parts.append("## Open held questions (any one, or unknown, means INCOMPLETE)\n\n")
+    if held_why is not None:
+        parts.append("unknown: %s\n\n" % held_why)
+    else:
+        parts.append("".join("- held/%s\n" % re.sub(r"[^A-Za-z0-9._-]", "?", h) for h in held)
+                     or "none\n")
+        parts.append("\n")
     parts.append("## done.md of the last owner run (the owner's claim)\n\n")
     parts.append(fence(nonce, "done.md", done) if done is not None else "none\n")
     parts.append("\n## Judge verdict files (claims in a folder the owner can write)\n\n")
@@ -412,9 +431,10 @@ def cmd_context(argv):
         except (OSError, ValueError):
             print("AUDIT_CONTEXT_FAILED:%d:record" % n)
             return EXIT_FAILED
-    print("AUDIT_CONTEXT:%d:%s:run=%s:since=%s:prev=%s:verdicts=%d:done=%s:mode=%s:why=%s" % (
+    print("AUDIT_CONTEXT:%d:%s:run=%s:since=%s:prev=%s:verdicts=%d:done=%s:mode=%s:why=%s:held=%s" % (
         n, out, run_id, since or "none", prev["run"] if prev else "none", len(verdicts),
-        "yes" if done is not None else "no", mode, why or "-"))
+        "yes" if done is not None else "no", mode, why or "-",
+        len(held) if held_why is None else "unknown"))
     return 0
 
 
