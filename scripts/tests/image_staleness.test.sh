@@ -797,6 +797,36 @@ else
   bad "T14: a failed lookup yields an empty hash, not the revision string" "got '${no_tree_hash}'"
 fi
 
+# ---------------------------------------------------------------------------
+# T15: a rebuild keeps only the newest backup tag; plain rmi, in-use kept.
+# ---------------------------------------------------------------------------
+printf '\n== T15: backup tags trimmed to the newest ==\n'
+t15_docker() {
+  printf '%s\n' "$*" >> "$DOCKER_CALL_LOG"
+  case "$1" in
+    images) printf '%s\n' latest backup-20261219162845 backup-20261212103134 backup-20261217155903 backup-bad other ;;
+    rmi) [[ "$2" == "cfg-agent:backup-20261212103134" ]] && { echo "Error: image used by container abc"; return 2; }; return 0 ;;
+    *) return 0 ;;
+  esac
+}
+: > "$DOCKER_CALL_LOG"
+t15_rc=0
+t15_err=$( (docker() { t15_docker "$@"; }; _image_backup_trim) 2>&1 >/dev/null ) || t15_rc=$?
+t15_log="$(cat "$DOCKER_CALL_LOG")"
+check_eq "T15: trim returns 0 when an rmi is refused" "$t15_rc" "0"
+check_contains "T15: older backup removed" "$t15_log" "rmi cfg-agent:backup-20261217155903"
+check_contains "T15: oldest backup removal tried" "$t15_log" "rmi cfg-agent:backup-20261212103134"
+check_not_contains "T15: newest backup kept" "$t15_log" "rmi cfg-agent:backup-20261219162845"
+check_not_contains "T15: latest never removed" "$t15_log" "rmi cfg-agent:latest"
+check_not_contains "T15: non-backup tags untouched" "$t15_log" "backup-bad"
+check_not_contains "T15: never --force" "$(grep "^rmi" "$DOCKER_CALL_LOG")" " -f"
+check_not_contains "T15: never --force (long)" "$(grep "^rmi" "$DOCKER_CALL_LOG")" "--force"
+check_contains "T15: refused rmi is logged" "$t15_err" "BACKUP_KEPT:cfg-agent:backup-20261212103134:Error: image used by container"
+: > "$DOCKER_CALL_LOG"
+t15_out=$( (docker() { t15_docker "$@"; }; FAKE_IMAGE_LABEL=old CFGMS_TEST_IMAGE_REBUILD_CMD="exit 0" _image_rebuild__body "$CHECKOUT_HASH") 2>/dev/null ) || true
+check_contains "T15: rebuild still succeeds" "$t15_out" "REBUILD_OK"
+check_contains "T15: rebuild trims backups" "$(cat "$DOCKER_CALL_LOG")" "rmi cfg-agent:backup-20261217155903"
+
 echo ""
 echo "-----------------------------------------"
 printf 'PASS: %d checks\n' "$ran"
