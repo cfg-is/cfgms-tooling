@@ -80,8 +80,10 @@ The context fetches origin main first (`git fetch origin
 +refs/heads/main:refs/remotes/origin/main`); a failed fetch means a full
 audit. With AUDIT_CONTEXT_DIR set it records {run, mode, since} in
 <AUDIT_CONTEXT_DIR>/epic-<N>.json (the old record is removed first) with the
-mode and `base` (origin/main as fetched); audit_close.py takes the mode and the
-base from that record, so orc passes neither.
+mode and `base` (origin/main as fetched); audit_close.py takes the base from that
+record and checks `--mode` against it. A COMPLETE needs the record of exactly its
+audit (`--run manual-<UTC>` for a founder-asked one), at most 24 hours old, used
+once.
 
 Environment: AUDIT_CLOSE_REPO, AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR,
 AUDIT_FIX_DIR, CFGMS_AUDIT_POSTER.
@@ -325,6 +327,9 @@ def body_of(issue):
 
 
 def cmd_context(argv):
+    manual = None
+    if len(argv) == 11 and argv[9] == "--run" and audit_close.MANUAL_RUN_RE.match(argv[10]):
+        manual, argv = argv[10], argv[:9]
     if (len(argv) != 9 or not NUM_RE.fullmatch(argv[0]) or argv[1] != "--memory"
             or argv[3] != "--canon" or argv[5] != "--repo-dir" or argv[7] != "--out"):
         print("AUDIT_CONTEXT_REFUSED:usage")
@@ -347,7 +352,9 @@ def cmd_context(argv):
         print("AUDIT_CONTEXT_FAILED:%d:comments_read" % n)
         return EXIT_FAILED
     runs, last = owner_runs(n)
-    run_id = (last or {}).get("run_id") or "none"
+    # the record is for exactly the audit that audit-close closes out: the last
+    # owner run, or the manual id of an audit the founder asked for
+    run_id = manual or (last or {}).get("run_id") or "none"
     done = None
     if last and last.get("path"):
         done = read_nofollow(Path(last["path"]) / "owner-done.md", DONE_MAX)

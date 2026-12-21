@@ -247,7 +247,7 @@
 #                                   (neither a canon decision nor a Reeve-written epic body line
 #                                   `Settled held question: <file>` names its held/ file):
 #                                   AUDIT_CLOSE_REFUSED:<N>:held_open.
-#   audit-context <N>               What the epic audit reads (epic_audit.py context): the last owner
+#   audit-context <N> [--run manual-<UTC>]  What the epic audit reads (epic_audit.py context): the last owner
 #                                   run's owner-done.md, the judge verdicts of the epic in the notes
 #                                   folder, the previous audit marker (verdict, scope, base) and its
 #                                   gaps, fenced with a nonce, written to
@@ -3429,7 +3429,7 @@ except OSError as e:
 
   audit-context)
     # Usage: po-act.sh audit-context <N> (epic_audit.py context; read-only)
-    if [[ "$#" -ne 1 || ! "$1" =~ ^[1-9][0-9]*$ ]]; then
+    if [[ ( "$#" -ne 1 && ! ( "$#" -eq 3 && "$2" == "--run" && "$3" =~ ^manual-[0-9]{8}T[0-9]{4}Z?$ ) ) || ! "$1" =~ ^[1-9][0-9]*$ ]]; then
       echo "AUDIT_CONTEXT_REFUSED:usage"
       exit 2
     fi
@@ -3437,7 +3437,7 @@ except OSError as e:
     AUDIT_CLOSE_REPO="$REPO" CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" \
       AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
       python3 "$(dirname "$0")/epic_audit.py" context "$1" --memory "$notes_dir" \
-      --canon "$(_host_clone_dir canon)" --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md"
+      --canon "$(_host_clone_dir canon)" --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md" ${3:+--run "$3"}
     ;;
 
   audit-diff)

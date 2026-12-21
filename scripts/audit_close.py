@@ -49,11 +49,21 @@ record epic_audit.py context wrote for this run (<dir>/epic-<N>.json); no
 record, or one for another run, means full. A --mode that disagrees is
 refused (`mode_mismatch:<recorded>`); without --mode the recorded one is used.
 
-COMPLETE closes only after a `full` audit, or the `light` audit of a fix
-issue with one merged slice (epic_audit.py context decides): a repeat
-(`incremental`) audit that finds COMPLETE is refused
+A COMPLETE needs (checked before anything is written; a replay of a recorded
+COMPLETE needs none): --mode (the workflow's mode; refused when it differs from
+the record); a record of exactly this audit (this run id, a manual id too), at
+most 24 hours old (`complete_needs_context:no_record|other_run|stale`); a
+`full` audit, or the `light` audit of a fix issue with one merged slice
+(epic_audit.py context decides): a repeat (`incremental`) audit is refused
 (`complete_needs_full_audit`) and leaves <dir>/epic-<N>-full.json, so the next
-audit-context makes a full audit. Any recorded full or light audit removes it.
+audit-context makes a full audit; a known base (`complete_needs_base`: the
+fetch failed); and origin/main at close time: the base must be on it, and no
+commit since may touch a path of the epic's `## Files In Scope`
+(`complete_head_moved`; unrelated PRs landing do not stop a close; an epic
+with no Files In Scope cannot be attributed and closes; `complete_head_unknown`
+when git cannot say). A record serves one close-out and is removed after it. An
+INCOMPLETE without a base is recorded without one. A full or light audit
+recorded removes the note.
 --closeout-file (COMPLETE): the closeout comment, checked like the gaps file
 and posted before the epic is closed. --expect-run manual-<yyyymmddThhmm>: an
 audit that the founder asked for; it needs no ended run (a live run or lease
@@ -119,6 +129,7 @@ Environment (po-act.sh sets these): AUDIT_CLOSE_REPO, AUDIT_CLOSE_PROJECT_QUEUE,
 AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR, AUDIT_CLOSE_MEMORY_DIR,
 AUDIT_CLOSE_CANON_DIR.
 """
+import fnmatch
 import json
 import os
 import re
@@ -153,6 +164,8 @@ SCOPES = ("in", "out")
 MODES = ("full", "incremental", "light")
 # The run id of an audit that the founder asked for (orc.md "Epic audit").
 MANUAL_RUN_RE = re.compile(r"^manual-[0-9]{8}T[0-9]{4}Z?$")
+# A context record older than this is not the audit being closed out.
+RECORD_MAX_AGE_SECS = 24 * 3600
 FULL_MARKER_RE = re.compile(
     r"<!-- cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)((?: [a-z]+=[A-Za-z0-9._-]+)*) -->")
 ATTR_RE = re.compile(r" ([a-z]+)=([A-Za-z0-9._-]+)")
@@ -665,18 +678,25 @@ def newest_marker(bodies, run_id):
     return newest
 
 
-def context_mode(n, run_id, mode):
-    """(mode, base): the mode and the origin commit that audit-context
-    recorded for `run_id` (for a manual run id, the epic's record). Without
-    a record the mode is full and there is no base."""
+def record_path(n):
     d = os.environ.get("AUDIT_CONTEXT_DIR") or ""
-    if not d:
-        return mode, None
-    recorded, base = "full", None
+    return os.path.join(d, "epic-%d.json" % n) if d else None
+
+
+def context_mode(n, run_id, mode):
+    """(mode, base, why): the mode and the origin commit that audit-context
+    recorded for exactly this audit (`run_id`, a manual id too) in the last
+    24 hours. `why` names the reason there is none (no_record, other_run,
+    stale, bad_mode); then the mode is full and there is no base."""
+    path = record_path(n)
+    if not path:
+        return mode, None, "no_record"
+    why, recorded, base = None, "full", None
     try:
-        fd = os.open(os.path.join(d, "epic-%d.json" % n), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
     except FileNotFoundError:
         fd = None
+        why = "no_record"
     except OSError:
         refuse(n, "context_record_unreadable")
     if fd is not None:
@@ -687,13 +707,77 @@ def context_mode(n, run_id, mode):
                 rec = None
         if not isinstance(rec, dict):
             refuse(n, "context_record_unreadable")
-        if (rec.get("run") == run_id or MANUAL_RUN_RE.match(run_id)) and rec.get("mode") in MODES:
+        at = rec.get("at")
+        if rec.get("run") != run_id:
+            why = "other_run"
+        elif not isinstance(at, (int, float)) or not (0 <= time.time() - at <= RECORD_MAX_AGE_SECS):
+            why = "stale"
+        elif rec.get("mode") not in MODES:
+            why = "bad_mode"
+        else:
             recorded = rec["mode"]
             if BASE_RE.match(str(rec.get("base") or "")):
                 base = rec["base"]
     if mode is not None and mode != recorded:
         refuse(n, "mode_mismatch:%s" % recorded)
-    return recorded, base
+    return recorded, base, why
+
+
+def files_in_scope(body):
+    """The path patterns of the `## Files In Scope` section of an issue body:
+    the first backticked text of each list item, else its first word."""
+    pats, inside = [], False
+    for line in (body or "").splitlines():
+        if line.startswith("## "):
+            inside = line.strip().lower() == "## files in scope"
+            continue
+        if not inside:
+            continue
+        m = re.match(r"\s*[-*]\s+(?:`([^`]+)`|(\S+))", line)
+        if m:
+            p = re.sub(r":[0-9][0-9,-]*$", "", (m.group(1) or m.group(2) or "").strip())
+            if p and p.lower() != "none":
+                pats.append(p)
+    return pats
+
+
+def in_scope(path, pats):
+    for p in pats:
+        q = p.rstrip("/")
+        if path == q or path.startswith(q + "/") or fnmatch.fnmatchcase(path, p):
+            return True
+    return False
+
+
+def head_check(base, body):
+    """None when a COMPLETE from an audit at origin commit `base` may close
+    the epic now, else the reason. origin/main is fetched; `base` must be on
+    it. Commits that landed since only matter when one changed a path of the
+    epic's `## Files In Scope` (head_moved): on a busy main unrelated PRs do
+    not stop a close, a change inside the scope means audit again. An epic
+    with no Files In Scope cannot be attributed, so it closes."""
+    d = os.environ.get("AUDIT_CLOSE_REPO_DIR") or ""
+
+    def git(*args):
+        try:
+            return subprocess.run(["git", "-C", d, "-c", "core.quotepath=false"] + list(args),
+                                  capture_output=True, text=True, timeout=CALL_TIMEOUT)
+        except (OSError, subprocess.TimeoutExpired):
+            return None
+    if not d or not base:
+        return "head_unknown"
+    for args in (["fetch", "--quiet", "--no-tags", "origin", "+refs/heads/main:refs/remotes/origin/main"],
+                 ["merge-base", "--is-ancestor", base, "origin/main"]):
+        r = git(*args)
+        if r is None or r.returncode != 0:
+            return "head_unknown"
+    r = git("diff", "--no-ext-diff", "--no-textconv", "--name-only", base, "origin/main", "--")
+    if r is None or r.returncode != 0:
+        return "head_unknown"
+    pats = files_in_scope(body)
+    if pats and any(in_scope(f, pats) for f in r.stdout.splitlines() if f):
+        return "head_moved"
+    return None
 
 
 def full_hint(n):
@@ -724,7 +808,7 @@ def newer_head(new, old):
 
 
 def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None,
-              closeout_text=None):
+              closeout_text=None, record_why=None):
     run_id = run_row["run_id"]
     changed = False
 
@@ -752,7 +836,28 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
     # marker
     marker_exists = (last is not None and last.get("verdict") == verdict
                      and (verdict == "COMPLETE"
-                          or (last.get("scope") == scope and last.get("base") == base)))
+                          or (last.get("scope") == scope and (base is None or last.get("base") == base))))
+
+    if verdict == "COMPLETE" and not marker_exists:
+        # Only the audit just made may close: a fresh record of exactly this
+        # audit, a full (or light) mode, a known base, and no change in the
+        # epic's scope since. All checked before anything is written.
+        if record_why:
+            refuse(n, "complete_needs_context:%s" % record_why)
+        if mode not in ("full", "light"):
+            hint = full_hint(n)
+            if hint:
+                try:
+                    Path(hint).parent.mkdir(parents=True, exist_ok=True)
+                    Path(hint).write_text(json.dumps({"run": run_id, "at": time.time()}) + "\n")
+                except OSError:
+                    pass
+            refuse(n, "complete_needs_full_audit")
+        if not base:
+            refuse(n, "complete_needs_base")
+        why = head_check(base, str(issue.get("body") or ""))
+        if why:
+            refuse(n, "complete_" + why)
 
     status = STATUS_OF[verdict]
     if marker_exists:
@@ -824,27 +929,21 @@ def main(argv):
     pq = os.environ["AUDIT_CLOSE_PROJECT_QUEUE"]
     helper = os.environ["AUDIT_CLOSE_PIPELINE_HELPER"]
     run_row = find_run(n, helper, expect)
-    mode, rec_base = context_mode(n, run_row["run_id"], mode)
+    if verdict == "COMPLETE" and mode is None:
+        refuse(n, "complete_needs_mode", EXIT_USAGE)
+    mode, rec_base, record_why = context_mode(n, run_row["run_id"], mode)
     if base and rec_base and base != rec_base:
         refuse(n, "base_mismatch:%s" % rec_base)
     base = rec_base or base
     hint = full_hint(n)
-    if verdict == "COMPLETE" and mode not in ("full", "light"):
-        # Only a full audit (or the light audit of a one-PR fix issue) closes
-        # an epic; a repeat audit never does. The next audit-context makes a
-        # full audit.
-        if hint:
-            try:
-                Path(hint).parent.mkdir(parents=True, exist_ok=True)
-                Path(hint).write_text(json.dumps({"run": run_row["run_id"], "at": time.time()}) + "\n")
-            except OSError:
-                pass
-        refuse(n, "complete_needs_full_audit")
     try:
-        close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode, closeout_text)
-        if hint and mode in ("full", "light"):
+        close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode, closeout_text,
+                  record_why)
+        # a record serves one close-out
+        for path in ([record_path(n)] if not record_why and record_path(n) else []) + \
+                ([hint] if hint and not record_why and mode in ("full", "light") else []):
             try:
-                os.unlink(hint)
+                os.unlink(path)
             except OSError:
                 pass
     except StepFailed as exc:

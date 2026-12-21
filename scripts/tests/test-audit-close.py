@@ -175,8 +175,32 @@ BLOCK_TEXT = ("Epic audit of owner run %s: INCOMPLETE. No new owner run starts u
               "the founder decides." % RUN)
 
 
-def marker(verdict, run=RUN):
-    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s mode=full -->" % (run, verdict)
+GIT_ENV = {"GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.invalid",
+           "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.invalid",
+           "GIT_AUTHOR_DATE": "2026-12-01T00:00:00Z", "GIT_COMMITTER_DATE": "2026-12-01T00:00:00Z"}
+
+
+def make_repo(work, origin, home):
+    """A git repo with an `origin/main`, as the cfgms checkout is to audit-close."""
+    env = dict(os.environ, HOME=str(home), **GIT_ENV)
+    for cmd in (["init", "-q", "--bare", "-b", "main", str(origin)],):
+        subprocess.run(["git"] + cmd, check=True, capture_output=True, env=env)
+    work.mkdir()
+    for cmd in (["init", "-q", "-b", "main"], ["remote", "add", "origin", str(origin)]):
+        subprocess.run(["git", "-C", str(work)] + cmd, check=True, capture_output=True, env=env)
+    (work / "a.md").write_text("one\n")
+    for cmd in (["add", "a.md"], ["commit", "-q", "-m", "c"], ["push", "-q", "origin", "main"],
+                ["update-ref", "refs/remotes/origin/main", "HEAD"]):
+        subprocess.run(["git", "-C", str(work)] + cmd, check=True, capture_output=True, env=env)
+    return subprocess.run(["git", "-C", str(work), "rev-parse", "HEAD"], capture_output=True,
+                          text=True, env=env).stdout.strip()
+
+
+def marker(verdict, run=RUN, base=None):
+    if base is None and verdict == "COMPLETE":
+        base = FXHEAD
+    return "<!-- cfgms-owner-epic-audit run=%s verdict=%s%s mode=full -->" % (
+        run, verdict, " base=" + base if base else "")
 
 
 def write_run(base, run_id, epic, transitions, done=True, age=10000):
@@ -219,6 +243,10 @@ class AuditClose(unittest.TestCase):
         self.decisions = self.root / "canon" / "decisions"
         self.held.mkdir(parents=True)
         self.decisions.mkdir(parents=True)
+        self.own_record = False
+        self.fx = self.root / "fx"
+        self.head = make_repo(self.fx, self.root / "fx-origin.git", self.root / "home")
+        self.assertEqual(self.head, FXHEAD)
 
     def tearDown(self):
         shutil.rmtree(self.root, ignore_errors=True)
@@ -240,7 +268,7 @@ class AuditClose(unittest.TestCase):
                    CFGMS_CONTAINER_RUNTIME_FILE="/nonexistent/cfgms-tooling-tests/container-runtime",
                    CFGMS_BASE_BRANCH="develop", CLAUDE_CODE_SESSION_ID="audit-close-test",
                    CFGMS_FSM_RUNS_DIR=str(self.runs),
-                   CFGMS_MEMORY_DIR=str(self.root / "memory"),
+                   CFGMS_MEMORY_DIR=str(self.root / "memory"), CFGMS_TEST_REPO_ROOT=str(self.fx),
                    CFGMS_CANON_DIR=str(self.root / "canon"),
                    CFGMS_TEST_PROJECT_QUEUE=str(self.root / "pq.sh"),
                    CFGMS_TEST_PIPELINE_HELPER=str(self.root / "ph.sh"),
@@ -263,7 +291,16 @@ class AuditClose(unittest.TestCase):
         self.ph = [json.loads(l) for l in self.ph_log.read_text().splitlines()]
         return r
 
-    def audit(self, *args, expect_rc=0, env_extra=None):
+    def audit(self, *args, expect_rc=0, env_extra=None, record=True):
+        """audit-close. A COMPLETE gets the full audit-context record of its run
+        and its --mode unless a test sets them (record=False: none)."""
+        args = list(args)
+        if record and "--verdict" in args[:-1] and args[args.index("--verdict") + 1] == "COMPLETE":
+            if "--mode" not in args:
+                args += ["--mode", "full"]
+            run = args[args.index("--expect-run") + 1] if "--expect-run" in args else RUN
+            if not self.own_record:
+                self.context_record(run, args[args.index("--mode") + 1], base=FXHEAD, own=False)
         return self.po_act("audit-close", *args, expect_rc=expect_rc, env_extra=env_extra)
 
     def gaps(self, text="The CLI verb `cfg x` is missing.\nThe web page lacks the filter.\n"):
@@ -291,6 +328,7 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.lines, [
             "AUDIT_STATUS_SET:7:Done",
             "AUDIT_EPIC_ALREADY_CLOSED:7",
+            "AUDIT_BASE:7:%s" % FXHEAD,
             "AUDIT_MARKER_POSTED:7:COMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN,
         ])
@@ -702,13 +740,14 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.lines, [
             "AUDIT_STATUS_KEPT:7:marker_exists",
             "AUDIT_EPIC_ALREADY_CLOSED:7",
+            "AUDIT_BASE:7:%s" % FXHEAD,
             "AUDIT_MARKER_EXISTS:7:COMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN,
         ])
 
     def test_a_marker_with_the_other_verdict_refuses(self):
         write_run(self.runs, RUN, 7, REPORT)
-        self.world(comments={"7": [{"author_association": "OWNER", "body": marker("INCOMPLETE")}]})
+        self.world(comments={"7": [{"author_association": "OWNER", "body": marker("INCOMPLETE", base=FXHEAD)}]})
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:audited_as:INCOMPLETE"])
         self.assertEqual(self.posts(), [])
@@ -862,6 +901,7 @@ class AuditClose(unittest.TestCase):
         self.world_path.write_text(json.dumps(w))
         self.audit("7", "--verdict", "COMPLETE")
         self.assertEqual(self.lines, ["AUDIT_STATUS_SET:7:Done", "AUDIT_EPIC_CLOSED:7",
+                                      "AUDIT_BASE:7:%s" % FXHEAD,
                                       "AUDIT_MARKER_POSTED:7:COMPLETE:run=%s" % RUN,
                                       "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN])
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed")
@@ -1064,6 +1104,7 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.lines, [
             "AUDIT_STATUS_KEPT:7:marker_exists",
             "AUDIT_EPIC_KEPT:7:marker_exists",
+            "AUDIT_BASE:7:%s" % FXHEAD,
             "AUDIT_MARKER_EXISTS:7:COMPLETE:run=%s" % RUN,
             "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN,
         ])
@@ -1108,14 +1149,16 @@ class AuditClose(unittest.TestCase):
     def test_complete_records_the_base(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world(issues={"7": {"state": "closed"}})
-        self.audit("7", "--verdict", "COMPLETE", "--base", BASE)
+        self.audit("7", "--verdict", "COMPLETE", "--base", FXHEAD)
         self.assertEqual(self.comments(), [
-            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (RUN, BASE)])
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (RUN, FXHEAD)])
 
-    def context_record(self, run, mode, base=None):
+    def context_record(self, run, mode, base=None, age=0, own=True):
+        self.own_record = self.own_record or own
         d = self.root / "cache" / "audit-context"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "epic-7.json").write_text(json.dumps({"run": run, "mode": mode, "since": BASE, "base": base}))
+        (d / "epic-7.json").write_text(json.dumps({"run": run, "mode": mode, "since": BASE, "base": base,
+                                                   "at": time.time() - age}))
 
     def hint(self):
         return self.root / "cache" / "audit-context" / "epic-7-full.json"
@@ -1142,15 +1185,16 @@ class AuditClose(unittest.TestCase):
         self.assertTrue(self.comments()[-1].startswith(
             "<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=in base=%s mode=incremental -->\n"
             % (RUN, BASE2)))
+        self.context_record(RUN, "incremental", base=BASE2)
         self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--base", BASE,
                    expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:base_mismatch:%s" % BASE2])
 
     def test_a_repeat_audit_cannot_close_and_leaves_a_note(self):
         write_run(self.runs, RUN, 7, REPORT)
-        self.context_record(RUN, "incremental", base=BASE)
+        self.context_record(RUN, "incremental", base=FXHEAD)
         self.world()
-        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_full_audit"])
         self.assertEqual((self.posts(), self.pq), ([], []))
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
@@ -1159,16 +1203,17 @@ class AuditClose(unittest.TestCase):
     def test_a_full_or_light_audit_may_close_and_clears_the_note(self):
         for mode in ("full", "light"):
             write_run(self.runs, RUN, 7, REPORT)
-            self.context_record(RUN, mode, base=BASE)
+            self.context_record(RUN, mode, base=FXHEAD)
             self.hint().write_text("{}")
             self.world()
-            self.audit("7", "--verdict", "COMPLETE")
+            self.audit("7", "--verdict", "COMPLETE", "--mode", mode)
             self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed", mode)
             self.assertEqual(self.comments(), [
-                "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=%s -->" % (RUN, BASE, mode)])
+                "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=%s -->" % (RUN, FXHEAD, mode)])
             self.assertFalse(self.hint().exists(), mode)
             shutil.rmtree(self.runs)
             self.runs.mkdir()
+            self.own_record = False
 
     def test_an_incomplete_full_audit_also_clears_the_note(self):
         write_run(self.runs, RUN, 7, REPORT)
@@ -1178,11 +1223,170 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
         self.assertFalse(self.hint().exists())
 
+    def test_an_audit_with_no_record_keeps_the_note(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.hint().parent.mkdir(parents=True, exist_ok=True)
+        self.hint().write_text("{}")
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertTrue(self.hint().exists())
+
     def test_the_mode_light_needs_a_record_that_says_light(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
+        self.context_record(RUN, "full", base=FXHEAD)
         self.audit("7", "--verdict", "COMPLETE", "--mode", "light", expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
+
+    # --- a COMPLETE needs the record of exactly its audit -------------------------------
+
+    def fx_commit(self, path, text, push=True):
+        env = dict(os.environ, HOME=str(self.root / "home"), **GIT_ENV)
+        f = self.fx / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        steps = [["add", path], ["commit", "-q", "-m", path]]
+        if push:
+            steps += [["push", "-q", "origin", "main"], ["update-ref", "refs/remotes/origin/main", "HEAD"]]
+        for cmd in steps:
+            subprocess.run(["git", "-C", str(self.fx)] + cmd, check=True, capture_output=True, env=env)
+        return subprocess.run(["git", "-C", str(self.fx), "rev-parse", "HEAD"], capture_output=True,
+                              text=True, env=env).stdout.strip()
+
+    def refused_complete(self, why, *args):
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", *args, expect_rc=3, record=False)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:" + why])
+        self.assertEqual((self.posts(), self.pq), ([], []))
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+
+    def test_a_complete_needs_the_fresh_record_of_exactly_its_audit(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.refused_complete("complete_needs_context:no_record")
+        self.context_record("epic-7-20261201T000000Z-000001", "full", base=FXHEAD)
+        self.refused_complete("complete_needs_context:other_run")
+        self.context_record(RUN, "full", base=FXHEAD, age=25 * 3600)
+        self.refused_complete("complete_needs_context:stale")
+        # a manual audit needs the record made for that manual id
+        self.context_record(RUN, "full", base=FXHEAD)
+        self.refused_complete("complete_needs_context:other_run", "--expect-run", self.MANUAL)
+        self.context_record(self.MANUAL, "full", base=FXHEAD)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", "--expect-run", self.MANUAL, record=False)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % self.MANUAL)
+
+    def test_a_complete_needs_the_mode_of_the_workflow(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.context_record(RUN, "full", base=FXHEAD)
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=2, record=False)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_mode"])
+
+    def test_a_record_serves_one_close_out(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        record = self.root / "cache" / "audit-context" / "epic-7.json"
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertFalse(record.exists())
+        # a replay of the recorded COMPLETE needs no record
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", record=False)
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:COMPLETE:run=%s" % RUN)
+        # an INCOMPLETE uses its record up as well
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        write_run(self.runs, "epic-7-20261209T000000Z-000002", 7, REPORT)
+        self.world()
+        self.context_record("epic-7-20261209T000000Z-000002", "full", base=FXHEAD)
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertFalse(record.exists())
+
+    def test_a_complete_needs_a_known_base_and_an_incomplete_may_lack_one(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.context_record(RUN, "full", base=None)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3, record=False)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_needs_base"])
+        self.assertEqual(self.posts(), [])
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps())
+        self.assertNotIn("base=", self.comments()[-1].splitlines()[0])
+
+    SCOPE_BODY = "## Goal\nx\n\n## Files In Scope\n- `features/y/` -- the code\n\n## Out\n"
+
+    def test_a_close_survives_unrelated_commits_but_not_a_change_in_the_scope(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "OPEN", "body": self.SCOPE_BODY}})
+        self.fx_commit("docs/other.md", "unrelated\n")
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed")
+        self.world(issues={"7": {"state": "OPEN", "body": self.SCOPE_BODY}})
+        self.own_record = False
+        self.fx_commit("features/y/z.go", "package y\n")
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world(issues={"7": {"state": "OPEN", "body": self.SCOPE_BODY}})
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_head_moved"])
+        self.assertEqual((self.posts(), self.pq), ([], []))
+
+    def test_a_close_with_no_files_in_scope_or_an_unknown_head(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.fx_commit("features/y/z.go", "package y\n")
+        self.audit("7", "--verdict", "COMPLETE")
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed")
+        self.world()
+        self.own_record = False
+        self.context_record(RUN, "full", base="f" * 40)
+        shutil.rmtree(self.runs)
+        self.runs.mkdir()
+        write_run(self.runs, RUN, 7, REPORT)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3, record=False)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:complete_head_unknown"])
+
+    # --- a later audit of the same run ----------------------------------------------------
+
+    def reaudit(self, comments, record_base, verdict, *extra, mode="full", expect_rc=0):
+        shutil.rmtree(self.runs / RUN, ignore_errors=True)
+        write_run(self.runs, RUN, 7, REPORT)
+        self.context_record(RUN, mode, base=record_base)
+        self.world(comments={"7": comments})
+        return self.audit("7", "--verdict", verdict, *extra, "--mode", mode, expect_rc=expect_rc, record=False)
+
+    def old(self, verdict, base, extra=""):
+        return {"author_association": "OWNER", "user": {"login": "orc-bot"},
+                "body": "<!-- cfgms-owner-epic-audit run=%s verdict=%s%s mode=full -->\ngap" % (
+                    RUN, verdict, " base=" + base if base else "") + extra}
+
+    def test_a_descendant_head_replaces_an_incomplete_the_same_or_another_does_not(self):
+        newer = self.fx_commit("docs/b.md", "b\n")
+        self.reaudit([self.old("INCOMPLETE", FXHEAD)], newer, "COMPLETE")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "closed")
+        old = self.old("INCOMPLETE", newer)
+        env = dict(os.environ, HOME=str(self.root / "home"), **GIT_ENV)
+        subprocess.run(["git", "-C", str(self.fx), "checkout", "-q", "-b", "side", FXHEAD], check=True, capture_output=True, env=env)
+        side = self.fx_commit("x.md", "side\n", push=False)
+        subprocess.run(["git", "-C", str(self.fx), "checkout", "-q", "main"], check=True, capture_output=True, env=env)
+        for name, base in (("same", newer), ("older", FXHEAD), ("not a descendant", side), ("none", None)):
+            self.reaudit([old], base, "COMPLETE", expect_rc=3)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:audited_as:INCOMPLETE"], name)
+            self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN", name)
+
+    def test_a_complete_is_never_replaced_by_an_incomplete(self):
+        newer = self.fx_commit("docs/b.md", "b\n")
+        self.reaudit([self.old("COMPLETE", FXHEAD)], newer, "INCOMPLETE", "--gaps-file", self.gaps(), expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:audited_as:COMPLETE"])
+        self.assertEqual(len(self.read_world()["comments"]["7"]), 1)
+
+    def test_an_incomplete_at_a_newer_head_is_a_new_marker_and_a_repeat_is_not(self):
+        newer = self.fx_commit("docs/b.md", "b\n")
+        self.reaudit([self.old("INCOMPLETE", FXHEAD)], newer, "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in",
+                     mode="incremental")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:INCOMPLETE:run=%s" % RUN)
+        self.assertEqual(len(self.read_world()["comments"]["7"]), 3)
+        self.context_record(RUN, "incremental", base=newer)
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--scope", "in", "--mode", "incremental")
+        self.assertEqual(self.lines[-1], "AUDIT_CLOSED_ALREADY:7:INCOMPLETE:run=%s" % RUN)
 
     # --- the closeout comment ------------------------------------------------------
 
@@ -1225,7 +1429,7 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "COMPLETE", "--expect-run", self.MANUAL)
         self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % self.MANUAL)
         self.assertEqual(self.comments(), [
-            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE mode=full -->" % self.MANUAL])
+            "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (self.MANUAL, FXHEAD)])
         self.assertEqual(self.pq, [["add-issue", "7"], ["update-field", "PVTI_added7", "status", "Done"]])
 
     def test_a_manual_run_id_audits_a_failed_run_and_uses_its_item(self):
@@ -1295,13 +1499,13 @@ class AuditClose(unittest.TestCase):
         write_run(self.runs, RUN, 7, REPORT)
         self.world(issues={"7": {"state": "closed"}})
         # no record: full; a declared incremental mode is refused
-        self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
+        self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3, record=False)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
         # a record for another run: full
         self.context_record("epic-7-20261201T000000Z-000001", "incremental")
         self.audit("7", "--verdict", "COMPLETE", "--mode", "incremental", expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:full"])
-        # the run's record says incremental: full is refused, no --mode takes it
+        # the run's record says incremental: full is refused
         self.context_record(RUN, "incremental")
         self.audit("7", "--verdict", "COMPLETE", "--mode", "full", expect_rc=3)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:mode_mismatch:incremental"])
@@ -1341,6 +1545,7 @@ class AuditClose(unittest.TestCase):
 
 BASE = "0123456789abcdef0123456789abcdef01234567"
 BASE2 = "89abcdef0123456789abcdef0123456789abcdef"
+FXHEAD = "a5702c3159f5dda09392aa7c7bc42b6db2510d58"  # the fixture commit (fixed dates)
 
 
 if __name__ == "__main__":
