@@ -146,6 +146,11 @@ CACHE_MOUNTS = {
 #: started on yesterday's generation is never left without its cache.
 SHARED_KEEP_HOURS = float(os.environ.get("CFGMS_VALIDATOR_SHARED_KEEP_HOURS", "6"))
 
+#: Size limit of each generation's go-build cache, in whole GB (0 = off; a
+#: value that is not a whole number gives the default). Read at each use.
+SHARED_MAX_GB_DEFAULT = 60
+SHARED_MAX_GB_ENV = "CFGMS_VALIDATOR_SHARED_MAX_GB"
+
 
 def container_name(target, seq=None):
     """`cfg-validate-<target>`; with `seq` (an epic run, which can run more
@@ -350,6 +355,55 @@ def prune_shared(now=None, root=None, exclude=(), dry_run=False):
             if not os.path.lexists(other):
                 removed.append((entry.name, freed))
     return removed
+
+
+def shared_max_bytes():
+    """The size limit of one generation's go-build cache in bytes: the whole
+    GB of CFGMS_VALIDATOR_SHARED_MAX_GB (60 when unset or not a whole number;
+    0 turns the limit off)."""
+    raw = os.environ.get(SHARED_MAX_GB_ENV, "")
+    gb = int(raw) if re.fullmatch(r"[0-9]+", raw) else SHARED_MAX_GB_DEFAULT
+    return gb * 1024 ** 3
+
+
+def trim_shared(now=None, root=None, dry_run=False, limit=None):
+    """Keep the go-build cache of every generation of `<root>/shared/` to the
+    size limit (`shared_max_bytes`): over it, the files with the oldest mtime
+    go first until the cache is at 80% of the limit, and a file changed in the
+    last 2 hours never goes (safefs.trim_oldest). `prune_shared` removes idle
+    generations; this limits the one in use.
+
+    Called by `runindex.gc` (cleanup-stale), not by a validator start, so a
+    start never waits for the scan. It takes no lock: a deleted entry is a
+    cache miss, and a validator that runs now keeps every file it touched in
+    the last 2 hours. A generation is a real directory and its `go-build` is
+    opened without following a link; anything else is skipped. Never raises.
+
+    Returns [(generation name, bytes freed)] for the generations that lost
+    files (with `dry_run`, those that would)."""
+    limit = shared_max_bytes() if limit is None else limit
+    if limit <= 0:
+        return []
+    now = time.time() if now is None else now
+    base = Path(root or validator_home()) / "shared"
+    try:
+        if not stat.S_ISDIR(os.lstat(base).st_mode):
+            return []
+        entries = sorted(os.scandir(base), key=lambda e: e.name)
+    except OSError:
+        return []
+    freed_by_gen = []
+    for entry in entries:
+        try:
+            if not entry.is_dir(follow_symlinks=False):
+                continue
+            before, after, _errors = safefs.trim_oldest(
+                base / entry.name / "go-build", limit, now=now, dry_run=dry_run)
+        except Exception:
+            continue
+        if before > after:
+            freed_by_gen.append((entry.name, before - after))
+    return freed_by_gen
 
 
 def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, base_branch):

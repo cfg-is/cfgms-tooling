@@ -19,6 +19,9 @@ process from such a directory is first copied out by `copy_regular_tree`.
   copy_regular_tree
                walk with lstat semantics and copy regular files only, each
                opened O_NOFOLLOW, under a total-size cap.
+  trim_oldest  size limit of a cache dir: oldest-mtime regular files go first,
+               never one changed in the last 2 hours, every step relative to a
+               directory fd opened O_NOFOLLOW.
   remove_tree  fd-based removal that never follows a link and makes each
                read-only directory writable through its fd before emptying it.
 """
@@ -27,6 +30,7 @@ import errno
 import os
 import shutil
 import stat
+import time
 from pathlib import Path
 
 
@@ -265,3 +269,98 @@ def copy_regular_tree(src, dst, max_total=512 * 1024 * 1024, max_files=20000):
         finally:
             os.close(dfd)
     return files
+
+
+def _scan_files(dfd, parts, out, errors):
+    """Collect (mtime, size, parts) of the regular files under the directory
+    open at `dfd`. A link is never followed and never counted; a directory is
+    entered only through an O_NOFOLLOW open relative to its parent fd."""
+    try:
+        entries = list(os.scandir(dfd))
+    except OSError as exc:
+        errors.append(f"scandir: {exc.strerror}")
+        return
+    for entry in entries:
+        try:
+            st = entry.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(st.st_mode):
+            out.append((st.st_mtime, st.st_size, parts + (entry.name,)))
+        elif stat.S_ISDIR(st.st_mode):
+            try:
+                cfd = os.open(entry.name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=dfd)
+            except OSError as exc:
+                errors.append(f"{entry.name}: {exc.strerror}")
+                continue
+            try:
+                _scan_files(cfd, parts + (entry.name,), out, errors)
+            finally:
+                os.close(cfd)
+
+
+def _unlink_old(root_fd, parts, cutoff):
+    """Unlink the file at `parts` under `root_fd` when it is still a regular
+    file older than `cutoff`. Every directory on the way is opened O_NOFOLLOW
+    relative to its parent, so a directory swapped for a link after the scan
+    is refused, not followed. Returns the bytes freed (0 when skipped)."""
+    fds = []
+    try:
+        fd = root_fd
+        for name in parts[:-1]:
+            fd = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=fd)
+            fds.append(fd)
+        st = os.stat(parts[-1], dir_fd=fd, follow_symlinks=False)
+        if not stat.S_ISREG(st.st_mode) or st.st_mtime >= cutoff:
+            return 0
+        os.unlink(parts[-1], dir_fd=fd)
+        return st.st_size
+    finally:
+        for f in fds:
+            os.close(f)
+
+
+def trim_oldest(path, limit, goal_fraction=0.8, min_age=2 * 3600, now=None, dry_run=False):
+    """Keep the regular files under `path` to `limit` bytes.
+
+    Over the limit, delete the files with the oldest mtime first until the
+    total is at `goal_fraction` of the limit. A file changed less than
+    `min_age` seconds ago is never deleted (Go refreshes the mtime of a cache
+    entry on use only when it is older than 1 hour, so a running build must
+    not lose an entry it just looked up); when only such files are left the
+    cache stays over the limit. `limit` 0 (or less) is off. No symlink is
+    followed or counted: `path` itself must be a real directory.
+
+    Never raises on a filesystem error. Returns (bytes before, bytes after,
+    errors). With `dry_run` nothing is deleted and `after` is what a run would
+    leave."""
+    now = time.time() if now is None else now
+    try:
+        dfd = _open_dir(path)
+    except UnsafePath as exc:
+        if not os.path.lexists(path):
+            return 0, 0, []
+        return 0, 0, [str(exc)]
+    errors = []
+    try:
+        files = []
+        _scan_files(dfd, (), files, errors)
+        before = sum(size for _m, size, _p in files)
+        if limit <= 0 or before <= limit:
+            return before, before, errors
+        goal, total, cutoff = limit * goal_fraction, before, now - min_age
+        for mtime, size, parts in sorted(files, key=lambda f: f[0]):
+            if total <= goal or mtime >= cutoff:
+                break
+            if dry_run:
+                total -= size
+                continue
+            try:
+                total -= _unlink_old(dfd, parts, cutoff)
+            except FileNotFoundError:
+                total -= size
+            except OSError as exc:
+                errors.append(f"{'/'.join(parts)}: {exc.strerror}")
+        return before, total, errors
+    finally:
+        os.close(dfd)

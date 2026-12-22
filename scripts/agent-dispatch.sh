@@ -2833,13 +2833,21 @@ _image_rebuild() {
 #   CFGMS_AGENT_GO_CACHE_MAX_AGE        trim cfgms-go-build-cache files not modified
 #                                       within this window (24h; <n>m|h|d, else
 #                                       the default). Same PRUNE_AT trigger.
+#   CFGMS_AGENT_GO_CACHE_MAX_GB         size limit of cfgms-go-build-cache in whole
+#                                       GB (60; 0 = off; anything else = 60).
+#                                       Applied on every cleanup-stale, whatever
+#                                       the disk fraction.
 #
 # The shared cfgms-go-build-cache volume is trimmed in place (Issue #4936):
 # files older than the window, then empty directories, deleted by a short-lived
 # container mounting the volume. Go refreshes an entry's mtime on reuse, so live
 # entries survive and a deleted one is just a cache miss. The volume itself is
 # never removed and `go clean -cache` is never run (both would break live
-# builds). Prints GO_CACHE_TRIMMED:before=<bytes>:after=<bytes> or
+# builds). Over the size limit, the files with the oldest mtime go first until
+# the volume is at 80% of the limit; a file changed in the last 2 hours is never
+# deleted (Go refreshes an entry's mtime only when it is older than 1 hour), so
+# a cache that grows faster than that stays over the limit until it ages.
+# Prints GO_CACHE_TRIMMED:before=<bytes>:after=<bytes> or
 # GO_CACHE_TRIMMED:skipped=<reason>; best-effort, never fails the prune.
 #
 # Never removed: any image used by a container (podman skips it, running or
@@ -2867,25 +2875,67 @@ _docker_go_cache_age_minutes() {
   echo 1440
 }
 
+_docker_go_cache_limit_bytes() {
+  # _docker_go_cache_limit_bytes <value> — whole GB to bytes; 0 turns the size
+  # limit off; anything else (empty, text, negative, decimal) gives 60 GB.
+  if [[ "$1" =~ ^[0-9]+$ ]]; then echo $((10#$1 * 1073741824)); else echo $((60 * 1073741824)); fi
+}
+
+_docker_go_cache_script() {
+  # The trim, as a POSIX sh script. Args: <age minutes, 0 = off> <size limit
+  # bytes, 0 = off> [dir, default /cache]. Prints "<bytes before> <bytes after>".
+  # Hermetic tests run it on a temp dir.
+  cat <<'TRIM_SH'
+a="$1"; lim="$2"; d="${3:-/cache}"
+b=$(du -sb "$d" | cut -f1)
+if [ "$a" -gt 0 ]; then
+  find "$d" -type f -mmin +"$a" -delete
+  find "$d" -mindepth 1 -type d -empty -delete
+fi
+if [ "$lim" -gt 0 ]; then
+  # Over the limit: delete the oldest files first until the cache is at 80% of
+  # the limit. A file changed in the last 2 hours is never deleted (Go
+  # refreshes an entry's mtime only when it is older than 1 hour). find does
+  # not follow links; a name with a newline is skipped.
+  now=$(date +%s)
+  LC_ALL=C find "$d" -type f ! -path '*
+*' -printf '%T@ %s %P\n' | LC_ALL=C sort -n | awk -v lim="$lim" -v cut="$((now - 7200))" '
+    { T[NR] = $1 + 0; S[NR] = $2 + 0; P[NR] = substr($0, length($1) + length($2) + 3); tot += $2 }
+    END {
+      if (tot <= lim) exit
+      goal = lim * 0.8
+      for (i = 1; i <= NR && tot > goal; i++) {
+        if (T[i] >= cut) break
+        print P[i]; tot -= S[i]
+      }
+    }' | while IFS= read -r p; do rm -f -- "$d/$p"; done
+  find "$d" -mindepth 1 -type d -empty -delete
+fi
+echo "$b $(du -sb "$d" | cut -f1)"
+TRIM_SH
+}
+
 _docker_go_cache_trim() {
-  # Runs under the build lock (called from _podman_prune_all). Always returns 0.
-  local mins out before after
-  mins=$(_docker_go_cache_age_minutes "${CFGMS_AGENT_GO_CACHE_MAX_AGE:-}")
+  # _docker_go_cache_trim [size-only] — runs under the build lock. The age rule
+  # runs only when called without an argument (the disk is at PRUNE_AT); the
+  # size limit runs on every call. Always returns 0.
+  local mins=0 limit out before after
+  [[ "${1:-}" == size-only ]] || mins=$(_docker_go_cache_age_minutes "${CFGMS_AGENT_GO_CACHE_MAX_AGE:-}")
+  limit=$(_docker_go_cache_limit_bytes "${CFGMS_AGENT_GO_CACHE_MAX_GB-60}")
+  if [[ "$mins" == 0 && "$limit" == 0 ]]; then return 0; fi
   if ! docker image inspect cfg-agent:latest >/dev/null 2>&1; then
     echo "GO_CACHE_TRIMMED:skipped=no_image"; return 0
   fi
-  if ! out=$(docker run --rm --entrypoint sh -v "cfgms-go-build-cache:/cache" cfg-agent:latest -c '
-    b=$(du -sb /cache | cut -f1)
-    find /cache -type f -mmin +"$1" -delete
-    find /cache -mindepth 1 -type d -empty -delete
-    a=$(du -sb /cache | cut -f1)
-    echo "$b $a"' sh "$mins" 2>/dev/null); then
+  if ! out=$(docker run --rm --entrypoint sh -v "cfgms-go-build-cache:/cache" cfg-agent:latest -c \
+      "$(_docker_go_cache_script)" sh "$mins" "$limit" /cache 2>/dev/null); then
     echo "GO_CACHE_TRIMMED:skipped=trim_failed"; return 0
   fi
   read -r before after <<<"$(printf '%s\n' "$out" | tail -n1)"
   if [[ ! "${before:-}" =~ ^[0-9]+$ || ! "${after:-}" =~ ^[0-9]+$ ]]; then
     echo "GO_CACHE_TRIMMED:skipped=trim_failed"; return 0
   fi
+  # A size-only run that freed nothing stays quiet (it runs every cycle).
+  if [[ "${1:-}" == size-only && "$before" == "$after" ]]; then return 0; fi
   echo "GO_CACHE_TRIMMED:before=${before}:after=${after}"
 }
 
@@ -2981,24 +3031,30 @@ _podman_prune_all() {
 }
 
 _docker_prune_reclaim() {
-  local image_age
-  command -v podman >/dev/null 2>&1 && _store_over_trigger || return 0
+  local image_age over=0
+  command -v podman >/dev/null 2>&1 || return 0
+  _store_over_trigger && over=1
   image_age=$(_docker_prune_age "${CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE:-}" 168h)
 
   mkdir -p "$(dirname "$IMAGE_REBUILD_LOCK")" 2>/dev/null || true
   if command -v flock >/dev/null 2>&1; then
     (
+      if [[ "$over" == 0 ]]; then
+        flock -n 200 || exit 0
+        _docker_go_cache_trim size-only || true; exit 0
+      fi
       flock -n 200 || { echo "PODMAN_PRUNED:skipped=build_in_progress"; exit 0; }
       _podman_prune_all "$image_age"
     ) 200>"$IMAGE_REBUILD_LOCK"
   else
     local lockfile="${IMAGE_REBUILD_LOCK}.held"
     if ! atomic_lock_try "$lockfile"; then
-      echo "PODMAN_PRUNED:skipped=build_in_progress"
+      [[ "$over" == 0 ]] || echo "PODMAN_PRUNED:skipped=build_in_progress"
       return 0
     fi
     _image_rebuild_write_holder "$lockfile"
-    _podman_prune_all "$image_age" || true
+    if [[ "$over" == 0 ]]; then _docker_go_cache_trim size-only || true
+    else _podman_prune_all "$image_age" || true; fi
     rm -f "$lockfile" 2>/dev/null || true
   fi
 }
