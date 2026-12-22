@@ -32,8 +32,10 @@ origin/main.
     body_settles): any one means INCOMPLETE;
   - the previous audit: the newest counted marker (verdict, scope, base,
     mode) and its gap lines;
-  - the mode. `light` for a fix issue (label `bug`, no `epic`) whose one
-    owner run merged exactly one slice: one checker, no skeptics. Else
+  - the mode. `light` for a fix issue (labels `bug` and `story`, no
+    sub-issues; dispatch adds `epic` to every issue, so that label says
+    nothing) whose one owner run merged exactly one slice: one checker, no
+    skeptics. Else
     `incremental` (since = the previous marker's base) only when every one
     holds, else `full` with the first reason:
       fetch_failed, full_before_close (audit-close refused a COMPLETE from a
@@ -45,8 +47,9 @@ origin/main.
     and the files changed since the base (incremental only).
     A repeat audit checks the criteria that were not met and those whose
     evidence files changed since the base. It never closes an epic.
-Each text is fenced with a nonce new for each call. Last line:
-  AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason|->:held=<n|unknown>
+Each text is fenced with a nonce new for each call. When the held questions are
+unknown, a line AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why> comes first. Last line:
+  AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental|light>:why=<reason|->:held=<n|unknown>
 AUDIT_CONTEXT_FAILED:<N>:<comments_read|issue_read|poster> (exit 1).
 
 diff: the files changed from <sha> to origin/main, one per line, then
@@ -280,11 +283,19 @@ def head_sha(repo_dir):
 
 
 def single_pr_fix(issue, runs):
-    """True for a fix issue (label `bug`, no `epic`) with one owner run that
-    merged exactly one slice (the supervisor's epic-result.json)."""
-    names = {l.get("name") for l in ((issue or {}).get("labels") or []) if isinstance(l, dict)}
+    """True for a fix issue with one owner run that merged exactly one slice
+    (the supervisor's epic-result.json). A fix issue has the labels `bug` and
+    `story` and no sub-issues. The label `epic` is no sign: dispatch puts it
+    on every issue an owner builds. A real epic has no label `story`."""
+    issue = issue if isinstance(issue, dict) else {}
+    names = {l.get("name") for l in (issue.get("labels") or []) if isinstance(l, dict)}
     owned = [r for r in runs if r.get("gates_passed")]
-    if "bug" not in names or "epic" in names or len(owned) != 1 or not owned[0].get("path"):
+    subs = issue.get("sub_issues_summary")
+    total = subs.get("total") if isinstance(subs, dict) else None
+    # an unknown number of sub-issues is not zero
+    if not {"bug", "story"} <= names or type(total) is not int or total != 0:
+        return False
+    if len(owned) != 1 or not owned[0].get("path"):
         return False
     text = read_nofollow(Path(owned[0]["path"]) / "epic-result.json", 64 * 1024)
     try:
@@ -441,6 +452,8 @@ def cmd_context(argv):
         except (OSError, ValueError):
             print("AUDIT_CONTEXT_FAILED:%d:record" % n)
             return EXIT_FAILED
+    if held_why is not None:
+        print("AUDIT_CONTEXT_NOTE:%d:held_unknown:%s" % (n, held_why))
     print("AUDIT_CONTEXT:%d:%s:run=%s:since=%s:prev=%s:verdicts=%d:done=%s:mode=%s:why=%s:held=%s" % (
         n, out, run_id, since or "none", prev["run"] if prev else "none", len(verdicts),
         "yes" if done is not None else "no", mode, why or "-",

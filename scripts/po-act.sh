@@ -254,7 +254,8 @@
 #                                   .pipeline-scratch/audit/context-<N>.md. Last line
 #                                   AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:
 #                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown> (open held questions,
-#                                   listed in the file; any means INCOMPLETE); AUDIT_CONTEXT_FAILED:<N>:comments_read
+#                                   listed in the file; any means INCOMPLETE; unknown: AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>
+#                                   comes before it); AUDIT_CONTEXT_FAILED:<N>:comments_read
 #                                   (exit 1); the audit mode is light (a fix issue, one merged slice),
 #                                   incremental (the previous audit was INCOMPLETE with a base that
 #                                   origin main descends from), else full (`:mode=<m>:why=<reason>`).
