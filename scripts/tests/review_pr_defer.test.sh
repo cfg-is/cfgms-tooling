@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # review-pr starts nothing while a required check of the PR head has not
 # reported (REVIEW_DEFERRED, exit 0). A failed check, a read error, --force and
-# a gate that is off keep the old path. Hermetic: gh and docker are stand-ins.
+# a gate that is off keep the old path. Hermetic: gh and podman are stand-ins.
 # TOOLING_SCRIPTS overrides the scripts folder (used for mutation runs).
 set -euo pipefail
 # shellcheck source=/dev/null
@@ -35,7 +35,7 @@ done
 [[ "$1" == pr ]] && { cat "$GH_FIXTURE"; exit 0; }
 exit 0
 STUB
-cat > "$T/docker" <<'STUB'
+cat > "$T/podman" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "$DOCKER_LOG"
 exit 0
@@ -46,7 +46,7 @@ cat > "$T/.claude/tooling/scripts/project-queue.sh" <<'STUB'
 [[ "$1" == item-for-issue ]] && { echo PVTI_test; exit 0; }
 echo '{"item_id":"PVTI_test"}'
 STUB
-chmod +x "$T/gh" "$T/docker" "$T/.claude/tooling/scripts/project-queue.sh"
+chmod +x "$T/gh" "$T/podman" "$T/.claude/tooling/scripts/project-queue.sh"
 
 fail=0; ran=0
 # run_case <desc> <branch> <statuses> <runs> <expect-regex> <deferred yes|no> [env...]
@@ -66,7 +66,7 @@ run_case() {
         CFGMS_VALIDATOR_GATE=1 CFGMS_ADVERSARIAL_REVIEW_GATE=off MOCK_LEASE=held "$@" "$DISPATCH" review-pr ${EXTRA_ARG:-} 4242 2>&1 | head -3) || rc=$?
   local first="${out%%$'\n'*}" good=true
   [[ "$first" =~ $expect ]] || good=false
-  # Nothing started: docker may be asked (ps), never told to run or build.
+  # Nothing started: podman may be asked (ps), never told to run or build.
   if [[ "$deferred" == yes ]] && grep -qE '^(run|build|create|start) ' "$T/docker.log"; then good=false; fi
   if [[ "$deferred" == yes && "$rc" != 0 ]]; then good=false; fi
   if $good; then printf '  ok    %s\n' "$desc"
