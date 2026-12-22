@@ -41,17 +41,18 @@
 # in checks_green / checks_red only while the gate is live (validator_gate_live).
 #
 # Held questions and Reeve hand-offs (scripts/held_watch.py): `held_new name=<file>`
-# (fast tier) once per open held question in <memory>/held/, and
-# `handoff_new name=<file>` once per new file in <memory>/areas/shared/handoffs/reeve/.
-# State is held_seen / handoff_seen (the names already reported, written every
-# tick). A file counts as new by its name: an edit never reports it again, a
-# held question that was settled and is open again does. A held question is open
-# by the rule of audit_close.open_held: no `outcome: decided|sent-back` and no
-# canon decisions/*.md that names the file. First run: open held questions are
-# reported (a question that is still open is never lost); hand-off files that
-# exist are only recorded. An unreadable folder keeps its state. Names are
-# cut to [A-Za-z0-9._-] (other characters become `?`). The baseline of a start
-# is re-emitted by cmd_watch, so a restart does not lose a file.
+# once per new file in <memory>/held/, `handoff_new name=<file>` once per new file
+# in <memory>/areas/shared/handoffs/reeve/. New = a file name not in the state
+# (held_seen, handoff_seen: the names already reported or recorded). An edit
+# never reports a file again; a name that left the folder and came back does.
+# First run (no state file): hand-off files that exist are all reported (when in
+# doubt, report); held files are reported only when open by the rule of
+# audit_close.open_held. A folder that does not exist counts as empty, so the
+# first file in it is reported; an unreadable folder keeps its state. At most
+# HELD_EVENT_LIMIT events per kind in one poll: the rest follow in the next. The
+# poll lists names only; it reads file contents on the first run alone. Names
+# are cut to [A-Za-z0-9._-] with `~<hash>` when changed. A start re-emits what
+# its baseline found, so a restart does not lose a file.
 #
 # Drained shutdown: two consecutive `record-cycle drained full_cycle` reports
 # mean two scheduled full cycles in a row found no work. The watcher then emits
@@ -84,6 +85,7 @@ SLOW_INTERVAL="${PIPELINE_WATCH_SLOW:-300}"
 FULL_INTERVAL="${PIPELINE_WATCH_FULL:-7200}"
 STALL_MINUTES="${PIPELINE_WATCH_STALL_MIN:-90}"
 DRAINED_LIMIT="${PIPELINE_WATCH_DRAINED_LIMIT:-2}"
+HELD_EVENT_LIMIT="${PIPELINE_WATCH_HELD_LIMIT:-20}"
 
 usage() {
   sed -n '2,/^set -euo pipefail$/p' "${BASH_SOURCE[0]}" | sed '$d' | sed 's/^# \{0,1\}//'
@@ -286,12 +288,12 @@ probe_pr_state() {
 # are the host clones of cfgms-memory and cfgms-canon, found as po-act.sh does.
 probe_held() {
   if [[ -n "${PIPELINE_WATCH_HELD_CMD:-}" ]]; then
-    eval "${PIPELINE_WATCH_HELD_CMD}" || true
+    eval "${PIPELINE_WATCH_HELD_CMD}" "$1" || true
     return
   fi
   local memory="${CFGMS_MEMORY_DIR:-${REPO_ROOT}/../cfgms-memory}"
   local canon="${CFGMS_CANON_DIR:-${REPO_ROOT}/../cfgms-canon}"
-  python3 "${SCRIPT_DIR}/held_watch.py" "${memory}" "${canon}" 2>/dev/null || true
+  python3 "${SCRIPT_DIR}/held_watch.py" "${memory}" "${canon}" "$1" 2>/dev/null || true
 }
 
 # ---------------------------------------------------------------- ticks
@@ -346,37 +348,49 @@ fast_tick() {
   held_tick
 }
 
-# held_tick — `held_new` once per open held question and `handoff_new` once per
-# new Reeve hand-off file (see the header). A section whose `ok` row is missing
-# was unreadable and keeps its state.
+# held_tick — `held_new` and `handoff_new` (see the header). A section whose
+# `ok` row is missing was unreadable and keeps its state.
 held_tick() {
-  local rows kind name held_ok=0 hand_ok=0 held_cur="" hand_cur="" first_hand=0 prev_held prev_hand
+  local rows kind name held_ok=0 hand_ok=0 held_cur="" hand_cur="" first_held=0 first_hand=0
+  local prev_held prev_hand n_held=0 n_hand=0
+  [[ -f "${STATE_DIR}/held_seen" ]] || first_held=1
   [[ -f "${STATE_DIR}/handoff_seen" ]] || first_hand=1
   prev_held="$(sget held_seen)"
   prev_hand="$(sget handoff_seen)"
-  rows="$(probe_held)"
+  rows="$(probe_held "${first_held}")"
   while IFS=$'\t' read -r kind name; do
     case "${kind:-}" in
       ok)
         [[ "${name:-}" == "held" ]] && held_ok=1
         [[ "${name:-}" == "handoff" ]] && hand_ok=1
         ;;
-      held)
-        [[ "${name:-}" =~ ^[A-Za-z0-9._?-]+$ && ${held_ok} -eq 1 ]] || continue
+      held_quiet)
+        [[ "${name:-}" =~ ^[A-Za-z0-9._?~-]+$ && ${held_ok} -eq 1 ]] || continue
         held_cur+="${name} "
-        if [[ " ${prev_held} " != *" ${name} "* ]]; then
+        ;;
+      held)
+        [[ "${name:-}" =~ ^[A-Za-z0-9._?~-]+$ && ${held_ok} -eq 1 ]] || continue
+        if [[ " ${prev_held} " == *" ${name} "* && ${first_held} -eq 0 ]]; then
+          held_cur+="${name} "
+        elif (( n_held < HELD_EVENT_LIMIT )); then
+          n_held=$((n_held + 1))
+          held_cur+="${name} "
           emit "held_new name=${name}"
         fi
         ;;
       handoff)
-        [[ "${name:-}" =~ ^[A-Za-z0-9._?-]+$ && ${hand_ok} -eq 1 ]] || continue
-        hand_cur+="${name} "
-        if (( ! first_hand )) && [[ " ${prev_hand} " != *" ${name} "* ]]; then
+        [[ "${name:-}" =~ ^[A-Za-z0-9._?~-]+$ && ${hand_ok} -eq 1 ]] || continue
+        if [[ " ${prev_hand} " == *" ${name} "* && ${first_hand} -eq 0 ]]; then
+          hand_cur+="${name} "
+        elif (( n_hand < HELD_EVENT_LIMIT )); then
+          n_hand=$((n_hand + 1))
+          hand_cur+="${name} "
           emit "handoff_new name=${name}"
         fi
         ;;
     esac
   done < <(printf '%s\n' "${rows}")
+  # An empty list is recorded too (the file exists, so the next file is new).
   if (( held_ok )); then sset held_seen "${held_cur}"; fi
   if (( hand_ok )); then sset handoff_seen "${hand_cur}"; fi
   return 0
@@ -735,7 +749,7 @@ cmd_watch() {
   local hline
   while IFS= read -r hline; do
     emit "${hline#EVENT }"
-  done < <(printf '%s\n' "${baseline}" | grep -E '^EVENT (held_new|handoff_new) name=[A-Za-z0-9._?-]+$' || true)
+  done < <(printf '%s\n' "${baseline}" | grep -E '^EVENT (held_new|handoff_new) name=[A-Za-z0-9._?~-]+$' || true)
 
   local last_slow="${now}" streak
   while true; do
