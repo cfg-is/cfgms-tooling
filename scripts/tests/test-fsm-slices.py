@@ -67,6 +67,7 @@ EXPECTED = {
     ("SNAPSHOT", "parent_merged"): [(_ON, "SNAPSHOT", "", "")],
     ("SNAPSHOT", "parent_new_round"): [(_ON, "STALE", "parent_new_round", "")],
     ("SNAPSHOT", "parent_closed"): [(_ON, "STALE", "parent_closed", "")],
+    ("SNAPSHOT", "parent_rejected"): [(_ON, "STALE", "parent_rejected", "")],
     ("SNAPSHOT", "merged"): _MERGED,
     ("SNAPSHOT", "closed"): _CLOSED,
     ("SNAPSHOT", "error"): [("always", "FAILED", "snapshot_error", "")],
@@ -79,6 +80,7 @@ EXPECTED = {
     ("VALIDATE", "parent_merged"): [(_ON, "VALIDATE", "", "")],
     ("VALIDATE", "parent_new_round"): [(_ON, "STALE", "parent_new_round", "")],
     ("VALIDATE", "parent_closed"): [(_ON, "STALE", "parent_closed", "")],
+    ("VALIDATE", "parent_rejected"): [(_ON, "STALE", "parent_rejected", "")],
     ("VALIDATE", "merged"): _MERGED,
     ("VALIDATE", "closed"): _CLOSED,
     ("VALIDATE", "error"): [("always", "FAILED", "validate_error", "")],
@@ -86,6 +88,7 @@ EXPECTED = {
     ("WAIT_PARENT", "parent_merged"): [("always", "SYNC", "", "")],
     ("WAIT_PARENT", "parent_new_round"): [("always", "STALE", "parent_new_round", "")],
     ("WAIT_PARENT", "parent_closed"): [("always", "STALE", "parent_closed", "")],
+    ("WAIT_PARENT", "parent_rejected"): [("always", "STALE", "parent_rejected", "")],
     ("WAIT_PARENT", "merged"): _MERGED,
     ("WAIT_PARENT", "closed"): _CLOSED,
 
@@ -540,13 +543,11 @@ class TestBook(BookCase):
                          S.FAILED)
 
     def test_a_free_round_tells_the_slices_that_build_on_it(self):
-        self.walk(1, "submitted", "ok")
-        self.book.set_candidate(1, "a" * 40, "1" * 40, "b" * 40)
+        self.to_landing(1)
         self.book.take(2, "submitted", builds_on=1)
         self.book.take(2, "ok")
         self.assertEqual(self.book.get(2).state, S.VALIDATE)
-        self.book.take(1, "up_to_date")
-        self.book.take(1, "fail")
+        self.book.take(1, "checks_failed")
         res = self.book.take(1, "submitted", free_base="3" * 40)
         self.assertEqual(res.consume, "free_round")
         self.assertEqual([(m, r.state) for m, r in res.cascade], [(2, S.STALE)])
@@ -576,7 +577,7 @@ class TestBook(BookCase):
         self.to_landing(1)
         self.walk(2, "submitted", "ok", "pass", builds_on=1)
         before = len(self.run.records())
-        for ev in ("parent_merged", "parent_new_round", "parent_closed"):
+        for ev in ("parent_merged", "parent_new_round", "parent_closed", "parent_rejected"):
             with self.assertRaisesRegex(S.InvalidTransition, "sent by the book"):
                 self.book.take(2, ev)
         self.assertEqual(len(self.run.records()), before)
@@ -707,11 +708,51 @@ class TestParentCascade(BookCase):
         self.walk(1, "fail", "submitted", "ok", "up_to_date")
         self.book.set_candidate(1, "d" * 40, "t" * 40, "b" * 40)
         self.walk(2, "submitted", "ok", "pass", builds_on=1)       # waits on round 3 of 1
-        self.book.take(1, "fail")
         res = self.book.take(1, "submitted")                       # no round left
         self.assertEqual((res.state, res.reason), (S.FAILED, "slice_budget"))
         self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade],
                          [(2, S.STALE, "parent_closed")])
+
+    def test_rejected_parent_makes_a_validating_child_stale(self):
+        # Two validators: slice 2 validates on slice 1 while slice 1 does.
+        # Slice 1 fails: slice 2's result would describe a stack that will
+        # not ship, so slice 2 is STALE at once (epic.py then cancels its
+        # validator). No round is used.
+        self.walk(1, "submitted", "ok", "up_to_date")
+        self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40)
+        self.walk(2, "submitted", "ok", builds_on=1)
+        self.assertEqual(self.book.get(2).state, S.VALIDATE)
+        rounds = self.book.get(2).ctx.round_budget
+        res = self.book.take(1, "fail")
+        self.assertEqual(res.state, S.REJECTED)
+        self.assertEqual([(n, r.state, r.reason, r.wakes_owner) for n, r in res.cascade],
+                         [(2, S.STALE, "parent_rejected", True)])
+        self.assertEqual(self.book.get(2).ctx.round_budget, rounds)
+
+    def test_rejected_parent_makes_a_waiting_child_stale_down_the_chain(self):
+        self.walk(1, "submitted", "ok", "up_to_date")
+        self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40)
+        self.walk(2, "submitted", "ok", "pass", builds_on=1)       # WAIT_PARENT on 1
+        self.book.set_candidate(2, "2" * 40, "t" * 40, "a" * 40)
+        self.walk(3, "submitted", "ok", builds_on=2)                # VALIDATE on 2
+        res = self.book.take(1, "fail")
+        self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade],
+                         [(2, S.STALE, "parent_rejected")])
+        self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade[0][1].cascade],
+                         [(3, S.STALE, "parent_new_round")])
+
+    def test_a_slice_submitted_on_a_rejected_parent_is_left_alone(self):
+        # The event is sent at the rejection only: a later round on the
+        # REJECTED slice is the owner's choice, and a restart does not
+        # send it either.
+        self.walk(1, "submitted", "ok", "up_to_date")
+        self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40)
+        self.book.take(1, "fail")
+        self.walk(2, "submitted", "ok", builds_on=1)
+        self.assertEqual(self.book.get(2).state, S.VALIDATE)
+        again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
+        self.assertEqual(again.reconcile(), [])
+        self.assertEqual(again.get(2).state, S.VALIDATE)
 
     def test_new_round_of_parent_stops_validating_child(self):
         self.to_landing(1)

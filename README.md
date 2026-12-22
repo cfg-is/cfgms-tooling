@@ -891,7 +891,7 @@ the host under `~/.cache/cfgms-validator/logs/`.
   with caches made for that run. Dependabot PRs also use run caches.
 - A passing `(base branch, merge base, tree, image id)` is not run again:
   `VALIDATE_CACHED` posts `success` again.
-- At most `CFGMS_PR_VALIDATE_MAX` (default 1) PR validator runs at once (a
+- At most `CFGMS_PR_VALIDATE_MAX` (default 2) PR validator runs at once (a
   run counts from its start, before its container), and only when the host
   capacity gate has room (`VALIDATE_DEFERRED:resources`). A stale image
   defers (`image_stale`); `validate-pr` never rebuilds it.

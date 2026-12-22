@@ -99,10 +99,10 @@ token.
   group and the account is (the files of the run then get group `tss`).
   `CFGMS_FSM_ALLOW_CREDENTIALS_FILE=1` starts the
   owner with the credentials file. The owner does not need remote control.
-- **Models** **[F]**: the owner runs on Opus (`claude-opus-5-5`), set by an
-  `owner` segment in `model-routing.yaml` (read from the harness path, so the
-  owner cannot change its own model). A run that resumes keeps the model its
-  owner session started with; only a new run reads the segment. The container sets
+- **Models** **[F]**: the owner's model is the `owner` line of cfgms
+  `.claude/model-routing.yaml` (read from the harness path, so the owner
+  cannot change its own model). A new run reads it; a running or resumed
+  run keeps the model in its run snapshot. The container sets
   `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`: a helper with no model of its own
   runs on Sonnet. Order per the Claude Code docs: a model the owner passes
   for one call, then the `model:` line of the helper's definition, then this
@@ -283,6 +283,7 @@ VALIDATE ─fail─────────────────────�
 WAIT_PARENT ─parent merged────────────────────▶ SYNC
 SNAPSHOT, VALIDATE, WAIT_PARENT
          ─parent got a new round, closed or failed▶ STALE       (wake)
+         ─parent REJECTED─────────────────────▶ STALE           (wake; a running validator is killed)
 SYNC ─nothing to do / rebased cleanly─────────▶ VALIDATE
      ─conflict────────────────────────────────▶ REJECTED        (conflict files + wake)
 PUBLISH ─ok───────────────────────────────────▶ LANDING
@@ -1117,8 +1118,14 @@ owner that wants to leak.
   The names (`epic-<N>` lease and branch, `epics_*` lists, `--epic`) are not
   changed.
 - **Capacity**: one owner container counts as one agent. Each running
-  validator counts as in a story run. One validator runs at a time in an epic
-  run; a second slice waits, and a validator waits when the host is full.
+  validator counts as in a story run. An epic run runs up to
+  `CFGMS_FSM_VALIDATORS_PER_RUN` validators at a time (default 2; 1 is one
+  at a time), each in its own container (`cfg-validate-<target>-v<seq>`) and
+  temp folder (`cache/tmp-v/<seq>`). Each start asks the host gate; a
+  run's second validator also waits while another live epic run waits for
+  its first. A validator whose result no longer counts (its slice moved, or
+  the slice it builds on got a new round or was rejected) is killed, and its
+  result is recorded as discarded.
   Owners run at one time as the host's measured use allows, up to a hard
   launch limit. The host resource gate of `po-act.sh dispatch --epic`
   decides (`DISPATCH_DEFERRED:epic-<N>:resources`). It admits from measured
@@ -1381,7 +1388,10 @@ owner that wants to leak.
   run again with the same events; the turn lock makes it wait for the old
   process. A slice that was in SNAPSHOT goes to REJECTED (`interrupted`) and
   the owner submits it again. Submit requests found at the restart are
-  answered "submit again".
+  answered "submit again". Validator containers of the run (by the `run_id`
+  label) are removed with their clones and temp folders, and a slice in
+  VALIDATE is validated again. A signal (stop, interrupt) kills the run's
+  validators.
 - **Container lost** (host reboot): the supervisor starts a new container
   with the mounts decided again by the same rules (the trust file is a new
   one) and continues the same session with `--resume`. One event tells the

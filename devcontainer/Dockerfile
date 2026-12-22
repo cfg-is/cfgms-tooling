@@ -415,8 +415,11 @@ RUN chmod +x /usr/local/bin/init-firewall.sh /usr/local/bin/setup-env.sh /usr/lo
 # paths; the image's default ENTRYPOINT below is unchanged.
 COPY .claude/tooling/devcontainer/fsm-agent-entrypoint.sh /usr/local/bin/fsm-agent-entrypoint.sh
 COPY .claude/tooling/devcontainer/fsm-validate-entrypoint.sh /usr/local/bin/fsm-validate-entrypoint.sh
+COPY .claude/tooling/devcontainer/fsm-validate-make-shell.sh /usr/local/bin/fsm-validate-make-shell.sh
+COPY .claude/tooling/devcontainer/fsm-validate-timing.mk /usr/local/share/cfgms-agent/fsm/fsm-validate-timing.mk
 COPY .claude/tooling/devcontainer/fsm/prompts/ /usr/local/share/cfgms-agent/fsm/prompts/
 RUN chmod 0755 /usr/local/bin/fsm-agent-entrypoint.sh /usr/local/bin/fsm-validate-entrypoint.sh \
+    /usr/local/bin/fsm-validate-make-shell.sh \
     && chmod -R a+rX,go-w /usr/local/share/cfgms-agent/fsm
 
 # FSM `epic` mode: the owner container's entrypoint (it waits), the script

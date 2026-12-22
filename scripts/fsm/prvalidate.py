@@ -19,7 +19,7 @@ checks (PR state, draft, base, author trust). `start` does, in order:
   3. capacity, under the host capacity lock (<home>/capacity.lock) held up
      to the run's owner record, and checked again in the run (step 5): the
      host capacity gate (kind `review`: the validator may use the shared
-     review reserve) and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
+     review reserve) and CFGMS_PR_VALIDATE_MAX (default 2) live PR/develop
      runs (owner records of a living run, and running containers); full
      prints VALIDATE_DEFERRED:resources;
   4. the lease val-<target> (val-pr-N, val-develop); a living run of the same
@@ -127,8 +127,8 @@ timeout_min = validatorowners.timeout_min
 
 
 def max_running():
-    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "1")
-    return int(v) if v.isdigit() else 1
+    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "2")
+    return int(v) if v.isdigit() else 2
 
 
 def remote_url():

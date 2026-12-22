@@ -144,7 +144,16 @@ class DockerCLI:
 
     def running_names(self, prefix):
         """Names of the running containers whose name starts with `prefix`."""
-        proc = self._run(["ps", "--filter", f"name={prefix}", "--format", "{{.Names}}"], timeout=60)
+        return self.container_names(prefix)
+
+    def container_names(self, prefix, *, label="", all_states=False):
+        """Names of the containers whose name starts with `prefix`: running
+        ones, or with `all_states` also exited and created ones; with
+        `label` (`key=value`) only those that carry it."""
+        argv = ["ps"] + (["-a"] if all_states else []) + ["--filter", f"name={prefix}"]
+        if label:
+            argv += ["--filter", f"label={label}"]
+        proc = self._run(argv + ["--format", "{{.Names}}"], timeout=60)
         if proc.returncode != 0:
             raise DockerError(f"podman ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return [n for n in proc.stdout.decode().split() if n.startswith(prefix)]
