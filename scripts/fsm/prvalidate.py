@@ -19,7 +19,7 @@ checks (PR state, draft, base, author trust). `start` does, in order:
   3. capacity, under the host capacity lock (<home>/capacity.lock) held up
      to the run's owner record, and checked again in the run (step 5): the
      host capacity gate (kind `review`: the validator may use the shared
-     review reserve) and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
+     review reserve) and CFGMS_PR_VALIDATE_MAX (default 2) live PR/develop
      runs (owner records of a living run, and running containers); full
      prints VALIDATE_DEFERRED:resources;
   4. the lease val-<target> (val-pr-N, val-develop); a living run of the same
@@ -79,6 +79,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import adapters      # noqa: E402
+import runtime       # noqa: E402
 import basebranch    # noqa: E402
 import gitops        # noqa: E402
 import publish       # noqa: E402
@@ -126,8 +127,8 @@ timeout_min = validatorowners.timeout_min
 
 
 def max_running():
-    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "1")
-    return int(v) if v.isdigit() else 1
+    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "2")
+    return int(v) if v.isdigit() else 2
 
 
 def remote_url():
@@ -489,7 +490,7 @@ def live_targets(home, svc):
     try:
         names = svc.docker.running_names("cfg-validate-")
     except Exception as exc:
-        raise Deferred(f"resources (docker ps failed: {adapters.one_line(exc)[:80]})")
+        raise Deferred(f"resources (podman ps failed: {adapters.one_line(exc)[:80]})")
     live = {n.removeprefix("cfg-validate-") for n in names
             if re.fullmatch(r"cfg-validate-(pr-[0-9]+|develop)", n)}
     live |= {t for t, r in home.owners().items() if owner_live(r)}
@@ -876,6 +877,7 @@ def note_deferral(home, sha, target, reason, now=None):
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
+    runtime.exit_if_unsupported()
     home = Home()
     svc = Services()
     if a.cmd == "_run":

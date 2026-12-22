@@ -17,14 +17,14 @@
 
 set -euo pipefail
 
-# Container runtime selection (docker or rootless podman); defines the
-# `docker` function that every call below goes through.
+# The container program is podman; defines the `docker` function (a podman
+# alias) that every call below goes through.
 # shellcheck source=lib/container-runtime.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
 
-# Ensure Docker is running
+# Ensure podman works
 if ! docker info >/dev/null 2>&1; then
-  echo "ERROR: Docker is not running. Start Docker and retry."
+  echo "ERROR: podman is not working. Fix podman and retry."
   exit 1
 fi
 

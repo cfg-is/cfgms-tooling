@@ -27,7 +27,15 @@
 #      set here;
 #   3. as agent: copy the read-only candidate into /workspace (keeping its
 #      private .git, so `git diff --cached` and merge-base gates work);
-#   4. exec `make test-agent-complete`: the container's exit code is make's.
+#   4. run `make test-agent-complete`: the container's exit code is make's.
+#
+# Timing, so a long run can be split later (no change in what runs): each
+# phase prints a line with its UTC time and length. With the timing files of
+# the image (fsm-validate-timing.mk, fsm-validate-make-shell.sh) the
+# top-level make reads the timing makefile after the candidate's own, and a
+# line goes to stderr each time its target changes (fsv_make_args). Every
+# such line starts with `fsm-validate: `; scripts/fsm/validator.py reads the
+# log without them when it classifies a failure.
 #
 # Nothing in the candidate tree is read, sourced or executed before step 3.
 # The verdict is the supervisor's `docker wait`; the evidence is `docker logs`.
@@ -45,6 +53,10 @@ FSV_TMPDIR="${FSV_HOME}/.cache/fsm-tmp"
 FSV_FIREWALL_HARNESS=validator
 FSV_CGROUP_DIR=/sys/fs/cgroup
 FSV_API_SHARDS_MAX=8
+FSV_TIMING_MK=/usr/local/share/cfgms-agent/fsm/fsm-validate-timing.mk
+FSV_TIMING_SHELL=/usr/local/bin/fsm-validate-make-shell.sh
+# The same path as FSV_TIMING_STATE in fsm-validate-timing.mk.
+FSV_TIMING_STATE=/tmp/fsm-validate-timing
 # Memory budget per api.test shard: one -race api.test shard plus its share of
 # the link. An estimate, not a measurement: 8 shards in a 4 GiB container were
 # OOM-killed, so a shard needs more than 512 MiB; 1 GiB is the working figure.
@@ -221,6 +233,54 @@ fsv_copy_candidate() {
     cp -RP --preserve=mode,timestamps -- "${src}/." "${dest}/"
 }
 
+# fsv_utc <epoch> -- the time as 2026-01-02T03:04:05Z (a bash builtin, no fork).
+fsv_utc() {
+    local ts
+    TZ=UTC printf -v ts '%(%Y-%m-%dT%H:%M:%SZ)T' "$1"
+    printf '%s' "$ts"
+}
+
+# fsv_phase <name> <start epoch> -- one line: the phase ended, and its length.
+fsv_phase() {
+    local now="$EPOCHSECONDS"
+    printf 'fsm-validate: %s phase %s ended after %ss\n' "$(fsv_utc "$now")" "$1" "$((now - $2))"
+}
+
+# fsv_make_args -- the arguments of the top-level make, one per line: the
+# target alone, or `-f <the makefile make would read> -f FSV_TIMING_MK
+# <target>` when the image has the timing files and the makefile names
+# neither $(SHELL) nor $(.SHELLFLAGS) (the timing makefile replaces both for
+# the top-level recipes; a recipe that ran them by name would get the
+# wrapper). make's own choice of makefile is GNUmakefile, makefile, Makefile.
+fsv_make_args() {
+    local f mk=""
+    for f in GNUmakefile makefile Makefile; do
+        if [[ -f "$f" ]]; then
+            mk="$f"
+            break
+        fi
+    done
+    if [[ -n "$mk" && -r "$FSV_TIMING_MK" && -x "$FSV_TIMING_SHELL" ]] \
+            && ! grep -qE '\$[({](SHELL|\.SHELLFLAGS)[)}]' "$mk" 2>/dev/null; then
+        printf '%s\n' -f "$mk" -f "$FSV_TIMING_MK"
+    fi
+    printf '%s\n' "$FSV_TARGET"
+}
+
+# fsv_make_end <exit code> <start epoch> -- after make, on stderr: the last
+# timed target's length and make's own.
+fsv_make_end() {
+    local now="$EPOCHSECONDS" start="" cur="" last=""
+    if [[ -f "${FSV_TIMING_STATE}/current" ]]; then
+        read -r start cur < "${FSV_TIMING_STATE}/current" || true
+        if [[ -n "$cur" && "$start" =~ ^[0-9]+$ ]]; then
+            last="target ${cur} ended after $((now - start))s; "
+        fi
+    fi
+    printf 'fsm-validate: %s %smake %s exited %s after %ss\n' "$(fsv_utc "$now")" "$last" \
+        "$FSV_TARGET" "$1" "$((now - $2))" >&2
+}
+
 # Testability hook: fsm-entrypoints_test.sh sources this file to reach the
 # functions above without running anything.
 if [[ "${CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY:-}" == "1" ]]; then
@@ -234,7 +294,10 @@ mapfile -t FSV_ENV < <(fsv_env_assignments)
 
 # --- 1+2. Root: firewall, workspace ownership, then the scrubbed drop --------
 if [[ "$(id -u)" -eq 0 ]]; then
+    fsv_t0="$EPOCHSECONDS"
+    printf 'fsm-validate: %s phase firewall starts\n' "$(fsv_utc "$fsv_t0")"
     CFGMS_SECURITY_REVIEW_HARNESS="$FSV_FIREWALL_HARNESS" init-firewall.sh
+    fsv_phase firewall "$fsv_t0"
     if [[ -d "$FSV_WORKSPACE" ]]; then
         chown agent:agent "$FSV_WORKSPACE"
     fi
@@ -257,9 +320,19 @@ if ! fsv_firewall_active; then
 fi
 
 # --- 3. Candidate copy ---------------------------------------------------------
+fsv_t0="$EPOCHSECONDS"
 fsv_copy_candidate "$FSV_CANDIDATE" "$FSV_WORKSPACE"
+fsv_phase copy "$fsv_t0"
 cd "$FSV_WORKSPACE"
 
 # --- 4. The target; make's exit code is the container's -----------------------
+mapfile -t FSV_MAKE_ARGS < <(fsv_make_args)
+rm -rf "$FSV_TIMING_STATE"
+mkdir -p "$FSV_TIMING_STATE" 2>/dev/null || true
+fsv_t0="$EPOCHSECONDS"
 echo "fsm-validate: running make ${FSV_TARGET} in ${FSV_WORKSPACE}"
-exec make "$FSV_TARGET"
+printf 'fsm-validate: %s phase make starts\n' "$(fsv_utc "$fsv_t0")"
+fsv_rc=0
+make "${FSV_MAKE_ARGS[@]}" || fsv_rc=$?
+fsv_make_end "$fsv_rc" "$fsv_t0"
+exit "$fsv_rc"

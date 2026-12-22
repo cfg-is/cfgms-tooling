@@ -316,9 +316,13 @@ echo ""
 echo "== functional: docker run rendering (stubbed docker, not the daemon) =="
 FAKEBIN="$(mktemp -d)"
 SANDBOX="$(mktemp -d)"
+# A detached run as the podman fake logs it: the runtime adds keep-id, --user 0
+# and --init to every run (scripts/lib/container-runtime.sh).
+RUN_DETACHED="run --init --user 0 --userns=keep-id:uid=1000,gid=1000 -d"
+RUN_D="^${RUN_DETACHED}"
 trap 'rm -rf "$FAKEBIN" "$SANDBOX"' EXIT
 
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${DOCKER_CALL_LOG:?}"
 case "$1" in
@@ -328,7 +332,7 @@ case "$1" in
   *) exit 0 ;;
 esac
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 
 # Test doubles for the ollama systemd-service detection (Issue #4005). Both
 # default to "no systemd unit" so every pre-#4005 ollama test below (and
@@ -411,7 +415,7 @@ no_bundle_rc=$?
 set -e
 check_contains "missing --bundle-dir in plan mode is reported" "$no_bundle_out" "--mode plan requires --bundle-dir"
 if [[ "$no_bundle_rc" -ne 0 ]]; then ok "missing --bundle-dir exits non-zero"; else bad "missing --bundle-dir exits non-zero" "exited 0"; fi
-check_not_contains "missing --bundle-dir never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "missing --bundle-dir never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 # Plan mode with a --snapshot-dir but no --bundle-dir must ALSO refuse --
 # there is no fallback from the required bundle to a supplied snapshot.
 : > "$DOCKER_CALL_LOG"
@@ -426,7 +430,7 @@ no_bundle_with_snapshot_rc=$?
 set -e
 check_contains "plan mode with --snapshot-dir but no --bundle-dir still refuses" "$no_bundle_with_snapshot_out" "--mode plan requires --bundle-dir"
 if [[ "$no_bundle_with_snapshot_rc" -ne 0 ]]; then ok "plan mode never falls back to a supplied --snapshot-dir"; else bad "plan mode never falls back to a supplied --snapshot-dir" "exited 0"; fi
-check_not_contains "plan mode with --snapshot-dir but no --bundle-dir never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "plan mode with --snapshot-dir but no --bundle-dir never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — a missing --snapshot-dir in lane mode is a hard failure"
@@ -444,7 +448,7 @@ no_snapshot_rc=$?
 set -e
 check_contains "missing --snapshot-dir in lane mode is reported" "$no_snapshot_out" "requires --snapshot-dir"
 if [[ "$no_snapshot_rc" -ne 0 ]]; then ok "missing --snapshot-dir exits non-zero"; else bad "missing --snapshot-dir exits non-zero" "exited 0"; fi
-check_not_contains "missing --snapshot-dir never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "missing --snapshot-dir never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 : > "$DOCKER_CALL_LOG"
 plan_out=$(PATH="${FAKEBIN}:${PATH}" \
@@ -455,7 +459,7 @@ plan_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --bundle-dir "$BUNDLE_DIR" --mode plan 2>&1)
 check_contains "plan mode launch reports LAUNCHED_INVESTIGATOR" "$plan_out" "LAUNCHED_INVESTIGATOR:plan:fake-container-id"
 
-run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "rendered docker run mounts /workspace:ro" "$run_call" "/workspace:ro"
 echo ""
 echo "== REQUIRED TEST — PLAN-mode docker run argv mounts --bundle-dir at"
@@ -497,7 +501,7 @@ lane_out=$(PATH="${FAKEBIN}:${PATH}" \
     --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "lane mode launch reports LAUNCHED_INVESTIGATOR" "$lane_out" "LAUNCHED_INVESTIGATOR:claude-sonnet5:fake-container-id"
 
-lane_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+lane_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "lane mode mounts its own lane dir rw" "$lane_run_call" "${SWEEP_DIR}/lanes/claude-sonnet5:/workspace-out:rw"
 check_contains "lane mode mounts plan/ read-only" "$lane_run_call" "${SWEEP_DIR}/plan:/workspace-plan:ro"
 check_not_contains "lane mode does not mount any other lane" "$lane_run_call" "/lanes/claude-sonnet5:/workspace-plan"
@@ -546,7 +550,7 @@ harness_out=$(PATH="${FAKEBIN}:${PATH}" \
     --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "harness-mode launch reports LAUNCHED_INVESTIGATOR" "$harness_out" "LAUNCHED_INVESTIGATOR:claude-sonnet5:fake-container-id"
 
-harness_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+harness_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "--harness claude mounts ~/.claude/.credentials.json read-only" "$harness_run_call" "${SANDBOX}/HOME/.claude/.credentials.json:/home/agent/.claude/.credentials.json:ro"
 check_contains "--harness claude sets CFGMS_SECURITY_REVIEW_HARNESS=claude" "$harness_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=claude"
 check_contains "--model sonnet-5 sets CFGMS_SECURITY_REVIEW_MODEL=sonnet-5" "$harness_run_call" "CFGMS_SECURITY_REVIEW_MODEL=sonnet-5"
@@ -561,7 +565,7 @@ unwired_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode stub-lane \
     --harness stub --model stubmodel --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "an unwired --harness still dispatches (env vars set, no error)" "$unwired_out" "LAUNCHED_INVESTIGATOR:stub-lane:fake-container-id"
-unwired_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+unwired_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "an unwired --harness still sets CFGMS_SECURITY_REVIEW_HARNESS" "$unwired_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=stub"
 check_not_contains "an unwired --harness gets no claude credential mount" "$unwired_run_call" ".claude/.credentials.json"
 check_not_contains "verifier knobs are not forwarded when unset" "$unwired_run_call" "CFGMS_AGENTIC_VERIFIER_"
@@ -578,7 +582,7 @@ knob_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode stub-lane \
     --harness stub --model stubmodel --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "a lane launch with verifier knobs set still dispatches" "$knob_out" "LAUNCHED_INVESTIGATOR:stub-lane:fake-container-id"
-knob_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+knob_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "CFGMS_AGENTIC_VERIFIER_WORKERS is forwarded" "$knob_run_call" "CFGMS_AGENTIC_VERIFIER_WORKERS=2"
 check_contains "CFGMS_AGENTIC_VERIFIER_ALL is forwarded" "$knob_run_call" "CFGMS_AGENTIC_VERIFIER_ALL=1"
 check_contains "CFGMS_SECURITY_REVIEW_LANE_WORKERS is forwarded" "$knob_run_call" "CFGMS_SECURITY_REVIEW_LANE_WORKERS=5"
@@ -596,7 +600,7 @@ bad_workers_rc=$?
 set -e
 check_contains "a non-integer worker count is reported" "$bad_workers_out" "is not a positive integer"
 if [[ "$bad_workers_rc" -ne 0 ]]; then ok "a non-integer worker count exits non-zero"; else bad "a non-integer worker count exits non-zero" "exited 0"; fi
-check_not_contains "a non-integer worker count never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "a non-integer worker count never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 : > "$DOCKER_CALL_LOG"
 set +e
@@ -611,7 +615,7 @@ bad_lane_workers_rc=$?
 set -e
 check_contains "a non-positive lane worker count is reported" "$bad_lane_workers_out" "CFGMS_SECURITY_REVIEW_LANE_WORKERS='0' is not a positive integer"
 if [[ "$bad_lane_workers_rc" -ne 0 ]]; then ok "a non-positive lane worker count exits non-zero"; else bad "a non-positive lane worker count exits non-zero" "exited 0"; fi
-check_not_contains "a non-positive lane worker count never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "a non-positive lane worker count never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo '== REQUIRED TEST evidence — "--mode plan --harness <id>" is harness-gated'
@@ -635,7 +639,7 @@ plan_harness_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode plan \
     --harness claude --model sonnet-5 2>&1)
 check_contains "plan mode with --harness claude launches" "$plan_harness_out" "LAUNCHED_INVESTIGATOR:plan:fake-container-id"
-plan_harness_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+plan_harness_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_cred_mount_count "plan --harness claude renders exactly one credential mount" "$plan_harness_run_call" 1
 check_contains "plan --harness claude mounts the credential read-only" "$plan_harness_run_call" "${SANDBOX}/HOME/.claude/.credentials.json:/home/agent/.claude/.credentials.json:ro"
 check_contains "plan --harness claude sets CFGMS_SECURITY_REVIEW_HARNESS=claude" "$plan_harness_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=claude"
@@ -651,7 +655,7 @@ plan_foreign_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode plan \
     --harness stub --model stubmodel 2>&1)
 check_contains "plan mode with a non-claude --harness launches" "$plan_foreign_out" "LAUNCHED_INVESTIGATOR:plan:fake-container-id"
-plan_foreign_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+plan_foreign_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_cred_mount_count "plan --harness stub renders NO credential mount" "$plan_foreign_run_call" 0
 check_not_contains "plan --harness stub never sees the host Claude credential" "$plan_foreign_run_call" ".claude/.credentials.json"
 check_contains "plan --harness stub still sets CFGMS_SECURITY_REVIEW_HARNESS" "$plan_foreign_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=stub"
@@ -673,7 +677,7 @@ codex_out=$(PATH="${FAKEBIN}:${PATH}" \
     --harness codex --model gpt-5-codex --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "--harness codex launch reports LAUNCHED_INVESTIGATOR" "$codex_out" "LAUNCHED_INVESTIGATOR:codex-gpt5codex:fake-container-id"
 
-codex_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+codex_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "--harness codex mounts ~/.codex/auth.json read-only" "$codex_run_call" "${SANDBOX}/HOME/.codex/auth.json:/home/agent/.codex/auth.json:ro"
 check_contains "--harness codex sets CFGMS_SECURITY_REVIEW_HARNESS=codex" "$codex_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=codex"
 check_contains "--model gpt-5-codex sets CFGMS_SECURITY_REVIEW_MODEL=gpt-5-codex" "$codex_run_call" "CFGMS_SECURITY_REVIEW_MODEL=gpt-5-codex"
@@ -715,7 +719,7 @@ else
   bad "a codex lane with no host credential exits non-zero" "exited 0"
 fi
 check_contains "the failure is reported as credential_unavailable (matches security-review.sh's intentional-skip pattern)" "$codex_missing_out" "credential_unavailable"
-check_not_contains "no container is ever dispatched for the missing-credential codex lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "no container is ever dispatched for the missing-credential codex lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — a claude lane still dispatches normally even though this"
@@ -730,7 +734,7 @@ claude_still_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode claude-still-fine \
     --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "a claude lane on the same (codex-credential-less) host still dispatches" "$claude_still_out" "LAUNCHED_INVESTIGATOR:claude-still-fine:fake-container-id"
-claude_still_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+claude_still_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "the claude lane still mounts its own credential read-only" "$claude_still_run_call" "${NO_CODEX_HOME}/.claude/.credentials.json:/home/agent/.claude/.credentials.json:ro"
 
 echo ""
@@ -750,7 +754,7 @@ opencode_out=$(PATH="${FAKEBIN}:${PATH}" \
     --harness opencode --model big-pickle --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "--harness opencode launch reports LAUNCHED_INVESTIGATOR" "$opencode_out" "LAUNCHED_INVESTIGATOR:opencode-bigpickle:fake-container-id"
 
-opencode_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+opencode_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "--harness opencode mounts ~/.local/share/opencode/auth.json read-only" "$opencode_run_call" "${SANDBOX}/HOME/.local/share/opencode/auth.json:/home/agent/.local/share/opencode/auth.json:ro"
 check_contains "--harness opencode sets CFGMS_SECURITY_REVIEW_HARNESS=opencode" "$opencode_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=opencode"
 check_contains "--model big-pickle sets CFGMS_SECURITY_REVIEW_MODEL=big-pickle" "$opencode_run_call" "CFGMS_SECURITY_REVIEW_MODEL=big-pickle"
@@ -783,7 +787,7 @@ else
   bad "an opencode lane with no host credential exits non-zero" "exited 0"
 fi
 check_contains "the failure is reported as credential_unavailable (matches security-review.sh's intentional-skip pattern)" "$opencode_missing_out" "credential_unavailable"
-check_not_contains "no container is ever dispatched for the missing-credential opencode lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "no container is ever dispatched for the missing-credential opencode lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — a claude lane still dispatches normally even though this"
@@ -797,7 +801,7 @@ claude_still_out2=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode claude-still-fine-2 \
     --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "a claude lane on the same (opencode-credential-less) host still dispatches" "$claude_still_out2" "LAUNCHED_INVESTIGATOR:claude-still-fine-2:fake-container-id"
-claude_still_run_call2="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+claude_still_run_call2="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "the claude lane still mounts its own credential read-only" "$claude_still_run_call2" "${NO_OPENCODE_HOME}/.claude/.credentials.json:/home/agent/.claude/.credentials.json:ro"
 
 echo ""
@@ -818,7 +822,7 @@ ollama_out=$(PATH="${FAKEBIN}:${PATH}" \
     --harness ollama --model glm-5.3-flash:cloud --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "--harness ollama launch reports LAUNCHED_INVESTIGATOR" "$ollama_out" "LAUNCHED_INVESTIGATOR:ollama-glm-5.3-flash-cloud:fake-container-id"
 
-ollama_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+ollama_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "--harness ollama mounts id_ed25519 read-only at /home/agent/.ollama/" "$ollama_run_call" "${SANDBOX}/HOME/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 check_contains "--harness ollama mounts id_ed25519.pub read-only at /home/agent/.ollama/" "$ollama_run_call" "${SANDBOX}/HOME/.ollama/id_ed25519.pub:/home/agent/.ollama/id_ed25519.pub:ro"
 check_not_contains "--harness ollama never mounts the ~/.ollama directory itself" "$ollama_run_call" "${SANDBOX}/HOME/.ollama:/home/agent/.ollama:ro"
@@ -842,7 +846,7 @@ agent_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode opencode_agent-glm-5.3-flash-cloud \
     --harness opencode_agent --model glm-5.3-flash:cloud --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "--harness opencode_agent launch reports LAUNCHED_INVESTIGATOR" "$agent_out" "LAUNCHED_INVESTIGATOR:opencode_agent-glm-5.3-flash-cloud:fake-container-id"
-agent_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+agent_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "--harness opencode_agent mounts id_ed25519 read-only" "$agent_run_call" "${SANDBOX}/HOME/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 check_contains "--harness opencode_agent sets CFGMS_SECURITY_REVIEW_HARNESS=opencode_agent" "$agent_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=opencode_agent"
 check_not_contains "--harness opencode_agent never mounts the OpenCode Zen credential" "$agent_run_call" "opencode/auth.json"
@@ -871,7 +875,7 @@ else
   bad "an ollama lane with no host credential exits non-zero" "exited 0"
 fi
 check_contains "the failure is reported as credential_unavailable (matches security-review.sh's intentional-skip pattern)" "$ollama_missing_out" "credential_unavailable"
-check_not_contains "no container is ever dispatched for the missing-credential ollama lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "no container is ever dispatched for the missing-credential ollama lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — an ollama lane with id_ed25519 present but"
@@ -899,7 +903,7 @@ else
   bad "an ollama lane with id_ed25519.pub missing exits non-zero" "exited 0"
 fi
 check_contains "the pub-key-missing failure is reported as credential_unavailable" "$ollama_missing_pub_out" "credential_unavailable"
-check_not_contains "no container is ever dispatched when only id_ed25519.pub is missing" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "no container is ever dispatched when only id_ed25519.pub is missing" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — a claude lane still dispatches normally even though this"
@@ -913,7 +917,7 @@ claude_still_out3=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode claude-still-fine-3 \
     --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "a claude lane on the same (ollama-credential-less) host still dispatches" "$claude_still_out3" "LAUNCHED_INVESTIGATOR:claude-still-fine-3:fake-container-id"
-claude_still_run_call3="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+claude_still_run_call3="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "the claude lane still mounts its own credential read-only" "$claude_still_run_call3" "${NO_OLLAMA_HOME}/.claude/.credentials.json:/home/agent/.claude/.credentials.json:ro"
 
 echo ""
@@ -936,7 +940,7 @@ ollama_svc_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode ollama-service-managed \
     --harness ollama --model glm-5.3-flash:cloud --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "service-managed ollama launch reports LAUNCHED_INVESTIGATOR" "$ollama_svc_out" "LAUNCHED_INVESTIGATOR:ollama-service-managed:fake-container-id"
-ollama_svc_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+ollama_svc_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "mounts the service account's id_ed25519" "$ollama_svc_run_call" "${OLLAMA_SERVICE_HOME}/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 check_contains "mounts the service account's id_ed25519.pub" "$ollama_svc_run_call" "${OLLAMA_SERVICE_HOME}/.ollama/id_ed25519.pub:/home/agent/.ollama/id_ed25519.pub:ro"
 check_not_contains "never falls back to mounting the invoking user's \$HOME/.ollama key" "$ollama_svc_run_call" "${SANDBOX}/HOME/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
@@ -962,7 +966,7 @@ ollama_root_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode ollama-service-root \
     --harness ollama --model glm-5.3-flash:cloud --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "empty-User= (root) service launch reports LAUNCHED_INVESTIGATOR" "$ollama_root_out" "LAUNCHED_INVESTIGATOR:ollama-service-root:fake-container-id"
-ollama_root_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+ollama_root_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "empty User= resolves to root's home, not \$HOME" "$ollama_root_run_call" "${ROOT_SERVICE_HOME}/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 check_not_contains "empty User= never falls through to \$HOME/.ollama" "$ollama_root_run_call" "${SANDBOX}/HOME/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 
@@ -978,7 +982,7 @@ ollama_nounit_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode ollama-no-unit \
     --harness ollama --model glm-5.3-flash:cloud --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "no-unit launch reports LAUNCHED_INVESTIGATOR" "$ollama_nounit_out" "LAUNCHED_INVESTIGATOR:ollama-no-unit:fake-container-id"
-ollama_nounit_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+ollama_nounit_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "no unit found: mounts \$HOME/.ollama as before" "$ollama_nounit_run_call" "${SANDBOX}/HOME/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 
 echo ""
@@ -1009,7 +1013,7 @@ fi
 check_contains "the failure is reported as credential_unavailable" "$ollama_svc_missing_out" "credential_unavailable"
 check_contains "the failure message says 'key not signed in', not a generic auth error" "$ollama_svc_missing_out" "key not signed in"
 check_contains "the failure message names the service account it checked" "$ollama_svc_missing_out" "ollama.service systemd unit's account (ollama)"
-check_not_contains "no container is ever dispatched" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "no container is ever dispatched" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST (Issue #4005) — --ollama-key-dir bypasses systemd"
@@ -1031,7 +1035,7 @@ ollama_explicit_out=$(PATH="${FAKEBIN}:${PATH}" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode ollama-explicit-key-dir \
     --harness ollama --model glm-5.3-flash:cloud --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" --ollama-key-dir "$EXPLICIT_KEY_DIR" 2>&1)
 check_contains "--ollama-key-dir launch reports LAUNCHED_INVESTIGATOR" "$ollama_explicit_out" "LAUNCHED_INVESTIGATOR:ollama-explicit-key-dir:fake-container-id"
-ollama_explicit_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+ollama_explicit_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "mounts the --ollama-key-dir path, not the detected service home" "$ollama_explicit_run_call" "${EXPLICIT_KEY_DIR}/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 check_not_contains "never mounts the systemd-detected service home despite the unit being present" "$ollama_explicit_run_call" "${OLLAMA_SERVICE_HOME}/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 
@@ -1066,7 +1070,7 @@ for bad_mode in ".." "." "../.." "lanes/../../../.." "a/b" "/etc" "$rel_escape" 
   set -e
   check_contains "refuses --mode '${bad_mode}'" "$trav_out" "INVESTIGATOR_REFUSED:invalid_mode"
   if [[ "$trav_rc" -ne 0 ]]; then ok "--mode '${bad_mode}' exits non-zero"; else bad "--mode '${bad_mode}' exits non-zero" "exited 0"; fi
-  if grep -q '^run -d' "$DOCKER_CALL_LOG"; then
+  if grep -q "$RUN_D" "$DOCKER_CALL_LOG"; then
     bad "--mode '${bad_mode}' never reaches docker run" "a container was launched"
   else
     ok "--mode '${bad_mode}' never reaches docker run"
@@ -1124,7 +1128,7 @@ for escape_mode in plan escapelane; do
   else
     bad "--mode '${escape_mode}' plan/ escape exits 2" "actual rc: ${plan_escape_rc}"
   fi
-  if grep -q '^run -d' "$DOCKER_CALL_LOG"; then
+  if grep -q "$RUN_D" "$DOCKER_CALL_LOG"; then
     bad "--mode '${escape_mode}' never reaches docker run with a symlinked plan/" "a container was launched"
   else
     ok "--mode '${escape_mode}' never reaches docker run with a symlinked plan/"
@@ -1181,7 +1185,7 @@ for escape_mode in escapelane; do
   else
     bad "--mode '${escape_mode}' snapshot dir escape exits 2" "actual rc: ${snapshot_escape_rc}"
   fi
-  if grep -q '^run -d' "$DOCKER_CALL_LOG"; then
+  if grep -q "$RUN_D" "$DOCKER_CALL_LOG"; then
     bad "--mode '${escape_mode}' never reaches docker run with a symlinked --snapshot-dir" "a container was launched"
   else
     ok "--mode '${escape_mode}' never reaches docker run with a symlinked --snapshot-dir"
@@ -1231,7 +1235,7 @@ if [[ "$bundle_escape_rc" -eq 2 ]]; then
 else
   bad "plan mode bundle dir escape exits 2" "actual rc: ${bundle_escape_rc}"
 fi
-if grep -q '^run -d' "$DOCKER_CALL_LOG"; then
+if grep -q "$RUN_D" "$DOCKER_CALL_LOG"; then
   bad "plan mode never reaches docker run with a symlinked --bundle-dir" "a container was launched"
 else
   ok "plan mode never reaches docker run with a symlinked --bundle-dir"
@@ -1268,7 +1272,7 @@ else
   bad "--snapshot-dir outside the sweep tree exits 2" "actual rc: ${outside_snapshot_rc}"
 fi
 check_not_contains "--snapshot-dir outside the sweep tree never reaches docker run" \
-  "$(cat "$DOCKER_CALL_LOG")" "run -d"
+  "$(cat "$DOCKER_CALL_LOG")" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — a --bundle-dir pointed entirely outside the sweep tree"
@@ -1293,7 +1297,7 @@ else
   bad "--bundle-dir outside the sweep tree exits non-zero" "exited 0"
 fi
 check_not_contains "--bundle-dir outside the sweep tree never reaches docker run" \
-  "$(cat "$DOCKER_CALL_LOG")" "run -d"
+  "$(cat "$DOCKER_CALL_LOG")" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST evidence — the API-key credential mechanism is retired in"
@@ -1304,7 +1308,7 @@ check_not_contains "_investigator_cred_cleanup_watcher no longer defined" "$disp
 
 echo ""
 echo "== functional: container-exists guard refuses a duplicate launch =="
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${DOCKER_CALL_LOG:?}"
 case "$1" in
@@ -1312,7 +1316,7 @@ case "$1" in
   *) exit 0 ;;
 esac
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 set +e
 dup_out=$(PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
@@ -1334,7 +1338,7 @@ echo "== REQUIRED TEST evidence — an exited container is reaped and the relaun
 # INVESTIGATOR_REFUSED:...:container_exists instead of relaunching.
 : > "$DOCKER_CALL_LOG"
 CONTAINER_NAME="cfg-agent-investigator-$(basename "$SWEEP_DIR")-plan"
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${DOCKER_CALL_LOG:?}"
 case "$1" in
@@ -1344,7 +1348,7 @@ case "$1" in
   *) exit 0 ;;
 esac
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 set +e
 reap_out=$(PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
@@ -1356,7 +1360,7 @@ set -e
 check_contains "an exited container is reaped, then a new one is launched" "$reap_out" "LAUNCHED_INVESTIGATOR:plan:fake-container-id-reaped"
 if [[ "$reap_rc" -eq 0 ]]; then ok "relaunch after reap exits 0"; else bad "relaunch after reap exits 0" "actual rc: ${reap_rc}"; fi
 check_contains "the exited container is removed before relaunch" "$(cat "$DOCKER_CALL_LOG")" "rm -f ${CONTAINER_NAME}"
-check_contains "docker run is actually invoked after the reap" "$(cat "$DOCKER_CALL_LOG")" "run -d"
+check_contains "docker run is actually invoked after the reap" "$(cat "$DOCKER_CALL_LOG")" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST evidence — a genuinely still-running container is refused, never reaped (Issue #3930) =="
@@ -1364,7 +1368,7 @@ echo "== REQUIRED TEST evidence — a genuinely still-running container is refus
 # still alive (running/restarting/created) must never be removed or raced --
 # only "exited" is safe to reap. This must remain true after the fix above.
 : > "$DOCKER_CALL_LOG"
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${DOCKER_CALL_LOG:?}"
 case "$1" in
@@ -1372,7 +1376,7 @@ case "$1" in
   *) exit 0 ;;
 esac
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 set +e
 running_out=$(PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
@@ -1384,7 +1388,7 @@ set -e
 check_contains "a still-running container is refused" "$running_out" "INVESTIGATOR_REFUSED:plan:container_exists"
 if [[ "$running_rc" -eq 3 ]]; then ok "still-running refusal exits 3"; else bad "still-running refusal exits 3" "actual rc: ${running_rc}"; fi
 check_not_contains "a still-running container is never removed" "$(cat "$DOCKER_CALL_LOG")" "rm -f"
-check_not_contains "a still-running container is never raced with a new launch" "$(cat "$DOCKER_CALL_LOG")" "run -d"
+check_not_contains "a still-running container is never raced with a new launch" "$(cat "$DOCKER_CALL_LOG")" "$RUN_DETACHED"
 
 echo ""
 echo "== functional: missing sweep directory is a hard failure =="
@@ -1421,7 +1425,7 @@ LANE_ENTRYPOINT_B="${SANDBOX}/lane-entrypoint-b.py"
 printf 'lane entrypoint content A\n' > "$LANE_ENTRYPOINT_A"
 printf 'lane entrypoint content B\n' > "$LANE_ENTRYPOINT_B"
 
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${DOCKER_CALL_LOG:?}"
 case "$1" in
@@ -1431,7 +1435,7 @@ case "$1" in
   *) exit 0 ;;
 esac
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 
 HID_SWEEP_DIR="${SANDBOX}/sweep-hid/2026-09-05T0000Z-hid"
 mkdir -p "${HID_SWEEP_DIR}/plan" "${HID_SWEEP_DIR}/lanes"
@@ -1532,7 +1536,7 @@ missing_profile_rc=$?
 set -e
 check_contains "missing investigator agent profile is reported" "$missing_profile_out" "investigator agent profile not found"
 if [[ "$missing_profile_rc" -ne 0 ]]; then ok "missing agent profile exits non-zero"; else bad "missing agent profile exits non-zero" "exited 0"; fi
-check_not_contains "missing agent profile never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "run -d"
+check_not_contains "missing agent profile never reaches docker run" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 printf 'investigator agent profile v1\n' > "$AGENT_PROFILE_FIXTURE"
 
 echo ""
@@ -1545,7 +1549,7 @@ echo "   investigator' fails closed with 'not found' before the planner ever"
 echo "   runs. Removing this mount is exactly the regression this test guards"
 echo "   against =="
 run_hid_launch plan "" >/dev/null
-plan_profile_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+plan_profile_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "plan mode mounts the agent profile read-only at the user-level agents path" \
   "$plan_profile_run_call" "${HARNESS_ID_REPO}/.claude/agents/investigator.md:/home/agent/.claude/agents/investigator.md:ro"
 
@@ -1619,7 +1623,7 @@ echo "== functional — harness_identity.json shape and the env var injection ==
 last_hid_json="${HID_SWEEP_DIR}/harness_identity.json"
 check_contains "harness_identity.json records the sha256 algorithm" "$(cat "$last_hid_json")" '"algorithm": "sha256"'
 check_contains "harness_identity.json lists investigator-entrypoint.sh" "$(cat "$last_hid_json")" 'investigator-entrypoint.sh'
-last_hid_run_call="$(grep '^run -d' "$DOCKER_CALL_LOG" | tail -1)"
+last_hid_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "the container env carries CFGMS_SECURITY_REVIEW_HARNESS_IDENTITY" "$last_hid_run_call" "CFGMS_SECURITY_REVIEW_HARNESS_IDENTITY=${hash_sibling_after}"
 
 echo ""
@@ -1723,7 +1727,7 @@ check_contains "capture is defined as a helper" "$dispatch_src" \
 # would leave an empty log indistinguishable from a working capture. This stub
 # makes `docker logs` emit, so "non-empty" actually means the capture ran AND
 # its output reached the file.
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 echo "$*" >> "${DOCKER_CALL_LOG:?}"
 case "$1" in
@@ -1734,7 +1738,7 @@ case "$1" in
   *)    exit 0 ;;
 esac
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 
 : > "$DOCKER_CALL_LOG"
 rm -rf "${SWEEP_DIR}/container-logs"

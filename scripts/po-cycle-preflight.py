@@ -2879,7 +2879,7 @@ def auto_close_merged_items(degraded_reasons=None, epic_nums=frozenset()):
 
 
 def _container_binary():
-    """docker or podman, as selected by scripts/fsm/runtime.py."""
+    """podman (scripts/fsm/runtime.py)."""
     path = Path(__file__).resolve().parent / "fsm" / "runtime.py"
     spec = importlib.util.spec_from_file_location("fsm_runtime", str(path))
     mod = importlib.util.module_from_spec(spec)
@@ -3624,8 +3624,10 @@ def validator_gate_live():
 
 
 def validator_max_running():
-    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "1")
-    return int(v) if v.isdigit() else 1
+    """CFGMS_PR_VALIDATE_MAX, default 2: a bound on PR and base-branch runs.
+    The host capacity gate, which each run asks, is the real limit."""
+    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "2")
+    return int(v) if v.isdigit() else 2
 
 
 def _validatorowners():

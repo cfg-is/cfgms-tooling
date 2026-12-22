@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The PR and base-branch validator (scripts/fsm/prvalidate.py,
 agent-dispatch.sh validate-pr / validate-develop / cleanup-stale; DESIGN.md
-§7.1). Fake docker and fake gh on PATH (scripts/tests/fsm_fakes): no real
+§7.1). Fake podman and fake gh on PATH (scripts/tests/fsm_fakes): no real
 container runs and no status reaches GitHub."""
 import json
 import os
@@ -213,9 +213,10 @@ class TestStartPR(Base):
         self.assertEqual((rc, out[:35]), (0, "VALIDATE_DEFERRED:resources (CAPACI"))
         self.seed_containers({"cfg-validate-pr-9": {"status": "running", "exit_code": 0,
                                                     "labels": {"cfg-agent": "true"}, "logs": ""}})
-        rc, out, _ = self.start("--pr", "7", "--head", head)
+        rc, out, _ = self.start("--pr", "7", "--head", head, CFGMS_PR_VALIDATE_MAX="1")
         self.assertEqual(out, "VALIDATE_DEFERRED:resources (validators 1/1)")
-        rc, out, _ = self.start("--pr", "7", "--head", head, CFGMS_PR_VALIDATE_MAX="2")
+        # the default is 2: the capacity gate, not the count, is the limit
+        rc, out, _ = self.start("--pr", "7", "--head", head)
         self.assertTrue(out.startswith("VALIDATE_DISPATCHED"), out)
         self.assertEqual([s["state"] for s in self.statuses(head)], ["pending", "success"],
                          "nothing posted while deferred")
@@ -461,7 +462,7 @@ class TestReviewFixes(DispatchBase):
         # its container has not started yet
         head = self.pr(7)
         self.owner("pr-9", "c" * 40)
-        rc, out, _ = self.start("--pr", "7", "--head", head)
+        rc, out, _ = self.start("--pr", "7", "--head", head, CFGMS_PR_VALIDATE_MAX="1")
         self.assertEqual(out, "VALIDATE_DEFERRED:resources (validators 1/1)")
         self.assertEqual(self.statuses(), [])
         # a dead process's record does not hold the slot
@@ -628,7 +629,7 @@ class TestReReview(DispatchBase):
         job = self.vhome / "jobs" / "pr-9-livetok.json"
         job.write_text("{}")
         os.utime(job, (old, old))
-        rc, out, _ = self.start("--pr", "7", "--head", head)
+        rc, out, _ = self.start("--pr", "7", "--head", head, CFGMS_PR_VALIDATE_MAX="1")
         self.assertEqual(out, "VALIDATE_DEFERRED:resources (validators 1/1)", "the live run holds the slot")
         self.assertTrue(dirs["clones/pr-9-livetok"].exists())
         self.assertTrue(dirs["caches/pr-9-livetok"].exists())

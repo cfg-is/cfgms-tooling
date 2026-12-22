@@ -840,8 +840,8 @@ run_epic_slots() {  # run_epic_slots <stand-in name>
 # A fake docker answers the gate's runtime questions: no agent containers,
 # and the sandbox as the image root whose disk it measures.
 mkdir -p "${SANDBOX}/capbin"
-printf '#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "%s"\nexit 0\n' "$SANDBOX" > "${SANDBOX}/capbin/docker"
-chmod +x "${SANDBOX}/capbin/docker"
+printf '#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "%s"\nexit 0\n' "$SANDBOX" > "${SANDBOX}/capbin/podman"
+chmod +x "${SANDBOX}/capbin/podman"
 real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pinned running count
   # Injected host figures (cores, load, memory, disk, clock, runs): nothing
   # is read from the live host.

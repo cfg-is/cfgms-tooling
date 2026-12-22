@@ -278,9 +278,7 @@ def start(pr, head, body=None):
 
 
 def _container_binary():
-    """docker or podman, as selected by scripts/fsm/runtime.py (the host
-    setting). The review containers run under that runtime, so their state
-    must be read from the same one."""
+    """podman (scripts/fsm/runtime.py), where the review containers run."""
     import importlib.util
     path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fsm", "runtime.py")
     spec = importlib.util.spec_from_file_location("fsm_runtime", path)

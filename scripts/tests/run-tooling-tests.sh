@@ -106,9 +106,9 @@ if [[ "$TOOLING_ROOT_PHYS" != "$REPO_ROOT_PHYS/.claude/tooling" ]]; then
 fi
 
 # No test may reach the host's real container runtime. lib-test-runtime.sh
-# pins CFGMS_CONTAINER_RUNTIME=docker, points CFGMS_CONTAINER_RUNTIME_FILE at
-# a path that does not exist (so a host file that says podman is not read) and
-# puts runtime-guard/ first on PATH; every child inherits all three. A call
+# pins CFGMS_CONTAINER_RUNTIME=podman, points CFGMS_CONTAINER_RUNTIME_FILE at
+# a path that does not exist (so no host file is read) and puts
+# runtime-guard/ first on PATH; every child inherits all three. A call
 # that reaches runtime-guard/docker or runtime-guard/podman came from no fake:
 # it is recorded in TOOLING_TEST_RUNTIME_GUARD_LOG and check_runtime_guard_log
 # fails the run. A nested run of this script keeps the outer run's log.
@@ -1979,11 +1979,11 @@ print('PASS')
 PYEOF
 
     # preflight lists agent containers and asks the capacity gate, which
-    # measures the runtime's image disk: a fake docker reports no containers
+    # measures the runtime's image disk: a fake podman reports no containers
     # and the temp dir as that disk.
     mkdir -p "${tmp_dir}/bin"
-    printf '#!/bin/sh\n[ "$1" = info ] && echo "%s"\nexit 0\n' "$tmp_dir" > "${tmp_dir}/bin/docker"
-    chmod +x "${tmp_dir}/bin/docker"
+    printf '#!/bin/sh\n[ "$1" = info ] && echo "%s"\nexit 0\n' "$tmp_dir" > "${tmp_dir}/bin/podman"
+    chmod +x "${tmp_dir}/bin/podman"
 
     local exit_code=0
     PATH="${tmp_dir}/bin:${PATH}" python3 "$tmp_py" 2>&1 || exit_code=$?
@@ -2198,8 +2198,8 @@ test_cleanup_issue_item_mode() {
     # A fake docker that knows no container: cleanup-issue copies files out of
     # and removes the item container, which must never be a real one.
     mkdir -p "${tmp_dir}/bin"
-    printf '#!/bin/sh\necho "Error: No such container" >&2\nexit 1\n' > "${tmp_dir}/bin/docker"
-    chmod +x "${tmp_dir}/bin/docker"
+    printf '#!/bin/sh\necho "Error: No such container" >&2\nexit 1\n' > "${tmp_dir}/bin/podman"
+    chmod +x "${tmp_dir}/bin/podman"
 
     local output exit_code=0
     output=$(PATH="${tmp_dir}/bin:${PATH}" CFGMS_TEST_REPO_ROOT="$(pwd)" CFGMS_TEST_WORKTREE_BASE="$worktree_dir" \
@@ -2278,11 +2278,11 @@ GHEOF
     chmod +x "${tmp_dir}/gh"
 
     # Mock docker: returns empty (no existing containers or images)
-    cat > "${tmp_dir}/docker" << 'DOCKEREOF'
+    cat > "${tmp_dir}/podman" << 'DOCKEREOF'
 #!/usr/bin/env bash
 exit 0
 DOCKEREOF
-    chmod +x "${tmp_dir}/docker"
+    chmod +x "${tmp_dir}/podman"
 
     local output exit_code=0
     output=$(
@@ -2660,8 +2660,8 @@ case "$1 $2" in
   *) exit 0 ;;
 esac
 GHEOF
-    printf '#!/usr/bin/env bash\n[[ "$1" == run ]] && { echo FAKE_DOCKER_RUN >&2; exit 99; }\nexit 0\n' > "${tmp_dir}/docker"
-    chmod +x "${tmp_dir}/gh" "${tmp_dir}/docker"
+    printf '#!/usr/bin/env bash\n[[ "$1" == run ]] && { echo FAKE_DOCKER_RUN >&2; exit 99; }\nexit 0\n' > "${tmp_dir}/podman"
+    chmod +x "${tmp_dir}/gh" "${tmp_dir}/podman"
     for status in "CREDS_MISSING:no host credentials" "CREDS_ERROR:docker unreachable"; do
         exit_code=0
         output=$(PATH="${tmp_dir}:${PATH}" CFGMS_TEST_CREDS_STATUS="$status" \
@@ -2700,7 +2700,7 @@ test_dispatch_image_gate_hermetic() {
     # Fake `docker`: an image label that never matches any checkout hash, and
     # a loud failure on anything that would build, tag or run. Fake `gh`: a
     # readable PR head. Mock dispatch: trusted author.
-    cat > "${tmp_dir}/docker" << 'DOCKEREOF'
+    cat > "${tmp_dir}/podman" << 'DOCKEREOF'
 #!/usr/bin/env bash
 case "$1" in
     inspect) echo "forced-stale-label" ;;
@@ -2711,7 +2711,7 @@ esac
 DOCKEREOF
     printf '#!/usr/bin/env bash\ncase "$*" in *headRefOid*) echo 1111111111111111111111111111111111111111 ;; esac\nexit 0\n' > "${tmp_dir}/gh"
     printf '#!/usr/bin/env bash\n[[ "$1" == check-pr-author ]] && exit 0\necho "MOCK_UNEXPECTED:$*" >&2; exit 1\n' > "${tmp_dir}/mock-dispatch.sh"
-    chmod +x "${tmp_dir}/docker" "${tmp_dir}/gh" "${tmp_dir}/mock-dispatch.sh"
+    chmod +x "${tmp_dir}/podman" "${tmp_dir}/gh" "${tmp_dir}/mock-dispatch.sh"
 
     local output exit_code=0
     output=$(
@@ -3996,7 +3996,7 @@ test_suites_source_runtime_guard() {
 
 # The guard itself: under lib-test-runtime.sh a docker or podman call with no
 # fake fails, is logged, and never reaches the host program; a fake put before
-# it on PATH wins; and a host runtime file that says podman is not read.
+# it on PATH wins; and a host runtime file that says docker is not read.
 test_runtime_guard_blocks_unfaked_calls() {
     log_test "Testing the runtime guard blocks a docker/podman call with no fake..."
     local tmp_dir
@@ -4005,32 +4005,32 @@ test_runtime_guard_blocks_unfaked_calls() {
     local lib="${REPO_ROOT}/.claude/tooling/scripts/tests/lib-test-runtime.sh"
     local rt="${REPO_ROOT}/.claude/tooling/scripts/lib/container-runtime.sh"
     mkdir -p "$tmp_dir/home/.config/cfgms" "$tmp_dir/fake"
-    echo podman > "$tmp_dir/home/.config/cfgms/container-runtime"
-    printf '#!/bin/sh\necho "fake-docker $*"\n' > "$tmp_dir/fake/docker"
-    chmod +x "$tmp_dir/fake/docker"
+    echo docker > "$tmp_dir/home/.config/cfgms/container-runtime"
+    printf '#!/bin/sh\necho "fake-podman $*"\n' > "$tmp_dir/fake/podman"
+    chmod +x "$tmp_dir/fake/podman"
     local out rc=0
-    # A host whose file says podman, with a stale selection in the environment.
-    out=$(env -u CFGMS_CONTAINER_RUNTIME_FILE HOME="$tmp_dir/home" CFGMS_CONTAINER_RUNTIME=podman \
+    # A host whose file says docker, with a stale selection in the environment.
+    out=$(env -u CFGMS_CONTAINER_RUNTIME_FILE HOME="$tmp_dir/home" CFGMS_CONTAINER_RUNTIME=docker \
         TOOLING_TEST_RUNTIME_GUARD_LOG="$tmp_dir/guard.log" TOOLING_TEST_RUNTIME_GUARD_SUITE=self \
-        bash -c 'source "$1"; source "$2"; echo "rt=$CFGMS_CONTAINER_RUNTIME"; docker ps -q; echo "rc=$?"; podman info; echo "rc=$?"' \
+        bash -c 'source "$1"; source "$2"; echo "rt=$CFGMS_CONTAINER_RUNTIME"; docker ps -q; echo "rc=$?"; command docker info; echo "rc=$?"' \
         _ "$lib" "$rt" 2>&1) || rc=$?
-    if [[ $rc -ne 0 ]] || ! grep -qx "rt=docker" <<<"$out" || [[ "$(grep -c '^rc=1$' <<<"$out")" -ne 2 ]]; then
-        log_fail "runtime guard: expected runtime docker and both calls to fail (rc=${rc}): ${out}"
+    if [[ $rc -ne 0 ]] || ! grep -qx "rt=podman" <<<"$out" || [[ "$(grep -c '^rc=1$' <<<"$out")" -ne 2 ]]; then
+        log_fail "runtime guard: expected runtime podman and both calls to fail (rc=${rc}): ${out}"
         return
     fi
     if [[ "$(grep -c . "$tmp_dir/guard.log" 2>/dev/null)" -ne 2 ]] \
-        || ! grep -q '^docker suite=self .* argv=ps -q$' "$tmp_dir/guard.log" \
-        || ! grep -q '^podman suite=self .* argv=info$' "$tmp_dir/guard.log"; then
+        || ! grep -q '^podman suite=self .* argv=ps -q$' "$tmp_dir/guard.log" \
+        || ! grep -q '^docker suite=self .* argv=info$' "$tmp_dir/guard.log"; then
         log_fail "runtime guard: expected both calls in the guard log, got: $(cat "$tmp_dir/guard.log" 2>/dev/null)"
         return
     fi
     out=$(TOOLING_TEST_RUNTIME_GUARD_LOG="$tmp_dir/guard2.log" \
         bash -c 'source "$1"; PATH="$3:$PATH"; source "$2"; docker ps -q' _ "$lib" "$rt" "$tmp_dir/fake" 2>&1) || rc=$?
-    if [[ "$out" != "fake-docker ps -q" || -s "$tmp_dir/guard2.log" ]]; then
+    if [[ "$out" != "fake-podman ps -q" || -s "$tmp_dir/guard2.log" ]]; then
         log_fail "runtime guard: a fake before the guard on PATH must answer (got '${out}')"
         return
     fi
-    log_pass "runtime guard: unfaked docker/podman calls fail and are logged; a fake wins; a host podman file is not read"
+    log_pass "runtime guard: unfaked docker/podman calls fail and are logged; a fake wins; a host docker file is not read"
 }
 
 TOOLING_TABLE=(
