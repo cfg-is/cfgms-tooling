@@ -75,7 +75,7 @@ before this rule) blocks nothing.
 reasons: epic_closed, run_live:<run>:<status>, lease_held:<holder>,
 lease_unknown, no_ended_run, not_last_run:<run>, last_run_not_report:<state>,
 not_audited, audited_as:<verdict>, not_in_scope, base_mismatch,
-needs_diagnosis, repeated_change, repeated_diagnosis, <name>_too_short |
+needs_diagnosis, repeated_change, repeated_diagnosis, change_is_diagnosis, <name>_too_short |
 <name>_too_long | <name>_too_few_words | <name>_has_control_characters |
 <name>_missing (name: diagnosis or change; also for the first run, when a text is given
 and is not valid), comments_unreadable, issue_unreadable, poster_unknown,
@@ -583,7 +583,9 @@ def fix_prior(runs, entries, current):
     last person's start (a person_start run, or a person entry): the ledger
     and the audit-fix.json files joined by run id. A record for `current` (the
     audited run being checked) does not count. A text is "" when none was
-    recorded (an old line)."""
+    recorded (an old line). A run recorded twice (a launch that failed and was
+    tried again with other texts) keeps the last texts: the ledger in line
+    order, then audit-fix.json, which is written again each time."""
     person = [float(r.get("created") or 0) for r in runs if r.get("person_start")]
     person += [float(e.get("at") or 0) for e in entries if e.get("kind") == "person"]
     last_person = max(person) if person else 0.0
@@ -592,9 +594,9 @@ def fix_prior(runs, entries, current):
         if e.get("run") == current or float(e.get("at") or 0) <= last_person:
             continue
         row = found.setdefault(e.get("run"), {"run": e.get("run"), "diagnosis": "", "change": ""})
-        for k in ("diagnosis", "change"):
-            if isinstance(e.get(k), str) and e[k] and not row[k]:
-                row[k] = e[k]
+        texts = {k: e[k] for k in ("diagnosis", "change") if isinstance(e.get(k), str)}
+        if any(texts.values()):
+            row.update({k: texts.get(k, "") for k in ("diagnosis", "change")})   # the last record wins
     return list(found.values())
 
 
@@ -609,6 +611,8 @@ def fix_text_refusal(prior, diagnosis, change):
         why = retry_rule.text_problem(name, text)
         if why:
             return why
+    if retry_rule.normalise(change) == retry_rule.normalise(diagnosis):
+        return "change_is_diagnosis"
     for name, text in (("change", change), ("diagnosis", diagnosis)):
         new = retry_rule.normalise(text)
         if any(p[name] and retry_rule.normalise(p[name]) == new for p in prior):

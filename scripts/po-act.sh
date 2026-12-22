@@ -10,7 +10,8 @@
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
 #                                   lease + claim (Ready->In Progress) + FSM supervisor run (DESIGN.md §11)
 #   dispatch --branch <BRANCH> [--issue N]   Branch-mode FSM run
-#   dispatch --epic <N> [--item-id ID] [--person-start | --audit-fix RUN_ID --audit-base SHA | --retry flake|diagnosed
+#   dispatch --epic <N> [--item-id ID] [--person-start | --audit-fix RUN_ID --audit-base SHA
+#                   [--diagnosis-file PATH --change-file PATH] | --retry flake|diagnosed
 #                   (--diagnosis TEXT | --diagnosis-file PATH) [--change TEXT | --change-file PATH]
 #                   [--note-file PATH]]   Epic-mode FSM run (one owner session).
 #                                   --audit-fix RUN_ID --audit-base SHA: the fix run after an audit of

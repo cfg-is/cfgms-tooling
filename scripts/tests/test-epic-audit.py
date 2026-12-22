@@ -541,6 +541,29 @@ class EpicAudit(ac.AuditClose):
                              (diag, change))
         self.assertEqual(self.fix_with(self.DIAG2, self.CHANGE2), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
 
+    def test_a_relaunch_with_other_texts_keeps_the_last_texts(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)       # A, B: the launch failed
+        (self.runs / PREV / "audit-fix.json").unlink()
+        self.assertEqual(self.ea("fix-record", "7", PREV, "--diagnosis=" + self.DIAG2,
+                                 "--change=" + self.CHANGE2), ["AUDIT_LEDGER:7:fix:%s" % PREV])
+        lines = (self.ledger / "epic-7.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for gone in (False, True):                  # from both records, and from the ledger alone
+            if gone:
+                (self.runs / PREV / "audit-fix.json").unlink()
+            third = ("a third reading: the filter flag is named wrongly in the CLI help",
+                     "the flag name now matches the web filter and its help text")
+            self.assertEqual(self.fix_with(self.DIAG2, third[1], expect_rc=3),
+                             ["AUDIT_FIX_REFUSED:repeated_diagnosis"])
+            self.assertEqual(self.fix_with(third[0], self.CHANGE2, expect_rc=3),
+                             ["AUDIT_FIX_REFUSED:repeated_change"])
+            self.assertEqual(self.fix_with(self.DIAG1, self.CHANGE1), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_a_change_equal_to_the_diagnosis_is_refused(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        self.assertEqual(self.fix_with(self.DIAG2, self.DIAG2.upper() + "  ", expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:change_is_diagnosis"])
+
     def test_the_texts_are_recorded_in_the_ledger_and_in_the_run_dir(self):
         self.one_earlier_fix(self.DIAG1, self.CHANGE1)
         rec = json.loads((self.runs / PREV / "audit-fix.json").read_text())
@@ -580,6 +603,10 @@ class EpicAudit(ac.AuditClose):
         self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
         self.assertEqual(self.fix_with("short", self.CHANGE1, expect_rc=3),
                          ["AUDIT_FIX_REFUSED:diagnosis_too_short"])
+        # one text alone is refused, also on a first run
+        self.assertEqual(self.fix_with(self.DIAG1, "", expect_rc=3), ["AUDIT_FIX_REFUSED:change_missing"])
+        self.assertEqual(self.fix_with("", self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:diagnosis_missing"])
 
     def test_a_record_for_the_checked_run_does_not_count(self):
         # a deferred launch is tried again for the same audited run
