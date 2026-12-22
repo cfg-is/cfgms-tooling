@@ -14,7 +14,7 @@ nothing from the caller; that the input checks refuse before any container
 starts; and that every judged run appends one line to the verdict log.
 
 No network and no real container: the fake docker of the FSM suites
-(scripts/tests/fsm_fakes/docker, through fsm_testlib) plays the judge, and a
+(scripts/tests/fsm_fakes/podman, through fsm_testlib) plays the judge, and a
 stand-in `gh` keeps the issue body and the base-branch files. A small
 `docker` wrapper in front of the fake copies the context mount the judge
 gets and, for the timeout case, never returns from `docker wait`.
@@ -49,13 +49,17 @@ Let the owner run change the techlead agent file.
 - `go.mod`
 """
 
+TITLE = "Let the owner change the techlead agent file"
 BODY_CHANGED = BODY.replace("- `go.mod`\n", "- `go.mod`\n- `go.sum`\n")
+BODY_GOAL_EDIT = BODY.replace("the techlead agent file", "every agent file")
+BODY_NOTES = BODY + "\n## Founder Notes\nkeep it small\n"
 
 BASE_FILES = {"go.mod": "module example.com/x\n"}   # .claude/agents/techlead.md is absent
 
 GH_STAND_IN = r'''#!/usr/bin/env python3
-"""gh stand-in: the issue body (a list; each `issue view` takes the next,
-the last one repeats) and the base-branch files, in $PJ_GH_STATE."""
+"""gh stand-in: the issue (a list; each `issue view` takes the next, the
+last one repeats; an entry is a body, or [title, body]) and the base-branch
+files, in $PJ_GH_STATE. `issue view --json title,body` prints JSON."""
 import json, os, sys
 from urllib.parse import unquote
 argv = sys.argv[1:]
@@ -72,8 +76,11 @@ if argv[:2] == ["issue", "view"]:
     save()
     if argv[2] != str(st["issue"]):
         print("GraphQL: Could not resolve to an issue", file=sys.stderr); sys.exit(1)
-    bodies = st["bodies"]
-    sys.stdout.write(bodies[min(n, len(bodies) - 1)] + "\n")
+    entry = st["bodies"][min(n, len(st["bodies"]) - 1)]
+    title, body = entry if isinstance(entry, list) else (st["title"], entry)
+    if argv[3:] != ["--repo", st["repo"], "--json", "title,body"]:
+        print("gh stand-in: unexpected " + " ".join(argv), file=sys.stderr); sys.exit(1)
+    sys.stdout.write(json.dumps({"title": title, "body": body}) + "\n")
     sys.exit(0)
 if argv[:1] == ["api"]:
     save()
@@ -94,7 +101,7 @@ sys.exit(1)
 '''
 
 DOCKER_WRAPPER = r'''#!/usr/bin/env python3
-"""In front of the FSM fake docker: copies the /fsm/context mount of a `run`
+"""In front of the FSM fake podman: copies the /fsm/context mount of a `run`
 to $PJ_CONTEXT_COPY, and with $PJ_WAIT_HANG never returns from `wait`."""
 import os, shutil, sys, time
 argv = sys.argv[1:]
@@ -120,7 +127,7 @@ class JudgeCase(unittest.TestCase):
         self.fx = L.Fixture("pjudge")
         self.bin = self.fx.root / "pj-bin"
         self.bin.mkdir()
-        for name, text in (("gh", GH_STAND_IN), ("docker", DOCKER_WRAPPER)):
+        for name, text in (("gh", GH_STAND_IN), ("podman", DOCKER_WRAPPER)):
             p = self.bin / name
             p.write_text(text)
             p.chmod(0o755)
@@ -137,6 +144,7 @@ class JudgeCase(unittest.TestCase):
     def set_gh(self, bodies, files=None, broken=()):
         self.gh_state.write_text(json.dumps({
             "issue": ISSUE, "repo": "cfg-is/cfgms", "branch": "develop", "bodies": bodies,
+            "title": TITLE,
             "views": 0, "files": BASE_FILES if files is None else files,
             "broken": list(broken), "calls": []}))
 
@@ -148,9 +156,9 @@ class JudgeCase(unittest.TestCase):
         e.update({
             "PATH": f"{self.bin}:{e['PATH']}",
             "PJ_GH_STATE": str(self.gh_state),
-            "PJ_FAKE_DOCKER": str(L.FAKES / "docker"),
+            "PJ_FAKE_DOCKER": str(L.FAKES / "podman"),
             "PJ_CONTEXT_COPY": str(self.context_copy),
-            "CFGMS_CONTAINER_RUNTIME": "docker",
+            "CFGMS_CONTAINER_RUNTIME": "podman",
             "CFGMS_BASE_BRANCH": "develop",
         })
         e.pop("CFGMS_AUTONOMOUS", None)
@@ -182,16 +190,16 @@ class JudgeCase(unittest.TestCase):
             return []
         return [json.loads(l) for l in self.judge_log.read_text().splitlines() if l.strip()]
 
-    def section_hash(self, body):
+    def body_hash(self, body, title=TITLE):
         import outputs
         import protected_approval as PA
-        return PA.section_hash(body, outputs._preflight())
+        return PA.approval_hash(title, body, outputs._preflight())
 
 
 class TestApprove(JudgeCase):
     def test_an_approve_writes_the_record_of_the_live_section(self):
         rc, out = self.judge(approve_plan())
-        h = self.section_hash(BODY)
+        h = self.body_hash(BODY)
         self.assertEqual(rc, 0, out)
         self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{h}", out.splitlines())
         self.assertIn(f"APPROVED:#{ISSUE}:go.mod", out)
@@ -264,6 +272,20 @@ class TestReject(JudgeCase):
 
 
 class TestHashBinding(JudgeCase):
+    def test_a_title_edited_while_the_judge_ran_is_not_approved(self):
+        self.set_gh([BODY, ["Let the owner change every agent file", BODY]])
+        rc, out = self.judge(approve_plan())
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("hash_mismatch", out)
+        self.assertFalse(self.record().exists(), out)
+
+    def test_a_body_edited_outside_the_section_while_the_judge_ran_is_not_approved(self):
+        self.set_gh([BODY, BODY_GOAL_EDIT])
+        rc, out = self.judge(approve_plan())
+        self.assertNotEqual(rc, 0, out)
+        self.assertIn("hash_mismatch", out)
+        self.assertFalse(self.record().exists(), out)
+
     def test_a_section_changed_while_the_judge_ran_is_not_approved(self):
         self.set_gh([BODY, BODY_CHANGED])
         rc, out = self.judge(approve_plan())
@@ -288,7 +310,7 @@ class TestContext(JudgeCase):
         self.assertEqual(ctx["paths.txt"], ".claude/agents/techlead.md\ngo.mod\n")
         self.assertEqual(ctx["base-1.txt"], "ABSENT ON develop\n")
         self.assertEqual(ctx["base-2.txt"], BASE_FILES["go.mod"])
-        self.assertEqual(ctx["body.md"].rstrip("\n"), BODY.rstrip("\n"))
+        self.assertEqual(ctx["body.md"].rstrip("\n"), f"# {TITLE}\n\n" + BODY.rstrip("\n"))
         for n, text in ctx.items():
             self.assertNotIn(self.MARKER, text, n)
         for n in names:
@@ -373,7 +395,7 @@ class TestVerdictLog(JudgeCase):
         self.assertEqual(lines[0]["issue"], ISSUE)
         self.assertEqual(lines[0]["repo"], "cfg-is/cfgms")
         self.assertEqual(lines[0]["paths"], [".claude/agents/techlead.md", "go.mod"])
-        self.assertEqual(lines[0]["sha256"], self.section_hash(BODY))
+        self.assertEqual(lines[0]["sha256"], self.body_hash(BODY))
         self.assertEqual(lines[0]["verdict"], "approved")
         self.assertRegex(lines[0]["at"], r"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ$")
         self.assertEqual(stat.S_IMODE(self.judge_log.stat().st_mode), 0o600)
@@ -428,7 +450,7 @@ class TestOneRunPerSection(JudgeCase):
         rc, out = self.judge(first_plan + approve_plan())
         self.assertNotEqual(rc, 0, out)
         self.assertIn(f"PROTECTED_JUDGE_REFUSED:#{ISSUE}:already judged", out)
-        self.assertIn(self.section_hash(BODY), out)
+        self.assertIn(self.body_hash(BODY), out)
         self.assertNotIn(":approved:", out)
         self.assertEqual(len(self.runs()), runs, out)          # no container started
         self.assertEqual(len(self.log_lines()), lines, out)    # no verdict logged
@@ -445,13 +467,41 @@ class TestOneRunPerSection(JudgeCase):
     def test_a_judge_that_failed_is_final_too(self):
         self.assert_retry_refused([[{"op": "exit", "code": 2}]], 1)
 
+    def test_a_body_edited_outside_the_section_is_a_new_hash_and_gets_a_judge(self):
+        rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
+        self.assertEqual(rc, 1, out)
+        self.set_gh([BODY_GOAL_EDIT])
+        rc, out = self.judge([[]] + approve_plan())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY_GOAL_EDIT)}", out)
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_a_title_edit_is_a_new_hash_and_gets_a_judge(self):
+        rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
+        self.assertEqual(rc, 1, out)
+        other = "Let the owner change every agent file"
+        self.set_gh([[other, BODY]])
+        rc, out = self.judge([[]] + approve_plan())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY, other)}", out)
+        self.assertEqual(len(self.runs()), 2)
+
+    def test_a_founder_notes_edit_is_a_new_hash_and_gets_a_judge(self):
+        rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
+        self.assertEqual(rc, 1, out)
+        self.set_gh([BODY_NOTES])
+        rc, out = self.judge([[]] + approve_plan())
+        self.assertEqual(rc, 0, out)
+        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY_NOTES)}", out)
+        self.assertEqual(len(self.runs()), 2)
+
     def test_a_changed_section_is_a_new_hash_and_gets_a_judge(self):
         rc, out = self.judge([[{"op": "out", "name": "verdict.txt", "content": "JUDGE_REJECT:no\n"}]])
         self.assertEqual(rc, 1, out)
         self.set_gh([BODY_CHANGED])
         rc, out = self.judge([[]] + approve_plan())
         self.assertEqual(rc, 0, out)
-        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.section_hash(BODY_CHANGED)}", out)
+        self.assertIn(f"PROTECTED_JUDGED:#{ISSUE}:approved:{self.body_hash(BODY_CHANGED)}", out)
         self.assertEqual(len(self.runs()), 2)
 
     def test_the_verdict_file_is_private(self):
@@ -463,7 +513,7 @@ class TestOneRunPerSection(JudgeCase):
         self.assertEqual(stat.S_IMODE(files[0].stat().st_mode), 0o600)
         rec = json.loads(files[0].read_text())
         self.assertEqual((rec["issue"], rec["sha256"], rec["verdict"]),
-                         (ISSUE, self.section_hash(BODY), "approved"))
+                         (ISSUE, self.body_hash(BODY), "approved"))
 
 
 FORGED = """## Goal
@@ -571,12 +621,12 @@ class TestWorkflowPrecheck(unittest.TestCase):
     when each CI item carries the fixed reason."""
 
     def check(self, body):
-        return judge_module().check_body(body)
+        return judge_module().check_issue(TITLE, body)
 
     def assert_rejected(self, body, *parts):
         mod = judge_module()
         with self.assertRaises(mod.Rejected) as cm:
-            mod.check_body(body)
+            mod.check_issue(TITLE, body)
         for p in parts:
             self.assertIn(p, str(cm.exception))
 
@@ -638,7 +688,7 @@ class TestWorkflowPrecheck(unittest.TestCase):
         import protected_approval as PA
         pf = outputs._preflight()
         edited = WF_BODY.replace("is out of scope", "is in scope")
-        self.assertNotEqual(PA.section_hash(WF_BODY, pf), PA.section_hash(edited, pf))
+        self.assertNotEqual(PA.approval_hash(TITLE, WF_BODY, pf), PA.approval_hash(TITLE, edited, pf))
 
     def test_one_of_two_workflow_paths_without_the_statement(self):
         other = ".github/workflows/release.yml"

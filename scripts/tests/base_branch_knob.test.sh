@@ -45,7 +45,7 @@ TMP="$(mktemp -d)"; trap 'rm -rf "$TMP" /tmp/rebase-424242' EXIT
 mkdir -p "$TMP/bin" "$TMP/cache"
 export XDG_CACHE_HOME="$TMP/cache" PO_CACHE_DIR="$TMP/cache/po" CFGMS_FSM_RUNS_DIR="$TMP/fsm-runs"
 # No suite here may reach a real container program.
-export CFGMS_CONTAINER_RUNTIME=docker
+export CFGMS_CONTAINER_RUNTIME=podman
 printf '#!/usr/bin/env bash\necho "docker $*" >> "%s/docker.log"; exit 1\n' "$TMP" > "$TMP/bin/docker"
 cp "$TMP/bin/docker" "$TMP/bin/podman"
 chmod +x "$TMP/bin/docker" "$TMP/bin/podman"
@@ -278,7 +278,7 @@ check "reeve-launch: invalid value says why" "$(grep -c 'not a plain branch name
 # A fake runtime records the run arguments (review-pr is checked in
 # trusted_gate_path.test.sh).
 mkdir -p "$TMP/lbin" "$TMP/lhome" "$TMP/lwt/feature--story-1-x" "$TMP/lclone"
-cat > "$TMP/lbin/docker" <<EOF
+cat > "$TMP/lbin/podman" <<EOF
 #!/usr/bin/env bash
 [[ "\$1" == run ]] && { printf '%s\n' "\$@" > "$TMP/run-args"; echo cid; }
 exit 0
@@ -288,7 +288,7 @@ cat > "$TMP/lbin/gh" <<'EOF'
 [[ "$1 $2" == "auth token" ]] && { echo ghs_test_only; exit 0; }
 exit 0
 EOF
-chmod +x "$TMP/lbin/docker" "$TMP/lbin/gh"
+chmod +x "$TMP/lbin/podman" "$TMP/lbin/gh"
 for sub in live launch-interactive; do
   for b in main develop; do
     rm -f "$TMP/run-args"

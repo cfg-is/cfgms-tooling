@@ -43,8 +43,9 @@ Parent rule. `resolve_parent()` decides what a slice's diff is measured
 against: the base commit, or the snapshot commit of the current round of
 the slice it builds on while that slice has not merged.
 
-Parent events. `parent_merged`, `parent_new_round` and `parent_closed` are
-sent by the book itself, to the slices that build on a slice that changed.
+Parent events. `parent_merged`, `parent_new_round`, `parent_closed` and
+`parent_rejected` are sent by the book itself, to the slices that build on a
+slice that changed.
 `take()` refuses them from a caller. A crash can cut the book's records
 between a slice's transition and the events of its dependents;
 `SliceBook.reconcile()` sends what is missing and the supervisor calls it at
@@ -99,7 +100,8 @@ DEFAULT_ROUND_BUDGET = 3
 DEFAULT_WAKE_BUDGET = 5
 MAX_SLICE = 999
 #: Sent only by the book, to the slices that build on a slice that changed.
-PARENT_EVENTS = frozenset({"parent_merged", "parent_new_round", "parent_closed"})
+PARENT_EVENTS = frozenset({"parent_merged", "parent_new_round", "parent_closed",
+                           "parent_rejected"})
 #: A slice in one of these states can still be told that its parent changed.
 ON_PARENT = frozenset({SNAPSHOT, VALIDATE, WAIT_PARENT})
 
@@ -215,11 +217,23 @@ TABLE = {
     (VALIDATE, "parent_merged"): [Edge("on_unmerged_parent", VALIDATE, sets_parent_merged=True)],
     (SNAPSHOT, "parent_new_round"): [Edge("on_unmerged_parent", STALE, reason="parent_new_round")],
     (SNAPSHOT, "parent_closed"): [Edge("on_unmerged_parent", STALE, reason="parent_closed")],
+    # The parent's current round was REJECTED while this slice stood on it.
+    # Every way out of REJECTED (a new round, an earlier round that merges or
+    # closes, the budget) makes this slice STALE; it goes there now, so no
+    # validator runs (or keeps running) on a tree that will not ship. A
+    # validation in flight is cancelled and its result does not count
+    # (epic.py). Sent only at the rejection: a round the owner submits later
+    # on the REJECTED slice is the owner's choice, and reconcile() does not
+    # send it (a crash between the two records leaves the dependent to be
+    # validated, as before this event).
+    (SNAPSHOT, "parent_rejected"): [Edge("on_unmerged_parent", STALE, reason="parent_rejected")],
+    (VALIDATE, "parent_rejected"): [Edge("on_unmerged_parent", STALE, reason="parent_rejected")],
 
     # WAIT_PARENT ---------------------------------------------------------
     (WAIT_PARENT, "parent_merged"): [Edge("always", SYNC, sets_parent_merged=True)],
     (WAIT_PARENT, "parent_new_round"): [Edge("always", STALE, reason="parent_new_round")],
     (WAIT_PARENT, "parent_closed"): [Edge("always", STALE, reason="parent_closed")],
+    (WAIT_PARENT, "parent_rejected"): [Edge("always", STALE, reason="parent_rejected")],
 
     # SYNC ----------------------------------------------------------------
     (SYNC, "up_to_date"): [Edge("always", VALIDATE, sets_synced=True)],
@@ -588,6 +602,8 @@ class SliceBook:
                 number, "parent_new_round" if res.reason == "earlier_round_merged" else "parent_merged")
         elif res.state in (CLOSED, FAILED):
             res.cascade = self._parent_event(number, "parent_closed")
+        elif res.state == REJECTED:
+            res.cascade = self._parent_event(number, "parent_rejected")
         elif res.consume in ("round", "free_round") or res.state == STALE:
             # STALE too: what stood on this slice stood on a round that is gone
             res.cascade = self._parent_event(number, "parent_new_round")
@@ -625,7 +641,8 @@ class SliceBook:
     def _parent_event(self, number, event):
         """Tell every dependent of slice `number` that its parent changed.
 
-        `event` is parent_merged, parent_new_round or parent_closed. Returns
+        `event` is parent_merged, parent_new_round, parent_closed or
+        parent_rejected. Returns
         the (slice number, Result) pairs of the dependents that changed
         state. A dependent still in SNAPSHOT or VALIDATE when the parent
         merges stays there: it only learns that the parent merged, and goes

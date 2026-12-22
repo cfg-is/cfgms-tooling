@@ -29,9 +29,9 @@ OWNER is one loop on the supervisor's main thread. Each pass it
   5. takes the result of a finished owner turn, and when no turn runs asks
      `owner.next_step` what comes next.
 
-Two things run beside the loop, each in one thread that only waits for a
-container: the owner's turn and one validator. Every record is written by the
-main thread. One validator runs at a time; a second slice waits (design §8).
+Beside the loop run threads that only wait for a container: the owner's turn
+and up to VALIDATORS_PER_RUN validators (design §8). Every record is written
+by the main thread.
 
 Restart. Everything the loop needs is rebuilt from state.jsonl, and the
 slice book sends the parent events a crash cut off. A slice left
@@ -85,6 +85,7 @@ import submit                        # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
 import wake                          # noqa: E402
+import warm                          # noqa: E402
 import workflow_pins                 # noqa: E402
 import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
@@ -116,6 +117,19 @@ CHECKS_LOG_READ_SECS = 60
 BASE_MOVED_POLL_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BASE_MOVED_POLL_SECS", "600"))
 BUSY_RETRY_SECS = float(os.environ.get("CFGMS_FSM_EPIC_BUSY_RETRY_SECS", "30"))
 DONE_CAP = 64 * 1024
+#: The most validators one run runs at a time (CFGMS_FSM_VALIDATORS_PER_RUN,
+#: default 2; 1 is one at a time). Each start still needs the host capacity
+#: gate, and a run's second validator waits while another epic run waits for
+#: its first (runindex.first_validator_waiting).
+VALIDATORS_PER_RUN_ENV = "CFGMS_FSM_VALIDATORS_PER_RUN"
+DEFAULT_VALIDATORS_PER_RUN = 2
+
+
+def validators_per_run():
+    v = os.environ.get(VALIDATORS_PER_RUN_ENV, "").strip()
+    return int(v) if v.isdigit() and int(v) >= 1 else DEFAULT_VALIDATORS_PER_RUN
+
+
 #: Orc wakes (`po-act.sh wake`, wake.py) delivered to the owner per slice and
 #: round. A wake changes no slice state and spends no round and no wake of
 #: the slice's own budget, so this bounds the turns orc can start.
@@ -336,15 +350,16 @@ def is_owner_followup_body(body):
     return False
 
 
-def protected_allowlist(tooling_root, body, extra_protected=(), *, issue=None, approval_dir=None):
+def protected_allowlist(tooling_root, body, extra_protected=(), *, issue=None, title=None,
+                        approval_dir=None):
     """The protected paths an owner run may change (design §7), each once.
     `protected_allowlist_checked` without the approval state."""
-    return protected_allowlist_checked(tooling_root, body, extra_protected,
-                                       issue=issue, approval_dir=approval_dir)[0]
+    return protected_allowlist_checked(tooling_root, body, extra_protected, issue=issue,
+                                       title=title, approval_dir=approval_dir)[0]
 
 
 def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue=None,
-                                approval_dir=None):
+                                title=None, approval_dir=None):
     """(paths, approval state, detail): the protected paths an owner run may
     change (design §7), each once: every protected path of the body's
     `## Protected Paths` section, then each path of its `## Files In Scope`
@@ -360,11 +375,13 @@ def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue
     symlinks and credential-like names come before the allowlist.
 
     `## Protected Paths` unlocks a path only when this host holds a person's
-    approval record for `issue` whose hash equals the hash of the section
-    read now (`protected_approval.check`), and the path is one the record
-    lists. The approval state is `protected_approval.APPROVED`, NO_SECTION,
-    NO_RECORD, CHANGED or INVALID; any state but APPROVED unlocks nothing
-    through the section, and so does `issue` None. `approval_dir` None is
+    approval record for `issue` whose hash equals the hash of the body
+    read now with `title`, the title the owner start writes to spec.md
+    (`protected_approval.check`), and
+    the path is one the record lists. The approval state is
+    `protected_approval.APPROVED`, NO_SECTION, NO_RECORD, CHANGED,
+    OLD_FORMAT or INVALID; any state but APPROVED unlocks nothing
+    through the section, and so do `issue` None and `title` None. `approval_dir` None is
     the host's directory (`protected_approval.approval_dir`); a test passes
     its own.
 
@@ -382,9 +399,11 @@ def protected_allowlist_checked(tooling_root, body, extra_protected=(), *, issue
             if section is not None:
                 if issue is None:
                     state, detail = protected_approval.INVALID, "no issue number"
+                elif not isinstance(title, str):
+                    state, detail = protected_approval.INVALID, "no issue title"
                 else:
                     d = approval_dir if approval_dir is not None else protected_approval.approval_dir()[0]
-                    state, rec, detail = protected_approval.check(issue, body, pf, d, sup.REPO)
+                    state, rec, detail = protected_approval.check(issue, title, body, pf, d, sup.REPO)
                     if state == protected_approval.APPROVED:
                         approved = {snapshot.normalize_allow_path(p) for p in rec["paths"]}
                         named = [p for p in pf.extract_scope_paths(section)
@@ -559,7 +578,8 @@ class EpicSupervisor(sup.Supervisor):
                 key = (w.get("slice"), w.get("round"))
                 self.orc_wakes[key] = self.orc_wakes.get(key, 0) + 1
         self._turn = None         # {"turn", "kind", "thread", "result", "submits"}
-        self._val = None          # {"slice", "round", "tree", "base", "develop", "seq", ...}
+        self._vals = {}           # validate_seq -> {"slice", "round", "tree", "base", "seq", ...}
+        self.max_validators = validators_per_run()
         self._landing_due = {}
         self._base_due = {}       # slice -> when check_base_moved fetches again
         self._base_tips = {}      # slice -> (round, staked base tip, base_moved fired)
@@ -569,6 +589,13 @@ class EpicSupervisor(sup.Supervisor):
         self._pending_clone = None  # a clone kept across lock-busy tries
         self._noted = set()
         self._stop = threading.Event()
+        self.warm = warm.Warmer(run, self.svc.docker, self.name, self.transcript, self.log,
+                                 stopped=self._stop)
+
+    def transcript(self):
+        """The host path of the owner session's transcript, or None."""
+        sdir, sid = self.x.get("session_dir"), self.olog.session_id
+        return Path(sdir) / "-workspace" / f"{sid}.jsonl" if sdir and sid else None
 
     # --- phase records ------------------------------------------------------------
     def _phase(self, event, to, reason=""):
@@ -696,10 +723,13 @@ class EpicSupervisor(sup.Supervisor):
     def drive(self):
         """_drive; a signal (Interrupted) drops the orc wake requests left
         (run_ended), so each still ends in one line when this run is not
-        resumed. The containers are left as an interrupt leaves them."""
+        resumed, and kills the run's validators (a resume starts them again).
+        The owner container is left as an interrupt leaves it."""
         try:
             return self._drive()
         except sup.Interrupted:
+            # a resume starts them again; left running each holds 4 CPUs
+            self._kill_validators()
             try:
                 self.clear_wakes("run_ended")
             except Exception as exc:
@@ -899,13 +929,16 @@ class EpicSupervisor(sup.Supervisor):
             self.log(f"TEST SEAM: Protected Paths approval records are read from {adir}")
         x["allowlist"], pp_state, pp_detail = protected_allowlist_checked(
             self.svc.tooling_root, body, extra_protected=x["gate_scripts"],
-            issue=item.get("issue_num"), approval_dir=adir)
+            issue=item.get("issue_num"), title=title, approval_dir=adir)
         if pp_state not in (protected_approval.APPROVED, protected_approval.NO_SECTION):
             # The run still starts; the section unlocks nothing.
             text = protected_approval.NOT_APPROVED_TEXT.format(issue=self.epic)
             why = {protected_approval.NO_RECORD: "no approval record",
-                   protected_approval.CHANGED: "section changed since approval"}.get(
+                   protected_approval.CHANGED: "title or body changed after approval",
+                   protected_approval.OLD_FORMAT: "old record format: needs a new judgement"}.get(
                        pp_state, f"record not usable: {pp_detail}")
+            if pp_state in (protected_approval.CHANGED, protected_approval.OLD_FORMAT):
+                self.log(f"PROTECTED_STALE:#{self.epic}:{why}")
             self.run.append("note", protected_paths_unapproved=f"{text} ({why})"[:400])
             self.log(f"{text} ({why})"[:400])
             x["protected_paths_unapproved"] = f"{text} ({why})"[:400]
@@ -1481,28 +1514,105 @@ class EpicSupervisor(sup.Supervisor):
                      f"{str(exc)[:200]}")
             return None
 
-    # --- 2. the validator ---------------------------------------------------------------
-    def _val_current(self):
-        v = self._val
+    # --- 2. the validators -------------------------------------------------------------
+    def _job_current(self, v):
+        """True while job `v` validates what its slice waits for: the slice is
+        in VALIDATE in the job's round, on the job's tree and base."""
         s = self.book.get(v["slice"])
         cand = s.candidates.get(s.ctx.round, {}) if s else {}
         return (s is not None and s.state == S.VALIDATE and s.ctx.round == v["round"]
                 and cand.get("tree") == v["tree"] and cand.get("parent") == v["base"])
 
     def _cancel_stale_validation(self):
-        v = self._val
-        if v is not None and not v.get("cancelled") and not self._val_current():
+        """Kill each validator whose result would no longer count (its slice
+        left VALIDATE, took a new round, or its parent changed). Its result is
+        recorded as discarded when its thread ends (collect_validation)."""
+        for v in list(self._vals.values()):
+            if not v.get("cancelled") and not self._job_current(v):
+                v["cancelled"] = True
+                try:
+                    self.svc.docker.kill(v["name"])
+                except Exception:
+                    pass
+
+    def _kill_validators(self, join=0):
+        """Kill every validator of this run; wait up to `join` seconds for
+        each thread."""
+        for v in list(self._vals.values()):
             v["cancelled"] = True
             try:
                 self.svc.docker.kill(v["name"])
             except Exception:
                 pass
+        if join:
+            for v in list(self._vals.values()):
+                v["thread"].join(join)
+
+    def remove_leftover_validators(self):
+        """At a (re)start: remove the validator containers an earlier
+        supervisor of this run left (a crash or a signal), running or
+        exited, found by the `run_id` label, so none runs on beside the ones
+        this process starts and none stays on disk. No other process drives
+        this run (the run lock), so none of them is in use. Their temp
+        folders go with them."""
+        try:
+            names = self.svc.docker.container_names(
+                "cfg-validate-", label=f"run_id={self.run.run_id}", all_states=True)
+        except Exception as exc:
+            self.run.append("note", warning=f"validator containers not checked: {type(exc).__name__}")
+            names = []
+        for name in names:
+            try:
+                if self.svc.docker.label(name, "run_id") != self.run.run_id:
+                    continue
+                self.svc.docker.rm_force(name)
+                self.run.append("note", validator_container_removed=name)
+            except Exception as exc:
+                self.run.append("note", warning=f"{name} not removed: {type(exc).__name__}")
+        # their clones and temp folders (cache/tmp: the one temp folder of a
+        # run from before each validator had its own)
+        vroot = self.run.p("validate")
+        for d in (vroot.iterdir() if vroot.is_dir() else ()):
+            if d.is_dir() and re.fullmatch(r"v[0-9]+", d.name):
+                shutil.rmtree(d / "repo", ignore_errors=True)
+        for sub_ in ("tmp-v", "tmp"):
+            shutil.rmtree(self.run.p("cache", sub_), ignore_errors=True)
+
+    def _validation_wanted(self):
+        """The slices in VALIDATE with no validator of their own, by number."""
+        busy = {v["slice"] for v in self._vals.values()
+                if not v.get("cancelled") and self._job_current(v)}
+        return sorted((s for s in self.book.slices.values()
+                       if s.state == S.VALIDATE and s.number not in busy),
+                      key=lambda s: s.number)
+
+    def _next_seq(self):
+        """One more than the highest validate_seq in use or on disk."""
+        seqs = [int(d.name[1:]) for d in self.run.p("validate").iterdir()
+                if d.is_dir() and re.fullmatch(r"v[0-9]+", d.name)]
+        return max(seqs + list(self._vals) + [0]) + 1
+
+    def _others_wait_for_a_first(self, n, rnd, now):
+        """True when another live epic run waits for its first validator (it
+        has a slice in VALIDATE and none running): this run's second one
+        waits for it. A list that cannot be read counts as such a run."""
+        try:
+            others = runindex.first_validator_waiting(runindex.list_runs(self.run.base),
+                                                      exclude=self.run.run_id)
+        except Exception as exc:
+            others = [f"unknown ({type(exc).__name__})"]
+        if not others:
+            return False
+        self._capacity_due = now + CAPACITY_RETRY_SECS
+        self.note_once(("first_waits", n, rnd),
+                       info=f"slice {n}: a second validator waits: run {others[0]} waits for "
+                            f"its first"[:300])
+        return True
 
     def start_validation(self):
-        if self._val is not None:
+        if len(self._vals) >= self.max_validators:
             return
-        waiting = sorted((s for s in self.book.slices.values() if s.state == S.VALIDATE),
-                         key=lambda s: s.number)
+        waiting = self._validation_wanted()
         if not waiting:
             return
         s = waiting[0]
@@ -1520,6 +1630,10 @@ class EpicSupervisor(sup.Supervisor):
         now = time.time()
         if now < self._capacity_due:
             return
+        # A second validator of this run comes after the first one of every
+        # other run.
+        if self._vals and self._others_wait_for_a_first(n, rnd, now):
+            return
         # kind "review": the validator may use the shared review reserve,
         # which the owners' "launch" gate leaves free. This early check runs
         # without the host capacity lock: it only saves a clone build while
@@ -1536,7 +1650,7 @@ class EpicSupervisor(sup.Supervisor):
             seq, vdir = pend["seq"], Path(pend["vdir"])
         else:
             self._drop_pending_clone()
-            seq = len([d for d in self.run.p("validate").iterdir() if d.is_dir()]) + 1
+            seq = self._next_seq()
             vdir = self.run.p("validate", f"v{seq}")
             validator.build_clone(self.repo, vdir / "repo", base, develop, tree,
                                   publish.PUBLIC_URL, populate=self.tooling_populate(base),
@@ -1562,6 +1676,10 @@ class EpicSupervisor(sup.Supervisor):
                 self._capacity_due = now + CAPACITY_LOCK_RETRY_SECS
                 self.note_once(("capacity_lock", n, rnd),
                                info=f"slice {n}: validator waits for the host capacity lock")
+                keep = True
+            elif self._vals and self._others_wait_for_a_first(n, rnd, time.time()):
+                # another run began to wait for its first validator while
+                # this clone was built: the slot is its; the clone is kept
                 keep = True
             elif self._validator_capacity(n, rnd, now):
                 started = self._start_validator_container(lock, n, rnd, base, tree, develop,
@@ -1598,9 +1716,11 @@ class EpicSupervisor(sup.Supervisor):
         `docker run -d` has returned."""
         cache_dir = self.run.p("cache")
         safefs.ensure_plain_dir(cache_dir)
-        for sub_ in ("go-build", "tmp"):
+        for sub_ in ("go-build", "tmp-v"):
             safefs.ensure_plain_dir(cache_dir / sub_)
-        name = validator.container_name(self.params["target"])
+        # each validator has its own temp folder, removed when it ends
+        tmp_dir = safefs.fresh_dir(cache_dir / "tmp-v" / str(seq))
+        name = validator.container_name(self.params["target"], seq)
         # A slice whose every changed path (base -> tree) is on the non-Go
         # allowlist skips the Go race groups here; the merge queue still runs
         # every group. A diff that cannot be read runs them.
@@ -1609,11 +1729,12 @@ class EpicSupervisor(sup.Supervisor):
                                      vdir / "repo", cache_dir, image or validator.IMAGE,
                                      base_branch=self.params["base_branch"],
                                      shared_cache=validator.shared_cache(image),
-                                     skip_go_race=skip_go_race)
+                                     skip_go_race=skip_go_race, tmp_dir=tmp_dir)
         log_path = self.run.p("logs", f"validate-{seq}.log")
         timeout = int(self.params.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN))
         job = {"slice": n, "round": rnd, "base": base, "tree": tree, "develop": develop,
-               "seq": seq, "name": name, "vdir": vdir, "result": None, "image": image}
+               "seq": seq, "name": name, "vdir": vdir, "tmp": tmp_dir, "result": None,
+               "image": image}
         # the open flake issues, read only if the run fails (validator flake rerun)
         flakes = getattr(getattr(self.svc, "gh", None), "open_flake_issues", None)
 
@@ -1627,10 +1748,10 @@ class EpicSupervisor(sup.Supervisor):
             finally:
                 lock.release()
 
-        job["thread"] = threading.Thread(target=work, name="fsm-validate", daemon=True)
+        job["thread"] = threading.Thread(target=work, name=f"fsm-validate-{seq}", daemon=True)
         self.run.append("validate_start", slice=n, round=rnd, validate_seq=seq, validator=name,
                         base=base, tree=tree, develop=develop, skip_go_race=skip_go_race)
-        self._val = job
+        self._vals[seq] = job
         job["thread"].start()
         return True
 
@@ -1642,15 +1763,23 @@ class EpicSupervisor(sup.Supervisor):
         self.stake(n, "pass", info={"tree": tree, "cache_hit": cache_hit})
 
     def collect_validation(self):
-        v = self._val
-        if v is None or v["thread"].is_alive():
-            return
-        self._val = None
+        """Take the result of each validator that ended, by validate_seq. A
+        result taken first can make a later one stale (its slice's parent was
+        REJECTED, its slice moved): that one is then discarded."""
+        for seq in sorted(self._vals):
+            v = self._vals.get(seq)
+            if v is None or v["thread"].is_alive():
+                continue
+            del self._vals[seq]
+            self._collect_one(v)
+
+    def _collect_one(self, v):
         res = v["result"]
         n, rnd = v["slice"], v["round"]
-        import shutil
         shutil.rmtree(v["vdir"] / "repo", ignore_errors=True)
-        current = (not v.get("cancelled")) and self._still(v)
+        if v.get("tmp"):
+            shutil.rmtree(v["tmp"], ignore_errors=True)
+        current = (not v.get("cancelled")) and self._job_current(v)
         kind = res.get("infra_kind", "")
         # A second OOM kill or Go test timeout on the same head (slice,
         # round, base, tree) is most likely the candidate's (a leak, a
@@ -1694,13 +1823,6 @@ class EpicSupervisor(sup.Supervisor):
                    and not r.get("discarded")
                    for r in self.run.records())
 
-    def _still(self, v):
-        self._val = v
-        try:
-            return self._val_current()
-        finally:
-            self._val = None
-
     # --- 3. supervisor steps of a slice -----------------------------------------------
     def step_slices(self):
         """SYNC and PUBLISH are short steps the supervisor finishes at once. A
@@ -1730,9 +1852,9 @@ class EpicSupervisor(sup.Supervisor):
         except sup.Interrupted:
             raise
         except Exception as exc:
-            waiting = sorted(s.number for s in self.book.slices.values() if s.state == S.VALIDATE)
+            waiting = self._validation_wanted()
             if waiting:
-                self.slice_error(waiting[0], exc)
+                self.slice_error(waiting[0].number, exc)
 
     def net_wait(self, n):
         """True while slice `n` waits to try a network step again."""
@@ -2387,8 +2509,18 @@ class EpicSupervisor(sup.Supervisor):
         owner_session.write_turn_file(self.run.context_dir, turn, text)
         job = {"turn": turn, "kind": kind, "result": None, "submits": 0}
         timeout = self.turn_timeout()
+        states = self.facts().states
+        merged = sum(s == S.MERGED for s in states)
 
         def work():
+            # a keep-alive that runs now ends first (seconds; never two calls
+            # on the session at once), then a compact when one is due
+            self.warm.join()
+            if kind != O.START:
+                try:
+                    self.warm.compact_if_due(merged, states)
+                except Exception as exc:      # never stops the turn
+                    self.log(f"owner compact: skipped ({type(exc).__name__})")
             # "busy": an earlier process of this turn still holds the turn
             # lock (after a supervisor restart). Wait for it, but not longer
             # than one turn may take: a process the owner left behind can hold
@@ -2427,6 +2559,7 @@ class EpicSupervisor(sup.Supervisor):
         self.olog.end_turn(ok=res["ok"], progress=t["submits"] > 0, exit_code=res["exit_code"],
                            timed_out=res["timed_out"], seconds=res["duration_seconds"],
                            login_failed=login_failed)
+        self.warm.turn_ended()
         if login_failed:
             self.run.append("note", state="owner_turn", error=LOGIN_FAILED_TEXT)
             self.log(f"owner turn {t['turn']}: {LOGIN_FAILED_TEXT}")
@@ -2632,6 +2765,7 @@ class EpicSupervisor(sup.Supervisor):
     # --- the loop ----------------------------------------------------------------------------
     def loop(self):
         self.try_fetch_develop()      # after a restart GitHub may be away; the last known tip stays
+        self.remove_leftover_validators()
         # a restart: nothing of the earlier process is still in hand
         for n, res in self.book.reconcile():
             self._after(n, res)
@@ -2677,28 +2811,26 @@ class EpicSupervisor(sup.Supervisor):
                         self.run.append("note", error=f"{type(exc).__name__}: {str(exc)[:800]}",
                                         state="owner_container")
                         return T.FAILED, "owner_container"
+                elif step.step == O.WAIT:
+                    self.warm.tick()
             time.sleep(TICK_SECS)
 
     def shutdown(self):
-        """Stop what this run started: the validator and the owner container.
+        """Stop what this run started: the validators and the owner container.
         Orc wake requests left now are dropped (run_ended)."""
         self._stop.set()
         try:
             self.clear_wakes("run_ended")
         except Exception as exc:
             self.run.append("note", warning=f"wake requests not cleared: {type(exc).__name__}")
-        if self._val is not None:
-            try:
-                self.svc.docker.kill(self._val["name"])
-            except Exception:
-                pass
-            self._val["thread"].join(60)
+        self._kill_validators(join=60)
         try:
             owner_session.stop(self.svc.docker, self.name)
         except Exception as exc:
             self.run.append("note", warning=f"owner container not removed: {type(exc).__name__}")
         if self._turn is not None:
             self._turn["thread"].join(30)
+        self.warm.join(30)
 
     # --- terminal handlers ----------------------------------------------------------------------
     def _keep_claim(self, name):

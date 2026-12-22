@@ -2,7 +2,7 @@
 
 Builds a real git repository + bare remote with a cfgms-shaped tree, an
 isolated HOME/runs/ledger/sessions layout under a temporary directory, and an
-environment whose PATH starts with scripts/tests/fsm_fakes (fake docker, gh,
+environment whose PATH starts with scripts/tests/fsm_fakes (fake podman, gh,
 git wrapper, systemd-creds, trufflehog, claude, make). Nothing here touches
 real docker, real claude or GitHub.
 """
@@ -154,14 +154,17 @@ class Fixture:
         self.board_item.write_text(json.dumps({"item_id": ITEM, "title": title, "body": body,
                                                "issue_num": n, "fields": fields or {}}))
 
-    def approve_protected(self, n, body):
-        """A person's approval record for the `## Protected Paths` section of
-        issue `n` (what `pipeline-helper.sh approve-protected` writes)."""
+    def approve_protected(self, n, body, title=None):
+        """A person's approval record for issue `n` with `body` and `title`
+        (default: the title of the issue in the fake gh state), what
+        `pipeline-helper.sh approve-protected` writes."""
         import protected_approval
         import supervisor
+        if title is None:
+            title = self.gh()["issues"][str(n)]["title"]
         pf = supervisor._load_preflight(str(TOOLING))
         sec = protected_approval.section_text(body, pf)
-        return protected_approval.write_record(n, body, pf, pf.extract_scope_paths(sec),
+        return protected_approval.write_record(n, title, body, pf, pf.extract_scope_paths(sec),
                                                str(self.approvals), repo=supervisor.REPO)
 
     def add_pr(self, number, branch, title, body="", draft=False, mergeable="MERGEABLE",

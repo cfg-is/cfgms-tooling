@@ -164,6 +164,10 @@ def docker_argv(*, name, mode, kind, seq, run_id, workspace, context_dir, out_di
             argv += ["-e", f"CFGMS_TENANT={tenant}"]
     argv += [
         "-e", "CFGMS_AUTONOMOUS=true",
+        # Default for a helper that names no model; it does not override a
+        # pinned agent or an explicit model (Claude Code docs, "Choose a model").
+        # The helper-model gate refuses a helper with no model without it.
+        "-e", "CLAUDE_CODE_SUBAGENT_MODEL=sonnet",
         "-e", "CFGMS_AGENT_MODE=true",
         "-e", f"CFGMS_FSM_RUN_ID={run_id}",
         "-e", f"CFGMS_FSM_KIND={kind}",
@@ -201,7 +205,7 @@ def assert_no_github_credentials(argv, env):
                 raise CredentialLeak(f"agent argv mounts credential material: {spec.split(':')[0]}")
     for name in _GH_ENV_NAMES[:4]:
         if env.get(name):
-            raise CredentialLeak(f"docker client environment carries {name}")
+            raise CredentialLeak(f"podman client environment carries {name}")
     token = env.get("_FSM_GH_TOKEN_VALUE")
     if token and any(token in a for a in argv):
         raise CredentialLeak("agent argv contains the supervisor's GitHub token value")

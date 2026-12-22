@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Fake `docker` for the FSM supervisor tests.
+"""Fake `podman` for the FSM supervisor tests (its records keep the tool name "docker").
 
 Records every invocation (argv + whether GitHub credentials were in the client
 environment) to $FSM_FAKE_LOG as JSON lines, keeps container state under
@@ -373,8 +373,16 @@ def owner_exec(argv):
             return 0                              # the ready file is there
         if not command or not command[0].endswith("fsm-owner-turn.sh"):
             return 0
-        idx = load("owner-counter.json", {"n": 0})["n"]
-        save("owner-counter.json", {"n": idx + 1})
+        widx = None
+        if command[1] in ("keepalive", "compact"):
+            widx = load("warm-counter.json", {"n": 0})["n"]
+            save("warm-counter.json", {"n": widx + 1})
+        else:
+            idx = load("owner-counter.json", {"n": 0})["n"]
+            save("owner-counter.json", {"n": idx + 1})
+    if widx is not None:
+        # outside the state lock: a warm call takes time, like a turn
+        return warm_exec(command[1], widx, c["mounts"])
     turn = command[1]
     mounts = c["mounts"]
     ws, out, ctx = Path(mounts["/workspace"]), Path(mounts["/fsm/out"]), Path(mounts["/fsm/context"])
@@ -384,7 +392,8 @@ def owner_exec(argv):
         return 64
     log({"tool": "docker-owner-turn", "turn": int(turn), "index": idx, "text": tfile.read_text(),
          "owner": json.loads((ctx / "owner.json").read_text()),
-         "agents": (ctx / "agents.json").exists(), "has_git": (ws / ".git").is_dir()})
+         "agents": (ctx / "agents.json").exists(), "has_git": (ws / ".git").is_dir(),
+         "t": time.time()})
     if idx in plan().get("owner_login_refused", []):
         # what Claude Code printed when the login of the owner was refused
         print("Failed to authenticate: OAuth session expired and could not be refreshed")
@@ -393,7 +402,39 @@ def owner_exec(argv):
     actions = turns[idx] if idx < len(turns) else []
     code = apply_agent(actions, ws, out, Path(mounts["/agent-sessions"]), ctx,
                        {"canon": mounts["/canon"], "memory": mounts["/memory"]})
+    size = plan().get("owner_context", 0)
+    if size:
+        # the request a real session writes to its transcript at the end
+        sid = json.loads((ctx / "owner.json").read_text())["session_id"]
+        tdir = Path(mounts["/agent-sessions"]) / "-workspace"
+        tdir.mkdir(parents=True, exist_ok=True)
+        with open(tdir / f"{sid}.jsonl", "a") as f:
+            f.write(json.dumps({"type": "assistant", "message": {"usage": {
+                "input_tokens": 2, "cache_read_input_tokens": size - 1002,
+                "cache_creation_input_tokens": 1000}}}) + "\n")
+    log({"tool": "docker-owner-turn-end", "turn": int(turn), "t": time.time()})
     print(f"owner turn {turn} done")
+    return code
+
+
+def warm_exec(kind, idx, mounts):
+    """`exec <name> fsm-owner-turn.sh keepalive|compact`: a warm call. It
+    takes $FSM_FAKE_PLAN["warm_secs"], exits with the entry of
+    ["warm_exit"] (default 0) and prints the FSM_WARM line of the script."""
+    pl = plan()
+    t0 = time.time()
+    log({"tool": "docker-owner-warm-start", "kind": kind, "index": idx, "t0": t0})
+    time.sleep(float(pl.get("warm_secs", 0)))
+    codes = pl.get("warm_exit", [])
+    code = int(codes[idx]) if idx < len(codes) else 0
+    size = pl.get("owner_context", 0)
+    line = {"kind": kind, "exit": code, "error": code != 0, "input": 3,
+            "cache_read": size - 200 if code == 0 else 0, "cache_write": 197, "output": 4}
+    if kind == "compact" and code == 0:
+        line.update(pre_tokens=size, post_tokens=9000, compact_ms=1200)
+    log({"tool": "docker-owner-warm", "kind": kind, "index": idx, "t0": t0, "t1": time.time(),
+         "exit": code})
+    print("FSM_WARM " + json.dumps(line))
     return code
 
 

@@ -4,7 +4,7 @@ epic_audit.py: what the epic audit reads, the diff it checks, and the gate of
 its fix run (canon decisions/2026-12-20-pipeline-speed-plan.md, item 2).
 
   po-act.sh audit-context <N>
-      epic_audit.py context <N> --memory <dir> --repo-dir <dir> --out <file>
+      epic_audit.py context <N> --memory <dir> --canon <dir> --repo-dir <dir> --out <file>
   po-act.sh audit-diff <sha>
       epic_audit.py diff <sha> --repo-dir <dir>
   po-act.sh dispatch --epic <N> --audit-fix <run id> --audit-base <sha>
@@ -28,19 +28,25 @@ origin/main.
     that passed its gates) and its `owner-done.md` (fsm/epic.py fin_report);
   - the judge verdicts: regular files <memory>/areas/<area>/epics/<N>/
     verdicts/*.md, no link followed, at most VERDICTS_MAX;
+  - the open held questions of the epic (audit_close.open_held and
+    body_settles): any one means INCOMPLETE;
   - the previous audit: the newest counted marker (verdict, scope, base,
     mode) and its gap lines;
-  - the mode. `incremental` (since = the previous marker's base) only when
-    every one holds, else `full` with the first reason:
-      no_previous_audit, previous_complete (the epic was reopened),
-      previous_redacted (a gap line `security gap...`: its detail is not in
-      the comment), no_base, every_third (the two newest markers are both
-      mode=incremental), since_unreachable (not a commit, or not an
-      ancestor of origin/main), diff_failed, files_in_scope_changed (a file
-      changed since the base is in the epic's `## Files In Scope`);
+  - the mode. `light` for a fix issue (label `bug`, no `epic`) whose one
+    owner run merged exactly one slice: one checker, no skeptics. Else
+    `incremental` (since = the previous marker's base) only when every one
+    holds, else `full` with the first reason:
+      fetch_failed, full_before_close (audit-close refused a COMPLETE from a
+      repeat audit and left a note: only a full audit closes), no_previous_audit,
+      previous_complete (the epic was reopened), previous_redacted (a gap line
+      `security gap...`: its detail is not in the comment), no_base (an old
+      marker), since_unreachable (not a commit, or not an ancestor of
+      origin/main), diff_failed;
     and the files changed since the base (incremental only).
+    A repeat audit checks the criteria that were not met and those whose
+    evidence files changed since the base. It never closes an epic.
 Each text is fenced with a nonce new for each call. Last line:
-  AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason|->
+  AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:verdicts=<n>:done=<yes|no>:mode=<full|incremental>:why=<reason|->:held=<n|unknown>
 AUDIT_CONTEXT_FAILED:<N>:<comments_read|issue_read|poster> (exit 1).
 
 diff: the files changed from <sha> to origin/main, one per line, then
@@ -73,13 +79,15 @@ launched fix run is the last run then, so not_last_run refuses).
 The context fetches origin main first (`git fetch origin
 +refs/heads/main:refs/remotes/origin/main`); a failed fetch means a full
 audit. With AUDIT_CONTEXT_DIR set it records {run, mode, since} in
-<AUDIT_CONTEXT_DIR>/epic-<N>.json (the old record is removed first), and
-audit_close.py takes `--mode` from that record.
+<AUDIT_CONTEXT_DIR>/epic-<N>.json (the old record is removed first) with the
+mode and `base` (origin/main as fetched); audit_close.py takes the base from that
+record and checks `--mode` against it. A COMPLETE needs the record of exactly its
+audit (`--run manual-<UTC>` for a founder-asked one), at most 24 hours old, used
+once.
 
 Environment: AUDIT_CLOSE_REPO, AUDIT_CLOSE_PIPELINE_HELPER, CFGMS_FSM_RUNS_DIR,
 AUDIT_FIX_DIR, CFGMS_AUDIT_POSTER.
 """
-import fnmatch
 import json
 import os
 import re
@@ -251,33 +259,6 @@ def markers(comments, login):
     return out
 
 
-def files_in_scope(body):
-    """The path patterns of the `## Files In Scope` section of an issue body:
-    the first backticked text of each list item, else its first word."""
-    pats, inside = [], False
-    for line in (body or "").splitlines():
-        if line.startswith("## "):
-            inside = line.strip().lower() == "## files in scope"
-            continue
-        if not inside:
-            continue
-        m = re.match(r"\s*[-*]\s+(?:`([^`]+)`|(\S+))", line)
-        if m:
-            p = (m.group(1) or m.group(2) or "").strip()
-            p = re.sub(r":[0-9][0-9,-]*$", "", p)
-            if p and p.lower() != "none":
-                pats.append(p)
-    return pats
-
-
-def in_scope(path, pats):
-    for p in pats:
-        q = p.rstrip("/")
-        if path == q or path.startswith(q + "/") or fnmatch.fnmatchcase(path, p):
-            return True
-    return False
-
-
 # --- context -----------------------------------------------------------------------
 
 def fence(nonce, what, text):
@@ -291,10 +272,37 @@ def fetch_main(repo_dir):
                "+refs/heads/main:refs/remotes/origin/main")[0] == 0
 
 
-def audit_mode(found, repo_dir, scope_pats):
+def head_sha(repo_dir):
+    """origin/main as a 40-hex commit, or None."""
+    rc, out = git(repo_dir, "rev-parse", "origin/main")
+    out = out.strip()
+    return out if rc == 0 and SHA_RE.match(out) else None
+
+
+def single_pr_fix(issue, runs):
+    """True for a fix issue (label `bug`, no `epic`) with one owner run that
+    merged exactly one slice (the supervisor's epic-result.json)."""
+    names = {l.get("name") for l in ((issue or {}).get("labels") or []) if isinstance(l, dict)}
+    owned = [r for r in runs if r.get("gates_passed")]
+    if "bug" not in names or "epic" in names or len(owned) != 1 or not owned[0].get("path"):
+        return False
+    text = read_nofollow(Path(owned[0]["path"]) / "epic-result.json", 64 * 1024)
+    try:
+        slices = json.loads(text or "").get("slices")
+    except (ValueError, AttributeError):
+        return False
+    return (isinstance(slices, list) and len(slices) == 1 and isinstance(slices[0], dict)
+            and slices[0].get("state") == "MERGED")
+
+
+def audit_mode(found, repo_dir, force_full=False, light=False):
     """(mode, why, since, changed)."""
     if not fetch_main(repo_dir):
         return "full", "fetch_failed", None, None
+    if light:
+        return "light", None, None, None
+    if force_full:
+        return "full", "full_before_close", None, None
     if not found:
         return "full", "no_previous_audit", None, None
     prev = found[-1]
@@ -306,24 +314,27 @@ def audit_mode(found, repo_dir, scope_pats):
     base = a.get("base") or ""
     if not SHA_RE.match(base):
         return "full", "no_base", None, None
-    if len(found) >= 2 and all(m["attrs"].get("mode") == "incremental" for m in found[-2:]):
-        return "full", "every_third", None, None
     if since_ok(repo_dir, base):
         return "full", "since_unreachable", None, None
     changed = changed_files(repo_dir, base)
     if changed is None:
         return "full", "diff_failed", None, None
-    if scope_pats and any(in_scope(f, scope_pats) for f in changed):
-        return "full", "files_in_scope_changed", None, None
     return "incremental", None, base, changed
 
 
+def body_of(issue):
+    return str(issue.get("body") or "") if isinstance(issue, dict) else ""
+
+
 def cmd_context(argv):
-    if (len(argv) != 7 or not NUM_RE.fullmatch(argv[0]) or argv[1] != "--memory"
-            or argv[3] != "--repo-dir" or argv[5] != "--out"):
+    manual = None
+    if len(argv) == 11 and argv[9] == "--run" and audit_close.MANUAL_RUN_RE.match(argv[10]):
+        manual, argv = argv[10], argv[:9]
+    if (len(argv) != 9 or not NUM_RE.fullmatch(argv[0]) or argv[1] != "--memory"
+            or argv[3] != "--canon" or argv[5] != "--repo-dir" or argv[7] != "--out"):
         print("AUDIT_CONTEXT_REFUSED:usage")
         return EXIT_USAGE
-    n, memory, repo_dir, out = int(argv[0]), argv[2], argv[4], Path(argv[6])
+    n, memory, canon, repo_dir, out = int(argv[0]), argv[2], argv[4], argv[6], Path(argv[8])
     repo = os.environ.get("AUDIT_CLOSE_REPO") or "cfg-is/cfgms"
     try:
         login = poster_login()
@@ -340,15 +351,21 @@ def cmd_context(argv):
     except audit_close.StepFailed:
         print("AUDIT_CONTEXT_FAILED:%d:comments_read" % n)
         return EXIT_FAILED
-    _runs, last = owner_runs(n)
-    run_id = (last or {}).get("run_id") or "none"
+    runs, last = owner_runs(n)
+    # the record is for exactly the audit that audit-close closes out: the last
+    # owner run, or the manual id of an audit the founder asked for
+    run_id = manual or (last or {}).get("run_id") or "none"
     done = None
     if last and last.get("path"):
         done = read_nofollow(Path(last["path"]) / "owner-done.md", DONE_MAX)
     verdicts = verdict_files(memory, n)
+    held, held_why = audit_close.open_held(
+        n, memory, canon, lambda ns: audit_close.body_settles(repo, n, ns, body_of(issue)))
+    if held:
+        settled = audit_close.body_settles(repo, n, held, body_of(issue))
+        held = [h for h in held if h not in settled]
     found = markers(comments, login)
     prev = found[-1] if found else None
-    body = str(issue.get("body") or "") if isinstance(issue, dict) else ""
     record_dir = os.environ.get("AUDIT_CONTEXT_DIR") or ""
     if record_dir:
         try:
@@ -358,7 +375,10 @@ def cmd_context(argv):
         except OSError:
             print("AUDIT_CONTEXT_FAILED:%d:record" % n)
             return EXIT_FAILED
-    mode, why, since, changed = audit_mode(found, repo_dir, files_in_scope(body))
+    hint = Path(record_dir) / ("epic-%d-full.json" % n) if record_dir else None
+    mode, why, since, changed = audit_mode(found, repo_dir, bool(hint and hint.is_file()),
+                                           single_pr_fix(issue, runs))
+    base = head_sha(repo_dir) if mode != "full" or why != "fetch_failed" else None
 
     nonce = secrets.token_hex(8)
     parts = ["# Epic audit context: epic #%d\n\n" % n,
@@ -376,7 +396,16 @@ def cmd_context(argv):
             a.get("mode", "full")))
     else:
         parts.append("- previous audit: none\n")
-    parts.append("- judge verdicts: %d\n\n" % len(verdicts))
+    parts.append("- judge verdicts: %d\n" % len(verdicts))
+    parts.append("- open held questions: %s\n\n" % (len(held) if held_why is None else
+                                                    "unknown (%s)" % held_why))
+    parts.append("## Open held questions (any one, or unknown, means INCOMPLETE)\n\n")
+    if held_why is not None:
+        parts.append("unknown: %s\n\n" % held_why)
+    else:
+        parts.append("".join("- held/%s\n" % re.sub(r"[^A-Za-z0-9._-]", "?", h) for h in held)
+                     or "none\n")
+        parts.append("\n")
     parts.append("## done.md of the last owner run (the owner's claim)\n\n")
     parts.append(fence(nonce, "done.md", done) if done is not None else "none\n")
     parts.append("\n## Judge verdict files (claims in a folder the owner can write)\n\n")
@@ -408,13 +437,14 @@ def cmd_context(argv):
         try:
             Path(record_dir).mkdir(parents=True, exist_ok=True)
             safefs.write_file(record_dir, "epic-%d.json" % n, json.dumps(
-                {"run": run_id, "mode": mode, "since": since, "at": time.time()}) + "\n")
+                {"run": run_id, "mode": mode, "since": since, "base": base, "at": time.time()}) + "\n")
         except (OSError, ValueError):
             print("AUDIT_CONTEXT_FAILED:%d:record" % n)
             return EXIT_FAILED
-    print("AUDIT_CONTEXT:%d:%s:run=%s:since=%s:prev=%s:verdicts=%d:done=%s:mode=%s:why=%s" % (
+    print("AUDIT_CONTEXT:%d:%s:run=%s:since=%s:prev=%s:verdicts=%d:done=%s:mode=%s:why=%s:held=%s" % (
         n, out, run_id, since or "none", prev["run"] if prev else "none", len(verdicts),
-        "yes" if done is not None else "no", mode, why or "-"))
+        "yes" if done is not None else "no", mode, why or "-",
+        len(held) if held_why is None else "unknown"))
     return 0
 
 

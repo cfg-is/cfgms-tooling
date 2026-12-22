@@ -156,7 +156,7 @@ in it cannot change what agents run or what the founder decided. One function,
     releases the `pr-<N>` lease only when the wait returns 0 or the runtime
     shows the container exited or gone ("no such", any case); on another
     wait error the lease stays and TTL reclaim is the backstop. That process
-    is handed the runtime binary (docker or podman), since it does not
+    is handed the runtime binary (podman), since it does not
     inherit the dispatch script's `docker()` shim;
   - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
     messages) and is mounted read-only, and there are no Go cache volumes;
@@ -325,7 +325,7 @@ files mode 600):
 2. The reviewer writes `/review-verdict/verdict.json`
    (`{"pr", "head", "verdict": "PASS"|"FAIL", "findings"}`) and posts its
    comment. It never enqueues.
-3. After the container is gone (docker shows no live container with label
+3. After the container is gone (podman shows no live container with label
    `review_run=<run_id>`; with no container at all, after 5 minutes), the host
    writes the counted record `runs/<run_id>.json`. A verdict counts only when
    the review container exited with code 0: then PASS for verdict PASS with 0
@@ -506,12 +506,12 @@ person, as a manual override) approved it on the host:
     either (the same suffix, numbers compared; a pair that does not compare
     is refused). Every other CI change is
     built in an interactive session.
-  - One judge run per section hash. Before the judge starts, the run claims
+  - One judge run per body hash. Before the judge starts, the run claims
     the hash in `~/.local/state/cfgms/protected-judge-verdicts/` (a file
     made exclusively, mode 600) and stores the verdict there. A second run
     for the same hash, whatever the first verdict was, prints
     `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing, so
-    the author cannot ask again until a judge approves. A changed section is
+    the author cannot ask again until a judge approves. A changed body is
     a new hash. `approve-protected` stays the person's override.
   - It starts one new judge session with the FSM agent-session launcher
     (`scripts/fsm/agent_session.py`, container
@@ -532,7 +532,7 @@ person, as a manual override) approved it on the host:
   - Only the regular file `out/verdict.txt` whose whole content is
     `JUDGE_APPROVE` (an optional trailing newline) from a session that
     exited 0 is an approve. Then it reads the body again and runs the
-    record writer with the hash of the section the judge saw: a section
+    record writer with the hash of the body the judge saw: a body
     that changed meanwhile ends in `hash_mismatch` and no record. Output:
     `PROTECTED_JUDGED:#<n>:approved:<sha256>` and the writer's
     `APPROVED:` / `APPROVAL_RECORD:` lines (exit 0), or
@@ -548,7 +548,9 @@ person, as a manual override) approved it on the host:
   `create-story`, `create-epic`, `materialize-issue` and `project-queue.sh`
   can write one without a prompt). So the owner start honours
   `## Protected Paths` only when the host holds a record for that issue and
-  repository whose hash equals the hash of the section it reads now:
+  repository whose hash equals the hash of the body it reads now (the
+  title and whole body, Founder Notes included; any edit voids it, and an old
+  section-hash record needs a new judgement):
   `~/.local/state/cfgms/protected-approvals/<n>.json` (directory 700, file
   600, written atomically; no container mounts it). Without a matching
   record the section unlocks nothing, the run still starts, and its log and
@@ -559,20 +561,20 @@ person, as a manual override) approved it on the host:
   `protected_paths_unapproved`. Details: `scripts/fsm/EPIC-DESIGN.md`
   section 7, "Approval record".
   - `protected-status <issue_num>` only reads: `approved`, `not_approved`,
-    `changed` (the section changed since approval), `no_section` or
-    `invalid (<why>)`; with a section it also prints
+    `changed` (the title or body changed after approval), `needs_new_judgement`
+    (an old section-hash record), `no_section` or `invalid (<why>)`; with a section it also prints
     `PROTECTED_HASH:#<n>:<sha256>` and `PROTECTED_PATH:#<n>:<path>` per
     path.
   - `approve-protected <issue_num> <sha256>` is a person's manual
     override. It reads the live issue body with `gh`, checks the section
     with the `file-fix-protected` rules (exact ASCII paths, no control
-    characters), refuses unless `<sha256>` is the full section hash (64
+    characters), refuses unless `<sha256>` is the full body hash (64
     lowercase hex characters; no prefix), prints `APPROVED:#<n>:<path>` per
     path and writes the record.
   - The writers are `protected-judge` and `approve-protected`, both
     through `scripts/lib/protected-approval.py write`. Run one of them once
     for every issue that has a `## Protected Paths` section before its owner
-    starts, and again after any change to its section.
+    starts, and again after any edit of its body.
   - Output escapes every character that is not printable ASCII.
   - **No settings allow rule may cover `approve-protected`.** Both writers
     refuse when `CFGMS_AUTONOMOUS` is set. Run them on the host that runs
@@ -889,7 +891,7 @@ the host under `~/.cache/cfgms-validator/logs/`.
   with caches made for that run. Dependabot PRs also use run caches.
 - A passing `(base branch, merge base, tree, image id)` is not run again:
   `VALIDATE_CACHED` posts `success` again.
-- At most `CFGMS_PR_VALIDATE_MAX` (default 1) PR validator runs at once (a
+- At most `CFGMS_PR_VALIDATE_MAX` (default 2) PR validator runs at once (a
   run counts from its start, before its container), and only when the host
   capacity gate has room (`VALIDATE_DEFERRED:resources`). A stale image
   defers (`image_stale`); `validate-pr` never rebuilds it.

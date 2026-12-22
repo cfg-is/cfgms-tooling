@@ -573,11 +573,11 @@ STUB
 # only because empty output contains no "merge_conflicts". An empty `docker ps`
 # means "no existing review container", which is the state every case here
 # assumes; the result must not depend on the real host's docker or containers.
-cat > "$CONFLICT_STUB_DIR/docker" <<'STUB'
+cat > "$CONFLICT_STUB_DIR/podman" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-chmod +x "$CONFLICT_STUB_DIR/gh" "$CONFLICT_STUB_DIR/docker"
+chmod +x "$CONFLICT_STUB_DIR/gh" "$CONFLICT_STUB_DIR/podman"
 
 assert_review_refusal() {
   local description="$1" merge_state="$2" expected="$3"
@@ -648,11 +648,11 @@ mkdir -p "$ADV_ROOT/scripts" "$ADV_ROOT/home" "$ADV_ROOT/bin"
 # Stub it to report no existing container so the test does not depend on a
 # host docker CLI (absent docker fails that pipeline under pipefail/errexit and
 # the dispatch exits before reaching the gate under test).
-cat > "$ADV_ROOT/bin/docker" <<'STUB'
+cat > "$ADV_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-chmod +x "$ADV_ROOT/bin/docker"
+chmod +x "$ADV_ROOT/bin/podman"
 cat > "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
@@ -677,11 +677,11 @@ STUB
 # exits 127 there and the gate is never reached. Stub docker as "no existing
 # container" so these cases do not depend on the host having docker installed.
 mkdir -p "$ADV_ROOT/bin"
-cat > "$ADV_ROOT/bin/docker" <<'STUB'
+cat > "$ADV_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-chmod +x "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" "$ADV_ROOT/adversarial.sh" "$ADV_ROOT/pipeline-helper.sh" "$ADV_ROOT/bin/docker"
+chmod +x "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" "$ADV_ROOT/adversarial.sh" "$ADV_ROOT/pipeline-helper.sh" "$ADV_ROOT/bin/podman"
 printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"1111111111111111111111111111111111111111","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' \
   > "$ADV_ROOT/meta.json"
 
@@ -843,7 +843,7 @@ case "$1" in
   *)              echo '[]' ;;
 esac
 STUB
-cat > "$PR_ROOT/bin/docker" <<'STUB'
+cat > "$PR_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == run ]]; then
   # the capacity lock tests: is the host capacity lock held at docker run -d,
@@ -874,17 +874,10 @@ if [[ "${1:-}" == run ]]; then
   [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]] && echo "token=${CLAUDE_CODE_OAUTH_TOKEN}" > "$PR_ROOT/token-env.txt"
   echo fakecontainerid
 fi
-# the lease watcher: DOCKER_WAIT_RC is docker wait's exit code; DOCKER_INSPECT_OUT
-# and DOCKER_INSPECT_RC are what docker inspect then prints and returns
-# Under podman (this stub is also installed as `podman`), the real docker
-# binary knows none of podman's containers: STUB_DOCKER_FOREIGN=1 makes the
-# stub, when called as `docker`, answer wait/inspect as real docker would.
-rt_name="$(basename "$0")"
+# the lease watcher: DOCKER_WAIT_RC is wait's exit code; DOCKER_INSPECT_OUT
+# and DOCKER_INSPECT_RC are what inspect then prints and returns
 if [[ "${1:-}" == wait || "${1:-}" == inspect ]]; then
-  echo "$rt_name $1" >> "$PR_ROOT/runtime-calls.txt"
-  if [[ "$rt_name" == docker && -n "${STUB_DOCKER_FOREIGN:-}" ]]; then
-    echo "Error: No such object: $2"; exit 1
-  fi
+  echo "$(basename "$0") $1" >> "$PR_ROOT/runtime-calls.txt"
 fi
 if [[ "${1:-}" == wait ]]; then
   echo "wait $2" >> "$PR_ROOT/docker-wait.txt"
@@ -908,8 +901,7 @@ if [[ "${1:-}" == rm ]]; then
 fi
 exit 0
 STUB
-chmod +x "$PR_ROOT/bin/docker"
-ln -s docker "$PR_ROOT/bin/podman"
+chmod +x "$PR_ROOT/bin/podman"
 # systemd-creds for the long-lived token: prints a fake token, or fails when
 # NS_TOKEN_FAIL is set (a credential that does not decrypt)
 cat > "$PR_ROOT/bin/systemd-creds" <<'STUB'
@@ -1108,7 +1100,7 @@ run_nostory() {
     GH_DIFF_FAIL="${NS_DIFF_FAIL:-}" GH_DEP_NAMES="${NS_DEP_NAMES:-}" \
     CFGMS_SYSTEMD_CREDS_BIN="$PR_ROOT/bin/systemd-creds" CFGMS_AGENT_TOKEN_CRED="${NS_TOKEN_CRED:-$PR_ROOT/token.cred}" \
     PATH="$PR_ROOT/bin:$CONFLICT_STUB_DIR:$PATH" HOME="$PR_ROOT/home" \
-    CFGMS_REVIEW_RECORD_DIR="$PR_ROOT/records" CFGMS_REVIEW_RECORD_DOCKER="$PR_ROOT/bin/docker" \
+    CFGMS_REVIEW_RECORD_DIR="$PR_ROOT/records" CFGMS_REVIEW_RECORD_DOCKER="$PR_ROOT/bin/podman" \
     CFGMS_TEST_COLLAB_PERM="${PERM:-admin}" CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" \
     CFGMS_TEST_REPO_ROOT="$PR_ROOT/repo" CFGMS_ADVERSARIAL_REVIEW_GATE=off \
     CFGMS_TEST_PIPELINE_HELPER="${NS_HELPER:-$SCRIPT_DIR/mock-pipeline-helper.sh}" \
@@ -1340,11 +1332,10 @@ watch_case dep-watch-gone "Error: No such object: cfg-agent-review-pr-4242" 1
 assert_adv "lease watcher: wait error, container gone: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 watch_case dep-watch-exited exited 0
 assert_adv "lease watcher: wait error, container exited: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
-# podman: the detached watcher must ask podman, not the docker binary (which
-# knows none of podman's containers and would say "No such object")
-CFGMS_CONTAINER_RUNTIME=podman STUB_DOCKER_FOREIGN=1 watch_case dep-watch-podman-running running 0
+# the detached watcher asks podman, never a docker binary
+watch_case dep-watch-podman-running running 0
 assert_adv "lease watcher (podman): podman is asked, never docker; container still running: the lease is kept" "grep -qx 'podman wait' '$PR_ROOT/runtime-calls.txt' && grep -qx 'podman inspect' '$PR_ROOT/runtime-calls.txt' && ! grep -q '^docker ' '$PR_ROOT/runtime-calls.txt' && ! grep -q '^lease-release' '$PR_ROOT/lease-calls.txt'"
-CFGMS_CONTAINER_RUNTIME=podman STUB_DOCKER_FOREIGN=1 watch_case dep-watch-podman-gone "Error: no such container cfg-agent-review-pr-4242" 1
+watch_case dep-watch-podman-gone "Error: no such container cfg-agent-review-pr-4242" 1
 assert_adv "lease watcher (podman): podman's lower-case 'no such container': the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_DEP_NAMES=fail \
   run_nostory dep-nonames false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
@@ -1468,12 +1459,12 @@ case "$args" in
   *) exit 0 ;;
 esac
 STUB
-cat > "$BH_ROOT/bin/docker" <<'STUB'
+cat > "$BH_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 [[ "${1:-}" == run ]] && echo run >> "$BH_ROOT/docker-run.log"
 exit 0
 STUB
-chmod +x "$BH_ROOT/bin/gh" "$BH_ROOT/bin/docker"
+chmod +x "$BH_ROOT/bin/gh" "$BH_ROOT/bin/podman"
 SHA_A="$REL_SHA_A"; SHA_B="$REL_SHA_B"
 SHA_C=cccccccccccccccccccccccccccccccccccccccc
 

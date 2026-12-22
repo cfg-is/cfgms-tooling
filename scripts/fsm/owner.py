@@ -143,6 +143,8 @@ _REASON_TEXT = {
     "secret_detected": "the secret scan stopped the push. Read {dir}/rejected.md",
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
+    "parent_rejected": ("the slice it builds on was rejected. Submit that slice again first, "
+                        "then this one"),
     "checks_failed": ("the checks on its pull request finished with failures. Read "
                       "{dir}/checks.log: the failed CI job logs, which you cannot read from GitHub"),
     "review_findings": "the review on its pull request has findings",

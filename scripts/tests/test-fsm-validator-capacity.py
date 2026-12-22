@@ -69,13 +69,13 @@ class RealGateKind(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fsm-validator-capacity-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
-        # A fake docker answers the gate's runtime questions: no agent
+        # A fake podman answers the gate's runtime questions: no agent
         # containers, and a scratch directory as the image root.
         rtbin, rtroot, runs = self.tmp / "rtbin", self.tmp / "rtroot", self.tmp / "runs"
         for d in (rtbin, rtroot, runs):
             d.mkdir()
-        (rtbin / "docker").write_text(f'#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "{rtroot}"\nexit 0\n')
-        (rtbin / "docker").chmod(0o755)
+        (rtbin / "podman").write_text(f'#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "{rtroot}"\nexit 0\n')
+        (rtbin / "podman").chmod(0o755)
         ncpu = NCPU
         meminfo = self.tmp / "meminfo"
         meminfo.write_text("MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n")
@@ -89,7 +89,7 @@ class RealGateKind(unittest.TestCase):
             "CFGMS_TEST_MEMINFO": str(meminfo), "CFGMS_TEST_NOW": "1796040000",
             "CFGMS_TEST_DISK": "1000000000000 100000000000",
             "PATH": f"{rtbin}:{GUARD}:{os.environ.get('PATH', '')}",
-            "CFGMS_CONTAINER_RUNTIME": "docker",
+            "CFGMS_CONTAINER_RUNTIME": "podman",
             "CFGMS_CONTAINER_RUNTIME_FILE": "/nonexistent/cfgms-tooling-tests/container-runtime",
             "CFGMS_VALIDATOR_GATE_FILE": "/nonexistent/cfgms-tooling-tests/validator-gate",
             "CFGMS_FSM_RUNS_DIR": str(runs),
@@ -175,11 +175,13 @@ class CallSiteKinds(unittest.TestCase):
         sl = types.SimpleNamespace(state=S.VALIDATE, number=1, ctx=types.SimpleNamespace(round=1),
                                    candidates={1: {"parent": "a" * 40, "tree": "b" * 40}})
         fake = types.SimpleNamespace(
-            _val=None, _capacity_due=0.0, x={}, run=self._run(),
+            _vals={}, max_validators=2, _capacity_due=0.0, x={}, run=self._run(),
             book=types.SimpleNamespace(slices={1: sl}),
             svc=types.SimpleNamespace(docker=object(), capacity=rec),
             note_once=lambda key, **kw: notes.append((key, kw)))
-        fake._validator_capacity = functools.partial(epic.EpicSupervisor._validator_capacity, fake)
+        for m in ("_validator_capacity", "_validation_wanted", "_job_current"):
+            setattr(fake, m, functools.partial(getattr(epic.EpicSupervisor, m), fake))
+        fake.book.get = fake.book.slices.get
         with mock.patch.dict(os.environ, {"CFGMS_VALIDATOR_HOME": str(self.tmp / "vhome")}):
             epic.EpicSupervisor.start_validation(fake)
         self.assertEqual(rec.kinds, ["review"])
@@ -253,6 +255,7 @@ class ValidatorCapacityLock(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fsm-validator-lock-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
+        self.REAL_RUN_VALIDATOR = validator.run_validator
         self.mu = threading.Lock()
         self.containers = 0           # containers that exist (count toward the gate)
         self.admitted = 0             # capacity checks that said ok with the lock held
@@ -323,13 +326,24 @@ class ValidatorCapacityLock(unittest.TestCase):
         if self.clone_error:
             raise self.clone_error
 
-    def run_validator(self, docker, argv, name, timeout, log_path, on_started=None, flakes=None):
+    def run_validator(self, docker, argv, name, timeout, log_path, on_started=None, flakes=None,
+                      rerun_gate=None, before_rerun=None):
+        # Takes every keyword the real validator.run_validator takes (the
+        # test below checks it): a callee that rejects one makes the PR
+        # validator's run end in an infra_error with no container, which
+        # looks like a lost slot race.
         with self.mu:
             self.containers += 1      # docker run -d returned: the container exists
         if on_started:
             on_started()
         self.release_containers.wait(10)
         return {"verdict": "pass", "exit_code": 0, "timed_out": False, "duration_seconds": 0, "log_tail": ""}
+
+    def test_the_fake_run_validator_takes_every_keyword_of_the_real_one(self):
+        import inspect
+        real = set(inspect.signature(self.REAL_RUN_VALIDATOR).parameters) - {"docker", "argv", "name", "log_path"}
+        fake = set(inspect.signature(self.run_validator).parameters) - {"docker", "argv", "name", "log_path"}
+        self.assertEqual(real - fake - {"timeout_min"}, set(), "the fake lacks keywords of the real run_validator")
 
     def fake(self, i):
         d = self.tmp / f"run{i}"
@@ -338,7 +352,8 @@ class ValidatorCapacityLock(unittest.TestCase):
         sl = types.SimpleNamespace(state=S.VALIDATE, number=1, ctx=types.SimpleNamespace(round=1),
                                    candidates={1: {"parent": "a" * 40, "tree": "b" * 40}})
         f = types.SimpleNamespace(
-            _val=None, _capacity_due=0.0, _pending_clone=None, x={}, repo=d, epic=900 + i,
+            _vals={}, max_validators=2, _capacity_due=0.0, _pending_clone=None, x={}, repo=d,
+            epic=900 + i,
             notes=notes, logs=logs, log=logs.append,
             params={"base_branch": "develop", "target": f"epic-{900 + i}"},
             run=types.SimpleNamespace(run_id=f"run-{i}", append=lambda *a, **k: None,
@@ -347,9 +362,16 @@ class ValidatorCapacityLock(unittest.TestCase):
             svc=types.SimpleNamespace(docker=object(), capacity=self.capacity),
             tooling_populate=lambda base: None,
             note_once=lambda key, **kw: notes.append((key, kw)))
-        for m in ("_validator_capacity", "_start_validator_container", "_drop_pending_clone"):
+        for m in ("_validator_capacity", "_start_validator_container", "_drop_pending_clone",
+                  "_validation_wanted", "_job_current", "_next_seq"):
             setattr(f, m, functools.partial(getattr(epic.EpicSupervisor, m), f))
+        f.book.get = f.book.slices.get
         return f
+
+    @staticmethod
+    def job(f):
+        """The one validator job of fake `f`, or None."""
+        return next(iter(f._vals.values()), None)
 
     def test_two_validators_racing_at_one_free_slot_start_one_container(self):
         fakes = [self.fake(1), self.fake(2)]
@@ -363,13 +385,13 @@ class ValidatorCapacityLock(unittest.TestCase):
             t.start()
         for t in threads:
             t.join(10)
-        started = [f for f in fakes if f._val is not None]
+        started = [f for f in fakes if f._vals]
         for f in started:
-            f._val["thread"].join(0.5)    # still running: the container waits
+            self.job(f)["thread"].join(0.5)    # still running: the container waits
         self.assertEqual(self.admitted, 1, "only one validator may pass the capacity check")
         self.assertEqual(len(started), 1)
         self.assertEqual(self.containers, 1)
-        waiting = [f for f in fakes if f._val is None][0]
+        waiting = [f for f in fakes if not f._vals][0]
         self.assertTrue(any("capacity" in k[0] for k, _ in waiting.notes), waiting.notes)
 
         # Once the first container is counted, the lock is free again and the
@@ -380,7 +402,7 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.assertTrue(lock.try_acquire())
         lock.release()
         epic.EpicSupervisor.start_validation(waiting)
-        self.assertIsNone(waiting._val)
+        self.assertEqual(waiting._vals, {})
         self.assertEqual(self.containers, 1)
 
     def test_a_failed_start_gives_the_lock_back(self):
@@ -399,7 +421,7 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.addCleanup(held.release)
         f = self.fake(1)
         epic.EpicSupervisor.start_validation(f)
-        self.assertIsNone(f._val)
+        self.assertEqual(f._vals, {})
         self.assertEqual(self.admitted, 0, "no check under the lock")
         self.assertEqual(self.containers, 0)
         self.assertGreater(f._capacity_due, time.time())
@@ -418,12 +440,12 @@ class ValidatorCapacityLock(unittest.TestCase):
         for _ in range(3):
             f._capacity_due = 0.0
             epic.EpicSupervisor.start_validation(f)
-            self.assertIsNone(f._val)
+            self.assertEqual(f._vals, {})
         held.release()
         f._capacity_due = 0.0
         epic.EpicSupervisor.start_validation(f)
-        self.assertIsNotNone(f._val)
-        f._val["thread"].join(0.5)
+        self.assertTrue(f._vals)
+        self.job(f)["thread"].join(0.5)
         self.assertEqual(len(self.locked_during_clone), 1, "one clone build for four tries")
         self.assertEqual(self.containers, 1)
         self.assertEqual([d.name for d in (self.tmp / "run1" / "validate").iterdir()], ["v1"])
@@ -440,8 +462,8 @@ class ValidatorCapacityLock(unittest.TestCase):
         f.x["develop"] = "d" * 40             # develop moved while it waited
         f._capacity_due = 0.0
         epic.EpicSupervisor.start_validation(f)
-        self.assertIsNotNone(f._val)
-        f._val["thread"].join(0.5)
+        self.assertTrue(f._vals)
+        self.job(f)["thread"].join(0.5)
         self.assertEqual(len(self.locked_during_clone), 2, "a moved base builds a new clone")
         self.assertEqual([d.name for d in (self.tmp / "run1" / "validate").iterdir()], ["v1"],
                          "the stale clone is removed (its number is free again)")
@@ -462,7 +484,7 @@ class ValidatorCapacityLock(unittest.TestCase):
         f = self.fake(1)
         with mock.patch.object(validator, "CapacityLock", Broken):
             epic.EpicSupervisor.start_validation(f)     # must not raise
-        self.assertIsNone(f._val)
+        self.assertEqual(f._vals, {})
         self.assertEqual(self.containers, 0)
         self.assertGreater(f._capacity_due, time.time(), "a retry is scheduled")
         self.assertTrue(any("capacity lock" in m and "PermissionError" in m for m in f.logs), f.logs)
@@ -472,8 +494,8 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.clone_delay = 0
         f = self.fake(1)
         epic.EpicSupervisor.start_validation(f)
-        self.assertIsNotNone(f._val)
-        f._val["thread"].join(0.5)
+        self.assertTrue(f._vals)
+        self.job(f)["thread"].join(0.5)
         self.assertEqual(self.locked_during_clone, [0], "no capacity lock during the clone build")
         self.assertEqual((self.early, self.admitted, self.containers), (1, 1, 1))
 
@@ -482,7 +504,7 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.answers = [True, False]      # early check ok, the recheck under the lock full
         f = self.fake(1)
         epic.EpicSupervisor.start_validation(f)
-        self.assertIsNone(f._val)
+        self.assertEqual(f._vals, {})
         self.assertEqual(self.containers, 0)
         self.assertGreater(f._capacity_due, time.time())
         self.assertIn("validator waits for capacity", f.notes[0][1]["info"])
@@ -551,7 +573,7 @@ class ValidatorCapacityLock(unittest.TestCase):
         while time.monotonic() < deadline:
             with self.mu:
                 n = self.containers
-            if "res" in out or n >= 2 or (f._val is None and n == 1):
+            if "res" in out or n >= 2 or (not f._vals and n == 1):
                 break
             time.sleep(0.05)
         time.sleep(0.3)
@@ -560,11 +582,11 @@ class ValidatorCapacityLock(unittest.TestCase):
         self.release_containers.set()
         for th in threads:
             th.join(10)
-        if f._val is not None:
-            f._val["thread"].join(10)
+        if f._vals:
+            self.job(f)["thread"].join(10)
         self.assertEqual(containers, 1, "a PR validator and a slice validator at one free slot: one container")
         self.assertEqual(admitted, 1, "only one of them may pass the capacity check")
-        if f._val is not None:
+        if f._vals:
             # the slice validator won: the PR validator's run deferred
             self.assertEqual(out["res"]["verdict"], "deferred")
             head = home.head_record(t.sha)

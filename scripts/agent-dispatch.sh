@@ -759,7 +759,7 @@ def _probe_ages():
     if os.environ.get("CAP_RUNTIME_PRESENT") != "1" or not ids:
         return [], None
     try:
-        p = subprocess.run([os.environ.get("CAP_RUNTIME") or "docker", "inspect", "--format",
+        p = subprocess.run([os.environ.get("CAP_RUNTIME") or "podman", "inspect", "--format",
                             "{{.State.Status}}|{{.State.StartedAt}}", *ids],
                            capture_output=True, text=True, timeout=probe_timeout)
     except subprocess.TimeoutExpired:
@@ -1132,7 +1132,7 @@ _capacity_gate_locked() {
 #   _capacity_lock_release, a long-lived inheritor would keep capacity.lock
 #   held, and every validator and review would defer. Bash restores the
 #   descriptor after the command, so the lock stays held here. Every
-#   docker/podman call made while the lock is held goes through this.
+#   podman call made while the lock is held goes through this.
 _capacity_lock_closed() {
   if [[ -n "${CAPACITY_LOCK_FD:-}" ]]; then
     "$@" {CAPACITY_LOCK_FD}>&-
@@ -2465,19 +2465,23 @@ _image_build_inputs_label() {
 # already knows, and a plain `docker build` with no args has no way to learn
 # what `@stable` resolved to inside the layer.
 #
-# Falls back to the literal string "stable" if the registry can't be
-# resolved from this host -- the build must not fail just because this host
-# (not the build's own network) can't reach npm; passing "stable" through
-# unchanged lets the Dockerfile's own `@stable` install path (used by a bare
-# `docker build` too) resolve it the normal way, and the label will truthfully
-# read "stable" rather than claim a version this shell never actually verified.
+# With no minimum, an unresolved registry gives the literal "stable": the build
+# must not fail because this host cannot reach npm, and the Dockerfile resolves
+# `@stable` itself. The label then truthfully reads "stable".
+#
+# Never older than CFGMS_CLAUDE_CODE_MIN (set it empty for no minimum): an older
+# `stable` or an unresolved registry gives the minimum. 2.1.354 is the first
+# version here that knows Opus 5.6; an older one runs `opus` as 5.5.
 _resolve_claude_code_version() {
-  local resolved
+  local resolved min="${CFGMS_CLAUDE_CODE_MIN-2.1.354}"
   resolved=$(curl -fsSL "https://registry.npmjs.org/@anthropic-ai/claude-code" 2>/dev/null \
     | jq -r '.["dist-tags"].stable // empty' 2>/dev/null) || true
   if [[ -z "$resolved" || "$resolved" == "null" ]]; then
-    echo "stable"
+    echo "${min:-stable}"
     return 0
+  fi
+  if [[ -n "$min" && "$resolved" =~ ^[0-9]+(\.[0-9]+)+$ ]]; then
+    resolved=$(printf '%s\n' "$min" "$resolved" | sort -V | tail -n 1)
   fi
   echo "$resolved"
 }
@@ -2501,25 +2505,19 @@ _resolve_codex_version() {
   echo "$resolved"
 }
 
-# _rt <prog|""> <args...> — `command <prog>`, or the `docker` function when empty.
-_rt() {
-  local prog="$1"; shift
-  if [[ -n "$prog" ]]; then command "$prog" "$@"; else docker "$@"; fi
-}
-
-# _image_backup_tags [prog] — cfg-agent backup tags, oldest first.
+# _image_backup_tags — cfg-agent backup tags, oldest first.
 _image_backup_tags() {
   local out
-  out=$(_rt "${1:-}" images cfg-agent --format '{{.Tag}}' 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
+  out=$(docker images cfg-agent --format '{{.Tag}}' 2>&1) || { printf '%s\n' "$out" >&2; return 1; }
   printf '%s\n' "$out" | grep -E '^backup-[0-9]{14}$' | sort || true
 }
 
-# _image_backup_trim [prog] — keep the newest backup tag. Plain rmi: an image
-# in use is refused, kept and logged.
+# _image_backup_trim — keep the newest backup tag. Plain rmi: an image in use
+# is refused, kept and logged.
 _image_backup_trim() {
   local t out
-  for t in $(_image_backup_tags "${1:-}" 2>/dev/null | sed '$d'); do
-    out=$(_rt "${1:-}" rmi "cfg-agent:${t}" 2>&1) \
+  for t in $(_image_backup_tags 2>/dev/null | sed '$d'); do
+    out=$(docker rmi "cfg-agent:${t}" 2>&1) \
       || echo "BACKUP_KEPT:cfg-agent:${t}:$(printf '%s' "$out" | head -n1)" >&2
   done
   return 0
@@ -2818,22 +2816,20 @@ _image_rebuild() {
 }
 
 # ---------------------------------------------------------------------------
-# Docker space reclaim (Issue #4861)
+# Podman space reclaim (Issue #4861)
 #
 # Every `/agent-setup rebuild` (a --no-cache build) leaves the previous
-# cfg-agent image and its layers behind, and BuildKit cache accumulates with
-# nothing to age it out, so the host's disk climbs until the capacity gate
-# (CFGMS_AGENT_DISK_CEIL) refuses launches. `cleanup-stale` (PO Step 1.5) calls
-# _docker_prune_reclaim every cycle. Each store (Docker root, podman graph
-# root) is pruned only when its own disk reaches CFGMS_AGENT_DOCKER_PRUNE_AT;
-# the prune first trims backup tags to the newest.
+# cfg-agent image and its layers behind, so the host's disk climbs until the
+# capacity gate (CFGMS_AGENT_DISK_CEIL) refuses launches. `cleanup-stale`
+# (PO Step 1.5) calls _docker_prune_reclaim every cycle. The podman store is
+# pruned only when its disk reaches CFGMS_AGENT_DOCKER_PRUNE_AT; the prune
+# first trims backup tags to the newest.
 #
 # Knobs (env-overridable, same style as CFGMS_AGENT_DISK_CEIL):
 #   CFGMS_AGENT_DOCKER_PRUNE_AT         disk fraction that triggers a prune (0.80,
 #                                       below the 0.90 dispatch ceiling so space
 #                                       is reclaimed before launches are refused)
 #   CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE  keep unused images newer than this (168h)
-#   CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE  keep build cache newer than this (168h)
 #   CFGMS_AGENT_GO_CACHE_MAX_AGE        trim cfgms-go-build-cache files not modified
 #                                       within this window (24h; <n>m|h|d, else
 #                                       the default). Same PRUNE_AT trigger.
@@ -2846,14 +2842,15 @@ _image_rebuild() {
 # builds). Prints GO_CACHE_TRIMMED:before=<bytes>:after=<bytes> or
 # GO_CACHE_TRIMMED:skipped=<reason>; best-effort, never fails the prune.
 #
-# Never removed: any image used by a container (docker refuses, running or
-# stopped), cfg-agent:latest and the newest backup tag (pinned for the duration
-# by throwaway containers, because `image prune -a` has no exclusion list), or any
-# volume (no --volumes, no `system prune`). The prune holds IMAGE_REBUILD_LOCK
-# non-blocking: if a rebuild holds it, the prune is skipped, never queued.
+# Never removed: any image used by a container (podman skips it, running or
+# stopped), cfg-agent:latest, the newest backup tag and cfgms-test-runner:latest
+# (pinned for the duration by throwaway containers, because `image prune -a`
+# has no exclusion list), or any volume (no --volumes, no `system prune`). The
+# prune holds IMAGE_REBUILD_LOCK non-blocking: if a rebuild holds it, the prune
+# is skipped, never queued.
 # ---------------------------------------------------------------------------
 _docker_prune_age() {
-  # _docker_prune_age <value> <default> — docker `until` durations only.
+  # _docker_prune_age <value> <default> — `until` durations only.
   if [[ "$1" =~ ^[0-9]+[smh]$ ]]; then echo "$1"; else echo "$2"; fi
 }
 
@@ -2871,7 +2868,7 @@ _docker_go_cache_age_minutes() {
 }
 
 _docker_go_cache_trim() {
-  # Runs under the build lock (called from _prune_all_runtimes). Always returns 0.
+  # Runs under the build lock (called from _podman_prune_all). Always returns 0.
   local mins out before after
   mins=$(_docker_go_cache_age_minutes "${CFGMS_AGENT_GO_CACHE_MAX_AGE:-}")
   if ! docker image inspect cfg-agent:latest >/dev/null 2>&1; then
@@ -2892,69 +2889,44 @@ _docker_go_cache_trim() {
   echo "GO_CACHE_TRIMMED:before=${before}:after=${after}"
 }
 
-_docker_prune_size_bytes() {
-  # Parses "Total reclaimed space: 16.63GB" (docker's decimal units) to bytes.
-  python3 -c '
-import re, sys
-m = re.search(r"reclaimed space:\s*([0-9.]+)\s*([kKMGT]?B)", sys.stdin.read())
-u = {"B": 1, "KB": 1e3, "MB": 1e6, "GB": 1e9, "TB": 1e12}
-print(round(float(m.group(1)) * u[m.group(2).upper()]) if m else 0)
-' 2>/dev/null || echo 0
-}
-
-_store_disk_frac() {
-  # _store_disk_frac docker|podman — used fraction of the disk holding that store.
-  local root t
-  if [[ "$1" == podman ]]; then
-    t="${CFGMS_TEST_PODMAN_PRUNE_DISK_FRAC:-${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}}"
-    [[ -n "$t" ]] && { echo "$t"; return; }
-    root=$(command podman info --format '{{.Store.GraphRoot}}' 2>/dev/null) \
-      || root="${HOME}/.local/share/containers/storage"
-  else
-    t="${CFGMS_TEST_DOCKER_PRUNE_DISK_FRAC:-}"
-    [[ -n "$t" ]] && { echo "$t"; return; }
-    root=$(command docker info --format '{{.DockerRootDir}}' 2>/dev/null) || root=/var/lib/docker
-  fi
-  CAP_ROOT="$root" python3 -c '
+_store_over_trigger() {
+  # 0 when the disk holding the podman store is at PRUNE_AT.
+  local root frac="${CFGMS_TEST_PODMAN_PRUNE_DISK_FRAC:-}"
+  if [[ -z "$frac" ]]; then
+    root=$(container_runtime_root)
+    frac=$(CAP_ROOT="$root" python3 -c '
 import os, shutil
 p = os.path.abspath(os.environ["CAP_ROOT"])
 while not os.path.exists(p) and os.path.dirname(p) != p:
     p = os.path.dirname(p)
 du = shutil.disk_usage(p)
 print(du.used / du.total)
-' 2>/dev/null || echo 0
-}
-
-_store_over_trigger() {
-  # _store_over_trigger docker|podman — 0 when that store's disk is at PRUNE_AT.
-  local frac
-  frac=$(_store_disk_frac "$1")
+' 2>/dev/null) || frac=0
+  fi
   DP_FRAC="${frac:-0}" DP_AT="${CFGMS_AGENT_DOCKER_PRUNE_AT:-0.80}" python3 -c \
     'import os, sys; sys.exit(0 if float(os.environ["DP_FRAC"]) >= float(os.environ["DP_AT"]) else 1)' 2>/dev/null
 }
 
-# _prune_guards <prog> <name=ref>... — pins each present ref with a stopped
-# container (an empty ref is skipped). Fails closed: a lookup error (exit not
-# 0 or 1) or a failed create drops the guards made so far, sets
-# _prune_guard_why and returns 1.
+# _prune_guards <name=ref>... — pins each present ref with a stopped container
+# (an empty ref is skipped). Fails closed: a lookup error (exit not 0 or 1) or
+# a failed create drops the guards made so far, sets _prune_guard_why and
+# returns 1.
 _prune_guards() {
-  local prog="$1" pair name ref rc out
-  shift
+  local pair name ref rc out
   _prune_guard_names=()
   for pair in "$@"; do
     name="${pair%%=*}"; ref="${pair#*=}"
-    command "$prog" rm -f "$name" >/dev/null 2>&1 || true
+    command podman rm -f "$name" >/dev/null 2>&1 || true
     [[ -n "$ref" ]] || continue
     rc=0
-    if [[ "$prog" == podman ]]; then out=$(command podman image exists "$ref" 2>&1) || rc=$?
-    else out=$(command docker image inspect "$ref" 2>&1 >/dev/null) || rc=$?; fi
+    out=$(command podman image exists "$ref" 2>&1) || rc=$?
     [[ "$rc" == 1 ]] && continue
     if [[ "$rc" != 0 ]]; then
-      _prune_guards_drop "$prog"
+      _prune_guards_drop
       _prune_guard_why="lookup_failed:${rc}:$(printf '%s' "$out" | head -n1)"; return 1
     fi
-    if ! command "$prog" create --name "$name" --entrypoint /bin/true "$ref" >/dev/null 2>&1; then
-      _prune_guards_drop "$prog"
+    if ! command podman create --name "$name" --entrypoint /bin/true "$ref" >/dev/null 2>&1; then
+      _prune_guards_drop
       _prune_guard_why="guard_failed"; return 1
     fi
     _prune_guard_names+=("$name")
@@ -2963,41 +2935,10 @@ _prune_guards() {
 
 _prune_guards_drop() {
   local g
-  for g in ${_prune_guard_names[@]+"${_prune_guard_names[@]}"}; do command "$1" rm -f "$g" >/dev/null 2>&1 || true; done
+  for g in ${_prune_guard_names[@]+"${_prune_guard_names[@]}"}; do command podman rm -f "$g" >/dev/null 2>&1 || true; done
   _prune_guard_names=()
 }
 
-# _prune_body_start <prog> <prefix> <line> [name=ref...] — lists backups and
-# pins latest, the newest backup and the extra refs. Prints <line>:skipped=...
-# and returns 1 when it fails closed.
-_prune_body_start() {
-  local prog="$1" prefix="$2" line="$3" err newest
-  shift 3
-  if ! err=$(_image_backup_tags "$prog" 2>&1 >/dev/null); then
-    echo "${line}:skipped=list_failed:$(printf '%s' "$err" | head -n1)"; return 1
-  fi
-  newest=$(_image_backup_tags "$prog" 2>/dev/null | tail -n1)
-  if ! _prune_guards "$prog" "${prefix}=cfg-agent:latest" \
-      "${prefix}-backup=${newest:+cfg-agent:${newest}}" "$@"; then
-    echo "${line}:skipped=${_prune_guard_why}"; return 1
-  fi
-}
-
-_docker_prune_body() {
-  local image_age="$1" cache_age="$2" img_out cache_out images=0 cache=0
-  _prune_body_start docker cfg-prune-guard DOCKER_PRUNED || return 0
-  img_out=$(command docker image prune -a -f --filter "until=${image_age}" 2>/dev/null || true)
-  cache_out=$(command docker builder prune -f --filter "until=${cache_age}" 2>/dev/null || true)
-  _prune_guards_drop docker
-  images=$(printf '%s' "$img_out" | _docker_prune_size_bytes)
-  cache=$(printf '%s' "$cache_out" | _docker_prune_size_bytes)
-  echo "DOCKER_PRUNED:images=${images:-0}:cache=${cache:-0}"
-}
-
-# Podman: same ages and lock; its own trigger. `podman image prune` skips
-# images any container uses; guards pin latest, the newest backup and
-# cfgms-test-runner:latest. Build cache is the dangling images, pruned at any
-# age; the build lock covers a running build. Prints counts (no bytes).
 _podman_prune_run() {
   # _podman_prune_run <label> <podman args...> — sets _podman_n to the removed-ID count.
   local label="$1" out
@@ -3010,55 +2951,54 @@ _podman_prune_run() {
   _podman_n=$(printf '%s\n' "$out" | grep -cE '^[0-9a-f]{12,64}$' || true)
 }
 
+# _podman_prune_body <image_age> — `podman image prune` skips images any
+# container uses; guards pin latest, the newest backup and
+# cfgms-test-runner:latest. Build cache is the dangling images, pruned at any
+# age; the build lock covers a running build. Prints counts (no bytes).
 _podman_prune_body() {
-  local image_age="$1" images cache
-  _prune_body_start podman cfg-podman-prune-guard PODMAN_PRUNED \
-    "cfg-podman-prune-guard-runner=cfgms-test-runner:latest" || return 0
+  local image_age="$1" images cache err newest
+  if ! err=$(_image_backup_tags 2>&1 >/dev/null); then
+    echo "PODMAN_PRUNED:skipped=list_failed:$(printf '%s' "$err" | head -n1)"; return 0
+  fi
+  newest=$(_image_backup_tags 2>/dev/null | tail -n1)
+  if ! _prune_guards "cfg-podman-prune-guard=cfg-agent:latest" \
+      "cfg-podman-prune-guard-backup=${newest:+cfg-agent:${newest}}" \
+      "cfg-podman-prune-guard-runner=cfgms-test-runner:latest"; then
+    echo "PODMAN_PRUNED:skipped=${_prune_guard_why}"; return 0
+  fi
   _podman_prune_run cache image prune -f; cache=$_podman_n
   _podman_prune_run images image prune -a -f --filter "until=${image_age}"; images=$_podman_n
-  _prune_guards_drop podman
+  _prune_guards_drop
   echo "PODMAN_PRUNED:images=${images:-0}:cache=${cache:-0}"
 }
 
-_prune_all_runtimes() {
-  # _prune_all_runtimes <image_age> <cache_age> <docker 0|1> <podman 0|1>
-  # Under the build lock. Under podman, `docker` is podman: no Docker body.
-  if [[ "$3" == 1 ]]; then
-    _image_backup_trim docker; _docker_prune_body "$1" "$2" || true
-  fi
-  if [[ "$4" == 1 ]]; then
-    _image_backup_trim podman; _podman_prune_body "$1" "$2" || true
-  fi
-  if [[ "$CFGMS_CONTAINER_RUNTIME" == docker && "$3" == 1 ]] \
-      || [[ "$CFGMS_CONTAINER_RUNTIME" == podman && "$4" == 1 ]]; then
-    _docker_go_cache_trim || true
-  fi
+_podman_prune_all() {
+  # Under the build lock.
+  _image_backup_trim
+  _podman_prune_body "$1" || true
+  _docker_go_cache_trim || true
   return 0
 }
 
 _docker_prune_reclaim() {
-  local run_d=0 run_p=0 image_age cache_age
-  if [[ "$CFGMS_CONTAINER_RUNTIME" == docker ]] && command -v docker >/dev/null 2>&1 \
-      && _store_over_trigger docker; then run_d=1; fi
-  if command -v podman >/dev/null 2>&1 && _store_over_trigger podman; then run_p=1; fi
-  [[ "$run_d" == 1 || "$run_p" == 1 ]] || return 0
+  local image_age
+  command -v podman >/dev/null 2>&1 && _store_over_trigger || return 0
   image_age=$(_docker_prune_age "${CFGMS_AGENT_DOCKER_PRUNE_IMAGE_AGE:-}" 168h)
-  cache_age=$(_docker_prune_age "${CFGMS_AGENT_DOCKER_PRUNE_CACHE_AGE:-}" 168h)
 
   mkdir -p "$(dirname "$IMAGE_REBUILD_LOCK")" 2>/dev/null || true
   if command -v flock >/dev/null 2>&1; then
     (
-      flock -n 200 || { echo "DOCKER_PRUNED:skipped=build_in_progress"; exit 0; }
-      _prune_all_runtimes "$image_age" "$cache_age" "$run_d" "$run_p"
+      flock -n 200 || { echo "PODMAN_PRUNED:skipped=build_in_progress"; exit 0; }
+      _podman_prune_all "$image_age"
     ) 200>"$IMAGE_REBUILD_LOCK"
   else
     local lockfile="${IMAGE_REBUILD_LOCK}.held"
     if ! atomic_lock_try "$lockfile"; then
-      echo "DOCKER_PRUNED:skipped=build_in_progress"
+      echo "PODMAN_PRUNED:skipped=build_in_progress"
       return 0
     fi
     _image_rebuild_write_holder "$lockfile"
-    _prune_all_runtimes "$image_age" "$cache_age" "$run_d" "$run_p" || true
+    _podman_prune_all "$image_age" || true
     rm -f "$lockfile" 2>/dev/null || true
   fi
 }
@@ -3245,6 +3185,8 @@ Commands:
   create-clone-branch <BRANCH>              Clone repo and checkout/create branch
   create-clone-pr <PR_NUM>                  Clone repo and checkout PR branch
   review-pr       <PR_NUM>                  Dispatch headless Acceptance Reviewer for an open PR.
+                                            Prints REVIEW_DEFERRED:<PR>:<context>:missing|pending (exit 0)
+                                            and starts nothing while a required check has not reported.
                                             Auto-detects story from "Fixes #N" or branch name;
                                             a slice gets the slice prompt; a non-draft PR with no
                                             story and no closing reference (internal, or released)
@@ -4121,6 +4063,7 @@ case "$cmd" in
       -e "GH_TOKEN=${gh_token}" \
       -e "CFGMS_AGENT_MODE=true" \
       -e "CFGMS_AUTONOMOUS=true" \
+      -e "CLAUDE_CODE_SUBAGENT_MODEL=sonnet" \
       -e "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH}" \
       --cap-add NET_ADMIN \
       --entrypoint /bin/bash \
@@ -4133,10 +4076,10 @@ case "$cmd" in
       echo "Look for session named: ${branch}"
       echo ""
       echo "To view the session URL and QR code:"
-      echo "  docker logs ${container_name}"
+      echo "  podman logs ${container_name}"
       echo ""
       echo "To drop into a shell inside the container:"
-      echo "  docker exec -it ${container_name} bash"
+      echo "  podman exec -it ${container_name} bash"
     else
       echo "LAUNCH_FAILED:${container_name}:${container_id}"
       rm -rf "$clone_dir"
@@ -4608,8 +4551,9 @@ PYEOF
       --json state,headRefName,headRefOid,body,labels,headRepositoryOwner,author,mergeStateStatus,isDraft 2>/dev/null) || {
       _emit_review_refused "$pr_num" "pr_not_found"
     }
+    # The credential gate is cheap and starts nothing: it stays first. The
+    # image gate (a possible rebuild) comes after the deferral below.
     gate_credentials_for_launch
-    gate_image_staleness_for_launch
     # Trusted gate sources (Issue #5386). The merge gate must run a copy the PR
     # cannot change, so the review container gets the harness checkout's
     # scripts and agent definition read-only under TRUSTED_ROOT, plus the
@@ -4977,6 +4921,28 @@ for i in items:
         *) _emit_review_refused "$pr_num" "adversarial_review_error" ;;
       esac
     fi
+
+    # Checks last of the cheap steps: every refusal above (state, fork, author,
+    # merge_conflicts, draft, story, adversarial hold, ...) comes first, so a
+    # PR that cannot be reviewed keeps its own line (a conflicted PR runs no
+    # workflow: its checks are missing for good). An open PR of this repo whose
+    # required contexts have not all reported on its head then gets no review
+    # yet: no image rebuild, lease or container. A failed
+    # context or a read error does not defer. --force skips it. Exit 0: the
+    # call did not fail, the next cycle asks again.
+    if [[ "$review_force" != "true" \
+          && "$(echo "$pr_meta" | jq -r '.state')" == "OPEN" \
+          && "$(echo "$pr_meta" | jq -r '.headRepositoryOwner.login // "cfg-is"')" == "cfg-is" ]]; then
+      defer_head=$(echo "$pr_meta" | jq -r '.headRefOid // empty')
+      if [[ "$defer_head" =~ ^[0-9a-f]{40}$ ]]; then
+        defer_line=$("$(dirname "${BASH_SOURCE[0]}")/pr-review-helper.sh" required-wait "$defer_head" 2>/dev/null | head -1) || defer_line=""
+        if [[ "$defer_line" =~ ^REQUIRED_WAIT:(pending|missing):(.+)$ ]]; then
+          echo "REVIEW_DEFERRED:${pr_num}:${BASH_REMATCH[2]}:${BASH_REMATCH[1]}"
+          exit 0
+        fi
+      fi
+    fi
+    gate_image_staleness_for_launch
 
     # Resource admission gate before claiming the lease / cloning. This
     # early check takes no lock: it only saves the lease, clone, fetch and
@@ -5556,12 +5522,11 @@ PROMPT_EOF
       # on exit. Disarm the host-side release trap. A tokenless dependency
       # reviewer cannot release it: a detached host process waits for the
       # container to end and releases it then. It releases only when the wait
-      # returns 0 or docker shows the container exited or gone; on any other
+      # returns 0 or podman shows the container exited or gone; on any other
       # wait error the container may still run, so the lease stays and TTL
       # reclaim is the backstop. The detached bash does not inherit this
-      # script's docker() shim, so it is handed the runtime binary itself
-      # (docker or podman); "no such" is matched in any case (podman writes
-      # it in lower case).
+      # script's docker() shim, so it is handed podman itself; "no such" is
+      # matched in any case (podman writes it in lower case).
       if [[ -n "$nostory_dependency" ]]; then
         setsid nohup bash -c '
           rt="$1"

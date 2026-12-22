@@ -74,7 +74,7 @@ stub() {
 stub id 'if [[ "$*" == "-nG" ]]; then echo "agent tss"; else unexpected "$@"; fi'
 stub sg 'unexpected "$@"'
 stub pgrep 'unexpected "$@"'
-stub podman 'unexpected "$@"'
+stub docker 'unexpected "$@"'
 stub sleep 'unexpected "$@"'
 stub pkill '
 if [[ $# -eq 3 && "$1" == "-KILL" && "$2" == "-f" && "$3" == "reeve-launch.sh _refresh-loop" ]]; then
@@ -108,7 +108,7 @@ if [[ "$1" == -sS && "$*" == *"-X DELETE"* && "$last" == "https://api.github.com
   echo 204; exit 0
 fi
 unexpected "$@"'
-stub docker '
+stub podman '
 if [[ "$*" == "rm -f cfg-reeve" ]]; then exit 0; fi
 if [[ "$*" == "inspect -f {{.State.Running}} cfg-reeve" ]]; then echo false; exit 0; fi
 if [[ "$*" == "inspect -f {{.Id}} cfg-reeve" ]]; then echo cid0123456789abcdef; exit 0; fi
@@ -120,7 +120,7 @@ stub tmux '
 if [[ "$*" == "kill-session -t cfg-reeve" ]]; then exit 0; fi
 if [[ "$*" == "set-option -t cfg-reeve remain-on-exit on" ]]; then exit 0; fi
 if [[ "$*" == "capture-pane -p -t cfg-reeve" ]]; then exit 0; fi
-if [[ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10}" == "new-session -d -s cfg-reeve -x 200 -y 50 docker run" ]]; then
+if [[ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10}" == "new-session -d -s cfg-reeve -x 200 -y 50 podman run" ]]; then
   printf "%s\n" "$@" > "$FAKE_LOG.run"
   st="$XDG_STATE_HOME/cfgms/reeve"
   {
@@ -217,7 +217,7 @@ launch() {
     FAKE_LAUNCH="$LAUNCH" FAKE_CRED="$H/.config/cfgms/reeve-app-key.cred" \
     FAKE_BASE="${LAUNCH_BASE:-main}" ${LAUNCH_BASE:+CFGMS_BASE_BRANCH="$LAUNCH_BASE"} \
     XDG_STATE_HOME="$TMP/state" XDG_RUNTIME_DIR="$TMP/run" \
-    CFGMS_CONTAINER_RUNTIME=docker CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent \
+    CFGMS_CONTAINER_RUNTIME=podman CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent \
     CFGMS_REEVE_ROOT="$TMP/root" CFGMS_REEVE_CC_MEMORY="$TMP/ccmem" \
     CFGMS_REEVE_APP_ID=1 CFGMS_REEVE_INSTALLATION_ID=2 CFGMS_REEVE_CONF=/nonexistent \
     "$BIN/bash" "$LAUNCH" start 2>&1
