@@ -187,6 +187,46 @@ class TestWarmer(unittest.TestCase):
         self.assertIn("cache_read=199800", self.logs[0])
         self.assertFalse(w.tick(now=1.0 + W.KEEPALIVE_AFTER_SECS + 1))   # not due again yet
 
+    def test_the_context_is_the_last_request_not_the_sum(self):
+        # a keep-alive whose tool call was stopped made two requests; its
+        # usage is their sum. The context stays what the last turn left.
+        out = ('FSM_WARM {"kind": "keepalive", "exit": 0, "error": false, "input": 6, '
+               '"cache_read": 400000, "cache_write": 400, "output": 9}')
+        w = self.warmer(docker=FakeDocker(0, out))
+        w.last_read, w.context = 1.0, 200000
+        w.tick(now=1.0 + W.KEEPALIVE_AFTER_SECS)
+        w.join(5)
+        self.assertEqual(w.context, 200000)
+        self.assertEqual([r["context"] for r in w.run.recs], [200000])
+
+    def test_a_cache_miss_ends_the_keepalives_of_the_wait(self):
+        out = ('FSM_WARM {"kind": "keepalive", "exit": 0, "error": false, "input": 3, '
+               '"cache_read": 18000, "cache_write": 182000, "output": 4}')
+        w = self.warmer(docker=FakeDocker(0, out))
+        w.last_read, w.context = 1.0, 200000
+        w.tick(now=1.0 + W.KEEPALIVE_AFTER_SECS)
+        w.join(5)
+        self.assertEqual(w.count, W.KEEPALIVE_CAP)
+        self.assertIn("cache miss (cache_write=182000)", self.logs[-1])
+        self.assertFalse(w.tick(now=w.last_read + W.KEEPALIVE_AFTER_SECS))
+        self.assertEqual(len(w.docker.calls), 1)
+        # rebuilt from the record after a restart
+        w2 = self.warmer(w.run.recs)
+        self.assertEqual(w2.count, W.KEEPALIVE_CAP)
+        # a turn starts a new wait
+        w2.turn_ended(now=5.0)
+        self.assertEqual(w2.count, 0)
+        self.assertFalse(W.missed({"cache_write": W.KEEPALIVE_MISS_TOKENS}))
+
+    def test_a_compact_without_its_boundary_is_not_a_compact(self):
+        out = ('FSM_WARM {"kind": "compact", "exit": 0, "error": false, "input": 0, '
+               '"cache_read": 0, "cache_write": 0, "output": 0}')
+        w = self.warmer(docker=FakeDocker(0, out))
+        w.last_read, w.context = 100.0, 200001
+        res = w.compact_if_due(1, (S.MERGED,), now=101.0)
+        self.assertFalse(res["ok"])
+        self.assertEqual((w.context, w.last_read), (200001, 100.0))
+
     def test_a_failure_is_counted_and_never_raises(self):
         w = self.warmer(docker=FakeDocker(1, "rate limit\n"))
         w.last_read, w.context = 1.0, 200000
@@ -272,11 +312,13 @@ class TestRunWarm(unittest.TestCase):
 
     def test_the_limits_match_the_script(self):
         turn = (Path(__file__).resolve().parents[2] / "devcontainer" / "fsm-owner-turn.sh").read_text()
-        self.assertIn("\nFOT_KEEPALIVE_LIMIT_MIN=3\n", turn)
-        self.assertIn("\nFOT_COMPACT_LIMIT_MIN=20\n", turn)
+        self.assertIn("\nFOT_KEEPALIVE_LIMIT_MIN=1\n", turn)
+        self.assertIn("\nFOT_COMPACT_LIMIT_MIN=5\n", turn)
         self.assertIn(f"\nFOT_NO_SESSION={OS.WARM_NO_SESSION}\n", turn)
-        self.assertEqual(OS.WARM_EXEC_SECS, {"keepalive": 3 * 60 + OS.EXEC_GRACE_SECS,
-                                             "compact": 20 * 60 + OS.EXEC_GRACE_SECS})
+        self.assertEqual(OS.WARM_EXEC_SECS, {"keepalive": 1 * 60 + OS.EXEC_GRACE_SECS,
+                                             "compact": 5 * 60 + OS.EXEC_GRACE_SECS})
+        # a turn waits for a running keep-alive little more than its minute
+        self.assertLessEqual(W.KEEPALIVE_JOIN_SECS, 90)
 
 
 if __name__ == "__main__":

@@ -23,7 +23,8 @@ output $20. A cold resume of a context of C tokens costs C x $8 where a warm
 one costs C x $0.20: C x $7.80 more. A keep-alive costs C x $0.20 plus a
 write of about 200 tokens and a few output tokens (about $0.002). So one
 saved cold resume pays for 39 keep-alives of the same context.
-  KEEPALIVE_CAP 12: a wait of up to 13 hours stays warm (measured
+  KEEPALIVE_CAP 12: a wait of up to about 11 hours stays warm (12 x 50 min
+    plus the last hour) (measured
     2026-12-16..21: the gap before a cold resume had p90 375 minutes). Twelve
     keep-alives cost C x $2.40 at most, under a third of one cold write, so
     the cap pays even when one wait in three ends without a resume.
@@ -33,7 +34,10 @@ saved cold resume pays for 39 keep-alives of the same context.
 A warm call is not an owner turn: it uses no round, changes no slice or
 turn state, writes no file in the workspace (its tool calls are stopped by a
 hook) and runs only when no turn runs (the turn lock in the container, and a
-turn waits for a running keep-alive before it starts). A failure (rate limit,
+turn waits for a running keep-alive, which has one minute, before it
+starts). A keep-alive that misses the cache (it writes more than
+KEEPALIVE_MISS_TOKENS) ends the keep-alives of that wait: at most one
+expensive miss per wait. A failure (rate limit,
 login, usage limit) is logged and skipped. Each call is one `owner_warm`
 record and one log line, with its token numbers.
 
@@ -57,6 +61,14 @@ CACHE_TTL_SECS = float(os.environ.get("CFGMS_FSM_OWNER_CACHE_TTL_SECS", str(58 *
 KEEPALIVE_RETRY_SECS = float(os.environ.get("CFGMS_FSM_OWNER_KEEPALIVE_RETRY_SECS", "300"))
 KEEPALIVE_CAP = 12
 KEEPALIVE_MIN_CONTEXT = 30000
+#: A keep-alive writes about 200 tokens. One that writes more than this
+#: missed the cache (its prefix changed): it paid a whole write, and every
+#: next one would too. No more keep-alives in that wait.
+KEEPALIVE_MISS_TOKENS = 5000
+#: How long a turn waits for a running keep-alive (the script stops one
+#: after a minute). Past this the turn starts; the turn lock makes it wait
+#: its usual busy retry.
+KEEPALIVE_JOIN_SECS = 75
 COMPACT_MIN_CONTEXT = 150000
 #: How much of the transcript's end is read for the context size.
 TRANSCRIPT_TAIL_BYTES = 4 * 1024 * 1024
@@ -121,6 +133,12 @@ def context_tokens(path):
     return 0
 
 
+def missed(usage):
+    """The keep-alive wrote more than a tiny tail: its prefix was not cached."""
+    w = (usage or {}).get("cache_write") if isinstance(usage, dict) else None
+    return isinstance(w, int) and not isinstance(w, bool) and w > KEEPALIVE_MISS_TOKENS
+
+
 def keepalive_due(*, now, last_read, last_try, count, context):
     """A keep-alive is due: the cache is still there, its hour is nearly up,
     the cap of this wait is not reached and the context is worth it."""
@@ -165,6 +183,8 @@ class Warmer:
                 if rec.get("kind") == owner_session.KEEPALIVE:
                     self.count += 1
                     self.last_try = _ts(rec.get("ts"))
+                    if missed(rec.get("usage")):
+                        self.count = KEEPALIVE_CAP
                 else:
                     self.compacted_at = max(self.compacted_at, int(rec.get("merged") or 0))
                 if rec.get("ok"):
@@ -187,8 +207,7 @@ class Warmer:
         """Wait for a running keep-alive (a turn calls this before it starts)."""
         job = self._job
         if job is not None:
-            job.join(timeout if timeout is not None
-                     else owner_session.WARM_EXEC_SECS[owner_session.KEEPALIVE])
+            job.join(KEEPALIVE_JOIN_SECS if timeout is None else timeout)
 
     def tick(self, now=None):
         """The run waits: start a keep-alive when one is due."""
@@ -224,15 +243,17 @@ class Warmer:
             # nothing ran, or the run has ended: not counted, not recorded
             return res
         now = time.time()
-        context = self.context
+        if kind == owner_session.COMPACT and not u.get("post_tokens"):
+            # no compact boundary was read: not a compact, whatever the exit
+            res = dict(res, ok=False)
+        context = self.context        # a keep-alive does not change it
         if res["ok"]:
             self.last_read = now
-            if kind == owner_session.COMPACT and u.get("post_tokens"):
+            if kind == owner_session.COMPACT:
                 context = u["post_tokens"]
-            elif kind == owner_session.KEEPALIVE:
-                context = u.get("input", 0) + u.get("cache_read", 0) + u.get("cache_write", 0) or context
+        miss = kind == owner_session.KEEPALIVE and res["ok"] and missed(u)
         if kind == owner_session.KEEPALIVE:
-            self.count += 1
+            self.count = KEEPALIVE_CAP if miss else self.count + 1
         self.context = context
         try:
             self.run.append(RECORD, kind=kind, ok=res["ok"], exit_code=res["exit_code"],
@@ -243,4 +264,7 @@ class Warmer:
         self.log(f"owner {kind}: {'ok' if res['ok'] else 'failed'} exit={res['exit_code']} "
                  f"seconds={res['seconds']} context={context} "
                  + " ".join(f"{k}={u[k]}" for k in sorted(u) if k != "error"))
+        if miss:
+            self.log(f"owner keepalive: cache miss (cache_write={u.get('cache_write')}); "
+                     "no more keep-alives in this wait")
         return res

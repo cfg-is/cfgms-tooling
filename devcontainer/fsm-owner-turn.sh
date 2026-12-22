@@ -64,13 +64,17 @@ FOT_BG_WAIT_CEILING_MS=30000
 # writes no file. --output-format, --settings hooks and
 # --no-session-persistence do not change the request prefix (measured).
 #
-# compact: `/compact` with fixed instructions, on the session itself. The
-# transcript is copied first; when the compact fails or writes no compact
-# boundary, the copy is put back.
+# compact: `/compact` with fixed instructions, on the session itself, with
+# the same hook. The transcript is copied first; when the compact fails or
+# writes no compact boundary, the copy is put back. A copy left by a compact
+# that was stopped (the container removed) is put back by the next call
+# (fot_restore_compact), under the lock, before anything else.
+#
+# A keep-alive has one minute: a turn that waits for it waits no longer.
 FOT_KEEPALIVE_PROMPT="Reply with OK. Use no tools."
-FOT_KEEPALIVE_LIMIT_MIN=3
-FOT_WARM_SETTINGS='{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo no tool in a keep-alive >&2; exit 2"}]}]}}'
-FOT_COMPACT_LIMIT_MIN=20
+FOT_KEEPALIVE_LIMIT_MIN=1
+FOT_WARM_SETTINGS='{"hooks":{"PreToolUse":[{"matcher":"*","hooks":[{"type":"command","command":"echo no tool in a warm call >&2; exit 2"}]}]}}'
+FOT_COMPACT_LIMIT_MIN=5
 FOT_COMPACT_PROMPT="/compact A slice has merged. Keep what you need for the rest of the epic: the Goal; the state of each success criterion (which merged slice delivered it, or still open); the decisions made and why, with the judge's answers; the files and symbols you changed; the open slices and what each one waits for; what you wait for now; the traps you found (commands, tests or rules that failed, and how you got past them). Leave out file contents you can read again and tool output."
 FOT_NO_SESSION=66
 
@@ -263,7 +267,7 @@ fot_compact() {
     before=$(fot_compact_count "$tx")
     cp -p -- "$tx" "$keep" || return 1
     out=$(fot_run_claude "$FOT_COMPACT_LIMIT_MIN" "$@" --output-format json \
-        -p "$FOT_COMPACT_PROMPT") || rc=$?
+        --settings "$FOT_WARM_SETTINGS" -p "$FOT_COMPACT_PROMPT") || rc=$?
     after=$(fot_compact_count "$tx")
     if (( rc == 0 && after > before )); then
         rm -f -- "$keep"
@@ -273,6 +277,24 @@ fot_compact() {
     mv -f -- "$keep" "$tx"
     printf '%s\n' "$out" | fot_warm_line compact "$(( rc == 0 ? 1 : rc ))"
     return 1
+}
+
+# fot_restore_compact <transcript>
+# A compact that did not finish (its container was removed) left its copy:
+# the session is put back as it was before that compact.
+fot_restore_compact() {
+    if [[ -f "$1.pre-compact" && ! -L "$1.pre-compact" ]]; then
+        mv -f -- "$1.pre-compact" "$1"
+        echo "fsm-owner-turn: a compact that did not finish was undone" >&2
+    fi
+}
+
+# fot_session_flags <model> [more flags...]
+# Sets FOT_FLAGS: the session flags of every call, a turn or a warm call. The
+# one place they are built: a flag that only a turn had would change the
+# request prefix of a keep-alive, and every keep-alive would miss the cache.
+fot_session_flags() {
+    FOT_FLAGS=(--dangerously-skip-permissions --model "$@")
 }
 
 if [[ "${CFGMS_FSM_OWNER_TURN_SOURCE_ONLY:-}" == "1" ]]; then
@@ -318,6 +340,8 @@ if ! flock -n 9; then
     echo "ERROR: fsm-owner-turn: another turn is still running" >&2
     exit 75
 fi
+tx="$HOME/.claude/projects/-workspace/${session_id}.jsonl"
+fot_restore_compact "$tx"
 
 if [[ -n "$warm" ]] && ! fot_session_exists "$HOME" "$session_id"; then
     echo "ERROR: fsm-owner-turn: ${warm}: the session has no transcript" >&2
@@ -347,22 +371,18 @@ if [[ -n "$effort" ]] && [[ "$(claude --help 2>/dev/null || true)" == *"--effort
     effort_args=(--effort "$effort")
 fi
 
+fot_session_flags "$model" "${effort_args[@]}" "${agent_args[@]}" "${session_args[@]}"
 cd "$FOT_WORKSPACE"
 if [[ -n "$warm" ]]; then
-    # the flags of a real resume, in the same order: a different flag set
-    # can change the request prefix and miss the cache
-    resume=(--dangerously-skip-permissions --model "$model" "${effort_args[@]}" "${agent_args[@]}"
-            "${session_args[@]}")
     if [[ "$warm" == keepalive ]]; then
-        fot_keepalive "${resume[@]}" || exit 1
+        fot_keepalive "${FOT_FLAGS[@]}" || exit 1
     else
-        fot_compact "$HOME/.claude/projects/-workspace/${session_id}.jsonl" "${resume[@]}" || exit 1
+        fot_compact "$tx" "${FOT_FLAGS[@]}" || exit 1
     fi
     exit 0
 fi
 echo "Owner turn ${turn} (${mode}, epic=${epic}, model=${model}, effort=${effort:-default}, limit=${timeout_min}min)..."
 rc=0
 SECONDS=0
-fot_run_claude "$timeout_min" --dangerously-skip-permissions --model "$model" "${effort_args[@]}" \
-    "${agent_args[@]}" "${session_args[@]}" -p "$prompt" || rc=$?
+fot_run_claude "$timeout_min" "${FOT_FLAGS[@]}" -p "$prompt" || rc=$?
 exit "$(fot_exit_code "$rc" "$SECONDS" "$(( timeout_min * 60 ))")"

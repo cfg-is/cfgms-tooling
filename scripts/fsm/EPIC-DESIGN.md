@@ -176,12 +176,15 @@ token.
   its last request, with the turn's flags, `--no-session-persistence` and a
   hook that stops every tool. It reads the cached prefix, so the cache lives
   another hour, and the transcript stays as it was. At most 12 per wait,
-  only for a context of 30k or more. Before the event turn after a merge,
+  only for a context of 30k or more; one that misses the cache ends them
+  for that wait. The session flags of a turn and of a warm call come from
+  one builder (`fot_session_flags`). Before the event turn after a merge,
   when the context is over 150k, the cache is warm and every submitted slice
   has ended, `fsm-owner-turn.sh compact` runs `/compact` with fixed
-  instructions; a failed compact puts the transcript back. Neither is a
-  turn: no round, no state, run under the turn lock, and a turn waits for a
-  running keep-alive. A failure is logged and skipped. Each call is an
+  instructions and the same hook; a failed or unfinished compact puts the
+  transcript back. Neither is a turn: no round, no state, run under the
+  turn lock, and a turn waits at most about a minute for a running
+  keep-alive. A failure is logged and skipped. Each call is an
   `owner_warm` record and a log line with its tokens.
   `CFGMS_FSM_OWNER_KEEPALIVE=0` / `CFGMS_FSM_OWNER_COMPACT=0` turn them off.
 

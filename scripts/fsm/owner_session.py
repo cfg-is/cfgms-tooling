@@ -375,7 +375,7 @@ KEEPALIVE = "keepalive"
 COMPACT = "compact"
 #: Each is stopped by the script at its own limit (FOT_KEEPALIVE_LIMIT_MIN,
 #: FOT_COMPACT_LIMIT_MIN); the supervisor waits this long for the `exec`.
-WARM_EXEC_SECS = {KEEPALIVE: 3 * 60 + EXEC_GRACE_SECS, COMPACT: 20 * 60 + EXEC_GRACE_SECS}
+WARM_EXEC_SECS = {KEEPALIVE: 1 * 60 + EXEC_GRACE_SECS, COMPACT: 5 * 60 + EXEC_GRACE_SECS}
 WARM_NO_SESSION = 66
 _WARM_NUMBERS = ("exit", "input", "cache_read", "cache_write", "output", "pre_tokens",
                  "post_tokens", "compact_ms")
