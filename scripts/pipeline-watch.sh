@@ -40,6 +40,19 @@
 # non-draft PR, the first run only seeds the set. The `validator` status counts
 # in checks_green / checks_red only while the gate is live (validator_gate_live).
 #
+# Held questions and Reeve hand-offs (scripts/held_watch.py): `held_new name=<file>`
+# (fast tier) once per open held question in <memory>/held/, and
+# `handoff_new name=<file>` once per new file in <memory>/areas/shared/handoffs/reeve/.
+# State is held_seen / handoff_seen (the names already reported, written every
+# tick). A file counts as new by its name: an edit never reports it again, a
+# held question that was settled and is open again does. A held question is open
+# by the rule of audit_close.open_held: no `outcome: decided|sent-back` and no
+# canon decisions/*.md that names the file. First run: open held questions are
+# reported (a question that is still open is never lost); hand-off files that
+# exist are only recorded. An unreadable folder keeps its state. Names are
+# cut to [A-Za-z0-9._-] (other characters become `?`). The baseline of a start
+# is re-emitted by cmd_watch, so a restart does not lose a file.
+#
 # Drained shutdown: two consecutive `record-cycle drained full_cycle` reports
 # mean two scheduled full cycles in a row found no work. The watcher then emits
 # `EVENT stop reason=drained` and exits, ending the Monitor. Any `record-cycle
@@ -268,6 +281,19 @@ probe_pr_state() {
   gh pr view "$1" --repo cfg-is/cfgms --json state --jq .state 2>/dev/null || true
 }
 
+# Prints the held-question and hand-off rows of scripts/held_watch.py
+# ("ok<TAB>held|handoff", "held<TAB><name>", "handoff<TAB><name>"). The folders
+# are the host clones of cfgms-memory and cfgms-canon, found as po-act.sh does.
+probe_held() {
+  if [[ -n "${PIPELINE_WATCH_HELD_CMD:-}" ]]; then
+    eval "${PIPELINE_WATCH_HELD_CMD}" || true
+    return
+  fi
+  local memory="${CFGMS_MEMORY_DIR:-${REPO_ROOT}/../cfgms-memory}"
+  local canon="${CFGMS_CANON_DIR:-${REPO_ROOT}/../cfgms-canon}"
+  python3 "${SCRIPT_DIR}/held_watch.py" "${memory}" "${canon}" 2>/dev/null || true
+}
+
 # ---------------------------------------------------------------- ticks
 
 # emit — one stdout line per event. A failed write means the reader (the
@@ -317,6 +343,43 @@ fast_tick() {
 
   validator_tick
   fsm_tick
+  held_tick
+}
+
+# held_tick — `held_new` once per open held question and `handoff_new` once per
+# new Reeve hand-off file (see the header). A section whose `ok` row is missing
+# was unreadable and keeps its state.
+held_tick() {
+  local rows kind name held_ok=0 hand_ok=0 held_cur="" hand_cur="" first_hand=0 prev_held prev_hand
+  [[ -f "${STATE_DIR}/handoff_seen" ]] || first_hand=1
+  prev_held="$(sget held_seen)"
+  prev_hand="$(sget handoff_seen)"
+  rows="$(probe_held)"
+  while IFS=$'\t' read -r kind name; do
+    case "${kind:-}" in
+      ok)
+        [[ "${name:-}" == "held" ]] && held_ok=1
+        [[ "${name:-}" == "handoff" ]] && hand_ok=1
+        ;;
+      held)
+        [[ "${name:-}" =~ ^[A-Za-z0-9._?-]+$ && ${held_ok} -eq 1 ]] || continue
+        held_cur+="${name} "
+        if [[ " ${prev_held} " != *" ${name} "* ]]; then
+          emit "held_new name=${name}"
+        fi
+        ;;
+      handoff)
+        [[ "${name:-}" =~ ^[A-Za-z0-9._?-]+$ && ${hand_ok} -eq 1 ]] || continue
+        hand_cur+="${name} "
+        if (( ! first_hand )) && [[ " ${prev_hand} " != *" ${name} "* ]]; then
+          emit "handoff_new name=${name}"
+        fi
+        ;;
+    esac
+  done < <(printf '%s\n' "${rows}")
+  if (( held_ok )); then sset held_seen "${held_cur}"; fi
+  if (( hand_ok )); then sset handoff_seen "${hand_cur}"; fi
+  return 0
 }
 
 # validator_tick — `container_exited` for a PR or base-branch validator
@@ -666,6 +729,13 @@ cmd_watch() {
       emit "${qline#EVENT }"
     done < <(printf '%s\n' "${baseline}" | grep '^EVENT queue_removed ' || true)
   fi
+  # A held question or a hand-off file found by the baseline is reported on a
+  # cold start and on a resume alike: the baseline already recorded it, so
+  # nothing else would ever name it.
+  local hline
+  while IFS= read -r hline; do
+    emit "${hline#EVENT }"
+  done < <(printf '%s\n' "${baseline}" | grep -E '^EVENT (held_new|handoff_new) name=[A-Za-z0-9._?-]+$' || true)
 
   local last_slow="${now}" streak
   while true; do
@@ -728,7 +798,7 @@ cmd_record_cycle() {
 
 cmd_state() {
   local f
-  for f in develop_sha containers stalled validators pr_heads fsm_open fsm_stalled fsm_unapproved queue_set board_Ready board_Fix board_Failed drained_streak last_full; do
+  for f in develop_sha containers stalled validators pr_heads fsm_open fsm_stalled fsm_unapproved held_seen handoff_seen queue_set board_Ready board_Fix board_Failed drained_streak last_full; do
     printf '%s=%s\n' "${f}" "$(sget "${f}" | tr '\n' ' ')"
   done
 }
@@ -740,6 +810,7 @@ case "${1:-}" in
   tick-fsm)     fsm_tick ;;    # single FSM-runs tick, for tests
   tick-validators) validator_tick ;;  # single validator-containers tick, for tests
   tick-heads)   heads_tick ;;  # single PR-heads tick, for tests
+  tick-held)    held_tick ;;   # single held-question tick, for tests
   record-cycle) shift; cmd_record_cycle "$@" ;;
   state)        cmd_state ;;
   reset)        rm -rf "${STATE_DIR}"; printf 'reset %s\n' "${STATE_DIR}" ;;

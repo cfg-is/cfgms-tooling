@@ -17,6 +17,9 @@
 #  - a still-pending PR emits nothing
 #  - drained streak: only `full_cycle` increments, `work` resets, bundle is inert
 #  - invalid record-cycle result exits 2
+#  - held questions and Reeve hand-offs: `held_new` / `handoff_new` once per file
+#    name, the open/settled rule, first run, restart, unreadable folders, and
+#    sanitised names
 #  - single-instance guard: two racing starts yield one watcher and one startup
 #    cycle; a stale pid file is reclaimed; the EXIT trap removes only its own
 #    pid file; a live-but-unsignalable pid counts as running
@@ -47,6 +50,9 @@ export PIPELINE_WATCH_HEADS_CMD="${PIPELINE_WATCH_HEADS_CMD:-printf ''}"
 export PIPELINE_WATCH_SNAPSHOT_CMD="${PIPELINE_WATCH_SNAPSHOT_CMD:-:}"
 export CFGMS_GH_USAGE_DIR="${TMP}/gh-usage"
 export CFGMS_GH_USAGE_CONTAINER_FILES="${TMP}/no-such-container-marker"
+# The held-question probe reads these sandbox folders, never the host clones.
+export CFGMS_MEMORY_DIR="${TMP}/memory"
+export CFGMS_CANON_DIR="${TMP}/canon"
 
 ran=0; fail=0
 check_contains() {
@@ -893,6 +899,126 @@ out="$(PIPELINE_WATCH_SNAPSHOT_CMD="printf 'EVENT bogus_snapshot\n'; printf 'sna
   PIPELINE_WATCH_QUEUE_CMD="printf ''" slow '')"
 check_not_contains "snapshot output never becomes an event line" "${out}" "bogus_snapshot"
 check_not_contains "snapshot stderr is discarded too" "${out}" "snapshot_stderr_marker"
+
+# --- held questions and Reeve hand-offs --------------------------------------------
+HELD="${CFGMS_MEMORY_DIR}/held"; HAND="${CFGMS_MEMORY_DIR}/areas/shared/handoffs/reeve"
+DEC="${CFGMS_CANON_DIR}/decisions"
+mkdir -p "${HELD}" "${HAND}" "${DEC}"
+held_file() { printf -- '---\nepic: %s\noutcome: %s\n---\nQuestion?\n' "$2" "$3" > "${HELD}/$1"; }
+ht2() { bash "${WATCH}" tick-held 2>&1; }
+
+bash "${WATCH}" reset >/dev/null
+held_file 2026-12-20-100-old-open.md 100 held
+held_file 2026-12-20-100-old-decided.md 100 decided
+held_file 2026-12-20-100-old-sent.md 100 sent-back
+held_file 2026-12-20-100-old-canon.md 100 held
+printf 'Decision for 2026-12-20-100-old-canon.md: yes\n' > "${DEC}/d1.md"
+printf 'x\n' > "${HAND}/100-run-a.md"
+out="$(ht2)"
+check_contains "first run: a held question that is still open is reported" "${out}" "EVENT held_new name=2026-12-20-100-old-open.md"
+check_not_contains "first run: a decided file is not reported" "${out}" "old-decided"
+check_not_contains "first run: a sent-back file is not reported" "${out}" "old-sent"
+check_not_contains "first run: a file that canon names is settled" "${out}" "old-canon"
+check_not_contains "first run: an existing hand-off is only recorded" "${out}" "handoff_new"
+out="$(ht2)"
+check_eq "second tick: nothing is reported again" "${out}" ""
+
+held_file 2026-12-21-100-new.md 100 held
+printf 'x\n' > "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_contains "a new held file is reported once" "${out}" "EVENT held_new name=2026-12-21-100-new.md"
+check_contains "a new hand-off file is reported once" "${out}" "EVENT handoff_new name=100-run-b.md"
+check_not_contains "an old held file is not reported again" "${out}" "old-open"
+out="$(ht2)"
+check_eq "the new files are not reported again" "${out}" ""
+
+printf 'edited\n' >> "${HELD}/2026-12-21-100-new.md"
+printf 'edited\n' >> "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_eq "an edit of a reported file does not report it again" "${out}" ""
+
+held_file 2026-12-21-100-new.md 100 decided
+out="$(ht2)"
+check_eq "settling a held file is silent" "${out}" ""
+held_file 2026-12-21-100-new.md 100 held
+out="$(ht2)"
+check_contains "a settled question that is open again is reported" "${out}" "EVENT held_new name=2026-12-21-100-new.md"
+
+printf 'Decision for 2026-12-21-100-new.md\n' > "${DEC}/d2.md"
+out="$(ht2)"
+check_eq "a canon decision that names the file settles it, silently" "${out}" ""
+rm -f "${DEC}/d2.md"
+out="$(ht2)"
+check_contains "without that decision the question is open again" "${out}" "EVENT held_new name=2026-12-21-100-new.md"
+
+rm -f "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_eq "a removed hand-off file is silent" "${out}" ""
+printf 'x\n' > "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_contains "a hand-off file that came back is reported again" "${out}" "EVENT handoff_new name=100-run-b.md"
+
+# files that are not plain .md files are left out
+printf 'x\n' > "${HELD}/notes.txt"
+ln -s "${HELD}/2026-12-20-100-old-open.md" "${HELD}/2026-12-22-100-link.md"
+mkdir -p "${HAND}/dir.md"
+out="$(ht2)"
+check_eq "a non-.md file, a link and a folder are not reported" "${out}" ""
+rm -f "${HELD}/notes.txt" "${HELD}/2026-12-22-100-link.md"; rmdir "${HAND}/dir.md"
+
+# names are data: other characters are cut
+held_file $'2026-12-22-100-evil name\x1b[31m.md' 100 held
+printf 'x\n' > "${HAND}/$(printf 'bad\tname;$(x).md')"
+out="$(ht2)"
+check_contains "a held name is sanitised" "${out}" "EVENT held_new name=2026-12-22-100-evil?name??31m.md"
+check_contains "a hand-off name is sanitised" "${out}" "EVENT handoff_new name=bad?name???x?.md"
+check_not_contains "no raw escape byte in the output" "${out}" $'\x1b'
+check_not_contains "no raw tab in the output" "${out}" $'\t'
+rm -f "${HELD}"/2026-12-22-100-evil*; rm -f "${HAND}"/bad*
+ht2 >/dev/null
+
+# an unreadable folder keeps its state: no second report when it returns
+mv "${HELD}" "${HELD}.away"
+mv "${HAND}" "${HAND}.away"
+out="$(ht2)"
+check_eq "an unreadable folder reports nothing" "${out}" ""
+mv "${HELD}.away" "${HELD}"
+mv "${HAND}.away" "${HAND}"
+out="$(ht2)"
+check_eq "a folder that comes back reports nothing it already reported" "${out}" ""
+mv "${DEC}" "${DEC}.away"
+held_file 2026-12-23-100-no-canon.md 100 held
+out="$(ht2)"
+check_eq "no canon folder: held questions cannot be told, nothing is reported" "${out}" ""
+mv "${DEC}.away" "${DEC}"
+out="$(ht2)"
+check_contains "canon back: the question is reported" "${out}" "EVENT held_new name=2026-12-23-100-no-canon.md"
+
+# fast tick runs the held tick
+held_file 2026-12-24-100-fast.md 100 held
+out="$(fast "sha-held" '')"
+check_contains "the fast tick reports a held question" "${out}" "EVENT held_new name=2026-12-24-100-fast.md"
+
+# a restart: state on disk, so a known file is silent and a new one is reported
+held_file 2026-12-25-100-while-down.md 100 held
+out="$(ht2)"
+check_contains "state is durable: the new file is reported once" "${out}" "EVENT held_new name=2026-12-25-100-while-down.md"
+out="$(bash "${WATCH}" state)"
+check_contains "state shows held_seen" "${out}" "held_seen=2026-12-20-100-old-open.md"
+check_contains "state shows handoff_seen" "${out}" "handoff_seen=100-run-a.md"
+
+# the real watcher start: a file found by the baseline is reported, not dropped
+bash "${WATCH}" reset >/dev/null
+out="$(PIPELINE_WATCH_SHA_CMD="printf 'sha-w\n'" PIPELINE_WATCH_CONTAINERS_CMD="printf ''" PIPELINE_WATCH_FSM_CMD="printf ''" \
+  PIPELINE_WATCH_BOARD_CMD="${TMP}/board.sh" PIPELINE_WATCH_PRS_CMD="printf ''" PIPELINE_WATCH_QUEUE_CMD="printf ''" \
+  PIPELINE_WATCH_FAST=1 PIPELINE_WATCH_LIVE_PPID_CMD="echo 99999" timeout 3 bash "${WATCH}" watch 2>&1 || true)"
+check_contains "cold start still asks for a cycle" "${out}" "EVENT full_cycle reason=startup"
+check_contains "cold start reports an open held question from the baseline" "${out}" "EVENT held_new name=2026-12-20-100-old-open.md"
+check_not_contains "cold start does not report a settled one" "${out}" "old-decided"
+out="$(PIPELINE_WATCH_SHA_CMD="printf 'sha-w\n'" PIPELINE_WATCH_CONTAINERS_CMD="printf ''" PIPELINE_WATCH_FSM_CMD="printf ''" \
+  PIPELINE_WATCH_BOARD_CMD="${TMP}/board.sh" PIPELINE_WATCH_PRS_CMD="printf ''" PIPELINE_WATCH_QUEUE_CMD="printf ''" \
+  PIPELINE_WATCH_FAST=1 PIPELINE_WATCH_LIVE_PPID_CMD="echo 99999" timeout 3 bash "${WATCH}" watch 2>&1 || true)"
+check_not_contains "a restart does not report old files again" "${out}" "held_new"
 
 echo "--------------------------------------"
 printf 'ran %d, failed %d\n' "${ran}" "${fail}"
