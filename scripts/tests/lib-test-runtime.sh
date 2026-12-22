@@ -3,13 +3,9 @@
 # runtime. Source it at the top of every suite (run-tooling-tests.sh sources
 # it too, so its children inherit the same setup).
 #
-# The pipeline scripts pick docker or podman from CFGMS_CONTAINER_RUNTIME,
-# then from CFGMS_CONTAINER_RUNTIME_FILE or ~/.config/cfgms/container-runtime
-# (scripts/lib/container-runtime.sh, scripts/fsm/runtime.py). On a host whose
-# file says podman, a test that fakes only `docker` reached the real podman.
-# After sourcing:
-#   CFGMS_CONTAINER_RUNTIME=docker      a test that wants podman sets it itself
-#                                       and installs a fake `podman`
+# The pipeline scripts run podman (scripts/lib/container-runtime.sh,
+# scripts/fsm/runtime.py); a suite fakes `podman`. After sourcing:
+#   CFGMS_CONTAINER_RUNTIME=podman
 #   CFGMS_CONTAINER_RUNTIME_FILE        a path that does not exist, so no host
 #                                       file is read
 #   PATH                                starts with runtime-guard/, whose
@@ -22,7 +18,7 @@
 #                                       (investigator-entrypoint_test.sh,
 #                                       TOOLING_TEST_REAL_IMAGE=1)
 
-export CFGMS_CONTAINER_RUNTIME=docker
+export CFGMS_CONTAINER_RUNTIME=podman
 export CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent/cfgms-tooling-tests/container-runtime
 # Nor the host's validator gate file (scripts/lib/validator-gate.sh).
 export CFGMS_VALIDATOR_GATE_FILE=/nonexistent/cfgms-tooling-tests/validator-gate

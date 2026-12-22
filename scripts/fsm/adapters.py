@@ -42,17 +42,16 @@ class DockerError(RuntimeError):
 
 
 class DockerCLI:
-    """Thin wrapper over the docker client."""
+    """Thin wrapper over the podman client."""
 
-    def __init__(self, binary=None, runtime_name=None):
-        self.runtime = runtime_name or runtime.name()
-        self.binary = binary or self.runtime
+    def __init__(self, binary=None):
+        self.binary = binary or runtime.binary()
 
     def _run(self, args, timeout=120, env_extra=None, check=False):
         proc = subprocess.run([self.binary] + list(args), capture_output=True,
                               env=scrubbed_env(env_extra), timeout=timeout)
         if check and proc.returncode != 0:
-            raise DockerError(f"docker {args[0]} exited {proc.returncode}: "
+            raise DockerError(f"podman {args[0]} exited {proc.returncode}: "
                               f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return proc
 
@@ -60,7 +59,7 @@ class DockerCLI:
         """argv starts with `run`. Returns the container id."""
         if not argv or argv[0] != "run" or "-d" not in argv:
             raise ValueError("run_detached needs a `run -d ...` argv")
-        proc = self._run(runtime.with_agent_run_args(argv, self.runtime), timeout=300,
+        proc = self._run(runtime.with_agent_run_args(argv), timeout=300,
                          env_extra=env_extra, check=True)
         return proc.stdout.decode().strip()
 
@@ -72,13 +71,13 @@ class DockerCLI:
         except subprocess.TimeoutExpired:
             return None
         if proc.returncode != 0:
-            raise DockerError(f"docker wait {name} failed: "
+            raise DockerError(f"podman wait {name} failed: "
                               f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         out = proc.stdout.decode().strip().splitlines()
         try:
             return int(out[-1])
         except (IndexError, ValueError):
-            raise DockerError(f"docker wait {name}: unparsable status {out!r}")
+            raise DockerError(f"podman wait {name}: unparsable status {out!r}")
 
     def logs_tail(self, name, lines=400, max_line=2000):
         """Last `lines` log lines, each cut to `max_line` characters (a single
@@ -145,9 +144,18 @@ class DockerCLI:
 
     def running_names(self, prefix):
         """Names of the running containers whose name starts with `prefix`."""
-        proc = self._run(["ps", "--filter", f"name={prefix}", "--format", "{{.Names}}"], timeout=60)
+        return self.container_names(prefix)
+
+    def container_names(self, prefix, *, label="", all_states=False):
+        """Names of the containers whose name starts with `prefix`: running
+        ones, or with `all_states` also exited and created ones; with
+        `label` (`key=value`) only those that carry it."""
+        argv = ["ps"] + (["-a"] if all_states else []) + ["--filter", f"name={prefix}"]
+        if label:
+            argv += ["--filter", f"label={label}"]
+        proc = self._run(argv + ["--format", "{{.Names}}"], timeout=60)
         if proc.returncode != 0:
-            raise DockerError(f"docker ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
+            raise DockerError(f"podman ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return [n for n in proc.stdout.decode().split() if n.startswith(prefix)]
 
     def label(self, name, key):

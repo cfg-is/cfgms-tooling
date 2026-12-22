@@ -58,7 +58,7 @@ token.
   (The Go build and module caches are named volumes; they outlive the
   container.) Memory and CPU
   need (limit `--memory=4g --cpus=4`) is not measured **[T]**.
-- **Container runtime**: Docker or rootless Podman, chosen by `runtime.py`.
+- **Container runtime**: rootless Podman (`runtime.py`).
 - **A turn is one `exec` in the container** **[P]**: `fsm-owner-turn.sh
   <turn>`. The turn number is the only value passed. Session id, model,
   effort, time limit and the events of the turn come from files the
@@ -99,10 +99,10 @@ token.
   group and the account is (the files of the run then get group `tss`).
   `CFGMS_FSM_ALLOW_CREDENTIALS_FILE=1` starts the
   owner with the credentials file. The owner does not need remote control.
-- **Models** **[F]**: the owner runs on Opus (`claude-opus-5-5`), set by an
-  `owner` segment in `model-routing.yaml` (read from the harness path, so the
-  owner cannot change its own model). A run that resumes keeps the model its
-  owner session started with; only a new run reads the segment. The container sets
+- **Models** **[F]**: the owner's model is the `owner` line of cfgms
+  `.claude/model-routing.yaml` (read from the harness path, so the owner
+  cannot change its own model). A new run reads it; a running or resumed
+  run keeps the model in its run snapshot. The container sets
   `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`: a helper with no model of its own
   runs on Sonnet. Order per the Claude Code docs: a model the owner passes
   for one call, then the `model:` line of the helper's definition, then this
@@ -300,6 +300,7 @@ VALIDATE ─fail─────────────────────�
 WAIT_PARENT ─parent merged────────────────────▶ SYNC
 SNAPSHOT, VALIDATE, WAIT_PARENT
          ─parent got a new round, closed or failed▶ STALE       (wake)
+         ─parent REJECTED─────────────────────▶ STALE           (wake; a running validator is killed)
 SYNC ─nothing to do / rebased cleanly─────────▶ VALIDATE
      ─conflict────────────────────────────────▶ REJECTED        (conflict files + wake)
 PUBLISH ─ok───────────────────────────────────▶ LANDING
@@ -1134,8 +1135,14 @@ owner that wants to leak.
   The names (`epic-<N>` lease and branch, `epics_*` lists, `--epic`) are not
   changed.
 - **Capacity**: one owner container counts as one agent. Each running
-  validator counts as in a story run. One validator runs at a time in an epic
-  run; a second slice waits, and a validator waits when the host is full.
+  validator counts as in a story run. An epic run runs up to
+  `CFGMS_FSM_VALIDATORS_PER_RUN` validators at a time (default 2; 1 is one
+  at a time), each in its own container (`cfg-validate-<target>-v<seq>`) and
+  temp folder (`cache/tmp-v/<seq>`). Each start asks the host gate; a
+  run's second validator also waits while another live epic run waits for
+  its first. A validator whose result no longer counts (its slice moved, or
+  the slice it builds on got a new round or was rejected) is killed, and its
+  result is recorded as discarded.
   Owners run at one time as the host's measured use allows, up to a hard
   launch limit. The host resource gate of `po-act.sh dispatch --epic`
   decides (`DISPATCH_DEFERRED:epic-<N>:resources`). It admits from measured
@@ -1203,7 +1210,7 @@ owner that wants to leak.
   clone only if the slice, its round, its base, develop or its tree
   changed; one whose recheck finds the host full removes its clone and
   tries again after the capacity retry. `review-pr` closes the lock
-  descriptor for every docker/podman call it makes while it holds the
+  descriptor for every podman call it makes while it holds the
   lock (`_capacity_lock_closed`), so a long-lived docker, podman or
   conmon child cannot keep the lock if `review-pr` is killed. `review-pr` waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS`
   (default 30), then says `REVIEW_REFUSED:<pr>:resources (capacity lock
@@ -1398,7 +1405,10 @@ owner that wants to leak.
   run again with the same events; the turn lock makes it wait for the old
   process. A slice that was in SNAPSHOT goes to REJECTED (`interrupted`) and
   the owner submits it again. Submit requests found at the restart are
-  answered "submit again".
+  answered "submit again". Validator containers of the run (by the `run_id`
+  label) are removed with their clones and temp folders, and a slice in
+  VALIDATE is validated again. A signal (stop, interrupt) kills the run's
+  validators.
 - **Container lost** (host reboot): the supervisor starts a new container
   with the mounts decided again by the same rules (the trust file is a new
   one) and continues the same session with `--resume`. One event tells the
@@ -1602,7 +1612,7 @@ the epic driver (snapshot, filters, private-text rule, validation, sync,
 publish, later rounds, moved branches, restart); the LANDING watcher and the
 result files; the launch path, the `## Protected Paths` and `## Files In
 Scope` input, follow-ups as
-deferred fix issues, run index support; Docker or Podman as the runtime.
+deferred fix issues, run index support; Podman as the runtime.
 
 Not built: the owner's read-only GitHub token; a WIP draft pull request
 (the work in progress is pushed to `feature/epic-<N>-wip`, §8, with no pull

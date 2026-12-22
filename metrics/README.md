@@ -187,11 +187,8 @@ links into its own run dir, runs `token_report.py` on the copy, and writes
 last session dir. The agent entrypoint (`fsm-agent-entrypoint.sh`) is baked
 into the image; `po-act.sh` refuses to start a run on a `cfg-agent:latest`
 whose `cfgms.build_inputs_hash` label is not this checkout's devcontainer tree,
-so a stale image is rebuilt before any dev agent runs:
-
-```bash
-docker build -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .
-```
+so a stale image is rebuilt (cfgms `/agent-setup rebuild`) before any dev
+agent runs.
 
 | container | scripts come from | rebuild needed |
 |---|---|---|
@@ -203,7 +200,7 @@ docker build -t cfg-agent:latest -f .claude/tooling/devcontainer/Dockerfile .
 its age: the run writes its manifest there at the end.
 
 **The mount lands at `/agent-sessions`, not directly on `~/.claude/projects`.**
-Docker creates a bind mount's missing parent as root and the image ships no
+Podman creates a bind mount's missing parent as root and the image ships no
 `~/.claude`, so mounting inside it leaves `~/.claude` root-owned and breaks the
 credential symlink — which fails authentication for every agent. `setup-env.sh`
 symlinks `~/.claude/projects -> /agent-sessions` instead, which needs no image

@@ -215,6 +215,35 @@ def validate_waiting(recs, lock_mtime=None):
     return any(not started for _rnd, started in last.values())
 
 
+def validators_running(recs, lock_mtime=None):
+    """How many validators of an epic run run now: `validate_start` records
+    with no `validate` record of the same validate_seq. A start written
+    before the supervisor took the run lock belongs to a supervisor that is
+    gone (a resume removes its container), so it does not count."""
+    open_seqs = set()
+    for rec in recs:
+        typ = rec.get("type")
+        if typ == "validate_start":
+            ts = _ts_epoch(rec.get("ts"))
+            if lock_mtime is not None and ts is not None and ts + 1 < lock_mtime:
+                continue
+            open_seqs.add(rec.get("validate_seq"))
+        elif typ == "validate":
+            open_seqs.discard(rec.get("validate_seq"))
+    return len(open_seqs)
+
+
+def first_validator_waiting(runs, exclude=""):
+    """The run ids of live epic runs (not `exclude`) that have a slice
+    waiting for its validator and no validator running. A run that already
+    has one starts no second validator while such a run waits
+    (fsm/epic.py start_validation): the first validator of every run comes
+    before the second of any."""
+    return [r["run_id"] for r in runs
+            if r.get("run_id") != exclude and r.get("mode") == "epic"
+            and r.get("validate_waiting") and not r.get("validators_running")]
+
+
 def _mtime(path):
     try:
         return path.stat().st_mtime
@@ -288,6 +317,7 @@ def describe(run_id, base=None, now=None):
     # only a live run (lock held, heartbeat fresh): a hung run's validator
     # may never start, and its slot must not be held for ever
     vwait = status == "live" and validate_waiting(recs, _mtime(run.p("lock")))
+    vrunning = validators_running(recs, _mtime(run.p("lock"))) if status == "live" else 0
     mode = params.get("mode", "")
     target = params.get("target", "")
     return {
@@ -310,6 +340,8 @@ def describe(run_id, base=None, now=None):
         # a slice in VALIDATE whose validator waits for capacity: the run
         # keeps its reservation even when idle (`reserves`)
         "validate_waiting": vwait,
+        # validators of a live run running now (validators_running)
+        "validators_running": vrunning,
         # state.jsonl could not be read: state and records are not known
         "state_unreadable": state_unreadable,
         # when the supervisor recorded the end of the run (ISO, UTC). None while

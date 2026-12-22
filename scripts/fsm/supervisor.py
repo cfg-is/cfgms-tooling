@@ -78,6 +78,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import adapters                      # noqa: E402
+import runtime                       # noqa: E402
 import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
@@ -1567,6 +1568,10 @@ def _detach():
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
+    if a.cmd in ("run", "resume"):
+        # status and abandon start no container: abandon must still end a run
+        # on a host whose runtime cannot be used
+        runtime.exit_if_unsupported()
     return _main(a)
 
 

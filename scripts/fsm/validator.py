@@ -80,6 +80,18 @@ _BINARY_PASS_RE = re.compile(r"^PASS$")
 #: A make recipe whose shell was killed (no Go result line follows).
 _MAKE_KILLED_RE = re.compile(r"^make(\[\d+\])?: \*\*\* .*(\] Killed|Error 137)$")
 
+#: The start of every line the validator entrypoint itself prints (phase and
+#: target times, devcontainer/fsm-validate-entrypoint.sh). The failure
+#: classifiers read the log without them: a time line after make's error
+#: lines must not hide a flake or a kill.
+ENTRYPOINT_LINE_PREFIX = "fsm-validate: "
+
+
+def without_entrypoint_lines(text):
+    """`text` without the lines the validator entrypoint printed."""
+    return "\n".join(ln for ln in text.splitlines() if not ln.startswith(ENTRYPOINT_LINE_PREFIX))
+
+
 #: Set in the validator container when every path the candidate changes is
 #: on the non-Go allowlist (`skip_go_race`). The cfgms Makefile is to read it
 #: and skip its Go -race test groups; until it does, the variable changes
@@ -135,8 +147,13 @@ CACHE_MOUNTS = {
 SHARED_KEEP_HOURS = float(os.environ.get("CFGMS_VALIDATOR_SHARED_KEEP_HOURS", "6"))
 
 
-def container_name(target):
-    return f"cfg-validate-{target}"
+def container_name(target, seq=None):
+    """`cfg-validate-<target>`; with `seq` (an epic run, which can run more
+    than one validator at a time) `cfg-validate-<target>-v<seq>`. Readers
+    find a run's validators by the `run_id` label, not by the name."""
+    if seq is None:
+        return f"cfg-validate-{target}"
+    return f"cfg-validate-{target}-v{int(seq)}"
 
 
 def validator_home():
@@ -369,7 +386,7 @@ def build_clone(repo, dest, base, develop, tree, public_url, populate=None, *, b
 
 
 def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, image=IMAGE, *,
-                base_branch, shared_cache=None, skip_go_race=False):
+                base_branch, shared_cache=None, skip_go_race=False, tmp_dir=None):
     """`docker run -d` argv for one validator container. No credential of any kind.
     `base_branch` goes in as CFGMS_BASE_BRANCH; the entrypoint keeps it in the
     scrubbed environment make sees, so the cfgms gates read origin/<base>.
@@ -378,13 +395,14 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
 
     Caches: `shared_cache` (a `shared_cache()` generation) gives go-build,
     golangci-lint and staticcheck; without it go-build is `cache_dir`/go-build
-    (per run). The temp dir is always `cache_dir`/tmp."""
+    (per run). The temp dir is `tmp_dir`, else `cache_dir`/tmp (a run that
+    runs two validators at once gives each its own)."""
     cache_dir = Path(cache_dir)
     if shared_cache is not None:
         mounts = [(Path(shared_cache) / sub, CACHE_MOUNTS[sub]) for sub in SHARED_CACHE_DIRS]
     else:
         mounts = [(cache_dir / "go-build", CACHE_MOUNTS["go-build"])]
-    mounts.append((cache_dir / "tmp", CACHE_MOUNTS["tmp"]))
+    mounts.append((Path(tmp_dir) if tmp_dir is not None else cache_dir / "tmp", CACHE_MOUNTS["tmp"]))
     base_branch = basebranch.check(base_branch, "base branch")
     argv = [
         "run", "-d",
@@ -507,7 +525,7 @@ def _run_once(docker, argv, name, timeout_min, on_started=None):
     except Exception as exc:
         return {"verdict": "infra_error", "infra_kind": "docker", "exit_code": None,
                 "timed_out": False, "duration_seconds": 0,
-                "log_tail": f"docker run failed: {exc}"[:2000], "_log": None}, ""
+                "log_tail": f"podman run failed: {exc}"[:2000], "_log": None}, ""
     finally:
         if on_started is not None:
             on_started()
@@ -525,9 +543,9 @@ def _run_once(docker, argv, name, timeout_min, on_started=None):
     failed = not (code == 0 and not timed_out)
     tail = docker.logs_tail(name, FAIL_LOG_LINES if failed else LOG_TAIL_LINES)
     docker.rm_force(name)
-    raw = tail
+    raw = without_entrypoint_lines(tail)
     # classified on the log itself, before the excerpt is put in front of it
-    killed = failed and code is not None and killed_without_failure(tail)
+    killed = failed and code is not None and killed_without_failure(raw)
     excerpt = failure_excerpt(tail) if failed else ""
     if excerpt:
         tail = excerpt + "\n\n=== log ===\n" + tail

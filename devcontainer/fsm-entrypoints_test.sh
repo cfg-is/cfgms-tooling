@@ -649,6 +649,70 @@ print(m.group(1) if m else "")
 PY
 }
 
+# timing_make_args <dir> -- fsv_make_args run in <dir> with the timing files
+# of this checkout.
+timing_make_args() {
+    ( CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1 source "$VALIDATE_EP"
+      FSV_TIMING_MK="$SCRIPT_DIR/fsm-validate-timing.mk"
+      FSV_TIMING_SHELL="$SCRIPT_DIR/fsm-validate-make-shell.sh"
+      cd "$1" && fsv_make_args | paste -sd' ' - )
+}
+
+test_validator_timing_args() {
+    local d="$WORK/timing-args"
+    mkdir -p "$d/plain" "$d/shell" "$d/none"
+    printf 'all:\n\t@true\n' > "$d/plain/Makefile"
+    printf 'all:\n\t@$(SHELL) -c true\n' > "$d/shell/Makefile"
+    assert_equals "$(timing_make_args "$d/plain")" \
+        "-f Makefile -f $SCRIPT_DIR/fsm-validate-timing.mk test-agent-complete" "timing makefile read after the candidate's"
+    assert_equals "$(timing_make_args "$d/shell")" "test-agent-complete" "a makefile that names \$(SHELL) is not timed"
+    assert_equals "$(timing_make_args "$d/none")" "test-agent-complete" "no makefile: make's own choice"
+    local missing
+    missing=$( ( CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1 source "$VALIDATE_EP"
+                 FSV_TIMING_MK="$d/nope.mk"; cd "$d/plain" && fsv_make_args | paste -sd' ' - ) )
+    assert_equals "$missing" "test-agent-complete" "an image without the timing files runs make as before"
+}
+
+test_validator_timing_lines() {
+    command -v make >/dev/null 2>&1 || { echo "    - make not installed: skipped"; return 0; }
+    local d="$WORK/timing-run" plain timed err
+    mkdir -p "$d/state"
+    sed -e "s|^FSV_TIMING_STATE := .*|FSV_TIMING_STATE := $d/state|" \
+        -e "s|^SHELL := .*|SHELL := $SCRIPT_DIR/fsm-validate-make-shell.sh|" \
+        "$SCRIPT_DIR/fsm-validate-timing.mk" > "$d/timing.mk"
+    cat > "$d/Makefile" <<'EOF'
+SHELL := /bin/bash
+.SHELLFLAGS := -ec
+all: a b
+	@echo all-done
+a:
+	@echo out-a
+	@echo "shell=$${BASH_VERSION:+bash}"
+b:
+	@x=$$(echo sub); echo "got-$$x"
+	@$(MAKE) --no-print-directory c
+c:
+	@echo out-c
+EOF
+    plain=$(cd "$d" && make --no-print-directory all 2>/dev/null)
+    timed=$(cd "$d" && make --no-print-directory -f Makefile -f timing.mk all 2>"$d/err")
+    err=$(cat "$d/err")
+    assert_equals "$timed" "$plain" "stdout is the same with and without the timing makefile"
+    assert_contains "$timed" "shell=bash" "recipes run in the Makefile's own SHELL"
+    assert_not_contains "$timed" "fsm-validate:" "no timing line on stdout"
+    assert_contains "$err" "target a starts" "first target starts"
+    grep -qE "target a ended after [0-9]+s; target b starts$" <<<"$err" \
+        && echo "    ✓ a target change is one line" || _fail "no a->b line: $err"
+    grep -qE "target b ended after [0-9]+s; target all starts$" <<<"$err" \
+        && echo "    ✓ the goal's own recipe is timed" || _fail "no b->all line: $err"
+    assert_not_contains "$err" "target c starts" "a sub-make is not timed"
+    [[ "$err" =~ fsm-validate:\ [0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9:]{8}Z\ target ]] \
+        && echo "    ✓ each line has its UTC time" || _fail "timing line without UTC time: $err"
+    rm -rf "$d/state"
+    timed=$(cd "$d" && make --no-print-directory -f Makefile -f timing.mk all 2>"$d/err")
+    assert_equals "$timed" "$plain" "a missing state folder changes nothing in the run"
+}
+
 test_dockerfile_bakes_fsm_files() {
     local df agent_path validate_path prompt_dir
     df=$(cat "$SCRIPT_DIR/Dockerfile")
@@ -659,6 +723,17 @@ test_dockerfile_bakes_fsm_files() {
     assert_contains "$df" "COPY .claude/tooling/devcontainer/fsm-validate-entrypoint.sh ${validate_path}" "validator entrypoint baked at validator.VALIDATE_ENTRYPOINT"
     assert_contains "$df" "COPY .claude/tooling/devcontainer/fsm/prompts/ ${prompt_dir}/" "prompts baked at agent_session.PROMPT_DIR"
     assert_contains "$df" 'ENTRYPOINT ["entrypoint.sh"]' "default ENTRYPOINT unchanged"
+    local ep_mk ep_sh mk_sh
+    ep_mk=$(sed -n 's/^FSV_TIMING_MK=//p' "$VALIDATE_EP")
+    ep_sh=$(sed -n 's/^FSV_TIMING_SHELL=//p' "$VALIDATE_EP")
+    mk_sh=$(sed -n 's/^SHELL := //p' "$SCRIPT_DIR/fsm-validate-timing.mk")
+    assert_contains "$df" "COPY .claude/tooling/devcontainer/fsm-validate-timing.mk ${ep_mk}" "timing makefile baked where the entrypoint reads it"
+    assert_contains "$df" "COPY .claude/tooling/devcontainer/fsm-validate-make-shell.sh ${ep_sh}" "make shell wrapper baked where the entrypoint reads it"
+    assert_equals "$mk_sh" "$ep_sh" "the timing makefile names the baked wrapper"
+    assert_equals "$(sed -n 's/^FSV_TIMING_STATE := //p' "$SCRIPT_DIR/fsm-validate-timing.mk")" \
+        "$(sed -n 's/^FSV_TIMING_STATE=//p' "$VALIDATE_EP")" "one timing state folder"
+    [[ -x "$SCRIPT_DIR/fsm-validate-make-shell.sh" ]] && echo "    ✓ wrapper is executable" \
+        || _fail "fsm-validate-make-shell.sh is not executable"
     local th
     th=$(awk '/TRUFFLEHOG_VERSION=/{f=1} f{print} f&&/trufflehog --version/{exit}' "$SCRIPT_DIR/Dockerfile")
     assert_contains "$th" "sha256sum -c -" "trufflehog checksum-verified"
@@ -691,6 +766,8 @@ run_test "D1c — validator derives api.test shards from the cgroup limits" test
 run_test "D2 — validator exit code is make's" test_validator_propagates_failure
 run_test "D3 — validator fails closed" test_validator_fails_closed
 run_test "D4 — validator root phase touches no candidate" test_validator_root_phase_touches_no_candidate
+run_test "D5 — validator reads the timing makefile when it can" test_validator_timing_args
+run_test "D6 — timing lines on stderr, the run unchanged" test_validator_timing_lines
 run_test "E1 — prompts: outputs and prohibitions" test_prompts_outputs_and_prohibitions
 run_test "F1 — Dockerfile bakes the FSM files; staleness coverage" test_dockerfile_bakes_fsm_files
 run_test "G1 — a context file cannot close or forge its wrapper" test_context_cannot_close_its_wrapper

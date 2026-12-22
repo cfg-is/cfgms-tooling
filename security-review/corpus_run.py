@@ -144,7 +144,7 @@ LAUNCH_LOG_FILENAME = "corpus-launch.json"
 
 
 def _container_binary() -> str:
-    """docker or podman, as selected by scripts/fsm/runtime.py."""
+    """podman (scripts/fsm/runtime.py)."""
     import importlib.util
     path = Path(__file__).resolve().parent.parent / "scripts" / "fsm" / "runtime.py"
     spec = importlib.util.spec_from_file_location("fsm_runtime", str(path))

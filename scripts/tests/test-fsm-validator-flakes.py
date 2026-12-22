@@ -393,6 +393,18 @@ class TestFlakeRerun(unittest.TestCase):
         self.assertIn("=== flake rerun ===", text)
         self.assertEqual(self.repeats(), [])
 
+    def test_the_entrypoint_time_lines_do_not_stop_a_flake_rerun(self):
+        # devcontainer/fsm-validate-entrypoint.sh prints time lines on stderr,
+        # also after make's error lines; the log tail ends with them
+        lines = fail_log("TestSlowLease").splitlines()
+        lines.insert(-1, "fsm-validate: 2026-12-21T00:00:09Z target test-commit ended after 9s; "
+                         "target test-fast starts")
+        lines.append("fsm-validate: 2026-12-21T00:00:10Z target test-commit ended after 10s; "
+                     "make test-agent-complete exited 2 after 10s")
+        r, d = self.run_v([(2, "\n".join(lines)), (0, "ok")], self.flakes())
+        self.assertEqual((r["verdict"], len(d.argvs)), ("pass", 2))
+        self.assertIn("fsm-validate: ", self.log.read_text(), "the log keeps them")
+
     def test_a_subtest_and_two_issues(self):
         log = "\n".join(["--- FAIL: TestRepair_BakedHost (5.0s)",
                          "    --- FAIL: TestRepair_BakedHost/bad_signature (5.0s)", "FAIL",

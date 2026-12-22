@@ -108,9 +108,9 @@ chmod +x "$FAKE_BIN/gh"
 export GH_STATE
 trap 'rm -rf "$GH_STATE" "$FAKE_BIN"' EXIT
 # lease-gc asks the container runtime whether a lease's holder still runs.
-# Until section 10 installs its own, a fake docker that runs nothing answers.
-printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/docker"
-chmod +x "$FAKE_BIN/docker"
+# Until section 10 installs its own, a fake podman that runs nothing answers.
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/podman"
+chmod +x "$FAKE_BIN/podman"
 
 run() { PATH="$FAKE_BIN:$PATH" CFGMS_HOST_ID="test-host" bash "$HELPER" "$@"; }
 
@@ -188,9 +188,9 @@ check_contains "gc'd key is FREE" "$out" "FREE:gc-key"
 # An expired `pr-<N>` lease whose holder container is STILL RUNNING must not be
 # collected: deleting it leaves live work with no interlock, so a second host can
 # claim a PR that is actively being worked. Observed repeatedly on 2026-07-19 —
-# fix containers ran 2h35m against a 1h PR TTL. A fake `docker` on PATH drives
+# fix containers ran 2h35m against a 1h PR TTL. A fake `podman` on PATH drives
 # both branches; DOCKER_FAKE_RUNNING lists the pr numbers reported as live.
-cat > "$FAKE_BIN/docker" <<'DOCKER_EOF'
+cat > "$FAKE_BIN/podman" <<'DOCKER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
@@ -205,7 +205,7 @@ case "${1:-}" in
   *) exit 0 ;;
 esac
 DOCKER_EOF
-chmod +x "$FAKE_BIN/docker"
+chmod +x "$FAKE_BIN/podman"
 
 # 10a. holder container alive → skipped, lease survives
 run lease-acquire pr-9001 -5 >/dev/null

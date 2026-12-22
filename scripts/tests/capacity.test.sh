@@ -51,12 +51,12 @@ unset CFGMS_AGENT_MEM_CEIL CFGMS_AGENT_CPU_CEIL CFGMS_AGENT_DISK_CEIL CFGMS_AGEN
 
 # The gate counts agent containers (`ps`), reads their start times
 # (`inspect`) and measures the disk that holds the runtime's images (`info`).
-# A fake docker answers all three from files: $FAKE_STATE/ids (one container
+# A fake podman answers all three from files: $FAKE_STATE/ids (one container
 # id per line; none by default) and $FAKE_STATE/inspect (the status|startedAt
 # rows). FAKE_INSPECT_RC makes the start-time inspect fail.
 RT_BIN="$TMP/rtbin"; mkdir -p "$RT_BIN" "$TMP/rtroot"
 export FAKE_STATE="$TMP/state"; mkdir -p "$FAKE_STATE"
-cat > "$RT_BIN/docker" <<DOCKER_EOF
+cat > "$RT_BIN/podman" <<DOCKER_EOF
 #!/usr/bin/env bash
 case "\$1" in
   info) echo "$TMP/rtroot" ;;
@@ -71,7 +71,7 @@ case "\$1" in
 esac
 exit 0
 DOCKER_EOF
-chmod +x "$RT_BIN/docker"
+chmod +x "$RT_BIN/podman"
 export PATH="$RT_BIN:$PATH"
 # The FSM run index reads an empty directory, never the host's runs.
 export CFGMS_FSM_RUNS_DIR="$TMP/runs"; mkdir -p "$CFGMS_FSM_RUNS_DIR"
@@ -509,15 +509,15 @@ check_not_contains "deferral does not reach launch" "$out" "LAUNCHED"
 check_not_contains "deferral does not reach lease (no clone)" "$out" "CLONE_OK"
 
 # T5: with the gate bypassed, dispatch-fix does NOT consult capacity and proceeds
-# to the next gate, the image staleness gate (a docker stub reports an image
+# to the next gate, the image staleness gate (a podman stub reports an image
 # label that matches no checkout, so the launch is refused there, before any
 # lease or run).
-cat > "$GH_BIN/docker" <<'DOCKER_EOF'
+cat > "$GH_BIN/podman" <<'DOCKER_EOF'
 #!/usr/bin/env bash
 case "$1" in inspect) echo "not-this-checkout" ;; esac
 exit 0
 DOCKER_EOF
-chmod +x "$GH_BIN/docker"
+chmod +x "$GH_BIN/podman"
 out="$(CFGMS_TEST_DISPATCH="$MOCK" \
        CFGMS_TEST_PIPELINE_HELPER="${SCRIPT_DIR}/mock-pipeline-helper.sh" \
        CFGMS_TEST_WORKTREE_BASE="$TMP/wt" \
@@ -526,7 +526,7 @@ out="$(CFGMS_TEST_DISPATCH="$MOCK" \
 check_not_contains "bypass -> no DEFERRED" "$out" "DISPATCH_FIX_DEFERRED"
 check_contains "bypass -> advanced past the capacity gate to the image gate" "$out" \
   "DISPATCH_FIX_REFUSED:4242:image_stale"
-rm -f "$GH_BIN/docker"
+rm -f "$GH_BIN/podman"
 
 # T6: an unreadable PR head is refused before the capacity gate (Issue #5401).
 out="$(GH_HEAD="" CFGMS_TEST_DISPATCH="$MOCK" \
