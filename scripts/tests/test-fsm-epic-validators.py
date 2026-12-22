@@ -160,7 +160,22 @@ class Case(unittest.TestCase):
         s.olog = O.OwnerLog(self.run)
         s.log = lambda msg: None
         s.tooling_populate = lambda base: None
+        s._stop = threading.Event()
+        s._turn = None
+        s.warm = self.warmer(s)
         return s
+
+    def warmer(self, s):
+        """The owner's warm calls (fsm/warm.py, where the tooling has it), with
+        keep-alive and compact off; a stand-in where it does not."""
+        try:
+            import warm
+        except ImportError:
+            return types.SimpleNamespace(join=lambda timeout=None: None, tick=lambda now=None: None,
+                                         turn_ended=lambda now=None: None)
+        with mock.patch.dict(os.environ, {"CFGMS_FSM_OWNER_KEEPALIVE": "0",
+                                          "CFGMS_FSM_OWNER_COMPACT": "0"}):
+            return warm.Warmer(self.run, self.docker, s.name, lambda: None, s.log, stopped=s._stop)
 
     # --- the fakes -------------------------------------------------------------------
     def build_clone(self, repo, dest, *a, **k):
@@ -388,8 +403,6 @@ class StopAndResume(Case):
         self.to_validate(3)
         self.start_all()
         names = {v["name"] for v in self.sup._vals.values()}
-        self.sup._stop = threading.Event()
-        self.sup._turn = None
         self.sup.clear_wakes = lambda reason: None
         with mock.patch.object(epic.owner_session, "stop", lambda docker, name: None):
             self.sup.shutdown()
