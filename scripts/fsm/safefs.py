@@ -328,7 +328,7 @@ def trim_oldest(path, limit, goal_fraction=0.8, min_age=2 * 3600, now=None, dry_
     `min_age` seconds ago is never deleted (Go refreshes the mtime of a cache
     entry on use only when it is older than 1 hour, so a running build must
     not lose an entry it just looked up); when only such files are left the
-    cache stays over the limit. `limit` 0 (or less) is off. No symlink is
+    cache stays over the limit. A folder is never removed. `limit` 0 (or less) is off. No symlink is
     followed or counted: `path` itself must be a real directory.
 
     Never raises on a filesystem error. Returns (bytes before, bytes after,

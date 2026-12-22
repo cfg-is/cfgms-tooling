@@ -2834,7 +2834,8 @@ _image_rebuild() {
 #                                       within this window (24h; <n>m|h|d, else
 #                                       the default). Same PRUNE_AT trigger.
 #   CFGMS_AGENT_GO_CACHE_MAX_GB         size limit of cfgms-go-build-cache in whole
-#                                       GB (60; 0 = off; anything else = 60).
+#                                       GB (60; 0 = off; anything else, or
+#                                       above 100000, = 60).
 #                                       Applied on every cleanup-stale, whatever
 #                                       the disk fraction.
 #
@@ -2847,6 +2848,8 @@ _image_rebuild() {
 # the volume is at 80% of the limit; a file changed in the last 2 hours is never
 # deleted (Go refreshes an entry's mtime only when it is older than 1 hour), so
 # a cache that grows faster than that stays over the limit until it ages.
+# The trim never removes a folder (Go makes its two-digit folders only when it
+# opens the cache).
 # Prints GO_CACHE_TRIMMED:before=<bytes>:after=<bytes> or
 # GO_CACHE_TRIMMED:skipped=<reason>; best-effort, never fails the prune.
 #
@@ -2877,8 +2880,9 @@ _docker_go_cache_age_minutes() {
 
 _docker_go_cache_limit_bytes() {
   # _docker_go_cache_limit_bytes <value> — whole GB to bytes; 0 turns the size
-  # limit off; anything else (empty, text, negative, decimal) gives 60 GB.
-  if [[ "$1" =~ ^[0-9]+$ ]]; then echo $((10#$1 * 1073741824)); else echo $((60 * 1073741824)); fi
+  # limit off; anything else (empty, text, negative, decimal, above 100000) gives 60 GB.
+  if [[ "$1" =~ ^[0-9]{1,6}$ ]] && (( 10#$1 <= 100000 )); then echo $((10#$1 * 1073741824))
+  else echo $((60 * 1073741824)); fi
 }
 
 _docker_go_cache_script() {
@@ -2890,26 +2894,28 @@ a="$1"; lim="$2"; d="${3:-/cache}"
 b=$(du -sb "$d" | cut -f1)
 if [ "$a" -gt 0 ]; then
   find "$d" -type f -mmin +"$a" -delete
-  find "$d" -mindepth 1 -type d -empty -delete
 fi
 if [ "$lim" -gt 0 ]; then
   # Over the limit: delete the oldest files first until the cache is at 80% of
   # the limit. A file changed in the last 2 hours is never deleted (Go
-  # refreshes an entry's mtime only when it is older than 1 hour). find does
-  # not follow links; a name with a newline is skipped.
+  # refreshes an entry's mtime only when it is older than 1 hour). The list is
+  # only a plan: the delete step is a find that tests the age again (-mmin
+  # +120) on each name, in batches, so an entry used after the listing stays.
+  # find does not follow links; a name with a newline is skipped; every name
+  # starts with "$d/", so none can be read as an option. Folders are never
+  # removed: Go makes the two-digit folders only when it opens the cache.
   now=$(date +%s)
   LC_ALL=C find "$d" -type f ! -path '*
-*' -printf '%T@ %s %P\n' | LC_ALL=C sort -n | awk -v lim="$lim" -v cut="$((now - 7200))" '
+*' -printf '%T@ %s %P\n' | LC_ALL=C sort -n | awk -v d="$d" -v lim="$lim" -v cut="$((now - 7200))" '
     { T[NR] = $1 + 0; S[NR] = $2 + 0; P[NR] = substr($0, length($1) + length($2) + 3); tot += $2 }
     END {
       if (tot <= lim) exit
       goal = lim * 0.8
       for (i = 1; i <= NR && tot > goal; i++) {
         if (T[i] >= cut) break
-        print P[i]; tot -= S[i]
+        print d "/" P[i]; tot -= S[i]
       }
-    }' | while IFS= read -r p; do rm -f -- "$d/$p"; done
-  find "$d" -mindepth 1 -type d -empty -delete
+    }' | tr '\n' '\0' | xargs -0 -r -n 500 sh -c 'find "$@" -type f -mmin +120 -delete' sh
 fi
 echo "$b $(du -sb "$d" | cut -f1)"
 TRIM_SH
@@ -2924,7 +2930,7 @@ _docker_go_cache_trim() {
   limit=$(_docker_go_cache_limit_bytes "${CFGMS_AGENT_GO_CACHE_MAX_GB-60}")
   if [[ "$mins" == 0 && "$limit" == 0 ]]; then return 0; fi
   if ! docker image inspect cfg-agent:latest >/dev/null 2>&1; then
-    echo "GO_CACHE_TRIMMED:skipped=no_image"; return 0
+    [[ "${1:-}" == size-only ]] || echo "GO_CACHE_TRIMMED:skipped=no_image"; return 0
   fi
   if ! out=$(docker run --rm --entrypoint sh -v "cfgms-go-build-cache:/cache" cfg-agent:latest -c \
       "$(_docker_go_cache_script)" sh "$mins" "$limit" /cache 2>/dev/null); then

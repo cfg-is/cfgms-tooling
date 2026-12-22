@@ -129,20 +129,40 @@ class TrimOldest(Base):
         d = self.root / "c"
         self.put(d / "sub" / "f", 50)
         self.put(d / "z", 40)
-        real_unlink = os.unlink
+        real = safefs._unlink_old
         swapped = []
 
-        def swap(path, *a, **kw):
-            # the candidate swaps `sub` for a link between scan and delete
+        def swap(root_fd, parts, cutoff):
+            # the candidate swaps `sub` for a link between the scan and the delete
             if not swapped:
                 swapped.append(1)
                 shutil.rmtree(d / "sub")
                 os.symlink(outside, d / "sub")
-            return real_unlink(path, *a, **kw)
+            return real(root_fd, parts, cutoff)
 
-        with mock.patch.object(safefs.os, "unlink", swap):
-            safefs.trim_oldest(d, 500, now=self.now)
+        with mock.patch.object(safefs, "_unlink_old", swap):
+            _b, _a, errors = safefs.trim_oldest(d, 500, now=self.now)
+        self.assertTrue(swapped)
         self.assertTrue(victim.exists())
+        self.assertTrue(errors)
+
+    def test_a_file_that_becomes_recent_after_the_scan_stays(self):
+        d = self.root / "c"
+        a = self.put(d / "a", 30)
+        self.put(d / "b", 20)
+        self.put(d / "c", 10)
+        real = safefs._scan_files
+
+        def scan_then_use(dfd, parts, out, errors):
+            real(dfd, parts, out, errors)
+            if not parts:  # the build looks `a` up right after the listing
+                os.utime(a, (self.now, self.now))
+
+        with mock.patch.object(safefs, "_scan_files", scan_then_use):
+            _b, after, _e = safefs.trim_oldest(d, 1500, now=self.now)
+        self.assertTrue(a.exists())
+        self.assertEqual(self.names(d), ["a"])
+        self.assertEqual(after, 1000)
 
     def test_a_failing_delete_is_reported_not_raised(self):
         d = self.root / "c"

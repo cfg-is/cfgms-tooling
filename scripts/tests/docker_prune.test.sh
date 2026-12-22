@@ -191,11 +191,12 @@ check_contains "below threshold: failing trim reports skipped" "$out" "GO_CACHE_
 if run_prune 0.50 GOCACHE_FAIL=1 >/dev/null; then rc=0; else rc=1; fi
 check_contains "below threshold: failing trim exits 0" "rc=$rc" "rc=0"
 out="$(run_prune 0.50 PODMAN_MISSING=cfg-agent:latest)"
-check_contains "below threshold, no image: skipped" "$out" "GO_CACHE_TRIMMED:skipped=no_image"
-for bad in "" abc -5 1.5 "1;rm -rf /" "5 "; do
+check_not_contains "below threshold, no image: quiet" "$out" "GO_CACHE_TRIMMED"
+for bad in "" abc -5 1.5 "1;rm -rf /" "5 " 100001 99999999999999999999 9999999999999999; do
   got="$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes "$1"' _ "$bad")"
   check_eq_d "bad limit '$bad' falls back to 60 GB" "$got" "64424509440"
 done
+check_eq_d "limit 100000 is accepted" "$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes 100000')" "$((100000 * 1073741824))"
 check_eq_d "limit 0 is off" "$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes 0')" "0"
 check_eq_d "limit 2 is 2 GB" "$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes 2')" "2147483648"
 
@@ -239,6 +240,28 @@ check_eq_d "the one real file left is the newest" "$(left "$d")" "./b "
 d="$TMP/c6"; mkfile "$d" "x y/f 1" 9; mkfile "$d" "x y/f 2" 8; mkfile "$d" z 7
 sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
 check_eq_d "names with spaces are handled" "$(left "$d")" "./z "
+d="$TMP/c8"; mkfile "$d" "ab/old" 30; mkfile "$d" "cd/old" 40; mkfile "$d" "ef/new" 0
+sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "size rule keeps every folder" "$(cd "$d" && find . -type d | sort | tr '\n' ' ')" ". ./ab ./cd ./ef "
+sh "$TMP/trim.sh" 60 0 "$d" >/dev/null
+check_eq_d "age rule keeps every folder" "$(cd "$d" && find . -type d | sort | tr '\n' ' ')" ". ./ab ./cd ./ef "
+
+d="$TMP/c9"; mkfile "$d" "-dash name" 30; mkfile "$d" "sp ace/--x" 31; mkfile "$d" "q'uote\\b" 32; mkfile "$d" keep 0
+sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "dashes, spaces, quotes and backslashes are safe" "$(left "$d")" "./keep "
+
+# A file used after the listing must stay: the delete step tests the age again.
+d="$TMP/c10"; mkfile "$d" old 30; mkfile "$d" old2 31; mkfile "$d" new 0
+mkdir -p "$TMP/fbin"
+real_find="$(command -v find)"
+cat > "$TMP/fbin/find" <<SH
+#!/bin/sh
+case "\$*" in *-printf*) out=\$("$real_find" "\$@"); touch "$d/old2"; printf '%s\n' "\$out" ;; *) exec "$real_find" "\$@" ;; esac
+SH
+chmod +x "$TMP/fbin/find"
+PATH="$TMP/fbin:$PATH" sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "a file used after the listing stays" "$(left "$d")" "./new ./old2 "
+
 d="$TMP/c7"; mkfile "$d" old 30; mkfile "$d" new 0; mkfile "$d" older 40
 sh "$TMP/trim.sh" 60 0 "$d" >/dev/null
 check_eq_d "age rule still works alone (60 min)" "$(left "$d")" "./new "
