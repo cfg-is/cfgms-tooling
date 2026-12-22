@@ -1,20 +1,19 @@
 #!/usr/bin/env python3
 """
-Tests: container runtime selection (scripts/fsm/runtime.py and its shell twin
-scripts/lib/container-runtime.sh).
+Tests: the container runtime (scripts/fsm/runtime.py and its shell twin
+scripts/lib/container-runtime.sh) is podman.
 
-  * the selection order: environment, host setting file, docker;
-  * an unknown runtime is refused, by both twins;
-  * podman gets the keep-id options and `--init` on `run`/`create`, docker
-    gets none; `--init` reaps zombies (PID 1 is otherwise `runuser`);
-  * DockerCLI runs the selected program and adds the options to a detached run;
-  * the image secret scan runs the selected program WITHOUT the keep-id
-    options (it must read the scan folder as the container's root);
-  * the shell twin selects the same program from the same inputs, and its
-    `docker` function and CFGMS_CONTAINER_RUN array carry the same options;
-  * labels and times read the same under both runtimes: container_label_rows
-    (one or several labels, list-running / list-exited), container_time_epoch
-    (real docker and podman `inspect` times), and no script uses the
+  * podman by default; a host that selects docker or anything else (environment
+    or host setting file) is refused, by both twins;
+  * `run`/`create` get the keep-id options and `--init`; `--init` reaps
+    zombies (PID 1 is otherwise `runuser`);
+  * DockerCLI runs podman and adds the options to a detached run;
+  * the image secret scan runs podman WITHOUT the keep-id options (it must
+    read the scan folder as the container's root);
+  * the shell `docker` function and CFGMS_CONTAINER_RUN array call podman
+    with the same options;
+  * container_label_rows (one or several labels, list-running / list-exited),
+    container_time_epoch (real `inspect` times), and no script uses the
     docker-only `.Label` template or `date -d` on a container time.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-runtime.py
@@ -81,46 +80,68 @@ class Case(unittest.TestCase):
 
 class TestSelection(Case):
     CASES = (
-        (None, None, "docker"),
-        (None, "podman\n", "podman"),
-        (None, "podman  # this host\nignored\n", "podman"),
-        (None, "", "docker"),
-        ("docker", "podman\n", "docker"),
-        ("podman", None, "podman"),
-        ("", "podman\n", "podman"),      # an empty variable is not a selection
+        (None, None),
+        (None, "podman\n"),
+        (None, "podman  # this host\nignored\n"),
+        (None, ""),
+        ("podman", None),
+        ("", "podman\n"),      # an empty variable is not a selection
     )
 
-    def test_order_env_then_file_then_docker(self):
-        for env, file, want in self.CASES:
+    def test_podman_by_default_and_when_selected(self):
+        for env, file in self.CASES:
             self.select(env, file)
-            self.assertEqual(runtime.name(), want, (env, file))
-            self.assertEqual(runtime.binary(), want)
+            self.assertEqual(runtime.name(), "podman", (env, file))
+            self.assertEqual(runtime.binary(), "podman")
 
     def test_shell_twin_selects_the_same(self):
-        for env, file, want in self.CASES:
+        for env, file in self.CASES:
             self.select(env, file)
             p = self.shell('echo "$CFGMS_CONTAINER_RUNTIME"')
-            self.assertEqual((p.returncode, p.stdout.strip()), (0, want), (env, file, p.stderr))
+            self.assertEqual((p.returncode, p.stdout.strip()), (0, "podman"), (env, file, p.stderr))
 
-    def test_unknown_runtime_is_refused_by_both(self):
-        for env, file in (("lxc", None), (None, "nerdctl\n"), ("Podman", None), ("podman;id", None)):
+    def test_docker_and_unknown_runtimes_are_refused_by_both(self):
+        for env, file in (("docker", None), (None, "docker\n"), ("docker", "podman\n"),
+                          ("lxc", None), (None, "nerdctl\n"), ("Podman", None), ("podman;id", None)):
             self.select(env, file)
             with self.assertRaises(runtime.UnknownRuntime):
                 runtime.name()
             p = self.shell("echo reached")
             self.assertNotEqual(p.returncode, 0)
             self.assertNotIn("reached", p.stdout)
-            self.assertIn("unknown container runtime", p.stderr)
+            self.assertIn("is not supported; the tooling runs on podman only", p.stderr)
+            self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
+
+    def test_host_file_is_read_the_same_by_both(self):
+        # (file content, accepted?)
+        for text, ok in (("podman\r\n", True), ("podman\r", True), ("podman \r\n", True),
+                         ("\tpodman\tx\r\n", True), ("podman\r\r\n", False),
+                         ("podman\x0b\n", False), ("\x0cpodman\n", False),
+                         ("docker\r\n", False), ("\r\n", True)):
+            self.select(None, text)
+            try:
+                runtime.name()
+                py = True
+            except runtime.UnknownRuntime:
+                py = False
+            sh = self.shell("echo reached").returncode == 0
+            self.assertEqual((py, sh), (ok, ok), repr(text))
+
+    def test_entry_points_print_one_error_line_and_exit_2(self):
+        env = dict(os.environ, CFGMS_CONTAINER_RUNTIME="docker", HOME=str(self.tmp / "home"),
+                   CFGMS_FSM_RUNS_DIR=str(self.tmp / "runs"))
+        (self.tmp / "home").mkdir()
+        for argv in ([sys.executable, str(FSM / "supervisor.py"), "resume", "no-such-run"],
+                     [sys.executable, str(FSM / "prvalidate.py"), "_run", "no-such-job"]):
+            p = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(p.returncode, 2, (argv, p.stdout, p.stderr))
+            self.assertEqual(p.stderr.strip().splitlines(),
+                             ["ERROR: container runtime 'docker' is not supported; "
+                              "the tooling runs on podman only"], argv)
 
 
 class TestRunArgs(Case):
-    def test_docker_gets_no_extra_options(self):
-        self.select("docker")
-        self.assertEqual(runtime.agent_run_args(), [])
-        self.assertEqual(runtime.with_agent_run_args(["run", "-d", "img"]), ["run", "-d", "img"])
-
-    def test_podman_gets_keep_id_on_run_and_create_only(self):
-        self.select("podman")
+    def test_keep_id_on_run_and_create_only(self):
         self.assertEqual(runtime.agent_run_args(), KEEP_ID)
         self.assertEqual(runtime.with_agent_run_args(["run", "-d", "img"]),
                          ["run"] + KEEP_ID + ["-d", "img"])
@@ -132,28 +153,23 @@ class TestRunArgs(Case):
         # PID 1 must reap orphans: without --init it is the entrypoint's
         # `runuser`, and a long owner run fills podman's pids limit with
         # zombies (epic 6900 run died on `fork: Resource temporarily unavailable`).
-        self.select("podman")
         self.assertIn("--init", runtime.with_agent_run_args(["run", "-d", "img"]))
         self.assertIn("--init", runtime.with_agent_run_args(["create", "img"]))
         p = self.shell('printf "%s\\n" "${CFGMS_CONTAINER_RUN[@]}"')
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("--init", p.stdout.split())
         launcher = (TESTS.parent / "reeve-launch.sh").read_text()
-        self.assertRegex(launcher, r"podman\) RUNTIME_RUN_ARGS=\(--init ")
+        self.assertIn('RUNTIME_RUN_ARGS=("${CFGMS_CONTAINER_RUN_ARGS[@]}")', launcher)
 
-    def test_docker_cli_runs_the_selected_program(self):
-        for rt, want in (("docker", "docker run -d --name n img"),
-                         ("podman", "podman run " + " ".join(KEEP_ID) + " -d --name n img")):
-            self.log.unlink(missing_ok=True)
-            self.select(rt)
-            cli = adapters.DockerCLI()
-            self.assertEqual((cli.runtime, cli.binary), (rt, rt))
-            self.assertEqual(cli.run_detached(["run", "-d", "--name", "n", "img"]), "cid-1")
-            cli.rm_force("n")
-            self.assertEqual(self.calls(), [want, f"{rt} rm -f n"])
+    def test_docker_cli_runs_podman(self):
+        cli = adapters.DockerCLI()
+        self.assertEqual(cli.binary, "podman")
+        self.assertEqual(cli.run_detached(["run", "-d", "--name", "n", "img"]), "cid-1")
+        cli.rm_force("n")
+        self.assertEqual(self.calls(), ["podman run " + " ".join(KEEP_ID) + " -d --name n img",
+                                        "podman rm -f n"])
 
     def test_secret_scan_uses_the_program_without_keep_id(self):
-        self.select("podman")
         scan = self.tmp / "scan"
         scan.mkdir()
         secrets_scan.image_scanner_hook(image="img")(str(scan), [])
@@ -163,31 +179,25 @@ class TestRunArgs(Case):
         self.assertNotIn("--user", call)
 
     def test_shell_function_and_run_array(self):
-        for rt, extra in (("docker", ""), ("podman", " " + " ".join(KEEP_ID))):
-            self.log.unlink(missing_ok=True)
-            self.select(rt)
-            p = self.shell('docker run -d img >/dev/null; docker create img >/dev/null; '
-                           'docker ps -a >/dev/null; X=1 docker rm -f run >/dev/null; '
-                           '"${CFGMS_CONTAINER_RUN[@]}" -it img >/dev/null; '
-                           'command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null')
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(self.calls(), [f"{rt} run{extra} -d img", f"{rt} create{extra} img",
-                                            f"{rt} ps -a", f"{rt} rm -f run",
-                                            f"{rt} run{extra} -it img"])
+        rt, extra = "podman", " " + " ".join(KEEP_ID)
+        p = self.shell('docker run -d img >/dev/null; docker create img >/dev/null; '
+                       'docker ps -a >/dev/null; X=1 docker rm -f run >/dev/null; '
+                       '"${CFGMS_CONTAINER_RUN[@]}" -it img >/dev/null; '
+                       'command -v "$CFGMS_CONTAINER_RUNTIME" >/dev/null')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.calls(), [f"{rt} run{extra} -d img", f"{rt} create{extra} img",
+                                        f"{rt} ps -a", f"{rt} rm -f run",
+                                        f"{rt} run{extra} -it img"])
 
     def test_podman_build_keeps_the_dockerfile_shell(self):
-        for rt, extra in (("docker", ""), ("podman", " --format docker")):
-            self.log.unlink(missing_ok=True)
-            self.select(rt)
-            p = self.shell('docker build -t img -f Dockerfile . >/dev/null')
-            self.assertEqual(p.returncode, 0, p.stderr)
-            self.assertEqual(self.calls(), [f"{rt} build{extra} -t img -f Dockerfile ."])
+        p = self.shell('docker build -t img -f Dockerfile . >/dev/null')
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertEqual(self.calls(), ["podman build --format docker -t img -f Dockerfile ."])
 
     def _fake_label_runtime(self, name):
-        # ps -q lists two ids; inspect answers like the real program: docker
-        # prefixes the name with "/", podman does not. Any other template
-        # (the docker-only .Label form) fails, as podman's does.
-        slash = "/" if name == "docker" else ""
+        # ps -q lists two ids; inspect answers like podman. Any other
+        # template (the docker-only .Label form) fails, as podman's does.
+        slash = ""
         p = self.bin / name
         script = (
             '#!/bin/sh\necho "NAME $*" >> "LOG"\n'
@@ -202,10 +212,8 @@ class TestRunArgs(Case):
                      .replace("SLASH", slash))
         p.chmod(p.stat().st_mode | stat.S_IXUSR)
 
-    def test_container_label_rows_works_on_both_runtimes(self):
-        for rt in ("docker", "podman"):
-            self.log.unlink(missing_ok=True)
-            self.select(rt)
+    def test_container_label_rows(self):
+        for rt in ("podman",):
             self._fake_label_runtime(rt)
             p = self.shell('container_label_rows run_id --filter label=cfg-agent=true')
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -217,7 +225,6 @@ class TestRunArgs(Case):
             self.assertTrue(self.calls()[1].endswith(" id-a id-b"), self.calls())
 
     def test_container_label_rows_no_containers_and_bad_label(self):
-        self.select("podman")
         empty = self.bin / "podman"
         empty.write_text('#!/bin/sh\necho "podman $*" >> "%s"\n' % self.log)
         p = self.shell('container_label_rows run_id --filter name=x')
@@ -228,8 +235,8 @@ class TestRunArgs(Case):
 
     def _fake_multi_label_runtime(self, name):
         # Logs the inspect template on its own line and answers with one row
-        # per id, in the runtime's own name form.
-        slash = "/" if name == "docker" else ""
+        # per id.
+        slash = ""
         p = self.bin / name
         script = (
             '#!/bin/sh\necho "NAME $*" >> "LOG"\n'
@@ -249,9 +256,7 @@ class TestRunArgs(Case):
         p.chmod(p.stat().st_mode | stat.S_IXUSR)
 
     def test_container_label_rows_reads_several_labels_in_order(self):
-        for rt in ("docker", "podman"):
-            self.log.unlink(missing_ok=True)
-            self.select(rt)
+        for rt in ("podman",):
             self._fake_multi_label_runtime(rt)
             p = self.shell('container_label_rows issue,mode,branch,pr -a --filter status=exited')
             self.assertEqual(p.returncode, 0, p.stderr)
@@ -264,14 +269,13 @@ class TestRunArgs(Case):
             p = self.shell(f"container_label_rows '{bad}'")
             self.assertEqual(p.returncode, 2, bad)
 
-    def test_list_running_and_list_exited_on_both_runtimes(self):
+    def test_list_running_and_list_exited(self):
         # Columns as /isoagents documents them: list-running Name, Status,
         # Issue, Mode, Branch, PR; list-exited Name, Issue, Mode, Branch, PR.
         dispatch = TESTS.parent / "agent-dispatch.sh"
         home = self.tmp / "home"
         home.mkdir()
-        for rt in ("docker", "podman"):
-            self.select(rt)
+        for rt in ("podman",):
             self._fake_multi_label_runtime(rt)
             env = dict(os.environ, HOME=str(home), CFGMS_NO_TSS_REEXEC="1",
                        CFGMS_TEST_REPO_ROOT=str(self.tmp), CFGMS_TEST_WORKTREE_BASE=str(self.tmp / "wt"))

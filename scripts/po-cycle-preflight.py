@@ -2879,7 +2879,7 @@ def auto_close_merged_items(degraded_reasons=None, epic_nums=frozenset()):
 
 
 def _container_binary():
-    """docker or podman, as selected by scripts/fsm/runtime.py."""
+    """podman (scripts/fsm/runtime.py)."""
     path = Path(__file__).resolve().parent / "fsm" / "runtime.py"
     spec = importlib.util.spec_from_file_location("fsm_runtime", str(path))
     mod = importlib.util.module_from_spec(spec)

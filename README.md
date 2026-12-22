@@ -156,7 +156,7 @@ in it cannot change what agents run or what the founder decided. One function,
     releases the `pr-<N>` lease only when the wait returns 0 or the runtime
     shows the container exited or gone ("no such", any case); on another
     wait error the lease stays and TTL reclaim is the backstop. That process
-    is handed the runtime binary (docker or podman), since it does not
+    is handed the runtime binary (podman), since it does not
     inherit the dispatch script's `docker()` shim;
   - no checkout: `/workspace` holds only the prompt (no `.git`, so no commit
     messages) and is mounted read-only, and there are no Go cache volumes;
@@ -325,7 +325,7 @@ files mode 600):
 2. The reviewer writes `/review-verdict/verdict.json`
    (`{"pr", "head", "verdict": "PASS"|"FAIL", "findings"}`) and posts its
    comment. It never enqueues.
-3. After the container is gone (docker shows no live container with label
+3. After the container is gone (podman shows no live container with label
    `review_run=<run_id>`; with no container at all, after 5 minutes), the host
    writes the counted record `runs/<run_id>.json`. A verdict counts only when
    the review container exited with code 0: then PASS for verdict PASS with 0

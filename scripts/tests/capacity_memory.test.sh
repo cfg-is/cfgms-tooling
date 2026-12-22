@@ -10,7 +10,7 @@
 #   CFGMS_AGENT_MEM_MODE=reserve: used = max(live, running x CFGMS_AGENT_MEM_MB).
 #   live falls back to reserve when MemAvailable or a start time cannot be read.
 #
-# No real containers: a fake `docker` / `podman` on PATH answers `ps`, `info`
+# No real containers: a fake `podman` on PATH answers `ps`, `info`
 # and `inspect` from files; /proc/meminfo is replaced by CFGMS_TEST_MEMINFO and
 # the clock by CFGMS_TEST_NOW (both read only with CFGMS_TEST_SEAMS=1); the FSM
 # run index reads an empty temp dir.
@@ -78,10 +78,9 @@ case "${1:-}" in
 esac
 EOF
 chmod +x "$FAKEBIN/fake-runtime"
-ln -s fake-runtime "$FAKEBIN/docker"
 ln -s fake-runtime "$FAKEBIN/podman"
 export PATH="$FAKEBIN:$PATH"
-export CFGMS_CONTAINER_RUNTIME=docker
+export CFGMS_CONTAINER_RUNTIME=podman
 
 # 30 GiB host, 10 GiB in use: the measured case of the issue.
 MEMINFO="$TMP/meminfo"
@@ -255,8 +254,8 @@ check "M7: grant 2's new container is warming too" \
 # --- M7b: a run whose container is running holds no extra reservation. ---
 # The container carries the run's run_id label; container_label_rows reads it
 # (inspect .Config.Labels) and `reserved --running-run-ids` drops the run, so
-# the run and its container count once, not twice. Both runtimes.
-for rt in docker podman; do
+# the run and its container count once, not twice.
+for rt in podman; do
   containers "running|$OLD"
   printf '/cfg-agent-1\tstory-1-a\n' > "$FAKE_STATE/labels"
   j="$(cap_json CFGMS_CONTAINER_RUNTIME="$rt")"

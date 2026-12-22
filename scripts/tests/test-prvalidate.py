@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """The PR and base-branch validator (scripts/fsm/prvalidate.py,
 agent-dispatch.sh validate-pr / validate-develop / cleanup-stale; DESIGN.md
-§7.1). Fake docker and fake gh on PATH (scripts/tests/fsm_fakes): no real
+§7.1). Fake podman and fake gh on PATH (scripts/tests/fsm_fakes): no real
 container runs and no status reaches GitHub."""
 import json
 import os

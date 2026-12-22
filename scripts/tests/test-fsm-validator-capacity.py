@@ -69,13 +69,13 @@ class RealGateKind(unittest.TestCase):
     def setUp(self):
         self.tmp = Path(tempfile.mkdtemp(prefix="fsm-validator-capacity-"))
         self.addCleanup(lambda: __import__("shutil").rmtree(self.tmp, ignore_errors=True))
-        # A fake docker answers the gate's runtime questions: no agent
+        # A fake podman answers the gate's runtime questions: no agent
         # containers, and a scratch directory as the image root.
         rtbin, rtroot, runs = self.tmp / "rtbin", self.tmp / "rtroot", self.tmp / "runs"
         for d in (rtbin, rtroot, runs):
             d.mkdir()
-        (rtbin / "docker").write_text(f'#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "{rtroot}"\nexit 0\n')
-        (rtbin / "docker").chmod(0o755)
+        (rtbin / "podman").write_text(f'#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "{rtroot}"\nexit 0\n')
+        (rtbin / "podman").chmod(0o755)
         ncpu = NCPU
         meminfo = self.tmp / "meminfo"
         meminfo.write_text("MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n")
@@ -89,7 +89,7 @@ class RealGateKind(unittest.TestCase):
             "CFGMS_TEST_MEMINFO": str(meminfo), "CFGMS_TEST_NOW": "1796040000",
             "CFGMS_TEST_DISK": "1000000000000 100000000000",
             "PATH": f"{rtbin}:{GUARD}:{os.environ.get('PATH', '')}",
-            "CFGMS_CONTAINER_RUNTIME": "docker",
+            "CFGMS_CONTAINER_RUNTIME": "podman",
             "CFGMS_CONTAINER_RUNTIME_FILE": "/nonexistent/cfgms-tooling-tests/container-runtime",
             "CFGMS_VALIDATOR_GATE_FILE": "/nonexistent/cfgms-tooling-tests/validator-gate",
             "CFGMS_FSM_RUNS_DIR": str(runs),

@@ -237,32 +237,23 @@ check_contains "tick-fast emits the FSM run-terminal event" "${out}" \
 # The real container probe leaves run-labelled (FSM) containers out: their
 # exits and ages are per session, not per run.
 mkdir -p "${TMP}/fakebin"
-cat > "${TMP}/fakebin/docker" <<'DOCKEREOF'
+cat > "${TMP}/fakebin/podman" <<'DOCKEREOF'
 #!/usr/bin/env bash
-# Labels come from `inspect` .Config.Labels (container_label_rows), the form
-# both docker and podman accept; a `ps --format` template is never asked for.
-# Each prints a start time in its own form: docker RFC 3339, podman Go's
+# Labels come from `inspect` .Config.Labels (container_label_rows); a
+# `ps --format` template is never asked for. The start time is podman's Go
 # time.Time String (`2026-12-02 21:54:40.285198244 +0100 CET`).
 case "$1" in
   ps) [[ "$*" == *" -q"* ]] && printf 'id50\nid51\nid52\n' ;;
   inspect)
     case "$*" in
       *.Config.Labels*) printf '/cfg-agent-50\t\n/cfg-agent-51\trun-51\n/cfg-agent-review-pr-52\t\n' ;;
-      *StartedAt*)
-        if [[ "$(basename "$0")" == podman ]]; then
-          TZ=Europe/Paris date -d '-200 minutes' '+%Y-%m-%d %H:%M:%S.%N %z %Z'
-        else
-          date -u -d '-200 minutes' +%Y-%m-%dT%H:%M:%S.%NZ
-        fi ;;
+      *StartedAt*) TZ=Europe/Paris date -d '-200 minutes' '+%Y-%m-%d %H:%M:%S.%N %z %Z' ;;
       *) exit 125 ;;
     esac ;;
 esac
 DOCKEREOF
-chmod +x "${TMP}/fakebin/docker"
-cp "${TMP}/fakebin/docker" "${TMP}/fakebin/podman"
-# The same probe under each runtime (the selection is explicit, so the host's
-# own ~/.config/cfgms/container-runtime does not decide which fake is asked).
-for rt in docker podman; do
+chmod +x "${TMP}/fakebin/podman"
+for rt in podman; do
   bash "${WATCH}" reset >/dev/null
   out="$(PATH="${TMP}/fakebin:${PATH}" CFGMS_CONTAINER_RUNTIME="${rt}" \
          PIPELINE_WATCH_SHA_CMD="printf 'sha-x\n'" \

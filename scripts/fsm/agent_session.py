@@ -205,7 +205,7 @@ def assert_no_github_credentials(argv, env):
                 raise CredentialLeak(f"agent argv mounts credential material: {spec.split(':')[0]}")
     for name in _GH_ENV_NAMES[:4]:
         if env.get(name):
-            raise CredentialLeak(f"docker client environment carries {name}")
+            raise CredentialLeak(f"podman client environment carries {name}")
     token = env.get("_FSM_GH_TOKEN_VALUE")
     if token and any(token in a for a in argv):
         raise CredentialLeak("agent argv contains the supervisor's GitHub token value")

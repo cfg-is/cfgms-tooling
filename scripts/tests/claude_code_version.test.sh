@@ -289,17 +289,17 @@ check_eq "up-to-date: never called curl" "$(grep -c . "$CURL_CALL_LOG" || true)"
 # ---------------------------------------------------------------------------
 # T8: health-check's INFO:claude_code_version line, run as a real subprocess
 # (it lives in the top-level case block, so it is not callable as a function)
-# against a PATH stub directory standing in for docker and claude. Both
+# against a PATH stub directory standing in for podman and claude. Both
 # branches: the label present, and the label absent on an image built before
 # this change — which must read "unknown" rather than an empty tail.
 # ---------------------------------------------------------------------------
 printf '\n== health-check: reports the image label ==\n'
 STUB_BIN="${SANDBOX}/stub-bin"
 mkdir -p "$STUB_BIN"
-cat > "${STUB_BIN}/docker" <<'STUB'
+cat > "${STUB_BIN}/podman" <<'STUB'
 #!/usr/bin/env bash
-# Minimal docker stand-in: answers the three --format inspects health-check
-# makes and exits 0 (output-less) for every `docker run` probe, which
+# Minimal podman stand-in: answers the three --format inspects health-check
+# makes and exits 0 (output-less) for every `run` probe, which
 # health-check already treats as "unknown".
 if [[ "$1" == "inspect" ]]; then
   for arg in "$@"; do
@@ -322,15 +322,13 @@ cat > "${STUB_BIN}/claude" <<'STUB'
 #!/usr/bin/env bash
 printf '%s\n' "9.9.9 (Claude Code)"
 STUB
-chmod +x "${STUB_BIN}/docker" "${STUB_BIN}/claude"
+chmod +x "${STUB_BIN}/podman" "${STUB_BIN}/claude"
 
 run_health_check() {  # run_health_check — stdout of a hermetic health-check run
   (
     unset -f docker curl
-    # The stub stands in for docker. Sourcing the dispatcher above exported
-    # the host's runtime selection, which on a podman host would send these
-    # calls to the real podman.
-    CFGMS_CONTAINER_RUNTIME=docker \
+    # The stub stands in for podman.
+    CFGMS_CONTAINER_RUNTIME=podman \
     HOME="${SANDBOX}/fake-home" \
     PATH="${STUB_BIN}:${PATH}" \
     CFGMS_TEST_REPO_ROOT="$FIXTURE_REPO" \
@@ -359,15 +357,15 @@ check_not_contains "health-check (no label): does not warn on a missing label" "
 
 # T8b: the image age reads podman's .Created form (Go time.Time String), which
 # GNU `date -d` rejects: read as 0 it reported a fresh image ~20000 days old.
-printf '\n== health-check: image age under both runtimes'"'"' time forms ==\n'
+printf '\n== health-check: image age from podman'"'"'s time form ==\n'
 hc_pod_out=$(STUB_CREATED="$(TZ=Europe/Paris date '+%Y-%m-%d %H:%M:%S.%N %z %Z')" \
              STUB_CLAUDE_CODE_LABEL="2.1.286" run_health_check) || true
 check_contains "health-check (podman Created, today): 0 days old" "$hc_pod_out" "INFO:image_age:0 days old"
 check_not_contains "health-check (podman Created, today): no stale warning" "$hc_pod_out" "WARN:image_age"
-hc_dock_out=$(STUB_CREATED="$(date -u -d '-10 days' '+%Y-%m-%dT%H:%M:%S.%NZ')" \
-              STUB_CLAUDE_CODE_LABEL="2.1.286" run_health_check) || true
-check_contains "health-check (docker Created, 10 days): 10 days old" "$hc_dock_out" "INFO:image_age:10 days old"
-check_contains "health-check (docker Created, 10 days): warns stale" "$hc_dock_out" "WARN:image_age:Image is 10 days old"
+hc_old_out=$(STUB_CREATED="$(date -u -d '-10 days' '+%Y-%m-%d %H:%M:%S.%N +0000 UTC')" \
+             STUB_CLAUDE_CODE_LABEL="2.1.286" run_health_check) || true
+check_contains "health-check (Created 10 days ago): 10 days old" "$hc_old_out" "INFO:image_age:10 days old"
+check_contains "health-check (Created 10 days ago): warns stale" "$hc_old_out" "WARN:image_age:Image is 10 days old"
 hc_bad_out=$(STUB_CREATED="not a time" STUB_CLAUDE_CODE_LABEL="2.1.286" run_health_check) || true
 check_contains "health-check (unreadable Created): says so" "$hc_bad_out" "WARN:image_age:cannot read the image build time"
 
