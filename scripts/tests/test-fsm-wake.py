@@ -599,6 +599,19 @@ class TestPaths(unittest.TestCase):
         self.assertEqual(sorted(x.name for x in (self.run_dir / "wake-requests").iterdir()), [".half.tmp"])
         self.assertEqual(list(wake.take_requests(self.run_dir)), [])
 
+    def test_an_orc_held_note_is_taken_and_a_held_note_is_not(self):
+        # orc writes Reeve's answer to a held question as orc-held-<slug>.md
+        good = self.ep / "orc-held-x.md"
+        good.write_text("Settled held question: x\n")
+        p = self.call(good, "3")
+        self.assertEqual((p.returncode, p.stdout.strip()), (0, "FSM_WAKE_QUEUED:epic-900-x:3"))
+        self.assertEqual(json.loads(self.requests()[0].read_text())["path"], "areas/a/epics/900/orc-held-x.md")
+        for name in self.requests():
+            name.unlink()
+        bare = self.ep / "held-x.md"
+        bare.write_text("Settled held question: x\n")
+        self.refused(bare, "note_path_invalid")
+
     def test_a_file_that_cannot_be_removed_is_reported_and_skipped(self):
         d = self.run_dir / "wake-requests" / "1-1-0123456789abcdef.json"
         d.mkdir(parents=True)
