@@ -116,6 +116,18 @@ assert_resolves "legacy branch with body keyword falls back to body" \
   "Resolves #999" \
   "STORY:999"
 
+# The body extraction must work with BSD grep (macOS) as well as GNU grep:
+# a GNU-only pattern there finds nothing, and the PR silently loses its story.
+assert_resolves "body fallback: keyword mid-body, tab before #" \
+  "hotfix/another" \
+  $'Summary line\n\nFixes\t#4242 and more' \
+  "STORY:4242"
+
+assert_resolves "body fallback: first keyword wins" \
+  "hotfix/two-refs" \
+  $'Closes #11\nResolves #22' \
+  "STORY:11"
+
 # Legacy / non-conventional branch with no body keyword — refuse.
 assert_resolves "legacy branch with no body keyword refuses" \
   "random/branch-name" \

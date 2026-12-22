@@ -20,7 +20,8 @@ _gh_usage_activate() {
   local -a markers=()
   [[ -n "${tool}" ]] || return 0
   IFS=':' read -r -a markers <<< "${CFGMS_GH_USAGE_CONTAINER_FILES-/.dockerenv:/run/.containerenv}"
-  for f in "${markers[@]}"; do
+  # Guarded expansion: bash 3.2 treats an empty array as unset under set -u.
+  for f in ${markers[@]+"${markers[@]}"}; do
     [[ -n "${f}" && -e "${f}" ]] && return 0
   done
   shim_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gh-shim"
