@@ -5,6 +5,11 @@ scripts/lib/container-runtime.sh.
 
 Docker is not supported: a host that still selects it (CFGMS_CONTAINER_RUNTIME,
 or the first word of ~/.config/cfgms/container-runtime) gets UnknownRuntime.
+Command entry points call exit_if_unsupported() first: one error line, exit 2,
+the same as the shell library.
+
+The file is read exactly as the shell's `read -r word _` does after the shell
+drops one trailing CR: the first line, split on spaces and tabs only.
 
 Rootless podman and users: the host user is root inside the container and the
 image's `agent` user (uid 1000) is some other, unprivileged host id, so
@@ -15,6 +20,8 @@ entrypoint needs for the firewall setup before it drops to `agent`.
 """
 
 import os
+import re
+import sys
 from pathlib import Path
 
 PODMAN = "podman"
@@ -33,19 +40,38 @@ def setting_file():
                 or Path.home() / ".config" / "cfgms" / "container-runtime")
 
 
+def first_word(text):
+    """The setting in the host file: the first line without one trailing CR,
+    then its first word split on spaces and tabs (bash `read -r word _`)."""
+    line = text.split("\n", 1)[0]
+    if line.endswith("\r"):
+        line = line[:-1]
+    words = re.split(r"[ \t]+", line.strip(" \t"))
+    return words[0]
+
+
 def name():
     """"podman". Raises UnknownRuntime when the host selects anything else."""
     value = os.environ.get("CFGMS_CONTAINER_RUNTIME", "")
     if not value:
         try:
-            words = setting_file().read_text(encoding="utf-8").split("\n", 1)[0].split()
-            value = words[0] if words else ""
+            value = first_word(setting_file().read_bytes().decode("utf-8", "replace"))
         except OSError:
             value = ""
     if value and value != PODMAN:
         raise UnknownRuntime(f"container runtime {value!r} is not supported; "
                              "the tooling runs on podman only")
     return PODMAN
+
+
+def exit_if_unsupported():
+    """For a command's main(): print the one error line and exit 2 when the
+    host selects a runtime other than podman."""
+    try:
+        name()
+    except UnknownRuntime as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        sys.exit(2)
 
 
 def binary():

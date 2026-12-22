@@ -51,7 +51,7 @@ class DockerCLI:
         proc = subprocess.run([self.binary] + list(args), capture_output=True,
                               env=scrubbed_env(env_extra), timeout=timeout)
         if check and proc.returncode != 0:
-            raise DockerError(f"docker {args[0]} exited {proc.returncode}: "
+            raise DockerError(f"podman {args[0]} exited {proc.returncode}: "
                               f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return proc
 
@@ -71,13 +71,13 @@ class DockerCLI:
         except subprocess.TimeoutExpired:
             return None
         if proc.returncode != 0:
-            raise DockerError(f"docker wait {name} failed: "
+            raise DockerError(f"podman wait {name} failed: "
                               f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         out = proc.stdout.decode().strip().splitlines()
         try:
             return int(out[-1])
         except (IndexError, ValueError):
-            raise DockerError(f"docker wait {name}: unparsable status {out!r}")
+            raise DockerError(f"podman wait {name}: unparsable status {out!r}")
 
     def logs_tail(self, name, lines=400, max_line=2000):
         """Last `lines` log lines, each cut to `max_line` characters (a single
@@ -146,7 +146,7 @@ class DockerCLI:
         """Names of the running containers whose name starts with `prefix`."""
         proc = self._run(["ps", "--filter", f"name={prefix}", "--format", "{{.Names}}"], timeout=60)
         if proc.returncode != 0:
-            raise DockerError(f"docker ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
+            raise DockerError(f"podman ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return [n for n in proc.stdout.decode().split() if n.startswith(prefix)]
 
     def label(self, name, key):

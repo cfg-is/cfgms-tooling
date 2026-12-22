@@ -325,7 +325,7 @@ files mode 600):
 2. The reviewer writes `/review-verdict/verdict.json`
    (`{"pr", "head", "verdict": "PASS"|"FAIL", "findings"}`) and posts its
    comment. It never enqueues.
-3. After the container is gone (docker shows no live container with label
+3. After the container is gone (podman shows no live container with label
    `review_run=<run_id>`; with no container at all, after 5 minutes), the host
    writes the counted record `runs/<run_id>.json`. A verdict counts only when
    the review container exited with code 0: then PASS for verdict PASS with 0

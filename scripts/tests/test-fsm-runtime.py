@@ -110,6 +110,34 @@ class TestSelection(Case):
             self.assertNotEqual(p.returncode, 0)
             self.assertNotIn("reached", p.stdout)
             self.assertIn("is not supported; the tooling runs on podman only", p.stderr)
+            self.assertEqual(len(p.stderr.strip().splitlines()), 1, p.stderr)
+
+    def test_host_file_is_read_the_same_by_both(self):
+        # (file content, accepted?)
+        for text, ok in (("podman\r\n", True), ("podman\r", True), ("podman \r\n", True),
+                         ("\tpodman\tx\r\n", True), ("podman\r\r\n", False),
+                         ("podman\x0b\n", False), ("\x0cpodman\n", False),
+                         ("docker\r\n", False), ("\r\n", True)):
+            self.select(None, text)
+            try:
+                runtime.name()
+                py = True
+            except runtime.UnknownRuntime:
+                py = False
+            sh = self.shell("echo reached").returncode == 0
+            self.assertEqual((py, sh), (ok, ok), repr(text))
+
+    def test_entry_points_print_one_error_line_and_exit_2(self):
+        env = dict(os.environ, CFGMS_CONTAINER_RUNTIME="docker", HOME=str(self.tmp / "home"),
+                   CFGMS_FSM_RUNS_DIR=str(self.tmp / "runs"))
+        (self.tmp / "home").mkdir()
+        for argv in ([sys.executable, str(FSM / "supervisor.py"), "resume", "no-such-run"],
+                     [sys.executable, str(FSM / "prvalidate.py"), "_run", "no-such-job"]):
+            p = subprocess.run(argv, capture_output=True, text=True, env=env, timeout=60)
+            self.assertEqual(p.returncode, 2, (argv, p.stdout, p.stderr))
+            self.assertEqual(p.stderr.strip().splitlines(),
+                             ["ERROR: container runtime 'docker' is not supported; "
+                              "the tooling runs on podman only"], argv)
 
 
 class TestRunArgs(Case):

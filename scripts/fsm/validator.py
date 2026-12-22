@@ -507,7 +507,7 @@ def _run_once(docker, argv, name, timeout_min, on_started=None):
     except Exception as exc:
         return {"verdict": "infra_error", "infra_kind": "docker", "exit_code": None,
                 "timed_out": False, "duration_seconds": 0,
-                "log_tail": f"docker run failed: {exc}"[:2000], "_log": None}, ""
+                "log_tail": f"podman run failed: {exc}"[:2000], "_log": None}, ""
     finally:
         if on_started is not None:
             on_started()

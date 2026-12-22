@@ -79,6 +79,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import adapters      # noqa: E402
+import runtime       # noqa: E402
 import basebranch    # noqa: E402
 import gitops        # noqa: E402
 import publish       # noqa: E402
@@ -489,7 +490,7 @@ def live_targets(home, svc):
     try:
         names = svc.docker.running_names("cfg-validate-")
     except Exception as exc:
-        raise Deferred(f"resources (docker ps failed: {adapters.one_line(exc)[:80]})")
+        raise Deferred(f"resources (podman ps failed: {adapters.one_line(exc)[:80]})")
     live = {n.removeprefix("cfg-validate-") for n in names
             if re.fullmatch(r"cfg-validate-(pr-[0-9]+|develop)", n)}
     live |= {t for t, r in home.owners().items() if owner_live(r)}
@@ -876,6 +877,7 @@ def note_deferral(home, sha, target, reason, now=None):
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
+    runtime.exit_if_unsupported()
     home = Home()
     svc = Services()
     if a.cmd == "_run":

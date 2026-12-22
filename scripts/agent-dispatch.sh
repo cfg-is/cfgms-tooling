@@ -4075,10 +4075,10 @@ case "$cmd" in
       echo "Look for session named: ${branch}"
       echo ""
       echo "To view the session URL and QR code:"
-      echo "  docker logs ${container_name}"
+      echo "  podman logs ${container_name}"
       echo ""
       echo "To drop into a shell inside the container:"
-      echo "  docker exec -it ${container_name} bash"
+      echo "  podman exec -it ${container_name} bash"
     else
       echo "LAUNCH_FAILED:${container_name}:${container_id}"
       rm -rf "$clone_dir"

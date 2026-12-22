@@ -37,7 +37,12 @@ _cfgms_runtime_setting="${CFGMS_CONTAINER_RUNTIME:-}"
 if [[ -z "$_cfgms_runtime_setting" ]]; then
   _cfgms_runtime_file="${CFGMS_CONTAINER_RUNTIME_FILE:-${HOME}/.config/cfgms/container-runtime}"
   if [[ -r "$_cfgms_runtime_file" ]]; then
-    read -r _cfgms_runtime_setting _ < "$_cfgms_runtime_file" || true
+    # The first line's first word; one trailing CR (a file saved on Windows)
+    # is dropped. scripts/fsm/runtime.py first_word reads it the same way.
+    IFS=$' \t' read -r _cfgms_runtime_line < "$_cfgms_runtime_file" || true
+    _cfgms_runtime_line="${_cfgms_runtime_line%$'\r'}"
+    IFS=$' \t' read -r _cfgms_runtime_setting _ <<< "$_cfgms_runtime_line" || true
+    unset _cfgms_runtime_line
   fi
   unset _cfgms_runtime_file
 fi
