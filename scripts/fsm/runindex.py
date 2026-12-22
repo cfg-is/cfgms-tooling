@@ -490,6 +490,10 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
       root defaults to validator.validator_home()) no run has used for
       CFGMS_VALIDATOR_SHARED_KEEP_HOURS, by the same rule a validator start
       uses (validator.prune_shared): CLEANED:validator-shared:<gen>:<bytes>
+    - the go-build cache of every remaining generation over
+      CFGMS_VALIDATOR_SHARED_MAX_GB (default 60, 0 = off): the files with the
+      oldest mtime go first down to 80% of the limit, none changed in the last
+      2 hours (validator.trim_shared): CLEANED:validator-shared-size:<gen>:<bytes>
     Nothing of a live, hung, starting or crashed run is touched: a crashed run
     is resumable and keeps its run dir until a resume finishes it or it is
     abandoned.
@@ -589,6 +593,11 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
         lines.append(f"CLEANED:fsm-trust:{name}")
     for gen, freed in validator.prune_shared(now=now, root=validator_root, dry_run=dry_run):
         lines.append(f"CLEANED:validator-shared:{gen}:{freed}")
+    try:
+        for gen, freed in validator.trim_shared(now=now, root=validator_root, dry_run=dry_run):
+            lines.append(f"CLEANED:validator-shared-size:{gen}:{freed}")
+    except Exception:
+        pass
     return lines
 
 

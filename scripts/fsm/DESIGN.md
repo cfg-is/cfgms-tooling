@@ -282,6 +282,15 @@ the shared named volumes of the agent containers:
   (`validator.prune_shared`): each validator start, and `cleanup-stale`
   through `runindex.py gc` every orchestrator cycle, so idle generations go
   also on a host that runs no validation (`CLEANED:validator-shared:<gen>:<bytes>`).
+  Each generation's go-build cache also has a size limit,
+  `CFGMS_VALIDATOR_SHARED_MAX_GB` (default 60, whole GB, 0 = off, a bad value
+  gives 60). `cleanup-stale` (`runindex.py gc`, through `validator.trim_shared`;
+  a validator start does not scan) deletes the files with the oldest mtime
+  first until the cache is at 80% of the limit (`CLEANED:validator-shared-size:<gen>:<bytes>`).
+  A file changed in the last 2 hours is never deleted (Go refreshes the mtime
+  of an entry on use only when it is older than 1 hour), so a cache that grows
+  faster than that stays over the limit for a while. The trim takes no lock and
+  never follows a link (`safefs.trim_oldest`); a failure never fails cleanup.
   No agent container mounts it.
 - Otherwise go-build is per run, `<run>/cache/go-build`.
 

@@ -151,8 +151,10 @@ check_contains "lock released: prune proceeds" "$out" "PODMAN_PRUNED:images="
 echo ""
 echo "== go build cache trim =="
 out="$(run_prune 0.50)"; log="$(cat "$TMP/podman.log")"
-check_not_contains "below threshold: no trim" "$out" "GO_CACHE_TRIMMED"
-check_not_contains "below threshold: no trim container" "$log" "cfgms-go-build-cache"
+check_contains "below threshold: size limit only (age 0, 60 GB)" "$log" " sh 0 64424509440 /cache"
+check_contains "below threshold: freed bytes reported" "$out" "GO_CACHE_TRIMMED:before=300:after=100"
+out="$(run_prune 0.50 GOCACHE_OUT="100 100")"
+check_not_contains "below threshold, nothing freed: quiet" "$out" "GO_CACHE_TRIMMED"
 out="$(run_prune 0.85)"; log="$(cat "$TMP/podman.log")"
 check_contains "above threshold: trim reports bytes" "$out" "GO_CACHE_TRIMMED:before=300:after=100"
 check_contains "trim mounts the volume" "$log" "-v cfgms-go-build-cache:/cache cfg-agent:latest -c"
@@ -175,6 +177,94 @@ if run_prune 0.85 GOCACHE_FAIL=1 >/dev/null; then rc=0; else rc=1; fi
 check_contains "failing trim exits 0" "rc=$rc" "rc=0"
 out="$(run_prune 0.85 PODMAN_MISSING=cfg-agent:latest)"
 check_contains "no image: trim skipped" "$out" "GO_CACHE_TRIMMED:skipped=no_image"
+
+echo ""
+echo "== go build cache size limit =="
+out="$(run_prune 0.85 CFGMS_AGENT_GO_CACHE_MAX_GB=5)"; log="$(cat "$TMP/podman.log")"
+check_contains "above threshold: age and size passed" "$log" " sh 1440 5368709120 /cache"
+run_prune 0.50 CFGMS_AGENT_GO_CACHE_MAX_GB=0 >/dev/null; log="$(cat "$TMP/podman.log")"
+check_not_contains "below threshold, limit 0: no trim container" "$log" "cfgms-go-build-cache"
+run_prune 0.85 CFGMS_AGENT_GO_CACHE_MAX_GB=0 >/dev/null; log="$(cat "$TMP/podman.log")"
+check_contains "above threshold, limit 0: age rule only" "$log" " sh 1440 0 /cache"
+out="$(run_prune 0.50 GOCACHE_FAIL=1)"
+check_contains "below threshold: failing trim reports skipped" "$out" "GO_CACHE_TRIMMED:skipped=trim_failed"
+if run_prune 0.50 GOCACHE_FAIL=1 >/dev/null; then rc=0; else rc=1; fi
+check_contains "below threshold: failing trim exits 0" "rc=$rc" "rc=0"
+out="$(run_prune 0.50 PODMAN_MISSING=cfg-agent:latest)"
+check_not_contains "below threshold, no image: quiet" "$out" "GO_CACHE_TRIMMED"
+for bad in "" abc -5 1.5 "1;rm -rf /" "5 " 100001 99999999999999999999 9999999999999999; do
+  got="$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes "$1"' _ "$bad")"
+  check_eq_d "bad limit '$bad' falls back to 60 GB" "$got" "64424509440"
+done
+check_eq_d "limit 100000 is accepted" "$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes 100000')" "$((100000 * 1073741824))"
+check_eq_d "limit 0 is off" "$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes 0')" "0"
+check_eq_d "limit 2 is 2 GB" "$(bash -c "${FUNCS}"$'\n_docker_go_cache_limit_bytes 2')" "2147483648"
+
+# The trim script itself, on a temp dir (never the real volume).
+bash -c "${FUNCS}"$'\n_docker_go_cache_script' > "$TMP/trim.sh"
+mkfile() { # mkfile <dir> <name> <hours-ago> [bytes]
+  mkdir -p "$1/$(dirname "$2")"; truncate -s "${4:-1000}" "$1/$2"
+  touch -d "$3 hours ago" "$1/$2"
+}
+left() { (cd "$1" && find . -type f | sort | tr '\n' ' '); }
+
+d="$TMP/c1"; for i in 1 2 3 4 5 6; do mkfile "$d" "a/f$i" $((11 - i)); done
+out="$(sh "$TMP/trim.sh" 0 4000 "$d")"
+check_eq_d "over limit: oldest go first, stops at 80% of limit" "$(left "$d")" "./a/f4 ./a/f5 ./a/f6 "
+check_eq_d "over limit: before and after reported" "$out" "6000 3000"
+
+d="$TMP/c2"; mkfile "$d" old 3; for i in 1 2 3; do mkfile "$d" "n$i" 1; done
+sh "$TMP/trim.sh" 0 1000 "$d" >/dev/null
+check_eq_d "recent files stay even when over the limit" "$(left "$d")" "./n1 ./n2 ./n3 "
+d="$TMP/c2b"; for i in 1 2 3; do mkfile "$d" "n$i" 1; done; mkfile "$d" edge 1; touch -d "114 minutes ago" "$d/edge"
+sh "$TMP/trim.sh" 0 1000 "$d" >/dev/null
+check_eq_d "a file changed 1.9 h ago stays" "$(left "$d")" "./edge ./n1 ./n2 ./n3 "
+
+d="$TMP/c3"; for i in 1 2 3; do mkfile "$d" "f$i" $((20 + i)); done
+sh "$TMP/trim.sh" 0 0 "$d" >/dev/null
+check_eq_d "limit 0 is off: nothing deleted" "$(left "$d")" "./f1 ./f2 ./f3 "
+sh "$TMP/trim.sh" 0 3000 "$d" >/dev/null
+check_eq_d "at the limit: nothing deleted" "$(left "$d")" "./f1 ./f2 ./f3 "
+
+d="$TMP/c4"; mkfile "$d" old 30 3000; mkfile "$d" mid 20 3000; mkfile "$d" new 10 3000
+sh "$TMP/trim.sh" 0 8000 "$d" >/dev/null
+check_eq_d "stops once at the target (6400)" "$(left "$d")" "./mid ./new "
+
+d="$TMP/c5"; out5="$TMP/outside"; mkfile "$out5" big/f 50 5000; mkfile "$d" a 40; mkfile "$d" b 30
+ln -s "$out5" "$d/dirlink"; ln -s "$out5/big/f" "$d/filelink"
+sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "symlink target dir is untouched" "$(left "$out5")" "./big/f "
+check_eq_d "symlinks themselves are kept, real files trimmed" "$(cd "$d" && find . -type l | sort | tr '\n' ' ')" "./dirlink ./filelink "
+check_eq_d "the one real file left is the newest" "$(left "$d")" "./b "
+
+d="$TMP/c6"; mkfile "$d" "x y/f 1" 9; mkfile "$d" "x y/f 2" 8; mkfile "$d" z 7
+sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "names with spaces are handled" "$(left "$d")" "./z "
+d="$TMP/c8"; mkfile "$d" "ab/old" 30; mkfile "$d" "cd/old" 40; mkfile "$d" "ef/new" 0
+sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "size rule keeps every folder" "$(cd "$d" && find . -type d | sort | tr '\n' ' ')" ". ./ab ./cd ./ef "
+sh "$TMP/trim.sh" 60 0 "$d" >/dev/null
+check_eq_d "age rule keeps every folder" "$(cd "$d" && find . -type d | sort | tr '\n' ' ')" ". ./ab ./cd ./ef "
+
+d="$TMP/c9"; mkfile "$d" "-dash name" 30; mkfile "$d" "sp ace/--x" 31; mkfile "$d" "q'uote\\b" 32; mkfile "$d" keep 0
+sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "dashes, spaces, quotes and backslashes are safe" "$(left "$d")" "./keep "
+
+# A file used after the listing must stay: the delete step tests the age again.
+d="$TMP/c10"; mkfile "$d" old 30; mkfile "$d" old2 31; mkfile "$d" new 0
+mkdir -p "$TMP/fbin"
+real_find="$(command -v find)"
+cat > "$TMP/fbin/find" <<SH
+#!/bin/sh
+case "\$*" in *-printf*) out=\$("$real_find" "\$@"); touch "$d/old2"; printf '%s\n' "\$out" ;; *) exec "$real_find" "\$@" ;; esac
+SH
+chmod +x "$TMP/fbin/find"
+PATH="$TMP/fbin:$PATH" sh "$TMP/trim.sh" 0 1500 "$d" >/dev/null
+check_eq_d "a file used after the listing stays" "$(left "$d")" "./new ./old2 "
+
+d="$TMP/c7"; mkfile "$d" old 30; mkfile "$d" new 0; mkfile "$d" older 40
+sh "$TMP/trim.sh" 60 0 "$d" >/dev/null
+check_eq_d "age rule still works alone (60 min)" "$(left "$d")" "./new "
 
 echo ""
 echo "== failures =="
