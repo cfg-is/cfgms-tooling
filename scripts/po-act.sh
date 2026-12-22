@@ -17,7 +17,14 @@
 #                                   RUN_ID (at origin commit SHA) whose gaps are all in the epic's
 #                                   scope (newest marker verdict=INCOMPLETE scope=in base=SHA, posted
 #                                   by audit-close's identity; epic_audit.py fix-check); it needs no
-#                                   person's start, once per person's start (ledger in the cache
+#                                   person's start for the first one (a further one since the last
+#                                   person's start needs --diagnosis-file PATH and --change-file PATH
+#                                   (or --diagnosis/--change TEXT), both new: the same limits as
+#                                   --retry diagnosed; none: audit_fix_needs_diagnosis, a repeat:
+#                                   audit_fix_repeated_change | audit_fix_repeated_diagnosis; an earlier
+#                                   run with no recorded text blocks nothing; the texts are recorded in
+#                                   the ledger and in audit-fix.json; they do not reach the owner)
+#                                   (ledger in the cache
 #                                   dir, audit-fix/epic-<N>.jsonl, and audit-fix.json in the audited
 #                                   run's dir, written before the launch; when either cannot be
 #                                   written: audit_fix_record_failed). Refused:
@@ -1867,8 +1874,11 @@ case "$cmd" in
             *) echo "ERROR: dispatch --epic <N> [--item-id ID] [--person-start | --retry flake|diagnosed --diagnosis[-file] ... [--change[-file] ...] [--note-file PATH]]: unknown argument"; exit 2 ;;
           esac
         done
-        if [[ -z "$epic_retry_kind" && -n "${epic_diag_set}${epic_change_set}${epic_diag_file}${epic_change_file}${epic_note}" ]]; then
-          echo "ERROR: --diagnosis, --change, their -file forms and --note-file need --retry"; exit 2
+        if [[ -z "$epic_retry_kind" && -z "$epic_audit_fix" && -n "${epic_diag_set}${epic_change_set}${epic_diag_file}${epic_change_file}${epic_note}" ]]; then
+          echo "ERROR: --diagnosis, --change, their -file forms and --note-file need --retry (or --audit-fix, without --note-file)"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" && -n "$epic_note" ]]; then
+          echo "ERROR: --audit-fix takes no --note-file"; exit 2
         fi
         if [[ -n "$epic_retry_kind" && -n "$epic_person" ]]; then
           echo "ERROR: --person-start and --retry exclude each other"; exit 2
@@ -1880,28 +1890,6 @@ case "$cmd" in
            [[ -z "$epic_audit_fix" && -n "$epic_audit_base" ]]; then
           echo "ERROR: --audit-fix needs --audit-base <40-hex sha>, and --audit-base needs --audit-fix"; exit 2
         fi
-        if [[ -n "$epic_audit_fix" ]]; then
-          epic_fix_rc=0
-          epic_fix_out=$(AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" \
-            CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
-            python3 "$(dirname "$0")/epic_audit.py" \
-            fix-check "$epic" "$epic_audit_fix" "$epic_audit_base" 2>/dev/null) || epic_fix_rc=$?
-          epic_fix_out="${epic_fix_out##*$'\n'}"
-          if [[ "$epic_fix_rc" != 0 || "$epic_fix_out" != "AUDIT_FIX_OK:${epic_label}:${epic_audit_fix}" ]]; then
-            epic_fix_why="${epic_fix_out#AUDIT_FIX_REFUSED:}"
-            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_${epic_fix_why:-check_failed}"
-            exit 3
-          fi
-          # Fail closed: the automatic fix run is recorded (ledger and the
-          # audited run's dir) before it starts; no record, no start. A
-          # deferred launch is tried again for the same audited run, which
-          # fix-check does not count.
-          if ! CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
-               python3 "$(dirname "$0")/epic_audit.py" fix-record "$epic" "$epic_audit_fix" >/dev/null 2>&1; then
-            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_record_failed"
-            exit 3
-          fi
-        fi
         if [[ -n "$epic_diag_set" && -n "$epic_diag_file" ]] || [[ -n "$epic_change_set" && -n "$epic_change_file" ]]; then
           echo "ERROR: give a text or its file, not both"; exit 2
         fi
@@ -1910,21 +1898,46 @@ case "$cmd" in
             printf -v "$epic_v" '%s/%s' "$(pwd)" "${!epic_v}"
           fi
         done
+        # The -file forms: read once (bounded, UTF-8, white space collapsed) by the
+        # reader of --retry; the same text is checked and given on (a retry's
+        # supervisor, or an audit fix's fix-check and fix-record).
+        for epic_f in diagnosis change; do
+          if [[ "$epic_f" == diagnosis ]]; then epic_fp="$epic_diag_file"; else epic_fp="$epic_change_file"; fi
+          [[ -n "$epic_fp" ]] || continue
+          epic_txt_rc=0
+          epic_txt=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" read-text --name "$epic_f" "$epic_fp") || epic_txt_rc=$?
+          if [[ "$epic_txt_rc" != 0 ]]; then
+            echo "DISPATCH_REFUSED:${epic_label}:${epic_txt:-${epic_f}_file_unreadable}"
+            exit 3
+          fi
+          if [[ "$epic_f" == diagnosis ]]; then epic_diag="$epic_txt"; else epic_change="$epic_txt"; fi
+        done
+        if [[ -n "$epic_audit_fix" ]]; then
+          epic_fix_rc=0
+          epic_fix_out=$(AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" \
+            CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+            python3 "$(dirname "$0")/epic_audit.py" \
+            fix-check "$epic" "$epic_audit_fix" "$epic_audit_base" "--diagnosis=${epic_diag}" "--change=${epic_change}" 2>/dev/null) || epic_fix_rc=$?
+          epic_fix_out="${epic_fix_out##*$'\n'}"
+          if [[ "$epic_fix_rc" != 0 || "$epic_fix_out" != "AUDIT_FIX_OK:${epic_label}:${epic_audit_fix}" ]]; then
+            epic_fix_why="${epic_fix_out#AUDIT_FIX_REFUSED:}"
+            [[ "$epic_fix_why" != needs_diagnosis ]] || epic_fix_why+=" (an earlier automatic fix run since the last person's start exists: give --diagnosis-file PATH and --change-file PATH, both new)"
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_${epic_fix_why:-check_failed}"
+            exit 3
+          fi
+          # Fail closed: the automatic fix run is recorded (ledger and the
+          # audited run's dir) before it starts; no record, no start. A
+          # deferred launch is tried again for the same audited run, which
+          # fix-check does not count.
+          if ! CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+               python3 "$(dirname "$0")/epic_audit.py" fix-record "$epic" "$epic_audit_fix" \
+                 "--diagnosis=${epic_diag}" "--change=${epic_change}" >/dev/null 2>&1; then
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_record_failed"
+            exit 3
+          fi
+        fi
         epic_retry=()
         if [[ -n "$epic_retry_kind" ]]; then
-          # The -file forms: read once (bounded, UTF-8, white space collapsed);
-          # the same text is checked and given to the supervisor.
-          for epic_f in diagnosis change; do
-            if [[ "$epic_f" == diagnosis ]]; then epic_fp="$epic_diag_file"; else epic_fp="$epic_change_file"; fi
-            [[ -n "$epic_fp" ]] || continue
-            epic_txt_rc=0
-            epic_txt=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" read-text --name "$epic_f" "$epic_fp") || epic_txt_rc=$?
-            if [[ "$epic_txt_rc" != 0 ]]; then
-              echo "DISPATCH_REFUSED:${epic_label}:${epic_txt:-${epic_f}_file_unreadable}"
-              exit 3
-            fi
-            if [[ "$epic_f" == diagnosis ]]; then epic_diag="$epic_txt"; else epic_change="$epic_txt"; fi
-          done
           # Per host: a lease of this epic held by another host (expired or not)
           # was taken after this host's FAILED run (this host's run took the lease
           # and released it at its end), so the history here is not the newest.

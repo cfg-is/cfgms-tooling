@@ -501,13 +501,85 @@ class EpicAudit(ac.AuditClose):
         self.world(comments={"7": [self.in_scope()]})
         self.assertEqual(self.ea("fix-record", "7", PREV), ["AUDIT_LEDGER:7:fix:%s" % PREV])
         self.assertTrue((self.runs / PREV / "audit-fix.json").is_file())
-        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:audit_fix_used"])
+        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:needs_diagnosis"])
         # the run record counts without the ledger (the larger count wins)
         (self.ledger / "epic-7.jsonl").unlink()
-        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:audit_fix_used"])
+        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:needs_diagnosis"])
         time.sleep(0.01)
         self.assertEqual(self.ea("person-record", "7"), ["AUDIT_LEDGER:7:person:-"])
         self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    DIAG1 = "The first fix run left out the web filter that criterion two names."
+    CHANGE1 = "The slice plan now adds the filter in web and its CLI flag."
+    DIAG2 = "The second run found the filter but its tests never ran in CI."
+    CHANGE2 = "The filter tests now sit in the unit test tier that CI runs."
+
+    def fix_with(self, diag, change, run=RUN, expect_rc=0):
+        return self.ea("fix-check", "7", run, self.base, "--diagnosis=" + diag, "--change=" + change,
+                       expect_rc=expect_rc)
+
+    def one_earlier_fix(self, diag="", change=""):
+        ac.write_run(self.runs, PREV, 7, ac.REPORT, age=90000)
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": [self.in_scope()]})
+        args = ["fix-record", "7", PREV]
+        if diag:
+            args += ["--diagnosis=" + diag, "--change=" + change]
+        self.assertEqual(self.ea(*args), ["AUDIT_LEDGER:7:fix:%s" % PREV])
+
+    def test_a_further_fix_run_needs_a_new_diagnosis_and_a_new_change(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        for diag, change, want in (
+                ("", "", "needs_diagnosis"),
+                (self.DIAG2, "", "needs_diagnosis"),
+                ("", self.CHANGE2, "needs_diagnosis"),
+                ("too short", self.CHANGE2, "diagnosis_too_short"),
+                (self.DIAG2, "x y", "change_too_short"),
+                (self.DIAG2, self.CHANGE1.upper() + "!!", "repeated_change"),
+                (self.DIAG1.lower() + " ", self.CHANGE2, "repeated_diagnosis")):
+            self.assertEqual(self.fix_with(diag, change, expect_rc=3), ["AUDIT_FIX_REFUSED:" + want],
+                             (diag, change))
+        self.assertEqual(self.fix_with(self.DIAG2, self.CHANGE2), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_the_texts_are_recorded_in_the_ledger_and_in_the_run_dir(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        rec = json.loads((self.runs / PREV / "audit-fix.json").read_text())
+        self.assertEqual((rec["diagnosis"], rec["change"]), (self.DIAG1, self.CHANGE1))
+        row = json.loads((self.ledger / "epic-7.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((row["diagnosis"], row["change"]), (self.DIAG1, self.CHANGE1))
+        # a repeat is found from the run record alone, and from the ledger alone
+        (self.ledger / "epic-7.jsonl").unlink()
+        self.assertEqual(self.fix_with(self.DIAG2, self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:repeated_change"])
+        (self.runs / PREV / "audit-fix.json").unlink()
+        self.assertEqual(self.ea("fix-record", "7", PREV, "--diagnosis=" + self.DIAG1,
+                                 "--change=" + self.CHANGE1), ["AUDIT_LEDGER:7:fix:%s" % PREV])
+        (self.runs / PREV / "audit-fix.json").unlink()
+        self.assertEqual(self.fix_with(self.DIAG2, self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:repeated_change"])
+
+    def test_an_earlier_fix_run_with_no_text_blocks_nothing_and_crashes_nothing(self):
+        self.one_earlier_fix()            # an old line: no diagnosis, no change
+        with open(str(self.ledger / "epic-7.jsonl"), "a") as fh:
+            fh.write('{"kind": "fix", "run": "old-run", "at": %s, "diagnosis": 5, "change": null}\n'
+                     % time.time())
+            fh.write("not json\n")
+        self.assertEqual(self.fix_with(self.DIAG1, self.CHANGE1), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:needs_diagnosis"])
+
+    def test_a_person_start_clears_the_earlier_texts(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        time.sleep(0.01)
+        self.assertEqual(self.ea("person-record", "7"), ["AUDIT_LEDGER:7:person:-"])
+        self.assertEqual(self.fix_with(self.DIAG1, self.CHANGE1), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+        self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_the_first_fix_run_needs_no_text_but_a_given_text_must_be_valid(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": [self.in_scope()]})
+        self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+        self.assertEqual(self.fix_with("short", self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:diagnosis_too_short"])
 
     def test_a_record_for_the_checked_run_does_not_count(self):
         # a deferred launch is tried again for the same audited run

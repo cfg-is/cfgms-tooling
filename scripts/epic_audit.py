@@ -8,8 +8,8 @@ its fix run (canon decisions/2026-12-20-pipeline-speed-plan.md, item 2).
   po-act.sh audit-diff <sha>
       epic_audit.py diff <sha> --repo-dir <dir>
   po-act.sh dispatch --epic <N> --audit-fix <run id> --audit-base <sha>
-      epic_audit.py fix-check <N> <run id> <sha>
-      epic_audit.py fix-record <N> <run id>      (after the run started)
+      epic_audit.py fix-check <N> <run id> <sha> [--diagnosis=<text> --change=<text>]
+      epic_audit.py fix-record <N> <run id> [--diagnosis=<text> --change=<text>]   (before the launch)
   po-act.sh dispatch --epic <N> --person-start
       epic_audit.py person-record <N>            (after the run started)
 
@@ -56,23 +56,34 @@ diff: the files changed from <sha> to origin/main, one per line, then
 AUDIT_DIFF:<count>. Only a 40-hex sha that is a commit and an ancestor of
 origin/main; git runs with fixed arguments. AUDIT_DIFF_REFUSED:<why> (exit 3).
 
-fix-check: OK only when every one holds: the epic is open; no run of it is
+fix-check <N> <run id> <sha> [--diagnosis=<text> --change=<text>]: OK only when every one holds: the epic is open; no run of it is
 unfinished; no unexpired `epic-<N>` lease; the last owner run on this host
 is <run id> and ended REPORT; the newest counted marker for that run is
-verdict=INCOMPLETE scope=in base=<sha>; and no automatic fix run was started
-since the last person's start (one fix run per person's start). A person's
-start: a run with run.json person_start, or a `person-record` entry.
+verdict=INCOMPLETE scope=in base=<sha>; and, for a further fix run, a new
+diagnosis and a new change (below). A person's start: a run with run.json
+person_start, or a `person-record` entry. The first automatic fix run since
+a person's start needs no text. Each further one (an earlier fix run since
+the last person's start, in the ledger or in an audit-fix.json) needs both
+texts (the files of `dispatch --diagnosis-file/--change-file`, read by
+`retry_rule.py read-text`, checked by retry_rule.text_problem: 20 to 2000
+characters, 3 words) and refuses when either repeats the text of an earlier
+fix run since then (retry_rule.normalise: case, white space and punctuation
+make no difference). An earlier run with no recorded text (a ledger line from
+before this rule) blocks nothing.
   AUDIT_FIX_OK:epic-<N>:<run id>                  exit 0
   AUDIT_FIX_REFUSED:<reason>                      exit 3
 reasons: epic_closed, run_live:<run>:<status>, lease_held:<holder>,
 lease_unknown, no_ended_run, not_last_run:<run>, last_run_not_report:<state>,
 not_audited, audited_as:<verdict>, not_in_scope, base_mismatch,
-audit_fix_used, comments_unreadable, issue_unreadable, poster_unknown,
+needs_diagnosis, repeated_change, repeated_diagnosis, <name>_too_short |
+<name>_too_long | <name>_too_few_words | <name>_has_control_characters |
+<name>_missing (name: diagnosis or change; also for the first run, when a text is given
+and is not valid), comments_unreadable, issue_unreadable, poster_unknown,
 ledger_unreadable. Usage: AUDIT_FIX_REFUSED:usage (exit 2).
 
 The ledger: <AUDIT_FIX_DIR>/epic-<N>.jsonl, one JSON line per fix or person
-start ({kind, run, at}); AUDIT_FIX_DIR is set by po-act.sh (its cache dir).
-fix-record also writes `audit-fix.json` into the audited run's dir; fix-check
+start ({kind, run, at}, and {diagnosis, change} of a fix run that gave them); AUDIT_FIX_DIR is set by po-act.sh (its cache dir).
+fix-record also writes `audit-fix.json` ({run, epic, at, diagnosis, change}) into the audited run's dir; fix-check
 counts the automatic fix runs since the last person's start in both and the
 larger count wins. fix-record runs before the launch and fails closed: when
 either record cannot be written the fix run does not start. A record for
@@ -107,6 +118,7 @@ sys.path.insert(0, str(HERE / "fsm"))
 
 import audit_close  # noqa: E402
 import runindex  # noqa: E402
+import retry_rule  # noqa: E402
 import safefs  # noqa: E402
 
 FULL_MARKER_RE = re.compile(
@@ -515,7 +527,7 @@ def ledger(n):
 AUDIT_FIX_FILE = "audit-fix.json"
 
 
-def ledger_add(n, kind, run):
+def ledger_add(n, kind, run, diagnosis="", change=""):
     """Append to the ledger; for a fix, also write audit-fix.json into the
     audited run's dir. Fails closed: exit 1 when either cannot be written."""
     p = ledger_path(n)
@@ -529,8 +541,8 @@ def ledger_add(n, kind, run):
             print("AUDIT_LEDGER_FAILED:%d:no_run" % n)
             return EXIT_FAILED
         try:
-            safefs.write_file(row["path"], AUDIT_FIX_FILE,
-                              json.dumps({"run": run, "epic": n, "at": at}) + "\n")
+            safefs.write_file(row["path"], AUDIT_FIX_FILE, json.dumps(
+                {"run": run, "epic": n, "at": at, "diagnosis": diagnosis, "change": change}) + "\n")
         except (OSError, ValueError):
             print("AUDIT_LEDGER_FAILED:%d:run_record" % n)
             return EXIT_FAILED
@@ -538,7 +550,10 @@ def ledger_add(n, kind, run):
         p.parent.mkdir(parents=True, exist_ok=True)
         fd = os.open(str(p), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "a") as fh:
-            fh.write(json.dumps({"kind": kind, "run": run, "at": at}) + "\n")
+            entry = {"kind": kind, "run": run, "at": at}
+            if kind == "fix":
+                entry.update(diagnosis=diagnosis, change=change)
+            fh.write(json.dumps(entry) + "\n")
     except OSError:
         print("AUDIT_LEDGER_FAILED:%d:ledger" % n)
         return EXIT_FAILED
@@ -558,24 +573,47 @@ def run_fix_records(runs):
         except ValueError:
             data = None
         if isinstance(data, dict) and data.get("run") == r.get("run_id"):
-            out.append({"run": data["run"], "at": data.get("at")})
+            out.append({"run": data["run"], "at": data.get("at"),
+                        "diagnosis": data.get("diagnosis"), "change": data.get("change")})
     return out
 
 
-def fix_used(runs, entries, current):
-    """True when an automatic fix run was started after the last person's
-    start (a person_start run, or a person entry): the larger of the counts
-    in the ledger and in the run dirs. A record for `current` (the audited
-    run being checked) does not count."""
+def fix_prior(runs, entries, current):
+    """[{run, diagnosis, change}] of the automatic fix runs started after the
+    last person's start (a person_start run, or a person entry): the ledger
+    and the audit-fix.json files joined by run id. A record for `current` (the
+    audited run being checked) does not count. A text is "" when none was
+    recorded (an old line)."""
     person = [float(r.get("created") or 0) for r in runs if r.get("person_start")]
     person += [float(e.get("at") or 0) for e in entries if e.get("kind") == "person"]
     last_person = max(person) if person else 0.0
+    found = {}
+    for e in [e for e in entries if e.get("kind") == "fix"] + run_fix_records(runs):
+        if e.get("run") == current or float(e.get("at") or 0) <= last_person:
+            continue
+        row = found.setdefault(e.get("run"), {"run": e.get("run"), "diagnosis": "", "change": ""})
+        for k in ("diagnosis", "change"):
+            if isinstance(e.get(k), str) and e[k] and not row[k]:
+                row[k] = e[k]
+    return list(found.values())
 
-    def count(recs):
-        return len({e.get("run") for e in recs if e.get("run") != current
-                    and float(e.get("at") or 0) > last_person})
-    ledger_count = count([e for e in entries if e.get("kind") == "fix"])
-    return max(ledger_count, count(run_fix_records(runs))) >= 1
+
+def fix_text_refusal(prior, diagnosis, change):
+    """The refusal reason for the texts of a fix run, or None."""
+    given = bool(retry_rule.clean_text(diagnosis) or retry_rule.clean_text(change))
+    if prior and not (retry_rule.clean_text(diagnosis) and retry_rule.clean_text(change)):
+        return "needs_diagnosis"
+    if not given:
+        return None
+    for name, text in (("diagnosis", diagnosis), ("change", change)):
+        why = retry_rule.text_problem(name, text)
+        if why:
+            return why
+    for name, text in (("change", change), ("diagnosis", diagnosis)):
+        new = retry_rule.normalise(text)
+        if any(p[name] and retry_rule.normalise(p[name]) == new for p in prior):
+            return "repeated_" + name
+    return None
 
 
 # --- fix-check -------------------------------------------------------------------
@@ -585,7 +623,22 @@ def refused(reason):
     return EXIT_REFUSED
 
 
+def fix_texts(argv):
+    """(diagnosis, change, rest) from `--diagnosis=<text>` and `--change=<text>`
+    arguments (po-act.sh read them with retry_rule.py read-text), or None."""
+    texts, rest = {}, []
+    for a in argv:
+        for name in ("diagnosis", "change"):
+            if a.startswith("--%s=" % name) and name not in texts:
+                texts[name] = retry_rule.clean_text(a.split("=", 1)[1])
+                break
+        else:
+            rest.append(a)
+    return texts.get("diagnosis", ""), texts.get("change", ""), rest
+
+
 def cmd_fix_check(argv):
+    diagnosis, change, argv = fix_texts(argv)
     if (len(argv) != 3 or not NUM_RE.fullmatch(argv[0])
             or not audit_close.RUN_ID_RE.match(argv[1]) or not SHA_RE.match(argv[2])):
         print("AUDIT_FIX_REFUSED:usage")
@@ -616,8 +669,9 @@ def cmd_fix_check(argv):
     entries = ledger(n)
     if entries is None:
         return refused("ledger_unreadable")
-    if fix_used(runs, entries, run_id):
-        return refused("audit_fix_used")
+    why = fix_text_refusal(fix_prior(runs, entries, run_id), diagnosis, change)
+    if why:
+        return refused(why)
     try:
         login = poster_login()
     except audit_close.StepFailed:
@@ -654,9 +708,10 @@ def main(argv):
         return cmd_diff(rest)
     if cmd == "fix-check":
         return cmd_fix_check(rest)
-    if cmd == "fix-record" and len(rest) == 2 and NUM_RE.fullmatch(rest[0]) \
-            and audit_close.RUN_ID_RE.match(rest[1]):
-        return ledger_add(int(rest[0]), "fix", rest[1])
+    if cmd == "fix-record":
+        diagnosis, change, rest = fix_texts(rest)
+        if len(rest) == 2 and NUM_RE.fullmatch(rest[0]) and audit_close.RUN_ID_RE.match(rest[1]):
+            return ledger_add(int(rest[0]), "fix", rest[1], diagnosis, change)
     if cmd == "person-record" and len(rest) == 1 and NUM_RE.fullmatch(rest[0]):
         return ledger_add(int(rest[0]), "person", "")
     print("EPIC_AUDIT_REFUSED:usage")
