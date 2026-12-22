@@ -436,9 +436,9 @@ audit_history() {
   fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
   if [[ -n "${1:-}" ]]; then plant_run "$1" 555 100 report; fi
 }
-audit_fix() {  # audit_fix <run> [base]
+audit_fix() {  # audit_fix <run> [base] [more dispatch arguments]
   t9_rc=0
-  t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix "$1" --audit-base "${2:-$AB}") || t9_rc=$?
+  t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix "$1" --audit-base "${2:-$AB}" "${@:3}") || t9_rc=$?
 }
 rm -rf "${SANDBOX}/po-cache/audit-fix"
 audit_history; audit_marker in
@@ -455,14 +455,28 @@ check_contains "T9a: the fix run is in the audited run's dir" "$(cat "${SANDBOX}
 audit_history epic-555-c; audit_marker in orc-bot epic-555-c
 audit_fix epic-555-c
 check_eq "T9a: a second --audit-fix exits 3" "$t9_rc" "3"
-check_contains "T9a: refused audit_fix_audit_fix_used" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_audit_fix_used"
+check_contains "T9a: refused audit_fix_needs_diagnosis" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_needs_diagnosis"
 check_eq "T9a: second fix: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 # ... and by the run record alone, with the ledger gone
 audit_history epic-555-c; audit_marker in orc-bot epic-555-c
 printf '{"run": "epic-555-b", "epic": 555, "at": %s}\n' "$(date +%s)" > "${SANDBOX}/runs/epic-555-b/audit-fix.json"
 rm -rf "${SANDBOX}/po-cache/audit-fix"
 audit_fix epic-555-c
-check_contains "T9a: the run record counts without the ledger" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_audit_fix_used"
+check_contains "T9a: the run record counts without the ledger" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_needs_diagnosis"
+# a further fix run with a new diagnosis and a new change goes (the old record has no text: it blocks nothing)
+printf 'The first fix run did not add the web filter that criterion two names.\n' > "${SANDBOX}/diag1.txt"
+printf 'The slice plan now adds the filter in web/ and its CLI flag.\n' > "${SANDBOX}/change1.txt"
+audit_fix epic-555-c "$AB" --diagnosis-file "${SANDBOX}/diag1.txt" --change-file "${SANDBOX}/change1.txt"
+check_eq "T9a: a further fix run with a diagnosis and a change exits 0" "$t9_rc" "0"
+check_contains "T9a: the texts are in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"change": "The slice plan now adds the filter in web/ and its CLI flag."'
+check_contains "T9a: the texts are in the run record" "$(cat "${SANDBOX}/runs/epic-555-c/audit-fix.json")" '"diagnosis": "The first fix run did not add'
+# a third one that repeats the change is refused
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+printf 'The first run left the filter out, a different reading of the same gap.\n' > "${SANDBOX}/diag2.txt"
+audit_history epic-555-d; audit_marker in orc-bot epic-555-d
+audit_fix epic-555-d "$AB" --diagnosis-file "${SANDBOX}/diag2.txt" --change-file "${SANDBOX}/change1.txt"
+check_contains "T9a: the same change is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_repeated_change"
+check_eq "T9a: the repeated change: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 # the founder's start resets it
 audit_history
 t9_rc=0
