@@ -170,6 +170,23 @@ token.
 - **Turn timeout** **[P]**: the agent session limit (180 min) per turn, as a
   recorded, changeable default. Whether it fits an owner turn is not
   measured **[T]**.
+- **Warm calls** (founder decision 2026-12-21, `warm.py`). No fresh starts:
+  the owner keeps its session. While the run waits, a keep-alive
+  (`fsm-owner-turn.sh keepalive`) resumes the session about 50 min after
+  its last request, with the turn's flags, `--no-session-persistence` and a
+  hook that stops every tool. It reads the cached prefix, so the cache lives
+  another hour, and the transcript stays as it was. At most 12 per wait,
+  only for a context of 30k or more; one that misses the cache ends them
+  for that wait. The session flags of a turn and of a warm call come from
+  one builder (`fot_session_flags`). Before the event turn after a merge,
+  when the context is over 150k, the cache is warm and every submitted slice
+  has ended, `fsm-owner-turn.sh compact` runs `/compact` with fixed
+  instructions and the same hook; a failed or unfinished compact puts the
+  transcript back. Neither is a turn: no round, no state, run under the
+  turn lock, and a turn waits at most about a minute for a running
+  keep-alive. A failure is logged and skipped. Each call is an
+  `owner_warm` record and a log line with its tokens.
+  `CFGMS_FSM_OWNER_KEEPALIVE=0` / `CFGMS_FSM_OWNER_COMPACT=0` turn them off.
 
 ## 3. Submit
 

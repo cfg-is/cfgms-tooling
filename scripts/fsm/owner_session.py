@@ -370,5 +370,57 @@ def run_turn(docker, name, turn, timeout_min, env_extra=None):
                                      output.splitlines()[-agent_session.LOG_TAIL_LINES:])}
 
 
+#: Warm calls of fsm-owner-turn.sh (warm.py): the word is the only argument.
+KEEPALIVE = "keepalive"
+COMPACT = "compact"
+#: Each is stopped by the script at its own limit (FOT_KEEPALIVE_LIMIT_MIN,
+#: FOT_COMPACT_LIMIT_MIN); the supervisor waits this long for the `exec`.
+WARM_EXEC_SECS = {KEEPALIVE: 1 * 60 + EXEC_GRACE_SECS, COMPACT: 5 * 60 + EXEC_GRACE_SECS}
+WARM_NO_SESSION = 66
+_WARM_NUMBERS = ("exit", "input", "cache_read", "cache_write", "output", "pre_tokens",
+                 "post_tokens", "compact_ms")
+
+
+def parse_warm_line(output):
+    """The numbers of the last `FSM_WARM {...}` line of a warm call: ints
+    under fixed names, and `error`. Anything else in the output is ignored:
+    the container is the owner's, so the line is read as data only."""
+    for ln in reversed((output or "").splitlines()):
+        if not ln.startswith("FSM_WARM "):
+            continue
+        try:
+            d = json.loads(ln[len("FSM_WARM "):][:2000])
+        except ValueError:
+            return {}
+        if not isinstance(d, dict):
+            return {}
+        out = {k: d[k] for k in _WARM_NUMBERS
+               if isinstance(d.get(k), int) and not isinstance(d.get(k), bool) and 0 <= d[k] < 10 ** 9}
+        out["error"] = d.get("error") is not False
+        return out
+    return {}
+
+
+def run_warm(docker, name, kind):
+    """Run one warm call (`keepalive` or `compact`) and wait for it.
+
+    Returns {"ok", "busy", "no_session", "exit_code", "error", "seconds",
+    "usage"}. Never raises: a warm call that fails is logged and skipped.
+    """
+    if kind not in WARM_EXEC_SECS:
+        raise ValueError(f"invalid warm call {kind!r}")
+    started = time.time()
+    error = ""
+    try:
+        code, output = docker.exec(name, [OWNER_TURN, kind], user="agent",
+                                   timeout_secs=WARM_EXEC_SECS[kind])
+    except Exception as exc:
+        code, output, error = None, "", f"exec failed: {type(exc).__name__}"
+    usage = parse_warm_line(output)
+    return {"ok": code == 0 and not usage.get("error", True), "busy": code == TURN_BUSY,
+            "no_session": code == WARM_NO_SESSION, "exit_code": code, "error": error,
+            "seconds": int(time.time() - started), "usage": usage}
+
+
 def stop(docker, name):
     docker.rm_force(name)

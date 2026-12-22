@@ -283,7 +283,7 @@ SH
     assert_contains "$code" 'prompt+=$'"'"'\n\n'"'"'"${FOT_TURN_END_RULE}"' "the first prompt ends with the owner's turn-end rule"
     assert_not_contains "$code" 'AC_HEADLESS_NO_BG_WAIT_RULE' "the one-shot rule does not reach the owner"
     assert_not_contains "$code" 'CEILING_MS=0' "no ceiling of 0 in the turn script"
-    assert_contains "$code" 'fot_run_claude "$timeout_min" --dangerously-skip-permissions' "the turn starts the session through fot_run_claude"
+    assert_contains "$code" 'fot_run_claude "$timeout_min" "${FOT_FLAGS[@]}" -p "$prompt"' "the turn starts the session through fot_run_claude"
     assert_equals "$(grep -c 'claude "\$@"' <<< "$code")$(grep -cE '^[[:space:]]*(timeout|claude)[[:space:]]' <<< "$code")" "11" \
         "fot_run_claude is the only place claude is started (its one timeout line; no other timeout or claude line)"
     out=$( source_turn; printf '%s' "$FOT_TURN_END_RULE" | tr '\n' ' ' | tr -s ' ' )
@@ -291,6 +291,144 @@ SH
     assert_contains "$out" "Let every helper finish before you end your turn" "the rule says to let helpers finish"
     assert_contains "$out" "in this same session" "the rule says the next turn continues the session"
     assert_not_contains "$out" "never woken up again" "the rule does not say the owner is never woken"
+}
+
+# A stand-in `claude` for the warm calls: it records its arguments, and acts
+# on the transcript as $FOT_TEST_MODE says: `ok` (a keep-alive: prints a
+# result), `compact` (appends a compact boundary), `compact_fail` (changes the
+# transcript, exits 1), `compact_silent` (changes the transcript, exits 0, no
+# boundary).
+warm_claude() {
+    local bin="$WORK/warmbin"
+    mkdir -p "$bin"
+    cat > "$bin/claude" <<'SH'
+#!/usr/bin/env bash
+printf '%s\n' "$*" > "$FOT_TEST_RECORD"
+case "$FOT_TEST_MODE" in
+    ok) echo '{"type":"result","is_error":false,"result":"OK ignore this text","usage":{"input_tokens":2,"cache_read_input_tokens":77105,"cache_creation_input_tokens":208,"output_tokens":4}}' ;;
+    compact) echo '{"type":"system","subtype":"compact_boundary","compactMetadata":{"trigger":"manual","preTokens":210000,"postTokens":4100,"durationMs":15000}}' >> "$FOT_TEST_TX"
+             echo '{"type":"result","is_error":false,"result":"","usage":{"input_tokens":0}}' ;;
+    compact_fail) echo 'half a line' >> "$FOT_TEST_TX"; exit 1 ;;
+    compact_silent) echo 'half a line' >> "$FOT_TEST_TX"
+                    echo '{"type":"result","is_error":false,"result":""}' ;;
+esac
+SH
+    chmod +x "$bin/claude"
+    echo "$bin"
+}
+
+RESUME_ARGS=(--dangerously-skip-permissions --model fable --effort high --agents /fsm/context/agents.json --agent owner --resume "$SID")
+
+test_keepalive_resumes_with_the_turn_flags_and_keeps_the_transcript() {
+    local bin rec="$WORK/ka-args" out
+    bin=$(warm_claude)
+    out=$( source_turn
+           PATH="$bin:$PATH" FOT_TEST_RECORD="$rec" FOT_TEST_MODE=ok fot_keepalive "${RESUME_ARGS[@]}"
+           echo "rc=$?" )
+    assert_contains "$out" "rc=0" "a keep-alive that got its answer succeeds"
+    assert_contains "$(cat "$rec")" "${RESUME_ARGS[*]} --no-session-persistence --output-format json --settings" \
+        "the flags of a real resume come first, unchanged; the transcript is not written"
+    assert_contains "$(cat "$rec")" '"PreToolUse":[{"matcher":"*"' "every tool call is stopped by a hook"
+    assert_contains "$(cat "$rec")" "-p Reply with OK. Use no tools." "the fixed keep-alive prompt"
+    assert_contains "$out" 'FSM_WARM {"cache_read": 77105, "cache_write": 208, "error": false, "exit": 0, "input": 2, "kind": "keepalive", "output": 4}' \
+        "one line of numbers"
+    assert_not_contains "$out" "ignore this text" "the reply text is not printed"
+    out=$( source_turn
+           PATH="$bin:$PATH" FOT_TEST_RECORD="$rec" FOT_TEST_MODE=none fot_keepalive "${RESUME_ARGS[@]}"
+           echo "rc=$?" )
+    assert_contains "$out" "rc=1" "a keep-alive with no result is a failure"
+    assert_contains "$out" '"error": true' "and says so"
+}
+
+test_compact_keeps_or_restores_the_transcript() {
+    local bin rec="$WORK/c-args" tx="$WORK/tx.jsonl" before out
+    bin=$(warm_claude)
+    printf '%s\n' '{"type":"user"}' '{"type":"assistant"}' > "$tx"
+    before=$(sha256sum < "$tx")
+    for mode in compact_fail compact_silent; do
+        out=$( source_turn
+               PATH="$bin:$PATH" FOT_TEST_RECORD="$rec" FOT_TEST_MODE=$mode FOT_TEST_TX="$tx" \
+                   fot_compact "$tx" "${RESUME_ARGS[@]}"
+               echo "rc=$?" )
+        assert_contains "$out" "rc=1" "$mode: the compact failed"
+        assert_equals "$(sha256sum < "$tx")" "$before" "$mode: the transcript is as it was before"
+        [[ ! -e "$tx.pre-compact" ]] && echo "    ✓ $mode: no copy is left" || _fail "$mode: the copy is left"
+    done
+    out=$( source_turn
+           PATH="$bin:$PATH" FOT_TEST_RECORD="$rec" FOT_TEST_MODE=compact FOT_TEST_TX="$tx" \
+               fot_compact "$tx" "${RESUME_ARGS[@]}"
+           echo "rc=$?" )
+    assert_contains "$out" "rc=0" "a compact that wrote its boundary succeeds"
+    assert_contains "$(cat "$rec")" "${RESUME_ARGS[*]} --output-format json --settings" \
+        "the flags of a real resume, the transcript kept"
+    assert_contains "$(cat "$rec")" '"PreToolUse":[{"matcher":"*"' "the compact's tool calls are stopped too"
+    assert_contains "$(cat "$rec")" "-p /compact A slice has merged." "the fixed instructions"
+    assert_not_contains "$(cat "$rec")" "--no-session-persistence" "the compact changes the session itself"
+    assert_contains "$out" '"post_tokens": 4100' "the size after the compact is reported"
+    assert_contains "$out" '"pre_tokens": 210000' "the size before the compact is reported"
+    assert_contains "$(tail -1 "$tx")" "compact_boundary" "the compacted transcript stays"
+    [[ ! -e "$tx.pre-compact" ]] && echo "    ✓ no copy is left" || _fail "the copy is left"
+}
+
+test_warm_words_and_lock() {
+    local code
+    code=$(grep -v '^[[:space:]]*#' "$OWNER_TURN")
+    assert_contains "$code" 'if [[ "$turn" == keepalive || "$turn" == compact ]]; then' "only the two warm words are taken"
+    assert_contains "$code" 'if [[ -z "$warm" ]] && ! text=$(fot_turn_text' "a warm call reads no turn file"
+    # the lock is taken before the warm call branch: one call on the session at a time
+    local lock_line warm_line
+    lock_line=$(grep -n 'if ! flock -n 9; then' "$OWNER_TURN" | cut -d: -f1)
+    warm_line=$(grep -n 'fot_keepalive "${FOT_FLAGS\[@\]}"' "$OWNER_TURN" | cut -d: -f1)
+    if [[ -n "$lock_line" && -n "$warm_line" ]] && (( lock_line < warm_line )); then
+        echo "    ✓ the warm call runs under the turn lock"
+    else
+        _fail "the warm call must run under the turn lock"
+    fi
+    local restore_line
+    restore_line=$(grep -n '^fot_restore_compact "$tx"' "$OWNER_TURN" | cut -d: -f1)
+    if [[ -n "$restore_line" ]] && (( lock_line < restore_line && restore_line < warm_line )); then
+        echo "    ✓ an unfinished compact is undone under the lock, before any call"
+    else
+        _fail "fot_restore_compact must run under the lock, before any call"
+    fi
+}
+
+test_one_flag_builder() {
+    # A flag on a turn that a keep-alive lacks changes the request prefix:
+    # every keep-alive would then write the whole context. Both are built by
+    # fot_session_flags, and no call adds a session flag of its own.
+    local code out
+    code=$(grep -v '^[[:space:]]*#' "$OWNER_TURN")
+    assert_equals "$(grep -c -- '--dangerously-skip-permissions' <<< "$code")" "1" \
+        "the session flags are written in one place"
+    assert_contains "$code" 'fot_session_flags "$model" "${effort_args[@]}" "${agent_args[@]}" "${session_args[@]}"' \
+        "turn and warm call get the same flags"
+    assert_equals "$(grep -c 'fot_run_claude "' <<< "$code")" "3" "three calls: the turn, the keep-alive, the compact"
+    assert_contains "$code" 'fot_run_claude "$timeout_min" "${FOT_FLAGS[@]}" -p "$prompt" || rc=$?' "the turn adds no flag"
+    assert_contains "$code" 'fot_keepalive "${FOT_FLAGS[@]}" || exit 1' "the keep-alive gets the turn's flags"
+    assert_contains "$code" 'fot_compact "$tx" "${FOT_FLAGS[@]}" || exit 1' "the compact gets the turn's flags"
+    assert_contains "$code" 'out=$(fot_run_claude "$FOT_KEEPALIVE_LIMIT_MIN" "$@" --no-session-persistence \' \
+        "the keep-alive adds only options that do not change the request prefix (1)"
+    assert_contains "$code" '        --output-format json --settings "$FOT_WARM_SETTINGS" -p "$FOT_KEEPALIVE_PROMPT") || rc=$?' \
+        "the keep-alive adds only options that do not change the request prefix (2)"
+    assert_contains "$code" 'out=$(fot_run_claude "$FOT_COMPACT_LIMIT_MIN" "$@" --output-format json \' \
+        "the compact adds only options that do not change the request prefix (1)"
+    assert_contains "$code" '        --settings "$FOT_WARM_SETTINGS" -p "$FOT_COMPACT_PROMPT") || rc=$?' \
+        "the compact adds only options that do not change the request prefix (2)"
+    out=$( source_turn; fot_session_flags fable --effort high --resume "$SID"; printf '%s ' "${FOT_FLAGS[@]}" )
+    assert_equals "$out" "--dangerously-skip-permissions --model fable --effort high --resume $SID " "the flags in order"
+}
+
+test_unfinished_compact_is_undone() {
+    local tx="$WORK/u.jsonl" out
+    printf 'compacted half\n' > "$tx"
+    printf 'before\n' > "$tx.pre-compact"
+    out=$( source_turn; fot_restore_compact "$tx" 2>&1 )
+    assert_equals "$(cat "$tx")" "before" "the transcript from before the compact is back"
+    [[ ! -e "$tx.pre-compact" ]] && echo "    ✓ the copy is gone" || _fail "the copy is left"
+    assert_contains "$out" "was undone" "and it says so"
+    out=$( source_turn; fot_restore_compact "$tx" 2>&1 )
+    assert_equals "$(cat "$tx")$out" "before" "no copy: nothing changes"
 }
 
 run_test "A1 — owner.json is read" test_owner_file_is_read
@@ -303,6 +441,11 @@ run_test "B4 — exit code of a turn" test_exit_code
 run_test "C1 — epic prompt content" test_epic_prompt_content
 run_test "C2 — scripts: wait, lock, limit, harness agent" test_scripts_wait_and_run_as_designed
 run_test "D1 — the turn ends when the owner ends it (Issue #183)" test_turn_ends_when_the_owner_ends_it
+run_test "E1 — keep-alive: the turn flags, no transcript write" test_keepalive_resumes_with_the_turn_flags_and_keeps_the_transcript
+run_test "E2 — compact: kept on success, restored on failure" test_compact_keeps_or_restores_the_transcript
+run_test "E3 — warm calls: two words, under the turn lock" test_warm_words_and_lock
+run_test "E4 — one builder for the session flags" test_one_flag_builder
+run_test "E5 — an unfinished compact is undone" test_unfinished_compact_is_undone
 
 echo ""
 echo "============================================================"
