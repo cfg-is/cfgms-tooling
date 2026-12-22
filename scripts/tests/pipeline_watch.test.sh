@@ -1020,6 +1020,19 @@ check_eq "limit 2: all five are reported over the polls, none twice" \
 check_eq "limit 2: five events in all" \
   "$(printf '%s\n%s\n%s\n%s\n' "${out}" "${out2}" "${out3}" "${out4}" | grep -c handoff_new)" "5"
 
+# the default limit of 20 events per kind in one poll: the rest follows, none twice, none lost
+rm -f "${HELD}"/* "${DEC}"/* "${HAND}"/*
+bash "${WATCH}" reset >/dev/null
+for i in $(seq -w 1 25); do held_file "2026-12-20-100-lim${i}.md" 100 held; printf 'x\n' > "${HAND}/lim${i}.md"; done
+p1="$(ht2)"; p2="$(ht2)"; p3="$(ht2)"
+check_eq "limit: 20 held events in the first poll" "$(printf '%s\n' "${p1}" | grep -c held_new)" "20"
+check_eq "limit: 20 hand-off events in the first poll" "$(printf '%s\n' "${p1}" | grep -c handoff_new)" "20"
+check_eq "limit: 5 held events in the second poll" "$(printf '%s\n' "${p2}" | grep -c held_new)" "5"
+check_eq "limit: 5 hand-off events in the second poll" "$(printf '%s\n' "${p2}" | grep -c handoff_new)" "5"
+check_eq "limit: nothing in the third poll" "${p3}" ""
+check_eq "limit: 25 different held events in all" "$(printf '%s\n%s\n' "${p1}" "${p2}" | grep held_new | sort | uniq | wc -l | tr -d ' ')" "25"
+check_eq "limit: 25 different hand-off events in all" "$(printf '%s\n%s\n' "${p1}" "${p2}" | grep handoff_new | sort | uniq | wc -l | tr -d ' ')" "25"
+
 # names are data: other characters are cut and the event still names one file
 rm -f "${HELD}"/* "${HAND}"/*
 bash "${WATCH}" reset >/dev/null
