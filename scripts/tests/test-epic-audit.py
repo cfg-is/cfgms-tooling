@@ -233,7 +233,10 @@ class EpicAudit(ac.AuditClose):
 
     # --- the light audit of a one-PR fix issue ---------------------------------------
 
-    def fix_run(self, slices, labels=("bug", "internal"), extra_runs=()):
+    # the labels as file-fix gives them and dispatch leaves them (it adds `epic`)
+    FIX_LABELS = ("bug", "epic", "story", "internal")
+
+    def fix_run(self, slices, labels=FIX_LABELS, extra_runs=(), subs=None):
         shutil.rmtree(self.runs, ignore_errors=True)
         self.runs.mkdir()
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -241,7 +244,8 @@ class EpicAudit(ac.AuditClose):
         for run in extra_runs:
             ac.write_run(self.runs, run, 7, ac.REPORT, age=90000)
             (self.runs / run / "epic-result.json").write_text(json.dumps({"slices": slices}))
-        self.world(issues={"7": {"state": "OPEN", "labels": list(labels)}},
+        self.world(issues={"7": {"state": "OPEN", "labels": list(labels),
+                                 "subs": {"total": 0} if subs is None else subs}},
                    comments={"7": [c(mk(PREV, "INCOMPLETE", " scope=in base=" + self.base, "g"))]})
         self.context()
         return self.lines[0]
@@ -252,20 +256,26 @@ class EpicAudit(ac.AuditClose):
         self.assertTrue(line.endswith(":mode=light:why=-:held=0"), line)
         rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
         self.assertEqual(rec["mode"], "light")
+        # before dispatch adds `epic`
+        line = self.fix_run([{"slice": 1, "state": "MERGED"}], labels=("bug", "story", "internal"))
+        self.assertIn(":mode=light:", line)
 
     def test_the_light_audit_is_for_one_merged_slice_of_a_fix_issue_only(self):
         merged = {"slice": 1, "state": "MERGED"}
         for name, line in (
                 ("two slices", self.fix_run([merged, dict(merged, slice=2)])),
                 ("slice not merged", self.fix_run([{"slice": 1, "state": "CLOSED"}])),
-                ("an epic", self.fix_run([merged], labels=("bug", "epic"))),
-                ("no bug label", self.fix_run([merged], labels=("internal",))),
+                ("an epic", self.fix_run([merged], labels=("epic", "internal"))),
+                ("an epic with the label bug", self.fix_run([merged], labels=("bug", "epic", "internal"))),
+                ("a story", self.fix_run([merged], labels=("epic", "story", "internal"))),
+                ("sub-issues", self.fix_run([merged], subs={"total": 1})),
+                ("sub-issues unknown", self.fix_run([merged], subs={})),
                 ("two runs", self.fix_run([merged], extra_runs=("epic-7-20261130T000000Z-000000",)))):
             self.assertIn(":mode=incremental:", line, name)
         shutil.rmtree(self.runs)
         self.runs.mkdir()
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
-        self.world(issues={"7": {"state": "OPEN", "labels": ["bug"]}})
+        self.world(issues={"7": {"state": "OPEN", "labels": list(self.FIX_LABELS)}})
         self.context()
         self.assertIn(":mode=full:why=no_previous_audit:", self.lines[0])
 
@@ -300,7 +310,8 @@ class EpicAudit(ac.AuditClose):
         self.assertIn("## Open held questions (any one, or unknown, means INCOMPLETE)\n\n"
                       "- held/2026-12-20-7-open.md\n", self.ctx_text())
         self.po("audit-context", "7", extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
-        self.assertTrue(self.lines[0].endswith(":held=unknown"), self.lines)
+        self.assertTrue(self.lines[0].startswith("AUDIT_CONTEXT_NOTE:7:held_unknown:"), self.lines)
+        self.assertTrue(self.lines[-1].endswith(":held=unknown"), self.lines)
         self.assertIn("unknown: no_canon_dir", self.ctx_text())
 
     def test_context_applies_the_body_settle(self):

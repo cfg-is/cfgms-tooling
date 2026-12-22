@@ -529,6 +529,29 @@ def _held_meta(name, path):
     return epics, None
 
 
+FACTS_SUFFIX = "-owner-facts.md"
+
+
+def _facts_note(name, held_dir, held_names):
+    """True for an owner's fact note beside a judge's question: the name form
+    <date>-<epic>-...-owner-facts.md, front matter with no `outcome` and no
+    other epic, that names a question file of the same epic in the folder
+    whose outcome can be read. The note is not a question; the question that
+    it names still counts."""
+    m = HELD_NAME_RE.match(name)
+    if not m or not name.endswith(FACTS_SUFFIX):
+        return False
+    epic = int(m.group(1))
+    fm = _front_matter(_read_text(os.path.join(held_dir, name), HELD_MAX, strict=True))
+    if not fm or "outcome" in fm or fm.get("epic", str(epic)) != str(epic):
+        return False
+    text = "\n".join(fm.values())
+    return any(_held_meta(q, os.path.join(held_dir, q)) in
+               [({epic}, o) for o in ("held", "decided", "sent-back")]
+               for q in held_names
+               if q != name and q.endswith(".md") and _names(text, q))
+
+
 def _names(text, name):
     """True when `name` is a whole token of `text` (not part of a longer name)."""
     return re.search(r"(?<![A-Za-z0-9._-])%s(?![A-Za-z0-9_~-]|\.[A-Za-z0-9])" % re.escape(name),
@@ -540,7 +563,8 @@ def open_held(n, memory, canon, settle=None):
     <memory>/held/*.md with `epic: n` and `outcome: held`; any held/*.md that
     cannot be read or parsed makes the answer unknown for the epic it names (by
     front matter or by the name form <date>-<epic>-; for every epic when it
-    names none, for both when they differ). It is settled when a
+    names none, for both when they differ), but not an owner's fact note
+    (_facts_note). A held file is settled when a
     canon decisions/*.md names its file name. An unparsable file that the name
     form ties to the epic is settled the same way, or when settle([name])
     (the `Settled held question:` line of the epic body) names it."""
@@ -561,6 +585,8 @@ def open_held(n, memory, canon, settle=None):
             continue
         epics, outcome = _held_meta(name, os.path.join(held_dir, name))
         if epics is None or (outcome is None and n in epics):
+            if _facts_note(name, held_dir, held_names):
+                continue
             m = HELD_NAME_RE.match(name)
             if m and int(m.group(1)) == n:
                 bad.append(name)

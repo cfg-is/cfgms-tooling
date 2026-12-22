@@ -105,7 +105,8 @@ if method == "GET" and sub == "":
         sys.stderr.write("gh: Not Found (HTTP 404)\n")
         sys.exit(1)
     print(json.dumps({"number": int(num), "state": issue["state"], "body": issue.get("body", ""),
-                      "labels": [{"name": l} for l in issue.get("labels", [])]}))
+                      "labels": [{"name": l} for l in issue.get("labels", [])],
+                      "sub_issues_summary": issue.get("subs", {"total": 0})}))
 elif method == "GET" and sub.startswith("comments?"):
     from urllib.parse import parse_qs
     q = parse_qs(sub.split("?", 1)[1])
@@ -449,6 +450,48 @@ class AuditClose(unittest.TestCase):
         (self.held / "dir.md").mkdir()
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
         self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable (dir.md)")
+
+    def test_an_owner_fact_note_follows_the_question_it_names(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        q = "2026-12-20-7-root-cert.md"
+        note = "2026-12-20-7-root-facts-owner-facts.md"
+        for text in ("---\nepic: 7\nauthor: owner/7\nrelates-to: %s (facts)\n---\n" % q,
+                     "---\nauthor: owner/7\nexpires: when %s is settled\n---\n" % q):
+            self.world()
+            self.held_file(note, text=text)
+            self.held_file(q)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+            self.assert_refused_unchanged("AUDIT_CLOSE_REFUSED:7:held_open (%s)" % q)
+            self.held_file(q, outcome="decided")
+            self.audit("7", "--verdict", "COMPLETE")
+            self.assertEqual(self.lines[-1], "AUDIT_CLOSED:7:COMPLETE:run=%s" % RUN)
+
+    def test_a_fact_note_without_a_readable_question_refuses(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        q, other = "2026-12-20-7-root-cert.md", "2026-12-20-8-x.md"
+        note = "2026-12-20-7-root-cert-owner-facts.md"
+        head = "---\nepic: 7\nrelates-to: %s\n---\n"
+        for name, text, qtext in (
+                (note, head % q, None),  # no question file
+                (note, head % q, "---\nepic: 7\n---\n"),  # the question has no outcome
+                (note, head % other, ""),  # a question of another epic
+                (note, head % note, ""),  # itself
+                (note, "---\nepic: 7\n---\n%s\n" % q, ""),  # named below the front matter only
+                (note, "---\nepic: 7\noutcome: maybe\nrelates-to: %s\n---\n" % q, ""),
+                (note, "---\nepic: 8\nrelates-to: %s\n---\n" % q, ""),
+                (note, "relates-to: %s\n" % q, ""),  # no front matter
+                ("2026-12-20-7-root-cert-notes.md", head % q, "")):
+            self.world()
+            for p in self.held.iterdir():
+                p.unlink()
+            self.held_file(other, epic=8)
+            if qtext is not None:
+                self.held_file(q, outcome="decided", text=qtext or None)
+            self.held_file(name, text=text)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+            self.assertEqual(len(self.lines), 1, text)
+            self.assertTrue(self.lines[0].startswith("AUDIT_CLOSE_REFUSED:7:held_unknown:unparsable ("),
+                            (text, self.lines))
 
     def test_a_missing_memory_or_canon_dir_refuses(self):
         write_run(self.runs, RUN, 7, REPORT)

@@ -654,7 +654,7 @@ if [[ -f "$AGENT_SETUP_MD" ]]; then
   check_contains "documented build command sets cfgms.build_inputs_hash" "$setup_src" \
     "cfgms.build_inputs_hash"
   check_contains "documented rebuild command also sets the label" "$setup_src" \
-    "docker build --no-cache --label"
+    "podman build --format docker --no-cache --label"
   check_contains "health-check parse guidance mentions image_inputs_stale" "$setup_src" \
     "WARN:image_inputs_stale"
 else
