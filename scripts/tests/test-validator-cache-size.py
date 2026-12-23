@@ -55,9 +55,9 @@ class Base(unittest.TestCase):
 
 
 class KeepHours(Base):
-    def test_an_idle_generation_goes_after_three_hours_by_default(self):
-        self.assertEqual(validator.SHARED_KEEP_HOURS, 3.0)
-        for name, idle in (("20261201-aaaaaaaaaaaa", 2.9), ("20261201-bbbbbbbbbbbb", 3.1)):
+    def test_an_idle_generation_goes_after_four_hours_by_default(self):
+        self.assertEqual(validator.SHARED_KEEP_HOURS, 4.0)
+        for name, idle in (("20261201-aaaaaaaaaaaa", 3.9), ("20261201-bbbbbbbbbbbb", 4.1)):
             t = self.now - idle * HOUR
             os.utime(self.gen(name) / ".last-used", (t, t))
         self.assertEqual([n for n, _ in validator.prune_shared(now=self.now, root=self.root)],
@@ -71,7 +71,7 @@ class KeepHours(Base):
             out = subprocess.run([sys.executable, "-c", "import validator; print(validator.SHARED_KEEP_HOURS)"],
                                  env=env, cwd=os.path.dirname(validator.__file__), capture_output=True,
                                  text=True, check=True).stdout
-            self.assertEqual(out.strip(), "4.5", name)
+            self.assertEqual(out.strip(), "5.5", name)
 
 
 class TrimOldest(Base):

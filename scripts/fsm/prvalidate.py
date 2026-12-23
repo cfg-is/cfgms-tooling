@@ -627,7 +627,8 @@ def capacity_lock(home, wait):
 
 
 def renew_for_rerun(home, svc, t, token):
-    """Before a flake rerun (validator.run_validator `before_rerun`): renew
+    """Before a flake rerun, and before a run at its time limit goes on
+    (validator.run_validator `before_rerun`): renew
     the lease val-<target> for a full TTL (timeout + 30 min, which covers the
     rerun's capacity wait, at most RERUN_GATE_WAIT_SECS = 10 min by default,
     and the rerun itself), and set `renewed_epoch` in this run's owner

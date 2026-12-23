@@ -21,6 +21,10 @@ FAKES = TESTS / "fsm_fakes"
 SUPERVISOR = FSM / "supervisor.py"
 REAL_GIT = "/usr/bin/git"
 
+# A validator that times out in a test must not go on because this host is busy
+# (validator.extend_min; the supervisors a test starts inherit it).
+os.environ["CFGMS_VALIDATOR_EXTEND_MIN"] = "0"
+
 if str(FSM) not in sys.path:
     sys.path.insert(0, str(FSM))
 

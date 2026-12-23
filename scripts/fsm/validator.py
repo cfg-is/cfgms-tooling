@@ -146,10 +146,37 @@ CACHE_MOUNTS = {
 #: Longer than the longest validator run (timeout + slack), so a run that
 #: started on yesterday's generation is never left without its cache.
 # `.last-used` is set once, when a run starts, and a flake rerun uses the same
-# generation again: the default is two full time limits plus 30 minutes. The
-# limit is the longer one of a slice's run and a pull request's run.
-SHARED_KEEP_HOURS = float(os.environ.get("CFGMS_VALIDATOR_SHARED_KEEP_HOURS",
-                                         (2 * max(DEFAULT_TIMEOUT_MIN, validatorowners.timeout_min()) + 30) / 60))
+# generation again: the default is two full time limits, each with its
+# extension (EXTEND_MIN_DEFAULT), plus 30 minutes. The limit is the longer one
+# of a slice's run and a pull request's run.
+EXTEND_MIN_DEFAULT = 30
+SHARED_KEEP_HOURS = float(os.environ.get(
+    "CFGMS_VALIDATOR_SHARED_KEEP_HOURS",
+    (2 * (max(DEFAULT_TIMEOUT_MIN, validatorowners.timeout_min()) + EXTEND_MIN_DEFAULT) + 30) / 60))
+
+#: One extension of the time limit, in whole minutes (0 = off, at most
+#: EXTEND_MIN_DEFAULT; any other value gives the default). Read at each use.
+EXTEND_MIN_ENV = "CFGMS_VALIDATOR_EXTEND_MIN"
+#: The CPU weight of a validator against the other containers (podman's own
+#: default is 1024). It counts only when the host is busy. An owner session
+#: runs its own local tests on up to 4 CPUs, and a final validator must not
+#: run into its time limit behind them.
+CPU_SHARES = 8192
+
+
+def extend_min():
+    v = os.environ.get(EXTEND_MIN_ENV, "").strip()
+    return int(v) if v.isascii() and v.isdigit() and int(v) <= EXTEND_MIN_DEFAULT \
+        else EXTEND_MIN_DEFAULT
+
+
+def host_overloaded():
+    """True when the 15-minute load is above the core count: a run at its
+    time limit is then slow, not hung. An unreadable load says False."""
+    try:
+        return os.getloadavg()[2] > (os.cpu_count() or 1)
+    except OSError:
+        return False
 
 #: Size limit of each generation's go-build cache, in whole GB (0 = off; a
 #: value that is not a whole number gives the default). Read at each use.
@@ -477,7 +504,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
         argv += ["--label", target_label]
     argv += [
         # The entrypoint derives CFGMS_API_TEST_SHARDS from these two limits.
-        "--memory=4g", "--cpus=4", "--stop-timeout=60",
+        "--memory=4g", "--cpus=4", f"--cpu-shares={CPU_SHARES}", "--stop-timeout=60",
         "--pids-limit", "8192", "--security-opt", "no-new-privileges",
         "--cap-add", "NET_ADMIN",
         "--tmpfs", "/workspace:rw,exec,size=12g",
@@ -551,6 +578,10 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, fl
     `capacity_rerun_gate`: a bounded wait; not admitted keeps the first
     fail). None, or a list that cannot be read: no rerun.
 
+    At the time limit on an overloaded host (`host_overloaded`) the run goes
+    on one time for `extend_min` minutes: a new run would cost the whole time
+    again. `before_rerun` is called first; False: no extension.
+
     Returns {"verdict": "pass"|"fail"|"infra_error", "infra_kind", "exit_code",
              "timed_out", "duration_seconds", "log_tail"}, plus "flake_rerun"
     when a flake rerun ran.
@@ -560,7 +591,7 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, fl
     limit), "docker" (docker could not start or wait for the container,
     exit 125/126/127). It is "" for pass and fail.
     """
-    res, raw = _run_once(docker, argv, name, timeout_min, on_started)
+    res, raw = _run_once(docker, argv, name, timeout_min, on_started, before_rerun)
     if res["verdict"] == "fail" and flakes is not None:
         rerun = _flake_rerun(docker, argv, name, timeout_min, res, raw, flakes, rerun_gate,
                              before_rerun)
@@ -572,7 +603,18 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, fl
     return {k: v for k, v in res.items() if not k.startswith("_")}
 
 
-def _run_once(docker, argv, name, timeout_min, on_started=None):
+def _may_extend(before_extend):
+    """True when a run at its time limit may go on: the host is overloaded,
+    the extension is on and `before_extend` (the lease renewal) agrees."""
+    if not extend_min() or not host_overloaded():
+        return False
+    try:
+        return before_extend is None or bool(before_extend())
+    except Exception:
+        return False
+
+
+def _run_once(docker, argv, name, timeout_min, on_started=None, before_extend=None):
     """One validator container run. Returns (result, raw log): the result of
     run_validator plus "_log" (the text for the log file, None when docker
     could not start the container) and "_note"/"_excerpt"/"_tail" (the parts
@@ -591,6 +633,8 @@ def _run_once(docker, argv, name, timeout_min, on_started=None):
     timed_out = False
     try:
         code = docker.wait(name, timeout_min * 60)
+        if code is None and _may_extend(before_extend):
+            code = docker.wait(name, extend_min() * 60)
     except Exception as exc:
         code = None
         tail_note = f"docker wait failed: {exc}"
@@ -988,7 +1032,8 @@ def _flake_rerun(docker, argv, name, timeout_min, first, first_raw, flakes, gate
                     _log=(first.get("_log") or "") + "\n\n" + note + "\n",
                     flake_rerun=dict(info, outcome="rerun_no_capacity"))
     try:
-        second, second_raw = _run_once(docker, argv, name, timeout_min, on_started=held.release)
+        second, second_raw = _run_once(docker, argv, name, timeout_min, on_started=held.release,
+                                       before_extend=before_rerun)
     finally:
         held.release()
     log = ((first.get("_log") or "") + "\n\n=== flake rerun ===\n" + (second.get("_log") or
