@@ -50,7 +50,9 @@ GQL_RATE = "GraphQL: API rate limit already exceeded for user ID 1."
 
 # The stand-in gh. world keys: issues {N: {state}}, comments {N: [{author_association,
 # body}]}, assoc (author association of a new comment), fail [{match, err, times}],
-# reset (epoch of the rate-limit reset).
+# reset (epoch of the rate-limit reset), search [PR numbers of the head branch
+# search], pulls {PR: {ref, merged_at}}, perms {login: permission} (a missing
+# login answers 404); the comments of a PR are comments {PR: [...]}.
 GH_FAKE = r'''#!/usr/bin/env python3
 import json, os, sys
 path = os.environ["FAKE_GH_WORLD"]
@@ -93,6 +95,25 @@ if target == "rate_limit":
     rate = world.get("rate") or {"core": {"remaining": 0, "reset": reset},
                                  "graphql": {"remaining": 0, "reset": reset}}
     print(json.dumps({"resources": rate}))
+    sys.exit(0)
+if target.startswith("search/issues?"):
+    nums = world.get("search") or []
+    print(json.dumps({"total_count": len(nums), "items": [{"number": k} for k in nums],
+                      "incomplete_results": bool(world.get("search_incomplete"))}))
+    sys.exit(0)
+if target.startswith("repos/cfg-is/cfgms/pulls/"):
+    pull = (world.get("pulls") or {}).get(target.rsplit("/", 1)[1])
+    if pull is None:
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        sys.exit(1)
+    print(json.dumps({"head": {"ref": pull.get("ref", "")}, "merged_at": pull.get("merged_at")}))
+    sys.exit(0)
+if target.startswith("repos/cfg-is/cfgms/collaborators/"):
+    perm = (world.get("perms") or {}).get(target.split("/")[4])
+    if perm is None:
+        sys.stderr.write("gh: Not Found (HTTP 404)\n")
+        sys.exit(1)
+    print(json.dumps({"permission": perm}))
     sys.exit(0)
 prefix = "repos/cfg-is/cfgms/issues/"
 if not target.startswith(prefix):
@@ -218,6 +239,19 @@ def write_run(base, run_id, epic, transitions, done=True, age=10000):
     for f in ("run.json", "state.jsonl"):
         os.utime(r.p(f), (old, old))
     return r
+
+
+REPAIR_LIST = "### Findings to repair\n- R1: pkg/a.go: names a stale flag\n- R2: docs/b.md: typo\n"
+# the ids are fixed by the file and the text (sha256 of file NUL text, 8 hex): they are literals on purpose
+ID1, ID2 = "101-09b1ee39", "101-cc6ac59d"       # pkg/a.go "names a stale flag", docs/b.md "typo"
+ID_TYPO = "101-934aae84"                          # a.go "a typo in a comment"
+
+
+def review_comment(extra=None, login="rev", verdict="PASS", at="2026-12-20T00:00:00Z", assoc="NONE"):
+    """A comment of the acceptance reviewer on a PR (landing.review_verdict reads it)."""
+    return {"author_association": assoc, "created_at": at, "user": {"login": login},
+            "body": "<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 %s\n\n%s" % (
+                verdict, REPAIR_LIST if extra is None else extra)}
 
 
 class AuditClose(unittest.TestCase):
@@ -371,6 +405,110 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.pq, [])
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
         self.assertEqual(self.comments(), [])
+
+    # --- findings to repair: a PASS review's open items stop a COMPLETE ----------------
+
+    def repair_world(self, comments=None, **over):
+        """Epic 7 with one merged slice PR (101) whose comments are `comments`."""
+        w = dict(issues={"7": {"state": "OPEN"}}, search=[101], perms={"rev": "write"},
+                 pulls={"101": {"ref": "feature/epic-7-slice-1", "merged_at": "2026-12-20T00:00:00Z"}},
+                 comments=comments if isinstance(comments, dict) else
+                 {"7": [], "101": comments if comments is not None else [review_comment()]})
+        w.update(over)
+        self.world(**w)
+
+    def test_complete_refuses_an_open_repair_finding(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.repair_world()
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s, %s)" % (ID1, ID2)])
+        self.assertEqual([c for c in self.gh if "-X" in c["argv"]], [])
+        self.assertEqual(self.pq, [])
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+
+    def test_complete_needs_every_repair_id_named_as_repaired(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.repair_world()
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s)" % ID2])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "%s,%s,999-0123abcd" % (ID1, ID2))
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    def test_an_edit_of_an_earlier_review_between_audit_and_close_moves_no_id(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        first = "### Findings to repair\n- R1: a.go: first\n"
+        last = "### Findings to repair\n- R1: z.go: last\n"
+        id_first = "101-b0c9eaf2"       # a.go "first"
+        id_last = "101-387b55b0"        # z.go "last"
+        self.repair_world(comments=[review_comment(first), review_comment(last)])
+        self.context_record(RUN, "full", base=FXHEAD, repair=[id_first, id_last])
+        # the audit repaired z.go only; then the first review is edited to a new text
+        edited = "### Findings to repair\n- R1: b.go: another\n"
+        id_edit = "101-c3d11486"        # b.go "another"
+        self.repair_world(comments=[review_comment(edited), review_comment(last)])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", id_last, expect_rc=3)
+        left = self.lines[0]
+        self.assertIn(id_first, left)             # the recorded item stays open
+        self.assertIn(id_edit, left)              # the new text is a new item
+        self.assertNotIn(id_last, left)           # the repaired one is not touched by the edit
+
+    def test_a_repair_finding_in_the_record_stays_open_when_the_comment_is_gone(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.repair_world(comments=[])
+        self.context_record(RUN, "full", base=FXHEAD, repair=["101-0000abcd"])
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-0000abcd)"])
+
+    def test_complete_refuses_when_the_repair_findings_are_unknown(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        for over, why in (
+                ({"fail": [{"match": "search/issues", "err": "gh: boom (HTTP 500)", "times": 9}]},
+                 "search_failed"),
+                ({"fail": [{"match": "collaborators", "err": "gh: boom (HTTP 500)", "times": 9}]},
+                 "permission_unreadable:101"),
+                ({"comments": {"7": [], "101": [review_comment("### Findings to repair\nR1 no dash\n")]}},
+                 "unparsable:101"),
+                ({"comments": {"7": [], "101": [review_comment("### Findings to repair\n")]}},
+                 "unparsable:101")):
+            self.repair_world(**over)
+            self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_unknown (%s)" % why])
+
+    def test_an_unreadable_list_has_a_way_out_for_orc(self):
+        # "unknown" is no fix run: orc posts the corrected list as a comment of the identity that
+        # audit-close posts as (it has write access), and the epic can close again
+        write_run(self.runs, RUN, 7, REPORT)
+        broken = review_comment("Can hurt: no - a typo in a comment\n")
+        perms = {"rev": "write", "orc-bot": "admin"}
+        self.repair_world(comments=[broken], perms=perms)
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_unknown (unparsable:101)"])
+        fixed = review_comment("### Findings to repair\n- R1: a.go: a typo in a comment\n", login="orc-bot")
+        self.repair_world(comments=[broken, fixed], perms=perms)
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s)" % ID_TYPO])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", ID_TYPO)
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    def test_no_heading_and_no_trust_and_no_slice_mean_no_repair_finding(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        for over in ({"comments": {"7": [], "101": [review_comment(""), review_comment("", login="mallory")]}},
+                     {"comments": {"7": [], "101": [review_comment("", verdict="FAIL")]}},
+                     {"pulls": {}},                      # 404: not a merged slice PR
+                     {"pulls": {"101": {"ref": "feature/epic-70-slice-1", "merged_at": "2026-12-20T00:00:00Z"}}},
+                     {"pulls": {"101": {"ref": "feature/epic-7-slice-1", "merged_at": None}}}):
+            self.repair_world(**over)
+            self.audit("7", "--verdict", "COMPLETE")
+            self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
+    def test_repaired_is_for_a_complete_and_checked(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--repaired", ID_TYPO,
+                   expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:incomplete_takes_no_repaired"])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-x", expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:usage"])
 
     def test_complete_refuses_an_open_held_question(self):
         write_run(self.runs, RUN, 7, REPORT)
@@ -1198,12 +1336,14 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.comments(), [
             "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (RUN, FXHEAD)])
 
-    def context_record(self, run, mode, base=None, age=0, own=True):
+    def context_record(self, run, mode, base=None, age=0, own=True, repair=None):
         self.own_record = self.own_record or own
         d = self.root / "cache" / "audit-context"
         d.mkdir(parents=True, exist_ok=True)
-        (d / "epic-7.json").write_text(json.dumps({"run": run, "mode": mode, "since": BASE, "base": base,
-                                                   "at": time.time() - age}))
+        rec = {"run": run, "mode": mode, "since": BASE, "base": base, "at": time.time() - age}
+        if repair is not None:
+            rec["repair"] = repair
+        (d / "epic-7.json").write_text(json.dumps(rec))
 
     def hint(self):
         return self.root / "cache" / "audit-context" / "epic-7-full.json"

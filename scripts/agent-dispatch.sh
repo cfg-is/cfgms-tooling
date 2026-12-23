@@ -3616,6 +3616,13 @@ cleanup_pr_container_should_reap() {
 # not count (Issue #4362). Without that, every review clone -- which always
 # carries REVIEW_PROMPT_FILE -- was kept as dirty forever.
 REVIEW_PROMPT_FILE=".acceptance-review-prompt.md"
+
+# The PASS rule of the review prompts (canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge).
+# The prompt wins over the agent file, so every prompt that lets a reviewer PASS carries the whole
+# rule from here, in one place. Single quotes: the backticks stay text.
+REVIEW_PASS_RULE='PASS: no required check fails or is pending, there is no GHAS output, no Code-Reference FAIL, no rule of the agent file that says FAIL applies, and no finding can hurt (unclear means it can). Every PASS ends with the section `### Findings to repair`: every finding, one item each as `- R<n>: <file>: <text>`, or the single line `- none`.'
+# What the record file counts (scripts/fsm/review_record.py): findings that CAN HURT.
+REVIEW_RECORD_RULE='In the record file, "findings" is the number of findings that can hurt. A PASS has "findings": 0; a finding that cannot hurt goes under `### Findings to repair` in the comment, not in this number.'
 DISPATCH_CLONE_ARTIFACTS=("$REVIEW_PROMPT_FILE")
 
 clone_safe_to_discard() {
@@ -5158,7 +5165,7 @@ checkout's \`.claude/tooling\` submodule is not initialised.
 When the verdict is determined, post the structured review comment per the
 agent definition. Then take exactly ONE of these closing actions:
 
-- **PASS (zero findings)**:
+- **${REVIEW_PASS_RULE}**:
   mark item Done with \`${TRUSTED_ROOT}/.claude/tooling/scripts/project-queue.sh update-field ${item_id} status Done\`.
 - **FAIL on first review**: \`${TRUSTED_ROOT}/.claude/tooling/scripts/project-queue.sh update-field ${item_id} status Fix\`.
 - **FAIL on second review (fix cycle)**:
@@ -5219,7 +5226,8 @@ this JSON (one object, nothing else in the file):
 
     {"pr": ${pr_num}, "head": "${pr_head_review}", "verdict": "PASS", "findings": 0}
 
-For a FAIL write "verdict": "FAIL" and the number of findings. Write it once.
+For a FAIL write "verdict": "FAIL" and the number of findings. Here every finding
+above blocks, so a PASS has "findings": 0. Write it once.
 The host counts only this file. Then print your findings (file and line, what
 is wrong) as your final message and stop. Do not enqueue; the pipeline
 enqueues head \`${pr_head_review}\` once the host recorded a clean PASS.
@@ -5237,19 +5245,19 @@ object, nothing else in the file):
 
     {\"pr\": ${pr_num}, \"head\": \"${pr_head_review}\", \"verdict\": \"PASS\", \"findings\": 0}
 
-For a FAIL write \"verdict\": \"FAIL\" and the number of findings. Write it once,
+For a FAIL write \"verdict\": \"FAIL\" and the number of findings. ${REVIEW_RECORD_RULE} Write it once,
 for the verdict you post. On a WAIT write no file. The PASS comment alone does not
 count: the pipeline reads only this file.
 "
       fi
       if [[ -n "$nostory_claude_dir" ]]; then
         nostory_class_text="Its class is CLAUDE_DIR: it changes \`${nostory_claude_dir}\` (under \`.claude/\` or the \`.claude/tooling\` pointer: what agents run and what they are told). It merges after TWO independent clean reviews of this head; yours is one of them. You never enqueue it."
-        nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
+        nostory_pass_text="- **${REVIEW_PASS_RULE}**: post the PASS comment and stop. Do NOT enqueue, and
   do not label or approve the PR: the pipeline enqueues head \`${pr_head_review}\`
   once two review runs recorded a clean PASS of it."
       elif [[ -n "$nostory_approval" ]]; then
         nostory_class_text="Its class is APPROVAL: it changes \`${nostory_approval}\` (under \`.claude/\`, the \`.claude/tooling\` pointer, an ADR, product intent or \`docs/development/\`), which can change what agents run or what the founder decided. Your review is advice to a person; you never enqueue it."
-        nostory_pass_text="- **PASS (zero findings)**: post the PASS comment and stop. Do NOT enqueue, and
+        nostory_pass_text="- **${REVIEW_PASS_RULE}**: post the PASS comment and stop. Do NOT enqueue, and
   do not label or approve the PR: a person lets it merge. Either a maintainer
   with another GitHub account applies \`human-reviewed:ok\` and approves head
   \`${pr_head_review}\` (the pipeline then enqueues that commit), or the
@@ -5272,7 +5280,7 @@ about the text go in the comment as notes for the founder."
         fi
       else
         nostory_class_text="Its class is AUTO: only \`docs/\` outside ADRs, product intent and \`docs/development/\`. A PASS enqueues it."
-        nostory_pass_text="- **PASS (zero findings)**: after the PASS comment is posted, enqueue with
+        nostory_pass_text="- **${REVIEW_PASS_RULE}**: after the PASS comment is posted, enqueue with
   \`${TRUSTED_ROOT}/.claude/tooling/scripts/po-act.sh enqueue ${pr_num} --head ${pr_head_review}\`
   and NO story argument. \`ENQUEUED\` or \`ALREADY_QUEUED\` in its output: done.
   Anything else (a refusal such as \`head_moved_since_review\`: a new commit was
@@ -5439,7 +5447,7 @@ no "Enqueued" line.
 
 Then take exactly ONE of these closing actions:
 
-- **PASS (zero findings)**: after the PASS comment is posted, enqueue with
+- **${REVIEW_PASS_RULE}**: after the PASS comment is posted, enqueue with
   \`${TRUSTED_ROOT}/.claude/tooling/scripts/po-act.sh enqueue ${pr_num} --head ${pr_head_review}\`
   and NO story argument (a story argument adds a closing reference; that would
   close the epic when this slice merges). \`ENQUEUED\` or \`ALREADY_QUEUED\` in its
@@ -5475,7 +5483,7 @@ checkout's \`.claude/tooling\` submodule is not initialised.
 When the verdict is determined, post the structured review comment per the
 agent definition. Then take exactly ONE of these closing actions:
 
-- **PASS (zero findings)**: enqueue with \`${TRUSTED_ROOT}/.claude/tooling/scripts/po-act.sh enqueue ${pr_num} ${story_num}\`,
+- **${REVIEW_PASS_RULE}**: enqueue with \`${TRUSTED_ROOT}/.claude/tooling/scripts/po-act.sh enqueue ${pr_num} ${story_num}\`,
   and mark story Done with \`${TRUSTED_ROOT}/.claude/tooling/scripts/project-queue.sh update-field ${item_id} status Done\`.
 - **FAIL on first review**: \`${TRUSTED_ROOT}/.claude/tooling/scripts/project-queue.sh update-field ${item_id} status Fix\`.
 - **FAIL on second review (fix cycle)**:

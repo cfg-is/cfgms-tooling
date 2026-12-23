@@ -19,7 +19,11 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
                                 (at /review-verdict). The reviewer writes its
                                 verdict there as `verdict.json`:
                                 {"pr", "head", "verdict": "PASS"|"FAIL",
-                                "findings": <count>}.
+                                "findings": <count>}. The count is the number
+                                of findings that CAN HURT (canon 2026-12-23-only-
+                                findings-that-can-hurt-stop-a-merge): a PASS has 0.
+                                A finding that cannot hurt is listed under
+                                `### Findings to repair` in the comment, not here.
   <base>/runs/<run_id>.json     the COUNTED record. Only the host writes it
                                 (`collect`), after the review container is
                                 gone: {"repo", "pr", "head", "body", "run_id",
@@ -344,6 +348,9 @@ def _verdict_of(box, pr, head):
     if v.get("verdict") == "FAIL":
         return "FAIL", findings
     if v.get("verdict") == "PASS":
+        # `findings` counts the findings that can hurt, so a PASS has 0: a PASS that
+        # says more is a reviewer that contradicts itself, and it counts as a FAIL.
+        # Findings that cannot hurt are not in this number (see the module text).
         return ("PASS", 0) if findings == 0 else ("FAIL", findings)
     return "NONE", None
 
