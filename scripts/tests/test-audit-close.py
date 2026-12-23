@@ -434,6 +434,24 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "COMPLETE", "--repaired", "%s,%s,999-0123abcd" % (ID1, ID2))
         self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
 
+    def test_an_edit_of_an_earlier_review_between_audit_and_close_moves_no_id(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        first = "### Findings to repair\n- R1: a.go: first\n"
+        last = "### Findings to repair\n- R1: z.go: last\n"
+        id_first = "101-b0c9eaf2"       # a.go "first"
+        id_last = "101-387b55b0"        # z.go "last"
+        self.repair_world(comments=[review_comment(first), review_comment(last)])
+        self.context_record(RUN, "full", base=FXHEAD, repair=[id_first, id_last])
+        # the audit repaired z.go only; then the first review is edited to a new text
+        edited = "### Findings to repair\n- R1: b.go: another\n"
+        id_edit = "101-c3d11486"        # b.go "another"
+        self.repair_world(comments=[review_comment(edited), review_comment(last)])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", id_last, expect_rc=3)
+        left = self.lines[0]
+        self.assertIn(id_first, left)             # the recorded item stays open
+        self.assertIn(id_edit, left)              # the new text is a new item
+        self.assertNotIn(id_last, left)           # the repaired one is not touched by the edit
+
     def test_a_repair_finding_in_the_record_stays_open_when_the_comment_is_gone(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.repair_world(comments=[])
