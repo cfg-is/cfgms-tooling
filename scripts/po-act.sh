@@ -269,7 +269,8 @@
 #                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown>:repair=<n|unknown> (open held questions,
 #                                   listed in the file; any means INCOMPLETE; unknown: AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>
 #                                   comes before it; the same for AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>;
-#                                   repair = the findings to repair, listed in the file, any means INCOMPLETE);
+#                                   repair = the findings to repair, listed in the file; an unrepaired one means
+#                                   INCOMPLETE, unknown means no COMPLETE and no fix run);
 #                                   AUDIT_CONTEXT_FAILED:<N>:comments_read
 #                                   (exit 1); the audit mode is light (a fix issue, one merged slice),
 #                                   incremental (the previous audit was INCOMPLETE with a base that
@@ -279,10 +280,12 @@
 #   repair-note <N> <PR> [--area <area>]  Write the findings to repair of merged slice PR <PR> of epic <N> as a note
 #                                   for the owner: <notes folder>/areas/<area>/epics/<N>/orc-repair-<PR>.md
 #                                   (the one area with an epic folder, else --area), after the owner-note
-#                                   header (author orc). The review comment is read as audit-context
-#                                   reads it (trusted account, strict lines); the same findings are not
-#                                   written twice. Then orc runs `wake <RUN_ID> --slice <S> --note-file
-#                                   <that path>`. REPAIR_NOTE:<N>:<PR>:<path>:items=<k> | REPAIR_NOTE_EXISTS:...
+#                                   header (author orc). The items are review text, fenced as data in
+#                                   the note. The reviews are read as audit-context reads them (every
+#                                   trusted PASS, strict lines); the same findings are not written
+#                                   twice. More than 12 KiB: more notes, orc-repair-<PR>-2.md and so on,
+#                                   one output line each. Then orc runs `wake <RUN_ID> --slice <S>
+#                                   --note-file <that path>` for each. REPAIR_NOTE:<N>:<PR>:<path>:items=<k> | REPAIR_NOTE_EXISTS:...
 #                                   | REPAIR_NOTE_NONE:<N>:<PR> (no heading) | REPAIR_NOTE_UNKNOWN:<N>:<PR>:<why>
 #                                   (exit 1: unreadable or unparsable, never none) | REPAIR_NOTE_REFUSED:<why>
 #                                   (exit 2 usage, 3: not_a_merged_slice, ambiguous_area, no_epic_folder,

@@ -452,10 +452,26 @@ class AuditClose(unittest.TestCase):
             self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
             self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_unknown (%s)" % why])
 
+    def test_an_unreadable_list_has_a_way_out_for_orc(self):
+        # "unknown" is no fix run: orc posts the corrected list as a comment of the identity that
+        # audit-close posts as (it has write access), and the epic can close again
+        write_run(self.runs, RUN, 7, REPORT)
+        broken = review_comment("Can hurt: no - a typo in a comment\n")
+        perms = {"rev": "write", "orc-bot": "admin"}
+        self.repair_world(comments=[broken], perms=perms)
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_unknown (unparsable:101)"])
+        fixed = review_comment("### Findings to repair\n- R1: a.go: a typo in a comment\n", login="orc-bot")
+        self.repair_world(comments=[broken, fixed], perms=perms)
+        self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R1)"])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-R1")
+        self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+
     def test_no_heading_and_no_trust_and_no_slice_mean_no_repair_finding(self):
         write_run(self.runs, RUN, 7, REPORT)
         for over in ({"comments": {"7": [], "101": [review_comment(""), review_comment(login="mallory")]}},
-                     {"comments": {"7": [], "101": [review_comment(), review_comment("", verdict="FAIL")]}},
+                     {"comments": {"7": [], "101": [review_comment("", verdict="FAIL")]}},
                      {"pulls": {}},                      # 404: not a merged slice PR
                      {"pulls": {"101": {"ref": "feature/epic-70-slice-1", "merged_at": "2026-12-20T00:00:00Z"}}},
                      {"pulls": {"101": {"ref": "feature/epic-7-slice-1", "merged_at": None}}}):

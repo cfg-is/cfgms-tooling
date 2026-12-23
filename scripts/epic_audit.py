@@ -48,7 +48,8 @@ origin/main.
   - the findings to repair (repair_findings.py): the findings that a PASS review of a
     merged slice PR of the epic left open, ids `<PR>-R<n>`, as a fenced block
     of untrusted text. Each needs its own evidence of repair on origin/main; an
-    unrepaired one, or `unknown`, means INCOMPLETE scope=in. audit-close
+    unrepaired one means INCOMPLETE scope=in; `unknown` is no gap of the epic: no fix run, no
+    COMPLETE, and orc corrects the list (repair_findings.py). audit-close
     refuses a COMPLETE that does not name every id in --repaired.
     A repeat audit checks the criteria that were not met and those whose
     evidence files changed since the base. It never closes an epic.
@@ -452,9 +453,11 @@ def cmd_context(argv):
         parts.append("".join("- held/%s\n" % re.sub(r"[^A-Za-z0-9._-]", "?", h) for h in held)
                      or "none\n")
         parts.append("\n")
-    parts.append("## Findings to repair (any one, or unknown, means INCOMPLETE scope=in)\n\n")
+    parts.append("## Findings to repair (one that is not repaired means INCOMPLETE scope=in; unknown means no COMPLETE and no fix run)\n\n")
     if repair_why is not None:
-        parts.append("unknown: %s\n" % repair_why)
+        parts.append("unknown: %s\nThe list cannot be read. That is not a gap of the epic: do not "
+                     "answer INCOMPLETE for it and start no fix run. The epic cannot close until orc "
+                     "has corrected the list (orc.md). Say `unknown` in the closeout notes.\n" % repair_why)
     elif repair:
         parts.append("A PASS review of a merged slice left these. Each one needs its own evidence "
                      "of repair on origin/main. One that is not repaired means INCOMPLETE "
@@ -786,48 +789,54 @@ def cmd_repair_note(argv):
     if area is None or (areas and area not in areas):
         print("REPAIR_NOTE_REFUSED:%d:%d:%s" % (n, pr, "ambiguous_area" if areas else "no_epic_folder"))
         return EXIT_REFUSED
-    name = "orc-repair-%d.md" % pr
-    text = repair_findings.note_text(n, pr, items)
     try:
         dfd = retry_rule._open_dir_chain(memory, ("areas", area, "epics", str(n)), make=True)
     except OSError:
         print("REPAIR_NOTE_REFUSED:%d:%d:memory_dir_unusable" % (n, pr))
         return EXIT_REFUSED
     try:
-        try:
-            ofd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
-            with os.fdopen(ofd, "rb") as fh:
-                old = fh.read(retry_rule.NOTE_MAX_BYTES + 1).decode("utf-8", "replace")
-        except FileNotFoundError:
-            old = None
-        except OSError:
-            print("REPAIR_NOTE_REFUSED:%d:%d:note_not_plain" % (n, pr))
-            return EXIT_REFUSED
-        rel = "areas/%s/epics/%d/%s" % (area, n, name)
-        # the header holds the date: the same findings on another day are the same note
-        if old is not None and old.split("\n\n", 1)[1:] == text.split("\n\n", 1)[1:]:
-            print("REPAIR_NOTE_EXISTS:%d:%d:%s:items=%d" % (n, pr, rel, len(items)))
-            return 0
-        data = text.encode("utf-8")
-        if len(data) > retry_rule.NOTE_MAX_BYTES:
-            print("REPAIR_NOTE_REFUSED:%d:%d:note_too_large" % (n, pr))
-            return EXIT_REFUSED
-        tmp = ".%s.tmp" % name
-        try:
-            os.unlink(tmp, dir_fd=dfd)
-        except FileNotFoundError:
-            pass
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
-        try:
-            os.write(fd, data)
-            os.fsync(fd)
-        finally:
-            os.close(fd)
-        os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+        for name, text, count in repair_findings.note_parts(n, pr, items):
+            rel = "areas/%s/epics/%d/%s" % (area, n, name)
+            got = write_note(dfd, name, text)
+            if got not in ("written", "exists"):
+                print("REPAIR_NOTE_REFUSED:%d:%d:%s" % (n, pr, got))
+                return EXIT_REFUSED
+            print("%s:%d:%d:%s:items=%d" % ("REPAIR_NOTE" if got == "written" else "REPAIR_NOTE_EXISTS",
+                                           n, pr, rel, count))
     finally:
         os.close(dfd)
-    print("REPAIR_NOTE:%d:%d:%s:items=%d" % (n, pr, rel, len(items)))
     return 0
+
+
+def write_note(dfd, name, text):
+    """'written', 'exists' (the same text, the date of the header apart) or the
+    refusal reason. No link is followed; the file is made whole by a rename."""
+    try:
+        ofd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dfd)
+        with os.fdopen(ofd, "rb") as fh:
+            old = fh.read(retry_rule.NOTE_MAX_BYTES + 1).decode("utf-8", "replace")
+    except FileNotFoundError:
+        old = None
+    except OSError:
+        return "note_not_plain"
+    if old is not None and old.split("\n\n", 1)[1:] == text.split("\n\n", 1)[1:]:
+        return "exists"
+    data = text.encode("utf-8")
+    if len(data) > retry_rule.NOTE_MAX_BYTES:
+        return "note_too_large"
+    tmp = ".%s.tmp" % name
+    try:
+        os.unlink(tmp, dir_fd=dfd)
+    except FileNotFoundError:
+        pass
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644, dir_fd=dfd)
+    try:
+        os.write(fd, data)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    os.rename(tmp, name, src_dir_fd=dfd, dst_dir_fd=dfd)
+    return "written"
 
 
 def main(argv):
