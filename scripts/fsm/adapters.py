@@ -232,7 +232,44 @@ class GhCLI:
             self._token = proc.stdout.decode().strip()
         return self._token
 
+    @staticmethod
+    def _refuse_private_text(args):
+        """Every gh call of the supervisor goes through _gh, so this is the one
+        place that keeps private text out of a PR title, a PR body or a
+        comment: no argument, and no file named by --body-file or -F key=@file,
+        may hold the private-security-draft marker. Fails closed: a file that
+        cannot be read, or a checker that cannot load, is a refusal. Never
+        puts the text in the error."""
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "private_marker", TOOLING_ROOT / "scripts" / "lib" / "private-marker.py")
+            pm = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pm)
+        except Exception:
+            raise RuntimeError("gh call refused: the private-security-draft check could not load")
+        texts = [str(a) for a in args]
+        args = list(args)
+        for i, a in enumerate(args):
+            path = None
+            if a == "--body-file" and i + 1 < len(args):
+                path = str(args[i + 1])
+            elif a == "-F" and i + 1 < len(args) and "=@" in str(args[i + 1]):
+                path = str(args[i + 1]).split("=@", 1)[1]
+            if path and path != "-":
+                try:
+                    with open(path, "rb") as f:
+                        texts.append(f.read().decode("utf-8", errors="replace"))
+                except OSError:
+                    raise RuntimeError("gh call refused: a body file could not be checked for "
+                                       "the private-security-draft marker")
+        for t in texts:
+            if pm.PRIVATE_SECURITY_MARKER_RE.search(t):
+                raise RuntimeError("gh call refused: the text has the private-security-draft "
+                                   "marker, so it must not become public")
+
     def _gh(self, args, timeout=120, check=True):
+        self._refuse_private_text(args)
         env = scrubbed_env({"GH_TOKEN": self.token(), "GH_PROMPT_DISABLED": "1",
                             "GH_NO_UPDATE_NOTIFIER": "1"})
         proc = subprocess.run([self.binary] + list(args), capture_output=True, env=env,

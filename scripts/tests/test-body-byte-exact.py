@@ -96,6 +96,11 @@ if argv[:2] == ["api", "graphql"] and stdin:
         done(json.dumps({"data": {"addProjectV2DraftIssue": {"projectItem": {"id": item}}}}))
     if "updateProjectV2ItemFieldValue" in q:
         done(json.dumps({"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": v["i"]}}}}))
+    if "...on DraftIssue{body}" in q:
+        # project-queue.sh materialize reads the draft body first (the
+        # private-security-draft guard); it is not a body that is sent.
+        body = base64.b64decode(st["drafts"][v["id"]]).decode("utf-8", errors="replace")
+        done(json.dumps({"data": {"node": {"content": {"body": body}}}}))
     if "convertProjectV2DraftIssueItemToIssue" in q:
         n = new_issue(st["drafts"].pop(v["i"]), "cfg-is/cfgms")
         done(json.dumps({"data": {"convertProjectV2DraftIssueItemToIssue": {

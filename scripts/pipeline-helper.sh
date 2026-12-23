@@ -99,6 +99,34 @@ Strict filing (safe to allow by prefix — no argument can widen what they do):
                                                  token and CFGMS_AUTONOMOUS rules as file-fix. Prints
                                                  CREATED_ADR_ISSUE:<n>:<url> and ADR_CHECKED:#<n>:<path>:<sha256>.
 
+Private security drafts (the marker `<!-- private-security-draft -->`):
+  These paths refuse a body or text with the marker, before they create or
+  write anything: here create-story, create-fix-issue, file-fix,
+  file-fix-protected, create-epic, create-community-issue, create-tooling-issue,
+  file-adr, materialize-issue, edit-body, append-section, comment and
+  comment-inline; also po-act.sh log, rerun, block and unblock, the supervisor's
+  gh calls (fsm/adapters.py), and project-queue.sh materialize (the one place a
+  draft becomes an issue: it reads the draft body first). create-story and
+  create-fix-issue take a marked body only with --defer. The marker is found in
+  any case and with any spacing. If the text cannot be checked, the path
+  refuses. A path that is not named here has no check. There is no bypass flag
+  and no environment variable. To make a private draft public, file a new body
+  without the marker (the founder's release) and delete the old draft. To name
+  the marker in public text, write private-security-draft without the comment
+  signs.
+  file-private-fix <title> <body_file> [--cap <tag>]...
+                                                 File a private security fix as a project draft. No issue.
+                                                 The rules of file-fix (scratch body, token check, title
+                                                 check, cap tags, validation always on, no other flag,
+                                                 refused when CFGMS_AUTONOMOUS is set), and: the first line
+                                                 of the body is exactly `<!-- private-security-draft -->`;
+                                                 no `<!-- owner-flow -->` and no `<!-- owner-followup -->`;
+                                                 no `## Protected Paths` section. The draft stays at
+                                                 status Draft and the preflight holds it
+                                                 (private_security_draft). Prints CREATED_DRAFT:<item id>.
+                                                 No message holds the title or the body: the title of a
+                                                 private draft is private too.
+
 Protected-path filing and approval:
   file-fix-protected <title> <body_file> [--cap <tag>]...
                                                  file-fix for a body WITH a `## Protected Paths` section. The
@@ -381,6 +409,58 @@ strict_container_note() {
   fi
 }
 
+# private_marker_refuse <verb> <file|-> — a body that carries the
+# `<!-- private-security-draft -->` marker must never become a public issue or
+# public text. Call it before anything is created or written. <file> is the
+# body file, or `-` to read the text on stdin. Returns 1 (and prints a refusal
+# that never holds the body) when the marker is found, and also when the text
+# cannot be read or the checker is missing: fail closed. The one pattern is in
+# lib/private-marker.py (see there). There is no bypass flag and no variable.
+private_marker_refuse() {
+  local verb="$1" src="$2" rc=0
+  python3 -I "${STRICT_SCRIPT_DIR}/lib/private-marker.py" check "$src" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3)
+      echo "ERROR: ${verb} refused — the text has the private-security-draft marker, so it must not become public. Nothing was created or written."
+      echo "       A private draft is filed with file-private-fix (or create-story/create-fix-issue --defer). The founder's release files a new body without the marker."
+      echo "       To name the marker in public text, write private-security-draft without the comment signs."
+      return 1 ;;
+    *)
+      echo "ERROR: ${verb} refused — the text could not be checked for the private-security-draft marker (fail closed). Nothing was created or written."
+      return 1 ;;
+  esac
+}
+
+# Temporary files of the verbs that stage a private copy of a body (and
+# create-story's cap and dependency copies): removed on every exit.
+PM_TMPFILES=()
+PM_COPY=""
+private_tmp_cleanup() {
+  local f
+  for f in ${PM_TMPFILES[@]+"${PM_TMPFILES[@]}"}; do rm -f -- "$f"; done
+  return 0
+}
+private_tmp_add() { PM_TMPFILES+=("$1"); trap private_tmp_cleanup EXIT; }
+
+# private_marker_stage <verb> <file> [copy-only] — copy <file> once to a
+# private temp file (PM_COPY, mode 600, removed on exit), then check THAT
+# copy. The caller sends PM_COPY, never <file> again, so what was checked is
+# what is sent: a file changed after the check changes nothing. With
+# copy-only the copy is made and the marker is not refused (a --defer draft).
+private_marker_stage() {
+  local verb="$1" src="$2" mode="${3:-}"
+  PM_COPY=$(mktemp) || { echo "ERROR: ${verb} refused — cannot make a private copy in the temp dir"; return 1; }
+  private_tmp_add "$PM_COPY"
+  chmod 600 "$PM_COPY"
+  if ! cat -- "$src" > "$PM_COPY" 2>/dev/null; then
+    echo "ERROR: ${verb} refused — the text could not be read (fail closed). Nothing was created or written."
+    return 1
+  fi
+  if [ "$mode" = "copy-only" ]; then return 0; fi
+  private_marker_refuse "$verb" "$PM_COPY"
+}
+
 cmd="${1:-}"
 shift || true
 
@@ -472,6 +552,15 @@ VALIDATE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    # Only a --defer draft may hold the private marker: it stays a private
+    # project draft. Without --defer the story becomes a public issue. The
+    # body is copied once, checked, and every later step reads the copy.
+    if [ "$defer" = "--defer" ]; then
+      private_marker_stage create-story "$body_file" copy-only || exit 1
+    else
+      private_marker_stage create-story "$body_file" || exit 1
+    fi
+    body_file="$PM_COPY"
 
     PROJECT_QUEUE="$(cd "$(dirname "$0")" && pwd)/project-queue.sh"
     PREFLIGHT="$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py"
@@ -483,6 +572,7 @@ VALIDATE_EOF
     effective_body="$body_file"
     if [ "$defer" = "--defer" ] && [ -n "$cap" ]; then
       effective_body="$(mktemp)"
+      private_tmp_add "$effective_body"
       cat "$body_file" > "$effective_body"
       printf '\n\n<!-- cap: %s -->\n' "$cap" >> "$effective_body"
     fi
@@ -492,6 +582,7 @@ VALIDATE_EOF
     # exactly `None` is replaced; otherwise the ids are appended as list items.
     if [ -n "$dep_drafts" ]; then
       spliced="$(mktemp)"
+      private_tmp_add "$spliced"
       # `if !` rather than a trailing `$?` check: `set -e` would abort the script
       # on a non-zero python exit before any post-hoc test could run.
       if ! DEP_DRAFTS="$dep_drafts" python3 - "$effective_body" > "$spliced" <<'SPLICE_EOF'
@@ -568,6 +659,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage edit-body "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     # Scratch files hold complete issue bodies in cleartext, so they never live
     # in a world-writable directory: a predictable name under /tmp is both a
@@ -654,6 +747,8 @@ SPLICE_EOF
       echo "ERROR: Content file not found: $content_file"
       exit 1
     fi
+    private_marker_stage append-section "$content_file" || exit 1
+    content_file="$PM_COPY"
 
     # Fetch current body, append content after the section heading
     current_body=$(gh issue view "$issue_num" --repo "$REPO" --json body -q .body)
@@ -707,6 +802,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage comment "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     gh issue comment "$issue_num" --repo "$REPO" --body-file "$body_file"
     echo "COMMENTED:${issue_num}"
@@ -716,6 +813,7 @@ SPLICE_EOF
     issue_num="${1:?Usage: comment-inline <issue_num> <text>}"
     shift
     text="$*"
+    printf '%s' "$text" | private_marker_refuse comment-inline - || exit 1
     gh issue comment "$issue_num" --repo "$REPO" --body "$text"
     echo "COMMENTED:${issue_num}"
     ;;
@@ -750,6 +848,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage create-epic "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     epic_url=$(gh issue create --repo "$REPO" \
       --title "$title" \
@@ -845,6 +945,16 @@ SPLICE_EOF
     body_file="${2:?Usage: create-fix-issue <title> <body_file> [--cap <c1,c2>] [--defer] [--skip-validation]}"
     shift 2
 
+    # Same rule as create-story, checked here first so nothing at all runs for
+    # a marked body that is not a --defer draft.
+    fix_defer=0
+    for fix_arg in "$@"; do
+      if [ "$fix_arg" = "--defer" ]; then fix_defer=1; fi
+    done
+    if [ "$fix_defer" = 0 ] && [ -f "$body_file" ]; then
+      private_marker_refuse create-fix-issue "$body_file" || exit 1
+    fi
+
     out=$(bash "$0" create-story 0 "$title" "$body_file" "$@") || {
       echo "$out"
       echo "ERROR: create-fix-issue aborted — create-story failed."
@@ -874,6 +984,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage create-community-issue "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     issue_url=$(gh issue create --repo "$REPO" \
       --title "$title" \
@@ -901,6 +1013,7 @@ SPLICE_EOF
     strict_check_title create-tooling-issue "$title" || exit 1
     strict_stage_body create-tooling-issue "$body_file" || exit 1
     body_copy="$STRICT_BODY_COPY"
+    private_marker_refuse create-tooling-issue "$body_copy" || exit 1
 
     # gh reads GH_REPO as a default repository and GH_HOST / GH_ENTERPRISE_TOKEN
     # as the host and its token; unsetting them keeps the target github.com and
@@ -1013,6 +1126,8 @@ SPLICE_EOF
     fi
     strict_stage_body "$verb" "$body_file" || exit 1
     body_copy="$STRICT_BODY_COPY"
+    # Neither verb files a private draft: a marked body goes to file-private-fix.
+    private_marker_refuse "$verb" "$body_copy" || exit 1
     # materialize-issue reads a `<!-- cap: ... -->` body marker when no --cap
     # is given and applies it as labels; a bad tag there fails the label call
     # after the issue exists. Tags come from --cap only.
@@ -1092,6 +1207,113 @@ SPLICE_EOF
     fi
     ;;
 
+  file-private-fix)
+    # Strict front door for a PRIVATE security fix (canon 2026-12-23: an
+    # agent-found security fix is filed and built private). It files a private
+    # project draft through `create-story 0 ... --defer` and makes no issue, so
+    # the body and the title stay out of public view. The rules are those of
+    # file-fix (autonomous refusal, title check, body from scratch, cap
+    # vocabulary, no other flag, validation always on), plus:
+    #   - the first line is exactly `<!-- private-security-draft -->`;
+    #   - the body holds no `<!-- owner-flow -->` and no `<!-- owner-followup -->`
+    #     (any case, any spacing): those route a draft to an owner or to the
+    #     public publish path;
+    #   - no `## Protected Paths` section (as file-fix).
+    # The draft stays at status Draft: the preflight holds it with reason
+    # private_security_draft. Only the founder's release (techlead
+    # --release-private) makes it public, by filing a new body without the
+    # marker. Messages here never print the body or the title.
+    verb="$cmd"
+    if [ $# -lt 2 ]; then
+      echo "ERROR: ${verb} refused — needs <title> <body_file>"
+      echo "Usage: file-private-fix <title> <body_file> [--cap <tag>]..."
+      exit 1
+    fi
+    strict_refuse_autonomous "$verb" || exit 1
+    title="$1"
+    body_file="$2"
+    shift 2
+    caps=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --cap)
+          if [ $# -lt 2 ]; then
+            echo "ERROR: ${verb} refused — --cap needs one tag (allowed: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          tag="$2"
+          if ! [[ "$tag" =~ ^[a-z]+$ ]] || [[ " ${CAP_VOCABULARY} " != *" ${tag} "* ]]; then
+            echo "ERROR: ${verb} refused — unknown cap tag: ${tag} (allowed, one per --cap: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          caps="${caps}${caps:+,}${tag}"
+          shift 2
+          ;;
+        *)
+          echo "ERROR: ${verb} refused — argument not allowed: $1 (only --cap <tag> may follow the two positionals)"
+          exit 1
+          ;;
+      esac
+    done
+    strict_check_title "$verb" "$title" || exit 1
+    strict_stage_body "$verb" "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
+    pm_rc=0
+    python3 -I "${STRICT_SCRIPT_DIR}/lib/private-marker.py" private-fix "$body_copy" >/dev/null 2>&1 || pm_rc=$?
+    case "$pm_rc" in
+      0) ;;
+      4) echo "ERROR: ${verb} refused — the first line of the body must be exactly: <!-- private-security-draft -->"; exit 1 ;;
+      5) echo "ERROR: ${verb} refused — the body has an owner-flow or owner-followup marker (a private fix is not routed to an owner or to the publish path)"; exit 1 ;;
+      *) echo "ERROR: ${verb} refused — the body could not be checked for its markers (fail closed)"; exit 1 ;;
+    esac
+    if LC_ALL=C grep -qiE -e '<!--[[:space:]]*cap[[:space:]]*:' -- "$body_copy"; then
+      echo "ERROR: ${verb} refused — body contains a '<!-- cap: -->' marker; give tags with --cap <tag> instead"
+      exit 1
+    fi
+    pp_script="${STRICT_SCRIPT_DIR}/lib/strict-protected-paths.py"
+    pp_rc=0
+    pp_out=$(python3 -I "$pp_script" body-check "$body_copy" 2>&1) || pp_rc=$?
+    if [ "$pp_rc" -eq 3 ]; then
+      echo "ERROR: ${verb} refused — body has a '## Protected Paths' section (the section that lets an owner run change protected paths)."
+      exit 1
+    elif [ "$pp_rc" -eq 4 ]; then
+      echo "ERROR: ${verb} refused — body has a NUL or another control character (only tab and line ends are allowed)"
+      exit 1
+    elif [ "$pp_rc" -ne 0 ]; then
+      echo "ERROR: ${verb} refused — could not check the body for a '## Protected Paths' section"
+      exit 1
+    fi
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+
+    if [ ! -f "$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py" ]; then
+      echo "ERROR: ${verb} refused — preflight parser not found, so the body cannot be validated"
+      exit 1
+    fi
+    if ! VALIDATE_NO_OVERRIDE_HINT=1 bash "$0" validate-story-body "$body_copy" 0; then
+      echo "ERROR: ${verb} aborted — body failed validation; nothing was created (${verb} has no override)."
+      exit 1
+    fi
+
+    pf_args=(0 "$title" "$body_copy" --defer)
+    if [ -n "$caps" ]; then pf_args+=(--cap "$caps"); fi
+    # Not exec: the EXIT trap removes the private copy afterwards. The create
+    # output is printed only on success: on a failure it could hold the title.
+    if ! pf_out=$(bash "$0" create-story "${pf_args[@]}" 2>&1); then
+      # One line may be passed on: the id of a draft that exists without a
+      # status, so a retry does not make a second one. Id only, no title.
+      pf_half=$(printf '%s\n' "$pf_out" | grep -oE 'draft PVTI_[A-Za-z0-9_-]+ exists without a status' | head -1 || true)
+      echo "ERROR: ${verb} — the private draft could not be created (create-story failed; its output is not shown, it can hold private text)"
+      if [ -n "$pf_half" ]; then echo "$pf_half"; fi
+      exit 1
+    fi
+    pf_id=$(printf '%s\n' "$pf_out" | grep -oE '^CREATED_DRAFT:[^[:space:]]+$' | tail -1 || true)
+    if [ -z "$pf_id" ]; then
+      echo "ERROR: ${verb} — the draft item id could not be read from the create output"
+      exit 1
+    fi
+    echo "$pf_id"
+    ;;
+
   file-adr)
     # File the issue that scripts/adr-publish.sh reads (README "ADR publish"):
     # a locked `internal` issue with one adr-publish block, filed by Reeve's
@@ -1118,6 +1340,7 @@ SPLICE_EOF
     strict_check_title file-adr "$title" || exit 1
     strict_stage_body file-adr "$body_file" || exit 1
     body_copy="$STRICT_BODY_COPY"
+    private_marker_refuse file-adr "$body_copy" || exit 1
     adr_check() {  # adr_check pre|post <args>: adr_publish.py rules, one import
       ADR_SCRIPTS="$STRICT_SCRIPT_DIR" python3 -I -c '
 import os, sys
