@@ -427,6 +427,41 @@ no argument that widens what they do, so they are safe to allow by prefix:
   `dependencies` label. Output: as `create-fix-issue`
   (`CREATED_ISSUE:<item>:#<number>`).
 
+- `file-private-fix <title> <body_file> [--cap <tag>]...` files a private
+  security fix as a project draft, never as an issue. It runs the `file-fix`
+  checks (not `--pin`), and the first line of the body must be exactly
+  `<!-- private-security-draft -->`. The body must not have an
+  `<!-- owner-flow -->` or `<!-- owner-followup -->` marker, or a
+  `## Protected Paths` section. The draft stays at status Draft, and the
+  preflight holds it (`private_security_draft`). Output:
+  `CREATED_DRAFT:<item id>`. No message holds the title or the body.
+
+These paths refuse a body or text that has the `<!-- private-security-draft -->`
+marker, before they create or write anything:
+
+- `pipeline-helper.sh`: `create-story` and `create-fix-issue` (a marked body
+  only with `--defer`), `file-fix`, `file-fix-protected`, `create-epic`,
+  `create-community-issue`, `create-tooling-issue`, `file-adr`,
+  `materialize-issue`, `edit-body`, `append-section`, `comment` and
+  `comment-inline`. The verbs that read a body file check one private copy
+  and send that copy.
+- `po-act.sh`: `log`, `rerun <pr> <comment>`, `block` (before the status
+  changes) and `unblock`.
+- `fsm/adapters.py`: every `gh` call of the supervisor (PR title, PR body,
+  comments).
+- `project-queue.sh materialize`, the one place a draft becomes an issue: it
+  reads the draft body first, and refuses a marked body, a body it cannot
+  read, and an item that is not a draft.
+
+Not guarded, because no private text reaches them: the fixed quarantine
+comment in `agent-dispatch.sh` and the ADR publish PR in `adr_publish.py`
+(its text comes from a public issue). A path that is not listed has no check.
+The marker is found in any case and with any spacing. If the text cannot be
+checked, the path refuses. There is no bypass flag and no environment
+variable. The founder's release files a new body without the marker and
+deletes the old draft. To name the marker in public text, write
+`private-security-draft` without the comment signs.
+
 `file-fix` refuses a body that has a `## Protected Paths` section. That
 section lets an owner run change protected paths (`epic.protected_allowlist`,
 `scripts/fsm/EPIC-DESIGN.md`), but only after an independent judge (or a

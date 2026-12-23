@@ -141,14 +141,29 @@ data = graphql({
 })
 item_id = data['addProjectV2DraftIssue']['projectItem']['id']
 
-graphql({
-    'query': (
-        'mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){'
-        'updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,'
-        'value:{singleSelectOptionId:$o}}){projectV2Item{id}}}'
-    ),
-    'variables': {'p': project_id, 'i': item_id, 'f': field_id, 'o': option_id}
-})
+# The draft exists now. If the status write fails, say so with the item id
+# only (no title, no gh text): a retry must not make a second draft.
+r = subprocess.run(
+    ['gh', 'api', 'graphql', '--input', '-'],
+    input=json.dumps({
+        'query': (
+            'mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){'
+            'updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,'
+            'value:{singleSelectOptionId:$o}}){projectV2Item{id}}}'
+        ),
+        'variables': {'p': project_id, 'i': item_id, 'f': field_id, 'o': option_id}
+    }).encode(),
+    capture_output=True
+)
+status_ok = r.returncode == 0
+if status_ok:
+    try:
+        status_ok = not json.loads(r.stdout).get('errors')
+    except ValueError:
+        status_ok = False
+if not status_ok:
+    print('draft %s exists without a status' % item_id, file=sys.stderr)
+    sys.exit(1)
 
 print(json.dumps({
     'item_id': item_id,
@@ -889,7 +904,8 @@ cmd_materialize() {
         exit 1
     }
 
-    GQ_ITEM_ID="$item_id" GQ_REPO_ID="$repo_node_id" python3 - <<'PYEOF'
+    GQ_ITEM_ID="$item_id" GQ_REPO_ID="$repo_node_id" \
+        GQ_MARKER_CHECK="$(cd "$(dirname "$0")" && pwd)/lib/private-marker.py" python3 - <<'PYEOF'
 import json, os, subprocess, sys
 
 
@@ -912,6 +928,60 @@ def graphql(payload):
 
 item_id = os.environ['GQ_ITEM_ID']
 repo_id = os.environ['GQ_REPO_ID']
+
+# 0. Read the draft body first and refuse a private security draft. This is
+# the one place every draft-to-issue conversion goes through (materialize-issue,
+# create-story, po-act.sh dispatch), so a marked body can never become a
+# public issue by a conversion. Fail closed: a body that cannot be read, or
+# an item that is not a draft, is refused too, and nothing is converted. The
+# error never prints the body. The marker pattern is in lib/private-marker.py.
+def read_draft_body(item_id):
+    """The DraftIssue content of the item as a dict ({} when it is not a
+    draft), or None when it cannot be read. Prints nothing."""
+    r = subprocess.run(
+        ['gh', 'api', 'graphql', '--input', '-'],
+        input=json.dumps({
+            'query': ('query($id:ID!){node(id:$id){...on ProjectV2Item{content{'
+                      '...on DraftIssue{body}}}}}'),
+            'variables': {'id': item_id}
+        }).encode(),
+        capture_output=True
+    )
+    if r.returncode != 0:
+        return None
+    try:
+        resp = json.loads(r.stdout)
+    except ValueError:
+        return None
+    if not isinstance(resp, dict) or resp.get('errors') or not isinstance(resp.get('data'), dict):
+        return None
+    node = resp['data'].get('node')
+    if not isinstance(node, dict):
+        return None
+    content = node.get('content')
+    return content if isinstance(content, dict) else {}
+
+
+body_content = read_draft_body(item_id)
+if body_content is None or 'body' not in body_content:
+    print('Error: materialize refused: the draft body could not be read '
+          '(is the item a draft?). Nothing was converted.', file=sys.stderr)
+    sys.exit(1)
+chk = subprocess.run(
+    ['python3', '-I', os.environ['GQ_MARKER_CHECK'], 'check', '-'],
+    input=(body_content.get('body') or '').encode('utf-8'),
+    capture_output=True
+)
+if chk.returncode == 3:
+    print('Error: materialize refused: the draft body has the private-security-draft '
+          'marker, so it must not become a public issue. Nothing was converted. '
+          'To name the marker in public text, write private-security-draft without the comment signs.',
+          file=sys.stderr)
+    sys.exit(1)
+if chk.returncode != 0:
+    print('Error: materialize refused: the draft body could not be checked for the '
+          'private-security-draft marker. Nothing was converted.', file=sys.stderr)
+    sys.exit(1)
 
 # 1. Convert the draft to a real issue in this repo (item id is preserved).
 data = graphql({

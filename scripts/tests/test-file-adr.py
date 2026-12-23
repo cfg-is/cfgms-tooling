@@ -146,7 +146,7 @@ class FileAdr(unittest.TestCase):
         os.makedirs(os.path.join(s, "fsm"))
         os.makedirs(os.path.join(self.repo, ".pipeline-scratch"))
         subprocess.run(["git", "init", "-q", self.repo], check=True, stdin=subprocess.DEVNULL)
-        for f in ("pipeline-helper.sh", "adr_publish.py", "lib/strict-body-read.py",
+        for f in ("pipeline-helper.sh", "adr_publish.py", "lib/strict-body-read.py", "lib/private-marker.py",
                   "fsm/secrets_scan.py", "fsm/runtime.py", "fsm/outputs.py", "fsm/basebranch.py"):
             shutil.copy(os.path.join(SRC, f), os.path.join(s, f))
         for f in os.listdir(os.path.join(SRC, "lib")):
