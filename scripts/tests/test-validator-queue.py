@@ -245,7 +245,8 @@ class Gate(Base):
 
     def test_a_setting_that_is_no_number_does_not_hold_every_validator(self):
         run = {"CFGMS_FSM_RUN_ID": "epic-1-x", "CFGMS_TEST_LOADAVG": "1 1 1"}
-        for bad in ({"CFGMS_AGENT_CPU_LOAD": "nan"}, {"CFGMS_AGENT_CPU_CEIL": "inf"}):
+        for bad in ({"CFGMS_AGENT_CPU_LOAD": "nan"}, {"CFGMS_AGENT_CPU_CEIL": "inf"},
+                    {"CFGMS_AGENT_MEM_CEIL": "nan"}, {"CFGMS_AGENT_DISK_CEIL": "nan"}):
             self.assertIn("CAPACITY_OK", self.cap("--kind", "review", **run, **bad), bad)
 
     def test_override_counts_for_the_launch_only(self):

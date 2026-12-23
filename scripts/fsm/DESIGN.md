@@ -165,7 +165,10 @@ did not answer a VALIDATE failure (for example the first fix-pr session).
 ### 5.3 Timeouts (from measured data, 2026-11-06)
 story-review p50 46 min / p90 134 min (n=737); one `make test-agent-complete`
 p50 37 min / p90 49 min (n=992). Defaults (env-overridable, recorded):
-agent session 180 min, validator 75 min, whole run 8 h. The lease is renewed by
+agent session 180 min, validator 75 min (once 30 min more,
+`CFGMS_VALIDATOR_EXTEND_MIN`, when the 15-minute load is above the core count
+at the limit; a flake rerun is a run of its own with the same limit and
+extension), whole run 8 h. The lease is renewed by
 the supervisor every 30 min and re-checked before PUBLISH. Timeouts kill
 containers with `docker kill` + `docker rm -f` after `timeout … docker wait`
 (killing the `docker` client does not stop a container).
@@ -276,8 +279,9 @@ the shared named volumes of the agent containers:
   `~/.cache/cfgms-validator/shared/<UTC day>-<image id>/`
   (`CFGMS_VALIDATOR_HOME`, `validator.shared_cache`). A new day or a new
   image starts an empty generation; a generation that no run used for
-  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default: two validator time limits plus
-  30 minutes, 3 hours with the limit of 75 minutes; a flake rerun uses the
+  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default: two validator time limits, each
+  with its extension of 30 minutes, plus 30 minutes, 4 hours with the limit of
+  75 minutes; a flake rerun uses the
   generation again) is removed. Its last use
   is the mtime of its `.last-used`, else of the folder; a symlink in
   `shared/` is never followed or removed. Two callers apply this one rule

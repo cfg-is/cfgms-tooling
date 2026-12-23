@@ -618,7 +618,8 @@ def describe(res, minutes):
         return "failure", (f"make test-agent-complete failed (exit {code}); "
                            "the log is on the validator host")
     if res.get("timed_out"):
-        why = f"timed out after {minutes} min"
+        # the limit, or the limit and its extension (validator.extend_min)
+        why = f"timed out after {max(minutes, res.get('duration_seconds', 0) // 60)} min"
     elif code is None:
         why = "the container did not start or could not be read"
     else:
@@ -640,7 +641,8 @@ def capacity_lock(home, wait):
 
 
 def renew_for_rerun(home, svc, t, token):
-    """Before a flake rerun (validator.run_validator `before_rerun`): renew
+    """Before a flake rerun, and before a run at its time limit goes on
+    (validator.run_validator `before_rerun`): renew
     the lease val-<target> for a full TTL (timeout + 30 min, which covers the
     rerun's capacity wait, at most RERUN_GATE_WAIT_SECS = 10 min by default,
     and the rerun itself), and set `renewed_epoch` in this run's owner
