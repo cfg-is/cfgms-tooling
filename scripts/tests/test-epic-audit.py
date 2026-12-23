@@ -718,11 +718,15 @@ class EpicAudit(ac.AuditClose):
         self.assertTrue(self.lines[-1].endswith(":repair=3"), self.lines)
         self.assertIn("- 101-R1: a.go: first\n- 101-R2: b.go: second\n- 101-R3: c.go: third\n", self.ctx_text())
 
-    def test_a_pass_of_an_account_without_write_access_is_unknown_not_ignored(self):
+    def test_a_pass_of_a_gone_account_is_unknown_but_a_stranger_is_ignored(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         rc = ac.review_comment
-        perms = {"rev": "write", "orc-bot": "admin"}          # mallory: GitHub answers 404
-        for comments, want in (
+        perms = {"rev": "write", "orc-bot": "admin", "stranger": "read", "nobody": "none"}
+        for who in ("stranger", "nobody"):      # exists, no write access: ignored, always
+            self.repair_world(comments=[rc(login=who), rc("Can hurt: no - x\n", login=who)], perms=perms)
+            self.context()
+            self.assertTrue(self.lines[-1].endswith(":repair=0"), (who, self.lines))
+        for comments, want in (                 # mallory: GitHub answers 404 (gone)
                 ([rc(), rc(login="mallory")], "unknown"),
                 ([rc(), rc("Can hurt: no - x\n", login="mallory")], "unknown"),
                 ([rc(login="mallory"), rc(ac.REPAIR_LIST, login="orc-bot")], "2"),   # orc's list clears it

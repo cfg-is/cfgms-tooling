@@ -50,9 +50,10 @@ comment is no heading.
 Unknown (never zero). A PASS with a heading that is not exactly one valid
 heading, an item that does not parse, or a "Can hurt: yes|no" line and no valid
 list is unknown (`unparsable:<PR>`), and so is anything that could not be
-read: also a PASS of an account without write access (or a renamed or removed
-one) that has a list or a "Can hurt:" line (`untrusted_review:<PR>:<login>`; a
-PASS of it with neither is ignored), and a search that GitHub says is incomplete
+read: also a PASS of an account that is gone (GitHub answers 404: renamed or
+removed) that has a list or a "Can hurt:" line (`untrusted_review:<PR>:<login>`;
+a PASS of it with neither is ignored). An account that exists without write
+access (200, read or none) is ignored, always, and a search that GitHub says is incomplete
 (`search_incomplete`: ask again). Over the maxima (200 PRs, 500 items) the answer
 is `too_many_prs` or `too_many_items`: orc cannot correct that, a person raises the
 limit in this file. `--repaired` is a claim: the audit names the evidence of each
@@ -285,17 +286,21 @@ def pr_repair(repo, pr, gh, comments):
             except Exception as exc:
                 if not not_found(exc):
                     return [], "permission_unreadable:%d" % pr
-                perm = ""
-            trusted[login] = perm in supervisor.TRUSTED_PERMS
+                perm = None                      # 404: the account is gone
+            # True: write access. False: an account that exists (read or none; a
+            # stranger on a public repo): ignored. None: the account is gone.
+            trusted[login] = None if perm is None else perm in supervisor.TRUSTED_PERMS
         try:
             parsed = parse_repair(body)
         except Unparsable:
             parsed = False
         if not trusted[login]:
-            # an account without write access (or one that was renamed or removed:
-            # GitHub answers 404 for it): a PASS of it that says anything about
-            # findings is unknown, not ignored. Orc's later list clears it.
-            if parsed is not None:
+            # An account that exists without write access (GitHub answers 200 with
+            # read or none) is ignored, always: a stranger cannot hold an epic.
+            # An account that is gone (renamed or removed: 404) may have been a
+            # reviewer: its PASS with a list or a "Can hurt:" line is unknown.
+            # Orc's later list clears it.
+            if trusted[login] is None and parsed is not None:
                 pending = "untrusted_review:%d:%s" % (pr, login)
             continue
         if parsed is False:
