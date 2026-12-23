@@ -15,7 +15,7 @@ lists every one of them under one heading:
     - R2: <file>: <text>
 
 The pull request merges; the owner repairs the items in its next slice; the
-epic does not close while one is open. The id of an item is `<PR>-R<n>`.
+epic does not close while one is open. The id of an item is `<PR>-<8 hex>` (see `item_id`).
 
 collect(repo, n, gh, comments, run_prs) -> (items, why)
     items  [{"id", "pr", "file", "text"}] of the findings to repair
@@ -33,7 +33,7 @@ head branch matches exactly.
 Which comments. EVERY comment of the PR that fsm/landing.py reads as a PASS
 verdict (review_verdict), by an account with write access (the supervisor's
 TRUSTED_PERMS), in time order. Their items are joined: the same file and text
-once, numbered again `<PR>-R<n>`. A later review, PASS or FAIL, never removes an
+once, with the id of `item_id` (`<PR>-<8 hex of sha256(file NUL text)>`). A later review, PASS or FAIL, never removes an
 earlier item. A FAIL adds none. A lookup that fails other than "not found" is
 unknown. Reviews from before this rule (no heading and no "Can hurt:" line)
 read as no list.
@@ -271,7 +271,7 @@ def merged_slice(repo, n, pr, gh):
 def pr_repair(repo, pr, gh, comments):
     """(items, why) of one merged PR: the items of ALL its trusted PASS
     comments, in time order, the same file and text once, numbered again
-    (`<PR>-R<n>`): a later PASS never removes an earlier item.
+    (`<PR>-<8 hex>`): a later PASS never removes an earlier item.
 
     A trusted PASS whose list cannot be read makes the PR `unknown`, until a
     LATER trusted PASS has a list that can be read (the way out: orc posts the
@@ -290,9 +290,9 @@ def pr_repair(repo, pr, gh, comments):
             continue
         login = (c.get("user") or {}).get("login") if isinstance(c.get("user"), dict) else None
         if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
-            continue
-        if login == "ghost" and login not in trusted:
-            trusted[login] = None           # GitHub's name for a deleted account (200 read)
+            login = "-"                     # no user, or no valid name: a gone account
+        if login in ("ghost", "-") and login not in trusted:
+            trusted[login] = None           # `ghost`: GitHub's name for a deleted account (200 read)
         if login not in trusted:
             try:
                 perm = (gh(["repos/%s/collaborators/%s/permission" % (repo, login)]) or {}).get("permission")
@@ -328,8 +328,20 @@ def pr_repair(repo, pr, gh, comments):
                 found.append((f, t))
     if pending:
         return [], pending
-    return [{"id": "%d-R%d" % (pr, k), "pr": pr, "file": f, "text": t}
-            for k, (f, t) in enumerate(found, 1)], None
+    out, ids = [], {}
+    for f, t in found:
+        iid = item_id(pr, f, t)
+        if ids.setdefault(iid, (f, t)) != (f, t):
+            return [], "id_collision:%d" % pr     # two different items, one id
+        out.append({"id": iid, "pr": pr, "file": f, "text": t})
+    return out, None
+
+
+def item_id(pr, file, text):
+    """`<PR>-<8 hex>`: the same file and text is the same id for ever, also after
+    a review comment is edited or deleted. `R<n>` stays in the review comment only."""
+    digest = hashlib.sha256(file.encode() + b"\0" + text.encode()).hexdigest()
+    return "%d-%s" % (pr, digest[:8])
 
 
 def collect(repo, n, gh, comments, run_prs=()):

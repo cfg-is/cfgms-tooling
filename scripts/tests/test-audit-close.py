@@ -242,6 +242,9 @@ def write_run(base, run_id, epic, transitions, done=True, age=10000):
 
 
 REPAIR_LIST = "### Findings to repair\n- R1: pkg/a.go: names a stale flag\n- R2: docs/b.md: typo\n"
+# the ids are fixed by the file and the text (sha256 of file NUL text, 8 hex): they are literals on purpose
+ID1, ID2 = "101-09b1ee39", "101-cc6ac59d"       # pkg/a.go "names a stale flag", docs/b.md "typo"
+ID_TYPO = "101-934aae84"                          # a.go "a typo in a comment"
 
 
 def review_comment(extra=None, login="rev", verdict="PASS"):
@@ -418,7 +421,7 @@ class AuditClose(unittest.TestCase):
         write_run(self.runs, RUN, 7, REPORT)
         self.repair_world()
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R1, 101-R2)"])
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s, %s)" % (ID1, ID2)])
         self.assertEqual([c for c in self.gh if "-X" in c["argv"]], [])
         self.assertEqual(self.pq, [])
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
@@ -426,17 +429,17 @@ class AuditClose(unittest.TestCase):
     def test_complete_needs_every_repair_id_named_as_repaired(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.repair_world()
-        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-R1", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R2)"])
-        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-R1,101-R2,999-R9")
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s)" % ID2])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "%s,%s,999-0123abcd" % (ID1, ID2))
         self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
 
     def test_a_repair_finding_in_the_record_stays_open_when_the_comment_is_gone(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.repair_world(comments=[])
-        self.context_record(RUN, "full", base=FXHEAD, repair=["101-R3"])
+        self.context_record(RUN, "full", base=FXHEAD, repair=["101-0000abcd"])
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R3)"])
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-0000abcd)"])
 
     def test_complete_refuses_when_the_repair_findings_are_unknown(self):
         write_run(self.runs, RUN, 7, REPORT)
@@ -465,8 +468,8 @@ class AuditClose(unittest.TestCase):
         fixed = review_comment("### Findings to repair\n- R1: a.go: a typo in a comment\n", login="orc-bot")
         self.repair_world(comments=[broken, fixed], perms=perms)
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R1)"])
-        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-R1")
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s)" % ID_TYPO])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", ID_TYPO)
         self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
 
     def test_no_heading_and_no_trust_and_no_slice_mean_no_repair_finding(self):
@@ -483,7 +486,7 @@ class AuditClose(unittest.TestCase):
     def test_repaired_is_for_a_complete_and_checked(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
-        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--repaired", "101-R1",
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--repaired", ID_TYPO,
                    expect_rc=2)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:incomplete_takes_no_repaired"])
         self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-x", expect_rc=2)

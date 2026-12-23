@@ -46,7 +46,7 @@ origin/main.
       origin/main), diff_failed;
     and the files changed since the base (incremental only).
   - the findings to repair (repair_findings.py): the findings that a PASS review of a
-    merged slice PR of the epic left open, ids `<PR>-R<n>`, as a fenced block
+    merged slice PR of the epic left open, ids `<PR>-<8 hex>`, as a fenced block
     of untrusted text. Each needs its own evidence of repair on origin/main; an
     unrepaired one means INCOMPLETE scope=in; `unknown` is no gap of the epic: no fix run, no
     COMPLETE, and orc corrects the list (repair_findings.py). audit-close

@@ -53,6 +53,10 @@ def c(body, assoc="OWNER", login=ME):
     return {"author_association": assoc, "body": body, "user": {"login": login}}
 
 
+def rf_id(file, text, pr=101):
+    return repair_findings.item_id(pr, file, text)
+
+
 class EpicAudit(ac.AuditClose):
     def setUp(self):
         super().setUp()
@@ -725,7 +729,38 @@ class EpicAudit(ac.AuditClose):
         self.repair_world(comments=[rc(one), rc(two), rc(""), rc(two, verdict="FAIL")])
         self.context()
         self.assertTrue(self.lines[-1].endswith(":repair=3"), self.lines)
-        self.assertIn("- 101-R1: a.go: first\n- 101-R2: b.go: second\n- 101-R3: c.go: third\n", self.ctx_text())
+        self.assertIn("- %s: a.go: first\n- %s: b.go: second\n- %s: c.go: third\n" % (rf_id("a.go", "first"), rf_id("b.go", "second"), rf_id("c.go", "third")), self.ctx_text())
+
+    def test_an_item_keeps_its_id_when_an_earlier_review_changes(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        rc = ac.review_comment
+        z = "### Findings to repair\n- R1: z.go: the last one\n"
+        want = rf_id("z.go", "the last one")
+        self.assertEqual(want, "101-" + __import__("hashlib").sha256(b"z.go\0the last one").hexdigest()[:8])
+        for before in ([], [rc("### Findings to repair\n- R1: a.go: x\n")]):
+            self.repair_world(comments=before + [rc(z)])
+            self.context()
+            self.assertIn("- %s: z.go: the last one\n" % want, self.ctx_text(), before)
+
+    def test_two_items_with_one_id_are_unknown(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        keep = repair_findings.item_id
+        repair_findings.item_id = lambda pr, f, t: "%d-00000000" % pr
+        try:
+            got = repair_findings.pr_repair(
+                "cfg-is/cfgms", 101, lambda args: {"permission": "write"},
+                lambda repo, pr: [ac.review_comment(ac.REPAIR_LIST)])
+        finally:
+            repair_findings.item_id = keep
+        self.assertEqual(got, ([], "id_collision:101"))
+
+    def test_a_pass_with_no_user_is_a_gone_account(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        c = ac.review_comment()
+        c["user"] = None
+        self.repair_world(comments=[c])
+        self.context()
+        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:repair_unknown:untrusted_review:101:-")
 
     def test_a_pass_of_ghost_is_unknown(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -784,10 +819,10 @@ class EpicAudit(ac.AuditClose):
         self.assertTrue(self.lines[0].endswith(":held=0:repair=2"), self.lines)
         text = self.ctx_text()
         self.assertIn("- findings to repair: 2\n", text)
-        self.assertIn("- 101-R1: pkg/a.go: names a stale flag\n- 101-R2: docs/b.md: typo\n", text)
+        self.assertIn("- %s: pkg/a.go: names a stale flag\n- %s: docs/b.md: typo\n" % (rf_id("pkg/a.go", "names a stale flag"), rf_id("docs/b.md", "typo")), text)
         self.assertRegex(text, r"=== EPIC-AUDIT DATA [0-9a-f]+ BEGIN repair findings ===")
         rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
-        self.assertEqual(rec["repair"], ["101-R1", "101-R2"])
+        self.assertEqual(rec["repair"], [rf_id("pkg/a.go", "names a stale flag"), rf_id("docs/b.md", "typo")])
 
     def test_context_says_unknown_never_zero(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -849,7 +884,7 @@ class EpicAudit(ac.AuditClose):
         self.assertEqual(self.lines, ["REPAIR_NOTE:7:101:areas/controller/epics/7/orc-repair-101.md:items=2"])
         text = self.note_path().read_text()
         self.assertTrue(text.startswith("area: shared\nauthor: orc\n"), text)
-        self.assertIn("- 101-R1: pkg/a.go: names a stale flag\n- 101-R2: docs/b.md: typo\n", text)
+        self.assertIn("- %s: pkg/a.go: names a stale flag\n- %s: docs/b.md: typo\n" % (rf_id("pkg/a.go", "names a stale flag"), rf_id("docs/b.md", "typo")), text)
         before = self.note_path().stat().st_mtime_ns
         self.repair_note()
         self.assertEqual(self.lines, ["REPAIR_NOTE_EXISTS:7:101:areas/controller/epics/7/orc-repair-101.md:items=2"])
@@ -873,7 +908,7 @@ class EpicAudit(ac.AuditClose):
             m = re.search(r"=== FINDINGS DATA ([0-9a-f]{16}) BEGIN ===\n(.*)=== FINDINGS DATA \1 END ===\n$",
                           text, re.S)
             self.assertIsNotNone(m, text[-300:])
-            total += m.group(2).count("\n- 101-R") + m.group(2).startswith("- 101-R")
+            total += len(re.findall(r"(?m)^- 101-[0-9a-f]{8}: pkg/f", m.group(2)))
         self.assertEqual(total, 50)
         self.repair_note()                          # the same again: nothing is written
         self.assertTrue(all(l.startswith("REPAIR_NOTE_EXISTS:7:101:") for l in self.lines), self.lines)

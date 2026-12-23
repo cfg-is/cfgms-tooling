@@ -257,7 +257,7 @@
 #                                   AUDIT_CLOSE_REFUSED:<N>:held_open.
 #                                   COMPLETE is also refused while a finding to repair is open (a PASS review of
 #                                   a merged slice PR of the epic listed it under `### Findings to repair`;
-#                                   ids `<PR>-R<n>`; canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge): every id must be named in --repaired
+#                                   ids `<PR>-<8 hex>`; canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge): every id must be named in --repaired
 #                                   (read again at close, joined with the audit-context record):
 #                                   AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>) | :repair_unknown (<why>).
 #   audit-context <N> [--run manual-<UTC>]  What the epic audit reads (epic_audit.py context): the last owner

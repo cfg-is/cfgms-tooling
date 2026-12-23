@@ -52,7 +52,7 @@ refused (`mode_mismatch:<recorded>`); without --mode the recorded one is used.
 
 A COMPLETE needs (checked before anything is written; a replay of a recorded
 COMPLETE needs none): every open finding to repair named in --repaired
-(`<PR>-R<n>`, comma list; repair_findings.py: the findings that a PASS review of a
+(`<PR>-<8 hex>`, comma list; repair_findings.py: the findings that a PASS review of a
 merged slice PR of the epic left open, read again now and joined with the ids of
 the audit-context record; `repair_open (<ids>)`; `repair_unknown (<why>)` when they
 cannot be read, which is never counted as none; a PR without the heading adds
@@ -169,7 +169,7 @@ CALL_TIMEOUT = 60
 SECONDARY_BACKOFF_SECS = 60
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SCOPES = ("in", "out")
-REPAIR_ID_RE = re.compile(r"^[1-9][0-9]{0,9}-R[1-9][0-9]{0,2}$")
+REPAIR_ID_RE = re.compile(r"^[1-9][0-9]{0,9}-[0-9a-f]{8}$")
 MODES = ("full", "incremental", "light")
 # The run id of an audit that the founder asked for (orc.md "Epic audit").
 MANUAL_RUN_RE = re.compile(r"^manual-[0-9]{8}T[0-9]{4}Z?$")
@@ -792,7 +792,7 @@ def repair_gate(repo, n, repaired):
     if why:
         return "repair_unknown (%s)" % why
     ids = {i["id"] for i in items} | record_repair(n)
-    left = sorted(ids - repaired, key=lambda i: (int(i.split("-R")[0]), int(i.split("-R")[1])))
+    left = sorted(ids - repaired, key=lambda i: (int(i.split("-")[0]), i.split("-")[1]))
     return "repair_open (%s)" % ", ".join(left) if left else None
 
 
