@@ -461,7 +461,8 @@ print(json.dumps(rec, separators=(",", ":")))
 #   - CPU: the measured 5-minute load average plus CFGMS_AGENT_CPU_LOAD for
 #     each FRESH agent (started within CFGMS_AGENT_FRESH_SECONDS, default 300:
 #     the load average has not caught up with it yet) is under
-#     CFGMS_AGENT_CPU_CEIL (default 0.65) of the cores. An agent past that
+#     CFGMS_AGENT_CPU_CEIL (default 0.65) of the cores, or under the load in
+#     ~/.config/cfgms/cpu-load-ceiling (see below). An agent past that
 #     window counts at its measured load only: owners mostly wait on the model
 #     and burst only for builds and tests.
 # Memory and CPU admit a start while measured use is under the ceiling
@@ -476,6 +477,20 @@ print(json.dumps(rec, separators=(",", ":")))
 # usual, then admits (CAPACITY_OK ... (gate off), JSON "gate": "off"). Every
 # launch path asks this function (po-act.sh, the FSM capacity probe
 # fsm/adapters.py capacity_ok, review-pr), so the override reaches them all.
+# It counts for the launch only: a supervisor inherits the environment of its
+# launch and lives for hours, so a `review` ask from inside an FSM run (its
+# validators; CFGMS_FSM_RUN_ID is set) ignores CFGMS_AGENT_CAPACITY_GATE,
+# CFGMS_AGENT_REVIEW_RESERVE and CFGMS_AGENT_MEM_BURST_MB.
+#
+# Host CPU ceiling: ~/.config/cfgms/cpu-load-ceiling
+# (CFGMS_CPU_LOAD_CEILING_FILE) holds one number, the 5-minute load under
+# which a start is admitted. It is read at each check, so a change reaches
+# runs that are live. A set CFGMS_AGENT_CPU_CEIL goes before the file. A
+# value that is not a number above 0 and at most 4 x cores is not used, and
+# the answer says so.
+#
+# Validator queue: with free slots, the validator that waits longest starts
+# first, over all runs and PR validators (fsm/validator_queue.py).
 #
 # All thresholds are env-overridable; the per-agent RAM/disk figures default to
 # the docker run reservations (--memory=4g, plus a disk allowance covering the
@@ -503,6 +518,10 @@ _capacity_compute() {
   # is well under them. The launch limit (CFGMS_AGENT_LAUNCH_LIMIT) holds only
   # launches and is not reduced by the reserve: reviews never wait on it.
   local mode="${1:-line}" kind="${2:-launch}" running docker_root
+  if [[ "$kind" == review && -n "${CFGMS_FSM_RUN_ID:-}" ]]; then
+    # the launch override does not reach the validators of the run
+    local -x CFGMS_AGENT_CAPACITY_GATE=on CFGMS_AGENT_REVIEW_RESERVE="" CFGMS_AGENT_MEM_BURST_MB=""
+  fi
   # Where docker is absent (CI lint/test containers, a non-Docker host) there are
   # by definition zero agent containers running. Guard the probe: without the
   # guard the missing binary exits 127 mid-pipeline and `set -e` aborts the whole
@@ -541,7 +560,8 @@ _capacity_compute() {
   fi
   CAP_MODE="$mode" CAP_KIND="$kind" CAP_RUNNING="${running:-0}" CAP_DOCKER_ROOT="$docker_root" \
   CAP_RESERVED="$reserved" CAP_CONTAINER_IDS="$container_ids" CAP_RUNTIME_PRESENT="$runtime_present" \
-  CAP_RUNTIME="$CFGMS_CONTAINER_RUNTIME" \
+  CAP_RUNTIME="$CFGMS_CONTAINER_RUNTIME" CAP_QUEUE="$(dirname "$FSM_RUNINDEX_PY")/validator_queue.py" \
+  CAP_CEIL_FILE="${CFGMS_CPU_LOAD_CEILING_FILE:-${HOME}/.config/cfgms/cpu-load-ceiling}" \
   CAP_WORKTREE="$WORKTREE_BASE" CAP_FSM_RUNS="${CFGMS_FSM_RUNS_DIR:-${HOME}/.cache/cfgms-fsm-runs}" \
   python3 - <<'PY'
 import os
@@ -985,15 +1005,36 @@ else:
 fresh = fresh_containers + reserved_runs
 used_cpu = load5 + fresh * per_cpu_load
 budget_cpu = cpu_ceil * ncpu
+ceil_text = f"{cpu_ceil} x {ncpu} cores"
+ceil_source = "env" if os.environ.get("CFGMS_AGENT_CPU_CEIL") else "default"
+if ceil_source == "default":
+    # The host's own ceiling, as a load. Read at each check.
+    try:
+        with open(os.environ.get("CAP_CEIL_FILE", ""), encoding="utf-8") as _fh:
+            _raw = _fh.read(64).strip()
+    except FileNotFoundError:
+        _raw = None
+    except Exception:
+        _raw = "unreadable"
+    if _raw is not None:
+        try:
+            _load = float(_raw)
+        except ValueError:
+            _load = 0.0
+        if math.isfinite(_load) and 0 < _load <= 4 * ncpu:
+            budget_cpu, ceil_source, ceil_text = _load, "file", "host file"
+        else:
+            ceil_source = "file_invalid"
+            ceil_text += "; cpu-load-ceiling file invalid: default used"
 slots["cpu"] = max(0, slots_under(budget_cpu, used_cpu, per_cpu_load))
-cpu = {"ncpu": ncpu, "ceil": cpu_ceil, "budget": round(budget_cpu, 2),
+cpu = {"ncpu": ncpu, "ceil": cpu_ceil, "ceil_source": ceil_source, "budget": round(budget_cpu, 2),
        "load1": round(loadavg[0], 2) if loadavg else None,
        "load5": round(load5, 2), "fresh": fresh, "fresh_containers": fresh_containers,
        "fresh_runs": reserved_runs, "fresh_seconds": int(fresh_window),
        "per_agent_load": per_cpu_load, "used": round(used_cpu, 2),
        "fallback": cpu_fallback, "slots": slots["cpu"]}
 cpu_detail = (f"cpu load5={cpu['load5']} fresh={fresh} per_agent={per_cpu_load} "
-              f"used={cpu['used']} budget={cpu['budget']} ({cpu_ceil} x {ncpu} cores)"
+              f"used={cpu['used']} budget={cpu['budget']} ({ceil_text})"
               + (f" fallback={cpu_fallback}" if cpu_fallback else ""))
 # Runaway backstop: never more than 2 x ncpu agents regardless of headroom.
 slots["count"] = max(0, int(2 * ncpu) - running)
@@ -1031,6 +1072,18 @@ if kind != "review" and launch_slots < free:
 # (po-act.sh _capacity_owner_ok, po-cycle-preflight.py capacity_free_slots).
 owner_free = max(0, min(launch_slots, raw_free - reserve))
 gate = "off" if GATE_OFF else "on"
+# The validator queue. Asked with no free slot too: the ask is what keeps the
+# caller's place. Any error admits, as before the queue.
+queue = None
+if kind == "review" and gate == "on" and (os.environ.get("CFGMS_FSM_RUN_ID")
+                                          or os.environ.get("CFGMS_CAPACITY_WAITER")):
+    try:
+        queue = subprocess.run([sys.executable, os.environ["CAP_QUEUE"], "ask", str(free)],
+                               capture_output=True, text=True, timeout=60).stdout.strip()
+    except Exception:
+        queue = None
+    if queue and queue.startswith("QUEUE_WAIT:") and free >= 1:
+        free, reason = 0, "queue"
 if gate == "off":
     # The one override: computed as usual, then admitted.
     free = max(free, 1)
@@ -1042,7 +1095,7 @@ if os.environ.get("CAP_MODE") == "json":
                       "kind": kind, "review_reserve": reserve,
                       "reserve_applied": reserve_applied, "raw_free_slots": raw_free,
                       "launch_limit": launch_limit, "launch_slots": launch_slots,
-                      "owner_free_slots": owner_free, "gate": gate,
+                      "owner_free_slots": owner_free, "gate": gate, "queue": queue,
                       "cpu": cpu, "cpu_detail": cpu_detail,
                       "memory": memory, "memory_detail": mem_detail}))
 else:
@@ -1053,6 +1106,9 @@ else:
         print(f"CAPACITY_FULL:{reason}:slots=0 ({mem_detail})")
     elif reason == "cpu":
         print(f"CAPACITY_FULL:{reason}:slots=0 ({cpu_detail})")
+    elif reason == "queue":
+        _n, _, _who = queue[len("QUEUE_WAIT:"):].partition(":")
+        print(f"CAPACITY_FULL:queue:slots=0 ({_n} wait longer, first {_who})")
     elif reason == "launch_limit":
         print(f"CAPACITY_FULL:{reason}:slots=0 (running={running} limit={launch_limit})")
     else:
@@ -3398,7 +3454,8 @@ Commands:
   capacity [--json] [--kind launch|review]  Resource admission gate: CAPACITY_OK:slots=<n> (rc0) / CAPACITY_FULL:<binding>:slots=0 (rc1);
                                             launch (default) keeps CFGMS_AGENT_REVIEW_RESERVE slots (default 1) free for reviews and validators
                                             near a ceiling and is held at CFGMS_AGENT_LAUNCH_LIMIT agents (default 12).
-                                            Ceilings from measured use: 5-min load < CFGMS_AGENT_CPU_CEIL (0.65) x cores, counting
+                                            Ceilings from measured use: 5-min load < CFGMS_AGENT_CPU_CEIL (0.65) x cores
+                                            (or the load in ~/.config/cfgms/cpu-load-ceiling), counting
                                             CFGMS_AGENT_CPU_LOAD (1.5) per agent started < CFGMS_AGENT_FRESH_SECONDS (300) ago;
                                             MemAvailable > (1 - CFGMS_AGENT_MEM_CEIL (0.75)) x MemTotal, counting CFGMS_AGENT_MEM_BURST_MB
                                             (1024) per agent started < CFGMS_AGENT_MEM_WARMUP_SECONDS (300) ago. CFGMS_AGENT_CAPACITY_GATE=off admits.
