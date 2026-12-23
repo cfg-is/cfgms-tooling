@@ -27,6 +27,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsm_testlib as L  # noqa: E402,F401  (puts scripts/fsm on sys.path)
@@ -353,6 +354,26 @@ class TestFlakeRerun(unittest.TestCase):
         r, d = self.run_v([(2, fail_log("TestSlowLease")), (0, "ok")], self.flakes())
         self.assertEqual((r["verdict"], self.gate.asked), ("pass", 1))
         self.assertGreaterEqual(self.gate.released, 1)
+
+    def test_a_rerun_at_its_time_limit_may_go_on_after_a_lease_renewal(self):
+        def case(answers):
+            """The rerun's first wait runs into the limit; its second one,
+            if any, passes. `answers`: what each lease renewal says."""
+            waits, answers = [], list(answers)
+
+            class D(FakeDocker):
+                def wait(self, n, t):
+                    waits.append(t)
+                    return None if len(waits) == 2 else self.cur[0]
+            d = D([(2, fail_log("TestSlowLease")), (0, "ok")])
+            with mock.patch.dict(os.environ, {validator.EXTEND_MIN_ENV: "30"}), \
+                 mock.patch.object(validator, "host_overloaded", lambda: True):
+                r = validator.run_validator(d, ["run", "-d"], "cfg-validate-1", 75, self.log,
+                                            flakes=self.flakes(), rerun_gate=AdmitGate(),
+                                            before_rerun=lambda: answers.pop(0))
+            return r["verdict"], waits, answers
+        self.assertEqual(case([True, True]), ("pass", [4500, 4500, 1800], []))
+        self.assertEqual(case([True, False]), ("fail", [4500, 4500], []))
 
     def test_no_capacity_keeps_the_first_fail_and_starts_no_rerun(self):
         r, d = self.run_v([(2, fail_log("TestSlowLease")), (0, "ok")], self.flakes(),

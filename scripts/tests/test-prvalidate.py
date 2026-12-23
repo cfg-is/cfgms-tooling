@@ -336,6 +336,13 @@ class TestSharedCache(unittest.TestCase):
         finally:
             shutil.rmtree(root, ignore_errors=True)
 
+    def test_a_timeout_status_names_the_time_it_ran(self):
+        for secs, want in ((4502, 75), (6303, 105), (0, 75)):
+            state, text = prvalidate.describe({"verdict": "infra_error", "timed_out": True,
+                                               "duration_seconds": secs}, 75)
+            self.assertEqual(state, "error")
+            self.assertIn(f"timed out after {want} min", text)
+
     def test_docker_argv_mounts(self):
         a = validator.docker_argv("n", "r", 1, "pr", "pr=1", "/c/repo", Path("/c/cache"),
                                   base_branch="develop", shared_cache=Path("/v/shared/g"))

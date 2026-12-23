@@ -600,8 +600,12 @@ def finite(k, d):
 per_cpu  = f("CFGMS_AGENT_CPUS", 4)
 per_disk = f("CFGMS_AGENT_DISK_GB", 8) * 1024**3
 # MemAvailable must stay above (1 - CFGMS_AGENT_MEM_CEIL) of MemTotal: 25%.
-mem_ceil  = f("CFGMS_AGENT_MEM_CEIL", 0.75)
-disk_ceil = f("CFGMS_AGENT_DISK_CEIL", 0.90)
+# A validator of a run gets the default for a nan or inf that the run kept from
+# its launch: refused each time, it would never start. Others stay refused.
+in_run = os.environ.get("CAP_KIND") == "review" and bool(os.environ.get("CFGMS_FSM_RUN_ID"))
+ceil = finite if in_run else f
+mem_ceil  = ceil("CFGMS_AGENT_MEM_CEIL", 0.75)
+disk_ceil = ceil("CFGMS_AGENT_DISK_CEIL", 0.90)
 # The 5-minute load must stay under CFGMS_AGENT_CPU_CEIL of the cores: 65%.
 cpu_ceil  = finite("CFGMS_AGENT_CPU_CEIL", 0.65)
 running = int(float(os.environ.get("CAP_RUNNING", "0") or 0))

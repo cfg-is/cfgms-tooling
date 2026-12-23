@@ -17,6 +17,7 @@ import subprocess
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsm_testlib as L  # noqa: E402
@@ -409,6 +410,51 @@ class TestValidatorAndAgentArgv(RepoCase):
         self.assertIn("--entrypoint", argv)
         self.assertEqual(argv[argv.index("--entrypoint") + 1], validator.VALIDATE_ENTRYPOINT)
         self.assertIn("/c/repo:/fsm/candidate:ro", argv)
+
+    def test_validator_cpu_weight_is_above_an_owner(self):
+        argv = validator.docker_argv("n", "r", 1, "issue", "", "/c/repo", Path("/c/cache"),
+                                     base_branch="develop")
+        self.assertIn("--cpu-shares=8192", argv)
+
+    def extend_case(self, codes, loads=(99.0, 99.0, 99.0), env="30", renew=None):
+        """A run whose waits answer `codes` (None: the limit passed)."""
+        waits, killed, codes = [], [], list(codes)
+
+        class D:
+            def rm_force(self, n): pass
+            def run_detached(self, argv): pass
+            def wait(self, n, t): waits.append(t); return codes.pop(0)
+            def kill(self, n): killed.append(n)
+            def logs_tail(self, n, lines): return "log"
+        with mock.patch.dict(os.environ, {validator.EXTEND_MIN_ENV: env}), \
+             mock.patch.object(validator.os, "getloadavg", lambda: loads), \
+             mock.patch.object(validator.os, "cpu_count", lambda: 16):
+            r = validator.run_validator(D(), ["run", "-d"], "cfg-validate-1", 75,
+                                        self.run / "v.log", before_rerun=renew)
+        return r["verdict"], waits, len(killed)
+
+    def test_an_overloaded_host_extends_the_time_limit_once(self):
+        long_, more = 75 * 60, 30 * 60
+        self.assertEqual(self.extend_case([None, 0]), ("pass", [long_, more], 0))
+        self.assertEqual(self.extend_case([None, 2]), ("fail", [long_, more], 0))
+        self.assertEqual(self.extend_case([None, None]), ("infra_error", [long_, more], 1))
+        self.assertEqual(self.extend_case([None, 0], renew=lambda: True), ("pass", [long_, more], 0))
+
+    def test_no_extension(self):
+        stop = ("infra_error", [75 * 60], 1)
+
+        def boom():
+            raise RuntimeError("helper")
+        self.assertEqual(self.extend_case([None], loads=(99.0, 99.0, 16.0)), stop)
+        self.assertEqual(self.extend_case([None], env="0"), stop)
+        self.assertEqual(self.extend_case([None], renew=lambda: False), stop)
+        self.assertEqual(self.extend_case([None], renew=boom), stop)
+
+    def test_extension_setting(self):
+        for text, want in (("", 30), ("0", 0), ("10", 10), ("31", 30), ("-1", 30), ("x", 30),
+                           ("5" * 5000, 30)):
+            with mock.patch.dict(os.environ, {validator.EXTEND_MIN_ENV: text}):
+                self.assertEqual(validator.extend_min(), want, text)
 
     def test_validator_timeout_kills_and_removes(self):
         calls = []
