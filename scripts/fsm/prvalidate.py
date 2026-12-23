@@ -19,7 +19,8 @@ checks (PR state, draft, base, author trust). `start` does, in order:
   3. capacity, under the host capacity lock (<home>/capacity.lock) held up
      to the run's owner record, and checked again in the run (step 5): the
      host capacity gate (kind `review`: the validator may use the shared
-     review reserve) and CFGMS_PR_VALIDATE_MAX (default 2) live PR/develop
+     review reserve; the validator that waits longest on this host goes
+     first, validator_queue.py) and CFGMS_PR_VALIDATE_MAX (default 2) live PR/develop
      runs (owner records of a living run, and running containers); full
      prints VALIDATE_DEFERRED:resources;
   4. the lease val-<target> (val-pr-N, val-develop); a living run of the same
@@ -85,6 +86,7 @@ import gitops        # noqa: E402
 import publish       # noqa: E402
 import safefs        # noqa: E402
 import validator     # noqa: E402
+import validator_queue  # noqa: E402
 import validatorowners  # noqa: E402
 
 REPO = os.environ.get("CFGMS_REPO", "cfg-is/cfgms")
@@ -498,16 +500,23 @@ def live_targets(home, svc):
 
 
 def capacity_gate(home, svc, t):
-    """Call with home.lock("capacity") held, up to the owner record."""
-    if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
-        # kind "review": a validator may use the shared review reserve
-        ok, why = adapters.capacity_ok(kind="review")
-        if not ok:
-            raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
+    """Call with home.lock("capacity") held, up to the owner record. The
+    limit of PR validators comes first: a PR that waits for another PR's
+    validator asks for no slot, so it holds none in the validator queue."""
     others = live_targets(home, svc) - {t.name}
     limit = max_running()
     if len(others) >= limit:
         raise Deferred(f"resources (validators {len(others)}/{limit})")
+    if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
+        # kind "review": a validator may use the shared review reserve. The
+        # name puts it in the host's validator queue (validator_queue.py)
+        os.environ[validator_queue.WAITER_ENV] = f"{t.name}@{t.sha}"
+        try:
+            ok, why = adapters.capacity_ok(kind="review")
+        finally:
+            os.environ.pop(validator_queue.WAITER_ENV, None)
+        if not ok:
+            raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
 
 
 def take_lease(svc, t):
@@ -560,7 +569,11 @@ def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foregr
         # deferring older run (defer_run) compares its token and gives its
         # lease back under the same lock, so it cannot release this run's.
         with home.lock("owners"):
-            take_lease(svc, t)
+            try:
+                take_lease(svc, t)
+            except BaseException:
+                validator_queue.pause(t.name)    # it waits for the lease, not for a slot
+                raise
             try:
                 home.set_owner(t.name, {"token": token, "sha": t.sha, "started": now_iso(),
                                         "started_epoch": time.time()})
@@ -668,6 +681,7 @@ def start_container(home, svc, t, argv, minutes, token=None):
     lock = capacity_lock(home, home.lock_wait if home.lock_wait is not None else LOCK_WAIT_SECS)
     try:
         capacity_gate(home, svc, t)
+        validator_queue.drop(t.name)             # it starts
         return validator.run_validator(svc.docker, argv, t.container, minutes,
                                        home.p("logs", f"{t.name}-{t.sha7}.log"),
                                        on_started=lock.release,

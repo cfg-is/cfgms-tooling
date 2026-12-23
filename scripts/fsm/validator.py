@@ -31,6 +31,7 @@ import json
 import re
 import os
 import stat
+import subprocess
 import threading
 import time
 from datetime import datetime, timezone
@@ -883,20 +884,31 @@ RERUN_GATE_WAIT_SECS = int(os.environ.get("CFGMS_VALIDATOR_RERUN_GATE_WAIT_SECS"
 RERUN_GATE_POLL_SECS = 15
 
 
+def _rerun_capacity():
+    """adapters.capacity_ok(kind="review") outside the validator queue
+    (validator_queue.py): a rerun that waited behind the first validators of
+    other runs would run into its short wait. The name goes to the child
+    only: this runs in a thread, beside other asks of the same process."""
+    import adapters
+    script = os.environ.get("CFGMS_FSM_AGENT_DISPATCH") or str(
+        adapters.TOOLING_ROOT / "scripts" / "agent-dispatch.sh")
+    proc = subprocess.run(["bash", script, "capacity", "--kind", "review"], capture_output=True,
+                          timeout=120, env=dict(os.environ, CFGMS_CAPACITY_WAITER="rerun"))
+    out = (proc.stdout.decode("utf-8", "replace").strip().splitlines() or [""])[-1]
+    return out.startswith("CAPACITY_OK"), out
+
+
 def capacity_rerun_gate(wait=None, poll=RERUN_GATE_POLL_SECS, capacity=None, lock_factory=None,
                         sleep=time.sleep, clock=time.monotonic):
     """The capacity gate for a flake rerun, as for any validator start: the
     host capacity lock (CapacityLock) and then the capacity gate with kind
-    `review` (adapters.capacity_ok), asked again every `poll` seconds for at
+    `review` (`_rerun_capacity`), asked again every `poll` seconds for at
     most `wait` seconds (RERUN_GATE_WAIT_SECS). Returns (the held lock, "")
     when admitted: the caller releases it once `docker run -d` returned.
     Returns (None, reason) when not admitted in time; it never waits
     longer. A gate that raises counts as not admitted."""
     if capacity is None:
-        import adapters
-
-        def capacity():
-            return adapters.capacity_ok(kind="review")
+        capacity = _rerun_capacity
     lock_factory = lock_factory or CapacityLock
     deadline = clock() + (RERUN_GATE_WAIT_SECS if wait is None else wait)
     why = "capacity lock busy"
