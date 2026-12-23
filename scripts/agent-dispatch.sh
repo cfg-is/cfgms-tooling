@@ -3620,7 +3620,7 @@ REVIEW_PROMPT_FILE=".acceptance-review-prompt.md"
 # The PASS rule of the review prompts (canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge).
 # The prompt wins over the agent file, so every prompt that lets a reviewer PASS carries the whole
 # rule from here, in one place. Single quotes: the backticks stay text.
-REVIEW_PASS_RULE='PASS: no required check fails or is pending, there is no GHAS output, no Code-Reference FAIL, no rule of the agent file that says FAIL applies, and no finding can hurt (unclear means it can). Every PASS ends with the section `### Findings to repair`: every finding, one item each, or the single line `- none`.'
+REVIEW_PASS_RULE='PASS: no required check fails or is pending, there is no GHAS output, no Code-Reference FAIL, no rule of the agent file that says FAIL applies, and no finding can hurt (unclear means it can). Every PASS ends with the section `### Findings to repair`: every finding, one item each as `- R<n>: <file>: <text>`, or the single line `- none`.'
 # What the record file counts (scripts/fsm/review_record.py): findings that CAN HURT.
 REVIEW_RECORD_RULE='In the record file, "findings" is the number of findings that can hurt. A PASS has "findings": 0; a finding that cannot hurt goes under `### Findings to repair` in the comment, not in this number.'
 DISPATCH_CLONE_ARTIFACTS=("$REVIEW_PROMPT_FILE")
@@ -5227,7 +5227,7 @@ this JSON (one object, nothing else in the file):
     {"pr": ${pr_num}, "head": "${pr_head_review}", "verdict": "PASS", "findings": 0}
 
 For a FAIL write "verdict": "FAIL" and the number of findings. Here every finding
-above blocks, so a PASS has "findings": 0. ${REVIEW_RECORD_RULE} Write it once.
+above blocks, so a PASS has "findings": 0. Write it once.
 The host counts only this file. Then print your findings (file and line, what
 is wrong) as your final message and stop. Do not enqueue; the pipeline
 enqueues head \`${pr_head_review}\` once the host recorded a clean PASS.

@@ -774,8 +774,12 @@ class EpicAudit(ac.AuditClose):
     def test_from_rule_since_every_trusted_pass_has_the_section(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         rc = ac.review_comment
-        before, at, after = "2026-12-24T23:59:59Z", repair_findings.RULE_SINCE, "2026-12-25T00:00:01Z"
-        self.assertEqual(repair_findings.RULE_SINCE, "2026-12-25T00:00:00Z")
+        import datetime as dt
+        at = repair_findings.RULE_SINCE
+        t0 = dt.datetime.strptime(at, "%Y-%m-%dT%H:%M:%SZ")
+        fmt = lambda d: d.strftime("%Y-%m-%dT%H:%M:%SZ")
+        before, after = fmt(t0 - dt.timedelta(seconds=1)), fmt(t0 + dt.timedelta(seconds=1))
+        later = fmt(t0 + dt.timedelta(days=1))
         plain = "no findings, all good\n"
         none = "### Findings to repair\n- none\n"
         for body, when, want in (
@@ -795,7 +799,7 @@ class EpicAudit(ac.AuditClose):
             self.context()
             self.assertTrue(self.lines[-1].endswith(":repair=" + want), (body[:20], when, self.lines))
         # orc's later section clears it
-        self.repair_world(comments=[rc(plain, at=after), rc(none, at="2026-12-26T00:00:00Z")])
+        self.repair_world(comments=[rc(plain, at=after), rc(none, at=later)])
         self.context()
         self.assertTrue(self.lines[-1].endswith(":repair=0"), self.lines)
         # a stranger's plain PASS after the time is ignored

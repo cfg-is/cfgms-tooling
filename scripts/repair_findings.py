@@ -300,6 +300,9 @@ def pr_repair(repo, pr, gh, comments):
             # the permission lookup cannot tell them apart. The comment's own author_association
             # can: OWNER, MEMBER or COLLABORATOR was a person with a role here (gone: unknown);
             # anyone else is a stranger and is ignored (it cannot hold an epic).
+            # NOT CHECKED: that GitHub gives a deleted account's old comments one of those
+            # three values. A deleted reviewer whose association reads NONE is ignored here,
+            # so orc checks such a PR by hand.
             assoc = c.get("author_association")
             trusted[login] = None if assoc in ("OWNER", "MEMBER", "COLLABORATOR") else False
         if login not in trusted:
@@ -352,8 +355,10 @@ def pr_repair(repo, pr, gh, comments):
 # line `- none` when there is nothing to repair). A trusted PASS comment created at or after it
 # with no valid section is `unknown`, whatever else it says. Before it: a PASS with no section and
 # no "Can hurt:" line reads as no findings (the reviews of the older rule). The time of the cfgms
-# text going live; one constant.
-RULE_SINCE = "2026-12-25T00:00:00Z"
+# text going live; one constant. The cfgms reviewer text (acceptance-reviewer.md, 1c of the
+# rule text) must be live BEFORE this time: if it is not, raise the date first, or every PASS
+# of the old text is `unknown`.
+RULE_SINCE = "2026-12-28T00:00:00Z"
 _TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 
 
