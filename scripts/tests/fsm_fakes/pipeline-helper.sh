@@ -51,5 +51,10 @@ case "$1" in
     if [[ "${FSM_FAKE_RENEW:-ok}" == "ok" ]]; then echo "RENEWED:$2:${CFGMS_HOST_ID}:exp=9999999999"
     else echo "NOT_HOLDER:$2:other-host"; exit 1; fi ;;
   create-story) echo "CREATED_DRAFT:PVTI_fake" ;;
+  file-private-fix)
+    # FSM_FAKE_PRIVATE_FIX=ok: the verb files a private draft; unset, the
+    # helper does not know the verb (a helper from before it existed)
+    if [[ "${FSM_FAKE_PRIVATE_FIX:-}" == "ok" ]]; then echo "CREATED_DRAFT:PVTI_fakeprivate"
+    else echo "ERROR: unknown command: $1" >&2; exit 1; fi ;;
   *) echo OK ;;
 esac

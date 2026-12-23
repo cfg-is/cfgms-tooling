@@ -141,6 +141,8 @@ _REASON_TEXT = {
     "no_change": "the workspace has no change since this slice's last snapshot",
     "conflict": "it does not apply on the current {base}. Read {dir}/rejected.md",
     "secret_detected": "the secret scan stopped the push. Read {dir}/rejected.md",
+    "public_text_refused": ("the public-text check of this private run stopped the publish. "
+                            "Read {dir}/rejected.md"),
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
     "parent_rejected": ("the slice it builds on was rejected. Submit that slice again first, "

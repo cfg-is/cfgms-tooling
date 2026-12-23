@@ -243,6 +243,9 @@ TABLE = {
     # PUBLISH -------------------------------------------------------------
     (PUBLISH, "published"): [Edge("always", LANDING, sets_published=True)],
     (PUBLISH, "secret_detected"): [Edge("always", REJECTED, reason="secret_detected")],
+    # A private run (fsm/workkey.py): a text of the publish names the item
+    # or its weakness (fsm/publicguard.py). Nothing was published.
+    (PUBLISH, "public_text_refused"): [Edge("always", REJECTED, reason="public_text_refused")],
     # The slice's branch on GitHub is not what the supervisor pushed (an
     # earlier run used the name, or someone replaced it). The owner delivers
     # the change under another slice number; the run goes on.

@@ -1612,6 +1612,64 @@ no issue. So no second issue is made:
   `not_internal` and the run refuses `not_internal`. A person adds the
   labels.
 
+## 9a. A private run (plain publish)
+
+A private item is a project draft with no issue. Line 1 of its body is
+`<!-- private-security-draft -->`. Its work goes to `develop` through
+ordinary public pull requests, and no public text may show the item.
+
+**Keys (`fsm/workkey.py`).** A private item has a public token `T`: eight
+characters from `a-z2-7`. Its internal number is
+`N = 900000000 + (base32 value of T) mod 99999999`, so `N` is never a real
+issue number and fits every place that holds an epic number. The run is
+`supervisor.py run epic <N> --private-token <T>`. The command line refuses
+a token that does not give `N`, a number in that range with no token, and
+the token in any other mode. `run.json` holds `private: true` and
+`public_token`. `epic.py` checks the pair again at PREPARE and at each
+start of its loop (a resumed run). A pair that does not agree refuses or
+fails the run (`private_key_mismatch`) before anything goes to GitHub.
+
+**PREPARE.** A private run refuses: an item with no marker
+(`private_run_unmarked_item`), an item with an issue (`private_item_has_issue`),
+a `## Protected Paths` section (`private_protected_paths`), and a lease
+other than `w-<T>` (`private_lease_key`). A public run refuses a marked item
+(`private_item_public_run`). A private run adds no `epic` label. It writes
+`public-guard.json` (mode 0600) to the run directory: the item ID, `N`,
+hashed word runs of the title and the body, and the terms of the body's
+`## Do not publish` section. It holds no body text.
+
+**What is public.** The slice branch is `feature/slice-<T>-<n>`. The run
+ID on GitHub is `w-<T>-<stamp>` (pull request body, round comment, commit
+trailer, branch-moved comment). The title and the commit subject have no
+`(Issue #N)`. The body ends `Slice <n>.` and does not name the validator
+container (its name holds `N`). No WIP branch is pushed (§8): the note is
+`wip_push: skipped, reason: private`, and the workspace stays in the run
+directory.
+
+**The public-text check (`fsm/publicguard.py`).** It refuses. It never
+rewrites. At submit it reads the subject, the claim and the added lines of
+the snapshot diff; before publish it reads the title, the body, the round
+comment, the commit message and the branch. It looks for the item ID, `N`
+(a digit run of its own), the markers, the item's own terms, copies of 8
+words of the body and copies of 4 words of the title. On prose only (titles,
+bodies, claims, paths, Markdown lines, code comments and test names) it
+also looks for a list of words that name an attack or a weakness. Other
+added code lines are not checked for those words: `private`, `injection`
+or `leak` are honest code. A hit at submit is a refused snapshot (one
+round); a hit at publish is `public_text_refused` (REJECTED). The term goes
+only to the owner's `rejected.md` and the supervisor log. The state record
+holds where and the kind, not the term. A check that cannot run refuses.
+
+**Follow-ups.** A private run files a follow-up only through
+`pipeline-helper.sh file-private-fix`, with the private marker on line 1.
+When the verb is missing or fails, nothing is filed another way: the note
+says `filed: false` and `kept: <path>`, and a person files it.
+
+**Not built.** No start verb exists: the preflight, `dispatch` and `/orc`
+cannot start a private run, so only a person with the command line above
+can. The `WorkKey` board field, the token lease in the start path and the
+start verb come in a later change.
+
 ## 10. What is built, what is not
 
 Built and merged, with tests in `scripts/tests/test-fsm-*.py` (fake container

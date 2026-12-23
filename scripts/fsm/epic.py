@@ -91,6 +91,8 @@ import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
 import runindex                      # noqa: E402
+import publicguard                   # noqa: E402
+import workkey                       # noqa: E402
 
 # supervisor.py is the program that starts this module. When it runs as a
 # script it is the module `__main__`; a second import under its own name would
@@ -160,6 +162,11 @@ def token_must_be_read(why):
     is a short-life login: an owner session that outlives it stops in the
     middle of the epic, so the owner is not started with it."""
     return why != "absent" and os.environ.get(ALLOW_CREDENTIALS_FILE_ENV) != "1"
+
+
+class PrivateKeyMismatch(RuntimeError):
+    """The private flag, token and number of a run do not agree
+    (workkey.check_params). Nothing is written to GitHub."""
 
 
 class ParentUnclear(Exception):
@@ -337,6 +344,10 @@ PROTECTED_REASON = ("protected path not unlocked: only `## Protected Paths` unlo
 
 #: The owner follow-up marker as a first line, in any case or spacing.
 _OWNER_FOLLOWUP_LINE_RE = re.compile(r"<!--\s*owner-followup\s*-->", re.I)
+#: The marker of a private item (any case, any spacing, anywhere in the body).
+PRIVATE_MARKER_RE = re.compile(r"<!--\s*private-security-draft\s*-->", re.I)
+#: The first line of a follow-up that a private run files (file_followups).
+PRIVATE_MARKER_LINE = "<!-- private-security-draft -->"
 
 
 def is_owner_followup_body(body):
@@ -553,6 +564,15 @@ class EpicSupervisor(sup.Supervisor):
         p = self.params
         self.epic = int(p["epic"])
         self.name = owner_session.container_name(self.epic)
+        # A run that builds a private item (fsm/workkey.py): its key error,
+        # when the private flag, the token and the number do not agree. Such a
+        # run is refused at PREPARE and ended at the start of the loop, and
+        # it writes nothing to GitHub (is_private raises).
+        try:
+            self.private, self.token = workkey.check_params(p)
+            self.key_error = ""
+        except workkey.WorkKeyError as exc:
+            self.private, self.token, self.key_error = True, None, str(exc)
         self.book = S.SliceBook(run, round_budget=int(p.get("round_budget", S.DEFAULT_ROUND_BUDGET)))
         self.olog = O.OwnerLog(run)
         self.inbox = submit.Inbox(run)
@@ -631,6 +651,40 @@ class EpicSupervisor(sup.Supervisor):
                      + (f" ({error})" if error else ""))
         return ok
 
+    # --- a private run -------------------------------------------------------------
+    def is_private(self):
+        """True for a run that builds a private item. Raises
+        PrivateKeyMismatch when its keys do not agree: the caller writes
+        nothing public (fail closed)."""
+        if self.key_error:
+            raise PrivateKeyMismatch(self.key_error)
+        return self.private
+
+    def slice_branch(self, n):
+        if self.is_private():
+            return workkey.slice_branch(self.token, n)
+        return slice_branch(self.epic, n)
+
+    def public_run_id(self):
+        """The run id as it is written on GitHub (workkey.public_run_id)."""
+        if self.is_private():
+            return workkey.public_run_id(self.run.run_id, self.token)
+        return self.run.run_id
+
+    def guard(self):
+        """The publicguard.Guard of a private run (raises GuardUnavailable)."""
+        g = getattr(self, "_guard", None)
+        if g is None:
+            g = self._guard = publicguard.Guard.load(self.run.path)
+        return g
+
+    def guard_lines(self, hits):
+        """The private lines of a refusal (rejected.md only), and a note and
+        a log line that name the kinds and places only."""
+        self.run.append("note", public_text_refused=[h.to_dict() for h in hits[:50]])
+        self.log("public-text check: " + ", ".join(sorted({h.kind for h in hits})))
+        return [f"- {h.private_line()}" for h in hits[:100]]
+
     def ensure_epic_label(self):
         """The issue carries the `epic` label after this, or False. A plain
         issue (a feature or a bug fix with no label) can get an owner
@@ -640,7 +694,11 @@ class EpicSupervisor(sup.Supervisor):
         issue must carry `internal` (the pipeline's own issues do; an
         outside party cannot set a label): without it the run is refused
         `not_internal` and `epic` is never added. Recorded as a note:
-        `epic_label` present, added or failed."""
+        `epic_label` present, added or failed. A private run has no issue:
+        nothing is read or written (`epic_label` private)."""
+        if self.is_private():
+            self.run.append("note", epic_label="private")
+            return True
         try:
             labels = self.github_gate("issue labels", self.svc.gh.issue_labels, self.epic)
             names = [lb.lower() for lb in labels] if labels is not None else None
@@ -798,7 +856,14 @@ class EpicSupervisor(sup.Supervisor):
         other = statemod.active_run(p["key"], base=self.run.base)
         if other and other != self.run.run_id and statemod.RunDir(other, base=self.run.base).is_locked():
             raise sup.Refused("active_run")
+        if self.key_error:
+            self.log(f"private run keys: {self.key_error}")
+            raise sup.Refused("private_key_mismatch")
         key = p.get("lease_key")
+        if self.private and key and key != f"w-{self.token}":
+            # a lease is a ref in the public repository: a private run takes
+            # only the lease of its public token, never `epic-<N>`
+            raise sup.Refused("private_lease_key")
         if not key and os.environ.get("CFGMS_FSM_ALLOW_NO_LEASE") != "1":
             raise sup.Refused("no_lease")
         if key:
@@ -844,6 +909,15 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("epic_item_unreadable")
         if item.get("issue_num") not in (None, self.epic):
             raise sup.Refused("item_mismatch")
+        # A private item is built only by a private run, and a private run
+        # builds only a private item with no issue (fail closed both ways).
+        marked = bool(PRIVATE_MARKER_RE.search(item.get("body") or ""))
+        if marked and not self.private:
+            raise sup.Refused("private_item_public_run")
+        if self.private and not marked:
+            raise sup.Refused("private_run_unmarked_item")
+        if self.private and item.get("issue_num") is not None:
+            raise sup.Refused("private_item_has_issue")
         # An open dependency: the owner would build on code that is not on
         # develop yet. The preflight holds such an issue too; its list can be
         # stale, so the same check runs here (EPIC-DESIGN.md §9).
@@ -914,6 +988,8 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("base_branch_missing")
         title, body = item.get("title", ""), item.get("body", "")
         x["title"] = title
+        if self.private:
+            self.prepare_private(title, body)
         # Read once, here. The list is kept in the run's state (ctx.extra)
         # and a resume restores it from state.jsonl; nothing reads the item
         # body again, so a later edit of the issue does not widen this run.
@@ -954,6 +1030,7 @@ class EpicSupervisor(sup.Supervisor):
         self.deliver_wip_note()
         safefs.write_file(cdir, "session.json", json.dumps({
             "run_id": self.run.run_id, "mode": "epic", "kind": "owner", "epic": self.epic,
+            **({"private": True} if self.private else {}),
             "protected_paths": x["allowlist"],
             **({"protected_paths_unapproved": x["protected_paths_unapproved"]}
                if x.get("protected_paths_unapproved") else {})}, indent=2))
@@ -990,6 +1067,28 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("board_write_failed", deferred=True)
         self.run.register_active(p["key"])
         self._phase("gates_ok", OWNER)
+
+    def prepare_private(self, title, body):
+        """The PREPARE steps of a private run: no `## Protected Paths`
+        section (a private item unlocks nothing; refused), and the guard
+        data of the run (fsm/publicguard.py), written before anything is
+        published. A step that cannot run refuses the run."""
+        try:
+            pf = sup._load_preflight(self.svc.tooling_root)
+            section = protected_approval.section_text(body, pf)
+        except Exception as exc:
+            self.log(f"private run: Protected Paths not read: {type(exc).__name__}")
+            raise sup.Refused("private_item_unreadable")
+        if section is not None:
+            raise sup.Refused("private_protected_paths")
+        try:
+            data = publicguard.Guard.build(self.params.get("item_id"), self.epic, title, body)
+            publicguard.Guard.write(self.run.path, data)
+            self._guard = publicguard.Guard(data)
+        except (ValueError, OSError, publicguard.GuardUnavailable) as exc:
+            self.log(f"private run: guard data not written: {type(exc).__name__}")
+            raise sup.Refused("private_guard_unwritable")
+        self.run.append("note", private_run=True, public_token=self.token)
 
     def deliver_retry_note(self, cdir):
         """A retry run (run.json `retry`, canon 2026-12-05-retry-with-a-
@@ -1029,6 +1128,8 @@ class EpicSupervisor(sup.Supervisor):
         the run goes on. A PREPARE that runs again queues no second event."""
         if any(e["text"].startswith(WIP_EVENT_PREFIX) for e in self.olog.events):
             return
+        if self.private:
+            return              # a private run pushes no WIP branch (push_wip)
         try:
             heads = self.wip_heads()
         except (gitops.GitError, subprocess.TimeoutExpired) as exc:
@@ -1206,11 +1307,11 @@ class EpicSupervisor(sup.Supervisor):
             # the name of this slice's branch must be free: an earlier run of
             # this epic may have used the number
             try:
-                taken = self.remote.ls_remote(f"refs/heads/{slice_branch(self.epic, n)}")
+                taken = self.remote.ls_remote(f"refs/heads/{self.slice_branch(n)}")
             except gitops.GitError:
                 taken = None
             if taken:
-                self.answer(req, False, reason=f"the branch {slice_branch(self.epic, n)} is already "
+                self.answer(req, False, reason=f"the branch {self.slice_branch(n)} is already "
                                                f"on GitHub (an earlier run of this epic used slice "
                                                f"{n}). Use another slice number.")
                 return "refused"
@@ -1309,6 +1410,8 @@ class EpicSupervisor(sup.Supervisor):
         if private.holds_copy(req.claim) or private.holds_copy(req.subject):
             lines.append("- the claim: it holds the content of a file in /canon or /memory. "
                          "The claim is published; write it in your own words.")
+        if self.is_private():
+            lines += self.private_submit_lines(req, base_tree, snap.tree)
         lines += [f"- `{path}` line {ln}: conflict marker" for path, ln in snap.markers[:100]]
         if lines:
             if snap.ignored:
@@ -1347,6 +1450,30 @@ class EpicSupervisor(sup.Supervisor):
                     reason=("the slice's own diff is the same as in its last snapshot, on a "
                             "newer base: this round used no round of the budget.") if free else "")
         return "accepted"
+
+    def private_submit_lines(self, req, base_tree, tree):
+        """The refusal lines of the public-text check of a private run for one
+        submit: the subject and the claim, and the added lines of the
+        snapshot's diff (publicguard). [] when nothing is found. A check that
+        cannot run refuses the snapshot (fail closed)."""
+        head = ("- the public-text check: this run builds a private item, and "
+                "every text and every added line is published. Write it in plain "
+                "words that name no weakness, no attack and no private item:")
+        try:
+            g = self.guard()
+            hits = g.check_texts({"subject": req.subject, "claim": req.claim})
+            diff = self.repo.git("-c", "core.quotePath=false", "diff", "--no-color",
+                                 "--no-ext-diff", "--no-renames", "-U0", base_tree, tree,
+                                 timeout=600).stdout
+            if len(diff) > publicguard.DIFF_CAP:
+                return [head, "  - the diff is larger than the check reads; split the slice"]
+            hits += g.check_diff(diff.decode("utf-8", "replace"))
+        except (publicguard.GuardUnavailable, gitops.GitError, subprocess.TimeoutExpired) as exc:
+            self.log(f"public-text check could not run: {type(exc).__name__}")
+            return [head, "  - the check could not run on the host; submit again later"]
+        if not hits:
+            return []
+        return [head] + ["  " + line for line in self.guard_lines(hits)]
 
     def tag_resolver(self):
         """The resolver that verifies a changed `uses:` ref in a CI file
@@ -1924,23 +2051,34 @@ class EpicSupervisor(sup.Supervisor):
         v = self.validated.get((n, rnd)) or {}
         if v.get("tree") != tree or v.get("base") != base:
             raise RuntimeError("validated (base, tree) differs from the slice's candidate")
-        rid = f"{self.run.run_id}.s{n}r{rnd}"
-        branch = slice_branch(self.epic, n)
+        try:
+            private = self.is_private()
+            rid = f"{self.public_run_id()}.s{n}r{rnd}"
+            branch = self.slice_branch(n)
+        except (PrivateKeyMismatch, workkey.WorkKeyError) as exc:
+            self.log(f"publish refused: private run keys: {exc}")
+            self.stake(n, "step_failed", info={"step": "private_keys"})
+            return
         # What happens on GitHub after this moment is about this round. The
         # time is taken before the push (and kept across the retries of one
         # publish), so nothing that follows the push is older than it.
         started = self._publish_started.setdefault((n, rnd), statemod.now_iso())
         claim = self.rtext(f"slice-{n}-r{rnd}-claim.md").strip()
-        title = f"{self.rtext(f'slice-{n}-subject.txt').strip()} (Issue #{self.epic})"
-        round_subject = f"{self.rtext(f'slice-{n}-r{rnd}-subject.txt').strip()} (Issue #{self.epic})"
+        # A private run names no issue: its item has none, and the internal
+        # number is never public (workkey).
+        ref = "" if private else f" (Issue #{self.epic})"
+        title = f"{self.rtext(f'slice-{n}-subject.txt').strip()}{ref}"
+        round_subject = f"{self.rtext(f'slice-{n}-r{rnd}-subject.txt').strip()}{ref}"
         validation = ("## Validation (supervisor)\n\n"
                       f"- base: `{base}`\n- tree: `{tree}`\n"
-                      f"- validator: `{v.get('validator', '')}` run {v.get('validate_seq', '')}, "
-                      f"`make test-agent-complete` exit 0 in {v.get('duration_seconds', '?')} s\n"
+                      # the validator's container name holds the epic number
+                      + (f"- validator: run {v.get('validate_seq', '')}, " if private else
+                         f"- validator: `{v.get('validator', '')}` run {v.get('validate_seq', '')}, ")
+                      + f"`make test-agent-complete` exit 0 in {v.get('duration_seconds', '?')} s\n"
                       f"- FSM run: `{rid}`\n\n"
                       "CI evidence is in the PR's checks.\n")
         body = (f"{claim}\n\n{validation}\n"
-                f"Part of epic #{self.epic} (slice {n}).\n")
+                + (f"Slice {n}.\n" if private else f"Part of epic #{self.epic} (slice {n}).\n"))
         round_body = (publish.ROUND_MARKER.format(run_id=rid) + "\n" +
                       f"## Slice round {rnd}\n\n{claim}\n\n{validation}")
         head = self.heads.get(n, "")
@@ -1956,6 +2094,23 @@ class EpicSupervisor(sup.Supervisor):
                                 [f"- {f.describe()}" for f in findings])
             self.stake(n, "secret_detected", info={"secrets": [f.to_dict() for f in findings]})
             return
+        if private:
+            try:
+                hits = self.guard().check_texts({
+                    "pull request title": title, "pull request body": body,
+                    "round comment": round_body, "commit message": message, "branch": branch})
+                why = None
+            except publicguard.GuardUnavailable as exc:
+                hits, why = [], str(exc)
+            if hits or why:
+                lines = (self.guard_lines(hits) if hits else
+                         ["- the public-text check could not run on the host"])
+                self.write_rejected(n, "Public text refused before publish", lines + [
+                    "", "Nothing was published. Submit the slice again with plain text that "
+                    "names no weakness, no attack and no private item."])
+                self.stake(n, "public_text_refused",
+                           info={"kinds": sorted({h.kind for h in hits}) or ["guard_unavailable"]})
+                return
         body_file = self.wtext(f"slice-{n}-r{rnd}-pr-body.md", body)
         round_file = self.wtext(f"slice-{n}-r{rnd}-round-comment.md", round_body)
         pub = publish.Publisher(self.run, self.repo, self.remote, self.svc.gh,
@@ -2041,12 +2196,13 @@ class EpicSupervisor(sup.Supervisor):
             return
         n = s.number
         try:
+            rid = self.public_run_id()
             self.svc.gh.close_pr(s.pr)
-            marker = f"<!-- cfgms-fsm-branch-moved:{self.run.run_id}.s{n} -->"
+            marker = f"<!-- cfgms-fsm-branch-moved:{rid}.s{n} -->"
             if not any(marker in b for b in self.svc.gh.pr_comment_bodies(s.pr)):
                 self.svc.gh.comment(s.pr, self.wtext(
                     f"slice-{n}-branch-moved.md",
-                    f"{marker}\nThe supervisor of FSM run `{self.run.run_id}` closed this pull "
+                    f"{marker}\nThe supervisor of FSM run `{rid}` closed this pull "
                     f"request: its branch holds commits the supervisor did not push, so it cannot "
                     f"add a round to it. The change will come in a new pull request.\n"))
         except sup.Interrupted:
@@ -2585,8 +2741,20 @@ class EpicSupervisor(sup.Supervisor):
         run does not have it), else the base-branch commit: every push is a
         fast-forward. It is a plain push, never forced: a branch that someone
         else moved in between rejects it, and that is a note, not an error
-        of the run. Never raises."""
+        of the run. Never raises.
+
+        A private run pushes nothing (its WIP would publish unvalidated work
+        early, and a WIP branch names the epic): the note says `private`, and
+        the workspace stays in the run directory. So does a run whose private
+        keys do not agree."""
         if self.lease_lost or not self.x.get("workspace_develop"):
+            return
+        if self.key_error or self.private:
+            try:
+                self.run.append("note", wip_push={"result": "skipped", "why": why,
+                                                  "reason": "private"})
+            except OSError:
+                pass
             return
         try:
             result = self._push_wip()
@@ -2764,6 +2932,11 @@ class EpicSupervisor(sup.Supervisor):
 
     # --- the loop ----------------------------------------------------------------------------
     def loop(self):
+        if self.key_error:
+            # a resumed run whose run.json no longer holds together: stop
+            # before anything is read from or written to GitHub
+            self.log(f"private run keys: {self.key_error}")
+            return T.FAILED, "private_key_mismatch"
         self.try_fetch_develop()      # after a restart GitHub may be away; the last known tip stays
         self.remove_leftover_validators()
         # a restart: nothing of the earlier process is still in hand
@@ -2864,6 +3037,9 @@ class EpicSupervisor(sup.Supervisor):
             if private.holds_copy(f["body"]) or private.holds_copy(f["title"]):
                 self.run.append("note", followups=f"follow-up {i} dropped: it holds a private file")
                 continue
+            if self.key_error or self.private:
+                self.file_private_followup(i, f, digest)
+                continue
             # The marker goes on here, after parse_followups sanitised the
             # owner's text and stripped any marker the owner wrote, so line 1
             # is always the supervisor's own (outputs.OWNER_FOLLOWUP_MARKER).
@@ -2871,6 +3047,32 @@ class EpicSupervisor(sup.Supervisor):
             bf = self.wtext(f"followup-{i}.md", body)
             ok, _out = self.svc.helper.create_fix_issue_defer(f["title"], bf)
             self.run.append("note", followup=i, filed=ok, followup_sha=digest)
+
+    def file_private_followup(self, i, f, digest):
+        """A follow-up of a private run: a private draft through
+        `pipeline-helper.sh file-private-fix`, line 1 the private marker
+        (set here; parse_followups removed any marker the owner wrote). Only
+        that verb: when it is missing or fails, nothing is filed by another
+        way. The body stays in the run directory (followup-<i>.md) and the
+        note says `kept`, for a person to file. A run whose private keys do
+        not agree files nothing at all."""
+        body = f"{PRIVATE_MARKER_LINE}\n\n{f['body']}"
+        bf = self.wtext(f"followup-{i}.md", body)
+        if self.key_error:
+            self.run.append("note", followup=i, filed=False, kept=str(bf), followup_sha=digest)
+            return
+        fn = getattr(self.svc.helper, "file_private_fix", None)
+        ok = False
+        if fn is not None:
+            try:
+                ok, _out = fn(f["title"], bf)
+            except (OSError, subprocess.SubprocessError):
+                ok = False
+        if ok:
+            self.run.append("note", followup=i, filed=True, private=True, followup_sha=digest)
+        else:
+            self.run.append("note", followup=i, filed=False, kept=str(bf), followup_sha=digest)
+            self.log(f"follow-up {i} of this private run was not filed; its body is kept at {bf}")
 
     @staticmethod
     def _followup_digest(f):

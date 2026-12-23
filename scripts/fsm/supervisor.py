@@ -93,6 +93,7 @@ import state as statemod             # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
 import wake                          # noqa: E402
+import workkey                       # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_REFUSED, EXIT_LOCKED = 0, 1, 2, 3, 4
 EXIT_CREDS_DEFERRED, EXIT_INTERRUPTED = 10, 75
@@ -1281,6 +1282,19 @@ def _params_from_args(a):
                  memory_dir=_abs(a.memory_dir or os.environ.get("CFGMS_MEMORY_DIR")),
                  turn_timeout_min=int(os.environ.get("CFGMS_FSM_OWNER_TURN_TIMEOUT_MIN", "180")),
                  round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")))
+        # A run that builds a private item (fsm/workkey.py): the public token
+        # and the internal number must agree, and a number in the private
+        # range needs the token. epic.py checks the pair again at PREPARE and
+        # on every resume (workkey.check_params).
+        tok = getattr(a, "private_token", None)
+        if tok is not None:
+            if not workkey.is_token(tok):
+                raise SystemExit("--private-token: not a public token")
+            if workkey.number_of(tok) != int(t):
+                raise SystemExit("--private-token does not give this epic number")
+            p.update(private=True, public_token=tok)
+        elif workkey.is_private_number(int(t)):
+            raise SystemExit("an epic number in the private range needs --private-token")
         # orc's retry after a FAILED run: the preflight reads it from the run
         # index (retry_rule.retry_states)
         rec = _retry_record_from_args(a)
@@ -1295,6 +1309,8 @@ def _params_from_args(a):
         raise SystemExit(f"unknown mode {mode}")
     if mode != EPIC_MODE and (getattr(a, "retry_kind", None) or getattr(a, "person_start", None)):
         raise SystemExit("--retry-kind and --person-start are for epic mode only")
+    if mode != EPIC_MODE and getattr(a, "private_token", None) is not None:
+        raise SystemExit("--private-token is for epic mode only")
     if a.container_target:
         p["target"] = agent_session.validate_target(a.container_target)
     agent_session.validate_target(p["target"])
@@ -1603,6 +1619,7 @@ def build_parser():
     r.add_argument("--retry-note-file")
     r.add_argument("--retry-note-sha")
     r.add_argument("--person-start", choices=list(retry_rule.PERSON_START))
+    r.add_argument("--private-token")
     r.add_argument("--no-snapshot-tooling", action="store_true")
     r.add_argument("--detach", action="store_true")
     rs = sub.add_parser("resume")
