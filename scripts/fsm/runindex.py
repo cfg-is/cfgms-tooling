@@ -215,6 +215,22 @@ def validate_waiting(recs, lock_mtime=None):
     return any(not started for _rnd, started in last.values())
 
 
+def validate_waiting_since(recs, lock_mtime=None):
+    """When the slice that waits longest for its validator went to VALIDATE
+    (epoch), or None. The same slices as validate_waiting: a validate_start
+    from before the lock does not count, so a resumed run keeps its place."""
+    last = {}       # slice -> (round, since or None)
+    for rec in recs:
+        typ = rec.get("type")
+        n, ts = rec.get("slice"), _ts_epoch(rec.get("ts"))
+        if typ == "slice_transition":
+            last[n] = (rec.get("round"), ts if rec.get("to") == "VALIDATE" else None)
+        elif typ == "validate_start" and n in last and last[n][0] == rec.get("round"):
+            if lock_mtime is None or ts is None or ts + 1 >= lock_mtime:
+                last[n] = (last[n][0], None)
+    return min((since for _rnd, since in last.values() if since is not None), default=None)
+
+
 def validators_running(recs, lock_mtime=None):
     """How many validators of an epic run run now: `validate_start` records
     with no `validate` record of the same validate_seq. A start written
@@ -340,6 +356,9 @@ def describe(run_id, base=None, now=None):
         # a slice in VALIDATE whose validator waits for capacity: the run
         # keeps its reservation even when idle (`reserves`)
         "validate_waiting": vwait,
+        # since when (epoch; validator_queue.py), None when none waits
+        "validate_waiting_since": (validate_waiting_since(recs, _mtime(run.p("lock")))
+                                   if vwait else None),
         # validators of a live run running now (validators_running)
         "validators_running": vrunning,
         # state.jsonl could not be read: state and records are not known

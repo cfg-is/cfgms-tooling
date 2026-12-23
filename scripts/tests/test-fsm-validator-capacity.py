@@ -220,9 +220,10 @@ class CallSiteKinds(unittest.TestCase):
         env = dict(os.environ)
         env.pop("CFGMS_AGENT_CAPACITY_GATE", None)
         with mock.patch.dict(os.environ, env, clear=True), \
+                mock.patch.object(prvalidate, "live_targets", lambda h, s: set()), \
                 mock.patch.object(prvalidate.adapters, "capacity_ok", capacity_ok):
             with self.assertRaises(prvalidate.Deferred) as cm:
-                prvalidate.capacity_gate(None, None, types.SimpleNamespace(name="pr-7"))
+                prvalidate.capacity_gate(None, None, types.SimpleNamespace(name="pr-7", sha="c" * 40))
         self.assertIn("resources", str(cm.exception))
         self.assertEqual(calls, ["review"])
 
