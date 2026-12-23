@@ -605,7 +605,8 @@ def describe(res, minutes):
         return "failure", (f"make test-agent-complete failed (exit {code}); "
                            "the log is on the validator host")
     if res.get("timed_out"):
-        why = f"timed out after {minutes} min"
+        # the limit, or the limit and its extension (validator.extend_min)
+        why = f"timed out after {max(minutes, res.get('duration_seconds', 0) // 60)} min"
     elif code is None:
         why = "the container did not start or could not be read"
     else:

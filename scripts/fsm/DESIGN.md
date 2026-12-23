@@ -167,7 +167,8 @@ story-review p50 46 min / p90 134 min (n=737); one `make test-agent-complete`
 p50 37 min / p90 49 min (n=992). Defaults (env-overridable, recorded):
 agent session 180 min, validator 75 min (once 30 min more,
 `CFGMS_VALIDATOR_EXTEND_MIN`, when the 15-minute load is above the core count
-at the limit), whole run 8 h. The lease is renewed by
+at the limit; a flake rerun is a run of its own with the same limit and
+extension), whole run 8 h. The lease is renewed by
 the supervisor every 30 min and re-checked before PUBLISH. Timeouts kill
 containers with `docker kill` + `docker rm -f` after `timeout … docker wait`
 (killing the `docker` client does not stop a container).

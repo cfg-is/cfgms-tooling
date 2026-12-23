@@ -451,7 +451,8 @@ class TestValidatorAndAgentArgv(RepoCase):
         self.assertEqual(self.extend_case([None], renew=boom), stop)
 
     def test_extension_setting(self):
-        for text, want in (("", 30), ("0", 0), ("10", 10), ("31", 30), ("-1", 30), ("x", 30)):
+        for text, want in (("", 30), ("0", 0), ("10", 10), ("31", 30), ("-1", 30), ("x", 30),
+                           ("5" * 5000, 30)):
             with mock.patch.dict(os.environ, {validator.EXTEND_MIN_ENV: text}):
                 self.assertEqual(validator.extend_min(), want, text)
 

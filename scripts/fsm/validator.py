@@ -166,7 +166,7 @@ CPU_SHARES = 8192
 
 def extend_min():
     v = os.environ.get(EXTEND_MIN_ENV, "").strip()
-    return int(v) if v.isascii() and v.isdigit() and int(v) <= EXTEND_MIN_DEFAULT \
+    return int(v) if re.fullmatch(r"[0-9]{1,3}", v) and int(v) <= EXTEND_MIN_DEFAULT \
         else EXTEND_MIN_DEFAULT
 
 
@@ -580,7 +580,8 @@ def run_validator(docker, argv, name, timeout_min, log_path, on_started=None, fl
 
     At the time limit on an overloaded host (`host_overloaded`) the run goes
     on one time for `extend_min` minutes: a new run would cost the whole time
-    again. `before_rerun` is called first; False: no extension.
+    again. `before_rerun` is called first; False: no extension. A flake
+    rerun is a run of its own and may go on one time too.
 
     Returns {"verdict": "pass"|"fail"|"infra_error", "infra_kind", "exit_code",
              "timed_out", "duration_seconds", "log_tail"}, plus "flake_rerun"
