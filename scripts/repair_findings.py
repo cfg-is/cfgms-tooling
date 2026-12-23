@@ -50,7 +50,13 @@ comment is no heading.
 Unknown (never zero). A PASS with a heading that is not exactly one valid
 heading, an item that does not parse, or a "Can hurt: yes|no" line and no valid
 list is unknown (`unparsable:<PR>`), and so is anything that could not be
-read. Unknown means no fix run (an unreadable list is not a gap in the epic)
+read: also a PASS of an account without write access (or a renamed or removed
+one) that has a list or a "Can hurt:" line (`untrusted_review:<PR>:<login>`; a
+PASS of it with neither is ignored), and a search that GitHub says is incomplete
+(`search_incomplete`: ask again). Over the maxima (200 PRs, 500 items) the answer
+is `too_many_prs` or `too_many_items`: orc cannot correct that, a person raises the
+limit in this file. `--repaired` is a claim: the audit names the evidence of each
+id (a merged change, a later slice PR that names it) in its closeout. Unknown means no fix run (an unreadable list is not a gap in the epic)
 and no COMPLETE. The way out, so that no epic is stuck for ever: orc posts the
 corrected list on that PR as a comment of the account audit-close posts as
 (`gh api user`, CFGMS_AUDIT_POSTER; it must have write access, as the collector
@@ -216,6 +222,8 @@ def slice_prs(repo, n, gh, run_prs):
         items = got.get("items") if isinstance(got, dict) else None
         if not isinstance(items, list):
             return [], "search_failed"
+        if got.get("incomplete_results"):
+            return [], "search_incomplete"      # partial pages are not known; ask again
         found.update(i["number"] for i in items if isinstance(i, dict) and type(i.get("number")) is int)
         if len(items) < 100:
             break
@@ -263,7 +271,7 @@ def pr_repair(repo, pr, gh, comments):
     verdicts = [(str(c.get("created_at") or ""), i, c) for i, c in enumerate(rows)
                 if isinstance(c, dict) and landing.review_verdict(str(c.get("body") or ""))]
     verdicts.sort(key=lambda t: (t[0], t[1]))
-    trusted, found, seen, pending = {}, [], set(), False
+    trusted, found, seen, pending = {}, [], set(), ""
     for _when, _i, c in verdicts:
         body = str(c.get("body") or "")
         if landing.review_verdict(body) != "PASS":
@@ -279,22 +287,29 @@ def pr_repair(repo, pr, gh, comments):
                     return [], "permission_unreadable:%d" % pr
                 perm = ""
             trusted[login] = perm in supervisor.TRUSTED_PERMS
-        if not trusted[login]:
-            continue
         try:
             parsed = parse_repair(body)
         except Unparsable:
-            pending = True
+            parsed = False
+        if not trusted[login]:
+            # an account without write access (or one that was renamed or removed:
+            # GitHub answers 404 for it): a PASS of it that says anything about
+            # findings is unknown, not ignored. Orc's later list clears it.
+            if parsed is not None:
+                pending = "untrusted_review:%d:%s" % (pr, login)
+            continue
+        if parsed is False:
+            pending = "unparsable:%d" % pr
             continue
         if parsed is None:
             continue
-        pending = False
+        pending = ""
         for _k, f, t in parsed:
             if (f, t) not in seen:
                 seen.add((f, t))
                 found.append((f, t))
     if pending:
-        return [], "unparsable:%d" % pr
+        return [], pending
     return [{"id": "%d-R%d" % (pr, k), "pr": pr, "file": f, "text": t}
             for k, (f, t) in enumerate(found, 1)], None
 

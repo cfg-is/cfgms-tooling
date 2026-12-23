@@ -98,7 +98,8 @@ if target == "rate_limit":
     sys.exit(0)
 if target.startswith("search/issues?"):
     nums = world.get("search") or []
-    print(json.dumps({"total_count": len(nums), "items": [{"number": k} for k in nums]}))
+    print(json.dumps({"total_count": len(nums), "items": [{"number": k} for k in nums],
+                      "incomplete_results": bool(world.get("search_incomplete"))}))
     sys.exit(0)
 if target.startswith("repos/cfg-is/cfgms/pulls/"):
     pull = (world.get("pulls") or {}).get(target.rsplit("/", 1)[1])
@@ -470,7 +471,7 @@ class AuditClose(unittest.TestCase):
 
     def test_no_heading_and_no_trust_and_no_slice_mean_no_repair_finding(self):
         write_run(self.runs, RUN, 7, REPORT)
-        for over in ({"comments": {"7": [], "101": [review_comment(""), review_comment(login="mallory")]}},
+        for over in ({"comments": {"7": [], "101": [review_comment(""), review_comment("", login="mallory")]}},
                      {"comments": {"7": [], "101": [review_comment("", verdict="FAIL")]}},
                      {"pulls": {}},                      # 404: not a merged slice PR
                      {"pulls": {"101": {"ref": "feature/epic-70-slice-1", "merged_at": "2026-12-20T00:00:00Z"}}},

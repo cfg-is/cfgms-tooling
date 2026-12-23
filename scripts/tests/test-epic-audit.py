@@ -718,6 +718,29 @@ class EpicAudit(ac.AuditClose):
         self.assertTrue(self.lines[-1].endswith(":repair=3"), self.lines)
         self.assertIn("- 101-R1: a.go: first\n- 101-R2: b.go: second\n- 101-R3: c.go: third\n", self.ctx_text())
 
+    def test_a_pass_of_an_account_without_write_access_is_unknown_not_ignored(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        rc = ac.review_comment
+        perms = {"rev": "write", "orc-bot": "admin"}          # mallory: GitHub answers 404
+        for comments, want in (
+                ([rc(), rc(login="mallory")], "unknown"),
+                ([rc(), rc("Can hurt: no - x\n", login="mallory")], "unknown"),
+                ([rc(login="mallory"), rc(ac.REPAIR_LIST, login="orc-bot")], "2"),   # orc's list clears it
+                ([rc(), rc("nothing to say\n", login="mallory")], "2")):
+            self.repair_world(comments=comments, perms=perms)
+            self.context()
+            self.assertTrue(self.lines[-1].endswith(":repair=" + want), (comments, self.lines))
+        self.repair_world(comments=[rc(login="mallory")], perms=perms)
+        self.context()
+        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:repair_unknown:untrusted_review:101:mallory")
+
+    def test_an_incomplete_search_is_unknown(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.repair_world(search_incomplete=True)
+        self.context()
+        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:repair_unknown:search_incomplete")
+        self.assertTrue(self.lines[-1].endswith(":repair=unknown"), self.lines)
+
     def test_a_review_with_findings_and_no_readable_list_is_unknown_until_a_trusted_correction(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         rc = ac.review_comment
@@ -787,7 +810,7 @@ class EpicAudit(ac.AuditClose):
                 ([rc("", verdict="FAIL"), rc()], "2"),
                 ([rc(), rc("")], "2"),                                  # nor a later plain PASS
                 ([rc(), rc(ac.REPAIR_LIST, login="mallory", verdict="FAIL")], "2"),
-                ([rc(""), rc(login="mallory")], "0"),                   # untrusted list
+                ([rc(""), rc("", login="mallory")], "0"),               # untrusted, says nothing
                 ([rc("")], "0")):                                       # PASS without a list
             self.repair_world(comments=comments)
             self.context()
