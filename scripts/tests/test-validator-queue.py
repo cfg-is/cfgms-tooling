@@ -22,6 +22,7 @@ import fsm_testlib as L  # noqa: E402
 
 import runindex  # noqa: E402
 import prvalidate  # noqa: E402
+import validator as Q_validator  # noqa: E402
 import validator_queue as Q  # noqa: E402
 import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
 
@@ -86,11 +87,42 @@ class Order(Base):
         self.ask("epic-1-x", slots=0, now=NOW + 60)
         self.assertEqual(self.ask(f"pr-5@{H2}", now=NOW + 70), (["run-epic-1-x"], False))
 
-    def test_a_waiter_that_is_gone_blocks_for_five_minutes_only(self):
+    def test_a_waiter_that_does_not_ask_holds_a_slot_for_two_minutes_only(self):
         self.ask(f"pr-5@{H1}", slots=0, now=NOW)
         self.run_waits("epic-1-x", NOW + 10)
-        self.assertFalse(self.ask("epic-1-x", now=NOW + 299)[1])
-        self.assertTrue(self.ask("epic-1-x", now=NOW + 301)[1])
+        self.assertFalse(self.ask("epic-1-x", now=NOW + 119)[1])
+        self.assertTrue(self.ask("epic-1-x", now=NOW + 121)[1])
+
+    def test_a_pr_sent_again_after_a_long_pause_keeps_its_age(self):
+        self.ask(f"pr-5@{H1}", slots=0, now=NOW)
+        self.run_waits("epic-1-x", NOW + 600)
+        self.ask("epic-1-x", slots=0, now=NOW + 7190)
+        self.assertEqual(self.ask(f"pr-5@{H1}", now=NOW + 7200), ([], True))
+        self.assertFalse(self.ask("epic-1-x", now=NOW + 7201)[1])
+
+    def test_pause_holds_no_slot_and_keeps_the_age(self):
+        self.ask(f"pr-5@{H1}", slots=0, now=NOW)
+        Q.pause("pr-5")
+        Q.pause("pr-9")
+        self.run_waits("epic-1-x", NOW + 1)
+        self.assertTrue(self.ask("epic-1-x", now=NOW + 2)[1])
+        self.assertEqual(self.ask(f"pr-5@{H1}", now=NOW + 3), ([], True))
+        self.assertEqual([p.name for p in Q.queue_dir().glob("pr-*")], ["pr-5.json"])
+
+    def test_a_flake_rerun_does_not_queue(self):
+        self.ask(f"pr-5@{H1}", slots=0)
+        self.run_waits("epic-1-x", NOW, running=1)
+        with mock.patch.dict(os.environ, {Q.WAITER_ENV: "rerun"}):
+            self.assertTrue(self.ask("epic-1-x", now=NOW + 1)[1])
+        self.assertFalse(self.ask("epic-1-x", now=NOW + 1)[1])
+
+    def test_the_rerun_gate_names_itself_to_the_child_only(self):
+        script = self.tmp / "dispatch.sh"
+        script.write_text('echo "CAPACITY_OK:$* $CFGMS_CAPACITY_WAITER"\n')
+        with mock.patch.dict(os.environ, {"CFGMS_FSM_AGENT_DISPATCH": str(script)}):
+            self.assertEqual(Q_validator._rerun_capacity(),
+                             (True, "CAPACITY_OK:capacity --kind review rerun"))
+        self.assertNotIn(Q.WAITER_ENV, os.environ)
 
     def test_a_run_that_started_its_validator_or_died_blocks_nobody(self):
         self.run_waits("epic-1-x", NOW - 7200)
@@ -194,6 +226,13 @@ class Gate(Base):
         self.ceil.write_text("14\n")
         self.assertEqual(self.cap("--kind", "review"), "CAPACITY_OK:slots=2")
         self.assertIn("budget=9.6 (0.6 x 16", self.cap("--kind", "review", CFGMS_AGENT_CPU_CEIL="0.6"))
+        # the file goes before a ceiling that a run kept from its launch, and
+        # before one that is no number
+        self.assertEqual(self.cap("--kind", "review", CFGMS_AGENT_CPU_CEIL="0.6",
+                                  CFGMS_FSM_RUN_ID="epic-1-x"), "CAPACITY_OK:slots=2")
+        for bad in ("abc", "nan", "inf", "0"):
+            self.assertEqual(self.cap("--kind", "review", CFGMS_AGENT_CPU_CEIL=bad),
+                             "CAPACITY_OK:slots=2", bad)
         cpu = json.loads(self.cap("--kind", "review", "--json"))["cpu"]
         self.assertEqual((cpu["budget"], cpu["ceil_source"]), (14.0, "file"))
 
@@ -203,6 +242,11 @@ class Gate(Base):
             out = self.cap("--kind", "review")
             self.assertIn("budget=10.4", out, text)
             self.assertIn("file invalid", out, text)
+
+    def test_a_setting_that_is_no_number_does_not_hold_every_validator(self):
+        run = {"CFGMS_FSM_RUN_ID": "epic-1-x", "CFGMS_TEST_LOADAVG": "1 1 1"}
+        for bad in ({"CFGMS_AGENT_CPU_LOAD": "nan"}, {"CFGMS_AGENT_CPU_CEIL": "inf"}):
+            self.assertIn("CAPACITY_OK", self.cap("--kind", "review", **run, **bad), bad)
 
     def test_override_counts_for_the_launch_only(self):
         off = {"CFGMS_AGENT_CAPACITY_GATE": "off", "CFGMS_FSM_RUN_ID": "epic-1-x"}
@@ -252,10 +296,10 @@ class PrValidator(Base):
         self.assertNotIn(Q.WAITER_ENV, os.environ)
         self.assertTrue(self.ticket())
 
-    def test_pr_limit_gives_the_place_back(self):
+    def test_pr_limit_asks_for_no_slot(self):
         with self.assertRaises(prvalidate.Deferred):
-            self.gate(True, live=("pr-1", "pr-2"))
-        self.assertFalse(self.ticket())
+            self.gate(False, live=("pr-1", "pr-2"))
+        self.assertEqual((self.seen, self.ticket()), ([], False))
 
 
 if __name__ == "__main__":

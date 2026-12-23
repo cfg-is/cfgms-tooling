@@ -500,7 +500,13 @@ def live_targets(home, svc):
 
 
 def capacity_gate(home, svc, t):
-    """Call with home.lock("capacity") held, up to the owner record."""
+    """Call with home.lock("capacity") held, up to the owner record. The
+    limit of PR validators comes first: a PR that waits for another PR's
+    validator asks for no slot, so it holds none in the validator queue."""
+    others = live_targets(home, svc) - {t.name}
+    limit = max_running()
+    if len(others) >= limit:
+        raise Deferred(f"resources (validators {len(others)}/{limit})")
     if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
         # kind "review": a validator may use the shared review reserve. The
         # name puts it in the host's validator queue (validator_queue.py)
@@ -511,12 +517,6 @@ def capacity_gate(home, svc, t):
             os.environ.pop(validator_queue.WAITER_ENV, None)
         if not ok:
             raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
-    others = live_targets(home, svc) - {t.name}
-    limit = max_running()
-    if len(others) >= limit:
-        # it waits for another PR's validator, not for a slot
-        validator_queue.drop(t.name)
-        raise Deferred(f"resources (validators {len(others)}/{limit})")
 
 
 def take_lease(svc, t):
@@ -572,7 +572,7 @@ def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foregr
             try:
                 take_lease(svc, t)
             except BaseException:
-                validator_queue.drop(t.name)     # it waits for the lease, not for a slot
+                validator_queue.pause(t.name)    # it waits for the lease, not for a slot
                 raise
             try:
                 home.set_owner(t.name, {"token": token, "sha": t.sha, "started": now_iso(),
@@ -681,7 +681,7 @@ def start_container(home, svc, t, argv, minutes, token=None):
     lock = capacity_lock(home, home.lock_wait if home.lock_wait is not None else LOCK_WAIT_SECS)
     try:
         capacity_gate(home, svc, t)
-        validator_queue.drop(t.name)             # it starts: its place is free
+        validator_queue.drop(t.name)             # it starts
         return validator.run_validator(svc.docker, argv, t.container, minutes,
                                        home.p("logs", f"{t.name}-{t.sha7}.log"),
                                        on_started=lock.release,

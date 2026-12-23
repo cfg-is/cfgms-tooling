@@ -480,14 +480,15 @@ print(json.dumps(rec, separators=(",", ":")))
 # It counts for the launch only: a supervisor inherits the environment of its
 # launch and lives for hours, so a `review` ask from inside an FSM run (its
 # validators; CFGMS_FSM_RUN_ID is set) ignores CFGMS_AGENT_CAPACITY_GATE,
-# CFGMS_AGENT_REVIEW_RESERVE and CFGMS_AGENT_MEM_BURST_MB.
+# CFGMS_AGENT_REVIEW_RESERVE and CFGMS_AGENT_MEM_BURST_MB, and
+# CFGMS_AGENT_CPU_CEIL when the host has a ceiling file (below).
 #
 # Host CPU ceiling: ~/.config/cfgms/cpu-load-ceiling
 # (CFGMS_CPU_LOAD_CEILING_FILE) holds one number, the 5-minute load under
 # which a start is admitted. It is read at each check, so a change reaches
-# runs that are live. A set CFGMS_AGENT_CPU_CEIL goes before the file. A
-# value that is not a number above 0 and at most 4 x cores is not used, and
-# the answer says so.
+# runs that are live. For a launch a set CFGMS_AGENT_CPU_CEIL (a number above
+# 0) goes before the file. A value in the file that is not a number above 0
+# and at most 4 x cores is not used, and the answer says so.
 #
 # Validator queue: with free slots, the validator that waits longest starts
 # first, over all runs and PR validators (fsm/validator_queue.py).
@@ -521,6 +522,9 @@ _capacity_compute() {
   if [[ "$kind" == review && -n "${CFGMS_FSM_RUN_ID:-}" ]]; then
     # the launch override does not reach the validators of the run
     local -x CFGMS_AGENT_CAPACITY_GATE=on CFGMS_AGENT_REVIEW_RESERVE="" CFGMS_AGENT_MEM_BURST_MB=""
+    if [[ -f "${CFGMS_CPU_LOAD_CEILING_FILE:-${HOME}/.config/cfgms/cpu-load-ceiling}" ]]; then
+      local -x CFGMS_AGENT_CPU_CEIL=""
+    fi
   fi
   # Where docker is absent (CI lint/test containers, a non-Docker host) there are
   # by definition zero agent containers running. Guard the probe: without the
@@ -589,13 +593,17 @@ if GATE_OFF:
 def f(k, d):
     try: return float(os.environ[k])
     except Exception: return d
+def finite(k, d):
+    # nan and inf are no settings: they would hold every validator of a run
+    v = f(k, d)
+    return v if abs(v) < float("inf") else d
 per_cpu  = f("CFGMS_AGENT_CPUS", 4)
 per_disk = f("CFGMS_AGENT_DISK_GB", 8) * 1024**3
 # MemAvailable must stay above (1 - CFGMS_AGENT_MEM_CEIL) of MemTotal: 25%.
 mem_ceil  = f("CFGMS_AGENT_MEM_CEIL", 0.75)
 disk_ceil = f("CFGMS_AGENT_DISK_CEIL", 0.90)
 # The 5-minute load must stay under CFGMS_AGENT_CPU_CEIL of the cores: 65%.
-cpu_ceil  = f("CFGMS_AGENT_CPU_CEIL", 0.65)
+cpu_ceil  = finite("CFGMS_AGENT_CPU_CEIL", 0.65)
 running = int(float(os.environ.get("CAP_RUNNING", "0") or 0))
 ncpu = os.cpu_count() or 1
 if os.environ.get("CFGMS_TEST_SEAMS") == "1":
@@ -972,7 +980,7 @@ slots["disk"] = disk_slot
 # estimate `running * per_cpu_load`. The load and core count have test seams
 # (CFGMS_TEST_LOADAVG "<1m> <5m> <15m>", CFGMS_TEST_NCPU), read only with
 # CFGMS_TEST_SEAMS=1.
-per_cpu_load = f("CFGMS_AGENT_CPU_LOAD", 1.5)
+per_cpu_load = finite("CFGMS_AGENT_CPU_LOAD", 1.5)
 fresh_window = f("CFGMS_AGENT_FRESH_SECONDS", 300)
 if not math.isfinite(fresh_window) or fresh_window < 0:
     fresh_window = 300.0
@@ -1006,7 +1014,7 @@ fresh = fresh_containers + reserved_runs
 used_cpu = load5 + fresh * per_cpu_load
 budget_cpu = cpu_ceil * ncpu
 ceil_text = f"{cpu_ceil} x {ncpu} cores"
-ceil_source = "env" if os.environ.get("CFGMS_AGENT_CPU_CEIL") else "default"
+ceil_source = "env" if finite("CFGMS_AGENT_CPU_CEIL", 0) > 0 else "default"
 if ceil_source == "default":
     # The host's own ceiling, as a load. Read at each check.
     try:
@@ -1023,6 +1031,7 @@ if ceil_source == "default":
             _load = 0.0
         if math.isfinite(_load) and 0 < _load <= 4 * ncpu:
             budget_cpu, ceil_source, ceil_text = _load, "file", "host file"
+            cpu_ceil = round(_load / ncpu, 4)
         else:
             ceil_source = "file_invalid"
             ceil_text += "; cpu-load-ceiling file invalid: default used"

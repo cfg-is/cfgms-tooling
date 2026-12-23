@@ -1154,12 +1154,12 @@ owner that wants to leak.
   (`CFGMS_AGENT_MEM_CEIL` 0.75). A host can have its own CPU ceiling: the
   file `~/.config/cfgms/cpu-load-ceiling` holds the 5-minute load under
   which a start is admitted. It is read at each check, so a change reaches
-  live runs; a set `CFGMS_AGENT_CPU_CEIL` goes before it.
+  live runs; a set `CFGMS_AGENT_CPU_CEIL` goes before it for the launch only.
   `CFGMS_AGENT_CAPACITY_GATE=off` counts for the launch only: the validators
   of the run ask the gate as usual. When validators wait, the one that waits
   longest starts first, over all runs and PR validators
-  (`fsm/validator_queue.py`): a waiter keeps its place for 5 minutes after
-  its last ask, and a run that has a validator running comes after every
+  (`fsm/validator_queue.py`): a waiter holds a slot for 2 minutes after its last
+  ask and keeps its age for a day, and a run that has a validator running comes after every
   waiter that has none. The launch limit
   `CFGMS_AGENT_LAUNCH_LIMIT` (default 12; 0 means none) is a count, because
   it bounds model usage, which does not grow with the host. It counts every
