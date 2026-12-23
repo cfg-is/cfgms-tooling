@@ -52,7 +52,8 @@ heading, an item that does not parse, or a "Can hurt: yes|no" line and no valid
 list is unknown (`unparsable:<PR>`), and so is anything that could not be
 read: also a PASS of an account that is gone (GitHub answers 404: renamed or
 removed) that has a list or a "Can hurt:" line (`untrusted_review:<PR>:<login>`;
-a PASS of it with neither is ignored). An account that exists without write
+a PASS of it with neither is ignored; `ghost`, the name GitHub shows for a deleted
+account, counts as gone). An account that exists without write
 access (200, read or none) is ignored, always, and a search that GitHub says is incomplete
 (`search_incomplete`: ask again). Over the maxima (200 PRs, 500 items) the answer
 is `too_many_prs` or `too_many_items`: orc cannot correct that, a person raises the
@@ -98,14 +99,15 @@ _PATHCH = r"[\w.@+~()\[\]=#/-]"
 _FILE = (r"-|" + _PATHCH + r"(?:[\w.@+~()\[\]=# /-]{0,198}" + _PATHCH + r")?"
          r"(?::[0-9]{1,7}(?::[A-Za-z0-9._/-]{1,80})?)?")
 ITEM_RE = re.compile(r"^- R([1-9][0-9]{0,2}): (%s): (\S.{0,499})$" % _FILE)
-_ITEM_LIKE_RE = re.compile(r"^\s*[-*+]\s+R[0-9]")
+_ITEM_LIKE_RE = re.compile(r"^\s*[-*+]\s*R[0-9]")
 _NONE_RE = re.compile(r"^- none\.?$", re.I)
 # a heading, as a reviewer writes it: `##` to `####`, a colon at the end, and
 # the older `Low findings to repair` is not a heading (it is caught as near)
 _HEADING_RE = re.compile(r"^#{2,4}[ \t]*findings to repair[ \t]*:?[ \t]*$", re.I)
 _NEAR_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*(?:low\s+)?findings\s+to\s+repair\b", re.I)
 # the reviewer's line for each finding (acceptance-reviewer.md): "Can hurt: yes - ..."
-_CAN_HURT_RE = re.compile(r"^\W*can hurt:\s*(?:yes|no)\b", re.I | re.M)
+# anywhere in a line outside fenced code: a table cell and `**Can hurt:** no` count too
+_CAN_HURT_RE = re.compile(r"can[ \t]+hurt[:*_`\s]{0,6}(?:yes|no)\b", re.I)
 
 
 class Unparsable(Exception):
@@ -156,7 +158,7 @@ def parse_repair(body):
     lines = body.split("\n")
     keep = _outside(lines)
     near = [i for i in keep if _NEAR_HEADING_RE.match(lines[i])]
-    hurts = bool(_CAN_HURT_RE.search(body))
+    hurts = sum(len(_CAN_HURT_RE.findall(lines[i])) for i in keep)
     if not near:
         if hurts:
             raise Unparsable()
@@ -164,24 +166,33 @@ def parse_repair(body):
     if (len(body) > BODY_MAX or len(near) != 1
             or not _HEADING_RE.match(lines[near[0]].rstrip())):
         raise Unparsable()
-    items, seen = [], set()
-    for ln in lines[near[0] + 1:]:
-        ln = ln.rstrip("\r")
+    items, seen, ended = [], set(), False
+    for i in keep:
+        if i <= near[0]:
+            continue
+        ln = lines[i].rstrip("\r")
         if not ln.strip():
             continue
-        if not items and _NONE_RE.match(ln):
+        if not items and not ended and _NONE_RE.match(ln):
+            if hurts:
+                raise Unparsable()      # "none" and a "Can hurt:" line say different things
             return []
         m = ITEM_RE.match(ln)
+        if ended:
+            if _ITEM_LIKE_RE.match(ln):
+                raise Unparsable()      # an item after the list ended: never dropped in silence
+            continue
         if not m:
             if _ITEM_LIKE_RE.match(ln):
                 raise Unparsable()      # starts like an item and is not one
-            break                       # the first line that is no item ends the list
+            ended = True                # the first line that is no item ends the list
+            continue
         if not clean(ln) or m.group(1) in seen:
             raise Unparsable()
         seen.add(m.group(1))
         items.append((int(m.group(1)), m.group(2), m.group(3).rstrip()))
-    if not items or len(items) > ITEMS_MAX:
-        raise Unparsable()
+    if not items or len(items) > ITEMS_MAX or hurts > len(items):
+        raise Unparsable()              # fewer items than "Can hurt:" lines: some were lost
     return items
 
 
@@ -280,6 +291,8 @@ def pr_repair(repo, pr, gh, comments):
         login = (c.get("user") or {}).get("login") if isinstance(c.get("user"), dict) else None
         if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
             continue
+        if login == "ghost" and login not in trusted:
+            trusted[login] = None           # GitHub's name for a deleted account (200 read)
         if login not in trusted:
             try:
                 perm = (gh(["repos/%s/collaborators/%s/permission" % (repo, login)]) or {}).get("permission")

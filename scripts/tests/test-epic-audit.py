@@ -694,7 +694,13 @@ class EpicAudit(ac.AuditClose):
                     "Can hurt: no - a typo\n",                                 # findings, no list
                     "**Findings to repair**\n- R1: a.go: x\nCan hurt: no - x\n",
                     "> ### Findings to repair\n> - R1: a.go: x\nCan hurt: no - x\n",
-                    "```\n### Findings to repair\n- R1: a.go: x\n```\nCan hurt: no - x\n"):
+                    "```\n### Findings to repair\n- R1: a.go: x\n```\nCan hurt: no - x\n",
+                    "| 1 | low | a.go:1 | typo | Can hurt: no - x |\n",           # a table cell
+                    "**Can hurt:** no - x\n",
+                    "### Findings to repair\n- R1: a.go: x\nsome prose\n- R2: b.go: y\n",  # item after the list
+                    "### Findings to repair\n- R1: a.go: x\n-R2: b.go: y\n",    # no space after the dash
+                    "### Findings to repair\n- none\nCan hurt: no - x\n",     # none, and a finding
+                    "### Findings to repair\n- R1: a.go: x\nCan hurt: no - x\nCan hurt: yes - y\n"):
             with self.assertRaises(repair_findings.Unparsable, msg=bad[:60]):
                 parse(bad)
         # what reviewers write: a line and a rule after the file, `-` for no file, levels 2 to 4, a colon,
@@ -707,6 +713,9 @@ class EpicAudit(ac.AuditClose):
         self.assertEqual(parse("### Findings to repair\n- R1: unit-tests (windows): t\n"),
                          [(1, "unit-tests (windows)", "t")])
         self.assertIsNone(parse("```\n### Findings to repair\n- R1: a.go: x\n```\n"))   # code, not a heading
+        # a quoted "Can hurt:" line in a fenced code block is not a finding
+        self.assertIsNone(parse("## Review\n```\nCan hurt: yes - quoted\n```\nfine\n"))
+        self.assertEqual(parse("### Findings to repair\n- R1: a.go: x\nCan hurt: no - x\n"), [(1, "a.go", "x")])
 
     def test_a_pr_takes_the_items_of_all_its_trusted_pass_reviews(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -717,6 +726,13 @@ class EpicAudit(ac.AuditClose):
         self.context()
         self.assertTrue(self.lines[-1].endswith(":repair=3"), self.lines)
         self.assertIn("- 101-R1: a.go: first\n- 101-R2: b.go: second\n- 101-R3: c.go: third\n", self.ctx_text())
+
+    def test_a_pass_of_ghost_is_unknown(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        rc = ac.review_comment
+        self.repair_world(comments=[rc(login="ghost")], perms={"rev": "write", "ghost": "read"})
+        self.context()
+        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:repair_unknown:untrusted_review:101:ghost")
 
     def test_a_pass_of_a_gone_account_is_unknown_but_a_stranger_is_ignored(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
