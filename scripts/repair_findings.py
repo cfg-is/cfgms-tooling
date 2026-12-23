@@ -1,19 +1,24 @@
 #!/usr/bin/env python3
 """
-low_findings.py: the Low findings that a PASS review left open on the merged
-slice pull requests of an epic (cfgms-tooling "low findings list").
+repair_findings.py: the findings to repair that a PASS review left open on the merged
+slice pull requests of an epic.
 
-A review that finds only Low issues says PASS and lists them under one heading:
+The rule is the founder's decision in cfgms-canon
+`decisions/2026-12-23-only-findings-that-can-hurt-stop-a-merge.md`. It goes by
+effect: a finding stops a merge when it can hurt a user, data or security, or
+makes a test give a false result, or when that is not clear. The reviewer says
+so for each finding. A review whose findings all cannot hurt says PASS and
+lists every one of them under one heading:
 
-    ### Low findings to repair
-    - L1: <file>: <text>
-    - L2: <file>: <text>
+    ### Findings to repair
+    - R1: <file>: <text>
+    - R2: <file>: <text>
 
 The pull request merges; the owner repairs the items in its next slice; the
-epic does not close while one is open. The id of an item is `<PR>-L<n>`.
+epic does not close while one is open. The id of an item is `<PR>-R<n>`.
 
 collect(repo, n, gh, comments, run_prs) -> (items, why)
-    items  [{"id", "pr", "file", "text"}] of the open Low findings
+    items  [{"id", "pr", "file", "text"}] of the findings to repair
     why    None when the answer is known, else a short reason. An unknown
            answer is never zero: the callers refuse or say `unknown`.
 
@@ -28,7 +33,7 @@ head branch matches exactly.
 Which comment. The newest comment of a PR that fsm/landing.py reads as a
 verdict (review_verdict), by an account with write access (the supervisor's
 TRUSTED_PERMS). A lookup that fails other than "not found" is unknown. FAIL,
-no verdict or a PASS without the heading: no Low findings. The comment is
+no verdict or a PASS without the heading: no findings to repair. The comment is
 text from GitHub: a strict line format, at most 64 KiB, at most 50 items of
 at most 500 characters, no control character. A heading with anything that
 does not parse (also a heading that is almost right, or twice) is unknown.
@@ -46,20 +51,20 @@ sys.path.insert(0, str(Path(__file__).resolve().parent / "fsm"))
 import landing  # noqa: E402
 import supervisor  # noqa: E402
 
-HEADING = "### Low findings to repair"
+HEADING = "### Findings to repair"
 BODY_MAX = 64 * 1024
 ITEMS_MAX = 50
 PRS_MAX = 200
 TOTAL_MAX = 500
 SEARCH_PAGES = 10
 SLICE_RE = re.compile(r"^feature/epic-([1-9][0-9]*)-slice-[0-9]+$")
-ITEM_RE = re.compile(r"^- L([1-9][0-9]{0,2}): ([A-Za-z0-9._/@+-]{1,200}): (\S.{0,499})$")
-_NEAR_HEADING_RE = re.compile(r"^\s*#{1,6}\s*low\s+findings\s+to\s+repair\b", re.I)
+ITEM_RE = re.compile(r"^- R([1-9][0-9]{0,2}): ([A-Za-z0-9._/@+-]{1,200}): (\S.{0,499})$")
+_NEAR_HEADING_RE = re.compile(r"^\s*#{1,6}\s*(?:low\s+)?findings\s+to\s+repair\b", re.I)
 _END_OF_SECTION_RE = re.compile(r"^\s*(#{1,6}\s|<!--)")
 
 
 class Unparsable(Exception):
-    """The Low findings heading is there and its items cannot be read."""
+    """The findings to repair heading is there and its items cannot be read."""
 
 
 def clean(text):
@@ -68,8 +73,8 @@ def clean(text):
                    for c in text)
 
 
-def parse_low(body):
-    """None when the comment has no Low findings heading, else a list of
+def parse_repair(body):
+    """None when the comment has no findings to repair heading, else a list of
     (n, file, text). Unparsable when the section cannot be read."""
     body = body or ""
     lines = body.split("\n")
@@ -165,7 +170,7 @@ def merged_slice(repo, n, pr, gh):
     return bool(m and int(m.group(1)) == n and data.get("merged_at"))
 
 
-def pr_low(repo, pr, gh, comments):
+def pr_repair(repo, pr, gh, comments):
     """(items, why) of one merged PR: see the module text."""
     try:
         rows = comments(repo, pr)
@@ -192,10 +197,10 @@ def pr_low(repo, pr, gh, comments):
         if landing.review_verdict(body) != "PASS":
             return [], None
         try:
-            parsed = parse_low(body)
+            parsed = parse_repair(body)
         except Unparsable:
             return [], "unparsable:%d" % pr
-        return [{"id": "%d-L%d" % (pr, k), "pr": pr, "file": f, "text": t}
+        return [{"id": "%d-R%d" % (pr, k), "pr": pr, "file": f, "text": t}
                 for k, f, t in parsed or []], None
     return [], None
 
@@ -208,7 +213,7 @@ def collect(repo, n, gh, comments, run_prs=()):
         return [], why
     items = []
     for pr in prs:
-        got, why = pr_low(repo, pr, gh, comments)
+        got, why = pr_repair(repo, pr, gh, comments)
         if why:
             return [], why
         items.extend(got)
@@ -221,7 +226,7 @@ def note_text(n, pr, items):
     """The orc note for the owner: the owner-note header, then the items."""
     lines = ["- %s: %s: %s" % (i["id"], i["file"], i["text"]) for i in items]
     return ("area: shared\nauthor: orc\ndate: %s\ncommit: unknown\nreplaces: none\nexpires: none\n\n"
-            "# Low findings to repair: epic %d, pull request %d\n\n"
-            "The review of the merged pull request %d passed it and left these Low findings. "
+            "# Findings to repair: epic %d, pull request %d\n\n"
+            "The review of the merged pull request %d passed it and left these findings to repair. "
             "Repair each one in your next slice and say so in that slice's pull request.\n\n%s\n"
             % (time.strftime("%Y-%m-%d", time.gmtime()), n, pr, pr, "\n".join(lines)))

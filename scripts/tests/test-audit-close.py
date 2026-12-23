@@ -240,14 +240,14 @@ def write_run(base, run_id, epic, transitions, done=True, age=10000):
     return r
 
 
-LOW_LIST = "### Low findings to repair\n- L1: pkg/a.go: names a stale flag\n- L2: docs/b.md: typo\n"
+REPAIR_LIST = "### Findings to repair\n- R1: pkg/a.go: names a stale flag\n- R2: docs/b.md: typo\n"
 
 
 def review_comment(extra=None, login="rev", verdict="PASS"):
     """A comment of the acceptance reviewer on a PR (landing.review_verdict reads it)."""
     return {"author_association": "NONE", "user": {"login": login},
             "body": "<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 %s\n\n%s" % (
-                verdict, LOW_LIST if extra is None else extra)}
+                verdict, REPAIR_LIST if extra is None else extra)}
 
 
 class AuditClose(unittest.TestCase):
@@ -402,9 +402,9 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
         self.assertEqual(self.comments(), [])
 
-    # --- Low findings: a PASS review's open items stop a COMPLETE ----------------
+    # --- findings to repair: a PASS review's open items stop a COMPLETE ----------------
 
-    def low_world(self, comments=None, **over):
+    def repair_world(self, comments=None, **over):
         """Epic 7 with one merged slice PR (101) whose comments are `comments`."""
         w = dict(issues={"7": {"state": "OPEN"}}, search=[101], perms={"rev": "write"},
                  pulls={"101": {"ref": "feature/epic-7-slice-1", "merged_at": "2026-12-20T00:00:00Z"}},
@@ -413,63 +413,63 @@ class AuditClose(unittest.TestCase):
         w.update(over)
         self.world(**w)
 
-    def test_complete_refuses_an_open_low_finding(self):
+    def test_complete_refuses_an_open_repair_finding(self):
         write_run(self.runs, RUN, 7, REPORT)
-        self.low_world()
+        self.repair_world()
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:low_open (101-L1, 101-L2)"])
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R1, 101-R2)"])
         self.assertEqual([c for c in self.gh if "-X" in c["argv"]], [])
         self.assertEqual(self.pq, [])
         self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
 
-    def test_complete_needs_every_low_id_named_as_repaired(self):
+    def test_complete_needs_every_repair_id_named_as_repaired(self):
         write_run(self.runs, RUN, 7, REPORT)
-        self.low_world()
-        self.audit("7", "--verdict", "COMPLETE", "--low-repaired", "101-L1", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:low_open (101-L2)"])
-        self.audit("7", "--verdict", "COMPLETE", "--low-repaired", "101-L1,101-L2,999-L9")
+        self.repair_world()
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-R1", expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R2)"])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-R1,101-R2,999-R9")
         self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
 
-    def test_a_low_finding_in_the_record_stays_open_when_the_comment_is_gone(self):
+    def test_a_repair_finding_in_the_record_stays_open_when_the_comment_is_gone(self):
         write_run(self.runs, RUN, 7, REPORT)
-        self.low_world(comments=[])
-        self.context_record(RUN, "full", base=FXHEAD, low=["101-L3"])
+        self.repair_world(comments=[])
+        self.context_record(RUN, "full", base=FXHEAD, repair=["101-R3"])
         self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:low_open (101-L3)"])
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (101-R3)"])
 
-    def test_complete_refuses_when_the_low_findings_are_unknown(self):
+    def test_complete_refuses_when_the_repair_findings_are_unknown(self):
         write_run(self.runs, RUN, 7, REPORT)
         for over, why in (
                 ({"fail": [{"match": "search/issues", "err": "gh: boom (HTTP 500)", "times": 9}]},
                  "search_failed"),
                 ({"fail": [{"match": "collaborators", "err": "gh: boom (HTTP 500)", "times": 9}]},
                  "permission_unreadable:101"),
-                ({"comments": {"7": [], "101": [review_comment("### Low findings to repair\nL1 no dash\n")]}},
+                ({"comments": {"7": [], "101": [review_comment("### Findings to repair\nR1 no dash\n")]}},
                  "unparsable:101"),
-                ({"comments": {"7": [], "101": [review_comment("### Low findings to repair\n")]}},
+                ({"comments": {"7": [], "101": [review_comment("### Findings to repair\n")]}},
                  "unparsable:101")):
-            self.low_world(**over)
+            self.repair_world(**over)
             self.audit("7", "--verdict", "COMPLETE", expect_rc=3)
-            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:low_unknown (%s)" % why])
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_unknown (%s)" % why])
 
-    def test_no_heading_and_no_trust_and_no_slice_mean_no_low_finding(self):
+    def test_no_heading_and_no_trust_and_no_slice_mean_no_repair_finding(self):
         write_run(self.runs, RUN, 7, REPORT)
         for over in ({"comments": {"7": [], "101": [review_comment(""), review_comment(login="mallory")]}},
                      {"comments": {"7": [], "101": [review_comment(), review_comment("", verdict="FAIL")]}},
                      {"pulls": {}},                      # 404: not a merged slice PR
                      {"pulls": {"101": {"ref": "feature/epic-70-slice-1", "merged_at": "2026-12-20T00:00:00Z"}}},
                      {"pulls": {"101": {"ref": "feature/epic-7-slice-1", "merged_at": None}}}):
-            self.low_world(**over)
+            self.repair_world(**over)
             self.audit("7", "--verdict", "COMPLETE")
             self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
 
-    def test_low_repaired_is_for_a_complete_and_checked(self):
+    def test_repaired_is_for_a_complete_and_checked(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()
-        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--low-repaired", "101-L1",
+        self.audit("7", "--verdict", "INCOMPLETE", "--gaps-file", self.gaps(), "--repaired", "101-R1",
                    expect_rc=2)
-        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:incomplete_takes_no_low_repaired"])
-        self.audit("7", "--verdict", "COMPLETE", "--low-repaired", "101-x", expect_rc=2)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:incomplete_takes_no_repaired"])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-x", expect_rc=2)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:usage"])
 
     def test_complete_refuses_an_open_held_question(self):
@@ -1298,13 +1298,13 @@ class AuditClose(unittest.TestCase):
         self.assertEqual(self.comments(), [
             "<!-- cfgms-owner-epic-audit run=%s verdict=COMPLETE base=%s mode=full -->" % (RUN, FXHEAD)])
 
-    def context_record(self, run, mode, base=None, age=0, own=True, low=None):
+    def context_record(self, run, mode, base=None, age=0, own=True, repair=None):
         self.own_record = self.own_record or own
         d = self.root / "cache" / "audit-context"
         d.mkdir(parents=True, exist_ok=True)
         rec = {"run": run, "mode": mode, "since": BASE, "base": base, "at": time.time() - age}
-        if low is not None:
-            rec["low"] = low
+        if repair is not None:
+            rec["repair"] = repair
         (d / "epic-7.json").write_text(json.dumps(rec))
 
     def hint(self):

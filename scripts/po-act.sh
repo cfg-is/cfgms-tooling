@@ -10,14 +10,22 @@
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
 #                                   lease + claim (Ready->In Progress) + FSM supervisor run (DESIGN.md §11)
 #   dispatch --branch <BRANCH> [--issue N]   Branch-mode FSM run
-#   dispatch --epic <N> [--item-id ID] [--person-start | --audit-fix RUN_ID --audit-base SHA | --retry flake|diagnosed
+#   dispatch --epic <N> [--item-id ID] [--person-start | --audit-fix RUN_ID --audit-base SHA
+#                   [--diagnosis-file PATH --change-file PATH] | --retry flake|diagnosed
 #                   (--diagnosis TEXT | --diagnosis-file PATH) [--change TEXT | --change-file PATH]
 #                   [--note-file PATH]]   Epic-mode FSM run (one owner session).
 #                                   --audit-fix RUN_ID --audit-base SHA: the fix run after an audit of
 #                                   RUN_ID (at origin commit SHA) whose gaps are all in the epic's
 #                                   scope (newest marker verdict=INCOMPLETE scope=in base=SHA, posted
 #                                   by audit-close's identity; epic_audit.py fix-check); it needs no
-#                                   person's start, once per person's start (ledger in the cache
+#                                   person's start for the first one (a further one since the last
+#                                   person's start needs --diagnosis-file PATH and --change-file PATH
+#                                   (or --diagnosis/--change TEXT), both new: the same limits as
+#                                   --retry diagnosed; none: audit_fix_needs_diagnosis, a repeat:
+#                                   audit_fix_repeated_change | audit_fix_repeated_diagnosis; an earlier
+#                                   run with no recorded text blocks nothing; the texts are recorded in
+#                                   the ledger and in audit-fix.json; they do not reach the owner)
+#                                   (ledger in the cache
 #                                   dir, audit-fix/epic-<N>.jsonl, and audit-fix.json in the audited
 #                                   run's dir, written before the launch; when either cannot be
 #                                   written: audit_fix_record_failed). Refused:
@@ -220,7 +228,7 @@
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
 #   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--scope in|out]
-#               [--closeout-file <path>] [--expect-run <id>] [--low-repaired <id>,<id>...]
+#               [--closeout-file <path>] [--expect-run <id>] [--repaired <id>,<id>...]
 #                                   --scope in (INCOMPLETE): every gap is inside the epic's scope;
 #                                   the block comment says orc starts a fix run (dispatch --epic <N>
 #                                   --audit-fix <run id>). The marker records the origin commit and
@@ -247,36 +255,36 @@
 #                                   (neither a canon decision nor a Reeve-written epic body line
 #                                   `Settled held question: <file>` names its held/ file):
 #                                   AUDIT_CLOSE_REFUSED:<N>:held_open.
-#                                   COMPLETE is also refused while a Low finding is open (a PASS review of
-#                                   a merged slice PR of the epic listed it under `### Low findings to
-#                                   repair`; ids `<PR>-L<n>`): every id must be named in --low-repaired
+#                                   COMPLETE is also refused while a finding to repair is open (a PASS review of
+#                                   a merged slice PR of the epic listed it under `### Findings to repair`;
+#                                   ids `<PR>-R<n>`; canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge): every id must be named in --repaired
 #                                   (read again at close, joined with the audit-context record):
-#                                   AUDIT_CLOSE_REFUSED:<N>:low_open (<ids>) | :low_unknown (<why>).
+#                                   AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>) | :repair_unknown (<why>).
 #   audit-context <N> [--run manual-<UTC>]  What the epic audit reads (epic_audit.py context): the last owner
 #                                   run's owner-done.md, the judge verdicts of the epic in the notes
 #                                   folder, the previous audit marker (verdict, scope, base) and its
 #                                   gaps, fenced with a nonce, written to
 #                                   .pipeline-scratch/audit/context-<N>.md. Last line
 #                                   AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:
-#                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown>:low=<n|unknown> (open held questions,
+#                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown>:repair=<n|unknown> (open held questions,
 #                                   listed in the file; any means INCOMPLETE; unknown: AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>
-#                                   comes before it; the same for AUDIT_CONTEXT_NOTE:<N>:low_unknown:<why>;
-#                                   low = the open Low findings, listed in the file, any means INCOMPLETE);
+#                                   comes before it; the same for AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>;
+#                                   repair = the findings to repair, listed in the file, any means INCOMPLETE);
 #                                   AUDIT_CONTEXT_FAILED:<N>:comments_read
 #                                   (exit 1); the audit mode is light (a fix issue, one merged slice),
 #                                   incremental (the previous audit was INCOMPLETE with a base that
 #                                   origin main descends from), else full (`:mode=<m>:why=<reason>`).
 #                                   Records the mode and origin commit for audit-close (cache dir,
 #                                   audit-context/epic-<N>.json); fetches, else read-only.
-#   low-note <N> <PR> [--area <area>]  Write the Low findings of merged slice PR <PR> of epic <N> as a note
-#                                   for the owner: <notes folder>/areas/<area>/epics/<N>/orc-low-<PR>.md
+#   repair-note <N> <PR> [--area <area>]  Write the findings to repair of merged slice PR <PR> of epic <N> as a note
+#                                   for the owner: <notes folder>/areas/<area>/epics/<N>/orc-repair-<PR>.md
 #                                   (the one area with an epic folder, else --area), after the owner-note
 #                                   header (author orc). The review comment is read as audit-context
 #                                   reads it (trusted account, strict lines); the same findings are not
 #                                   written twice. Then orc runs `wake <RUN_ID> --slice <S> --note-file
-#                                   <that path>`. LOW_NOTE:<N>:<PR>:<path>:items=<k> | LOW_NOTE_EXISTS:...
-#                                   | LOW_NOTE_NONE:<N>:<PR> (no Low heading) | LOW_NOTE_UNKNOWN:<N>:<PR>:<why>
-#                                   (exit 1: unreadable or unparsable, never none) | LOW_NOTE_REFUSED:<why>
+#                                   <that path>`. REPAIR_NOTE:<N>:<PR>:<path>:items=<k> | REPAIR_NOTE_EXISTS:...
+#                                   | REPAIR_NOTE_NONE:<N>:<PR> (no heading) | REPAIR_NOTE_UNKNOWN:<N>:<PR>:<why>
+#                                   (exit 1: unreadable or unparsable, never none) | REPAIR_NOTE_REFUSED:<why>
 #                                   (exit 2 usage, 3: not_a_merged_slice, ambiguous_area, no_epic_folder,
 #                                   memory_dir_unusable, note_not_plain, note_too_large).
 #   audit-diff <sha>                The files changed from <sha> (exactly 40 hex, a commit, an
@@ -1885,8 +1893,11 @@ case "$cmd" in
             *) echo "ERROR: dispatch --epic <N> [--item-id ID] [--person-start | --retry flake|diagnosed --diagnosis[-file] ... [--change[-file] ...] [--note-file PATH]]: unknown argument"; exit 2 ;;
           esac
         done
-        if [[ -z "$epic_retry_kind" && -n "${epic_diag_set}${epic_change_set}${epic_diag_file}${epic_change_file}${epic_note}" ]]; then
-          echo "ERROR: --diagnosis, --change, their -file forms and --note-file need --retry"; exit 2
+        if [[ -z "$epic_retry_kind" && -z "$epic_audit_fix" && -n "${epic_diag_set}${epic_change_set}${epic_diag_file}${epic_change_file}${epic_note}" ]]; then
+          echo "ERROR: --diagnosis, --change, their -file forms and --note-file need --retry (or --audit-fix, without --note-file)"; exit 2
+        fi
+        if [[ -n "$epic_audit_fix" && -n "$epic_note" ]]; then
+          echo "ERROR: --audit-fix takes no --note-file"; exit 2
         fi
         if [[ -n "$epic_retry_kind" && -n "$epic_person" ]]; then
           echo "ERROR: --person-start and --retry exclude each other"; exit 2
@@ -1898,28 +1909,6 @@ case "$cmd" in
            [[ -z "$epic_audit_fix" && -n "$epic_audit_base" ]]; then
           echo "ERROR: --audit-fix needs --audit-base <40-hex sha>, and --audit-base needs --audit-fix"; exit 2
         fi
-        if [[ -n "$epic_audit_fix" ]]; then
-          epic_fix_rc=0
-          epic_fix_out=$(AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" \
-            CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
-            python3 "$(dirname "$0")/epic_audit.py" \
-            fix-check "$epic" "$epic_audit_fix" "$epic_audit_base" 2>/dev/null) || epic_fix_rc=$?
-          epic_fix_out="${epic_fix_out##*$'\n'}"
-          if [[ "$epic_fix_rc" != 0 || "$epic_fix_out" != "AUDIT_FIX_OK:${epic_label}:${epic_audit_fix}" ]]; then
-            epic_fix_why="${epic_fix_out#AUDIT_FIX_REFUSED:}"
-            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_${epic_fix_why:-check_failed}"
-            exit 3
-          fi
-          # Fail closed: the automatic fix run is recorded (ledger and the
-          # audited run's dir) before it starts; no record, no start. A
-          # deferred launch is tried again for the same audited run, which
-          # fix-check does not count.
-          if ! CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
-               python3 "$(dirname "$0")/epic_audit.py" fix-record "$epic" "$epic_audit_fix" >/dev/null 2>&1; then
-            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_record_failed"
-            exit 3
-          fi
-        fi
         if [[ -n "$epic_diag_set" && -n "$epic_diag_file" ]] || [[ -n "$epic_change_set" && -n "$epic_change_file" ]]; then
           echo "ERROR: give a text or its file, not both"; exit 2
         fi
@@ -1928,21 +1917,46 @@ case "$cmd" in
             printf -v "$epic_v" '%s/%s' "$(pwd)" "${!epic_v}"
           fi
         done
+        # The -file forms: read once (bounded, UTF-8, white space collapsed) by the
+        # reader of --retry; the same text is checked and given on (a retry's
+        # supervisor, or an audit fix's fix-check and fix-record).
+        for epic_f in diagnosis change; do
+          if [[ "$epic_f" == diagnosis ]]; then epic_fp="$epic_diag_file"; else epic_fp="$epic_change_file"; fi
+          [[ -n "$epic_fp" ]] || continue
+          epic_txt_rc=0
+          epic_txt=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" read-text --name "$epic_f" "$epic_fp") || epic_txt_rc=$?
+          if [[ "$epic_txt_rc" != 0 ]]; then
+            echo "DISPATCH_REFUSED:${epic_label}:${epic_txt:-${epic_f}_file_unreadable}"
+            exit 3
+          fi
+          if [[ "$epic_f" == diagnosis ]]; then epic_diag="$epic_txt"; else epic_change="$epic_txt"; fi
+        done
+        if [[ -n "$epic_audit_fix" ]]; then
+          epic_fix_rc=0
+          epic_fix_out=$(AUDIT_CLOSE_REPO="$REPO" AUDIT_CLOSE_PIPELINE_HELPER="$PIPELINE_HELPER" \
+            CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+            python3 "$(dirname "$0")/epic_audit.py" \
+            fix-check "$epic" "$epic_audit_fix" "$epic_audit_base" "--diagnosis=${epic_diag}" "--change=${epic_change}" 2>/dev/null) || epic_fix_rc=$?
+          epic_fix_out="${epic_fix_out##*$'\n'}"
+          if [[ "$epic_fix_rc" != 0 || "$epic_fix_out" != "AUDIT_FIX_OK:${epic_label}:${epic_audit_fix}" ]]; then
+            epic_fix_why="${epic_fix_out#AUDIT_FIX_REFUSED:}"
+            [[ "$epic_fix_why" != needs_diagnosis ]] || epic_fix_why+=" (an earlier automatic fix run since the last person's start exists: give --diagnosis-file PATH and --change-file PATH, both new)"
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_${epic_fix_why:-check_failed}"
+            exit 3
+          fi
+          # Fail closed: the automatic fix run is recorded (ledger and the
+          # audited run's dir) before it starts; no record, no start. A
+          # deferred launch is tried again for the same audited run, which
+          # fix-check does not count.
+          if ! CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" AUDIT_FIX_DIR="${CACHE_DIR}/audit-fix" \
+               python3 "$(dirname "$0")/epic_audit.py" fix-record "$epic" "$epic_audit_fix" \
+                 "--diagnosis=${epic_diag}" "--change=${epic_change}" >/dev/null 2>&1; then
+            echo "DISPATCH_REFUSED:${epic_label}:audit_fix_record_failed"
+            exit 3
+          fi
+        fi
         epic_retry=()
         if [[ -n "$epic_retry_kind" ]]; then
-          # The -file forms: read once (bounded, UTF-8, white space collapsed);
-          # the same text is checked and given to the supervisor.
-          for epic_f in diagnosis change; do
-            if [[ "$epic_f" == diagnosis ]]; then epic_fp="$epic_diag_file"; else epic_fp="$epic_change_file"; fi
-            [[ -n "$epic_fp" ]] || continue
-            epic_txt_rc=0
-            epic_txt=$(CFGMS_FSM_RUNS_DIR="$FSM_RUNS_BASE" python3 "$FSM_RETRY" read-text --name "$epic_f" "$epic_fp") || epic_txt_rc=$?
-            if [[ "$epic_txt_rc" != 0 ]]; then
-              echo "DISPATCH_REFUSED:${epic_label}:${epic_txt:-${epic_f}_file_unreadable}"
-              exit 3
-            fi
-            if [[ "$epic_f" == diagnosis ]]; then epic_diag="$epic_txt"; else epic_change="$epic_txt"; fi
-          done
           # Per host: a lease of this epic held by another host (expired or not)
           # was taken after this host's FAILED run (this host's run took the lease
           # and released it at its end), so the history here is not the newest.
@@ -3459,14 +3473,14 @@ except OSError as e:
       --canon "$(_host_clone_dir canon)" --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md" ${3:+--run "$3"}
     ;;
 
-  low-note)
-    # Usage: po-act.sh low-note <N> <PR> [--area <area>] (epic_audit.py low-note)
+  repair-note)
+    # Usage: po-act.sh repair-note <N> <PR> [--area <area>] (epic_audit.py repair-note)
     if [[ ( "$#" -ne 2 && ! ( "$#" -eq 4 && "$3" == "--area" ) ) || ! "$1" =~ ^[1-9][0-9]*$ || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
-      echo "LOW_NOTE_REFUSED:usage"
+      echo "REPAIR_NOTE_REFUSED:usage"
       exit 2
     fi
     _notes_paths
-    AUDIT_CLOSE_REPO="$REPO" python3 "$(dirname "$0")/epic_audit.py" low-note "$1" "$2" \
+    AUDIT_CLOSE_REPO="$REPO" python3 "$(dirname "$0")/epic_audit.py" repair-note "$1" "$2" \
       --memory "$notes_dir" ${3:+--area "$4"}
     ;;
 

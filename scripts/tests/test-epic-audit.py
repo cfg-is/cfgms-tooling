@@ -37,7 +37,7 @@ ac = importlib.util.module_from_spec(_spec)
 _spec.loader.exec_module(ac)
 
 sys.path.insert(0, os.path.join(SCRIPT_DIR, ".."))
-import low_findings  # noqa: E402
+import repair_findings  # noqa: E402
 
 RUN = ac.RUN
 PREV = "epic-7-20261201T000000Z-000001"
@@ -140,7 +140,7 @@ class EpicAudit(ac.AuditClose):
         self.context()
         path = self.work / ".pipeline-scratch" / "audit" / "context-7.md"
         self.assertEqual(self.lines, [
-            "AUDIT_CONTEXT:7:%s:run=%s:since=%s:prev=%s:verdicts=2:done=yes:mode=incremental:why=-:held=0:low=0"
+            "AUDIT_CONTEXT:7:%s:run=%s:since=%s:prev=%s:verdicts=2:done=yes:mode=incremental:why=-:held=0:repair=0"
             % (path, RUN, self.base, PREV)])
         text = self.ctx_text()
         nonce = re.search(r"EPIC-AUDIT DATA ([0-9a-f]{16}) BEGIN done\.md", text).group(1)
@@ -162,12 +162,12 @@ class EpicAudit(ac.AuditClose):
         self.commit("pkg/b.go", "package b\n")
         self.git("update-ref", "refs/remotes/origin/main", self.base)
         self.context()
-        self.assertTrue(self.lines[0].endswith(":mode=incremental:why=-:held=0:low=0"), self.lines)
+        self.assertTrue(self.lines[0].endswith(":mode=incremental:why=-:held=0:repair=0"), self.lines)
         self.assertIn("pkg/b.go", self.ctx_text())
         # a failed fetch: a full audit, recorded as full
         self.git("remote", "set-url", "origin", str(self.root / "no-such-repo.git"))
         self.context()
-        self.assertTrue(self.lines[0].endswith(":since=none:prev=%s:verdicts=0:done=no:mode=full:why=fetch_failed:held=0:low=0"
+        self.assertTrue(self.lines[0].endswith(":since=none:prev=%s:verdicts=0:done=no:mode=full:why=fetch_failed:held=0:repair=0"
                                                % PREV), self.lines)
         rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
         self.assertEqual(rec["mode"], "full")
@@ -176,7 +176,7 @@ class EpicAudit(ac.AuditClose):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         self.world(comments={"7": comments}, issues={"7": {"state": "OPEN", "body": issue_body}})
         self.context()
-        self.assertTrue(self.lines[0].endswith(":mode=full:why=%s:held=0:low=0" % why), self.lines)
+        self.assertTrue(self.lines[0].endswith(":mode=full:why=%s:held=0:repair=0" % why), self.lines)
         self.assertIn(":since=none:", self.lines[0])
 
     def test_full_without_a_previous_audit(self):
@@ -201,7 +201,7 @@ class EpicAudit(ac.AuditClose):
         self.git("update-ref", "refs/remotes/origin/main", "main")
         self.world(comments={"7": [c(mk(PREV, "INCOMPLETE", " base=" + side, "g"))]})
         self.context()
-        self.assertTrue(self.lines[0].endswith(":mode=full:why=since_unreachable:held=0:low=0"), self.lines)
+        self.assertTrue(self.lines[0].endswith(":mode=full:why=since_unreachable:held=0:repair=0"), self.lines)
 
     def incremental_reason(self, comments, issue_body=""):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -256,7 +256,7 @@ class EpicAudit(ac.AuditClose):
     def test_a_one_slice_fix_issue_gets_the_light_audit(self):
         line = self.fix_run([{"slice": 1, "state": "MERGED"}])
         self.assertIn(":since=none:", line)
-        self.assertTrue(line.endswith(":mode=light:why=-:held=0:low=0"), line)
+        self.assertTrue(line.endswith(":mode=light:why=-:held=0:repair=0"), line)
         rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
         self.assertEqual(rec["mode"], "light")
         # before dispatch adds `epic`
@@ -281,6 +281,19 @@ class EpicAudit(ac.AuditClose):
         self.world(issues={"7": {"state": "OPEN", "labels": list(self.FIX_LABELS)}})
         self.context()
         self.assertIn(":mode=full:why=no_previous_audit:", self.lines[0])
+
+    def test_a_run_with_no_slice_does_not_stop_the_light_audit(self):
+        other = "epic-7-20261130T000000Z-000000"
+        merged = {"slices": [{"slice": 1, "state": "MERGED"}]}
+        for result, mode in (({"slices": []}, "light"),
+                             ({"slices": [{"slice": 1, "state": "CLOSED"}]}, "incremental"),
+                             ({}, "incremental"),  # not readable: it could have made one
+                             (None, "incremental")):
+            self.fix_run(merged["slices"], extra_runs=(other,))
+            p = self.runs / other / "epic-result.json"
+            p.unlink() if result is None else p.write_text(json.dumps(result))
+            self.context()
+            self.assertIn(":mode=%s:" % mode, self.lines[-1], result)
 
     def test_a_marker_with_a_repeated_key_is_no_marker(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -309,12 +322,12 @@ class EpicAudit(ac.AuditClose):
         self.held_file("2026-12-20-8-other.md", epic=8)
         (self.decisions / "d.md").write_text("Settles held/2026-12-20-7-settled.md\n")
         self.context()
-        self.assertTrue(self.lines[0].endswith(":held=1:low=0"), self.lines)
+        self.assertTrue(self.lines[0].endswith(":held=1:repair=0"), self.lines)
         self.assertIn("## Open held questions (any one, or unknown, means INCOMPLETE)\n\n"
                       "- held/2026-12-20-7-open.md\n", self.ctx_text())
         self.po("audit-context", "7", extra={"CFGMS_CANON_DIR": str(self.root / "no-canon")})
         self.assertTrue(self.lines[0].startswith("AUDIT_CONTEXT_NOTE:7:held_unknown:"), self.lines)
-        self.assertTrue(self.lines[-1].endswith(":held=unknown:low=0"), self.lines)
+        self.assertTrue(self.lines[-1].endswith(":held=unknown:repair=0"), self.lines)
         self.assertIn("unknown: no_canon_dir", self.ctx_text())
 
     def test_context_applies_the_body_settle(self):
@@ -323,7 +336,7 @@ class EpicAudit(ac.AuditClose):
         self.held_file("2026-12-20-7-by-body.md")
         self.body_world("Settled held question: held/2026-12-20-7-by-body.md")
         self.context()
-        self.assertTrue(self.lines[0].endswith(":held=1:low=0"), self.lines)
+        self.assertTrue(self.lines[0].endswith(":held=1:repair=0"), self.lines)
         self.assertNotIn("by-body", self.ctx_text())
 
     def test_context_failures(self):
@@ -504,13 +517,112 @@ class EpicAudit(ac.AuditClose):
         self.world(comments={"7": [self.in_scope()]})
         self.assertEqual(self.ea("fix-record", "7", PREV), ["AUDIT_LEDGER:7:fix:%s" % PREV])
         self.assertTrue((self.runs / PREV / "audit-fix.json").is_file())
-        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:audit_fix_used"])
+        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:needs_diagnosis"])
         # the run record counts without the ledger (the larger count wins)
         (self.ledger / "epic-7.jsonl").unlink()
-        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:audit_fix_used"])
+        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:needs_diagnosis"])
         time.sleep(0.01)
         self.assertEqual(self.ea("person-record", "7"), ["AUDIT_LEDGER:7:person:-"])
         self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    DIAG1 = "The first fix run left out the web filter that criterion two names."
+    CHANGE1 = "The slice plan now adds the filter in web and its CLI flag."
+    DIAG2 = "The second run found the filter but its tests never ran in CI."
+    CHANGE2 = "The filter tests now sit in the unit test tier that CI runs."
+
+    def fix_with(self, diag, change, run=RUN, expect_rc=0):
+        return self.ea("fix-check", "7", run, self.base, "--diagnosis=" + diag, "--change=" + change,
+                       expect_rc=expect_rc)
+
+    def one_earlier_fix(self, diag="", change=""):
+        ac.write_run(self.runs, PREV, 7, ac.REPORT, age=90000)
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": [self.in_scope()]})
+        args = ["fix-record", "7", PREV]
+        if diag:
+            args += ["--diagnosis=" + diag, "--change=" + change]
+        self.assertEqual(self.ea(*args), ["AUDIT_LEDGER:7:fix:%s" % PREV])
+
+    def test_a_further_fix_run_needs_a_new_diagnosis_and_a_new_change(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        for diag, change, want in (
+                ("", "", "needs_diagnosis"),
+                (self.DIAG2, "", "needs_diagnosis"),
+                ("", self.CHANGE2, "needs_diagnosis"),
+                ("too short", self.CHANGE2, "diagnosis_too_short"),
+                (self.DIAG2, "x y", "change_too_short"),
+                (self.DIAG2, self.CHANGE1.upper() + "!!", "repeated_change"),
+                (self.DIAG1.lower() + " ", self.CHANGE2, "repeated_diagnosis")):
+            self.assertEqual(self.fix_with(diag, change, expect_rc=3), ["AUDIT_FIX_REFUSED:" + want],
+                             (diag, change))
+        self.assertEqual(self.fix_with(self.DIAG2, self.CHANGE2), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_a_relaunch_with_other_texts_keeps_the_last_texts(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)       # A, B: the launch failed
+        (self.runs / PREV / "audit-fix.json").unlink()
+        self.assertEqual(self.ea("fix-record", "7", PREV, "--diagnosis=" + self.DIAG2,
+                                 "--change=" + self.CHANGE2), ["AUDIT_LEDGER:7:fix:%s" % PREV])
+        lines = (self.ledger / "epic-7.jsonl").read_text().splitlines()
+        self.assertEqual(len(lines), 2)
+        for gone in (False, True):                  # from both records, and from the ledger alone
+            if gone:
+                (self.runs / PREV / "audit-fix.json").unlink()
+            third = ("a third reading: the filter flag is named wrongly in the CLI help",
+                     "the flag name now matches the web filter and its help text")
+            self.assertEqual(self.fix_with(self.DIAG2, third[1], expect_rc=3),
+                             ["AUDIT_FIX_REFUSED:repeated_diagnosis"])
+            self.assertEqual(self.fix_with(third[0], self.CHANGE2, expect_rc=3),
+                             ["AUDIT_FIX_REFUSED:repeated_change"])
+            self.assertEqual(self.fix_with(self.DIAG1, self.CHANGE1), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_a_change_equal_to_the_diagnosis_is_refused(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        self.assertEqual(self.fix_with(self.DIAG2, self.DIAG2.upper() + "  ", expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:change_is_diagnosis"])
+
+    def test_the_texts_are_recorded_in_the_ledger_and_in_the_run_dir(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        rec = json.loads((self.runs / PREV / "audit-fix.json").read_text())
+        self.assertEqual((rec["diagnosis"], rec["change"]), (self.DIAG1, self.CHANGE1))
+        row = json.loads((self.ledger / "epic-7.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((row["diagnosis"], row["change"]), (self.DIAG1, self.CHANGE1))
+        # a repeat is found from the run record alone, and from the ledger alone
+        (self.ledger / "epic-7.jsonl").unlink()
+        self.assertEqual(self.fix_with(self.DIAG2, self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:repeated_change"])
+        (self.runs / PREV / "audit-fix.json").unlink()
+        self.assertEqual(self.ea("fix-record", "7", PREV, "--diagnosis=" + self.DIAG1,
+                                 "--change=" + self.CHANGE1), ["AUDIT_LEDGER:7:fix:%s" % PREV])
+        (self.runs / PREV / "audit-fix.json").unlink()
+        self.assertEqual(self.fix_with(self.DIAG2, self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:repeated_change"])
+
+    def test_an_earlier_fix_run_with_no_text_blocks_nothing_and_crashes_nothing(self):
+        self.one_earlier_fix()            # an old line: no diagnosis, no change
+        with open(str(self.ledger / "epic-7.jsonl"), "a") as fh:
+            fh.write('{"kind": "fix", "run": "old-run", "at": %s, "diagnosis": 5, "change": null}\n'
+                     % time.time())
+            fh.write("not json\n")
+        self.assertEqual(self.fix_with(self.DIAG1, self.CHANGE1), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+        self.assertEqual(self.fix_check(expect_rc=3), ["AUDIT_FIX_REFUSED:needs_diagnosis"])
+
+    def test_a_person_start_clears_the_earlier_texts(self):
+        self.one_earlier_fix(self.DIAG1, self.CHANGE1)
+        time.sleep(0.01)
+        self.assertEqual(self.ea("person-record", "7"), ["AUDIT_LEDGER:7:person:-"])
+        self.assertEqual(self.fix_with(self.DIAG1, self.CHANGE1), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+        self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+
+    def test_the_first_fix_run_needs_no_text_but_a_given_text_must_be_valid(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        self.world(comments={"7": [self.in_scope()]})
+        self.assertEqual(self.fix_check(), ["AUDIT_FIX_OK:epic-7:%s" % RUN])
+        self.assertEqual(self.fix_with("short", self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:diagnosis_too_short"])
+        # one text alone is refused, also on a first run
+        self.assertEqual(self.fix_with(self.DIAG1, "", expect_rc=3), ["AUDIT_FIX_REFUSED:change_missing"])
+        self.assertEqual(self.fix_with("", self.CHANGE1, expect_rc=3),
+                         ["AUDIT_FIX_REFUSED:diagnosis_missing"])
 
     def test_a_record_for_the_checked_run_does_not_count(self):
         # a deferred launch is tried again for the same audited run
@@ -547,9 +659,9 @@ class EpicAudit(ac.AuditClose):
                          ["AUDIT_FIX_REFUSED:usage"])
         self.assertEqual(self.ea("fix-check", "7", RUN, "abc", expect_rc=2), ["AUDIT_FIX_REFUSED:usage"])
 
-    # --- Low findings (low_findings.py) ----------------------------------------
+    # --- findings to repair (repair_findings.py) ----------------------------------------
 
-    def low_world(self, comments=None, **over):
+    def repair_world(self, comments=None, **over):
         w = dict(issues={"7": {"state": "OPEN"}}, search=[101], perms={"rev": "write"},
                  pulls={"101": {"ref": "feature/epic-7-slice-1", "merged_at": "2026-12-20T00:00:00Z"}},
                  comments=comments if isinstance(comments, dict) else
@@ -557,69 +669,69 @@ class EpicAudit(ac.AuditClose):
         w.update(over)
         self.world(**w)
 
-    def test_parse_low_is_strict(self):
-        parse = low_findings.parse_low
+    def test_parse_repair_is_strict(self):
+        parse = repair_findings.parse_repair
         self.assertIsNone(parse("## Acceptance Review\nall good\n"))
-        self.assertEqual(parse(ac.LOW_LIST + "\n### Next\n- not an item\n"), [
+        self.assertEqual(parse(ac.REPAIR_LIST + "\n### Next\n- not an item\n"), [
             (1, "pkg/a.go", "names a stale flag"), (2, "docs/b.md", "typo")])
-        for bad in ("### Low findings to repair\n",                                 # no items
-                    "## Low findings to repair\n- L1: a.go: x\n",                   # almost the heading
-                    "### Low findings to repair \n- L1: a.go: x\n### Low findings to repair\n",
-                    "### Low findings to repair\nsome prose\n- L1: a.go: x\n",
-                    "### Low findings to repair\n- L1: a.go: x\n- L1: b.go: y\n",     # twice
-                    "### Low findings to repair\n- L1: a.go:x\n",                     # no space
-                    "### Low findings to repair\n- L1: a.go: bell\x07\n",             # control
-                    "### Low findings to repair\n- L1: a.go: line\u2028sep\n",
-                    "### Low findings to repair\n- L1: a.go: " + "x" * 501 + "\n",
-                    "### Low findings to repair\n" + "".join(
+        for bad in ("### Findings to repair\n",                                 # no items
+                    "## Findings to repair\n- R1: a.go: x\n",                   # almost the heading
+                    "### Findings to repair \n- R1: a.go: x\n### Findings to repair\n",
+                    "### Findings to repair\nsome prose\n- R1: a.go: x\n",
+                    "### Findings to repair\n- R1: a.go: x\n- R1: b.go: y\n",     # twice
+                    "### Findings to repair\n- R1: a.go:x\n",                     # no space
+                    "### Findings to repair\n- R1: a.go: bell\x07\n",             # control
+                    "### Findings to repair\n- R1: a.go: line\u2028sep\n",
+                    "### Findings to repair\n- R1: a.go: " + "x" * 501 + "\n",
+                    "### Findings to repair\n" + "".join(
                         "- L%d: a.go: x\n" % i for i in range(1, 52)),
-                    "### Low findings to repair\n- L1: a.go: x\n" + "y" * 70000):
-            with self.assertRaises(low_findings.Unparsable, msg=bad[:60]):
+                    "### Findings to repair\n- R1: a.go: x\n" + "y" * 70000):
+            with self.assertRaises(repair_findings.Unparsable, msg=bad[:60]):
                 parse(bad)
 
-    def test_context_lists_the_low_findings_and_records_them(self):
+    def test_context_lists_the_repair_findings_and_records_them(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
-        self.low_world()
+        self.repair_world()
         self.context()
-        self.assertTrue(self.lines[0].endswith(":held=0:low=2"), self.lines)
+        self.assertTrue(self.lines[0].endswith(":held=0:repair=2"), self.lines)
         text = self.ctx_text()
-        self.assertIn("- open Low findings: 2\n", text)
-        self.assertIn("- 101-L1: pkg/a.go: names a stale flag\n- 101-L2: docs/b.md: typo\n", text)
-        self.assertRegex(text, r"=== EPIC-AUDIT DATA [0-9a-f]+ BEGIN low findings ===")
+        self.assertIn("- findings to repair: 2\n", text)
+        self.assertIn("- 101-R1: pkg/a.go: names a stale flag\n- 101-R2: docs/b.md: typo\n", text)
+        self.assertRegex(text, r"=== EPIC-AUDIT DATA [0-9a-f]+ BEGIN repair findings ===")
         rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
-        self.assertEqual(rec["low"], ["101-L1", "101-L2"])
+        self.assertEqual(rec["repair"], ["101-R1", "101-R2"])
 
     def test_context_says_unknown_never_zero(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
-        self.low_world(fail=[{"match": "search/issues", "err": "gh: boom (HTTP 500)", "times": 9}])
+        self.repair_world(fail=[{"match": "search/issues", "err": "gh: boom (HTTP 500)", "times": 9}])
         self.context()
-        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:low_unknown:search_failed")
-        self.assertTrue(self.lines[-1].endswith(":low=unknown"), self.lines)
-        self.assertIn("- open Low findings: unknown (search_failed)\n", self.ctx_text())
+        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:repair_unknown:search_failed")
+        self.assertTrue(self.lines[-1].endswith(":repair=unknown"), self.lines)
+        self.assertIn("- findings to repair: unknown (search_failed)\n", self.ctx_text())
         rec = json.loads((self.root / "cache" / "audit-context" / "epic-7.json").read_text())
-        self.assertIsNone(rec["low"])
-        self.assertEqual(rec["low_why"], "search_failed")
+        self.assertIsNone(rec["repair"])
+        self.assertEqual(rec["repair_why"], "search_failed")
 
     def test_the_pr_list_comes_from_the_run_folder_or_from_the_search(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         (self.runs / RUN / "epic-result.json").write_text(json.dumps(
             {"slices": [{"slice": 1, "state": "MERGED", "pr": 101}, {"slice": 2, "state": "OPEN", "pr": 102}]}))
-        self.low_world(search=[])                 # the search index is late: the folder has it
+        self.repair_world(search=[])                 # the search index is late: the folder has it
         self.context()
-        self.assertTrue(self.lines[-1].endswith(":low=2"), self.lines)
+        self.assertTrue(self.lines[-1].endswith(":repair=2"), self.lines)
         shutil.rmtree(str(self.runs / RUN))       # the folder is gone: the search has it
-        self.low_world()
+        self.repair_world()
         self.context()
-        self.assertTrue(self.lines[-1].endswith(":low=2"), self.lines)
+        self.assertTrue(self.lines[-1].endswith(":repair=2"), self.lines)
 
     def test_a_pr_that_is_not_a_merged_slice_of_this_epic_counts_for_nothing(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         for pulls in ({"101": {"ref": "feature/epic-70-slice-1", "merged_at": "2026-12-20T00:00:00Z"}},
                       {"101": {"ref": "feature/epic-7-slice-1", "merged_at": None}},
                       {"101": {"ref": "feature/epic-7-wip", "merged_at": "2026-12-20T00:00:00Z"}}):
-            self.low_world(pulls=pulls)
+            self.repair_world(pulls=pulls)
             self.context()
-            self.assertTrue(self.lines[-1].endswith(":low=0"), self.lines)
+            self.assertTrue(self.lines[-1].endswith(":repair=0"), self.lines)
 
     def test_only_the_newest_trusted_verdict_counts(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
@@ -627,59 +739,59 @@ class EpicAudit(ac.AuditClose):
         for comments, want in (
                 ([rc(), rc("", verdict="FAIL")], "0"),                  # newer FAIL
                 ([rc("", verdict="FAIL"), rc()], "2"),                  # newer PASS
-                ([rc(), rc(ac.LOW_LIST, login="mallory", verdict="FAIL")], "2"),   # untrusted FAIL
+                ([rc(), rc(ac.REPAIR_LIST, login="mallory", verdict="FAIL")], "2"),   # untrusted FAIL
                 ([rc(""), rc(login="mallory")], "0"),                   # untrusted heading
                 ([rc("")], "0")):                                       # PASS without the heading
-            self.low_world(comments=comments)
+            self.repair_world(comments=comments)
             self.context()
-            self.assertTrue(self.lines[-1].endswith(":low=" + want), (comments, self.lines))
+            self.assertTrue(self.lines[-1].endswith(":repair=" + want), (comments, self.lines))
 
-    def low_note(self, *args, expect_rc=0):
-        return self.po("low-note", "7", "101", *args, expect_rc=expect_rc)
+    def repair_note(self, *args, expect_rc=0):
+        return self.po("repair-note", "7", "101", *args, expect_rc=expect_rc)
 
     def note_path(self, area="controller"):
-        return self.memory / "areas" / area / "epics" / "7" / "orc-low-101.md"
+        return self.memory / "areas" / area / "epics" / "7" / "orc-repair-101.md"
 
-    def test_low_note_writes_one_note_for_the_owner_and_only_once(self):
-        self.low_world()
+    def test_repair_note_writes_one_note_for_the_owner_and_only_once(self):
+        self.repair_world()
         (self.memory / "areas" / "controller" / "epics" / "7").mkdir(parents=True)
-        self.low_note()
-        self.assertEqual(self.lines, ["LOW_NOTE:7:101:areas/controller/epics/7/orc-low-101.md:items=2"])
+        self.repair_note()
+        self.assertEqual(self.lines, ["REPAIR_NOTE:7:101:areas/controller/epics/7/orc-repair-101.md:items=2"])
         text = self.note_path().read_text()
         self.assertTrue(text.startswith("area: shared\nauthor: orc\n"), text)
-        self.assertIn("- 101-L1: pkg/a.go: names a stale flag\n- 101-L2: docs/b.md: typo\n", text)
+        self.assertIn("- 101-R1: pkg/a.go: names a stale flag\n- 101-R2: docs/b.md: typo\n", text)
         before = self.note_path().stat().st_mtime_ns
-        self.low_note()
-        self.assertEqual(self.lines, ["LOW_NOTE_EXISTS:7:101:areas/controller/epics/7/orc-low-101.md:items=2"])
+        self.repair_note()
+        self.assertEqual(self.lines, ["REPAIR_NOTE_EXISTS:7:101:areas/controller/epics/7/orc-repair-101.md:items=2"])
         self.assertEqual(self.note_path().stat().st_mtime_ns, before)
 
-    def test_low_note_cases_that_write_nothing(self):
+    def test_repair_note_cases_that_write_nothing(self):
         epic_dir = self.memory / "areas" / "controller" / "epics" / "7"
         epic_dir.mkdir(parents=True)
-        self.low_world(comments=[ac.review_comment("")])
-        self.low_note()
-        self.assertEqual(self.lines, ["LOW_NOTE_NONE:7:101"])
-        self.low_world(comments=[ac.review_comment("### Low findings to repair\nprose\n")])
-        self.low_note(expect_rc=1)
-        self.assertEqual(self.lines, ["LOW_NOTE_UNKNOWN:7:101:unparsable"])
-        self.low_world(pulls={})
-        self.low_note(expect_rc=3)
-        self.assertEqual(self.lines, ["LOW_NOTE_REFUSED:7:101:not_a_merged_slice"])
-        self.low_world()
+        self.repair_world(comments=[ac.review_comment("")])
+        self.repair_note()
+        self.assertEqual(self.lines, ["REPAIR_NOTE_NONE:7:101"])
+        self.repair_world(comments=[ac.review_comment("### Findings to repair\nprose\n")])
+        self.repair_note(expect_rc=1)
+        self.assertEqual(self.lines, ["REPAIR_NOTE_UNKNOWN:7:101:unparsable"])
+        self.repair_world(pulls={})
+        self.repair_note(expect_rc=3)
+        self.assertEqual(self.lines, ["REPAIR_NOTE_REFUSED:7:101:not_a_merged_slice"])
+        self.repair_world()
         (self.memory / "areas" / "web" / "epics" / "7").mkdir(parents=True)
-        self.low_note(expect_rc=3)
-        self.assertEqual(self.lines, ["LOW_NOTE_REFUSED:7:101:ambiguous_area"])
+        self.repair_note(expect_rc=3)
+        self.assertEqual(self.lines, ["REPAIR_NOTE_REFUSED:7:101:ambiguous_area"])
         self.assertEqual(os.listdir(str(epic_dir)), [])
         # a link in the place of the note is not followed
         (self.memory / "areas" / "web" / "epics" / "7").rmdir()
         target = self.root / "elsewhere"
         target.write_text("keep\n")
         os.symlink(str(target), str(self.note_path()))
-        self.low_note(expect_rc=3)
-        self.assertEqual(self.lines, ["LOW_NOTE_REFUSED:7:101:note_not_plain"])
+        self.repair_note(expect_rc=3)
+        self.assertEqual(self.lines, ["REPAIR_NOTE_REFUSED:7:101:note_not_plain"])
         self.assertEqual(target.read_text(), "keep\n")
-        self.po("low-note", "7", expect_rc=2)
-        self.assertEqual(self.lines, ["LOW_NOTE_REFUSED:usage"])
+        self.po("repair-note", "7", expect_rc=2)
+        self.assertEqual(self.lines, ["REPAIR_NOTE_REFUSED:usage"])
 
 
 def load_tests(loader, tests, pattern):
