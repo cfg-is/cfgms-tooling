@@ -48,7 +48,7 @@ sys.path.insert(0, str(HERE))
 import runindex                                                # noqa: E402
 
 WAITER_ENV = "CFGMS_CAPACITY_WAITER"
-HOLD_SECS = 120       # runs ask every 30 s, orc sends a deferred PR again after 20 s
+HOLD_SECS = 120       # a run asks every 30 s; a deferred PR asks when orc sends it again
 KEEP_SECS = 86400
 _PR_RE = re.compile(r"(pr-[0-9]{1,12}|develop)@([0-9a-f]{40})")
 _RUN_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{0,150}")
