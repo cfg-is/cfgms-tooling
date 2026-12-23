@@ -427,6 +427,28 @@ no argument that widens what they do, so they are safe to allow by prefix:
   `dependencies` label. Output: as `create-fix-issue`
   (`CREATED_ISSUE:<item>:#<number>`).
 
+- `file-private-fix <title> <body_file> [--cap <tag>]...` files a private
+  security fix as a project draft, never as an issue. It runs the `file-fix`
+  checks (not `--pin`), and the first line of the body must be exactly
+  `<!-- private-security-draft -->`. The body must not have an
+  `<!-- owner-flow -->` or `<!-- owner-followup -->` marker, or a
+  `## Protected Paths` section. The draft stays at status Draft, and the
+  preflight holds it (`private_security_draft`). Output:
+  `CREATED_DRAFT:<item id>`. No message holds the title or the body.
+
+A body with the `<!-- private-security-draft -->` marker never becomes public
+by mistake. `create-story`, `create-fix-issue`, `file-fix`,
+`file-fix-protected`, `create-epic`, `create-community-issue`,
+`create-tooling-issue`, `file-adr`, `materialize-issue`, `edit-body`,
+`append-section`, `comment` and `comment-inline` refuse a marked body before
+they create or write anything (`create-story` and `create-fix-issue` take it
+only with `--defer`). `project-queue.sh materialize`, the one place a draft
+becomes an issue, reads the draft body first and refuses a marked one, a body
+it cannot read, and an item that is not a draft. The marker is found in any
+case and with any spacing. There is no bypass flag and no environment
+variable. The founder's release files a new body without the marker and
+deletes the old draft.
+
 `file-fix` refuses a body that has a `## Protected Paths` section. That
 section lets an owner run change protected paths (`epic.protected_allowlist`,
 `scripts/fsm/EPIC-DESIGN.md`), but only after an independent judge (or a

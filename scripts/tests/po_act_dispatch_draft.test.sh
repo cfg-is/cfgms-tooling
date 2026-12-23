@@ -26,6 +26,7 @@ export CFGMS_NO_TSS_REEXEC=1
 SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 POACT="$(cd "${SCRIPT_DIR}/.." && pwd)/po-act.sh"
 MOCK_PIPELINE_HELPER="${SCRIPT_DIR}/mock-pipeline-helper.sh"
+REAL_HELPER="$(cd "${SCRIPT_DIR}/.." && pwd)/pipeline-helper.sh"
 # shellcheck source=lib-fsm-launch.sh
 source "${SCRIPT_DIR}/lib-fsm-launch.sh"
 
@@ -53,6 +54,8 @@ export CFGMS_MEMORY_GIT_DIR="${SANDBOX}/notes-git" CFGMS_MEMORY_STATE_DIR="${SAN
 mkdir -p "${SANDBOX}/canon" "${SANDBOX}/memory"
 
 ITEM="PVTI_draftitem01"
+export FAKE_GH_GQL_LOG="${SANDBOX}/gh-gql.log"; : > "$FAKE_GH_GQL_LOG"
+export CFGMS_GH_USAGE_DIR="${SANDBOX}/gh-usage"
 OWNER_BODY=$'<!-- owner-flow -->\n## Dependencies\nNone\n## Files In Scope\n- `a.go`\n'
 
 # The draft item: no issue number until materialize-issue writes one to
@@ -100,6 +103,10 @@ if [[ "\${1:-}" == "lease-status" && "\${2:-}" == story-* && "\${FAKE_STORY_LEAS
   echo "HELD:\${2}:other-host:exp=9999999999"
   exit 0
 fi
+if [[ "\${1:-}" == "materialize-issue" && "\${FAKE_MAT_MODE:-ok}" == "real" ]]; then
+  # The real helper and the real project-queue.sh (the guard), the stand-in gh.
+  exec bash "${REAL_HELPER}" "\$@"
+fi
 if [[ "\${1:-}" == "materialize-issue" ]]; then
   [[ "\${FAKE_MAT_MODE:-ok}" == "fail" ]] && { echo "ERROR: convert failed"; exit 1; }
   printf '812\n' > "${SANDBOX}/draft-issue"
@@ -118,6 +125,21 @@ import json, re, sys
 argv = sys.argv[1:]
 if argv[:2] == ["auth", "token"]:
     print("mock-gh-token"); sys.exit(0)
+if argv[:2] == ["api", "repos/cfg-is/cfgms"]:
+    print("R_node"); sys.exit(0)
+if argv[:2] == ["api", "graphql"] and "--input" in argv:
+    import os
+    q = json.loads(sys.stdin.read())["query"]
+    kind = ("convert" if "convertProjectV2DraftIssueItemToIssue" in q else
+            "read-body" if "...on DraftIssue{body}" in q else
+            "lock" if "lockLockable" in q else "other")
+    with open(os.environ["FAKE_GH_GQL_LOG"], "a") as f:
+        f.write(kind + "\n")
+    if kind == "read-body":
+        print(json.dumps({"data": {"node": {"content": {"body": os.environ.get("FAKE_PQ_BODY", "")}}}})); sys.exit(0)
+    if kind == "convert":
+        print(json.dumps({"data": {"convertProjectV2DraftIssueItemToIssue": {"item": {"content": {"id": "I_n", "number": 901}}}}})); sys.exit(0)
+    print(json.dumps({"data": {}})); sys.exit(0)
 if argv[:2] == ["api", "graphql"]:
     query = next((a[6:] for a in argv if a.startswith("query=")), "")
     states = {"77": "OPEN", "78": "CLOSED"}
@@ -285,6 +307,40 @@ fresh_draft
 d3 "body changed" "DISPATCH_REFUSED:draft-${ITEM}:draft_changed" 3 \
   FAKE_PQ_BODY="$OWNER_BODY" FAKE_PQ_BODY2="$OWNER_BODY"$'\nmore text\n'
 check_eq "D11: the item was read twice" "$(cat "${SANDBOX}/item-reads")" "2"
+
+printf '\n== D12: a story dispatch of a marked draft is refused by the conversion guard, and gives the lease back ==\n'
+run_story() {  # run_story <item id>: `dispatch <item>` (the story flow), with the REAL materialize-issue
+  rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"
+  : > "${SANDBOX}/supervisor.log"; : > "${SANDBOX}/helper.log"; rm -f "${SANDBOX}/item-reads"; : > "$FAKE_GH_GQL_LOG"
+  PATH="${SANDBOX}/bin:${PATH}" \
+  CFGMS_TEST_PIPELINE_HELPER="${SANDBOX}/draft-helper.sh" \
+  CFGMS_TEST_PROJECT_QUEUE="${SANDBOX}/draft-pq.sh" \
+  CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees" \
+  CFGMS_AGENT_CAPACITY_GATE=off \
+  CFGMS_PO_HOST_CAPS=linux \
+  CFGMS_CANON_DIR="${SANDBOX}/canon" CFGMS_MEMORY_DIR="${SANDBOX}/memory" \
+  FAKE_DRAFT_ITEM="$ITEM" FAKE_MAT_MODE=real \
+  PO_CACHE_DIR="${SANDBOX}/po-cache" \
+  bash "$POACT" dispatch "$1" 2>&1
+}
+STORY_BODY=$'## Dependencies\nNone\n## Files In Scope\n- `a.go`\n'
+for m in '<!-- private-security-draft -->' '<!--PRIVATE-SECURITY-DRAFT-->'; do
+  fresh_draft
+  rc=0; out=$(FAKE_PQ_BODY="${m}"$'\nSECRETBODYTEXT\n'"${STORY_BODY}" run_story "$ITEM") || rc=$?
+  check_eq "D12 ${m}: exits 1" "$rc" "1"
+  check_contains "D12 ${m}: names the refusal" "$out" "private-security-draft marker"
+  check_contains "D12 ${m}: says what failed" "$out" "materialize-issue failed for ${ITEM}"
+  check_not_contains "D12 ${m}: the body is not printed" "$out" "SECRETBODYTEXT"
+  check_eq "D12 ${m}: the body was read, nothing converted" "$(tr '\n' ' ' < "$FAKE_GH_GQL_LOG")" "read-body "
+  check_contains "D12 ${m}: the story lease was taken" "$(cat "${SANDBOX}/helper.log")" "lease-acquire story-${ITEM}"
+  check_contains "D12 ${m}: the story lease is given back" "$(cat "${SANDBOX}/helper.log")" "lease-release story-${ITEM}"
+  check_eq "D12 ${m}: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+  check_eq "D12 ${m}: the board item stays at Ready" "$(cat "${SANDBOX}/board-status")" "Ready"
+  check_eq "D12 ${m}: still a draft" "$(cat "${SANDBOX}/draft-issue" 2>/dev/null || echo none)" "none"
+done
+fresh_draft
+rc=0; out=$(FAKE_PQ_BODY="$STORY_BODY" run_story "$ITEM") || rc=$?
+check_contains "D12 control: a clean body is converted by the real guard path" "$(tr '\n' ' ' < "$FAKE_GH_GQL_LOG")" "read-body convert lock"
 
 printf '\n%d checks, %d failed\n' "$ran" "$fail"
 [[ "$fail" -eq 0 ]]

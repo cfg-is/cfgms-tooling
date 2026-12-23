@@ -681,6 +681,73 @@ class DraftOwner(unittest.TestCase):
             self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"], m)
             self.assertEqual(path, {"PVTI_draftD2"}, m)
 
+    # ── a marked draft WITHOUT owner-flow (the private-draft guard) ─────────
+    # `pipeline-helper.sh file-private-fix` files a draft that has the marker
+    # and no owner-flow marker. Without a hold it would go to the story flow,
+    # and a story dispatch converts a draft to a public issue.
+    NO_FLOW = "<!-- private-security-draft -->\n## Dependencies\nNone\n## Files In Scope\n- `a.go`\n"
+
+    def test_a_marked_draft_without_owner_flow_is_held_for_the_founder_from_both_paths(self):
+        for m in ("<!-- private-security-draft -->", "<!--PRIVATE-SECURITY-DRAFT-->",
+                  "<!--   Private-Security-Draft\t-->", "<!--\nprivate-security-draft\n-->"):
+            self.assertEqual(self.pf.owner_draft_hold(m + "\n## Dependencies\nNone\n"),
+                             "private_security_draft", m)
+            cands, path = self.cands([_draft("PVTI_draftP1", m + "\n## Dependencies\nNone\n")])
+            self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"], m)
+            self.assertEqual(path, {"PVTI_draftP1"}, m)
+        (rec,) = self.pf.compute_owner_start_recommendations(
+            self.cands([_draft("PVTI_draftP1", self.NO_FLOW)])[0], self.board("PVTI_draftP1"), [], [])
+        self.assertEqual((rec["action"], rec["reason"]), ("hold", "private_security_draft"))
+        self.assertNotIn("command", rec)
+
+    def test_the_story_dispatch_holds_a_marked_draft_without_owner_flow(self):
+        (st,) = self.parsed(_draft("PVTI_draftP2", self.NO_FLOW))
+        self.assertEqual(st["owner_draft_hold"], "private_security_draft")
+        # what main() does: the item IDs of draft_owner_candidates are held
+        _, path = self.cands([_draft("PVTI_draftP2", self.NO_FLOW)])
+        st["owner_path"] = st["item_id"] in path
+        (rec,) = self.pf.compute_dispatch_recommendations([st], [], {}, {"linux"})
+        self.assertEqual(rec["action"], "hold")
+        self.assertTrue(rec["owner_path"])
+        self.assertIn("private_security_draft", rec["reason"])
+        self.assertNotIn("dispatch --draft", rec["reason"])
+
+    def test_a_marked_draft_without_owner_flow_is_held_even_with_a_story_lease(self):
+        cands, path = self.cands([_draft("PVTI_draftP3", self.NO_FLOW)],
+                                 leases=[("story-PVTI_draftP3", "h", False)])
+        self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"])
+        self.assertEqual(path, {"PVTI_draftP3"})
+
+    def test_a_clean_draft_without_owner_flow_still_keeps_the_story_flow(self):
+        body = "## Dependencies\nNone\n## Files In Scope\n- `a.go`\n"
+        self.assertEqual(self.pf.owner_draft_hold(body), "not_owner_flow")
+        self.assertEqual(self.cands([_draft("PVTI_draftP4", body)]), ([], set()))
+
+    def test_the_draft_start_refuses_a_marked_draft_without_owner_flow(self):
+        item = {"item_id": "PVTI_draftP5", "issue_num": None, "status": "Ready", "title": "t",
+                "body": self.NO_FLOW}
+        self.assertEqual(self.pf.owner_draft_start_check(item), ("refuse", "private_security_draft"))
+
+    def test_the_marker_pattern_of_the_guard_is_the_preflights(self):
+        """lib/private-marker.py (the guard of pipeline-helper.sh and
+        project-queue.sh) holds its own copy of the pattern: it must stay the
+        preflight's, and its owner routing markers the preflight's and
+        fsm/outputs.py's."""
+        spec = importlib.util.spec_from_file_location(
+            "private_marker", os.path.join(SCRIPT_DIR, "..", "lib", "private-marker.py"))
+        pm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pm)
+        self.assertEqual(pm.PRIVATE_SECURITY_MARKER_RE.pattern, self.pf.PRIVATE_SECURITY_MARKER_RE.pattern)
+        self.assertEqual(pm.PRIVATE_SECURITY_MARKER_RE.flags, self.pf.PRIVATE_SECURITY_MARKER_RE.flags)
+        import outputs  # noqa: E402  (scripts/fsm, on sys.path above)
+        samples = ["<!-- owner-flow -->", "<!--OWNER-FLOW-->", "<!--\n owner-followup \n-->",
+                   "<!-- private-security-draft -->", "<!-- cap: cms -->", "owner-flow", "<!-- other -->"]
+        for t in samples:
+            self.assertEqual(bool(pm.FORBIDDEN_RE.search(t)),
+                             bool(self.pf.OWNER_FLOW_MARKER_RE.search(t)) or "owner-followup" in t.lower(), t)
+            self.assertEqual(bool(pm.PRIVATE_SECURITY_MARKER_RE.search(t)),
+                             bool(outputs._RESERVED_MARKER_RE.search(t)) and "private-security" in t.lower(), t)
+
     def test_a_held_draft_for_another_environment_is_held_from_both_paths(self):
         """A windows private-security (or parent-epic) draft with the marker
         is held from the story dispatch on every host, so no story dispatch
