@@ -34,8 +34,8 @@ origin/main.
     mode) and its gap lines;
   - the mode. `light` for a fix issue (labels `bug` and `story`, no
     sub-issues; dispatch adds `epic` to every issue, so that label says
-    nothing) whose one owner run merged exactly one slice: one checker, no
-    skeptics. Else
+    nothing) whose owner runs made exactly one slice, and it merged (a run
+    that ended with no slice does not count): one checker, no skeptics. Else
     `incremental` (since = the previous marker's base) only when every one
     holds, else `full` with the first reason:
       fetch_failed, full_before_close (audit-close refused a COMPLETE from a
@@ -295,8 +295,10 @@ def head_sha(repo_dir):
 
 
 def single_pr_fix(issue, runs):
-    """True for a fix issue with one owner run that merged exactly one slice
-    (the supervisor's epic-result.json). A fix issue has the labels `bug` and
+    """True for a fix issue whose owner runs together made exactly one slice,
+    and it merged (each run's epic-result.json from the supervisor). A run that
+    ended with no slice changes nothing; a run whose slices cannot be read
+    could have made one, so then the answer is False. A fix issue has the labels `bug` and
     `story` and no sub-issues. The label `epic` is no sign: dispatch puts it
     on every issue an owner builds. A real epic has no label `story`."""
     issue = issue if isinstance(issue, dict) else {}
@@ -307,14 +309,19 @@ def single_pr_fix(issue, runs):
     # an unknown number of sub-issues is not zero
     if not {"bug", "story"} <= names or type(total) is not int or total != 0:
         return False
-    if len(owned) != 1 or not owned[0].get("path"):
-        return False
-    text = read_nofollow(Path(owned[0]["path"]) / "epic-result.json", 64 * 1024)
-    try:
-        slices = json.loads(text or "").get("slices")
-    except (ValueError, AttributeError):
-        return False
-    return (isinstance(slices, list) and len(slices) == 1 and isinstance(slices[0], dict)
+    slices = []
+    for r in owned:
+        if not r.get("path"):
+            return False
+        text = read_nofollow(Path(r["path"]) / "epic-result.json", 64 * 1024)
+        try:
+            made = json.loads(text or "").get("slices")
+        except (ValueError, AttributeError):
+            return False
+        if not isinstance(made, list):
+            return False
+        slices += made
+    return (len(slices) == 1 and isinstance(slices[0], dict)
             and slices[0].get("state") == "MERGED")
 
 

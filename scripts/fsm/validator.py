@@ -39,6 +39,7 @@ from pathlib import Path
 import basebranch
 import gitops
 import safefs
+import validatorowners
 
 VALIDATE_ENTRYPOINT = "/usr/local/bin/fsm-validate-entrypoint.sh"
 CANDIDATE_MOUNT = "/fsm/candidate"
@@ -144,7 +145,11 @@ CACHE_MOUNTS = {
 #: A shared cache generation that no run has used for this long is removed.
 #: Longer than the longest validator run (timeout + slack), so a run that
 #: started on yesterday's generation is never left without its cache.
-SHARED_KEEP_HOURS = float(os.environ.get("CFGMS_VALIDATOR_SHARED_KEEP_HOURS", "6"))
+# `.last-used` is set once, when a run starts, and a flake rerun uses the same
+# generation again: the default is two full time limits plus 30 minutes. The
+# limit is the longer one of a slice's run and a pull request's run.
+SHARED_KEEP_HOURS = float(os.environ.get("CFGMS_VALIDATOR_SHARED_KEEP_HOURS",
+                                         (2 * max(DEFAULT_TIMEOUT_MIN, validatorowners.timeout_min()) + 30) / 60))
 
 #: Size limit of each generation's go-build cache, in whole GB (0 = off; a
 #: value that is not a whole number gives the default). Read at each use.

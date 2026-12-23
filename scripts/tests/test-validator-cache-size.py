@@ -10,6 +10,7 @@ Run: python3 scripts/tests/test-validator-cache-size.py
 """
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -51,6 +52,26 @@ class Base(unittest.TestCase):
 
     def names(self, d):
         return sorted(str(p.relative_to(d)) for p in Path(d).rglob("*") if p.is_file() and not p.is_symlink())
+
+
+class KeepHours(Base):
+    def test_an_idle_generation_goes_after_three_hours_by_default(self):
+        self.assertEqual(validator.SHARED_KEEP_HOURS, 3.0)
+        for name, idle in (("20261201-aaaaaaaaaaaa", 2.9), ("20261201-bbbbbbbbbbbb", 3.1)):
+            t = self.now - idle * HOUR
+            os.utime(self.gen(name) / ".last-used", (t, t))
+        self.assertEqual([n for n, _ in validator.prune_shared(now=self.now, root=self.root)],
+                         ["20261201-bbbbbbbbbbbb"])
+        self.assertTrue((self.root / "shared" / "20261201-aaaaaaaaaaaa").is_dir())
+
+    def test_a_longer_validator_timeout_keeps_a_generation_longer(self):
+        for name in ("CFGMS_FSM_VALIDATE_TIMEOUT_MIN", "CFGMS_PR_VALIDATE_TIMEOUT_MIN"):
+            env = {k: v for k, v in os.environ.items() if not k.startswith("CFGMS_")}
+            env[name] = "120"
+            out = subprocess.run([sys.executable, "-c", "import validator; print(validator.SHARED_KEEP_HOURS)"],
+                                 env=env, cwd=os.path.dirname(validator.__file__), capture_output=True,
+                                 text=True, check=True).stdout
+            self.assertEqual(out.strip(), "4.5", name)
 
 
 class TrimOldest(Base):
