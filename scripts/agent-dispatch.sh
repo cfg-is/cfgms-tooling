@@ -1760,7 +1760,8 @@ _no_story_class_of() {
 #   True for a branch whose name, in lower case, starts with adr/ (the
 #   branches adr-publish.sh makes, and any look-alike such as ADR/...).
 _adr_branch() {
-  [[ "${1,,}" == adr/* ]]
+  # not ${1,,}: bash 3.2 (macOS /bin/bash) has no case conversion
+  [[ "$1" == [Aa][Dd][Rr]/* ]]
 }
 
 # _pr_touches_adr <pr_num>

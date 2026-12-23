@@ -276,7 +276,9 @@ the shared named volumes of the agent containers:
   `~/.cache/cfgms-validator/shared/<UTC day>-<image id>/`
   (`CFGMS_VALIDATOR_HOME`, `validator.shared_cache`). A new day or a new
   image starts an empty generation; a generation that no run used for
-  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default 6) is removed. Its last use
+  `CFGMS_VALIDATOR_SHARED_KEEP_HOURS` (default: two validator time limits plus
+  30 minutes, 3 hours with the limit of 75 minutes; a flake rerun uses the
+  generation again) is removed. Its last use
   is the mtime of its `.last-used`, else of the folder; a symlink in
   `shared/` is never followed or removed. Two callers apply this one rule
   (`validator.prune_shared`): each validator start, and `cleanup-stale`

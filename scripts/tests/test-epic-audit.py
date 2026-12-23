@@ -279,6 +279,19 @@ class EpicAudit(ac.AuditClose):
         self.context()
         self.assertIn(":mode=full:why=no_previous_audit:", self.lines[0])
 
+    def test_a_run_with_no_slice_does_not_stop_the_light_audit(self):
+        other = "epic-7-20261130T000000Z-000000"
+        merged = {"slices": [{"slice": 1, "state": "MERGED"}]}
+        for result, mode in (({"slices": []}, "light"),
+                             ({"slices": [{"slice": 1, "state": "CLOSED"}]}, "incremental"),
+                             ({}, "incremental"),  # not readable: it could have made one
+                             (None, "incremental")):
+            self.fix_run(merged["slices"], extra_runs=(other,))
+            p = self.runs / other / "epic-result.json"
+            p.unlink() if result is None else p.write_text(json.dumps(result))
+            self.context()
+            self.assertIn(":mode=%s:" % mode, self.lines[-1], result)
+
     def test_a_marker_with_a_repeated_key_is_no_marker(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         self.world(comments={"7": [c(mk(PREV, "INCOMPLETE", " scope=out scope=in base=" + self.base, "g"))]})
