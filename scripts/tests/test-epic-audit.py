@@ -754,20 +754,55 @@ class EpicAudit(ac.AuditClose):
             repair_findings.item_id = keep
         self.assertEqual(got, ([], "id_collision:101"))
 
-    def test_a_pass_with_no_user_is_a_gone_account(self):
-        ac.write_run(self.runs, RUN, 7, ac.REPORT)
-        c = ac.review_comment()
-        c["user"] = None
-        self.repair_world(comments=[c])
-        self.context()
-        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:repair_unknown:untrusted_review:101:-")
-
-    def test_a_pass_of_ghost_is_unknown(self):
+    def test_a_pass_with_no_user_or_of_ghost_goes_by_author_association(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         rc = ac.review_comment
-        self.repair_world(comments=[rc(login="ghost")], perms={"rev": "write", "ghost": "read"})
+        for assoc, want in (("COLLABORATOR", "unknown"), ("MEMBER", "unknown"), ("OWNER", "unknown"),
+                            ("NONE", "0"), ("CONTRIBUTOR", "0"), ("FIRST_TIME_CONTRIBUTOR", "0")):
+            for who in ("ghost", None):
+                c = rc(login=who or "x", assoc=assoc)
+                if who is None:
+                    c["user"] = None
+                self.repair_world(comments=[c], perms={"rev": "write", "ghost": "read"})
+                self.context()
+                self.assertTrue(self.lines[-1].endswith(":repair=" + want), (assoc, who, self.lines))
+        c = rc(login="ghost", assoc="COLLABORATOR")
+        self.repair_world(comments=[c], perms={"rev": "write", "ghost": "read"})
         self.context()
         self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:repair_unknown:untrusted_review:101:ghost")
+
+    def test_from_rule_since_every_trusted_pass_has_the_section(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        rc = ac.review_comment
+        before, at, after = "2026-12-24T23:59:59Z", repair_findings.RULE_SINCE, "2026-12-25T00:00:01Z"
+        self.assertEqual(repair_findings.RULE_SINCE, "2026-12-25T00:00:00Z")
+        plain = "no findings, all good\n"
+        none = "### Findings to repair\n- none\n"
+        for body, when, want in (
+                (plain, before, "0"),                   # before: a plain PASS is no list
+                (plain, at, "unknown"),                 # at the time: no section is unknown
+                (plain, after, "unknown"),
+                (plain, "", "unknown"),                 # a created_at that cannot be read
+                (plain, "yesterday", "unknown"),
+                (plain, None, "unknown"),
+                (none, at, "0"),                        # `- none` is a section
+                (none, after, "0"),
+                (ac.REPAIR_LIST, at, "2")):
+            c = rc(body, at=when)
+            if when is None:
+                del c["created_at"]
+            self.repair_world(comments=[c])
+            self.context()
+            self.assertTrue(self.lines[-1].endswith(":repair=" + want), (body[:20], when, self.lines))
+        # orc's later section clears it
+        self.repair_world(comments=[rc(plain, at=after), rc(none, at="2026-12-26T00:00:00Z")])
+        self.context()
+        self.assertTrue(self.lines[-1].endswith(":repair=0"), self.lines)
+        # a stranger's plain PASS after the time is ignored
+        self.repair_world(comments=[rc(none, at=after), rc(plain, at=after, login="mallory")],
+                          perms={"rev": "write"})
+        self.context()
+        self.assertTrue(self.lines[-1].endswith(":repair=0"), self.lines)
 
     def test_a_pass_of_a_gone_account_is_unknown_but_a_stranger_is_ignored(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)

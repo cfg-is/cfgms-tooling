@@ -50,10 +50,14 @@ comment is no heading.
 Unknown (never zero). A PASS with a heading that is not exactly one valid
 heading, an item that does not parse, or a "Can hurt: yes|no" line and no valid
 list is unknown (`unparsable:<PR>`), and so is anything that could not be
-read: also a PASS of an account that is gone (GitHub answers 404: renamed or
+read. From RULE_SINCE a trusted PASS with no valid section (also with no finding: the
+single line `- none`) is unknown too (`unparsable:<PR>`), and a created_at that cannot be
+read counts as late. Also unknown: a PASS of an account that is gone (GitHub answers 404: renamed or
 removed) that has a list or a "Can hurt:" line (`untrusted_review:<PR>:<login>`;
 a PASS of it with neither is ignored; `ghost`, the name GitHub shows for a deleted
-account, counts as gone). An account that exists without write
+account, and a comment with no user count as gone only when the comment's
+author_association is OWNER, MEMBER or COLLABORATOR, else they are strangers and are
+ignored). An account that exists without write
 access (200, read or none) is ignored, always, and a search that GitHub says is incomplete
 (`search_incomplete`: ask again). Over the maxima (200 PRs, 500 items) the answer
 is `too_many_prs` or `too_many_items`: orc cannot correct that, a person raises the
@@ -291,8 +295,13 @@ def pr_repair(repo, pr, gh, comments):
         login = (c.get("user") or {}).get("login") if isinstance(c.get("user"), dict) else None
         if not isinstance(login, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9-]{0,38}(\[bot\])?", login):
             login = "-"                     # no user, or no valid name: a gone account
-        if login in ("ghost", "-") and login not in trusted:
-            trusted[login] = None           # `ghost`: GitHub's name for a deleted account (200 read)
+        if login in ("ghost", "-"):
+            # `ghost` is GitHub's name for a deleted account, and a comment can have no user:
+            # the permission lookup cannot tell them apart. The comment's own author_association
+            # can: OWNER, MEMBER or COLLABORATOR was a person with a role here (gone: unknown);
+            # anyone else is a stranger and is ignored (it cannot hold an epic).
+            assoc = c.get("author_association")
+            trusted[login] = None if assoc in ("OWNER", "MEMBER", "COLLABORATOR") else False
         if login not in trusted:
             try:
                 perm = (gh(["repos/%s/collaborators/%s/permission" % (repo, login)]) or {}).get("permission")
@@ -320,6 +329,8 @@ def pr_repair(repo, pr, gh, comments):
             pending = "unparsable:%d" % pr
             continue
         if parsed is None:
+            if rule_applies(c.get("created_at")):
+                pending = "unparsable:%d" % pr      # from RULE_SINCE every PASS has the section
             continue
         pending = ""
         for _k, f, t in parsed:
@@ -335,6 +346,23 @@ def pr_repair(repo, pr, gh, comments):
             return [], "id_collision:%d" % pr     # two different items, one id
         out.append({"id": iid, "pr": pr, "file": f, "text": t})
     return out, None
+
+
+# From this time every PASS review ends with the section `### Findings to repair` (the single
+# line `- none` when there is nothing to repair). A trusted PASS comment created at or after it
+# with no valid section is `unknown`, whatever else it says. Before it: a PASS with no section and
+# no "Can hurt:" line reads as no findings (the reviews of the older rule). The time of the cfgms
+# text going live; one constant.
+RULE_SINCE = "2026-12-25T00:00:00Z"
+_TIME_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+
+
+def rule_applies(created_at):
+    """True when a comment made at `created_at` must have the section. A time that
+    cannot be read counts as late (fail closed)."""
+    if not isinstance(created_at, str) or not _TIME_RE.match(created_at):
+        return True
+    return created_at >= RULE_SINCE
 
 
 def item_id(pr, file, text):

@@ -247,9 +247,9 @@ ID1, ID2 = "101-09b1ee39", "101-cc6ac59d"       # pkg/a.go "names a stale flag",
 ID_TYPO = "101-934aae84"                          # a.go "a typo in a comment"
 
 
-def review_comment(extra=None, login="rev", verdict="PASS"):
+def review_comment(extra=None, login="rev", verdict="PASS", at="2026-12-20T00:00:00Z", assoc="NONE"):
     """A comment of the acceptance reviewer on a PR (landing.review_verdict reads it)."""
-    return {"author_association": "NONE", "user": {"login": login},
+    return {"author_association": assoc, "created_at": at, "user": {"login": login},
             "body": "<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 %s\n\n%s" % (
                 verdict, REPAIR_LIST if extra is None else extra)}
 
