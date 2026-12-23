@@ -147,14 +147,18 @@ class TestPrivateRun(PrivateCase):
              submit(1, subject="src: add A2", claim="Adds A2 with a dependency injection seam.\n")],
             [DONE],
         ]})
-        # each refused submit uses a round of the slice
-        self.launch_private(env={"CFGMS_FSM_SLICE_ROUND_BUDGET": "6"})
+        # the default budget of 3 rounds: a refusal by the public-text
+        # check alone uses no round
+        self.launch_private()
         pr = self.wait_pr(1)
         self.merge(pr)
         rc, out = self.finish()
         self.assertEqual(rc, 0, out + self.debug())
         exits = [s["exit"] for s in self.submits()]
         self.assertEqual(exits, [1, 1, 1, 1, 0])
+        last = [r for r in self.recs("slice_transition") if r["slice"] == 1][-1]["ctx"]
+        self.assertEqual(last["round_budget"], 2)        # only the first submit took a round
+        self.assertEqual(last["free_bases"], ["guard:1", "guard:2", "guard:3", "guard:4"])
         self.assertEqual(pr["title"], "src: add A2")
         notes = [r["public_text_refused"] for r in self.recs("note") if "public_text_refused" in r]
         kinds = [sorted({h["kind"] for h in n}) for n in notes]
@@ -163,6 +167,22 @@ class TestPrivateRun(PrivateCase):
         self.assertNotIn("attacker", json.dumps(notes))
         self.assert_nothing_private_is_public()
         self.assertNotIn("attacker", self.everything_public())
+
+    def test_free_refusals_end_after_five_for_a_slice(self):
+        steps = [write("src/a.go", "package src\n\nfunc A2() int { return 2 }\n")]
+        steps += [submit(1, subject=f"src: stop an attacker {i}", expect=1) for i in range(8)]
+        steps += [submit(1, subject="src: add A2", expect=1)]
+        self.f.plan({"owner": [steps, [BLOCKED]]})
+        self.launch_private()
+        rc, out = self.finish()
+        self.assertNotEqual(rc, 0, out)
+        subs = self.submits()
+        self.assertEqual([x["exit"] for x in subs], [1] * 9)
+        self.assertIn("has no round left", subs[-1]["output"])
+        ctx = [r for r in self.recs("slice_transition") if r["slice"] == 1][-1]["ctx"]
+        self.assertEqual(len([b for b in ctx["free_bases"] if b.startswith("guard:")]), 5)
+        self.assertEqual(self.f.gh()["prs"], [])
+        self.assert_nothing_private_is_public()
 
     def test_followups_are_filed_private_or_kept(self):
         fups = json.dumps([{"title": "store: a second store", "body": "The second store has the same gap.\n"}])

@@ -171,7 +171,7 @@ def do_not_publish_terms(body):
     """The terms of the body's `## Do not publish` section: one per list
     line (or per plain line), as word runs."""
     terms, inside = [], False
-    for line in (body or "").splitlines():
+    for line in (body or "").split("\n"):
         s = line.strip()
         if s.startswith("#"):
             inside = bool(re.fullmatch(r"#+\s*do not publish\s*", s, re.I))
@@ -325,43 +325,180 @@ def deny_hits(where, ws):
 
 
 # --- diffs ----------------------------------------------------------------------------
-_HUNK = re.compile(r"@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+#: The options of the one `git diff` whose output parse_diff reads. Every
+#: setting a repository config or a `.gitattributes` file could change is
+#: fixed here: no colour, no external diff, no textconv, binary files as
+#: text, no rename or copy detection (a rename is a deletion and an added
+#: file, so its new path is checked), fixed `a/` `b/` prefixes, the whole
+#: tree, no context, submodules as `Subproject commit` lines.
+DIFF_CONFIG = ("-c", "core.quotePath=false", "-c", "diff.noprefix=false",
+               "-c", "diff.mnemonicPrefix=false", "-c", "diff.suppressBlankEmpty=false",
+               "-c", "diff.relative=false", "-c", "diff.external=", "-c", "color.diff=false")
+DIFF_OPTIONS = ("diff", "--no-color", "--no-ext-diff", "--no-textconv", "--text",
+                "--no-renames", "--src-prefix=a/", "--dst-prefix=b/", "--no-relative",
+                "--submodule=short", "--ignore-submodules=none", "--full-index", "-U0")
+
+_HUNK = re.compile(r"@@ -\d+(?:,(\d+))? \+(\d+)(?:,(\d+))? @@(?: .*)?")
+_EXT_HEADER = ("old mode ", "new mode ", "deleted file mode ", "new file mode ", "index ",
+               "similarity index ", "dissimilarity index ", "rename from ", "rename to ",
+               "copy from ", "copy to ")
+_C_ESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "\\": 92}
 
 
-def _diff_path(line):
-    p = line[4:].rstrip("\n")
+class DiffUnreadable(GuardUnavailable):
+    """The diff text is not what parse_diff can read in full: refuse."""
+
+
+def _unquote(q):
+    """A C-quoted git path ("..." with \\ooo and \\n escapes) -> str."""
+    if len(q) < 2 or q[0] != '"' or q[-1] != '"':
+        raise DiffUnreadable("a path is not quoted as git quotes it")
+    out, i, body = bytearray(), 0, q[1:-1]
+    while i < len(body):
+        c = body[i]
+        if c != "\\":
+            out += c.encode("utf-8")
+            i += 1
+            continue
+        nxt = body[i + 1:i + 2]
+        if nxt in _C_ESC:
+            out.append(_C_ESC[nxt])
+            i += 2
+        elif len(body) >= i + 4 and all(ch in "01234567" for ch in body[i + 1:i + 4]):
+            out.append(int(body[i + 1:i + 4], 8))
+            i += 4
+        else:
+            raise DiffUnreadable("a quoted path has an unknown escape")
+    return out.decode("utf-8", "replace")
+
+
+def _header_path(rest):
+    """`a/P b/P` (or both quoted) of a `diff --git` line -> P. Without
+    renames both sides are the same path, so a path with spaces splits in
+    exactly one way."""
+    if rest.startswith('"'):
+        m = re.fullmatch(r'("(?:[^"\\]|\\.)*") ("(?:[^"\\]|\\.)*"|b/.*)', rest)
+        if not m:
+            raise DiffUnreadable("a file header is not readable")
+        a = _unquote(m.group(1))
+        b = _unquote(m.group(2)) if m.group(2).startswith('"') else m.group(2)
+    elif rest.endswith('"'):
+        m = re.fullmatch(r'(a/.*?) ("(?:[^"\\]|\\.)*")', rest)
+        if not m:
+            raise DiffUnreadable("a file header is not readable")
+        a, b = m.group(1), _unquote(m.group(2))
+    else:
+        if (len(rest) - 5) % 2 or len(rest) < 7:
+            raise DiffUnreadable("a file header is not readable")
+        half = (len(rest) - 5) // 2
+        a, b = rest[:2 + half], rest[2 + half + 1:]
+        if rest[2 + half] != " ":
+            raise DiffUnreadable("a file header is not readable")
+    if not (a.startswith("a/") and b.startswith("b/")) or a[2:] != b[2:] or not a[2:]:
+        raise DiffUnreadable("a file header names two paths")
+    return b[2:]
+
+
+def _side_path(line, prefix):
+    """The path of a `--- ` or `+++ ` line, None for /dev/null. Git adds a
+    tab after a path that has a space."""
+    p = line[4:]
     if p == "/dev/null":
         return None
-    if p.startswith('"') and p.endswith('"'):
-        p = p[1:-1]
-    return p[2:] if p.startswith("b/") else p
+    if p.endswith("\t") and " " in p:
+        p = p[:-1]
+    if p.startswith('"'):
+        p = _unquote(p)
+    if not p.startswith(prefix):
+        raise DiffUnreadable("a file line has no path prefix")
+    return p[len(prefix):]
+
+
+def parse_diff(diff_text):
+    """[(path, deleted, [(line number, text)])] of the output of
+    `git DIFF_CONFIG DIFF_OPTIONS`, every file in it, added lines only.
+
+    Lines are split on "\\n" only: a form feed or a line separator inside
+    an added line is text of that line. Hunk lines are counted from their
+    `@@ -a,b +c,d @@` header, so an added line that starts with `++ ` or
+    `-- ` is content, never a file header. A line that fits nowhere, a hunk
+    that ends early, a binary patch: DiffUnreadable (the caller refuses)."""
+    if not isinstance(diff_text, str):
+        raise DiffUnreadable("no diff text")
+    lines = diff_text.split("\n")
+    if lines and lines[-1] == "":
+        lines.pop()
+    files, cur = [], None
+    old_left = new_left = 0
+    ln = 0
+    stage = "start"          # start | header | minus | plus | hunk
+    nonl_ok = False
+    for line in lines:
+        if old_left or new_left:
+            tag = line[:1]
+            if tag == "+" and new_left:
+                cur[2].append((ln, line[1:]))
+                ln += 1
+                new_left -= 1
+            elif tag == "-" and old_left:
+                old_left -= 1
+            elif tag == " " and old_left and new_left:
+                ln += 1
+                old_left -= 1
+                new_left -= 1
+            elif tag == "\\":
+                pass
+            else:
+                raise DiffUnreadable("a hunk line does not fit its header")
+            nonl_ok = not (old_left or new_left)
+            continue
+        if line.startswith("\\ ") and nonl_ok:
+            nonl_ok = False
+            continue
+        nonl_ok = False
+        if line.startswith("diff --git "):
+            if stage == "minus":
+                raise DiffUnreadable("a file has no +++ line")
+            cur = [_header_path(line[len("diff --git "):]), False, []]
+            files.append(cur)
+            stage = "header"
+            continue
+        if stage == "header" and line.startswith(_EXT_HEADER):
+            if line.startswith("deleted file mode "):
+                cur[1] = True
+            if line.startswith(("rename ", "copy ", "similarity ", "dissimilarity ")):
+                raise DiffUnreadable("a rename or copy in a diff with no renames")
+            continue
+        if stage == "header" and line.startswith("--- "):
+            _side_path(line, "a/")
+            stage = "minus"
+            continue
+        if stage == "minus" and line.startswith("+++ "):
+            path = _side_path(line, "b/")
+            if path is None:
+                if not cur[1]:
+                    raise DiffUnreadable("a file goes to /dev/null with no deletion header")
+            elif path != cur[0]:
+                raise DiffUnreadable("a file line names another path")
+            stage = "plus"
+            continue
+        if stage in ("plus", "hunk"):
+            m = _HUNK.fullmatch(line)
+            if m:
+                old_left = int(m.group(1)) if m.group(1) is not None else 1
+                ln = int(m.group(2))
+                new_left = int(m.group(3)) if m.group(3) is not None else 1
+                stage = "hunk"
+                continue
+        raise DiffUnreadable("a diff line fits no part of a diff")
+    if old_left or new_left or stage == "minus":
+        raise DiffUnreadable("the diff ends inside a file")
+    return [(path, deleted, added) for path, deleted, added in files]
 
 
 def added_lines(diff_text):
-    """[(path, [(line number, text)])] of a unified diff, added lines only."""
-    files, path, cur, ln = [], None, None, 0
-    for line in (diff_text or "").splitlines():
-        if line.startswith("+++ "):
-            path = _diff_path(line)
-            cur = None
-            if path is not None:
-                cur = []
-                files.append((path, cur))
-            continue
-        if line.startswith("--- ") or line.startswith("diff --git "):
-            continue
-        m = _HUNK.match(line)
-        if m:
-            ln = int(m.group(1))
-            continue
-        if cur is None:
-            continue
-        if line.startswith("+"):
-            cur.append((ln, line[1:]))
-            ln += 1
-        elif line.startswith(" "):
-            ln += 1
-    return files
+    """[(path, [(line number, text)])] of every file that is not deleted."""
+    return [(path, added) for path, deleted, added in parse_diff(diff_text) if not deleted]
 
 
 _C_LIKE = {".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java", ".c", ".h", ".cc",

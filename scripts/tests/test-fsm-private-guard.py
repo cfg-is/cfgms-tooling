@@ -9,7 +9,9 @@ that an honest fix writes: they must pass.
 Run: python3 .claude/tooling/scripts/tests/test-fsm-private-guard.py
 """
 import os
+import shutil
 import stat
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -292,8 +294,8 @@ class TestDiff(unittest.TestCase):
 
     def test_paths_are_prose(self):
         g, _ = guard()
-        diff = ("diff --git a/x b/x\n--- /dev/null\n+++ b/pkg/exploit_test.go\n@@ -0,0 +1 @@\n"
-                "+package pkg\n")
+        diff = ("diff --git a/pkg/exploit_test.go b/pkg/exploit_test.go\nnew file mode 100644\n"
+                "--- /dev/null\n+++ b/pkg/exploit_test.go\n@@ -0,0 +1 @@\n+package pkg\n")
         self.assertEqual([(h.where, h.kind) for h in g.check_diff(diff)],
                          [("path pkg/exploit_test.go", "deny_word")])
 
@@ -308,6 +310,192 @@ class TestDiff(unittest.TestCase):
         self.assertEqual(PG.prose_extractor("Makefile")("x: # note"), [" note"])
         self.assertEqual(PG.prose_extractor("README.md")("any text"), ["any text"])
         self.assertEqual(PG.prose_extractor("data.json")('{"attacker": 1}'), [])
+
+
+class GitRepo:
+    """A real git repository in a temp directory, for the diffs the
+    supervisor reads (the same options as epic.py private_submit_lines)."""
+
+    def __init__(self):
+        self.root = Path(tempfile.mkdtemp(prefix="pg-git-"))
+        self.env = dict(os.environ, HOME=str(self.root), GIT_CONFIG_NOSYSTEM="1",
+                        GIT_CONFIG_GLOBAL=str(self.root / "gitconfig"))
+        (self.root / "gitconfig").write_text("")
+        self.wt = self.root / "w"
+        self.wt.mkdir()
+        self.git("init", "-q", "-b", "main")
+        self.git("config", "user.email", "t@example.com")
+        self.git("config", "user.name", "t")
+        self.write("README.md", "seed\n")
+        self.base = self.commit()
+
+    def git(self, *args, check=True):
+        return subprocess.run(["git", "-C", str(self.wt)] + list(args), env=self.env,
+                              capture_output=True, check=check)
+
+    def write(self, path, content):
+        f = self.wt / path
+        f.parent.mkdir(parents=True, exist_ok=True)
+        if isinstance(content, bytes):
+            f.write_bytes(content)
+        else:
+            f.write_text(content)
+
+    def commit(self):
+        self.git("add", "-A")
+        self.git("commit", "-q", "--allow-empty", "-m", "c")
+        return self.git("rev-parse", "HEAD^{tree}").stdout.decode().strip()
+
+    def diff(self, a, b):
+        proc = subprocess.run(["git", "-C", str(self.wt), *PG.DIFF_CONFIG, *PG.DIFF_OPTIONS,
+                               a, b, "--"], env=self.env, capture_output=True, check=True)
+        return proc.stdout.decode("utf-8", "replace")
+
+    def cleanup(self):
+        shutil.rmtree(self.root, ignore_errors=True)
+
+
+class TestDiffHiddenText(unittest.TestCase):
+    """A term of the private body ("replay window") placed where a looser
+    reader of the diff would not look. Each case must be found."""
+
+    def setUp(self):
+        self.g, _ = guard()
+        self.r = GitRepo()
+        self.addCleanup(self.r.cleanup)
+
+    def kinds_after(self, edit):
+        edit()
+        tree = self.r.commit()
+        return sorted({h.kind for h in self.g.check_diff(self.r.diff(self.r.base, tree))})
+
+    def test_an_added_line_that_looks_like_a_file_header(self):
+        # "++ /dev/null" is "+++ /dev/null" in the diff: not a header
+        self.assertIn("item_term", self.kinds_after(lambda: self.r.write(
+            "src/a.go", "package src\n++ /dev/null\nconst ReplayWindow = 1\n")))
+
+    def test_an_added_line_that_looks_like_a_hunk_or_diff_header(self):
+        self.assertIn("item_term", self.kinds_after(lambda: self.r.write(
+            "src/a.txt", "x\n+ b/x\n@@ -1 +1 @@\ndiff --git a/q b/q\nthe replay window\n")))
+
+    def test_form_feed_vertical_tab_and_unicode_line_breaks_inside_a_line(self):
+        for sep in ("\x0c", "\x0b", "\x1c", "\x85", "\u2028", "\u2029", "\r"):
+            with self.subTest(sep=repr(sep)):
+                r = GitRepo()
+                try:
+                    r.write("src/a.go", f"package src\nvar a = 1 {sep}var ReplayWindow = 2\n")
+                    tree = r.commit()
+                    kinds = {h.kind for h in self.g.check_diff(r.diff(r.base, tree))}
+                    self.assertIn("item_term", kinds)
+                finally:
+                    r.cleanup()
+
+    def test_a_file_git_calls_binary(self):
+        self.assertIn("item_term", self.kinds_after(lambda: self.r.write(
+            "assets/a.bin", b"\x00\x01binary\nthe replay window\n")))
+
+    def test_gitattributes_and_config_cannot_hide_a_file(self):
+        def edit():
+            self.r.write(".gitattributes", "*.go diff=hide\n*.txt -diff\n")
+            self.r.git("config", "diff.hide.textconv", "true")
+            self.r.git("config", "diff.external", "true")
+            self.r.git("config", "diff.noprefix", "true")
+            self.r.git("config", "diff.mnemonicPrefix", "true")
+            self.r.git("config", "core.quotePath", "true")
+            self.r.write("src/a.go", "package src\nconst ReplayWindow = 1\n")
+            self.r.write("docs/b.txt", "the replay window\n")
+        edit()
+        tree = self.r.commit()
+        hits = self.g.check_diff(self.r.diff(self.r.base, tree))
+        self.assertEqual(sorted({h.where.split(" line")[0] for h in hits if h.kind == "item_term"}),
+                         ["docs/b.txt", "src/a.go"])
+
+    def test_a_rename_with_no_content_change_checks_its_new_path(self):
+        self.r.write("docs/notes.md", "plain text\n")
+        base = self.r.commit()
+        self.r.git("mv", "docs/notes.md", "docs/replay_window.md")
+        tree = self.r.commit()
+        kinds = {(h.where, h.kind) for h in self.g.check_diff(self.r.diff(base, tree))}
+        self.assertIn(("path docs/replay_window.md", "item_term"), kinds)
+
+    def test_an_empty_file_and_a_mode_change_check_their_paths(self):
+        self.r.write("docs/plain.sh", "echo\n")
+        base = self.r.commit()
+        self.r.write("docs/replay-window.md", "")
+        os.chmod(self.r.wt / "docs/plain.sh", 0o755)
+        tree = self.r.commit()
+        files = PG.parse_diff(self.r.diff(base, tree))
+        self.assertEqual(sorted(f[0] for f in files), ["docs/plain.sh", "docs/replay-window.md"])
+        kinds = {(h.where, h.kind) for h in self.g.check_diff(self.r.diff(base, tree))}
+        self.assertIn(("path docs/replay-window.md", "item_term"), kinds)
+
+    def test_file_names_with_special_characters(self):
+        for name in ("docs/replay window.md", "docs/replay\twindow.md", 'docs/a"replay window.md',
+                     "docs/replay\x01window.md", "docs/replay\nwindow.md", "docs/ünï replay window.md",
+                     "docs/a b/replay window b/c.md"):
+            with self.subTest(name=repr(name)):
+                r = GitRepo()
+                try:
+                    r.write(name, "plain\n")
+                    tree = r.commit()
+                    files = PG.parse_diff(r.diff(r.base, tree))
+                    self.assertEqual([f[0] for f in files], [name])
+                    kinds = {h.kind for h in self.g.check_diff(r.diff(r.base, tree))}
+                    self.assertIn("item_term", kinds)
+                finally:
+                    r.cleanup()
+
+    def test_a_symlink_target_and_a_submodule_are_checked(self):
+        os.symlink("docs/replay_window", self.r.wt / "link")
+        sub = GitRepo()
+        self.addCleanup(sub.cleanup)
+        sha = sub.git("rev-parse", "HEAD").stdout.decode().strip()
+        self.r.git("add", "link")
+        self.r.git("update-index", "--add", "--cacheinfo", f"160000,{sha},replay_window_mod")
+        self.r.git("commit", "-q", "-m", "c")
+        tree = self.r.git("rev-parse", "HEAD^{tree}").stdout.decode().strip()
+        files = {f[0]: f[2] for f in PG.parse_diff(self.r.diff(self.r.base, tree))}
+        self.assertEqual(files["link"], [(1, "docs/replay_window")])
+        self.assertEqual(files["replay_window_mod"], [(1, f"Subproject commit {sha}")])
+        where = {(h.where, h.kind) for h in self.g.check_diff(self.r.diff(self.r.base, tree))}
+        self.assertIn(("link line 1", "item_term"), where)
+        self.assertIn(("path replay_window_mod", "item_term"), where)
+
+    def test_no_newline_at_end_of_file(self):
+        self.r.write("src/a.txt", "one\n")
+        base = self.r.commit()
+        self.r.write("src/a.txt", "two\nthe replay window")
+        tree = self.r.commit()
+        files = PG.parse_diff(self.r.diff(base, tree))
+        self.assertEqual(files, [("src/a.txt", False, [(1, "two"), (2, "the replay window")])])
+
+
+class TestDiffUnreadable(unittest.TestCase):
+    """A diff text that does not read in full is a refusal, never "no added
+    lines"."""
+
+    def test_unreadable_texts_raise(self):
+        g, _ = guard()
+        head = "diff --git a/x.md b/x.md\n--- a/x.md\n+++ b/x.md\n"
+        bad = [
+            None,
+            "the replay window\n",                                  # no header at all
+            head + "@@ -0,0 +1,2 @@\n+one\n",                       # hunk ends early
+            head + "@@ -0,0 +1 @@\n+one\nthe replay window\n",     # a line after the hunk
+            head + "@@ -0,0 +1 @@\n+one\n+two\n",                   # one line too many
+            "diff --git a/x.md b/x.md\nBinary files a/x.md and b/x.md differ\n",
+            "diff --git a/x.md b/x.md\nGIT binary patch\nliteral 3\n",
+            "diff --git a/x.md b/y.md\nrename from x.md\nrename to y.md\n",
+            "diff --git a/x.md b/x.md\n--- a/x.md\n+++ b/other.md\n@@ -0,0 +1 @@\n+a\n",
+            "diff --git a/x.md b/x.md\n--- a/x.md\n",
+        ]
+        for text in bad:
+            with self.subTest(text=repr(text)[:60]):
+                with self.assertRaises(PG.GuardUnavailable):
+                    g.check_diff(text)
+
+    def test_empty_diff_has_no_lines(self):
+        self.assertEqual(PG.parse_diff(""), [])
 
 
 if __name__ == "__main__":

@@ -26,7 +26,9 @@ data it computes itself (epic.py `free_resubmit`) and names the new base in
 (`free_bases`); a second request on the same base takes a round. A free round
 never adds to `round_budget`. A slice still terminates: each free round needs
 a base commit it never had a free round on, and the run's base branch has a
-finite number of commits.
+finite number of commits. A private run (epic.py `guard_free_base`) also
+gives a free round to the submit after a refusal by its public-text check
+alone, keyed `guard:<round>`, at most epic.GUARD_FREE_ROUNDS for each slice.
 
 Table rules are those of transitions.py: `TABLE` maps (state, event) to an
 ordered list of edges, `transition()` takes the first edge whose guard holds,

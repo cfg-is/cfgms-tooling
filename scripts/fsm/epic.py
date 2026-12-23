@@ -164,6 +164,11 @@ def token_must_be_read(why):
     return why != "absent" and os.environ.get(ALLOW_CREDENTIALS_FILE_ENV) != "1"
 
 
+#: Refusals by the public-text check of a private run that cost no round,
+#: for each slice (guard_free_base).
+GUARD_FREE_ROUNDS = 5
+
+
 class PrivateKeyMismatch(RuntimeError):
     """The private flag, token and number of a run do not agree
     (workkey.check_params). Nothing is written to GitHub."""
@@ -1355,9 +1360,11 @@ class EpicSupervisor(sup.Supervisor):
         # patch: the new round uses no round of the budget (canon
         # 2026-12-09). Computed here from git; any doubt takes a round.
         free = self.free_resubmit(n, parent) if parent is not None and not bad else None
+        gfree = "" if free else self.guard_free_base(s)
         res = self.stake(n, "submitted", builds_on=parent.builds_on if parent else 0,
-                         free_base=free["base"] if free else "",
-                         info={"free_request": dict(free)} if free else None)
+                         free_base=free["base"] if free else gfree,
+                         info=({"free_request": dict(free)} if free else
+                               {"free_request": {"kind": "public_text"}} if gfree else None))
         s = self.book.get(n)
         if res.consume != "free_round":
             free = None              # the book refused it (one per base): a round was taken
@@ -1410,8 +1417,9 @@ class EpicSupervisor(sup.Supervisor):
         if private.holds_copy(req.claim) or private.holds_copy(req.subject):
             lines.append("- the claim: it holds the content of a file in /canon or /memory. "
                          "The claim is published; write it in your own words.")
-        if self.is_private():
-            lines += self.private_submit_lines(req, base_tree, snap.tree)
+        guard_lines = self.private_submit_lines(req, base_tree, snap.tree) if self.is_private() else []
+        guard_only = bool(guard_lines) and not lines and not snap.markers
+        lines += guard_lines
         lines += [f"- `{path}` line {ln}: conflict marker" for path, ln in snap.markers[:100]]
         if lines:
             if snap.ignored:
@@ -1419,8 +1427,12 @@ class EpicSupervisor(sup.Supervisor):
                 lines += [f"- `{path}`" for path in snap.ignored[:50]]
             self.write_rejected(n, "Snapshot refused", lines + [
                 "", "Fix these in the workspace and submit the slice again."])
-            self.stake(n, "violation", quiet=True,
-                       info={"violations": len(snap.violations), "secrets": len(findings)})
+            info = {"violations": len(snap.violations), "secrets": len(findings)}
+            if guard_only:
+                # only the public-text check refused it: the next submit of
+                # this slice can be a free round (guard_free_base)
+                info["reason"] = "public_text_refused"
+            self.stake(n, "violation", quiet=True, info=info)
             self.answer(req, False, round_no=rnd, reason=f"the snapshot was refused. {where}")
             return "rejected"
         if not self.request_there(req):
@@ -1462,9 +1474,11 @@ class EpicSupervisor(sup.Supervisor):
         try:
             g = self.guard()
             hits = g.check_texts({"subject": req.subject, "claim": req.claim})
-            diff = self.repo.git("-c", "core.quotePath=false", "diff", "--no-color",
-                                 "--no-ext-diff", "--no-renames", "-U0", base_tree, tree,
-                                 timeout=600).stdout
+            proc = self.repo.git(*publicguard.DIFF_CONFIG, *publicguard.DIFF_OPTIONS,
+                                 base_tree, tree, "--", timeout=600)
+            diff = proc.stdout
+            if proc.returncode != 0:
+                raise publicguard.DiffUnreadable(f"git diff exit {proc.returncode}")
             if len(diff) > publicguard.DIFF_CAP:
                 return [head, "  - the diff is larger than the check reads; split the slice"]
             hits += g.check_diff(diff.decode("utf-8", "replace"))
@@ -1474,6 +1488,20 @@ class EpicSupervisor(sup.Supervisor):
         if not hits:
             return []
         return [head] + ["  " + line for line in self.guard_lines(hits)]
+
+    def guard_free_base(self, s):
+        """The free-round key of a submit that follows a refusal by the
+        public-text check alone, or "". Wording is not a wrong fix, so it
+        uses no round of the budget, up to GUARD_FREE_ROUNDS times for each
+        slice (`guard:<round>` in the slice's free_bases); after that a
+        refusal takes a round, so a slice still ends."""
+        if s is None or not self.private or s.state != S.REJECTED or \
+                s.reason != "public_text_refused":
+            return ""
+        used = sum(1 for b in s.ctx.free_bases if str(b).startswith("guard:"))
+        if used >= GUARD_FREE_ROUNDS:
+            return ""
+        return f"guard:{s.ctx.round}"
 
     def tag_resolver(self):
         """The resolver that verifies a changed `uses:` ref in a CI file

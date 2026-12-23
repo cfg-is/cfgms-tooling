@@ -1655,8 +1655,14 @@ words of the body and copies of 4 words of the title. On prose only (titles,
 bodies, claims, paths, Markdown lines, code comments and test names) it
 also looks for a list of words that name an attack or a weakness. Other
 added code lines are not checked for those words: `private`, `injection`
-or `leak` are honest code. A hit at submit is a refused snapshot (one
-round); a hit at publish is `public_text_refused` (REJECTED). The term goes
+or `leak` are honest code. The diff is made with fixed options
+(`publicguard.DIFF_OPTIONS`: binary files as text, no textconv, no external
+diff, no renames, fixed prefixes), split on newlines only, and read hunk by
+hunk from the line counts of each `@@` header. A diff that cannot be made or
+read in full refuses. A hit at submit is a refused snapshot; a hit at publish
+is `public_text_refused` (REJECTED). Wording is not a wrong fix: the next
+submit after such a refusal uses no round, up to 5 times for each slice
+(`guard:<round>` in `free_bases`); after that a refusal takes a round. The term goes
 only to the owner's `rejected.md` and the supervisor log. The state record
 holds where and the kind, not the term. A check that cannot run refuses.
 
