@@ -92,6 +92,8 @@ state = Path(os.environ["FAKE_STATE"])
 log = open(os.environ["FAKE_LOG"], "a")
 def L(s):
     log.write(s + "\n"); log.flush()
+with open(state / "argv.log", "a") as af:
+    af.write(" ".join(argv) + "\n")
 def data(d):
     print(json.dumps({"data": d})); sys.exit(0)
 stdin = sys.stdin.read() if "--input" in argv else ""
@@ -106,6 +108,8 @@ if argv[:2] == ["api", "graphql"] and stdin:
         data({"addProjectV2DraftIssue": {"projectItem": {"id": "PVTI_realdraft0001"}}})
     if "updateProjectV2ItemFieldValue" in query:
         L("GQL set-status option=" + v["o"])
+        if os.environ.get("FAKE_GQL_FAIL") == "set-status":
+            print("status write failed for the private title and body", file=sys.stderr); sys.exit(1)
         data({"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": v["i"]}}})
     if "convertProjectV2DraftIssueItemToIssue" in query:
         L("GQL convert")
@@ -208,6 +212,9 @@ refuse_mat() { # <desc> <body text> [mode]
     ok "$desc"
   else bad "$desc" "rc=$MAT_RC out=$MAT_OUT calls=$(calls | tr '\n' ' ')"; fi
 }
+mat $'<!-- private-security-draft -->\nSECRETBODYTEXT'
+[[ "$MAT_OUT" == *"write private-security-draft without the comment signs"* ]]
+check "materialize refusal says how to name the marker" $? "$MAT_OUT"
 refuse_mat "marker as the first line: refused, nothing converted, body not printed" $'<!-- private-security-draft -->\nSECRETBODYTEXT'
 refuse_mat "marker in the middle of the body" $'text\nSECRETBODYTEXT\n<!-- private-security-draft -->\nmore'
 refuse_mat "marker in upper case, no spaces" '<!--PRIVATE-SECURITY-DRAFT--> SECRETBODYTEXT'
@@ -243,6 +250,9 @@ pm_refuse() { # <desc> verb args...
     ok "$desc"
   else bad "$desc" "rc=$rc calls=$(calls | tr '\n' ' ') out=$out"; fi
 }
+reset; out=$(run create-story 0 "title" "$MARKED") || true
+[[ "$out" == *"write private-security-draft without the comment signs"* ]]
+check "helper refusal says how to name the marker" $? "$out"
 pm_refuse "create-story (no --defer)" create-story 0 "title" "$MARKED"
 pm_refuse "create-story with an epic and --cap (no --defer)" create-story 7 "title" "$MARKED" --cap cms
 pm_refuse "create-story --skip-validation (no --defer)" create-story 0 "title" "$MARKED" --skip-validation
@@ -352,8 +362,8 @@ check "the status is Draft (the create-draft option), never Ready" $? "$(calls |
 check "the draft keeps the marker first line and the title" $? "$(head -3 "$STATE/draft_body")"
 [[ "$out" != *PRIVATETITLE* && "$out" != *SECRETBODYTEXT* ]]
 check "the output holds neither the title nor the body" $? "$out"
-! grep -q 'PRIVATETITLE\|SECRETBODYTEXT' "$LOG"
-check "the call log holds neither the title nor the body" $? ""
+[[ -s "$STATE/argv.log" ]] && ! grep -q 'PRIVATETITLE\|SECRETBODYTEXT' "$STATE/argv.log"
+check "no gh argument holds the title or the body (the argv of every gh call is recorded)" $? "$(cat "$STATE/argv.log" 2>/dev/null)"
 reset; rc=0; out=$(run file-private-fix "$PTITLE" "$MARKED" --cap cms --cap twin) || rc=$?
 [[ $rc -eq 0 && "$(printf "%s\n" "$out" | tail -1)" == "CREATED_DRAFT:PVTI_realdraft0001" && "$(tail -1 "$STATE/draft_body")" == "<!-- cap: cms,twin -->" ]]
 check "--cap tags ride in the draft body as the cap marker" $? "rc=$rc out=$out"
@@ -434,6 +444,55 @@ reset; export FAKE_GQL_FAIL=add-draft; rc=0; out=$(run file-private-fix "$PTITLE
 check "the create call fails: refused, and the failure text (it can hold private text) is not shown" $? "rc=$rc out=$out"
 ! grep -q 'GQL convert\|gh issue' "$LOG"
 check "the create call fails: no issue either" $? "$(calls | tr '\n' ' ')"
+
+
+echo "== B. one private copy is checked and sent; temp files are removed =="
+sent_path() { # the path after --body-file in the argv log
+  grep -oE -- '--body-file [^ ]+' "$STATE/argv.log" | head -1 | cut -d' ' -f2
+}
+reset; rc=0; out=$(run comment 5 "$CLEAN") || rc=$?
+sp=$(sent_path)
+[[ $rc -eq 0 && -n "$sp" && "$sp" != "$CLEAN" && "$sp" != "$SCR"/* ]]
+check "comment: gh gets the private copy, not the file that was checked" $? "rc=$rc sent=$sp"
+reset; rc=0; out=$(run create-community-issue "title" "$CLEAN") || rc=$?
+sp=$(sent_path)
+[[ $rc -eq 0 && -n "$sp" && "$sp" != "$CLEAN" ]]
+check "create-community-issue: gh gets the private copy" $? "rc=$rc sent=$sp"
+reset; rc=0; out=$(run create-epic "title" "$CLEAN") || rc=$?
+sp=$(sent_path)
+[[ $rc -eq 0 && -n "$sp" && "$sp" != "$CLEAN" ]]
+check "create-epic: gh gets the private copy" $? "rc=$rc sent=$sp"
+[[ ! -e "$sp" ]]
+check "create-epic: the private copy is gone after the run" $? "$sp"
+
+TD="$TMP/tmpdir"; mkdir -p "$TD"
+tmp_left() { ls -A "$TD" | wc -l; }
+reset; rm -rf "$TD"/*; rc=0; out=$(TMPDIR="$TD" run file-private-fix "$PTITLE" "$MARKED" --cap cms) || rc=$?
+[[ $rc -eq 0 && "$(tmp_left)" == 0 ]]
+check "file-private-fix --cap: no temp file is left" $? "rc=$rc left=$(ls -A "$TD")"
+reset; rm -rf "$TD"/*; rc=0; out=$(TMPDIR="$TD" run create-story 0 "title" "$MARKED" --defer --cap cms) || rc=$?
+[[ $rc -eq 0 && "$(tmp_left)" == 0 ]]
+check "create-story --defer --cap: the cap copy and the body copy are removed" $? "rc=$rc left=$(ls -A "$TD")"
+reset; rm -rf "$TD"/*; rc=0; out=$(TMPDIR="$TD" run create-story 0 "title" "$MARKED" --defer --cap cms --dep-draft PVTI_abcdefgh12) || rc=$?
+[[ "$(tmp_left)" == 0 ]]
+check "create-story --defer --cap --dep-draft: no temp file is left" $? "rc=$rc left=$(ls -A "$TD")"
+reset; rm -rf "$TD"/*; rc=0; out=$(TMPDIR="$TD" run create-story 0 "title" "$MARKED") || rc=$?
+[[ $rc -ne 0 && "$(tmp_left)" == 0 ]]
+check "a refused marked body leaves no temp file" $? "rc=$rc left=$(ls -A "$TD")"
+reset; rm -rf "$TD"/*; rc=0; out=$(TMPDIR="$TD" run create-story 0 "title" "$CLEAN" --cap cms) || rc=$?
+[[ "$(tmp_left)" == 0 ]]
+check "create-story --cap (public path): no temp file is left" $? "rc=$rc left=$(ls -A "$TD")"
+
+echo "== C. a draft that exists without a status is named (id only) =="
+reset; export FAKE_GQL_FAIL=set-status; rc=0; out=$(run file-private-fix "$PTITLE" "$MARKED") || rc=$?
+[[ $rc -ne 0 && "$out" == *"draft PVTI_realdraft0001 exists without a status"* \
+   && "$out" != *PRIVATETITLE* && "$out" != *SECRETBODYTEXT* && "$out" != *"status write failed"* ]]
+check "file-private-fix passes the line on: id only, no title, no body, no gh text" $? "rc=$rc out=$out"
+! grep -q 'GQL convert\|gh issue' "$LOG"
+check "the half-made draft is not converted" $? "$(calls | tr '\n' ' ')"
+reset; export FAKE_GQL_FAIL=set-status; rc=0; out=$(bash "$PQ" create-draft 0 "$PTITLE" "$MARKED" 2>&1) || rc=$?
+[[ $rc -ne 0 && "$out" == "draft PVTI_realdraft0001 exists without a status" ]]
+check "project-queue create-draft says only that line" $? "rc=$rc out=$out"
 
 echo "---------------------------"
 printf 'ran %d, failed %d\n' "$ran" "$fail"

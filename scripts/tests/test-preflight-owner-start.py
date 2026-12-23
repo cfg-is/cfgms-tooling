@@ -742,6 +742,17 @@ class DraftOwner(unittest.TestCase):
         import outputs  # noqa: E402  (scripts/fsm, on sys.path above)
         samples = ["<!-- owner-flow -->", "<!--OWNER-FLOW-->", "<!--\n owner-followup \n-->",
                    "<!-- private-security-draft -->", "<!-- cap: cms -->", "owner-flow", "<!-- other -->"]
+        # The three places that hold the private marker match the same variants.
+        variants = ["<!-- private-security-draft -->", "<!--private-security-draft-->",
+                    "<!--PRIVATE-SECURITY-DRAFT-->", "<!--   Private-Security-Draft\t-->",
+                    "<!--\nprivate-security-draft\n-->", "<!--\r\n private-security-draft \r\n-->",
+                    "x <!-- private-security-draft --> y", "<!-- private-security-draft",
+                    "<!-- private security draft -->", "<!-- private-security-draft2 -->",
+                    "private-security-draft", "<!-- xprivate-security-draft -->", ""]
+        for t in variants:
+            want = bool(self.pf.PRIVATE_SECURITY_MARKER_RE.search(t))
+            self.assertEqual(bool(pm.PRIVATE_SECURITY_MARKER_RE.search(t)), want, repr(t))
+            self.assertEqual(bool(outputs._RESERVED_MARKER_RE.search(t)), want, repr(t))
         for t in samples:
             self.assertEqual(bool(pm.FORBIDDEN_RE.search(t)),
                              bool(self.pf.OWNER_FLOW_MARKER_RE.search(t)) or "owner-followup" in t.lower(), t)

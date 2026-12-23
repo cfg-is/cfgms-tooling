@@ -10,10 +10,13 @@
 5 a routing marker that must not be there (owner-flow, owner-followup),
 2 cannot read.
 
-The marker pattern is the one in po-cycle-preflight.py
-(PRIVATE_SECURITY_MARKER_RE); a test keeps the two equal. It matches in any
-case and with any spacing. pipeline-helper.sh and project-queue.sh both call
-this file, so no other place holds the pattern.
+The marker pattern is a copy of PRIVATE_SECURITY_MARKER_RE in
+po-cycle-preflight.py. fsm/outputs.py (_RESERVED_MARKER_RE) holds the same
+marker in a wider pattern. Three places hold it; a test
+(test-preflight-owner-start.py) keeps them matching the same variants. It
+matches in any case and with any spacing. pipeline-helper.sh, po-act.sh,
+project-queue.sh and fsm/adapters.py call this file for the check, so they
+hold no pattern of their own.
 """
 import re
 import sys

@@ -100,17 +100,20 @@ Strict filing (safe to allow by prefix — no argument can widen what they do):
                                                  CREATED_ADR_ISSUE:<n>:<url> and ADR_CHECKED:#<n>:<path>:<sha256>.
 
 Private security drafts (the marker `<!-- private-security-draft -->`):
-  A body with the marker is never made public. Every verb that makes a public
-  issue or public text from a body (create-story, create-fix-issue, file-fix,
+  These paths refuse a body or text with the marker, before they create or
+  write anything: here create-story, create-fix-issue, file-fix,
   file-fix-protected, create-epic, create-community-issue, create-tooling-issue,
-  file-adr, materialize-issue, edit-body, append-section, comment,
-  comment-inline) refuses it before it creates or writes anything. create-story
-  and create-fix-issue take it only with --defer. The marker is found in any
-  case and with any spacing. If the text cannot be checked, the verb refuses.
-  project-queue.sh materialize (the one place a draft becomes an issue) reads
-  the draft body first and refuses a marked one. There is no bypass flag and no
-  environment variable. To make a private draft public, file a new body without
-  the marker (the founder's release) and delete the old draft.
+  file-adr, materialize-issue, edit-body, append-section, comment and
+  comment-inline; also po-act.sh log, rerun, block and unblock, the supervisor's
+  gh calls (fsm/adapters.py), and project-queue.sh materialize (the one place a
+  draft becomes an issue: it reads the draft body first). create-story and
+  create-fix-issue take a marked body only with --defer. The marker is found in
+  any case and with any spacing. If the text cannot be checked, the path
+  refuses. A path that is not named here has no check. There is no bypass flag
+  and no environment variable. To make a private draft public, file a new body
+  without the marker (the founder's release) and delete the old draft. To name
+  the marker in public text, write private-security-draft without the comment
+  signs.
   file-private-fix <title> <body_file> [--cap <tag>]...
                                                  File a private security fix as a project draft. No issue.
                                                  The rules of file-fix (scratch body, token check, title
@@ -421,11 +424,41 @@ private_marker_refuse() {
     3)
       echo "ERROR: ${verb} refused — the text has the private-security-draft marker, so it must not become public. Nothing was created or written."
       echo "       A private draft is filed with file-private-fix (or create-story/create-fix-issue --defer). The founder's release files a new body without the marker."
+      echo "       To name the marker in public text, write private-security-draft without the comment signs."
       return 1 ;;
     *)
       echo "ERROR: ${verb} refused — the text could not be checked for the private-security-draft marker (fail closed). Nothing was created or written."
       return 1 ;;
   esac
+}
+
+# Temporary files of the verbs that stage a private copy of a body (and
+# create-story's cap and dependency copies): removed on every exit.
+PM_TMPFILES=()
+PM_COPY=""
+private_tmp_cleanup() {
+  local f
+  for f in ${PM_TMPFILES[@]+"${PM_TMPFILES[@]}"}; do rm -f -- "$f"; done
+  return 0
+}
+private_tmp_add() { PM_TMPFILES+=("$1"); trap private_tmp_cleanup EXIT; }
+
+# private_marker_stage <verb> <file> [copy-only] — copy <file> once to a
+# private temp file (PM_COPY, mode 600, removed on exit), then check THAT
+# copy. The caller sends PM_COPY, never <file> again, so what was checked is
+# what is sent: a file changed after the check changes nothing. With
+# copy-only the copy is made and the marker is not refused (a --defer draft).
+private_marker_stage() {
+  local verb="$1" src="$2" mode="${3:-}"
+  PM_COPY=$(mktemp) || { echo "ERROR: ${verb} refused — cannot make a private copy in the temp dir"; return 1; }
+  private_tmp_add "$PM_COPY"
+  chmod 600 "$PM_COPY"
+  if ! cat -- "$src" > "$PM_COPY" 2>/dev/null; then
+    echo "ERROR: ${verb} refused — the text could not be read (fail closed). Nothing was created or written."
+    return 1
+  fi
+  if [ "$mode" = "copy-only" ]; then return 0; fi
+  private_marker_refuse "$verb" "$PM_COPY"
 }
 
 cmd="${1:-}"
@@ -520,10 +553,14 @@ VALIDATE_EOF
       exit 1
     fi
     # Only a --defer draft may hold the private marker: it stays a private
-    # project draft. Without --defer the story becomes a public issue.
-    if [ "$defer" != "--defer" ]; then
-      private_marker_refuse create-story "$body_file" || exit 1
+    # project draft. Without --defer the story becomes a public issue. The
+    # body is copied once, checked, and every later step reads the copy.
+    if [ "$defer" = "--defer" ]; then
+      private_marker_stage create-story "$body_file" copy-only || exit 1
+    else
+      private_marker_stage create-story "$body_file" || exit 1
     fi
+    body_file="$PM_COPY"
 
     PROJECT_QUEUE="$(cd "$(dirname "$0")" && pwd)/project-queue.sh"
     PREFLIGHT="$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py"
@@ -535,6 +572,7 @@ VALIDATE_EOF
     effective_body="$body_file"
     if [ "$defer" = "--defer" ] && [ -n "$cap" ]; then
       effective_body="$(mktemp)"
+      private_tmp_add "$effective_body"
       cat "$body_file" > "$effective_body"
       printf '\n\n<!-- cap: %s -->\n' "$cap" >> "$effective_body"
     fi
@@ -544,6 +582,7 @@ VALIDATE_EOF
     # exactly `None` is replaced; otherwise the ids are appended as list items.
     if [ -n "$dep_drafts" ]; then
       spliced="$(mktemp)"
+      private_tmp_add "$spliced"
       # `if !` rather than a trailing `$?` check: `set -e` would abort the script
       # on a non-zero python exit before any post-hoc test could run.
       if ! DEP_DRAFTS="$dep_drafts" python3 - "$effective_body" > "$spliced" <<'SPLICE_EOF'
@@ -620,7 +659,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
-    private_marker_refuse edit-body "$body_file" || exit 1
+    private_marker_stage edit-body "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     # Scratch files hold complete issue bodies in cleartext, so they never live
     # in a world-writable directory: a predictable name under /tmp is both a
@@ -707,7 +747,8 @@ SPLICE_EOF
       echo "ERROR: Content file not found: $content_file"
       exit 1
     fi
-    private_marker_refuse append-section "$content_file" || exit 1
+    private_marker_stage append-section "$content_file" || exit 1
+    content_file="$PM_COPY"
 
     # Fetch current body, append content after the section heading
     current_body=$(gh issue view "$issue_num" --repo "$REPO" --json body -q .body)
@@ -761,7 +802,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
-    private_marker_refuse comment "$body_file" || exit 1
+    private_marker_stage comment "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     gh issue comment "$issue_num" --repo "$REPO" --body-file "$body_file"
     echo "COMMENTED:${issue_num}"
@@ -806,7 +848,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
-    private_marker_refuse create-epic "$body_file" || exit 1
+    private_marker_stage create-epic "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     epic_url=$(gh issue create --repo "$REPO" \
       --title "$title" \
@@ -941,7 +984,8 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
-    private_marker_refuse create-community-issue "$body_file" || exit 1
+    private_marker_stage create-community-issue "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     issue_url=$(gh issue create --repo "$REPO" \
       --title "$title" \
@@ -1255,7 +1299,11 @@ SPLICE_EOF
     # Not exec: the EXIT trap removes the private copy afterwards. The create
     # output is printed only on success: on a failure it could hold the title.
     if ! pf_out=$(bash "$0" create-story "${pf_args[@]}" 2>&1); then
+      # One line may be passed on: the id of a draft that exists without a
+      # status, so a retry does not make a second one. Id only, no title.
+      pf_half=$(printf '%s\n' "$pf_out" | grep -oE 'draft PVTI_[A-Za-z0-9_-]+ exists without a status' | head -1 || true)
       echo "ERROR: ${verb} — the private draft could not be created (create-story failed; its output is not shown, it can hold private text)"
+      if [ -n "$pf_half" ]; then echo "$pf_half"; fi
       exit 1
     fi
     pf_id=$(printf '%s\n' "$pf_out" | grep -oE '^CREATED_DRAFT:[^[:space:]]+$' | tail -1 || true)

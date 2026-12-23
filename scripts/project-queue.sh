@@ -141,14 +141,29 @@ data = graphql({
 })
 item_id = data['addProjectV2DraftIssue']['projectItem']['id']
 
-graphql({
-    'query': (
-        'mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){'
-        'updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,'
-        'value:{singleSelectOptionId:$o}}){projectV2Item{id}}}'
-    ),
-    'variables': {'p': project_id, 'i': item_id, 'f': field_id, 'o': option_id}
-})
+# The draft exists now. If the status write fails, say so with the item id
+# only (no title, no gh text): a retry must not make a second draft.
+r = subprocess.run(
+    ['gh', 'api', 'graphql', '--input', '-'],
+    input=json.dumps({
+        'query': (
+            'mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){'
+            'updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,'
+            'value:{singleSelectOptionId:$o}}){projectV2Item{id}}}'
+        ),
+        'variables': {'p': project_id, 'i': item_id, 'f': field_id, 'o': option_id}
+    }).encode(),
+    capture_output=True
+)
+status_ok = r.returncode == 0
+if status_ok:
+    try:
+        status_ok = not json.loads(r.stdout).get('errors')
+    except ValueError:
+        status_ok = False
+if not status_ok:
+    print('draft %s exists without a status' % item_id, file=sys.stderr)
+    sys.exit(1)
 
 print(json.dumps({
     'item_id': item_id,
@@ -959,7 +974,8 @@ chk = subprocess.run(
 )
 if chk.returncode == 3:
     print('Error: materialize refused: the draft body has the private-security-draft '
-          'marker, so it must not become a public issue. Nothing was converted.',
+          'marker, so it must not become a public issue. Nothing was converted. '
+          'To name the marker in public text, write private-security-draft without the comment signs.',
           file=sys.stderr)
     sys.exit(1)
 if chk.returncode != 0:
