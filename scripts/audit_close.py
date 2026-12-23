@@ -5,6 +5,7 @@ audit_close.py: the closeout of one epic audit (cfgms-tooling issue #150).
   po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
                          [--scope in|out] [--closeout-file <path>] [--expect-run <run id>]
                          [--base <sha>] [--mode full|incremental|light]
+                         [--repaired <id>,<id>...]
 
 po-act.sh runs this file. The /orc main session calls it after the
 `epic-completion-audit` workflow, in place of the 3 to 5 commands of cfgms
@@ -50,7 +51,12 @@ record, or one for another run, means full. A --mode that disagrees is
 refused (`mode_mismatch:<recorded>`); without --mode the recorded one is used.
 
 A COMPLETE needs (checked before anything is written; a replay of a recorded
-COMPLETE needs none): --mode (the workflow's mode; refused when it differs from
+COMPLETE needs none): every open finding to repair named in --repaired
+(`<PR>-<8 hex>`, comma list; repair_findings.py: the findings that a PASS review of a
+merged slice PR of the epic left open, read again now and joined with the ids of
+the audit-context record; `repair_open (<ids>)`; `repair_unknown (<why>)` when they
+cannot be read, which is never counted as none; a PR without the heading adds
+none); --mode (the workflow's mode; refused when it differs from
 the record); a record of exactly this audit (this run id, a manual id too), at
 most 24 hours old (`complete_needs_context:no_record|other_run|stale`); a
 `full` audit, or the `light` audit of a fix issue with one merged slice
@@ -115,7 +121,8 @@ gaps_file_not_utf8 | gaps_file_control_chars (NUL or a C0 control other than
 tab and newline) | gaps_file_empty | gaps_file_has_marker |
 gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES, checked
 by `pipeline-helper.sh secret-check`; the gap text goes into a public
-comment) | gaps_secret_check_failed (the check did not run) | autonomous (CFGMS_AUTONOMOUS set, not
+comment) | gaps_secret_check_failed (the check did not run) | incomplete_takes_no_repaired
+(exit 2) | autonomous (CFGMS_AUTONOMOUS set, not
 empty/0/false/no) and the run refusals above (exit 3).
 COMPLETE is refused while a held question of the epic is open (canon
 2026-12-09-an-epic-closes-only-when-each-held-question-is-settled; open_held):
@@ -143,6 +150,7 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE / "fsm"))
 
+import repair_findings  # noqa: E402
 import runindex  # noqa: E402
 
 VERDICTS = ("COMPLETE", "INCOMPLETE")
@@ -161,11 +169,13 @@ CALL_TIMEOUT = 60
 SECONDARY_BACKOFF_SECS = 60
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$")
 SCOPES = ("in", "out")
+REPAIR_ID_RE = re.compile(r"^[1-9][0-9]{0,9}-[0-9a-f]{8}$")
 MODES = ("full", "incremental", "light")
 # The run id of an audit that the founder asked for (orc.md "Epic audit").
 MANUAL_RUN_RE = re.compile(r"^manual-[0-9]{8}T[0-9]{4}Z?$")
 # A context record older than this is not the audit being closed out.
 RECORD_MAX_AGE_SECS = 24 * 3600
+RECORD_MAX_BYTES = 32 * 1024
 FULL_MARKER_RE = re.compile(
     r"<!-- cfgms-owner-epic-audit run=([A-Za-z0-9][A-Za-z0-9._-]*)((?: [a-z]+=[A-Za-z0-9._-]+)*) -->")
 ATTR_RE = re.compile(r" ([a-z]+)=([A-Za-z0-9._-]+)")
@@ -227,11 +237,12 @@ def parse_args(argv):
         refuse(None, "usage", EXIT_USAGE)
     n = int(argv[0])
     verdict, gaps, expect, scope, base, mode, closeout = None, None, None, None, None, None, None
+    repair = []
     rest = argv[1:]
     while rest:
         flag = rest[0]
         if (flag not in ("--verdict", "--gaps-file", "--expect-run", "--scope", "--base", "--mode",
-                         "--closeout-file")
+                         "--closeout-file", "--repaired")
                 or len(rest) < 2):
             refuse(None, "usage", EXIT_USAGE)
         if flag == "--verdict":
@@ -240,6 +251,10 @@ def parse_args(argv):
             gaps = rest[1]
         elif flag == "--closeout-file":
             closeout = rest[1]
+        elif flag == "--repaired":
+            repair = rest[1].split(",")
+            if not all(REPAIR_ID_RE.match(i) for i in repair):
+                refuse(None, "usage", EXIT_USAGE)
         elif flag == "--scope":
             scope = rest[1]
             if scope not in SCOPES:
@@ -267,7 +282,9 @@ def parse_args(argv):
         refuse(n, "complete_takes_no_scope", EXIT_USAGE)
     if verdict == "INCOMPLETE" and closeout is not None:
         refuse(n, "incomplete_takes_no_closeout_file", EXIT_USAGE)
-    return n, verdict, gaps, expect, scope, base, mode, closeout
+    if verdict == "INCOMPLETE" and repair:
+        refuse(n, "incomplete_takes_no_repaired", EXIT_USAGE)
+    return n, verdict, gaps, expect, scope, base, mode, closeout, set(repair)
 
 
 def secret_rule_hit(text):
@@ -728,7 +745,7 @@ def context_mode(n, run_id, mode):
     if fd is not None:
         with os.fdopen(fd) as fh:
             try:
-                rec = json.loads(fh.read(4096))
+                rec = json.loads(fh.read(RECORD_MAX_BYTES))
             except ValueError:
                 rec = None
         if not isinstance(rec, dict):
@@ -751,6 +768,32 @@ def context_mode(n, run_id, mode):
     if mode is not None and mode != recorded:
         refuse(n, "mode_mismatch:%s" % recorded)
     return recorded, base, why
+
+
+def record_repair(n):
+    """The finding to repair ids that audit-context recorded (none when there is no
+    record, or none in it)."""
+    path = record_path(n)
+    try:
+        with open(path, "rb") as fh:
+            ids = json.loads(fh.read(RECORD_MAX_BYTES)).get("repair")
+    except (OSError, ValueError, AttributeError, TypeError):
+        return set()
+    return {i for i in ids if isinstance(i, str) and REPAIR_ID_RE.match(i)} if isinstance(ids, list) else set()
+
+
+def repair_gate(repo, n, repaired):
+    """None, or the refusal text: an open finding to repair (read again now, and
+    the ids of the record) that --repaired does not name, or an unknown
+    state."""
+    items, why = repair_findings.collect(
+        repo, n, lambda args: gh_json(args, "repair"), read_comments,
+        repair_findings.run_pr_numbers(epic_runs(runindex.list_runs(), n)))
+    if why:
+        return "repair_unknown (%s)" % why
+    ids = {i["id"] for i in items} | record_repair(n)
+    left = sorted(ids - repaired, key=lambda i: (int(i.split("-")[0]), i.split("-")[1]))
+    return "repair_open (%s)" % ", ".join(left) if left else None
 
 
 def files_in_scope(body):
@@ -854,7 +897,7 @@ def newer_head(new, old):
 
 
 def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None,
-              closeout_text=None, record_why=None, base_given=False):
+              closeout_text=None, record_why=None, base_given=False, repaired=frozenset()):
     run_id = run_row["run_id"]
     changed = False
 
@@ -904,6 +947,9 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
         why = head_check(n, base, str(issue.get("body") or ""))
         if why:
             refuse(n, "complete_" + why)
+        why = repair_gate(repo, n, repaired)
+        if why:
+            refuse(n, why)
 
     status = STATUS_OF[verdict]
     if marker_exists:
@@ -963,7 +1009,7 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
 
 
 def main(argv):
-    n, verdict, gaps_path, expect, scope, base, mode, closeout_path = parse_args(argv)
+    n, verdict, gaps_path, expect, scope, base, mode, closeout_path, repaired = parse_args(argv)
     if autonomous():
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
@@ -989,7 +1035,7 @@ def main(argv):
     hint = full_hint(n)
     try:
         close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode, closeout_text,
-                  record_why, base_given)
+                  record_why, base_given, repaired)
         # a record serves one close-out
         for path in ([record_path(n)] if not record_why and record_path(n) else []) + \
                 ([hint] if hint and not record_why and mode in ("full", "light") else []):

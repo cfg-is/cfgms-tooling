@@ -228,7 +228,7 @@
 #   block <ISSUE> <reason>          Set project status Blocked, post escalation comment
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
 #   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--scope in|out]
-#               [--closeout-file <path>] [--expect-run <id>]
+#               [--closeout-file <path>] [--expect-run <id>] [--repaired <id>,<id>...]
 #                                   --scope in (INCOMPLETE): every gap is inside the epic's scope;
 #                                   the block comment says orc starts a fix run (dispatch --epic <N>
 #                                   --audit-fix <run id>). The marker records the origin commit and
@@ -255,20 +255,41 @@
 #                                   (neither a canon decision nor a Reeve-written epic body line
 #                                   `Settled held question: <file>` names its held/ file):
 #                                   AUDIT_CLOSE_REFUSED:<N>:held_open.
+#                                   COMPLETE is also refused while a finding to repair is open (a PASS review of
+#                                   a merged slice PR of the epic listed it under `### Findings to repair`;
+#                                   ids `<PR>-<8 hex>`; canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge): every id must be named in --repaired
+#                                   (read again at close, joined with the audit-context record):
+#                                   AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>) | :repair_unknown (<why>).
 #   audit-context <N> [--run manual-<UTC>]  What the epic audit reads (epic_audit.py context): the last owner
 #                                   run's owner-done.md, the judge verdicts of the epic in the notes
 #                                   folder, the previous audit marker (verdict, scope, base) and its
 #                                   gaps, fenced with a nonce, written to
 #                                   .pipeline-scratch/audit/context-<N>.md. Last line
 #                                   AUDIT_CONTEXT:<N>:<file>:run=<id|none>:since=<sha|none>:prev=<run|none>:
-#                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown> (open held questions,
+#                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown>:repair=<n|unknown> (open held questions,
 #                                   listed in the file; any means INCOMPLETE; unknown: AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>
-#                                   comes before it); AUDIT_CONTEXT_FAILED:<N>:comments_read
+#                                   comes before it; the same for AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>;
+#                                   repair = the findings to repair, listed in the file; an unrepaired one means
+#                                   INCOMPLETE, unknown means no COMPLETE and no fix run);
+#                                   AUDIT_CONTEXT_FAILED:<N>:comments_read
 #                                   (exit 1); the audit mode is light (a fix issue, one merged slice),
 #                                   incremental (the previous audit was INCOMPLETE with a base that
 #                                   origin main descends from), else full (`:mode=<m>:why=<reason>`).
 #                                   Records the mode and origin commit for audit-close (cache dir,
 #                                   audit-context/epic-<N>.json); fetches, else read-only.
+#   repair-note <N> <PR> [--area <area>]  Write the findings to repair of merged slice PR <PR> of epic <N> as a note
+#                                   for the owner: <notes folder>/areas/<area>/epics/<N>/orc-repair-<PR>.md
+#                                   (the one area with an epic folder, else --area), after the owner-note
+#                                   header (author orc). The items are review text, fenced as data in
+#                                   the note. The reviews are read as audit-context reads them (every
+#                                   trusted PASS, strict lines); the same findings are not written
+#                                   twice. More than 12 KiB: more notes, orc-repair-<PR>-2.md and so on,
+#                                   one output line each. Then orc runs `wake <RUN_ID> --slice <S>
+#                                   --note-file <that path>` for each. REPAIR_NOTE:<N>:<PR>:<path>:items=<k> | REPAIR_NOTE_EXISTS:...
+#                                   | REPAIR_NOTE_NONE:<N>:<PR> (no heading) | REPAIR_NOTE_UNKNOWN:<N>:<PR>:<why>
+#                                   (exit 1: unreadable or unparsable, never none) | REPAIR_NOTE_REFUSED:<why>
+#                                   (exit 2 usage, 3: not_a_merged_slice, ambiguous_area, no_epic_folder,
+#                                   memory_dir_unusable, note_not_plain, note_too_large).
 #   audit-diff <sha>                The files changed from <sha> (exactly 40 hex, a commit, an
 #                                   ancestor of origin/main) to origin/main, then AUDIT_DIFF:<n>;
 #                                   git runs with fixed arguments. AUDIT_DIFF_REFUSED:<why> (exit 3).
@@ -3453,6 +3474,17 @@ except OSError as e:
       AUDIT_CONTEXT_DIR="${CACHE_DIR}/audit-context" \
       python3 "$(dirname "$0")/epic_audit.py" context "$1" --memory "$notes_dir" \
       --canon "$(_host_clone_dir canon)" --repo-dir "$REPO_ROOT" --out "$(pwd)/.pipeline-scratch/audit/context-$1.md" ${3:+--run "$3"}
+    ;;
+
+  repair-note)
+    # Usage: po-act.sh repair-note <N> <PR> [--area <area>] (epic_audit.py repair-note)
+    if [[ ( "$#" -ne 2 && ! ( "$#" -eq 4 && "$3" == "--area" ) ) || ! "$1" =~ ^[1-9][0-9]*$ || ! "$2" =~ ^[1-9][0-9]*$ ]]; then
+      echo "REPAIR_NOTE_REFUSED:usage"
+      exit 2
+    fi
+    _notes_paths
+    AUDIT_CLOSE_REPO="$REPO" python3 "$(dirname "$0")/epic_audit.py" repair-note "$1" "$2" \
+      --memory "$notes_dir" ${3:+--area "$4"}
     ;;
 
   audit-diff)
