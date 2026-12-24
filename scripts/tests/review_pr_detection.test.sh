@@ -1440,8 +1440,10 @@ assert_adv "class hook: product code wins" '[[ "$("$DISPATCH" _test-no-story-cla
 echo
 echo "--- every external-PR release check is bound to the head acted on (Issue #5401) ---"
 
-# Real CLIs end to end. The gh stub answers by args: a headRefOid-only --jq
-# query (po-act) returns $B_HEAD_NOW; `pr view` returns the $B_FIXTURE JSON;
+# Real CLIs end to end. The gh stub answers by args: po-act's one read of the
+# head commit and branch returns $B_HEAD_NOW and a story branch; a
+# headRefOid-only --jq query returns $B_HEAD_NOW; `pr view` returns the
+# $B_FIXTURE JSON;
 # `pr list` returns $B_LIST; collaborator lookups return read (external).
 # The release hooks say maintainer "maint" approved SHA A only. docker records
 # any `run`, so "starts no container" is a file-existence check.
@@ -1453,6 +1455,7 @@ cat > "$BH_ROOT/bin/gh" <<'STUB'
 args="$*"
 case "$args" in
   "pr list"*) printf '%s' "$B_LIST"; exit 0 ;;
+  "pr view"*headRefOid,headRefName*) printf '%s\t%s\n' "$B_HEAD_NOW" feature/story-4242-agent; exit 0 ;;
   "pr view"*"--jq"*) printf '%s\n' "$B_HEAD_NOW"; exit 0 ;;
   "pr view"*) cat "$B_FIXTURE"; exit 0 ;;
   *collaborators*permission*) echo "${B_PERM:-read}"; exit 0 ;;

@@ -75,6 +75,13 @@ case "$1 ${2:-}" in
   "issue view") echo "[]" ;;
   "api graphql") exit 0 ;;                       # duplicate-PR guard: no closing PR
   "pr list") exit 0 ;;                           # duplicate-PR guard: no title match
+  "pr view")                                     # T16: the head of a PR
+    [[ "${FAKE_PR_HEAD:-}" == fail ]] && exit 1
+    case "$*" in
+      *headRefOid,headRefName*)                  # po-act _pr_head_gate: one read
+        printf '%s\t%s\n' 1111111111111111111111111111111111111111 "${FAKE_PR_HEAD_BRANCH:-}" ;;
+      *) printf '%s\n' "${FAKE_PR_HEAD_BRANCH:-}" ;;
+    esac ;;
   "api user") echo '{"login":"orc-bot"}' ;;      # epic_audit.py: audit-close's identity
   "api repos/cfg-is/cfgms/issues/"*)
     case "$2" in
@@ -129,7 +136,7 @@ check_contains "T3: the run launched its agent" "$t3_out" "FSM_LAUNCHED:4242:cfg
 check_contains "T3: DISPATCHED" "$t3_out" "DISPATCHED:4242"
 sup="$(cat "${SANDBOX}/supervisor.log")"
 check_contains "T3: supervisor run issue mode with the item and handed-off lease" "$sup" \
-  "run issue 4242 --lease-key story-PVTI_fakeitem --lease-handoff --detach --item-id PVTI_fakeitem"
+  "run issue 4242 --lease-key $(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease story PVTI_fakeitem) --lease-handoff --detach --item-id PVTI_fakeitem"
 check_eq "T3: no docker run from po-act itself" "$(grep -c '^run ' "${SANDBOX}/docker.log" || true)" "0"
 check_eq "T3: story claimed In Progress" "$(cat "${SANDBOX}/board-status")" "In Progress"
 
@@ -1057,6 +1064,141 @@ check_eq "T14b: renewal not RENEWED -> exits 3" "$t14_rc" "3"
 check_contains "T14b: refused with lease_renew_failed" "$t14_out" "FSM_RESUME_REFUSED:${t12_run}:lease_renew_failed"
 check_contains "T14b: the renewal was asked" "$(cat "${SANDBOX}/supervisor.log")" "helper lease-renew epic-4242 "
 check_not_contains "T14b: the supervisor was not started" "$(cat "${SANDBOX}/supervisor.log")" "resume "
+
+printf '\n== T15: a lease of the old form (a host with an older tooling copy) ==\n'
+# The name `story-<ITEM_ID>` that an older copy makes. Every start reads it
+# before it takes the hashed name; release-story releases both. FAKE_PQ_STORY=0:
+# an item with no issue (an issueless draft).
+run_po() {  # <board status> <po-act args...>
+  local status="$1"; shift
+  rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"
+  printf '%s\n' "$status" > "${SANDBOX}/board-status"
+  : > "${SANDBOX}/supervisor.log"; : > "${SANDBOX}/lease.log"
+  PATH="${SANDBOX}/bin:${PATH}" \
+  CFGMS_TEST_PIPELINE_HELPER="$MOCK_PIPELINE_HELPER" \
+  CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees" \
+  CFGMS_AGENT_CAPACITY_GATE=off \
+  CFGMS_PO_HOST_CAPS=linux \
+  PO_CACHE_DIR="${SANDBOX}/po-cache" \
+  MOCK_LEASE_LOG="${SANDBOX}/lease.log" \
+  bash "$POACT" "$@" 2>&1
+}
+HASHED="$(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease story PVTI_fakeitem)"
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po Ready dispatch 4242) || t15_rc=$?
+check_eq "T15a: story start, old name held: exits 0 (a skip)" "$t15_rc" "0"
+check_contains "T15a: skipped for the old name" "$t15_out" "DISPATCH_SKIPPED:4242:lease_held (old-form story lease)"
+check_not_contains "T15a: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+check_eq "T15a: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po "In Progress" dispatch --recover 4242) || t15_rc=$?
+check_eq "T15b: dispatch --recover, old name held: exits 0 (a skip)" "$t15_rc" "0"
+check_contains "T15b: --recover reads the old name too" "$t15_out" "DISPATCH_SKIPPED:4242:lease_held (old-form story lease)"
+check_eq "T15b: the status stays" "$(cat "${SANDBOX}/board-status")" "In Progress"
+check_eq "T15b: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+t15_rc=0
+t15_out=$(FAKE_PQ_STORY=0 MOCK_OLD_LEASE=held run_po Ready dispatch PVTI_fakeitem) || t15_rc=$?
+check_eq "T15c: issueless draft start, old name held: exits 0" "$t15_rc" "0"
+check_contains "T15c: skipped for the old name" "$t15_out" "DISPATCH_SKIPPED:PVTI_fakeitem:lease_held (old-form story lease)"
+check_not_contains "T15c: nothing materialized" "$t15_out" "materialize"
+check_not_contains "T15c: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+t15_rc=0
+t15_out=$(FAKE_PQ_STORY=0 MOCK_OLD_LEASE=error run_po Ready dispatch PVTI_fakeitem) || t15_rc=$?
+check_eq "T15c: old name unreadable: exits 3" "$t15_rc" "3"
+check_contains "T15c: refused" "$t15_out" "DISPATCH_REFUSED:PVTI_fakeitem:lease_unreadable (old-form story lease)"
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po Ready claim PVTI_fakeitem) || t15_rc=$?
+check_eq "T15d: claim, old name held: exits 1" "$t15_rc" "1"
+check_contains "T15d: CLAIM_LOST for the old name" "$t15_out" "CLAIM_LOST:PVTI_fakeitem (lease held or unreadable: old-form story lease)"
+check_eq "T15d: the item stays Ready" "$(cat "${SANDBOX}/board-status")" "Ready"
+check_not_contains "T15d: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+t15_rc=0
+t15_out=$(run_po Ready release-story PVTI_fakeitem) || t15_rc=$?
+check_eq "T15e: release-story exits 0" "$t15_rc" "0"
+check_contains "T15e: releases the hashed name" "$(cat "${SANDBOX}/lease.log")" "lease-release ${HASHED}"
+check_contains "T15e: releases the old name" "$(cat "${SANDBOX}/lease.log")" "lease-release story-PVTI_fakeitem"
+
+printf '\n== T16: a private run'"'"'s slice branch never takes the plain branch path ==\n'
+# The remote the run reads (CFGMS_FSM_REMOTE_URL): a bare repository in the
+# sandbox, never GitHub.
+T16_REMOTE="${SANDBOX}/t16-remote.git"
+T16_SEED="${SANDBOX}/t16-seed"
+git init -q --bare "$T16_REMOTE"
+git init -q -b develop "$T16_SEED"
+git -C "$T16_SEED" -c user.name=t -c user.email=t@t commit -q --allow-empty -m seed
+for b in develop feature/present feature/run-912345678; do
+  git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/${b}"
+done
+run_branch() {  # <remote url> <branch>
+  CFGMS_FSM_REMOTE_URL="$1" run_po Ready dispatch --branch "$2"
+}
+for b in feature/slice-abcdefgh-1 Feature/Slice-x feature/slice-; do
+  t16_rc=0
+  t16_out=$(run_branch "$T16_REMOTE" "$b") || t16_rc=$?
+  check_eq "T16a: ${b}: exits 3" "$t16_rc" "3"
+  check_contains "T16a: ${b}: refused" "$t16_out" "DISPATCH_REFUSED:${b}:keyed_slice_branch"
+  check_eq "T16a: ${b}: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+  check_eq "T16a: ${b}: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+done
+t16_rc=0
+t16_out=$(run_branch "${SANDBOX}/no-such-remote.git" feature/present) || t16_rc=$?
+check_eq "T16b: remote read fails: exits 3" "$t16_rc" "3"
+check_contains "T16b: refused" "$t16_out" "DISPATCH_REFUSED:feature/present:remote_branch_unreadable"
+check_eq "T16b: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/new-912345678) || t16_rc=$?
+check_eq "T16c: new name with a private-range number: exits 3" "$t16_rc" "3"
+check_contains "T16c: refused" "$t16_out" "DISPATCH_REFUSED:feature/new-912345678:private_number_new_branch"
+check_eq "T16c: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+# the exact ref: `feature/x` is a new name when only `feature/x/feature/present`
+# is on the remote (git ls-remote matches the pattern as a ref tail)
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/feature/x/feature/present"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345678) || t16_rc=$?
+check_contains "T16c: a longer ref on the remote is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345678:private_number_new_branch"
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/a/feature/x-912345679"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345679) || t16_rc=$?
+check_contains "T16c: a ref that ends in the name is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345679:private_number_new_branch"
+# git ls-remote matches its pattern at the END of a ref: the ref
+# refs/heads/refs/heads/feature/x-912345680 (a branch named
+# refs/heads/feature/x-912345680) is listed for the name feature/x-912345680,
+# and only the exact compare reads that name as absent
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/refs/heads/feature/x-912345680"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345680) || t16_rc=$?
+check_contains "T16c: a ref listed by the tail match is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345680:private_number_new_branch"
+for b in feature/present feature/run-912345678 feature/new-work; do
+  t16_rc=0
+  t16_out=$(run_branch "$T16_REMOTE" "$b") || t16_rc=$?
+  check_not_contains "T16d: ${b}: not refused" "$t16_out" "DISPATCH_REFUSED"
+  check_contains "T16d: ${b}: the lease is taken" "$(cat "${SANDBOX}/lease.log")" \
+    "lease-acquire branch-${b//\//--}"
+done
+for verb in dispatch-fix resolve-conflict; do
+  prefix=DISPATCH_FIX_REFUSED
+  [[ "$verb" == resolve-conflict ]] && prefix=RESOLVE_CONFLICT_REFUSED
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD_BRANCH=feature/slice-abcdefgh-2 run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16e: ${verb} of a keyed slice PR: exits 3" "$t16_rc" "3"
+  check_contains "T16e: ${verb}: refused" "$t16_out" "${prefix}:4243:keyed_slice_branch"
+  check_eq "T16e: ${verb}: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+  t16_rc=0
+  t16_out=$(run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16f: ${verb}, no head branch in the answer: exits 3" "$t16_rc" "3"
+  check_contains "T16f: ${verb}: refused" "$t16_out" "${prefix}:4243:head_branch_unknown"
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD=fail run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16h: ${verb}, head read fails: exits 3" "$t16_rc" "3"
+  check_contains "T16h: ${verb}: the known reason head_unknown" "$t16_out" "${prefix}:4243:head_unknown"
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD_BRANCH=feature/story-4243-x run_po Ready "$verb" 4243) || t16_rc=$?
+  check_not_contains "T16g: ${verb} of a plain PR passes the gate" "$t16_out" "keyed_slice_branch"
+  check_not_contains "T16g: ${verb}: head branch read" "$t16_out" "head_branch_unknown"
+done
 
 echo ""
 echo "-----------------------------------------"

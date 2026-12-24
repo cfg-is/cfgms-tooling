@@ -4,12 +4,22 @@
 #
 # Default: every lease-acquire succeeds (ACQUIRED), every release is a no-op.
 # Override per-test with MOCK_LEASE=<held|error> to force the contention/error
-# branches, and MOCK_LEASE_STATUS=<line> to set the lease-status answer. Only the
+# branches, and MOCK_LEASE_STATUS=<line> to set the lease-status answer.
+# MOCK_OLD_LEASE=<held|error>: the lease-status answer for a name of the old
+# form (`story-PVTI_...`, `draft-PVTI_...`) only. MOCK_LEASE_LOG=<file>: each
+# lease call is appended there (`<verb> <key>`). Only the
 # lease-* subcommands are implemented; anything else is a
 # loud failure so a test that needs a real helper call is caught.
 set -euo pipefail
 
 cmd="${1:-}"; shift || true
+[[ -n "${MOCK_LEASE_LOG:-}" && "$cmd" == lease-* ]] && printf '%s %s\n' "$cmd" "${1:-}" >> "$MOCK_LEASE_LOG"
+if [[ "$cmd" == lease-status && "${1:-}" =~ ^(story|draft)-PVTI_ && -n "${MOCK_OLD_LEASE:-}" ]]; then
+  case "$MOCK_OLD_LEASE" in
+    held)  echo "HELD:${1}:other-host:exp=9999999999:expired=false"; exit 0 ;;
+    error) echo "ERROR:${1}:mock forced error"; exit 1 ;;
+  esac
+fi
 case "$cmd" in
   lease-acquire)
     key="${1:-}"

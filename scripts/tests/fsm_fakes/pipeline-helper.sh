@@ -31,11 +31,27 @@ held() {
 case "$1" in
   lease-status)
     # a story-<item> lease seen by an epic run's story check:
-    # FSM_FAKE_STORY_LEASE=held|error|free (the epic suites set free by
-    # default; unset, a story key answers like any other lease)
+    # FSM_FAKE_STORY_LEASE=held|error|free|old_held (the epic suites set
+    # free by default; unset, a story key answers like any other lease;
+    # old_held: only the old name `story-PVTI_...` is held)
     if [[ "$2" == story-* && -n "${FSM_FAKE_STORY_LEASE:-}" ]]; then
-      case "${FSM_FAKE_STORY_LEASE:-free}" in
+      mode="${FSM_FAKE_STORY_LEASE:-free}"
+      if [[ "$mode" == old_held ]]; then
+        [[ "$2" == story-PVTI_* ]] && mode=held || mode=free
+      fi
+      case "$mode" in
         held) echo "HELD:$2:other-host:exp=9999999999:expired=false" ;;
+        error) echo "ERROR:$2:gh failed"; exit 1 ;;
+        *) echo "FREE:$2" ;;
+      esac
+      exit 0
+    fi
+    # a lease name of the old form (`story-<ITEM_ID>`, `draft-<ITEM_ID>`):
+    # FSM_FAKE_LEGACY_LEASE=me|other|error; unset, free (no older host)
+    if [[ "$2" =~ ^(story|draft)-PVTI_ ]]; then
+      case "${FSM_FAKE_LEGACY_LEASE:-free}" in
+        me) echo "HELD:$2:${CFGMS_HOST_ID}:exp=9999999999:expired=false" ;;
+        other) echo "HELD:$2:other-host:exp=9999999999:expired=false" ;;
         error) echo "ERROR:$2:gh failed"; exit 1 ;;
         *) echo "FREE:$2" ;;
       esac

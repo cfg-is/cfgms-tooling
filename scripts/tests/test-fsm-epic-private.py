@@ -52,9 +52,10 @@ class PrivateCase(EpicRunCase):
         super().setUp()
         self.private_item(BODY)
 
-    def private_item(self, body, issue_num=None, title=TITLE):
+    def private_item(self, body, issue_num=None, title=TITLE, work_key=TOKEN):
         self.f.board_item.write_text(json.dumps({"item_id": ITEM, "title": title, "body": body,
-                                                 "issue_num": issue_num, "fields": {}}))
+                                                 "issue_num": issue_num,
+                                                 "fields": {"WorkKey": work_key}}))
 
     def launch_private(self, token=TOKEN, number=N, env=None, extra=()):
         return self.launch("run", "epic", str(number), "--item-id", ITEM, "--private-token", token,
@@ -167,6 +168,27 @@ class TestPrivateRun(PrivateCase):
         self.assertNotIn("attacker", json.dumps(notes))
         self.assert_nothing_private_is_public()
         self.assertNotIn("attacker", self.everything_public())
+
+    def test_a_marked_claim_is_refused_before_the_push(self):
+        mark = "<!-- private-security-draft -->"
+        self.f.plan({"owner": [
+            [write("src/m.go", "package src\n\n// M is plain.\nfunc M() int { return 1 }\n"),
+             submit(1, subject="src: add M", claim="Adds M.\n" + mark + "\n", expect=1),
+             submit(1, subject="src: add M", claim="Adds M.\n")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assertEqual([s["exit"] for s in self.submits()], [1, 0])
+        self.assertNotIn(mark, pr["body"])
+        self.assertNotIn(mark, self.everything_public())
+        # one push only: the refused round pushed nothing
+        pushes = [r for r in self.recs("slice_transition")
+                  if r["slice"] == 1 and r.get("reason") == "public_text_refused"]
+        self.assertEqual(len(pushes), 1, self.debug())
 
     def test_free_refusals_end_after_five_for_a_slice(self):
         steps = [write("src/a.go", "package src\n\nfunc A2() int { return 2 }\n")]
@@ -408,6 +430,14 @@ class TestPrivateGates(PrivateCase):
         self.private_item(BODY, issue_num=N)
         rc, out, reasons = self.refused()
         self.assertEqual(reasons, ["private_item_has_issue"], out)
+
+    def test_a_board_work_key_that_is_not_the_token_is_refused(self):
+        for value in ("", "abcdefgh"):
+            with self.subTest(value=value):
+                self.private_item(BODY, work_key=value)
+                rc, out, reasons = self.refused()
+                self.assertEqual(reasons[-1:], ["private_work_key_mismatch"], out)
+                self.assertEqual(self.f.gh()["prs"], [])
 
     def test_protected_paths_section_is_refused(self):
         self.private_item(BODY + "\n## Protected Paths\n- `go.mod`\n")

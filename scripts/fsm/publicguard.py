@@ -498,11 +498,12 @@ class Guard:
             if is_lock_file(path):
                 lines = [(ln, _LOCK_HASH.sub(" ", t)) for ln, t in lines]
             if binary or dep:
-                parts_of = prose_parts(path, lines, kind="prose")
+                scans = prose_scans(path, lines, kind="prose")
             elif base is not None:
-                parts_of = self._whole_file_parts(base, path, lines, plain)
+                scans = self._whole_file_scans(base, path, lines, plain)
             else:
-                parts_of = prose_parts(path, lines)
+                scans = prose_scans(path, lines)
+            parts_of = union_parts(scans)
             # the deny check of a dependency line reads it without its
             # package names, URLs and versions (the owner cannot reword them)
             deny_of = ({ln: [dependency_text(path, t)] for ln, t in lines} if dep else None)
@@ -529,11 +530,16 @@ class Guard:
                 where = f"{path} lines {run[0][0]}-{run[-1][0]}"
                 joined = self.check_code(where, " ".join(t for _ln, t in run))
                 # a deny term found only inside public parts does not count;
-                # one made across a public and a new part does
-                joined += self.check_prose(where, " ".join(
-                    p for ln, _t in run for p in parts_of[ln]), deny_skip=frozenset(old_terms),
-                    deny_text=(" ".join(p for ln, _t in run for p in deny_of[ln])
-                               if deny_of else None))
+                # one made across a public and a new part does. Each scan is
+                # joined on its own too: in the union, a part that only the
+                # other scan finds can stand between the end of one line and
+                # the start of the next, and break a phrase that spans them
+                deny_text = (" ".join(p for ln, _t in run for p in deny_of[ln])
+                             if deny_of else None)
+                for text in dict.fromkeys(" ".join(p for ln, _t in run for p in m[ln])
+                                          for m in (parts_of, *scans)):
+                    joined += self.check_prose(where, text, deny_skip=frozenset(old_terms),
+                                               deny_text=deny_text)
                 for h in joined:
                     if (h.kind, h.term) not in seen_run:
                         seen_run.add((h.kind, h.term))
@@ -541,14 +547,14 @@ class Guard:
         return out
 
     @staticmethod
-    def _whole_file_parts(base, path, lines, plain):
-        """The prose parts of the added lines, with the block state of the
+    def _whole_file_scans(base, path, lines, plain):
+        """The prose_scans maps of the added lines, with the block state of the
         whole new file: a changed line inside a string or comment that
         opened before the hunk is read as prose. The new file is read from
         the tree the diff is checked against. A file that cannot be read,
         is not plain UTF-8, or does not hold the added lines as the diff
         shows them: every added line is prose (closed)."""
-        all_prose = {ln: [t] for ln, t in lines}
+        all_prose = [{ln: [t] for ln, t in lines}]
         if not plain:
             return all_prose
         text = base.new_text(path)
@@ -561,8 +567,8 @@ class Guard:
             flines = [_LOCK_HASH.sub(" ", t) for t in flines]
         if any(ln < 1 or ln > len(flines) or flines[ln - 1] != t for ln, t in lines):
             return all_prose
-        full = prose_parts(path, list(enumerate(flines, 1)), known_start=True)
-        return {ln: full[ln] for ln, _t in lines}
+        full = prose_scans(path, list(enumerate(flines, 1)), known_start=True)
+        return [{ln: m[ln] for ln, _t in lines} for m in full]
 
 
 def deny_words(raw, off=frozenset()):
@@ -1072,8 +1078,32 @@ def prose_parts(path, lines, kind=None, known_start=False):
     lines). Until the run shows the first sign that opens or closes a block,
     that is not known: when the first sign may be a closing one, every line
     of the run up to it is prose. known_start: the lines are the whole
-    file from line 1, so no block is open at the start."""
+    file from line 1, so no block is open at the start.
+
+    Two block scans run, each on its own, and a part is prose when either
+    scan finds it (the union): the simple one (_simple_open_sign, signs
+    counted on the line) and the one that reads strings and comment tails
+    (_open_sign). Each scan misses shapes the other one catches, and a
+    fuller lexer only moves the misses. This is on purpose: a false hit
+    costs the owner a rewording, a miss is public."""
+    return union_parts(prose_scans(path, lines, kind, known_start))
+
+
+def prose_scans(path, lines, kind=None, known_start=False):
+    """The {line number: [prose parts]} map of each block scan (see
+    prose_parts). A text joined over several lines is made from each map
+    on its own: the parts of one map stand in the order of the file."""
     kind = kind or _kind(path)
+    return [_scan_parts(lines, kind, known_start, s) for s in (_simple_open_sign, _open_sign)]
+
+
+def union_parts(scans):
+    """One map with the parts of every map in `scans`, each part once a line."""
+    return {ln: list(dict.fromkeys(p for m in scans for p in m[ln])) for ln in scans[0]}
+
+
+def _scan_parts(lines, kind, known_start, open_sign):
+    """prose_parts with one block scan (`open_sign`)."""
     out = {}
     for run in _runs(lines):
         block = None               # the closing sign of an open block
@@ -1101,9 +1131,9 @@ def prose_parts(path, lines, kind=None, known_start=False):
                     out[pln] = [ptext]
                 parts.append(text)
             parts += _line_parts(kind, rest)
-            block = _opens_block(kind, rest)
+            block, at = open_sign(kind, rest)
             if block == "`":
-                parts.append(rest[rest.rfind("`") + 1:])
+                parts.append(rest[at:])
             if block is not None or _may_close(kind, rest):
                 known = True
             out[ln] = parts
@@ -1119,7 +1149,12 @@ _BARE_WORD = re.compile(r"\s*[A-Z][A-Z0-9_]*\s*")
 def _may_close(kind, text):
     """True when `text` holds a sign that can close a block opened before
     it: an odd number of backticks, a `*/` with no `/*` before it, an odd
-    number of triple quotes, a bare upper-case word (a heredoc's end)."""
+    number of triple quotes, a bare upper-case word (a heredoc's end).
+
+    It is asked only when the line may start inside a block, and inside a
+    block a comment sign is text of the block. So the signs in a comment
+    tail count here: a True too many makes more lines prose, never
+    fewer."""
     t = _QUOTED.sub('""', text)
     if kind == "c":
         j = t.find("*/")
@@ -1134,16 +1169,14 @@ def _may_close(kind, text):
     return False
 
 
-def _opens_block(kind, text):
-    """The closing sign when `text` opens a block that it does not close: a
-    string, or ("heredoc", WORD). Signs inside "..." or '...' do not count."""
-    if kind == "py":
-        t = text
-    else:
-        t = _QUOTED.sub('""', text)
+def _simple_open_sign(kind, text):
+    """The block scan of 39e5e56: signs counted on the line with "..." and
+    '...' literals taken out (for Python not even those). (closing sign,
+    index after the last opening backtick) or (None, -1)."""
+    t = text if kind == "py" else _QUOTED.sub('""', text)
     if kind == "hash":
         m = _HEREDOC.search(text)          # a quoted WORD is part of the sign
-        return ("heredoc", m.group(3)) if m else None
+        return (("heredoc", m.group(3)), m.end()) if m else (None, -1)
     signs = {"c": [("/*", "*/"), ("`", "`")], "sql": [("/*", "*/")],
              "py": [('"""', '"""'), ("'''", "'''")]}.get(kind, [])
     for open_, close in signs:
@@ -1152,10 +1185,68 @@ def _opens_block(kind, text):
             continue
         if open_ == close:
             if t.count(open_) % 2 == 1:
-                return close
+                return close, (text.rfind("`") + 1 if close == "`" else -1)
         elif t.find(close, i + len(open_)) < 0:
-            return close
-    return None
+            return close, -1
+    return None, -1
+
+
+def _opens_block(kind, text):
+    """The closing sign when `text` (a line that starts outside any block)
+    opens a block that it does not close: a string or a comment, or
+    ("heredoc", WORD)."""
+    return _open_sign(kind, text)[0]
+
+
+#: Per kind: the comment signs that end the code of a line, the one-line
+#: quotes, and the block signs (open, close). Python triple quotes come
+#: before its one-line quotes.
+_SCAN = {
+    "c": (("//",), ('"', "'"), (("/*", "*/"), ("`", "`"))),
+    "sql": (("--",), ("'", '"'), (("/*", "*/"),)),
+    "py": (("#",), ('"', "'"), (('"""', '"""'), ("'''", "'''"))),
+}
+
+
+def _open_sign(kind, text):
+    """(closing sign, index after the opening sign) of a block that `text`
+    opens and does not close, or (None, -1). The line is read from its
+    start, left to right, outside any block: a one-line string ("..." or
+    '...') and a block closed on the same line are skipped, and a comment
+    sign (`//`, `--`, `#`) outside them ends the code. So a sign in a
+    comment tail (`// press ` + "`" + ` to open`) or in a string (a quoted
+    triple quote, a URL in "http://...") opens nothing. A quote that is
+    not closed on the line is no string: the signs after it count."""
+    if kind == "hash":
+        m = _HEREDOC.search(text)          # a quoted WORD is part of the sign
+        return (("heredoc", m.group(3)), m.end()) if m else (None, -1)
+    if kind not in _SCAN:
+        return None, -1
+    comments, quotes, blocks = _SCAN[kind]
+    i, n = 0, len(text)
+    while i < n:
+        if any(text.startswith(c, i) for c in comments):
+            return None, -1
+        for open_, close in blocks:
+            if text.startswith(open_, i):
+                j = text.find(close, i + len(open_))
+                if j < 0:
+                    return close, i + len(open_)
+                i = j + len(close)
+                break
+        else:
+            ch = text[i]
+            if ch in quotes:
+                j = i + 1
+                while j < n and text[j] != ch:
+                    j += 2 if text[j] == "\\" else 1
+                # not closed on the line (a Rust lifetime 'a, a JS string
+                # that goes on with a backslash): no string, the signs after
+                # it count (a block opened too many is more prose)
+                i = j + 1 if j < n else i + 1
+            else:
+                i += 1
+    return None, -1
 
 
 def _strings(text):

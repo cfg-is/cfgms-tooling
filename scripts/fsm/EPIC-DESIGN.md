@@ -1547,10 +1547,12 @@ hold reason, not the body, goes into its output.
    shared review reserve), the image
    gate, and no unfinished FSM run on the item. A refusal or deferral here
    converts nothing.
-2. The lease `draft-<ITEM_ID>`, so that two hosts do not both convert.
-   Then a live `story-<ITEM_ID>` lease (a story dispatch has the item)
-   refuses `story_work_in_flight`; a lease state that cannot be read
-   refuses `story_lease_unknown`.
+2. The old lease names of the item (`draft-<ITEM_ID>`, `story-<ITEM_ID>`,
+   see "Leases and numbers") are read first. Then the lease
+   `draft-x<hash>`, so that two hosts do not both convert. Then a live
+   `story-x<hash>` lease (a story dispatch has the item) refuses
+   `story_work_in_flight`; a lease state that cannot be read refuses
+   `story_lease_unknown`.
 3. The item is read again (`project-queue.sh get-item`), and
    `owner_draft_start_check` decides. The same rules apply to a draft and
    to an item that already has issue `N`: an item that is not at `Ready`,
@@ -1629,6 +1631,120 @@ the token in any other mode. `run.json` holds `private: true` and
 start of its loop (a resumed run). A pair that does not agree refuses or
 fails the run (`private_key_mismatch`) before anything goes to GitHub.
 
+**The board is the registry of T.** The project has a text field
+`WorkKey`. A person adds it once (`gh project field-create <project number>
+--owner cfg-is --name WorkKey --data-type TEXT`); no script creates it.
+`project-queue.sh get-work-key`, `set-work-key` and `list-work-keys` read
+and write it; with no such field they exit 4 and write nothing. At PREPARE
+a private run refuses when the item's `WorkKey` is not its token
+(`private_work_key_mismatch`).
+
+**The start: `po-act.sh dispatch --private <ITEM_ID>`.** Nothing it prints
+holds the item's title or body. In this order:
+
+1. The reviewer side must review keyed slice pull requests: the start
+   refuses (`private_review_not_ready`) until `agent-dispatch.sh` has the
+   line `# cfgms-capability: keyed-slice-review`. The change that teaches
+   the reviewer adds it. The preflight reads the same line.
+2. The host gates of an owner start (canon and memory, capacity, image, an
+   unfinished run of the item).
+3. The item (`private_start.py check`): a project draft with no issue, the
+   marker, Ready, and no `## Protected Paths`. A fingerprint of status,
+   title and body is kept for step 6.
+4. The key. A `WorkKey` that is no token refuses (`work_key_invalid`). This
+   host's earlier runs of the item (`run.json`) must have used the same
+   token: a cleared field refuses (`work_key_cleared`), another token
+   refuses (`work_key_changed`); a person puts the old value back. An empty
+   field with no earlier run gets a new token: under the lease
+   `wkey-x<hash>` (one host at a time), the field is read again, a token
+   whose `N` no other item's key has is made (`private_start.py pick`),
+   written, and the mutex is released.
+5. `list-work-keys` again (`private_start.py verify`): the item must hold
+   T (`work_key_changed` when another writer changed it), and no other item
+   may have the same `N` (`work_key_collision`).
+6. The lease `w-<T>`. Under it the field and the item are read again: a
+   change refuses (`work_key_changed`, `item_changed`) and gives the lease
+   back.
+7. `supervisor.py run epic <N> --private-token <T> --item-id <ITEM_ID>`
+   with the lease handed to the run.
+
+Two starts at once: the mutex and then `w-<T>` let one through; the other
+is skipped. A crash after the mutex: the mutex expires (15 minutes). A
+crash after the field is written: the next start uses the written token. A
+crash after `w-<T>`: the lease expires, or the unfinished-run gate sees the
+run.
+
+**Leases and numbers.** A lease is a ref in the public repository.
+`pipeline-helper.sh lease-acquire` refuses a key with an item ID or with a
+standalone 9-digit number of the private range (`ACQUIRE_REFUSED`, exit 3);
+release, renew and status still take an old key. A `branch-<name>` key (a
+branch run) is not checked for the number. Only `po-act.sh dispatch
+--branch` makes it, and only for a branch it accepted: a branch that is on
+the remote already (public), or a new name with no number of the private
+range (`private_number_new_branch`); a failed remote read refuses
+(`remote_branch_unreadable`), all before the lease. It refuses every branch
+in the `feature/slice-` space (`keyed_slice_branch`), the slice branches of
+a private run; `dispatch-fix` and `resolve-conflict` refuse a pull request
+from such a branch the same way. So a branch run is never a private run.
+The leases of a start by
+item are `story-x<hash>` and `draft-x<hash>` (`workkey.py item-lease`: 16
+base32 characters of the SHA-256 of the item ID).
+
+Old names (`story-<ITEM_ID>`, `draft-<ITEM_ID>`) are still made by a host
+whose tooling copy is older, and are held by runs that started before the
+change. The rules:
+
+- Every start (and `claim`) that takes a hashed key first reads the status
+  of the old name. A read makes no ref. Held and not expired, by any host:
+  the start skips (`lease_held (old-form ... lease)`). Unreadable: the
+  start refuses (`lease_unreadable`, exit 3).
+- `dispatch resume` of a run whose `lease_key` has the old form: while this
+  host holds the old name, the run keeps it (renewed, and released at the
+  end). When it is free or expired, the resume takes the hashed name and
+  writes it to the run's `run.json` (`FSM_RESUME_NOTE:<run>:lease_key_hashed`;
+  the file time stays, so the run is not seen as new). Held by another host
+  or unreadable: refused.
+- Renew and release of an old name go on working. Only a new acquire is
+  refused.
+- Readers of lease names: `fsm_run_view` (a crashed run is `hold` when
+  either name is held elsewhere), `live_story_lease_item_ids` (both forms),
+  `release-story` (releases both), `fsm/epic.py` `story_work_in_flight`
+  (both). The other readers use `epic-<N>`, `pr-<N>`, `val-*` and `w-<T>`
+  keys, which did not change: `lease-list`, `lease-gc` (expiry only),
+  `audit_close.py`, `epic_audit.py`, the validator cleanup in
+  `agent-dispatch.sh`, `fsm/prvalidate.py`, `runindex.find_unfinished`
+  (by run key or item ID).
+- Not closed in code: a host with an older tooling copy does not read the
+  hashed name. The item status does not close this. `_claim_item` reads the
+  status and then writes it (two calls, no lock), so an older start that
+  reads Ready between them can still claim. And an older copy sees the new
+  host's live story as stalled (it finds no lease under the old name) for
+  the whole run, until the run's first pull request opens; its
+  `dispatch --recover` can then start a second run on the item. The
+  go-live rule closes it: update the tooling copy on every host before any
+  host starts work with the new copy, and never run `dispatch --recover`
+  from an old copy. The new copy reads both names in every start, also in
+  `dispatch --recover` (`po_act_dispatch.test.sh` T15b). An older copy that
+  has the private-draft guard never builds a private item (it holds it as
+  `private_security_draft`); a copy older than that guard must not run
+  beside this one.
+
+What stays public: `w-<T>` and the hashed keys (a hashed key
+shows the item only to someone who already knows the item ID), and the
+host name of the holder in the lease commit. `po-act.sh`,
+`pipeline-helper.sh` and `project-queue.sh` refuse an argument that is a
+number of the private range (`PRIVATE_RANGE_REFUSED`), and the
+supervisor's `GhCLI` refuses such a number as an issue or pull request
+(`PublicTextRefused`): a bare argument (`#` optional), a field `key=<N>`
+(`-F n=<N>`, `-f number=#<N>`), or `issues/`, `pulls/`, `pull/<N>` in an
+API path, also with `?...` or `#...` after it.
+
+**The preflight.** The title of a private draft, and of a draft whose body
+was not read, is replaced in every list of the output. `private_items`
+lists each private item by item ID, with its status and
+`po-act.sh dispatch --private <ITEM_ID>` when it is Ready and the reviewer
+side is there.
+
 **PREPARE.** A private run refuses: an item with no marker
 (`private_run_unmarked_item`), an item with an issue (`private_item_has_issue`),
 a `## Protected Paths` section (`private_protected_paths`), and a lease
@@ -1685,7 +1801,8 @@ are taken out first; the rest is checked. In the lock files, `go.mod` and
 `package.json` the deny check reads each line without its package names,
 URLs and versions (an owner cannot reword a package name); comments,
 descriptions and scripts stay checked, and the other checks read the full
-line. A file with a UTF-16 mark is
+line. So a package name, and the `name` of a `package.json`, is never
+checked for deny words, also when it is new: this is by design. A file with a UTF-16 mark is
 read as UTF-16, other text that is not UTF-8 as Latin-1, and a binary file
 by its path and its printable runs of 12 or more characters that hold a
 space. The diff is made with fixed options
@@ -1696,8 +1813,14 @@ full refuses with `diff_unreadable`: `rejected.md` names the file. A diff
 that cannot be made, or check data that cannot be read, at submit or at
 publish, is `guard_unavailable` (not the owner's words, so no free
 wording round). After a person repairs the check data, the same tree may
-be submitted again: a new round, not `no_change`. A hit at submit is a refused snapshot; a hit at publish
-is `public_text_refused` (REJECTED). Wording is not a wrong fix: the next
+be submitted again: a new round, not `no_change`. A hit at submit is a
+refused snapshot; a hit at publish is `public_text_refused` (REJECTED). In
+every run, public or private, the private-security-draft marker in the
+title, body, round comment or commit message refuses at publish before the
+branch is pushed (`public_text_refused`); `GhCLI` raises
+`PublicTextRefused` (no `RuntimeError`, so it is never retried as a
+network failure).
+Wording is not a wrong fix: the next
 submit after such a refusal uses no round, up to 5 times for each slice
 (`guard:<round>` in `free_bases`); after that a refusal takes a round. After
 such a refusal a submit of the same tree is a new round (new words), not
@@ -1721,10 +1844,9 @@ refuses when `CFGMS_AUTONOMOUS` is set: the supervisor runs on the host,
 started by `po-act.sh` from the orc session, where it is not set (only
 agent and validator containers set it).
 
-**Not built.** No start verb exists: the preflight, `dispatch` and `/orc`
-cannot start a private run, so only a person with the command line above
-can. The `WorkKey` board field, the token lease in the start path and the
-start verb come in a later change.
+**Not built.** The review of keyed slice pull requests in
+`agent-dispatch.sh` (until then the start refuses), and `/orc` reading
+`private_items`.
 
 ## 10. What is built, what is not
 

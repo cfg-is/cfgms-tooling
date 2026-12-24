@@ -88,6 +88,7 @@ import wake                          # noqa: E402
 import warm                          # noqa: E402
 import workflow_pins                 # noqa: E402
 import agent_session                 # noqa: E402
+import adapters                      # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
 import runindex                      # noqa: E402
@@ -740,11 +741,19 @@ class EpicSupervisor(sup.Supervisor):
         "unknown" (fail closed)."""
         item = self.params.get("item_id") or ""
         if item:
-            st, _ = self.github_gate("story lease", self.svc.helper.lease_status, f"story-{item}")
-            if st in ("held_by_me", "held_by_other"):
-                return f"story-{item} lease"
-            if st not in ("free", "expired"):
+            # The key every start makes now (workkey.item_lease_key: a lease
+            # is a public ref, so it never names the item), then the old
+            # form `story-<item>` that a start before that made.
+            try:
+                keys = [workkey.item_lease_key("story", item), f"story-{item}"]
+            except workkey.WorkKeyError:
                 return "unknown"
+            for key in keys:
+                st, _ = self.github_gate("story lease", self.svc.helper.lease_status, key)
+                if st in ("held_by_me", "held_by_other"):
+                    return f"{key} lease"
+                if st not in ("free", "expired"):
+                    return "unknown"
         for r in runindex.unfinished(runindex.list_runs(self.run.base)):
             if r.get("run_id") == self.run.run_id or r.get("mode") == "epic":
                 continue
@@ -929,6 +938,11 @@ class EpicSupervisor(sup.Supervisor):
             raise sup.Refused("private_run_unmarked_item")
         if self.private and item.get("issue_num") is not None:
             raise sup.Refused("private_item_has_issue")
+        if self.private and str((item.get("fields") or {}).get("WorkKey") or "").strip() != self.token:
+            # The board's WorkKey is the registry of the token (po-act.sh
+            # dispatch --private): a person who changed or cleared it stops
+            # the run before anything is public.
+            raise sup.Refused("private_work_key_mismatch")
         # An open dependency: the owner would build on code that is not on
         # develop yet. The preflight holds such an issue too; its list can be
         # stale, so the same check runs here (EPIC-DESIGN.md §9).
@@ -1477,8 +1491,8 @@ class EpicSupervisor(sup.Supervisor):
         self.wtext(f"slice-{n}-r{rnd}-claim.md", public_claim(req.claim))
         if not self.rtext(f"slice-{n}-subject.txt") or not self.heads.get(n):
             # The PR title: the subject of the round that opens the pull
-            # request. A round refused before its publish (a public-text hit
-            # in its subject) must not fix the title.
+            # request. A round refused before its publish (a marker or a
+            # public-text hit in its subject) must not fix the title.
             self.wtext(f"slice-{n}-subject.txt", req.subject)
         self.stake(n, "ok", info={"tree": snap.tree, "files": len(snap.entries)})
         self.answer(req, True, round_no=rnd, files=len(snap.entries), commit=commit,
@@ -2162,6 +2176,19 @@ class EpicSupervisor(sup.Supervisor):
                                 [f"- {f.describe()}" for f in findings])
             self.stake(n, "secret_detected", info={"secrets": [f.to_dict() for f in findings]})
             return
+        try:
+            marked = adapters.GhCLI.private_marker_in([title, body, round_body, message])
+        except adapters.PublicTextRefused:
+            marked = True
+        if marked:
+            # Before the push: the marker in a text that would go to GitHub
+            # (GhCLI refuses it too, but only after the branch is pushed).
+            self.write_rejected(n, "Public text refused before publish", [
+                "- the pull request title, body, round comment or commit message has the "
+                "private-security-draft marker", "",
+                "Nothing was published. Submit the slice again without the marker."])
+            self.stake(n, "public_text_refused", info={"kinds": ["marker"]})
+            return
         if private:
             try:
                 hits = self.guard_now().check_texts({
@@ -2211,6 +2238,13 @@ class EpicSupervisor(sup.Supervisor):
             pub.status(sha)
         except sup.Interrupted:
             raise
+        except adapters.PublicTextRefused as exc:
+            # Never tried again: the same texts would be refused again.
+            self.run.append("note", publish_refused=str(exc)[:300], slice=n)
+            self.write_rejected(n, "Public text refused before publish", [
+                f"- {exc}", "", "Submit the slice again with other text."])
+            self.stake(n, "public_text_refused", info={"kinds": ["gh_refused"]})
+            return
         except (publish.PublishError, gitops.GitError, RuntimeError, subprocess.TimeoutExpired) as exc:
             self.run.append("note", publish_error=str(exc)[:500], slice=n)
             step = getattr(exc, "step", "network")

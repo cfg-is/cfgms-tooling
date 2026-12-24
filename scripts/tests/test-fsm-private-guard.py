@@ -939,6 +939,109 @@ class TestRoundThree(unittest.TestCase):
                 self.assertEqual(g.check_prose("x", "stop a goroutine leak"), [])
 
 
+class TestBlockSignsOutsideCode(unittest.TestCase):
+    """The fourth review of #245: a block sign in a comment tail or in a
+    one-line string opens no block."""
+
+    def setUp(self):
+        self.g, _ = guard()
+        self.r = GitRepo()
+        self.addCleanup(self.r.cleanup)
+
+    def found(self, path, old, new):
+        self.r.write(path, old)
+        b = self.r.commit()
+        self.r.write(path, new)
+        t = self.r.commit()
+        base = PG.BaseFiles(lambda *a: self.r.git(*a, check=False), b, t)
+        return sorted({(h.kind, h.term) for h in self.g.check_diff(self.r.diff(b, t), base=base)})
+
+    FX = "".join(f"line {i}: plain\n" for i in range(20))
+
+    def check(self, path, head, tail, words="the attacker reads it"):
+        old = head + self.FX + tail
+        hits = self.found(path, old, old.replace("line 10: plain", "line 10: " + words))
+        self.assertIn(("deny_word", "attacker"), hits)
+
+    def test_a_backtick_in_a_line_comment_opens_no_raw_string(self):
+        self.check("pkg/x/a_test.go", "package x\n\n// press ` to open the console\nconst f = `\n", "`\n")
+
+    def test_a_triple_quote_in_a_python_string_opens_no_docstring(self):
+        self.check("scripts/x.py", "Q = '\"\"\"'\n\n\ndef f():\n    \"\"\"\n", '    """\n')
+        self.check("scripts/y.py", "X = 1  # a \"\"\" in a comment\n\n\ndef f():\n    \"\"\"\n",
+                   '    """\n')
+
+    def test_a_url_in_a_string_is_no_comment(self):
+        # the `//` of a URL in a string does not end the code: the raw
+        # string after it opens
+        self.check("pkg/x/b_test.go", 'package x\n\nvar u = "http://a/" + `\n', "`\n")
+
+    def test_a_quote_that_is_not_closed_is_no_string(self):
+        # a Rust lifetime: the block comment after it opens
+        self.check("src/lib.rs", "fn f<'a>() { /* start\n", "*/ }\n")
+
+    def test_code_stays_code_when_both_scans_agree(self):
+        # a comment with no block sign: both scans read the next line as code
+        old = "package x\n\n// press enter to open\nvar a = 1\n"
+        self.assertEqual(self.found("pkg/x/c.go", old, old.replace("var a = 1", "var attackerCount = 1")),
+                         [])
+        # an odd backtick in a comment: the simple scan opens a raw string,
+        # so the next line is prose (a false hit, by design: the union)
+        old = "package x\n\n// press ` to open\nvar a = 1\n"
+        self.assertIn(("deny_word", "attacker"),
+                      self.found("pkg/x/d.go", old, old.replace("var a = 1", "var attackerCount = 1")))
+
+
+class TestUnionOfScans(TestBlockSignsOutsideCode):
+    """Two block scans, and a part is prose when either one finds it: no
+    text that either scan catches is missed."""
+
+    BT = "`"
+
+    def test_shapes_only_the_simple_scan_catches(self):
+        bt = self.BT
+        self.check("web/src/a.ts", "const t = p.replace(/\\//g, '-') + " + bt + "\n", bt + ";\n")
+        self.check("web/src/b.ts", "const t = /^https?:\\/\\//.test(u) ? " + bt + "\n", bt + " : '';\n")
+        self.check("web/src/f.ts", "const t = " + bt + "a ${'" + bt + "'} b\n", bt + ";\n")
+        self.check("scripts/d.py", 'X = f"{d["#"]}" + """\n', '"""\n')
+
+    def test_shapes_only_the_string_scan_catches(self):
+        self.check("pkg/x/a_test.go", "package x\n\n// press ` to open the console\nconst f = `\n", "`\n")
+        self.check("scripts/x.py", "Q = '\"\"\"'\n\n\ndef f():\n    \"\"\"\n", '    """\n')
+
+    FIXTURES = {
+        "web/src/a.ts": "const t = p.replace(/\\//g, '-') + `\nline\n`;\nvar a = 1\n",
+        "web/src/f.ts": "const t = `a ${'`'} b\nline\n`;\n// a ` here\nvar b = 2\n",
+        "scripts/d.py": 'X = f"{d["#"]}" + """\nline\n"""\nQ = \'"""\'\ndef f():\n    """doc\n    """\n',
+        "pkg/x/a.go": "package x\n\n// press ` to open\nconst f = `\nline\n`\nvar u = \"http://a\" + `\nx\n`\n",
+        "db/a.sql": "SELECT '--' AS x; /*\nline\n*/\n-- /* no\nSELECT 1;\n",
+        "scripts/a.sh": "cat <<'EOF'\nline\nEOF\necho ok # `\n",
+    }
+
+    def test_the_union_holds_the_parts_of_each_scan(self):
+        for path, text in self.FIXTURES.items():
+            lines = list(enumerate(text.split("\n"), 1))
+            kind = PG._kind(path)
+            union = PG.prose_parts(path, lines, known_start=True)
+            for scan in (PG._simple_open_sign, PG._open_sign):
+                one = PG._scan_parts(lines, kind, True, scan)
+                for ln, parts in one.items():
+                    for p in parts:
+                        with self.subTest(path=path, scan=scan.__name__, line=ln):
+                            self.assertIn(p, union[ln])
+
+    def test_a_phrase_over_two_lines_is_found_in_the_parts_of_one_scan(self):
+        # line B holds "x", a code string for the scan that sees no block:
+        # that part must not break the title run over the two lines
+        for path, head, tail in [
+                ("pkg/x/a_test.go", "package x\n\n// press ` to open\nconst f = `\n", "`\n"),
+                ("web/src/a.ts", "const t = p.replace(/\\//g, '-') + `\n", "`;\n")]:
+            with self.subTest(path=path):
+                old = head + self.FX + 'line A\nline B "x"\n' + self.FX + tail
+                new = old.replace('line A\nline B "x"', 'the revocation entries\nvanish when "x"')
+                self.assertIn("title_copy", {k for k, _t in self.found(path, old, new)})
+
+
 class TestDiffHiddenText(unittest.TestCase):
     """A term of the private body ("replay window") placed where a looser
     reader of the diff would not look. Each case must be found."""

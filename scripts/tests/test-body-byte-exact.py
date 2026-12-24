@@ -12,7 +12,7 @@ to the file bytes.
 
 Verbs: file-fix, create-fix-issue, create-story, create-story --defer then
 materialize-issue, create-epic, create-tooling-issue, create-community-issue,
-comment, edit-body.
+comment, edit-body, append-section.
 
 No network: a stand-in `gh` on PATH keeps drafts, issues and comments in a
 JSON state file and logs every body it is sent: the `--body-file` bytes for
@@ -253,6 +253,21 @@ class BodyByteExact(unittest.TestCase):
         self.run_helper("edit-body", "7", self.body_file, "2026-12-01T00:00:00Z")
         self.assert_sent("issue-edit")
         self.assert_issue_body(7)
+
+    def test_append_section(self):
+        # The content goes to awk through ENVIRON: `awk -v` would read its
+        # backslash escapes, so the text sent would not be the file that the
+        # private-security-draft check read.
+        old = b"## Goal\nold goal C:\\dir \\u001b\n## Notes\nend\n"
+        st = self.st()
+        st["issues"]["7"] = {"body": base64.b64encode(old).decode(), "repo": "cfg-is/cfgms",
+                             "updatedAt": "2026-12-01T00:00:00Z"}
+        with open(self.state, "w") as f:
+            json.dump(st, f)
+        self.run_helper("append-section", "7", "Notes", self.body_file)
+        want = b"## Goal\nold goal C:\\dir \\u001b\n## Notes\n\n" + BODY.rstrip(b"\n") + b"\nend\n"
+        got = base64.b64decode(self.st()["issues"]["7"]["body"])
+        self.assertEqual(got, want, "append-section changed the bytes")
 
 
 if __name__ == "__main__":

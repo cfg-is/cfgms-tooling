@@ -10,6 +10,17 @@
 #   dispatch <STORY_NUM>            Fresh story: gates (image, capacity, Dependencies, unfinished run) +
 #                                   lease + claim (Ready->In Progress) + FSM supervisor run (DESIGN.md §11)
 #   dispatch --branch <BRANCH> [--issue N]   Branch-mode FSM run
+#   dispatch --private <ITEM_ID>    Owner run for a Ready private item (a draft with the
+#                                   private-security-draft marker; never converted to an issue).
+#                                   Keyed by the item's WorkKey field (made under a hashed item
+#                                   lease when empty, written and read back), lease w-<T>,
+#                                   supervisor `run epic <N> --private-token <T>`. Refused
+#                                   (DISPATCH_REFUSED:private-<ITEM_ID>:<reason>, exit 3):
+#                                   private_review_not_ready, not_a_private_item, not_ready,
+#                                   private_item_has_issue, private_protected_paths,
+#                                   work_key_field_missing, work_key_invalid, work_key_changed,
+#                                   work_key_cleared, work_key_collision, item_changed, ...
+#                                   No output names the item's title or body.
 #   dispatch --epic <N> [--item-id ID] [--person-start | --audit-fix RUN_ID --audit-base SHA
 #                   [--diagnosis-file PATH --change-file PATH] | --retry flake|diagnosed
 #                   (--diagnosis TEXT | --diagnosis-file PATH) [--change TEXT | --change-file PATH]
@@ -888,6 +899,8 @@ PYEOF
 #   Try to claim <key>. On success (ACQUIRED/RECLAIMED) records it in LEASE_HELD
 #   and returns 0. On contention (HELD) or error, prints a DISPATCH_SKIPPED line
 #   tagged <skip_label> and returns 1 — the caller should exit 0 (clean skip).
+#   A key that lease-acquire refuses (ACQUIRE_REFUSED: an item ID or a number
+#   of the private range in it) prints DISPATCH_REFUSED and exits 3.
 LEASE_HELD=""
 _acquire_lease() {
   local key="$1" ttl="$2" label="$3" out
@@ -895,6 +908,11 @@ _acquire_lease() {
   case "$out" in
     ACQUIRED:*|RECLAIMED:*) LEASE_HELD="$key"; _cycle_append_lease "acquire" "$key" "$out"; return 0 ;;
     HELD:*)  echo "DISPATCH_SKIPPED:${label}:lease_held (${out})"; _cycle_append_lease "acquire" "$key" "$out"; return 1 ;;
+    ACQUIRE_REFUSED:*)
+      # The key names an item or a number of the private range (a run made
+      # before item leases were hashed). Not a skip: nothing takes it later.
+      echo "DISPATCH_REFUSED:${label}:lease_key_refused (${out#ACQUIRE_REFUSED:}: a lease never names an item; start the work again)"
+      _cycle_append_lease "acquire" "$key" "refused"; exit 3 ;;
     *)       echo "DISPATCH_SKIPPED:${label}:lease_error (${out:-no output})"; _cycle_append_lease "acquire" "$key" "${out:-error}"; return 1 ;;
   esac
 }
@@ -1144,6 +1162,76 @@ FSM_RUNINDEX="${FSM_DIR}/runindex.py"
 FSM_RETRY="${FSM_DIR}/retry_rule.py"
 FSM_WAKE="${FSM_DIR}/wake.py"
 FSM_STOP="${FSM_DIR}/stop_request.py"
+WORKKEY_PY="${FSM_DIR}/workkey.py"
+PRIVATE_START="$(cd "$(dirname "$0")" && pwd)/private_start.py"
+
+# _item_lease <prefix> <item_id> — the lease key of a start keyed by a project
+# item: `<prefix>-x<hash of the item ID>` (fsm/workkey.py item_lease_key). A
+# lease is a ref in the public repository, so it never holds the item ID;
+# pipeline-helper.sh lease-acquire refuses one that does. Returns 1 when the
+# key cannot be made (the caller refuses).
+_item_lease() {
+  local key
+  key=$(python3 "$WORKKEY_PY" item-lease "$1" "$2" 2>/dev/null) || return 1
+  [[ "$key" =~ ^[a-z][a-z0-9]*-x[a-z2-7]{16}$ ]] || return 1
+  printf '%s\n' "$key"
+}
+
+# _legacy_lease_gate <prefix> <item_id> <label> <skip_token> <refuse_token>
+#   Read before a start takes the hashed key of the work: the status of the
+#   same lease under its old name (`<prefix>-<ITEM_ID>`, made before item
+#   leases were hashed, and still made by a host that runs an older tooling
+#   copy). A read makes no ref. Returns 0 when it is free or expired; held
+#   and not expired (by any host): prints `<skip_token>:<label>:lease_held
+#   (old-form lease)` and returns 1; unreadable: prints
+#   `<refuse_token>:<label>:lease_unreadable (old-form lease)` and returns 3.
+_legacy_lease_gate() {
+  case "$(_lease_holder_state "${1}-${2}")" in
+    free|expired) return 0 ;;
+    me|other) echo "${4}:${3}:lease_held (old-form ${1} lease)"; return 1 ;;
+    *) echo "${5}:${3}:lease_unreadable (old-form ${1} lease)"; return 3 ;;
+  esac
+}
+
+# _private_review_ready — 0 when agent-dispatch.sh reviews keyed slice pull
+# requests (`feature/slice-<T>-<n>`): the reviewer side of a private run.
+# Until it does, `dispatch --private` refuses, so no private run opens pull
+# requests that no reviewer takes. The reviewer change adds the line.
+_private_review_ready() {
+  grep -qxF '# cfgms-capability: keyed-slice-review' "$DISPATCH" 2>/dev/null
+}
+
+# _private_item_check <item_id> — one line of private_start.py check
+# (ok:<fingerprint> or refuse:<reason>); never the item's text.
+_private_item_check() {
+  local out
+  out=$(bash "$PROJECT_QUEUE" get-item "$1" 2>/dev/null | python3 "$PRIVATE_START" check 2>/dev/null) || true
+  out="${out%%$'\n'*}"
+  case "$out" in
+    ok:*|refuse:*) printf '%s\n' "$out" ;;
+    *) echo "refuse:item_unreadable" ;;
+  esac
+}
+
+# _private_work_key <item_id> — the item's WorkKey: prints the token or an
+# empty line (rc 0), or the reason it cannot be used (rc 1).
+_private_work_key() {
+  local out rc=0
+  out=$(bash "$PROJECT_QUEUE" get-work-key "$1" 2>/dev/null) || rc=$?
+  case "$rc" in
+    0) ;;
+    4) echo "work_key_field_missing (the project has no WorkKey text field: a person adds it once, EPIC-DESIGN.md §9a)"; return 1 ;;
+    *) echo "work_key_unreadable"; return 1 ;;
+  esac
+  out="${out##*$'\n'}"
+  [[ "$out" == WORKKEY:* ]] || { echo "work_key_unreadable"; return 1; }
+  out="${out#WORKKEY:}"
+  if [[ -n "$out" && ! "$out" =~ ^[a-z2-7]{8}$ ]]; then
+    echo "work_key_invalid (the WorkKey field holds no public token: a person corrects or clears it)"
+    return 1
+  fi
+  printf '%s\n' "$out"
+}
 # A run id (state.py _RUN_ID_RE): dispatch resume and wake.
 FSM_RUN_ID_RE='^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$'
 FSM_RUNS_BASE="${CFGMS_FSM_RUNS_DIR:-${HOME}/.cache/cfgms-fsm-runs}"
@@ -1448,6 +1536,60 @@ _pr_is_slice() {
   [[ "$(resolve_pr_story_or_item "$branch" "")" == SLICE:* ]]
 }
 
+# _keyed_slice_branch <branch> — 0 for a branch in the feature/slice- space
+#   (any case, anywhere in the name): the slice branches of a private run
+#   (`feature/slice-<T>-<n>`, fsm/workkey.py slice_branch) and any other name
+#   there. A public epic's slices are `feature/epic-<N>-slice-<n>`. A private
+#   item's branch never goes through a plain branch, fix or conflict run.
+_keyed_slice_branch() {
+  [[ "${1,,}" == *feature/slice-* ]]
+}
+
+# _pr_head_gate <pr> <prefix> — reads the head commit and the head branch of
+#   the PR in one call and sets head_sha. Prints a refusal and returns 1:
+#   <prefix>:<pr>:head_unknown when the read fails or the head is no commit
+#   (Issue #5401); <prefix>:<pr>:head_branch_unknown when the branch is not
+#   in the answer; <prefix>:<pr>:keyed_slice_branch for a branch of the
+#   feature/slice- space (_keyed_slice_branch).
+_pr_head_gate() {
+  local out branch
+  head_sha=""
+  out=$(gh pr view "$1" --repo "$REPO" --json headRefOid,headRefName \
+    --jq '.headRefOid + "\t" + .headRefName' 2>/dev/null) || out=""
+  IFS=$'\t' read -r head_sha branch <<< "$out" || true
+  if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "${2}:${1}:head_unknown"
+    return 1
+  fi
+  if [[ -z "$branch" ]]; then
+    echo "${2}:${1}:head_branch_unknown"
+    return 1
+  fi
+  if _keyed_slice_branch "$branch"; then
+    echo "${2}:${1}:keyed_slice_branch"
+    return 1
+  fi
+  return 0
+}
+
+# _remote_branch_state <branch> — present, absent or unreadable: whether
+#   refs/heads/<branch> is on the remote the run fetches from
+#   (CFGMS_FSM_REMOTE_URL, as fsm/publish.py remote_url; default the public
+#   repository).
+_remote_branch_state() {
+  local url="${CFGMS_FSM_REMOTE_URL:-https://github.com/${REPO}.git}" out rc=0
+  out=$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code --heads "$url" "refs/heads/$1" 2>/dev/null) || rc=$?
+  if [[ "$rc" == 2 ]]; then
+    echo absent
+  elif [[ "$rc" != 0 ]]; then
+    echo unreadable
+  elif awk -v r="refs/heads/$1" '$2 == r { f = 1 } END { exit !f }' <<< "$out"; then
+    echo present
+  else
+    echo absent
+  fi
+}
+
 # _item_for_issue <issue>  — the project item of an issue (project-queue.sh
 #   item-for-issue), or returns 1.
 _item_for_issue() {
@@ -1587,6 +1729,24 @@ print(json.load(open(sys.argv[1])).get('memory_dir') or '')" "${FSM_RUNS_BASE}/$
     fi
     AGENT_TOKEN_VALUE=""
   fi
+  # A run made before item leases were hashed holds `story-<ITEM_ID>` or
+  # `draft-<ITEM_ID>`. While this host still holds that lease, the run keeps
+  # it (renewed below: renew and release take an old name). When it is free
+  # or expired, the run goes on under the hashed name of the same work, and
+  # run.json gets that name. Held by another host, or unreadable: refused.
+  local old_key="" old_prefix old_item new_key
+  if [[ "$lease_key" =~ ^(story|draft)-(PVTI_[A-Za-z0-9_-]+)$ ]]; then
+    old_key="$lease_key"; old_prefix="${BASH_REMATCH[1]}"; old_item="${BASH_REMATCH[2]}"
+    case "$(_lease_holder_state "$old_key")" in
+      me) old_key="" ;;
+      free|expired)
+        new_key=$(_item_lease "$old_prefix" "$old_item") || {
+          echo "FSM_RESUME_REFUSED:${run_id}:lease_key_unavailable"; return 3; }
+        lease_key="$new_key" ;;
+      other) echo "FSM_RESUME_REFUSED:${run_id}:lease_other (old-form lease)"; return 3 ;;
+      *) echo "FSM_RESUME_REFUSED:${run_id}:lease_error (old-form lease)"; return 3 ;;
+    esac
+  fi
   if [[ -n "$lease_key" ]]; then
     holder=$(_lease_holder_state "$lease_key")
     ttl="$LEASE_TTL_PR"
@@ -1608,6 +1768,23 @@ print(json.load(open(sys.argv[1])).get('memory_dir') or '')" "${FSM_RUNS_BASE}/$
         ;;
       *) echo "FSM_RESUME_REFUSED:${run_id}:lease_${holder}"; return 3 ;;
     esac
+  fi
+  if [[ -n "$old_key" ]]; then
+    # run.json's file time is the run's start time (fsm/runindex.py): kept,
+    # so that the run is not seen as a new run that starts.
+    if ! python3 -c "import os, sys
+sys.path.insert(0, sys.argv[1])
+import state
+run = state.RunDir(sys.argv[2], base=sys.argv[3])
+st = os.stat(run.p('run.json'))
+run.update_params({'lease_key': sys.argv[4]})
+os.utime(run.p('run.json'), ns=(st.st_atime_ns, st.st_mtime_ns))" \
+        "$FSM_DIR" "$run_id" "$FSM_RUNS_BASE" "$lease_key" 2>/dev/null; then
+      [[ -n "$acquired" ]] && _release_lease "$acquired"
+      echo "FSM_RESUME_REFUSED:${run_id}:lease_key_not_recorded"
+      return 3
+    fi
+    echo "FSM_RESUME_NOTE:${run_id}:lease_key_hashed (${old_key%%-*} lease of the old form, now ${lease_key})"
   fi
   mkdir -p "${FSM_RUNS_BASE}/launch-logs"
   FSM_LAST_LOG="${FSM_RUNS_BASE}/launch-logs/resume-${run_id}-$(date -u +%Y%m%dT%H%M%SZ).log"
@@ -1668,6 +1845,14 @@ _tss_reexec() {
   exec sg tss -c "$line"
 }
 
+# The private key range (lib/private-range.sh): an argument that is a number
+# of that range is never an issue or a PR, whatever the verb. A private item
+# starts with `dispatch --private <ITEM_ID>`. Fail closed if it cannot load.
+# shellcheck source=lib/private-range.sh
+source "$(cd "$(dirname "$0")" && pwd)/lib/private-range.sh" \
+  || { echo "ERROR: lib/private-range.sh could not load (fail closed)"; exit 3; }
+private_range_args_refuse "${1:-}" "$@" || exit 3
+
 cmd="${1:-}"
 _tss_reexec "$@"
 shift || true
@@ -1712,6 +1897,8 @@ case "$cmd" in
       draft_item="${2:?--draft needs a project item id}"
       [[ "$draft_item" =~ ^PVTI_[A-Za-z0-9_-]+$ ]] || { echo "ERROR: --draft must be a project item id (PVTI_...)"; exit 2; }
       draft_label="draft-${draft_item}"
+      draft_lease=$(_item_lease draft "$draft_item") || { echo "DISPATCH_REFUSED:${draft_label}:lease_key_unavailable"; exit 3; }
+      draft_story_lease=$(_item_lease story "$draft_item") || { echo "DISPATCH_REFUSED:${draft_label}:lease_key_unavailable"; exit 3; }
       draft_canon="$(_host_clone_dir canon)"
       draft_memory="$(_host_clone_dir memory)"
       if [[ ! -d "$draft_canon" || ! -d "$draft_memory" ]]; then
@@ -1726,19 +1913,23 @@ case "$cmd" in
       _fsm_image_gate "$draft_label" DISPATCH_REFUSED || exit 3
       gate_rc=0; _fsm_unfinished_gate "$draft_label" DISPATCH_SKIPPED DISPATCH_REFUSED --item-id "$draft_item" || gate_rc=$?
       [[ "$gate_rc" == 0 ]] || exit "$(( gate_rc == 3 ? 3 : 0 ))"
-      # Two hosts must not both convert: the lease first, then the read.
-      _acquire_lease "$draft_label" "$LEASE_TTL_STORY" "$draft_label" || exit 0
-      # A story dispatch holds `story-<item>` while it converts and builds
-      # the item: never beside it (the preflight leaves such an item to the
-      # story flow; this is the same check at the start).
-      case "$(_lease_holder_state "story-${draft_item}")" in
+      # The old names first (a host with an older tooling copy), then the
+      # lease: two hosts must not both convert. A story dispatch holds the
+      # item's story lease while it converts and builds the item: never
+      # beside it (the preflight leaves such an item to the story flow).
+      lg=0; _legacy_lease_gate draft "$draft_item" "$draft_label" DISPATCH_SKIPPED DISPATCH_REFUSED || lg=$?
+      [[ "$lg" == 0 ]] || exit "$(( lg == 3 ? 3 : 0 ))"
+      lg=0; _legacy_lease_gate story "$draft_item" "$draft_label" DISPATCH_REFUSED DISPATCH_REFUSED || lg=$?
+      [[ "$lg" == 0 ]] || exit 3
+      _acquire_lease "$draft_lease" "$LEASE_TTL_STORY" "$draft_label" || exit 0
+      case "$(_lease_holder_state "$draft_story_lease")" in
         free|expired) ;;
         me|other)
-          _release_lease "$draft_label"
-          echo "DISPATCH_REFUSED:${draft_label}:story_work_in_flight (story-${draft_item} lease)"
+          _release_lease "$draft_lease"
+          echo "DISPATCH_REFUSED:${draft_label}:story_work_in_flight (story lease)"
           exit 3 ;;
         *)
-          _release_lease "$draft_label"
+          _release_lease "$draft_lease"
           echo "DISPATCH_REFUSED:${draft_label}:story_lease_unknown"
           exit 3 ;;
       esac
@@ -1755,38 +1946,144 @@ case "$cmd" in
           # board has no compare-and-swap); EPIC-DESIGN.md §9 names it.
           draft_recheck=$(_draft_decide "$draft_item" recheck)
           if [[ "$draft_recheck" != "$draft_decision" ]]; then
-            _release_lease "$draft_label"
+            _release_lease "$draft_lease"
             echo "DISPATCH_REFUSED:${draft_label}:draft_changed"
             exit 3
           fi
           # No epic argument: a draft with a parent epic was refused above.
           if ! mat=$(bash "$PIPELINE_HELPER" materialize-issue "$draft_item" 2>&1); then
             echo "ERROR: materialize-issue failed for ${draft_item}: ${mat}" >&2
-            _release_lease "$draft_label"
+            _release_lease "$draft_lease"
             echo "DISPATCH_REFUSED:${draft_label}:materialize_failed"
             exit 1
           fi
           draft_issue=$(grep -oE 'MATERIALIZED:[^:]+:#[0-9]+' <<< "$mat" | grep -oE '[0-9]+$' | head -1 || true)
           if [[ -z "$draft_issue" ]]; then
             echo "ERROR: materialize-issue returned no issue number: ${mat}" >&2
-            _release_lease "$draft_label"
+            _release_lease "$draft_lease"
             echo "DISPATCH_REFUSED:${draft_label}:materialize_failed"
             exit 1
           fi
           echo "MATERIALIZED_AT_START:${draft_item}:#${draft_issue}"
           ;;
         *)
-          _release_lease "$draft_label"
+          _release_lease "$draft_lease"
           echo "DISPATCH_REFUSED:${draft_label}:${draft_decision#refuse:}"
           exit 3
           ;;
       esac
-      [[ "$draft_issue" =~ ^[1-9][0-9]*$ ]] || { _release_lease "$draft_label"; echo "DISPATCH_REFUSED:${draft_label}:item_unreadable"; exit 3; }
+      [[ "$draft_issue" =~ ^[1-9][0-9]*$ ]] || { _release_lease "$draft_lease"; echo "DISPATCH_REFUSED:${draft_label}:item_unreadable"; exit 3; }
       # The --epic path takes the epic-<N> lease; this one has done its work.
-      _release_lease "$draft_label"
+      _release_lease "$draft_lease"
       LEASE_HELD=""
       set -- --epic "$draft_issue" --item-id "$draft_item"
       arg="--epic"
+    fi
+
+    if [[ "$arg" == "--private" ]]; then
+      # An owner for a Ready PRIVATE item (EPIC-DESIGN.md §9a): a project
+      # draft with no issue whose body has the private-security-draft
+      # marker. It is never converted to an issue. Its run is keyed by the
+      # public token T in the item's WorkKey field (fsm/workkey.py): lease
+      # `w-<T>`, branches `feature/slice-<T>-<n>`, internal number N = the
+      # number of T. Nothing here prints the item's title or body.
+      #   1. the reviewer side must know keyed slices (_private_review_ready)
+      #   2. the host gates (canon, memory, capacity, image, unfinished run)
+      #   3. the item: a Ready draft with the marker and no Protected Paths
+      #   4. the key: WorkKey as it is, or a new T made under the item's
+      #      `wkey-x<hash>` lease (one writer at a time across hosts), written
+      #      and read back
+      #   5. the `w-<T>` lease, then the item and the key read again
+      #   6. the supervisor: `run epic <N> --private-token <T>`
+      priv_item="${2:?--private needs a project item id}"
+      [[ "$priv_item" =~ ^PVTI_[A-Za-z0-9_-]+$ ]] || { echo "ERROR: --private must be a project item id (PVTI_...)"; exit 2; }
+      [[ $# -eq 2 ]] || { echo "ERROR: dispatch --private <ITEM_ID> takes no other argument"; exit 2; }
+      priv_label="private-${priv_item}"
+      if ! _private_review_ready; then
+        echo "DISPATCH_REFUSED:${priv_label}:private_review_not_ready (the review of keyed slice pull requests is not in agent-dispatch.sh yet: a private run would open pull requests that no reviewer can take)"
+        exit 3
+      fi
+      priv_canon="$(_host_clone_dir canon)"
+      priv_memory="$(_host_clone_dir memory)"
+      if [[ ! -d "$priv_canon" || ! -d "$priv_memory" ]]; then
+        echo "DISPATCH_REFUSED:${priv_label}:no_canon_or_memory_dir (canon ${priv_canon}, memory ${priv_memory}: one is not a directory; set CFGMS_CANON_DIR and CFGMS_MEMORY_DIR to the host clones)"
+        exit 3
+      fi
+      _memory_git_gate "$priv_label" DISPATCH_REFUSED DISPATCH_NOTE "$priv_memory" || exit 3
+      if ! cap=$(_capacity_owner_ok); then
+        echo "DISPATCH_DEFERRED:${priv_label}:resources (${cap})"
+        exit 0
+      fi
+      _fsm_image_gate "$priv_label" DISPATCH_REFUSED || exit 3
+      gate_rc=0; _fsm_unfinished_gate "$priv_label" DISPATCH_SKIPPED DISPATCH_REFUSED --item-id "$priv_item" || gate_rc=$?
+      [[ "$gate_rc" == 0 ]] || exit "$(( gate_rc == 3 ? 3 : 0 ))"
+      priv_check=$(_private_item_check "$priv_item")
+      case "$priv_check" in
+        ok:*) ;;
+        *) echo "DISPATCH_REFUSED:${priv_label}:${priv_check#refuse:}"; exit 3 ;;
+      esac
+      priv_rc=0; priv_key=$(_private_work_key "$priv_item") || priv_rc=$?
+      if [[ "$priv_rc" != 0 ]]; then
+        echo "DISPATCH_REFUSED:${priv_label}:${priv_key}"
+        exit 3
+      fi
+      priv_runs=$(python3 "$PRIVATE_START" runs "$priv_item" "${priv_key:--}" 2>/dev/null || echo "refuse:run_index_unreadable")
+      [[ "$priv_runs" == ok ]] || { echo "DISPATCH_REFUSED:${priv_label}:${priv_runs#refuse:}"; exit 3; }
+      if [[ -z "$priv_key" ]]; then
+        # No key yet: one host at a time makes it. The mutex lease names the
+        # item only by a hash (an item ID is never a lease key).
+        priv_mutex=$(_item_lease wkey "$priv_item") || { echo "DISPATCH_REFUSED:${priv_label}:lease_key_unavailable"; exit 3; }
+        _acquire_lease "$priv_mutex" 900 "$priv_label" || exit 0
+        priv_rc=0; priv_key=$(_private_work_key "$priv_item") || priv_rc=$?
+        if [[ "$priv_rc" != 0 ]]; then
+          _release_lease "$priv_mutex"
+          echo "DISPATCH_REFUSED:${priv_label}:${priv_key}"
+          exit 3
+        fi
+        if [[ -z "$priv_key" ]]; then
+          priv_pick=$(bash "$PROJECT_QUEUE" list-work-keys 2>/dev/null | python3 "$PRIVATE_START" pick "$priv_item" 2>/dev/null || echo "refuse:work_keys_unreadable")
+          if [[ "$priv_pick" != token:* ]]; then
+            _release_lease "$priv_mutex"
+            echo "DISPATCH_REFUSED:${priv_label}:${priv_pick#refuse:}"
+            exit 3
+          fi
+          priv_key="${priv_pick#token:}"
+          if ! bash "$PROJECT_QUEUE" set-work-key "$priv_item" "$priv_key" >/dev/null 2>&1; then
+            _release_lease "$priv_mutex"
+            echo "DISPATCH_REFUSED:${priv_label}:work_key_write_failed"
+            exit 3
+          fi
+          echo "WORK_KEY_SET:${priv_item}:${priv_key}"
+        fi
+        _release_lease "$priv_mutex"
+      fi
+      # Another item with the same token or internal number refuses; so
+      # does a board where the item's key is not what was just read.
+      priv_verify=$(bash "$PROJECT_QUEUE" list-work-keys 2>/dev/null | python3 "$PRIVATE_START" verify "$priv_item" "$priv_key" 2>/dev/null || echo "refuse:work_keys_unreadable")
+      [[ "$priv_verify" == ok ]] || { echo "DISPATCH_REFUSED:${priv_label}:${priv_verify#refuse:}"; exit 3; }
+      priv_n=$(python3 "$WORKKEY_PY" number-of "$priv_key" 2>/dev/null) || { echo "DISPATCH_REFUSED:${priv_label}:work_key_invalid"; exit 3; }
+      priv_lease="w-${priv_key}"
+      _acquire_lease "$priv_lease" "$LEASE_TTL_STORY" "$priv_label" || exit 0
+      # Read both again under the lease: a person may have changed the key
+      # or the item since the first read.
+      priv_rc=0; priv_again=$(_private_work_key "$priv_item") || priv_rc=$?
+      if [[ "$priv_rc" != 0 || "$priv_again" != "$priv_key" ]]; then
+        _release_lease "$priv_lease"
+        echo "DISPATCH_REFUSED:${priv_label}:work_key_changed"
+        exit 3
+      fi
+      priv_check2=$(_private_item_check "$priv_item")
+      if [[ "$priv_check2" != "$priv_check" ]]; then
+        _release_lease "$priv_lease"
+        echo "DISPATCH_REFUSED:${priv_label}:item_changed"
+        exit 3
+      fi
+      trap '_release_lease "$priv_lease"' ERR
+      rc=0; _fsm_launch "$priv_label" epic "$priv_n" "$priv_lease" --item-id "$priv_item" \
+        --private-token "$priv_key" --canon-dir "$priv_canon" --memory-dir "$priv_memory" || rc=$?
+      trap - ERR
+      _fsm_outcome "$rc" "$priv_label" "DISPATCHED_PRIVATE:${priv_item}:${priv_key}" DISPATCH_REFUSED DISPATCH_DEFERRED \
+        "$priv_lease"
     fi
 
     # FSM run views under the already-permitted `dispatch` subcommand, so the
@@ -1812,6 +2109,28 @@ case "$cmd" in
           [[ "$branch_issue" =~ ^[0-9]+$ ]] || { echo "ERROR: --issue must be numeric"; exit 2; }
         fi
         sanitized=$(sanitize_branch "$branch")
+        # A private run's slice branches never go through the plain branch
+        # flow (the `branch-` lease key skips the private-number check).
+        if _keyed_slice_branch "$branch"; then
+          echo "DISPATCH_REFUSED:${branch}:keyed_slice_branch"
+          exit 3
+        fi
+        # The branch is on the remote (public already), or it is a new name
+        # (the run starts from develop and publishes it) with no number of
+        # the private range. A failed read refuses. Read before any lease.
+        case "$(_remote_branch_state "$branch")" in
+          present) ;;
+          absent)
+            if private_range_in_text "$branch"; then
+              echo "DISPATCH_REFUSED:${branch}:private_number_new_branch"
+              exit 3
+            fi
+            ;;
+          *)
+            echo "DISPATCH_REFUSED:${branch}:remote_branch_unreadable"
+            exit 3
+            ;;
+        esac
         # External-author gate (Issue #4343): an open PR from this branch must
         # be by a trusted author at its current head before any run reads it.
         branch_trust=$(_branch_author_gate "$branch")
@@ -2146,7 +2465,10 @@ except Exception: print('')" 2>/dev/null || echo "")
       _dup_pr_gate "$story" "$story" DISPATCH_REFUSED || exit 3
       # Acquire the story lease before any side effect so a second host's
       # out-of-phase cycle can't dispatch the same existing Ready issue.
-      _acquire_lease "story-${item_id}" "$LEASE_TTL_STORY" "${story}" || exit 0
+      story_lease=$(_item_lease story "$item_id") || { echo "DISPATCH_REFUSED:${story}:lease_key_unavailable"; exit 3; }
+      lg=0; _legacy_lease_gate story "$item_id" "$story" DISPATCH_SKIPPED DISPATCH_REFUSED || lg=$?
+      [[ "$lg" == 0 ]] || exit "$(( lg == 3 ? 3 : 0 ))"
+      _acquire_lease "$story_lease" "$LEASE_TTL_STORY" "${story}" || exit 0
     else
       # Issueless project draft → materialize it into a locked `internal` issue
       # now, then run the rest of dispatch first-class on feature/story-<N>.
@@ -2162,16 +2484,19 @@ except Exception: print('')" 2>/dev/null || echo "")
       # Acquire the story lease BEFORE materialize — materialize-issue mints a
       # fresh GitHub issue every call, so two racing hosts would otherwise create
       # two issues (+ two branches/runs/PRs) for the same draft.
-      _acquire_lease "story-${item_id}" "$LEASE_TTL_STORY" "${item_id}" || exit 0
+      story_lease=$(_item_lease story "$item_id") || { echo "DISPATCH_REFUSED:${item_id}:lease_key_unavailable"; exit 3; }
+      lg=0; _legacy_lease_gate story "$item_id" "$item_id" DISPATCH_SKIPPED DISPATCH_REFUSED || lg=$?
+      [[ "$lg" == 0 ]] || exit "$(( lg == 3 ? 3 : 0 ))"
+      _acquire_lease "$story_lease" "$LEASE_TTL_STORY" "${item_id}" || exit 0
       mat=$(bash "$PIPELINE_HELPER" materialize-issue "$item_id" "$(_item_parent_epic "$item_id")" 2>&1) || {
         echo "ERROR: materialize-issue failed for ${item_id}: ${mat}" >&2
-        _release_lease "story-${item_id}"
+        _release_lease "$story_lease"
         exit 1
       }
       story=$(echo "$mat" | grep -oE '#[0-9]+' | tr -d '#' | head -1)
       if [ -z "${story:-}" ]; then
         echo "ERROR: materialize-issue returned no issue number: ${mat}" >&2
-        _release_lease "story-${item_id}"
+        _release_lease "$story_lease"
         exit 1
       fi
       echo "MATERIALIZED_AT_DISPATCH:${item_id}:#${story}"
@@ -2186,7 +2511,7 @@ except Exception: print('')" 2>/dev/null || echo "")
     req_env=$(_requires_env "$item_id" "$issue_for_env")
     req_env="${req_env:-linux}"
     if ! _host_serves_env "$req_env"; then
-      _release_lease "story-${item_id}"
+      _release_lease "$story_lease"
       echo "DISPATCH_REFUSED:${first_arg}:requires ${req_env} env; host caps=${CFGMS_PO_HOST_CAPS:-linux}"
       exit 0
     fi
@@ -2195,7 +2520,7 @@ except Exception: print('')" 2>/dev/null || echo "")
     # interlock); this flips the dashboard status. On the rare CLAIM_LOST (status
     # changed by a human or a same-host overlap) release the lease and exit clean.
     if ! _claim_item "$item_id"; then
-      _release_lease "story-${item_id}"
+      _release_lease "$story_lease"
       exit 0
     fi
 
@@ -2203,15 +2528,15 @@ except Exception: print('')" 2>/dev/null || echo "")
     # any failure before the supervisor starts; from the handoff on, the run owns
     # the lease and _fsm_outcome maps its result (rolling the claim back when no
     # run is left working on the story).
-    trap 'rc=$?; bash "$PROJECT_QUEUE" update-field "$item_id" status "Ready" >/dev/null 2>&1 || true; bash "$PIPELINE_HELPER" lease-release "story-${item_id}" >/dev/null 2>&1 || true; echo "ROLLED_BACK:${item_id} -> Ready (dispatch failed before launch, rc=$rc)"; exit "$rc"' ERR
+    trap 'rc=$?; bash "$PROJECT_QUEUE" update-field "$item_id" status "Ready" >/dev/null 2>&1 || true; bash "$PIPELINE_HELPER" lease-release "$story_lease" >/dev/null 2>&1 || true; echo "ROLLED_BACK:${item_id} -> Ready (dispatch failed before launch, rc=$rc)"; exit "$rc"' ERR
     launch_args=(--item-id "$item_id")
     epic_num=$(_item_parent_epic "$item_id")
     [[ -n "$epic_num" ]] && launch_args+=(--epic "$epic_num")
-    rc=0; _fsm_launch "$first_arg" issue "$first_arg" "story-${item_id}" "${launch_args[@]}" || rc=$?
+    rc=0; _fsm_launch "$first_arg" issue "$first_arg" "$story_lease" "${launch_args[@]}" || rc=$?
     trap - ERR
     # Status is already In Progress from the claim in Phase 3.
     _fsm_outcome "$rc" "$first_arg" "DISPATCHED:${first_arg}" DISPATCH_REFUSED DISPATCH_DEFERRED \
-      "story-${item_id}" "$item_id"
+      "$story_lease" "$item_id"
     ;;
 
   claim)
@@ -2224,13 +2549,16 @@ except Exception: print('')" 2>/dev/null || echo "")
     item_id="${1:?item_id required}"
     # Acquire the cross-host lease first; report contention as CLAIM_LOST so §7's
     # drain loop treats it like any other lost claim.
-    acq=$(bash "$PIPELINE_HELPER" lease-acquire "story-${item_id}" "$LEASE_TTL_STORY" 2>/dev/null || true)
+    story_lease=$(_item_lease story "$item_id") || { echo "CLAIM_LOST:${item_id} (no lease key)"; exit 1; }
+    lg=0; _legacy_lease_gate story "$item_id" "$item_id" CLAIM_LOST CLAIM_LOST >/dev/null || lg=$?
+    [[ "$lg" == 0 ]] || { echo "CLAIM_LOST:${item_id} (lease held or unreadable: old-form story lease)"; exit 1; }
+    acq=$(bash "$PIPELINE_HELPER" lease-acquire "$story_lease" "$LEASE_TTL_STORY" 2>/dev/null || true)
     case "$acq" in
-      ACQUIRED:*|RECLAIMED:*) LEASE_HELD="story-${item_id}" ;;
+      ACQUIRED:*|RECLAIMED:*) LEASE_HELD="$story_lease" ;;
       *) echo "CLAIM_LOST:${item_id} (lease held: ${acq:-error})"; exit 1 ;;
     esac
     if ! _claim_item "$item_id"; then
-      _release_lease "story-${item_id}"
+      _release_lease "$story_lease"
       exit 1
     fi
     ;;
@@ -2239,8 +2567,11 @@ except Exception: print('')" 2>/dev/null || echo "")
     # Release a story lease held by a self-dispatch (§7) session — call after the
     # PR is up so another host can pick up review/fix. Idempotent.
     item_id="${1:?item_id required}"
+    story_lease=$(_item_lease story "$item_id") || { echo "ERROR: no lease key for ${item_id}"; exit 1; }
+    _release_lease "$story_lease"
+    # a lease of the old form, made before item leases were hashed
     _release_lease "story-${item_id}"
-    echo "RELEASED:story-${item_id}"
+    echo "RELEASED:${story_lease}"
     ;;
 
   dispatch-fix)
@@ -2253,11 +2584,9 @@ except Exception: print('')" 2>/dev/null || echo "")
     # External-author gate (Issue #1786): refuse before touching any PR content.
     # Read the head once and bind the trust check to it (Issue #5401). The
     # supervisor re-checks author trust and refuses if the head moved.
-    head_sha=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null || echo "")
-    if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "DISPATCH_FIX_REFUSED:${pr}:head_unknown"
-      exit 3
-    fi
+    # The same read gives the head branch: a private run's slice branch is
+    # refused (keyed_slice_branch).
+    _pr_head_gate "$pr" DISPATCH_FIX_REFUSED || exit 3
     if ! "$DISPATCH" check-pr-author "$pr" "$head_sha"; then
       echo "DISPATCH_FIX_REFUSED:${pr}:external_author"
       exit 3
@@ -2305,11 +2634,9 @@ except Exception: print('')" 2>/dev/null || echo "")
     # fetch or launch). Uses #1786's permission-level helper
     # (push/maintain/admin); the supervisor re-checks it at PREPARE.
     # Read the head once and bind the trust check to it (Issue #5401).
-    head_sha=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null || echo "")
-    if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "RESOLVE_CONFLICT_REFUSED:${pr}:head_unknown"
-      exit 3
-    fi
+    # The same read gives the head branch: a private run's slice branch is
+    # refused (keyed_slice_branch).
+    _pr_head_gate "$pr" RESOLVE_CONFLICT_REFUSED || exit 3
     if ! "$DISPATCH" check-pr-author "$pr" "$head_sha"; then
       echo "RESOLVE_CONFLICT_REFUSED:${pr}:external_author"
       exit 3

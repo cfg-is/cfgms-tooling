@@ -487,11 +487,14 @@ esac
 MOCK_EOF
 chmod +x "$MOCK"
 
-# gh stub: dispatch-fix reads the PR head once (Issue #5401). GH_HEAD overrides it.
+# gh stub: dispatch-fix reads the PR head once (Issue #5401): the commit and
+# the head branch in one call. GH_HEAD overrides the commit.
 GH_BIN="$TMP/ghbin"; mkdir -p "$GH_BIN"
 cat > "$GH_BIN/gh" <<'GH_EOF'
 #!/usr/bin/env bash
 case "$*" in
+  *headRefOid,headRefName*)
+    printf '%s\t%s\n' "${GH_HEAD-1111111111111111111111111111111111111111}" feature/story-4242-agent; exit 0 ;;
   *headRefOid*) printf '%s\n' "${GH_HEAD-1111111111111111111111111111111111111111}"; exit 0 ;;
   *) exit 0 ;;
 esac

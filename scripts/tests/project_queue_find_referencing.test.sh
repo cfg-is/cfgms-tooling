@@ -32,6 +32,9 @@ trap 'rm -rf "$WORK"' EXIT
 REPO="$WORK/repo"
 mkdir -p "$REPO/.claude/tooling/scripts"
 cp "$SRC_SCRIPT" "$REPO/.claude/tooling/scripts/project-queue.sh"
+# project-queue.sh loads the private key range rule (fail closed without it)
+mkdir -p "$REPO/.claude/tooling/scripts/lib"
+cp "$(dirname "$SRC_SCRIPT")/lib/private-range.sh" "$REPO/.claude/tooling/scripts/lib/"
 chmod +x "$REPO/.claude/tooling/scripts/project-queue.sh"
 cat > "$REPO/.claude/pipeline.yaml" <<'YAML'
 project_id: PVT_test_project

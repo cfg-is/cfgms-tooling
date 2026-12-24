@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsm_testlib as L  # noqa: E402
 
 import runindex  # noqa: E402
+import workkey  # noqa: E402
 import state as statemod  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
@@ -800,7 +801,7 @@ class TestPoActDispatch(Integration):
         self.assertIsNotNone(rid, out)
         params = json.loads((self.f.run_dir(rid) / "run.json").read_text())
         self.assertEqual((params["mode"], params["item_id"], params["lease_key"], params["lease_handoff"]),
-                         ("issue", L.ITEM, f"story-{L.ITEM}", True))
+                         ("issue", L.ITEM, workkey.item_lease_key("story", L.ITEM), True))
         d = self.wait_done(rid)
         self.assertEqual(d["state"], "REPORT")
         # the old launch path is gone: no legacy container, no GH_TOKEN in any docker run
@@ -820,8 +821,9 @@ class TestPoActDispatch(Integration):
         self.assertEqual([r["container"] for r in self.f.state_records(rid, "agent_launched")],
                          ["cfg-agent-42"])
         # the lease po-act acquired is released by the run, exactly once
-        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", f"story-{L.ITEM}", "21600"]])
-        self.assertEqual(self.helper("lease-release"), [["lease-release", f"story-{L.ITEM}"]])
+        key = workkey.item_lease_key("story", L.ITEM)
+        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", key, "21600"]])
+        self.assertEqual(self.helper("lease-release"), [["lease-release", key]])
         self.assertTrue(self.f.remote_head(BRANCH))
 
     def test_dispatch_returns_while_the_run_continues(self):
@@ -895,7 +897,7 @@ class TestPoActDispatch(Integration):
         self.assertIn(f"ROLLED_BACK:{L.ITEM} -> Ready", out)
         self.assertEqual(self.board_status(), "Ready")
         # REFUSED with a handed-off lease: the run released it
-        self.assertEqual(self.helper("lease-release"), [["lease-release", f"story-{L.ITEM}"]])
+        self.assertEqual(self.helper("lease-release"), [["lease-release", workkey.item_lease_key("story", L.ITEM)]])
 
     def test_credentials_deferral_exit_10(self):
         rc, out = self.poact("dispatch", "42", FSM_FAKE_CLAUDE_TOKEN="")
@@ -931,7 +933,7 @@ class TestPoActDispatch(Integration):
         self.f.plan({"agent": [[{"op": "sleep", "secs": "2"}] + GOOD]})
         p = subprocess.Popen([sys.executable, str(L.SUPERVISOR), "run", "issue", "42", "--model", "m",
                               "--effort", "e", "--item-id", L.ITEM, "--lease-key", f"story-{L.ITEM}"],
-                             env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env=self.env(FSM_FAKE_LEGACY_LEASE="me"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              cwd=str(self.f.root))
         rid = None
         end = time.time() + 60
@@ -950,7 +952,8 @@ class TestPoActDispatch(Integration):
             time.sleep(0.1)
         self.assertEqual(runindex.describe(rid, base=self.f.runs)["status"], "crashed")
         self.set_board(status="In Progress")     # the story is still claimed
-        rc, out = self.poact("dispatch", "resume", rid)
+        # a run of an older tooling copy, its old-form key still held here
+        rc, out = self.poact("dispatch", "resume", rid, FSM_FAKE_LEGACY_LEASE="me")
         self.assertEqual(rc, 0, out)
         self.assertIn(f"FSM_RESUMED:{rid}", out)
         self.assertEqual(self.wait_done(rid)["state"], "REPORT", self.f.path_states(rid))
@@ -1206,7 +1209,8 @@ class TestReviewFixes(Integration):
         s["issues"]["42"]["state"] = "CLOSED"
         self.f.gh(s)
         self.set_board(status="In Progress")
-        rc, out = self.poact("dispatch", "resume", r.run_id)
+        # the run's old-form key, still held by this host
+        rc, out = self.poact("dispatch", "resume", r.run_id, FSM_FAKE_LEGACY_LEASE="me")
         self.assertEqual(rc, 0, out)
         self.assertIn(f"FSM_ABANDONED:{r.run_id}:story_closed:lease=released", out)
         d = runindex.describe(r.run_id, base=self.f.runs)
@@ -1256,8 +1260,58 @@ class TestReviewFixes(Integration):
                              CFGMS_TEST_FSM_SUPERVISOR=str(dead))
         self.assertEqual(rc, 1, out)
         self.assertIn(f"FSM_RESUME_FAILED:{r.run_id}:exit_1", out)
-        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", f"story-{L.ITEM}", "21600"]])
-        self.assertEqual(self.helper("lease-release"), [["lease-release", f"story-{L.ITEM}"]])
+        # the old-form key of the run was free: the resume took the hashed one
+        key = workkey.item_lease_key("story", L.ITEM)
+        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", key, "21600"]])
+        self.assertEqual(self.helper("lease-release"), [["lease-release", key]])
+
+    # --- a run made before item leases were hashed ------------------------------
+    def resume_dead(self, **env):
+        r = self.crashed()
+        self.set_board(status="In Progress")
+        dead = self.f.root / "dead-sup.py"
+        dead.write_text("import sys\nsys.exit(1)\n")
+        rc, out = self.poact("dispatch", "resume", r.run_id, CFGMS_TEST_FSM_SUPERVISOR=str(dead), **env)
+        params = json.loads((self.f.runs / r.run_id / "run.json").read_text())
+        return r, rc, out, params
+
+    def test_resume_with_an_old_key_goes_on_under_the_hashed_key(self):
+        key = workkey.item_lease_key("story", L.ITEM)
+        r, rc, out, params = self.resume_dead(FSM_FAKE_LEASE="free")
+        self.assertIn(f"FSM_RESUME_NOTE:{r.run_id}:lease_key_hashed", out)
+        self.assertEqual(params["lease_key"], key)
+        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", key, "21600"]])
+        self.assertNotIn(f"story-{L.ITEM}", json.dumps(self.helper("lease-acquire")))
+
+    def test_resume_keeps_an_old_key_this_host_still_holds(self):
+        r, rc, out, params = self.resume_dead(FSM_FAKE_LEGACY_LEASE="me")
+        self.assertEqual(params["lease_key"], f"story-{L.ITEM}")
+        self.assertEqual(self.helper("lease-acquire"), [])
+        self.assertEqual([a[:2] for a in self.helper("lease-renew")], [["lease-renew", f"story-{L.ITEM}"]])
+        self.assertNotIn("lease_key_hashed", out)
+
+    def test_resume_refused_when_another_host_holds_the_old_key_or_it_is_unreadable(self):
+        for state, why in (("other", "lease_other"), ("error", "lease_error")):
+            with self.subTest(state=state):
+                r, rc, out, params = self.resume_dead(FSM_FAKE_LEGACY_LEASE=state)
+                self.assertEqual(rc, 3, out)
+                self.assertIn(f"FSM_RESUME_REFUSED:{r.run_id}:{why} (old-form lease)", out)
+                self.assertEqual(params["lease_key"], f"story-{L.ITEM}")
+                self.assertEqual(self.helper("lease-acquire"), [])
+                for f in self.f.runs.iterdir():
+                    if f.is_dir() and f.name.startswith("story-42"):
+                        subprocess.run(["rm", "-rf", str(f)], check=True)
+
+    def test_a_start_skips_while_another_host_holds_the_old_key(self):
+        self.set_board(status="Ready")
+        rc, out = self.poact("dispatch", "42", FSM_FAKE_LEGACY_LEASE="other")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DISPATCH_SKIPPED:42:lease_held (old-form story lease)", out)
+        self.assertEqual(self.helper("lease-acquire"), [])
+        self.assertEqual(self.board_status(), "Ready")
+        rc, out = self.poact("dispatch", "42", FSM_FAKE_LEGACY_LEASE="error")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("DISPATCH_REFUSED:42:lease_unreadable (old-form story lease)", out)
 
     # --- M1(b): crash TTL and cleanup abandon -----------------------------------
     def test_crashed_past_ttl_is_abandoned_and_gcd(self):

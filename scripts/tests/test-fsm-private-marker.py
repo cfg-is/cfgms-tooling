@@ -43,11 +43,35 @@ class GhAdapterGuard(unittest.TestCase):
         return p
 
     def refused(self, fn, *a):
-        with self.assertRaises(RuntimeError) as cm:
+        with self.assertRaises(adapters.PublicTextRefused) as cm:
             fn(*a)
         self.assertIn("private-security-draft", str(cm.exception))
         self.assertNotIn("SECRETTEXT", str(cm.exception))
         self.assertEqual(self.calls(), "", "gh must not run")
+
+    def test_the_refusal_is_no_runtime_error(self):
+        # epic.py reads a RuntimeError of a GitHub step as a network failure
+        # and tries again; a refusal must not be tried again
+        self.assertFalse(issubclass(adapters.PublicTextRefused, RuntimeError))
+
+    def test_a_private_range_number_is_refused(self):
+        with self.assertRaises(adapters.PublicTextRefused):
+            self.gh._gh(["pr", "view", "913856925"])
+        with self.assertRaises(adapters.PublicTextRefused):
+            self.gh._gh(["api", "repos/cfg-is/cfgms/issues/913856925/comments"])
+        for args in (["api", "-X", "PATCH", "repos/cfg-is/cfgms/pulls/9", "-F", "n=913856925"],
+                     ["api", "graphql", "-f", "number=#913856925"],
+                     ["api", "graphql", "-F", "pr[number]=913856925"],
+                     ["api", "repos/cfg-is/cfgms/issues/913856925?per_page=1"],
+                     ["api", "repos/cfg-is/cfgms/pulls/913856925#x"]):
+            with self.subTest(args=args):
+                with self.assertRaises(adapters.PublicTextRefused):
+                    self.gh._gh(args)
+        self.assertEqual(self.calls(), "", "gh must not run")
+        self.gh._gh(["pr", "view", "9"])                    # an ordinary number goes on
+        self.gh._gh(["api", "graphql", "-F", "n=9"])
+        self.gh._gh(["api", "repos/cfg-is/cfgms/issues/9?per_page=1"])
+        self.gh._gh(["api", "repos/cfg-is/cfgms/statuses/" + "9" * 40])   # a sha is no number here
 
     def test_a_marked_pr_title_is_refused(self):
         self.refused(self.gh.edit_title, 9, "t SECRETTEXT " + MARK)

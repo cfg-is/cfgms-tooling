@@ -355,7 +355,7 @@ test_phase2_lifecycle() {
 
     local pq_script="$REPO_ROOT/.claude/tooling/scripts/project-queue.sh"
     local ph_script="$REPO_ROOT/.claude/tooling/scripts/pipeline-helper.sh"
-    local item_id="" body_file timestamp title
+    local item_id="" story_lease="" body_file timestamp title
     body_file=$(mktemp)
     timestamp=$(date +%s)
     title="phase2-lifecycle-smoke-${timestamp}"
@@ -372,7 +372,7 @@ test_phase2_lifecycle() {
         [[ -n "${body_file:-}" ]] && rm -f "$body_file" 2>/dev/null || true
         if [[ -n "${item_id:-}" ]]; then
             bash "${pq_script}" update-field "${item_id}" status Blocked >/dev/null 2>&1 || true
-            bash "${ph_script}" lease-release "story-${item_id}" >/dev/null 2>&1 || true
+            [[ -n "${story_lease:-}" ]] && bash "${ph_script}" lease-release "${story_lease}" >/dev/null 2>&1 || true
             if ! bash "${pq_script}" delete-item "${item_id}" >/dev/null 2>&1; then
                 echo "WARNING: fixture item ${item_id} could not be deleted from project board — remove it manually" >&2
                 _fail "phase2 cleanup: delete-item ${item_id} failed — fixture may be leaking on live board"
@@ -396,13 +396,20 @@ test_phase2_lifecycle() {
     _pass "phase2 step a: create-draft returned non-empty item_id"
 
     # Acquire the dispatch lease keyed on this item BEFORE setting it Ready.
-    # The PO cron dispatcher calls lease-acquire "story-${item_id}" before
-    # claiming any Ready item; holding that lease here prevents a concurrent
-    # cron cycle from selecting the fixture as real work for the lifetime of
-    # this test run.  TTL of 3600 s covers any realistic test duration; the
-    # RETURN trap releases it unconditionally via lease-release (idempotent).
+    # The PO cron dispatcher acquires the item's story lease before claiming
+    # any Ready item; holding that lease here prevents a concurrent cron cycle
+    # from selecting the fixture as real work for the lifetime of this test
+    # run. The key is `story-x<hash of the item ID>` (fsm/workkey.py
+    # item-lease): a lease never names the item. TTL of 3600 s covers any
+    # realistic test duration; the RETURN trap releases it unconditionally
+    # via lease-release (idempotent).
     local lease_out lease_rc=0
-    lease_out=$(bash "$ph_script" lease-acquire "story-${item_id}" 3600 2>&1) || lease_rc=$?
+    story_lease=$(python3 "$(dirname "$ph_script")/fsm/workkey.py" item-lease story "$item_id" 2>/dev/null || true)
+    if [[ -z "$story_lease" ]]; then
+        _fail "phase2 step a.1: no lease key for the fixture item"
+        return
+    fi
+    lease_out=$(bash "$ph_script" lease-acquire "${story_lease}" 3600 2>&1) || lease_rc=$?
     case "${lease_out}" in
         ACQUIRED:*|RECLAIMED:*)
             _pass "phase2 step a.1: dispatch lease acquired — cron cannot select this fixture"

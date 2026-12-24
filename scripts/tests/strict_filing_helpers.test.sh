@@ -185,8 +185,9 @@ make_repo "$R"
 HELPER="$R/.claude/tooling/scripts/pipeline-helper.sh"
 SCR="$R/.pipeline-scratch"
 # Real project-queue.sh copy for the get-item cases.
-PQ="$TMP/pq"; mkdir -p "$PQ"
+PQ="$TMP/pq"; mkdir -p "$PQ/lib"
 cp "$SRC/project-queue.sh" "$PQ/"
+cp "$SRC/lib/private-range.sh" "$PQ/lib/"
 
 reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_LOCK_FAILS FAKE_CREATE_OUTPUT FAKE_CONTENT_KIND FAKE_EMPTY_NODE FAKE_ISSUE_BODY FAKE_ISSUE_TITLE FAKE_SWAP_FILE FAKE_LABEL_FAIL; }
 calls() { cat "$LOG"; }
