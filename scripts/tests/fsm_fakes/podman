@@ -292,6 +292,22 @@ def apply_agent(actions, ws, out, sess=None, ctx=None, private=None):
     return code
 
 
+def guard_hook(hook):
+    """A change to the public-text check data of the private run, while a
+    slice is validated (after its submit, before its publish):
+    {"guard": "remove"} removes the file; {"guard": "term", "term": "..."}
+    adds a `## Do not publish` term to it."""
+    runs = Path(os.environ["CFGMS_FSM_RUNS_DIR"])
+    for f in runs.glob("*/public-guard.json"):
+        if hook["guard"] == "remove":
+            f.unlink()
+        else:
+            data = json.loads(f.read_text())
+            data["terms"].append(hook["term"].lower().split())
+            f.write_text(json.dumps(data, sort_keys=True))
+    log({"tool": "guard-hook", "guard": hook["guard"]})
+
+
 def push_develop(hook):
     remote = os.environ["FSM_FAKE_REMOTE"]
     work = STATE / "devpush"
@@ -520,7 +536,10 @@ def main():
             if idx < len(extra) and extra[idx]:
                 logs += extra[idx]
             for hook in pl.get("validate_hooks", {}).get(str(idx), []):
-                push_develop(hook)
+                if "guard" in hook:
+                    guard_hook(hook)
+                else:
+                    push_develop(hook)
             fill_validate_cache(mounts, pl)
         save("counters.json", counters)
         containers[name] = {"status": "exited", "exit_code": code, "logs": logs, "labels": labels}

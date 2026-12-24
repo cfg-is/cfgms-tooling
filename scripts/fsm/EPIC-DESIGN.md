@@ -1750,11 +1750,20 @@ rewrites. At submit it reads the subject, the claim and the added lines of
 the snapshot diff; before publish it reads the title, the body, the round
 comment, the commit message and the branch. It looks for the item ID, `N`
 (a digit run of its own), the markers, the item's own terms, copies of 8
-words of the body and copies of 4 words of the title. On prose only (titles,
-bodies, claims, paths, Markdown lines, code comments and test names) it
-also looks for a list of words that name an attack or a weakness. Other
-added code lines are not checked for those words: `private`, `injection`
-or `leak` are honest code. The diff is made with fixed options
+words of the body and copies of 4 words of the title, and the names of
+the run's judge verdicts (`areas/<area>/epics/<N>/verdicts/<date>-<slug>.md`
+in the memory folder). On prose only it also looks for a list of words
+that name an attack or a weakness (`publicguard.DENY_*`; exceptions are
+exact harmless phrases such as `dependency injection` or `memory leak`, and
+an exception does not hide a second hit). Prose is: titles, bodies, claims;
+file paths split at `/ . _ -`; and in added lines the comments of every
+form of the file type (`//`, `/* */` also over several lines, `#`, `--`,
+`<!-- -->`, Python docstrings), string literals, test names, and the whole
+line of Markdown, text, markup, JSON and CSV files and of a file type with
+no rule. Each run of consecutive added lines is checked again as one text,
+so a term or a copy that wraps over two lines is found. Other code is not
+checked for those words. A diff with a NUL byte or bytes that are not
+UTF-8 refuses. The diff is made with fixed options
 (`publicguard.DIFF_OPTIONS`: binary files as text, no textconv, no external
 diff, no renames, fixed prefixes), split on newlines only, and read hunk by
 hunk from the line counts of each `@@` header. A diff that cannot be made or
@@ -1767,14 +1776,27 @@ commit message refuses at publish before the branch is pushed
 request title is the subject of the round that opens the pull request.
 Wording is not a wrong fix: the next
 submit after such a refusal uses no round, up to 5 times for each slice
-(`guard:<round>` in `free_bases`); after that a refusal takes a round. The term goes
-only to the owner's `rejected.md` and the supervisor log. The state record
-holds where and the kind, not the term. A check that cannot run refuses.
+(`guard:<round>` in `free_bases`); after that a refusal takes a round. After
+such a refusal a submit of the same tree is a new round (new words), not
+`no_change`. The pull request title is the subject of the round that opens
+the pull request. The term goes only to the owner's `rejected.md`. The
+state record and the supervisor log hold the kind and a place with no file
+path, not the term. A check that cannot run refuses. The guard file is read
+at every check: when it is gone or unreadable at publish, the slice is
+`guard_unavailable` (REJECTED) with its own message (not the owner's
+words; a person repairs the run).
 
 **Follow-ups.** A private run files a follow-up only through
 `pipeline-helper.sh file-private-fix`, with the private marker on line 1.
 When the verb is missing or fails, nothing is filed another way: the note
-says `filed: false` and `kept: <path>`, and a person files it.
+says `filed: false` and `kept: <path>`, and a person files it. When the
+verb made the draft but could not set its status (`draft <id> exists
+without a status`), the note keeps that id (`half_draft`) and a resume
+does not file it again. `epic-result.json` lists every kept follow-up as
+`followups_kept: [{path, half_made}]`, paths only, for orc. The verb
+refuses when `CFGMS_AUTONOMOUS` is set: the supervisor runs on the host,
+started by `po-act.sh` from the orc session, where it is not set (only
+agent and validator containers set it).
 
 **Not built.** The review of keyed slice pull requests in
 `agent-dispatch.sh` (until then the start refuses), and `/orc` reading

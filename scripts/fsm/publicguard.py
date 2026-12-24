@@ -6,18 +6,25 @@ public pull requests: no public text may name the item, its weakness or
 the attack. The supervisor runs this check on every text it would write to
 GitHub, and on the added lines of every snapshot, before anything leaves the
 host. A hit REFUSES: nothing is rewritten, and nothing is published. The
-hit and its term go only to private places (the owner's rejected.md, the
-run's state, the host log); no public text ever names the term.
+term of a hit goes only to the owner's rejected.md; the run's state and the
+host log get the kind and a place with no file path (Hit.to_dict); no
+public text ever names the term.
 
 What is checked, by kind of text:
 
   prose  (PR title and body, round comment, commit message, slice subject
-          and claim, changed file paths, and the prose parts of added
-          lines: code comments, test names, Markdown and text files)
+          and claim, changed file paths split at `/ . _ -`, and the prose
+          parts of added lines: comments of every form the file type has,
+          string literals, test names, block comments and docstrings over
+          several lines, Markdown and text files, and the whole line of a
+          file type with no rule here)
          every rule below.
-  code   (every other added line)
-         the rules marked [code] only: a deny word is a normal word in code
-         (`private` in Go or TypeScript, `injection` in dependency injection).
+  code   (every added line as it is)
+         the rules marked [code] only: a deny word is a normal word in code.
+
+  Each run of consecutive added lines of a file is checked again as one
+  text (its prose parts joined, and its lines joined), so a term, a phrase
+  or a copy that wraps over two lines is found too.
 
   item_id   [code] the item's ID (`PVTI_...`), any case.
   number    [code] the run's internal number (workkey), as a digit run of
@@ -46,11 +53,22 @@ anything but the supervisor; text that is already public.
 
 The guard data of a run is built once, at PREPARE, from the item, and kept
 in the run directory (FILE_NAME, mode 0600). The title and body grams are
-kept as hashes. A private run whose guard file is missing or unreadable
-publishes nothing (GuardUnavailable).
+kept as hashes. The supervisor reads the file at every check, so a private
+run whose guard file is gone or unreadable at publish publishes nothing
+(GuardUnavailable). The names of the judge verdicts in the run's private
+epic folder are item terms too (verdict_terms), read at every check.
+
+A diff with a NUL byte or bytes that are not UTF-8 is refused
+(decode_diff): such a file is not text the check could read.
+
+Deny-list exceptions are exact phrases (DENY_EXCEPTIONS, and the make
+target `lint-log-injection` and the rule name `log-injection`). Only the
+words of the phrase are taken out; another deny word in the same text
+still hits.
 """
 
 import hashlib
+import itertools
 import json
 import os
 import re
@@ -76,9 +94,11 @@ cve rce xss ssrf xxe idor
 forge forged forgery forging
 malicious weakness weaknesses loophole loopholes
 zeroday 0day backdoor backdoors
+injection injections securityfix securityfixes crosstenant
 """.split())
 #: Word starts.
-DENY_STEMS = ("vulnerab", "exploit", "spoof", "hijack", "exfiltrat", "impersonat")
+DENY_STEMS = ("vulnerab", "exploit", "spoof", "hijack", "exfiltrat", "impersonat",
+              "unauthori", "unauthentic", "leak", "escalat", "tamper", "takeover", "bypass")
 #: Runs of words.
 DENY_PHRASES = tuple(tuple(p.split()) for p in (
     "security fix", "security fixes", "security hole", "security holes", "security bug",
@@ -94,7 +114,18 @@ DENY_PHRASES = tuple(tuple(p.split()) for p in (
     "auth bypass", "authentication bypass",
     "authorization bypass", "authz bypass", "authn bypass", "cross site scripting",
     "request forgery", "race to bypass", "timing attack", "replay attack",
+    "cross tenant",
 ))
+#: Exact phrases that are plainly harmless. Their words are taken out of
+#: the text before the deny check, and only those words: any other deny
+#: word of the same text still hits.
+DENY_EXCEPTIONS = tuple(tuple(p.split()) for p in (
+    "dependency injection", "dependency injections", "goroutine leak", "goroutine leaks",
+    "memory leak", "memory leaks",
+))
+#: The make target and the rule name (`lint-log-injection`, `log-injection`)
+#: as written, with their hyphens.
+_RAW_EXCEPTION = re.compile(r"(?<![A-Za-z0-9_-])(?:lint-)?log-injection(?![A-Za-z0-9_-])", re.I)
 
 #: Common words: a gram made of these is no copy.
 STOPWORDS = frozenset("""
@@ -112,6 +143,8 @@ _CAMEL2 = re.compile(r"([A-Z]+)([A-Z][a-z])")
 _HTML_COMMENT = re.compile(r"<!--.*?-->", re.S)
 _PATHLIKE = re.compile(r"\S*/\S*|\S*[A-Za-z0-9_]\.[A-Za-z][A-Za-z0-9_]*\S*")
 _NONWORD = re.compile(r"[^a-z0-9]+")
+#: A possessive `'s` (also with a typographic apostrophe) is not a word.
+_POSSESSIVE = re.compile(r"(?<=[A-Za-z])['\u2019]s\b")
 _DIGITS = re.compile(r"[0-9]+")
 
 
@@ -129,14 +162,36 @@ class Hit:
         return f"{self.where}: {self.kind} ({self.term})"
 
     def to_dict(self):
-        """For the run's state: the kind and the place, never the term."""
-        return {"where": self.where, "kind": self.kind}
+        """For the run's state: the kind and the place, never the term. The
+        place has no file path (a path can hold the term): `path`, `file
+        line <n>`, `file lines <a>-<b>`, or the name of the text."""
+        return {"where": safe_where(self.where), "kind": self.kind}
+
+
+_WHERE_LINES = re.compile(r" (lines? [0-9]+(?:-[0-9]+)?)$")
+
+
+def safe_where(where):
+    """`where` without a file path (see Hit.to_dict)."""
+    w = where or ""
+    if w.startswith("path "):
+        return "path"
+    m = _WHERE_LINES.search(w)
+    if m:
+        return "file " + m.group(1)
+    return w if w in TEXT_PLACES else "text"
+
+
+#: The names of the texts that check_texts is given (fsm/epic.py).
+TEXT_PLACES = frozenset((
+    "subject", "claim", "pull request title", "pull request body", "round comment",
+    "commit message", "branch"))
 
 
 # --- words ------------------------------------------------------------------------
 def words(text):
     """The lower-case words of `text`, path-like tokens dropped."""
-    text = _PATHLIKE.sub(" ", text or "")
+    text = _PATHLIKE.sub(" ", _POSSESSIVE.sub("", text or ""))
     text = _CAMEL2.sub(r"\1 \2", _CAMEL1.sub(r"\1 \2", text))
     return [w for w in _NONWORD.split(text.lower()) if w]
 
@@ -185,7 +240,38 @@ def do_not_publish_terms(body):
     return terms
 
 
+#: The most verdict files read for their names.
+VERDICT_NAMES_CAP = 500
+_VERDICT_DATE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}-")
+
+
+def verdict_terms(memory_dir, number):
+    """The judge verdict file names of the run's private epic folder
+    (`areas/<area>/epics/<number>/verdicts/<date>-<slug>.md`, judge.md) as
+    word runs: a slug says what was decided, so a text that names it is
+    refused. A slug of one word is left out (too common). A folder that
+    cannot be read gives no terms."""
+    out = []
+    try:
+        areas = os.path.join(str(memory_dir), "areas")
+        for area in sorted(os.listdir(areas)):
+            vdir = os.path.join(areas, area, "epics", str(int(number)), "verdicts")
+            if not os.path.isdir(vdir):
+                continue
+            for name in sorted(os.listdir(vdir)):
+                if len(out) >= VERDICT_NAMES_CAP:
+                    return out
+                stem = _VERDICT_DATE.sub("", os.path.splitext(name)[0])
+                ws = _words_keep_paths(stem)
+                if len(ws) >= 2 and ws not in out:
+                    out.append(ws)
+    except (OSError, TypeError, ValueError):
+        return out
+    return out
+
+
 def _words_keep_paths(text):
+    text = _POSSESSIVE.sub("", text)
     text = _CAMEL2.sub(r"\1 \2", _CAMEL1.sub(r"\1 \2", text))
     return [w for w in _NONWORD.split(text.lower()) if w]
 
@@ -225,6 +311,13 @@ class Guard:
             "terms": do_not_publish_terms(body),
         }
 
+    def with_terms(self, extra):
+        """A copy of this guard with more item terms (word runs)."""
+        g = Guard.__new__(Guard)
+        g.__dict__.update(self.__dict__)
+        g.terms = self.terms + [list(t) for t in extra or [] if t]
+        return g
+
     # -- storage
     @staticmethod
     def write(run_dir, data):
@@ -262,7 +355,7 @@ class Guard:
         for t in self.terms:
             if _has_run(tw, t):
                 hits.append(Hit(where, "item_term", " ".join(t)))
-        for g in _grams(ws, BODY_GRAM, CONTENT_MIN):
+        for g in itertools.chain(_grams(ws, BODY_GRAM, CONTENT_MIN), _grams(tw, BODY_GRAM, CONTENT_MIN)):
             if _hash(g) in self.body_grams:
                 hits.append(Hit(where, "body_copy", " ".join(g)))
                 break
@@ -276,11 +369,11 @@ class Guard:
         raw = text or ""
         ws, tw = words(raw), _words_keep_paths(raw)
         hits = self._code_hits(where, raw, ws, tw)
-        for g in _grams(ws, TITLE_GRAM, TITLE_CONTENT_MIN):
+        for g in itertools.chain(_grams(ws, TITLE_GRAM, TITLE_CONTENT_MIN), _grams(tw, TITLE_GRAM, TITLE_CONTENT_MIN)):
             if _hash(g) in self.title_grams:
                 hits.append(Hit(where, "title_copy", " ".join(g)))
                 break
-        hits += deny_hits(where, tw)
+        hits += deny_hits(where, raw)
         return hits
 
     def check_texts(self, texts):
@@ -292,27 +385,61 @@ class Guard:
 
     def check_diff(self, diff_text):
         """The added lines of a unified diff (git diff -U0): the path of each
-        changed file and the prose parts of its added lines as prose, every
-        added line as code."""
+        changed file (split at `/ . _ -`) and the prose parts of its added
+        lines as prose, every added line as code, and each run of
+        consecutive added lines again as one text."""
         out = []
         for path, lines in added_lines(diff_text):
-            out += self.check_prose(f"path {path}", path)
-            prose_of = prose_extractor(path)
-            for ln, text in lines:
-                where = f"{path} line {ln}"
-                hits = self.check_code(where, text)
-                seen = {(h.kind, h.term) for h in hits}
-                for part in prose_of(text):
-                    for h in self.check_prose(where, part):
-                        if (h.kind, h.term) not in seen:
-                            seen.add((h.kind, h.term))
-                            hits.append(h)
-                out += hits
+            out += self.check_prose(f"path {path}", _PATH_SPLIT.sub(" ", path))
+            parts_of = prose_parts(path, lines)
+            seen_run = set()
+            for run in _runs(lines):
+                for ln, text in run:
+                    where = f"{path} line {ln}"
+                    hits = self.check_code(where, text)
+                    seen = {(h.kind, h.term) for h in hits}
+                    for part in parts_of[ln]:
+                        for h in self.check_prose(where, part):
+                            if (h.kind, h.term) not in seen:
+                                seen.add((h.kind, h.term))
+                                hits.append(h)
+                    seen_run |= seen
+                    out += hits
+                if len(run) < 2:
+                    continue
+                where = f"{path} lines {run[0][0]}-{run[-1][0]}"
+                joined = self.check_code(where, " ".join(t for _ln, t in run))
+                joined += self.check_prose(where, " ".join(
+                    p for ln, _t in run for p in parts_of[ln]))
+                for h in joined:
+                    if (h.kind, h.term) not in seen_run:
+                        seen_run.add((h.kind, h.term))
+                        out.append(h)
         return out
 
 
-def deny_hits(where, ws):
+def deny_words(raw):
+    """The words of `raw` for the deny check: every word, paths split too,
+    with the words of DENY_EXCEPTIONS (and the hyphenated make target)
+    taken out. A taken-out run leaves a break, so no deny phrase is made
+    across it."""
+    ws = _words_keep_paths(_RAW_EXCEPTION.sub(" ", raw or ""))
+    out, i = [], 0
+    while i < len(ws):
+        for e in DENY_EXCEPTIONS:
+            if ws[i:i + len(e)] == list(e):
+                out.append("")
+                i += len(e)
+                break
+        else:
+            out.append(ws[i])
+            i += 1
+    return out
+
+
+def deny_hits(where, raw):
     hits = []
+    ws = deny_words(raw)
     for w in ws:
         if w in DENY_WORDS or any(w.startswith(s) for s in DENY_STEMS):
             hits.append(Hit(where, "deny_word", w))
@@ -496,17 +623,38 @@ def parse_diff(diff_text):
     return [(path, deleted, added) for path, deleted, added in files]
 
 
+def decode_diff(raw):
+    """The text of a diff read as bytes. A NUL or bytes that are not UTF-8
+    refuse (DiffUnreadable): the check could not read that file as the
+    text GitHub shows."""
+    if not isinstance(raw, (bytes, bytearray)):
+        raise DiffUnreadable("no diff bytes")
+    if b"\x00" in raw:
+        raise DiffUnreadable("an added file holds a NUL byte")
+    try:
+        return bytes(raw).decode("utf-8")
+    except UnicodeDecodeError:
+        raise DiffUnreadable("an added file is not valid UTF-8")
+
+
 def added_lines(diff_text):
     """[(path, [(line number, text)])] of every file that is not deleted."""
     return [(path, added) for path, deleted, added in parse_diff(diff_text) if not deleted]
 
 
 _C_LIKE = {".go", ".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs", ".java", ".c", ".h", ".cc",
-           ".cpp", ".hpp", ".rs", ".proto", ".swift", ".kt", ".cs", ".scss", ".css", ".vue"}
+           ".cpp", ".hpp", ".rs", ".proto", ".swift", ".kt", ".cs", ".scss", ".css"}
 _HASH_LIKE = {".py", ".sh", ".bash", ".zsh", ".yaml", ".yml", ".toml", ".rb", ".pl", ".ps1",
               ".psm1", ".mk", ".cfg", ".conf", ".ini", ".tf", ".hcl", ".env"}
 _HASH_NAMES = {"makefile", "dockerfile", "containerfile", "gnumakefile"}
-_PROSE_EXT = {".md", ".txt", ".rst", ".adoc"}
+_SQL = {".sql"}
+#: Prose as a whole: text files, and markup (comments, attribute values and
+#: text between tags are all read on GitHub), and data (JSON values).
+_PROSE_EXT = {".md", ".txt", ".rst", ".adoc", ".html", ".htm", ".xml", ".svg", ".vue",
+              ".json", ".csv"}
+_PATH_SPLIT = re.compile(r"[/._-]+")
+#: A string literal: "...", '...' or `...` (no line end inside).
+_STRING = re.compile(r'"((?:[^"\\\n]|\\.)*)"|\'((?:[^\'\\\n]|\\.)*)\'|`([^`\n]*)`')
 
 _GO_TEST = re.compile(r"\bfunc\s+(?:\([^)]*\)\s*)?((?:Test|Benchmark|Fuzz|Example)\w*)")
 _PY_TEST = re.compile(r"\bdef\s+(test\w*)")
@@ -514,23 +662,100 @@ _JS_TEST = re.compile(r"\b(?:it|test|describe|context)(?:\.\w+)?\(\s*(['\"`])(.*
 _SUBTEST = re.compile(r"\.Run\(\s*\"((?:[^\"\\]|\\.)*)\"")
 
 
-def prose_extractor(path):
-    """A function text -> [prose parts] for an added line of `path`."""
+def _runs(lines):
+    """The runs of consecutive line numbers of [(line number, text)]."""
+    runs, cur = [], []
+    for ln, text in lines:
+        if cur and ln != cur[-1][0] + 1:
+            runs.append(cur)
+            cur = []
+        cur.append((ln, text))
+    if cur:
+        runs.append(cur)
+    return runs
+
+
+def _kind(path):
     base = os.path.basename(path).lower()
     ext = os.path.splitext(base)[1]
     if ext in _PROSE_EXT:
-        return lambda text: [text]
+        return "prose"
     if ext in _C_LIKE:
-        return _c_prose
+        return "c"
+    if ext in _SQL:
+        return "sql"
     if ext in _HASH_LIKE or base in _HASH_NAMES or base.startswith("dockerfile"):
-        return _hash_prose
-    return lambda text: []
+        return "py" if ext == ".py" else "hash"
+    return "prose"          # a file type with no rule here: the whole line
+
+
+def prose_parts(path, lines):
+    """{line number: [prose parts]} of the added lines of `path`. A block
+    comment (`/* */`) or a Python docstring that goes over several lines
+    is read in each run of consecutive lines, so a line inside it with no
+    comment sign of its own is prose too."""
+    kind = _kind(path)
+    out = {}
+    for run in _runs(lines):
+        block = None               # the closing sign of an open block
+        for ln, text in run:
+            if kind == "prose":
+                out[ln] = [text]
+                continue
+            parts, rest = [], text
+            if block is not None:
+                k = rest.find(block)
+                if k < 0:
+                    out[ln] = [rest]
+                    continue
+                parts.append(rest[:k])
+                rest, block = rest[k + len(block):], None
+            parts += _line_parts(kind, rest)
+            block = _opens_block(kind, rest)
+            out[ln] = parts
+    return out
+
+
+def _opens_block(kind, text):
+    """The closing sign when `text` opens a block that it does not close."""
+    signs = {"c": [("/*", "*/")], "sql": [("/*", "*/")],
+             "py": [('"""', '"""'), ("'''", "'''")]}.get(kind, [])
+    for open_, close in signs:
+        i = text.rfind(open_)
+        if i < 0:
+            continue
+        if open_ == close:
+            if text.count(open_) % 2 == 1:
+                return close
+        elif text.find(close, i + len(open_)) < 0:
+            return close
+    return None
+
+
+def _strings(text):
+    return [next(g for g in m.groups() if g is not None) for m in _STRING.finditer(text)]
+
+
+def _line_parts(kind, text):
+    if kind == "c":
+        return _c_prose(text)
+    if kind == "sql":
+        parts = _strings(text)
+        i = text.find("--")
+        if i >= 0:
+            parts.append(text[i + 2:])
+        j = text.find("/*")
+        if j >= 0:
+            parts.append(text[j + 2:])
+        return parts
+    return _hash_prose(text)
 
 
 def _c_prose(text):
     parts = [m.group(1) for m in _GO_TEST.finditer(text)]
     parts += [m.group(2) for m in _JS_TEST.finditer(text)]
     parts += [m.group(1) for m in _SUBTEST.finditer(text)]
+    parts += _strings(text)
     s = text.strip()
     if s.startswith("*") or s.startswith("/*"):
         parts.append(s)
@@ -556,6 +781,9 @@ def _line_comment(text):
 
 def _hash_prose(text):
     parts = [m.group(1) for m in _PY_TEST.finditer(text)]
+    parts += _strings(text)
+    if text.count('"""') or text.count("'''"):
+        parts.append(text)          # a docstring line
     i = text.find("#")
     if i >= 0 and not text[i:].startswith("#!"):
         parts.append(text[i + 1:])
