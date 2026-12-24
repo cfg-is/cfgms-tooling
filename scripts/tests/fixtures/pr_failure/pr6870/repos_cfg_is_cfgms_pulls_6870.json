@@ -1,0 +1,14 @@
+{
+ "base": {
+  "ref": "develop"
+ },
+ "draft": false,
+ "head": {
+  "ref": "feature/epic-6864-slice-1",
+  "sha": "d8a32fb5d455d81a8eab8312536dad09c4429ae9"
+ },
+ "number": 6870,
+ "state": "closed",
+ "title": "steward/launcher: skip the whole commit when state.json cannot be read (Issue #6864)",
+ "updated_at": "2026-12-08T11:30:12Z"
+}

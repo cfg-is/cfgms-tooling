@@ -1,0 +1,191 @@
+﻿2026-12-08T12:56:20.6769687Z Current runner version: '2.338.2'
+2026-12-08T12:56:20.6790208Z ##[group]Runner Image Provisioner
+2026-12-08T12:56:20.6790888Z Hosted Compute Agent
+2026-12-08T12:56:20.6791564Z Version: 20261111.635
+2026-12-08T12:56:20.6792143Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-08T12:56:20.6792727Z Build Date: 2026-11-11T01:49:01Z
+2026-12-08T12:56:20.6793256Z Worker ID: {14d76b46-eb05-46ce-8371-74dd5eacef7d}
+2026-12-08T12:56:20.6793929Z Region: northcentralus
+2026-12-08T12:56:20.6794444Z Cloud: Azure
+2026-12-08T12:56:20.6794935Z ##[endgroup]
+2026-12-08T12:56:20.6796269Z ##[group]Operating System
+2026-12-08T12:56:20.6796766Z Ubuntu
+2026-12-08T12:56:20.6797270Z 26.04.1
+2026-12-08T12:56:20.6797732Z LTS
+2026-12-08T12:56:20.6798174Z ##[endgroup]
+2026-12-08T12:59:13.7785679Z 2026/12/08 12:58:43 [WARN] Ignoring late result for a job that is already terminal [device_id=device-1 execution_id=exec-late job_id=job-late run_id=run-late-script recorded_status=cancelled]
+2026-12-08T12:59:13.7786658Z 2026/12/08 12:58:43 [INFO] Job dispatcher stopped
+2026-12-08T12:59:13.7787323Z 2026/12/08 12:58:43 [INFO] Sent execute_script command [device_id=steward-1 execution_id=exec-lib shell=bash]
+2026-12-08T12:59:13.7788035Z 2026/12/08 12:58:43 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T12:59:13.7789996Z 2026/12/08 12:58:43 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=5af91290-a95a-497a-827d-44474c032e1f error=pinned script differs from the evaluated script: pinned version is missing or damaged: failed to resolve pinned script "pinned-idem": script not found in the library chain: pinned-idem (version 1.0.0): key: configuration not found]
+2026-12-08T12:59:13.7792271Z 2026/12/08 12:58:43 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T12:59:13.7793023Z 2026/12/08 12:58:43 [INFO] Job dispatcher stopped
+2026-12-08T12:59:13.7793538Z 2026/12/08 12:58:43 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T12:59:13.7794917Z 2026/12/08 12:58:43 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=291839c3-e635-42df-ad67-7500b3535eaf error=pinned script differs from the evaluated script: approval hash differs]
+2026-12-08T12:59:13.7796231Z 2026/12/08 12:58:43 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T12:59:13.7796895Z 2026/12/08 12:58:43 [INFO] Job dispatcher stopped
+2026-12-08T12:59:13.7797364Z 2026/12/08 12:58:43 [INFO] Job dispatcher started [poll_interval=24h0m0s]
+2026-12-08T12:59:13.7799287Z 2026/12/08 12:58:43 [ERROR] Failed to prepare execution [device_id=device-1 execution_id=022b1e75-ad59-4acd-bd30-3bb98e7cb0fc error=pinned script differs from the evaluated script: pinned version is missing or damaged: failed to resolve pinned script "pinned-idem": stored script is damaged: failed to parse script: yaml: line 1: did not find expected ',' or ']']
+2026-12-08T12:59:13.7801464Z 2026/12/08 12:58:43 [INFO] Sent execute_script command [device_id=device-1 execution_id=exec-later-device-1 shell=bash]
+2026-12-08T12:59:13.7802140Z 2026/12/08 12:58:43 [INFO] Job dispatcher stopped
+2026-12-08T12:59:13.7802655Z --- FAIL: TestGrantLifecycle_ResendNeverRevivesOrStretchesTheGrant (0.04s)
+2026-12-08T12:59:13.7803350Z     grant_lifecycle_test.go:160: 
+2026-12-08T12:59:13.7804256Z         	Error Trace:	/home/runner/work/cfgms/cfgms/features/controller/dispatcher/grant_lifecycle_test.go:160
+2026-12-08T12:59:13.7805003Z         	Error:      	Received unexpected error:
+2026-12-08T12:59:13.7806138Z         	            	create execution grant: run store create grant: database is locked (5) (SQLITE_BUSY)
+2026-12-08T12:59:13.7806988Z         	Test:       	TestGrantLifecycle_ResendNeverRevivesOrStretchesTheGrant
+2026-12-08T12:59:13.7807394Z FAIL
+2026-12-08T12:59:13.7807756Z FAIL	github.com/cfgis/cfgms/features/controller/dispatcher	4.704s
+2026-12-08T12:59:13.7808282Z ok  	github.com/cfgis/cfgms/features/controller/fleet	6.595s
+2026-12-08T12:59:13.7808837Z ok  	github.com/cfgis/cfgms/features/controller/fleet/selector	1.026s
+2026-12-08T12:59:13.7809434Z ok  	github.com/cfgis/cfgms/features/controller/fleet/storage	6.791s
+2026-12-08T12:59:13.7810204Z ok  	github.com/cfgis/cfgms/features/controller/health	4.424s
+2026-12-08T12:59:13.7810704Z ok  	github.com/cfgis/cfgms/features/controller/heartbeat	1.698s
+2026-12-08T12:59:13.7811335Z ok  	github.com/cfgis/cfgms/features/controller/modules/approval	1.200s
+2026-12-08T12:59:13.7811946Z ok  	github.com/cfgis/cfgms/features/controller/modules/cache	1.327s
+2026-12-08T12:59:13.7812546Z ok  	github.com/cfgis/cfgms/features/controller/modules/resolution	1.627s
+2026-12-08T12:59:13.7813192Z ok  	github.com/cfgis/cfgms/features/controller/modules/sources/git	9.168s
+2026-12-08T12:59:13.7813829Z ok  	github.com/cfgis/cfgms/features/controller/osquery	4.040s
+2026-12-08T12:59:13.7814362Z ok  	github.com/cfgis/cfgms/features/controller/push	1.050s
+2026-12-08T12:59:13.7814916Z ok  	github.com/cfgis/cfgms/features/controller/registration	3.137s
+2026-12-08T12:59:13.7815458Z ok  	github.com/cfgis/cfgms/features/controller/run	3.238s
+2026-12-08T13:00:47.5191942Z ok  	github.com/cfgis/cfgms/features/controller/service	86.140s
+2026-12-08T13:00:47.5233302Z ok  	github.com/cfgis/cfgms/features/controller/tagstore	2.085s
+2026-12-08T13:00:47.5260942Z ok  	github.com/cfgis/cfgms/features/modules	1.478s
+2026-12-08T13:00:47.5313324Z ok  	github.com/cfgis/cfgms/features/monitoring	3.050s
+2026-12-08T13:00:47.5319800Z ok  	github.com/cfgis/cfgms/features/monitoring/export	1.756s
+2026-12-08T13:00:47.5381958Z ok  	github.com/cfgis/cfgms/features/rbac	15.518s
+2026-12-08T13:00:47.5391922Z ok  	github.com/cfgis/cfgms/features/rbac/authdefense	2.619s
+2026-12-08T13:00:47.5421951Z ok  	github.com/cfgis/cfgms/features/rbac/continuous	1.041s
+2026-12-08T13:00:47.5452097Z ok  	github.com/cfgis/cfgms/features/rbac/memory	1.018s
+2026-12-08T13:00:47.5482121Z ok  	github.com/cfgis/cfgms/features/rbac/ports	1.018s [no tests to run]
+2026-12-08T13:00:47.5498074Z ok  	github.com/cfgis/cfgms/features/reports/api	6.986s
+2026-12-08T13:00:47.5513299Z ok  	github.com/cfgis/cfgms/features/reports/cache	1.041s
+2026-12-08T13:00:47.5551906Z ok  	github.com/cfgis/cfgms/features/reports/engine	4.742s
+2026-12-08T13:00:47.5562807Z ok  	github.com/cfgis/cfgms/features/reports/exporters	1.046s
+2026-12-08T13:00:47.5563738Z ?   	github.com/cfgis/cfgms/features/reports/interfaces	[no test files]
+2026-12-08T13:00:47.5564710Z ok  	github.com/cfgis/cfgms/features/reports/provider	4.338s
+2026-12-08T13:00:47.5565454Z ok  	github.com/cfgis/cfgms/features/reports/templates	1.031s
+2026-12-08T13:00:47.5621613Z ok  	github.com/cfgis/cfgms/features/steward	6.093s
+2026-12-08T13:00:47.5622323Z ok  	github.com/cfgis/cfgms/features/steward/config	1.263s
+2026-12-08T13:00:47.5680426Z ok  	github.com/cfgis/cfgms/features/steward/dex	1.016s
+2026-12-08T13:00:47.5702603Z ok  	github.com/cfgis/cfgms/features/steward/discovery	1.019s
+2026-12-08T13:00:47.5729048Z ok  	github.com/cfgis/cfgms/features/steward/dna	5.733s
+2026-12-08T13:00:47.5731809Z ok  	github.com/cfgis/cfgms/features/steward/dna/drift	1.027s
+2026-12-08T13:00:47.5732367Z ok  	github.com/cfgis/cfgms/features/steward/driftdiff	1.036s
+2026-12-08T13:00:47.5732899Z ok  	github.com/cfgis/cfgms/features/steward/execution	49.794s
+2026-12-08T13:00:47.5733435Z ok  	github.com/cfgis/cfgms/features/steward/factory	42.570s
+2026-12-08T13:00:47.5733998Z ok  	github.com/cfgis/cfgms/features/steward/modules/install	30.704s
+2026-12-08T13:00:50.7723865Z ok  	github.com/cfgis/cfgms/features/steward/modules/runtime	26.122s
+2026-12-08T13:00:50.7724775Z ok  	github.com/cfgis/cfgms/features/steward/operatorroster	13.968s
+2026-12-08T13:00:51.7116728Z ok  	github.com/cfgis/cfgms/features/steward/registration	12.189s
+2026-12-08T13:00:51.7123904Z ok  	github.com/cfgis/cfgms/features/steward/script_relay	3.983s
+2026-12-08T13:00:56.7661399Z ok  	github.com/cfgis/cfgms/features/steward/telemetry	8.289s
+2026-12-08T13:00:56.7669803Z ok  	github.com/cfgis/cfgms/features/steward/testing	1.024s
+2026-12-08T13:01:09.7163269Z ok  	github.com/cfgis/cfgms/features/tenant	16.649s
+2026-12-08T13:01:09.7163664Z ok  	github.com/cfgis/cfgms/features/tenant/security	3.371s
+2026-12-08T13:01:09.8561103Z ok  	github.com/cfgis/cfgms/features/terminal	14.178s
+2026-12-08T13:01:09.8561812Z ok  	github.com/cfgis/cfgms/features/terminal/shell	1.019s
+2026-12-08T13:01:09.8562593Z ok  	github.com/cfgis/cfgms/features/workflow/modules/m365	1.024s
+2026-12-08T13:01:09.8563288Z ok  	github.com/cfgis/cfgms/features/workflow/modules/m365/auth	1.573s
+2026-12-08T13:01:09.8564136Z ok  	github.com/cfgis/cfgms/features/workflow/modules/m365/conditional_access	1.028s
+2026-12-08T13:01:09.8565035Z ?   	github.com/cfgis/cfgms/features/workflow/modules/m365/conditional_access/cmd	[no test files]
+2026-12-08T13:01:09.8565946Z ok  	github.com/cfgis/cfgms/features/workflow/modules/m365/entra_admin_unit	1.072s
+2026-12-08T13:01:09.8566789Z ?   	github.com/cfgis/cfgms/features/workflow/modules/m365/entra_admin_unit/cmd	[no test files]
+2026-12-08T13:01:09.8567667Z ok  	github.com/cfgis/cfgms/features/workflow/modules/m365/entra_application	1.115s
+2026-12-08T13:01:09.8568549Z ?   	github.com/cfgis/cfgms/features/workflow/modules/m365/entra_application/cmd	[no test files]
+2026-12-08T13:01:09.8569401Z ok  	github.com/cfgis/cfgms/features/workflow/modules/m365/entra_group	1.065s
+2026-12-08T13:01:09.8570205Z ?   	github.com/cfgis/cfgms/features/workflow/modules/m365/entra_group/cmd	[no test files]
+2026-12-08T13:03:46.5563353Z ok  	github.com/cfgis/cfgms/scripts/complexity	12.719s
+2026-12-08T13:03:46.5563949Z ok  	github.com/cfgis/cfgms/scripts/complexity/analyzer	1.026s
+2026-12-08T13:03:46.5564581Z ok  	github.com/cfgis/cfgms/scripts/complexity/duplication/detector	1.074s
+2026-12-08T13:03:46.5565236Z ok  	github.com/cfgis/cfgms/scripts/complexity/duplication/gate	1.028s
+2026-12-08T13:03:46.5565861Z ok  	github.com/cfgis/cfgms/scripts/complexity/duplication/metrics	1.015s
+2026-12-08T13:03:46.5566328Z ok  	github.com/cfgis/cfgms/scripts/complexity/gate	1.017s
+2026-12-08T13:03:46.5566681Z ok  	github.com/cfgis/cfgms/scripts/complexity/metrics	1.016s
+2026-12-08T13:03:46.5567114Z ok  	github.com/cfgis/cfgms/scripts/lint-log-injection	1.175s
+2026-12-08T13:03:46.5567523Z ok  	github.com/cfgis/cfgms/scripts/sign-module-bundle	1.589s
+2026-12-08T13:03:46.5567967Z ok  	github.com/cfgis/cfgms/scripts/sign-steward-binary	1.048s
+2026-12-08T13:03:46.5568328Z ok  	github.com/cfgis/cfgms/test/compat	1.068s
+2026-12-08T13:03:46.5568619Z ?   	github.com/cfgis/cfgms/test/unit	[no test files]
+2026-12-08T13:03:47.8656457Z ok  	github.com/cfgis/cfgms/test/unit/build	5.245s
+2026-12-08T13:03:47.8656822Z ok  	github.com/cfgis/cfgms/test/unit/steward	1.064s
+2026-12-08T13:03:47.8657113Z ?   	github.com/cfgis/cfgms/web	[no test files]
+2026-12-08T13:03:47.8657334Z FAIL
+2026-12-08T13:03:48.7831960Z make: *** [Makefile:636: test-go-group-rest] Error 1
+2026-12-08T13:03:48.7847358Z ##[error]Process completed with exit code 2.
+2026-12-08T13:03:48.7917867Z ##[group]Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+2026-12-08T13:03:48.7918189Z with:
+2026-12-08T13:03:48.7918358Z   name: unit-test-results
+2026-12-08T13:03:48.7918562Z   path: coverage.out
+test-results.xml
+
+2026-12-08T13:03:48.7918793Z   retention-days: 5
+2026-12-08T13:03:48.7918971Z   if-no-files-found: warn
+2026-12-08T13:03:48.7919160Z   compression-level: 6
+2026-12-08T13:03:48.7919339Z   overwrite: false
+2026-12-08T13:03:48.7919512Z   include-hidden-files: false
+2026-12-08T13:03:48.7919706Z   archive: true
+2026-12-08T13:03:48.7919860Z env:
+2026-12-08T13:03:48.7920020Z   GO_VERSION: 1.27.4
+2026-12-08T13:03:48.7920190Z   GOTOOLCHAIN: local
+2026-12-08T13:03:48.7920355Z ##[endgroup]
+2026-12-08T13:03:48.9097076Z Multiple search paths detected. Calculating the least common ancestor of all paths
+2026-12-08T13:03:48.9098337Z The least common ancestor is /home/runner/work/cfgms/cfgms. This will be the root directory of the artifact
+2026-12-08T13:03:48.9110627Z ##[warning]No files were found with the provided path: coverage.out
+test-results.xml. No artifacts will be uploaded.
+2026-12-08T13:03:48.9279310Z ##[group]Run .github/scripts/resource-sampler.sh report "${RUNNER_TEMP}/resource-sampler-${GITHUB_JOB}" "resource-samples-unit-tests-rest.txt"
+2026-12-08T13:03:48.9280820Z [36;1m.github/scripts/resource-sampler.sh report "${RUNNER_TEMP}/resource-sampler-${GITHUB_JOB}" "resource-samples-unit-tests-rest.txt"[0m
+2026-12-08T13:03:48.9317898Z shell: /usr/bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-08T13:03:48.9318311Z env:
+2026-12-08T13:03:48.9318540Z   GO_VERSION: 1.27.4
+2026-12-08T13:03:48.9318804Z   GOTOOLCHAIN: local
+2026-12-08T13:03:48.9319056Z ##[endgroup]
+2026-12-08T13:03:48.9602125Z RESOURCE_PROFILE: os=linux cpu_peak_pct=100 mem_peak_mb=3906/15983 vm=4vCPU/15GB
+2026-12-08T13:03:48.9673988Z ##[group]Run actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+2026-12-08T13:03:48.9674311Z with:
+2026-12-08T13:03:48.9674503Z   name: resource-samples-unit-tests-rest
+2026-12-08T13:03:48.9674758Z   path: resource-samples-unit-tests-rest.txt
+2026-12-08T13:03:48.9674986Z   retention-days: 30
+2026-12-08T13:03:48.9675161Z   if-no-files-found: warn
+2026-12-08T13:03:48.9675361Z   compression-level: 6
+2026-12-08T13:03:48.9675539Z   overwrite: false
+2026-12-08T13:03:48.9675715Z   include-hidden-files: false
+2026-12-08T13:03:48.9675905Z   archive: true
+2026-12-08T13:03:48.9676058Z env:
+2026-12-08T13:03:48.9676206Z   GO_VERSION: 1.27.4
+2026-12-08T13:03:48.9676368Z   GOTOOLCHAIN: local
+2026-12-08T13:03:48.9676539Z ##[endgroup]
+2026-12-08T13:03:49.0862082Z With the provided path, there will be 1 file uploaded
+2026-12-08T13:03:49.0902229Z Artifact name is valid!
+2026-12-08T13:03:49.0902682Z Root directory input is valid!
+2026-12-08T13:03:49.3244085Z Uploading artifact: resource-samples-unit-tests-rest.zip
+2026-12-08T13:03:49.3276738Z Beginning upload of artifact content to blob storage
+2026-12-08T13:03:49.4617464Z Uploaded bytes 806
+2026-12-08T13:03:49.4915277Z Finished uploading artifact content to blob storage!
+2026-12-08T13:03:49.4916250Z SHA256 digest of uploaded artifact is b98b0b16d773ea3ebda1294f48bac99044d9c57ff065a920a39a2b2820e62c87
+2026-12-08T13:03:49.4917215Z Finalizing artifact upload
+2026-12-08T13:03:49.9274327Z Artifact resource-samples-unit-tests-rest successfully finalized. Artifact ID 16169897239
+2026-12-08T13:03:49.9275644Z Artifact resource-samples-unit-tests-rest has been successfully uploaded! Final size is 806 bytes. Artifact ID is 16169897239
+2026-12-08T13:03:49.9278036Z Artifact download URL: https://github.com/cfg-is/cfgms/actions/runs/48064745893/artifacts/16169897239
+2026-12-08T13:03:49.9460642Z Post job cleanup.
+2026-12-08T13:03:50.0199255Z [command]/usr/bin/git version
+2026-12-08T13:03:50.0271728Z git version 2.56.1
+2026-12-08T13:03:50.0303163Z Temporarily overriding HOME='/home/runner/work/_temp/c8d8e3b1-80da-4a24-90f8-51ae7c487da1' before making global git config changes
+2026-12-08T13:03:50.0304169Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T13:03:50.0307093Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/cfgms/cfgms
+2026-12-08T13:03:50.1069335Z /home/runner/work/_temp/git-credentials-8abd5c88-5534-464e-9fdd-e595074cbe9a.config
+2026-12-08T13:03:50.1077330Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/cfgms/cfgms/.git.path \/home\/runner\/work\/_temp\/git\-credentials\-8abd5c88\-5534\-464e\-9fdd\-e595074cbe9a\.config
+2026-12-08T13:03:50.1109562Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/home/runner/work/cfgms/cfgms/.git/worktrees/*.path
+2026-12-08T13:03:50.1129337Z /home/runner/work/_temp/git-credentials-8abd5c88-5534-464e-9fdd-e595074cbe9a.config
+2026-12-08T13:03:50.1136673Z [command]/usr/bin/git config --local --unset includeif.gitdir:/home/runner/work/cfgms/cfgms/.git/worktrees/*.path \/home\/runner\/work\/_temp\/git\-credentials\-8abd5c88\-5534\-464e\-9fdd\-e595074cbe9a\.config
+2026-12-08T13:03:50.1164105Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git.path
+2026-12-08T13:03:50.1183419Z /github/runner_temp/git-credentials-8abd5c88-5534-464e-9fdd-e595074cbe9a.config
+2026-12-08T13:03:50.1188898Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git.path \/github\/runner_temp\/git\-credentials\-8abd5c88\-5534\-464e\-9fdd\-e595074cbe9a\.config
+2026-12-08T13:03:50.1216810Z [command]/usr/bin/git config --local --get-all includeif.gitdir:/github/workspace/.git/worktrees/*.path
+2026-12-08T13:03:50.1236749Z /github/runner_temp/git-credentials-8abd5c88-5534-464e-9fdd-e595074cbe9a.config
+2026-12-08T13:03:50.1241107Z [command]/usr/bin/git config --local --unset includeif.gitdir:/github/workspace/.git/worktrees/*.path \/github\/runner_temp\/git\-credentials\-8abd5c88\-5534\-464e\-9fdd\-e595074cbe9a\.config
+2026-12-08T13:03:50.1269152Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T13:03:50.1506150Z Removing credentials config '/home/runner/work/_temp/git-credentials-8abd5c88-5534-464e-9fdd-e595074cbe9a.config'
+2026-12-08T13:03:50.1638314Z Cleaning up orphan processes
+2026-12-08T13:03:50.1898610Z Terminate orphan process: pid (36121) (sleep)

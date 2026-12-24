@@ -1,0 +1,10 @@
+{
+ "conclusion": "failure",
+ "event": "pull_request",
+ "head_branch": "feature/epic-6537-slice-2",
+ "head_sha": "e7dbd7583810e277e01462d35c9f3084ace119d7",
+ "id": 47832656707,
+ "name": "Test Suite Validation",
+ "run_attempt": 1,
+ "workflow_id": 178544154
+}

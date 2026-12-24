@@ -1,0 +1,109 @@
+{
+ "jobs": [
+  {
+   "conclusion": "success",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667850882,
+   "name": "architecture-check",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "success",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667851064,
+   "name": "complexity-gate",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "failure",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667851258,
+   "name": "duplication-gate",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667852837,
+   "name": "changes",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667852917,
+   "name": "unit-tests-controller-core",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667852961,
+   "name": "integration-tests",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667853148,
+   "name": "unit-tests-scripts",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667853395,
+   "name": "unit-tests-api",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667854000,
+   "name": "unit-tests-heavy-providers",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127667854068,
+   "name": "unit-tests-rest",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "success",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127668460477,
+   "name": "integration-tests",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127668462075,
+   "name": "unit-tests",
+   "run_id": 42149154506,
+   "status": "completed"
+  },
+  {
+   "conclusion": "success",
+   "head_sha": "7ac1b94ee110882da27966b7efbed483593a597f",
+   "id": 127669377280,
+   "name": "test-summary",
+   "run_id": 42149154506,
+   "status": "completed"
+  }
+ ],
+ "total_count": 13
+}

@@ -1,0 +1,14 @@
+{
+ "base": {
+  "ref": "develop"
+ },
+ "draft": false,
+ "head": {
+  "ref": "feature/epic-6872-slice-1",
+  "sha": "383a7d896162f174af1fb0f8f231dab7069c421d"
+ },
+ "number": 6876,
+ "state": "open",
+ "title": "cmd/steward: build the steward once in TestStatusPrintsBakedRootFingerprints (Issue #6872)",
+ "updated_at": "2026-12-08T11:53:42Z"
+}

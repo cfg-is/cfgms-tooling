@@ -1,0 +1,100 @@
+[
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "pipeline/orc-md-red-green-audit-notes",
+   "sha": "091af274ba8f2daa31a326f0e6efdc296d1ead6f"
+  },
+  "number": 6879,
+  "state": "open",
+  "title": "orc: red and green PR events, audit notes go to cfgms-memory, REST fallback and interim capacity override (no story)",
+  "updated_at": "2026-12-08T13:28:16Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6880-slice-1",
+   "sha": "0fb801354c2e447139fb5ccb3722ef136e4f81d3"
+  },
+  "number": 6890,
+  "state": "open",
+  "title": "cfg: escape control characters in OS secret-store error text (Issue #6880)",
+  "updated_at": "2026-12-08T13:27:20Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6881-slice-1",
+   "sha": "3c08f1938f42fd41b02b632d7e50843f42746d13"
+  },
+  "number": 6888,
+  "state": "open",
+  "title": "oskeychain: kernel keyring del treats only ENOKEY as an absent key (Issue #6881)",
+  "updated_at": "2026-12-08T13:27:17Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6621-slice-5",
+   "sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c"
+  },
+  "number": 6887,
+  "state": "open",
+  "title": "trigger: store a set-up grant with schedules and triggers, checked at set-up and at fire (Issue #6621)",
+  "updated_at": "2026-12-08T13:27:14Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6878-slice-1",
+   "sha": "fd1afdad67fc6de6938cfa01ec87b0fcde2d631c"
+  },
+  "number": 6884,
+  "state": "open",
+  "title": "dispatcher: pinned-prepare tests re-queue with a timeout every dispatched entry exceeds (Issue #6878)",
+  "updated_at": "2026-12-08T13:26:57Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/epic-6725-slice-1",
+   "sha": "526c5242dd33dbad97d7518da2c53a7b9c7e3373"
+  },
+  "number": 6883,
+  "state": "open",
+  "title": "sqlitefile: Prepare resolves a file: name the way SQLite does; fleet DNA opens the bare path (Issue #6725)",
+  "updated_at": "2026-12-08T13:14:37Z"
+ },
+ {
+  "base": {
+   "ref": "develop"
+  },
+  "draft": false,
+  "head": {
+   "ref": "feature/ci-trim-c3-validator-queue-stub",
+   "sha": "1ebce270337ddf431a634de9852c39f35a6df214"
+  },
+  "number": 6882,
+  "state": "open",
+  "title": "ci: add merge-queue validator stub (no story)",
+  "updated_at": "2026-12-08T11:58:14Z"
+ }
+]

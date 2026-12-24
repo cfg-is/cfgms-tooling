@@ -1,0 +1,85 @@
+{
+ "jobs": [
+  {
+   "conclusion": "success",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861264025,
+   "name": "integration-tests",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861264325,
+   "name": "unit-tests-api",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861264691,
+   "name": "changes",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861265190,
+   "name": "unit-tests",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861319338,
+   "name": "integration-tests",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861338736,
+   "name": "unit-tests-controller-core",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861342788,
+   "name": "unit-tests-rest",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861343571,
+   "name": "unit-tests-scripts",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112861344058,
+   "name": "unit-tests-heavy-providers",
+   "run_id": 37641471938,
+   "status": "completed"
+  },
+  {
+   "conclusion": "failure",
+   "head_sha": "a13485a7a158afa199dc56f096830ce327466c88",
+   "id": 112863038057,
+   "name": "test-summary",
+   "run_id": 37641471938,
+   "status": "completed"
+  }
+ ],
+ "total_count": 10
+}
