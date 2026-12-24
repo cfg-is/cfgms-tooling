@@ -281,6 +281,23 @@ class TestPrivatePublishCheck(PrivateCase):
         self.assertNotIn("submit again later", rejected)
         self.assert_nothing_private_is_public()
 
+    def test_a_deny_word_in_a_name_public_on_develop_does_not_count(self):
+        self.f.commit_on("develop", {"src/unauthorized_handler.go":
+                                     "package src\n\n// Reject unauthorized callers.\nvar A = 1\n"})
+        self.f.plan({"owner": [
+            [write("src/unauthorized_handler.go",
+                   "package src\n\nvar A = 2\n\n// Reject unauthorized callers.\n"),
+             submit(1, subject="src: set A to 2", claim="Sets A to 2.\n")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assertNotIn("public_text_refused", self.slice_reasons())
+        self.assert_nothing_private_is_public()
+
     def test_a_binary_file_is_checked_and_published(self):
         png = "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
         self.f.plan({"owner": [

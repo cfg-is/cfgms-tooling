@@ -1660,6 +1660,13 @@ literal that is exactly `"unauthorized"` or `401 Unauthorized`, and an
 exception does not hide a second hit). An exception that the item's own
 title or body uses is off for that run (PREPARE keeps only the exception
 ids, `off_exceptions`). The verdict names are checked in prose only.
+A deny word does not count in a name that is public already on the exact
+base of the slice's diff: the path of a file that exists in the base, or a
+prose part that stands verbatim in the base text of the same file (the old
+path of a renamed file), such as an existing test name on an edited line.
+This is for the deny words only (item terms, ids, verdict names and copies
+always count); a deny phrase made across an old and a new part counts, and
+a base read that fails counts the hit.
 Prose is: titles, bodies, claims;
 file paths split at `/ . _ -`; and in added lines the comments of every
 form of the file type (`//`, `/* */` also over several lines, `#`, `--`,

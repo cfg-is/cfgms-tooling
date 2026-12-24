@@ -705,6 +705,118 @@ class GitRepo:
         shutil.rmtree(self.root, ignore_errors=True)
 
 
+class TestPublicNames(unittest.TestCase):
+    """A deny word in a name that is public already (on the base of the
+    diff) does not count: the owner cannot reword it. Item terms always
+    count, and a base that cannot be read counts every hit."""
+
+    def setUp(self):
+        self.g, _ = guard()
+        self.r = GitRepo()
+        self.addCleanup(self.r.cleanup)
+
+    def run_git(self, *args):
+        return self.r.git(*args, check=False)
+
+    def hits(self, base_tree, tree, base=None):
+        base = base or PG.BaseFiles(self.run_git, base_tree, tree)
+        return sorted({(h.kind, h.term) for h in
+                       self.g.check_diff(self.r.diff(base_tree, tree), base=base)})
+
+    def seed(self, path, content):
+        self.r.write(path, content)
+        return self.r.commit()
+
+    def test_an_edited_line_of_an_existing_test_name(self):
+        b = self.seed("pkg/auth/login_test.go",
+                      "package auth\n\nfunc TestLoginUnauthorized(t *testing.T) {\n\tt.Log(1)\n}\n")
+        self.r.write("pkg/auth/login_test.go",
+                     "package auth\n\nfunc TestLoginUnauthorized(t *testing.T) { // retry once\n\tt.Log(2)\n}\n")
+        t = self.r.commit()
+        self.assertEqual(self.hits(b, t), [])
+        # without the base the same diff hits
+        self.assertIn(("deny_word", "unauthorized"),
+                      sorted({(h.kind, h.term) for h in self.g.check_diff(self.r.diff(b, t))}))
+
+    def test_a_changed_existing_file_with_such_a_name(self):
+        b = self.seed("pkg/auth/unauthorized_handler.go", "package auth\n\nvar a = 1\n")
+        self.r.write("pkg/auth/unauthorized_handler.go", "package auth\n\nvar a = 2\n")
+        self.assertEqual(self.hits(b, self.r.commit()), [])
+
+    def test_a_new_file_with_such_a_name_hits(self):
+        b = self.seed("pkg/auth/unauthorized_handler.go", "package auth\n")
+        self.r.write("pkg/auth/unauthorized_view.go", "package auth\n")
+        self.assertIn(("deny_word", "unauthorized"), self.hits(b, self.r.commit()))
+
+    def test_a_renamed_file_reads_its_old_text_and_checks_its_new_path(self):
+        text = "package auth\n\n// Reject unauthorized callers early.\nvar a = 1\nvar b = 2\nvar c = 3\n"
+        b = self.seed("pkg/auth/gate.go", text)
+        self.r.git("mv", "pkg/auth/gate.go", "pkg/auth/door.go")
+        t = self.r.commit()
+        self.assertEqual(self.hits(b, t), [])
+        self.r.git("mv", "pkg/auth/door.go", "pkg/auth/unauthorized_door.go")
+        t2 = self.r.commit()
+        self.assertIn(("deny_word", "unauthorized"), self.hits(t, t2))
+
+    def test_an_item_term_in_an_existing_file_hits(self):
+        # the comment part is verbatim in the base: its item term still counts
+        b = self.seed("pkg/a.go", "package a\n\nvar a = 1 // keep the replay window short\n")
+        self.r.write("pkg/a.go", "package a\n\nvar a = 2 // keep the replay window short\n")
+        t = self.r.commit()
+        self.assertIn("item_term", {k for k, _ in self.hits(b, t)})
+        # a verdict name is checked in prose only: in a public part it counts too
+        b2 = self.seed("pkg/v.go", "package a\n\nvar v = 1 // keep entries in store\n")
+        self.r.write("pkg/v.go", "package a\n\nvar v = 2 // keep entries in store\n")
+        t2 = self.r.commit()
+        g = self.g.with_terms([["keep", "entries", "in", "store"]])
+        found = {(h.kind, h.term) for h in g.check_diff(
+            self.r.diff(b2, t2), base=PG.BaseFiles(self.run_git, b2, t2))}
+        self.assertIn(("item_term", "keep entries in store"), found)
+
+    def test_a_failed_base_read_counts_the_hit(self):
+        b = self.seed("pkg/auth/unauthorized_handler.go",
+                      "package auth\n\n// Reject unauthorized callers.\nvar a = 1\n")
+        self.r.write("pkg/auth/unauthorized_handler.go",
+                     "package auth\n\nvar a = 2\n// Reject unauthorized callers.\n")
+        t = self.r.commit()
+        self.assertEqual(self.hits(b, t), [])
+
+        def broken(*args):
+            raise OSError("no git")
+        self.assertIn(("deny_word", "unauthorized"),
+                      self.hits(b, t, base=PG.BaseFiles(broken, b, t)))
+        failing = PG.BaseFiles(lambda *a: self.r.git("no-such-command", check=False), b, t)
+        self.assertIn(("deny_word", "unauthorized"), self.hits(b, t, base=failing))
+        # the base of another diff is not this diff's base
+        self.assertIn(("deny_word", "unauthorized"),
+                      self.hits(b, t, base=PG.BaseFiles(self.run_git, self.r.base, t)))
+
+    def test_an_old_comment_and_a_new_sentence_with_a_deny_word_hits(self):
+        # the old comment is on an added line, in one run with the new one
+        b = self.seed("pkg/a.go", "package a\n\nvar a = 1 // Reject unauthorized callers.\n")
+        self.r.write("pkg/a.go", "package a\n\nvar a = 2 // Reject unauthorized callers.\n"
+                                 "// The attacker sends a forged cursor.\n")
+        t = self.r.commit()
+        self.assertIn("+var a = 2 // Reject unauthorized callers.\n+// The attacker",
+                      self.r.diff(b, t))
+        found = self.hits(b, t)
+        self.assertIn(("deny_word", "attacker"), found)
+        self.assertNotIn(("deny_word", "unauthorized"), found)
+
+    def test_a_phrase_made_across_an_old_and_a_new_part_hits(self):
+        # the old line moves, so it is an added line next to the new one
+        b = self.seed("docs/a.md", "Plain words about sql\nA\nB\n")
+        self.r.write("docs/a.md", "A\nB\nPlain words about sql\ninjection-free queries\n")
+        t = self.r.commit()
+        self.assertIn("+Plain words about sql\n+injection-free", self.r.diff(b, t))
+        self.assertIn(("deny_word", "sql injection"), self.hits(b, t))
+
+    def test_a_part_inside_a_longer_word_is_not_public(self):
+        b = self.seed("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n")
+        self.r.write("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n// bypass\n")
+        self.assertIn(("deny_word", "bypass"), self.hits(b, self.r.commit()))
+
+
 class TestDiffHiddenText(unittest.TestCase):
     """A term of the private body ("replay window") placed where a looser
     reader of the diff would not look. Each case must be found."""

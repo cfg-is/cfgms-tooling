@@ -80,6 +80,16 @@ exact form is taken out; another deny word in the same text still hits. An
 exception that the item's own title or body uses (exceptions_in) is off in
 its run: such a phrase can name the item's weakness. The guard data keeps
 only the ids (`off_exceptions`), not the text.
+
+Names that are public already (check_diff with a BaseFiles of the diff's
+exact base): a deny word does not count in the path of a file that exists
+in the base, nor in a prose part that stands verbatim (at word borders) in
+the base text of the same file (the old path of a renamed file). The owner
+cannot reword such a name. This is for the deny words only: item ids,
+markers, item terms, verdict names and copies always count. In a run of
+lines, a deny term counts unless it is inside a public part, so a phrase
+made across an old and a new part still hits. A base read that fails
+counts the hit.
 """
 
 import hashlib
@@ -413,7 +423,9 @@ class Guard:
         raw = text or ""
         return self._code_hits(where, raw, words(raw), _words_keep_paths(raw))
 
-    def check_prose(self, where, text):
+    def check_prose(self, where, text, deny=True, deny_skip=frozenset()):
+        """All rules. deny=False: no deny-word check (text that is already
+        public); deny_skip: deny words and phrases that do not count."""
         raw = text or ""
         ws, tw = words(raw), _words_keep_paths(raw)
         hits = self._code_hits(where, raw, ws, tw)
@@ -424,7 +436,8 @@ class Guard:
             if _hash(g) in self.title_grams:
                 hits.append(Hit(where, "title_copy", " ".join(g)))
                 break
-        hits += deny_hits(where, raw, self.off)
+        if deny:
+            hits += deny_hits(where, raw, self.off, deny_skip)
         return hits
 
     def check_texts(self, texts):
@@ -434,27 +447,41 @@ class Guard:
             out += self.check_prose(where, text)
         return out
 
-    def check_diff(self, diff_text):
+    def check_diff(self, diff_text, base=None):
         """The added lines of a unified diff (git diff -U0): the path of each
         changed file (split at `/ . _ -`) and the prose parts of its added
         lines as prose, every added line as code, and each run of
-        consecutive added lines again as one text."""
+        consecutive added lines again as one text.
+
+        base (BaseFiles): the base of the diff. A deny word does not count
+        in the path of a file that exists in the base, nor in a prose part
+        that stands verbatim in the base version of the same file (the old
+        path of a renamed file): those names are public already, and the
+        owner cannot reword them. Only the deny words: the item's own
+        terms, ids, markers and copies always count. A base that cannot be
+        read counts every hit."""
         out = []
         for path, lines in added_lines(diff_text):
             path = _shown(path)
-            out += self.check_prose(f"path {path}", _PATH_SPLIT.sub(" ", path))
+            out += self.check_prose(f"path {path}", _PATH_SPLIT.sub(" ", path),
+                                    deny=not (base is not None and base.has(path)))
+            public = base.public_test(path) if base is not None else (lambda _part: False)
             lines, binary = file_lines(lines)
             if is_lock_file(path):
                 lines = [(ln, _LOCK_HASH.sub(" ", t)) for ln, t in lines]
             parts_of = prose_parts(path, lines, kind="prose" if binary else None)
             seen_run = set()
             for run in _runs(lines):
+                old_terms = set()       # deny terms inside public parts of the run
                 for ln, text in run:
                     where = f"{path} line {ln}"
                     hits = self.check_code(where, text)
                     seen = {(h.kind, h.term) for h in hits}
                     for part in parts_of[ln]:
-                        for h in self.check_prose(where, part):
+                        old = public(part)
+                        if old:
+                            old_terms |= deny_terms(part, self.off)
+                        for h in self.check_prose(where, part, deny=not old):
                             if (h.kind, h.term) not in seen:
                                 seen.add((h.kind, h.term))
                                 hits.append(h)
@@ -464,8 +491,10 @@ class Guard:
                     continue
                 where = f"{path} lines {run[0][0]}-{run[-1][0]}"
                 joined = self.check_code(where, " ".join(t for _ln, t in run))
+                # a deny term found only inside public parts does not count;
+                # one made across a public and a new part does
                 joined += self.check_prose(where, " ".join(
-                    p for ln, _t in run for p in parts_of[ln]))
+                    p for ln, _t in run for p in parts_of[ln]), deny_skip=frozenset(old_terms))
                 for h in joined:
                     if (h.kind, h.term) not in seen_run:
                         seen_run.add((h.kind, h.term))
@@ -496,18 +525,109 @@ def deny_words(raw, off=frozenset()):
     return out
 
 
-def deny_hits(where, raw, off=frozenset()):
+def _deny_word(w):
+    return w in DENY_WORDS or any(w.startswith(s) for s in DENY_STEMS)
+
+
+def deny_terms(raw, off=frozenset()):
+    """Every deny word and deny phrase in `raw`."""
+    ws = deny_words(raw, off)
+    out = {w for w in ws if _deny_word(w)}
+    out |= {" ".join(p) for p in DENY_PHRASES if _has_run(ws, p)}
+    return out
+
+
+def deny_hits(where, raw, off=frozenset(), skip=frozenset()):
     hits = []
     ws = deny_words(raw, off)
     for w in ws:
-        if w in DENY_WORDS or any(w.startswith(s) for s in DENY_STEMS):
+        if _deny_word(w) and w not in skip:
             hits.append(Hit(where, "deny_word", w))
             break
     for p in DENY_PHRASES:
-        if _has_run(ws, p):
+        if " ".join(p) not in skip and _has_run(ws, p):
             hits.append(Hit(where, "deny_word", " ".join(p)))
             break
     return hits
+
+
+class BaseFiles:
+    """The base tree of a diff, read through git: which paths exist in it,
+    and the base text of a file (the old path for a renamed file). Every
+    read that fails, or a file larger than DIFF_CAP, reads as "not there",
+    so the hit counts (closed)."""
+
+    def __init__(self, run_git, base_tree, tree):
+        """run_git(*args) -> CompletedProcess with bytes stdout (no raise
+        for an exit code; it may raise for a host error)."""
+        self._git = run_git
+        self._base = base_tree
+        self._texts = {}
+        self.renames = {}
+        try:
+            proc = run_git(*DIFF_CONFIG, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                           "-M", "--name-status", "-z", base_tree, tree, "--")
+            if proc.returncode == 0:
+                self.renames = parse_renames(proc.stdout)
+        except Exception:                                   # noqa: BLE001 - closed
+            self.renames = {}
+
+    def _call(self, *args):
+        try:
+            return self._git(*args)
+        except Exception:                                   # noqa: BLE001 - closed
+            return None
+
+    def has(self, path):
+        """True when `path` is a file of the base tree."""
+        if "\ufffd" in path:
+            return False
+        proc = self._call("cat-file", "-t", f"{self._base}:{path}")
+        return proc is not None and proc.returncode == 0 and proc.stdout.strip() == b"blob"
+
+    def text(self, path):
+        """The base text of `path` (or of the path it was renamed from), or None."""
+        src = self.renames.get(path, path)
+        if src not in self._texts:
+            t = None
+            if "\ufffd" not in src and self.has(src):
+                proc = self._call("cat-file", "blob", f"{self._base}:{src}")
+                if proc is not None and proc.returncode == 0 and len(proc.stdout) <= DIFF_CAP:
+                    t = proc.stdout.decode("utf-8", "surrogateescape")
+            self._texts[src] = t
+        return self._texts[src]
+
+    def public_test(self, path):
+        """A test: is this prose part verbatim in the base text of `path`
+        (as a whole, not inside a longer word)?"""
+        def public(part):
+            part = (part or "").strip()
+            if not part:
+                return False
+            text = self.text(path)
+            if text is None:
+                return False
+            rx = (r"(?<![A-Za-z0-9_])" if re.match(r"\w", part) else "") + re.escape(part) + \
+                (r"(?![A-Za-z0-9_])" if re.search(r"\w$", part) else "")
+            return re.search(rx, text) is not None
+        return public
+
+
+def parse_renames(raw):
+    """{new path: old path} of `git diff -M --name-status -z` output."""
+    fields = bytes(raw).split(b"\0")
+    out, i = {}, 0
+    while i < len(fields) and fields[i]:
+        status = fields[i].decode("ascii", "replace")
+        if status[:1] in ("R", "C") and i + 2 < len(fields):
+            if status[:1] == "R":
+                old = fields[i + 1].decode("utf-8", "surrogateescape")
+                new = fields[i + 2].decode("utf-8", "surrogateescape")
+                out[_shown(new)] = _shown(old)
+            i += 3
+        else:
+            i += 2
+    return out
 
 
 # --- diffs ----------------------------------------------------------------------------

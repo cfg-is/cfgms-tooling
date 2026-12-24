@@ -1503,7 +1503,10 @@ class EpicSupervisor(sup.Supervisor):
             if len(diff) > publicguard.DIFF_CAP:
                 return [head, "  - the diff is larger than the check reads; split the slice"], \
                     "public_text_refused"
-            hits += g.check_diff(publicguard.decode_diff(diff))
+            # the exact base of this diff, for names that are public already
+            base = publicguard.BaseFiles(
+                lambda *a: self.repo.git(*a, check=False, timeout=120), base_tree, tree)
+            hits += g.check_diff(publicguard.decode_diff(diff), base=base)
         except publicguard.DiffUnreadable as exc:
             # The content of a file, not the host: say which file. The file
             # name goes to rejected.md only.
