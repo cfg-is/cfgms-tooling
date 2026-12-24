@@ -1030,6 +1030,17 @@ class TestUnionOfScans(TestBlockSignsOutsideCode):
                         with self.subTest(path=path, scan=scan.__name__, line=ln):
                             self.assertIn(p, union[ln])
 
+    def test_a_phrase_over_two_lines_is_found_in_the_parts_of_one_scan(self):
+        # line B holds "x", a code string for the scan that sees no block:
+        # that part must not break the title run over the two lines
+        for path, head, tail in [
+                ("pkg/x/a_test.go", "package x\n\n// press ` to open\nconst f = `\n", "`\n"),
+                ("web/src/a.ts", "const t = p.replace(/\\//g, '-') + `\n", "`;\n")]:
+            with self.subTest(path=path):
+                old = head + self.FX + 'line A\nline B "x"\n' + self.FX + tail
+                new = old.replace('line A\nline B "x"', 'the revocation entries\nvanish when "x"')
+                self.assertIn("title_copy", {k for k, _t in self.found(path, old, new)})
+
 
 class TestDiffHiddenText(unittest.TestCase):
     """A term of the private body ("replay window") placed where a looser

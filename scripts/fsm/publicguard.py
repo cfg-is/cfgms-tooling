@@ -498,11 +498,12 @@ class Guard:
             if is_lock_file(path):
                 lines = [(ln, _LOCK_HASH.sub(" ", t)) for ln, t in lines]
             if binary or dep:
-                parts_of = prose_parts(path, lines, kind="prose")
+                scans = prose_scans(path, lines, kind="prose")
             elif base is not None:
-                parts_of = self._whole_file_parts(base, path, lines, plain)
+                scans = self._whole_file_scans(base, path, lines, plain)
             else:
-                parts_of = prose_parts(path, lines)
+                scans = prose_scans(path, lines)
+            parts_of = union_parts(scans)
             # the deny check of a dependency line reads it without its
             # package names, URLs and versions (the owner cannot reword them)
             deny_of = ({ln: [dependency_text(path, t)] for ln, t in lines} if dep else None)
@@ -529,11 +530,16 @@ class Guard:
                 where = f"{path} lines {run[0][0]}-{run[-1][0]}"
                 joined = self.check_code(where, " ".join(t for _ln, t in run))
                 # a deny term found only inside public parts does not count;
-                # one made across a public and a new part does
-                joined += self.check_prose(where, " ".join(
-                    p for ln, _t in run for p in parts_of[ln]), deny_skip=frozenset(old_terms),
-                    deny_text=(" ".join(p for ln, _t in run for p in deny_of[ln])
-                               if deny_of else None))
+                # one made across a public and a new part does. Each scan is
+                # joined on its own too: in the union, a part that only the
+                # other scan finds can stand between the end of one line and
+                # the start of the next, and break a phrase that spans them
+                deny_text = (" ".join(p for ln, _t in run for p in deny_of[ln])
+                             if deny_of else None)
+                for text in dict.fromkeys(" ".join(p for ln, _t in run for p in m[ln])
+                                          for m in (parts_of, *scans)):
+                    joined += self.check_prose(where, text, deny_skip=frozenset(old_terms),
+                                               deny_text=deny_text)
                 for h in joined:
                     if (h.kind, h.term) not in seen_run:
                         seen_run.add((h.kind, h.term))
@@ -541,14 +547,14 @@ class Guard:
         return out
 
     @staticmethod
-    def _whole_file_parts(base, path, lines, plain):
-        """The prose parts of the added lines, with the block state of the
+    def _whole_file_scans(base, path, lines, plain):
+        """The prose_scans maps of the added lines, with the block state of the
         whole new file: a changed line inside a string or comment that
         opened before the hunk is read as prose. The new file is read from
         the tree the diff is checked against. A file that cannot be read,
         is not plain UTF-8, or does not hold the added lines as the diff
         shows them: every added line is prose (closed)."""
-        all_prose = {ln: [t] for ln, t in lines}
+        all_prose = [{ln: [t] for ln, t in lines}]
         if not plain:
             return all_prose
         text = base.new_text(path)
@@ -561,8 +567,8 @@ class Guard:
             flines = [_LOCK_HASH.sub(" ", t) for t in flines]
         if any(ln < 1 or ln > len(flines) or flines[ln - 1] != t for ln, t in lines):
             return all_prose
-        full = prose_parts(path, list(enumerate(flines, 1)), known_start=True)
-        return {ln: full[ln] for ln, _t in lines}
+        full = prose_scans(path, list(enumerate(flines, 1)), known_start=True)
+        return [{ln: m[ln] for ln, _t in lines} for m in full]
 
 
 def deny_words(raw, off=frozenset()):
@@ -1080,10 +1086,20 @@ def prose_parts(path, lines, kind=None, known_start=False):
     (_open_sign). Each scan misses shapes the other one catches, and a
     fuller lexer only moves the misses. This is on purpose: a false hit
     costs the owner a rewording, a miss is public."""
+    return union_parts(prose_scans(path, lines, kind, known_start))
+
+
+def prose_scans(path, lines, kind=None, known_start=False):
+    """The {line number: [prose parts]} map of each block scan (see
+    prose_parts). A text joined over several lines is made from each map
+    on its own: the parts of one map stand in the order of the file."""
     kind = kind or _kind(path)
-    a = _scan_parts(lines, kind, known_start, _simple_open_sign)
-    b = _scan_parts(lines, kind, known_start, _open_sign)
-    return {ln: a[ln] + [p for p in b[ln] if p not in a[ln]] for ln in a}
+    return [_scan_parts(lines, kind, known_start, s) for s in (_simple_open_sign, _open_sign)]
+
+
+def union_parts(scans):
+    """One map with the parts of every map in `scans`, each part once a line."""
+    return {ln: list(dict.fromkeys(p for m in scans for p in m[ln])) for ln in scans[0]}
 
 
 def _scan_parts(lines, kind, known_start, open_sign):
