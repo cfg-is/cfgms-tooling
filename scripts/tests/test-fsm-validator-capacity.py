@@ -191,6 +191,8 @@ class CallSiteKinds(unittest.TestCase):
         rec = Recorder()
         fake = types.SimpleNamespace(
             params={"key": "epic-900"}, x={}, run=self._run(),
+            # the key state of a public run (EpicSupervisor.__init__)
+            private=False, token=None, key_error="",
             read_token=lambda: ("token", "ok"), log=lambda *a, **k: None,
             svc=types.SimpleNamespace(capacity=rec, credentials_file=lambda: str(self.tmp / "none")))
         with mock.patch.dict(os.environ, {"CFGMS_FSM_ALLOW_NO_LEASE": "1"}):

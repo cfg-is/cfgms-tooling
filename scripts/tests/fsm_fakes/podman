@@ -287,6 +287,14 @@ def apply_agent(actions, ws, out, sess=None, ctx=None, private=None):
             p.write_bytes(src.read_bytes())
         elif op == "memory":
             (Path(private["memory"]) / act["name"]).write_text(act["content"])
+        elif op == "write_hex":
+            p = ws / act["path"]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(bytes.fromhex(act["hex"]))
+        elif op == "guard":
+            # the host's check data changes before the next submit (a test
+            # of the host side only: a real agent cannot reach the run dir)
+            guard_hook(act)
         elif op == "exit":
             code = int(act["code"])
     return code

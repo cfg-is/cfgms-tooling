@@ -333,7 +333,7 @@ class TestDiff(unittest.TestCase):
         def one(path, text):
             return PG.prose_parts(path, [(1, text)])[1]
         self.assertEqual(one("a.go", "x := 1 // a note"), [" a note"])
-        self.assertEqual(one("a.go", 'u := "https://x/y"'), ["https://x/y"])
+        self.assertEqual(one("a.go", 'u := "https://x/y"'), ['"https://x/y"'])
         self.assertEqual(one("a.go", "func TestX(t *testing.T) {"), ["TestX"])
         self.assertIn("refuses it", one("a.go", 't.Run("refuses it", func(t *testing.T) {'))
         self.assertEqual(one("a.py", "def test_it():  # why"), ["test_it", " why"])
@@ -499,14 +499,12 @@ class TestReviewProbes(unittest.TestCase):
         self.assertEqual(PG.safe_where("claim"), "claim")
         self.assertEqual(PG.safe_where("anything else"), "text")
 
-    def test_nul_or_invalid_utf8_refuses(self):
-        with self.assertRaises(PG.DiffUnreadable):
-            PG.decode_diff(b"+a\x00b\n")
-        with self.assertRaises(PG.DiffUnreadable):
-            PG.decode_diff(b"+caf\xe9\n")
+    def test_decode_diff_keeps_every_byte(self):
         with self.assertRaises(PG.DiffUnreadable):
             PG.decode_diff("text, not bytes")
         self.assertEqual(PG.decode_diff("+caf\u00e9\n".encode()), "+caf\u00e9\n")
+        raw = b"+a\x00b\xe9\n"
+        self.assertEqual(PG.decode_diff(raw).encode("utf-8", "surrogateescape"), raw)
 
     def test_verdict_file_names_are_terms(self):
         mem = Path(tempfile.mkdtemp(prefix="pg-mem-"))
@@ -526,6 +524,142 @@ class TestReviewProbes(unittest.TestCase):
             self.assertEqual(PG.verdict_terms(str(mem / "none"), 912345678), [])
         finally:
             subprocess.run(["rm", "-rf", str(mem)], check=False)
+
+
+def raw_diff(path, body_lines, new=True):
+    """A diff as git prints it, as bytes, for added lines given as bytes
+    (a line with a line end in it is two lines, as git prints them)."""
+    body_lines = [part for ln in body_lines for part in ln.split(b"\n")]
+    mode = b"new file mode 100644\n" if new else b""
+    old = b"/dev/null" if new else b"a/" + path.encode()
+    hdr = (b"diff --git a/" + path.encode() + b" b/" + path.encode() + b"\n" + mode +
+           b"index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n"
+           b"--- " + old + b"\n+++ b/" + path.encode() + b"\n" +
+           f"@@ -0,0 +1,{len(body_lines)} @@\n".encode())
+    return hdr + b"".join(b"+" + ln + b"\n" for ln in body_lines)
+
+
+class TestDeltaReview(unittest.TestCase):
+    """The second review of #245: a hit that an owner cannot reword must
+    have a way out; strings over several lines; per-run exceptions."""
+
+    def setUp(self):
+        self.g = PG.Guard(PG.Guard.build("PVTI_abcDEF123", 912345678, PROBE_TITLE, PROBE_BODY))
+
+    def hits(self, path, lines, guard=None):
+        return (guard or self.g).check_diff(probe_diff(path, lines))
+
+    # 1. lock files
+    def test_hashes_in_lock_files_are_no_hit(self):
+        # hashes that hold deny words once split at case changes
+        cases = {
+            "go.sum": ["github.com/vendor-a/mod v1.2.3 h1:AbXssQrceZ9xxeLmK+/w0CVEq7=",
+                       "github.com/vendor-a/mod v1.2.3/go.mod h1:qRcE0XssAttackQ9pZ="],
+            "web/package-lock.json": ['      "integrity": "sha512-Qz9XssRceXxe+AttackerZ0/cve==",'],
+            "web/yarn.lock": ['  resolved "https://registry.example/a/-/a-1.0.0.tgz#abcdef0123456789abcdef0123456789abcdef01"',
+                              "  integrity sha512-AbXssCveRce+Q==",
+                              "  integrity sha1-0123456789abcdef0123456789abcdef01234567="],
+            "pnpm-lock.yaml": ["    resolution: {integrity: sha512-ZzXssAttack0+==}"],
+            "Cargo.lock": ['checksum = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"'],
+        }
+        for path, lines in cases.items():
+            with self.subTest(path):
+                self.assertEqual(self.hits(path, lines), [])
+
+    def test_other_text_in_lock_files_and_long_names_elsewhere_still_hit(self):
+        self.assertTrue(self.hits("web/package-lock.json", ['  "description": "blocks the attacker",']))
+        self.assertTrue(self.hits("go.sum", ["github.com/vendor-a/exploit v1.0.0 h1:AAAA="]))
+        # a long camelCase name in another file is not a hash
+        self.assertTrue(self.hits("pkg/a.go", ["// theAttackerPayloadBuilderForTenantScopeCheckXss"]))
+        self.assertTrue(self.hits("pkg/data.json", ['{"k": "sha512-AbXssQ"}']))
+
+    # 2. binary and text that is not UTF-8
+    def test_binary_latin1_and_utf16_files_are_checked_not_refused(self):
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01"
+        self.assertEqual(self.g.check_diff(PG.decode_diff(raw_diff("img/a.png", [png]))), [])
+        text_in_png = png + b"tEXtComment\x00the attacker reads it\x00\x01"
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("img/a.png", [text_in_png]))))
+        u16_in_bin = b"\x00\x01" + "the attacker reads it".encode("utf-16-le") + b"\x00\x00"
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("bin/a.dat", [u16_in_bin]))))
+        latin = "caf\u00e9: the attacker".encode("latin-1")
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("docs/a.txt", [latin]))))
+        self.assertEqual(self.g.check_diff(PG.decode_diff(raw_diff("docs/a.txt", [b"caf\xe9"]))), [])
+        u16 = ("\ufeffplain line\nthe attacker reads it\n").encode("utf-16-le")
+        lines = u16.split(b"\n")[:-1]
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("docs/w.txt", lines))))
+        # a binary file beside a text file: the text file is checked in full
+        d = raw_diff("img/a.png", [png]) + raw_diff("docs/b.md", [b"the attacker"])
+        self.assertTrue(self.g.check_diff(PG.decode_diff(d)))
+
+    def test_what_cannot_be_read_names_the_file(self):
+        bad = raw_diff("docs/b.md", [b"x"]).replace(b"@@ -0,0 +1,1 @@", b"@@ -0,0 +1,3 @@")
+        with self.assertRaises(PG.DiffUnreadable) as cm:
+            self.g.check_diff(PG.decode_diff(bad))
+        self.assertEqual(cm.exception.path, "docs/b.md")
+
+    # 3. strings over several lines
+    def test_strings_over_several_lines(self):
+        for path, lines in [
+                ("pkg/a_test.go", ["const fixture = `", "description: attacker forges cursor", "`"]),
+                ("web/x.ts", ["const msg = `", "blocked the attacker", "`;"]),
+                ("scripts/x.sh", ["cat <<EOF", "the attacker could read", "EOF"]),
+                ("scripts/x.sh", ["\tcat <<-'END'", "\tthe attacker could read", "\tEND"]),
+                ("Makefile", ["\tcat <<\"EOF\" > x", "the attacker", "EOF"]),
+                # a hunk that starts inside the string: up to the close, prose
+                ("pkg/a_test.go", ["description: attacker forges cursor", "`", "x := 1"]),
+                ("scripts/x.sh", ["the attacker could read", "EOF"])]:
+            with self.subTest(lines=lines):
+                self.assertTrue(self.hits(path, lines))
+
+    def test_code_after_a_closed_string_is_code(self):
+        lines = ["q := `SELECT 1`", "s := `", "plain text", "`", "attackerCount := 1"]
+        self.assertEqual(self.hits("pkg/a.go", lines), [])
+        lines = ["cat <<EOF", "plain text", "EOF", "attacker_count=1"]
+        self.assertEqual(self.hits("scripts/a.sh", lines), [])
+
+    # 4. exceptions the item itself uses are off in its run
+    def test_an_exception_phrase_of_the_item_is_off_in_its_run(self):
+        body = "<!-- private-security-draft -->\nA memory leak lets a caller read the cache.\n"
+        g = PG.Guard(PG.Guard.build("PVTI_abcDEF123", 912345678, "Cache entries stay", body))
+        self.assertEqual(g.off, frozenset({"memory leak"}))
+        self.assertTrue(g.check_prose("x", "fix the memory leak"))
+        self.assertEqual(self.g.check_prose("x", "fix the memory leak"), [])
+        self.assertEqual(g.check_prose("x", "dependency injection of the store"), [])
+        data = PG.Guard.build("PVTI_abcDEF123", 912345678, "Reject unauthorized reads", "x")
+        self.assertEqual(sorted(data["off_exceptions"]), ["401-unauthorized", "unauthorized-literal"])
+        self.assertNotIn("Reject", json.dumps(data["off_exceptions"]))
+        g = PG.Guard(data)
+        self.assertTrue(self.hits("pkg/a.go", ['\thttp.Error(w, "unauthorized", 401)'], guard=g))
+        bad = dict(data, off_exceptions=["no such id"])
+        with self.assertRaises(PG.GuardUnavailable):
+            PG.Guard(bad)
+        with self.assertRaises(PG.GuardUnavailable):
+            PG.Guard({k: v for k, v in data.items() if k != "off_exceptions"})
+
+    def test_fixed_unauthorized_texts_are_no_hit(self):
+        for path, line in [
+                ("pkg/a.go", "\tw.WriteHeader(http.StatusUnauthorized)"),
+                ("pkg/a.go", '\thttp.Error(w, "unauthorized", http.StatusUnauthorized)'),
+                ("pkg/a.go", '\thttp.Error(w, "Unauthorized", 401)'),
+                ("pkg/a.go", "\tmsg := http.StatusText(401) // 401 Unauthorized"),
+                ("pkg/testdata/x.json", '{"error": "unauthorized"}'),
+                ("web/a.ts", "if (res.status === 401) throw new Error('Unauthorized')")]:
+            with self.subTest(line=line):
+                self.assertEqual(self.hits(path, [line, "x := 1"]), [])
+        for path, line in [
+                ("docs/a.md", "Reject unauthorized access"),
+                ("pkg/a.go", '\thttp.Error(w, "unauthorized access", 401)'),
+                ("pkg/a.go", '\thttp.Error(w, "unauthorized", 401) // the attacker'),
+                ("pkg/a.go", "// unauthorized")]:
+            with self.subTest(line=line):
+                self.assertTrue(self.hits(path, [line]))
+
+    # 6. verdict names: prose only
+    def test_verdict_terms_are_checked_in_prose_only(self):
+        g = self.g.with_terms([["keep", "entries", "in", "store"]])
+        self.assertEqual(self.hits("pkg/a.go", ["\tkeepEntriesInStore := true"], guard=g), [])
+        self.assertTrue(self.hits("pkg/a.go", ["\t// keep entries in store"], guard=g))
+        self.assertTrue(g.check_prose("claim", "keep-entries-in-store"))
 
 
 class GitRepo:
