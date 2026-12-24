@@ -84,9 +84,23 @@ case "$path" in
     fi
     ;;
   *"/git/ref/"*)
+    # GH_FAKE_REF_FAIL makes the ref read fail the way real gh api does: the
+    # error body on stdout, "gh: <message> (HTTP <code>)" on stderr, exit 1.
+    case "${GH_FAKE_REF_FAIL:-}" in
+      502) echo '<html><body>502 Bad Gateway</body></html>'; echo 'gh: HTTP 502' >&2; exit 1 ;;
+      403rl) echo '{"message":"API rate limit exceeded for user ID 1.","documentation_url":"https://docs.github.com/rest/overview/rate-limits-for-the-rest-api","status":"403"}'
+             echo 'gh: API rate limit exceeded for user ID 1. (HTTP 403)' >&2; exit 1 ;;
+      429) echo '{"message":"You have exceeded a secondary rate limit.","status":"429"}'
+           echo 'gh: You have exceeded a secondary rate limit. (HTTP 429)' >&2; exit 1 ;;
+      transport) printf 'error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n' >&2; exit 1 ;;
+    esac
     subref="${path##*/git/ref/}"
     kf="$(keyfile "refs/$subref")"
-    [[ -f "$kf" ]] || { echo '{"message":"Not Found","status":"404"}'; exit 1; }
+    if [[ ! -f "$kf" ]]; then
+      echo '{"message":"Not Found","documentation_url":"https://docs.github.com/rest/git/refs#get-a-reference","status":"404"}'
+      echo 'gh: Not Found (HTTP 404)' >&2
+      exit 1
+    fi
     sha="$(cat "$kf")"
     [[ "$jq" == ".object.sha" ]] && { echo "$sha"; exit 0; }
     echo "{\"object\":{\"sha\":\"$sha\"}}"; exit 0
@@ -183,6 +197,38 @@ out="$(run lease-gc)"
 check_contains "lease-gc releases expired key" "$out" "GC_RELEASED:gc-key"
 out="$(run lease-status gc-key)"
 check_contains "gc'd key is FREE" "$out" "FREE:gc-key"
+
+# --- 9b. lease-status: FREE only on a confirmed 404 (Issue #154) --------------
+check_not_contains() {
+  local desc="$1" hay="$2" needle="$3"; ran=$((ran + 1))
+  if [[ "$hay" != *"$needle"* ]]; then printf '  ok    %s\n' "$desc"
+  else printf '  FAIL  %s\n        must not contain: %q\n        actual:           %q\n' "$desc" "$needle" "$hay"; fail=$((fail + 1)); fi
+}
+# A key that was never taken: real-gh 404 (body on stdout, "(HTTP 404)" on stderr).
+rc=0; out="$(run lease-status never-key)" || rc=$?
+check_contains "404 on the ref → FREE" "$out" "FREE:never-key"
+check_rc "404 on the ref rc 0" "$rc" "0"
+# Every other failure of the ref read is "not known", never FREE.
+for fl in 502:http_502 403rl:rate_limited 429:rate_limited transport:transport; do
+  mode="${fl%%:*}"; reason="${fl#*:}"
+  rc=0; out="$(GH_FAKE_REF_FAIL="$mode" run lease-status never-key)" || rc=$?
+  check_contains "ref read ${mode} → LEASE_STATUS_ERROR" "$out" "LEASE_STATUS_ERROR:never-key:${reason}"
+  check_not_contains "ref read ${mode} → not FREE" "$out" "FREE"
+  check_rc "ref read ${mode} rc 2" "$rc" "2"
+done
+# HELD output and exit 0 are unchanged, live and expired.
+run lease-acquire live-key 3600 >/dev/null
+rc=0; out="$(run lease-status live-key)" || rc=$?
+check_contains "live lease → HELD expired=false" "$out" "HELD:live-key:test-host:exp="
+check_contains "live lease expired=false" "$out" ":expired=false"
+check_rc "live lease status rc 0" "$rc" "0"
+run lease-release live-key >/dev/null
+run lease-acquire old-key -5 >/dev/null
+rc=0; out="$(run lease-status old-key)" || rc=$?
+check_contains "expired lease → HELD expired=true" "$out" "HELD:old-key:test-host:exp="
+check_contains "expired lease expired=true" "$out" ":expired=true"
+check_rc "expired lease status rc 0" "$rc" "0"
+run lease-release old-key >/dev/null
 
 # --- 10. lease-gc liveness guard -----------------------------------------------
 # An expired `pr-<N>` lease whose holder container is STILL RUNNING must not be
