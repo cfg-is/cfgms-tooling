@@ -939,6 +939,53 @@ class TestRoundThree(unittest.TestCase):
                 self.assertEqual(g.check_prose("x", "stop a goroutine leak"), [])
 
 
+class TestBlockSignsOutsideCode(unittest.TestCase):
+    """The fourth review of #245: a block sign in a comment tail or in a
+    one-line string opens no block."""
+
+    def setUp(self):
+        self.g, _ = guard()
+        self.r = GitRepo()
+        self.addCleanup(self.r.cleanup)
+
+    def found(self, path, old, new):
+        self.r.write(path, old)
+        b = self.r.commit()
+        self.r.write(path, new)
+        t = self.r.commit()
+        base = PG.BaseFiles(lambda *a: self.r.git(*a, check=False), b, t)
+        return sorted({(h.kind, h.term) for h in self.g.check_diff(self.r.diff(b, t), base=base)})
+
+    FX = "".join(f"line {i}: plain\n" for i in range(20))
+
+    def check(self, path, head, tail, words="the attacker reads it"):
+        old = head + self.FX + tail
+        hits = self.found(path, old, old.replace("line 10: plain", "line 10: " + words))
+        self.assertIn(("deny_word", "attacker"), hits)
+
+    def test_a_backtick_in_a_line_comment_opens_no_raw_string(self):
+        self.check("pkg/x/a_test.go", "package x\n\n// press ` to open the console\nconst f = `\n", "`\n")
+
+    def test_a_triple_quote_in_a_python_string_opens_no_docstring(self):
+        self.check("scripts/x.py", "Q = '\"\"\"'\n\n\ndef f():\n    \"\"\"\n", '    """\n')
+        self.check("scripts/y.py", "X = 1  # a \"\"\" in a comment\n\n\ndef f():\n    \"\"\"\n",
+                   '    """\n')
+
+    def test_a_url_in_a_string_is_no_comment(self):
+        # the `//` of a URL in a string does not end the code: the raw
+        # string after it opens
+        self.check("pkg/x/b_test.go", 'package x\n\nvar u = "http://a/" + `\n', "`\n")
+
+    def test_a_quote_that_is_not_closed_is_no_string(self):
+        # a Rust lifetime: the block comment after it opens
+        self.check("src/lib.rs", "fn f<'a>() { /* start\n", "*/ }\n")
+
+    def test_code_after_a_comment_with_a_backtick_stays_code(self):
+        old = "package x\n\n// press ` to open\nvar a = 1\n"
+        self.assertEqual(self.found("pkg/x/c.go", old, old.replace("var a = 1", "var attackerCount = 1")),
+                         [])
+
+
 class TestDiffHiddenText(unittest.TestCase):
     """A term of the private body ("replay window") placed where a looser
     reader of the diff would not look. Each case must be found."""

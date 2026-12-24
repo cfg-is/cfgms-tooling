@@ -1101,9 +1101,9 @@ def prose_parts(path, lines, kind=None, known_start=False):
                     out[pln] = [ptext]
                 parts.append(text)
             parts += _line_parts(kind, rest)
-            block = _opens_block(kind, rest)
+            block, at = _open_sign(kind, rest)
             if block == "`":
-                parts.append(rest[rest.rfind("`") + 1:])
+                parts.append(rest[at:])
             if block is not None or _may_close(kind, rest):
                 known = True
             out[ln] = parts
@@ -1119,7 +1119,12 @@ _BARE_WORD = re.compile(r"\s*[A-Z][A-Z0-9_]*\s*")
 def _may_close(kind, text):
     """True when `text` holds a sign that can close a block opened before
     it: an odd number of backticks, a `*/` with no `/*` before it, an odd
-    number of triple quotes, a bare upper-case word (a heredoc's end)."""
+    number of triple quotes, a bare upper-case word (a heredoc's end).
+
+    It is asked only when the line may start inside a block, and inside a
+    block a comment sign is text of the block. So the signs in a comment
+    tail count here: a True too many makes more lines prose, never
+    fewer."""
     t = _QUOTED.sub('""', text)
     if kind == "c":
         j = t.find("*/")
@@ -1135,27 +1140,61 @@ def _may_close(kind, text):
 
 
 def _opens_block(kind, text):
-    """The closing sign when `text` opens a block that it does not close: a
-    string, or ("heredoc", WORD). Signs inside "..." or '...' do not count."""
-    if kind == "py":
-        t = text
-    else:
-        t = _QUOTED.sub('""', text)
+    """The closing sign when `text` (a line that starts outside any block)
+    opens a block that it does not close: a string or a comment, or
+    ("heredoc", WORD)."""
+    return _open_sign(kind, text)[0]
+
+
+#: Per kind: the comment signs that end the code of a line, the one-line
+#: quotes, and the block signs (open, close). Python triple quotes come
+#: before its one-line quotes.
+_SCAN = {
+    "c": (("//",), ('"', "'"), (("/*", "*/"), ("`", "`"))),
+    "sql": (("--",), ("'", '"'), (("/*", "*/"),)),
+    "py": (("#",), ('"', "'"), (('"""', '"""'), ("'''", "'''"))),
+}
+
+
+def _open_sign(kind, text):
+    """(closing sign, index after the opening sign) of a block that `text`
+    opens and does not close, or (None, -1). The line is read from its
+    start, left to right, outside any block: a one-line string ("..." or
+    '...') and a block closed on the same line are skipped, and a comment
+    sign (`//`, `--`, `#`) outside them ends the code. So a sign in a
+    comment tail (`// press ` + "`" + ` to open`) or in a string (a quoted
+    triple quote, a URL in "http://...") opens nothing. A quote that is
+    not closed on the line is no string: the signs after it count."""
     if kind == "hash":
         m = _HEREDOC.search(text)          # a quoted WORD is part of the sign
-        return ("heredoc", m.group(3)) if m else None
-    signs = {"c": [("/*", "*/"), ("`", "`")], "sql": [("/*", "*/")],
-             "py": [('"""', '"""'), ("'''", "'''")]}.get(kind, [])
-    for open_, close in signs:
-        i = t.rfind(open_)
-        if i < 0:
-            continue
-        if open_ == close:
-            if t.count(open_) % 2 == 1:
-                return close
-        elif t.find(close, i + len(open_)) < 0:
-            return close
-    return None
+        return (("heredoc", m.group(3)), m.end()) if m else (None, -1)
+    if kind not in _SCAN:
+        return None, -1
+    comments, quotes, blocks = _SCAN[kind]
+    i, n = 0, len(text)
+    while i < n:
+        if any(text.startswith(c, i) for c in comments):
+            return None, -1
+        for open_, close in blocks:
+            if text.startswith(open_, i):
+                j = text.find(close, i + len(open_))
+                if j < 0:
+                    return close, i + len(open_)
+                i = j + len(close)
+                break
+        else:
+            ch = text[i]
+            if ch in quotes:
+                j = i + 1
+                while j < n and text[j] != ch:
+                    j += 2 if text[j] == "\\" else 1
+                # not closed on the line (a Rust lifetime 'a, a JS string
+                # that goes on with a backslash): no string, the signs after
+                # it count (a block opened too many is more prose)
+                i = j + 1 if j < n else i + 1
+            else:
+                i += 1
+    return None, -1
 
 
 def _strings(text):
