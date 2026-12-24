@@ -100,6 +100,19 @@ def jq_print(argv, obj):
     if not q:
         print(json.dumps(obj))
         return
+    if " + " in q:
+        # `.a + "\t" + .b` (po-act.sh _pr_head_gate): fields and string
+        # literals joined, the way jq adds strings
+        out = []
+        for term in q.split(" + "):
+            term = term.strip()
+            if term.startswith('"'):
+                out.append(json.loads(term))
+            else:
+                v = obj.get(term.lstrip(".")) if isinstance(obj, dict) else None
+                out.append(v if isinstance(v, str) else "")
+        print("".join(out))
+        return
     val = obj
     for part in [p for p in q.strip().lstrip(".").split(".") if p]:
         val = val.get(part) if isinstance(val, dict) else None

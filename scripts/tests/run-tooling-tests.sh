@@ -2526,9 +2526,10 @@ exit 1
 DISPEOF
     chmod +x "${tmp_dir}/mock-dispatch.sh"
 
-    # dispatch-fix reads the PR head before the trust check (Issue #5401).
+    # dispatch-fix reads the PR head before the trust check (Issue #5401): the
+    # commit and the head branch in one call.
     mkdir -p "${tmp_dir}/bin"
-    printf '#!/usr/bin/env bash\necho 1111111111111111111111111111111111111111\n' > "${tmp_dir}/bin/gh"
+    printf '#!/usr/bin/env bash\ncase "$*" in *headRefOid,headRefName*) printf "%%s\\t%%s\\n" 1111111111111111111111111111111111111111 feature/story-9999-agent ;; *) echo 1111111111111111111111111111111111111111 ;; esac\n' > "${tmp_dir}/bin/gh"
     chmod +x "${tmp_dir}/bin/gh"
 
     local output exit_code=0
@@ -2709,7 +2710,7 @@ case "$1" in
     *)       exit 0 ;;
 esac
 DOCKEREOF
-    printf '#!/usr/bin/env bash\ncase "$*" in *headRefOid*) echo 1111111111111111111111111111111111111111 ;; esac\nexit 0\n' > "${tmp_dir}/gh"
+    printf '#!/usr/bin/env bash\ncase "$*" in *headRefOid,headRefName*) printf "%%s\\t%%s\\n" 1111111111111111111111111111111111111111 feature/story-4242-agent ;; *headRefOid*) echo 1111111111111111111111111111111111111111 ;; esac\nexit 0\n' > "${tmp_dir}/gh"
     printf '#!/usr/bin/env bash\n[[ "$1" == check-pr-author ]] && exit 0\necho "MOCK_UNEXPECTED:$*" >&2; exit 1\n' > "${tmp_dir}/mock-dispatch.sh"
     chmod +x "${tmp_dir}/podman" "${tmp_dir}/gh" "${tmp_dir}/mock-dispatch.sh"
 
