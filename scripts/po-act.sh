@@ -1537,13 +1537,28 @@ _pr_is_slice() {
   [[ "$resolved" == SLICE:* || "$resolved" == KEYED:* ]]
 }
 
-# _keyed_slice_branch <branch> — 0 for a branch in the feature/slice- space
-#   (any case, anywhere in the name): the slice branches of a private run
-#   (`feature/slice-<T>-<n>`, fsm/workkey.py slice_branch) and any other name
-#   there. A public epic's slices are `feature/epic-<N>-slice-<n>`. A private
-#   item's branch never goes through a plain branch, fix or conflict run.
-_keyed_slice_branch() {
-  [[ "${1,,}" == *feature/slice-* ]]
+# _keyed_slice_branch <branch>: lib/keyed-branch.sh (sourced by agent-dispatch.sh).
+
+# _keyed_comment_refuse <verb> <pr> <text> — 0 when <text> may be posted on
+#   the PR. Reads the head branch (a failed read refuses). Any branch goes
+#   through lib/public-text-check.py: it passes a branch outside the
+#   feature/slice- space, and checks the text of an exact keyed branch against
+#   the guard data of its run (a hit, or guard data that cannot be read,
+#   refuses; a near-miss name refuses).
+_keyed_comment_refuse() {
+  local verb="$1" pr="$2" text="$3" branch out rc=0
+  branch=$(gh pr view "$pr" --repo "$REPO" --json headRefName --jq .headRefName 2>/dev/null) || branch=""
+  if [[ -z "$branch" ]]; then
+    echo "ERROR: ${verb} refused — the pull request could not be read, so the public-text check cannot run (fail closed). Nothing was written." >&2
+    return 1
+  fi
+  out=$(printf '%s' "$text" | python3 -I "$(cd "$(dirname "$0")" && pwd)/lib/public-text-check.py" check "$branch" - 2>/dev/null) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) echo "ERROR: ${verb} refused — ${out}. Nothing was written." >&2 ;;
+    *) echo "ERROR: ${verb} refused — PUBLIC_TEXT_GUARD_UNAVAILABLE (fail closed). Nothing was written." >&2 ;;
+  esac
+  return 1
 }
 
 # _pr_keyed_slice_gate <pr> <prefix> — prints <prefix>:<pr>:keyed_slice_branch
@@ -2721,6 +2736,14 @@ except Exception: print('')" 2>/dev/null || echo "")
       echo "ENQUEUE_REFUSED:${pr}:branch_unknown"
       exit 3
     fi
+    # A name in the feature/slice- space that is not the exact keyed form
+    # takes no story or no-story way: refused (a story argument would write a
+    # closing reference into the body).
+    if _keyed_slice_branch "$enqueue_branch" \
+       && [[ "$(resolve_pr_story_or_item "$enqueue_branch" "")" != KEYED:* ]]; then
+      echo "ENQUEUE_REFUSED:${pr}:keyed_slice_branch"
+      exit 3
+    fi
     # Capture the head SHA ONCE, judge trust against that exact SHA, and bind
     # the merge to it with --match-head-commit. The trust check is passed this
     # SHA so it cannot re-read a different head (an author swapping heads
@@ -3134,6 +3157,10 @@ EOF
     pr="${1:?PR number required}"
     comment="${2:-}"
     if [ -n "$comment" ]; then _private_marker_refuse rerun "$comment" || exit 1; fi
+    # A comment on a keyed slice passes the public-text guard of its run
+    # (lib/public-text-check.py: the check of the publish path). A hit or a
+    # guard that cannot run refuses before anything is re-run or posted.
+    if [ -n "$comment" ]; then _keyed_comment_refuse rerun "$pr" "$comment" || exit 1; fi
     # Same pipefail trap as `diagnose` above: without `|| true` a PR with nothing
     # failing aborts here instead of reaching the no_failing_runs branch.
     # The validator status is not a workflow: a re-run cannot clear it

@@ -63,6 +63,11 @@ def main(argv):
         return 2
     token = private_review.keyed_token(argv[2])
     if token is None:
+        if "feature/slice-" in argv[2].lower():
+            # the keyed name space, but not the exact form: no run to take
+            # guard data from. Refused, never posted unchecked.
+            print("PUBLIC_TEXT_GUARD_UNAVAILABLE")
+            return 4
         return 0
     text = read_text(argv[3])
     try:

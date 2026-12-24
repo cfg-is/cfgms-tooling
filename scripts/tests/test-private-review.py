@@ -227,9 +227,17 @@ class CommentCheck(Base):
 
     def test_a_branch_that_is_not_keyed_is_not_checked(self):
         # no guard anywhere, and a deny word in the text: still exit 0
-        for b in ("feature/epic-77-slice-2", "feature/story-5-agent", "main", "feature/slice-K7m2q9xa-1"):
+        for b in ("feature/epic-77-slice-2", "feature/story-5-agent", "main", "feature/slices-1"):
             rc, out, _ = self.cli(b, "an attack and a bypass\n")
             self.assertEqual((rc, out), (0, ""), b)
+
+    def test_a_near_miss_in_the_keyed_name_space_is_unavailable_not_a_pass(self):
+        # feature/slice- with no exact token form: no guard data can exist for it
+        make_run(self.runs, "run-a")
+        for b in ("feature/slice-K7m2q5xa-1", "feature/slice-k7m2q9xa-1", "feature/slice-k7m2q5xa-0",
+                  "feature/slice-k7m2q5xa-1-agent", "x/FEATURE/slice-k7m2q5xa-1", "feature/slice-foo"):
+            rc, out, _ = self.cli(b, CLEAN)
+            self.assertEqual((rc, out.strip()), (4, "PUBLIC_TEXT_GUARD_UNAVAILABLE"), b)
 
     def test_a_clean_comment_on_a_keyed_slice(self):
         make_run(self.runs, "run-a")

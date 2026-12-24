@@ -1897,6 +1897,20 @@ that fails a rule is dropped; the counted verdict stands. The copy is never
 replaced. Until the supervisor delivers it (not built), orc copies the file to
 the owner's memory folder and wakes the owner with `po-act.sh wake`.
 
+**The plain verbs refuse a keyed branch.** `lib/keyed-branch.sh`
+`_keyed_slice_branch` is the one name test: a name that holds
+`feature/slice-` (any case, anywhere) is in the keyed space. In
+`agent-dispatch.sh`: `create-clone-branch` (`BRANCH_REFUSED`), `create-clone-pr`
+(`FIX_REFUSED`, before the author gate), `live` (`LIVE_REFUSED`) and
+`launch-interactive` (`LAUNCH_REFUSED`) refuse it with the code
+`keyed_slice_branch` and exit 3, before any clone, token read or container.
+`review-pr` gives an exact keyed name the private review and refuses any other
+name in the space (`REVIEW_REFUSED:<pr>:keyed_slice_branch`). In `po-act.sh`:
+`enqueue` refuses a name in the space that is not exact, and `rerun` passes a
+comment through `lib/public-text-check.py` (a near-miss name has no guard data
+and so refuses). `validate-pr` is unchanged: it reads no branch name, and its
+commit status text is fixed (the log stays on the host).
+
 **Not built.** The supervisor's delivery of the findings file to the owner,
 and the enqueue backstop (a counted PASS record with no findings for the
 head); the audit of a private item on the item itself; the prompts of the

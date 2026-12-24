@@ -1177,6 +1177,19 @@ make_guard_run "$PR_ROOT/fsm-runs-other" k7m2q5xa PVTI_someotheritem
 KR="$PR_ROOT/fsm-runs-other" keyed_launch k-otherguard
 keyed_refused k-otherguard private_guard_unavailable
 
+# A name in the feature/slice- space that is not the exact keyed form is refused
+# before any prompt: it must not take the story, item or no-story way (a plain
+# prompt, no public-text guard).
+nm=0
+for nearmiss in feature/slice-K7m2q5xa-2 feature/slice-k7m2q9xa-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent feature/slice-short-1 xfeature/slice-k7m2q5xa-2; do
+  nm=$((nm + 1))
+  git -C "$PR_ROOT/origin" branch "$nearmiss" feature/slice-k7m2q5xa-2
+  rm -f "$PR_ROOT/keyed-calls.txt"
+  KEYED_LIST="$KEYED_LIST_OK" KEYED_ITEM="$KEYED_ITEM_OK" CFGMS_FSM_RUNS_DIR="$KEYED_RUNS" run_prompt_launch "$nearmiss" "nearmiss$nm"
+  keyed_refused "nearmiss$nm" keyed_slice_branch
+  assert_adv "near miss '$nearmiss': no item read" '! grep -q "get-item" "$PR_ROOT/keyed-calls.txt" 2>/dev/null'
+done
+
 echo
 echo "--- review-pr: the host capacity lock (Issue #140) ---"
 

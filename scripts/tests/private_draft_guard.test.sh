@@ -591,8 +591,8 @@ reset; rc=0; out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 6 "$HIT_
 check "an issue: posted as before, the pull request is not read" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="feature/slice-K7m2q5xa-2"; rc=0
 out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 5 "$HIT_TEXT") || rc=$?
-[[ $rc -eq 0 ]] && posted
-check "a near-miss keyed branch (upper case token): not a keyed slice" $? "rc=$rc out=$out"
+[[ $rc -ne 0 && "$out" == *PUBLIC_TEXT_GUARD_UNAVAILABLE* ]] && ! posted
+check "a near-miss keyed branch (upper case token): refused, fail closed, nothing posted" $? "rc=$rc out=$out"
 unset CFGMS_FSM_RUNS_DIR
 
 echo "---------------------------"

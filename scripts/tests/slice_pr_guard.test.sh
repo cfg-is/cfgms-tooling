@@ -181,18 +181,20 @@ done
 KEYED="feature/slice-k7m2q5xa-2"
 printf '\n== the pipeline never repairs a keyed slice ==\n'
 run "$KEYED" "$POACT" dispatch-fix 7
-check "dispatch-fix refuses a keyed slice" "$out" "DISPATCH_FIX_REFUSED:7:slice_pr_owner_repairs"
+check "dispatch-fix refuses a keyed slice" "$out" "DISPATCH_FIX_REFUSED:7:keyed_slice_branch"
 check "dispatch-fix on a keyed slice exits 3" "$rc" "3"
 run "$KEYED" "$POACT" resolve-conflict 7
-check "resolve-conflict refuses a keyed slice" "$out" "RESOLVE_CONFLICT_REFUSED:7:slice_pr_owner_repairs"
+check "resolve-conflict refuses a keyed slice" "$out" "RESOLVE_CONFLICT_REFUSED:7:keyed_slice_branch"
 run "$KEYED" "$REBASE" 7
 check "rebase-pr.sh refuses a keyed slice" "$out" "REBASE_REFUSED:7:slice_pr_owner_repairs"
 check "rebase-pr.sh on a keyed slice exits 3" "$rc" "3"
 for other in feature/slice-K7m2q5xa-2 feature/slice-k7m2q5x0-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent xfeature/slice-k7m2q5xa-2; do
   run "$other" "$POACT" dispatch-fix 7
   check "dispatch-fix: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
+  check "dispatch-fix: '$other' is in the keyed name space, so refused" "$out" "keyed_slice_branch"
   run "$other" "$POACT" resolve-conflict 7
   check "resolve-conflict: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
+  check "resolve-conflict: '$other' is in the keyed name space, so refused" "$out" "keyed_slice_branch"
   run "$other" "$REBASE" 7
   check "rebase-pr.sh: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
 done
@@ -586,10 +588,45 @@ for st in SQUASH none; do
   check "keyed slice not queued (state $st): auto-merge is disarmed" "$calls" "pr merge 7 --repo cfg-is/cfgms --disable-auto"
 done
 GH_STATE=queued
-# a near miss is not a keyed slice: with no story it is a no-story PR (and a docs
-# file there is class auto), never a slice
-run feature/slice-K7m2q5xa-2 "$POACT" enqueue 7 --head "$HEAD_A"
-check "near-miss keyed branch: handled as a no-story PR, not as a slice" "$out" "ENQUEUE_NOTE" not
+# a name in the keyed name space that is not the exact form is refused: it takes
+# neither the slice way nor the story or no-story way (no closing reference is
+# ever written for it)
+for other in feature/slice-K7m2q5xa-2 feature/slice-k7m2q5x0-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent xfeature/slice-k7m2q5xa-2; do
+  for extra in "" "6380"; do
+    run "$other" "$POACT" enqueue 7 $extra --head "$HEAD_A"
+    check "near-miss '$other' (story '$extra'): refused keyed_slice_branch" "$out" "ENQUEUE_REFUSED:7:keyed_slice_branch"
+    check "near-miss '$other' (story '$extra'): body not edited, nothing merged" "$calls" "pr edit" not
+    check "near-miss '$other' (story '$extra'): nothing merged" "$calls" "pr merge" not
+  done
+done
+# a keyed slice with a story argument: the story way is never taken
+run "$KEYED" "$POACT" enqueue 7 6380 --head "$HEAD_A"
+check "keyed slice with a story argument: no closing reference written" "$out" "PATCHED_FIXES" not
+check "keyed slice with a story argument: the body is not edited" "$calls" "pr edit" not
+
+printf '\n== rerun: a comment on a keyed pull request passes the public-text guard ==\n'
+EMPTY_RUNS="$SANDBOX/no-runs"
+mkdir -p "$EMPTY_RUNS"
+export CFGMS_FSM_RUNS_DIR="$EMPTY_RUNS"
+run "$KEYED" "$POACT" rerun 7 "a plain note"
+check "keyed slice: no guard data, the comment is refused (fail closed)" "$out" "PUBLIC_TEXT_GUARD_UNAVAILABLE"
+check "keyed slice: nothing is re-run or posted" "$calls" "pr comment" not
+check "keyed slice: nothing is re-run" "$calls" "run rerun" not
+run "$KEYED" "$POACT" rerun 7
+check "keyed slice: no comment, the verb goes on as before" "$out" "no_failing_runs"
+for other in feature/slice-K7m2q5xa-2 xfeature/slice-k7m2q5xa-2; do
+  run "$other" "$POACT" rerun 7 "a plain note"
+  check "near-miss '$other': the comment is refused" "$out" "PUBLIC_TEXT_GUARD_UNAVAILABLE"
+  check "near-miss '$other': nothing posted" "$calls" "pr comment" not
+done
+run unreadable "$POACT" rerun 7 "a plain note"
+check "branch unreadable: the comment is refused (fail closed)" "$out" "could not be read"
+check "branch unreadable: nothing posted" "$calls" "pr comment" not
+for b in "$SLICE" "$STORY"; do
+  run "$b" "$POACT" rerun 7 "a plain note"
+  check "'$b': a comment is not held back by the keyed guard" "$out" "no_failing_runs"
+done
+unset CFGMS_FSM_RUNS_DIR
 
 printf '\n== class dependency: only a Dependabot PR that passes the gate, one clean run ==\n'
 # The gate (dependabot_gate.py) reads every GitHub answer from its fixture

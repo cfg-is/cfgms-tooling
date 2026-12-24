@@ -66,6 +66,8 @@ source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
 # from it, and fix/resolve agents work only on PRs based on it.
 # shellcheck source=lib/base-branch.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
+# shellcheck source=lib/keyed-branch.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/keyed-branch.sh"
 
 # Base directory for per-agent API key tmpfs files.
 # Override CFGMS_TEST_CRED_BASE in hermetic tests.
@@ -1544,6 +1546,8 @@ _review_refusal_hint() {
       echo "the branch's key does not name exactly one project item, or the keys cannot be read; retry next cycle, or check the project's WorkKey field." ;;
     private_item_unreadable|not_a_private_item)
       echo "the item of a keyed slice cannot be read, or is not a private item; a keyed slice is never reviewed with the plain slice prompt." ;;
+    keyed_slice_branch)
+      echo "the branch is in the feature/slice- space of a private run but is not the exact form feature/slice-<T>-<n>; it is never reviewed with a plain prompt. Rename or close the PR."  ;;
     private_guard_unavailable)
       echo "the public-text guard data of the item's run is not on this host or does not load; the review of a keyed slice needs it." ;;
     adversarial_review_pending)
@@ -3963,6 +3967,11 @@ case "$cmd" in
     [[ $# -eq 1 ]] || { echo "create-clone-branch requires exactly one branch name"; exit 1; }
     branch="$1"
     validate_branch "$branch"
+    # A private run's slice branches never go through a plain clone.
+    if _keyed_slice_branch "$branch"; then
+      echo "BRANCH_REFUSED:${branch}:keyed_slice_branch"
+      exit 3
+    fi
     sanitized=$(sanitize_branch "$branch")
     dest="${WORKTREE_BASE}/${sanitized}"
     github_url=$(git -C "$REPO_ROOT" remote get-url origin)
@@ -4038,6 +4047,13 @@ case "$cmd" in
     if [[ -z "$pr_branch" ]]; then
       echo "ERROR: Failed to get branch for PR #${pr_num}"
       exit 1
+    fi
+
+    # A private run's slice PR is never cloned for a plain fix or conflict run
+    # (before the author gate: no comment, no fetch).
+    if _keyed_slice_branch "$pr_branch"; then
+      echo "FIX_REFUSED:${pr_num}:keyed_slice_branch"
+      exit 3
     fi
 
     # Bind every check below to one head SHA (Issue #5401). An empty or
@@ -4148,6 +4164,13 @@ case "$cmd" in
       clone_dir="${WORKTREE_BASE}/$(sanitize_branch "$branch")"
     fi
 
+    # A private run's slice branches never get a live session (it holds the
+    # host's GitHub token and no public-text guard).
+    if _keyed_slice_branch "$branch"; then
+      echo "LIVE_REFUSED:${branch}:keyed_slice_branch"
+      exit 3
+    fi
+
     sanitized=$(sanitize_branch "$branch")
     container_name="cfg-agent-live-${sanitized}"
 
@@ -4221,6 +4244,11 @@ case "$cmd" in
     [[ $# -ge 1 ]] || { echo "launch-interactive requires a branch name and optional clone dir"; exit 1; }
     branch="$1"
     validate_branch "$branch"
+    # A private run's slice branches never get an interactive session.
+    if _keyed_slice_branch "$branch"; then
+      echo "LAUNCH_REFUSED:${branch}:keyed_slice_branch"
+      exit 3
+    fi
     sanitized=$(sanitize_branch "$branch")
     clone_dir="${2:-${WORKTREE_BASE}/${sanitized}}"
     real_path=$(realpath "$clone_dir")
@@ -4865,6 +4893,12 @@ PYEOF
       adr_touches=$(_pr_touches_adr "$pr_num")
     fi
     resolution=$(resolve_pr_story_or_item "$pr_branch" "$pr_body")
+    # A name in the feature/slice- space that is not the exact keyed form is
+    # refused: it must not take the story or no-story way (a plain prompt, no
+    # public-text guard).
+    if _keyed_slice_branch "$pr_branch" && [[ "$resolution" != KEYED:* ]]; then
+      _emit_review_refused "$pr_num" "keyed_slice_branch"
+    fi
     pr_is_dependabot=false
     if _is_dependabot_login "$pr_author_login"; then
       # A Dependabot PR takes the no-story way, class dependency, whatever its
