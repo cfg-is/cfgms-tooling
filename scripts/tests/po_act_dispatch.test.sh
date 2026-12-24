@@ -75,8 +75,13 @@ case "$1 ${2:-}" in
   "issue view") echo "[]" ;;
   "api graphql") exit 0 ;;                       # duplicate-PR guard: no closing PR
   "pr list") exit 0 ;;                           # duplicate-PR guard: no title match
-  "pr view")                                     # T16: the head branch of a PR
-    if [[ -n "${FAKE_PR_HEAD_BRANCH:-}" ]]; then echo "$FAKE_PR_HEAD_BRANCH"; else exit 1; fi ;;
+  "pr view")                                     # T16: the head of a PR
+    [[ "${FAKE_PR_HEAD:-}" == fail ]] && exit 1
+    case "$*" in
+      *headRefOid,headRefName*)                  # po-act _pr_head_gate: one read
+        printf '%s\t%s\n' 1111111111111111111111111111111111111111 "${FAKE_PR_HEAD_BRANCH:-}" ;;
+      *) printf '%s\n' "${FAKE_PR_HEAD_BRANCH:-}" ;;
+    esac ;;
   "api user") echo '{"login":"orc-bot"}' ;;      # epic_audit.py: audit-close's identity
   "api repos/cfg-is/cfgms/issues/"*)
     case "$2" in
@@ -1162,8 +1167,12 @@ for verb in dispatch-fix resolve-conflict; do
   check_eq "T16e: ${verb}: no lease" "$(cat "${SANDBOX}/lease.log")" ""
   t16_rc=0
   t16_out=$(run_po Ready "$verb" 4243) || t16_rc=$?
-  check_eq "T16f: ${verb}, head branch unreadable: exits 3" "$t16_rc" "3"
+  check_eq "T16f: ${verb}, no head branch in the answer: exits 3" "$t16_rc" "3"
   check_contains "T16f: ${verb}: refused" "$t16_out" "${prefix}:4243:head_branch_unknown"
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD=fail run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16h: ${verb}, head read fails: exits 3" "$t16_rc" "3"
+  check_contains "T16h: ${verb}: the known reason head_unknown" "$t16_out" "${prefix}:4243:head_unknown"
   t16_rc=0
   t16_out=$(FAKE_PR_HEAD_BRANCH=feature/story-4243-x run_po Ready "$verb" 4243) || t16_rc=$?
   check_not_contains "T16g: ${verb} of a plain PR passes the gate" "$t16_out" "keyed_slice_branch"

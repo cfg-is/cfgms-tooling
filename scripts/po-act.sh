@@ -1561,12 +1561,22 @@ _keyed_comment_refuse() {
   return 1
 }
 
-# _pr_keyed_slice_gate <pr> <prefix> — prints <prefix>:<pr>:keyed_slice_branch
-#   and returns 1 when the head branch of the PR is a keyed slice branch. A
-#   failed read refuses (<prefix>:<pr>:head_branch_unknown).
-_pr_keyed_slice_gate() {
-  local branch
-  branch=$(gh pr view "$1" --repo "$REPO" --json headRefName --jq .headRefName 2>/dev/null) || branch=""
+# _pr_head_gate <pr> <prefix> — reads the head commit and the head branch of
+#   the PR in one call and sets head_sha. Prints a refusal and returns 1:
+#   <prefix>:<pr>:head_unknown when the read fails or the head is no commit
+#   (Issue #5401); <prefix>:<pr>:head_branch_unknown when the branch is not
+#   in the answer; <prefix>:<pr>:keyed_slice_branch for a branch of the
+#   feature/slice- space (_keyed_slice_branch).
+_pr_head_gate() {
+  local out branch
+  head_sha=""
+  out=$(gh pr view "$1" --repo "$REPO" --json headRefOid,headRefName \
+    --jq '.headRefOid + "\t" + .headRefName' 2>/dev/null) || out=""
+  IFS=$'\t' read -r head_sha branch <<< "$out" || true
+  if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
+    echo "${2}:${1}:head_unknown"
+    return 1
+  fi
   if [[ -z "$branch" ]]; then
     echo "${2}:${1}:head_branch_unknown"
     return 1
@@ -2583,7 +2593,6 @@ except Exception: print('')" 2>/dev/null || echo "")
   dispatch-fix)
     pr="${1:?PR number required}"
     [[ "$pr" =~ ^[0-9]+$ ]] || { echo "ERROR: PR number must be numeric, got: ${pr}"; exit 2; }
-    _pr_keyed_slice_gate "$pr" DISPATCH_FIX_REFUSED || exit 3
     if _pr_is_slice "$pr"; then
       echo "DISPATCH_FIX_REFUSED:${pr}:slice_pr_owner_repairs"
       exit 3
@@ -2591,11 +2600,9 @@ except Exception: print('')" 2>/dev/null || echo "")
     # External-author gate (Issue #1786): refuse before touching any PR content.
     # Read the head once and bind the trust check to it (Issue #5401). The
     # supervisor re-checks author trust and refuses if the head moved.
-    head_sha=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null || echo "")
-    if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "DISPATCH_FIX_REFUSED:${pr}:head_unknown"
-      exit 3
-    fi
+    # The same read gives the head branch: a private run's slice branch is
+    # refused (keyed_slice_branch).
+    _pr_head_gate "$pr" DISPATCH_FIX_REFUSED || exit 3
     if ! "$DISPATCH" check-pr-author "$pr" "$head_sha"; then
       echo "DISPATCH_FIX_REFUSED:${pr}:external_author"
       exit 3
@@ -2635,7 +2642,6 @@ except Exception: print('')" 2>/dev/null || echo "")
   resolve-conflict)
     pr="${1:?PR number required}"
     [[ "$pr" =~ ^[0-9]+$ ]] || { echo "ERROR: PR number must be numeric, got: ${pr}"; exit 1; }
-    _pr_keyed_slice_gate "$pr" RESOLVE_CONFLICT_REFUSED || exit 3
     if _pr_is_slice "$pr"; then
       echo "RESOLVE_CONFLICT_REFUSED:${pr}:slice_pr_owner_repairs"
       exit 3
@@ -2644,11 +2650,9 @@ except Exception: print('')" 2>/dev/null || echo "")
     # fetch or launch). Uses #1786's permission-level helper
     # (push/maintain/admin); the supervisor re-checks it at PREPARE.
     # Read the head once and bind the trust check to it (Issue #5401).
-    head_sha=$(gh pr view "$pr" --repo "$REPO" --json headRefOid --jq .headRefOid 2>/dev/null || echo "")
-    if [[ ! "$head_sha" =~ ^[0-9a-f]{40}$ ]]; then
-      echo "RESOLVE_CONFLICT_REFUSED:${pr}:head_unknown"
-      exit 3
-    fi
+    # The same read gives the head branch: a private run's slice branch is
+    # refused (keyed_slice_branch).
+    _pr_head_gate "$pr" RESOLVE_CONFLICT_REFUSED || exit 3
     if ! "$DISPATCH" check-pr-author "$pr" "$head_sha"; then
       echo "RESOLVE_CONFLICT_REFUSED:${pr}:external_author"
       exit 3

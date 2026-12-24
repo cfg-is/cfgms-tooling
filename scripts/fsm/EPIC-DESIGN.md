@@ -1801,7 +1801,8 @@ are taken out first; the rest is checked. In the lock files, `go.mod` and
 `package.json` the deny check reads each line without its package names,
 URLs and versions (an owner cannot reword a package name); comments,
 descriptions and scripts stay checked, and the other checks read the full
-line. A file with a UTF-16 mark is
+line. So a package name, and the `name` of a `package.json`, is never
+checked for deny words, also when it is new: this is by design. A file with a UTF-16 mark is
 read as UTF-16, other text that is not UTF-8 as Latin-1, and a binary file
 by its path and its printable runs of 12 or more characters that hold a
 space. The diff is made with fixed options
