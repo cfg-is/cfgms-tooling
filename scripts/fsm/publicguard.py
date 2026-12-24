@@ -69,16 +69,27 @@ of a lock file is checked.
 
 A string over several lines is prose in every line: Go raw strings and
 template literals (backticks), shell heredocs, block comments, Python
-docstrings. A run of added lines can start inside one: until the run shows
-its first block sign, a sign that may close a block makes the lines before
-it prose (fail closed).
+docstrings. With the base of the diff (BaseFiles), the block state comes
+from the whole new file, read from the tree the diff goes to, so a changed
+line inside a block that opened before the hunk is prose; a new file that
+cannot be read, or is not plain UTF-8, makes every added line of it prose.
+Without it, a run of added lines can start inside a block: until the run
+shows its first block sign, a sign that may close a block makes the lines
+before it prose (fail closed).
+
+Dependency files (the lock files, go.mod, package.json): every line is
+prose, and its deny check reads it without its package names, URLs and
+versions (dependency_text): an owner cannot reword a package name. The
+rest of the line (comments, descriptions, scripts) is checked; every other
+rule reads the full line.
 
 Deny-list exceptions are exact forms (DENY_EXCEPTIONS; RAW_EXCEPTIONS: the
 make target `lint-log-injection`, the rule name `log-injection`, a string
 literal that is exactly "unauthorized", and `401 Unauthorized`). Only the
 exact form is taken out; another deny word in the same text still hits. An
 exception that the item's own title or body uses (exceptions_in) is off in
-its run: such a phrase can name the item's weakness. The guard data keeps
+its run, its singular and plural together: such a phrase can name the
+item's weakness. The guard data keeps
 only the ids (`off_exceptions`), not the text.
 
 Names that are public already (check_diff with a BaseFiles of the diff's
@@ -173,9 +184,20 @@ def exceptions_in(text):
     """The ids of the exceptions that the item's own text uses: such a
     phrase can name the item's weakness, so its run does not apply it."""
     ws = _words_keep_paths(text or "")
-    out = {" ".join(e) for e in DENY_EXCEPTIONS if _has_run(ws, e)}
+    groups = {_exception_group(e) for e in DENY_EXCEPTIONS if _has_run(ws, e)}
+    # the singular and the plural of one phrase are one exception
+    out = {" ".join(e) for e in DENY_EXCEPTIONS if _exception_group(e) in groups}
     out |= {name for name, _rx, trigger in RAW_EXCEPTIONS if trigger.search(text or "")}
     return sorted(out)
+
+
+def _exception_group(e):
+    """The phrase with its last word in the singular ("memory leaks" ->
+    "memory leak")."""
+    words = list(e)
+    if words and words[-1].endswith("s"):
+        words[-1] = words[-1][:-1]
+    return " ".join(words)
 
 #: Common words: a gram made of these is no copy.
 STOPWORDS = frozenset("""
@@ -423,9 +445,12 @@ class Guard:
         raw = text or ""
         return self._code_hits(where, raw, words(raw), _words_keep_paths(raw))
 
-    def check_prose(self, where, text, deny=True, deny_skip=frozenset()):
+    def check_prose(self, where, text, deny=True, deny_skip=frozenset(), deny_text=None):
         """All rules. deny=False: no deny-word check (text that is already
-        public); deny_skip: deny words and phrases that do not count."""
+        public); deny_skip: deny words and phrases that do not count;
+        deny_text: the text the deny check reads instead of `text` (a
+        dependency line with its package names, URLs and versions taken
+        out). Every other rule reads `text`."""
         raw = text or ""
         ws, tw = words(raw), _words_keep_paths(raw)
         hits = self._code_hits(where, raw, ws, tw)
@@ -437,7 +462,7 @@ class Guard:
                 hits.append(Hit(where, "title_copy", " ".join(g)))
                 break
         if deny:
-            hits += deny_hits(where, raw, self.off, deny_skip)
+            hits += deny_hits(where, raw if deny_text is None else deny_text, self.off, deny_skip)
         return hits
 
     def check_texts(self, texts):
@@ -466,10 +491,21 @@ class Guard:
             out += self.check_prose(f"path {path}", _PATH_SPLIT.sub(" ", path),
                                     deny=not (base is not None and base.has(path)))
             public = base.public_test(path) if base is not None else (lambda _part: False)
-            lines, binary = file_lines(lines)
+            decoded, binary = file_lines(lines)
+            plain = decoded is lines            # UTF-8 text, as git shows it
+            lines = decoded
+            dep = is_dependency_file(path)
             if is_lock_file(path):
                 lines = [(ln, _LOCK_HASH.sub(" ", t)) for ln, t in lines]
-            parts_of = prose_parts(path, lines, kind="prose" if binary else None)
+            if binary or dep:
+                parts_of = prose_parts(path, lines, kind="prose")
+            elif base is not None:
+                parts_of = self._whole_file_parts(base, path, lines, plain)
+            else:
+                parts_of = prose_parts(path, lines)
+            # the deny check of a dependency line reads it without its
+            # package names, URLs and versions (the owner cannot reword them)
+            deny_of = ({ln: [dependency_text(path, t)] for ln, t in lines} if dep else None)
             seen_run = set()
             for run in _runs(lines):
                 old_terms = set()       # deny terms inside public parts of the run
@@ -477,11 +513,12 @@ class Guard:
                     where = f"{path} line {ln}"
                     hits = self.check_code(where, text)
                     seen = {(h.kind, h.term) for h in hits}
-                    for part in parts_of[ln]:
+                    for k, part in enumerate(parts_of[ln]):
                         old = public(part)
+                        dtext = deny_of[ln][k] if deny_of else None
                         if old:
-                            old_terms |= deny_terms(part, self.off)
-                        for h in self.check_prose(where, part, deny=not old):
+                            old_terms |= deny_terms(part if dtext is None else dtext, self.off)
+                        for h in self.check_prose(where, part, deny=not old, deny_text=dtext):
                             if (h.kind, h.term) not in seen:
                                 seen.add((h.kind, h.term))
                                 hits.append(h)
@@ -494,12 +531,38 @@ class Guard:
                 # a deny term found only inside public parts does not count;
                 # one made across a public and a new part does
                 joined += self.check_prose(where, " ".join(
-                    p for ln, _t in run for p in parts_of[ln]), deny_skip=frozenset(old_terms))
+                    p for ln, _t in run for p in parts_of[ln]), deny_skip=frozenset(old_terms),
+                    deny_text=(" ".join(p for ln, _t in run for p in deny_of[ln])
+                               if deny_of else None))
                 for h in joined:
                     if (h.kind, h.term) not in seen_run:
                         seen_run.add((h.kind, h.term))
                         out.append(h)
         return out
+
+    @staticmethod
+    def _whole_file_parts(base, path, lines, plain):
+        """The prose parts of the added lines, with the block state of the
+        whole new file: a changed line inside a string or comment that
+        opened before the hunk is read as prose. The new file is read from
+        the tree the diff is checked against. A file that cannot be read,
+        is not plain UTF-8, or does not hold the added lines as the diff
+        shows them: every added line is prose (closed)."""
+        all_prose = {ln: [t] for ln, t in lines}
+        if not plain:
+            return all_prose
+        text = base.new_text(path)
+        if text is None:
+            return all_prose
+        flines = text.split("\n")
+        if flines and flines[-1] == "":
+            flines.pop()
+        if is_lock_file(path):
+            flines = [_LOCK_HASH.sub(" ", t) for t in flines]
+        if any(ln < 1 or ln > len(flines) or flines[ln - 1] != t for ln, t in lines):
+            return all_prose
+        full = prose_parts(path, list(enumerate(flines, 1)), known_start=True)
+        return {ln: full[ln] for ln, _t in lines}
 
 
 def deny_words(raw, off=frozenset()):
@@ -562,7 +625,9 @@ class BaseFiles:
         for an exit code; it may raise for a host error)."""
         self._git = run_git
         self._base = base_tree
+        self._tree = tree
         self._texts = {}
+        self._has = {}
         self.renames = {}
         try:
             proc = run_git(*DIFF_CONFIG, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
@@ -582,8 +647,23 @@ class BaseFiles:
         """True when `path` is a file of the base tree."""
         if "\ufffd" in path:
             return False
-        proc = self._call("cat-file", "-t", f"{self._base}:{path}")
-        return proc is not None and proc.returncode == 0 and proc.stdout.strip() == b"blob"
+        if path not in self._has:
+            proc = self._call("cat-file", "-t", f"{self._base}:{path}")
+            self._has[path] = (proc is not None and proc.returncode == 0
+                               and proc.stdout.strip() == b"blob")
+        return self._has[path]
+
+    def new_text(self, path):
+        """The text of `path` in the tree the diff goes to, or None."""
+        if "\ufffd" in path:
+            return None
+        proc = self._call("cat-file", "blob", f"{self._tree}:{path}")
+        if proc is None or proc.returncode != 0 or len(proc.stdout) > DIFF_CAP:
+            return None
+        try:
+            return proc.stdout.decode("utf-8")
+        except UnicodeDecodeError:
+            return None
 
     def text(self, path):
         """The base text of `path` (or of the path it was renamed from), or None."""
@@ -883,6 +963,52 @@ def is_lock_file(path):
     return base in _LOCK_NAMES or base.endswith(".lock")
 
 
+#: Files whose lines name dependencies: the lock files, go.mod, package.json.
+_DEP_NAMES = {"go.mod", "go.work", "package.json"}
+_GO_DEP = {"go.mod", "go.work", "go.sum", "go.work.sum"}
+_URL = re.compile(r"\b[a-z][a-z0-9+.-]*://\S+|\bgit@[^\s\"']+", re.I)
+_VERSION = (r"(?:[\^~<>=]*\s*v?\d[\w.+-]*(?:\s*(?:\|\||,|-|\s)\s*[\^~<>=]*\s*v?\d[\w.+-]*)*"
+            r"|\*|latest|next|(?:npm|workspace|file|link|patch|portal|github):[^\s\"',]*)")
+#: `name@spec` (yarn, pnpm), `"name": "spec"`, `name: spec`, `name "spec"`,
+#: `name = "spec"`: a package name and its version.
+_NAME_AT = re.compile(r"(?<![\w@.-])(?:@[\w.-]+/)?[\w.-]+@(?:npm:)?" + r"[^\s,:\"']+")
+_NAME_VER = re.compile(r"([\"']?)(@?[\w.\-/]+)\1(\s*[:=]?\s*)([\"']?)(?:" + _VERSION + r")\4(?=\s*[,}\]]|\s*$|\s+//)")
+_NAME_KEY = re.compile(r"([\"']?)name\1\s*[:=]\s*([\"'])[^\"']*\2")
+_OBJ_KEY = re.compile(r"\"[^\"]+\"(?=\s*:\s*\{)")
+_GO_PATH = re.compile(r"(?<!\S)[\w.~-]+(?:/[\w.~-]+)+(?!\S)|(?<!\S)[\w-]+(?:\.[\w-]+)+(?=\s+v\d)")
+_STANDALONE_VER = re.compile(r"(?<![\w.])v?\d+(?:\.\d+)+[\w.+-]*")
+
+
+def is_dependency_file(path):
+    base = os.path.basename(path).lower()
+    return is_lock_file(path) or base in _DEP_NAMES
+
+
+def dependency_text(path, text):
+    """A line of a dependency file without its package names, URLs and
+    versions: the text the deny check reads (an owner cannot reword a
+    package name). The rest stays: comments, descriptions, scripts. The
+    other checks (item ID, number, markers, item terms, copies) read the
+    full line."""
+    base = os.path.basename(path).lower()
+    t = _URL.sub(" ", text)
+    if base in _GO_DEP:
+        i = t.find("//")
+        code, comment = (t, "") if i < 0 else (t[:i], t[i:])
+        code = _GO_PATH.sub(" ", code)
+        code = _STANDALONE_VER.sub(" ", code)
+        return code + comment
+    t = _NAME_KEY.sub(" ", t)
+    t = _NAME_AT.sub(" ", t)
+    t = _NAME_VER.sub(" ", t)
+    if base in ("package-lock.json", "npm-shrinkwrap.json"):
+        t = _OBJ_KEY.sub(" ", t)
+        t = re.sub(r'"node_modules/[^"]*"', " ", t)
+    if base != "package.json":
+        t = _STANDALONE_VER.sub(" ", t)
+    return t
+
+
 def added_lines(diff_text):
     """[(path, [(line number, text)])] of every file that is not deleted."""
     return [(path, added) for path, deleted, added in parse_diff(diff_text) if not deleted]
@@ -935,7 +1061,7 @@ def _kind(path):
     return "prose"          # a file type with no rule here: the whole line
 
 
-def prose_parts(path, lines, kind=None):
+def prose_parts(path, lines, kind=None, known_start=False):
     """{line number: [prose parts]} of the added lines of `path`. A block
     that goes over several lines is read in each run of consecutive lines,
     so a line inside it with no sign of its own is prose too: a block
@@ -945,12 +1071,13 @@ def prose_parts(path, lines, kind=None):
     A run can start inside such a block (a diff hunk shows only the changed
     lines). Until the run shows the first sign that opens or closes a block,
     that is not known: when the first sign may be a closing one, every line
-    of the run up to it is prose."""
+    of the run up to it is prose. known_start: the lines are the whole
+    file from line 1, so no block is open at the start."""
     kind = kind or _kind(path)
     out = {}
     for run in _runs(lines):
         block = None               # the closing sign of an open block
-        known = False              # the run has shown its first block sign
+        known = known_start        # the run has shown its first block sign
         for i, (ln, text) in enumerate(run):
             if kind == "prose":
                 out[ln] = [text]
@@ -1015,7 +1142,7 @@ def _opens_block(kind, text):
     else:
         t = _QUOTED.sub('""', text)
     if kind == "hash":
-        m = _HEREDOC.search(t)
+        m = _HEREDOC.search(text)          # a quoted WORD is part of the sign
         return ("heredoc", m.group(3)) if m else None
     signs = {"c": [("/*", "*/"), ("`", "`")], "sql": [("/*", "*/")],
              "py": [('"""', '"""'), ("'''", "'''")]}.get(kind, [])

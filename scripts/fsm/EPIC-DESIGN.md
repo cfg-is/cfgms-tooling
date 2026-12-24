@@ -1678,8 +1678,15 @@ run.
 `pipeline-helper.sh lease-acquire` refuses a key with an item ID or with a
 standalone 9-digit number of the private range (`ACQUIRE_REFUSED`, exit 3);
 release, renew and status still take an old key. A `branch-<name>` key (a
-branch run) is not checked for the number: the branch name is public
-already, and a branch run is never a private run. The leases of a start by
+branch run) is not checked for the number. Only `po-act.sh dispatch
+--branch` makes it, and only for a branch it accepted: a branch that is on
+the remote already (public), or a new name with no number of the private
+range (`private_number_new_branch`); a failed remote read refuses
+(`remote_branch_unreadable`), all before the lease. It refuses every branch
+in the `feature/slice-` space (`keyed_slice_branch`), the slice branches of
+a private run; `dispatch-fix` and `resolve-conflict` refuse a pull request
+from such a branch the same way. So a branch run is never a private run.
+The leases of a start by
 item are `story-x<hash>` and `draft-x<hash>` (`workkey.py item-lease`: 16
 base32 characters of the SHA-256 of the item ID).
 
@@ -1767,7 +1774,8 @@ that name an attack or a weakness (`publicguard.DENY_*`; exceptions are
 exact harmless forms such as `dependency injection`, `memory leak`, a string
 literal that is exactly `"unauthorized"` or `401 Unauthorized`, and an
 exception does not hide a second hit). An exception that the item's own
-title or body uses is off for that run (PREPARE keeps only the exception
+title or body uses is off for that run (its singular and plural
+together) (PREPARE keeps only the exception
 ids, `off_exceptions`). The verdict names are checked in prose only.
 A deny word does not count in a name that is public already on the exact
 base of the slice's diff: the path of a file that exists in the base, or a
@@ -1781,13 +1789,19 @@ file paths split at `/ . _ -`; and in added lines the comments of every
 form of the file type (`//`, `/* */` also over several lines, `#`, `--`,
 `<!-- -->`, Python docstrings), string literals (also Go raw strings,
 template literals and shell heredocs over several lines; a run that may
-start inside one is prose up to its first closing sign), test names, and
+start inside one is prose up to its first closing sign; the submit check
+reads the block state from the whole new file of the slice's tree, and a
+file it cannot read is prose in every added line), test names, and
 the whole line of Markdown, text, markup, JSON and CSV files and of a file
 type with no rule. Each run of consecutive added lines is checked again as
 one text, so a term or a copy that wraps over two lines is found. Other
 code is not checked for those words. In lock files (`go.sum`,
 `package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `*.lock`) hash values
-are taken out first; the rest is checked. A file with a UTF-16 mark is
+are taken out first; the rest is checked. In the lock files, `go.mod` and
+`package.json` the deny check reads each line without its package names,
+URLs and versions (an owner cannot reword a package name); comments,
+descriptions and scripts stay checked, and the other checks read the full
+line. A file with a UTF-16 mark is
 read as UTF-16, other text that is not UTF-8 as Latin-1, and a binary file
 by its path and its printable runs of 12 or more characters that hold a
 space. The diff is made with fixed options
@@ -1797,12 +1811,14 @@ hunk from the line counts of each `@@` header. A diff that cannot be read in
 full refuses with `diff_unreadable`: `rejected.md` names the file. A diff
 that cannot be made, or check data that cannot be read, at submit or at
 publish, is `guard_unavailable` (not the owner's words, so no free
-wording round). A hit at submit is a refused snapshot; a hit at publish
-is `public_text_refused` (REJECTED). In every run, public or private,
-the private-security-draft marker in the title, body, round comment or
-commit message refuses at publish before the branch is pushed
-(`public_text_refused`); `GhCLI` raises `PublicTextRefused` (no
-`RuntimeError`, so it is never retried as a network failure).
+wording round). After a person repairs the check data, the same tree may
+be submitted again: a new round, not `no_change`. A hit at submit is a
+refused snapshot; a hit at publish is `public_text_refused` (REJECTED). In
+every run, public or private, the private-security-draft marker in the
+title, body, round comment or commit message refuses at publish before the
+branch is pushed (`public_text_refused`); `GhCLI` raises
+`PublicTextRefused` (no `RuntimeError`, so it is never retried as a
+network failure).
 Wording is not a wrong fix: the next
 submit after such a refusal uses no round, up to 5 times for each slice
 (`guard:<round>` in `free_bases`); after that a refusal takes a round. After

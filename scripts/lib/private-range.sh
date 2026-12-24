@@ -12,6 +12,8 @@
 #   private_range_args_refuse <verb> <args...>
 #                                 prints PRIVATE_RANGE_REFUSED:<verb> and
 #                                 returns 1 when an argument is such a number
+#   private_range_in_text <text>  0 when <text> holds a run of nine digits
+#                                 of the private range
 #   private_lease_key_refused <key>
 #                                 prints the reason (item_id, private_number)
 #                                 and returns 0 when <key> must not be a lease
@@ -34,23 +36,33 @@ private_range_args_refuse() {
   return 0
 }
 
-private_lease_key_refused() {
-  local key="$1" rest run
-  if [[ "${key,,}" == *pvti_* ]]; then
-    echo item_id
-    return 0
-  fi
-  # a branch run's key is made from the branch name, which is public
-  # already; a branch run is never a private run
-  [[ "$key" == branch-* ]] && return 1
-  rest="$key"
+private_range_in_text() {
+  local rest="$1" run
   while [[ "$rest" =~ ([0-9]+) ]]; do
     run="${BASH_REMATCH[1]}"
     if [[ ${#run} -eq 9 ]] && private_range_number "$run"; then
-      echo private_number
       return 0
     fi
     rest="${rest#*"$run"}"
   done
+  return 1
+}
+
+private_lease_key_refused() {
+  local key="$1"
+  if [[ "${key,,}" == *pvti_* ]]; then
+    echo item_id
+    return 0
+  fi
+  # A `branch-` key is made only by `po-act.sh dispatch --branch`, from a
+  # branch it accepted: a branch that is on the public remote already, or a
+  # new name with no number of the private range. It refuses every branch
+  # in the feature/slice- space (the slice branches of a private run), so a
+  # branch run is never a private run.
+  [[ "$key" == branch-* ]] && return 1
+  if private_range_in_text "$key"; then
+    echo private_number
+    return 0
+  fi
   return 1
 }

@@ -1371,7 +1371,10 @@ class EpicSupervisor(sup.Supervisor):
         # publish) is submitted again to change its words: the subject, the
         # claim or the PR texts. The same tree is then a new round, not
         # "no change"; the check runs on it again.
-        if s is not None and s.state == S.REJECTED and s.reason == "public_text_refused":
+        # So is a round refused because the check could not run: after a
+        # person repairs the check data, the same tree is checked again.
+        if s is not None and s.state == S.REJECTED and \
+                s.reason in ("public_text_refused", "guard_unavailable"):
             last = None
         if parent is not None and last:
             # A request that brings the same tree on the same parent changes
