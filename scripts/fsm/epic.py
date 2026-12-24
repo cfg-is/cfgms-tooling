@@ -677,11 +677,17 @@ class EpicSupervisor(sup.Supervisor):
         return self.run.run_id
 
     def guard(self):
-        """The publicguard.Guard of a private run (raises GuardUnavailable)."""
-        g = getattr(self, "_guard", None)
-        if g is None:
-            g = self._guard = publicguard.Guard.load(self.run.path)
-        return g
+        """The publicguard.Guard of a private run (raises GuardUnavailable).
+        Read from the run directory at every check, not kept: a file that
+        is gone or changed after the submit counts at publish."""
+        return publicguard.Guard.load(self.run.path)
+
+    def guard_now(self):
+        """guard() with the names of the judge verdicts written so far in
+        the run's private epic folder (design c.6)."""
+        g = self.guard()
+        extra = publicguard.verdict_terms(self.params.get("memory_dir") or "", self.epic)
+        return g.with_terms(extra) if extra else g
 
     def guard_lines(self, hits):
         """The private lines of a refusal (rejected.md only), and a note and
@@ -1089,7 +1095,7 @@ class EpicSupervisor(sup.Supervisor):
         try:
             data = publicguard.Guard.build(self.params.get("item_id"), self.epic, title, body)
             publicguard.Guard.write(self.run.path, data)
-            self._guard = publicguard.Guard(data)
+            publicguard.Guard(data)
         except (ValueError, OSError, publicguard.GuardUnavailable) as exc:
             self.log(f"private run: guard data not written: {type(exc).__name__}")
             raise sup.Refused("private_guard_unwritable")
@@ -1345,6 +1351,12 @@ class EpicSupervisor(sup.Supervisor):
         # snapshot (a refused request, a refused snapshot) has none, and an
         # older round is not what the slice is now: the submit is a new round.
         last = s.candidates.get(s.ctx.round) if s is not None and not was_stale else None
+        # A round refused by the public-text check (at the snapshot or at
+        # publish) is submitted again to change its words: the subject, the
+        # claim or the PR texts. The same tree is then a new round, not
+        # "no change"; the check runs on it again.
+        if s is not None and s.state == S.REJECTED and s.reason == "public_text_refused":
+            last = None
         if parent is not None and last:
             # A request that brings the same tree on the same parent changes
             # nothing. It uses no round: a round in flight goes on, a pull
@@ -1454,8 +1466,11 @@ class EpicSupervisor(sup.Supervisor):
                                 patch_id=free["patch_id"] if free else self.patch_id(parent.commit, snap.tree))
         self.wtext(f"slice-{n}-r{rnd}-subject.txt", req.subject)
         self.wtext(f"slice-{n}-r{rnd}-claim.md", public_claim(req.claim))
-        if not self.rtext(f"slice-{n}-subject.txt"):
-            self.wtext(f"slice-{n}-subject.txt", req.subject)   # the first one is the PR title
+        if not self.rtext(f"slice-{n}-subject.txt") or not self.heads.get(n):
+            # The PR title: the subject of the round that opens the pull
+            # request. A round refused before its publish (a public-text hit
+            # in its subject) must not fix the title.
+            self.wtext(f"slice-{n}-subject.txt", req.subject)
         self.stake(n, "ok", info={"tree": snap.tree, "files": len(snap.entries)})
         self.answer(req, True, round_no=rnd, files=len(snap.entries), commit=commit,
                     parent=parent.commit,
@@ -1472,7 +1487,7 @@ class EpicSupervisor(sup.Supervisor):
                 "every text and every added line is published. Write it in plain "
                 "words that name no weakness, no attack and no private item:")
         try:
-            g = self.guard()
+            g = self.guard_now()
             hits = g.check_texts({"subject": req.subject, "claim": req.claim})
             proc = self.repo.git(*publicguard.DIFF_CONFIG, *publicguard.DIFF_OPTIONS,
                                  base_tree, tree, "--", timeout=600)
@@ -1481,7 +1496,7 @@ class EpicSupervisor(sup.Supervisor):
                 raise publicguard.DiffUnreadable(f"git diff exit {proc.returncode}")
             if len(diff) > publicguard.DIFF_CAP:
                 return [head, "  - the diff is larger than the check reads; split the slice"]
-            hits += g.check_diff(diff.decode("utf-8", "replace"))
+            hits += g.check_diff(publicguard.decode_diff(diff))
         except (publicguard.GuardUnavailable, gitops.GitError, subprocess.TimeoutExpired) as exc:
             self.log(f"public-text check could not run: {type(exc).__name__}")
             return [head, "  - the check could not run on the host; submit again later"]
@@ -2124,20 +2139,29 @@ class EpicSupervisor(sup.Supervisor):
             return
         if private:
             try:
-                hits = self.guard().check_texts({
+                hits = self.guard_now().check_texts({
                     "pull request title": title, "pull request body": body,
                     "round comment": round_body, "commit message": message, "branch": branch})
                 why = None
             except publicguard.GuardUnavailable as exc:
                 hits, why = [], str(exc)
-            if hits or why:
-                lines = (self.guard_lines(hits) if hits else
-                         ["- the public-text check could not run on the host"])
-                self.write_rejected(n, "Public text refused before publish", lines + [
+            if hits:
+                self.write_rejected(n, "Public text refused before publish", self.guard_lines(hits) + [
                     "", "Nothing was published. Submit the slice again with plain text that "
-                    "names no weakness, no attack and no private item."])
+                    "names no weakness, no attack and no private item. The same tree may "
+                    "be submitted again with new words."])
                 self.stake(n, "public_text_refused",
-                           info={"kinds": sorted({h.kind for h in hits}) or ["guard_unavailable"]})
+                           info={"kinds": sorted({h.kind for h in hits})})
+                return
+            if why:
+                # Not the owner's words: the run's check data is gone or
+                # cannot be read. Nothing is published until a person repairs
+                # the run; a new submit is refused the same way.
+                self.write_rejected(n, "Public-text check unavailable", [
+                    "- the public-text check could not run on the host, so nothing was "
+                    "published. This is not a fault in the slice's text; the run waits "
+                    "for a person to repair the check data."])
+                self.stake(n, "guard_unavailable", info={"kinds": ["guard_unavailable"]})
                 return
         body_file = self.wtext(f"slice-{n}-r{rnd}-pr-body.md", body)
         round_file = self.wtext(f"slice-{n}-r{rnd}-round-comment.md", round_body)
@@ -3090,14 +3114,22 @@ class EpicSupervisor(sup.Supervisor):
             self.run.append("note", followup=i, filed=False, kept=str(bf), followup_sha=digest)
             return
         fn = getattr(self.svc.helper, "file_private_fix", None)
-        ok = False
+        ok, half = False, ""
         if fn is not None:
             try:
-                ok, _out = fn(f["title"], bf)
+                ok, half = fn(f["title"], bf)
             except (OSError, subprocess.SubprocessError):
                 ok = False
         if ok:
             self.run.append("note", followup=i, filed=True, private=True, followup_sha=digest)
+        elif half:
+            # The draft exists, only its status is missing. It is not filed
+            # again (a resume would make a second draft): a person sets the
+            # status of that draft.
+            self.run.append("note", followup=i, filed=False, kept=str(bf), followup_sha=digest,
+                            half_draft=half)
+            self.log(f"follow-up {i} of this private run was made as a draft without a "
+                     f"status; its body is kept at {bf}")
         else:
             self.run.append("note", followup=i, filed=False, kept=str(bf), followup_sha=digest)
             self.log(f"follow-up {i} of this private run was not filed; its body is kept at {bf}")
@@ -3114,10 +3146,24 @@ class EpicSupervisor(sup.Supervisor):
         existed) counts by index, as (index, None)."""
         done = set()
         for r in self.run.records():
-            if r.get("type") != "note" or r.get("filed") is not True or "followup" not in r:
+            if r.get("type") != "note" or "followup" not in r:
                 continue
-            done.add(r.get("followup_sha") or (r["followup"], None))
+            if r.get("filed") is True or r.get("half_draft"):
+                done.add(r.get("followup_sha") or (r["followup"], None))
         return done
+
+    def _followups_kept(self):
+        """The private follow-ups that were not filed: [{path, half_made}]
+        from the run record, the last note of each follow-up wins (a resume
+        can file one that failed before). Paths only: no title, no body, no
+        id."""
+        last = {}
+        for r in self.run.records():
+            if r.get("type") != "note" or "followup" not in r or "filed" not in r:
+                continue
+            last[r.get("followup_sha") or r["followup"]] = r
+        return [{"path": r["kept"], "half_made": bool(r.get("half_draft"))}
+                for r in last.values() if r.get("filed") is not True and r.get("kept")]
 
     def fin_report(self):
         # The WIP branches stay: REPORT is not the end of the epic. The epic
@@ -3149,6 +3195,8 @@ class EpicSupervisor(sup.Supervisor):
             "session_dir": self.x.get("session_dir", ""),
             "slices": [s.status() for s in sorted(self.book.slices.values(),
                                                   key=lambda s: s.number) if s.state != S.NEW],
+            # private follow-ups that a person must file (orc reads this)
+            "followups_kept": self._followups_kept(),
         }
         tmp = self.run.p("epic-result.json.tmp")
         tmp.write_text(json.dumps(data, indent=2, sort_keys=True) + "\n")

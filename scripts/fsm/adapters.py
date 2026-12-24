@@ -16,6 +16,7 @@ via the environment of that one call only.
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -24,6 +25,10 @@ from pathlib import Path
 import runtime
 
 TOOLING_ROOT = Path(__file__).resolve().parent.parent.parent
+
+#: The one line `pipeline-helper.sh file-private-fix` passes on when the
+#: draft was made but its status could not be set.
+_HALF_DRAFT_RE = re.compile(r"^draft (PVTI_[A-Za-z0-9_-]+) exists without a status$", re.M)
 
 #: Never present in the environment of a `docker` client call.
 GITHUB_CREDENTIAL_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
@@ -772,7 +777,12 @@ class Helper:
         out = proc.stdout.decode("utf-8", "replace")
         ok = proc.returncode == 0 and any(line.startswith("CREATED_DRAFT:")
                                           for line in out.splitlines())
-        return ok, ""
+        if ok:
+            return True, ""
+        # The verb passes on one line when the draft was made but its status
+        # could not be set: the id only, so that nothing files it again.
+        m = _HALF_DRAFT_RE.search(out)
+        return False, (m.group(1) if m else "")
 
     def create_story_defer(self, epic, title, body_file):
         proc = self._run("create-story", str(epic), title, str(body_file), "--defer")

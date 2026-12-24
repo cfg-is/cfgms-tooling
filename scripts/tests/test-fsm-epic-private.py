@@ -197,6 +197,33 @@ class TestPrivateRun(PrivateCase):
         self.assertIs(note["filed"], False)          # the fake helper does not know the verb
         kept = Path(note["kept"])
         self.assertTrue(kept.read_text().startswith("<!-- private-security-draft -->\n\n"))
+        # orc reads the kept ones from epic-result.json: the path only
+        result = json.loads((self.run_dir / "epic-result.json").read_text())
+        self.assertEqual(result["followups_kept"], [{"path": str(kept), "half_made": False}])
+        self.assertNotIn("second store", json.dumps(result))
+
+    def test_a_half_made_private_draft_is_not_filed_again_on_resume(self):
+        fups = json.dumps([{"title": "store: first", "body": "First.\n"},
+                           {"title": "store: second", "body": "Second.\n"}])
+        self.f.plan({"owner": [[{"op": "out", "name": "followups.json", "content": fups}, BLOCKED]]})
+        # every filing makes a draft without a status; the 2nd call kills the supervisor
+        self.launch_private(env={"FSM_FAKE_PRIVATE_FIX": "half", "FSM_FAKE_HELPER_KILL_ON": "2"})
+        rc, out = self.finish()
+        self.assertEqual(rc, -9, out)
+        self.assertEqual(self.recs("terminal_done"), [])
+        notes = [r for r in self.recs("note") if "followup" in r and "filed" in r]
+        self.assertEqual([(n["followup"], n["filed"], n["half_draft"]) for n in notes],
+                         [(0, False, "PVTI_fakehalf")])
+        self.launch("resume", self.run_dir.name, env={"FSM_FAKE_PRIVATE_FIX": "half"})
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)
+        calls = [r["argv"][1] for r in self.f.records("pipeline-helper")
+                 if r["argv"][0] == "file-private-fix"]
+        # call 2 was the crash; the resume files the second only, never the first again
+        self.assertEqual(calls, ["store: first", "store: second", "store: second"])
+        result = json.loads((self.run_dir / "epic-result.json").read_text())
+        self.assertEqual([k["half_made"] for k in result["followups_kept"]], [True, True])
+        self.assertNotIn("PVTI_fakehalf", json.dumps(result))
 
     def test_followup_filed_through_the_private_verb(self):
         fups = json.dumps([{"title": "store: a second store", "body": "The second store.\n"}])
@@ -206,6 +233,84 @@ class TestPrivateRun(PrivateCase):
         self.assertEqual(rc, 1, out)
         note = [r for r in self.recs("note") if "followup" in r][-1]
         self.assertEqual((note["filed"], note["private"]), (True, True))
+
+
+class TestPrivatePublishCheck(PrivateCase):
+    """The check at publish, after the submit's check passed (#245 review)."""
+
+    def assert_nothing_published(self):
+        self.assertEqual(self.f.gh()["prs"], [])
+        heads = git(self.f.remote, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
+        self.assertEqual(heads, ["develop"])
+
+    def slice_reasons(self):
+        return [r.get("reason") for r in self.recs("slice_transition") if r["slice"] == 1]
+
+    def test_a_guard_file_removed_after_the_submit_publishes_nothing(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
+             submit(1, subject="src: say hello", claim="Adds Hello().\n")],
+            [BLOCKED],
+        ], "validate_hooks": {"0": [{"guard": "remove"}]}})
+        self.launch_private()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out + self.debug())
+        self.assert_nothing_published()
+        self.assertIn("guard_unavailable", self.slice_reasons())
+        rejected = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("Public-text check unavailable", rejected)
+        self.assertNotIn("plain text", rejected)        # not the owner's words at fault
+        self.assert_nothing_private_is_public()
+
+    def test_a_hit_that_appears_only_at_publish_is_refused_then_reworded(self):
+        # the term is added to the check data while the slice is validated:
+        # the submit's check passed, the publish check refuses the title
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
+             submit(1, subject="src: say hello", claim="Adds Hello().\n")],
+            # the same tree with new words: a new round, not "no change"
+            [submit(1, subject="src: add a greeting", claim="Adds Hello().\n")],
+            [DONE],
+        ], "validate_hooks": {"0": [{"guard": "term", "term": "say hello"}]}})
+        self.launch_private()
+        self.wait_for("the publish refusal", lambda: "public_text_refused" in self.slice_reasons())
+        self.assert_nothing_published()
+        rejected = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("say hello", rejected)
+        self.assertIn("The same tree may be submitted again", rejected)
+        pr = self.wait_pr(1)
+        self.assertEqual(pr["title"], "src: add a greeting")
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assertEqual([x["exit"] for x in self.submits()], [0, 0])
+        # the term is in rejected.md only: not in the state, not in the log
+        self.assertNotIn("say hello", (self.run_dir / "state.jsonl").read_text())
+        self.assertNotIn("say hello", (self.run_dir / "logs" / "supervisor.log").read_text())
+        notes = [r["public_text_refused"] for r in self.recs("note") if "public_text_refused" in r]
+        self.assertEqual([sorted({h["kind"] for h in n}) for n in notes], [["item_term"]])
+        self.assertNotIn("say hello", self.everything_public())
+        self.assert_nothing_private_is_public()
+
+    def test_a_judge_verdict_file_name_in_the_claim_is_refused(self):
+        vdir = self.memory / "areas" / "steward" / "epics" / str(N) / "verdicts"
+        vdir.mkdir(parents=True)
+        (vdir / "2026-12-20-keep-entries-in-store.md").write_text("decided\n")
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
+             submit(1, subject="src: say hello",
+                    claim="## Judge verdicts used\n- keep-entries-in-store\n", expect=1),
+             submit(1, subject="src: say hello", claim="## Judge verdicts used\n1\n")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assertIn("item_term", self.submits()[0]["output"] + json.dumps(
+            [r for r in self.recs("note") if "public_text_refused" in r]))
+        self.assertNotIn("keep-entries-in-store", self.everything_public())
 
 
 class TestPrivateGates(PrivateCase):

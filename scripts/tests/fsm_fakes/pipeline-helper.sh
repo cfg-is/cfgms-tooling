@@ -7,9 +7,10 @@ printf '{"tool":"pipeline-helper","argv":%s}\n' "$(python3 -c 'import json,sys;p
 # FSM_FAKE_HANG=<subcommand>: that call does not answer (the test sets a short
 # CFGMS_FSM_SCRIPT_TIMEOUT_SECS). exec: the caller's kill stops the sleep too.
 [[ -n "${FSM_FAKE_HANG:-}" && "${FSM_FAKE_HANG}" == "$1" ]] && exec sleep 30
-if [[ "$1" == create-* ]]; then
-  # FSM_FAKE_HELPER_KILL_ON=N: the Nth create-* call SIGKILLs its caller (the
-  # supervisor) before doing anything: a crash between two filings.
+if [[ "$1" == create-* || "$1" == file-private-fix ]]; then
+  # FSM_FAKE_HELPER_KILL_ON=N: the Nth create-* (or file-private-fix) call
+  # SIGKILLs its caller (the supervisor) before doing anything: a crash
+  # between two filings.
   if [[ -n "${FSM_FAKE_HELPER_KILL_ON:-}" ]]; then
     f="${FSM_FAKE_STATE:-/nonexistent}/helper-create-calls" n=0
     mkdir -p "$(dirname "$f")"; [[ -f "$f" ]] && n=$(cat "$f"); n=$((n + 1)); echo "$n" > "$f"
@@ -52,9 +53,16 @@ case "$1" in
     else echo "NOT_HOLDER:$2:other-host"; exit 1; fi ;;
   create-story) echo "CREATED_DRAFT:PVTI_fake" ;;
   file-private-fix)
-    # FSM_FAKE_PRIVATE_FIX=ok: the verb files a private draft; unset, the
-    # helper does not know the verb (a helper from before it existed)
-    if [[ "${FSM_FAKE_PRIVATE_FIX:-}" == "ok" ]]; then echo "CREATED_DRAFT:PVTI_fakeprivate"
-    else echo "ERROR: unknown command: $1" >&2; exit 1; fi ;;
+    # FSM_FAKE_PRIVATE_FIX=ok: the verb files a private draft; =half: the
+    # draft was made but its status was not set (the real verb's two lines);
+    # unset, the helper does not know the verb (a helper from before it existed)
+    case "${FSM_FAKE_PRIVATE_FIX:-}" in
+      ok) echo "CREATED_DRAFT:PVTI_fakeprivate" ;;
+      half)
+        echo "ERROR: file-private-fix — the private draft could not be created (create-story failed; its output is not shown, it can hold private text)"
+        echo "draft PVTI_fakehalf exists without a status"
+        exit 1 ;;
+      *) echo "ERROR: unknown command: $1" >&2; exit 1 ;;
+    esac ;;
   *) echo OK ;;
 esac

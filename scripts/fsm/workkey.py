@@ -1,8 +1,10 @@
 """
 workkey: the keys of a run that builds a private project item.
 
-A private item (first body line `<!-- private-security-draft -->`) has no
-issue number, and nothing on GitHub may name it. Its run has two keys:
+A private item (its body holds the marker `<!-- private-security-draft -->`
+anywhere, any case and spacing: fsm/epic.py PRIVATE_MARKER_RE; the filing
+verb puts it on line 1) has no issue number, and nothing on GitHub may name
+it. Its run has two keys:
 
   public token T   8 characters of the base32 alphabet (`a`-`z`, `2`-`7`),
                    random. The only key that appears on GitHub: in the slice

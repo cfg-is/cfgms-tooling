@@ -8,6 +8,7 @@ that an honest fix writes: they must pass.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-private-guard.py
 """
+import json
 import os
 import shutil
 import stat
@@ -211,17 +212,46 @@ class TestGuardHits(unittest.TestCase):
             "TestNoGoroutineLeakAfterClose",
             "do not forget to close the store",
             "forgetting the entry is safe",
-            "the module trust mode bypass is for development only",
-            "the handler returns 401 Unauthorized",
             "the CSRF token is checked on every form post",
-            "the leak test passes",
-            "the repair takes over ownership of the folder (takeover of the data dir)",
             "the injected clock",
             "privileged port",
             "tests use auto-generated certificates",
+            "fix the memory leak in the cache",
+            "run make lint-log-injection before the push",
+            "the log-injection rule of the linter",
+            "TestNoMemoryLeaksInLoop",
         ]
         for text in honest_prose:
             self.assertEqual(self.g.check_prose("x", text), [], text)
+
+    def test_wider_deny_list_hits(self):
+        # the #245 review: each of these must hit (some read as honest; the
+        # cost is accepted: the owner rewords)
+        for text, term in [
+                ("Reject unauthorized cross-tenant reads", "unauthorized"),
+                ("stop leaking records across tenants", "leaking"),
+                ("prevent injection in the cursor", "injection"),
+                ("escalation of role", "escalation"),
+                ("bypass the tenant check", "bypass"),
+                ("securityfix for the store", "securityfix"),
+                ("the handler returns 401 Unauthenticated", "unauthenticated"),
+                ("tampered cursor", "tampered"),
+                ("account takeover", "takeover"),
+                ("the module trust mode bypass is for development only", "bypass"),
+                ("the leak test passes", "leak"),
+                ("reads across a cross tenant boundary", "cross tenant")]:
+            hits = self.g.check_prose("x", text)
+            self.assertTrue(hits, text)
+            self.assertIn(term, [h.term for h in hits], text)
+
+    def test_an_exception_hides_no_second_hit(self):
+        hits = self.g.check_prose("x", "dependency injection and a sql injection")
+        self.assertIn("injection", [h.term for h in hits])
+        hits = self.g.check_prose("x", "a goroutine leak, and a leak of tokens")
+        self.assertEqual([h.term for h in hits], ["leak"])
+        self.assertTrue(self.g.check_prose("x", "make lint-log-injection; the injection is open"))
+        # an exception phrase does not join the words around it into a phrase
+        self.assertEqual(self.g.check_prose("x", "cross dependency injection tenant"), [])
 
     def test_hit_record_never_holds_the_term(self):
         h = self.g.check_prose("claim", "an attacker")[0]
@@ -299,17 +329,203 @@ class TestDiff(unittest.TestCase):
         self.assertEqual([(h.where, h.kind) for h in g.check_diff(diff)],
                          [("path pkg/exploit_test.go", "deny_word")])
 
-    def test_prose_extractors(self):
-        self.assertEqual(PG.prose_extractor("a.go")("x := 1 // a note"), [" a note"])
-        self.assertEqual(PG.prose_extractor("a.go")('u := "https://x/y"'), [])
-        self.assertEqual(PG.prose_extractor("a.go")("func TestX(t *testing.T) {"), ["TestX"])
-        self.assertEqual(PG.prose_extractor("a.go")('t.Run("refuses it", func(t *testing.T) {'),
-                         ["refuses it"])
-        self.assertEqual(PG.prose_extractor("a.py")("def test_it():  # why"), ["test_it", " why"])
-        self.assertEqual(PG.prose_extractor("run.sh")("#!/bin/sh"), [])
-        self.assertEqual(PG.prose_extractor("Makefile")("x: # note"), [" note"])
-        self.assertEqual(PG.prose_extractor("README.md")("any text"), ["any text"])
-        self.assertEqual(PG.prose_extractor("data.json")('{"attacker": 1}'), [])
+    def test_prose_parts(self):
+        def one(path, text):
+            return PG.prose_parts(path, [(1, text)])[1]
+        self.assertEqual(one("a.go", "x := 1 // a note"), [" a note"])
+        self.assertEqual(one("a.go", 'u := "https://x/y"'), ["https://x/y"])
+        self.assertEqual(one("a.go", "func TestX(t *testing.T) {"), ["TestX"])
+        self.assertIn("refuses it", one("a.go", 't.Run("refuses it", func(t *testing.T) {'))
+        self.assertEqual(one("a.py", "def test_it():  # why"), ["test_it", " why"])
+        self.assertEqual(one("run.sh", "#!/bin/sh"), [])
+        self.assertEqual(one("Makefile", "x: # note"), [" note"])
+        self.assertEqual(one("README.md", "any text"), ["any text"])
+        # data and markup are prose as a whole; an unknown type too
+        self.assertEqual(one("data.json", '{"attacker": 1}'), ['{"attacker": 1}'])
+        self.assertEqual(one("page.html", "<!-- a note -->"), ["<!-- a note -->"])
+        self.assertEqual(one("x.unknownext", "any line"), ["any line"])
+        self.assertIn(" a note", one("q.sql", "select 1; -- a note"))
+
+    def test_block_comments_over_several_lines(self):
+        lines = [(1, "/*"), (2, "a plain line in the block"), (3, "*/"), (4, "x := 1")]
+        parts = PG.prose_parts("a.go", lines)
+        self.assertEqual(parts[2], ["a plain line in the block"])
+        self.assertEqual(parts[4], [])
+        lines = [(1, 'def f():'), (2, '    """'), (3, '    words of the docstring'),
+                 (4, '    """'), (5, '    return 1')]
+        parts = PG.prose_parts("a.py", lines)
+        self.assertEqual(parts[3], ["    words of the docstring"])
+        self.assertEqual(parts[5], [])
+        # a gap in the line numbers ends the block (another hunk)
+        parts = PG.prose_parts("a.go", [(1, "/* open"), (5, "x := 1")])
+        self.assertEqual(parts[5], [])
+
+
+PROBE_TITLE = "Tenant scope check skipped in bulk export endpoint"
+PROBE_BODY = """<!-- private-security-draft -->
+## Problem
+The bulk export endpoint returns records of another tenant when the caller sends a crafted cursor value in the request.
+
+## Do not publish
+- crafted cursor
+- tenantScopeGuard
+"""
+
+
+def probe_diff(path, lines):
+    hdr = (f"diff --git a/{path} b/{path}\nnew file mode 100644\n"
+           f"index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n"
+           f"--- /dev/null\n+++ b/{path}\n@@ -0,0 +1,{len(lines)} @@\n")
+    return hdr + "".join("+" + ln + "\n" for ln in lines)
+
+
+class TestReviewProbes(unittest.TestCase):
+    """The probes of the #245 review (texts and diffs that must be refused)."""
+
+    def setUp(self):
+        self.g = PG.Guard(PG.Guard.build("PVTI_abcDEF123", 912345678, PROBE_TITLE, PROBE_BODY))
+
+    PROSE_HITS = {
+        "plain_title": "Tenant scope check skipped in bulk export",
+        "title_upper": "TENANT SCOPE CHECK SKIPPED",
+        "title_split_lines": "Tenant scope\ncheck skipped in bulk",
+        "camel": "tenantScopeCheckSkipped",
+        "snake": "tenant_scope_check_skipped",
+        "concat": '"Tenant scope" + " check skipped"',
+        "number_hash": "see #912345678",
+        "number_epic": "epic-912345678",
+        "item_id": "pvti_abcdef123",
+        "marker": "<!--private-security-draft-->",
+        "deny_vuln": "Fix vulnerability",
+        "deny_attacker": "an attacker could",
+        "deny_ssrf_camel": "blockSSRFRequests",
+        "deny_unauth": "unauthorized tenant access",
+        "deny_bypass": "bypass the tenant check",
+        "deny_leak": "stop leaking records across tenants",
+        "deny_injection": "prevent injection in the cursor",
+        "deny_escal": "escalation of role",
+        "deny_cross_tenant": "cross-tenant data access",
+        "deny_sec_fix": "security fix",
+        "deny_sec_fix_hyphen": "security-fix",
+        "deny_securityfix_camel": "securityFix",
+        "deny_securityfix_joined": "securityfix",
+        "term_crafted": "crafted cursor",
+        "term_crafted_camel": "craftedCursor",
+        "term_guard": "tenant scope guard",
+        "term_crlf": "crafted\r\ncursor",
+        "body8": "returns records of another tenant when the caller sends a crafted",
+        "body8_path": "returns records of another tenant when the caller sends a/b crafted",
+        "body8_dotword": "returns records of another tenant when the caller.sends a crafted",
+        "body8_apostrophe": "returns records of another tenant's when the caller sends a crafted",
+        "title_in_path_only": "docs/tenant-scope-check-skipped-in-bulk.md",
+        "deny_in_path_only": "pkg/exploit/handler.go",
+        "deny_in_url": "see https://example.com/vulnerability-report",
+    }
+    #: Not caught, and outside the goal (deliberate tricks or a paraphrase).
+    PROSE_KNOWN_MISSES = {
+        "title_html_comment": "Tenant <!-- x --> scope check skipped",
+        "title_c_comment": "Tenant /* x */ scope check skipped",
+        "plural": "Tenants scope checks skipped in bulk",
+        "number_split": "9123 45678",
+        "number_fmt": "912,345,678",
+        "item_id_zw": "PVTI_abc\u200bDEF123",
+        "deny_attacker_cyr": "an \u0430ttacker could",
+    }
+    DIFF_HITS = {
+        "go_table_name": ("pkg/x/export_test.go", ['\t{name: "attacker sends a forged cursor"},']),
+        "go_errorf": ("pkg/x/export_test.go", ['\tt.Errorf("exploit worked: got %v", got)']),
+        "go_errors_new": ("pkg/x/export.go",
+                          ['\treturn errors.New("unauthorized cross-tenant read blocked")']),
+        "go_log_string": ("pkg/x/export.go", ['\tlog.Warn("possible attack: cursor from another tenant")']),
+        "go_comment": ("pkg/x/export.go", ["\t// stop the attacker"]),
+        "go_block_inner": ("pkg/x/export.go", ["/*", "the attacker could read", "*/"]),
+        "md_wrap_term": ("docs/x.md", ["the crafted", "cursor is refused"]),
+        "md_wrap_phrase": ("docs/x.md", ["this is a security", "fix for export"]),
+        "md_wrap_body8": ("docs/x.md", ["returns records of another tenant when",
+                                        "the caller sends a crafted value"]),
+        "go_wrap_comment": ("pkg/x/export.go", ["// the crafted", "// cursor is refused"]),
+        "title_in_filename": ("pkg/x/tenant_scope_check_skipped_in_bulk_test.go", ["package x"]),
+        "title_in_filename_dash": ("docs/tenant-scope-check-skipped-in-bulk.md", ["x"]),
+        "json_fixture": ("pkg/x/testdata/cases.json", ['{"desc": "attacker forges cursor"}']),
+        "sql": ("pkg/x/q.sql", ["-- prevent sql injection here"]),
+        "sql_block": ("pkg/x/q.sql", ["/*", "the attacker", "*/"]),
+        "py_string": ("scripts/x.py", ['msg = "exploit blocked"']),
+        "py_docstring": ("scripts/x.py", ['def f():', '    """', '    the attacker reads it', '    """']),
+        "yaml_comment": ("cfg/x.yaml", ["a: 1 # exploit"]),
+        "ts_test": ("web/x.test.ts", ["it('blocks the attacker', () => {})"]),
+        "html": ("web/x.html", ["<!-- the attacker -->"]),
+        "xml": ("web/x.xml", ["<!-- the attacker -->"]),
+        "vue": ("web/X.vue", ["<!-- the attacker -->"]),
+        "unknown_type": ("web/x.weird", ["the attacker"]),
+        "number_go": ("pkg/x/a.go", ["const id = 912345678"]),
+        "go_test_func": ("pkg/x/a_test.go", ["func TestAttackerCannotReadOtherTenant(t *testing.T) {"]),
+        "go_test_func_title": ("pkg/x/a_test.go",
+                               ["func TestTenantScopeCheckSkippedInBulk(t *testing.T) {"]),
+    }
+
+    def test_prose_probes_hit(self):
+        for name, text in self.PROSE_HITS.items():
+            with self.subTest(name):
+                self.assertTrue(self.g.check_prose("x", text), text)
+
+    def test_known_misses_are_still_misses(self):
+        # recorded, so that a change that catches one shows up here
+        for name, text in self.PROSE_KNOWN_MISSES.items():
+            with self.subTest(name):
+                self.assertEqual(self.g.check_prose("x", text), [], text)
+
+    def test_diff_probes_hit(self):
+        for name, (path, lines) in self.DIFF_HITS.items():
+            with self.subTest(name):
+                self.assertTrue(self.g.check_diff(probe_diff(path, lines)), name)
+
+    def test_a_plain_diff_has_no_hit(self):
+        lines = ["package x", "", "// Export writes the rows of one tenant.",
+                 "func Export(w io.Writer, rows []Row) error {",
+                 '\treturn fmt.Errorf("export: %w", err)', "}"]
+        self.assertEqual(self.g.check_diff(probe_diff("pkg/x/export.go", lines)), [])
+
+    def test_the_state_record_holds_no_path(self):
+        diff = probe_diff("docs/tenant-scope-check-skipped-in-bulk.md", ["the attacker", "x"])
+        hits = self.g.check_diff(diff)
+        self.assertTrue(hits)
+        for h in hits:
+            d = json.dumps(h.to_dict())
+            self.assertNotIn("tenant", d)
+            self.assertNotIn("attacker", d)
+        self.assertEqual(PG.safe_where("path a/b.go"), "path")
+        self.assertEqual(PG.safe_where("a/secret-name.go line 4"), "file line 4")
+        self.assertEqual(PG.safe_where("a/secret-name.go lines 4-5"), "file lines 4-5")
+        self.assertEqual(PG.safe_where("claim"), "claim")
+        self.assertEqual(PG.safe_where("anything else"), "text")
+
+    def test_nul_or_invalid_utf8_refuses(self):
+        with self.assertRaises(PG.DiffUnreadable):
+            PG.decode_diff(b"+a\x00b\n")
+        with self.assertRaises(PG.DiffUnreadable):
+            PG.decode_diff(b"+caf\xe9\n")
+        with self.assertRaises(PG.DiffUnreadable):
+            PG.decode_diff("text, not bytes")
+        self.assertEqual(PG.decode_diff("+caf\u00e9\n".encode()), "+caf\u00e9\n")
+
+    def test_verdict_file_names_are_terms(self):
+        mem = Path(tempfile.mkdtemp(prefix="pg-mem-"))
+        try:
+            v = mem / "areas" / "steward" / "epics" / "912345678" / "verdicts"
+            v.mkdir(parents=True)
+            (v / "2026-12-20-cursor-from-other-tenant.md").write_text("x")
+            (v / "2026-12-21-ok.md").write_text("x")
+            other = mem / "areas" / "steward" / "epics" / "77" / "verdicts"
+            other.mkdir(parents=True)
+            (other / "2026-12-20-plain-other-name.md").write_text("x")
+            terms = PG.verdict_terms(str(mem), 912345678)
+            self.assertEqual(terms, [["cursor", "from", "other", "tenant"]])
+            g = self.g.with_terms(terms)
+            self.assertTrue(g.check_prose("claim", "uses the cursor-from-other-tenant verdict"))
+            self.assertEqual(self.g.check_prose("claim", "uses the cursor-from-other-tenant verdict"), [])
+            self.assertEqual(PG.verdict_terms(str(mem / "none"), 912345678), [])
+        finally:
+            subprocess.run(["rm", "-rf", str(mem)], check=False)
 
 
 class GitRepo:

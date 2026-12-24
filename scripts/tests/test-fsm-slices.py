@@ -102,6 +102,7 @@ EXPECTED = {
     ("PUBLISH", "published"): [("always", "LANDING", "", "")],
     ("PUBLISH", "secret_detected"): [("always", "REJECTED", "secret_detected", "")],
     ("PUBLISH", "public_text_refused"): [("always", "REJECTED", "public_text_refused", "")],
+    ("PUBLISH", "guard_unavailable"): [("always", "REJECTED", "guard_unavailable", "")],
     ("PUBLISH", "branch_moved"): [("always", "REJECTED", "branch_moved", "")],
     ("PUBLISH", "step_failed"): [("always", "FAILED", "publish", "")],
     ("PUBLISH", "lease_lost"): [("always", "FAILED", "lease_lost", "")],
@@ -256,7 +257,8 @@ class TestTable(unittest.TestCase):
                                   (S.VALIDATE, "fail", "validation"),
                                   (S.SYNC, "conflict", "conflict"),
                                   (S.PUBLISH, "secret_detected", "secret_detected"),
-                                  (S.PUBLISH, "public_text_refused", "public_text_refused")):
+                                  (S.PUBLISH, "public_text_refused", "public_text_refused"),
+                                  (S.PUBLISH, "guard_unavailable", "guard_unavailable")):
             r = S.transition(st, event, S.SliceCtx(round_budget=0))
             self.assertEqual((r.state, r.reason), (S.REJECTED, reason))
 
