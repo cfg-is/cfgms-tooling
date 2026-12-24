@@ -1678,8 +1678,15 @@ run.
 `pipeline-helper.sh lease-acquire` refuses a key with an item ID or with a
 standalone 9-digit number of the private range (`ACQUIRE_REFUSED`, exit 3);
 release, renew and status still take an old key. A `branch-<name>` key (a
-branch run) is not checked for the number: the branch name is public
-already, and a branch run is never a private run. The leases of a start by
+branch run) is not checked for the number. Only `po-act.sh dispatch
+--branch` makes it, and only for a branch it accepted: a branch that is on
+the remote already (public), or a new name with no number of the private
+range (`private_number_new_branch`); a failed remote read refuses
+(`remote_branch_unreadable`), all before the lease. It refuses every branch
+in the `feature/slice-` space (`keyed_slice_branch`), the slice branches of
+a private run; `dispatch-fix` and `resolve-conflict` refuse a pull request
+from such a branch the same way. So a branch run is never a private run.
+The leases of a start by
 item are `story-x<hash>` and `draft-x<hash>` (`workkey.py item-lease`: 16
 base32 characters of the SHA-256 of the item ID).
 

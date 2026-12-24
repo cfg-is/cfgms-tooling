@@ -119,8 +119,11 @@ def has_private_number(text):
 def lease_key_refused(key):
     """Why a lease key must not be made ("item_id", "private_number"), or
     None. The same rule as pipeline-helper.sh lease-acquire. A `branch-`
-    key is made from a branch name, which is public already: nine digits
-    in it are not checked (a branch run is never a private run)."""
+    key is made only by `po-act.sh dispatch --branch`, from a branch it
+    accepted: one that is on the public remote already, or a new name with
+    no number of the private range. It refuses every branch in the
+    feature/slice- space (a private run's slice branches), so a branch run
+    is never a private run, and nine digits in the key are not checked."""
     if _ITEM_ID_RE.search(str(key)):
         return "item_id"
     if str(key).startswith("branch-"):

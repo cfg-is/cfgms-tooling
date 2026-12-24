@@ -75,6 +75,8 @@ case "$1 ${2:-}" in
   "issue view") echo "[]" ;;
   "api graphql") exit 0 ;;                       # duplicate-PR guard: no closing PR
   "pr list") exit 0 ;;                           # duplicate-PR guard: no title match
+  "pr view")                                     # T16: the head branch of a PR
+    if [[ -n "${FAKE_PR_HEAD_BRANCH:-}" ]]; then echo "$FAKE_PR_HEAD_BRANCH"; else exit 1; fi ;;
   "api user") echo '{"login":"orc-bot"}' ;;      # epic_audit.py: audit-close's identity
   "api repos/cfg-is/cfgms/issues/"*)
     case "$2" in
@@ -1110,6 +1112,63 @@ t15_out=$(run_po Ready release-story PVTI_fakeitem) || t15_rc=$?
 check_eq "T15e: release-story exits 0" "$t15_rc" "0"
 check_contains "T15e: releases the hashed name" "$(cat "${SANDBOX}/lease.log")" "lease-release ${HASHED}"
 check_contains "T15e: releases the old name" "$(cat "${SANDBOX}/lease.log")" "lease-release story-PVTI_fakeitem"
+
+printf '\n== T16: a private run'"'"'s slice branch never takes the plain branch path ==\n'
+# The remote the run reads (CFGMS_FSM_REMOTE_URL): a bare repository in the
+# sandbox, never GitHub.
+T16_REMOTE="${SANDBOX}/t16-remote.git"
+T16_SEED="${SANDBOX}/t16-seed"
+git init -q --bare "$T16_REMOTE"
+git init -q -b develop "$T16_SEED"
+git -C "$T16_SEED" -c user.name=t -c user.email=t@t commit -q --allow-empty -m seed
+for b in develop feature/present feature/run-912345678; do
+  git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/${b}"
+done
+run_branch() {  # <remote url> <branch>
+  CFGMS_FSM_REMOTE_URL="$1" run_po Ready dispatch --branch "$2"
+}
+for b in feature/slice-abcdefgh-1 Feature/Slice-x feature/slice-; do
+  t16_rc=0
+  t16_out=$(run_branch "$T16_REMOTE" "$b") || t16_rc=$?
+  check_eq "T16a: ${b}: exits 3" "$t16_rc" "3"
+  check_contains "T16a: ${b}: refused" "$t16_out" "DISPATCH_REFUSED:${b}:keyed_slice_branch"
+  check_eq "T16a: ${b}: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+  check_eq "T16a: ${b}: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+done
+t16_rc=0
+t16_out=$(run_branch "${SANDBOX}/no-such-remote.git" feature/present) || t16_rc=$?
+check_eq "T16b: remote read fails: exits 3" "$t16_rc" "3"
+check_contains "T16b: refused" "$t16_out" "DISPATCH_REFUSED:feature/present:remote_branch_unreadable"
+check_eq "T16b: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/new-912345678) || t16_rc=$?
+check_eq "T16c: new name with a private-range number: exits 3" "$t16_rc" "3"
+check_contains "T16c: refused" "$t16_out" "DISPATCH_REFUSED:feature/new-912345678:private_number_new_branch"
+check_eq "T16c: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+for b in feature/present feature/run-912345678 feature/new-work; do
+  t16_rc=0
+  t16_out=$(run_branch "$T16_REMOTE" "$b") || t16_rc=$?
+  check_not_contains "T16d: ${b}: not refused" "$t16_out" "DISPATCH_REFUSED"
+  check_contains "T16d: ${b}: the lease is taken" "$(cat "${SANDBOX}/lease.log")" \
+    "lease-acquire branch-${b//\//--}"
+done
+for verb in dispatch-fix resolve-conflict; do
+  prefix=DISPATCH_FIX_REFUSED
+  [[ "$verb" == resolve-conflict ]] && prefix=RESOLVE_CONFLICT_REFUSED
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD_BRANCH=feature/slice-abcdefgh-2 run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16e: ${verb} of a keyed slice PR: exits 3" "$t16_rc" "3"
+  check_contains "T16e: ${verb}: refused" "$t16_out" "${prefix}:4243:keyed_slice_branch"
+  check_eq "T16e: ${verb}: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+  t16_rc=0
+  t16_out=$(run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16f: ${verb}, head branch unreadable: exits 3" "$t16_rc" "3"
+  check_contains "T16f: ${verb}: refused" "$t16_out" "${prefix}:4243:head_branch_unknown"
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD_BRANCH=feature/story-4243-x run_po Ready "$verb" 4243) || t16_rc=$?
+  check_not_contains "T16g: ${verb} of a plain PR passes the gate" "$t16_out" "keyed_slice_branch"
+  check_not_contains "T16g: ${verb}: head branch read" "$t16_out" "head_branch_unknown"
+done
 
 echo ""
 echo "-----------------------------------------"

@@ -1536,6 +1536,50 @@ _pr_is_slice() {
   [[ "$(resolve_pr_story_or_item "$branch" "")" == SLICE:* ]]
 }
 
+# _keyed_slice_branch <branch> — 0 for a branch in the feature/slice- space
+#   (any case, anywhere in the name): the slice branches of a private run
+#   (`feature/slice-<T>-<n>`, fsm/workkey.py slice_branch) and any other name
+#   there. A public epic's slices are `feature/epic-<N>-slice-<n>`. A private
+#   item's branch never goes through a plain branch, fix or conflict run.
+_keyed_slice_branch() {
+  [[ "${1,,}" == *feature/slice-* ]]
+}
+
+# _pr_keyed_slice_gate <pr> <prefix> — prints <prefix>:<pr>:keyed_slice_branch
+#   and returns 1 when the head branch of the PR is a keyed slice branch. A
+#   failed read refuses (<prefix>:<pr>:head_branch_unknown).
+_pr_keyed_slice_gate() {
+  local branch
+  branch=$(gh pr view "$1" --repo "$REPO" --json headRefName --jq .headRefName 2>/dev/null) || branch=""
+  if [[ -z "$branch" ]]; then
+    echo "${2}:${1}:head_branch_unknown"
+    return 1
+  fi
+  if _keyed_slice_branch "$branch"; then
+    echo "${2}:${1}:keyed_slice_branch"
+    return 1
+  fi
+  return 0
+}
+
+# _remote_branch_state <branch> — present, absent or unreadable: whether
+#   refs/heads/<branch> is on the remote the run fetches from
+#   (CFGMS_FSM_REMOTE_URL, as fsm/publish.py remote_url; default the public
+#   repository).
+_remote_branch_state() {
+  local url="${CFGMS_FSM_REMOTE_URL:-https://github.com/${REPO}.git}" out rc=0
+  out=$(GIT_TERMINAL_PROMPT=0 git ls-remote --exit-code --heads "$url" "refs/heads/$1" 2>/dev/null) || rc=$?
+  if [[ "$rc" == 2 ]]; then
+    echo absent
+  elif [[ "$rc" != 0 ]]; then
+    echo unreadable
+  elif awk -v r="refs/heads/$1" '$2 == r { f = 1 } END { exit !f }' <<< "$out"; then
+    echo present
+  else
+    echo absent
+  fi
+}
+
 # _item_for_issue <issue>  — the project item of an issue (project-queue.sh
 #   item-for-issue), or returns 1.
 _item_for_issue() {
@@ -2055,6 +2099,28 @@ case "$cmd" in
           [[ "$branch_issue" =~ ^[0-9]+$ ]] || { echo "ERROR: --issue must be numeric"; exit 2; }
         fi
         sanitized=$(sanitize_branch "$branch")
+        # A private run's slice branches never go through the plain branch
+        # flow (the `branch-` lease key skips the private-number check).
+        if _keyed_slice_branch "$branch"; then
+          echo "DISPATCH_REFUSED:${branch}:keyed_slice_branch"
+          exit 3
+        fi
+        # The branch is on the remote (public already), or it is a new name
+        # (the run starts from develop and publishes it) with no number of
+        # the private range. A failed read refuses. Read before any lease.
+        case "$(_remote_branch_state "$branch")" in
+          present) ;;
+          absent)
+            if private_range_in_text "$branch"; then
+              echo "DISPATCH_REFUSED:${branch}:private_number_new_branch"
+              exit 3
+            fi
+            ;;
+          *)
+            echo "DISPATCH_REFUSED:${branch}:remote_branch_unreadable"
+            exit 3
+            ;;
+        esac
         # External-author gate (Issue #4343): an open PR from this branch must
         # be by a trusted author at its current head before any run reads it.
         branch_trust=$(_branch_author_gate "$branch")
@@ -2501,6 +2567,7 @@ except Exception: print('')" 2>/dev/null || echo "")
   dispatch-fix)
     pr="${1:?PR number required}"
     [[ "$pr" =~ ^[0-9]+$ ]] || { echo "ERROR: PR number must be numeric, got: ${pr}"; exit 2; }
+    _pr_keyed_slice_gate "$pr" DISPATCH_FIX_REFUSED || exit 3
     if _pr_is_slice "$pr"; then
       echo "DISPATCH_FIX_REFUSED:${pr}:slice_pr_owner_repairs"
       exit 3
@@ -2552,6 +2619,7 @@ except Exception: print('')" 2>/dev/null || echo "")
   resolve-conflict)
     pr="${1:?PR number required}"
     [[ "$pr" =~ ^[0-9]+$ ]] || { echo "ERROR: PR number must be numeric, got: ${pr}"; exit 1; }
+    _pr_keyed_slice_gate "$pr" RESOLVE_CONFLICT_REFUSED || exit 3
     if _pr_is_slice "$pr"; then
       echo "RESOLVE_CONFLICT_REFUSED:${pr}:slice_pr_owner_repairs"
       exit 3
