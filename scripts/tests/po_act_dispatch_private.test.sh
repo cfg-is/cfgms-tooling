@@ -68,7 +68,9 @@ printf '#!/usr/bin/env bash\n# no keyed review yet\n' > "${SANDBOX}/dispatch-old
 # The private item. WorkKey in <sandbox>/wk-<item> (no file: empty); no
 # WorkKey field on the board with FAKE_NO_FIELD=1. FAKE_SET_OTHER: a second
 # writer that sets another value right after this start's write.
-# FAKE_TITLE2: the title from the 2nd read of the item on.
+# FAKE_TITLE2: the title from the 2nd read of the item on. FAKE_WK2: the
+# WorkKey that get-work-key answers from its 2nd read on (a person edits the
+# key between the first read and the read under the run lease).
 cat > "${SANDBOX}/priv-pq.sh" <<'EOF'
 #!/usr/bin/env bash
 d="${FSM_LAUNCH_FAKES_DIR}"
@@ -90,6 +92,8 @@ print(json.dumps({"item_id": os.environ["FAKE_ITEM"], "issue_num": None,
     ;;
   get-work-key)
     [[ "${FAKE_NO_FIELD:-0}" == 1 ]] && { echo "Error: the project has no WorkKey text field" >&2; exit 4; }
+    wreads=$(( $(cat "$d/wk-reads" 2>/dev/null || echo 0) + 1 )); printf '%s\n' "$wreads" > "$d/wk-reads"
+    if [[ -n "${FAKE_WK2:-}" && "$wreads" -ge 2 ]]; then echo "WORKKEY:${FAKE_WK2}"; exit 0; fi
     echo "WORKKEY:$(wk "$2")" ;;
   set-work-key)
     [[ "${FAKE_NO_FIELD:-0}" == 1 ]] && exit 4
@@ -149,7 +153,7 @@ reset_board() {  # a clean board, no runs, no leases, empty WorkKey
   : > "${SANDBOX}/supervisor.log"; : > "${SANDBOX}/helper.log"; : > "${SANDBOX}/pq.log"
 }
 run_private() {  # run_private <item id> [more args]
-  rm -f "${SANDBOX}/item-reads"
+  rm -f "${SANDBOX}/item-reads" "${SANDBOX}/wk-reads"
   PATH="${SANDBOX}/bin:${PATH}" \
   CFGMS_TEST_PIPELINE_HELPER="${SANDBOX}/priv-helper.sh" \
   CFGMS_TEST_PROJECT_QUEUE="${SANDBOX}/priv-pq.sh" \
@@ -286,7 +290,19 @@ reset_board
 printf 'NOT A KEY' > "${SANDBOX}/wk-${ITEM}"
 rc=0; out=$(run_private "$ITEM") || rc=$?
 check_contains "P7: a value that is no token" "$out" "DISPATCH_REFUSED:private-${ITEM}:work_key_invalid"
+# the shape check of the first read refuses it (not a later step)
+check_contains "P7: refused at the first WorkKey read" "$out" \
+  "work_key_invalid (the WorkKey field holds no public token: a person corrects or clears it)"
 check_not_contains "P7: the value is not printed" "$out" "NOT A KEY"
+# the key changes after the board check, before the read under the run lease
+reset_board
+printf 'k7m2q7xa' > "${SANDBOX}/wk-${ITEM}"
+rc=0; out=$(FAKE_WK2=abcdefgh run_private "$ITEM") || rc=$?
+check_eq "P7: a key edited before the run lease: exits 3" "$rc" "3"
+check_contains "P7: read again under the run lease" "$out" "DISPATCH_REFUSED:private-${ITEM}:work_key_changed"
+check_contains "P7: the run lease was taken" "$(cat "${SANDBOX}/helper.log")" "lease-acquire w-k7m2q7xa"
+check_eq "P7: the run lease is free again" "$(ls "${SANDBOX}/leases")" ""
+check_eq "P7: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
 reset_board
 printf 'k7m2q7xa' > "${SANDBOX}/wk-${ITEM}"
 rc=0; out=$(FAKE_OTHER_KEYS="[{\"item_id\": \"${OTHER}\", \"work_key\": \"k7m2q7xa\"}]" run_private "$ITEM") || rc=$?

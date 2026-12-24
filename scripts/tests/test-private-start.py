@@ -54,7 +54,8 @@ class RangeAgreement(unittest.TestCase):
     KEYS = ["story-PVTI_lADOabc", "draft-pvti_x", "w-913856925", "epic-913856925",
             "epic-999999998", "epic-900000000", "pr-913856925-x", "x913856925y",
             "epic-899999999", "epic-999999999", "w-k7m2q7xa", "story-xjzrwv6aqfn5gg2jo",
-            "epic-9138569250", "sha-1234567890abc", "pr-42", "sweep"]
+            "epic-9138569250", "sha-1234567890abc", "pr-42", "sweep",
+            "branch-feature-run-912345678", "branch-feature-PVTI_x", "xbranch-912345678"]
 
     def test_lease_keys(self):
         for k in self.KEYS:
@@ -69,6 +70,10 @@ class RangeAgreement(unittest.TestCase):
         self.assertEqual(workkey.lease_key_refused("x913856925y"), "private_number")
         self.assertIsNone(workkey.lease_key_refused("epic-899999999"))
         self.assertIsNone(workkey.lease_key_refused("epic-9138569250"))
+        # a branch run's key: the branch name is public already
+        self.assertIsNone(workkey.lease_key_refused("branch-feature-run-912345678"))
+        self.assertEqual(workkey.lease_key_refused("branch-feature-PVTI_x"), "item_id")
+        self.assertEqual(workkey.lease_key_refused("xbranch-912345678"), "private_number")
 
     def test_arguments(self):
         for a, refused in [("913856925", True), ("#913856925", True), ("999999998", True),

@@ -231,9 +231,12 @@ class PublicTextRefused(Exception):
     The message never holds the refused text."""
 
 
-#: `issues/<N>`, `pulls/<N>`, `pull/<N>`, `statuses/<N>`... in an API path, or
-#: a bare number: where an argument names an issue or a pull request.
-_GH_NUMBER_ARG_RE = re.compile(r"#?([0-9]+)|.*/(?:issues|pulls|pull)/([0-9]+)(?:/.*)?")
+#: Where an argument names an issue or a pull request: a bare number
+#: (`#` optional), a field `key=<N>` (`-F n=<N>`, `-f number=#<N>`), or
+#: `issues/<N>`, `pulls/<N>`, `pull/<N>` in an API path (then `/...`, `?...`
+#: or `#...`, or the end).
+_GH_NUMBER_ARG_RE = re.compile(r"#?([0-9]+)|[A-Za-z0-9_.\[\]-]+=#?([0-9]+)"
+                               r"|.*/(?:issues|pulls|pull)/([0-9]+)(?:[/?#].*)?")
 
 
 class GhCLI:
@@ -314,7 +317,7 @@ class GhCLI:
             m = _GH_NUMBER_ARG_RE.fullmatch(str(a))
             if not m:
                 continue
-            n = m.group(1) or m.group(2)
+            n = m.group(1) or m.group(2) or m.group(3)
             if n and workkey.is_private_number(int(n)):
                 raise PublicTextRefused("gh call refused: a number of the private key range "
                                         "is not an issue or a pull request")

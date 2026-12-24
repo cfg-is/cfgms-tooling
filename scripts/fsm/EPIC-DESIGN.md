@@ -1677,7 +1677,9 @@ run.
 **Leases and numbers.** A lease is a ref in the public repository.
 `pipeline-helper.sh lease-acquire` refuses a key with an item ID or with a
 standalone 9-digit number of the private range (`ACQUIRE_REFUSED`, exit 3);
-release, renew and status still take an old key. The leases of a start by
+release, renew and status still take an old key. A `branch-<name>` key (a
+branch run) is not checked for the number: the branch name is public
+already, and a branch run is never a private run. The leases of a start by
 item are `story-x<hash>` and `draft-x<hash>` (`workkey.py item-lease`: 16
 base32 characters of the SHA-256 of the item ID).
 
@@ -1706,13 +1708,19 @@ change. The rules:
   `agent-dispatch.sh`, `fsm/prvalidate.py`, `runindex.find_unfinished`
   (by run key or item ID).
 - Not closed in code: a host with an older tooling copy does not read the
-  hashed name. Two things close it. First, both hosts updated. Second, the
-  item leaves Ready at the start (`_claim_item` for a story start, epic
-  PREPARE for a draft or private run; a failed write ends the run with no
-  owner), and an older start refuses an item that is not Ready. An older
-  copy that has the private-draft guard also never builds a private item
-  (it holds it as `private_security_draft`); a copy older than that guard
-  must not run beside this one.
+  hashed name. The item status does not close this. `_claim_item` reads the
+  status and then writes it (two calls, no lock), so an older start that
+  reads Ready between them can still claim. And an older copy sees the new
+  host's live story as stalled (it finds no lease under the old name) for
+  the whole run, until the run's first pull request opens; its
+  `dispatch --recover` can then start a second run on the item. The
+  go-live rule closes it: update the tooling copy on every host before any
+  host starts work with the new copy, and never run `dispatch --recover`
+  from an old copy. The new copy reads both names in every start, also in
+  `dispatch --recover` (`po_act_dispatch.test.sh` T15b). An older copy that
+  has the private-draft guard never builds a private item (it holds it as
+  `private_security_draft`); a copy older than that guard must not run
+  beside this one.
 
 What stays public: `w-<T>` and the hashed keys (a hashed key
 shows the item only to someone who already knows the item ID), and the
@@ -1720,7 +1728,9 @@ host name of the holder in the lease commit. `po-act.sh`,
 `pipeline-helper.sh` and `project-queue.sh` refuse an argument that is a
 number of the private range (`PRIVATE_RANGE_REFUSED`), and the
 supervisor's `GhCLI` refuses such a number as an issue or pull request
-(`PublicTextRefused`).
+(`PublicTextRefused`): a bare argument (`#` optional), a field `key=<N>`
+(`-F n=<N>`, `-f number=#<N>`), or `issues/`, `pulls/`, `pull/<N>` in an
+API path, also with `?...` or `#...` after it.
 
 **The preflight.** The title of a private draft, and of a draft whose body
 was not read, is replaced in every list of the output. `private_items`

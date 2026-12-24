@@ -107,6 +107,10 @@ if [[ "\${1:-}" == "lease-status" && "\${2:-}" == story-x* && "\${FAKE_STORY_LEA
   echo "HELD:\${2}:other-host:exp=9999999999"
   exit 0
 fi
+if [[ "\${1:-}" == "lease-status" && "\${2:-}" == story-PVTI_* && "\${FAKE_LEGACY_LEASE:-free}" == "story_held" ]]; then
+  echo "HELD:\${2}:old-host:exp=9999999999"
+  exit 0
+fi
 if [[ "\${1:-}" == "lease-status" && "\${2:-}" == *-PVTI_* && "\${FAKE_LEGACY_LEASE:-free}" == "held" ]]; then
   echo "HELD:\${2}:old-host:exp=9999999999"
   exit 0
@@ -289,6 +293,11 @@ check_eq "D7: the old name is read before any lease is taken" \
   "$(grep -c '^lease-acquire' "${SANDBOX}/helper.log" || true)" "0"
 d3 "draft, old-form lease unreadable" "DISPATCH_REFUSED:draft-${ITEM}:lease_unreadable (old-form draft lease)" 3 \
   FAKE_PQ_BODY="$OWNER_BODY" FAKE_LEGACY_LEASE=error
+# only the old story name is held (an older host's story start on the item)
+d3 "draft, old-form story lease held" "DISPATCH_REFUSED:draft-${ITEM}:lease_held (old-form story lease)" 3 \
+  FAKE_PQ_BODY="$OWNER_BODY" FAKE_LEGACY_LEASE=story_held
+check_eq "D7: the old story name is read before any lease is taken" \
+  "$(grep -c '^lease-acquire' "${SANDBOX}/helper.log" || true)" "0"
 check_eq "D7: the hashed keys name no item" "$(printf '%s %s' "$DLEASE" "$SLEASE" | grep -c PVTI || true)" "0"
 check_eq "D7: the hashed key form" "$(printf '%s\n' "$DLEASE" | grep -cE '^draft-x[a-z2-7]{16}$' || true)" "1"
 

@@ -118,9 +118,13 @@ def has_private_number(text):
 
 def lease_key_refused(key):
     """Why a lease key must not be made ("item_id", "private_number"), or
-    None. The same rule as pipeline-helper.sh lease-acquire."""
+    None. The same rule as pipeline-helper.sh lease-acquire. A `branch-`
+    key is made from a branch name, which is public already: nine digits
+    in it are not checked (a branch run is never a private run)."""
     if _ITEM_ID_RE.search(str(key)):
         return "item_id"
+    if str(key).startswith("branch-"):
+        return None
     if has_private_number(key):
         return "private_number"
     return None

@@ -59,8 +59,18 @@ class GhAdapterGuard(unittest.TestCase):
             self.gh._gh(["pr", "view", "913856925"])
         with self.assertRaises(adapters.PublicTextRefused):
             self.gh._gh(["api", "repos/cfg-is/cfgms/issues/913856925/comments"])
+        for args in (["api", "-X", "PATCH", "repos/cfg-is/cfgms/pulls/9", "-F", "n=913856925"],
+                     ["api", "graphql", "-f", "number=#913856925"],
+                     ["api", "graphql", "-F", "pr[number]=913856925"],
+                     ["api", "repos/cfg-is/cfgms/issues/913856925?per_page=1"],
+                     ["api", "repos/cfg-is/cfgms/pulls/913856925#x"]):
+            with self.subTest(args=args):
+                with self.assertRaises(adapters.PublicTextRefused):
+                    self.gh._gh(args)
         self.assertEqual(self.calls(), "", "gh must not run")
         self.gh._gh(["pr", "view", "9"])                    # an ordinary number goes on
+        self.gh._gh(["api", "graphql", "-F", "n=9"])
+        self.gh._gh(["api", "repos/cfg-is/cfgms/issues/9?per_page=1"])
         self.gh._gh(["api", "repos/cfg-is/cfgms/statuses/" + "9" * 40])   # a sha is no number here
 
     def test_a_marked_pr_title_is_refused(self):

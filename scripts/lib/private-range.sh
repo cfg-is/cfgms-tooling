@@ -40,6 +40,9 @@ private_lease_key_refused() {
     echo item_id
     return 0
   fi
+  # a branch run's key is made from the branch name, which is public
+  # already; a branch run is never a private run
+  [[ "$key" == branch-* ]] && return 1
   rest="$key"
   while [[ "$rest" =~ ([0-9]+) ]]; do
     run="${BASH_REMATCH[1]}"

@@ -1058,6 +1058,59 @@ check_contains "T14b: refused with lease_renew_failed" "$t14_out" "FSM_RESUME_RE
 check_contains "T14b: the renewal was asked" "$(cat "${SANDBOX}/supervisor.log")" "helper lease-renew epic-4242 "
 check_not_contains "T14b: the supervisor was not started" "$(cat "${SANDBOX}/supervisor.log")" "resume "
 
+printf '\n== T15: a lease of the old form (a host with an older tooling copy) ==\n'
+# The name `story-<ITEM_ID>` that an older copy makes. Every start reads it
+# before it takes the hashed name; release-story releases both. FAKE_PQ_STORY=0:
+# an item with no issue (an issueless draft).
+run_po() {  # <board status> <po-act args...>
+  local status="$1"; shift
+  rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"
+  printf '%s\n' "$status" > "${SANDBOX}/board-status"
+  : > "${SANDBOX}/supervisor.log"; : > "${SANDBOX}/lease.log"
+  PATH="${SANDBOX}/bin:${PATH}" \
+  CFGMS_TEST_PIPELINE_HELPER="$MOCK_PIPELINE_HELPER" \
+  CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees" \
+  CFGMS_AGENT_CAPACITY_GATE=off \
+  CFGMS_PO_HOST_CAPS=linux \
+  PO_CACHE_DIR="${SANDBOX}/po-cache" \
+  MOCK_LEASE_LOG="${SANDBOX}/lease.log" \
+  bash "$POACT" "$@" 2>&1
+}
+HASHED="$(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease story PVTI_fakeitem)"
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po Ready dispatch 4242) || t15_rc=$?
+check_eq "T15a: story start, old name held: exits 0 (a skip)" "$t15_rc" "0"
+check_contains "T15a: skipped for the old name" "$t15_out" "DISPATCH_SKIPPED:4242:lease_held (old-form story lease)"
+check_not_contains "T15a: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+check_eq "T15a: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po "In Progress" dispatch --recover 4242) || t15_rc=$?
+check_eq "T15b: dispatch --recover, old name held: exits 0 (a skip)" "$t15_rc" "0"
+check_contains "T15b: --recover reads the old name too" "$t15_out" "DISPATCH_SKIPPED:4242:lease_held (old-form story lease)"
+check_eq "T15b: the status stays" "$(cat "${SANDBOX}/board-status")" "In Progress"
+check_eq "T15b: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+t15_rc=0
+t15_out=$(FAKE_PQ_STORY=0 MOCK_OLD_LEASE=held run_po Ready dispatch PVTI_fakeitem) || t15_rc=$?
+check_eq "T15c: issueless draft start, old name held: exits 0" "$t15_rc" "0"
+check_contains "T15c: skipped for the old name" "$t15_out" "DISPATCH_SKIPPED:PVTI_fakeitem:lease_held (old-form story lease)"
+check_not_contains "T15c: nothing materialized" "$t15_out" "materialize"
+check_not_contains "T15c: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+t15_rc=0
+t15_out=$(FAKE_PQ_STORY=0 MOCK_OLD_LEASE=error run_po Ready dispatch PVTI_fakeitem) || t15_rc=$?
+check_eq "T15c: old name unreadable: exits 3" "$t15_rc" "3"
+check_contains "T15c: refused" "$t15_out" "DISPATCH_REFUSED:PVTI_fakeitem:lease_unreadable (old-form story lease)"
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po Ready claim PVTI_fakeitem) || t15_rc=$?
+check_eq "T15d: claim, old name held: exits 1" "$t15_rc" "1"
+check_contains "T15d: CLAIM_LOST for the old name" "$t15_out" "CLAIM_LOST:PVTI_fakeitem (lease held or unreadable: old-form story lease)"
+check_eq "T15d: the item stays Ready" "$(cat "${SANDBOX}/board-status")" "Ready"
+check_not_contains "T15d: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+t15_rc=0
+t15_out=$(run_po Ready release-story PVTI_fakeitem) || t15_rc=$?
+check_eq "T15e: release-story exits 0" "$t15_rc" "0"
+check_contains "T15e: releases the hashed name" "$(cat "${SANDBOX}/lease.log")" "lease-release ${HASHED}"
+check_contains "T15e: releases the old name" "$(cat "${SANDBOX}/lease.log")" "lease-release story-PVTI_fakeitem"
+
 echo ""
 echo "-----------------------------------------"
 printf 'PASS: %d checks\n' "$ran"

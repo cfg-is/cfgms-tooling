@@ -995,6 +995,14 @@ class TestRefusals(EpicCase):
         self.assertEqual(rc, 0, out)
         self.assert_story_in_flight(out, f"{workkey.item_lease_key('story', ITEM)} lease")
 
+    def test_a_live_story_lease_of_the_old_form_defers_the_owner(self):
+        # only `story-<ITEM_ID>` is held: a story start of a host with an
+        # older tooling copy
+        self.launch_with_lease({"FSM_FAKE_STORY_LEASE": "old_held"})
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assert_story_in_flight(out, f"story-{ITEM} lease")
+
     def test_a_story_lease_that_cannot_be_read_defers_the_owner(self):
         self.launch_with_lease({"FSM_FAKE_STORY_LEASE": "error"})
         rc, out = self.finish()
