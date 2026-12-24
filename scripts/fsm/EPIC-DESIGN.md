@@ -1754,26 +1754,45 @@ words of the body and copies of 4 words of the title, and the names of
 the run's judge verdicts (`areas/<area>/epics/<N>/verdicts/<date>-<slug>.md`
 in the memory folder). On prose only it also looks for a list of words
 that name an attack or a weakness (`publicguard.DENY_*`; exceptions are
-exact harmless phrases such as `dependency injection` or `memory leak`, and
-an exception does not hide a second hit). Prose is: titles, bodies, claims;
+exact harmless forms such as `dependency injection`, `memory leak`, a string
+literal that is exactly `"unauthorized"` or `401 Unauthorized`, and an
+exception does not hide a second hit). An exception that the item's own
+title or body uses is off for that run (PREPARE keeps only the exception
+ids, `off_exceptions`). The verdict names are checked in prose only.
+A deny word does not count in a name that is public already on the exact
+base of the slice's diff: the path of a file that exists in the base, or a
+prose part that stands verbatim in the base text of the same file (the old
+path of a renamed file), such as an existing test name on an edited line.
+This is for the deny words only (item terms, ids, verdict names and copies
+always count); a deny phrase made across an old and a new part counts, and
+a base read that fails counts the hit.
+Prose is: titles, bodies, claims;
 file paths split at `/ . _ -`; and in added lines the comments of every
 form of the file type (`//`, `/* */` also over several lines, `#`, `--`,
-`<!-- -->`, Python docstrings), string literals, test names, and the whole
-line of Markdown, text, markup, JSON and CSV files and of a file type with
-no rule. Each run of consecutive added lines is checked again as one text,
-so a term or a copy that wraps over two lines is found. Other code is not
-checked for those words. A diff with a NUL byte or bytes that are not
-UTF-8 refuses. The diff is made with fixed options
+`<!-- -->`, Python docstrings), string literals (also Go raw strings,
+template literals and shell heredocs over several lines; a run that may
+start inside one is prose up to its first closing sign), test names, and
+the whole line of Markdown, text, markup, JSON and CSV files and of a file
+type with no rule. Each run of consecutive added lines is checked again as
+one text, so a term or a copy that wraps over two lines is found. Other
+code is not checked for those words. In lock files (`go.sum`,
+`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `*.lock`) hash values
+are taken out first; the rest is checked. A file with a UTF-16 mark is
+read as UTF-16, other text that is not UTF-8 as Latin-1, and a binary file
+by its path and its printable runs of 12 or more characters that hold a
+space. The diff is made with fixed options
 (`publicguard.DIFF_OPTIONS`: binary files as text, no textconv, no external
 diff, no renames, fixed prefixes), split on newlines only, and read hunk by
-hunk from the line counts of each `@@` header. A diff that cannot be made or
-read in full refuses. A hit at submit is a refused snapshot; a hit at publish
+hunk from the line counts of each `@@` header. A diff that cannot be read in
+full refuses with `diff_unreadable`: `rejected.md` names the file. A diff
+that cannot be made, or check data that cannot be read, at submit or at
+publish, is `guard_unavailable` (not the owner's words, so no free
+wording round). A hit at submit is a refused snapshot; a hit at publish
 is `public_text_refused` (REJECTED). In every run, public or private,
 the private-security-draft marker in the title, body, round comment or
 commit message refuses at publish before the branch is pushed
 (`public_text_refused`); `GhCLI` raises `PublicTextRefused` (no
-`RuntimeError`, so it is never retried as a network failure). The pull
-request title is the subject of the round that opens the pull request.
+`RuntimeError`, so it is never retried as a network failure).
 Wording is not a wrong fix: the next
 submit after such a refusal uses no round, up to 5 times for each slice
 (`guard:<round>` in `free_bases`); after that a refusal takes a round. After

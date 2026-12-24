@@ -132,7 +132,7 @@ if argv[:2] == ["api", "graphql"] and stdin:
 if argv[:1] == ["api"] and "repos/cfg-is/cfgms" in argv[1:2]:
     L("gh api repo"); print("R_node"); sys.exit(0)
 if argv[:2] == ["issue", "create"]:
-    L("gh issue create"); print("https://github.com/cfg-is/cfgms/issues/77"); sys.exit(0)
+    L("gh " + " ".join(argv[:2])); print("https://github.com/cfg-is/cfgms/issues/77"); sys.exit(0)
 if argv[:2] == ["issue", "view"]:
     L("gh issue view")
     if "id" in (argv[argv.index("--json") + 1].split(",") if "--json" in argv else []):

@@ -56,15 +56,40 @@ in the run directory (FILE_NAME, mode 0600). The title and body grams are
 kept as hashes. The supervisor reads the file at every check, so a private
 run whose guard file is gone or unreadable at publish publishes nothing
 (GuardUnavailable). The names of the judge verdicts in the run's private
-epic folder are item terms too (verdict_terms), read at every check.
+epic folder are item terms too (verdict_terms), read at every check, in
+prose only (not in code lines).
 
-A diff with a NUL byte or bytes that are not UTF-8 is refused
-(decode_diff): such a file is not text the check could read.
+Every file of a diff is read (file_lines): a file with a UTF-16 byte order
+mark as UTF-16; a file git takes as binary (a NUL and no mark) by its path
+and its printable runs of 12 or more characters that hold a space; text that
+is not UTF-8 as Latin-1. A diff that parse_diff cannot read raises
+DiffUnreadable with the file's path. In lock files (is_lock_file) the hash
+values are taken out first: an owner cannot reword a hash. All other text
+of a lock file is checked.
 
-Deny-list exceptions are exact phrases (DENY_EXCEPTIONS, and the make
-target `lint-log-injection` and the rule name `log-injection`). Only the
-words of the phrase are taken out; another deny word in the same text
-still hits.
+A string over several lines is prose in every line: Go raw strings and
+template literals (backticks), shell heredocs, block comments, Python
+docstrings. A run of added lines can start inside one: until the run shows
+its first block sign, a sign that may close a block makes the lines before
+it prose (fail closed).
+
+Deny-list exceptions are exact forms (DENY_EXCEPTIONS; RAW_EXCEPTIONS: the
+make target `lint-log-injection`, the rule name `log-injection`, a string
+literal that is exactly "unauthorized", and `401 Unauthorized`). Only the
+exact form is taken out; another deny word in the same text still hits. An
+exception that the item's own title or body uses (exceptions_in) is off in
+its run: such a phrase can name the item's weakness. The guard data keeps
+only the ids (`off_exceptions`), not the text.
+
+Names that are public already (check_diff with a BaseFiles of the diff's
+exact base): a deny word does not count in the path of a file that exists
+in the base, nor in a prose part that stands verbatim (at word borders) in
+the base text of the same file (the old path of a renamed file). The owner
+cannot reword such a name. This is for the deny words only: item ids,
+markers, item terms, verdict names and copies always count. In a run of
+lines, a deny term counts unless it is inside a public part, so a phrase
+made across an old and a new part still hits. A base read that fails
+counts the hit.
 """
 
 import hashlib
@@ -75,7 +100,7 @@ import re
 from dataclasses import dataclass
 
 FILE_NAME = "public-guard.json"
-VERSION = 1
+VERSION = 2
 BODY_GRAM = 8
 TITLE_GRAM = 4
 CONTENT_MIN = 3
@@ -123,9 +148,34 @@ DENY_EXCEPTIONS = tuple(tuple(p.split()) for p in (
     "dependency injection", "dependency injections", "goroutine leak", "goroutine leaks",
     "memory leak", "memory leaks",
 ))
-#: The make target and the rule name (`lint-log-injection`, `log-injection`)
-#: as written, with their hyphens.
-_RAW_EXCEPTION = re.compile(r"(?<![A-Za-z0-9_-])(?:lint-)?log-injection(?![A-Za-z0-9_-])", re.I)
+#: Exceptions written as they stand: (id, the form, what in the item text
+#: switches it off). The make target and the rule name (`lint-log-injection`,
+#: `log-injection`); and fixed API texts a changed line may have to keep: a
+#: string literal that is exactly "unauthorized" (any case, any quote), and
+#: the HTTP status text `401 Unauthorized`. Code names such as
+#: http.StatusUnauthorized are code, not prose, and do not hit at all.
+RAW_EXCEPTIONS = (
+    ("log-injection",
+     re.compile(r"(?<![A-Za-z0-9_-])(?:lint-)?log-injection(?![A-Za-z0-9_-])", re.I),
+     re.compile(r"log[\s_-]*injection", re.I)),
+    ("unauthorized-literal",
+     re.compile(r"""(?<![A-Za-z0-9_])(["'`])unauthorized\1""", re.I),
+     re.compile(r"unauthori", re.I)),
+    ("401-unauthorized",
+     re.compile(r"(?<![0-9])401\s+unauthorized\b", re.I),
+     re.compile(r"unauthori", re.I)),
+)
+#: The id of every exception (DENY_EXCEPTIONS by their words).
+EXCEPTION_IDS = frozenset([" ".join(e) for e in DENY_EXCEPTIONS] + [r[0] for r in RAW_EXCEPTIONS])
+
+
+def exceptions_in(text):
+    """The ids of the exceptions that the item's own text uses: such a
+    phrase can name the item's weakness, so its run does not apply it."""
+    ws = _words_keep_paths(text or "")
+    out = {" ".join(e) for e in DENY_EXCEPTIONS if _has_run(ws, e)}
+    out |= {name for name, _rx, trigger in RAW_EXCEPTIONS if trigger.search(text or "")}
+    return sorted(out)
 
 #: Common words: a gram made of these is no copy.
 STOPWORDS = frozenset("""
@@ -287,10 +337,15 @@ class Guard:
             self.title_grams = set(data["title_grams"])
             self.body_grams = set(data["body_grams"])
             self.terms = [list(t) for t in data["terms"]]
+            self.off = frozenset(data["off_exceptions"])
         except (KeyError, TypeError, ValueError) as exc:
             raise GuardUnavailable(f"guard data: {type(exc).__name__}")
         if not self.item_id.startswith("PVTI_") or self.number <= 0:
             raise GuardUnavailable("guard data without item id or number")
+        if not self.off <= EXCEPTION_IDS:
+            raise GuardUnavailable("guard data with an unknown exception id")
+        #: item terms checked in prose only (verdict_terms)
+        self.prose_terms = []
         self._number_re = re.compile(rf"(?<![0-9]){self.number}(?![0-9])")
 
     @staticmethod
@@ -309,13 +364,16 @@ class Guard:
             "title_grams": sorted({_hash(g) for g in _grams(tw, TITLE_GRAM, TITLE_CONTENT_MIN)}),
             "body_grams": sorted({_hash(g) for g in _grams(bw, BODY_GRAM, CONTENT_MIN)}),
             "terms": do_not_publish_terms(body),
+            "off_exceptions": exceptions_in(f"{title or ''}\n{body or ''}"),
         }
 
     def with_terms(self, extra):
-        """A copy of this guard with more item terms (word runs)."""
+        """A copy of this guard with more item terms (word runs) that are
+        checked in prose only (titles, bodies, claims, comments, strings,
+        names), not in code lines."""
         g = Guard.__new__(Guard)
         g.__dict__.update(self.__dict__)
-        g.terms = self.terms + [list(t) for t in extra or [] if t]
+        g.prose_terms = self.prose_terms + [list(t) for t in extra or [] if t]
         return g
 
     # -- storage
@@ -365,15 +423,21 @@ class Guard:
         raw = text or ""
         return self._code_hits(where, raw, words(raw), _words_keep_paths(raw))
 
-    def check_prose(self, where, text):
+    def check_prose(self, where, text, deny=True, deny_skip=frozenset()):
+        """All rules. deny=False: no deny-word check (text that is already
+        public); deny_skip: deny words and phrases that do not count."""
         raw = text or ""
         ws, tw = words(raw), _words_keep_paths(raw)
         hits = self._code_hits(where, raw, ws, tw)
+        for t in self.prose_terms:
+            if _has_run(tw, t):
+                hits.append(Hit(where, "item_term", " ".join(t)))
         for g in itertools.chain(_grams(ws, TITLE_GRAM, TITLE_CONTENT_MIN), _grams(tw, TITLE_GRAM, TITLE_CONTENT_MIN)):
             if _hash(g) in self.title_grams:
                 hits.append(Hit(where, "title_copy", " ".join(g)))
                 break
-        hits += deny_hits(where, raw)
+        if deny:
+            hits += deny_hits(where, raw, self.off, deny_skip)
         return hits
 
     def check_texts(self, texts):
@@ -383,23 +447,41 @@ class Guard:
             out += self.check_prose(where, text)
         return out
 
-    def check_diff(self, diff_text):
+    def check_diff(self, diff_text, base=None):
         """The added lines of a unified diff (git diff -U0): the path of each
         changed file (split at `/ . _ -`) and the prose parts of its added
         lines as prose, every added line as code, and each run of
-        consecutive added lines again as one text."""
+        consecutive added lines again as one text.
+
+        base (BaseFiles): the base of the diff. A deny word does not count
+        in the path of a file that exists in the base, nor in a prose part
+        that stands verbatim in the base version of the same file (the old
+        path of a renamed file): those names are public already, and the
+        owner cannot reword them. Only the deny words: the item's own
+        terms, ids, markers and copies always count. A base that cannot be
+        read counts every hit."""
         out = []
         for path, lines in added_lines(diff_text):
-            out += self.check_prose(f"path {path}", _PATH_SPLIT.sub(" ", path))
-            parts_of = prose_parts(path, lines)
+            path = _shown(path)
+            out += self.check_prose(f"path {path}", _PATH_SPLIT.sub(" ", path),
+                                    deny=not (base is not None and base.has(path)))
+            public = base.public_test(path) if base is not None else (lambda _part: False)
+            lines, binary = file_lines(lines)
+            if is_lock_file(path):
+                lines = [(ln, _LOCK_HASH.sub(" ", t)) for ln, t in lines]
+            parts_of = prose_parts(path, lines, kind="prose" if binary else None)
             seen_run = set()
             for run in _runs(lines):
+                old_terms = set()       # deny terms inside public parts of the run
                 for ln, text in run:
                     where = f"{path} line {ln}"
                     hits = self.check_code(where, text)
                     seen = {(h.kind, h.term) for h in hits}
                     for part in parts_of[ln]:
-                        for h in self.check_prose(where, part):
+                        old = public(part)
+                        if old:
+                            old_terms |= deny_terms(part, self.off)
+                        for h in self.check_prose(where, part, deny=not old):
                             if (h.kind, h.term) not in seen:
                                 seen.add((h.kind, h.term))
                                 hits.append(h)
@@ -409,8 +491,10 @@ class Guard:
                     continue
                 where = f"{path} lines {run[0][0]}-{run[-1][0]}"
                 joined = self.check_code(where, " ".join(t for _ln, t in run))
+                # a deny term found only inside public parts does not count;
+                # one made across a public and a new part does
                 joined += self.check_prose(where, " ".join(
-                    p for ln, _t in run for p in parts_of[ln]))
+                    p for ln, _t in run for p in parts_of[ln]), deny_skip=frozenset(old_terms))
                 for h in joined:
                     if (h.kind, h.term) not in seen_run:
                         seen_run.add((h.kind, h.term))
@@ -418,16 +502,20 @@ class Guard:
         return out
 
 
-def deny_words(raw):
+def deny_words(raw, off=frozenset()):
     """The words of `raw` for the deny check: every word, paths split too,
-    with the words of DENY_EXCEPTIONS (and the hyphenated make target)
-    taken out. A taken-out run leaves a break, so no deny phrase is made
-    across it."""
-    ws = _words_keep_paths(_RAW_EXCEPTION.sub(" ", raw or ""))
+    with the words of DENY_EXCEPTIONS and RAW_EXCEPTIONS taken out, except
+    the ids in `off`. A taken-out run leaves a break, so no deny phrase is
+    made across it."""
+    text = raw or ""
+    for name, rx, _trigger in RAW_EXCEPTIONS:
+        if name not in off:
+            text = rx.sub(" ", text)
+    ws = _words_keep_paths(text)
     out, i = [], 0
     while i < len(ws):
         for e in DENY_EXCEPTIONS:
-            if ws[i:i + len(e)] == list(e):
+            if " ".join(e) not in off and ws[i:i + len(e)] == list(e):
                 out.append("")
                 i += len(e)
                 break
@@ -437,18 +525,109 @@ def deny_words(raw):
     return out
 
 
-def deny_hits(where, raw):
+def _deny_word(w):
+    return w in DENY_WORDS or any(w.startswith(s) for s in DENY_STEMS)
+
+
+def deny_terms(raw, off=frozenset()):
+    """Every deny word and deny phrase in `raw`."""
+    ws = deny_words(raw, off)
+    out = {w for w in ws if _deny_word(w)}
+    out |= {" ".join(p) for p in DENY_PHRASES if _has_run(ws, p)}
+    return out
+
+
+def deny_hits(where, raw, off=frozenset(), skip=frozenset()):
     hits = []
-    ws = deny_words(raw)
+    ws = deny_words(raw, off)
     for w in ws:
-        if w in DENY_WORDS or any(w.startswith(s) for s in DENY_STEMS):
+        if _deny_word(w) and w not in skip:
             hits.append(Hit(where, "deny_word", w))
             break
     for p in DENY_PHRASES:
-        if _has_run(ws, p):
+        if " ".join(p) not in skip and _has_run(ws, p):
             hits.append(Hit(where, "deny_word", " ".join(p)))
             break
     return hits
+
+
+class BaseFiles:
+    """The base tree of a diff, read through git: which paths exist in it,
+    and the base text of a file (the old path for a renamed file). Every
+    read that fails, or a file larger than DIFF_CAP, reads as "not there",
+    so the hit counts (closed)."""
+
+    def __init__(self, run_git, base_tree, tree):
+        """run_git(*args) -> CompletedProcess with bytes stdout (no raise
+        for an exit code; it may raise for a host error)."""
+        self._git = run_git
+        self._base = base_tree
+        self._texts = {}
+        self.renames = {}
+        try:
+            proc = run_git(*DIFF_CONFIG, "diff", "--no-color", "--no-ext-diff", "--no-textconv",
+                           "-M", "--name-status", "-z", base_tree, tree, "--")
+            if proc.returncode == 0:
+                self.renames = parse_renames(proc.stdout)
+        except Exception:                                   # noqa: BLE001 - closed
+            self.renames = {}
+
+    def _call(self, *args):
+        try:
+            return self._git(*args)
+        except Exception:                                   # noqa: BLE001 - closed
+            return None
+
+    def has(self, path):
+        """True when `path` is a file of the base tree."""
+        if "\ufffd" in path:
+            return False
+        proc = self._call("cat-file", "-t", f"{self._base}:{path}")
+        return proc is not None and proc.returncode == 0 and proc.stdout.strip() == b"blob"
+
+    def text(self, path):
+        """The base text of `path` (or of the path it was renamed from), or None."""
+        src = self.renames.get(path, path)
+        if src not in self._texts:
+            t = None
+            if "\ufffd" not in src and self.has(src):
+                proc = self._call("cat-file", "blob", f"{self._base}:{src}")
+                if proc is not None and proc.returncode == 0 and len(proc.stdout) <= DIFF_CAP:
+                    t = proc.stdout.decode("utf-8", "surrogateescape")
+            self._texts[src] = t
+        return self._texts[src]
+
+    def public_test(self, path):
+        """A test: is this prose part verbatim in the base text of `path`
+        (as a whole, not inside a longer word)?"""
+        def public(part):
+            part = (part or "").strip()
+            if not part:
+                return False
+            text = self.text(path)
+            if text is None:
+                return False
+            rx = (r"(?<![A-Za-z0-9_])" if re.match(r"\w", part) else "") + re.escape(part) + \
+                (r"(?![A-Za-z0-9_])" if re.search(r"\w$", part) else "")
+            return re.search(rx, text) is not None
+        return public
+
+
+def parse_renames(raw):
+    """{new path: old path} of `git diff -M --name-status -z` output."""
+    fields = bytes(raw).split(b"\0")
+    out, i = {}, 0
+    while i < len(fields) and fields[i]:
+        status = fields[i].decode("ascii", "replace")
+        if status[:1] in ("R", "C") and i + 2 < len(fields):
+            if status[:1] == "R":
+                old = fields[i + 1].decode("utf-8", "surrogateescape")
+                new = fields[i + 2].decode("utf-8", "surrogateescape")
+                out[_shown(new)] = _shown(old)
+            i += 3
+        else:
+            i += 2
+    return out
 
 
 # --- diffs ----------------------------------------------------------------------------
@@ -473,7 +652,12 @@ _C_ESC = {"a": 7, "b": 8, "t": 9, "n": 10, "v": 11, "f": 12, "r": 13, '"': 34, "
 
 
 class DiffUnreadable(GuardUnavailable):
-    """The diff text is not what parse_diff can read in full: refuse."""
+    """The diff text is not what parse_diff can read in full: refuse. `path`
+    is the file it was in, when known (for rejected.md only)."""
+
+    def __init__(self, msg, path=""):
+        super().__init__(msg)
+        self.path = path
 
 
 def _unquote(q):
@@ -484,7 +668,7 @@ def _unquote(q):
     while i < len(body):
         c = body[i]
         if c != "\\":
-            out += c.encode("utf-8")
+            out += c.encode("utf-8", "surrogateescape")
             i += 1
             continue
         nxt = body[i + 1:i + 2]
@@ -550,6 +734,16 @@ def parse_diff(diff_text):
     `@@ -a,b +c,d @@` header, so an added line that starts with `++ ` or
     `-- ` is content, never a file header. A line that fits nowhere, a hunk
     that ends early, a binary patch: DiffUnreadable (the caller refuses)."""
+    state = {"path": ""}
+    try:
+        return _parse_diff(diff_text, state)
+    except DiffUnreadable as exc:
+        if not exc.path:
+            exc.path = _shown(state["path"])
+        raise
+
+
+def _parse_diff(diff_text, state):
     if not isinstance(diff_text, str):
         raise DiffUnreadable("no diff text")
     lines = diff_text.split("\n")
@@ -587,6 +781,7 @@ def parse_diff(diff_text):
             if stage == "minus":
                 raise DiffUnreadable("a file has no +++ line")
             cur = [_header_path(line[len("diff --git "):]), False, []]
+            state["path"] = cur[0]
             files.append(cur)
             stage = "header"
             continue
@@ -624,17 +819,68 @@ def parse_diff(diff_text):
 
 
 def decode_diff(raw):
-    """The text of a diff read as bytes. A NUL or bytes that are not UTF-8
-    refuse (DiffUnreadable): the check could not read that file as the
-    text GitHub shows."""
+    """The text of a diff read as bytes, as UTF-8 with every byte kept
+    (surrogateescape): the lines of a file that is not UTF-8 are decoded
+    again by file_lines, file by file."""
     if not isinstance(raw, (bytes, bytearray)):
         raise DiffUnreadable("no diff bytes")
+    return bytes(raw).decode("utf-8", "surrogateescape")
+
+
+def _shown(text):
+    """`text` with bytes that are not UTF-8 shown as U+FFFD."""
+    return text.encode("utf-8", "surrogateescape").decode("utf-8", "replace")
+
+
+_BOMS = (b"\xff\xfe", b"\xfe\xff")
+_ASCII_RUN = re.compile(rb"[\x20-\x7e]{12,}")
+_U16LE_RUN = re.compile(rb"(?:[\x20-\x7e]\x00){12,}")
+_U16BE_RUN = re.compile(rb"(?:\x00[\x20-\x7e]){12,}")
+
+
+def file_lines(lines):
+    """(lines, binary) for the added lines of one file, decoded:
+    - a NUL and a UTF-16 byte order mark: the file decoded as UTF-16;
+    - a NUL and no mark (git takes it as binary): its printable runs of 12
+      or more characters (ASCII, or UTF-16 of either order) that hold a
+      space, as prose (binary=True);
+    - bytes that are not UTF-8: each line as Latin-1;
+    - else the lines as they are."""
+    if not lines:
+        return lines, False
+    raw = "\n".join(t for _ln, t in lines).encode("utf-8", "surrogateescape")
+    first = lines[0][0]
     if b"\x00" in raw:
-        raise DiffUnreadable("an added file holds a NUL byte")
+        if raw[:2] in _BOMS:
+            try:
+                text = raw.decode("utf-16")
+                return [(first + i, t) for i, t in enumerate(text.split("\n"))], False
+            except UnicodeDecodeError:
+                pass
+        runs = [m.group(0).decode("ascii") for m in _ASCII_RUN.finditer(raw)]
+        runs += [m.group(0).decode("utf-16-le") for m in _U16LE_RUN.finditer(raw)]
+        runs += [m.group(0).decode("utf-16-be") for m in _U16BE_RUN.finditer(raw)]
+        return [(first + i, r) for i, r in enumerate(x for x in runs if " " in x)], True
     try:
-        return bytes(raw).decode("utf-8")
+        raw.decode("utf-8")
+        return lines, False
     except UnicodeDecodeError:
-        raise DiffUnreadable("an added file is not valid UTF-8")
+        return [(ln, t.encode("utf-8", "surrogateescape").decode("latin-1"))
+                for ln, t in lines], False
+
+
+#: Lock files: their hash values are taken out before the check (an owner
+#: cannot reword a hash); every other text in them is checked.
+_LOCK_NAMES = {"go.sum", "go.work.sum", "package-lock.json", "npm-shrinkwrap.json",
+               "yarn.lock", "pnpm-lock.yaml"}
+_LOCK_HASH = re.compile(r"\bh1:[A-Za-z0-9+/]+=*"
+                        r"|\b(?:sha1|sha256|sha384|sha512)[-:][A-Za-z0-9+/]+=*"
+                        r"|(?<![A-Za-z0-9])[0-9a-fA-F]{32,}(?![A-Za-z0-9])")
+
+
+def is_lock_file(path):
+    base = os.path.basename(path).lower()
+    return base in _LOCK_NAMES or base.endswith(".lock")
 
 
 def added_lines(diff_text):
@@ -689,18 +935,31 @@ def _kind(path):
     return "prose"          # a file type with no rule here: the whole line
 
 
-def prose_parts(path, lines):
+def prose_parts(path, lines, kind=None):
     """{line number: [prose parts]} of the added lines of `path`. A block
-    comment (`/* */`) or a Python docstring that goes over several lines
-    is read in each run of consecutive lines, so a line inside it with no
-    comment sign of its own is prose too."""
-    kind = _kind(path)
+    that goes over several lines is read in each run of consecutive lines,
+    so a line inside it with no sign of its own is prose too: a block
+    comment (`/* */`), a Python docstring, a Go raw string or a template
+    literal (backticks), a shell heredoc (`<<WORD`, `<<-WORD`, quoted WORD).
+
+    A run can start inside such a block (a diff hunk shows only the changed
+    lines). Until the run shows the first sign that opens or closes a block,
+    that is not known: when the first sign may be a closing one, every line
+    of the run up to it is prose."""
+    kind = kind or _kind(path)
     out = {}
     for run in _runs(lines):
         block = None               # the closing sign of an open block
-        for ln, text in run:
+        known = False              # the run has shown its first block sign
+        for i, (ln, text) in enumerate(run):
             if kind == "prose":
                 out[ln] = [text]
+                continue
+            if isinstance(block, tuple):            # a heredoc body
+                if text.strip() == block[1]:
+                    block, out[ln] = None, []
+                else:
+                    out[ln] = [text]
                 continue
             parts, rest = [], text
             if block is not None:
@@ -710,30 +969,71 @@ def prose_parts(path, lines):
                     continue
                 parts.append(rest[:k])
                 rest, block = rest[k + len(block):], None
+            elif not known and _may_close(kind, rest):
+                for pln, ptext in run[:i]:
+                    out[pln] = [ptext]
+                parts.append(text)
             parts += _line_parts(kind, rest)
             block = _opens_block(kind, rest)
+            if block == "`":
+                parts.append(rest[rest.rfind("`") + 1:])
+            if block is not None or _may_close(kind, rest):
+                known = True
             out[ln] = parts
     return out
 
 
+#: "..." and '...' literals of one line (for the block signs outside them).
+_QUOTED = re.compile(r'"(?:[^"\\\n]|\\.)*"|\'(?:[^\'\\\n]|\\.)*\'')
+_HEREDOC = re.compile(r"<<(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_BARE_WORD = re.compile(r"\s*[A-Z][A-Z0-9_]*\s*")
+
+
+def _may_close(kind, text):
+    """True when `text` holds a sign that can close a block opened before
+    it: an odd number of backticks, a `*/` with no `/*` before it, an odd
+    number of triple quotes, a bare upper-case word (a heredoc's end)."""
+    t = _QUOTED.sub('""', text)
+    if kind == "c":
+        j = t.find("*/")
+        return t.count("`") % 2 == 1 or (j >= 0 and "/*" not in t[:j])
+    if kind == "sql":
+        j = t.find("*/")
+        return j >= 0 and "/*" not in t[:j]
+    if kind == "py":
+        return t.count('"""') % 2 == 1 or t.count("'''") % 2 == 1
+    if kind == "hash":
+        return bool(_BARE_WORD.fullmatch(text))
+    return False
+
+
 def _opens_block(kind, text):
-    """The closing sign when `text` opens a block that it does not close."""
-    signs = {"c": [("/*", "*/")], "sql": [("/*", "*/")],
+    """The closing sign when `text` opens a block that it does not close: a
+    string, or ("heredoc", WORD). Signs inside "..." or '...' do not count."""
+    if kind == "py":
+        t = text
+    else:
+        t = _QUOTED.sub('""', text)
+    if kind == "hash":
+        m = _HEREDOC.search(t)
+        return ("heredoc", m.group(3)) if m else None
+    signs = {"c": [("/*", "*/"), ("`", "`")], "sql": [("/*", "*/")],
              "py": [('"""', '"""'), ("'''", "'''")]}.get(kind, [])
     for open_, close in signs:
-        i = text.rfind(open_)
+        i = t.rfind(open_)
         if i < 0:
             continue
         if open_ == close:
-            if text.count(open_) % 2 == 1:
+            if t.count(open_) % 2 == 1:
                 return close
-        elif text.find(close, i + len(open_)) < 0:
+        elif t.find(close, i + len(open_)) < 0:
             return close
     return None
 
 
 def _strings(text):
-    return [next(g for g in m.groups() if g is not None) for m in _STRING.finditer(text)]
+    """The string literals of a line, with their quotes."""
+    return [m.group(0) for m in _STRING.finditer(text)]
 
 
 def _line_parts(kind, text):

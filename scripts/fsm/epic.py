@@ -1110,6 +1110,8 @@ class EpicSupervisor(sup.Supervisor):
             data = publicguard.Guard.build(self.params.get("item_id"), self.epic, title, body)
             publicguard.Guard.write(self.run.path, data)
             publicguard.Guard(data)
+            # ids only (the exception phrases of the guard, not item text)
+            self.run.append("note", guard_off_exceptions=data["off_exceptions"])
         except (ValueError, OSError, publicguard.GuardUnavailable) as exc:
             self.log(f"private run: guard data not written: {type(exc).__name__}")
             raise sup.Refused("private_guard_unwritable")
@@ -1443,7 +1445,8 @@ class EpicSupervisor(sup.Supervisor):
         if private.holds_copy(req.claim) or private.holds_copy(req.subject):
             lines.append("- the claim: it holds the content of a file in /canon or /memory. "
                          "The claim is published; write it in your own words.")
-        guard_lines = self.private_submit_lines(req, base_tree, snap.tree) if self.is_private() else []
+        guard_lines, guard_reason = (self.private_submit_lines(req, base_tree, snap.tree)
+                                     if self.is_private() else ([], ""))
         guard_only = bool(guard_lines) and not lines and not snap.markers
         lines += guard_lines
         lines += [f"- `{path}` line {ln}: conflict marker" for path, ln in snap.markers[:100]]
@@ -1455,9 +1458,12 @@ class EpicSupervisor(sup.Supervisor):
                 "", "Fix these in the workspace and submit the slice again."])
             info = {"violations": len(snap.violations), "secrets": len(findings)}
             if guard_only:
-                # only the public-text check refused it: the next submit of
-                # this slice can be a free round (guard_free_base)
-                info["reason"] = "public_text_refused"
+                # only the public-text check refused it. Its words
+                # (public_text_refused): the next submit of this slice can be
+                # a free round (guard_free_base). The check could not run
+                # (guard_unavailable), or a file could not be read
+                # (diff_unreadable): not the owner's words.
+                info["reason"] = guard_reason
             self.stake(n, "violation", quiet=True, info=info)
             self.answer(req, False, round_no=rnd, reason=f"the snapshot was refused. {where}")
             return "rejected"
@@ -1507,16 +1513,32 @@ class EpicSupervisor(sup.Supervisor):
                                  base_tree, tree, "--", timeout=600)
             diff = proc.stdout
             if proc.returncode != 0:
-                raise publicguard.DiffUnreadable(f"git diff exit {proc.returncode}")
+                raise gitops.GitError(["diff"], proc.returncode, b"", b"")
             if len(diff) > publicguard.DIFF_CAP:
-                return [head, "  - the diff is larger than the check reads; split the slice"]
-            hits += g.check_diff(publicguard.decode_diff(diff))
+                return [head, "  - the diff is larger than the check reads; split the slice"], \
+                    "public_text_refused"
+            # the exact base of this diff, for names that are public already
+            base = publicguard.BaseFiles(
+                lambda *a: self.repo.git(*a, check=False, timeout=120), base_tree, tree)
+            hits += g.check_diff(publicguard.decode_diff(diff), base=base)
+        except publicguard.DiffUnreadable as exc:
+            # The content of a file, not the host: say which file. The file
+            # name goes to rejected.md only.
+            self.log("public-text check: a file of the snapshot could not be read")
+            return ["- the public-text check could not read a file of this slice, so it "
+                    "cannot be published as it is:",
+                    f"  - `{exc.path or 'unknown file'}`: {exc}",
+                    "  Change or remove that file (a binary file is read for its text "
+                    "runs; a text file must be UTF-8, UTF-16 or Latin-1), then submit "
+                    "again."], "diff_unreadable"
         except (publicguard.GuardUnavailable, gitops.GitError, subprocess.TimeoutExpired) as exc:
             self.log(f"public-text check could not run: {type(exc).__name__}")
-            return [head, "  - the check could not run on the host; submit again later"]
+            return ["- the public-text check could not run on the host. This is not a fault "
+                    "in the slice's text: do not reword it. A person repairs the run's check "
+                    "data."], "guard_unavailable"
         if not hits:
-            return []
-        return [head] + ["  " + line for line in self.guard_lines(hits)]
+            return [], ""
+        return [head] + ["  " + line for line in self.guard_lines(hits)], "public_text_refused"
 
     def guard_free_base(self, s):
         """The free-round key of a submit that follows a refusal by the

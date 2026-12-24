@@ -284,6 +284,57 @@ class TestPrivatePublishCheck(PrivateCase):
         self.assertNotIn("plain text", rejected)        # not the owner's words at fault
         self.assert_nothing_private_is_public()
 
+    def test_a_check_that_cannot_run_at_submit_is_guard_unavailable(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
+             {"op": "guard", "guard": "remove"},
+             submit(1, subject="src: say hello", claim="Adds Hello().\n", expect=1),
+             BLOCKED],
+        ]})
+        self.launch_private()
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out + self.debug())
+        self.assert_nothing_published()
+        self.assertEqual(self.slice_reasons()[-1], "guard_unavailable")
+        self.assertNotIn("public_text_refused", self.slice_reasons())
+        rejected = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("could not run on the host", rejected)
+        self.assertIn("do not reword it", rejected)
+        self.assertNotIn("submit again later", rejected)
+        self.assert_nothing_private_is_public()
+
+    def test_a_deny_word_in_a_name_public_on_develop_does_not_count(self):
+        self.f.commit_on("develop", {"src/unauthorized_handler.go":
+                                     "package src\n\n// Reject unauthorized callers.\nvar A = 1\n"})
+        self.f.plan({"owner": [
+            [write("src/unauthorized_handler.go",
+                   "package src\n\nvar A = 2\n\n// Reject unauthorized callers.\n"),
+             submit(1, subject="src: set A to 2", claim="Sets A to 2.\n")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assertNotIn("public_text_refused", self.slice_reasons())
+        self.assert_nothing_private_is_public()
+
+    def test_a_binary_file_is_checked_and_published(self):
+        png = "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
+        self.f.plan({"owner": [
+            [{"op": "write_hex", "path": "web/icon.png", "hex": png},
+             submit(1, subject="web: add an icon", claim="Adds the icon.\n")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assertNotIn("diff_unreadable", self.slice_reasons())
+        self.assert_nothing_private_is_public()
+
     def test_a_hit_that_appears_only_at_publish_is_refused_then_reworded(self):
         # the term is added to the check data while the slice is validated:
         # the submit's check passed, the publish check refuses the title

@@ -333,7 +333,7 @@ class TestDiff(unittest.TestCase):
         def one(path, text):
             return PG.prose_parts(path, [(1, text)])[1]
         self.assertEqual(one("a.go", "x := 1 // a note"), [" a note"])
-        self.assertEqual(one("a.go", 'u := "https://x/y"'), ["https://x/y"])
+        self.assertEqual(one("a.go", 'u := "https://x/y"'), ['"https://x/y"'])
         self.assertEqual(one("a.go", "func TestX(t *testing.T) {"), ["TestX"])
         self.assertIn("refuses it", one("a.go", 't.Run("refuses it", func(t *testing.T) {'))
         self.assertEqual(one("a.py", "def test_it():  # why"), ["test_it", " why"])
@@ -499,14 +499,12 @@ class TestReviewProbes(unittest.TestCase):
         self.assertEqual(PG.safe_where("claim"), "claim")
         self.assertEqual(PG.safe_where("anything else"), "text")
 
-    def test_nul_or_invalid_utf8_refuses(self):
-        with self.assertRaises(PG.DiffUnreadable):
-            PG.decode_diff(b"+a\x00b\n")
-        with self.assertRaises(PG.DiffUnreadable):
-            PG.decode_diff(b"+caf\xe9\n")
+    def test_decode_diff_keeps_every_byte(self):
         with self.assertRaises(PG.DiffUnreadable):
             PG.decode_diff("text, not bytes")
         self.assertEqual(PG.decode_diff("+caf\u00e9\n".encode()), "+caf\u00e9\n")
+        raw = b"+a\x00b\xe9\n"
+        self.assertEqual(PG.decode_diff(raw).encode("utf-8", "surrogateescape"), raw)
 
     def test_verdict_file_names_are_terms(self):
         mem = Path(tempfile.mkdtemp(prefix="pg-mem-"))
@@ -526,6 +524,142 @@ class TestReviewProbes(unittest.TestCase):
             self.assertEqual(PG.verdict_terms(str(mem / "none"), 912345678), [])
         finally:
             subprocess.run(["rm", "-rf", str(mem)], check=False)
+
+
+def raw_diff(path, body_lines, new=True):
+    """A diff as git prints it, as bytes, for added lines given as bytes
+    (a line with a line end in it is two lines, as git prints them)."""
+    body_lines = [part for ln in body_lines for part in ln.split(b"\n")]
+    mode = b"new file mode 100644\n" if new else b""
+    old = b"/dev/null" if new else b"a/" + path.encode()
+    hdr = (b"diff --git a/" + path.encode() + b" b/" + path.encode() + b"\n" + mode +
+           b"index 0000000000000000000000000000000000000000..1111111111111111111111111111111111111111\n"
+           b"--- " + old + b"\n+++ b/" + path.encode() + b"\n" +
+           f"@@ -0,0 +1,{len(body_lines)} @@\n".encode())
+    return hdr + b"".join(b"+" + ln + b"\n" for ln in body_lines)
+
+
+class TestDeltaReview(unittest.TestCase):
+    """The second review of #245: a hit that an owner cannot reword must
+    have a way out; strings over several lines; per-run exceptions."""
+
+    def setUp(self):
+        self.g = PG.Guard(PG.Guard.build("PVTI_abcDEF123", 912345678, PROBE_TITLE, PROBE_BODY))
+
+    def hits(self, path, lines, guard=None):
+        return (guard or self.g).check_diff(probe_diff(path, lines))
+
+    # 1. lock files
+    def test_hashes_in_lock_files_are_no_hit(self):
+        # hashes that hold deny words once split at case changes
+        cases = {
+            "go.sum": ["github.com/vendor-a/mod v1.2.3 h1:AbXssQrceZ9xxeLmK+/w0CVEq7=",
+                       "github.com/vendor-a/mod v1.2.3/go.mod h1:qRcE0XssAttackQ9pZ="],
+            "web/package-lock.json": ['      "integrity": "sha512-Qz9XssRceXxe+AttackerZ0/cve==",'],
+            "web/yarn.lock": ['  resolved "https://registry.example/a/-/a-1.0.0.tgz#abcdef0123456789abcdef0123456789abcdef01"',
+                              "  integrity sha512-AbXssCveRce+Q==",
+                              "  integrity sha1-0123456789abcdef0123456789abcdef01234567="],
+            "pnpm-lock.yaml": ["    resolution: {integrity: sha512-ZzXssAttack0+==}"],
+            "Cargo.lock": ['checksum = "deadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeefdeadbeef"'],
+        }
+        for path, lines in cases.items():
+            with self.subTest(path):
+                self.assertEqual(self.hits(path, lines), [])
+
+    def test_other_text_in_lock_files_and_long_names_elsewhere_still_hit(self):
+        self.assertTrue(self.hits("web/package-lock.json", ['  "description": "blocks the attacker",']))
+        self.assertTrue(self.hits("go.sum", ["github.com/vendor-a/exploit v1.0.0 h1:AAAA="]))
+        # a long camelCase name in another file is not a hash
+        self.assertTrue(self.hits("pkg/a.go", ["// theAttackerPayloadBuilderForTenantScopeCheckXss"]))
+        self.assertTrue(self.hits("pkg/data.json", ['{"k": "sha512-AbXssQ"}']))
+
+    # 2. binary and text that is not UTF-8
+    def test_binary_latin1_and_utf16_files_are_checked_not_refused(self):
+        png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR\x00\x01"
+        self.assertEqual(self.g.check_diff(PG.decode_diff(raw_diff("img/a.png", [png]))), [])
+        text_in_png = png + b"tEXtComment\x00the attacker reads it\x00\x01"
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("img/a.png", [text_in_png]))))
+        u16_in_bin = b"\x00\x01" + "the attacker reads it".encode("utf-16-le") + b"\x00\x00"
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("bin/a.dat", [u16_in_bin]))))
+        latin = "caf\u00e9: the attacker".encode("latin-1")
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("docs/a.txt", [latin]))))
+        self.assertEqual(self.g.check_diff(PG.decode_diff(raw_diff("docs/a.txt", [b"caf\xe9"]))), [])
+        u16 = ("\ufeffplain line\nthe attacker reads it\n").encode("utf-16-le")
+        lines = u16.split(b"\n")[:-1]
+        self.assertTrue(self.g.check_diff(PG.decode_diff(raw_diff("docs/w.txt", lines))))
+        # a binary file beside a text file: the text file is checked in full
+        d = raw_diff("img/a.png", [png]) + raw_diff("docs/b.md", [b"the attacker"])
+        self.assertTrue(self.g.check_diff(PG.decode_diff(d)))
+
+    def test_what_cannot_be_read_names_the_file(self):
+        bad = raw_diff("docs/b.md", [b"x"]).replace(b"@@ -0,0 +1,1 @@", b"@@ -0,0 +1,3 @@")
+        with self.assertRaises(PG.DiffUnreadable) as cm:
+            self.g.check_diff(PG.decode_diff(bad))
+        self.assertEqual(cm.exception.path, "docs/b.md")
+
+    # 3. strings over several lines
+    def test_strings_over_several_lines(self):
+        for path, lines in [
+                ("pkg/a_test.go", ["const fixture = `", "description: attacker forges cursor", "`"]),
+                ("web/x.ts", ["const msg = `", "blocked the attacker", "`;"]),
+                ("scripts/x.sh", ["cat <<EOF", "the attacker could read", "EOF"]),
+                ("scripts/x.sh", ["\tcat <<-'END'", "\tthe attacker could read", "\tEND"]),
+                ("Makefile", ["\tcat <<\"EOF\" > x", "the attacker", "EOF"]),
+                # a hunk that starts inside the string: up to the close, prose
+                ("pkg/a_test.go", ["description: attacker forges cursor", "`", "x := 1"]),
+                ("scripts/x.sh", ["the attacker could read", "EOF"])]:
+            with self.subTest(lines=lines):
+                self.assertTrue(self.hits(path, lines))
+
+    def test_code_after_a_closed_string_is_code(self):
+        lines = ["q := `SELECT 1`", "s := `", "plain text", "`", "attackerCount := 1"]
+        self.assertEqual(self.hits("pkg/a.go", lines), [])
+        lines = ["cat <<EOF", "plain text", "EOF", "attacker_count=1"]
+        self.assertEqual(self.hits("scripts/a.sh", lines), [])
+
+    # 4. exceptions the item itself uses are off in its run
+    def test_an_exception_phrase_of_the_item_is_off_in_its_run(self):
+        body = "<!-- private-security-draft -->\nA memory leak lets a caller read the cache.\n"
+        g = PG.Guard(PG.Guard.build("PVTI_abcDEF123", 912345678, "Cache entries stay", body))
+        self.assertEqual(g.off, frozenset({"memory leak"}))
+        self.assertTrue(g.check_prose("x", "fix the memory leak"))
+        self.assertEqual(self.g.check_prose("x", "fix the memory leak"), [])
+        self.assertEqual(g.check_prose("x", "dependency injection of the store"), [])
+        data = PG.Guard.build("PVTI_abcDEF123", 912345678, "Reject unauthorized reads", "x")
+        self.assertEqual(sorted(data["off_exceptions"]), ["401-unauthorized", "unauthorized-literal"])
+        self.assertNotIn("Reject", json.dumps(data["off_exceptions"]))
+        g = PG.Guard(data)
+        self.assertTrue(self.hits("pkg/a.go", ['\thttp.Error(w, "unauthorized", 401)'], guard=g))
+        bad = dict(data, off_exceptions=["no such id"])
+        with self.assertRaises(PG.GuardUnavailable):
+            PG.Guard(bad)
+        with self.assertRaises(PG.GuardUnavailable):
+            PG.Guard({k: v for k, v in data.items() if k != "off_exceptions"})
+
+    def test_fixed_unauthorized_texts_are_no_hit(self):
+        for path, line in [
+                ("pkg/a.go", "\tw.WriteHeader(http.StatusUnauthorized)"),
+                ("pkg/a.go", '\thttp.Error(w, "unauthorized", http.StatusUnauthorized)'),
+                ("pkg/a.go", '\thttp.Error(w, "Unauthorized", 401)'),
+                ("pkg/a.go", "\tmsg := http.StatusText(401) // 401 Unauthorized"),
+                ("pkg/testdata/x.json", '{"error": "unauthorized"}'),
+                ("web/a.ts", "if (res.status === 401) throw new Error('Unauthorized')")]:
+            with self.subTest(line=line):
+                self.assertEqual(self.hits(path, [line, "x := 1"]), [])
+        for path, line in [
+                ("docs/a.md", "Reject unauthorized access"),
+                ("pkg/a.go", '\thttp.Error(w, "unauthorized access", 401)'),
+                ("pkg/a.go", '\thttp.Error(w, "unauthorized", 401) // the attacker'),
+                ("pkg/a.go", "// unauthorized")]:
+            with self.subTest(line=line):
+                self.assertTrue(self.hits(path, [line]))
+
+    # 6. verdict names: prose only
+    def test_verdict_terms_are_checked_in_prose_only(self):
+        g = self.g.with_terms([["keep", "entries", "in", "store"]])
+        self.assertEqual(self.hits("pkg/a.go", ["\tkeepEntriesInStore := true"], guard=g), [])
+        self.assertTrue(self.hits("pkg/a.go", ["\t// keep entries in store"], guard=g))
+        self.assertTrue(g.check_prose("claim", "keep-entries-in-store"))
 
 
 class GitRepo:
@@ -569,6 +703,118 @@ class GitRepo:
 
     def cleanup(self):
         shutil.rmtree(self.root, ignore_errors=True)
+
+
+class TestPublicNames(unittest.TestCase):
+    """A deny word in a name that is public already (on the base of the
+    diff) does not count: the owner cannot reword it. Item terms always
+    count, and a base that cannot be read counts every hit."""
+
+    def setUp(self):
+        self.g, _ = guard()
+        self.r = GitRepo()
+        self.addCleanup(self.r.cleanup)
+
+    def run_git(self, *args):
+        return self.r.git(*args, check=False)
+
+    def hits(self, base_tree, tree, base=None):
+        base = base or PG.BaseFiles(self.run_git, base_tree, tree)
+        return sorted({(h.kind, h.term) for h in
+                       self.g.check_diff(self.r.diff(base_tree, tree), base=base)})
+
+    def seed(self, path, content):
+        self.r.write(path, content)
+        return self.r.commit()
+
+    def test_an_edited_line_of_an_existing_test_name(self):
+        b = self.seed("pkg/auth/login_test.go",
+                      "package auth\n\nfunc TestLoginUnauthorized(t *testing.T) {\n\tt.Log(1)\n}\n")
+        self.r.write("pkg/auth/login_test.go",
+                     "package auth\n\nfunc TestLoginUnauthorized(t *testing.T) { // retry once\n\tt.Log(2)\n}\n")
+        t = self.r.commit()
+        self.assertEqual(self.hits(b, t), [])
+        # without the base the same diff hits
+        self.assertIn(("deny_word", "unauthorized"),
+                      sorted({(h.kind, h.term) for h in self.g.check_diff(self.r.diff(b, t))}))
+
+    def test_a_changed_existing_file_with_such_a_name(self):
+        b = self.seed("pkg/auth/unauthorized_handler.go", "package auth\n\nvar a = 1\n")
+        self.r.write("pkg/auth/unauthorized_handler.go", "package auth\n\nvar a = 2\n")
+        self.assertEqual(self.hits(b, self.r.commit()), [])
+
+    def test_a_new_file_with_such_a_name_hits(self):
+        b = self.seed("pkg/auth/unauthorized_handler.go", "package auth\n")
+        self.r.write("pkg/auth/unauthorized_view.go", "package auth\n")
+        self.assertIn(("deny_word", "unauthorized"), self.hits(b, self.r.commit()))
+
+    def test_a_renamed_file_reads_its_old_text_and_checks_its_new_path(self):
+        text = "package auth\n\n// Reject unauthorized callers early.\nvar a = 1\nvar b = 2\nvar c = 3\n"
+        b = self.seed("pkg/auth/gate.go", text)
+        self.r.git("mv", "pkg/auth/gate.go", "pkg/auth/door.go")
+        t = self.r.commit()
+        self.assertEqual(self.hits(b, t), [])
+        self.r.git("mv", "pkg/auth/door.go", "pkg/auth/unauthorized_door.go")
+        t2 = self.r.commit()
+        self.assertIn(("deny_word", "unauthorized"), self.hits(t, t2))
+
+    def test_an_item_term_in_an_existing_file_hits(self):
+        # the comment part is verbatim in the base: its item term still counts
+        b = self.seed("pkg/a.go", "package a\n\nvar a = 1 // keep the replay window short\n")
+        self.r.write("pkg/a.go", "package a\n\nvar a = 2 // keep the replay window short\n")
+        t = self.r.commit()
+        self.assertIn("item_term", {k for k, _ in self.hits(b, t)})
+        # a verdict name is checked in prose only: in a public part it counts too
+        b2 = self.seed("pkg/v.go", "package a\n\nvar v = 1 // keep entries in store\n")
+        self.r.write("pkg/v.go", "package a\n\nvar v = 2 // keep entries in store\n")
+        t2 = self.r.commit()
+        g = self.g.with_terms([["keep", "entries", "in", "store"]])
+        found = {(h.kind, h.term) for h in g.check_diff(
+            self.r.diff(b2, t2), base=PG.BaseFiles(self.run_git, b2, t2))}
+        self.assertIn(("item_term", "keep entries in store"), found)
+
+    def test_a_failed_base_read_counts_the_hit(self):
+        b = self.seed("pkg/auth/unauthorized_handler.go",
+                      "package auth\n\n// Reject unauthorized callers.\nvar a = 1\n")
+        self.r.write("pkg/auth/unauthorized_handler.go",
+                     "package auth\n\nvar a = 2\n// Reject unauthorized callers.\n")
+        t = self.r.commit()
+        self.assertEqual(self.hits(b, t), [])
+
+        def broken(*args):
+            raise OSError("no git")
+        self.assertIn(("deny_word", "unauthorized"),
+                      self.hits(b, t, base=PG.BaseFiles(broken, b, t)))
+        failing = PG.BaseFiles(lambda *a: self.r.git("no-such-command", check=False), b, t)
+        self.assertIn(("deny_word", "unauthorized"), self.hits(b, t, base=failing))
+        # the base of another diff is not this diff's base
+        self.assertIn(("deny_word", "unauthorized"),
+                      self.hits(b, t, base=PG.BaseFiles(self.run_git, self.r.base, t)))
+
+    def test_an_old_comment_and_a_new_sentence_with_a_deny_word_hits(self):
+        # the old comment is on an added line, in one run with the new one
+        b = self.seed("pkg/a.go", "package a\n\nvar a = 1 // Reject unauthorized callers.\n")
+        self.r.write("pkg/a.go", "package a\n\nvar a = 2 // Reject unauthorized callers.\n"
+                                 "// The attacker sends a forged cursor.\n")
+        t = self.r.commit()
+        self.assertIn("+var a = 2 // Reject unauthorized callers.\n+// The attacker",
+                      self.r.diff(b, t))
+        found = self.hits(b, t)
+        self.assertIn(("deny_word", "attacker"), found)
+        self.assertNotIn(("deny_word", "unauthorized"), found)
+
+    def test_a_phrase_made_across_an_old_and_a_new_part_hits(self):
+        # the old line moves, so it is an added line next to the new one
+        b = self.seed("docs/a.md", "Plain words about sql\nA\nB\n")
+        self.r.write("docs/a.md", "A\nB\nPlain words about sql\ninjection-free queries\n")
+        t = self.r.commit()
+        self.assertIn("+Plain words about sql\n+injection-free", self.r.diff(b, t))
+        self.assertIn(("deny_word", "sql injection"), self.hits(b, t))
+
+    def test_a_part_inside_a_longer_word_is_not_public(self):
+        b = self.seed("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n")
+        self.r.write("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n// bypass\n")
+        self.assertIn(("deny_word", "bypass"), self.hits(b, self.r.commit()))
 
 
 class TestDiffHiddenText(unittest.TestCase):
