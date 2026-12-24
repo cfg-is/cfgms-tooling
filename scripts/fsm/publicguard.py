@@ -1072,8 +1072,22 @@ def prose_parts(path, lines, kind=None, known_start=False):
     lines). Until the run shows the first sign that opens or closes a block,
     that is not known: when the first sign may be a closing one, every line
     of the run up to it is prose. known_start: the lines are the whole
-    file from line 1, so no block is open at the start."""
+    file from line 1, so no block is open at the start.
+
+    Two block scans run, each on its own, and a part is prose when either
+    scan finds it (the union): the simple one (_simple_open_sign, signs
+    counted on the line) and the one that reads strings and comment tails
+    (_open_sign). Each scan misses shapes the other one catches, and a
+    fuller lexer only moves the misses. This is on purpose: a false hit
+    costs the owner a rewording, a miss is public."""
     kind = kind or _kind(path)
+    a = _scan_parts(lines, kind, known_start, _simple_open_sign)
+    b = _scan_parts(lines, kind, known_start, _open_sign)
+    return {ln: a[ln] + [p for p in b[ln] if p not in a[ln]] for ln in a}
+
+
+def _scan_parts(lines, kind, known_start, open_sign):
+    """prose_parts with one block scan (`open_sign`)."""
     out = {}
     for run in _runs(lines):
         block = None               # the closing sign of an open block
@@ -1101,7 +1115,7 @@ def prose_parts(path, lines, kind=None, known_start=False):
                     out[pln] = [ptext]
                 parts.append(text)
             parts += _line_parts(kind, rest)
-            block, at = _open_sign(kind, rest)
+            block, at = open_sign(kind, rest)
             if block == "`":
                 parts.append(rest[at:])
             if block is not None or _may_close(kind, rest):
@@ -1137,6 +1151,28 @@ def _may_close(kind, text):
     if kind == "hash":
         return bool(_BARE_WORD.fullmatch(text))
     return False
+
+
+def _simple_open_sign(kind, text):
+    """The block scan of 39e5e56: signs counted on the line with "..." and
+    '...' literals taken out (for Python not even those). (closing sign,
+    index after the last opening backtick) or (None, -1)."""
+    t = text if kind == "py" else _QUOTED.sub('""', text)
+    if kind == "hash":
+        m = _HEREDOC.search(text)          # a quoted WORD is part of the sign
+        return (("heredoc", m.group(3)), m.end()) if m else (None, -1)
+    signs = {"c": [("/*", "*/"), ("`", "`")], "sql": [("/*", "*/")],
+             "py": [('"""', '"""'), ("'''", "'''")]}.get(kind, [])
+    for open_, close in signs:
+        i = t.rfind(open_)
+        if i < 0:
+            continue
+        if open_ == close:
+            if t.count(open_) % 2 == 1:
+                return close, (text.rfind("`") + 1 if close == "`" else -1)
+        elif t.find(close, i + len(open_)) < 0:
+            return close, -1
+    return None, -1
 
 
 def _opens_block(kind, text):

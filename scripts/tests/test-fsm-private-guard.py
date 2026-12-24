@@ -980,10 +980,55 @@ class TestBlockSignsOutsideCode(unittest.TestCase):
         # a Rust lifetime: the block comment after it opens
         self.check("src/lib.rs", "fn f<'a>() { /* start\n", "*/ }\n")
 
-    def test_code_after_a_comment_with_a_backtick_stays_code(self):
-        old = "package x\n\n// press ` to open\nvar a = 1\n"
+    def test_code_stays_code_when_both_scans_agree(self):
+        # a comment with no block sign: both scans read the next line as code
+        old = "package x\n\n// press enter to open\nvar a = 1\n"
         self.assertEqual(self.found("pkg/x/c.go", old, old.replace("var a = 1", "var attackerCount = 1")),
                          [])
+        # an odd backtick in a comment: the simple scan opens a raw string,
+        # so the next line is prose (a false hit, by design: the union)
+        old = "package x\n\n// press ` to open\nvar a = 1\n"
+        self.assertIn(("deny_word", "attacker"),
+                      self.found("pkg/x/d.go", old, old.replace("var a = 1", "var attackerCount = 1")))
+
+
+class TestUnionOfScans(TestBlockSignsOutsideCode):
+    """Two block scans, and a part is prose when either one finds it: no
+    text that either scan catches is missed."""
+
+    BT = "`"
+
+    def test_shapes_only_the_simple_scan_catches(self):
+        bt = self.BT
+        self.check("web/src/a.ts", "const t = p.replace(/\\//g, '-') + " + bt + "\n", bt + ";\n")
+        self.check("web/src/b.ts", "const t = /^https?:\\/\\//.test(u) ? " + bt + "\n", bt + " : '';\n")
+        self.check("web/src/f.ts", "const t = " + bt + "a ${'" + bt + "'} b\n", bt + ";\n")
+        self.check("scripts/d.py", 'X = f"{d["#"]}" + """\n', '"""\n')
+
+    def test_shapes_only_the_string_scan_catches(self):
+        self.check("pkg/x/a_test.go", "package x\n\n// press ` to open the console\nconst f = `\n", "`\n")
+        self.check("scripts/x.py", "Q = '\"\"\"'\n\n\ndef f():\n    \"\"\"\n", '    """\n')
+
+    FIXTURES = {
+        "web/src/a.ts": "const t = p.replace(/\\//g, '-') + `\nline\n`;\nvar a = 1\n",
+        "web/src/f.ts": "const t = `a ${'`'} b\nline\n`;\n// a ` here\nvar b = 2\n",
+        "scripts/d.py": 'X = f"{d["#"]}" + """\nline\n"""\nQ = \'"""\'\ndef f():\n    """doc\n    """\n',
+        "pkg/x/a.go": "package x\n\n// press ` to open\nconst f = `\nline\n`\nvar u = \"http://a\" + `\nx\n`\n",
+        "db/a.sql": "SELECT '--' AS x; /*\nline\n*/\n-- /* no\nSELECT 1;\n",
+        "scripts/a.sh": "cat <<'EOF'\nline\nEOF\necho ok # `\n",
+    }
+
+    def test_the_union_holds_the_parts_of_each_scan(self):
+        for path, text in self.FIXTURES.items():
+            lines = list(enumerate(text.split("\n"), 1))
+            kind = PG._kind(path)
+            union = PG.prose_parts(path, lines, known_start=True)
+            for scan in (PG._simple_open_sign, PG._open_sign):
+                one = PG._scan_parts(lines, kind, True, scan)
+                for ln, parts in one.items():
+                    for p in parts:
+                        with self.subTest(path=path, scan=scan.__name__, line=ln):
+                            self.assertIn(p, union[ln])
 
 
 class TestDiffHiddenText(unittest.TestCase):
