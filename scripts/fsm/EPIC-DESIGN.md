@@ -1612,6 +1612,120 @@ no issue. So no second issue is made:
   `not_internal` and the run refuses `not_internal`. A person adds the
   labels.
 
+## 9a. A private run (plain publish)
+
+A private item is a project draft with no issue. Line 1 of its body is
+`<!-- private-security-draft -->`. Its work goes to `develop` through
+ordinary public pull requests, and no public text may show the item.
+
+**Keys (`fsm/workkey.py`).** A private item has a public token `T`: eight
+characters from `a-z2-7`. Its internal number is
+`N = 900000000 + (base32 value of T) mod 99999999`, so `N` is never a real
+issue number and fits every place that holds an epic number. The run is
+`supervisor.py run epic <N> --private-token <T>`. The command line refuses
+a token that does not give `N`, a number in that range with no token, and
+the token in any other mode. `run.json` holds `private: true` and
+`public_token`. `epic.py` checks the pair again at PREPARE and at each
+start of its loop (a resumed run). A pair that does not agree refuses or
+fails the run (`private_key_mismatch`) before anything goes to GitHub.
+
+**PREPARE.** A private run refuses: an item with no marker
+(`private_run_unmarked_item`), an item with an issue (`private_item_has_issue`),
+a `## Protected Paths` section (`private_protected_paths`), and a lease
+other than `w-<T>` (`private_lease_key`). A public run refuses a marked item
+(`private_item_public_run`). A private run adds no `epic` label. It writes
+`public-guard.json` (mode 0600) to the run directory: the item ID, `N`,
+hashed word runs of the title and the body, and the terms of the body's
+`## Do not publish` section. It holds no body text.
+
+**What is public.** The slice branch is `feature/slice-<T>-<n>`. The run
+ID on GitHub is `w-<T>-<stamp>` (pull request body, round comment, commit
+trailer, branch-moved comment). The title and the commit subject have no
+`(Issue #N)`. The body ends `Slice <n>.` and does not name the validator
+container (its name holds `N`). No WIP branch is pushed (§8): the note is
+`wip_push: skipped, reason: private`, and the workspace stays in the run
+directory.
+
+**The public-text check (`fsm/publicguard.py`).** It refuses. It never
+rewrites. At submit it reads the subject, the claim and the added lines of
+the snapshot diff; before publish it reads the title, the body, the round
+comment, the commit message and the branch. It looks for the item ID, `N`
+(a digit run of its own), the markers, the item's own terms, copies of 8
+words of the body and copies of 4 words of the title, and the names of
+the run's judge verdicts (`areas/<area>/epics/<N>/verdicts/<date>-<slug>.md`
+in the memory folder). On prose only it also looks for a list of words
+that name an attack or a weakness (`publicguard.DENY_*`; exceptions are
+exact harmless forms such as `dependency injection`, `memory leak`, a string
+literal that is exactly `"unauthorized"` or `401 Unauthorized`, and an
+exception does not hide a second hit). An exception that the item's own
+title or body uses is off for that run (its singular and plural
+together) (PREPARE keeps only the exception
+ids, `off_exceptions`). The verdict names are checked in prose only.
+A deny word does not count in a name that is public already on the exact
+base of the slice's diff: the path of a file that exists in the base, or a
+prose part that stands verbatim in the base text of the same file (the old
+path of a renamed file), such as an existing test name on an edited line.
+This is for the deny words only (item terms, ids, verdict names and copies
+always count); a deny phrase made across an old and a new part counts, and
+a base read that fails counts the hit.
+Prose is: titles, bodies, claims;
+file paths split at `/ . _ -`; and in added lines the comments of every
+form of the file type (`//`, `/* */` also over several lines, `#`, `--`,
+`<!-- -->`, Python docstrings), string literals (also Go raw strings,
+template literals and shell heredocs over several lines; a run that may
+start inside one is prose up to its first closing sign; the submit check
+reads the block state from the whole new file of the slice's tree, and a
+file it cannot read is prose in every added line), test names, and
+the whole line of Markdown, text, markup, JSON and CSV files and of a file
+type with no rule. Each run of consecutive added lines is checked again as
+one text, so a term or a copy that wraps over two lines is found. Other
+code is not checked for those words. In lock files (`go.sum`,
+`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `*.lock`) hash values
+are taken out first; the rest is checked. In the lock files, `go.mod` and
+`package.json` the deny check reads each line without its package names,
+URLs and versions (an owner cannot reword a package name); comments,
+descriptions and scripts stay checked, and the other checks read the full
+line. A file with a UTF-16 mark is
+read as UTF-16, other text that is not UTF-8 as Latin-1, and a binary file
+by its path and its printable runs of 12 or more characters that hold a
+space. The diff is made with fixed options
+(`publicguard.DIFF_OPTIONS`: binary files as text, no textconv, no external
+diff, no renames, fixed prefixes), split on newlines only, and read hunk by
+hunk from the line counts of each `@@` header. A diff that cannot be read in
+full refuses with `diff_unreadable`: `rejected.md` names the file. A diff
+that cannot be made, or check data that cannot be read, at submit or at
+publish, is `guard_unavailable` (not the owner's words, so no free
+wording round). After a person repairs the check data, the same tree may
+be submitted again: a new round, not `no_change`. A hit at submit is a refused snapshot; a hit at publish
+is `public_text_refused` (REJECTED). Wording is not a wrong fix: the next
+submit after such a refusal uses no round, up to 5 times for each slice
+(`guard:<round>` in `free_bases`); after that a refusal takes a round. After
+such a refusal a submit of the same tree is a new round (new words), not
+`no_change`. The pull request title is the subject of the round that opens
+the pull request. The term goes only to the owner's `rejected.md`. The
+state record and the supervisor log hold the kind and a place with no file
+path, not the term. A check that cannot run refuses. The guard file is read
+at every check: when it is gone or unreadable at publish, the slice is
+`guard_unavailable` (REJECTED) with its own message (not the owner's
+words; a person repairs the run).
+
+**Follow-ups.** A private run files a follow-up only through
+`pipeline-helper.sh file-private-fix`, with the private marker on line 1.
+When the verb is missing or fails, nothing is filed another way: the note
+says `filed: false` and `kept: <path>`, and a person files it. When the
+verb made the draft but could not set its status (`draft <id> exists
+without a status`), the note keeps that id (`half_draft`) and a resume
+does not file it again. `epic-result.json` lists every kept follow-up as
+`followups_kept: [{path, half_made}]`, paths only, for orc. The verb
+refuses when `CFGMS_AUTONOMOUS` is set: the supervisor runs on the host,
+started by `po-act.sh` from the orc session, where it is not set (only
+agent and validator containers set it).
+
+**Not built.** No start verb exists: the preflight, `dispatch` and `/orc`
+cannot start a private run, so only a person with the command line above
+can. The `WorkKey` board field, the token lease in the start path and the
+start verb come in a later change.
+
 ## 10. What is built, what is not
 
 Built and merged, with tests in `scripts/tests/test-fsm-*.py` (fake container

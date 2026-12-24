@@ -287,9 +287,39 @@ def apply_agent(actions, ws, out, sess=None, ctx=None, private=None):
             p.write_bytes(src.read_bytes())
         elif op == "memory":
             (Path(private["memory"]) / act["name"]).write_text(act["content"])
+        elif op == "write_hex":
+            p = ws / act["path"]
+            p.parent.mkdir(parents=True, exist_ok=True)
+            p.write_bytes(bytes.fromhex(act["hex"]))
+        elif op == "guard":
+            # the host's check data changes before the next submit (a test
+            # of the host side only: a real agent cannot reach the run dir)
+            guard_hook(act)
         elif op == "exit":
             code = int(act["code"])
     return code
+
+
+def guard_hook(hook):
+    """A change to the public-text check data of the private run, while a
+    slice is validated (after its submit, before its publish):
+    {"guard": "remove"} removes the file (a copy stays beside it);
+    {"guard": "restore"} puts that copy back (a person repairs it);
+    {"guard": "term", "term": "..."} adds a `## Do not publish` term to it."""
+    runs = Path(os.environ["CFGMS_FSM_RUNS_DIR"])
+    if hook["guard"] == "restore":
+        for f in runs.glob("*/public-guard.json.removed"):
+            f.rename(f.with_name("public-guard.json"))
+        log({"tool": "guard-hook", "guard": "restore"})
+        return
+    for f in runs.glob("*/public-guard.json"):
+        if hook["guard"] == "remove":
+            f.rename(f.with_name("public-guard.json.removed"))
+        else:
+            data = json.loads(f.read_text())
+            data["terms"].append(hook["term"].lower().split())
+            f.write_text(json.dumps(data, sort_keys=True))
+    log({"tool": "guard-hook", "guard": hook["guard"]})
 
 
 def push_develop(hook):
@@ -520,7 +550,10 @@ def main():
             if idx < len(extra) and extra[idx]:
                 logs += extra[idx]
             for hook in pl.get("validate_hooks", {}).get(str(idx), []):
-                push_develop(hook)
+                if "guard" in hook:
+                    guard_hook(hook)
+                else:
+                    push_develop(hook)
             fill_validate_cache(mounts, pl)
         save("counters.json", counters)
         containers[name] = {"status": "exited", "exit_code": code, "logs": logs, "labels": labels}

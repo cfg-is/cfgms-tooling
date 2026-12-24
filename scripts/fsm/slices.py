@@ -26,7 +26,9 @@ data it computes itself (epic.py `free_resubmit`) and names the new base in
 (`free_bases`); a second request on the same base takes a round. A free round
 never adds to `round_budget`. A slice still terminates: each free round needs
 a base commit it never had a free round on, and the run's base branch has a
-finite number of commits.
+finite number of commits. A private run (epic.py `guard_free_base`) also
+gives a free round to the submit after a refusal by its public-text check
+alone, keyed `guard:<round>`, at most epic.GUARD_FREE_ROUNDS for each slice.
 
 Table rules are those of transitions.py: `TABLE` maps (state, event) to an
 ordered list of edges, `transition()` takes the first edge whose guard holds,
@@ -243,6 +245,12 @@ TABLE = {
     # PUBLISH -------------------------------------------------------------
     (PUBLISH, "published"): [Edge("always", LANDING, sets_published=True)],
     (PUBLISH, "secret_detected"): [Edge("always", REJECTED, reason="secret_detected")],
+    # A private run (fsm/workkey.py): a text of the publish names the item
+    # or its weakness (fsm/publicguard.py). Nothing was published.
+    (PUBLISH, "public_text_refused"): [Edge("always", REJECTED, reason="public_text_refused")],
+    # A private run whose public-text check data is gone or unreadable at
+    # publish: nothing was published, and the slice's text is not at fault.
+    (PUBLISH, "guard_unavailable"): [Edge("always", REJECTED, reason="guard_unavailable")],
     # The slice's branch on GitHub is not what the supervisor pushed (an
     # earlier run used the name, or someone replaced it). The owner delivers
     # the change under another slice number; the run goes on.

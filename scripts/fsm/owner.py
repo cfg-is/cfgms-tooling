@@ -141,6 +141,14 @@ _REASON_TEXT = {
     "no_change": "the workspace has no change since this slice's last snapshot",
     "conflict": "it does not apply on the current {base}. Read {dir}/rejected.md",
     "secret_detected": "the secret scan stopped the push. Read {dir}/rejected.md",
+    "public_text_refused": ("the public-text check of this private run stopped the slice. "
+                            "Read {dir}/rejected.md. The next submit uses no round "
+                            "(up to 5 times for each slice)"),
+    "diff_unreadable": ("the public-text check could not read a file of this slice. "
+                        "Read {dir}/rejected.md: it names the file. Change or remove it"),
+    "guard_unavailable": ("the public-text check of this private run could not run on the host, "
+                          "so nothing was published. This is not a fault in the slice's text: "
+                          "do not reword it. Read {dir}/rejected.md and wait for a person"),
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
     "parent_rejected": ("the slice it builds on was rejected. Submit that slice again first, "
