@@ -40,6 +40,17 @@ case "$1" in
       esac
       exit 0
     fi
+    # a lease name of the old form (`story-<ITEM_ID>`, `draft-<ITEM_ID>`):
+    # FSM_FAKE_LEGACY_LEASE=me|other|error; unset, free (no older host)
+    if [[ "$2" =~ ^(story|draft)-PVTI_ ]]; then
+      case "${FSM_FAKE_LEGACY_LEASE:-free}" in
+        me) echo "HELD:$2:${CFGMS_HOST_ID}:exp=9999999999:expired=false" ;;
+        other) echo "HELD:$2:other-host:exp=9999999999:expired=false" ;;
+        error) echo "ERROR:$2:gh failed"; exit 1 ;;
+        *) echo "FREE:$2" ;;
+      esac
+      exit 0
+    fi
     if held; then echo "HELD:$2:${CFGMS_HOST_ID}:exp=9999999999:expired=false"
     else echo "FREE:$2"; fi ;;
   lease-acquire)

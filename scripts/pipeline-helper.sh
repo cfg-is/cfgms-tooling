@@ -19,6 +19,15 @@ if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" pipeline-helper; fi
 
 REPO="cfg-is/cfgms"
 
+# The private key range (lib/private-range.sh): no argument of any verb may
+# be a number of the private range (it is never an issue or a PR), and
+# lease-acquire refuses an item ID or such a number in a key. A library that
+# cannot load refuses every verb (fail closed).
+# shellcheck source=lib/private-range.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/private-range.sh" \
+  || { echo "ERROR: lib/private-range.sh could not load (fail closed)"; exit 3; }
+private_range_args_refuse "${1:-}" "$@" || exit 3
+
 usage() {
   cat <<'USAGE'
 Pipeline Helper — wraps gh CLI for subagent permission compatibility
@@ -754,15 +763,18 @@ SPLICE_EOF
     current_body=$(gh issue view "$issue_num" --repo "$REPO" --json body -q .body)
     new_content=$(cat "$content_file")
 
-    # Find the section and append after it (before next ## or end of file)
-    updated_body=$(echo "$current_body" | awk -v section="## $section" -v content="$new_content" '
-      $0 == section { print; print ""; print content; next }
+    # Find the section and append after it (before next ## or end of file).
+    # The texts go to awk through ENVIRON, not `awk -v`: -v reads backslash
+    # escapes, so the text sent would not be the text that was checked
+    # (private_marker_stage), and ordinary backslashes would be changed.
+    updated_body=$(printf '%s\n' "$current_body" | PM_SECTION="## $section" PM_CONTENT="$new_content" awk '
+      $0 == ENVIRON["PM_SECTION"] { print; print ""; print ENVIRON["PM_CONTENT"]; next }
       { print }
     ')
 
     # Write to temp file to avoid quoting issues
     tmpfile=$(mktemp)
-    echo "$updated_body" > "$tmpfile"
+    printf '%s\n' "$updated_body" > "$tmpfile"
     gh issue edit "$issue_num" --repo "$REPO" --body-file "$tmpfile"
     rm -f "$tmpfile"
     echo "APPENDED:${issue_num}:${section}"
@@ -1794,6 +1806,15 @@ PYEOF
     # ACQUIRE_ERROR:<key>:<detail>        (rc 2) — API/transport failure
     key=$(printf '%s' "${1:?Usage: lease-acquire <key> [ttl_seconds]}" | tr -c 'A-Za-z0-9._-' '-')
     ttl="${2:-3600}"
+    # A lease is a ref in the public repository: no item ID and no number of
+    # the private range in its name (fsm/workkey.py lease_key_refused). An
+    # item-keyed start uses workkey.py item-lease; a private run `w-<T>`.
+    # Release, renew and status still take such a key (a lease made before
+    # this rule ends normally).
+    if why=$(private_lease_key_refused "$key"); then
+      echo "ACQUIRE_REFUSED:${why}"
+      exit 3
+    fi
     owner="${REPO%%/*}"; name="${REPO##*/}"
     holder="${CFGMS_HOST_ID:-$(hostname 2>/dev/null || echo unknown)}"
     now=$(date +%s); exp=$(( now + ttl ))

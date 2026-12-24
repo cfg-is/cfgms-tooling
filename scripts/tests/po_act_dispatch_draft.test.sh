@@ -54,6 +54,10 @@ export CFGMS_MEMORY_GIT_DIR="${SANDBOX}/notes-git" CFGMS_MEMORY_STATE_DIR="${SAN
 mkdir -p "${SANDBOX}/canon" "${SANDBOX}/memory"
 
 ITEM="PVTI_draftitem01"
+# Item leases are hashed (fsm/workkey.py item-lease): a lease is a public ref
+# and never names the item.
+DLEASE="$(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease draft "$ITEM")"
+SLEASE="$(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease story "$ITEM")"
 export FAKE_GH_GQL_LOG="${SANDBOX}/gh-gql.log"; : > "$FAKE_GH_GQL_LOG"
 export CFGMS_GH_USAGE_DIR="${SANDBOX}/gh-usage"
 OWNER_BODY=$'<!-- owner-flow -->\n## Dependencies\nNone\n## Files In Scope\n- `a.go`\n'
@@ -99,9 +103,17 @@ chmod +x "${SANDBOX}/draft-pq.sh"
 cat > "${SANDBOX}/draft-helper.sh" <<EOF
 #!/usr/bin/env bash
 printf '%s\n' "\$*" >> "${SANDBOX}/helper.log"
-if [[ "\${1:-}" == "lease-status" && "\${2:-}" == story-* && "\${FAKE_STORY_LEASE:-free}" == "held" ]]; then
+if [[ "\${1:-}" == "lease-status" && "\${2:-}" == story-x* && "\${FAKE_STORY_LEASE:-free}" == "held" ]]; then
   echo "HELD:\${2}:other-host:exp=9999999999"
   exit 0
+fi
+if [[ "\${1:-}" == "lease-status" && "\${2:-}" == *-PVTI_* && "\${FAKE_LEGACY_LEASE:-free}" == "held" ]]; then
+  echo "HELD:\${2}:old-host:exp=9999999999"
+  exit 0
+fi
+if [[ "\${1:-}" == "lease-status" && "\${2:-}" == *-PVTI_* && "\${FAKE_LEGACY_LEASE:-free}" == "error" ]]; then
+  echo "ERROR:\${2}:gh failed"
+  exit 1
 fi
 if [[ "\${1:-}" == "materialize-issue" && "\${FAKE_MAT_MODE:-ok}" == "real" ]]; then
   # The real helper and the real project-queue.sh (the guard), the stand-in gh.
@@ -187,12 +199,12 @@ check_eq "D1: no epic argument to materialize-issue" "$(grep '^materialize-issue
 check_eq "D1: the supervisor runs the --epic path with the same item" "$(cat "${SANDBOX}/supervisor.log")" \
   "run epic 812 --lease-key epic-812 --lease-handoff --detach --item-id ${ITEM} --canon-dir ${SANDBOX}/canon --memory-dir ${SANDBOX}/memory"
 helper_log="$(cat "${SANDBOX}/helper.log")"
-check_contains "D1: the draft lease is taken" "$helper_log" "lease-acquire draft-${ITEM}"
-check_contains "D1: the draft lease is given back" "$helper_log" "lease-release draft-${ITEM}"
+check_contains "D1: the draft lease is taken" "$helper_log" "lease-acquire ${DLEASE}"
+check_contains "D1: the draft lease is given back" "$helper_log" "lease-release ${DLEASE}"
 # Order: the lease before the conversion, the conversion before the epic lease.
-order="$(grep -nE "^(lease-acquire draft-|materialize-issue|lease-acquire epic-812)" "${SANDBOX}/helper.log" | cut -d: -f2- | cut -d' ' -f1-2 | tr '\n' '|')"
+order="$(grep -nE "^(lease-acquire ${DLEASE}|materialize-issue|lease-acquire epic-812)" "${SANDBOX}/helper.log" | cut -d: -f2- | cut -d' ' -f1-2 | tr '\n' '|')"
 check_eq "D1: lease, conversion, epic lease in that order" "$order" \
-  "lease-acquire draft-${ITEM}|materialize-issue ${ITEM}|lease-acquire epic-812|"
+  "lease-acquire ${DLEASE}|materialize-issue ${ITEM}|lease-acquire epic-812|"
 
 printf '\n== D2: an item that already has an issue is not converted again ==\n'
 fresh_draft; printf '812\n' > "${SANDBOX}/draft-issue"
@@ -240,7 +252,7 @@ check_eq "D3: the board item stays a draft" "$(cat "${SANDBOX}/draft-issue" 2>/d
 printf '\n== D4: a refusal after the lease gives the lease back ==\n'
 fresh_draft
 FAKE_PQ_BODY=$'## Dependencies\nNone\n' run_draft "$ITEM" >/dev/null || true
-check_contains "D4: released" "$(cat "${SANDBOX}/helper.log")" "lease-release draft-${ITEM}"
+check_contains "D4: released" "$(cat "${SANDBOX}/helper.log")" "lease-release ${DLEASE}"
 
 printf '\n== D5: a conversion that fails starts nothing ==\n'
 fresh_draft
@@ -248,7 +260,7 @@ rc=0; out=$(FAKE_MAT_MODE=fail FAKE_PQ_BODY="$OWNER_BODY" run_draft "$ITEM") || 
 check_eq "D5: exits 1" "$rc" "1"
 check_contains "D5: refusal line" "$out" "DISPATCH_REFUSED:draft-${ITEM}:materialize_failed"
 check_eq "D5: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
-check_contains "D5: lease given back" "$(cat "${SANDBOX}/helper.log")" "lease-release draft-${ITEM}"
+check_contains "D5: lease given back" "$(cat "${SANDBOX}/helper.log")" "lease-release ${DLEASE}"
 
 printf '\n== D6: usage ==\n'
 rc=0; run_draft "not-an-item" >/dev/null || rc=$?
@@ -269,6 +281,16 @@ d3 "converted, private security" "DISPATCH_REFUSED:draft-${ITEM}:private_securit
 fresh_draft
 d3 "draft, story lease" "DISPATCH_REFUSED:draft-${ITEM}:story_work_in_flight" 3 \
   FAKE_PQ_BODY="$OWNER_BODY" FAKE_STORY_LEASE=held
+# A lease of the old form (`story-<ITEM_ID>`, `draft-<ITEM_ID>`), made before
+# item leases were hashed and still live, is read and respected.
+d3 "draft, old-form lease held by another host" "DISPATCH_SKIPPED:draft-${ITEM}:lease_held (old-form draft lease)" 0 \
+  FAKE_PQ_BODY="$OWNER_BODY" FAKE_LEGACY_LEASE=held
+check_eq "D7: the old name is read before any lease is taken" \
+  "$(grep -c '^lease-acquire' "${SANDBOX}/helper.log" || true)" "0"
+d3 "draft, old-form lease unreadable" "DISPATCH_REFUSED:draft-${ITEM}:lease_unreadable (old-form draft lease)" 3 \
+  FAKE_PQ_BODY="$OWNER_BODY" FAKE_LEGACY_LEASE=error
+check_eq "D7: the hashed keys name no item" "$(printf '%s %s' "$DLEASE" "$SLEASE" | grep -c PVTI || true)" "0"
+check_eq "D7: the hashed key form" "$(printf '%s\n' "$DLEASE" | grep -cE '^draft-x[a-z2-7]{16}$' || true)" "1"
 
 printf '\n== D8: the owner dependency rule (M2) ==\n'
 fresh_draft
@@ -332,8 +354,8 @@ for m in '<!-- private-security-draft -->' '<!--PRIVATE-SECURITY-DRAFT-->'; do
   check_contains "D12 ${m}: says what failed" "$out" "materialize-issue failed for ${ITEM}"
   check_not_contains "D12 ${m}: the body is not printed" "$out" "SECRETBODYTEXT"
   check_eq "D12 ${m}: the body was read, nothing converted" "$(tr '\n' ' ' < "$FAKE_GH_GQL_LOG")" "read-body "
-  check_contains "D12 ${m}: the story lease was taken" "$(cat "${SANDBOX}/helper.log")" "lease-acquire story-${ITEM}"
-  check_contains "D12 ${m}: the story lease is given back" "$(cat "${SANDBOX}/helper.log")" "lease-release story-${ITEM}"
+  check_contains "D12 ${m}: the story lease was taken" "$(cat "${SANDBOX}/helper.log")" "lease-acquire ${SLEASE}"
+  check_contains "D12 ${m}: the story lease is given back" "$(cat "${SANDBOX}/helper.log")" "lease-release ${SLEASE}"
   check_eq "D12 ${m}: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
   check_eq "D12 ${m}: the board item stays at Ready" "$(cat "${SANDBOX}/board-status")" "Ready"
   check_eq "D12 ${m}: still a draft" "$(cat "${SANDBOX}/draft-issue" 2>/dev/null || echo none)" "none"

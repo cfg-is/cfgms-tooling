@@ -129,7 +129,7 @@ check_contains "T3: the run launched its agent" "$t3_out" "FSM_LAUNCHED:4242:cfg
 check_contains "T3: DISPATCHED" "$t3_out" "DISPATCHED:4242"
 sup="$(cat "${SANDBOX}/supervisor.log")"
 check_contains "T3: supervisor run issue mode with the item and handed-off lease" "$sup" \
-  "run issue 4242 --lease-key story-PVTI_fakeitem --lease-handoff --detach --item-id PVTI_fakeitem"
+  "run issue 4242 --lease-key $(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease story PVTI_fakeitem) --lease-handoff --detach --item-id PVTI_fakeitem"
 check_eq "T3: no docker run from po-act itself" "$(grep -c '^run ' "${SANDBOX}/docker.log" || true)" "0"
 check_eq "T3: story claimed In Progress" "$(cat "${SANDBOX}/board-status")" "In Progress"
 

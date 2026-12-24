@@ -690,6 +690,78 @@ def adr_publish_hold(body):
     return ADR_PUBLISH_HOLD if ADR_PUBLISH_MARKER_RE.search(body or "") else None
 
 
+#: The title shown for a project draft whose body has the private marker,
+#: and for a draft whose body was not read (it could be one): the preflight
+#: never prints the title or the body of a private item.
+PRIVATE_TITLE = "(private item)"
+UNREAD_DRAFT_TITLE = "(title not shown: the draft body was not read)"
+
+
+def scrub_private_drafts(lists, bodies):
+    """Replace the title of every project draft (no issue number) in
+    `lists` (board lists of {number, item_id, title}) whose body in
+    `bodies` (item ID -> {title, body}) has the private-security-draft
+    marker (PRIVATE_TITLE), or was not read (UNREAD_DRAFT_TITLE), in place;
+    the records in `bodies` get the same title. Returns the item IDs of the
+    private drafts."""
+    private = set()
+    for items in lists:
+        for item in items or []:
+            if item.get("number") is not None or not item.get("item_id"):
+                continue
+            iid = item["item_id"]
+            rec = (bodies or {}).get(iid)
+            if rec is None:
+                item["title"] = UNREAD_DRAFT_TITLE
+            elif PRIVATE_SECURITY_MARKER_RE.search(rec.get("body") or ""):
+                item["title"] = PRIVATE_TITLE
+                rec["title"] = PRIVATE_TITLE
+                private.add(iid)
+    return private
+
+
+def private_review_ready(dispatch_script=None):
+    """True when agent-dispatch.sh reviews keyed slice pull requests (the
+    reviewer side of a private run). The same check as po-act.sh
+    _private_review_ready: until then a private item is not started."""
+    path = dispatch_script or os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                           "agent-dispatch.sh")
+    try:
+        with open(path, encoding="utf-8", errors="replace") as fh:
+            return any(line.rstrip("\n") == "# cfgms-capability: keyed-slice-review" for line in fh)
+    except OSError:
+        return False
+
+
+def private_start_list(pipeline_state, private_ids, review_ready):
+    """`private_items`: one entry for each private item on the board
+    (scrub_private_drafts), by item ID only, never a title:
+    {item_id, status, action, reason[, command]}. A Ready one gets action
+    `start` with `po-act.sh dispatch --private <item_id>` when the reviewer
+    side is there, else hold `private_review_not_ready`; one at another
+    status is hold `not_ready`. The start command checks everything again
+    (EPIC-DESIGN.md §9a); the owner limit and the dependencies are checked
+    there and in the run's PREPARE."""
+    out = []
+    for key, status in (("drafts", "Draft"), ("ready", "Ready"), ("fix_cycle", "Fix"),
+                        ("in_progress", "In Progress"), ("failed", "Failed"),
+                        ("blocked", "Blocked")):
+        for item in (pipeline_state or {}).get(key) or []:
+            iid = item.get("item_id")
+            if item.get("number") is not None or iid not in private_ids:
+                continue
+            e = {"item_id": iid, "status": status, "action": "hold"}
+            if status != "Ready":
+                e["reason"] = "not_ready"
+            elif not review_ready:
+                e["reason"] = "private_review_not_ready"
+            else:
+                e.update(action="start", reason="ready",
+                         command=f"po-act.sh dispatch --private {iid}")
+            out.append(e)
+    return sorted(out, key=lambda e: e["item_id"])
+
+
 def split_adr_publish_items(items, bodies, status):
     """(keep, held) for the board items `items` ({number, item_id, title})
     at `status`. `bodies` maps an issue number, or the item ID of a private
@@ -1772,9 +1844,14 @@ def fsm_run_view(runs, lease_rows=None, host=None):
         if r.get("item_id"):
             view["item_ids"].add(r["item_id"])
         if r.get("status") == "crashed":
-            holder, expired = leases.get(r.get("lease_key") or "", (None, True))
-            if holder is not None and not expired and holder != host:
-                action, reason = "hold", f"lease {r.get('lease_key')} held by {holder}"
+            held_by = None
+            for key in lease_names(r.get("lease_key") or ""):
+                holder, expired = leases.get(key, (None, True))
+                if holder is not None and not expired and holder != host:
+                    held_by = (key, holder)
+                    break
+            if held_by:
+                action, reason = "hold", f"lease {held_by[0]} held by {held_by[1]}"
             else:
                 action = "resume"
                 reason = (f"FSM run crashed in {r.get('state')}; run "
@@ -1793,11 +1870,57 @@ def fsm_run_view(runs, lease_rows=None, host=None):
     return view
 
 
+def _workkey():
+    path = Path(__file__).resolve().parent / "fsm" / "workkey.py"
+    spec = importlib.util.spec_from_file_location("workkey", str(path))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+_OLD_ITEM_LEASE_RE = re.compile(r"(story|draft)-(PVTI_[A-Za-z0-9_-]+)")
+
+
+def lease_names(key):
+    """The names one lease of a run can have: `key`, and for a key of the
+    old form (`story-<ITEM_ID>`, `draft-<ITEM_ID>`, made before item leases
+    were hashed) also its hashed name, which `po-act.sh dispatch resume`
+    takes for it."""
+    names = [key] if key else []
+    m = _OLD_ITEM_LEASE_RE.fullmatch(key or "")
+    if m:
+        try:
+            names.append(_workkey().item_lease_key(m.group(1), m.group(2)))
+        except Exception:
+            pass
+    return names
+
+
+class ItemLeaseSet(set):
+    """The suffixes of live `story-` lease keys. `item_id in` it is true for
+    a lease of either form: `story-x<hash>` (fsm/workkey.py item_lease_key:
+    the form every start makes now, since a lease is a public ref and no
+    item ID may be in it) and the old `story-<ITEM_ID>`, made before that and
+    still live until it ends."""
+
+    def __contains__(self, item_id):
+        if set.__contains__(self, item_id):
+            return True
+        if isinstance(item_id, str) and item_id.startswith("PVTI_"):
+            try:
+                return set.__contains__(self, _workkey().item_lease_suffix(item_id))
+            except Exception:
+                return False
+        return False
+
+
 def live_story_lease_item_ids(rows=False):
-    """Item IDs holding a live (unexpired) story lease, from `lease-list`.
+    """The live (unexpired) story leases, from `lease-list`, as an
+    ItemLeaseSet: `item_id in` the result is true when the item holds one.
 
     One call returns every lease as TSV: ``key<TAB>holder<TAB>exp<TAB>expired``.
-    Story leases are keyed ``story-<ITEM_ID>``; other kinds (``pr-<N>``, ``sweep``)
+    Story leases are keyed ``story-x<hash of the item ID>`` (the old form,
+    ``story-<ITEM_ID>``, is still read); other kinds (``pr-<N>``, ``sweep``)
     are ignored here.
 
     A lease is the cross-host interlock, so this is the only signal that
@@ -1807,7 +1930,7 @@ def live_story_lease_item_ids(rows=False):
     should not silently hide genuinely dead dispatches.
     """
     rows = _lease_list_rows() if rows is False else rows
-    live = set()
+    live = ItemLeaseSet()
     for key, _holder, expired in rows or []:
         if expired or not key.startswith("story-"):
             continue
@@ -4170,7 +4293,8 @@ def compute_stalled_dispatches(in_progress_issues, containers, pr_summaries,
     fsm_item_ids = set(fsm_item_ids or ())
     epic_nums = set(epic_nums or ())
     closed_nums = set(closed_nums or ())
-    leased_item_ids = set(leased_item_ids or ())
+    leased_item_ids = (leased_item_ids if isinstance(leased_item_ids, ItemLeaseSet)
+                       else set(leased_item_ids or ()))
     running_story_nums = set()
     for name in containers or []:
         tail = name.removeprefix("cfg-agent-")
@@ -4584,7 +4708,7 @@ def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, 
                 "number": num,
                 "item_id": item_id,
                 "action": "hold",
-                "reason": ("private_security_draft: the draft body has the private-security-draft marker; it is never converted to a public issue, so never a story dispatch (the founder releases it)"
+                "reason": ("private_security_draft: the draft body has the private-security-draft marker; it is never converted to a public issue, so never a story dispatch (a private run starts it: see private_items, po-act.sh dispatch --private)"
                            if num is None and s.get("owner_draft_hold") == "private_security_draft" else
                            "private draft goes to an owner (the owner-flow marker: see owner_start_recommendations: po-act.sh dispatch --draft), never a story dispatch"
                            if num is None else
@@ -6749,7 +6873,11 @@ def main():
             degraded_reasons.append(f"graphql issues batch (Draft items) failed: {e}")
 
     draft_bodies = {}
-    all_draft_items = ready_draft_items + in_progress_draft_items + draft_status_pure
+    # The pure drafts at Fix, Failed and Blocked too: a private item's title
+    # is shown nowhere (scrub_private_drafts), so its body is read.
+    other_pure = [itm for itm in fix_issues + failed_issues + blocked_issues
+                  if itm.get("number") is None and itm.get("item_id")]
+    all_draft_items = ready_draft_items + in_progress_draft_items + draft_status_pure + other_pure
     if all_draft_items:
         with ThreadPoolExecutor(max_workers=5) as ex:
             futures = {ex.submit(_fetch_draft_body, itm): itm for itm in all_draft_items}
@@ -6763,6 +6891,12 @@ def main():
                         degraded_reasons.append(f"get-item {itm['item_id']} failed for draft body")
                 except Exception as e:
                     degraded_reasons.append(f"draft body fetch failed for {itm.get('item_id')}: {e}")
+
+    private_ids = scrub_private_drafts(
+        [draft_issues, ready_issues, fix_issues, in_progress_issues, failed_issues, blocked_issues],
+        draft_bodies)
+    out["private_items"] = private_start_list(out["pipeline_state"], private_ids,
+                                              private_review_ready())
 
     # ADR publish issues never reach the Draft drain: held out of
     # pipeline_state.drafts (and listed in adr_publish_held with the Ready ones,
@@ -6785,7 +6919,15 @@ def main():
             ready_parsed.append(parsed)
     for item in ready_draft_items:
         iid = item["item_id"]
-        if iid in draft_bodies:
+        if iid in private_ids:
+            # A private item: nothing of its body is parsed into the output
+            # (private_items lists it by item ID).
+            parsed = parse_story({"number": None, "title": PRIVATE_TITLE, "body": "",
+                                  "state": "OPEN", "labels": []})
+            parsed["item_id"] = iid
+            parsed["owner_draft_hold"] = "private_security_draft"
+            ready_parsed.append(parsed)
+        elif iid in draft_bodies:
             parsed = parse_story(draft_bodies[iid])
             parsed["item_id"] = iid
             # A private draft that an owner builds (draft_owner_candidates).
@@ -6802,7 +6944,12 @@ def main():
             in_progress_parsed.append(parsed)
     for item in in_progress_draft_items:
         iid = item["item_id"]
-        if iid in draft_bodies:
+        if iid in private_ids:
+            parsed = parse_story({"number": None, "title": PRIVATE_TITLE, "body": "",
+                                  "state": "OPEN", "labels": []})
+            parsed["item_id"] = iid
+            in_progress_parsed.append(parsed)
+        elif iid in draft_bodies:
             parsed = parse_story(draft_bodies[iid])
             parsed["item_id"] = iid
             in_progress_parsed.append(parsed)

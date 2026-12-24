@@ -16,6 +16,7 @@ via the environment of that one call only.
 
 import json
 import os
+import re
 import subprocess
 import threading
 import time
@@ -216,6 +217,21 @@ def rollup_state(rollup, gate=None):
     return "FAILURE" if failed else "PENDING" if pending or partial else "SUCCESS"
 
 
+class PublicTextRefused(Exception):
+    """A GitHub call the supervisor refuses before gh runs, for what it
+    would make public: the private-security-draft marker in a text, or a
+    number of the private key range (fsm/workkey.py) as an issue or pull
+    request. Not a RuntimeError on purpose: the epic driver reads a
+    RuntimeError of a GitHub step as a network failure and tries again for
+    hours; this is never tried again (the slice gets `public_text_refused`).
+    The message never holds the refused text."""
+
+
+#: `issues/<N>`, `pulls/<N>`, `pull/<N>`, `statuses/<N>`... in an API path, or
+#: a bare number: where an argument names an issue or a pull request.
+_GH_NUMBER_ARG_RE = re.compile(r"#?([0-9]+)|.*/(?:issues|pulls|pull)/([0-9]+)(?:/.*)?")
+
+
 class GhCLI:
     """GitHub access through `gh`, authenticated by the supervisor's token."""
 
@@ -247,7 +263,7 @@ class GhCLI:
             pm = importlib.util.module_from_spec(spec)
             spec.loader.exec_module(pm)
         except Exception:
-            raise RuntimeError("gh call refused: the private-security-draft check could not load")
+            raise PublicTextRefused("gh call refused: the private-security-draft check could not load")
         texts = [str(a) for a in args]
         args = list(args)
         for i, a in enumerate(args):
@@ -261,14 +277,46 @@ class GhCLI:
                     with open(path, "rb") as f:
                         texts.append(f.read().decode("utf-8", errors="replace"))
                 except OSError:
-                    raise RuntimeError("gh call refused: a body file could not be checked for "
-                                       "the private-security-draft marker")
+                    raise PublicTextRefused("gh call refused: a body file could not be checked for "
+                                            "the private-security-draft marker")
         for t in texts:
             if pm.PRIVATE_SECURITY_MARKER_RE.search(t):
-                raise RuntimeError("gh call refused: the text has the private-security-draft "
-                                   "marker, so it must not become public")
+                raise PublicTextRefused("gh call refused: the text has the private-security-draft "
+                                        "marker, so it must not become public")
+
+    @staticmethod
+    def private_marker_in(texts):
+        """True when one of `texts` holds the private-security-draft marker
+        (the check of _refuse_private_text, for a caller that checks its
+        texts before it pushes). Raises PublicTextRefused when the check
+        cannot load (fail closed)."""
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "private_marker", TOOLING_ROOT / "scripts" / "lib" / "private-marker.py")
+            pm = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pm)
+        except Exception:
+            raise PublicTextRefused("the private-security-draft check could not load")
+        return any(pm.PRIVATE_SECURITY_MARKER_RE.search(str(t or "")) for t in texts)
+
+    @staticmethod
+    def _refuse_private_number(args):
+        """No issue or pull request number of the private key range in a gh
+        call (fsm/workkey.py): such a number is a private run's internal
+        key, never a GitHub object."""
+        import workkey
+        for a in args:
+            m = _GH_NUMBER_ARG_RE.fullmatch(str(a))
+            if not m:
+                continue
+            n = m.group(1) or m.group(2)
+            if n and workkey.is_private_number(int(n)):
+                raise PublicTextRefused("gh call refused: a number of the private key range "
+                                        "is not an issue or a pull request")
 
     def _gh(self, args, timeout=120, check=True):
+        self._refuse_private_number(args)
         self._refuse_private_text(args)
         env = scrubbed_env({"GH_TOKEN": self.token(), "GH_PROMPT_DISABLED": "1",
                             "GH_NO_UPDATE_NOTIFIER": "1"})

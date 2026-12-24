@@ -21,12 +21,27 @@ refuses both). The private flag of a run is `private: true` with a valid
 `public_token` in run.json, and N in the range: the two must agree
 (check_params), or the run stops.
 
-The registry that maps T to the item lives on the private project board (a
-later change); this module holds only the rules of the keys.
+The registry that maps T to the item is the `WorkKey` text field of the
+item on the private project board (`project-queue.sh get-work-key`,
+`set-work-key`, `list-work-keys`; `po-act.sh dispatch --private`).
+
+Lease keys. A lease is a ref in the public repository
+(`refs/cfgms-lease/<key>`), so no lease key may hold an item ID or a number
+of the private range (lease_key_refused; pipeline-helper.sh lease-acquire
+has the same rule in bash). A start that is keyed by a project item uses
+item_lease_key: the prefix and a hash of the item ID. A private run's lease
+is `w-<T>`.
+
+  python3 workkey.py new-token
+  python3 workkey.py number-of <T>
+  python3 workkey.py item-lease <prefix> <ITEM_ID>
 """
 
+import base64
+import hashlib
 import re
 import secrets
+import sys
 
 PRIVATE_BASE = 900000000
 PRIVATE_SPAN = 99999999
@@ -87,6 +102,46 @@ def public_run_id(run_id, token):
     return f"w-{token}-{m.group(2)}"
 
 
+#: An item ID, in any case.
+_ITEM_ID_RE = re.compile(r"pvti_", re.I)
+#: A run of exactly nine digits (not part of a longer run).
+_NINE_DIGITS_RE = re.compile(r"(?<![0-9])[0-9]{9}(?![0-9])")
+_LEASE_PREFIX_RE = re.compile(r"[a-z][a-z0-9]{0,15}")
+
+
+def has_private_number(text):
+    """True when `text` holds a run of nine digits in the private range."""
+    return any(is_private_number(int(m.group(0))) for m in _NINE_DIGITS_RE.finditer(str(text)))
+
+
+def lease_key_refused(key):
+    """Why a lease key must not be made ("item_id", "private_number"), or
+    None. The same rule as pipeline-helper.sh lease-acquire."""
+    if _ITEM_ID_RE.search(str(key)):
+        return "item_id"
+    if has_private_number(key):
+        return "private_number"
+    return None
+
+
+def item_lease_suffix(item_id):
+    """`x` and 16 base32 characters of the SHA-256 of the item ID: names the
+    item in a lease key without the ID. Only digits 2-7 occur, so it never
+    holds a number of the private range."""
+    if not isinstance(item_id, str) or not item_id.startswith("PVTI_"):
+        raise WorkKeyError("not a project item id")
+    digest = hashlib.sha256(item_id.encode("utf-8")).digest()
+    return "x" + base64.b32encode(digest).decode("ascii").lower()[:16]
+
+
+def item_lease_key(prefix, item_id):
+    """The lease key of a start keyed by a project item: `<prefix>-x<hash>`
+    (for example `story-x...`, `draft-x...`)."""
+    if not isinstance(prefix, str) or not _LEASE_PREFIX_RE.fullmatch(prefix):
+        raise WorkKeyError("not a lease prefix")
+    return f"{prefix}-{item_lease_suffix(item_id)}"
+
+
 def check_params(params):
     """(private, token) of an epic run's parameters.
 
@@ -113,3 +168,25 @@ def check_params(params):
     if number_of(token) != epic:
         raise WorkKeyError("public token does not give the epic number")
     return True, token
+
+
+def main(argv):
+    try:
+        if len(argv) == 2 and argv[1] == "new-token":
+            print(new_token())
+        elif len(argv) == 3 and argv[1] == "number-of":
+            print(number_of(argv[2]))
+        elif len(argv) == 4 and argv[1] == "item-lease":
+            print(item_lease_key(argv[2], argv[3]))
+        else:
+            print("usage: workkey.py new-token | number-of <T> | item-lease <prefix> <ITEM_ID>",
+                  file=sys.stderr)
+            return 2
+    except WorkKeyError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

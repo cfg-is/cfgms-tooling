@@ -234,6 +234,33 @@ out="$(run lease-status pr-9002)"
 check_contains "unexpired pr lease still HELD" "$out" "HELD:pr-9002"
 run lease-release pr-9002 >/dev/null
 
+# 11. a lease is a public ref: no item ID and no number of the private range
+# in its key (lib/private-range.sh). Refused before any gh call.
+before="$(ls "$GH_STATE/commits" | wc -l)"
+for k in story-PVTI_lADOabc draft-pvti_x1 w-913856925 epic-913856925 pr-913856925-x \
+         epic-999999998 "story-PVTI_ab/c"; do
+  rc=0; out="$(run lease-acquire "$k" 60)" || rc=$?
+  check_rc "lease-acquire ${k} refused" "$rc" "3"
+  check_contains "lease-acquire ${k} says why" "$out" "ACQUIRE_REFUSED:"
+done
+check_contains "refused keys made no lease commit" "$(ls "$GH_STATE/commits" | wc -l)" "$before"
+# not in the range, or not a standalone 9-digit run: still a key
+for k in epic-899999999 epic-999999999 w-k7m2q7xa story-xjzrwv6aqfn5gg2jo epic-9138569250 sha-1234567890abc; do
+  rc=0; out="$(run lease-acquire "$k" 60)" || rc=$?
+  check_rc "lease-acquire ${k} taken" "$rc" "0"
+  run lease-release "$k" >/dev/null
+done
+# a lease of the old form, made before the rule, still ends normally
+sha="$(printf 'old' | sha1sum | cut -c1-40)"
+printf 'cfgms-lease key=story-PVTI_old holder=test-host acquired=1 exp=9999999999' > "$GH_STATE/commits/$sha"
+echo "$sha" > "$GH_STATE/refs/refs_cfgms-lease_story-PVTI_old"
+check_contains "old-form lease: status still read" "$(run lease-status story-PVTI_old)" "HELD:story-PVTI_old:test-host"
+rc=0; out="$(run lease-renew story-PVTI_old 600)" || rc=$?
+check_rc "old-form lease: its holder renews it" "$rc" "0"
+check_contains "old-form lease: RENEWED" "$out" "RENEWED:story-PVTI_old"
+check_contains "old-form lease: release still works" "$(run lease-release story-PVTI_old)" "RELEASED:story-PVTI_old"
+check_contains "old-form lease: free after release" "$(run lease-status story-PVTI_old)" "FREE:story-PVTI_old"
+
 echo ""
 if [[ "$fail" -eq 0 ]]; then
   printf 'lease.test.sh: PASS (%d checks)\n' "$ran"; exit 0

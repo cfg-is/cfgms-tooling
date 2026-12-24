@@ -31,6 +31,7 @@ import owner as O  # noqa: E402,F401
 import snapshot  # noqa: E402
 import supervisor  # noqa: E402
 import workflow_pins  # noqa: E402
+import workkey  # noqa: E402
 
 #: The refusal of a new workflow file: no unlock lets a run add one.
 NEW_WORKFLOW = workflow_pins.violation_reason(["a new CI file"])
@@ -86,6 +87,33 @@ def _added(path):
 
 
 class TestEpicRun(EpicRunCase):
+    def test_a_marked_subject_is_refused_before_the_branch_is_pushed(self):
+        # The private-security-draft marker in a text for GitHub: refused at
+        # PUBLISH before the push, not by GhCLI after it (where it would be
+        # read as a network failure and tried again).
+        mark = "<!-- private-security-draft -->"
+        self.f.plan({"owner": [
+            [write("src/m.go", "package src\n\nfunc M() int { return 1 }\n"),
+             submit(1, subject="src: add M " + mark, claim="Adds M.\n")],
+            # woken by the refusal: a new round with a plain subject
+            [write("src/m.go", "package src\n\nfunc M() int { return 2 }\n"),
+             submit(1, subject="src: add M", claim="Adds M.\n")],
+            [DONE],
+        ]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        refused = [r for r in self.recs("slice_transition")
+                   if r["slice"] == 1 and r.get("reason") == "public_text_refused"]
+        self.assertEqual([(r["frm"], r["info"]) for r in refused], [("PUBLISH", {"kinds": ["marker"]})])
+        self.assertEqual(refused[0]["ctx"]["published"], False)
+        self.assertNotIn(mark, pr["body"])
+        self.assertEqual(pr["title"], "src: add M (Issue #900)")   # the round that opened it
+        for r in self.f.records("gh"):
+            self.assertNotIn(mark, json.dumps(r))
+
     def test_one_slice_from_submit_to_merge_then_report(self):
         self.f.plan({"owner": [
             [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
@@ -965,7 +993,7 @@ class TestRefusals(EpicCase):
         self.launch_with_lease({"FSM_FAKE_STORY_LEASE": "held"})
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
-        self.assert_story_in_flight(out, f"story-{ITEM} lease")
+        self.assert_story_in_flight(out, f"{workkey.item_lease_key('story', ITEM)} lease")
 
     def test_a_story_lease_that_cannot_be_read_defers_the_owner(self):
         self.launch_with_lease({"FSM_FAKE_STORY_LEASE": "error"})

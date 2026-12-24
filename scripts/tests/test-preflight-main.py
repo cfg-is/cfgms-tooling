@@ -126,6 +126,12 @@ else:
 PY
 '''
 
+def _patched(mod, attrs):
+    for k, v in attrs.items():
+        setattr(mod, k, v)
+    return mod
+
+
 OWNER = [("PREPARE", "gates_ok", "OWNER")]
 SHA = "a" * 40
 RED = {"state": "FAILURE", "contexts": {"nodes": [
@@ -384,6 +390,52 @@ class PreflightMain(unittest.TestCase):
         # the board still holds three drafts: the preflight converted nothing
         self.assertEqual([i["issue_num"] for i in json.loads(self.board_file.read_text())
                           if i["item_id"].startswith("PVTI_draft")], [None, None, None])
+
+    def test_a_private_item_is_listed_by_item_id_only(self):
+        """A private item (the private-security-draft marker): no title or
+        body anywhere in the output or the summary; `private_items` lists it
+        by item ID, with `po-act.sh dispatch --private` when it is Ready and
+        the reviewer side is there."""
+        def draft(iid, status, body, title):
+            return {"item_id": iid, "issue_num": None, "title": title, "status": status,
+                    "body": body, "fields": {}}
+        deps = "\n## Dependencies\nNone\n## Files In Scope\n- `scripts/x.sh`\n"
+        mark = "<!-- private-security-draft -->\nBODY-SECRET-z3"
+        self.board += [draft("PVTI_privAA01", "Ready", mark + deps, "TITLE-SECRET-a"),
+                       draft("PVTI_privBB01", "In Progress", mark + deps, "TITLE-SECRET-b"),
+                       draft("PVTI_privCC01", "Blocked", mark + deps, "TITLE-SECRET-c"),
+                       draft("PVTI_privDD01", "Draft", mark + deps, "TITLE-SECRET-d"),
+                       draft("PVTI_plainEE01", "Ready", deps, "plain draft title")]
+        import contextlib
+        import io
+        for ready in (False, True):
+            with self.subTest(review_ready=ready):
+                buf = io.StringIO()
+                pf_patch = {"private_review_ready": lambda *a, **k: ready}
+                orig = _load_preflight
+                globals()["_load_preflight"] = lambda: _patched(orig(), pf_patch)
+                try:
+                    with contextlib.redirect_stdout(buf), contextlib.redirect_stderr(buf):
+                        out = self.run_main()
+                finally:
+                    globals()["_load_preflight"] = orig
+                text = json.dumps(out) + buf.getvalue()
+                self.assertNotIn("TITLE-SECRET", text)
+                self.assertNotIn("BODY-SECRET", text)
+                self.assertIn("plain draft title", text)
+                want_ready = ({"action": "start", "reason": "ready",
+                               "command": "po-act.sh dispatch --private PVTI_privAA01"} if ready else
+                              {"action": "hold", "reason": "private_review_not_ready"})
+                self.assertEqual(out["private_items"], [
+                    dict(item_id="PVTI_privAA01", status="Ready", **want_ready),
+                    {"item_id": "PVTI_privBB01", "status": "In Progress", "action": "hold",
+                     "reason": "not_ready"},
+                    {"item_id": "PVTI_privCC01", "status": "Blocked", "action": "hold",
+                     "reason": "not_ready"},
+                    {"item_id": "PVTI_privDD01", "status": "Draft", "action": "hold",
+                     "reason": "not_ready"}])
+                disp = {r["item_id"]: r for r in out["dispatch_recommendations"] if r["number"] is None}
+                self.assertEqual(disp["PVTI_privAA01"]["action"], "hold")
 
     def test_an_owner_start_waits_for_an_open_dependency_as_a_story_does(self):
         """Issue 44 lists 50 under Dependencies while 50 is still open (an
