@@ -1531,10 +1531,9 @@ _pr_story_num() {
 #   that cannot be read is not a slice here; every caller has its own
 #   fail-closed read of the PR.
 _pr_is_slice() {
-  local branch resolved
+  local branch
   branch=$(gh pr view "$1" --repo "$REPO" --json headRefName --jq .headRefName 2>/dev/null) || return 1
-  resolved=$(resolve_pr_story_or_item "$branch" "")
-  [[ "$resolved" == SLICE:* || "$resolved" == KEYED:* ]]
+  [[ "$(resolve_pr_story_or_item "$branch" "")" == SLICE:* ]]
 }
 
 # _keyed_slice_branch <branch>: lib/keyed-branch.sh (sourced by agent-dispatch.sh).

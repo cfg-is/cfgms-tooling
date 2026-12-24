@@ -68,6 +68,8 @@ case "$*" in
   "pr view"*"--json author"*) [[ "${GH_AUTHOR:-}" == unreadable ]] && exit 1
                               [[ "${GH_AUTHOR:-}" == empty ]] && { echo; exit 0; }
                               printf '%s\n' "${GH_AUTHOR:-jrdnr}" ;;
+  # _pr_head_gate (po-act.sh): the head commit and the head branch in one read
+  "pr view"*"--json headRefOid,headRefName"*) [[ "$GH_BRANCH" == unreadable ]] && exit 1; printf '%s\t%s\n' "$GH_HEAD" "$GH_BRANCH" ;;
   "pr view"*"--jq .headRefName"*) [[ "$GH_BRANCH" == unreadable ]] && exit 1; printf '%s\n' "$GH_BRANCH" ;;
   "pr view"*"-q .id"*)            printf 'PR_node\n' ;;
   # GH_HEAD_MOVED: the head after the ADR rule's file read (a push in between)
