@@ -568,7 +568,9 @@ class TestDeltaReview(unittest.TestCase):
 
     def test_other_text_in_lock_files_and_long_names_elsewhere_still_hit(self):
         self.assertTrue(self.hits("web/package-lock.json", ['  "description": "blocks the attacker",']))
-        self.assertTrue(self.hits("go.sum", ["github.com/vendor-a/exploit v1.0.0 h1:AAAA="]))
+        # a package name is no text the owner wrote (TestDependencyLines);
+        # the run's number in a lock line still counts
+        self.assertTrue(self.hits("go.sum", ["github.com/vendor-a/m v1.0.0-912345678 h1:AAAA="]))
         # a long camelCase name in another file is not a hash
         self.assertTrue(self.hits("pkg/a.go", ["// theAttackerPayloadBuilderForTenantScopeCheckXss"]))
         self.assertTrue(self.hits("pkg/data.json", ['{"k": "sha512-AbXssQ"}']))
@@ -621,7 +623,7 @@ class TestDeltaReview(unittest.TestCase):
     def test_an_exception_phrase_of_the_item_is_off_in_its_run(self):
         body = "<!-- private-security-draft -->\nA memory leak lets a caller read the cache.\n"
         g = PG.Guard(PG.Guard.build("PVTI_abcDEF123", 912345678, "Cache entries stay", body))
-        self.assertEqual(g.off, frozenset({"memory leak"}))
+        self.assertEqual(g.off, frozenset({"memory leak", "memory leaks"}))
         self.assertTrue(g.check_prose("x", "fix the memory leak"))
         self.assertEqual(self.g.check_prose("x", "fix the memory leak"), [])
         self.assertEqual(g.check_prose("x", "dependency injection of the store"), [])
@@ -815,6 +817,126 @@ class TestPublicNames(unittest.TestCase):
         b = self.seed("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n")
         self.r.write("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n// bypass\n")
         self.assertIn(("deny_word", "bypass"), self.hits(b, self.r.commit()))
+
+
+class TestRoundThree(unittest.TestCase):
+    """The third review of #245: whole-file block state, dependency lines,
+    singular and plural exceptions."""
+
+    def setUp(self):
+        self.g, _ = guard()
+        self.r = GitRepo()
+        self.addCleanup(self.r.cleanup)
+
+    def run_git(self, *args):
+        return self.r.git(*args, check=False)
+
+    def seed(self, path, content):
+        self.r.write(path, content)
+        return self.r.commit()
+
+    def found(self, b, t, base=None):
+        base = base or PG.BaseFiles(self.run_git, b, t)
+        return sorted({(h.kind, h.term) for h in
+                       self.g.check_diff(self.r.diff(b, t), base=base)})
+
+    # 1. a changed line inside a block that opened before the hunk
+    def test_a_changed_line_inside_an_existing_block_is_prose(self):
+        body = "".join(f"line {i}: plain\n" for i in range(30))
+        cases = {
+            "pkg/a_test.go": ("package a\n\nconst f = `\n" + body + "`\n", "line 15: plain"),
+            "pkg/b.go": ("package a\n\n/*\n" + body + "*/\n", "line 15: plain"),
+            "web/c.ts": ("const t = `\n" + body + "`;\n", "line 15: plain"),
+            "scripts/d.sh": ("#!/bin/sh\ncat <<'EOF'\n" + body + "EOF\n", "line 15: plain"),
+            "scripts/e.py": ('X = """\n' + body + '"""\n', "line 15: plain"),
+        }
+        for path, (old, line) in cases.items():
+            with self.subTest(path=path):
+                b = self.seed(path, old)
+                self.r.write(path, old.replace(line, "line 15: the attacker reads it"))
+                t = self.r.commit()
+                diff = self.r.diff(b, t)
+                self.assertNotIn("+cat", diff)          # the hunk shows no block sign
+                self.assertIn(("deny_word", "attacker"), self.found(b, t))
+
+    def test_code_outside_a_block_stays_code(self):
+        # after a closed block, and before the first block of the file
+        for old in ("package a\n\nconst f = `\nplain\n`\n\nvar a = 1\n",
+                    "package a\n\nvar a = 1\nconst f = `\nplain\n`\n"):
+            with self.subTest(old=old):
+                b = self.seed("pkg/a.go", old)
+                self.r.write("pkg/a.go", old.replace("var a = 1", "var attackerCount = 1"))
+                self.assertEqual(self.found(b, self.r.commit()), [])
+
+    def test_a_new_file_that_cannot_be_read_is_all_prose(self):
+        old = "package a\n\nvar a = 1\n"
+        b = self.seed("pkg/a.go", old)
+        self.r.write("pkg/a.go", old.replace("var a = 1", "var attackerCount = 1"))
+        t = self.r.commit()
+        self.assertEqual(self.found(b, t), [])
+
+        class NoNew(PG.BaseFiles):
+            def new_text(self, path):
+                return None
+        self.assertIn(("deny_word", "attacker"),
+                      self.found(b, t, base=NoNew(self.run_git, b, t)))
+
+    # 2. dependency lines
+    def test_a_dependency_bump_is_no_hit(self):
+        lock = ('{\n  "packages": {\n    "node_modules/node-forge": {\n      "version": "1.3.1",\n'
+                '      "resolved": "https://registry.npmjs.org/node-forge/-/node-forge-1.3.1.tgz",\n'
+                '      "integrity": "sha512-AAAA"\n    }\n  }\n}\n')
+        cases = {
+            "web/package-lock.json": (lock, lock.replace("1.3.1", "1.3.2").replace("AAAA", "BBBB")),
+            "web/package.json": ('{\n  "dependencies": {\n    "node-forge": "^1.3.1"\n  }\n}\n',
+                                 '{\n  "dependencies": {\n    "node-forge": "^1.3.2"\n  }\n}\n'),
+            "go.mod": ("module example.com/m\n\nrequire github.com/vendor-a/forge v1.2.3 // indirect\n",
+                       "module example.com/m\n\nrequire github.com/vendor-a/forge v1.2.4 // indirect\n"),
+            "go.sum": ("github.com/vendor-a/forge v1.2.3 h1:AAAA=\n",
+                       "github.com/vendor-a/forge v1.2.4 h1:BBBB=\n"),
+            "web/yarn.lock": ('node-forge@^1.3.1:\n  version "1.3.1"\n'
+                              '  resolved "https://registry.yarnpkg.com/node-forge/-/node-forge-1.3.1.tgz#ab"\n',
+                              'node-forge@^1.3.2:\n  version "1.3.2"\n'
+                              '  resolved "https://registry.yarnpkg.com/node-forge/-/node-forge-1.3.2.tgz#cd"\n'),
+            "web/pnpm-lock.yaml": ("packages:\n  /node-forge@1.3.1:\n    resolution: {integrity: sha512-AA}\n",
+                                   "packages:\n  /node-forge@1.3.2:\n    resolution: {integrity: sha512-BB}\n"),
+        }
+        for path, (old, new) in cases.items():
+            with self.subTest(path=path):
+                b = self.seed(path, old)
+                self.r.write(path, new)
+                t = self.r.commit()
+                self.assertEqual(self.found(b, t), [])
+                # without the dependency rule the same diff hits
+                self.assertIn(("deny_word", "forge"),
+                              sorted({(h.kind, h.term) for h in self.g.check_diff(
+                                  self.r.diff(b, t).replace(path, "docs/x.txt"))}))
+
+    def test_other_text_of_dependency_files_still_hits(self):
+        for path, line in [
+                ("web/package.json", '  "description": "a tool for the attacker",'),
+                ("web/package.json", '  "scripts": {"x": "echo exploit"},'),
+                ("go.mod", "require github.com/vendor-a/forge v1.2.4 // the attacker fix"),
+                ("web/yarn.lock", "# the attacker reads this"),
+                ("web/package-lock.json", '  "name": "app", "description": "attacker"')]:
+            with self.subTest(line=line):
+                self.assertTrue(self.g.check_diff(probe_diff(path, [line])))
+        # the item's title in a package name: the full line counts
+        self.assertIn("title_copy", {h.kind for h in self.g.check_diff(
+            probe_diff("web/package.json", ['    "revocation-entries-vanish-when": "^1.0.0",']))})
+        # the item's own term and number in a dependency line: the full line counts
+        self.assertIn("item_term", {h.kind for h in self.g.check_diff(
+            probe_diff("go.mod", ["require github.com/vendor-a/replay-window v1.0.0"]))})
+
+    # 3. singular and plural
+    def test_singular_and_plural_of_an_exception_go_off_together(self):
+        for body in ("A memory leak in the cache.", "Repeated memory leaks in the cache."):
+            with self.subTest(body=body):
+                g = PG.Guard(PG.Guard.build(ITEM, 912345678, "Cache entries stay",
+                                            "<!-- private-security-draft -->\n" + body + "\n"))
+                self.assertTrue(g.check_prose("x", "Fix a memory leak"))
+                self.assertTrue(g.check_prose("x", "Fix two memory leaks"))
+                self.assertEqual(g.check_prose("x", "stop a goroutine leak"), [])
 
 
 class TestDiffHiddenText(unittest.TestCase):

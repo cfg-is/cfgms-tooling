@@ -320,6 +320,26 @@ class TestPrivatePublishCheck(PrivateCase):
         self.assertNotIn("public_text_refused", self.slice_reasons())
         self.assert_nothing_private_is_public()
 
+    def test_the_same_tree_is_checked_again_after_the_guard_is_repaired(self):
+        # the guard file goes away while the slice is validated: the publish
+        # check cannot run (guard_unavailable, the round has a snapshot)
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
+             submit(1, subject="src: say hello", claim="Adds Hello().\n")],
+            # a person repaired the file; the same tree, the same words:
+            # a new round, not "no change"
+            [{"op": "guard", "guard": "restore"},
+             submit(1, subject="src: say hello", claim="Adds Hello().\n")],
+            [DONE],
+        ], "validate_hooks": {"0": [{"guard": "remove"}]}})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.assertIn("guard_unavailable", self.slice_reasons())
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assert_nothing_private_is_public()
+
     def test_a_binary_file_is_checked_and_published(self):
         png = "89504e470d0a1a0a0000000d4948445200000001000000010806000000"
         self.f.plan({"owner": [
