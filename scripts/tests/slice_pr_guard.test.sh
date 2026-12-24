@@ -176,6 +176,27 @@ for other in "$STORY" feature/epic-6380-slice-1-agent feature/epic-6380-slice- x
   check "resolve-conflict: '$other' is not treated as a slice" "$out" "slice_pr_owner_repairs" not
 done
 
+# A keyed slice (feature/slice-<T>-<n>, a slice of a private run) is a slice in
+# every rule here.
+KEYED="feature/slice-k7m2q5xa-2"
+printf '\n== the pipeline never repairs a keyed slice ==\n'
+run "$KEYED" "$POACT" dispatch-fix 7
+check "dispatch-fix refuses a keyed slice" "$out" "DISPATCH_FIX_REFUSED:7:slice_pr_owner_repairs"
+check "dispatch-fix on a keyed slice exits 3" "$rc" "3"
+run "$KEYED" "$POACT" resolve-conflict 7
+check "resolve-conflict refuses a keyed slice" "$out" "RESOLVE_CONFLICT_REFUSED:7:slice_pr_owner_repairs"
+run "$KEYED" "$REBASE" 7
+check "rebase-pr.sh refuses a keyed slice" "$out" "REBASE_REFUSED:7:slice_pr_owner_repairs"
+check "rebase-pr.sh on a keyed slice exits 3" "$rc" "3"
+for other in feature/slice-K7m2q5xa-2 feature/slice-k7m2q5x0-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent xfeature/slice-k7m2q5xa-2; do
+  run "$other" "$POACT" dispatch-fix 7
+  check "dispatch-fix: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
+  run "$other" "$POACT" resolve-conflict 7
+  check "resolve-conflict: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
+  run "$other" "$REBASE" 7
+  check "rebase-pr.sh: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
+done
+
 printf '\n== enqueue: a story pull request (the path the slice checks compare with) ==\n'
 run "$STORY" "$POACT" enqueue 7 12
 check "story: enqueued" "$out" "ENQUEUED:7"
@@ -534,6 +555,41 @@ for st in SQUASH none; do
   check "no-story not queued (state $st): not reported as enqueued" "$out" "ENQUEUED:7" not
 done
 GH_STATE=queued
+
+printf '\n== enqueue: a keyed slice (a slice of a private run) ==\n'
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+check "keyed slice: enqueued, with no story argument and no Fixes line" "$out" "ENQUEUED:7"
+check "keyed slice: it is not a no-story PR (no class read, no records needed)" "$out" "no_story_pr" not
+check "keyed slice: the body is not edited (no closing reference)" "$calls" "pr edit" not
+check "keyed slice: no PATCHED_FIXES" "$out" "PATCHED_FIXES" not
+check "keyed slice: the merge is bound to the reviewed head" "$calls" "pr merge 7 --repo cfg-is/cfgms --squash --match-head-commit ${HEAD_A}"
+run "$KEYED" "$POACT" enqueue 7 6380 --head "$HEAD_A"
+check "keyed slice: a story argument is dropped, and said so" "$out" "ENQUEUE_NOTE:7:slice_pr_story_argument_ignored"
+check "keyed slice with a story argument: the body is not edited" "$calls" "pr edit" not
+run "$KEYED" "$POACT" enqueue 7
+check "keyed slice without --head is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_needs_reviewed_head"
+check "keyed slice without --head: nothing is merged" "$calls" "pr merge" not
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_B"
+check "keyed slice whose head moved after the review is refused" "$out" "ENQUEUE_REFUSED:7:head_moved_since_review"
+check "keyed slice whose head moved: nothing is merged" "$calls" "pr merge" not
+GH_CLOSES=1
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+check "keyed slice that closes an issue is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_closes_an_issue"
+GH_CLOSES=unreadable
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+check "keyed slice whose closing references cannot be read is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_closes_an_issue"
+GH_CLOSES=0
+for st in SQUASH none; do
+  GH_STATE="$st"
+  run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+  check "keyed slice not queued after the merge call (state $st) is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_not_queued"
+  check "keyed slice not queued (state $st): auto-merge is disarmed" "$calls" "pr merge 7 --repo cfg-is/cfgms --disable-auto"
+done
+GH_STATE=queued
+# a near miss is not a keyed slice: with no story it is a no-story PR (and a docs
+# file there is class auto), never a slice
+run feature/slice-K7m2q5xa-2 "$POACT" enqueue 7 --head "$HEAD_A"
+check "near-miss keyed branch: handled as a no-story PR, not as a slice" "$out" "ENQUEUE_NOTE" not
 
 printf '\n== class dependency: only a Dependabot PR that passes the gate, one clean run ==\n'
 # The gate (dependabot_gate.py) reads every GitHub answer from its fixture

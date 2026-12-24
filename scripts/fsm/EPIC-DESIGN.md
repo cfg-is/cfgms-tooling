@@ -1827,9 +1827,66 @@ refuses when `CFGMS_AUTONOMOUS` is set: the supervisor runs on the host,
 started by `po-act.sh` from the orc session, where it is not set (only
 agent and validator containers set it).
 
-**Not built.** The review of keyed slice pull requests in
-`agent-dispatch.sh` (until then the start refuses), and `/orc` reading
-`private_items`.
+**The review of a keyed slice (`agent-dispatch.sh review-pr`).** The
+resolver (`resolve_pr_story_or_item`) reads the branch
+`feature/slice-<T>-<n>` as `KEYED:<T>:<n>`: `<T>` is eight characters of
+`a-z2-7`, `<n>` a number from 1 with no leading zero, and nothing before or
+after. A near miss is not keyed. A keyed slice is a slice in every rule
+(no story, no board field, the owner repairs it; `dispatch-fix`,
+`resolve-conflict` and `rebase-pr.sh` refuse it; `po-act.sh enqueue` needs
+`--head`, drops a story argument and refuses a closing reference). `review-pr`
+finds the item by its key: `project-queue.sh list-work-keys`, then
+`private_review.py resolve <T>` (exactly one item holds the key), then
+`project-queue.sh get-item` and `private_review.py check` (the private marker
+on a body, no issue). It also needs the guard data of the item's run on this
+host (`private_review.py guard-file <T> <ITEM_ID>`: the newest
+`public-guard.json` of a run of this host whose `run.json` has this token and
+item). Each failure refuses with a code and no other text, and never falls
+back to the plain slice prompt: `work_keys_unreadable`, `work_key_unknown`,
+`work_key_collision`, `private_item_unreadable`, `not_a_private_item`,
+`private_guard_unavailable`. The output of the host names no item, key
+or text of the item. A hold of the adversarial review stays on the host: a
+keyed slice gets no hold comment.
+
+The private review prompt names the item by ID only for the reviewer's own
+`get-item` read. The container gets, for this review only: its outbox at
+`/review-verdict` (read-write), and the guard data at
+`/review-deny/public-guard.json` (read-only) with
+`CFGMS_PUBLIC_GUARD_FILE` set to that path. The reviewer writes, in this
+order: `/review-verdict/private-findings.md` (every finding in full, and
+where each public text tells what the item is about), then
+`/review-verdict/verdict.json` (`pr`, `head`, `verdict`, `findings`: the
+count of findings that can hurt; a PASS has 0), then one public comment
+through `pipeline-helper.sh comment <PR> <file>`. The comment is plain: it
+quotes no criterion and names no weakness; a finding that cannot be said
+plainly is only counted ("N more findings were given to the owner.").
+`pipeline-helper.sh comment` and `comment-inline` read the target: a pull
+request whose head branch is keyed passes the text through
+`lib/public-text-check.py`, which loads the guard data (the variable, else
+the newest run of this host with the token) and runs
+`publicguard.Guard.check_texts`, the check of the publish path. A hit
+prints `PUBLIC_TEXT_REFUSED:<kinds>`, and a guard that cannot run (no data,
+data that does not load, a target or a text that cannot be read, a target
+that is no plain number) prints `PUBLIC_TEXT_GUARD_UNAVAILABLE`; both refuse
+and post nothing. Other targets post as before. A reviewer that holds the
+token can still post with a raw `gh` call: the prompt forbids it, and the
+host cannot stop it.
+
+`review_record.py collect` copies `private-findings.md` from the outbox to
+`<base>/private/<run_id>.md` before it removes the outbox: no link followed,
+at most 256 KiB, valid UTF-8 with no NUL. The folder is made `0700`, no
+container mounts it, and `collect` refuses (the run stays pending, nothing is
+lost) when it is a link, not this user's, or open to group or others. A file
+that fails a rule is dropped; the counted verdict stands. The copy is never
+replaced. Until the supervisor delivers it (not built), orc copies the file to
+the owner's memory folder and wakes the owner with `po-act.sh wake`.
+
+**Not built.** The supervisor's delivery of the findings file to the owner,
+and the enqueue backstop (a counted PASS record with no findings for the
+head); the audit of a private item on the item itself; the prompts of the
+owner, the reviewer, orc and the judge in cfgms; `lock-sweep` and the
+preflight do not yet take a keyed slice pull request (no lock, no `internal`
+label, no review record); and `/orc` reading `private_items`.
 
 ## 10. What is built, what is not
 

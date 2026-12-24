@@ -36,6 +36,21 @@ seed_trusted_sources() {
   : > "$1/.claude/pipeline.yaml"
 }
 
+# make_guard_run <runs dir> <token> <item id> [<run name>]: the run folder of a
+# private run on this host, with its run.json and public-text guard data (the
+# invented item below). Used by the keyed-slice review tests.
+make_guard_run() {
+  local runs="$1" token="$2" item="$3" name="${4:-run-a}"
+  mkdir -p "$runs/$name"
+  printf '{"public_token": "%s", "item_id": "%s", "private": true}\n' "$token" "$item" > "$runs/$name/run.json"
+  (cd "$SCRIPT_DIR/../fsm" && python3 -c '
+import sys, workkey, publicguard
+d = publicguard.Guard.build(sys.argv[2], workkey.number_of(sys.argv[3]),
+    "Rotate the widget signing keys every night",
+    "Goal: the widget service rotates its signing keys on a schedule and never reuses an old key.\n")
+publicguard.Guard.write(sys.argv[1], d)' "$runs/$name" "$item" "$token") || { echo "cannot build guard data"; exit 1; }
+}
+
 assert_resolves() {
   local description="$1"
   local branch="$2"
@@ -86,6 +101,62 @@ assert_resolves "slice number 0 is not a slice" \
   "REFUSED:no_story_link"
 
 # Item-branch with no auto-close keyword in body (typical Path A PR).
+# A slice of a private run (fsm/workkey.py): the branch is feature/slice-<T>-<n>,
+# <T> eight characters of a-z and 2-7. The branch decides; a closing reference
+# in the body must not make it a story.
+assert_resolves "keyed slice branch" \
+  "feature/slice-k7m2q5xa-1" \
+  "the claim" \
+  "KEYED:k7m2q5xa:1"
+assert_resolves "keyed slice branch with Fixes #<n> in the body stays a keyed slice" \
+  "feature/slice-k7m2q5xa-12" \
+  $'the claim\n\nFixes #6380' \
+  "KEYED:k7m2q5xa:12"
+assert_resolves "keyed slice: the token has no 0, 1, 8 or 9" \
+  "feature/slice-k7m2q5x0-1" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: an upper case token is not a token" \
+  "feature/slice-K7m2q5xa-1" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: a 7 character token is not a token" \
+  "feature/slice-k7m2q5x-1" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: a 9 character token is not a token" \
+  "feature/slice-k7m2q5xaa-1" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: slice number 0 is not a slice" \
+  "feature/slice-k7m2q5xa-0" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: a leading zero in the slice number" \
+  "feature/slice-k7m2q5xa-01" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: no slice number" \
+  "feature/slice-k7m2q5xa" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: a suffix" \
+  "feature/slice-k7m2q5xa-1-agent" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: a prefix" \
+  "x/feature/slice-k7m2q5xa-1" \
+  "no link" \
+  "REFUSED:no_story_link"
+assert_resolves "keyed slice: a near miss with a body keyword falls to the body, not to a slice" \
+  "feature/slice-K7m2q5xa-1" \
+  "Fixes #77" \
+  "STORY:77"
+assert_resolves "a public slice is not keyed" \
+  "feature/epic-6380-slice-1" \
+  "the claim" \
+  "SLICE:6380:1"
+
 assert_resolves "item-branch with no body keyword" \
   "feature/item-BX5ezzgt5rcg-agent" \
   "Just a story body — no Fixes/Closes/Resolves anywhere." \
@@ -355,6 +426,12 @@ assert_has_hint "adr_files_unknown" "adr_files_unknown"
 assert_has_hint "adr_change_needs_no_story_approval" "adr_change_needs_no_story_approval"
 assert_has_hint "adr_change_not_approval_class" "adr_change_not_approval_class"
 assert_has_hint "adr_branch_malformed" "adr_branch_malformed"
+assert_has_hint "work_key_unknown" "work_key_unknown"
+assert_has_hint "work_keys_unreadable" "work_keys_unreadable"
+assert_has_hint "work_key_collision" "work_key_collision"
+assert_has_hint "private_item_unreadable" "private_item_unreadable"
+assert_has_hint "not_a_private_item" "not_a_private_item"
+assert_has_hint "private_guard_unavailable" "private_guard_unavailable"
 err_hint=$("$DISPATCH" _test-review-refusal-hint "adversarial_review_error")
 ran=$((ran + 1))
 if [[ "$err_hint" != *"retries on the next review-pr"* && "$err_hint" == *"--release"* && "$err_hint" == *"MAX_ATTEMPTS"* ]]; then
@@ -658,6 +735,8 @@ cat > "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" <<'STUB'
 case "$1" in
   add-issue)    echo '{"item_id":"PVTI_adv_test","linked_issue":4242}' ;;
   item-for-issue) echo 'PVTI_adv_epic' ;;
+  list-work-keys) echo "${ADV_KEYS:-[]}" ;;
+  get-item)     if [[ -n "${ADV_ITEM:-}" ]]; then echo "$ADV_ITEM"; else echo '{}'; fi ;;
   update-field) echo "$*" >> "$ADV_CALLS" ; echo '{"updated": true}' ;;
   *)            echo '[]' ;;
 esac
@@ -750,6 +829,33 @@ assert_adv "slice hold → the gate got the epic item" 'grep -q "adversarial-rev
 assert_adv "slice hold → no board field written" '! grep -q "update-field" "$ADV_ROOT/calls-slicehold.log"'
 assert_adv "slice hold → one detail-free PR comment" 'grep -q "helper comment-inline 4242 Held for a security review" "$ADV_ROOT/calls-slicehold.log"'
 
+# A keyed slice (a slice of a private run): the item is found by its key. A hold
+# refuses the review, writes no board field, and posts NO comment: the comment
+# would say "security" on the pull request of a private run.
+ADV_KEYED_BRANCH=feature/slice-k7m2q5xa-2
+ADV_KEYED_ITEM=PVTI_advkeyed0001
+make_guard_run "$ADV_ROOT/fsm-runs" k7m2q5xa "$ADV_KEYED_ITEM"
+printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"the claim","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN","comments":[]}' \
+  "$ADV_KEYED_BRANCH" "$ADV_SLICE_HEAD" > "$ADV_ROOT/meta.json"
+rm -f "$ADV_ROOT/home/.cache/cfgms-adversarial-hold/notified-pr-4242"
+export ADV_KEYS="[{\"item_id\":\"${ADV_KEYED_ITEM}\",\"work_key\":\"k7m2q5xa\"}]"
+export ADV_ITEM='{"body":"<!-- private-security-draft -->\nAn invented goal.","issue_num":null,"status":"In Progress"}'
+export CFGMS_FSM_RUNS_DIR="$ADV_ROOT/fsm-runs"
+out=$(run_adv_review keyedhold "ADVERSARIAL_REVIEW:hold:2")
+assert_adv "keyed slice hold → refused adversarial_review_hold" '[[ "$out" == *"REVIEW_REFUSED:4242:adversarial_review_hold"* ]]'
+assert_adv "keyed slice hold → the gate got the item found by the key" 'grep -q "adversarial-review 4242 --item ${ADV_KEYED_ITEM} --check" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → no board field written" '! grep -q "update-field" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → NO pull request comment" '! grep -q "comment" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → no lease taken" '! grep -q "lease-acquire" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → no marker file made for a comment" '[[ ! -e "$ADV_ROOT/home/.cache/cfgms-adversarial-hold/notified-pr-4242" ]]'
+assert_adv "keyed slice hold → the refusal line names no item" '[[ "$out" != *PVTI_* && "$out" != *invented* ]]'
+out=$(run_adv_review keyedpass "ADVERSARIAL_REVIEW:not_applicable")
+assert_adv "keyed slice, no hold → goes on to the lease" 'grep -q "lease-acquire pr-4242" "$ADV_ROOT/calls-keyedpass.log"'
+unset ADV_KEYS ADV_ITEM CFGMS_FSM_RUNS_DIR
+# the same story-style fixture comes back for the next tests
+rm -f "$ADV_ROOT/home/.cache/cfgms-adversarial-hold/notified-pr-4242"
+slice_meta '[]'
+
 # A slice whose head commit is already reviewed is refused; --force reviews
 # it again. (The story rule, by times, would say "reviewable": this payload
 # has no commits.)
@@ -829,6 +935,7 @@ git -C "$PR_ROOT/origin" branch feature/story-4242-agent
 # "Fixes #4242" and the item-branch prompt is never generated.
 git -C "$PR_ROOT/origin" branch feature/item-promptitem01-agent
 git -C "$PR_ROOT/origin" branch feature/epic-77-slice-2
+git -C "$PR_ROOT/origin" branch feature/slice-k7m2q5xa-2
 git clone -q "$PR_ROOT/origin" "$PR_ROOT/repo"
 seed_trusted_sources "$PR_ROOT/repo"
 cat > "$PR_ROOT/repo/.claude/tooling/scripts/project-queue.sh" <<'STUB'
@@ -839,6 +946,12 @@ case "$1" in
   item-for-issue) [[ "$2" == 77 && -z "${NO_EPIC_ITEM:-}" ]] || exit 3
                   echo PVTI_epicitem77 ;;
   list-by-status) echo '[{"item_id":"PVTI_promptitem01"}]' ;;
+  list-work-keys) echo "list-work-keys" >> "$PR_ROOT/keyed-calls.txt"
+                  [[ "${KEYED_LIST_FAIL:-}" == 1 ]] && exit 1
+                  echo "${KEYED_LIST:-[]}" ;;
+  get-item)       echo "get-item $2" >> "$PR_ROOT/keyed-calls.txt"
+                  [[ "${KEYED_ITEM_FAIL:-}" == 1 ]] && exit 1
+                  if [[ -n "${KEYED_ITEM:-}" ]]; then echo "$KEYED_ITEM"; else echo '{}'; fi ;;
   update-field)   echo '{"updated": true}' ;;
   *)              echo '[]' ;;
 esac
@@ -984,11 +1097,85 @@ assert_adv "slice prompt has no workspace-relative tooling command" '[[ -s "$PR_
 assert_adv "slice prompt gives the marker line" 'grep -qF "<!-- cfgms-acceptance-review -->" "$PR_ROOT/prompt.md"'
 assert_adv "slice prompt gives the FAIL heading the supervisor reads" 'grep -qF "## Acceptance Review — FAIL" "$PR_ROOT/prompt.md"'
 assert_adv "slice container is labelled story=0" 'grep -qx "story=0" "$PR_ROOT/docker-args.txt"'
+# A public slice gets no verdict folder, no deny data and no guard variable: those are only for a private review.
+assert_adv "public slice: no /review-verdict mount, no deny data, no guard variable" '! grep -qE "review-verdict|review-deny|CFGMS_PUBLIC_GUARD_FILE" "$PR_ROOT/docker-args.txt" && grep -qE "^review_run=r[0-9TZ-]+[0-9a-f]{16}\$" "$PR_ROOT/docker-args.txt"'
+assert_adv "public slice: the plain slice prompt names the epic" 'grep -qF "ONE SLICE of epic #77" "$PR_ROOT/prompt.md" && ! grep -qF "pipeline-helper.sh comment" "$PR_ROOT/prompt.md"'
 
 # An epic that is not on the project: refused, nothing launched.
 NO_EPIC_ITEM=1 run_prompt_launch feature/epic-77-slice-2 slice-noitem
 assert_adv "slice of an epic with no project item is refused" 'grep -q "REVIEW_REFUSED:4242:no_project_item_for_epic_77" "$PR_ROOT/launch-slice-noitem.out"'
 assert_adv "slice of an epic with no project item starts no container" '[[ -s "$PR_ROOT/launch-slice-noitem.out" && ! -e "$PR_ROOT/docker-args.txt" ]]'
+
+
+echo
+echo "--- review-pr: a slice of a private run (keyed slice) ---"
+
+# The branch is feature/slice-<T>-<n>. The item is found by its WorkKey, read
+# with project-queue.sh get-item, and must carry the private marker. The
+# fixtures are invented. The body holds "Fixes #4242" (run_prompt_launch): the
+# keyed branch must win.
+KEYED_ITEM_ID=PVTI_keyedinv0001
+KEYED_RUNS="$PR_ROOT/fsm-runs"
+make_guard_run "$KEYED_RUNS" k7m2q5xa "$KEYED_ITEM_ID"
+KEYED_LIST_OK="[{\"item_id\":\"${KEYED_ITEM_ID}\",\"work_key\":\"k7m2q5xa\"},{\"item_id\":\"PVTI_otheritem01\",\"work_key\":\"abcdefgh\"}]"
+KEYED_ITEM_OK='{"title":"Invented title for the test","body":"<!-- private-security-draft -->\nAn invented goal sentence.","issue_num":null,"status":"In Progress"}'
+# keyed_launch <label>: KL, KI, KR, KLF, KIF override the list, the item, the
+# runs folder and the two failures of the project-queue.sh stub.
+keyed_launch() {
+  rm -f "$PR_ROOT/keyed-calls.txt"
+  KEYED_LIST="${KL-$KEYED_LIST_OK}" KEYED_ITEM="${KI-$KEYED_ITEM_OK}" CFGMS_FSM_RUNS_DIR="${KR-$KEYED_RUNS}" \
+    KEYED_LIST_FAIL="${KLF:-}" KEYED_ITEM_FAIL="${KIF:-}" run_prompt_launch feature/slice-k7m2q5xa-2 "$1"
+}
+keyed_refused() {  # keyed_refused <label> <reason>
+  assert_adv "keyed ($1): refused $2, no container, no prompt, no item in the output" \
+    "grep -qF 'REVIEW_REFUSED:4242:$2' '$PR_ROOT/launch-$1.out' && [[ ! -e '$PR_ROOT/docker-args.txt' && ! -e '$PR_ROOT/prompt.md' ]] && ! grep -qE 'PVTI_|invented|Invented' '$PR_ROOT/launch-$1.out'"
+}
+
+keyed_launch keyed
+KEYED_HEAD=$(git -C "$PR_ROOT/origin" rev-parse feature/slice-k7m2q5xa-2)
+assert_adv "keyed: dispatched, with a recorded run" 'grep -q "^REVIEW_DISPATCHED:4242:0:" "$PR_ROOT/launch-keyed.out" && grep -qE "^REVIEW_RUN:4242:r[0-9]{8}T[0-9]{6}Z-4242-[0-9a-f]{16}:${KEYED_HEAD}\$" "$PR_ROOT/launch-keyed.out"'
+assert_adv "keyed: the output names no item, no title, no text of the item" '! grep -qE "PVTI_|invented|Invented|k7m2q5xa" "$PR_ROOT/launch-keyed.out"'
+assert_adv "keyed: the item was found by the key, then read" 'grep -qx "list-work-keys" "$PR_ROOT/keyed-calls.txt" && grep -qx "get-item ${KEYED_ITEM_ID}" "$PR_ROOT/keyed-calls.txt"'
+assert_adv "keyed: the prompt names the slice and the item, not an epic" 'grep -qF "pr:4242 slice:2 private --project-item ${KEYED_ITEM_ID}" "$PR_ROOT/prompt.md" && ! grep -qE "epic:|ONE SLICE of epic|#77|#4242" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt holds no text of the item" '[[ -s "$PR_ROOT/prompt.md" ]] && ! grep -qE "invented|Invented" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt reads the item from the trusted path" 'grep -qF "/opt/cfgms-trusted/.claude/tooling/scripts/project-queue.sh get-item ${KEYED_ITEM_ID}" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt asks for the two private files and the verdict file" 'grep -qF "/review-verdict/private-findings.md" "$PR_ROOT/prompt.md" && grep -qF "/review-verdict/verdict.json" "$PR_ROOT/prompt.md" && grep -qF "\"head\": \"${KEYED_HEAD}\"" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the one public comment goes through the helper, with the trusted path" 'grep -qF "/opt/cfgms-trusted/.claude/tooling/scripts/pipeline-helper.sh comment 4242 /tmp/review-comment.md" "$PR_ROOT/prompt.md" && grep -qF "Never post to GitHub with" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt enqueues the reviewed head with no story argument" 'grep -qF "po-act.sh enqueue 4242 --head ${KEYED_HEAD}\`" "$PR_ROOT/prompt.md" && ! grep -qE "po-act\.sh enqueue 4242 [0-9]" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: no board field, no assignee, no workspace-relative tooling" '[[ -s "$PR_ROOT/prompt.md" ]] && ! grep -qF "update-field" "$PR_ROOT/prompt.md" && ! grep -qF "add-assignee" "$PR_ROOT/prompt.md" && ! grep -qF "./.claude/tooling/scripts/" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the marker line and the verdict heading the supervisor reads" 'grep -qF "<!-- cfgms-acceptance-review -->" "$PR_ROOT/prompt.md" && grep -qF "## Acceptance Review — FAIL" "$PR_ROOT/prompt.md" && grep -qx "    Reviewed head: ${KEYED_HEAD}" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the run's outbox is mounted at /review-verdict, and only the outbox" 'grep -qE "^.+/outbox/r[0-9TZ-]+[0-9a-f]{16}:/review-verdict\$" "$PR_ROOT/docker-args.txt" && ! grep -qE "/(runs|pending|private)(:|/|\$)" "$PR_ROOT/docker-args.txt" && grep -qE "^review_run=r[0-9TZ-]+[0-9a-f]{16}\$" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the deny data is mounted read-only, and the guard file is named" 'grep -qxF "${KEYED_RUNS}/run-a/public-guard.json:/review-deny/public-guard.json:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_PUBLIC_GUARD_FILE=/review-deny/public-guard.json" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the container name and the labels hold no key, item or number" '! grep -E "^(--name|--label|cfg-agent-|pr=|story=|mode=|cfg-agent=)" "$PR_ROOT/docker-args.txt" | grep -qE "k7m2q5xa|PVTI_|900[0-9]{6}"'
+assert_adv "keyed: container is labelled story=0" 'grep -qx "story=0" "$PR_ROOT/docker-args.txt"'
+
+# Refused: nothing is launched, and the plain slice prompt is never used.
+KL='[]' keyed_launch k-unknown
+keyed_refused k-unknown work_key_unknown
+assert_adv "keyed: an unknown key reads no item" '! grep -q "get-item" "$PR_ROOT/keyed-calls.txt"'
+KL='[{"item_id":"PVTI_zz000001","work_key":"zzzzzzzz"}]' keyed_launch k-other
+keyed_refused k-other work_key_unknown
+KLF=1 keyed_launch k-listfail
+keyed_refused k-listfail work_keys_unreadable
+KL='not json' keyed_launch k-listbad
+keyed_refused k-listbad work_keys_unreadable
+KL="[{\"item_id\":\"PVTI_zz000001\",\"work_key\":\"k7m2q5xa\"},{\"item_id\":\"PVTI_zz000002\",\"work_key\":\"k7m2q5xa\"}]" keyed_launch k-collide
+keyed_refused k-collide work_key_collision
+KIF=1 keyed_launch k-itemfail
+keyed_refused k-itemfail private_item_unreadable
+KI='' keyed_launch k-itemempty
+keyed_refused k-itemempty private_item_unreadable
+KI='not json' keyed_launch k-itembad
+keyed_refused k-itembad private_item_unreadable
+KI='{"title":"t","body":"A plain body with no marker.","issue_num":null}' keyed_launch k-nomarker
+keyed_refused k-nomarker not_a_private_item
+KI='{"title":"t","body":"<!-- private-security-draft -->\nx","issue_num":5}' keyed_launch k-hasissue
+keyed_refused k-hasissue not_a_private_item
+KR="$PR_ROOT/no-runs" keyed_launch k-noguard
+keyed_refused k-noguard private_guard_unavailable
+make_guard_run "$PR_ROOT/fsm-runs-other" k7m2q5xa PVTI_someotheritem
+KR="$PR_ROOT/fsm-runs-other" keyed_launch k-otherguard
+keyed_refused k-otherguard private_guard_unavailable
 
 echo
 echo "--- review-pr: the host capacity lock (Issue #140) ---"

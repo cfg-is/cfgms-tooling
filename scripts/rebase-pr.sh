@@ -87,7 +87,9 @@ fi
 # and accepts no other commit on it: after a push from here it would see
 # `branch_moved`, close the pull request, and the owner would have to deliver
 # the work again. The owner catches up with the base branch itself.
-if [[ "$branch" =~ ^feature/epic-[1-9][0-9]*-slice-[1-9][0-9]*$ ]]; then
+# A keyed slice (feature/slice-<T>-<n>, a slice of a private run) is the same.
+if [[ "$branch" =~ ^feature/epic-[1-9][0-9]*-slice-[1-9][0-9]*$ \
+      || "$branch" =~ ^feature/slice-[abcdefghijklmnopqrstuvwxyz234567]{8}-[1-9][0-9]*$ ]]; then
   echo "REBASE_REFUSED:${pr}:slice_pr_owner_repairs"
   exit 3
 fi

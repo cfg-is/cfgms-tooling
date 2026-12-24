@@ -37,6 +37,24 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
                                 its verdict is the review comment, and the
                                 record only says which body the run saw.
 
+  <base>/private/<run_id>.md    the PRIVATE findings of a review of a keyed
+                                slice (a slice of a private run): the file
+                                `private-findings.md` that the reviewer wrote
+                                in its outbox, copied by `collect` before the
+                                outbox is removed. The folder is made 0700,
+                                is never mounted into a container, and is read
+                                only by this user: the copy refuses (the run
+                                stays pending) when the folder is a link, not
+                                this user's, or open to group or others. The
+                                file is read without following a link, at most
+                                PRIVATE_MAX bytes, valid UTF-8 with no NUL; one
+                                that is not is dropped (the counted verdict
+                                still stands) and nothing is copied. A copy
+                                is never replaced. Its name is the run id; the
+                                counted record of the same run id says which PR
+                                and head it is for. Nothing in a log or a
+                                counted record holds its text.
+
 `collect` turns each pending run whose container is gone (docker shows no
 running container with label review_run=<run_id>; with no container at all,
 only after a grace time, so a run that is still being launched is not closed)
@@ -115,6 +133,9 @@ REPO = "cfg-is/cfgms"
 RECORD_MAX = 4096
 VERDICT_MAX = 65536
 VERDICT_FILE = "verdict.json"
+PRIVATE_FILE = "private-findings.md"
+PRIVATE_DIR = "private"
+PRIVATE_MAX = 262144
 GRACE_SECONDS = 300
 LOCK_FILE = ".collect.lock"
 RUN_ID_RE = re.compile(r"^r[0-9]{8}T[0-9]{6}Z-[1-9][0-9]{0,9}-[0-9a-f]{16}$")
@@ -254,6 +275,66 @@ def _publish_once(folder, name, obj):
         return True
     finally:
         _remove(tmp)
+
+
+def _publish_bytes_once(folder, name, data):
+    """Write data to folder/name, mode 600, only when folder/name does not
+    exist yet (never replaced). Returns False when it is already there."""
+    tmp = os.path.join(folder, ".%s.%s.tmp" % (name, secrets.token_hex(4)))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        try:
+            os.link(tmp, os.path.join(folder, name))
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        _remove(tmp)
+
+
+def _private_dir(base):
+    """<base>/private, made 0700 when absent; raises Untrusted unless it is a
+    directory (not a link) of this user that no group or other can read,
+    write or enter."""
+    path = os.path.join(base, PRIVATE_DIR)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise Untrusted("%s: %s" % (path, e.strerror))
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise Untrusted("%s: %s" % (path, e.strerror))
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != _uid() or st.st_mode & 0o077:
+        raise Untrusted(path)
+    return path
+
+
+def _copy_private_findings(base, box, run_id):
+    """Copy the reviewer's private-findings.md from the run's outbox to
+    <base>/private/<run_id>.md. Nothing is copied when the reviewer wrote no
+    such file, or when it is not a regular file (no link followed), is over
+    PRIVATE_MAX bytes, is not valid UTF-8, or has a NUL. Raises Untrusted when
+    there is a file to copy and the private folder cannot be trusted: the
+    caller then leaves the run pending, so nothing is lost."""
+    src = os.path.join(box, PRIVATE_FILE)
+    if not os.path.lexists(src):
+        return False
+    dest_dir = _private_dir(base)
+    data = _read_bounded(src, PRIVATE_MAX, False)
+    if data is None:
+        return False
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return False
+    if b"\0" in data:
+        return False
+    return _publish_bytes_once(dest_dir, run_id + ".md", data)
 
 
 def _stamp(ts):
@@ -417,6 +498,7 @@ def _collect_locked(base):
             verdict, findings = _verdict_of(box, rec["pr"], rec["head"])
         else:
             verdict, findings = "NONE", None
+        _copy_private_findings(base, box, run_id)
         counted = {"repo": REPO, "pr": rec["pr"], "head": rec["head"], "run_id": run_id,
                    "verdict": verdict, "findings": findings, "collected_at": _stamp(_now())}
         if _body_of(rec):

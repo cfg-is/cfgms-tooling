@@ -1531,9 +1531,10 @@ _pr_story_num() {
 #   that cannot be read is not a slice here; every caller has its own
 #   fail-closed read of the PR.
 _pr_is_slice() {
-  local branch
+  local branch resolved
   branch=$(gh pr view "$1" --repo "$REPO" --json headRefName --jq .headRefName 2>/dev/null) || return 1
-  [[ "$(resolve_pr_story_or_item "$branch" "")" == SLICE:* ]]
+  resolved=$(resolve_pr_story_or_item "$branch" "")
+  [[ "$resolved" == SLICE:* || "$resolved" == KEYED:* ]]
 }
 
 # _item_for_issue <issue>  — the project item of an issue (project-queue.sh
@@ -2751,7 +2752,10 @@ except Exception: print('')" 2>/dev/null || echo "")
       echo "ENQUEUE_REFUSED:${pr}:no_story_pr_needs_reviewed_head (enqueue <PR> --head <sha>)"
       exit 3
     fi
-    if [[ "$(resolve_pr_story_or_item "$enqueue_branch" "")" == SLICE:* ]]; then
+    # KEYED:<T>:<n> (feature/slice-<T>-<n>, a slice of a private run) is a
+    # slice in every rule here: no story argument, no closing reference.
+    enqueue_resolved=$(resolve_pr_story_or_item "$enqueue_branch" "")
+    if [[ "$enqueue_resolved" == SLICE:* || "$enqueue_resolved" == KEYED:* ]]; then
       enqueue_is_slice=true
       if [ -n "$story" ]; then
         echo "ENQUEUE_NOTE:${pr}:slice_pr_story_argument_ignored"

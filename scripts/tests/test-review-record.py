@@ -649,6 +649,138 @@ class BodyChangedFailsClosed(Base):
             os.chmod(self.base, 0o700)
 
 
+class PrivateFindings(Base):
+    """The private findings of a review of a keyed slice: `collect` copies the
+    reviewer's private-findings.md to <base>/private/<run_id>.md (no link
+    followed, size cap, valid UTF-8; the folder is 0700 and never mounted)."""
+
+    TEXT = "Finding 1: a plain note for the owner.\nFinding 2: another one é中.\n"
+
+    def with_findings(self, data, verdict="PASS", findings=0, pr=7, head=HEAD_A):
+        run_id, box = self.run_review(pr, head, {"pr": pr, "head": head, "verdict": verdict, "findings": findings})
+        if data is not None:
+            with open(os.path.join(box, rr.PRIVATE_FILE), "wb") as fh:
+                fh.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return run_id, box
+
+    def copy_path(self, run_id):
+        return os.path.join(self.base, rr.PRIVATE_DIR, run_id + ".md")
+
+    def test_a_findings_file_is_copied_private_and_the_outbox_is_cleared(self):
+        run_id, box = self.with_findings(self.TEXT, "FAIL", 2)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        dest = self.copy_path(run_id)
+        with open(dest, "rb") as fh:
+            self.assertEqual(fh.read(), self.TEXT.encode("utf-8"))
+        self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.base, rr.PRIVATE_DIR)).st_mode), 0o700)
+        self.assertFalse(os.path.lexists(box))
+        # the counted record holds the verdict, never the text
+        self.assertEqual(self.record(run_id)["verdict"], "FAIL")
+        with open(os.path.join(self.base, "runs", run_id + ".json")) as fh:
+            self.assertNotIn("Finding", fh.read())
+
+    def test_no_findings_file_makes_no_private_folder(self):
+        run_id, _ = self.with_findings(None)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(os.path.join(self.base, rr.PRIVATE_DIR)))
+
+    def test_a_link_is_not_followed(self):
+        secret = os.path.join(self.tmp.name, "secret.txt")
+        with open(secret, "w") as fh:
+            fh.write("outside text\n")
+        run_id, box = self.with_findings(None)
+        os.symlink(secret, os.path.join(box, rr.PRIVATE_FILE))
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(self.copy_path(run_id)))
+        # the verdict is still counted
+        self.assertEqual(self.record(run_id)["verdict"], "PASS")
+
+    def test_a_file_over_the_cap_is_not_copied(self):
+        run_id, _ = self.with_findings(b"a" * (rr.PRIVATE_MAX + 1))
+        at_cap, _ = self.with_findings(b"b" * rr.PRIVATE_MAX, pr=8)
+        self.later()
+        self.assertEqual(rr.collect(), 2)
+        self.assertFalse(os.path.lexists(self.copy_path(run_id)))
+        self.assertTrue(os.path.isfile(self.copy_path(at_cap)))
+
+    def test_bad_utf8_and_nul_are_not_copied(self):
+        bad, _ = self.with_findings(b"ok text \xff\xfe broken\n")
+        nul, _ = self.with_findings("ok text\0more\n", pr=8)
+        self.later()
+        self.assertEqual(rr.collect(), 2)
+        self.assertFalse(os.path.lexists(self.copy_path(bad)))
+        self.assertFalse(os.path.lexists(self.copy_path(nul)))
+
+    def test_a_directory_in_place_of_the_file_is_not_copied(self):
+        run_id, box = self.with_findings(None)
+        os.mkdir(os.path.join(box, rr.PRIVATE_FILE))
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(self.copy_path(run_id)))
+
+    def test_an_open_private_folder_refuses_and_the_run_stays_pending(self):
+        run_id, box = self.with_findings(self.TEXT)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        self.later()
+        with self.assertRaises(rr.Untrusted):
+            rr.collect()
+        # nothing was lost: the run is still pending and its outbox is there
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "pending", run_id + ".json")))
+        self.assertTrue(os.path.isfile(os.path.join(box, rr.PRIVATE_FILE)))
+        self.assertFalse(os.path.lexists(os.path.join(self.base, "runs", run_id + ".json")))
+        self.assertEqual(os.listdir(os.path.join(self.base, rr.PRIVATE_DIR)), [])
+        # a folder that others can only read is refused too (not readable by other users)
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o750)
+        with self.assertRaises(rr.Untrusted):
+            rr.collect()
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o700)
+        self.assertEqual(rr.collect(), 1)
+        self.assertTrue(os.path.isfile(self.copy_path(run_id)))
+
+    def test_a_private_folder_that_is_a_link_refuses(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        os.mkdir(elsewhere, 0o700)
+        os.symlink(elsewhere, os.path.join(self.base, rr.PRIVATE_DIR))
+        self.later()
+        with self.assertRaises(rr.Untrusted):
+            rr.collect()
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_a_copy_is_never_replaced(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o700)
+        with open(self.copy_path(run_id), "w") as fh:
+            fh.write("first copy\n")
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        with open(self.copy_path(run_id)) as fh:
+            self.assertEqual(fh.read(), "first copy\n")
+
+    def test_the_findings_are_kept_when_the_reviewer_exited_with_an_error(self):
+        # the verdict is NONE (not counted), but the owner still needs the notes
+        run_id, _ = self.with_findings(self.TEXT)
+        os.environ["FAKE_DOCKER_STATES"] = "exited:1"
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertEqual(self.record(run_id)["verdict"], "NONE")
+        self.assertTrue(os.path.isfile(self.copy_path(run_id)))
+
+    def test_no_container_mount_names_the_private_folder(self):
+        with open(DISPATCH) as fh:
+            src = fh.read()
+        mounts = [ln for ln in src.splitlines()
+                  if re.search(r"-v\s+\"[^\"]*(/private|PRIVATE_DIR|review-verdicts)", ln)]
+        self.assertEqual(mounts, [])
+        # the only record-folder mount is the one outbox, at /review-verdict
+        self.assertEqual(len([ln for ln in src.splitlines() if ":/review-verdict" in ln and "-v" in ln]), 1)
+
+
 class Wiring(unittest.TestCase):
     def test_the_supervisor_snapshot_carries_the_module_the_preflight_imports(self):
         # po-cycle-preflight.py imports review_record.py at load time; an FSM

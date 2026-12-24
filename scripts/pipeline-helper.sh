@@ -123,6 +123,14 @@ Private security drafts (the marker `<!-- private-security-draft -->`):
   without the marker (the founder's release) and delete the old draft. To name
   the marker in public text, write private-security-draft without the comment
   signs.
+
+Keyed slice pull requests (head branch feature/slice-<T>-<n>, a slice of a
+private run):
+  comment and comment-inline read the target. A pull request with a keyed head
+  branch passes the text through the public-text guard of its run
+  (lib/public-text-check.py, fsm/publicguard.py) and refuses a hit
+  (PUBLIC_TEXT_REFUSED:<kinds>) or a guard that cannot run
+  (PUBLIC_TEXT_GUARD_UNAVAILABLE). Any other target is posted as before.
   file-private-fix <title> <body_file> [--cap <tag>]...
                                                  File a private security fix as a project draft. No issue.
                                                  The rules of file-fix (scratch body, token check, title
@@ -468,6 +476,40 @@ private_marker_stage() {
   fi
   if [ "$mode" = "copy-only" ]; then return 0; fi
   private_marker_refuse "$verb" "$PM_COPY"
+}
+
+# keyed_comment_guard <verb> <issue_or_pr_num> <file|-> — a public comment on
+# a keyed slice pull request (the head branch `feature/slice-<T>-<n>`, a
+# slice of a private run) passes the public-text guard of that run
+# (lib/public-text-check.py, fsm/publicguard.py: the check the supervisor runs
+# on what it publishes). A hit refuses; so does a guard that cannot run (no
+# guard data, a text or a target that cannot be read): fail closed. Any other
+# target (an issue, a pull request of another branch) is not checked. The
+# refusal holds a reason code only: never the text, a term or the item. Call
+# it with the file that is sent, after private_marker_stage.
+keyed_comment_guard() {
+  local verb="$1" num="$2" src="$3" is_pr branch out rc=0
+  if ! [[ "$num" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: ${verb} refused — the target is not a plain number, so the public-text check cannot run (fail closed). Nothing was written."
+    return 1
+  fi
+  if ! is_pr=$(gh api "repos/${REPO}/issues/${num}" --jq 'has("pull_request")' 2>/dev/null) \
+     || [[ "$is_pr" != "true" && "$is_pr" != "false" ]]; then
+    echo "ERROR: ${verb} refused — the target could not be read, so the public-text check cannot run (fail closed). Nothing was written."
+    return 1
+  fi
+  [[ "$is_pr" == "false" ]] && return 0
+  if ! branch=$(gh api "repos/${REPO}/pulls/${num}" --jq .head.ref 2>/dev/null) || [[ -z "$branch" ]]; then
+    echo "ERROR: ${verb} refused — the pull request could not be read, so the public-text check cannot run (fail closed). Nothing was written."
+    return 1
+  fi
+  out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/public-text-check.py" check "$branch" "$src" 2>/dev/null) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) echo "ERROR: ${verb} refused — ${out}. Nothing was written." ;;
+    *) echo "ERROR: ${verb} refused — PUBLIC_TEXT_GUARD_UNAVAILABLE (fail closed). Nothing was written." ;;
+  esac
+  return 1
 }
 
 cmd="${1:-}"
@@ -816,6 +858,7 @@ SPLICE_EOF
     fi
     private_marker_stage comment "$body_file" || exit 1
     body_file="$PM_COPY"
+    keyed_comment_guard comment "$issue_num" "$body_file" || exit 1
 
     gh issue comment "$issue_num" --repo "$REPO" --body-file "$body_file"
     echo "COMMENTED:${issue_num}"
@@ -826,6 +869,7 @@ SPLICE_EOF
     shift
     text="$*"
     printf '%s' "$text" | private_marker_refuse comment-inline - || exit 1
+    printf '%s' "$text" | keyed_comment_guard comment-inline "$issue_num" - || exit 1
     gh issue comment "$issue_num" --repo "$REPO" --body "$text"
     echo "COMMENTED:${issue_num}"
     ;;

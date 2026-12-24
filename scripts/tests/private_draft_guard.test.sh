@@ -14,6 +14,10 @@
 #      still takes a marked body; a checker that is missing fails closed.
 #   C. file-private-fix: the accept path (a private draft at status Draft, no
 #      issue, prints CREATED_DRAFT:<item id>) and each refusal.
+#   D. a public comment on a keyed slice pull request (head branch
+#      feature/slice-<T>-<n>, a slice of a private run) passes the public-text
+#      guard of that run: a hit and a guard that cannot run both refuse, with a
+#      reason code and never the text; any other target is posted as before.
 #
 # No network. A stand-in `gh` first on PATH logs every call and answers the
 # GraphQL calls of the real project-queue.sh. The helper and project-queue.sh
@@ -35,7 +39,8 @@ SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
 SRC="${PDG_SRC:-$(cd "${SCRIPT_DIR}/.." && pwd)}"
 for f in pipeline-helper.sh project-queue.sh po-cycle-preflight.py lib/container-runtime.sh lib/strict-body-read.py \
          lib/strict-protected-paths.py lib/protected-approval.py lib/private-marker.py fsm/secrets_scan.py \
-         fsm/runtime.py fsm/outputs.py fsm/protected_approval.py; do
+         fsm/runtime.py fsm/outputs.py fsm/protected_approval.py \
+         lib/public-text-check.py private_review.py private_start.py fsm/publicguard.py fsm/workkey.py; do
   [[ -f "${SRC}/${f}" ]] || { printf 'FAIL: not found: %s\n' "${SRC}/${f}" >&2; exit 1; }
 done
 
@@ -64,8 +69,10 @@ make_repo() {
     [[ -f "$SRC/$extra" ]] && cp "$SRC/$extra" "$s/"
   done
   cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$SRC/lib/strict-protected-paths.py" \
-     "$SRC/lib/protected-approval.py" "$SRC/lib/private-marker.py" "$s/lib/"
-  cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$SRC/fsm/outputs.py" "$SRC/fsm/protected_approval.py" "$s/fsm/"
+     "$SRC/lib/protected-approval.py" "$SRC/lib/private-marker.py" "$SRC/lib/public-text-check.py" "$s/lib/"
+  cp "$SRC/private_review.py" "$SRC/private_start.py" "$s/"
+  cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$SRC/fsm/outputs.py" "$SRC/fsm/protected_approval.py" \
+     "$SRC/fsm/publicguard.py" "$SRC/fsm/workkey.py" "$s/fsm/"
   cat > "$r/.claude/pipeline.yaml" <<'YAML'
 project_id: PVT_test_project
 status_field_id: PVTSSF_test_status
@@ -129,6 +136,19 @@ if argv[:2] == ["api", "graphql"] and stdin:
             data({"node": {"content": {"body": None}}})
         data({"node": {"content": {"body": os.environ.get("FAKE_BODY", "clean body")}}})
     L("GQL other"); print("fake gh: unexpected graphql", file=sys.stderr); sys.exit(1)
+# keyed_comment_guard (pipeline-helper.sh): is the target a pull request, and its
+# head branch. FAKE_PR_NUM names the one pull request; FAKE_PR_BRANCH its branch;
+# FAKE_READ_FAIL=issue|pull makes that read fail.
+if argv[:1] == ["api"] and argv[1:2] and argv[1].startswith("repos/cfg-is/cfgms/issues/"):
+    L("gh api issue-read")
+    if os.environ.get("FAKE_READ_FAIL") == "issue":
+        sys.exit(1)
+    print("true" if argv[1].rsplit("/", 1)[1] == os.environ.get("FAKE_PR_NUM") else "false"); sys.exit(0)
+if argv[:1] == ["api"] and argv[1:2] and argv[1].startswith("repos/cfg-is/cfgms/pulls/"):
+    L("gh api pull-read")
+    if os.environ.get("FAKE_READ_FAIL") == "pull":
+        sys.exit(1)
+    print(os.environ.get("FAKE_PR_BRANCH", "")); sys.exit(0)
 if argv[:1] == ["api"] and "repos/cfg-is/cfgms" in argv[1:2]:
     L("gh api repo"); print("R_node"); sys.exit(0)
 if argv[:2] == ["issue", "create"]:
@@ -150,7 +170,7 @@ HELPER="$R/.claude/tooling/scripts/pipeline-helper.sh"
 PQ="$R/.claude/tooling/scripts/project-queue.sh"
 SCR="$R/.pipeline-scratch"
 
-reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_GQL_FAIL FAKE_BODY FAKE_BODY_MODE; }
+reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_GQL_FAIL FAKE_BODY FAKE_BODY_MODE FAKE_PR_NUM FAKE_PR_BRANCH FAKE_READ_FAIL; }
 calls() { cat "$LOG"; }
 no_calls() { [[ ! -s "$LOG" ]]; }
 run() { bash "$HELPER" "$@" 2>&1; }
@@ -493,6 +513,87 @@ check "the half-made draft is not converted" $? "$(calls | tr '\n' ' ')"
 reset; export FAKE_GQL_FAIL=set-status; rc=0; out=$(bash "$PQ" create-draft 0 "$PTITLE" "$MARKED" 2>&1) || rc=$?
 [[ $rc -ne 0 && "$out" == "draft PVTI_realdraft0001 exists without a status" ]]
 check "project-queue create-draft says only that line" $? "rc=$rc out=$out"
+
+
+echo "== D. a public comment on a keyed slice passes the public-text guard of its run =="
+KT=k7m2q5xa
+KBRANCH="feature/slice-${KT}-2"
+KRUNS="$TMP/fsm-runs"
+mkdir -p "$KRUNS/run-a"
+cat > "$KRUNS/run-a/run.json" <<EOF
+{"public_token": "$KT", "item_id": "PVTI_invented0001", "private": true}
+EOF
+(cd "$SRC/fsm" && python3 -c '
+import sys, workkey, publicguard
+t = "k7m2q5xa"
+d = publicguard.Guard.build("PVTI_invented0001", workkey.number_of(t),
+    "Rotate the widget signing keys every night",
+    "Goal: the widget service rotates its signing keys on a schedule and never reuses an old key.\n## Do not publish\n- gadget handshake\n")
+publicguard.Guard.write(sys.argv[1], d)' "$KRUNS/run-a") || { printf 'FAIL: cannot build the guard data\n' >&2; exit 1; }
+export CFGMS_FSM_RUNS_DIR="$KRUNS"
+HIT_TEXT="This closes an exploit path in the new loop."
+CLEAN_TEXT="The new test covers the schedule loop and the error path."
+posted() { grep -q '^gh issue comment' "$LOG"; }
+
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment-inline 5 "$CLEAN_TEXT") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "keyed slice, clean comment-inline: posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment-inline 5 "$HIT_TEXT") || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* && "$out" != *"closes an"* ]] && ! posted
+check "keyed slice, comment-inline with a deny word: refused with the code, never the word, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+printf '%s\n' "$CLEAN_TEXT" > "$SCR/kclean.md"; printf '%s\n' "$HIT_TEXT" > "$SCR/khit.md"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kclean.md") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "keyed slice, clean comment: posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/khit.md") || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* ]] && ! posted
+check "keyed slice, comment with a deny word: refused with the code, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+printf 'Changed the gadget handshake test.\n' > "$SCR/kterm.md"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kterm.md") || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:item_term"* && "$out" != *gadget* ]] && ! posted
+check "keyed slice, a term the item marks: refused, the term is not shown" $? "rc=$rc out=$out"
+
+# the guard cannot run
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0
+out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment 5 "$SCR/kclean.md") || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_GUARD_UNAVAILABLE"* ]] && ! posted
+check "keyed slice, no guard data of its run: refused (fail closed), nothing posted" $? "rc=$rc out=$out"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0
+out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 5 "$CLEAN_TEXT") || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_GUARD_UNAVAILABLE"* ]] && ! posted
+check "keyed slice, comment-inline, no guard data: refused (fail closed)" $? "rc=$rc out=$out"
+R_NOCHK3="$TMP/repo-nochk3"; make_repo "$R_NOCHK3"; rm -f "$R_NOCHK3/.claude/tooling/scripts/lib/public-text-check.py"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0
+out=$(bash "$R_NOCHK3/.claude/tooling/scripts/pipeline-helper.sh" comment-inline 5 "$CLEAN_TEXT" 2>&1) || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_GUARD_UNAVAILABLE"* ]] && ! posted
+check "keyed slice, the checker file is missing: refused (fail closed)" $? "rc=$rc out=$out"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_READ_FAIL=issue; rc=0; out=$(run comment-inline 5 "$CLEAN_TEXT") || rc=$?
+[[ $rc -ne 0 && "$out" == *"could not be read"* ]] && ! posted
+check "the target cannot be read: refused (fail closed), nothing posted" $? "rc=$rc out=$out"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_READ_FAIL=pull; rc=0; out=$(run comment-inline 5 "$CLEAN_TEXT") || rc=$?
+[[ $rc -ne 0 && "$out" == *"could not be read"* ]] && ! posted
+check "the pull request branch cannot be read: refused (fail closed), nothing posted" $? "rc=$rc out=$out"
+reset; rc=0; out=$(run comment-inline "abc" "$CLEAN_TEXT") || rc=$?
+[[ $rc -ne 0 && "$out" == *"not a plain number"* ]] && ! posted
+check "a target that is not a plain number: refused (the check cannot name the pull request)" $? "rc=$rc out=$out"
+
+# every other target is posted as before, even with a deny word and no guard data
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="feature/epic-77-slice-2"; rc=0
+out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 5 "$HIT_TEXT") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "a public slice (feature/epic-N-slice-n): posted as before" $? "rc=$rc out=$out"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="feature/story-5-agent"; rc=0
+out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment 5 "$SCR/khit.md") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "a story pull request: posted as before" $? "rc=$rc out=$out"
+reset; rc=0; out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 6 "$HIT_TEXT") || rc=$?
+[[ $rc -eq 0 ]] && posted && ! grep -q 'pull-read' "$LOG"
+check "an issue: posted as before, the pull request is not read" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="feature/slice-K7m2q5xa-2"; rc=0
+out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 5 "$HIT_TEXT") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "a near-miss keyed branch (upper case token): not a keyed slice" $? "rc=$rc out=$out"
+unset CFGMS_FSM_RUNS_DIR
 
 echo "---------------------------"
 printf 'ran %d, failed %d\n' "$ran" "$fail"
