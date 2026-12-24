@@ -715,10 +715,13 @@ def owner_draft_hold(body, requires_env=None):
     """None when a private draft whose body is `body` may go to an owner,
     else the reason it may not:
 
+    - `private_security_draft`: a `<!-- private-security-draft -->` marker,
+      with or without the owner-flow marker (this is checked first). The
+      founder decides; nothing publishes it: not the owner flow, and not a
+      story dispatch either, because a story dispatch converts the draft to a
+      public issue (project-queue.sh materialize now refuses it as well).
     - `not_owner_flow`: no `<!-- owner-flow -->` marker. The draft stays in
       the story flow (the preflight does not list it).
-    - `private_security_draft`: a `<!-- private-security-draft -->` marker.
-      The founder decides; nothing in the owner flow publishes it.
     - `draft_has_parent_epic`: the body names a parent epic.
     - `requires_env_<env>`: the draft needs another environment than linux
       (an owner container is a linux container).
@@ -726,10 +729,10 @@ def owner_draft_hold(body, requires_env=None):
     Used by draft_owner_candidates and by `po-act.sh dispatch --draft`, so
     the preflight and the start read one rule."""
     body = body or ""
-    if not OWNER_FLOW_MARKER_RE.search(body):
-        return "not_owner_flow"
     if PRIVATE_SECURITY_MARKER_RE.search(body):
         return "private_security_draft"
+    if not OWNER_FLOW_MARKER_RE.search(body):
+        return "not_owner_flow"
     if DRAFT_PARENT_EPIC_RE.search(body):
         return "draft_has_parent_epic"
     env = requires_env or detect_required_env(extract_section(body, "Environment"), None)
@@ -2119,7 +2122,9 @@ def draft_owner_candidates(ready_parsed, runs, lease_rows, caps=None):
 
     - its body carries `<!-- owner-flow -->` (owner_draft_hold
       `not_owner_flow`): else it is no candidate and stays in the story
-      flow, which materializes it at its own dispatch (ADR-015).
+      flow, which materializes it at its own dispatch (ADR-015). A body with
+      the private-security-draft marker is no exception: it is held
+      (`private_security_draft`) with or without owner-flow.
     - no live `story-<item>` lease and no unfinished FSM run works on the
       item (the story flow has it).
     - `private_security_draft` (the founder decides) and
@@ -2147,7 +2152,8 @@ def draft_owner_candidates(ready_parsed, runs, lease_rows, caps=None):
         hold = st.get("owner_draft_hold", "not_owner_flow")
         if hold == "not_owner_flow":
             continue                   # an ordinary deferred story
-        if iid in leased_items or iid in view["item_ids"]:
+        if hold != "private_security_draft" and (
+                iid in leased_items or iid in view["item_ids"]):
             continue                   # the story flow works on it
         cand = {"number": None, "item_id": iid, "title": st.get("title", ""), "kind": "draft"}
         if hold in ("private_security_draft", "draft_has_parent_epic"):
@@ -4578,7 +4584,9 @@ def compute_dispatch_recommendations(ready_stories, active_stories, dep_states, 
                 "number": num,
                 "item_id": item_id,
                 "action": "hold",
-                "reason": ("private draft goes to an owner (the owner-flow marker: see owner_start_recommendations: po-act.sh dispatch --draft), never a story dispatch"
+                "reason": ("private_security_draft: the draft body has the private-security-draft marker; it is never converted to a public issue, so never a story dispatch (the founder releases it)"
+                           if num is None and s.get("owner_draft_hold") == "private_security_draft" else
+                           "private draft goes to an owner (the owner-flow marker: see owner_start_recommendations: po-act.sh dispatch --draft), never a story dispatch"
                            if num is None else
                            "issue goes to an owner (a plain issue with no parent: see owner_start_recommendations: po-act.sh dispatch --epic), never a story dispatch"),
                 "owner_path": True,

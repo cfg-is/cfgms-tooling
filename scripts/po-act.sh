@@ -448,6 +448,23 @@ PIPELINE_HELPER="${CFGMS_TEST_PIPELINE_HELPER:-$(cd "$(dirname "$0")/../../.." &
 # mounted in the review container, every helper must resolve under that root.
 # A missing one refuses the gate; nothing falls back to the PR checkout in
 # /workspace. CFGMS_TRUSTED_ROOT exists so a test can reproduce the layout.
+# _private_marker_refuse <verb> <text> — free text that po-act.sh posts to a
+# public issue or PR must not hold the private-security-draft marker. Run it
+# before any write. Refuses (rc 1) on a match and when the check cannot run
+# (fail closed). The text is read on stdin and never printed. The one
+# pattern is in lib/private-marker.py.
+_private_marker_refuse() {
+  local verb="$1" text="$2" rc=0
+  printf '%s' "$text" | python3 -I "$(cd "$(dirname "$0")" && pwd)/lib/private-marker.py" check - >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) echo "ERROR: ${verb} refused — the text has the private-security-draft marker, so it must not become public. Nothing was written. To name the marker in public text, write private-security-draft without the comment signs." >&2
+       return 1 ;;
+    *) echo "ERROR: ${verb} refused — the text could not be checked for the private-security-draft marker (fail closed). Nothing was written." >&2
+       return 1 ;;
+  esac
+}
+
 _po_root="$(cd "$(dirname "$0")/../../.." && pwd)"
 if [[ "$_po_root" == "${CFGMS_TRUSTED_ROOT:-/opt/cfgms-trusted}" ]]; then
   DISPATCH="${_po_root}/.claude/tooling/scripts/agent-dispatch.sh"
@@ -2789,6 +2806,7 @@ EOF
   rerun)
     pr="${1:?PR number required}"
     comment="${2:-}"
+    if [ -n "$comment" ]; then _private_marker_refuse rerun "$comment" || exit 1; fi
     # Same pipefail trap as `diagnose` above: without `|| true` a PR with nothing
     # failing aborts here instead of reaching the no_failing_runs branch.
     # The validator status is not a workflow: a re-run cannot clear it
@@ -2817,6 +2835,7 @@ EOF
     if [ "$body" = "-" ]; then
       body=$(cat)
     fi
+    _private_marker_refuse log "$body" || exit 1
     printf '## PO cycle — %s\n\n%s\n' "$ts" "$body" \
       | gh issue comment "$target" --repo "$REPO" --body-file - >/dev/null
     echo "LOGGED:$target"
@@ -3412,6 +3431,8 @@ except OSError as e:
       reason=$(cat)
     fi
     body=$(printf '## Pipeline blocked — %s\n\n%s\n\n_Escalated to founder by PO cycle._\n' "$ts" "$reason")
+    # The reason is posted for a public issue only: check it before the status changes.
+    if [[ "$arg" =~ ^[0-9]+$ ]]; then _private_marker_refuse block "$reason" || exit 1; fi
     if [[ "$arg" =~ ^[0-9]+$ ]]; then
       # Public issue: add to project (idempotent), set Blocked, post escalation comment.
       item_id=$(bash "$PROJECT_QUEUE" add-issue "$arg" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('item_id',''))" 2>/dev/null || true)
@@ -3440,6 +3461,7 @@ except OSError as e:
     body=$(printf '## Pipeline unblocked — %s\n\n%s\n' "$ts" "$reason")
     new_status="Ready"
     [ "$mode" = "--as-fix" ] && new_status="Fix"
+    if [[ "$arg" =~ ^[0-9]+$ ]]; then _private_marker_refuse unblock "$reason" || exit 1; fi
     if [[ "$arg" =~ ^[0-9]+$ ]]; then
       item_id=$(bash "$PROJECT_QUEUE" add-issue "$arg" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('item_id',''))" 2>/dev/null || true)
       if [ -n "${item_id:-}" ]; then
