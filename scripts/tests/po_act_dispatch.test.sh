@@ -1150,6 +1150,27 @@ t16_out=$(run_branch "$T16_REMOTE" feature/new-912345678) || t16_rc=$?
 check_eq "T16c: new name with a private-range number: exits 3" "$t16_rc" "3"
 check_contains "T16c: refused" "$t16_out" "DISPATCH_REFUSED:feature/new-912345678:private_number_new_branch"
 check_eq "T16c: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+# the exact ref: `feature/x` is a new name when only `feature/x/feature/present`
+# is on the remote (git ls-remote matches the pattern as a ref tail)
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/feature/x/feature/present"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345678) || t16_rc=$?
+check_contains "T16c: a longer ref on the remote is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345678:private_number_new_branch"
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/a/feature/x-912345679"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345679) || t16_rc=$?
+check_contains "T16c: a ref that ends in the name is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345679:private_number_new_branch"
+# git ls-remote matches its pattern at the END of a ref: the ref
+# refs/heads/refs/heads/feature/x-912345680 (a branch named
+# refs/heads/feature/x-912345680) is listed for the name feature/x-912345680,
+# and only the exact compare reads that name as absent
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/refs/heads/feature/x-912345680"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345680) || t16_rc=$?
+check_contains "T16c: a ref listed by the tail match is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345680:private_number_new_branch"
 for b in feature/present feature/run-912345678 feature/new-work; do
   t16_rc=0
   t16_out=$(run_branch "$T16_REMOTE" "$b") || t16_rc=$?
