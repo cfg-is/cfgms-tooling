@@ -3702,7 +3702,9 @@ REVIEW_PROMPT_FILE=".acceptance-review-prompt.md"
 # The PASS rule of the review prompts (canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge).
 # The prompt wins over the agent file, so every prompt that lets a reviewer PASS carries the whole
 # rule from here, in one place. Single quotes: the backticks stay text.
-REVIEW_PASS_RULE='PASS: no required check fails or is pending, there is no GHAS output, no Code-Reference FAIL, no rule of the agent file that says FAIL applies, and no finding can hurt (unclear means it can). Every PASS ends with the section `### Findings to repair`: every finding, one item each as `- R<n>: <file>: <text>`, or the single line `- none`.'
+# REVIEW_PASS_WHEN alone is for a keyed slice: its public comment has no list of findings.
+REVIEW_PASS_WHEN='PASS: no required check fails or is pending, there is no GHAS output, no Code-Reference FAIL, no rule of the agent file that says FAIL applies, and no finding can hurt (unclear means it can).'
+REVIEW_PASS_RULE="$REVIEW_PASS_WHEN"' Every PASS ends with the section `### Findings to repair`: every finding, one item each as `- R<n>: <file>: <text>`, or the single line `- none`.'
 # What the record file counts (scripts/fsm/review_record.py): findings that CAN HURT.
 REVIEW_RECORD_RULE='In the record file, "findings" is the number of findings that can hurt. A PASS has "findings": 0; a finding that cannot hurt goes under `### Findings to repair` in the comment, not in this number.'
 DISPATCH_CLONE_ARTIFACTS=("$REVIEW_PROMPT_FILE")
@@ -5644,7 +5646,7 @@ file. The comment has no "Enqueued" line.
 
 Then take exactly ONE of these closing actions:
 
-- **${REVIEW_PASS_RULE}**: after the PASS comment is posted, enqueue with
+- **${REVIEW_PASS_WHEN}**: after the PASS comment is posted, enqueue with
   \`${TRUSTED_ROOT}/.claude/tooling/scripts/po-act.sh enqueue ${pr_num} --head ${pr_head_review}\`
   and NO story argument (a story argument adds a closing reference; that would
   close the work item when this slice merges). \`ENQUEUED\` or \`ALREADY_QUEUED\` in its
