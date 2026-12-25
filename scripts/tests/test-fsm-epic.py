@@ -492,6 +492,13 @@ class TestEpicRun(EpicRunCase):
         prs = self.f.gh()["prs"]
         self.assertEqual(len(prs), 1)
         self.assertEqual(prs[0]["title"], "src: first (Issue #900)")       # the first subject stays
+        # a public run is unchanged: the owner's claim is the body, round 2 leaves it as it is
+        self.assertTrue(prs[0]["body"].startswith("Slice 1 delivers its part.\n\n## Validation (supervisor)\n"),
+                        prs[0]["body"])
+        self.assertTrue(prs[0]["body"].endswith("Part of epic #900 (slice 1).\n"), prs[0]["body"])
+        self.assertNotIn("Packages changed", prs[0]["body"])
+        self.assertIn("Slice 1 delivers its part.", prs[0]["comments"][0]["body"])
+        self.assertFalse([r for r in self.f.records("gh") if "PATCH" in r.get("argv", [])])
         self.assertEqual(len(prs[0]["comments"]), 1)
         self.assertIn("## Slice round 2", prs[0]["comments"][0]["body"])
         self.assertIn("src: second round (Issue #900)",

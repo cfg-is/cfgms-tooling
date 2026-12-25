@@ -25,6 +25,17 @@ refusal:
                              container, which cannot read the memory folder.
                              Prints `file:<path>` or
                              `refuse:private_guard_unavailable`.
+  claim-file <T> <ITEM_ID> <n> <HEAD>
+                             writes `review-claim-s<n>.md` (0600) next to the
+                             guard data of the run that published <HEAD> as
+                             the head of slice <n> (the newest such run of the
+                             token and item): the owner's subject and claim of
+                             the rounds up to and including the round of
+                             <HEAD>, for the reviewer's container only. The
+                             claim of a private run is never in a public text.
+                             Prints `file:<path>`, `refuse:private_claim_head_unknown`
+                             (no run published <HEAD> as a round of the slice)
+                             or `refuse:private_claim_unavailable`.
   guard-file <T> <ITEM_ID>   the guard data of this host's newest private run
                              of the item with the token <T>:
                              `file:<path>`, or `refuse:private_guard_unavailable`.
@@ -58,6 +69,10 @@ ITEM_RE = re.compile(r"PVTI_[A-Za-z0-9_-]+")
 DATA_CAP = 4 * 1024 * 1024
 TERMS_FILE = "verdict-terms.json"
 TERMS_ENV = "CFGMS_PUBLIC_VERDICT_TERMS_FILE"
+SLICE_RE = re.compile(r"[1-9][0-9]{0,2}")
+ROUND_FILE_RE = re.compile(r"slice-([1-9][0-9]{0,2})-r([1-9][0-9]{0,3})-claim\.md")
+#: The most bytes of the claim file of one slice.
+CLAIM_CAP = 256 * 1024
 
 
 def keyed_token(branch):
@@ -189,16 +204,16 @@ def runs_dir():
     return Path(os.environ.get("CFGMS_FSM_RUNS_DIR") or Path.home() / ".cache" / "cfgms-fsm-runs")
 
 
-def find_guard_file(token, item_id=None, base=None):
-    """The newest guard data file of a private run with this token (and, when
-    given, this item) in the runs folder, or None. A file that is not a
+def guard_files(token, item_id=None, base=None):
+    """[(mtime, guard file)] of the private runs with this token (and, when
+    given, this item) in the runs folder, newest first. A file that is not a
     regular file (a link) or that does not load is left out."""
     base = Path(base) if base else runs_dir()
-    best = None
+    found = []
     try:
         names = os.listdir(base)
     except OSError:
-        return None
+        return []
     for name in names:
         run_dir = base / name
         params = read_json_file(run_dir / "run.json")
@@ -214,9 +229,16 @@ def find_guard_file(token, item_id=None, base=None):
             load_guard_file(f)
         except (OSError, publicguard.GuardUnavailable):
             continue
-        if best is None or st.st_mtime > best[0]:
-            best = (st.st_mtime, f)
-    return best[1] if best else None
+        found.append((st.st_mtime, f))
+    found.sort(key=lambda t: t[0], reverse=True)
+    return found
+
+
+def find_guard_file(token, item_id=None, base=None):
+    """The newest guard data file of a private run with this token (and, when
+    given, this item) in the runs folder, or None."""
+    found = guard_files(token, item_id, base)
+    return found[0][1] if found else None
 
 
 def guard_file(token, item_id):
@@ -252,6 +274,119 @@ def write_verdict_terms(token, item_id):
     return f"file:{dest}"
 
 
+SCOPE_RE = re.compile(r"s([1-9][0-9]{0,2})r([1-9][0-9]{0,3})")
+HEAD_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def regular_lines(path):
+    """The lines of a regular file (opened as read_regular does: no link, no
+    blocking, no cap), one at a time. Nothing for a file that is no regular
+    file or cannot be read."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return
+        fh = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return
+    with fh:
+        try:
+            for raw in fh:
+                yield raw.decode("utf-8", "replace")
+        except OSError:
+            return
+
+
+def published_rounds(run_dir, slice_no):
+    """{sha: round} of the heads that this run published for slice <n>, from
+    its state records: `slice_published` (with its round) and the `commit`
+    step of a publish (scope `s<n>r<k>`, which an older run has too)."""
+    commits, published = {}, []
+    for line in regular_lines(run_dir / "state.jsonl"):
+        try:
+            rec = json.loads(line)
+        except ValueError:
+            continue
+        if not isinstance(rec, dict) or not isinstance(rec.get("sha"), str):
+            continue
+        if rec.get("type") == "publish_step" and rec.get("step") == "commit":
+            m = SCOPE_RE.fullmatch(str(rec.get("scope", "")))
+            if m and m.group(1) == slice_no:
+                commits[rec["sha"]] = int(m.group(2))
+        elif rec.get("type") == "slice_published" and str(rec.get("slice")) == slice_no:
+            published.append(rec)
+    out = dict(commits)
+    for rec in published:
+        rnd = rec.get("round")
+        if isinstance(rnd, int) and not isinstance(rnd, bool) and rnd > 0:
+            out[rec["sha"]] = rnd
+    return out
+
+
+def write_claim_file(token, item_id, slice_no, head):
+    """Write the owner's subject and claim of the rounds of one slice, up to
+    and including the round whose published head is <head>, in round order,
+    to `review-claim-s<n>.md` in the run folder that published it, for the
+    reviewer's container. The run folders of the token and item are looked
+    through, newest first. `file:<path>`, `refuse:private_claim_head_unknown`
+    (no run published <head> as a round of the slice) or
+    `refuse:private_claim_unavailable` (no run, no claim, a claim that is no
+    regular file or is too large, a bad argument)."""
+    refuse = "refuse:private_claim_unavailable"
+    if (not workkey.is_token(token) or not ITEM_RE.fullmatch(item_id or "")
+            or not SLICE_RE.fullmatch(slice_no or "") or not HEAD_RE.fullmatch(head or "")):
+        return refuse
+    runs = guard_files(token, item_id)
+    if not runs:
+        return refuse
+    run_dir, last = None, None
+    for _mtime, f in runs:
+        got = published_rounds(f.parent, slice_no).get(head)
+        if got:
+            run_dir, last = f.parent, got
+            break
+    if run_dir is None:
+        return "refuse:private_claim_head_unknown"
+    rounds = []
+    try:
+        for name in os.listdir(run_dir):
+            m = ROUND_FILE_RE.fullmatch(name)
+            if m and m.group(1) == slice_no and int(m.group(2)) <= last:
+                rounds.append(int(m.group(2)))
+    except OSError:
+        return refuse
+    parts = ["# The owner's claim for slice %s\n\nFor the reviewer only: it is in no public text.\n"
+             % slice_no]
+    for rnd in sorted(rounds):
+        claim = read_regular(run_dir / ("slice-%s-r%d-claim.md" % (slice_no, rnd)), CLAIM_CAP)
+        subject = read_regular(run_dir / ("slice-%s-r%d-subject.txt" % (slice_no, rnd)), 4096)
+        if claim is None:
+            continue
+        parts.append("\n## Round %d\n\nSubject: %s\n\n%s\n" % (
+            rnd, (subject or b"").decode("utf-8", "replace").strip(),
+            claim.decode("utf-8", "replace").strip()))
+    if len(parts) == 1:
+        return refuse
+    data = "".join(parts).encode("utf-8")
+    if len(data) > CLAIM_CAP:
+        return refuse
+    name = "review-claim-s%s.md" % slice_no
+    try:
+        tmp = run_dir / (name + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        os.replace(str(tmp), str(run_dir / name))
+    except OSError:
+        return refuse
+    return "file:%s" % (run_dir / name)
+
+
 def main(argv):
     cmd = argv[1] if len(argv) > 1 else ""
     if cmd == "resolve" and len(argv) == 3:
@@ -260,6 +395,8 @@ def main(argv):
         print(check(sys.stdin.read()))
     elif cmd == "verdict-terms" and len(argv) == 4:
         print(write_verdict_terms(argv[2], argv[3]))
+    elif cmd == "claim-file" and len(argv) == 6:
+        print(write_claim_file(argv[2], argv[3], argv[4], argv[5]))
     elif cmd == "guard-file" and len(argv) == 4:
         print(guard_file(argv[2], argv[3]))
     else:

@@ -126,11 +126,15 @@ Private security drafts (the marker `<!-- private-security-draft -->`):
 
 Keyed slice pull requests (head branch feature/slice-<T>-<n>, a slice of a
 private run):
-  comment and comment-inline read the target. A pull request with a keyed head
-  branch passes the text through the public-text guard of its run
-  (lib/public-text-check.py, fsm/publicguard.py) and refuses a hit
-  (PUBLIC_TEXT_REFUSED:<kinds>) or a guard that cannot run
-  (PUBLIC_TEXT_GUARD_UNAVAILABLE). Any other target is posted as before.
+  comment reads the target. A pull request with a keyed head branch passes the
+  text through the public-text guard of its run (lib/public-text-check.py,
+  fsm/publicguard.py) and refuses a hit (PUBLIC_TEXT_REFUSED:<kinds>) or a
+  guard that cannot run (PUBLIC_TEXT_GUARD_UNAVAILABLE). The text must also be
+  one of two fixed forms: a four-line verdict or the one WAIT line
+  (PUBLIC_TEXT_SHAPE_REFUSED); spaces at line ends and blank lines at the ends
+  are stripped and the stripped text is posted. edit-body, append-section and
+  comment-inline are refused on such a pull request (PUBLIC_TEXT_KEYED_REFUSED:
+  not on a pull request of a private run). Any other target is posted as before.
   file-private-fix <title> <body_file> [--cap <tag>]...
                                                  File a private security fix as a project draft. No issue.
                                                  The rules of file-fix (scratch body, token check, title
@@ -489,8 +493,17 @@ private_marker_stage() {
 # it with the file that is sent (a private 0600 copy: private_marker_stage, or
 # the copy comment-inline makes), and send that same file. The function reads
 # no standard input; each gh call gets /dev/null.
+#
+# A 4th argument `review` (the `comment` verb) also holds the text to the two
+# fixed forms of the review of a keyed slice (lib/public-text-check.py
+# --shape review): a verdict of four lines, or the WAIT line. The guard check
+# comes first; a text of another shape is refused after it.
 keyed_comment_guard() {
-  local verb="$1" num="$2" src="$3" is_pr branch out rc=0
+  local verb="$1" num="$2" src="$3" shape="${4:-}" is_pr branch out rc=0 shape_args=()
+  [[ "$shape" == review ]] && shape_args=(--shape review)
+  # every verb but `comment` takes free text, which has no allowed form on a
+  # pull request of a private run: refused there
+  [[ "$verb" != comment ]] && shape_args=(--refuse-keyed)
   if ! [[ "$num" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: ${verb} refused — the target is not a plain number, so the public-text check cannot run (fail closed). Nothing was written."
     return 1
@@ -505,10 +518,12 @@ keyed_comment_guard() {
     echo "ERROR: ${verb} refused — the pull request could not be read, so the public-text check cannot run (fail closed). Nothing was written."
     return 1
   fi
-  out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/public-text-check.py" check "$branch" "$src" 2>/dev/null </dev/null) || rc=$?
+  out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/public-text-check.py" check "$branch" "$src" ${shape_args[@]+"${shape_args[@]}"} 2>/dev/null </dev/null) || rc=$?
   case "$rc" in
     0) return 0 ;;
     3) echo "ERROR: ${verb} refused — ${out}. Nothing was written." ;;
+    6) echo "ERROR: ${verb} refused — ${verb} is not on a pull request of a private run (PUBLIC_TEXT_KEYED_REFUSED). Nothing was written." ;;
+    5) echo "ERROR: ${verb} refused — PUBLIC_TEXT_SHAPE_REFUSED: a comment on a pull request of a private run is either the four lines of a verdict (<!-- cfgms-acceptance-review -->, '## Acceptance Review — PASS' or FAIL, 'Reviewed head: <40 hex>', and 'No findings.' or 'N findings were given to the owner.') or the one line 'The review waits for the checks to finish.' Nothing was written." ;;
     *) echo "ERROR: ${verb} refused — PUBLIC_TEXT_GUARD_UNAVAILABLE (fail closed). Nothing was written." ;;
   esac
   return 1
@@ -864,7 +879,7 @@ SPLICE_EOF
     fi
     private_marker_stage comment "$body_file" || exit 1
     body_file="$PM_COPY"
-    keyed_comment_guard comment "$issue_num" "$body_file" || exit 1
+    keyed_comment_guard comment "$issue_num" "$body_file" review || exit 1
 
     gh issue comment "$issue_num" --repo "$REPO" --body-file "$body_file"
     echo "COMMENTED:${issue_num}"

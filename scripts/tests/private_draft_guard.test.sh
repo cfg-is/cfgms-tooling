@@ -539,17 +539,32 @@ export CFGMS_FSM_RUNS_DIR="$KRUNS"
 HIT_TEXT="This closes an exploit path in the new loop."
 CLEAN_TEXT="The new test covers the schedule loop and the error path."
 posted() { grep -q '^gh issue comment' "$LOG"; }
+KMSG="not on a pull request of a private run"
 
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment-inline 5 "$CLEAN_TEXT") || rc=$?
-[[ $rc -eq 0 ]] && posted
-check "keyed slice, clean comment-inline: posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+[[ $rc -ne 0 && "$out" == *"$KMSG"* ]] && ! posted
+check "keyed slice, comment-inline (free text, even clean): refused, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment-inline 5 "$HIT_TEXT") || rc=$?
-[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* && "$out" != *"closes an"* ]] && ! posted
-check "keyed slice, comment-inline with a deny word: refused with the code, never the word, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
-printf '%s\n' "$CLEAN_TEXT" > "$SCR/kclean.md"; printf '%s\n' "$HIT_TEXT" > "$SCR/khit.md"
+[[ $rc -ne 0 && "$out" == *"$KMSG"* && "$out" != *exploit* && "$out" != *"closes an"* ]] && ! posted
+check "keyed slice, comment-inline with a deny word: refused, never the word, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+# the comment of a review of a keyed slice has two fixed forms (--shape review)
+printf '<!-- cfgms-acceptance-review -->\n## Acceptance Review \xe2\x80\x94 PASS\nReviewed head: %s\nNo findings.\n' \
+  "$(printf '%040d' 5)" > "$SCR/kclean.md"
+printf '%s\n' "$HIT_TEXT" > "$SCR/khit.md"
+printf '%s\n' "$CLEAN_TEXT" > "$SCR/kplain.md"
+printf 'The review waits for the checks to finish.\n' > "$SCR/kwait.md"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kclean.md") || rc=$?
 [[ $rc -eq 0 ]] && posted
 check "keyed slice, clean comment: posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kplain.md") || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_SHAPE_REFUSED"* ]] && ! posted
+check "keyed slice, a plain clean comment is not one of the two forms: refused, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kwait.md") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "keyed slice, the WAIT line: posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment-inline 5 "$CLEAN_TEXT") || rc=$?
+[[ $rc -ne 0 && "$out" == *"$KMSG"* ]] && ! posted
+check "keyed slice, comment-inline is refused again (no shape form for it)" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/khit.md") || rc=$?
 [[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* ]] && ! posted
 check "keyed slice, comment with a deny word: refused with the code, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
@@ -565,8 +580,8 @@ out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment 5 "$SCR/kclean.md") || rc=$?
 check "keyed slice, no guard data of its run: refused (fail closed), nothing posted" $? "rc=$rc out=$out"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0
 out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 5 "$CLEAN_TEXT") || rc=$?
-[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_GUARD_UNAVAILABLE"* ]] && ! posted
-check "keyed slice, comment-inline, no guard data: refused (fail closed)" $? "rc=$rc out=$out"
+[[ $rc -ne 0 && "$out" == *"$KMSG"* ]] && ! posted
+check "keyed slice, comment-inline, no guard data: refused" $? "rc=$rc out=$out"
 R_NOCHK3="$TMP/repo-nochk3"; make_repo "$R_NOCHK3"; rm -f "$R_NOCHK3/.claude/tooling/scripts/lib/public-text-check.py"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0
 out=$(bash "$R_NOCHK3/.claude/tooling/scripts/pipeline-helper.sh" comment-inline 5 "$CLEAN_TEXT" 2>&1) || rc=$?
@@ -596,7 +611,7 @@ reset; rc=0; out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 6 "$HIT_
 check "an issue: posted as before, the pull request is not read" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="feature/slice-K7m2q5xa-2"; rc=0
 out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 5 "$HIT_TEXT") || rc=$?
-[[ $rc -ne 0 && "$out" == *PUBLIC_TEXT_GUARD_UNAVAILABLE* ]] && ! posted
+[[ $rc -ne 0 && "$out" == *"$KMSG"* ]] && ! posted
 check "a near-miss keyed branch (upper case token): refused, fail closed, nothing posted" $? "rc=$rc out=$out"
 
 # F1: the other verbs that put free text on an issue or a pull request take the
@@ -610,12 +625,15 @@ for verb in edit-body append-section; do
     args_hit=(append-section 5 "Goal" "$SCR/ebody-hit.md"); args_clean=(append-section 5 "Goal" "$SCR/ebody-clean.md")
   fi
   reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run "${args_hit[@]}") || rc=$?
-  [[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* ]] && ! edited
-  check "keyed slice, $verb with a deny word: refused with the code, nothing edited" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+  [[ $rc -ne 0 && "$out" == *"$KMSG"* && "$out" != *exploit* ]] && ! edited
+  check "keyed slice, $verb with a deny word: refused, nothing edited" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
   reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0
   out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run "${args_clean[@]}") || rc=$?
-  [[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_GUARD_UNAVAILABLE"* ]] && ! edited
-  check "keyed slice, $verb, no guard data: refused (fail closed), nothing edited" $? "rc=$rc out=$out"
+  [[ $rc -ne 0 && "$out" == *"$KMSG"* ]] && ! edited
+  check "keyed slice, $verb, no guard data: refused, nothing edited" $? "rc=$rc out=$out"
+  reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run "${args_clean[@]}") || rc=$?
+  [[ $rc -ne 0 && "$out" == *"$KMSG"* ]] && ! edited
+  check "keyed slice, $verb with a clean text: refused too, nothing edited" $? "rc=$rc out=$out"
   reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_READ_FAIL=issue; rc=0; out=$(run "${args_clean[@]}") || rc=$?
   [[ $rc -ne 0 && "$out" == *"could not be read"* ]] && ! edited
   check "$verb, the target cannot be read: refused (fail closed), nothing edited" $? "rc=$rc out=$out"
@@ -628,7 +646,7 @@ done
 # F7: gh gets no standard input from the guard, so a piped text is not eaten by
 # the target read, and what is checked is what is posted
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_STDIN_CHECK=1; rc=0
-out=$(printf '%s\n' "$HIT_TEXT" | bash "$HELPER" comment-inline 5 "$CLEAN_TEXT" 2>&1) || rc=$?
+out=$(printf '%s\n' "$HIT_TEXT" | bash "$HELPER" comment 5 "$SCR/kclean.md" 2>&1) || rc=$?
 [[ $rc -eq 0 ]] && posted && ! grep -q STDIN_LEAK "$LOG"
 check "keyed slice, a pipe on standard input: the reads get no input, the clean text is posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_STDIN_CHECK=1; rc=0

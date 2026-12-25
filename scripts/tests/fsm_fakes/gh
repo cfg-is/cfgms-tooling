@@ -6,7 +6,9 @@ logged to $FSM_FAKE_LOG with its argv and the full text of any --body-file /
 -F body=@file argument, so tests can assert what would have been published.
 PR headRefOid is read live from the fixture remote ($FSM_FAKE_REMOTE).
 
-$FSM_FAKE_GH_KILL_ON=pr-create makes the first `gh pr create` SIGKILL its
+$FSM_FAKE_GH_KILL_ON=pr-title-after kills the supervisor right after a pull
+request title was replaced (before its body is); pr-body-after, right after a body was
+replaced (before the round comment). $FSM_FAKE_GH_KILL_ON=pr-create makes the first `gh pr create` SIGKILL its
 parent (the supervisor) before creating anything: a real crash between the
 push and PR-create sub-steps.
 """
@@ -417,6 +419,14 @@ def main():
                     if texts:
                         p["body"] = texts[0]
             save(s)
+            marker = STATE.with_name("killed-once")
+            kill_on = os.environ.get("FSM_FAKE_GH_KILL_ON")
+            if (kill_on == "pr-title-after" and (opt(argv, "-f") or "").startswith("title=")
+                    or kill_on == "pr-body-after" and texts) and not marker.exists():
+                marker.write_text("1")
+                if not kill_supervisor():              # crash after the title or the body is replaced
+                    return 1
+                time.sleep(5)
             print("{}")
             return 0
         return 0

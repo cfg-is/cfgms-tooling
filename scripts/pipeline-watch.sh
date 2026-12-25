@@ -171,6 +171,18 @@ probe_snapshot() {
   "${SCRIPT_DIR}/pipeline-helper.sh" gh-usage snapshot >/dev/null 2>&1 || true
 }
 
+# Collects the review runs whose container has ended (review_record.py
+# collect): the verdict is counted and a keyed review's private-findings.md is
+# copied from its outbox. Every printed line is an event and this is not one,
+# so its output is discarded; a failure or a hang is left behind after 60 s.
+probe_collect() {
+  if [[ -n "${PIPELINE_WATCH_COLLECT_CMD:-}" ]]; then
+    ( eval "${PIPELINE_WATCH_COLLECT_CMD}" ) >/dev/null 2>&1 || true
+    return 0
+  fi
+  timeout 60 python3 "${SCRIPT_DIR}/review_record.py" collect >/dev/null 2>&1 || true
+}
+
 # Prints the names of the running PR and base-branch validator containers, or
 # `?` when the runtime cannot be asked.
 probe_validators() {
@@ -309,6 +321,8 @@ emit() {
 # Local-only probes. Runs every FAST_INTERVAL.
 fast_tick() {
   local sha prev_sha containers names prev_names name age stalled prev_stalled
+
+  probe_collect
 
   sha="$(probe_sha)"
   prev_sha="$(sget develop_sha)"

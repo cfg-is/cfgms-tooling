@@ -940,5 +940,49 @@ class TestBoardWriteError(unittest.TestCase):
         self.assertEqual(adapters.one_line("a\nb\x1b[0m\t c"), "a b [0m c")
 
 
+class TestNeutralForm(unittest.TestCase):
+    """The fixed form of a private run's pull request (publish.neutral_*)."""
+
+    def test_packages_are_the_directories_of_the_changed_files(self):
+        self.assertEqual(publish.changed_packages(["b/x.go", "a/y/z.go", "a/y/w.go", "top.md"]),
+                         [".", "a/y", "b"])
+
+    def test_the_title_names_the_directories_and_nothing_else(self):
+        self.assertEqual(publish.neutral_title(["pkg/store", "pkg/web"], 2), "pkg: update pkg/store, pkg/web")
+        self.assertEqual(publish.neutral_title([".", "a"], 2), "repo: update root, a")
+        self.assertEqual(publish.neutral_title(["a", "b", "c", "d", "e"], 5), "a: update a, b, c and 2 more")
+
+    def test_a_scope_that_is_not_a_valid_scope_is_repo(self):
+        self.assertEqual(publish.neutral_title(["Web/app"], 1), "web: update Web/app")
+        self.assertEqual(publish.neutral_title(["_x"], 1), "repo: update _x")
+
+    def test_no_name_left_is_the_generic_title(self):
+        self.assertEqual(publish.neutral_title([], 3), publish.GENERIC_TITLE)
+
+    def test_a_title_is_always_a_valid_subject_within_the_length_cap(self):
+        import submit
+        for pk in (["x" * 200], ["a/" + "b" * 60, "c" * 60, "d" * 60], ["#12"], ["a@b"]):
+            title = publish.neutral_title(pk, len(pk))
+            self.assertEqual(submit.validate_subject(title), title)
+            self.assertLessEqual(len(title), submit.SUBJECT_MAX_CHARS)
+
+    def test_names_that_look_like_a_reference_or_a_commit_are_left_out(self):
+        for bad in ("gh-12", "GH-4021", "a/gh-7", "deadbeef", "0123456", "a/" + "f" * 40, "ABCDEF1"):
+            self.assertFalse(publish.showable(bad), bad)
+        for good in ("gh-pages", "abcdef", "f" * 41, "cafe", "deadbeefz", "gh-x1"):
+            self.assertTrue(publish.showable(good), good)
+
+    def test_a_directory_name_is_shown_only_in_plain_characters(self):
+        self.assertTrue(publish.showable("a/b_c-d.e"))
+        self.assertTrue(publish.showable("."))
+        for bad in ("a b", "a@b", "\u00e9", "a;b", "-a", "a`b"):
+            self.assertFalse(publish.showable(bad), bad)
+
+    def test_the_summary_has_the_directories_and_the_count_of_files(self):
+        self.assertEqual(publish.neutral_summary(["a", "."], 2, 5), "Packages changed: `a`, `root`.\nFiles changed: 5.\n")
+        self.assertEqual(publish.neutral_summary(["a"], 3, 1), "Packages changed: `a` and 2 more.\nFiles changed: 1.\n")
+        self.assertEqual(publish.neutral_summary([], 1, 1), "Packages changed: other.\nFiles changed: 1.\n")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

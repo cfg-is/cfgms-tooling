@@ -48,6 +48,9 @@ export PIPELINE_WATCH_HEADS_CMD="${PIPELINE_WATCH_HEADS_CMD:-printf ''}"
 # The slow tier's gh-usage snapshot (#172) is a no-op unless a test runs it;
 # the watcher's own gh usage log goes to the sandbox, as on a host.
 export PIPELINE_WATCH_SNAPSHOT_CMD="${PIPELINE_WATCH_SNAPSHOT_CMD:-:}"
+# The review-run collect of the fast tick touches no host record folder unless
+# a test points it at a sandbox.
+export PIPELINE_WATCH_COLLECT_CMD="${PIPELINE_WATCH_COLLECT_CMD:-:}"
 export CFGMS_GH_USAGE_DIR="${TMP}/gh-usage"
 export CFGMS_GH_USAGE_CONTAINER_FILES="${TMP}/no-such-container-marker"
 # The held-question probe reads these sandbox folders, never the host clones.
@@ -1076,6 +1079,42 @@ check_not_contains "a restart does not report old files again" "${out}" "held_ne
 printf 'x\n' > "${HAND}/200-while-down.md"
 out="$(wstart)"
 check_contains "a file that came while the watcher was down is reported by the next start" "${out}" "EVENT handoff_new name=200-while-down.md"
+
+# --- the fast tick collects the review runs that ended ----------------------------
+# A keyed review's private findings are copied from its outbox at the next
+# collect. The fast tick runs the collect, so the copy is made soon after the
+# review container ends and not at some later review.
+COLLECT_LOG="${TMP}/collect.log"; : > "${COLLECT_LOG}"
+out="$(PIPELINE_WATCH_COLLECT_CMD="echo called >> '${COLLECT_LOG}'; printf 'EVENT bogus_collect\n'; printf 'collect_stderr_marker\n' >&2; exit 3" \
+  fast "sha-bbb" '')"
+check_eq "one fast tick runs the collect once" "$(wc -l < "${COLLECT_LOG}" | tr -d ' ')" "1"
+check_not_contains "collect output never becomes an event line" "${out}" "bogus_collect"
+check_not_contains "collect stderr is discarded too" "${out}" "collect_stderr_marker"
+out="$(PIPELINE_WATCH_COLLECT_CMD="exit 3" fast "sha-ccc" '')"
+check_contains "a failing collect does not stop the other events" "${out}" "EVENT merged develop_sha=sha-ccc"
+out="$(PIPELINE_WATCH_COLLECT_CMD="echo called >> '${COLLECT_LOG}'" slow '')"
+check_eq "a slow tick does not run the collect" "$(wc -l < "${COLLECT_LOG}" | tr -d ' ')" "1"
+
+# The real command: a keyed review that ended with a private findings file
+# gets its file copied by the fast tick, with a stand-in container runtime.
+RR_BASE="${TMP}/review-records"; RR_BIN="${TMP}/rr-runtime"
+cat > "${RR_BIN}" <<'RTEOF'
+#!/usr/bin/env bash
+case "$1" in ps) echo abc123 ;; inspect) echo "exited 0" ;; esac
+RTEOF
+chmod +x "${RR_BIN}"
+rr_head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+rr_line="$(CFGMS_REVIEW_RECORD_DIR="${RR_BASE}" python3 "${SCRIPT_DIR}/../review_record.py" start-keyed 4242 "${rr_head}" \
+  "0000000000000000000000000000000000000000000000000000000000000000")"
+rr_id="${rr_line%% *}"; rr_box="${rr_line#* }"
+printf 'A finding, invented.\n' > "${rr_box}/private-findings.md"
+printf '{"pr": 4242, "head": "%s", "verdict": "FAIL", "findings": 1}\n' "${rr_head}" > "${rr_box}/verdict.json"
+out="$(CFGMS_REVIEW_RECORD_DIR="${RR_BASE}" CFGMS_REVIEW_RECORD_DOCKER="${RR_BIN}" PIPELINE_WATCH_COLLECT_CMD="" \
+  fast "sha-ccc" '')"
+check_eq "the fast tick copied the private findings of the ended review" \
+  "$(cat "${RR_BASE}/private/${rr_id}.md" 2>/dev/null)" "A finding, invented."
+check_not_contains "the real collect prints no event" "${out}" "EVENT"
+check_eq "the ended review is counted" "$(ls "${RR_BASE}/runs" 2>/dev/null | wc -l | tr -d ' ')" "1"
 
 echo "--------------------------------------"
 printf 'ran %d, failed %d\n' "${ran}" "${fail}"
