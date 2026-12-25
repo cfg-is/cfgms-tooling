@@ -5629,14 +5629,14 @@ For a FAIL the second line is \`## Acceptance Review — FAIL\`; the other two l
 are the same. The epic run's supervisor reads the first two lines to wake the
 owner; the pipeline reads the third to know which commit the verdict is for.
 
-After those three lines the comment is PLAIN and SHORT. It says the verdict and,
-for each finding that can be said in plain words, its file and line and what must
-be true instead, in words that do not tell what the item is about (a defect in
-how the code is written or tested, a missing test, a wrong name). It quotes no
-criterion and it has no table of the item's criteria. A finding that cannot be
-said in plain words is only counted: end the comment with one line such as
-"2 more findings were given to the owner.", where the number is the number of
-such findings. The owner reads them in the private file.
+After those three lines the comment has exactly ONE more line: the count of all
+findings in the private file, those that cannot hurt included. Write
+"2 findings were given to the owner." with your number, or "No findings.".
+Nothing else, on a PASS and on a FAIL: no text of a finding, no file name or
+line, no criterion, no table, no \`### Findings to repair\` section and no other
+list, also when the agent definition asks for one. The owner reads every finding
+in the private file, so a finding that is only in your head or only in the
+comment is lost: write it there first.
 
 The order on a PASS: the files and the comment come FIRST, the enqueue SECOND. A
 PASS has \`findings\` 0 in verdict.json and no finding that can hurt in the private

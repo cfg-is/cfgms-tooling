@@ -1887,9 +1887,9 @@ order: `/review-verdict/private-findings.md` (every finding in full, and
 where each public text tells what the item is about), then
 `/review-verdict/verdict.json` (`pr`, `head`, `verdict`, `findings`: the
 count of findings that can hurt; a PASS has 0), then one public comment
-through `pipeline-helper.sh comment <PR> <file>`. The comment is plain: it
-quotes no criterion and names no weakness; a finding that cannot be said
-plainly is only counted ("N more findings were given to the owner.").
+through `pipeline-helper.sh comment <PR> <file>`. After its three fixed lines
+the comment has one line, the count of all findings ("N findings were given to
+the owner." or "No findings."): no text of a finding, no file name, no list.
 `pipeline-helper.sh comment`, `comment-inline`, `edit-body` and
 `append-section` read the target: a pull request whose head branch is keyed
 passes the text (a private 0600 copy, the same file that is sent; `gh` gets no
