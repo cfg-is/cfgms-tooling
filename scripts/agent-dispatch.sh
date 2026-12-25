@@ -3702,7 +3702,9 @@ REVIEW_PROMPT_FILE=".acceptance-review-prompt.md"
 # The PASS rule of the review prompts (canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge).
 # The prompt wins over the agent file, so every prompt that lets a reviewer PASS carries the whole
 # rule from here, in one place. Single quotes: the backticks stay text.
-REVIEW_PASS_RULE='PASS: no required check fails or is pending, there is no GHAS output, no Code-Reference FAIL, no rule of the agent file that says FAIL applies, and no finding can hurt (unclear means it can). Every PASS ends with the section `### Findings to repair`: every finding, one item each as `- R<n>: <file>: <text>`, or the single line `- none`.'
+# REVIEW_PASS_WHEN alone is for a keyed slice: its public comment has no list of findings.
+REVIEW_PASS_WHEN='PASS: no required check fails or is pending, there is no GHAS output, no Code-Reference FAIL, no rule of the agent file that says FAIL applies, and no finding can hurt (unclear means it can).'
+REVIEW_PASS_RULE="$REVIEW_PASS_WHEN"' Every PASS ends with the section `### Findings to repair`: every finding, one item each as `- R<n>: <file>: <text>`, or the single line `- none`.'
 # What the record file counts (scripts/fsm/review_record.py): findings that CAN HURT.
 REVIEW_RECORD_RULE='In the record file, "findings" is the number of findings that can hurt. A PASS has "findings": 0; a finding that cannot hurt goes under `### Findings to repair` in the comment, not in this number.'
 DISPATCH_CLONE_ARTIFACTS=("$REVIEW_PROMPT_FILE")
@@ -5629,14 +5631,14 @@ For a FAIL the second line is \`## Acceptance Review — FAIL\`; the other two l
 are the same. The epic run's supervisor reads the first two lines to wake the
 owner; the pipeline reads the third to know which commit the verdict is for.
 
-After those three lines the comment is PLAIN and SHORT. It says the verdict and,
-for each finding that can be said in plain words, its file and line and what must
-be true instead, in words that do not tell what the item is about (a defect in
-how the code is written or tested, a missing test, a wrong name). It quotes no
-criterion and it has no table of the item's criteria. A finding that cannot be
-said in plain words is only counted: end the comment with one line such as
-"2 more findings were given to the owner.", where the number is the number of
-such findings. The owner reads them in the private file.
+After those three lines the comment has exactly ONE more line: the count of all
+findings in the private file, those that cannot hurt included. Write
+"2 findings were given to the owner." with your number, or "No findings.".
+Nothing else, on a PASS and on a FAIL: no text of a finding, no file name or
+line, no criterion, no table, no \`### Findings to repair\` section and no other
+list, also when the agent definition asks for one. The owner reads every finding
+in the private file, so a finding that is only in your head or only in the
+comment is lost: write it there first.
 
 The order on a PASS: the files and the comment come FIRST, the enqueue SECOND. A
 PASS has \`findings\` 0 in verdict.json and no finding that can hurt in the private
@@ -5644,7 +5646,7 @@ file. The comment has no "Enqueued" line.
 
 Then take exactly ONE of these closing actions:
 
-- **${REVIEW_PASS_RULE}**: after the PASS comment is posted, enqueue with
+- **${REVIEW_PASS_WHEN}**: after the PASS comment is posted, enqueue with
   \`${TRUSTED_ROOT}/.claude/tooling/scripts/po-act.sh enqueue ${pr_num} --head ${pr_head_review}\`
   and NO story argument (a story argument adds a closing reference; that would
   close the work item when this slice merges). \`ENQUEUED\` or \`ALREADY_QUEUED\` in its
