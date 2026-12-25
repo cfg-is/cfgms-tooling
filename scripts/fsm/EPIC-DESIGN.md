@@ -1957,7 +1957,10 @@ the owner." or "No findings."): no text of a finding, no file name, no list. The
 (`public-text-check.py --shape review`, refusal `PUBLIC_TEXT_SHAPE_REFUSED`) on
 the `comment` verb for a keyed pull request: the four lines of a verdict, or
 the one WAIT line `The review waits for the checks to finish.`, and nothing
-else. A comment of the same helper in any other form (an audit comment, a
+else, after spaces at line ends and blank lines at the ends are stripped (the
+stripped text is what is posted). `edit-body`, `append-section` and `comment-inline`
+are refused on a keyed pull request (`PUBLIC_TEXT_KEYED_REFUSED`; no caller needs
+them there). A comment of the same helper in any other form (an audit comment, a
 repair note) is refused on a keyed pull request on purpose. The round comment of
 the supervisor and `po-act.sh rerun` post through their own fixed forms.
 `pipeline-helper.sh comment`, `comment-inline`, `edit-body` and

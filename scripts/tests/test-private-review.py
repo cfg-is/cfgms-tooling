@@ -702,6 +702,17 @@ class ClaimFile(Base):
         self.assertIn("Invented claim of an older run.", text)
         self.assertNotIn("Invented second round.", text)
 
+    def test_a_large_state_file_with_a_bad_line_still_finds_the_head(self):
+        d = make_run(self.runs, "run-a")
+        self.put(d, 2, 1, "x\n")
+        with open(os.path.join(d, "state.jsonl"), "w") as fh:
+            fh.write("not json\n")
+            pad = '{"type":"noise","pad":"' + "p" * 1000 + '"}\n'
+            for _ in range(70 * 1024):
+                fh.write(pad)
+            fh.write(json.dumps({"type": "slice_published", "slice": 2, "round": 1, "sha": H1, "pr": 7}) + "\n")
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", H1), "file:" + os.path.join(d, "review-claim-s2.md"))
+
     def test_round_ten_comes_after_round_nine(self):
         d = make_run(self.runs, "run-a")
         self.put(d, 1, 10, "ten\n")
@@ -774,10 +785,33 @@ class CommentShape(Base):
                   self.PASS.replace("PASS", "MAYBE"),
                   self.PASS.replace("Reviewed head: " + H1, "Reviewed head: abc"),
                   self.PASS.replace("<!-- cfgms-acceptance-review -->\n", ""),
-                  "\n" + self.PASS,
                   self.PASS.replace("No findings.", "### Findings to repair\n- R1: a.go: x"),
                   self.WAIT + "More.\n", ""):
             self.assertEqual(self.shape(t), (5, "PUBLIC_TEXT_SHAPE_REFUSED"), repr(t))
+
+    def test_spaces_at_line_ends_and_blank_lines_at_the_ends_are_stripped_and_the_file_is_rewritten(self):
+        lines = self.PASS.rstrip("\n").split("\n")
+        sloppy = "\n\n  \n" + "  \n".join(lines) + " \t\n\n\n"
+        path = os.path.join(self.tmp.name, "c.md")
+        self.assertEqual(self.shape(sloppy), (0, ""))
+        with open(path) as fh:
+            self.assertEqual(fh.read(), self.PASS)
+
+    def test_other_dashes_and_inner_changes_stay_refused(self):
+        for t in (self.PASS.replace("\u2014", "-"), self.PASS.replace("\u2014", "\u2013"),
+                  self.PASS.replace("\n", "\n\n", 1), self.PASS.replace("## ", " ## ")):
+            self.assertEqual(self.shape(t), (5, "PUBLIC_TEXT_SHAPE_REFUSED"), repr(t))
+
+    def test_refuse_keyed_refuses_a_keyed_branch_only(self):
+        path = os.path.join(self.tmp.name, "c.md")
+        with open(path, "w") as fh:
+            fh.write("plain\n")
+        for branch, want in ((KEYED_BRANCH, (6, "PUBLIC_TEXT_KEYED_REFUSED")),
+                             ("feature/slice-BAD-1", (6, "PUBLIC_TEXT_KEYED_REFUSED")),
+                             ("feature/story-12-x", (0, ""))):
+            r = subprocess.run([sys.executable, "-I", CHECK, "check", branch, path, "--refuse-keyed"],
+                               capture_output=True, text=True)
+            self.assertEqual((r.returncode, r.stdout.strip()), want, branch)
 
     def test_a_branch_that_is_not_keyed_is_not_shaped(self):
         self.assertEqual(self.shape("A plain sentence.\n", branch="feature/story-12-x"), (0, ""))

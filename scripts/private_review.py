@@ -274,20 +274,40 @@ def write_verdict_terms(token, item_id):
     return f"file:{dest}"
 
 
-STATE_CAP = 64 * 1024 * 1024
 SCOPE_RE = re.compile(r"s([1-9][0-9]{0,2})r([1-9][0-9]{0,3})")
 HEAD_RE = re.compile(r"[0-9a-f]{40}")
+
+
+def regular_lines(path):
+    """The lines of a regular file (opened as read_regular does: no link, no
+    blocking, no cap), one at a time. Nothing for a file that is no regular
+    file or cannot be read."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+    except OSError:
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return
+        fh = os.fdopen(fd, "rb")
+    except OSError:
+        os.close(fd)
+        return
+    with fh:
+        try:
+            for raw in fh:
+                yield raw.decode("utf-8", "replace")
+        except OSError:
+            return
 
 
 def published_rounds(run_dir, slice_no):
     """{sha: round} of the heads that this run published for slice <n>, from
     its state records: `slice_published` (with its round) and the `commit`
     step of a publish (scope `s<n>r<k>`, which an older run has too)."""
-    data = read_regular(run_dir / "state.jsonl", STATE_CAP)
-    if data is None:
-        return {}
     commits, published = {}, []
-    for line in data.decode("utf-8", "replace").splitlines():
+    for line in regular_lines(run_dir / "state.jsonl"):
         try:
             rec = json.loads(line)
         except ValueError:
