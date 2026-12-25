@@ -231,6 +231,9 @@ class Hit:
     term: str       # private: rejected.md and the host only
 
     def private_line(self):
+        if self.kind == OLD_BEHAVIOUR:
+            return (f"{self.where}: the text tells what the code did before ({self.term}); "
+                    "say only what the code does now")
         return f"{self.where}: {self.kind} ({self.term})"
 
     def to_dict(self):
@@ -238,6 +241,30 @@ class Hit:
         place has no file path (a path can hold the term): `path`, `file
         line <n>`, `file lines <a>-<b>`, or the name of the text."""
         return {"where": safe_where(self.where), "kind": self.kind}
+
+
+#: The kind of a hit of OLD_BEHAVIOUR_PHRASES.
+OLD_BEHAVIOUR = "old_behaviour"
+
+#: A second net for the added comment, doc and string lines of a private run.
+#: The first net compares words with the item; it cannot judge meaning, and a
+#: line that says what the code did before, or what is still open, tells a
+#: reader about the weakness without one word of the item. A short list: the
+#: phrases that mean "the old code was different". "used to" is a hit unless
+#: it follows a form of "be" ("is used to sign").
+OLD_BEHAVIOUR_PHRASES = (
+    ("until now", re.compile(r"\buntil now\b", re.I)),
+    ("previously", re.compile(r"\bpreviously\b", re.I)),
+    ("before this change", re.compile(r"\bbefore this change\b", re.I)),
+    ("used to", re.compile(r"(?<!\bis )(?<!\bare )(?<!\bbe )(?<!\bwas )(?<!\bwere )"
+                           r"(?<!\bbeen )(?<!\bbeing )\bused to\b", re.I)),
+    ("not in this slice", re.compile(r"\bnot in this slice\b", re.I)),
+)
+
+
+def old_behaviour_hits(where, text):
+    """[Hit] for each phrase of OLD_BEHAVIOUR_PHRASES in `text`."""
+    return [Hit(where, OLD_BEHAVIOUR, name) for name, rx in OLD_BEHAVIOUR_PHRASES if rx.search(text)]
 
 
 _WHERE_LINES = re.compile(r" (lines? [0-9]+(?:-[0-9]+)?)$")
@@ -504,6 +531,13 @@ class Guard:
             else:
                 scans = prose_scans(path, lines)
             parts_of = union_parts(scans)
+            if not (binary or dep or is_lock_file(path)):
+                # prose that is new (not verbatim in the base) must say what
+                # the code does now (OLD_BEHAVIOUR_PHRASES)
+                for ln, _t in lines:
+                    for part in parts_of.get(ln, []):
+                        if not public(part):
+                            out += old_behaviour_hits(f"{path} line {ln}", part)
             # the deny check of a dependency line reads it without its
             # package names, URLs and versions (the owner cannot reword them)
             deny_of = ({ln: [dependency_text(path, t)] for ln, t in lines} if dep else None)

@@ -57,10 +57,18 @@ by itself: it builds, its tests pass, and it can merge alone.
 2. Write a claim file: what this slice delivers, one sentence on which part
    of the Goal it makes true, which success criteria it covers, and how you
    checked it. Keep the claim file in `/tmp`, and keep no copy of it under
-   `/memory/`. The claim is published, and it is compared with the files
-   in `/memory/` and `/canon/`: a claim that holds the whole content of
-   one of them, a copy of the claim itself too, is refused. Write the claim in
-   your own words, not with text copied from `state.md`, a verdict or canon.
+   `/memory/`. In a private run (`"private": true` in
+   `/fsm/context/session.json`) the claim and the subject go to the reviewer
+   only: the pull request has a fixed title and body that the host makes from
+   the diff, and none of your words are in them. Say what you need the
+   reviewer to know. In every other run the claim is published. In every run
+   it is compared with the files in `/memory/` and `/canon/`: a claim that
+   holds the whole content of one of them, a copy of the claim itself too, is
+   refused. Write the claim in your own words, not with text copied from
+   `state.md`, a verdict or canon. In a private run the code comments, the
+   test names and the docs are still public: say only what the code does now,
+   never what it did before (`until now`, `previously`, `used to`) or what is
+   still open (`not in this slice`).
 3. Run:
 
    ```

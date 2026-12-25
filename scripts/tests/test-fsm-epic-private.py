@@ -31,6 +31,8 @@ from fsm_epiclib import DONE, EpicRunCase, submit, write  # noqa: E402
 import publicguard  # noqa: E402
 import workkey  # noqa: E402
 
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+
 TOKEN = "k7m2q7xa"
 N = workkey.number_of(TOKEN)
 TITLE = "Session entries vanish when a controller node restarts"
@@ -105,14 +107,18 @@ class TestPrivateRun(PrivateCase):
         rc, out = self.finish()
         self.assertEqual(rc, 0, out + self.debug())
 
-        self.assertEqual(pr["title"], "src: say hello")
-        self.assertIn("Adds Hello().", pr["body"])
+        # the title and body are the fixed form the host makes, not the owner's words
+        self.assertEqual(pr["title"], "src: update src")
+        self.assertNotIn("Adds Hello().", pr["body"])
+        self.assertNotIn("say hello", pr["body"])
+        self.assertTrue(pr["body"].startswith("Packages changed: `src`.\nFiles changed: 1.\n"), pr["body"])
         self.assertTrue(pr["body"].rstrip().endswith("Slice 1."), pr["body"])
         public_rid = f"w-{TOKEN}-{self.run_dir.name.split('-', 2)[2]}"
         self.assertIn(f"FSM run: `{public_rid}.s1r1`", pr["body"])
         msg = git(self.f.remote, "log", "-1", "--format=%B", head)
         self.assertIn(f"FSM-Run: {public_rid}.s1r1", msg)
-        self.assertTrue(msg.startswith("src: say hello\n"), msg)
+        self.assertTrue(msg.startswith("src: update src\n"), msg)
+        self.assertNotIn("say hello", msg)
         # no WIP branch, no epic label, no issue call
         heads = git(self.f.remote, "for-each-ref", "--format=%(refname:short)", "refs/heads").split()
         self.assertEqual(sorted(heads), sorted(["develop", f"feature/slice-{TOKEN}-1"]))
@@ -160,7 +166,7 @@ class TestPrivateRun(PrivateCase):
         last = [r for r in self.recs("slice_transition") if r["slice"] == 1][-1]["ctx"]
         self.assertEqual(last["round_budget"], 2)        # only the first submit took a round
         self.assertEqual(last["free_bases"], ["guard:1", "guard:2", "guard:3", "guard:4"])
-        self.assertEqual(pr["title"], "src: add A2")
+        self.assertEqual(pr["title"], "src: update src")
         notes = [r["public_text_refused"] for r in self.recs("note") if "public_text_refused" in r]
         kinds = [sorted({h["kind"] for h in n}) for n in notes]
         self.assertEqual(kinds, [["deny_word"], ["item_term"], ["item_term"], ["number"]])
@@ -355,35 +361,43 @@ class TestPrivatePublishCheck(PrivateCase):
         self.assertNotIn("diff_unreadable", self.slice_reasons())
         self.assert_nothing_private_is_public()
 
-    def test_a_hit_that_appears_only_at_publish_is_refused_then_reworded(self):
+    def test_a_hit_that_appears_only_at_publish_in_every_package_name_is_refused(self):
         # the term is added to the check data while the slice is validated:
-        # the submit's check passed, the publish check refuses the title
+        # the submit's check passed, the publish check refuses the only package
         self.f.plan({"owner": [
             [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
-             submit(1, subject="src: say hello", claim="Adds Hello().\n")],
-            # the same tree with new words: a new round, not "no change"
-            [submit(1, subject="src: add a greeting", claim="Adds Hello().\n")],
-            [DONE],
-        ], "validate_hooks": {"0": [{"guard": "term", "term": "say hello"}]}})
+             submit(1, subject="src: add a greeting", claim="Adds Hello().\n")],
+            [BLOCKED],
+        ], "validate_hooks": {"0": [{"guard": "term", "term": "src"}]}})
         self.launch_private()
-        self.wait_for("the publish refusal", lambda: "public_text_refused" in self.slice_reasons())
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out + self.debug())
+        self.assertIn("public_text_refused", self.slice_reasons())
         self.assert_nothing_published()
         rejected = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
-        self.assertIn("say hello", rejected)
-        self.assertIn("The same tree may be submitted again", rejected)
+        self.assertIn("src", rejected)
+        # the term is in rejected.md only: not in the state, not in the log
+        notes = [r["public_text_refused"] for r in self.recs("note") if "public_text_refused" in r]
+        self.assertEqual([sorted({h["kind"] for h in n}) for n in notes], [["item_term"]])
+        self.assertNotIn('"term"', (self.run_dir / "state.jsonl").read_text())
+        self.assert_nothing_private_is_public()
+
+    def test_a_package_name_that_hits_is_left_out_and_the_others_are_shown(self):
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n\nfunc Hello() string { return \"hello\" }\n"),
+             write("lib/x.go", "package lib\n\nfunc X() int { return 1 }\n"),
+             submit(1, subject="src: add a greeting", claim="Adds Hello().\n")],
+            [DONE],
+        ], "validate_hooks": {"0": [{"guard": "term", "term": "src"}]}})
+        self.launch_private()
         pr = self.wait_pr(1)
-        self.assertEqual(pr["title"], "src: add a greeting")
+        self.assertEqual(pr["title"], "lib: update lib and 1 more")
+        self.assertIn("Packages changed: `lib` and 1 more.", pr["body"])
+        self.assertIn("Files changed: 2.", pr["body"])
+        self.assertNotIn("src", pr["body"])
         self.merge(pr)
         rc, out = self.finish()
         self.assertEqual(rc, 0, out + self.debug())
-        self.assertEqual([x["exit"] for x in self.submits()], [0, 0])
-        # the term is in rejected.md only: not in the state, not in the log
-        self.assertNotIn("say hello", (self.run_dir / "state.jsonl").read_text())
-        self.assertNotIn("say hello", (self.run_dir / "logs" / "supervisor.log").read_text())
-        notes = [r["public_text_refused"] for r in self.recs("note") if "public_text_refused" in r]
-        self.assertEqual([sorted({h["kind"] for h in n}) for n in notes], [["item_term"]])
-        self.assertNotIn("say hello", self.everything_public())
-        self.assert_nothing_private_is_public()
 
     def test_a_judge_verdict_file_name_in_the_claim_is_refused(self):
         vdir = self.memory / "areas" / "steward" / "epics" / str(N) / "verdicts"
@@ -404,6 +418,165 @@ class TestPrivatePublishCheck(PrivateCase):
         self.assertIn("item_term", self.submits()[0]["output"] + json.dumps(
             [r for r in self.recs("note") if "public_text_refused" in r]))
         self.assertNotIn("keep-entries-in-store", self.everything_public())
+
+
+MARK1 = "Zk41 unique marker sentence about round one."
+MARK2 = "Zk42 unique marker sentence about round two."
+SUBJ1 = "src: zqsubjectone"
+SUBJ2 = "lib: zqsubjecttwo"
+
+
+class TestNeutralText(PrivateCase):
+    """What the owner writes in a claim or a subject of a private run goes to
+    the reviewer only. GitHub gets a fixed form made by the host."""
+
+    def sent_to_github(self):
+        text = self.everything_public()
+        for r in self.f.records("gh"):
+            text += "\n" + json.dumps(r)
+        return text
+
+    def assert_no_marker(self, *marks):
+        text = self.sent_to_github()
+        for mark in marks:
+            self.assertNotIn(mark, text)
+            self.assertNotIn(mark.lower(), text.lower())
+
+    def two_rounds(self, env=None):
+        self.f.plan({"owner": [
+            [write("src/a.go", "package src\n\nvar A = 1\n"),
+             submit(1, subject=SUBJ1, claim=MARK1 + "\n"),
+             {"op": "wait_pr", "slice": 1},
+             write("lib/b.go", "package lib\n\nvar B = 2\n"),
+             submit(1, subject=SUBJ2, claim=MARK2 + "\n")],
+            [DONE],
+        ]})
+        self.launch_private(env=env)
+
+    def test_round_one_sends_no_word_of_the_claim_or_the_subject(self):
+        self.f.plan({"owner": [
+            [write("src/a.go", "package src\n\nvar A = 1\n"),
+             submit(1, subject=SUBJ1, claim=MARK1 + "\n")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assert_no_marker(MARK1, "zqsubjectone")
+        head = self.f.remote_head(f"feature/slice-{TOKEN}-1")
+        msg = git(self.f.remote, "log", "-1", "--format=%B", head)
+        self.assertTrue(msg.startswith("src: update src\n"), msg)
+        self.assertEqual(pr["title"], "src: update src")
+        self.assertNotIn(MARK1, pr["body"])
+
+    def test_round_two_replaces_the_body_and_the_title_with_the_new_fixed_form(self):
+        self.two_rounds()
+        self.wait_for("round 2 on the pull request",
+                      lambda: len(self.recs("slice_published")) == 2 and self.open_pr(1))
+        pr = self.open_pr(1)
+        self.assertEqual(pr["title"], "lib: update lib, src")
+        self.assertTrue(pr["body"].startswith("Packages changed: `lib`, `src`.\nFiles changed: 2.\n"),
+                        pr["body"])
+        self.assertTrue(pr["body"].rstrip().endswith("Slice 1."), pr["body"])
+        self.assertEqual(len(pr["comments"]), 1)
+        comment = pr["comments"][0]["body"]
+        self.assertIn("## Slice round 2", comment)
+        self.assertIn("Files changed: 2.", comment)
+        head = self.f.remote_head(f"feature/slice-{TOKEN}-1")
+        self.assertTrue(git(self.f.remote, "log", "-1", "--format=%B", head).startswith(
+            "lib: update lib, src\n"))
+        self.assert_no_marker(MARK1, MARK2, "zqsubjectone", "zqsubjecttwo")
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assert_no_marker(MARK1, MARK2, "zqsubjectone", "zqsubjecttwo")
+
+    def test_a_publish_that_crashed_between_the_title_and_the_body_is_finished_once(self):
+        self.two_rounds(env={"FSM_FAKE_GH_KILL_ON": "pr-title-after"})
+        rc, out = self.finish()
+        self.assertEqual(rc, -9, out)
+        pr = [p for p in self.f.gh()["prs"] if p["state"] == "OPEN"][0]
+        self.assertEqual(pr["title"], "lib: update lib, src")      # replaced, then the crash
+        self.assertNotIn("`lib`", pr["body"])                       # the body is still round 1
+        self.launch("resume", self.run_dir.name)
+        self.wait_for("the replaced body", lambda: "`lib`, `src`" in self.open_pr(1)["body"])
+        self.wait_for("round 2 recorded", lambda: len(self.recs("slice_published")) == 2)
+        pr = self.open_pr(1)
+        self.assertEqual(pr["title"], "lib: update lib, src")
+        self.assertEqual(len(pr["comments"]), 1)
+        self.assertIn("## Slice round 2", pr["comments"][0]["body"])
+        self.assert_no_marker(MARK1, MARK2, "zqsubjectone", "zqsubjecttwo")
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+
+    def test_a_publish_that_crashed_after_the_body_still_posts_the_round_comment_once(self):
+        # the body of the pull request already holds this round's run line, so a
+        # retry must not take the pull request for one that this publish created
+        self.two_rounds(env={"FSM_FAKE_GH_KILL_ON": "pr-body-after"})
+        rc, out = self.finish()
+        self.assertEqual(rc, -9, out)
+        pr = [p for p in self.f.gh()["prs"] if p["state"] == "OPEN"][0]
+        self.assertIn("`lib`, `src`", pr["body"])
+        self.assertEqual(pr["comments"], [])
+        self.launch("resume", self.run_dir.name)
+        self.wait_for("the round comment", lambda: self.open_pr(1) and self.open_pr(1)["comments"])
+        self.wait_for("round 2 recorded", lambda: len(self.recs("slice_published")) == 2)
+        pr = self.open_pr(1)
+        self.assertEqual(len(pr["comments"]), 1)
+        self.assertIn("## Slice round 2", pr["comments"][0]["body"])
+        self.assert_no_marker(MARK1, MARK2, "zqsubjectone", "zqsubjecttwo")
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+
+    def test_a_comment_that_tells_what_the_code_did_before_is_refused_at_submit(self):
+        self.f.plan({"owner": [
+            [write("src/a.go", "package src\n\n// Until now the value was global; it is per call.\nvar A = 1\n"),
+             submit(1, subject="src: add a", expect=1),
+             write("src/a.go", "package src\n\n// The value is per call.\nvar A = 1\n"),
+             submit(1, subject="src: add a")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        rejected = (self.run_dir / "context" / "slices" / "1" / "rejected.md").read_text()
+        self.assertIn("say only what the code does now", rejected)
+        self.assertIn("src/a.go line 3", rejected)
+        notes = [r["public_text_refused"] for r in self.recs("note") if "public_text_refused" in r]
+        self.assertEqual([sorted({h["kind"] for h in n}) for n in notes], [["old_behaviour"]])
+        self.assertNotIn("Until now", json.dumps(notes))
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        self.assertEqual([x["exit"] for x in self.submits()], [1, 0])
+
+    def test_the_reviewer_gets_the_claim_through_the_private_file(self):
+        self.two_rounds()
+        self.wait_for("round 2 on the pull request",
+                      lambda: len(self.recs("slice_published")) == 2 and self.open_pr(1))
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        import private_review
+        saved = os.environ.get("CFGMS_FSM_RUNS_DIR")
+        os.environ["CFGMS_FSM_RUNS_DIR"] = str(self.run_dir.parent)
+        try:
+            res = private_review.write_claim_file(TOKEN, ITEM, "1")
+        finally:
+            if saved is None:
+                os.environ.pop("CFGMS_FSM_RUNS_DIR")
+            else:
+                os.environ["CFGMS_FSM_RUNS_DIR"] = saved
+        self.assertTrue(res.startswith("file:"), res)
+        text = Path(res[5:]).read_text()
+        self.assertIn(MARK1, text)
+        self.assertIn(MARK2, text)
+        self.assertIn(SUBJ1, text)
+        self.assertIn(SUBJ2, text)
+        self.assertLess(text.index(MARK1), text.index(MARK2))
 
 
 class TestPrivateGates(PrivateCase):

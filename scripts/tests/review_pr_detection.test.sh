@@ -40,8 +40,13 @@ seed_trusted_sources() {
 # private run on this host, with its run.json and public-text guard data (the
 # invented item below). Used by the keyed-slice review tests.
 make_guard_run() {
-  local runs="$1" token="$2" item="$3" name="${4:-run-a}"
+  local runs="$1" token="$2" item="$3" name="${4:-run-a}" noclaim="${5:-}"
   mkdir -p "$runs/$name"
+  # the owner's claim of slice 2, round 1 (private: the reviewer reads it)
+  if [[ -z "$noclaim" ]]; then
+    printf 'Zq81 invented claim marker sentence.\n' > "$runs/$name/slice-2-r1-claim.md"
+    printf 'src: add an invented thing\n' > "$runs/$name/slice-2-r1-subject.txt"
+  fi
   printf '{"public_token": "%s", "item_id": "%s", "private": true}\n' "$token" "$item" > "$runs/$name/run.json"
   (cd "$SCRIPT_DIR/../fsm" && python3 -c '
 import sys, workkey, publicguard
@@ -1160,6 +1165,10 @@ assert_adv "keyed: the run's outbox is mounted at /review-verdict, and only the 
 assert_adv "keyed: the deny data is mounted read-only, and the guard file is named" 'grep -qxF "${KEYED_RUNS}/run-a/public-guard.json:/review-deny/public-guard.json:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_PUBLIC_GUARD_FILE=/review-deny/public-guard.json" "$PR_ROOT/docker-args.txt"'
 assert_adv "keyed: the verdict names are mounted read-only from the run folder, and named in the environment" 'grep -qxF "${KEYED_RUNS}/run-a/verdict-terms.json:/review-deny/verdict-terms.json:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_PUBLIC_VERDICT_TERMS_FILE=/review-deny/verdict-terms.json" "$PR_ROOT/docker-args.txt"'
 assert_adv "keyed: the terms file is private (0600) and a list" '[[ "$(stat -c %a "${KEYED_RUNS}/run-a/verdict-terms.json")" == 600 ]] && python3 -c "import json,sys; assert isinstance(json.load(open(sys.argv[1])), list)" "${KEYED_RUNS}/run-a/verdict-terms.json"'
+assert_adv "keyed: the owner's claim is mounted read-only for the reviewer, and named in the environment" 'grep -qxF "${KEYED_RUNS}/run-a/review-claim-s2.md:/review-deny/slice-claim.md:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_SLICE_CLAIM_FILE=/review-deny/slice-claim.md" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the claim file holds the claim, and is private (0600)" 'grep -qF "Zq81 invented claim marker sentence." "${KEYED_RUNS}/run-a/review-claim-s2.md" && [[ "$(stat -c %a "${KEYED_RUNS}/run-a/review-claim-s2.md")" == 600 ]]'
+assert_adv "keyed: the claim is in no prompt, no argument and no output" '! grep -qF "Zq81" "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/launch-keyed.out"'
+assert_adv "keyed: the prompt sends the reviewer to the claim file and says the body is a fixed form" 'grep -qF "/review-deny/slice-claim.md" "$PR_ROOT/prompt.md" && grep -qF "The claim is not in them." "$PR_ROOT/prompt.md"'
 KEYED_RUN_ID=$(sed -n 's/^REVIEW_RUN:4242:\(r[0-9TZ-]*[0-9a-f]\{16\}\):.*$/\1/p' "$PR_ROOT/launch-keyed.out" | head -n 1)
 # the run is still pending, or it was counted already (a keyed run's counted record has the private_findings field)
 assert_adv "keyed: the run is recorded as keyed (start-keyed)" '[[ -n "$KEYED_RUN_ID" ]] && { grep -q "\"keyed\": true" "$PR_ROOT/home/.local/state/cfgms/review-verdicts/pending/${KEYED_RUN_ID}.json" 2>/dev/null || grep -q "\"private_findings\"" "$PR_ROOT/home/.local/state/cfgms/review-verdicts/runs/${KEYED_RUN_ID}.json" 2>/dev/null; }'
@@ -1190,6 +1199,9 @@ KI='{"title":"t","body":"<!-- private-security-draft -->\nx","issue_num":5}' key
 keyed_refused k-hasissue not_a_private_item
 KR="$PR_ROOT/no-runs" keyed_launch k-noguard
 keyed_refused k-noguard private_guard_unavailable
+make_guard_run "$PR_ROOT/fsm-runs-noclaim" k7m2q5xa "$KEYED_ITEM_ID" run-a noclaim
+KR="$PR_ROOT/fsm-runs-noclaim" keyed_launch k-noclaim
+keyed_refused k-noclaim private_claim_unavailable
 make_guard_run "$PR_ROOT/fsm-runs-other" k7m2q5xa PVTI_someotheritem
 KR="$PR_ROOT/fsm-runs-other" keyed_launch k-otherguard
 keyed_refused k-otherguard private_guard_unavailable

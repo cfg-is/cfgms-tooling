@@ -379,6 +379,58 @@ def probe_diff(path, lines):
     return hdr + "".join("+" + ln + "\n" for ln in lines)
 
 
+class TestOldBehaviourPhrases(unittest.TestCase):
+    """A second net for the added lines of a private run: a comment or a doc
+    line that tells what the code did before. The first net (the words of the
+    item) cannot judge meaning; the owner is told to say only what the code
+    does now."""
+
+    def setUp(self):
+        self.g, _ = guard()
+
+    def hits(self, path, lines):
+        return [h for h in self.g.check_diff(probe_diff(path, lines)) if h.kind == "old_behaviour"]
+
+    def test_each_phrase_in_a_comment_is_refused(self):
+        for text in ("// Until now the cache was shared by all callers.",
+                     "// Previously this ran twice.",
+                     "// Before this change the list was sorted late.",
+                     "// This used to return nil.",
+                     "// Not in this slice: the second store."):
+            hits = self.hits("pkg/a/x.go", ["package a", text])
+            self.assertEqual([h.where for h in hits], ["pkg/a/x.go line 2"], text)
+
+    def test_the_phrase_is_found_in_other_comment_styles_and_in_docs(self):
+        self.assertTrue(self.hits("tool/x.py", ["x = 1  # until now it did not"]))
+        self.assertTrue(self.hits("tool/x.sh", ["# previously a loop"]))
+        self.assertTrue(self.hits("docs/a.md", ["The list used to be sorted."]))
+        self.assertTrue(self.hits("pkg/a/x.go", ["/*", " * Until now a global.", " */"]))
+
+    def test_case_does_not_matter(self):
+        self.assertTrue(self.hits("pkg/a/x.go", ["// UNTIL NOW it was global"]))
+        self.assertTrue(self.hits("pkg/a/x.go", ["// Not In This Slice"]))
+
+    def test_plain_present_tense_text_and_code_are_not_refused(self):
+        for lines in (["// The key is used to sign the entry."],
+                      ["// It is used to verify the hash; the keys are used to sign."],
+                      ["// Returns the previous value."],
+                      ["// Runs before the request is parsed."],
+                      ["previouslyLoaded := true", "untilNow := 1"],
+                      ["// Sorts the list by name."]):
+            self.assertEqual(self.hits("pkg/a/x.go", ["package a"] + lines), [], lines)
+
+    def test_a_dependency_file_and_a_removed_line_are_not_read(self):
+        self.assertEqual(self.hits("go.sum", ["example.com/used-to v1.0.0 h1:abc="]), [])
+        diff = ("diff --git a/pkg/a/x.go b/pkg/a/x.go\n--- a/pkg/a/x.go\n+++ b/pkg/a/x.go\n"
+                "@@ -1,1 +1,1 @@\n-// Until now a global.\n+// A shared cache.\n")
+        self.assertEqual([h for h in self.g.check_diff(diff) if h.kind == "old_behaviour"], [])
+
+    def test_the_owner_is_told_what_to_do_and_the_state_keeps_the_kind_only(self):
+        h = self.hits("pkg/a/x.go", ["package a", "// Until now it was global."])[0]
+        self.assertIn("what the code does now", h.private_line())
+        self.assertEqual(h.to_dict(), {"where": "file line 2", "kind": "old_behaviour"})
+
+
 class TestReviewProbes(unittest.TestCase):
     """The probes of the #245 review (texts and diffs that must be refused)."""
 

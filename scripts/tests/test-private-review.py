@@ -610,6 +610,70 @@ class VerdictNames(Base):
         self.assertTrue(r.stdout.startswith("file:"))
 
 
+class ClaimFile(Base):
+    """The owner's claim of a slice goes to the reviewer through a private
+    file of the run folder, never into a public text."""
+
+    MARK = "Unique marker sentence zq81 about the claim."
+
+    def put(self, d, n, rnd, claim, subject="src: add a thing"):
+        with open(os.path.join(d, "slice-%d-r%d-claim.md" % (n, rnd)), "w") as fh:
+            fh.write(claim)
+        with open(os.path.join(d, "slice-%d-r%d-subject.txt" % (n, rnd)), "w") as fh:
+            fh.write(subject)
+
+    def test_the_file_holds_every_round_of_the_slice_in_order_and_is_private(self):
+        d = make_run(self.runs, "run-a")
+        self.put(d, 2, 1, self.MARK + " round one\n")
+        self.put(d, 2, 2, "Second round words.\n", subject="src: second")
+        self.put(d, 3, 1, "Another slice claim.\n")
+        out = pr.write_claim_file(TOKEN, ITEM, "2")
+        f = os.path.join(d, "review-claim-s2.md")
+        self.assertEqual(out, "file:" + f)
+        self.assertEqual(oct(os.stat(f).st_mode & 0o777), "0o600")
+        with open(f) as fh:
+            text = fh.read()
+        self.assertLess(text.index("round one"), text.index("Second round words."))
+        self.assertIn("src: second", text)
+        self.assertNotIn("Another slice claim.", text)
+
+    def test_round_ten_comes_after_round_nine(self):
+        d = make_run(self.runs, "run-a")
+        self.put(d, 1, 10, "ten\n")
+        self.put(d, 1, 9, "nine\n")
+        pr.write_claim_file(TOKEN, ITEM, "1")
+        with open(os.path.join(d, "review-claim-s1.md")) as fh:
+            text = fh.read()
+        self.assertLess(text.index("nine"), text.index("ten"))
+
+    def test_refuses_without_a_claim_a_run_or_a_good_argument(self):
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2"), "refuse:private_claim_unavailable")
+        d = make_run(self.runs, "run-a")
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2"), "refuse:private_claim_unavailable")
+        self.put(d, 2, 1, "x\n")
+        for bad in ("0", "02", "x", "", "2/../3", "-1"):
+            self.assertEqual(pr.write_claim_file(TOKEN, ITEM, bad), "refuse:private_claim_unavailable", bad)
+        self.assertEqual(pr.write_claim_file("bad", ITEM, "2"), "refuse:private_claim_unavailable")
+        self.assertEqual(pr.write_claim_file(TOKEN, "nope", "2"), "refuse:private_claim_unavailable")
+
+    def test_a_claim_that_is_a_link_or_too_large_is_left_out(self):
+        d = make_run(self.runs, "run-a")
+        real = os.path.join(self.tmp.name, "real.md")
+        with open(real, "w") as fh:
+            fh.write("through a link\n")
+        os.symlink(real, os.path.join(d, "slice-2-r1-claim.md"))
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2"), "refuse:private_claim_unavailable")
+
+    def test_the_command_line_of_claim_file(self):
+        d = make_run(self.runs, "run-a")
+        self.put(d, 2, 1, self.MARK + "\n")
+        r = subprocess.run([sys.executable, "-I", REVIEW_PY, "claim-file", TOKEN, ITEM, "2"],
+                           capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0)
+        self.assertEqual(r.stdout.strip(), "file:" + os.path.join(d, "review-claim-s2.md"))
+        self.assertNotIn(self.MARK, r.stdout + r.stderr)
+
+
 class Switch(unittest.TestCase):
     """`dispatch --private` and the preflight look for one exact line in
     agent-dispatch.sh. It is the switch for the review of a keyed slice."""

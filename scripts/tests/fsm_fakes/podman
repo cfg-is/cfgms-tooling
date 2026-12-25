@@ -198,8 +198,11 @@ def wait_pr(act):
             prs = json.loads(state.read_text())["prs"]
         except (OSError, ValueError, KeyError):
             prs = []
-        if any(p["headRefName"].endswith(f"-slice-{act['slice']}") and p["state"] == "OPEN"
-               for p in prs):
+        # an epic run names its branch epic-<N>-slice-<n>, a private run slice-<T>-<n>
+        if any((p["headRefName"].endswith(f"-slice-{act['slice']}")
+                or (p["headRefName"].startswith("feature/slice-")
+                    and p["headRefName"].endswith(f"-{act['slice']}")))
+               and p["state"] == "OPEN" for p in prs):
             return
         time.sleep(0.1)
 
