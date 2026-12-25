@@ -1373,6 +1373,10 @@ TOOLING_SNAPSHOT_FILES = (
     # the host gh usage log (#172): supervisor.py and the preflight activate
     # it, and the gh shim in scripts/lib/gh-shim records through it
     "scripts/gh_usage.py",
+    # lib/public-text-check.py (run by pipeline-helper.sh comment and po-act.sh
+    # rerun on a keyed slice pull request) imports them: the guard data of a run
+    # and the one name rule of a keyed slice
+    "scripts/private_review.py", "scripts/keyed_branch.py",
 )
 #: Directories copied whole (sourced libraries and the supervisor itself).
 TOOLING_SNAPSHOT_DIRS = ("scripts/lib", "scripts/fsm")

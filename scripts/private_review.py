@@ -1,0 +1,272 @@
+#!/usr/bin/env python3
+"""
+private_review: the checks of a review of a keyed slice pull request, a
+slice of a private run (EPIC-DESIGN.md §9a, fsm/workkey.py). The pull request
+branch is `feature/slice-<T>-<n>`; <T> is the run's public token. Each
+subcommand prints one line and never the item's title, body or ID in a
+refusal:
+
+  resolve <T>                stdin: `project-queue.sh list-work-keys` JSON.
+                             `item:<ITEM_ID>` when exactly one item holds the
+                             key <T>, else `refuse:<reason>`:
+                             work_key_unknown (no item, or <T> is no token),
+                             work_keys_unreadable (the list is no list),
+                             work_key_collision (two items hold <T>).
+  check                      stdin: `project-queue.sh get-item` JSON.
+                             `ok`, or `refuse:private_item_unreadable` (no
+                             body) or `refuse:not_a_private_item` (no marker,
+                             or the item has an issue: a private item never
+                             has one).
+  verdict-terms <T> <ITEM_ID>
+                             writes `verdict-terms.json` (0600) next to the
+                             guard data of that run: the judge verdict names of
+                             the run's private epic folder as word runs
+                             (publicguard.verdict_terms), for the reviewer's
+                             container, which cannot read the memory folder.
+                             Prints `file:<path>` or
+                             `refuse:private_guard_unavailable`.
+  guard-file <T> <ITEM_ID>   the guard data of this host's newest private run
+                             of the item with the token <T>:
+                             `file:<path>`, or `refuse:private_guard_unavailable`.
+                             The data is checked: it must load as a
+                             publicguard.Guard. This file is mounted read-only
+                             into the reviewer, and the comment path of
+                             pipeline-helper.sh reads it (lib/public-text-check.py).
+
+Exit status 0 with the line; 2 for bad arguments.
+"""
+import json
+import os
+import re
+import stat
+import sys
+from pathlib import Path
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE))
+sys.path.insert(0, str(HERE / "fsm"))
+
+import keyed_branch  # noqa: E402
+import publicguard  # noqa: E402
+import workkey  # noqa: E402
+from private_start import PRIVATE_MARKER_RE  # noqa: E402
+
+#: The one rule for the name of a keyed slice is keyed_branch.py.
+KEYED_BRANCH_RE = keyed_branch.KEYED_BRANCH_RE
+ITEM_RE = re.compile(r"PVTI_[A-Za-z0-9_-]+")
+#: The most bytes read from a data file (guard data, run record, terms).
+DATA_CAP = 4 * 1024 * 1024
+TERMS_FILE = "verdict-terms.json"
+TERMS_ENV = "CFGMS_PUBLIC_VERDICT_TERMS_FILE"
+
+
+def keyed_token(branch):
+    """The token <T> of a keyed slice branch, or None."""
+    ex = keyed_branch.exact(branch)
+    return ex[0] if ex else None
+
+
+def read_regular(path, cap=DATA_CAP):
+    """The bytes of a regular file, or None. Opened without following a link
+    and without blocking (a FIFO, a device or a socket in its place is no
+    file: it is refused, never waited for); at most `cap` bytes."""
+    try:
+        fd = os.open(str(path), os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW | os.O_NOCTTY)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            return None
+        chunks, size = [], 0
+        while True:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            size += len(chunk)
+            if size > cap:
+                return None
+            chunks.append(chunk)
+        return b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+
+
+def read_json_file(path, cap=DATA_CAP):
+    data = read_regular(path, cap)
+    if data is None:
+        return None
+    try:
+        return json.loads(data.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError):
+        return None
+
+
+def load_guard_file(path):
+    """The Guard of a guard data file (read as a regular file only), or raise
+    GuardUnavailable."""
+    p = Path(path)
+    if p.name != publicguard.FILE_NAME:
+        raise publicguard.GuardUnavailable("guard file name")
+    data = read_json_file(p)
+    if data is None:
+        raise publicguard.GuardUnavailable("guard file unreadable")
+    return publicguard.Guard(data)
+
+
+def _term_list(value):
+    """A list of word runs from JSON, or raise GuardUnavailable."""
+    if not isinstance(value, list) or len(value) > publicguard.VERDICT_NAMES_CAP:
+        raise publicguard.GuardUnavailable("terms file")
+    out = []
+    for t in value:
+        if not isinstance(t, list) or not t or not all(isinstance(w, str) and w for w in t):
+            raise publicguard.GuardUnavailable("terms file")
+        out.append(t)
+    return out
+
+
+def load_comment_guard(guard_path, terms_path=None):
+    """The guard for a public comment of a keyed slice: the guard data of the
+    run plus the judge verdict names (publicguard.verdict_terms), as the
+    supervisor's guard_now adds them. ONE function for the host path and the
+    container path.
+
+    Host path: `run.json` sits beside the guard data and names the run's
+    memory folder; the verdict names are read from it now. Container path: the
+    memory folder is not there; the host wrote the names into the terms file
+    (`verdict-terms` below) at launch, and `terms_path` (or the environment
+    variable TERMS_ENV) names it: a terms file that is named and cannot be
+    read refuses. Raises GuardUnavailable."""
+    guard = load_guard_file(guard_path)
+    extra = []
+    params = read_json_file(Path(guard_path).parent / "run.json")
+    if isinstance(params, dict) and params.get("memory_dir"):
+        extra += publicguard.verdict_terms(str(params["memory_dir"]), guard.number)
+    if terms_path is None:
+        terms_path = os.environ.get(TERMS_ENV) or None
+    if terms_path:
+        extra += _term_list(read_json_file(terms_path))
+    return guard.with_terms(extra) if extra else guard
+
+
+def resolve(token, stdin_text):
+    if not workkey.is_token(token):
+        return "refuse:work_key_unknown"
+    try:
+        rows = json.loads(stdin_text)
+    except ValueError:
+        return "refuse:work_keys_unreadable"
+    if not isinstance(rows, list):
+        return "refuse:work_keys_unreadable"
+    found = set()
+    for row in rows:
+        if isinstance(row, dict) and row.get("work_key") == token:
+            iid = row.get("item_id")
+            if isinstance(iid, str) and ITEM_RE.fullmatch(iid):
+                found.add(iid)
+    if not found:
+        return "refuse:work_key_unknown"
+    if len(found) > 1:
+        return "refuse:work_key_collision"
+    return "item:" + next(iter(found))
+
+
+def check(stdin_text):
+    try:
+        item = json.loads(stdin_text)
+    except ValueError:
+        return "refuse:private_item_unreadable"
+    if not isinstance(item, dict) or not isinstance(item.get("body"), str):
+        return "refuse:private_item_unreadable"
+    if item.get("issue_num") is not None or not PRIVATE_MARKER_RE.search(item["body"]):
+        return "refuse:not_a_private_item"
+    return "ok"
+
+
+def runs_dir():
+    return Path(os.environ.get("CFGMS_FSM_RUNS_DIR") or Path.home() / ".cache" / "cfgms-fsm-runs")
+
+
+def find_guard_file(token, item_id=None, base=None):
+    """The newest guard data file of a private run with this token (and, when
+    given, this item) in the runs folder, or None. A file that is not a
+    regular file (a link) or that does not load is left out."""
+    base = Path(base) if base else runs_dir()
+    best = None
+    try:
+        names = os.listdir(base)
+    except OSError:
+        return None
+    for name in names:
+        run_dir = base / name
+        params = read_json_file(run_dir / "run.json")
+        if not isinstance(params, dict) or params.get("public_token") != token or params.get("private") is not True:
+            continue
+        if item_id is not None and params.get("item_id") != item_id:
+            continue
+        f = run_dir / publicguard.FILE_NAME
+        try:
+            st = os.lstat(f)
+            if not stat.S_ISREG(st.st_mode):
+                continue
+            load_guard_file(f)
+        except (OSError, publicguard.GuardUnavailable):
+            continue
+        if best is None or st.st_mtime > best[0]:
+            best = (st.st_mtime, f)
+    return best[1] if best else None
+
+
+def guard_file(token, item_id):
+    if not workkey.is_token(token) or not ITEM_RE.fullmatch(item_id or ""):
+        return "refuse:private_guard_unavailable"
+    f = find_guard_file(token, item_id)
+    return f"file:{f}" if f else "refuse:private_guard_unavailable"
+
+
+def write_verdict_terms(token, item_id):
+    """Write the judge verdict names of the run's memory folder next to its
+    guard data, for the reviewer's container. `file:<path>` or
+    `refuse:private_guard_unavailable`."""
+    if not workkey.is_token(token) or not ITEM_RE.fullmatch(item_id or ""):
+        return "refuse:private_guard_unavailable"
+    f = find_guard_file(token, item_id)
+    if f is None:
+        return "refuse:private_guard_unavailable"
+    try:
+        guard = load_guard_file(f)
+        params = read_json_file(f.parent / "run.json")
+        terms = []
+        if isinstance(params, dict) and params.get("memory_dir"):
+            terms = publicguard.verdict_terms(str(params["memory_dir"]), guard.number)
+        dest = f.parent / TERMS_FILE
+        tmp = f.parent / (TERMS_FILE + ".tmp")
+        fd = os.open(str(tmp), os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as fh:
+            json.dump(terms, fh)
+        os.replace(str(tmp), str(dest))
+    except (OSError, publicguard.GuardUnavailable):
+        return "refuse:private_guard_unavailable"
+    return f"file:{dest}"
+
+
+def main(argv):
+    cmd = argv[1] if len(argv) > 1 else ""
+    if cmd == "resolve" and len(argv) == 3:
+        print(resolve(argv[2], sys.stdin.read()))
+    elif cmd == "check" and len(argv) == 2:
+        print(check(sys.stdin.read()))
+    elif cmd == "verdict-terms" and len(argv) == 4:
+        print(write_verdict_terms(argv[2], argv[3]))
+    elif cmd == "guard-file" and len(argv) == 4:
+        print(guard_file(argv[2], argv[3]))
+    else:
+        print(__doc__, file=sys.stderr)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

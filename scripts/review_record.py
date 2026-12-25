@@ -37,6 +37,34 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
                                 its verdict is the review comment, and the
                                 record only says which body the run saw.
 
+  <base>/private/<run_id>.md    the PRIVATE findings of a review of a keyed
+                                slice (a slice of a private run): the file
+                                `private-findings.md` that the reviewer wrote
+                                in its outbox, copied by `collect` before the
+                                outbox is removed. The folder is made 0700,
+                                is never mounted into a container, and is read
+                                only by this user: the copy refuses (the run
+                                stays pending) when the folder is a link, not
+                                this user's, or open to group or others. The
+                                file is read without following a link, at most
+                                PRIVATE_MAX bytes, valid UTF-8 with no NUL; one
+                                that is not is dropped (the counted verdict
+                                still stands) and nothing is copied. A copy
+                                is never replaced. Its name is the run id; the
+                                counted record of the same run id says which PR
+                                and head it is for. Nothing in a log or a
+                                counted record holds its text. Only a run that
+                                was STARTED as keyed (`start-keyed`, the
+                                pending record says `"keyed": true`) is copied,
+                                and its counted record says what happened to
+                                the file: `"private_findings"`: `copied`,
+                                `dropped` (a file was there and a rule refused
+                                it) or `none` (no file). A run that is not keyed
+                                has no such field and nothing is copied. A
+                                private folder that cannot be trusted stops only
+                                its own run (it stays pending); the other runs
+                                of the collect go on.
+
 `collect` turns each pending run whose container is gone (docker shows no
 running container with label review_run=<run_id>; with no container at all,
 only after a grace time, so a run that is still being launched is not closed)
@@ -115,6 +143,26 @@ REPO = "cfg-is/cfgms"
 RECORD_MAX = 4096
 VERDICT_MAX = 65536
 VERDICT_FILE = "verdict.json"
+PRIVATE_FILE = "private-findings.md"
+PRIVATE_DIR = "private"
+
+
+def _wake_note_cap():
+    """The largest wake note (fsm/retry_rule.py NOTE_MAX_BYTES): the findings
+    file travels to the owner as a wake note, so a file over it cannot be
+    delivered and is dropped. One constant, read from where wake.py reads it."""
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fsm", "retry_rule.py")
+        spec = importlib.util.spec_from_file_location("fsm_retry_rule_cap", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return int(mod.NOTE_MAX_BYTES)
+    except Exception:  # cannot read it: the value it has today
+        return 16384
+
+
+PRIVATE_MAX = _wake_note_cap()
 GRACE_SECONDS = 300
 LOCK_FILE = ".collect.lock"
 RUN_ID_RE = re.compile(r"^r[0-9]{8}T[0-9]{6}Z-[1-9][0-9]{0,9}-[0-9a-f]{16}$")
@@ -256,11 +304,73 @@ def _publish_once(folder, name, obj):
         _remove(tmp)
 
 
+def _publish_bytes_once(folder, name, data):
+    """Write data to folder/name, mode 600, only when folder/name does not
+    exist yet (never replaced). Returns False when it is already there."""
+    tmp = os.path.join(folder, ".%s.%s.tmp" % (name, secrets.token_hex(4)))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        try:
+            os.link(tmp, os.path.join(folder, name))
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        _remove(tmp)
+
+
+def _private_dir(base):
+    """<base>/private, made 0700 when absent; raises Untrusted unless it is a
+    directory (not a link) of this user that no group or other can read,
+    write or enter."""
+    path = os.path.join(base, PRIVATE_DIR)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise Untrusted("%s: %s" % (path, e.strerror))
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise Untrusted("%s: %s" % (path, e.strerror))
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != _uid() or st.st_mode & 0o077:
+        raise Untrusted(path)
+    return path
+
+
+def _copy_private_findings(base, box, run_id):
+    """Copy the reviewer's private-findings.md from the run's outbox to
+    <base>/private/<run_id>.md. Returns what happened: "none" (the reviewer
+    wrote no such file), "dropped" (a file was there and it is not a regular
+    file (no link followed), is over PRIVATE_MAX bytes, is not valid UTF-8, or
+    has a NUL) or "copied" (also when the copy was made before). Raises
+    Untrusted when there is a file to copy and the private folder cannot be
+    trusted: the caller then leaves the run pending, so nothing is lost."""
+    src = os.path.join(box, PRIVATE_FILE)
+    if not os.path.lexists(src):
+        return "none"
+    dest_dir = _private_dir(base)
+    data = _read_bounded(src, PRIVATE_MAX, False)
+    if data is None:
+        return "dropped"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "dropped"
+    if b"\0" in data:
+        return "dropped"
+    _publish_bytes_once(dest_dir, run_id + ".md", data)
+    return "copied"
+
+
 def _stamp(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def start(pr, head, body=None):
+def start(pr, head, body=None, keyed=False):
     if body is not None and not BODY_RE.match(body):
         raise ValueError("body hash is not 64 lowercase hex characters")
     base = os.path.abspath(base_dir())
@@ -277,6 +387,9 @@ def start(pr, head, body=None):
            "started_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
     if body is not None:
         rec["body"] = body
+    if keyed:
+        # a review of a keyed slice: collect copies its private findings
+        rec["keyed"] = True
     _write_private(pending, run_id + ".json", rec)
     return run_id, box
 
@@ -417,8 +530,18 @@ def _collect_locked(base):
             verdict, findings = _verdict_of(box, rec["pr"], rec["head"])
         else:
             verdict, findings = "NONE", None
+        private_findings = None
+        if rec.get("keyed") is True:
+            try:
+                private_findings = _copy_private_findings(base, box, run_id)
+            except (OSError, Untrusted):
+                # this run's private folder cannot be trusted: this run stays
+                # pending (nothing lost); the other runs go on
+                continue
         counted = {"repo": REPO, "pr": rec["pr"], "head": rec["head"], "run_id": run_id,
                    "verdict": verdict, "findings": findings, "collected_at": _stamp(_now())}
+        if private_findings is not None:
+            counted["private_findings"] = private_findings
         if _body_of(rec):
             counted["body"] = rec["body"]
         if isinstance(rec.get("started_at"), str) and STARTED_RE.match(rec["started_at"]):
@@ -565,11 +688,11 @@ def main(argv):
     if len(argv) == 2 and argv[1] == "base":
         print(base_dir())
         return 0
-    sizes = {"start": (5,), "count": (4, 5), "body-changed": (5,)}
+    sizes = {"start": (5,), "start-keyed": (5,), "count": (4, 5), "body-changed": (5,)}
     if len(argv) < 4 or argv[1] not in sizes or len(argv) not in sizes[argv[1]] \
             or not PR_RE.match(argv[2]) or not HEAD_RE.match(argv[3]) \
             or (len(argv) == 5 and not BODY_RE.match(argv[4])):
-        sys.stderr.write("usage: review_record.py start <pr> <head sha> <body sha256>"
+        sys.stderr.write("usage: review_record.py start|start-keyed <pr> <head sha> <body sha256>"
                          " | count <pr> <head sha> [<body sha256>]"
                          " | body-changed <pr> <head sha> <body sha256> | collect | base\n")
         if len(argv) > 1 and argv[1] in ("count", "body-changed"):
@@ -583,9 +706,9 @@ def main(argv):
         except (OSError, Untrusted):
             print("unknown")
         return 0
-    if cmd == "start":
+    if cmd in ("start", "start-keyed"):
         try:
-            run_id, box = start(pr, head, body)
+            run_id, box = start(pr, head, body, keyed=(cmd == "start-keyed"))
         except (OSError, Untrusted) as e:
             sys.stderr.write("review_record.py start: untrusted or unwritable record folder (%s)\n" % e)
             return 1

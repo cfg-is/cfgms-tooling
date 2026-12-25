@@ -111,6 +111,9 @@ if argv[:2] == ["api", "graphql"]:
     done("{}")
 if argv[:2] == ["api", "repos/cfg-is/cfgms"]:
     done("R_repo")
+if argv[:1] == ["api"] and argv[1].startswith("repos/cfg-is/cfgms/issues/") and "has(" in " ".join(argv):
+    # the keyed-slice target read (keyed_comment_guard): these targets are plain issues
+    done("false")
 if argv[:1] == ["api"] and argv[1].endswith("/labels"):
     done("{}")
 if argv[:2] == ["issue", "create"]:

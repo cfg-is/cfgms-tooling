@@ -34,6 +34,13 @@ printf 'gh %s\n' "$*" >> "$FAKE_LOG"
 case "$1 ${2:-}" in
   "auth token") echo mock-token ;;
   "pr view") printf '/runs/4242\n' ;;
+  "api repos/cfg-is/cfgms/issues/"*)
+    # is the number a pull request: FAKE_READ_FAIL=issue fails the read
+    [[ "${FAKE_READ_FAIL:-}" == issue ]] && exit 1
+    [[ "${2##*/}" == "${FAKE_PR_NUM:-}" ]] && echo true || echo false ;;
+  "api repos/cfg-is/cfgms/pulls/"*)
+    [[ "${FAKE_READ_FAIL:-}" == pull ]] && exit 1
+    printf '%s\n' "${FAKE_PR_BRANCH:-}" ;;
   *) cat >/dev/null 2>&1 || true ;;
 esac
 exit 0
@@ -106,6 +113,47 @@ check "rerun: clean comment re-runs and posts" $? "rc=$rc out=$out"
 rc=0; out=$(run block PVTI_draft0001 "$MARK private reason") || rc=$?
 [[ $rc -eq 0 ]] && grep -q 'update-field PVTI_draft0001 status Blocked' "$LOG" && ! grep -q 'gh issue comment' "$LOG"
 check "block of a draft item: no text is posted, so the status change is not refused" $? "rc=$rc out=$out calls=$(tr '\n' ' ' < "$LOG")"
+
+echo "== a pull request of a private run takes no free text from log, block or unblock =="
+keyed_refuse() { # <desc> <code-prefix> args...
+  local desc="$1" prefix="$2"; shift 2
+  local rc=0 out
+  out=$(run "$@") || rc=$?
+  if [[ $rc -eq 3 && "$out" == *"${prefix}"*":${KEYED_WHY:-keyed_slice_branch}"* ]] \
+     && ! grep -q 'gh issue comment\|update-field\|add-issue' "$LOG"; then
+    ok "$desc"
+  else bad "$desc" "rc=$rc out=$out calls=$(tr '\n' ' ' < "$LOG")"; fi
+}
+export FAKE_PR_NUM=5
+for kb in feature/slice-k7m2q5xa-2 feature/slice-K7m2q5xa-2 FEATURE/SLICE-k7m2q5xa-2 feature/slice-foo; do
+  export FAKE_PR_BRANCH="$kb"
+  keyed_refuse "log on a pull request of '$kb': refused, nothing posted" LOG_REFUSED log 5 "a clean note"
+  keyed_refuse "block on a pull request of '$kb': refused before the status changes" BLOCK_REFUSED block 5 "a clean reason"
+  keyed_refuse "unblock on a pull request of '$kb': refused before the status changes" UNBLOCK_REFUSED unblock 5 "a clean reason"
+done
+export FAKE_PR_BRANCH="feature/story-5-agent"
+rc=0; out=$(run log 5 "a clean note") || rc=$?
+[[ $rc -eq 0 && "$out" == "LOGGED:5" ]]
+check "log on a story pull request: posted as before" $? "rc=$rc out=$out"
+export FAKE_PR_BRANCH="feature/epic-77-slice-2"
+rc=0; out=$(run block 5 "a clean reason") || rc=$?
+[[ $rc -eq 0 && "$out" == *"BLOCKED:5"* ]]
+check "block on a public slice pull request: as before" $? "rc=$rc out=$out"
+rc=0; out=$(run log 6 "a clean note") || rc=$?
+[[ $rc -eq 0 && "$out" == "LOGGED:6" ]] && ! grep -q 'pulls/' "$LOG"
+check "log on an issue: posted as before, no pull request read" $? "rc=$rc out=$out"
+export FAKE_PR_BRANCH="feature/slice-k7m2q5xa-2"
+KEYED_WHY=target_unreadable
+for rf in issue pull; do
+  export FAKE_READ_FAIL="$rf"
+  keyed_refuse "log, the $rf read fails: refused (fail closed)" LOG_REFUSED log 5 "a clean note"
+  keyed_refuse "block, the $rf read fails: refused (fail closed)" BLOCK_REFUSED block 5 "a clean reason"
+  keyed_refuse "unblock, the $rf read fails: refused (fail closed)" UNBLOCK_REFUSED unblock 5 "a clean reason"
+done
+unset FAKE_READ_FAIL
+export FAKE_PR_BRANCH=""
+keyed_refuse "log, the branch is empty: refused (fail closed)" LOG_REFUSED log 5 "a clean note"
+unset KEYED_WHY FAKE_PR_BRANCH FAKE_PR_NUM
 
 echo "== the check cannot run: fail closed =="
 NOCHK="$TMP/nochk"; mkdir -p "$NOCHK"; cp -r "$SRC" "$NOCHK/scripts"; rm -f "$NOCHK/scripts/lib/private-marker.py"

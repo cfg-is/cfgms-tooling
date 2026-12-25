@@ -104,6 +104,62 @@ class SlicePullRequests(unittest.TestCase):
         self.assertIsNone(s["story_number"])
         self.assertEqual((r["epic"], r["slice"]), (6380, 1))
 
+    # ---- a slice of a private run (feature/slice-<T>-<n>)
+
+    KEYED = "feature/slice-k7m2q5xa-2"
+
+    def test_a_keyed_branch_is_a_slice_with_a_key_and_no_epic_or_story(self):
+        s, r = self.rec(raw_pr(head=self.KEYED))
+        self.assertTrue(s["is_slice"])
+        self.assertEqual((s["work_key"], s["slice_number"]), ("k7m2q5xa", 2))
+        self.assertIsNone(s["epic_number"])
+        self.assertIsNone(s["story_number"])
+        self.assertFalse(s["is_no_story"])
+        self.assertEqual(r["action"], "spawn_acceptance_reviewer")
+        self.assertIsNone(r["story"])
+
+    def test_a_keyed_slice_shows_no_epic_number_in_its_recommendation(self):
+        _, r = self.rec(raw_pr(head=self.KEYED, comments=[review("FAIL")]))
+        self.assertNotRegex(json.dumps(r), r"epic #\d")
+        self.assertIsNone(r.get("epic"))
+
+    def test_a_keyed_slice_with_a_pass_is_enqueued_with_no_story(self):
+        _, r = self.rec(raw_pr(head=self.KEYED, comments=[review("PASS")]))
+        self.assertEqual(r["action"], "enqueue_merge")
+        self.assertIsNone(r["story"])
+
+    def test_a_keyed_slice_that_closes_an_issue_gets_no_story_and_no_enqueue(self):
+        s, r = self.rec(raw_pr(head=self.KEYED, body="Fixes #6380", comments=[review("PASS")]))
+        self.assertIsNone(s["story_number"])
+        self.assertNotEqual(r["action"], "enqueue_merge")
+
+    def test_a_keyed_slice_is_never_rebased_or_given_a_fix_agent(self):
+        for kw in (dict(mergeable="CONFLICTING", merge_state="DIRTY"), dict(rollup=RED)):
+            _, r = self.rec(raw_pr(head=self.KEYED, **kw))
+            self.assertIn(r["action"], ALLOWED)
+
+    def test_an_external_author_on_a_keyed_branch_is_no_slice(self):
+        s, r = self.rec(raw_pr(head=self.KEYED, author="stranger"))
+        self.assertFalse(s["is_slice"])
+        self.assertIsNone(s["work_key"])
+        self.assert_skip(r, "quarantined")
+
+    def test_a_near_miss_in_the_keyed_name_space_is_held_with_a_reason_code(self):
+        for head in ("feature/slice-K7m2q5xa-2", "feature/slice-k7m2q5x0-2", "feature/slice-k7m2q5xa-0",
+                     "feature/slice-k7m2q5xa-02", "feature/slice-k7m2q5xa-2-agent", "xfeature/slice-k7m2q5xa-2",
+                     "FEATURE/SLICE-k7m2q5xa-2", "feature/slice-foo"):
+            for body in ("", "Fixes #77"):
+                s, r = self.rec(raw_pr(head=head, body=body))
+                self.assertFalse(s["is_slice"], head)
+                self.assertIsNone(s["story_number"], head)
+                self.assertFalse(s["is_no_story"], head)
+                self.assert_skip(r, "keyed_slice_branch")
+                self.assertIsNone(r["story"])
+
+    def test_a_near_miss_gets_no_action_even_with_a_pass_and_green_checks(self):
+        _, r = self.rec(raw_pr(head="feature/slice-K7m2q5xa-2", comments=[review("PASS")]))
+        self.assert_skip(r, "keyed_slice_branch")
+
     def test_other_branches_are_not_slices(self):
         for head in ("feature/story-12-agent", "feature/epic-6380-slice-1-agent",
                      "feature/epic-6380-slice-", "feature/epic-0-slice-1", "x/feature/epic-1-slice-1",
@@ -366,7 +422,7 @@ class SlicePullRequests(unittest.TestCase):
     def test_story_pull_request_keeps_its_recommendations(self):
         _, r = self.rec(raw_pr(head="feature/story-12-agent", rollup=RED))
         self.assertEqual((r["action"], r["story"]), ("rebase_then_investigate", 12))
-        self.assertNotIn("epic", r)
+        self.assertIsNone(r.get("epic"))
         _, r = self.rec(raw_pr(head="feature/story-12-agent", merge_state="DIRTY"))
         self.assertEqual(r["action"], "rebase")
         # times, not the named commit, decide for a story

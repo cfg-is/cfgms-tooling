@@ -1536,13 +1536,60 @@ _pr_is_slice() {
   [[ "$(resolve_pr_story_or_item "$branch" "")" == SLICE:* ]]
 }
 
-# _keyed_slice_branch <branch> — 0 for a branch in the feature/slice- space
-#   (any case, anywhere in the name): the slice branches of a private run
-#   (`feature/slice-<T>-<n>`, fsm/workkey.py slice_branch) and any other name
-#   there. A public epic's slices are `feature/epic-<N>-slice-<n>`. A private
-#   item's branch never goes through a plain branch, fix or conflict run.
-_keyed_slice_branch() {
-  [[ "${1,,}" == *feature/slice-* ]]
+# _keyed_slice_branch <branch>: lib/keyed-branch.sh (sourced by agent-dispatch.sh).
+
+# _keyed_comment_refuse <verb> <pr> <text> — 0 when <text> may be posted on
+#   the PR. Reads the head branch (a failed read refuses). Any branch goes
+#   through lib/public-text-check.py: it passes a branch outside the
+#   feature/slice- space, and checks the text of an exact keyed branch against
+#   the guard data of its run (a hit, or guard data that cannot be read,
+#   refuses; a near-miss name refuses).
+_keyed_comment_refuse() {
+  local verb="$1" pr="$2" text="$3" branch out rc=0
+  branch=$(gh pr view "$pr" --repo "$REPO" --json headRefName --jq .headRefName 2>/dev/null) || branch=""
+  if [[ -z "$branch" ]]; then
+    echo "ERROR: ${verb} refused — the pull request could not be read, so the public-text check cannot run (fail closed). Nothing was written." >&2
+    return 1
+  fi
+  out=$(printf '%s' "$text" | python3 -I "$(cd "$(dirname "$0")" && pwd)/lib/public-text-check.py" check "$branch" - 2>/dev/null) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) echo "ERROR: ${verb} refused — ${out}. Nothing was written." >&2 ;;
+    *) echo "ERROR: ${verb} refused — PUBLIC_TEXT_GUARD_UNAVAILABLE (fail closed). Nothing was written." >&2 ;;
+  esac
+  return 1
+}
+
+# _keyed_target_refuse <prefix> <number> — for a verb that posts free text on an
+#   issue or pull request number (log, block, unblock). Prints
+#   <prefix>:<number>:keyed_slice_branch (or :target_unreadable, or
+#   :target_not_a_number) and returns 1 when the number is a pull request whose
+#   head branch is in the feature/slice- space (a slice of a private run), or
+#   when that cannot be read: such a number takes no free text from these verbs
+#   (the comment verb of pipeline-helper.sh and rerun check the text against
+#   the run's guard). An issue, and a pull request of another branch, pass.
+_keyed_target_refuse() {
+  local prefix="$1" num="$2" is_pr branch
+  if ! [[ "$num" =~ ^[0-9]+$ ]] || (( 10#$num == 0 )); then
+    echo "${prefix}:${num}:target_not_a_number"
+    return 1
+  fi
+  num=$((10#$num))
+  if ! is_pr=$(gh api "repos/${REPO}/issues/${num}" --jq 'has("pull_request")' 2>/dev/null </dev/null) \
+     || [[ "$is_pr" != "true" && "$is_pr" != "false" ]]; then
+    echo "${prefix}:${num}:target_unreadable"
+    return 1
+  fi
+  [[ "$is_pr" == "false" ]] && return 0
+  if ! branch=$(gh api "repos/${REPO}/pulls/${num}" --jq .head.ref 2>/dev/null </dev/null) || [[ -z "$branch" ]]; then
+    echo "${prefix}:${num}:target_unreadable"
+    return 1
+  fi
+  if _keyed_slice_branch "$branch"; then
+    echo "${prefix}:${num}:keyed_slice_branch"
+    return 1
+  fi
+  return 0
 }
 
 # _pr_head_gate <pr> <prefix> — reads the head commit and the head branch of
@@ -2724,6 +2771,14 @@ except Exception: print('')" 2>/dev/null || echo "")
       echo "ENQUEUE_REFUSED:${pr}:branch_unknown"
       exit 3
     fi
+    # A name in the feature/slice- space that is not the exact keyed form
+    # takes no story or no-story way: refused (a story argument would write a
+    # closing reference into the body).
+    if _keyed_slice_branch "$enqueue_branch" \
+       && [[ "$(resolve_pr_story_or_item "$enqueue_branch" "")" != KEYED:* ]]; then
+      echo "ENQUEUE_REFUSED:${pr}:keyed_slice_branch"
+      exit 3
+    fi
     # Capture the head SHA ONCE, judge trust against that exact SHA, and bind
     # the merge to it with --match-head-commit. The trust check is passed this
     # SHA so it cannot re-read a different head (an author swapping heads
@@ -2823,7 +2878,10 @@ except Exception: print('')" 2>/dev/null || echo "")
       echo "ENQUEUE_REFUSED:${pr}:no_story_pr_needs_reviewed_head (enqueue <PR> --head <sha>)"
       exit 3
     fi
-    if [[ "$(resolve_pr_story_or_item "$enqueue_branch" "")" == SLICE:* ]]; then
+    # KEYED:<T>:<n> (feature/slice-<T>-<n>, a slice of a private run) is a
+    # slice in every rule here: no story argument, no closing reference.
+    enqueue_resolved=$(resolve_pr_story_or_item "$enqueue_branch" "")
+    if [[ "$enqueue_resolved" == SLICE:* || "$enqueue_resolved" == KEYED:* ]]; then
       enqueue_is_slice=true
       if [ -n "$story" ]; then
         echo "ENQUEUE_NOTE:${pr}:slice_pr_story_argument_ignored"
@@ -3134,6 +3192,10 @@ EOF
     pr="${1:?PR number required}"
     comment="${2:-}"
     if [ -n "$comment" ]; then _private_marker_refuse rerun "$comment" || exit 1; fi
+    # A comment on a keyed slice passes the public-text guard of its run
+    # (lib/public-text-check.py: the check of the publish path). A hit or a
+    # guard that cannot run refuses before anything is re-run or posted.
+    if [ -n "$comment" ]; then _keyed_comment_refuse rerun "$pr" "$comment" || exit 1; fi
     # Same pipefail trap as `diagnose` above: without `|| true` a PR with nothing
     # failing aborts here instead of reaching the no_failing_runs branch.
     # The validator status is not a workflow: a re-run cannot clear it
@@ -3163,6 +3225,7 @@ EOF
       body=$(cat)
     fi
     _private_marker_refuse log "$body" || exit 1
+    _keyed_target_refuse LOG_REFUSED "$target" || exit 3
     printf '## PO cycle — %s\n\n%s\n' "$ts" "$body" \
       | gh issue comment "$target" --repo "$REPO" --body-file - >/dev/null
     echo "LOGGED:$target"
@@ -3760,6 +3823,7 @@ except OSError as e:
     body=$(printf '## Pipeline blocked — %s\n\n%s\n\n_Escalated to founder by PO cycle._\n' "$ts" "$reason")
     # The reason is posted for a public issue only: check it before the status changes.
     if [[ "$arg" =~ ^[0-9]+$ ]]; then _private_marker_refuse block "$reason" || exit 1; fi
+    if [[ "$arg" =~ ^[0-9]+$ ]]; then _keyed_target_refuse BLOCK_REFUSED "$arg" || exit 3; fi
     if [[ "$arg" =~ ^[0-9]+$ ]]; then
       # Public issue: add to project (idempotent), set Blocked, post escalation comment.
       item_id=$(bash "$PROJECT_QUEUE" add-issue "$arg" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('item_id',''))" 2>/dev/null || true)
@@ -3789,6 +3853,7 @@ except OSError as e:
     new_status="Ready"
     [ "$mode" = "--as-fix" ] && new_status="Fix"
     if [[ "$arg" =~ ^[0-9]+$ ]]; then _private_marker_refuse unblock "$reason" || exit 1; fi
+    if [[ "$arg" =~ ^[0-9]+$ ]]; then _keyed_target_refuse UNBLOCK_REFUSED "$arg" || exit 3; fi
     if [[ "$arg" =~ ^[0-9]+$ ]]; then
       item_id=$(bash "$PROJECT_QUEUE" add-issue "$arg" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('item_id',''))" 2>/dev/null || true)
       if [ -n "${item_id:-}" ]; then

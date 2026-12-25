@@ -27,6 +27,8 @@ REPO_URL="https://github.com/${REPO}.git"
 
 # shellcheck source=lib/base-branch.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
+# shellcheck source=lib/keyed-branch.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/keyed-branch.sh"
 # Count this helper's gh commands in the host usage log (host only; #172).
 # shellcheck source=lib/gh-usage.sh
 _gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
@@ -74,6 +76,13 @@ fi
 # Reject forks: rebasing a fork's branch from our clone won't have push rights.
 if [ -n "$fork_owner" ] && [ "$fork_owner" != "cfg-is" ]; then
   echo "REBASE_REFUSED:${pr}:fork_branch_${fork_owner}"
+  exit 3
+fi
+
+# A branch of a private run (the feature/slice- space, any letter case: the exact
+# keyed form and every near miss, lib/keyed-branch.sh) is never rebased here.
+if _keyed_slice_branch "$branch"; then
+  echo "REBASE_REFUSED:${pr}:keyed_slice_branch"
   exit 3
 fi
 
