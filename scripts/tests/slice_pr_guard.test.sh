@@ -188,7 +188,7 @@ check "dispatch-fix on a keyed slice exits 3" "$rc" "3"
 run "$KEYED" "$POACT" resolve-conflict 7
 check "resolve-conflict refuses a keyed slice" "$out" "RESOLVE_CONFLICT_REFUSED:7:keyed_slice_branch"
 run "$KEYED" "$REBASE" 7
-check "rebase-pr.sh refuses a keyed slice" "$out" "REBASE_REFUSED:7:slice_pr_owner_repairs"
+check "rebase-pr.sh refuses a keyed slice" "$out" "REBASE_REFUSED:7:keyed_slice_branch"
 check "rebase-pr.sh on a keyed slice exits 3" "$rc" "3"
 for other in feature/slice-K7m2q5xa-2 feature/slice-k7m2q5x0-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent xfeature/slice-k7m2q5xa-2; do
   run "$other" "$POACT" dispatch-fix 7
@@ -197,6 +197,9 @@ for other in feature/slice-K7m2q5xa-2 feature/slice-k7m2q5x0-2 feature/slice-k7m
   run "$other" "$POACT" resolve-conflict 7
   check "resolve-conflict: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
   check "resolve-conflict: '$other' is in the keyed name space, so refused" "$out" "keyed_slice_branch"
+  run "$other" "$REBASE" 7
+  check "rebase-pr.sh: '$other' is in the keyed name space, so refused" "$out" "REBASE_REFUSED:7:keyed_slice_branch"
+  check "rebase-pr.sh: '$other' exits 3" "$rc" "3"
   run "$other" "$REBASE" 7
   check "rebase-pr.sh: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
 done

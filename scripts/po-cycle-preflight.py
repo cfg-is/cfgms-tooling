@@ -116,6 +116,13 @@ _NSC_SPEC = importlib.util.spec_from_file_location(
 no_story_class = importlib.util.module_from_spec(_NSC_SPEC)
 _NSC_SPEC.loader.exec_module(no_story_class)
 
+# The name of a keyed slice (a slice of a private run): one rule, keyed_branch.py,
+# shared with private_review.py, lib/public-text-check.py and the lock-sweep.
+_KB_SPEC = importlib.util.spec_from_file_location(
+    "keyed_branch", os.path.join(os.path.dirname(os.path.abspath(__file__)), "keyed_branch.py"))
+keyed_branch = importlib.util.module_from_spec(_KB_SPEC)
+_KB_SPEC.loader.exec_module(keyed_branch)
+
 # The deterministic Dependabot gate: one definition, shared with
 # agent-dispatch.sh _dependabot_pr_trusted (dependabot_gate.py).
 _DG_SPEC = importlib.util.spec_from_file_location(
@@ -4924,6 +4931,19 @@ def compute_review_recommendations(pr_summaries, queued_pr_numbers, active_fix_p
             })
             continue
 
+        # A name in the keyed name space (feature/slice- ...) that is not the
+        # exact form of a keyed slice: held, with a reason code. It gets no
+        # review, no fix, no rebase and no enqueue (agent-dispatch.sh and
+        # po-act.sh refuse it with the same code).
+        if pr.get("keyed_near_miss"):
+            recs.append({
+                "pr": pr["pr"], "story": None, "action": "skip",
+                "reason": ("keyed_slice_branch: the branch is in the feature/slice- name space but is not "
+                           "the exact form feature/slice-<T>-<n>; the pipeline holds it — a person renames "
+                           "or closes the pull request"),
+            })
+            continue
+
         # PRIORITY 0.6: founder-managed / fenced-off PRs. A draft PR on a
         # hand-authored branch is manual work in progress; a PR whose linked
         # story has project status Blocked was deliberately removed from the
@@ -4966,10 +4986,12 @@ def compute_review_recommendations(pr_summaries, queued_pr_numbers, active_fix_p
             })
             continue
         if pr.get("is_slice"):
-            # active_epics None: the holders are not known this cycle.
+            # active_epics None: the holders are not known this cycle. A slice
+            # of a private run has no epic number: its holders are not read here.
             recs.append(_slice_review_rec(
                 pr, in_queue,
-                owner_active=active_epics is None or pr.get("epic_number") in active_epics))
+                owner_active=(active_epics is None or pr.get("work_key") is not None
+                              or pr.get("epic_number") in active_epics)))
             continue
         if pr.get("is_no_story"):
             recs.append(_no_story_review_rec(pr, in_queue))
@@ -5254,7 +5276,10 @@ def _slice_review_rec(pr, in_queue, owner_active=True):
     ms = (pr.get("merge_state_status") or "").upper()
     head = pr.get("head_oid") or ""
     verdict = pr.get("latest_review_verdict")
-    what = f"slice {pr['slice_number']} of epic #{pr['epic_number']}"
+    if pr.get("work_key"):
+        what = f"slice {pr['slice_number']} of the private run {pr['work_key']}"
+    else:
+        what = f"slice {pr['slice_number']} of epic #{pr['epic_number']}"
     person = "nothing wakes the owner for this: it needs a person"
     if owner_active:
         woken = ("the epic run's supervisor wakes the owner (up to its wake limit for the round), "
@@ -5819,6 +5844,19 @@ def _build_pr_summaries(prs):
             if sm:
                 epic_number, slice_number = int(sm.group(1)), int(sm.group(2))
                 story_number = None
+        # A slice of a private run (feature/slice-<T>-<n>): a slice for every
+        # rule (no story, the owner repairs it), reviewed as one. Only <T>, which
+        # the branch name shows anyway, and <n> are carried: no epic number, no
+        # item. A name in the same name space that is not the exact form is a
+        # near miss: held with a reason code, never given a story or a review.
+        keyed_ex = keyed_branch.exact(head)
+        keyed_near_miss = keyed_branch.near_miss(head)
+        work_key = None
+        if keyed_near_miss:
+            story_number = None
+        elif keyed_ex and not pr_is_external:
+            work_key, slice_number = keyed_ex
+            story_number = None
 
         comments = pr.get("comments") or []
         has_review_comment = any(is_trusted_review_comment(c) for c in comments)
@@ -5847,12 +5885,17 @@ def _build_pr_summaries(prs):
             # the only author whose class dependency may merge.
             "is_dependabot": pr_is_dependabot,
             "story_number": story_number,
-            "is_slice": epic_number is not None,
+            "is_slice": epic_number is not None or work_key is not None,
+            # a slice of a private run: <T> of the branch name (no epic number)
+            "work_key": work_key,
+            # a name in the feature/slice- space that is not the exact form
+            "keyed_near_miss": keyed_near_miss,
             # Internal (or an external PR that a person released), no story,
             # no closing reference, no item branch, not a slice: reviewed with
             # the no-story prompt, verdict and enqueue bound to the head commit.
             "is_no_story": pr_is_dependabot or ((not pr_is_external or pr_is_released) and story_number is None
-                            and epic_number is None and not BRANCH_STORY_RE.match(head)
+                            and epic_number is None and work_key is None and not keyed_near_miss
+                            and not BRANCH_STORY_RE.match(head)
                             and not [n for n in pr.get("closing_issue_numbers", []) if isinstance(n, int)]),
             # Its class from the paths of the PR (no_story_class.py), or None when
             # the list is missing or has more than 100 paths. A hint only: the

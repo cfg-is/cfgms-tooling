@@ -28,6 +28,7 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE.parent / "fsm"))
 
+import keyed_branch  # noqa: E402
 import private_review  # noqa: E402
 import publicguard  # noqa: E402
 
@@ -35,26 +36,29 @@ TEXT_CAP = 1024 * 1024
 
 
 def read_text(path):
+    """The text, or None (unreadable, over TEXT_CAP, or not a regular file:
+    a FIFO is never waited for)."""
     try:
-        data = sys.stdin.buffer.read(TEXT_CAP + 1) if path == "-" else Path(path).read_bytes()
+        data = sys.stdin.buffer.read(TEXT_CAP + 1) if path == "-" else private_review.read_regular(path, TEXT_CAP)
     except (OSError, ValueError):
         return None
-    if len(data) > TEXT_CAP:
+    if data is None or len(data) > TEXT_CAP:  # (the stdin read is one byte over the cap at most)
         return None
     return data.decode("utf-8", errors="replace")
 
 
 def load_guard(token):
+    """The guard of the comment check: private_review.load_comment_guard (the
+    run's guard data and the judge verdict names), from the file named by
+    CFGMS_PUBLIC_GUARD_FILE (the reviewer's container) or from this host's
+    newest run with the token."""
     env = os.environ.get("CFGMS_PUBLIC_GUARD_FILE")
     if env:
-        p = Path(env)
-        if p.name != publicguard.FILE_NAME:
-            raise publicguard.GuardUnavailable("guard file name")
-        return publicguard.Guard.load(p.parent)
+        return private_review.load_comment_guard(env)
     f = private_review.find_guard_file(token)
     if f is None:
         raise publicguard.GuardUnavailable("no guard data")
-    return publicguard.Guard.load(f.parent)
+    return private_review.load_comment_guard(f)
 
 
 def main(argv):
@@ -63,7 +67,7 @@ def main(argv):
         return 2
     token = private_review.keyed_token(argv[2])
     if token is None:
-        if "feature/slice-" in argv[2].lower():
+        if keyed_branch.in_space(argv[2]):
             # the keyed name space, but not the exact form: no run to take
             # guard data from. Refused, never posted unchecked.
             print("PUBLIC_TEXT_GUARD_UNAVAILABLE")
@@ -75,10 +79,7 @@ def main(argv):
             raise publicguard.GuardUnavailable("text unreadable")
         guard = load_guard(token)
         hits = guard.check_texts({"round comment": text})
-    except publicguard.GuardUnavailable:
-        print("PUBLIC_TEXT_GUARD_UNAVAILABLE")
-        return 4
-    except Exception:  # any other failure: the guard did not run
+    except Exception:  # no guard data, data that does not load, any failure: the guard did not run
         print("PUBLIC_TEXT_GUARD_UNAVAILABLE")
         return 4
     if hits:

@@ -1848,7 +1848,12 @@ agent and validator containers set it).
 resolver (`resolve_pr_story_or_item`) reads the branch
 `feature/slice-<T>-<n>` as `KEYED:<T>:<n>`: `<T>` is eight characters of
 `a-z2-7`, `<n>` a number from 1 with no leading zero, and nothing before or
-after. A near miss is not keyed. A keyed slice is a slice in every rule
+after. Any other name that holds `feature/slice-` (any letter case, anywhere)
+is a near miss: one rule (`keyed_branch.py` for Python, `lib/keyed-branch.sh`
+for shell, a test checks that they agree) refuses it everywhere, with the
+code `keyed_slice_branch`: the resolver (`REFUSED:keyed_slice_branch`, a body
+keyword does not rescue it), the comment check, `enqueue`, `rebase-pr.sh`, the
+plain verbs, the lock-sweep and the preflight. A keyed slice is a slice in every rule
 (no story, no board field, the owner repairs it; `dispatch-fix`,
 `resolve-conflict` and `rebase-pr.sh` refuse it; `po-act.sh enqueue` needs
 `--head`, drops a story argument and refuses a closing reference). `review-pr`
@@ -1869,7 +1874,15 @@ The private review prompt names the item by ID only for the reviewer's own
 `get-item` read. The container gets, for this review only: its outbox at
 `/review-verdict` (read-write), and the guard data at
 `/review-deny/public-guard.json` (read-only) with
-`CFGMS_PUBLIC_GUARD_FILE` set to that path. The reviewer writes, in this
+`CFGMS_PUBLIC_GUARD_FILE` set to that path, and the judge verdict names at
+`/review-deny/verdict-terms.json` (read-only) with
+`CFGMS_PUBLIC_VERDICT_TERMS_FILE`. The host writes the second file at launch
+(`private_review.py verdict-terms <T> <ITEM_ID>`, mode 0600, next to the guard
+data) from the memory folder of the run, as the supervisor's `guard_now` does
+with `publicguard.verdict_terms`; the container cannot read the memory folder.
+One function (`private_review.load_comment_guard`) serves the host path (names
+read from the `memory_dir` of `run.json`) and the container path (the terms
+file); a terms file that is named and cannot be used refuses. The reviewer writes, in this
 order: `/review-verdict/private-findings.md` (every finding in full, and
 where each public text tells what the item is about), then
 `/review-verdict/verdict.json` (`pr`, `head`, `verdict`, `findings`: the
@@ -1877,24 +1890,35 @@ count of findings that can hurt; a PASS has 0), then one public comment
 through `pipeline-helper.sh comment <PR> <file>`. The comment is plain: it
 quotes no criterion and names no weakness; a finding that cannot be said
 plainly is only counted ("N more findings were given to the owner.").
-`pipeline-helper.sh comment` and `comment-inline` read the target: a pull
-request whose head branch is keyed passes the text through
+`pipeline-helper.sh comment`, `comment-inline`, `edit-body` and
+`append-section` read the target: a pull request whose head branch is keyed
+passes the text (a private 0600 copy, the same file that is sent; `gh` gets no
+standard input) through
 `lib/public-text-check.py`, which loads the guard data (the variable, else
 the newest run of this host with the token) and runs
 `publicguard.Guard.check_texts`, the check of the publish path. A hit
 prints `PUBLIC_TEXT_REFUSED:<kinds>`, and a guard that cannot run (no data,
 data that does not load, a target or a text that cannot be read, a target
 that is no plain number) prints `PUBLIC_TEXT_GUARD_UNAVAILABLE`; both refuse
-and post nothing. Other targets post as before. A reviewer that holds the
+and post nothing. Other targets post as before. `po-act.sh log`, `block` and
+`unblock` post free text with no per-run guard, so they refuse a number that
+is a pull request in the keyed name space (`LOG_REFUSED`, `BLOCK_REFUSED`,
+`UNBLOCK_REFUSED`: `<n>:keyed_slice_branch`, or `:target_unreadable` when
+the target cannot be read: fail closed). Data files (`run.json`, the guard
+data, the terms file, the text) are read as regular files with no link
+followed and no wait: a FIFO is refused, never waited for. A reviewer that holds the
 token can still post with a raw `gh` call: the prompt forbids it, and the
 host cannot stop it.
 
 `review_record.py collect` copies `private-findings.md` from the outbox to
-`<base>/private/<run_id>.md` before it removes the outbox: no link followed,
-at most 256 KiB, valid UTF-8 with no NUL. The folder is made `0700`, no
-container mounts it, and `collect` refuses (the run stays pending, nothing is
-lost) when it is a link, not this user's, or open to group or others. A file
-that fails a rule is dropped; the counted verdict stands. The copy is never
+`<base>/private/<run_id>.md` before it removes the outbox, for a run that was
+started as keyed (`review_record.py start-keyed`, the pending record says
+`"keyed": true`) and for no other run: no link followed, at most the wake note cap (16 KiB, `fsm/retry_rule.py` `NOTE_MAX_BYTES`; the prompt asks for 12 KiB), valid
+UTF-8 with no NUL. The folder is made `0700`, no container mounts it, and a run
+whose folder is a link, not a directory, not this user's, or open to group or
+others stays pending (nothing is lost) while the other runs go on. A file that
+fails a rule is dropped; the counted verdict stands, and a keyed run's counted
+record says `"private_findings": "copied" | "dropped" | "none"`. The copy is never
 replaced. Until the supervisor delivers it (not built), orc copies the file to
 the owner's memory folder and wakes the owner with `po-act.sh wake`.
 
@@ -1905,6 +1929,7 @@ the owner's memory folder and wakes the owner with `po-act.sh wake`.
 (`FIX_REFUSED`, before the author gate), `live` (`LIVE_REFUSED`) and
 `launch-interactive` (`LAUNCH_REFUSED`) refuse it with the code
 `keyed_slice_branch` and exit 3, before any clone, token read or container.
+`rebase-pr.sh` refuses the whole space (`REBASE_REFUSED:<pr>:keyed_slice_branch`).
 `review-pr` gives an exact keyed name the private review and refuses any other
 name in the space (`REVIEW_REFUSED:<pr>:keyed_slice_branch`). In `po-act.sh`:
 `enqueue` refuses a name in the space that is not exact, and `rerun` passes a
@@ -1915,9 +1940,15 @@ commit status text is fixed (the log stays on the host).
 **Not built.** The supervisor's delivery of the findings file to the owner,
 and the enqueue backstop (a counted PASS record with no findings for the
 head); the audit of a private item on the item itself; the prompts of the
-owner, the reviewer, orc and the judge in cfgms; `lock-sweep` and the
-preflight do not yet take a keyed slice pull request (no lock, no `internal`
-label, no review record); and `/orc` reading `private_items`.
+owner, the reviewer, orc and the judge in cfgms; and `/orc` reading
+`private_items`.
+
+`lock-sweep` locks and labels `internal` an exact keyed slice pull request of
+an internal author (no `cap:*` carry), and holds a near miss with
+`LOCK_SKIPPED_PR:#<n> (keyed_slice_branch)`. The preflight gives an exact
+keyed slice `is_slice`, `work_key` (`<T>`, which the branch name shows) and no
+epic or story number (the recommendation text names the slice and the key,
+never an epic), and gives a near miss a `skip` with `keyed_slice_branch`.
 
 ## 10. What is built, what is not
 

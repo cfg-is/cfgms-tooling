@@ -115,43 +115,51 @@ assert_resolves "keyed slice branch with Fixes #<n> in the body stays a keyed sl
 assert_resolves "keyed slice: the token has no 0, 1, 8 or 9" \
   "feature/slice-k7m2q5x0-1" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: an upper case token is not a token" \
   "feature/slice-K7m2q5xa-1" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: a 7 character token is not a token" \
   "feature/slice-k7m2q5x-1" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: a 9 character token is not a token" \
   "feature/slice-k7m2q5xaa-1" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: slice number 0 is not a slice" \
   "feature/slice-k7m2q5xa-0" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: a leading zero in the slice number" \
   "feature/slice-k7m2q5xa-01" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: no slice number" \
   "feature/slice-k7m2q5xa" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: a suffix" \
   "feature/slice-k7m2q5xa-1-agent" \
   "no link" \
-  "REFUSED:no_story_link"
+  "REFUSED:keyed_slice_branch"
 assert_resolves "keyed slice: a prefix" \
   "x/feature/slice-k7m2q5xa-1" \
   "no link" \
-  "REFUSED:no_story_link"
-assert_resolves "keyed slice: a near miss with a body keyword falls to the body, not to a slice" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a near miss with a body keyword is refused, a body keyword does not rescue it" \
   "feature/slice-K7m2q5xa-1" \
   "Fixes #77" \
-  "STORY:77"
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: any letter case in the name space is refused" \
+  "FEATURE/Slice-k7m2q5xa-1" \
+  "Fixes #77" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a name that holds the space inside a longer name is refused" \
+  "feature/story-5-feature/slice-k7m2q5xa-1" \
+  "Fixes #77" \
+  "REFUSED:keyed_slice_branch"
 assert_resolves "a public slice is not keyed" \
   "feature/epic-6380-slice-1" \
   "the claim" \
@@ -1146,6 +1154,11 @@ assert_adv "keyed: no board field, no assignee, no workspace-relative tooling" '
 assert_adv "keyed: the marker line and the verdict heading the supervisor reads" 'grep -qF "<!-- cfgms-acceptance-review -->" "$PR_ROOT/prompt.md" && grep -qF "## Acceptance Review — FAIL" "$PR_ROOT/prompt.md" && grep -qx "    Reviewed head: ${KEYED_HEAD}" "$PR_ROOT/prompt.md"'
 assert_adv "keyed: the run's outbox is mounted at /review-verdict, and only the outbox" 'grep -qE "^.+/outbox/r[0-9TZ-]+[0-9a-f]{16}:/review-verdict\$" "$PR_ROOT/docker-args.txt" && ! grep -qE "/(runs|pending|private)(:|/|\$)" "$PR_ROOT/docker-args.txt" && grep -qE "^review_run=r[0-9TZ-]+[0-9a-f]{16}\$" "$PR_ROOT/docker-args.txt"'
 assert_adv "keyed: the deny data is mounted read-only, and the guard file is named" 'grep -qxF "${KEYED_RUNS}/run-a/public-guard.json:/review-deny/public-guard.json:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_PUBLIC_GUARD_FILE=/review-deny/public-guard.json" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the verdict names are mounted read-only from the run folder, and named in the environment" 'grep -qxF "${KEYED_RUNS}/run-a/verdict-terms.json:/review-deny/verdict-terms.json:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_PUBLIC_VERDICT_TERMS_FILE=/review-deny/verdict-terms.json" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the terms file is private (0600) and a list" '[[ "$(stat -c %a "${KEYED_RUNS}/run-a/verdict-terms.json")" == 600 ]] && python3 -c "import json,sys; assert isinstance(json.load(open(sys.argv[1])), list)" "${KEYED_RUNS}/run-a/verdict-terms.json"'
+KEYED_RUN_ID=$(sed -n 's/^REVIEW_RUN:4242:\(r[0-9TZ-]*[0-9a-f]\{16\}\):.*$/\1/p' "$PR_ROOT/launch-keyed.out" | head -n 1)
+# the run is still pending, or it was counted already (a keyed run's counted record has the private_findings field)
+assert_adv "keyed: the run is recorded as keyed (start-keyed)" '[[ -n "$KEYED_RUN_ID" ]] && { grep -q "\"keyed\": true" "$PR_ROOT/home/.local/state/cfgms/review-verdicts/pending/${KEYED_RUN_ID}.json" 2>/dev/null || grep -q "\"private_findings\"" "$PR_ROOT/home/.local/state/cfgms/review-verdicts/runs/${KEYED_RUN_ID}.json" 2>/dev/null; }'
 assert_adv "keyed: the container name and the labels hold no key, item or number" '! grep -E "^(--name|--label|cfg-agent-|pr=|story=|mode=|cfg-agent=)" "$PR_ROOT/docker-args.txt" | grep -qE "k7m2q5xa|PVTI_|900[0-9]{6}"'
 assert_adv "keyed: container is labelled story=0" 'grep -qx "story=0" "$PR_ROOT/docker-args.txt"'
 

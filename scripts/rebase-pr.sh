@@ -27,6 +27,8 @@ REPO_URL="https://github.com/${REPO}.git"
 
 # shellcheck source=lib/base-branch.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/base-branch.sh"
+# shellcheck source=lib/keyed-branch.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/keyed-branch.sh"
 # Count this helper's gh commands in the host usage log (host only; #172).
 # shellcheck source=lib/gh-usage.sh
 _gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
@@ -77,6 +79,13 @@ if [ -n "$fork_owner" ] && [ "$fork_owner" != "cfg-is" ]; then
   exit 3
 fi
 
+# A branch of a private run (the feature/slice- space, any letter case: the exact
+# keyed form and every near miss, lib/keyed-branch.sh) is never rebased here.
+if _keyed_slice_branch "$branch"; then
+  echo "REBASE_REFUSED:${pr}:keyed_slice_branch"
+  exit 3
+fi
+
 # Validate branch name: only allow safe characters.
 if [[ ! "$branch" =~ ^[a-zA-Z0-9/_.-]+$ ]]; then
   echo "REBASE_REFUSED:${pr}:invalid_branch_name"
@@ -87,9 +96,7 @@ fi
 # and accepts no other commit on it: after a push from here it would see
 # `branch_moved`, close the pull request, and the owner would have to deliver
 # the work again. The owner catches up with the base branch itself.
-# A keyed slice (feature/slice-<T>-<n>, a slice of a private run) is the same.
-if [[ "$branch" =~ ^feature/epic-[1-9][0-9]*-slice-[1-9][0-9]*$ \
-      || "$branch" =~ ^feature/slice-[abcdefghijklmnopqrstuvwxyz234567]{8}-[1-9][0-9]*$ ]]; then
+if [[ "$branch" =~ ^feature/epic-[1-9][0-9]*-slice-[1-9][0-9]*$ ]]; then
   echo "REBASE_REFUSED:${pr}:slice_pr_owner_repairs"
   exit 3
 fi

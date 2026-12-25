@@ -478,7 +478,7 @@ private_marker_stage() {
   private_marker_refuse "$verb" "$PM_COPY"
 }
 
-# keyed_comment_guard <verb> <issue_or_pr_num> <file|-> — a public comment on
+# keyed_comment_guard <verb> <issue_or_pr_num> <file> — a public comment on
 # a keyed slice pull request (the head branch `feature/slice-<T>-<n>`, a
 # slice of a private run) passes the public-text guard of that run
 # (lib/public-text-check.py, fsm/publicguard.py: the check the supervisor runs
@@ -486,24 +486,26 @@ private_marker_stage() {
 # guard data, a text or a target that cannot be read): fail closed. Any other
 # target (an issue, a pull request of another branch) is not checked. The
 # refusal holds a reason code only: never the text, a term or the item. Call
-# it with the file that is sent, after private_marker_stage.
+# it with the file that is sent (a private 0600 copy: private_marker_stage, or
+# the copy comment-inline makes), and send that same file. The function reads
+# no standard input; each gh call gets /dev/null.
 keyed_comment_guard() {
   local verb="$1" num="$2" src="$3" is_pr branch out rc=0
   if ! [[ "$num" =~ ^[1-9][0-9]*$ ]]; then
     echo "ERROR: ${verb} refused — the target is not a plain number, so the public-text check cannot run (fail closed). Nothing was written."
     return 1
   fi
-  if ! is_pr=$(gh api "repos/${REPO}/issues/${num}" --jq 'has("pull_request")' 2>/dev/null) \
+  if ! is_pr=$(gh api "repos/${REPO}/issues/${num}" --jq 'has("pull_request")' 2>/dev/null </dev/null) \
      || [[ "$is_pr" != "true" && "$is_pr" != "false" ]]; then
     echo "ERROR: ${verb} refused — the target could not be read, so the public-text check cannot run (fail closed). Nothing was written."
     return 1
   fi
   [[ "$is_pr" == "false" ]] && return 0
-  if ! branch=$(gh api "repos/${REPO}/pulls/${num}" --jq .head.ref 2>/dev/null) || [[ -z "$branch" ]]; then
+  if ! branch=$(gh api "repos/${REPO}/pulls/${num}" --jq .head.ref 2>/dev/null </dev/null) || [[ -z "$branch" ]]; then
     echo "ERROR: ${verb} refused — the pull request could not be read, so the public-text check cannot run (fail closed). Nothing was written."
     return 1
   fi
-  out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/public-text-check.py" check "$branch" "$src" 2>/dev/null) || rc=$?
+  out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/public-text-check.py" check "$branch" "$src" 2>/dev/null </dev/null) || rc=$?
   case "$rc" in
     0) return 0 ;;
     3) echo "ERROR: ${verb} refused — ${out}. Nothing was written." ;;
@@ -712,6 +714,8 @@ SPLICE_EOF
     fi
     private_marker_stage edit-body "$body_file" || exit 1
     body_file="$PM_COPY"
+    # a keyed slice pull request: the new body passes the run's public-text guard
+    keyed_comment_guard edit-body "$issue_num" "$body_file" || exit 1
 
     # Scratch files hold complete issue bodies in cleartext, so they never live
     # in a world-writable directory: a predictable name under /tmp is both a
@@ -800,6 +804,8 @@ SPLICE_EOF
     fi
     private_marker_stage append-section "$content_file" || exit 1
     content_file="$PM_COPY"
+    # a keyed slice pull request: the added text passes the run's public-text guard
+    keyed_comment_guard append-section "$issue_num" "$content_file" || exit 1
 
     # Fetch current body, append content after the section heading
     current_body=$(gh issue view "$issue_num" --repo "$REPO" --json body -q .body)
@@ -868,9 +874,13 @@ SPLICE_EOF
     issue_num="${1:?Usage: comment-inline <issue_num> <text>}"
     shift
     text="$*"
-    printf '%s' "$text" | private_marker_refuse comment-inline - || exit 1
-    printf '%s' "$text" | keyed_comment_guard comment-inline "$issue_num" - || exit 1
-    gh issue comment "$issue_num" --repo "$REPO" --body "$text"
+    inline_copy=$(mktemp) || { echo "ERROR: comment-inline refused — cannot make a private copy in the temp dir"; exit 1; }
+    private_tmp_add "$inline_copy"
+    chmod 600 "$inline_copy"
+    printf '%s' "$text" > "$inline_copy" || { echo "ERROR: comment-inline refused — the text could not be staged (fail closed)."; exit 1; }
+    private_marker_refuse comment-inline "$inline_copy" || exit 1
+    keyed_comment_guard comment-inline "$issue_num" "$inline_copy" || exit 1
+    gh issue comment "$issue_num" --repo "$REPO" --body-file "$inline_copy"
     echo "COMMENTED:${issue_num}"
     ;;
 
@@ -1619,11 +1629,13 @@ for k in ("node_id", "html_url"):
     # but only from an internal author: a branch in this repository (not a
     # fork) whose author has push, maintain or admin permission. The name
     # alone is not proof, as in the preflight (SLICE_BRANCH_RE + is_external).
-    python3 - "$REPO" <<'PYEOF'
-import json, re, subprocess, sys
+    python3 - "$REPO" "$STRICT_SCRIPT_DIR" <<'PYEOF'
+import json, os, re, subprocess, sys
 
 repo = sys.argv[1]
 owner, name = repo.split('/')
+sys.path.insert(0, sys.argv[2])
+import keyed_branch  # the one rule for the name of a keyed slice
 
 # Reads are batched: one paginated GraphQL query for open PRs and one for open
 # `internal` issues, each giving `locked` and labels. A cycle in which nothing
@@ -1761,7 +1773,18 @@ work = []
 for pr in prs:
     head = pr.get('headRefName') or ''
     slice_m = SLICE_BRANCH_RE.fullmatch(head)
-    if slice_m:
+    keyed = keyed_branch.exact(head)
+    if keyed_branch.near_miss(head):
+        # the keyed name space, but not the exact form: held, never taken
+        print(f"LOCK_SKIPPED_PR:#{pr['number']} (keyed_slice_branch)")
+        continue
+    if keyed:
+        # a slice of a private run: locked and labelled `internal` like a public
+        # slice, but only from an internal author (the name alone is no proof)
+        if not internal_author(pr):
+            print(f"LOCK_SKIPPED_PR:#{pr['number']} (keyed slice branch name, author not internal)")
+            continue
+    elif slice_m:
         if not internal_author(pr):
             print(f"LOCK_SKIPPED_PR:#{pr['number']} (slice branch name, author not internal)")
             continue

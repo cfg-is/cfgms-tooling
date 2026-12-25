@@ -1560,6 +1560,38 @@ _keyed_comment_refuse() {
   return 1
 }
 
+# _keyed_target_refuse <prefix> <number> — for a verb that posts free text on an
+#   issue or pull request number (log, block, unblock). Prints
+#   <prefix>:<number>:keyed_slice_branch (or :target_unreadable, or
+#   :target_not_a_number) and returns 1 when the number is a pull request whose
+#   head branch is in the feature/slice- space (a slice of a private run), or
+#   when that cannot be read: such a number takes no free text from these verbs
+#   (the comment verb of pipeline-helper.sh and rerun check the text against
+#   the run's guard). An issue, and a pull request of another branch, pass.
+_keyed_target_refuse() {
+  local prefix="$1" num="$2" is_pr branch
+  if ! [[ "$num" =~ ^[0-9]+$ ]] || (( 10#$num == 0 )); then
+    echo "${prefix}:${num}:target_not_a_number"
+    return 1
+  fi
+  num=$((10#$num))
+  if ! is_pr=$(gh api "repos/${REPO}/issues/${num}" --jq 'has("pull_request")' 2>/dev/null </dev/null) \
+     || [[ "$is_pr" != "true" && "$is_pr" != "false" ]]; then
+    echo "${prefix}:${num}:target_unreadable"
+    return 1
+  fi
+  [[ "$is_pr" == "false" ]] && return 0
+  if ! branch=$(gh api "repos/${REPO}/pulls/${num}" --jq .head.ref 2>/dev/null </dev/null) || [[ -z "$branch" ]]; then
+    echo "${prefix}:${num}:target_unreadable"
+    return 1
+  fi
+  if _keyed_slice_branch "$branch"; then
+    echo "${prefix}:${num}:keyed_slice_branch"
+    return 1
+  fi
+  return 0
+}
+
 # _pr_head_gate <pr> <prefix> — reads the head commit and the head branch of
 #   the PR in one call and sets head_sha. Prints a refusal and returns 1:
 #   <prefix>:<pr>:head_unknown when the read fails or the head is no commit
@@ -3193,6 +3225,7 @@ EOF
       body=$(cat)
     fi
     _private_marker_refuse log "$body" || exit 1
+    _keyed_target_refuse LOG_REFUSED "$target" || exit 3
     printf '## PO cycle — %s\n\n%s\n' "$ts" "$body" \
       | gh issue comment "$target" --repo "$REPO" --body-file - >/dev/null
     echo "LOGGED:$target"
@@ -3790,6 +3823,7 @@ except OSError as e:
     body=$(printf '## Pipeline blocked — %s\n\n%s\n\n_Escalated to founder by PO cycle._\n' "$ts" "$reason")
     # The reason is posted for a public issue only: check it before the status changes.
     if [[ "$arg" =~ ^[0-9]+$ ]]; then _private_marker_refuse block "$reason" || exit 1; fi
+    if [[ "$arg" =~ ^[0-9]+$ ]]; then _keyed_target_refuse BLOCK_REFUSED "$arg" || exit 3; fi
     if [[ "$arg" =~ ^[0-9]+$ ]]; then
       # Public issue: add to project (idempotent), set Blocked, post escalation comment.
       item_id=$(bash "$PROJECT_QUEUE" add-issue "$arg" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('item_id',''))" 2>/dev/null || true)
@@ -3819,6 +3853,7 @@ except OSError as e:
     new_status="Ready"
     [ "$mode" = "--as-fix" ] && new_status="Fix"
     if [[ "$arg" =~ ^[0-9]+$ ]]; then _private_marker_refuse unblock "$reason" || exit 1; fi
+    if [[ "$arg" =~ ^[0-9]+$ ]]; then _keyed_target_refuse UNBLOCK_REFUSED "$arg" || exit 3; fi
     if [[ "$arg" =~ ^[0-9]+$ ]]; then
       item_id=$(bash "$PROJECT_QUEUE" add-issue "$arg" 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('item_id',''))" 2>/dev/null || true)
       if [ -n "${item_id:-}" ]; then

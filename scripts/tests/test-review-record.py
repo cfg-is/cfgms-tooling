@@ -83,9 +83,9 @@ class Base(unittest.TestCase):
     def later(self, seconds=3600):
         os.environ["CFGMS_TEST_REVIEW_RECORD_NOW"] = str(time.time() + seconds)
 
-    def run_review(self, pr, head, verdict=None, raw=None, body=None):
+    def run_review(self, pr, head, verdict=None, raw=None, body=None, keyed=False):
         """start a run and leave a verdict in its outbox, as the container would."""
-        run_id, box = rr.start(str(pr), head, body)
+        run_id, box = rr.start(str(pr), head, body, keyed=keyed)
         if verdict is not None or raw is not None:
             with open(os.path.join(box, rr.VERDICT_FILE), "w") as fh:
                 fh.write(raw if raw is not None else json.dumps(verdict))
@@ -170,7 +170,8 @@ class ContainerReach(Base):
         with open(DISPATCH) as fh:
             src = fh.read()
         # the mount is built from `review_record.py start` output, checked to be <base>/outbox/<run_id>
-        self.assertIn('review_record.py" start "$pr_num" "$pr_head_review"', src)
+        self.assertIn('review_record.py" "$review_start_verb" "$pr_num" "$pr_head_review"', src)
+        self.assertIn('$is_keyed && review_start_verb=start-keyed', src)
         self.assertIn('[[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]', src)
         self.assertIn('review_outbox_mount=(-v "${review_outbox}:/review-verdict"', src)
         # no other mount names the record folder or its parts
@@ -656,8 +657,9 @@ class PrivateFindings(Base):
 
     TEXT = "Finding 1: a plain note for the owner.\nFinding 2: another one é中.\n"
 
-    def with_findings(self, data, verdict="PASS", findings=0, pr=7, head=HEAD_A):
-        run_id, box = self.run_review(pr, head, {"pr": pr, "head": head, "verdict": verdict, "findings": findings})
+    def with_findings(self, data, verdict="PASS", findings=0, pr=7, head=HEAD_A, keyed=True):
+        run_id, box = self.run_review(pr, head, {"pr": pr, "head": head, "verdict": verdict, "findings": findings},
+                                      keyed=keyed)
         if data is not None:
             with open(os.path.join(box, rr.PRIVATE_FILE), "wb") as fh:
                 fh.write(data if isinstance(data, bytes) else data.encode("utf-8"))
@@ -727,8 +729,7 @@ class PrivateFindings(Base):
         os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
         os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
         self.later()
-        with self.assertRaises(rr.Untrusted):
-            rr.collect()
+        self.assertEqual(rr.collect(), 0)
         # nothing was lost: the run is still pending and its outbox is there
         self.assertTrue(os.path.isfile(os.path.join(self.base, "pending", run_id + ".json")))
         self.assertTrue(os.path.isfile(os.path.join(box, rr.PRIVATE_FILE)))
@@ -736,8 +737,7 @@ class PrivateFindings(Base):
         self.assertEqual(os.listdir(os.path.join(self.base, rr.PRIVATE_DIR)), [])
         # a folder that others can only read is refused too (not readable by other users)
         os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o750)
-        with self.assertRaises(rr.Untrusted):
-            rr.collect()
+        self.assertEqual(rr.collect(), 0)
         os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o700)
         self.assertEqual(rr.collect(), 1)
         self.assertTrue(os.path.isfile(self.copy_path(run_id)))
@@ -748,8 +748,7 @@ class PrivateFindings(Base):
         os.mkdir(elsewhere, 0o700)
         os.symlink(elsewhere, os.path.join(self.base, rr.PRIVATE_DIR))
         self.later()
-        with self.assertRaises(rr.Untrusted):
-            rr.collect()
+        self.assertEqual(rr.collect(), 0)
         self.assertEqual(os.listdir(elsewhere), [])
 
     def test_a_copy_is_never_replaced(self):
@@ -770,6 +769,98 @@ class PrivateFindings(Base):
         self.assertEqual(rr.collect(), 1)
         self.assertEqual(self.record(run_id)["verdict"], "NONE")
         self.assertTrue(os.path.isfile(self.copy_path(run_id)))
+
+    # ---- keyed runs only, the field, and one bad folder stops one run only
+
+    def test_a_run_that_is_not_keyed_copies_nothing_and_has_no_field(self):
+        run_id, box = self.with_findings(self.TEXT, keyed=False)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(os.path.join(self.base, rr.PRIVATE_DIR)))
+        self.assertNotIn("private_findings", self.record(run_id))
+
+    def test_the_start_record_says_keyed_only_for_a_keyed_run(self):
+        a, _ = rr.start("7", HEAD_A, keyed=True)
+        b, _ = rr.start("8", HEAD_A)
+        for rid, want in ((a, True), (b, None)):
+            with open(os.path.join(self.base, "pending", rid + ".json")) as fh:
+                self.assertEqual(json.load(fh).get("keyed"), want)
+
+    def test_the_command_start_keyed_marks_the_run(self):
+        r = subprocess.run([sys.executable, "-I", PATH, "start-keyed", "7", HEAD_A, "a" * 64],
+                           capture_output=True, text=True, env=dict(os.environ))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        files = os.listdir(os.path.join(self.base, "pending"))
+        self.assertEqual(len(files), 1, (r.stdout, files))
+        with open(os.path.join(self.base, "pending", files[0])) as fh:
+            self.assertIs(json.load(fh).get("keyed"), True)
+
+    def test_the_field_says_copied_dropped_or_none(self):
+        copied, _ = self.with_findings(self.TEXT, pr=7)
+        dropped, _ = self.with_findings(b"bad \xff text", pr=8)
+        none, _ = self.with_findings(None, pr=9)
+        self.later()
+        self.assertEqual(rr.collect(), 3)
+        self.assertEqual(self.record(copied)["private_findings"], "copied")
+        self.assertEqual(self.record(dropped)["private_findings"], "dropped")
+        self.assertEqual(self.record(none)["private_findings"], "none")
+
+    def test_one_untrusted_private_folder_stops_only_its_own_run(self):
+        keyed, _ = self.with_findings(self.TEXT, pr=7)
+        plain, _ = self.with_findings(None, pr=8, keyed=False)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "pending", keyed + ".json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "runs", plain + ".json")))
+
+    def test_the_private_folder_must_be_a_directory(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        with open(os.path.join(self.base, rr.PRIVATE_DIR), "w") as fh:
+            fh.write("a file")
+        self.later()
+        self.assertEqual(rr.collect(), 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "pending", run_id + ".json")))
+
+    def test_the_private_folder_must_belong_to_this_user(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o700)
+        # the other folders are trusted by name here: only the private folder is under test
+        saved = rr._trusted_dir
+        rr._trusted_dir = lambda path: None
+        os.environ["CFGMS_TEST_REVIEW_RECORD_UID"] = str(os.geteuid() + 1)
+        try:
+            self.later()
+            self.assertEqual(rr.collect(), 0)
+            os.environ.pop("CFGMS_TEST_REVIEW_RECORD_UID")
+            self.assertEqual(rr.collect(), 1)
+        finally:
+            rr._trusted_dir = saved
+
+    def test_the_private_folder_mode_is_checked_for_group_and_other(self):
+        for mode in (0o710, 0o701, 0o770, 0o707, 0o750, 0o705):
+            run_id, _ = self.with_findings(self.TEXT, pr=int(mode))
+            d = os.path.join(self.base, rr.PRIVATE_DIR)
+            if not os.path.isdir(d):
+                os.mkdir(d, 0o700)
+            os.chmod(d, mode)
+            self.later()
+            self.assertEqual(rr.collect(), 0, oct(mode))
+            os.chmod(d, 0o700)
+            self.assertEqual(rr.collect(), 1, oct(mode))
+
+    def test_the_size_limit_is_the_wake_note_cap_and_the_prompt_stays_under_it(self):
+        spec2 = importlib.util.spec_from_file_location(
+            "retry_rule_t", os.path.join(SCRIPT_DIR, "..", "fsm", "retry_rule.py"))
+        rule = importlib.util.module_from_spec(spec2)
+        spec2.loader.exec_module(rule)
+        self.assertEqual(rr.PRIVATE_MAX, rule.NOTE_MAX_BYTES)
+        with open(DISPATCH) as fh:
+            src = fh.read()
+        m = re.search(r"private-findings\.md\\`[^\n]*\n\s+(\d+) KiB", src)
+        self.assertIsNotNone(m)
+        self.assertLessEqual(int(m.group(1)) * 1024, rr.PRIVATE_MAX)
 
     def test_no_container_mount_names_the_private_folder(self):
         with open(DISPATCH) as fh:
@@ -793,6 +884,11 @@ class Wiring(unittest.TestCase):
         files = src[src.index("TOOLING_SNAPSHOT_FILES = ("):]
         files = files[:files.index("\n)")]
         self.assertIn('"scripts/review_record.py"', files)
+        # lib/public-text-check.py imports these two; a keyed comment in a run needs them
+        self.assertIn('"scripts/private_review.py"', files)
+        self.assertIn('"scripts/keyed_branch.py"', files)
+        for name in ("private_review.py", "keyed_branch.py"):
+            self.assertTrue(os.path.isfile(os.path.join(SCRIPT_DIR, "..", name)), name)
 
 
 if __name__ == "__main__":

@@ -1821,6 +1821,12 @@ resolve_pr_story_or_item() {
     echo "KEYED:${BASH_REMATCH[1]}:${BASH_REMATCH[2]}"
     return 0
   fi
+  # Any other name in the feature/slice- space (any letter case, anywhere in the
+  # name) is refused: it takes no item, story or body way (lib/keyed-branch.sh).
+  if _keyed_slice_branch "$pr_branch"; then
+    echo "REFUSED:keyed_slice_branch"
+    return 0
+  fi
   if [[ "$pr_branch" =~ feature/item-([a-zA-Z0-9]+)-agent ]]; then
     echo "ITEM:${BASH_REMATCH[1]}"
     return 0
@@ -1872,6 +1878,20 @@ _keyed_review_item() {
 _keyed_guard_file() {
   local out
   out=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/private_review.py" guard-file "$1" "$2" 2>/dev/null) || out=""
+  case "$out" in
+    file:/*|refuse:*) echo "$out" ;;
+    *) echo "refuse:private_guard_unavailable" ;;
+  esac
+}
+
+# _keyed_terms_file <token> <item_id>
+#   The judge verdict names of the run's memory folder, written next to the
+#   run's guard data (private_review.py verdict-terms) for the reviewer's
+#   container, which cannot read the memory folder: `file:<path>` or
+#   `refuse:private_guard_unavailable`.
+_keyed_terms_file() {
+  local out
+  out=$(python3 -I "$(dirname "${BASH_SOURCE[0]}")/private_review.py" verdict-terms "$1" "$2" 2>/dev/null) || out=""
   case "$out" in
     file:/*|refuse:*) echo "$out" ;;
     *) echo "refuse:private_guard_unavailable" ;;
@@ -4883,6 +4903,7 @@ PYEOF
     slice_key=""
     slice_num=""
     keyed_guard_file=""
+    keyed_terms_file=""
     item_last12=""
     story_num=""
     # The ADR rule (_adr_guard): for an adr/ branch, read the files before the
@@ -5129,6 +5150,11 @@ for i in items:
       keyed_guard=$(_keyed_guard_file "$slice_key" "$item_id")
       case "$keyed_guard" in
         file:/*) keyed_guard_file="${keyed_guard#file:}" ;;
+        *) _emit_review_refused "$pr_num" "private_guard_unavailable" ;;
+      esac
+      keyed_terms=$(_keyed_terms_file "$slice_key" "$item_id")
+      case "$keyed_terms" in
+        file:/*) keyed_terms_file="${keyed_terms#file:}" ;;
         *) _emit_review_refused "$pr_num" "private_guard_unavailable" ;;
       esac
     elif $is_slice; then
@@ -5567,7 +5593,8 @@ WHAT YOU WRITE (do all of it, in this order).
 
 1. The folder \`/review-verdict\` is yours: only this review can write there. Write
    \`/review-verdict/private-findings.md\` FIRST, as Markdown in UTF-8, at most
-   60 KiB. Every finding in full: its file and line, what must be true instead,
+   12 KiB, the most serious finding first (a longer file cannot be delivered
+   to the owner and is dropped). Every finding in full: its file and line, what must be true instead,
    and every public text that tells what the item is about, with where it is
    (title, body, round comment, commit subject, code comment, test name, string,
    file name). The owner reads this file; write it so the owner can act on it
@@ -5873,10 +5900,14 @@ PROMPT_EOF
     review_deny_mount=()
     if $is_keyed; then
       review_deny_mount=(-v "${keyed_guard_file}:/review-deny/public-guard.json:ro"
-        -e "CFGMS_PUBLIC_GUARD_FILE=/review-deny/public-guard.json")
+        -v "${keyed_terms_file}:/review-deny/verdict-terms.json:ro"
+        -e "CFGMS_PUBLIC_GUARD_FILE=/review-deny/public-guard.json"
+        -e "CFGMS_PUBLIC_VERDICT_TERMS_FILE=/review-deny/verdict-terms.json")
     fi
     if $is_slice || $is_nostory; then
-      if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" start "$pr_num" "$pr_head_review" "$pr_body_sha" 2>/dev/null) \
+      review_start_verb=start
+      $is_keyed && review_start_verb=start-keyed
+      if ! review_rec=$(python3 "$(dirname "${BASH_SOURCE[0]}")/review_record.py" "$review_start_verb" "$pr_num" "$pr_head_review" "$pr_body_sha" 2>/dev/null) \
          || [[ ! "$review_rec" =~ ^(r[0-9]{8}T[0-9]{6}Z-[0-9]+-[0-9a-f]{16})\ (/.+)$ ]] \
          || [[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]; then
         rm -rf "$clone_dir"

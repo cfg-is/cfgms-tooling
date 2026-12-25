@@ -70,7 +70,7 @@ make_repo() {
   done
   cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$SRC/lib/strict-protected-paths.py" \
      "$SRC/lib/protected-approval.py" "$SRC/lib/private-marker.py" "$SRC/lib/public-text-check.py" "$s/lib/"
-  cp "$SRC/private_review.py" "$SRC/private_start.py" "$s/"
+  cp "$SRC/private_review.py" "$SRC/private_start.py" "$SRC/keyed_branch.py" "$s/"
   cp "$SRC/fsm/secrets_scan.py" "$SRC/fsm/runtime.py" "$SRC/fsm/outputs.py" "$SRC/fsm/protected_approval.py" \
      "$SRC/fsm/publicguard.py" "$SRC/fsm/workkey.py" "$s/fsm/"
   cat > "$r/.claude/pipeline.yaml" <<'YAML'
@@ -139,6 +139,11 @@ if argv[:2] == ["api", "graphql"] and stdin:
 # keyed_comment_guard (pipeline-helper.sh): is the target a pull request, and its
 # head branch. FAKE_PR_NUM names the one pull request; FAKE_PR_BRANCH its branch;
 # FAKE_READ_FAIL=issue|pull makes that read fail.
+if argv[:1] == ["api"] and argv[1:2] and argv[1].startswith("repos/cfg-is/cfgms/") and os.environ.get("FAKE_STDIN_CHECK") \
+        and "--input" not in argv:
+    # a read that must get no standard input (a real gh api would eat a pipe)
+    if sys.stdin.read(1):
+        L("gh api STDIN_LEAK"); sys.exit(1)
 if argv[:1] == ["api"] and argv[1:2] and argv[1].startswith("repos/cfg-is/cfgms/issues/"):
     L("gh api issue-read")
     if os.environ.get("FAKE_READ_FAIL") == "issue":
@@ -170,7 +175,7 @@ HELPER="$R/.claude/tooling/scripts/pipeline-helper.sh"
 PQ="$R/.claude/tooling/scripts/project-queue.sh"
 SCR="$R/.pipeline-scratch"
 
-reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_GQL_FAIL FAKE_BODY FAKE_BODY_MODE FAKE_PR_NUM FAKE_PR_BRANCH FAKE_READ_FAIL; }
+reset() { : > "$LOG"; rm -f "$STATE"/*; unset FAKE_STDIN_CHECK FAKE_GQL_FAIL FAKE_BODY FAKE_BODY_MODE FAKE_PR_NUM FAKE_PR_BRANCH FAKE_READ_FAIL; }
 calls() { cat "$LOG"; }
 no_calls() { [[ ! -s "$LOG" ]]; }
 run() { bash "$HELPER" "$@" 2>&1; }
@@ -593,6 +598,44 @@ reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="feature/slice-K7m2q5xa-2"; rc=0
 out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run comment-inline 5 "$HIT_TEXT") || rc=$?
 [[ $rc -ne 0 && "$out" == *PUBLIC_TEXT_GUARD_UNAVAILABLE* ]] && ! posted
 check "a near-miss keyed branch (upper case token): refused, fail closed, nothing posted" $? "rc=$rc out=$out"
+
+# F1: the other verbs that put free text on an issue or a pull request take the
+# same check. A refused text means no `gh issue edit` at all.
+edited() { grep -q '^gh issue edit' "$LOG"; }
+printf '%s\n' "$HIT_TEXT" > "$SCR/ebody-hit.md"; printf '%s\n' "$CLEAN_TEXT" > "$SCR/ebody-clean.md"
+for verb in edit-body append-section; do
+  if [[ "$verb" == edit-body ]]; then
+    args_hit=(edit-body 5 "$SCR/ebody-hit.md" 2026-12-23T00:00:00Z); args_clean=(edit-body 5 "$SCR/ebody-clean.md" 2026-12-23T00:00:00Z)
+  else
+    args_hit=(append-section 5 "Goal" "$SCR/ebody-hit.md"); args_clean=(append-section 5 "Goal" "$SCR/ebody-clean.md")
+  fi
+  reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run "${args_hit[@]}") || rc=$?
+  [[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* ]] && ! edited
+  check "keyed slice, $verb with a deny word: refused with the code, nothing edited" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+  reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0
+  out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run "${args_clean[@]}") || rc=$?
+  [[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_GUARD_UNAVAILABLE"* ]] && ! edited
+  check "keyed slice, $verb, no guard data: refused (fail closed), nothing edited" $? "rc=$rc out=$out"
+  reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_READ_FAIL=issue; rc=0; out=$(run "${args_clean[@]}") || rc=$?
+  [[ $rc -ne 0 && "$out" == *"could not be read"* ]] && ! edited
+  check "$verb, the target cannot be read: refused (fail closed), nothing edited" $? "rc=$rc out=$out"
+  reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="feature/story-5-agent"; rc=0
+  out=$(CFGMS_FSM_RUNS_DIR="$TMP/no-runs" run "${args_hit[@]}") || rc=$?
+  [[ "$out" != *PUBLIC_TEXT* && "$out" != *"could not be read"* ]]
+  check "$verb on a story pull request: the public-text guard does not refuse it" $? "rc=$rc out=$out"
+done
+
+# F7: gh gets no standard input from the guard, so a piped text is not eaten by
+# the target read, and what is checked is what is posted
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_STDIN_CHECK=1; rc=0
+out=$(printf '%s\n' "$HIT_TEXT" | bash "$HELPER" comment-inline 5 "$CLEAN_TEXT" 2>&1) || rc=$?
+[[ $rc -eq 0 ]] && posted && ! grep -q STDIN_LEAK "$LOG"
+check "keyed slice, a pipe on standard input: the reads get no input, the clean text is posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH" FAKE_STDIN_CHECK=1; rc=0
+out=$(printf '%s\n' "$CLEAN_TEXT" | bash "$HELPER" comment 5 "$SCR/khit.md" 2>&1) || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* ]] && ! posted && ! grep -q STDIN_LEAK "$LOG"
+check "keyed slice, a pipe on standard input does not stand in for the file: the file text is checked" $? "rc=$rc out=$out"
+unset FAKE_STDIN_CHECK
 unset CFGMS_FSM_RUNS_DIR
 
 echo "---------------------------"

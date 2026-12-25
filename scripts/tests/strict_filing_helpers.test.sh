@@ -55,6 +55,7 @@ make_repo() {
   cp "$SRC/pipeline-helper.sh" "$SRC/po-cycle-preflight.py" "$s/"
   [[ -f "$SRC/no_story_class.py" ]] && cp "$SRC/no_story_class.py" "$s/"
   [[ -f "$SRC/review_record.py" ]] && cp "$SRC/review_record.py" "$s/"
+  [[ -f "$SRC/keyed_branch.py" ]] && cp "$SRC/keyed_branch.py" "$s/"
   [[ -f "$SRC/dependabot_gate.py" ]] && cp "$SRC/dependabot_gate.py" "$s/"
   cp "$SRC/lib/"*.sh "$SRC/lib/strict-body-read.py" "$SRC/lib/strict-protected-paths.py" "$SRC/lib/private-marker.py" \
      "$SRC/lib/protected-approval.py" "$s/lib/"
