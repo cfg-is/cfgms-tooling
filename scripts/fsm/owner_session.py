@@ -76,7 +76,8 @@ _PLAIN_OPTIONS = ("-d",)
 _PREFIX_OPTIONS = ("--memory=", "--cpus=", "--stop-timeout=")
 _ENV_NAMES = ("CFGMS_AUTONOMOUS", "CFGMS_AGENT_MODE", "CFGMS_FSM_RUN_ID", "CFGMS_FSM_KIND",
               "CFGMS_FSM_EPIC", "CFGMS_FSM_CONTEXT", "CFGMS_FSM_OUT", "CFGMS_BASE_BRANCH",
-              "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+              "CLAUDE_CODE_SUBAGENT_MODEL", "ENABLE_PROMPT_CACHING_1H",
+              "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
               "CLAUDE_CODE_OAUTH_TOKEN")
 _NAMED_VOLUMES = {"cfgms-go-build-cache": "/home/agent/.cache/go-build",
                   "cfgms-go-mod-cache": "/home/agent/go/pkg/mod"}
@@ -172,6 +173,11 @@ def docker_argv(*, epic, run_id, workspace, context_dir, out_dir, session_dir, t
         "-e", f"CFGMS_FSM_OUT={agent_session.OUT_MOUNT}",
         "-e", f"CFGMS_BASE_BRANCH={base_branch}",
         "-e", f"CLAUDE_CODE_SUBAGENT_MODEL={SUBAGENT_MODEL}",
+        # Helpers get the 5-minute prompt cache by default and write their whole
+        # context again after a longer wait (a test run). This variable, not
+        # CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: a helper definition with
+        # `experimental: cacheTtl: 5m` wins over this one only.
+        "-e", "ENABLE_PROMPT_CACHING_1H=1",
         "-e", f"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS={OWNER_BG_WAIT_CEILING_MS}",
         "--cap-add", "NET_ADMIN",
         "--entrypoint", OWNER_ENTRYPOINT,
