@@ -434,7 +434,10 @@ def query_group_by(
     where = ""
     params: list[Any] = []
     if since_days is not None:
-        where = "WHERE timestamp >= datetime('now', ?)"
+        # The stored form (2026-12-22T00:01:00.000Z), since the two are compared
+        # as text: datetime() has a space where the stored form has a T, and so
+        # took in the whole first day.
+        where = "WHERE timestamp >= strftime('%Y-%m-%dT%H:%M:%fZ', 'now', ?)"
         params.append(f"-{since_days} days")
     query = f"""
         SELECT COALESCE({col}, '(none)') AS k,

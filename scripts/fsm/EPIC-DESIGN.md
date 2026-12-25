@@ -106,7 +106,11 @@ token.
   `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`: a helper with no model of its own
   runs on Sonnet. Order per the Claude Code docs: a model the owner passes
   for one call, then the `model:` line of the helper's definition, then this
-  variable, then the owner's model. Founder's rule (2026-12-21): helpers run
+  variable, then the owner's model. The container also sets
+  `ENABLE_PROMPT_CACHING_1H=1`: a helper's prompt cache lives one hour, not
+  five minutes, so a helper that waits for a test does not write its context
+  again. A helper definition with `experimental: cacheTtl: 5m` keeps the short
+  cache (cheaper to write, for helpers that never wait). Founder's rule (2026-12-21): helpers run
   on Sonnet. A helper you make up starts on Opus only with a brief line
   `opus-class: authorization|trust|crypto|concurrency -- <what>` or
   `opus-after: <agentId or "quoted description"> -- <what failed>` (a finished earlier
