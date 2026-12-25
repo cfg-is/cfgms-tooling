@@ -546,10 +546,24 @@ check "keyed slice, clean comment-inline: posted" $? "rc=$rc out=$out calls=$(ca
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment-inline 5 "$HIT_TEXT") || rc=$?
 [[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* && "$out" != *"closes an"* ]] && ! posted
 check "keyed slice, comment-inline with a deny word: refused with the code, never the word, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
-printf '%s\n' "$CLEAN_TEXT" > "$SCR/kclean.md"; printf '%s\n' "$HIT_TEXT" > "$SCR/khit.md"
+# the comment of a review of a keyed slice has two fixed forms (--shape review)
+printf '<!-- cfgms-acceptance-review -->\n## Acceptance Review \xe2\x80\x94 PASS\nReviewed head: %s\nNo findings.\n' \
+  "$(printf '%040d' 5)" > "$SCR/kclean.md"
+printf '%s\n' "$HIT_TEXT" > "$SCR/khit.md"
+printf '%s\n' "$CLEAN_TEXT" > "$SCR/kplain.md"
+printf 'The review waits for the checks to finish.\n' > "$SCR/kwait.md"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kclean.md") || rc=$?
 [[ $rc -eq 0 ]] && posted
 check "keyed slice, clean comment: posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kplain.md") || rc=$?
+[[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_SHAPE_REFUSED"* ]] && ! posted
+check "keyed slice, a plain clean comment is not one of the two forms: refused, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/kwait.md") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "keyed slice, the WAIT line: posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
+reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment-inline 5 "$CLEAN_TEXT") || rc=$?
+[[ $rc -eq 0 ]] && posted
+check "keyed slice, comment-inline keeps the guard check only (no shape)" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"
 reset; export FAKE_PR_NUM=5 FAKE_PR_BRANCH="$KBRANCH"; rc=0; out=$(run comment 5 "$SCR/khit.md") || rc=$?
 [[ $rc -ne 0 && "$out" == *"PUBLIC_TEXT_REFUSED:deny_word"* && "$out" != *exploit* ]] && ! posted
 check "keyed slice, comment with a deny word: refused with the code, nothing posted" $? "rc=$rc out=$out calls=$(calls | tr '\n' ' ')"

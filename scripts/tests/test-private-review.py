@@ -610,9 +610,15 @@ class VerdictNames(Base):
         self.assertTrue(r.stdout.startswith("file:"))
 
 
+H1 = "1" * 40
+H2 = "2" * 40
+H3 = "3" * 40
+
+
 class ClaimFile(Base):
     """The owner's claim of a slice goes to the reviewer through a private
-    file of the run folder, never into a public text."""
+    file of the run folder, never into a public text. The file holds the
+    rounds up to the round that is the head of the reviewed pull request."""
 
     MARK = "Unique marker sentence zq81 about the claim."
 
@@ -622,56 +628,159 @@ class ClaimFile(Base):
         with open(os.path.join(d, "slice-%d-r%d-subject.txt" % (n, rnd)), "w") as fh:
             fh.write(subject)
 
-    def test_the_file_holds_every_round_of_the_slice_in_order_and_is_private(self):
-        d = make_run(self.runs, "run-a")
+    def published(self, d, n, rnd, sha, layout="new"):
+        """The state record of a published round. layout "old": no `round`
+        field on slice_published (the round is in the commit step's scope)."""
+        recs = []
+        if layout == "old":
+            recs.append({"type": "publish_step", "step": "commit", "scope": "s%dr%d" % (n, rnd), "sha": sha})
+            recs.append({"type": "slice_published", "slice": n, "sha": sha, "pr": 7})
+        else:
+            recs.append({"type": "slice_published", "slice": n, "round": rnd, "sha": sha, "pr": 7})
+        with open(os.path.join(d, "state.jsonl"), "a") as fh:
+            for r in recs:
+                fh.write(json.dumps(r) + "\n")
+
+    def two_rounds(self, name="run-a", **kw):
+        d = make_run(self.runs, name, **kw)
         self.put(d, 2, 1, self.MARK + " round one\n")
         self.put(d, 2, 2, "Second round words.\n", subject="src: second")
         self.put(d, 3, 1, "Another slice claim.\n")
-        out = pr.write_claim_file(TOKEN, ITEM, "2")
+        self.published(d, 2, 1, H1)
+        self.published(d, 2, 2, H2)
+        return d
+
+    def text(self, d, n="2"):
+        with open(os.path.join(d, "review-claim-s%s.md" % n)) as fh:
+            return fh.read()
+
+    def test_the_head_of_round_one_gets_round_one_only(self):
+        d = self.two_rounds()
+        out = pr.write_claim_file(TOKEN, ITEM, "2", H1)
         f = os.path.join(d, "review-claim-s2.md")
         self.assertEqual(out, "file:" + f)
         self.assertEqual(oct(os.stat(f).st_mode & 0o777), "0o600")
-        with open(f) as fh:
-            text = fh.read()
+        text = self.text(d)
+        self.assertIn("round one", text)
+        self.assertNotIn("Second round words.", text)
+        self.assertNotIn("Another slice claim.", text)
+
+    def test_the_head_of_round_two_gets_both_rounds_in_order(self):
+        d = self.two_rounds()
+        pr.write_claim_file(TOKEN, ITEM, "2", H2)
+        text = self.text(d)
         self.assertLess(text.index("round one"), text.index("Second round words."))
         self.assertIn("src: second", text)
-        self.assertNotIn("Another slice claim.", text)
+
+    def test_a_head_that_is_no_published_round_is_refused_with_its_own_reason(self):
+        self.two_rounds()
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", H3), "refuse:private_claim_head_unknown")
+        # a head of another slice does not match
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "3", H1), "refuse:private_claim_head_unknown")
+
+    def test_the_run_that_published_the_head_is_found_among_older_runs(self):
+        old = self.two_rounds("run-old")
+        os.utime(old, (1000, 1000))
+        for n in os.listdir(old):
+            os.utime(os.path.join(old, n), (1000, 1000))
+        new = make_run(self.runs, "run-new")
+        self.put(new, 2, 1, "A newer run, other words.\n")
+        self.published(new, 2, 1, H3)
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", H1), "file:" + os.path.join(old, "review-claim-s2.md"))
+        self.assertIn("round one", self.text(old))
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", H3), "file:" + os.path.join(new, "review-claim-s2.md"))
+        self.assertNotIn("round one", self.text(new))
+
+    def test_a_run_folder_of_the_older_tooling_still_works(self):
+        d = make_run(self.runs, "run-older")
+        self.put(d, 4, 1, "Invented claim of an older run.\n")
+        self.put(d, 4, 2, "Invented second round.\n")
+        self.published(d, 4, 1, H1, layout="old")
+        self.published(d, 4, 2, H2, layout="old")
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "4", H1), "file:" + os.path.join(d, "review-claim-s4.md"))
+        text = self.text(d, "4")
+        self.assertIn("Invented claim of an older run.", text)
+        self.assertNotIn("Invented second round.", text)
 
     def test_round_ten_comes_after_round_nine(self):
         d = make_run(self.runs, "run-a")
         self.put(d, 1, 10, "ten\n")
         self.put(d, 1, 9, "nine\n")
-        pr.write_claim_file(TOKEN, ITEM, "1")
-        with open(os.path.join(d, "review-claim-s1.md")) as fh:
-            text = fh.read()
+        self.published(d, 1, 10, H1)
+        pr.write_claim_file(TOKEN, ITEM, "1", H1)
+        text = self.text(d, "1")
         self.assertLess(text.index("nine"), text.index("ten"))
 
     def test_refuses_without_a_claim_a_run_or_a_good_argument(self):
-        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2"), "refuse:private_claim_unavailable")
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", H1), "refuse:private_claim_unavailable")
         d = make_run(self.runs, "run-a")
-        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2"), "refuse:private_claim_unavailable")
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", H1), "refuse:private_claim_head_unknown")
         self.put(d, 2, 1, "x\n")
+        self.published(d, 2, 1, H1)
         for bad in ("0", "02", "x", "", "2/../3", "-1"):
-            self.assertEqual(pr.write_claim_file(TOKEN, ITEM, bad), "refuse:private_claim_unavailable", bad)
-        self.assertEqual(pr.write_claim_file("bad", ITEM, "2"), "refuse:private_claim_unavailable")
-        self.assertEqual(pr.write_claim_file(TOKEN, "nope", "2"), "refuse:private_claim_unavailable")
+            self.assertEqual(pr.write_claim_file(TOKEN, ITEM, bad, H1), "refuse:private_claim_unavailable", bad)
+        for bad_head in ("", "abc", "G" * 40, "A" * 40, "a" * 41):
+            self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", bad_head), "refuse:private_claim_unavailable", bad_head)
+        self.assertEqual(pr.write_claim_file("bad", ITEM, "2", H1), "refuse:private_claim_unavailable")
+        self.assertEqual(pr.write_claim_file(TOKEN, "nope", "2", H1), "refuse:private_claim_unavailable")
 
-    def test_a_claim_that_is_a_link_or_too_large_is_left_out(self):
+    def test_a_claim_that_is_a_link_is_left_out(self):
         d = make_run(self.runs, "run-a")
         real = os.path.join(self.tmp.name, "real.md")
         with open(real, "w") as fh:
             fh.write("through a link\n")
         os.symlink(real, os.path.join(d, "slice-2-r1-claim.md"))
-        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2"), "refuse:private_claim_unavailable")
+        self.published(d, 2, 1, H1)
+        self.assertEqual(pr.write_claim_file(TOKEN, ITEM, "2", H1), "refuse:private_claim_unavailable")
 
     def test_the_command_line_of_claim_file(self):
-        d = make_run(self.runs, "run-a")
-        self.put(d, 2, 1, self.MARK + "\n")
-        r = subprocess.run([sys.executable, "-I", REVIEW_PY, "claim-file", TOKEN, ITEM, "2"],
+        d = self.two_rounds()
+        r = subprocess.run([sys.executable, "-I", REVIEW_PY, "claim-file", TOKEN, ITEM, "2", H1],
                            capture_output=True, text=True)
         self.assertEqual(r.returncode, 0)
         self.assertEqual(r.stdout.strip(), "file:" + os.path.join(d, "review-claim-s2.md"))
         self.assertNotIn(self.MARK, r.stdout + r.stderr)
+
+
+class CommentShape(Base):
+    """On a keyed slice the comment of `pipeline-helper.sh comment` has one of
+    two fixed forms (public-text-check.py --shape review)."""
+
+    PASS = ("<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 PASS\n"
+            "Reviewed head: %s\nNo findings.\n" % H1)
+    FAIL = ("<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 FAIL\n"
+            "Reviewed head: %s\n2 findings were given to the owner.\n" % H1)
+    WAIT = "The review waits for the checks to finish.\n"
+
+    def shape(self, text, branch=KEYED_BRANCH):
+        path = os.path.join(self.tmp.name, "c.md")
+        with open(path, "w") as fh:
+            fh.write(text)
+        if not os.path.exists(os.path.join(self.runs, "run-a")):
+            make_run(self.runs, "run-a")
+        r = subprocess.run([sys.executable, "-I", CHECK, "check", branch, path, "--shape", "review"],
+                           capture_output=True, text=True)
+        return r.returncode, r.stdout.strip()
+
+    def test_the_allowed_forms_pass(self):
+        for t in (self.PASS, self.FAIL, self.WAIT, self.PASS.rstrip("\n"), self.PASS + "\n\n",
+                  self.FAIL.replace("2 findings were", "1 finding was")):
+            self.assertEqual(self.shape(t), (0, ""), t)
+
+    def test_anything_else_is_refused_with_the_shape_code(self):
+        for t in (self.PASS + "The loop is now bounded.\n",
+                  "A plain sentence.\n",
+                  self.PASS.replace("No findings.", "No findings. All good."),
+                  self.PASS.replace("PASS", "MAYBE"),
+                  self.PASS.replace("Reviewed head: " + H1, "Reviewed head: abc"),
+                  self.PASS.replace("<!-- cfgms-acceptance-review -->\n", ""),
+                  "\n" + self.PASS,
+                  self.PASS.replace("No findings.", "### Findings to repair\n- R1: a.go: x"),
+                  self.WAIT + "More.\n", ""):
+            self.assertEqual(self.shape(t), (5, "PUBLIC_TEXT_SHAPE_REFUSED"), repr(t))
+
+    def test_a_branch_that_is_not_keyed_is_not_shaped(self):
+        self.assertEqual(self.shape("A plain sentence.\n", branch="feature/story-12-x"), (0, ""))
 
 
 class Switch(unittest.TestCase):

@@ -966,6 +966,12 @@ class TestNeutralForm(unittest.TestCase):
             self.assertEqual(submit.validate_subject(title), title)
             self.assertLessEqual(len(title), submit.SUBJECT_MAX_CHARS)
 
+    def test_names_that_look_like_a_reference_or_a_commit_are_left_out(self):
+        for bad in ("gh-12", "GH-4021", "a/gh-7", "deadbeef", "0123456", "a/" + "f" * 40, "ABCDEF1"):
+            self.assertFalse(publish.showable(bad), bad)
+        for good in ("gh-pages", "abcdef", "f" * 41, "cafe", "deadbeefz", "gh-x1"):
+            self.assertTrue(publish.showable(good), good)
+
     def test_a_directory_name_is_shown_only_in_plain_characters(self):
         self.assertTrue(publish.showable("a/b_c-d.e"))
         self.assertTrue(publish.showable("."))

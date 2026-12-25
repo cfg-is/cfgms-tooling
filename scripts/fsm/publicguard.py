@@ -250,14 +250,14 @@ OLD_BEHAVIOUR = "old_behaviour"
 #: The first net compares words with the item; it cannot judge meaning, and a
 #: line that says what the code did before, or what is still open, tells a
 #: reader about the weakness without one word of the item. A short list: the
-#: phrases that mean "the old code was different". "used to" is a hit unless
-#: it follows a form of "be" ("is used to sign").
+#: phrases that mean "the old code was different". "used to" is a hit only
+#: after a subject word ("it used to"): "is used to sign" and "the key used
+#: to sign" are plain text.
 OLD_BEHAVIOUR_PHRASES = (
     ("until now", re.compile(r"\buntil now\b", re.I)),
     ("previously", re.compile(r"\bpreviously\b", re.I)),
     ("before this change", re.compile(r"\bbefore this change\b", re.I)),
-    ("used to", re.compile(r"(?<!\bis )(?<!\bare )(?<!\bbe )(?<!\bwas )(?<!\bwere )"
-                           r"(?<!\bbeen )(?<!\bbeing )\bused to\b", re.I)),
+    ("used to", re.compile(r"\b(?:it|this|that|they|which|we) used to\b", re.I)),
     ("not in this slice", re.compile(r"\bnot in this slice\b", re.I)),
 )
 

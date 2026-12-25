@@ -40,8 +40,14 @@ seed_trusted_sources() {
 # private run on this host, with its run.json and public-text guard data (the
 # invented item below). Used by the keyed-slice review tests.
 make_guard_run() {
-  local runs="$1" token="$2" item="$3" name="${4:-run-a}" noclaim="${5:-}"
+  local runs="$1" token="$2" item="$3" name="${4:-run-a}" noclaim="${5:-}" nohead="${6:-}" head
   mkdir -p "$runs/$name"
+  # the run's record of the round that the pull request has as its head
+  head="${GUARD_RUN_HEAD:-$(git -C "${PR_ROOT:-/nonexistent}/origin" rev-parse "feature/slice-${token}-2" 2>/dev/null || true)}"
+  [[ -n "$nohead" ]] && head=$(printf '%040d' 7)
+  if [[ -n "$head" ]]; then
+    printf '{"type":"slice_published","slice":2,"round":1,"sha":"%s","pr":4242}\n' "$head" > "$runs/$name/state.jsonl"
+  fi
   # the owner's claim of slice 2, round 1 (private: the reviewer reads it)
   if [[ -z "$noclaim" ]]; then
     printf 'Zq81 invented claim marker sentence.\n' > "$runs/$name/slice-2-r1-claim.md"
@@ -847,7 +853,7 @@ assert_adv "slice hold → one detail-free PR comment" 'grep -q "helper comment-
 # would say "security" on the pull request of a private run.
 ADV_KEYED_BRANCH=feature/slice-k7m2q5xa-2
 ADV_KEYED_ITEM=PVTI_advkeyed0001
-make_guard_run "$ADV_ROOT/fsm-runs" k7m2q5xa "$ADV_KEYED_ITEM"
+GUARD_RUN_HEAD="$ADV_SLICE_HEAD" make_guard_run "$ADV_ROOT/fsm-runs" k7m2q5xa "$ADV_KEYED_ITEM"
 printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"the claim","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN","comments":[]}' \
   "$ADV_KEYED_BRANCH" "$ADV_SLICE_HEAD" > "$ADV_ROOT/meta.json"
 rm -f "$ADV_ROOT/home/.cache/cfgms-adversarial-hold/notified-pr-4242"
@@ -1168,6 +1174,7 @@ assert_adv "keyed: the terms file is private (0600) and a list" '[[ "$(stat -c %
 assert_adv "keyed: the owner's claim is mounted read-only for the reviewer, and named in the environment" 'grep -qxF "${KEYED_RUNS}/run-a/review-claim-s2.md:/review-deny/slice-claim.md:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_SLICE_CLAIM_FILE=/review-deny/slice-claim.md" "$PR_ROOT/docker-args.txt"'
 assert_adv "keyed: the claim file holds the claim, and is private (0600)" 'grep -qF "Zq81 invented claim marker sentence." "${KEYED_RUNS}/run-a/review-claim-s2.md" && [[ "$(stat -c %a "${KEYED_RUNS}/run-a/review-claim-s2.md")" == 600 ]]'
 assert_adv "keyed: the claim is in no prompt, no argument and no output" '! grep -qF "Zq81" "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/launch-keyed.out"'
+assert_adv "keyed: the prompt gives the WAIT line and says the helper accepts two forms only" 'grep -qF "The review waits for the checks to finish." "$PR_ROOT/prompt.md" && grep -qF "accepts exactly two forms" "$PR_ROOT/prompt.md"'
 assert_adv "keyed: the prompt sends the reviewer to the claim file and says the body is a fixed form" 'grep -qF "/review-deny/slice-claim.md" "$PR_ROOT/prompt.md" && grep -qF "The claim is not in them." "$PR_ROOT/prompt.md"'
 KEYED_RUN_ID=$(sed -n 's/^REVIEW_RUN:4242:\(r[0-9TZ-]*[0-9a-f]\{16\}\):.*$/\1/p' "$PR_ROOT/launch-keyed.out" | head -n 1)
 # the run is still pending, or it was counted already (a keyed run's counted record has the private_findings field)
@@ -1202,6 +1209,9 @@ keyed_refused k-noguard private_guard_unavailable
 make_guard_run "$PR_ROOT/fsm-runs-noclaim" k7m2q5xa "$KEYED_ITEM_ID" run-a noclaim
 KR="$PR_ROOT/fsm-runs-noclaim" keyed_launch k-noclaim
 keyed_refused k-noclaim private_claim_unavailable
+make_guard_run "$PR_ROOT/fsm-runs-nohead" k7m2q5xa "$KEYED_ITEM_ID" run-a "" nohead
+KR="$PR_ROOT/fsm-runs-nohead" keyed_launch k-nohead
+keyed_refused k-nohead private_claim_head_unknown
 make_guard_run "$PR_ROOT/fsm-runs-other" k7m2q5xa PVTI_someotheritem
 KR="$PR_ROOT/fsm-runs-other" keyed_launch k-otherguard
 keyed_refused k-otherguard private_guard_unavailable

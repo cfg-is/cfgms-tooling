@@ -512,6 +512,40 @@ class TestNeutralText(PrivateCase):
         rc, out = self.finish()
         self.assertEqual(rc, 0, out + self.debug())
 
+    def test_a_directory_that_exists_in_the_base_may_have_a_deny_word_in_its_name(self):
+        # the name is public already (in the base): the owner cannot reword it
+        self.f.commit_on("develop", {"unauthorized/base.go": "package unauthorized\n"})
+        self.f.plan({"owner": [
+            [write("unauthorized/base.go", "package unauthorized\n\nvar X = 1\n"),
+             submit(1, subject="src: change base")],
+            [DONE],
+        ]})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.assertEqual(pr["title"], "unauthorized: update unauthorized")
+        self.assertIn("`unauthorized`", pr["body"])
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+
+    def test_names_that_hit_together_fall_back_to_the_generic_form(self):
+        # each name is plain alone; the title that joins them hits the check
+        # data (a term made of two directory names)
+        self.f.plan({"owner": [
+            [write("alpha/a.go", "package alpha\n\nvar A = 1\n"),
+             write("omega/b.go", "package omega\n\nvar B = 1\n"),
+             submit(1, subject="alpha: add a")],
+            [DONE],
+        ], "validate_hooks": {"0": [{"guard": "term", "term": "update alpha omega"}]}})
+        self.launch_private()
+        pr = self.wait_pr(1)
+        self.assertEqual(pr["title"], "repo: update files")
+        self.assertNotIn("alpha", pr["body"])
+        self.assertIn("Files changed: 2.", pr["body"])
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+
     def test_a_publish_that_crashed_after_the_body_still_posts_the_round_comment_once(self):
         # the body of the pull request already holds this round's run line, so a
         # retry must not take the pull request for one that this publish created
@@ -564,7 +598,11 @@ class TestNeutralText(PrivateCase):
         saved = os.environ.get("CFGMS_FSM_RUNS_DIR")
         os.environ["CFGMS_FSM_RUNS_DIR"] = str(self.run_dir.parent)
         try:
-            res = private_review.write_claim_file(TOKEN, ITEM, "1")
+            first = [r for r in self.recs("slice_published") if r.get("round") == 1][0]
+            second = [r for r in self.recs("slice_published") if r.get("round") == 2][0]
+            res1 = private_review.write_claim_file(TOKEN, ITEM, "1", first["sha"])
+            self.assertNotIn(MARK2, Path(res1[5:]).read_text())
+            res = private_review.write_claim_file(TOKEN, ITEM, "1", second["sha"])
         finally:
             if saved is None:
                 os.environ.pop("CFGMS_FSM_RUNS_DIR")

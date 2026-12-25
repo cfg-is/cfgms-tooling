@@ -1782,9 +1782,14 @@ owner's:
   `FSM run:` line, and the body ends `Slice <n>.`.
 
 A directory name that the public-text check refuses, or that has characters
-outside `A-Z a-z 0-9 / _ . -`, is left out and counted in `and <n> more`. When
-the check refuses every directory name there is to show, the round is refused
-as `public_text_refused`: nothing is published. The subject and the claim are
+outside `A-Z a-z 0-9 / _ . -`, or that reads as an issue reference
+(`gh-<n>`) or a commit ID (7 to 40 hex characters), is left out and counted in
+`and <n> more`. A directory that exists in the base has its deny words let
+through, as in the diff check: the name is public already. When the names
+together still hit the check, the form falls back to `repo: update files` and
+a body with no directory name. The round is refused as `public_text_refused`
+only when the check refuses every directory name and cannot fall back, or
+when the check cannot run: nothing is published then. The subject and the claim are
 still checked at submit, and the whole fixed form is checked again at
 publish like any other text.
 
@@ -1837,8 +1842,8 @@ code is not checked for those words.
 
 A second net reads the same prose parts of the added lines for phrases that
 tell what the code did before or what is still open: `until now`,
-`previously`, `before this change`, `used to` (not after a form of "be":
-`is used to sign` passes) and `not in this slice` (`publicguard.OLD_BEHAVIOUR_PHRASES`, hit kind
+`previously`, `before this change`, `used to` (only after a subject word: `it`, `this`, `that`, `they`, `which`, `we`;
+`is used to sign` and `the key used to sign` pass) and `not in this slice` (`publicguard.OLD_BEHAVIOUR_PHRASES`, hit kind
 `old_behaviour`). The check cannot judge meaning, and these phrases tell a
 reader about the weakness without one word of the item. A prose part that
 stands verbatim in the base is left out, and so are dependency and lock files.
@@ -1932,8 +1937,12 @@ read from the `memory_dir` of `run.json`) and the container path (the terms
 file); a terms file that is named and cannot be used refuses.
 The owner's subject and claim of the slice come the same way: the host writes
 `review-claim-s<n>.md` next to the guard data at launch
-(`private_review.py claim-file <T> <ITEM_ID> <n>`, mode 0600: one block for
-each round, in round order, from the run's `slice-<n>-r<k>-subject.txt` and
+(`private_review.py claim-file <T> <ITEM_ID> <n> <HEAD>`, mode 0600: one block for
+each round up to and including the round whose published head is the head of
+the reviewed pull request, in round order; the run folders of the token and
+item are read newest first and the one that published <HEAD> is used, and a
+head that no run published refuses the review with `private_claim_head_unknown`;
+a run of older tooling is read through the `commit` step of its state records, from the run's `slice-<n>-r<k>-subject.txt` and
 `slice-<n>-r<k>-claim.md`, files that are regular and not links, at most
 256 KiB), and the container gets it at `/review-deny/slice-claim.md`
 (read-only) with `CFGMS_SLICE_CLAIM_FILE`. The claim is in no public text. A
@@ -1944,7 +1953,13 @@ where each public text tells what the item is about), then
 count of findings that can hurt; a PASS has 0), then one public comment
 through `pipeline-helper.sh comment <PR> <file>`. After its three fixed lines
 the comment has one line, the count of all findings ("N findings were given to
-the owner." or "No findings."): no text of a finding, no file name, no list.
+the owner." or "No findings."): no text of a finding, no file name, no list. The helper enforces this
+(`public-text-check.py --shape review`, refusal `PUBLIC_TEXT_SHAPE_REFUSED`) on
+the `comment` verb for a keyed pull request: the four lines of a verdict, or
+the one WAIT line `The review waits for the checks to finish.`, and nothing
+else. A comment of the same helper in any other form (an audit comment, a
+repair note) is refused on a keyed pull request on purpose. The round comment of
+the supervisor and `po-act.sh rerun` post through their own fixed forms.
 `pipeline-helper.sh comment`, `comment-inline`, `edit-body` and
 `append-section` read the target: a pull request whose head branch is keyed
 passes the text (a private 0600 copy, the same file that is sent; `gh` gets no

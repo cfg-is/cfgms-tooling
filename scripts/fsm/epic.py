@@ -1507,9 +1507,10 @@ class EpicSupervisor(sup.Supervisor):
         submit: the subject and the claim, and the added lines of the
         snapshot's diff (publicguard). [] when nothing is found. A check that
         cannot run refuses the snapshot (fail closed)."""
-        head = ("- the public-text check: this run builds a private item, and "
-                "every text and every added line is published. Write it in plain "
-                "words that name no weakness, no attack and no private item:")
+        head = ("- the public-text check: this run builds a private item. The claim "
+                "goes to the reviewer only, but it is still checked, and every added line "
+                "is published. Write both in plain words that name no weakness, no attack "
+                "and no private item:")
         try:
             g = self.guard_now()
             hits = g.check_texts({"subject": req.subject, "claim": req.claim})
@@ -2146,6 +2147,7 @@ class EpicSupervisor(sup.Supervisor):
         # time is taken before the push (and kept across the retries of one
         # publish), so nothing that follows the push is older than it.
         started = self._publish_started.setdefault((n, rnd), statemod.now_iso())
+        name_skip = frozenset()       # deny words of directory names that are public in the base
         sc = self.scanner()
         base_tree = self.repo.tree_of(base)
         changed = snapshot.diff_entries(self.repo, base_tree, tree)
@@ -2160,11 +2162,12 @@ class EpicSupervisor(sup.Supervisor):
             # only (private_review.py claim-file). GitHub gets a fixed form
             # that the host makes from the diff: the directories it changes
             # and the number of files. Not a word of the owner's.
-            form = self.neutral_form(n, changed)
+            form = self.neutral_form(n, changed, base_tree)
             if form is None:
                 return
             title = round_subject = form[0]
             claim = form[1]
+            name_skip = form[2]
         validation = ("## Validation (supervisor)\n\n"
                       f"- base: `{base}`\n- tree: `{tree}`\n"
                       # the validator's container name holds the epic number
@@ -2202,9 +2205,14 @@ class EpicSupervisor(sup.Supervisor):
             return
         if private:
             try:
-                hits = self.guard_now().check_texts({
-                    "pull request title": title, "pull request body": body,
-                    "round comment": round_body, "commit message": message, "branch": branch})
+                guard = self.guard_now()
+                hits = []
+                for where, text in {"pull request title": title, "pull request body": body,
+                                    "round comment": round_body, "commit message": message,
+                                    "branch": branch}.items():
+                    # a deny word in the name of a directory that is in the base counts no
+                    # more here than in neutral_form: the owner cannot reword it
+                    hits += guard.check_prose(where, text, deny_skip=name_skip)
                 why = None
             except publicguard.GuardUnavailable as exc:
                 hits, why = [], str(exc)
@@ -2286,21 +2294,29 @@ class EpicSupervisor(sup.Supervisor):
             "for a person to repair the check data."])
         self.stake(n, "guard_unavailable", info={"kinds": ["guard_unavailable"]})
 
-    def neutral_form(self, n, changed):
-        """(title, summary) of a private run's pull request for the diff
+    def neutral_form(self, n, changed, base_tree):
+        """(title, summary, skip) of a private run's pull request for the diff
         `changed`: the fixed form of publish.neutral_title and
         publish.neutral_summary, from the directories of the changed files.
-        A directory name that the public-text check refuses is left out. None
+        A directory name that the public-text check refuses is left out
+        (a directory that exists in the base has its deny words let through, as
+        in check_diff: the name is public already; `skip` holds those deny
+        words, for the checks of the whole texts). None
         (the round is refused, nothing is published) when the check cannot
         run, or when it refuses every name there is to show."""
         packages = publish.changed_packages(e.path for e in changed)
         try:
             guard = self.guard_now()
-            shown, hits = [], []
+            shown, hits, skip = [], [], set()
             for pkg in packages:
                 if not publish.showable(pkg):
                     continue        # a name with other characters is left out, not refused
-                found = guard.check_texts({"pull request title": publish._shown(pkg)})
+                name = publish._shown(pkg)
+                if pkg != "." and self.base_has_dir(base_tree, pkg):
+                    found = guard.check_prose("pull request title", name, deny=False)
+                    skip |= publicguard.deny_terms(name, guard.off)
+                else:
+                    found = guard.check_texts({"pull request title": name})
                 if found:
                     hits += found
                 else:
@@ -2315,8 +2331,24 @@ class EpicSupervisor(sup.Supervisor):
                 "directories that a slice changes."])
             self.stake(n, "public_text_refused", info={"kinds": sorted({h.kind for h in hits})})
             return None
-        return (publish.neutral_title(shown, len(packages)),
-                publish.neutral_summary(shown, len(packages), len(changed)).strip())
+        title = publish.neutral_title(shown, len(packages))
+        summary = publish.neutral_summary(shown, len(packages), len(changed)).strip()
+        skip = frozenset(skip)
+        if (guard.check_prose("pull request title", title, deny_skip=skip)
+                or guard.check_prose("pull request body", summary, deny_skip=skip)):
+            # each name is plain alone, but the words together are not: no
+            # directory name at all, a form the owner has nothing to repair in
+            title = publish.GENERIC_TITLE
+            summary = publish.neutral_summary([], len(packages), len(changed)).strip()
+        return title, summary, skip
+
+    def base_has_dir(self, base_tree, path):
+        """True when `path` is a directory of the base tree."""
+        try:
+            proc = self.repo.git("cat-file", "-t", f"{base_tree}:{path}", check=False, timeout=60)
+        except (gitops.GitError, subprocess.TimeoutExpired):
+            return False
+        return proc.returncode == 0 and proc.stdout.strip() == b"tree"
 
     def branch_moved(self, n, branch):
         """The slice's branch on GitHub is not the supervisor's last push.

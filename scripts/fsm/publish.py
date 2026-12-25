@@ -129,6 +129,8 @@ def commit_message(subject, issue=None, run_id="", coauthor=None):
 # --- the fixed form of a private run's public text --------------------------------
 #: A directory name that is shown in a public text.
 _PACKAGE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9/_.-]*$")
+#: A name that reads as an issue reference or a commit ID: left out.
+_REFERENCE_NAME_RE = re.compile(r"^(?:gh-[0-9]+|[0-9a-f]{7,40})$", re.I)
 _SCOPE_RE = re.compile(r"^[a-z0-9][a-z0-9_.-]*$")
 #: Package names in a title, and in a body.
 TITLE_PACKAGES = 3
@@ -148,7 +150,10 @@ def changed_packages(paths):
 
 def showable(package):
     """True when a directory name may be shown in a public text."""
-    return package == "." or bool(_PACKAGE_RE.fullmatch(package))
+    if package == ".":
+        return True
+    return bool(_PACKAGE_RE.fullmatch(package)) and not any(
+        _REFERENCE_NAME_RE.fullmatch(part) for part in package.split("/"))
 
 
 def _shown(package):
@@ -277,7 +282,8 @@ class Publisher:
             if not number:
                 raise PublishError("pr", "PR creation returned no number")
             created = True
-        elif self.mode != "fix-pr" and f"FSM run: `{self.run_id}`" in str(pr.get("body", "")):
+        elif not (replace and self.mode == "fix-pr") \
+                and f"FSM run: `{self.run_id}`" in str(pr.get("body", "")):
             # this run created it and crashed before recording the step: it is
             # the run's own new PR, so no round comment
             number, url = pr["number"], pr.get("url", "")

@@ -3,7 +3,14 @@
 guard of its private run (fsm/publicguard.py). One check: no second word list.
 Never prints the checked text or a term of a hit.
 
-  public-text-check.py check <branch> <file|->
+  public-text-check.py check <branch> <file|-> [--shape review]
+
+--shape review: the text is the comment of a review of a keyed slice
+(`pipeline-helper.sh comment`). It has one of two fixed forms and nothing else:
+the four lines of a verdict (marker, `## Acceptance Review \u2014 PASS|FAIL`,
+`Reviewed head: <40 hex>`, and the count line `No findings.` or `<n> findings
+were given to the owner.`), or the one line `The review waits for the checks to finish.`. Any other text
+is refused after the guard check.
 
 <branch> is the head branch of the pull request. A branch that is not a keyed
 slice (`feature/slice-<T>-<n>`) is not checked: exit 0. For a keyed slice the
@@ -15,12 +22,15 @@ Exit codes:
   0  not a keyed slice, or no hit
   3  a hit: prints `PUBLIC_TEXT_REFUSED:<kind>[,<kind>...]` (the kinds of
      publicguard.Hit: a code, never the term)
+  5  --shape: a keyed slice and a text that has neither form: prints
+     `PUBLIC_TEXT_SHAPE_REFUSED`
   4  a keyed slice and the guard cannot run (no data, data that does not load,
      the text cannot be read): prints `PUBLIC_TEXT_GUARD_UNAVAILABLE`
   2  bad arguments
 Callers refuse on 3 and on 4 (fail closed).
 """
 import os
+import re
 import sys
 from pathlib import Path
 
@@ -33,6 +43,19 @@ import private_review  # noqa: E402
 import publicguard  # noqa: E402
 
 TEXT_CAP = 1024 * 1024
+SHAPE_WAIT = "The review waits for the checks to finish."
+_VERDICT_RE = re.compile(
+    r"<!-- cfgms-acceptance-review -->\n"
+    r"## Acceptance Review \u2014 (?:PASS|FAIL)\n"
+    r"Reviewed head: [0-9a-f]{40}\n"
+    r"(?:No findings\.|[1-9][0-9]* findings were given to the owner\.|1 finding was given to the owner\.)")
+
+
+def review_shape_ok(text):
+    """True when `text` is a verdict comment or the wait line, and nothing
+    else (blank lines at the end are allowed)."""
+    body = text.replace("\r\n", "\n").rstrip("\n")
+    return body == SHAPE_WAIT or bool(_VERDICT_RE.fullmatch(body))
 
 
 def read_text(path):
@@ -62,6 +85,9 @@ def load_guard(token):
 
 
 def main(argv):
+    shape = False
+    if len(argv) == 6 and argv[4] == "--shape" and argv[5] == "review":
+        shape, argv = True, argv[:4]
     if len(argv) != 4 or argv[1] != "check":
         print(__doc__, file=sys.stderr)
         return 2
@@ -86,6 +112,9 @@ def main(argv):
         kinds = sorted({h.kind for h in hits})
         print("PUBLIC_TEXT_REFUSED:" + ",".join(kinds))
         return 3
+    if shape and not review_shape_ok(text):
+        print("PUBLIC_TEXT_SHAPE_REFUSED")
+        return 5
     return 0
 
 

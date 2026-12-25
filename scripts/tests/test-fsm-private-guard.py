@@ -396,6 +396,8 @@ class TestOldBehaviourPhrases(unittest.TestCase):
                      "// Previously this ran twice.",
                      "// Before this change the list was sorted late.",
                      "// This used to return nil.",
+                     "// It used to be sorted late.",
+                     "// The cache is gone: we used to keep two copies.",
                      "// Not in this slice: the second store."):
             hits = self.hits("pkg/a/x.go", ["package a", text])
             self.assertEqual([h.where for h in hits], ["pkg/a/x.go line 2"], text)
@@ -403,7 +405,7 @@ class TestOldBehaviourPhrases(unittest.TestCase):
     def test_the_phrase_is_found_in_other_comment_styles_and_in_docs(self):
         self.assertTrue(self.hits("tool/x.py", ["x = 1  # until now it did not"]))
         self.assertTrue(self.hits("tool/x.sh", ["# previously a loop"]))
-        self.assertTrue(self.hits("docs/a.md", ["The list used to be sorted."]))
+        self.assertTrue(self.hits("docs/a.md", ["It used to be sorted."]))
         self.assertTrue(self.hits("pkg/a/x.go", ["/*", " * Until now a global.", " */"]))
 
     def test_case_does_not_matter(self):
@@ -414,6 +416,10 @@ class TestOldBehaviourPhrases(unittest.TestCase):
         for lines in (["// The key is used to sign the entry."],
                       ["// It is used to verify the hash; the keys are used to sign."],
                       ["// Returns the previous value."],
+                      ["// It is only used to sign the bundle."],
+                      ["// The key used to sign the entry."],
+                      ["// Used to sign the bundle."],
+                      ["// Flags that are used to select a mode."],
                       ["// Runs before the request is parsed."],
                       ["previouslyLoaded := true", "untilNow := 1"],
                       ["// Sorts the list by name."]):
@@ -869,6 +875,37 @@ class TestPublicNames(unittest.TestCase):
         b = self.seed("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n")
         self.r.write("pkg/a.go", "package a\n\nvar bypassRLSValue = 1\n// bypass\n")
         self.assertIn(("deny_word", "bypass"), self.hits(b, self.r.commit()))
+
+
+class TestOldBehaviourAgainstTheBase(unittest.TestCase):
+    """A prose part that stands verbatim in the base is public already: the
+    old-behaviour check leaves it out. A new part on the same line counts."""
+
+    def setUp(self):
+        self.g, _ = guard()
+        self.r = GitRepo()
+        self.addCleanup(self.r.cleanup)
+
+    def kinds_of(self, b, t):
+        base = PG.BaseFiles(lambda *a: self.r.git(*a, check=False), b, t)
+        return [(h.kind, h.where) for h in self.g.check_diff(self.r.diff(b, t), base=base)
+                if h.kind == "old_behaviour"]
+
+    def test_a_part_that_is_verbatim_in_the_base_is_not_a_hit(self):
+        self.r.write("pkg/a.go", "package a\n\nvar a = 1 // Until now handled elsewhere.\n")
+        b = self.r.commit()
+        self.r.write("pkg/a.go", "package a\n\nvar a = 2 // Until now handled elsewhere.\n")
+        t = self.r.commit()
+        self.assertEqual(self.kinds_of(b, t), [])
+        # without the base the same diff is a hit
+        self.assertTrue([h for h in self.g.check_diff(self.r.diff(b, t)) if h.kind == "old_behaviour"])
+
+    def test_a_new_part_in_an_existing_file_is_a_hit(self):
+        self.r.write("pkg/a.go", "package a\n\nvar a = 1 // Until now handled elsewhere.\n")
+        b = self.r.commit()
+        self.r.write("pkg/a.go", "package a\n\nvar a = 2 // Previously handled elsewhere.\n")
+        t = self.r.commit()
+        self.assertEqual(self.kinds_of(b, t), [("old_behaviour", "pkg/a.go line 3")])
 
 
 class TestRoundThree(unittest.TestCase):
