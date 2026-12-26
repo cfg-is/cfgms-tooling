@@ -276,7 +276,8 @@
 #                                   its review says `Can hurt: no` and a line of the notes folder's
 #                                   areas/shared/memory/wording-points.md names its id, epic and file;
 #                                   else :listed_unknown_id | :listed_can_hurt | :listed_not_on_list
-#                                   (<ids>) | :listed_unreadable (<why>). The closeout names it as open.
+#                                   (<ids>) | :listed_unreadable (<why>). The id in the line is the gate's
+#                                   `<PR>-<8 hex>`, not `<PR>-R1`. The closeout names it as open.
 #   audit-context <N> [--run manual-<UTC>]  What the epic audit reads (epic_audit.py context): the last owner
 #                                   run's owner-done.md, the judge verdicts of the epic in the notes
 #                                   folder, the previous audit marker (verdict, scope, base) and its

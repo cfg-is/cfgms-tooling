@@ -80,7 +80,7 @@ the words of a doc or a code comment goes on one shared list, WORDING_LIST in
 the notes folder, and the epic may close when its point is there. `--listed`
 of audit-close names such an id. Code checks what it can (listable): every
 review comment that holds the item has one "Can hurt: no" line for each of its
-items and no "Can hurt: yes" line, and a line of the list names the id, the
+items and no other answer, and a line of the list names the id, the
 epic and the file. That the finding is only about words is orc's judgement:
 no code can see it, and an owner can write in the notes folder.
 
@@ -124,6 +124,11 @@ _NEAR_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*(?:low\s+)?findings\s+to\s+repa
 # the reviewer's line for each finding (acceptance-reviewer.md): "Can hurt: yes - ..."
 # anywhere in a line outside fenced code: a table cell and `**Can hurt:** no` count too
 _CAN_HURT_RE = re.compile(r"can[ \t]+hurt[:*_`\s]{0,6}(?:yes|no)\b", re.I)
+# any statement of it, whatever it says ("Can hurt: unclear"), and the one form that
+# says no: "Can hurt: no", then the end, a dash or a full stop ("no longer", "no (maybe)" do not)
+_CAN_HURT_ANY_RE = re.compile(r"can[ \t]+hurt(?:[*_`\s]{0,6}:|[*_`\s]{0,6}(?:yes|no)\b)", re.I)
+_CAN_HURT_NO_RE = re.compile(
+    r"can[ \t]+hurt[*_`\s]{0,6}:[*_`\s]{0,6}no[*_`]{0,3}(?=[ \t]*(?:$|[|.,;:\u2013\u2014]|-(?:[\s-]|$)))", re.I)
 
 
 # the shared wording list, in the notes folder (cfgms-memory)
@@ -221,12 +226,20 @@ def parse_repair(body):
 
 
 def says_harmless(body, count):
-    """True when a review comment with `count` items says "Can hurt: no" once
-    for each item and never "Can hurt: yes". No line, or fewer lines than
-    items: not said, so False."""
-    lines = (body or "").split("\n")
-    said = [m.lower() for i in _outside(lines) for m in _CAN_HURT_RE.findall(lines[i])]
-    return len(said) == count and all(m.endswith("no") for m in said)
+    """True when a review comment with `count` items has exactly `count` lines
+    with a "Can hurt:" statement, one statement in each, and every one says a
+    plain "no". Another answer (yes, unclear, no longer), a statement twice in
+    one line, or fewer or more lines than items: not said, so False."""
+    lines, said = (body or "").split("\n"), 0
+    for i in _outside(lines):
+        ln = lines[i].rstrip()
+        found = len(_CAN_HURT_ANY_RE.findall(ln))
+        if not found:
+            continue
+        if found != 1 or not _CAN_HURT_NO_RE.search(ln):
+            return False
+        said += 1
+    return said == count
 
 
 def wording_points(memory):

@@ -42,7 +42,9 @@ PO_ACT = os.path.join(SCRIPT_DIR, "..", "po-act.sh")
 GUARD = os.path.join(SCRIPT_DIR, "runtime-guard")
 BASH = shutil.which("bash")
 sys.path.insert(0, os.path.join(SCRIPT_DIR, "..", "fsm"))
+sys.path.insert(0, os.path.join(SCRIPT_DIR, ".."))
 
+import repair_findings  # noqa: E402
 import state as statemod  # noqa: E402
 
 RATE = "gh: API rate limit exceeded for user ID 1. (HTTP 403)"
@@ -559,11 +561,27 @@ class AuditClose(unittest.TestCase):
         for reviews in ([REPAIR_LIST],                                          # not said
                         [REPAIR_LIST + no],                                     # said for one of two
                         [REPAIR_LIST + no + "Can hurt: yes - y\n"],
+                        [REPAIR_LIST + "\nCan hurt: no - a (Can hurt: no)\nCan hurt: unclear - b\n"],
+                        [REPAIR_LIST + "\nCan hurt: no - a (Can hurt: no)\n"],
+                        [REPAIR_LIST + no + no + "Can hurt: unclear - b\n"],
+                        [REPAIR_LIST + no + "Can hurt: no longer - b\n"],
+                        [REPAIR_LIST + no + "Can hurt: no (maybe yes)\n"],
+                        [REPAIR_LIST + no + "Can hurt: no-one knows\n"],
+                        [REPAIR_LIST + no + "Can hurt no - b\n"],
                         [REPAIR_LIST + no + "```\nCan hurt: no - quoted\n```\n"],
                         [self.HARMLESS, REPAIR_LIST], [REPAIR_LIST, self.HARMLESS]):
             self.repair_world(comments=[review_comment(r) for r in reviews])
             self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, "--listed", ID2, expect_rc=3)
             self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:listed_can_hurt (%s)" % ID2], reviews)
+
+    def test_the_forms_of_a_plain_no(self):
+        for line in ("Can hurt: no - x", "Can hurt: no", "**Can hurt:** no \u2014 x", "**Can hurt: no** - x",
+                     "Can hurt: no.", "| 1 | low | a.go | typo. Can hurt: no - x |", "Can hurt: `no` - x\r",
+                     "Finding 1: Can hurt: no -- x"):
+            self.assertTrue(repair_findings.says_harmless("text that can hurt nobody\n" + line, 1), line)
+        for line in ("Can hurt: unclear", "Can hurt: none", "Can hurt: not clear", "Can hurt: no longer",
+                     "Can hurt: no idea", "Can hurt: ?", "Can hurt:"):
+            self.assertFalse(repair_findings.says_harmless(line, 1), line)
 
     def test_listed_covers_only_the_ids_it_names_and_only_real_findings(self):
         write_run(self.runs, RUN, 7, REPORT)
