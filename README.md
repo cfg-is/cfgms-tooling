@@ -977,9 +977,9 @@ asynchronous: it only queues a request. The result is a line in the run's
   16 KiB, `note_not_text`, `note_empty`, `note_not_a_file` (for example a
   FIFO), `note_has_control_characters`, `note_unreadable`).
 - The supervisor takes the request in its owner loop and removes it. It
-  delivers it when the slice is in `NEEDS_OWNER` in the round the request
-  recorded, fewer than 2 orc wakes (`ORC_WAKE_LIMIT`) reached that slice in
-  that round, the note still has the same SHA-256, and the run's secret scan
+  delivers it when the slice waits for the owner (`REJECTED`, `STALE` or
+  `NEEDS_OWNER`) in the round the request recorded, fewer than 2 orc wakes
+  (`ORC_WAKE_LIMIT`) reached that slice in that round, the note still has the same SHA-256, and the run's secret scan
   finds nothing in it. It copies the checked bytes to
   `<run dir>/context/orc-notes/<sha256>.md`, which the owner has read-only at
   `/fsm/context/orc-notes/`, and queues the event "slice N round R (pull

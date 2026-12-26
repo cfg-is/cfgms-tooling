@@ -14,12 +14,11 @@ Tests: epic_audit.py (canon decisions/2026-12-20-pipeline-speed-plan.md item 2).
                                   scope=in base=<sha>; once per person's start
 
 The stand-ins (gh, project-queue.sh, pipeline-helper.sh) and the run dirs are
-the ones of test-audit-close.py; nothing reaches GitHub. A real git
+the ones of audit_close_lib.py; nothing reaches GitHub. A real git
 repository with an `origin/main` ref stands in for the cfgms checkout.
 
 Run: python3 scripts/tests/test-epic-audit.py
 """
-import importlib.util
 import json
 import os
 import re
@@ -31,12 +30,10 @@ import unittest
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 EPIC_AUDIT = os.path.join(SCRIPT_DIR, "..", "epic_audit.py")
-_spec = importlib.util.spec_from_file_location("audit_close_tests",
-                                               os.path.join(SCRIPT_DIR, "test-audit-close.py"))
-ac = importlib.util.module_from_spec(_spec)
-_spec.loader.exec_module(ac)
 
+sys.path.insert(0, SCRIPT_DIR)
 sys.path.insert(0, os.path.join(SCRIPT_DIR, ".."))
+import audit_close_lib as ac  # noqa: E402
 import repair_findings  # noqa: E402
 
 RUN = ac.RUN
@@ -57,7 +54,7 @@ def rf_id(file, text, pr=101):
     return repair_findings.item_id(pr, file, text)
 
 
-class EpicAudit(ac.AuditClose):
+class EpicAudit(ac.AuditCloseCase):
     def setUp(self):
         super().setUp()
         self.memory = self.root / "memory"
@@ -999,13 +996,6 @@ class EpicAudit(ac.AuditClose):
         self.assertEqual(target.read_text(), "keep\n")
         self.po("repair-note", "7", expect_rc=2)
         self.assertEqual(self.lines, ["REPAIR_NOTE_REFUSED:usage"])
-
-
-def load_tests(loader, tests, pattern):
-    # the audit-close tests that EpicAudit inherits run in their own file
-    names = [n for n in loader.getTestCaseNames(EpicAudit) if n not in
-             loader.getTestCaseNames(ac.AuditClose)]
-    return unittest.TestSuite(EpicAudit(n) for n in names)
 
 
 if __name__ == "__main__":

@@ -109,9 +109,9 @@
 #                                   note_not_in_memory | note_path_invalid | note_not_in_epic_folder |
 #                                   note_too_large | note_not_text | note_empty | note_not_a_file |
 #                                   note_has_control_characters | note_unreadable (exit 3; 2 usage).
-#                                   The supervisor delivers it while slice N is NEEDS_OWNER in the
-#                                   recorded round, at most 2 times per slice and round
-#                                   (ORC_WAKE_LIMIT), when the note still has the same SHA-256 and
+#                                   The supervisor delivers it while slice N waits for the owner
+#                                   (REJECTED, STALE or NEEDS_OWNER) in the recorded round, at
+#                                   most 2 times per slice and round (ORC_WAKE_LIMIT), when the note still has the same SHA-256 and
 #                                   holds no credential value: it copies the note to
 #                                   /fsm/context/orc-notes/<sha256>.md (read-only for the owner) and
 #                                   queues the event "slice <N> round <R> (pull request #<PR>): orc
