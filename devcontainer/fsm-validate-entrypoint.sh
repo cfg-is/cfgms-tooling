@@ -333,6 +333,9 @@ fsv_t0="$EPOCHSECONDS"
 echo "fsm-validate: running make ${FSV_TARGET} in ${FSV_WORKSPACE}"
 printf 'fsm-validate: %s phase make starts\n' "$(fsv_utc "$fsv_t0")"
 fsv_rc=0
-make "${FSV_MAKE_ARGS[@]}" || fsv_rc=$?
-fsv_make_end "$fsv_rc" "$fsv_t0"
+# One stream for both: the container log holds stdout and stderr apart, and the
+# reader (validator.py) gets them one after the other. With two streams the
+# error of a check and make's error line are thousands of lines apart.
+make "${FSV_MAKE_ARGS[@]}" 2>&1 || fsv_rc=$?
+fsv_make_end "$fsv_rc" "$fsv_t0" 2>&1
 exit "$fsv_rc"

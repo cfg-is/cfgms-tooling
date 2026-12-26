@@ -472,6 +472,13 @@ Cases that the table above does not show. All **[P]**.
   took no snapshot (the request or the snapshot was refused; the tree of an
   older round is not what the slice is now). A workspace with no change
   against the slice's parent → REJECTED (`no_change`); that uses a round.
+- **An added line with a banned phrase of the acceptance reviewer** is
+  refused and uses no round (`banned_phrases.py`). The list is read from
+  `.claude/agents/acceptance-reviewer.md` on the base branch, never from the
+  workspace. The answer names the file, the line and the phrase. A line with
+  `Deferred: tracked in #NNN` and a line the same diff only moves are no hit.
+  When there is no list to read, nothing is checked here: the reviewer still
+  scans.
 - **A new submit while the slice is in VALIDATE, WAIT_PARENT, LANDING or
   NEEDS_OWNER** starts a new round and replaces the old one; a validator
   running for the old round is stopped. A submit while the slice is in
@@ -514,7 +521,7 @@ only what the owner cannot see on GitHub: what the supervisor did itself.
 | `status.json` | state, reason, round, rounds and wakes left, parent commit, tree, branch, PR number. Always current. |
 | `submitted.json` | the answer to the slice's latest submit request |
 | `rejected.md` | why a request or snapshot was refused (filter or scan violations, values redacted), the conflict files, or a moved branch |
-| `validate.log` | tail of the validator log of a failed validation |
+| `validate.log` | the failure excerpt (findings of the make target that failed, Go failures, the last lines before make's error) and the tail of the validator log of a failed validation |
 
 Everything after PUBLISH the owner reads on GitHub itself: the pull request,
 its checks and logs, the review, the merge queue. Text from GitHub is data,

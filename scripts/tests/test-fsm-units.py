@@ -496,6 +496,49 @@ class TestValidatorAndAgentArgv(RepoCase):
         self.assertTrue(r["log_tail"].startswith("=== failure lines ==="))
         self.assertIn("--- FAIL: TestEarly", (self.run / "v.log").read_text())
 
+    MARK = "fsm-validate: 2026-12-26T10:00:00Z "
+
+    def excerpt(self, target, output, before=()):
+        """The excerpt of a log whose target `target` printed `output` and failed."""
+        text = "\n".join([self.MARK + "target test starts", *before,
+                          self.MARK + f"target test ended after 9s; target {target} starts", *output,
+                          f"make: *** [Makefile:9: {target}] Error 1",
+                          self.MARK + f"target {target} ended after 3s; make test-agent-complete exited 2 after 12s"])
+        return validator.failure_excerpt(text)
+
+    def test_the_excerpt_holds_the_finding_of_a_check_that_is_no_go_test(self):
+        noise = [f"line {i}" for i in range(500)]
+        for target, line in (
+                ("lint", "cmd/cfg/a_test.go:199:4: QF1008: could remove embedded field (staticcheck)"),
+                ("security-gosec", "[/tmp/g1/s/pkg/a.go:64] - G304 (CWE-22): Potential file inclusion"),
+                ("test-scripts", "\x1b[0;31m✗\x1b[0m windows-pr-filter: features/x has a test"),
+                ("test-scripts", "      ❌ wrapper should return 0"),
+                ("test-scripts", "    ERROR: gosec load length is 15033"),
+                ("check-architecture", "STORAGE PROVIDER IMPORT VIOLATIONS: 1 violation(s) found")):
+            got = self.excerpt(target, noise + [line, "its second line"] + noise)
+            self.assertIn(line, got)
+            self.assertIn("its second line", got)
+        # the last lines before make's error are there for every other form
+        got = self.excerpt("complexity-check", noise + ["features/x/a.go Run: 31 > 30"])
+        self.assertIn("features/x/a.go Run: 31 > 30", got)
+        self.assertNotIn("line 400", got)
+
+    def test_the_excerpt_reads_findings_only_in_the_target_that_failed(self):
+        got = self.excerpt("lint", ["a.go:1:2: real"], before=["b.go:1:2: printed by a test that passes",
+                                                              "❌ also by a test that passes"])
+        self.assertIn("a.go:1:2: real", got)
+        self.assertNotIn("passes", got)
+        # a Go failure is taken from the whole log
+        self.assertIn("--- FAIL: TestX", self.excerpt("lint", ["x"], before=["--- FAIL: TestX (0.1s)"]))
+
+    def test_the_excerpt_caps_keep_the_end_of_the_failed_check(self):
+        got = self.excerpt("lint", ["x.go:1:2: " + "y" * 900] * 900 + ["the last word"])
+        self.assertIn("the last word", got)
+        self.assertIn("make: *** [Makefile:9: lint] Error 1", got)
+        self.assertLessEqual(len(got), 16000)
+        self.assertLessEqual(len(got.splitlines()), 2 * validator.FAIL_EXCERPT_MAX)
+        self.assertEqual(validator.failure_excerpt("ok\nall fine\n"), "")
+
     def test_passing_validation_keeps_the_short_tail(self):
         asked = []
 

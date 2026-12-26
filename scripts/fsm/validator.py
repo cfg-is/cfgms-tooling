@@ -54,7 +54,23 @@ LOG_TAIL_LINES = 400
 FAIL_LOG_LINES = 50000
 FAIL_EXCERPT_MAX = 300
 FAIL_CONTEXT = 6
+#: The excerpt also holds this many lines before make's first error line: what
+#: the failed check printed last.
+FAIL_TAIL_LINES = 40
+#: At most this many characters of excerpt, so the summary still has log.
+FAIL_EXCERPT_CHARS = 14000
+FAIL_LINE_CHARS = 400
 _FAIL_RE = re.compile(r"^(--- FAIL|FAIL\s|panic:|WARNING: DATA RACE|fatal error:|\s+Error Trace:|\s+Error:|make(\[\d+\])?: \*\*\*)")
+
+#: A finding of a check that is no Go test: a compile, vet or lint finding at
+#: file.go:line:col, a gosec finding, a script test's or a Makefile's error
+#: mark, an ERROR line. Read only in the output of the make target that failed:
+#: tests that pass print such lines too.
+_FINDING_RE = re.compile(r"^\s*(?:\x1b\[[0-9;]*m)*(?:\S+\.go:\d+:\d+: |\[/\S+\.go:\d+\] - G\d+|❌|✗|ERROR\b"
+                         r"|.*\bviolation\(s\) found)")
+_FINDING_CONTEXT = 2
+#: The entrypoint's mark that a target of the top-level make starts.
+_TARGET_START_RE = re.compile(r"^fsm-validate: \S+ (?:target \S+ ended after \d+s; )?target \S+ starts$")
 
 # A failed run whose only failures are processes killed inside the container
 # (the 4 GiB cgroup's OOM killer sends SIGKILL) or Go test binaries that hit
@@ -1172,22 +1188,42 @@ def skip_go_race(repo, base, tree):
 
 
 def failure_excerpt(text):
-    """The failure lines of a test log with FAIL_CONTEXT lines after each,
-    capped at FAIL_EXCERPT_MAX lines; "" when nothing matches."""
+    """What failed in a validator log, in log order: the Go failure lines of
+    the whole log with FAIL_CONTEXT lines after each, the findings
+    (`_FINDING_RE`) in the output of the make target that failed, and the
+    FAIL_TAIL_LINES lines before make's first error line. The last ones are
+    kept first when the caps (FAIL_EXCERPT_MAX lines, FAIL_EXCERPT_CHARS
+    characters) cut. "" when the log has no failure line."""
     lines = text.splitlines()
-    keep = []
+    err = next((i for i, ln in enumerate(lines) if _MAKE_ERROR_RE.match(ln)), None)
+    order = []
+    if err is not None:
+        start = next((i for i in range(err, -1, -1) if _TARGET_START_RE.match(lines[i])), -1) + 1
+        order += [i for i in range(err, len(lines)) if _MAKE_ERROR_RE.match(lines[i])]
+        order += range(err - 1, max(start, err - FAIL_TAIL_LINES) - 1, -1)
+        for i in range(start, err):
+            if _FINDING_RE.match(lines[i]):
+                order += range(i, min(err, i + _FINDING_CONTEXT + 1))
     for i, ln in enumerate(lines):
         if _FAIL_RE.match(ln):
-            keep.extend(range(i, min(len(lines), i + FAIL_CONTEXT + 1)))
+            order += range(i, min(len(lines), i + FAIL_CONTEXT + 1))
+    keep, size = set(), 0
+    for i in order:
+        if i in keep:
+            continue
+        size += min(len(lines[i]), FAIL_LINE_CHARS) + 1
+        if len(keep) >= FAIL_EXCERPT_MAX or size > FAIL_EXCERPT_CHARS:
+            break
+        keep.add(i)
     if not keep:
         return ""
     out, last = [], -2
-    for i in sorted(set(keep)):
+    for i in sorted(keep):
         if i != last + 1:
             out.append("...")
-        out.append(lines[i])
+        out.append(lines[i][:FAIL_LINE_CHARS])
         last = i
-    return "=== failure lines ===\n" + "\n".join(out[:FAIL_EXCERPT_MAX])
+    return "=== failure lines ===\n" + "\n".join(out)
 
 
 def _summary(note, excerpt, tail):
