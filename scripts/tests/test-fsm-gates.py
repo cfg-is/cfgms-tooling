@@ -77,17 +77,21 @@ class TestLease(Base):
         self.assertTrue(self.f.state_records(rid, "lease"))
 
     def test_lease_lost_mid_run(self):
-        sess = [GOOD + [{"op": "sleep", "secs": 1.5}]]
-        # PREPARE's renewal succeeds; the next beat finds another holder
+        # Every renewal succeeds until the session has written its file; the
+        # next beat finds another holder. A beat can come before PREPARE's own
+        # renewal, so a count of the calls does not tell the two apart. The
+        # session goes on only after that beat, however slow the machine is.
+        sess = [GOOD + [{"op": "wait_flag", "name": "lease-lost"}, {"op": "sleep", "secs": 1.5}]]
         env = {"CFGMS_FSM_HEARTBEAT_SECS": "0.2", "CFGMS_FSM_LEASE_RENEW_SECS": "0"}
         self.f.plan({"agent": sess})
-        flip = self.f.root / "flip-renew"
         env["FSM_FAKE_RENEW"] = "ok"
-        # make renew answer NOT_HOLDER after the first call
         wrapper = self.f.root / "helper.sh"
         wrapper.write_text(f"""#!/usr/bin/env bash
 if [[ "$1" == "lease-renew" ]]; then
-  if [[ -f {flip} ]]; then export FSM_FAKE_RENEW=lost; else touch {flip}; fi
+  if [[ -n "$(find {self.f.runs} -path '*/src/new.go' -print -quit 2>/dev/null)" ]]; then
+    export FSM_FAKE_RENEW=lost
+    touch {self.f.docker_state}/flag-lease-lost
+  fi
 fi
 exec bash {L.FAKES / 'pipeline-helper.sh'} "$@"
 """)

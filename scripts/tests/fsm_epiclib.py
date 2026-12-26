@@ -112,6 +112,21 @@ def submit(n, **kw):
 
 DONE = {"op": "out", "name": "done.md", "content": "Every criterion is delivered.\n"}
 
+#: A story-shaped issue (create-story, create-fix-issue, a pin issue): its
+#: files are under Files In Scope, and it has no Protected Paths section.
+#: Files In Scope unlocks only the root dependency manifests: `Makefile` and
+#: `.claude/settings.json` listed here stay refused.
+STORY_BODY = """## Summary
+Bump a dependency pin.
+
+## Files In Scope
+- `go.mod`
+- `go.sum`
+- `src/a.go`
+- `Makefile`
+- `.claude/settings.json`
+"""
+
 
 class EpicCase(unittest.TestCase):
     def setUp(self):

@@ -2697,9 +2697,9 @@ class EpicSupervisor(sup.Supervisor):
 
     def wake_one(self, req):
         """Deliver one orc wake, or drop it. Delivered: the note is in the
-        epic's own folder, the slice is in NEEDS_OWNER in the round the
-        request recorded, fewer than ORC_WAKE_LIMIT orc wakes reached it in
-        that round, the note is still a regular file with the recorded
+        epic's own folder, the slice waits for the owner (slices.OWNER_TURN:
+        REJECTED, STALE or NEEDS_OWNER) in the round the request recorded, fewer
+        than ORC_WAKE_LIMIT orc wakes reached it in that round, the note is still a regular file with the recorded
         SHA-256, and the run's secret scanner finds nothing in it. The checked
         bytes are copied to context/orc-notes/<sha256>.md (read-only in the
         container: every owner container has the memory clone read-write, so
@@ -2715,7 +2715,7 @@ class EpicSupervisor(sup.Supervisor):
         if not wake.in_epic_folder(rel, self.epic):
             return self._drop_wake(n, "note_not_in_epic_folder", rel)
         s = self.book.get(n)
-        if s is None or s.state != S.NEEDS_OWNER:
+        if s is None or s.state not in S.OWNER_TURN:
             return self._drop_wake(n, "slice_not_waiting", rel)
         rnd = s.ctx.round
         if req["round"] != rnd:

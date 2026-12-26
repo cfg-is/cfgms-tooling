@@ -3,6 +3,8 @@
 Tests: orc wakes a live epic owner with a note (`po-act.sh wake`,
 scripts/fsm/wake.py, epic.py handle_wakes; cfgms-tooling #170).
 
+  * a slice that waits for the owner in any state (REJECTED, STALE,
+    NEEDS_OWNER) gets the note; in every other state the request is dropped;
   * a slice in NEEDS_OWNER with no wake left and no event waiting: a wake
     request makes the next loop pass copy the note to the read-only
     context/orc-notes/<sha256>.md and queue one owner event that names that
@@ -43,6 +45,7 @@ import agent_session  # noqa: E402
 import epic  # noqa: E402
 import owner as O  # noqa: E402
 import retry_rule  # noqa: E402
+import slices as S  # noqa: E402
 import state as statemod  # noqa: E402
 import wake  # noqa: E402
 
@@ -361,6 +364,24 @@ class TestRunEnd(EpicCase):
     def result_lines(self):
         return [ln.split("] ", 1)[1] for ln in self.out.getvalue().splitlines()
                 if "FSM_WAKE_DELIVERED:" in ln or "FSM_WAKE_DROPPED:" in ln]
+
+    def test_every_state_that_waits_for_the_owner_takes_a_wake_and_no_other(self):
+        run, _sv = self.supervisor()
+        waits = {"REJECTED", "STALE", "NEEDS_OWNER"}
+        for n, state in enumerate(S.STATES, 1):
+            run.append("slice_transition", slice=n, to=state, reason="test",
+                       ctx={"slice": n, "round": 1, "published": state != "NEW"})
+        sv = epic.EpicSupervisor(run, out=self.out)
+        for n, state in enumerate(S.STATES, 1):
+            self.assertEqual(sv.book.get(n).state, state)
+            wake.write_request(run.path, n, 1, NOTE_REL, NOTE_SHA)
+            sv.handle_wakes()
+        self.assertEqual(self.result_lines(), [
+            f"FSM_WAKE_DELIVERED:{run.run_id}:{n}" if state in waits
+            else f"FSM_WAKE_DROPPED:{run.run_id}:{n}:slice_not_waiting"
+            for n, state in enumerate(S.STATES, 1)])
+        self.assertEqual(sorted(sv.orc_wakes),
+                         [(n, 1) for n, state in enumerate(S.STATES, 1) if state in waits])
 
     def test_a_failure_in_the_event_push_spends_no_wake(self):
         run, sv = self.supervisor(waiting=True)
