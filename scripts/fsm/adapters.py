@@ -84,12 +84,18 @@ class DockerCLI:
         except (IndexError, ValueError):
             raise DockerError(f"podman wait {name}: unparsable status {out!r}")
 
-    def logs_tail(self, name, lines=400, max_line=2000):
-        """Last `lines` log lines, each cut to `max_line` characters (a single
-        unbounded line from candidate code must not exhaust memory)."""
+    def logs_streams(self, name, lines=400, max_line=2000):
+        """(stdout, stderr) of the last `lines` log lines, each line cut to
+        `max_line` characters (a single unbounded line from candidate code
+        must not exhaust memory). The log does not say how the lines of the
+        two streams were mixed."""
         proc = self._run(["logs", "--tail", str(lines), name], timeout=120)
-        text = (proc.stdout[-4 * 1024 * 1024:] + proc.stderr[-1024 * 1024:]).decode("utf-8", "replace")
-        return "\n".join(ln[:max_line] for ln in text.splitlines())
+        return tuple("\n".join(ln[:max_line] for ln in raw.decode("utf-8", "replace").splitlines())
+                     for raw in (proc.stdout[-16 * 1024 * 1024:], proc.stderr[-1024 * 1024:]))
+
+    def logs_tail(self, name, lines=400, max_line=2000):
+        """logs_streams as one text: all of stdout, then all of stderr."""
+        return "\n".join(t for t in self.logs_streams(name, lines, max_line) if t)
 
     def exec(self, name, cmd, user=None, timeout_secs=120, max_output=4 * 1024 * 1024):
         """Run `cmd` in the running container `name` and wait for it.

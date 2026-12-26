@@ -204,6 +204,25 @@ class TestEpicRun(EpicRunCase):
         self.assertEqual(self.status(1)["round"], 1)       # no round charged
         self.assertEqual(len(self.turns()), 2)              # the owner never heard of it
 
+    def test_the_owner_gets_the_failure_excerpt_of_a_long_log(self):
+        # the finding is far above the last lines of the log
+        log = ("src/hello.go:1:9: QF1008: could remove it (staticcheck)\n"
+               + "".join(f"other line {i}\n" for i in range(3000)) + "make: *** [Makefile:9: lint] Error 1\n")
+        self.f.plan({"owner": [
+            [write("src/hello.go", "package src\n"), submit(1)],
+            [write("src/hello.go", "package src\n// repaired\n"), submit(1)],
+            [DONE],
+        ], "validate": [2, 0], "validate_logs": [log]})
+        self.launch()
+        self.wait_for("the failed round", lambda: [r for r in self.recs("slice_transition") if r["event"] == "fail"])
+        text = (self.run_dir / "context" / "slices" / "1" / "validate.log").read_text()
+        self.assertIn("src/hello.go:1:9: QF1008", text)
+        self.assertIn("other line 2999", text)
+        self.assertLess(len(text), 21000)
+        self.merge(self.wait_pr(1))
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+
     def test_an_oom_kill_repeated_on_the_same_head_goes_back_to_the_owner(self):
         self.f.plan({"owner": [
             [write("src/hello.go", "package src\n"), submit(1)],

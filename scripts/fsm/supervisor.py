@@ -881,7 +881,7 @@ class Supervisor:
             x["validated"] = {"base": base, "tree": tree, **rec}
             return "pass", info
         if res["verdict"] == "fail":
-            tail = "\n".join(res["log_tail"].splitlines()[-200:])
+            tail = res["log_tail"]           # at most 20000 characters, the failure excerpt first
             self.wtext("failure-next.md", "# Validation failed\n\n`make test-agent-complete` "
                                           f"exited {res['exit_code']}. Log tail:\n\n```\n{tail}\n```\n")
             return "fail", info

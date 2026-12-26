@@ -84,10 +84,28 @@ class TestSubmit(EpicCase):
         rc, out = self.finish()
         self.assertEqual(rc, 0, out)
 
-    def test_no_list_on_the_base_branch_checks_nothing(self):
-        # the owner's own copy of the reviewer file is not the list
+    def test_the_list_is_the_one_on_the_base_branch_now(self):
+        # Not the owner's copy in the workspace, and not the one of the older
+        # commit the workspace is built on.
+        self.f.commit_on("develop", {B.REVIEWER_FILE: REVIEWER.replace("for now", "old phrase")})
         self.f.plan({"owner": [
-            [write("docs/reviewer.md", REVIEWER), write("src/a.go", "package src\n\n// Empty for now.\n"),
+            [write(B.REVIEWER_FILE, REVIEWER.replace("for now", "own phrase")),
+             {"op": "wait_flag", "name": "moved"},
+             write("src/a.go", "package src\n\n// Empty for now.\n"), submit(1, expect=1)],
+            [{"op": "out", "name": "blocked.md", "content": "stop\n"}],
+        ]})
+        self.launch()
+        self.wait_for("turn 1", lambda: self.recs("owner_turn_start"))
+        self.f.commit_on("develop", {B.REVIEWER_FILE: REVIEWER})
+        self.f.docker_state.mkdir(parents=True, exist_ok=True)
+        (self.f.docker_state / "flag-moved").write_text("1")
+        self.wait_for("the submit", lambda: self.submits())
+        self.assertIn('src/a.go:3 "for now"', self.submits()[0]["output"])
+        self.finish()
+
+    def test_no_list_on_the_base_branch_checks_nothing(self):
+        self.f.plan({"owner": [
+            [write("src/a.go", "package src\n\n// Empty for now.\n"),
              submit(1)],
             [DONE],
         ]})

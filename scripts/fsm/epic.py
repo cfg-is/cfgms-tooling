@@ -190,7 +190,6 @@ class TokenUnreadable(Exception):
     def __init__(self, why):
         super().__init__(why)
         self.why = why
-VALIDATE_LOG_LINES = 200
 #: First line of validate.log when a slice is REJECTED because an OOM kill or
 #: a Go test timeout came back on the validator's free retry of the same head.
 REPEATED_KILL_NOTE = "OOM/timeout repeated on the same head; likely the candidate"
@@ -2045,7 +2044,7 @@ class EpicSupervisor(sup.Supervisor):
                 v["base"], v["develop"], v["tree"], rec, v.get("image", ""))
             self._validated(n, rnd, v["base"], v["tree"], rec)
         elif res["verdict"] == "fail" or repeated:
-            tail = "\n".join(res["log_tail"].splitlines()[-VALIDATE_LOG_LINES:])
+            tail = res["log_tail"]           # at most 20000 characters, the failure excerpt first
             note = (f"{REPEATED_KILL_NOTE}: the validator ran this head twice and a process "
                     "was killed (out of memory) or a Go test timed out both times, with no "
                     "--- FAIL line. Look for a leak or a hang in the change.\n\n"

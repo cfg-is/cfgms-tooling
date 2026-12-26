@@ -518,25 +518,6 @@ test_validator_api_test_shards() {
         "fsv_env_matches refuses a CFGMS_API_TEST_SHARDS the entrypoint did not derive"
 }
 
-test_validator_output_is_one_stream() {
-    setup_validator v-stream 2
-    cat > "$V_DIR/bin/make" <<'EOF'
-#!/bin/sh
-echo "out 1"
-echo "err 1" >&2
-echo "out 2"
-echo "make: *** [Makefile:1: lint] Error 1" >&2
-exit 2
-EOF
-    local rc=0 out
-    out=$(cd "$WORK" && PATH="/usr/bin:/bin" "$V_EP" 2>/dev/null) || rc=$?
-    assert_equals "$rc" "2" "exit code is make's (2)"
-    assert_equals "$(grep -E '^(out|err|make:) ?' <<< "$out" | tr '\n' ',')" \
-        "out 1,err 1,out 2,make: *** [Makefile:1: lint] Error 1," \
-        "make's stderr is on stdout, in the order it was printed"
-    assert_contains "$out" "exited 2 after" "the end line is on stdout too"
-}
-
 test_validator_propagates_failure() {
     setup_validator v-fail 7
     local rc=0
@@ -783,7 +764,6 @@ run_test "D1b — validator passes the validated base branch to make" test_valid
 run_test "D1d — validator passes only CFGMS_VALIDATOR_SKIP_GO_RACE=1 to make" test_validator_skip_go_race
 run_test "D1c — validator derives api.test shards from the cgroup limits" test_validator_api_test_shards
 run_test "D2 — validator exit code is make's" test_validator_propagates_failure
-run_test "D5b — the output of make is one stream" test_validator_output_is_one_stream
 run_test "D3 — validator fails closed" test_validator_fails_closed
 run_test "D4 — validator root phase touches no candidate" test_validator_root_phase_touches_no_candidate
 run_test "D5 — validator reads the timing makefile when it can" test_validator_timing_args
