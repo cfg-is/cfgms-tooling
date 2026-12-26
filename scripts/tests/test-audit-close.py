@@ -580,8 +580,14 @@ class AuditClose(unittest.TestCase):
                      "Finding 1: Can hurt: no -- x"):
             self.assertTrue(repair_findings.says_harmless("text that can hurt nobody\n" + line, 1), line)
         for line in ("Can hurt: unclear", "Can hurt: none", "Can hurt: not clear", "Can hurt: no longer",
-                     "Can hurt: no idea", "Can hurt: ?", "Can hurt:"):
+                     "Can hurt: no idea", "Can hurt: ?", "Can hurt:",
+                     "Can hurt: no, unless the key is empty", "Can hurt: no. But a user may lose data.",
+                     "Can hurt: no; unclear for API keys", "Can hurt: no - or maybe yes", "Can hurt: no--maybe",
+                     "Can hurt: no - unless the key is empty", "Can hurt: no - but not sure"):
             self.assertFalse(repair_findings.says_harmless(line, 1), line)
+        for line in ("Can hurt - unclear", "Can hurt? unclear", "Can hurt\uff1a unclear", "Can\u00a0hurt: unclear",
+                     "Can hurt unclear"):          # seen as a statement, so no other line can stand for it
+            self.assertFalse(repair_findings.says_harmless("Can hurt: no\nCan hurt: no\n" + line, 2), line)
 
     def test_listed_covers_only_the_ids_it_names_and_only_real_findings(self):
         write_run(self.runs, RUN, 7, REPORT)

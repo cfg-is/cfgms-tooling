@@ -124,11 +124,14 @@ _NEAR_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*(?:low\s+)?findings\s+to\s+repa
 # the reviewer's line for each finding (acceptance-reviewer.md): "Can hurt: yes - ..."
 # anywhere in a line outside fenced code: a table cell and `**Can hurt:** no` count too
 _CAN_HURT_RE = re.compile(r"can[ \t]+hurt[:*_`\s]{0,6}(?:yes|no)\b", re.I)
-# any statement of it, whatever it says ("Can hurt: unclear"), and the one form that
-# says no: "Can hurt: no", then the end, a dash or a full stop ("no longer", "no (maybe)" do not)
-_CAN_HURT_ANY_RE = re.compile(r"can[ \t]+hurt(?:[*_`\s]{0,6}:|[*_`\s]{0,6}(?:yes|no)\b)", re.I)
+# any statement of it, whatever it says ("Can hurt: unclear", "Can hurt? ..."), and the one
+# form that says no (acceptance-reviewer.md): "Can hurt: no", then the end or " - <why>"
+_CAN_HURT_ANY_RE = re.compile(
+    r"can\s+hurt[*_`\s]{0,6}(?:[:?=\uff1a\u2013\u2014-]|(?:yes|no|unclear|maybe)\b)", re.I)
 _CAN_HURT_NO_RE = re.compile(
-    r"can[ \t]+hurt[*_`\s]{0,6}:[*_`\s]{0,6}no[*_`]{0,3}(?=[ \t]*(?:$|[|.,;:\u2013\u2014]|-(?:[\s-]|$)))", re.I)
+    r"can[ \t]+hurt[*_`\s]{0,6}:[*_`\s]{0,6}no[*_`]{0,3}(?:\.?[ \t]*(?:\|[ \t]*)?$|[ \t]+(?:-{1,2}|[\u2013\u2014])[ \t]+(.*)$)", re.I)
+# a word of doubt in the reason: the finding is not clearly harmless
+_DOUBT_RE = re.compile(r"\b(?:yes|unless|maybe|perhaps|unclear|unsure|unknown if|not (?:sure|clear|certain))\b", re.I)
 
 
 # the shared wording list, in the notes folder (cfgms-memory)
@@ -228,15 +231,16 @@ def parse_repair(body):
 def says_harmless(body, count):
     """True when a review comment with `count` items has exactly `count` lines
     with a "Can hurt:" statement, one statement in each, and every one says a
-    plain "no". Another answer (yes, unclear, no longer), a statement twice in
-    one line, or fewer or more lines than items: not said, so False."""
+    plain "no", with no word of doubt in its reason. Another answer (yes,
+    unclear, no longer), a statement twice in one line, or fewer or more lines than items: not said, so False."""
     lines, said = (body or "").split("\n"), 0
     for i in _outside(lines):
         ln = lines[i].rstrip()
         found = len(_CAN_HURT_ANY_RE.findall(ln))
         if not found:
             continue
-        if found != 1 or not _CAN_HURT_NO_RE.search(ln):
+        m = _CAN_HURT_NO_RE.search(ln)
+        if found != 1 or not m or _DOUBT_RE.search(m.group(1) or ""):
             return False
         said += 1
     return said == count
