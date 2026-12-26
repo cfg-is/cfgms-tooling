@@ -15,6 +15,7 @@ import json
 import os
 import subprocess
 import sys
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -399,6 +400,12 @@ class TestValidatorAndAgentArgv(RepoCase):
         self.assertTrue((dest / "src" / "new.go").exists())
         self.assertEqual(info["tree"], tree)
 
+    def test_the_validator_log_is_a_bounded_file_and_not_the_journal(self):
+        argv = validator.docker_argv("n", "r", 1, "epic", "", "/c", "/cache", base_branch="main")
+        self.assertIn("--log-driver=k8s-file", argv)
+        self.assertIn("--log-opt=max-size=256mb", argv)
+        self.assertLess(argv.index("--log-driver=k8s-file"), argv.index(validator.IMAGE))
+
     def test_validator_argv_has_no_credentials(self):
         argv = validator.docker_argv("cfg-validate-7", "run1", 1, "issue", "issue=7",
                                      "/c/repo", Path("/c/cache"), base_branch="develop")
@@ -495,6 +502,64 @@ class TestValidatorAndAgentArgv(RepoCase):
         self.assertLessEqual(len(r["log_tail"]), 20000)
         self.assertTrue(r["log_tail"].startswith("=== failure lines ==="))
         self.assertIn("--- FAIL: TestEarly", (self.run / "v.log").read_text())
+
+    @staticmethod
+    def excerpt(out, err=(), target="lint"):
+        """The excerpt of a log with these stdout and stderr lines; make's
+        error line and the entrypoint's lines are on stderr, as in a real run."""
+        mark = "fsm-validate: 2026-12-26T10:00:00Z "
+        return validator.failure_excerpt("\n".join(out), "\n".join(
+            [mark + "target test starts", *err, mark + f"target test ended after 9s; target {target} starts",
+             f"make: *** [Makefile:9: {target}] Error 1", mark + "make test-agent-complete exited 2 after 12s"]))
+
+    def test_the_excerpt_holds_the_finding_of_a_check_that_is_no_go_test(self):
+        noise = [f"line {i}" for i in range(500)]
+        for line in ("cmd/cfg/a_test.go:199:4: QF1008: could remove embedded field (staticcheck)",
+                     "[/tmp/g1/s/pkg/a.go:64] - G304 (CWE-22): Potential file inclusion",
+                     "\x1b[0;31m✗\x1b[0m windows-pr-filter: features/x has a test",
+                     "      ❌ wrapper should return 0", "    ERROR: gosec load length is 15033",
+                     "STORAGE PROVIDER IMPORT VIOLATIONS: 1 violation(s) found"):
+            got = self.excerpt(noise + [line, "its second line"] + noise)
+            self.assertIn(line, got)
+            self.assertIn("its second line", got)
+
+    def test_the_excerpt_holds_the_end_of_each_stream(self):
+        noise = [f"line {i}" for i in range(500)]
+        got = self.excerpt(noise + ["features/x/a.go Run: 31 > 30"], noise + ["exit status 1"], "complexity-check")
+        self.assertIn("features/x/a.go Run: 31 > 30", got)
+        self.assertIn("exit status 1", got)
+        self.assertNotIn("line 400", got)
+        self.assertNotIn("fsm-validate:", got)
+
+    def test_the_excerpt_caps_keep_the_end_and_go_failures_before_findings(self):
+        got = self.excerpt(["--- FAIL: TestX (0.1s)"] + ["x.go:1:2: " + "y" * 200] * 900 + ["the last word"])
+        for text in ("the last word", "make: *** [Makefile:9: lint] Error 1", "--- FAIL: TestX"):
+            self.assertIn(text, got)
+        self.assertLessEqual(len(got), 15000)
+        self.assertEqual(validator.failure_excerpt("ok\nERROR: of a test that passes\n"), "")
+
+    def test_a_candidate_cannot_make_the_excerpt_slow(self):
+        for line in (" " * 2000 + "z", "\x1b[" + "0;" * 990, "\x1b[0m" * 500, "a.go:" * 400, "[/" * 1000,
+                     "[/" + "a" * 1990, " violation(s)" * 150):
+            t0 = time.process_time()
+            self.excerpt([line] * 50000)
+            self.assertLess(time.process_time() - t0, 10, line[:20])
+
+    def test_the_streams_stay_apart_for_the_excerpt_and_joined_for_the_classifiers(self):
+        # a helper that was killed is on stderr: it explains no failure on stdout
+        class D:
+            def rm_force(self, n): pass
+            def run_detached(self, argv): pass
+            def wait(self, n, t): return 2
+            def kill(self, n): pass
+            def logs_streams(self, n, lines):
+                return ("panic: boom\n❌ shard 0: the features/controller/api test binary exited 2\n"
+                        "❌ shard 1: the features/controller/api test binary exited 137",
+                        "/bin/bash: line 77: 12100 Killed    x\nmake: *** [Makefile:1: test] Error 1")
+        r = validator.run_validator(D(), ["run", "-d"], "cfg-validate-1", 1, self.run / "v.log")
+        self.assertEqual(r["verdict"], "fail")
+        self.assertIn("line 77: 12100 Killed", r["log_tail"])
+        self.assertLess(r["log_tail"].index("shard 1"), r["log_tail"].index("12100 Killed"))
 
     def test_passing_validation_keeps_the_short_tail(self):
         asked = []

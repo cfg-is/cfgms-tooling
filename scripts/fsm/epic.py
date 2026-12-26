@@ -89,6 +89,7 @@ import warm                          # noqa: E402
 import workflow_pins                 # noqa: E402
 import agent_session                 # noqa: E402
 import adapters                      # noqa: E402
+import banned_phrases                # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
 import runindex                      # noqa: E402
@@ -189,7 +190,6 @@ class TokenUnreadable(Exception):
     def __init__(self, why):
         super().__init__(why)
         self.why = why
-VALIDATE_LOG_LINES = 200
 #: First line of validate.log when a slice is REJECTED because an OOM kill or
 #: a Go test timeout came back on the validator's free retry of the same head.
 REPEATED_KILL_NOTE = "OOM/timeout repeated on the same head; likely the candidate"
@@ -1387,6 +1387,13 @@ class EpicSupervisor(sup.Supervisor):
                             reason=f"the workspace has no change since this slice's last "
                                    f"snapshot. {what}")
                 return "no_change"
+        # The reviewer's banned phrases: known before a round is taken.
+        found = self.banned_hits(parent.commit) if parent is not None and not bad else []
+        if found:
+            self.run.append("note", banned_phrases=len(found), slice=n)
+            self.answer(req, False, round_no=s.ctx.round if s is not None else 0,
+                        reason=banned_phrases.refusal(found))
+            return "refused"
         # The owner merged a newer base and the slice's own diff is the same
         # patch: the new round uses no round of the budget (canon
         # 2026-12-09). Computed here from git; any doubt takes a round.
@@ -1657,6 +1664,32 @@ class EpicSupervisor(sup.Supervisor):
         except snapshot.SnapshotTooLarge:
             return ""
         return snap.tree
+
+    def banned_hits(self, parent_commit):
+        """The added lines of the workspace, as a snapshot on `parent_commit`,
+        that hold a banned phrase of the reviewer (banned_phrases.py). The
+        list is the one on the base branch. []: nothing found, or the check
+        cannot run (no list, a workspace or a diff that cannot be read): the
+        snapshot says what is wrong with it, and the reviewer still scans."""
+        try:
+            proc = self.repo.git("cat-file", "blob",
+                                 f"{self.x['develop']}:{banned_phrases.REVIEWER_FILE}", check=False)
+            words = (banned_phrases.phrases(proc.stdout.decode("utf-8", "replace"))
+                     if proc.returncode == 0 else [])
+            tree = self.workspace_tree(parent_commit) if words else ""
+            if not tree:
+                return []
+            diff = self.repo.git(*publicguard.DIFF_CONFIG, *publicguard.DIFF_OPTIONS,
+                                 parent_commit, tree, "--", timeout=600).stdout
+            if len(diff) > publicguard.DIFF_CAP:
+                return []
+            text = publicguard.decode_diff(diff)
+            return banned_phrases.hits(publicguard.added_lines(text),
+                                       [ln[1:] for ln in text.split("\n") if ln.startswith("-")], words)
+        except (KeyError, gitops.GitError, publicguard.GuardUnavailable, OSError,
+                subprocess.SubprocessError) as exc:
+            self.note_once(("banned_phrases",), warning=f"banned phrases not checked: {type(exc).__name__}")
+            return []
 
     def patch_id(self, parent_commit, tree):
         """`git patch-id --verbatim` of the diff `parent_commit` -> `tree`,
@@ -2011,7 +2044,7 @@ class EpicSupervisor(sup.Supervisor):
                 v["base"], v["develop"], v["tree"], rec, v.get("image", ""))
             self._validated(n, rnd, v["base"], v["tree"], rec)
         elif res["verdict"] == "fail" or repeated:
-            tail = "\n".join(res["log_tail"].splitlines()[-VALIDATE_LOG_LINES:])
+            tail = res["log_tail"]           # at most 20000 characters, the failure excerpt first
             note = (f"{REPEATED_KILL_NOTE}: the validator ran this head twice and a process "
                     "was killed (out of memory) or a Go test timed out both times, with no "
                     "--- FAIL line. Look for a leak or a hang in the change.\n\n"

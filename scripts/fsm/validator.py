@@ -51,10 +51,30 @@ LOG_TAIL_LINES = 400
 # shards (test-framework-api-sharded runs 8 at once) print a failing shard's
 # output long before the last 400 lines, so a 400-line tail can hold only a
 # passing shard and the make error, and name no failing test.
-FAIL_LOG_LINES = 50000
+FAIL_LOG_LINES = 100000
 FAIL_EXCERPT_MAX = 300
 FAIL_CONTEXT = 6
 _FAIL_RE = re.compile(r"^(--- FAIL|FAIL\s|panic:|WARNING: DATA RACE|fatal error:|\s+Error Trace:|\s+Error:|make(\[\d+\])?: \*\*\*)")
+#: The validator's log goes to a file of its own. The journald driver (podman's
+#: default on a systemd host) drops lines above the host's rate limit (10000
+#: in 30 s): a shard prints more, and its failure line was lost. The limit is
+#: for candidate code that prints without end; the file goes with the container.
+LOG_ARGS = ("--log-driver=k8s-file", "--log-opt=max-size=256mb")
+#: The excerpt also holds the end of each stream: what the check that failed
+#: printed last. make stops at the first failed target, so its output ends the
+#: log.
+FAIL_TAIL_LINES = 40
+FAIL_STDERR_TAIL_LINES = 15
+#: At most this many characters of excerpt, so the summary still has log.
+FAIL_EXCERPT_CHARS = 14000
+FAIL_LINE_CHARS = 1000
+#: A finding of a check that is no Go test: a compile, vet or lint finding at
+#: file.go:line:col, a gosec finding, a script test's or a Makefile's error
+#: mark, an ERROR line. Matched by is_finding on a short text with no space in
+#: front: the candidate writes these lines, so no pattern may backtrack.
+_FINDING_RE = re.compile(r"[^\s:]+\.go:\d+:\d+: |\[/[^\s:\]]+\.go:\d+\] - G\d|❌|✗|ERROR\b")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]{0,20}m")
+_FINDING_CONTEXT = 2
 
 # A failed run whose only failures are processes killed inside the container
 # (the 4 GiB cgroup's OOM killer sends SIGKILL) or Go test binaries that hit
@@ -507,7 +527,7 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
         # The entrypoint derives CFGMS_API_TEST_SHARDS from these two limits.
         "--memory=4g", "--cpus=4", f"--cpu-shares={CPU_SHARES}", "--stop-timeout=60",
         "--pids-limit", "8192", "--security-opt", "no-new-privileges",
-        "--cap-add", "NET_ADMIN",
+        "--cap-add", "NET_ADMIN", *LOG_ARGS,
         "--tmpfs", "/workspace:rw,exec,size=12g",
         "-v", f"{clone_dir}:{CANDIDATE_MOUNT}:ro",
     ]
@@ -646,12 +666,13 @@ def _run_once(docker, argv, name, timeout_min, on_started=None, before_extend=No
         timed_out = True
         docker.kill(name)
     failed = not (code == 0 and not timed_out)
-    tail = docker.logs_tail(name, FAIL_LOG_LINES if failed else LOG_TAIL_LINES)
+    out, err = _read_log(docker, name, FAIL_LOG_LINES if failed else LOG_TAIL_LINES)
+    tail = "\n".join(t for t in (out, err) if t)
     docker.rm_force(name)
     raw = without_entrypoint_lines(tail)
     # classified on the log itself, before the excerpt is put in front of it
     killed = failed and code is not None and killed_without_failure(raw)
-    excerpt = failure_excerpt(tail) if failed else ""
+    excerpt = failure_excerpt(out, err) if failed else ""
     if excerpt:
         tail = excerpt + "\n\n=== log ===\n" + tail
     kind = ""
@@ -1171,23 +1192,60 @@ def skip_go_race(repo, base, tree):
     return bool(paths) and all(non_go_path(p) for p in paths)
 
 
-def failure_excerpt(text):
-    """The failure lines of a test log with FAIL_CONTEXT lines after each,
-    capped at FAIL_EXCERPT_MAX lines; "" when nothing matches."""
-    lines = text.splitlines()
-    keep = []
+def is_finding(line):
+    """True for a line that names a finding of a check that is no Go test."""
+    text = _ANSI_RE.sub("", line[:300]).lstrip()
+    return bool(_FINDING_RE.match(text)) or "violation(s) found" in text
+
+
+def failure_excerpt(out, err=""):
+    """What failed in a validator log (its stdout and its stderr), in log
+    order: make's error lines, the end of each stream, the Go failure lines
+    of the whole log with FAIL_CONTEXT lines after each, and the findings
+    (is_finding), those nearest the end first. When the caps
+    (FAIL_EXCERPT_MAX lines, FAIL_EXCERPT_CHARS characters) cut, they cut in
+    this order of importance. "" when the log has no failure line."""
+    olines, elines = out.splitlines(), err.splitlines()
+    lines, cut = olines + elines, len(olines)
+    errors = [i for i, ln in enumerate(lines) if _MAKE_ERROR_RE.match(ln)]
+    order = list(errors)
+    if errors:
+        for first, end, count in ((0, cut, FAIL_TAIL_LINES), (cut, len(lines), FAIL_STDERR_TAIL_LINES)):
+            stop = next((i for i in errors if first <= i < end), end)
+            said = (i for i in range(stop - 1, first - 1, -1)
+                    if lines[i].strip() and not lines[i].startswith(ENTRYPOINT_LINE_PREFIX))
+            order += [i for i, _ in zip(said, range(count))]
     for i, ln in enumerate(lines):
         if _FAIL_RE.match(ln):
-            keep.extend(range(i, min(len(lines), i + FAIL_CONTEXT + 1)))
+            order += range(i, min(len(lines), i + FAIL_CONTEXT + 1))
+    if errors:
+        for i in range(len(lines) - 1, -1, -1):
+            if is_finding(lines[i]):
+                order += range(i, min(len(lines), i + _FINDING_CONTEXT + 1))
+    keep, size = set(), 0
+    for i in order:
+        if i in keep or lines[i].startswith(ENTRYPOINT_LINE_PREFIX):
+            continue
+        size += min(len(lines[i]), FAIL_LINE_CHARS) + 5      # 5: its line end and a "..." line
+        if len(keep) >= FAIL_EXCERPT_MAX or size > FAIL_EXCERPT_CHARS:
+            break
+        keep.add(i)
     if not keep:
         return ""
-    out, last = [], -2
-    for i in sorted(set(keep)):
+    text, last = [], -2
+    for i in sorted(keep):
         if i != last + 1:
-            out.append("...")
-        out.append(lines[i])
+            text.append("...")
+        text.append(lines[i][:FAIL_LINE_CHARS])
         last = i
-    return "=== failure lines ===\n" + "\n".join(out[:FAIL_EXCERPT_MAX])
+    return "=== failure lines ===\n" + "\n".join(text)
+
+
+def _read_log(docker, name, lines):
+    """(stdout, stderr) of the container; (the whole text, "") from a client
+    that gives one text only."""
+    streams = getattr(docker, "logs_streams", None)
+    return streams(name, lines) if streams else (docker.logs_tail(name, lines), "")
 
 
 def _summary(note, excerpt, tail):
