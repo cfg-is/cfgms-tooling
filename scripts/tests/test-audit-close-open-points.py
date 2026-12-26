@@ -177,14 +177,20 @@ class OpenPoints(AuditCloseCase):
     def test_the_forms_of_a_plain_no(self):
         for line in ("Can hurt: no - x", "Can hurt: no", "**Can hurt:** no \u2014 x", "**Can hurt: no** - x",
                      "Can hurt: no.", "| 1 | low | a.go | typo. Can hurt: no - x |", "Can hurt: `no` - x\r",
-                     "Finding 1: Can hurt: no -- x"):
+                     "Finding 1: Can hurt: no -- x",
+                     # a fact about the code, not a doubt of the reviewer
+                     "Can hurt: no - an unknown ID is refused; only its documented answer is wrong"):
             self.assertTrue(repair_findings.says_harmless("text that can hurt nobody\n" + line, 1), line)
         for line in ("Can hurt: unclear", "Can hurt: none", "Can hurt: not clear", "Can hurt: no longer",
                      "Can hurt: no idea", "Can hurt: ?", "Can hurt:",
                      "Can hurt: no, unless the key is empty", "Can hurt: no. But a user may lose data.",
                      "Can hurt: no; unclear for API keys", "Can hurt: no - or maybe yes", "Can hurt: no--maybe",
                      "Can hurt: no - unless the key is empty", "Can hurt: no - but not sure",
-                     "Can hurt: no - but not  sure", "Can hurt: no - unknown  if it is read"):
+                     "Can hurt: no - but not  sure", "Can hurt: no - unknown  if it is read",
+                     "Can hurt: no - might hurt", "Can hurt: no - it may lose data", "Can hurt: no - probably",
+                     "Can hurt: no - uncertain", "Can hurt: no - not really sure", "Can hurt: no - not-sure",
+                     "Can hurt: no - unknown whether it is read", "Can hurt: no - I think",
+                     "Can hurt: no - not checked", "Can hurt: no - seems harmless"):
             self.assertFalse(repair_findings.says_harmless(line, 1), line)
         for line in ("Can hurt - unclear", "Can hurt? unclear", "Can hurt\uff1a unclear", "Can\u00a0hurt: unclear",
                      "Can hurt unclear"):          # seen as a statement, so no other line can stand for it
