@@ -510,6 +510,102 @@ class AuditClose(unittest.TestCase):
         self.audit("7", "--verdict", "COMPLETE", "--repaired", "101-x", expect_rc=2)
         self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:usage"])
 
+    def wording(self, *lines):
+        p = self.root / "memory" / "areas" / "shared" / "memory" / "wording-points.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("# Wording points\n\nFormat: `- [ ] <finding id> | #<epic> | <file>:<line> | <text>`\n\n"
+                     "## Open\n" + "".join(ln + "\n" for ln in lines))
+        return p
+
+    HARMLESS = REPAIR_LIST + "\nCan hurt: no - a comment\n**Can hurt:** no - a word\n"
+
+    def test_a_listed_wording_point_closes_and_is_named_as_not_repaired(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        for box in " x":
+            self.repair_world(comments=[review_comment(self.HARMLESS)])
+            self.wording("- [%s] 101-R2 (%s) | #7 | docs/b.md:12 (`x`) | say y" % (box, ID2))
+            self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, "--listed", ID2,
+                       "--closeout-file", self.closeout("All met.\n"))
+            self.assertIn("AUDIT_LISTED:7:%s" % ID2, self.lines)
+            self.assertIn("AUDIT_EPIC_CLOSED:7", self.lines)
+            self.assertEqual(self.comments()[0], "All met.\n\nOn the shared wording list, not repaired yet: "
+                             "%s. One later change repairs the whole list.\n" % ID2)
+        # with no closeout file the line is a comment of its own
+        self.repair_world(comments=[review_comment(self.HARMLESS)])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, "--listed", ID2)
+        self.assertTrue(self.comments()[0].startswith("On the shared wording list, not repaired yet: " + ID2))
+
+    def test_a_listed_id_needs_its_own_line_of_the_list(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        good = "- [ ] %s | #7 | docs/b.md:12 | say y" % ID2
+        for line in ("- [ ] 101-R2 | #7 | docs/b.md:12 | say y",               # not the gate's id
+                     good.replace("#7", "#70"), good.replace("#7", "#8"),       # another epic
+                     good.replace("docs/b.md", "docs/bb.md"),                   # another file
+                     good.replace("docs/b.md", "x/docs/b.md"),
+                     good.replace("docs/b.md", "docs/b.md.txt"),
+                     good.replace(ID2, "9" + ID2), good.replace(ID2, ID2 + "0"),
+                     "- [ ] 5-R1 | #7 | docs/b.md:1 | see %s" % ID2,            # named in the text only
+                     good[2:], "```\n%s\n```" % good, "<!--\n%s\n-->" % good, ""):
+            self.repair_world(comments=[review_comment(self.HARMLESS)])
+            self.wording(line)
+            self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, "--listed", ID2, expect_rc=3)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:listed_not_on_list (%s)" % ID2], line)
+        self.assertEqual(self.read_world()["issues"]["7"]["state"], "OPEN")
+
+    def test_a_listed_id_needs_a_review_that_says_it_cannot_hurt(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.wording("- [ ] %s | #7 | docs/b.md | say y" % ID2)
+        no = "\nCan hurt: no - x\n"
+        for reviews in ([REPAIR_LIST],                                          # not said
+                        [REPAIR_LIST + no],                                     # said for one of two
+                        [REPAIR_LIST + no + "Can hurt: yes - y\n"],
+                        [REPAIR_LIST + no + "```\nCan hurt: no - quoted\n```\n"],
+                        [self.HARMLESS, REPAIR_LIST], [REPAIR_LIST, self.HARMLESS]):
+            self.repair_world(comments=[review_comment(r) for r in reviews])
+            self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, "--listed", ID2, expect_rc=3)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:listed_can_hurt (%s)" % ID2], reviews)
+
+    def test_listed_covers_only_the_ids_it_names_and_only_real_findings(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.wording("- [ ] %s | #7 | docs/b.md | say y" % ID2, "- [ ] 101-0000abcd | #7 | docs/b.md | z")
+        self.repair_world(comments=[review_comment(self.HARMLESS)])
+        self.audit("7", "--verdict", "COMPLETE", "--listed", ID2, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s)" % ID1])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", ID1, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:repair_open (%s)" % ID2])
+        # an id of the record that no review holds now: nothing says that it cannot hurt
+        self.context_record(RUN, "full", base=FXHEAD, repair=["101-0000abcd"])
+        self.audit("7", "--verdict", "COMPLETE", "--repaired", "%s,%s" % (ID1, ID2), "--listed", "101-0000abcd",
+                   expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:listed_unknown_id (101-0000abcd)"])
+
+    def test_a_wording_list_that_cannot_be_read_lists_nothing(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.repair_world(comments=[review_comment(self.HARMLESS)])
+        args = ("7", "--verdict", "COMPLETE", "--repaired", ID1, "--listed", ID2)
+        self.audit(*args, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:listed_unreadable (no_list)"])
+        p = self.wording("- [ ] %s | #7 | docs/b.md | say y" % ID2)
+        real = p.with_name("real.md")
+        p.rename(real)
+        p.symlink_to(real)
+        self.audit(*args, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:listed_unreadable (unreadable)"])
+        p.unlink()
+        p.write_bytes(real.read_bytes() + b"x" * (512 * 1024))
+        self.audit(*args, expect_rc=3)
+        self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:7:listed_unreadable (too_large)"])
+
+    def test_listed_is_for_a_complete_and_checked(self):
+        write_run(self.runs, RUN, 7, REPORT)
+        self.world()
+        for args, line in (
+                (("INCOMPLETE", "--gaps-file", self.gaps(), "--listed", ID2), "7:incomplete_takes_no_listed"),
+                (("COMPLETE", "--listed", "101-R2"), "usage"),
+                (("COMPLETE", "--repaired", ID2, "--listed", ID2), "7:listed_and_repaired")):
+            self.audit("7", "--verdict", *args, expect_rc=2)
+            self.assertEqual(self.lines, ["AUDIT_CLOSE_REFUSED:" + line])
+
     def test_complete_refuses_an_open_held_question(self):
         write_run(self.runs, RUN, 7, REPORT)
         self.world()

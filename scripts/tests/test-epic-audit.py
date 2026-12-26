@@ -721,6 +721,26 @@ class EpicAudit(ac.AuditClose):
         self.assertIsNone(parse("## Review\n```\nCan hurt: yes - quoted\n```\nfine\n"))
         self.assertEqual(parse("### Findings to repair\n- R1: a.go: x\nCan hurt: no - x\n"), [(1, "a.go", "x")])
 
+    def test_the_context_names_the_findings_on_the_wording_list(self):
+        ac.write_run(self.runs, RUN, 7, ac.REPORT)
+        body = ac.REPAIR_LIST + "\nCan hurt: no - x\nCan hurt: no - y\n"
+        self.repair_world(comments=[ac.review_comment(body)])
+        self.context()
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("On the shared wording list: unknown (no_list)", self.ctx_text())
+        p = self.memory / "areas" / "shared" / "memory" / "wording-points.md"
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("- [ ] 101-R2 (%s) | #7 | docs/b.md:3 | say y\n" % ac.ID2)
+        self.context()
+        self.assertEqual(self.lines[0], "AUDIT_CONTEXT_NOTE:7:listed:%s" % ac.ID2)
+        self.assertTrue(self.lines[-1].endswith(":repair=2"), self.lines)
+        self.assertIn("On the shared wording list: %s. Such an id is no gap" % ac.ID2, self.ctx_text())
+        # the same list, and a review that does not say the finding cannot hurt
+        self.repair_world(comments=[ac.review_comment()])
+        self.context()
+        self.assertEqual(len(self.lines), 1)
+        self.assertIn("On the shared wording list: none.", self.ctx_text())
+
     def test_a_pr_takes_the_items_of_all_its_trusted_pass_reviews(self):
         ac.write_run(self.runs, RUN, 7, ac.REPORT)
         rc = ac.review_comment
