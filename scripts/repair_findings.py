@@ -18,7 +18,9 @@ The pull request merges; the owner repairs the items in its next slice; the
 epic does not close while one is open. The id of an item is `<PR>-<8 hex>` (see `item_id`).
 
 collect(repo, n, gh, comments, run_prs) -> (items, why)
-    items  [{"id", "pr", "file", "text"}] of the findings to repair
+    items  [{"id", "pr", "file", "text", "harmless"}] of the findings to repair;
+           harmless: every review that holds the item says "Can hurt: no" for
+           each of its items
     why    None when the answer is known, else a short reason. An unknown
            answer is never zero: the callers refuse or say `unknown`.
 
@@ -72,6 +74,16 @@ sentinel and heading of a review, `<!-- cfgms-acceptance-review -->` then
 (or the single line `- none`). A trusted PASS with a readable list that comes
 LATER than the unreadable review clears it; a plain PASS does not.
 
+The one exception to "repaired before the close" is a wording point (the
+founder's answer of 2026-12-25 in the same canon file): a finding only about
+the words of a doc or a code comment goes on one shared list, WORDING_LIST in
+the notes folder, and the epic may close when its point is there. `--listed`
+of audit-close names such an id. Code checks what it can (listable): every
+review comment that holds the item has one "Can hurt: no" line for each of its
+items and no other answer, and a line of the list names the id, the
+epic and the file. That the finding is only about words is orc's judgement:
+no code can see it, and an owner can write in the notes folder.
+
 Pull requests that are not epic slices are not collected: the same rule holds
 for them (a PASS with the list may merge), but no code checks that the author
 repairs the list in the next PR. Orc hands it to the author (orc.md).
@@ -112,6 +124,22 @@ _NEAR_HEADING_RE = re.compile(r"^\s{0,3}#{1,6}\s*(?:low\s+)?findings\s+to\s+repa
 # the reviewer's line for each finding (acceptance-reviewer.md): "Can hurt: yes - ..."
 # anywhere in a line outside fenced code: a table cell and `**Can hurt:** no` count too
 _CAN_HURT_RE = re.compile(r"can[ \t]+hurt[:*_`\s]{0,6}(?:yes|no)\b", re.I)
+# any statement of it, whatever it says ("Can hurt: unclear", "Can hurt? ..."), and the one
+# form that says no (acceptance-reviewer.md): "Can hurt: no", then the end or " - <why>"
+_CAN_HURT_ANY_RE = re.compile(
+    r"can\s+hurt[*_`\s]{0,6}(?:[:?=\uff1a\u2013\u2014-]|(?:yes|no|unclear|maybe)\b)", re.I)
+_CAN_HURT_NO_RE = re.compile(
+    r"can[ \t]+hurt[*_`\s]{0,6}:[*_`\s]{0,6}no[*_`]{0,3}(?:\.?[ \t]*(?:\|[ \t]*)?$|[ \t]+(?:-{1,2}|[\u2013\u2014])[ \t]+(.*)$)", re.I)
+# a word of doubt in the reason: the finding is not clearly harmless
+_DOUBT_RE = re.compile(r"\b(?:yes|unless|maybe|perhaps|unclear|unsure|unknown if|not (?:sure|clear|certain))\b", re.I)
+
+
+# the shared wording list, in the notes folder (cfgms-memory)
+WORDING_LIST = os.path.join("areas", "shared", "memory", "wording-points.md")
+WORDING_MAX = 512 * 1024
+# `- [ ] <ids> | #<epic> ... | <file and text>`; the ids hold the gate's `<PR>-<8 hex>`
+_WORDING_RE = re.compile(r"^- \[[ x]\] ([^|]*) \| #([1-9][0-9]{0,9})\b([^|]*) \| (\S.*)$")
+_GATE_ID_RE = re.compile(r"(?<![0-9A-Za-z-])[1-9][0-9]{0,9}-[0-9a-f]{8}(?![0-9A-Za-z-])")
 
 
 class Unparsable(Exception):
@@ -198,6 +226,66 @@ def parse_repair(body):
     if not items or len(items) > ITEMS_MAX or hurts > len(items):
         raise Unparsable()              # fewer items than "Can hurt:" lines: some were lost
     return items
+
+
+def says_harmless(body, count):
+    """True when a review comment with `count` items has exactly `count` lines
+    with a "Can hurt:" statement, one statement in each, and every one says a
+    plain "no", with no word of doubt in its reason. Another answer (yes,
+    unclear, no longer), a statement twice in one line, or fewer or more lines than items: not said, so False."""
+    lines, said = (body or "").split("\n"), 0
+    for i in _outside(lines):
+        ln = lines[i].rstrip()
+        found = len(_CAN_HURT_ANY_RE.findall(ln))
+        if not found:
+            continue
+        m = _CAN_HURT_NO_RE.search(ln)
+        if found != 1 or not m or _DOUBT_RE.search(m.group(1) or ""):
+            return False
+        said += 1
+    return said == count
+
+
+def wording_points(memory):
+    """([(ids, epic, rest of the line)], why) of the shared wording list, open
+    and ticked lines. A list that cannot be read is (None, why)."""
+    if not memory:
+        return None, "no_memory_dir"
+    try:
+        fd = os.open(os.path.join(memory, WORDING_LIST), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        with os.fdopen(fd, "rb") as fh:
+            raw = fh.read(WORDING_MAX + 1)
+        text = raw.decode("utf-8")
+    except FileNotFoundError:
+        return None, "no_list"
+    except (OSError, ValueError):
+        return None, "unreadable"
+    if len(raw) > WORDING_MAX:
+        return None, "too_large"
+    lines, out = text.split("\n"), []
+    for i in _outside(lines):
+        m = _WORDING_RE.match(lines[i].rstrip("\r"))
+        if m:
+            out.append((set(_GATE_ID_RE.findall(m.group(1))), int(m.group(2)), m.group(4)))
+    return out, None
+
+
+def _bare_file(name):
+    return re.sub(r":[0-9]{1,7}(?::[A-Za-z0-9._/-]{1,80})?$", "", name)
+
+
+def listable(n, item, points):
+    """None when `item` of epic `n` may stay open on the wording list, else
+    the reason: `can_hurt` (a review does not say that it cannot hurt) or
+    `not_on_list` (no line of the list names its id, epic and file)."""
+    if not item.get("harmless"):
+        return "can_hurt"
+    name = _bare_file(item["file"])
+    for ids, epic, rest in points:
+        if item["id"] in ids and epic == n and (name == "-" or re.search(
+                r"(?<![\w./-])%s(?![\w/-]|\.\w)" % re.escape(name), rest)):
+            return None
+    return "not_on_list"
 
 
 def run_pr_numbers(runs):
@@ -288,6 +376,7 @@ def pr_repair(repo, pr, gh, comments):
                 if isinstance(c, dict) and landing.review_verdict(str(c.get("body") or ""))]
     verdicts.sort(key=lambda t: (t[0], t[1]))
     trusted, found, seen, pending = {}, [], set(), ""
+    hurts = set()                   # items of a review that does not say they cannot hurt
     for _when, _i, c in verdicts:
         body = str(c.get("body") or "")
         if landing.review_verdict(body) != "PASS":
@@ -336,7 +425,10 @@ def pr_repair(repo, pr, gh, comments):
                 pending = "unparsable:%d" % pr      # from RULE_SINCE every PASS has the section
             continue
         pending = ""
+        harmless = says_harmless(body, len(parsed))
         for _k, f, t in parsed:
+            if not harmless:
+                hurts.add((f, t))
             if (f, t) not in seen:
                 seen.add((f, t))
                 found.append((f, t))
@@ -347,7 +439,7 @@ def pr_repair(repo, pr, gh, comments):
         iid = item_id(pr, f, t)
         if ids.setdefault(iid, (f, t)) != (f, t):
             return [], "id_collision:%d" % pr     # two different items, one id
-        out.append({"id": iid, "pr": pr, "file": f, "text": t})
+        out.append({"id": iid, "pr": pr, "file": f, "text": t, "harmless": (f, t) not in hurts})
     return out, None
 
 

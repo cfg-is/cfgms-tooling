@@ -240,6 +240,7 @@
 #   unblock <ISSUE> <reason> [--as-fix]  Set project status Ready (or Fix), post unblock comment
 #   audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>] [--scope in|out]
 #               [--closeout-file <path>] [--expect-run <id>] [--repaired <id>,<id>...]
+#               [--listed <id>,<id>...]
 #                                   --scope in (INCOMPLETE): every gap is inside the epic's scope;
 #                                   the block comment says orc starts a fix run (dispatch --epic <N>
 #                                   --audit-fix <run id>). The marker records the origin commit and
@@ -271,6 +272,12 @@
 #                                   ids `<PR>-<8 hex>`; canon 2026-12-23-only-findings-that-can-hurt-stop-a-merge): every id must be named in --repaired
 #                                   (read again at close, joined with the audit-context record):
 #                                   AUDIT_CLOSE_REFUSED:<N>:repair_open (<ids>) | :repair_unknown (<why>).
+#                                   --listed: a finding that is only about words and is not repaired:
+#                                   its review says `Can hurt: no` and a line of the notes folder's
+#                                   areas/shared/memory/wording-points.md names its id, epic and file;
+#                                   else :listed_unknown_id | :listed_can_hurt | :listed_not_on_list
+#                                   (<ids>) | :listed_unreadable (<why>). The id in the line is the gate's
+#                                   `<PR>-<8 hex>`, not `<PR>-R1`. The closeout names it as open.
 #   audit-context <N> [--run manual-<UTC>]  What the epic audit reads (epic_audit.py context): the last owner
 #                                   run's owner-done.md, the judge verdicts of the epic in the notes
 #                                   folder, the previous audit marker (verdict, scope, base) and its
@@ -280,7 +287,8 @@
 #                                   verdicts=<n>:done=<yes|no>:...:held=<n|unknown>:repair=<n|unknown> (open held questions,
 #                                   listed in the file; any means INCOMPLETE; unknown: AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>
 #                                   comes before it; the same for AUDIT_CONTEXT_NOTE:<N>:repair_unknown:<why>;
-#                                   repair = the findings to repair, listed in the file; an unrepaired one means
+#                                   AUDIT_CONTEXT_NOTE:<N>:listed:<ids> = the ones on the wording list, no gap;
+#                                   repair = the findings to repair, listed in the file; another unrepaired one means
 #                                   INCOMPLETE, unknown means no COMPLETE and no fix run);
 #                                   AUDIT_CONTEXT_FAILED:<N>:comments_read
 #                                   (exit 1); the audit mode is light (a fix issue, one merged slice),

@@ -5,7 +5,7 @@ audit_close.py: the closeout of one epic audit (cfgms-tooling issue #150).
   po-act.sh audit-close <N> --verdict COMPLETE|INCOMPLETE [--gaps-file <path>]
                          [--scope in|out] [--closeout-file <path>] [--expect-run <run id>]
                          [--base <sha>] [--mode full|incremental|light]
-                         [--repaired <id>,<id>...]
+                         [--repaired <id>,<id>...] [--listed <id>,<id>...]
 
 po-act.sh runs this file. The /orc main session calls it after the
 `epic-completion-audit` workflow, in place of the 3 to 5 commands of cfgms
@@ -56,7 +56,12 @@ COMPLETE needs none): every open finding to repair named in --repaired
 merged slice PR of the epic left open, read again now and joined with the ids of
 the audit-context record; `repair_open (<ids>)`; `repair_unknown (<why>)` when they
 cannot be read, which is never counted as none; a PR without the heading adds
-none); --mode (the workflow's mode; refused when it differs from
+none), or in --listed: a wording point that is not repaired and waits on the
+shared list of the notes folder (repair_findings.py `listable`; refused with
+`listed_unknown_id (<ids>)`, `listed_can_hurt (<ids>)`, `listed_not_on_list
+(<ids>)` or `listed_unreadable (<why>)`; the closeout comment then ends with a
+line that names these ids as not repaired, and AUDIT_LISTED:<N>:<ids> is
+printed); --mode (the workflow's mode; refused when it differs from
 the record); a record of exactly this audit (this run id, a manual id too), at
 most 24 hours old (`complete_needs_context:no_record|other_run|stale`); a
 `full` audit, or the `light` audit of a fix issue with one merged slice
@@ -122,7 +127,7 @@ tab and newline) | gaps_file_empty | gaps_file_has_marker |
 gaps_file_secret:<rule> (a credential shape of STRICT_SECRET_RULES, checked
 by `pipeline-helper.sh secret-check`; the gap text goes into a public
 comment) | gaps_secret_check_failed (the check did not run) | incomplete_takes_no_repaired
-(exit 2) | autonomous (CFGMS_AUTONOMOUS set, not
+| incomplete_takes_no_listed | listed_and_repaired (one id in both flags) (exit 2) | autonomous (CFGMS_AUTONOMOUS set, not
 empty/0/false/no) and the run refusals above (exit 3).
 COMPLETE is refused while a held question of the epic is open (canon
 2026-12-09-an-epic-closes-only-when-each-held-question-is-settled; open_held):
@@ -237,12 +242,12 @@ def parse_args(argv):
         refuse(None, "usage", EXIT_USAGE)
     n = int(argv[0])
     verdict, gaps, expect, scope, base, mode, closeout = None, None, None, None, None, None, None
-    repair = []
+    repair, listed = [], []
     rest = argv[1:]
     while rest:
         flag = rest[0]
         if (flag not in ("--verdict", "--gaps-file", "--expect-run", "--scope", "--base", "--mode",
-                         "--closeout-file", "--repaired")
+                         "--closeout-file", "--repaired", "--listed")
                 or len(rest) < 2):
             refuse(None, "usage", EXIT_USAGE)
         if flag == "--verdict":
@@ -254,6 +259,10 @@ def parse_args(argv):
         elif flag == "--repaired":
             repair = rest[1].split(",")
             if not all(REPAIR_ID_RE.match(i) for i in repair):
+                refuse(None, "usage", EXIT_USAGE)
+        elif flag == "--listed":
+            listed = rest[1].split(",")
+            if not all(REPAIR_ID_RE.match(i) for i in listed):
                 refuse(None, "usage", EXIT_USAGE)
         elif flag == "--scope":
             scope = rest[1]
@@ -284,7 +293,11 @@ def parse_args(argv):
         refuse(n, "incomplete_takes_no_closeout_file", EXIT_USAGE)
     if verdict == "INCOMPLETE" and repair:
         refuse(n, "incomplete_takes_no_repaired", EXIT_USAGE)
-    return n, verdict, gaps, expect, scope, base, mode, closeout, set(repair)
+    if verdict == "INCOMPLETE" and listed:
+        refuse(n, "incomplete_takes_no_listed", EXIT_USAGE)
+    if set(repair) & set(listed):
+        refuse(n, "listed_and_repaired", EXIT_USAGE)
+    return n, verdict, gaps, expect, scope, base, mode, closeout, set(repair), set(listed)
 
 
 def secret_rule_hit(text):
@@ -782,17 +795,50 @@ def record_repair(n):
     return {i for i in ids if isinstance(i, str) and REPAIR_ID_RE.match(i)} if isinstance(ids, list) else set()
 
 
-def repair_gate(repo, n, repaired):
+def by_pr(ids):
+    return sorted(ids, key=lambda i: (int(i.split("-")[0]), i.split("-")[1]))
+
+
+def listed_gate(n, listed, items):
+    """None, or the refusal text: a --listed id that is no open finding of a
+    review now, that a review does not call harmless, or that the shared
+    wording list does not name."""
+    points, why = repair_findings.wording_points(os.environ.get("AUDIT_CLOSE_MEMORY_DIR"))
+    if why:
+        return "listed_unreadable (%s)" % why
+    known = {i["id"]: i for i in items}
+    bad = {}
+    for iid in listed:
+        reason = (repair_findings.listable(n, known[iid], points) if iid in known
+                  else "unknown_id")
+        if reason:
+            bad.setdefault(reason, []).append(iid)
+    for reason in ("unknown_id", "can_hurt", "not_on_list"):
+        if reason in bad:
+            return "listed_%s (%s)" % (reason, ", ".join(by_pr(bad[reason])))
+    return None
+
+
+def listed_line(listed):
+    return ("On the shared wording list, not repaired yet: %s. One later change repairs the "
+            "whole list.\n" % ", ".join(by_pr(listed)))
+
+
+def repair_gate(repo, n, repaired, listed=frozenset()):
     """None, or the refusal text: an open finding to repair (read again now, and
-    the ids of the record) that --repaired does not name, or an unknown
-    state."""
+    the ids of the record) that neither --repaired nor --listed names, a
+    --listed id that may not stay open, or an unknown state."""
     items, why = repair_findings.collect(
         repo, n, lambda args: gh_json(args, "repair"), read_comments,
         repair_findings.run_pr_numbers(epic_runs(runindex.list_runs(), n)))
     if why:
         return "repair_unknown (%s)" % why
     ids = {i["id"] for i in items} | record_repair(n)
-    left = sorted(ids - repaired, key=lambda i: (int(i.split("-")[0]), i.split("-")[1]))
+    if listed:
+        why = listed_gate(n, listed, items)
+        if why:
+            return why
+    left = by_pr(ids - repaired - listed)
     return "repair_open (%s)" % ", ".join(left) if left else None
 
 
@@ -897,7 +943,8 @@ def newer_head(new, old):
 
 
 def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, mode=None,
-              closeout_text=None, record_why=None, base_given=False, repaired=frozenset()):
+              closeout_text=None, record_why=None, base_given=False, repaired=frozenset(),
+              listed=frozenset()):
     run_id = run_row["run_id"]
     changed = False
 
@@ -947,9 +994,13 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
         why = head_check(n, base, str(issue.get("body") or ""))
         if why:
             refuse(n, "complete_" + why)
-        why = repair_gate(repo, n, repaired)
+        why = repair_gate(repo, n, repaired, listed)
         if why:
             refuse(n, why)
+        if listed:
+            print("AUDIT_LISTED:%d:%s" % (n, ",".join(by_pr(listed))))
+            # the record says what is true: these are open, not repaired
+            closeout_text = (closeout_text + "\n" if closeout_text else "") + listed_line(listed)
 
     status = STATUS_OF[verdict]
     if marker_exists:
@@ -1009,7 +1060,7 @@ def close_out(repo, n, verdict, gaps_text, run_row, pq, scope=None, base=None, m
 
 
 def main(argv):
-    n, verdict, gaps_path, expect, scope, base, mode, closeout_path, repaired = parse_args(argv)
+    n, verdict, gaps_path, expect, scope, base, mode, closeout_path, repaired, listed = parse_args(argv)
     if autonomous():
         refuse(n, "autonomous")
     gaps_text = read_gaps(n, gaps_path) if gaps_path is not None else None
@@ -1035,7 +1086,7 @@ def main(argv):
     hint = full_hint(n)
     try:
         close_out(repo, n, verdict, gaps_text, run_row, pq, scope, base, mode, closeout_text,
-                  record_why, base_given, repaired)
+                  record_why, base_given, repaired, listed)
         # a record serves one close-out
         for path in ([record_path(n)] if not record_why and record_path(n) else []) + \
                 ([hint] if hint and not record_why and mode in ("full", "light") else []):
