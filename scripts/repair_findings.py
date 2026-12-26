@@ -131,7 +131,10 @@ _CAN_HURT_ANY_RE = re.compile(
 _CAN_HURT_NO_RE = re.compile(
     r"can[ \t]+hurt[*_`\s]{0,6}:[*_`\s]{0,6}no[*_`]{0,3}(?:\.?[ \t]*(?:\|[ \t]*)?$|[ \t]+(?:-{1,2}|[\u2013\u2014])[ \t]+(.*)$)", re.I)
 # a word of doubt in the reason: the finding is not clearly harmless
-_DOUBT_RE = re.compile(r"\b(?:yes|unless|maybe|perhaps|unclear|unsure|unknown\s+if|not\s+(?:sure|clear|certain))\b", re.I)
+_DOUBT_RE = re.compile(
+    r"\b(?:yes|unless|maybe|perhaps|may|might|probably|possibly|likely|unlikely|hopefully|seems?|appears?"
+    r"|assum\w+|i\s+(?:think|guess)|could\s+hurt|unclear|unsure|uncertain|unverified|unknown\s+(?:if|whether)"
+    r"|not[\s-]+(?:\w+\s+)?(?:sure|clear|certain|known|verified|checked))\b", re.I)
 
 
 # the shared wording list, in the notes folder (cfgms-memory)
