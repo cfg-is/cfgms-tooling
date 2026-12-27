@@ -7,8 +7,8 @@ the early look at the base branch (fsm/epic.py `do_slice_carry`,
 The supervisor object runs on a real git repository, a real slice book and
 real run records. Nothing runs by the clock: every step is a call, and the
 validators are the fake of test-fsm-epic-validators.py's kind (a job record
-and a kill list). Part two of the file (TestCarryRun) runs the supervisor as
-its real program with the fake owner; it waits only for states and flags.
+and a kill list). The runs of the real program with the fake owner are in
+test-fsm-epic-carry-run.py and test-fsm-epic-carry-view.py.
 
   - the change fits: the slice is carried at once, uses no round, wakes no
     one, and is validated again; the owner reads one note in its next turn;
@@ -35,8 +35,6 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from fsm_testlib import git  # noqa: E402  (also puts scripts/fsm on sys.path)
-
-from fsm_epiclib import DONE, EpicRunCase, submit, write  # noqa: E402
 
 import epic  # noqa: E402
 import gitops  # noqa: E402
@@ -293,7 +291,42 @@ class CarryCase(unittest.TestCase):
         self.assertEqual((s.state, s.reason), (S.STALE, "parent_new_round"))
         self.assertEqual([w for _, w in self.events()], [True])
 
-    def test_a_parent_whose_earlier_round_merged_ends_the_wait_with_stale(self):
+    def test_a_slice_that_waits_in_carry_is_told_when_its_parent_is_refused(self):
+        self.stack()
+        self.sup.stake(1, "submitted")                             # a new round: 2 goes to CARRY
+        self.assertEqual(self.sl(2).state, S.CARRY)
+        self.assertEqual(self.events(), [])                        # slice 1 does not wait for the owner yet
+        self.sup.stake(1, "violation", quiet=True)                 # the snapshot is refused
+        self.assertEqual(self.sl(1).state, S.REJECTED)
+        self.assertEqual([(tx, w) for tx, w in self.events()],
+                         [("slice 2 round 1: waits for slice 1, which needs your submit first. "
+                           "You need not submit slice 2 again: after your next round of slice 1 "
+                           "the supervisor carries it onto that round, if its change still "
+                           "applies. If it does not apply you get an event.", False)])
+
+    def test_the_whole_chain_waiting_behind_a_refused_parent_is_told(self):
+        self.stack()
+        self.submit(3, {"src/c.go": "package src\n// c\n"}, builds_on=2)
+        self.sup.stake(1, "submitted")
+        self.assertEqual([self.sl(2).state, self.sl(3).state], [S.CARRY, S.CARRY])
+        self.sup.stake(1, "violation", quiet=True)
+        self.assertEqual(sorted(tx[:7] for tx, w in self.events()), ["slice 2", "slice 3"])
+        self.assertEqual({w for _, w in self.events()}, {False})
+
+    def test_a_reconcile_that_cannot_settle_stops_says_so_and_wakes_the_owner(self):
+        self.stack()
+        self.sl(1).ctx.carries = 1                                 # 2 never heard of a carry of 1
+        bad = [S.Edge("always", S.VALIDATE, reason="parent_new_round")]   # a table that never lets it leave
+        with mock.patch.dict(S.TABLE, {(S.VALIDATE, "parent_new_round"): bad}):
+            out = self.sup.book.reconcile()
+            for n, res in out:
+                self.sup._after(n, res)
+        self.assertEqual((self.sl(2).state, self.sl(2).reason), (S.STALE, "reconcile_limit"))
+        self.assertEqual(self.sup.book.limited, [2])
+        self.assertTrue(any("reconcile_limit" in str(r.get("warning", "")) for r in self.recs("note")))
+        self.assertEqual([w for tx, w in self.events() if tx.startswith("slice 2 round 1: STALE")], [True])
+
+    def published_parent_with_child_and_new_round(self):
         self.submit(1, {"src/a.go": a_with(3, "one")})
         self.sup.stake(1, "pass")
         self.sup.stake(1, "published")
@@ -301,8 +334,20 @@ class CarryCase(unittest.TestCase):
         self.submit(2, {"src/b.go": "package src\n// b\n"}, builds_on=1)
         self.submit(1, {"src/a.go": a_with(10, "ten")})
         self.assertEqual(self.sl(2).state, S.CARRY)
+
+    def test_a_slice_that_stood_on_the_round_that_merged_goes_on_to_sync(self):
+        self.published_parent_with_child_and_new_round()
         self.sup.stake(1, "merged", info={"merge_commit": "c" * 40})
         self.assertEqual((self.sl(1).state, self.sl(1).reason), (S.MERGED, "earlier_round_merged"))
+        self.assertEqual((self.sl(2).state, self.sl(2).ctx.parent_merged), (S.SYNC, True))
+        self.assertEqual([w for tx, w in self.events() if tx.startswith("slice 2")], [])   # nothing for slice 2
+
+    def test_a_carried_slice_is_stale_when_an_earlier_round_of_its_parent_merges(self):
+        self.published_parent_with_child_and_new_round()
+        self.carry(2)                                              # it stands on round 2 now
+        self.assertEqual(self.sl(2).state, S.VALIDATE)
+        self.sup.stake(1, "merged", info={"merge_commit": "c" * 40})
+        self.assertEqual(self.sl(2).state, S.CARRY)
         s = self.carry(2)
         self.assertEqual((s.state, s.reason), (S.STALE, "parent_new_round"))
 
@@ -574,138 +619,6 @@ class CarryCase(unittest.TestCase):
         self.develop_moves({"src/a.go": a_with(10, "develop ten")})
         self.submit(1, {"src/a.go": a_with(10, "ten")})            # the parent conflicts with develop
         self.assertEqual(self.carry(2).state, S.VALIDATE)
-
-
-class TestCarryRun(EpicRunCase):
-    """The supervisor as its real program, with the fake owner and the real
-    slice-submit. The test sets a flag when the run is where the plan has to go
-    on; no step waits for a clock."""
-
-    A1 = "package src\n// a one\n"
-    A2 = "package src\n// a two\n"
-    B1 = "package src\n// b\n"
-
-    def stacked(self, after_carry):
-        """Turn 1: slice 1, slice 2 on it, then (after flag r2) a new round of
-        slice 1 with the file of slice 2 put away, then `after_carry`."""
-        self.f.plan({"owner": [
-            [write("src/a.go", self.A1), submit(1), write("src/b.go", self.B1),
-             submit(2, builds_on=1), {"op": "wait_flag", "name": "r2"},
-             {"op": "delete", "path": "src/b.go"}, write("src/a.go", self.A2), submit(1),
-             write("src/b.go", self.B1), {"op": "wait_flag", "name": "carried"}] + after_carry,
-            [],
-            [DONE],
-        ]})
-        self.launch()
-        self.wait_state(2, "WAIT_PARENT")
-        self.flag("r2")
-        self.wait_for("the carry of slice 2", lambda: self.status(2).get("carries") == 1
-                      and self.status(2).get("state") == "WAIT_PARENT")
-
-    def test_a_carried_slice_lands_with_its_own_change_only_and_the_owner_was_not_woken(self):
-        self.stacked([])
-        self.assertEqual(len(self.recs("owner_turn_start")), 1)             # no wake for the carry
-        self.assertEqual((self.status(2)["round"], self.status(2)["rounds_left"]), (1, 2))
-        starts = [r for r in self.recs("validate_start") if r["slice"] == 2]
-        self.assertEqual(len(starts), 2)                                   # validated in full again
-        self.assertNotEqual(starts[0]["tree"], starts[1]["tree"])
-        c2 = [r for r in self.recs("slice_candidate") if r["slice"] == 2]
-        self.assertEqual([r.get("carry", 0) for r in c2], [0, 1])
-        c1 = [r for r in self.recs("slice_candidate") if r["slice"] == 1]
-        self.assertEqual(c2[1]["parent"], c1[-1]["snap_commit"])           # on round 2 of slice 1
-        self.flag("carried")
-        self.merge(self.wait_pr(1))
-        pr2 = self.wait_pr(2)
-        head2 = self.f.remote_head("feature/epic-900-slice-2")
-        self.assertEqual(self.changed(head2), ["src/b.go"])                # the parent's change is not
-        self.assertEqual(self.f.remote_show(head2, "src/a.go"), self.A2.strip())   # undone, not ours
-        # the owner reads the note in the turn that the merge started
-        text = self.turns()[1]["text"]
-        self.assertIn("slice 2 round 1: carried onto round 2 of slice 1 (carry 1)", text)
-        self.assertIn("Your workspace does not hold this merge", text)
-        self.assertNotIn("carried", self.turns()[0]["text"])
-        self.merge(pr2)
-        rc, out = self.finish()
-        self.assertEqual(rc, 0, out)
-
-    def test_the_owners_new_round_of_a_carried_slice_wins_and_undoes_nothing(self):
-        b2 = "package src\n// b by the owner\n"
-        self.stacked([write("src/b.go", b2), submit(2, builds_on=1)])
-        self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
-                      and self.status(2).get("state") == "WAIT_PARENT")
-        self.flag("carried")
-        self.assertEqual((self.status(2)["carries"], self.status(2)["rounds_left"]), (0, 1))
-        self.merge(self.wait_pr(1))
-        pr2 = self.wait_pr(2)
-        head2 = self.f.remote_head("feature/epic-900-slice-2")
-        self.assertEqual(self.changed(head2), ["src/b.go"])
-        self.assertEqual(self.f.remote_show(head2, "src/b.go"), b2.strip())
-        self.assertEqual(self.f.remote_show(head2, "src/a.go"), self.A2.strip())
-        self.merge(pr2)
-        rc, out = self.finish()
-        self.assertEqual(rc, 0, out)
-
-    def test_a_change_that_does_not_fit_gives_stale_with_the_files_named(self):
-        def u(n):
-            return f"package src\n\nfunc U() int {{\n\treturn {n}\n}}\n"
-        self.f.plan({"owner": [
-            [write("src/util.go", u(5)), submit(1), write("src/util.go", u(6)),
-             submit(2, builds_on=1), {"op": "wait_flag", "name": "r2"},
-             write("src/util.go", u(7)), submit(1)],
-            [write("src/util.go", u(7)), write("src/b.go", self.B1), submit(2, builds_on=1)],
-            [],
-            [DONE],
-        ]})
-        self.launch()
-        self.wait_state(2, "WAIT_PARENT")
-        self.flag("r2")
-        self.wait_for("the owner's second turn", lambda: len(self.turns()) >= 2)
-        text = self.turns()[1]["text"]
-        self.assertIn("slice 2 round 1: STALE: it does not apply on the new round of slice 1 "
-                      "(src/util.go)", text)
-        self.assertIn("/fsm/context/slices/2/rejected.md", text)
-        self.assertEqual(self.status(1)["round"], 2)
-        self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2)
-        self.assertEqual(self.status(2)["rounds_left"], 1)                   # the owner's own round
-        self.assertIn((1, "parent_new_round", "CARRY"),
-                      [(r["round"], r["event"], r["to"]) for r in self.recs("slice_transition")
-                       if r["slice"] == 2])
-        self.merge(self.wait_pr(1))
-        self.merge(self.wait_pr(2))
-        rc, out = self.finish()
-        self.assertEqual(rc, 0, out)
-
-    def test_an_early_conflict_in_a_file_of_the_slice_is_rejected_before_the_validator(self):
-        base0 = self.f.remote_head("develop")
-        self.f.plan({"owner": [
-            [{"op": "wait_flag", "name": "go"}, write("src/a.go", self.A1), submit(1, base=base0),
-             write("src/util.go", self.U_MINE), submit(2, base=base0, builds_on=1, expect=1)],
-            [{"op": "out", "name": "blocked.md", "content": "stop\n"}],
-        ]})
-        self.develop_moves_before_turn_1()
-        self.wait_for("two submits", lambda: len(self.submits()) == 2)
-        self.assertIn("the round does not apply on the current develop", self.submits()[1]["output"])
-        s2 = self.status(2)
-        self.assertEqual((s2["state"], s2["reason"], s2["round"]), ("REJECTED", "conflict", 1))
-        md = (self.run_dir / "context" / "slices" / "2" / "rejected.md").read_text()
-        self.assertIn("# Conflicts with develop", md)
-        self.assertIn("- `src/util.go`", md)
-        self.assertEqual([r for r in self.recs("validate_start") if r["slice"] == 2], [])
-
-    def test_an_early_conflict_in_a_file_of_the_parent_alone_is_left_to_the_parent(self):
-        base0 = self.f.remote_head("develop")
-        self.f.plan({"owner": [
-            [{"op": "wait_flag", "name": "go"}, write("src/util.go", self.U_MINE),
-             submit(1, base=base0), write("src/b.go", self.B1), submit(2, base=base0, builds_on=1)],
-            [{"op": "wait_flag", "name": "seen"},
-             {"op": "out", "name": "blocked.md", "content": "stop\n"}],
-        ]})
-        self.develop_moves_before_turn_1()
-        self.wait_state(2, "WAIT_PARENT")                                    # accepted and validated
-        self.assertEqual(self.status(1)["state"], "REJECTED")                # the parent's own conflict
-        self.assertEqual([s["exit"] for s in self.submits()], [0, 0])
-        self.assertEqual(len([r for r in self.recs("validate_start") if r["slice"] == 2]), 1)
-        self.flag("seen")
 
 
 if __name__ == "__main__":

@@ -157,6 +157,8 @@ _REASON_TEXT = {
                        "{dir}/rejected.md. Submit this slice again"),
     "carry_limit": ("the slice it builds on has a new round, and this round was carried onto "
                     "new rounds of it {carries} times already (the limit). Submit this slice again"),
+    "reconcile_limit": ("the supervisor could not settle what the slice it builds on did, and "
+                        "stopped. Look at the state of both slices, then submit this slice again"),
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
     "parent_rejected": ("the slice it builds on was rejected. Submit that slice again first, "
                         "then this one"),
@@ -208,8 +210,35 @@ def carried_text(number, rnd, parent, parent_round, carries):
             f"slice {int(parent)} (carry {int(carries)}). The supervisor merged this slice's own "
             f"change onto that round, with no round of yours used, and validates it again. Your "
             f"workspace does not hold this merge. When you submit slice {int(number)} again, "
-            f"your submit replaces the carried round, and it is measured against slice "
-            f"{int(parent)} as it is now.")
+            f"or a slice that builds on it, your submit replaces the carried round: it is "
+            f"measured against the version of slice {int(parent)} that your workspace had, and "
+            f"then put on round {int(parent_round)}, so nothing of that round is undone. To take "
+            f"back a change of round {int(parent_round)} on purpose, first merge that round "
+            f"into your workspace.")
+
+
+def early_refusal_text(dev, conflicted, base):
+    """The answer to a submit that stands on an unmerged parent and does not
+    apply on the current base commit `dev` in files of its own. No round."""
+    names = ", ".join(f"`{_clean_path(c)}`" for c in list(conflicted)[:5])
+    more = f" and {len(conflicted) - 5} more" if len(conflicted) > 5 else ""
+    return (f"this slice does not apply on the {base} commit {str(dev)[:12]} ({names}{more}). "
+            f"Fetch origin/{base}, merge it in the workspace, fix the conflicts, commit the "
+            f"merge, and submit again. This request used no round.")
+
+
+def carried_submit_conflict_text(parent, parent_round, conflicted):
+    """The answer to a submit that stands on a slice that was carried (or is a
+    new round of one): the workspace does not merge with slice `parent` as the
+    supervisor holds it now (its round `parent_round`, which may hold a newer
+    round of a slice below it). No round is used."""
+    names = ", ".join(f"`{_clean_path(c)}`" for c in list(conflicted)[:5])
+    more = f" and {len(conflicted) - 5} more" if len(conflicted) > 5 else ""
+    return (f"the workspace does not merge with slice {int(parent)} as the supervisor holds it "
+            f"now (its round {int(parent_round)}, carried onto the newest round of the slices "
+            f"below it): {names}{more}. Merge the newest round of slice {int(parent)} and of "
+            f"the slices below it into your workspace, fix these files, and submit again. "
+            f"This request used no round.")
 
 
 def carry_waits_text(number, rnd, parent):

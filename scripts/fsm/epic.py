@@ -1324,9 +1324,32 @@ class EpicSupervisor(sup.Supervisor):
                                           s.ctx.carries), wake=False)
         elif res.state == S.CARRY and res.frm != S.CARRY and O.waits_for_owner(self.book, s):
             self.olog.push(O.carry_waits_text(n, s.ctx.round, s.ctx.builds_on), wake=False)
+        if res.state == S.REJECTED:
+            self._tell_waiting_dependents(n, res)
         for m, r in res.cascade:
             self._after(m, r)
         self._cancel_stale_validation()
+
+    def _tell_waiting_dependents(self, n, res):
+        """Slice `n` was REJECTED. A slice that stands on it and already waits
+        in CARRY (it went there when `n` got the round that was refused, and
+        the book sends it nothing now) must still read that it waits and why:
+        a note, no wake, as for a slice that goes to CARRY at this moment."""
+        moved, todo = set(), list(res.cascade)
+        while todo:
+            m, r = todo.pop()
+            moved.add(m)
+            todo.extend(r.cascade)
+        seen, queue = set(), [n]
+        while queue:
+            for d in self.book.dependents(queue.pop()):
+                if d.number in seen:
+                    continue
+                seen.add(d.number)
+                queue.append(d.number)
+                if d.state == S.CARRY and d.number not in moved and O.waits_for_owner(self.book, d):
+                    self.olog.push(O.carry_waits_text(d.number, d.ctx.round, d.ctx.builds_on),
+                                   wake=False)
 
     def slice_error(self, n, exc):
         """A host error while the supervisor worked on slice `n`."""
@@ -1419,11 +1442,16 @@ class EpicSupervisor(sup.Supervisor):
                                            f"first, or wait for the carry. This request used no "
                                            f"round.")
             return "refused"
-        bad, parent = "", None
+        bad, parent, view = "", None, None
         try:
             parent = S.resolve_parent(self.book, n, req.base, req.builds_on, self.on_develop)
             if parent.builds_on:
+                view = self.owner_view(n, s, parent, req.base)
                 parent = self.parent_for_workspace(parent, req.base)
+                if view is not None and view.commit != parent.commit:
+                    view = self.parent_for_workspace(view, req.base)
+                else:
+                    view = None
         except S.BadRequest as exc:
             bad, parent = str(exc), None
         except ParentUnclear as exc:
@@ -1447,11 +1475,20 @@ class EpicSupervisor(sup.Supervisor):
         if s is not None and s.state == S.REJECTED and \
                 s.reason in ("public_text_refused", "guard_unavailable"):
             last = None
+        measured = view or parent       # what the workspace is measured against
+        pre = ""                        # the tree this submit would make, read before a round is taken
+        if parent is not None and not bad and parent.builds_on:
+            refused, pre = self.look_before_round(n, parent, view, req)
+            if refused:
+                self.answer(req, False, reason=refused)
+                return "refused"
         if parent is not None and last:
             # A request that brings the same tree on the same parent changes
             # nothing. It uses no round: a round in flight goes on, a pull
             # request stays as it is, a rejected round stays rejected.
-            if self.repeats(last, parent.commit, lambda t: self.same_tree(t, parent.commit)):
+            same = ((lambda t: bool(pre) and t == pre) if pre
+                    else (lambda t: self.same_tree(t, parent.commit)))
+            if self.repeats(last, parent.commit, same):
                 what = (f"Round {s.ctx.round} goes on." if s.state not in S.OWNER_TURN
                         else O.repeat_text(n, s.ctx.round, s.state, self.params["base_branch"]))
                 self.answer(req, False, round_no=s.ctx.round,
@@ -1459,7 +1496,7 @@ class EpicSupervisor(sup.Supervisor):
                                    f"snapshot. {what}")
                 return "no_change"
         # The reviewer's banned phrases: known before a round is taken.
-        found = self.banned_hits(parent.commit) if parent is not None and not bad else []
+        found = self.banned_hits(measured.commit) if parent is not None and not bad else []
         if found:
             self.run.append("note", banned_phrases=len(found), slice=n)
             self.answer(req, False, round_no=s.ctx.round if s is not None else 0,
@@ -1487,7 +1524,7 @@ class EpicSupervisor(sup.Supervisor):
             self.answer(req, False, round_no=rnd, reason=bad)
             return "bad_request"
 
-        base_tree = self.repo.tree_of(parent.commit)
+        base_tree = self.repo.tree_of(measured.commit)
         where = f"Read {O.SLICES_DIR}/{n}/rejected.md"
         try:
             snap = snapshot.snapshot(self.repo, self.run.path, self.run.workspace, base_tree,
@@ -1556,16 +1593,35 @@ class EpicSupervisor(sup.Supervisor):
             self.answer(req, False, round_no=rnd, reason="the request was withdrawn while the "
                                                          "snapshot was taken. Submit again.")
             return "withdrawn"
-        if snap.tree == base_tree or (last and self.repeats(
-                last, parent.commit, lambda t: t == snap.tree)):
+        own = None                      # the owner's own snapshot, when it is not the candidate
+        final = snap.tree
+        if view is not None:
+            # The workspace stands on an older version of the parent than the
+            # supervisor holds (the parent was carried, or has a new round the
+            # workspace never merged). Measured against that older version,
+            # the owner's own change is put on the version held now: what the
+            # parent changed since is neither undone nor taken as this slice's.
+            mine = self.repo.commit_tree(snap.tree, [view.commit], "fsm slice owner snapshot (internal)\n")
+            final, conflicted = self.merge_onto(parent.commit, mine, base=view.commit)
+            if conflicted:
+                self.write_rejected(n, "Does not merge with the held round", [
+                    O.carried_submit_conflict_text(
+                        parent.builds_on, self.book.get(parent.builds_on).ctx.round, conflicted)])
+                self.stake(n, "bad_request", quiet=True, info={"reason": "changed_during_submit"})
+                self.answer(req, False, round_no=rnd, reason=f"the workspace changed during the "
+                                                             f"submit. {where}")
+                return "rejected"
+            own = (mine, snap.tree, view.commit)
+        if snap.tree == base_tree or final == self.repo.tree_of(parent.commit) or (
+                last and self.repeats(last, parent.commit, lambda t: t == final)):
             self.stake(n, "unchanged", quiet=True)
             self.answer(req, False, round_no=rnd,
                         reason="the workspace has no change since this slice's last snapshot.")
             return "no_change"
-        commit = self.repo.commit_tree(snap.tree, [parent.commit], "fsm slice candidate (internal)\n")
+        commit = self.repo.commit_tree(final, [parent.commit], "fsm slice candidate (internal)\n")
         self.repo.update_ref(f"refs/fsm/slices/{n}/r{rnd}", commit)
-        self.book.set_candidate(n, commit, snap.tree, parent.commit,
-                                patch_id=free["patch_id"] if free else self.patch_id(parent.commit, snap.tree))
+        self.book.set_candidate(n, commit, final, parent.commit, own=own,
+                                patch_id=free["patch_id"] if free else self.patch_id(parent.commit, final))
         self.wtext(f"slice-{n}-r{rnd}-subject.txt", req.subject)
         self.wtext(f"slice-{n}-r{rnd}-claim.md", public_claim(req.claim))
         if not self.rtext(f"slice-{n}-subject.txt") or not self.heads.get(n):
@@ -1573,27 +1629,79 @@ class EpicSupervisor(sup.Supervisor):
             # request. A round refused before its publish (a marker or a
             # public-text hit in its subject) must not fix the title.
             self.wtext(f"slice-{n}-subject.txt", req.subject)
-        if parent.builds_on:
-            # A trial merge with the fetched base branch, before the validator
-            # starts (design section 4, "Early look"): a conflict in a file
-            # this slice changed would be found at SYNC, after the parent has
-            # merged.
-            dev, own = self.early_conflicts(self.book.get(n).candidates[rnd])
-            if own:
-                self.write_rejected(n, *O.sync_conflict_rejected(rnd, dev, own,
-                                                                 self.params["base_branch"]))
-                self.stake(n, "early_conflict", quiet=True,
-                           info={"develop": dev, "conflicted": own})
-                self.answer(req, False, round_no=rnd,
-                            reason=f"the round does not apply on the current "
-                                   f"{self.params['base_branch']}. {where}")
-                return "rejected"
-        self.stake(n, "ok", info={"tree": snap.tree, "files": len(snap.entries)})
+        self.stake(n, "ok", info={"tree": final, "files": len(snap.entries)})
         self.answer(req, True, round_no=rnd, files=len(snap.entries), commit=commit,
                     parent=parent.commit,
                     reason=("the slice's own diff is the same as in its last snapshot, on a "
                             "newer base: this round used no round of the budget.") if free else "")
         return "accepted"
+
+    def owner_view(self, n, s, parent, base):
+        """The version of the parent that the owner's workspace stands on, as a
+        Parent, when that is not the version the supervisor holds; else None.
+
+        A carry changes the commit that a slice's candidate stands on, and the
+        owner's workspace does not follow: it may hold the old version of the
+        parent, with this slice or the slice that builds on it on top. A
+        submit measured against the carried commit would then undo what the
+        parent changed (and take it back from the pull request). Two cases:
+
+          - a new round of a slice whose last snapshot was carried (or
+            merged onto a newer parent): the version its last submit stood on;
+          - a slice that builds on a slice whose candidate differs from the
+            owner's own snapshot: that own snapshot.
+
+        `parent` is the held version (`resolve_parent`); the caller brings
+        the result onto the workspace's base like the parent itself."""
+        m = parent.builds_on
+        ps = self.book.get(m)
+        pc = ps.candidates.get(ps.ctx.round) if ps is not None else None
+        last = (s.candidates.get(s.ctx.round)
+                if s is not None and s.state != S.STALE and s.ctx.builds_on == m else None)
+        if last and last["own_parent"] != last["snap_parent"]:
+            return S.Parent(last["own_parent"], m)
+        if pc and pc["own_commit"] != pc["snap_commit"]:
+            return S.Parent(pc["own_commit"], m)
+        return None
+
+    def look_before_round(self, n, parent, view, req):
+        """For a submit on an unmerged parent, before a round is taken:
+        (refusal, tree). `refusal` is the text for the owner, or "". `tree` is
+        the tree this submit would make as a candidate on `parent`, or "" when
+        it could not be read. Two things are looked at, and neither costs a
+        round:
+
+          - the workspace, measured against `view`, must merge onto `parent`
+            (the version the supervisor holds, see `owner_view`);
+          - the early look at the base branch (design section 4): a conflict in
+            a file this slice changed is told now, not at SYNC after the
+            validator. A conflict that only the parent has is the parent's.
+
+        Nothing is recorded: a slice that stays as it is can still be carried
+        or go on; the owner merges and submits again. Any git error: no
+        refusal (the snapshot and SYNC look again)."""
+        try:
+            ws = self.workspace_tree((view or parent).commit)
+            if not ws:
+                return "", ""
+            tree = ws
+            if view is not None:
+                mine = self.repo.commit_tree(ws, [view.commit], "fsm slice owner snapshot (internal)\n")
+                tree, conflicted = self.merge_onto(parent.commit, mine, base=view.commit)
+                if conflicted:
+                    return O.carried_submit_conflict_text(
+                        parent.builds_on, self.book.get(parent.builds_on).ctx.round, conflicted), ""
+            probe = self.repo.commit_tree(tree, [parent.commit], "fsm slice trial (internal)\n")
+            dev, own = self.early_conflicts({"parent": parent.commit, "commit": probe})
+            if own:
+                return O.early_refusal_text(dev, own, self.params["base_branch"]), tree
+            return "", tree
+        except sup.Interrupted:
+            raise
+        except (RuntimeError, gitops.GitError, subprocess.SubprocessError, OSError) as exc:
+            self.note_once(("look_before_round", type(exc).__name__),
+                           warning=f"look before a round not done: {type(exc).__name__}")
+            return "", ""
 
     def private_submit_lines(self, req, base_tree, tree):
         """The refusal lines of the public-text check of a private run for one
@@ -3616,6 +3724,10 @@ class EpicSupervisor(sup.Supervisor):
         # a restart: nothing of the earlier process is still in hand
         for n, res in self.book.reconcile():
             self._after(n, res)
+        if self.book.limited:
+            self.log(f"reconcile stopped: the parent events of slices {self.book.limited} did not "
+                     "settle. They are STALE now and the owner is told. See the note "
+                     "reconcile_limit in the run records.")
         for s in list(self.book.slices.values()):
             if s.state == S.SNAPSHOT:
                 self.stake(s.number, "bad_request", info={"reason": "interrupted"})

@@ -342,6 +342,7 @@ CARRY    ─parent has a candidate, change fits──▶ VALIDATE        (no wak
          ─change does not fit, or is there────▶ STALE           (wake; the files are named)
          ─fits, but conflicts with the base────▶ REJECTED        (wake; same text as a conflict in SYNC)
          ─parent waits for the owner───────────▶ CARRY           (waits; no record)
+         ─parent merged the version it stood on─▶ SYNC           (no wake; nothing is left to carry)
 SYNC ─nothing to do / rebased cleanly─────────▶ VALIDATE
      ─conflict────────────────────────────────▶ REJECTED        (conflict files + wake)
 PUBLISH ─ok───────────────────────────────────▶ LANDING
@@ -420,8 +421,9 @@ submit. A FAILED slice ends the whole run as FAILED.
   parent's new round as ours, the slice's snapshot as theirs, **the snapshot's
   old parent as the merge base**), commits that tree on the parent's snapshot
   and records it as the slice's candidate (`slice_candidate` with `carry: k`;
-  the `snap_` values become the carried commit, so a slice that builds on this
-  one is measured against it, as against any other snapshot). Then the slice
+  the `snap_` values become the carried commit, which is what the supervisor
+  holds, the `own_` values stay: see "The workspace of the owner" below).
+  Then the slice
   is in VALIDATE: a full validation, on the new tree and base. The pull
   request is still published only after the parent has merged, and publish
   still refuses a validated (base, tree) that is not the candidate's. When the
@@ -439,18 +441,50 @@ submit. A FAILED slice ends the whole run as FAILED.
     was carried, onto which round of which parent, that no round was used,
     that the owner's workspace does not hold this merge, and that a submit of
     the slice replaces the carried round. The owner may submit a slice in
-    CARRY (that is a new round: SNAPSHOT, no carry runs); the submit is
-    measured against the parent's current snapshot as every submit is, so
-    what the parent changed is neither undone nor the slice's own change. A
-    slice in CARRY cannot be named in `--builds-on` (the request is refused,
-    no round used): its candidate is the tree of a round that was replaced.
+    CARRY (that is a new round: SNAPSHOT, no carry runs), and a slice that
+    builds on a carried slice: both are measured as the next point says. A
+    slice in CARRY cannot be named in `--builds-on` (the request is refused
+    and uses no round): its candidate is the tree of a round that was
+    replaced.
+  - **The workspace of the owner.** A carry changes the commit that the
+    supervisor holds for a slice, not the owner's workspace. After slice 2
+    was carried onto round 2 of slice 1, the workspace may still hold round 1
+    of slice 1 with slice 2 on it. A diff measured against the carried
+    commit would undo what round 2 changed and take it as the change of the
+    next slice. So a candidate record keeps two versions: `snap_*`, which the
+    supervisor holds (a carry and SYNC replace them), and `own_*`, the
+    owner's own snapshot (`own_commit`, `own_tree`) and the parent version it
+    was measured against (`own_parent`), which they never change. A submit
+    that stands on a slice with an `own_` that differs, or that is a new round
+    of a slice whose last candidate was carried (`own_parent` differs from
+    `snap_parent`), is measured against the `own_` version: the snapshot, the
+    secret and protected-path scans, the public-text check and the "no
+    change" test all see the owner's own diff. Then the tree is merged onto
+    the version held (`git merge-tree`; base = the version measured against,
+    ours = the version held, theirs = the owner's tree) before the validator
+    starts, and that merged tree is the candidate. When the workspace already
+    holds round 2, both sides made the same change and the merge is clean;
+    when it does not, nothing is undone. A deletion that round 2 made stays
+    deleted, a hunk that it took back stays taken back. A merge with
+    conflicts is refused with the file names (at most 5 in the answer) and
+    uses no round. Slices that build on the slice measured so are measured
+    the same way, one slice at a time down the chain.
+    **One limit stays.** An owner that takes back a change of round 2 on
+    purpose, without ever having merged round 2, cannot be told from an owner
+    that never had it: the change comes back. The note to the owner says it:
+    to take it back, first merge the round.
   - **A parent that waits for the owner** (REJECTED, or STALE): the slice
     waits in CARRY, with no event for it and a note that says so. A REJECTED
     parent wakes the owner already, so the wait costs no wake. Before carry
     the slice went to STALE at that moment and the owner had to submit it
-    after the parent. The wait ends when the parent has a new candidate
-    (carry), when the parent merges an earlier round, is closed or failed
-    (STALE), or when the owner gives the slice up: a CARRY slice with no pull
+    after the parent. A slice that is already in CARRY when its parent is
+    refused gets the note at that moment (the book sends it no event; the
+    supervisor tells the slices of the chain that wait). The wait ends when the
+    parent has a new candidate (carry), when the parent merges the exact
+    version the slice stands on (SYNC: nothing is left to carry; the slice
+    goes on as a slice that waited for its parent), when the parent merges
+    another version, is closed or failed (STALE), or when the owner gives
+    the slice up: a CARRY slice with no pull
     request whose parent waits for the owner counts as given up for `done.md`
     (as a STALE one). The run does not wait for ever: `next_step` sees such a
     slice as waiting for the owner, not as in flight.
@@ -460,12 +494,16 @@ submit. A FAILED slice ends the whole run as FAILED.
     on and a step that finds the parent's snapshot already there only takes
     the transition. `reconcile()` puts a slice into CARRY when its parent is
     in CARRY or changed its round or its carries after the slice stood on it.
+    It has a limit of passes: when a record or the table would make it loop,
+    it stops, writes a `note` record (`reconcile_limit`), the supervisor logs
+    a line, and every slice that still has an event to hear goes to STALE with
+    the reason `reconcile_limit`, which wakes the owner.
   - **What this does not change.** A free round is for a slice with no
-    unmerged parent only. "No change since the last snapshot" compares a
-    submit with the snapshot of the round and with what SYNC made of it; after
-    a carry the snapshot is the carried commit, so a submit of the carried
-    tree on the new parent is refused as no change, and any other tree is a
-    new round. Reviews and the approval of Protected Paths belong to a tree or
+    unmerged parent only. "No change since the last snapshot" compares the tree
+    that a submit would make (after the merge above) with the snapshot of the
+    round and with what SYNC made of it; after a carry the snapshot is the
+    carried commit, so an unchanged workspace is refused as no change, and any
+    other tree is a new round. Reviews and the approval of Protected Paths belong to a tree or
     a hash and attach to the pull request, which a carry never touches.
 - **Early look at the base branch** **[P]**. A slice on an unmerged parent
   finds a conflict with the base branch only at SYNC, after the validator.
@@ -473,10 +511,18 @@ submit. A FAILED slice ends the whole run as FAILED.
   after a carry: the parent is merged onto the fetched tip of the base branch
   (a conflict there is the parent's matter and ends the look), then the
   slice's own change onto that result with the parent as merge base. A
-  conflict in that second merge is in a file the slice changed: the round is
-  REJECTED at once with the text of a conflict in SYNC (`rejected.md` names the
-  files; an answer to `slice-submit` says so at a submit, an event wakes the
-  owner after a carry). A clean merge, or a git error, changes nothing.
+  conflict in that second merge is in a file the slice changed.
+  - At a **submit** the look is made before a round is taken: the request is
+    refused with the files named (at most 5) and uses no round, and nothing
+    is recorded for it. The owner merges the base branch and submits again.
+    A later new round of the parent that removes the conflict does not carry
+    this slice, because there is no recorded candidate to carry: building one
+    would need a snapshot of a workspace that the owner is changing, and the
+    supervisor never reads it between submits.
+  - After a **carry** the round is REJECTED at once, with the text of a
+    conflict in SYNC (`rejected.md` names the files, an event wakes the
+    owner): the candidate exists, and it will not apply.
+  A clean merge, or a git error, changes nothing.
 - **LANDING**: after PUBLISH the supervisor reads the pull request once a
   minute, only to know when to wake the owner (`landing.py`). Signals: the
   checks of the head commit failed; a review comment with a FAIL verdict from
