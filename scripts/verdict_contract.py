@@ -1,0 +1,175 @@
+#!/usr/bin/env python3
+"""The verdict contract of a reviewer that runs beside the Claude reviewer.
+
+A "beside" reviewer is a model on another provider that reviews the same PR
+head as the Claude acceptance reviewer and is only RECORDED. Claude's verdict
+decides every merge; nothing here may ever reach GitHub, a label, a project
+field or the merge queue.
+
+The container writes two files and the host checks both with the strict rules
+below before it writes a record. A verdict is trusted only after this check:
+
+  answer.json   {"role", "head_sha", "verdict", "findings"}
+  usage.json    {"tokens_prompt", "tokens_completion", "turns", "tool_calls"}
+
+  role       the role asked for (for example "acceptance-review")
+  head_sha   40 hex characters; must be the head the host collected
+  verdict    "PASS" or "FAIL"
+  findings   a list; each item has exactly: file, line, severity, text,
+             can_hurt. `file` must be a regular file of the snapshot (the
+             source at the head), so a finding about a file that is not
+             there is no verdict. A FAIL needs at least one finding.
+
+No answer, bad JSON, an unknown key, a wrong role, a wrong head, a finding
+that names no file of the snapshot, or a time-out is NO_VERDICT with the
+reason. It is never PASS.
+
+The host adds provider, model, seconds and tokens when it writes the record.
+"""
+import json
+import os
+import re
+import sys
+
+PASS = "PASS"
+FAIL = "FAIL"
+NO_VERDICT = "NO_VERDICT"
+
+SEVERITIES = ("info", "low", "medium", "high", "critical")
+ANSWER_KEYS = {"role", "head_sha", "verdict", "findings"}
+FINDING_KEYS = {"file", "line", "severity", "text", "can_hurt"}
+USAGE_KEYS = {"tokens_prompt", "tokens_completion", "turns", "tool_calls"}
+MAX_FINDINGS = 50
+MAX_TEXT = 4000
+MAX_BYTES = 1 << 20
+
+HEAD_RE = re.compile(r"[0-9a-f]{40}")
+ROLE_RE = re.compile(r"[a-z][a-z0-9-]{0,40}")
+
+
+class Invalid(Exception):
+    """The reason is a short token, never model text."""
+
+
+def _load_object(raw, what):
+    if raw is None or len(raw) == 0:
+        raise Invalid(f"{what}_missing")
+    if len(raw) > MAX_BYTES:
+        raise Invalid(f"{what}_too_big")
+    try:
+        data = json.loads(raw.decode("utf-8") if isinstance(raw, bytes) else raw)
+    except (ValueError, UnicodeDecodeError):
+        raise Invalid(f"{what}_bad_json")
+    if not isinstance(data, dict):
+        raise Invalid(f"{what}_not_an_object")
+    return data
+
+
+def _is_int(v):
+    return isinstance(v, int) and not isinstance(v, bool)
+
+
+def snapshot_file(root, rel):
+    """True when `rel` names a regular file inside the snapshot `root`.
+
+    A symbolic link, an absolute path, `..` and a name with a NUL are never a
+    file of the snapshot."""
+    if not isinstance(rel, str) or not rel or "\x00" in rel or len(rel) > 1024:
+        return False
+    if rel.startswith("/") or "\\" in rel:
+        return False
+    parts = rel.split("/")
+    if any(p in ("", ".", "..") for p in parts):
+        return False
+    full = os.path.join(root, *parts)
+    # no link anywhere on the way
+    cur = root
+    for p in parts:
+        cur = os.path.join(cur, p)
+        if os.path.islink(cur):
+            return False
+    return os.path.isfile(full)
+
+
+def check_answer(raw, role, head_sha, snapshot_root):
+    """Return the checked answer dict, or raise Invalid(reason)."""
+    data = _load_object(raw, "answer")
+    if set(data) != ANSWER_KEYS:
+        raise Invalid("answer_keys")
+    if not isinstance(data["role"], str) or data["role"] != role:
+        raise Invalid("wrong_role")
+    if not isinstance(data["head_sha"], str) or not HEAD_RE.fullmatch(data["head_sha"]):
+        raise Invalid("head_malformed")
+    if data["head_sha"] != head_sha:
+        raise Invalid("wrong_head")
+    if data["verdict"] not in (PASS, FAIL):
+        raise Invalid("bad_verdict")
+    findings = data["findings"]
+    if not isinstance(findings, list) or len(findings) > MAX_FINDINGS:
+        raise Invalid("bad_findings")
+    for f in findings:
+        if not isinstance(f, dict) or set(f) != FINDING_KEYS:
+            raise Invalid("finding_keys")
+        if not _is_int(f["line"]) or f["line"] < 0:
+            raise Invalid("finding_line")
+        if f["severity"] not in SEVERITIES:
+            raise Invalid("finding_severity")
+        for k in ("text", "can_hurt"):
+            if not isinstance(f[k], str) or not f[k].strip() or len(f[k]) > MAX_TEXT:
+                raise Invalid(f"finding_{k}")
+        if not snapshot_file(snapshot_root, f["file"]):
+            raise Invalid("finding_file_not_in_snapshot")
+    if data["verdict"] == FAIL and not findings:
+        raise Invalid("fail_without_findings")
+    return data
+
+
+def check_usage(raw):
+    data = _load_object(raw, "usage")
+    if set(data) != USAGE_KEYS:
+        raise Invalid("usage_keys")
+    for k in USAGE_KEYS:
+        if not _is_int(data[k]) or data[k] < 0 or data[k] > 10**12:
+            raise Invalid("usage_value")
+    return data
+
+
+def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, usage=None, reason=None):
+    """The record the host writes. NO_VERDICT carries `reason` and no findings."""
+    tokens = {"prompt": 0, "completion": 0, "total": 0}
+    if usage is not None:
+        tokens = {"prompt": usage["tokens_prompt"], "completion": usage["tokens_completion"],
+                  "total": usage["tokens_prompt"] + usage["tokens_completion"]}
+    rec = {
+        "pr": pr,
+        "role": role,
+        "head_sha": head_sha,
+        "provider": provider,
+        "model": model,
+        "seconds": round(float(seconds), 1),
+        "tokens": tokens,
+    }
+    if answer is not None:
+        rec["verdict"] = answer["verdict"]
+        rec["findings"] = answer["findings"]
+        if usage is not None:
+            rec["turns"] = usage["turns"]
+            rec["tool_calls"] = usage["tool_calls"]
+    else:
+        rec["verdict"] = NO_VERDICT
+        rec["reason"] = reason or "unknown"
+        rec["findings"] = []
+    return rec
+
+
+if __name__ == "__main__":
+    # check <answer.json> <role> <head> <snapshot-root>: prints the verdict or the reason
+    if len(sys.argv) != 6 or sys.argv[1] != "check":
+        sys.exit(2)
+    try:
+        with open(sys.argv[2], "rb") as fh:
+            ans = check_answer(fh.read(), sys.argv[3], sys.argv[4], sys.argv[5])
+        print(ans["verdict"])
+    except (Invalid, OSError) as e:
+        print(f"{NO_VERDICT}:{e}")
+        sys.exit(1)

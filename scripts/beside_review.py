@@ -1,0 +1,539 @@
+#!/usr/bin/env python3
+"""A reviewer on another model provider that runs beside the Claude reviewer.
+
+  agent-dispatch.sh beside-review <PR> --role acceptance-review \\
+      --provider ollama --model <model> [--head <sha>] [--role-prompt <file>]
+
+CLAUDE'S VERDICT DECIDES. The result of this command is only RECORDED on this
+host, in a file. Nothing goes to GitHub, nothing is enqueued, no label is set,
+no project field is changed, and no merge step reads these files. A failed or
+slow run changes nothing else.
+
+What it does, in order:
+  1. refuses a private item (before it collects anything) and anything it
+     cannot decide to be public;
+  2. the HOST collects the input with its own credentials: the diff (merge
+     base to head), the PR's claim text, the acceptance criteria of its issue,
+     the state of the checks, and the whole source at the head as a snapshot
+     with no .git;
+  3. takes one of at most 3 provider slots on this host;
+  4. starts one container with no GitHub token, no lease, no Claude
+     credential and no git folder, the snapshot and the input read-only, one
+     writable folder, and network only to the provider's hosts
+     (devcontainer/scripts/verdict-entrypoint.sh);
+  5. checks the answer with the strict contract (verdict_contract.py). No
+     answer, bad JSON, a wrong head, a finding that names no file of the
+     snapshot, or a time-out is NO_VERDICT with the reason, never PASS;
+  6. writes one record file under
+     ~/.local/state/cfgms/review-verdicts/beside/<pr>/<head>/<run>.json
+     (mode 700 folders, mode 600 file; one file per run, so three runs of the
+     same head stay apart) and prints one line:
+        BESIDE_VERDICT:<pr>:<head>:<PASS|FAIL|NO_VERDICT[:reason]> <path>
+
+Exit codes: 0 a record was written (whatever the verdict), 2 bad usage,
+3 refused (BESIDE_REFUSED:<pr>:<reason>, nothing collected, nothing written).
+"""
+import argparse
+import datetime
+import fcntl
+import json
+import os
+import pwd
+import re
+import secrets
+import shutil
+import stat
+import subprocess
+import sys
+import tarfile
+import time
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+sys.path.insert(0, HERE)
+import verdict_contract as vc  # noqa: E402
+
+REPO = "cfg-is/cfgms"
+ROLE_AGENTS = {"acceptance-review": "acceptance-reviewer"}
+PROVIDERS = ("ollama",)
+PR_RE = re.compile(r"[1-9][0-9]{0,8}")
+MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}")
+PRIVATE_RANGE = (900000000, 999999998)
+MAX_DIFF = 8 << 20
+MAX_TEXT = 100000
+MAX_UNPACKED = 1500 << 20
+MAX_FILES = 300000
+MAX_ANSWER_BYTES = 1 << 20
+SLOTS = 3
+CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([1-9][0-9]{0,8})\b", re.IGNORECASE)
+TITLE_ISSUE_RE = re.compile(r"\(Issue #([1-9][0-9]{0,8})\)")
+
+
+class Refused(Exception):
+    """The item is private, or could not be shown to be public."""
+
+
+class NoVerdict(Exception):
+    """A run that ends without a checked answer; the reason is a short token."""
+
+
+def state_dir():
+    base = os.environ.get("CFGMS_BESIDE_STATE_DIR")
+    if base:
+        return base
+    xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(os.path.expanduser("~"), ".local", "state")
+    return os.path.join(xdg, "cfgms", "review-verdicts", "beside")
+
+
+def private_dir(path):
+    os.makedirs(path, mode=0o700, exist_ok=True)
+    os.chmod(path, 0o700)
+
+
+# --------------------------------------------------------------------------
+# gh, with the host's own credentials. Nothing is ever posted: GET only.
+# --------------------------------------------------------------------------
+def gh_get(endpoint, accept=None, out_file=None, timeout=300):
+    cmd = ["gh", "api"]
+    if accept:
+        cmd += ["-H", f"Accept: {accept}"]
+    cmd.append(endpoint)
+    try:
+        if out_file:
+            with open(out_file, "wb") as fh:
+                p = subprocess.run(cmd, stdout=fh, stderr=subprocess.DEVNULL, timeout=timeout)
+            return b"" if p.returncode == 0 else None
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=timeout)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return p.stdout if p.returncode == 0 else None
+
+
+def gh_json(endpoint):
+    raw = gh_get(endpoint)
+    if raw is None:
+        return None
+    try:
+        return json.loads(raw.decode("utf-8"))
+    except ValueError:
+        return None
+
+
+# --------------------------------------------------------------------------
+# Private items
+# --------------------------------------------------------------------------
+def has_private_marker(text):
+    """Uses lib/private-marker.py, the one place that holds the marker pattern.
+    Returns True/False, or None when it cannot be told (callers refuse)."""
+    tool = os.path.join(HERE, "lib", "private-marker.py")
+    try:
+        p = subprocess.run([sys.executable, "-I", tool, "check", "-"], input=text.encode("utf-8", "replace"),
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=30)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode == 0:
+        return False
+    if p.returncode == 3:
+        return True
+    return None
+
+
+def keyed_in_space(branch):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("keyed_branch", os.path.join(HERE, "keyed_branch.py"))
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod.in_space(branch)
+
+
+def linked_issues(pull):
+    nums = []
+    for m in CLOSING_RE.finditer(pull.get("body") or ""):
+        nums.append(int(m.group(1)))
+    for m in TITLE_ISSUE_RE.finditer(pull.get("title") or ""):
+        nums.append(int(m.group(1)))
+    out = []
+    for n in nums:
+        if n not in out:
+            out.append(n)
+    return out[:5]
+
+
+def decide_public(pr):
+    """Return (pull, [(issue_number, issue_dict)]) for a public item.
+
+    Raises Refused(reason) for a private item or one that cannot be decided.
+    Only the pull request and its linked issues are read here; no diff, no
+    snapshot, no other input is collected before this returns."""
+    n = int(pr)
+    if PRIVATE_RANGE[0] <= n <= PRIVATE_RANGE[1]:
+        raise Refused("private_range")
+    pull = gh_json(f"repos/{REPO}/pulls/{n}")
+    if not isinstance(pull, dict) or not isinstance(pull.get("head"), dict) or not isinstance(pull.get("base"), dict):
+        raise Refused("private_check_undecidable")
+    branch = pull["head"].get("ref")
+    if not isinstance(branch, str) or not branch:
+        raise Refused("private_check_undecidable")
+    if keyed_in_space(branch):
+        raise Refused("private_branch")
+    texts = [str(pull.get("title") or ""), str(pull.get("body") or "")]
+    issues = []
+    for num in linked_issues(pull):
+        issue = gh_json(f"repos/{REPO}/issues/{num}")
+        if not isinstance(issue, dict):
+            raise Refused("private_check_undecidable")
+        issues.append((num, issue))
+        texts += [str(issue.get("title") or ""), str(issue.get("body") or "")]
+    for t in texts:
+        marked = has_private_marker(t)
+        if marked is None:
+            raise Refused("private_check_undecidable")
+        if marked:
+            raise Refused("private_marker")
+    return pull, issues
+
+
+# --------------------------------------------------------------------------
+# Collecting the input (host side, before the container exists)
+# --------------------------------------------------------------------------
+def unpack_snapshot(tar_path, dest):
+    """Unpack the GitHub tarball without its top folder: regular files and
+    folders only, no link, no device, no path outside `dest`."""
+    total = count = 0
+    with tarfile.open(tar_path, "r:*") as tf:
+        for m in tf:
+            parts = [p for p in m.name.split("/") if p not in ("", ".")]
+            if len(parts) < 2 and not m.isdir():
+                continue
+            rel = parts[1:]
+            if not rel or ".." in parts or m.name.startswith("/"):
+                continue
+            if not (m.isfile() or m.isdir()):
+                continue
+            if any(p == ".git" for p in rel):
+                continue
+            target = os.path.join(dest, *rel)
+            if m.isdir():
+                os.makedirs(target, mode=0o755, exist_ok=True)
+                continue
+            total += m.size
+            count += 1
+            if total > MAX_UNPACKED or count > MAX_FILES:
+                raise NoVerdict("snapshot_too_big")
+            os.makedirs(os.path.dirname(target), mode=0o755, exist_ok=True)
+            src = tf.extractfile(m)
+            if src is None:
+                continue
+            with open(target, "wb") as out:
+                shutil.copyfileobj(src, out)
+            os.chmod(target, 0o644)
+    if count == 0:
+        raise NoVerdict("snapshot_empty")
+
+
+def strip_frontmatter(text):
+    if text.startswith("---\n"):
+        end = text.find("\n---\n", 4)
+        if end != -1:
+            return text[end + 5:]
+    return text
+
+
+def collect(pull, issues, head, role, role_prompt, work):
+    """Write everything the container may read. Returns (snapshot_dir, input_dir).
+    Raises NoVerdict(reason) when a part cannot be collected."""
+    inp = os.path.join(work, "input")
+    snap = os.path.join(work, "snapshot")
+    out = os.path.join(work, "out")
+    for d in (work, inp, snap, out):
+        os.makedirs(d, mode=0o755, exist_ok=True)
+    os.chmod(work, 0o755)  # the container user is the host user (keep-id); the folder is under a 700 parent
+
+    base = pull["base"].get("sha")
+    if not isinstance(base, str) or not vc.HEAD_RE.fullmatch(base):
+        raise NoVerdict("input_base_unknown")
+    mb = gh_get(f"repos/{REPO}/compare/{base}...{head}?per_page=1")
+    try:
+        merge_base = json.loads((mb or b"").decode("utf-8"))["merge_base_commit"]["sha"]
+    except (ValueError, KeyError, TypeError):
+        merge_base = None
+    if not isinstance(merge_base, str) or not vc.HEAD_RE.fullmatch(merge_base):
+        raise NoVerdict("input_merge_base_unavailable")
+    diff = gh_get(f"repos/{REPO}/compare/{merge_base}...{head}", accept="application/vnd.github.v3.diff")
+    if not diff:
+        raise NoVerdict("input_diff_unavailable")
+    if len(diff) > MAX_DIFF:
+        diff = diff[:MAX_DIFF] + b"\n... (diff cut)\n"
+    with open(os.path.join(inp, "pr.diff"), "wb") as fh:
+        fh.write(diff)
+
+    claim = f"# {pull.get('title') or ''}\n\n{pull.get('body') or ''}\n"
+    with open(os.path.join(inp, "claim.md"), "w", encoding="utf-8") as fh:
+        fh.write(claim[:MAX_TEXT])
+
+    if issues:
+        crit = "\n\n".join(f"# Issue #{n}: {i.get('title') or ''}\n\n{i.get('body') or ''}" for n, i in issues)
+    else:
+        crit = "(the PR has no linked issue)"
+    with open(os.path.join(inp, "criteria.md"), "w", encoding="utf-8") as fh:
+        fh.write(crit[:MAX_TEXT])
+
+    cr = gh_json(f"repos/{REPO}/commits/{head}/check-runs?per_page=100")
+    if not isinstance(cr, dict) or not isinstance(cr.get("check_runs"), list):
+        raise NoVerdict("input_checks_unavailable")
+    checks = [{"name": str(c.get("name")), "status": c.get("status"), "conclusion": c.get("conclusion")}
+              for c in cr["check_runs"] if isinstance(c, dict)]
+    with open(os.path.join(inp, "checks.json"), "w", encoding="utf-8") as fh:
+        json.dump({"head_sha": head, "checks": checks}, fh)
+
+    try:
+        with open(role_prompt, encoding="utf-8") as fh:
+            role_text = strip_frontmatter(fh.read())
+    except OSError:
+        raise NoVerdict("input_role_prompt_unreadable")
+    with open(os.path.join(inp, "role.md"), "w", encoding="utf-8") as fh:
+        fh.write(role_text)
+
+    tar_path = os.path.join(work, "snapshot.tar.gz")
+    if gh_get(f"repos/{REPO}/tarball/{head}", out_file=tar_path, timeout=900) is None:
+        raise NoVerdict("input_snapshot_unavailable")
+    try:
+        unpack_snapshot(tar_path, snap)
+    except (tarfile.TarError, OSError, EOFError):
+        raise NoVerdict("input_snapshot_bad")
+    finally:
+        try:
+            os.unlink(tar_path)
+        except OSError:
+            pass
+    return snap, inp, out
+
+
+# --------------------------------------------------------------------------
+# At most N provider requests at one time on this host
+# --------------------------------------------------------------------------
+def acquire_slot(base, provider):
+    n = int(os.environ.get("CFGMS_BESIDE_SLOTS", str(SLOTS)))
+    wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
+    slots = os.path.join(base, ".slots")
+    private_dir(slots)
+    deadline = time.monotonic() + wait
+    while True:
+        for i in range(n):
+            fd = os.open(os.path.join(slots, f"{provider}.{i}"), os.O_RDWR | os.O_CREAT, 0o600)
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return fd
+            except OSError:
+                os.close(fd)
+        if time.monotonic() > deadline:
+            raise NoVerdict("no_slot")
+        time.sleep(2)
+
+
+# --------------------------------------------------------------------------
+# The provider's credential and the container
+# --------------------------------------------------------------------------
+def ollama_key_dir():
+    override = os.environ.get("CFGMS_BESIDE_OLLAMA_KEY_DIR")
+    if override:
+        return override
+    try:
+        p = subprocess.run(["systemctl", "show", "-p", "LoadState", "--value", "ollama.service"],
+                           stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, text=True)
+        if p.stdout.strip() == "loaded":
+            u = subprocess.run(["systemctl", "show", "-p", "User", "--value", "ollama.service"],
+                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, timeout=15, text=True)
+            user = u.stdout.strip() or "root"
+            return os.path.join(pwd.getpwnam(user).pw_dir, ".ollama")
+    except (OSError, subprocess.TimeoutExpired, KeyError):
+        pass
+    return os.path.join(os.path.expanduser("~"), ".ollama")
+
+
+def provider_mounts(provider, tooling):
+    """(extra podman args, error-token). The provider's credential and hosts."""
+    if provider != "ollama":
+        return None, "provider_unsupported"
+    kd = ollama_key_dir()
+    priv, pub = os.path.join(kd, "id_ed25519"), os.path.join(kd, "id_ed25519.pub")
+    if not (os.path.isfile(priv) and os.path.isfile(pub)):
+        return None, "credential_unavailable"
+    try:
+        st = os.stat(priv)
+    except OSError:
+        return None, "credential_unavailable"
+    if not (st.st_mode & stat.S_IRGRP):
+        return None, "credential_unreadable"
+    args = ["--group-add", str(st.st_gid),
+            "-v", f"{priv}:/home/agent/.ollama/id_ed25519:ro",
+            "-v", f"{pub}:/home/agent/.ollama/id_ed25519.pub:ro",
+            "-v", f"{tooling}/devcontainer/dnsmasq-allowlist.d/ollama.conf:/etc/cfgms-egress/verdict.d/ollama.conf:ro"]
+    return args, None
+
+
+def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout):
+    prov_args, err = provider_mounts(provider, tooling)
+    if err:
+        raise NoVerdict(err)
+    podman = os.environ.get("CFGMS_BESIDE_PODMAN", "podman")
+    image = os.environ.get("CFGMS_BESIDE_IMAGE", "cfg-agent:latest")
+    name = f"cfg-beside-{pr}-{head[:8]}-{secrets.token_hex(3)}"
+    dev = os.path.join(tooling, "devcontainer")
+    # No GitHub token, no lease key, no Claude credential, no .git: none of
+    # them is passed, and the environment of this process is not forwarded.
+    cmd = [podman, "run", "--rm", "--init", "--user", "0", "--userns=keep-id:uid=1000,gid=1000",
+           "--name", name, "--label", "cfg-agent=true", "--label", "mode=beside-review",
+           "--label", f"pr={pr}", "--cap-add", "NET_ADMIN",
+           "--memory=2g", "--cpus=2", "--pids-limit=512",
+           "-v", f"{snap}:/snapshot:ro", "-v", f"{inp}:/review-input:ro", "-v", f"{out}:/verdict-out",
+           "-v", f"{dev}/scripts/verdict-entrypoint.sh:/usr/local/bin/verdict-entrypoint.sh:ro",
+           "-v", f"{dev}/scripts/verdict_agent.py:/opt/verdict/verdict_agent.py:ro",
+           "-v", f"{HERE}/verdict_contract.py:/opt/verdict/verdict_contract.py:ro",
+           "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
+    cmd += prov_args
+    cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",
+            "-e", f"CFGMS_VERDICT_ROLE={role}", "-e", f"CFGMS_VERDICT_HEAD={head}",
+            "-e", f"CFGMS_VERDICT_TIMEOUT_SECONDS={max(30, int(timeout) - 60)}",
+            "--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
+    env = {k: os.environ[k] for k in ("PATH", "HOME", "XDG_RUNTIME_DIR", "USER", "LANG") if k in os.environ}
+    try:
+        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        # only the container this run named
+        subprocess.run([podman, "rm", "-f", name], env=env, stdout=subprocess.DEVNULL,
+                       stderr=subprocess.DEVNULL, timeout=60, check=False)
+        raise NoVerdict("timeout")
+    except OSError:
+        raise NoVerdict("container_start_failed")
+    return p.returncode
+
+
+def read_small(path):
+    """The bytes of a regular file the container wrote, or None. Never a link."""
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+    except OSError:
+        return None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_ANSWER_BYTES:
+            return None
+        return os.read(fd, MAX_ANSWER_BYTES + 1)
+    finally:
+        os.close(fd)
+
+
+def judge(out_dir, role, head, snap, exit_code):
+    """(answer, usage) or raise NoVerdict(reason)."""
+    err = read_small(os.path.join(out_dir, "error.txt"))
+    raw = read_small(os.path.join(out_dir, "answer.json"))
+    usage_raw = read_small(os.path.join(out_dir, "usage.json"))
+    if raw is None:
+        token = (err or b"").decode("ascii", "replace").strip()
+        if re.fullmatch(r"[a-z0-9_]{1,40}", token):
+            raise NoVerdict(token)
+        raise NoVerdict("answer_missing" if exit_code == 0 else f"container_exit_{exit_code}")
+    try:
+        answer = vc.check_answer(raw, role, head, snap)
+        usage = vc.check_usage(usage_raw) if usage_raw is not None else None
+        if usage is None:
+            raise vc.Invalid("usage_missing")
+    except vc.Invalid as e:
+        raise NoVerdict(str(e))
+    return answer, usage
+
+
+def write_record(base, pr, head, record):
+    run_id = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ") + f"-{os.getpid()}-{secrets.token_hex(4)}"
+    d = os.path.join(base, str(pr), head)
+    private_dir(base)
+    private_dir(os.path.join(base, str(pr)))
+    private_dir(d)
+    path = os.path.join(d, f"{run_id}.json")
+    tmp = os.path.join(d, f".{run_id}.tmp")
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as fh:
+        json.dump(record, fh, indent=2)
+        fh.write("\n")
+    os.replace(tmp, path)
+    return path
+
+
+def default_role_prompt(role):
+    root = os.environ.get("CFGMS_BESIDE_ROLE_PROMPT_DIR")
+    if not root:
+        root = os.path.join(os.environ.get("CFGMS_REPO_ROOT", os.path.join(HERE, "..", "..", "..")), ".claude", "agents")
+    return os.path.join(root, ROLE_AGENTS[role] + ".md")
+
+
+def main(argv):
+    ap = argparse.ArgumentParser(prog="beside-review", add_help=True)
+    ap.add_argument("pr")
+    ap.add_argument("--role", required=True, choices=sorted(ROLE_AGENTS))
+    ap.add_argument("--provider", required=True, choices=PROVIDERS)
+    ap.add_argument("--model", required=True)
+    ap.add_argument("--head")
+    ap.add_argument("--role-prompt")
+    try:
+        a = ap.parse_args(argv)
+    except SystemExit:
+        return 2
+    if not PR_RE.fullmatch(a.pr or "") or not MODEL_RE.fullmatch(a.model):
+        print("usage: beside-review <PR> --role acceptance-review --provider ollama --model <model> [--head <sha>]", file=sys.stderr)
+        return 2
+    if a.head is not None and not vc.HEAD_RE.fullmatch(a.head):
+        print("--head must be 40 lowercase hex characters", file=sys.stderr)
+        return 2
+    pr = int(a.pr)
+    base = state_dir()
+    tooling = os.environ.get("CFGMS_BESIDE_TOOLING_DIR") or os.path.realpath(os.path.join(HERE, ".."))
+    started = time.monotonic()
+    head = a.head or ""
+    work = None
+    slot = None
+    try:
+        # 1. private items: before any input is collected
+        try:
+            pull, issues = decide_public(pr)
+        except Refused as r:
+            print(f"BESIDE_REFUSED:{pr}:{r}")
+            return 3
+        api_head = pull["head"].get("sha")
+        head = a.head or (api_head if isinstance(api_head, str) else "")
+        if not vc.HEAD_RE.fullmatch(head):
+            raise NoVerdict("head_unknown")
+        private_dir(base)
+        work = os.path.join(base, ".work", f"{pr}-{head[:8]}-{secrets.token_hex(4)}")
+        private_dir(os.path.join(base, ".work"))
+        role_prompt = a.role_prompt or default_role_prompt(a.role)
+        # 2. collect on the host
+        snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work)
+        # 3. a slot, 4. the container
+        slot = acquire_slot(base, a.provider)
+        timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
+        code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout)
+        # 5. the strict check
+        answer, usage = judge(out, a.role, head, snap, code)
+        record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
+                                 seconds=time.monotonic() - started, answer=answer, usage=usage)
+    except NoVerdict as nv:
+        if not vc.HEAD_RE.fullmatch(head):
+            print(f"BESIDE_REFUSED:{pr}:{nv}")
+            return 3
+        record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
+                                 seconds=time.monotonic() - started, reason=str(nv))
+    finally:
+        if slot is not None:
+            os.close(slot)
+        if work and os.path.isdir(work):
+            shutil.rmtree(work, ignore_errors=True)
+    # 6. the record
+    path = write_record(base, pr, head, record)
+    tail = record["verdict"] + (f":{record['reason']}" if record["verdict"] == vc.NO_VERDICT else "")
+    print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
