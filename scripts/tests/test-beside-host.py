@@ -74,8 +74,9 @@ class HostBase(unittest.TestCase):
         self.login_path = os.path.join(self.agy_home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
         self.write_agy_login(50)
         self.trace = os.path.join(self.tmp, "proxy-trace")
-        self.h.env.update({"CFGMS_BESIDE_AGY_HOME": self.agy_home, "CFGMS_BESIDE_AGY_BIN": os.path.join(self.stand, "agy"),
-                           "CFGMS_BESIDE_TIMEOUT_SECONDS": "1500", "CFGMS_BESIDE_PROXY_TRACE": self.trace})
+        self.h.env.update({"WRAP_AGY_HOME": self.agy_home, "WRAP_AGY_BIN": os.path.join(self.stand, "agy"),
+                           "CFGMS_BESIDE_TIMEOUT_SECONDS": "1500", "WRAP_PROXY_TRACE": self.trace,
+                           "WRAP_USAGE_DIR": os.path.join(self.tmp, "usage")})
 
     def tearDown(self):
         self.h.tearDown()
@@ -92,7 +93,7 @@ class HostBase(unittest.TestCase):
             fh.write("scope-marker-17b\n")
 
     def run_cmd(self, provider, model="m", pr="123", extra=(), env=None, timeout=60):
-        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), pr, "--role", "acceptance-review",
+        argv = [sys.executable, "-I", tb.WRAPPER, pr, "--role", "acceptance-review",
                 "--provider", provider, "--model", model, "--role-prompt", os.path.join(self.tmp, "role.md")] + list(extra)
         return subprocess.run(argv, env={**self.h.env, **(env or {})}, capture_output=True, text=True, timeout=timeout)
 
@@ -175,7 +176,8 @@ class HostAgy(HostBase):
         self.record(self.run_cmd("agy"))
         for p, v in before.items():
             self.assertEqual((open(p, "rb").read(), os.stat(p).st_mtime_ns), v, p)
-        self.assertEqual(self.host_agy_calls(), [])
+        # the calls are the quota question before the start and again with the slot (`agy usage`, no model call)
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])
         names = sorted(os.listdir(os.path.dirname(self.login_path)))
         self.assertEqual(names, ["antigravity-oauth-token-unified"])
 
@@ -190,7 +192,7 @@ class HostAgy(HostBase):
 
     def test_sigterm_sigint_sighup_remove_the_work_and_stop_the_proxy(self):
         self.h.scenario("hang")
-        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
+        argv = [sys.executable, "-I", tb.WRAPPER, "123", "--role", "acceptance-review",
                 "--provider", "agy", "--model", "m", "--role-prompt", os.path.join(self.tmp, "role.md")]
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             if os.path.exists(os.path.join(self.fx, "podman.log")):
@@ -238,14 +240,16 @@ class HostAgy(HostBase):
     # the host login
     def test_a_login_that_gives_a_token_is_used_without_asking_agy_anything(self):
         self.record(self.run_cmd("agy"))
-        self.assertEqual(self.host_agy_calls(), [])
+        # the calls are the two quota questions; nothing renews the login
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])
+        self.assertEqual(open(self.login_path).read().count(ACCESS), 1)
 
     def test_an_expired_login_is_renewed_by_agys_own_usage_call_and_nothing_else(self):
         self.write_agy_login(-5)
         with open(os.path.join(self.stand, "agy-refreshes"), "w"):
             pass
         self.record(self.run_cmd("agy"))
-        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"]])
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])   # the quota question twice; the first one renewed the login, so no third call
         self.assertEqual(len(self.runs()), 1)
 
     def test_a_login_that_cannot_be_renewed_ends_without_a_verdict_and_starts_no_container(self):
@@ -265,7 +269,7 @@ class HostAgy(HostBase):
         m, rec = self.record(self.run_cmd("agy"))
         self.assertEqual(rec["reason"], "credential_unavailable")
         self.write_agy_login(50)
-        m, rec = self.record(self.run_cmd("agy", env={"CFGMS_BESIDE_AGY_BIN": os.path.join(self.tmp, "nope")}))
+        m, rec = self.record(self.run_cmd("agy", env={"WRAP_AGY_BIN": os.path.join(self.tmp, "nope")}))
         self.assertEqual(rec["reason"], "cli_unavailable")
         self.assertEqual(self.runs(), [])
         self.assertEqual(self.proxy_starts(), 0)
@@ -339,8 +343,9 @@ class HostAgy(HostBase):
                 br.acquire_slot(self.state, "agy")
             self.assertEqual(str(cm.exception), "no_slot")
             os.close(br.acquire_slot(self.state, "ollama"))  # its own slots
-            os.environ["CFGMS_BESIDE_SLOTS_AGY"] = "2"
-            os.close(br.acquire_slot(self.state, "agy"))
+            os.environ["CFGMS_BESIDE_SLOTS_AGY"] = "2"   # a variable may lower the slots, never raise them
+            with self.assertRaises(br.NoVerdict):
+                br.acquire_slot(self.state, "agy")
         finally:
             os.environ.pop("CFGMS_BESIDE_SLOT_WAIT_SECONDS", None)
             os.environ.pop("CFGMS_BESIDE_SLOTS_AGY", None)

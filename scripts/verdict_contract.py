@@ -11,8 +11,10 @@ below before it writes a record. A verdict is trusted only after this check:
 
   answer.json   {"role", "head_sha", "verdict", "findings"}
   usage.json    {"tokens_prompt", "tokens_completion", "turns", "tool_calls",
-                 "files_read", "read_outside_diff"}   (the last three may be
-                 null: the command did not report them)
+                 "files_read", "read_outside_diff", "changed_code_files",
+                 "changed_code_read", "claimed_not_seen", "dropped_results",
+                 "coverage"}   (tool_calls, files_read and read_outside_diff may
+                 be null: a command-line provider does not report them)
 
   role       the role asked for (for example "acceptance-review")
   head_sha   40 hex characters; must be the head the host collected
@@ -43,8 +45,11 @@ NO_VERDICT = "NO_VERDICT"
 SEVERITIES = ("info", "low", "medium", "high", "critical")
 ANSWER_KEYS = {"role", "head_sha", "verdict", "findings"}
 FINDING_KEYS = {"file", "line", "severity", "text", "can_hurt"}
-USAGE_INT_KEYS = ("tokens_prompt", "tokens_completion", "turns", "tool_calls", "files_read")
-USAGE_KEYS = set(USAGE_INT_KEYS) | {"read_outside_diff"}
+USAGE_INT_KEYS = ("tokens_prompt", "tokens_completion", "turns", "tool_calls", "files_read",
+                  "changed_code_files", "changed_code_read", "claimed_not_seen", "dropped_results")
+USAGE_KEYS = set(USAGE_INT_KEYS) | {"read_outside_diff", "coverage"}
+COVERAGE_KEYS = ("files_read", "files_not_read", "callers_checked", "criteria_checked")
+SHALLOW_BELOW = 0.8  # fewer than this share of the changed code files read: the run is shallow
 YES_RE = re.compile(r"\s*yes\b", re.IGNORECASE)
 MAX_FINDINGS = 50
 MAX_TEXT = 4000
@@ -139,7 +144,7 @@ def check_usage(raw):
     if set(data) != USAGE_KEYS:
         raise Invalid("usage_keys")
     # a command that does not report these (agy, Codex) writes null: "not reported"
-    NULLABLE = ("tool_calls", "files_read")
+    NULLABLE = ("tool_calls", "files_read", "changed_code_read")
     for k in USAGE_INT_KEYS:
         if data[k] is None and k in NULLABLE:
             continue
@@ -147,8 +152,27 @@ def check_usage(raw):
             raise Invalid("usage_value")
     if data["read_outside_diff"] is not None and not isinstance(data["read_outside_diff"], bool):
         raise Invalid("usage_value")
+    cov = data["coverage"]
+    if cov is not None:
+        if not isinstance(cov, dict) or set(cov) != set(COVERAGE_KEYS):
+            raise Invalid("usage_value")
+        for k in COVERAGE_KEYS:
+            v = cov[k]
+            if not isinstance(v, list) or len(v) > 200 or not all(isinstance(x, str) and len(x) <= 300 for x in v):
+                raise Invalid("usage_value")
+    if data["changed_code_read"] is not None and data["changed_code_read"] > data["changed_code_files"]:
+        raise Invalid("usage_value")
     return data
 
+
+def is_shallow(info):
+    """True when the run read fewer than SHALLOW_BELOW of the changed code files.
+    The host works this out from the counts the loop saw; the model's own
+    coverage claim is never used for it. A change with no code file is not shallow."""
+    changed = info["changed_code_files"]
+    if info["changed_code_read"] is None:
+        return None   # a command that does not report its reads: neither shallow nor deep
+    return changed > 0 and info["changed_code_read"] < SHALLOW_BELOW * changed
 
 def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, usage=None, reason=None,
                  head_checked=None, read_info=None):
@@ -172,11 +196,19 @@ def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, u
     if info is not None:
         rec["files_read"] = info["files_read"]
         rec["read_outside_diff"] = info["read_outside_diff"]
+        rec["changed_code_files"] = info["changed_code_files"]
+        rec["changed_code_read"] = info["changed_code_read"]
+        rec["shallow"] = is_shallow(info)
+        rec["claimed_not_seen"] = info["claimed_not_seen"]
+        rec["dropped_results"] = info["dropped_results"]
+        rec["coverage"] = info["coverage"]
         if info["files_read"] is None:
             rec["reads"] = "not reported"
     if answer is not None:
         rec["verdict"] = answer["verdict"]
         rec["findings"] = answer["findings"]
+        if answer["verdict"] == PASS and info is not None and is_shallow(info):
+            rec["pass_shallow"] = True  # a PASS from a run that read too little: weigh it as such
         if usage is not None:
             rec["turns"] = usage["turns"]
             rec["tool_calls"] = usage["tool_calls"]

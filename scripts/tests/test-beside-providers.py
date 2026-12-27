@@ -223,7 +223,7 @@ class Cli(unittest.TestCase):
         # the work folder with the schema file is removed when the run ends
         self.assertFalse(os.path.exists(argv[argv.index("--json-schema") + 1]))
         # the schema the command is given has the contract's shape
-        self.assertEqual(set(vcli.ANSWER_SCHEMA["properties"]), {"verdict", "findings"})
+        self.assertEqual(set(vcli.ANSWER_SCHEMA["properties"]), {"verdict", "findings", "coverage"})
         self.assertEqual(set(vcli.FINDING_SCHEMA["required"]), vc.FINDING_KEYS)
 
     def test_the_command_trusts_the_ca_of_this_run_and_nothing_else_is_set(self):
@@ -302,11 +302,17 @@ class Cli(unittest.TestCase):
 
     def test_a_long_diff_is_cut_so_the_prompt_fits(self):
         with open(os.path.join(self.inp, "pr.diff"), "w") as fh:
-            fh.write("+" + "x" * 300000)
+            fh.write("diff --git a/pkg/small.go b/pkg/small.go\n--- a/pkg/small.go\n+++ b/pkg/small.go\n@@ -1 +1 @@\n+small\n"
+                     "diff --git a/pkg/big.go b/pkg/big.go\n--- a/pkg/big.go\n+++ b/pkg/big.go\n@@ -1 +1 @@\n+" + "x" * 300000 + "\n")
         self.assertEqual(self.run_as("agy"), 0)
         prompt = self.calls("agy")[0]["argv"][1]
         self.assertLess(len(prompt.encode()), vcli.MAX_PROMPT_BYTES)
-        self.assertIn("diff cut; read /review-input/pr.diff", prompt)
+        # the files whose whole diff fits are in the prompt; the rest is named, and read in the file (no read_diff for agy)
+        self.assertIn("THE DIFF IS NOT ALL IN THIS PROMPT", prompt)
+        self.assertIn("  - pkg/big.go", prompt)
+        self.assertIn("+small", prompt)
+        self.assertIn("/review-input/pr.diff", prompt)
+        self.assertNotIn("read_diff", prompt)
 
     # -- Codex
     def test_codex_command_is_read_only_and_ignores_the_users_own_config(self):
@@ -349,6 +355,8 @@ class Cli(unittest.TestCase):
 
     def test_the_loop_provider_is_unchanged_and_an_unknown_one_is_no_answer(self):
         self.assertEqual(vcli.CLI_PROVIDERS, ("agy", "codex"))
+        os.environ["CFGMS_VERDICT_BUDGET_REQUESTS"] = "70"
+        os.environ["CFGMS_VERDICT_BUDGET_PROMPT_TOKENS"] = "3000000"
         self.assertEqual(self.run_as("other"), 1)
         self.assertEqual(self.error(), "provider_unsupported")
         self.assertEqual(self.calls("agy") + self.calls("codex"), [])
@@ -416,9 +424,11 @@ with open(os.path.join(fx, "inspect.json"), "w") as fh:
 finding = {"file": "pkg/a.go", "line": 3, "severity": "high", "text": "t", "can_hurt": "h"}
 good = {"role": "acceptance-review", "head_sha": head, "verdict": "FAIL", "findings": [finding]}
 if env["CFGMS_VERDICT_PROVIDER"] == "agy":
-    usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": None, "files_read": None, "read_outside_diff": None}
+    usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": None, "files_read": None, "read_outside_diff": None,
+             "changed_code_files": 0, "changed_code_read": None, "claimed_not_seen": 0, "dropped_results": 0, "coverage": None}
 else:
-    usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 3, "files_read": 6, "read_outside_diff": True}
+    usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 3, "files_read": 6, "read_outside_diff": True,
+             "changed_code_files": 0, "changed_code_read": 0, "claimed_not_seen": 0, "dropped_results": 0, "coverage": None}
 if mode == "good": put("answer.json", good); put("usage.json", usage)
 elif mode == "leak":
     secret = open(os.path.join(fx, "leak-value")).read()
@@ -437,6 +447,17 @@ import datetime, json, os, sys
 d = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(d, "hostagy.log"), "a") as fh:
     fh.write(json.dumps({"argv": sys.argv[1:], "env": sorted(os.environ)}) + "\n")
+if sys.argv[1:2] == ["usage"]:
+    # what `agy usage` prints: group, limit name, percent left, reset time, tab-separated. A test can put its own text in usage.txt
+    custom = os.path.join(d, "usage.txt")
+    sys.stdout.write(open(custom).read() if os.path.exists(custom) else
+                     "Gemini Models\tWeekly Limit Remaining\t96%%\t2026-12-30T17:21:18Z\n"
+                     "Gemini Models\tFive Hour Limit Remaining\t85%%\t2026-12-27T18:12:26Z\n"
+                     "Claude and GPT models\tWeekly Limit Remaining\t100%%\t\n"
+                     "Claude and GPT models\tFive Hour Limit Remaining\t100%%\t\n")
+    sys.stdout.flush()
+    if os.path.exists(os.path.join(d, "usage.rc")):   # the text is printed, then the command fails
+        sys.exit(int(open(os.path.join(d, "usage.rc")).read()))
 if sys.argv[1:2] == ["usage"] and os.path.exists(os.path.join(d, "agy-refreshes")):
     p = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
     data = json.load(open(p))
@@ -465,7 +486,8 @@ def procs_mentioning(text):
 
 class ContractNulls(unittest.TestCase):
     def test_null_is_allowed_only_where_a_command_may_not_report(self):
-        base = {"tokens_prompt": 1, "tokens_completion": 1, "turns": 1, "tool_calls": None, "files_read": None, "read_outside_diff": None}
+        base = {"tokens_prompt": 1, "tokens_completion": 1, "turns": 1, "tool_calls": None, "files_read": None, "read_outside_diff": None,
+             "changed_code_files": 0, "changed_code_read": None, "claimed_not_seen": 0, "dropped_results": 0, "coverage": None}
         self.assertEqual(vc.check_usage(json.dumps(base).encode())["files_read"], None)
         for key in ("tokens_prompt", "tokens_completion", "turns"):
             with self.assertRaises(vc.Invalid):

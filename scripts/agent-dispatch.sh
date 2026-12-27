@@ -1738,7 +1738,7 @@ _beside_provider_gate() {
 # never changes the result or the time of review-pr: every failure is ignored
 # and the processes are detached with no wait.
 _beside_start() {
-  local pr="$1" head="$2" entry here log_dir
+  local pr="$1" head="$2" entry here log_dir ctx bud
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   log_dir="${CFGMS_BESIDE_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/cfgms/review-verdicts/beside}"
   while IFS= read -r entry; do
@@ -1746,8 +1746,14 @@ _beside_start() {
     # the folder is made only when an entry exists, with umask 077, so no
     # parent is made wider than the host's review-verdicts folder
     (umask 077; mkdir -p "$log_dir") 2>/dev/null || return 0
+    ctx="$(python3 -I "${here}/beside_config.py" context "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review "$entry" 2>/dev/null || true)"
+    [[ "$ctx" =~ ^[0-9]{1,8}$ ]] || ctx=0
+    bud="$(python3 -I "${here}/beside_config.py" budget "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review "$entry" 2>/dev/null || true)"
+    # no usable limits: the run itself refuses with budget_unknown
+    [[ "$bud" =~ ^([0-9]+:){5}[0-9]+$ ]] || bud="unknown"
     setsid nohup python3 -I "${here}/beside_review.py" "$pr" --role acceptance-review \
-      --provider "${entry%%/*}" --model "${entry#*/}" --head "$head" \
+      --provider "${entry%%/*}" --model "${entry#*/}" --head "$head" --context-tokens "$ctx" \
+      --limits "$bud" \
       </dev/null >>"${log_dir}/beside-start.log" 2>&1 &
   done < <(python3 -I "${here}/beside_config.py" beside "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review 2>/dev/null || true)
   return 0
@@ -7396,6 +7402,13 @@ for r in runs:
     ;;
 
   beside-review)
+    # `beside-review --budget`: the use and the limits per provider, no run
+    if [[ "${1:-}" == "--budget" ]]; then
+      # `beside-review --budget --rebuild` adds the sums up again from the records first (the way out of sums_gone)
+      rebuild_flag=()
+      [[ "${2:-}" == "--rebuild" ]] && rebuild_flag=(--rebuild)
+      exec python3 -I "$(dirname "${BASH_SOURCE[0]}")/beside_review.py" --budget ${rebuild_flag[@]+"${rebuild_flag[@]}"} --routing "${REPO_ROOT}/.claude/model-routing.yaml"
+    fi
     # A reviewer on another provider, only recorded (scripts/beside_review.py).
     # The private-range check at the top of this script already refused a
     # number of the private range; beside_review.py refuses the rest.

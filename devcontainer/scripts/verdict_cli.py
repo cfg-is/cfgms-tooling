@@ -57,6 +57,13 @@ ANSWER_SCHEMA = {
     "properties": {
         "verdict": {"type": "string", "enum": ["PASS", "FAIL"]},
         "findings": {"type": "array", "items": FINDING_SCHEMA},
+        "coverage": {
+            "type": "object",
+            "properties": {k: {"type": "array", "items": {"type": "string"}}
+                           for k in ("files_read", "files_not_read", "callers_checked", "criteria_checked")},
+            "required": ["files_read", "files_not_read", "callers_checked", "criteria_checked"],
+            "additionalProperties": False,
+        },
     },
     "required": ["verdict", "findings"],
     "additionalProperties": False,

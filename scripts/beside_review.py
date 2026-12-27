@@ -53,6 +53,8 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import beside_config  # noqa: E402
+import beside_config as bc  # noqa: E402
+import beside_usage as bu  # noqa: E402
 import verdict_contract as vc  # noqa: E402
 import beside_proxy  # noqa: E402
 
@@ -60,6 +62,8 @@ REPO = "cfg-is/cfgms"
 ROLE_AGENTS = {"acceptance-review": "acceptance-reviewer"}
 PROVIDERS = ("ollama", "agy", "codex")
 # requests at one time on this host, for each provider
+# agy has ONE slot on purpose: the quota (percent left) is read before a start, and starts that come at one moment
+# would all read the same percent. One slot at a time makes each start see the use of the one before it.
 PROVIDER_SLOTS = {"ollama": 3, "agy": 1, "codex": 1}
 PR_RE = re.compile(r"[1-9][0-9]{0,8}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}")
@@ -69,6 +73,9 @@ MAX_TEXT = 100000
 MAX_UNPACKED = 1500 << 20
 MAX_FILES = 300000
 MAX_ANSWER_BYTES = 1 << 20
+# 45 minutes: a deep review (every changed file read in the source, callers, tests)
+# took 3 to 5 times the old 40-turn runs, which ended at 165 to 1070 s.
+DEFAULT_TIMEOUT = 2700
 CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([1-9][0-9]{0,8})\b", re.IGNORECASE)
 EPIC_SLICE_RE = re.compile(r"feature/epic-([1-9][0-9]{0,8})-slice-[1-9][0-9]*")
 TITLE_ISSUE_RE = re.compile(r"\(Issue #([1-9][0-9]{0,8})\)")
@@ -407,13 +414,22 @@ def beside_containers(base, all_states=False, provider=None):
     return [x for x in p.stdout.decode("utf-8", "replace").split() if x.startswith("cfg-beside-")]
 
 
+def slot_count(provider):
+    """The slots of a provider: CFGMS_BESIDE_SLOTS_<PROVIDER> may lower them (to 1 at least), never raise them."""
+    top = PROVIDER_SLOTS[provider]
+    try:
+        return min(top, max(1, int(os.environ.get(f"CFGMS_BESIDE_SLOTS_{provider.upper()}", str(top)))))
+    except ValueError:
+        return top
+
+
 def acquire_slot(base, provider):
     """One of N slots (a lock file each, held until this process ends). A slot
     also stays taken while a labelled container of an earlier run still lives
     (a run that was killed): the running count is checked after the lock."""
     if os.environ.get("CFGMS_BESIDE_SLOTS"):
         print("beside: CFGMS_BESIDE_SLOTS is ignored; set CFGMS_BESIDE_SLOTS_<PROVIDER> (OLLAMA, AGY, CODEX)", file=sys.stderr)
-    n = int(os.environ.get(f"CFGMS_BESIDE_SLOTS_{provider.upper()}", str(PROVIDER_SLOTS[provider])))
+    n = slot_count(provider)
     wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
     slots = os.path.join(base, ".slots")
     private_dir(slots)
@@ -486,13 +502,7 @@ def orphan_containers(base, provider=None):
     return [x for x in names if x not in live]
 
 
-def process_start(pid):
-    """Field 22 of /proc/<pid>/stat (start time in ticks), or None."""
-    try:
-        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
-            return fh.read().rsplit(b")", 1)[1].split()[19].decode()
-    except (OSError, IndexError, ValueError):
-        return None
+process_start = bu.process_start
 
 
 def mark_work(work, container=None):
@@ -524,9 +534,31 @@ def remove_container(name):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
 
 
+def strip_work(path):
+    """Remove everything of a work folder (the key copy among it) but the marks of the run and its
+    out folder: the use inside cannot be read, so the folder stays and the next start says budget_unknown."""
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for n in names:
+        if n in (".run", ".pid", ".container", "out", bu.PROXY_USE):
+            continue
+        full = os.path.join(path, n)
+        if os.path.isdir(full) and not os.path.islink(full):
+            shutil.rmtree(full, ignore_errors=True)
+        else:
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
+
+
 def sweep_work(base):
-    """At each start: remove the work folders (with the key copy) of runs whose
-    process is gone, and the containers of this command that no live run owns."""
+    """At each start: remove the containers and the work folders (with the key copy) of runs whose process is
+    gone, then settle their use. The order matters for the money: the container first (it can no longer spend),
+    then its last use is counted, then the reservation is released. A reservation stays while its container may
+    still live, and when podman cannot be asked. Returns True when every dead run is settled."""
     root = os.path.join(base, ".work")
     live = set()
     # List the containers FIRST, then read the folders. A run that starts in
@@ -537,6 +569,7 @@ def sweep_work(base):
         entries = sorted(os.listdir(root))
     except OSError:
         entries = []
+    dead = []
     for e in entries:
         path = os.path.join(root, e)
         if not os.path.isdir(path) or os.path.islink(path):
@@ -553,10 +586,32 @@ def sweep_work(base):
             continue
         if name:
             remove_container(name)
-        shutil.rmtree(path, ignore_errors=True)
+        dead.append(path)
     for name in listed or []:
         if name not in live:
             remove_container(name)
+    still = beside_containers(base, all_states=True)  # who is left after the removals; None: cannot be told
+
+    def gone(info):
+        try:
+            with open(os.path.join(info["work"], ".container")) as fh:
+                name = fh.read().strip()
+        except OSError:
+            return True  # no container was ever started
+        return not name or (still is not None and name not in still)
+    # the use of the runs that were killed goes into the sums, when their container is gone; when a use cannot be
+    # read, or a container may still live, the run file (its reservation) stays and so does the folder, without the key copy
+    try:
+        bu.settle_dead(bu.usage_root(), gone=gone)
+        settled = not [1 for _, info in bu.run_files(bu.usage_root()) if not bu.is_live(info)]
+    except bu.Unknown:
+        settled = False
+    for path in dead:
+        if settled:
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            strip_work(path)
+    return settled
 
 
 # --------------------------------------------------------------------------
@@ -641,6 +696,7 @@ AGY_TOKEN_REL = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-to
 AGY_SCOPE_REL = os.path.join(".config", "antigravity", "credential-user-scope")
 MIN_SECRET_LEN = 16
 PROXY = {"proc": None, "stats": None}
+PROXY_TRACE = None
 
 
 def _json_walk(node, visit):
@@ -669,11 +725,12 @@ def _private_dirs(*paths):
 
 
 def agy_login_home():
-    return os.environ.get("CFGMS_BESIDE_AGY_HOME") or os.path.expanduser("~")
+    """The home of the account that runs this program (no variable names another one; a test patches this)."""
+    return pwd.getpwuid(os.getuid()).pw_dir
 
 
 def agy_binary():
-    found = os.environ.get("CFGMS_BESIDE_AGY_BIN") or shutil.which("agy")
+    found = shutil.which("agy")   # no variable names another command; a test patches this function
     return os.path.realpath(found) if found else None
 
 
@@ -765,15 +822,16 @@ def start_proxy(work, login_file, model=None):
         return "proxy_start_failed"
     sock = os.path.join(sdir, "p.sock")
     PROXY["stats"] = os.path.join(pdir, "stats.json")
-    trace = os.environ.get("CFGMS_BESIDE_PROXY_TRACE")
-    if trace:  # a test hook: one line for each proxy start
-        with open(trace, "a") as fh:
+    if PROXY_TRACE:  # a test sets this module value: one line for each proxy start
+        with open(PROXY_TRACE, "a") as fh:
             fh.write("start\n")
     try:
         PROXY["proc"] = subprocess.Popen(
             [sys.executable, "-I", tool, "serve", "--socket", sock, "--cert", os.path.join(pdir, "server.pem"),
              "--key", os.path.join(pdir, "server.key"), "--login", login_file, "--stats", PROXY["stats"],
-             "--agy-bin", agy_binary() or "", "--agy-home", agy_login_home(), "--model", model or ""],
+             "--agy-bin", agy_binary() or "", "--agy-home", agy_login_home(), "--model", model or "",
+             "--use", os.path.join(work, bu.PROXY_USE),
+             "--max-calls", str(max(0, BUDGET[0])), "--max-tokens", str(max(0, BUDGET[1]))],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     except OSError:
         return "proxy_start_failed"
@@ -832,6 +890,18 @@ def agy_mounts(tooling, work, timeout, model=None):
             "-e", "CFGMS_VERDICT_PROXY_SOCKET=/proxy/p.sock"], None
 
 
+def agy_check():
+    """(may start, why not) for agy: the quota question (bu.agy_quota) on the host. The proxy asks it again
+    during the run. Anything unreadable is no start."""
+    binp = agy_binary()
+    if not binp or not os.path.isfile(binp):
+        return True, ""   # no command to ask: agy_mounts ends the run with cli_unavailable before anything starts
+    return bu.agy_quota(binp, agy_login_home())
+
+
+bu.PROVIDER_CHECKS["agy"] = agy_check
+
+
 def provider_mounts(provider, tooling, work, timeout=None, model=None):
     """(extra podman args, error-token): the provider's credential and hosts."""
     if timeout is None:
@@ -859,6 +929,7 @@ def leaked_secret(out_dir):
 
 
 LAST_TAIL = [""]
+BUDGET = [0, 0]  # what is left of the day: requests, prompt tokens (given to the container)
 CONTAINER = [None]  # the name of the container this process started and has not seen end
 
 
@@ -872,7 +943,7 @@ def _tail(raw):
     return "".join(c if c.isprintable() or c == "\n" else "?" for c in text)
 
 
-def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work):
+def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work, context_tokens=None):
     prov_args, err = provider_mounts(provider, tooling, work, timeout, model)
     if err:
         raise NoVerdict(err)
@@ -904,8 +975,11 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
     cmd += prov_args
     cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",
             "-e", f"CFGMS_VERDICT_ROLE={role}", "-e", f"CFGMS_VERDICT_HEAD={head}",
-            "-e", f"CFGMS_VERDICT_TIMEOUT_SECONDS={max(30, int(timeout) - 60)}",
-            "--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
+            "-e", f"CFGMS_VERDICT_TIMEOUT_SECONDS={max(30, int(timeout) - 60)}"]
+    if context_tokens:
+        cmd += ["-e", f"CFGMS_VERDICT_CONTEXT_TOKENS={int(context_tokens)}"]
+    cmd += ["-e", f"CFGMS_VERDICT_BUDGET_REQUESTS={BUDGET[0]}", "-e", f"CFGMS_VERDICT_BUDGET_PROMPT_TOKENS={BUDGET[1]}"]
+    cmd += ["--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
     env = podman_env()
     mark_work(work, name)  # before the start: a kill after this leaves a sweep a name to remove
     CONTAINER[0] = name
@@ -1015,6 +1089,13 @@ def write_record(base, pr, head, record):
     return path
 
 
+ROUTING = None  # a test sets it; no variable does (a config from the environment could raise the limits)
+
+
+def default_routing():
+    return ROUTING or os.path.realpath(os.path.join(HERE, "..", "..", "model-routing.yaml"))
+
+
 def default_role_prompt(role):
     root = os.environ.get("CFGMS_BESIDE_ROLE_PROMPT_DIR")
     if not root:
@@ -1022,10 +1103,34 @@ def default_role_prompt(role):
     return os.path.join(root, ROLE_AGENTS[role] + ".md")
 
 
+def refusal_unknown(pr, e):
+    """The refusal line of a sum, a run file or a limit that cannot be read: the reason and the way out."""
+    return f"BESIDE_REFUSED:{pr}:budget_unknown reason={e} way_out: {bu.way_out(e)}"
+
+
 def main(argv):
     if argv == ["--sweep"]:
         # cleanup-stale of agent-dispatch.sh: leftovers after a reboot or a kill
         sweep_work(state_dir())
+        return 0
+    if argv[:1] == ["--budget"]:
+        # the use and the limits of every provider except claude, no run. --rebuild first adds the sums up again
+        # from the records of the runs (the way out of `sums_gone`).
+        rest = argv[1:]
+        rebuild = rest[:1] == ["--rebuild"]
+        if rebuild:
+            rest = rest[1:]
+        routing = rest[1] if len(rest) == 2 and rest[0] == "--routing" else default_routing()
+        lines = []
+        try:
+            if rebuild:
+                n, skipped = bu.rebuild(bu.usage_root(), state_dir())
+                lines.append(f"rebuilt from the records: {n} runs added up, {skipped} records skipped")
+            lines += bu.report(bu.usage_root(), routing, state_dir())
+        except bu.Unknown as e:
+            lines.append(f"budget_unknown reason={e} way_out: {bu.way_out(e)}")
+        for text in lines:
+            print(text)
         return 0
     ap = argparse.ArgumentParser(prog="beside-review", add_help=True)
     ap.add_argument("pr")
@@ -1034,6 +1139,8 @@ def main(argv):
     ap.add_argument("--model", required=True)
     ap.add_argument("--head")
     ap.add_argument("--role-prompt")
+    ap.add_argument("--context-tokens", type=int)
+    ap.add_argument("--limits")  # RR:RT:DR:DT:MR:MT (run, day, month), or "unknown"; none: the low defaults
     try:
         a = ap.parse_args(argv)
     except SystemExit:
@@ -1057,6 +1164,22 @@ def main(argv):
     slot = None
     out = None
     checked = None
+    usage = None
+    finish_failed = False
+    finish_error = None  # why the use of the run could not be added
+    ran = None  # the use of this run, read before the work folder is removed
+    counted = None  # (day sums, month sums) once the use of this run is added
+    run_id = None
+    # the configured limits, and the lower of them and the limits of a manual start when both exist
+    routing = default_routing()
+    try:
+        uroot = bu.usage_root()
+        limits = bu.parse_spec(bc.budget_spec(routing, a.role, a.provider, a.model))
+        if a.limits is not None:
+            limits = bu.lowest(limits, bu.parse_spec(a.limits))
+    except bu.Unknown as e:
+        print(refusal_unknown(pr, e))
+        return 3
     for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sg, _on_signal)
     try:
@@ -1072,11 +1195,28 @@ def main(argv):
             raise NoVerdict("head_unknown")
         if a.provider == "codex":
             raise NoVerdict("provider_not_released")
-        checked = head_is_of_pr(pr, head, api_head)
+        # the use of the day and the month: a run does not start when a period is used up, and a
+        # sum or a limit that cannot be read is no run either
         private_dir(base)
         private_dir(os.path.join(base, ".work"))
-        sweep_work(base)
-        work = os.path.join(base, ".work", f"{pr}-{head[:8]}-{secrets.token_hex(4)}")
+        try:
+            if not sweep_work(base):   # containers of dead runs first, then their use, then their reservation
+                raise bu.Unknown("unsettled")
+            BUDGET[:] = bu.room(uroot, a.provider, a.model, limits, records_base=base)
+            day, month = bu.read(uroot, a.provider, a.model)
+        except bu.Unknown as e:
+            print(refusal_unknown(pr, e))
+            return 3
+        if BUDGET[0] <= 0 or BUDGET[1] <= 0:
+            print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
+            return 3
+        may, why = bu.provider_check(a.provider)
+        if not may:
+            print(f"BESIDE_REFUSED:{pr}:provider_not_ready:{why}")
+            return 3
+        checked = head_is_of_pr(pr, head, api_head)
+        run_id = bu.new_run_id(pr, head)
+        work = os.path.join(base, ".work", run_id)
         os.makedirs(work, mode=0o700)
         mark_work(work)
         role_prompt = a.role_prompt or default_role_prompt(a.role)
@@ -1084,8 +1224,23 @@ def main(argv):
         snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work, a.provider)
         # 3. a slot, 4. the container
         slot = acquire_slot(base, a.provider)
-        timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
-        code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work)
+        # With the slot: the room is worked out again under the lock, and the whole room is reserved in the
+        # run file, so runs that start together (or waited for a slot) cannot spend past a limit.
+        may, why = bu.provider_check(a.provider)
+        if not may:
+            print(f"BESIDE_REFUSED:{pr}:provider_not_ready:{why}")
+            return 3
+        try:
+            BUDGET[:] = bu.reserve(uroot, a.provider, a.model, limits, run_id, work, records_base=base)
+            day, month = bu.read(uroot, a.provider, a.model)
+        except bu.Unknown as e:
+            print(refusal_unknown(pr, e))
+            return 3
+        if BUDGET[0] <= 0 or BUDGET[1] <= 0:
+            print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
+            return 3
+        timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT)))
+        code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work, a.context_tokens)
         if leaked_secret(out):
             raise NoVerdict("credential_in_output")
         # 5. the strict check
@@ -1093,6 +1248,7 @@ def main(argv):
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
                                  seconds=time.monotonic() - started, answer=answer, usage=usage,
                                  head_checked=checked)
+        ran = usage
         stop_proxy()
         if proxy_stats() is not None:
             record["proxy"] = proxy_stats()
@@ -1100,8 +1256,9 @@ def main(argv):
         if not vc.HEAD_RE.fullmatch(head):
             print(f"BESIDE_REFUSED:{pr}:{nv}")
             return 3
+        stopped = bu.proxy_refusal(work) if work else ""   # the proxy refused model calls: that is the reason
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
-                                 seconds=time.monotonic() - started, reason=str(nv), head_checked=checked,
+                                 seconds=time.monotonic() - started, reason=stopped or str(nv), head_checked=checked,
                                  read_info=read_usage_info(out) if out else None)
         if nv.rejected is not None:
             record["rejected_answer"] = nv.rejected
@@ -1115,14 +1272,61 @@ def main(argv):
             remove_container(CONTAINER[0])
         if slot is not None:
             os.close(slot)
+        keep = False  # the folder stays (without the key copy) when its use cannot be added
+        if ran is None and out and os.path.isdir(out):
+            ran = read_usage_info(out)  # an error or a signal: what the container had written so far
+            if ran is None:
+                try:
+                    t, pt = bu.work_usage(work)  # a file the strict check refuses still holds the counts
+                    ran = {"turns": t, "tokens_prompt": pt, "tokens_completion": 0} if (t or pt) else None
+                except bu.Unknown:
+                    keep = True
         if work and os.path.isdir(work):
-            shutil.rmtree(work, ignore_errors=True)
-    # 6. the record
+            try:
+                pc, pq = bu.proxy_usage(work)   # an agy run: the model calls the host proxy saw count as well
+            except bu.Unknown:
+                pc, pq, keep = 0, 0, True
+            if pc or pq:
+                base_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else (0, 0, 0)
+                ran = {"turns": max(base_use[0], pc), "tokens_prompt": max(base_use[1], pq), "tokens_completion": base_use[2]}
+        if run_id is not None:
+            try:
+                # the use replaces the reservation: added and the run file removed in one step
+                counted = bu.finish(uroot, run_id, a.provider, a.model,
+                                    (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else None)
+            except bu.Unknown as e:
+                counted = None  # the run file stays: the next start settles it from the kept folder
+                finish_failed, finish_error = True, e
+                keep = True
+        if work and os.path.isdir(work):
+            if keep:
+                strip_work(work)
+            else:
+                shutil.rmtree(work, ignore_errors=True)
+    # 6. the record, and the use of the run (already added to the day and the month). A record with `use` always
+    # has its sums: a run that used nothing is written as zeros.
+    if counted is None and not finish_failed:
+        try:
+            counted = bu.finish(uroot, run_id or "none", a.provider, a.model, (0, 0, 0))
+        except bu.Unknown as e:
+            finish_failed, finish_error = True, e
+    run_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else (0, 0, 0)
+    try:
+        day, month = counted if counted is not None else bu.read(uroot, a.provider, a.model)
+    except bu.Unknown as e:
+        day = month = {"requests": 0, "prompt_tokens": 0}
+        record["budget"] = f"budget_unknown reason={e} way_out: {bu.way_out(e)}"
+    if finish_error is not None and "budget" not in record:
+        record["budget"] = f"budget_unknown reason={finish_error} way_out: {bu.way_out(finish_error)}"
+    record["use"] = {"requests": run_use[0], "prompt_tokens": run_use[1], "completion_tokens": run_use[2],
+                     "day_requests": day["requests"], "day_prompt_tokens": day["prompt_tokens"]}
     if LAST_TAIL[0]:
         record["container_tail"] = LAST_TAIL[0]
     path = write_record(base, pr, head, record)
     tail = record["verdict"] + (f":{record['reason']}" if record["verdict"] == vc.NO_VERDICT else "")
-    print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path}")
+    if record.get("pass_shallow"):
+        tail = "PASS_SHALLOW"  # a pass of a run that did not read enough: never read it as a full PASS
+    print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path} " + bu.line(run_use, day, month, limits))
     return 0
 
 
