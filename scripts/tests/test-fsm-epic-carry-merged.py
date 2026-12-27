@@ -96,12 +96,8 @@ class TestAfterTheParentMerged(EpicRunCase):
 
     def check_slice_2(self):
         """Slice 2 is published again, and its branch holds its own change only."""
-        try:
-            self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
-                          and self.status(2).get("state") == "LANDING")
-        except AssertionError:
-            print("DBG", self.status(2), [(s["slice"], s["exit"], s["output"][-400:]) for s in self.submits()])
-            raise
+        self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
+                      and self.status(2).get("state") == "LANDING")
         head2 = self.f.remote_head("feature/epic-900-slice-2")
         self.assertEqual(self.changed(head2), ["src/b.go"])
         self.assertEqual(self.f.remote_show(head2, "src/x.go"), "")
