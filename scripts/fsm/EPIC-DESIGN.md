@@ -576,12 +576,15 @@ submit. A FAILED slice ends the whole run as FAILED.
     Its added lines are compared with the lines that a merged slice had in one
     of its rounds and the base branch lacks. A hit is refused with no round,
     with the files, the slice, the round that had the lines and the round that
-    took them out named. Per file the text says: no change of the slice's own
-    in it (it differs from the base only by what the old round added or
-    removed): `git checkout origin/<base> -- <file>`, or `git rm <file>` when
-    the base lacks it; else (or when this is not known): do NOT check it out,
-    keep your own changes and take out only the old lines (3 at most, cut at
-    80 characters, cleaned). Which lines count: real content only
+    took them out named. Per file the text says: when the workspace file is
+    byte for byte the file of one round of the merged slice (the same blob),
+    or the clean merge of exactly that file with the base branch (a comparison
+    of lines is not enough: own work can be made of the old lines):
+    `git checkout origin/<base> -- <file>`, or `git rm <file>` when the base
+    lacks it; else (or when this is not known): do NOT check it out, keep
+    your own changes and take out only the old lines (3 at most, lines that
+    the base file lacks, cut at 80 characters, cleaned). A name goes to the shell quoted; a name with more
+    than plain characters gets no command. Which lines count: real content only
     (`real_line`: 12 characters or more, a word in them, no import or package
     line, no generated-code marker, none of the lines every Go file has such
     as `if err != nil {`; not in generated files); a line is compared with its

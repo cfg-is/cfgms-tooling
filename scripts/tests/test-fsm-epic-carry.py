@@ -731,5 +731,62 @@ class CarryCase(unittest.TestCase):
         self.assertEqual(self.carry(2).state, S.VALIDATE)
 
 
+class TestPureFile(CarryCase):
+    """`reintroduced`: a file is "pure" (the text says: check it out) only when the
+    workspace file is byte for byte a file of an old version of the merged slice, or
+    the clean merge of exactly that file with the base branch."""
+
+    D0 = "package src\n\nfunc Main() error {\n\tstart()\n\treturn nil\n}\n"
+    HELPER = ("\nfunc helper() error {\n\tif err := run(); err != nil {\n\t\treturn err\n\t}\n"
+              "\treturn nil\n}\n")
+    #: the owner's own change: one more error check in Main, made of lines of the old helper
+    OWN = ("package src\n\nfunc Main() error {\n\tstart()\n\tif err := run(); err != nil {\n"
+           "\t\treturn err\n\t}\n\treturn nil\n}\n")
+
+    def hits_for(self, ws_files, merged=None):
+        """Slice 1 had HELPER in round 1 and took it out in round 2 (what merged);
+        the workspace holds `ws_files`."""
+        a0 = self.commit(self.develop, {"src/a.go": self.D0, "src/a2.go": "package src\n"})
+        a1 = self.commit(self.develop, {"src/a.go": self.D0 + self.HELPER, "src/a2.go": "package src\n"})
+        a2 = self.commit(self.develop, {"src/a.go": self.D0, "src/a2.go": "package src\n"})
+        m = self.sup.book._slice(1)
+        m.state = S.MERGED
+        for rnd, c in ((1, a1), (2, a2)):
+            m.ctx.round = rnd
+            self.sup.book.set_candidate(1, c, self.repo.tree_of(c), a0)
+        dev = self.develop_moves(merged or {"src/a.go": self.D0, "src/a2.go": "package src\n"})
+        ws = self.commit(dev, ws_files)
+        self.sup.workspace_tree = lambda base: self.repo.tree_of(ws)
+        return self.sup.reintroduced(dev)
+
+    def test_the_file_of_an_old_round_is_pure(self):
+        hits = self.hits_for({"src/a.go": self.D0 + self.HELPER})
+        self.assertEqual([(h[0], h[4]) for h in hits], [("src/a.go", True)])
+
+    def test_a_file_with_own_work_made_of_the_old_lines_is_not_pure(self):
+        hits = self.hits_for({"src/a.go": self.OWN + self.HELPER})
+        self.assertEqual([(h[0], h[4]) for h in hits], [("src/a.go", False)])
+        text = O.reintroduced_text(hits, "develop")
+        self.assertIn("do NOT check it out", text)
+        self.assertNotIn("git checkout origin/develop -- src/a.go", text)
+
+    def test_the_clean_merge_of_an_old_round_with_the_base_is_pure(self):
+        # the base moved in another part of the file after round 2: the old round,
+        # merged with it, is what the workspace holds
+        base = self.D0.replace("start()", "begin()")
+        merged_old = base + self.HELPER
+        hits = self.hits_for({"src/a.go": merged_old},
+                             merged={"src/a.go": base, "src/a2.go": "package src\n"})
+        self.assertEqual([(h[0], h[4]) for h in hits], [("src/a.go", True)])
+
+    def test_the_old_lines_shown_are_lines_that_the_base_file_lacks(self):
+        hits = self.hits_for({"src/a.go": self.OWN + self.HELPER})
+        self.assertTrue(hits)
+        base_lines = {" ".join(x.split()) for x in self.D0.split("\n")}
+        for h in hits:
+            self.assertTrue(h[5])
+            self.assertFalse(set(h[5]) & base_lines, h[5])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

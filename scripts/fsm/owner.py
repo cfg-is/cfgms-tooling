@@ -41,6 +41,8 @@ the container; the supervisor waits for it and does not count that wait as a
 failed turn.
 """
 
+import re
+import shlex
 from dataclasses import dataclass
 
 import slices as S
@@ -247,14 +249,24 @@ def _clean_line(text, limit=80):
     return _clean_path(text)[:limit]
 
 
+_PLAIN_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./+-]*")
+
+
 def _what_to_do_with(path, pure, lines, in_base, base):
     """One file of the refusal: take it from the base branch only when the
-    slice has no change of its own in it; else take out only the old lines."""
+    workspace file is an old version of the merged slice (`pure`); else take
+    out only the old lines. A name with more than plain characters gets no
+    command: only its cleaned name."""
     p = _clean_path(path)
-    if pure and in_base:
-        return f"`{p}`: git checkout origin/{base} -- {p}"
+    plain = _PLAIN_PATH_RE.fullmatch(str(path)) is not None
+    q = shlex.quote(str(path))
+    if pure and plain and in_base:
+        return f"`{p}`: git checkout origin/{base} -- {q}"
+    if pure and plain:
+        return f"`{p}`: git rm {q}"
     if pure:
-        return f"`{p}`: git rm {p}"
+        return (f"`{p}`: the name has special characters, so no command is given; take the "
+                f"file from origin/{base} by hand (or remove it when origin/{base} lacks it)")
     shown = "; ".join(f'"{_clean_line(x)}"' for x in list(lines)[:3])
     return (f"`{p}`: do NOT check it out. Keep your own changes in it and take out only the "
             f"old lines" + (f", for example {shown}" if shown else ""))

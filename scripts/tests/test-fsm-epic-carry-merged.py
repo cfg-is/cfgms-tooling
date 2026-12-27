@@ -118,7 +118,9 @@ class Helpers(EpicRunCase):
                 return
             time.sleep(0.05)
         said = self.submits()[-1]["output"][-500:] if self.submits() else "(no slice-submit ran)"
-        self.fail(f"{what} did not happen in {secs} s. The last slice-submit said: {said}")
+        errors = [r["error"] for r in self.recs("note") if r.get("error")]
+        self.fail(f"{what} did not happen in {secs} s. The last slice-submit said: {said}. "
+                  f"Host errors: {errors}")
 
     def submit_said(self, index, secs=30):
         """The log of slice-submit number `index`, or a failure that says so."""

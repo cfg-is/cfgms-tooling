@@ -722,6 +722,18 @@ class TestReintroducedText(unittest.TestCase):
         self.assertIn('"bad ?quote? and ?tick? ?[31m?next"', text)
         self.assertNotIn("\x1b", text)
 
+    def test_a_name_with_shell_characters_gets_no_command(self):
+        for name in ("src/a b.go", "src/a;rm -rf x.go", "src/$HOME.go", "src/a|b.go", "-x.go",
+                     "src/a`b`.go", "src/a\nb.go", "src/\u00e9.go"):
+            text = O.reintroduced_text([(name, 1, 1, 2, True, [], True)], "main")
+            self.assertIn("the name has special characters, so no command is given", text, name)
+            self.assertNotIn("git checkout origin/main -- ", text, name)
+            self.assertNotIn("git rm ", text, name)
+
+    def test_a_plain_name_is_quoted_for_the_shell_and_unchanged(self):
+        text = O.reintroduced_text([("src/dir-1/a_b.v2+x.go", 1, 1, 2, True, [], True)], "main")
+        self.assertIn("git checkout origin/main -- src/dir-1/a_b.v2+x.go", text)
+
     def test_it_names_the_base_branch_of_the_run(self):
         for base in ("trunk", "main", "release/1.2"):
             text = O.reintroduced_text(self.HITS, base)

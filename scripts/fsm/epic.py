@@ -1876,8 +1876,7 @@ class EpicSupervisor(sup.Supervisor):
                             back = set()
                         if back and (path not in seen):
                             seen.add(path)
-                            pure = (set(wminus.get(path, {})) <= set(gminus.get(path, {}))
-                                    and set(wplus.get(path, {})) <= set(gplus.get(path, {})))
+                            pure = self.holds_old_blob(ws, path, m)
                             in_base = bool(self.repo.out("rev-parse", "-q", "--verify",
                                                          f"{dev}:{path}", check=False))
                             hits.append((path, m.number, rnd, self.round_out(m, rnd, path, back),
@@ -1889,6 +1888,28 @@ class EpicSupervisor(sup.Supervisor):
             self.note_once(("reintroduced", type(exc).__name__),
                            warning=f"brought-back content not checked: {type(exc).__name__}")
             return []
+
+    def holds_old_blob(self, ws_tree, path, m):
+        """True only when the file `path` of the workspace is, byte for byte,
+        the file of one round of the merged slice `m` (the same blob), or the
+        clean merge of exactly that blob with the base branch. Anything else
+        may hold the owner's own work, and must not be checked out."""
+        blob = lambda tr, p: self.repo.out("rev-parse", "-q", "--verify", f"{tr}:{p}", check=False)  # noqa: E731
+        mine = blob(ws_tree, path)
+        if not mine:
+            return False
+        for rnd in sorted(m.candidates):
+            cand = m.candidates[rnd]
+            if blob(cand["own_tree"], path) == mine:
+                return True
+            try:
+                merged, conflicted = self.merge_onto(self.x["develop"], cand["own_commit"],
+                                                     base=cand["own_parent"])
+            except RuntimeError:
+                continue
+            if not conflicted and blob(merged, path) == mine:
+                return True
+        return False
 
     def not_in_base_file(self, lines, tree, path):
         """`lines` without those that the file `path` of `tree` has anywhere."""
