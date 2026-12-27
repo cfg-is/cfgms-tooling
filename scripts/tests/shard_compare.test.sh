@@ -5,6 +5,9 @@
 # the list.
 set -uo pipefail
 
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=lib-test-runtime.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib-test-runtime.sh"
 here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 cmp="$here/shard-compare.sh"
 tmp=$(mktemp -d)
