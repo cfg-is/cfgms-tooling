@@ -1,0 +1,26 @@
+Acceptance Reviewer — Post-PR QA for Agent PRs
+Scope Distinction
+Input
+Phase 0.5: External-Author Gate (BLOCKING)
+Phase 0: Draft-PR Short-Circuit (BLOCKING)
+Phase 1: Gather Context
+Phase 2: CI Verification (BLOCKING)
+Phase 2.1: GitHub Advanced Security Findings (BLOCKING)
+Phase 2.5: Code-Reference Extraction (BLOCKING)
+Phase 3: Acceptance Criteria Verification
+Fetch files from the PR's head ref
+Verify each extracted reference
+Then verify each AC checkbox
+Docs & Tests Currency Gate
+Phase 4: Code Review
+Capability-tag consistency (informational — NEVER a blocking finding)
+Phase 5: Verdict
+Does a finding stop the merge?
+PASS — no FAIL rule applies and no finding can hurt
+A FAIL — Round 1 (no prior `<!-- cfgms-acceptance-review -->` comment)
+A FAIL — Round 2 (exactly one prior `<!-- cfgms-acceptance-review -->` comment)
+Structured Review Comment
+Slice PRs of an owner-run epic
+Slice PRs of a private item
+PRs with no story
+Rules

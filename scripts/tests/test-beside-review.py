@@ -666,6 +666,49 @@ class Loop(unittest.TestCase):
             self.assertIsNone(u["coverage"])
             self.assertEqual(json.load(open(os.path.join(self.out, "answer.json")))["verdict"], "PASS")
 
+    def fixture_headings(self):
+        with open(os.path.join(HERE, "fixtures", "acceptance-reviewer-headings.txt"), encoding="utf-8") as fh:
+            return [x for x in fh.read().splitlines() if x]
+
+    def role_text_of(self, headings):
+        return "\n\n".join(f"## {h}\n" + "body line\n" * 60 for h in headings) + "\n"
+
+    def test_every_section_of_the_role_text_is_mapped_and_every_map_entry_has_a_section(self):
+        heads = self.fixture_headings()
+        self.assertEqual(va.role_unmapped(self.role_text_of(heads)), [])
+        for key, _ in va.ROLE_MAP:
+            self.assertTrue(any(h.startswith(key) for h in heads), f"no section of the role text for the map entry {key!r}")
+        # the real role text, when this host has it, is held to the same rule
+        for root in (os.environ.get("CFGMS_BESIDE_ROLE_PROMPT_DIR"),
+                     os.path.join(TOOLING, "..", "agents"), os.path.join(TOOLING, "..", "..", ".claude", "agents")):
+            path = os.path.join(root or "", "acceptance-reviewer.md")
+            if root and os.path.isfile(path):
+                with open(path, encoding="utf-8") as fh:
+                    self.assertEqual(va.role_unmapped(fh.read()), [], path)
+
+    def test_a_new_section_of_the_role_text_is_named_in_the_prompt_as_not_mapped(self):
+        heads = self.fixture_headings() + ["Phase 6: Something New"]
+        with open(os.path.join(self.inp, "role.md"), "w") as fh:
+            fh.write(self.role_text_of(heads))
+        self.assertEqual(va.role_unmapped(self.role_text_of(heads)), ["Phase 6: Something New"])
+        prompt = va.build_user_prompt("acceptance-review")
+        self.assertRegex(prompt, r"- Phase 6: Something New: NOT MAPPED")
+        self.assertIn("- Phase 3: Acceptance Criteria Verification: Do it.", prompt)
+
+    def test_the_wrapper_does_not_cut_or_contradict_the_depth_sections(self):
+        # the sections that carry the depth of the review are never skipped
+        for key in ("Phase 2.5", "Phase 3", "Fetch files", "Verify each extracted", "Then verify each AC",
+                    "Docs & Tests Currency Gate", "Phase 4", "Phase 5", "Does a finding stop", "Rules"):
+            action = dict(va.ROLE_MAP)[key]
+            self.assertFalse(action.startswith("Skip"), key)
+        with open(os.path.join(self.inp, "role.md"), "w") as fh:
+            fh.write(self.role_text_of(self.fixture_headings()))
+        prompt = va.build_user_prompt("acceptance-review")
+        self.assertNotIn("Ignore everything", prompt)
+        self.assertIn("unchanged", prompt)
+        # the role text is in the prompt as it is, in full
+        self.assertIn(self.role_text_of(self.fixture_headings()).strip(), prompt)
+
     def test_the_prompt_demands_the_work_in_order_and_names_no_fault(self):
         order = [va.SYSTEM.index(k) for k in ("1. Read the acceptance criteria", "2. For each changed file", "3. For each changed or added function",
                                                "4. For each criterion", "5. Only then give the verdict")]
