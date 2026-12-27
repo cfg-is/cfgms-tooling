@@ -2,7 +2,7 @@
 """slice-submit: hand one slice of the epic to the supervisor.
 
     slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \\
-                 [--builds-on <m>] [--unchecked "<why>"]
+                 [--builds-on <m>] [--unchecked "<why>"] [--brings-back "<why>"]
 
 "Take my workspace as it is now." The command writes a request under
 /fsm/out/submit/ and waits until the supervisor has copied /workspace. Do not
@@ -13,6 +13,13 @@ change /workspace, and let every helper finish, before this command returns.
   --claim      a file that says what this slice delivers (at most 64 KiB)
   --subject    the commit subject, without an issue reference
   --builds-on  an earlier slice this one needs, while that slice is not merged
+  --brings-back "<why>"
+               this slice brings back, on purpose, content that a merged slice
+               took out in a later round (a part moved to a later slice). The
+               supervisor refuses a submit that does this without the flag, and
+               names the files, the slice and the round. The reason (10 to 300
+               printable characters) is recorded in the run state. Use it only
+               when the refusal names content you want back.
 
 Run `slice-check` first. It runs the cheap checks of the validator in
 /workspace and writes a stamp for the files it saw. This command computes the
@@ -229,6 +236,8 @@ def main(argv=None):
     ap.add_argument("--builds-on", type=int, default=0)
     ap.add_argument("--unchecked", default=None, metavar="WHY",
                     help="send without a slice-check stamp, with this reason")
+    ap.add_argument("--brings-back", default=None, metavar="WHY",
+                    help="the content that a merged slice took out is brought back on purpose")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT_SECS,
                     help="seconds to wait for the supervisor (default %(default)s)")
     args = ap.parse_args(argv)
@@ -262,6 +271,14 @@ def main(argv=None):
               f"build on a newer one, merge origin/{b} and commit the merge.", flush=True)
 
     unchecked = check_stamp(args.unchecked)
+    brings_back = ""
+    if args.brings_back is not None:
+        brings_back = args.brings_back.strip()
+        if not UNCHECKED_MIN_CHARS <= len(brings_back) <= UNCHECKED_MAX_CHARS \
+                or any(not 32 <= ord(c) < 127 for c in brings_back):
+            fail(2, f"--brings-back needs a reason of {UNCHECKED_MIN_CHARS} to "
+                    f"{UNCHECKED_MAX_CHARS} printable ASCII characters. No request was sent.")
+        print(f"slice-submit: --brings-back: {brings_back}", flush=True)
 
     request_id = uuid.uuid4().hex
     submit_dir = os.path.join(OUT, "submit")
@@ -280,7 +297,7 @@ def main(argv=None):
     with open(os.path.join(tmp, "request.json"), "w", encoding="utf-8") as fh:
         json.dump({"slice": args.slice, "request_id": request_id, "base": base,
                    "base_from": "git", "builds_on": args.builds_on,
-                   "unchecked": unchecked}, fh)
+                   "unchecked": unchecked, "brings_back": brings_back}, fh)
     final = None
     for k in range(1, 10000):
         candidate = os.path.join(submit_dir, f"{args.slice}-{k}")
@@ -310,6 +327,8 @@ def main(argv=None):
             print(f"slice-submit: slice {args.slice} round {answer.get('round')}: snapshot "
                   f"taken ({answer.get('files')} files). You may change /workspace again. "
                   f"The validator result comes later in {os.path.dirname(answer_file)}/.")
+            if answer.get("reason"):
+                print(f"slice-submit: NOTE: {answer.get('reason')}")
             return 0
         print(f"slice-submit: slice {args.slice}: REFUSED: {answer.get('reason')}",
               file=sys.stderr)

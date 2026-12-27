@@ -183,6 +183,8 @@ def submit(act, ws, out, ctx):
         argv += ["--base", develop_tip() if act["flag_base"] == "tip" else act["flag_base"]]
     if act.get("builds_on"):
         argv += ["--builds-on", str(act["builds_on"])]
+    if act.get("brings_back"):
+        argv += ["--brings-back", act["brings_back"]]
     proc = subprocess.run(argv, capture_output=True,
                           env=dict(os.environ, CFGMS_FSM_OUT=str(out), CFGMS_FSM_CONTEXT=str(ctx),
                                    CFGMS_FSM_WORKSPACE=str(ws), GIT_CONFIG_NOSYSTEM="1",
