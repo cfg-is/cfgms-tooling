@@ -1,0 +1,103 @@
+#!/usr/bin/env python3
+"""Reads the `provider` and `beside` keys of a segment in model-routing.yaml.
+
+  beside_config.py provider-check <routing-file> <segment>
+      exit 0  the provider is claude (or the key is missing)
+      exit 3  any other provider: prints `provider_not_claude`. Claude's
+              verdict decides every merge, so a config edit cannot hand a
+              merge decision to another provider.
+  beside_config.py beside <routing-file> <segment>
+      prints one `<provider>/<model>` per line for each reviewer that is to
+      run beside the Claude reviewer. An empty or missing `beside`, or a
+      missing or unreadable file, prints nothing (nothing extra starts).
+      A provider this tooling cannot run yet is skipped.
+
+The file is the HARNESS copy only (the same rule as ac_resolve_agent_model in
+devcontainer/agent-context.sh): never a path in the checkout under review.
+The shape is the fixed two-level `defaults:` / `segments:` shape; a segment
+is one flow map, `{ model: sonnet, provider: claude, beside: "a/b c/d" }`.
+`beside` entries are separated by spaces, because the flow map is split on
+commas. The resolver in agent-context.sh ignores keys it does not know, so
+these two keys change nothing there.
+"""
+import re
+import sys
+
+SUPPORTED_BESIDE_PROVIDERS = ("ollama",)
+ENTRY_RE = re.compile(r"([a-z][a-z0-9_-]*)/([A-Za-z0-9][A-Za-z0-9._:-]*)")
+
+
+def _unquote(v):
+    v = v.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in "\"'":
+        v = v[1:-1]
+    return v.strip()
+
+
+def segment_fields(path, segment):
+    """The key/value pairs of one segment; {} when the file or segment is not there."""
+    fields = {}
+    try:
+        section = None
+        with open(path, encoding="utf-8") as fh:
+            for raw in fh:
+                line = raw.rstrip("\n")
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#"):
+                    continue
+                if line == "defaults:":
+                    section = "defaults"
+                    continue
+                if line == "segments:":
+                    section = "segments"
+                    continue
+                if not line.startswith(" "):
+                    section = None
+                    continue
+                if section != "segments":
+                    continue
+                name, sep, rest = stripped.partition(":")
+                if not sep or name.strip() != segment:
+                    continue
+                rest = rest.strip()
+                if rest.startswith("{") and rest.endswith("}"):
+                    for pair in rest[1:-1].split(","):
+                        k, psep, v = pair.partition(":")
+                        if psep:
+                            fields[k.strip()] = _unquote(v)
+    except (OSError, UnicodeDecodeError):
+        return {}
+    return fields
+
+
+def provider_ok(path, segment):
+    provider = segment_fields(path, segment).get("provider", "claude")
+    return provider == "claude"
+
+
+def beside_entries(path, segment):
+    """[(provider, model)] for the supported entries of `beside`."""
+    out = []
+    for token in segment_fields(path, segment).get("beside", "").split():
+        m = ENTRY_RE.fullmatch(token)
+        if m and m.group(1) in SUPPORTED_BESIDE_PROVIDERS and (m.group(1), m.group(2)) not in out:
+            out.append((m.group(1), m.group(2)))
+    return out
+
+
+def main(argv):
+    if len(argv) != 4 or argv[1] not in ("provider-check", "beside"):
+        print("usage: beside_config.py provider-check|beside <routing-file> <segment>", file=sys.stderr)
+        return 2
+    if argv[1] == "provider-check":
+        if provider_ok(argv[2], argv[3]):
+            return 0
+        print("provider_not_claude")
+        return 3
+    for prov, model in beside_entries(argv[2], argv[3]):
+        print(f"{prov}/{model}")
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

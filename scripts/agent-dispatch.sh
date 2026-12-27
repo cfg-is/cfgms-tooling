@@ -1719,6 +1719,40 @@ _sanitize_gh_error() {
 #   Prints "REVIEW_REFUSED:<pr>:<reason>" with its hint appended when one
 #   exists, then exits 3. Centralizes the format so every review-pr refusal
 #   site stays consistent and self-explanatory without a doc lookup.
+# Reviewers beside the Claude reviewer (scripts/beside_review.py). CLAUDE'S
+# VERDICT DECIDES every merge; what these record goes to a file on this host
+# and nowhere else (no GitHub comment, no label, no project field, no enqueue).
+#
+# _beside_provider_gate: a `provider` other than claude on the acceptance-review
+# segment of the harness model-routing.yaml is refused, so no config edit can
+# hand a merge decision to another provider. Returns 0 when the review may go on.
+_beside_provider_gate() {
+  local rc=0
+  python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/beside_config.py" provider-check \
+    "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review >/dev/null 2>&1 || rc=$?
+  [[ "$rc" -eq 0 ]]
+}
+
+# _beside_start <pr> <head>: after the Claude review has started, start one
+# detached beside-review for each `beside` entry (empty or missing: none). It
+# never changes the result or the time of review-pr: every failure is ignored
+# and the processes are detached with no wait.
+_beside_start() {
+  local pr="$1" head="$2" entry here log_dir
+  here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+  log_dir="${CFGMS_BESIDE_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/cfgms/review-verdicts/beside}"
+  while IFS= read -r entry; do
+    [[ "$entry" =~ ^[a-z][a-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] || continue
+    # the folder is made only when an entry exists, with umask 077, so no
+    # parent is made wider than the host's review-verdicts folder
+    (umask 077; mkdir -p "$log_dir") 2>/dev/null || return 0
+    setsid nohup python3 -I "${here}/beside_review.py" "$pr" --role acceptance-review \
+      --provider "${entry%%/*}" --model "${entry#*/}" --head "$head" \
+      </dev/null >>"${log_dir}/beside-start.log" 2>&1 &
+  done < <(python3 -I "${here}/beside_config.py" beside "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review 2>/dev/null || true)
+  return 0
+}
+
 _emit_review_refused() {
   local pr_num="$1" reason="$2" hint
   hint=$(_review_refusal_hint "$reason")
@@ -3470,6 +3504,32 @@ Commands:
                                             Exit 3 on validation failure.
   cleanup-stale-reviews                     Remove exited review containers that did not clean up
                                             their clone directory on exit.
+  beside-review <PR> --role acceptance-review --provider ollama --model <model>
+                      [--head <sha>] [--role-prompt <file>]
+                                            A reviewer on another model provider, run beside the
+                                            Claude reviewer and ONLY RECORDED: Claude's verdict
+                                            decides every merge. Works for an open PR and for an
+                                            old merged PR at a named --head (a replay). The host
+                                            collects the input (diff from merge base to head, the
+                                            PR claim, the acceptance criteria of its issue, the
+                                            check state, the source at the head as a snapshot),
+                                            then starts a container with no GitHub token, no
+                                            lease, no Claude credential and no .git folder, the
+                                            snapshot and input read-only, one writable folder
+                                            for the answer, and network only to the provider.
+                                            The answer is checked against a strict schema; no
+                                            answer, bad JSON, a wrong head, a finding that names
+                                            no file of the snapshot, or a time-out is NO_VERDICT.
+                                            Writes one file per run under
+                                            ~/.local/state/cfgms/review-verdicts/beside/<pr>/<head>/
+                                            and prints BESIDE_VERDICT:<pr>:<head>:<verdict> <path>.
+                                            Nothing goes to GitHub. A private item is refused
+                                            before any input is collected (BESIDE_REFUSED, exit 3),
+                                            and so is one that cannot be told public. At most 3
+                                            provider runs at one time on the host.
+                                            review-pr starts these by itself, detached, for each
+                                            entry of `beside` of the acceptance-review segment of
+                                            model-routing.yaml (empty or missing: none).
   validate-pr <PR> --head <sha>             Run the validator (make test-agent-complete in the
                                             validator container) on the PR head and post the
                                             commit status `validator` (pending, then success,
@@ -5902,6 +5962,13 @@ PROMPT_EOF
       _emit_review_refused "$pr_num" "review_token_unavailable"
     fi
 
+    # Claude decides every merge: a provider other than claude on this
+    # segment is refused (beside_config.py), before any container exists.
+    if ! _beside_provider_gate; then
+      rm -rf "$clone_dir"
+      _emit_review_refused "$pr_num" "provider_not_claude"
+    fi
+
     # Recheck capacity under the host-wide capacity lock (shared with the
     # slice and PR validators) and hold it until the review container
     # exists: a `review` is admitted at one free raw slot and its container
@@ -6026,6 +6093,10 @@ PROMPT_EOF
       fi
       unset REVIEW_LEASE_RELEASE_ON_EXIT
       echo "REVIEW_DISPATCHED:${pr_num}:${review_story_label}:${container_id}"
+      # The Claude review has started. Reviewers on other providers (the
+      # `beside` key of the segment) start now, detached and only recorded;
+      # their failure or slowness changes nothing here.
+      _beside_start "$pr_num" "$pr_head_review" || true
       # Best-effort PR dashboard label via REST API (see launch-generic note above).
       gh api --method POST "repos/cfg-is/cfgms/issues/${pr_num}/labels" \
         -f "labels[]=review-agent" >/dev/null 2>&1 || true
@@ -6879,6 +6950,9 @@ PY
     ;;
 
   cleanup-stale)
+    # Leftovers of beside-review (work folders with a key copy, containers of a
+    # killed or rebooted run): the same sweep each beside-review does at its start.
+    python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/beside_review.py" --sweep >/dev/null 2>&1 || true
     # Prune persisted agent transcripts past the retention window (Issue #3028).
     # Deliberately independent of container cleanup below: a transcript outlives
     # its container on purpose, so that spend stays attributable after the
@@ -7303,6 +7377,13 @@ for r in runs:
       --base-branch "$CFGMS_BASE_BRANCH" --seed-repo "$REPO_ROOT" \
       --tooling-src "$REPO_ROOT/.claude/tooling" || vd_rc=$?
     exit "$vd_rc"
+    ;;
+
+  beside-review)
+    # A reviewer on another provider, only recorded (scripts/beside_review.py).
+    # The private-range check at the top of this script already refused a
+    # number of the private range; beside_review.py refuses the rest.
+    exec python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/beside_review.py" "$@"
     ;;
 
   check-pr-author)
