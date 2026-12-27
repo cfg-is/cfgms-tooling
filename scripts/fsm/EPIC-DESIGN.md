@@ -240,14 +240,26 @@ slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
   the owner a round. `slice-check` (image-baked, in `/workspace`) runs, cheapest
   first and without stopping at the first failure: `check-gosec-load-length`,
   `complexity-check`, `duplication-check`, `lint-log-injection`,
-  `check-license-headers`, `check-architecture`, `go vet` (the analyzers of
+  `timing-tests`, `check-license-headers`, `check-architecture`, `go vet` (the analyzers of
   `go test`) for `GOOS=windows` and `GOOS=darwin` on the changed packages and
   their direct dependents, `golangci-lint` on the changed packages (the version of the workspace Makefile; when the
   image has another one the check says "not checked: linter version" and is not
   a refusal), and the same with `GOOS=windows` on changed packages that hold a
   `_windows.go` file. The output ends with the checks that were not checked and the
   ones slice-check does not cover (`security-gosec`, unit tests, build, native
-  Windows and macOS jobs). A failed result is remembered; a kill, a network error or
+  Windows and macOS jobs). `timing-tests` (in-process, no `make` target) reads the
+  `_test.go` lines that the slice adds (lines that the same diff only moves do not
+  count; comments and strings are not code; a limit that is a named constant or
+  variable gives no finding) and fails on three patterns that pass on a fast Linux
+  host and fail on a slow Windows or macOS runner: `Eventually` of 10 s or less
+  (not a poll of the clock itself), a `time.After` of 10 s or less in a `case`
+  whose body fails the test, and `Less(t, time.Since(..), d)` with d under 10 s.
+  Each finding names `file:line`, why, and what to do (an event or channel wait, a
+  poll of 30 s or more, a fake clock, `testing/synctest`). A line is let through
+  with `//timing:justified -- <reason>` on the same line (an empty reason does not
+  count). A poll of 10 to 30 s and a `time.Sleep` of 100 ms or more are printed as
+  hints and never fail. The patterns were chosen from the failed Windows and macOS
+  jobs of 14 days and the last 300 merged commits. A failed result is remembered; a kill, a network error or
   a command that cannot run is not. The
   checks run with a private git index that holds the whole tree, so
   `changed-files.sh` sees untracked files as staged; the index of `/workspace`

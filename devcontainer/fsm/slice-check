@@ -15,6 +15,14 @@ failure:
   complexity         make complexity-check
   duplication        make duplication-check
   log-injection      make lint-log-injection
+  timing-tests       lines that the slice adds to a _test.go file and that wait on real
+                     time with a short limit: a poll (`Eventually`) or a `time.After`
+                     that fails the test, of 10s or less, and a check that real time
+                     took less than 10s. These pass on a fast Linux host and fail on
+                     a slow Windows or macOS runner. Let a line through with
+                     `//timing:justified -- <reason>` on the same line (no reason, no
+                     pass). A poll of 10 to 30s and a `time.Sleep` of 100ms or more
+                     print a hint only.
   license-headers    make check-license-headers
   architecture       make check-architecture
   vet-windows        go vet (the checks of `go test`) for GOOS=windows, on the
@@ -526,6 +534,307 @@ def lint_run(ctx, log, limit, goos):
             "note": f"{len(pkgs)} changed packages"}
 
 
+# --- timing-tests: Go tests that depend on real time ---------------------------
+# A test with a short real-time limit passes on a fast Linux host and fails on a
+# slow Windows or macOS runner. Only the lines that the slice ADDS count.
+
+#: A wait or limit shorter than this fails on a slow runner.
+SLOW_RUNNER_SECS = 30
+_TIMING_OK_RE = re.compile(r"//\s*timing:justified\s*--\s*\S")
+_UNITS = {"Nanosecond": 1e-9, "Microsecond": 1e-6, "Millisecond": 1e-3, "Second": 1.0,
+          "Minute": 60.0, "Hour": 3600.0}
+_DUR_TOKEN_RE = re.compile(r"\s*(?:(?P<num>\d[\d_]*(?:\.\d+)?)|time\.(?P<unit>[A-Z][a-z]+)|(?P<op>[*()]))")
+
+
+def go_code_view(src):
+    """(code, comments): for each line of Go source, the code with comments removed
+    and the contents of strings and runes blanked (the quotes stay), and the comment
+    text of that line. A comment or a string in the text never counts as code."""
+    code, comments = [], []
+    cur, com = [], []
+    state = None          # None, "line", "block", "str", "raw", "rune"
+    i, n = 0, len(src)
+
+    def newline():
+        nonlocal cur, com
+        code.append("".join(cur))
+        comments.append("".join(com))
+        cur, com = [], []
+
+    while i < n:
+        c = src[i]
+        two = src[i:i + 2]
+        if c == "\n":
+            if state in ("line", "str", "rune"):
+                state = None
+            newline()
+            i += 1
+            continue
+        if state == "line":
+            com.append(c)
+        elif state == "block":
+            com.append(c)
+            if two == "*/":
+                com.append("/")
+                i += 1
+                state = None
+        elif state in ("str", "rune"):
+            if c == "\\":
+                i += 1
+            elif c == ('"' if state == "str" else "'"):
+                cur.append(c)
+                state = None
+        elif state == "raw":
+            if c == "`":
+                cur.append(c)
+                state = None
+        elif two == "//":
+            state = "line"
+            com.append(two)
+            i += 1
+        elif two == "/*":
+            state = "block"
+            com.append(two)
+            i += 1
+        elif c == '"':
+            state = "str"
+            cur.append(c)
+        elif c == "'":
+            state = "rune"
+            cur.append(c)
+        elif c == "`":
+            state = "raw"
+            cur.append(c)
+        else:
+            cur.append(c)
+        i += 1
+    newline()
+    return code, comments
+
+
+def go_duration_secs(expr):
+    """Seconds of a Go duration constant such as `500*time.Millisecond`,
+    `2 * time.Second` or `time.Minute`; None for anything else (a named constant, a
+    variable, a call): a value that cannot be read gives no finding."""
+    pos, total, seen_unit, need_operand = 0, 1.0, False, True
+    expr = expr.strip()
+    depth = 0
+    while pos < len(expr):
+        m = _DUR_TOKEN_RE.match(expr, pos)
+        if not m:
+            return None
+        pos = m.end()
+        if m.group("num"):
+            if not need_operand:
+                return None
+            total *= float(m.group("num").replace("_", ""))
+            need_operand = False
+        elif m.group("unit"):
+            unit = _UNITS.get(m.group("unit"))
+            if unit is None or not need_operand or seen_unit:
+                return None
+            total *= unit
+            seen_unit, need_operand = True, False
+        elif m.group("op") == "*":
+            if need_operand:
+                return None
+            need_operand = True
+        elif m.group("op") == "(":
+            if not need_operand:
+                return None
+            depth += 1
+        else:
+            depth -= 1
+            if depth < 0 or need_operand:
+                return None
+    if need_operand or depth or not seen_unit:
+        return None
+    return total
+
+
+def split_call_args(text, open_at):
+    """The arguments of the call whose `(` is at open_at in text, as
+    [(start offset, text)]; None when the call does not close."""
+    depth, start, args = 0, open_at + 1, []
+    for k in range(open_at, len(text)):
+        c = text[k]
+        if c in "([{":
+            depth += 1
+        elif c in ")]}":
+            depth -= 1
+            if depth == 0:
+                tail = text[start:k]
+                if tail.strip():
+                    args.append((start, tail))
+                return args
+        elif c == "," and depth == 1:
+            args.append((start, text[start:k]))
+            start = k + 1
+    return None
+
+
+#: The limit of a poll that is a finding (at most), and the top of the hint range.
+POLL_FINDING_MAX_SECS = 10
+_GUARD_FAIL_RE = re.compile(r"\b(?:t\.(?:Fatal|Fatalf|Error|Errorf|FailNow)|(?:require|assert)\.Fail(?:Now)?)\s*\(")
+_CASE_RECEIVE_RE = re.compile(r"<-\s*$")
+_SLEEP_HINT_MIN_SECS = 0.1
+MAX_HINTS = 5
+
+#: (rule, pattern of the call, index of the argument that holds the limit, the limit
+#: counts when its seconds are at most this (or less than, with strict), the sentence
+#: after the rule name, the check of the other arguments)
+_TIMING_RULES = (
+    ("short-poll", re.compile(r"\bEventually(?:WithT)?f?\s*\("), 2, POLL_FINDING_MAX_SECS, False,
+     "gives up after {secs}s; a slow Windows or macOS runner needs {slow}s or more, and a "
+     "longer limit costs nothing when the test passes", "poll"),
+    ("short-guard", re.compile(r"\btime\.After\s*\("), 0, POLL_FINDING_MAX_SECS, False,
+     "the test fails after {secs}s of waiting; wait {slow}s or more (a wait on a channel "
+     "ends at the first event, so it costs nothing when the test passes)", "guard"),
+    ("wall-bound", re.compile(r"\b(?:Less|LessOrEqual)f?\s*\("), 2, POLL_FINDING_MAX_SECS, True,
+     "asserts that real time took less than {secs}s, which a slow runner does not keep; "
+     "assert on an event, a fake clock or testing/synctest", "wall"),
+)
+_TIMING_ALLOW = "or write //timing:justified -- <reason> on the line"
+
+
+def _fmt_secs(x):
+    return f"{x:g}"
+
+
+def timing_findings(src, added):
+    """([(line, rule, text)], [(line, text)]): the findings and the hints for the
+    lines in `added` (a set of line numbers) of the Go source `src`. A finding is a
+    wait that a slow runner breaks: a poll (`Eventually`) of at most 10s, a
+    `time.After` of at most 10s whose case fails the test, a check that real time
+    took less than 10s. A hint is not a finding: a poll of 10 to 30s, a
+    `time.Sleep` of 100ms or more. A line with `//timing:justified -- <reason>`
+    (a reason is needed) is let through."""
+    code, comments = go_code_view(src)
+    text = "\n".join(code)
+    starts = [0]
+    for ln in code:
+        starts.append(starts[-1] + len(ln) + 1)
+
+    def line_of(off):
+        lo, hi = 0, len(code)
+        while lo < hi - 1:
+            mid = (lo + hi) // 2
+            if starts[mid] <= off:
+                lo = mid
+            else:
+                hi = mid
+        return lo + 1
+
+    def allowed(*lines):
+        return any(_TIMING_OK_RE.search(comments[x - 1]) for x in lines if 1 <= x <= len(comments))
+
+    def first_nonblank(args_start, arg):
+        return line_of(args_start + len(arg) - len(arg.lstrip()))
+
+    found, hints = set(), set()
+    for rule, pat, idx, top, strict, why, kind in _TIMING_RULES:
+        for m in pat.finditer(text):
+            args = split_call_args(text, m.end() - 1)
+            if not args or len(args) <= idx:
+                continue
+            secs = go_duration_secs(args[idx][1])
+            if secs is None:
+                continue
+            first = line_of(m.start())
+            at = first_nonblank(args[idx][0], args[idx][1])
+            if not ({first, at} & added) or allowed(first, at):
+                continue
+            if kind == "wall" and (len(args) < 2 or "time.Since(" not in args[1][1]):
+                continue
+            if kind == "poll" and len(args) > 1 and "time.Now(" in args[1][1]:
+                continue                  # a poll of the clock itself: slow is fine
+            if kind == "guard":
+                if not _CASE_RECEIVE_RE.search(text[max(0, m.start() - 8):m.start()]):
+                    continue
+                if not any(_GUARD_FAIL_RE.search(x) for x in code[first - 1:first + 2]):
+                    continue
+            if secs < top or (secs == top and not strict):
+                found.add((at, rule, f"{rule}: " + why.format(secs=_fmt_secs(secs), slow=SLOW_RUNNER_SECS)
+                           + f". If you must keep it, {_TIMING_ALLOW}."))
+            elif kind == "poll" and secs < SLOW_RUNNER_SECS:
+                hints.add((at, f"poll of {_fmt_secs(secs)}s (a slow runner may need {SLOW_RUNNER_SECS}s)"))
+    for m in re.finditer(r"\btime\.Sleep\s*\(", text):
+        args = split_call_args(text, m.end() - 1)
+        secs = go_duration_secs(args[0][1]) if args else None
+        at = line_of(m.start())
+        if secs is not None and secs >= _SLEEP_HINT_MIN_SECS and at in added and not allowed(at):
+            hints.add((at, f"time.Sleep of {_fmt_secs(secs)}s: if a check follows it, wait for an event "
+                           f"or poll with a limit of {SLOW_RUNNER_SECS}s or more"))
+    return sorted(found), sorted(hints)
+
+
+def added_test_lines(ctx):
+    """({path: set of added line numbers}, text of the removed lines): the _test.go
+    files that the slice changes against the merge base. A new file adds all its
+    lines. An added line that the same diff removes somewhere (moved code) does not
+    count, as in scripts/fsm/banned_phrases.py."""
+    out, removed = {}, set()
+    for path in ctx.changed:
+        if not path.endswith("_test.go") or "/vendor/" in "/" + path:
+            continue
+        full = os.path.join(WORKSPACE, path)
+        if not os.path.isfile(full):
+            continue
+        code, _ = run_git("cat-file", "-e", f"{ctx.merge_base}:{path}")
+        if code != 0:
+            with open(full, encoding="utf-8", errors="replace") as fh:
+                out[path] = set(range(1, len(fh.read().splitlines()) + 1))
+            continue
+        code, diff = run_git("diff", "-U0", "--no-renames", "--no-ext-diff", ctx.merge_base,
+                             "--", path)
+        if code != 0:
+            continue
+        lines, num = set(), 0
+        for raw in diff.decode("utf-8", "replace").splitlines():
+            m = re.match(r"@@ -\S+ \+(\d+)(?:,\d+)? @@", raw)
+            if m:
+                num = int(m.group(1))
+            elif raw.startswith("+") and not raw.startswith("+++"):
+                lines.add(num)
+                num += 1
+            elif raw.startswith("-") and not raw.startswith("---"):
+                removed.add(raw[1:].strip())
+        out[path] = lines
+    return out, removed
+
+
+def timing_check(ctx, log, limit):
+    """Go tests that depend on real time, in the lines that the slice adds."""
+    start = time.monotonic()
+    added, removed = added_test_lines(ctx)
+    findings, hints = [], []
+    for path, lines in sorted(added.items()):
+        try:
+            with open(os.path.join(WORKSPACE, path), encoding="utf-8", errors="replace") as fh:
+                src = fh.read()
+        except OSError:
+            continue
+        src_lines = src.splitlines()
+        new = {n for n in lines if 1 <= n <= len(src_lines) and src_lines[n - 1].strip() not in removed}
+        if not new:
+            continue
+        f, h = timing_findings(src, new)
+        findings += [(path, n, text) for n, _, text in f]
+        hints += [(path, n, text) for n, text in h]
+    with open(log, "w", encoding="utf-8") as fh:
+        for path, n, text in findings:
+            fh.write(f"{path}:{n}: {text}\n")
+    res = {"state": "fail" if findings else "ok", "secs": time.monotonic() - start,
+           "rc": 1 if findings else 0,
+           "note": f"{len(added)} changed test files"}
+    if hints:
+        shown = [f"hint {p}:{n}: {t}" for p, n, t in hints[:MAX_HINTS]]
+        if len(hints) > MAX_HINTS:
+            shown.append(f"... {len(hints) - MAX_HINTS} more hints")
+        res["hints"] = shown
+    return res
+
+
 def build_checks():
     """(name, go_only, runner), cheapest first."""
     return [
@@ -533,6 +842,7 @@ def build_checks():
         ("complexity", True, make_check("complexity-check")),
         ("duplication", True, make_check("duplication-check")),
         ("log-injection", True, make_check("lint-log-injection")),
+        ("timing-tests", True, timing_check),
         ("license-headers", False, make_check("check-license-headers")),
         ("architecture", False, make_check("check-architecture")),
         ("vet-windows", True, go_vet_check("windows")),
@@ -684,6 +994,8 @@ def main(argv=None):
                 extra = f"killed after {res['secs']:.0f}s; call again" + (f" ({extra})" if extra else "")
             print(f"  {tag} {name} {res['secs']:.0f}s"
                   f"{' (remembered)' if remembered else ''}{': ' + extra if extra else ''}")
+            for line in res.get("hints", []):
+                print(f"       {line}")
             if res["state"] == "fail":
                 for line in res.get("lines", []):
                     print(f"       {line}")

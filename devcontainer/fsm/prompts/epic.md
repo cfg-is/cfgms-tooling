@@ -72,13 +72,22 @@ by itself: it builds, its tests pass, and it can merge alone.
    still open (`not in this slice`).
 3. Run `slice-check` in `/workspace` first, with the Bash option `timeout: 3300000`
    (without it the default of about 2 minutes ends a cold run). It runs the cheap checks of the
-   validator (complexity, duplication, log injection, license headers,
+   validator (complexity, duplication, log injection, `timing-tests`, license headers,
    architecture, `go vet` for Windows and macOS, lint of the changed packages,
    also for Windows) in 50 seconds when the caches are warm and 5 to 6 minutes on a cold first
    run (measured: 53 s and 320 to 363 s) and prints only what fails. Fix what it names and
    run it again; a result for the same files is remembered. When it exits 3,
    run it again: it stops starting checks after 480 seconds and goes on where
    it stopped. It names what it did not check; the validator still runs all.
+   `timing-tests` fails on a line that your slice adds to a `_test.go` file and that
+   waits on real time with a short limit: `Eventually` or a `time.After` case that
+   fails the test with 10 s or less, or a check that real time took less than 10 s.
+   Such a test passes on a fast Linux host and fails on a slow Windows or macOS
+   runner. Wait for an event or a channel, or poll with a limit of 30 s or more (a
+   long limit costs nothing when the test passes), or use a fake clock or
+   `testing/synctest`. A line you keep gets `//timing:justified -- <reason>` on the
+   same line; an empty reason does not count. A `time.Sleep` of 100 ms or more is
+   only a hint.
    `slice-submit` sends nothing (exit 2, no round used) until `slice-check`
    passed for the files as they are now. A check that is broken on the base
    branch, or a process that was killed, is the only reason for
