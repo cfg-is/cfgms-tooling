@@ -345,6 +345,58 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(len(Upstream.seen), 5)  # loadCodeAssist and the four that passed
         self.assertNotIn("other-proj", open(self.stats_path).read())
 
+    def test_only_one_plain_json_object_is_forwarded(self):
+        self.start(model="m1")
+        bad = [
+            ("protobuf type", b'{"a": 1}', {"Content-Type": "application/x-protobuf"}),
+            ("text type", b'{"a": 1}', {"Content-Type": "text/plain"}),
+            ("other charset", b'{"a": 1}', {"Content-Type": "application/json; charset=utf-16"}),
+            ("encoded", b'{"a": 1}', {"Content-Encoding": "gzip"}),
+            ("byte order mark", b'\xef\xbb\xbf{"a": 1}', {}),
+            ("utf-16", '{"a": 1}'.encode("utf-16"), {}),
+            ("not utf-8", b'{"a": "\xff"}', {}),
+            ("duplicate key", b'{"project": "proj-1", "project": "x"}', {}),
+            ("duplicate nested", b'{"a": {"model": "m1", "model": "m1"}}', {}),
+            ("duplicate by escape", b'{"project": "x", "pro\\u006aect": "y"}', {}),
+            ("nan", b'{"a": NaN}', {}),
+            ("text after", b'{"a": 1} {"b": 2}', {}),
+            ("array", b'[{"a": 1}]', {}),
+            ("scalar", b'"project"', {}),
+            ("empty", b"", {}),
+            ("too deep", b'{"a":' * 200 + b"1" + b"}" * 200, {}),
+            ("very deep", b"[" * 100000, {}),
+        ]
+        for label, body, headers in bad:
+            self.assertEqual(self.call(body=body, headers=headers)[0], 403, label)
+        self.assertEqual(Upstream.seen, [])
+        self.assertEqual(self.stats()["refused_bodies"], len(bad))
+        # the plain form passes, also with a charset
+        self.assertEqual(self.call(body=b'{"model": "m1"}', headers={"Content-Type": "application/json; charset=UTF-8"})[0], 200)
+
+    def test_project_and_model_are_looked_for_at_every_depth_and_in_both_spellings(self):
+        self.start(model="m1")
+        self.assertEqual(self.call(path="/v1internal:loadCodeAssist")[0], 200)  # learns proj-1
+        ok = [{"request": {"model": "m1", "project": "proj-1"}}, {"a": [{"cloudaicompanionProject": "proj-1"}]},
+              {"x": {"y": {"cloudaicompanion_project": "projects/proj-1", "model": "m1"}}}, {"project": None, "model": ""}]
+        for body in ok:
+            self.assertEqual(self.call(body=json.dumps(body).encode())[0], 200, body)
+        refused = [{"request": {"model": "dearer"}}, {"a": [{"project": "other"}]}, {"a": [[{"model": "dearer"}]]},
+                   {"cloudaicompanion_project": "other"}, {"Project": "other"}, {"x": {"cloudaicompanionProject": "other"}},
+                   {"request": {"project": ["proj-1"]}}, {"model": 5}, {"x": {"MODEL": "dearer"}}, {"project": 7}]
+        for body in refused:
+            self.assertEqual(self.call(body=json.dumps(body).encode())[0], 403, body)
+        self.assertEqual(len(Upstream.seen), 1 + len(ok))
+
+    def test_the_load_code_assist_request_may_not_name_another_project_either(self):
+        self.start(model="m1")
+        self.assertEqual(self.call(path="/v1internal:loadCodeAssist", body=b'{"cloudaicompanionProject": "other"}')[0], 403)
+        self.assertEqual(self.call(path="/v1internal:loadCodeAssist", body=b'{"metadata": {"project": "other"}}')[0], 403)
+        self.assertEqual(Upstream.seen, [])
+        self.assertEqual(self.call(path="/v1internal:loadCodeAssist", body=b'{"metadata": {"ideType": "x"}}')[0], 200)
+        # once the answer named the project, a later request may use that one and no other
+        self.assertEqual(self.call(path="/v1internal:loadCodeAssist", body=b'{"cloudaicompanionProject": "proj-1"}')[0], 200)
+        self.assertEqual(self.call(path="/v1internal:loadCodeAssist", body=b'{"cloudaicompanionProject": "other"}')[0], 403)
+
     def test_without_a_configured_model_the_model_is_not_checked(self):
         self.start()
         self.assertEqual(self.call(body=b'{"model": "anything"}')[0], 200)

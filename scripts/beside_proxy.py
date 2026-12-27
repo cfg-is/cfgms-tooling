@@ -249,25 +249,74 @@ def learn_projects(raw):
     return out
 
 
-def body_refusal(body, counter):
-    """None, or "project" / "model" with the cleaned value: the body names a project this run was not
-    given, or a model that is not the configured one."""
+class BadBody(Exception):
+    """The body is not exactly one plain JSON object with unique keys in UTF-8 without a mark."""
+
+
+JSON_TYPE = re.compile(r"^application/json(?:\s*;\s*charset=utf-8)?$", re.I)
+MAX_DEPTH = 64
+
+
+def parse_strict(body):
+    """The one JSON object in `body`, or BadBody. No byte-order mark, no other encoding, no duplicate key at any
+    depth, no NaN or Infinity, no text after the object."""
+    if body.startswith(b"\xef\xbb\xbf"):
+        raise BadBody("mark")
+
+    def pairs(items):
+        keys = [k for k, _ in items]
+        if len(set(keys)) != len(keys):
+            raise BadBody("duplicate key")
+        return dict(items)
+
+    def constant(name):
+        raise BadBody("constant")
+
     try:
-        obj = json.loads(body.decode("utf-8"))
-    except ValueError:
-        return None
+        obj = json.loads(body.decode("utf-8"), object_pairs_hook=pairs, parse_constant=constant)
+    except (ValueError, RecursionError):  # UnicodeDecodeError is a ValueError
+        raise BadBody("not json")
     if not isinstance(obj, dict):
-        return None
-    project = obj.get("project")
-    if project not in (None, ""):
-        with counter["lock"]:
-            known = set(counter["projects"])
-        if not isinstance(project, str) or project not in known:
-            return "project", ""
-    model = obj.get("model")
-    if counter["models"] and model not in (None, ""):
-        if not isinstance(model, str) or model not in counter["models"]:
-            return "model", clean_key("", str(model))[:60].strip()
+        raise BadBody("not an object")
+    return obj
+
+
+def all_pairs(obj):
+    """Every (key, value) at every depth, lists included. BadBody when the nesting is too deep."""
+    stack = [(obj, 0)]
+    while stack:
+        node, depth = stack.pop()
+        if depth > MAX_DEPTH:
+            raise BadBody("too deep")
+        if isinstance(node, dict):
+            for k, v in node.items():
+                yield k, v
+                stack.append((v, depth + 1))
+        elif isinstance(node, list):
+            for v in node:
+                stack.append((v, depth + 1))
+
+
+def _norm(key):
+    return str(key).lower().replace("_", "")
+
+
+PROJECT_KEYS = {"project", "cloudaicompanionproject"}
+
+
+def body_refusal(obj, counter):
+    """None, or "project" / "model" with the cleaned value: some key at ANY depth names a project this run was
+    not given, or a model that is not the configured one. Both spellings of a name (camelCase, snake_case) count."""
+    with counter["lock"]:
+        known = set(counter["projects"])
+    for key, val in all_pairs(obj):
+        n = _norm(key)
+        if n in PROJECT_KEYS:
+            if val not in (None, "") and (not isinstance(val, str) or val not in known):
+                return "project", ""
+        elif n == "model" and counter["models"]:
+            if val not in (None, "") and (not isinstance(val, str) or val not in counter["models"]):
+                return "model", clean_key("", str(val))[:60].strip()
     return None
 
 
@@ -368,8 +417,8 @@ class Stats:
 
     def refused_body(self, kind, value):
         with self.lock:
-            self.d["refused_projects" if kind == "project" else "refused_models_count"] = \
-                self.d.get("refused_projects" if kind == "project" else "refused_models_count", 0) + 1
+            field = {"project": "refused_projects", "body": "refused_bodies"}.get(kind, "refused_models_count")
+            self.d[field] = self.d.get(field, 0) + 1
             if kind == "model" and value and value not in self.d["refused_models"] and len(self.d["refused_models"]) < 10:
                 self.d["refused_models"].append(value)
 
@@ -388,17 +437,11 @@ class Stats:
             os.replace(tmp, self.path)
 
 
-def strip_server_tools(body):
+def strip_server_tools(body, obj):
     """(new body bytes, number removed, top-level keys, tool keys). Only a JSON object is touched.
 
     Tool entries of a model request look like {"googleSearch": {}} or hold
     function declarations; an entry that names a server-side tool is removed."""
-    try:
-        obj = json.loads(body.decode("utf-8"))
-    except (ValueError, UnicodeDecodeError):
-        return body, 0, [], []
-    if not isinstance(obj, dict):
-        return body, 0, [], []
     removed, tool_keys = 0, []
 
     def clean(node):
@@ -558,23 +601,28 @@ def handle(conn, ctx, login_file, stats, counter, renew):
         except (ValueError, OSError):
             _reply(tls, 400, "Bad Request")
             return
-        stats.note_keys("body_types", [(hmap.get("content-type", "none").split(";")[0] + " " + hmap.get("content-encoding", "plain"))])
-        if not ("json" in hmap.get("content-type", "").lower() and "content-encoding" not in hmap):
-            stats.add(uninspected_bodies=1)
-        if "json" in hmap.get("content-type", "").lower() and "content-encoding" not in hmap:
-            body, removed, keys, tkeys = strip_server_tools(body)
-            stats.note_keys("body_keys", keys)
-            stats.note_keys("tool_keys", tkeys)
-            if removed:
-                stats.add(stripped_server_tools=removed)
-        if path not in SCRUB_FIRST:
-            why = body_refusal(body, counter)
-            if why:
-                stats.refused(method, path)
-                stats.refused_body(why[0], why[1])
-                stats.flush()
-                _reply(tls, 403, "Refused")
-                return
+        stats.note_keys("body_types", [(hmap.get("content-type", "none").split(";")[0][:40] + " " + hmap.get("content-encoding", "plain")[:20])])
+        why = None
+        obj = None
+        if not JSON_TYPE.match(hmap.get("content-type", "")) or "content-encoding" in hmap:
+            why = ("body", "")
+        else:
+            try:
+                obj = parse_strict(body)
+                why = body_refusal(obj, counter)
+            except BadBody:
+                why = ("body", "")
+        if why:
+            stats.refused(method, path)
+            stats.refused_body(why[0], why[1])
+            stats.flush()
+            _reply(tls, 403, "Refused")
+            return
+        body, removed, keys, tkeys = strip_server_tools(body, obj)
+        stats.note_keys("body_keys", keys)
+        stats.note_keys("tool_keys", tkeys)
+        if removed:
+            stats.add(stripped_server_tools=removed)
         token = ensure_token(login_file, renew[0], renew[1])
         if token is None:
             stats.add(no_token=1)
