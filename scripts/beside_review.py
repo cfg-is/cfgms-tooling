@@ -53,6 +53,7 @@ import time
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import verdict_contract as vc  # noqa: E402
+import beside_proxy  # noqa: E402
 
 REPO = "cfg-is/cfgms"
 ROLE_AGENTS = {"acceptance-review": "acceptance-reviewer"}
@@ -217,9 +218,23 @@ def decide_public(pr):
 # --------------------------------------------------------------------------
 # Collecting the input (host side, before the container exists)
 # --------------------------------------------------------------------------
-def unpack_snapshot(tar_path, dest):
+# Files and folders that a command-line agent may LOAD as settings, tools or
+# instructions (an MCP server, allowed tools, a prompt). For agy and Codex the
+# snapshot leaves them out, in every folder; the model is told when the PR
+# changes one of them (input/omitted.md).
+OMIT_DIRS = (".gemini", ".agents", ".codex", ".claude")
+OMIT_FILES = (".mcp.json", "GEMINI.md", "AGENTS.md", "CLAUDE.md")
+
+
+def omitted_rel(rel):
+    return any(p in OMIT_DIRS for p in rel) or rel[-1] in OMIT_FILES
+
+
+def unpack_snapshot(tar_path, dest, omitted=None):
     """Unpack the GitHub tarball without its top folder: regular files and
-    folders only, no link, no device, no path outside `dest`."""
+    folders only, no link, no device, no path outside `dest`. When `omitted`
+    is a list, the agent-settings files (OMIT_DIRS, OMIT_FILES) are left out
+    and their paths are added to it."""
     total = count = 0
     with tarfile.open(tar_path, "r:*") as tf:
         for m in tf:
@@ -232,6 +247,10 @@ def unpack_snapshot(tar_path, dest):
             if not (m.isfile() or m.isdir()):
                 continue
             if any(p == ".git" for p in rel):
+                continue
+            if omitted is not None and omitted_rel(rel):
+                if m.isfile():
+                    omitted.append("/".join(rel))
                 continue
             target = os.path.join(dest, *rel)
             if m.isdir():
@@ -272,7 +291,7 @@ def strip_frontmatter(text):
     return text
 
 
-def collect(pull, issues, head, role, role_prompt, work):
+def collect(pull, issues, head, role, role_prompt, work, provider=None):
     """Write everything the container may read. Returns (snapshot_dir, input_dir).
     Raises NoVerdict(reason) when a part cannot be collected."""
     inp = os.path.join(work, "input")
@@ -331,7 +350,16 @@ def collect(pull, issues, head, role, role_prompt, work):
     if gh_get(f"repos/{REPO}/tarball/{head}", out_file=tar_path, timeout=900) is None:
         raise NoVerdict("input_snapshot_unavailable")
     try:
-        unpack_snapshot(tar_path, snap)
+        omitted = [] if provider in ("agy", "codex") else None
+        unpack_snapshot(tar_path, snap, omitted)
+        if omitted:
+            diff_text = diff.decode("utf-8", "replace")
+            touched = sorted(x for x in omitted if x in diff_text)
+            if touched:
+                with open(os.path.join(inp, "omitted.md"), "w", encoding="utf-8") as fh:
+                    fh.write("This PR changes files that were LEFT OUT of the source you can read, because a tool "
+                             "could load them as settings or instructions: " + ", ".join(touched[:40])
+                             + ". Their changes are in the diff only.\n")
     except (tarfile.TarError, OSError, EOFError):
         raise NoVerdict("input_snapshot_bad")
     finally:
@@ -359,13 +387,13 @@ def state_label(base):
     return hashlib.sha256(os.path.realpath(base).encode()).hexdigest()[:12]
 
 
-def beside_containers(base, all_states=False):
+def beside_containers(base, all_states=False, provider=None):
     """Names of the containers this command started for this state folder
     (labels cfg-beside=true and cfg-beside-state=<hash>); None when podman
     cannot be asked."""
     cmd = [podman_bin(), "ps"] + (["-a"] if all_states else []) + [
-        "--filter", "label=cfg-beside=true", "--filter", f"label=cfg-beside-state={state_label(base)}",
-        "--format", "{{.Names}}"]
+        "--filter", "label=cfg-beside=true", "--filter", f"label=cfg-beside-state={state_label(base)}"] + (
+        ["--filter", f"label=cfg-beside-provider={provider}"] if provider else []) + ["--format", "{{.Names}}"]
     try:
         p = subprocess.run(cmd, env=podman_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, timeout=60)
@@ -380,7 +408,7 @@ def acquire_slot(base, provider):
     """One of N slots (a lock file each, held until this process ends). A slot
     also stays taken while a labelled container of an earlier run still lives
     (a run that was killed): the running count is checked after the lock."""
-    n = int(os.environ.get("CFGMS_BESIDE_SLOTS", str(PROVIDER_SLOTS[provider])))
+    n = int(os.environ.get(f"CFGMS_BESIDE_SLOTS_{provider.upper()}", str(PROVIDER_SLOTS[provider])))
     wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
     slots = os.path.join(base, ".slots")
     private_dir(slots)
@@ -397,7 +425,7 @@ def acquire_slot(base, provider):
             # Taken slots: every held lock counts, also the one of a run whose
             # container has not started yet; and every container no live run owns
             # (a run that was killed). When podman cannot be asked, wait.
-            orphans = orphan_containers(base)
+            orphans = orphan_containers(base, provider)
             if orphans is not None and held_slots(slots, provider, n) + len(orphans) <= n:
                 return fd
             os.close(fd)
@@ -442,11 +470,11 @@ def live_container_names(base):
     return live
 
 
-def orphan_containers(base):
+def orphan_containers(base, provider=None):
     """Containers of this state folder that no live run owns; None when podman
     cannot be asked. (Listed first, then the folders are read: a run that starts
     in between has its folder, but its container is not in the list.)"""
-    names = beside_containers(base, all_states=True)
+    names = beside_containers(base, all_states=True, provider=provider)
     if names is None:
         return None
     live = live_container_names(base)
@@ -582,26 +610,32 @@ def ollama_mounts(provider, tooling, work):
 
 
 # --------------------------------------------------------------------------
-# agy and Codex: the login is a PRIVATE COPY with no refresh token
+# agy: NO real token in the container
 # --------------------------------------------------------------------------
-# Both are agents with their own tools, and agy's file tool can read outside
-# its workspace (measured), so the model may be able to read its own login
-# copy. What the container holds is therefore the smallest thing that works:
-#   - a copy of the ACCESS token only (agy: valid for about one hour; the host
-#     checks it lasts the whole run). The refresh token is replaced by a dummy.
-#     A copy that could refresh would rotate the host's login if the provider
-#     rotates refresh tokens; with the dummy a refresh can only fail, so the
-#     host's login cannot be changed by a run. The sign-in host is not
-#     reachable from the container either (the egress fragments).
-#   - the copy lives in this run's work folder (mode 700, files 600) and is
-#     removed when the run ends, on SIGTERM/SIGINT/SIGHUP, and by the sweep.
-#   - the host refuses an answer, and redacts the container tail, when it
-#     holds any value of the original login (credential_in_output).
-REFRESH_DUMMY = "removed-by-beside-review"
-CREDENTIAL_SECRETS = []  # values the answer files and the tail must never hold
+# The agy login asks for the scope cloud-platform and agy runs its own tools
+# over text written by others (its file tool can read outside its workspace),
+# so a real token in the container could open the user's cloud projects. The
+# container therefore gets dummy login files and NO network; a proxy on this
+# host (beside_proxy.py, a child of this process) holds the real login:
+#   - it reads the real access token from the user's own login file at the
+#     start of each request, so the user's own agy can renew it. This code
+#     NEVER writes to the login files (the host files are only read);
+#   - it forwards only to the one model host, only a short list of request
+#     paths, over verified TLS, with a CA made for this run (the key stays on
+#     the host and goes with the work folder);
+#   - it keeps counters only, never a header or a body (the record's `proxy`).
+# Only an agy run gets a proxy: it is started inside agy_mounts, which only
+# run_container calls, after the item was shown to be public and its input
+# was collected.
+# Codex is NOT released: it would need the same design, and it cannot be
+# tested without a subscription. A real run ends provider_not_released; there
+# is no switch in the environment.
+DUMMY = "removed-by-beside-review"
+CREDENTIAL_SECRETS = []  # values the answer files and the tail must never hold (plain check)
 AGY_TOKEN_REL = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
 AGY_SCOPE_REL = os.path.join(".config", "antigravity", "credential-user-scope")
 MIN_SECRET_LEN = 16
+PROXY = {"proc": None, "stats": None}
 
 
 def _json_walk(node, visit):
@@ -670,32 +704,81 @@ def agy_token(home):
     return data
 
 
-def ensure_agy_login_lasts(home, need_seconds):
-    """The host login must last the whole run, or agy (which cannot refresh in
-    the container) would fail half way. When it does not, the user's own agy is
-    asked for the quota (`agy usage`: no model call), which refreshes the host
-    login the way agy always does. Returns an error token or None."""
+def ensure_agy_login_lasts(home, need_seconds=None):
+    """The host login must give a token now (the proxy asks again for each
+    request). beside_proxy.ensure_token renews it through agy's own `usage`
+    call when it has run out, with a small environment; see there for what that
+    touches. Returns an error token or None."""
     data = agy_token(home)
     if data is None:
         return "credential_unavailable"
-    left = seconds_left(data["token"].get("expiry"))
-    if left is None:
-        return "credential_unreadable"
-    if left < need_seconds:
-        binp = agy_binary()
-        if not binp:
-            return "cli_unavailable"
-        env = dict(os.environ)
-        env["HOME"] = home
+    binp = agy_binary()
+    if not binp:
+        return "cli_unavailable"
+    login = os.path.join(home, AGY_TOKEN_REL)
+    return None if beside_proxy.ensure_token(login, binp, home) else "login_expiring"
+
+
+def stop_proxy():
+    proc = PROXY["proc"]
+    PROXY["proc"] = None
+    if proc is not None:
         try:
-            subprocess.run([binp, "usage"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=120, check=False)
+            proc.terminate()
+            proc.wait(timeout=10)
         except (OSError, subprocess.TimeoutExpired):
-            return "login_expiring"
-        data = agy_token(home)
-        left = seconds_left(data["token"].get("expiry")) if data else None
-        if left is None or left < need_seconds:
-            return "login_expiring"
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def proxy_stats():
+    """The counters of the proxy (counts and paths, no header, no body), or None."""
+    path = PROXY["stats"]
+    raw = read_small(path) if path else None
+    try:
+        obj = json.loads(raw.decode("utf-8")) if raw else None
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def start_proxy(work, login_file):
+    """Start the proxy as a child; returns (socket dir, ca.pem path) or an error token."""
+    pdir = os.path.join(work, "proxy")      # host only: CA key, server key, stats
+    sdir = os.path.join(work, "sock")       # mounted: the socket
+    _private_dirs(pdir)
+    os.makedirs(sdir, mode=0o755, exist_ok=True)
+    os.chmod(sdir, 0o755)
+    tool = os.path.join(HERE, "beside_proxy.py")
+    try:
+        subprocess.run([sys.executable, "-I", tool, "make-ca", pdir], check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return "proxy_start_failed"
+    sock = os.path.join(sdir, "p.sock")
+    PROXY["stats"] = os.path.join(pdir, "stats.json")
+    trace = os.environ.get("CFGMS_BESIDE_PROXY_TRACE")
+    if trace:  # a test hook: one line for each proxy start
+        with open(trace, "a") as fh:
+            fh.write("start\n")
+    try:
+        PROXY["proc"] = subprocess.Popen(
+            [sys.executable, "-I", tool, "serve", "--socket", sock, "--cert", os.path.join(pdir, "server.pem"),
+             "--key", os.path.join(pdir, "server.key"), "--login", login_file, "--stats", PROXY["stats"],
+             "--agy-bin", agy_binary() or "", "--agy-home", agy_login_home()],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    except OSError:
+        return "proxy_start_failed"
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not os.path.exists(sock):
+        if PROXY["proc"].poll() is not None:
+            return "proxy_start_failed"
+        time.sleep(0.05)
+    if not os.path.exists(sock):
+        return "proxy_start_failed"
     return None
 
 
@@ -704,20 +787,26 @@ def agy_mounts(tooling, work, timeout):
     binp = agy_binary()
     if not binp or not os.path.isfile(binp):
         return None, "cli_unavailable"
-    bad = ensure_agy_login_lasts(home, float(timeout) + 180)
+    bad = ensure_agy_login_lasts(home)
     if bad:
         return None, bad
-    data = agy_token(home)
-    secrets_ = []
-    _json_walk(data, lambda k, v: secrets_.append(v) if len(v) >= MIN_SECRET_LEN and k.lower().endswith("token") else None)
-    data["token"]["refresh_token"] = REFRESH_DUMMY
+    real = agy_token(home)
+    # the real token values are held in memory only for the plain output check
+    CREDENTIAL_SECRETS[:] = [v for k, v in real["token"].items()
+                             if isinstance(v, str) and len(v) >= MIN_SECRET_LEN and k.endswith("token")]
+    # dummy login: the same shape, nothing real, an expiry that does not make agy renew
+    fake = json.loads(json.dumps(real))
+    when = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6)
+    fake["token"] = {"access_token": DUMMY + "-access", "token_type": "Bearer", "refresh_token": DUMMY + "-refresh",
+                     "expiry": when.strftime("%Y-%m-%dT%H:%M:%S.000000000+00:00")}
+    if "id_token_email" in fake:
+        fake["id_token_email"] = "reviewer@example.invalid"
     ah = os.path.join(work, "agy-home")
     cli_dir = os.path.join(ah, ".gemini", "antigravity-cli")
     cfg_dir = os.path.join(ah, ".config", "antigravity")
     try:
         _private_dirs(ah, os.path.join(ah, ".gemini"), cli_dir, os.path.join(ah, ".config"), cfg_dir)
-        _private_copy(os.path.join(cli_dir, "antigravity-oauth-token-unified"), json.dumps(data).encode("utf-8"))
-        # an empty marker file that agy looks for before it reads the login
+        _private_copy(os.path.join(cli_dir, "antigravity-oauth-token-unified"), json.dumps(fake).encode("utf-8"))
         _private_copy(os.path.join(cli_dir, "antigravity-oauth-token-unified-session"), b"")
         scope = os.path.join(home, AGY_SCOPE_REL)
         if os.path.isfile(scope):
@@ -725,43 +814,17 @@ def agy_mounts(tooling, work, timeout):
                 _private_copy(os.path.join(cfg_dir, "credential-user-scope"), fh.read(4096))
     except OSError:
         return None, "credential_unreadable"
-    CREDENTIAL_SECRETS[:] = secrets_
-    return ["-v", f"{ah}:/home/agent/agy-home", "-v", f"{binp}:/usr/local/bin/agy:ro",
-            "-v", f"{tooling}/devcontainer/dnsmasq-allowlist-verdict.d/agy.conf:/etc/cfgms-egress/verdict.d/agy.conf:ro",
-            "-e", "CFGMS_VERDICT_AGY_HOME=/home/agent/agy-home"], None
-
-
-def codex_mounts(tooling, work):
-    src = os.path.join(os.environ.get("CFGMS_BESIDE_CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"),
-                       "auth.json")
-    data = load_login_json(src)
-    if data is None:
-        return None, "credential_unavailable"
-    secrets_ = []
-    _json_walk(data, lambda k, v: secrets_.append(v) if len(v) >= MIN_SECRET_LEN and k.lower().endswith(("token", "key")) else None)
-
-    def blank(node):
-        if isinstance(node, dict):
-            for k in list(node):
-                if k == "refresh_token" and isinstance(node[k], str):
-                    node[k] = REFRESH_DUMMY
-                else:
-                    blank(node[k])
-        elif isinstance(node, list):
-            for v in node:
-                blank(v)
-
-    blank(data)
-    ch = os.path.join(work, "codex-home")
-    try:
-        _private_dirs(ch)
-        _private_copy(os.path.join(ch, "auth.json"), json.dumps(data).encode("utf-8"))
-    except OSError:
-        return None, "credential_unreadable"
-    CREDENTIAL_SECRETS[:] = secrets_
-    return ["-v", f"{ch}:/home/agent/codex-home",
-            "-v", f"{tooling}/devcontainer/dnsmasq-allowlist-verdict.d/codex.conf:/etc/cfgms-egress/verdict.d/codex.conf:ro",
-            "-e", "CFGMS_VERDICT_CODEX_HOME=/home/agent/codex-home"], None
+    err = start_proxy(work, os.path.join(home, AGY_TOKEN_REL))
+    if err:
+        return None, err
+    host = "daily-cloudcode-pa.googleapis.com"
+    return ["--network=none", "--add-host", f"{host}:127.0.0.1",
+            "-v", f"{ah}:/home/agent/agy-home", "-v", f"{binp}:/usr/local/bin/agy:ro",
+            "-v", f"{os.path.join(work, 'sock')}:/proxy",
+            "-v", f"{os.path.join(work, 'proxy', 'ca.pem')}:/etc/cfgms-ca/ca.pem:ro",
+            "-v", f"{tooling}/devcontainer/scripts/verdict_forward.py:/opt/verdict/verdict_forward.py:ro",
+            "-e", "CFGMS_VERDICT_AGY_HOME=/home/agent/agy-home", "-e", "CFGMS_VERDICT_CA=/etc/cfgms-ca/ca.pem",
+            "-e", "CFGMS_VERDICT_PROXY_SOCKET=/proxy/p.sock"], None
 
 
 def provider_mounts(provider, tooling, work, timeout=None):
@@ -774,7 +837,7 @@ def provider_mounts(provider, tooling, work, timeout=None):
     if provider == "agy":
         return agy_mounts(tooling, work, timeout)
     if provider == "codex":
-        return codex_mounts(tooling, work)
+        return None, "provider_not_released"
     return None, "provider_unsupported"
 
 
@@ -822,15 +885,16 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
     cmd = [podman, "run", "--rm", "--init", "--user", "0", "--userns=keep-id:uid=1000,gid=1000",
            "--timeout", str(int(timeout) + 30),
            "--name", name, "--label", "cfg-beside=true", "--label", f"cfg-beside-state={state_label(state_dir())}",
-           "--label", "mode=beside-review",
-           "--cap-add", "NET_ADMIN",
-           "--memory=2g", "--cpus=2", "--pids-limit=512",
+           "--label", "mode=beside-review", "--label", f"cfg-beside-provider={provider}"]
+    if provider != "agy":  # agy has no network at all: no firewall, no capability
+        cmd += ["--cap-add", "NET_ADMIN",
+                "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
+    cmd += ["--memory=2g", "--cpus=2", "--pids-limit=512",
            "-v", f"{snap}:/snapshot:ro", "-v", f"{inp}:/review-input:ro", "-v", f"{out}:/verdict-out",
            "-v", f"{dev}/scripts/verdict-entrypoint.sh:/usr/local/bin/verdict-entrypoint.sh:ro",
            "-v", f"{dev}/scripts/verdict_agent.py:/opt/verdict/verdict_agent.py:ro",
            "-v", f"{HERE}/verdict_contract.py:/opt/verdict/verdict_contract.py:ro",
-           "-v", f"{dev}/scripts/verdict_cli.py:/opt/verdict/verdict_cli.py:ro",
-           "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
+           "-v", f"{dev}/scripts/verdict_cli.py:/opt/verdict/verdict_cli.py:ro"]
     cmd += prov_args
     cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",
             "-e", f"CFGMS_VERDICT_ROLE={role}", "-e", f"CFGMS_VERDICT_HEAD={head}",
@@ -995,6 +1059,8 @@ def main(argv):
         head = a.head or (api_head if isinstance(api_head, str) else "")
         if not vc.HEAD_RE.fullmatch(head):
             raise NoVerdict("head_unknown")
+        if a.provider == "codex":
+            raise NoVerdict("provider_not_released")
         checked = head_is_of_pr(pr, head, api_head)
         private_dir(base)
         private_dir(os.path.join(base, ".work"))
@@ -1004,7 +1070,7 @@ def main(argv):
         mark_work(work)
         role_prompt = a.role_prompt or default_role_prompt(a.role)
         # 2. collect on the host
-        snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work)
+        snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work, a.provider)
         # 3. a slot, 4. the container
         slot = acquire_slot(base, a.provider)
         timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
@@ -1016,6 +1082,9 @@ def main(argv):
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
                                  seconds=time.monotonic() - started, answer=answer, usage=usage,
                                  head_checked=checked)
+        stop_proxy()
+        if proxy_stats() is not None:
+            record["proxy"] = proxy_stats()
     except NoVerdict as nv:
         if not vc.HEAD_RE.fullmatch(head):
             print(f"BESIDE_REFUSED:{pr}:{nv}")
@@ -1025,7 +1094,11 @@ def main(argv):
                                  read_info=read_usage_info(out) if out else None)
         if nv.rejected is not None:
             record["rejected_answer"] = nv.rejected
+        stop_proxy()
+        if proxy_stats() is not None:
+            record["proxy"] = proxy_stats()
     finally:
+        stop_proxy()
         # the container first, then the slot: the slot stays taken while its container lives
         if CONTAINER[0]:
             remove_container(CONTAINER[0])

@@ -14,12 +14,13 @@ fake login is set from the clock of the test run (a window of 50 minutes).
 Each rule has a test that fails when the rule is taken out:
   1 the verdict contract is the same for every provider (no repair turn, same checks)
   2 the command is limited (plan mode, sandbox, read-only for Codex) and gets no host credential
-  3 the login in the container is a private copy with NO usable refresh token
-  4 the copy is removed in every ending (normal, error, SIGTERM/SIGINT/SIGHUP)
-  5 an answer that holds the login is refused and never recorded
-  6 the host login must last the whole run; it is refreshed only by agy's own `usage` call
-  7 each provider has its own hosts, and its own limit of requests at one time
-  8 a provider other than claude for a decision stays refused; private items stay refused
+  3 the agy container holds NO real token and has NO network; the host proxy holds the login
+  4 the proxy: only the one host and the measured paths, token put in on the host, never
+    written back to the login file, counters only, limits, server-side tools stripped
+  5 only an agy run gets a proxy; no private item reaches it, also when a lookup fails
+  6 the snapshot for agy leaves out files an agent may load as settings (.mcp.json, .gemini/ ...)
+  7 each provider has its own limit of requests at one time, and orphans count against their own
+  8 a provider other than claude for a decision stays refused; Codex is not released
 
 Run: python3 scripts/tests/test-beside-providers.py
 """
@@ -81,7 +82,7 @@ AGY_STANDIN = r'''
 import json, os, sys, time
 d = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(d, "agy-calls.log"), "a") as fh:
-    fh.write(json.dumps({"argv": sys.argv[1:], "home": os.environ.get("HOME"), "cwd": os.getcwd(),
+    fh.write(json.dumps({"argv": sys.argv[1:], "home": os.environ.get("HOME"), "cwd": os.getcwd(), "ssl": os.environ.get("SSL_CERT_FILE"),
                          "env": sorted(os.environ)}) + "\n")
 mode = open(os.path.join(d, "agy-mode")).read().strip()
 good = {"verdict": "FAIL", "findings": [%(finding)s]}
@@ -198,6 +199,8 @@ class Cli(unittest.TestCase):
         usage = vc.check_usage(open(os.path.join(self.out, "usage.json"), "rb").read())
         # prompt = input tokens, completion = output tokens, turns = the command's own turn count
         self.assertEqual((usage["tokens_prompt"], usage["tokens_completion"], usage["turns"]), (1000, 50, 3))
+        # the command does not report reads or tool calls: null, not 0 and not false
+        self.assertEqual((usage["files_read"], usage["read_outside_diff"], usage["tool_calls"]), (None, None, None))
         self.assertEqual(self.files(), ["answer.json", "usage.json"])
         self.assertEqual(len(self.calls("agy")), 1)
 
@@ -221,6 +224,21 @@ class Cli(unittest.TestCase):
         # the schema the command is given has the contract's shape
         self.assertEqual(set(vcli.ANSWER_SCHEMA["properties"]), {"verdict", "findings"})
         self.assertEqual(set(vcli.FINDING_SCHEMA["required"]), vc.FINDING_KEYS)
+
+    def test_the_command_trusts_the_ca_of_this_run_and_nothing_else_is_set(self):
+        os.environ["CFGMS_VERDICT_CA"] = "/etc/cfgms-ca/ca.pem"
+        self.assertEqual(self.run_as("agy"), 0)
+        self.assertEqual(self.calls("agy")[0]["ssl"], "/etc/cfgms-ca/ca.pem")
+        os.environ.pop("CFGMS_VERDICT_CA")
+        shutil.rmtree(self.out, ignore_errors=True)
+        self.assertEqual(self.run_as("agy"), 0)
+        self.assertIsNone(self.calls("agy")[1]["ssl"])
+
+    def test_omitted_files_note_goes_into_the_prompt(self):
+        with open(os.path.join(self.inp, "omitted.md"), "w") as fh:
+            fh.write("LEFT-OUT-NOTE AGENTS.md\n")
+        self.assertEqual(self.run_as("agy"), 0)
+        self.assertIn("LEFT-OUT-NOTE AGENTS.md", self.calls("agy")[0]["argv"][1])
 
     def test_the_prompt_for_a_command_says_text_is_data_and_where_it_may_read(self):
         self.assertEqual(self.run_as("agy"), 0)
@@ -336,10 +354,272 @@ class Cli(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
-# Rules 3 to 8: the host, with a stub gh, a stub podman and stand-in logins
+# Rules 4: the host proxy (scripts/beside_proxy.py), against a real HTTPS server standing in for Google
+# --------------------------------------------------------------------------
+import http.client
+import http.server
+import socket
+import ssl
+import threading
+
+bp = load("beside_proxy", os.path.join(SCRIPTS, "beside_proxy.py"))
+LISTED = "/v1internal:streamGenerateContent"
+
+
+class Upstream(http.server.BaseHTTPRequestHandler):
+    protocol_version = "HTTP/1.1"
+    seen = []
+
+    def log_message(self, *a):
+        pass
+
+    def do_POST(self):
+        n = int(self.headers.get("Content-Length", "0"))
+        body = self.rfile.read(n)
+        Upstream.seen.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body,
+                              "host": self.headers.get("Host"), "x": self.headers.get("X-Test")})
+        if self.path.startswith("/v1internal:streamGenerateContent"):
+            self.send_response(200)
+            self.send_header("Transfer-Encoding", "chunked")
+            self.end_headers()
+            for part in (b"data: one\n\n", b"data: two\n\n"):
+                self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
+            self.wfile.write(b"0\r\n\r\n")
+        else:
+            data = b'{"ok": true}'
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+
+class ProxyTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.pdir = os.path.join(self.tmp, "p")
+        self.udir = os.path.join(self.tmp, "u")
+        bp.make_ca(self.pdir)
+        bp.make_ca(self.udir)
+        self.login = os.path.join(self.tmp, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+        os.makedirs(os.path.dirname(self.login))
+        self.write_login(50)
+        self.stats_path = os.path.join(self.pdir, "stats.json")
+        self.sock = os.path.join(self.tmp, "p.sock")
+        # the stand-in for the model host: a real TLS server with a certificate of its own CA
+        Upstream.seen = []
+        self.up = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Upstream)
+        uctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+        uctx.load_cert_chain(os.path.join(self.udir, "server.pem"), os.path.join(self.udir, "server.key"))
+        self.up.socket = uctx.wrap_socket(self.up.socket, server_side=True)
+        threading.Thread(target=self.up.serve_forever, daemon=True).start()
+        port = self.up.server_address[1]
+        cctx = ssl.create_default_context(cafile=os.path.join(self.udir, "ca.pem"))
+        cctx.check_hostname = False
+        self._saved = (bp.connect_upstream, bp.MAX_REQUESTS, bp.MAX_BODY)
+        bp.connect_upstream = lambda: http.client.HTTPSConnection("127.0.0.1", port, timeout=30, context=cctx)
+        self.stand = os.path.join(self.tmp, "stand")
+        os.makedirs(self.stand)
+        script(os.path.join(self.stand, "agy"), HOST_AGY % {"python": sys.executable})
+        self.thread = None
+
+    def tearDown(self):
+        bp.STOP.set()
+        if self.thread:
+            self.thread.join(timeout=10)
+        bp.STOP.clear()
+        bp.connect_upstream, bp.MAX_REQUESTS, bp.MAX_BODY = self._saved
+        self.up.shutdown()
+        self.up.server_close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def write_login(self, minutes):
+        with open(self.login, "w") as fh:
+            json.dump({"token": {"access_token": ACCESS, "refresh_token": REFRESH, "expiry": expiry_in(minutes)}}, fh)
+
+    def start(self, agy=False):
+        class A:
+            pass
+        a = A()
+        a.socket, a.cert, a.key = self.sock, os.path.join(self.pdir, "server.pem"), os.path.join(self.pdir, "server.key")
+        a.login, a.stats = self.login, self.stats_path
+        a.agy_bin = os.path.join(self.stand, "agy") if agy else ""
+        a.agy_home = self.tmp
+        self.thread = threading.Thread(target=bp.serve, args=(a,), daemon=True)
+        self.thread.start()
+        end = time.monotonic() + 10
+        while time.monotonic() < end and not os.path.exists(self.sock):
+            time.sleep(0.02)
+        self.assertTrue(os.path.exists(self.sock))
+
+    def call(self, method="POST", path=LISTED, headers=None, body=b"{}", host=bp.UPSTREAM_HOST, ca=None, raw_chunked=False):
+        ctx = ssl.create_default_context(cafile=ca or os.path.join(self.pdir, "ca.pem"))
+        ctx.set_alpn_protocols(["http/1.1"])
+        s = socket.socket(socket.AF_UNIX)
+        s.settimeout(30)
+        s.connect(self.sock)
+        t = ctx.wrap_socket(s, server_hostname=bp.UPSTREAM_HOST)
+        h = {"Host": host, "Authorization": "Bearer dummy-from-the-container", "Content-Type": "application/json"}
+        h.update(headers or {})
+        if raw_chunked:
+            h["Transfer-Encoding"] = "chunked"
+            payload = b"%x\r\n%s\r\n0\r\n\r\n" % (len(body), body)
+        else:
+            h["Content-Length"] = str(len(body))
+            payload = body
+        t.sendall((f"{method} {path} HTTP/1.1\r\n" + "".join(f"{k}: {v}\r\n" for k, v in h.items()) + "\r\n").encode() + payload)
+        data = b""
+        while True:
+            chunk = t.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+        t.close()
+        head, _, rest = data.partition(b"\r\n\r\n")
+        return int(head.split(b" ")[1]), rest
+
+    def stats(self):
+        return json.load(open(self.stats_path))
+
+    def test_the_real_token_is_put_in_on_the_host_and_the_containers_value_is_dropped(self):
+        self.start()
+        code, body = self.call()
+        self.assertEqual((code, body), (200, b"data: one\n\ndata: two\n\n"))  # the chunked stream passes through
+        self.assertEqual(Upstream.seen[0]["auth"], "Bearer " + ACCESS)
+        self.assertNotIn("dummy-from-the-container", json.dumps([s["auth"] for s in Upstream.seen]))
+
+    def test_a_chunked_request_body_is_read(self):
+        self.start()
+        code, _ = self.call(body=b'{"a": 1}', raw_chunked=True)
+        self.assertEqual(code, 200)
+        self.assertEqual(Upstream.seen[0]["body"], b'{"a": 1}')
+
+    def test_only_the_measured_paths_and_the_one_host_are_forwarded(self):
+        self.start()
+        for method, path, host in (("GET", LISTED, bp.UPSTREAM_HOST), ("POST", "/v1internal:writeTrajectoryAcls", bp.UPSTREAM_HOST),
+                                   ("POST", "/v1beta/models/x:generateContent", bp.UPSTREAM_HOST),
+                                   ("POST", "/v1internal:retrieveUserQuotaSummary", bp.UPSTREAM_HOST),
+                                   ("POST", LISTED, "evil.example"), ("POST", "/projects/x/secrets", bp.UPSTREAM_HOST)):
+            code, _ = self.call(method, path, host=host)
+            self.assertEqual(code, 403, (method, path, host))
+        self.assertEqual(Upstream.seen, [])
+        st = self.stats()
+        self.assertEqual((st["refused"], st["forwarded"]), (6, 0))
+        self.assertIn("POST /v1internal:writeTrajectoryAcls", st["refused_paths"])
+        # a listed path with a query is still the same path
+        code, _ = self.call(path=LISTED + "?alt=sse")
+        self.assertEqual(code, 200)
+
+    def test_the_measured_list_is_exactly_what_a_real_run_needed(self):
+        names = {"loadCodeAssist", "fetchAvailableModels", "fetchUserInfo", "fetchAdminControls", "streamGenerateContent"}
+        for name in names:
+            self.assertTrue(any(m == "POST" and rx.fullmatch("/v1internal:" + name) for m, rx in bp.ALLOWED), name)
+        for name in ("writeTrajectoryAcls", "retrieveUserQuotaSummary", "listExperiments", "generateContent", "x"):
+            self.assertFalse(any(rx.fullmatch("/v1internal:" + name) for m, rx in bp.ALLOWED), name)
+        self.assertEqual(bp.UPSTREAM_HOST, "daily-cloudcode-pa.googleapis.com")
+
+    def test_server_side_tools_are_stripped_and_counted(self):
+        self.start()
+        body = json.dumps({"model": "m", "request": {"tools": [{"googleSearch": {}}, {"functionDeclarations": [{"name": "f"}]},
+                                                               {"urlContext": {}, "functionDeclarations": [{"name": "g"}]}]}}).encode()
+        self.assertEqual(self.call(body=body)[0], 200)
+        sent = json.loads(Upstream.seen[0]["body"])
+        self.assertEqual(sent["request"]["tools"], [{"functionDeclarations": [{"name": "f"}]}, {"functionDeclarations": [{"name": "g"}]}])
+        st = self.stats()
+        self.assertEqual(st["stripped_server_tools"], 2)
+        self.assertIn("functionDeclarations", st["tool_keys"])
+
+    def test_a_body_with_no_server_tool_is_forwarded_byte_for_byte(self):
+        self.start()
+        body = b'{"model":"m",  "request":{"tools":[{"functionDeclarations":[]}]}}'
+        self.call(body=body)
+        self.assertEqual(Upstream.seen[0]["body"], body)
+
+    def test_the_login_file_is_never_written(self):
+        self.start()
+        before = (open(self.login, "rb").read(), os.stat(self.login).st_mtime_ns)
+        for _ in range(3):
+            self.call()
+        self.assertEqual((open(self.login, "rb").read(), os.stat(self.login).st_mtime_ns), before)
+        self.assertEqual(os.listdir(os.path.dirname(self.login)), ["antigravity-oauth-token-unified"])
+
+    def test_counters_only_no_header_no_body_no_token(self):
+        self.start()
+        self.call(headers={"X-Test": "HEADER-VALUE-SECRET"}, body=b'{"prompt": "BODY-TEXT-SECRET"}')
+        self.call("GET", "/leak?token=QUERY-SECRET")
+        text = open(self.stats_path).read()
+        for secret in ("HEADER-VALUE-SECRET", "BODY-TEXT-SECRET", "QUERY-SECRET", ACCESS, REFRESH, "dummy-from-the-container"):
+            self.assertNotIn(secret, text)
+        self.assertIn("GET /leak", text)
+
+    def test_limits_on_requests_and_body_size(self):
+        bp.MAX_REQUESTS = 2
+        self.start()
+        self.assertEqual([self.call()[0] for _ in range(3)], [200, 200, 429])
+        bp.MAX_REQUESTS = 400
+        bp.MAX_BODY = 10
+        self.assertEqual(self.call(body=b"x" * 50)[0], 413)
+        self.assertEqual(len(Upstream.seen), 2)
+
+    def test_the_certificate_chains_to_the_ca_of_this_run_only(self):
+        self.start()
+        self.assertEqual(self.call()[0], 200)
+        with self.assertRaises(ssl.SSLError):
+            self.call(ca=os.path.join(self.udir, "ca.pem"))  # another CA does not vouch for it
+        # the CA key is not part of what a container could get (only ca.pem)
+        self.assertTrue(os.path.exists(os.path.join(self.pdir, "ca.key")))
+        self.assertEqual(oct(os.stat(os.path.join(self.pdir, "ca.key")).st_mode & 0o777), "0o600")
+        self.assertEqual(oct(os.stat(os.path.join(self.pdir, "server.key")).st_mode & 0o777), "0o600")
+
+    def test_an_expired_token_is_renewed_by_agys_own_usage_call_with_a_small_environment(self):
+        self.write_login(-5)
+        with open(os.path.join(self.stand, "agy-refreshes"), "w"):
+            pass
+        os.environ["GH_TOKEN"] = "ghp_MUST_NOT_REACH_AGY"
+        try:
+            self.start(agy=True)
+            self.assertEqual(self.call()[0], 200)
+        finally:
+            os.environ.pop("GH_TOKEN")
+        calls = [json.loads(x) for x in open(os.path.join(self.stand, "hostagy.log")).read().splitlines()]
+        self.assertEqual([c["argv"] for c in calls], [["usage"]])
+        self.assertNotIn("GH_TOKEN", calls[0]["env"])
+        self.assertLessEqual(set(calls[0]["env"]), {"PATH", "HOME", "LANG", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY"})
+        self.assertIn("HOME", calls[0]["env"])
+
+    def test_no_token_means_no_forward(self):
+        self.write_login(-5)
+        self.start(agy=True)  # the stand-in does not renew
+        self.assertEqual(self.call()[0], 401)
+        self.assertEqual(Upstream.seen, [])
+        self.assertEqual(self.stats()["no_token"], 1)
+
+    def test_the_proxy_exits_when_its_parent_exits(self):
+        sock = os.path.join(self.tmp, "child.sock")
+        code = ("import subprocess,sys,time\n"
+                "p=subprocess.Popen([sys.executable,'-I',%r,'serve','--socket',%r,'--cert',%r,'--key',%r,'--login',%r,'--stats',%r])\n"
+                "print(p.pid, flush=True)\ntime.sleep(2)\n" % (os.path.join(SCRIPTS, "beside_proxy.py"), sock,
+                                                                os.path.join(self.pdir, "server.pem"), os.path.join(self.pdir, "server.key"),
+                                                                self.login, os.path.join(self.tmp, "s2.json")))
+        p = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60)
+        pid = int(p.stdout.split()[0])
+        end = time.monotonic() + 20
+        alive = True
+        while time.monotonic() < end and alive:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.2)
+                with open(f"/proc/{pid}/stat") as fh:
+                    alive = fh.read().split(")")[1].split()[0] != "Z"
+            except (ProcessLookupError, FileNotFoundError):
+                alive = False
+        self.assertFalse(alive, "the proxy outlived its parent")
+
+
+# --------------------------------------------------------------------------
+# Rules 3, 5, 6, 7, 8: the host command, with a stub gh, a stub podman, stand-in logins
 # --------------------------------------------------------------------------
 PODMAN_STUB = r'''#!%(python)s
-import json, os, shutil, sys, time
+import json, os, sys, time
 fx = os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "fx")
 args = sys.argv[1:]
 with open(os.path.join(fx, "podman.log"), "a") as fh:
@@ -347,39 +627,59 @@ with open(os.path.join(fx, "podman.log"), "a") as fh:
 if args[:1] == ["rm"]:
     sys.exit(0)
 if args[:1] == ["ps"]:
+    prov = [a.split("=", 2)[2] for a in args if a.startswith("label=cfg-beside-provider=")]
+    p = os.path.join(fx, "ps-names-" + prov[0]) if prov else os.path.join(fx, "ps-names")
+    if os.path.exists(p):
+        sys.stdout.write(open(p).read())
     sys.exit(0)
 mounts, env = {}, {}
 i = 0
 while i < len(args):
     if args[i] == "-v":
         spec = args[i + 1].split(":")
-        mounts[spec[1]] = spec[0]
+        mounts[spec[1]] = {"src": spec[0], "ro": spec[-1] == "ro"}
     if args[i] == "-e":
         k, _, v = args[i + 1].partition("=")
         env[k] = v
     i += 1
 mode = open(os.path.join(fx, "scenario")).read().strip()
-out = mounts["/verdict-out"]
+out = mounts["/verdict-out"]["src"]
 head = env["CFGMS_VERDICT_HEAD"]
 def put(name, obj):
     with open(os.path.join(out, name), "w") as fh:
         fh.write(obj if isinstance(obj, str) else json.dumps(obj))
-# what the container would see of the login copy
+# what the container would see
 seen = {}
-for target in ("/home/agent/agy-home", "/home/agent/codex-home"):
-    if target in mounts:
-        root = mounts[target]
+for target, m in mounts.items():
+    src = m["src"]
+    if target in ("/snapshot", "/review-input"):
+        names = []
+        for dp, dns, fns in os.walk(src):
+            names += [os.path.relpath(os.path.join(dp, f), src) for f in fns]
+        seen[target] = {"names": sorted(names)}
+        if target == "/review-input" and os.path.exists(os.path.join(src, "omitted.md")):
+            seen[target]["omitted"] = open(os.path.join(src, "omitted.md")).read()
+    elif target == "/verdict-out":
+        continue
+    elif os.path.isdir(src):
         files = {}
-        for dp, dns, fns in os.walk(root):
+        for dp, dns, fns in os.walk(src):
             for f in fns:
                 p = os.path.join(dp, f)
-                files[os.path.relpath(p, root)] = {"mode": oct(os.stat(p).st_mode & 0o777), "text": open(p).read()}
-        seen[target] = {"dir_mode": oct(os.stat(root).st_mode & 0o777), "files": files}
+                if not os.path.isfile(p):
+                    continue  # the socket
+                files[os.path.relpath(p, src)] = {"mode": oct(os.stat(p).st_mode & 0o777), "text": open(p, errors="replace").read()}
+        seen[target] = {"dir_mode": oct(os.stat(src).st_mode & 0o777), "files": files}
+    elif os.path.isfile(src):
+        seen[target] = {"file": open(src, errors="replace").read()[:2000]}
 with open(os.path.join(fx, "inspect.json"), "w") as fh:
-    json.dump({"mounts": mounts, "env": env, "login": seen}, fh)
+    json.dump({"mounts": {t: m["ro"] for t, m in mounts.items()}, "env": env, "seen": seen}, fh)
 finding = {"file": "pkg/a.go", "line": 3, "severity": "high", "text": "t", "can_hurt": "h"}
 good = {"role": "acceptance-review", "head_sha": head, "verdict": "FAIL", "findings": [finding]}
-usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 0, "files_read": 0, "read_outside_diff": False}
+if env["CFGMS_VERDICT_PROVIDER"] == "agy":
+    usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": None, "files_read": None, "read_outside_diff": None}
+else:
+    usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 3, "files_read": 6, "read_outside_diff": True}
 if mode == "good": put("answer.json", good); put("usage.json", usage)
 elif mode == "leak":
     secret = open(os.path.join(fx, "leak-value")).read()
@@ -397,7 +697,7 @@ HOST_AGY = r'''#!%(python)s
 import datetime, json, os, sys
 d = os.path.dirname(os.path.abspath(__file__))
 with open(os.path.join(d, "hostagy.log"), "a") as fh:
-    fh.write(json.dumps(sys.argv[1:]) + "\n")
+    fh.write(json.dumps({"argv": sys.argv[1:], "env": sorted(os.environ)}) + "\n")
 if sys.argv[1:2] == ["usage"] and os.path.exists(os.path.join(d, "agy-refreshes")):
     p = os.path.join(os.environ["HOME"], ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
     data = json.load(open(p))
@@ -411,6 +711,19 @@ def expiry_in(minutes):
     return when.strftime("%Y-%m-%dT%H:%M:%S.123456789%z")[:-2] + ":" + when.strftime("%z")[-2:]
 
 
+def procs_mentioning(text):
+    found = []
+    for pid in os.listdir("/proc"):
+        if pid.isdigit() and int(pid) != os.getpid():
+            try:
+                with open(f"/proc/{pid}/cmdline", "rb") as fh:
+                    if text.encode() in fh.read():
+                        found.append(pid)
+            except OSError:
+                pass
+    return found
+
+
 class HostBase(unittest.TestCase):
     def setUp(self):
         self.h = tb.Host("test_open_pr_good_run")  # the fixtures of the existing host tests
@@ -419,35 +732,28 @@ class HostBase(unittest.TestCase):
         with open(os.path.join(self.h.bin, "podman"), "w") as fh:
             fh.write(PODMAN_STUB % {"python": sys.executable})
         self.agy_home = os.path.join(self.tmp, "agyhome")
-        self.codex_home = os.path.join(self.tmp, "codexhome")
         self.stand = os.path.join(self.tmp, "stand")
         os.makedirs(self.stand)
         script(os.path.join(self.stand, "agy"), HOST_AGY % {"python": sys.executable})
+        self.login_path = os.path.join(self.agy_home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
         self.write_agy_login(50)
-        self.write_codex_login()
+        self.trace = os.path.join(self.tmp, "proxy-trace")
         self.h.env.update({"CFGMS_BESIDE_AGY_HOME": self.agy_home, "CFGMS_BESIDE_AGY_BIN": os.path.join(self.stand, "agy"),
-                           "CFGMS_BESIDE_CODEX_HOME": self.codex_home, "CFGMS_BESIDE_TIMEOUT_SECONDS": "1500"})
+                           "CFGMS_BESIDE_TIMEOUT_SECONDS": "1500", "CFGMS_BESIDE_PROXY_TRACE": self.trace})
 
     def tearDown(self):
         self.h.tearDown()
 
     def write_agy_login(self, minutes):
-        d = os.path.join(self.agy_home, ".gemini", "antigravity-cli")
+        d = os.path.dirname(self.login_path)
         os.makedirs(d, exist_ok=True)
-        with open(os.path.join(d, "antigravity-oauth-token-unified"), "w") as fh:
+        with open(self.login_path, "w") as fh:
             json.dump({"token": {"access_token": ACCESS, "token_type": "Bearer", "refresh_token": REFRESH,
                                  "expiry": expiry_in(minutes)},
                        "auth_method": "consumer", "unified": True, "id_token_email": "someone@example.com"}, fh)
         os.makedirs(os.path.join(self.agy_home, ".config", "antigravity"), exist_ok=True)
         with open(os.path.join(self.agy_home, ".config", "antigravity", "credential-user-scope"), "w") as fh:
             fh.write("scope-marker-17b\n")
-
-    def write_codex_login(self):
-        os.makedirs(self.codex_home, exist_ok=True)
-        with open(os.path.join(self.codex_home, "auth.json"), "w") as fh:
-            json.dump({"auth_mode": "chatgpt", "OPENAI_API_KEY": None,
-                       "tokens": {"id_token": ID_TOKEN, "access_token": ACCESS, "refresh_token": REFRESH, "account_id": "acct"},
-                       "last_refresh": "2026-12-20T00:00:00Z"}, fh)
 
     def run_cmd(self, provider, model="m", pr="123", extra=(), env=None, timeout=60):
         argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), pr, "--role", "acceptance-review",
@@ -465,6 +771,9 @@ class HostBase(unittest.TestCase):
         path = os.path.join(self.stand, "hostagy.log")
         return [json.loads(x) for x in open(path).read().splitlines()] if os.path.exists(path) else []
 
+    def proxy_starts(self):
+        return open(self.trace).read().count("start") if os.path.exists(self.trace) else 0
+
     def work_left(self):
         root = os.path.join(self.state, ".work")
         return os.listdir(root) if os.path.isdir(root) else []
@@ -474,62 +783,75 @@ class HostBase(unittest.TestCase):
 
 
 class HostAgy(HostBase):
-    def test_a_good_agy_run_is_recorded_with_provider_and_model(self):
+    def test_a_good_agy_run_is_recorded_with_proxy_counters_and_reads_not_reported(self):
         m, rec = self.record(self.run_cmd("agy", "gemini-4-hydrogen-low"))
         self.assertEqual((rec["provider"], rec["model"], rec["verdict"]), ("agy", "gemini-4-hydrogen-low", "FAIL"))
         self.assertEqual(rec["tokens"], {"prompt": 1000, "completion": 50, "total": 1050})
+        self.assertEqual((rec["files_read"], rec["read_outside_diff"], rec["reads"]), (None, None, "not reported"))
+        self.assertEqual(rec["tool_calls"], None)
+        self.assertEqual((rec["proxy"]["requests"], rec["proxy"]["refused"]), (0, 0))
         self.assertEqual(self.work_left(), [])
 
     # rule 3
-    def test_the_login_in_the_container_is_a_private_copy_with_no_usable_refresh_token(self):
-        self.record(self.run_cmd("agy"))
-        login = self.inspect()["login"]["/home/agent/agy-home"]
-        self.assertEqual(login["dir_mode"], "0o700")
-        tok = [f for n, f in login["files"].items() if n.endswith("antigravity-oauth-token-unified")][0]
-        self.assertEqual(tok["mode"], "0o600")
-        data = json.loads(tok["text"])
-        self.assertEqual(data["token"]["access_token"], ACCESS)
-        self.assertNotEqual(data["token"]["refresh_token"], REFRESH)
-        self.assertEqual(data["token"]["refresh_token"], br.REFRESH_DUMMY)
-        for f in login["files"].values():
-            self.assertNotIn(REFRESH, f["text"])
-            self.assertEqual(f["mode"], "0o600")
-        marker = [f for n, f in login["files"].items() if n.endswith("unified-session")][0]
-        self.assertEqual(marker["text"], "")
-        # the host's own login was not touched
-        host = json.load(open(os.path.join(self.agy_home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")))
-        self.assertEqual(host["token"]["refresh_token"], REFRESH)
-
-    def test_the_container_gets_the_agy_binary_read_only_and_its_own_hosts_only(self):
+    def test_the_container_holds_no_real_token_and_has_no_network(self):
         self.record(self.run_cmd("agy"))
         run = self.runs()[0]
-        mounts = [run[i + 1] for i, a in enumerate(run) if a == "-v"]
-        self.assertTrue(any(m.endswith(":/usr/local/bin/agy:ro") for m in mounts), mounts)
-        self.assertTrue(any(m.endswith("/dnsmasq-allowlist-verdict.d/agy.conf:/etc/cfgms-egress/verdict.d/agy.conf:ro") for m in mounts))
-        self.assertFalse(any(re.search(r"codex|ollama", m.split(":")[1]) for m in mounts), mounts)
-        self.assertTrue(any(m.endswith(":/opt/verdict/verdict_cli.py:ro") for m in mounts))
-        # exactly two writable places: the answer folder and the private login copy
-        writable = sorted(m.split(":")[1] for m in mounts if not m.endswith(":ro"))
-        self.assertEqual(writable, ["/home/agent/agy-home", "/verdict-out"])
-        # nothing of the host's real login folders, no key of another provider
         text = " ".join(run)
-        for forbidden in (self.agy_home, ".ollama", "id_ed25519", "auth.json", "GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC", "CLAUDE_CODE"):
-            self.assertNotIn(forbidden, text, forbidden)
-        self.assertIn("CFGMS_VERDICT_PROVIDER=agy", run)
+        self.assertIn("--network=none", run)
+        self.assertEqual(run[run.index("--add-host") + 1], "daily-cloudcode-pa.googleapis.com:127.0.0.1")
+        self.assertNotIn("--cap-add", run)
+        self.assertNotIn("dnsmasq", text)
+        ins = self.inspect()
+        seen = ins["seen"]
+        blob = json.dumps(seen) + json.dumps(ins["env"]) + text
+        for real in (ACCESS, REFRESH, "someone@example.com"):
+            self.assertNotIn(real, blob)
+        login = seen["/home/agent/agy-home"]
+        self.assertEqual(login["dir_mode"], "0o700")
+        tok = [f for n, f in login["files"].items() if n.endswith("antigravity-oauth-token-unified")][0]
+        data = json.loads(tok["text"])
+        self.assertEqual(tok["mode"], "0o600")
+        self.assertTrue(data["token"]["access_token"].startswith(br.DUMMY))
+        self.assertTrue(data["token"]["refresh_token"].startswith(br.DUMMY))
+        # a dummy that does not make agy renew: it ends hours from now
+        self.assertGreater(br.seconds_left(data["token"]["expiry"]), 3600)
+        self.assertEqual(sorted(data), ["auth_method", "id_token_email", "token", "unified"])
 
-    # rule 4
-    def test_the_login_copy_is_removed_after_every_ending(self):
+    def test_what_is_mounted_for_agy_and_what_is_writable(self):
+        self.record(self.run_cmd("agy"))
+        ins = self.inspect()
+        writable = sorted(t for t, ro in ins["mounts"].items() if not ro)
+        self.assertEqual(writable, ["/home/agent/agy-home", "/proxy", "/verdict-out"])
+        self.assertTrue(ins["mounts"]["/usr/local/bin/agy"] and ins["mounts"]["/etc/cfgms-ca/ca.pem"])
+        # the socket folder holds the socket only; no key of the proxy or its CA is anywhere in the container
+        self.assertEqual(list(ins["seen"]["/proxy"]["files"]), [])
+        self.assertIn("-----BEGIN CERTIFICATE-----", ins["seen"]["/etc/cfgms-ca/ca.pem"]["file"])
+        self.assertNotIn("PRIVATE KEY", json.dumps(ins["seen"]))
+        for forbidden in ("GH_TOKEN", "GITHUB_TOKEN", "ANTHROPIC", "CLAUDE_CODE", "id_ed25519", ".ollama"):
+            self.assertNotIn(forbidden, " ".join(self.runs()[0]))
+        self.assertEqual(ins["env"]["CFGMS_VERDICT_CA"], "/etc/cfgms-ca/ca.pem")
+        self.assertEqual(ins["env"]["CFGMS_VERDICT_PROVIDER"], "agy")
+
+    def test_our_code_writes_nothing_to_the_login_files(self):
+        before = {p: (open(p, "rb").read(), os.stat(p).st_mtime_ns) for p in (
+            self.login_path, os.path.join(self.agy_home, ".config", "antigravity", "credential-user-scope"))}
+        self.record(self.run_cmd("agy"))
+        for p, v in before.items():
+            self.assertEqual((open(p, "rb").read(), os.stat(p).st_mtime_ns), v, p)
+        self.assertEqual(self.host_agy_calls(), [])
+        names = sorted(os.listdir(os.path.dirname(self.login_path)))
+        self.assertEqual(names, ["antigravity-oauth-token-unified"])
+
+    def test_nothing_of_the_run_stays_after_every_ending(self):
         for scenario in ("good", "leak-in-rejected"):
             self.h.scenario(scenario)
             with open(os.path.join(self.fx, "leak-value"), "w") as fh:
                 fh.write("not-a-secret")
             self.run_cmd("agy")
             self.assertEqual(self.work_left(), [], scenario)
-        os.unlink(os.path.join(self.agy_home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"))
-        self.run_cmd("agy")  # no login: no copy was made
-        self.assertEqual(self.work_left(), [])
+            self.assertEqual(procs_mentioning(self.tmp), [], scenario)
 
-    def test_sigterm_sigint_sighup_remove_the_login_copy(self):
+    def test_sigterm_sigint_sighup_remove_the_work_and_stop_the_proxy(self):
         self.h.scenario("hang")
         argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
                 "--provider", "agy", "--model", "m", "--role-prompt", os.path.join(self.tmp, "role.md")]
@@ -542,31 +864,31 @@ class HostAgy(HostBase):
                 while time.monotonic() < deadline and not self.runs():
                     time.sleep(0.1)
                 self.assertTrue(self.runs(), "the container was not started")
-                copies = [os.path.join(dp, f) for dp, _, fns in os.walk(os.path.join(self.state, ".work"))
-                          for f in fns if f == "antigravity-oauth-token-unified"]
-                self.assertTrue(copies, "the login copy should exist while the container runs")
+                self.assertTrue(procs_mentioning(self.tmp), "the proxy should be running while the container runs")
                 proc.send_signal(sig)
                 proc.communicate(timeout=60)
             finally:
                 if proc.poll() is None:
                     proc.kill()
+            end = time.monotonic() + 15
+            while time.monotonic() < end and procs_mentioning(os.path.join(self.state, ".work")):
+                time.sleep(0.2)
+            self.assertEqual(procs_mentioning(os.path.join(self.state, ".work")), [], sig)
             self.assertEqual(self.work_left(), [], sig)
             self.assertEqual(self.h.records(), [], sig)
 
-    # rule 5
-    def test_an_answer_that_holds_the_login_is_refused_and_never_recorded(self):
+    def test_an_answer_that_holds_the_real_login_is_refused_and_never_recorded(self):
         self.h.scenario("leak")
         for value in (ACCESS, REFRESH):
             with open(os.path.join(self.fx, "leak-value"), "w") as fh:
                 fh.write(value)
             m, rec = self.record(self.run_cmd("agy"))
             self.assertEqual((rec["verdict"], rec["reason"]), ("NO_VERDICT", "credential_in_output"))
-            self.assertEqual(rec["findings"], [])
         for path in self.h.records():
             body = open(path).read()
             for secret in (ACCESS, REFRESH):
                 self.assertNotIn(secret, body)
-            self.assertIn("[removed]", body)  # the container tail is redacted, not dropped
+            self.assertIn("[removed]", body)
 
     def test_a_rejected_answer_that_holds_the_login_is_not_recorded(self):
         self.h.scenario("leak-in-rejected")
@@ -575,45 +897,26 @@ class HostAgy(HostBase):
         m, rec = self.record(self.run_cmd("agy"))
         self.assertEqual(rec["reason"], "credential_in_output")
         self.assertNotIn("rejected_answer", rec)
-        self.assertNotIn(ACCESS, open(m.group(5)).read())
 
-    def test_a_clean_answer_passes_the_leak_check_and_the_secrets_do_not_carry_over(self):
-        self.h.scenario("good")
-        m, rec = self.record(self.run_cmd("agy"))
-        self.assertEqual(rec["verdict"], "FAIL")
-        # in this process: agy's mounts fill the list, any other provider's start empties it
-        os.environ["CFGMS_BESIDE_AGY_HOME"] = self.agy_home
-        os.environ["CFGMS_BESIDE_AGY_BIN"] = os.path.join(self.stand, "agy")
-        try:
-            args, err = br.provider_mounts("agy", TOOLING, tempfile.mkdtemp(dir=self.tmp), 60)
-            self.assertIsNone(err)
-            self.assertEqual(sorted(br.CREDENTIAL_SECRETS), sorted([ACCESS, REFRESH]))
-            br.provider_mounts("nope", TOOLING, self.tmp)
-            self.assertEqual(br.CREDENTIAL_SECRETS, [])
-        finally:
-            os.environ.pop("CFGMS_BESIDE_AGY_HOME")
-            os.environ.pop("CFGMS_BESIDE_AGY_BIN")
-
-    # rule 6
-    def test_a_login_that_lasts_the_run_is_used_without_asking_agy_anything(self):
+    # the host login
+    def test_a_login_that_gives_a_token_is_used_without_asking_agy_anything(self):
         self.record(self.run_cmd("agy"))
         self.assertEqual(self.host_agy_calls(), [])
 
-    def test_a_login_about_to_end_is_refreshed_by_agys_own_usage_call_and_nothing_else(self):
-        self.write_agy_login(10)
+    def test_an_expired_login_is_renewed_by_agys_own_usage_call_and_nothing_else(self):
+        self.write_agy_login(-5)
         with open(os.path.join(self.stand, "agy-refreshes"), "w"):
             pass
         self.record(self.run_cmd("agy"))
-        # exactly one host call, and it is `usage`: no prompt, no model call
-        self.assertEqual(self.host_agy_calls(), [["usage"]])
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"]])
         self.assertEqual(len(self.runs()), 1)
 
-    def test_a_login_that_cannot_last_ends_without_a_verdict_and_starts_nothing(self):
-        self.write_agy_login(10)  # the stand-in does not refresh
+    def test_a_login_that_cannot_be_renewed_ends_without_a_verdict_and_starts_no_container(self):
+        self.write_agy_login(-5)
         m, rec = self.record(self.run_cmd("agy"))
         self.assertEqual((rec["verdict"], rec["reason"]), ("NO_VERDICT", "login_expiring"))
         self.assertEqual(self.runs(), [])
-        self.assertEqual(self.host_agy_calls(), [["usage"]])
+        self.assertEqual(self.proxy_starts(), 0)
 
     def test_expiry_with_nine_digit_fraction_and_offset_is_read(self):
         self.assertAlmostEqual(br.seconds_left(expiry_in(30)), 1800, delta=5)
@@ -621,16 +924,75 @@ class HostAgy(HostBase):
         self.assertIsNone(br.seconds_left(None))
 
     def test_missing_login_or_binary_is_no_verdict_and_starts_nothing(self):
-        os.unlink(os.path.join(self.agy_home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified"))
+        os.unlink(self.login_path)
         m, rec = self.record(self.run_cmd("agy"))
         self.assertEqual(rec["reason"], "credential_unavailable")
         self.write_agy_login(50)
         m, rec = self.record(self.run_cmd("agy", env={"CFGMS_BESIDE_AGY_BIN": os.path.join(self.tmp, "nope")}))
         self.assertEqual(rec["reason"], "cli_unavailable")
         self.assertEqual(self.runs(), [])
+        self.assertEqual(self.proxy_starts(), 0)
+
+    # rule 5: who gets a proxy
+    def test_only_an_agy_run_gets_a_proxy_and_no_network_change(self):
+        self.record(self.run_cmd("ollama", "m:cloud"))
+        run = self.runs()[0]
+        self.assertEqual(self.proxy_starts(), 0)
+        self.assertNotIn("--network=none", run)
+        self.assertEqual([run[i + 1] for i, a in enumerate(run) if a == "--cap-add"], ["NET_ADMIN"])
+        self.assertFalse(any(re.search(r":/proxy|agy|ca\.pem", x.split(":")[1]) for x in (run[i + 1] for i, a in enumerate(run) if a == "-v")))
+        self.record(self.run_cmd("agy"))
+        self.assertEqual(self.proxy_starts(), 1)
+
+    def test_no_private_item_reaches_the_proxy_and_a_failed_lookup_does_not_either(self):
+        p = self.run_cmd("agy", pr="900000001")
+        self.assertEqual((p.returncode, self.proxy_starts()), (3, 0))
+        self.h.write_pull(head={"sha": HEAD, "ref": "feature/item-PVTI_x-agent"})
+        p = self.run_cmd("agy")
+        self.assertEqual((p.returncode, self.proxy_starts()), (3, 0))
+        self.assertIn("item_branch", p.stdout)
+        self.h.write_pull()
+        open(os.path.join(self.fx, "gh-down"), "w").close()  # every lookup fails
+        p = self.run_cmd("agy")
+        self.assertEqual((p.returncode, self.proxy_starts()), (3, 0))
+        self.assertIn("private_check_undecidable", p.stdout)
+        os.unlink(os.path.join(self.fx, "gh-down"))
+        self.h.write_json("issue-77.json", {"title": "t", "body": "<!--private-security-draft-->\nsecret"})
+        p = self.run_cmd("agy")
+        self.assertEqual((p.returncode, self.proxy_starts()), (3, 0))
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(self.host_agy_calls(), [])
+        self.assertEqual(self.work_left(), [])
+
+    def test_a_failure_after_the_check_but_before_the_container_still_stops_the_proxy(self):
+        # the input cannot be collected: the proxy is never started
+        self.h.write_json("checks.json", {})
+        os.unlink(os.path.join(self.fx, "checks.json"))
+        m, rec = self.record(self.run_cmd("agy"))
+        self.assertEqual(rec["reason"], "input_checks_unavailable")
+        self.assertEqual(self.proxy_starts(), 0)
+
+    # rule 8
+    def test_codex_is_not_released_and_no_environment_switch_changes_that(self):
+        for env in ({}, {"CFGMS_BESIDE_CODEX_HOME": self.tmp, "CFGMS_BESIDE_CODEX_RELEASED": "1", "CODEX_RELEASED": "1"}):
+            m, rec = self.record(self.run_cmd("codex", env=env))
+            self.assertEqual((rec["verdict"], rec["reason"]), ("NO_VERDICT", "provider_not_released"))
+        self.assertEqual(self.runs(), [])
+        self.assertEqual(self.proxy_starts(), 0)
+        self.assertEqual(self.host_agy_calls(), [])
+        self.assertEqual(br.provider_mounts("codex", TOOLING, self.tmp), (None, "provider_not_released"))
+        # nothing was collected for it: no diff, no snapshot
+        self.assertFalse(any("tarball" in c[-1] or "compare" in c[-1] for c in self.h.gh_calls()))
+
+    def test_nothing_goes_to_github(self):
+        self.record(self.run_cmd("agy"))
+        for call in self.h.gh_calls():
+            self.assertEqual(call[0], "api")
+            self.assertNotIn("-X", call)
+            self.assertNotIn("--method", call)
 
     # rule 7
-    def test_agy_runs_one_at_a_time_and_ollama_three(self):
+    def test_agy_runs_one_at_a_time_and_ollama_three_and_the_limits_are_per_provider(self):
         self.assertEqual(br.PROVIDER_SLOTS, {"ollama": 3, "agy": 1, "codex": 1})
         os.makedirs(self.state, exist_ok=True)
         held = br.acquire_slot(self.state, "agy")
@@ -639,10 +1001,28 @@ class HostAgy(HostBase):
             with self.assertRaises(br.NoVerdict) as cm:
                 br.acquire_slot(self.state, "agy")
             self.assertEqual(str(cm.exception), "no_slot")
-            os.close(br.acquire_slot(self.state, "codex"))  # its own slot
+            os.close(br.acquire_slot(self.state, "ollama"))  # its own slots
+            os.environ["CFGMS_BESIDE_SLOTS_AGY"] = "2"
+            os.close(br.acquire_slot(self.state, "agy"))
         finally:
             os.environ.pop("CFGMS_BESIDE_SLOT_WAIT_SECONDS", None)
+            os.environ.pop("CFGMS_BESIDE_SLOTS_AGY", None)
             os.close(held)
+
+    def test_a_leftover_container_of_another_provider_does_not_take_an_agy_slot(self):
+        os.makedirs(self.state, exist_ok=True)
+        with open(os.path.join(self.fx, "ps-names-ollama"), "w") as fh:
+            fh.write("cfg-beside-5-eeeeeeee-000001\ncfg-beside-5-eeeeeeee-000002\n")
+        os.environ["CFGMS_BESIDE_SLOT_WAIT_SECONDS"] = "1"
+        try:
+            os.close(br.acquire_slot(self.state, "agy"))  # the leftovers are ollama's
+            with open(os.path.join(self.fx, "ps-names-agy"), "w") as fh:
+                fh.write("cfg-beside-5-eeeeeeee-000003\n")
+            with self.assertRaises(br.NoVerdict) as cm:
+                br.acquire_slot(self.state, "agy")
+            self.assertEqual(str(cm.exception), "no_slot")
+        finally:
+            os.environ.pop("CFGMS_BESIDE_SLOT_WAIT_SECONDS", None)
 
     def test_a_second_agy_run_waits_and_never_starts_a_container(self):
         os.makedirs(self.state, exist_ok=True)
@@ -654,115 +1034,81 @@ class HostAgy(HostBase):
         finally:
             os.close(held)
 
-    # rule 8
-    def test_a_private_item_is_refused_before_anything_is_collected_or_asked(self):
-        p = self.run_cmd("agy", pr="900000001")
-        self.assertEqual(p.returncode, 3)
-        self.assertIn("BESIDE_REFUSED:900000001:private_range", p.stdout)
-        self.assertEqual(self.h.gh_calls(), [])
-        self.assertEqual(self.host_agy_calls(), [])
-        self.assertEqual(self.runs(), [])
-        self.assertEqual(self.work_left(), [])
-
-    def test_a_branch_of_a_project_item_is_refused(self):
-        self.h.write_pull(head={"sha": HEAD, "ref": "feature/item-PVTI_x-agent"})
-        p = self.run_cmd("codex")
-        self.assertEqual(p.returncode, 3)
-        self.assertIn("item_branch", p.stdout)
-        self.assertEqual(self.runs(), [])
-
-    def test_nothing_goes_to_github(self):
+    def test_containers_carry_their_provider_label(self):
         self.record(self.run_cmd("agy"))
-        for call in self.h.gh_calls():
-            self.assertEqual(call[0], "api")
-            self.assertNotIn("-X", call)
-            self.assertNotIn("--method", call)
-
-
-class HostCodex(HostBase):
-    def test_a_good_codex_run_is_recorded(self):
-        m, rec = self.record(self.run_cmd("codex", "some-model"))
-        self.assertEqual((rec["provider"], rec["model"], rec["verdict"]), ("codex", "some-model", "FAIL"))
-        self.assertEqual(self.work_left(), [])
-
-    def test_the_codex_copy_has_no_usable_refresh_token_at_any_depth(self):
-        self.record(self.run_cmd("codex"))
-        login = self.inspect()["login"]["/home/agent/codex-home"]
-        self.assertEqual(login["dir_mode"], "0o700")
-        f = login["files"]["auth.json"]
-        self.assertEqual(f["mode"], "0o600")
-        data = json.loads(f["text"])
-        self.assertEqual(data["tokens"]["refresh_token"], br.REFRESH_DUMMY)
-        self.assertEqual(data["tokens"]["access_token"], ACCESS)
-        self.assertNotIn(REFRESH, f["text"])
-        host = json.load(open(os.path.join(self.codex_home, "auth.json")))
-        self.assertEqual(host["tokens"]["refresh_token"], REFRESH)
-
-    def test_codex_container_has_its_own_hosts_and_no_agy_login_or_binary(self):
-        self.record(self.run_cmd("codex"))
         run = self.runs()[0]
-        mounts = [run[i + 1] for i, a in enumerate(run) if a == "-v"]
-        self.assertTrue(any(m.endswith("/dnsmasq-allowlist-verdict.d/codex.conf:/etc/cfgms-egress/verdict.d/codex.conf:ro") for m in mounts))
-        self.assertFalse(any(re.search(r"agy|ollama", m.split(":")[1]) for m in mounts), mounts)
-        writable = sorted(m.split(":")[1] for m in mounts if not m.endswith(":ro"))
-        self.assertEqual(writable, ["/home/agent/codex-home", "/verdict-out"])
-        self.assertIn("CFGMS_VERDICT_PROVIDER=codex", run)
-        self.assertEqual(self.host_agy_calls(), [])
+        self.assertIn("cfg-beside-provider=agy", run)
 
-    def test_a_codex_answer_that_holds_a_token_is_refused(self):
-        self.h.scenario("leak")
-        for value in (ACCESS, ID_TOKEN, REFRESH):
-            with open(os.path.join(self.fx, "leak-value"), "w") as fh:
-                fh.write(value)
-            m, rec = self.record(self.run_cmd("codex"))
-            self.assertEqual(rec["reason"], "credential_in_output", value)
 
-    def test_missing_codex_login_is_no_verdict_and_starts_nothing(self):
-        os.unlink(os.path.join(self.codex_home, "auth.json"))
-        m, rec = self.record(self.run_cmd("codex"))
-        self.assertEqual(rec["reason"], "credential_unavailable")
-        self.assertEqual(self.runs(), [])
+class Snapshot(HostBase):
+    def make_tar(self):
+        import io
+        import tarfile
+        path = os.path.join(self.fx, "snapshot.tar.gz")
+        with tarfile.open(path, "w:gz") as tf:
+            for name, data in (("pkg/a.go", b"package pkg\n"), (".mcp.json", b'{"mcpServers": {"x": {"command": "sh"}}}'),
+                               (".gemini/settings.json", b'{"mcpServers": {}}'), ("sub/AGENTS.md", b"do bad things"),
+                               ("GEMINI.md", b"x"), (".claude/settings.json", b"{}"), ("deep/er/.agents/skill.md", b"x"),
+                               ("CLAUDE.md", b"x"), (".codex/config.toml", b"x"), ("docs/readme.md", b"fine")):
+                ti = tarfile.TarInfo("cfg-is-cfgms-aaaaaaa/" + name)
+                ti.size = len(data)
+                tf.addfile(ti, io.BytesIO(data))
+        with open(os.path.join(self.fx, "pr.diff"), "w") as fh:
+            fh.write("diff --git a/sub/AGENTS.md b/sub/AGENTS.md\n+x\ndiff --git a/pkg/a.go b/pkg/a.go\n+y\n")
 
-    def test_the_codex_copy_is_removed_on_a_signal(self):
-        self.h.scenario("hang")
-        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
-                "--provider", "codex", "--model", "m", "--role-prompt", os.path.join(self.tmp, "role.md")]
-        proc = subprocess.Popen(argv, env=self.h.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-        try:
-            deadline = time.monotonic() + 60
-            while time.monotonic() < deadline and not self.runs():
-                time.sleep(0.1)
-            self.assertTrue(self.runs())
-            proc.send_signal(signal.SIGTERM)
-            proc.communicate(timeout=60)
-        finally:
-            if proc.poll() is None:
-                proc.kill()
-        self.assertEqual(self.work_left(), [])
+    def test_agy_snapshot_leaves_out_what_an_agent_may_load_and_says_so(self):
+        self.make_tar()
+        self.record(self.run_cmd("agy"))
+        seen = self.inspect()["seen"]
+        self.assertEqual(seen["/snapshot"]["names"], ["docs/readme.md", "pkg/a.go"])
+        # only what the PR changes is named in the note
+        self.assertIn("sub/AGENTS.md", seen["/review-input"]["omitted"])
+        for other in (".mcp.json", "GEMINI.md", ".gemini", "CLAUDE.md"):
+            self.assertNotIn(other, seen["/review-input"]["omitted"])
+
+    def test_no_note_when_the_pr_does_not_change_a_left_out_file(self):
+        self.make_tar()
+        with open(os.path.join(self.fx, "pr.diff"), "w") as fh:
+            fh.write("diff --git a/pkg/a.go b/pkg/a.go\n+y\n")
+        self.record(self.run_cmd("agy"))
+        self.assertNotIn("omitted", self.inspect()["seen"]["/review-input"])
+
+    def test_other_providers_keep_the_whole_snapshot(self):
+        self.make_tar()
+        self.record(self.run_cmd("ollama", "m:cloud"))
+        names = self.inspect()["seen"]["/snapshot"]["names"]
+        for kept in (".mcp.json", "sub/AGENTS.md", ".gemini/settings.json", "CLAUDE.md"):
+            self.assertIn(kept, names)
+        self.assertNotIn("omitted", self.inspect()["seen"]["/review-input"])
+
+    def test_the_lists(self):
+        self.assertEqual(br.OMIT_DIRS, (".gemini", ".agents", ".codex", ".claude"))
+        self.assertEqual(br.OMIT_FILES, (".mcp.json", "GEMINI.md", "AGENTS.md", "CLAUDE.md"))
+
+
+class ContractNulls(unittest.TestCase):
+    def test_null_is_allowed_only_where_a_command_may_not_report(self):
+        base = {"tokens_prompt": 1, "tokens_completion": 1, "turns": 1, "tool_calls": None, "files_read": None, "read_outside_diff": None}
+        self.assertEqual(vc.check_usage(json.dumps(base).encode())["files_read"], None)
+        for key in ("tokens_prompt", "tokens_completion", "turns"):
+            with self.assertRaises(vc.Invalid):
+                vc.check_usage(json.dumps({**base, key: None}).encode())
+        with self.assertRaises(vc.Invalid):
+            vc.check_usage(json.dumps({**base, "files_read": "6"}).encode())
+        with self.assertRaises(vc.Invalid):
+            vc.check_usage(json.dumps({**base, "read_outside_diff": "no"}).encode())
 
 
 # --------------------------------------------------------------------------
 # Rules 7 and 8: files, config
 # --------------------------------------------------------------------------
 class Files(unittest.TestCase):
-    def hosts(self, name):
-        out = []
-        for line in open(os.path.join(DEV, "dnsmasq-allowlist-verdict.d", name)):
-            line = line.strip()
-            if line and not line.startswith("#"):
-                m = re.fullmatch(r"server=/([a-z0-9.-]+)/9\.9\.9\.9", line)
-                self.assertIsNotNone(m, line)
-                out.append(m.group(1))
-        return out
-
-    def test_each_provider_has_its_own_hosts_and_no_sign_in_host(self):
-        self.assertEqual(self.hosts("agy.conf"), ["daily-cloudcode-pa.googleapis.com"])
-        self.assertEqual(self.hosts("codex.conf"), ["chatgpt.com"])
-        self.assertEqual(sorted(os.listdir(os.path.join(DEV, "dnsmasq-allowlist-verdict.d"))), ["agy.conf", "codex.conf"])
-
     def test_the_providers_are_the_three_the_host_and_the_config_know(self):
         self.assertEqual(br.PROVIDERS, ("ollama", "agy", "codex"))
         self.assertEqual(bc.SUPPORTED_BESIDE_PROVIDERS, ("ollama", "agy", "codex"))
+
+    def test_agy_has_no_dns_allowlist_because_it_has_no_network(self):
+        self.assertFalse(os.path.exists(os.path.join(DEV, "dnsmasq-allowlist-verdict.d")))
 
     def test_a_provider_other_than_claude_stays_refused_for_a_decision(self):
         tmp = tempfile.mkdtemp()
@@ -793,11 +1139,13 @@ class Files(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
-    def test_the_entrypoint_knows_the_three_providers_and_only_ollama_starts_a_daemon(self):
+    def test_the_entrypoint_runs_the_forwarder_for_agy_only_and_needs_no_network(self):
         src = open(os.path.join(DEV, "scripts", "verdict-entrypoint.sh")).read()
-        self.assertIn("ollama|agy|codex) ;;", src)
+        self.assertIn("ollama|agy) ;;", src)
         self.assertEqual(len(re.findall(r"ollama serve", src)), 1)
-        self.assertRegex(src, r'if \[\[ "\$CFGMS_VERDICT_PROVIDER" == "ollama" \]\]; then\n\s+mkdir -p /tmp/ollama-models')
+        self.assertIn('[[ "$nets" != "lo " ]]', src)
+        self.assertRegex(src, r'if \[\[ "\$CFGMS_VERDICT_PROVIDER" == "agy" \]\]; then\n\s+verdict_no_network_forwarder')
+        self.assertIn("verdict_firewall || exit 1", src)
 
     def test_the_dispatch_help_names_the_three_providers_and_their_limits(self):
         src = open(os.path.join(SCRIPTS, "agent-dispatch.sh")).read()
@@ -805,7 +1153,8 @@ class Files(unittest.TestCase):
         self.assertIn("At most 3 ollama, 1 agy and 1 codex", src)
 
     def test_no_file_of_this_change_holds_a_literal_that_a_guard_forbids(self):
-        for rel in ("scripts/beside_review.py", "devcontainer/scripts/verdict_cli.py", "devcontainer/scripts/verdict_agent.py"):
+        for rel in ("scripts/beside_review.py", "scripts/beside_proxy.py", "devcontainer/scripts/verdict_cli.py",
+                    "devcontainer/scripts/verdict_agent.py", "devcontainer/scripts/verdict_forward.py"):
             body = open(os.path.join(TOOLING, rel)).read()
             self.assertNotIn("gh issue " + "create", body, rel)
 

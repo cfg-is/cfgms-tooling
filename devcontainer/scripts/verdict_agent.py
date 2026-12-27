@@ -413,9 +413,13 @@ def main_cli(provider, model, role, head, budget):
     answer. The files written and the checks are the same as the loop's."""
     import shutil
     import tempfile
-    usage = {"tokens_prompt": 0, "tokens_completion": 0, "turns": 0, "tool_calls": 0,
-             "files_read": 0, "read_outside_diff": False}
+    # the commands do not report reads or tool calls: null = not reported
+    usage = {"tokens_prompt": 0, "tokens_completion": 0, "turns": 0, "tool_calls": None,
+             "files_read": None, "read_outside_diff": None}
     prompt = SYSTEM_CLI + "\n\n" + build_user_prompt(role, cli=True)
+    omitted = _read(os.path.join(INPUT, "omitted.md"), 4000)
+    if omitted:
+        prompt += "\n\n<omitted_files_note>\n" + omitted + "\n</omitted_files_note>"
     work = tempfile.mkdtemp(prefix="verdict-cli-")
     try:
         parsed, pt, ct, turns = vcli.run(provider, model, prompt, max(MIN_CLI_BUDGET, budget - 5), SNAPSHOT, INPUT, work,

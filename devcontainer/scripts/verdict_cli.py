@@ -9,23 +9,24 @@ answer and its token counts. Everything after that (the answer check, the
 files written) is the same code as for Ollama; the verdict contract does not
 change.
 
+agy holds NO real token: its login files are dummies and the container has no
+network; the host proxy (scripts/beside_proxy.py) adds the real token and
+forwards to the one model host. Codex is not released (see beside_review.py).
+
 WHAT THE CONTAINER LIMITS, because the command cannot be limited enough:
   - agy has no documented way to switch off its own tools. Measured: in print
     mode a shell command is denied (`denied_actions`), `--mode plan` keeps it
     from editing the source, but its file tool CAN read a file outside the
     workspace. So agy is assumed able to read its own login copy. The
-    container therefore holds only what the model may see leaked: a copy of
-    the access token (one hour) with the refresh token replaced by a dummy, a
-    read-only source, and network only to the provider. The host refuses an
-    answer that contains the token (beside_review.py).
+    container therefore holds nothing worth reading: dummy login values, a
+    read-only source, and no network.
   - Codex runs with `--sandbox read-only` (its own shell cannot write) and the
     same login-copy rules.
 Neither command is given a GitHub credential, the lease, or a Claude login:
 the container has none.
 
 What these commands do NOT report: which files the model read. The usage file
-carries 0 files_read and read_outside_diff false for them; that is "not
-reported", not "read nothing".
+carries null for files_read, read_outside_diff and tool_calls: "not reported".
 """
 import json
 import os
@@ -76,6 +77,10 @@ def codex_bin():
 
 def _base_env():
     env = {"PATH": os.environ.get("PATH", "/usr/local/bin:/usr/bin:/bin"), "LANG": "C.UTF-8"}
+    ca = os.environ.get("CFGMS_VERDICT_CA")
+    if ca:
+        # the CA of this run (agy has no network; its calls go to the host proxy)
+        env["SSL_CERT_FILE"] = ca
     return env
 
 
