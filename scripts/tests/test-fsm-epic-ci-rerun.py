@@ -47,20 +47,21 @@ class CiRerunCase(EpicCase):
 
     def start(self, plan=None, env=None):
         self.f.plan({"owner": plan or [[write("src/a.go", "package src\n"), submit(1)], [DONE]]})
-        self.launch(env=dict(LIMITS, **(env or {})))
+        self.skew = Path(self.f.root) / "ci-clock-skew"
+        self.launch(env=dict(LIMITS, CFGMS_FSM_CI_RERUN_SKEW_FILE=str(self.skew), **(env or {})))
         pr = self.wait_pr(1)
         return pr, self.f.remote_head("feature/epic-900-slice-1")
 
     def fail_head(self, pr, head, log=None, files=("src/a.go",), extra_checks=(), run_status="completed",
-                  first_job=601, rollup="FAILURE"):
+                  first_job=601, rollup="FAILURE", attempt=1):
         """The checks of `head` fail: one test job and the gate that needs it."""
         def fn(st):
             st.setdefault("check_runs", {})[head] = [
                 {"id": first_job, "name": JOB, "conclusion": "failure", "run": 7001},
                 {"id": first_job + 1, "name": GATE, "conclusion": "failure", "run": 7002}] + list(extra_checks)
             st.setdefault("job_logs", {})[str(first_job)] = log if log is not None else log_of("TestSlow")
-            st["runs"] = {"7001": {"attempt": 1, "status": run_status, "conclusion": "failure"},
-                          "7002": {"attempt": 1, "status": "completed", "conclusion": "failure"}}
+            st["runs"] = {"7001": {"attempt": attempt, "status": run_status, "conclusion": "failure"},
+                          "7002": {"attempt": attempt, "status": "completed", "conclusion": "failure"}}
             st["reruns"] = []
             st.setdefault("compare", {})[head] = list(files)
             for p in st["prs"]:
@@ -106,6 +107,39 @@ class CiRerunCase(EpicCase):
     def settle(self, secs=1.0):
         """Several landing polls (0.2 s each) pass."""
         time.sleep(secs)
+
+    def set_pr(self, number, **fields):
+        def fn(st):
+            for p in st["prs"]:
+                if p["number"] == number:
+                    p.update(fields)
+        self.mutate(fn)
+
+    def add_comment(self, number, body, author):
+        def fn(st):
+            for p in st["prs"]:
+                if p["number"] == number:
+                    p["comments"].append({"body": body, "author": {"login": author},
+                                          "createdAt": time.strftime("%Y-%m-%dT%H:%M:%SZ",
+                                                                     time.gmtime(time.time() + 2))})
+        self.mutate(fn)
+
+    def reads(self, needle):
+        """How many calls of gh so far had `needle` in an argument."""
+        return sum(1 for r in self.f.records("gh") if any(needle in a for a in r["argv"]))
+
+    def held_for_polls(self, needle, polls=4):
+        """Wait until the supervisor has read `needle` `polls` more times:
+        that many landing polls passed (an event, not a wait of some seconds)."""
+        base = self.reads(needle)
+        self.wait_for(f"{polls} polls", lambda: self.reads(needle) >= base + polls)
+
+    def clock_forward(self, secs):
+        """The limits of the rerun see `secs` more seconds (ci_now)."""
+        self.skew.write_text(str(secs))
+
+    def wake_events(self):
+        return [r["event"] for r in self.recs("slice_transition") if r["to"] == "NEEDS_OWNER"]
 
 
 class TestRerun(CiRerunCase):
@@ -213,16 +247,15 @@ class TestRerun(CiRerunCase):
 
 class TestTimes(CiRerunCase):
     def test_a_rerun_that_never_starts_does_not_hold_the_slice_for_ever(self):
-        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]],
-                              env={"CFGMS_FSM_CI_RERUN_START_SECS": "2"})
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
         self.mutate(lambda st: st.update(rerun_never_starts=True))
         self.fail_head(pr, head)
         self.wait_reruns()
-        t0 = time.time()
-        self.settle(1.0)
+        self.held_for_polls("/actions/runs/7001")
         self.assertEqual(self.status(1)["state"], "LANDING")      # the old failure alone wakes no one
+        self.assertEqual(self.phases(), ["requested"])
+        self.clock_forward(1000)                                   # past CFGMS_FSM_CI_RERUN_START_SECS
         self.wait_state(1, "NEEDS_OWNER")
-        self.assertGreaterEqual(time.time() - t0, 1.5)
         self.assertEqual(self.phases(), ["requested", "not_started"])
         self.assertEqual(self.reruns(), ["7001", "7002"])         # and no second request
         self.assertIn("did not start", (self.run_dir / "context" / "slices" / "1" / "checks.log").read_text())
@@ -250,11 +283,12 @@ class TestTimes(CiRerunCase):
 
     def test_a_run_that_does_not_end_in_time_ends_the_wait_and_wakes_the_owner(self):
         slow = {"id": 650, "name": "Another job", "conclusion": None, "status": "in_progress", "run": 7001}
-        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]],
-                              env={"CFGMS_FSM_CI_RERUN_WAIT_SECS": "1.5"})
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
         self.fail_head(pr, head, extra_checks=[slow], run_status="in_progress")
         self.wait_phase("waiting")
+        self.held_for_polls("/check-runs")
         self.assertEqual(self.status(1)["state"], "LANDING")
+        self.clock_forward(1000)                                   # past CFGMS_FSM_CI_RERUN_WAIT_SECS
         self.wait_state(1, "NEEDS_OWNER")
         self.assertEqual(self.phases(), ["waiting", "skipped"])
         self.assertIn("did not end in time", self.notes()[-1]["why"])
@@ -263,26 +297,26 @@ class TestTimes(CiRerunCase):
         self.finish()
 
     def test_runs_that_passed_while_the_rollup_still_fails_get_a_moment_then_the_owner_is_woken(self):
-        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]],
-                              env={"CFGMS_FSM_CI_RERUN_SETTLE_SECS": "1.5"})
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
         self.fail_head(pr, head)
         self.wait_reruns()
         # every run passed; GitHub still shows a failed commit (another check of it fails)
         self.end_rerun(pr, head, ok=True, rollup="FAILURE")
-        self.wait_phase("requested")
-        self.settle(0.8)
+        self.held_for_polls("/actions/runs/7001")
         self.assertEqual(self.status(1)["state"], "LANDING")
+        self.assertEqual(self.phases(), ["requested"])
+        self.clock_forward(1000)                                   # past CFGMS_FSM_CI_RERUN_SETTLE_SECS
         self.wait_state(1, "NEEDS_OWNER")
         self.assertEqual(self.phases()[-1], "passed")
         self.merge(pr)
         self.finish()
 
     def test_runs_that_passed_and_a_rollup_that_catches_up_wake_no_one(self):
-        pr, head = self.start(env={"CFGMS_FSM_CI_RERUN_SETTLE_SECS": "5"})
+        pr, head = self.start()
         self.fail_head(pr, head)
         self.wait_reruns()
         self.end_rerun(pr, head, ok=True, rollup="FAILURE")
-        self.settle(0.8)
+        self.held_for_polls("/actions/runs/7001")
         self.assertEqual(self.status(1)["state"], "LANDING")
         self.mutate(lambda st: [p.update(rollup="SUCCESS") for p in st["prs"]])
         self.wait_phase("passed")
@@ -386,6 +420,128 @@ class TestOncePerHead(CiRerunCase):
         self.assertEqual(rc, 0, out)
         self.assertEqual(self.woke_for_checks(), [])
         self.assertEqual(self.reruns(), ["7001", "7002"])
+
+
+class TestOtherSignals(CiRerunCase):
+    """While the failed jobs run again only `checks_failed` (or no signal) is
+    held. A conflict, a trusted review FAIL, a queue kick and a closed or
+    merged pull request act at once, as without the rerun."""
+
+    def during_rerun(self, plan=None):
+        pr, head = self.start(plan=plan or [[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
+        self.fail_head(pr, head)
+        self.wait_reruns()
+        self.wait_phase("requested")
+        self.held_for_polls("/actions/runs/7001", 2)
+        self.assertEqual(self.status(1)["state"], "LANDING")      # the failed rollup alone is held
+        return pr, head
+
+    def test_a_conflict_wakes_the_owner_at_once(self):
+        pr, head = self.during_rerun()
+        self.set_pr(pr["number"], mergeable="CONFLICTING")
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.wake_events(), ["conflicting"])
+        self.merge(pr)
+        self.finish()
+
+    def test_a_review_that_fails_wakes_the_owner_at_once(self):
+        pr, head = self.during_rerun()
+        self.add_comment(pr["number"], "<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 FAIL\n\nx\n",
+                         "fsm-bot")
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.wake_events(), ["review_findings"])
+        self.merge(pr)
+        self.finish()
+
+    def test_a_removal_from_the_merge_queue_wakes_the_owner_at_once(self):
+        pr, head = self.during_rerun()
+        later = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2))
+        self.set_pr(pr["number"], removedAt=later, removedReason="failed_checks", inQueue=False)
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.wake_events(), ["queue_kicked"])
+        self.merge(pr)
+        self.finish()
+
+    def test_a_closed_pull_request_ends_the_slice_at_once(self):
+        pr, head = self.during_rerun(plan=[[write("src/a.go", "package src\n"), submit(1)], [DONE]])
+        self.close(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 1, out)          # nothing merged: done.md is refused
+        self.assertEqual(self.status(1)["state"], "CLOSED")
+        self.assertEqual(self.woke_for_checks(), [])
+
+    def test_a_slice_that_is_not_in_landing_is_never_held_nor_rerun(self):
+        # woken for a review verdict: a failed rollup afterwards is a new reason
+        # to wake the owner, and no job is run again meanwhile
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [], [DONE]])
+        self.add_comment(pr["number"], "<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 FAIL\n\nx\n",
+                         "fsm-bot")
+        self.wait_state(1, "NEEDS_OWNER")
+        self.wait_for("the end of turn 2", lambda: len(self.recs("owner_turn_end")) >= 2)
+        self.fail_head(pr, head)
+        self.wait_for("a second wake", lambda: len(self.wake_events()) >= 2)
+        self.assertEqual(self.wake_events(), ["review_findings", "checks_failed"])
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(self.phases(), [])
+        self.merge(pr)
+        self.finish()
+
+
+class TestDecisionLimits(CiRerunCase):
+    def test_slow_reads_end_the_decision_and_wake_the_owner_as_before(self):
+        # every read takes 1.2 s; all the reads of the decision share 3 s
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]],
+                              env={"CFGMS_FSM_CI_RERUN_DECIDE_SECS": "3", "FSM_FAKE_GH_DELAY": "1.2"})
+        self.fail_head(pr, head)
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(self.phases(), ["skipped"])
+        self.merge(pr)
+        self.finish()
+
+    def test_a_run_that_was_run_again_by_somebody_is_not_run_again(self):
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
+        self.fail_head(pr, head, attempt=2)
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(self.phases(), ["skipped"])
+        self.assertIn("attempt 2", self.notes()[0]["why"])
+        self.merge(pr)
+        self.finish()
+
+    def test_a_check_list_that_is_not_complete_is_not_judged(self):
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]],
+                              env={"FSM_FAKE_GH_CHECK_TOTAL_EXTRA": "3"})
+        self.fail_head(pr, head)
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.reruns(), [])
+        self.assertIn("in full", self.notes()[0]["why"])
+        self.merge(pr)
+        self.finish()
+
+    def test_somebody_else_running_the_jobs_just_now_is_not_a_refusal(self):
+        pr, head = self.start()
+        self.mutate(lambda st: st.update(rerun_by_other=True))
+        self.fail_head(pr, head)
+        self.wait_for("both requests", lambda: self.reads("rerun-failed-jobs") >= 2)
+        self.held_for_polls("/actions/runs/7002", 2)              # the polls after the requests
+        self.assertEqual(self.status(1)["state"], "LANDING")
+        self.assertEqual(self.phases(), ["requested"])            # not "refused"
+        self.end_rerun(pr, head, ok=True)
+        self.wait_phase("passed")
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(self.woke_for_checks(), [])
+
+    def test_a_file_the_slice_renamed_away_counts_as_changed(self):
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
+        self.fail_head(pr, head, files=[{"filename": "src/y.go", "previous_filename": "pkg/other/x.go"}])
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.reruns(), [])
+        self.assertIn("slice changes that package", self.notes()[0]["why"])
+        self.merge(pr)
+        self.finish()
 
 
 if __name__ == "__main__":

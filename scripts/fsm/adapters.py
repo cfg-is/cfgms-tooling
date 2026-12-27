@@ -340,8 +340,8 @@ class GhCLI:
                                f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return proc
 
-    def _json(self, args):
-        return json.loads(self._gh(args).stdout.decode() or "null")
+    def _json(self, args, timeout=120):
+        return json.loads(self._gh(args, timeout=timeout).stdout.decode() or "null")
 
     def api_json(self, path):
         """GET `path` of the REST API (any repository the token can read).
@@ -568,16 +568,20 @@ class GhCLI:
     #: The most pages of changed files read (100 a page): 3000 files.
     COMPARE_PAGES = 30
 
-    def compare_files(self, base, head, timeout=60):
+    def compare_files(self, base, head, timeout=60, deadline=None):
         """The paths changed between `base` (a ref or a sha) and `head`, as
-        the pull request shows them (merge base to head), or None when they
-        cannot be read or are more than COMPARE_PAGES pages."""
+        the pull request shows them (merge base to head; a renamed file gives
+        both paths), or None when they cannot be read, are more than
+        COMPARE_PAGES pages, or `deadline` (a time.monotonic() value) passes."""
         out = []
         for page in range(1, self.COMPARE_PAGES + 1):
+            left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if left < 1:
+                return None
             try:
                 proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/compare/{base}...{head}",
                                  "-f", "per_page=100", "-f", f"page={page}"],
-                                timeout=timeout, check=False)
+                                timeout=left, check=False)
                 if proc.returncode != 0:
                     return None
                 batch = json.loads(proc.stdout.decode())["files"]
@@ -751,7 +755,7 @@ query($owner: String!, $name: String!, $label: String!) {
   }
 }"""
 
-    def open_flake_issues(self, label="flaky", poster=None):
+    def open_flake_issues(self, label="flaky", poster=None, timeout=120):
         """{"trusted": login, "issues": [...]} for validator.flake_tests: the
         open issues with the flake label, each {number, title, body, state,
         labels: [names], label_events: [{at, actor, label}], renames:
@@ -776,7 +780,8 @@ query($owner: String!, $name: String!, $label: String!) {
             raise RuntimeError("no trusted login")
         owner, name = self.repo.split("/", 1)
         data = self._json(["api", "graphql", "-f", f"query={self.FLAKE_QUERY}",
-                           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"label={label}"])
+                           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"label={label}"],
+                          timeout=timeout)
         issues = (((data or {}).get("data") or {}).get("repository") or {}).get("issues")
         if not isinstance(issues, dict) or not isinstance(issues.get("nodes"), list):
             raise RuntimeError("flake issue query returned no issues")

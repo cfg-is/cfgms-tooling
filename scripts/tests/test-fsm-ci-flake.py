@@ -15,6 +15,7 @@ import json
 import os
 import sys
 import tempfile
+import time
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -136,10 +137,22 @@ class TestParse(unittest.TestCase):
         fault = "##[error]The runner has received a shutdown signal. This can happen when the runner service is stopped."
         p = ciflake.parse_job_log(stamped(fault))
         self.assertEqual((p["tests"], p["other"], len(p["runner"])), (set(), [], 1))
+        line = "##[error]Failed to download action 'https://api.github.com/repos/a/b/tarball/c'"
+        self.assertEqual(len(ciflake.parse_job_log(line)["runner"]), 1, line)
+        # a git or curl line is a command's own failure: not judged as a runner fault
         for line in ("fatal: unable to access 'https://github.com/x/y/': Could not resolve host: github.com",
-                     "##[error]Failed to download action 'https://api.github.com/repos/a/b/tarball/c'",
                      "error: RPC failed; HTTP 502 curl 22 The requested URL returned error: 502"):
-            self.assertEqual(len(ciflake.parse_job_log(line)["runner"]), 1, line)
+            self.assertEqual(len(ciflake.parse_job_log(line)["runner"]), 0, line)
+        # a warning that the runner got over (a retry) is no fault
+        warn = "##[warning]Failed to download action 'https://x'. Error: boom. Retrying in 13 seconds"
+        self.assertEqual(ciflake.parse_job_log(warn)["runner"], [])
+        # a step that then ends with the exit code of a real command is not explained by it
+        both = ("##[error]Failed to download action 'https://x'\n"
+                "##[error]Process completed with exit code 2.\n")
+        self.assertEqual(ciflake.parse_job_log(both)["runner"], [])
+        after = ("##[error]Process completed with exit code 2.\n"
+                 "##[error]The runner has received a shutdown signal.\n")
+        self.assertEqual(len(ciflake.parse_job_log(after)["runner"]), 1)
         # the same words inside a test's own output are no runner fault
         log = ("[WARN] Received request to deprovision: the device is gone\n"
                "    net_test.go:5: Could not resolve host: unreachable.test\n" + plain_fail("pkg/b", "TestN"))
@@ -225,6 +238,14 @@ class TestJudge(unittest.TestCase):
         v = Judge({1: GOOD})([check(1, "job", run=70), check(5, "sibling", "cancelled", run=72)])
         self.assertTrue(v.rerun)
         self.assertEqual(v.runs, [70, 72])
+
+    def test_more_failing_tests_than_the_cap_are_not_judged(self):
+        logs = {1: plain_fail("pkg/other", "TestA", "TestB")}
+        with mock.patch.object(ciflake, "SEEN_TESTS_CAP", 1):
+            v = Judge(logs)([check(1, "job")])
+        self.assertFalse(v.rerun)
+        self.assertIn("too many", v.why)
+        self.assertTrue(Judge(logs)([check(1, "job")]).rerun)      # under the cap
 
     def test_a_check_of_another_app_or_a_timed_out_job_is_not_a_flake(self):
         for odd in (check(9, "CodeQL", app="github-advanced-security", run=0),
@@ -395,6 +416,12 @@ class TestGhReads(unittest.TestCase):
         with mock.patch.dict(os.environ, {"FSM_FAKE_GH_FAIL": "check-runs"}):
             self.assertIsNone(self.gh.head_checks(self.SHA))
 
+    def test_head_checks_is_not_complete_when_github_counts_more_than_it_lists(self):
+        with mock.patch.dict(os.environ, {"FSM_FAKE_GH_CHECK_TOTAL_EXTRA": "3"}):
+            checks, complete = self.gh.head_checks(self.SHA)
+        self.assertEqual(len(checks), 3)
+        self.assertFalse(complete)
+
     def test_run_info_reads_attempt_status_and_conclusion(self):
         self.assertEqual(self.gh.run_info(900), {"attempt": 1, "status": "completed", "conclusion": "failure"})
         self.assertIsNone(self.gh.run_info(999))
@@ -409,6 +436,13 @@ class TestGhReads(unittest.TestCase):
         self.assertFalse(ok)
         self.assertIn("still in progress", why)
         self.assertFalse(self.gh.rerun_failed_jobs(901)[0])
+
+    def test_compare_files_gives_both_paths_of_a_renamed_file(self):
+        self.write(compare={self.SHA: ["a.go", {"filename": "new/b.go", "previous_filename": "old/b.go"}]})
+        self.assertEqual(self.gh.compare_files("develop", self.SHA), ["a.go", "new/b.go", "old/b.go"])
+
+    def test_compare_files_gives_up_when_its_deadline_has_passed(self):
+        self.assertIsNone(self.gh.compare_files("develop", self.SHA, deadline=time.monotonic() - 1))
 
     def test_compare_files_reads_every_page(self):
         files = self.gh.compare_files("develop", self.SHA)

@@ -161,6 +161,9 @@ def main():
         finally:
             os.close(fd)
     s = load()
+    delay = float(os.environ.get("FSM_FAKE_GH_DELAY", "0") or 0)
+    if delay and any(x in a for a in argv for x in ("/check-runs", "/actions/runs", "/compare/", "/logs")):
+        time.sleep(delay)       # a slow GitHub: every read of a rerun decision takes this long
     if argv[:2] == ["api", "user"]:
         print(os.environ.get("FSM_FAKE_GH_LOGIN", "fsm-bot"))
         return 0
@@ -318,7 +321,9 @@ def main():
             runs = s.get("check_runs", {}).get(sha, [])
             fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
             per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
-            print(json.dumps({"total_count": len(runs), "check_runs": [
+            # FSM_FAKE_GH_CHECK_TOTAL_EXTRA=N: GitHub says it has N more check runs than it lists
+            extra = int(os.environ.get("FSM_FAKE_GH_CHECK_TOTAL_EXTRA", "0"))
+            print(json.dumps({"total_count": len(runs) + extra, "check_runs": [
                 {"id": r["id"], "name": r["name"], "status": r.get("status", "completed"),
                  "conclusion": r["conclusion"], "app": {"slug": r.get("app", "github-actions")},
                  # a GitHub Actions job's URL names its workflow run ("run" in the fixture)
@@ -335,6 +340,13 @@ def main():
             run = path.split("/actions/runs/")[1].split("/")[0]
             info = s.get("runs", {}).get(run)
             if fail == "rerun" or info is None or info.get("status") != "completed":
+                print("HTTP 403: Cannot rerun a workflow run that is still in progress", file=sys.stderr)
+                return 1
+            if s.get("rerun_by_other"):
+                # somebody else ran it again a moment ago: GitHub refuses ours
+                info["attempt"] = info.get("attempt", 1) + 1
+                info["status"], info["conclusion"] = "in_progress", ""
+                save(s)
                 print("HTTP 403: Cannot rerun a workflow run that is still in progress", file=sys.stderr)
                 return 1
             s.setdefault("reruns", []).append(run)
@@ -362,7 +374,9 @@ def main():
                 return 1
             fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
             per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
-            print(json.dumps({"files": [{"filename": f} for f in names[(page - 1) * per:page * per]]}))
+            # a name is a path, or {"filename", "previous_filename"} for a renamed file
+            print(json.dumps({"files": [f if isinstance(f, dict) else {"filename": f}
+                                        for f in names[(page - 1) * per:page * per]]}))
             return 0
         if "/actions/jobs/" in path and path.endswith("/logs"):
             # GhCLI.job_log: "job_logs" in the state, by job id

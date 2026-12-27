@@ -43,8 +43,6 @@ AGGREGATORS_ENV = "CFGMS_FSM_CI_RERUN_AGGREGATORS"
 #: A check-run conclusion that is a failed job.
 FAILED_CONCLUSIONS = frozenset({"failure", "timed_out", "cancelled", "startup_failure",
                                 "action_required", "stale"})
-#: The slug of the app of GitHub Actions jobs, the only ones that can be rerun.
-ACTIONS_APP = "github-actions"
 #: A change of one of these files changes every package.
 GLOBAL_FILES = frozenset({"go.mod", "go.sum", "go.work", "go.work.sum", "Makefile"})
 GLOBAL_PREFIXES = (".github/",)
@@ -61,14 +59,17 @@ _SHARD_NOSTATUS_RE = re.compile(r"shard \d+: no readable exit status")
 _OTHER_RE = re.compile(
     r"^(panic:|fatal error:|\S+\.go:\d+(:\d+)?: (?!warning)|signal: (killed|terminated)|Killed$)"
     r"|WARNING: DATA RACE|test timed out after|Test timed out")
-#: A runner fault, on a line of the runner (an annotation) or of git or curl.
+#: A runner fault: an error annotation of the runner that ends its step or
+#: job. A warning (`##[warning] ... Retrying`) is a fault that the runner got
+#: over; a git or curl line in a step's output is a command's own failure.
 _RUNNER_RE = re.compile(
-    r"^(##\[(error|warning)\]|fatal: |error: |curl: |Error: |Warning: )"
+    r"^##\[error\](?!.*Retry)"
     r".*(The runner has received a shutdown signal|lost communication with the server"
     r"|The hosted runner encountered an error|Received request to deprovision"
-    r"|Failed to download (action|archive)|Unable to (download|resolve action)"
-    r"|RPC failed; HTTP 5\d\d|The requested URL returned error: 5\d\d"
-    r"|Could not resolve host|TLS handshake timeout)")
+    r"|Failed to download (action|archive)|Unable to (download|resolve action))")
+#: The end of a step whose command failed: a runner fault before it does not
+#: explain the failure.
+_STEP_EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+")
 
 
 def aggregators():
@@ -114,6 +115,8 @@ def parse_job_log(data):
         if _RUNNER_RE.match(raw):
             runner.append(raw[:200])
             continue
+        if runner and _STEP_EXIT_RE.match(raw):
+            runner = []             # a command ended the job after it: not the runner's fault
         if line.startswith("##[error]"):
             line = line[len("##[error]"):]
         s = line.strip()
@@ -238,8 +241,6 @@ def judge(checks, read_log, read_diff, read_flakes):
     runs, real = [], []
     for c in failed:
         name = str(c.get("name") or "")
-        if c.get("app") != ACTIONS_APP:
-            return Verdict(False, f"a check of another app failed: {name[:80]}")
         if c.get("run") is None:
             return Verdict(False, f"the workflow run of {name[:80]} is not known")
         runs.append(c["run"])
