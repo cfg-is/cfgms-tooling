@@ -64,7 +64,10 @@ DONE_REFUSED = "done_refused"
 #: repaired by someone else (measured on cfgms: 32 of 35 removals from the
 #: merge queue were answered by a plain re-enqueue, with no push). The owner
 #: gets its event turn; when it decides to wait, the run waits with it.
-IN_FLIGHT = frozenset(S.ACTIVE | {S.WAIT_PARENT, S.LANDING, S.NEEDS_OWNER})
+#: CARRY is in the set: the supervisor carries the slice onto its parent's new
+#: round by itself. A CARRY slice that waits for a parent that waits for the
+#: owner is counted as waiting for the owner instead (`waits_for_owner`).
+IN_FLIGHT = frozenset(S.ACTIVE | {S.WAIT_PARENT, S.LANDING, S.NEEDS_OWNER, S.CARRY})
 
 #: Nudge turns in a row that the owner may end without progress. A turn that
 #: ends with no event waiting and nothing in flight earns one nudge turn; when
@@ -150,6 +153,15 @@ _REASON_TEXT = {
                           "so nothing was published. This is not a fault in the slice's text: "
                           "do not reword it. Read {dir}/rejected.md and wait for a person"),
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
+    "carry_conflict": ("it does not apply on the new round of the slice it builds on. Read "
+                       "{dir}/rejected.md. Submit this slice again"),
+    "carry_refused": ("the round carried onto the new round of the slice it builds on does not "
+                      "pass the checks on the diff that would be published. Read "
+                      "{dir}/rejected.md. Submit this slice again"),
+    "parent_versions": ("the slice it builds on has more than one new version, so this slice "
+                        "was not carried. Merge the newest rounds, then submit this slice again"),
+    "reconcile_limit": ("the supervisor could not settle what the slice it builds on did, and "
+                        "stopped. Look at the state of both slices, then submit this slice again"),
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
     "parent_rejected": ("the slice it builds on was rejected. Submit that slice again first, "
                         "then this one"),
@@ -190,6 +202,81 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
         return f"{head}. Read {d}/status.json"
     where = f" (pull request #{int(pr)})" if pr and state == S.NEEDS_OWNER else ""
     return f"{head}{where}: {text.format(dir=d, base=base)}."
+
+
+def carried_text(number, rnd, parent, parent_round):
+    """The note for the owner about a slice that the supervisor carried onto a
+    new round of the slice it builds on (design §4, "Carry"). It wakes no one:
+    the owner reads it in its next turn, which a different event started.
+    Every part is a number from the supervisor's own records."""
+    n, p, r = int(number), int(parent), int(parent_round)
+    return (f"slice {n} round {int(rnd)}: carried onto round {r} of slice {p}. The supervisor "
+            f"merged this slice's own change onto that round, with no round of yours used, and "
+            f"validates it again. Your workspace does not hold this merge. When you submit "
+            f"slice {n} again, or a slice that builds on it, it is measured against the "
+            f"version that your workspace has, then put on round {r}: nothing of that round is "
+            f"undone. To take back a change of round {r} on purpose, first merge that round "
+            f"into your workspace. This works for one new version of slice {p}: if it gets "
+            f"another before you submit slice {n}, you get an event that names what to merge.")
+
+
+def parent_versions_text(number, rnd, parent, parent_round):
+    """The event for a slice that was not carried: its parent has more than one
+    version after the one that the owner's last submit of the slice stood on."""
+    n, p, r = int(number), int(parent), int(parent_round)
+    return (f"slice {n} round {int(rnd)}: STALE: slice {p} has more than one new version since "
+            f"your last submit of this slice, so the supervisor did not carry it. Merge round "
+            f"{r} of slice {p}, and the newest round of every slice below it, into your "
+            f"workspace. Then submit slice {n} again.")
+
+
+def early_refusal_text(dev, conflicted, base):
+    """The answer to a submit that stands on an unmerged parent and does not
+    apply on the current base commit `dev` in files of its own. No round."""
+    names = ", ".join(f"`{_clean_path(c)}`" for c in list(conflicted)[:5])
+    more = f" and {len(conflicted) - 5} more" if len(conflicted) > 5 else ""
+    return (f"this slice does not apply on the {base} commit {str(dev)[:12]} ({names}{more}). "
+            f"Fetch origin/{base}, merge it in the workspace, fix the conflicts, commit the "
+            f"merge, and submit again. This request used no round.")
+
+
+def carried_submit_conflict_text(parent, parent_round, conflicted):
+    """The answer to a submit that stands on a slice that was carried (or is a
+    new round of one): the workspace does not merge with slice `parent` as the
+    supervisor holds it now (its round `parent_round`, which may hold a newer
+    round of a slice below it). No round is used."""
+    names = ", ".join(f"`{_clean_path(c)}`" for c in list(conflicted)[:5])
+    more = f" and {len(conflicted) - 5} more" if len(conflicted) > 5 else ""
+    return (f"the workspace does not merge with slice {int(parent)} as the supervisor holds it "
+            f"now (its round {int(parent_round)}, carried onto the newest round of the slices "
+            f"below it): {names}{more}. Merge the newest round of slice {int(parent)} and of "
+            f"the slices below it into your workspace, fix these files, and submit again. "
+            f"This request used no round.")
+
+
+def carry_waits_text(number, rnd, parent):
+    """The note for the owner about a slice that waits, in CARRY, for the
+    slice it builds on, which waits for the owner. It wakes no one."""
+    return (f"slice {int(number)} round {int(rnd)}: waits for slice {int(parent)}, which needs "
+            f"your submit first. You need not submit slice {int(number)} again: after your next "
+            f"round of slice {int(parent)} the supervisor carries it onto that round, if its "
+            f"change still applies. If it does not apply you get an event.")
+
+
+def carry_conflict_text(number, rnd, parent, conflicted, *, dir=SLICES_DIR):
+    """The event for a slice that the supervisor could not carry onto the new
+    round of the slice it builds on. `conflicted` are the paths that git
+    names; they are cleaned and at most 5 are named, the rest is in
+    rejected.md."""
+    names = [_clean_path(c) for c in conflicted[:5]]
+    more = f" and {len(conflicted) - 5} more" if len(conflicted) > 5 else ""
+    return (f"slice {int(number)} round {int(rnd)}: {S.STALE}: it does not apply on the new round of "
+            f"slice {int(parent)} ({', '.join(names) or 'no file named'}{more}). Read "
+            f"{dir}/{int(number)}/rejected.md. Submit this slice again.")
+
+
+def _clean_path(p):
+    return "".join(c if c.isprintable() and c not in "`'\"" else "?" for c in str(p))[:200]
 
 
 def repeat_text(number, rnd, state, base):
@@ -253,20 +340,28 @@ def orc_note_text(number, rnd, pr, sha256):
             f"Read {ORC_NOTES_DIR}/{sha256}.md.")
 
 
-def given_up(s):
+def given_up(s, book=None):
     """A slice the owner may leave behind: it waits for the owner and has no
-    pull request."""
-    return s.state in (S.REJECTED, S.STALE) and not s.ctx.published
+    pull request. With `book`, a slice in CARRY that waits for a parent that
+    needs the owner counts as well: it is a STALE slice that the supervisor
+    would carry after the owner's next round of the parent."""
+    if s.state in (S.REJECTED, S.STALE):
+        return not s.ctx.published
+    return (book is not None and s.state == S.CARRY and not s.ctx.published
+            and waits_for_owner(book, s))
 
 
 def waits_for_owner(book, s):
-    """A slice in WAIT_PARENT whose parent, or a parent further up, waits for
-    the owner: it moves only when the owner submits something."""
+    """A slice in WAIT_PARENT or CARRY whose parent, or a parent further up,
+    waits for the owner: it moves only when the owner submits something. For
+    a CARRY slice only a parent that is REJECTED or STALE counts: a parent in
+    NEEDS_OWNER has a candidate that the slice is carried onto at once."""
     seen = set()
-    while s is not None and s.state == S.WAIT_PARENT and s.number not in seen:
+    while s is not None and s.state in (S.WAIT_PARENT, S.CARRY) and s.number not in seen:
         seen.add(s.number)
+        carry = s.state == S.CARRY
         s = book.get(s.ctx.builds_on) if s.ctx.builds_on else None
-        if s is not None and s.state in S.OWNER_TURN:
+        if s is not None and s.state in ((S.REJECTED, S.STALE) if carry else S.OWNER_TURN):
             return True
     return False
 
@@ -321,6 +416,19 @@ def render_turn(kind, events=(), extra=""):
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def drop_older(texts):
+    """`texts` without its older half, for a turn text that is too long. Events
+    that tell the owner what to do before its next submit (STALE) are never
+    dropped: the supervisor counts every event of the turn as read. None when
+    only such events are left."""
+    keep = [e for e in texts if ": STALE: " in e]
+    rest = [e for e in texts if ": STALE: " not in e]
+    if not rest:
+        return None
+    rest = rest[(len(rest) + 1) // 2:]
+    return [e for e in texts if e in keep or e in rest]
+
+
 # --- queue and history --------------------------------------------------------
 
 class OwnerLog:
@@ -346,7 +454,8 @@ class OwnerLog:
     def _replay(self, rec):
         kind = rec.get("type")
         if kind == "owner_event":
-            self.events.append({"id": rec["id"], "text": rec["text"]})
+            self.events.append({"id": rec["id"], "text": rec["text"],
+                                **({"wake": False} if rec.get("wake") is False else {})})
         elif kind == "owner_session":
             self.session_id = rec["session_id"]
         elif kind == "owner_turn_start":
@@ -385,15 +494,38 @@ class OwnerLog:
 
     # -- events --
 
-    def push(self, text):
-        """Queue one event text for the owner. Returns its id."""
+    def push(self, text, wake=True):
+        """Queue one event text for the owner. Returns its id. `wake=False`
+        queues a note: the owner reads it in its next turn, but it starts no
+        turn by itself (design §4, "Carry")."""
         eid = len(self.events) + 1
-        self.run.append("owner_event", id=eid, text=text)
-        self.events.append({"id": eid, "text": text})
+        extra = {} if wake else {"wake": False}
+        self.run.append("owner_event", id=eid, text=text, **extra)
+        self.events.append({"id": eid, "text": text, **extra})
         return eid
+
+    def last_event_read(self, prefix):
+        """None when no event starts with `prefix`; else whether the last such
+        event reached the owner (a turn that ended, or the turn now open)."""
+        ids = [e["id"] for e in self.events if e["text"].startswith(prefix)]
+        if not ids:
+            return None
+        seen = max(self.delivered, self.open_turn["upto"] if self.open_turn else 0)
+        return ids[-1] <= seen
 
     def pending(self):
         return [e["text"] for e in self.events[self.delivered:]]
+
+    def waking_pending(self):
+        """How many undelivered events wake the owner. A note (`push(text,
+        wake=False)`) waits for the next turn that a waking event starts."""
+        return sum(1 for e in self.events[self.delivered:] if e.get("wake", True))
+
+    @staticmethod
+    def _effective_state(book, s):
+        """The state `next_step` sees: a slice in WAIT_PARENT or CARRY whose
+        parent waits for the owner counts as STALE."""
+        return S.STALE if waits_for_owner(book, s) else s.state
 
     # -- session --
 
@@ -470,10 +602,10 @@ class OwnerLog:
         waiting for the owner too (as STALE): nothing will happen to it by
         itself, so it is not "in flight".
         """
-        states = tuple(waits_for_owner(book, s) and S.STALE or s.state
-                       for s in book.slices.values() if s.state != S.NEW and not given_up(s))
+        states = tuple(self._effective_state(book, s) for s in book.slices.values()
+                       if s.state != S.NEW and not given_up(s, book))
         failed = next((s.reason for s in book.slices.values() if s.state == S.FAILED), "")
-        return Facts(turns=self.turns, pending=len(self.events) - self.delivered,
+        return Facts(turns=self.turns, pending=self.waking_pending(),
                      states=states, failed_reason=failed, done=done, blocked=blocked,
                      idle_turns=self.idle_turns, failed_turns=self.failed_turns,
                      login_failed=self.login_failed,
