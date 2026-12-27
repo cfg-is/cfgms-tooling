@@ -509,6 +509,15 @@ def parse_agent_definition(text):
 #: files that a tool writes: their lines are not real content for `real_line`
 GENERATED_RE = re.compile(r"\.pb\.go$|_gen\.go$|\.sum$|lock(\.json|\.yaml)?$|\.lock$")
 _BOILERPLATE_RE = re.compile(r"(import|package|from|using|#include|#import|require)\b")
+#: lines that every Go file has: they say nothing about where content came from
+_COMMON_RE = re.compile(
+    r"(if err != nil \{|return nil, err|return err|return nil|return false|return true|"
+    r"defer cancel\(\)|defer \w+(\.\w+)*\.(Close|Unlock|RUnlock|Done)\(\)|t\.Helper\(\)|"
+    r"\} else \{|\} else if .*\{|for _, \w+ := range \w+(\.\w+)* \{|"
+    r"ctx, cancel := context\.With\w+\(.*\)|t\.Parallel\(\)|"
+    r"require\.NoError\(t, err\)|assert\.NoError\(t, err\))")
+#: a line that the base branch has this often (or more) in all its files is not rare
+RARE_BELOW = 3
 
 
 def real_line(text):
@@ -517,7 +526,7 @@ def real_line(text):
     marker are not content."""
     t = text.strip()
     return (len(t) >= 12 and re.search(r"[A-Za-z]{3}", t) is not None
-            and not _BOILERPLATE_RE.match(t)
+            and not _BOILERPLATE_RE.match(t) and not _COMMON_RE.fullmatch(t)
             and "Code generated" not in t and "DO NOT EDIT" not in t)
 
 
@@ -1473,6 +1482,7 @@ class EpicSupervisor(sup.Supervisor):
                                            f"first. This request used no round.")
             return "refused"
         bad, parent, view, own_ver, own_on = "", None, None, [0, 0], 0
+        drop_view = None        # the view that --brings-back set aside
         try:
             parent = S.resolve_parent(self.book, n, req.base, req.builds_on, self.on_develop)
             if parent.builds_on:
@@ -1485,6 +1495,9 @@ class EpicSupervisor(sup.Supervisor):
                     view = None
             else:
                 view, own_ver, own_on = self.merged_view(n, s)
+                if view is not None and getattr(req, "brings_back", ""):
+                    # on purpose: everything the workspace holds is the slice's own
+                    drop_view, view, own_ver, own_on = view, None, [0, 0], 0
         except S.BadRequest as exc:
             bad, parent = str(exc), None
         except ParentUnclear as exc:
@@ -1516,7 +1529,7 @@ class EpicSupervisor(sup.Supervisor):
                 self.answer(req, False, reason=refused)
                 return "refused"
         elif parent is not None and not bad:
-            hits = self.reintroduced(parent.commit)
+            hits = [] if drop_view is not None else self.reintroduced(parent.commit)
             why = getattr(req, "brings_back", "")
             if hits and why:
                 # on purpose: the reason goes to the run state only
@@ -1638,6 +1651,7 @@ class EpicSupervisor(sup.Supervisor):
             return "withdrawn"
         own = None                      # the owner's own snapshot, when it is not the candidate
         final = snap.tree
+        notice = ""                     # said to the owner with the answer, nothing is refused
         if view is not None:
             # The workspace stands on an older version of the parent than the
             # supervisor holds (the parent was carried, or has a new round the
@@ -1648,13 +1662,27 @@ class EpicSupervisor(sup.Supervisor):
             final, conflicted = self.merge_onto(parent.commit, mine, base=view.commit)
             if conflicted:
                 self.write_rejected(n, "Does not merge with the held round", [
-                    O.carried_submit_conflict_text(
-                        own_on, self.book.get(own_on).ctx.round, conflicted)])
+                    self.conflict_text(parent, own_on, conflicted)])
                 self.stake(n, "bad_request", quiet=True, info={"reason": "changed_during_submit"})
                 self.answer(req, False, round_no=rnd, reason=f"the workspace changed during the "
                                                              f"submit. {where}")
                 return "rejected"
             own = (mine, snap.tree, view.commit)
+            if not parent.builds_on:
+                # the parent merged: what the merged version took out or changed is not put
+                # back by the workspace; the owner is told which files (--brings-back: no)
+                taken = self.old_files(self.changed_paths(final, snap.tree), snap.tree, view)
+                if taken:
+                    notice = O.taken_from_base_text(taken, self.params["base_branch"])
+        elif drop_view is not None:
+            mine = self.repo.commit_tree(snap.tree, [drop_view.commit],
+                                         "fsm slice owner snapshot (internal)\n")
+            would, conflicted = self.merge_onto(parent.commit, mine, base=drop_view.commit)
+            back = self.old_files(self.changed_paths(would, snap.tree), snap.tree, drop_view) \
+                if not conflicted else list(conflicted)
+            if back:
+                self.run.append("note", slice=n, brings_back=req.brings_back, files=back[:20])
+                notice = O.brought_back_text(back)
         if snap.tree == base_tree or final == self.repo.tree_of(parent.commit) or (
                 last and self.repeats(last, parent.commit, lambda t: t == final)):
             self.stake(n, "unchanged", quiet=True)
@@ -1676,8 +1704,10 @@ class EpicSupervisor(sup.Supervisor):
         self.stake(n, "ok", info={"tree": final, "files": len(snap.entries)})
         self.answer(req, True, round_no=rnd, files=len(snap.entries), commit=commit,
                     parent=parent.commit,
-                    reason=("the slice's own diff is the same as in its last snapshot, on a "
-                            "newer base: this round used no round of the budget.") if free else "")
+                    reason=" ".join(x for x in (
+                        "the slice's own diff is the same as in its last snapshot, on a newer "
+                        "base: this round used no round of the budget." if free else "",
+                        notice) if x))
         return "accepted"
 
     def owner_view(self, n, s, parent):
@@ -1718,6 +1748,26 @@ class EpicSupervisor(sup.Supervisor):
         if pc and pc["own_commit"] != pc["snap_commit"]:
             return S.Parent(pc["own_commit"], m), [ps.ctx.round, 0]   # the workspace holds its own snapshot
         return None, own_ver
+
+    def conflict_text(self, parent, m, conflicted):
+        """The text for a submit whose own change does not merge with the
+        version of slice `m` that is held (an unmerged parent) or that merged."""
+        rnd = self.book.get(m).ctx.round
+        if parent.builds_on:
+            return O.carried_submit_conflict_text(m, rnd, conflicted)
+        return O.merged_conflict_text(conflicted, m, rnd, self.params["base_branch"])
+
+    def changed_paths(self, tree_a, tree_b):
+        """The paths in which two trees differ (sorted)."""
+        return sorted(e.path for e in snapshot.diff_entries(self.repo, tree_a, tree_b))
+
+    def old_files(self, paths, tree, view):
+        """The `paths` in which `tree` holds exactly what the old version
+        `view` had: the workspace did not touch them, the old version just
+        stands there."""
+        old = self.repo.tree_of(view.commit)
+        blob = lambda tr, p: self.repo.out("rev-parse", "-q", "--verify", f"{tr}:{p}", check=False)  # noqa: E731
+        return [p for p in paths if blob(tree, p) == blob(old, p)]
 
     def merged_view(self, n, s):
         """(view, own_ver, own_on) for a submit of a slice whose parent has
@@ -1819,6 +1869,11 @@ class EpicSupervisor(sup.Supervisor):
                     gplus, gminus = self.diff_lines(dev, tree)
                     for path in sorted(own_paths & set(added) & set(gone)):
                         back = {ln for ln in added[path] if gone[path].get(ln, 0)}
+                        back = self.not_in_base_file(back, dev, path)
+                        # one line is enough only when the base branch has it nowhere or
+                        # seldom (`RARE_BELOW`): two lines of content are not a coincidence
+                        if len(back) == 1 and not self.rare_in(next(iter(back)), dev):
+                            back = set()
                         if back and (path not in seen):
                             seen.add(path)
                             pure = (set(wminus.get(path, {})) <= set(gminus.get(path, {}))
@@ -1834,6 +1889,22 @@ class EpicSupervisor(sup.Supervisor):
             self.note_once(("reintroduced", type(exc).__name__),
                            warning=f"brought-back content not checked: {type(exc).__name__}")
             return []
+
+    def not_in_base_file(self, lines, tree, path):
+        """`lines` without those that the file `path` of `tree` has anywhere."""
+        text = self.repo.out("cat-file", "-p", f"{tree}:{path}", check=False)
+        have = {" ".join(x.split()) for x in text.split("\n")}
+        return {ln for ln in lines if ln not in have}
+
+    def rare_in(self, line, tree):
+        """True when `tree` has `line` fewer than RARE_BELOW times in all its
+        files (`git grep -F -c`)."""
+        out = self.repo.out("grep", "-F", "-c", "-e", line, tree, check=False)
+        total = 0
+        for row in out.split("\n"):
+            tail = row.rsplit(":", 1)[-1]
+            total += int(tail) if tail.isdigit() else 0
+        return total < RARE_BELOW
 
     def round_out(self, m, rnd, path, lines):
         """The first round of slice `m` after `rnd` whose own snapshot of
@@ -1894,9 +1965,7 @@ class EpicSupervisor(sup.Supervisor):
                 mine = self.repo.commit_tree(ws, [view.commit], "fsm slice owner snapshot (internal)\n")
                 tree, conflicted = self.merge_onto(parent.commit, mine, base=view.commit)
                 if conflicted:
-                    m = m or parent.builds_on
-                    return O.carried_submit_conflict_text(
-                        m, self.book.get(m).ctx.round, conflicted), ""
+                    return self.conflict_text(parent, m or parent.builds_on, conflicted), ""
             probe = self.repo.commit_tree(tree, [parent.commit], "fsm slice trial (internal)\n")
             dev, own = self.early_conflicts({"parent": parent.commit, "commit": probe})
             if own:

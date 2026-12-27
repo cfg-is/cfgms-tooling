@@ -58,10 +58,10 @@ def checkout(tag):
     return EpicRunCase.g("checkout", "-q", "-f", tag)
 
 
-def prefix(x=X, name="src/x.go", a2=A2):
+def prefix(x=X, name="src/x.go", a2=A2, a1=A1):
     """slice 1 round 1, slice 2 on it, round 2 of slice 1 from its own branch"""
     return ([{"op": "wait_flag", "name": "go"},
-             write("src/a.go", A1), write(name, x)] + commit("A1") + [submit(1)]
+             write("src/a.go", a1), write(name, x)] + commit("A1") + [submit(1)]
             + [write("src/b.go", B1)] + commit("B1") + [submit(2, builds_on=1)]
             + [{"op": "wait_flag", "name": "r2"}]
             + [checkout("A1"), write("src/a.go", a2), {"op": "delete", "path": name}]
@@ -99,6 +99,36 @@ class Helpers(EpicRunCase):
         self.add_comment(pr2["number"], FAIL, "fsm-bot")
         return base0
 
+    def pr_or_say(self, n, secs=30):
+        """The pull request of slice `n`; else the test fails with what the last
+        slice-submit said (a refusal, not a wait to the time limit)."""
+        end = time.time() + secs
+        while time.time() < end:
+            pr = self.open_pr(n)
+            if pr:
+                return pr
+            time.sleep(0.05)
+        said = self.submits()[-1]["output"][-500:] if self.submits() else "(no slice-submit ran)"
+        self.fail(f"no pull request for slice {n} after {secs} s. The last slice-submit said: {said}")
+
+    def wait_or_say(self, what, pred, secs=40):
+        end = time.time() + secs
+        while time.time() < end:
+            if pred():
+                return
+            time.sleep(0.05)
+        said = self.submits()[-1]["output"][-500:] if self.submits() else "(no slice-submit ran)"
+        self.fail(f"{what} did not happen in {secs} s. The last slice-submit said: {said}")
+
+    def submit_said(self, index, secs=30):
+        """The log of slice-submit number `index`, or a failure that says so."""
+        end = time.time() + secs
+        while time.time() < end:
+            if len(self.submits()) > index:
+                return self.submits()[index]
+            time.sleep(0.05)
+        self.fail(f"slice-submit number {index} did not end in {secs} s; it ran {len(self.submits())}")
+
     def run_to_the_first_submit_of_slice_3(self, plan_prefix, turn):
         self.f.plan({"owner": [plan_prefix, turn, [DONE]]})
         self.launch()
@@ -111,8 +141,8 @@ class Helpers(EpicRunCase):
 
     def check_slice_2(self):
         """Slice 2 is published again, and its branch holds its own change only."""
-        self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
-                      and self.status(2).get("state") == "LANDING")
+        self.wait_or_say("round 2 of slice 2", lambda: self.status(2).get("round") == 2
+                         and self.status(2).get("state") == "LANDING")
         head2 = self.f.remote_head("feature/epic-900-slice-2")
         self.assertEqual(self.changed(head2), ["src/b.go"])
         self.assertEqual(self.f.remote_show(head2, "src/x.go"), "")
@@ -120,8 +150,7 @@ class Helpers(EpicRunCase):
         self.assertEqual(self.f.remote_show(head2, "src/b.go"), B1B.strip())
 
     def refused(self, index, text):
-        self.wait_for("the refused submit", lambda: len(self.submits()) > index)
-        out = self.submits()[index]["output"]
+        out = self.submit_said(index)["output"]
         self.assertEqual(self.submits()[index]["exit"], 1, out)
         self.assertIn(text, out)
         self.assertIn("This request used no round", out)
@@ -177,7 +206,7 @@ class TestAfterTheParentMerged(Helpers):
         self.merge(self.wait_pr(1))
         self.wait_for("turn 2 ended", lambda: len(self.recs("owner_turn_end")) >= 2)
         self.merge(self.wait_pr(2))
-        pr3 = self.wait_pr(3)
+        pr3 = self.pr_or_say(3)
         self.wait_for("turn 3 ended", lambda: len(self.recs("owner_turn_end")) >= 3)
         self.add_comment(pr3["number"], FAIL, "fsm-bot")
         self.wait_for("round 2 of slice 3", lambda: self.status(3).get("round") == 2
@@ -203,9 +232,9 @@ class TestAfterTheParentMerged(Helpers):
         self.wait_for("the carry of slice 2", lambda: self.status(2).get("carries") == 1
                       and self.status(2).get("state") == "WAIT_PARENT")
         self.merge(self.wait_pr(1))
-        self.wait_for("the refused submit", lambda: len(self.submits()) >= 4)
-        out = self.submits()[3]["output"]
-        self.assertEqual(self.submits()[3]["exit"], 1, out)
+        said = self.submit_said(3)
+        out = said["output"]
+        self.assertEqual(said["exit"], 1, out)
         self.assertIn("`src/a.go` (slice 1, in round 1, taken out by round 2)", out)
         self.assertIn("`src/x.go` (slice 1, in round 1, taken out by round 2)", out)
         # the slice changed nothing itself in these files: the base branch has the
@@ -215,7 +244,7 @@ class TestAfterTheParentMerged(Helpers):
         self.assertNotIn("do NOT", out)
         self.assertIn('--brings-back "<why>"', out)
         self.assertIn("This request used no round", out)
-        self.wait_pr(3)
+        self.pr_or_say(3)
         head3 = self.f.remote_head("feature/epic-900-slice-3")
         self.assertEqual(self.changed(head3), ["src/c.go"])
         self.assertEqual(self.status(3)["round"], 1)           # the refusal used no round
@@ -233,7 +262,7 @@ class TestAfterTheParentMerged(Helpers):
         self.wait_for("the carry of slice 2", lambda: self.status(2).get("carries") == 1
                       and self.status(2).get("state") == "WAIT_PARENT")
         self.merge(self.wait_pr(1))
-        self.wait_pr(3)
+        self.pr_or_say(3)
         # slice 3 changes a file that slice 1 changed too, in a line of its own
         self.assertEqual(self.changed(self.f.remote_head("feature/epic-900-slice-3")),
                          ["src/a.go", "src/c.go"])

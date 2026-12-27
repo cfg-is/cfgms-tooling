@@ -327,6 +327,8 @@ def main(argv=None):
             print(f"slice-submit: slice {args.slice} round {answer.get('round')}: snapshot "
                   f"taken ({answer.get('files')} files). You may change /workspace again. "
                   f"The validator result comes later in {os.path.dirname(answer_file)}/.")
+            if answer.get("reason"):
+                print(f"slice-submit: NOTE: {answer.get('reason')}")
             return 0
         print(f"slice-submit: slice {args.slice}: REFUSED: {answer.get('reason')}",
               file=sys.stderr)

@@ -23,7 +23,7 @@ _spec.loader.exec_module(M)
 from fsm_epiclib import DONE, submit, write  # noqa: E402
 import epic  # noqa: E402
 
-checkout, prefix, PREFIX, C, A2 = M.checkout, M.prefix, M.PREFIX, M.C, M.A2
+checkout, prefix, PREFIX, C, A2, X, B1B = M.checkout, M.prefix, M.PREFIX, M.C, M.A2, M.X, M.B1B
 
 
 class TestBringsBack(M.Helpers):
@@ -32,7 +32,7 @@ class TestBringsBack(M.Helpers):
         self.run_to_the_first_submit_of_slice_3(PREFIX, [
             checkout("A1"), write("src/c.go", C),
             submit(3, brings_back="the osquery part moved here from slice 1")])
-        head3 = self.f.remote_head("feature/epic-900-slice-3") if self.wait_pr(3) else ""
+        head3 = self.f.remote_head("feature/epic-900-slice-3") if self.pr_or_say(3) else ""
         self.assertEqual(self.changed(head3), ["src/a.go", "src/c.go", "src/x.go"])
         self.assertEqual(self.status(3)["round"], 1)
         notes = [r for r in self.recs("note") if r.get("brings_back")]
@@ -44,7 +44,7 @@ class TestBringsBack(M.Helpers):
         self.run_to_the_first_submit_of_slice_3(PREFIX, [
             checkout("A1"), write("src/c.go", C),
             submit(3, brings_back="the osquery part moved here from slice 1")])
-        pr3 = self.wait_pr(3)
+        pr3 = self.pr_or_say(3)
         state = self.f.gh()
         body = [p for p in state["prs"] if p["number"] == pr3["number"]][0]
         self.assertNotIn("osquery part moved", json.dumps(body))
@@ -55,7 +55,7 @@ class TestBringsBack(M.Helpers):
         self.run_to_the_first_submit_of_slice_3(PREFIX, [
             self.fetch(), self.g("checkout", "-q", "-f", "origin/develop"), write("src/c.go", C),
             submit(3, brings_back="the osquery part moved here from slice 1")])
-        self.wait_pr(3)
+        self.pr_or_say(3)
         self.assertEqual(self.changed(self.f.remote_head("feature/epic-900-slice-3")), ["src/c.go"])
         self.assertEqual([r for r in self.recs("note") if r.get("brings_back")], [])
 
@@ -64,7 +64,7 @@ class TestBringsBack(M.Helpers):
         noise = 'package src\n\nimport "fmt"\n\nfunc y() {\n}\n'
         self.run_to_the_first_submit_of_slice_3(prefix(noise), [
             checkout("A1"), write("src/a.go", A2), write("src/c.go", C), submit(3)])
-        self.wait_pr(3)
+        self.pr_or_say(3)
         self.assertEqual(self.status(3)["round"], 1)
 
     def test_a_line_that_only_changed_its_spaces_is_not_brought_back(self):
@@ -73,14 +73,14 @@ class TestBringsBack(M.Helpers):
         noise = 'package src\n\nfunc y() {\n}\n'
         self.run_to_the_first_submit_of_slice_3(prefix(noise, a2=realigned), [
             checkout("A1"), write("src/c.go", C), submit(3)])
-        self.wait_pr(3)
+        self.pr_or_say(3)
         self.assertEqual(self.status(3)["round"], 1)
 
     def refusal_of_slice_3(self, turn):
         self.run_to_the_first_submit_of_slice_3(PREFIX, turn)
-        self.wait_for("the refused submit", lambda: len(self.submits()) >= 4)
-        out = self.submits()[3]["output"]
-        self.assertEqual(self.submits()[3]["exit"], 1, out)
+        said = self.submit_said(3)
+        out = said["output"]
+        self.assertEqual(said["exit"], 1, out)
         self.assertIn("This request used no round", out)
         return out
 
@@ -108,7 +108,7 @@ class TestBringsBack(M.Helpers):
         text = "package src\n// generated: the osquery rules do not trust the controller\n"
         self.run_to_the_first_submit_of_slice_3(prefix(text, "src/types_gen.go"), [
             checkout("A1"), write("src/a.go", A2), write("src/c.go", C), submit(3)])
-        self.wait_pr(3)
+        self.pr_or_say(3)
         self.assertEqual(self.status(3)["round"], 1)
 
     def test_a_changed_line_of_real_content_is_brought_back_only_with_the_flag(self):
@@ -116,7 +116,7 @@ class TestBringsBack(M.Helpers):
         self.run_to_the_first_submit_of_slice_3(prefix(text), [
             checkout("A1"), write("src/c.go", C), submit(3, expect=1),
             submit(3, brings_back="moved here from slice 1 on purpose")])
-        self.wait_pr(3)
+        self.pr_or_say(3)
         self.assertIn("This request used no round", self.submits()[3]["output"])
         self.assertEqual(self.status(3)["round"], 1)
 
@@ -126,6 +126,11 @@ class TestRealLine(unittest.TestCase):
         for ln in ("    // the rules do not trust the controller", "func (s *Server) Run() error {",
                    "The `osquery` module runs read-only queries"):
             self.assertTrue(epic.real_line(ln), ln)
+
+    def test_lines_that_every_go_file_has_do_not_count(self):
+        for ln in ("if err != nil {", "return nil, err", "defer cancel()", "defer f.Close()",
+                   "} else {", "t.Helper()", "require.NoError(t, err)", "for _, x := range items {"):
+            self.assertFalse(epic.real_line(ln), ln)
 
     def test_noise_does_not_count(self):
         for ln in ("}", "", "    ", "\t});", 'import "fmt"', "import (", "package src",

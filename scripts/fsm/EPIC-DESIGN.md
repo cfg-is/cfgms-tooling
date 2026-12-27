@@ -561,23 +561,43 @@ submit. A FAILED slice ends the whole run as FAILED.
     merged onto the base first: that merge conflicts in every file that the
     merged version also changed). A workspace that holds the merged version
     gives the same tree. A merge with conflicts is refused with the files
-    named and uses no round. A slice with no record (a first submit) cannot
-    be measured so: its added lines are compared with the lines that a merged
-    slice had in one of its versions and the base branch lacks
-    (`reintroduced`); a hit is refused, with the files, the slice, the round
-    that had the lines and the round that took them out named, and uses no
-    round. Only lines with real content count (`real_line`: 12 characters or
-    more, a word in them, no import or package line, no generated-code marker;
-    not in generated files). A line is compared with its spaces squeezed, and a
-    line that the same diff also removes does not count. The owner takes the
-    files from the base branch or removes the lines. To bring the content back
-    on purpose (a part moved to a later slice) the owner submits with
-    `slice-submit --brings-back "<why>"` (10 to 300 printable characters, the
-    limits of `--unchecked`): the submit is taken, the reason and the files go
-    to the run state (a `note` record) and nowhere public. A slice-submit
-    without the flag works as before. On the 260 first submits of 71 old runs
-    the rule refuses 4, and every one is content that a slice delivers on
-    purpose after it left an earlier slice. The
+    named and uses no round; the text gives the commands in the order to run
+    them and does not tell the owner to check a file out (the own change would
+    be lost). A file in which the workspace holds exactly the old version, and
+    the merged version wins, is named in the answer of slice-submit ("These
+    files were taken from origin/<base>") with the flag for the case that it
+    was not wanted. With `--brings-back` the view is set aside: everything the
+    workspace holds is the slice's own change, and the answer and the `note`
+    record list the files that come back.
+
+    A second rule (`reintroduced`) looks at every submit that has no view
+    (also a later round of a slice, not only a first submit; a slice without
+    `--builds-on` and without a record of an older parent is the common case).
+    Its added lines are compared with the lines that a merged slice had in one
+    of its rounds and the base branch lacks. A hit is refused with no round,
+    with the files, the slice, the round that had the lines and the round that
+    took them out named. Per file the text says: no change of the slice's own
+    in it (it differs from the base only by what the old round added or
+    removed): `git checkout origin/<base> -- <file>`, or `git rm <file>` when
+    the base lacks it; else (or when this is not known): do NOT check it out,
+    keep your own changes and take out only the old lines (3 at most, cut at
+    80 characters, cleaned). Which lines count: real content only
+    (`real_line`: 12 characters or more, a word in them, no import or package
+    line, no generated-code marker, none of the lines every Go file has such
+    as `if err != nil {`; not in generated files); a line is compared with its
+    spaces squeezed; a line that the same diff removes, or that the base file
+    has anywhere, does not count; one line alone counts only when the base
+    branch has it fewer than 3 times in all its files (`git grep -F -c`), two
+    lines count always. To bring the content back on purpose (a part moved to
+    a later slice) the owner submits with `slice-submit --brings-back "<why>"`
+    (10 to 300 printable characters, the limits of `--unchecked`): the submit
+    is taken, the reason and the files go to the run state (a `note` record)
+    and nowhere public. A slice-submit without the flag works as before.
+    What this rule cannot see: lines shorter than 12 characters, generated
+    files, binary files and file modes, and content that the owner wrote again
+    in other words. On the 260 first submits of 71 old runs it refuses at most
+    4 (the replay is in the pull request), and each is content that a slice
+    delivers on purpose after it left an earlier slice. The
     event of the merge (`slice m: MERGED`) names up to 5 files in which a
     version of slice m that a workspace may hold differs from the base
     branch. This is the same for a parent that merged at a newer round than

@@ -260,6 +260,40 @@ def _what_to_do_with(path, pure, lines, in_base, base):
             f"old lines" + (f", for example {shown}" if shown else ""))
 
 
+def taken_from_base_text(paths, base):
+    """Said with the accepted answer: files in which the workspace held an
+    older version of a merged slice, and the snapshot took the merged version
+    from origin/<base> in their place."""
+    names = ", ".join(f"`{_clean_path(p)}`" for p in list(paths)[:5])
+    more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+    return (f"These files were taken from origin/{base}, because the workspace held an older "
+            f"version of a slice that merged: {names}{more}. If you wanted the old content back "
+            f'on purpose, submit again with --brings-back "<why>".')
+
+
+def brought_back_text(paths):
+    """Said with the accepted answer of a submit with --brings-back: the files
+    that the old version brings back."""
+    names = ", ".join(f"`{_clean_path(p)}`" for p in list(paths)[:5])
+    more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+    return (f"--brings-back: these files hold an older version of a slice that merged, and it "
+            f"is kept as your change: {names}{more}.")
+
+
+def merged_conflict_text(conflicted, parent, rnd, base):
+    """A submit after slice `parent` merged: the workspace holds an older version
+    of it, and the own change does not merge with the merged version in these
+    files."""
+    names = ", ".join(f"`{_clean_path(c)}`" for c in list(conflicted)[:5])
+    more = f" and {len(conflicted) - 5} more" if len(conflicted) > 5 else ""
+    return (f"Slice {int(parent)} has merged, and your workspace holds an older version of it. "
+            f"Your change does not merge with the merged version in: {names}{more}. What to do "
+            f"next, in this order: 1. git fetch origin  2. git merge origin/{base}  3. for each "
+            f"file: do NOT check it out; resolve the conflict, keep your own changes and the "
+            f"merged version of slice {int(parent)} (git show origin/{base}:<file>)  "
+            f"4. git commit  5. slice-check  6. slice-submit again. This request used no round.")
+
+
 def reintroduced_text(hits, base):
     """The answer to a submit whose diff brings back content that a slice took
     out before it merged. `hits` is [(path, slice, round_had, round_out, pure,
