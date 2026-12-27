@@ -1200,6 +1200,10 @@ def main(argv):
         if BUDGET[0] <= 0 or BUDGET[1] <= 0:
             print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
             return 3
+        may, why = bu.provider_check(a.provider)
+        if not may:
+            print(f"BESIDE_REFUSED:{pr}:provider_not_ready:{why}")
+            return 3
         checked = head_is_of_pr(pr, head, api_head)
         run_id = bu.new_run_id(pr, head)
         work = os.path.join(base, ".work", run_id)

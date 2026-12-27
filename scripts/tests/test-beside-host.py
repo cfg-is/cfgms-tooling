@@ -176,8 +176,8 @@ class HostAgy(HostBase):
         self.record(self.run_cmd("agy"))
         for p, v in before.items():
             self.assertEqual((open(p, "rb").read(), os.stat(p).st_mtime_ns), v, p)
-        # the one call is the quota question before the start (`agy usage`, no model call)
-        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"]])
+        # the calls are the quota question before the start and again with the slot (`agy usage`, no model call)
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])
         names = sorted(os.listdir(os.path.dirname(self.login_path)))
         self.assertEqual(names, ["antigravity-oauth-token-unified"])
 
@@ -240,8 +240,8 @@ class HostAgy(HostBase):
     # the host login
     def test_a_login_that_gives_a_token_is_used_without_asking_agy_anything(self):
         self.record(self.run_cmd("agy"))
-        # the one call is the quota question before the start; nothing renews the login
-        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"]])
+        # the calls are the two quota questions; nothing renews the login
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])
         self.assertEqual(open(self.login_path).read().count(ACCESS), 1)
 
     def test_an_expired_login_is_renewed_by_agys_own_usage_call_and_nothing_else(self):
@@ -249,7 +249,7 @@ class HostAgy(HostBase):
         with open(os.path.join(self.stand, "agy-refreshes"), "w"):
             pass
         self.record(self.run_cmd("agy"))
-        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"]])
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])   # the quota question twice; the first one renewed the login, so no third call
         self.assertEqual(len(self.runs()), 1)
 
     def test_a_login_that_cannot_be_renewed_ends_without_a_verdict_and_starts_no_container(self):

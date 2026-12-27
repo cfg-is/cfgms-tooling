@@ -127,9 +127,9 @@ class Host(th.HostBase):
         self.assertEqual(self.runs(), [])          # no container
         self.assertEqual(self.proxy_starts(), 0)   # no proxy
 
-    def test_a_good_quota_starts_the_run_and_the_check_is_one_agy_usage_call(self):
+    def test_a_good_quota_starts_the_run_and_the_check_is_two_agy_usage_calls(self):
         m, rec = self.record(self.run_cmd("agy"))
-        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"]])
+        self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])   # before the start and with the slot
         self.assertEqual(sorted(self.host_agy_calls()[0]["env"]), ["HOME", "LANG", "PATH", "SSH_CONNECTION"])   # the small environment
         self.assertEqual(len(self.runs()), 1)
 
