@@ -149,11 +149,44 @@ class Contract(unittest.TestCase):
 
     def test_usage(self):
         ok = {"tokens_prompt": 1, "tokens_completion": 2, "turns": 3, "tool_calls": 4,
-              "files_read": 5, "read_outside_diff": True}
+              "files_read": 5, "read_outside_diff": True,
+              "changed_code_files": 2, "changed_code_read": 2, "claimed_not_seen": 0, "dropped_results": 0, "coverage": None}
         self.assertEqual(vc.check_usage(json.dumps(ok).encode()), ok)
         for bad in ({**ok, "turns": -1}, {**ok, "x": 1}, {"tokens_prompt": 1}, {**ok, "read_outside_diff": 1}):
             with self.assertRaises(vc.Invalid):
                 vc.check_usage(json.dumps(bad).encode())
+
+    def test_shallow_is_worked_out_from_the_counts_with_a_boundary_at_eighty_percent(self):
+        def info(changed, read):
+            return {"changed_code_files": changed, "changed_code_read": read}
+        self.assertFalse(vc.is_shallow(info(5, 4)))   # exactly 80 percent is not shallow
+        self.assertTrue(vc.is_shallow(info(5, 3)))
+        self.assertTrue(vc.is_shallow(info(3, 0)))
+        self.assertFalse(vc.is_shallow(info(0, 0)))   # no code file changed: nothing to read
+
+    def test_a_pass_of_a_shallow_run_is_marked_and_a_fail_is_not(self):
+        usage = {"tokens_prompt": 1, "tokens_completion": 1, "turns": 2, "tool_calls": 1, "files_read": 1,
+                 "read_outside_diff": False, "changed_code_files": 5, "changed_code_read": 1,
+                 "claimed_not_seen": 2, "dropped_results": 0, "coverage": None}
+        kw = dict(pr=1, role="acceptance-review", head_sha=HEAD, provider="ollama", model="m", seconds=1, usage=usage)
+        rec = vc.build_record(answer=answer(verdict="PASS", findings=[]), **kw)
+        self.assertEqual((rec["shallow"], rec.get("pass_shallow"), rec["claimed_not_seen"]), (True, True, 2))
+        rec = vc.build_record(answer=answer(), **kw)
+        self.assertEqual((rec["shallow"], rec.get("pass_shallow")), (True, None))
+        deep = dict(usage, changed_code_read=5)
+        rec = vc.build_record(answer=answer(verdict="PASS", findings=[]), **{**kw, "usage": deep})
+        self.assertEqual((rec["shallow"], rec.get("pass_shallow")), (False, None))
+
+    def test_usage_with_more_changed_files_read_than_changed_is_refused(self):
+        ok = {"tokens_prompt": 1, "tokens_completion": 2, "turns": 3, "tool_calls": 4, "files_read": 5,
+              "read_outside_diff": True, "changed_code_files": 2, "changed_code_read": 3, "claimed_not_seen": 0,
+              "dropped_results": 0, "coverage": None}
+        with self.assertRaises(vc.Invalid):
+            vc.check_usage(json.dumps(ok).encode())
+        good = dict(ok, changed_code_read=2, coverage={k: ["x"] for k in vc.COVERAGE_KEYS})
+        self.assertEqual(vc.check_usage(json.dumps(good).encode()), good)
+        with self.assertRaises(vc.Invalid):
+            vc.check_usage(json.dumps(dict(good, coverage={"files_read": []})).encode())
 
     def test_no_verdict_record_has_no_findings_and_never_pass(self):
         rec = vc.build_record(pr=1, role="acceptance-review", head_sha=HEAD, provider="ollama", model="m",
@@ -164,7 +197,8 @@ class Contract(unittest.TestCase):
 
     def test_record_carries_provider_model_seconds_tokens(self):
         usage = {"tokens_prompt": 10, "tokens_completion": 5, "turns": 2, "tool_calls": 1,
-                 "files_read": 4, "read_outside_diff": False}
+                 "files_read": 4, "read_outside_diff": False,
+                 "changed_code_files": 2, "changed_code_read": 2, "claimed_not_seen": 0, "dropped_results": 0, "coverage": None}
         rec = vc.build_record(pr=1, role="acceptance-review", head_sha=HEAD, provider="ollama", model="m",
                               seconds=2.34, answer=answer(), usage=usage)
         self.assertEqual((rec["provider"], rec["model"], rec["seconds"]), ("ollama", "m", 2.3))
@@ -230,6 +264,24 @@ class Config(unittest.TestCase):
         self.assertEqual(out.split(), ["ollama/deepseek-v4.1-flash:cloud", "ollama/glm-5.3-flash:cloud"])
         self.assertEqual(self.cli("beside", "security-engineer")[1].split(), ["ollama/other:cloud"])
 
+    def test_context_tokens_come_from_the_config_per_model(self):
+        self.put("  acceptance-review: { model: sonnet, beside: \"ollama/deepseek-v4.1-flash:cloud ollama/glm-5.3:cloud\", "
+                 "beside_context: \"ollama/deepseek-v4.1-flash:cloud=200000 ollama/glm-5.3:cloud=64000\" }\n")
+
+        def ctx(model, path=None):
+            p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_config.py"), "context",
+                                path or self.path, "acceptance-review", model], capture_output=True, text=True)
+            return p.stdout.strip()
+        self.assertEqual(ctx("ollama/deepseek-v4.1-flash:cloud"), "200000")
+        self.assertEqual(ctx("ollama/glm-5.3:cloud"), "64000")
+        self.assertEqual(ctx("ollama/other:cloud"), "0")       # not set: the loop uses its own default
+        self.assertEqual(ctx("ollama/glm-5.3:cloud", os.path.join(self.tmp, "nope.yaml")), "0")
+        self.put("  acceptance-review: { model: sonnet, beside_context: \"ollama/m:cloud=12 ollama/n:cloud=abc\" }\n")
+        self.assertEqual((ctx("ollama/m:cloud"), ctx("ollama/n:cloud")), ("0", "0"))  # out of range or not a number
+        # the entry list and the Claude resolver are not changed by the new key
+        self.put("  acceptance-review: { model: sonnet, beside: \"ollama/m:cloud\", beside_context: \"ollama/m:cloud=90000\" }\n")
+        self.assertEqual(self.cli("beside")[1].split(), ["ollama/m:cloud"])
+
     def test_the_claude_resolver_ignores_the_new_keys(self):
         self.put("  acceptance-review: { model: sonnet, provider: claude, beside: \"ollama/m:cloud\" }\n")
         p = subprocess.run(["bash", "-c", 'source "$1"; CFGMS_MODEL_ROUTING_FILE="$2" ac_resolve_agent_model acceptance-review',
@@ -262,9 +314,9 @@ class Tools(unittest.TestCase):
         va.SNAPSHOT, va.INPUT = self._old
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def test_exactly_four_read_tools_and_nothing_that_writes_runs_or_browses(self):
+    def test_exactly_five_read_tools_and_nothing_that_writes_runs_or_browses(self):
         names = sorted(t["function"]["name"] for t in va.TOOL_DEFS)
-        self.assertEqual(names, ["find_files", "grep", "list_dir", "read_file"])
+        self.assertEqual(names, ["find_files", "grep", "list_dir", "read_diff", "read_file"])
         for bad in ("bash", "write_file", "edit", "run", "web_fetch", "shell", "exec"):
             self.assertIn("unknown tool", va.run_tool(bad, {"path": "src/README.md", "command": "id"}))
 
@@ -274,6 +326,20 @@ class Tools(unittest.TestCase):
         self.assertIn("src/pkg/a.go", va.run_tool("find_files", {"pattern": "*.go"}))
         self.assertIn("a.go", va.run_tool("list_dir", {"path": "src/pkg"}))
         self.assertIn("diff --git", va.run_tool("read_file", {"path": "input/pr.diff"}))
+
+    def test_read_diff_returns_the_diff_of_one_changed_file(self):
+        with open(os.path.join(self.inp, "pr.diff"), "w") as fh:
+            fh.write("diff --git a/pkg/a.go b/pkg/a.go\n+one\n-two\n"
+                     "diff --git a/old.go b/new.go\n+three\n")
+        va.load_diffs()
+        out = va.run_tool("read_diff", {"path": "src/pkg/a.go"})
+        self.assertIn("+one", out)
+        self.assertNotIn("+three", out)
+        self.assertIn("+three", va.run_tool("read_diff", {"path": "new.go"}))   # a rename is found by its new name
+        self.assertIn("not a changed file", va.run_tool("read_diff", {"path": "README.md"}))
+        self.assertIn("not a changed file", va.run_tool("read_diff", {"path": "../secret.txt"}))
+        self.assertEqual([(n, c) for n, _, c in va.split_diff(open(os.path.join(self.inp, "pr.diff")).read())],
+                         [("pkg/a.go", 2), ("new.go", 1)])
 
     def test_paths_cannot_leave_the_two_trees(self):
         for p in ("src/../secret.txt", "/etc/passwd", "../secret.txt", "src/pkg/ln.txt", "src/dirlink/secret.txt",
@@ -309,6 +375,7 @@ class Tools(unittest.TestCase):
 class FakeOllama(http.server.BaseHTTPRequestHandler):
     script = []  # replies in order
     seen = []
+    pt = 100     # the prompt token count the fake provider reports
 
     def log_message(self, *a):
         pass
@@ -322,7 +389,7 @@ class FakeOllama(http.server.BaseHTTPRequestHandler):
             self.send_response(reply)
             self.end_headers()
             return
-        data = json.dumps({**reply, "prompt_eval_count": 100, "eval_count": 10}).encode()
+        data = json.dumps({**reply, "prompt_eval_count": FakeOllama.pt, "eval_count": 10}).encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(data)))
         self.end_headers()
@@ -347,7 +414,7 @@ class Loop(unittest.TestCase):
         for n, t in (("pr.diff", "diff\n"), ("claim.md", "claim"), ("criteria.md", "crit"), ("checks.json", "{}"), ("role.md", "role")):
             with open(os.path.join(self.inp, n), "w") as fh:
                 fh.write(t)
-        FakeOllama.script, FakeOllama.seen = [], []
+        FakeOllama.script, FakeOllama.seen, FakeOllama.pt = [], [], 100
         self.srv = http.server.HTTPServer(("127.0.0.1", 0), FakeOllama)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         self._saved = (va.SNAPSHOT, va.INPUT, va.OUT, va.OLLAMA_URL, dict(os.environ))
@@ -452,6 +519,160 @@ class Loop(unittest.TestCase):
         self.assertEqual(va.main(), 0)
         u = json.load(open(os.path.join(self.out, "usage.json")))
         self.assertEqual((u["files_read"], u["read_outside_diff"]), (2, True))
+
+    def write_diff(self, files):
+        with open(os.path.join(self.inp, "pr.diff"), "w") as fh:
+            for name, body in files:
+                fh.write(f"diff --git a/{name} b/{name}\n--- a/{name}\n+++ b/{name}\n@@ -1 +1 @@\n{body}")
+
+    def test_a_diff_that_fits_is_in_the_prompt_whole(self):
+        self.write_diff([("pkg/a.go", "+MARK_A\n"), ("pkg/b.go", "+MARK_B\n")])
+        FakeOllama.script = [say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        prompt = FakeOllama.seen[0]["messages"][1]["content"]
+        self.assertIn("+MARK_A", prompt)
+        self.assertIn("+MARK_B", prompt)
+        self.assertNotIn("NOT ALL IN THIS PROMPT", prompt)
+
+    def test_a_diff_that_does_not_fit_lists_every_file_and_names_the_ones_left_out(self):
+        os.environ["CFGMS_VERDICT_CONTEXT_TOKENS"] = "8000"
+        files = [(f"pkg/f{i}.go", f"+MARK_{i}\n" + "+x\n" * 1000) for i in range(6)]
+        self.write_diff(files)
+        FakeOllama.script = [say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        prompt = FakeOllama.seen[0]["messages"][1]["content"]
+        self.assertIn("THE DIFF IS NOT ALL IN THIS PROMPT", prompt)
+        listed = prompt.split("NOT in the prompt", 1)[1].split("DIFFS THAT ARE IN THE PROMPT", 1)[0]
+        left_out = 0
+        for i in range(6):
+            name = f"pkg/f{i}.go"
+            self.assertIn(f"{name}\t1001 changed lines", prompt)     # the table has ALL of them
+            if f"+MARK_{i}" in prompt:
+                self.assertNotIn(name, listed)
+            else:
+                left_out += 1
+                self.assertIn(name, listed)                             # nothing is left out in silence
+        self.assertGreater(left_out, 0)
+        self.assertLess(left_out, 6)
+        self.assertLess(len(prompt) + len(va.SYSTEM), 8000 * va.CHARS_PER_TOKEN)
+
+    def test_old_tool_results_are_dropped_when_the_context_is_full_and_the_prompt_never(self):
+        os.environ["CFGMS_VERDICT_CONTEXT_TOKENS"] = "8000"
+        FakeOllama.pt = 7000    # over 75 percent of the context
+        FakeOllama.script = [tool_call("read_file", path="src/pkg/a.go"), tool_call("list_dir", path="src"),
+                             say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        first = FakeOllama.seen[0]["messages"]
+        last = FakeOllama.seen[2]["messages"]
+        tool_msgs = [m for m in last if m["role"] == "tool"]
+        self.assertTrue(tool_msgs[0]["content"].startswith("[dropped to save context: the result of read_file"), tool_msgs)
+        self.assertIn("pkg/a.go", tool_msgs[0]["content"])
+        self.assertEqual(last[0], first[0])      # the system message
+        self.assertEqual(last[1], first[1])      # the diff, the claim and the criteria
+        u = json.load(open(os.path.join(self.out, "usage.json")))
+        self.assertGreaterEqual(u["dropped_results"], 1)
+
+    def test_only_as_many_results_are_dropped_as_needed_and_the_oldest_first(self):
+        os.environ["CFGMS_VERDICT_CONTEXT_TOKENS"] = "8000"
+        FakeOllama.pt = 7000
+        with open(os.path.join(self.snap, "big.txt"), "w") as fh:
+            fh.write(("y" * 190 + "\n") * 400)
+        two = {"message": {"role": "assistant", "content": "", "tool_calls": [
+            {"function": {"name": "read_file", "arguments": {"path": "src/big.txt"}}},
+            {"function": {"name": "list_dir", "arguments": {"path": "src"}}},
+            {"function": {"name": "list_dir", "arguments": {"path": "src/pkg"}}}]}}
+        FakeOllama.script = [two, say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        tool_msgs = [m for m in FakeOllama.seen[1]["messages"] if m["role"] == "tool"]
+        self.assertEqual(len(tool_msgs), 3)
+        self.assertTrue(tool_msgs[0]["content"].startswith("[dropped"))   # the oldest, and it is big enough
+        self.assertIn("README.md", tool_msgs[1]["content"])              # the newer ones are still there
+        self.assertIn("a.go", tool_msgs[2]["content"])
+
+    def test_tool_results_are_kept_while_the_context_has_room(self):
+        FakeOllama.script = [tool_call("read_file", path="src/pkg/a.go"), say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        tool_msgs = [m for m in FakeOllama.seen[1]["messages"] if m["role"] == "tool"]
+        self.assertIn("func A()", tool_msgs[0]["content"])
+
+    def test_the_work_is_not_stopped_at_forty_turns(self):
+        FakeOllama.script = [tool_call("list_dir", path="src")] * 45 + [say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        self.assertIn("tools", FakeOllama.seen[45])
+        u = json.load(open(os.path.join(self.out, "usage.json")))
+        self.assertEqual((u["turns"], u["tool_calls"]), (46, 45))
+
+    def test_the_safety_cap_still_ends_a_run_that_never_answers(self):
+        self.assertEqual(va.SAFETY_MAX_TURNS, 200)
+        FakeOllama.script = [tool_call("list_dir", path="src")] * 400
+        self.assertEqual(va.main(), 1)
+        self.assertLessEqual(len(FakeOllama.seen), 200 + 3 + va.REPAIR_ROUNDS + 1)
+        self.assertNotIn("tools", FakeOllama.seen[-1])
+
+    def test_the_last_share_of_the_time_is_for_the_answer(self):
+        os.environ["CFGMS_VERDICT_TIMEOUT_SECONDS"] = "600"
+        now = [0.0]
+        calls = []
+
+        class Clock:
+            @staticmethod
+            def monotonic():
+                return now[0]
+
+            sleep = staticmethod(time.sleep)
+
+        def provider(prov, model, messages, tools, timeout):
+            calls.append(tools is not None)
+            if len(calls) == 1:
+                now[0] = 600 * (1 - va.WRAP_UP_SHARE) + 30   # fewer than 15 percent of the time is left
+                return ({"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "list_dir", "arguments": {"path": "src"}}}]}, 5, 5, "stop")
+            return ({"role": "assistant", "content": json.dumps({"verdict": "PASS", "findings": []})}, 5, 5, "stop")
+
+        saved = (va.time, va.ask_provider)
+        va.time, va.ask_provider = Clock, provider
+        try:
+            self.assertEqual(va.main(), 0)
+        finally:
+            va.time, va.ask_provider = saved
+        self.assertEqual(calls, [True, False])    # the second turn has no tools
+
+    def test_the_coverage_is_checked_against_the_files_the_model_really_opened(self):
+        with open(os.path.join(self.snap, "pkg", "b.go"), "w") as fh:
+            fh.write("package pkg\n")
+        self.write_diff([("pkg/a.go", "+a\n"), ("pkg/b.go", "+b\n"), ("README.md", "+doc\n"), ("pkg/gone.go", "-old\n")])
+        va.FILES_READ.clear()
+        cov = {"files_read": ["pkg/a.go", "src/pkg/b.go"], "files_not_read": [], "callers_checked": ["pkg/a.go:A"],
+               "criteria_checked": ["one - held"]}
+        FakeOllama.script = [tool_call("read_file", path="src/pkg/a.go"),
+                             say({"verdict": "PASS", "findings": [], "coverage": cov})]
+        self.assertEqual(va.main(), 0)
+        u = vc.check_usage(open(os.path.join(self.out, "usage.json"), "rb").read())
+        # b.go was claimed but never opened; README.md and the deleted file are no changed code files
+        self.assertEqual((u["changed_code_files"], u["changed_code_read"], u["claimed_not_seen"]), (2, 1, 1))
+        self.assertEqual(u["coverage"]["files_read"], cov["files_read"])
+        self.assertTrue(vc.is_shallow(u))
+        ans = json.load(open(os.path.join(self.out, "answer.json")))
+        self.assertNotIn("coverage", ans)          # the verdict contract is unchanged
+
+    def test_a_missing_or_malformed_coverage_does_not_change_the_verdict(self):
+        for cov in (None, {"files_read": "x"}, {"files_read": [1]}):
+            va.FILES_READ.clear()
+            reply = {"verdict": "PASS", "findings": []}
+            if cov is not None:
+                reply["coverage"] = cov
+            FakeOllama.script = [say(reply)]
+            self.assertEqual(va.main(), 0)
+            u = vc.check_usage(open(os.path.join(self.out, "usage.json"), "rb").read())
+            self.assertIsNone(u["coverage"])
+            self.assertEqual(json.load(open(os.path.join(self.out, "answer.json")))["verdict"], "PASS")
+
+    def test_the_prompt_demands_the_work_in_order_and_names_no_fault(self):
+        order = [va.SYSTEM.index(k) for k in ("1. Read the acceptance criteria", "2. For each changed file", "3. For each changed or added function",
+                                               "4. For each criterion", "5. Only then give the verdict")]
+        self.assertEqual(order, sorted(order))
+        for word in ("restart", "two actions at one time", "older version", "another tenant", "error path", "empty"):
+            self.assertIn(word, va.SYSTEM)
+        self.assertIn('"coverage"', va.SYSTEM)
 
     def test_a_bad_answer_is_repaired_once_then_given_up(self):
         FakeOllama.script = [say("no json at all"), say({"verdict": "FAIL", "findings": []}),
@@ -598,7 +819,8 @@ def put(name, obj):
         fh.write(obj if isinstance(obj, str) else json.dumps(obj))
 good = {"role": "acceptance-review", "head_sha": head, "verdict": "FAIL",
         "findings": [{"file": "pkg/a.go", "line": 3, "severity": "high", "text": "t", "can_hurt": "h"}]}
-usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 3, "files_read": 6, "read_outside_diff": True}
+usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 3, "files_read": 6, "read_outside_diff": True,
+         "changed_code_files": 2, "changed_code_read": 2, "claimed_not_seen": 0, "dropped_results": 0, "coverage": None}
 # the snapshot the stub sees is the real one the host unpacked
 assert os.path.isfile(os.path.join(snap, "pkg", "a.go")), "snapshot missing"
 assert not os.path.exists(os.path.join(snap, ".git"))
@@ -831,6 +1053,29 @@ class Host(unittest.TestCase):
         i = run.index("--timeout")
         self.assertTrue(int(run[i + 1]) > 1500)  # the limit in podman: the run's limit plus a margin
         self.assertRegex(run[run.index("--name") + 1], r"^cfg-beside-123-aaaaaaaa-[0-9a-f]{6}$")
+
+    def test_the_context_size_reaches_the_container_only_when_given(self):
+        self.run_cmd("--context-tokens", "64000")
+        run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
+        self.assertIn("CFGMS_VERDICT_CONTEXT_TOKENS=64000", run)
+        os.unlink(os.path.join(self.fx, "podman.log"))
+        self.run_cmd("--context-tokens", "0")
+        run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
+        self.assertFalse([a for a in run if a.startswith("CFGMS_VERDICT_CONTEXT_TOKENS")])
+
+    def test_the_default_time_limit_is_forty_five_minutes(self):
+        self.assertEqual(br.DEFAULT_TIMEOUT, 2700)
+        self.run_cmd()
+        run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
+        self.assertEqual(int(run[run.index("--timeout") + 1]), 2700 + 30)
+        self.assertIn("CFGMS_VERDICT_TIMEOUT_SECONDS=2640", run)
+
+    def test_the_record_of_a_run_carries_the_depth_fields(self):
+        p = self.run_cmd()
+        _, rec = self.load_record(p.stdout)
+        for k in ("changed_code_files", "changed_code_read", "shallow", "claimed_not_seen", "dropped_results", "coverage"):
+            self.assertIn(k, rec)
+        self.assertEqual((rec["changed_code_files"], rec["changed_code_read"], rec["shallow"]), (2, 2, False))
 
     def test_the_capacity_and_cleanup_tools_do_not_see_these_containers(self):
         src = open(DISPATCH).read()
@@ -1304,6 +1549,20 @@ class ReviewPrHooks(unittest.TestCase):
             self.assertEqual(len(lines), 2, lines)
             self.assertTrue(any("--provider ollama --model deepseek-v4.1-flash:cloud --head " + HEAD in l and "321" in l for l in lines))
             self.assertTrue(all("--role acceptance-review" in l for l in lines))
+        finally:
+            open(self.go, "w").close()
+            self.wait_for(lambda: len(self.done_files()) >= 2)
+
+    def test_the_context_size_of_a_model_is_passed_to_its_run(self):
+        self.routing('  acceptance-review: { model: sonnet, provider: claude, beside: "ollama/a:cloud ollama/b:cloud", '
+                     'beside_context: "ollama/a:cloud=64000" }\n')
+        try:
+            p, _ = self.call("_beside_start", "321", HEAD)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            self.assertTrue(self.wait_for(lambda: os.path.exists(self.log) and len(open(self.log).read().splitlines()) >= 2))
+            lines = open(self.log).read().splitlines()
+            self.assertTrue(any("--model a:cloud" in l and "--context-tokens 64000" in l for l in lines), lines)
+            self.assertTrue(any("--model b:cloud" in l and "--context-tokens 0" in l for l in lines), lines)
         finally:
             open(self.go, "w").close()
             self.wait_for(lambda: len(self.done_files()) >= 2)

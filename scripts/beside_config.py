@@ -6,6 +6,9 @@
       exit 3  any other provider: prints `provider_not_claude`. Claude's
               verdict decides every merge, so a config edit cannot hand a
               merge decision to another provider.
+  beside_config.py context <routing-file> <segment> <provider/model>
+      prints the context size in tokens that the key `beside_context`
+      (`provider/model=tokens`, space separated) sets for that model, or 0.
   beside_config.py beside <routing-file> <segment>
       prints one `<provider>/<model>` per line for each reviewer that is to
       run beside the Claude reviewer. An empty or missing `beside`, or a
@@ -85,7 +88,22 @@ def beside_entries(path, segment):
     return out
 
 
+def context_tokens(path, segment, provider, model):
+    """The context size, in tokens, set for `provider/model` in the `beside_context`
+    key (`provider/model=tokens`, entries separated by spaces); 0 when none is set
+    or the value is not a whole number from 8000 to 10000000."""
+    for token in segment_fields(path, segment).get("beside_context", "").split():
+        key, sep, val = token.rpartition("=")
+        if sep and key == f"{provider}/{model}" and val.isdigit() and 8000 <= int(val) <= 10_000_000:
+            return int(val)
+    return 0
+
+
 def main(argv):
+    if len(argv) == 5 and argv[1] == "context":
+        prov, sep, model = argv[4].partition("/")
+        print(context_tokens(argv[2], argv[3], prov, model) if sep else 0)
+        return 0
     if len(argv) != 4 or argv[1] not in ("provider-check", "beside"):
         print("usage: beside_config.py provider-check|beside <routing-file> <segment>", file=sys.stderr)
         return 2

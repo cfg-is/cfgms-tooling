@@ -66,6 +66,9 @@ MAX_UNPACKED = 1500 << 20
 MAX_FILES = 300000
 MAX_ANSWER_BYTES = 1 << 20
 SLOTS = 3
+# 45 minutes: a deep review (every changed file read in the source, callers, tests)
+# took 3 to 5 times the old 40-turn runs, which ended at 165 to 1070 s.
+DEFAULT_TIMEOUT = 2700
 CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([1-9][0-9]{0,8})\b", re.IGNORECASE)
 EPIC_SLICE_RE = re.compile(r"feature/epic-([1-9][0-9]{0,8})-slice-[1-9][0-9]*")
 TITLE_ISSUE_RE = re.compile(r"\(Issue #([1-9][0-9]{0,8})\)")
@@ -593,7 +596,7 @@ def _tail(raw):
     return "".join(c if c.isprintable() or c == "\n" else "?" for c in text)
 
 
-def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work):
+def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work, context_tokens=None):
     prov_args, err = provider_mounts(provider, tooling, work)
     if err:
         raise NoVerdict(err)
@@ -622,8 +625,10 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
     cmd += prov_args
     cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",
             "-e", f"CFGMS_VERDICT_ROLE={role}", "-e", f"CFGMS_VERDICT_HEAD={head}",
-            "-e", f"CFGMS_VERDICT_TIMEOUT_SECONDS={max(30, int(timeout) - 60)}",
-            "--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
+            "-e", f"CFGMS_VERDICT_TIMEOUT_SECONDS={max(30, int(timeout) - 60)}"]
+    if context_tokens:
+        cmd += ["-e", f"CFGMS_VERDICT_CONTEXT_TOKENS={int(context_tokens)}"]
+    cmd += ["--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
     env = podman_env()
     mark_work(work, name)  # before the start: a kill after this leaves a sweep a name to remove
     CONTAINER[0] = name
@@ -751,6 +756,7 @@ def main(argv):
     ap.add_argument("--model", required=True)
     ap.add_argument("--head")
     ap.add_argument("--role-prompt")
+    ap.add_argument("--context-tokens", type=int)
     try:
         a = ap.parse_args(argv)
     except SystemExit:
@@ -795,8 +801,8 @@ def main(argv):
         snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work)
         # 3. a slot, 4. the container
         slot = acquire_slot(base, a.provider)
-        timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
-        code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work)
+        timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT)))
+        code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work, a.context_tokens)
         # 5. the strict check
         answer, usage = judge(out, a.role, head, snap, code)
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
