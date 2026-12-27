@@ -38,6 +38,11 @@ check_contains() {
   if [[ "$hay" == *"$needle"* ]]; then ok "$desc"
   else bad "$desc" "want substring: ${needle}"; fi
 }
+check_eq() {
+  local desc="$1" actual="$2" expected="$3"
+  if [[ "$actual" == "$expected" ]]; then ok "$desc"
+  else bad "$desc" "want: ${expected} got: ${actual}"; fi
+}
 check_not_contains() {
   local desc="$1" hay="$2" needle="$3"
   if [[ "$hay" != *"$needle"* ]]; then ok "$desc"
@@ -738,56 +743,27 @@ claude_still_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "the claude lane still mounts its own credential read-only" "$claude_still_run_call" "${NO_CODEX_HOME}/.claude/.credentials.json:/home/agent/.claude/.credentials.json:ro"
 
 echo ""
-echo "== REQUIRED TEST — --harness opencode mounts"
-echo "   ~/.local/share/opencode/auth.json read-only, sets"
-echo "   CFGMS_SECURITY_REVIEW_HARNESS=opencode/_MODEL, and never mounts the Claude"
-echo "   or Codex credential files (Issue #3936) =="
+echo "== REQUIRED TEST — --harness opencode (OpenCode Zen) is refused: no OpenCode"
+echo "   Zen model is approved at present (empty list in approved_models.py), so no"
+echo "   container starts and no credential is read, whatever the model name =="
 mkdir -p "${SANDBOX}/HOME/.local/share/opencode"
 echo '{"opencode":{}}' > "${SANDBOX}/HOME/.local/share/opencode/auth.json"
-
+NO_OPENCODE_HOME="${SANDBOX}/HOME-no-opencode"
+mkdir -p "${NO_OPENCODE_HOME}/.claude"
+echo '{}' > "${NO_OPENCODE_HOME}/.claude/.credentials.json"
 : > "$DOCKER_CALL_LOG"
+set +e
 opencode_out=$(PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
   CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
   HOME="${SANDBOX}/HOME" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode opencode-bigpickle \
     --harness opencode --model big-pickle --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
-check_contains "--harness opencode launch reports LAUNCHED_INVESTIGATOR" "$opencode_out" "LAUNCHED_INVESTIGATOR:opencode-bigpickle:fake-container-id"
-
-opencode_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
-check_contains "--harness opencode mounts ~/.local/share/opencode/auth.json read-only" "$opencode_run_call" "${SANDBOX}/HOME/.local/share/opencode/auth.json:/home/agent/.local/share/opencode/auth.json:ro"
-check_contains "--harness opencode sets CFGMS_SECURITY_REVIEW_HARNESS=opencode" "$opencode_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=opencode"
-check_contains "--model big-pickle sets CFGMS_SECURITY_REVIEW_MODEL=big-pickle" "$opencode_run_call" "CFGMS_SECURITY_REVIEW_MODEL=big-pickle"
-check_contains "--mode opencode-bigpickle sets CFGMS_SECURITY_REVIEW_LANE_ID=opencode-bigpickle" "$opencode_run_call" "CFGMS_SECURITY_REVIEW_LANE_ID=opencode-bigpickle"
-check_not_contains "--harness opencode never mounts the Claude credential file" "$opencode_run_call" ".claude/.credentials.json"
-check_not_contains "--harness opencode never mounts the Codex credential file" "$opencode_run_call" ".codex/auth.json"
-check_not_contains "--harness opencode launch has no GH_TOKEN" "$opencode_run_call" "GH_TOKEN"
-
-echo ""
-echo "== REQUIRED TEST — an opencode lane with no"
-echo "   ~/.local/share/opencode/auth.json on the host fails closed as a recorded,"
-echo "   skippable credential_unavailable, and never mounts a broken/nonexistent"
-echo "   path (Issue #3936) =="
-NO_OPENCODE_HOME="${SANDBOX}/HOME-no-opencode"
-mkdir -p "${NO_OPENCODE_HOME}/.claude"
-echo '{}' > "${NO_OPENCODE_HOME}/.claude/.credentials.json"
-: > "$DOCKER_CALL_LOG"
-set +e
-opencode_missing_out=$(PATH="${FAKEBIN}:${PATH}" \
-  CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
-  CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
-  HOME="$NO_OPENCODE_HOME" \
-  bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode opencode-missing-creds \
-    --harness opencode --model big-pickle --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
-opencode_missing_rc=$?
+opencode_rc=$?
 set -e
-if [[ "$opencode_missing_rc" -ne 0 ]]; then
-  ok "an opencode lane with no host credential exits non-zero"
-else
-  bad "an opencode lane with no host credential exits non-zero" "exited 0"
-fi
-check_contains "the failure is reported as credential_unavailable (matches security-review.sh's intentional-skip pattern)" "$opencode_missing_out" "credential_unavailable"
-check_not_contains "no container is ever dispatched for the missing-credential opencode lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
+check_eq "--harness opencode launch exits 2" "$opencode_rc" "2"
+check_contains "--harness opencode launch is refused by the model list" "$opencode_out" "INVESTIGATOR_REFUSED:model_not_approved"
+check_not_contains "no container is dispatched for an opencode lane" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — a claude lane still dispatches normally even though this"
@@ -851,6 +827,42 @@ check_contains "--harness opencode_agent mounts id_ed25519 read-only" "$agent_ru
 check_contains "--harness opencode_agent sets CFGMS_SECURITY_REVIEW_HARNESS=opencode_agent" "$agent_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=opencode_agent"
 check_not_contains "--harness opencode_agent never mounts the OpenCode Zen credential" "$agent_run_call" "opencode/auth.json"
 check_not_contains "--harness opencode_agent never mounts the Claude credential" "$agent_run_call" ":/home/agent/.claude/.credentials.json"
+
+echo ""
+echo "== REQUIRED TEST — the model list (security-review/approved_models.py): a"
+echo "   model that is not on it is refused with exit 2 before any container, for"
+echo "   the ollama, opencode_agent and opencode harnesses; the list matches the"
+echo "   whole name, so near misses are refused too =="
+for refused_pair in "ollama glm-5.3:cloud" "ollama glm-5.3-flash" "ollama GLM-5.3-FLASH:cloud" \
+    "opencode_agent glm-5.3-flash:cloud2" "opencode_agent deepseek-v4.1-flash:cloud-x" \
+    "opencode_agent model-y:cloud" "opencode qwen3-coder" "opencode glm-5.3-flash:cloud"; do
+  read -r refused_harness refused_model <<< "$refused_pair"
+  : > "$DOCKER_CALL_LOG"
+  set +e
+  refused_out=$(PATH="${FAKEBIN}:${PATH}" \
+    CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
+    CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
+    HOME="${SANDBOX}/HOME" \
+    bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode refused-lane \
+      --harness "$refused_harness" --model "$refused_model" --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
+  refused_rc=$?
+  set -e
+  check_eq "${refused_harness}:${refused_model} is refused with exit 2" "$refused_rc" "2"
+  check_contains "${refused_harness}:${refused_model} refusal names the list" "$refused_out" "INVESTIGATOR_REFUSED:model_not_approved"
+  check_contains "${refused_harness}:${refused_model} refusal says only the project owner widens it" "$refused_out" "project owner"
+  check_eq "${refused_harness}:${refused_model} started no container" "$(grep -c "$RUN_D" "$DOCKER_CALL_LOG" || true)" "0"
+done
+for allowed_pair in "ollama glm-5.3-flash:cloud" "ollama deepseek-v4.1-flash:cloud" "opencode_agent glm-5.3-flash:cloud" "opencode_agent deepseek-v4.1-flash:cloud"; do
+  read -r allowed_harness allowed_model <<< "$allowed_pair"
+  : > "$DOCKER_CALL_LOG"
+  allowed_out=$(PATH="${FAKEBIN}:${PATH}" \
+    CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
+    CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
+    HOME="${SANDBOX}/HOME" \
+    bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode allowed-lane \
+      --harness "$allowed_harness" --model "$allowed_model" --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
+  check_contains "${allowed_harness}:${allowed_model} starts" "$allowed_out" "LAUNCHED_INVESTIGATOR:allowed-lane:fake-container-id"
+done
 
 echo ""
 echo "== REQUIRED TEST — an ollama lane with no ~/.ollama/id_ed25519 on the host"

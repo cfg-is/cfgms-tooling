@@ -6178,6 +6178,16 @@ PROMPT_EOF
     [[ -n "$inv_sweep_dir" ]] || { echo "ERROR: launch-investigator requires --sweep-dir"; exit 1; }
     [[ -n "$inv_mode" ]] || { echo "ERROR: launch-investigator requires --mode (plan|<lane-id>)"; exit 1; }
 
+    # The one model list (security-review/approved_models.py), checked before
+    # any mkdir, credential gate, docker call or mount. A harness the list does
+    # not govern (claude, codex, agy) passes. No flag or variable skips this.
+    if [[ -n "$inv_harness" ]]; then
+      if ! inv_model_refusal="$(python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../security-review/approved_models.py" check "$inv_harness" "$inv_model")"; then
+        echo "INVESTIGATOR_REFUSED:model_not_approved:${inv_model_refusal}"
+        exit 2
+      fi
+    fi
+
     # Checked here, before any mkdir, docker call, or mount construction
     # (Issue #3979): which directory is required, and later mounted at
     # /workspace, is mode-dependent. Plan mode mounts the bundle (#3978) and

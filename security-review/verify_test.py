@@ -177,7 +177,7 @@ def test_launch_without_a_snapshot_fails_closed():
         make_stub_dispatch(script, os.path.join(tmp, "argv.json"))
         entry = os.path.join(tmp, "verifier.py"); open(entry, "w").close()
         try:
-            verify.launch(sweep, "ollama", "m", dispatch_script=script, lane_entrypoint=entry)
+            verify.launch(sweep, "ollama", "glm-5.3-flash:cloud", dispatch_script=script, lane_entrypoint=entry)
         except verify.VerificationError as exc:
             check("snapshot not found" in str(exc),
                   "launch: no snapshot is a named failure, not a silent empty mount", str(exc))
@@ -190,13 +190,34 @@ def test_launch_before_prepare_is_a_named_error():
         sweep = os.path.join(tmp, "sweep")
         os.makedirs(os.path.join(sweep, "snapshot"))
         try:
-            verify.launch(sweep, "ollama", "m", dispatch_script="/bin/true",
+            verify.launch(sweep, "ollama", "glm-5.3-flash:cloud", dispatch_script="/bin/true",
                           lane_entrypoint="/bin/true")
         except verify.VerificationError as exc:
             check("call prepare() before launch()" in str(exc),
                   "launch: dispatching without an input is a named error", str(exc))
         else:
             check(False, "launch: dispatching without an input is a named error", "no error")
+
+
+def test_launch_refuses_a_model_off_the_list_before_dispatch():
+    with tempfile.TemporaryDirectory() as tmp:
+        sweep = sweep_with_snapshot(tmp)
+        argv_out = os.path.join(tmp, "argv.json")
+        script = os.path.join(tmp, "dispatch.sh")
+        make_stub_dispatch(script, argv_out)
+        entry = os.path.join(tmp, "verifier.py")
+        open(entry, "w").close()
+        for harness, model in (("ollama", "glm-5.3:cloud"), ("opencode_agent", "model-y:cloud"),
+                               ("opencode", "qwen3-coder")):
+            try:
+                verify.launch(sweep, harness, model, dispatch_script=script, lane_entrypoint=entry)
+            except verify.VerificationError as exc:
+                check("MODEL_NOT_APPROVED" in str(exc), f"launch: {harness}:{model} is refused by the model list")
+            else:
+                check(False, f"launch: {harness}:{model} is refused by the model list", "no error")
+            check(not os.path.exists(argv_out), f"launch: {harness}:{model} never reached the dispatch script")
+        verify.launch(sweep, "opencode_agent", "deepseek-v4.1-flash:cloud", dispatch_script=script, lane_entrypoint=entry)
+        check(os.path.exists(argv_out), "launch: an allowed model reaches the dispatch script")
 
 
 def test_launch_requires_both_harness_and_model():
@@ -220,7 +241,7 @@ def test_launch_surfaces_a_non_zero_dispatch():
         make_stub_dispatch(script, os.path.join(tmp, "argv.json"), exit_code=3)
         entry = os.path.join(tmp, "verifier.py"); open(entry, "w").close()
         try:
-            verify.launch(sweep, "ollama", "m", dispatch_script=script, lane_entrypoint=entry)
+            verify.launch(sweep, "ollama", "glm-5.3-flash:cloud", dispatch_script=script, lane_entrypoint=entry)
         except verify.VerificationError as exc:
             check("exited 3" in str(exc),
                   "launch: a non-zero dispatch carries the launcher's own output", str(exc)[:90])
@@ -234,7 +255,7 @@ def test_launch_names_a_missing_entrypoint():
         script = os.path.join(tmp, "dispatch.sh")
         make_stub_dispatch(script, os.path.join(tmp, "argv.json"))
         try:
-            verify.launch(sweep, "ollama", "m", dispatch_script=script,
+            verify.launch(sweep, "ollama", "glm-5.3-flash:cloud", dispatch_script=script,
                           lane_entrypoint=os.path.join(tmp, "absent.py"))
         except verify.VerificationError as exc:
             check("lane entrypoint not found" in str(exc),

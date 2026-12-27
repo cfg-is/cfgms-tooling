@@ -48,11 +48,11 @@ def test_opencode_agent_lane_beside_the_in_house_lane() -> None:
 
 
 def test_multiple_entries_fan_out() -> None:
-    lanes = roster.parse_roster("claude:sonnet-5,codex:gpt-terra,opencode:qwen")
+    lanes = roster.parse_roster("claude:sonnet-5,codex:gpt-terra,ollama:glm-5.3-flash:cloud")
     check(len(lanes) == 3, "multiple entries: all three parsed", repr(lanes))
     check(
         [(l.harness, l.model) for l in lanes]
-        == [("claude", "sonnet-5"), ("codex", "gpt-terra"), ("opencode", "qwen")],
+        == [("claude", "sonnet-5"), ("codex", "gpt-terra"), ("ollama", "glm-5.3-flash:cloud")],
         "multiple entries: order and pairing preserved",
         repr(lanes),
     )
@@ -120,7 +120,7 @@ def test_rejects_two_extra_colons_in_model() -> None:
 def test_rejects_duplicate_lane_dir_name() -> None:
     # Two entries whose harness:model pairs sanitize to the same
     # lane_dir_name would silently overwrite each other's findings on disk.
-    for bad in ("ollama:foo:bar,ollama:foo-bar", "claude:sonnet-5,claude:sonnet-5"):
+    for bad in ("ollama:glm-5.3-flash:cloud,ollama:glm-5.3-flash:cloud", "claude:sonnet-5,claude:sonnet-5"):
         try:
             roster.parse_roster(bad)
             check(False, f"rejects duplicate lane_dir_name {bad!r}", "did not raise")
@@ -208,6 +208,30 @@ def test_cli_fails_closed_on_malformed_roster() -> None:
     )
     check(result.returncode != 0, "CLI: exits non-zero on a malformed roster", result.stdout + result.stderr)
     check(result.stdout.strip() == "", "CLI: prints nothing to stdout on a malformed roster", result.stdout)
+
+
+def test_a_model_off_the_list_is_refused() -> None:
+    # One list (approved_models.py): two Ollama models. The `opencode` (OpenCode
+    # Zen) harness has an empty list. claude, codex and agy are not governed.
+    for bad in ("ollama:glm-5.3:cloud", "opencode_agent:glm-5.3:cloud", "ollama:model-y:cloud",
+                "ollama:glm-5.3-flash", "opencode:qwen3-coder", "opencode:glm-4.6",
+                "claude:sonnet-5,ollama:other:cloud"):
+        try:
+            roster.parse_roster(bad)
+            check(False, f"refuses {bad!r}", "did not raise")
+        except roster.RosterError as exc:
+            check("MODEL_NOT_APPROVED" in str(exc) and "project owner" in str(exc), f"refuses {bad!r} with the list line", str(exc))
+    for ok in ("ollama:glm-5.3-flash:cloud", "ollama:deepseek-v4.1-flash:cloud",
+               "opencode_agent:glm-5.3-flash:cloud", "opencode_agent:deepseek-v4.1-flash:cloud",
+               "claude:sonnet-5,codex:gpt-terra,agy:gemini-x"):
+        check(len(roster.parse_roster(ok)) >= 1, f"starts {ok!r}")
+
+
+def test_cli_refuses_a_model_off_the_list() -> None:
+    script = str(Path(__file__).resolve().parent / "roster.py")
+    result = subprocess.run([sys.executable, script, "ollama:glm-5.3:cloud"], capture_output=True, text=True, timeout=30)
+    check(result.returncode != 0 and result.stdout.strip() == "", "CLI: a model off the list exits non-zero, prints no lane", result.stdout + result.stderr)
+    check("MODEL_NOT_APPROVED" in result.stderr, "CLI: names the list on stderr", result.stderr)
 
 
 def main() -> int:

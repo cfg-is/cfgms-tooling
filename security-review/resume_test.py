@@ -694,13 +694,29 @@ def test_a_malformed_fallback_value_is_rejected():
 
     with tempfile.TemporaryDirectory() as sweep_dir:
         _output_cap_sweep(sweep_dir)
-        for value in ("not-a-pair", "ollama:a:cloud,opencode_agent:b:cloud"):
+        for value in ("not-a-pair", "ollama:glm-5.3-flash:cloud,opencode_agent:deepseek-v4.1-flash:cloud"):
             try:
                 resume.schedule_output_cap_fallback(sweep_dir, {resume.OUTPUT_CAP_FALLBACK_ENV: value})
                 raised = False
             except roster.RosterError:
                 raised = True
             check(raised, f"fallback: malformed value {value!r} raises RosterError")
+
+
+def test_a_fallback_model_off_the_list_is_refused():
+    import roster
+
+    with tempfile.TemporaryDirectory() as sweep_dir:
+        _output_cap_sweep(sweep_dir)
+        for value in ("opencode_agent:glm-5.3:cloud", "opencode_agent:model-y:cloud", "opencode:qwen3-coder"):
+            try:
+                resume.schedule_output_cap_fallback(sweep_dir, {resume.OUTPUT_CAP_FALLBACK_ENV: value})
+                msg = ""
+            except roster.RosterError as exc:
+                msg = str(exc)
+            check("MODEL_NOT_APPROVED" in msg, f"fallback: {value!r} is refused by the model list", msg)
+        check(not os.path.exists(os.path.join(sweep_dir, "plan", resume.OUTPUT_CAP_FALLBACK_FILENAME)),
+              "fallback: a refused value writes no assignment file")
 
 
 def main() -> int:

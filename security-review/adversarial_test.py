@@ -2,6 +2,8 @@
 """Tests for adversarial.py (Issue #5025): real files in a temporary sweep base."""
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import os
 import sys
@@ -11,6 +13,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import adversarial  # noqa: E402
+import approved_models  # noqa: E402
 import schema  # noqa: E402
 
 SWEEP = "2026-01-01T0000Z-abc"
@@ -309,6 +312,30 @@ class RereviewAndReuseTest(SweepFixture):
         self._store(pr_dir, "c" * 40, "fp2", "hold:2")
         self.assertEqual(adversarial.find_rereview_source(pr_dir, "1", "b" * 40)["head"], "c" * 40)
         self.assertIsNone(adversarial.find_rereview_source(pr_dir, "1", "c" * 40))
+
+
+class DefaultModel(unittest.TestCase):
+    def test_the_default_is_deepseek_flash_and_on_the_list(self):
+        self.assertEqual(adversarial.DEFAULT_MODEL, "deepseek-v4.1-flash:cloud")
+        self.assertIsNone(approved_models.refusal(adversarial.HARNESS, adversarial.DEFAULT_MODEL))
+
+    def test_harness_prints_the_pair_when_allowed(self):
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = adversarial.main(["harness"])
+        self.assertEqual((rc, buf.getvalue()), (0, "opencode_agent\tdeepseek-v4.1-flash:cloud\n"))
+
+    def test_harness_refuses_a_default_off_the_list(self):
+        saved = adversarial.DEFAULT_MODEL
+        adversarial.DEFAULT_MODEL = "glm-5.3:cloud"
+        out, err = io.StringIO(), io.StringIO()
+        try:
+            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                rc = adversarial.main(["harness"])
+        finally:
+            adversarial.DEFAULT_MODEL = saved
+        self.assertEqual((rc, out.getvalue()), (2, ""))
+        self.assertIn("MODEL_NOT_APPROVED", err.getvalue())
 
 
 if __name__ == "__main__":

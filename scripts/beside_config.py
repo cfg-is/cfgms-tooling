@@ -20,8 +20,12 @@ is one flow map, `{ model: sonnet, provider: claude, beside: "a/b c/d" }`.
 commas. The resolver in agent-context.sh ignores keys it does not know, so
 these two keys change nothing there.
 """
+import os
 import re
 import sys
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "security-review"))
+import approved_models  # noqa: E402
 
 SUPPORTED_BESIDE_PROVIDERS = ("ollama",)
 ENTRY_RE = re.compile(r"([a-z][a-z0-9_-]*)/([A-Za-z0-9][A-Za-z0-9._:-]*)")
@@ -75,6 +79,11 @@ def provider_ok(path, segment):
     return provider == "claude"
 
 
+def refusal(provider, model):
+    """The refusal line when the model is not on the one list, else None."""
+    return approved_models.refusal(provider, model)
+
+
 def beside_entries(path, segment):
     """[(provider, model)] for the supported entries of `beside`."""
     out = []
@@ -95,6 +104,10 @@ def main(argv):
         print("provider_not_claude")
         return 3
     for prov, model in beside_entries(argv[2], argv[3]):
+        refused = refusal(prov, model)
+        if refused is not None:
+            print(refused, file=sys.stderr)
+            continue
         print(f"{prov}/{model}")
     return 0
 

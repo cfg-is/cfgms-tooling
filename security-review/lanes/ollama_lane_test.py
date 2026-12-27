@@ -2479,6 +2479,30 @@ def test_a_capped_response_with_a_readable_answer_still_completes():
         )
 
 
+def test_main_refuses_a_model_off_the_list_before_any_run() -> None:
+    ran: list = []
+    saved_run, saved_env = ollama_lane.run_lane, os.environ.get("CFGMS_SECURITY_REVIEW_MODEL")
+    ollama_lane.run_lane = lambda *a, **kw: ran.append(a)
+    err = io.StringIO()
+    try:
+        for model in ("glm-5.3:cloud", "model-y:cloud"):
+            os.environ["CFGMS_SECURITY_REVIEW_MODEL"] = model
+            with contextlib.redirect_stderr(err):
+                rc = ollama_lane.main(["LANE"])
+            check(rc == 2, f"main: {model} is refused", f"rc={rc}")
+        check(ran == [] and "MODEL_NOT_APPROVED" in err.getvalue(), "main: no run started, the list is named", err.getvalue())
+        for model in ("glm-5.3-flash:cloud", "deepseek-v4.1-flash:cloud"):
+            os.environ["CFGMS_SECURITY_REVIEW_MODEL"] = model
+            check(ollama_lane.main(["LANE"]) == 0, f"main: {model} starts")
+        check(len(ran) == 2, "main: both allowed models reached run_lane")
+    finally:
+        ollama_lane.run_lane = saved_run
+        if saved_env is None:
+            os.environ.pop("CFGMS_SECURITY_REVIEW_MODEL", None)
+        else:
+            os.environ["CFGMS_SECURITY_REVIEW_MODEL"] = saved_env
+
+
 def main() -> int:
     tests = [v for k, v in sorted(globals().items()) if k.startswith("test_")]
     for t in tests:
