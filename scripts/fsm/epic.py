@@ -2646,7 +2646,7 @@ class EpicSupervisor(sup.Supervisor):
                 # the login the flake issues are trusted by: read once for
                 # the run, inside the deadline (not through epic_audit's
                 # retry, which waits up to 120 s)
-                if self._ci_poster is None:
+                if not self._ci_poster:  # an empty answer is not kept
                     login = os.environ.get("CFGMS_AUDIT_POSTER", "").strip()
                     if not login:
                         login = self.svc.gh._gh(["api", "user", "--jq", ".login"], timeout=left()
