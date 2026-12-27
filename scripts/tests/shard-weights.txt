@@ -9,7 +9,7 @@
 #
 # Seconds come from the tooling-tests run 52151518464 on GitHub (4 CPUs; suite seconds are
 # measured with four suites running at once). A unit that is not listed here still runs in
-# exactly one shard: it gets a default weight (fn 3, suite and dev 20). The weights only
+# exactly one shard: it gets a default weight (fn 0.2, suite and dev 20). The weights only
 # decide how even the shards are, never whether a unit runs. Refresh them when a shard
 # gets slow.
 fn:test_runner_refuses_symlinked_tooling 7

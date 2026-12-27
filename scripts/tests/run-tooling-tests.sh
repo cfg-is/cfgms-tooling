@@ -4139,7 +4139,7 @@ shard_assign() {
         }
         {
             id = $1; k = id; sub(/:.*/, "", k)
-            base = (id in w) ? w[id] : ((k == "fn") ? 3 : 20)
+            base = (id in w) ? w[id] : ((k == "fn") ? 0.2 : 20)
             eff = (k == "fn") ? base : base / par
             printf "%s\t%.3f\n", id, eff
         }' \
