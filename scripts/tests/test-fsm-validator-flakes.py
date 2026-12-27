@@ -514,7 +514,7 @@ class TestOpenFlakeIssues(unittest.TestCase):
         gh = adapters.GhCLI("cfg-is/cfgms", token="t")
         self.calls = []
 
-        def fake_json(args):
+        def fake_json(args, timeout=None):
             self.calls.append(args)
             return data
         gh._json = fake_json
