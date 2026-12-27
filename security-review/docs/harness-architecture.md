@@ -1541,6 +1541,31 @@ path-traversal containment, and a real-subprocess check against a stub `codex` b
 the real, confirmed flag names (`exec`, `--model`, `--sandbox read-only`,
 `--skip-git-repo-check`, `--output-last-message`) actually reach the invocation.
 
+## The model list
+
+Ollama bills by use, so only the project owner decides which models run. The list lives in one
+file, `.claude/tooling/security-review/approved_models.py`:
+
+| Harness | Approved models |
+|---|---|
+| `ollama` | `glm-5.3-flash:cloud`, `deepseek-v4.1-flash:cloud` |
+| `opencode_agent` | `glm-5.3-flash:cloud`, `deepseek-v4.1-flash:cloud` |
+| `opencode` (OpenCode Zen) | none: no OpenCode Zen model is approved at present |
+
+`claude`, `codex` and `agy` are not governed by this list.
+
+The match is on the whole name. `glm-5.3:cloud`, `glm-5.3-flash` and `glm-5.3-flash:cloud2` are all
+refused. A model that is not on the list is refused with a line that names the list and says that
+only the project owner widens it, by a change of that file. The refusal comes before any container
+or request starts. No environment variable and no config key goes around it.
+
+Every path that can start an Ollama cloud model asks the list first: `roster.py` (so the roster
+lanes, the adjudicator and the output-cap fallback in `resume.py`), `launch-investigator` in
+`agent-dispatch.sh`, `verify.py`, `adversarial.py` and `security-review.sh adversarial-review`,
+the `ollama` and `opencode_agent` lane entrypoints, the agentic verifier runner, and the
+`beside-review` verb (`beside_review.py`, `beside_config.py`). The default model of the
+adversarial review is `deepseek-v4.1-flash:cloud`.
+
 ## The OpenCode harness lane
 
 `.claude/tooling/security-review/lanes/opencode_lane.py` (Issue #3936) is the third lane on the
@@ -1549,8 +1574,10 @@ epic #3927's C5 roster example configures TWICE with different models
 (`opencode:<qwen-id>,opencode:<glm-id>`), so this lane proves the narrower half of "adding to the
 roster is additive" that `codex_lane.py` could not: not just that a *second harness* needs no
 dispatch-loop change, but that a *second model on the same harness* needs none either —
-`security_review_cli.test.sh` dispatches `opencode:<model-a>,opencode:<model-b>` through the
-literal same `opencode_lane.py` file for both and asserts two independently-tracked lane
+(no OpenCode Zen model is approved at present, so a real launch of an `opencode` roster entry is
+refused; see "The model list" above. The history that follows describes the lane code, and
+`security_review_cli.test.sh` once dispatched `opencode:<model-a>,opencode:<model-b>` through the
+literal same `opencode_lane.py` file for both and asserted two independently-tracked lane
 directories come out the other end.
 
 **Invocation.** Identical shape to the other two lanes: an `opencode:<model>` roster entry

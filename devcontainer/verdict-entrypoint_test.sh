@@ -40,6 +40,14 @@ verdict_hosts "${TMP}/missing.conf" >/dev/null && bad "a missing fragment is ref
 printf 'server=/-bad.com/9.9.9.9\n' > "${TMP}/d.conf"
 verdict_hosts "${TMP}/d.conf" >/dev/null && bad "a malformed host is refused" || ok "a malformed host is refused"
 
+# agy has no network and so no host list; Codex is not released; both are decided by the entrypoint's case
+out=$(CFGMS_VERDICT_PROVIDER=agy bash "$ENTRY" 2>&1); rc=$?
+[[ "$out" != *"unknown CFGMS_VERDICT_PROVIDER"* ]] && ok "provider agy is a known provider" || bad "provider agy is a known provider"
+out=$(CFGMS_VERDICT_PROVIDER=codex bash "$ENTRY" 2>&1); rc=$?
+[[ "$rc" -ne 0 && "$out" == *"unknown CFGMS_VERDICT_PROVIDER"* ]] && ok "codex is not a container provider yet (not released)" || bad "codex is not a container provider yet (not released)"
+grep -q 'verdict_no_network_forwarder' "$ENTRY" && grep -q '"\$nets" != "lo "' "$ENTRY" \
+  && ok "the agy start refuses a container that has any interface besides lo" || bad "the agy start refuses a container that has any interface besides lo"
+
 # the firewall step refuses a base file with a server= line, before it touches anything
 mkdir -p "${TMP}/frag"
 cp "$FRAG" "${TMP}/frag/ollama.conf"

@@ -49,6 +49,11 @@ SPEC_RE = re.compile(r"[0-9]{1,9}(:[0-9]{1,12}){5}")
 DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
 RUN_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
 PROVIDER_DIR = ".provider"
+CHARS_PER_TOKEN = 4   # the estimate for a request body that has no token count (the same as the container's)
+# agy: no start below these shares left, for the group of the model (`agy usage` lines: group, limit, percent left, reset)
+AGY_GROUP = "Gemini Models"
+AGY_MIN_WEEKLY = 30
+AGY_MIN_FIVE_HOUR = 25
 
 # provider -> function() -> (may start: bool, why not: str). Unreadable (an exception, a bad answer) = no start.
 PROVIDER_CHECKS = {}
@@ -165,9 +170,35 @@ def read_provider(root, provider, day=None):
     return _load(os.path.join(d, f"day-{day}.json")), _load(os.path.join(d, f"month-{day[:7]}.json"))
 
 
+PROXY_USE = "proxy-use.json"   # in the work folder: written by the host proxy of an agy run, counts only
+
+
+def proxy_usage(path):
+    """(model calls, estimated prompt tokens) the host proxy of the work folder saw; (0, 0) when there is no
+    proxy file. The proxy writes it when a request COMES, so a killed run counts. A bad file raises Unknown."""
+    try:
+        with open(os.path.join(path, PROXY_USE), encoding="utf-8") as fh:
+            u = json.load(fh)
+    except FileNotFoundError:
+        return 0, 0
+    except (OSError, ValueError):
+        raise Unknown("usage")
+    c, b = (u.get("model_calls"), u.get("request_bytes")) if isinstance(u, dict) else (None, None)
+    if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (c, b)):
+        raise Unknown("usage")
+    return c, b // CHARS_PER_TOKEN
+
+
 def work_usage(path):
-    """(turns, prompt tokens) the container of the work folder `path` has written so far; (0, 0)
-    when it has written nothing. A file that is there and bad raises Unknown."""
+    """(turns, prompt tokens) of the work folder `path` so far: the larger of what the container has written
+    and what the host proxy counted (an agy run). (0, 0) when nothing. A file that is there and bad raises Unknown."""
+    t, p = container_usage(path)
+    c, q = proxy_usage(path)
+    return max(t, c), max(p, q)
+
+
+def container_usage(path):
+    """(turns, prompt tokens) the container of the work folder `path` has written so far."""
     try:
         with open(os.path.join(path, "out", "usage.json"), encoding="utf-8") as fh:
             u = json.load(fh)
@@ -358,6 +389,32 @@ def settle_dead(root, day=None, live=is_live, gone=None):
                 pass
     if bad:
         raise bad
+
+
+def agy_may_start(text):
+    """(may start, why not) from the text `agy usage` printed: tab-separated lines of group, limit name,
+    percent left, reset time. The Gemini group must have a weekly and a five-hour line, both readable, and
+    both above their minimum. A missing group or line, or a bad number, is no start."""
+    seen = {}
+    for line in (text or "").splitlines():
+        cols = line.split("\t")
+        if len(cols) < 3 or cols[0].strip() != AGY_GROUP:
+            continue
+        m = re.fullmatch(r"\s*([0-9]{1,3})%\s*", cols[2])
+        name = cols[1].strip()
+        key = "weekly" if name == "Weekly Limit Remaining" else "five_hour" if name == "Five Hour Limit Remaining" else None
+        if key is None:
+            continue
+        if not m or int(m.group(1)) > 100 or key in seen:
+            return False, "usage_unreadable"
+        seen[key] = int(m.group(1))
+    if "weekly" not in seen or "five_hour" not in seen:
+        return False, "usage_unreadable"
+    if seen["weekly"] < AGY_MIN_WEEKLY:
+        return False, f"weekly_{seen['weekly']}_percent_left"
+    if seen["five_hour"] < AGY_MIN_FIVE_HOUR:
+        return False, f"five_hour_{seen['five_hour']}_percent_left"
+    return True, ""
 
 
 def provider_check(provider):

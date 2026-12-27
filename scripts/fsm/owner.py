@@ -41,6 +41,8 @@ the container; the supervisor waits for it and does not count that wait as a
 failed turn.
 """
 
+import re
+import shlex
 from dataclasses import dataclass
 
 import slices as S
@@ -179,7 +181,7 @@ _REASON_TEXT = {
 }
 
 
-def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
+def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base, differ=()):
     """One event line for a slice transition that wakes the owner.
 
     Every part comes from the supervisor's own records: numbers, a state name,
@@ -192,8 +194,21 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
             if reason in ("earlier_round_merged", "earlier_round_closed") else "")
     if state == S.MERGED:
         tail = f"merged as {commit[:40]}" if _is_sha(commit) else "merged"
+        old = ""
+        if differ:
+            names = ", ".join(f"`{_clean_path(c)}`" for c in list(differ)[:5])
+            more = f" and {len(differ) - 5} more" if len(differ) > 5 else ""
+            old = (f" Your workspace may hold an older version of slice {int(number)}: these files "
+                   f"differ from what merged: {names}{more}. If they hold old content by "
+                   f"mistake, run: git fetch origin; git merge origin/{base}; then for each "
+                   f"file. If this slice did not change the file itself: git checkout "
+                   f"origin/{base} -- <file>, or git rm <file> when origin/{base} has no such "
+                   f"file. If the file also holds your own changes: do NOT check it out; keep "
+                   f"your own changes in it and take out only the old lines. Then git commit. "
+                   f"If you restore content from the old version on purpose, submit with "
+                   f"--brings-back \"<why>\".")
         return (f"slice {int(number)}: MERGED ({tail}). Before the next submit: commit your "
-                f"work, fetch origin/{base}, merge it, commit the merge.{late}")
+                f"work, fetch origin/{base}, merge it, commit the merge.{old}{late}")
     if state == S.CLOSED:
         return (f"slice {int(number)}: CLOSED (its pull request #{int(pr)} was closed "
                 f"without a merge).{late}")
@@ -228,6 +243,116 @@ def parent_versions_text(number, rnd, parent, parent_round):
             f"your last submit of this slice, so the supervisor did not carry it. Merge round "
             f"{r} of slice {p}, and the newest round of every slice below it, into your "
             f"workspace. Then submit slice {n} again.")
+
+
+def _clean_line(text, limit=80):
+    return _clean_path(text)[:limit]
+
+
+_PLAIN_PATH_RE = re.compile(r"[A-Za-z0-9_][A-Za-z0-9_./+-]*")
+
+
+def _what_to_do_with(path, pure, lines, in_base, base):
+    """One file of the refusal: take it from the base branch only when the
+    workspace file is an old version of the merged slice (`pure`); else take
+    out only the old lines. A name with more than plain characters gets no
+    command: only its cleaned name."""
+    p = _clean_path(path)
+    plain = _PLAIN_PATH_RE.fullmatch(str(path)) is not None
+    q = shlex.quote(str(path))
+    if pure and plain and in_base:
+        return f"`{p}`: git checkout origin/{base} -- {q}"
+    if pure and plain:
+        return f"`{p}`: git rm {q}"
+    if pure:
+        return (f"`{p}`: the name has special characters, so no command is given; take the "
+                f"file from origin/{base} by hand (or remove it when origin/{base} lacks it)")
+    shown = "; ".join(f'"{_clean_line(x)}"' for x in list(lines)[:3])
+    return (f"`{p}`: do NOT check it out. Keep your own changes in it and take out only the "
+            f"old lines" + (f", for example {shown}" if shown else ""))
+
+
+#: names in the answer of a submit; the rest is counted (the note of the run holds all)
+ANSWER_FILES_MAX = 50
+ANSWER_FILES_CHARS = 1300
+
+
+def _file_items(items):
+    """(text, shown, total): `items` is [(path, old lines)]. A file with old lines
+    shows up to 3 of them (cut at 80 characters, cleaned); a file that is wholly
+    old shows its name only. At most ANSWER_FILES_MAX files and
+    ANSWER_FILES_CHARS characters are shown; the rest is counted."""
+    parts, size = [], 0
+    for path, lines in items[:ANSWER_FILES_MAX]:
+        one = f"`{_clean_path(path)}`"
+        if lines:
+            one += " (old lines: " + "; ".join(f'"{_clean_line(x)}"' for x in list(lines)[:3]) + ")"
+        if parts and size + len(one) > ANSWER_FILES_CHARS:
+            break
+        parts.append(one)
+        size += len(one) + 2
+    rest = len(items) - len(parts)
+    text = ", ".join(parts)
+    if rest > 0:
+        text += (f" and {rest} more (the full list is in the note record of this submit in "
+                 f"state.jsonl)")
+    return text
+
+
+def taken_from_base_text(items, base):
+    """Said with the accepted answer: files in which the workspace held an
+    older version of a merged slice, and the snapshot took the merged version
+    from origin/<base> for the old content. `items` is [(path, old lines)]."""
+    return (f"These files were taken from origin/{base}, because the workspace held an older "
+            f"version of a slice that merged: {_file_items(items)}. If you wanted the old "
+            f'content back on purpose, submit again with --brings-back "<why>".')
+
+
+def brought_back_text(items):
+    """Said with the accepted answer of a submit with --brings-back: every file
+    in which the old version of a merged slice is kept as the slice's change.
+    `items` is [(path, old lines)]."""
+    return (f"--brings-back: these files hold an older version of a slice that merged, and it "
+            f"is kept as your change: {_file_items(items)}. When you did not mean one of these "
+            f"files, take the old lines out and submit again.")
+
+
+def merged_conflict_text(conflicted, parent, rnd, base):
+    """A submit after slice `parent` merged: the workspace holds an older version
+    of it, and the own change does not merge with the merged version in these
+    files."""
+    names = ", ".join(f"`{_clean_path(c)}`" for c in list(conflicted)[:5])
+    more = f" and {len(conflicted) - 5} more" if len(conflicted) > 5 else ""
+    return (f"Slice {int(parent)} has merged, and your workspace holds an older version of it. "
+            f"Your change does not merge with the merged version in: {names}{more}. What to do "
+            f"next, in this order: 1. git fetch origin  2. git merge origin/{base}  3. for each "
+            f"file: do NOT check it out; resolve the conflict, keep your own changes and the "
+            f"merged version of slice {int(parent)} (git show origin/{base}:<file>)  "
+            f"4. git commit  5. slice-check  6. slice-submit again. This request used no round.")
+
+
+def reintroduced_text(hits, base):
+    """The answer to a submit whose diff brings back content that a slice took
+    out before it merged. `hits` is [(path, slice, round_had, round_out, pure,
+    lines, in_base)]: the slice had the content in round `round_had` and took
+    it out by round `round_out`. `pure`: the file differs from the base branch
+    only by that old content, so it can be taken from the base branch; else
+    only the old `lines` (3 at most, cut at 80 characters) are taken out. No
+    round."""
+    shown = list(hits)[:5]
+    names = ", ".join(f"`{_clean_path(h[0])}` (slice {int(h[1])}, in round {int(h[2])}, taken "
+                      f"out by round {int(h[3])})" for h in shown)
+    more = f" and {len(hits) - 5} more" if len(hits) > 5 else ""
+    todo = "; ".join(_what_to_do_with(h[0], h[4], h[5], h[6], base) for h in shown)
+    return (f"the workspace holds content that a slice took out before it merged, and this "
+            f"submit would bring it back as your change: {names}{more}. What to do next, if it "
+            f"came from an old branch, in this order: 1. git fetch origin  2. git merge "
+            f"origin/{base}  3. for each file: {todo}{more and '; the same for the others'}  "
+            f"4. git commit  5. slice-check  6. slice-submit again. "
+            f"If you bring it back on purpose (a part moved to this slice): "
+            f'slice-submit again with --brings-back "<why>", for example '
+            f'--brings-back "part of slice N moved here". The reason goes to the run state '
+            f"only. This request used no round.")
 
 
 def early_refusal_text(dev, conflicted, base):

@@ -13,7 +13,8 @@ below before it writes a record. A verdict is trusted only after this check:
   usage.json    {"tokens_prompt", "tokens_completion", "turns", "tool_calls",
                  "files_read", "read_outside_diff", "changed_code_files",
                  "changed_code_read", "claimed_not_seen", "dropped_results",
-                 "coverage"}
+                 "coverage"}   (tool_calls, files_read and read_outside_diff may
+                 be null: a command-line provider does not report them)
 
   role       the role asked for (for example "acceptance-review")
   head_sha   40 hex characters; must be the head the host collected
@@ -142,10 +143,14 @@ def check_usage(raw):
     data = _load_object(raw, "usage")
     if set(data) != USAGE_KEYS:
         raise Invalid("usage_keys")
+    # a command that does not report these (agy, Codex) writes null: "not reported"
+    NULLABLE = ("tool_calls", "files_read", "changed_code_read")
     for k in USAGE_INT_KEYS:
+        if data[k] is None and k in NULLABLE:
+            continue
         if not _is_int(data[k]) or data[k] < 0 or data[k] > 10**12:
             raise Invalid("usage_value")
-    if not isinstance(data["read_outside_diff"], bool):
+    if data["read_outside_diff"] is not None and not isinstance(data["read_outside_diff"], bool):
         raise Invalid("usage_value")
     cov = data["coverage"]
     if cov is not None:
@@ -155,7 +160,7 @@ def check_usage(raw):
             v = cov[k]
             if not isinstance(v, list) or len(v) > 200 or not all(isinstance(x, str) and len(x) <= 300 for x in v):
                 raise Invalid("usage_value")
-    if data["changed_code_read"] > data["changed_code_files"]:
+    if data["changed_code_read"] is not None and data["changed_code_read"] > data["changed_code_files"]:
         raise Invalid("usage_value")
     return data
 
@@ -165,6 +170,8 @@ def is_shallow(info):
     The host works this out from the counts the loop saw; the model's own
     coverage claim is never used for it. A change with no code file is not shallow."""
     changed = info["changed_code_files"]
+    if info["changed_code_read"] is None:
+        return None   # a command that does not report its reads: neither shallow nor deep
     return changed > 0 and info["changed_code_read"] < SHALLOW_BELOW * changed
 
 def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, usage=None, reason=None,
@@ -195,6 +202,8 @@ def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, u
         rec["claimed_not_seen"] = info["claimed_not_seen"]
         rec["dropped_results"] = info["dropped_results"]
         rec["coverage"] = info["coverage"]
+        if info["files_read"] is None:
+            rec["reads"] = "not reported"
     if answer is not None:
         rec["verdict"] = answer["verdict"]
         rec["findings"] = answer["findings"]
