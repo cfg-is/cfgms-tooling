@@ -1671,17 +1671,19 @@ class EpicSupervisor(sup.Supervisor):
             if not parent.builds_on:
                 # the parent merged: what the merged version took out or changed is not put
                 # back by the workspace; the owner is told which files (--brings-back: no)
-                taken = self.old_files(self.changed_paths(final, snap.tree), snap.tree, view)
+                taken = self.old_items(final, snap.tree, view)
                 if taken:
                     notice = O.taken_from_base_text(taken, self.params["base_branch"])
         elif drop_view is not None:
             mine = self.repo.commit_tree(snap.tree, [drop_view.commit],
                                          "fsm slice owner snapshot (internal)\n")
             would, conflicted = self.merge_onto(parent.commit, mine, base=drop_view.commit)
-            back = self.old_files(self.changed_paths(would, snap.tree), snap.tree, drop_view) \
-                if not conflicted else list(conflicted)
+            back = self.old_items(would, snap.tree, drop_view) if not conflicted \
+                else [(c, ()) for c in conflicted]
             if back:
-                self.run.append("note", slice=n, brings_back=req.brings_back, files=back[:20])
+                self.run.append("note", slice=n, brings_back=req.brings_back,
+                                files=[p for p, _l in back],
+                                old_lines={p: list(lines)[:3] for p, lines in back if lines})
                 notice = O.brought_back_text(back)
         if snap.tree == base_tree or final == self.repo.tree_of(parent.commit) or (
                 last and self.repeats(last, parent.commit, lambda t: t == final)):
@@ -1761,13 +1763,27 @@ class EpicSupervisor(sup.Supervisor):
         """The paths in which two trees differ (sorted)."""
         return sorted(e.path for e in snapshot.diff_entries(self.repo, tree_a, tree_b))
 
-    def old_files(self, paths, tree, view):
-        """The `paths` in which `tree` holds exactly what the old version
-        `view` had: the workspace did not touch them, the old version just
-        stands there."""
+    def old_items(self, result, ws_tree, view):
+        """[(path, old lines)] of every file in which the workspace `ws_tree`
+        differs from `result` (what the submit makes of it with the old version
+        `view` as the merge base) and the old version differs from the merged
+        one: the old content is dropped (no flag) or kept (--brings-back). A
+        file that the workspace holds exactly as the old version had it has no
+        lines; any other file has up to 3 of its old lines (lines of the
+        workspace that `result` lacks)."""
         old = self.repo.tree_of(view.commit)
+        dev = self.repo.tree_of(self.x["develop"])
         blob = lambda tr, p: self.repo.out("rev-parse", "-q", "--verify", f"{tr}:{p}", check=False)  # noqa: E731
-        return [p for p in paths if blob(tree, p) == blob(old, p)]
+        paths = [p for p in self.changed_paths(result, ws_tree) if blob(old, p) != blob(dev, p)]
+        plus = self.diff_lines(result, ws_tree)[0] if paths else {}
+        items = []
+        for p in paths:
+            if blob(ws_tree, p) == blob(old, p):
+                items.append((p, ()))
+            else:
+                lines = [ln for ln in sorted(plus.get(p, {})) if ln.strip()]
+                items.append((p, tuple(lines[:3])))
+        return items
 
     def merged_view(self, n, s):
         """(view, own_ver, own_on) for a submit of a slice whose parent has

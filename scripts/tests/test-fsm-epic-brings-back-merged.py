@@ -37,17 +37,38 @@ class TestMergedParentPath(M.Helpers):
                       "held an older version of a slice that merged: `src/x.go`.", out)
         self.assertIn('--brings-back "<why>"', out)
 
-    def test_only_files_that_hold_exactly_the_old_version_are_named_as_taken_from_the_base(self):
-        # a.go holds the old version plus an own change of the slice: it merges, and it is not named
-        own_a = M.lines(l3="one", l8="line eight, changed by slice 2 itself",
-                        l15="fifteen is a line of real content")
-        self.to_review_fail([[checkout("B1"), write("src/a.go", own_a), write("src/b.go", B1B),
+    OLD_LINE = "fifteen is a line of real content"
+    #: the old line 15 of round 1, and an own change of line 8 in the same file
+    OWN_A = M.lines(l3="one", l8="line eight, changed by slice 2 itself", l15=OLD_LINE)
+
+    def test_without_the_flag_a_file_with_an_old_hunk_and_an_own_edit_is_named_with_its_old_lines(self):
+        self.to_review_fail([[checkout("B1"), write("src/a.go", self.OWN_A), write("src/b.go", B1B),
                               submit(2)], [DONE]])
         self.wait_or_say("round 2 of slice 2", lambda: self.status(2).get("round") == 2
                          and self.status(2).get("state") == "LANDING")
         out = self.submits()[3]["output"]
-        self.assertIn("held an older version of a slice that merged: `src/x.go`.", out)
-        self.assertNotIn("`src/a.go`", out)
+        self.assertIn("held an older version of a slice that merged: "
+                      f'`src/a.go` (old lines: "{self.OLD_LINE}"), `src/x.go`.', out)
+        head2 = self.f.remote_head("feature/epic-900-slice-2")
+        a_go = self.f.remote_show(head2, "src/a.go")
+        self.assertIn("changed by slice 2 itself", a_go)      # the own edit stays
+        self.assertNotIn(self.OLD_LINE, a_go)                  # the old hunk does not
+
+    def test_with_the_flag_every_file_that_comes_back_is_named_and_the_old_lines_of_mixed_files(self):
+        # the flag is meant for x.go; a.go holds an old hunk and an own edit
+        self.to_review_fail([[checkout("B1"), write("src/a.go", self.OWN_A), write("src/b.go", B1B),
+                              submit(2, brings_back="slice 2 needs x.go back")], [DONE]])
+        self.wait_or_say("round 2 of slice 2", lambda: self.status(2).get("round") == 2
+                         and self.status(2).get("state") == "LANDING")
+        head2 = self.f.remote_head("feature/epic-900-slice-2")
+        self.assertIn(self.OLD_LINE, self.f.remote_show(head2, "src/a.go"))
+        out = self.submits()[3]["output"]
+        self.assertIn("it is kept as your change: "
+                      f'`src/a.go` (old lines: "{self.OLD_LINE}"), `src/x.go`. When you did not '
+                      "mean one of these files, take the old lines out and submit again.", out)
+        notes = [r for r in self.recs("note") if r.get("brings_back")]
+        self.assertEqual([(r["slice"], r["files"], r["old_lines"]) for r in notes],
+                         [(2, ["src/a.go", "src/x.go"], {"src/a.go": [self.OLD_LINE]})])
 
     def test_with_the_flag_the_files_come_back_and_the_answer_and_the_note_name_them(self):
         self.to_review_fail([[checkout("A2"), write("src/b.go", B1B), write("src/x.go", X),
@@ -58,7 +79,8 @@ class TestMergedParentPath(M.Helpers):
         self.assertEqual(self.changed(head2), ["src/b.go", "src/x.go"])
         out = self.submits()[3]["output"]
         self.assertIn("NOTE: --brings-back: these files hold an older version of a slice that "
-                      "merged, and it is kept as your change: `src/x.go`.", out)
+                      "merged, and it is kept as your change: `src/x.go`. When you did not mean "
+                      "one of these files, take the old lines out and submit again.", out)
         notes = [r for r in self.recs("note") if r.get("brings_back")]
         self.assertEqual([(r["slice"], r["files"]) for r in notes], [(2, ["src/x.go"])])
 

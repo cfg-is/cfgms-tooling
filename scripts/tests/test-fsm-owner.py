@@ -734,6 +734,30 @@ class TestReintroducedText(unittest.TestCase):
         text = O.reintroduced_text([("src/dir-1/a_b.v2+x.go", 1, 1, 2, True, [], True)], "main")
         self.assertIn("git checkout origin/main -- src/dir-1/a_b.v2+x.go", text)
 
+    def test_the_answer_names_every_file_up_to_the_cap_and_counts_the_rest(self):
+        items = [(f"src/f{i:03d}.go", ()) for i in range(80)]
+        text = O.brought_back_text(items)
+        self.assertIn("`src/f000.go`", text)
+        self.assertIn("`src/f049.go`", text)
+        self.assertNotIn("`src/f050.go`", text)
+        self.assertIn("and 30 more (the full list is in the note record of this submit in "
+                      "state.jsonl)", text)
+        self.assertTrue(text.endswith("When you did not mean one of these files, take the old "
+                                      "lines out and submit again."))
+        self.assertLess(len(text), 1900)       # the answer file keeps 2000 characters
+
+    def test_long_names_do_not_push_the_ending_out_of_the_answer(self):
+        items = [("src/" + "d" * 150 + f"{i}.go", ("l" * 200, "m" * 200, "n" * 200, "o")) for i in range(50)]
+        text = O.taken_from_base_text(items, "main")
+        self.assertLess(len(text), 1900)
+        self.assertIn("more (the full list is in the note record", text)
+        self.assertTrue(text.endswith('--brings-back "<why>".'))
+
+    def test_old_lines_of_a_file_are_three_at_most_and_cleaned(self):
+        text = O.brought_back_text([("src/a.go", ("one", 'two "q"', "three", "four"))])
+        self.assertIn('`src/a.go` (old lines: "one"; "two ?q?"; "three")', text)
+        self.assertNotIn("four", text)
+
     def test_it_names_the_base_branch_of_the_run(self):
         for base in ("trunk", "main", "release/1.2"):
             text = O.reintroduced_text(self.HITS, base)

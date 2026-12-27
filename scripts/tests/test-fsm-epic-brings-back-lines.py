@@ -51,6 +51,28 @@ class TestLinesTheBaseHas(M.Helpers):
         self.assertIn("`src/x.go`", out)
         self.assertIn("This request used no round", out)
 
+    def repeated_n(self, n):
+        """a.go with the same real line in `n` places."""
+        spots = ("l5", "l9", "l12")[:n]
+        return M.lines(l3="one", **{k: self.REPEATED for k in spots})
+
+    def test_a_line_that_the_base_has_twice_is_still_rare_and_is_brought_back_only_with_the_flag(self):
+        a = self.repeated_n(2)
+        self.run_to_the_first_submit_of_slice_3(
+            prefix("package src\n" + self.REPEATED + "\n", a1=a, a2=a), [
+                checkout("A1"), write("src/c.go", C), submit(3, expect=1)])
+        out = self.submit_said(3)["output"]
+        self.assertIn("`src/x.go`", out)
+        self.assertIn("This request used no round", out)
+
+    def test_a_line_that_the_base_has_three_times_is_not_rare(self):
+        a = self.repeated_n(3)
+        self.run_to_the_first_submit_of_slice_3(
+            prefix("package src\n" + self.REPEATED + "\n", a1=a, a2=a), [
+                checkout("A1"), write("src/c.go", C), submit(3)])
+        self.pr_or_say(3)
+        self.assertEqual(self.status(3)["round"], 1)
+
     def test_a_line_that_the_same_base_file_has_elsewhere_is_not_brought_back(self):
         # the old line 15 of a.go is the line 5 of the base file
         keep = "fifteen is a line of real content"

@@ -272,24 +272,49 @@ def _what_to_do_with(path, pure, lines, in_base, base):
             f"old lines" + (f", for example {shown}" if shown else ""))
 
 
-def taken_from_base_text(paths, base):
+#: names in the answer of a submit; the rest is counted (the note of the run holds all)
+ANSWER_FILES_MAX = 50
+ANSWER_FILES_CHARS = 1300
+
+
+def _file_items(items):
+    """(text, shown, total): `items` is [(path, old lines)]. A file with old lines
+    shows up to 3 of them (cut at 80 characters, cleaned); a file that is wholly
+    old shows its name only. At most ANSWER_FILES_MAX files and
+    ANSWER_FILES_CHARS characters are shown; the rest is counted."""
+    parts, size = [], 0
+    for path, lines in items[:ANSWER_FILES_MAX]:
+        one = f"`{_clean_path(path)}`"
+        if lines:
+            one += " (old lines: " + "; ".join(f'"{_clean_line(x)}"' for x in list(lines)[:3]) + ")"
+        if parts and size + len(one) > ANSWER_FILES_CHARS:
+            break
+        parts.append(one)
+        size += len(one) + 2
+    rest = len(items) - len(parts)
+    text = ", ".join(parts)
+    if rest > 0:
+        text += (f" and {rest} more (the full list is in the note record of this submit in "
+                 f"state.jsonl)")
+    return text
+
+
+def taken_from_base_text(items, base):
     """Said with the accepted answer: files in which the workspace held an
     older version of a merged slice, and the snapshot took the merged version
-    from origin/<base> in their place."""
-    names = ", ".join(f"`{_clean_path(p)}`" for p in list(paths)[:5])
-    more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+    from origin/<base> for the old content. `items` is [(path, old lines)]."""
     return (f"These files were taken from origin/{base}, because the workspace held an older "
-            f"version of a slice that merged: {names}{more}. If you wanted the old content back "
-            f'on purpose, submit again with --brings-back "<why>".')
+            f"version of a slice that merged: {_file_items(items)}. If you wanted the old "
+            f'content back on purpose, submit again with --brings-back "<why>".')
 
 
-def brought_back_text(paths):
-    """Said with the accepted answer of a submit with --brings-back: the files
-    that the old version brings back."""
-    names = ", ".join(f"`{_clean_path(p)}`" for p in list(paths)[:5])
-    more = f" and {len(paths) - 5} more" if len(paths) > 5 else ""
+def brought_back_text(items):
+    """Said with the accepted answer of a submit with --brings-back: every file
+    in which the old version of a merged slice is kept as the slice's change.
+    `items` is [(path, old lines)]."""
     return (f"--brings-back: these files hold an older version of a slice that merged, and it "
-            f"is kept as your change: {names}{more}.")
+            f"is kept as your change: {_file_items(items)}. When you did not mean one of these "
+            f"files, take the old lines out and submit again.")
 
 
 def merged_conflict_text(conflicted, parent, rnd, base):
