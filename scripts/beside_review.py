@@ -350,29 +350,50 @@ def ollama_key_dir():
     return os.path.join(os.path.expanduser("~"), ".ollama")
 
 
-def provider_mounts(provider, tooling):
-    """(extra podman args, error-token). The provider's credential and hosts."""
+def provider_mounts(provider, tooling, work):
+    """(extra podman args, error-token). The provider's credential and hosts.
+
+    The ollama keypair belongs to the service account and is readable by this
+    user only through a group. A group id of the host does not reach into a
+    rootless container (the files show as an unmapped group), so the pair is
+    copied into a mode-700 folder of this run's work folder, owned by this
+    user (which is `agent` in the container), mounted read-only, and removed
+    with the work folder when the run ends."""
     if provider != "ollama":
         return None, "provider_unsupported"
     kd = ollama_key_dir()
     priv, pub = os.path.join(kd, "id_ed25519"), os.path.join(kd, "id_ed25519.pub")
     if not (os.path.isfile(priv) and os.path.isfile(pub)):
         return None, "credential_unavailable"
+    kdir = os.path.join(work, "provider-key")
     try:
-        st = os.stat(priv)
+        os.makedirs(kdir, mode=0o700, exist_ok=True)
+        os.chmod(kdir, 0o700)
+        for src, name in ((priv, "id_ed25519"), (pub, "id_ed25519.pub")):
+            dst = os.path.join(kdir, name)
+            fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with os.fdopen(fd, "wb") as out, open(src, "rb") as fh:
+                out.write(fh.read(65536))
     except OSError:
-        return None, "credential_unavailable"
-    if not (st.st_mode & stat.S_IRGRP):
         return None, "credential_unreadable"
-    args = ["--group-add", str(st.st_gid),
-            "-v", f"{priv}:/home/agent/.ollama/id_ed25519:ro",
-            "-v", f"{pub}:/home/agent/.ollama/id_ed25519.pub:ro",
+    args = ["-v", f"{kdir}/id_ed25519:/home/agent/.ollama/id_ed25519:ro",
+            "-v", f"{kdir}/id_ed25519.pub:/home/agent/.ollama/id_ed25519.pub:ro",
             "-v", f"{tooling}/devcontainer/dnsmasq-allowlist.d/ollama.conf:/etc/cfgms-egress/verdict.d/ollama.conf:ro"]
     return args, None
 
 
-def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout):
-    prov_args, err = provider_mounts(provider, tooling)
+LAST_TAIL = [""]
+
+
+def _tail(raw):
+    """The last 500 printable characters the container printed (the entrypoint
+    and the loop print counters and fixed messages, never model text)."""
+    text = (raw or b"").decode("utf-8", "replace")[-500:]
+    return "".join(c if c.isprintable() or c == "\n" else "?" for c in text)
+
+
+def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work):
+    prov_args, err = provider_mounts(provider, tooling, work)
     if err:
         raise NoVerdict(err)
     podman = os.environ.get("CFGMS_BESIDE_PODMAN", "podman")
@@ -397,9 +418,11 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
             "--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
     env = {k: os.environ[k] for k in ("PATH", "HOME", "XDG_RUNTIME_DIR", "USER", "LANG") if k in os.environ}
     try:
-        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
-                           stderr=subprocess.DEVNULL, timeout=timeout)
-    except subprocess.TimeoutExpired:
+        p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.STDOUT, timeout=timeout)
+        LAST_TAIL[:] = [_tail(p.stdout)]
+    except subprocess.TimeoutExpired as te:
+        LAST_TAIL[:] = [_tail(te.stdout)]
         # only the container this run named
         subprocess.run([podman, "rm", "-f", name], env=env, stdout=subprocess.DEVNULL,
                        stderr=subprocess.DEVNULL, timeout=60, check=False)
@@ -512,7 +535,7 @@ def main(argv):
         # 3. a slot, 4. the container
         slot = acquire_slot(base, a.provider)
         timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
-        code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout)
+        code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work)
         # 5. the strict check
         answer, usage = judge(out, a.role, head, snap, code)
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
@@ -529,6 +552,8 @@ def main(argv):
         if work and os.path.isdir(work):
             shutil.rmtree(work, ignore_errors=True)
     # 6. the record
+    if LAST_TAIL[0]:
+        record["container_tail"] = LAST_TAIL[0]
     path = write_record(base, pr, head, record)
     tail = record["verdict"] + (f":{record['reason']}" if record["verdict"] == vc.NO_VERDICT else "")
     print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path}")

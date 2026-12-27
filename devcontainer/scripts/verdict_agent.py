@@ -79,8 +79,9 @@ def ask_provider(provider, model, messages, tools, timeout):
             data = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as e:
         raise ProviderError(f"http_{e.code}")
-    except (urllib.error.URLError, OSError):
-        raise ProviderError("provider_unreachable")
+    except (TimeoutError, OSError, urllib.error.URLError) as e:
+        reason = getattr(e, "reason", e)
+        raise ProviderError("timeout" if isinstance(reason, TimeoutError) or "timed out" in str(reason) else "provider_unreachable")
     except ValueError:
         raise ProviderError("provider_bad_json")
     msg = data.get("message") if isinstance(data, dict) else None
@@ -351,7 +352,7 @@ def main():
     role = os.environ.get("CFGMS_VERDICT_ROLE", "")
     head = os.environ.get("CFGMS_VERDICT_HEAD", "")
     budget = float(os.environ.get("CFGMS_VERDICT_TIMEOUT_SECONDS", "900"))
-    max_turns = int(os.environ.get("CFGMS_VERDICT_MAX_TURNS", "60"))
+    max_turns = int(os.environ.get("CFGMS_VERDICT_MAX_TURNS", "40"))
     deadline = time.monotonic() + budget
     usage = {"tokens_prompt": 0, "tokens_completion": 0, "turns": 0, "tool_calls": 0}
 
@@ -370,16 +371,23 @@ def main():
         remaining = deadline - time.monotonic()
         if remaining <= 5:
             return fail("timeout")
-        if usage["turns"] >= max_turns:
-            tools_left = False  # last turns: no tools, the answer is due
+        if tools_left and (usage["turns"] >= max_turns or remaining < budget * 0.35):
+            # the answer is due: no tools from here on, and say so
+            tools_left = False
+            messages.append({"role": "user", "content": (
+                "Time or turns are nearly used up. Do not call tools. Answer now with the JSON object, "
+                "from what you have already read.")})
         if usage["turns"] >= max_turns + 3:
             return fail("no_answer")
         try:
             msg, pt, ct = ask_provider(provider, model, messages,
                                        TOOL_DEFS if tools_left else None, min(remaining, 300))
         except ProviderError as e:
+            print(f"provider error {e}", flush=True)
             return fail(str(e))
         usage["turns"] += 1
+        # progress for the host's record: counters only, never model text
+        print(f"turn {usage['turns']} tool_calls {usage['tool_calls']} elapsed {int(budget - (deadline - time.monotonic()))}s", flush=True)
         usage["tokens_prompt"] += pt
         usage["tokens_completion"] += ct
         calls = msg.get("tool_calls") or []
