@@ -319,9 +319,50 @@ def main():
             fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
             per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
             print(json.dumps({"total_count": len(runs), "check_runs": [
-                {"id": r["id"], "name": r["name"], "status": "completed", "conclusion": r["conclusion"],
-                 "app": {"slug": r.get("app", "github-actions")}}
+                {"id": r["id"], "name": r["name"], "status": r.get("status", "completed"),
+                 "conclusion": r["conclusion"], "app": {"slug": r.get("app", "github-actions")},
+                 # a GitHub Actions job's URL names its workflow run ("run" in the fixture)
+                 "details_url": (f"https://github.com/cfg-is/cfgms/actions/runs/{r['run']}/job/{r['id']}"
+                                 if r.get("run") is not None else None)}
                 for r in runs[(page - 1) * per:page * per]]}))
+            return 0
+        if "/actions/runs/" in path and path.endswith("/rerun-failed-jobs") and "POST" in argv:
+            # GhCLI.rerun_failed_jobs: "runs" in the state, by run id, each
+            # {"attempt", "status", "conclusion"}. GitHub refuses a run that is
+            # in progress. A rerun makes a new attempt that is in progress
+            # ("rerun_never_starts" in the state: it stays as it was, a rerun
+            # that GitHub never shows). The call is kept in "reruns".
+            run = path.split("/actions/runs/")[1].split("/")[0]
+            info = s.get("runs", {}).get(run)
+            if fail == "rerun" or info is None or info.get("status") != "completed":
+                print("HTTP 403: Cannot rerun a workflow run that is still in progress", file=sys.stderr)
+                return 1
+            s.setdefault("reruns", []).append(run)
+            if not s.get("rerun_never_starts"):
+                info["attempt"] = info.get("attempt", 1) + 1
+                info["status"], info["conclusion"] = "in_progress", ""
+            save(s)
+            print("{}")
+            return 0
+        if "/actions/runs/" in path and path.rsplit("/", 1)[1].isdigit() and "POST" not in argv:
+            # GhCLI.run_info
+            info = s.get("runs", {}).get(path.rsplit("/", 1)[1])
+            if info is None or fail == "run-info":
+                print("HTTP 404: Not Found", file=sys.stderr)
+                return 1
+            print(json.dumps({"run_attempt": info.get("attempt", 1), "status": info.get("status", "completed"),
+                              "conclusion": info.get("conclusion", "failure")}))
+            return 0
+        if "/compare/" in path and "POST" not in argv:
+            # GhCLI.compare_files: "compare" in the state, by head sha: the changed paths
+            head = path.split("...")[-1]
+            names = s.get("compare", {}).get(head)
+            if names is None or fail == "compare":
+                print("HTTP 404: Not Found", file=sys.stderr)
+                return 1
+            fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
+            per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
+            print(json.dumps({"files": [{"filename": f} for f in names[(page - 1) * per:page * per]]}))
             return 0
         if "/actions/jobs/" in path and path.endswith("/logs"):
             # GhCLI.job_log: "job_logs" in the state, by job id
