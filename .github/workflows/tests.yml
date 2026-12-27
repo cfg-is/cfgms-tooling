@@ -27,12 +27,22 @@ env:
   CFGMS_BASE_BRANCH: ${{ vars.CFGMS_BASE_BRANCH || 'main' }}
 
 jobs:
-  tooling-tests:
-    name: tooling-tests
+  # The suites run as shards (run-tooling-tests.sh --shard K/N): one run of all of them
+  # reached the 20 minute limit. Every unit runs in exactly one shard
+  # (test_shard_partition_is_complete). The job below named `tooling-tests` is the check
+  # name that stays; it is green only when every shard is `success`.
+  shards:
+    name: tooling-tests-shard (${{ matrix.shard }}/4)
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 15
     permissions:
       contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [1, 2, 3, 4]
+    env:
+      TOOLING_SHARD: ${{ matrix.shard }}/4
     steps:
       - name: Check out cfgms (base branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -66,4 +76,24 @@ jobs:
         # exec: the runner replaces the step shell, so the SIGINT/SIGTERM that
         # Actions sends on cancel or timeout reaches the runner's stop trap,
         # which names the suites still running (cfgms-tooling #190)
-        run: exec ./.claude/tooling/scripts/tests/run-tooling-tests.sh
+        run: exec ./.claude/tooling/scripts/tests/run-tooling-tests.sh --shard "$TOOLING_SHARD"
+
+  tooling-tests:
+    name: tooling-tests
+    needs: [shards]
+    # always(): a cancelled, skipped or failed shard must make this job run and go red,
+    # never leave it skipped (a skipped required check can read as green).
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Every shard must be success
+        env:
+          SHARDS_RESULT: ${{ needs.shards.result }}
+        run: |
+          echo "shards result: ${SHARDS_RESULT}"
+          if [ "${SHARDS_RESULT}" != "success" ]; then
+            echo "::error::tooling-tests shards did not all succeed (result: ${SHARDS_RESULT})"
+            exit 1
+          fi
