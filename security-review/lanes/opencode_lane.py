@@ -8,6 +8,10 @@ the roster mechanism needs no per-model code, not just no per-harness code:
 the SAME `opencode_lane.py`, invoked with two different `--model` values,
 produces two independently-tracked lane directories.
 
+No OpenCode Zen model is approved at present (`approved_models.py` lists none for
+the `opencode` harness), so a real launch of an `opencode` roster entry is refused
+before a container starts. This module stays for when the project owner approves one.
+
 Same shape as `claude_lane.py`/`codex_lane.py`: this module calls into the
 shared prompt/schema/refusal-retry library (`harness_runner.py`, Issue
 #3931's C4) and the shared terminal-state classifier (`terminal_state.py`,

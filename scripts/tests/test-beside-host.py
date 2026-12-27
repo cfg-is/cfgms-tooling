@@ -272,7 +272,7 @@ class HostAgy(HostBase):
 
     # rule 5: who gets a proxy
     def test_only_an_agy_run_gets_a_proxy_and_no_network_change(self):
-        self.record(self.run_cmd("ollama", "m:cloud"))
+        self.record(self.run_cmd("ollama", "glm-5.3-flash:cloud"))
         run = self.runs()[0]
         self.assertEqual(self.proxy_starts(), 0)
         self.assertNotIn("--network=none", run)
@@ -480,7 +480,7 @@ class Snapshot(HostBase):
 
     def test_other_providers_keep_the_whole_snapshot(self):
         self.make_tar()
-        self.record(self.run_cmd("ollama", "m:cloud"))
+        self.record(self.run_cmd("ollama", "glm-5.3-flash:cloud"))
         names = self.inspect()["seen"]["/snapshot"]["names"]
         for kept in (".mcp.json", "sub/AGENTS.md", ".gemini/settings.json", "CLAUDE.md"):
             self.assertIn(kept, names)
@@ -522,11 +522,11 @@ class Files(unittest.TestCase):
             path = os.path.join(tmp, "model-routing.yaml")
             with open(path, "w") as fh:
                 fh.write("defaults:\n  model: sonnet\nsegments:\n  acceptance-review: { model: sonnet, provider: claude, "
-                         "beside: \"agy/gemini-4-hydrogen-low codex/gpt-x ollama/m:cloud nope/x\" }\n"
+                         "beside: \"agy/gemini-4-hydrogen-low codex/gpt-x ollama/glm-5.3-flash:cloud nope/x\" }\n"
                          "  security-engineer: { model: opus, provider: claude, beside: \"\" }\n")
             run = lambda seg: subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_config.py"), "beside", path, seg],
                                              capture_output=True, text=True).stdout.split()
-            self.assertEqual(run("acceptance-review"), ["agy/gemini-4-hydrogen-low", "codex/gpt-x", "ollama/m:cloud"])
+            self.assertEqual(run("acceptance-review"), ["agy/gemini-4-hydrogen-low", "codex/gpt-x", "ollama/glm-5.3-flash:cloud"])
             self.assertEqual(run("security-engineer"), [])
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
@@ -538,6 +538,13 @@ class Files(unittest.TestCase):
         self.assertIn('[[ "$nets" != "lo " ]]', src)
         self.assertRegex(src, r'if \[\[ "\$CFGMS_VERDICT_PROVIDER" == "agy" \]\]; then\n\s+verdict_no_network_forwarder')
         self.assertIn("verdict_firewall || exit 1", src)
+
+    def test_the_model_list_governs_ollama_and_lets_agy_and_codex_reach_their_own_answers(self):
+        self.assertIsNotNone(bc.refusal("ollama", "m:cloud"))
+        self.assertIsNone(bc.refusal("ollama", "glm-5.3-flash:cloud"))
+        self.assertIsNone(bc.refusal("agy", "gemini-4-neon-high"))
+        self.assertIsNone(bc.refusal("codex", "gpt-x"))  # then provider_not_released answers
+        self.assertIsNotNone(bc.refusal("mystery", "x"))
 
     def test_the_dispatch_help_names_the_three_providers_and_their_limits(self):
         src = open(os.path.join(SCRIPTS, "agent-dispatch.sh")).read()

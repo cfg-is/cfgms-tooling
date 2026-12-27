@@ -1228,7 +1228,7 @@ def test_retry_after_is_honoured_on_429_not_merely_recorded():
         ollama_lane.urllib.request.urlopen = _urlopen
         ollama_lane.time.sleep = lambda s: slept.append(s)
         try:
-            exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("m", "p", raw_path)
+            exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "p", raw_path)
         finally:
             ollama_lane.urllib.request.urlopen = real_urlopen
             ollama_lane.time.sleep = real_sleep
@@ -1298,7 +1298,7 @@ def test_a_second_429_is_not_recorded_as_a_recovery():
         ollama_lane.urllib.request.urlopen = _urlopen
         ollama_lane.time.sleep = lambda s: slept.append(s)
         try:
-            exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("m", "p", raw_path)
+            exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "p", raw_path)
         finally:
             ollama_lane.urllib.request.urlopen = real_urlopen
             ollama_lane.time.sleep = real_sleep
@@ -1364,7 +1364,7 @@ def _meta_after_one_retry(out_dir, second_response):
     ollama_lane.urllib.request.urlopen = _urlopen
     ollama_lane.time.sleep = lambda s: None
     try:
-        exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("m", "p", raw_path)
+        exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "p", raw_path)
     finally:
         ollama_lane.urllib.request.urlopen = real_urlopen
         ollama_lane.time.sleep = real_sleep
@@ -1491,7 +1491,7 @@ def test_a_transport_failure_still_writes_meta():
         real_urlopen = ollama_lane.urllib.request.urlopen
         ollama_lane.urllib.request.urlopen = _refused
         try:
-            exit_code, _rl, _tail = ollama_lane.call_ollama_harness("m", "p", raw_path)
+            exit_code, _rl, _tail = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "p", raw_path)
         finally:
             ollama_lane.urllib.request.urlopen = real_urlopen
 
@@ -1548,7 +1548,7 @@ def test_an_http_exception_is_caught_and_diagnosed():
         ollama_lane.urllib.request.urlopen = _truncated
         ollama_lane.time.sleep = lambda s: slept.append(s)
         try:
-            exit_code, _rl, _tail = ollama_lane.call_ollama_harness("m", "p", raw_path)
+            exit_code, _rl, _tail = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "p", raw_path)
         finally:
             ollama_lane.urllib.request.urlopen = real_urlopen
             ollama_lane.time.sleep = real_sleep
@@ -1665,7 +1665,7 @@ def test_an_oversized_retry_after_is_deferred_whole_never_truncated():
         ollama_lane.urllib.request.urlopen = _urlopen
         ollama_lane.time.sleep = lambda s: slept.append(s)
         try:
-            exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("m", "p", raw_path)
+            exit_code, rate_limited, _tail = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "p", raw_path)
         finally:
             ollama_lane.urllib.request.urlopen = real_urlopen
             ollama_lane.time.sleep = real_sleep
@@ -1813,7 +1813,7 @@ def _run_with_fake_ollama(out_dir, raw_path, stdout, stderr, returncode,
     else:
         ollama_lane.urllib.request.urlopen = _fake_urlopen(payload, http_status, headers)
     try:
-        return ollama_lane.call_ollama_harness("m", "a prompt", raw_path)
+        return ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "a prompt", raw_path)
     finally:
         ollama_lane.urllib.request.urlopen = real_urlopen
 
@@ -2185,7 +2185,7 @@ def _drive_transient(responses, out_dir):
     ollama_lane.urllib.request.urlopen = _urlopen
     ollama_lane.time.sleep = lambda s: slept.append(s)
     try:
-        exit_code, rate_limited, tail = ollama_lane.call_ollama_harness("m", "p", raw_path)
+        exit_code, rate_limited, tail = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "p", raw_path)
     finally:
         ollama_lane.urllib.request.urlopen = real_urlopen
         ollama_lane.time.sleep = real_sleep
@@ -2352,7 +2352,7 @@ def test_concurrent_calls_share_no_session_state():
         try:
             def _call(i):
                 raw = os.path.join(out_dir, f".step-{i:03d}.ollama-raw.json")
-                results[i] = ollama_lane.call_ollama_harness("m", f"prompt-{i}", raw)
+                results[i] = ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", f"prompt-{i}", raw)
             threads = [threading.Thread(target=_call, args=(i,)) for i in range(n)]
             for t in threads:
                 t.start()
@@ -2477,6 +2477,66 @@ def test_a_capped_response_with_a_readable_answer_still_completes():
             "output cap: a parseable answer at the cap is still complete",
             repr(written[0]),
         )
+
+
+def test_call_ollama_harness_refuses_a_model_off_the_list_itself() -> None:
+    # The check is inside the call function: verifier.py and adjudicator.py call it
+    # with CFGMS_SECURITY_REVIEW_MODEL and cannot forget it.
+    import approved_models
+    started: list = []
+    saved = ollama_lane.urllib.request.urlopen
+
+    def stand_in(*a, **kw):
+        started.append(a)
+        raise ollama_lane.urllib.error.URLError("stand-in: no request leaves this test")
+
+    ollama_lane.urllib.request.urlopen = stand_in
+    try:
+        with tempfile.TemporaryDirectory() as tmp:
+            for model in ("glm-5.3:cloud", "glm-5.3-flash", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                          "glm-5.3-flash:cloud,glm-5.3:cloud", "model-y:cloud"):
+                try:
+                    ollama_lane.call_ollama_harness(model, "prompt", os.path.join(tmp, "out.json"))
+                except approved_models.ModelNotApproved as exc:
+                    check("MODEL_NOT_APPROVED" in str(exc), f"call_ollama_harness: {model!r} is refused")
+                else:
+                    check(False, f"call_ollama_harness: {model!r} is refused", "no error")
+        check(started == [], "call_ollama_harness: no request started for a refused model")
+        with tempfile.TemporaryDirectory() as tmp:
+            try:
+                ollama_lane.call_ollama_harness("glm-5.3-flash:cloud", "prompt", os.path.join(tmp, "out.json"))
+            except approved_models.ModelNotApproved:
+                check(False, "call_ollama_harness: an allowed model is not refused")
+            except Exception:
+                pass
+            check(len(started) >= 1, "call_ollama_harness: an allowed model reaches the request")
+    finally:
+        ollama_lane.urllib.request.urlopen = saved
+
+
+def test_main_refuses_a_model_off_the_list_before_any_run() -> None:
+    ran: list = []
+    saved_run, saved_env = ollama_lane.run_lane, os.environ.get("CFGMS_SECURITY_REVIEW_MODEL")
+    ollama_lane.run_lane = lambda *a, **kw: ran.append(a)
+    err = io.StringIO()
+    try:
+        for model in ("glm-5.3:cloud", "model-y:cloud", "glm-5.3-flash", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                      "glm-5.3-flash:cloud,glm-5.3:cloud"):
+            os.environ["CFGMS_SECURITY_REVIEW_MODEL"] = model
+            with contextlib.redirect_stderr(err):
+                rc = ollama_lane.main(["LANE"])
+            check(rc == 2, f"main: {model} is refused", f"rc={rc}")
+        check(ran == [] and "MODEL_NOT_APPROVED" in err.getvalue(), "main: no run started, the list is named", err.getvalue())
+        for model in ("glm-5.3-flash:cloud", "deepseek-v4.1-flash:cloud"):
+            os.environ["CFGMS_SECURITY_REVIEW_MODEL"] = model
+            check(ollama_lane.main(["LANE"]) == 0, f"main: {model} starts")
+        check(len(ran) == 2, "main: both allowed models reached run_lane")
+    finally:
+        ollama_lane.run_lane = saved_run
+        if saved_env is None:
+            os.environ.pop("CFGMS_SECURITY_REVIEW_MODEL", None)
+        else:
+            os.environ["CFGMS_SECURITY_REVIEW_MODEL"] = saved_env
 
 
 def main() -> int:

@@ -493,7 +493,7 @@ class TestBook(BookCase):
                 "snap_commit": "a" * 40, "snap_tree": "1" * 40, "snap_parent": "b" * 40,
                 "snap_patch_id": "f" * 40,
                 "own_commit": "a" * 40, "own_tree": "1" * 40, "own_parent": "b" * 40,
-                "own_ver": [0, 0]}
+                "own_ver": [0, 0], "own_on": 0}
         again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
         for book in (self.book, again):
             self.assertEqual(book.get(1).candidates[1], want)
@@ -519,7 +519,7 @@ class TestBook(BookCase):
                           "snap_commit": "a" * 40, "snap_tree": "1" * 40, "snap_parent": "b" * 40,
                           "snap_patch_id": "",             # not recorded: computed or a round
                           "own_commit": "a" * 40, "own_tree": "1" * 40, "own_parent": "b" * 40,
-                          "own_ver": [0, 0]})
+                          "own_ver": [0, 0], "own_on": 0})
         self.assertEqual(S.resolve_parent(again, 2, "9" * 40, 1, lambda sha: True),
                          S.Parent("a" * 40, 1))
 
@@ -1028,6 +1028,16 @@ class TestCarry(BookCase):
         self.assertEqual(again.get(2).candidates[1], cand)
         rec = [r for r in self.run.records() if r["type"] == "slice_candidate" and r["slice"] == 2][-1]
         self.assertEqual(rec["carry"], 1)
+
+    def test_the_slice_that_a_snapshot_stood_on_is_kept_over_a_carry_and_a_restart(self):
+        self.walk(1, "submitted", "ok", "up_to_date")
+        self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40, own_ver=[2, 1], own_on=7)
+        self.book.set_candidate(1, "c" * 40, "u" * 40, "d" * 40, synced=True)
+        self.book.set_candidate(1, "e" * 40, "v" * 40, "f" * 40, carry=1)
+        again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
+        for book in (self.book, again):
+            c = book.get(1).candidates[1]
+            self.assertEqual((c["own_on"], c["own_ver"]), (7, [2, 1]))
 
     def test_every_candidate_is_a_version_and_sync_is_not(self):
         # a snapshot is (round, 0), a carry (round, k); a round that was rejected after its
