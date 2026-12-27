@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """slice-check: run the cheap checks of the validator in /workspace, before slice-submit.
 
+Run it with the Bash tool option `timeout: 3300000`. Without it the default of
+about 2 minutes ends a cold run (a cold first run takes 5 to 6 minutes).
+
     slice-check [--force] [--only <name>] [--budget <seconds>]
 
 The validator (`make test-agent-complete`) takes 40-60 minutes. A check that
@@ -175,28 +178,48 @@ def tidy(text):
     return shown
 
 
-_TRANSIENT_LOG_RE = re.compile(
-    r"(^|\s)Killed\s*$|signal: killed|signal: terminated|Error 137|Error 143|"
-    r"out of memory|cannot allocate memory|dial tcp|no such host|connection refused|"
-    r"connection reset|i/o timeout|TLS handshake timeout|temporary failure in name resolution|"
-    r"cannot run (this check|\S+): ", re.M | re.I)
+# Lines that the tool or make writes about its own end: make's error line for a
+# process that was killed, a line that is only `Killed`, the line of the go command
+# for a download error, a failure to start. A source line or a finding line
+# (it has file:line) is never one of them: a log line is a transient line only when
+# it starts like this.
+_TRANSIENT_LINE_RES = (
+    re.compile(r"^Killed$"),
+    re.compile(r"^(signal: (killed|terminated)|fatal error: (runtime: )?out of memory)$"),
+    re.compile(r"^make: \*\*\* .*\] (Error 137|Error 143|Killed|Terminated)\s*$"),
+    re.compile(r"^go: .*(dial tcp|no such host|connection refused|connection reset|"
+               r"i/o timeout|TLS handshake timeout|temporary failure in name resolution)", re.I),
+    re.compile(r"^fork/exec \S+: cannot allocate memory$"),
+    re.compile(r"^slice-check: cannot run (this check|\S+): "),
+)
+_FILE_LINE_RE = re.compile(r"\.(go|sh|py|mk|ya?ml|json|md):\d+")
+#: Findings about the candidate itself, also when `go list` says them.
+GOMOD_RE = re.compile(r"missing go\.sum entry|updates to go\.mod needed|go\.mod needs|"
+                      r"go\.sum is missing|go: updates to go\.mod", re.I)
 
 
 def transient(res, logfile):
     """Why a failed result says nothing about the files ('' when it does): the
-    process was killed by a signal, the command could not run (127), or its log
-    shows a kill by memory or the network failing."""
+    process was killed by a signal, the command could not run (127), or the
+    tool's own end lines of the log show a kill or a failed download. A log that
+    also holds a finding (file:line), or a go.mod/go.sum problem of the candidate,
+    is a finding."""
     rc = res.get("rc")
     if rc is not None and rc < 0:
         return f"the process was killed by signal {-rc}"
-    if rc == 127:
-        return "the command could not run"
     try:
         with open(logfile, encoding="utf-8", errors="replace") as fh:
-            m = _TRANSIENT_LOG_RE.search(fh.read())
+            lines = [_ANSI_RE.sub("", x).rstrip() for x in fh.read().splitlines()]
     except OSError:
+        lines = []
+    if any(GOMOD_RE.search(x) for x in lines) or any(_FILE_LINE_RE.search(x) for x in lines):
         return ""
-    return f"the log shows `{m.group(0).strip()}`" if m else ""
+    if rc == 127:
+        return "the command could not run"
+    for x in lines:
+        if any(r.search(x) for r in _TRANSIENT_LINE_RES):
+            return f"the log shows `{x.strip()[:100]}`"
+    return ""
 
 
 #: Process groups of the running children. They run in their own session, so they
@@ -245,6 +268,12 @@ def remove_old_run_dirs(state_dir):
                 pid = int(fh.read().strip())
         except (OSError, ValueError):
             pid = 0
+            try:
+                young = time.time() - os.path.getmtime(path) < 600
+            except OSError:
+                young = False
+            if young:
+                continue        # a run that has not written its pid file yet
         if pid and pid_alive(pid):
             continue
         shutil.rmtree(path, ignore_errors=True)
@@ -530,7 +559,8 @@ def prune(state_dir, keep_tree):
 def main(argv=None):
     started = time.monotonic()
     ap = argparse.ArgumentParser(prog="slice-check", add_help=True,
-                                 description="Run the cheap checks of the validator.")
+                                 description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--force", action="store_true", help="run every check again")
     ap.add_argument("--only", default="", help="run only the check with this name")
     ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET_SECS,
@@ -610,7 +640,8 @@ def main(argv=None):
             except subprocess.TimeoutExpired:
                 res = {"state": "timeout", "secs": time.monotonic() - began}
             except OSError as exc:
-                res = {"state": "fail", "secs": time.monotonic() - began, "rc": 127}
+                res = {"state": "fail", "secs": time.monotonic() - began,
+                       "rc": 1 if GOMOD_RE.search(str(exc)) else 127}
                 with open(logfile, "w", encoding="utf-8") as fh:
                     fh.write(f"slice-check: cannot run this check: {exc}\n")
             if res["state"] == "timeout":
@@ -624,6 +655,10 @@ def main(argv=None):
                         res["lines"] = tidy(fh.read())
                 except OSError:
                     res["lines"] = []
+            if res["state"] == "fail" and GOMOD_RE.search(
+                    open(logfile, encoding="utf-8", errors="replace").read()):
+                res["lines"] = ["a finding about the slice: its go.mod or go.sum needs a change "
+                                "(run `go mod tidy`)"] + res.get("lines", [])[:MAX_FINDING_LINES - 1]
             reason = transient(res, logfile) if res["state"] == "fail" else ""
             if reason:
                 # not a finding about the files (a kill, no network, no way to run
@@ -662,7 +697,8 @@ def main(argv=None):
             print(f"  not checked: {'; '.join(skipped)}")
         gaps = [r["gap"] for _, r, _ in results if r.get("gap")]
         print("  not covered by slice-check: security-gosec, unit tests, build, native "
-              "Windows and macOS jobs" + "".join(f"; {g}" for g in gaps))
+              "Windows and macOS jobs; lint-windows only lints changed packages with a "
+              "_windows.go file" + "".join(f"; {g}" for g in gaps))
         if unrun:
             print(f"slice-check: {len(unrun)} check(s) did not run or finish in {total:.0f}s. "
                   f"Call slice-check again: finished checks are remembered.")

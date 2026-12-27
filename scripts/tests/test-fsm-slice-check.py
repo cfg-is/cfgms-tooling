@@ -48,7 +48,11 @@ echo "arch $1 $GOOS $GOARCH" >> "$FAKE_LOG"
 case "$1" in
   list)
     [ -e "$FAKE_DIR/slow-list" ] && sleep 30
-    if [ -e "$FAKE_DIR/fail-list" ]; then echo "go: dial tcp: lookup proxy: no such host" >&2; exit 1; fi
+    if [ -e "$FAKE_DIR/fail-list" ]; then
+      if [ -s "$FAKE_DIR/fail-list" ]; then cat "$FAKE_DIR/fail-list" >&2
+      else echo "go: example.com/x@v1.0.0: Get \"https://proxy/x\": dial tcp: lookup proxy: no such host" >&2; fi
+      exit 1
+    fi
     last="${@: -1}"
     fmt=imp
     for a in "$@"; do case "$a" in *.Dir*) fmt=dir;; esac; done
@@ -141,7 +145,9 @@ class Case(unittest.TestCase):
             lines.append(f"{t}:")
             lines.append(f"\t@echo 'make {t}' >> '{self.log}'")
             if t in failing:
-                lines.append(f"\t@printf '%s\\n' {json.dumps(failing[t])}; exit 1")
+                texts = failing[t] if isinstance(failing[t], list) else [failing[t]]
+                shown = "; ".join(f"printf '%s\\n' {json.dumps(x)}" for x in texts)
+                lines.append(f"\t@{shown}; exit 1")
             else:
                 lines.append(f"\t@echo 'ok {t}'")
         self.write("Makefile", "\n".join(lines) + "\n")
@@ -376,8 +382,8 @@ class Repairs(Case):
     def test_a_kill_or_a_network_error_in_the_log_is_not_remembered(self):
         self.go_change()
         self.write_makefile(ALL_TARGETS, failing={"complexity-check": "Killed",
-                                                  "duplication-check": "dial tcp: lookup x: no such host",
-                                                  "lint-log-injection": "make: *** Error 137"})
+                                                  "duplication-check": 'go: example.com/x@v1: Get "https://proxy/x": dial tcp: lookup proxy: no such host',
+                                                  "lint-log-injection": "make: *** [Makefile:9: lint-log-injection] Error 137"})
         r = self.run_check()
         self.assertEqual(r.returncode, 1, r.stdout)
         self.assertEqual(r.stdout.count("not a finding"), 3, r.stdout)
@@ -476,13 +482,99 @@ class Cleanup(Case):
         dead = subprocess.Popen(["true"])
         dead.wait()
         self.state.mkdir(parents=True)
-        for name, pid in (("run-old", dead.pid), ("run-live", os.getpid()), ("run-nopid", None)):
+        for name, pid in (("run-old", dead.pid), ("run-live", os.getpid()),
+                          ("run-nopid", None), ("run-young", None)):
             d = self.state / name
             d.mkdir()
             if pid:
                 (d / "pid").write_text(str(pid))
+        hour = time.time() - 3600
+        os.utime(self.state / "run-nopid", (hour, hour))     # no pid file and old
         self.assertEqual(self.run_check().returncode, 0)
-        self.assertEqual(sorted(p.name for p in self.state.glob("run-*")), ["run-live"])
+        # run-young has no pid file yet and is younger than 10 minutes: alive
+        self.assertEqual(sorted(p.name for p in self.state.glob("run-*")),
+                         ["run-live", "run-young"])
+
+
+class FindingsAreNotTransient(Case):
+    """A line of source or of a finding that holds a word of a network error is
+    a finding of the candidate, remembered and not 'not a finding'."""
+
+    def fail_with(self, texts, target="complexity-check"):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS, failing={target: texts})
+        return self.run_check()
+
+    def remembered(self, name="complexity"):
+        return list((self.state / "trees").glob(f"*/{name}.json"))
+
+    def test_a_lint_source_line_with_a_network_word_is_a_finding(self):
+        r = self.fail_with(["pkg/a/a.go:5:2: error return is not checked (errcheck)",
+                            '    return errors.New("connection refused")'])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered())
+
+    def test_a_dial_call_with_a_comment_is_a_finding(self):
+        r = self.fail_with(['    net.Dial("tcp", addr) // dial tcp to the controller'])
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered())
+
+    def test_a_failed_test_name_with_a_timeout_is_a_finding(self):
+        r = self.fail_with(["FAIL: TestX i/o timeout in handler"])
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered())
+
+    def test_a_kill_line_next_to_a_finding_is_a_finding(self):
+        r = self.fail_with(["pkg/a/a.go:3: complexity 40 exceeds 25", "Killed"])
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered())
+
+    def test_a_word_killed_inside_a_test_name_is_a_finding(self):
+        r = self.fail_with(["--- FAIL: TestWorkerKilled (0.00s)"])
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered())
+
+    def test_a_missing_go_sum_entry_is_a_finding_and_is_named(self):
+        r = self.fail_with(["pkg/a/a.go:3:2: missing go.sum entry for module providing package x"])
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("its go.mod or go.sum needs a change", r.stdout)
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered())
+
+    def test_a_go_mod_that_needs_an_update_without_a_file_line_is_a_finding(self):
+        r = self.fail_with(["go: updates to go.mod needed; to update it:", "\tgo mod tidy"])
+        self.assertIn("its go.mod or go.sum needs a change", r.stdout)
+        self.assertTrue(self.remembered())
+
+    def test_go_list_that_says_missing_go_sum_is_a_finding_and_remembered(self):
+        self.go_change()
+        (self.fake / "fail-list").write_text("go: x: missing go.sum entry for go.mod file\n")
+        r = self.run_check()
+        self.assertIn("its go.mod or go.sum needs a change", r.stdout)
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered("vet-windows"))
+
+    def test_the_end_line_of_the_tool_is_still_transient(self):
+        r = self.fail_with(["Killed"])
+        self.assertIn("not a finding", r.stdout)
+        self.assertFalse(self.remembered())
+
+    def test_the_help_text_starts_with_the_timeout(self):
+        r = subprocess.run([sys.executable, "-I", str(CHECK), "--help"], capture_output=True,
+                           text=True, env=self.env)
+        head = r.stdout.split("\n\n", 2)[1] if r.returncode == 0 else ""
+        self.assertIn("timeout: 3300000", r.stdout[:400], r.stdout[:400])
+
+    def test_the_prompt_says_the_timeout(self):
+        text = (FSM / "prompts" / "epic.md").read_text()
+        self.assertIn("slice-check", text)
+        self.assertIn("`timeout: 3300000`", text)
+
+    def test_not_covered_says_which_packages_lint_windows_reads(self):
+        self.go_change()
+        r = self.run_check()
+        self.assertIn("lint-windows only lints changed packages with a _windows.go file", r.stdout)
 
 
 class Coverage(Case):

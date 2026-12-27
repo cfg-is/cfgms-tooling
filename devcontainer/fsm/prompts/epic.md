@@ -70,7 +70,8 @@ by itself: it builds, its tests pass, and it can merge alone.
    test names and the docs are still public: say only what the code does now,
    never what it did before (`until now`, `previously`, `used to`) or what is
    still open (`not in this slice`).
-3. Run `slice-check` in `/workspace` first. It runs the cheap checks of the
+3. Run `slice-check` in `/workspace` first, with the Bash option `timeout: 3300000`
+   (without it the default of about 2 minutes ends a cold run). It runs the cheap checks of the
    validator (complexity, duplication, log injection, license headers,
    architecture, `go vet` for Windows and macOS, lint of the changed packages,
    also for Windows) in 50 seconds when the caches are warm and 5 to 6 minutes on a cold first
