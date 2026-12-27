@@ -182,13 +182,17 @@ def tidy(text):
 # process that was killed, a line that is only `Killed`, the line of the go command
 # for a download error, a failure to start. A source line or a finding line
 # (it has file:line) is never one of them: a log line is a transient line only when
-# it starts like this.
+# it starts like this. One line with file:line is no finding: the go command names
+# the import whose module it could not download.
+_NET = (r"(dial tcp|no such host|connection refused|connection reset|i/o timeout|"
+        r"TLS handshake timeout|temporary failure in name resolution)")
+_DOWNLOAD_RE = re.compile(r"^\S+\.go:\d+(:\d+)?: \S+@v\S+: Get \"https?://.*" + _NET, re.I)
 _TRANSIENT_LINE_RES = (
     re.compile(r"^Killed$"),
-    re.compile(r"^(signal: (killed|terminated)|fatal error: (runtime: )?out of memory)$"),
-    re.compile(r"^make: \*\*\* .*\] (Error 137|Error 143|Killed|Terminated)\s*$"),
-    re.compile(r"^go: .*(dial tcp|no such host|connection refused|connection reset|"
-               r"i/o timeout|TLS handshake timeout|temporary failure in name resolution)", re.I),
+    re.compile(r"^((\S+: )?signal: (killed|terminated)|fatal error: (runtime: )?out of memory)$"),
+    re.compile(r"^make(\[\d+\])?: \*\*\* .*\] (Error 137|Error 143|Killed|Terminated)\s*$"),
+    re.compile(r"^go: .*" + _NET, re.I),
+    _DOWNLOAD_RE,
     re.compile(r"^fork/exec \S+: cannot allocate memory$"),
     re.compile(r"^slice-check: cannot run (this check|\S+): "),
 )
@@ -212,7 +216,8 @@ def transient(res, logfile):
             lines = [_ANSI_RE.sub("", x).rstrip() for x in fh.read().splitlines()]
     except OSError:
         lines = []
-    if any(GOMOD_RE.search(x) for x in lines) or any(_FILE_LINE_RE.search(x) for x in lines):
+    if any(GOMOD_RE.search(x) for x in lines) or any(
+            _FILE_LINE_RE.search(x) and not _DOWNLOAD_RE.search(x) for x in lines):
         return ""
     if rc == 127:
         return "the command could not run"

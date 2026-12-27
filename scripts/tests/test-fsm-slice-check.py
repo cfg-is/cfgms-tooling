@@ -560,6 +560,22 @@ class FindingsAreNotTransient(Case):
         self.assertIn("not a finding", r.stdout)
         self.assertFalse(self.remembered())
 
+    def test_kills_and_downloads_that_go_and_make_report_are_not_remembered(self):
+        for line in ("/usr/lib/go/pkg/tool/linux_amd64/compile: signal: killed",
+                     "make[1]: *** [Makefile:9: x] Killed",
+                     "pkg/a/a.go:5:2: example.com/x@v1.2.3: Get \"https://proxy.example.com/x\": dial tcp: i/o timeout"):
+            with self.subTest(line):
+                r = self.fail_with([line])
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn("not a finding", r.stdout)
+                self.assertFalse(self.remembered())
+
+    def test_a_download_error_next_to_a_finding_is_a_finding(self):
+        r = self.fail_with(["pkg/a/a.go:5:2: example.com/x@v1.2.3: Get \"https://p.example.com\": dial tcp: i/o timeout",
+                            "pkg/a/a.go:9:1: undefined: y"])
+        self.assertNotIn("not a finding", r.stdout)
+        self.assertTrue(self.remembered())
+
     def test_the_help_text_starts_with_the_timeout(self):
         r = subprocess.run([sys.executable, "-I", str(CHECK), "--help"], capture_output=True,
                            text=True, env=self.env)
