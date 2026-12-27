@@ -49,6 +49,23 @@ class TestRefusals(EpicCase):
         self.assertEqual(self.f.gh()["prs"], [])
         self.assertEqual(self.f.remote_head("feature/epic-900-slice-1"), "")
 
+    def test_slice_submit_without_a_slice_check_stamp_exits_2_and_a_round_is_not_used(self):
+        self.f.plan({"owner": [
+            [write("src/a.go", "package src\n\nfunc A() int { return 1 }\n"),
+             submit(1, checked=True, expect=2),
+             submit(1)],
+            [DONE],
+        ]})
+        self.launch()
+        pr = self.wait_pr(1)
+        self.merge(pr)
+        rc, out = self.finish()
+        self.assertEqual(rc, 0, out + self.debug())
+        subs = self.submits()
+        self.assertEqual([x["exit"] for x in subs], [2, 0])
+        self.assertIn("slice-check", subs[0]["output"])
+        self.assertIn("No request was sent", subs[0]["output"])
+
     def test_an_approved_workflow_path_changes_only_on_pin_lines(self):
         """An approval record unlocks `.github/workflows/ci.yml` as a whole
         file; the snapshot still refuses every line that is not a pin."""

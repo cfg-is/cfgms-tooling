@@ -110,7 +110,10 @@ token.
   `ENABLE_PROMPT_CACHING_1H=1`: a helper's prompt cache lives one hour, not
   five minutes, so a helper that waits for a test does not write its context
   again. A helper definition with `experimental: cacheTtl: 5m` keeps the short
-  cache (cheaper to write, for helpers that never wait). Founder's rule (2026-12-21): helpers run
+  cache (cheaper to write, for helpers that never wait).
+  `BASH_MAX_TIMEOUT_MS=3300000` lets one command of the owner or a helper run
+  55 minutes, so that `owner-wait` waits once, at most 50 minutes, for a slice
+  state, a branch, a log line or the end of a process. Founder's rule (2026-12-21): helpers run
   on Sonnet. A helper you make up starts on Opus only with a brief line
   `opus-class: authorization|trust|crypto|concurrency -- <what>` or
   `opus-after: <agentId or "quoted description"> -- <what failed>` (a finished earlier
@@ -232,6 +235,32 @@ slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
   `develop` commits in between, and no rule on the supervisor side could
   tell that from an owner that merged (seven reviews of the SYNC-first
   change found a wrong case in each such rule).
+- **`slice-check` before `slice-submit`.** The validator takes 40-60 minutes;
+  a lint, complexity, script-guard or cross-compile failure found there costs
+  the owner a round. `slice-check` (image-baked, in `/workspace`) runs, cheapest
+  first and without stopping at the first failure: `check-gosec-load-length`,
+  `complexity-check`, `duplication-check`, `lint-log-injection`,
+  `check-license-headers`, `check-architecture`, `go vet` (the analyzers of
+  `go test`) for `GOOS=windows` and `GOOS=darwin` on the changed packages and
+  their direct dependents, `golangci-lint` on the changed packages (the version of the workspace Makefile; when the
+  image has another one the check says "not checked: linter version" and is not
+  a refusal), and the same with `GOOS=windows` on changed packages that hold a
+  `_windows.go` file. The output ends with the checks that were not checked and the
+  ones slice-check does not cover (`security-gosec`, unit tests, build, native
+  Windows and macOS jobs). A failed result is remembered; a kill, a network error or
+  a command that cannot run is not. The
+  checks run with a private git index that holds the whole tree, so
+  `changed-files.sh` sees untracked files as staged; the index of `/workspace`
+  is not changed. A Makefile without a target skips that check with a line. With
+  no `.go`, `go.mod` or `go.sum` change the Go checks are skipped. Results are
+  kept for the tree id; a call stops starting checks after `--budget` seconds
+  (480; the `go list` calls count against it) and exits 3, and the next call goes on. On success it writes a stamp
+  (`$CFGMS_SLICE_CHECK_DIR/stamps/<tree id>`); `slice-submit` computes the same
+  tree id and sends nothing (exit 2, no round used) without a stamp.
+  `--unchecked "<why>"` (10-300 printable characters) is the way out; the
+  reason is printed and written into `request.json` (`unchecked`; the
+  supervisor does not read it). This is no gate: the validator runs everything
+  and is not changed.
 - `--builds-on`: the earlier slice this one needs, when that slice has not
   merged. A chain is 1 → 2 → 3.
 - `--subject`: one line, no issue reference, link, mention or skip marker.

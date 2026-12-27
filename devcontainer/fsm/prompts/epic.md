@@ -70,7 +70,19 @@ by itself: it builds, its tests pass, and it can merge alone.
    test names and the docs are still public: say only what the code does now,
    never what it did before (`until now`, `previously`, `used to`) or what is
    still open (`not in this slice`).
-3. Run:
+3. Run `slice-check` in `/workspace` first, with the Bash option `timeout: 3300000`
+   (without it the default of about 2 minutes ends a cold run). It runs the cheap checks of the
+   validator (complexity, duplication, log injection, license headers,
+   architecture, `go vet` for Windows and macOS, lint of the changed packages,
+   also for Windows) in 50 seconds when the caches are warm and 5 to 6 minutes on a cold first
+   run (measured: 53 s and 320 to 363 s) and prints only what fails. Fix what it names and
+   run it again; a result for the same files is remembered. When it exits 3,
+   run it again: it stops starting checks after 480 seconds and goes on where
+   it stopped. It names what it did not check; the validator still runs all.
+   `slice-submit` sends nothing (exit 2, no round used) until `slice-check`
+   passed for the files as they are now. A check that is broken on the base
+   branch, or a process that was killed, is the only reason for
+   `--unchecked "<why>"`. Then run:
 
    ```
    slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
