@@ -18,6 +18,7 @@ Each rule of the job has a test that fails when the rule is taken out:
 
 Run: python3 scripts/tests/test-beside-review.py
 """
+import atexit
 import http.server
 import importlib.util
 import io
@@ -52,6 +53,27 @@ vc = load("verdict_contract", os.path.join(SCRIPTS, "verdict_contract.py"))
 bc = load("beside_config", os.path.join(SCRIPTS, "beside_config.py"))
 bu = load("beside_usage", os.path.join(SCRIPTS, "beside_usage.py"))
 br = load("beside_review", os.path.join(SCRIPTS, "beside_review.py"))
+
+# A child process of a test starts this small script: it patches the usage folder, the day and the routing file
+# of the module (the program has no variable or flag for them) and then calls main. With no WRAP_USAGE_DIR given
+# the sums go to a folder of the test run, never to the home of the account.
+WRAP_DIR = tempfile.mkdtemp(prefix="beside-wrap-")
+WRAPPER = os.path.join(WRAP_DIR, "wrap.py")
+with open(WRAPPER, "w") as _fh:
+    _fh.write(textwrap.dedent("""
+        import os, sys
+        sys.path.insert(0, %r)
+        import beside_review as br
+        import beside_usage as bu
+        _root = os.environ.get("WRAP_USAGE_DIR") or %r
+        bu.usage_root = lambda: _root
+        if os.environ.get("WRAP_TODAY"):
+            bu.today = lambda: os.environ["WRAP_TODAY"]
+        if os.environ.get("WRAP_ROUTING"):
+            br.ROUTING = os.environ["WRAP_ROUTING"]
+        sys.exit(br.main(sys.argv[1:]))
+        """) % (SCRIPTS, os.path.join(WRAP_DIR, "usage")))
+atexit.register(shutil.rmtree, WRAP_DIR, ignore_errors=True)
 va = load("verdict_agent", os.path.join(TOOLING, "devcontainer", "scripts", "verdict_agent.py"))
 
 HEAD = "a" * 40
@@ -304,10 +326,11 @@ class Usage(unittest.TestCase):
         self.run_file("b", "ollama", "m", {"turns": 5, "tokens_prompt": 1000})                              # not reserved yet: its use
         self.run_file("c", "ollama", "other", {"turns": 99, "tokens_prompt": 99999}, reserved=[100, 100000])
         self.run_file("d", "ollama", "m")                                                                    # no usage written yet
-        self.run_file("e", "ollama", "m", {"turns": 7, "tokens_prompt": 7000}, reserved=[70, 3000000], live=False)  # gone: its use only
+        self.run_file("e", "ollama", "m", {"turns": 7, "tokens_prompt": 7000}, reserved=[70, 3000000], live=False)  # gone: it stays reserved until settled
         self.run_file("f", "agy", "m", {"turns": 500, "tokens_prompt": 5000000}, reserved=[500, 5000000])
-        self.assertEqual(bu.inflight(self.tmp, "ollama", "m"), (30 + 5 + 7, 300000 + 1000 + 7000))
-        self.assertEqual(bu.inflight(self.tmp, "ollama"), (30 + 5 + 100 + 7, 300000 + 1000 + 100000 + 7000))
+        # a run whose process is gone keeps its reservation until it is settled (its container may still live)
+        self.assertEqual(bu.inflight(self.tmp, "ollama", "m"), (30 + 5 + 70, 300000 + 1000 + 3000000))
+        self.assertEqual(bu.inflight(self.tmp, "ollama"), (30 + 5 + 100 + 70, 300000 + 1000 + 100000 + 3000000))
 
     def test_what_is_left_counts_the_runs_that_go_on_and_every_model_of_the_provider(self):
         lim = {"run": (500, 9000000), "day": (200, 9000000), "month": (9000, 90000000)}
@@ -339,39 +362,41 @@ class Usage(unittest.TestCase):
                 bu.reserve(self.tmp, "ollama", "m", self.LIM, "x", "/w", "2026-11-27")
 
     def test_ten_starts_at_one_moment_cannot_reserve_more_than_the_day_has(self):
+        import select
         lim = "70:3000000:100:9000000:900:90000000"
-        go, done = os.path.join(self.tmp, "go"), os.path.join(self.tmp, "done")
         child = os.path.join(self.tmp, "child.py")
         open(child, "w").write(textwrap.dedent("""
             import os, sys, time
             sys.path.insert(0, %r)
             import beside_usage as bu
-            while not os.path.exists(%r):
-                time.sleep(0.01)
+            print("ready", flush=True)
             left = bu.reserve(%r, "ollama", "m", bu.parse_spec(%r), "run-" + sys.argv[1], "/w", "2026-11-27")
             print(left[0], left[1], flush=True)
-            while not os.path.exists(%r):
-                time.sleep(0.01)
-            """) % (SCRIPTS, go, self.tmp, lim, done))
+            sys.stdin.readline()
+            """) % (SCRIPTS, self.tmp, lim))
         for n in (2, 10):
-            procs = [subprocess.Popen([sys.executable, "-I", child, f"{n}-{i}"], stdout=subprocess.PIPE, text=True,
-                                      env={**os.environ, "CFGMS_BESIDE_TESTING": "1", "CFGMS_BESIDE_TODAY": "2026-11-27"})
+            procs = [subprocess.Popen([sys.executable, "-I", child, f"{n}-{i}"], stdout=subprocess.PIPE, stdin=subprocess.PIPE, text=True)
                      for i in range(n)]
             try:
-                open(go, "w").close()
+                with bu.locked(self.tmp):
+                    # every child is started and asks for its room; none may answer while the lock is held
+                    for pr in procs:
+                        self.assertEqual(pr.stdout.readline().strip(), "ready")
+                    time.sleep(0.5)
+                    for pr in procs:
+                        self.assertEqual(select.select([pr.stdout], [], [], 0)[0], [], "a start went on without the lock")
                 got = [tuple(int(x) for x in pr.stdout.readline().split()) for pr in procs]
                 self.assertLessEqual(sum(g[0] for g in got), 100, got)
                 self.assertLessEqual(sum(g[1] for g in got), 9000000, got)
                 self.assertEqual(sorted(g[0] for g in got if g[0])[-1], 70, got)   # the first gets the run limit
                 self.assertEqual(sum(g[0] for g in got), 100, got)                  # and the rest is shared out, not lost
             finally:
-                open(done, "w").close()
+                for pr in procs:
+                    pr.stdin.write("\n")
+                    pr.stdin.flush()
                 for pr in procs:
                     pr.communicate(timeout=30)
-                os.unlink(go)
-                os.unlink(done)
                 shutil.rmtree(os.path.join(self.tmp, ".runs"))
-                shutil.rmtree(os.path.join(self.tmp, ".lock"), ignore_errors=True)
 
     def test_a_finished_run_replaces_its_reservation_with_its_use(self):
         left = bu.reserve(self.tmp, "ollama", "m", self.LIM, "r1", "/w", "2026-11-27")
@@ -402,47 +427,39 @@ class Usage(unittest.TestCase):
             bu.settle_dead(self.tmp, "2026-11-27")
         self.assertTrue(os.path.exists(os.path.join(self.tmp, ".runs", "bad.json")))
 
-    def test_the_day_comes_from_the_clock_and_the_date_variable_is_for_tests_only(self):
-        keep = {k: os.environ.get(k) for k in ("CFGMS_BESIDE_TODAY", "CFGMS_BESIDE_TESTING")}
+    def test_no_variable_and_no_flag_moves_the_day_or_the_sums(self):
+        keep = {k: os.environ.get(k) for k in ("CFGMS_BESIDE_TODAY", "CFGMS_BESIDE_USAGE_DIR", "CFGMS_BESIDE_TESTING",
+                                               "CFGMS_BESIDE_STATE_DIR", "XDG_STATE_HOME", "HOME")}
         try:
-            os.environ.pop("CFGMS_BESIDE_TODAY", None)
-            self.assertEqual(bu.today(), bu.clock_day())
-            os.environ["CFGMS_BESIDE_TODAY"] = "2026-11-27"
-            os.environ["CFGMS_BESIDE_TESTING"] = "0"
-            with self.assertRaises(bu.Unknown):
-                bu.today()                      # no test mark: refused, not used
+            for k in keep:
+                os.environ[k] = "/elsewhere" if k != "CFGMS_BESIDE_TODAY" else "2026-01-01"
             os.environ["CFGMS_BESIDE_TESTING"] = "1"
-            self.assertEqual(bu.today(), "2026-11-27")
-            for bad in ("2999-01-01", "tomorrow", "2026-1-1", ""):
-                os.environ["CFGMS_BESIDE_TODAY"] = bad
-                with self.assertRaises(bu.Unknown, msg=bad):
-                    bu.today()                  # later than the clock, or not a date
-        finally:
-            for k, v in keep.items():
-                if v is None:
-                    os.environ.pop(k, None)
-                else:
-                    os.environ[k] = v
-
-    def test_the_sums_live_in_one_fixed_place_that_a_variable_does_not_move(self):
-        keep = {k: os.environ.get(k) for k in ("CFGMS_BESIDE_USAGE_DIR", "CFGMS_BESIDE_TESTING", "CFGMS_BESIDE_STATE_DIR", "XDG_STATE_HOME")}
-        try:
-            os.environ["CFGMS_BESIDE_USAGE_DIR"] = "/elsewhere"
-            os.environ["CFGMS_BESIDE_STATE_DIR"] = "/other"
-            os.environ["XDG_STATE_HOME"] = "/third"
-            os.environ["CFGMS_BESIDE_TESTING"] = "0"
+            self.assertEqual(bu.today(), bu.clock_day())
             fixed = bu.usage_root()
             self.assertTrue(fixed.endswith("/.local/state/cfgms/beside-usage"), fixed)
             self.assertNotIn("elsewhere", fixed)
-            self.assertNotIn("third", fixed)
-            os.environ["CFGMS_BESIDE_TESTING"] = "1"
-            self.assertEqual(bu.usage_root(), "/elsewhere")
         finally:
             for k, v in keep.items():
                 if v is None:
                     os.environ.pop(k, None)
                 else:
                     os.environ[k] = v
+        for name in ("beside_usage.py", "beside_review.py", "beside_config.py"):
+            text = open(os.path.join(SCRIPTS, name)).read()
+            for word in ("CFGMS_BESIDE_TESTING", "CFGMS_BESIDE_TODAY", "CFGMS_BESIDE_USAGE_DIR", "CFGMS_BESIDE_ROUTING"):
+                self.assertNotIn(word, text, f"{name} reads {word}")
+
+    def test_a_limit_above_its_ceiling_is_refused_and_one_at_the_ceiling_is_fine(self):
+        c = bu.CEILING
+        at = ":".join(str(x) for p in bu.PERIODS for x in c[p])
+        self.assertEqual(bu.parse_spec(at), c)
+        for i in range(6):
+            n = [int(x) for x in at.split(":")]
+            n[i] += 1
+            with self.assertRaises(bu.Unknown, msg=str(i)):
+                bu.parse_spec(":".join(str(x) for x in n))
+        self.assertLessEqual(c["day"][0], 1000)
+        self.assertLessEqual(c["day"][1], 30_000_000)
 
     def test_a_provider_check_says_may_I_start_and_why_not(self):
         self.assertEqual(bu.provider_check("nobody"), (True, ""))
@@ -1199,6 +1216,10 @@ args = sys.argv[1:]
 with open(os.path.join(fx, "podman.log"), "a") as fh:
     fh.write(json.dumps(args) + "\n")
 if args[:1] == ["rm"]:
+    names = os.path.join(fx, "ps-names")
+    if os.path.exists(os.path.join(fx, "rm-drops")) and not os.path.exists(os.path.join(fx, "rm-keeps")) and os.path.exists(names):
+        keep = [n for n in open(names).read().split() if n != args[-1]]
+        open(names, "w").write("".join(n + "\n" for n in keep))
     sys.exit(0)
 if args[:1] == ["ps"]:
     if os.path.exists(os.path.join(fx, "ps-fail")):
@@ -1303,20 +1324,20 @@ class Host(unittest.TestCase):
         self.scenario("good")
         self.env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "STUB_FIXTURES": self.fx,
                     "CFGMS_BESIDE_STATE_DIR": self.state, "CFGMS_BESIDE_OLLAMA_KEY_DIR": self.keys,
-                    "CFGMS_BESIDE_TOOLING_DIR": TOOLING, "CFGMS_BESIDE_TESTING": "1", "CFGMS_BESIDE_USAGE_DIR": self.usage}
+                    "CFGMS_BESIDE_TOOLING_DIR": TOOLING, "WRAP_USAGE_DIR": self.usage}
+        # agent-dispatch.sh starts `python3 -I .../beside_review.py`: the test's python3 starts the wrapper instead
+        with open(os.path.join(self.bin, "python3"), "w") as fh:
+            fh.write("#!/bin/sh\nif [ \"$1\" = \"-I\" ]; then case \"$2\" in */beside_review.py) shift 2; exec %s %s \"$@\";; esac; fi\nexec %s \"$@\"\n"
+                     % (sys.executable, WRAPPER, sys.executable))
+        os.chmod(os.path.join(self.bin, "python3"), 0o755)
         # calls made inside this test process (acquire_slot, sweep_work) use the stub too
         self._podman = os.environ.get("CFGMS_BESIDE_PODMAN")
         os.environ["CFGMS_BESIDE_PODMAN"] = os.path.join(self.bin, "podman")
-        self._test_env = (os.environ.get("CFGMS_BESIDE_TESTING"), os.environ.get("CFGMS_BESIDE_USAGE_DIR"))
-        os.environ["CFGMS_BESIDE_TESTING"] = "1"
-        os.environ["CFGMS_BESIDE_USAGE_DIR"] = self.usage
+        self._root = br.bu.usage_root
+        br.bu.usage_root = lambda: self.usage
 
     def tearDown(self):
-        for k, v in zip(("CFGMS_BESIDE_TESTING", "CFGMS_BESIDE_USAGE_DIR"), self._test_env):
-            if v is None:
-                os.environ.pop(k, None)
-            else:
-                os.environ[k] = v
+        br.bu.usage_root = self._root
         if self._podman is None:
             os.environ.pop("CFGMS_BESIDE_PODMAN", None)
         else:
@@ -1354,7 +1375,7 @@ class Host(unittest.TestCase):
             fh.write(name)
 
     def run_cmd(self, *extra, pr="123", env=None, timeout=60):
-        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), pr, "--role", "acceptance-review",
+        argv = [sys.executable, "-I", WRAPPER, pr, "--role", "acceptance-review",
                 "--provider", "ollama", "--model", "deepseek-v4.1-flash:cloud",
                 "--role-prompt", os.path.join(self.tmp, "role.md")] + list(extra)
         return subprocess.run(argv, env={**self.env, **(env or {})}, capture_output=True, text=True, timeout=timeout)
@@ -1507,7 +1528,7 @@ class Host(unittest.TestCase):
         self.assertEqual(self.records(), [])
 
     def test_a_day_that_is_used_up_refuses_before_anything_starts(self):
-        env = {"CFGMS_BESIDE_TODAY": "2026-11-27"}
+        env = {"WRAP_TODAY": "2026-11-27"}
         bu.add(self.usage, "ollama", "deepseek-v4.1-flash:cloud", 60, 1000, 1, day="2026-11-27")
         p = self.run_cmd("--limits", "0:0:50:900000:0:0", env=env)
         self.refused_with_nothing_collected(p, "budget_reached")
@@ -1519,14 +1540,14 @@ class Host(unittest.TestCase):
 
     def test_a_month_that_is_used_up_refuses_though_the_day_is_free(self):
         bu.add(self.usage, "ollama", "deepseek-v4.1-flash:cloud", 90, 1000, 1, day="2026-11-01")
-        p = self.run_cmd("--limits", "0:0:500:9000000:100:9000000:", env={"CFGMS_BESIDE_TODAY": "2026-11-27"})
+        p = self.run_cmd("--limits", "0:0:500:9000000:100:9000000:", env={"WRAP_TODAY": "2026-11-27"})
         self.assertEqual(p.returncode, 3)       # a limit with a seventh field is not readable
-        p = self.run_cmd("--limits", "0:0:500:9000000:90:9000000", env={"CFGMS_BESIDE_TODAY": "2026-11-27"})
+        p = self.run_cmd("--limits", "0:0:500:9000000:90:9000000", env={"WRAP_TODAY": "2026-11-27"})
         self.refused_with_nothing_collected(p, "budget_reached")
         self.assertIn("month_requests=90/90", p.stdout)
 
     def test_a_sum_or_a_limit_that_cannot_be_read_is_no_run(self):
-        env = {"CFGMS_BESIDE_TODAY": "2026-11-27"}
+        env = {"WRAP_TODAY": "2026-11-27"}
         for lim in ("unknown", "1:2:3", "x"):
             p = self.run_cmd("--limits", lim, env=env)
             self.assertEqual(p.returncode, 3, lim)
@@ -1586,7 +1607,7 @@ class Host(unittest.TestCase):
 
     def test_the_sweep_command_keeps_a_dead_run_whose_use_cannot_be_read_and_drops_its_key_copy(self):
         w = self.dead_run("{x")
-        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "--sweep"],
+        p = subprocess.run([sys.executable, "-I", WRAPPER, "--sweep"],
                            env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertTrue(os.path.exists(os.path.join(w, "out", "usage.json")))
@@ -1595,7 +1616,7 @@ class Host(unittest.TestCase):
 
     def test_the_sweep_command_settles_a_dead_run_and_removes_its_folder(self):
         w = self.dead_run({"turns": 9, "tokens_prompt": 90})
-        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "--sweep"],
+        p = subprocess.run([sys.executable, "-I", WRAPPER, "--sweep"],
                            env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertFalse(os.path.exists(w))
@@ -1604,7 +1625,7 @@ class Host(unittest.TestCase):
     def test_a_second_start_sees_the_reservation_of_a_run_that_has_started(self):
         # run A holds its container (the fake hangs); its reservation is the whole run limit of 40
         self.scenario("hang")
-        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
+        argv = [sys.executable, "-I", WRAPPER, "123", "--role", "acceptance-review",
                 "--provider", "ollama", "--model", "deepseek-v4.1-flash:cloud", "--role-prompt", os.path.join(self.tmp, "role.md"),
                 "--limits", "40:2000000:60:9000000:0:0"]
         a = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -1635,12 +1656,95 @@ class Host(unittest.TestCase):
                 a.kill()
         self.assertEqual(os.listdir(os.path.join(self.usage, ".runs")), [])
 
-    def test_the_date_variable_is_refused_in_a_real_run(self):
-        for env in ({"CFGMS_BESIDE_TESTING": "0", "CFGMS_BESIDE_TODAY": "2026-11-27"},
-                    {"CFGMS_BESIDE_TODAY": "2999-01-01"}, {"CFGMS_BESIDE_TODAY": "x"}):
-            p = self.run_cmd(env=env)
-            self.refused_with_nothing_collected(p, "budget_unknown")
-            os.unlink(os.path.join(self.fx, "gh.log"))
+    def test_a_variable_cannot_raise_the_limits_or_the_slots_or_name_another_config(self):
+        routing = os.path.join(self.tmp, "r.yaml")
+        open(routing, "w").write('segments:\n  acceptance-review: { model: sonnet, beside: "ollama/deepseek-v4.1-flash:cloud", '
+                                 'beside_budget_run: "ollama/deepseek-v4.1-flash:cloud=200:9000000" }\n')
+        p = self.run_cmd(env={"CFGMS_BESIDE_ROUTING": routing, "CFGMS_BESIDE_SLOTS": "99"})
+        self.assertEqual(p.returncode, 0, p.stderr)
+        run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
+        self.assertIn("CFGMS_VERDICT_BUDGET_REQUESTS=70", run)       # the default, not the file of the variable
+        self.assertEqual(br.SLOTS, 3)
+
+    def test_the_slots_can_be_lowered_by_a_variable_never_raised(self):
+        keep = os.environ.get("CFGMS_BESIDE_SLOTS")
+        try:
+            for value, want in (("99", 3), ("2", 2), ("1", 1), ("0", 1), ("-4", 1), ("x", 3), ("", 3)):
+                os.environ["CFGMS_BESIDE_SLOTS"] = value
+                self.assertEqual(br.slot_count(), want, value)
+            os.environ.pop("CFGMS_BESIDE_SLOTS")
+            self.assertEqual(br.slot_count(), 3)
+        finally:
+            if keep is None:
+                os.environ.pop("CFGMS_BESIDE_SLOTS", None)
+            else:
+                os.environ["CFGMS_BESIDE_SLOTS"] = keep
+
+    def test_a_limit_above_its_ceiling_in_the_config_or_on_the_command_line_is_no_run(self):
+        p = self.run_cmd("--limits", "201:0:0:0:0:0")
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("BESIDE_REFUSED:123:budget_unknown", p.stdout)
+        routing = os.path.join(self.tmp, "r.yaml")
+        open(routing, "w").write('segments:\n  acceptance-review: { model: sonnet, beside: "ollama/deepseek-v4.1-flash:cloud", '
+                                 'beside_budget: "ollama/deepseek-v4.1-flash:cloud=1001:1000" }\n')
+        p = self.run_cmd(env={"WRAP_ROUTING": routing})
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("BESIDE_REFUSED:123:budget_unknown", p.stdout)
+
+    def test_the_first_run_of_a_month_that_used_nothing_still_writes_its_sums(self):
+        self.scenario("none")                                   # no answer, no usage file: NO_VERDICT, use 0
+        p = self.run_cmd()
+        self.assertEqual(p.returncode, 0, p.stderr)
+        _, rec = self.load_record(p.stdout)
+        self.assertEqual((rec["verdict"], rec["use"]["requests"]), ("NO_VERDICT", 0))
+        day, month = bu.read(self.usage, "ollama", "deepseek-v4.1-flash:cloud")
+        self.assertEqual((day["runs"], month["runs"], month["requests"]), (1, 1, 0))
+        self.assertTrue(os.path.exists(os.path.join(self.usage, ".provider", "ollama", "month-" + bu.clock_day()[:7] + ".json")))
+        self.scenario("good")
+        p = self.run_cmd()                                      # the next start of the month is not refused
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertIn("BESIDE_VERDICT", p.stdout)
+
+    def dead_run_with_container(self, usage):
+        w = self.dead_run(usage)
+        open(os.path.join(w, ".container"), "w").write("cfg-beside-9-bbbbbbbb-000001")
+        open(os.path.join(self.fx, "ps-names"), "w").write("cfg-beside-9-bbbbbbbb-000001\n")
+        open(os.path.join(self.fx, "rm-drops"), "w").close()
+        return w
+
+    def test_a_killed_runs_container_goes_first_then_its_use_is_counted_then_the_reservation_goes(self):
+        w = self.dead_run_with_container({"turns": 33, "tokens_prompt": 4000})
+        p = self.run_cmd()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        calls = self.podman_calls()
+        self.assertIn(["rm", "-f", "cfg-beside-9-bbbbbbbb-000001"], calls)
+        self.assertLess(calls.index(["rm", "-f", "cfg-beside-9-bbbbbbbb-000001"]), [i for i, c in enumerate(calls) if c[:1] == ["run"]][0])
+        self.assertFalse(os.path.exists(os.path.join(self.usage, ".runs", "old.json")))
+        self.assertEqual(bu.read(self.usage, "ollama", "deepseek-v4.1-flash:cloud")[0]["requests"], 33 + 4)
+
+    def test_a_reservation_stays_while_the_container_of_a_dead_run_may_still_live(self):
+        w = self.dead_run_with_container({"turns": 33, "tokens_prompt": 4000})
+        open(os.path.join(self.fx, "rm-keeps"), "w").close()      # the container does not go
+        p = self.run_cmd()
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("BESIDE_REFUSED:123:budget_unknown", p.stdout)
+        self.assertTrue(os.path.exists(os.path.join(self.usage, ".runs", "old.json")))
+        self.assertFalse(os.path.exists(os.path.join(w, "provider-key")))
+        self.assertEqual(bu.read(self.usage, "ollama", "deepseek-v4.1-flash:cloud")[0]["requests"], 0)   # not counted yet
+        # its whole reservation still counts against a new start
+        self.assertEqual(bu.inflight(self.usage, "ollama"), (70, 3000000))
+        os.unlink(os.path.join(self.fx, "rm-keeps"))
+        p = self.run_cmd()
+        self.assertEqual(p.returncode, 0, p.stdout)
+        self.assertEqual(bu.read(self.usage, "ollama", "deepseek-v4.1-flash:cloud")[0]["requests"], 33 + 4)
+
+    def test_when_podman_cannot_be_asked_a_dead_runs_reservation_stays_and_no_run_starts(self):
+        self.dead_run_with_container({"turns": 33, "tokens_prompt": 4000})
+        open(os.path.join(self.fx, "ps-fail"), "w").close()
+        p = self.run_cmd()
+        self.assertEqual(p.returncode, 3, p.stdout)
+        self.assertIn("BESIDE_REFUSED:123:budget_unknown", p.stdout)
+        self.assertTrue(os.path.exists(os.path.join(self.usage, ".runs", "old.json")))
 
     def test_the_sums_do_not_move_with_the_state_folder(self):
         other = os.path.join(self.tmp, "state", "other")
@@ -1666,7 +1770,7 @@ class Host(unittest.TestCase):
         routing = os.path.join(self.tmp, "r.yaml")
         open(routing, "w").write('segments:\n  acceptance-review: { model: sonnet, beside: "ollama/deepseek-v4.1-flash:cloud", '
                                  'beside_budget_run: "ollama/deepseek-v4.1-flash:cloud=20:50000" }\n')
-        env = {"CFGMS_BESIDE_ROUTING": routing}
+        env = {"WRAP_ROUTING": routing}
         self.assertEqual(self.run_cmd(env=env).returncode, 0)                    # no manual limits: the config alone
         run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
         self.assertIn("CFGMS_VERDICT_BUDGET_REQUESTS=20", run)
@@ -1751,7 +1855,7 @@ class Host(unittest.TestCase):
         self.assertIn("budget_unknown", p.stdout)
 
     def test_the_run_limit_caps_the_container_and_the_prompt_of_the_day_is_taken_off(self):
-        env = {"CFGMS_BESIDE_TODAY": "2026-11-27"}
+        env = {"WRAP_TODAY": "2026-11-27"}
         bu.add(self.usage, "ollama", "deepseek-v4.1-flash:cloud", 10, 5000, 1, day="2026-11-27")
         p = self.run_cmd("--limits", "0:0:50:100000:0:0", env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -1778,7 +1882,7 @@ class Host(unittest.TestCase):
         open(routing, "w").write('segments:\n  acceptance-review: { model: sonnet, beside: "ollama/deepseek-v4.1-flash:cloud", '
                                  'beside_budget: "ollama/deepseek-v4.1-flash:cloud=60:1500000" }\n')
         bu.add(self.usage, "ollama", "deepseek-v4.1-flash:cloud", 10, 5000, 1)
-        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "--budget", "--routing", routing],
+        p = subprocess.run([sys.executable, "-I", WRAPPER, "--budget", "--routing", routing],
                            env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("ollama/deepseek-v4.1-flash:cloud: per run 70 requests", p.stdout)
@@ -1790,8 +1894,8 @@ class Host(unittest.TestCase):
     def test_a_killed_run_leaves_its_count_in_the_sums(self):
         # the run is ended by a signal: the use it had written is added in the cleanup
         self.scenario("hang")
-        env = {"CFGMS_BESIDE_TODAY": "2026-11-27"}
-        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
+        env = {"WRAP_TODAY": "2026-11-27"}
+        argv = [sys.executable, "-I", WRAPPER, "123", "--role", "acceptance-review",
                 "--provider", "ollama", "--model", "deepseek-v4.1-flash:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")]
         proc = subprocess.Popen(argv, env={**self.env, **env}, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
         try:
@@ -1818,7 +1922,7 @@ class Host(unittest.TestCase):
         self.assertEqual((day["requests"], day["prompt_tokens"]), (17, 2500))
 
     def test_a_run_with_no_verdict_still_counts_what_it_used(self):
-        env = {"CFGMS_BESIDE_TODAY": "2026-11-27"}
+        env = {"WRAP_TODAY": "2026-11-27"}
         self.scenario("serious")     # no verdict, but the container wrote its use
         p = self.run_cmd(env=env)
         self.assertEqual(p.returncode, 0, p.stderr)
@@ -1849,7 +1953,7 @@ class Host(unittest.TestCase):
     def test_sigterm_removes_the_container_and_the_key_copy(self):
         import signal
         self.scenario("hang")
-        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
+        argv = [sys.executable, "-I", WRAPPER, "123", "--role", "acceptance-review",
                 "--provider", "ollama", "--model", "m:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")]
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             for f in ("podman.log",):
@@ -2052,7 +2156,7 @@ class Host(unittest.TestCase):
             json.dump({"pid": dead.pid, "start": "1"}, fh)
         with open(os.path.join(self.state, ".work", "old", ".container"), "w") as fh:
             fh.write("cfg-beside-9-bbbbbbbb-000001")
-        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "--sweep"],
+        p = subprocess.run([sys.executable, "-I", WRAPPER, "--sweep"],
                            env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertFalse(os.path.exists(os.path.join(self.state, ".work", "old")))
@@ -2197,10 +2301,10 @@ class Host(unittest.TestCase):
     # -- usage
     def test_bad_usage(self):
         for argv in (["abc"], ["0"], ["12", "--head", "short"]):
-            p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py")] + argv + [
+            p = subprocess.run([sys.executable, "-I", WRAPPER] + argv + [
                 "--role", "acceptance-review", "--provider", "ollama", "--model", "m"], env=self.env, capture_output=True, text=True)
             self.assertEqual(p.returncode, 2, argv)
-        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "12", "--role", "acceptance-review",
+        p = subprocess.run([sys.executable, "-I", WRAPPER, "12", "--role", "acceptance-review",
                             "--provider", "claude", "--model", "m"], env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
 

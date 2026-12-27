@@ -24,7 +24,7 @@ start together cannot spend past a limit: `reserve` computes the room again unde
 The limits are the routing keys `beside_budget_run`, `beside_budget` (day) and `beside_budget_month`
 (`provider/model=requests:prompt_tokens`), the lower of them and the limits of a manual start. It FAILS
 CLOSED: a sum, a run file, a usage file or a limit that is there and cannot be read, a sums file that is
-gone while the month has records of runs, a date variable that is not allowed: `budget_unknown` and no run.
+gone while the month has records of runs, a limit above its ceiling: `budget_unknown` and no run.
 A provider may add its own check (`PROVIDER_CHECKS`): may I start, and why not.
 """
 import contextlib
@@ -41,6 +41,8 @@ import sys
 # One review: at most 70 requests and 3 million prompt tokens
 DEFAULTS = {"run": (70, 3_000_000), "day": (200, 8_000_000), "month": (2000, 60_000_000)}
 PERIODS = ("run", "day", "month")
+# Hard ceilings in the code: a limit above one is refused (budget_unknown), whatever the config or a variable says.
+CEILING = {"run": (200, 10_000_000), "day": (1000, 30_000_000), "month": (10000, 300_000_000)}
 KEYS = ("runs", "requests", "prompt_tokens", "completion_tokens")
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 SPEC_RE = re.compile(r"[0-9]{1,9}(:[0-9]{1,12}){5}")
@@ -56,14 +58,8 @@ class Unknown(Exception):
     """A sum, a run file, a usage file or a limit that cannot be read: budget_unknown."""
 
 
-def testing():
-    return os.environ.get("CFGMS_BESIDE_TESTING") == "1"
-
-
 def usage_root():
-    """The one place of the sums. Only a test may move it (CFGMS_BESIDE_USAGE_DIR with CFGMS_BESIDE_TESTING=1)."""
-    if testing() and os.environ.get("CFGMS_BESIDE_USAGE_DIR"):
-        return os.environ["CFGMS_BESIDE_USAGE_DIR"]
+    """The one place of the sums: no variable and no flag moves it. (A test patches this function.)"""
     try:
         home = pwd.getpwuid(os.getuid()).pw_dir
     except KeyError:
@@ -76,15 +72,8 @@ def clock_day():
 
 
 def today():
-    """The UTC day. CFGMS_BESIDE_TODAY is for tests: with no test mark, or when it is not a date or is
-    later than the clock, it is refused (Unknown), never used."""
-    env = os.environ.get("CFGMS_BESIDE_TODAY")
-    real = clock_day()
-    if env is None:
-        return real
-    if not testing() or not DAY_RE.fullmatch(env) or env > real:
-        raise Unknown("today")
-    return env
+    """The UTC day, from the clock. No variable changes it. (A test patches this function.)"""
+    return clock_day()
 
 
 def process_start(pid):
@@ -113,6 +102,8 @@ def parse_spec(spec):
     for i, p in enumerate(PERIODS):
         r, t = n[2 * i], n[2 * i + 1]
         out[p] = (r if r > 0 else DEFAULTS[p][0], t if t > 0 else DEFAULTS[p][1])
+        if out[p][0] > CEILING[p][0] or out[p][1] > CEILING[p][1]:
+            raise Unknown("limits_above_ceiling")
     return out
 
 
@@ -227,7 +218,9 @@ def inflight(root, provider, model=None, live=is_live):
         if info["provider"] != provider or (model is not None and info["model"] != model):
             continue
         t, p = work_usage(info["work"])
-        if live(info) and info.get("reserved"):
+        if info.get("reserved"):
+            # the reservation stays until the run is settled: a run whose process is gone may still have
+            # its container (the sweep settles it only after the container is gone)
             t, p = max(t, info["reserved"][0]), max(p, info["reserved"][1])
         req += t
         tok += p
@@ -305,8 +298,9 @@ def add(root, provider, model, requests, prompt_tokens, completion_tokens, day=N
 
 
 def finish(root, run_id, provider, model, use, day=None):
-    """The end of a run: its use (requests, prompt tokens, completion tokens; None: nothing) is added and its run
-    file removed, in one step under the lock. Returns the model's (day, month) sums, or None."""
+    """The end of a run: its use (requests, prompt tokens, completion tokens; zeros are written too; None: nothing
+    is counted, the run never had a record) is added and its run file removed, in one step under the lock.
+    Returns the model's (day, month) sums, or None. A month with a record of a run always has a sums file."""
     day = day or today()
     path = os.path.join(root, ".runs", run_id + ".json")
     with locked(root):
@@ -342,14 +336,15 @@ def reserve(root, provider, model, limits, run_id, work, day=None, records_base=
         return left
 
 
-def settle_dead(root, day=None, live=is_live):
-    """Runs that were killed: add the use their container had written and remove their run files. Raises
-    Unknown when a file cannot be read; the files of the others are settled first."""
+def settle_dead(root, day=None, live=is_live, gone=None):
+    """Runs whose process is gone: add the use their container had written and remove their run files, but only
+    for a run whose container is gone (`gone(info)` true; None: all are gone). The reservation of a run whose
+    container may still live stays. Raises Unknown when a file cannot be read; the others are settled first."""
     day = day or today()
     bad = None
     with locked(root):
         for path, info in run_files(root):
-            if live(info):
+            if live(info) or (gone is not None and not gone(info)):
                 continue
             try:
                 t, p = work_usage(info["work"])

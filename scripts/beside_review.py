@@ -380,11 +380,19 @@ def beside_containers(base, all_states=False):
     return [x for x in p.stdout.decode("utf-8", "replace").split() if x.startswith("cfg-beside-")]
 
 
+def slot_count():
+    """The slots: a variable may lower them (to 1 at least), never raise them."""
+    try:
+        return min(SLOTS, max(1, int(os.environ.get("CFGMS_BESIDE_SLOTS", str(SLOTS)))))
+    except ValueError:
+        return SLOTS
+
+
 def acquire_slot(base, provider):
     """One of N slots (a lock file each, held until this process ends). A slot
     also stays taken while a labelled container of an earlier run still lives
     (a run that was killed): the running count is checked after the lock."""
-    n = int(os.environ.get("CFGMS_BESIDE_SLOTS", str(SLOTS)))
+    n = slot_count()
     wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
     slots = os.path.join(base, ".slots")
     private_dir(slots)
@@ -510,25 +518,21 @@ def strip_work(path):
 
 
 def sweep_work(base):
-    """At each start: remove the work folders (with the key copy) of runs whose
-    process is gone, and the containers of this command that no live run owns."""
+    """At each start: remove the containers and the work folders (with the key copy) of runs whose process is
+    gone, then settle their use. The order matters for the money: the container first (it can no longer spend),
+    then its last use is counted, then the reservation is released. A reservation stays while its container may
+    still live, and when podman cannot be asked. Returns True when every dead run is settled."""
     root = os.path.join(base, ".work")
     live = set()
     # List the containers FIRST, then read the folders. A run that starts in
     # between has its folder (with .container written before its start) but is
     # not in the list, so it is never removed; the other order could remove it.
     listed = beside_containers(base, all_states=True)
-    # the use of the runs that were killed goes into the sums first; when it cannot be read, the
-    # folders stay (without the key copy) and the next start says budget_unknown
-    try:
-        bu.settle_dead(bu.usage_root())
-        settled = True
-    except bu.Unknown:
-        settled = False
     try:
         entries = sorted(os.listdir(root))
     except OSError:
         entries = []
+    dead = []
     for e in entries:
         path = os.path.join(root, e)
         if not os.path.isdir(path) or os.path.islink(path):
@@ -545,13 +549,32 @@ def sweep_work(base):
             continue
         if name:
             remove_container(name)
+        dead.append(path)
+    for name in listed or []:
+        if name not in live:
+            remove_container(name)
+    still = beside_containers(base, all_states=True)  # who is left after the removals; None: cannot be told
+
+    def gone(info):
+        try:
+            with open(os.path.join(info["work"], ".container")) as fh:
+                name = fh.read().strip()
+        except OSError:
+            return True  # no container was ever started
+        return not name or (still is not None and name not in still)
+    # the use of the runs that were killed goes into the sums, when their container is gone; when a use cannot be
+    # read, or a container may still live, the run file (its reservation) stays and so does the folder, without the key copy
+    try:
+        bu.settle_dead(bu.usage_root(), gone=gone)
+        settled = not [1 for _, info in bu.run_files(bu.usage_root()) if not bu.is_live(info)]
+    except bu.Unknown:
+        settled = False
+    for path in dead:
         if settled:
             shutil.rmtree(path, ignore_errors=True)
         else:
             strip_work(path)
-    for name in listed or []:
-        if name not in live:
-            remove_container(name)
+    return settled
 
 
 # --------------------------------------------------------------------------
@@ -765,6 +788,13 @@ def write_record(base, pr, head, record):
     return path
 
 
+ROUTING = None  # a test sets it; no variable does (a config from the environment could raise the limits)
+
+
+def default_routing():
+    return ROUTING or os.path.realpath(os.path.join(HERE, "..", "..", "model-routing.yaml"))
+
+
 def default_role_prompt(role):
     root = os.environ.get("CFGMS_BESIDE_ROLE_PROMPT_DIR")
     if not root:
@@ -779,7 +809,7 @@ def main(argv):
         return 0
     if argv[:1] == ["--budget"]:
         # the use and the limits of every provider except claude, no run
-        routing = argv[2] if len(argv) == 3 and argv[1] == "--routing" else os.environ.get("CFGMS_BESIDE_ROUTING", "")
+        routing = argv[2] if len(argv) == 3 and argv[1] == "--routing" else default_routing()
         try:
             lines = bu.report(bu.usage_root(), routing, state_dir())
         except bu.Unknown:
@@ -816,11 +846,12 @@ def main(argv):
     out = None
     checked = None
     usage = None
+    finish_failed = False
     ran = None  # the use of this run, read before the work folder is removed
     counted = None  # (day sums, month sums) once the use of this run is added
     run_id = None
     # the configured limits, and the lower of them and the limits of a manual start when both exist
-    routing = os.environ.get("CFGMS_BESIDE_ROUTING") or os.path.join(tooling, "..", "model-routing.yaml")
+    routing = default_routing()
     try:
         uroot = bu.usage_root()
         limits = bu.parse_spec(bc.budget_spec(routing, a.role, a.provider, a.model))
@@ -844,8 +875,11 @@ def main(argv):
             raise NoVerdict("head_unknown")
         # the use of the day and the month: a run does not start when a period is used up, and a
         # sum or a limit that cannot be read is no run either
+        private_dir(base)
+        private_dir(os.path.join(base, ".work"))
         try:
-            bu.settle_dead(uroot)
+            if not sweep_work(base):   # containers of dead runs first, then their use, then their reservation
+                raise bu.Unknown("unsettled")
             BUDGET[:] = bu.room(uroot, a.provider, a.model, limits, records_base=base)
             day, month = bu.read(uroot, a.provider, a.model)
         except bu.Unknown:
@@ -859,9 +893,6 @@ def main(argv):
             print(f"BESIDE_REFUSED:{pr}:provider_not_ready:{why}")
             return 3
         checked = head_is_of_pr(pr, head, api_head)
-        private_dir(base)
-        private_dir(os.path.join(base, ".work"))
-        sweep_work(base)
         run_id = bu.new_run_id(pr, head)
         work = os.path.join(base, ".work", run_id)
         os.makedirs(work, mode=0o700)
@@ -925,13 +956,20 @@ def main(argv):
                                     (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else None)
             except bu.Unknown:
                 counted = None  # the run file stays: the next start settles it from the kept folder
+                finish_failed = True
                 keep = True
         if work and os.path.isdir(work):
             if keep:
                 strip_work(work)
             else:
                 shutil.rmtree(work, ignore_errors=True)
-    # 6. the record, and the use of the run (already added to the day and the month)
+    # 6. the record, and the use of the run (already added to the day and the month). A record with `use` always
+    # has its sums: a run that used nothing is written as zeros.
+    if counted is None and not finish_failed:
+        try:
+            counted = bu.finish(uroot, run_id or "none", a.provider, a.model, (0, 0, 0))
+        except bu.Unknown:
+            finish_failed = True
     run_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else (0, 0, 0)
     try:
         day, month = counted if counted is not None else bu.read(uroot, a.provider, a.model)
