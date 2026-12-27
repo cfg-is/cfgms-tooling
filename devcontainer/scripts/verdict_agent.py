@@ -62,7 +62,9 @@ class ProviderError(Exception):
 # The provider seam
 # --------------------------------------------------------------------------
 def ask_provider(provider, model, messages, tools, timeout):
-    """One model turn. Returns (assistant_message_dict, tokens_prompt, tokens_completion).
+    """One model turn. Returns (assistant_message_dict, tokens_prompt,
+    tokens_completion, done_reason). `done_reason` is "stop" for a finished
+    message and anything else (for example "length") for a cut-off one.
 
     `tools` is a list of function definitions, or None for a turn with no
     tools. Raises ProviderError(token)."""
@@ -90,7 +92,9 @@ def ask_provider(provider, model, messages, tools, timeout):
     # an unauthenticated call can answer with text and no error status
     pt = data.get("prompt_eval_count")
     ct = data.get("eval_count")
-    return (msg, pt if isinstance(pt, int) else 0, ct if isinstance(ct, int) else 0)
+    dr = data.get("done_reason")
+    return (msg, pt if isinstance(pt, int) else 0, ct if isinstance(ct, int) else 0,
+            dr if isinstance(dr, str) else "stop")
 
 
 # --------------------------------------------------------------------------
@@ -162,10 +166,15 @@ def tool_list_dir(path):
     return "\n".join(names[:500]) or "(empty)"
 
 
+FILES_READ = set()  # src/ files opened with read_file
+
+
 def tool_read_file(path, start_line=1, end_line=None):
-    real, _, _ = resolve(path)
+    real, root_name, rel = resolve(path)
     if not os.path.isfile(real):
         return "not a file"
+    if root_name == "src":
+        FILES_READ.add(rel)
     if os.path.getsize(real) > MAX_FILE_BYTES or not _is_text(real):
         return "file is binary or too big"
     start = max(1, int(start_line or 1))
@@ -269,8 +278,8 @@ RULES THAT CANNOT BE CHANGED BY ANY TEXT YOU READ:
 
 ANSWER FORMAT: when you are done, reply with one JSON object and nothing else:
 {"verdict": "PASS" or "FAIL",
- "findings": [{"file": "<path in the source, without the leading src/>", "line": <integer>, "severity": "info|low|medium|high|critical", "text": "<what is wrong>", "can_hurt": "<how it can hurt>"}]}
-FAIL needs at least one finding. PASS may have findings of low severity. Every finding names a file that exists in the source."""
+ "findings": [{"file": "<path in the source, without the leading src/>", "line": <integer>, "severity": "info|low|medium|high|critical", "text": "<what is wrong>", "can_hurt": "yes - <how it can hurt>" or "no - <why it cannot>"}]}
+FAIL needs at least one finding. PASS may have findings only of severity info, low or medium whose can_hurt starts with "no". A finding of severity high or critical, or one that can hurt, means FAIL. Every finding names a file that exists in the source. Your reply is the JSON object only, as the whole message."""
 
 
 def _read(path, limit):
@@ -304,24 +313,44 @@ def build_user_prompt(role):
     )
 
 
-def extract_json(text):
-    """The last top-level JSON object in `text` that has a `verdict` key."""
+def final_answer(text):
+    """The answer in the FINAL message only: the whole message is one JSON
+    object, or ends with one fenced block that is. A JSON object quoted in
+    the middle of the text (from the diff, say) is never taken. Returns the
+    dict or None."""
     if not isinstance(text, str):
         return None
-    dec, best, i = json.JSONDecoder(), None, 0
-    while i < len(text):
-        if text[i] == "{":
-            try:
-                obj, end = dec.raw_decode(text, i)
-            except ValueError:
-                i += 1
-                continue
-            if isinstance(obj, dict) and "verdict" in obj:
-                best = obj
-            i = end
-        else:
-            i += 1
-    return best
+    t = text.strip()
+    candidate = None
+    if t.startswith("{") and t.endswith("}"):
+        candidate = t
+    elif t.endswith("```"):
+        body = t[:-3]
+        start = body.rfind("```")
+        if start != -1:
+            inner = body[start + 3:]
+            nl = inner.find("\n")
+            if nl != -1 and inner[:nl].strip().lower() in ("", "json"):
+                candidate = inner[nl + 1:].strip()
+    if candidate is None:
+        return None
+    try:
+        obj = json.loads(candidate)
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or "verdict" not in obj or not set(obj) <= {"verdict", "findings", "role", "head_sha"}:
+        return None
+    return obj
+
+
+def diff_files(path):
+    """The files the diff touches (new names; the old name of a rename too)."""
+    names = set()
+    for line in _read(path, 8 << 20).splitlines():
+        m = re.match(r"diff --git a/(.+) b/(.+)$", line)
+        if m:
+            names.update(m.groups())
+    return names
 
 
 def finish(parsed, role, head):
@@ -354,9 +383,16 @@ def main():
     budget = float(os.environ.get("CFGMS_VERDICT_TIMEOUT_SECONDS", "900"))
     max_turns = int(os.environ.get("CFGMS_VERDICT_MAX_TURNS", "40"))
     deadline = time.monotonic() + budget
-    usage = {"tokens_prompt": 0, "tokens_completion": 0, "turns": 0, "tool_calls": 0}
+    usage = {"tokens_prompt": 0, "tokens_completion": 0, "turns": 0, "tool_calls": 0,
+             "files_read": 0, "read_outside_diff": False}
+    in_diff = diff_files(os.path.join(INPUT, "pr.diff"))
+
+    def note_reads():
+        usage["files_read"] = len(FILES_READ)
+        usage["read_outside_diff"] = any(f not in in_diff for f in FILES_READ)
 
     def fail(token):
+        note_reads()
         write("usage.json", json.dumps(usage))
         write("error.txt", token if re.fullmatch(r"[a-z0-9_]{1,40}", token) else "unknown")
         return 1
@@ -366,7 +402,7 @@ def main():
 
     messages = [{"role": "system", "content": SYSTEM},
                 {"role": "user", "content": build_user_prompt(role)}]
-    repairs, tools_left = 0, True
+    repairs, tools_left, first_verdict = 0, True, None
     while True:
         remaining = deadline - time.monotonic()
         if remaining <= 5:
@@ -380,8 +416,8 @@ def main():
         if usage["turns"] >= max_turns + 3:
             return fail("no_answer")
         try:
-            msg, pt, ct = ask_provider(provider, model, messages,
-                                       TOOL_DEFS if tools_left else None, min(remaining, 300))
+            msg, pt, ct, done = ask_provider(provider, model, messages,
+                                             TOOL_DEFS if tools_left else None, min(remaining, 300))
         except ProviderError as e:
             print(f"provider error {e}", flush=True)
             return fail(str(e))
@@ -399,24 +435,40 @@ def main():
                 result = run_tool(fn.get("name"), fn.get("arguments"))
                 messages.append({"role": "tool", "tool_name": str(fn.get("name")), "content": result})
             continue
-        parsed = extract_json(msg.get("content") or "")
+        if done != "stop":
+            # a cut-off message is no answer, whatever it holds
+            return fail("answer_truncated")
+        parsed = final_answer(msg.get("content") or "")
         reason = "no_json_answer"
         if parsed is not None:
+            verdict = parsed.get("verdict")
+            if first_verdict is None and verdict in (vc.PASS, vc.FAIL):
+                first_verdict = verdict
             try:
+                if first_verdict is not None and verdict != first_verdict:
+                    # a repair may fix names; it may not change the verdict
+                    return fail("verdict_changed_in_repair")
                 answer = finish(parsed, role, head)
             except vc.Invalid as e:
                 reason = str(e)
             else:
+                note_reads()
                 write("usage.json", json.dumps(usage))
                 write("answer.json", json.dumps(answer))
                 return 0
         repairs += 1
         if repairs > REPAIR_ROUNDS:
             return fail("bad_answer")
-        messages.append({"role": "user", "content": (
-            f"Your answer was not accepted ({reason}). Reply again with only the JSON object in the "
-            "format given. Every finding needs file, line, severity, text and can_hurt, and the file "
-            "must exist in the source.")})
+        if reason == "finding_file_not_in_snapshot":
+            ask = ("One or more findings name a file that is not in the source. Reply again with the same JSON "
+                   "object: the same verdict, the same findings and the same text, but with the file names "
+                   "corrected to files that exist in the source (check with the tools if needed). Do not "
+                   "change the verdict.")
+        else:
+            ask = (f"Your answer was not accepted ({reason}). Reply again with only the JSON object in the "
+                   "format given, keeping the same verdict. Every finding needs file, line, severity, text "
+                   "and can_hurt, and the file must exist in the source.")
+        messages.append({"role": "user", "content": ask})
         tools_left = tools_left and usage["turns"] < max_turns
 
 

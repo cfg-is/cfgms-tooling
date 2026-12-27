@@ -51,6 +51,11 @@ grep -qE '^[[:space:]]*(server|address)=' "$BASE" && bad "the shipped base file 
 # unknown provider and a credential in the environment refuse to start
 out=$(CFGMS_VERDICT_PROVIDER=nope bash "$ENTRY" 2>&1); rc=$?
 [[ "$rc" -ne 0 && "$out" == *"unknown CFGMS_VERDICT_PROVIDER"* ]] && ok "an unknown provider refuses to start" || bad "an unknown provider refuses to start"
+if [[ "$(id -u)" -ne 0 ]]; then
+  # not root and not the second run after the drop: no firewall was set up, so it must not start
+  out=$(CFGMS_VERDICT_PROVIDER=ollama bash "$ENTRY" 2>&1); rc=$?
+  [[ "$rc" -ne 0 && "$out" == *"not started as root"* ]] && ok "a start as another user refuses (no firewall)" || bad "a start as another user refuses (no firewall) ($out)"
+fi
 if [[ "$(id -u)" -eq 0 ]]; then
   out=$(CFGMS_VERDICT_PROVIDER=ollama GH_TOKEN=x bash "$ENTRY" 2>&1); rc=$?
   [[ "$rc" -ne 0 && "$out" == *"credential is in the environment"* ]] && ok "a GitHub token in the environment refuses to start" || bad "a GitHub token in the environment refuses to start"

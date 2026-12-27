@@ -148,9 +148,10 @@ class Contract(unittest.TestCase):
         self.assertEqual(self.reason(answer(findings=[finding(can_hurt=3)])), "finding_can_hurt")
 
     def test_usage(self):
-        ok = {"tokens_prompt": 1, "tokens_completion": 2, "turns": 3, "tool_calls": 4}
+        ok = {"tokens_prompt": 1, "tokens_completion": 2, "turns": 3, "tool_calls": 4,
+              "files_read": 5, "read_outside_diff": True}
         self.assertEqual(vc.check_usage(json.dumps(ok).encode()), ok)
-        for bad in ({**ok, "turns": -1}, {**ok, "x": 1}, {"tokens_prompt": 1}):
+        for bad in ({**ok, "turns": -1}, {**ok, "x": 1}, {"tokens_prompt": 1}, {**ok, "read_outside_diff": 1}):
             with self.assertRaises(vc.Invalid):
                 vc.check_usage(json.dumps(bad).encode())
 
@@ -162,11 +163,20 @@ class Contract(unittest.TestCase):
         self.assertEqual(rec["reason"], "timeout")
 
     def test_record_carries_provider_model_seconds_tokens(self):
-        usage = {"tokens_prompt": 10, "tokens_completion": 5, "turns": 2, "tool_calls": 1}
+        usage = {"tokens_prompt": 10, "tokens_completion": 5, "turns": 2, "tool_calls": 1,
+                 "files_read": 4, "read_outside_diff": False}
         rec = vc.build_record(pr=1, role="acceptance-review", head_sha=HEAD, provider="ollama", model="m",
                               seconds=2.34, answer=answer(), usage=usage)
         self.assertEqual((rec["provider"], rec["model"], rec["seconds"]), ("ollama", "m", 2.3))
         self.assertEqual(rec["tokens"], {"prompt": 10, "completion": 5, "total": 15})
+        self.assertEqual((rec["files_read"], rec["read_outside_diff"]), (4, False))
+
+    def test_a_pass_with_a_serious_finding_is_no_verdict(self):
+        for f in (finding(severity="high"), finding(severity="critical"), finding(severity="low", can_hurt="Yes - it can"),
+                  finding(severity="low", can_hurt="  yes, a bad input gets in")):
+            self.assertEqual(self.reason(answer(verdict="PASS", findings=[f])), "pass_with_serious_finding", f)
+        # a low finding that cannot hurt may go with a PASS
+        self.assertEqual(self.check(answer(verdict="PASS", findings=[finding(severity="low", can_hurt="no - only a comment")]))["verdict"], "PASS")
 
 
 # --------------------------------------------------------------------------
@@ -323,8 +333,9 @@ def tool_call(name, **args):
     return {"message": {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": name, "arguments": args}}]}}
 
 
-def say(obj):
-    return {"message": {"role": "assistant", "content": obj if isinstance(obj, str) else json.dumps(obj)}}
+def say(obj, done="stop"):
+    return {"message": {"role": "assistant", "content": obj if isinstance(obj, str) else json.dumps(obj)},
+            "done_reason": done}
 
 
 class Loop(unittest.TestCase):
@@ -377,13 +388,65 @@ class Loop(unittest.TestCase):
         ans = json.load(open(os.path.join(self.out, "answer.json")))
         self.assertEqual((ans["head_sha"], ans["role"]), (HEAD, "acceptance-review"))
 
-    def test_text_around_the_json_is_tolerated(self):
-        FakeOllama.script = [say('Here it is:\n{"verdict": "PASS", "findings": []}\nthanks')]
+    def test_only_the_final_message_is_the_answer(self):
+        # a fenced block at the end of the message is the answer
+        FakeOllama.script = [say('Here it is:\n```json\n{"verdict": "PASS", "findings": []}\n```')]
         self.assertEqual(va.main(), 0)
+
+    def test_an_object_quoted_in_the_text_is_not_the_answer(self):
+        quoted = 'The diff holds {"verdict": "PASS", "findings": []} in a test. I am cut o'
+        FakeOllama.script = [say(quoted), say(quoted), say(quoted)]
+        self.assertEqual(va.main(), 1)
+        self.assertNotIn("answer.json", self.files())
+        self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "bad_answer")
+
+    def test_text_after_the_json_is_not_the_answer(self):
+        FakeOllama.script = [say('{"verdict": "PASS", "findings": []} thanks')] * 3
+        self.assertEqual(va.main(), 1)
+
+    def test_a_cut_off_answer_is_no_answer(self):
+        FakeOllama.script = [say({"verdict": "PASS", "findings": []}, done="length")]
+        self.assertEqual(va.main(), 1)
+        self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "answer_truncated")
+        self.assertNotIn("answer.json", self.files())
+
+    def test_a_repair_for_a_file_name_cannot_turn_a_fail_into_a_pass(self):
+        FakeOllama.script = [say({"verdict": "FAIL", "findings": [finding(file="nope.go")]}),
+                             say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 1)
+        self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "verdict_changed_in_repair")
+        self.assertNotIn("answer.json", self.files())
+        # the repair prompt asks only for the file names, and says not to change the verdict
+        ask = FakeOllama.seen[1]["messages"][-1]["content"]
+        self.assertIn("file names", ask)
+        self.assertIn("Do not change the verdict", ask)
+        self.assertNotIn("PASS", ask)
+
+    def test_a_repair_that_keeps_the_verdict_is_taken(self):
+        FakeOllama.script = [say({"verdict": "FAIL", "findings": [finding(file="nope.go")]}),
+                             say({"verdict": "FAIL", "findings": [finding(file="pkg/a.go")]})]
+        self.assertEqual(va.main(), 0)
+        self.assertEqual(json.load(open(os.path.join(self.out, "answer.json")))["findings"][0]["file"], "pkg/a.go")
+
+    def test_the_files_the_model_read_are_counted_and_outside_the_diff_is_noted(self):
+        with open(os.path.join(self.inp, "pr.diff"), "w") as fh:
+            fh.write("diff --git a/pkg/a.go b/pkg/a.go\n+x\n")
+        va.FILES_READ.clear()
+        FakeOllama.script = [tool_call("read_file", path="src/pkg/a.go"), say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        u = json.load(open(os.path.join(self.out, "usage.json")))
+        self.assertEqual((u["files_read"], u["read_outside_diff"]), (1, False))
+        va.FILES_READ.clear()
+        FakeOllama.script = [tool_call("read_file", path="src/pkg/a.go"), tool_call("read_file", path="src/README.md"),
+                             say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 0)
+        u = json.load(open(os.path.join(self.out, "usage.json")))
+        self.assertEqual((u["files_read"], u["read_outside_diff"]), (2, True))
 
     def test_a_bad_answer_is_repaired_once_then_given_up(self):
         FakeOllama.script = [say("no json at all"), say({"verdict": "FAIL", "findings": []}),
                              say({"verdict": "FAIL", "findings": [finding(file="nope.go")]})]
+        va.FILES_READ.clear()
         self.assertEqual(va.main(), 1)
         self.assertEqual(self.files(), ["error.txt", "usage.json"])
         self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "bad_answer")
@@ -419,7 +482,7 @@ class Loop(unittest.TestCase):
 
         def other(provider, model, messages, tools, timeout):
             calls.append((provider, model))
-            return ({"role": "assistant", "content": json.dumps({"verdict": "PASS", "findings": []})}, 7, 3)
+            return ({"role": "assistant", "content": json.dumps({"verdict": "PASS", "findings": []})}, 7, 3, "stop")
 
         va_orig = va.ask_provider
         va.ask_provider = other
@@ -450,8 +513,13 @@ if args[:1] != ["api"]:
     sys.exit(9)
 rest = args[1:]
 accept = None
-if rest[:1] == ["-H"]:
-    accept = rest[1]; rest = rest[2:]
+while rest and rest[0].startswith("-"):
+    if rest[0] == "-H":
+        accept = rest[1]; rest = rest[2:]
+    elif rest[0] == "--jq":
+        rest = rest[2:]
+    else:
+        rest = rest[1:]
 ep = rest[0]
 if os.path.exists(os.path.join(fx, "gh-down")):
     sys.exit(1)
@@ -465,6 +533,7 @@ m = re.match(r"repos/cfg-is/cfgms/(.*)$", ep)
 if not m: sys.exit(1)
 ep = m.group(1)
 if re.fullmatch(r"pulls/\d+", ep): out("pull.json")
+if re.fullmatch(r"pulls/\d+/commits\?per_page=100", ep): out("commits.txt")
 if re.fullmatch(r"issues/\d+", ep): out("issue-" + ep.split("/")[1] + ".json")
 if ep.startswith("compare/") and accept: out("pr.diff")
 if ep.startswith("compare/"): out("compare.json")
@@ -480,6 +549,11 @@ args = sys.argv[1:]
 with open(os.path.join(fx, "podman.log"), "a") as fh:
     fh.write(json.dumps(args) + "\n")
 if args[:1] == ["rm"]:
+    sys.exit(0)
+if args[:1] == ["ps"]:
+    p = os.path.join(fx, "ps-names")
+    if os.path.exists(p):
+        sys.stdout.write(open(p).read())
     sys.exit(0)
 mounts = {}
 env = {}
@@ -501,7 +575,7 @@ def put(name, obj):
         fh.write(obj if isinstance(obj, str) else json.dumps(obj))
 good = {"role": "acceptance-review", "head_sha": head, "verdict": "FAIL",
         "findings": [{"file": "pkg/a.go", "line": 3, "severity": "high", "text": "t", "can_hurt": "h"}]}
-usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 3}
+usage = {"tokens_prompt": 1000, "tokens_completion": 50, "turns": 4, "tool_calls": 3, "files_read": 6, "read_outside_diff": True}
 # the snapshot the stub sees is the real one the host unpacked
 assert os.path.isfile(os.path.join(snap, "pkg", "a.go")), "snapshot missing"
 assert not os.path.exists(os.path.join(snap, ".git"))
@@ -543,6 +617,8 @@ class Host(unittest.TestCase):
             fh.write("---\nname: acceptance-reviewer\n---\n# Role\nReview.\n")
         self.write_pull()
         self.write_json("issue-77.json", {"title": "The story", "body": "AC: the thing works"})
+        with open(os.path.join(self.fx, "commits.txt"), "w") as fh:
+            fh.write("%s\n%s\n" % ("2" * 40, HEAD))
         self.write_json("compare.json", {"merge_base_commit": {"sha": MB}})
         with open(os.path.join(self.fx, "pr.diff"), "w") as fh:
             fh.write("diff --git a/pkg/a.go b/pkg/a.go\n+x\n")
@@ -678,6 +754,159 @@ class Host(unittest.TestCase):
         self.assertFalse(os.path.exists(os.path.join(self.tmp, "escape.txt")))
         self.assertFalse(os.path.exists(os.path.join(d, "..", "escape.txt")) and os.path.exists(os.path.join(d, "escape.txt")))
 
+    def test_record_has_read_counts_and_head_checked(self):
+        p = self.run_cmd()
+        _, rec = self.load_record(p.stdout)
+        self.assertEqual((rec["files_read"], rec["read_outside_diff"]), (6, True))
+        self.assertIs(rec["head_checked"], True)
+
+    # -- --head must be the PR's head or an earlier commit of it
+    def test_head_is_an_earlier_commit_of_the_pr(self):
+        p = self.run_cmd("--head", "2" * 40)
+        _, rec = self.load_record(p.stdout)
+        self.assertIs(rec["head_checked"], True)
+
+    def test_head_that_cannot_be_shown_is_marked_not_checked(self):
+        p = self.run_cmd("--head", "1" * 40)
+        _, rec = self.load_record(p.stdout)
+        self.assertEqual(rec["head_sha"], "1" * 40)
+        self.assertIs(rec["head_checked"], False)
+
+    def test_head_not_checked_when_the_commit_list_cannot_be_read(self):
+        os.unlink(os.path.join(self.fx, "commits.txt"))
+        p = self.run_cmd("--head", "2" * 40)
+        _, rec = self.load_record(p.stdout)
+        self.assertIs(rec["head_checked"], False)
+
+    def test_no_verdict_record_keeps_head_checked_and_read_counts(self):
+        self.scenario("badfile")
+        p = self.run_cmd("--head", "1" * 40)
+        _, rec = self.load_record(p.stdout)
+        self.assertEqual(rec["verdict"], "NO_VERDICT")
+        self.assertIs(rec["head_checked"], False)
+
+    # -- the container's labels, limit and name
+    def test_labels_limit_and_no_capacity_label(self):
+        self.run_cmd()
+        run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
+        labels = [run[i + 1] for i, a in enumerate(run) if a == "--label"]
+        self.assertIn("cfg-beside=true", labels)
+        # cfg-agent=true is what the capacity gate counts; pr=<n> is what the lease sweep reads
+        self.assertNotIn("cfg-agent=true", labels)
+        self.assertFalse([l for l in labels if l.startswith(("pr=", "cfg-agent", "story=", "run_id"))], labels)
+        i = run.index("--timeout")
+        self.assertTrue(int(run[i + 1]) > 1500)  # the limit in podman: the run's limit plus a margin
+        self.assertRegex(run[run.index("--name") + 1], r"^cfg-beside-123-aaaaaaaa-[0-9a-f]{6}$")
+
+    def test_the_capacity_and_cleanup_tools_do_not_see_these_containers(self):
+        src = open(DISPATCH).read()
+        self.assertNotIn("cfg-beside", src.replace("cfg-beside-review", ""))
+        self.assertIn("cfg-beside=true", open(os.path.join(SCRIPTS, "beside_review.py")).read())
+
+    # -- kill, signals, leftovers
+    def test_sigterm_removes_the_container_and_the_key_copy(self):
+        import signal
+        self.scenario("hang")
+        argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
+                "--provider", "ollama", "--model", "m:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")]
+        for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+            for f in ("podman.log",):
+                try:
+                    os.unlink(os.path.join(self.fx, f))
+                except OSError:
+                    pass
+            proc = subprocess.Popen(argv, env=self.env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+            try:
+                deadline = time.monotonic() + 60
+                while time.monotonic() < deadline and not [c for c in self.podman_calls() if c[:1] == ["run"]]:
+                    time.sleep(0.1)
+                run = [c for c in self.podman_calls() if c[:1] == ["run"]]
+                self.assertTrue(run, "the container was not started")
+                key_copies = [os.path.join(dp, f) for dp, _, fns in os.walk(os.path.join(self.state, ".work")) for f in fns if f == "id_ed25519"]
+                self.assertTrue(key_copies, "the key copy should exist while the container runs")
+                proc.send_signal(sig)
+                proc.communicate(timeout=60)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+            name = run[0][run[0].index("--name") + 1]
+            self.assertIn(["rm", "-f", name], self.podman_calls(), sig)
+            self.assertEqual(os.listdir(os.path.join(self.state, ".work")), [], sig)
+            self.assertEqual(self.records(), [], sig)
+
+    def test_the_next_start_sweeps_the_work_of_a_dead_run(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        work = os.path.join(self.state, ".work")
+        os.makedirs(os.path.join(work, "old", "provider-key"), mode=0o700)
+        with open(os.path.join(work, "old", "provider-key", "id_ed25519"), "w") as fh:
+            fh.write("copy")
+        with open(os.path.join(work, "old", ".pid"), "w") as fh:
+            json.dump({"pid": dead.pid, "start": "1"}, fh)
+        with open(os.path.join(work, "old", ".container"), "w") as fh:
+            fh.write("cfg-beside-9-bbbbbbbb-000001")
+        # a live run's folder is left alone
+        os.makedirs(os.path.join(work, "live"), mode=0o700)
+        with open(os.path.join(work, "live", ".pid"), "w") as fh:
+            json.dump({"pid": os.getpid(), "start": br.process_start(os.getpid())}, fh)
+        self.assertEqual(self.run_cmd().returncode, 0)
+        self.assertFalse(os.path.exists(os.path.join(work, "old")))
+        self.assertTrue(os.path.exists(os.path.join(work, "live")))
+        self.assertIn(["rm", "-f", "cfg-beside-9-bbbbbbbb-000001"], self.podman_calls())
+
+    def test_a_leftover_container_with_no_live_owner_is_removed_by_label(self):
+        with open(os.path.join(self.fx, "ps-names"), "w") as fh:
+            fh.write("cfg-beside-9-cccccccc-000002\nsomething-else\n")
+        self.assertEqual(self.run_cmd().returncode, 0)
+        self.assertIn(["rm", "-f", "cfg-beside-9-cccccccc-000002"], self.podman_calls())
+        self.assertNotIn(["rm", "-f", "something-else"], self.podman_calls())
+
+    def test_a_slot_stays_taken_while_a_container_of_a_killed_run_lives(self):
+        with open(os.path.join(self.fx, "ps-names"), "w") as fh:
+            fh.write("".join(f"cfg-beside-9-dddddddd-00000{i}\n" for i in range(3)))
+        self.no_verdict("good", "no_slot", env={"CFGMS_BESIDE_SLOT_WAIT_SECONDS": "1"})
+        self.assertEqual([c for c in self.podman_calls() if c[:1] == ["run"]], [])
+
+    # -- answer files: a FIFO must not block
+    def test_a_fifo_where_the_answer_should_be_does_not_block(self):
+        out = os.path.join(self.tmp, "fifo-out")
+        os.makedirs(out)
+        os.mkfifo(os.path.join(out, "answer.json"))
+        os.mkfifo(os.path.join(out, "usage.json"))
+        res = []
+
+        def go():
+            try:
+                br.judge(out, "acceptance-review", HEAD, self.tmp, 0)
+            except br.NoVerdict as e:
+                res.append(str(e))
+        t = threading.Thread(target=go, daemon=True)
+        t.start()
+        t.join(20)
+        self.assertFalse(t.is_alive(), "reading a FIFO blocked")
+        self.assertEqual(res, ["answer_missing"])
+
+    # -- private drafts of an item with no issue
+    def test_item_branch_is_refused_whatever_the_text(self):
+        for ref in ("feature/item-abcdef123456-agent", "Feature/ITEM-x-agent", "fix/feature/item-1-agent-2"):
+            self.write_pull(head={"sha": HEAD, "ref": ref}, body="neutral text, nothing to see", title="a change")
+            self.refused("item_branch")
+
+    def test_a_pr_with_no_linked_issue_is_refused(self):
+        self.write_pull(body="neutral text", title="a change")
+        self.refused("no_linked_issue")
+
+    def test_an_epic_slice_reads_the_epic_issue(self):
+        self.write_pull(head={"sha": HEAD, "ref": "feature/epic-77-slice-3"}, body="neutral text", title="a slice")
+        p = self.run_cmd()
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertTrue(any(c[-1].endswith("issues/77") for c in self.gh_calls()))
+
+    def test_an_epic_issue_with_the_marker_refuses_its_slice(self):
+        self.write_pull(head={"sha": HEAD, "ref": "feature/epic-77-slice-3"}, body="neutral text", title="a slice")
+        self.write_json("issue-77.json", {"title": "t", "body": "<!-- private-security-draft -->"})
+        self.refused("private_marker")
+
     # -- rule 4: NO_VERDICT, never PASS
     def no_verdict(self, scenario, reason, **kw):
         self.scenario(scenario)
@@ -722,7 +951,7 @@ class Host(unittest.TestCase):
     def test_input_that_cannot_be_collected_is_no_verdict_and_starts_nothing(self):
         os.unlink(os.path.join(self.fx, "checks.json"))
         self.no_verdict("good", "input_checks_unavailable")
-        self.assertEqual(self.podman_calls(), [])
+        self.assertEqual([c for c in self.podman_calls() if c[:1] == ["run"]], [])
 
     def test_a_pass_needs_a_checked_answer(self):
         self.scenario("pass")
@@ -763,7 +992,7 @@ class Host(unittest.TestCase):
         self.assertEqual(p.returncode, 3, p.stdout + p.stderr)
         self.assertEqual(p.stdout.strip(), f"BESIDE_REFUSED:{pr}:{reason}")
         self.assertEqual(self.records(), [])
-        self.assertEqual(self.podman_calls(), [])
+        self.assertEqual([c for c in self.podman_calls() if c[:1] == ["run"]], [])
         # before any input is collected: only the PR and its issues were read
         for call in self.gh_calls():
             self.assertRegex(call[-1], r"^repos/cfg-is/cfgms/(pulls|issues)/\d+$", call)
@@ -875,6 +1104,8 @@ class ReviewPrHooks(unittest.TestCase):
         self.bin = os.path.join(self.tmp, "bin")
         os.makedirs(self.bin)
         self.log = os.path.join(self.tmp, "started.log")
+        self.go = os.path.join(self.tmp, "go")      # the stand-ins wait for this file
+        self.done = os.path.join(self.tmp, "done")  # each stand-in leaves done.<pid> when it ends
         # a python3 that runs the real one for the config reader and a slow stand-in for the review
         stub = os.path.join(self.bin, "python3")
         with open(stub, "w") as fh:
@@ -882,7 +1113,11 @@ class ReviewPrHooks(unittest.TestCase):
                 #!/bin/bash
                 for a in "$@"; do
                   case "$a" in
-                    *beside_review.py) echo "$@" >> "{self.log}"; sleep 6; exit 1 ;;
+                    *beside_review.py)
+                      echo "$@" >> "{self.log}"
+                      i=0
+                      while [ ! -e "{self.go}" ] && [ $i -lt 400 ]; do sleep 0.05; i=$((i+1)); done
+                      touch "{self.done}.$$"; exit 1 ;;
                   esac
                 done
                 exec {sys.executable} "$@"
@@ -899,23 +1134,36 @@ class ReviewPrHooks(unittest.TestCase):
             fh.write("defaults:\n  model: sonnet\nsegments:\n" + seg)
 
     def call(self, fn, *args):
-        t0 = time.monotonic()
         p = subprocess.run(["bash", "-c", 'source "$1"; shift; "$@"', "_", DISPATCH, fn, *args], env=self.env,
-                           capture_output=True, text=True, timeout=60)
-        return p, time.monotonic() - t0
+                           capture_output=True, text=True, timeout=120)
+        return p, 0
+
+    def done_files(self):
+        return [f for f in os.listdir(self.tmp) if f.startswith("done.")]
+
+    def wait_for(self, cond):
+        # waits for an event, not for a time: the limit is only a stop for a broken run
+        end = time.monotonic() + 60
+        while time.monotonic() < end and not cond():
+            time.sleep(0.05)
+        return cond()
 
     def test_beside_set_starts_one_detached_run_per_entry_without_waiting(self):
         self.routing('  acceptance-review: { model: sonnet, provider: claude, beside: "ollama/deepseek-v4.1-flash:cloud ollama/glm-5.3-flash:cloud agy/x" }\n')
-        p, secs = self.call("_beside_start", "321", HEAD)
-        self.assertEqual(p.returncode, 0, p.stderr)
-        self.assertLess(secs, 4, "review-pr must not wait for the extra reviewers (each stand-in sleeps 6 s)")
-        deadline = time.monotonic() + 5
-        while time.monotonic() < deadline and (not os.path.exists(self.log) or len(open(self.log).read().splitlines()) < 2):
-            time.sleep(0.2)
-        lines = open(self.log).read().splitlines()
-        self.assertEqual(len(lines), 2, lines)
-        self.assertTrue(any("--provider ollama --model deepseek-v4.1-flash:cloud --head " + HEAD in l and "321" in l for l in lines))
-        self.assertTrue(all("--role acceptance-review" in l for l in lines))
+        try:
+            p, _ = self.call("_beside_start", "321", HEAD)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            # review-pr must not wait for the extra reviewers: the stand-ins cannot end before the
+            # test lets them (the go file), so a call that waited for them would not have returned
+            self.assertEqual(self.done_files(), [])
+            self.assertTrue(self.wait_for(lambda: os.path.exists(self.log) and len(open(self.log).read().splitlines()) >= 2))
+            lines = open(self.log).read().splitlines()
+            self.assertEqual(len(lines), 2, lines)
+            self.assertTrue(any("--provider ollama --model deepseek-v4.1-flash:cloud --head " + HEAD in l and "321" in l for l in lines))
+            self.assertTrue(all("--role acceptance-review" in l for l in lines))
+        finally:
+            open(self.go, "w").close()
+            self.wait_for(lambda: len(self.done_files()) >= 2)
 
     def test_empty_or_missing_beside_starts_nothing(self):
         self.routing('  acceptance-review: { model: sonnet, provider: claude, beside: "" }\n')
@@ -924,7 +1172,7 @@ class ReviewPrHooks(unittest.TestCase):
         os.unlink(os.path.join(self.root, ".claude", "model-routing.yaml"))
         p, _ = self.call("_beside_start", "321", HEAD)
         self.assertEqual(p.returncode, 0)
-        time.sleep(1)
+        # the stand-in would have written its log at once; nothing was started
         self.assertFalse(os.path.exists(self.log))
         # nothing is created on the host when nothing starts
         self.assertFalse(os.path.exists(self.env["CFGMS_BESIDE_STATE_DIR"]))

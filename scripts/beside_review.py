@@ -41,6 +41,7 @@ import os
 import pwd
 import re
 import secrets
+import signal
 import shutil
 import stat
 import subprocess
@@ -65,6 +66,7 @@ MAX_FILES = 300000
 MAX_ANSWER_BYTES = 1 << 20
 SLOTS = 3
 CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([1-9][0-9]{0,8})\b", re.IGNORECASE)
+EPIC_SLICE_RE = re.compile(r"feature/epic-([1-9][0-9]{0,8})-slice-[1-9][0-9]*")
 TITLE_ISSUE_RE = re.compile(r"\(Issue #([1-9][0-9]{0,8})\)")
 
 
@@ -92,8 +94,10 @@ def private_dir(path):
 # --------------------------------------------------------------------------
 # gh, with the host's own credentials. Nothing is ever posted: GET only.
 # --------------------------------------------------------------------------
-def gh_get(endpoint, accept=None, out_file=None, timeout=300):
+def gh_get(endpoint, accept=None, out_file=None, timeout=300, jq=None):
     cmd = ["gh", "api"]
+    if jq:
+        cmd += ["--paginate", "--jq", jq]
     if accept:
         cmd += ["-H", f"Accept: {accept}"]
     cmd.append(endpoint)
@@ -175,9 +179,22 @@ def decide_public(pr):
         raise Refused("private_check_undecidable")
     if keyed_in_space(branch):
         raise Refused("private_branch")
+    # A `feature/item-<ID>-agent` branch is the branch of a project item. An
+    # item that is a private draft has no issue and a neutral text, so nothing
+    # in the PR can show that it is private: every such branch is refused.
+    if "feature/item-" in branch.lower():
+        raise Refused("item_branch")
+    nums = linked_issues(pull)
+    # a slice of an owner-run epic reads the epic issue (public: it has a number)
+    em = EPIC_SLICE_RE.fullmatch(branch)
+    if em and int(em.group(1)) not in nums:
+        nums.append(int(em.group(1)))
+    # no issue at all: the PR cannot be shown to belong to a public item
+    if not nums:
+        raise Refused("no_linked_issue")
     texts = [str(pull.get("title") or ""), str(pull.get("body") or "")]
     issues = []
-    for num in linked_issues(pull):
+    for num in nums:
         issue = gh_json(f"repos/{REPO}/issues/{num}")
         if not isinstance(issue, dict):
             raise Refused("private_check_undecidable")
@@ -228,6 +245,18 @@ def unpack_snapshot(tar_path, dest):
             os.chmod(target, 0o644)
     if count == 0:
         raise NoVerdict("snapshot_empty")
+
+
+def head_is_of_pr(pr, head, api_head):
+    """True when `head` is the PR's head or one of its commits as GitHub lists
+    them; False when that cannot be shown (a force-pushed old head, a list GitHub
+    does not give). The record says which (`head_checked`)."""
+    if head == api_head:
+        return True
+    raw = gh_get(f"repos/{REPO}/pulls/{pr}/commits?per_page=100", jq=".[].sha")
+    if raw is None:
+        return False
+    return head in raw.decode("utf-8", "replace").split()
 
 
 def strip_frontmatter(text):
@@ -311,7 +340,33 @@ def collect(pull, issues, head, role, role_prompt, work):
 # --------------------------------------------------------------------------
 # At most N provider requests at one time on this host
 # --------------------------------------------------------------------------
+def podman_bin():
+    return os.environ.get("CFGMS_BESIDE_PODMAN", "podman")
+
+
+def podman_env():
+    return {k: os.environ[k] for k in ("PATH", "HOME", "XDG_RUNTIME_DIR", "USER", "LANG") if k in os.environ}
+
+
+def beside_containers(all_states=False):
+    """Names of the containers this command started (label cfg-beside=true);
+    None when podman cannot be asked."""
+    cmd = [podman_bin(), "ps"] + (["-a"] if all_states else []) + [
+        "--filter", "label=cfg-beside=true", "--format", "{{.Names}}"]
+    try:
+        p = subprocess.run(cmd, env=podman_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if p.returncode != 0:
+        return None
+    return [x for x in p.stdout.decode("utf-8", "replace").split() if x.startswith("cfg-beside-")]
+
+
 def acquire_slot(base, provider):
+    """One of N slots (a lock file each, held until this process ends). A slot
+    also stays taken while a labelled container of an earlier run still lives
+    (a run that was killed): the running count is checked after the lock."""
     n = int(os.environ.get("CFGMS_BESIDE_SLOTS", str(SLOTS)))
     wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
     slots = os.path.join(base, ".slots")
@@ -322,12 +377,87 @@ def acquire_slot(base, provider):
             fd = os.open(os.path.join(slots, f"{provider}.{i}"), os.O_RDWR | os.O_CREAT, 0o600)
             try:
                 fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
-                return fd
             except OSError:
                 os.close(fd)
+                continue
+            # the other holders (at most n-1) each have at most one container
+            running = beside_containers()
+            if running is None or len(running) < n:
+                return fd
+            os.close(fd)
+            break
         if time.monotonic() > deadline:
             raise NoVerdict("no_slot")
         time.sleep(2)
+
+
+def process_start(pid):
+    """Field 22 of /proc/<pid>/stat (start time in ticks), or None."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            return fh.read().rsplit(b")", 1)[1].split()[19].decode()
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def mark_work(work, container=None):
+    """Who owns a work folder, and which container it started."""
+    with open(os.path.join(work, ".pid"), "w") as fh:
+        json.dump({"pid": os.getpid(), "start": process_start(os.getpid())}, fh)
+    if container:
+        with open(os.path.join(work, ".container"), "w") as fh:
+            fh.write(container)
+
+
+def work_is_live(path):
+    try:
+        with open(os.path.join(path, ".pid")) as fh:
+            info = json.load(fh)
+        return info["start"] is not None and process_start(info["pid"]) == info["start"]
+    except (OSError, ValueError, KeyError, TypeError):
+        # no owner written yet: a folder that is only just made is live
+        try:
+            return time.time() - os.stat(path).st_mtime < 120
+        except OSError:
+            return False
+
+
+def remove_container(name):
+    if not re.fullmatch(r"cfg-beside-[0-9]+-[0-9a-f]{8}-[0-9a-f]{6}", name or ""):
+        return
+    subprocess.run([podman_bin(), "rm", "-f", name], env=podman_env(), stdin=subprocess.DEVNULL,
+                   stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
+
+
+def sweep_work(base):
+    """At each start: remove the work folders (with the key copy) of runs whose
+    process is gone, and the containers of this command that no live run owns."""
+    root = os.path.join(base, ".work")
+    live = set()
+    try:
+        entries = sorted(os.listdir(root))
+    except OSError:
+        entries = []
+    for e in entries:
+        path = os.path.join(root, e)
+        if not os.path.isdir(path) or os.path.islink(path):
+            continue
+        name = None
+        try:
+            with open(os.path.join(path, ".container")) as fh:
+                name = fh.read().strip()
+        except OSError:
+            pass
+        if work_is_live(path):
+            if name:
+                live.add(name)
+            continue
+        if name:
+            remove_container(name)
+        shutil.rmtree(path, ignore_errors=True)
+    for name in beside_containers(all_states=True) or []:
+        if name not in live:
+            remove_container(name)
 
 
 # --------------------------------------------------------------------------
@@ -353,12 +483,17 @@ def ollama_key_dir():
 def provider_mounts(provider, tooling, work):
     """(extra podman args, error-token). The provider's credential and hosts.
 
-    The ollama keypair belongs to the service account and is readable by this
-    user only through a group. A group id of the host does not reach into a
-    rootless container (the files show as an unmapped group), so the pair is
-    copied into a mode-700 folder of this run's work folder, owned by this
-    user (which is `agent` in the container), mounted read-only, and removed
-    with the work folder when the run ends."""
+    The ollama key pair belongs to the service account (owner and group
+    `ollama`, mode 640) and this user reads it through that group. In a
+    rootless container that owner and group are not mapped: measured with
+    `podman run --userns=keep-id:uid=1000,gid=1000 --group-add <gid>` the key
+    shows as 65534:65534 mode 640, and `--group-add` names a gid inside the
+    container, not the host gid, so the agent user cannot read the original.
+    The pair is therefore copied into a mode-700 folder of this run's work
+    folder, owned by this user (which is `agent` inside the container), and
+    mounted read-only. The copy is removed when the run ends, when this
+    process gets SIGTERM, SIGINT or SIGHUP, and by the sweep at the next
+    start when this process was killed outright."""
     if provider != "ollama":
         return None, "provider_unsupported"
     kd = ollama_key_dir()
@@ -383,6 +518,7 @@ def provider_mounts(provider, tooling, work):
 
 
 LAST_TAIL = [""]
+CONTAINER = [None]  # the name of the container this process started and has not seen end
 
 
 def _tail(raw):
@@ -396,15 +532,21 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
     prov_args, err = provider_mounts(provider, tooling, work)
     if err:
         raise NoVerdict(err)
-    podman = os.environ.get("CFGMS_BESIDE_PODMAN", "podman")
+    podman = podman_bin()
     image = os.environ.get("CFGMS_BESIDE_IMAGE", "cfg-agent:latest")
     name = f"cfg-beside-{pr}-{head[:8]}-{secrets.token_hex(3)}"
     dev = os.path.join(tooling, "devcontainer")
     # No GitHub token, no lease key, no Claude credential, no .git: none of
     # them is passed, and the environment of this process is not forwarded.
+    # Labels: NOT cfg-agent=true (the capacity gate counts that label, and these
+    # containers must not take places from Claude reviews, validators and
+    # owners) and no pr=<n> (the lease sweep reads it). `--timeout` is the
+    # limit in podman itself: the container never outlives it, even when this
+    # process is killed. The leftovers are found by label cfg-beside=true.
     cmd = [podman, "run", "--rm", "--init", "--user", "0", "--userns=keep-id:uid=1000,gid=1000",
-           "--name", name, "--label", "cfg-agent=true", "--label", "mode=beside-review",
-           "--label", f"pr={pr}", "--cap-add", "NET_ADMIN",
+           "--timeout", str(int(timeout) + 30),
+           "--name", name, "--label", "cfg-beside=true", "--label", "mode=beside-review",
+           "--cap-add", "NET_ADMIN",
            "--memory=2g", "--cpus=2", "--pids-limit=512",
            "-v", f"{snap}:/snapshot:ro", "-v", f"{inp}:/review-input:ro", "-v", f"{out}:/verdict-out",
            "-v", f"{dev}/scripts/verdict-entrypoint.sh:/usr/local/bin/verdict-entrypoint.sh:ro",
@@ -416,7 +558,9 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
             "-e", f"CFGMS_VERDICT_ROLE={role}", "-e", f"CFGMS_VERDICT_HEAD={head}",
             "-e", f"CFGMS_VERDICT_TIMEOUT_SECONDS={max(30, int(timeout) - 60)}",
             "--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
-    env = {k: os.environ[k] for k in ("PATH", "HOME", "XDG_RUNTIME_DIR", "USER", "LANG") if k in os.environ}
+    env = podman_env()
+    mark_work(work, name)  # before the start: a kill after this leaves a sweep a name to remove
+    CONTAINER[0] = name
     try:
         p = subprocess.run(cmd, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.STDOUT, timeout=timeout)
@@ -424,25 +568,35 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
     except subprocess.TimeoutExpired as te:
         LAST_TAIL[:] = [_tail(te.stdout)]
         # only the container this run named
-        subprocess.run([podman, "rm", "-f", name], env=env, stdout=subprocess.DEVNULL,
-                       stderr=subprocess.DEVNULL, timeout=60, check=False)
+        remove_container(name)
+        CONTAINER[0] = None
         raise NoVerdict("timeout")
     except OSError:
+        CONTAINER[0] = None
         raise NoVerdict("container_start_failed")
+    CONTAINER[0] = None  # --rm: it is gone
     return p.returncode
 
 
 def read_small(path):
     """The bytes of a regular file the container wrote, or None. Never a link."""
     try:
-        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW)
+        # O_NONBLOCK: opening a FIFO the container left there must not block
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         return None
     try:
         st = os.fstat(fd)
         if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_ANSWER_BYTES:
             return None
-        return os.read(fd, MAX_ANSWER_BYTES + 1)
+        chunks, size = [], 0
+        while size <= MAX_ANSWER_BYTES:
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                break
+            chunks.append(chunk)
+            size += len(chunk)
+        return b"".join(chunks) if size <= MAX_ANSWER_BYTES else None
     finally:
         os.close(fd)
 
@@ -465,6 +619,19 @@ def judge(out_dir, role, head, snap, exit_code):
     except vc.Invalid as e:
         raise NoVerdict(str(e))
     return answer, usage
+
+
+def read_usage_info(out_dir):
+    """The checked usage of a run that has no verdict (for the read counts), or None."""
+    try:
+        raw = read_small(os.path.join(out_dir, "usage.json"))
+        return vc.check_usage(raw) if raw is not None else None
+    except (vc.Invalid, OSError):
+        return None
+
+
+def _on_signal(signum, frame):
+    raise SystemExit(128 + signum)
 
 
 def write_record(base, pr, head, record):
@@ -515,6 +682,10 @@ def main(argv):
     head = a.head or ""
     work = None
     slot = None
+    out = None
+    checked = None
+    for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sg, _on_signal)
     try:
         # 1. private items: before any input is collected
         try:
@@ -526,9 +697,13 @@ def main(argv):
         head = a.head or (api_head if isinstance(api_head, str) else "")
         if not vc.HEAD_RE.fullmatch(head):
             raise NoVerdict("head_unknown")
+        checked = head_is_of_pr(pr, head, api_head)
         private_dir(base)
-        work = os.path.join(base, ".work", f"{pr}-{head[:8]}-{secrets.token_hex(4)}")
         private_dir(os.path.join(base, ".work"))
+        sweep_work(base)
+        work = os.path.join(base, ".work", f"{pr}-{head[:8]}-{secrets.token_hex(4)}")
+        os.makedirs(work, mode=0o700)
+        mark_work(work)
         role_prompt = a.role_prompt or default_role_prompt(a.role)
         # 2. collect on the host
         snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work)
@@ -539,14 +714,19 @@ def main(argv):
         # 5. the strict check
         answer, usage = judge(out, a.role, head, snap, code)
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
-                                 seconds=time.monotonic() - started, answer=answer, usage=usage)
+                                 seconds=time.monotonic() - started, answer=answer, usage=usage,
+                                 head_checked=checked)
     except NoVerdict as nv:
         if not vc.HEAD_RE.fullmatch(head):
             print(f"BESIDE_REFUSED:{pr}:{nv}")
             return 3
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
-                                 seconds=time.monotonic() - started, reason=str(nv))
+                                 seconds=time.monotonic() - started, reason=str(nv), head_checked=checked,
+                                 read_info=read_usage_info(out) if out else None)
     finally:
+        # the container first, then the slot: the slot stays taken while its container lives
+        if CONTAINER[0]:
+            remove_container(CONTAINER[0])
         if slot is not None:
             os.close(slot)
         if work and os.path.isdir(work):

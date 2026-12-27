@@ -10,7 +10,8 @@ The container writes two files and the host checks both with the strict rules
 below before it writes a record. A verdict is trusted only after this check:
 
   answer.json   {"role", "head_sha", "verdict", "findings"}
-  usage.json    {"tokens_prompt", "tokens_completion", "turns", "tool_calls"}
+  usage.json    {"tokens_prompt", "tokens_completion", "turns", "tool_calls",
+                 "files_read", "read_outside_diff"}
 
   role       the role asked for (for example "acceptance-review")
   head_sha   40 hex characters; must be the head the host collected
@@ -18,7 +19,10 @@ below before it writes a record. A verdict is trusted only after this check:
   findings   a list; each item has exactly: file, line, severity, text,
              can_hurt. `file` must be a regular file of the snapshot (the
              source at the head), so a finding about a file that is not
-             there is no verdict. A FAIL needs at least one finding.
+             there is no verdict. A FAIL needs at least one finding. A PASS
+             may not carry a finding of severity high or critical, or one
+             whose can_hurt starts with "yes": that is a contradiction and
+             is NO_VERDICT, not a PASS.
 
 No answer, bad JSON, an unknown key, a wrong role, a wrong head, a finding
 that names no file of the snapshot, or a time-out is NO_VERDICT with the
@@ -38,7 +42,9 @@ NO_VERDICT = "NO_VERDICT"
 SEVERITIES = ("info", "low", "medium", "high", "critical")
 ANSWER_KEYS = {"role", "head_sha", "verdict", "findings"}
 FINDING_KEYS = {"file", "line", "severity", "text", "can_hurt"}
-USAGE_KEYS = {"tokens_prompt", "tokens_completion", "turns", "tool_calls"}
+USAGE_INT_KEYS = ("tokens_prompt", "tokens_completion", "turns", "tool_calls", "files_read")
+USAGE_KEYS = set(USAGE_INT_KEYS) | {"read_outside_diff"}
+YES_RE = re.compile(r"\s*yes\b", re.IGNORECASE)
 MAX_FINDINGS = 50
 MAX_TEXT = 4000
 MAX_BYTES = 1 << 20
@@ -121,6 +127,9 @@ def check_answer(raw, role, head_sha, snapshot_root):
             raise Invalid("finding_file_not_in_snapshot")
     if data["verdict"] == FAIL and not findings:
         raise Invalid("fail_without_findings")
+    if data["verdict"] == PASS and any(
+            f["severity"] in ("high", "critical") or YES_RE.match(f["can_hurt"]) for f in findings):
+        raise Invalid("pass_with_serious_finding")
     return data
 
 
@@ -128,13 +137,16 @@ def check_usage(raw):
     data = _load_object(raw, "usage")
     if set(data) != USAGE_KEYS:
         raise Invalid("usage_keys")
-    for k in USAGE_KEYS:
+    for k in USAGE_INT_KEYS:
         if not _is_int(data[k]) or data[k] < 0 or data[k] > 10**12:
             raise Invalid("usage_value")
+    if not isinstance(data["read_outside_diff"], bool):
+        raise Invalid("usage_value")
     return data
 
 
-def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, usage=None, reason=None):
+def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, usage=None, reason=None,
+                 head_checked=None, read_info=None):
     """The record the host writes. NO_VERDICT carries `reason` and no findings."""
     tokens = {"prompt": 0, "completion": 0, "total": 0}
     if usage is not None:
@@ -149,6 +161,12 @@ def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, u
         "seconds": round(float(seconds), 1),
         "tokens": tokens,
     }
+    if head_checked is not None:
+        rec["head_checked"] = head_checked
+    info = read_info if read_info is not None else usage
+    if info is not None:
+        rec["files_read"] = info["files_read"]
+        rec["read_outside_diff"] = info["read_outside_diff"]
     if answer is not None:
         rec["verdict"] = answer["verdict"]
         rec["findings"] = answer["findings"]

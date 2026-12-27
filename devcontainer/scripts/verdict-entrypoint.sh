@@ -25,8 +25,11 @@
 # here because the Dependabot reviewer has its own suite. A change to one of
 # the two must be looked at in the other.
 #
-# Then the process drops to `agent` (setpriv keeps the supplementary group of
-# the ollama key), starts the provider daemon, and runs verdict_agent.py.
+# Then the process drops to `agent` (runuser, one way), starts the provider
+# daemon, and runs verdict_agent.py. The provider key pair is a copy owned by
+# the host user, which is `agent` in here (beside_review.py provider_mounts), so
+# no group is needed to read it. The process refuses to run as any user but
+# root (first step) or as `agent` after that step.
 set -euo pipefail
 
 FRAG_FILE_RE='^server=/[a-z0-9]([a-z0-9.-]*[a-z0-9])?/9\.9\.9\.9$'
@@ -106,16 +109,11 @@ verdict_firewall() {
     echo "  verdict egress: tcp/443 only to the ${CFGMS_VERDICT_PROVIDER} hosts ($(echo $hosts)); DNS out only for uid ${dns_uid}"
 }
 
-# exec_as_agent keeps the supplementary groups podman gave this container (the
-# group of the ollama key); `runuser -u agent` would reset them.
+# One-way drop to `agent`. CFGMS_VERDICT_DROPPED=1 tells the second run of this
+# script that the firewall step above has been done as root; a run as any other
+# user without it refuses to start (no firewall, no model call).
 exec_as_agent() {
-    local agent_groups gid
-    agent_groups="$(id -G agent | tr ' ' ',')"
-    for gid in $(id -G); do
-        [[ "$gid" -eq 0 ]] || agent_groups+=",${gid}"
-    done
-    exec setpriv --reuid=agent --regid=agent --groups="$agent_groups" -- \
-        env HOME=/home/agent USER=agent LOGNAME=agent "$@"
+    exec runuser -u agent -- env CFGMS_VERDICT_DROPPED=1 "$@"
 }
 
 if [[ "${CFGMS_VERDICT_ENTRYPOINT_SOURCE_ONLY:-}" == "1" ]]; then
@@ -135,6 +133,9 @@ if [[ "$(id -u)" -eq 0 ]]; then
     fi
     verdict_firewall || exit 1
     exec_as_agent "$0" "$@"
+elif [[ "${CFGMS_VERDICT_DROPPED:-}" != 1 ]]; then
+    echo "ERROR: not started as root, so the egress firewall was not set up; refusing to start" >&2
+    exit 1
 fi
 
 mkdir -p /tmp/ollama-models
