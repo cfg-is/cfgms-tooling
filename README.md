@@ -1116,8 +1116,10 @@ tool.
 From a cfgms checkout:
 
 ```bash
-./.claude/tooling/scripts/tests/run-tooling-tests.sh [--group claude-tooling,security-review,devinfra]
+./.claude/tooling/scripts/tests/run-tooling-tests.sh [--group claude-tooling,security-review,devinfra] [--shard K/N]
 ```
+
+`--shard K/N` runs shard K of N; every test unit runs in exactly one shard. The workflow runs 4 shards, and the `tooling-tests` check is green only when all four are `success`. The last job compares the units that each shard ran with `run-tooling-tests.sh --list-units` (`scripts/tests/shard-compare.sh`): a missing, doubled or unreported unit makes it red. With no option, everything runs.
 
 ## License
 

@@ -7,8 +7,17 @@
 # checkout that has this repository mounted at .claude/tooling, because the
 # tooling operates on that tree.
 #
-# Usage: .claude/tooling/scripts/tests/run-tooling-tests.sh [--group <name>[,<name>...]]
+# Usage: .claude/tooling/scripts/tests/run-tooling-tests.sh [--group <name>[,<name>...]] [--shard K/N] [--list-units]
 #   Groups: claude-tooling, security-review, devinfra. No flag runs all of them.
+#   --shard K/N runs shard K of N (1 <= K <= N). Every unit runs in exactly one shard:
+#   a unit is one TOOLING_TABLE entry, one pipeline suite file or one devcontainer suite
+#   file. Units are spread over the shards by the measured seconds in shard-weights.txt
+#   (greedy, heaviest first); a unit that is not listed there gets a default weight and
+#   still runs. test_shard_partition_is_complete proves the shards together are the whole
+#   list. The workflow runs the shards as a matrix; no --shard runs everything.
+#   Proof from what RAN: with TOOLING_RAN_FILE=<file> each finished unit is appended to
+#   that file; --list-units prints every unit of a full run and exits; shard-compare.sh
+#   checks the union of the ran files against that list (nothing missing, nothing twice).
 #
 # The runner refuses to start (exit 2) when .claude/tooling, or .claude, is a
 # symbolic link: the tooling must be a real directory inside the cfgms
@@ -53,10 +62,27 @@ log_skip() {
 }
 
 VALID_GROUPS=(claude-tooling security-review devinfra)
+# --shard K/N (empty = run everything). SHARD_OF maps a unit id to its shard once the
+# assignment is loaded (shard_load_assignment).
+SHARD_INDEX=""
+SHARD_TOTAL=""
+LIST_UNITS=""
+# Read once from TOOLING_RAN_FILE, then removed from the environment: a suite that
+# starts a runner of its own must not write into this runner's list.
+SHARD_RAN_FILE="${TOOLING_RAN_FILE:-}"
+unset TOOLING_RAN_FILE
+# Table functions that apply --shard to their own suites inside. They run in EVERY shard
+# and are not units themselves (a unit that only one shard ran would drop the suites
+# of all the other shards).
+SHARD_INNER_FNS=" test_claude_pipeline_suites test_devcontainer_suites "
+declare -A SHARD_OF=()
+SHARD_WEIGHTS_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/shard-weights.txt"
+# Suites that run CPU-count at a time count this fraction of their seconds (4 CPUs on GitHub).
+SHARD_PARALLEL=4
 declare -A SELECTED_GROUPS=()
 
 usage() {
-    echo "Usage: $0 [--group <name>[,<name>...]]" >&2
+    echo "Usage: $0 [--group <name>[,<name>...]] [--shard K/N] [--list-units]" >&2
     echo "  Valid groups: ${VALID_GROUPS[*]}" >&2
 }
 
@@ -76,6 +102,25 @@ while [[ $# -gt 0 ]]; do
                     echo "❌ Unknown --group value: '${_g}'" >&2; usage; exit 1
                 fi
             done
+            shift 2
+            ;;
+        --list-units)
+            LIST_UNITS=1
+            shift
+            ;;
+        --shard)
+            if [[ $# -lt 2 ]]; then
+                echo "❌ --shard requires a value (K/N)" >&2
+                usage
+                exit 1
+            fi
+            if [[ ! "$2" =~ ^([1-9][0-9]*)/([1-9][0-9]*)$ ]] || (( BASH_REMATCH[1] > BASH_REMATCH[2] )); then
+                echo "❌ --shard value must be K/N with 1 <= K <= N, got: '$2'" >&2
+                usage
+                exit 1
+            fi
+            SHARD_INDEX="${BASH_REMATCH[1]}"
+            SHARD_TOTAL="${BASH_REMATCH[2]}"
             shift 2
             ;;
         *)
@@ -3241,16 +3286,27 @@ test_claude_pipeline_suites() {
 
     local suite base found=0
     local -a suites=()
-    for suite in "$tests_dir"/*.test.sh "$tests_dir"/test-*.sh "$tests_dir"/test-*.py; do
-        [[ -f "$suite" ]] || continue
+    while IFS= read -r suite; do
         suites+=("$suite")
-    done
+    done < <(list_pipeline_suites "$tests_dir")
     found=${#suites[@]}
 
     if [[ $found -eq 0 ]]; then
         log_test "Testing .claude pipeline suites..."
         log_fail "no suites matched in ${tests_dir} — the glob or the layout changed"
         return
+    fi
+
+    # --shard: keep only this shard's suites (the check above ran on the whole list).
+    if [[ -n "$SHARD_TOTAL" ]]; then
+        local -a mine=()
+        for suite in "${suites[@]}"; do
+            if shard_selects "suite:${suite##*/}"; then mine+=("$suite"); fi
+        done
+        suites=("${mine[@]+"${mine[@]}"}")
+        if [[ ${#suites[@]} -eq 0 ]]; then
+            return
+        fi
     fi
 
     local parallel
@@ -3297,6 +3353,7 @@ test_claude_pipeline_suites() {
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
         took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
+        shard_record "suite:${base}"
 
         case "$(pipeline_suite_result_kind "$rc")" in
             pass)
@@ -3355,6 +3412,9 @@ test_claude_pipeline_suites() {
 # than only ever exercised against the real suites.
 run_devcontainer_suites() {
     local suites_dir="$1"
+    # "shard" as the second argument applies --shard to the suites found (only the
+    # wrapper for the real directory asks for it; the discovery tests use throwaway dirs).
+    local shard_filter="${2:-}"
 
     if [[ ! -d "$suites_dir" ]]; then
         log_test "Testing .claude/tooling/devcontainer suites..."
@@ -3364,15 +3424,25 @@ run_devcontainer_suites() {
 
     local suite
     local -a suites=()
-    for suite in "$suites_dir"/*_test.sh; do
-        [[ -f "$suite" ]] || continue
+    while IFS= read -r suite; do
         suites+=("$suite")
-    done
+    done < <(list_devcontainer_suites "$suites_dir")
 
     if [[ ${#suites[@]} -eq 0 ]]; then
         log_test "Testing .claude/tooling/devcontainer suites..."
         log_fail "no suites matched in ${suites_dir} — the glob or the layout changed"
         return
+    fi
+
+    if [[ "$shard_filter" == "shard" && -n "$SHARD_TOTAL" ]]; then
+        local -a mine=()
+        for suite in "${suites[@]}"; do
+            if shard_selects "dev:${suite##*/}"; then mine+=("$suite"); fi
+        done
+        suites=("${mine[@]+"${mine[@]}"}")
+        if [[ ${#suites[@]} -eq 0 ]]; then
+            return
+        fi
     fi
 
     local parallel
@@ -3425,6 +3495,7 @@ run_devcontainer_suites() {
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
         took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
+        [[ "$shard_filter" == "shard" ]] && shard_record "dev:${base}"
 
         # Exit 77 is the suite's explicit skip signal ("SKIP: <tool> not
         # installed"). Handled here, before pipeline_suite_result_kind, which
@@ -3556,7 +3627,7 @@ FIXTURE
             pipeline_suite_failure_lines parallel_suite_mark_start parallel_suite_mark_end \
             parallel_suite_secs parallel_suite_kill_tree parallel_suite_on_stop \
             parallel_suite_stop_trap_set parallel_suite_stop_trap_clear parallel_suite_throttle \
-            run_devcontainer_suites
+            list_devcontainer_suites run_devcontainer_suites
         printf 'run_devcontainer_suites "$1"\n'
     } > "$dir/loop.sh"
 
@@ -3603,7 +3674,7 @@ FIXTURE
 test_devcontainer_suites() {
     local suites_dir
     suites_dir="${REPO_ROOT}/.claude/tooling/devcontainer"
-    run_devcontainer_suites "$suites_dir"
+    run_devcontainer_suites "$suites_dir" shard
 }
 
 # AC2 (Issue #4163) discovery proof: run_devcontainer_suites must actually
@@ -4034,7 +4105,173 @@ test_runtime_guard_blocks_unfaked_calls() {
     log_pass "runtime guard: unfaked docker/podman calls fail and are logged; a fake wins; a host docker file is not read"
 }
 
+# ---- --shard K/N ------------------------------------------------------------
+# Units: fn:<TOOLING_TABLE function>, suite:<pipeline suite file>, dev:<devcontainer suite
+# file>. The one list of what exists is shard_units_list; the assignment is a pure function
+# of that list and shard-weights.txt, so every shard computes the same answer and each
+# unit lands in exactly one shard, whatever the weights say.
+
+list_pipeline_suites() {
+    local dir="$1" f
+    for f in "$dir"/*.test.sh "$dir"/test-*.sh "$dir"/test-*.py; do
+        [[ -f "$f" ]] || continue
+        printf '%s\n' "$f"
+    done
+}
+
+list_devcontainer_suites() {
+    local dir="$1" f
+    for f in "$dir"/*_test.sh; do
+        [[ -f "$f" ]] || continue
+        printf '%s\n' "$f"
+    done
+}
+
+# shard_units_list <pipeline-suites-dir> <devcontainer-dir>: every unit, one per line.
+shard_units_list() {
+    local entry f
+    for entry in "${TOOLING_TABLE[@]}"; do
+        [[ "$SHARD_INNER_FNS" == *" ${entry%%:*} "* ]] && continue
+        printf 'fn:%s\n' "${entry%%:*}"
+    done
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && printf 'suite:%s\n' "${f##*/}"
+    done < <(list_pipeline_suites "$1")
+    while IFS= read -r f; do
+        [[ -n "$f" ]] && printf 'dev:%s\n' "${f##*/}"
+    done < <(list_devcontainer_suites "$2")
+}
+
+# shard_assign <N> [weights-file]: reads unit ids on stdin, prints "<unit>\t<shard>" for
+# every one. Heaviest unit first, each to the lightest shard so far; ties go to the lower
+# shard number and the lower unit name, so the answer never changes between runs.
+shard_assign() {
+    local n="$1" weights="${2:-$SHARD_WEIGHTS_FILE}"
+    [[ -f "$weights" ]] || weights=/dev/null
+    LC_ALL=C awk -v wf="$weights" -v par="$SHARD_PARALLEL" '
+        BEGIN {
+            while ((getline line < wf) > 0) {
+                if (line ~ /^[ \t]*#/ || line ~ /^[ \t]*$/) continue
+                split(line, a, /[ \t]+/)
+                if (a[1] != "" && a[2] != "") w[a[1]] = a[2]
+            }
+        }
+        {
+            id = $1; k = id; sub(/:.*/, "", k)
+            base = (id in w) ? w[id] : ((k == "fn") ? 0.2 : 20)
+            eff = (k == "fn") ? base : base / par
+            printf "%s\t%.3f\n", id, eff
+        }' \
+        | LC_ALL=C sort -t$'\t' -k2,2nr -k1,1 \
+        | LC_ALL=C awk -F'\t' -v n="$n" '
+            { b = 1; for (i = 2; i <= n; i++) if (load[i] < load[b]) b = i
+              load[b] += $2; print $1 "\t" b }'
+}
+
+shard_load_assignment() {
+    local id k
+    SHARD_OF=()
+    while IFS=$'\t' read -r id k; do
+        SHARD_OF["$id"]="$k"
+    done < <(shard_units_list "$REPO_ROOT/.claude/tooling/scripts/tests" "$REPO_ROOT/.claude/tooling/devcontainer" \
+        | shard_assign "$SHARD_TOTAL")
+}
+
+# shard_selects <unit>: true when no --shard was given, or the unit is in this shard.
+# A unit the assignment does not know (a throwaway directory inside a self-test) is
+# selected: it can only run more often, never be left out.
+# shard_record <unit>: append a finished unit to $TOOLING_RAN_FILE (when set).
+shard_record() {
+    [[ -n "$SHARD_RAN_FILE" ]] || return 0
+    printf '%s\n' "$1" >> "$SHARD_RAN_FILE"
+}
+
+shard_selects() {
+    [[ -z "$SHARD_TOTAL" ]] && return 0
+    [[ -z "${SHARD_OF[$1]:-}" ]] && return 0
+    [[ "${SHARD_OF[$1]}" == "$SHARD_INDEX" ]]
+}
+
+# The shards together are the whole list, with nothing twice and nothing left out; also
+# when a suite file is added. Runs on throwaway directories and on the real ones.
+test_shard_partition_is_complete() {
+    log_test "Testing: --shard K/N covers every unit exactly once, also when a suite file is added..."
+    local tmp round n k units assigned got again bad count id fails=0
+    tmp=$(mktemp -d)
+    mkdir -p "$tmp/tests" "$tmp/dev"
+    touch "$tmp/tests/a.test.sh" "$tmp/tests/test-b.sh" "$tmp/tests/test-c.py" \
+        "$tmp/tests/notes.txt" "$tmp/tests/helper.sh" "$tmp/dev/x_test.sh" "$tmp/dev/readme.md"
+    local -a dirs_t=("$tmp/tests" "$tmp/tests" "$REPO_ROOT/.claude/tooling/scripts/tests")
+    local -a dirs_d=("$tmp/dev" "$tmp/dev" "$REPO_ROOT/.claude/tooling/devcontainer")
+    local -a rounds=(before after real)
+    local r
+    for r in 0 1 2; do
+        round="${rounds[$r]}"
+        if [[ "$round" == "after" ]]; then
+            touch "$tmp/tests/zz-added.test.sh" "$tmp/tests/test-added.py" "$tmp/dev/y_test.sh"
+        fi
+        units=$(shard_units_list "${dirs_t[$r]}" "${dirs_d[$r]}" | LC_ALL=C sort)
+        if [[ -z "$units" ]]; then
+            log_fail "shard partition (${round}): no units listed"
+            fails=1
+            continue
+        fi
+        if [[ "$round" == "before" && "$units" == *"notes.txt"* ]]; then
+            log_fail "shard partition: a file that is not a suite was listed"
+            fails=1
+        fi
+        if [[ "$round" == "after" ]] && ! grep -qx "suite:zz-added.test.sh" <<< "$units"; then
+            log_fail "shard partition: the added suite file is not in the unit list"
+            fails=1
+        fi
+        for n in 1 2 3 4 5 8; do
+            assigned=$(printf '%s\n' "$units" | shard_assign "$n")
+            got=$(cut -f1 <<< "$assigned" | LC_ALL=C sort)
+            if [[ "$got" != "$units" ]]; then
+                log_fail "shard partition (${round}, N=${n}): the shards together are not the whole list (a unit is missing or twice)"
+                fails=1
+            fi
+            bad=$(awk -F'\t' -v n="$n" '$2 < 1 || $2 > n || $2 !~ /^[0-9]+$/' <<< "$assigned")
+            if [[ -n "$bad" ]]; then
+                log_fail "shard partition (${round}, N=${n}): a unit has no valid shard: ${bad%%$'\n'*}"
+                fails=1
+            fi
+            again=$(printf '%s\n' "$units" | shard_assign "$n")
+            if [[ "$again" != "$assigned" ]]; then
+                log_fail "shard partition (${round}, N=${n}): the assignment is not stable between two calls"
+                fails=1
+            fi
+            # Through shard_selects, as the runner uses it: each unit is selected by exactly one K.
+            local -A SHARD_OF=()
+            local SHARD_TOTAL="$n" SHARD_INDEX=""
+            while IFS=$'\t' read -r id k; do SHARD_OF["$id"]="$k"; done <<< "$assigned"
+            while IFS= read -r id; do
+                count=0
+                for ((k = 1; k <= n; k++)); do
+                    SHARD_INDEX="$k"
+                    if shard_selects "$id"; then count=$((count + 1)); fi
+                done
+                if [[ "$count" -ne 1 ]]; then
+                    log_fail "shard partition (${round}, N=${n}): ${id} is selected by ${count} shards"
+                    fails=1
+                fi
+            done <<< "$units"
+        done
+    done
+    # A unit missing from the weights file is still assigned (default weight).
+    assigned=$(printf 'fn:no_such_function\nsuite:no-such-suite.test.sh\n' | shard_assign 3 "$tmp/no-such-weights.txt")
+    if [[ "$(cut -f1 <<< "$assigned" | LC_ALL=C sort | tr '\n' ' ')" != "fn:no_such_function suite:no-such-suite.test.sh " ]]; then
+        log_fail "shard partition: a unit without a weight is not assigned"
+        fails=1
+    fi
+    rm -rf "$tmp"
+    if [[ $fails -eq 0 ]]; then
+        log_pass "shard partition: N=1..8 cover every unit exactly once on a temp tree, with a suite file added, and on the real tree"
+    fi
+}
+
 TOOLING_TABLE=(
+    "test_shard_partition_is_complete:claude-tooling"
     "test_runtime_guard_blocks_unfaked_calls:claude-tooling"
     "test_suites_source_runtime_guard:claude-tooling"
     "test_runner_refuses_symlinked_tooling:claude-tooling"
@@ -4111,16 +4348,31 @@ validate_tooling_table() {
 }
 validate_tooling_table
 
+if [[ -n "$LIST_UNITS" ]]; then
+    shard_units_list "$REPO_ROOT/.claude/tooling/scripts/tests" "$REPO_ROOT/.claude/tooling/devcontainer" | LC_ALL=C sort
+    exit 0
+fi
+
 echo "🔍 cfgms-tooling test suite"
 echo "==========================="
 echo ""
+
+if [[ -n "$SHARD_TOTAL" ]]; then
+    shard_load_assignment
+    echo "🧩 shard ${SHARD_INDEX}/${SHARD_TOTAL}"
+    echo ""
+fi
 
 for entry in "${TOOLING_TABLE[@]}"; do
     fn="${entry%%:*}"
     grp="${entry#*:}"
     [[ -n "${SELECTED_GROUPS[$grp]:-}" ]] || continue
+    if [[ "$SHARD_INNER_FNS" != *" ${fn} "* ]]; then
+        shard_selects "fn:${fn}" || continue
+    fi
     export TOOLING_TEST_RUNTIME_GUARD_SUITE="run-tooling-tests.sh:${fn}"
     "$fn"
+    if [[ "$SHARD_INNER_FNS" != *" ${fn} "* ]]; then shard_record "fn:${fn}"; fi
 done
 check_runtime_guard_log
 
