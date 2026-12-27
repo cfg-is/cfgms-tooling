@@ -7404,7 +7404,10 @@ for r in runs:
   beside-review)
     # `beside-review --budget`: the use and the limits per provider, no run
     if [[ "${1:-}" == "--budget" ]]; then
-      exec python3 -I "$(dirname "${BASH_SOURCE[0]}")/beside_review.py" --budget --routing "${REPO_ROOT}/.claude/model-routing.yaml"
+      # `beside-review --budget --rebuild` adds the sums up again from the records first (the way out of sums_gone)
+      rebuild_flag=()
+      [[ "${2:-}" == "--rebuild" ]] && rebuild_flag=(--rebuild)
+      exec python3 -I "$(dirname "${BASH_SOURCE[0]}")/beside_review.py" --budget ${rebuild_flag[@]+"${rebuild_flag[@]}"} --routing "${REPO_ROOT}/.claude/model-routing.yaml"
     fi
     # A reviewer on another provider, only recorded (scripts/beside_review.py).
     # The private-range check at the top of this script already refused a

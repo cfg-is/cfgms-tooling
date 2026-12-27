@@ -65,26 +65,7 @@ class Parse(unittest.TestCase):
 
 
 class ProxyCount(unittest.TestCase):
-    def test_a_model_call_is_counted_and_written_when_it_comes(self):
-        import tempfile
-        d = tempfile.mkdtemp()
-        use = os.path.join(d, "proxy-use.json")
-        st = bp.Stats(os.path.join(d, "stats.json"), use)
-        self.assertFalse(os.path.exists(use))
-        st.count_call(4000)
-        self.assertEqual(json.load(open(use)), {"model_calls": 1, "request_bytes": 4000})
-        st.count_call(2000)
-        self.assertEqual(json.load(open(use)), {"model_calls": 2, "request_bytes": 6000})
-        self.assertEqual(bu.proxy_usage(d), (2, 1500))   # bytes / 4 = the prompt tokens, an estimate
-        import shutil
-        shutil.rmtree(d)
-
-    def test_the_proxy_counts_in_its_handler_after_the_body_check_and_before_the_forward(self):
-        import inspect
-        src = inspect.getsource(bp.handle)
-        self.assertEqual(src.count("count_call"), 1)
-        self.assertLess(src.index("body_refusal"), src.index("count_call"))
-        self.assertLess(src.index("count_call"), src.index("connect_upstream()"))
+    """The proxy file as the host reads it (the behaviour of the proxy itself is in test-beside-proxy-limits.py)."""
 
     def test_only_the_model_path_is_counted(self):
         self.assertEqual(bp.MODEL_CALL_PATHS, {"/v1internal:streamGenerateContent"})
@@ -95,7 +76,7 @@ class ProxyCount(unittest.TestCase):
         open(os.path.join(d, bu.PROXY_USE), "w").write("{x")
         with self.assertRaises(bu.Unknown):
             bu.work_usage(d)
-        open(os.path.join(d, bu.PROXY_USE), "w").write(json.dumps({"model_calls": -1, "request_bytes": 4}))
+        open(os.path.join(d, bu.PROXY_USE), "w").write(json.dumps({"model_calls": -1, "prompt_tokens": 4}))
         with self.assertRaises(bu.Unknown):
             bu.work_usage(d)
 
@@ -104,10 +85,22 @@ class ProxyCount(unittest.TestCase):
         d = tempfile.mkdtemp()
         os.makedirs(os.path.join(d, "out"))
         json.dump({"turns": 3, "tokens_prompt": 5000}, open(os.path.join(d, "out", "usage.json"), "w"))
-        json.dump({"model_calls": 7, "request_bytes": 8000}, open(os.path.join(d, bu.PROXY_USE), "w"))
+        json.dump({"model_calls": 7, "prompt_tokens": 2000}, open(os.path.join(d, bu.PROXY_USE), "w"))
         self.assertEqual(bu.work_usage(d), (7, 5000))
-        json.dump({"model_calls": 1, "request_bytes": 80000}, open(os.path.join(d, bu.PROXY_USE), "w"))
+        json.dump({"model_calls": 1, "prompt_tokens": 20000}, open(os.path.join(d, bu.PROXY_USE), "w"))
         self.assertEqual(bu.work_usage(d), (3, 20000))
+
+    def test_the_refusal_of_the_proxy_is_read_from_its_file(self):
+        import tempfile
+        d = tempfile.mkdtemp()
+        self.assertEqual(bu.proxy_refusal(d), "")
+        for body, want in (({"budget_refused": True, "quota_refused": ""}, "budget_reached"),
+                           ({"budget_refused": False, "quota_refused": "weekly_9_percent_left"}, "quota_low"),
+                           ({"budget_refused": False, "quota_refused": ""}, "")):
+            json.dump(body, open(os.path.join(d, bu.PROXY_USE), "w"))
+            self.assertEqual(bu.proxy_refusal(d), want)
+        open(os.path.join(d, bu.PROXY_USE), "w").write("{x")
+        self.assertEqual(bu.proxy_refusal(d), "")
 
 
 class Host(th.HostBase):
@@ -157,7 +150,7 @@ class Host(th.HostBase):
         self.refused(self.run_cmd("agy"))
 
     def test_a_missing_command_ends_the_run_by_the_mounts_not_by_the_check(self):
-        m, rec = self.record(self.run_cmd("agy", env={"CFGMS_BESIDE_AGY_BIN": os.path.join(self.tmp, "nope")}))
+        m, rec = self.record(self.run_cmd("agy", env={"WRAP_AGY_BIN": os.path.join(self.tmp, "nope")}))
         self.assertEqual(rec["reason"], "cli_unavailable")
 
     def test_the_check_does_not_touch_the_other_providers(self):
@@ -174,7 +167,7 @@ class Host(th.HostBase):
         self.assertEqual(bu.read_provider(self.usage, "agy")[0]["requests"], 4)
 
     def test_the_proxy_count_of_a_finished_run_replaces_the_smaller_count_of_its_container(self):
-        # the proxy saw 9 model calls and 400000 bytes (100000 tokens); the container reported 4 turns and 1000 tokens
+        # the proxy saw 9 model calls and 100000 prompt tokens; the container reported 4 turns and 1000 tokens
         wrap = os.path.join(self.tmp, "wrap_proxy.py")
         open(wrap, "w").write("import json, os, sys\n"
                               "sys.path.insert(0, %r)\n"
@@ -183,7 +176,7 @@ class Host(th.HostBase):
                               "orig = br.run_container\n"
                               "def rc(*a, **k):\n"
                               "    code = orig(*a, **k)\n"
-                              "    json.dump({'model_calls': 9, 'request_bytes': 400000}, open(os.path.join(a[10], bu.PROXY_USE), 'w'))\n"
+                              "    json.dump({'model_calls': 9, 'prompt_tokens': 100000}, open(os.path.join(a[10], bu.PROXY_USE), 'w'))\n"
                               "    return code\n"
                               "br.run_container = rc\n"
                               "sys.exit(br.main(sys.argv[1:]))\n" % th.SCRIPTS)
@@ -199,7 +192,7 @@ class Host(th.HostBase):
         # a run whose process is gone: no container file, no usage from the container, only what the proxy counted
         work = os.path.join(self.state, ".work", "dead1")
         os.makedirs(os.path.join(work, "proxy"))
-        json.dump({"model_calls": 9, "request_bytes": 400000}, open(os.path.join(work, bu.PROXY_USE), "w"))
+        json.dump({"model_calls": 9, "prompt_tokens": 100000}, open(os.path.join(work, bu.PROXY_USE), "w"))
         os.makedirs(os.path.join(self.usage, ".runs"))
         json.dump({"provider": "agy", "model": "gemini-4-hydrogen-low", "pid": 2 ** 22 + 5, "start": "none", "work": work,
                    "reserved": [60, 2000000]}, open(os.path.join(self.usage, ".runs", "dead1.json"), "w"))
@@ -224,9 +217,166 @@ class Host(th.HostBase):
         br.strip_work(work)
         self.assertEqual(sorted(os.listdir(work)), ["out", bu.PROXY_USE])
 
-    def test_the_proxy_gets_the_file_to_count_into(self):
+    def test_the_proxy_is_started_with_the_reservation_of_the_run(self):
+        # what is reserved for the run (BUDGET) is what the proxy is told: calls and prompt tokens
+        work = os.path.join(self.tmp, "w2")
+        os.makedirs(os.path.join(work, "sock"))
+        open(os.path.join(work, "sock", "p.sock"), "w").close()
+        seen = {}
+
+        class Dummy:
+            def poll(self):
+                return None
+
+        def popen(argv, **k):
+            seen["argv"] = argv
+            return Dummy()
+        keep = (br.subprocess.run, br.subprocess.Popen, list(br.BUDGET))
+        br.subprocess.run = lambda *a, **k: None
+        br.subprocess.Popen = popen
+        br.BUDGET[:] = [33, 444444]
+        try:
+            self.assertIsNone(br.start_proxy(work, "/nowhere/login", "m"))
+        finally:
+            br.subprocess.run, br.subprocess.Popen = keep[0], keep[1]
+            br.BUDGET[:] = keep[2]
+            br.PROXY["proc"] = None
+        argv = seen["argv"]
+        self.assertEqual(argv[argv.index("--max-calls") + 1], "33")
+        self.assertEqual(argv[argv.index("--max-tokens") + 1], "444444")
+        self.assertEqual(argv[argv.index("--use") + 1], os.path.join(work, bu.PROXY_USE))
+
+    def wrap_after_run(self, proxy_file, scenario):
+        """A start of agy where the proxy file says what the proxy did during the run."""
+        self.h.scenario(scenario)
+        wrap = os.path.join(self.tmp, "wrap_after.py")
+        open(wrap, "w").write("import json, os, sys\n"
+                              "sys.path.insert(0, %r)\n"
+                              "import beside_review as br\nimport beside_usage as bu\n"
+                              "bu.usage_root = lambda: os.environ['WRAP_USAGE_DIR']\n"
+                              "orig = br.run_container\n"
+                              "def rc(*a, **k):\n"
+                              "    code = orig(*a, **k)\n"
+                              "    json.dump(%r, open(os.path.join(a[10], bu.PROXY_USE), 'w'))\n"
+                              "    return code\n"
+                              "br.run_container = rc\n"
+                              "sys.exit(br.main(sys.argv[1:]))\n" % (th.SCRIPTS, proxy_file))
+        argv = [sys.executable, "-I", wrap, "123", "--role", "acceptance-review", "--provider", "agy", "--model", "gemini-x",
+                "--role-prompt", os.path.join(self.tmp, "role.md")]
+        p = subprocess.run(argv, env=self.h.env, capture_output=True, text=True, timeout=60)
+        return self.h.load_record(p.stdout)[1]
+
+    def test_a_run_the_proxy_stopped_for_its_budget_ends_budget_reached(self):
+        rec = self.wrap_after_run({"model_calls": 3, "prompt_tokens": 900, "budget_refused": True, "quota_refused": ""}, "none")
+        self.assertEqual((rec["verdict"], rec["reason"]), ("NO_VERDICT", "budget_reached"))
+        self.assertEqual(rec["use"]["requests"], 3)
+
+    def test_a_run_the_proxy_stopped_for_the_quota_ends_quota_low(self):
+        rec = self.wrap_after_run({"model_calls": 3, "prompt_tokens": 900, "budget_refused": False,
+                                   "quota_refused": "weekly_9_percent_left"}, "none")
+        self.assertEqual((rec["verdict"], rec["reason"]), ("NO_VERDICT", "quota_low"))
+
+    def test_a_run_that_still_gave_an_answer_keeps_its_verdict(self):
+        rec = self.wrap_after_run({"model_calls": 3, "prompt_tokens": 900, "budget_refused": True, "quota_refused": ""}, "good")
+        self.assertEqual(rec["verdict"], "FAIL")
+
+    def test_no_variable_names_the_agy_command_or_home_or_the_proxy_trace(self):
         src = open(os.path.join(th.SCRIPTS, "beside_review.py")).read()
-        self.assertIn('"--use", os.path.join(work, bu.PROXY_USE)', src)
+        for name in ("CFGMS_BESIDE_AGY_BIN", "CFGMS_BESIDE_AGY_HOME", "CFGMS_BESIDE_PROXY_TRACE"):
+            self.assertNotIn(name, src)
+        # behaviour: a variable of that name changes nothing (the stand-in is named only through the wrapper)
+        m, rec = self.record(self.run_cmd("agy", env={"CFGMS_BESIDE_AGY_BIN": os.path.join(self.tmp, "nope"),
+                                                     "CFGMS_BESIDE_AGY_HOME": os.path.join(self.tmp, "elsewhere")}))
+        self.assertEqual(rec["verdict"], "FAIL")
+        self.assertFalse(os.path.exists(os.path.join(self.tmp, "elsewhere")))
+
+    def wrap_failing(self, which):
+        wrap = os.path.join(self.tmp, "wrap_fail.py")
+        open(wrap, "w").write("import errno, os, sys\n"
+                              "sys.path.insert(0, %r)\n"
+                              "import beside_review as br\nimport beside_usage as bu\n"
+                              "bu.usage_root = lambda: os.environ['WRAP_USAGE_DIR']\n"
+                              "which = %r\n"
+                              "real_write, real_add = bu._write, bu._add_nolock\n"
+                              "def w(path, data):\n"
+                              "    if which == 'reserve' and '.runs' in path:\n"
+                              "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                              "    return real_write(path, data)\n"
+                              "def a(*x):\n"
+                              "    if which == 'finish':\n"
+                              "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                              "    return real_add(*x)\n"
+                              "bu._write, bu._add_nolock = w, a\n"
+                              "sys.exit(br.main(sys.argv[1:]))\n" % (th.SCRIPTS, which))
+        argv = [sys.executable, "-I", wrap, "123", "--role", "acceptance-review", "--provider", "ollama",
+                "--model", "glm-5.3-flash:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")]
+        return subprocess.run(argv, env=self.h.env, capture_output=True, text=True, timeout=60)
+
+    def test_a_full_disk_at_the_reservation_is_a_named_refusal_with_the_way_out(self):
+        p = self.wrap_failing("reserve")
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertIn("BESIDE_REFUSED:123:budget_unknown reason=io_enospc way_out:", p.stdout)
+        self.assertIn("Free disk space", p.stdout)
+        self.assertNotIn("Traceback", p.stderr)
+        self.assertEqual(self.runs(), [])
+
+    def test_a_full_disk_at_the_end_of_a_run_is_named_in_the_record_and_is_no_traceback(self):
+        p = self.wrap_failing("finish")
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertNotIn("Traceback", p.stderr)
+        rec = self.h.load_record(p.stdout)[1]
+        self.assertIn("budget_unknown reason=io_enospc way_out:", rec["budget"])
+
+    def test_an_oserror_in_reserve_finish_settle_add_and_rebuild_is_unknown_with_the_reason(self):
+        blocker = os.path.join(self.tmp, "afile")
+        open(blocker, "w").write("x")
+        root = os.path.join(blocker, "usage")   # a folder below a file: every write fails with an OSError
+        limits = bu.parse_spec(None)
+        calls = (lambda: bu.reserve(root, "ollama", "m", limits, "r1", "/w"),
+                 lambda: bu.finish(root, "r1", "ollama", "m", (1, 1, 1)),
+                 lambda: bu.settle_dead(root),
+                 lambda: bu.add(root, "ollama", "m", 1, 1, 1),
+                 lambda: bu.rebuild(root, self.state))
+        for call in calls:
+            with self.assertRaises(bu.Unknown) as cm:
+                call()
+            self.assertTrue(str(cm.exception).startswith("io_"), str(cm.exception))
+
+    def test_sums_gone_names_the_repair_and_the_repair_adds_the_month_up_again(self):
+        m, rec = self.record(self.run_cmd("ollama", "glm-5.3-flash:cloud"))
+        day, month = bu.read(self.usage, "ollama", "glm-5.3-flash:cloud")
+        want = (month["runs"], month["requests"], month["prompt_tokens"], month["completion_tokens"])
+        self.assertEqual(want[0], 1)
+        pdir = bu.provider_dir(self.usage, "ollama")
+        for n in os.listdir(pdir):
+            if n.startswith("month-"):
+                os.unlink(os.path.join(pdir, n))
+        p = self.run_cmd("ollama", "glm-5.3-flash:cloud")
+        self.assertEqual(p.returncode, 3, p.stderr)
+        self.assertIn("BESIDE_REFUSED:123:budget_unknown reason=sums_gone way_out:", p.stdout)
+        self.assertIn("agent-dispatch.sh beside-review --budget --rebuild", p.stdout)
+        routing = os.path.join(self.tmp, "r.yaml")
+        open(routing, "w").write("segments:\n  acceptance-review: { model: sonnet }\n")
+        q = subprocess.run([sys.executable, "-I", tb.WRAPPER, "--budget", "--rebuild", "--routing", routing],
+                           env=self.h.env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(q.returncode, 0, q.stderr)
+        self.assertIn("rebuilt from the records: 1 runs added up, 0 records skipped", q.stdout)
+        day2, month2 = bu.read(self.usage, "ollama", "glm-5.3-flash:cloud")
+        self.assertEqual((month2["runs"], month2["requests"], month2["prompt_tokens"], month2["completion_tokens"]), want)
+        self.assertEqual(bu.read_provider(self.usage, "ollama")[1]["runs"], 1)
+        self.assertEqual(self.record(self.run_cmd("ollama", "glm-5.3-flash:cloud"))[1]["verdict"], "FAIL")
+
+    def test_a_rebuild_never_makes_a_sum_smaller_and_skips_what_it_cannot_read(self):
+        bu.add(self.usage, "ollama", "glm-5.3-flash:cloud", 500, 9000, 10)
+        d = os.path.join(self.state, "1", "a" * 40)
+        os.makedirs(d)
+        day = bu.today()
+        name = day.replace("-", "") + "T010101Z-1-aa.json"
+        json.dump({"provider": "ollama", "model": "glm-5.3-flash:cloud", "use": {"requests": 2, "prompt_tokens": 30, "completion_tokens": 4}},
+                  open(os.path.join(d, name), "w"))
+        open(os.path.join(d, day.replace("-", "") + "T010102Z-1-bb.json"), "w").write("{x")
+        self.assertEqual(bu.rebuild(self.usage, self.state), (1, 1))
+        self.assertEqual(bu.read(self.usage, "ollama", "glm-5.3-flash:cloud")[0]["requests"], 500)
 
     def test_a_variable_cannot_raise_the_agy_slots(self):
         self.assertEqual(br.PROVIDER_SLOTS["agy"], 1)

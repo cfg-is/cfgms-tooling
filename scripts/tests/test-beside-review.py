@@ -72,6 +72,12 @@ with open(WRAPPER, "w") as _fh:
             bu.today = lambda: os.environ["WRAP_TODAY"]
         if os.environ.get("WRAP_ROUTING"):
             br.ROUTING = os.environ["WRAP_ROUTING"]
+        if os.environ.get("WRAP_AGY_BIN"):
+            br.agy_binary = lambda: os.environ["WRAP_AGY_BIN"]
+        if os.environ.get("WRAP_AGY_HOME"):
+            br.agy_login_home = lambda: os.environ["WRAP_AGY_HOME"]
+        if os.environ.get("WRAP_PROXY_TRACE"):
+            br.PROXY_TRACE = os.environ["WRAP_PROXY_TRACE"]
         sys.exit(br.main(sys.argv[1:]))
         """) % (SCRIPTS, os.path.join(WRAP_DIR, "usage")))
 atexit.register(shutil.rmtree, WRAP_DIR, ignore_errors=True)
@@ -1851,7 +1857,7 @@ class Host(unittest.TestCase):
         p = self.run_cmd()
         self.assertEqual(p.returncode, 0, p.stderr)
         _, rec = self.load_record(p.stdout)
-        self.assertEqual(rec.get("budget"), "budget_unknown")
+        self.assertTrue(rec.get("budget", "").startswith("budget_unknown reason="), rec.get("budget"))
         runs = os.listdir(os.path.join(self.usage, ".runs"))
         self.assertEqual(len(runs), 1)                         # its use could not be added: the run file stays
         w = os.path.join(self.state, ".work", runs[0][:-5])

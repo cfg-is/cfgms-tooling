@@ -29,13 +29,16 @@ A provider may add its own check (`PROVIDER_CHECKS`): may I start, and why not.
 """
 import contextlib
 import datetime
+import errno
 import fcntl
+import functools
 import glob
 import json
 import os
 import pwd
 import re
 import secrets
+import subprocess
 import sys
 
 # One review: at most 70 requests and 3 million prompt tokens
@@ -174,8 +177,8 @@ PROXY_USE = "proxy-use.json"   # in the work folder: written by the host proxy o
 
 
 def proxy_usage(path):
-    """(model calls, estimated prompt tokens) the host proxy of the work folder saw; (0, 0) when there is no
-    proxy file. The proxy writes it when a request COMES, so a killed run counts. A bad file raises Unknown."""
+    """(model calls, prompt tokens) the host proxy of the work folder saw; (0, 0) when there is no proxy file.
+    The proxy writes it when a request COMES, so a killed run counts. A bad file raises Unknown."""
     try:
         with open(os.path.join(path, PROXY_USE), encoding="utf-8") as fh:
             u = json.load(fh)
@@ -183,10 +186,23 @@ def proxy_usage(path):
         return 0, 0
     except (OSError, ValueError):
         raise Unknown("usage")
-    c, b = (u.get("model_calls"), u.get("request_bytes")) if isinstance(u, dict) else (None, None)
-    if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (c, b)):
+    c, t = (u.get("model_calls"), u.get("prompt_tokens")) if isinstance(u, dict) else (None, None)
+    if not all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in (c, t)):
         raise Unknown("usage")
-    return c, b // CHARS_PER_TOKEN
+    return c, t
+
+
+def proxy_refusal(path):
+    """Why the proxy of the work folder refused a model call: "budget_reached", "quota_low", or "" (none, or
+    the file cannot be read)."""
+    try:
+        with open(os.path.join(path, PROXY_USE), encoding="utf-8") as fh:
+            u = json.load(fh)
+    except (OSError, ValueError):
+        return ""
+    if not isinstance(u, dict):
+        return ""
+    return "budget_reached" if u.get("budget_refused") is True else "quota_low" if u.get("quota_refused") else ""
 
 
 def work_usage(path):
@@ -391,6 +407,21 @@ def settle_dead(root, day=None, live=is_live, gone=None):
         raise bad
 
 
+def agy_quota(binp, home):
+    """(may start, why not) from `agy usage` run on the host (a quota question, no model call) with the small
+    environment of the proxy. The login file is never written here. Anything unreadable is no start."""
+    env = {k: os.environ[k] for k in ("PATH", "LANG", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY") if k in os.environ}
+    env["HOME"] = home
+    try:
+        p = subprocess.run([binp, "usage"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                           stderr=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return False, "usage_unreadable"
+    if p.returncode != 0:
+        return False, "usage_unreadable"
+    return agy_may_start(p.stdout[:65536].decode("utf-8", "replace"))
+
+
 def agy_may_start(text):
     """(may start, why not) from the text `agy usage` printed: tab-separated lines of group, limit name,
     percent left, reset time. The Gemini group must have a weekly and a five-hour line, both readable, and
@@ -498,9 +529,80 @@ def report(root, routing, records_base=None, segment="acceptance-review"):
     return lines or ["no provider is set to run beside the Claude reviewer and nothing has been used"]
 
 
+def way_out(reason):
+    """What to do when a sum, a run file or a limit cannot be read: plain text for the refusal line."""
+    reason = str(reason)
+    if reason.startswith("io_"):
+        return ("the usage folder (~/.local/state/cfgms/beside-usage) cannot be read or written (" + reason + "). "
+                "Free disk space, or fix the owner and the mode of the folder, then start again")
+    if reason == "sums_gone":
+        return ("the sums of this month are gone but the records of runs are there. Run: "
+                "agent-dispatch.sh beside-review --budget --rebuild (it adds the month up again from the records)")
+    if reason == "unsettled":
+        return ("a run that was killed could not be settled. Run: agent-dispatch.sh beside-review --budget, "
+                "fix the file it names, then start again")
+    return ("a sum, a run file or a limit cannot be read (" + reason + "). Run: agent-dispatch.sh beside-review --budget; "
+            "it names the broken file. Fix or remove that file, then start again")
+
+
+def _io(fn):
+    """OSError (a full disk, a wrong owner) is Unknown with the reason, never a traceback."""
+    @functools.wraps(fn)
+    def wrapper(*a, **k):
+        try:
+            return fn(*a, **k)
+        except OSError as e:
+            raise Unknown("io_" + errno.errorcode.get(e.errno, "error").lower()) from e
+    return wrapper
+
+
+def rebuild(root, records_base):
+    """Add the sums up again from the records of the runs (state/<pr>/<head>/<time>-...json, `use` in each): for
+    each model and provider, each day and month that has records, a sum is set to the larger of what is there and
+    what the records give (use is never made smaller). Returns (records counted, records skipped)."""
+    totals = {}
+    counted = skipped = 0
+    for f in sorted(glob.glob(os.path.join(glob.escape(records_base), "*", "*", "*.json"))):
+        m = re.match(r"([0-9]{4})([0-9]{2})([0-9]{2})T[0-9]{6}Z-", os.path.basename(f))
+        if not m:
+            continue
+        try:
+            with open(f, encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            skipped += 1
+            continue
+        if not isinstance(rec, dict) or "use" not in rec:
+            continue
+        use = rec["use"]
+        prov, model = rec.get("provider"), rec.get("model")
+        vals = [use.get(k) if isinstance(use, dict) else None for k in ("requests", "prompt_tokens", "completion_tokens")]
+        if (not isinstance(prov, str) or not isinstance(model, str) or prov == "claude"
+                or not all(isinstance(v, int) and not isinstance(v, bool) and v >= 0 for v in vals)):
+            skipped += 1
+            continue
+        day = f"{m.group(1)}-{m.group(2)}-{m.group(3)}"
+        for d in (model_dir(root, prov, model), provider_dir(root, prov)):
+            for name in (f"day-{day}.json", f"month-{day[:7]}.json"):
+                t = totals.setdefault(os.path.join(d, name), {k: 0 for k in KEYS})
+                t["runs"] += 1
+                for k, v in zip(KEYS[1:], vals):
+                    t[k] += v
+        counted += 1
+    with locked(root):
+        for path, t in sorted(totals.items()):
+            os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+            old = _load(path)
+            _write(path, {k: max(old[k], t[k]) for k in KEYS})
+    return counted, skipped
+
+
 def new_run_id(pr, head):
     return f"{pr}-{head[:8]}-{secrets.token_hex(4)}"
 
+
+for _name in ("read", "read_provider", "add", "finish", "reserve", "settle_dead", "room", "known_models", "rebuild"):
+    globals()[_name] = _io(globals()[_name])
 
 if __name__ == "__main__":
     # beside_usage.py show <provider> <model>: the sums of today and this month

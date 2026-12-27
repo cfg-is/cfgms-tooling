@@ -25,11 +25,17 @@ request it:
   - strips server-side tools of the model (web search, URL reading, code
     execution) from a JSON request body, and counts that;
   - never logs a header or a body; it keeps counters only;
-  - limits the number of requests and the size of a request body.
+  - limits the number of requests and the size of a request body;
+  - holds the run to what the host reserved for it (RunLimits): each MODEL call is counted before it goes out,
+    and refused with 429 beyond the reserved calls and the reserved prompt tokens (an estimate from the size of
+    the request, corrected by the usage in the answer when it can be read); the setup calls have a small limit
+    of their own; and for agy the percent left of the quota is asked again on the host after every N model
+    calls or M seconds, and below the floor no further model call goes out.
 It exits when its parent exits.
 
 Usage (by beside_review.py only):
-  beside_proxy.py serve --socket <path> --cert <pem> --key <pem> --login <file> --stats <file>
+  beside_proxy.py serve --socket <path> --cert <pem> --key <pem> --login <file> --stats <file> \
+      --max-calls <n> --max-tokens <n> [--setup-max <n>] [--use <file>] [--recheck-calls <n>] [--recheck-seconds <n>]
   beside_proxy.py make-ca <dir>        writes ca.pem, ca.key, server.pem, server.key (mode 600)
 """
 import argparse
@@ -51,6 +57,7 @@ ALLOWED = [
     ("POST", re.compile(r"/v1internal:(loadCodeAssist|fetchAvailableModels|fetchUserInfo|fetchAdminControls|streamGenerateContent)")),
 ]
 MAX_REQUESTS = 400
+SETUP_MAX = 40   # calls that are not model calls (loadCodeAssist and so on) in one run
 MODEL_CALL_PATHS = {"/v1internal:streamGenerateContent"}   # the requests that spend model quota
 MAX_BODY = 16 << 20
 MAX_HEADER = 64 << 10
@@ -382,29 +389,101 @@ def clean_key(method, path):
     return re.sub(r"[^A-Za-z0-9/:._ -]", "?", f"{method[:10]} {path}")[:120]
 
 
+CHARS_PER_TOKEN = 4   # the estimate for a request body: the same as the Ollama loop uses
+PROMPT_TOKENS_RE = re.compile(rb'"promptTokenCount"\s*:\s*([0-9]{1,12})')
+
+
+class RunLimits:
+    """What the host reserved for this run, held HERE (the container cannot hold itself to it).
+
+    A model call is counted before it goes out, with the estimate size/4; beyond the reserved calls or the
+    reserved prompt tokens it is refused. The count is written to `use_path` at once (counts only), so a run that
+    is killed still counts: the host adds the file to the sums. For agy the quota is asked again every
+    `recheck_calls` model calls or `recheck_seconds` seconds; a quota that is below the floor, or cannot be
+    read, refuses every further model call."""
+
+    def __init__(self, use_path, max_calls, max_tokens, setup_max, quota=None, recheck_calls=10, recheck_seconds=300,
+                 clock=time.monotonic):
+        self.use_path = use_path
+        self.max_calls, self.max_tokens, self.setup_max = int(max_calls), int(max_tokens), int(setup_max)
+        self.quota = quota
+        self.recheck_calls, self.recheck_seconds, self.clock = int(recheck_calls), float(recheck_seconds), clock
+        self.lock = threading.Lock()
+        self.check_lock = threading.Lock()
+        self.calls = self.tokens = self.setup = self.since = 0
+        self.last = clock()
+        self.budget_refused = False
+        self.quota_refused = ""
+
+    def _write(self):
+        if not self.use_path:
+            return
+        tmp = self.use_path + ".tmp"
+        with open(tmp, "w") as fh:
+            json.dump({"model_calls": self.calls, "prompt_tokens": self.tokens, "budget_refused": self.budget_refused,
+                       "quota_refused": self.quota_refused}, fh)
+        os.replace(tmp, self.use_path)
+
+    def admit_setup(self):
+        with self.lock:
+            if self.setup >= self.setup_max:
+                return False
+            self.setup += 1
+            return True
+
+    def _due(self):
+        with self.lock:
+            return bool(self.quota) and (self.since >= self.recheck_calls or self.clock() - self.last >= self.recheck_seconds)
+
+    def _recheck(self):
+        if not self._due():
+            return
+        with self.check_lock:
+            if not self._due():
+                return   # another request asked while this one waited
+            try:
+                ok, why = self.quota()
+            except Exception:
+                ok, why = False, "usage_unreadable"
+            with self.lock:
+                self.since = 0
+                self.last = self.clock()
+                if not ok:
+                    self.quota_refused = (why if isinstance(why, str) and why else "quota_low")[:60]
+                    self._write()
+
+    def admit_model(self, nbytes):
+        """(None, estimate) when the model call may go out, and it is counted; else ("budget" or "quota", 0)."""
+        self._recheck()
+        with self.lock:
+            if self.quota_refused:
+                return "quota", 0
+            est = int(nbytes) // CHARS_PER_TOKEN + 1
+            if self.calls + 1 > self.max_calls or self.tokens + est > self.max_tokens:
+                self.budget_refused = True
+                self._write()
+                return "budget", 0
+            self.calls += 1
+            self.tokens += est
+            self.since += 1
+            self._write()
+            return None, est
+
+    def correct(self, estimate, real):
+        """The answer told the real prompt tokens of the call: replace the estimate."""
+        with self.lock:
+            self.tokens = max(0, self.tokens - int(estimate) + int(real))
+            self._write()
+
+
 class Stats:
     """Counters only. Never a header, a body, a query or a token."""
 
-    def __init__(self, path, use_path=""):
+    def __init__(self, path):
         self.path = path
-        self.use_path = use_path   # the model calls and request bytes, counted when a request comes (a killed run counts)
-        self.calls = 0
-        self.call_bytes = 0
         self.lock = threading.Lock()
         self.d = {"refused_projects": 0, "refused_models": [], "refused_connections": 0, "dropped_headers": [], "requests": 0, "forwarded": 0, "refused": 0, "refused_paths": [], "paths": {}, "body_keys": [],
                   "tool_keys": [], "stripped_server_tools": 0, "uninspected_bodies": 0, "body_types": [], "no_token": 0, "upstream_errors": 0, "answered_locally": 0, "scrubbed_fields": 0, "scrubbed_keys": [], "header_forms": []}
-
-    def count_call(self, nbytes):
-        """One model call is about to be forwarded: counted BEFORE the call, written at once. Counts only."""
-        if not self.use_path:
-            return
-        with self.lock:
-            self.calls += 1
-            self.call_bytes += int(nbytes)
-            tmp = self.use_path + ".tmp"
-            with open(tmp, "w") as fh:
-                json.dump({"model_calls": self.calls, "request_bytes": self.call_bytes}, fh)
-            os.replace(tmp, self.use_path)
 
     def add(self, **inc):
         with self.lock:
@@ -598,6 +677,8 @@ def handle(conn, ctx, login_file, stats, counter, renew):
         stats.note_path(method, path)
         ok = (hmap.get("host", "").split(":")[0].lower() == UPSTREAM_HOST
               and any(m == method and rx.fullmatch(path) for m, rx in ALLOWED))
+        if ok and not over and path not in MODEL_CALL_PATHS and not counter["limits"].admit_setup():
+            over = True   # the setup calls of one run have a small limit of their own
         if over or not ok:
             stats.refused(method, path)
             stats.flush()
@@ -635,8 +716,14 @@ def handle(conn, ctx, login_file, stats, counter, renew):
             _reply(tls, 403, "Refused")
             return
         body, removed, keys, tkeys = strip_server_tools(body, obj)
+        est = 0
         if path in MODEL_CALL_PATHS:
-            stats.count_call(len(body))
+            why_not, est = counter["limits"].admit_model(len(body))
+            if why_not:
+                stats.refused(method, path)
+                stats.flush()
+                _reply(tls, 429, "Refused")
+                return
         stats.note_keys("body_keys", keys)
         stats.note_keys("tool_keys", tkeys)
         if removed:
@@ -692,6 +779,7 @@ def handle(conn, ctx, login_file, stats, counter, renew):
             head_out = f"HTTP/1.1 {resp.status} {resp.reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in rh) + "Connection: close\r\n\r\n"
             tls.sendall(head_out.encode("latin-1", "replace"))
             sent = 0
+            tail = b""
             while True:
                 chunk = resp.read1(65536) if hasattr(resp, "read1") else resp.read(65536)
                 if not chunk:
@@ -699,7 +787,12 @@ def handle(conn, ctx, login_file, stats, counter, renew):
                 sent += len(chunk)
                 if sent > MAX_RESPONSE:
                     break
+                if est:
+                    tail = (tail + chunk)[-4096:]
                 tls.sendall(chunk)
+            found = PROMPT_TOKENS_RE.findall(tail) if est else []
+            if found:
+                counter["limits"].correct(est, int(found[-1]))
         except (OSError, http.client.HTTPException, ssl.SSLError):
             stats.add(upstream_errors=1)
             _reply(tls, 502, "Bad Gateway")
@@ -717,7 +810,14 @@ def serve(args):
     ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     ctx.load_cert_chain(args.cert, args.key)
     ctx.set_alpn_protocols(["http/1.1"])
-    stats = Stats(args.stats, getattr(args, "use", "") or "")
+    stats = Stats(args.stats)
+    quota = None
+    if args.agy_bin:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import beside_usage as bu
+        quota = lambda: bu.agy_quota(args.agy_bin, args.agy_home)   # noqa: E731
+    limits = RunLimits(args.use, args.max_calls, args.max_tokens, args.setup_max, quota, args.recheck_calls,
+                       args.recheck_seconds)
     stats.flush()
     parent = os.getppid()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -729,7 +829,7 @@ def serve(args):
     os.chmod(args.socket, 0o666)  # the folder is the access control: only the container mounts it
     srv.listen(32)
     srv.settimeout(1.0)
-    counter = {"n": 0, "lock": threading.Lock(), "projects": set(),
+    counter = {"n": 0, "lock": threading.Lock(), "projects": set(), "limits": limits,
                "models": {m for m in (getattr(args, "model", "") or "").split(",") if m}}
     slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
 
@@ -766,6 +866,11 @@ def main(argv):
         sv.add_argument("--" + a, required=True)
     sv.add_argument("--model", default="")
     sv.add_argument("--use", default="")
+    sv.add_argument("--max-calls", dest="max_calls", type=int, required=True)
+    sv.add_argument("--max-tokens", dest="max_tokens", type=int, required=True)
+    sv.add_argument("--setup-max", dest="setup_max", type=int, default=SETUP_MAX)
+    sv.add_argument("--recheck-calls", dest="recheck_calls", type=int, default=10)
+    sv.add_argument("--recheck-seconds", dest="recheck_seconds", type=float, default=300.0)
     sv.add_argument("--agy-bin", default="")
     sv.add_argument("--agy-home", default="")
     args = ap.parse_args(argv)

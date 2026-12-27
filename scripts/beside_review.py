@@ -62,6 +62,8 @@ REPO = "cfg-is/cfgms"
 ROLE_AGENTS = {"acceptance-review": "acceptance-reviewer"}
 PROVIDERS = ("ollama", "agy", "codex")
 # requests at one time on this host, for each provider
+# agy has ONE slot on purpose: the quota (percent left) is read before a start, and starts that come at one moment
+# would all read the same percent. One slot at a time makes each start see the use of the one before it.
 PROVIDER_SLOTS = {"ollama": 3, "agy": 1, "codex": 1}
 PR_RE = re.compile(r"[1-9][0-9]{0,8}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}")
@@ -694,6 +696,7 @@ AGY_TOKEN_REL = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-to
 AGY_SCOPE_REL = os.path.join(".config", "antigravity", "credential-user-scope")
 MIN_SECRET_LEN = 16
 PROXY = {"proc": None, "stats": None}
+PROXY_TRACE = None
 
 
 def _json_walk(node, visit):
@@ -722,11 +725,12 @@ def _private_dirs(*paths):
 
 
 def agy_login_home():
-    return os.environ.get("CFGMS_BESIDE_AGY_HOME") or os.path.expanduser("~")
+    """The home of the account that runs this program (no variable names another one; a test patches this)."""
+    return pwd.getpwuid(os.getuid()).pw_dir
 
 
 def agy_binary():
-    found = os.environ.get("CFGMS_BESIDE_AGY_BIN") or shutil.which("agy")
+    found = shutil.which("agy")   # no variable names another command; a test patches this function
     return os.path.realpath(found) if found else None
 
 
@@ -818,16 +822,16 @@ def start_proxy(work, login_file, model=None):
         return "proxy_start_failed"
     sock = os.path.join(sdir, "p.sock")
     PROXY["stats"] = os.path.join(pdir, "stats.json")
-    trace = os.environ.get("CFGMS_BESIDE_PROXY_TRACE")
-    if trace:  # a test hook: one line for each proxy start
-        with open(trace, "a") as fh:
+    if PROXY_TRACE:  # a test sets this module value: one line for each proxy start
+        with open(PROXY_TRACE, "a") as fh:
             fh.write("start\n")
     try:
         PROXY["proc"] = subprocess.Popen(
             [sys.executable, "-I", tool, "serve", "--socket", sock, "--cert", os.path.join(pdir, "server.pem"),
              "--key", os.path.join(pdir, "server.key"), "--login", login_file, "--stats", PROXY["stats"],
              "--agy-bin", agy_binary() or "", "--agy-home", agy_login_home(), "--model", model or "",
-             "--use", os.path.join(work, bu.PROXY_USE)],
+             "--use", os.path.join(work, bu.PROXY_USE),
+             "--max-calls", str(max(0, BUDGET[0])), "--max-tokens", str(max(0, BUDGET[1]))],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     except OSError:
         return "proxy_start_failed"
@@ -887,21 +891,12 @@ def agy_mounts(tooling, work, timeout, model=None):
 
 
 def agy_check():
-    """(may start, why not) for agy: `agy usage` on the host (a quota question, no model call), with the small
-    environment the proxy uses. The login file is never written here. Anything unreadable is no start."""
+    """(may start, why not) for agy: the quota question (bu.agy_quota) on the host. The proxy asks it again
+    during the run. Anything unreadable is no start."""
     binp = agy_binary()
     if not binp or not os.path.isfile(binp):
         return True, ""   # no command to ask: agy_mounts ends the run with cli_unavailable before anything starts
-    env = {k: os.environ[k] for k in ("PATH", "LANG", "SSH_CONNECTION", "SSH_CLIENT", "SSH_TTY") if k in os.environ}
-    env["HOME"] = agy_login_home()
-    try:
-        p = subprocess.run([binp, "usage"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
-                           stderr=subprocess.DEVNULL, timeout=120)
-    except (OSError, subprocess.TimeoutExpired):
-        return False, "usage_unreadable"
-    if p.returncode != 0:
-        return False, "usage_unreadable"
-    return bu.agy_may_start(p.stdout[:65536].decode("utf-8", "replace"))
+    return bu.agy_quota(binp, agy_login_home())
 
 
 bu.PROVIDER_CHECKS["agy"] = agy_check
@@ -1108,18 +1103,32 @@ def default_role_prompt(role):
     return os.path.join(root, ROLE_AGENTS[role] + ".md")
 
 
+def refusal_unknown(pr, e):
+    """The refusal line of a sum, a run file or a limit that cannot be read: the reason and the way out."""
+    return f"BESIDE_REFUSED:{pr}:budget_unknown reason={e} way_out: {bu.way_out(e)}"
+
+
 def main(argv):
     if argv == ["--sweep"]:
         # cleanup-stale of agent-dispatch.sh: leftovers after a reboot or a kill
         sweep_work(state_dir())
         return 0
     if argv[:1] == ["--budget"]:
-        # the use and the limits of every provider except claude, no run
-        routing = argv[2] if len(argv) == 3 and argv[1] == "--routing" else default_routing()
+        # the use and the limits of every provider except claude, no run. --rebuild first adds the sums up again
+        # from the records of the runs (the way out of `sums_gone`).
+        rest = argv[1:]
+        rebuild = rest[:1] == ["--rebuild"]
+        if rebuild:
+            rest = rest[1:]
+        routing = rest[1] if len(rest) == 2 and rest[0] == "--routing" else default_routing()
+        lines = []
         try:
-            lines = bu.report(bu.usage_root(), routing, state_dir())
-        except bu.Unknown:
-            lines = ["budget_unknown"]
+            if rebuild:
+                n, skipped = bu.rebuild(bu.usage_root(), state_dir())
+                lines.append(f"rebuilt from the records: {n} runs added up, {skipped} records skipped")
+            lines += bu.report(bu.usage_root(), routing, state_dir())
+        except bu.Unknown as e:
+            lines.append(f"budget_unknown reason={e} way_out: {bu.way_out(e)}")
         for text in lines:
             print(text)
         return 0
@@ -1157,6 +1166,7 @@ def main(argv):
     checked = None
     usage = None
     finish_failed = False
+    finish_error = None  # why the use of the run could not be added
     ran = None  # the use of this run, read before the work folder is removed
     counted = None  # (day sums, month sums) once the use of this run is added
     run_id = None
@@ -1167,8 +1177,8 @@ def main(argv):
         limits = bu.parse_spec(bc.budget_spec(routing, a.role, a.provider, a.model))
         if a.limits is not None:
             limits = bu.lowest(limits, bu.parse_spec(a.limits))
-    except bu.Unknown:
-        print(f"BESIDE_REFUSED:{pr}:budget_unknown")
+    except bu.Unknown as e:
+        print(refusal_unknown(pr, e))
         return 3
     for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sg, _on_signal)
@@ -1194,8 +1204,8 @@ def main(argv):
                 raise bu.Unknown("unsettled")
             BUDGET[:] = bu.room(uroot, a.provider, a.model, limits, records_base=base)
             day, month = bu.read(uroot, a.provider, a.model)
-        except bu.Unknown:
-            print(f"BESIDE_REFUSED:{pr}:budget_unknown")
+        except bu.Unknown as e:
+            print(refusal_unknown(pr, e))
             return 3
         if BUDGET[0] <= 0 or BUDGET[1] <= 0:
             print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
@@ -1223,8 +1233,8 @@ def main(argv):
         try:
             BUDGET[:] = bu.reserve(uroot, a.provider, a.model, limits, run_id, work, records_base=base)
             day, month = bu.read(uroot, a.provider, a.model)
-        except bu.Unknown:
-            print(f"BESIDE_REFUSED:{pr}:budget_unknown")
+        except bu.Unknown as e:
+            print(refusal_unknown(pr, e))
             return 3
         if BUDGET[0] <= 0 or BUDGET[1] <= 0:
             print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
@@ -1246,8 +1256,9 @@ def main(argv):
         if not vc.HEAD_RE.fullmatch(head):
             print(f"BESIDE_REFUSED:{pr}:{nv}")
             return 3
+        stopped = bu.proxy_refusal(work) if work else ""   # the proxy refused model calls: that is the reason
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
-                                 seconds=time.monotonic() - started, reason=str(nv), head_checked=checked,
+                                 seconds=time.monotonic() - started, reason=stopped or str(nv), head_checked=checked,
                                  read_info=read_usage_info(out) if out else None)
         if nv.rejected is not None:
             record["rejected_answer"] = nv.rejected
@@ -1283,9 +1294,9 @@ def main(argv):
                 # the use replaces the reservation: added and the run file removed in one step
                 counted = bu.finish(uroot, run_id, a.provider, a.model,
                                     (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else None)
-            except bu.Unknown:
+            except bu.Unknown as e:
                 counted = None  # the run file stays: the next start settles it from the kept folder
-                finish_failed = True
+                finish_failed, finish_error = True, e
                 keep = True
         if work and os.path.isdir(work):
             if keep:
@@ -1297,14 +1308,16 @@ def main(argv):
     if counted is None and not finish_failed:
         try:
             counted = bu.finish(uroot, run_id or "none", a.provider, a.model, (0, 0, 0))
-        except bu.Unknown:
-            finish_failed = True
+        except bu.Unknown as e:
+            finish_failed, finish_error = True, e
     run_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else (0, 0, 0)
     try:
         day, month = counted if counted is not None else bu.read(uroot, a.provider, a.model)
-    except bu.Unknown:
+    except bu.Unknown as e:
         day = month = {"requests": 0, "prompt_tokens": 0}
-        record["budget"] = "budget_unknown"
+        record["budget"] = f"budget_unknown reason={e} way_out: {bu.way_out(e)}"
+    if finish_error is not None and "budget" not in record:
+        record["budget"] = f"budget_unknown reason={finish_error} way_out: {bu.way_out(finish_error)}"
     record["use"] = {"requests": run_use[0], "prompt_tokens": run_use[1], "completion_tokens": run_use[2],
                      "day_requests": day["requests"], "day_prompt_tokens": day["prompt_tokens"]}
     if LAST_TAIL[0]:

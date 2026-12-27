@@ -74,8 +74,8 @@ class HostBase(unittest.TestCase):
         self.login_path = os.path.join(self.agy_home, ".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
         self.write_agy_login(50)
         self.trace = os.path.join(self.tmp, "proxy-trace")
-        self.h.env.update({"CFGMS_BESIDE_AGY_HOME": self.agy_home, "CFGMS_BESIDE_AGY_BIN": os.path.join(self.stand, "agy"),
-                           "CFGMS_BESIDE_TIMEOUT_SECONDS": "1500", "CFGMS_BESIDE_PROXY_TRACE": self.trace,
+        self.h.env.update({"WRAP_AGY_HOME": self.agy_home, "WRAP_AGY_BIN": os.path.join(self.stand, "agy"),
+                           "CFGMS_BESIDE_TIMEOUT_SECONDS": "1500", "WRAP_PROXY_TRACE": self.trace,
                            "WRAP_USAGE_DIR": os.path.join(self.tmp, "usage")})
 
     def tearDown(self):
@@ -269,7 +269,7 @@ class HostAgy(HostBase):
         m, rec = self.record(self.run_cmd("agy"))
         self.assertEqual(rec["reason"], "credential_unavailable")
         self.write_agy_login(50)
-        m, rec = self.record(self.run_cmd("agy", env={"CFGMS_BESIDE_AGY_BIN": os.path.join(self.tmp, "nope")}))
+        m, rec = self.record(self.run_cmd("agy", env={"WRAP_AGY_BIN": os.path.join(self.tmp, "nope")}))
         self.assertEqual(rec["reason"], "cli_unavailable")
         self.assertEqual(self.runs(), [])
         self.assertEqual(self.proxy_starts(), 0)

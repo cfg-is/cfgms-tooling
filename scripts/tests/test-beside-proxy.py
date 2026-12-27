@@ -74,6 +74,7 @@ LISTED = "/v1internal:streamGenerateContent"
 class Upstream(http.server.BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.1"
     seen = []
+    parts = None   # a test sets the chunks of the model answer
 
     def log_message(self, *a):
         pass
@@ -89,7 +90,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
             self.send_response(200)
             self.send_header("Transfer-Encoding", "chunked")
             self.end_headers()
-            for part in (b"data: one\n\n", b"data: two\n\n"):
+            for part in (Upstream.parts or (b"data: one\n\n", b"data: two\n\n")):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
             self.wfile.write(b"0\r\n\r\n")
         elif self.path.startswith("/v1internal:loadCodeAssist"):
@@ -169,7 +170,8 @@ class ProxyTests(unittest.TestCase):
         with open(self.login, "w") as fh:
             json.dump({"token": {"access_token": ACCESS, "refresh_token": REFRESH, "expiry": expiry_in(minutes)}}, fh)
 
-    def start(self, agy=False, model=""):
+    def start(self, agy=False, model="", max_calls=1000, max_tokens=10 ** 9, setup_max=1000, recheck_calls=10,
+              recheck_seconds=300.0, use=None):
         class A:
             pass
         a = A()
@@ -178,6 +180,9 @@ class ProxyTests(unittest.TestCase):
         a.agy_bin = os.path.join(self.stand, "agy") if agy else ""
         a.agy_home = self.tmp
         a.model = model
+        a.max_calls, a.max_tokens, a.setup_max = max_calls, max_tokens, setup_max
+        a.recheck_calls, a.recheck_seconds = recheck_calls, recheck_seconds
+        a.use = use if use is not None else os.path.join(self.tmp, "proxy-use.json")
         self.thread = threading.Thread(target=bp.serve, args=(a,), daemon=True)
         self.thread.start()
         end = time.monotonic() + 10
