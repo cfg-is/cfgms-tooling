@@ -1,0 +1,387 @@
+#!/usr/bin/env python3
+"""
+Tests: slice-check (devcontainer/fsm/slice-check) and the stamp rule of
+slice-submit.
+
+The workspace is a small git repository whose Makefile has the targets of the
+checks; `go` and `golangci-lint` are fakes on PATH that log what they were
+called with and fail when a marker file says so. Each test fails when its rule
+is undone:
+
+  * all checks run, none stops at the first failure, a failing check prints its
+    findings, and a clean run prints a few lines;
+  * a Makefile without a target skips that check with a line;
+  * a second call for the same tree is remembered (no check runs again);
+  * the stamp is for one tree: an untracked file changes the id, an ignored
+    file does not, and slice-submit sends NO request without a stamp (exit 2);
+  * --unchecked is the way out (reason sent in request.json);
+  * a docs-only slice skips the Go checks;
+  * the id of slice-check and the id of slice-submit are the same;
+  * the git index of the workspace is not changed;
+  * the time budget ends a call with exit 3, and the next call goes on.
+"""
+import importlib.machinery
+import importlib.util
+import json
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+FSM = Path(__file__).resolve().parents[2] / "devcontainer" / "fsm"
+CHECK = FSM / "slice-check"
+SUBMIT = FSM / "slice-submit"
+GIT = shutil.which("git")
+
+MAKEFILE = """\
+%(targets)s
+"""
+
+FAKE_GO = r"""#!/bin/bash
+# fake go: `go list` names packages; `go vet` logs and fails on a marker
+echo "go $GOOS $*" >> "$FAKE_LOG"
+case "$1" in
+  list)
+    last="${@: -1}"
+    if [ "$last" = "./..." ]; then
+      printf 'x/pkg/a\nx/pkg/b x/pkg/a\nx/pkg/c x/pkg/b\n'
+    else
+      for d in "$@"; do case "$d" in ./*|.) printf 'x/%s\n' "${d#./}";; esac; done
+    fi ;;
+  vet)
+    if [ -e "$FAKE_FAIL_VET_$GOOS" ] 2>/dev/null; then :; fi
+    marker="$FAKE_DIR/fail-vet-$GOOS"
+    if [ -e "$marker" ]; then echo "pkg/a/a.go:3:1: undefined: foo (GOOS=$GOOS)"; exit 1; fi ;;
+esac
+exit 0
+"""
+
+FAKE_LINT = r"""#!/bin/bash
+echo "golangci-lint $*" >> "$FAKE_LOG"
+case "$1" in config) exit 0;; esac
+if [ -e "$FAKE_DIR/fail-lint" ]; then echo "pkg/a/a.go:9:2: ineffectual assignment (ineffassign)"; exit 1; fi
+exit 0
+"""
+
+ALL_TARGETS = ("check-gosec-load-length", "complexity-check", "duplication-check",
+               "lint-log-injection", "check-license-headers", "check-architecture")
+
+
+def load(path, name):
+    loader = importlib.machinery.SourceFileLoader(name, str(path))
+    spec = importlib.util.spec_from_loader(name, loader)
+    mod = importlib.util.module_from_spec(spec)
+    exec(compile(path.read_text(), str(path), "exec"), mod.__dict__)
+    return mod
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="slice-check-test-"))
+        self.ws = self.tmp / "ws"
+        self.ws.mkdir()
+        self.fake = self.tmp / "fake"
+        self.fake.mkdir()
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log = self.fake / "log"
+        self.log.write_text("")
+        self.state = self.tmp / "state"
+        self.out = self.tmp / "out"
+        self.ctx = self.tmp / "ctx"
+        for name, body in (("go", FAKE_GO), ("golangci-lint", FAKE_LINT)):
+            (self.bin / name).write_text(body)
+            (self.bin / name).chmod(0o755)
+        self.env = {
+            "PATH": f"{self.bin}:/usr/bin:/bin", "HOME": str(self.tmp), "FAKE_LOG": str(self.log),
+            "FAKE_DIR": str(self.fake), "GIT_CONFIG_NOSYSTEM": "1",
+            "GIT_AUTHOR_NAME": "t", "GIT_AUTHOR_EMAIL": "t@example.com",
+            "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
+            "CFGMS_FSM_WORKSPACE": str(self.ws), "CFGMS_SLICE_CHECK_DIR": str(self.state),
+            "CFGMS_FSM_OUT": str(self.out), "CFGMS_FSM_CONTEXT": str(self.ctx),
+        }
+        self.git("init", "-q", "-b", "main")
+        self.write_makefile(ALL_TARGETS)
+        self.write("README.md", "base\n")
+        self.write(".gitignore", "ignored/\n")
+        self.git("add", "Makefile", "README.md", ".gitignore")
+        self.git("commit", "-q", "-m", "base")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def git(self, *args):
+        return subprocess.run([GIT, "-C", str(self.ws), *args], env=self.env, check=True,
+                              capture_output=True, text=True).stdout
+
+    def write(self, rel, text):
+        p = self.ws / rel
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text(text)
+
+    def write_makefile(self, targets, failing=None):
+        """Each target logs its name and prints a line; `failing` maps a target
+        to the text it prints before it exits 1."""
+        failing = failing or {}
+        lines = []
+        for t in targets:
+            lines.append(f"{t}:")
+            lines.append(f"\t@echo 'make {t}' >> '{self.log}'")
+            if t in failing:
+                lines.append(f"\t@printf '%s\\n' {json.dumps(failing[t])}; exit 1")
+            else:
+                lines.append(f"\t@echo 'ok {t}'")
+        self.write("Makefile", "\n".join(lines) + "\n")
+
+    def go_change(self):
+        self.write("pkg/a/a.go", "package a\n")
+
+    def run_check(self, *args, extra_env=None):
+        env = dict(self.env, **(extra_env or {}))
+        return subprocess.run([sys.executable, "-I", str(CHECK), *args], env=env,
+                              capture_output=True, text=True, timeout=120)
+
+    def calls(self):
+        return self.log.read_text().splitlines()
+
+    def stamps(self):
+        d = self.state / "stamps"
+        return sorted(p.name for p in d.iterdir()) if d.exists() else []
+
+    def submit(self, *args, wait=1):
+        return subprocess.run(
+            [sys.executable, "-I", str(SUBMIT), "--slice", "1", "--claim", str(self.claim()),
+             "--subject", "fsm: a thing", "--wait", str(wait), *args],
+            env=self.env, capture_output=True, text=True, timeout=60)
+
+    def claim(self):
+        p = self.tmp / "claim.md"
+        p.write_text("The slice delivers a thing.\n")
+        return p
+
+    def requests(self):
+        d = self.out / "submit"
+        return sorted(x.name for x in d.iterdir()) if d.exists() else []
+
+    def submit_sends(self, *args):
+        """True when slice-submit wrote a request (it is stopped once it did).
+        Returns (sent, proc output)."""
+        proc = subprocess.Popen(
+            [sys.executable, "-I", str(SUBMIT), "--slice", "1", "--claim", str(self.claim()),
+             "--subject", "fsm: a thing", "--wait", "60", *args], env=self.env,
+            stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        end = time.time() + 15
+        sent = False
+        try:
+            while time.time() < end:
+                if self.requests():
+                    sent = True
+                    break
+                if proc.poll() is not None:
+                    break
+                time.sleep(0.05)
+        finally:
+            if proc.poll() is None:
+                proc.terminate()
+            out, err = proc.communicate(timeout=20)
+        return sent, out + err, proc.returncode
+
+
+class CheckRun(Case):
+    def test_clean_run_runs_all_in_order_and_prints_a_few_lines(self):
+        self.go_change()
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual([c for c in self.calls() if c.startswith("make ")],
+                         [f"make {t}" for t in ALL_TARGETS])
+        self.assertLessEqual(len(r.stdout.splitlines()), 14, r.stdout)
+        for name in ("gosec-load-length", "complexity", "duplication", "log-injection",
+                     "license-headers", "architecture", "vet-windows", "vet-darwin", "lint"):
+            self.assertRegex(r.stdout, rf"ok\s+{name} \d+s")
+        self.assertEqual(len(self.stamps()), 1)
+        self.assertIn("PASS", r.stdout)
+
+    def test_vet_runs_for_both_systems_on_changed_packages_and_dependents(self):
+        self.go_change()
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        vets = [c for c in self.calls() if " vet " in c]
+        self.assertEqual(len(vets), 2, vets)
+        win = [v for v in vets if v.startswith("go windows ")][0]
+        dar = [v for v in vets if v.startswith("go darwin ")][0]
+        for v in (win, dar):
+            # changed package x/pkg/a, direct dependent x/pkg/b (x/pkg/c only of x/pkg/b)
+            self.assertIn("x/pkg/a", v)
+            self.assertIn("x/pkg/b", v)
+            self.assertNotIn("x/pkg/c", v)
+
+    def test_a_failing_check_does_not_stop_the_others_and_prints_its_findings(self):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS, failing={
+            "complexity-check": "pkg/a/a.go:10: function F complexity 31 exceeds 25"})
+        (self.fake / "fail-vet-windows").write_text("")
+        (self.fake / "fail-lint").write_text("")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("pkg/a/a.go:10: function F complexity 31 exceeds 25", r.stdout)
+        self.assertIn("undefined: foo (GOOS=windows)", r.stdout)
+        self.assertIn("ineffectual assignment", r.stdout)
+        self.assertRegex(r.stdout, r"FAIL complexity \d+s")
+        # the checks after the first failure ran
+        self.assertIn("make check-architecture", self.calls())
+        self.assertRegex(r.stdout, r"ok\s+vet-darwin")
+        self.assertEqual(self.stamps(), [])
+        self.assertNotIn("ok complexity-check", r.stdout)   # the text of a passing check is not printed
+
+    def test_a_missing_make_target_is_skipped_with_a_line(self):
+        self.go_change()
+        self.write_makefile([t for t in ALL_TARGETS if t != "duplication-check"])
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"skip duplication \d+s: the Makefile has no target duplication-check")
+        self.assertEqual(len(self.stamps()), 1)
+
+    def test_the_result_of_a_tree_is_remembered_and_force_runs_again(self):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS, failing={"lint-log-injection": "pkg/a/a.go:1: bad log"})
+        r1 = self.run_check()
+        n = len(self.calls())
+        r2 = self.run_check()
+        self.assertEqual((r1.returncode, r2.returncode), (1, 1))
+        self.assertEqual(len(self.calls()), n)                # nothing ran again
+        self.assertIn("(remembered)", r2.stdout)
+        self.assertIn("pkg/a/a.go:1: bad log", r2.stdout)    # the finding is shown again
+        r3 = self.run_check("--force")
+        self.assertGreater(len(self.calls()), n)
+        self.assertEqual(r3.returncode, 1)
+
+    def test_docs_only_slice_skips_the_go_checks(self):
+        self.write("docs/x.md", "text\n")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual([c for c in self.calls() if c.startswith("make ")],
+                         ["make check-license-headers", "make check-architecture"])
+        self.assertFalse([c for c in self.calls() if c.startswith(("go ", "golangci"))])
+        self.assertRegex(r.stdout, r"skip complexity 0s: no Go change")
+        self.assertEqual(len(self.stamps()), 1)
+
+    def test_the_budget_ends_the_call_and_the_next_call_goes_on(self):
+        self.go_change()
+        r = self.run_check("--budget", "1")
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertIn("not run", r.stdout)
+        self.assertEqual(self.stamps(), [])
+        r2 = self.run_check()
+        self.assertEqual(r2.returncode, 0, r2.stdout)
+        self.assertEqual(len(self.stamps()), 1)
+
+    def test_the_real_index_is_not_changed(self):
+        self.go_change()
+        before = (self.ws / ".git" / "index").read_bytes()
+        self.run_check()
+        self.assertEqual((self.ws / ".git" / "index").read_bytes(), before)
+        self.assertEqual(self.git("status", "--porcelain").strip(), "?? pkg/")
+
+    def test_the_checks_see_the_untracked_files_as_staged(self):
+        """check-architecture reads `git diff --cached` through changed-files.sh:
+        the checks run with a private index that holds the whole tree."""
+        self.go_change()
+        self.write_makefile(["check-architecture"])
+        mk = (self.ws / "Makefile").read_text().replace(
+            "@echo 'ok check-architecture'",
+            "@git diff --cached --name-only >> '%s'" % self.log)
+        (self.ws / "Makefile").write_text(mk)
+        self.run_check()
+        self.assertIn("pkg/a/a.go", self.calls())
+
+
+class StampRule(Case):
+    def test_submit_sends_nothing_without_a_stamp(self):
+        self.go_change()
+        r = self.submit()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertIn("slice-check", r.stderr)
+        self.assertIn("No request was sent", r.stderr)
+        self.assertEqual(self.requests(), [])
+
+    def test_submit_sends_with_the_stamp_of_the_same_tree(self):
+        self.go_change()
+        self.assertEqual(self.run_check().returncode, 0)
+        sent, out, _ = self.submit_sends()
+        self.assertTrue(sent, out)
+
+    def test_a_stamp_for_another_tree_is_refused(self):
+        self.go_change()
+        self.assertEqual(self.run_check().returncode, 0)
+        self.write("pkg/a/a.go", "package a\n\nvar X = 1\n")    # a tracked-or-not file changes
+        r = self.submit()
+        self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
+        self.assertEqual(self.requests(), [])
+
+    def test_an_untracked_file_changes_the_id_and_an_ignored_file_does_not(self):
+        self.go_change()
+        a, b = load(CHECK, "sc_a"), load(SUBMIT, "ss_a")
+        idx = str(self.tmp / "i1")
+        t0 = a.tree_id(str(self.ws), idx)
+        self.write("ignored/junk.txt", "x\n")
+        self.assertEqual(a.tree_id(str(self.ws), idx), t0)
+        self.write("pkg/a/new_untracked.go", "package a\n")
+        t1 = a.tree_id(str(self.ws), idx)
+        self.assertNotEqual(t1, t0)
+        # slice-check and slice-submit give the same id for the same files
+        env_ws = b.WORKSPACE
+        b.WORKSPACE = str(self.ws)
+        try:
+            self.assertEqual(b.tree_id(str(self.tmp / "i2")), t1)
+        finally:
+            b.WORKSPACE = env_ws
+        # a deleted tracked file changes it too; .claude/tooling does not count
+        (self.ws / "README.md").unlink()
+        self.assertNotEqual(a.tree_id(str(self.ws), idx), t1)
+
+    def test_the_tooling_directory_does_not_change_the_id(self):
+        a = load(CHECK, "sc_b")
+        idx = str(self.tmp / "i1")
+        t0 = a.tree_id(str(self.ws), idx)
+        self.write(".claude/tooling/x.txt", "x\n")
+        self.assertEqual(a.tree_id(str(self.ws), idx), t0)
+
+    def test_the_way_out_sends_the_reason(self):
+        self.go_change()
+        sent, out, _ = self.submit_sends("--unchecked", "lint is broken on main since the pin bump")
+        self.assertTrue(sent, out)
+        self.assertIn("--unchecked: lint is broken on main", out)
+        req = self.out / "submit" / self.requests()[0] / "request.json"
+        self.assertEqual(json.loads(req.read_text())["unchecked"],
+                         "lint is broken on main since the pin bump")
+
+    def test_a_request_with_a_stamp_has_an_empty_unchecked(self):
+        self.go_change()
+        self.run_check()
+        sent, out, _ = self.submit_sends()
+        self.assertTrue(sent, out)
+        req = self.out / "submit" / self.requests()[0] / "request.json"
+        self.assertEqual(json.loads(req.read_text())["unchecked"], "")
+
+    def test_the_way_out_needs_a_real_reason(self):
+        self.go_change()
+        for bad in ("x", "   ", "a" * 301, "café is not a real reason at all"):
+            r = self.submit("--unchecked", bad)
+            self.assertEqual(r.returncode, 2, (bad, r.stderr))
+        self.assertEqual(self.requests(), [])
+
+    def test_the_new_command_is_in_the_image(self):
+        df = (FSM.parent / "Dockerfile").read_text()
+        self.assertIn("COPY .claude/tooling/devcontainer/fsm/slice-check /usr/local/bin/slice-check",
+                      df)
+        self.assertIn("/usr/local/bin/slice-check", df.split("slice-submit /usr/local/bin/slice-submit", 1)[1])
+        self.assertTrue(os.access(CHECK, os.X_OK))
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

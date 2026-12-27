@@ -171,7 +171,10 @@ def submit(act, ws, out, ctx):
     claim = ws.parent / f"claim-{os.getpid()}.md"
     claim.write_text(act.get("claim", "The slice delivers the change.\n"))
     argv = [sys.executable, str(SLICE_SUBMIT), "--slice", str(act["slice"]), "--claim", str(claim),
-            "--subject", act.get("subject", "src: change"), "--wait", str(act.get("wait", 60))]
+            "--subject", act.get("subject", "src: change"), "--wait", str(act.get("wait", 60)),
+            # The fake owner turns test the supervisor, not the owner's checks: they take the
+            # way out of slice-submit. The stamp rule is tested in test-fsm-slice-check.py.
+            "--unchecked", "fake owner turn: slice-check is tested elsewhere"]
     if act.get("flag_base"):
         # what an owner types; slice-submit does not use it
         argv += ["--base", develop_tip() if act["flag_base"] == "tip" else act["flag_base"]]

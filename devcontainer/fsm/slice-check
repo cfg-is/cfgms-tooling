@@ -1,0 +1,492 @@
+#!/usr/bin/env python3
+"""slice-check: run the cheap checks of the validator in /workspace, before slice-submit.
+
+    slice-check [--force] [--only <name>] [--budget <seconds>]
+
+The validator (`make test-agent-complete`) takes 40-60 minutes. A check that
+needs seconds there costs a whole round when it fails. This command runs those
+checks in your container, cheapest first, and does not stop at the first
+failure:
+
+  gosec-load-length  make check-gosec-load-length
+  complexity         make complexity-check
+  duplication        make duplication-check
+  log-injection      make lint-log-injection
+  license-headers    make check-license-headers
+  architecture       make check-architecture
+  vet-windows        go vet (the checks of `go test`) for GOOS=windows, on the
+  vet-darwin         changed packages and their direct dependents; also GOOS=darwin
+  lint               golangci-lint on the changed packages
+
+A target that the Makefile does not have is skipped with a line. When no .go
+file, go.mod or go.sum changed (docs, .claude, scripts), the Go checks are
+skipped. The output: one line for each check with its seconds, and under a
+failed check the findings (short; the full log is named). A clean run prints
+about ten lines.
+
+The checks see the files that a snapshot would take: tracked and untracked
+files, not ignored ones. The git index of your workspace is not changed (the
+checks read a private index that holds that tree).
+
+On success the command writes a stamp that names the id of that tree (outside
+/workspace). `slice-submit` computes the same id and sends nothing (exit 2)
+while there is no stamp: change a file and the stamp does not match any more.
+The result of each check is remembered for the same tree, so a second call is
+instant; --force runs everything again. A call stops starting new checks after
+--budget seconds (default 480; your shell limit is 10 minutes) and exits 3:
+call it again, the finished checks are remembered and the Go build cache is
+warm.
+
+This is no security gate. The validator runs everything again.
+
+Exit code: 0 all checks passed or were skipped (stamp written); 1 a check
+failed; 2 wrong arguments or no usable workspace; 3 not all checks ran in the
+time budget.
+"""
+import argparse
+import json
+import os
+import re
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import time
+
+WORKSPACE = os.environ.get("CFGMS_FSM_WORKSPACE") or "/workspace"
+#: Where the results and the stamps are kept. slice-submit reads the same place.
+STATE_DIR = os.environ.get("CFGMS_SLICE_CHECK_DIR") or "/tmp/slice-check"
+DEFAULT_BUDGET_SECS = 480
+#: A check that is killed because it ran too long inside the budget; the
+#: largest cap of one check.
+CHECK_CAP_SECS = 420
+MIN_START_SECS = 20
+MAX_FINDING_LINES = 12
+MAX_LINE_CHARS = 220
+MAX_DEPENDENTS = 40
+KEEP_TREES = 12
+
+# The rule of scripts/fsm/basebranch.py, repeated here: this command is baked
+# into the agent image on its own and cannot import the tooling.
+_BASE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*")
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_FINDING_RE = re.compile(r"\.go:\d+|\.sh:\d+|\.py:\d+|❌|FAIL|[Ee]rror|ERROR|violat|exceed|"
+                         r"too long|not found|missing|must|undefined|cannot|WARNING")
+_DECOR_RE = re.compile(r"^[\s=\-_*#]*$")
+
+
+def fail(code, text):
+    print(f"slice-check: {text}", file=sys.stderr)
+    sys.exit(code)
+
+
+def base_branch():
+    v = os.environ.get("CFGMS_BASE_BRANCH") or "main"
+    if not (1 <= len(v) <= 100 and _BASE_RE.fullmatch(v) and ".." not in v
+            and not v.endswith(".lock") and not v.endswith(".") and v != "HEAD"):
+        fail(2, "CFGMS_BASE_BRANCH is not a plain branch name.")
+    return v
+
+
+def run_git(*args, env=None, input_bytes=None):
+    """(exit code, stdout bytes) of git in the workspace."""
+    try:
+        proc = subprocess.run(["git", "-C", WORKSPACE, *args], capture_output=True, timeout=300,
+                              env=env, input=input_bytes)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        fail(2, f"cannot run git in {WORKSPACE}: {exc}")
+    return proc.returncode, proc.stdout
+
+
+# --- the tree id ------------------------------------------------------------
+# The same code is in slice-submit (it cannot import this file: both are baked
+# into the image on their own). scripts/tests/test-fsm-slice-check.py checks
+# that the two give the same id.
+
+def tree_id(workspace, index_file):
+    """The id of the tree of every file a snapshot takes: tracked files and
+    untracked files that .gitignore does not hide, `.claude/tooling` not
+    included. Built in a private index and a private object directory, so the
+    index and the object store of the workspace do not change.
+
+    Returns the id, or None when git cannot make it."""
+    def git(args, env=None, data=None):
+        proc = subprocess.run(["git", "-C", workspace, *args], capture_output=True, timeout=300,
+                              env=env, input=data)
+        return proc.returncode, proc.stdout
+    code, gitdir = git(["rev-parse", "--absolute-git-dir"])
+    if code != 0:
+        return None
+    objects = os.path.join(gitdir.decode("utf-8", "surrogateescape").strip(), "objects")
+    scratch = tempfile.mkdtemp(prefix="slice-tree-")
+    try:
+        if os.path.exists(index_file):
+            os.unlink(index_file)
+        env = dict(os.environ, GIT_INDEX_FILE=index_file, GIT_OBJECT_DIRECTORY=scratch,
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=objects, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_OPTIONAL_LOCKS="0")
+        code, listing = git(["ls-files", "-z", "-c", "-o", "--exclude-standard"])
+        if code != 0:
+            return None
+        names = sorted({n for n in listing.split(b"\0")
+                        if n and n != b".claude/tooling" and not n.startswith(b".claude/tooling/")
+                        and not n.endswith(b"/")})
+        if names:
+            code, _ = git(["update-index", "--add", "--remove", "-z", "--stdin"], env=env,
+                          data=b"\0".join(names) + b"\0")
+            if code != 0:
+                return None
+        code, out = git(["write-tree"], env=env)
+        return out.decode().strip() if code == 0 else None
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+# --- running a check -----------------------------------------------------------
+
+def tidy(text):
+    """The findings of a log: the lines that name a problem, else the last
+    lines; at most MAX_FINDING_LINES lines of MAX_LINE_CHARS characters."""
+    lines = []
+    for raw in _ANSI_RE.sub("", text).splitlines():
+        line = raw.rstrip()
+        if line.startswith("vet: "):
+            line = line[5:]
+        if (not line or _DECOR_RE.match(line) or line in lines or line.startswith("make: ***")
+                or re.fullmatch(r"exit status \d+", line)):
+            continue
+        lines.append(line)
+    hits = [x for x in lines if _FINDING_RE.search(x)]
+    chosen = hits if hits else lines[-MAX_FINDING_LINES:]
+    shown = [x[:MAX_LINE_CHARS] for x in chosen[:MAX_FINDING_LINES]]
+    if len(chosen) > len(shown):
+        shown.append(f"... {len(chosen) - len(shown)} more lines in the full log")
+    return shown
+
+
+def run_command(argv, env, logfile, limit):
+    """(exit code or None when killed at the limit, seconds). The output goes
+    to logfile. The command runs in its own process group; at the limit that
+    group, and only it, is killed."""
+    start = time.monotonic()
+    with open(logfile, "wb") as log:
+        try:
+            proc = subprocess.Popen(argv, cwd=WORKSPACE, env=env, stdout=log,
+                                    stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL,
+                                    start_new_session=True)
+        except OSError as exc:
+            log.write(f"cannot run {argv[0]}: {exc.strerror}\n".encode())
+            return 127, time.monotonic() - start
+        try:
+            code = proc.wait(timeout=max(1, limit))
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.wait()
+            code = None
+    return code, time.monotonic() - start
+
+
+class Context:
+    def __init__(self, base, merge_base, tree, index_file, workdir, changed):
+        self.base = base
+        self.merge_base = merge_base
+        self.tree = tree
+        self.workdir = workdir
+        self.changed = changed
+        self.env = dict(os.environ, GIT_INDEX_FILE=index_file, CFGMS_BASE_BRANCH=base,
+                        GOMEMLIMIT=os.environ.get("GOMEMLIMIT") or "3GiB",
+                        CFGMS_LINT_CONCURRENCY=os.environ.get("CFGMS_LINT_CONCURRENCY") or "2",
+                        GIT_OPTIONAL_LOCKS="0")
+        self.go_change = any(f.endswith(".go") or f in ("go.mod", "go.sum", "go.work")
+                             for f in changed)
+        self._pkgs = None
+
+    def packages(self, goos=None, as_dirs=False):
+        """Import paths (or `./dir` paths with as_dirs) of the changed packages
+        that build for goos (a package with no file for that GOOS is left out)."""
+        dirs = sorted({os.path.dirname(f) or "." for f in self.changed if f.endswith(".go")
+                       and "/testdata/" not in "/" + f and "/vendor/" not in "/" + f})
+        dirs = [d for d in dirs if os.path.isdir(os.path.join(WORKSPACE, d))]
+        if not dirs:
+            return []
+        env = dict(self.env, **({"GOOS": goos, "GOARCH": "amd64"} if goos else {}))
+        shown = "{{.Dir}}" if as_dirs else "{{.ImportPath}}"
+        args = ["go", "list", "-e", "-f",
+                "{{if and (not .Error) (or .GoFiles .TestGoFiles .XTestGoFiles)}}" + shown + "{{end}}"]
+        out = subprocess.run([*args, *[("./" + d) if d != "." else "." for d in dirs]],
+                             cwd=WORKSPACE, env=env, capture_output=True, timeout=300)
+        found = [x for x in out.stdout.decode().split() if x]
+        if as_dirs:
+            root = os.path.realpath(WORKSPACE)
+            found = ["./" + os.path.relpath(os.path.realpath(x), root) if
+                     os.path.realpath(x) != root else "." for x in found]
+        return found
+
+    def dependents(self, changed_pkgs):
+        """Packages that import a changed package directly (also in their
+        tests), at most MAX_DEPENDENTS; (list, note)."""
+        out = subprocess.run(["go", "list", "-e", "-f",
+                              "{{.ImportPath}} {{join .Imports \" \"}} {{join .TestImports \" \"}} "
+                              "{{join .XTestImports \" \"}}", "./..."],
+                             cwd=WORKSPACE, env=self.env, capture_output=True, timeout=300)
+        wanted = set(changed_pkgs)
+        found = []
+        for line in out.stdout.decode().splitlines():
+            parts = line.split()
+            if parts and parts[0] not in wanted and wanted.intersection(parts[1:]):
+                found.append(parts[0])
+        found = sorted(set(found))
+        if len(found) > MAX_DEPENDENTS:
+            return found[:MAX_DEPENDENTS], f"{len(found)} direct dependents, the first {MAX_DEPENDENTS} vetted"
+        return found, ""
+
+
+def make_check(target):
+    """A check that runs `make <target>`; a target the Makefile lacks is skipped."""
+    def run(ctx, log, limit):
+        code, secs = run_command(["make", "--no-print-directory", target], ctx.env, log, limit)
+        if code is not None:
+            with open(log, encoding="utf-8", errors="replace") as fh:
+                if code == 2 and f"No rule to make target '{target}'" in fh.read():
+                    return {"state": "skip", "secs": secs,
+                            "note": f"the Makefile has no target {target}"}
+        return {"state": "timeout" if code is None else ("ok" if code == 0 else "fail"),
+                "secs": secs, "rc": code}
+    return run
+
+
+def go_vet_check(goos):
+    # The analyzers that `go test` runs by default: what the validator's
+    # `go test` would stop at, and a compile error for that GOOS.
+    flags = ["-atomic", "-bool", "-buildtags", "-directive", "-errorsas", "-ifaceassert",
+             "-nilfunc", "-printf", "-stringintconv", "-tests"]
+
+    def run(ctx, log, limit):
+        start = time.monotonic()
+        pkgs = ctx.packages(goos)
+        if not pkgs:
+            return {"state": "skip", "secs": time.monotonic() - start,
+                    "note": f"no changed package builds for {goos}"}
+        deps, note = ctx.dependents(pkgs)
+        env = dict(ctx.env, GOOS=goos, GOARCH="arm64" if goos == "darwin" else "amd64")
+        code, _ = run_command(["go", "vet", "-p", "2", *flags, *pkgs, *deps], env, log,
+                              limit - (time.monotonic() - start))
+        res = {"state": "timeout" if code is None else ("ok" if code == 0 else "fail"),
+               "secs": time.monotonic() - start, "rc": code,
+               "note": f"{len(pkgs)} changed + {len(deps)} dependent packages" +
+                       (f" ({note})" if note else "")}
+        return res
+    return run
+
+
+def find_linter():
+    for cand in (shutil.which("golangci-lint"),
+                 os.path.join(os.path.expanduser("~"), ".cache/cfgms/tools/bin/golangci-lint")):
+        if not cand or not os.path.exists(cand):
+            continue
+        try:
+            ok = subprocess.run([cand, "config", "path"], cwd=WORKSPACE, capture_output=True,
+                                timeout=60).returncode == 0
+        except (OSError, subprocess.TimeoutExpired):
+            ok = False
+        if ok:
+            return cand
+    return None
+
+
+def lint_check(ctx, log, limit):
+    start = time.monotonic()
+    linter = find_linter()
+    if not linter:
+        return {"state": "skip", "secs": 0.0,
+                "note": "no usable golangci-lint here (and .golangci.yml): run `make lint`"}
+    pkgs = ctx.packages(as_dirs=True)
+    if not pkgs:
+        return {"state": "skip", "secs": time.monotonic() - start, "note": "no changed package"}
+    code, _ = run_command([linter, "run", "--timeout", "15m", "--concurrency",
+                           ctx.env["CFGMS_LINT_CONCURRENCY"], *pkgs], ctx.env, log,
+                          limit - (time.monotonic() - start))
+    return {"state": "timeout" if code is None else ("ok" if code == 0 else "fail"),
+            "secs": time.monotonic() - start, "rc": code,
+            "note": f"{len(pkgs)} changed packages"}
+
+
+def build_checks():
+    """(name, go_only, runner), cheapest first."""
+    return [
+        ("gosec-load-length", True, make_check("check-gosec-load-length")),
+        ("complexity", True, make_check("complexity-check")),
+        ("duplication", True, make_check("duplication-check")),
+        ("log-injection", True, make_check("lint-log-injection")),
+        ("license-headers", False, make_check("check-license-headers")),
+        ("architecture", False, make_check("check-architecture")),
+        ("vet-windows", True, go_vet_check("windows")),
+        ("vet-darwin", True, go_vet_check("darwin")),
+        ("lint", True, lint_check),
+    ]
+
+
+# --- the main loop ---------------------------------------------------------------
+
+def prune(state_dir, keep_tree):
+    trees = []
+    root = os.path.join(state_dir, "trees")
+    try:
+        for name in os.listdir(root):
+            trees.append((os.path.getmtime(os.path.join(root, name)), name))
+    except OSError:
+        return
+    for _, name in sorted(trees, reverse=True)[KEEP_TREES:]:
+        if name != keep_tree:
+            shutil.rmtree(os.path.join(root, name), ignore_errors=True)
+            try:
+                os.unlink(os.path.join(state_dir, "stamps", name))
+            except OSError:
+                pass
+
+
+def main(argv=None):
+    started = time.monotonic()
+    ap = argparse.ArgumentParser(prog="slice-check", add_help=True,
+                                 description="Run the cheap checks of the validator.")
+    ap.add_argument("--force", action="store_true", help="run every check again")
+    ap.add_argument("--only", default="", help="run only the check with this name")
+    ap.add_argument("--budget", type=int, default=DEFAULT_BUDGET_SECS,
+                    help="seconds after which no new check starts (default %(default)s)")
+    args = ap.parse_args(argv)
+
+    if not os.path.isdir(WORKSPACE):
+        fail(2, f"{WORKSPACE} is not a directory")
+    base = base_branch()
+    code, _ = run_git("rev-parse", "--verify", "-q", f"refs/remotes/origin/{base}^{{commit}}")
+    if code != 0:
+        fail(2, f"{WORKSPACE} has no origin/{base} (git fetch origin {base}).")
+    code, mb = run_git("merge-base", "HEAD", f"refs/remotes/origin/{base}")
+    merge_base = mb.decode().strip()
+    if code != 0 or not re.fullmatch(r"[0-9a-f]{40}", merge_base):
+        fail(2, f"HEAD of {WORKSPACE} has no common commit with origin/{base}.")
+
+    os.makedirs(os.path.join(STATE_DIR, "trees"), exist_ok=True)
+    os.makedirs(os.path.join(STATE_DIR, "stamps"), exist_ok=True)
+    workdir_root = tempfile.mkdtemp(prefix="run-", dir=STATE_DIR)
+    index_file = os.path.join(workdir_root, "index")
+    try:
+        tree = tree_id(WORKSPACE, index_file)
+        if not tree:
+            fail(2, "cannot compute the tree id of the workspace.")
+        # The files that differ from the merge base: the private index against
+        # that commit; nothing here depends on the real index. (The object
+        # directory of the tree is gone; the index holds the ids.)
+        env = dict(os.environ, GIT_INDEX_FILE=index_file)
+        code, out = run_git("diff", "--cached", "--name-only", "--no-renames", "-z",
+                            merge_base, env=env)
+        if code != 0:
+            fail(2, "cannot list the changed files.")
+        changed = sorted(n.decode("utf-8", "surrogateescape") for n in out.split(b"\0") if n)
+
+        ctx = Context(base, merge_base, tree, index_file, workdir_root, changed)
+        tree_dir = os.path.join(STATE_DIR, "trees", tree)
+        os.makedirs(tree_dir, exist_ok=True)
+        os.utime(tree_dir)
+        print(f"slice-check: tree {tree[:12]}, {len(changed)} files differ from origin/{base}"
+              f"{'' if ctx.go_change else ' (no Go change: Go checks skipped)'}", flush=True)
+
+        results = []
+        unrun = []
+        for name, go_only, runner in build_checks():
+            if args.only and args.only != name:
+                continue
+            rfile = os.path.join(tree_dir, name + ".json")
+            logfile = os.path.join(tree_dir, name + ".log")
+            if go_only and not ctx.go_change:
+                results.append((name, {"state": "skip", "secs": 0.0,
+                                       "note": "no Go change"}, False))
+                continue
+            if not args.force:
+                try:
+                    with open(rfile, encoding="utf-8") as fh:
+                        saved = json.load(fh)
+                    results.append((name, saved, True))
+                    continue
+                except (OSError, ValueError):
+                    pass
+            remaining = args.budget - (time.monotonic() - started)
+            if remaining < MIN_START_SECS:
+                unrun.append(name)
+                continue
+            limit = min(CHECK_CAP_SECS, remaining)
+            try:
+                res = runner(ctx, logfile, limit)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                res = {"state": "fail", "secs": 0.0, "rc": 127}
+                with open(logfile, "w", encoding="utf-8") as fh:
+                    fh.write(f"slice-check: cannot run this check: {exc}\n")
+            if res["state"] == "timeout":
+                # not remembered: the next call tries again with a warm cache
+                results.append((name, res, False))
+                unrun.append(name)
+                continue
+            if res["state"] == "fail":
+                try:
+                    with open(logfile, encoding="utf-8", errors="replace") as fh:
+                        res["lines"] = tidy(fh.read())
+                except OSError:
+                    res["lines"] = []
+            if res.get("rc") is not None and res["rc"] < 0:
+                # killed by a signal (for example out of memory): not a finding,
+                # not remembered
+                res["lines"] = [f"the process was killed by signal {-res['rc']}; "
+                                "call again, or see the log"]
+            else:
+                with open(rfile, "w", encoding="utf-8") as fh:
+                    json.dump(res, fh)
+            results.append((name, res, False))
+
+        failed = [n for n, r, _ in results if r["state"] == "fail"]
+        for name, res, remembered in results:
+            tag = {"ok": "ok  ", "fail": "FAIL", "skip": "skip", "timeout": "TIME"}[res["state"]]
+            extra = res.get("note") or ""
+            if res["state"] == "timeout":
+                extra = f"killed after {res['secs']:.0f}s; call again" + (f" ({extra})" if extra else "")
+            print(f"  {tag} {name} {res['secs']:.0f}s"
+                  f"{' (remembered)' if remembered else ''}{': ' + extra if extra else ''}")
+            if res["state"] == "fail":
+                for line in res.get("lines", []):
+                    print(f"       {line}")
+                print(f"       full log: {os.path.join(tree_dir, name + '.log')}")
+        for name in unrun:
+            if not any(n == name for n, _, _ in results):
+                print(f"  ---- {name}: not run, the time budget of {args.budget}s is used")
+
+        total = time.monotonic() - started
+        if unrun:
+            print(f"slice-check: {len(unrun)} check(s) did not run or finish in {total:.0f}s. "
+                  f"Call slice-check again: finished checks are remembered.")
+            return 3
+        if failed:
+            print(f"slice-check: FAIL ({', '.join(failed)}) in {total:.0f}s. Fix the findings, "
+                  f"then run slice-check again. slice-submit sends nothing until it passes.")
+            return 1
+        if args.only:
+            print(f"slice-check: {args.only} passed. No stamp: --only does not run all checks.")
+            return 0
+        if tree_id(WORKSPACE, os.path.join(workdir_root, "index2")) != tree:
+            print("slice-check: the files of /workspace changed while the checks ran. "
+                  "No stamp. Run slice-check again.")
+            return 1
+        with open(os.path.join(STATE_DIR, "stamps", tree), "w", encoding="utf-8") as fh:
+            json.dump({"tree": tree, "base": base, "at": int(time.time())}, fh)
+        prune(STATE_DIR, tree)
+        print(f"slice-check: PASS in {total:.0f}s. Stamp written for tree {tree[:12]}; "
+              f"slice-submit may run now. The validator still runs everything.")
+        return 0
+    finally:
+        shutil.rmtree(workdir_root, ignore_errors=True)
+
+
+if __name__ == "__main__":
+    sys.exit(main())

@@ -66,6 +66,13 @@ The FSM:
   `slice-submit` are baked into the agent image, so an image built before
   `main` became the default falls back to `develop` when `CFGMS_BASE_BRANCH`
   is unset: rebuild the image.
+- `slice-check` (`devcontainer/fsm/slice-check`, baked into the agent image next
+  to `slice-submit`) runs the cheap validator checks in the owner container and
+  writes a stamp for the tree id of `/workspace` (tracked and untracked files,
+  not ignored ones) under `$CFGMS_SLICE_CHECK_DIR` (default `/tmp/slice-check`).
+  `slice-submit` computes the same id and sends nothing (exit 2) without a
+  stamp; `--unchecked "<why>"` is the way out and goes into `request.json`.
+  Rebuild the image to get both commands.
 
 Tooling CI checks out cfgms at the repository variable `CFGMS_BASE_BRANCH`
 (default `main`) and runs the suite with it.

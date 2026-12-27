@@ -70,7 +70,15 @@ by itself: it builds, its tests pass, and it can merge alone.
    test names and the docs are still public: say only what the code does now,
    never what it did before (`until now`, `previously`, `used to`) or what is
    still open (`not in this slice`).
-3. Run:
+3. Run `slice-check` in `/workspace` first. It runs the cheap checks of the
+   validator (complexity, duplication, log injection, license headers,
+   architecture, `go vet` for Windows and macOS, lint of the changed packages)
+   in about a minute when the caches are warm and prints only what fails. Fix
+   what it names and run it again; a result for the same files is remembered.
+   `slice-submit` sends nothing (exit 2, no round used) until `slice-check`
+   passed for the files as they are now. A check that is broken on the base
+   branch, or a process that was killed, is the only reason for
+   `--unchecked "<why>"`. Then run:
 
    ```
    slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
