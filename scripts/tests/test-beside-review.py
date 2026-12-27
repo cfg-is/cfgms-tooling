@@ -896,6 +896,10 @@ class Loop(unittest.TestCase):
         # the role text is in the prompt as it is, in full
         self.assertIn(self.role_text_of(self.fixture_headings()).strip(), prompt)
 
+    def test_the_prompt_asks_for_several_tool_calls_in_one_reply(self):
+        self.assertIn("in ONE reply: several tool calls at once", va.SYSTEM)
+        self.assertIn("each reply costs a lot", va.SYSTEM)
+
     def test_the_prompt_demands_the_work_in_order_and_names_no_fault(self):
         order = [va.SYSTEM.index(k) for k in ("1. Read the acceptance criteria", "2. For each changed file", "3. For each changed or added function",
                                                "4. For each criterion", "5. Only then give the verdict")]

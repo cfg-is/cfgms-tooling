@@ -359,6 +359,8 @@ THE WORK, IN THIS ORDER (the least depth, on top of the role's own phases). A sh
 4. For each criterion and each sentence of the claim, try to find a case in which it is false. Think about: an error path, a restart or a crash in the middle, two actions at one time, an older version of the other side, an empty, zero or special value, another tenant or another user. Read the code that decides that case, and the tests that claim to cover it: check they would fail if the code were wrong.
 5. Only then give the verdict. If you could not read something that matters, say so in the coverage part.
 
+HOW TO WORK: every reply you send is answered with the whole conversation again, so each reply costs a lot. Ask for all the reads you can name now in ONE reply: several tool calls at once (for example every changed file of one area, or every caller you want to see). Do not ask for one file per reply. When the conversation gets long, the oldest tool results are replaced by a short note: write down in your own words what you need from a file before it goes, and open a file again only when you have to.
+
 ANSWER FORMAT: when you are done, reply with one JSON object and nothing else:
 {"verdict": "PASS" or "FAIL",
  "findings": [{"file": "<path in the source, without the leading src/>", "line": <integer>, "severity": "info|low|medium|high|critical", "text": "<what is wrong>", "can_hurt": "yes - <how it can hurt>" or "no - <why it cannot>"}],
