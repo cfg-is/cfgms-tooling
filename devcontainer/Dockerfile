@@ -430,8 +430,9 @@ COPY .claude/tooling/devcontainer/fsm-owner-entrypoint.sh /usr/local/bin/fsm-own
 COPY .claude/tooling/devcontainer/fsm-owner-turn.sh /usr/local/bin/fsm-owner-turn.sh
 COPY .claude/tooling/devcontainer/fsm/slice-submit /usr/local/bin/slice-submit
 COPY .claude/tooling/devcontainer/fsm/slice-check /usr/local/bin/slice-check
+COPY .claude/tooling/devcontainer/fsm/owner-wait /usr/local/bin/owner-wait
 RUN chmod 0755 /usr/local/bin/fsm-owner-entrypoint.sh /usr/local/bin/fsm-owner-turn.sh \
-    /usr/local/bin/slice-submit /usr/local/bin/slice-check
+    /usr/local/bin/slice-submit /usr/local/bin/slice-check /usr/local/bin/owner-wait
 
 # Token reporter (Issue #3028/#3041) — baked into the harness so accounting is a
 # property of the image, never of the branch under dispatch/review. A PR branch

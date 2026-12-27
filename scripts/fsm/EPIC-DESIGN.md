@@ -110,7 +110,10 @@ token.
   `ENABLE_PROMPT_CACHING_1H=1`: a helper's prompt cache lives one hour, not
   five minutes, so a helper that waits for a test does not write its context
   again. A helper definition with `experimental: cacheTtl: 5m` keeps the short
-  cache (cheaper to write, for helpers that never wait). Founder's rule (2026-12-21): helpers run
+  cache (cheaper to write, for helpers that never wait).
+  `BASH_MAX_TIMEOUT_MS=3300000` lets one command of the owner or a helper run
+  55 minutes, so that `owner-wait` waits once, at most 50 minutes, for a slice
+  state, a branch, a log line or the end of a process. Founder's rule (2026-12-21): helpers run
   on Sonnet. A helper you make up starts on Opus only with a brief line
   `opus-class: authorization|trust|crypto|concurrency -- <what>` or
   `opus-after: <agentId or "quoted description"> -- <what failed>` (a finished earlier
