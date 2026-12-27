@@ -439,6 +439,18 @@ class TestCarryNotes(RunCase):
         self.assertIn("Merge round 4 of slice 2", text)
         self.assertIn("submit slice 3 again", text)
 
+    def test_a_long_turn_drops_old_events_but_never_a_stale_one(self):
+        events = ["slice 2 round 1: STALE: slice 1 has more than one new version"] + \
+                 [f"slice 9: note {i}" for i in range(8)]
+        left = events
+        while left is not None and len(left) > 1:
+            left = O.drop_older(left)
+            if left is not None:
+                self.assertIn(events[0], left)
+        self.assertEqual(left, events[:1])
+        self.assertEqual(O.drop_older(events[:1]), None)
+        self.assertEqual(O.drop_older(["a", "b", "c", "d"]), ["c", "d"])
+
     def test_the_conflict_text_names_the_files_and_cleans_them(self):
         text = O.carry_conflict_text(3, 2, 1, [f"src/f{i}.go" for i in range(7)] + ["x"])
         self.assertIn("slice 3 round 2: STALE: it does not apply on the new round of slice 1 "

@@ -416,6 +416,19 @@ def render_turn(kind, events=(), extra=""):
     return "\n".join(lines) + ("\n" if lines else "")
 
 
+def drop_older(texts):
+    """`texts` without its older half, for a turn text that is too long. Events
+    that tell the owner what to do before its next submit (STALE) are never
+    dropped: the supervisor counts every event of the turn as read. None when
+    only such events are left."""
+    keep = [e for e in texts if ": STALE: " in e]
+    rest = [e for e in texts if ": STALE: " not in e]
+    if not rest:
+        return None
+    rest = rest[(len(rest) + 1) // 2:]
+    return [e for e in texts if e in keep or e in rest]
+
+
 # --- queue and history --------------------------------------------------------
 
 class OwnerLog:

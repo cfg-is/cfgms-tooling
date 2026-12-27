@@ -217,7 +217,8 @@ class TestCarryView(EpicRunCase):
         self.wait_for("the refused submit of slice 3", lambda: len(self.submits()) >= 5)
         out = self.submits()[4]["output"]
         self.assertIn("STALE", out)                                    # slice 2 is no parent
-        self.assertEqual(self.cands(3), [])                            # nothing of slice 3 was taken
+        self.assertIn("This request used no round", out)
+        self.assertEqual([r for r in self.recs("slice_transition") if r["slice"] == 3], [])
         self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
                       and self.status(2).get("state") == "WAIT_PARENT")
         b, a = self.cands(2)[-1], self.cands(1)[-1]
@@ -238,6 +239,32 @@ class TestCarryView(EpicRunCase):
         self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
                       and self.status(2).get("state") == "WAIT_PARENT")
         self.assertEqual(self.status(2)["rounds_left"], 1)
+
+    # --- a round that the snapshot refused has no candidate -----------------------------
+    MARK = "package src\n<<<<<<< HEAD\n// b\n=======\n// bb\n>>>>>>> other\n"
+
+    def refused_round_then_again(self, bad_file, bad_content):
+        """After the carry the owner submits slice 2 from its old workspace; that
+        round is refused at the snapshot, takes a round and has no candidate. The
+        next submit must still be measured against the version the workspace
+        stands on: round 2 of slice 1 is not undone."""
+        fix = [] if bad_file == "src/b.go" else [{"op": "delete", "path": bad_file}]
+        after = ([checkout("B1"), write(bad_file, bad_content), submit(2, builds_on=1, expect=1)]
+                 + fix + [write("src/b.go", B1B), submit(2, builds_on=1)])
+        self.run_to_carry(after, turns=[[{"op": "out", "name": "blocked.md", "content": "stop\n"}]])
+        self.wait_for("round 3 of slice 2", lambda: self.status(2).get("round") == 3
+                      and self.status(2).get("state") == "WAIT_PARENT")
+        self.assertEqual(self.submits()[3]["exit"], 1)
+        b = self.cands(2)[-1]
+        self.assertEqual([r["round"] for r in self.cands(2) if not r.get("carry")], [1, 3])
+        self.assertEqual(self.repo("diff", "--name-only", b["parent"], b["commit"]), "src/b.go")
+        self.assertEqual(self.repo("show", f"{b['commit']}:src/a.go"), A2.strip())      # round 2 of slice 1 stays
+
+    def test_a_round_refused_for_a_conflict_marker_does_not_undo_the_parents_new_round(self):
+        self.refused_round_then_again("src/b.go", self.MARK)
+
+    def test_a_round_refused_by_the_export_filter_does_not_undo_the_parents_new_round(self):
+        self.refused_round_then_again("src/id_rsa", "x=1\n")
 
 
 if __name__ == "__main__":

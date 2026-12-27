@@ -1451,6 +1451,10 @@ class EpicSupervisor(sup.Supervisor):
                                            f"first, or wait for the carry. This request used no "
                                            f"round.")
             return "refused"
+        if ps is not None and ps.state == S.STALE:
+            self.answer(req, False, reason=f"slice {req.builds_on} is STALE: submit it again "
+                                           f"first. This request used no round.")
+            return "refused"
         bad, parent, view, own_ver = "", None, None, [0, 0]
         try:
             parent = S.resolve_parent(self.book, n, req.base, req.builds_on, self.on_develop)
@@ -1674,7 +1678,9 @@ class EpicSupervisor(sup.Supervisor):
         ps = self.book.get(m)
         pc = ps.candidates.get(ps.ctx.round) if ps is not None else None
         own_ver = list(ps.versions[-1]) if ps is not None and ps.versions else [0, 0]
-        last = (s.candidates.get(s.ctx.round)
+        # the latest round that took a snapshot: a round that the snapshot
+        # refused has none, and the owner's workspace is the one of the round before
+        last = (self.book.latest_candidate(s.number)
                 if s is not None and s.state != S.STALE and s.ctx.builds_on == m else None)
         if last and tuple(last["own_ver"]) != ps.versions[-1]:
             return S.Parent(last["own_parent"], m), list(last["own_ver"])
@@ -3499,7 +3505,9 @@ class EpicSupervisor(sup.Supervisor):
                                          if s.state != S.NEW and not O.given_up(s, self.book)})
         text = O.render_turn(kind, texts, extra)
         while len(text.encode("utf-8")) > owner_session.TURN_TEXT_CAP - 200 and len(texts) > 1:
-            texts = texts[len(texts) // 2:]
+            texts = O.drop_older(texts)
+            if texts is None:
+                break
             text = O.render_turn(kind, ["(earlier events are left out; read every "
                                         f"{O.SLICES_DIR}/<n>/status.json)"] + texts, extra)
         owner_session.write_turn_file(self.run.context_dir, turn, text)
