@@ -4,6 +4,8 @@ Tests: devcontainer/fsm/owner-wait, the one long wait of an owner.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-owner-wait.py
 """
+import importlib.machinery
+import importlib.util
 import json
 import os
 import re
@@ -25,6 +27,18 @@ TOOLING = Path(__file__).resolve().parents[2]
 TOOL = TOOLING / "devcontainer" / "fsm" / "owner-wait"
 SHORT = "0.02"  # minutes: a wait that is expected to run out
 LONG = "2"      # minutes: a wait that is expected to end early
+
+
+def load():
+    """The command as a module, to take its looks one by one."""
+    loader = importlib.machinery.SourceFileLoader("owner_wait", str(TOOL))
+    module = importlib.util.module_from_spec(importlib.util.spec_from_loader("owner_wait", loader))
+    keep, sys.dont_write_bytecode = sys.dont_write_bytecode, True
+    try:
+        loader.exec_module(module)
+    finally:
+        sys.dont_write_bytecode = keep
+    return module
 
 
 class OwnerWait(unittest.TestCase):
@@ -59,6 +73,8 @@ class OwnerWait(unittest.TestCase):
         return self.result(self.start(*args))
 
     def still_waits(self, p):
+        # The line comes after the tool has read what it compares with.
+        self.assertIn("owner-wait: waiting", p.stdout.readline())
         time.sleep(0.5)
         self.assertIsNone(p.poll(), "the command returned before anything happened")
 
@@ -128,6 +144,56 @@ class OwnerWait(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("exit=0", out)
         self.assertEqual(self.run_tool("--file", str(log), "--match", "^exit=0$", "--minutes", LONG)[0], 0)
+
+    def test_a_line_that_still_grows_does_not_match(self):
+        log = self.tmp / "t.log"
+        look = load().file_check(str(log), re.compile("^exit=1$"))
+        log.write_text("go\nexit=1", encoding="utf-8")
+        self.assertIsNone(look())
+        log.write_text("go\nexit=127\n", encoding="utf-8")
+        self.assertIsNone(look())
+        self.assertIsNone(look())
+        with open(log, "a", encoding="utf-8") as f:
+            f.write("exit=1")
+        self.assertIsNone(look())
+        self.assertIn("exit=1", look())  # it did not change for one look
+
+    def test_another_process_with_the_same_number_ends_the_wait(self):
+        tool = load()
+        starts = iter(["100", "100", "200"])
+        tool.pid_start = lambda pid: next(starts)
+        look = tool.pid_check(7)
+        self.assertIsNone(look())
+        self.assertEqual(look(), "process 7 is gone")
+
+    def test_a_last_line_without_a_line_end_matches(self):
+        log = self.tmp / "t.log"
+        log.write_text("go\nexit=0", encoding="utf-8")
+        self.assertEqual(self.run_tool("--file", str(log), "--match", "^exit=0$", "--minutes", LONG)[0], 0)
+
+    def test_a_log_that_is_written_again_with_more_bytes(self):
+        log = self.tmp / "t.log"
+        log.write_text("old words\n", encoding="utf-8")
+        p = self.start("--file", str(log), "--match", "^exit=0$", "--minutes", LONG)
+        self.still_waits(p)
+        log.write_text("exit=0\n" + "z" * 40 + "\n", encoding="utf-8")
+        self.assertEqual(self.result(p)[0], 0)
+
+    def test_a_git_error_is_not_a_branch_that_is_gone(self):
+        self.git("init", "-q", "-b", "work")
+        self.git("commit", "-q", "--allow-empty", "-m", "one")
+        p = self.start("--branch", "work", "--minutes", LONG)
+        self.still_waits(p)
+        (self.ws / ".git").rename(self.ws / "away")
+        time.sleep(0.5)
+        self.assertIsNone(p.poll())
+        self.assertIn("cannot read", self.run_tool("--branch", "work")[2])
+        (self.ws / "away").rename(self.ws / ".git")
+        self.git("checkout", "-q", "--detach")
+        self.git("branch", "-q", "-D", "work")
+        rc, out, _ = self.result(p)
+        self.assertEqual(rc, 0)
+        self.assertIn("gone", out)
 
     def test_a_process_that_ends_ends_the_wait_without_its_log_line(self):
         job = subprocess.Popen(["sleep", "60"])
