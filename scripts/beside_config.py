@@ -6,6 +6,9 @@
       exit 3  any other provider: prints `provider_not_claude`. Claude's
               verdict decides every merge, so a config edit cannot hand a
               merge decision to another provider.
+  beside_config.py budget <routing-file> <segment> <provider/model>
+      prints "<requests> <prompt tokens>" per day from the key `beside_budget`
+      (`provider/model=requests:prompt_tokens`, space separated), or "0 0" (the default).
   beside_config.py context <routing-file> <segment> <provider/model>
       prints the context size in tokens that the key `beside_context`
       (`provider/model=tokens`, space separated) sets for that model, or 0.
@@ -99,7 +102,24 @@ def context_tokens(path, segment, provider, model):
     return 0
 
 
+def budget(path, segment, provider, model):
+    """(requests, prompt tokens) per day set for `provider/model` in the `beside_budget` key
+    (`provider/model=requests:prompt_tokens`, space separated); (0, 0) when none is set,
+    which means the low default of beside_usage.py."""
+    for token in segment_fields(path, segment).get("beside_budget", "").split():
+        key, sep, val = token.rpartition("=")
+        a, colon, b = val.partition(":")
+        if sep and colon and key == f"{provider}/{model}" and a.isdigit() and b.isdigit() \
+                and 1 <= int(a) <= 10_000_000 and 1 <= int(b) <= 10**12:
+            return int(a), int(b)
+    return 0, 0
+
+
 def main(argv):
+    if len(argv) == 5 and argv[1] == "budget":
+        prov, sep, model = argv[4].partition("/")
+        print("%d %d" % (budget(argv[2], argv[3], prov, model) if sep else (0, 0)))
+        return 0
     if len(argv) == 5 and argv[1] == "context":
         prov, sep, model = argv[4].partition("/")
         print(context_tokens(argv[2], argv[3], prov, model) if sep else 0)

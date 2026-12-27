@@ -52,6 +52,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import beside_usage as bu  # noqa: E402
 import verdict_contract as vc  # noqa: E402
 
 REPO = "cfg-is/cfgms"
@@ -586,6 +587,7 @@ def provider_mounts(provider, tooling, work):
 
 
 LAST_TAIL = [""]
+BUDGET = [0, 0]  # what is left of the day: requests, prompt tokens (given to the container)
 CONTAINER = [None]  # the name of the container this process started and has not seen end
 
 
@@ -628,6 +630,7 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
             "-e", f"CFGMS_VERDICT_TIMEOUT_SECONDS={max(30, int(timeout) - 60)}"]
     if context_tokens:
         cmd += ["-e", f"CFGMS_VERDICT_CONTEXT_TOKENS={int(context_tokens)}"]
+    cmd += ["-e", f"CFGMS_VERDICT_BUDGET_REQUESTS={BUDGET[0]}", "-e", f"CFGMS_VERDICT_BUDGET_PROMPT_TOKENS={BUDGET[1]}"]
     cmd += ["--entrypoint", "/usr/local/bin/verdict-entrypoint.sh", image]
     env = podman_env()
     mark_work(work, name)  # before the start: a kill after this leaves a sweep a name to remove
@@ -757,6 +760,8 @@ def main(argv):
     ap.add_argument("--head")
     ap.add_argument("--role-prompt")
     ap.add_argument("--context-tokens", type=int)
+    ap.add_argument("--budget-requests", type=int, default=0)
+    ap.add_argument("--budget-prompt-tokens", type=int, default=0)
     try:
         a = ap.parse_args(argv)
     except SystemExit:
@@ -776,6 +781,9 @@ def main(argv):
     slot = None
     out = None
     checked = None
+    usage = None
+    ran = None  # the use of this run, read before the work folder is removed
+    req_limit, tok_limit = bu.limits(a.budget_requests, a.budget_prompt_tokens)
     for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sg, _on_signal)
     try:
@@ -789,6 +797,13 @@ def main(argv):
         head = a.head or (api_head if isinstance(api_head, str) else "")
         if not vc.HEAD_RE.fullmatch(head):
             raise NoVerdict("head_unknown")
+        # the use of the day: a run does not start when the day is used up
+        req_limit, tok_limit = bu.limits(a.budget_requests, a.budget_prompt_tokens)
+        BUDGET[:] = bu.remaining(base, a.provider, a.model, req_limit, tok_limit)
+        if BUDGET[0] <= 0 or BUDGET[1] <= 0:
+            day, month = bu.read(base, a.provider, a.model)
+            print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, req_limit, tok_limit))
+            return 3
         checked = head_is_of_pr(pr, head, api_head)
         private_dir(base)
         private_dir(os.path.join(base, ".work"))
@@ -808,7 +823,9 @@ def main(argv):
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
                                  seconds=time.monotonic() - started, answer=answer, usage=usage,
                                  head_checked=checked)
+        ran = usage
     except NoVerdict as nv:
+        ran = read_usage_info(out) if out else None
         if not vc.HEAD_RE.fullmatch(head):
             print(f"BESIDE_REFUSED:{pr}:{nv}")
             return 3
@@ -825,12 +842,20 @@ def main(argv):
             os.close(slot)
         if work and os.path.isdir(work):
             shutil.rmtree(work, ignore_errors=True)
-    # 6. the record
+    # 6. the record, and the use of the run added to the day and the month
+    if ran is not None:
+        day, month = bu.add(base, a.provider, a.model, ran["turns"], ran["tokens_prompt"], ran["tokens_completion"])
+        run_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"])
+    else:
+        day, month = bu.read(base, a.provider, a.model)
+        run_use = (0, 0, 0)
+    record["use"] = {"requests": run_use[0], "prompt_tokens": run_use[1], "completion_tokens": run_use[2],
+                     "day_requests": day["requests"], "day_prompt_tokens": day["prompt_tokens"]}
     if LAST_TAIL[0]:
         record["container_tail"] = LAST_TAIL[0]
     path = write_record(base, pr, head, record)
     tail = record["verdict"] + (f":{record['reason']}" if record["verdict"] == vc.NO_VERDICT else "")
-    print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path}")
+    print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path} " + bu.line(run_use, day, month, req_limit, tok_limit))
     return 0
 
 

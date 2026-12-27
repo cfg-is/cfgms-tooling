@@ -50,6 +50,7 @@ def load(name, path):
 
 vc = load("verdict_contract", os.path.join(SCRIPTS, "verdict_contract.py"))
 bc = load("beside_config", os.path.join(SCRIPTS, "beside_config.py"))
+bu = load("beside_usage", os.path.join(SCRIPTS, "beside_usage.py"))
 br = load("beside_review", os.path.join(SCRIPTS, "beside_review.py"))
 va = load("verdict_agent", os.path.join(TOOLING, "devcontainer", "scripts", "verdict_agent.py"))
 
@@ -214,6 +215,57 @@ class Contract(unittest.TestCase):
 
 
 # --------------------------------------------------------------------------
+# The use of a provider: counted per day and per month, capped
+# --------------------------------------------------------------------------
+class Usage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_a_run_is_added_to_its_day_and_its_month(self):
+        d, m = bu.add(self.tmp, "ollama", "m:cloud", 10, 5000, 300, day="2026-12-27")
+        self.assertEqual(d, {"runs": 1, "requests": 10, "prompt_tokens": 5000, "completion_tokens": 300})
+        d, m = bu.add(self.tmp, "ollama", "m:cloud", 5, 1000, 100, day="2026-12-27")
+        self.assertEqual((d["runs"], d["requests"], d["prompt_tokens"]), (2, 15, 6000))
+        d, m = bu.add(self.tmp, "ollama", "m:cloud", 7, 2000, 50, day="2026-12-28")
+        self.assertEqual((d["requests"], m["requests"], m["prompt_tokens"], m["runs"]), (7, 22, 8000, 3))
+        # another month and another model have their own sums
+        d, m = bu.add(self.tmp, "ollama", "m:cloud", 1, 1, 1, day="2027-01-01")
+        self.assertEqual(m["requests"], 1)
+        d, m = bu.add(self.tmp, "ollama", "other:cloud", 3, 3, 3, day="2026-12-27")
+        self.assertEqual((d["requests"], m["requests"]), (3, 3))
+        self.assertEqual(bu.read(self.tmp, "ollama", "m:cloud", "2026-12-27")[0]["requests"], 15)
+
+    def test_what_is_left_of_the_day_and_the_low_default(self):
+        self.assertEqual(bu.limits(0, 0), (bu.DEFAULT_REQUESTS, bu.DEFAULT_PROMPT_TOKENS))
+        self.assertEqual(bu.limits(50, 900000), (50, 900000))
+        self.assertLessEqual(bu.DEFAULT_REQUESTS, 150)
+        self.assertLessEqual(bu.DEFAULT_PROMPT_TOKENS, 3_000_000)
+        bu.add(self.tmp, "ollama", "m", 30, 400000, 1, day="2026-12-27")
+        self.assertEqual(bu.remaining(self.tmp, "ollama", "m", 50, 900000, "2026-12-27"), (20, 500000))
+        bu.add(self.tmp, "ollama", "m", 100, 900000, 1, day="2026-12-27")
+        self.assertEqual(bu.remaining(self.tmp, "ollama", "m", 50, 900000, "2026-12-27"), (0, 0))
+        self.assertEqual(bu.remaining(self.tmp, "ollama", "m", 50, 900000, "2026-12-28"), (50, 900000))  # a new day
+
+    def test_the_sums_are_private_and_a_broken_file_counts_as_nothing(self):
+        bu.add(self.tmp, "ollama", "m:cloud", 1, 1, 1, day="2026-12-27")
+        d = os.path.join(self.tmp, ".usage", "ollama", "m_cloud")
+        self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
+        f = os.path.join(d, "day-2026-12-27.json")
+        self.assertEqual(os.stat(f).st_mode & 0o777, 0o600)
+        with open(f, "w") as fh:
+            fh.write("{nope")
+        self.assertEqual(bu.read(self.tmp, "ollama", "m:cloud", "2026-12-27")[0]["requests"], 0)
+
+    def test_the_result_line_names_the_run_the_day_and_the_month(self):
+        line = bu.line((4, 1000, 50), {"requests": 14, "prompt_tokens": 7000}, {"requests": 90, "prompt_tokens": 70000}, 100, 2000000)
+        self.assertEqual(line, "run_requests=4 run_prompt_tokens=1000 run_completion_tokens=50 "
+                               "day_requests=14/100 day_prompt_tokens=7000/2000000 month_requests=90 month_prompt_tokens=70000")
+
+
+# --------------------------------------------------------------------------
 # Rule 7: config
 # --------------------------------------------------------------------------
 class Config(unittest.TestCase):
@@ -263,6 +315,19 @@ class Config(unittest.TestCase):
         # agy is not run yet: skipped, not an error
         self.assertEqual(out.split(), ["ollama/deepseek-v4.1-flash:cloud", "ollama/glm-5.3-flash:cloud"])
         self.assertEqual(self.cli("beside", "security-engineer")[1].split(), ["ollama/other:cloud"])
+
+    def test_the_budget_of_a_day_comes_from_the_config_per_model(self):
+        self.put("  acceptance-review: { model: sonnet, beside: \"ollama/a:cloud ollama/b:cloud\", "
+                 "beside_budget: \"ollama/a:cloud=60:1500000 ollama/b:cloud=x:y\" }\n")
+
+        def bud(model, path=None):
+            p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_config.py"), "budget",
+                                path or self.path, "acceptance-review", model], capture_output=True, text=True)
+            return p.stdout.strip()
+        self.assertEqual(bud("ollama/a:cloud"), "60 1500000")
+        self.assertEqual(bud("ollama/b:cloud"), "0 0")      # not numbers: the default
+        self.assertEqual(bud("ollama/c:cloud"), "0 0")
+        self.assertEqual(bud("ollama/a:cloud", os.path.join(self.tmp, "nope.yaml")), "0 0")
 
     def test_context_tokens_come_from_the_config_per_model(self):
         self.put("  acceptance-review: { model: sonnet, beside: \"ollama/deepseek-v4.1-flash:cloud ollama/glm-5.3:cloud\", "
@@ -422,7 +487,8 @@ class Loop(unittest.TestCase):
         va.OLLAMA_URL = f"http://127.0.0.1:{self.srv.server_address[1]}"
         os.environ.update({"CFGMS_VERDICT_PROVIDER": "ollama", "CFGMS_VERDICT_MODEL": "m:cloud",
                            "CFGMS_VERDICT_ROLE": "acceptance-review", "CFGMS_VERDICT_HEAD": HEAD,
-                           "CFGMS_VERDICT_TIMEOUT_SECONDS": "60"})
+                           "CFGMS_VERDICT_TIMEOUT_SECONDS": "60",
+                           "CFGMS_VERDICT_BUDGET_REQUESTS": "100000", "CFGMS_VERDICT_BUDGET_PROMPT_TOKENS": "100000000"})
 
     def tearDown(self):
         self.srv.shutdown()
@@ -594,6 +660,47 @@ class Loop(unittest.TestCase):
         self.assertEqual(va.main(), 0)
         tool_msgs = [m for m in FakeOllama.seen[1]["messages"] if m["role"] == "tool"]
         self.assertIn("func A()", tool_msgs[0]["content"])
+
+    def test_the_loop_stops_between_turns_when_the_requests_of_the_day_are_gone(self):
+        os.environ["CFGMS_VERDICT_BUDGET_REQUESTS"] = "3"
+        FakeOllama.script = [tool_call("list_dir", path="src")] * 10
+        self.assertEqual(va.main(), 1)
+        self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "budget_reached")
+        self.assertEqual(len(FakeOllama.seen), 3)          # no fourth request was made
+        u = json.load(open(os.path.join(self.out, "usage.json")))
+        self.assertEqual(u["turns"], 3)
+        self.assertNotIn("answer.json", self.files())
+
+    def test_the_loop_stops_when_the_prompt_tokens_of_the_day_are_gone(self):
+        os.environ["CFGMS_VERDICT_BUDGET_PROMPT_TOKENS"] = "1500"
+        FakeOllama.pt = 1000
+        FakeOllama.script = [tool_call("list_dir", path="src")] * 10
+        self.assertEqual(va.main(), 1)
+        self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "budget_reached")
+        self.assertEqual(len(FakeOllama.seen), 2)
+
+    def test_no_budget_given_means_no_room_at_all(self):
+        os.environ.pop("CFGMS_VERDICT_BUDGET_REQUESTS")
+        FakeOllama.script = [say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 1)
+        self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "budget_reached")
+        self.assertEqual(FakeOllama.seen, [])
+
+    def test_the_usage_file_is_written_every_turn(self):
+        FakeOllama.script = [tool_call("list_dir", path="src"), say({"verdict": "PASS", "findings": []})]
+        seen_usage = []
+        orig = va.write
+
+        def spy(name, text):
+            orig(name, text)
+            if name == "usage.json":
+                seen_usage.append(json.loads(text)["turns"])
+        va.write = spy
+        try:
+            self.assertEqual(va.main(), 0)
+        finally:
+            va.write = orig
+        self.assertEqual(seen_usage[:2], [1, 2])
 
     def test_the_work_is_not_stopped_at_forty_turns(self):
         FakeOllama.script = [tool_call("list_dir", path="src")] * 45 + [say({"verdict": "PASS", "findings": []})]
@@ -978,13 +1085,13 @@ class Host(unittest.TestCase):
     def records(self):
         found = []
         for dp, _, fns in os.walk(self.state):
-            if ".work" in dp or ".slots" in dp:
+            if ".work" in dp or ".slots" in dp or ".usage" in dp:
                 continue
             found += [os.path.join(dp, f) for f in fns if f.endswith(".json")]
         return sorted(found)
 
     def load_record(self, stdout):
-        m = re.fullmatch(r"BESIDE_VERDICT:(\d+):([0-9a-f]{40}):([A-Z_]+)(?::([a-z0-9_]+))? (/\S+)\n", stdout)
+        m = re.fullmatch(r"BESIDE_VERDICT:(\d+):([0-9a-f]{40}):([A-Z_]+)(?::([a-z0-9_]+))? (/\S+)((?: [a-z_]+=\S+)*)\n", stdout)
         self.assertIsNotNone(m, stdout)
         return m, json.load(open(m.group(5)))
 
@@ -1105,6 +1212,49 @@ class Host(unittest.TestCase):
         self.run_cmd("--context-tokens", "0")
         run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
         self.assertFalse([a for a in run if a.startswith("CFGMS_VERDICT_CONTEXT_TOKENS")])
+
+    def test_a_day_that_is_used_up_refuses_before_anything_starts(self):
+        env = {"CFGMS_BESIDE_TODAY": "2026-12-27"}
+        bu.add(self.state, "ollama", "deepseek-v4.1-flash:cloud", 60, 1000, 1, day="2026-12-27")
+        p = self.run_cmd("--budget-requests", "50", env=env)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("BESIDE_REFUSED:123:budget_reached", p.stdout)
+        self.assertIn("day_requests=60/50", p.stdout)
+        self.assertEqual([c for c in self.podman_calls() if c[:1] == ["run"]], [])
+        # only the two reads of the private-item check: nothing was collected
+        self.assertEqual([c[1].split("/")[-2] for c in self.gh_calls()], ["pulls", "issues"])
+        self.assertEqual(self.records(), [])
+        # prompt tokens count too
+        p = self.run_cmd("--budget-requests", "500", "--budget-prompt-tokens", "1000", env=env)
+        self.assertEqual(p.returncode, 3)
+        self.assertIn("budget_reached", p.stdout)
+
+    def test_a_run_adds_its_use_to_the_day_and_prints_it_and_gets_what_is_left(self):
+        env = {"CFGMS_BESIDE_TODAY": "2026-12-27"}
+        bu.add(self.state, "ollama", "deepseek-v4.1-flash:cloud", 10, 5000, 1, day="2026-12-27")
+        p = self.run_cmd("--budget-requests", "50", "--budget-prompt-tokens", "100000", env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
+        self.assertIn("CFGMS_VERDICT_BUDGET_REQUESTS=40", run)
+        self.assertIn("CFGMS_VERDICT_BUDGET_PROMPT_TOKENS=95000", run)
+        # the fake container reports 4 turns, 1000 prompt and 50 completion tokens
+        self.assertIn("run_requests=4 run_prompt_tokens=1000 run_completion_tokens=50 "
+                      "day_requests=14/50 day_prompt_tokens=6000/100000 month_requests=14 month_prompt_tokens=6000", p.stdout)
+        self.assertEqual(len(p.stdout.splitlines()), 1)
+        day, month = bu.read(self.state, "ollama", "deepseek-v4.1-flash:cloud", "2026-12-27")
+        self.assertEqual((day["requests"], day["runs"], month["prompt_tokens"]), (14, 2, 6000))
+        _, rec = self.load_record(p.stdout)
+        self.assertEqual(rec["use"], {"requests": 4, "prompt_tokens": 1000, "completion_tokens": 50,
+                                      "day_requests": 14, "day_prompt_tokens": 6000})
+
+    def test_a_run_with_no_verdict_still_counts_what_it_used(self):
+        env = {"CFGMS_BESIDE_TODAY": "2026-12-27"}
+        self.scenario("serious")     # no verdict, but the container wrote its use
+        p = self.run_cmd(env=env)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertIn("NO_VERDICT:pass_with_serious_finding", p.stdout)
+        self.assertIn("run_requests=4 run_prompt_tokens=1000", p.stdout)
+        self.assertEqual(bu.read(self.state, "ollama", "deepseek-v4.1-flash:cloud", "2026-12-27")[0]["requests"], 4)
 
     def test_the_default_time_limit_is_forty_five_minutes(self):
         self.assertEqual(br.DEFAULT_TIMEOUT, 2700)
@@ -1598,14 +1748,16 @@ class ReviewPrHooks(unittest.TestCase):
 
     def test_the_context_size_of_a_model_is_passed_to_its_run(self):
         self.routing('  acceptance-review: { model: sonnet, provider: claude, beside: "ollama/a:cloud ollama/b:cloud", '
-                     'beside_context: "ollama/a:cloud=64000" }\n')
+                     'beside_context: "ollama/a:cloud=64000", beside_budget: "ollama/a:cloud=50:900000" }\n')
         try:
             p, _ = self.call("_beside_start", "321", HEAD)
             self.assertEqual(p.returncode, 0, p.stderr)
             self.assertTrue(self.wait_for(lambda: os.path.exists(self.log) and len(open(self.log).read().splitlines()) >= 2))
             lines = open(self.log).read().splitlines()
-            self.assertTrue(any("--model a:cloud" in l and "--context-tokens 64000" in l for l in lines), lines)
-            self.assertTrue(any("--model b:cloud" in l and "--context-tokens 0" in l for l in lines), lines)
+            self.assertTrue(any("--model a:cloud" in l and "--context-tokens 64000" in l
+                                and "--budget-requests 50 --budget-prompt-tokens 900000" in l for l in lines), lines)
+            self.assertTrue(any("--model b:cloud" in l and "--context-tokens 0 --budget-requests 0 --budget-prompt-tokens 0" in l
+                                for l in lines), lines)
         finally:
             open(self.go, "w").close()
             self.wait_for(lambda: len(self.done_files()) >= 2)

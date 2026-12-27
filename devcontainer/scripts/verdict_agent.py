@@ -441,6 +441,13 @@ def role_section_notes(text):
     return "\n".join(lines)
 
 
+def _env_int(name):
+    try:
+        return max(0, int(os.environ.get(name, "0")))
+    except ValueError:
+        return 0
+
+
 def context_tokens():
     try:
         v = int(os.environ.get("CFGMS_VERDICT_CONTEXT_TOKENS", "") or DEFAULT_CONTEXT_TOKENS)
@@ -614,6 +621,9 @@ def main():
     budget = float(os.environ.get("CFGMS_VERDICT_TIMEOUT_SECONDS", "900"))
     max_turns = int(os.environ.get("CFGMS_VERDICT_MAX_TURNS", str(SAFETY_MAX_TURNS)))
     limit = context_tokens()
+    # what is left of the host's day for this provider and model (0 or missing: no room at all)
+    room_requests = _env_int("CFGMS_VERDICT_BUDGET_REQUESTS")
+    room_prompt = _env_int("CFGMS_VERDICT_BUDGET_PROMPT_TOKENS")
     deadline = time.monotonic() + budget
     usage = {"tokens_prompt": 0, "tokens_completion": 0, "turns": 0, "tool_calls": 0,
              "files_read": 0, "read_outside_diff": False, "changed_code_files": 0, "changed_code_read": 0,
@@ -652,6 +662,10 @@ def main():
             messages.append({"role": "user", "content": (
                 "Time or turns are nearly used up. Do not call tools. Answer now with the JSON object, "
                 "from what you have already read.")})
+        if usage["turns"] >= room_requests or usage["tokens_prompt"] >= room_prompt:
+            # the day's use is gone: no further request to the provider, between two turns
+            print("budget reached", flush=True)
+            return fail("budget_reached")
         if usage["turns"] >= max_turns + 3:
             return fail("no_answer")
         if last_prompt > limit * DROP_ABOVE:
@@ -669,6 +683,9 @@ def main():
         last_prompt = pt
         usage["tokens_prompt"] += pt
         usage["tokens_completion"] += ct
+        # the counts so far, every turn: a run that is stopped from outside still has its use counted
+        note_reads()
+        write("usage.json", json.dumps(usage))
         calls = msg.get("tool_calls") or []
         messages.append({k: v for k, v in msg.items() if k in ("role", "content", "tool_calls")} | {"role": "assistant"})
         if calls and tools_left:
