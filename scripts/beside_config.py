@@ -27,7 +27,7 @@ import sys
 sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "security-review"))
 import approved_models  # noqa: E402
 
-SUPPORTED_BESIDE_PROVIDERS = ("ollama",)
+SUPPORTED_BESIDE_PROVIDERS = ("ollama", "agy", "codex")
 ENTRY_RE = re.compile(r"([a-z][a-z0-9_-]*)/([A-Za-z0-9][A-Za-z0-9._:-]*)")
 
 
@@ -81,7 +81,9 @@ def provider_ok(path, segment):
 
 def refusal(provider, model):
     """The refusal line when the model is not on the one list, else None."""
-    return approved_models.refusal(provider, model, approved_models.BESIDE_UNGOVERNED)
+    # agy is not metered by the list (BESIDE_UNGOVERNED). codex is not metered either (UNGOVERNED_HARNESSES);
+    # a real codex run ends provider_not_released in beside_review.py, so the list lets it reach that answer.
+    return approved_models.refusal(provider, model, approved_models.BESIDE_UNGOVERNED + ("codex",))
 
 
 def beside_entries(path, segment):

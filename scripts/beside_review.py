@@ -16,7 +16,7 @@ What it does, in order:
      base to head), the PR's claim text, the acceptance criteria of its issue,
      the state of the checks, and the whole source at the head as a snapshot
      with no .git;
-  3. takes one of at most 3 provider slots on this host;
+  3. takes one of the provider's slots on this host (ollama 3, agy 1, codex 1);
   4. starts one container with no GitHub token, no lease, no Claude
      credential and no git folder, the snapshot and the input read-only, one
      writable folder, and network only to the provider's hosts
@@ -54,10 +54,13 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 import beside_config  # noqa: E402
 import verdict_contract as vc  # noqa: E402
+import beside_proxy  # noqa: E402
 
 REPO = "cfg-is/cfgms"
 ROLE_AGENTS = {"acceptance-review": "acceptance-reviewer"}
-PROVIDERS = ("ollama",)
+PROVIDERS = ("ollama", "agy", "codex")
+# requests at one time on this host, for each provider
+PROVIDER_SLOTS = {"ollama": 3, "agy": 1, "codex": 1}
 PR_RE = re.compile(r"[1-9][0-9]{0,8}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}")
 PRIVATE_RANGE = (900000000, 999999998)
@@ -66,7 +69,6 @@ MAX_TEXT = 100000
 MAX_UNPACKED = 1500 << 20
 MAX_FILES = 300000
 MAX_ANSWER_BYTES = 1 << 20
-SLOTS = 3
 CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([1-9][0-9]{0,8})\b", re.IGNORECASE)
 EPIC_SLICE_RE = re.compile(r"feature/epic-([1-9][0-9]{0,8})-slice-[1-9][0-9]*")
 TITLE_ISSUE_RE = re.compile(r"\(Issue #([1-9][0-9]{0,8})\)")
@@ -217,9 +219,25 @@ def decide_public(pr):
 # --------------------------------------------------------------------------
 # Collecting the input (host side, before the container exists)
 # --------------------------------------------------------------------------
-def unpack_snapshot(tar_path, dest):
+# Files and folders that a command-line agent may LOAD as settings, tools or
+# instructions (an MCP server, allowed tools, a prompt). For agy and Codex the
+# snapshot leaves them out, in every folder; the model is told when the PR
+# changes one of them (input/omitted.md).
+OMIT_DIRS = (".gemini", ".agents", ".agent", ".codex", ".claude")
+OMIT_FILES = (".mcp.json", "GEMINI.md", "AGENTS.md", "CLAUDE.md")
+_OMIT_DIRS_L = {d.lower() for d in OMIT_DIRS}
+_OMIT_FILES_L = {f.lower() for f in OMIT_FILES}
+
+
+def omitted_rel(rel):
+    return any(p.lower() in _OMIT_DIRS_L for p in rel) or rel[-1].lower() in _OMIT_FILES_L
+
+
+def unpack_snapshot(tar_path, dest, omitted=None):
     """Unpack the GitHub tarball without its top folder: regular files and
-    folders only, no link, no device, no path outside `dest`."""
+    folders only, no link, no device, no path outside `dest`. When `omitted`
+    is a list, the agent-settings files (OMIT_DIRS, OMIT_FILES) are left out
+    and their paths are added to it."""
     total = count = 0
     with tarfile.open(tar_path, "r:*") as tf:
         for m in tf:
@@ -232,6 +250,10 @@ def unpack_snapshot(tar_path, dest):
             if not (m.isfile() or m.isdir()):
                 continue
             if any(p == ".git" for p in rel):
+                continue
+            if omitted is not None and omitted_rel(rel):
+                if m.isfile():
+                    omitted.append("/".join(rel))
                 continue
             target = os.path.join(dest, *rel)
             if m.isdir():
@@ -272,7 +294,7 @@ def strip_frontmatter(text):
     return text
 
 
-def collect(pull, issues, head, role, role_prompt, work):
+def collect(pull, issues, head, role, role_prompt, work, provider=None):
     """Write everything the container may read. Returns (snapshot_dir, input_dir).
     Raises NoVerdict(reason) when a part cannot be collected."""
     inp = os.path.join(work, "input")
@@ -331,7 +353,16 @@ def collect(pull, issues, head, role, role_prompt, work):
     if gh_get(f"repos/{REPO}/tarball/{head}", out_file=tar_path, timeout=900) is None:
         raise NoVerdict("input_snapshot_unavailable")
     try:
-        unpack_snapshot(tar_path, snap)
+        omitted = [] if provider in ("agy", "codex") else None
+        unpack_snapshot(tar_path, snap, omitted)
+        if omitted:
+            diff_text = diff.decode("utf-8", "replace")
+            touched = sorted(x for x in omitted if x in diff_text)
+            if touched:
+                with open(os.path.join(inp, "omitted.md"), "w", encoding="utf-8") as fh:
+                    fh.write("This PR changes files that were LEFT OUT of the source you can read, because a tool "
+                             "could load them as settings or instructions: " + ", ".join(touched[:40])
+                             + ". Their changes are in the diff only.\n")
     except (tarfile.TarError, OSError, EOFError):
         raise NoVerdict("input_snapshot_bad")
     finally:
@@ -359,13 +390,13 @@ def state_label(base):
     return hashlib.sha256(os.path.realpath(base).encode()).hexdigest()[:12]
 
 
-def beside_containers(base, all_states=False):
+def beside_containers(base, all_states=False, provider=None):
     """Names of the containers this command started for this state folder
     (labels cfg-beside=true and cfg-beside-state=<hash>); None when podman
     cannot be asked."""
     cmd = [podman_bin(), "ps"] + (["-a"] if all_states else []) + [
-        "--filter", "label=cfg-beside=true", "--filter", f"label=cfg-beside-state={state_label(base)}",
-        "--format", "{{.Names}}"]
+        "--filter", "label=cfg-beside=true", "--filter", f"label=cfg-beside-state={state_label(base)}"] + (
+        ["--filter", f"label=cfg-beside-provider={provider}"] if provider else []) + ["--format", "{{.Names}}"]
     try:
         p = subprocess.run(cmd, env=podman_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, timeout=60)
@@ -380,7 +411,9 @@ def acquire_slot(base, provider):
     """One of N slots (a lock file each, held until this process ends). A slot
     also stays taken while a labelled container of an earlier run still lives
     (a run that was killed): the running count is checked after the lock."""
-    n = int(os.environ.get("CFGMS_BESIDE_SLOTS", str(SLOTS)))
+    if os.environ.get("CFGMS_BESIDE_SLOTS"):
+        print("beside: CFGMS_BESIDE_SLOTS is ignored; set CFGMS_BESIDE_SLOTS_<PROVIDER> (OLLAMA, AGY, CODEX)", file=sys.stderr)
+    n = int(os.environ.get(f"CFGMS_BESIDE_SLOTS_{provider.upper()}", str(PROVIDER_SLOTS[provider])))
     wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
     slots = os.path.join(base, ".slots")
     private_dir(slots)
@@ -397,7 +430,7 @@ def acquire_slot(base, provider):
             # Taken slots: every held lock counts, also the one of a run whose
             # container has not started yet; and every container no live run owns
             # (a run that was killed). When podman cannot be asked, wait.
-            orphans = orphan_containers(base)
+            orphans = orphan_containers(base, provider)
             if orphans is not None and held_slots(slots, provider, n) + len(orphans) <= n:
                 return fd
             os.close(fd)
@@ -442,11 +475,11 @@ def live_container_names(base):
     return live
 
 
-def orphan_containers(base):
+def orphan_containers(base, provider=None):
     """Containers of this state folder that no live run owns; None when podman
     cannot be asked. (Listed first, then the folders are read: a run that starts
     in between has its folder, but its container is not in the list.)"""
-    names = beside_containers(base, all_states=True)
+    names = beside_containers(base, all_states=True, provider=provider)
     if names is None:
         return None
     live = live_container_names(base)
@@ -546,7 +579,7 @@ def ollama_key_dir():
     return os.path.join(os.path.expanduser("~"), ".ollama")
 
 
-def provider_mounts(provider, tooling, work):
+def ollama_mounts(provider, tooling, work):
     """(extra podman args, error-token). The provider's credential and hosts.
 
     The ollama key pair belongs to the service account (owner and group
@@ -560,8 +593,6 @@ def provider_mounts(provider, tooling, work):
     mounted read-only. The copy is removed when the run ends, when this
     process gets SIGTERM, SIGINT or SIGHUP, and by the sweep at the next
     start when this process was killed outright."""
-    if provider != "ollama":
-        return None, "provider_unsupported"
     kd = ollama_key_dir()
     priv, pub = os.path.join(kd, "id_ed25519"), os.path.join(kd, "id_ed25519.pub")
     if not (os.path.isfile(priv) and os.path.isfile(pub)):
@@ -583,6 +614,250 @@ def provider_mounts(provider, tooling, work):
     return args, None
 
 
+# --------------------------------------------------------------------------
+# agy: NO real token in the container
+# --------------------------------------------------------------------------
+# The agy login asks for the scope cloud-platform and agy runs its own tools
+# over text written by others (its file tool can read outside its workspace),
+# so a real token in the container could open the user's cloud projects. The
+# container therefore gets dummy login files and NO network; a proxy on this
+# host (beside_proxy.py, a child of this process) holds the real login:
+#   - it reads the real access token from the user's own login file at the
+#     start of each request, so the user's own agy can renew it. This code
+#     NEVER writes to the login files (the host files are only read);
+#   - it forwards only to the one model host, only a short list of request
+#     paths, over verified TLS, with a CA made for this run (the key stays on
+#     the host and goes with the work folder);
+#   - it keeps counters only, never a header or a body (the record's `proxy`).
+# Only an agy run gets a proxy: it is started inside agy_mounts, which only
+# run_container calls, after the item was shown to be public and its input
+# was collected.
+# Codex is NOT released: it would need the same design, and it cannot be
+# tested without a subscription. A real run ends provider_not_released; there
+# is no switch in the environment.
+DUMMY = "removed-by-beside-review"
+CREDENTIAL_SECRETS = []  # values the answer files and the tail must never hold (plain check)
+AGY_TOKEN_REL = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+AGY_SCOPE_REL = os.path.join(".config", "antigravity", "credential-user-scope")
+MIN_SECRET_LEN = 16
+PROXY = {"proc": None, "stats": None}
+
+
+def _json_walk(node, visit):
+    """Calls visit(key, value) for each string value, at any depth."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(v, str):
+                visit(k, v)
+            else:
+                _json_walk(v, visit)
+    elif isinstance(node, list):
+        for v in node:
+            _json_walk(v, visit)
+
+
+def _private_copy(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
+
+
+def _private_dirs(*paths):
+    for d in paths:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+
+
+def agy_login_home():
+    return os.environ.get("CFGMS_BESIDE_AGY_HOME") or os.path.expanduser("~")
+
+
+def agy_binary():
+    found = os.environ.get("CFGMS_BESIDE_AGY_BIN") or shutil.which("agy")
+    return os.path.realpath(found) if found else None
+
+
+def load_login_json(path):
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(1 << 20)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def seconds_left(expiry):
+    """Seconds until an RFC 3339 time (the fraction may have nine digits); None when unreadable."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", expiry or "")
+    if not m:
+        return None
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    tz = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        when = datetime.datetime.fromisoformat(f"{m.group(1)}.{frac}{tz}")
+    except ValueError:
+        return None
+    return (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+
+
+def agy_token(home):
+    data = load_login_json(os.path.join(home, AGY_TOKEN_REL))
+    tok = data.get("token") if data else None
+    if not isinstance(tok, dict) or not isinstance(tok.get("access_token"), str) or not tok["access_token"]:
+        return None
+    return data
+
+
+def ensure_agy_login_lasts(home, need_seconds=None):
+    """The host login must give a token now (the proxy asks again for each
+    request). beside_proxy.ensure_token renews it through agy's own `usage`
+    call when it has run out, with a small environment; see there for what that
+    touches. Returns an error token or None."""
+    data = agy_token(home)
+    if data is None:
+        return "credential_unavailable"
+    binp = agy_binary()
+    if not binp:
+        return "cli_unavailable"
+    login = os.path.join(home, AGY_TOKEN_REL)
+    return None if beside_proxy.ensure_token(login, binp, home) else "login_expiring"
+
+
+def stop_proxy():
+    proc = PROXY["proc"]
+    PROXY["proc"] = None
+    if proc is not None:
+        try:
+            proc.terminate()
+            proc.wait(timeout=10)
+        except (OSError, subprocess.TimeoutExpired):
+            try:
+                proc.kill()
+                proc.wait(timeout=10)
+            except (OSError, subprocess.TimeoutExpired):
+                pass
+
+
+def proxy_stats():
+    """The counters of the proxy (counts and paths, no header, no body), or None."""
+    path = PROXY["stats"]
+    raw = read_small(path) if path else None
+    try:
+        obj = json.loads(raw.decode("utf-8")) if raw else None
+    except ValueError:
+        return None
+    return obj if isinstance(obj, dict) else None
+
+
+def start_proxy(work, login_file, model=None):
+    """Start the proxy as a child; returns (socket dir, ca.pem path) or an error token."""
+    pdir = os.path.join(work, "proxy")      # host only: CA key, server key, stats
+    sdir = os.path.join(work, "sock")       # mounted: the socket
+    _private_dirs(pdir)
+    os.makedirs(sdir, mode=0o755, exist_ok=True)
+    os.chmod(sdir, 0o755)
+    tool = os.path.join(HERE, "beside_proxy.py")
+    try:
+        subprocess.run([sys.executable, "-I", tool, "make-ca", pdir], check=True, stdin=subprocess.DEVNULL,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return "proxy_start_failed"
+    sock = os.path.join(sdir, "p.sock")
+    PROXY["stats"] = os.path.join(pdir, "stats.json")
+    trace = os.environ.get("CFGMS_BESIDE_PROXY_TRACE")
+    if trace:  # a test hook: one line for each proxy start
+        with open(trace, "a") as fh:
+            fh.write("start\n")
+    try:
+        PROXY["proc"] = subprocess.Popen(
+            [sys.executable, "-I", tool, "serve", "--socket", sock, "--cert", os.path.join(pdir, "server.pem"),
+             "--key", os.path.join(pdir, "server.key"), "--login", login_file, "--stats", PROXY["stats"],
+             "--agy-bin", agy_binary() or "", "--agy-home", agy_login_home(), "--model", model or ""],
+            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
+    except OSError:
+        return "proxy_start_failed"
+    deadline = time.monotonic() + 15
+    while time.monotonic() < deadline and not os.path.exists(sock):
+        if PROXY["proc"].poll() is not None:
+            return "proxy_start_failed"
+        time.sleep(0.05)
+    if not os.path.exists(sock):
+        return "proxy_start_failed"
+    return None
+
+
+def agy_mounts(tooling, work, timeout, model=None):
+    home = agy_login_home()
+    binp = agy_binary()
+    if not binp or not os.path.isfile(binp):
+        return None, "cli_unavailable"
+    bad = ensure_agy_login_lasts(home)
+    if bad:
+        return None, bad
+    real = agy_token(home)
+    # the real token values are held in memory only for the plain output check
+    CREDENTIAL_SECRETS[:] = [v for k, v in real["token"].items()
+                             if isinstance(v, str) and len(v) >= MIN_SECRET_LEN and k.endswith("token")]
+    # dummy login: the same shape, nothing real, an expiry that does not make agy renew
+    fake = json.loads(json.dumps(real))
+    when = datetime.datetime.now(datetime.timezone.utc) + datetime.timedelta(hours=6)
+    fake["token"] = {"access_token": DUMMY + "-access", "token_type": "Bearer", "refresh_token": DUMMY + "-refresh",
+                     "expiry": when.strftime("%Y-%m-%dT%H:%M:%S.000000000+00:00")}
+    if "id_token_email" in fake:
+        fake["id_token_email"] = "user@example.com"
+    ah = os.path.join(work, "agy-home")
+    cli_dir = os.path.join(ah, ".gemini", "antigravity-cli")
+    cfg_dir = os.path.join(ah, ".config", "antigravity")
+    try:
+        _private_dirs(ah, os.path.join(ah, ".gemini"), cli_dir, os.path.join(ah, ".config"), cfg_dir)
+        _private_copy(os.path.join(cli_dir, "antigravity-oauth-token-unified"), json.dumps(fake).encode("utf-8"))
+        _private_copy(os.path.join(cli_dir, "antigravity-oauth-token-unified-session"), b"")
+        scope = os.path.join(home, AGY_SCOPE_REL)
+        if os.path.isfile(scope):
+            with open(scope, "rb") as fh:
+                _private_copy(os.path.join(cfg_dir, "credential-user-scope"), fh.read(4096))
+    except OSError:
+        return None, "credential_unreadable"
+    err = start_proxy(work, os.path.join(home, AGY_TOKEN_REL), model)
+    if err:
+        return None, err
+    host = "daily-cloudcode-pa.googleapis.com"
+    return ["--network=none", "--add-host", f"{host}:127.0.0.1",
+            "-v", f"{ah}:/home/agent/agy-home", "-v", f"{binp}:/usr/local/bin/agy:ro",
+            "-v", f"{os.path.join(work, 'sock')}:/proxy",
+            "-v", f"{os.path.join(work, 'proxy', 'ca.pem')}:/etc/cfgms-ca/ca.pem:ro",
+            "-v", f"{tooling}/devcontainer/scripts/verdict_forward.py:/opt/verdict/verdict_forward.py:ro",
+            "-e", "CFGMS_VERDICT_AGY_HOME=/home/agent/agy-home", "-e", "CFGMS_VERDICT_CA=/etc/cfgms-ca/ca.pem",
+            "-e", "CFGMS_VERDICT_PROXY_SOCKET=/proxy/p.sock"], None
+
+
+def provider_mounts(provider, tooling, work, timeout=None, model=None):
+    """(extra podman args, error-token): the provider's credential and hosts."""
+    if timeout is None:
+        timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
+    CREDENTIAL_SECRETS[:] = []
+    if provider == "ollama":
+        return ollama_mounts(provider, tooling, work)
+    if provider == "agy":
+        return agy_mounts(tooling, work, timeout, model)
+    if provider == "codex":
+        return None, "provider_not_released"
+    return None, "provider_unsupported"
+
+
+def leaked_secret(out_dir):
+    """True when a file the container wrote holds a value of the provider login."""
+    if not CREDENTIAL_SECRETS:
+        return False
+    for dirpath, dirnames, filenames in os.walk(out_dir, followlinks=False):
+        for fn in filenames:
+            raw = read_small(os.path.join(dirpath, fn))
+            if raw is not None and any(x.encode("utf-8") in raw for x in CREDENTIAL_SECRETS):
+                return True
+    return False
+
+
 LAST_TAIL = [""]
 CONTAINER = [None]  # the name of the container this process started and has not seen end
 
@@ -590,12 +865,15 @@ CONTAINER = [None]  # the name of the container this process started and has not
 def _tail(raw):
     """The last 500 printable characters the container printed (the entrypoint
     and the loop print counters and fixed messages, never model text)."""
-    text = (raw or b"").decode("utf-8", "replace")[-500:]
+    text = (raw or b"").decode("utf-8", "replace")
+    for secret in CREDENTIAL_SECRETS:
+        text = text.replace(secret, "[removed]")
+    text = text[-500:]
     return "".join(c if c.isprintable() or c == "\n" else "?" for c in text)
 
 
 def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work):
-    prov_args, err = provider_mounts(provider, tooling, work)
+    prov_args, err = provider_mounts(provider, tooling, work, timeout, model)
     if err:
         raise NoVerdict(err)
     podman = podman_bin()
@@ -612,15 +890,17 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
     cmd = [podman, "run", "--rm", "--init", "--user", "0", "--userns=keep-id:uid=1000,gid=1000",
            "--timeout", str(int(timeout) + 30),
            "--name", name, "--label", "cfg-beside=true", "--label", f"cfg-beside-state={state_label(state_dir())}",
-           "--label", "mode=beside-review",
-           "--cap-add", "NET_ADMIN",
-           "--memory=2g", "--cpus=2", "--pids-limit=512",
+           "--label", "mode=beside-review", "--label", f"cfg-beside-provider={provider}"]
+    if provider != "agy":  # agy has no network at all: no firewall, no capability
+        cmd += ["--cap-add", "NET_ADMIN",
+                "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
+    cmd += ["--memory=2g", "--cpus=2", "--pids-limit=512",
            "-v", f"{snap}:/snapshot:ro", "-v", f"{inp}:/review-input:ro", "-v", f"{out}:/verdict-out",
            "-v", f"{dev}/scripts/verdict-entrypoint.sh:/usr/local/bin/verdict-entrypoint.sh:ro",
            "-v", f"{dev}/scripts/verdict_agent.py:/opt/verdict/verdict_agent.py:ro",
            "-v", f"{HERE}/verdict_contract.py:/opt/verdict/verdict_contract.py:ro",
            "-v", f"{tooling}/security-review/approved_models.py:/opt/verdict/approved_models.py:ro",
-           "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
+           "-v", f"{dev}/scripts/verdict_cli.py:/opt/verdict/verdict_cli.py:ro"]
     cmd += prov_args
     cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",
             "-e", f"CFGMS_VERDICT_ROLE={role}", "-e", f"CFGMS_VERDICT_HEAD={head}",
@@ -655,7 +935,8 @@ def read_small(path):
         return None
     try:
         st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_size > MAX_ANSWER_BYTES:
+        # a regular file with ONE link: never a link to a file outside the folder the container wrote in
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > MAX_ANSWER_BYTES:
             return None
         chunks, size = [], 0
         while size <= MAX_ANSWER_BYTES:
@@ -762,7 +1043,7 @@ def main(argv):
         print(refused, file=sys.stderr)
         return 2
     if not PR_RE.fullmatch(a.pr or "") or not MODEL_RE.fullmatch(a.model):
-        print("usage: beside-review <PR> --role acceptance-review --provider ollama --model <model> [--head <sha>]", file=sys.stderr)
+        print("usage: beside-review <PR> --role acceptance-review --provider ollama|agy|codex --model <model> [--head <sha>]", file=sys.stderr)
         return 2
     if a.head is not None and not vc.HEAD_RE.fullmatch(a.head):
         print("--head must be 40 lowercase hex characters", file=sys.stderr)
@@ -789,6 +1070,8 @@ def main(argv):
         head = a.head or (api_head if isinstance(api_head, str) else "")
         if not vc.HEAD_RE.fullmatch(head):
             raise NoVerdict("head_unknown")
+        if a.provider == "codex":
+            raise NoVerdict("provider_not_released")
         checked = head_is_of_pr(pr, head, api_head)
         private_dir(base)
         private_dir(os.path.join(base, ".work"))
@@ -798,16 +1081,21 @@ def main(argv):
         mark_work(work)
         role_prompt = a.role_prompt or default_role_prompt(a.role)
         # 2. collect on the host
-        snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work)
+        snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work, a.provider)
         # 3. a slot, 4. the container
         slot = acquire_slot(base, a.provider)
         timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
         code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work)
+        if leaked_secret(out):
+            raise NoVerdict("credential_in_output")
         # 5. the strict check
         answer, usage = judge(out, a.role, head, snap, code)
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
                                  seconds=time.monotonic() - started, answer=answer, usage=usage,
                                  head_checked=checked)
+        stop_proxy()
+        if proxy_stats() is not None:
+            record["proxy"] = proxy_stats()
     except NoVerdict as nv:
         if not vc.HEAD_RE.fullmatch(head):
             print(f"BESIDE_REFUSED:{pr}:{nv}")
@@ -817,7 +1105,11 @@ def main(argv):
                                  read_info=read_usage_info(out) if out else None)
         if nv.rejected is not None:
             record["rejected_answer"] = nv.rejected
+        stop_proxy()
+        if proxy_stats() is not None:
+            record["proxy"] = proxy_stats()
     finally:
+        stop_proxy()
         # the container first, then the slot: the slot stays taken while its container lives
         if CONTAINER[0]:
             remove_container(CONTAINER[0])

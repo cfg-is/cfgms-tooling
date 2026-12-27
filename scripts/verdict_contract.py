@@ -11,7 +11,8 @@ below before it writes a record. A verdict is trusted only after this check:
 
   answer.json   {"role", "head_sha", "verdict", "findings"}
   usage.json    {"tokens_prompt", "tokens_completion", "turns", "tool_calls",
-                 "files_read", "read_outside_diff"}
+                 "files_read", "read_outside_diff"}   (the last three may be
+                 null: the command did not report them)
 
   role       the role asked for (for example "acceptance-review")
   head_sha   40 hex characters; must be the head the host collected
@@ -137,10 +138,14 @@ def check_usage(raw):
     data = _load_object(raw, "usage")
     if set(data) != USAGE_KEYS:
         raise Invalid("usage_keys")
+    # a command that does not report these (agy, Codex) writes null: "not reported"
+    NULLABLE = ("tool_calls", "files_read")
     for k in USAGE_INT_KEYS:
+        if data[k] is None and k in NULLABLE:
+            continue
         if not _is_int(data[k]) or data[k] < 0 or data[k] > 10**12:
             raise Invalid("usage_value")
-    if not isinstance(data["read_outside_diff"], bool):
+    if data["read_outside_diff"] is not None and not isinstance(data["read_outside_diff"], bool):
         raise Invalid("usage_value")
     return data
 
@@ -167,6 +172,8 @@ def build_record(*, pr, role, head_sha, provider, model, seconds, answer=None, u
     if info is not None:
         rec["files_read"] = info["files_read"]
         rec["read_outside_diff"] = info["read_outside_diff"]
+        if info["files_read"] is None:
+            rec["reads"] = "not reported"
     if answer is not None:
         rec["verdict"] = answer["verdict"]
         rec["findings"] = answer["findings"]

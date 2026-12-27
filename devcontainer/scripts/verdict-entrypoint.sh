@@ -7,7 +7,9 @@
 #   - the source at the PR head, read-only, at /snapshot
 #   - the review input (diff, claim, criteria, checks), read-only, at /review-input
 #   - one writable folder, /verdict-out, for the answer
-#   - network only to the provider's hosts (below)
+#   - network only to the provider's hosts (below); for agy NO network at all
+#   - for agy: dummy login files (no real token), the host's agy binary
+#     read-only, a CA certificate of this run, and the socket of the host proxy
 # Mounted at run time; not baked into cfg-agent:latest.
 #
 # EGRESS. The same idea as CFGMS_REVIEW_EGRESS=model-only in
@@ -109,6 +111,28 @@ verdict_firewall() {
     echo "  verdict egress: tcp/443 only to the ${CFGMS_VERDICT_PROVIDER} hosts ($(echo $hosts)); DNS out only for uid ${dns_uid}"
 }
 
+# agy: the container has NO network and NO real token. A forwarder (root, before
+# the drop) passes 127.0.0.1:443 to the unix socket of the host proxy
+# (scripts/beside_proxy.py), which holds the login. This refuses to start when
+# the container has any network interface besides lo.
+verdict_no_network_forwarder() {
+    local nets
+    nets=$(ls /sys/class/net 2>/dev/null | tr '\n' ' ')
+    if [[ "$nets" != "lo " ]]; then
+        echo "ERROR: agy needs --network=none, found interfaces '${nets}'; refusing to start" >&2
+        return 1
+    fi
+    [[ -S "${CFGMS_VERDICT_PROXY_SOCKET:-/proxy/p.sock}" ]] || { echo "ERROR: no proxy socket; refusing to start" >&2; return 1; }
+    python3 /opt/verdict/verdict_forward.py >/tmp/verdict-forward.log 2>&1 &
+    local i
+    for i in $(seq 1 50); do
+        (exec 3<>/dev/tcp/127.0.0.1/443) 2>/dev/null && { echo "  verdict egress: none; 127.0.0.1:443 -> host proxy socket"; return 0; }
+        sleep 0.1
+    done
+    echo "ERROR: the forwarder did not start; refusing to start" >&2
+    return 1
+}
+
 # One-way drop to `agent`. CFGMS_VERDICT_DROPPED=1 tells the second run of this
 # script that the firewall step above has been done as root; a run as any other
 # user without it refuses to start (no firewall, no model call).
@@ -121,7 +145,7 @@ if [[ "${CFGMS_VERDICT_ENTRYPOINT_SOURCE_ONLY:-}" == "1" ]]; then
 fi
 
 case "${CFGMS_VERDICT_PROVIDER:-}" in
-    ollama) ;;
+    ollama|agy) ;;
     *) echo "ERROR: unknown CFGMS_VERDICT_PROVIDER '${CFGMS_VERDICT_PROVIDER:-}'; refusing to start" >&2; exit 1 ;;
 esac
 
@@ -131,30 +155,47 @@ if [[ "$(id -u)" -eq 0 ]]; then
         echo "ERROR: a GitHub or Claude credential is in the environment; refusing to start" >&2
         exit 1
     fi
-    verdict_firewall || exit 1
+    if [[ "$CFGMS_VERDICT_PROVIDER" == "agy" ]]; then
+        verdict_no_network_forwarder || exit 1
+    else
+        verdict_firewall || exit 1
+    fi
     exec_as_agent "$0" "$@"
 elif [[ "${CFGMS_VERDICT_DROPPED:-}" != 1 ]]; then
     echo "ERROR: not started as root, so the egress firewall was not set up; refusing to start" >&2
     exit 1
 fi
 
-mkdir -p /tmp/ollama-models
-export OLLAMA_MODELS=/tmp/ollama-models
-ollama serve >/tmp/ollama-serve.log 2>&1 &
-OLLAMA_PID=$!
-cleanup() { kill "$OLLAMA_PID" 2>/dev/null || true; }
-trap cleanup EXIT
+# Ollama is a daemon in this container. agy and Codex are commands the loop
+# starts itself (verdict_cli.py); each needs its binary and its login copy,
+# which the host mounted (agy: the binary and a private HOME with a copy of the
+# login; Codex: a private CODEX_HOME with a copy of auth.json).
+if [[ "$CFGMS_VERDICT_PROVIDER" == "ollama" ]]; then
+    mkdir -p /tmp/ollama-models
+    export OLLAMA_MODELS=/tmp/ollama-models
+    ollama serve >/tmp/ollama-serve.log 2>&1 &
+    OLLAMA_PID=$!
+    cleanup() { kill "$OLLAMA_PID" 2>/dev/null || true; }
+    trap cleanup EXIT
 
-ready=0
-for _ in $(seq 1 "${CFGMS_TEST_OLLAMA_READY_MAX_ATTEMPTS:-30}"); do
-    if ollama list >/dev/null 2>&1; then ready=1; break; fi
-    kill -0 "$OLLAMA_PID" 2>/dev/null || break
-    sleep "${CFGMS_TEST_OLLAMA_READY_SLEEP_SECONDS:-1}"
-done
-if [[ "$ready" -ne 1 ]]; then
-    printf 'daemon_not_ready' > "${CFGMS_VERDICT_OUT:-/verdict-out}/error.txt" 2>/dev/null || true
-    echo "ERROR: ollama daemon did not become ready" >&2
-    exit 1
+    ready=0
+    for _ in $(seq 1 "${CFGMS_TEST_OLLAMA_READY_MAX_ATTEMPTS:-30}"); do
+        if ollama list >/dev/null 2>&1; then ready=1; break; fi
+        kill -0 "$OLLAMA_PID" 2>/dev/null || break
+        sleep "${CFGMS_TEST_OLLAMA_READY_SLEEP_SECONDS:-1}"
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        printf 'daemon_not_ready' > "${CFGMS_VERDICT_OUT:-/verdict-out}/error.txt" 2>/dev/null || true
+        echo "ERROR: ollama daemon did not become ready" >&2
+        exit 1
+    fi
+
+elif [[ "$CFGMS_VERDICT_PROVIDER" == "agy" ]]; then
+    if [[ ! -x "${CFGMS_VERDICT_AGY_BIN:-/usr/local/bin/agy}" ]]; then
+        printf 'cli_missing' > "${CFGMS_VERDICT_OUT:-/verdict-out}/error.txt" 2>/dev/null || true
+        echo "ERROR: the agy binary is not mounted; refusing to start" >&2
+        exit 1
+    fi
 fi
 
 set +e

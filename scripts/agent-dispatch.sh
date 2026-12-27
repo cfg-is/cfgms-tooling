@@ -3504,7 +3504,7 @@ Commands:
                                             Exit 3 on validation failure.
   cleanup-stale-reviews                     Remove exited review containers that did not clean up
                                             their clone directory on exit.
-  beside-review <PR> --role acceptance-review --provider ollama --model <model>
+  beside-review <PR> --role acceptance-review --provider ollama|agy|codex --model <model>
                       [--head <sha>] [--role-prompt <file>]
                                             A reviewer on another model provider, run beside the
                                             Claude reviewer and ONLY RECORDED: Claude's verdict
@@ -3525,8 +3525,8 @@ Commands:
                                             and prints BESIDE_VERDICT:<pr>:<head>:<verdict> <path>.
                                             Nothing goes to GitHub. A private item is refused
                                             before any input is collected (BESIDE_REFUSED, exit 3),
-                                            and so is one that cannot be told public. At most 3
-                                            provider runs at one time on the host.
+                                            and so is one that cannot be told public. At most 3 ollama, 1 agy and 1 codex
+                                            run at one time on the host.
                                             review-pr starts these by itself, detached, for each
                                             entry of `beside` of the acceptance-review segment of
                                             model-routing.yaml (empty or missing: none).
