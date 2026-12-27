@@ -876,6 +876,65 @@ class TimingRules(unittest.TestCase):
         self.assertEqual(len(self.sc.timing_findings(src, {limit_line})[0]), 1)
 
 
+    # --- the shape of a poll call ------------------------------------------------
+    def test_a_method_form_poll_has_its_limit_in_the_second_argument(self):
+        # r := require.New(t); r.Eventually(f, waitFor, tick): the second argument is the tick
+        self.assertEqual(self.scan("\tr.Eventually(func() bool { return ok() }, 60*time.Second, 10*time.Millisecond)\n"),
+                         ([], []))
+        self.assertEqual(self.rules("\tr.Eventually(func() bool { return ok() }, 5*time.Second, 10*time.Millisecond)\n"),
+                         ["short-poll"])
+
+    def test_a_poll_whose_shape_is_not_clear_gives_no_finding(self):
+        for body in ("\tr.Eventually(cond, 5*time.Second, 10*time.Millisecond)\n",
+                     "\tx.Eventually(a, b, 2*time.Second, time.Millisecond)\n"):
+            self.assertEqual(self.scan(body), ([], []), body)
+
+    # --- the body of a guard case ------------------------------------------------
+    def test_only_the_body_of_the_timer_case_counts(self):
+        # "nothing must happen": the timer case is empty, the failure is in another case
+        body = ("\tselect {\n\tcase <-time.After(100 * time.Millisecond):\n"
+                "\tcase <-ch:\n\t\tt.Fatal(\"unexpected\")\n\t}\n")
+        self.assertEqual(self.scan(body)[0], [])
+        body = ("\tselect {\n\tcase <-time.After(5 * time.Second):\n"
+                "\t\tt.Fatal(\"never\")\n\tcase <-ch:\n\t}\n")
+        self.assertEqual(self.rules(body), ["short-guard"])
+
+    def test_the_timer_case_is_read_to_its_end_with_nested_blocks(self):
+        body = ("\tselect {\n\tcase <-done:\n\tcase <-time.After(5 * time.Second):\n"
+                "\t\tif bad() {\n\t\t\tt.Error(\"x\")\n\t\t}\n\tdefault:\n\t}\n")
+        self.assertEqual(self.rules(body), ["short-guard"])
+        body = ("\tselect {\n\tcase <-time.After(5 * time.Second):\n\t\tlog()\n"
+                "\tdefault:\n\t\tt.Fatal(\"x\")\n\t}\n")
+        self.assertEqual(self.scan(body)[0], [])
+
+    # --- work cap -----------------------------------------------------------------
+    def test_a_file_that_takes_too_much_work_is_given_up_fast(self):
+        src = go_test("\t" + "Eventually(" * 20000 + "\n")
+        start = time.monotonic()
+        with self.assertRaises(self.sc.TimingBudgetExceeded):
+            self.sc.timing_findings(src, set(range(1, len(src.splitlines()) + 1)))
+        self.assertLess(time.monotonic() - start, 20)
+
+    # --- the end of a block comment -------------------------------------------------
+    def test_code_after_the_end_of_a_block_comment_counts(self):
+        poll = "require.Eventually(t, ready, 2*time.Second, time.Millisecond)"
+        for body in (f"\t/* a */ {poll}\n", f"\t/**/ {poll}\n", f"\t/* a **/ {poll}\n",
+                     f"\t/* a\n\t b */ {poll}\n", f"\t/* a */ /* b */ {poll}\n"):
+            self.assertEqual(self.rules(body), ["short-poll"], body)
+        self.assertEqual(self.scan(f"\t/* a {poll} */\n\t_ = 1\n"), ([], []))
+
+    # --- the way out names the form ---------------------------------------------------
+    def test_the_message_for_a_guard_and_a_bound_names_promptness(self):
+        guard = self.scan("\tselect {\n\tcase <-time.After(5 * time.Second):\n\t\tt.Fatal(\"x\")\n\t}\n")[0]
+        bound = self.scan("\tassert.LessOrEqual(t, time.Since(s), 5*time.Second)\n")[0]
+        poll = self.scan("\trequire.Eventually(t, ready, 5*time.Second, time.Millisecond)\n")[0]
+        for _, text in guard + bound:
+            self.assertIn("promptness on purpose", text)
+        self.assertNotIn("promptness", poll[0][1])
+        self.assertIn("//timing:justified -- <reason>", poll[0][1])
+        self.assertEqual(self.rules("\tassert.Lessf(t, time.Since(s), 5*time.Second, \"m\")\n"), ["wall-bound"])
+
+
 class TimingCheck(Case):
     """The timing-tests check of slice-check on a workspace with a base commit."""
 
@@ -957,6 +1016,64 @@ class TimingCheck(Case):
         self.assertIn("remembered", r.stdout)
         self.write("pkg/a/new_test.go", go_test("\trequire.Eventually(t, ready, 40*time.Second, time.Millisecond)\n"))
         self.assertEqual(self.run_check().returncode, 0)
+
+
+    def test_a_renamed_test_file_does_not_make_its_old_lines_new(self):
+        self.with_base_test()
+        self.git("mv", "pkg/a/a_test.go", "pkg/a/b_test.go")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"ok\s+timing-tests")
+
+    def test_a_poll_moved_from_a_deleted_file_to_a_new_one_is_not_new(self):
+        self.with_base_test()
+        self.git("rm", "-q", "pkg/a/a_test.go")
+        self.write("pkg/a/c_test.go", self.BASE)
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_a_vendor_folder_is_not_read(self):
+        self.go_change()
+        self.write("vendor/x/x_test.go", go_test("\trequire.Eventually(t, ready, 2*time.Second, time.Millisecond)\n"))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+
+    def test_no_more_than_five_hints_are_printed(self):
+        self.go_change()
+        self.write("pkg/a/new_test.go", go_test("\ttime.Sleep(300 * time.Millisecond)\n" * 8))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertEqual(r.stdout.count("hint pkg/a/new_test.go"), 5, r.stdout)
+        self.assertIn("... 3 more hints", r.stdout)
+
+    def test_the_line_numbers_follow_the_newlines_of_git(self):
+        # a form feed and a line separator in a string do not start a line for git
+        self.go_change()
+        body = "\tmsg := \"a\\x0cb\x0c c\"\n\t_ = msg\n\trequire.Eventually(t, ready, 2*time.Second, time.Millisecond)\n"
+        self.write("pkg/a/new_test.go", go_test(body))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        want = go_test(body).split("\n").index("\trequire.Eventually(t, ready, 2*time.Second, time.Millisecond)") + 1
+        self.assertIn(f"pkg/a/new_test.go:{want}: short-poll", r.stdout)
+
+    def test_a_file_that_takes_too_much_work_is_said_and_does_not_fail(self):
+        self.go_change()
+        self.write("pkg/a/new_test.go", go_test("\t" + "Eventually(" * 20000 + "\n"))
+        start = time.monotonic()
+        r = self.run_check()
+        self.assertLess(time.monotonic() - start, 40)
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("not checked: pkg/a/new_test.go", r.stdout)
+
+
+    def test_the_moved_line_filter_uses_the_lines_that_git_counts(self):
+        # a form feed inside a line must not shift the line numbers against the diff
+        self.with_base_test()
+        self.git("rm", "-q", "pkg/a/a_test.go")
+        self.write("pkg/a/c_test.go", "// a\x0cb\x0c\x0c\n" + self.BASE.replace("2*time", "3*time"))
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("pkg/a/c_test.go:", r.stdout)
 
 
 if __name__ == "__main__":

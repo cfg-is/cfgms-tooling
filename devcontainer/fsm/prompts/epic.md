@@ -81,7 +81,7 @@ by itself: it builds, its tests pass, and it can merge alone.
    it stopped. It names what it did not check; the validator still runs all.
    `timing-tests` fails on a line that your slice adds to a `_test.go` file and that
    waits on real time with a short limit: `Eventually` or a `time.After` case that
-   fails the test with 10 s or less, or a check that real time took less than 10 s.
+   fails the test with 10 s or less, or `Less`, `LessOrEqual` or `Lessf` on `time.Since` with less than 10 s.
    Such a test passes on a fast Linux host and fails on a slow Windows or macOS
    runner. Wait for an event or a channel, or poll with a limit of 30 s or more (a
    long limit costs nothing when the test passes), or use a fake clock or

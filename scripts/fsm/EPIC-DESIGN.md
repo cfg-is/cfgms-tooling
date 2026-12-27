@@ -253,7 +253,7 @@ slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
   variable gives no finding) and fails on three patterns that pass on a fast Linux
   host and fail on a slow Windows or macOS runner: `Eventually` of 10 s or less
   (not a poll of the clock itself), a `time.After` of 10 s or less in a `case`
-  whose body fails the test, and `Less(t, time.Since(..), d)` with d under 10 s.
+  whose body fails the test, and `Less`, `LessOrEqual` or `Lessf` of `time.Since(..)` against d under 10 s. The limit argument is found by the shape of the call (a leading `t`, or a leading `func` for a `require.New(t)` method); a shape that is not clear gives no finding. A `time.After` counts only when the body of its own `case` fails the test. A file that takes too much work to read is named as not checked.
   Each finding names `file:line`, why, and what to do (an event or channel wait, a
   poll of 30 s or more, a fake clock, `testing/synctest`). A line is let through
   with `//timing:justified -- <reason>` on the same line (an empty reason does not
