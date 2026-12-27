@@ -26,17 +26,20 @@ skipped. The output: one line for each check with its seconds, and under a
 failed check the findings (short; the full log is named). A clean run prints
 about ten lines.
 
-The checks see the files that a snapshot would take: tracked and untracked
-files, not ignored ones. The git index of your workspace is not changed (the
-checks read a private index that holds that tree).
+The tree id (below) is built from the files that a snapshot would take: tracked
+and untracked files, not ignored ones. The checks themselves read the working
+tree of /workspace, ignored files too (the compiler and the linter see them);
+the git commands of the checks see that tree as staged, through a private index.
+The git index of your workspace is not changed.
 
 On success the command writes a stamp that names the id of that tree (outside
 /workspace). `slice-submit` computes the same id and sends nothing (exit 2)
 while there is no stamp: change a file and the stamp does not match any more.
 The result of each check is remembered for the same tree, so a second call is
 instant; --force runs everything again. A call stops starting new checks after
---budget seconds (default 480, well inside any shell limit; a cold Go cache
-needs about 5 minutes) and exits 3: call it again, the finished checks are
+--budget seconds (default 480; the budget is a pause point for the output of
+the call, not the shell limit: the owner shell allows far longer, 55 minutes) and
+exits 3: call it again, the finished checks are
 remembered and the Go build cache is warm. A check that was killed (by memory,
 a signal, the time limit) or could not reach the network is not remembered; a
 failure is, and the output says so (`--force` runs it again). At the end the
@@ -196,6 +199,57 @@ def transient(res, logfile):
     return f"the log shows `{m.group(0).strip()}`" if m else ""
 
 
+#: Process groups of the running children. They run in their own session, so they
+#: would outlive this command when the shell tool kills it; a SIGTERM ends them.
+CHILD_GROUPS = set()
+RUN_DIRS = []
+
+
+def kill_children():
+    for pgid in list(CHILD_GROUPS):
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except OSError:
+            pass
+
+
+def on_terminate(signum, _frame):
+    kill_children()
+    for d in RUN_DIRS:
+        shutil.rmtree(d, ignore_errors=True)
+    sys.exit(128 + signum)
+
+
+def pid_alive(pid):
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def remove_old_run_dirs(state_dir):
+    """`run-*` work folders of runs that were killed (their pid is gone)."""
+    try:
+        names = os.listdir(state_dir)
+    except OSError:
+        return
+    for name in names:
+        if not name.startswith("run-"):
+            continue
+        path = os.path.join(state_dir, name)
+        try:
+            with open(os.path.join(path, "pid"), encoding="utf-8") as fh:
+                pid = int(fh.read().strip())
+        except (OSError, ValueError):
+            pid = 0
+        if pid and pid_alive(pid):
+            continue
+        shutil.rmtree(path, ignore_errors=True)
+
+
 def run_command(argv, env, logfile, limit):
     """(exit code or None when killed at the limit, seconds). The output goes
     to logfile. The command runs in its own process group; at the limit that
@@ -209,6 +263,7 @@ def run_command(argv, env, logfile, limit):
         except OSError as exc:
             log.write(f"cannot run {argv[0]}: {exc.strerror}\n".encode())
             return 127, time.monotonic() - start
+        CHILD_GROUPS.add(proc.pid)
         try:
             code = proc.wait(timeout=max(1, limit))
         except subprocess.TimeoutExpired:
@@ -218,7 +273,15 @@ def run_command(argv, env, logfile, limit):
                 pass
             proc.wait()
             code = None
+        finally:
+            CHILD_GROUPS.discard(proc.pid)
     return code, time.monotonic() - start
+
+
+def goarch(goos):
+    """The GOARCH that every call for a GOOS uses: listing and vetting must see
+    the same files."""
+    return "arm64" if goos == "darwin" else "amd64"
 
 
 class Context:
@@ -237,27 +300,42 @@ class Context:
         #: monotonic time at which the running check is killed; the `go list`
         #: calls of a check count against it
         self.deadline = time.monotonic() + CHECK_CAP_SECS
+        self.deleted_dirs = []
 
     def go_list(self, args, env):
         """Output of `go list`, within the time of the running check. Raises
         subprocess.TimeoutExpired at the deadline and OSError when go cannot run
         or fails without any output (for example no network)."""
         left = max(1, self.deadline - time.monotonic())
-        out = subprocess.run(["go", "list", *args], cwd=WORKSPACE, env=env, capture_output=True,
-                             timeout=left)
-        if out.returncode != 0 and not out.stdout.strip():
-            raise OSError(0, "go list failed: " + out.stderr.decode("utf-8", "replace")[-300:])
-        return out.stdout.decode()
+        proc = subprocess.Popen(["go", "list", *args], cwd=WORKSPACE, env=env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                stdin=subprocess.DEVNULL, start_new_session=True)
+        CHILD_GROUPS.add(proc.pid)
+        try:
+            stdout, stderr = proc.communicate(timeout=left)
+        except subprocess.TimeoutExpired:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except OSError:
+                pass
+            proc.communicate()
+            raise
+        finally:
+            CHILD_GROUPS.discard(proc.pid)
+        if proc.returncode != 0 and not stdout.strip():
+            raise OSError(0, "go list failed: " + stderr.decode("utf-8", "replace")[-300:])
+        return stdout.decode()
 
     def packages(self, goos=None, as_dirs=False):
         """Import paths (or `./dir` paths with as_dirs) of the changed packages
         that build for goos (a package with no file for that GOOS is left out)."""
         dirs = sorted({os.path.dirname(f) or "." for f in self.changed if f.endswith(".go")
                        and "/testdata/" not in "/" + f and "/vendor/" not in "/" + f})
+        self.deleted_dirs = [d for d in dirs if not os.path.isdir(os.path.join(WORKSPACE, d))]
         dirs = [d for d in dirs if os.path.isdir(os.path.join(WORKSPACE, d))]
         if not dirs:
             return []
-        env = dict(self.env, **({"GOOS": goos, "GOARCH": "amd64"} if goos else {}))
+        env = dict(self.env, **({"GOOS": goos, "GOARCH": goarch(goos)} if goos else {}))
         shown = "{{.Dir}}" if as_dirs else "{{.ImportPath}}"
         args = ["-e", "-f",
                 "{{if and (not .Error) (or .GoFiles .TestGoFiles .XTestGoFiles)}}" + shown + "{{end}}"]
@@ -269,12 +347,13 @@ class Context:
                      os.path.realpath(x) != root else "." for x in found]
         return found
 
-    def dependents(self, changed_pkgs):
+    def dependents(self, changed_pkgs, goos):
         """Packages that import a changed package directly (also in their
         tests), at most MAX_DEPENDENTS; (list, note)."""
         listing = self.go_list(["-e", "-f",
                                 "{{.ImportPath}} {{join .Imports \" \"}} {{join .TestImports \" \"}} "
-                                "{{join .XTestImports \" \"}}", "./..."], self.env)
+                                "{{join .XTestImports \" \"}}", "./..."],
+                               dict(self.env, GOOS=goos, GOARCH=goarch(goos)))
         wanted = set(changed_pkgs)
         found = []
         for line in listing.splitlines():
@@ -313,14 +392,21 @@ def go_vet_check(goos):
         if not pkgs:
             return {"state": "skip", "secs": time.monotonic() - start,
                     "note": f"no changed package builds for {goos}"}
-        deps, note = ctx.dependents(pkgs)
-        env = dict(ctx.env, GOOS=goos, GOARCH="arm64" if goos == "darwin" else "amd64")
+        deps, note = ctx.dependents(pkgs, goos)
+        env = dict(ctx.env, GOOS=goos, GOARCH=goarch(goos))
         code, _ = run_command(["go", "vet", "-p", "2", *flags, *pkgs, *deps], env, log,
                               limit - (time.monotonic() - start))
         res = {"state": "timeout" if code is None else ("ok" if code == 0 else "fail"),
                "secs": time.monotonic() - start, "rc": code,
-               "note": f"{len(pkgs)} changed + {len(deps)} dependent packages" +
-                       (f" ({note})" if note else "")}
+               "note": f"{len(pkgs)} changed + {len(deps)} dependent packages"}
+        gaps = []
+        if note:
+            gaps.append(f"{goos} vet: {note}")
+        if ctx.deleted_dirs:
+            gaps.append(f"{goos} vet: importers of the deleted package folder(s) "
+                        f"{', '.join(ctx.deleted_dirs[:3])} are not checked")
+        if gaps:
+            res["gap"] = "; ".join(gaps)
         return res
     return run
 
@@ -464,7 +550,13 @@ def main(argv=None):
 
     os.makedirs(os.path.join(STATE_DIR, "trees"), exist_ok=True)
     os.makedirs(os.path.join(STATE_DIR, "stamps"), exist_ok=True)
+    remove_old_run_dirs(STATE_DIR)
     workdir_root = tempfile.mkdtemp(prefix="run-", dir=STATE_DIR)
+    with open(os.path.join(workdir_root, "pid"), "w", encoding="utf-8") as fh:
+        fh.write(str(os.getpid()))
+    RUN_DIRS.append(workdir_root)
+    for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
+        signal.signal(sig, on_terminate)
     index_file = os.path.join(workdir_root, "index")
     try:
         tree = tree_id(WORKSPACE, index_file)
@@ -568,8 +660,9 @@ def main(argv=None):
                                       or "has no target" in r.get("note", ""))]
         if skipped:
             print(f"  not checked: {'; '.join(skipped)}")
+        gaps = [r["gap"] for _, r, _ in results if r.get("gap")]
         print("  not covered by slice-check: security-gosec, unit tests, build, native "
-              "Windows and macOS jobs")
+              "Windows and macOS jobs" + "".join(f"; {g}" for g in gaps))
         if unrun:
             print(f"slice-check: {len(unrun)} check(s) did not run or finish in {total:.0f}s. "
                   f"Call slice-check again: finished checks are remembered.")

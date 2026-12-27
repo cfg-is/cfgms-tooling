@@ -73,8 +73,8 @@ by itself: it builds, its tests pass, and it can merge alone.
 3. Run `slice-check` in `/workspace` first. It runs the cheap checks of the
    validator (complexity, duplication, log injection, license headers,
    architecture, `go vet` for Windows and macOS, lint of the changed packages,
-   also for Windows) in about a minute when the caches are warm (a cold first
-   run takes about 5 minutes) and prints only what fails. Fix what it names and
+   also for Windows) in 50 seconds when the caches are warm and 5 to 6 minutes on a cold first
+   run (measured: 53 s and 320 to 363 s) and prints only what fails. Fix what it names and
    run it again; a result for the same files is remembered. When it exits 3,
    run it again: it stops starting checks after 480 seconds and goes on where
    it stopped. It names what it did not check; the validator still runs all.

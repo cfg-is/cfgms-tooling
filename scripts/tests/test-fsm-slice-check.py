@@ -44,6 +44,7 @@ MAKEFILE = """\
 FAKE_GO = r"""#!/bin/bash
 # fake go: `go list` names packages; `go vet` logs and fails on a marker
 echo "go $GOOS $*" >> "$FAKE_LOG"
+echo "arch $1 $GOOS $GOARCH" >> "$FAKE_LOG"
 case "$1" in
   list)
     [ -e "$FAKE_DIR/slow-list" ] && sleep 30
@@ -53,6 +54,7 @@ case "$1" in
     for a in "$@"; do case "$a" in *.Dir*) fmt=dir;; esac; done
     if [ "$last" = "./..." ]; then
       printf 'x/pkg/a\nx/pkg/b x/pkg/a\nx/pkg/c x/pkg/b\n'
+      if [ -e "$FAKE_DIR/many-deps" ]; then for n in $(seq 1 45); do printf 'x/pkg/d%s x/pkg/a\n' $n; done; fi
     else
       for d in "$@"; do case "$d" in ./*|.)
         if [ $fmt = dir ]; then printf '%s/%s\n' "$PWD" "${d#./}"; else printf 'x/%s\n' "${d#./}"; fi;;
@@ -216,7 +218,7 @@ class CheckRun(Case):
         self.go_change()
         r = self.run_check()
         self.assertEqual(r.returncode, 0, r.stdout)
-        vets = [c for c in self.calls() if " vet " in c]
+        vets = [c for c in self.calls() if c.startswith("go ") and " vet " in c]
         self.assertEqual(len(vets), 2, vets)
         win = [v for v in vets if v.startswith("go windows ")][0]
         dar = [v for v in vets if v.startswith("go darwin ")][0]
@@ -438,6 +440,80 @@ class Repairs(Case):
         self.assertRegex(r.stdout, r"skip lint-windows \d+s: no changed package has a _windows.go file")
         runs = [c for c in self.calls() if c.startswith("golangci-lint ") and " run " in c]
         self.assertEqual(len(runs), 1, runs)
+
+
+class Cleanup(Case):
+    def test_sigterm_ends_the_children_and_removes_the_work_folder(self):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS)
+        pidfile = self.fake / "child.pid"
+        mk = (self.ws / "Makefile").read_text().replace(
+            "@echo 'ok complexity-check'", f"@echo $$$$ > '{pidfile}'; sleep 60")
+        (self.ws / "Makefile").write_text(mk)
+        proc = subprocess.Popen([sys.executable, "-I", str(CHECK)], env=self.env,
+                                stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        end = time.time() + 20
+        while time.time() < end and not pidfile.exists():
+            time.sleep(0.05)
+        self.assertTrue(pidfile.exists())
+        child = int(pidfile.read_text().strip())
+        proc.terminate()
+        proc.communicate(timeout=20)
+        self.assertEqual(proc.returncode, 128 + 15)
+        gone = False
+        for _ in range(60):
+            try:
+                os.kill(child, 0)
+            except ProcessLookupError:
+                gone = True
+                break
+            time.sleep(0.05)
+        self.assertTrue(gone, "the child of the check is still running")
+        self.assertEqual(list(self.state.glob("run-*")), [])
+
+    def test_old_work_folders_are_removed_and_a_live_one_is_kept(self):
+        self.go_change()
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        self.state.mkdir(parents=True)
+        for name, pid in (("run-old", dead.pid), ("run-live", os.getpid()), ("run-nopid", None)):
+            d = self.state / name
+            d.mkdir()
+            if pid:
+                (d / "pid").write_text(str(pid))
+        self.assertEqual(self.run_check().returncode, 0)
+        self.assertEqual(sorted(p.name for p in self.state.glob("run-*")), ["run-live"])
+
+
+class Coverage(Case):
+    def test_vet_lists_and_vets_darwin_with_one_architecture(self):
+        self.go_change()
+        self.run_check()
+        arch = [c.split() for c in self.calls() if c.startswith("arch ") and len(c.split()) == 4]
+        darwin = {a[3] for a in arch if a[2] == "darwin"}
+        windows = {a[3] for a in arch if a[2] == "windows"}
+        self.assertEqual(darwin, {"arm64"})
+        self.assertEqual(windows, {"amd64"})
+
+    def test_more_than_the_cap_of_dependents_is_said(self):
+        self.go_change()
+        (self.fake / "many-deps").write_text("")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"not covered by slice-check: .*windows vet: 46 direct dependents, "
+                                   r"the first 40 vetted")
+
+    def test_importers_of_a_deleted_package_folder_are_said(self):
+        self.write("pkg/old/o.go", "package old\n")
+        self.git("add", "pkg/old/o.go")
+        self.git("commit", "-q", "-m", "old")
+        self.git("update-ref", "refs/remotes/origin/main", "HEAD")
+        (self.ws / "pkg/old/o.go").unlink()
+        (self.ws / "pkg/old").rmdir()
+        self.go_change()
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"importers of the deleted package folder\(s\) pkg/old are not checked")
 
 
 class StampRule(Case):
