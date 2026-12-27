@@ -155,8 +155,11 @@ _REASON_TEXT = {
     "parent_new_round": "the slice it builds on has a new round. Submit this slice again",
     "carry_conflict": ("it does not apply on the new round of the slice it builds on. Read "
                        "{dir}/rejected.md. Submit this slice again"),
-    "carry_limit": ("the slice it builds on has a new round, and this round was carried onto "
-                    "new rounds of it {carries} times already (the limit). Submit this slice again"),
+    "carry_refused": ("the round carried onto the new round of the slice it builds on does not "
+                      "pass the checks on the diff that would be published. Read "
+                      "{dir}/rejected.md. Submit this slice again"),
+    "parent_versions": ("the slice it builds on has more than one new version, so this slice "
+                        "was not carried. Merge the newest rounds, then submit this slice again"),
     "reconcile_limit": ("the supervisor could not settle what the slice it builds on did, and "
                         "stopped. Look at the state of both slices, then submit this slice again"),
     "parent_closed": "the slice it builds on has ended without a merge. Submit this slice again, without --builds-on",
@@ -176,7 +179,7 @@ _REASON_TEXT = {
 }
 
 
-def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base, carries=0):
+def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
     """One event line for a slice transition that wakes the owner.
 
     Every part comes from the supervisor's own records: numbers, a state name,
@@ -198,23 +201,33 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base, ca
     if text is None:
         return f"{head}. Read {d}/status.json"
     where = f" (pull request #{int(pr)})" if pr and state == S.NEEDS_OWNER else ""
-    return f"{head}{where}: {text.format(dir=d, base=base, carries=int(carries))}."
+    return f"{head}{where}: {text.format(dir=d, base=base)}."
 
 
-def carried_text(number, rnd, parent, parent_round, carries):
+def carried_text(number, rnd, parent, parent_round):
     """The note for the owner about a slice that the supervisor carried onto a
     new round of the slice it builds on (design §4, "Carry"). It wakes no one:
     the owner reads it in its next turn, which a different event started.
     Every part is a number from the supervisor's own records."""
-    return (f"slice {int(number)} round {int(rnd)}: carried onto round {int(parent_round)} of "
-            f"slice {int(parent)} (carry {int(carries)}). The supervisor merged this slice's own "
-            f"change onto that round, with no round of yours used, and validates it again. Your "
-            f"workspace does not hold this merge. When you submit slice {int(number)} again, "
-            f"or a slice that builds on it, your submit replaces the carried round: it is "
-            f"measured against the version of slice {int(parent)} that your workspace had, and "
-            f"then put on round {int(parent_round)}, so nothing of that round is undone. To take "
-            f"back a change of round {int(parent_round)} on purpose, first merge that round "
-            f"into your workspace.")
+    n, p, r = int(number), int(parent), int(parent_round)
+    return (f"slice {n} round {int(rnd)}: carried onto round {r} of slice {p}. The supervisor "
+            f"merged this slice's own change onto that round, with no round of yours used, and "
+            f"validates it again. Your workspace does not hold this merge. When you submit "
+            f"slice {n} again, or a slice that builds on it, it is measured against the "
+            f"version that your workspace has, then put on round {r}: nothing of that round is "
+            f"undone. To take back a change of round {r} on purpose, first merge that round "
+            f"into your workspace. This works for one new version of slice {p}: if it gets "
+            f"another before you submit slice {n}, you get an event that names what to merge.")
+
+
+def parent_versions_text(number, rnd, parent, parent_round):
+    """The event for a slice that was not carried: its parent has more than one
+    version after the one that the owner's last submit of the slice stood on."""
+    n, p, r = int(number), int(parent), int(parent_round)
+    return (f"slice {n} round {int(rnd)}: STALE: slice {p} has more than one new version since "
+            f"your last submit of this slice, so the supervisor did not carry it. Merge round "
+            f"{r} of slice {p}, and the newest round of every slice below it, into your "
+            f"workspace. Then submit slice {n} again.")
 
 
 def early_refusal_text(dev, conflicted, base):
@@ -477,6 +490,15 @@ class OwnerLog:
         self.run.append("owner_event", id=eid, text=text, **extra)
         self.events.append({"id": eid, "text": text, **extra})
         return eid
+
+    def last_event_read(self, prefix):
+        """None when no event starts with `prefix`; else whether the last such
+        event reached the owner (a turn that ended, or the turn now open)."""
+        ids = [e["id"] for e in self.events if e["text"].startswith(prefix)]
+        if not ids:
+            return None
+        seen = max(self.delivered, self.open_turn["upto"] if self.open_turn else 0)
+        return ids[-1] <= seen
 
     def pending(self):
         return [e["text"] for e in self.events[self.delivered:]]

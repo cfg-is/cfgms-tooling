@@ -17,7 +17,9 @@ test-fsm-epic-carry-run.py and test-fsm-epic-carry-view.py.
   - the parent gets its new round while the slice validates, while it waits,
     twice in a row, or while it is in a chain of three;
   - the owner's own submit wins against a carry that has not run;
-  - the limit for each round; the waits of a REJECTED parent and their ends;
+  - one newer version of the parent only (a second round, a rejected round
+    in between, a carry of the parent and a round); the waits of a REJECTED
+    parent and their ends;
   - a restart between any two records goes on correctly;
   - the early look: a conflict in a file of the slice is rejected at once,
     a conflict of the parent alone is left to the parent.
@@ -95,11 +97,11 @@ class CarryCase(unittest.TestCase):
         self.docker = FakeDocker()
         self.sup = self.supervisor()
 
-    def supervisor(self, carry_limit=S.DEFAULT_CARRY_LIMIT, round_budget=10):
+    def supervisor(self, round_budget=10):
         """A supervisor over the run's records: a restart builds one again."""
         s = object.__new__(epic.EpicSupervisor)
         s.run = self.run
-        s.book = S.SliceBook(self.run, round_budget=round_budget, carry_limit=carry_limit)
+        s.book = S.SliceBook(self.run, round_budget=round_budget)
         s.repo = self.repo
         s.x = {"develop": self.develop}
         s.epic = 900
@@ -110,6 +112,8 @@ class CarryCase(unittest.TestCase):
         s._vals, s.validated = {}, {}
         s._noted = set()
         s._net_tries, s._net_due = {}, {}
+        s._tag_resolver = lambda ref: False
+        s.private, s.key_error = False, ""
         return s
 
     # --- building the history ----------------------------------------------------
@@ -140,7 +144,7 @@ class CarryCase(unittest.TestCase):
         self.sup.stake(n, "submitted", builds_on=builds_on)
         c = self.commit(parent, files, f"slice {n} round {b.get(n).ctx.round}")
         tree = self.repo.tree_of(c)
-        b.set_candidate(n, c, tree, parent)
+        b.set_candidate(n, c, tree, parent, own_ver=list(b.get(builds_on).versions[-1]) if builds_on else None)
         self.sup.stake(n, "ok", info={"tree": tree})
         if up and b.get(n).state == S.SYNC:
             self.sup.stake(n, "up_to_date")
@@ -214,7 +218,7 @@ class CarryCase(unittest.TestCase):
         self.carry(2)
         (text, wake), = self.events()
         self.assertFalse(wake)
-        self.assertIn("slice 2 round 1: carried onto round 2 of slice 1 (carry 1)", text)
+        self.assertIn("slice 2 round 1: carried onto round 2 of slice 1.", text)
         self.assertIn("Your workspace does not hold this merge", text)
         f = self.sup.olog.facts(self.sup.book, done=False, blocked=False)
         self.assertEqual(f.pending, 0)
@@ -352,17 +356,14 @@ class CarryCase(unittest.TestCase):
         self.assertEqual((s.state, s.reason), (S.STALE, "parent_new_round"))
 
     # --- when the parent changes ---------------------------------------------------------
-    def test_two_new_rounds_of_the_parent_in_a_row_give_one_carry_onto_the_last(self):
+    def test_two_new_rounds_of_the_parent_in_a_row_are_not_carried(self):
         self.stack()
         self.submit(1, {"src/a.go": a_with(10, "ten")})            # round 2
         self.submit(1, {"src/a.go": a_with(12, "twelve")})         # round 3, before any carry
         self.assertEqual(self.sl(2).state, S.CARRY)
-        s = self.carry(2)
-        self.assertEqual((s.state, s.ctx.carries, s.ctx.parent_round), (S.VALIDATE, 1, 3))
-        self.assertEqual(self.cand(2)["parent"], self.cand(1)["snap_commit"])
-        self.assertEqual(self.changed(self.cand(2)["parent"], self.cand(2)["commit"]), ["src/b.go"])
-        self.assertIn("twelve", self.show(self.cand(2)["commit"], "src/a.go"))
-        self.assertNotIn("ten", self.show(self.cand(2)["commit"], "src/a.go"))
+        self.carry(2)
+        self.assert_not_carried(2, 1, 3)
+        self.assertEqual(self.sl(2).ctx.carries, 0)
 
     def test_the_slice_waits_while_the_parent_has_no_candidate_yet(self):
         self.stack()
@@ -447,25 +448,134 @@ class CarryCase(unittest.TestCase):
         self.sup.stake(2, "submitted", builds_on=1)
         self.assertEqual(self.docker.killed, ["cfg-validate-2"])
 
-    # --- the limit -----------------------------------------------------------------------------
-    def test_after_the_limit_the_slice_is_stale_as_before(self):
-        self.stack()
-        for k in range(1, S.DEFAULT_CARRY_LIMIT + 1):
-            self.submit(1, {"src/a.go": a_with(10 + k, f"v{k}")})
-            self.assertEqual(self.carry(2).ctx.carries, k)
-        self.submit(1, {"src/a.go": a_with(18, "last")})
-        s = self.sl(2)
-        self.assertEqual((s.state, s.reason), (S.STALE, "parent_new_round"))
-        self.assertEqual([w for _, w in self.events()][-1], True)
-        self.assertEqual(sum(1 for _, w in self.events() if not w), S.DEFAULT_CARRY_LIMIT)
+    # --- one newer version only -----------------------------------------------------------------
+    def assert_not_carried(self, n, parent, newest):
+        """Slice `n` went to STALE for `parent_versions`, with no new candidate
+        and no round used, and the owner heard which round to merge first."""
+        s = self.sl(n)
+        self.assertEqual((s.state, s.reason), (S.STALE, "parent_versions"))
+        text, wake = self.events()[-1]
+        self.assertTrue(wake)
+        self.assertIn(f"round {newest} of slice {parent}", text)
+        self.assertIn("more than one new version", text)
 
-    def test_a_limit_of_one_for_a_supervisor_that_is_told_so(self):
-        self.sup = self.supervisor(carry_limit=1)
+    def test_a_second_round_of_the_parent_makes_the_slice_stale_and_names_the_round(self):
+        self.stack()
+        self.submit(1, {"src/a.go": a_with(10, "ten")})            # version 2 of the parent
+        self.assertEqual(self.carry(2).ctx.carries, 1)
+        before = self.cand(2)["commit"]
+        self.submit(1, {"src/a.go": a_with(12, "twelve")})         # version 3
+        self.assertEqual(self.sl(2).state, S.CARRY)
+        self.carry(2)
+        self.assert_not_carried(2, 1, 3)
+        self.assertEqual(self.cand(2)["commit"], before)           # nothing was merged
+
+    def test_a_rejected_round_in_between_counts_as_a_version(self):
+        self.stack()
+        self.submit(1, {"src/a.go": a_with(10, "ten")})            # round 2
+        self.sup.stake(1, "fail")                                  # rejected, never carried onto
+        self.submit(1, {"src/a.go": a_with(12, "twelve")})         # round 3
+        self.carry(2)
+        self.assert_not_carried(2, 1, 3)
+
+    def test_one_rejected_round_is_the_one_version(self):
+        self.stack()
+        self.sup.stake(1, "fail")                                  # round 1 rejected: the version it stands on
+        self.submit(1, {"src/a.go": a_with(10, "ten")})            # the one new version
+        self.assertEqual(self.carry(2).state, S.VALIDATE)
+
+    def test_a_carry_of_the_parent_and_a_round_of_it_are_two_versions(self):
+        self.submit(1, {"src/a.go": a_with(3, "one")})
+        self.submit(2, {"src/b.go": "package src\n// b\n"}, builds_on=1)
+        self.submit(3, {"src/c.go": "package src\n// c\n"}, builds_on=2)
+        self.submit(1, {"src/a.go": a_with(10, "ten")})            # slice 2 and 3 wait in CARRY
+        self.assertEqual(self.carry(2).ctx.carries, 1)             # version (1, 1) of slice 2
+        self.assertEqual(self.carry(3).state, S.VALIDATE)          # one version after its own: carried
+        self.submit(2, {"src/b.go": "package src\n// b again\n"}, builds_on=1)   # round 2 of slice 2
+        self.assertEqual(self.sl(3).state, S.CARRY)
+        self.carry(3)
+        self.assert_not_carried(3, 2, 2)
+
+    def test_a_version_that_is_not_one_of_the_parents_is_not_carried(self):
         self.stack()
         self.submit(1, {"src/a.go": a_with(10, "ten")})
-        self.assertEqual(self.carry(2).ctx.carries, 1)
+        self.cand(2)["own_ver"] = [7, 7]                           # a record that names no version
+        self.carry(2)
+        self.assertEqual((self.sl(2).state, self.sl(2).reason), (S.STALE, "parent_versions"))
+
+    def test_the_versions_survive_a_restart(self):
+        self.stack()
+        self.submit(1, {"src/a.go": a_with(10, "ten")})
+        self.carry(2)
         self.submit(1, {"src/a.go": a_with(12, "twelve")})
+        self.restart()
+        self.assertEqual(self.sl(1).versions, [(1, 0), (2, 0), (3, 0)])
+        self.assertEqual(self.sl(2).versions, [(1, 0), (1, 1)])
+        self.assertEqual(self.sl(2).candidates[1]["own_ver"], [1, 0])
+        self.carry(2)
+        self.assertEqual((self.sl(2).state, self.sl(2).reason), (S.STALE, "parent_versions"))
+
+    def test_a_submit_on_a_stale_slice_is_measured_against_the_held_version(self):
+        self.stack()
+        self.submit(1, {"src/a.go": a_with(10, "ten")})
+        self.carry(2)
+        self.submit(1, {"src/a.go": a_with(12, "twelve")})
+        self.carry(2)
         self.assertEqual(self.sl(2).state, S.STALE)
+        parent = S.Parent(self.cand(1)["snap_commit"], 1)
+        view, own_ver = self.sup.owner_view(2, self.sl(2), parent)
+        self.assertIsNone(view)                                    # the held version
+        self.assertEqual(own_ver, [3, 0])
+
+    def test_a_slice_that_waits_in_carry_is_measured_against_the_version_its_submit_stood_on(self):
+        self.stack()
+        self.submit(1, {"src/a.go": a_with(10, "ten")})             # slice 2 waits, not carried yet
+        self.assertEqual(self.sl(2).state, S.CARRY)
+        old = self.sl(1).candidates[1]
+        parent = S.Parent(self.cand(1)["snap_commit"], 1)
+        view, own_ver = self.sup.owner_view(2, self.sl(2), parent)
+        self.assertEqual(view, S.Parent(old["snap_commit"], 1))     # round 1 of the parent
+        self.assertEqual(own_ver, [1, 0])
+
+    def test_a_submit_is_refused_while_the_owner_has_not_read_the_event(self):
+        self.stack()
+        self.submit(1, {"src/a.go": a_with(10, "ten")})
+        self.carry(2)
+        self.submit(1, {"src/a.go": a_with(12, "twelve")})
+        self.carry(2)
+        prefix = f"slice 2 round {self.sl(2).ctx.round}: STALE: "
+        self.assertIs(self.sup.olog.last_event_read(prefix), False)
+        self.sup.olog.delivered = len(self.sup.olog.events)
+        self.assertIs(self.sup.olog.last_event_read(prefix), True)
+        self.assertIsNone(self.sup.olog.last_event_read("slice 9 round 1: STALE: "))
+
+    # --- the checks on the diff that is published ------------------------------------------------
+    def test_a_carried_round_on_a_protected_path_is_refused_and_the_owner_is_told(self):
+        self.submit(1, {"src/a.go": a_with(3, "one")})
+        self.submit(2, {"Makefile": "all:\n"}, builds_on=1)       # the checks of the submit were skipped
+        self.submit(1, {"src/a.go": a_with(10, "ten")})
+        before = self.cand(2)["commit"]
+        self.carry(2)
+        s = self.sl(2)
+        self.assertEqual((s.state, s.reason), (S.STALE, "carry_refused"))
+        self.assertEqual(self.cand(2)["commit"], before)
+        self.assertTrue(self.events()[-1][1])
+        self.assertIn("Makefile", (self.run.context_dir / "slices" / "2" / "rejected.md").read_text())
+
+    def test_a_carried_round_with_a_conflict_marker_is_refused(self):
+        self.submit(1, {"src/a.go": a_with(3, "one")})
+        self.submit(2, {"src/b.go": "package src\n<<<<<<< ours\nx\n=======\ny\n>>>>>>> theirs\n"},
+                    builds_on=1)
+        self.submit(1, {"src/a.go": a_with(10, "ten")})
+        self.carry(2)
+        self.assertEqual((self.sl(2).state, self.sl(2).reason), (S.STALE, "carry_refused"))
+        self.assertIn("conflict marker", (self.run.context_dir / "slices" / "2" / "rejected.md").read_text())
+
+    def test_a_carried_round_that_passes_the_checks_is_carried(self):
+        self.stack()
+        self.submit(1, {"src/a.go": a_with(10, "ten")})
+        self.assertEqual(self.carry(2).state, S.VALIDATE)
+        self.assertEqual(self.sup.gate_lines(2, self.cand(2)["parent"], self.cand(2)["tree"], "s", "c"), [])
 
     # --- a parent that waits for the owner -------------------------------------------------------
     def test_a_rejected_parent_makes_the_slice_wait_without_a_wake_and_a_new_round_carries_it(self):

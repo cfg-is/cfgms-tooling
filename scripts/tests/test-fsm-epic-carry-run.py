@@ -61,7 +61,7 @@ class TestCarryRun(EpicRunCase):
         self.assertEqual(self.f.remote_show(head2, "src/a.go"), self.A2.strip())   # undone, not ours
         # the owner reads the note in the turn that the merge started
         text = self.turns()[1]["text"]
-        self.assertIn("slice 2 round 1: carried onto round 2 of slice 1 (carry 1)", text)
+        self.assertIn("slice 2 round 1: carried onto round 2 of slice 1.", text)
         self.assertIn("Your workspace does not hold this merge", text)
         self.assertNotIn("carried", self.turns()[0]["text"])
         self.merge(pr2)

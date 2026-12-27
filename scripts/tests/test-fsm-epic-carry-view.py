@@ -194,6 +194,51 @@ class TestCarryView(EpicRunCase):
         self.assertEqual(b["parent"], self.cands(1)[-1]["snap_commit"])
         self.assert_only(b, "src/b.go", seen=3)
 
+    # --- a second new version of slice 1: not carried ------------------------------------
+    A3 = lines(l3="one")                      # round 3 takes back round 2's change of line 3
+
+    def to_stale(self, after_stale, turns):
+        """The owner merges round 2 into the branch of slice 2 (B2), then slice 1
+        takes back a change of round 2 (round 3). Slice 2 stands on round 1 and
+        has two newer versions: it is not carried, it is STALE."""
+        step = ([checkout("A2"), write("src/b.go", B1)] + commit("B2")
+                + [checkout("A2"), write("src/a.go", self.A3)] + commit("A3") + [submit(1)]
+                + [{"op": "wait_flag", "name": "stale"}] + after_stale)
+        self.run_to_carry(step, turns=turns)
+        self.wait_state(2, "STALE")
+        self.assertEqual(self.status(2)["reason"], "parent_versions")
+        self.assertEqual(self.status(2)["carries"], 1)               # not carried a second time
+        self.flag("stale")
+
+    def test_the_taken_back_change_does_not_come_back_through_a_second_carry(self):
+        self.to_stale([checkout("B2"), submit(3, builds_on=2, expect=1)],
+                      [[checkout("A3"), write("src/b.go", B1)] + commit("B3") + [submit(2, builds_on=1)],
+                       [DONE]])
+        self.wait_for("the refused submit of slice 3", lambda: len(self.submits()) >= 5)
+        out = self.submits()[4]["output"]
+        self.assertIn("STALE", out)                                    # slice 2 is no parent
+        self.assertEqual(self.cands(3), [])                            # nothing of slice 3 was taken
+        self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
+                      and self.status(2).get("state") == "WAIT_PARENT")
+        b, a = self.cands(2)[-1], self.cands(1)[-1]
+        self.assertEqual((b["parent"], b.get("carry", 0)), (a["snap_commit"], 0))
+        self.assertEqual(self.repo("diff", "--name-only", b["parent"], b["commit"]), "src/b.go")
+        self.assertEqual(self.repo("show", f"{b['commit']}:src/a.go"), self.A3.strip())
+        self.assertEqual(self.status(2)["rounds_left"], 1)             # one round of the owner's own
+
+    def test_a_submit_of_a_stale_slice_is_refused_until_the_owner_has_read_the_event(self):
+        self.to_stale([checkout("B2"), submit(2, builds_on=1, expect=1)],
+                      [[checkout("A3"), write("src/b.go", B1)] + commit("B3") + [submit(2, builds_on=1)],
+                       [DONE]])
+        self.wait_for("the refused submit", lambda: len(self.submits()) >= 5)
+        out = self.submits()[4]["output"]
+        self.assertIn("has not reached you yet", out)
+        self.assertIn("This request used no round", out)
+        self.assertEqual(self.status(2).get("round"), 1)               # no round used
+        self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
+                      and self.status(2).get("state") == "WAIT_PARENT")
+        self.assertEqual(self.status(2)["rounds_left"], 1)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

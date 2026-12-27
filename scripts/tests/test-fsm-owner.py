@@ -366,8 +366,8 @@ class TestEpicRun(RunCase):
         self.take(2, "merged")
         self.take(3, "submitted", "ok", "up_to_date", "pass", "published")
         self.take(4, "submitted", "ok", "pass", builds_on=3)
-        self.book.get(4).ctx.carries = S.DEFAULT_CARRY_LIMIT           # the limit is spent
-        self.take(3, "submitted", "ok")                                # 4 is STALE, no pull request
+        self.take(3, "submitted", "ok")                                # 4 waits in CARRY
+        self.take(4, "carry_failed")                                   # not carried: STALE, no pull request
         self.assertEqual(self.book.get(4).state, S.STALE)
         self.assertTrue(O.given_up(self.book.get(4)))
         self.take(3, "up_to_date", "pass", "published", "merged")
@@ -400,7 +400,7 @@ class TestCarryNotes(RunCase):
     def test_a_note_starts_no_turn_and_rides_in_the_next_one(self):
         self.turn(O.START)
         self.take(1, "submitted", "ok", "up_to_date")
-        note = O.carried_text(2, 1, 1, 2, 1)
+        note = O.carried_text(2, 1, 1, 2)
         self.log.push(note, wake=False)
         f = self.log.facts(self.book, done=False, blocked=False)
         self.assertEqual(f.pending, 0)
@@ -423,11 +423,21 @@ class TestCarryNotes(RunCase):
         self.assertEqual(self.log.pending(), [])
 
     def test_the_text_says_which_round_and_that_the_workspace_has_no_merge(self):
-        text = O.carried_text(2, 1, 1, 3, 2)
-        self.assertIn("slice 2 round 1: carried onto round 3 of slice 1 (carry 2)", text)
+        text = O.carried_text(2, 1, 1, 3)
+        self.assertIn("slice 2 round 1: carried onto round 3 of slice 1.", text)
         self.assertIn("with no round of yours used", text)
         self.assertIn("Your workspace does not hold this merge", text)
-        self.assertIn("your submit replaces the carried round", text)
+        self.assertIn("measured against the version that your workspace has", text)
+        self.assertIn("first merge that round into your workspace", text)
+        self.assertIn("one new version of slice 1", text)
+
+    def test_the_versions_text_names_the_round_to_merge_first(self):
+        text = O.parent_versions_text(3, 2, 2, 4)
+        self.assertEqual(text.splitlines(), [text])
+        self.assertIn("slice 3 round 2: STALE: ", text)
+        self.assertIn("more than one new version", text)
+        self.assertIn("Merge round 4 of slice 2", text)
+        self.assertIn("submit slice 3 again", text)
 
     def test_the_conflict_text_names_the_files_and_cleans_them(self):
         text = O.carry_conflict_text(3, 2, 1, [f"src/f{i}.go" for i in range(7)] + ["x"])

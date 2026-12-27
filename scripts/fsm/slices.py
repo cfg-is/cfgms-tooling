@@ -15,9 +15,12 @@ Carry. A slice in VALIDATE or WAIT_PARENT whose parent gets a new round, or is
 refused, goes to CARRY, a state of the supervisor: epic.py `do_slice_carry`
 puts the slice's own change on the parent's new candidate and the slice is
 validated again (`carried`), with no wake and no round used. A change that
-does not apply, a limit of carries (`carry_limit`), a parent that ended or
-merged another version: STALE as before. CARRY waits for a parent that waits
-for the owner; every wait ends (see EPIC-DESIGN.md section 4).
+does not apply, a second newer version of the parent, a parent that ended or
+merged another version: STALE as before. A silent carry is allowed only when
+exactly one version of the parent exists after the version that the slice's
+own last submit stood on (`Slice.versions`, epic.py `do_slice_carry`).
+CARRY waits for a parent that waits for the owner; every wait ends (see
+EPIC-DESIGN.md section 4).
 
 Where a story run starts a fix or resolve session, a slice stops in a state
 that hands the work back to the owner: REJECTED, STALE or NEEDS_OWNER. The
@@ -115,7 +118,6 @@ DEFAULT_WAKE_BUDGET = 5
 #: bounded. After the last one the next new round of the parent takes the
 #: slice to STALE, as before carry existed. A new round of the slice itself
 #: starts the count again.
-DEFAULT_CARRY_LIMIT = 3
 MAX_SLICE = 999
 #: Sent only by the book, to the slices that build on a slice that changed.
 PARENT_EVENTS = frozenset({"parent_merged", "parent_new_round", "parent_closed",
@@ -146,7 +148,6 @@ class SliceCtx:
     #: this round stands on: a parent changes version by a new round and by
     #: being carried itself.
     carries: int = 0
-    carry_limit: int = DEFAULT_CARRY_LIMIT
     parent_carries: int = 0
     #: Base commits on which this slice had a free resubmit (one each).
     free_bases: list = field(default_factory=list)
@@ -175,9 +176,6 @@ GUARDS = {
     "synced": lambda c: c.synced,
     "ready_for_sync": lambda c: (not c.synced) and not _waits_for_parent(c),
     "on_unmerged_parent": lambda c: (not c.synced) and _waits_for_parent(c),
-    "carry_left": lambda c: c.carries < c.carry_limit,
-    "carry_spent": lambda c: c.carries >= c.carry_limit,
-    "carry_possible": lambda c: (not c.synced) and _waits_for_parent(c) and c.carries < c.carry_limit,
     "validator_retry_left": lambda c: c.validator_retries > 0,
     "validator_retry_spent": lambda c: c.validator_retries <= 0,
     "published": lambda c: c.published,
@@ -247,8 +245,7 @@ TABLE = {
     # (epic.py `do_slice_carry`) and validates that. Only when that cannot be
     # done (a conflict, the limit, a parent that is gone) it is STALE, as before.
     (VALIDATE, "parent_new_round"): [
-        Edge("carry_possible", CARRY, reason="parent_new_round"),
-        Edge("on_unmerged_parent", STALE, reason="parent_new_round"),
+        Edge("on_unmerged_parent", CARRY, reason="parent_new_round"),
     ],
     (VALIDATE, "parent_closed"): [Edge("on_unmerged_parent", STALE, reason="parent_closed")],
 
@@ -275,8 +272,7 @@ TABLE = {
     # WAIT_PARENT ---------------------------------------------------------
     (WAIT_PARENT, "parent_merged"): [Edge("always", SYNC, sets_parent_merged=True)],
     (WAIT_PARENT, "parent_new_round"): [
-        Edge("carry_possible", CARRY, reason="parent_new_round"),
-        Edge("always", STALE, reason="parent_new_round"),
+        Edge("always", CARRY, reason="parent_new_round"),
     ],
     (WAIT_PARENT, "parent_closed"): [Edge("always", STALE, reason="parent_closed")],
     (WAIT_PARENT, "parent_rejected"): [Edge("always", CARRY, reason="parent_rejected")],
@@ -288,10 +284,7 @@ TABLE = {
     # waits, and nothing wakes the owner for the wait. Every wait ends: by a
     # carry, by STALE (conflict, limit, parent merged earlier, closed or gone,
     # or a host error), or by the owner's own submit of the slice.
-    (CARRY, "carried"): [
-        Edge("carry_left", VALIDATE, consume="carry"),
-        Edge("carry_spent", STALE, reason="carry_limit"),
-    ],
+    (CARRY, "carried"): [Edge("always", VALIDATE, consume="carry")],
     (CARRY, "carry_conflict"): [Edge("always", STALE, reason="carry_conflict")],
     (CARRY, "carry_failed"): [Edge("always", STALE, reason="parent_new_round")],
     (CARRY, "early_conflict"): [Edge("always", REJECTED, reason="conflict")],
@@ -452,6 +445,10 @@ def apply(result, ctx, *, builds_on=0, parent_merged=False, parent_round=0, pare
         ctx.published = True
         ctx.published_round = ctx.round
         ctx.published_carries = ctx.carries
+    if result.state == REJECTED and result.reason == "branch_moved":
+        # somebody else pushed to the branch: when its pull request merges,
+        # that is not a version this supervisor published
+        ctx.published_round = ctx.published_carries = 0
     if result.sets_parent_merged:
         ctx.parent_merged = True
     ctx.free_base = ""
@@ -548,11 +545,11 @@ def _is_slice_number(n):
 # --- records ----------------------------------------------------------------
 
 class Slice:
-    def __init__(self, number, round_budget=DEFAULT_ROUND_BUDGET, carry_limit=DEFAULT_CARRY_LIMIT):
+    def __init__(self, number, round_budget=DEFAULT_ROUND_BUDGET):
         self.number = number
         self.state = NEW
         self.reason = ""
-        self.ctx = SliceCtx(slice=number, round_budget=round_budget, carry_limit=carry_limit)
+        self.ctx = SliceCtx(slice=number, round_budget=round_budget)
         self.candidate = ""     # commit of the latest candidate record
         #: round -> {"commit", "tree", "parent", "snap_commit", "snap_tree",
         #: "snap_parent"}. The first three are what is validated and
@@ -569,9 +566,23 @@ class Slice:
         #: `snap_patch_id` is the `git patch-id --verbatim` of the snapshot's
         #: diff (snap_parent -> snap_tree), as "verbatim:<id>"; "" when it
         #: was not computed.
+        #: "own_ver": [round, carries] of the version of the parent that the
+        #: owner's own snapshot stands on ([0, 0] without a parent).
         self.candidates = {}
+        #: Every version this slice ever had a candidate in, in order, as
+        #: (round, carries): a snapshot is (round, 0), a carry (round, k). A
+        #: round that was rejected after its snapshot, or never carried onto,
+        #: is in it too: the owner's workspace may hold any of them. SYNC
+        #: makes no version (the tree is the same change on a newer base).
+        self.versions = []
         self.pr = 0
         self.branch = ""
+
+    def versions_after(self, version):
+        """How many versions this slice got after `version` (a pair), or a
+        large number when `version` is not one of them."""
+        v = tuple(version)
+        return len(self.versions) - 1 - self.versions.index(v) if v in self.versions else 10 ** 6
 
     def status(self):
         """The content of /fsm/context/slices/<n>/status.json (design §5)."""
@@ -592,10 +603,9 @@ class SliceBook:
     `run` is a state.RunDir (anything with `records()` and `append()`).
     """
 
-    def __init__(self, run, round_budget=DEFAULT_ROUND_BUDGET, carry_limit=DEFAULT_CARRY_LIMIT):
+    def __init__(self, run, round_budget=DEFAULT_ROUND_BUDGET):
         self.run = run
         self.round_budget = round_budget
-        self.carry_limit = carry_limit
         self.limited = []        # slices that reconcile() gave up on (see there)
         self.slices = {}
         for rec in run.records():
@@ -621,8 +631,11 @@ class SliceBook:
             # a record from before the own_ values: the snapshot is the owner's
             for k in ("commit", "tree", "parent"):
                 cand[f"own_{k}"] = rec.get(f"own_{k}") or cand[f"snap_{k}"]
+            cand["own_ver"] = list(rec.get("own_ver") or (old["own_ver"] if old else [0, 0]))
             s.candidates[rec["round"]] = cand
             s.candidate = rec["commit"]
+            if not old or rec.get("carry"):
+                s.versions.append((rec["round"], int(rec.get("carry") or 0)))
         else:
             s.pr, s.branch = rec.get("pr", 0), rec.get("branch", "")
 
@@ -630,7 +643,7 @@ class SliceBook:
         if not _is_slice_number(number):
             raise ValueError(f"invalid slice number {number!r}")
         if number not in self.slices:
-            self.slices[number] = Slice(number, self.round_budget, self.carry_limit)
+            self.slices[number] = Slice(number, self.round_budget)
         return self.slices[number]
 
     def get(self, number):
@@ -734,7 +747,7 @@ class SliceBook:
         return res
 
     def set_candidate(self, number, commit, tree, parent, synced=False, patch_id="", carry=0,
-                      own=None):
+                      own=None, own_ver=None):
         """Record the candidate of the slice's current round.
 
         A call without `synced` records the snapshot, and `patch_id` is the
@@ -750,7 +763,9 @@ class SliceBook:
         workspace stands on. It is what a later submit that stands on this
         slice is measured against (epic.py `submit_one`): a carry and SYNC
         change the snapshot values, never these. Without `own` they are the
-        snapshot values."""
+        snapshot values. `own_ver` is the [round, carries] of that parent
+        version; a carry or SYNC keeps it. A snapshot and a carry make a new
+        version of this slice (`versions`)."""
         s = self._slice(number)
         cand = {"commit": commit, "tree": tree, "parent": parent}
         keep = bool(synced or carry)
@@ -762,10 +777,14 @@ class SliceBook:
         cand["snap_patch_id"] = old.get("snap_patch_id", "") if (old and synced) else (patch_id or "")
         if old and keep:
             own = (old["own_commit"], old["own_tree"], old["own_parent"])
+            own_ver = old["own_ver"]
         own = own or (cand["snap_commit"], cand["snap_tree"], cand["snap_parent"])
         cand["own_commit"], cand["own_tree"], cand["own_parent"] = own
+        cand["own_ver"] = list(own_ver or [0, 0])
         s.candidates[s.ctx.round] = cand
         s.candidate = commit
+        if not synced:
+            s.versions.append((s.ctx.round, int(carry or 0)))
         extra = {"carry": int(carry)} if carry else {}
         self.run.append("slice_candidate", slice=number, round=s.ctx.round, **cand, **extra)
 
@@ -877,9 +896,9 @@ class SliceBook:
                 if res.state != frm:
                     out.append((s.number, res))
         self.limited = []
-        if changed:
-            stuck = [s.number for s in sorted(self.slices.values(), key=lambda x: x.number)
-                     if self._pending_event(s)]
+        stuck = [s.number for s in sorted(self.slices.values(), key=lambda x: x.number)
+                 if self._pending_event(s)]        # [] unless the passes ran out
+        if stuck:
             self.limited = stuck
             self.run.append("note", warning="reconcile_limit: the parent events of the slices "
                             f"{stuck} did not settle; they are STALE now", slices=stuck)
