@@ -423,14 +423,16 @@ RUN chmod 0755 /usr/local/bin/fsm-agent-entrypoint.sh /usr/local/bin/fsm-validat
     && chmod -R a+rX,go-w /usr/local/share/cfgms-agent/fsm
 
 # FSM `epic` mode: the owner container's entrypoint (it waits), the script
-# that runs one owner turn, and the command the owner hands a slice over with.
+# that runs one owner turn, the command the owner hands a slice over with, and
+# the command that runs the cheap checks of the validator before it (slice-check).
 # scripts/fsm/owner_session.py names these paths.
 COPY .claude/tooling/devcontainer/fsm-owner-entrypoint.sh /usr/local/bin/fsm-owner-entrypoint.sh
 COPY .claude/tooling/devcontainer/fsm-owner-turn.sh /usr/local/bin/fsm-owner-turn.sh
 COPY .claude/tooling/devcontainer/fsm/slice-submit /usr/local/bin/slice-submit
+COPY .claude/tooling/devcontainer/fsm/slice-check /usr/local/bin/slice-check
 COPY .claude/tooling/devcontainer/fsm/owner-wait /usr/local/bin/owner-wait
 RUN chmod 0755 /usr/local/bin/fsm-owner-entrypoint.sh /usr/local/bin/fsm-owner-turn.sh \
-    /usr/local/bin/slice-submit /usr/local/bin/owner-wait
+    /usr/local/bin/slice-submit /usr/local/bin/slice-check /usr/local/bin/owner-wait
 
 # Token reporter (Issue #3028/#3041) — baked into the harness so accounting is a
 # property of the image, never of the branch under dispatch/review. A PR branch

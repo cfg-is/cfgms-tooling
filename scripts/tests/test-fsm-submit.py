@@ -84,9 +84,15 @@ class Case(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def command(self, *args, wait=20, base_branch=None):
+    def command(self, *args, wait=20, base_branch=None, checked=False):
+        """`checked=False`: these tests are about the request, not about the stamp of
+        slice-check (scripts/tests/test-fsm-slice-check.py), so the command runs
+        with the way out --unchecked unless the test asks for the stamp rule."""
         env = dict(os.environ, CFGMS_FSM_OUT=str(self.out), CFGMS_FSM_CONTEXT=str(self.ctx),
-                   CFGMS_FSM_WORKSPACE=str(self.ws), GIT_CONFIG_NOSYSTEM="1", HOME=str(self.tmp))
+                   CFGMS_FSM_WORKSPACE=str(self.ws), GIT_CONFIG_NOSYSTEM="1", HOME=str(self.tmp),
+                   CFGMS_SLICE_CHECK_DIR=str(self.tmp / "slice-check"))
+        if not checked:
+            args = (*args, "--unchecked", "test: the stamp is tested elsewhere")
         if base_branch is not None:
             env["CFGMS_BASE_BRANCH"] = base_branch
         return subprocess.Popen([sys.executable, "-I", str(COMMAND), "--wait", str(wait), *args],

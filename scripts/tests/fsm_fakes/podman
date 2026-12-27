@@ -171,7 +171,13 @@ def submit(act, ws, out, ctx):
     claim = ws.parent / f"claim-{os.getpid()}.md"
     claim.write_text(act.get("claim", "The slice delivers the change.\n"))
     argv = [sys.executable, str(SLICE_SUBMIT), "--slice", str(act["slice"]), "--claim", str(claim),
-            "--subject", act.get("subject", "src: change"), "--wait", str(act.get("wait", 60))]
+            "--subject", act.get("subject", "src: change"), "--wait", str(act.get("wait", 60)),
+            ]
+    if not act.get("checked"):
+        # The fake owner turns test the supervisor, not the owner's checks: they take the
+        # way out of slice-submit. The stamp rule is tested in test-fsm-slice-check.py;
+        # a plan with "checked": true meets the real refusal (no stamp, exit 2).
+        argv += ["--unchecked", "fake owner turn: slice-check is tested elsewhere"]
     if act.get("flag_base"):
         # what an owner types; slice-submit does not use it
         argv += ["--base", develop_tip() if act["flag_base"] == "tip" else act["flag_base"]]
@@ -180,7 +186,7 @@ def submit(act, ws, out, ctx):
     proc = subprocess.run(argv, capture_output=True,
                           env=dict(os.environ, CFGMS_FSM_OUT=str(out), CFGMS_FSM_CONTEXT=str(ctx),
                                    CFGMS_FSM_WORKSPACE=str(ws), GIT_CONFIG_NOSYSTEM="1",
-                                   HOME=str(STATE),
+                                   HOME=str(STATE), CFGMS_SLICE_CHECK_DIR=str(STATE / "slice-check"),
                                    # the owner's git, not the supervisor's logged one
                                    PATH="/usr/bin:" + os.environ.get("PATH", "")))
     claim.unlink()
