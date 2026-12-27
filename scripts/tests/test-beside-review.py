@@ -222,11 +222,11 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cli("beside"), (0, ""))
 
     def test_beside_entries(self):
-        self.put("  acceptance-review: { model: sonnet, provider: claude, beside: \"ollama/deepseek-v4.1-flash:cloud agy/x ollama/glm-5.3-flash:cloud\" }\n"
+        self.put("  acceptance-review: { model: sonnet, provider: claude, beside: \"ollama/deepseek-v4.1-flash:cloud mystery/x ollama/glm-5.3-flash:cloud\" }\n"
                  "  security-engineer: { model: opus, beside: \"ollama/other:cloud\" }\n")
         rc, out = self.cli("beside")
         self.assertEqual(rc, 0)
-        # agy is not run yet: skipped, not an error
+        # a provider this tooling does not run is skipped, not an error
         self.assertEqual(out.split(), ["ollama/deepseek-v4.1-flash:cloud", "ollama/glm-5.3-flash:cloud"])
         self.assertEqual(self.cli("beside", "security-engineer")[1].split(), ["ollama/other:cloud"])
 
@@ -496,12 +496,12 @@ class Loop(unittest.TestCase):
 
         va_orig = va.ask_provider
         va.ask_provider = other
-        os.environ["CFGMS_VERDICT_PROVIDER"] = "agy"
+        os.environ["CFGMS_VERDICT_PROVIDER"] = "other"
         try:
             self.assertEqual(va.main(), 0)
         finally:
             va.ask_provider = va_orig
-        self.assertEqual(calls, [("agy", "m:cloud")])
+        self.assertEqual(calls, [("other", "m:cloud")])
         self.assertEqual(json.load(open(os.path.join(self.out, "answer.json")))["verdict"], "PASS")
         with self.assertRaises(va.ProviderError):
             va.ask_provider("agy", "m", [], None, 5)
@@ -1292,7 +1292,7 @@ class ReviewPrHooks(unittest.TestCase):
         return cond()
 
     def test_beside_set_starts_one_detached_run_per_entry_without_waiting(self):
-        self.routing('  acceptance-review: { model: sonnet, provider: claude, beside: "ollama/deepseek-v4.1-flash:cloud ollama/glm-5.3-flash:cloud agy/x" }\n')
+        self.routing('  acceptance-review: { model: sonnet, provider: claude, beside: "ollama/deepseek-v4.1-flash:cloud ollama/glm-5.3-flash:cloud mystery/x" }\n')
         try:
             p, _ = self.call("_beside_start", "321", HEAD)
             self.assertEqual(p.returncode, 0, p.stderr)

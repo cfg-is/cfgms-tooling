@@ -8,6 +8,8 @@
 #   - the review input (diff, claim, criteria, checks), read-only, at /review-input
 #   - one writable folder, /verdict-out, for the answer
 #   - network only to the provider's hosts (below)
+#   - for agy and Codex: a private writable copy of that provider's login (no
+#     refresh token in it) and, for agy, the host's agy binary, read-only
 # Mounted at run time; not baked into cfg-agent:latest.
 #
 # EGRESS. The same idea as CFGMS_REVIEW_EGRESS=model-only in
@@ -121,7 +123,7 @@ if [[ "${CFGMS_VERDICT_ENTRYPOINT_SOURCE_ONLY:-}" == "1" ]]; then
 fi
 
 case "${CFGMS_VERDICT_PROVIDER:-}" in
-    ollama) ;;
+    ollama|agy|codex) ;;
     *) echo "ERROR: unknown CFGMS_VERDICT_PROVIDER '${CFGMS_VERDICT_PROVIDER:-}'; refusing to start" >&2; exit 1 ;;
 esac
 
@@ -138,22 +140,39 @@ elif [[ "${CFGMS_VERDICT_DROPPED:-}" != 1 ]]; then
     exit 1
 fi
 
-mkdir -p /tmp/ollama-models
-export OLLAMA_MODELS=/tmp/ollama-models
-ollama serve >/tmp/ollama-serve.log 2>&1 &
-OLLAMA_PID=$!
-cleanup() { kill "$OLLAMA_PID" 2>/dev/null || true; }
-trap cleanup EXIT
+# Ollama is a daemon in this container. agy and Codex are commands the loop
+# starts itself (verdict_cli.py); each needs its binary and its login copy,
+# which the host mounted (agy: the binary and a private HOME with a copy of the
+# login; Codex: a private CODEX_HOME with a copy of auth.json).
+if [[ "$CFGMS_VERDICT_PROVIDER" == "ollama" ]]; then
+    mkdir -p /tmp/ollama-models
+    export OLLAMA_MODELS=/tmp/ollama-models
+    ollama serve >/tmp/ollama-serve.log 2>&1 &
+    OLLAMA_PID=$!
+    cleanup() { kill "$OLLAMA_PID" 2>/dev/null || true; }
+    trap cleanup EXIT
 
-ready=0
-for _ in $(seq 1 "${CFGMS_TEST_OLLAMA_READY_MAX_ATTEMPTS:-30}"); do
-    if ollama list >/dev/null 2>&1; then ready=1; break; fi
-    kill -0 "$OLLAMA_PID" 2>/dev/null || break
-    sleep "${CFGMS_TEST_OLLAMA_READY_SLEEP_SECONDS:-1}"
-done
-if [[ "$ready" -ne 1 ]]; then
-    printf 'daemon_not_ready' > "${CFGMS_VERDICT_OUT:-/verdict-out}/error.txt" 2>/dev/null || true
-    echo "ERROR: ollama daemon did not become ready" >&2
+    ready=0
+    for _ in $(seq 1 "${CFGMS_TEST_OLLAMA_READY_MAX_ATTEMPTS:-30}"); do
+        if ollama list >/dev/null 2>&1; then ready=1; break; fi
+        kill -0 "$OLLAMA_PID" 2>/dev/null || break
+        sleep "${CFGMS_TEST_OLLAMA_READY_SLEEP_SECONDS:-1}"
+    done
+    if [[ "$ready" -ne 1 ]]; then
+        printf 'daemon_not_ready' > "${CFGMS_VERDICT_OUT:-/verdict-out}/error.txt" 2>/dev/null || true
+        echo "ERROR: ollama daemon did not become ready" >&2
+        exit 1
+    fi
+
+elif [[ "$CFGMS_VERDICT_PROVIDER" == "agy" ]]; then
+    if [[ ! -x "${CFGMS_VERDICT_AGY_BIN:-/usr/local/bin/agy}" ]]; then
+        printf 'cli_missing' > "${CFGMS_VERDICT_OUT:-/verdict-out}/error.txt" 2>/dev/null || true
+        echo "ERROR: the agy binary is not mounted; refusing to start" >&2
+        exit 1
+    fi
+elif ! command -v "${CFGMS_VERDICT_CODEX_BIN:-codex}" >/dev/null 2>&1; then
+    printf 'cli_missing' > "${CFGMS_VERDICT_OUT:-/verdict-out}/error.txt" 2>/dev/null || true
+    echo "ERROR: the codex binary is not in the image; refusing to start" >&2
     exit 1
 fi
 

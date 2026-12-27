@@ -23,7 +23,7 @@ these two keys change nothing there.
 import re
 import sys
 
-SUPPORTED_BESIDE_PROVIDERS = ("ollama",)
+SUPPORTED_BESIDE_PROVIDERS = ("ollama", "agy", "codex")
 ENTRY_RE = re.compile(r"([a-z][a-z0-9_-]*)/([A-Za-z0-9][A-Za-z0-9._:-]*)")
 
 

@@ -40,6 +40,19 @@ verdict_hosts "${TMP}/missing.conf" >/dev/null && bad "a missing fragment is ref
 printf 'server=/-bad.com/9.9.9.9\n' > "${TMP}/d.conf"
 verdict_hosts "${TMP}/d.conf" >/dev/null && bad "a malformed host is refused" || ok "a malformed host is refused"
 
+# agy and Codex have their own fragment with only their own hosts, and no other provider's host
+VFRAG="${DIR}/dnsmasq-allowlist-verdict.d"
+hosts=$(verdict_hosts "${VFRAG}/agy.conf") && [[ "$(echo $hosts)" == "daily-cloudcode-pa.googleapis.com" ]] \
+  && ok "the agy fragment lists exactly its one model host" || bad "the agy fragment lists exactly its one model host"
+hosts=$(verdict_hosts "${VFRAG}/codex.conf") && [[ "$(echo $hosts)" == "chatgpt.com" ]] \
+  && ok "the codex fragment lists exactly its one model host" || bad "the codex fragment lists exactly its one model host"
+grep -qE 'oauth2|accounts\.google|auth\.openai' <(grep -v '^#' "${VFRAG}/agy.conf" "${VFRAG}/codex.conf") \
+  && bad "no sign-in host is listed (a refresh must not be possible)" || ok "no sign-in host is listed (a refresh must not be possible)"
+for prov in agy codex; do
+  out=$(CFGMS_VERDICT_PROVIDER=$prov bash "$ENTRY" 2>&1); rc=$?
+  [[ "$out" != *"unknown CFGMS_VERDICT_PROVIDER"* ]] && ok "provider ${prov} is a known provider" || bad "provider ${prov} is a known provider"
+done
+
 # the firewall step refuses a base file with a server= line, before it touches anything
 mkdir -p "${TMP}/frag"
 cp "$FRAG" "${TMP}/frag/ollama.conf"

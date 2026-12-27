@@ -16,7 +16,7 @@ What it does, in order:
      base to head), the PR's claim text, the acceptance criteria of its issue,
      the state of the checks, and the whole source at the head as a snapshot
      with no .git;
-  3. takes one of at most 3 provider slots on this host;
+  3. takes one of the provider's slots on this host (ollama 3, agy 1, codex 1);
   4. starts one container with no GitHub token, no lease, no Claude
      credential and no git folder, the snapshot and the input read-only, one
      writable folder, and network only to the provider's hosts
@@ -56,7 +56,9 @@ import verdict_contract as vc  # noqa: E402
 
 REPO = "cfg-is/cfgms"
 ROLE_AGENTS = {"acceptance-review": "acceptance-reviewer"}
-PROVIDERS = ("ollama",)
+PROVIDERS = ("ollama", "agy", "codex")
+# requests at one time on this host, for each provider
+PROVIDER_SLOTS = {"ollama": 3, "agy": 1, "codex": 1}
 PR_RE = re.compile(r"[1-9][0-9]{0,8}")
 MODEL_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._:/-]{0,80}")
 PRIVATE_RANGE = (900000000, 999999998)
@@ -65,7 +67,6 @@ MAX_TEXT = 100000
 MAX_UNPACKED = 1500 << 20
 MAX_FILES = 300000
 MAX_ANSWER_BYTES = 1 << 20
-SLOTS = 3
 CLOSING_RE = re.compile(r"\b(?:close[sd]?|fix(?:e[sd])?|resolve[sd]?)\s*:?\s+#([1-9][0-9]{0,8})\b", re.IGNORECASE)
 EPIC_SLICE_RE = re.compile(r"feature/epic-([1-9][0-9]{0,8})-slice-[1-9][0-9]*")
 TITLE_ISSUE_RE = re.compile(r"\(Issue #([1-9][0-9]{0,8})\)")
@@ -379,7 +380,7 @@ def acquire_slot(base, provider):
     """One of N slots (a lock file each, held until this process ends). A slot
     also stays taken while a labelled container of an earlier run still lives
     (a run that was killed): the running count is checked after the lock."""
-    n = int(os.environ.get("CFGMS_BESIDE_SLOTS", str(SLOTS)))
+    n = int(os.environ.get("CFGMS_BESIDE_SLOTS", str(PROVIDER_SLOTS[provider])))
     wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
     slots = os.path.join(base, ".slots")
     private_dir(slots)
@@ -545,7 +546,7 @@ def ollama_key_dir():
     return os.path.join(os.path.expanduser("~"), ".ollama")
 
 
-def provider_mounts(provider, tooling, work):
+def ollama_mounts(provider, tooling, work):
     """(extra podman args, error-token). The provider's credential and hosts.
 
     The ollama key pair belongs to the service account (owner and group
@@ -559,8 +560,6 @@ def provider_mounts(provider, tooling, work):
     mounted read-only. The copy is removed when the run ends, when this
     process gets SIGTERM, SIGINT or SIGHUP, and by the sweep at the next
     start when this process was killed outright."""
-    if provider != "ollama":
-        return None, "provider_unsupported"
     kd = ollama_key_dir()
     priv, pub = os.path.join(kd, "id_ed25519"), os.path.join(kd, "id_ed25519.pub")
     if not (os.path.isfile(priv) and os.path.isfile(pub)):
@@ -582,6 +581,215 @@ def provider_mounts(provider, tooling, work):
     return args, None
 
 
+# --------------------------------------------------------------------------
+# agy and Codex: the login is a PRIVATE COPY with no refresh token
+# --------------------------------------------------------------------------
+# Both are agents with their own tools, and agy's file tool can read outside
+# its workspace (measured), so the model may be able to read its own login
+# copy. What the container holds is therefore the smallest thing that works:
+#   - a copy of the ACCESS token only (agy: valid for about one hour; the host
+#     checks it lasts the whole run). The refresh token is replaced by a dummy.
+#     A copy that could refresh would rotate the host's login if the provider
+#     rotates refresh tokens; with the dummy a refresh can only fail, so the
+#     host's login cannot be changed by a run. The sign-in host is not
+#     reachable from the container either (the egress fragments).
+#   - the copy lives in this run's work folder (mode 700, files 600) and is
+#     removed when the run ends, on SIGTERM/SIGINT/SIGHUP, and by the sweep.
+#   - the host refuses an answer, and redacts the container tail, when it
+#     holds any value of the original login (credential_in_output).
+REFRESH_DUMMY = "removed-by-beside-review"
+CREDENTIAL_SECRETS = []  # values the answer files and the tail must never hold
+AGY_TOKEN_REL = os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified")
+AGY_SCOPE_REL = os.path.join(".config", "antigravity", "credential-user-scope")
+MIN_SECRET_LEN = 16
+
+
+def _json_walk(node, visit):
+    """Calls visit(key, value) for each string value, at any depth."""
+    if isinstance(node, dict):
+        for k, v in node.items():
+            if isinstance(v, str):
+                visit(k, v)
+            else:
+                _json_walk(v, visit)
+    elif isinstance(node, list):
+        for v in node:
+            _json_walk(v, visit)
+
+
+def _private_copy(path, data):
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as out:
+        out.write(data)
+
+
+def _private_dirs(*paths):
+    for d in paths:
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.chmod(d, 0o700)
+
+
+def agy_login_home():
+    return os.environ.get("CFGMS_BESIDE_AGY_HOME") or os.path.expanduser("~")
+
+
+def agy_binary():
+    found = os.environ.get("CFGMS_BESIDE_AGY_BIN") or shutil.which("agy")
+    return os.path.realpath(found) if found else None
+
+
+def load_login_json(path):
+    try:
+        with open(path, "rb") as fh:
+            raw = fh.read(1 << 20)
+        data = json.loads(raw.decode("utf-8"))
+    except (OSError, ValueError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def seconds_left(expiry):
+    """Seconds until an RFC 3339 time (the fraction may have nine digits); None when unreadable."""
+    m = re.fullmatch(r"(\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d)(?:\.(\d+))?(Z|[+-]\d\d:\d\d)", expiry or "")
+    if not m:
+        return None
+    frac = (m.group(2) or "0")[:6].ljust(6, "0")
+    tz = "+00:00" if m.group(3) == "Z" else m.group(3)
+    try:
+        when = datetime.datetime.fromisoformat(f"{m.group(1)}.{frac}{tz}")
+    except ValueError:
+        return None
+    return (when - datetime.datetime.now(datetime.timezone.utc)).total_seconds()
+
+
+def agy_token(home):
+    data = load_login_json(os.path.join(home, AGY_TOKEN_REL))
+    tok = data.get("token") if data else None
+    if not isinstance(tok, dict) or not isinstance(tok.get("access_token"), str) or not tok["access_token"]:
+        return None
+    return data
+
+
+def ensure_agy_login_lasts(home, need_seconds):
+    """The host login must last the whole run, or agy (which cannot refresh in
+    the container) would fail half way. When it does not, the user's own agy is
+    asked for the quota (`agy usage`: no model call), which refreshes the host
+    login the way agy always does. Returns an error token or None."""
+    data = agy_token(home)
+    if data is None:
+        return "credential_unavailable"
+    left = seconds_left(data["token"].get("expiry"))
+    if left is None:
+        return "credential_unreadable"
+    if left < need_seconds:
+        binp = agy_binary()
+        if not binp:
+            return "cli_unavailable"
+        env = dict(os.environ)
+        env["HOME"] = home
+        try:
+            subprocess.run([binp, "usage"], env=env, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                           stderr=subprocess.DEVNULL, timeout=120, check=False)
+        except (OSError, subprocess.TimeoutExpired):
+            return "login_expiring"
+        data = agy_token(home)
+        left = seconds_left(data["token"].get("expiry")) if data else None
+        if left is None or left < need_seconds:
+            return "login_expiring"
+    return None
+
+
+def agy_mounts(tooling, work, timeout):
+    home = agy_login_home()
+    binp = agy_binary()
+    if not binp or not os.path.isfile(binp):
+        return None, "cli_unavailable"
+    bad = ensure_agy_login_lasts(home, float(timeout) + 180)
+    if bad:
+        return None, bad
+    data = agy_token(home)
+    secrets_ = []
+    _json_walk(data, lambda k, v: secrets_.append(v) if len(v) >= MIN_SECRET_LEN and k.lower().endswith("token") else None)
+    data["token"]["refresh_token"] = REFRESH_DUMMY
+    ah = os.path.join(work, "agy-home")
+    cli_dir = os.path.join(ah, ".gemini", "antigravity-cli")
+    cfg_dir = os.path.join(ah, ".config", "antigravity")
+    try:
+        _private_dirs(ah, os.path.join(ah, ".gemini"), cli_dir, os.path.join(ah, ".config"), cfg_dir)
+        _private_copy(os.path.join(cli_dir, "antigravity-oauth-token-unified"), json.dumps(data).encode("utf-8"))
+        # an empty marker file that agy looks for before it reads the login
+        _private_copy(os.path.join(cli_dir, "antigravity-oauth-token-unified-session"), b"")
+        scope = os.path.join(home, AGY_SCOPE_REL)
+        if os.path.isfile(scope):
+            with open(scope, "rb") as fh:
+                _private_copy(os.path.join(cfg_dir, "credential-user-scope"), fh.read(4096))
+    except OSError:
+        return None, "credential_unreadable"
+    CREDENTIAL_SECRETS[:] = secrets_
+    return ["-v", f"{ah}:/home/agent/agy-home", "-v", f"{binp}:/usr/local/bin/agy:ro",
+            "-v", f"{tooling}/devcontainer/dnsmasq-allowlist-verdict.d/agy.conf:/etc/cfgms-egress/verdict.d/agy.conf:ro",
+            "-e", "CFGMS_VERDICT_AGY_HOME=/home/agent/agy-home"], None
+
+
+def codex_mounts(tooling, work):
+    src = os.path.join(os.environ.get("CFGMS_BESIDE_CODEX_HOME") or os.path.join(os.path.expanduser("~"), ".codex"),
+                       "auth.json")
+    data = load_login_json(src)
+    if data is None:
+        return None, "credential_unavailable"
+    secrets_ = []
+    _json_walk(data, lambda k, v: secrets_.append(v) if len(v) >= MIN_SECRET_LEN and k.lower().endswith(("token", "key")) else None)
+
+    def blank(node):
+        if isinstance(node, dict):
+            for k in list(node):
+                if k == "refresh_token" and isinstance(node[k], str):
+                    node[k] = REFRESH_DUMMY
+                else:
+                    blank(node[k])
+        elif isinstance(node, list):
+            for v in node:
+                blank(v)
+
+    blank(data)
+    ch = os.path.join(work, "codex-home")
+    try:
+        _private_dirs(ch)
+        _private_copy(os.path.join(ch, "auth.json"), json.dumps(data).encode("utf-8"))
+    except OSError:
+        return None, "credential_unreadable"
+    CREDENTIAL_SECRETS[:] = secrets_
+    return ["-v", f"{ch}:/home/agent/codex-home",
+            "-v", f"{tooling}/devcontainer/dnsmasq-allowlist-verdict.d/codex.conf:/etc/cfgms-egress/verdict.d/codex.conf:ro",
+            "-e", "CFGMS_VERDICT_CODEX_HOME=/home/agent/codex-home"], None
+
+
+def provider_mounts(provider, tooling, work, timeout=None):
+    """(extra podman args, error-token): the provider's credential and hosts."""
+    if timeout is None:
+        timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
+    CREDENTIAL_SECRETS[:] = []
+    if provider == "ollama":
+        return ollama_mounts(provider, tooling, work)
+    if provider == "agy":
+        return agy_mounts(tooling, work, timeout)
+    if provider == "codex":
+        return codex_mounts(tooling, work)
+    return None, "provider_unsupported"
+
+
+def leaked_secret(out_dir):
+    """True when a file the container wrote holds a value of the provider login."""
+    if not CREDENTIAL_SECRETS:
+        return False
+    for dirpath, dirnames, filenames in os.walk(out_dir, followlinks=False):
+        for fn in filenames:
+            raw = read_small(os.path.join(dirpath, fn))
+            if raw is not None and any(x.encode("utf-8") in raw for x in CREDENTIAL_SECRETS):
+                return True
+    return False
+
+
 LAST_TAIL = [""]
 CONTAINER = [None]  # the name of the container this process started and has not seen end
 
@@ -589,12 +797,15 @@ CONTAINER = [None]  # the name of the container this process started and has not
 def _tail(raw):
     """The last 500 printable characters the container printed (the entrypoint
     and the loop print counters and fixed messages, never model text)."""
-    text = (raw or b"").decode("utf-8", "replace")[-500:]
+    text = (raw or b"").decode("utf-8", "replace")
+    for secret in CREDENTIAL_SECRETS:
+        text = text.replace(secret, "[removed]")
+    text = text[-500:]
     return "".join(c if c.isprintable() or c == "\n" else "?" for c in text)
 
 
 def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work):
-    prov_args, err = provider_mounts(provider, tooling, work)
+    prov_args, err = provider_mounts(provider, tooling, work, timeout)
     if err:
         raise NoVerdict(err)
     podman = podman_bin()
@@ -618,6 +829,7 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
            "-v", f"{dev}/scripts/verdict-entrypoint.sh:/usr/local/bin/verdict-entrypoint.sh:ro",
            "-v", f"{dev}/scripts/verdict_agent.py:/opt/verdict/verdict_agent.py:ro",
            "-v", f"{HERE}/verdict_contract.py:/opt/verdict/verdict_contract.py:ro",
+           "-v", f"{dev}/scripts/verdict_cli.py:/opt/verdict/verdict_cli.py:ro",
            "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
     cmd += prov_args
     cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",
@@ -756,7 +968,7 @@ def main(argv):
     except SystemExit:
         return 2
     if not PR_RE.fullmatch(a.pr or "") or not MODEL_RE.fullmatch(a.model):
-        print("usage: beside-review <PR> --role acceptance-review --provider ollama --model <model> [--head <sha>]", file=sys.stderr)
+        print("usage: beside-review <PR> --role acceptance-review --provider ollama|agy|codex --model <model> [--head <sha>]", file=sys.stderr)
         return 2
     if a.head is not None and not vc.HEAD_RE.fullmatch(a.head):
         print("--head must be 40 lowercase hex characters", file=sys.stderr)
@@ -797,6 +1009,8 @@ def main(argv):
         slot = acquire_slot(base, a.provider)
         timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
         code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work)
+        if leaked_secret(out):
+            raise NoVerdict("credential_in_output")
         # 5. the strict check
         answer, usage = judge(out, a.role, head, snap, code)
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
