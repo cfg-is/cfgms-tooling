@@ -7,7 +7,7 @@
 # checkout that has this repository mounted at .claude/tooling, because the
 # tooling operates on that tree.
 #
-# Usage: .claude/tooling/scripts/tests/run-tooling-tests.sh [--group <name>[,<name>...]] [--shard K/N]
+# Usage: .claude/tooling/scripts/tests/run-tooling-tests.sh [--group <name>[,<name>...]] [--shard K/N] [--list-units]
 #   Groups: claude-tooling, security-review, devinfra. No flag runs all of them.
 #   --shard K/N runs shard K of N (1 <= K <= N). Every unit runs in exactly one shard:
 #   a unit is one TOOLING_TABLE entry, one pipeline suite file or one devcontainer suite
@@ -15,6 +15,9 @@
 #   (greedy, heaviest first); a unit that is not listed there gets a default weight and
 #   still runs. test_shard_partition_is_complete proves the shards together are the whole
 #   list. The workflow runs the shards as a matrix; no --shard runs everything.
+#   Proof from what RAN: with TOOLING_RAN_FILE=<file> each finished unit is appended to
+#   that file; --list-units prints every unit of a full run and exits; shard-compare.sh
+#   checks the union of the ran files against that list (nothing missing, nothing twice).
 #
 # The runner refuses to start (exit 2) when .claude/tooling, or .claude, is a
 # symbolic link: the tooling must be a real directory inside the cfgms
@@ -63,6 +66,15 @@ VALID_GROUPS=(claude-tooling security-review devinfra)
 # assignment is loaded (shard_load_assignment).
 SHARD_INDEX=""
 SHARD_TOTAL=""
+LIST_UNITS=""
+# Read once from TOOLING_RAN_FILE, then removed from the environment: a suite that
+# starts a runner of its own must not write into this runner's list.
+SHARD_RAN_FILE="${TOOLING_RAN_FILE:-}"
+unset TOOLING_RAN_FILE
+# Table functions that apply --shard to their own suites inside. They run in EVERY shard
+# and are not units themselves (a unit that only one shard ran would drop the suites
+# of all the other shards).
+SHARD_INNER_FNS=" test_claude_pipeline_suites test_devcontainer_suites "
 declare -A SHARD_OF=()
 SHARD_WEIGHTS_FILE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/shard-weights.txt"
 # Suites that run CPU-count at a time count this fraction of their seconds (4 CPUs on GitHub).
@@ -70,7 +82,7 @@ SHARD_PARALLEL=4
 declare -A SELECTED_GROUPS=()
 
 usage() {
-    echo "Usage: $0 [--group <name>[,<name>...]] [--shard K/N]" >&2
+    echo "Usage: $0 [--group <name>[,<name>...]] [--shard K/N] [--list-units]" >&2
     echo "  Valid groups: ${VALID_GROUPS[*]}" >&2
 }
 
@@ -91,6 +103,10 @@ while [[ $# -gt 0 ]]; do
                 fi
             done
             shift 2
+            ;;
+        --list-units)
+            LIST_UNITS=1
+            shift
             ;;
         --shard)
             if [[ $# -lt 2 ]]; then
@@ -3337,6 +3353,7 @@ test_claude_pipeline_suites() {
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
         took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
+        shard_record "suite:${base}"
 
         case "$(pipeline_suite_result_kind "$rc")" in
             pass)
@@ -3478,6 +3495,7 @@ run_devcontainer_suites() {
         rc=$(cat "$tmpdir/$i.rc" 2>/dev/null || echo "")
         out=$(cat "$tmpdir/$i.out" 2>/dev/null || echo "")
         took=" in $(parallel_suite_secs "$tmpdir" "$i")s"
+        [[ "$shard_filter" == "shard" ]] && shard_record "dev:${base}"
 
         # Exit 77 is the suite's explicit skip signal ("SKIP: <tool> not
         # installed"). Handled here, before pipeline_suite_result_kind, which
@@ -4113,6 +4131,7 @@ list_devcontainer_suites() {
 shard_units_list() {
     local entry f
     for entry in "${TOOLING_TABLE[@]}"; do
+        [[ "$SHARD_INNER_FNS" == *" ${entry%%:*} "* ]] && continue
         printf 'fn:%s\n' "${entry%%:*}"
     done
     while IFS= read -r f; do
@@ -4161,6 +4180,12 @@ shard_load_assignment() {
 # shard_selects <unit>: true when no --shard was given, or the unit is in this shard.
 # A unit the assignment does not know (a throwaway directory inside a self-test) is
 # selected: it can only run more often, never be left out.
+# shard_record <unit>: append a finished unit to $TOOLING_RAN_FILE (when set).
+shard_record() {
+    [[ -n "$SHARD_RAN_FILE" ]] || return 0
+    printf '%s\n' "$1" >> "$SHARD_RAN_FILE"
+}
+
 shard_selects() {
     [[ -z "$SHARD_TOTAL" ]] && return 0
     [[ -z "${SHARD_OF[$1]:-}" ]] && return 0
@@ -4323,6 +4348,11 @@ validate_tooling_table() {
 }
 validate_tooling_table
 
+if [[ -n "$LIST_UNITS" ]]; then
+    shard_units_list "$REPO_ROOT/.claude/tooling/scripts/tests" "$REPO_ROOT/.claude/tooling/devcontainer" | LC_ALL=C sort
+    exit 0
+fi
+
 echo "🔍 cfgms-tooling test suite"
 echo "==========================="
 echo ""
@@ -4337,9 +4367,12 @@ for entry in "${TOOLING_TABLE[@]}"; do
     fn="${entry%%:*}"
     grp="${entry#*:}"
     [[ -n "${SELECTED_GROUPS[$grp]:-}" ]] || continue
-    shard_selects "fn:${fn}" || continue
+    if [[ "$SHARD_INNER_FNS" != *" ${fn} "* ]]; then
+        shard_selects "fn:${fn}" || continue
+    fi
     export TOOLING_TEST_RUNTIME_GUARD_SUITE="run-tooling-tests.sh:${fn}"
     "$fn"
+    if [[ "$SHARD_INNER_FNS" != *" ${fn} "* ]]; then shard_record "fn:${fn}"; fi
 done
 check_runtime_guard_log
 

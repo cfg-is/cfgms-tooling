@@ -43,6 +43,7 @@ jobs:
         shard: [1, 2, 3, 4]
     env:
       TOOLING_SHARD: ${{ matrix.shard }}/4
+      TOOLING_RAN_FILE: ${{ runner.temp }}/ran-${{ matrix.shard }}.txt
     steps:
       - name: Check out cfgms (base branch)
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,6 +79,17 @@ jobs:
         # which names the suites still running (cfgms-tooling #190)
         run: exec ./.claude/tooling/scripts/tests/run-tooling-tests.sh --shard "$TOOLING_SHARD"
 
+      # The names of the units this shard finished (suite files and table entries). The
+      # last job compares all of them with the list of a full run.
+      - name: Upload the list of units this shard ran
+        if: ${{ always() }}
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: tooling-ran-${{ matrix.shard }}
+          path: ${{ runner.temp }}/ran-${{ matrix.shard }}.txt
+          if-no-files-found: warn
+          retention-days: 7
+
   tooling-tests:
     name: tooling-tests
     needs: [shards]
@@ -86,8 +98,22 @@ jobs:
     if: ${{ always() }}
     runs-on: ubuntu-latest
     timeout-minutes: 5
-    permissions: {}
+    permissions:
+      contents: read
     steps:
+      - name: Check out cfgms (base branch)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: cfg-is/cfgms
+          ref: ${{ inputs.cfgms-ref || vars.CFGMS_BASE_BRANCH || 'main' }}
+          persist-credentials: false
+
+      - name: Check out this commit at .claude/tooling
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          path: .claude/tooling
+          persist-credentials: false
+
       - name: Every shard must be success
         env:
           SHARDS_RESULT: ${{ needs.shards.result }}
@@ -97,3 +123,21 @@ jobs:
             echo "::error::tooling-tests shards did not all succeed (result: ${SHARDS_RESULT})"
             exit 1
           fi
+
+      - name: Download the lists of units the shards ran
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: tooling-ran-*
+          path: ${{ runner.temp }}/ran
+
+      # The proof comes from what RAN: the union of the shards' lists must be the list
+      # that a full run (no --shard) makes on this commit, nothing missing, nothing twice.
+      - name: The shards together ran every unit exactly once
+        run: |
+          ./.claude/tooling/scripts/tests/run-tooling-tests.sh --list-units > "$RUNNER_TEMP/expected.txt"
+          echo "units in a full run: $(wc -l < "$RUNNER_TEMP/expected.txt")"
+          ./.claude/tooling/scripts/tests/shard-compare.sh "$RUNNER_TEMP/expected.txt" \
+            "$RUNNER_TEMP/ran/tooling-ran-1/ran-1.txt" \
+            "$RUNNER_TEMP/ran/tooling-ran-2/ran-2.txt" \
+            "$RUNNER_TEMP/ran/tooling-ran-3/ran-3.txt" \
+            "$RUNNER_TEMP/ran/tooling-ran-4/ran-4.txt"

@@ -163,3 +163,4 @@ suite:test-prvalidate.py 66
 suite:test-review-record.py 10
 suite:test-validator-cache-size.py 0
 suite:test-validator-queue.py 8
+fn:test_project_queue_integration 210
