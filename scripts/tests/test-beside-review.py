@@ -422,6 +422,16 @@ class Loop(unittest.TestCase):
         self.assertIn("Do not change the verdict", ask)
         self.assertNotIn("PASS", ask)
 
+    def test_a_pass_with_a_serious_finding_gets_no_repair_turn(self):
+        serious = {"verdict": "PASS", "findings": [finding(severity="high", file="pkg/a.go")]}
+        FakeOllama.script = [say(serious), say({"verdict": "PASS", "findings": []})]
+        self.assertEqual(va.main(), 1)
+        self.assertEqual(len(FakeOllama.seen), 1, "a repair turn would invite the model to lower the severity")
+        self.assertEqual(open(os.path.join(self.out, "error.txt")).read(), "pass_with_serious_finding")
+        self.assertNotIn("answer.json", self.files())
+        kept = json.load(open(os.path.join(self.out, "rejected.json")))
+        self.assertEqual((kept["verdict"], kept["findings"][0]["severity"]), ("PASS", "high"))
+
     def test_a_repair_that_keeps_the_verdict_is_taken(self):
         FakeOllama.script = [say({"verdict": "FAIL", "findings": [finding(file="nope.go")]}),
                              say({"verdict": "FAIL", "findings": [finding(file="pkg/a.go")]})]
@@ -551,6 +561,19 @@ with open(os.path.join(fx, "podman.log"), "a") as fh:
 if args[:1] == ["rm"]:
     sys.exit(0)
 if args[:1] == ["ps"]:
+    if os.path.exists(os.path.join(fx, "ps-fail")):
+        sys.exit(1)
+    racer = os.path.join(fx, "racer.json")
+    if os.path.exists(racer):
+        # a run that starts at this very moment: its folder appears while the list is made
+        os.unlink(racer)
+        info = json.load(open(os.path.join(fx, "racer-info.json")))
+        d = os.path.join(info["state"], ".work", "racer")
+        os.makedirs(d, exist_ok=True)
+        json.dump({"pid": info["pid"], "start": info["start"]}, open(os.path.join(d, ".pid"), "w"))
+        open(os.path.join(d, ".container"), "w").write("cfg-beside-5-eeeeeeee-000009")
+        sys.stdout.write("cfg-beside-5-eeeeeeee-000009\n")
+        sys.exit(0)
     p = os.path.join(fx, "ps-names")
     if os.path.exists(p):
         sys.stdout.write(open(p).read())
@@ -585,6 +608,10 @@ elif mode == "badjson": put("answer.json", "{nope"); put("usage.json", usage)
 elif mode == "wronghead": put("answer.json", {**good, "head_sha": "e" * 40}); put("usage.json", usage)
 elif mode == "badfile": put("answer.json", {**good, "findings": [{**good["findings"][0], "file": "nope.go"}]}); put("usage.json", usage)
 elif mode == "none": pass
+elif mode == "serious":
+    put("error.txt", "pass_with_serious_finding")
+    put("rejected.json", {"verdict": "PASS", "findings": [{**good["findings"][0], "severity": "high"}]})
+    put("usage.json", usage)
 elif mode == "error": put("error.txt", "http_401")
 elif mode == "hang": time.sleep(60)
 import shutil
@@ -628,8 +655,15 @@ class Host(unittest.TestCase):
         self.env = {**os.environ, "PATH": self.bin + os.pathsep + os.environ["PATH"], "STUB_FIXTURES": self.fx,
                     "CFGMS_BESIDE_STATE_DIR": self.state, "CFGMS_BESIDE_OLLAMA_KEY_DIR": self.keys,
                     "CFGMS_BESIDE_TOOLING_DIR": TOOLING}
+        # calls made inside this test process (acquire_slot, sweep_work) use the stub too
+        self._podman = os.environ.get("CFGMS_BESIDE_PODMAN")
+        os.environ["CFGMS_BESIDE_PODMAN"] = os.path.join(self.bin, "podman")
 
     def tearDown(self):
+        if self._podman is None:
+            os.environ.pop("CFGMS_BESIDE_PODMAN", None)
+        else:
+            os.environ["CFGMS_BESIDE_PODMAN"] = self._podman
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     def write_json(self, name, obj):
@@ -906,6 +940,115 @@ class Host(unittest.TestCase):
         self.write_pull(head={"sha": HEAD, "ref": "feature/epic-77-slice-3"}, body="neutral text", title="a slice")
         self.write_json("issue-77.json", {"title": "t", "body": "<!-- private-security-draft -->"})
         self.refused("private_marker")
+
+    # -- a PASS that contradicts itself: NO_VERDICT at once, the first answer is kept
+    def test_serious_pass_is_no_verdict_and_the_rejected_answer_is_in_the_record(self):
+        self.no_verdict("serious", "pass_with_serious_finding")
+        rec = json.load(open(self.records()[0]))
+        self.assertEqual(rec["rejected_answer"]["verdict"], "PASS")
+        self.assertEqual(rec["rejected_answer"]["findings"][0]["severity"], "high")
+
+    def test_rejected_answer_of_a_bad_shape_is_not_taken(self):
+        out = os.path.join(self.tmp, "rej")
+        os.makedirs(out)
+        for body in ('{"verdict": "PASS"}', "[1]", "{bad", '{"verdict": "X", "findings": []}',
+                     '{"verdict": "PASS", "findings": [1]}', '{"verdict": "PASS", "findings": [], "x": 1}'):
+            with open(os.path.join(out, "rejected.json"), "w") as fh:
+                fh.write(body)
+            self.assertIsNone(br.read_rejected(out), body)
+
+    # -- sweep and slots
+    def test_the_sweep_lists_the_containers_before_it_reads_the_folders(self):
+        # the stub makes a run's folder appear while the list is made; that run must be left alone
+        open(os.path.join(self.fx, "racer.json"), "w").close()
+        self.write_json("racer-info.json", {"state": self.state, "pid": os.getpid(), "start": br.process_start(os.getpid())})
+        self.assertEqual(self.run_cmd().returncode, 0)
+        self.assertNotIn(["rm", "-f", "cfg-beside-5-eeeeeeee-000009"], self.podman_calls())
+
+    def test_only_the_containers_of_this_state_folder_are_listed(self):
+        self.run_cmd()
+        label = "label=cfg-beside-state=" + br.state_label(self.state)
+        ps = [c for c in self.podman_calls() if c[:1] == ["ps"]]
+        self.assertTrue(ps)
+        for c in ps:
+            self.assertIn(label, c)
+        run = [c for c in self.podman_calls() if c[:1] == ["run"]][0]
+        self.assertIn("cfg-beside-state=" + br.state_label(self.state), run)
+        self.assertNotEqual(br.state_label(self.state), br.state_label(os.path.join(self.tmp, "other-state")))
+
+    def test_a_holder_without_a_container_yet_takes_a_slot(self):
+        os.makedirs(self.state, exist_ok=True)
+        held = [br.acquire_slot(self.state, "ollama") for _ in range(2)]
+        try:
+            # 2 held + ours = 3, plus 1 container of a killed run = 4 > 3
+            with open(os.path.join(self.fx, "ps-names"), "w") as fh:
+                fh.write("cfg-beside-9-dddddddd-000001\n")
+            self.no_verdict("good", "no_slot", env={"CFGMS_BESIDE_SLOT_WAIT_SECONDS": "1"})
+        finally:
+            for fd in held:
+                os.close(fd)
+
+    def test_orphans_and_holders_up_to_the_limit_are_fine(self):
+        with open(os.path.join(self.fx, "ps-names"), "w") as fh:
+            fh.write("cfg-beside-9-dddddddd-000001\ncfg-beside-9-dddddddd-000002\n")
+        # ours + 2 orphans = 3
+        self.assertEqual(self.run_cmd().returncode, 0)
+        self.assertEqual(len([c for c in self.podman_calls() if c[:1] == ["run"]]), 1)
+
+    def test_when_podman_cannot_be_asked_the_run_waits_then_ends_without_a_verdict(self):
+        open(os.path.join(self.fx, "ps-fail"), "w").close()
+        self.no_verdict("good", "podman_unavailable", env={"CFGMS_BESIDE_SLOT_WAIT_SECONDS": "1"})
+        self.assertEqual([c for c in self.podman_calls() if c[:1] == ["run"]], [])
+
+    # -- the owner of a work folder is told by the process start time
+    def test_work_is_live_only_for_the_same_process_start(self):
+        work = os.path.join(self.tmp, "w")
+        for name, info, live in (
+                ("same", {"pid": os.getpid(), "start": br.process_start(os.getpid())}, True),
+                ("reused pid", {"pid": os.getpid(), "start": "1"}, False),
+                ("no start", {"pid": os.getpid(), "start": None}, False),
+                ("gone", {"pid": 2 ** 22 + 12345, "start": "5"}, False)):
+            d = os.path.join(work, name)
+            os.makedirs(d)
+            with open(os.path.join(d, ".pid"), "w") as fh:
+                json.dump(info, fh)
+            old = time.time() - 3600
+            os.utime(d, (old, old))
+            self.assertIs(br.work_is_live(d), live, name)
+        self.assertIsNone(br.process_start(2 ** 22 + 12345))
+        self.assertTrue(br.process_start(os.getpid()))
+
+    def test_a_folder_with_no_owner_file_is_live_only_while_it_is_new(self):
+        d = os.path.join(self.tmp, "fresh")
+        os.makedirs(d)
+        self.assertTrue(br.work_is_live(d))
+        old = time.time() - 3600
+        os.utime(d, (old, old))
+        self.assertFalse(br.work_is_live(d))
+
+    # -- cleanup-stale of agent-dispatch.sh calls the sweep
+    def test_cleanup_stale_calls_the_sweep(self):
+        src = open(DISPATCH).read()
+        i = src.index("\n  cleanup-stale)")
+        block = src[i:i + 900]
+        self.assertIn('beside_review.py" --sweep', block)
+
+    def test_the_sweep_command_removes_a_dead_runs_leftovers(self):
+        dead = subprocess.Popen(["true"])
+        dead.wait()
+        d = os.path.join(self.state, ".work", "old", "provider-key")
+        os.makedirs(d, mode=0o700)
+        with open(os.path.join(d, "id_ed25519"), "w") as fh:
+            fh.write("copy")
+        with open(os.path.join(self.state, ".work", "old", ".pid"), "w") as fh:
+            json.dump({"pid": dead.pid, "start": "1"}, fh)
+        with open(os.path.join(self.state, ".work", "old", ".container"), "w") as fh:
+            fh.write("cfg-beside-9-bbbbbbbb-000001")
+        p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "--sweep"],
+                           env=self.env, capture_output=True, text=True)
+        self.assertEqual(p.returncode, 0, p.stderr)
+        self.assertFalse(os.path.exists(os.path.join(self.state, ".work", "old")))
+        self.assertIn(["rm", "-f", "cfg-beside-9-bbbbbbbb-000001"], self.podman_calls())
 
     # -- rule 4: NO_VERDICT, never PASS
     def no_verdict(self, scenario, reason, **kw):

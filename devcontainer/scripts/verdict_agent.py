@@ -363,7 +363,11 @@ def finish(parsed, role, head):
                     f["file"] = f["file"][4:]
     answer = {"role": role, "head_sha": head, "verdict": parsed.get("verdict"), "findings": findings}
     # check_answer takes bytes or text; the same strict rules the host applies
-    vc.check_answer(json.dumps(answer).encode("utf-8"), role, head, SNAPSHOT)
+    try:
+        vc.check_answer(json.dumps(answer).encode("utf-8"), role, head, SNAPSHOT)
+    except vc.Invalid as e:
+        e.answer = answer  # the answer that was refused, for the record
+        raise
     return answer
 
 
@@ -451,6 +455,11 @@ def main():
                 answer = finish(parsed, role, head)
             except vc.Invalid as e:
                 reason = str(e)
+                if reason == "pass_with_serious_finding":
+                    # no repair turn: a repair would invite the model to lower the
+                    # severity. The first answer is kept for the record (rejected.json).
+                    write("rejected.json", json.dumps({"verdict": e.answer["verdict"], "findings": e.answer["findings"]}))
+                    return fail(reason)
             else:
                 note_reads()
                 write("usage.json", json.dumps(usage))

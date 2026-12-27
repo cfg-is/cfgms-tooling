@@ -6950,6 +6950,9 @@ PY
     ;;
 
   cleanup-stale)
+    # Leftovers of beside-review (work folders with a key copy, containers of a
+    # killed or rebooted run): the same sweep each beside-review does at its start.
+    python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/beside_review.py" --sweep >/dev/null 2>&1 || true
     # Prune persisted agent transcripts past the retention window (Issue #3028).
     # Deliberately independent of container cleanup below: a transcript outlives
     # its container on purpose, so that spend stays attributable after the

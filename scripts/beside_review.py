@@ -36,6 +36,7 @@ Exit codes: 0 a record was written (whatever the verdict), 2 bad usage,
 import argparse
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import pwd
@@ -75,7 +76,10 @@ class Refused(Exception):
 
 
 class NoVerdict(Exception):
-    """A run that ends without a checked answer; the reason is a short token."""
+    """A run that ends without a checked answer; the reason is a short token.
+    `rejected` is the refused answer (verdict and findings) when the model gave one
+    that the contract refuses for being contradictory, so a replay can count it."""
+    rejected = None
 
 
 def state_dir():
@@ -348,11 +352,19 @@ def podman_env():
     return {k: os.environ[k] for k in ("PATH", "HOME", "XDG_RUNTIME_DIR", "USER", "LANG") if k in os.environ}
 
 
-def beside_containers(all_states=False):
-    """Names of the containers this command started (label cfg-beside=true);
-    None when podman cannot be asked."""
+def state_label(base):
+    """A short hash of the state folder: containers of another state folder
+    (another test, another user setting) are never ours to count or remove."""
+    return hashlib.sha256(os.path.realpath(base).encode()).hexdigest()[:12]
+
+
+def beside_containers(base, all_states=False):
+    """Names of the containers this command started for this state folder
+    (labels cfg-beside=true and cfg-beside-state=<hash>); None when podman
+    cannot be asked."""
     cmd = [podman_bin(), "ps"] + (["-a"] if all_states else []) + [
-        "--filter", "label=cfg-beside=true", "--format", "{{.Names}}"]
+        "--filter", "label=cfg-beside=true", "--filter", f"label=cfg-beside-state={state_label(base)}",
+        "--format", "{{.Names}}"]
     try:
         p = subprocess.run(cmd, env=podman_env(), stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
                            stderr=subprocess.DEVNULL, timeout=60)
@@ -372,6 +384,7 @@ def acquire_slot(base, provider):
     slots = os.path.join(base, ".slots")
     private_dir(slots)
     deadline = time.monotonic() + wait
+    podman_down = False
     while True:
         for i in range(n):
             fd = os.open(os.path.join(slots, f"{provider}.{i}"), os.O_RDWR | os.O_CREAT, 0o600)
@@ -380,15 +393,63 @@ def acquire_slot(base, provider):
             except OSError:
                 os.close(fd)
                 continue
-            # the other holders (at most n-1) each have at most one container
-            running = beside_containers()
-            if running is None or len(running) < n:
+            # Taken slots: every held lock counts, also the one of a run whose
+            # container has not started yet; and every container no live run owns
+            # (a run that was killed). When podman cannot be asked, wait.
+            orphans = orphan_containers(base)
+            if orphans is not None and held_slots(slots, provider, n) + len(orphans) <= n:
                 return fd
             os.close(fd)
+            podman_down = orphans is None
             break
         if time.monotonic() > deadline:
-            raise NoVerdict("no_slot")
+            raise NoVerdict("podman_unavailable" if podman_down else "no_slot")
         time.sleep(2)
+
+
+def held_slots(slots, provider, n):
+    """How many of the n slot locks are held now (by any process, this one too)."""
+    held = 0
+    for i in range(n):
+        fd = os.open(os.path.join(slots, f"{provider}.{i}"), os.O_RDWR | os.O_CREAT, 0o600)
+        try:
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            held += 1
+        finally:
+            os.close(fd)
+    return held
+
+
+def live_container_names(base):
+    """Containers named by the work folders of runs that are alive."""
+    root = os.path.join(base, ".work")
+    live = set()
+    try:
+        entries = os.listdir(root)
+    except OSError:
+        return live
+    for e in entries:
+        path = os.path.join(root, e)
+        if os.path.isdir(path) and not os.path.islink(path) and work_is_live(path):
+            try:
+                with open(os.path.join(path, ".container")) as fh:
+                    live.add(fh.read().strip())
+            except OSError:
+                pass
+    return live
+
+
+def orphan_containers(base):
+    """Containers of this state folder that no live run owns; None when podman
+    cannot be asked. (Listed first, then the folders are read: a run that starts
+    in between has its folder, but its container is not in the list.)"""
+    names = beside_containers(base, all_states=True)
+    if names is None:
+        return None
+    live = live_container_names(base)
+    return [x for x in names if x not in live]
 
 
 def process_start(pid):
@@ -434,6 +495,10 @@ def sweep_work(base):
     process is gone, and the containers of this command that no live run owns."""
     root = os.path.join(base, ".work")
     live = set()
+    # List the containers FIRST, then read the folders. A run that starts in
+    # between has its folder (with .container written before its start) but is
+    # not in the list, so it is never removed; the other order could remove it.
+    listed = beside_containers(base, all_states=True)
     try:
         entries = sorted(os.listdir(root))
     except OSError:
@@ -455,7 +520,7 @@ def sweep_work(base):
         if name:
             remove_container(name)
         shutil.rmtree(path, ignore_errors=True)
-    for name in beside_containers(all_states=True) or []:
+    for name in listed or []:
         if name not in live:
             remove_container(name)
 
@@ -545,7 +610,8 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
     # process is killed. The leftovers are found by label cfg-beside=true.
     cmd = [podman, "run", "--rm", "--init", "--user", "0", "--userns=keep-id:uid=1000,gid=1000",
            "--timeout", str(int(timeout) + 30),
-           "--name", name, "--label", "cfg-beside=true", "--label", "mode=beside-review",
+           "--name", name, "--label", "cfg-beside=true", "--label", f"cfg-beside-state={state_label(state_dir())}",
+           "--label", "mode=beside-review",
            "--cap-add", "NET_ADMIN",
            "--memory=2g", "--cpus=2", "--pids-limit=512",
            "-v", f"{snap}:/snapshot:ro", "-v", f"{inp}:/review-input:ro", "-v", f"{out}:/verdict-out",
@@ -601,6 +667,20 @@ def read_small(path):
         os.close(fd)
 
 
+def read_rejected(out_dir):
+    """The answer the container refused to give (rejected.json), checked for shape, or None."""
+    raw = read_small(os.path.join(out_dir, "rejected.json"))
+    try:
+        obj = json.loads(raw.decode("utf-8")) if raw else None
+    except ValueError:
+        return None
+    if not isinstance(obj, dict) or set(obj) != {"verdict", "findings"} or obj["verdict"] not in (vc.PASS, vc.FAIL) \
+            or not isinstance(obj["findings"], list) or len(obj["findings"]) > vc.MAX_FINDINGS \
+            or not all(isinstance(f, dict) for f in obj["findings"]):
+        return None
+    return obj
+
+
 def judge(out_dir, role, head, snap, exit_code):
     """(answer, usage) or raise NoVerdict(reason)."""
     err = read_small(os.path.join(out_dir, "error.txt"))
@@ -609,7 +689,9 @@ def judge(out_dir, role, head, snap, exit_code):
     if raw is None:
         token = (err or b"").decode("ascii", "replace").strip()
         if re.fullmatch(r"[a-z0-9_]{1,40}", token):
-            raise NoVerdict(token)
+            nv = NoVerdict(token)
+            nv.rejected = read_rejected(out_dir)
+            raise nv
         raise NoVerdict("answer_missing" if exit_code == 0 else f"container_exit_{exit_code}")
     try:
         answer = vc.check_answer(raw, role, head, snap)
@@ -658,6 +740,10 @@ def default_role_prompt(role):
 
 
 def main(argv):
+    if argv == ["--sweep"]:
+        # cleanup-stale of agent-dispatch.sh: leftovers after a reboot or a kill
+        sweep_work(state_dir())
+        return 0
     ap = argparse.ArgumentParser(prog="beside-review", add_help=True)
     ap.add_argument("pr")
     ap.add_argument("--role", required=True, choices=sorted(ROLE_AGENTS))
@@ -723,6 +809,8 @@ def main(argv):
         record = vc.build_record(pr=pr, role=a.role, head_sha=head, provider=a.provider, model=a.model,
                                  seconds=time.monotonic() - started, reason=str(nv), head_checked=checked,
                                  read_info=read_usage_info(out) if out else None)
+        if nv.rejected is not None:
+            record["rejected_answer"] = nv.rejected
     finally:
         # the container first, then the slot: the slot stays taken while its container lives
         if CONTAINER[0]:
