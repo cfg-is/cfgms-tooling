@@ -926,6 +926,8 @@ class ReviewPrHooks(unittest.TestCase):
         self.assertEqual(p.returncode, 0)
         time.sleep(1)
         self.assertFalse(os.path.exists(self.log))
+        # nothing is created on the host when nothing starts
+        self.assertFalse(os.path.exists(self.env["CFGMS_BESIDE_STATE_DIR"]))
 
     def test_a_failing_start_never_fails_review_pr(self):
         self.routing('  acceptance-review: { model: sonnet, beside: "ollama/m:cloud" }\n')

@@ -1741,9 +1741,11 @@ _beside_start() {
   local pr="$1" head="$2" entry here log_dir
   here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
   log_dir="${CFGMS_BESIDE_STATE_DIR:-${XDG_STATE_HOME:-${HOME}/.local/state}/cfgms/review-verdicts/beside}"
-  mkdir -p "$log_dir" 2>/dev/null && chmod 700 "$log_dir" 2>/dev/null || return 0
   while IFS= read -r entry; do
     [[ "$entry" =~ ^[a-z][a-z0-9_-]*/[A-Za-z0-9][A-Za-z0-9._:-]*$ ]] || continue
+    # the folder is made only when an entry exists, with umask 077, so no
+    # parent is made wider than the host's review-verdicts folder
+    (umask 077; mkdir -p "$log_dir") 2>/dev/null || return 0
     setsid nohup python3 -I "${here}/beside_review.py" "$pr" --role acceptance-review \
       --provider "${entry%%/*}" --model "${entry#*/}" --head "$head" \
       </dev/null >>"${log_dir}/beside-start.log" 2>&1 &
