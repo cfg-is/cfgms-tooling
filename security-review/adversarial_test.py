@@ -327,15 +327,20 @@ class DefaultModel(unittest.TestCase):
 
     def test_harness_refuses_a_default_off_the_list(self):
         saved = adversarial.DEFAULT_MODEL
-        adversarial.DEFAULT_MODEL = "glm-5.3:cloud"
-        out, err = io.StringIO(), io.StringIO()
         try:
-            with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
-                rc = adversarial.main(["harness"])
+            for bad in ("glm-5.3:cloud", "glm-5.3-flash", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                        "glm-5.3-flash:cloud,glm-5.3:cloud"):
+                adversarial.DEFAULT_MODEL = bad
+                out, err = io.StringIO(), io.StringIO()
+                with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+                    rc = adversarial.main(["harness"])
+                self.assertEqual((rc, out.getvalue()), (2, ""), bad)
+                self.assertIn("MODEL_NOT_APPROVED", err.getvalue())
+            adversarial.DEFAULT_MODEL = "glm-5.3-flash:cloud"
+            with contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(adversarial.main(["harness"]), 0)
         finally:
             adversarial.DEFAULT_MODEL = saved
-        self.assertEqual((rc, out.getvalue()), (2, ""))
-        self.assertIn("MODEL_NOT_APPROVED", err.getvalue())
 
 
 if __name__ == "__main__":

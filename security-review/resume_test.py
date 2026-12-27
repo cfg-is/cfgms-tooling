@@ -708,7 +708,8 @@ def test_a_fallback_model_off_the_list_is_refused():
 
     with tempfile.TemporaryDirectory() as sweep_dir:
         _output_cap_sweep(sweep_dir)
-        for value in ("opencode_agent:glm-5.3:cloud", "opencode_agent:model-y:cloud", "opencode:qwen3-coder"):
+        for value in ("opencode_agent:glm-5.3:cloud", "opencode_agent:model-y:cloud", "opencode:qwen3-coder", "opencode_agent:glm-5.3-flash", "opencode_agent:GLM-5.3-flash:cloud",
+                      "opencode_agent:glm-5.3-flash:cloud,opencode_agent:glm-5.3:cloud"):
             try:
                 resume.schedule_output_cap_fallback(sweep_dir, {resume.OUTPUT_CAP_FALLBACK_ENV: value})
                 msg = ""

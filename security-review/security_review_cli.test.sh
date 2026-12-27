@@ -1530,7 +1530,7 @@ echo "== REQUIRED TEST — adversarial-review refuses an ADVERSARIAL_MODEL that 
 echo "   the model list before it reads the PR or starts anything =="
 SUB_ADVREFUSED="${SANDBOX}/case-adversarial-refused"
 setup_sub_sandbox "$SUB_ADVREFUSED"
-for adv_model in "glm-5.3:cloud" "glm-5.3-flash" "glm-5.3-flash:cloud2"; do
+for adv_model in "glm-5.3:cloud" "glm-5.3-flash" "glm-5.3-flash:cloud2" "GLM-5.3-flash:cloud" "glm-5.3-flash:cloud " "glm-5.3-flash:cloud,glm-5.3:cloud"; do
   advrefused_rc=0
   advrefused_out=$(CFGMS_SECURITY_REVIEW_ADVERSARIAL_MODEL="$adv_model" \
     run_cli "$SUB_ADVREFUSED" adversarial-review 1 2>&1) || advrefused_rc=$?

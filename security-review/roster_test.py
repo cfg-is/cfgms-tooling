@@ -215,7 +215,8 @@ def test_a_model_off_the_list_is_refused() -> None:
     # Zen) harness has an empty list. claude, codex and agy are not governed.
     for bad in ("ollama:glm-5.3:cloud", "opencode_agent:glm-5.3:cloud", "ollama:model-y:cloud",
                 "ollama:glm-5.3-flash", "opencode:qwen3-coder", "opencode:glm-4.6",
-                "claude:sonnet-5,ollama:other:cloud"):
+                "ollama:GLM-5.3-flash:cloud", "ollama:glm-5.3-flash:cloud,ollama:glm-5.3:cloud",
+                "opencode_agent:glm-5.3-flash:cloud2", "claude:sonnet-5,ollama:other:cloud"):
         try:
             roster.parse_roster(bad)
             check(False, f"refuses {bad!r}", "did not raise")

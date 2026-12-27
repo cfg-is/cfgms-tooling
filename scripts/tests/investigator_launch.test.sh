@@ -835,7 +835,7 @@ echo "   the ollama, opencode_agent and opencode harnesses; the list matches the
 echo "   whole name, so near misses are refused too =="
 for refused_pair in "ollama glm-5.3:cloud" "ollama glm-5.3-flash" "ollama GLM-5.3-FLASH:cloud" \
     "opencode_agent glm-5.3-flash:cloud2" "opencode_agent deepseek-v4.1-flash:cloud-x" \
-    "opencode_agent model-y:cloud" "opencode qwen3-coder" "opencode glm-5.3-flash:cloud"; do
+    "ollama GLM-5.3-flash:cloud" "ollama glm-5.3-flash:cloud,glm-5.3:cloud" "opencode_agent glm-5.3-flash:cloud,glm-5.3:cloud" "opencode_agent model-y:cloud" "opencode qwen3-coder" "opencode glm-5.3-flash:cloud"; do
   read -r refused_harness refused_model <<< "$refused_pair"
   : > "$DOCKER_CALL_LOG"
   set +e

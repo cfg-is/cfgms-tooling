@@ -208,7 +208,9 @@ def test_launch_refuses_a_model_off_the_list_before_dispatch():
         entry = os.path.join(tmp, "verifier.py")
         open(entry, "w").close()
         for harness, model in (("ollama", "glm-5.3:cloud"), ("opencode_agent", "model-y:cloud"),
-                               ("opencode", "qwen3-coder")):
+                               ("opencode", "qwen3-coder"), ("ollama", "glm-5.3-flash"),
+                               ("ollama", "GLM-5.3-flash:cloud"), ("ollama", "glm-5.3-flash:cloud "),
+                               ("ollama", "glm-5.3-flash:cloud,glm-5.3:cloud")):
             try:
                 verify.launch(sweep, harness, model, dispatch_script=script, lane_entrypoint=entry)
             except verify.VerificationError as exc:

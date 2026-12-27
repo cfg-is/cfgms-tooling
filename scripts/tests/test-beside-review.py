@@ -231,7 +231,7 @@ class Config(unittest.TestCase):
         self.assertEqual(self.cli("beside", "security-engineer")[1].split(), ["ollama/deepseek-v4.1-flash:cloud"])
 
     def test_beside_config_drops_a_model_off_the_list(self):
-        self.put("  acceptance-review: { model: sonnet, beside: \"ollama/glm-5.3:cloud ollama/glm-5.3-flash:cloud\" }\n")
+        self.put("  acceptance-review: { model: sonnet, beside: \"ollama/glm-5.3:cloud ollama/GLM-5.3-flash:cloud ollama/glm-5.3-flash ollama/glm-5.3-flash:cloud\" }\n")
         rc, out = self.cli("beside")
         self.assertEqual((rc, out.split()), (0, ["ollama/glm-5.3-flash:cloud"]))
 
@@ -1207,7 +1207,8 @@ class Host(unittest.TestCase):
     def test_a_model_off_the_list_is_refused_before_anything_starts(self):
         # The one list is security-review/approved_models.py. The refusal comes
         # before the private check, the host collect, a slot or a container.
-        for model in ("glm-5.3:cloud", "model-z:cloud", "glm-5.3-flash", "deepseek-v4.1-flash:cloud2"):
+        for model in ("glm-5.3:cloud", "model-z:cloud", "glm-5.3-flash", "deepseek-v4.1-flash:cloud2", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                      "glm-5.3-flash:cloud,glm-5.3:cloud"):
             p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "912345678",
                                 "--role", "acceptance-review", "--provider", "ollama", "--model", model],
                                env=self.env, capture_output=True, text=True)

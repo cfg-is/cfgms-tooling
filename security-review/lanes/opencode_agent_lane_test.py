@@ -255,7 +255,8 @@ def test_main_refuses_a_model_off_the_list_before_any_run() -> None:
     lane.run_lane = lambda *a, **kw: ran.append(a)
     err = io.StringIO()
     try:
-        for model in ("glm-5.3:cloud", "model-y:cloud"):
+        for model in ("glm-5.3:cloud", "model-y:cloud", "glm-5.3-flash", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                      "glm-5.3-flash:cloud,glm-5.3:cloud"):
             os.environ["CFGMS_SECURITY_REVIEW_MODEL"] = model
             with contextlib.redirect_stderr(err):
                 rc = lane.main(["LANE"])

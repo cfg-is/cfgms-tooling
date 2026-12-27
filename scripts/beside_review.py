@@ -756,12 +756,12 @@ def main(argv):
         a = ap.parse_args(argv)
     except SystemExit:
         return 2
-    if not PR_RE.fullmatch(a.pr or "") or not MODEL_RE.fullmatch(a.model):
-        print("usage: beside-review <PR> --role acceptance-review --provider ollama --model <model> [--head <sha>]", file=sys.stderr)
-        return 2
     refused = beside_config.refusal(a.provider, a.model)
     if refused is not None:
         print(refused, file=sys.stderr)
+        return 2
+    if not PR_RE.fullmatch(a.pr or "") or not MODEL_RE.fullmatch(a.model):
+        print("usage: beside-review <PR> --role acceptance-review --provider ollama --model <model> [--head <sha>]", file=sys.stderr)
         return 2
     if a.head is not None and not vc.HEAD_RE.fullmatch(a.head):
         print("--head must be 40 lowercase hex characters", file=sys.stderr)

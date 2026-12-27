@@ -277,7 +277,8 @@ def test_a_runner_for_a_model_off_the_list_is_refused_before_any_process() -> No
         calls.append(a)
         raise AssertionError("a process was started")
 
-    for model in ("glm-5.3:cloud", "model-y:cloud", "qwen3-coder"):
+    for model in ("glm-5.3:cloud", "model-y:cloud", "qwen3-coder", "glm-5.3-flash", "GLM-5.3-flash:cloud",
+                  "glm-5.3-flash:cloud ", "glm-5.3-flash:cloud,glm-5.3:cloud"):
         with tempfile.TemporaryDirectory() as work:
             try:
                 runner.OpenCodeRunner(work, "/workspace", model=model, runner=must_not_run)
