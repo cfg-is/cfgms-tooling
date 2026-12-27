@@ -1,54 +1,109 @@
 #!/usr/bin/env python3
 """The use of the providers by the beside reviewers: counted, capped, fail closed.
 
-Every provider except claude is paid by use (ollama now, agy and others later),
-so a run is counted by provider and model and capped per run, per day and per month,
-in requests (model turns) and prompt tokens:
+Every provider except claude is paid by use (ollama now, agy and others later), so a run is
+counted and capped per run, per day and per month, in requests (model turns) and prompt tokens.
+One account pays for all the models of a provider, so the sums are kept per model AND per
+provider, and a limit applies to both.
 
-  <state>/.usage/<provider>/<model>/day-YYYY-MM-DD.json    {"runs", "requests", "prompt_tokens", "completion_tokens"}
-  <state>/.usage/<provider>/<model>/month-YYYY-MM.json     the same, for the month
+All of it lives in ONE fixed place that does not move with the state folder or any variable
+(`usage_root`): ~/.local/state/cfgms/beside-usage of the account that runs the command.
 
-A day is a UTC day. The sums count the runs that ended, the runs that were stopped
-(the command's own cleanup adds the use of a run it ends by a signal) and the runs
-that were killed (the next start finds the dead run's work folder and adds what
-its container had written to usage.json, which the loop writes after every turn).
-Runs that go on now are counted from their usage.json too (`inflight`).
+  <root>/<provider>/<model>/day-YYYY-MM-DD.json, month-YYYY-MM.json   {"runs","requests","prompt_tokens","completion_tokens"}
+  <root>/.provider/<provider>/day-..., month-...                      the same, all models of the provider
+  <root>/.runs/<run>.json                                             a run that has started: its work folder and,
+                                                                      once the slot is taken, the room it reserved
+  <root>/.lock                                                        one lock for the sums and the reservations
 
-The limits are the keys `beside_budget_run`, `beside_budget` (per day) and
-`beside_budget_month` of the routing config: `provider/model=requests:prompt_tokens`.
-A key with no entry for the model gives the low default below. It FAILS CLOSED: a
-sum, a usage file or an entry that is there but cannot be read is `budget_unknown`
-and no run starts. A file that was never written is no use yet; one that is there
-and cannot be read is not "0 used". A run does not start when a period is used up
-(`budget_reached`), and the loop in the container stops between two turns when
-what is left of the smallest period is gone.
+A day is a UTC day. A run is counted when it ends (`finish`), also when it ends by an error or a
+signal. A run that was killed leaves its run file; the next start (`settle_dead`) adds the use its
+container had written to usage.json (written before each request) and removes the file. A run that
+goes on counts for the whole room it reserved (or its usage so far if that is more), so runs that
+start together cannot spend past a limit: `reserve` computes the room again under the lock.
+
+The limits are the routing keys `beside_budget_run`, `beside_budget` (day) and `beside_budget_month`
+(`provider/model=requests:prompt_tokens`), the lower of them and the limits of a manual start. It FAILS
+CLOSED: a sum, a run file, a usage file or a limit that is there and cannot be read, a sums file that is
+gone while the month has records of runs, a date variable that is not allowed: `budget_unknown` and no run.
+A provider may add its own check (`PROVIDER_CHECKS`): may I start, and why not.
 """
+import contextlib
 import datetime
 import fcntl
+import glob
 import json
 import os
+import pwd
 import re
+import secrets
 import sys
 
-# Low defaults: one deep review is about 100 requests and 3 to 4 million prompt tokens
-DEFAULTS = {"run": (100, 4_000_000), "day": (200, 8_000_000), "month": (2000, 60_000_000)}
+# One review: at most 70 requests and 3 million prompt tokens
+DEFAULTS = {"run": (70, 3_000_000), "day": (200, 8_000_000), "month": (2000, 60_000_000)}
 PERIODS = ("run", "day", "month")
 KEYS = ("runs", "requests", "prompt_tokens", "completion_tokens")
 SAFE_RE = re.compile(r"[^A-Za-z0-9._-]")
 SPEC_RE = re.compile(r"[0-9]{1,9}(:[0-9]{1,12}){5}")
+DAY_RE = re.compile(r"[0-9]{4}-[0-9]{2}-[0-9]{2}")
+RUN_RE = re.compile(r"[A-Za-z0-9._-]{1,80}")
+PROVIDER_DIR = ".provider"
+
+# provider -> function() -> (may start: bool, why not: str). Unreadable (an exception, a bad answer) = no start.
+PROVIDER_CHECKS = {}
 
 
 class Unknown(Exception):
-    """A sum, a usage file or a limit that cannot be read: budget_unknown."""
+    """A sum, a run file, a usage file or a limit that cannot be read: budget_unknown."""
+
+
+def testing():
+    return os.environ.get("CFGMS_BESIDE_TESTING") == "1"
+
+
+def usage_root():
+    """The one place of the sums. Only a test may move it (CFGMS_BESIDE_USAGE_DIR with CFGMS_BESIDE_TESTING=1)."""
+    if testing() and os.environ.get("CFGMS_BESIDE_USAGE_DIR"):
+        return os.environ["CFGMS_BESIDE_USAGE_DIR"]
+    try:
+        home = pwd.getpwuid(os.getuid()).pw_dir
+    except KeyError:
+        raise Unknown("home")
+    return os.path.join(home, ".local", "state", "cfgms", "beside-usage")
+
+
+def clock_day():
+    return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
 
 
 def today():
-    return os.environ.get("CFGMS_BESIDE_TODAY") or datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%d")
+    """The UTC day. CFGMS_BESIDE_TODAY is for tests: with no test mark, or when it is not a date or is
+    later than the clock, it is refused (Unknown), never used."""
+    env = os.environ.get("CFGMS_BESIDE_TODAY")
+    real = clock_day()
+    if env is None:
+        return real
+    if not testing() or not DAY_RE.fullmatch(env) or env > real:
+        raise Unknown("today")
+    return env
+
+
+def process_start(pid):
+    """Field 22 of /proc/<pid>/stat (start time in ticks), or None."""
+    try:
+        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
+            return fh.read().rsplit(b")", 1)[1].split()[19].decode()
+    except (OSError, IndexError, ValueError):
+        return None
+
+
+def is_live(info):
+    start = info.get("start")
+    return isinstance(info.get("pid"), int) and start is not None and process_start(info["pid"]) == start
 
 
 def parse_spec(spec):
     """The six limits `RR:RT:DR:DT:MR:MT` (0: the default) -> {period: (requests, tokens)}.
-    None (no spec given, a manual run) is the defaults; `unknown` or a bad spec raises Unknown."""
+    None (no spec given) is the defaults; `unknown` or a bad spec raises Unknown."""
     if spec is None:
         return dict(DEFAULTS)
     if not isinstance(spec, str) or not SPEC_RE.fullmatch(spec):
@@ -61,8 +116,32 @@ def parse_spec(spec):
     return out
 
 
-def _dir(base, provider, model):
-    return os.path.join(base, ".usage", SAFE_RE.sub("_", provider), SAFE_RE.sub("_", model))
+def lowest(a, b):
+    """The lower of two limit sets, field by field (both parsed)."""
+    return {p: (min(a[p][0], b[p][0]), min(a[p][1], b[p][1])) for p in PERIODS}
+
+
+def model_dir(root, provider, model):
+    return os.path.join(root, SAFE_RE.sub("_", provider).lower(), SAFE_RE.sub("_", model).lower())
+
+
+def provider_dir(root, provider):
+    return os.path.join(root, PROVIDER_DIR, SAFE_RE.sub("_", provider).lower())
+
+
+@contextlib.contextmanager
+def locked(root):
+    old = os.umask(0o077)
+    try:
+        os.makedirs(root, mode=0o700, exist_ok=True)
+    finally:
+        os.umask(old)
+    fd = os.open(os.path.join(root, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
 
 
 def _load(path):
@@ -81,41 +160,18 @@ def _load(path):
     return data
 
 
-def read(base, provider, model, day=None):
-    """(day sums, month sums) for `day` (default: today). Raises Unknown."""
+def read(root, provider, model, day=None):
+    """(day sums, month sums) of the model for `day` (default: today). Raises Unknown."""
     day = day or today()
-    d = _dir(base, provider, model)
+    d = model_dir(root, provider, model)
     return _load(os.path.join(d, f"day-{day}.json")), _load(os.path.join(d, f"month-{day[:7]}.json"))
 
 
-def inflight(base, provider, model, skip=None):
-    """(requests, prompt tokens) of the runs of this provider and model that go on now: the
-    usage.json each container writes after every turn. `skip` is the caller's own folder."""
-    root = os.path.join(base, ".work")
-    try:
-        entries = sorted(os.listdir(root))
-    except FileNotFoundError:
-        return 0, 0
-    except OSError:
-        raise Unknown("work")
-    req = tok = 0
-    for e in entries:
-        path = os.path.join(root, e)
-        if path == skip or not os.path.isdir(path) or os.path.islink(path):
-            continue
-        try:
-            with open(os.path.join(path, ".run"), encoding="utf-8") as fh:
-                info = json.load(fh)
-        except FileNotFoundError:
-            continue
-        except (OSError, ValueError):
-            raise Unknown("run")
-        if not isinstance(info, dict) or info.get("provider") != provider or info.get("model") != model:
-            continue
-        t, p = work_usage(path)
-        req += t
-        tok += p
-    return req, tok
+def read_provider(root, provider, day=None):
+    """(day sums, month sums) of all the models of the provider."""
+    day = day or today()
+    d = provider_dir(root, provider)
+    return _load(os.path.join(d, f"day-{day}.json")), _load(os.path.join(d, f"month-{day[:7]}.json"))
 
 
 def work_usage(path):
@@ -134,15 +190,81 @@ def work_usage(path):
     return t, p
 
 
-def room(base, provider, model, limits, day=None, skip=None):
-    """What a run that starts now may use: (requests, prompt tokens) = the smallest of the run limit
-    and what is left of the day and of the month, runs that go on now counted. Raises Unknown."""
-    d, m = read(base, provider, model, day)
-    fr, ft = inflight(base, provider, model, skip)
+def run_files(root):
+    """[(path, info)] of the run files. A file that cannot be read is Unknown."""
+    d = os.path.join(root, ".runs")
+    try:
+        names = sorted(os.listdir(d))
+    except FileNotFoundError:
+        return []
+    except OSError:
+        raise Unknown("runs")
+    out = []
+    for n in names:
+        if not n.endswith(".json"):
+            continue
+        path = os.path.join(d, n)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                info = json.load(fh)
+        except (OSError, ValueError):
+            raise Unknown("run")
+        ok = isinstance(info, dict) and isinstance(info.get("provider"), str) and isinstance(info.get("model"), str) \
+            and isinstance(info.get("work"), str)
+        res = info.get("reserved") if ok else None
+        if not ok or (res is not None and not (isinstance(res, list) and len(res) == 2
+                                               and all(isinstance(x, int) and not isinstance(x, bool) and x >= 0 for x in res))):
+            raise Unknown("run")
+        out.append((path, info))
+    return out
+
+
+def inflight(root, provider, model=None, live=is_live):
+    """(requests, prompt tokens) of the runs that go on now, for the provider (and the model when given):
+    the room each reserved, or its usage so far when that is more; a run that is gone counts its usage."""
+    req = tok = 0
+    for _, info in run_files(root):
+        if info["provider"] != provider or (model is not None and info["model"] != model):
+            continue
+        t, p = work_usage(info["work"])
+        if live(info) and info.get("reserved"):
+            t, p = max(t, info["reserved"][0]), max(p, info["reserved"][1])
+        req += t
+        tok += p
+    return req, tok
+
+
+def check_records(root, records_base, provider, day):
+    """A month with records of counted runs but no sums file for the provider is not 0 used."""
+    if not records_base:
+        return
+    if os.path.exists(os.path.join(provider_dir(root, provider), f"month-{day[:7]}.json")):
+        return
+    ym = day[:4] + day[5:7]
+    for f in glob.glob(os.path.join(glob.escape(records_base), "*", "*", ym + "*.json")):
+        try:
+            with open(f, encoding="utf-8") as fh:
+                rec = json.load(fh)
+        except (OSError, ValueError):
+            continue
+        if isinstance(rec, dict) and rec.get("provider") == provider and "use" in rec:
+            raise Unknown("sums_gone")
+
+
+def room(root, provider, model, limits, day=None, records_base=None, live=is_live):
+    """What a run that starts now may use: (requests, prompt tokens) = the smallest of the run limit and
+    what is left of the day and of the month, for the model and for the whole provider, runs that go
+    on now counted. Raises Unknown."""
+    day = day or today()
+    check_records(root, records_base, provider, day)
+    md, mm = read(root, provider, model, day)
+    pd, pm = read_provider(root, provider, day)
     left = [limits["run"]]
-    for sums, key in ((d, "day"), (m, "month")):
-        left.append((limits[key][0] - sums["requests"] - fr, limits[key][1] - sums["prompt_tokens"] - ft))
-    return max(0, min(x[0] for x in left)), max(0, min(x[1] for x in left))
+    for (d, m), (fr, ft) in (((md, mm), inflight(root, provider, model, live)), ((pd, pm), inflight(root, provider, None, live))):
+        for sums, key in ((d, "day"), (m, "month")):
+            left.append((limits[key][0] - sums["requests"] - fr, limits[key][1] - sums["prompt_tokens"] - ft))
+    r, t = min(x[0] for x in left), min(x[1] for x in left)
+    return (r, t) if r > 0 and t > 0 else (0, 0)
 
 
 def _write(path, data):
@@ -153,32 +275,109 @@ def _write(path, data):
     os.replace(tmp, path)
 
 
-def add(base, provider, model, requests, prompt_tokens, completion_tokens, day=None):
-    """Add one run to the sums of its day and month. Returns (day sums, month sums). Raises Unknown
-    when a sum that is there cannot be read (nothing is overwritten then)."""
-    day = day or today()
-    d = _dir(base, provider, model)
+def _add_nolock(root, provider, model, requests, prompt_tokens, completion_tokens, day):
     old = os.umask(0o077)
     try:
-        os.makedirs(d, mode=0o700, exist_ok=True)
+        os.makedirs(model_dir(root, provider, model), mode=0o700, exist_ok=True)
+        os.makedirs(provider_dir(root, provider), mode=0o700, exist_ok=True)
     finally:
         os.umask(old)
-    lock = os.open(os.path.join(d, ".lock"), os.O_RDWR | os.O_CREAT, 0o600)
-    try:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        sums = []
+    sums = []
+    for d in (model_dir(root, provider, model), provider_dir(root, provider)):
         for name in (f"day-{day}.json", f"month-{day[:7]}.json"):
             s = _load(os.path.join(d, name))
             s["runs"] += 1
             s["requests"] += max(0, int(requests))
             s["prompt_tokens"] += max(0, int(prompt_tokens))
             s["completion_tokens"] += max(0, int(completion_tokens))
-            sums.append((name, s))
-        for name, s in sums:
-            _write(os.path.join(d, name), s)
-        return sums[0][1], sums[1][1]
-    finally:
-        os.close(lock)
+            sums.append((os.path.join(d, name), s))
+    for path, s in sums:
+        _write(path, s)
+    return sums[0][1], sums[1][1]
+
+
+def add(root, provider, model, requests, prompt_tokens, completion_tokens, day=None):
+    """Add one run to the sums of its day and month (model and provider). Returns the model's (day, month).
+    Raises Unknown when a sum that is there cannot be read (nothing is overwritten then)."""
+    day = day or today()
+    with locked(root):
+        return _add_nolock(root, provider, model, requests, prompt_tokens, completion_tokens, day)
+
+
+def finish(root, run_id, provider, model, use, day=None):
+    """The end of a run: its use (requests, prompt tokens, completion tokens; None: nothing) is added and its run
+    file removed, in one step under the lock. Returns the model's (day, month) sums, or None."""
+    day = day or today()
+    path = os.path.join(root, ".runs", run_id + ".json")
+    with locked(root):
+        out = None
+        if use is not None:
+            out = _add_nolock(root, provider, model, use[0], use[1], use[2], day)
+        try:
+            os.unlink(path)
+        except FileNotFoundError:
+            pass
+        return out
+
+
+def reserve(root, provider, model, limits, run_id, work, day=None, records_base=None, live=is_live):
+    """Under the lock: work out the room again and write the run file with the whole room as a reservation.
+    Runs that start together see each other's reservation. Returns the room (it may be 0: nothing written)."""
+    if not RUN_RE.fullmatch(run_id):
+        raise Unknown("run_id")
+    day = day or today()
+    with locked(root):
+        left = room(root, provider, model, limits, day, records_base, live)
+        if left[0] <= 0 or left[1] <= 0:
+            return left
+        d = os.path.join(root, ".runs")
+        old = os.umask(0o077)
+        try:
+            os.makedirs(d, mode=0o700, exist_ok=True)
+        finally:
+            os.umask(old)
+        _write(os.path.join(d, run_id + ".json"), {"provider": provider, "model": model, "pid": os.getpid(),
+                                                   "start": process_start(os.getpid()), "work": work,
+                                                   "reserved": list(left)})
+        return left
+
+
+def settle_dead(root, day=None, live=is_live):
+    """Runs that were killed: add the use their container had written and remove their run files. Raises
+    Unknown when a file cannot be read; the files of the others are settled first."""
+    day = day or today()
+    bad = None
+    with locked(root):
+        for path, info in run_files(root):
+            if live(info):
+                continue
+            try:
+                t, p = work_usage(info["work"])
+                _add_nolock(root, info["provider"], info["model"], t, p, 0, day)
+            except Unknown as e:
+                bad = bad or e
+                continue
+            try:
+                os.unlink(path)
+            except FileNotFoundError:
+                pass
+    if bad:
+        raise bad
+
+
+def provider_check(provider):
+    """(may start, why not). A provider with no check may start; a check that fails or answers badly may not."""
+    fn = PROVIDER_CHECKS.get(provider)
+    if fn is None:
+        return True, ""
+    try:
+        res = fn()
+    except Exception:
+        return False, "check_failed"
+    if not (isinstance(res, tuple) and len(res) == 2 and isinstance(res[0], bool) and isinstance(res[1], str)):
+        return False, "check_failed"
+    why = re.sub(r"[^a-z0-9_]", "_", res[1].lower())[:40] or "not_ready"
+    return (True, "") if res[0] else (False, why)
 
 
 def line(run, day, month, limits):
@@ -189,14 +388,16 @@ def line(run, day, month, limits):
             f" month_requests={month['requests']}/{limits['month'][0]} month_prompt_tokens={month['prompt_tokens']}/{limits['month'][1]}")
 
 
-def known_models(base):
-    """[(provider, model)] that have sums in the state folder (the folder names)."""
+def known_models(root):
+    """[(provider, model)] that have sums in the folder (the folder names)."""
     out = []
-    root = os.path.join(base, ".usage")
     try:
         for p in sorted(os.listdir(root)):
+            if p.startswith(".") or not os.path.isdir(os.path.join(root, p)):
+                continue
             for m in sorted(os.listdir(os.path.join(root, p))):
-                out.append((p, m))
+                if os.path.isdir(os.path.join(root, p, m)):
+                    out.append((p, m))
     except FileNotFoundError:
         return []
     except OSError:
@@ -204,25 +405,36 @@ def known_models(base):
     return out
 
 
-def report(base, routing, segment="acceptance-review"):
-    """Text lines: the use and the limits of every provider except claude, no run. A model that
-    is in the config's `beside` list or has sums is shown; `budget_unknown` where it cannot be read."""
+def report(root, routing, records_base=None, segment="acceptance-review"):
+    """Text lines: the use and the limits of every provider except claude, no run. `budget_unknown` where
+    it cannot be read."""
     import beside_config as bc
-    lines = []
     models = {(p, m) for p, m in bc.beside_entries(routing, segment)}
     try:
-        models |= set(known_models(base))
+        models |= set(known_models(root))
     except Unknown:
         return ["budget_unknown: the usage folder cannot be read"]
+    lines = []
+    for provider in sorted({p for p, _ in models if p != "claude"}):
+        try:
+            pd, pm = read_provider(root, provider)
+            fr, ft = inflight(root, provider)
+            lines.append(f"{provider} (all models): day {pd['requests']} requests {pd['prompt_tokens']} prompt tokens;"
+                         f" month {pm['requests']} requests {pm['prompt_tokens']} prompt tokens; going on now {fr} requests {ft} prompt tokens")
+        except Unknown as e:
+            lines.append(f"{provider} (all models): budget_unknown ({e})")
+        ok, why = provider_check(provider)
+        if not ok:
+            lines.append(f"{provider}: no start ({why})")
     for provider, model in sorted(models):
         if provider == "claude":
             continue
         name = f"{provider}/{model}"
         try:
             limits = parse_spec(bc.budget_spec(routing, segment, provider, model))
-            d, m = read(base, provider, model)
-            fr, ft = inflight(base, provider, model)
-            left = room(base, provider, model, limits)
+            d, m = read(root, provider, model)
+            fr, ft = inflight(root, provider, model)
+            left = room(root, provider, model, limits, records_base=records_base)
         except Unknown as e:
             lines.append(f"{name}: budget_unknown ({e})")
             continue
@@ -234,12 +446,16 @@ def report(base, routing, segment="acceptance-review"):
     return lines or ["no provider is set to run beside the Claude reviewer and nothing has been used"]
 
 
+def new_run_id(pr, head):
+    return f"{pr}-{head[:8]}-{secrets.token_hex(4)}"
+
+
 if __name__ == "__main__":
-    # beside_usage.py show <state-folder> <provider> <model>: the sums of today and this month
-    if len(sys.argv) != 5 or sys.argv[1] != "show":
+    # beside_usage.py show <provider> <model>: the sums of today and this month
+    if len(sys.argv) != 4 or sys.argv[1] != "show":
         sys.exit(2)
     try:
-        d, m = read(sys.argv[2], sys.argv[3], sys.argv[4])
+        d, m = read(usage_root(), sys.argv[2], sys.argv[3])
     except Unknown:
         print("budget_unknown")
         sys.exit(3)

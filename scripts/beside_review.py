@@ -52,6 +52,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import beside_config as bc  # noqa: E402
 import beside_usage as bu  # noqa: E402
 import verdict_contract as vc  # noqa: E402
 
@@ -456,13 +457,7 @@ def orphan_containers(base):
     return [x for x in names if x not in live]
 
 
-def process_start(pid):
-    """Field 22 of /proc/<pid>/stat (start time in ticks), or None."""
-    try:
-        with open(f"/proc/{int(pid)}/stat", "rb") as fh:
-            return fh.read().rsplit(b")", 1)[1].split()[19].decode()
-    except (OSError, IndexError, ValueError):
-        return None
+process_start = bu.process_start
 
 
 def mark_work(work, container=None):
@@ -514,28 +509,6 @@ def strip_work(path):
                 pass
 
 
-def count_dead_run(base, path):
-    """Add the use a dead run's container had written (usage.json, every turn) to the sums, once,
-    as the folder goes. True when the folder may be removed."""
-    try:
-        with open(os.path.join(path, ".run"), encoding="utf-8") as fh:
-            info = json.load(fh)
-    except FileNotFoundError:
-        return True  # it never started a container
-    except (OSError, ValueError):
-        return False
-    if not isinstance(info, dict) or not isinstance(info.get("provider"), str) or not isinstance(info.get("model"), str):
-        return False
-    try:
-        turns, prompt = bu.work_usage(path)
-        if turns or prompt:
-            bu.add(base, info["provider"], info["model"], turns, prompt, 0)
-    except bu.Unknown:
-        strip_work(path)
-        return False
-    return True
-
-
 def sweep_work(base):
     """At each start: remove the work folders (with the key copy) of runs whose
     process is gone, and the containers of this command that no live run owns."""
@@ -545,6 +518,13 @@ def sweep_work(base):
     # between has its folder (with .container written before its start) but is
     # not in the list, so it is never removed; the other order could remove it.
     listed = beside_containers(base, all_states=True)
+    # the use of the runs that were killed goes into the sums first; when it cannot be read, the
+    # folders stay (without the key copy) and the next start says budget_unknown
+    try:
+        bu.settle_dead(bu.usage_root())
+        settled = True
+    except bu.Unknown:
+        settled = False
     try:
         entries = sorted(os.listdir(root))
     except OSError:
@@ -565,9 +545,10 @@ def sweep_work(base):
             continue
         if name:
             remove_container(name)
-        if not count_dead_run(base, path):
-            continue  # its use cannot be added (the sums or its usage.json are bad): the folder stays, the day is unknown
-        shutil.rmtree(path, ignore_errors=True)
+        if settled:
+            shutil.rmtree(path, ignore_errors=True)
+        else:
+            strip_work(path)
     for name in listed or []:
         if name not in live:
             remove_container(name)
@@ -799,7 +780,11 @@ def main(argv):
     if argv[:1] == ["--budget"]:
         # the use and the limits of every provider except claude, no run
         routing = argv[2] if len(argv) == 3 and argv[1] == "--routing" else os.environ.get("CFGMS_BESIDE_ROUTING", "")
-        for text in bu.report(state_dir(), routing):
+        try:
+            lines = bu.report(bu.usage_root(), routing, state_dir())
+        except bu.Unknown:
+            lines = ["budget_unknown"]
+        for text in lines:
             print(text)
         return 0
     ap = argparse.ArgumentParser(prog="beside-review", add_help=True)
@@ -833,8 +818,14 @@ def main(argv):
     usage = None
     ran = None  # the use of this run, read before the work folder is removed
     counted = None  # (day sums, month sums) once the use of this run is added
+    run_id = None
+    # the configured limits, and the lower of them and the limits of a manual start when both exist
+    routing = os.environ.get("CFGMS_BESIDE_ROUTING") or os.path.join(tooling, "..", "model-routing.yaml")
     try:
-        limits = bu.parse_spec(a.limits)
+        uroot = bu.usage_root()
+        limits = bu.parse_spec(bc.budget_spec(routing, a.role, a.provider, a.model))
+        if a.limits is not None:
+            limits = bu.lowest(limits, bu.parse_spec(a.limits))
     except bu.Unknown:
         print(f"BESIDE_REFUSED:{pr}:budget_unknown")
         return 3
@@ -854,28 +845,47 @@ def main(argv):
         # the use of the day and the month: a run does not start when a period is used up, and a
         # sum or a limit that cannot be read is no run either
         try:
-            BUDGET[:] = bu.room(base, a.provider, a.model, limits)
-            day, month = bu.read(base, a.provider, a.model)
+            bu.settle_dead(uroot)
+            BUDGET[:] = bu.room(uroot, a.provider, a.model, limits, records_base=base)
+            day, month = bu.read(uroot, a.provider, a.model)
         except bu.Unknown:
             print(f"BESIDE_REFUSED:{pr}:budget_unknown")
             return 3
         if BUDGET[0] <= 0 or BUDGET[1] <= 0:
             print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
             return 3
+        may, why = bu.provider_check(a.provider)
+        if not may:
+            print(f"BESIDE_REFUSED:{pr}:provider_not_ready:{why}")
+            return 3
         checked = head_is_of_pr(pr, head, api_head)
         private_dir(base)
         private_dir(os.path.join(base, ".work"))
         sweep_work(base)
-        work = os.path.join(base, ".work", f"{pr}-{head[:8]}-{secrets.token_hex(4)}")
+        run_id = bu.new_run_id(pr, head)
+        work = os.path.join(base, ".work", run_id)
         os.makedirs(work, mode=0o700)
         mark_work(work)
-        with open(os.path.join(work, ".run"), "w", encoding="utf-8") as fh:
-            json.dump({"provider": a.provider, "model": a.model, "pr": pr, "head": head}, fh)
         role_prompt = a.role_prompt or default_role_prompt(a.role)
         # 2. collect on the host
         snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work)
         # 3. a slot, 4. the container
         slot = acquire_slot(base, a.provider)
+        # With the slot: the room is worked out again under the lock, and the whole room is reserved in the
+        # run file, so runs that start together (or waited for a slot) cannot spend past a limit.
+        may, why = bu.provider_check(a.provider)
+        if not may:
+            print(f"BESIDE_REFUSED:{pr}:provider_not_ready:{why}")
+            return 3
+        try:
+            BUDGET[:] = bu.reserve(uroot, a.provider, a.model, limits, run_id, work, records_base=base)
+            day, month = bu.read(uroot, a.provider, a.model)
+        except bu.Unknown:
+            print(f"BESIDE_REFUSED:{pr}:budget_unknown")
+            return 3
+        if BUDGET[0] <= 0 or BUDGET[1] <= 0:
+            print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
+            return 3
         timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", str(DEFAULT_TIMEOUT)))
         code = run_container(pr, head, a.role, a.provider, a.model, snap, inp, out, tooling, timeout, work, a.context_tokens)
         # 5. the strict check
@@ -908,11 +918,14 @@ def main(argv):
                     ran = {"turns": t, "tokens_prompt": pt, "tokens_completion": 0} if (t or pt) else None
                 except bu.Unknown:
                     keep = True
-        if ran is not None:
+        if run_id is not None:
             try:
-                counted = bu.add(base, a.provider, a.model, ran["turns"], ran["tokens_prompt"], ran["tokens_completion"])
+                # the use replaces the reservation: added and the run file removed in one step
+                counted = bu.finish(uroot, run_id, a.provider, a.model,
+                                    (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else None)
             except bu.Unknown:
-                counted = None  # the sums cannot be read: the next start refuses with budget_unknown
+                counted = None  # the run file stays: the next start settles it from the kept folder
+                keep = True
         if work and os.path.isdir(work):
             if keep:
                 strip_work(work)
@@ -921,7 +934,7 @@ def main(argv):
     # 6. the record, and the use of the run (already added to the day and the month)
     run_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else (0, 0, 0)
     try:
-        day, month = counted if counted is not None else bu.read(base, a.provider, a.model)
+        day, month = counted if counted is not None else bu.read(uroot, a.provider, a.model)
     except bu.Unknown:
         day = month = {"requests": 0, "prompt_tokens": 0}
         record["budget"] = "budget_unknown"
@@ -931,6 +944,8 @@ def main(argv):
         record["container_tail"] = LAST_TAIL[0]
     path = write_record(base, pr, head, record)
     tail = record["verdict"] + (f":{record['reason']}" if record["verdict"] == vc.NO_VERDICT else "")
+    if record.get("pass_shallow"):
+        tail = "PASS_SHALLOW"  # a pass of a run that did not read enough: never read it as a full PASS
     print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path} " + bu.line(run_use, day, month, limits))
     return 0
 

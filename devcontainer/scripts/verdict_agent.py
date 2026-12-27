@@ -673,17 +673,25 @@ def main():
         if last_prompt > limit * DROP_ABOVE:
             usage["dropped_results"] += drop_old_results(messages, notes, last_prompt, limit)
             last_prompt = 0
+        # The request is counted BEFORE it is sent, with an estimate from its size: a request that
+        # fails, times out or comes back with no token count was still paid for.
+        estimate = max(1, len(json.dumps(messages)) // CHARS_PER_TOKEN)
+        usage["turns"] += 1
+        usage["tokens_prompt"] += estimate
+        write("usage.json", json.dumps(usage))
         try:
             msg, pt, ct, done = ask_provider(provider, model, messages,
                                              TOOL_DEFS if tools_left else None, min(remaining, 300))
         except ProviderError as e:
             print(f"provider error {e}", flush=True)
             return fail(str(e))
-        usage["turns"] += 1
+        if pt <= 0:
+            pt = estimate  # the provider gave no count: the estimate stays
+        else:
+            usage["tokens_prompt"] += pt - estimate  # the real count replaces the estimate
         # progress for the host's record: counters only, never model text
         print(f"turn {usage['turns']} tool_calls {usage['tool_calls']} elapsed {int(budget - (deadline - time.monotonic()))}s", flush=True)
         last_prompt = pt
-        usage["tokens_prompt"] += pt
         usage["tokens_completion"] += ct
         # the counts so far, every turn: a run that is stopped from outside still has its use counted
         note_reads()
