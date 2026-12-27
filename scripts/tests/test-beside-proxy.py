@@ -182,7 +182,8 @@ class ProxyTests(unittest.TestCase):
         s = socket.socket(socket.AF_UNIX)
         s.settimeout(30)
         s.connect(self.sock)
-        t = ctx.wrap_socket(s, server_hostname=bp.UPSTREAM_HOST)
+        # strict: an end without close_notify is an error here on every Python version (newer ones fail on it)
+        t = ctx.wrap_socket(s, server_hostname=bp.UPSTREAM_HOST, suppress_ragged_eofs=False)
         h = {"Host": host, "Authorization": "Bearer dummy-from-the-container", "Content-Type": "application/json"}
         h.update(headers or {})
         if raw_chunked:
@@ -346,6 +347,9 @@ class ProxyTests(unittest.TestCase):
         ctx = ssl.create_default_context(cafile=os.path.join(self.pdir, "ca.pem"))
         with self.assertRaises((ssl.SSLError, OSError)):
             ctx.wrap_socket(y, server_hostname=bp.UPSTREAM_HOST)
+        end = time.monotonic() + 10
+        while time.monotonic() < end and self.stats()["refused_connections"] < 1:
+            time.sleep(0.05)  # the server counts after it has closed
         self.assertEqual(self.stats()["refused_connections"], 1)
         # a slot comes back when a connection ends
         self.socks[0].close()

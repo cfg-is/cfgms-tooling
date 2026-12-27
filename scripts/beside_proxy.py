@@ -410,6 +410,20 @@ HOP = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te"
        "authorization", "content-length", "expect"}
 
 
+def _close_tls(tls):
+    """End the TLS session the clean way: send close_notify, wait a moment for the peer's, then close.
+    A bare close makes newer Python/OpenSSL clients fail with a broken pipe on their last read."""
+    try:
+        tls.settimeout(2)
+        tls.unwrap()
+    except (OSError, ssl.SSLError, ValueError):
+        pass
+    try:
+        tls.close()
+    except OSError:
+        pass
+
+
 def _reply_body(tls, data, status=200):
     head = (f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
             "Connection: close\r\n\r\n")
@@ -546,10 +560,7 @@ def handle(conn, ctx, login_file, stats, counter, renew):
     except (OSError, ssl.SSLError):
         pass
     finally:
-        try:
-            tls.close()
-        except OSError:
-            pass
+        _close_tls(tls)
 
 
 def serve(args):
