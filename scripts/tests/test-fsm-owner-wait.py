@@ -51,7 +51,8 @@ class OwnerWait(unittest.TestCase):
         self.ws.mkdir()
         (self.context / "slices").mkdir(parents=True)
         self.env = dict(os.environ, CFGMS_FSM_CONTEXT=str(self.context),
-                        CFGMS_FSM_WORKSPACE=str(self.ws), CFGMS_OWNER_WAIT_POLL_SECS="0.05")
+                        CFGMS_FSM_WORKSPACE=str(self.ws), CFGMS_OWNER_WAIT_POLL_SECS="0.05",
+                        GIT_CEILING_DIRECTORIES=str(self.tmp))
 
     def start(self, *args):
         p = subprocess.Popen([sys.executable, str(TOOL), *args], env=self.env, text=True,
@@ -155,8 +156,18 @@ class OwnerWait(unittest.TestCase):
         self.assertIsNone(look())
         with open(log, "a", encoding="utf-8") as f:
             f.write("exit=1")
-        self.assertIsNone(look())
-        self.assertIn("exit=1", look())  # it did not change for one look
+        for _ in range(6):
+            self.assertIsNone(look())
+        self.assertIn("exit=1", look())  # it did not change for 6 looks
+
+    def test_the_start_time_of_a_process_is_read_from_the_right_field(self):
+        tool = load()
+        job = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(job.wait)
+        self.addCleanup(job.kill)
+        ticks = int(tool.pid_start(job.pid)) / os.sysconf("SC_CLK_TCK")
+        up = float(Path("/proc/uptime").read_text(encoding="utf-8").split()[0])
+        self.assertLess(abs(up - ticks), 60)
 
     def test_another_process_with_the_same_number_ends_the_wait(self):
         tool = load()
@@ -174,10 +185,13 @@ class OwnerWait(unittest.TestCase):
     def test_a_log_that_is_written_again_with_more_bytes(self):
         log = self.tmp / "t.log"
         log.write_text("old words\n", encoding="utf-8")
-        p = self.start("--file", str(log), "--match", "^exit=0$", "--minutes", LONG)
-        self.still_waits(p)
-        log.write_text("exit=0\n" + "z" * 40 + "\n", encoding="utf-8")
-        self.assertEqual(self.result(p)[0], 0)
+        look = load().file_check(str(log), re.compile("^exit=0$"))
+        self.assertIsNone(look())
+        # in one step, so that no look sees an empty file
+        new = self.tmp / "new"
+        new.write_text("exit=0\n" + "z" * 40 + "\n", encoding="utf-8")
+        new.replace(log)
+        self.assertIn("exit=0", look())
 
     def test_a_git_error_is_not_a_branch_that_is_gone(self):
         self.git("init", "-q", "-b", "work")

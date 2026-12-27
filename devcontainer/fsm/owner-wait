@@ -13,7 +13,8 @@ It returns at the first of the things you name, and prints which one:
              not where it was when the command started.
   --file     a line of the file matches --match. The file may come later or
              be written again. A line that is there at the start counts. A last
-             line without a line end counts when it did not change for one look.
+             line without a line end counts when it did not change for 6 looks
+             (30 seconds).
   --pid      the process is gone. Name the process of a background command
              together with its log, so that a crash ends the wait too.
   --minutes  the longest wait: at most 50, default 45. Your prompt cache lives
@@ -46,6 +47,11 @@ POLL_SECS = float(os.environ.get("CFGMS_OWNER_WAIT_POLL_SECS") or 5)
 READ_CHUNK = 8 * 1024 * 1024
 #: The bytes before the read position that show whether a log was written again.
 MARK = 256
+#: A program that buffers its output can stop in the middle of a line. So a line
+#: without a line end counts only after this many looks with no change.
+QUIET_LOOKS = 6
+#: The most that is kept of a line without a line end.
+REST_CAP = 1024 * 1024
 
 
 def fail(text):
@@ -100,34 +106,34 @@ def branch_check(arg):
 
 
 def file_check(path, pattern):
-    pos, mark, rest, last_rest = 0, b"", b"", None
+    pos, mark, rest, quiet = 0, b"", b"", 0
 
     def match(line):
         text = line.decode("utf-8", "replace")
         return f"{path}: {text[:300]}" if pattern.search(text) else None
 
     def check():
-        nonlocal pos, mark, rest, last_rest
+        nonlocal pos, mark, rest, quiet
         try:
             with open(path, "rb") as f:
                 f.seek(pos - len(mark))
                 if f.read(len(mark)) != mark:  # written again from the start
-                    pos, mark, rest, last_rest = 0, b"", b"", None
+                    pos, mark, rest, quiet = 0, b"", b"", 0
                     f.seek(0)
+                quiet += 1
                 while data := f.read(READ_CHUNK):
+                    quiet = 0
                     pos += len(data)
                     mark = (mark + data)[-MARK:]
                     *whole, rest = (rest + data).split(b"\n")
                     for line in whole:
                         if hit := match(line):
                             return hit
+                    rest = rest[-REST_CAP:]
         except OSError:
             return None
         # The last line may still grow: exit=1 can become exit=127.
-        if rest and rest == last_rest:
-            return match(rest)
-        last_rest = rest
-        return None
+        return match(rest) if rest and quiet >= QUIET_LOOKS else None
     return check
 
 
