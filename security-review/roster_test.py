@@ -216,7 +216,9 @@ def test_a_model_off_the_list_is_refused() -> None:
     for bad in ("ollama:glm-5.3:cloud", "opencode_agent:glm-5.3:cloud", "ollama:model-y:cloud",
                 "ollama:glm-5.3-flash", "opencode:qwen3-coder", "opencode:glm-4.6",
                 "ollama:GLM-5.3-flash:cloud", "ollama:glm-5.3-flash:cloud,ollama:glm-5.3:cloud",
-                "opencode_agent:glm-5.3-flash:cloud2", "claude:sonnet-5,ollama:other:cloud"):
+                "opencode_agent:glm-5.3-flash:cloud2", "claude:sonnet-5,ollama:other:cloud",
+                "Ollama:glm-5.3:cloud", "Ollama:glm-5.3-flash:cloud", "OLLAMA:glm-5.3-flash:cloud",
+                "Opencode_Agent:glm-5.3-flash:cloud", "agy:gemini-x", "unknown:model-a"):
         try:
             roster.parse_roster(bad)
             check(False, f"refuses {bad!r}", "did not raise")
@@ -224,7 +226,7 @@ def test_a_model_off_the_list_is_refused() -> None:
             check("MODEL_NOT_APPROVED" in str(exc) and "project owner" in str(exc), f"refuses {bad!r} with the list line", str(exc))
     for ok in ("ollama:glm-5.3-flash:cloud", "ollama:deepseek-v4.1-flash:cloud",
                "opencode_agent:glm-5.3-flash:cloud", "opencode_agent:deepseek-v4.1-flash:cloud",
-               "claude:sonnet-5,codex:gpt-terra,agy:gemini-x"):
+               "claude:sonnet-5,codex:gpt-terra"):
         check(len(roster.parse_roster(ok)) >= 1, f"starts {ok!r}")
 
 

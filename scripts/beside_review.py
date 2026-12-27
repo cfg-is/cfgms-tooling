@@ -619,6 +619,7 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
            "-v", f"{dev}/scripts/verdict-entrypoint.sh:/usr/local/bin/verdict-entrypoint.sh:ro",
            "-v", f"{dev}/scripts/verdict_agent.py:/opt/verdict/verdict_agent.py:ro",
            "-v", f"{HERE}/verdict_contract.py:/opt/verdict/verdict_contract.py:ro",
+           "-v", f"{tooling}/security-review/approved_models.py:/opt/verdict/approved_models.py:ro",
            "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
     cmd += prov_args
     cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",

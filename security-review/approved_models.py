@@ -13,8 +13,9 @@ There is no environment variable and no config key that widens the list.
 Only the project owner widens it, by a change of this file.
 
 The `opencode` harness (OpenCode Zen) has an empty list: no OpenCode Zen
-model is approved at present. The `claude`, `codex` and `agy` harnesses are
-not metered by this list and are not checked here.
+model is approved at present. The `claude` and `codex` harnesses are named
+as not metered by this list (`agy` too, for `beside-review` only). Every other
+harness name is refused, by exact match: the list fails closed.
 
 Command line (used by agent-dispatch.sh):
     approved_models.py check <harness> <model>   exit 0 when allowed or unlisted,
@@ -38,14 +39,30 @@ APPROVED_MODELS = {
 }
 
 
+# Harnesses named as not metered by this list. A name that is neither here nor
+# in APPROVED_MODELS is refused.
+UNGOVERNED_HARNESSES = ("claude", "codex")
+BESIDE_UNGOVERNED = ("agy",)
+
+
 class ModelNotApproved(ValueError):
     """The model is not on the list for its harness."""
 
 
-def refusal(harness: str, model: str) -> "str | None":
-    """None when the pair may start. Otherwise one clear refusal line."""
-    if harness not in APPROVED_MODELS:
+def refusal(harness: str, model: str, ungoverned: "tuple[str, ...]" = UNGOVERNED_HARNESSES) -> "str | None":
+    """None when the pair may start. Otherwise one clear refusal line.
+
+    `ungoverned` names the harnesses that this list does not meter. A harness
+    that is neither in `ungoverned` nor in APPROVED_MODELS is refused."""
+    if harness in ungoverned and harness not in APPROVED_MODELS:
         return None
+    if harness not in APPROVED_MODELS:
+        return (
+            f"MODEL_NOT_APPROVED: harness {harness!r} is not known to the model list "
+            f"(known: {', '.join(sorted(APPROVED_MODELS))}; not metered: {', '.join(ungoverned)}). "
+            "Only the project owner widens this list, by a change of "
+            "security-review/approved_models.py. No setting or environment variable overrides it."
+        )
     allowed = APPROVED_MODELS[harness]
     if model in allowed:
         return None

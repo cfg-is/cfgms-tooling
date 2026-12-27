@@ -1539,6 +1539,28 @@ for adv_model in "glm-5.3:cloud" "glm-5.3-flash" "glm-5.3-flash:cloud2" "GLM-5.3
   check_eq "adversarial-review model ${adv_model}: no container was started" "$(grep -c . "${SUB_ADVREFUSED}/docker_calls.log" || true)" "0"
 done
 
+echo ""
+echo "== REQUIRED TEST — adversarial-review refuses a failed or empty read of the"
+echo "   harness from adversarial.py (a failed process substitution gave an empty"
+echo "   harness that passed the model list) =="
+ADV_TREE="${SANDBOX}/adv-tree"
+ADV_COPY="${ADV_TREE}/security-review"
+mkdir -p "$ADV_COPY" "${ADV_TREE}/scripts"
+cp -R "${SECURITY_REVIEW_DIR}/." "$ADV_COPY/"
+cp -R "${SECURITY_REVIEW_DIR}/../scripts/lib" "${ADV_TREE}/scripts/lib"
+SUB_ADVEMPTY="${SANDBOX}/case-adversarial-empty"
+setup_sub_sandbox "$SUB_ADVEMPTY"
+for adv_case in 'sys.exit(3)|adversarial.py harness failed' 'print("")|gave an empty harness or model' 'print("\t")|gave an empty harness or model'; do
+  adv_stub="${adv_case%%|*}"; adv_want="${adv_case#*|}"
+  printf 'import sys\n%s\n' "$adv_stub" > "${ADV_COPY}/adversarial.py"
+  advempty_rc=0
+  advempty_out=$(CFGMS_TEST_REPO_ROOT="$HARNESS_FIXTURE_REPO" HOME="${SUB_ADVEMPTY}/HOME" \
+    CFGMS_AGENT_LEDGER_DIR="${SUB_ADVEMPTY}/ledger" CFGMS_SECURITY_REVIEW_BASE="${SUB_ADVEMPTY}/base" \
+    bash "${ADV_COPY}/security-review.sh" adversarial-review 1 2>&1) || advempty_rc=$?
+  check_eq "adversarial.py harness stub ${adv_stub}: exits non-zero" "$((advempty_rc != 0))" "1"
+  check_contains "adversarial.py harness stub ${adv_stub}: says it refuses, and why" "$advempty_out" "${adv_want}"
+done
+
 # ----------------------------------------------------------------------------
 # REQUIRED TEST (Issue #3976) -- the fourth harness lane, `ollama`. Unlike
 # `claude`/`codex`/`opencode`, `ollama run <model>` has no tool loop and no

@@ -70,6 +70,14 @@ def ask_provider(provider, model, messages, tools, timeout):
     tools. Raises ProviderError(token)."""
     if provider != "ollama":
         raise ProviderError("provider_unsupported")
+    # The model list (security-review/approved_models.py) is mounted beside this
+    # file by beside_review.py. When it cannot be loaded, refuse.
+    try:
+        import approved_models
+    except ImportError:
+        raise ProviderError("model_list_missing")
+    if approved_models.refusal(provider, model, approved_models.BESIDE_UNGOVERNED) is not None:
+        raise ProviderError("model_not_approved")
     body = {"model": model, "messages": messages, "stream": False}
     if tools:
         body["tools"] = tools

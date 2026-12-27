@@ -81,7 +81,7 @@ def provider_ok(path, segment):
 
 def refusal(provider, model):
     """The refusal line when the model is not on the one list, else None."""
-    return approved_models.refusal(provider, model)
+    return approved_models.refusal(provider, model, approved_models.BESIDE_UNGOVERNED)
 
 
 def beside_entries(path, segment):

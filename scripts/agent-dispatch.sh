@@ -6625,6 +6625,12 @@ PROMPT_EOF
             -v "${inv_ollama_key_dir}/id_ed25519.pub:/home/agent/.ollama/id_ed25519.pub:ro"
           )
           ;;
+        *)
+          # Fail closed: only the harnesses above are known (the model list in
+          # security-review/approved_models.py refuses the rest before this).
+          echo "INVESTIGATOR_REFUSED:model_not_approved:MODEL_NOT_APPROVED: harness is not known to the model list. Only the project owner widens it, by a change of security-review/approved_models.py"
+          exit 2
+          ;;
       esac
       # Reasoning effort for the codex PLANNER, when set, must be one of the
       # values codex accepts. Finder lanes are deliberately not covered yet:

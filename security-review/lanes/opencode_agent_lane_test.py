@@ -249,6 +249,30 @@ def test_lane_spec_names_the_harness() -> None:
     check(lane.LANE_SPEC.harness == "opencode_agent", "spec: harness id is opencode_agent")
 
 
+def test_call_opencode_agent_refuses_a_model_off_the_list_itself() -> None:
+    import approved_models
+    made: list = []
+
+    def make_runner(work_dir):
+        made.append(work_dir)
+        raise RuntimeError("runner reached")
+
+    with tempfile.TemporaryDirectory() as tmp:
+        for model in ("glm-5.3:cloud", "glm-5.3-flash", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                      "glm-5.3-flash:cloud,glm-5.3:cloud", "model-y:cloud"):
+            try:
+                lane.call_opencode_agent(model, "prompt", os.path.join(tmp, "raw.txt"), make_runner=make_runner)
+            except approved_models.ModelNotApproved as exc:
+                check("MODEL_NOT_APPROVED" in str(exc), f"call_opencode_agent: {model!r} is refused")
+            else:
+                check(False, f"call_opencode_agent: {model!r} is refused", "no error")
+        check(made == [], "call_opencode_agent: no runner was made for a refused model")
+        try:
+            lane.call_opencode_agent("deepseek-v4.1-flash:cloud", "prompt", os.path.join(tmp, "raw.txt"), make_runner=make_runner)
+        except RuntimeError:
+            check(len(made) == 1, "call_opencode_agent: an allowed model reaches the runner")
+
+
 def test_main_refuses_a_model_off_the_list_before_any_run() -> None:
     ran: list = []
     saved_run, saved_env = lane.run_lane, os.environ.get("CFGMS_SECURITY_REVIEW_MODEL")

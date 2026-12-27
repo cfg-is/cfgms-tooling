@@ -195,7 +195,11 @@ def call_opencode_agent(model: str, prompt: str, raw_path: str, *, repo_root: "s
     Investigate with tools; if no answer, continue the same session with tools
     denied and demand one. `exit_code` is 0 only when an answer was extracted
     and written: a turn that exits 0 having printed nothing is a failure here,
-    as everywhere else in this harness."""
+    as everywhere else in this harness.
+
+    The model list (approved_models.py) is asked first, here, so that no
+    caller can forget it."""
+    approved_models.require("opencode_agent", model)
     repo_root = repo_root or os.environ.get("CFGMS_SECURITY_REVIEW_REPO_ROOT", DEFAULT_REPO_ROOT)
     if make_runner is None:
         def make_runner(work_dir):

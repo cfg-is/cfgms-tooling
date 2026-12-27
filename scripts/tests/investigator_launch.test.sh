@@ -563,29 +563,41 @@ check_contains "--mode claude-sonnet5 sets CFGMS_SECURITY_REVIEW_LANE_ID=claude-
 check_not_contains "harness-mode launch has no GH_TOKEN" "$harness_run_call" "GH_TOKEN"
 
 : > "$DOCKER_CALL_LOG"
+set +e
 unwired_out=$(PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
   CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
   HOME="${SANDBOX}/HOME" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode stub-lane \
     --harness stub --model stubmodel --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
-check_contains "an unwired --harness still dispatches (env vars set, no error)" "$unwired_out" "LAUNCHED_INVESTIGATOR:stub-lane:fake-container-id"
-unwired_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
-check_contains "an unwired --harness still sets CFGMS_SECURITY_REVIEW_HARNESS" "$unwired_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=stub"
-check_not_contains "an unwired --harness gets no claude credential mount" "$unwired_run_call" ".claude/.credentials.json"
-check_not_contains "verifier knobs are not forwarded when unset" "$unwired_run_call" "CFGMS_AGENTIC_VERIFIER_"
+unwired_rc=$?
+set -e
+check_eq "an unknown --harness is refused with exit 2 (the list fails closed)" "$unwired_rc" "2"
+check_contains "an unknown --harness is refused by the model list" "$unwired_out" "INVESTIGATOR_REFUSED:model_not_approved"
+unwired_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" || true)"
+check_eq "an unknown --harness starts no container" "$unwired_run_call" ""
+: > "$DOCKER_CALL_LOG"
+knobless_out=$(PATH="${FAKEBIN}:${PATH}" \
+  CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
+  CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" \
+  CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
+  HOME="${SANDBOX}/HOME" \
+  bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode stub-lane \
+    --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
+knobless_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
+check_not_contains "verifier knobs are not forwarded when unset" "$knobless_run_call" "CFGMS_AGENTIC_VERIFIER_"
 
 echo ""
 echo "== the agentic verifier's knobs reach the container when set, and a bad"
 echo "   worker count is refused before any container starts =="
 : > "$DOCKER_CALL_LOG"
-knob_out=$(PATH="${FAKEBIN}:${PATH}" \
+knob_out=$(CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
   CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
   HOME="${SANDBOX}/HOME" \
   CFGMS_AGENTIC_VERIFIER_WORKERS=2 CFGMS_AGENTIC_VERIFIER_ALL=1 CFGMS_SECURITY_REVIEW_LANE_WORKERS=5 \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode stub-lane \
-    --harness stub --model stubmodel --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
+    --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 check_contains "a lane launch with verifier knobs set still dispatches" "$knob_out" "LAUNCHED_INVESTIGATOR:stub-lane:fake-container-id"
 knob_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
 check_contains "CFGMS_AGENTIC_VERIFIER_WORKERS is forwarded" "$knob_run_call" "CFGMS_AGENTIC_VERIFIER_WORKERS=2"
@@ -594,13 +606,13 @@ check_contains "CFGMS_SECURITY_REVIEW_LANE_WORKERS is forwarded" "$knob_run_call
 
 : > "$DOCKER_CALL_LOG"
 set +e
-bad_workers_out=$(PATH="${FAKEBIN}:${PATH}" \
+bad_workers_out=$(CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
   CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
   HOME="${SANDBOX}/HOME" \
   CFGMS_AGENTIC_VERIFIER_WORKERS=eight \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode stub-lane \
-    --harness stub --model stubmodel --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
+    --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 bad_workers_rc=$?
 set -e
 check_contains "a non-integer worker count is reported" "$bad_workers_out" "is not a positive integer"
@@ -609,13 +621,13 @@ check_not_contains "a non-integer worker count never reaches docker run" "$(cat 
 
 : > "$DOCKER_CALL_LOG"
 set +e
-bad_lane_workers_out=$(PATH="${FAKEBIN}:${PATH}" \
+bad_lane_workers_out=$(CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
   CFGMS_AGENT_LEDGER_DIR="${SANDBOX}/ledger" \
   HOME="${SANDBOX}/HOME" \
   CFGMS_SECURITY_REVIEW_LANE_WORKERS=0 \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode stub-lane \
-    --harness stub --model stubmodel --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
+    --harness claude --model sonnet-5 --lane-entrypoint "$LANE_ENTRYPOINT_STAND_IN" 2>&1)
 bad_lane_workers_rc=$?
 set -e
 check_contains "a non-positive lane worker count is reported" "$bad_lane_workers_out" "CFGMS_SECURITY_REVIEW_LANE_WORKERS='0' is not a positive integer"
@@ -652,6 +664,7 @@ check_contains "plan --harness claude still mounts plan/ as /workspace-out:rw" "
 check_contains "plan --harness claude still mounts the agent profile (Issue #4003, harness-independent)" "$plan_harness_run_call" "${AGENT_PROFILE}:/home/agent/.claude/agents/investigator.md:ro"
 
 : > "$DOCKER_CALL_LOG"
+set +e
 plan_foreign_out=$(PATH="${FAKEBIN}:${PATH}" \
   CFGMS_TEST_REPO_ROOT="$REPO_ROOT" \
   CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" \
@@ -659,12 +672,11 @@ plan_foreign_out=$(PATH="${FAKEBIN}:${PATH}" \
   HOME="${SANDBOX}/HOME" \
   bash "$DISPATCH" launch-investigator --sweep-dir "$SWEEP_DIR" --snapshot-dir "$SNAPSHOT_DIR" --bundle-dir "$BUNDLE_DIR" --mode plan \
     --harness stub --model stubmodel 2>&1)
-check_contains "plan mode with a non-claude --harness launches" "$plan_foreign_out" "LAUNCHED_INVESTIGATOR:plan:fake-container-id"
-plan_foreign_run_call="$(grep "$RUN_D" "$DOCKER_CALL_LOG" | tail -1)"
-check_cred_mount_count "plan --harness stub renders NO credential mount" "$plan_foreign_run_call" 0
-check_not_contains "plan --harness stub never sees the host Claude credential" "$plan_foreign_run_call" ".claude/.credentials.json"
-check_contains "plan --harness stub still sets CFGMS_SECURITY_REVIEW_HARNESS" "$plan_foreign_run_call" "CFGMS_SECURITY_REVIEW_HARNESS=stub"
-check_contains "plan --harness stub still mounts the agent profile (Issue #4003, harness-independent)" "$plan_foreign_run_call" "${AGENT_PROFILE}:/home/agent/.claude/agents/investigator.md:ro"
+plan_foreign_rc=$?
+set -e
+check_eq "plan mode with an unknown --harness is refused with exit 2" "$plan_foreign_rc" "2"
+check_contains "plan mode with an unknown --harness is refused by the model list" "$plan_foreign_out" "INVESTIGATOR_REFUSED:model_not_approved"
+check_not_contains "plan mode with an unknown --harness starts no container" "$(cat "$DOCKER_CALL_LOG" 2>/dev/null || true)" "$RUN_DETACHED"
 
 echo ""
 echo "== REQUIRED TEST — --harness codex mounts ~/.codex/auth.json read-only, sets"
@@ -835,7 +847,7 @@ echo "   the ollama, opencode_agent and opencode harnesses; the list matches the
 echo "   whole name, so near misses are refused too =="
 for refused_pair in "ollama glm-5.3:cloud" "ollama glm-5.3-flash" "ollama GLM-5.3-FLASH:cloud" \
     "opencode_agent glm-5.3-flash:cloud2" "opencode_agent deepseek-v4.1-flash:cloud-x" \
-    "ollama GLM-5.3-flash:cloud" "ollama glm-5.3-flash:cloud,glm-5.3:cloud" "opencode_agent glm-5.3-flash:cloud,glm-5.3:cloud" "opencode_agent model-y:cloud" "opencode qwen3-coder" "opencode glm-5.3-flash:cloud"; do
+    "Ollama glm-5.3-flash:cloud" "OLLAMA glm-5.3-flash:cloud" "Opencode_Agent glm-5.3-flash:cloud" "agy glm-5.3-flash:cloud" "unknown-harness x" "ollama GLM-5.3-flash:cloud" "ollama glm-5.3-flash:cloud,glm-5.3:cloud" "opencode_agent glm-5.3-flash:cloud,glm-5.3:cloud" "opencode_agent model-y:cloud" "opencode qwen3-coder" "opencode glm-5.3-flash:cloud"; do
   read -r refused_harness refused_model <<< "$refused_pair"
   : > "$DOCKER_CALL_LOG"
   set +e
@@ -1465,7 +1477,7 @@ mkdir -p "$HID_BUNDLE_DIR"
 run_hid_launch() {
   local mode="$1" lane_entrypoint="$2"
   local extra=()
-  [[ -n "$lane_entrypoint" ]] && extra=(--lane-entrypoint "$lane_entrypoint" --harness stub --model stubmodel)
+  [[ -n "$lane_entrypoint" ]] && extra=(--lane-entrypoint "$lane_entrypoint" --harness claude --model sonnet-5)
   : > "$DOCKER_CALL_LOG"
   PATH="${FAKEBIN}:${PATH}" \
     CFGMS_TEST_REPO_ROOT="$HARNESS_ID_REPO" \

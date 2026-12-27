@@ -39,6 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLING = os.path.realpath(os.path.join(HERE, "..", ".."))
 SCRIPTS = os.path.join(TOOLING, "scripts")
 sys.path.insert(0, SCRIPTS)
+sys.path.insert(0, os.path.join(TOOLING, "security-review"))  # approved_models, as mounted beside verdict_agent.py in the container
 
 
 def load(name, path):
@@ -861,6 +862,8 @@ class Host(unittest.TestCase):
                     time.sleep(0.1)
                 run = [c for c in self.podman_calls() if c[:1] == ["run"]]
                 self.assertTrue(run, "the container was not started")
+                self.assertTrue(any(a.endswith("security-review/approved_models.py:/opt/verdict/approved_models.py:ro") for a in run[0]),
+                                "the model list is mounted beside verdict_agent.py")
                 key_copies = [os.path.join(dp, f) for dp, _, fns in os.walk(os.path.join(self.state, ".work")) for f in fns if f == "id_ed25519"]
                 self.assertTrue(key_copies, "the key copy should exist while the container runs")
                 proc.send_signal(sig)
@@ -1203,6 +1206,30 @@ class Host(unittest.TestCase):
         p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "12", "--role", "acceptance-review",
                             "--provider", "claude", "--model", "m"], env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
+
+    def test_the_verdict_agent_asks_the_list_before_any_request(self):
+        # verdict_agent.py is the in-container seam: CFGMS_VERDICT_MODEL comes from
+        # the environment, so the list is asked again there.
+        for model in ("glm-5.3:cloud", "glm-5.3-flash", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                      "glm-5.3-flash:cloud,glm-5.3:cloud", "m:cloud"):
+            FakeOllama.script, FakeOllama.seen = [], []
+            with self.assertRaises(va.ProviderError) as cm:
+                va.ask_provider("ollama", model, [{"role": "user", "content": "x"}], None, 5)
+            self.assertEqual(str(cm.exception), "model_not_approved", model)
+            self.assertEqual(FakeOllama.seen, [], "no request went out")
+
+    def test_the_verdict_agent_refuses_when_the_list_cannot_be_loaded(self):
+        saved = sys.modules.get("approved_models")
+        sys.modules["approved_models"] = None  # an import of it now raises ImportError
+        try:
+            with self.assertRaises(va.ProviderError) as cm:
+                va.ask_provider("ollama", "glm-5.3-flash:cloud", [], None, 5)
+            self.assertEqual(str(cm.exception), "model_list_missing")
+        finally:
+            if saved is None:
+                del sys.modules["approved_models"]
+            else:
+                sys.modules["approved_models"] = saved
 
     def test_a_model_off_the_list_is_refused_before_anything_starts(self):
         # The one list is security-review/approved_models.py. The refusal comes

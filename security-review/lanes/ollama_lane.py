@@ -688,6 +688,7 @@ def call_ollama_harness(
     `classify()` is forced non-zero whenever extraction fails, whatever the
     real subprocess exit code was.
     """
+    approved_models.require("ollama", model)
     lane_dir = os.path.dirname(output_path)
     diag_base = harness_runner.diagnostic_base(output_path)
     http_status = None
