@@ -29,6 +29,9 @@ import json
 import os
 import sys
 
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+import approved_models  # noqa: E402
+
 # A finding at or above this severity holds the PR for the founder under the
 # `medium` block-at setting.
 HOLD_SEVERITIES = {"medium", "high", "critical"}
@@ -67,7 +70,7 @@ PLANNER = "adversarial-review"
 # and resolves the lane entrypoint the same way it does for roster lanes, so
 # the CLI carries no harness-specific code.
 HARNESS = "opencode_agent"
-DEFAULT_MODEL = "glm-5.3:cloud"
+DEFAULT_MODEL = "deepseek-v4.1-flash:cloud"
 
 
 def lookup(base_dir: str, item_id: str) -> "dict | None":
@@ -472,6 +475,10 @@ def main(argv: list) -> int:
     args = parser.parse_args(argv)
 
     if args.cmd == "harness":
+        refused = approved_models.refusal(HARNESS, DEFAULT_MODEL)
+        if refused is not None:
+            print(refused, file=sys.stderr)
+            return 2
         print(f"{HARNESS}\t{DEFAULT_MODEL}")
         return 0
 

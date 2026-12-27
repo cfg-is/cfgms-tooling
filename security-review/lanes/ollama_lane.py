@@ -161,6 +161,7 @@ def _bootstrap_harness_imports() -> None:
 
 
 _bootstrap_harness_imports()
+import approved_models  # noqa: E402
 import atomic_write  # noqa: E402
 import harness_runner  # noqa: E402
 import resume  # noqa: E402
@@ -687,6 +688,7 @@ def call_ollama_harness(
     `classify()` is forced non-zero whenever extraction fails, whatever the
     real subprocess exit code was.
     """
+    approved_models.require("ollama", model)
     lane_dir = os.path.dirname(output_path)
     diag_base = harness_runner.diagnostic_base(output_path)
     http_status = None
@@ -1081,6 +1083,10 @@ def main(argv: "list | None" = None) -> int:
     out_dir = os.environ.get("CFGMS_SECURITY_REVIEW_OUT_DIR", DEFAULT_OUT_DIR)
     repo_root = os.environ.get("CFGMS_SECURITY_REVIEW_REPO_ROOT", DEFAULT_REPO_ROOT)
     model = os.environ.get("CFGMS_SECURITY_REVIEW_MODEL", DEFAULT_MODEL)
+    refused = approved_models.refusal("ollama", model)
+    if refused is not None:
+        print(refused, file=sys.stderr)
+        return 2
 
     run_lane(plan_dir, out_dir, repo_root, lane_id, model)
     return 0

@@ -52,6 +52,7 @@ import time
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
+import beside_config  # noqa: E402
 import verdict_contract as vc  # noqa: E402
 
 REPO = "cfg-is/cfgms"
@@ -618,6 +619,7 @@ def run_container(pr, head, role, provider, model, snap, inp, out, tooling, time
            "-v", f"{dev}/scripts/verdict-entrypoint.sh:/usr/local/bin/verdict-entrypoint.sh:ro",
            "-v", f"{dev}/scripts/verdict_agent.py:/opt/verdict/verdict_agent.py:ro",
            "-v", f"{HERE}/verdict_contract.py:/opt/verdict/verdict_contract.py:ro",
+           "-v", f"{tooling}/security-review/approved_models.py:/opt/verdict/approved_models.py:ro",
            "-v", f"{dev}/dnsmasq-allowlist-model-only.conf:/etc/cfgms-egress/verdict-base.conf:ro"]
     cmd += prov_args
     cmd += ["-e", f"CFGMS_VERDICT_PROVIDER={provider}", "-e", f"CFGMS_VERDICT_MODEL={model}",
@@ -754,6 +756,10 @@ def main(argv):
     try:
         a = ap.parse_args(argv)
     except SystemExit:
+        return 2
+    refused = beside_config.refusal(a.provider, a.model)
+    if refused is not None:
+        print(refused, file=sys.stderr)
         return 2
     if not PR_RE.fullmatch(a.pr or "") or not MODEL_RE.fullmatch(a.model):
         print("usage: beside-review <PR> --role acceptance-review --provider ollama --model <model> [--head <sha>]", file=sys.stderr)

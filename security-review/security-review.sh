@@ -1324,9 +1324,22 @@ cmd_adversarial_review() {
   local runs="${CFGMS_SECURITY_REVIEW_ADVERSARIAL_RUNS:-3}"
   # adversarial.py names the harness and default model, so this CLI stays
   # harness-agnostic; the entrypoint resolves like dispatch_roster_lanes'.
-  local adv_harness default_model model
-  IFS=$'\t' read -r adv_harness default_model < <(python3 "${SECURITY_REVIEW_DIR}/adversarial.py" harness)
+  local adv_harness default_model model adv_refusal
+  # Not a process substitution: its failure would give an empty harness. An
+  # empty or failed value is refused.
+  local adv_pair
+  adv_pair="$(python3 "${SECURITY_REVIEW_DIR}/adversarial.py" harness)" \
+    || { echo "ERROR: adversarial.py harness failed; refusing to review" >&2; exit 1; }
+  IFS=$'\t' read -r adv_harness default_model <<< "$adv_pair"
+  [[ -n "$adv_harness" && -n "$default_model" ]] \
+    || { echo "ERROR: adversarial.py harness gave an empty harness or model; refusing to review" >&2; exit 1; }
   model="${CFGMS_SECURITY_REVIEW_ADVERSARIAL_MODEL:-$default_model}"
+  # The model list is one file (approved_models.py); a model that is not on it
+  # is refused here, before any step of the review runs.
+  if ! adv_refusal="$(python3 "${SECURITY_REVIEW_DIR}/approved_models.py" check "$adv_harness" "$model")"; then
+    echo "ERROR: ${adv_refusal}" >&2
+    exit 1
+  fi
   local adv_entrypoint="${CFGMS_SECURITY_REVIEW_LANE_ENTRYPOINT_DIR:-$SECURITY_REVIEW_DIR/lanes}/${adv_harness}_lane.py"
   [[ "$runs" =~ ^[1-9][0-9]*$ ]] || { echo "ERROR: CFGMS_SECURITY_REVIEW_ADVERSARIAL_RUNS must be a positive integer" >&2; exit 1; }
   local reruns="${CFGMS_SECURITY_REVIEW_ADVERSARIAL_RERUNS:-1}"

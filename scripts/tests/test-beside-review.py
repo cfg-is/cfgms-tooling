@@ -39,6 +39,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 TOOLING = os.path.realpath(os.path.join(HERE, "..", ".."))
 SCRIPTS = os.path.join(TOOLING, "scripts")
 sys.path.insert(0, SCRIPTS)
+sys.path.insert(0, os.path.join(TOOLING, "security-review"))  # approved_models, as mounted beside verdict_agent.py in the container
 
 
 def load(name, path):
@@ -223,15 +224,20 @@ class Config(unittest.TestCase):
 
     def test_beside_entries(self):
         self.put("  acceptance-review: { model: sonnet, provider: claude, beside: \"ollama/deepseek-v4.1-flash:cloud agy/x ollama/glm-5.3-flash:cloud\" }\n"
-                 "  security-engineer: { model: opus, beside: \"ollama/other:cloud\" }\n")
+                 "  security-engineer: { model: opus, beside: \"ollama/deepseek-v4.1-flash:cloud\" }\n")
         rc, out = self.cli("beside")
         self.assertEqual(rc, 0)
         # agy is not run yet: skipped, not an error
         self.assertEqual(out.split(), ["ollama/deepseek-v4.1-flash:cloud", "ollama/glm-5.3-flash:cloud"])
-        self.assertEqual(self.cli("beside", "security-engineer")[1].split(), ["ollama/other:cloud"])
+        self.assertEqual(self.cli("beside", "security-engineer")[1].split(), ["ollama/deepseek-v4.1-flash:cloud"])
+
+    def test_beside_config_drops_a_model_off_the_list(self):
+        self.put("  acceptance-review: { model: sonnet, beside: \"ollama/glm-5.3:cloud ollama/GLM-5.3-flash:cloud ollama/glm-5.3-flash ollama/glm-5.3-flash:cloud\" }\n")
+        rc, out = self.cli("beside")
+        self.assertEqual((rc, out.split()), (0, ["ollama/glm-5.3-flash:cloud"]))
 
     def test_the_claude_resolver_ignores_the_new_keys(self):
-        self.put("  acceptance-review: { model: sonnet, provider: claude, beside: \"ollama/m:cloud\" }\n")
+        self.put("  acceptance-review: { model: sonnet, provider: claude, beside: \"ollama/glm-5.3-flash:cloud\" }\n")
         p = subprocess.run(["bash", "-c", 'source "$1"; CFGMS_MODEL_ROUTING_FILE="$2" ac_resolve_agent_model acceptance-review',
                             "_", os.path.join(TOOLING, "devcontainer", "agent-context.sh"), self.path],
                            capture_output=True, text=True)
@@ -353,7 +359,7 @@ class Loop(unittest.TestCase):
         self._saved = (va.SNAPSHOT, va.INPUT, va.OUT, va.OLLAMA_URL, dict(os.environ))
         va.SNAPSHOT, va.INPUT, va.OUT = self.snap, self.inp, self.out
         va.OLLAMA_URL = f"http://127.0.0.1:{self.srv.server_address[1]}"
-        os.environ.update({"CFGMS_VERDICT_PROVIDER": "ollama", "CFGMS_VERDICT_MODEL": "m:cloud",
+        os.environ.update({"CFGMS_VERDICT_PROVIDER": "ollama", "CFGMS_VERDICT_MODEL": "glm-5.3-flash:cloud",
                            "CFGMS_VERDICT_ROLE": "acceptance-review", "CFGMS_VERDICT_HEAD": HEAD,
                            "CFGMS_VERDICT_TIMEOUT_SECONDS": "60"})
 
@@ -501,7 +507,7 @@ class Loop(unittest.TestCase):
             self.assertEqual(va.main(), 0)
         finally:
             va.ask_provider = va_orig
-        self.assertEqual(calls, [("agy", "m:cloud")])
+        self.assertEqual(calls, [("agy", "glm-5.3-flash:cloud")])
         self.assertEqual(json.load(open(os.path.join(self.out, "answer.json")))["verdict"], "PASS")
         with self.assertRaises(va.ProviderError):
             va.ask_provider("agy", "m", [], None, 5)
@@ -842,7 +848,7 @@ class Host(unittest.TestCase):
         import signal
         self.scenario("hang")
         argv = [sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "123", "--role", "acceptance-review",
-                "--provider", "ollama", "--model", "m:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")]
+                "--provider", "ollama", "--model", "glm-5.3-flash:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")]
         for sig in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
             for f in ("podman.log",):
                 try:
@@ -856,6 +862,8 @@ class Host(unittest.TestCase):
                     time.sleep(0.1)
                 run = [c for c in self.podman_calls() if c[:1] == ["run"]]
                 self.assertTrue(run, "the container was not started")
+                self.assertTrue(any(a.endswith("security-review/approved_models.py:/opt/verdict/approved_models.py:ro") for a in run[0]),
+                                "the model list is mounted beside verdict_agent.py")
                 key_copies = [os.path.join(dp, f) for dp, _, fns in os.walk(os.path.join(self.state, ".work")) for f in fns if f == "id_ed25519"]
                 self.assertTrue(key_copies, "the key copy should exist while the container runs")
                 proc.send_signal(sig)
@@ -1182,8 +1190,11 @@ class Host(unittest.TestCase):
         d = os.path.join(self.tmp, "copy")
         shutil.copytree(SCRIPTS, d, ignore=shutil.ignore_patterns("tests", "__pycache__", "fsm"))
         os.unlink(os.path.join(d, "lib", "private-marker.py"))
+        # the copy keeps the layout the model list is found by: ../security-review
+        os.makedirs(os.path.join(self.tmp, "security-review"))
+        shutil.copy(os.path.join(TOOLING, "security-review", "approved_models.py"), os.path.join(self.tmp, "security-review"))
         p = subprocess.run([sys.executable, "-I", os.path.join(d, "beside_review.py"), "123", "--role", "acceptance-review",
-                            "--provider", "ollama", "--model", "m:cloud"], env=self.env, capture_output=True, text=True)
+                            "--provider", "ollama", "--model", "glm-5.3-flash:cloud"], env=self.env, capture_output=True, text=True)
         self.assertEqual((p.returncode, p.stdout.strip()), (3, "BESIDE_REFUSED:123:private_check_undecidable"))
 
     # -- usage
@@ -1196,13 +1207,55 @@ class Host(unittest.TestCase):
                             "--provider", "claude", "--model", "m"], env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 2)
 
+    def test_the_verdict_agent_asks_the_list_before_any_request(self):
+        # verdict_agent.py is the in-container seam: CFGMS_VERDICT_MODEL comes from
+        # the environment, so the list is asked again there.
+        for model in ("glm-5.3:cloud", "glm-5.3-flash", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                      "glm-5.3-flash:cloud,glm-5.3:cloud", "m:cloud"):
+            FakeOllama.script, FakeOllama.seen = [], []
+            with self.assertRaises(va.ProviderError) as cm:
+                va.ask_provider("ollama", model, [{"role": "user", "content": "x"}], None, 5)
+            self.assertEqual(str(cm.exception), "model_not_approved", model)
+            self.assertEqual(FakeOllama.seen, [], "no request went out")
+
+    def test_the_verdict_agent_refuses_when_the_list_cannot_be_loaded(self):
+        saved = sys.modules.get("approved_models")
+        sys.modules["approved_models"] = None  # an import of it now raises ImportError
+        try:
+            with self.assertRaises(va.ProviderError) as cm:
+                va.ask_provider("ollama", "glm-5.3-flash:cloud", [], None, 5)
+            self.assertEqual(str(cm.exception), "model_list_missing")
+        finally:
+            if saved is None:
+                del sys.modules["approved_models"]
+            else:
+                sys.modules["approved_models"] = saved
+
+    def test_a_model_off_the_list_is_refused_before_anything_starts(self):
+        # The one list is security-review/approved_models.py. The refusal comes
+        # before the private check, the host collect, a slot or a container.
+        for model in ("glm-5.3:cloud", "model-z:cloud", "glm-5.3-flash", "deepseek-v4.1-flash:cloud2", "GLM-5.3-flash:cloud", "glm-5.3-flash:cloud ",
+                      "glm-5.3-flash:cloud,glm-5.3:cloud"):
+            p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "912345678",
+                                "--role", "acceptance-review", "--provider", "ollama", "--model", model],
+                               env=self.env, capture_output=True, text=True)
+            self.assertEqual(p.returncode, 2, model)
+            self.assertIn("MODEL_NOT_APPROVED", p.stderr)
+            self.assertIn("project owner", p.stderr)
+            self.assertEqual(p.stdout, "")
+        for model in ("glm-5.3-flash:cloud", "deepseek-v4.1-flash:cloud"):
+            p = subprocess.run([sys.executable, "-I", os.path.join(SCRIPTS, "beside_review.py"), "912345678",
+                                "--role", "acceptance-review", "--provider", "ollama", "--model", model],
+                               env=self.env, capture_output=True, text=True)
+            self.assertEqual(p.stdout.strip(), "BESIDE_REFUSED:912345678:private_range", model)
+
     def test_the_verb_is_wired_into_agent_dispatch(self):
         p = subprocess.run(["bash", DISPATCH, "beside-review", "912345678", "--role", "acceptance-review",
-                            "--provider", "ollama", "--model", "m"], env=self.env, capture_output=True, text=True)
+                            "--provider", "ollama", "--model", "glm-5.3-flash:cloud"], env=self.env, capture_output=True, text=True)
         self.assertEqual(p.returncode, 3)
         self.assertEqual(p.stdout.strip(), "BESIDE_REFUSED:912345678:private_range")
         p = subprocess.run(["bash", DISPATCH, "beside-review", "123", "--role", "acceptance-review", "--provider", "ollama",
-                            "--model", "m:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")], env=self.env,
+                            "--model", "glm-5.3-flash:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")], env=self.env,
                            capture_output=True, text=True)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertRegex(p.stdout, r"^BESIDE_VERDICT:123:a{40}:FAIL /")
@@ -1321,7 +1374,7 @@ class ReviewPrHooks(unittest.TestCase):
         self.assertFalse(os.path.exists(self.env["CFGMS_BESIDE_STATE_DIR"]))
 
     def test_a_failing_start_never_fails_review_pr(self):
-        self.routing('  acceptance-review: { model: sonnet, beside: "ollama/m:cloud" }\n')
+        self.routing('  acceptance-review: { model: sonnet, beside: "ollama/glm-5.3-flash:cloud" }\n')
         self.env["CFGMS_BESIDE_STATE_DIR"] = "/proc/nope/never"
         p, _ = self.call("_beside_start", "321", HEAD)
         self.assertEqual(p.returncode, 0)

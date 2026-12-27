@@ -6178,6 +6178,16 @@ PROMPT_EOF
     [[ -n "$inv_sweep_dir" ]] || { echo "ERROR: launch-investigator requires --sweep-dir"; exit 1; }
     [[ -n "$inv_mode" ]] || { echo "ERROR: launch-investigator requires --mode (plan|<lane-id>)"; exit 1; }
 
+    # The one model list (security-review/approved_models.py), checked before
+    # any mkdir, credential gate, docker call or mount. A harness the list does
+    # not govern (claude, codex, agy) passes. No flag or variable skips this.
+    if [[ -n "$inv_harness" ]]; then
+      if ! inv_model_refusal="$(python3 -I "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../security-review/approved_models.py" check "$inv_harness" "$inv_model")"; then
+        echo "INVESTIGATOR_REFUSED:model_not_approved:${inv_model_refusal}"
+        exit 2
+      fi
+    fi
+
     # Checked here, before any mkdir, docker call, or mount construction
     # (Issue #3979): which directory is required, and later mounted at
     # /workspace, is mode-dependent. Plan mode mounts the bundle (#3978) and
@@ -6614,6 +6624,12 @@ PROMPT_EOF
             -v "${inv_ollama_key_dir}/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
             -v "${inv_ollama_key_dir}/id_ed25519.pub:/home/agent/.ollama/id_ed25519.pub:ro"
           )
+          ;;
+        *)
+          # Fail closed: only the harnesses above are known (the model list in
+          # security-review/approved_models.py refuses the rest before this).
+          echo "INVESTIGATOR_REFUSED:model_not_approved:MODEL_NOT_APPROVED: harness is not known to the model list. Only the project owner widens it, by a change of security-review/approved_models.py"
+          exit 2
           ;;
       esac
       # Reasoning effort for the codex PLANNER, when set, must be one of the
