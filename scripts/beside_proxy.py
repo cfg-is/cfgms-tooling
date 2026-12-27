@@ -173,35 +173,86 @@ NEUTRAL = {
     "/v1internal:fetchAdminControls": b"{}",
 }
 # loadCodeAssist is needed (it names the project). Its answer is scrubbed of anything about the account.
-SCRUB_PATHS = {"/v1internal:loadCodeAssist"}
-IDENTITY_KEY = re.compile(r"(e-?mail|picture|photo|avatar|given_?name|family_?name|full_?name|display_?name|user_?name|account_?name)", re.I)
+SCRUB_FIRST = {"/v1internal:loadCodeAssist"}  # the answer to this call tells which project is this run's
+SCRUB_PATHS = {"/v1internal:loadCodeAssist", "/v1internal:fetchAvailableModels"}
+IDENTITY_KEY = re.compile(r"(e-?mail|picture|photo|avatar|given_?name|family_?name|full_?name|user_?name)", re.I)
 EMAIL_LIKE = re.compile(r"[^\s\"']+@[^\s\"']+")
 MAX_SCRUB_BYTES = 4 << 20
+MAX_CONNECTIONS = 32
+# Request headers that may pass from the container. All others are dropped (names are counted).
+# No Authorization (the host puts it in), no Accept-Encoding (an answer we scrub must be plain),
+# no X-Goog-User-Project, no X-HTTP-Method-Override.
+HEADER_ALLOW = {"content-type", "accept", "user-agent", "x-goog-api-client"}
 
 
-def scrub_identity(node):
+IDENTITY_KEY_STRICT = re.compile(IDENTITY_KEY.pattern[:-1] + r"|display_?name|account_?name)", re.I)
+
+
+def scrub_identity(node, key_re=None, names=None):
     """Return (clean node, number of fields removed). Drops identity keys and any text with an email in it."""
     removed = 0
     if isinstance(node, dict):
         out = {}
         for k, v in node.items():
-            if IDENTITY_KEY.search(str(k)) and not isinstance(v, (dict, list)):
+            if (key_re or IDENTITY_KEY).search(str(k)) and not isinstance(v, (dict, list)):
                 removed += 1
+                if names is not None:
+                    names.append(re.sub(r"[^A-Za-z0-9_.-]", "?", str(k))[:40])
                 continue
-            c, n = scrub_identity(v)
+            c, n = scrub_identity(v, key_re, names)
             removed += n
             out[k] = c
         return out, removed
     if isinstance(node, list):
         out = []
         for v in node:
-            c, n = scrub_identity(v)
+            c, n = scrub_identity(v, key_re, names)
             removed += n
             out.append(c)
         return out, removed
     if isinstance(node, str) and EMAIL_LIKE.search(node):
+        if names is not None:
+            names.append("<text with an email>")
         return "", 1
     return node, 0
+
+
+def learn_projects(raw):
+    """The project names a loadCodeAssist answer gives (strings agy may send back as `project`)."""
+    out = set()
+    try:
+        node = json.loads(raw.decode("utf-8")).get("cloudaicompanionProject")
+    except (ValueError, AttributeError):
+        return out
+    if isinstance(node, dict):
+        node = node.get("id") or node.get("name")
+    if isinstance(node, str) and 0 < len(node) < 200:
+        out.add(node)
+        out.add(node.split("/")[-1])
+        out.add("projects/" + node.split("/")[-1])
+    return out
+
+
+def body_refusal(body, counter):
+    """None, or "project" / "model" with the cleaned value: the body names a project this run was not
+    given, or a model that is not the configured one."""
+    try:
+        obj = json.loads(body.decode("utf-8"))
+    except ValueError:
+        return None
+    if not isinstance(obj, dict):
+        return None
+    project = obj.get("project")
+    if project not in (None, ""):
+        with counter["lock"]:
+            known = set(counter["projects"])
+        if not isinstance(project, str) or project not in known:
+            return "project", ""
+    model = obj.get("model")
+    if counter["models"] and model not in (None, ""):
+        if not isinstance(model, str) or model not in counter["models"]:
+            return "model", clean_key("", str(model))[:60].strip()
+    return None
 
 
 def clean_key(method, path):
@@ -215,8 +266,8 @@ class Stats:
     def __init__(self, path):
         self.path = path
         self.lock = threading.Lock()
-        self.d = {"requests": 0, "forwarded": 0, "refused": 0, "refused_paths": [], "paths": {}, "body_keys": [],
-                  "tool_keys": [], "stripped_server_tools": 0, "uninspected_bodies": 0, "body_types": [], "no_token": 0, "upstream_errors": 0, "answered_locally": 0, "scrubbed_fields": 0}
+        self.d = {"refused_projects": 0, "refused_models": [], "refused_connections": 0, "dropped_headers": [], "requests": 0, "forwarded": 0, "refused": 0, "refused_paths": [], "paths": {}, "body_keys": [],
+                  "tool_keys": [], "stripped_server_tools": 0, "uninspected_bodies": 0, "body_types": [], "no_token": 0, "upstream_errors": 0, "answered_locally": 0, "scrubbed_fields": 0, "scrubbed_keys": []}
 
     def add(self, **inc):
         with self.lock:
@@ -235,6 +286,13 @@ class Stats:
             self.d["refused"] += 1
             if key not in self.d["refused_paths"] and len(self.d["refused_paths"]) < 20:
                 self.d["refused_paths"].append(key)
+
+    def refused_body(self, kind, value):
+        with self.lock:
+            self.d["refused_projects" if kind == "project" else "refused_models_count"] = \
+                self.d.get("refused_projects" if kind == "project" else "refused_models_count", 0) + 1
+            if kind == "model" and value and value not in self.d["refused_models"] and len(self.d["refused_models"]) < 10:
+                self.d["refused_models"].append(value)
 
     def note_keys(self, field, keys):
         with self.lock:
@@ -416,6 +474,14 @@ def handle(conn, ctx, login_file, stats, counter, renew):
             stats.note_keys("tool_keys", tkeys)
             if removed:
                 stats.add(stripped_server_tools=removed)
+        if path not in SCRUB_FIRST:
+            why = body_refusal(body, counter)
+            if why:
+                stats.refused(method, path)
+                stats.refused_body(why[0], why[1])
+                stats.flush()
+                _reply(tls, 403, "Refused")
+                return
         if path in NEUTRAL and method == "POST":
             stats.add(answered_locally=1)
             stats.flush()
@@ -427,7 +493,10 @@ def handle(conn, ctx, login_file, stats, counter, renew):
             stats.flush()
             _reply(tls, 401, "No Token")
             return
-        out_headers = {k: v for k, v in headers if k.lower() not in HOP}
+        out_headers = {k: v for k, v in headers if k.lower() in HEADER_ALLOW}
+        stats.note_keys("dropped_headers", [clean_key("", k)[:40].strip() for k, _ in headers
+                                            if k and k.lower() not in HEADER_ALLOW and k.lower() not in HOP
+                                            and k.lower() != "content-length"])
         out_headers["Authorization"] = "Bearer " + token
         out_headers["Content-Length"] = str(len(body))
         up = connect_upstream()
@@ -440,11 +509,18 @@ def handle(conn, ctx, login_file, stats, counter, renew):
                 try:
                     if len(raw) > MAX_SCRUB_BYTES or resp.getheader("Content-Encoding"):
                         raise ValueError("not inspectable")
-                    clean, n = scrub_identity(json.loads(raw.decode("utf-8")))
+                    gone = []
+                    clean, n = scrub_identity(json.loads(raw.decode("utf-8")),
+                                              IDENTITY_KEY_STRICT if path in SCRUB_FIRST else None, gone)
+                    stats.note_keys("scrubbed_keys", gone)
                 except ValueError:
                     stats.add(upstream_errors=1)
                     _reply(tls, 502, "Bad Gateway")
                     return
+                if path in SCRUB_FIRST and resp.status == 200:
+                    with counter["lock"]:
+                        if not counter["projects"]:
+                            counter["projects"] |= learn_projects(raw)
                 stats.add(scrubbed_fields=n)
                 _reply_body(tls, json.dumps(clean).encode("utf-8"), resp.status)
                 stats.flush()
@@ -493,7 +569,16 @@ def serve(args):
     os.chmod(args.socket, 0o666)  # the folder is the access control: only the container mounts it
     srv.listen(32)
     srv.settimeout(1.0)
-    counter = {"n": 0, "lock": threading.Lock()}
+    counter = {"n": 0, "lock": threading.Lock(), "projects": set(),
+               "models": {m for m in (getattr(args, "model", "") or "").split(",") if m}}
+    slots = threading.BoundedSemaphore(MAX_CONNECTIONS)
+
+    def run(conn):
+        try:
+            handle(conn, ctx, args.login, stats, counter, (args.agy_bin, args.agy_home))
+        finally:
+            slots.release()
+
     while os.getppid() == parent and not STOP.is_set():
         try:
             conn, _ = srv.accept()
@@ -501,7 +586,12 @@ def serve(args):
             continue
         except OSError:
             break
-        threading.Thread(target=handle, args=(conn, ctx, args.login, stats, counter, (args.agy_bin, args.agy_home)), daemon=True).start()
+        if not slots.acquire(blocking=False):
+            conn.close()
+            stats.add(refused_connections=1)
+            stats.flush()
+            continue
+        threading.Thread(target=run, args=(conn,), daemon=True).start()
     srv.close()
     return 0
 
@@ -514,6 +604,7 @@ def main(argv):
     sv = sub.add_parser("serve")
     for a in ("socket", "cert", "key", "login", "stats"):
         sv.add_argument("--" + a, required=True)
+    sv.add_argument("--model", default="")
     sv.add_argument("--agy-bin", default="")
     sv.add_argument("--agy-home", default="")
     args = ap.parse_args(argv)

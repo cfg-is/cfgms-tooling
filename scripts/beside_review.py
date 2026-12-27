@@ -222,12 +222,14 @@ def decide_public(pr):
 # instructions (an MCP server, allowed tools, a prompt). For agy and Codex the
 # snapshot leaves them out, in every folder; the model is told when the PR
 # changes one of them (input/omitted.md).
-OMIT_DIRS = (".gemini", ".agents", ".codex", ".claude")
+OMIT_DIRS = (".gemini", ".agents", ".agent", ".codex", ".claude")
 OMIT_FILES = (".mcp.json", "GEMINI.md", "AGENTS.md", "CLAUDE.md")
+_OMIT_DIRS_L = {d.lower() for d in OMIT_DIRS}
+_OMIT_FILES_L = {f.lower() for f in OMIT_FILES}
 
 
 def omitted_rel(rel):
-    return any(p in OMIT_DIRS for p in rel) or rel[-1] in OMIT_FILES
+    return any(p.lower() in _OMIT_DIRS_L for p in rel) or rel[-1].lower() in _OMIT_FILES_L
 
 
 def unpack_snapshot(tar_path, dest, omitted=None):
@@ -408,6 +410,8 @@ def acquire_slot(base, provider):
     """One of N slots (a lock file each, held until this process ends). A slot
     also stays taken while a labelled container of an earlier run still lives
     (a run that was killed): the running count is checked after the lock."""
+    if os.environ.get("CFGMS_BESIDE_SLOTS"):
+        print("beside: CFGMS_BESIDE_SLOTS is ignored; set CFGMS_BESIDE_SLOTS_<PROVIDER> (OLLAMA, AGY, CODEX)", file=sys.stderr)
     n = int(os.environ.get(f"CFGMS_BESIDE_SLOTS_{provider.upper()}", str(PROVIDER_SLOTS[provider])))
     wait = float(os.environ.get("CFGMS_BESIDE_SLOT_WAIT_SECONDS", "1800"))
     slots = os.path.join(base, ".slots")
@@ -745,7 +749,7 @@ def proxy_stats():
     return obj if isinstance(obj, dict) else None
 
 
-def start_proxy(work, login_file):
+def start_proxy(work, login_file, model=None):
     """Start the proxy as a child; returns (socket dir, ca.pem path) or an error token."""
     pdir = os.path.join(work, "proxy")      # host only: CA key, server key, stats
     sdir = os.path.join(work, "sock")       # mounted: the socket
@@ -768,7 +772,7 @@ def start_proxy(work, login_file):
         PROXY["proc"] = subprocess.Popen(
             [sys.executable, "-I", tool, "serve", "--socket", sock, "--cert", os.path.join(pdir, "server.pem"),
              "--key", os.path.join(pdir, "server.key"), "--login", login_file, "--stats", PROXY["stats"],
-             "--agy-bin", agy_binary() or "", "--agy-home", agy_login_home()],
+             "--agy-bin", agy_binary() or "", "--agy-home", agy_login_home(), "--model", model or ""],
             stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, close_fds=True)
     except OSError:
         return "proxy_start_failed"
@@ -782,7 +786,7 @@ def start_proxy(work, login_file):
     return None
 
 
-def agy_mounts(tooling, work, timeout):
+def agy_mounts(tooling, work, timeout, model=None):
     home = agy_login_home()
     binp = agy_binary()
     if not binp or not os.path.isfile(binp):
@@ -814,7 +818,7 @@ def agy_mounts(tooling, work, timeout):
                 _private_copy(os.path.join(cfg_dir, "credential-user-scope"), fh.read(4096))
     except OSError:
         return None, "credential_unreadable"
-    err = start_proxy(work, os.path.join(home, AGY_TOKEN_REL))
+    err = start_proxy(work, os.path.join(home, AGY_TOKEN_REL), model)
     if err:
         return None, err
     host = "daily-cloudcode-pa.googleapis.com"
@@ -827,7 +831,7 @@ def agy_mounts(tooling, work, timeout):
             "-e", "CFGMS_VERDICT_PROXY_SOCKET=/proxy/p.sock"], None
 
 
-def provider_mounts(provider, tooling, work, timeout=None):
+def provider_mounts(provider, tooling, work, timeout=None, model=None):
     """(extra podman args, error-token): the provider's credential and hosts."""
     if timeout is None:
         timeout = float(os.environ.get("CFGMS_BESIDE_TIMEOUT_SECONDS", "1500"))
@@ -835,7 +839,7 @@ def provider_mounts(provider, tooling, work, timeout=None):
     if provider == "ollama":
         return ollama_mounts(provider, tooling, work)
     if provider == "agy":
-        return agy_mounts(tooling, work, timeout)
+        return agy_mounts(tooling, work, timeout, model)
     if provider == "codex":
         return None, "provider_not_released"
     return None, "provider_unsupported"
@@ -868,7 +872,7 @@ def _tail(raw):
 
 
 def run_container(pr, head, role, provider, model, snap, inp, out, tooling, timeout, work):
-    prov_args, err = provider_mounts(provider, tooling, work, timeout)
+    prov_args, err = provider_mounts(provider, tooling, work, timeout, model)
     if err:
         raise NoVerdict(err)
     podman = podman_bin()
