@@ -76,6 +76,34 @@ class TestBringsBack(M.Helpers):
         self.wait_pr(3)
         self.assertEqual(self.status(3)["round"], 1)
 
+    def refusal_of_slice_3(self, turn):
+        self.run_to_the_first_submit_of_slice_3(PREFIX, turn)
+        self.wait_for("the refused submit", lambda: len(self.submits()) >= 4)
+        out = self.submits()[3]["output"]
+        self.assertEqual(self.submits()[3]["exit"], 1, out)
+        self.assertIn("This request used no round", out)
+        return out
+
+    def test_a_file_with_own_changes_is_not_checked_out_and_its_old_lines_are_named(self):
+        # slice 3 changed line 8 of src/a.go itself, and holds the old line 15 of round 1
+        own = M.lines(l3="one", l8="line eight, changed by slice 3 itself",
+                      l15="fifteen is a line of real content")
+        out = self.refusal_of_slice_3([
+            checkout("A1"), {"op": "delete", "path": "src/x.go"}, write("src/a.go", own),
+            write("src/c.go", C), submit(3, expect=1)])
+        self.assertIn("`src/a.go`: do NOT check it out. Keep your own changes in it and take out "
+                      'only the old lines, for example "fifteen is a line of real content"', out)
+        self.assertNotIn("git checkout origin/develop -- src/a.go", out)
+        self.assertNotIn("src/x.go", out)
+
+    def test_both_kinds_in_one_refusal(self):
+        own = M.lines(l3="one", l8="line eight, changed by slice 3 itself",
+                      l15="fifteen is a line of real content")
+        out = self.refusal_of_slice_3([
+            checkout("A1"), write("src/a.go", own), write("src/c.go", C), submit(3, expect=1)])
+        self.assertIn("`src/a.go`: do NOT check it out", out)
+        self.assertIn("`src/x.go`: git rm src/x.go", out)
+
     def test_a_generated_file_is_not_brought_back(self):
         text = "package src\n// generated: the osquery rules do not trust the controller\n"
         self.run_to_the_first_submit_of_slice_3(prefix(text, "src/types_gen.go"), [

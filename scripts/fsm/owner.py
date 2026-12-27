@@ -198,10 +198,13 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base, di
             more = f" and {len(differ) - 5} more" if len(differ) > 5 else ""
             old = (f" Your workspace may hold an older version of slice {int(number)}: these files "
                    f"differ from what merged: {names}{more}. If they hold old content by "
-                   f"mistake, run: git fetch origin; git merge origin/{base}; for each file, "
-                   f"git checkout origin/{base} -- <file>, or git rm <file> when origin/{base} "
-                   f"has no such file; git commit. If you restore content from the old version "
-                   f"on purpose, submit with --brings-back \"<why>\".")
+                   f"mistake, run: git fetch origin; git merge origin/{base}; then for each "
+                   f"file. If this slice did not change the file itself: git checkout "
+                   f"origin/{base} -- <file>, or git rm <file> when origin/{base} has no such "
+                   f"file. If the file also holds your own changes: do NOT check it out; keep "
+                   f"your own changes in it and take out only the old lines. Then git commit. "
+                   f"If you restore content from the old version on purpose, submit with "
+                   f"--brings-back \"<why>\".")
         return (f"slice {int(number)}: MERGED ({tail}). Before the next submit: commit your "
                 f"work, fetch origin/{base}, merge it, commit the merge.{old}{late}")
     if state == S.CLOSED:
@@ -240,21 +243,40 @@ def parent_versions_text(number, rnd, parent, parent_round):
             f"workspace. Then submit slice {n} again.")
 
 
+def _clean_line(text, limit=80):
+    return _clean_path(text)[:limit]
+
+
+def _what_to_do_with(path, pure, lines, in_base, base):
+    """One file of the refusal: take it from the base branch only when the
+    slice has no change of its own in it; else take out only the old lines."""
+    p = _clean_path(path)
+    if pure and in_base:
+        return f"`{p}`: git checkout origin/{base} -- {p}"
+    if pure:
+        return f"`{p}`: git rm {p}"
+    shown = "; ".join(f'"{_clean_line(x)}"' for x in list(lines)[:3])
+    return (f"`{p}`: do NOT check it out. Keep your own changes in it and take out only the "
+            f"old lines" + (f", for example {shown}" if shown else ""))
+
+
 def reintroduced_text(hits, base):
     """The answer to a submit whose diff brings back content that a slice took
-    out before it merged. `hits` is [(path, slice, round_had, round_out)]: the
-    slice had the content in round `round_had` and took it out by round
-    `round_out`. No round."""
-    names = ", ".join(f"`{_clean_path(p)}` (slice {int(m)}, in round {int(r)}, taken out by "
-                      f"round {int(o)})" for p, m, r, o in list(hits)[:5])
+    out before it merged. `hits` is [(path, slice, round_had, round_out, pure,
+    lines, in_base)]: the slice had the content in round `round_had` and took
+    it out by round `round_out`. `pure`: the file differs from the base branch
+    only by that old content, so it can be taken from the base branch; else
+    only the old `lines` (3 at most, cut at 80 characters) are taken out. No
+    round."""
+    shown = list(hits)[:5]
+    names = ", ".join(f"`{_clean_path(h[0])}` (slice {int(h[1])}, in round {int(h[2])}, taken "
+                      f"out by round {int(h[3])})" for h in shown)
     more = f" and {len(hits) - 5} more" if len(hits) > 5 else ""
-    files = ", ".join(f"{_clean_path(p)}" for p, _m, _r, _o in list(hits)[:5])
+    todo = "; ".join(_what_to_do_with(h[0], h[4], h[5], h[6], base) for h in shown)
     return (f"the workspace holds content that a slice took out before it merged, and this "
-            f"submit would bring it back as your change: {names}{more}. What to do next. "
-            f"If it came from an old branch, run in this order: "
-            f"1. git fetch origin  2. git merge origin/{base}  "
-            f"3. for each file ({files}): git checkout origin/{base} -- <file>, "
-            f"or git rm <file> when origin/{base} has no such file  "
+            f"submit would bring it back as your change: {names}{more}. What to do next, if it "
+            f"came from an old branch, in this order: 1. git fetch origin  2. git merge "
+            f"origin/{base}  3. for each file: {todo}{more and '; the same for the others'}  "
             f"4. git commit  5. slice-check  6. slice-submit again. "
             f"If you bring it back on purpose (a part moved to this slice): "
             f'slice-submit again with --brings-back "<why>", for example '

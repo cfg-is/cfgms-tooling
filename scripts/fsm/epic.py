@@ -1741,26 +1741,33 @@ class EpicSupervisor(sup.Supervisor):
         view = S.Parent(last["own_parent"], m)
         return view, list(last["own_ver"]), m
 
-    def added_lines(self, tree_a, tree_b):
-        """{path: {line: count}} of the lines that `tree_b` has and `tree_a`
-        has not (the added lines of `git diff tree_a tree_b`). A line is
-        compared with its spaces and tabs squeezed (gofmt), and a line that
-        the diff also removes, in the same file, is not counted: a line that
-        only changed its spaces or moved is not content that came back."""
+    def diff_lines(self, tree_a, tree_b):
+        """({path: {line: count}}, {path: {line: count}}): the lines that
+        `tree_b` has and `tree_a` lacks, and the lines that `tree_a` has and
+        `tree_b` lacks (`git diff tree_a tree_b`). A line is compared with its
+        spaces and tabs squeezed (gofmt)."""
         text = self.repo.git("diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0",
                              "--src-prefix=a/", "--dst-prefix=b/", tree_a, tree_b,
                              "--", timeout=600).stdout.decode("utf-8", "replace")
-        plus, minus, path, side = {}, {}, None, None
+        plus, minus, path = {}, {}, None
         for ln in text.split("\n"):
             if ln.startswith("+++ "):
-                path, side = (ln[6:] if ln.startswith("+++ b/") else None), None
+                path = ln[6:] if ln.startswith("+++ b/") else None
             elif ln.startswith("--- "):
-                side = None
+                continue
             elif ln.startswith(("+", "-")) and path is not None:
                 bucket = plus if ln[0] == "+" else minus
                 key = " ".join(ln[1:].split())
                 bucket.setdefault(path, {})
                 bucket[path][key] = bucket[path].get(key, 0) + 1
+        return plus, minus
+
+    def added_lines(self, tree_a, tree_b):
+        """{path: {line: count}} of the lines that `tree_b` has and `tree_a`
+        has not. A line that the diff also removes, in the same file, is not
+        counted: a line that only changed its spaces or moved is not content
+        that came back."""
+        plus, minus = self.diff_lines(tree_a, tree_b)
         out = {}
         for path, lines in plus.items():
             kept = {k: c - minus.get(path, {}).get(k, 0) for k, c in lines.items()}
@@ -1768,14 +1775,19 @@ class EpicSupervisor(sup.Supervisor):
         return out
 
     def reintroduced(self, base_commit):
-        """[(path, slice number, round had, round out)] of the files whose
+        """[(path, slice number, round had, round out, pure, lines, in_base)]
+        of the files whose
         added lines in this workspace (measured on `base_commit`) are lines
         that a merged slice had in one of its rounds and that the base branch
         does not have: content that the merged version took out, brought back
         by an old branch as the next slice's own change. Only lines with real
         content count (`real_line`). `round had` is the first round that had
-        a line, `round out` the first later round without it. [] when none,
-        or when git cannot say."""
+        a line, `round out` the first later round without it. `pure` is True
+        when the workspace differs from the base branch in this file only by
+        what that round of the merged slice added or removed: the
+        file can be taken from the base branch without losing own work.
+        `lines` are up to 3 of the old lines, `in_base` tells whether the base
+        branch has the file. [] when none, or when git cannot say."""
         try:
             merged = sorted((m for m in self.book.slices.values()
                              if m.state == S.MERGED and m.candidates), key=lambda m: m.number)
@@ -1784,9 +1796,10 @@ class EpicSupervisor(sup.Supervisor):
             ws = self.workspace_tree(base_commit)
             if not ws:
                 return []
-            added = {p: {ln: c for ln, c in lines.items() if real_line(ln)}
-                     for p, lines in self.added_lines(self.repo.tree_of(base_commit), ws).items()
-                     if not GENERATED_RE.search(p)}
+            wplus, wminus = self.diff_lines(self.repo.tree_of(base_commit), ws)
+            added = {p: {ln: c for ln, c in lines.items() if real_line(ln)
+                         and c - wminus.get(p, {}).get(ln, 0) > 0}
+                     for p, lines in wplus.items() if not GENERATED_RE.search(p)}
             added = {p: lines for p, lines in added.items() if lines}
             if not added:
                 return []
@@ -1803,11 +1816,17 @@ class EpicSupervisor(sup.Supervisor):
                     own_paths = {e.path for e in snapshot.diff_entries(
                         self.repo, self.repo.tree_of(cand["own_parent"]), tree)}
                     gone = self.added_lines(dev, tree)
+                    gplus, gminus = self.diff_lines(dev, tree)
                     for path in sorted(own_paths & set(added) & set(gone)):
                         back = {ln for ln in added[path] if gone[path].get(ln, 0)}
                         if back and (path not in seen):
                             seen.add(path)
-                            hits.append((path, m.number, rnd, self.round_out(m, rnd, path, back)))
+                            pure = (set(wminus.get(path, {})) <= set(gminus.get(path, {}))
+                                    and set(wplus.get(path, {})) <= set(gplus.get(path, {})))
+                            in_base = bool(self.repo.out("rev-parse", "-q", "--verify",
+                                                         f"{dev}:{path}", check=False))
+                            hits.append((path, m.number, rnd, self.round_out(m, rnd, path, back),
+                                         pure, sorted(back)[:3], in_base))
             return hits
         except sup.Interrupted:
             raise

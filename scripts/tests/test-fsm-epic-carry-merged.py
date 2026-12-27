@@ -208,7 +208,11 @@ class TestAfterTheParentMerged(Helpers):
         self.assertEqual(self.submits()[3]["exit"], 1, out)
         self.assertIn("`src/a.go` (slice 1, in round 1, taken out by round 2)", out)
         self.assertIn("`src/x.go` (slice 1, in round 1, taken out by round 2)", out)
-        self.assertIn("git checkout origin/develop -- <file>", out)
+        # the slice changed nothing itself in these files: the base branch has the
+        # one (checkout), and has no x.go (git rm)
+        self.assertIn("`src/a.go`: git checkout origin/develop -- src/a.go", out)
+        self.assertIn("`src/x.go`: git rm src/x.go", out)
+        self.assertNotIn("do NOT", out)
         self.assertIn('--brings-back "<why>"', out)
         self.assertIn("This request used no round", out)
         self.wait_pr(3)

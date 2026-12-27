@@ -672,7 +672,11 @@ class TestTexts(unittest.TestCase):
 
 
 class TestReintroducedText(unittest.TestCase):
-    HITS = [("src/a.go", 11, 1, 3), ("docs/x.md", 11, 2, 3)]
+    #: (path, slice, round had, round out, pure, old lines, base has the file)
+    PURE = ("docs/x.md", 11, 2, 3, True, ["an old line"], True)
+    GONE = ("src/x.go", 11, 1, 3, True, ["an old line"], False)
+    MIXED = ("src/a.go", 11, 1, 3, False, ["fifteen is a line of real content"], True)
+    HITS = [PURE, GONE, MIXED]
 
     def test_it_names_the_files_the_slice_the_rounds_and_the_flag(self):
         text = O.reintroduced_text(self.HITS, "trunk")
@@ -681,41 +685,79 @@ class TestReintroducedText(unittest.TestCase):
         self.assertIn('--brings-back "<why>"', text)
         self.assertIn("This request used no round.", text)
 
+    def test_a_file_without_own_changes_is_taken_from_the_base_branch(self):
+        text = O.reintroduced_text([self.PURE], "trunk")
+        self.assertIn("`docs/x.md`: git checkout origin/trunk -- docs/x.md", text)
+        self.assertNotIn("do NOT", text)
+
+    def test_a_file_that_the_base_lacks_is_removed(self):
+        text = O.reintroduced_text([self.GONE], "trunk")
+        self.assertIn("`src/x.go`: git rm src/x.go", text)
+        self.assertNotIn("checkout", text)
+
+    def test_a_file_with_own_changes_is_not_checked_out_and_the_old_lines_are_named(self):
+        text = O.reintroduced_text([self.MIXED], "trunk")
+        self.assertIn("`src/a.go`: do NOT check it out. Keep your own changes in it and take "
+                      'out only the old lines, for example "fifteen is a line of real content"', text)
+        self.assertNotIn("git checkout origin/trunk -- src/a.go", text)
+        self.assertNotIn("git rm", text)
+
+    def test_both_kinds_in_one_refusal(self):
+        text = O.reintroduced_text([self.MIXED, self.PURE], "trunk")
+        self.assertIn("`src/a.go`: do NOT check it out", text)
+        self.assertIn("`docs/x.md`: git checkout origin/trunk -- docs/x.md", text)
+
+    def test_three_lines_of_a_file_at_most_cut_at_80_characters(self):
+        long = "x" * 200
+        hit = ("src/a.go", 1, 1, 2, False, [long, "two", "three", "four"], True)
+        text = O.reintroduced_text([hit], "main")
+        self.assertIn('"' + "x" * 80 + '"', text)
+        self.assertNotIn("x" * 81, text)
+        self.assertIn('"three"', text)
+        self.assertNotIn('"four"', text)
+
+    def test_old_lines_are_cleaned(self):
+        hit = ("src/a.go", 1, 1, 2, False, ['bad "quote" and `tick` \x1b[31m\nnext'], True)
+        text = O.reintroduced_text([hit], "main")
+        self.assertIn('"bad ?quote? and ?tick? ?[31m?next"', text)
+        self.assertNotIn("\x1b", text)
+
     def test_it_names_the_base_branch_of_the_run(self):
         for base in ("trunk", "main", "release/1.2"):
             text = O.reintroduced_text(self.HITS, base)
-            self.assertIn(f"git checkout origin/{base} -- <file>", text)
+            self.assertIn(f"git checkout origin/{base} -- docs/x.md", text)
             self.assertIn(f"git merge origin/{base}", text)
         self.assertNotIn("develop", O.reintroduced_text(self.HITS, "trunk"))
 
     def test_it_gives_the_commands_in_the_order_to_run_them(self):
         text = O.reintroduced_text(self.HITS, "trunk")
-        steps = ["1. git fetch origin", "2. git merge origin/trunk",
-                 "3. for each file (src/a.go, docs/x.md): git checkout origin/trunk -- <file>, "
-                 "or git rm <file> when origin/trunk has no such file",
+        steps = ["1. git fetch origin", "2. git merge origin/trunk", "3. for each file:",
                  "4. git commit", "5. slice-check", "6. slice-submit again"]
         at = [text.index(s) for s in steps]
         self.assertEqual(at, sorted(at))
         self.assertLess(at[-1], text.index('--brings-back "<why>"'))
 
-    def test_the_merge_event_gives_the_commands_and_the_flag(self):
+    def test_the_merge_event_gives_both_ways_and_the_flag(self):
         text = O.slice_event_text(1, 2, "MERGED", commit="a" * 40, base="trunk",
                                   differ=["src/a.go", "src/x.go"])
-        self.assertIn("git fetch origin; git merge origin/trunk; for each file, "
-                      "git checkout origin/trunk -- <file>, or git rm <file> when origin/trunk "
-                      "has no such file; git commit.", text)
+        self.assertIn("git fetch origin; git merge origin/trunk; then for each file. If this "
+                      "slice did not change the file itself: git checkout origin/trunk -- <file>, "
+                      "or git rm <file> when origin/trunk has no such file. If the file also "
+                      "holds your own changes: do NOT check it out; keep your own changes in it "
+                      "and take out only the old lines. Then git commit.", text)
         self.assertIn('--brings-back "<why>"', text)
         self.assertNotIn("develop", text)
 
     def test_it_shows_five_names_and_counts_the_rest(self):
-        hits = [(f"src/f{i}.go", 2, 1, 2) for i in range(8)]
+        hits = [(f"src/f{i}.go", 2, 1, 2, True, [], True) for i in range(8)]
         text = O.reintroduced_text(hits, "main")
-        self.assertIn("`src/f4.go`", text)
+        self.assertIn("`src/f4.go` (slice", text)
         self.assertNotIn("`src/f5.go`", text)
         self.assertIn("and 3 more", text)
+        self.assertIn("the same for the others", text)
 
     def test_a_path_with_odd_characters_is_cleaned(self):
-        text = O.reintroduced_text([("src/a\nb`.go", 2, 1, 2)], "main")
+        text = O.reintroduced_text([("src/a\nb`.go", 2, 1, 2, True, [], True)], "main")
         self.assertNotIn("\n`", text.split("(slice")[0])
 
 
