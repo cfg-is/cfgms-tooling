@@ -506,6 +506,21 @@ def parse_agent_definition(text):
     return out
 
 
+#: files that a tool writes: their lines are not real content for `real_line`
+GENERATED_RE = re.compile(r"\.pb\.go$|_gen\.go$|\.sum$|lock(\.json|\.yaml)?$|\.lock$")
+_BOILERPLATE_RE = re.compile(r"(import|package|from|using|#include|#import|require)\b")
+
+
+def real_line(text):
+    """True for a line with real content: 12 characters or more (trimmed), with
+    a word in it. A lone brace, an import, a blank line and a generated-code
+    marker are not content."""
+    t = text.strip()
+    return (len(t) >= 12 and re.search(r"[A-Za-z]{3}", t) is not None
+            and not _BOILERPLATE_RE.match(t)
+            and "Code generated" not in t and "DO NOT EDIT" not in t)
+
+
 def public_claim(text):
     """The claim as it goes into a pull request: sanitised like every agent
     text, without a marker that makes GitHub skip the checks (the body can
@@ -1502,7 +1517,12 @@ class EpicSupervisor(sup.Supervisor):
                 return "refused"
         elif parent is not None and not bad:
             hits = self.reintroduced(parent.commit)
-            if hits:
+            why = getattr(req, "brings_back", "")
+            if hits and why:
+                # on purpose: the reason goes to the run state only
+                self.run.append("note", slice=n, brings_back=why,
+                                files=[h[0] for h in hits][:20])
+            elif hits:
                 self.answer(req, False, reason=O.reintroduced_text(hits, self.params["base_branch"]))
                 return "refused"
         if parent is not None and last:
@@ -1723,25 +1743,39 @@ class EpicSupervisor(sup.Supervisor):
 
     def added_lines(self, tree_a, tree_b):
         """{path: {line: count}} of the lines that `tree_b` has and `tree_a`
-        has not (the added lines of `git diff tree_a tree_b`)."""
+        has not (the added lines of `git diff tree_a tree_b`). A line is
+        compared with its spaces and tabs squeezed (gofmt), and a line that
+        the diff also removes, in the same file, is not counted: a line that
+        only changed its spaces or moved is not content that came back."""
         text = self.repo.git("diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0",
                              "--src-prefix=a/", "--dst-prefix=b/", tree_a, tree_b,
                              "--", timeout=600).stdout.decode("utf-8", "replace")
-        out, path = {}, None
+        plus, minus, path, side = {}, {}, None, None
         for ln in text.split("\n"):
             if ln.startswith("+++ "):
-                path = ln[6:] if ln.startswith("+++ b/") else None
-            elif ln.startswith("+") and path is not None:
-                out.setdefault(path, {})
-                out[path][ln[1:]] = out[path].get(ln[1:], 0) + 1
+                path, side = (ln[6:] if ln.startswith("+++ b/") else None), None
+            elif ln.startswith("--- "):
+                side = None
+            elif ln.startswith(("+", "-")) and path is not None:
+                bucket = plus if ln[0] == "+" else minus
+                key = " ".join(ln[1:].split())
+                bucket.setdefault(path, {})
+                bucket[path][key] = bucket[path].get(key, 0) + 1
+        out = {}
+        for path, lines in plus.items():
+            kept = {k: c - minus.get(path, {}).get(k, 0) for k, c in lines.items()}
+            out[path] = {k: c for k, c in kept.items() if c > 0}
         return out
 
     def reintroduced(self, base_commit):
-        """[(path, slice number)] of the files whose added lines in this
-        workspace (measured on `base_commit`) are lines that a merged slice had
-        in one of its versions and that the base branch does not have: content
-        that the merged version took out, brought back by an old branch as
-        the next slice's own change. [] when none, or when git cannot say."""
+        """[(path, slice number, round had, round out)] of the files whose
+        added lines in this workspace (measured on `base_commit`) are lines
+        that a merged slice had in one of its rounds and that the base branch
+        does not have: content that the merged version took out, brought back
+        by an old branch as the next slice's own change. Only lines with real
+        content count (`real_line`). `round had` is the first round that had
+        a line, `round out` the first later round without it. [] when none,
+        or when git cannot say."""
         try:
             merged = sorted((m for m in self.book.slices.values()
                              if m.state == S.MERGED and m.candidates), key=lambda m: m.number)
@@ -1750,14 +1784,18 @@ class EpicSupervisor(sup.Supervisor):
             ws = self.workspace_tree(base_commit)
             if not ws:
                 return []
-            added = self.added_lines(self.repo.tree_of(base_commit), ws)
+            added = {p: {ln: c for ln, c in lines.items() if real_line(ln)}
+                     for p, lines in self.added_lines(self.repo.tree_of(base_commit), ws).items()
+                     if not GENERATED_RE.search(p)}
+            added = {p: lines for p, lines in added.items() if lines}
             if not added:
                 return []
             dev = self.repo.tree_of(self.x["develop"])
             hits = []
             for m in merged:
-                done = set()
-                for cand in m.candidates.values():
+                done, seen = set(), set()
+                for rnd in sorted(m.candidates):
+                    cand = m.candidates[rnd]
                     tree = cand["own_tree"]
                     if tree in done:
                         continue
@@ -1766,9 +1804,10 @@ class EpicSupervisor(sup.Supervisor):
                         self.repo, self.repo.tree_of(cand["own_parent"]), tree)}
                     gone = self.added_lines(dev, tree)
                     for path in sorted(own_paths & set(added) & set(gone)):
-                        if any(len(ln.strip()) >= 4 and gone[path].get(ln, 0) for ln in added[path]):
-                            if (path, m.number) not in hits:
-                                hits.append((path, m.number))
+                        back = {ln for ln in added[path] if gone[path].get(ln, 0)}
+                        if back and (path not in seen):
+                            seen.add(path)
+                            hits.append((path, m.number, rnd, self.round_out(m, rnd, path, back)))
             return hits
         except sup.Interrupted:
             raise
@@ -1776,6 +1815,17 @@ class EpicSupervisor(sup.Supervisor):
             self.note_once(("reintroduced", type(exc).__name__),
                            warning=f"brought-back content not checked: {type(exc).__name__}")
             return []
+
+    def round_out(self, m, rnd, path, lines):
+        """The first round of slice `m` after `rnd` whose own snapshot of
+        `path` has none of `lines`; the last round when none is found."""
+        later = [r for r in sorted(m.candidates) if r > rnd]
+        for r in later:
+            text = self.repo.out("cat-file", "-p", f"{m.candidates[r]['own_tree']}:{path}",
+                                 check=False)
+            if not lines & {" ".join(x.split()) for x in text.split("\n")}:
+                return r
+        return later[-1] if later else rnd
 
     def differing_files(self, s):
         """The files of slice `s` (it has just merged) in which a version of

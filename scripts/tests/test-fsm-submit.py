@@ -206,6 +206,22 @@ class TestCommandAndReader(Case):
             p.kill()
             p.communicate()
 
+    def test_the_command_sends_the_reason_of_brings_back(self):
+        p = self.command(*self.std_args(), "--brings-back", "a part moved from slice 11")
+        (r,) = self.wait_for_request()
+        self.assertEqual(r.brings_back, "a part moved from slice 11")
+        submit.write_answer(self.ctx, 1, r.request_id, accepted=True, round_no=1, files=1)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("--brings-back: a part moved from slice 11", out)
+
+    def test_brings_back_with_a_short_reason_writes_nothing(self):
+        p = self.command(*self.std_args(), "--brings-back", "short")
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--brings-back needs a reason of 10 to 300", out + err)
+        self.assertEqual(submit.scan(self.out).requests, [])
+
     def test_wrong_arguments_exit_2_and_write_nothing(self):
         big = self.tmp / "big.md"
         big.write_bytes(b"x" * (64 * 1024 + 1))
@@ -486,6 +502,23 @@ class TestReaderIsSafe(Case):
         self.assertEqual({r.slice: r.reason for r in s.requests},
                          {1: "claim.md: too_large", 2: "subject.txt: too_large"})
         self.assertEqual(s.ignored, [("3-1", "request.json: too_large")])
+
+    def test_brings_back_is_read_and_an_old_request_without_it_still_works(self):
+        self.request_dir("1-1", request=self.req(1))
+        (r,) = submit.scan(self.out).requests
+        self.assertEqual(r.brings_back, "")
+        shutil.rmtree(self.out / "submit")
+        self.request_dir("1-2", request=self.req(1, brings_back="  moved here from slice 11  "))
+        (r,) = submit.scan(self.out).requests
+        self.assertEqual(r.brings_back, "moved here from slice 11")
+
+    def test_brings_back_has_the_limits_of_unchecked(self):
+        for i, bad in enumerate(["short", "x" * 301, "caf\u00e9 is not ascii", 7, ["a long enough reason"]], 1):
+            shutil.rmtree(self.out / "submit", ignore_errors=True)
+            self.request_dir(f"1-{i}", request=self.req(1, brings_back=bad))
+            (r,) = submit.scan(self.out).requests
+            self.assertEqual(type(r), submit.Refused, bad)
+            self.assertIn("--brings-back needs a reason of 10 to 300", r.reason)
 
     def test_field_checks(self):
         cases = [

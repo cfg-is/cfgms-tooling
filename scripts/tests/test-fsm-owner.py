@@ -671,5 +671,34 @@ class TestTexts(unittest.TestCase):
         self.assertIn("no slice was submitted", O.done_refused_text({}))
 
 
+class TestReintroducedText(unittest.TestCase):
+    HITS = [("src/a.go", 11, 1, 3), ("docs/x.md", 11, 2, 3)]
+
+    def test_it_names_the_files_the_slice_the_rounds_and_the_flag(self):
+        text = O.reintroduced_text(self.HITS, "trunk")
+        self.assertIn("`src/a.go` (slice 11, in round 1, taken out by round 3)", text)
+        self.assertIn("`docs/x.md` (slice 11, in round 2, taken out by round 3)", text)
+        self.assertIn('--brings-back "<why>"', text)
+        self.assertIn("This request used no round.", text)
+
+    def test_it_names_the_base_branch_of_the_run(self):
+        for base in ("trunk", "main", "release/1.2"):
+            text = O.reintroduced_text(self.HITS, base)
+            self.assertIn(f"git checkout origin/{base} -- <file>", text)
+            self.assertIn(f"merge origin/{base}", text)
+        self.assertNotIn("develop", O.reintroduced_text(self.HITS, "trunk"))
+
+    def test_it_shows_five_names_and_counts_the_rest(self):
+        hits = [(f"src/f{i}.go", 2, 1, 2) for i in range(8)]
+        text = O.reintroduced_text(hits, "main")
+        self.assertIn("`src/f4.go`", text)
+        self.assertNotIn("`src/f5.go`", text)
+        self.assertIn("and 3 more", text)
+
+    def test_a_path_with_odd_characters_is_cleaned(self):
+        text = O.reintroduced_text([("src/a\nb`.go", 2, 1, 2)], "main")
+        self.assertNotIn("\n`", text.split("(slice")[0])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

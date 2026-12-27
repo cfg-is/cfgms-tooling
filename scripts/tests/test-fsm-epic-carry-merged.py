@@ -22,6 +22,7 @@ first submit of a new slice from such an old branch.
 
 Run: python3 .claude/tooling/scripts/tests/test-fsm-epic-carry-merged.py
 """
+import json
 import sys
 import time
 import unittest
@@ -38,7 +39,7 @@ def lines(**changed):
     return "package src\n" + "\n".join(rows) + "\n"
 
 
-A1 = lines(l3="one", l15="fifteen")          # round 1 of slice 1: two hunks
+A1 = lines(l3="one", l15="fifteen is a line of real content")          # round 1 of slice 1: two hunks
 A2 = lines(l3="one")                         # round 2: takes the second back
 X = "package src\n// x: added by round 1, deleted by round 2\n"
 B1 = "package src\n// b\n"
@@ -57,16 +58,20 @@ def checkout(tag):
     return EpicRunCase.g("checkout", "-q", "-f", tag)
 
 
-#: slice 1 round 1, slice 2 on it, round 2 of slice 1 from its own branch
-PREFIX = ([{"op": "wait_flag", "name": "go"},
-           write("src/a.go", A1), write("src/x.go", X)] + commit("A1") + [submit(1)]
-          + [write("src/b.go", B1)] + commit("B1") + [submit(2, builds_on=1)]
-          + [{"op": "wait_flag", "name": "r2"}]
-          + [checkout("A1"), write("src/a.go", A2), {"op": "delete", "path": "src/x.go"}]
-          + commit("A2") + [submit(1)])
+def prefix(x=X, name="src/x.go", a2=A2):
+    """slice 1 round 1, slice 2 on it, round 2 of slice 1 from its own branch"""
+    return ([{"op": "wait_flag", "name": "go"},
+             write("src/a.go", A1), write(name, x)] + commit("A1") + [submit(1)]
+            + [write("src/b.go", B1)] + commit("B1") + [submit(2, builds_on=1)]
+            + [{"op": "wait_flag", "name": "r2"}]
+            + [checkout("A1"), write("src/a.go", a2), {"op": "delete", "path": name}]
+            + commit("A2") + [submit(1)])
 
 
-class TestAfterTheParentMerged(EpicRunCase):
+PREFIX = prefix()
+
+
+class Helpers(EpicRunCase):
     def add_comment(self, number, body, author):
         st = self.f.gh()
         for p in st["prs"]:
@@ -94,6 +99,16 @@ class TestAfterTheParentMerged(EpicRunCase):
         self.add_comment(pr2["number"], FAIL, "fsm-bot")
         return base0
 
+    def run_to_the_first_submit_of_slice_3(self, plan_prefix, turn):
+        self.f.plan({"owner": [plan_prefix, turn, [DONE]]})
+        self.launch()
+        self.flag("go")
+        self.wait_state(2, "WAIT_PARENT")
+        self.flag("r2")
+        self.wait_for("the carry of slice 2", lambda: self.status(2).get("carries") == 1
+                      and self.status(2).get("state") == "WAIT_PARENT")
+        self.merge(self.wait_pr(1))
+
     def check_slice_2(self):
         """Slice 2 is published again, and its branch holds its own change only."""
         self.wait_for("round 2 of slice 2", lambda: self.status(2).get("round") == 2
@@ -112,6 +127,9 @@ class TestAfterTheParentMerged(EpicRunCase):
         self.assertIn("This request used no round", out)
         return out
 
+
+
+class TestAfterTheParentMerged(Helpers):
     def test_the_event_of_the_merge_names_the_files_that_an_older_version_has(self):
         self.to_review_fail([[checkout("B1"), write("src/b.go", B1B), submit(2)], [DONE]])
         self.check_slice_2()
@@ -188,9 +206,10 @@ class TestAfterTheParentMerged(EpicRunCase):
         self.wait_for("the refused submit", lambda: len(self.submits()) >= 4)
         out = self.submits()[3]["output"]
         self.assertEqual(self.submits()[3]["exit"], 1, out)
-        self.assertIn("`src/a.go` (slice 1)", out)
-        self.assertIn("`src/x.go` (slice 1)", out)
+        self.assertIn("`src/a.go` (slice 1, in round 1, taken out by round 2)", out)
+        self.assertIn("`src/x.go` (slice 1, in round 1, taken out by round 2)", out)
         self.assertIn("git checkout origin/develop -- <file>", out)
+        self.assertIn('--brings-back "<why>"', out)
         self.assertIn("This request used no round", out)
         self.wait_pr(3)
         head3 = self.f.remote_head("feature/epic-900-slice-3")

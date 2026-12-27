@@ -564,10 +564,20 @@ submit. A FAILED slice ends the whole run as FAILED.
     named and uses no round. A slice with no record (a first submit) cannot
     be measured so: its added lines are compared with the lines that a merged
     slice had in one of its versions and the base branch lacks
-    (`reintroduced`); a hit is refused, with the files and the slice named,
-    and uses no round. The owner takes those files from the base branch or
-    removes the lines. To bring such content back on purpose the owner writes
-    it in a new way: the supervisor cannot tell it from the old content. The
+    (`reintroduced`); a hit is refused, with the files, the slice, the round
+    that had the lines and the round that took them out named, and uses no
+    round. Only lines with real content count (`real_line`: 12 characters or
+    more, a word in them, no import or package line, no generated-code marker;
+    not in generated files). A line is compared with its spaces squeezed, and a
+    line that the same diff also removes does not count. The owner takes the
+    files from the base branch or removes the lines. To bring the content back
+    on purpose (a part moved to a later slice) the owner submits with
+    `slice-submit --brings-back "<why>"` (10 to 300 printable characters, the
+    limits of `--unchecked`): the submit is taken, the reason and the files go
+    to the run state (a `note` record) and nowhere public. A slice-submit
+    without the flag works as before. On the 260 first submits of 71 old runs
+    the rule refuses 4, and every one is content that a slice delivers on
+    purpose after it left an earlier slice. The
     event of the merge (`slice m: MERGED`) names up to 5 files in which a
     version of slice m that a workspace may hold differs from the base
     branch. This is the same for a parent that merged at a newer round than

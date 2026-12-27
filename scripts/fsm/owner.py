@@ -242,15 +242,18 @@ def parent_versions_text(number, rnd, parent, parent_round):
 
 def reintroduced_text(hits, base):
     """The answer to a submit whose diff brings back content that a slice took
-    out before it merged. `hits` is [(path, slice)]. No round."""
-    names = ", ".join(f"`{_clean_path(p)}` (slice {int(m)})" for p, m in list(hits)[:5])
+    out before it merged. `hits` is [(path, slice, round_had, round_out)]: the
+    slice had the content in round `round_had` and took it out by round
+    `round_out`. No round."""
+    names = ", ".join(f"`{_clean_path(p)}` (slice {int(m)}, in round {int(r)}, taken out by "
+                      f"round {int(o)})" for p, m, r, o in list(hits)[:5])
     more = f" and {len(hits) - 5} more" if len(hits) > 5 else ""
     return (f"the workspace holds content that a slice took out before it merged, and this "
-            f"submit would bring it back as your change: {names}{more}. Take these files from "
-            f"origin/{base} (git checkout origin/{base} -- <file>), or merge origin/{base} and "
-            f"remove those lines, then submit again. To bring the content back on purpose, "
-            f"write it in a new way: the supervisor cannot tell it from the old one. This "
-            f"request used no round.")
+            f"submit would bring it back as your change: {names}{more}. If it came from an "
+            f"old branch, take these files from origin/{base} (git checkout origin/{base} "
+            f"-- <file>), or merge origin/{base} and remove those lines, then submit again. "
+            f'If you bring it back on purpose (a part moved to this slice), submit again '
+            f'with --brings-back "<why>". This request used no round.')
 
 
 def early_refusal_text(dev, conflicted, base):
