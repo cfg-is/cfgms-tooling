@@ -166,6 +166,49 @@ def ensure_token(login, agy_bin, agy_home):
         return read_login_token(login)
 
 
+# Answered on the host with a fixed body; never forwarded. Their real answers can hold the account's
+# name, email or picture, and the container reads hostile text.
+NEUTRAL = {
+    "/v1internal:fetchUserInfo": b"{}",
+    "/v1internal:fetchAdminControls": b"{}",
+}
+# loadCodeAssist is needed (it names the project). Its answer is scrubbed of anything about the account.
+SCRUB_PATHS = {"/v1internal:loadCodeAssist"}
+IDENTITY_KEY = re.compile(r"(e-?mail|picture|photo|avatar|given_?name|family_?name|full_?name|display_?name|user_?name|account_?name)", re.I)
+EMAIL_LIKE = re.compile(r"[^\s\"']+@[^\s\"']+")
+MAX_SCRUB_BYTES = 4 << 20
+
+
+def scrub_identity(node):
+    """Return (clean node, number of fields removed). Drops identity keys and any text with an email in it."""
+    removed = 0
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            if IDENTITY_KEY.search(str(k)) and not isinstance(v, (dict, list)):
+                removed += 1
+                continue
+            c, n = scrub_identity(v)
+            removed += n
+            out[k] = c
+        return out, removed
+    if isinstance(node, list):
+        out = []
+        for v in node:
+            c, n = scrub_identity(v)
+            removed += n
+            out.append(c)
+        return out, removed
+    if isinstance(node, str) and EMAIL_LIKE.search(node):
+        return "", 1
+    return node, 0
+
+
+def clean_key(method, path):
+    """Method and path only, cut and cleaned, for the counters."""
+    return re.sub(r"[^A-Za-z0-9/:._ -]", "?", f"{method[:10]} {path}")[:120]
+
+
 class Stats:
     """Counters only. Never a header, a body, a query or a token."""
 
@@ -173,7 +216,7 @@ class Stats:
         self.path = path
         self.lock = threading.Lock()
         self.d = {"requests": 0, "forwarded": 0, "refused": 0, "refused_paths": [], "paths": {}, "body_keys": [],
-                  "tool_keys": [], "stripped_server_tools": 0, "uninspected_bodies": 0, "body_types": [], "no_token": 0, "upstream_errors": 0}
+                  "tool_keys": [], "stripped_server_tools": 0, "uninspected_bodies": 0, "body_types": [], "no_token": 0, "upstream_errors": 0, "answered_locally": 0, "scrubbed_fields": 0}
 
     def add(self, **inc):
         with self.lock:
@@ -181,13 +224,13 @@ class Stats:
                 self.d[k] += v
 
     def note_path(self, method, path):
-        key = f"{method} {path}"[:120]
+        key = clean_key(method, path)
         with self.lock:
             if key in self.d["paths"] or len(self.d["paths"]) < 30:
                 self.d["paths"][key] = self.d["paths"].get(key, 0) + 1
 
     def refused(self, method, path):
-        key = f"{method} {path}"[:120]
+        key = clean_key(method, path)
         with self.lock:
             self.d["refused"] += 1
             if key not in self.d["refused_paths"] and len(self.d["refused_paths"]) < 20:
@@ -309,6 +352,12 @@ HOP = {"connection", "keep-alive", "proxy-connection", "transfer-encoding", "te"
        "authorization", "content-length", "expect"}
 
 
+def _reply_body(tls, data, status=200):
+    head = (f"HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {len(data)}\r\n"
+            "Connection: close\r\n\r\n")
+    tls.sendall(head.encode("latin-1") + data)
+
+
 def handle(conn, ctx, login_file, stats, counter, renew):
     try:
         conn.settimeout(120)
@@ -367,6 +416,11 @@ def handle(conn, ctx, login_file, stats, counter, renew):
             stats.note_keys("tool_keys", tkeys)
             if removed:
                 stats.add(stripped_server_tools=removed)
+        if path in NEUTRAL and method == "POST":
+            stats.add(answered_locally=1)
+            stats.flush()
+            _reply_body(tls, NEUTRAL[path])
+            return
         token = ensure_token(login_file, renew[0], renew[1])
         if token is None:
             stats.add(no_token=1)
@@ -381,6 +435,20 @@ def handle(conn, ctx, login_file, stats, counter, renew):
             up.request(method, target, body=body, headers=out_headers)
             resp = up.getresponse()
             stats.add(forwarded=1)
+            if path in SCRUB_PATHS:
+                raw = resp.read(MAX_SCRUB_BYTES + 1)
+                try:
+                    if len(raw) > MAX_SCRUB_BYTES or resp.getheader("Content-Encoding"):
+                        raise ValueError("not inspectable")
+                    clean, n = scrub_identity(json.loads(raw.decode("utf-8")))
+                except ValueError:
+                    stats.add(upstream_errors=1)
+                    _reply(tls, 502, "Bad Gateway")
+                    return
+                stats.add(scrubbed_fields=n)
+                _reply_body(tls, json.dumps(clean).encode("utf-8"), resp.status)
+                stats.flush()
+                return
             rh = [(k, v) for k, v in resp.getheaders() if k.lower() not in HOP]
             head_out = f"HTTP/1.1 {resp.status} {resp.reason}\r\n" + "".join(f"{k}: {v}\r\n" for k, v in rh) + "Connection: close\r\n\r\n"
             tls.sendall(head_out.encode("latin-1", "replace"))
