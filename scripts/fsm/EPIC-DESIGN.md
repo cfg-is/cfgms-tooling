@@ -436,6 +436,77 @@ submit. A FAILED slice ends the whole run as FAILED.
   read, the file says that, and the wake goes on. The event names
   the file; no log text is in an event. The owner gets no write or rerun
   power.
+
+  **One rerun before the wake** (`ciflake.py`; epic.py `ci_rerun_*`). When a
+  slice in LANDING gets `checks_failed` for a head, the supervisor first
+  judges the failure (no model). It reruns the failed jobs once, without a
+  wake and without a round, when every real failure is one of: a failing Go
+  test (`--- FAIL` in plain output, a `fail` event of `go test -json`, a shard
+  line of the sharded api test) in a package that the slice does not change
+  (the slice's diff, `GhCLI.compare_files`; a change of `go.mod`, `go.sum`,
+  `Makefile` or `.github/` changes every package; a change of a package's
+  test or test data counts as a change of it); a test that an open cfgms
+  issue with the labels `flaky` and `internal` names (`validator.flake_tests`,
+  the same reading the validator's flake rerun uses); or a runner fault (a
+  lost runner, a failed download), found only on a runner error line.
+  It wakes the owner at once, as before, for anything else: a build or compile
+  error, lint, CodeQL or another app's check, a job that timed out or
+  started badly, a data race, a panic, a Go test timeout, a job with no
+  failing test in its log, a log or a diff that cannot be read. `Build Gate`
+  and `unit-tests` (`CFGMS_FSM_CI_RERUN_AGGREGATORS` adds names) fail only
+  because jobs they need failed, and cancelled jobs are a job's 15-minute
+  limit or a fail-fast sibling: neither decides, but their workflow runs are
+  rerun with the rest, and a head whose only failures are such jobs is not
+  rerun. The rerun is `POST .../actions/runs/<id>/rerun-failed-jobs` for each
+  failed workflow run (GitHub also runs the jobs that need the failed ones);
+  GitHub refuses a run with a job still in progress, so the supervisor waits
+  until the failed runs ended (`CFGMS_FSM_CI_RERUN_WAIT_SECS`, 3600; then the
+  owner is woken). At most one rerun that the supervisor makes for each head sha, and none for
+  a run that has `run_attempt` above 1 (somebody ran it again): the decision and
+  every step are `note` records with a `ci_rerun` dict in `state.jsonl`
+  (phases `waiting`, `requested`, `passed`, `failed_again`, `refused`,
+  `not_started`, `timed_out`, `skipped`), and the request is recorded before
+  it is sent, so a restart never sends a second one. While the rerun is
+  asked for or runs, the slice stays in LANDING and the old failed rollup
+  (`checks_failed` only; see below) wakes no one: the supervisor compares `run_attempt` of each run with the
+  attempt recorded at the request, and counts the rerun as started only when
+  every run has a newer attempt (`CFGMS_FSM_CI_RERUN_START_SECS`, 600: a
+  rerun that GitHub never shows wakes the owner; `..._FINISH_SECS`, 7200:
+  the same for one that does not end). Runs that passed while the rollup
+  still says failed get `CFGMS_FSM_CI_RERUN_SETTLE_SECS` (180) to catch up.
+  When the rerun passed, the `passed` note names the tests, packages and jobs
+  (flakes can be counted from it); no issue is created by code. When it
+  failed again, the owner is woken as before and the top of `checks.log` says
+  that the jobs were run again once and which tests failed both times or only
+  once. The rerun uses no wake and no round, writes no public text, and is the
+  same in a private run. `CFGMS_FSM_CI_RERUN=0` turns it off. A head that is
+  not in LANDING (the owner already woken for another signal) is not rerun.
+  Only "no signal" and `checks_failed` are held while the rerun is asked for
+  or runs: a conflict, a trusted review FAIL, a removal from the merge queue
+  (also when the failed rollup of the old attempt hides it) and a closed or
+  merged pull request act at once. All the GitHub reads of one decision share
+  one deadline (`CFGMS_FSM_CI_RERUN_DECIDE_SECS`, 60); when it is over, the
+  owner is woken as before. A run with `run_attempt` above 1 was run again by
+  somebody: it is not run again. A runner fault counts only on a runner error
+  line (`##[error]`) that is not followed by `Process completed with exit
+  code` of a command; a retry warning does not count.
+  **Limit of the package rule.** It looks at the packages the slice changes,
+  not at the packages that import them. A failure that a change of a package
+  the failing test imports caused is not told from a flake. Measured on 46
+  heads (first attempt, 67 saved logs): 16 were rerun, 9 of those were green
+  after a later rerun, 1 stayed red (a dispatcher test that imports a package
+  the slice changed), 6 had no later rerun to read; 29 woke the owner at once.
+  A closure over imports was tried and left 2 of 46 heads to rerun, so it
+  was not kept. A wrong rerun costs one CI cycle when the failure is the same
+  every time: the rerun fails again and the owner is woken as before. A slice
+  can also cause a failure in an importing package that comes and goes with
+  timing. That one can pass on the rerun and the slice can merge; the merge
+  queue still runs after it. The `passed` note records each rerun that turned
+  green (slice, head, job names, failing package and test names), so the tests
+  that come and go can be counted later from `state.jsonl`.
+  **Permission.** `POST .../rerun-failed-jobs` needs `actions: write` on the
+  token of `gh`. Nothing checks it up front. When it is missing, GitHub
+  refuses, the head gets a `refused` note and the owner is woken as before.
 - **Round budget** **[P]**: each slice may have at most N rounds; default 3,
   the story run's `fix_budget`, recorded and changeable. A submit past the
   budget ends the run: `FAILED(slice_budget)`. The owner's work is kept on

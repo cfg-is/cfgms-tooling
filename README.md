@@ -954,7 +954,13 @@ See `scripts/fsm/DESIGN.md` §7.1.
 An owner cannot read CI job logs from its container (GitHub serves them
 only to a signed-in request). When its checks fail, the
 supervisor copies the failed CI job logs to `/fsm/context/slices/<n>/checks.log`
-for it (`scripts/fsm/cilog.py`). When orc finds more (a develop defect, a
+for it (`scripts/fsm/cilog.py`). Before that, for a failure that looks like a
+flake (every failure is a failing Go test in a package the slice does not
+change, a test an open `flaky`+`internal` issue names, or a runner fault), the
+supervisor runs the failed jobs again once for the head, with no model, wake or
+round, and wakes the owner only if they fail again; `checks.log` then says
+which tests failed both times (`scripts/fsm/ciflake.py`, `EPIC-DESIGN.md`
+§LANDING; `CFGMS_FSM_CI_RERUN=0` turns it off). When orc finds more (a develop defect, a
 cause outside the log), it writes what it found as a note in the epic's own folder of the memory clone,
 `<memory_dir>/areas/<area>/epics/<epic>/orc-*.md`. Then:
 

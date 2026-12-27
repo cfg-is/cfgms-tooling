@@ -42,6 +42,13 @@ def scrubbed_env(extra=None):
     return env
 
 
+def rerun_refused(text):
+    """True when the error text of `rerun_failed_jobs` is an answer of GitHub
+    that refuses the request (HTTP 403, 404, 409 or 422), false for a timeout
+    or any other call that gave no clear answer."""
+    return re.search(r"HTTP (403|404|409|422)\b", text or "") is not None
+
+
 class DockerError(RuntimeError):
     pass
 
@@ -340,8 +347,8 @@ class GhCLI:
                                f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return proc
 
-    def _json(self, args):
-        return json.loads(self._gh(args).stdout.decode() or "null")
+    def _json(self, args, timeout=120):
+        return json.loads(self._gh(args, timeout=timeout).stdout.decode() or "null")
 
     def api_json(self, path):
         """GET `path` of the REST API (any repository the token can read).
@@ -487,15 +494,11 @@ class GhCLI:
     #: The most bytes of one job log kept (its tail).
     JOB_LOG_CAP = 8 * 1024 * 1024
 
-    def failed_check_jobs(self, sha, timeout=60, deadline=None):
-        """The failed GitHub Actions jobs of a commit: ([{"id", "name",
-        "conclusion"}], complete), failed ones before cancelled ones (a
-        check run of GitHub Actions has the job's id). `complete` is False
-        when not every check run was listed: more than CHECK_RUN_PAGES
-        pages, a later page could not be read, or `deadline` (a
-        time.monotonic() value) passed. Each page read takes at most
-        `timeout` seconds and ends by `deadline`. None when the first page
-        cannot be read."""
+    def _check_runs(self, sha, timeout, deadline):
+        """The raw check runs of a commit and GitHub's total, read page by
+        page (at most CHECK_RUN_PAGES of 100; each page read takes at most
+        `timeout` seconds and ends by `deadline`, a time.monotonic() value),
+        or None when the first page cannot be read."""
         runs, total = [], None
         for page in range(1, self.CHECK_RUN_PAGES + 1):
             left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
@@ -515,8 +518,106 @@ class GhCLI:
             runs.extend(batch)
             if len(batch) < 100 or len(runs) >= total:
                 break
-        if total is None:
+        return None if total is None else (runs, total)
+
+    _RUN_ID_RE = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+
+    def head_checks(self, sha, timeout=60, deadline=None):
+        """Every check run of a commit: ([{"id", "name", "status",
+        "conclusion", "app", "run"}], complete). `run` is the id of the
+        GitHub Actions workflow run of a job (from its URL), else None;
+        `complete` as in failed_check_jobs. None when the first page cannot
+        be read."""
+        got = self._check_runs(sha, timeout, deadline)
+        if got is None:
             return None
+        runs, total = got
+        out = []
+        for r in runs:
+            try:
+                m = self._RUN_ID_RE.search(str(r.get("details_url") or r.get("html_url") or ""))
+                out.append({"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
+                            "status": str(r.get("status") or ""),
+                            "conclusion": str(r.get("conclusion") or ""),
+                            "app": str((r.get("app") or {}).get("slug") or ""),
+                            "run": int(m.group(1)) if m else None})
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out, len(runs) >= total
+
+    def run_info(self, run_id, timeout=60):
+        """{"attempt", "status", "conclusion"} of a GitHub Actions workflow
+        run, or None when it cannot be read."""
+        try:
+            proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/actions/runs/{int(run_id)}"],
+                            timeout=timeout, check=False)
+            if proc.returncode != 0:
+                return None
+            d = json.loads(proc.stdout.decode())
+            return {"attempt": int(d["run_attempt"]), "status": str(d.get("status") or ""),
+                    "conclusion": str(d.get("conclusion") or "")}
+        except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+            return None
+
+    def rerun_failed_jobs(self, run_id, timeout=60):
+        """Ask GitHub to run the failed jobs of a workflow run, and the jobs
+        that need them, again: POST .../actions/runs/<id>/rerun-failed-jobs.
+        GitHub refuses (403) a run that is still in progress. Returns (ok,
+        the end of the error text). `rerun_refused(text)` tells a refusal of
+        GitHub from a call that has no clear answer (a timeout, no network)."""
+        try:
+            proc = self._gh(["api", "-X", "POST",
+                             f"repos/{self.repo}/actions/runs/{int(run_id)}/rerun-failed-jobs"],
+                            timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return False, "timeout"
+        return proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-200:]
+
+    #: The most pages of changed files read (100 a page): 3000 files.
+    COMPARE_PAGES = 30
+
+    def compare_files(self, base, head, timeout=60, deadline=None):
+        """The paths changed between `base` (a ref or a sha) and `head`, as
+        the pull request shows them (merge base to head; a renamed file gives
+        both paths), or None when they cannot be read, are more than
+        COMPARE_PAGES pages, or `deadline` (a time.monotonic() value) passes."""
+        out = []
+        for page in range(1, self.COMPARE_PAGES + 1):
+            left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if left < 1:
+                return None
+            try:
+                proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/compare/{base}...{head}",
+                                 "-f", "per_page=100", "-f", f"page={page}"],
+                                timeout=left, check=False)
+                if proc.returncode != 0:
+                    return None
+                batch = json.loads(proc.stdout.decode())["files"]
+                if not isinstance(batch, list):
+                    return None
+                for f in batch:
+                    out.append(str(f["filename"]))
+                    if f.get("previous_filename"):
+                        out.append(str(f["previous_filename"]))
+            except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                return None
+            if len(batch) < 100:
+                return out
+        return None
+
+    def failed_check_jobs(self, sha, timeout=60, deadline=None):
+        """The failed GitHub Actions jobs of a commit: ([{"id", "name",
+        "conclusion"}], complete), failed ones before cancelled ones (a
+        check run of GitHub Actions has the job's id). `complete` is False
+        when not every check run was listed: more than CHECK_RUN_PAGES
+        pages, a later page could not be read, or `deadline` (a
+        time.monotonic() value) passed. Each page read takes at most
+        `timeout` seconds and ends by `deadline`. None when the first page
+        cannot be read."""
+        got = self._check_runs(sha, timeout, deadline)
+        if got is None:
+            return None
+        runs, total = got
         jobs = []
         for r in runs:
             conclusion = str(r.get("conclusion") or "")
@@ -662,7 +763,7 @@ query($owner: String!, $name: String!, $label: String!) {
   }
 }"""
 
-    def open_flake_issues(self, label="flaky", poster=None):
+    def open_flake_issues(self, label="flaky", poster=None, timeout=120):
         """{"trusted": login, "issues": [...]} for validator.flake_tests: the
         open issues with the flake label, each {number, title, body, state,
         labels: [names], label_events: [{at, actor, label}], renames:
@@ -687,7 +788,8 @@ query($owner: String!, $name: String!, $label: String!) {
             raise RuntimeError("no trusted login")
         owner, name = self.repo.split("/", 1)
         data = self._json(["api", "graphql", "-f", f"query={self.FLAKE_QUERY}",
-                           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"label={label}"])
+                           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"label={label}"],
+                          timeout=timeout)
         issues = (((data or {}).get("data") or {}).get("repository") or {}).get("issues")
         if not isinstance(issues, dict) or not isinstance(issues.get("nodes"), list):
             raise RuntimeError("flake issue query returned no issues")
