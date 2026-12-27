@@ -168,21 +168,37 @@ def ensure_token(login, agy_bin, agy_home):
 
 # Answered on the host with a fixed body; never forwarded. Their real answers can hold the account's
 # name, email or picture, and the container reads hostile text.
-NEUTRAL = {
-    "/v1internal:fetchUserInfo": b"{}",
-    "/v1internal:fetchAdminControls": b"{}",
-}
 # loadCodeAssist is needed (it names the project). Its answer is scrubbed of anything about the account.
 SCRUB_FIRST = {"/v1internal:loadCodeAssist"}  # the answer to this call tells which project is this run's
-SCRUB_PATHS = {"/v1internal:loadCodeAssist", "/v1internal:fetchAvailableModels"}
+SCRUB_PATHS = {"/v1internal:loadCodeAssist", "/v1internal:fetchAvailableModels", "/v1internal:fetchUserInfo",
+               "/v1internal:fetchAdminControls"}
 IDENTITY_KEY = re.compile(r"(e-?mail|picture|photo|avatar|given_?name|family_?name|full_?name|user_?name)", re.I)
-EMAIL_LIKE = re.compile(r"[^\s\"']+@[^\s\"']+")
+EMAIL_LIKE = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}")
 MAX_SCRUB_BYTES = 4 << 20
 MAX_CONNECTIONS = 32
 # Request headers that may pass from the container. All others are dropped (names are counted).
 # No Authorization (the host puts it in), no Accept-Encoding (an answer we scrub must be plain),
 # no X-Goog-User-Project, no X-HTTP-Method-Override.
 HEADER_ALLOW = {"content-type", "accept", "user-agent", "x-goog-api-client"}
+# agy sends this one itself. The container holds dummy values only, so the value can hold nothing of the
+# account; it passes when it is short and plain, else it is dropped.
+HEADER_PLAIN = {"x-aicode-account-track"}
+PLAIN_VALUE = re.compile(r"^[A-Za-z0-9_.:=+/ ,-]{1,200}$")
+
+
+def header_form(value):
+    """Length and form of a header value, never the value."""
+    if re.fullmatch(r"[0-9a-f]+", value):
+        form = "hex"
+    elif re.fullmatch(r"[0-9]+", value):
+        form = "numeric"
+    elif re.fullmatch(r"[A-Za-z0-9+/=_-]+", value):
+        form = "base64ish"
+    elif PLAIN_VALUE.match(value):
+        form = "plain-text"
+    else:
+        form = "other"
+    return f"len={len(value)} {form}"
 
 
 IDENTITY_KEY_STRICT = re.compile(IDENTITY_KEY.pattern[:-1] + r"|display_?name|account_?name)", re.I)
@@ -255,6 +271,62 @@ def body_refusal(body, counter):
     return None
 
 
+# Answers are not cut: every key stays, only the VALUES that are about the account change.
+REPLACE_PATHS = {"/v1internal:fetchUserInfo", "/v1internal:fetchAdminControls", "/v1internal:loadCodeAssist",
+                 "/v1internal:fetchAvailableModels"}
+ID_PATHS = {"/v1internal:fetchUserInfo", "/v1internal:fetchAdminControls"}  # ids get a dummy of the same form
+NEUTRAL_EMAIL = "user@example.com"
+EMAIL_KEY = re.compile(r"e-?mail", re.I)
+PICTURE_KEY = re.compile(r"(picture|photo|avatar)", re.I)
+NAME_KEY = re.compile(r"(given_?name|family_?name|full_?name|user_?name|display_?name|account_?name|^name$)", re.I)
+ID_KEY = re.compile(r"(^id$|^sub$|[a-z0-9]Id$|_id$)")
+
+
+def same_form(text):
+    """A fixed dummy of the same length and form: digits stay digits, letters stay letters (same case)."""
+    return "".join("1" if c.isdigit() else ("a" if c.islower() else ("A" if c.isupper() else c)) for c in text)
+
+
+# loadCodeAssist and fetchAvailableModels hold tier and model names: only account names change there
+NAME_KEY_ACCOUNT = re.compile(r"(given_?name|family_?name|full_?name|user_?name|account_?name)", re.I)
+
+
+def neutralize(node, ids, names, key="", name_re=None):
+    """Return (clean node, number of values replaced): same keys, same shape, neutral values."""
+    removed = 0
+    if isinstance(node, dict):
+        out = {}
+        for k, v in node.items():
+            c, n = neutralize(v, ids, names, str(k), name_re)
+            removed += n
+            out[k] = c
+        return out, removed
+    if isinstance(node, list):
+        out = []
+        for v in node:
+            c, n = neutralize(v, ids, names, key, name_re)
+            removed += n
+            out.append(c)
+        return out, removed
+    if isinstance(node, bool) or node is None:
+        return node, 0
+    new = node
+    if EMAIL_KEY.search(key) and isinstance(node, str):
+        new = NEUTRAL_EMAIL
+    elif PICTURE_KEY.search(key) and isinstance(node, str):
+        new = ""
+    elif (name_re or NAME_KEY).search(key) and isinstance(node, str):
+        new = "user"
+    elif ids and ID_KEY.search(key) and isinstance(node, (str, int)):
+        new = same_form(node) if isinstance(node, str) else int("1" * len(str(abs(node))))
+    elif isinstance(node, str) and EMAIL_LIKE.search(node):
+        new = EMAIL_LIKE.sub(NEUTRAL_EMAIL, node)
+    if new != node:
+        names.append(re.sub(r"[^A-Za-z0-9_.-]", "?", key or "<list item>")[:40])
+        return new, 1
+    return node, 0
+
+
 def clean_key(method, path):
     """Method and path only, cut and cleaned, for the counters."""
     return re.sub(r"[^A-Za-z0-9/:._ -]", "?", f"{method[:10]} {path}")[:120]
@@ -267,7 +339,7 @@ class Stats:
         self.path = path
         self.lock = threading.Lock()
         self.d = {"refused_projects": 0, "refused_models": [], "refused_connections": 0, "dropped_headers": [], "requests": 0, "forwarded": 0, "refused": 0, "refused_paths": [], "paths": {}, "body_keys": [],
-                  "tool_keys": [], "stripped_server_tools": 0, "uninspected_bodies": 0, "body_types": [], "no_token": 0, "upstream_errors": 0, "answered_locally": 0, "scrubbed_fields": 0, "scrubbed_keys": []}
+                  "tool_keys": [], "stripped_server_tools": 0, "uninspected_bodies": 0, "body_types": [], "no_token": 0, "upstream_errors": 0, "answered_locally": 0, "scrubbed_fields": 0, "scrubbed_keys": [], "header_forms": []}
 
     def add(self, **inc):
         with self.lock:
@@ -286,6 +358,13 @@ class Stats:
             self.d["refused"] += 1
             if key not in self.d["refused_paths"] and len(self.d["refused_paths"]) < 20:
                 self.d["refused_paths"].append(key)
+
+    def note_status(self, method, path, status):
+        key = clean_key(method, path) + " " + str(int(status))
+        with self.lock:
+            st = self.d.setdefault("statuses", {})
+            if key in st or len(st) < 40:
+                st[key] = st.get(key, 0) + 1
 
     def refused_body(self, kind, value):
         with self.lock:
@@ -496,36 +575,40 @@ def handle(conn, ctx, login_file, stats, counter, renew):
                 stats.flush()
                 _reply(tls, 403, "Refused")
                 return
-        if path in NEUTRAL and method == "POST":
-            stats.add(answered_locally=1)
-            stats.flush()
-            _reply_body(tls, NEUTRAL[path])
-            return
         token = ensure_token(login_file, renew[0], renew[1])
         if token is None:
             stats.add(no_token=1)
             stats.flush()
             _reply(tls, 401, "No Token")
             return
-        out_headers = {k: v for k, v in headers if k.lower() in HEADER_ALLOW}
+        out_headers = {k: v for k, v in headers if k.lower() in HEADER_ALLOW
+                       or (k.lower() in HEADER_PLAIN and PLAIN_VALUE.match(v))}
+        stats.note_keys("header_forms", [f"{clean_key('', k)[:40].strip()}: {header_form(v)}" for k, v in headers
+                                         if k.lower() in HEADER_PLAIN])
         stats.note_keys("dropped_headers", [clean_key("", k)[:40].strip() for k, _ in headers
-                                            if k and k.lower() not in HEADER_ALLOW and k.lower() not in HOP
+                                            if k and k.lower() not in HEADER_ALLOW and k.lower() not in HEADER_PLAIN and k.lower() not in HOP
                                             and k.lower() != "content-length"])
         out_headers["Authorization"] = "Bearer " + token
+        out_headers["Accept-Encoding"] = "identity"
         out_headers["Content-Length"] = str(len(body))
         up = connect_upstream()
         try:
             up.request(method, target, body=body, headers=out_headers)
             resp = up.getresponse()
             stats.add(forwarded=1)
+            stats.note_status(method, path, resp.status)
             if path in SCRUB_PATHS:
                 raw = resp.read(MAX_SCRUB_BYTES + 1)
                 try:
                     if len(raw) > MAX_SCRUB_BYTES or resp.getheader("Content-Encoding"):
                         raise ValueError("not inspectable")
                     gone = []
-                    clean, n = scrub_identity(json.loads(raw.decode("utf-8")),
-                                              IDENTITY_KEY_STRICT if path in SCRUB_FIRST else None, gone)
+                    parsed = json.loads(raw.decode("utf-8"))
+                    if path in REPLACE_PATHS:
+                        clean, n = neutralize(parsed, path in ID_PATHS, gone,
+                                              name_re=None if path in ID_PATHS else NAME_KEY_ACCOUNT)
+                    else:
+                        clean, n = scrub_identity(parsed, IDENTITY_KEY_STRICT if path in SCRUB_FIRST else None, gone)
                     stats.note_keys("scrubbed_keys", gone)
                 except ValueError:
                     stats.add(upstream_errors=1)

@@ -82,7 +82,7 @@ class Upstream(http.server.BaseHTTPRequestHandler):
         n = int(self.headers.get("Content-Length", "0"))
         body = self.rfile.read(n)
         Upstream.seen.append({"path": self.path, "auth": self.headers.get("Authorization"), "body": body,
-                              "names": [k.lower() for k in self.headers.keys()], "ae": self.headers.get("Accept-Encoding"),
+                              "names": [k.lower() for k in self.headers.keys()], "x_track": self.headers.get("X-Aicode-Account-Track"), "ae": self.headers.get("Accept-Encoding"),
                               "auths": self.headers.get_all("Authorization") or [],
                               "host": self.headers.get("Host"), "x": self.headers.get("X-Test")})
         if self.path.startswith("/v1internal:streamGenerateContent"):
@@ -93,15 +93,24 @@ class Upstream(http.server.BaseHTTPRequestHandler):
                 self.wfile.write(b"%x\r\n%s\r\n" % (len(part), part))
             self.wfile.write(b"0\r\n\r\n")
         elif self.path.startswith("/v1internal:loadCodeAssist"):
-            data = json.dumps({"cloudaicompanionProject": "proj-1", "currentTier": {"id": "free-tier"},
+            data = json.dumps({"cloudaicompanionProject": "proj-1", "currentTier": {"id": "free-tier", "name": "Free"},
                                "email": "who@example.com", "picture": "https://x/y.png",
-                               "note": "mail who@example.com now", "nested": {"displayName": "Who Ever", "keep": 1}}).encode()
+                               "note": "mail who@example.com now",
+                               "nested": {"displayName": "Who Ever", "keep": 1, "fullName": "Jo Doe"}}).encode()
+            self.send_response(200)
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+        elif self.path.startswith(("/v1internal:fetchUserInfo", "/v1internal:fetchAdminControls")):
+            data = json.dumps({"email": "who@example.com", "name": "Who Ever", "picture": "http://x/p.png", "id": "AbC123",
+                               "userId": 987654, "isAdmin": True, "tier": "FREE", "orgs": [{"orgId": "org42"}]}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
             self.wfile.write(data)
         elif self.path.startswith("/v1internal:fetchAvailableModels"):
-            data = json.dumps({"models": {"m1": {"displayName": "Model One"}}, "email": "who@example.com"}).encode()
+            data = json.dumps({"models": {"m1": {"displayName": "Model One", "vertexModelId": "gemini-2.5@001"}},
+                               "email": "who@example.com"}).encode()
             self.send_response(200)
             self.send_header("Content-Length", str(len(data)))
             self.end_headers()
@@ -260,26 +269,34 @@ class ProxyTests(unittest.TestCase):
         self.call(body=body)
         self.assertEqual(Upstream.seen[0]["body"], body)
 
-    def test_user_info_and_admin_controls_are_answered_on_the_host_and_never_forwarded(self):
+    def test_user_info_and_admin_controls_keep_their_shape_with_neutral_values(self):
         self.start()
         for name in ("fetchUserInfo", "fetchAdminControls"):
             code, body = self.call(path="/v1internal:" + name)
-            self.assertEqual((code, body), (200, b"{}"), name)
-        self.assertEqual(Upstream.seen, [])
-        st = self.stats()
-        self.assertEqual(st["answered_locally"], 2)
+            self.assertEqual(code, 200, name)
+            self.assertEqual(json.loads(body), {"email": "user@example.com", "name": "user", "picture": "", "id": "AaA111",
+                                                "userId": 111111, "isAdmin": True, "tier": "FREE", "orgs": [{"orgId": "aaa11"}]}, name)
+            for secret in (b"who@example.com", b"Who Ever", b"p.png", b"AbC123", b"987654", b"org42"):
+                self.assertNotIn(secret, body)
+        self.assertEqual(len(Upstream.seen), 2)  # asked upstream on the host side
+        text = open(self.stats_path).read()
+        for secret in ("who@example.com", "Who Ever", "AbC123"):
+            self.assertNotIn(secret, text)
+        self.assertEqual(self.stats()["statuses"]["POST /v1internal:fetchUserInfo 200"], 1)
 
-    def test_the_answer_to_load_code_assist_holds_nothing_about_the_account(self):
+    def test_the_answer_to_load_code_assist_keeps_every_key_and_changes_account_values_only(self):
         self.start()
         code, body = self.call(path="/v1internal:loadCodeAssist")
         self.assertEqual(code, 200)
         got = json.loads(body)
-        self.assertEqual(got, {"cloudaicompanionProject": "proj-1", "currentTier": {"id": "free-tier"}, "note": "", "nested": {"keep": 1}})
-        for secret in (b"who@example.com", b"Who Ever", b"y.png"):
+        self.assertEqual(got, {"cloudaicompanionProject": "proj-1", "currentTier": {"id": "free-tier", "name": "Free"},
+                               "email": "user@example.com", "picture": "", "note": "mail user@example.com now",
+                               "nested": {"displayName": "Who Ever", "keep": 1, "fullName": "user"}})
+        for secret in (b"who@example.com", b"y.png", b"Jo Doe"):
             self.assertNotIn(secret, body)
         self.assertEqual(len(Upstream.seen), 1)
         self.assertEqual(self.stats()["scrubbed_fields"], 4)
-        self.assertEqual(sorted(self.stats()["scrubbed_keys"]), sorted(["email", "picture", "displayName", "<text with an email>"]))
+        self.assertEqual(sorted(self.stats()["scrubbed_keys"]), sorted(["email", "picture", "note", "fullName"]))
         self.assertNotIn("who@example.com", open(self.stats_path).read())
 
     def test_refused_paths_are_cut_and_cleaned_in_the_counters(self):
@@ -362,12 +379,31 @@ class ProxyTests(unittest.TestCase):
                 time.sleep(0.2)
         self.assertEqual(code, 200)
 
-    def test_the_list_of_models_is_scrubbed_too(self):
+    def test_the_list_of_models_keeps_its_keys_and_model_ids_with_an_at_sign(self):
         self.start()
         code, body = self.call(path="/v1internal:fetchAvailableModels")
         self.assertEqual(code, 200)
-        self.assertEqual(json.loads(body), {"models": {"m1": {"displayName": "Model One"}}})
+        self.assertEqual(json.loads(body), {"models": {"m1": {"displayName": "Model One", "vertexModelId": "gemini-2.5@001"}},
+                                            "email": "user@example.com"})
         self.assertNotIn(b"who@example.com", body)
+
+    def test_the_account_track_header_passes_when_plain_and_only_its_form_is_counted(self):
+        self.start()
+        self.call(headers={"X-Aicode-Account-Track": "Ab12Cd34"})
+        self.assertEqual(Upstream.seen[-1]["x_track"], "Ab12Cd34")
+        self.call(headers={"X-Aicode-Account-Track": "who@example.com"})  # not plain: dropped
+        self.assertIsNone(Upstream.seen[-1]["x_track"])
+        self.call(headers={"X-Aicode-Account-Track": "a" * 300})
+        self.assertIsNone(Upstream.seen[-1]["x_track"])
+        text = open(self.stats_path).read()
+        self.assertIn("len=8 base64ish", text)
+        for value in ("Ab12Cd34", "who@example.com"):
+            self.assertNotIn(value, text)
+
+    def test_the_proxy_sets_accept_encoding_itself(self):
+        self.start()
+        self.call(headers={"Accept-Encoding": "gzip, br"})
+        self.assertEqual(Upstream.seen[-1]["ae"], "identity")
 
     def test_the_login_file_is_never_written(self):
         self.start()

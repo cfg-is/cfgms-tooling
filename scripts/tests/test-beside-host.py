@@ -152,6 +152,7 @@ class HostAgy(HostBase):
         # a dummy that does not make agy renew: it ends hours from now
         self.assertGreater(br.seconds_left(data["token"]["expiry"]), 3600)
         self.assertEqual(sorted(data), ["auth_method", "id_token_email", "token", "unified"])
+        self.assertEqual(data["id_token_email"], "user@example.com")  # the same neutral email the proxy gives back
 
     def test_what_is_mounted_for_agy_and_what_is_writable(self):
         self.record(self.run_cmd("agy"))
@@ -387,6 +388,24 @@ class HostAgy(HostBase):
         with contextlib.redirect_stderr(err):
             os.close(br.acquire_slot(self.state, "ollama"))
         self.assertEqual(err.getvalue(), "")
+
+    def test_a_diagnosis_log_of_agy_is_kept_only_when_asked_and_only_its_tail(self):
+        work = os.path.join(self.tmp, "w")
+        logdir = os.path.join(work, "agy-home", ".gemini", "antigravity-cli")
+        os.makedirs(logdir)
+        with open(os.path.join(logdir, "cli.log"), "w") as fh:
+            fh.write("HEAD-LINE\n" + "x" * 100000 + "\nTAIL-LINE\n")
+        dest = os.path.join(self.tmp, "kept.log")
+        br.keep_agy_log(work)
+        self.assertFalse(os.path.exists(dest))
+        os.environ["CFGMS_BESIDE_DEBUG_AGY_LOG"] = dest
+        try:
+            br.keep_agy_log(work)
+        finally:
+            os.environ.pop("CFGMS_BESIDE_DEBUG_AGY_LOG")
+        kept = open(dest).read()
+        self.assertEqual((len(kept) <= 60000, "TAIL-LINE" in kept, "HEAD-LINE" in kept), (True, True, False))
+        self.assertEqual(oct(os.stat(dest).st_mode & 0o777), "0o600")
 
     def test_containers_carry_their_provider_label(self):
         self.record(self.run_cmd("agy"))

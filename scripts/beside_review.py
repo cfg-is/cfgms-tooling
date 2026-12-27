@@ -723,6 +723,25 @@ def ensure_agy_login_lasts(home, need_seconds=None):
     return None if beside_proxy.ensure_token(login, binp, home) else "login_expiring"
 
 
+def keep_agy_log(work):
+    """A diagnosis hook: with CFGMS_BESIDE_DEBUG_AGY_LOG=<file>, keep the last 60 KB of agy's own log of this
+    run. The container held dummy values only, so the log holds nothing of the account."""
+    dest = os.environ.get("CFGMS_BESIDE_DEBUG_AGY_LOG")
+    if not dest or not work:
+        return
+    src = os.path.join(work, "agy-home", ".gemini", "antigravity-cli", "cli.log")
+    try:
+        with open(src, "rb") as fh:
+            fh.seek(0, os.SEEK_END)
+            fh.seek(max(0, fh.tell() - 60000))
+            data = fh.read()
+        fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "wb") as out:
+            out.write(data)
+    except OSError:
+        pass
+
+
 def stop_proxy():
     proc = PROXY["proc"]
     PROXY["proc"] = None
@@ -804,7 +823,7 @@ def agy_mounts(tooling, work, timeout, model=None):
     fake["token"] = {"access_token": DUMMY + "-access", "token_type": "Bearer", "refresh_token": DUMMY + "-refresh",
                      "expiry": when.strftime("%Y-%m-%dT%H:%M:%S.000000000+00:00")}
     if "id_token_email" in fake:
-        fake["id_token_email"] = "reviewer@example.invalid"
+        fake["id_token_email"] = "user@example.com"
     ah = os.path.join(work, "agy-home")
     cli_dir = os.path.join(ah, ".gemini", "antigravity-cli")
     cfg_dir = os.path.join(ah, ".config", "antigravity")
@@ -1108,6 +1127,7 @@ def main(argv):
             remove_container(CONTAINER[0])
         if slot is not None:
             os.close(slot)
+        keep_agy_log(work)
         if work and os.path.isdir(work):
             shutil.rmtree(work, ignore_errors=True)
     # 6. the record
