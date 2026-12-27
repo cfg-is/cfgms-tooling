@@ -1318,7 +1318,9 @@ class EpicSupervisor(sup.Supervisor):
                                               self.book.get(s.ctx.builds_on).ctx.round)
             else:
                 text = O.slice_event_text(n, s.ctx.round, s.state, s.reason, pr=s.pr,
-                                          commit=commit, base=self.params["base_branch"])
+                                          commit=commit, base=self.params["base_branch"],
+                                          differ=self.differing_files(s) if s.state == S.MERGED
+                                          else ())
             self.olog.push(text)
         elif res.consume == "carry":
             # a note, not a wake: the owner reads it in a turn that something
@@ -1455,16 +1457,19 @@ class EpicSupervisor(sup.Supervisor):
             self.answer(req, False, reason=f"slice {req.builds_on} is STALE: submit it again "
                                            f"first. This request used no round.")
             return "refused"
-        bad, parent, view, own_ver = "", None, None, [0, 0]
+        bad, parent, view, own_ver, own_on = "", None, None, [0, 0], 0
         try:
             parent = S.resolve_parent(self.book, n, req.base, req.builds_on, self.on_develop)
             if parent.builds_on:
+                own_on = parent.builds_on
                 view, own_ver = self.owner_view(n, s, parent)
                 parent = self.parent_for_workspace(parent, req.base)
                 if view is not None and view.commit != parent.commit:
                     view = self.parent_for_workspace(view, req.base)
                 else:
                     view = None
+            else:
+                view, own_ver, own_on = self.merged_view(n, s)
         except S.BadRequest as exc:
             bad, parent = str(exc), None
         except ParentUnclear as exc:
@@ -1490,10 +1495,15 @@ class EpicSupervisor(sup.Supervisor):
             last = None
         measured = view or parent       # what the workspace is measured against
         pre = ""                        # the tree this submit would make, read before a round is taken
-        if parent is not None and not bad and parent.builds_on:
-            refused, pre = self.look_before_round(n, parent, view, req)
+        if parent is not None and not bad and (parent.builds_on or view is not None):
+            refused, pre = self.look_before_round(n, parent, view, req, own_on)
             if refused:
                 self.answer(req, False, reason=refused)
+                return "refused"
+        elif parent is not None and not bad:
+            hits = self.reintroduced(parent.commit)
+            if hits:
+                self.answer(req, False, reason=O.reintroduced_text(hits, self.params["base_branch"]))
                 return "refused"
         if parent is not None and last:
             # A request that brings the same tree on the same parent changes
@@ -1619,7 +1629,7 @@ class EpicSupervisor(sup.Supervisor):
             if conflicted:
                 self.write_rejected(n, "Does not merge with the held round", [
                     O.carried_submit_conflict_text(
-                        parent.builds_on, self.book.get(parent.builds_on).ctx.round, conflicted)])
+                        own_on, self.book.get(own_on).ctx.round, conflicted)])
                 self.stake(n, "bad_request", quiet=True, info={"reason": "changed_during_submit"})
                 self.answer(req, False, round_no=rnd, reason=f"the workspace changed during the "
                                                              f"submit. {where}")
@@ -1634,6 +1644,7 @@ class EpicSupervisor(sup.Supervisor):
         commit = self.repo.commit_tree(final, [parent.commit], "fsm slice candidate (internal)\n")
         self.repo.update_ref(f"refs/fsm/slices/{n}/r{rnd}", commit)
         self.book.set_candidate(n, commit, final, parent.commit, own=own, own_ver=own_ver,
+                                own_on=own_on,
                                 patch_id=free["patch_id"] if free else self.patch_id(parent.commit, final))
         self.wtext(f"slice-{n}-r{rnd}-subject.txt", req.subject)
         self.wtext(f"slice-{n}-r{rnd}-claim.md", public_claim(req.claim))
@@ -1688,7 +1699,108 @@ class EpicSupervisor(sup.Supervisor):
             return S.Parent(pc["own_commit"], m), [ps.ctx.round, 0]   # the workspace holds its own snapshot
         return None, own_ver
 
-    def look_before_round(self, n, parent, view, req):
+    def merged_view(self, n, s):
+        """(view, own_ver, own_on) for a submit of a slice whose parent has
+        merged: the version of the parent that the owner's last submit of this
+        slice stood on, as a Parent; else (None, [0, 0], 0). The old version is
+        not brought onto the base: the three-way merge of the submit takes it
+        as the merge base, and a merge of it onto the base would conflict in
+        every file that the merged version also changed.
+
+        The workspace is then "the old version of the parent, plus this
+        slice": a tree measured against the base branch would bring back what
+        the merged version took out (a file it deleted, a hunk it took back)
+        as this slice's own change, with a clean merge. Measured against the
+        old version the slice's own change is what is left, and it is put on
+        the base branch like a change on an unmerged parent."""
+        last = self.book.latest_candidate(n) if s is not None else None
+        m = last.get("own_on", 0) if last else 0
+        ps = self.book.get(m) if m else None
+        if ps is None or ps.state != S.MERGED:
+            return None, [0, 0], 0
+        view = S.Parent(last["own_parent"], m)
+        return view, list(last["own_ver"]), m
+
+    def added_lines(self, tree_a, tree_b):
+        """{path: {line: count}} of the lines that `tree_b` has and `tree_a`
+        has not (the added lines of `git diff tree_a tree_b`)."""
+        text = self.repo.git("diff", "--no-color", "--no-ext-diff", "--no-renames", "-U0",
+                             "--src-prefix=a/", "--dst-prefix=b/", tree_a, tree_b,
+                             "--", timeout=600).stdout.decode("utf-8", "replace")
+        out, path = {}, None
+        for ln in text.split("\n"):
+            if ln.startswith("+++ "):
+                path = ln[6:] if ln.startswith("+++ b/") else None
+            elif ln.startswith("+") and path is not None:
+                out.setdefault(path, {})
+                out[path][ln[1:]] = out[path].get(ln[1:], 0) + 1
+        return out
+
+    def reintroduced(self, base_commit):
+        """[(path, slice number)] of the files whose added lines in this
+        workspace (measured on `base_commit`) are lines that a merged slice had
+        in one of its versions and that the base branch does not have: content
+        that the merged version took out, brought back by an old branch as
+        the next slice's own change. [] when none, or when git cannot say."""
+        try:
+            merged = sorted((m for m in self.book.slices.values()
+                             if m.state == S.MERGED and m.candidates), key=lambda m: m.number)
+            if not merged:
+                return []
+            ws = self.workspace_tree(base_commit)
+            if not ws:
+                return []
+            added = self.added_lines(self.repo.tree_of(base_commit), ws)
+            if not added:
+                return []
+            dev = self.repo.tree_of(self.x["develop"])
+            hits = []
+            for m in merged:
+                done = set()
+                for cand in m.candidates.values():
+                    tree = cand["own_tree"]
+                    if tree in done:
+                        continue
+                    done.add(tree)
+                    own_paths = {e.path for e in snapshot.diff_entries(
+                        self.repo, self.repo.tree_of(cand["own_parent"]), tree)}
+                    gone = self.added_lines(dev, tree)
+                    for path in sorted(own_paths & set(added) & set(gone)):
+                        if any(len(ln.strip()) >= 4 and gone[path].get(ln, 0) for ln in added[path]):
+                            if (path, m.number) not in hits:
+                                hits.append((path, m.number))
+            return hits
+        except sup.Interrupted:
+            raise
+        except (RuntimeError, gitops.GitError, subprocess.SubprocessError, OSError, ValueError) as exc:
+            self.note_once(("reintroduced", type(exc).__name__),
+                           warning=f"brought-back content not checked: {type(exc).__name__}")
+            return []
+
+    def differing_files(self, s):
+        """The files of slice `s` (it has just merged) in which a version of
+        it that an owner's workspace may hold (the owner's own snapshot of
+        any round) differs from the base branch. [] when none."""
+        try:
+            dev = self.repo.tree_of(self.x["develop"])
+            differ, done = set(), set()
+            for cand in s.candidates.values():
+                own = cand["own_tree"]
+                if own in done:
+                    continue
+                done.add(own)
+                for e in snapshot.diff_entries(self.repo, self.repo.tree_of(cand["own_parent"]), own):
+                    if (self.repo.out("rev-parse", "-q", "--verify", f"{own}:{e.path}", check=False)
+                            != self.repo.out("rev-parse", "-q", "--verify", f"{dev}:{e.path}", check=False)):
+                        differ.add(e.path)
+            return sorted(differ)
+        except sup.Interrupted:
+            raise
+        except (RuntimeError, gitops.GitError, subprocess.SubprocessError, OSError, ValueError,
+                KeyError, AttributeError):
+            return []
+
+    def look_before_round(self, n, parent, view, req, m=0):
         """For a submit on an unmerged parent, before a round is taken:
         (refusal, tree). `refusal` is the text for the owner, or "". `tree` is
         the tree this submit would make as a candidate on `parent`, or "" when
@@ -1713,8 +1825,9 @@ class EpicSupervisor(sup.Supervisor):
                 mine = self.repo.commit_tree(ws, [view.commit], "fsm slice owner snapshot (internal)\n")
                 tree, conflicted = self.merge_onto(parent.commit, mine, base=view.commit)
                 if conflicted:
+                    m = m or parent.builds_on
                     return O.carried_submit_conflict_text(
-                        parent.builds_on, self.book.get(parent.builds_on).ctx.round, conflicted), ""
+                        m, self.book.get(m).ctx.round, conflicted), ""
             probe = self.repo.commit_tree(tree, [parent.commit], "fsm slice trial (internal)\n")
             dev, own = self.early_conflicts({"parent": parent.commit, "commit": probe})
             if own:

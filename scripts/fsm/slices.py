@@ -632,6 +632,7 @@ class SliceBook:
             for k in ("commit", "tree", "parent"):
                 cand[f"own_{k}"] = rec.get(f"own_{k}") or cand[f"snap_{k}"]
             cand["own_ver"] = list(rec.get("own_ver") or (old["own_ver"] if old else [0, 0]))
+            cand["own_on"] = int(rec.get("own_on", old["own_on"] if old else 0))
             s.candidates[rec["round"]] = cand
             s.candidate = rec["commit"]
             if not old or rec.get("carry"):
@@ -747,7 +748,7 @@ class SliceBook:
         return res
 
     def set_candidate(self, number, commit, tree, parent, synced=False, patch_id="", carry=0,
-                      own=None, own_ver=None):
+                      own=None, own_ver=None, own_on=None):
         """Record the candidate of the slice's current round.
 
         A call without `synced` records the snapshot, and `patch_id` is the
@@ -764,8 +765,10 @@ class SliceBook:
         slice is measured against (epic.py `submit_one`): a carry and SYNC
         change the snapshot values, never these. Without `own` they are the
         snapshot values. `own_ver` is the [round, carries] of that parent
-        version; a carry or SYNC keeps it. A snapshot and a carry make a new
-        version of this slice (`versions`)."""
+        version; a carry or SYNC keeps it. `own_on` is the number of the slice
+        that parent version belongs to (0: none); it stays after that slice
+        merged. A snapshot and a carry make a new version of this slice
+        (`versions`)."""
         s = self._slice(number)
         cand = {"commit": commit, "tree": tree, "parent": parent}
         keep = bool(synced or carry)
@@ -778,9 +781,11 @@ class SliceBook:
         if old and keep:
             own = (old["own_commit"], old["own_tree"], old["own_parent"])
             own_ver = old["own_ver"]
+            own_on = old["own_on"]
         own = own or (cand["snap_commit"], cand["snap_tree"], cand["snap_parent"])
         cand["own_commit"], cand["own_tree"], cand["own_parent"] = own
         cand["own_ver"] = list(own_ver or [0, 0])
+        cand["own_on"] = int(own_on or 0)
         s.candidates[s.ctx.round] = cand
         s.candidate = commit
         if not synced:

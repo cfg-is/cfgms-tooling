@@ -179,7 +179,7 @@ _REASON_TEXT = {
 }
 
 
-def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
+def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base, differ=()):
     """One event line for a slice transition that wakes the owner.
 
     Every part comes from the supervisor's own records: numbers, a state name,
@@ -192,8 +192,18 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base):
             if reason in ("earlier_round_merged", "earlier_round_closed") else "")
     if state == S.MERGED:
         tail = f"merged as {commit[:40]}" if _is_sha(commit) else "merged"
+        old = ""
+        if differ:
+            names = ", ".join(f"`{_clean_path(c)}`" for c in list(differ)[:5])
+            more = f" and {len(differ) - 5} more" if len(differ) > 5 else ""
+            old = (f" Your workspace may hold an older version of slice {int(number)}: these files "
+                   f"differ from what merged: {names}{more}. Take them from origin/{base} "
+                   f"(git checkout origin/{base} -- <file>), or merge origin/{base} and remove "
+                   f"what the merged version took out. The supervisor measures a later submit "
+                   f"against the version that you built on, but it cannot read what you "
+                   f"restore on purpose.")
         return (f"slice {int(number)}: MERGED ({tail}). Before the next submit: commit your "
-                f"work, fetch origin/{base}, merge it, commit the merge.{late}")
+                f"work, fetch origin/{base}, merge it, commit the merge.{old}{late}")
     if state == S.CLOSED:
         return (f"slice {int(number)}: CLOSED (its pull request #{int(pr)} was closed "
                 f"without a merge).{late}")
@@ -228,6 +238,19 @@ def parent_versions_text(number, rnd, parent, parent_round):
             f"your last submit of this slice, so the supervisor did not carry it. Merge round "
             f"{r} of slice {p}, and the newest round of every slice below it, into your "
             f"workspace. Then submit slice {n} again.")
+
+
+def reintroduced_text(hits, base):
+    """The answer to a submit whose diff brings back content that a slice took
+    out before it merged. `hits` is [(path, slice)]. No round."""
+    names = ", ".join(f"`{_clean_path(p)}` (slice {int(m)})" for p, m in list(hits)[:5])
+    more = f" and {len(hits) - 5} more" if len(hits) > 5 else ""
+    return (f"the workspace holds content that a slice took out before it merged, and this "
+            f"submit would bring it back as your change: {names}{more}. Take these files from "
+            f"origin/{base} (git checkout origin/{base} -- <file>), or merge origin/{base} and "
+            f"remove those lines, then submit again. To bring the content back on purpose, "
+            f"write it in a new way: the supervisor cannot tell it from the old one. This "
+            f"request used no round.")
 
 
 def early_refusal_text(dev, conflicted, base):

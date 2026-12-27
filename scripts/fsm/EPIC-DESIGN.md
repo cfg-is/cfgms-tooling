@@ -546,6 +546,33 @@ submit. A FAILED slice ends the whole run as FAILED.
     pull request holds somebody else's push. When it merges, a slice that stood
     on the round the supervisor had published does not hear "that round
     merged"; it is STALE at its carry step.
+  - **After the parent merged.** A slice that stood on a parent version
+    (`own_ver`, `own_on` in its candidate record) is submitted again after
+    that parent merged, from a workspace that may hold an older version of
+    it: no fetch (the workspace is on the old base), a merge of the base
+    branch into the old branch (git keeps what the old branch added, a file
+    that the merged version deleted, a hunk it took back), or the new round.
+    The parent is merged, so the submit is measured against the base branch,
+    and what the merged version took out would come back as the slice's own
+    change with a clean merge. The submit is therefore measured against the
+    old version the slice's last submit stood on (`merged_view`): the snapshot
+    and the scans see the owner's own diff, and the tree is merged onto the
+    base with the old version as the merge base (the old version is not
+    merged onto the base first: that merge conflicts in every file that the
+    merged version also changed). A workspace that holds the merged version
+    gives the same tree. A merge with conflicts is refused with the files
+    named and uses no round. A slice with no record (a first submit) cannot
+    be measured so: its added lines are compared with the lines that a merged
+    slice had in one of its versions and the base branch lacks
+    (`reintroduced`); a hit is refused, with the files and the slice named,
+    and uses no round. The owner takes those files from the base branch or
+    removes the lines. To bring such content back on purpose the owner writes
+    it in a new way: the supervisor cannot tell it from the old content. The
+    event of the merge (`slice m: MERGED`) names up to 5 files in which a
+    version of slice m that a workspace may hold differs from the base
+    branch. This is the same for a parent that merged at a newer round than
+    the workspace has with no carry: the code path is the one for a parent that
+    merged, which this change did not touch, so the flaw is older than carry.
   - **What this does not change.** A free round is for a slice with no
     unmerged parent only. "No change since the last snapshot" compares the tree
     that a submit would make (after the merge above) with the snapshot of the
