@@ -273,8 +273,10 @@ class Fixture:
         return self.runs / run_id
 
     def state_records(self, run_id, rtype=None):
-        recs = [json.loads(l) for l in (self.run_dir(run_id) / "state.jsonl").read_text().splitlines()
-                if l.strip()]
+        # A run that still goes on can be in the middle of its last line: what
+        # stands after the last line end is not a record yet.
+        lines = (self.run_dir(run_id) / "state.jsonl").read_text().split("\n")[:-1]
+        recs = [json.loads(l) for l in lines if l.strip()]
         return [r for r in recs if rtype is None or r.get("type") == rtype]
 
     def path_states(self, run_id):
