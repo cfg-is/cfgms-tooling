@@ -331,9 +331,17 @@ VALIDATE ─fail─────────────────────�
          ─pass, parent merged meanwhile───────▶ SYNC
          ─pass, after SYNC────────────────────▶ PUBLISH
 WAIT_PARENT ─parent merged────────────────────▶ SYNC
-SNAPSHOT, VALIDATE, WAIT_PARENT
-         ─parent got a new round, closed or failed▶ STALE       (wake)
-         ─parent REJECTED─────────────────────▶ STALE           (wake; a running validator is killed)
+VALIDATE, WAIT_PARENT
+         ─parent got a new round───────────────▶ CARRY           (no wake; a running validator is killed;
+                                                                   STALE when the slice has used its carries)
+         ─parent REJECTED─────────────────────▶ CARRY           (no wake; a running validator is killed)
+SNAPSHOT ─parent got a new round, or REJECTED──▶ STALE           (wake)
+SNAPSHOT, VALIDATE, WAIT_PARENT, CARRY
+         ─parent closed or failed─────────────▶ STALE           (wake)
+CARRY    ─parent has a candidate, change fits──▶ VALIDATE        (no wake, no round; a full validation)
+         ─change does not fit, or is there────▶ STALE           (wake; the files are named)
+         ─fits, but conflicts with the base────▶ REJECTED        (wake; same text as a conflict in SYNC)
+         ─parent waits for the owner───────────▶ CARRY           (waits; no record)
 SYNC ─nothing to do / rebased cleanly─────────▶ VALIDATE
      ─conflict────────────────────────────────▶ REJECTED        (conflict files + wake)
 PUBLISH ─ok───────────────────────────────────▶ LANDING
@@ -345,7 +353,7 @@ NEEDS_OWNER ─cleared───────────────────�
             ─checks failed, base branch moved─▶ NEEDS_OWNER     (wake, once per failure)
 any state, slice has a PR ─merged─────────────▶ MERGED          (wake)
                           ─closed without merge▶ CLOSED         (wake)
-REJECTED, STALE, NEEDS_OWNER, WAIT_PARENT, LANDING, VALIDATE
+REJECTED, STALE, NEEDS_OWNER, WAIT_PARENT, LANDING, VALIDATE, CARRY
          ─submit──────────────────────────────▶ SNAPSHOT        (a new round)
          ─submit, no round left───────────────▶ FAILED(slice_budget)
 ```
@@ -393,8 +401,82 @@ submit. A FAILED slice ends the whole run as FAILED.
   moves it onto `develop`, VALIDATE runs once more, and PUBLISH opens its PR.
   See decision 1.
 - **STALE**: when slice `m` gets a new round, every slice that builds on `m`
-  was validated on something that no longer exists. The owner submits those
-  again. This is the price of working ahead, and it is the owner's.
+  was validated on something that no longer exists. Before carry (below) the
+  owner submitted those again: the price of working ahead, and it was the
+  owner's. Now a slice is STALE only when it cannot be carried: it was in
+  SNAPSHOT, its carries are used, its change does not apply on the new round
+  or is there already, the round it stood on merged without it, the parent
+  was closed or failed, or git failed during the carry.
+- **CARRY** **[P]** (measured on 14 days of runs: 94 slices were STALE, 73 of
+  them in VALIDATE; 55 of 64 that could be judged merge without a conflict,
+  and in 36 the merged tree is the tree the owner sent later). When the
+  parent of a slice in VALIDATE or WAIT_PARENT gets a new round, the slice
+  goes to CARRY: a state of the supervisor, with no wake and no round used,
+  and a validator that runs for the old tree is killed at once (its result is
+  discarded). The supervisor then waits until the parent's current round has a
+  candidate and the parent is not waiting for the owner (VALIDATE,
+  WAIT_PARENT, SYNC, PUBLISH, LANDING, NEEDS_OWNER). It merges the slice's own
+  change onto the parent's snapshot (`git merge-tree`, the snapshot of the
+  parent's new round as ours, the slice's snapshot as theirs, **the snapshot's
+  old parent as the merge base**), commits that tree on the parent's snapshot
+  and records it as the slice's candidate (`slice_candidate` with `carry: k`;
+  the `snap_` values become the carried commit, so a slice that builds on this
+  one is measured against it, as against any other snapshot). Then the slice
+  is in VALIDATE: a full validation, on the new tree and base. The pull
+  request is still published only after the parent has merged, and publish
+  still refuses a validated (base, tree) that is not the candidate's. When the
+  change does not apply (git names the files) or is already in the new round,
+  the slice is STALE as before, and the event line names up to 5 files; the
+  rest is in `rejected.md`. A chain moves one slice at a time: slice 3 on
+  slice 2 on slice 1 goes to CARRY with slice 2, and is carried when slice 2
+  has its new candidate.
+  - **Limit.** `carry_limit` (3 for each round, `CFGMS_FSM_SLICE_CARRY_LIMIT`)
+    carries; after that a new round of the parent makes the slice STALE. A
+    new round of the slice itself starts the count again.
+  - **The owner.** A carry is a note in the owner's queue (`wake: false` in
+    the `owner_event` record), not an event: it never starts a turn. It is
+    read in the next turn that a waking event starts, and it says which slice
+    was carried, onto which round of which parent, that no round was used,
+    that the owner's workspace does not hold this merge, and that a submit of
+    the slice replaces the carried round. The owner may submit a slice in
+    CARRY (that is a new round: SNAPSHOT, no carry runs); the submit is
+    measured against the parent's current snapshot as every submit is, so
+    what the parent changed is neither undone nor the slice's own change. A
+    slice in CARRY cannot be named in `--builds-on` (the request is refused,
+    no round used): its candidate is the tree of a round that was replaced.
+  - **A parent that waits for the owner** (REJECTED, or STALE): the slice
+    waits in CARRY, with no event for it and a note that says so. A REJECTED
+    parent wakes the owner already, so the wait costs no wake. Before carry
+    the slice went to STALE at that moment and the owner had to submit it
+    after the parent. The wait ends when the parent has a new candidate
+    (carry), when the parent merges an earlier round, is closed or failed
+    (STALE), or when the owner gives the slice up: a CARRY slice with no pull
+    request whose parent waits for the owner counts as given up for `done.md`
+    (as a STALE one). The run does not wait for ever: `next_step` sees such a
+    slice as waiting for the owner, not as in flight.
+  - **Restart.** The state, the candidate and the transition are separate
+    records. A restart in CARRY runs the step again; it merges nothing a
+    second time, because the carried candidate records the commit it stands
+    on and a step that finds the parent's snapshot already there only takes
+    the transition. `reconcile()` puts a slice into CARRY when its parent is
+    in CARRY or changed its round or its carries after the slice stood on it.
+  - **What this does not change.** A free round is for a slice with no
+    unmerged parent only. "No change since the last snapshot" compares a
+    submit with the snapshot of the round and with what SYNC made of it; after
+    a carry the snapshot is the carried commit, so a submit of the carried
+    tree on the new parent is refused as no change, and any other tree is a
+    new round. Reviews and the approval of Protected Paths belong to a tree or
+    a hash and attach to the pull request, which a carry never touches.
+- **Early look at the base branch** **[P]**. A slice on an unmerged parent
+  finds a conflict with the base branch only at SYNC, after the validator.
+  Now the supervisor looks before the validator starts, at the submit and
+  after a carry: the parent is merged onto the fetched tip of the base branch
+  (a conflict there is the parent's matter and ends the look), then the
+  slice's own change onto that result with the parent as merge base. A
+  conflict in that second merge is in a file the slice changed: the round is
+  REJECTED at once with the text of a conflict in SYNC (`rejected.md` names the
+  files; an answer to `slice-submit` says so at a submit, an event wakes the
+  owner after a carry). A clean merge, or a git error, changes nothing.
 - **LANDING**: after PUBLISH the supervisor reads the pull request once a
   minute, only to know when to wake the owner (`landing.py`). Signals: the
   checks of the head commit failed; a review comment with a FAIL verdict from

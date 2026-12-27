@@ -76,12 +76,13 @@ LANDING = "LANDING"
 REJECTED = "REJECTED"
 STALE = "STALE"
 NEEDS_OWNER = "NEEDS_OWNER"
+CARRY = "CARRY"
 MERGED = "MERGED"
 CLOSED = "CLOSED"
 FAILED = "FAILED"
 
 STATES = (NEW, SNAPSHOT, VALIDATE, WAIT_PARENT, SYNC, PUBLISH, LANDING,
-          REJECTED, STALE, NEEDS_OWNER, MERGED, CLOSED, FAILED)
+          REJECTED, STALE, NEEDS_OWNER, CARRY, MERGED, CLOSED, FAILED)
 #: No event leaves these. FAILED pauses the whole epic run.
 TERMINAL = frozenset({MERGED, CLOSED, FAILED})
 #: The supervisor is working on the slice; no owner action is expected.
@@ -100,12 +101,19 @@ DEFAULT_ROUND_BUDGET = 3
 #: an owner turn, so the number is bounded. After the last one the round only
 #: waits: for a merge, a close, or a new round.
 DEFAULT_WAKE_BUDGET = 5
+#: Times one round of a slice may be carried onto a new round of the slice it
+#: builds on (design §4, "Carry"). A carry uses no round of the budget and
+#: wakes no one, but each one starts a full validation, so the number is
+#: bounded. After the last one the next new round of the parent takes the
+#: slice to STALE, as before carry existed. A new round of the slice itself
+#: starts the count again.
+DEFAULT_CARRY_LIMIT = 3
 MAX_SLICE = 999
 #: Sent only by the book, to the slices that build on a slice that changed.
 PARENT_EVENTS = frozenset({"parent_merged", "parent_new_round", "parent_closed",
                            "parent_rejected"})
 #: A slice in one of these states can still be told that its parent changed.
-ON_PARENT = frozenset({SNAPSHOT, VALIDATE, WAIT_PARENT})
+ON_PARENT = frozenset({SNAPSHOT, VALIDATE, WAIT_PARENT, CARRY})
 
 
 @dataclass
@@ -121,6 +129,13 @@ class SliceCtx:
     synced: bool = False           # candidate is on the develop tip it will be published on
     published: bool = False        # a PR exists for this slice
     wakes: int = DEFAULT_WAKE_BUDGET  # wakes for the pull request left in this round
+    #: Carries of this round onto a new round of the parent (CARRY). The pair
+    #: (parent_round, parent_carries) names the version of the parent that
+    #: this round stands on: a parent changes version by a new round and by
+    #: being carried itself.
+    carries: int = 0
+    carry_limit: int = DEFAULT_CARRY_LIMIT
+    parent_carries: int = 0
     #: Base commits on which this slice had a free resubmit (one each).
     free_bases: list = field(default_factory=list)
     #: The base commit of a free resubmit the supervisor asks for. Set by
@@ -148,6 +163,9 @@ GUARDS = {
     "synced": lambda c: c.synced,
     "ready_for_sync": lambda c: (not c.synced) and not _waits_for_parent(c),
     "on_unmerged_parent": lambda c: (not c.synced) and _waits_for_parent(c),
+    "carry_left": lambda c: c.carries < c.carry_limit,
+    "carry_spent": lambda c: c.carries >= c.carry_limit,
+    "carry_possible": lambda c: (not c.synced) and _waits_for_parent(c) and c.carries < c.carry_limit,
     "validator_retry_left": lambda c: c.validator_retries > 0,
     "validator_retry_spent": lambda c: c.validator_retries <= 0,
     "published": lambda c: c.published,
@@ -160,7 +178,7 @@ class Edge:
     guard: str
     to: str
     reason: str = ""
-    consume: str = ""          # "round" | "free_round" | "validator_retry" | "wake"
+    consume: str = ""          # "round" | "free_round" | "validator_retry" | "wake" | "carry"
     sets_synced: bool = False
     sets_published: bool = False
     sets_parent_merged: bool = False
@@ -196,6 +214,11 @@ TABLE = {
     (SNAPSHOT, "bad_request"): [Edge("always", REJECTED, reason="bad_request")],
     (SNAPSHOT, "unchanged"): [Edge("always", REJECTED, reason="no_change")],
     (SNAPSHOT, "violation"): [Edge("always", REJECTED, reason="export_rejected")],
+    # A slice on an unmerged parent, with a trial merge against the fetched
+    # base branch before its validator starts: a conflict in a file the slice
+    # itself changed is found now, not at SYNC after the validator (epic.py
+    # `early_conflicts`). Same reason and text as the conflict at SYNC.
+    (SNAPSHOT, "early_conflict"): [Edge("always", REJECTED, reason="conflict")],
 
     # VALIDATE ------------------------------------------------------------
     (VALIDATE, "pass"): [
@@ -210,7 +233,14 @@ TABLE = {
     ],
     # The parent got a new round or was closed while this slice was validated
     # on top of it: the result would describe a tree that no longer exists.
-    (VALIDATE, "parent_new_round"): [Edge("on_unmerged_parent", STALE, reason="parent_new_round")],
+    # The slice is not given back to the owner at once. It goes to CARRY: the
+    # supervisor puts the slice's own change on the parent's new candidate
+    # (epic.py `do_slice_carry`) and validates that. Only when that cannot be
+    # done (a conflict, the limit, a parent that is gone) it is STALE, as before.
+    (VALIDATE, "parent_new_round"): [
+        Edge("carry_possible", CARRY, reason="parent_new_round"),
+        Edge("on_unmerged_parent", STALE, reason="parent_new_round"),
+    ],
     (VALIDATE, "parent_closed"): [Edge("on_unmerged_parent", STALE, reason="parent_closed")],
 
     # The parent merged while this slice is still in SNAPSHOT or VALIDATE: the
@@ -227,15 +257,42 @@ TABLE = {
     # (epic.py). Sent only at the rejection: a round the owner submits later
     # on the REJECTED slice is the owner's choice, and reconcile() does not
     # send it (a crash between the two records leaves the dependent to be
-    # validated, as before this event).
+    # validated, as before this event). The slice does not go to STALE and
+    # does not wake the owner (the REJECTED parent does): it waits in CARRY,
+    # with its validator stopped, for a new round of the parent.
     (SNAPSHOT, "parent_rejected"): [Edge("on_unmerged_parent", STALE, reason="parent_rejected")],
-    (VALIDATE, "parent_rejected"): [Edge("on_unmerged_parent", STALE, reason="parent_rejected")],
+    (VALIDATE, "parent_rejected"): [Edge("on_unmerged_parent", CARRY, reason="parent_rejected")],
 
     # WAIT_PARENT ---------------------------------------------------------
     (WAIT_PARENT, "parent_merged"): [Edge("always", SYNC, sets_parent_merged=True)],
-    (WAIT_PARENT, "parent_new_round"): [Edge("always", STALE, reason="parent_new_round")],
+    (WAIT_PARENT, "parent_new_round"): [
+        Edge("carry_possible", CARRY, reason="parent_new_round"),
+        Edge("always", STALE, reason="parent_new_round"),
+    ],
     (WAIT_PARENT, "parent_closed"): [Edge("always", STALE, reason="parent_closed")],
-    (WAIT_PARENT, "parent_rejected"): [Edge("always", STALE, reason="parent_rejected")],
+    (WAIT_PARENT, "parent_rejected"): [Edge("always", CARRY, reason="parent_rejected")],
+
+    # CARRY ---------------------------------------------------------------
+    # The slice stands on a round of its parent that has been replaced. The
+    # supervisor carries it onto the parent's current candidate when that
+    # exists and the parent is not waiting for the owner; until then the slice
+    # waits, and nothing wakes the owner for the wait. Every wait ends: by a
+    # carry, by STALE (conflict, limit, parent merged earlier, closed or gone,
+    # or a host error), or by the owner's own submit of the slice.
+    (CARRY, "carried"): [
+        Edge("carry_left", VALIDATE, consume="carry"),
+        Edge("carry_spent", STALE, reason="carry_limit"),
+    ],
+    (CARRY, "carry_conflict"): [Edge("always", STALE, reason="carry_conflict")],
+    (CARRY, "carry_failed"): [Edge("always", STALE, reason="parent_new_round")],
+    (CARRY, "early_conflict"): [Edge("always", REJECTED, reason="conflict")],
+    # (A new round or a rejection of the parent is no event for a slice in
+    # CARRY: it waits for the parent's current candidate anyway, so the book
+    # does not send those two events to it.)
+    (CARRY, "parent_closed"): [Edge("always", STALE, reason="parent_closed")],
+    # The new round the slice waited for merged before it could be carried.
+    (CARRY, "parent_merged"): [Edge("always", STALE, reason="parent_new_round")],
+    (CARRY, "submitted"): _SUBMIT,
 
     # SYNC ----------------------------------------------------------------
     (SYNC, "up_to_date"): [Edge("always", VALIDATE, sets_synced=True)],
@@ -294,7 +351,7 @@ TABLE = {
 # A slice with a pull request can merge or close while a later round is still
 # on its way: the earlier round's commit is the pull request's head. The later
 # round is then never published; the reason says so.
-for _s in (SNAPSHOT, VALIDATE, WAIT_PARENT, SYNC, PUBLISH, REJECTED, STALE):
+for _s in (SNAPSHOT, VALIDATE, WAIT_PARENT, SYNC, PUBLISH, REJECTED, STALE, CARRY):
     TABLE[(_s, "merged")] = [Edge("published", MERGED, reason="earlier_round_merged")]
     TABLE[(_s, "closed")] = [Edge("published", CLOSED, reason="earlier_round_closed")]
 
@@ -318,6 +375,8 @@ class Result:
     #: (slice number, Result) of the transitions this one caused in the slices
     #: that build on it. Filled by SliceBook.take.
     cascade: list = field(default_factory=list)
+    #: The state the slice was in before this transition. Filled by SliceBook.take.
+    frm: str = ""
 
     @property
     def wakes_owner(self):
@@ -340,13 +399,15 @@ def transition(state, event, ctx):
     )
 
 
-def apply(result, ctx, *, builds_on=0, parent_merged=False, parent_round=0):
+def apply(result, ctx, *, builds_on=0, parent_merged=False, parent_round=0, parent_carries=0):
     """Apply a Result to `ctx` (in place).
 
     `builds_on`, `parent_merged` and `parent_round` are read only for a
     `round` consumption: a new round starts from the new submit request, not
     from the old round. A `free_round` is a new round that leaves
-    `round_budget` as it is and records its base in `free_bases`.
+    `round_budget` as it is and records its base in `free_bases`. A `carry`
+    keeps the round and the budget, counts one carry, and moves the version of
+    the parent that the round stands on (`parent_round`, `parent_carries`).
     """
     if result.consume in ("round", "free_round"):
         if result.consume == "round":
@@ -360,6 +421,13 @@ def apply(result, ctx, *, builds_on=0, parent_merged=False, parent_round=0):
         ctx.builds_on = int(builds_on or 0)
         ctx.parent_merged = bool(parent_merged)
         ctx.parent_round = int(parent_round or 0) if ctx.builds_on else 0
+        ctx.parent_carries = int(parent_carries or 0) if ctx.builds_on else 0
+        ctx.carries = 0
+    elif result.consume == "carry":
+        ctx.carries += 1
+        ctx.parent_round = int(parent_round or 0)
+        ctx.parent_carries = int(parent_carries or 0)
+        ctx.synced = False
     elif result.consume == "validator_retry":
         ctx.validator_retries -= 1
     elif result.consume == "wake":
@@ -426,6 +494,10 @@ def resolve_parent(book, slice_no, base, builds_on, is_on_develop):
         if parent.state == STALE:
             # what it stood on is gone; its candidate is not a base for more work
             raise BadRequest(f"--builds-on {builds_on}: that slice is STALE; submit it again first")
+        if parent.state == CARRY:
+            # its candidate is the tree of a round of its parent that was replaced
+            raise BadRequest(f"--builds-on {builds_on}: that slice waits to be carried onto a "
+                             f"new round of its parent; submit it again, or wait for the carry")
         if parent.state != MERGED:
             # Walk the chain of unmerged parents: a slice may not, through any
             # number of steps, build on itself.
@@ -460,11 +532,11 @@ def _is_slice_number(n):
 # --- records ----------------------------------------------------------------
 
 class Slice:
-    def __init__(self, number, round_budget=DEFAULT_ROUND_BUDGET):
+    def __init__(self, number, round_budget=DEFAULT_ROUND_BUDGET, carry_limit=DEFAULT_CARRY_LIMIT):
         self.number = number
         self.state = NEW
         self.reason = ""
-        self.ctx = SliceCtx(slice=number, round_budget=round_budget)
+        self.ctx = SliceCtx(slice=number, round_budget=round_budget, carry_limit=carry_limit)
         self.candidate = ""     # commit of the latest candidate record
         #: round -> {"commit", "tree", "parent", "snap_commit", "snap_tree",
         #: "snap_parent"}. The first three are what is validated and
@@ -487,7 +559,7 @@ class Slice:
             "slice": self.number, "state": self.state, "reason": self.reason,
             "round": self.ctx.round, "rounds_left": self.ctx.round_budget,
             "builds_on": self.ctx.builds_on, "synced": self.ctx.synced,
-            "wakes_left": self.ctx.wakes,
+            "wakes_left": self.ctx.wakes, "carries": self.ctx.carries,
             "commit": cand.get("commit", ""), "tree": cand.get("tree", ""),
             "parent": cand.get("parent", ""), "branch": self.branch, "pr": self.pr,
         }
@@ -499,9 +571,10 @@ class SliceBook:
     `run` is a state.RunDir (anything with `records()` and `append()`).
     """
 
-    def __init__(self, run, round_budget=DEFAULT_ROUND_BUDGET):
+    def __init__(self, run, round_budget=DEFAULT_ROUND_BUDGET, carry_limit=DEFAULT_CARRY_LIMIT):
         self.run = run
         self.round_budget = round_budget
+        self.carry_limit = carry_limit
         self.slices = {}
         for rec in run.records():
             self._replay(rec)
@@ -532,37 +605,38 @@ class SliceBook:
         if not _is_slice_number(number):
             raise ValueError(f"invalid slice number {number!r}")
         if number not in self.slices:
-            self.slices[number] = Slice(number, self.round_budget)
+            self.slices[number] = Slice(number, self.round_budget, self.carry_limit)
         return self.slices[number]
 
     def get(self, number):
         return self.slices.get(number)
 
     def _parent_facts(self, number, builds_on):
-        """(builds_on, parent round) of a new round, from the book itself.
+        """(builds_on, parent round, parent carries) of a new round, from the
+        book itself.
 
         The caller names the parent; the book knows whether it exists, whether
         it merged and which round it is in. A parent the book cannot stand a
         round on is a caller error: `resolve_parent` refuses it first.
         """
         if not builds_on:
-            return 0, 0
+            return 0, 0, 0
         if not _is_slice_number(builds_on) or builds_on == number:
             raise ValueError(f"slice {number}: invalid builds_on {builds_on!r}")
         parent = self.get(builds_on)
         if parent is None or parent.state == NEW:
             raise ValueError(f"slice {number}: builds_on {builds_on} was never submitted")
-        if parent.state in (CLOSED, FAILED, STALE):
+        if parent.state in (CLOSED, FAILED, STALE, CARRY):
             raise ValueError(f"slice {number}: builds_on {builds_on} is {parent.state}")
         if parent.state == MERGED:
-            return 0, 0
+            return 0, 0, 0
         seen, cur = set(), parent
         while cur is not None and cur.state != MERGED and cur.number not in seen:
             if cur.number == number:
                 raise ValueError(f"slice {number}: builds_on {builds_on} is a loop")
             seen.add(cur.number)
             cur = self.get(cur.ctx.builds_on) if cur.ctx.builds_on else None
-        return builds_on, parent.ctx.round
+        return builds_on, parent.ctx.round, parent.ctx.carries
 
     def latest_candidate(self, number):
         """The candidate of the latest round of slice `number` that recorded
@@ -572,30 +646,38 @@ class SliceBook:
             return None
         return s.candidates[max(s.candidates)]
 
-    def take(self, number, event, info=None, *, builds_on=0, free_base="", _from_book=False):
+    def take(self, number, event, info=None, *, builds_on=0, free_base="", carried_onto=None,
+             _from_book=False):
         """Take `event` on slice `number`, record it, return the Result.
 
         `builds_on` and `free_base` describe the new round and are read only
         for a `submitted` event. `free_base` is the base commit of a free
         resubmit that the supervisor verified (epic.py `free_resubmit`); the
-        book allows one per base commit. Parent events come from the book
-        only.
+        book allows one per base commit. `carried_onto` is the version
+        (round, carries) of the parent that a `carried` event puts the slice
+        on. Parent events come from the book only.
         """
         if event in PARENT_EVENTS and not _from_book:
             raise InvalidTransition(f"{event!r} is sent by the book, not by a caller")
         info = dict(info or {})
         s = self._slice(number)
         frm = s.state
-        parent_round = 0
+        parent_round = parent_carries = 0
         if event == "submitted":
-            builds_on, parent_round = self._parent_facts(number, builds_on)
+            builds_on, parent_round, parent_carries = self._parent_facts(number, builds_on)
+        elif event == "carried":
+            if not carried_onto:
+                raise ValueError(f"slice {number}: a carried event names the parent version")
+            parent_round, parent_carries = carried_onto
         s.ctx.free_base = str(free_base or "") if event == "submitted" else ""
         try:
             res = transition(frm, event, s.ctx)      # raises before anything changes
         except InvalidTransition:
             s.ctx.free_base = ""
             raise
-        apply(res, s.ctx, builds_on=builds_on, parent_round=parent_round)
+        res.frm = frm
+        apply(res, s.ctx, builds_on=builds_on, parent_round=parent_round,
+              parent_carries=parent_carries)
         s.state = res.state
         s.reason = info.pop("reason", "") or res.reason
         self.run.append("slice_transition", slice=number, round=s.ctx.round, frm=frm,
@@ -612,17 +694,27 @@ class SliceBook:
             res.cascade = self._parent_event(number, "parent_closed")
         elif res.state == REJECTED:
             res.cascade = self._parent_event(number, "parent_rejected")
-        elif res.consume in ("round", "free_round") or res.state == STALE:
-            # STALE too: what stood on this slice stood on a round that is gone
+        elif res.consume in ("round", "free_round") or res.state == STALE \
+                or (res.state == CARRY and frm != CARRY):
+            # STALE too: what stood on this slice stood on a round that is gone.
+            # So does a slice that starts to wait for its carry: its candidate
+            # is about to change, and a slice that stands on it must stop at
+            # once. (The carry itself needs no event: the slices on it are
+            # waiting in CARRY already, and a slice that never heard of it is
+            # told by reconcile(), which compares the parent's carries.)
             res.cascade = self._parent_event(number, "parent_new_round")
         return res
 
-    def set_candidate(self, number, commit, tree, parent, synced=False, patch_id=""):
+    def set_candidate(self, number, commit, tree, parent, synced=False, patch_id="", carry=0):
         """Record the candidate of the slice's current round.
 
         A call without `synced` records the snapshot, and `patch_id` is the
         patch-id of its diff. A call with `synced=True` records what SYNC
-        made of it and keeps the snapshot values of the round."""
+        made of it and keeps the snapshot values of the round. `carry` is
+        the number of the carry that made this candidate (0: a snapshot of the
+        owner's workspace); a carried candidate replaces the snapshot values of
+        the round, because what a slice that builds on this one is measured
+        against is the commit the supervisor carried."""
         s = self._slice(number)
         cand = {"commit": commit, "tree": tree, "parent": parent}
         old = s.candidates.get(s.ctx.round) if synced else None
@@ -633,7 +725,8 @@ class SliceBook:
         cand["snap_patch_id"] = old.get("snap_patch_id", "") if old else (patch_id or "")
         s.candidates[s.ctx.round] = cand
         s.candidate = commit
-        self.run.append("slice_candidate", slice=number, round=s.ctx.round, **cand)
+        extra = {"carry": int(carry)} if carry else {}
+        self.run.append("slice_candidate", slice=number, round=s.ctx.round, **cand, **extra)
 
     def set_pr(self, number, pr, branch):
         s = self._slice(number)
@@ -660,6 +753,8 @@ class SliceBook:
         for s in sorted(self.dependents(number), key=lambda x: x.number):
             if s not in self.dependents(number):
                 continue            # an event sent a moment ago already moved it
+            if s.state == CARRY and event in ("parent_new_round", "parent_rejected"):
+                continue            # it waits for the parent's current candidate anyway
             frm = s.state
             res = self.take(s.number, event, _from_book=True)
             if res.state != frm:
@@ -677,7 +772,12 @@ class SliceBook:
         """
         out = []
         changed = True
-        while changed:
+        # Every pass moves a slice one step along a chain of parents, and a
+        # state never comes back (the table is acyclic, tested). More passes
+        # than that mean a bad record: stop, never loop for ever.
+        passes = len(self.slices) * (len(STATES) + 1) + 2
+        while changed and passes > 0:
+            passes -= 1
             changed = False
             for s in sorted(self.slices.values(), key=lambda x: x.number):
                 c = s.ctx
@@ -686,15 +786,20 @@ class SliceBook:
                 parent = self.get(c.builds_on)
                 if parent is None:
                     continue
+                if s.state == CARRY and parent.state not in (MERGED, CLOSED, FAILED):
+                    continue        # it waits; the supervisor's carry step decides
                 if parent.state == MERGED:
                     event = ("parent_new_round" if parent.reason == "earlier_round_merged"
                              else "parent_merged")
                 elif parent.state in (CLOSED, FAILED):
                     event = "parent_closed"
-                elif parent.state == STALE or parent.ctx.round != c.parent_round:
+                elif (parent.state in (STALE, CARRY) or parent.ctx.round != c.parent_round
+                      or parent.ctx.carries != c.parent_carries):
                     event = "parent_new_round"
                 else:
                     continue
+                if s.state == CARRY and event == "parent_new_round":
+                    continue        # it waits for the parent's current candidate anyway
                 frm = s.state
                 res = self.take(s.number, event, _from_book=True)
                 changed = True

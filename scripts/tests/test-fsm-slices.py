@@ -35,12 +35,12 @@ import transitions as T  # noqa: E402
 
 
 def all_ctxs():
-    for rb, vr, builds_on, merged, synced, published, wakes, free in itertools.product(
+    for rb, vr, builds_on, merged, synced, published, wakes, free, carries in itertools.product(
             (0, 1), (0, 1), (0, 1), (False, True), (False, True), (False, True), (0, 1),
-            (("", []), ("b1", []), ("b1", ["b1"]))):
+            (("", []), ("b1", []), ("b1", ["b1"])), (0, S.DEFAULT_CARRY_LIMIT)):
         yield S.SliceCtx(slice=2, round_budget=rb, validator_retries=vr, builds_on=builds_on,
                          parent_merged=merged, synced=synced, published=published, wakes=wakes,
-                         free_base=free[0], free_bases=list(free[1]))
+                         free_base=free[0], free_bases=list(free[1]), carries=carries)
 
 
 _SUBMIT = [("free_resubmit", "SNAPSHOT", "", "free_round"),
@@ -64,6 +64,7 @@ EXPECTED = {
     ("SNAPSHOT", "bad_request"): [("always", "REJECTED", "bad_request", "")],
     ("SNAPSHOT", "unchanged"): [("always", "REJECTED", "no_change", "")],
     ("SNAPSHOT", "violation"): [("always", "REJECTED", "export_rejected", "")],
+    ("SNAPSHOT", "early_conflict"): [("always", "REJECTED", "conflict", "")],
     ("SNAPSHOT", "parent_merged"): [(_ON, "SNAPSHOT", "", "")],
     ("SNAPSHOT", "parent_new_round"): [(_ON, "STALE", "parent_new_round", "")],
     ("SNAPSHOT", "parent_closed"): [(_ON, "STALE", "parent_closed", "")],
@@ -78,17 +79,30 @@ EXPECTED = {
     ("VALIDATE", "infra_error"): [("validator_retry_left", "VALIDATE", "", "validator_retry"),
                                   ("validator_retry_spent", "FAILED", "validator_error", "")],
     ("VALIDATE", "parent_merged"): [(_ON, "VALIDATE", "", "")],
-    ("VALIDATE", "parent_new_round"): [(_ON, "STALE", "parent_new_round", "")],
+    ("VALIDATE", "parent_new_round"): [("carry_possible", "CARRY", "parent_new_round", ""),
+                                       (_ON, "STALE", "parent_new_round", "")],
     ("VALIDATE", "parent_closed"): [(_ON, "STALE", "parent_closed", "")],
-    ("VALIDATE", "parent_rejected"): [(_ON, "STALE", "parent_rejected", "")],
+    ("VALIDATE", "parent_rejected"): [(_ON, "CARRY", "parent_rejected", "")],
     ("VALIDATE", "merged"): _MERGED,
     ("VALIDATE", "closed"): _CLOSED,
     ("VALIDATE", "error"): [("always", "FAILED", "validate_error", "")],
 
     ("WAIT_PARENT", "parent_merged"): [("always", "SYNC", "", "")],
-    ("WAIT_PARENT", "parent_new_round"): [("always", "STALE", "parent_new_round", "")],
+    ("WAIT_PARENT", "parent_new_round"): [("carry_possible", "CARRY", "parent_new_round", ""),
+                                          ("always", "STALE", "parent_new_round", "")],
     ("WAIT_PARENT", "parent_closed"): [("always", "STALE", "parent_closed", "")],
-    ("WAIT_PARENT", "parent_rejected"): [("always", "STALE", "parent_rejected", "")],
+    ("WAIT_PARENT", "parent_rejected"): [("always", "CARRY", "parent_rejected", "")],
+
+    ("CARRY", "carried"): [("carry_left", "VALIDATE", "", "carry"),
+                           ("carry_spent", "STALE", "carry_limit", "")],
+    ("CARRY", "carry_conflict"): [("always", "STALE", "carry_conflict", "")],
+    ("CARRY", "carry_failed"): [("always", "STALE", "parent_new_round", "")],
+    ("CARRY", "early_conflict"): [("always", "REJECTED", "conflict", "")],
+    ("CARRY", "parent_closed"): [("always", "STALE", "parent_closed", "")],
+    ("CARRY", "parent_merged"): [("always", "STALE", "parent_new_round", "")],
+    ("CARRY", "submitted"): _SUBMIT,
+    ("CARRY", "merged"): _MERGED,
+    ("CARRY", "closed"): _CLOSED,
     ("WAIT_PARENT", "merged"): _MERGED,
     ("WAIT_PARENT", "closed"): _CLOSED,
 
@@ -285,11 +299,12 @@ class TestTable(unittest.TestCase):
 
 class TestTermination(unittest.TestCase):
     """No reachable cycle: every loop in the table consumes a round, or a
-    free round on a base commit the slice never had one on (two bases here)."""
+    free round on a base commit the slice never had one on (two bases here),
+    or one of the carries of a round (a limit of 3)."""
 
     def key(self, st, c):
         return (st, c.round_budget, c.validator_retries, c.builds_on, c.parent_merged, c.synced,
-                c.published, c.wakes, tuple(c.free_bases))
+                c.published, c.wakes, tuple(c.free_bases), c.carries)
 
     def successors(self, st, c):
         out = []
@@ -547,6 +562,7 @@ class TestBook(BookCase):
                          S.FAILED)
 
     def test_a_free_round_tells_the_slices_that_build_on_it(self):
+        self.book = S.SliceBook(self.run, carry_limit=0)     # no carry: the old way, STALE
         self.to_landing(1)
         self.book.take(2, "submitted", builds_on=1)
         self.book.take(2, "ok")
@@ -618,6 +634,7 @@ class TestBook(BookCase):
         self.assertEqual(self.book.get(9).ctx.round, 1)
 
     def test_a_stale_slice_is_not_a_parent(self):
+        self.book = S.SliceBook(self.run, carry_limit=0)     # no carry: the old way, STALE
         self.to_landing(1)
         self.walk(2, "submitted", "ok", builds_on=1)
         self.book.set_candidate(2, "2" * 40, "t" * 40, f"{1:040x}")
@@ -641,6 +658,14 @@ class TestBook(BookCase):
 
 
 class TestParentCascade(BookCase):
+    """What a parent's change does to a slice that builds on it, with no carry
+    (`carry_limit=0`): the slice goes to STALE, as before carry existed.
+    TestCarry has the same events with the carry on."""
+
+    def setUp(self):
+        super().setUp()
+        self.book = S.SliceBook(self.run, carry_limit=0)
+
     def child_waiting(self):
         self.to_landing(1)
         self.walk(2, "submitted", "ok", builds_on=1)
@@ -717,11 +742,14 @@ class TestParentCascade(BookCase):
         self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade],
                          [(2, S.STALE, "parent_closed")])
 
-    def test_rejected_parent_makes_a_validating_child_stale(self):
+    def test_rejected_parent_makes_a_validating_child_wait(self):
         # Two validators: slice 2 validates on slice 1 while slice 1 does.
         # Slice 1 fails: slice 2's result would describe a stack that will
-        # not ship, so slice 2 is STALE at once (epic.py then cancels its
-        # validator). No round is used.
+        # not ship, so slice 2 stops at once (epic.py then cancels its
+        # validator), in CARRY, and the owner is not woken for it: the
+        # rejected parent wakes the owner. No round is used. With the carry
+        # limit at 0 the wait is the same: it waits for a new round of
+        # slice 1, and no carry is made when it comes.
         self.walk(1, "submitted", "ok", "up_to_date")
         self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40)
         self.walk(2, "submitted", "ok", builds_on=1)
@@ -730,10 +758,10 @@ class TestParentCascade(BookCase):
         res = self.book.take(1, "fail")
         self.assertEqual(res.state, S.REJECTED)
         self.assertEqual([(n, r.state, r.reason, r.wakes_owner) for n, r in res.cascade],
-                         [(2, S.STALE, "parent_rejected", True)])
+                         [(2, S.CARRY, "parent_rejected", False)])
         self.assertEqual(self.book.get(2).ctx.round_budget, rounds)
 
-    def test_rejected_parent_makes_a_waiting_child_stale_down_the_chain(self):
+    def test_rejected_parent_makes_a_waiting_child_wait_down_the_chain(self):
         self.walk(1, "submitted", "ok", "up_to_date")
         self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40)
         self.walk(2, "submitted", "ok", "pass", builds_on=1)       # WAIT_PARENT on 1
@@ -741,7 +769,8 @@ class TestParentCascade(BookCase):
         self.walk(3, "submitted", "ok", builds_on=2)                # VALIDATE on 2
         res = self.book.take(1, "fail")
         self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade],
-                         [(2, S.STALE, "parent_rejected")])
+                         [(2, S.CARRY, "parent_rejected")])
+        # 3 stands on a round of 2 that is about to change: it stops, too
         self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade[0][1].cascade],
                          [(3, S.STALE, "parent_new_round")])
 
@@ -918,6 +947,271 @@ class TestParentCascade(BookCase):
         before = len(self.run.records())
         self.assertEqual(self.book.reconcile(), [])
         self.assertEqual(len(self.run.records()), before)
+
+
+class TestCarry(BookCase):
+    """The CARRY state at the book level (the git work is epic.py's, tested in
+    test-fsm-epic-carry.py): entry, the limit, the waits, the chain, the
+    owner's submit, a restart."""
+
+    def parent_with_child(self, child_pass=False):
+        """Slice 1 in LANDING, slice 2 on it in VALIDATE (WAIT_PARENT with
+        `child_pass`), with candidates."""
+        self.to_landing(1)
+        self.walk(2, "submitted", "ok", builds_on=1)
+        self.book.set_candidate(2, "2" * 40, "t" * 40, f"{1:040x}")
+        if child_pass:
+            self.assertEqual(self.book.take(2, "pass").state, S.WAIT_PARENT)
+
+    def new_round_of_parent(self):
+        self.book.take(1, "review_findings")
+        return self.book.take(1, "submitted")
+
+    def carry_onto_next(self, n, parent=1):
+        p = self.book.get(parent)
+        return self.book.take(n, "carried", carried_onto=(p.ctx.round, p.ctx.carries))
+
+    def test_a_new_round_of_the_parent_puts_a_validating_child_in_carry_without_a_wake(self):
+        self.parent_with_child()
+        rounds = self.book.get(2).ctx.round_budget
+        res = self.new_round_of_parent()
+        self.assertEqual([(n, r.state, r.reason, r.wakes_owner) for n, r in res.cascade],
+                         [(2, S.CARRY, "parent_new_round", False)])
+        c = self.book.get(2).ctx
+        self.assertEqual((c.round, c.round_budget, c.carries), (1, rounds, 0))
+
+    def test_a_waiting_child_goes_to_carry_too(self):
+        self.parent_with_child(child_pass=True)
+        res = self.new_round_of_parent()
+        self.assertEqual([(n, r.state) for n, r in res.cascade], [(2, S.CARRY)])
+
+    def test_a_child_in_snapshot_is_stale_as_before(self):
+        self.to_landing(1)
+        self.walk(2, "submitted", builds_on=1)
+        res = self.new_round_of_parent()
+        self.assertEqual([(n, r.state) for n, r in res.cascade], [(2, S.STALE)])
+
+    def test_carried_validates_the_slice_again_on_the_new_round_and_uses_no_round(self):
+        self.parent_with_child(child_pass=True)
+        self.new_round_of_parent()
+        self.book.set_candidate(1, "f" * 40, "t" * 40, "b" * 40)
+        res = self.carry_onto_next(2)
+        self.assertEqual((res.state, res.consume, res.wakes_owner), (S.VALIDATE, "carry", False))
+        c = self.book.get(2).ctx
+        self.assertEqual((c.round, c.carries, c.parent_round, c.synced), (1, 1, 2, False))
+        self.assertEqual(self.book.get(2).status()["carries"], 1)
+        # a validated tree of the old round does not stand: the slice is in VALIDATE, not
+        # WAIT_PARENT, and has to pass again
+        self.assertEqual(self.book.take(2, "pass").state, S.WAIT_PARENT)
+
+    def test_a_carried_candidate_is_what_a_slice_on_it_is_measured_against(self):
+        self.parent_with_child()
+        self.new_round_of_parent()
+        self.book.set_candidate(1, "f" * 40, "t" * 40, "b" * 40)
+        self.carry_onto_next(2)
+        before = self.book.get(2).candidates[1]["snap_commit"]
+        self.book.set_candidate(2, "9" * 40, "u" * 40, "f" * 40, patch_id="verbatim:x", carry=1)
+        cand = self.book.get(2).candidates[1]
+        self.assertNotEqual(cand["snap_commit"], before)
+        self.assertEqual((cand["snap_commit"], cand["snap_parent"]), ("9" * 40, "f" * 40))
+        again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
+        self.assertEqual(again.get(2).candidates[1], cand)
+        rec = [r for r in self.run.records() if r["type"] == "slice_candidate" and r["slice"] == 2][-1]
+        self.assertEqual(rec["carry"], 1)
+
+    def test_the_limit_for_each_round_then_stale(self):
+        self.book = S.SliceBook(self.run, round_budget=10)       # the parent gets many rounds
+        self.parent_with_child()
+        for k in range(1, S.DEFAULT_CARRY_LIMIT + 1):
+            if k > 1:
+                self.walk(1, "ok", "up_to_date", "pass", "published")   # in LANDING again
+            res = self.new_round_of_parent()
+            self.assertEqual([(n, r.state) for n, r in res.cascade], [(2, S.CARRY)], k)
+            self.assertEqual(self.carry_onto_next(2).state, S.VALIDATE)
+            self.assertEqual(self.book.get(2).ctx.carries, k)
+        self.walk(1, "ok", "up_to_date", "pass", "published")
+        res = self.new_round_of_parent()                      # the next one: today's way
+        self.assertEqual([(n, r.state, r.reason, r.wakes_owner) for n, r in res.cascade],
+                         [(2, S.STALE, "parent_new_round", True)])
+
+    def test_a_new_round_of_the_slice_starts_the_count_again(self):
+        self.parent_with_child()
+        self.new_round_of_parent()
+        self.carry_onto_next(2)
+        self.assertEqual(self.book.get(2).ctx.carries, 1)
+        self.book.take(2, "fail")
+        self.book.take(2, "submitted", builds_on=1)
+        self.assertEqual(self.book.get(2).ctx.carries, 0)
+
+    def test_the_limit_is_checked_again_at_the_carry(self):
+        # a slice that waits in CARRY for a rejected parent with its count spent:
+        # when the parent's new round comes it is STALE, not carried
+        self.walk(1, "submitted", "ok", "up_to_date")
+        self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40)
+        self.walk(2, "submitted", "ok", builds_on=1)
+        self.book.get(2).ctx.carries = S.DEFAULT_CARRY_LIMIT
+        self.book.take(1, "fail")
+        self.assertEqual(self.book.get(2).state, S.CARRY)
+        self.book.take(1, "submitted")
+        res = self.carry_onto_next(2)
+        self.assertEqual((res.state, res.reason, res.wakes_owner), (S.STALE, "carry_limit", True))
+
+    def test_a_rejected_parent_makes_the_child_wait_and_a_new_round_of_it_sends_nothing(self):
+        self.walk(1, "submitted", "ok", "up_to_date")
+        self.book.set_candidate(1, "a" * 40, "t" * 40, "b" * 40)
+        self.walk(2, "submitted", "ok", "pass", builds_on=1)
+        res = self.book.take(1, "fail")
+        self.assertEqual([(n, r.state, r.reason, r.wakes_owner) for n, r in res.cascade],
+                         [(2, S.CARRY, "parent_rejected", False)])
+        before = len(self.run.records())
+        res = self.book.take(1, "submitted")                   # a new round of the parent
+        self.assertEqual(res.cascade, [])                      # nothing for the waiting child
+        self.assertEqual(len(self.run.records()), before + 1)  # only the parent's own record
+        self.assertEqual(self.book.get(2).state, S.CARRY)
+        # restart: nothing to send, and no loop
+        again = S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
+        self.assertEqual(again.reconcile(), [])
+
+    def test_the_chain_of_three_is_carried_one_after_the_other(self):
+        self.parent_with_child(child_pass=True)
+        self.walk(3, "submitted", "ok", builds_on=2)
+        self.book.set_candidate(3, "3" * 40, "t" * 40, "2" * 40)
+        self.book.take(3, "pass")
+        res = self.new_round_of_parent()
+        self.assertEqual([(n, r.state) for n, r in res.cascade], [(2, S.CARRY)])
+        self.assertEqual([(n, r.state) for n, r in res.cascade[0][1].cascade], [(3, S.CARRY)])
+        self.book.set_candidate(1, "f" * 40, "t" * 40, "b" * 40)
+        res = self.carry_onto_next(2)
+        self.assertEqual(res.cascade, [])                      # 3 waits in CARRY already
+        self.assertEqual(self.book.get(3).state, S.CARRY)
+        self.assertEqual(self.carry_onto_next(3, parent=2).state, S.VALIDATE)
+        self.assertEqual(self.book.get(3).ctx.parent_round, self.book.get(2).ctx.round)
+        self.assertEqual(self.book.get(3).ctx.parent_carries, 1)
+
+    def test_a_carry_that_a_crash_cut_off_is_told_to_the_slice_on_it(self):
+        self.parent_with_child(child_pass=True)
+        self.walk(3, "submitted", "ok", builds_on=2)
+        self.book.set_candidate(3, "3" * 40, "t" * 40, "2" * 40)
+        self.new_round_of_parent()
+        self.carry_onto_next(2)                                # 3 is in CARRY already: no cascade
+        # a crash after 2 went to CARRY and before 3 heard of it
+        again = self.cut_records(lambda r: r.get("slice") == 2 and r.get("to") == S.CARRY)
+        self.assertEqual([again.get(n).state for n in (2, 3)], [S.CARRY, S.VALIDATE])
+        out = again.reconcile()
+        self.assertEqual([(n, r.state) for n, r in out], [(3, S.CARRY)])
+        self.assertEqual(again.reconcile(), [])
+
+    def test_reconcile_stops_when_a_bad_table_would_make_it_loop(self):
+        self.parent_with_child()
+        self.walk(3, "submitted", "ok", builds_on=2)
+        self.book.get(2).ctx.carries = 1
+        key = (S.VALIDATE, "parent_new_round")
+        saved = S.TABLE[key]
+        S.TABLE[key] = [S.Edge("always", S.VALIDATE, reason="parent_new_round")]  # a slice that never leaves
+        try:
+            self.book.reconcile()                   # must return, not loop
+        finally:
+            S.TABLE[key] = saved
+
+    def test_reconcile_tells_a_slice_that_its_parent_was_carried_since(self):
+        self.parent_with_child()
+        self.walk(3, "submitted", "ok", builds_on=2)
+        self.assertEqual(self.book.get(3).ctx.parent_carries, 0)
+        self.book.get(2).ctx.carries = 1                       # 2 was carried, and 3 never heard
+        out = self.book.reconcile()
+        self.assertEqual([(n, r.state, r.reason) for n, r in out], [(3, S.CARRY, "parent_new_round")])
+        self.assertEqual(self.book.reconcile(), [])
+
+    def test_a_slice_on_a_version_of_its_parent_that_was_carried_since_is_told(self):
+        self.parent_with_child(child_pass=True)
+        self.new_round_of_parent()
+        self.carry_onto_next(2)                                # 2: version (round 1, carries 1)
+        self.walk(3, "submitted", "ok", builds_on=2)
+        self.assertEqual((self.book.get(3).ctx.parent_round, self.book.get(3).ctx.parent_carries),
+                         (1, 1))
+        self.walk(1, "ok", "up_to_date", "pass", "published")
+        self.new_round_of_parent()                             # 2 to CARRY again; 3 is told at once
+        self.assertEqual(self.book.get(3).state, S.CARRY)
+        self.carry_onto_next(2)
+        again = self.cut_records(lambda r: r.get("slice") == 2 and r.get("event") == "carried"
+                                 and r.get("ctx", {}).get("carries") == 2)
+        self.assertEqual(again.get(3).state, S.CARRY)
+
+    def cut_records(self, keep_until):
+        import json
+        lines = self.run.state_file.read_text().splitlines(keepends=True)
+        for i, line in enumerate(lines):
+            if keep_until(json.loads(line)):
+                self.run.state_file.write_text("".join(lines[:i + 1]))
+                break
+        else:
+            self.fail("record not found")
+        return S.SliceBook(state.RunDir("epic-900-test", base=self.tmp / "runs"))
+
+    def test_a_closed_or_failed_parent_ends_the_wait(self):
+        self.parent_with_child()
+        self.new_round_of_parent()
+        res = self.book.take(1, "closed")
+        self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade],
+                         [(2, S.STALE, "parent_closed")])
+
+    def test_a_parent_whose_earlier_round_merged_ends_the_wait_with_stale(self):
+        self.parent_with_child()
+        self.new_round_of_parent()
+        res = self.book.take(1, "merged")                      # the pull request of round 1
+        self.assertEqual(res.reason, "earlier_round_merged")
+        # the cascade of an earlier round that merged is a parent_new_round: the
+        # slice waits in CARRY, and the supervisor's step ends the wait (epic.py)
+        self.assertEqual(self.book.get(2).state, S.CARRY)
+        self.assertEqual(self.book.take(2, "carry_failed").state, S.STALE)
+
+    def test_a_parent_that_merged_while_the_child_waits_makes_it_stale(self):
+        self.parent_with_child()
+        self.new_round_of_parent()                             # 2 waits in CARRY
+        self.walk(1, "ok", "up_to_date", "pass", "published")  # round 2 of 1 is published
+        res = self.book.take(1, "merged")
+        self.assertEqual((res.state, res.reason), (S.MERGED, ""))
+        self.assertEqual([(n, r.state, r.reason) for n, r in res.cascade],
+                         [(2, S.STALE, "parent_new_round")])
+
+    def test_the_owner_may_submit_a_slice_in_carry(self):
+        self.parent_with_child()
+        self.new_round_of_parent()
+        res = self.book.take(2, "submitted", builds_on=1)
+        self.assertEqual((res.state, res.consume), (S.SNAPSHOT, "round"))
+        self.assertEqual(self.book.get(2).ctx.parent_round, 2)
+
+    def test_a_slice_in_carry_cannot_be_a_parent(self):
+        self.parent_with_child()
+        self.new_round_of_parent()
+        with self.assertRaises(ValueError):
+            self.book.take(3, "submitted", builds_on=2)
+        with self.assertRaisesRegex(S.BadRequest, "carried"):
+            S.resolve_parent(self.book, 3, "a" * 40, 2, lambda sha: True)
+
+    def test_a_conflict_or_an_early_conflict_leaves_carry(self):
+        self.parent_with_child()
+        self.new_round_of_parent()
+        self.assertEqual(self.book.take(2, "carry_conflict").state, S.STALE)
+        self.parent_with_child_again()
+
+    def parent_with_child_again(self):
+        self.to_landing(3)
+        self.walk(4, "submitted", "ok", builds_on=3)
+        self.book.take(3, "review_findings")
+        self.book.take(3, "submitted")
+        res = self.book.take(4, "early_conflict")
+        self.assertEqual((res.state, res.reason, res.wakes_owner), (S.REJECTED, "conflict", True))
+
+    def test_a_carry_slice_with_a_published_round_may_still_merge(self):
+        # an earlier round of the slice itself has a pull request
+        self.to_landing(1)
+        self.walk(2, "submitted", "ok", builds_on=1)
+        self.book.take(2, "pass")
+        self.book.take(1, "merged")                            # 2 -> SYNC ... published below
+        self.walk(2, "rebased", "pass", "published")
+        self.book.set_pr(2, 77, "feature/epic-900-slice-2")
+        self.assertEqual(self.book.take(2, "merged").state, S.MERGED)
 
 
 class TestParentRule(BookCase):

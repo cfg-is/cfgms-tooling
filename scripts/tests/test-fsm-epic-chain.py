@@ -480,7 +480,7 @@ class TestEpicChain(EpicRunCase):
             [],
             [DONE],
         ]})
-        self.launch()
+        self.launch(env={"CFGMS_FSM_SLICE_CARRY_LIMIT": "0"})      # no carry: the slice is STALE
         self.wait_state(2, "WAIT_PARENT")
         self.flag("waiting")
         self.wait_for("five submits", lambda: len(self.submits()) == 5)

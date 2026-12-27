@@ -12,8 +12,8 @@ is killed.
   - two results arrive in either order and each counts for its own slice;
   - a landing (an earlier round merged) makes a validation in flight stale:
     it is killed and its result is discarded;
-  - a reject of slice 1 while slice 2, stacked on it, validates: slice 2 is
-    STALE, its validator is killed and its result does not count;
+  - a reject of slice 1 while slice 2, stacked on it, validates: slice 2
+    waits in CARRY, its validator is killed and its result does not count;
   - a restart removes the validator containers of the run (by label) and
     their temp folders, and numbers the next validator after them;
   - interrupt and shutdown kill every validator of the run;
@@ -350,14 +350,14 @@ class StaleWhileInFlight(Case):
         self.finish(1, "fail")
         self.assertEqual(self.sup.book.get(1).state, S.REJECTED)
         self.assertEqual((self.sup.book.get(2).state, self.sup.book.get(2).reason),
-                         (S.STALE, "parent_rejected"))
+                         (S.CARRY, "parent_rejected"))
         self.assertEqual(self.docker.killed, [v2["name"]])
         self.end_killed()
         self.assertEqual(self.sup._vals, {})
         self.assertEqual([(r["slice"], r["discarded"]) for r in self.recs("validate")],
                          [(1, False), (2, True)])
         self.assertEqual(self.recs("slice_validated"), [])
-        self.assertEqual(self.sup.book.get(2).state, S.STALE)
+        self.assertEqual(self.sup.book.get(2).state, S.CARRY)
         self.assertEqual(self.sup.book.get(2).ctx.round_budget, budget, "no round is used")
 
     def test_a_stacked_pass_that_arrives_first_does_not_survive_a_reject(self):
@@ -368,7 +368,7 @@ class StaleWhileInFlight(Case):
         self.assertEqual(self.sup.book.get(2).state, S.WAIT_PARENT)
         self.finish(1, "fail")
         self.assertEqual((self.sup.book.get(2).state, self.sup.book.get(2).reason),
-                         (S.STALE, "parent_rejected"))
+                         (S.CARRY, "parent_rejected"))
         self.assertEqual(self.docker.killed, [])
 
     def test_a_new_round_kills_the_validation_of_the_old_one(self):

@@ -1281,7 +1281,8 @@ def _params_from_args(a):
                  canon_dir=_abs(a.canon_dir or os.environ.get("CFGMS_CANON_DIR")),
                  memory_dir=_abs(a.memory_dir or os.environ.get("CFGMS_MEMORY_DIR")),
                  turn_timeout_min=int(os.environ.get("CFGMS_FSM_OWNER_TURN_TIMEOUT_MIN", "180")),
-                 round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")))
+                 round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")),
+                 carry_limit=int(os.environ.get("CFGMS_FSM_SLICE_CARRY_LIMIT", "3")))
         # A run that builds a private item (fsm/workkey.py): the public token
         # and the internal number must agree, and a number in the private
         # range needs the token. epic.py checks the pair again at PREPARE and
