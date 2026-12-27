@@ -42,6 +42,13 @@ def scrubbed_env(extra=None):
     return env
 
 
+def rerun_refused(text):
+    """True when the error text of `rerun_failed_jobs` is an answer of GitHub
+    that refuses the request (HTTP 403, 404, 409 or 422), false for a timeout
+    or any other call that gave no clear answer."""
+    return re.search(r"HTTP (403|404|409|422)\b", text or "") is not None
+
+
 class DockerError(RuntimeError):
     pass
 
@@ -556,7 +563,8 @@ class GhCLI:
         """Ask GitHub to run the failed jobs of a workflow run, and the jobs
         that need them, again: POST .../actions/runs/<id>/rerun-failed-jobs.
         GitHub refuses (403) a run that is still in progress. Returns (ok,
-        the end of the error text of a refusal)."""
+        the end of the error text). `rerun_refused(text)` tells a refusal of
+        GitHub from a call that has no clear answer (a timeout, no network)."""
         try:
             proc = self._gh(["api", "-X", "POST",
                              f"repos/{self.repo}/actions/runs/{int(run_id)}/rerun-failed-jobs"],

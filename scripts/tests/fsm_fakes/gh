@@ -339,6 +339,9 @@ def main():
             # that GitHub never shows). The call is kept in "reruns".
             run = path.split("/actions/runs/")[1].split("/")[0]
             info = s.get("runs", {}).get(run)
+            if fail == "rerun-unclear":
+                print("gh: connection reset by peer", file=sys.stderr)    # no answer of GitHub
+                return 1
             if fail == "rerun" or info is None or info.get("status") != "completed":
                 print("HTTP 403: Cannot rerun a workflow run that is still in progress", file=sys.stderr)
                 return 1
