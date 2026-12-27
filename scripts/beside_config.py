@@ -7,8 +7,10 @@
               verdict decides every merge, so a config edit cannot hand a
               merge decision to another provider.
   beside_config.py budget <routing-file> <segment> <provider/model>
-      prints "<requests> <prompt tokens>" per day from the key `beside_budget`
-      (`provider/model=requests:prompt_tokens`, space separated), or "0 0" (the default).
+      prints the limits `RR:RT:DR:DT:MR:MT` (per run, per day, per month: requests, prompt
+      tokens) from the keys beside_budget_run, beside_budget, beside_budget_month
+      (`provider/model=requests:prompt_tokens`, space separated); 0 is the low default;
+      `unknown` when an entry for the model cannot be read.
   beside_config.py context <routing-file> <segment> <provider/model>
       prints the context size in tokens that the key `beside_context`
       (`provider/model=tokens`, space separated) sets for that model, or 0.
@@ -102,23 +104,34 @@ def context_tokens(path, segment, provider, model):
     return 0
 
 
-def budget(path, segment, provider, model):
-    """(requests, prompt tokens) per day set for `provider/model` in the `beside_budget` key
-    (`provider/model=requests:prompt_tokens`, space separated); (0, 0) when none is set,
-    which means the low default of beside_usage.py."""
-    for token in segment_fields(path, segment).get("beside_budget", "").split():
-        key, sep, val = token.rpartition("=")
-        a, colon, b = val.partition(":")
-        if sep and colon and key == f"{provider}/{model}" and a.isdigit() and b.isdigit() \
-                and 1 <= int(a) <= 10_000_000 and 1 <= int(b) <= 10**12:
-            return int(a), int(b)
-    return 0, 0
+BUDGET_KEYS = ("beside_budget_run", "beside_budget", "beside_budget_month")
+
+
+def budget_spec(path, segment, provider, model):
+    """The limits of `provider/model` as `RR:RT:DR:DT:MR:MT` (run, day, month; requests then prompt
+    tokens; 0 means the low default of beside_usage.py), from the keys beside_budget_run,
+    beside_budget and beside_budget_month (`provider/model=requests:prompt_tokens`, space
+    separated). An entry for this model that cannot be read gives `unknown`, never a default."""
+    fields = segment_fields(path, segment)
+    out = []
+    for key in BUDGET_KEYS:
+        val_for_model = (0, 0)
+        for token in fields.get(key, "").split():
+            name, sep, val = token.rpartition("=")
+            if not sep or name != f"{provider}/{model}":
+                continue
+            a, colon, b = val.partition(":")
+            if not (colon and a.isdigit() and b.isdigit() and 1 <= int(a) <= 10**9 and 1 <= int(b) <= 10**12):
+                return "unknown"
+            val_for_model = (int(a), int(b))
+        out += list(val_for_model)
+    return ":".join(str(x) for x in out)
 
 
 def main(argv):
     if len(argv) == 5 and argv[1] == "budget":
         prov, sep, model = argv[4].partition("/")
-        print("%d %d" % (budget(argv[2], argv[3], prov, model) if sep else (0, 0)))
+        print(budget_spec(argv[2], argv[3], prov, model) if sep else "unknown")
         return 0
     if len(argv) == 5 and argv[1] == "context":
         prov, sep, model = argv[4].partition("/")

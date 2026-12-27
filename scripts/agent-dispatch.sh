@@ -1749,10 +1749,11 @@ _beside_start() {
     ctx="$(python3 -I "${here}/beside_config.py" context "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review "$entry" 2>/dev/null || true)"
     [[ "$ctx" =~ ^[0-9]{1,8}$ ]] || ctx=0
     bud="$(python3 -I "${here}/beside_config.py" budget "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review "$entry" 2>/dev/null || true)"
-    [[ "$bud" =~ ^[0-9]{1,8}\ [0-9]{1,12}$ ]] || bud="0 0"
+    # no usable limits: the run itself refuses with budget_unknown
+    [[ "$bud" =~ ^([0-9]+:){5}[0-9]+$ ]] || bud="unknown"
     setsid nohup python3 -I "${here}/beside_review.py" "$pr" --role acceptance-review \
       --provider "${entry%%/*}" --model "${entry#*/}" --head "$head" --context-tokens "$ctx" \
-      --budget-requests "${bud% *}" --budget-prompt-tokens "${bud#* }" \
+      --limits "$bud" \
       </dev/null >>"${log_dir}/beside-start.log" 2>&1 &
   done < <(python3 -I "${here}/beside_config.py" beside "${REPO_ROOT}/.claude/model-routing.yaml" acceptance-review 2>/dev/null || true)
   return 0
@@ -7385,6 +7386,10 @@ for r in runs:
     ;;
 
   beside-review)
+    # `beside-review --budget`: the use and the limits per provider, no run
+    if [[ "${1:-}" == "--budget" ]]; then
+      exec python3 -I "$(dirname "${BASH_SOURCE[0]}")/beside_review.py" --budget --routing "${REPO_ROOT}/.claude/model-routing.yaml"
+    fi
     # A reviewer on another provider, only recorded (scripts/beside_review.py).
     # The private-range check at the top of this script already refused a
     # number of the private range; beside_review.py refuses the rest.

@@ -494,6 +494,48 @@ def remove_container(name):
                    stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=60, check=False)
 
 
+def strip_work(path):
+    """Remove everything of a work folder (the key copy among it) but the marks of the run and its
+    out folder: the use inside cannot be read, so the folder stays and the next start says budget_unknown."""
+    try:
+        names = os.listdir(path)
+    except OSError:
+        return
+    for n in names:
+        if n in (".run", ".pid", ".container", "out"):
+            continue
+        full = os.path.join(path, n)
+        if os.path.isdir(full) and not os.path.islink(full):
+            shutil.rmtree(full, ignore_errors=True)
+        else:
+            try:
+                os.unlink(full)
+            except OSError:
+                pass
+
+
+def count_dead_run(base, path):
+    """Add the use a dead run's container had written (usage.json, every turn) to the sums, once,
+    as the folder goes. True when the folder may be removed."""
+    try:
+        with open(os.path.join(path, ".run"), encoding="utf-8") as fh:
+            info = json.load(fh)
+    except FileNotFoundError:
+        return True  # it never started a container
+    except (OSError, ValueError):
+        return False
+    if not isinstance(info, dict) or not isinstance(info.get("provider"), str) or not isinstance(info.get("model"), str):
+        return False
+    try:
+        turns, prompt = bu.work_usage(path)
+        if turns or prompt:
+            bu.add(base, info["provider"], info["model"], turns, prompt, 0)
+    except bu.Unknown:
+        strip_work(path)
+        return False
+    return True
+
+
 def sweep_work(base):
     """At each start: remove the work folders (with the key copy) of runs whose
     process is gone, and the containers of this command that no live run owns."""
@@ -523,6 +565,8 @@ def sweep_work(base):
             continue
         if name:
             remove_container(name)
+        if not count_dead_run(base, path):
+            continue  # its use cannot be added (the sums or its usage.json are bad): the folder stays, the day is unknown
         shutil.rmtree(path, ignore_errors=True)
     for name in listed or []:
         if name not in live:
@@ -752,6 +796,12 @@ def main(argv):
         # cleanup-stale of agent-dispatch.sh: leftovers after a reboot or a kill
         sweep_work(state_dir())
         return 0
+    if argv[:1] == ["--budget"]:
+        # the use and the limits of every provider except claude, no run
+        routing = argv[2] if len(argv) == 3 and argv[1] == "--routing" else os.environ.get("CFGMS_BESIDE_ROUTING", "")
+        for text in bu.report(state_dir(), routing):
+            print(text)
+        return 0
     ap = argparse.ArgumentParser(prog="beside-review", add_help=True)
     ap.add_argument("pr")
     ap.add_argument("--role", required=True, choices=sorted(ROLE_AGENTS))
@@ -760,8 +810,7 @@ def main(argv):
     ap.add_argument("--head")
     ap.add_argument("--role-prompt")
     ap.add_argument("--context-tokens", type=int)
-    ap.add_argument("--budget-requests", type=int, default=0)
-    ap.add_argument("--budget-prompt-tokens", type=int, default=0)
+    ap.add_argument("--limits")  # RR:RT:DR:DT:MR:MT (run, day, month), or "unknown"; none: the low defaults
     try:
         a = ap.parse_args(argv)
     except SystemExit:
@@ -783,7 +832,12 @@ def main(argv):
     checked = None
     usage = None
     ran = None  # the use of this run, read before the work folder is removed
-    req_limit, tok_limit = bu.limits(a.budget_requests, a.budget_prompt_tokens)
+    counted = None  # (day sums, month sums) once the use of this run is added
+    try:
+        limits = bu.parse_spec(a.limits)
+    except bu.Unknown:
+        print(f"BESIDE_REFUSED:{pr}:budget_unknown")
+        return 3
     for sg in (signal.SIGTERM, signal.SIGINT, signal.SIGHUP):
         signal.signal(sg, _on_signal)
     try:
@@ -797,12 +851,16 @@ def main(argv):
         head = a.head or (api_head if isinstance(api_head, str) else "")
         if not vc.HEAD_RE.fullmatch(head):
             raise NoVerdict("head_unknown")
-        # the use of the day: a run does not start when the day is used up
-        req_limit, tok_limit = bu.limits(a.budget_requests, a.budget_prompt_tokens)
-        BUDGET[:] = bu.remaining(base, a.provider, a.model, req_limit, tok_limit)
-        if BUDGET[0] <= 0 or BUDGET[1] <= 0:
+        # the use of the day and the month: a run does not start when a period is used up, and a
+        # sum or a limit that cannot be read is no run either
+        try:
+            BUDGET[:] = bu.room(base, a.provider, a.model, limits)
             day, month = bu.read(base, a.provider, a.model)
-            print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, req_limit, tok_limit))
+        except bu.Unknown:
+            print(f"BESIDE_REFUSED:{pr}:budget_unknown")
+            return 3
+        if BUDGET[0] <= 0 or BUDGET[1] <= 0:
+            print(f"BESIDE_REFUSED:{pr}:budget_reached " + bu.line((0, 0, 0), day, month, limits))
             return 3
         checked = head_is_of_pr(pr, head, api_head)
         private_dir(base)
@@ -811,6 +869,8 @@ def main(argv):
         work = os.path.join(base, ".work", f"{pr}-{head[:8]}-{secrets.token_hex(4)}")
         os.makedirs(work, mode=0o700)
         mark_work(work)
+        with open(os.path.join(work, ".run"), "w", encoding="utf-8") as fh:
+            json.dump({"provider": a.provider, "model": a.model, "pr": pr, "head": head}, fh)
         role_prompt = a.role_prompt or default_role_prompt(a.role)
         # 2. collect on the host
         snap, inp, out = collect(pull, issues, head, a.role, role_prompt, work)
@@ -825,7 +885,6 @@ def main(argv):
                                  head_checked=checked)
         ran = usage
     except NoVerdict as nv:
-        ran = read_usage_info(out) if out else None
         if not vc.HEAD_RE.fullmatch(head):
             print(f"BESIDE_REFUSED:{pr}:{nv}")
             return 3
@@ -840,22 +899,39 @@ def main(argv):
             remove_container(CONTAINER[0])
         if slot is not None:
             os.close(slot)
+        keep = False  # the folder stays (without the key copy) when its use cannot be added
+        if ran is None and out and os.path.isdir(out):
+            ran = read_usage_info(out)  # an error or a signal: what the container had written so far
+            if ran is None:
+                try:
+                    t, pt = bu.work_usage(work)  # a file the strict check refuses still holds the counts
+                    ran = {"turns": t, "tokens_prompt": pt, "tokens_completion": 0} if (t or pt) else None
+                except bu.Unknown:
+                    keep = True
+        if ran is not None:
+            try:
+                counted = bu.add(base, a.provider, a.model, ran["turns"], ran["tokens_prompt"], ran["tokens_completion"])
+            except bu.Unknown:
+                counted = None  # the sums cannot be read: the next start refuses with budget_unknown
         if work and os.path.isdir(work):
-            shutil.rmtree(work, ignore_errors=True)
-    # 6. the record, and the use of the run added to the day and the month
-    if ran is not None:
-        day, month = bu.add(base, a.provider, a.model, ran["turns"], ran["tokens_prompt"], ran["tokens_completion"])
-        run_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"])
-    else:
-        day, month = bu.read(base, a.provider, a.model)
-        run_use = (0, 0, 0)
+            if keep:
+                strip_work(work)
+            else:
+                shutil.rmtree(work, ignore_errors=True)
+    # 6. the record, and the use of the run (already added to the day and the month)
+    run_use = (ran["turns"], ran["tokens_prompt"], ran["tokens_completion"]) if ran is not None else (0, 0, 0)
+    try:
+        day, month = counted if counted is not None else bu.read(base, a.provider, a.model)
+    except bu.Unknown:
+        day = month = {"requests": 0, "prompt_tokens": 0}
+        record["budget"] = "budget_unknown"
     record["use"] = {"requests": run_use[0], "prompt_tokens": run_use[1], "completion_tokens": run_use[2],
                      "day_requests": day["requests"], "day_prompt_tokens": day["prompt_tokens"]}
     if LAST_TAIL[0]:
         record["container_tail"] = LAST_TAIL[0]
     path = write_record(base, pr, head, record)
     tail = record["verdict"] + (f":{record['reason']}" if record["verdict"] == vc.NO_VERDICT else "")
-    print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path} " + bu.line(run_use, day, month, req_limit, tok_limit))
+    print(f"BESIDE_VERDICT:{pr}:{head}:{tail} {path} " + bu.line(run_use, day, month, limits))
     return 0
 
 
