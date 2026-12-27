@@ -64,6 +64,29 @@ class Parse(unittest.TestCase):
         self.assertFalse(self.ok("\n".join(good.splitlines()[:1])))   # no five-hour line
 
 
+class Sandbox(unittest.TestCase):
+    """No test reaches the real agy, ollama, codex or podman, or the real login (see test-beside-review.py)."""
+
+    def test_the_first_agy_ollama_codex_and_podman_on_the_path_are_the_guard_commands(self):
+        import shutil
+        for name in ("agy", "ollama", "codex", "podman"):
+            self.assertEqual(shutil.which(name), os.path.join(tb.GUARD_BIN, name))
+        self.assertEqual(subprocess.run(["agy", "usage"], capture_output=True).returncode, 97)
+        open(tb.GUARD_LOG, "w").close()   # this test ran one on purpose: its own line is not a failure of the next test
+
+    def test_home_is_not_the_home_of_the_account(self):
+        self.assertNotEqual(os.environ["HOME"], tb.REAL_HOME)
+
+    def test_a_wrapper_has_stand_ins_for_the_agy_command_and_home_even_when_a_test_names_none(self):
+        env = {k: v for k, v in os.environ.items() if not k.startswith("WRAP_")}
+        code = tb.wrapper_source("print(br.agy_binary(), br.agy_login_home())\n")
+        out = subprocess.run([sys.executable, "-I", "-c", code], capture_output=True, text=True, env=env).stdout
+        self.assertIn(os.path.join(tb.WRAP_DIR, "no-agy"), out)
+        self.assertIn(os.path.join(tb.WRAP_DIR, "no-home"), out)
+        self.assertNotIn(tb.REAL_HOME, out)
+        self.assertFalse(os.path.exists(os.path.join(tb.WRAP_DIR, "no-agy")))
+
+
 class ProxyCount(unittest.TestCase):
     """The proxy file as the host reads it (the behaviour of the proxy itself is in test-beside-proxy-limits.py)."""
 
@@ -121,6 +144,7 @@ class Host(th.HostBase):
         self.assertEqual(self.proxy_starts(), 0)   # no proxy
 
     def test_a_good_quota_starts_the_run_and_the_check_is_two_agy_usage_calls(self):
+        self.h.env.update({"LANG": "C.UTF-8", "SSH_CONNECTION": "1 2 3 4", "SECRET_FOR_TEST": "x"})   # the same on every machine
         m, rec = self.record(self.run_cmd("agy"))
         self.assertEqual([c["argv"] for c in self.host_agy_calls()], [["usage"], ["usage"]])   # before the start and with the slot
         self.assertEqual(sorted(self.host_agy_calls()[0]["env"]), ["HOME", "LANG", "PATH", "SSH_CONNECTION"])   # the small environment
@@ -169,17 +193,14 @@ class Host(th.HostBase):
     def test_the_proxy_count_of_a_finished_run_replaces_the_smaller_count_of_its_container(self):
         # the proxy saw 9 model calls and 100000 prompt tokens; the container reported 4 turns and 1000 tokens
         wrap = os.path.join(self.tmp, "wrap_proxy.py")
-        open(wrap, "w").write("import json, os, sys\n"
-                              "sys.path.insert(0, %r)\n"
-                              "import beside_review as br\nimport beside_usage as bu\n"
-                              "bu.usage_root = lambda: os.environ['WRAP_USAGE_DIR']\n"
-                              "orig = br.run_container\n"
-                              "def rc(*a, **k):\n"
-                              "    code = orig(*a, **k)\n"
-                              "    json.dump({'model_calls': 9, 'prompt_tokens': 100000}, open(os.path.join(a[10], bu.PROXY_USE), 'w'))\n"
-                              "    return code\n"
-                              "br.run_container = rc\n"
-                              "sys.exit(br.main(sys.argv[1:]))\n" % th.SCRIPTS)
+        open(wrap, "w").write(tb.wrapper_source("import json\n"
+                                                "orig = br.run_container\n"
+                                                "def rc(*a, **k):\n"
+                                                "    code = orig(*a, **k)\n"
+                                                "    json.dump({'model_calls': 9, 'prompt_tokens': 100000}, open(os.path.join(a[10], bu.PROXY_USE), 'w'))\n"
+                                                "    return code\n"
+                                                "br.run_container = rc\n"
+                                                "sys.exit(br.main(sys.argv[1:]))\n"))
         argv = [sys.executable, "-I", wrap, "123", "--role", "acceptance-review", "--provider", "agy", "--model", "gemini-x",
                 "--role-prompt", os.path.join(self.tmp, "role.md")]
         p = subprocess.run(argv, env=self.h.env, capture_output=True, text=True, timeout=60)
@@ -250,17 +271,14 @@ class Host(th.HostBase):
         """A start of agy where the proxy file says what the proxy did during the run."""
         self.h.scenario(scenario)
         wrap = os.path.join(self.tmp, "wrap_after.py")
-        open(wrap, "w").write("import json, os, sys\n"
-                              "sys.path.insert(0, %r)\n"
-                              "import beside_review as br\nimport beside_usage as bu\n"
-                              "bu.usage_root = lambda: os.environ['WRAP_USAGE_DIR']\n"
-                              "orig = br.run_container\n"
-                              "def rc(*a, **k):\n"
-                              "    code = orig(*a, **k)\n"
-                              "    json.dump(%r, open(os.path.join(a[10], bu.PROXY_USE), 'w'))\n"
-                              "    return code\n"
-                              "br.run_container = rc\n"
-                              "sys.exit(br.main(sys.argv[1:]))\n" % (th.SCRIPTS, proxy_file))
+        open(wrap, "w").write(tb.wrapper_source("import json\n"
+                                                "orig = br.run_container\n"
+                                                "def rc(*a, **k):\n"
+                                                "    code = orig(*a, **k)\n"
+                                                "    json.dump(%r, open(os.path.join(a[10], bu.PROXY_USE), 'w'))\n"
+                                                "    return code\n"
+                                                "br.run_container = rc\n"
+                                                "sys.exit(br.main(sys.argv[1:]))\n" % (proxy_file,)))
         argv = [sys.executable, "-I", wrap, "123", "--role", "acceptance-review", "--provider", "agy", "--model", "gemini-x",
                 "--role-prompt", os.path.join(self.tmp, "role.md")]
         p = subprocess.run(argv, env=self.h.env, capture_output=True, text=True, timeout=60)
@@ -292,22 +310,19 @@ class Host(th.HostBase):
 
     def wrap_failing(self, which):
         wrap = os.path.join(self.tmp, "wrap_fail.py")
-        open(wrap, "w").write("import errno, os, sys\n"
-                              "sys.path.insert(0, %r)\n"
-                              "import beside_review as br\nimport beside_usage as bu\n"
-                              "bu.usage_root = lambda: os.environ['WRAP_USAGE_DIR']\n"
-                              "which = %r\n"
-                              "real_write, real_add = bu._write, bu._add_nolock\n"
-                              "def w(path, data):\n"
-                              "    if which == 'reserve' and '.runs' in path:\n"
-                              "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
-                              "    return real_write(path, data)\n"
-                              "def a(*x):\n"
-                              "    if which == 'finish':\n"
-                              "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
-                              "    return real_add(*x)\n"
-                              "bu._write, bu._add_nolock = w, a\n"
-                              "sys.exit(br.main(sys.argv[1:]))\n" % (th.SCRIPTS, which))
+        open(wrap, "w").write(tb.wrapper_source("import errno\n"
+                                                "which = %r\n"
+                                                "real_write, real_add = bu._write, bu._add_nolock\n"
+                                                "def w(path, data):\n"
+                                                "    if which == 'reserve' and '.runs' in path:\n"
+                                                "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                                                "    return real_write(path, data)\n"
+                                                "def a(*x):\n"
+                                                "    if which == 'finish':\n"
+                                                "        raise OSError(errno.ENOSPC, 'No space left on device')\n"
+                                                "    return real_add(*x)\n"
+                                                "bu._write, bu._add_nolock = w, a\n"
+                                                "sys.exit(br.main(sys.argv[1:]))\n" % (which,)))
         argv = [sys.executable, "-I", wrap, "123", "--role", "acceptance-review", "--provider", "ollama",
                 "--model", "glm-5.3-flash:cloud", "--role-prompt", os.path.join(self.tmp, "role.md")]
         return subprocess.run(argv, env=self.h.env, capture_output=True, text=True, timeout=60)

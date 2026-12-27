@@ -55,31 +55,103 @@ bc = load("beside_config", os.path.join(SCRIPTS, "beside_config.py"))
 bu = load("beside_usage", os.path.join(SCRIPTS, "beside_usage.py"))
 br = load("beside_review", os.path.join(SCRIPTS, "beside_review.py"))
 
-# A child process of a test starts this small script: it patches the usage folder, the day and the routing file
-# of the module (the program has no variable or flag for them) and then calls main. With no WRAP_USAGE_DIR given
-# the sums go to a folder of the test run, never to the home of the account.
+# No test may reach the real agy, ollama, codex or podman command, or the real login of the account.
+# 1. PATH starts with a folder of guard commands of those four names: a test that runs one by mistake gets exit
+#    97 and a line in GUARD_LOG, and the test FAILS (see the run wrapper below). A test that wants a stand-in puts
+#    its own folder in front, as before.
+# 2. HOME is a folder of the test run.
+# 3. The real login file and the real agy log folder are looked at before and after each test: a change fails it.
+REAL_HOME = os.path.expanduser("~")   # before HOME is changed below
+try:
+    import pwd as _pwd
+    REAL_HOME = _pwd.getpwuid(os.getuid()).pw_dir
+except (ImportError, KeyError):
+    pass
+GUARD_DIR = tempfile.mkdtemp(prefix="beside-guard-")
+GUARD_BIN = os.path.join(GUARD_DIR, "bin")
+GUARD_LOG = os.path.join(GUARD_DIR, "real-use.log")
+os.makedirs(GUARD_BIN)
+for _name in ("agy", "ollama", "codex", "podman"):
+    with open(os.path.join(GUARD_BIN, _name), "w") as _fh:
+        _fh.write("#!/bin/sh\necho \"" + _name + " $*\" >> \"" + GUARD_LOG + "\"\nexit 97\n")
+    os.chmod(os.path.join(GUARD_BIN, _name), 0o755)
+open(GUARD_LOG, "w").close()
+if GUARD_BIN not in os.environ.get("PATH", "").split(os.pathsep):
+    os.environ["PATH"] = GUARD_BIN + os.pathsep + os.environ.get("PATH", "")
+os.environ["HOME"] = os.path.join(GUARD_DIR, "home")
+os.makedirs(os.environ["HOME"], exist_ok=True)
+atexit.register(shutil.rmtree, GUARD_DIR, ignore_errors=True)
+
+
+def _real_state():
+    """What a real agy run would change: its login file and its log folder (names and times only)."""
+    state = []
+    for rel in (os.path.join(".gemini", "antigravity-cli", "antigravity-oauth-token-unified"),
+                os.path.join(".gemini", "antigravity-cli", "log")):
+        p = os.path.join(REAL_HOME, rel)
+        try:
+            names = sorted(os.listdir(p)) if os.path.isdir(p) else None
+            state.append((rel, os.stat(p).st_mtime_ns, names))
+        except OSError:
+            state.append((rel, None, None))
+    return state, os.path.getsize(GUARD_LOG)
+
+
+_orig_run = unittest.TestCase.run
+
+
+def _guarded_run(self, result=None):
+    before = _real_state()
+    out = _orig_run(self, result)
+    after = _real_state()
+    problems = []
+    if after[0] != before[0]:
+        problems.append("the real agy login or its log folder changed")
+    if after[1] != before[1]:
+        with open(GUARD_LOG) as fh:
+            problems.append("a real command was run: " + " | ".join(fh.read().splitlines()[-5:]))
+    if problems and result is not None:
+        try:
+            raise AssertionError("; ".join(problems))
+        except AssertionError:
+            result.addFailure(self, sys.exc_info())
+    return out
+
+
+unittest.TestCase.run = _guarded_run
+
+# A child process of a test starts this small script: it patches the usage folder, the day, the routing file and
+# the agy command and home of the module (the program has no variable or flag for them) and then calls main. With
+# no WRAP_USAGE_DIR given the sums go to a folder of the test run, never to the home of the account. With no
+# WRAP_AGY_BIN or WRAP_AGY_HOME the agy command and home are folders that do not exist: a test that wants agy
+# names its stand-in. Every wrapper of every test is built by wrapper_source(), so none can miss these patches.
 WRAP_DIR = tempfile.mkdtemp(prefix="beside-wrap-")
 WRAPPER = os.path.join(WRAP_DIR, "wrap.py")
+WRAP_PRELUDE = textwrap.dedent("""
+    import os, sys
+    sys.path.insert(0, %r)
+    import beside_review as br
+    import beside_usage as bu
+    _root = os.environ.get("WRAP_USAGE_DIR") or %r
+    bu.usage_root = lambda: _root
+    if os.environ.get("WRAP_TODAY"):
+        bu.today = lambda: os.environ["WRAP_TODAY"]
+    if os.environ.get("WRAP_ROUTING"):
+        br.ROUTING = os.environ["WRAP_ROUTING"]
+    br.agy_binary = lambda: os.environ.get("WRAP_AGY_BIN") or %r
+    br.agy_login_home = lambda: os.environ.get("WRAP_AGY_HOME") or %r
+    if os.environ.get("WRAP_PROXY_TRACE"):
+        br.PROXY_TRACE = os.environ["WRAP_PROXY_TRACE"]
+    """) % (SCRIPTS, os.path.join(WRAP_DIR, "usage"), os.path.join(WRAP_DIR, "no-agy"), os.path.join(WRAP_DIR, "no-home"))
+
+
+def wrapper_source(body="sys.exit(br.main(sys.argv[1:]))\n"):
+    """The text of a wrapper script: the patches, then `body` (it may use os, sys, br and bu)."""
+    return WRAP_PRELUDE + body
+
+
 with open(WRAPPER, "w") as _fh:
-    _fh.write(textwrap.dedent("""
-        import os, sys
-        sys.path.insert(0, %r)
-        import beside_review as br
-        import beside_usage as bu
-        _root = os.environ.get("WRAP_USAGE_DIR") or %r
-        bu.usage_root = lambda: _root
-        if os.environ.get("WRAP_TODAY"):
-            bu.today = lambda: os.environ["WRAP_TODAY"]
-        if os.environ.get("WRAP_ROUTING"):
-            br.ROUTING = os.environ["WRAP_ROUTING"]
-        if os.environ.get("WRAP_AGY_BIN"):
-            br.agy_binary = lambda: os.environ["WRAP_AGY_BIN"]
-        if os.environ.get("WRAP_AGY_HOME"):
-            br.agy_login_home = lambda: os.environ["WRAP_AGY_HOME"]
-        if os.environ.get("WRAP_PROXY_TRACE"):
-            br.PROXY_TRACE = os.environ["WRAP_PROXY_TRACE"]
-        sys.exit(br.main(sys.argv[1:]))
-        """) % (SCRIPTS, os.path.join(WRAP_DIR, "usage")))
+    _fh.write(wrapper_source())
 atexit.register(shutil.rmtree, WRAP_DIR, ignore_errors=True)
 va = load("verdict_agent", os.path.join(TOOLING, "devcontainer", "scripts", "verdict_agent.py"))
 
