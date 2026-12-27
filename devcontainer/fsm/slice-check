@@ -16,7 +16,9 @@ failure:
   architecture       make check-architecture
   vet-windows        go vet (the checks of `go test`) for GOOS=windows, on the
   vet-darwin         changed packages and their direct dependents; also GOOS=darwin
-  lint               golangci-lint on the changed packages
+  lint               golangci-lint on the changed packages (the version of the Makefile)
+  lint-windows       the same with GOOS=windows, on changed packages that hold a
+                     _windows.go file
 
 A target that the Makefile does not have is skipped with a line. When no .go
 file, go.mod or go.sum changed (docs, .claude, scripts), the Go checks are
@@ -33,9 +35,13 @@ On success the command writes a stamp that names the id of that tree (outside
 while there is no stamp: change a file and the stamp does not match any more.
 The result of each check is remembered for the same tree, so a second call is
 instant; --force runs everything again. A call stops starting new checks after
---budget seconds (default 480; your shell limit is 10 minutes) and exits 3:
-call it again, the finished checks are remembered and the Go build cache is
-warm.
+--budget seconds (default 480, well inside any shell limit; a cold Go cache
+needs about 5 minutes) and exits 3: call it again, the finished checks are
+remembered and the Go build cache is warm. A check that was killed (by memory,
+a signal, the time limit) or could not reach the network is not remembered; a
+failure is, and the output says so (`--force` runs it again). At the end the
+output names the checks that were not checked and what slice-check does not
+cover (security-gosec, unit tests, build, the native Windows and macOS jobs).
 
 This is no security gate. The validator runs everything again.
 
@@ -58,10 +64,11 @@ WORKSPACE = os.environ.get("CFGMS_FSM_WORKSPACE") or "/workspace"
 #: Where the results and the stamps are kept. slice-submit reads the same place.
 STATE_DIR = os.environ.get("CFGMS_SLICE_CHECK_DIR") or "/tmp/slice-check"
 DEFAULT_BUDGET_SECS = 480
-#: A check that is killed because it ran too long inside the budget; the
-#: largest cap of one check.
-CHECK_CAP_SECS = 420
-MIN_START_SECS = 20
+#: The largest time of one check; it is killed after that. The two values can be
+#: set in the environment so a test does not wait minutes.
+CHECK_CAP_SECS = int(os.environ.get("CFGMS_SLICE_CHECK_CAP_SECS") or 420)
+#: No check starts when less than this is left of the budget.
+MIN_START_SECS = int(os.environ.get("CFGMS_SLICE_CHECK_MIN_START_SECS") or 20)
 MAX_FINDING_LINES = 12
 MAX_LINE_CHARS = 220
 MAX_DEPENDENTS = 40
@@ -165,6 +172,30 @@ def tidy(text):
     return shown
 
 
+_TRANSIENT_LOG_RE = re.compile(
+    r"(^|\s)Killed\s*$|signal: killed|signal: terminated|Error 137|Error 143|"
+    r"out of memory|cannot allocate memory|dial tcp|no such host|connection refused|"
+    r"connection reset|i/o timeout|TLS handshake timeout|temporary failure in name resolution|"
+    r"cannot run (this check|\S+): ", re.M | re.I)
+
+
+def transient(res, logfile):
+    """Why a failed result says nothing about the files ('' when it does): the
+    process was killed by a signal, the command could not run (127), or its log
+    shows a kill by memory or the network failing."""
+    rc = res.get("rc")
+    if rc is not None and rc < 0:
+        return f"the process was killed by signal {-rc}"
+    if rc == 127:
+        return "the command could not run"
+    try:
+        with open(logfile, encoding="utf-8", errors="replace") as fh:
+            m = _TRANSIENT_LOG_RE.search(fh.read())
+    except OSError:
+        return ""
+    return f"the log shows `{m.group(0).strip()}`" if m else ""
+
+
 def run_command(argv, env, logfile, limit):
     """(exit code or None when killed at the limit, seconds). The output goes
     to logfile. The command runs in its own process group; at the limit that
@@ -203,7 +234,20 @@ class Context:
                         GIT_OPTIONAL_LOCKS="0")
         self.go_change = any(f.endswith(".go") or f in ("go.mod", "go.sum", "go.work")
                              for f in changed)
-        self._pkgs = None
+        #: monotonic time at which the running check is killed; the `go list`
+        #: calls of a check count against it
+        self.deadline = time.monotonic() + CHECK_CAP_SECS
+
+    def go_list(self, args, env):
+        """Output of `go list`, within the time of the running check. Raises
+        subprocess.TimeoutExpired at the deadline and OSError when go cannot run
+        or fails without any output (for example no network)."""
+        left = max(1, self.deadline - time.monotonic())
+        out = subprocess.run(["go", "list", *args], cwd=WORKSPACE, env=env, capture_output=True,
+                             timeout=left)
+        if out.returncode != 0 and not out.stdout.strip():
+            raise OSError(0, "go list failed: " + out.stderr.decode("utf-8", "replace")[-300:])
+        return out.stdout.decode()
 
     def packages(self, goos=None, as_dirs=False):
         """Import paths (or `./dir` paths with as_dirs) of the changed packages
@@ -215,11 +259,10 @@ class Context:
             return []
         env = dict(self.env, **({"GOOS": goos, "GOARCH": "amd64"} if goos else {}))
         shown = "{{.Dir}}" if as_dirs else "{{.ImportPath}}"
-        args = ["go", "list", "-e", "-f",
+        args = ["-e", "-f",
                 "{{if and (not .Error) (or .GoFiles .TestGoFiles .XTestGoFiles)}}" + shown + "{{end}}"]
-        out = subprocess.run([*args, *[("./" + d) if d != "." else "." for d in dirs]],
-                             cwd=WORKSPACE, env=env, capture_output=True, timeout=300)
-        found = [x for x in out.stdout.decode().split() if x]
+        found = [x for x in self.go_list([*args, *[("./" + d) if d != "." else "." for d in dirs]],
+                                         env).split() if x]
         if as_dirs:
             root = os.path.realpath(WORKSPACE)
             found = ["./" + os.path.relpath(os.path.realpath(x), root) if
@@ -229,13 +272,12 @@ class Context:
     def dependents(self, changed_pkgs):
         """Packages that import a changed package directly (also in their
         tests), at most MAX_DEPENDENTS; (list, note)."""
-        out = subprocess.run(["go", "list", "-e", "-f",
-                              "{{.ImportPath}} {{join .Imports \" \"}} {{join .TestImports \" \"}} "
-                              "{{join .XTestImports \" \"}}", "./..."],
-                             cwd=WORKSPACE, env=self.env, capture_output=True, timeout=300)
+        listing = self.go_list(["-e", "-f",
+                                "{{.ImportPath}} {{join .Imports \" \"}} {{join .TestImports \" \"}} "
+                                "{{join .XTestImports \" \"}}", "./..."], self.env)
         wanted = set(changed_pkgs)
         found = []
-        for line in out.stdout.decode().splitlines():
+        for line in listing.splitlines():
             parts = line.split()
             if parts and parts[0] not in wanted and wanted.intersection(parts[1:]):
                 found.append(parts[0])
@@ -283,32 +325,81 @@ def go_vet_check(goos):
     return run
 
 
+def wanted_linter_version():
+    """GOLANGCI_LINT_VERSION of the Makefile of the workspace (the version the
+    `lint` target asks for), without the leading v; '' when it names none."""
+    try:
+        with open(os.path.join(WORKSPACE, "Makefile"), encoding="utf-8", errors="replace") as fh:
+            m = re.search(r"^GOLANGCI_LINT_VERSION\s*[?:]?=\s*v?(\S+)", fh.read(), re.M)
+    except OSError:
+        return ""
+    return m.group(1) if m else ""
+
+
 def find_linter():
+    """(binary, why not). The binary is one that has the version of the Makefile
+    and loads .golangci.yml, as the `lint` target looks for it. The `lint` target
+    builds the pinned version with `go install` when it finds none; that needs the
+    network and minutes, so this command does not: it names the versions."""
+    want = wanted_linter_version()
+    seen = []
     for cand in (shutil.which("golangci-lint"),
                  os.path.join(os.path.expanduser("~"), ".cache/cfgms/tools/bin/golangci-lint")):
         if not cand or not os.path.exists(cand):
             continue
         try:
+            ver = subprocess.run([cand, "--version"], cwd=WORKSPACE, capture_output=True,
+                                 timeout=60).stdout.decode("utf-8", "replace")
             ok = subprocess.run([cand, "config", "path"], cwd=WORKSPACE, capture_output=True,
                                 timeout=60).returncode == 0
         except (OSError, subprocess.TimeoutExpired):
-            ok = False
-        if ok:
-            return cand
-    return None
+            continue
+        m = re.search(r"version (\S+)", ver)
+        have = m.group(1) if m else "?"
+        if not ok:
+            seen.append(f"{have} cannot load .golangci.yml")
+        elif want and have != want:
+            seen.append(f"{have}")
+        else:
+            return cand, ""
+    if seen:
+        return None, (f"linter version: the Makefile wants {want}, found {', '.join(seen)}; "
+                      f"run `make lint`")
+    return None, "no golangci-lint found; run `make lint`"
 
 
 def lint_check(ctx, log, limit):
     start = time.monotonic()
-    linter = find_linter()
+    return lint_run(ctx, log, limit, None)
+
+
+def lint_windows_check(ctx, log, limit):
+    return lint_run(ctx, log, limit, "windows")
+
+
+def has_windows_file(d):
+    try:
+        return any(re.search(r"_windows(_test)?\.go$", n) for n in os.listdir(os.path.join(WORKSPACE, d)))
+    except OSError:
+        return False
+
+
+def lint_run(ctx, log, limit, goos):
+    start = time.monotonic()
+    linter, why = find_linter()
     if not linter:
-        return {"state": "skip", "secs": 0.0,
-                "note": "no usable golangci-lint here (and .golangci.yml): run `make lint`"}
-    pkgs = ctx.packages(as_dirs=True)
+        return {"state": "skip", "secs": 0.0, "note": "not checked: " + why}
+    pkgs = ctx.packages(goos, as_dirs=True)
+    if goos:
+        pkgs = [d for d in pkgs if has_windows_file(d)]
+        if not pkgs:
+            return {"state": "skip", "secs": time.monotonic() - start,
+                    "note": "no changed package has a _windows.go file"}
     if not pkgs:
         return {"state": "skip", "secs": time.monotonic() - start, "note": "no changed package"}
+    env = dict(ctx.env, **({"GOOS": goos, "GOARCH": "amd64"} if goos else {}))
     code, _ = run_command([linter, "run", "--timeout", "15m", "--concurrency",
-                           ctx.env["CFGMS_LINT_CONCURRENCY"], *pkgs], ctx.env, log,
+                           ctx.env["CFGMS_LINT_CONCURRENCY"], *pkgs], env, log,
                           limit - (time.monotonic() - start))
     return {"state": "timeout" if code is None else ("ok" if code == 0 else "fail"),
             "secs": time.monotonic() - start, "rc": code,
@@ -327,6 +418,7 @@ def build_checks():
         ("vet-windows", True, go_vet_check("windows")),
         ("vet-darwin", True, go_vet_check("darwin")),
         ("lint", True, lint_check),
+        ("lint-windows", True, lint_windows_check),
     ]
 
 
@@ -419,10 +511,14 @@ def main(argv=None):
                 unrun.append(name)
                 continue
             limit = min(CHECK_CAP_SECS, remaining)
+            ctx.deadline = time.monotonic() + limit
+            began = time.monotonic()
             try:
                 res = runner(ctx, logfile, limit)
-            except (OSError, subprocess.TimeoutExpired) as exc:
-                res = {"state": "fail", "secs": 0.0, "rc": 127}
+            except subprocess.TimeoutExpired:
+                res = {"state": "timeout", "secs": time.monotonic() - began}
+            except OSError as exc:
+                res = {"state": "fail", "secs": time.monotonic() - began, "rc": 127}
                 with open(logfile, "w", encoding="utf-8") as fh:
                     fh.write(f"slice-check: cannot run this check: {exc}\n")
             if res["state"] == "timeout":
@@ -436,11 +532,13 @@ def main(argv=None):
                         res["lines"] = tidy(fh.read())
                 except OSError:
                     res["lines"] = []
-            if res.get("rc") is not None and res["rc"] < 0:
-                # killed by a signal (for example out of memory): not a finding,
-                # not remembered
-                res["lines"] = [f"the process was killed by signal {-res['rc']}; "
-                                "call again, or see the log"]
+            reason = transient(res, logfile) if res["state"] == "fail" else ""
+            if reason:
+                # not a finding about the files (a kill, no network, no way to run
+                # the command): not remembered, the next call runs it again
+                res["lines"] = [f"not a finding: {reason}; call slice-check again"] + \
+                    res.get("lines", [])[:MAX_FINDING_LINES - 1]
+                res["transient"] = True
             else:
                 with open(rfile, "w", encoding="utf-8") as fh:
                     json.dump(res, fh)
@@ -458,11 +556,20 @@ def main(argv=None):
                 for line in res.get("lines", []):
                     print(f"       {line}")
                 print(f"       full log: {os.path.join(tree_dir, name + '.log')}")
+                if remembered:
+                    print("       remembered for these files; `slice-check --force` runs it again")
         for name in unrun:
             if not any(n == name for n, _, _ in results):
                 print(f"  ---- {name}: not run, the time budget of {args.budget}s is used")
 
         total = time.monotonic() - started
+        skipped = [f"{n} ({r.get('note') or 'skipped'})" for n, r, _ in results
+                   if r["state"] == "skip" and (r.get("note", "").startswith("not checked")
+                                      or "has no target" in r.get("note", ""))]
+        if skipped:
+            print(f"  not checked: {'; '.join(skipped)}")
+        print("  not covered by slice-check: security-gosec, unit tests, build, native "
+              "Windows and macOS jobs")
         if unrun:
             print(f"slice-check: {len(unrun)} check(s) did not run or finish in {total:.0f}s. "
                   f"Call slice-check again: finished checks are remembered.")

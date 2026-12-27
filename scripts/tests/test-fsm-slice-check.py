@@ -46,14 +46,20 @@ FAKE_GO = r"""#!/bin/bash
 echo "go $GOOS $*" >> "$FAKE_LOG"
 case "$1" in
   list)
+    [ -e "$FAKE_DIR/slow-list" ] && sleep 30
+    if [ -e "$FAKE_DIR/fail-list" ]; then echo "go: dial tcp: lookup proxy: no such host" >&2; exit 1; fi
     last="${@: -1}"
+    fmt=imp
+    for a in "$@"; do case "$a" in *.Dir*) fmt=dir;; esac; done
     if [ "$last" = "./..." ]; then
       printf 'x/pkg/a\nx/pkg/b x/pkg/a\nx/pkg/c x/pkg/b\n'
     else
-      for d in "$@"; do case "$d" in ./*|.) printf 'x/%s\n' "${d#./}";; esac; done
+      for d in "$@"; do case "$d" in ./*|.)
+        if [ $fmt = dir ]; then printf '%s/%s\n' "$PWD" "${d#./}"; else printf 'x/%s\n' "${d#./}"; fi;;
+      esac; done
     fi ;;
   vet)
-    if [ -e "$FAKE_FAIL_VET_$GOOS" ] 2>/dev/null; then :; fi
+    [ -e "$FAKE_DIR/kill-vet" ] && kill -9 $$
     marker="$FAKE_DIR/fail-vet-$GOOS"
     if [ -e "$marker" ]; then echo "pkg/a/a.go:3:1: undefined: foo (GOOS=$GOOS)"; exit 1; fi ;;
 esac
@@ -61,8 +67,8 @@ exit 0
 """
 
 FAKE_LINT = r"""#!/bin/bash
-echo "golangci-lint $*" >> "$FAKE_LOG"
-case "$1" in config) exit 0;; esac
+echo "golangci-lint $GOOS $*" >> "$FAKE_LOG"
+case "$1" in config) exit 0;; --version) echo "golangci-lint has version ${FAKE_LINT_VERSION:-2.16.0} built with go1.27"; exit 0;; esac
 if [ -e "$FAKE_DIR/fail-lint" ]; then echo "pkg/a/a.go:9:2: ineffectual assignment (ineffassign)"; exit 1; fi
 exit 0
 """
@@ -300,6 +306,140 @@ class CheckRun(Case):
         self.assertIn("pkg/a/a.go", self.calls())
 
 
+class Repairs(Case):
+    """The findings of the review of the first version."""
+
+    def json_files(self, name):
+        return list((self.state / "trees").glob(f"*/{name}.json"))
+
+    def test_files_changed_while_the_checks_run_give_no_stamp(self):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS)
+        mk = (self.ws / "Makefile").read_text().replace(
+            "@echo 'ok check-license-headers'", "@echo late > late.txt")
+        (self.ws / "Makefile").write_text(mk)
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("changed while the checks ran", r.stdout)
+        self.assertEqual(self.stamps(), [])
+
+    def test_a_check_killed_at_its_time_is_not_remembered(self):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS)
+        mk = (self.ws / "Makefile").read_text().replace(
+            "@echo 'ok complexity-check'", "@sleep 30")
+        (self.ws / "Makefile").write_text(mk)
+        fast = {"CFGMS_SLICE_CHECK_CAP_SECS": "2", "CFGMS_SLICE_CHECK_MIN_START_SECS": "1"}
+        t0 = time.time()
+        r = self.run_check(extra_env=fast)
+        self.assertLess(time.time() - t0, 25)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertEqual(self.json_files("complexity"), [])
+        self.assertEqual(self.stamps(), [])
+        self.write_makefile(ALL_TARGETS)
+        r2 = self.run_check(extra_env=fast)
+        self.assertEqual(r2.returncode, 0, r2.stdout)
+        self.assertEqual(self.calls().count("make complexity-check"), 2)
+
+    def test_the_go_list_calls_count_against_the_time(self):
+        self.go_change()
+        (self.fake / "slow-list").write_text("")
+        t0 = time.time()
+        r = self.run_check(extra_env={"CFGMS_SLICE_CHECK_CAP_SECS": "3",
+                                      "CFGMS_SLICE_CHECK_MIN_START_SECS": "1"})
+        self.assertLess(time.time() - t0, 25)
+        self.assertEqual(r.returncode, 3, r.stdout)
+        self.assertEqual(self.json_files("vet-windows"), [])
+
+    def test_only_writes_no_stamp(self):
+        self.go_change()
+        r = self.run_check("--only", "complexity")
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertIn("No stamp", r.stdout)
+        self.assertEqual(self.stamps(), [])
+        self.assertEqual([c for c in self.calls() if c.startswith("make ")],
+                         ["make complexity-check"])
+
+    def test_a_kill_by_signal_is_not_remembered(self):
+        self.go_change()
+        (self.fake / "kill-vet").write_text("")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertIn("not a finding: the process was killed by signal 9", r.stdout)
+        self.assertEqual(self.json_files("vet-windows"), [])
+        (self.fake / "kill-vet").unlink()
+        r2 = self.run_check()
+        self.assertEqual(r2.returncode, 0, r2.stdout)
+
+    def test_a_kill_or_a_network_error_in_the_log_is_not_remembered(self):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS, failing={"complexity-check": "Killed",
+                                                  "duplication-check": "dial tcp: lookup x: no such host",
+                                                  "lint-log-injection": "make: *** Error 137"})
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertEqual(r.stdout.count("not a finding"), 3, r.stdout)
+        for n in ("complexity", "duplication", "log-injection"):
+            self.assertEqual(self.json_files(n), [], n)
+        self.write_makefile(ALL_TARGETS)
+        self.assertEqual(self.run_check().returncode, 0)
+
+    def test_go_list_that_cannot_run_is_not_remembered_and_not_a_pass(self):
+        self.go_change()
+        (self.fake / "fail-list").write_text("")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 1, r.stdout)
+        self.assertRegex(r.stdout, r"FAIL vet-windows")
+        self.assertEqual(self.json_files("vet-windows"), [])
+        self.assertEqual(self.stamps(), [])
+
+    def test_a_remembered_failure_says_how_to_run_it_again(self):
+        self.go_change()
+        self.write_makefile(ALL_TARGETS, failing={"complexity-check": "pkg/a/a.go:1: too complex"})
+        self.run_check()
+        r = self.run_check()
+        self.assertIn("remembered for these files; `slice-check --force` runs it again", r.stdout)
+
+    def test_a_linter_of_another_version_is_not_checked_and_no_refusal(self):
+        self.go_change()
+        mk = (self.ws / "Makefile").read_text()
+        (self.ws / "Makefile").write_text("GOLANGCI_LINT_VERSION ?= v9.9.9\n" + mk)
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertRegex(r.stdout, r"not checked: lint \(not checked: linter version: the Makefile "
+                                   r"wants 9.9.9, found 2.16.0")
+        self.assertFalse([c for c in self.calls() if c.startswith("golangci-lint run")])
+        self.assertEqual(len(self.stamps()), 1)
+        self.assertIn("not covered by slice-check: security-gosec", r.stdout)
+
+    def test_the_linter_of_the_makefile_version_runs(self):
+        self.go_change()
+        mk = (self.ws / "Makefile").read_text()
+        (self.ws / "Makefile").write_text("GOLANGCI_LINT_VERSION ?= v2.16.0\n" + mk)
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        self.assertTrue([c for c in self.calls() if c.startswith("golangci-lint ") and " run " in c])
+
+    def test_lint_windows_runs_for_a_changed_package_with_a_windows_file(self):
+        self.go_change()
+        self.write("pkg/a/a_windows.go", "package a\n")
+        r = self.run_check()
+        self.assertEqual(r.returncode, 0, r.stdout)
+        runs = [c for c in self.calls() if c.startswith("golangci-lint ") and " run " in c]
+        self.assertEqual(len(runs), 2, runs)
+        self.assertTrue(any(c.startswith("golangci-lint windows run") for c in runs), runs)
+        (self.fake / "fail-lint").write_text("")
+        r2 = self.run_check("--force")
+        self.assertRegex(r2.stdout, r"FAIL lint-windows")
+
+    def test_lint_windows_is_skipped_without_a_windows_file(self):
+        self.go_change()
+        r = self.run_check()
+        self.assertRegex(r.stdout, r"skip lint-windows \d+s: no changed package has a _windows.go file")
+        runs = [c for c in self.calls() if c.startswith("golangci-lint ") and " run " in c]
+        self.assertEqual(len(runs), 1, runs)
+
+
 class StampRule(Case):
     def test_submit_sends_nothing_without_a_stamp(self):
         self.go_change()
@@ -342,7 +482,9 @@ class StampRule(Case):
             b.WORKSPACE = env_ws
         # a deleted tracked file changes it too; .claude/tooling does not count
         (self.ws / "README.md").unlink()
-        self.assertNotEqual(a.tree_id(str(self.ws), idx), t1)
+        t2 = a.tree_id(str(self.ws), idx)
+        self.assertRegex(t2 or "", r"^[0-9a-f]{40}$")
+        self.assertNotEqual(t2, t1)
 
     def test_the_tooling_directory_does_not_change_the_id(self):
         a = load(CHECK, "sc_b")

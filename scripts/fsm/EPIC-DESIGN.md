@@ -239,13 +239,19 @@ slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
   `complexity-check`, `duplication-check`, `lint-log-injection`,
   `check-license-headers`, `check-architecture`, `go vet` (the analyzers of
   `go test`) for `GOOS=windows` and `GOOS=darwin` on the changed packages and
-  their direct dependents, and `golangci-lint` on the changed packages. The
+  their direct dependents, `golangci-lint` on the changed packages (the version of the workspace Makefile; when the
+  image has another one the check says "not checked: linter version" and is not
+  a refusal), and the same with `GOOS=windows` on changed packages that hold a
+  `_windows.go` file. The output ends with the checks that were not checked and the
+  ones slice-check does not cover (`security-gosec`, unit tests, build, native
+  Windows and macOS jobs). A failed result is remembered; a kill, a network error or
+  a command that cannot run is not. The
   checks run with a private git index that holds the whole tree, so
   `changed-files.sh` sees untracked files as staged; the index of `/workspace`
   is not changed. A Makefile without a target skips that check with a line. With
   no `.go`, `go.mod` or `go.sum` change the Go checks are skipped. Results are
   kept for the tree id; a call stops starting checks after `--budget` seconds
-  (480) and exits 3, and the next call goes on. On success it writes a stamp
+  (480; the `go list` calls count against it) and exits 3, and the next call goes on. On success it writes a stamp
   (`$CFGMS_SLICE_CHECK_DIR/stamps/<tree id>`); `slice-submit` computes the same
   tree id and sends nothing (exit 2, no round used) without a stamp.
   `--unchecked "<why>"` (10-300 printable characters) is the way out; the
