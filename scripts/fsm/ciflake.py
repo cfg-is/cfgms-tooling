@@ -67,9 +67,15 @@ _RUNNER_RE = re.compile(
     r".*(The runner has received a shutdown signal|lost communication with the server"
     r"|The hosted runner encountered an error|Received request to deprovision"
     r"|Failed to download (action|archive)|Unable to (download|resolve action))")
-#: The end of a step whose command failed: a runner fault before it does not
-#: explain the failure.
-_STEP_EXIT_RE = re.compile(r"^##\[error\]Process completed with exit code \d+")
+#: A step whose command failed, before or after a runner-fault line (a later
+#: `if: always()` step may fail first): the runner fault does not explain it.
+_STEP_EXIT_RE = re.compile(
+    r"^##\[error\](Process completed with exit code [1-9]\d*"
+    r"|The process '[^']*' failed with exit code [1-9]\d*)")
+
+
+class CiRerunTimeout(Exception):
+    """The reads of a rerun decision used up their deadline."""
 
 
 def aggregators():
@@ -108,6 +114,7 @@ def parse_job_log(data):
     test explains, or a failure that could not be attributed to a package;
     only an empty list lets the caller trust `tests`."""
     tests, runner, other = set(), [], []
+    step_failed = False
     section = set()                 # plain output: failing tests since the last package result
     json_failed = {}                # json: package -> failing tests
     for raw in cilog.clean_lines(data):
@@ -115,8 +122,8 @@ def parse_job_log(data):
         if _RUNNER_RE.match(raw):
             runner.append(raw[:200])
             continue
-        if runner and _STEP_EXIT_RE.match(raw):
-            runner = []             # a command ended the job after it: not the runner's fault
+        if _STEP_EXIT_RE.match(raw):
+            step_failed = True
         if line.startswith("##[error]"):
             line = line[len("##[error]"):]
         s = line.strip()
@@ -167,6 +174,8 @@ def parse_job_log(data):
         other.append("a failing test with no package result: " + sorted(section)[0][:100])
     for pkg, names in json_failed.items():
         tests |= {(pkg, t) for t in names}
+    if step_failed:
+        runner = []                 # a command failed: a runner line does not explain the job
     return {"tests": tests, "runner": runner, "other": other}
 
 
@@ -276,6 +285,8 @@ def judge(checks, read_log, read_diff, read_flakes):
         if mine:
             try:
                 known = validator.flake_tests(read_flakes())
+            except CiRerunTimeout:
+                raise
             except Exception:
                 known = {}
             for p, t, name in mine:

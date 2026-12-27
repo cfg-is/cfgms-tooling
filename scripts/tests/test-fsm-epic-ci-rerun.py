@@ -53,7 +53,7 @@ class CiRerunCase(EpicCase):
         return pr, self.f.remote_head("feature/epic-900-slice-1")
 
     def fail_head(self, pr, head, log=None, files=("src/a.go",), extra_checks=(), run_status="completed",
-                  first_job=601, rollup="FAILURE", attempt=1):
+                  first_job=601, rollup="FAILURE", attempt=1, comments=()):
         """The checks of `head` fail: one test job and the gate that needs it."""
         def fn(st):
             st.setdefault("check_runs", {})[head] = [
@@ -67,6 +67,7 @@ class CiRerunCase(EpicCase):
             for p in st["prs"]:
                 if p["number"] == pr["number"]:
                     p.update(rollup=rollup, rollupOid=head)
+                    p["comments"].extend(comments)
         self.mutate(fn)
 
     def end_rerun(self, pr, head, ok, log=None, new_job=611, rollup=None):
@@ -483,6 +484,60 @@ class TestOtherSignals(CiRerunCase):
         self.assertEqual(self.wake_events(), ["review_findings", "checks_failed"])
         self.assertEqual(self.reruns(), [])
         self.assertEqual(self.phases(), [])
+        self.merge(pr)
+        self.finish()
+
+
+FAIL_REVIEW = "<!-- cfgms-acceptance-review -->\n## Acceptance Review \u2014 FAIL\n\nx\n"
+
+
+class TestBeforeAndAfterTheRequest(CiRerunCase):
+    def test_a_review_that_fails_is_seen_before_any_request_is_sent(self):
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
+        late = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(time.time() + 2))
+        self.fail_head(pr, head, comments=[{"body": FAIL_REVIEW, "author": {"login": "fsm-bot"},
+                                            "createdAt": late}])
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.wake_events(), ["review_findings"])
+        self.assertEqual(self.reruns(), [])
+        self.assertEqual(self.phases(), [])
+        self.merge(pr)
+        self.finish()
+
+    def test_a_request_with_no_answer_stays_requested_until_the_start_limit(self):
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]],
+                              env={"FSM_FAKE_GH_FAIL": "rerun-unclear"})
+        self.fail_head(pr, head)
+        self.wait_phase("requested")
+        self.held_for_polls("/actions/runs/7001", 3)
+        self.assertEqual(self.status(1)["state"], "LANDING")
+        self.assertEqual(self.phases(), ["requested"])            # not "refused"
+        self.clock_forward(1000)                                   # past CFGMS_FSM_CI_RERUN_START_SECS
+        self.wait_state(1, "NEEDS_OWNER")
+        self.assertEqual(self.phases(), ["requested", "not_started"])
+        self.merge(pr)
+        self.finish()
+
+    def test_a_slice_woken_while_the_rerun_runs_is_woken_again_for_the_failed_checks(self):
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [], [DONE]])
+        self.fail_head(pr, head)
+        self.wait_reruns()
+        self.wait_phase("requested")
+        self.add_comment(pr["number"], FAIL_REVIEW, "fsm-bot")
+        self.wait_state(1, "NEEDS_OWNER")
+        self.wait_for("the end of turn 2", lambda: len(self.recs("owner_turn_end")) >= 2)
+        # the rerun still runs and the rollup still fails: not LANDING, so not held
+        self.wait_for("a second wake", lambda: len(self.wake_events()) >= 2)
+        self.assertEqual(self.wake_events(), ["review_findings", "checks_failed"])
+        self.merge(pr)
+        self.finish()
+
+    def test_the_login_of_the_flake_issues_is_read_once_inside_the_decision(self):
+        pr, head = self.start(plan=[[write("src/a.go", "package src\n"), submit(1)], [], [DONE]])
+        self.fail_head(pr, head, files=["src/a.go", "pkg/other/x.go"])    # the flake issues are read
+        self.wait_state(1, "NEEDS_OWNER")
+        users = [r["argv"] for r in self.f.records("gh") if r["argv"][:2] == ["api", "user"]]
+        self.assertEqual(users, [["api", "user", "--jq", ".login"]])
         self.merge(pr)
         self.finish()
 

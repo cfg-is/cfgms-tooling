@@ -150,9 +150,16 @@ class TestParse(unittest.TestCase):
         both = ("##[error]Failed to download action 'https://x'\n"
                 "##[error]Process completed with exit code 2.\n")
         self.assertEqual(ciflake.parse_job_log(both)["runner"], [])
-        after = ("##[error]Process completed with exit code 2.\n"
+        # also when the failed step comes first (a later `if: always()` step reports the fault)
+        after = ("##[error]Process completed with exit code 1.\n"
                  "##[error]The runner has received a shutdown signal.\n")
-        self.assertEqual(len(ciflake.parse_job_log(after)["runner"]), 1)
+        self.assertEqual(ciflake.parse_job_log(after)["runner"], [])
+        action = ("##[error]The process '/usr/bin/git' failed with exit code 128\n"
+                  "##[error]The runner has received a shutdown signal.\n")
+        self.assertEqual(ciflake.parse_job_log(action)["runner"], [])
+        zero = ("##[error]Process completed with exit code 0.\n"
+                "##[error]The runner has received a shutdown signal.\n")
+        self.assertEqual(len(ciflake.parse_job_log(zero)["runner"]), 1)
         # the same words inside a test's own output are no runner fault
         log = ("[WARN] Received request to deprovision: the device is gone\n"
                "    net_test.go:5: Could not resolve host: unreachable.test\n" + plain_fail("pkg/b", "TestN"))
@@ -238,6 +245,16 @@ class TestJudge(unittest.TestCase):
         v = Judge({1: GOOD})([check(1, "job", run=70), check(5, "sibling", "cancelled", run=72)])
         self.assertTrue(v.rerun)
         self.assertEqual(v.runs, [70, 72])
+
+    def test_the_time_limit_of_the_reads_passes_through_judge(self):
+        def late():
+            raise ciflake.CiRerunTimeout()
+        logs = {1: plain_fail("pkg/other", "TestSlow")}
+        with self.assertRaises(ciflake.CiRerunTimeout):
+            ciflake.judge([check(1, "job")], logs.get, lambda: ["pkg/other/x.go"], late)
+        # any other failure of the flake read is "no known flakes"
+        v = Judge(logs, files=["pkg/other/x.go"], flakes_raise=True)([check(1, "job")])
+        self.assertFalse(v.rerun)
 
     def test_more_failing_tests_than_the_cap_are_not_judged(self):
         logs = {1: plain_fail("pkg/other", "TestA", "TestB")}
@@ -441,8 +458,34 @@ class TestGhReads(unittest.TestCase):
         self.write(compare={self.SHA: ["a.go", {"filename": "new/b.go", "previous_filename": "old/b.go"}]})
         self.assertEqual(self.gh.compare_files("develop", self.SHA), ["a.go", "new/b.go", "old/b.go"])
 
+    def test_a_refusal_of_github_is_told_from_a_call_with_no_answer(self):
+        self.assertTrue(adapters.rerun_refused("gh: Cannot rerun a workflow run that is still in progress (HTTP 403)"))
+        self.assertTrue(adapters.rerun_refused("HTTP 409: conflict"))
+        self.assertFalse(adapters.rerun_refused("timeout"))
+        self.assertFalse(adapters.rerun_refused("gh: connection reset by peer"))
+        self.assertFalse(adapters.rerun_refused("gh: HTTP 502 Bad Gateway"))
+        self.assertFalse(adapters.rerun_refused(""))
+
+    def test_compare_files_stops_when_the_deadline_passes_between_pages(self):
+        now, calls = [0.0], []
+        real = adapters.GhCLI._gh
+
+        def slow(inner, *a, **k):
+            calls.append(1)
+            out = real(inner, *a, **k)
+            now[0] = 10 ** 6                    # page 1 was read; the deadline passes after it
+            return out
+        with mock.patch.object(adapters.time, "monotonic", lambda: now[0]), \
+                mock.patch.object(adapters.GhCLI, "_gh", slow):
+            self.assertIsNone(self.gh.compare_files("develop", self.SHA, deadline=100.0))
+        self.assertEqual(len(calls), 1)         # page 2 was not asked for
+
     def test_compare_files_gives_up_when_its_deadline_has_passed(self):
-        self.assertIsNone(self.gh.compare_files("develop", self.SHA, deadline=time.monotonic() - 1))
+        calls = []
+        real = adapters.GhCLI._gh
+        with mock.patch.object(adapters.GhCLI, "_gh", lambda inner, *a, **k: calls.append(1) or real(inner, *a, **k)):
+            self.assertIsNone(self.gh.compare_files("develop", self.SHA, deadline=time.monotonic() - 1))
+        self.assertEqual(calls, [])             # nothing was asked for
 
     def test_compare_files_reads_every_page(self):
         files = self.gh.compare_files("develop", self.SHA)

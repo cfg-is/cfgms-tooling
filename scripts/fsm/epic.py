@@ -137,21 +137,21 @@ CI_RERUN_FOLLOW_SECS = 30.0
 
 
 def ci_now():
-    """The time for the limits of the rerun. A test moves it forward by
+    """The time to compare with a stored time, for the limits of the rerun
+    (a stored time is always the real one). A test moves it forward by
     writing seconds to the file named by CFGMS_FSM_CI_RERUN_SKEW_FILE, so no
     test waits for a limit in real time."""
     skew = 0.0
     path = os.environ.get("CFGMS_FSM_CI_RERUN_SKEW_FILE")
     if path:
         try:
-            skew = float(Path(path).read_text().strip() or 0)
+            skew = max(0.0, float(Path(path).read_text().strip() or 0))
         except (OSError, ValueError):
             skew = 0.0
     return time.time() + skew
 
 
-class CiRerunTimeout(Exception):
-    """The reads of a rerun decision used up their deadline."""
+CiRerunTimeout = ciflake.CiRerunTimeout
 #: The `ci_rerun` phases after which nothing more is done for the head.
 CI_RERUN_FINAL = frozenset({"skipped", "refused", "passed", "failed_again", "not_started",
                             "timed_out"})
@@ -629,6 +629,7 @@ class EpicSupervisor(sup.Supervisor):
         self.heads = {}           # slice -> the commit that is its pull request's head
         self.pushed_at = {}       # slice -> when that commit was pushed
         self._ci_rerun = {}       # (slice, head) -> the last ci_rerun note of that head
+        self._ci_poster = None          # the login the flake issues are trusted by, read once
         self._ci_passed_at = {}   # (slice, head) -> when the rerun's runs passed and the rollup still failed
         self._job_logs = {}       # CI job id -> its log, read for a rerun decision (ci_rerun_decide)
         self._trusted = {}        # GitHub login -> may post a review verdict
@@ -2589,6 +2590,12 @@ class EpicSupervisor(sup.Supervisor):
             elif phase in CI_RERUN_FINAL or sig != landing.CHECKS_FAILED or s.state != S.LANDING:
                 return False, sig
             else:
+                # the failed rollup hides a conflict, a review verdict or a
+                # queue kick: act on that, before any request is sent
+                hidden = landing.signal(dict(view, rollup=""), head=head,
+                                        since=self.pushed_at.get(s.number), trusted=self.trusted_login)
+                if hidden:
+                    return False, hidden
                 held = self.ci_rerun_decide(s, head, rec)
             if not held or s.state != S.LANDING:
                 return False, sig
@@ -2635,11 +2642,23 @@ class EpicSupervisor(sup.Supervisor):
                     self._job_logs[job_id] = self.svc.gh.job_log(job_id, timeout=left())
                 return self._job_logs[job_id]
 
+            def poster():
+                # the login the flake issues are trusted by: read once for
+                # the run, inside the deadline (not through epic_audit's
+                # retry, which waits up to 120 s)
+                if self._ci_poster is None:
+                    login = os.environ.get("CFGMS_AUDIT_POSTER", "").strip()
+                    if not login:
+                        login = self.svc.gh._gh(["api", "user", "--jq", ".login"], timeout=left()
+                                                ).stdout.decode().strip()
+                    self._ci_poster = login
+                return self._ci_poster
+
             verdict = ciflake.judge(
                 got[0], read_log,
                 lambda: self.svc.gh.compare_files(self.params["base_branch"], head, timeout=left(),
                                                   deadline=deadline),
-                lambda: self.svc.gh.open_flake_issues(timeout=left()))
+                lambda: self.svc.gh.open_flake_issues(timeout=left(), poster=poster))
             if not verdict.rerun:
                 self.ci_note(n, head, "skipped", **verdict.to_note())
                 return False
@@ -2651,7 +2670,7 @@ class EpicSupervisor(sup.Supervisor):
             return started
         # a failed workflow run has jobs that still run (or does not show that
         # it ended): GitHub refuses to rerun it until it ends
-        since = (rec or {}).get("waiting_since") or ci_now()
+        since = (rec or {}).get("waiting_since") or time.time()
         if ci_now() - since > CI_RERUN_WAIT_SECS:
             self.ci_note(n, head, "skipped", why="the workflow runs did not end in time",
                          waited=round(ci_now() - since, 1))
@@ -2688,18 +2707,28 @@ class EpicSupervisor(sup.Supervisor):
                              why=f"workflow run {run} is at attempt {info['attempt']}: run again already")
                 return False
             attempts[str(run)] = info["attempt"]
-        self.ci_note(n, head, "requested", requested_at=ci_now(), attempts=attempts,
+        self.ci_note(n, head, "requested", requested_at=time.time(), attempts=attempts,
                      **verdict.to_note())
         self._job_logs.clear()
         for run in verdict.runs:
-            ok, why = self.svc.gh.rerun_failed_jobs(run, timeout=left())
-            if not ok:
+            # from here on the request may be on its way: only a clear refusal
+            # of GitHub ends it. A timeout, a late answer or a run whose
+            # attempt has not moved yet stays "requested"; ci_rerun_follow
+            # watches run_attempt up to CFGMS_FSM_CI_RERUN_START_SECS.
+            try:
+                ok, why = self.svc.gh.rerun_failed_jobs(run, timeout=left())
+                if ok or not adapters.rerun_refused(why):
+                    continue
                 info = self.svc.gh.run_info(run, timeout=left()) or {}
-                if info.get("attempt", 0) > attempts[str(run)] or info.get("status") != "completed":
-                    continue            # someone else (the orchestrator) ran it again just now
-                self.ci_note(n, head, "refused", refused_run=run, refused_why=why.strip()[:150])
-                self.log(f"slice {n}: GitHub refused the rerun of workflow run {run}")
-                return False
+            except CiRerunTimeout:
+                self.log(f"slice {n}: the time for the reads ended while the rerun was asked for; "
+                         "its run_attempt is watched")
+                return True
+            if info.get("attempt", 0) > attempts[str(run)] or info.get("status") != "completed":
+                continue            # someone else (the orchestrator) ran it again just now
+            self.ci_note(n, head, "refused", refused_run=run, refused_why=why.strip()[:150])
+            self.log(f"slice {n}: GitHub refused the rerun of workflow run {run}")
+            return False
         self.log(f"slice {n}: the failed jobs of {head[:12]} were run again once "
                  f"({len(verdict.tests)} failing tests, {len(verdict.runner)} runner faults); "
                  "the owner is not woken for them")
@@ -2740,7 +2769,7 @@ class EpicSupervisor(sup.Supervisor):
             if sig == landing.CHECKS_FAILED and s.state == S.LANDING:
                 # the runs passed and the rollup still says failed: give GitHub
                 # a moment to catch up before the owner is woken for it
-                since = self._ci_passed_at.setdefault((n, head), ci_now())   # memory only
+                since = self._ci_passed_at.setdefault((n, head), time.time())   # memory only
                 if ci_now() - since < CI_RERUN_SETTLE_SECS:
                     return True
                 extra["settled_after"] = round(ci_now() - since, 1)
