@@ -685,8 +685,27 @@ class TestReintroducedText(unittest.TestCase):
         for base in ("trunk", "main", "release/1.2"):
             text = O.reintroduced_text(self.HITS, base)
             self.assertIn(f"git checkout origin/{base} -- <file>", text)
-            self.assertIn(f"merge origin/{base}", text)
+            self.assertIn(f"git merge origin/{base}", text)
         self.assertNotIn("develop", O.reintroduced_text(self.HITS, "trunk"))
+
+    def test_it_gives_the_commands_in_the_order_to_run_them(self):
+        text = O.reintroduced_text(self.HITS, "trunk")
+        steps = ["1. git fetch origin", "2. git merge origin/trunk",
+                 "3. for each file (src/a.go, docs/x.md): git checkout origin/trunk -- <file>, "
+                 "or git rm <file> when origin/trunk has no such file",
+                 "4. git commit", "5. slice-check", "6. slice-submit again"]
+        at = [text.index(s) for s in steps]
+        self.assertEqual(at, sorted(at))
+        self.assertLess(at[-1], text.index('--brings-back "<why>"'))
+
+    def test_the_merge_event_gives_the_commands_and_the_flag(self):
+        text = O.slice_event_text(1, 2, "MERGED", commit="a" * 40, base="trunk",
+                                  differ=["src/a.go", "src/x.go"])
+        self.assertIn("git fetch origin; git merge origin/trunk; for each file, "
+                      "git checkout origin/trunk -- <file>, or git rm <file> when origin/trunk "
+                      "has no such file; git commit.", text)
+        self.assertIn('--brings-back "<why>"', text)
+        self.assertNotIn("develop", text)
 
     def test_it_shows_five_names_and_counts_the_rest(self):
         hits = [(f"src/f{i}.go", 2, 1, 2) for i in range(8)]

@@ -197,11 +197,11 @@ def slice_event_text(number, rnd, state, reason="", pr=0, commit="", *, base, di
             names = ", ".join(f"`{_clean_path(c)}`" for c in list(differ)[:5])
             more = f" and {len(differ) - 5} more" if len(differ) > 5 else ""
             old = (f" Your workspace may hold an older version of slice {int(number)}: these files "
-                   f"differ from what merged: {names}{more}. Take them from origin/{base} "
-                   f"(git checkout origin/{base} -- <file>), or merge origin/{base} and remove "
-                   f"what the merged version took out. The supervisor measures a later submit "
-                   f"against the version that you built on, but it cannot read what you "
-                   f"restore on purpose.")
+                   f"differ from what merged: {names}{more}. If they hold old content by "
+                   f"mistake, run: git fetch origin; git merge origin/{base}; for each file, "
+                   f"git checkout origin/{base} -- <file>, or git rm <file> when origin/{base} "
+                   f"has no such file; git commit. If you restore content from the old version "
+                   f"on purpose, submit with --brings-back \"<why>\".")
         return (f"slice {int(number)}: MERGED ({tail}). Before the next submit: commit your "
                 f"work, fetch origin/{base}, merge it, commit the merge.{old}{late}")
     if state == S.CLOSED:
@@ -248,12 +248,18 @@ def reintroduced_text(hits, base):
     names = ", ".join(f"`{_clean_path(p)}` (slice {int(m)}, in round {int(r)}, taken out by "
                       f"round {int(o)})" for p, m, r, o in list(hits)[:5])
     more = f" and {len(hits) - 5} more" if len(hits) > 5 else ""
+    files = ", ".join(f"{_clean_path(p)}" for p, _m, _r, _o in list(hits)[:5])
     return (f"the workspace holds content that a slice took out before it merged, and this "
-            f"submit would bring it back as your change: {names}{more}. If it came from an "
-            f"old branch, take these files from origin/{base} (git checkout origin/{base} "
-            f"-- <file>), or merge origin/{base} and remove those lines, then submit again. "
-            f'If you bring it back on purpose (a part moved to this slice), submit again '
-            f'with --brings-back "<why>". This request used no round.')
+            f"submit would bring it back as your change: {names}{more}. What to do next. "
+            f"If it came from an old branch, run in this order: "
+            f"1. git fetch origin  2. git merge origin/{base}  "
+            f"3. for each file ({files}): git checkout origin/{base} -- <file>, "
+            f"or git rm <file> when origin/{base} has no such file  "
+            f"4. git commit  5. slice-check  6. slice-submit again. "
+            f"If you bring it back on purpose (a part moved to this slice): "
+            f'slice-submit again with --brings-back "<why>", for example '
+            f'--brings-back "part of slice N moved here". The reason goes to the run state '
+            f"only. This request used no round.")
 
 
 def early_refusal_text(dev, conflicted, base):
