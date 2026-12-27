@@ -5,6 +5,9 @@
 # provider or a credential in the environment refuses to start, and the
 # firewall refuses a base file that has a server= line.
 set -uo pipefail
+# Never reach the host's real container runtime (lib-test-runtime.sh).
+# shellcheck source=/dev/null
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/../scripts/tests/lib-test-runtime.sh"
 
 DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ENTRY="${DIR}/scripts/verdict-entrypoint.sh"
