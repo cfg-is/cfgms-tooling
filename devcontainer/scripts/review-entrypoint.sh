@@ -273,6 +273,16 @@ PROJECT_QUEUE="${TRUSTED_SCRIPTS}/project-queue.sh"
 mapfile -t RESOLVED_MODEL < <(ac_resolve_agent_model "acceptance-review")
 AGENT_MODEL="${RESOLVED_MODEL[0]}"
 AGENT_EFFORT="${RESOLVED_MODEL[1]}"
+# What the log and the result manifest name is what claude gets: a level that
+# is not one of the CLI's own is not passed, and reads "default" from here on.
+EFFORT_ARGS=()
+case "$AGENT_EFFORT" in
+    low | medium | high | xhigh | max) EFFORT_ARGS=(--effort "$AGENT_EFFORT") ;;
+    *)
+        echo "WARN: ignoring unknown effort level '${AGENT_EFFORT}'" >&2
+        AGENT_EFFORT="default"
+        ;;
+esac
 
 echo "Starting Acceptance Reviewer (pr=${PR_NUM} story=${STORY_NUM} item=${ITEM_ID} model=${AGENT_MODEL} effort=${AGENT_EFFORT})..."
 
@@ -287,9 +297,9 @@ fi
 if [[ "${CFGMS_REVIEW_EGRESS:-}" == model-only ]]; then
     # the one process that gets the token in its environment
     CLAUDE_CODE_OAUTH_TOKEN="$CLAUDE_CODE_OAUTH_TOKEN" \
-        claude "${CLAUDE_PERM_ARGS[@]}" "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
+        claude "${CLAUDE_PERM_ARGS[@]}" "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" "${EFFORT_ARGS[@]}" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
 else
-    claude "${CLAUDE_PERM_ARGS[@]}" "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
+    claude "${CLAUDE_PERM_ARGS[@]}" "${CLAUDE_TOOL_ARGS[@]}" --model "$AGENT_MODEL" "${EFFORT_ARGS[@]}" -p "$PROMPT_CONTENT" || EXIT_CODE=$?
 fi
 # The session is over: nothing after this needs the token, and every later
 # python runs isolated (-I: no user site, no PYTHON* env, no script folder on

@@ -264,7 +264,7 @@ run_agent() {  # run_agent <CFGMS_REVIEW_EGRESS> <token> [env]; rc in $rc
     PATH="$TMP/agent-bin:$TMP/bin:$PATH" FAKE_UID=1000 HOME="$TMP/home" CLAUDE_ARGS="$TMP/claude.args" \
     PY_LOG="$TMP/py.log" CFGMS_TEST_REVIEW_INPUT_DIR=/ri CFGMS_TEST_REVIEW_VERDICT_DIR=/rv \
     CFGMS_REVIEW_EGRESS="$1" CFGMS_TEST_REVIEW_PROMPT_FILE="$TMP/promptdir/.acceptance-review-prompt.md" \
-    CFGMS_MODEL_ROUTING_FILE="$TMP/none.yaml" bash "$ENTRY" > "$TMP/agent.out" 2>&1 || rc=$?
+    CFGMS_MODEL_ROUTING_FILE="${ROUTING:-$TMP/none.yaml}" bash "$ENTRY" > "$TMP/agent.out" 2>&1 || rc=$?
 }
 run_agent model-only tok
 check "agent, model-only: claude gets only Read, Grep, Glob, Write" \
@@ -294,6 +294,26 @@ check "agent, no egress mode: claude keeps its default tools and permissions" \
   '[[ $rc == 0 ]] && ! grep -qx -- "--tools" "$TMP/claude.args" && ! grep -qx -- "--strict-mcp-config" "$TMP/claude.args" && grep -qx -- "--dangerously-skip-permissions" "$TMP/claude.args" && ! grep -qx -- "--restricted" "$TMP/claude.args"'
 check "agent, no egress mode: the token is unset after the session too" \
   '! sed -n "/^claude$/,\$p" "$TMP/py.log" | grep "^python3" | grep -q "token=set"'
+
+# the logged effort is the one that claude gets (in both modes)
+passed_effort() { grep -A1 -x -- "--effort" "$TMP/claude.args" | sed -n 2p; }
+logged_effort() { sed -n 's/^Starting Acceptance Reviewer (.* effort=\([^)]*\)).*/\1/p' "$TMP/agent.out"; }
+for mode in model-only ""; do
+  for level in low high max; do
+    printf 'defaults:\n  model: sonnet\n  effort: medium\nsegments:\n  acceptance-review: { model: sonnet, effort: %s }\n' "$level" > "$TMP/routing.yaml"
+    ROUTING="$TMP/routing.yaml" run_agent "$mode" tok
+    check "agent, mode '${mode:-none}': effort $level is logged and passed to claude" \
+      '[[ $rc == 0 && "$(logged_effort)" == "$level" && "$(passed_effort)" == "$level" ]]'
+  done
+done
+printf 'defaults:\n  effort: high\nsegments:\n  acceptance-review: { model: sonnet }\n' > "$TMP/routing.yaml"
+ROUTING="$TMP/routing.yaml" run_agent "" tok
+check "agent: the default effort of the file is passed when the segment names none" \
+  '[[ $rc == 0 && "$(logged_effort)" == high && "$(passed_effort)" == high ]]'
+printf 'segments:\n  acceptance-review: { model: sonnet, effort: huge }\n' > "$TMP/routing.yaml"
+ROUTING="$TMP/routing.yaml" run_agent "" tok
+check "agent: an unknown effort is not passed, and the log says default" \
+  '[[ $rc == 0 && "$(logged_effort)" == default ]] && ! grep -qx -- "--effort" "$TMP/claude.args" && grep -q "ignoring unknown effort" "$TMP/agent.out"'
 
 # --- 3. init-firewall.sh in model-only mode ----------------------------------
 mkdir -p "$TMP/fw"
