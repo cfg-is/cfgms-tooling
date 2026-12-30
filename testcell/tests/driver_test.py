@@ -556,11 +556,32 @@ class TailP95Tests(unittest.TestCase):
         self.assertEqual(v, driver.REGRESSION)
         self.assertIn("largest dropped", regs[0])
 
-    def test_two_slow_samples_among_15_are_a_regression(self):
-        cand = [600 + i for i in range(13)] + [1400, 1450]
-        v, regs, _, s = self.verdict(self.BASE, cand)
+    def test_two_slow_samples_among_14_can_be_chance(self):
+        # Seen live: about 5% of these reads are slow on every build (45 of 875 on one),
+        # and a build with 2 slow ones of 14 was flagged against one with 0 of 10.
+        base = [176, 178, 180, 185, 190, 191, 192, 195, 197, 233]
+        cand = [197, 179, 309, 183, 185, 186, 221, 324, 236, 189, 193, 213, 176, 195]
+        v, regs, notes, s = self.verdict(base, cand)
+        self.assertEqual((v, regs), (driver.OK, []))
+        self.assertEqual(s["b"]["api_reads/steward_list"]["p95_ms"], 309)
+        line = next(n for n in notes if "chance can explain" in n)
+        self.assertIn("over 296 ms: 0 of 10 -> 2 of 14", line)
+
+    def test_a_minority_of_slow_samples_past_chance_is_a_regression(self):
+        base = [600 + i for i in range(100)]
+        cand = [600 + i for i in range(70)] + [1400] * 10
+        v, regs, _, _ = self.verdict(base, cand)
         self.assertEqual(v, driver.REGRESSION)
-        self.assertEqual(s["b"]["api_reads/steward_list"]["p95_ms"], 1400)
+        self.assertIn("0 of 100 -> 10 of 80", regs[0])
+
+    def test_all_slow_at_min_samples_is_a_regression(self):
+        v, _, _, _ = self.verdict([600] * 5, [1400] * 5)
+        self.assertEqual(v, driver.REGRESSION)
+
+    def test_slower_by_chance_matches_fishers_exact_test(self):
+        self.assertAlmostEqual(driver.slower_by_chance(0, 5, 5, 5), 1 / 252)
+        self.assertAlmostEqual(driver.slower_by_chance(1, 10, 3, 10), 0.29102167)
+        self.assertEqual(driver.slower_by_chance(0, 10, 0, 10), 1.0)
 
     def test_below_three_samples_nothing_is_dropped(self):
         self.assertEqual(driver.tail_p95([100, 900]), (900, "nearest-rank"), "not the minimum")
@@ -578,7 +599,7 @@ class TailP95Tests(unittest.TestCase):
 
     def test_from_20_samples_the_plain_nearest_rank_p95(self):
         base = [600 + i for i in range(25)]
-        cand = [600 + i for i in range(23)] + [1400, 1450]
+        cand = [600 + i for i in range(17)] + [1400] * 7 + [1450]
         v, regs, _, s = self.verdict(base, cand)
         b = s["b"]["api_reads/steward_list"]
         self.assertEqual((b["p95_ms"], b["p95_rule"], b["latency_n"]), (1400, "nearest-rank", 25))

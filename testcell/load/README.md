@@ -162,7 +162,9 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
     (21 ms to 32 ms on a DNA read) is not a regression. This means a step whose
     baseline p95 is 25 ms or less can grow by up to 25 ms unflagged, whatever the
     ratio (10 ms to 35 ms is 3.5x and still OK); its compare line ends with
-    `under the 25 ms floor`. `min_p95_delta_ms: 0` restores the ratio-only test; or
+    `under the 25 ms floor`. `min_p95_delta_ms: 0` restores the ratio-only test.
+    The share of slow samples must also be higher than chance explains (see
+    **Chance** below); or
   - it ran on the baseline and never on the candidate.
 
   **Small samples.** Below 20 latency samples, a nearest-rank p95 is the slowest
@@ -174,6 +176,18 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
   follow the same rule; each p95 line shows `n` and the rule used (`nearest-rank`
   or `largest dropped`) for both sides, or `no latency samples` for a side whose
   rows all failed. `min_samples` is unchanged.
+
+  **Chance.** Some steps have a slow tail on every build: about 5% of the
+  `api_read/stewards` reads take over 250 ms, with an unchanged median. Two of them
+  in a build with 14 samples move its p95. So when a p95 grew past the limits above,
+  compare counts the samples of both sides over that limit and takes Fisher's exact
+  test, one-sided: the growth is a regression only when such a difference has a
+  probability of 1% or less by chance. The line shows the counts, for example
+  `over 296 ms: 0 of 10 -> 2 of 14`, and ends with `which chance can explain` when it
+  is not a regression. A step that is slow each time is found from `min_samples` on
+  (5 of 5 against 0 of 5). A step that got slow in some calls only needs more samples:
+  against 0 of 10, 7 of 14. Over 143 lab builds the rule changed 24 flagged steps to
+  6; the ones that were slow in every call stayed flagged.
 
   What this rule can no longer see: a slowdown carried by exactly one successful
   sample of a step with fewer than 20 samples, for example a single 30-second hang
