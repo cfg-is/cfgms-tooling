@@ -45,6 +45,7 @@ suite:investigator_launch.test.sh 20
 suite:keyed_branch_verbs.test.sh 5
 suite:lease.test.sh 8
 suite:model_routing.test.sh 1
+suite:orc_scripts.test.sh 20
 suite:pin_refresh_gate.test.sh 0
 suite:pipeline_watch.test.sh 94
 suite:po_act_dispatch.test.sh 69
