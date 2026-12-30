@@ -1111,6 +1111,33 @@ tool.
   `CFGMS_GH_USAGE_CONTAINER_FILES` (colon-separated paths) replaces the two
   container marker files in tests.
 
+## Orchestrator host scripts: scripts/orc
+
+The long-running helpers of the orchestrator (orc). They run on the host, from any
+folder, and call the public commands of this repository; the gates stay in those commands.
+
+| Script | What it does | How orc starts it |
+|---|---|---|
+| `starts.sh` | starts owners in the order of `start-list.txt`, after the checks in `prestart-lib.sh` | background job, one instance |
+| `autoreview.sh` | reviews each open slice PR once its head is green, one at a time | background job, one instance |
+| `prtests.sh` | runs the PR validator for each `<PR> <head>` line of `pr-tests.txt` until it has a result | background job, one instance |
+| `balance.sh` | sets CPU quotas, CPU shares and load ceilings by the number of running validators | background job, one instance |
+| `wait-event.sh` | ends at the next event that needs orc; handles slice merges and disk cleanup itself | background job, again after each wake |
+| `two-reviews.sh <PR> <head> [--second-only]` | two reviews of one head, for class claude_dir | background job per PR |
+| `audit-done.py <output> [run id] [--repaired=] [--listed=] [--full]` | reads an epic audit result: prints the gaps, or closes the epic with `audit-close` | once per audit |
+| `test-complete-facts.sh <PR>...` | prints the check results that an audit context needs | by hand |
+| `owner-asks.sh` | prints new requests from owners in the notes folder | from `wait-event.sh`, or by hand |
+| `ready-not-listed.sh` | prints issues at Ready that no list of orc knows | by hand |
+
+State files are in `<cfgms checkout>/.pipeline-scratch/orc/` (`CFGMS_ORC_STATE_DIR`).
+Change a job by editing its list file, not by stopping the job. The header of each
+script names its files; the numbers are environment variables with defaults in the
+script. Example:
+
+```bash
+CAP=11 ./.claude/tooling/scripts/orc/starts.sh
+```
+
 ## Tests
 
 From a cfgms checkout:
