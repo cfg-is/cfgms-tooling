@@ -39,7 +39,8 @@ while [ "$(date +%s)" -lt $end ]; do
     fi
   fi
 done
-echo "--- $(date +%T) $(avail)G free load $(cut -d' ' -f2 "$LOADAVG")"
+read -r _ load5 _ < "$LOADAVG"
+echo "--- $(date +%T) $(avail)G free load $load5"
 podman ps --format '{{.Names}} {{.Status}}' | grep -E 'validate|review|owner' | sed 's/cfg-//' | tr '\n' ';'; echo
 tail -4 "$D/merges.log" 2>/dev/null | cut -c1-200
 grep VERDICT "$D/autoreview.log" 2>/dev/null | tail -4 | cut -c1-110
