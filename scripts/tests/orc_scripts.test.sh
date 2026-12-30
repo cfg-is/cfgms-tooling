@@ -121,6 +121,10 @@ world; echo 11 > "$D/start-list.txt"; echo '{"status":"Blocked"}' > "$ORC_T_WORL
 world; echo 11 > "$D/start-list.txt"; echo 'PROTECTED:11:pending' > "$ORC_T_WORLD/out.pipeline-helper.sh.protected-status"; SLEEPS=0 run starts.sh; has "starts: protected paths not approved" "$out" "#11 protected paths not approved"
 world; echo 11 > "$D/start-list.txt"; exec 5> "$D/.launch.lock"; flock 5; CFGMS_ORC_LAUNCH_WAIT_SECS=0 SLEEPS=0 run starts.sh; exec 5>&-
 eq "starts: a busy launch lock keeps the entry" "$(cat "$D/start-list.txt")" 11
+world; echo 11 > "$D/start-list.txt"; printf '#!/bin/sh\nexit 75\n' | fake "$ORC_T_WORLD/hook.po-act.sh.dispatch"; SLEEPS=3 run starts.sh
+eq "starts: a child that exits 75 is not a busy lock" "$(grep -c 'po-act.sh dispatch' <<< "$calls")" 1
+world; printf '11  # later\n' > "$D/start-list.txt"; echo '{"status":"Blocked"}' > "$ORC_T_WORLD/out.project-queue.sh.get-item"; SLEEPS=0 run starts.sh
+has "starts: blanks and a comment do not make a fix entry" "$out" "#11 not at Ready, removed"; eq "starts: that line leaves the list" "$(cat "$D/start-list.txt")" ""
 world; exec 5> "$D/.starts.lock"; flock 5; run starts.sh; exec 5>&-; eq "starts: one instance" "$rc" 1
 
 # --- ready-not-listed ---
@@ -154,6 +158,7 @@ eq "two-reviews: exactly two starts" "$(grep -c 'agent-dispatch.sh review-pr' <<
 world; comment "$A" PASS | view; hook 'echo REVIEW_REFUSED:x'; SLEEPS=5 run two-reviews.sh 5 "$A" --second-only
 eq "two-reviews: --second-only starts one" "$(grep -c 'agent-dispatch.sh review-pr' <<< "$calls")" 1
 world; comment "$A" FAIL | view; SLEEPS=5 run two-reviews.sh 5 "$A" --second-only; hasnt "two-reviews: no second after a FAIL" "$calls" "agent-dispatch.sh"
+world; comment "$A" PASS | view; SLEEPS=3 DF=99 run two-reviews.sh 5 "$A" --second-only; hasnt "two-reviews: no review 2 without room" "$calls" "agent-dispatch.sh"
 world; run two-reviews.sh 5 short; eq "two-reviews: needs a full head" "$rc" 2
 
 # --- prtests ---

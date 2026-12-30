@@ -48,8 +48,8 @@ review_env() { export CFGMS_AGENT_CAPACITY_GATE=off CFGMS_AGENT_REVIEW_RESERVE=0
 # a deferral, so the caller tries again.
 launch() {
   local rc=0
-  flock -o -E 75 -w "${CFGMS_ORC_LAUNCH_WAIT_SECS:-900}" "$D/.launch.lock" "$@" 7>&- 8>&- 9>&- || rc=$?
-  [ "$rc" != 75 ] || echo "DISPATCH_DEFERRED:orc_launch_lock"
+  flock -o -E 213 -w "${CFGMS_ORC_LAUNCH_WAIT_SECS:-900}" "$D/.launch.lock" "$@" 7>&- 8>&- 9>&- || rc=$?
+  [ "$rc" != 213 ] || echo "DISPATCH_DEFERRED:orc_launch_lock"
   return "$rc"
 }
 

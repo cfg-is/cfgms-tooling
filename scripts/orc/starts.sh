@@ -10,18 +10,20 @@ exec 8> "$D/.starts.lock"; flock -n 8 || { echo "another starts.sh runs"; exit 1
 F='^(DISPATCH|FSM_|IMAGE_STALE|LAUNCH_FAILED|ERROR)'
 last=
 while :; do
-  t=$(grep -vE '^\s*(#|$)' "$L" | head -1)
+  # raw is the line as written (to take it out); t is the entry without blanks and a comment.
+  raw=$(grep -vE '^\s*(#|$)' "$L" | head -1)
+  t=$(sed 's/[[:space:]]*#.*$//; s/^[[:space:]]*//; s/[[:space:]]*$//' <<< "$raw")
   [ -n "$t" ] || { sleep 60; continue; }
   { [ "$(names | grep -c '^cfg-owner-')" -lt "$CAP" ] && room; } || { sleep 40; continue; }
   n=$(sed 's/^resume:epic-//' <<< "$t" | grep -oE '^[0-9]+')
-  [ -n "$n" ] || { say "no issue number in the entry, removed: $t"; drop_line "$L" "$t"; continue; }
+  [ -n "$n" ] || { say "no issue number in the entry, removed: $t"; drop_line "$L" "$raw"; continue; }
 
   # A lost run: the entry goes out. A clash: it goes to the end. Main not good: wait. A reason is said once.
   w=$(entry_ok "$t" "$n"); c=$?
-  if [ $c = 1 ]; then say "#$n NOT STARTED: $w, removed"; drop_line "$L" "$t"; continue; fi
+  if [ $c = 1 ]; then say "#$n NOT STARTED: $w, removed"; drop_line "$L" "$raw"; continue; fi
   if [ $c = 2 ]; then
     [ "$w#$n" = "$last" ] || say "#$n $w"
-    last="$w#$n"; drop_line "$L" "$t"; echo "$t" >> "$L"; sleep 60; continue
+    last="$w#$n"; drop_line "$L" "$raw"; echo "$raw" >> "$L"; sleep 60; continue
   fi
   w=$(main_ok) || { [ "$w" = "$last" ] || say "NO START, main: $w"; last=$w; sleep 300; continue; }
   last=
@@ -35,25 +37,25 @@ while :; do
       o=$(launch "${run[@]}" "$S/po-act.sh" dispatch resume "${t#resume:}" 2>&1 | grep -E "$F") ;;
     *)
       fix=()
-      if [ "$t" != "$n" ]; then
+      if [[ "$t" == *@* ]]; then
         r=${t#*@}; fix=(--audit-fix "${r%@*}" --audit-base "${r#*@}")
         [ -f "$D/fix-$n-diagnosis.md" ] && fix+=(--diagnosis-file "$D/fix-$n-diagnosis.md" --change-file "$D/fix-$n-change.md")
       fi
       id=$("$S/project-queue.sh" item-for-issue "$n" 2>/dev/null)
       if [ ${#fix[@]} = 0 ] && [ "$("$S/project-queue.sh" get-item "$id" 2>/dev/null | jq -r .status)" != Ready ]; then
-        say "#$n not at Ready, removed"; drop_line "$L" "$t"; continue
+        say "#$n not at Ready, removed"; drop_line "$L" "$raw"; continue
       fi
       "$S/pipeline-helper.sh" protected-status "$n" 2>/dev/null | grep -qE ':(no_section|approved)$' \
-        || { say "#$n protected paths not approved, removed"; drop_line "$L" "$t"; continue; }
+        || { say "#$n protected paths not approved, removed"; drop_line "$L" "$raw"; continue; }
       o=$(launch "${run[@]}" "$S/po-act.sh" dispatch --epic "$n" --item-id "$id" "${fix[@]}" 2>&1 | grep -E "$F") ;;
   esac
   if grep -q '^DISPATCH_DEFERRED' <<< "$o"; then sleep 40; continue; fi
   r=$(grep -oE 'run_resumable:epic-[0-9]+-[0-9TZ]+-[0-9a-f]+' <<< "$o" | head -1 | cut -d: -f2)
   if [ -n "$r" ]; then
-    drop_line "$L" "$t"; { echo "resume:$r"; cat "$L"; } > "$L.new"; mv "$L.new" "$L"
+    drop_line "$L" "$raw"; { echo "resume:$r"; cat "$L"; } > "$L.new"; mv "$L.new" "$L"
     say "#$n resumable, resume first"; continue
   fi
-  say "#$n $o"; drop_line "$L" "$t"
+  say "#$n $o"; drop_line "$L" "$raw"
   if grep -qE '^(DISPATCHED_EPIC|FSM_RESUMED)' <<< "$o"; then
     podman update --cpu-quota "${CFGMS_ORC_START_QUOTA:-80000}" --cpu-period 100000 --cpu-shares 256 "cfg-owner-$n" >/dev/null 2>&1
     sleep 240

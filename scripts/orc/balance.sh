@@ -4,7 +4,7 @@
 # and cfg-validate-* containers. One instance only. Ends after HOURS. State files in $D:
 #   prio-tests.txt  "<validator container name or pattern> [cpu shares]": goes first, with the shares
 #                   given here (default: the shares of the oldest ones)
-#   red-main        while it exists the base branch fails every test: new tests are held, running ones
+#   red-main        while it exists the base branch fails every test: new owner tests are held (not prtests.sh), running ones
 #                   get little CPU. A line "repair <issue>" names the epic that repairs it: its owner,
 #                   its tests and its ceiling file stay open.
 source "$(dirname "${BASH_SOURCE[0]}")/orc-lib.sh"

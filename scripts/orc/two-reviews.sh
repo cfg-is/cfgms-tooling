@@ -8,6 +8,7 @@ p=$1; h=$2
 source "$(dirname "${BASH_SOURCE[0]}")/orc-lib.sh"
 LOAD_MAX=${REVIEW_LOAD_MAX:-42}; review_env
 start() { launch "$S/agent-dispatch.sh" review-pr "$p" 2>&1 | grep -E '^(REVIEW_|DISPATCH|IMAGE)'; }
+at_head() { [ "$(gh pr view "$p" --repo "$GH_REPO_ID" --json headRefOid,state --jq '.state+" "+.headRefOid' 2>/dev/null)" = "OPEN $h" ]; }
 later() { grep -qE 'resources|DEFERRED|in_flight' <<< "$1"; }
 # wait_reviews N: until the head has N reviews; r = "<count> <first line of the last one>"
 wait_reviews() {
@@ -23,7 +24,7 @@ wait_reviews() {
 if [ "$3" != --second-only ]; then
   x=0; started=
   for _ in $(seq 1 400); do
-    if [ "$(gh pr view "$p" --repo "$GH_REPO_ID" --json headRefOid,state --jq '.state+" "+.headRefOid' 2>/dev/null)" != "OPEN $h" ]; then
+    if ! at_head; then
       x=$((x+1)); [ $x -le 5 ] || { echo "head moved or not open"; exit 0; }
       sleep 30; continue
     fi
@@ -37,6 +38,15 @@ if [ "$3" != --second-only ]; then
   [ -n "$started" ] || { echo TIMEOUT; exit 1; }
 fi
 wait_reviews 1; echo "review 1: $r"; grep -q PASS <<< "$r" || exit 0
-for _ in $(seq 1 60); do o=$(start); later "$o" || break; sleep 40; done
+# Review 2 starts under the same conditions as review 1: the same head, open, and room on this host.
+x=0; o=
+for _ in $(seq 1 60); do
+  if ! at_head; then
+    x=$((x+1)); [ $x -le 5 ] || { echo "head moved or not open"; exit 0; }
+  elif room; then
+    o=$(start); later "$o" || break
+  fi
+  sleep 40
+done
 echo "$o" | cut -c1-200; grep -q REVIEW_DISPATCHED <<< "$o" || exit 0
 wait_reviews 2; echo "review 2: $r"
