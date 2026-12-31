@@ -1102,8 +1102,8 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
     enough samples whose most recent result is the latest. A step regresses when its
     error rate rises by more than max_error_rate_increase, its p95 latency grows by more
     than max_p95_ratio and by more than min_p95_delta_ms milliseconds (a few ms of
-    jitter on a fast step is not a regression) with more slow samples than chance
-    explains (MAX_CHANCE), or it ran on the baseline and is
+    jitter on a fast step is not a regression) and either its median breaches the same
+    two limits or it has more slow samples than chance explains (MAX_CHANCE), or it ran on the baseline and is
     missing on the candidate, with
     at least min_samples on the baseline side and, except for a missing step, on the
     candidate side. A step named in ceilings (latency_ceilings) whose baseline p95 is
@@ -1169,7 +1169,13 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
             limit = max(b["p95_ms"] * thresholds["max_p95_ratio"], b["p95_ms"] + delta_floor)
             b_slow, c_slow = (sum(ms > limit for ms in side["ms"]) for side in (b, c))
             tail += f"; over {limit:.0f} ms: {b_slow} of {len(b['ms'])} -> {c_slow} of {len(c['ms'])}"
-            if slower_by_chance(b_slow, len(b["ms"]), c_slow, len(c["ms"])) > MAX_CHANCE:
+            # A slower median is a step that is slow on most calls. The slow count alone
+            # misses it: its limit sits above the baseline's tail, not above its typical call.
+            median_breach = (c["p50_ms"] > b["p50_ms"] * thresholds["max_p95_ratio"]
+                             and c["p50_ms"] - b["p50_ms"] > delta_floor)
+            if median_breach:
+                regressions.append(f"{key}: {tail}; median {_ms(b['p50_ms'])} -> {_ms(c['p50_ms'])}")
+            elif slower_by_chance(b_slow, len(b["ms"]), c_slow, len(c["ms"])) > MAX_CHANCE:
                 notes.append(f"{key}: {tail}, which chance can explain")
             else:
                 regressions.append(f"{key}: {tail}")
@@ -1641,6 +1647,9 @@ def main(argv=None, runner=subprocess.run, out=sys.stdout):
         if args.command == "report":
             rows, problems = read_results(settings["results_dir"])
             summary, last = summarize(rows)
+            for steps in summary.values():
+                for step in steps.values():
+                    step.pop("ms", None)   # compare needs the raw samples; a report does not
             json.dump({"revisions": summary, "skipped": problems}, out, indent=2, sort_keys=True)
             print(file=out)
             return 0

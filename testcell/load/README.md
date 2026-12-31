@@ -163,8 +163,8 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
     baseline p95 is 25 ms or less can grow by up to 25 ms unflagged, whatever the
     ratio (10 ms to 35 ms is 3.5x and still OK); its compare line ends with
     `under the 25 ms floor`. `min_p95_delta_ms: 0` restores the ratio-only test.
-    The share of slow samples must also be higher than chance explains (see
-    **Chance** below); or
+    The median must also have grown past the same two limits, or the share of slow
+    samples must be higher than chance explains (see **Chance** below); or
   - it ran on the baseline and never on the candidate.
 
   **Small samples.** Below 20 latency samples, a nearest-rank p95 is the slowest
@@ -179,19 +179,26 @@ python3 testcell/load/driver.py --composition /etc/cfgms-testcell/cell.json prun
 
   **Chance.** Some steps have a slow tail on every build: about 5% of the
   `api_read/stewards` reads take over 250 ms, with an unchanged median. Two of them
-  in a build with 14 samples move its p95. So when a p95 grew past the limits above,
-  compare counts the samples of both sides over that limit and takes Fisher's exact
-  test, one-sided: the growth is a regression only when such a difference has a
-  probability of 1% or less by chance. The line shows the counts, for example
-  `over 296 ms: 0 of 10 -> 2 of 14`, and ends with `which chance can explain` when it
-  is not a regression. A step that is slow each time is found from `min_samples` on
-  (5 of 5 against 0 of 5). A step that got slow in some calls only needs more samples:
-  against 0 of 10, 7 of 14. Over 143 lab builds the rule changed 24 flagged steps to
-  6; the ones that were slow in every call stayed flagged.
+  in a build with 14 samples move its p95. So a p95 that grew past the limits above is
+  a regression only in one of two cases:
+  - the median grew past the same two limits (ratio and `min_p95_delta_ms`): most calls
+    are slower. The line then ends with both medians; or
+  - more samples are over the p95 limit than chance explains: compare counts them on
+    both sides and takes Fisher's exact test, one-sided, with a limit of 1%. The line
+    shows the counts, for example `over 296 ms: 0 of 10 -> 2 of 14`.
 
-  What this rule can no longer see: a slowdown carried by exactly one successful
-  sample of a step with fewer than 20 samples, for example a single 30-second hang
-  of a once-per-cycle step that still completed. A call that fails is a different
+  Any other p95 growth is a note that ends with `which chance can explain`.
+
+  What these rules cannot see:
+  - a slowdown in half of the calls or fewer, until there are enough samples. Against
+    0 of 10, 6 of 14 slow calls are a note, however slow they are, and 7 of 14 are a
+    regression. With 4 successful samples on each side only the median can show one;
+  - a slowdown of every call near the ratio limit: the sampled median can stay under it;
+  - a slowdown carried by exactly one successful sample of a step with fewer than 20
+    samples, for example a single 30-second hang of a once-per-cycle step that still
+    completed.
+
+  A call that fails is a different
   case: a CLI call that exits non-zero, cannot start or passes its timeout
   (120 seconds per CLI call, `Context.cli`; the job deadline for `config_push/job`)
   is recorded as a failed row, and failed rows count through the error-rate rule.
