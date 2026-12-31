@@ -845,7 +845,8 @@ Cases that the table above does not show. All **[P]**.
   of `validate.log`. That is an infrastructure error, so the owner's next
   submit uses no round (reason `repeated_kill`, `kill:<round>` in
   `free_bases`), up to 2 times for each slice (`KILL_FREE_ROUNDS`): a real
-  hang must end. After that the reason is `validation` and the submit uses a
+  hang must end. While the return is free, the same tree may be submitted
+  again (a loaded host). After that the reason is `validation` and the submit uses a
   round. `validate.log` says which of the two holds.
 - **GitHub cannot be reached** in SYNC or PUBLISH: the step is tried again
   with a growing wait, up to 30 times; then the slice is FAILED. A submit at

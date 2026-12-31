@@ -1520,9 +1520,11 @@ class EpicSupervisor(sup.Supervisor):
         # claim or the PR texts. The same tree is then a new round, not
         # "no change"; the check runs on it again.
         # So is a round refused because the check could not run: after a
-        # person repairs the check data, the same tree is checked again.
+        # person repairs the check data, the same tree is checked again. And a
+        # free return after a repeated kill: a loaded host may be the cause,
+        # so the same tree is validated again.
         if s is not None and s.state == S.REJECTED and \
-                s.reason in ("public_text_refused", "guard_unavailable"):
+                s.reason in ("public_text_refused", "guard_unavailable", "repeated_kill"):
             last = None
         measured = view or parent       # what the workspace is measured against
         pre = ""                        # the tree this submit would make, read before a round is taken
@@ -2600,7 +2602,8 @@ class EpicSupervisor(sup.Supervisor):
             tail = res["log_tail"]           # at most 20000 characters, the failure excerpt first
             free = repeated and bool(self._free_key(self.book.get(n), "kill", KILL_FREE_ROUNDS))
             cost = (f"Your next submit of this slice uses no round (at most {KILL_FREE_ROUNDS} "
-                    "times for each slice; after that it uses a round)." if free else
+                    "times for each slice; after that it uses a round). If you find no cause, "
+                    "the same tree may be submitted again." if free else
                     f"This slice had its {KILL_FREE_ROUNDS} free returns for this: your next "
                     "submit uses a round.")
             note = (f"{REPEATED_KILL_NOTE}: the validator ran this head twice and a process "

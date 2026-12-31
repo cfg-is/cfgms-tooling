@@ -250,6 +250,17 @@ class TestEpicRun(EpicRunCase):
         self.assertEqual(self.status(1)["rounds_left"], 2)  # it used no round of the 3
         self.assertEqual(self.status(1)["state"], "MERGED")
 
+    def test_the_same_tree_is_validated_again_on_a_free_kill_return(self):
+        self.f.plan({"owner": [[write("src/hello.go", "package src\n"), submit(1)], [submit(1)]],
+                     "validate": [2, 2, 0], "validate_logs": [self.OOM_LOG] * 2})
+        self.launch()
+        self.wait_state(1, "LANDING")               # the unchanged tree passed the third run
+        took = [(r["round"], r["ctx"]["free_bases"]) for r in self.recs("slice_transition")
+                if r["event"] == "submitted"]
+        self.assertEqual(took, [(1, []), (2, ["kill:1"])], self.debug())
+        self.proc.send_signal(signal.SIGTERM)
+        self.finish()
+
     def test_repeated_kills_are_free_twice_for_a_slice_also_over_a_restart(self):
         def turn(i):
             return [write("src/hello.go", f"package src\n// try {i}\n"), submit(1)]
