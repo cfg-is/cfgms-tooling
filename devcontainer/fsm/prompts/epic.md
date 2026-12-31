@@ -162,7 +162,8 @@ A turn starts with the events that need you:
   submit again. When it is not (a check that fails by chance, a queue removal
   that the pipeline answers with a re-enqueue), you may end the turn: the run
   waits, and the slice goes on by itself when the problem is gone. A submit
-  with no change is refused and uses no round. One round wakes you at most 5
+  with no change is refused and uses no round (not on a free return after a
+  repeated kill: there you may submit the same tree). One round wakes you at most 5
   times for its pull request.
 - `MERGED`, `CLOSED`: the slice has ended.
 

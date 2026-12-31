@@ -2608,7 +2608,8 @@ class EpicSupervisor(sup.Supervisor):
                     "submit uses a round.")
             note = (f"{REPEATED_KILL_NOTE}: the validator ran this head twice and a process "
                     "was killed (out of memory) or a Go test timed out both times, with no "
-                    f"--- FAIL line. Look for a leak or a hang in the change. {cost}\n\n"
+                    f"--- FAIL line. Look for a leak or a hang in the change (the timeout can hide a failed "
+                    f"subtest). {cost}\n\n"
                     if repeated else "")
             safefs.write_file(self.slice_dir(n), "validate.log",
                               f"{note}round {rnd}: `make test-agent-complete` exited "

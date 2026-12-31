@@ -803,7 +803,8 @@ Cases that the table above does not show. All **[P]**.
   as it is, a rejected round stays rejected. The base is read from git, so
   the same parent commit means the same `develop` commit: an owner that
   wants a rejected slice validated on a newer `develop` merges it, and that
-  is another parent and a new round. Two cases are never "no change": a
+  is another parent and a new round. These cases are never "no change": a
+  free return after a repeated kill (`repeated_kill`), a
   STALE slice (its parent has a new round), and a slice whose current round
   took no snapshot (the request or the snapshot was refused; the tree of an
   older round is not what the slice is now). A workspace with no change
