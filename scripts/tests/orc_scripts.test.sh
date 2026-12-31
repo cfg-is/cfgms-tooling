@@ -147,6 +147,11 @@ has "autoreview: verdict in the log" "$(cat "$D/autoreview.log")" "VERDICT 5"
 world; prs; echo REVIEW_DEFERRED:5:validator:missing > "$ORC_T_WORLD/out.agent-dispatch.sh.review-pr"; SLEEPS=0 run autoreview.sh
 eq "autoreview: a deferral is not recorded" "$(ls "$D/reviewed")" ""
 world; prs; printf 'CHECKS_RC:1\nMISSING_COUNT:0\n' > "$ORC_T_WORLD/out.pr-review-helper.sh.pr-checks"; SLEEPS=0 run autoreview.sh; hasnt "autoreview: not green, no review" "$calls" "agent-dispatch.sh"
+world; prs; echo '{"status":"Blocked"}' > "$ORC_T_WORLD/out.project-queue.sh.get-item"; SLEEPS=0 run autoreview.sh
+hasnt "autoreview: no review while the epic is Blocked" "$calls" "agent-dispatch.sh"
+eq "autoreview: a held head is not recorded" "$(ls "$D/reviewed")" ""
+world; prs; : > "$ORC_T_WORLD/out.project-queue.sh.get-item"; SLEEPS=0 run autoreview.sh
+hasnt "autoreview: an unread status holds" "$calls" "agent-dispatch.sh"
 
 # --- two-reviews ---
 view() { jq -s --arg h "$A" '{state:"OPEN",headRefOid:$h,comments:.}' > "$ORC_T_WORLD/gh.pr.view"; }

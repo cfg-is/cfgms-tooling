@@ -1119,7 +1119,7 @@ folder, and call the public commands of this repository; the gates stay in those
 | Script | What it does | How orc starts it |
 |---|---|---|
 | `starts.sh` | starts owners in the order of `start-list.txt`, after the checks in `prestart-lib.sh` | background job, one instance |
-| `autoreview.sh` | reviews each open slice PR once its head is green, one at a time | background job, one instance |
+| `autoreview.sh` | reviews each open slice PR once its head is green, one at a time; not while its epic is Blocked | background job, one instance |
 | `prtests.sh` | runs the PR validator for each `<PR> <head>` line of `pr-tests.txt` until it has a result | background job, one instance |
 | `balance.sh` | sets CPU quotas, CPU shares and load ceilings by the number of running validators | background job, one instance |
 | `wait-event.sh` | ends at the next event that needs orc; handles slice merges and disk cleanup itself | background job, again after each wake |
