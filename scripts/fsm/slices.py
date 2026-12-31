@@ -40,6 +40,9 @@ a base commit it never had a free round on, and the run's base branch has a
 finite number of commits. A private run (epic.py `guard_free_base`) also
 gives a free round to the submit after a refusal by its public-text check
 alone, keyed `guard:<round>`, at most epic.GUARD_FREE_ROUNDS for each slice.
+Any run (epic.py `kill_free_base`) gives one to the submit after an OOM kill or
+Go test timeout that repeated on the same head, keyed `kill:<round>`, at most
+epic.KILL_FREE_ROUNDS for each slice.
 
 Table rules are those of transitions.py: `TABLE` maps (state, event) to an
 ordered list of edges, `transition()` takes the first edge whose guard holds,
@@ -149,7 +152,8 @@ class SliceCtx:
     #: being carried itself.
     carries: int = 0
     parent_carries: int = 0
-    #: Base commits on which this slice had a free resubmit (one each).
+    #: Base commits on which this slice had a free resubmit (one each), and
+    #: the `guard:<round>` and `kill:<round>` keys of its other free rounds.
     free_bases: list = field(default_factory=list)
     #: The base commit of a free resubmit the supervisor asks for. Set by
     #: SliceBook.take for one `submitted` transition only; always "" in a record.
@@ -233,6 +237,8 @@ TABLE = {
         Edge("on_unmerged_parent", WAIT_PARENT),
         Edge("ready_for_sync", SYNC),
     ],
+    # (The supervisor names the reason `repeated_kill` instead when the next
+    # submit is free, epic.py `_collect_one`.)
     (VALIDATE, "fail"): [Edge("always", REJECTED, reason="validation")],
     (VALIDATE, "infra_error"): [
         Edge("validator_retry_left", VALIDATE, consume="validator_retry"),

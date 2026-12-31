@@ -141,7 +141,9 @@ The same slice number again is a new round of that slice. A slice has 3
 rounds. A slice that uses all of them stops the whole epic, so check your work
 before you submit: run the fast checks that cover what you changed. A submit
 that the supervisor refuses at the copy (`rejected.md` says "Snapshot
-refused") uses a round too.
+refused") uses a round too. After a validation that ran out of memory or timed
+out in a Go test twice on the same head, the next submit uses no round, at most
+2 times for each slice; `validate.log` says so. Look for a leak or a hang first.
 
 ## What comes back
 
