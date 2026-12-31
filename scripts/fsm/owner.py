@@ -141,6 +141,9 @@ ORC_NOTES_DIR = "/fsm/context/orc-notes"
 
 _REASON_TEXT = {
     "validation": "the validator failed. Read {dir}/validate.log",
+    "repeated_kill": ("the validator ran out of memory or a Go test timed out, twice on the same "
+                      "head. Read {dir}/validate.log. The next submit uses no round "
+                      "(up to 2 times for each slice)"),
     "export_rejected": "the snapshot was refused (a filter or the secret scan). Read {dir}/rejected.md",
     "bad_request": "the submit request was refused. Read {dir}/rejected.md",
     "no_change": "the workspace has no change since this slice's last snapshot",

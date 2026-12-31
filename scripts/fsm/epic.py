@@ -213,6 +213,9 @@ def token_must_be_read(why):
 #: Refusals by the public-text check of a private run that cost no round,
 #: for each slice (guard_free_base).
 GUARD_FREE_ROUNDS = 5
+#: Returns to the owner after a repeated OOM kill or Go test timeout that cost
+#: no round, for each slice (kill_free_base). A real hang must end somewhere.
+KILL_FREE_ROUNDS = 2
 
 
 class PrivateKeyMismatch(RuntimeError):
@@ -1517,9 +1520,11 @@ class EpicSupervisor(sup.Supervisor):
         # claim or the PR texts. The same tree is then a new round, not
         # "no change"; the check runs on it again.
         # So is a round refused because the check could not run: after a
-        # person repairs the check data, the same tree is checked again.
+        # person repairs the check data, the same tree is checked again. And a
+        # free return after a repeated kill: a loaded host may be the cause,
+        # so the same tree is validated again.
         if s is not None and s.state == S.REJECTED and \
-                s.reason in ("public_text_refused", "guard_unavailable"):
+                s.reason in ("public_text_refused", "guard_unavailable", "repeated_kill"):
             last = None
         measured = view or parent       # what the workspace is measured against
         pre = ""                        # the tree this submit would make, read before a round is taken
@@ -1563,10 +1568,12 @@ class EpicSupervisor(sup.Supervisor):
         # 2026-12-09). Computed here from git; any doubt takes a round.
         free = self.free_resubmit(n, parent) if parent is not None and not bad else None
         gfree = "" if free else self.guard_free_base(s)
+        kfree = "" if free or gfree else self.kill_free_base(s)
         res = self.stake(n, "submitted", builds_on=parent.builds_on if parent else 0,
-                         free_base=free["base"] if free else gfree,
+                         free_base=free["base"] if free else gfree or kfree,
                          info=({"free_request": dict(free)} if free else
-                               {"free_request": {"kind": "public_text"}} if gfree else None))
+                               {"free_request": {"kind": "public_text"}} if gfree else
+                               {"free_request": {"kind": "repeated_kill"}} if kfree else None))
         s = self.book.get(n)
         if res.consume != "free_round":
             free = None              # the book refused it (one per base): a round was taken
@@ -2092,10 +2099,23 @@ class EpicSupervisor(sup.Supervisor):
         if s is None or not self.private or s.state != S.REJECTED or \
                 s.reason != "public_text_refused":
             return ""
-        used = sum(1 for b in s.ctx.free_bases if str(b).startswith("guard:"))
-        if used >= GUARD_FREE_ROUNDS:
+        return self._free_key(s, "guard", GUARD_FREE_ROUNDS)
+
+    def kill_free_base(self, s):
+        """The free-round key of a submit that follows a repeated OOM kill or
+        Go test timeout, or "". That is an infrastructure error, so it uses no
+        round of the budget, up to KILL_FREE_ROUNDS times for each slice
+        (`kill:<round>` in the slice's free_bases). `_collect_one` gives the
+        reason `repeated_kill` only while a free return is left."""
+        if s is None or s.state != S.REJECTED or s.reason != "repeated_kill":
             return ""
-        return f"guard:{s.ctx.round}"
+        return self._free_key(s, "kill", KILL_FREE_ROUNDS)
+
+    @staticmethod
+    def _free_key(s, prefix, limit):
+        """`<prefix>:<round>`, or "" when slice `s` used `limit` such keys."""
+        used = sum(1 for b in s.ctx.free_bases if str(b).startswith(f"{prefix}:"))
+        return f"{prefix}:{s.ctx.round}" if used < limit else ""
 
     def tag_resolver(self):
         """The resolver that verifies a changed `uses:` ref in a CI file
@@ -2560,7 +2580,9 @@ class EpicSupervisor(sup.Supervisor):
         kind = res.get("infra_kind", "")
         # A second OOM kill or Go test timeout on the same head (slice,
         # round, base, tree) is most likely the candidate's (a leak, a
-        # deadlock): it goes back to the owner instead of ending the run.
+        # deadlock): it goes back to the owner instead of ending the run. It
+        # can also be a loaded host, so the first KILL_FREE_ROUNDS such
+        # returns of a slice use no round (kill_free_base).
         repeated = (current and res["verdict"] == "infra_error" and kind == "killed"
                     and self._killed_before(n, rnd, v["base"], v["tree"]))
         self.run.append("validate", slice=n, round=rnd, verdict=res["verdict"],
@@ -2578,14 +2600,24 @@ class EpicSupervisor(sup.Supervisor):
             self._validated(n, rnd, v["base"], v["tree"], rec)
         elif res["verdict"] == "fail" or repeated:
             tail = res["log_tail"]           # at most 20000 characters, the failure excerpt first
+            free = repeated and bool(self._free_key(self.book.get(n), "kill", KILL_FREE_ROUNDS))
+            cost = (f"Your next submit of this slice uses no round (at most {KILL_FREE_ROUNDS} "
+                    "times for each slice; after that it uses a round). If you find no cause, "
+                    "the same tree may be submitted again." if free else
+                    f"This slice had its {KILL_FREE_ROUNDS} free returns for this: your next "
+                    "submit uses a round.")
             note = (f"{REPEATED_KILL_NOTE}: the validator ran this head twice and a process "
                     "was killed (out of memory) or a Go test timed out both times, with no "
-                    "--- FAIL line. Look for a leak or a hang in the change.\n\n"
+                    f"--- FAIL line. Look for a leak or a hang in the change (the timeout can hide a failed "
+                    f"subtest). {cost}\n\n"
                     if repeated else "")
             safefs.write_file(self.slice_dir(n), "validate.log",
                               f"{note}round {rnd}: `make test-agent-complete` exited "
                               f"{res['exit_code']}. Log tail:\n\n{tail}\n", mode=0o644)
-            self.stake(n, "fail", info={"exit_code": res["exit_code"], "repeated_kill": repeated})
+            info = {"exit_code": res["exit_code"], "repeated_kill": repeated}
+            if free:
+                info["reason"] = "repeated_kill"      # read by kill_free_base
+            self.stake(n, "fail", info=info)
         else:
             self.stake(n, "infra_error", info={"exit_code": res["exit_code"],
                                                "timed_out": res["timed_out"]})

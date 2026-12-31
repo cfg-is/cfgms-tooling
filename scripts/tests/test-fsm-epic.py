@@ -16,6 +16,7 @@ Run: python3 .claude/tooling/scripts/tests/test-fsm-epic.py
 import hashlib
 import json
 import os
+import signal
 import subprocess
 import sys
 import time
@@ -239,12 +240,53 @@ class TestEpicRun(EpicRunCase):
         self.assertIn(("infra_error", "VALIDATE"), path)
         self.assertEqual(path[-1], ("fail", "REJECTED"))
         t = self.turns()
-        self.assertIn("slice 1 round 1: REJECTED: the validator failed.", t[1]["text"])
+        self.assertIn("slice 1 round 1: REJECTED: the validator ran out of memory", t[1]["text"])
+        self.assertIn("The next submit uses no round", t[1]["text"])
         log = (self.run_dir / "context" / "slices" / "1" / "validate.log").read_text()
         self.assertIn("OOM/timeout repeated on the same head; likely the candidate", log)
         self.assertIn("signal: killed", log)
+        self.assertIn("Your next submit of this slice uses no round (at most 2 times", log)
         self.assertEqual(self.status(1)["round"], 2)        # the owner's new round
+        self.assertEqual(self.status(1)["rounds_left"], 2)  # it used no round of the 3
         self.assertEqual(self.status(1)["state"], "MERGED")
+
+    def test_the_same_tree_is_validated_again_on_a_free_kill_return(self):
+        self.f.plan({"owner": [[write("src/hello.go", "package src\n"), submit(1)], [submit(1)]],
+                     "validate": [2, 2, 0], "validate_logs": [self.OOM_LOG] * 2})
+        self.launch()
+        self.wait_state(1, "LANDING")               # the unchanged tree passed the third run
+        took = [(r["round"], r["ctx"]["free_bases"]) for r in self.recs("slice_transition")
+                if r["event"] == "submitted"]
+        self.assertEqual(took, [(1, []), (2, ["kill:1"])], self.debug())
+        self.proc.send_signal(signal.SIGTERM)
+        self.finish()
+
+    def test_repeated_kills_are_free_twice_for_a_slice_also_over_a_restart(self):
+        def turn(i):
+            return [write("src/hello.go", f"package src\n// try {i}\n"), submit(1)]
+        self.f.plan({"owner": [
+            turn(1), [{"op": "wait_flag", "name": "go"}], turn(2), turn(3), turn(4),
+            [{"op": "out", "name": "blocked.md", "content": "stop\n"}],
+        ], "validate": [2] * 8, "validate_logs": [self.OOM_LOG] * 8})
+        self.launch()
+        self.wait_state(1, "REJECTED")
+        self.wait_for("turn 2", lambda: len(self.turns()) == 2)
+        self.proc.send_signal(signal.SIGTERM)       # in turn 2: the free return is still owed
+        rc, out = self.finish()
+        self.assertEqual(rc, 75, out)
+        self.flag("go")
+        self.launch("resume", self.run_dir.name)
+        self.finish()
+        took = [(r["round"], r["guard"], r["ctx"]["round_budget"], r["ctx"]["free_bases"])
+                for r in self.recs("slice_transition") if r["event"] == "submitted"]
+        self.assertEqual(took, [(1, "round_left", 2, []),
+                                (2, "free_resubmit", 2, ["kill:1"]),
+                                (3, "free_resubmit", 2, ["kill:1", "kill:2"]),
+                                (4, "round_left", 1, ["kill:1", "kill:2"])], self.debug())
+        self.assertEqual([r["reason"] for r in self.recs("slice_transition") if r["event"] == "fail"],
+                         ["repeated_kill", "repeated_kill", "validation", "validation"])
+        log = (self.run_dir / "context" / "slices" / "1" / "validate.log").read_text()
+        self.assertIn("had its 2 free returns for this: your next submit uses a round", log)
 
     def test_an_oom_kill_then_a_docker_error_on_the_same_head_still_ends_the_run(self):
         # only two kills in a row go back to the owner; a docker error on the
