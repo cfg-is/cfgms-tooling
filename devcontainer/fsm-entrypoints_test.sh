@@ -389,6 +389,8 @@ test_validator_scrubs_env_and_runs_target() {
     assert_equals "$(cat "$V_DIR/make.head")" "$(git -C "$V_DIR/candidate" rev-parse HEAD)" "workspace keeps the candidate's .git and HEAD"
     assert_equals "$(tr '\n' ' ' < "$V_DIR/make.staged")" "added.txt file.txt " "candidate change is still staged in the copy"
     assert_equals "$(cat "$V_DIR/workspace/file.txt")" "candidate" "workspace holds the candidate tree"
+    [[ "$(stat -c %Y "$V_DIR/workspace/file.txt")" -lt 1300000000 ]] \
+        && echo "    ✓ workspace file times come from content" || _fail "workspace file times come from content"
 }
 
 test_validator_skip_go_race() {
@@ -547,6 +549,79 @@ test_validator_fails_closed() {
     out=$(cd "$WORK" && PATH="/usr/bin:/bin" "$V_EP" 2>&1) || rc=$?
     assert_contains "$out" "missing .git" "candidate without .git refused"
     [[ -f "$V_DIR/make.env" ]] && _fail "candidate without .git: make must not run" || echo "    ✓ candidate without .git: make did not run"
+}
+
+# File times come from content: equal content gives equal times in two clones
+# made at different moments, and a change gives a new time.
+test_validator_file_times_from_content() {
+    local d="$WORK/filetimes" a b out rc=0
+    mkdir -p "$d"
+    for a in one two; do
+        mkdir -p "$d/$a/sub/deep" "$d/$a/.git"
+        printf 'same\n' > "$d/$a/sub/f.txt"
+        printf 'other\n' > "$d/$a/sub/deep/g.txt"
+        printf 'x\n' > "$d/$a/with space"
+        ln -s sub/f.txt "$d/$a/link"
+        ln -s /nonexistent/target "$d/$a/dangling"
+        printf 'git\n' > "$d/$a/.git/index"
+    done
+    find "$d/two" -exec touch -h -d @1580608922 {} +
+    times() { (cd "$1" && find . -path './.git*' -prune -o -printf '%p %T@\n' | LC_ALL=C sort); }
+    content_times() {
+        CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1 bash -c 'source "$1"; fsv_content_times "$2"' _ "$VALIDATE_EP" "$1" 2>&1
+    }
+    out="$(content_times "$d/one")" || rc=$?
+    assert_equals "$rc" "0" "file times set"
+    assert_contains "$out" "file times set from content (5 files)" "every file and link counted, .git left out"
+    content_times "$d/two" >/dev/null
+    assert_equals "$(times "$d/two")" "$(times "$d/one")" "equal content gives equal times"
+    assert_equals "$(stat -c %Y "$d/two/.git/index")" "1580608922" ".git keeps its times"
+    a="$(times "$d/one")"
+    assert_equals "$(cut -d' ' -f2- <<< "$a" | grep -cE '(^| )(1[01][0-9]{8}|12[0-6][0-9]{7})\.')" "$(wc -l <<< "$a")" "every time is in the past range"
+
+    # Same size, other content: only that file's time changes.
+    printf 'sama\n' > "$d/two/sub/f.txt"
+    content_times "$d/two" >/dev/null
+    b="$(diff <(times "$d/one") <(times "$d/two") | grep -c '^>')" || true
+    assert_equals "$b" "1" "a same-size edit changes the time of that file only"
+    [[ "$(stat -c %y "$d/one/sub/f.txt")" != "$(stat -c %y "$d/two/sub/f.txt")" ]] \
+        && echo "    ✓ the edited file has a new time" || _fail "the edited file kept its time"
+
+    # A new entry changes its directory.
+    printf 'same\n' > "$d/two/sub/f.txt"
+    : > "$d/two/sub/deep/new.txt"
+    content_times "$d/two" >/dev/null
+    b="$(diff <(times "$d/one") <(times "$d/two") | sed -n 's/^> \([^ ]*\) .*/\1/p' | tr '\n' ' ')" || true
+    assert_equals "$b" "./sub/deep ./sub/deep/new.txt " "a new file changes its directory's time"
+
+    # A link with another target gets a new time.
+    rm "$d/two/sub/deep/new.txt"
+    ln -sfn sub/F.txt "$d/two/link"
+    content_times "$d/two" >/dev/null
+    b="$(diff <(times "$d/one") <(times "$d/two") | sed -n 's/^> \([^ ]*\) .*/\1/p' | tr '\n' ' ')" || true
+    assert_equals "$b" "./link " "a link with another target has a new time"
+
+    # The two files that force test/unit/build to run keep the clone's time.
+    mkdir -p "$d/two/.claude" "$d/two/scripts"
+    for a in .claude/settings.json scripts/install-git-hooks.sh scripts/other.sh; do
+        printf 'x\n' > "$d/two/$a"
+        touch -d @1580608922 "$d/two/$a"
+    done
+    content_times "$d/two" >/dev/null
+    b="1580608922"
+    assert_equals "$(stat -c %Y "$d/two/.claude/settings.json")" "$b" ".claude/settings.json keeps the clone's time"
+    assert_equals "$(stat -c %Y "$d/two/scripts/install-git-hooks.sh")" "$b" "scripts/install-git-hooks.sh keeps the clone's time"
+    [[ "$(stat -c %Y "$d/two/scripts/other.sh")" != "$b" ]] \
+        && echo "    ✓ another script gets a content time" || _fail "another script must get a content time"
+
+    # A file that cannot be read fails the step (root reads everything).
+    if [[ "$(id -u)" -ne 0 ]]; then
+        chmod 000 "$d/two/sub/f.txt"
+        rc=0
+        content_times "$d/two" >/dev/null || rc=$?
+        chmod 644 "$d/two/sub/f.txt"
+        [[ "$rc" -ne 0 ]] && echo "    ✓ an unreadable file fails the step" || _fail "an unreadable file must fail the step"
+    fi
 }
 
 test_validator_root_phase_touches_no_candidate() {
@@ -766,6 +841,7 @@ run_test "D1d — validator passes only CFGMS_VALIDATOR_SKIP_GO_RACE=1 to make" 
 run_test "D1c — validator derives api.test shards from the cgroup limits" test_validator_api_test_shards
 run_test "D2 — validator exit code is make's" test_validator_propagates_failure
 run_test "D3 — validator fails closed" test_validator_fails_closed
+run_test "D3b — validator file times come from content" test_validator_file_times_from_content
 run_test "D4 — validator root phase touches no candidate" test_validator_root_phase_touches_no_candidate
 run_test "D5 — validator reads the timing makefile when it can" test_validator_timing_args
 run_test "D6 — timing lines on stderr, the run unchanged" test_validator_timing_lines
