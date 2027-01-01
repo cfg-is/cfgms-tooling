@@ -497,7 +497,7 @@ print(json.dumps(rec, separators=(",", ":")))
 # first, over all runs and PR validators (fsm/validator_queue.py).
 #
 # All thresholds are env-overridable; the per-agent RAM/disk figures default to
-# the docker run reservations (--memory=4g, plus a disk allowance covering the
+# the agent container reservations (--memory=4g, plus a disk allowance covering the
 # clone + go build/mod cache growth). The CPU gate uses CFGMS_AGENT_CPU_LOAD
 # (expected load of one agent while it starts, ~1.5) against live load, not
 # the container's --cpus limit.

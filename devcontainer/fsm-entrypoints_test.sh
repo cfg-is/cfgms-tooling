@@ -313,7 +313,8 @@ make_candidate() {
 # setup_validator <name> <make-exit> [firewall=up|down]
 # Builds $WORK/<name>/ with a patched entrypoint copy, a fake bin dir, a home,
 # a candidate, an empty workspace and a fake cgroup dir holding the limits
-# validator.py sets (--cpus=4 --memory=4g). Sets V_DIR/V_EP.
+# of a 4 CPU, 4 GiB container (validator.py sets 6g; the shard count is
+# the same). Sets V_DIR/V_EP.
 setup_validator() {
     local name="$1" make_rc="$2" fw="${3:-up}"
     V_DIR="$WORK/$name"
