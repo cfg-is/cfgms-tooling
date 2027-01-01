@@ -369,7 +369,11 @@ test_validator_scrubs_env_and_runs_target() {
     assert_not_contains "$envdump" "FOO_SECRET" "FOO_SECRET absent from make's environment"
     assert_not_contains "$envdump" "s3cret" "secret value absent from make's environment"
     assert_not_contains "$envdump" "CLAUDE_CODE_OAUTH_TOKEN" "Claude token absent from make's environment"
-    assert_contains "$envdump" "GOFLAGS=-modcacherw" "fixed values win over the launcher's"
+    # The whole value: a wider package pattern here would turn the race detector
+    # off for cfgms code without any failing test.
+    assert_equals "$(grep '^GOFLAGS=' "$V_DIR/make.env")" \
+        "GOFLAGS=-modcacherw '-gcflags=modernc.org/sqlite/lib=-d=checkptr=0 -race=false' '-gcflags=modernc.org/libc/...=-d=checkptr=0 -race=false' -gcflags=modernc.org/sqlite=-d=checkptr=0" \
+        "the launcher's GOFLAGS is dropped, and the checks are off only for the SQLite engine"
     assert_contains "$envdump" "CFGMS_AGENT_MODE=true" "CFGMS_AGENT_MODE set for the Makefile"
     assert_contains "$envdump" "GOCACHE=$V_DIR/home/.cache/go-build" "GOCACHE is the per-run cache mount"
     assert_contains "$envdump" "CFGMS_VALIDATOR=1" "make sees CFGMS_VALIDATOR=1 (the Makefile keeps the test cache)"
