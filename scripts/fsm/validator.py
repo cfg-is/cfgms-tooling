@@ -77,7 +77,7 @@ _ANSI_RE = re.compile(r"\x1b\[[0-9;]{0,20}m")
 _FINDING_CONTEXT = 2
 
 # A failed run whose only failures are processes killed inside the container
-# (the 4 GiB cgroup's OOM killer sends SIGKILL) or Go test binaries that hit
+# (the 6 GiB cgroup's OOM killer sends SIGKILL) or Go test binaries that hit
 # their -timeout is an infra_error, not a verdict on the candidate
 # (`killed_without_failure`). A test failure or a data race anywhere in the
 # log is always a fail.
@@ -525,7 +525,9 @@ def docker_argv(name, run_id, seq, mode, target_label, clone_dir, cache_dir, ima
         argv += ["--label", target_label]
     argv += [
         # The entrypoint derives CFGMS_API_TEST_SHARDS from these two limits.
-        "--memory=4g", "--cpus=4", f"--cpu-shares={CPU_SHARES}", "--stop-timeout=60",
+        # 6g: at 4g the kernel killed compile and lint steps. The tmpfs
+        # workspace below counts against this limit.
+        "--memory=6g", "--cpus=4", f"--cpu-shares={CPU_SHARES}", "--stop-timeout=60",
         "--pids-limit", "8192", "--security-opt", "no-new-privileges",
         "--cap-add", "NET_ADMIN", *LOG_ARGS,
         "--tmpfs", "/workspace:rw,exec,size=12g",
