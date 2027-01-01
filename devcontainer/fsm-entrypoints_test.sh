@@ -594,6 +594,26 @@ test_validator_file_times_from_content() {
     b="$(diff <(times "$d/one") <(times "$d/two") | sed -n 's/^> \([^ ]*\) .*/\1/p' | tr '\n' ' ')" || true
     assert_equals "$b" "./sub/deep ./sub/deep/new.txt " "a new file changes its directory's time"
 
+    # A link with another target gets a new time.
+    rm "$d/two/sub/deep/new.txt"
+    ln -sfn sub/F.txt "$d/two/link"
+    content_times "$d/two" >/dev/null
+    b="$(diff <(times "$d/one") <(times "$d/two") | sed -n 's/^> \([^ ]*\) .*/\1/p' | tr '\n' ' ')" || true
+    assert_equals "$b" "./link " "a link with another target has a new time"
+
+    # The two files that force test/unit/build to run keep the clone's time.
+    mkdir -p "$d/two/.claude" "$d/two/scripts"
+    for a in .claude/settings.json scripts/install-git-hooks.sh scripts/other.sh; do
+        printf 'x\n' > "$d/two/$a"
+        touch -d '2020-02-02 02:02:02' "$d/two/$a"
+    done
+    content_times "$d/two" >/dev/null
+    b="$(date -d '2020-02-02 02:02:02' +%s)"
+    assert_equals "$(stat -c %Y "$d/two/.claude/settings.json")" "$b" ".claude/settings.json keeps the clone's time"
+    assert_equals "$(stat -c %Y "$d/two/scripts/install-git-hooks.sh")" "$b" "scripts/install-git-hooks.sh keeps the clone's time"
+    [[ "$(stat -c %Y "$d/two/scripts/other.sh")" != "$b" ]] \
+        && echo "    ✓ another script gets a content time" || _fail "another script must get a content time"
+
     # A file that cannot be read fails the step (root reads everything).
     if [[ "$(id -u)" -ne 0 ]]; then
         chmod 000 "$d/two/sub/f.txt"

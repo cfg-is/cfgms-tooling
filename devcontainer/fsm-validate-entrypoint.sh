@@ -250,6 +250,14 @@ fsv_copy_candidate() {
 # 28 bits give the seconds and 29 bits the nanoseconds (years 2001 to 2010), so
 # no time is in the future or in the last seconds (Go does not trust those).
 #
+# KEEP_TIMES: files that keep the clone's own, always new, time, so that a
+# package whose tests open one of them runs in every validator run. The
+# package test/unit/build of cfgms needs that: it runs the Makefile and gate
+# scripts in subprocesses, whose reads Go does not see, and does not declare
+# them (pkg/testutil/buildinputs). With a content time on both files that it
+# opens, a broken gate script could pass on an old result. Remove an entry
+# only after cfgms declares those inputs.
+#
 # Reads the files as data and runs nothing from them (python3 -I, and the
 # program is this text). Any error fails the run: never half-set times.
 fsv_content_times() {
@@ -258,6 +266,9 @@ import hashlib
 import os
 import stat
 import sys
+
+
+KEEP_TIMES = {b".claude/settings.json", b"scripts/install-git-hooks.sh"}
 
 
 def stamp(kind, digest_input):
@@ -283,6 +294,8 @@ for top, dirs, files in os.walk(root, topdown=True, onerror=fail):
         dirs.remove(b".git")
     for name in names:
         path = os.path.join(top, name)
+        if os.path.relpath(path, root) in KEEP_TIMES:
+            continue
         mode = os.lstat(path).st_mode
         if stat.S_ISLNK(mode):
             set_time(path, stamp(b"link\0", os.readlink(path)))
