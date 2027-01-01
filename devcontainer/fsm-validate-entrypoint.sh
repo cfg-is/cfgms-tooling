@@ -26,7 +26,8 @@
 #      launcher's environment reaches make: every name and value make sees is
 #      set here;
 #   3. as agent: copy the read-only candidate into /workspace (keeping its
-#      private .git, so `git diff --cached` and merge-base gates work);
+#      private .git, so `git diff --cached` and merge-base gates work), then
+#      set every file time from the file's content (fsv_content_times);
 #   4. run `make test-agent-complete`: the container's exit code is make's.
 #
 # Timing, so a long run can be split later (no change in what runs): each
@@ -233,6 +234,69 @@ fsv_copy_candidate() {
     cp -RP --preserve=mode,timestamps -- "${src}/." "${dest}/"
 }
 
+# fsv_content_times <dir> -- sets the mtime of every file and directory in
+# <dir>, its .git aside, from content instead of from the checkout moment.
+#
+# Why: Go reuses a test result only when the size, mode and mtime of every
+# file the test opened in the module are unchanged. A fresh clone gives every
+# file a new mtime, so a package whose tests open any repository file ran
+# again in every run.
+#
+# A time here is a hash, so it is equal only for equal content:
+#   file       SHA-256 of its bytes
+#   symlink    SHA-256 of its target (the link itself, never followed)
+#   directory  SHA-256 of its sorted entry names: as with a real mtime, adding,
+#              removing or renaming an entry changes it, an edit inside does not
+# 28 bits give the seconds and 29 bits the nanoseconds (years 2001 to 2010), so
+# no time is in the future or in the last seconds (Go does not trust those).
+#
+# Reads the files as data and runs nothing from them (python3 -I, and the
+# program is this text). Any error fails the run: never half-set times.
+fsv_content_times() {
+    python3 -I - "$1" <<'PY'
+import hashlib
+import os
+import stat
+import sys
+
+
+def stamp(kind, digest_input):
+    d = hashlib.sha256(kind + digest_input).digest()
+    sec = 1_000_000_000 + (int.from_bytes(d[:4], "big") >> 4)
+    nsec = int.from_bytes(d[4:8], "big") >> 3
+    return sec * 1_000_000_000 + nsec
+
+
+def set_time(path, ns):
+    os.utime(path, ns=(ns, ns), follow_symlinks=False)
+
+
+def fail(err):
+    raise err
+
+
+root = os.fsencode(sys.argv[1])
+count = 0
+for top, dirs, files in os.walk(root, topdown=True, onerror=fail):
+    names = sorted(dirs + files)
+    if top == root and b".git" in dirs:
+        dirs.remove(b".git")
+    for name in names:
+        path = os.path.join(top, name)
+        mode = os.lstat(path).st_mode
+        if stat.S_ISLNK(mode):
+            set_time(path, stamp(b"link\0", os.readlink(path)))
+        elif stat.S_ISREG(mode):
+            with open(path, "rb") as f:
+                set_time(path, stamp(b"file\0", hashlib.file_digest(f, "sha256").digest()))
+        else:
+            continue
+        count += 1
+    set_time(top, stamp(b"dir\0", b"\0".join(names)))
+print(f"fsm-validate: file times set from content ({count} files)")
+PY
+}
+
 # fsv_utc <epoch> -- the time as 2026-01-02T03:04:05Z (a bash builtin, no fork).
 fsv_utc() {
     local ts
@@ -323,6 +387,12 @@ fi
 fsv_t0="$EPOCHSECONDS"
 fsv_copy_candidate "$FSV_CANDIDATE" "$FSV_WORKSPACE"
 fsv_phase copy "$fsv_t0"
+fsv_t0="$EPOCHSECONDS"
+fsv_content_times "$FSV_WORKSPACE"
+# The index still holds the old times: refresh it once here, or every later
+# `git status` reads every file again. A failure costs only that time.
+git -C "$FSV_WORKSPACE" update-index -q --refresh >/dev/null 2>&1 || true
+fsv_phase file-times "$fsv_t0"
 cd "$FSV_WORKSPACE"
 
 # --- 4. The target; make's exit code is the container's -----------------------
