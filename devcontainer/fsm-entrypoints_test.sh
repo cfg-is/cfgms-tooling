@@ -565,7 +565,7 @@ test_validator_file_times_from_content() {
         ln -s /nonexistent/target "$d/$a/dangling"
         printf 'git\n' > "$d/$a/.git/index"
     done
-    find "$d/two" -exec touch -h -d '2020-02-02 02:02:02' {} +
+    find "$d/two" -exec touch -h -d @1580608922 {} +
     times() { (cd "$1" && find . -path './.git*' -prune -o -printf '%p %T@\n' | LC_ALL=C sort); }
     content_times() {
         CFGMS_FSM_ENTRYPOINT_SOURCE_ONLY=1 bash -c 'source "$1"; fsv_content_times "$2"' _ "$VALIDATE_EP" "$1" 2>&1
@@ -575,7 +575,7 @@ test_validator_file_times_from_content() {
     assert_contains "$out" "file times set from content (5 files)" "every file and link counted, .git left out"
     content_times "$d/two" >/dev/null
     assert_equals "$(times "$d/two")" "$(times "$d/one")" "equal content gives equal times"
-    assert_equals "$(stat -c %Y "$d/two/.git/index")" "$(date -d '2020-02-02 02:02:02' +%s)" ".git keeps its times"
+    assert_equals "$(stat -c %Y "$d/two/.git/index")" "1580608922" ".git keeps its times"
     a="$(times "$d/one")"
     assert_equals "$(cut -d' ' -f2- <<< "$a" | grep -cE '(^| )(1[01][0-9]{8}|12[0-6][0-9]{7})\.')" "$(wc -l <<< "$a")" "every time is in the past range"
 
@@ -605,10 +605,10 @@ test_validator_file_times_from_content() {
     mkdir -p "$d/two/.claude" "$d/two/scripts"
     for a in .claude/settings.json scripts/install-git-hooks.sh scripts/other.sh; do
         printf 'x\n' > "$d/two/$a"
-        touch -d '2020-02-02 02:02:02' "$d/two/$a"
+        touch -d @1580608922 "$d/two/$a"
     done
     content_times "$d/two" >/dev/null
-    b="$(date -d '2020-02-02 02:02:02' +%s)"
+    b="1580608922"
     assert_equals "$(stat -c %Y "$d/two/.claude/settings.json")" "$b" ".claude/settings.json keeps the clone's time"
     assert_equals "$(stat -c %Y "$d/two/scripts/install-git-hooks.sh")" "$b" "scripts/install-git-hooks.sh keeps the clone's time"
     [[ "$(stat -c %Y "$d/two/scripts/other.sh")" != "$b" ]] \
