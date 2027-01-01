@@ -313,7 +313,7 @@ from the candidate tree. Verdict = `docker wait` exit status; evidence =
 `docker logs` (tail stored in the run dir). A non-zero status is
 `infra_error`, not `fail`, when the log shows that every failure is a process
 killed in the container (`signal: killed`, a `Killed` job line, a shard with
-exit 137 or no status: the 4 GiB OOM killer) or a Go test timeout
+exit 137 or no status: the 6 GiB OOM killer) or a Go test timeout
 (`panic: test timed out`), and no `--- FAIL` or data race line
 (`validator.killed_without_failure`). A real hang in the candidate is then
 found in the merge queue.
