@@ -1,0 +1,14 @@
+{
+ "base": {
+  "ref": "develop"
+ },
+ "draft": false,
+ "head": {
+  "ref": "feature/epic-6537-slice-2",
+  "sha": "e7dbd7583810e277e01462d35c9f3084ace119d7"
+ },
+ "number": 6844,
+ "state": "closed",
+ "title": "security: request validation takes a per-path JSON string cap for the script publish paths (Issue #6537)",
+ "updated_at": "2026-12-08T11:33:42Z"
+}

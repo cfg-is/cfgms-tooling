@@ -1,0 +1,1253 @@
+{
+ "check_runs": [
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:20Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492515500",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492515500,
+   "name": "unit-tests-controller-core",
+   "started_at": "2026-12-08T12:56:19Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:05:40Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492513400",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492513400,
+   "name": "unit-tests-scripts",
+   "started_at": "2026-12-08T12:56:20Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:12Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492509945",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492509945,
+   "name": "integration-tests",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:17Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492509592",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492509592,
+   "name": "changes",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:57:52Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492502760",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492502760,
+   "name": "architecture-check",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:32Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492499238",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492499238,
+   "name": "complexity-gate",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:05Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492484403",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492484403,
+   "name": "integration-tests (run)",
+   "started_at": "2026-12-08T13:29:28Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:05:36Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492430440",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492430440,
+   "name": "unit-tests-heavy-providers",
+   "started_at": "2026-12-08T12:56:20Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:31Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492429761",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492429761,
+   "name": "unit-tests-api",
+   "started_at": "2026-12-08T12:56:20Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:33Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492428949",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492428949,
+   "name": "duplication-gate",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": null,
+   "conclusion": null,
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147492426821",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147492426821,
+   "name": "unit-tests-rest",
+   "started_at": "2026-12-08T13:29:26Z",
+   "status": "in_progress"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:07:24Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147478476734",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147478476734,
+   "name": "Build Gate",
+   "started_at": "2026-12-08T13:07:17Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:38Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147478097445",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147478097445,
+   "name": "github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-tests' || 'release-gate-tests (not a release pull request)'",
+   "started_at": "2026-12-08T13:06:38Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:43Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147478094353",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147478094353,
+   "name": "test-summary",
+   "started_at": "2026-12-08T13:06:40Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:38Z",
+   "conclusion": "failure",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147478024740",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147478024740,
+   "name": "unit-tests",
+   "started_at": "2026-12-08T13:06:34Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:04:45Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745796/job/147476868152",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147476868152,
+   "name": "CodeQL",
+   "started_at": "2026-12-08T13:04:42Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:28Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147475538802",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147475538802,
+   "name": "production-gate",
+   "started_at": "2026-12-08T13:02:28Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:33Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147475535515",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147475535515,
+   "name": "security-summary",
+   "started_at": "2026-12-08T13:02:30Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:28Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147475398179",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147475398179,
+   "name": "security-validation",
+   "started_at": "2026-12-08T13:02:17Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-advanced-security"
+   },
+   "completed_at": "2026-12-08T12:57:46Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/runs/147472652163",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472652163,
+   "name": "CodeQL",
+   "started_at": "2026-12-08T12:57:41Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:07:15Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012383",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012383,
+   "name": "Windows Unit Tests (controller/api)",
+   "started_at": "2026-12-08T12:56:41Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:07Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012330",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012330,
+   "name": "macOS Unit Tests (steward, cmd without cmd/steward)",
+   "started_at": "2026-12-08T13:01:36Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:04:44Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012273",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012273,
+   "name": "macOS Unit Tests (cmd/steward, shard 2/4)",
+   "started_at": "2026-12-08T13:02:17Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:05:19Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012235",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012235,
+   "name": "macOS Unit Tests (rest, shard 2/2)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:23Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012113",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012113,
+   "name": "macOS Unit Tests (cmd/steward, shard 1/4)",
+   "started_at": "2026-12-08T12:56:40Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:07:00Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012110",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012110,
+   "name": "macOS Unit Tests (rest, shard 1/2)",
+   "started_at": "2026-12-08T13:00:47Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:08Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012038",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012038,
+   "name": "Windows Unit Tests (cmd/steward 4/4)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:01:33Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012033",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012033,
+   "name": "macOS Live Homebrew (root runs brew as prefix owner)",
+   "started_at": "2026-12-08T13:00:26Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:29Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012026",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012026,
+   "name": "macOS Unit Tests (cmd/steward, shard 3/4)",
+   "started_at": "2026-12-08T12:56:42Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:58:36Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012019",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012019,
+   "name": "macOS Test Compile (Linux)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:03:13Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472012002",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472012002,
+   "name": "Windows Unit Tests (rest + modules)",
+   "started_at": "2026-12-08T12:56:43Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:16Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011990",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011990,
+   "name": "macOS Unit Tests (cmd/steward, shard 4/4)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:18Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011973",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011973,
+   "name": "Windows Unit Tests (cmd/steward 3/4)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:59:16Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011960",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011960,
+   "name": "E2E Scenarios (no Docker)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:59:36Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011894",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011894,
+   "name": "Windows Unit Tests (cmd)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:08Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011866",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011866,
+   "name": "Windows Unit Tests (cmd/steward 2/4)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:44Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011771",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011771,
+   "name": "macOS Unit Tests (cert, controlplane, sqlite)",
+   "started_at": "2026-12-08T12:56:42Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:36Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011749",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011749,
+   "name": "Windows Unit Tests (cmd/steward 1/4)",
+   "started_at": "2026-12-08T12:56:38Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:07:06Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011748",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011748,
+   "name": "Windows Unit Tests (controller, cert, controlplane, sqlite)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:49Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147472011572",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147472011572,
+   "name": "Windows Unit Tests (steward)",
+   "started_at": "2026-12-08T12:56:39Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:22Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471868800",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471868800,
+   "name": "github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-security' || 'release-gate-security (not a release pull request)'",
+   "started_at": "2026-12-08T12:56:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:22Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471867791",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471867791,
+   "name": "nancy-scan",
+   "started_at": "2026-12-08T12:56:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:22Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471867468",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471867468,
+   "name": "trivy-scan (scan)",
+   "started_at": "2026-12-08T12:56:22Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:29Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471865257",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471865257,
+   "name": "trivy-scan",
+   "started_at": "2026-12-08T12:56:24Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:03:51Z",
+   "conclusion": "failure",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471821488",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471821488,
+   "name": "unit-tests-rest",
+   "started_at": "2026-12-08T12:56:19Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:31Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471821485",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471821485,
+   "name": "unit-tests-api",
+   "started_at": "2026-12-08T12:56:20Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:06:20Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471821382",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471821382,
+   "name": "unit-tests-controller-core",
+   "started_at": "2026-12-08T12:56:19Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:05:40Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471821381",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471821381,
+   "name": "unit-tests-scripts",
+   "started_at": "2026-12-08T12:56:20Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:05:36Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471821328",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471821328,
+   "name": "unit-tests-heavy-providers",
+   "started_at": "2026-12-08T12:56:20Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:22Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471819987",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471819987,
+   "name": "documentation-summary",
+   "started_at": "2026-12-08T12:56:19Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:16Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745890/job/147471813686",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471813686,
+   "name": "github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-zizmor' || 'release-gate-zizmor (not a release pull request)'",
+   "started_at": "2026-12-08T12:56:17Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:16Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745890/job/147471812251",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471812251,
+   "name": "zizmor (audit)",
+   "started_at": "2026-12-08T12:56:16Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:23Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745890/job/147471810418",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471810418,
+   "name": "zizmor",
+   "started_at": "2026-12-08T12:56:18Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:16Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746140/job/147471809918",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471809918,
+   "name": "Mirror Changed Image Pins",
+   "started_at": "2026-12-08T12:56:16Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:28Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746140/job/147471807152",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471807152,
+   "name": "Agent Image Build",
+   "started_at": "2026-12-08T12:56:18Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471791611",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471791611,
+   "name": "github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'Controller Integration Tests (Linux)' || 'Controller Integration Tests (Linux) (not a docs-only pull request)'",
+   "started_at": "2026-12-08T12:56:14Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471791511",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471791511,
+   "name": "github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'security-deployment-gate' || 'security-deployment-gate (not a docs-only pull request)'",
+   "started_at": "2026-12-08T12:56:14Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471791030",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471791030,
+   "name": "github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'trivy-scan' || 'trivy-scan (not a docs-only pull request)'",
+   "started_at": "2026-12-08T12:56:14Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471790145",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471790145,
+   "name": "github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'Build Gate' || 'Build Gate (not a docs-only pull request)'",
+   "started_at": "2026-12-08T12:56:14Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471789513",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471789513,
+   "name": "github.event_name == 'pull_request' && needs.docs-only.outputs.nondocs == 'false' && 'security-validation' || 'security-validation (not a docs-only pull request)'",
+   "started_at": "2026-12-08T12:56:14Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:05Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745887/job/147471785657",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471785657,
+   "name": "changes",
+   "started_at": "2026-12-08T12:56:14Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:05Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745887/job/147471705907",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471705907,
+   "name": "github.event_name == 'pull_request' && github.base_ref == 'main' && 'release-gate-production' || 'release-gate-production (not a release pull request)'",
+   "started_at": "2026-12-08T12:56:06Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:05Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745887/job/147471705597",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471705597,
+   "name": "production-readiness-validation",
+   "started_at": "2026-12-08T12:56:06Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:05Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745887/job/147471705553",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471705553,
+   "name": "security-deployment-gate (scan)",
+   "started_at": "2026-12-08T12:56:05Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:05Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471705340",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471705340,
+   "name": "integration-tests (run)",
+   "started_at": "2026-12-08T12:56:05Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:34Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147471704833",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471704833,
+   "name": "Cross-Platform Compilation Check",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:05Z",
+   "conclusion": "skipped",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745887/job/147471704723",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471704723,
+   "name": "Controller Integration Tests (Linux) (run)",
+   "started_at": "2026-12-08T12:56:05Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:16Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745887/job/147471704353",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471704353,
+   "name": "Controller Integration Tests (Linux)",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:36Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746013/job/147471704273",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471704273,
+   "name": "changes",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:24Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746238/job/147471704059",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471704059,
+   "name": "lint-log-injection",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:32Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471703452",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471703452,
+   "name": "complexity-gate",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745887/job/147471703431",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471703431,
+   "name": "security-deployment-gate",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:12Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471703370",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471703370,
+   "name": "integration-tests",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:33Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471703369",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471703369,
+   "name": "duplication-gate",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:17Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471703363",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471703363,
+   "name": "changes",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:16Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746140/job/147471703301",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471703301,
+   "name": "Diff Mirrored Image Pins",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:02:14Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471703010",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471703010,
+   "name": "gosec-scan",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:12Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745954/job/147471702942",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702942,
+   "name": "fleet-e2e-tests",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:54Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745850/job/147471702894",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702894,
+   "name": "golangci-lint (linux)",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:59:49Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471702885",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702885,
+   "name": "staticcheck-scan",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:21Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471702858",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702858,
+   "name": "changes",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:57:52Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745893/job/147471702853",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702853,
+   "name": "architecture-check",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:57:50Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745796/job/147471702769",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702769,
+   "name": "CodeQL Analysis (javascript-typescript)",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:17Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471702755",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702755,
+   "name": "secret-scan",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:17Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471702660",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702660,
+   "name": "validate-claude-md",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064746121/job/147471702590",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702590,
+   "name": "CLA signature check",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471702491",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702491,
+   "name": "docs-only",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:10Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745954/job/147471702471",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702471,
+   "name": "steward-compat-e2e",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:00:21Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745850/job/147471702415",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702415,
+   "name": "golangci-lint (windows)",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:57:38Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745781/job/147471702378",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702378,
+   "name": "source-security-contract",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T13:04:39Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745796/job/147471702210",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702210,
+   "name": "CodeQL Analysis (go)",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:14Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745865/job/147471702181",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702181,
+   "name": "validate-roadmap",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:15Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745812/job/147471702166",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702166,
+   "name": "No pipeline/agent label references in executable code",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:09Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745961/job/147471702163",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471702163,
+   "name": "CodeQL",
+   "started_at": "2026-12-08T12:56:07Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:23Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745836/job/147471701947",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471701947,
+   "name": "frontend-checks",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  },
+  {
+   "app": {
+    "slug": "github-actions"
+   },
+   "completed_at": "2026-12-08T12:56:16Z",
+   "conclusion": "success",
+   "details_url": "https://github.com/cfg-is/cfgms/actions/runs/48064745890/job/147471701082",
+   "head_sha": "dd069584ece4000e6ac2360e9b9c3d0074e31c3c",
+   "id": 147471701082,
+   "name": "changes",
+   "started_at": "2026-12-08T12:56:08Z",
+   "status": "completed"
+  }
+ ],
+ "total_count": 96
+}

@@ -1,0 +1,83 @@
+﻿2026-12-07T13:48:52.4983248Z Current runner version: '2.338.2'
+2026-12-07T13:48:52.5009517Z ##[group]Runner Image Provisioner
+2026-12-07T13:48:52.5010496Z Hosted Compute Agent
+2026-12-07T13:48:52.5011074Z Version: 20261111.635
+2026-12-07T13:48:52.5011776Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-07T13:48:52.5012498Z Build Date: 2026-11-11T01:49:01Z
+2026-12-07T13:48:52.5013220Z Worker ID: {6db6859c-098a-4566-bac7-945e6bafe29c}
+2026-12-07T13:48:52.5013971Z Region: westus2
+2026-12-07T13:48:52.5014510Z Cloud: Azure
+2026-12-07T13:48:52.5015084Z ##[endgroup]
+2026-12-07T13:48:52.5016565Z ##[group]Operating System
+2026-12-07T13:48:52.5017174Z Ubuntu
+2026-12-07T13:48:52.5018135Z 26.04.1
+2026-12-07T13:48:52.5018638Z LTS
+2026-12-07T13:48:52.5019205Z ##[endgroup]
+2026-12-07T13:48:52.7285810Z [36;1mecho "architecture:     success"[0m
+2026-12-07T13:48:52.7286886Z [36;1mecho "complexity:       success"[0m
+2026-12-07T13:48:52.7288078Z [36;1mecho "duplication:      success"[0m
+2026-12-07T13:48:52.7289209Z [36;1mecho "controller-core:  success"[0m
+2026-12-07T13:48:52.7290276Z [36;1mecho "heavy-providers:  success"[0m
+2026-12-07T13:48:52.7291322Z [36;1mecho "rest:             success"[0m
+2026-12-07T13:48:52.7292355Z [36;1mecho "api-sharded:      failure"[0m
+2026-12-07T13:48:52.7293440Z [36;1mecho "scripts:          success"[0m
+2026-12-07T13:48:52.7294509Z [36;1m[0m
+2026-12-07T13:48:52.7295504Z [36;1m# Issue #4303: `changes` only runs on pull_request, so on a[0m
+2026-12-07T13:48:52.7297002Z [36;1m# push-to-main or workflow_dispatch run (where it never executes)[0m
+2026-12-07T13:48:52.7298914Z [36;1m# `no_python_ok` is empty and would otherwise read as `!= 'true'`[0m
+2026-12-07T13:48:52.7300599Z [36;1m# below — nested inside the pull_request check so those runs are[0m
+2026-12-07T13:48:52.7301987Z [36;1m# unaffected.[0m
+2026-12-07T13:48:52.7303127Z [36;1mif [ "pull_request" = "pull_request" ] && [ "true" != "true" ]; then[0m
+2026-12-07T13:48:52.7304927Z [36;1m  echo "❌ core product (cmd/, pkg/, features/, api/, web/, test/) contains a tracked .py file"[0m
+2026-12-07T13:48:52.7306445Z [36;1m  exit 1[0m
+2026-12-07T13:48:52.7307226Z [36;1mfi[0m
+2026-12-07T13:48:52.7308254Z [36;1m[0m
+2026-12-07T13:48:52.7309378Z [36;1m# Issue #5603: checked before the docs-only exit so it never skips.[0m
+2026-12-07T13:48:52.7311142Z [36;1mif [ "pull_request" = "pull_request" ] && [ "success" != "success" ]; then[0m
+2026-12-07T13:48:52.7312688Z [36;1m  echo "❌ make check-architecture did not succeed"[0m
+2026-12-07T13:48:52.7313889Z [36;1m  exit 1[0m
+2026-12-07T13:48:52.7314766Z [36;1mfi[0m
+2026-12-07T13:48:52.7315536Z [36;1m[0m
+2026-12-07T13:48:52.7316752Z [36;1m# Issue #5681: same placement, so a docs-only PR cannot skip the gate.[0m
+2026-12-07T13:48:52.7318696Z [36;1mif [ "pull_request" = "pull_request" ] && [ "success" != "success" ]; then[0m
+2026-12-07T13:48:52.7320202Z [36;1m  echo "❌ make complexity-check did not succeed"[0m
+2026-12-07T13:48:52.7321829Z [36;1m  exit 1[0m
+2026-12-07T13:48:52.7322617Z [36;1mfi[0m
+2026-12-07T13:48:52.7323502Z [36;1m[0m
+2026-12-07T13:48:52.7324709Z [36;1m# Issue #5792: same placement, so a docs-only PR cannot skip the gate.[0m
+2026-12-07T13:48:52.7326447Z [36;1mif [ "pull_request" = "pull_request" ] && [ "success" != "success" ]; then[0m
+2026-12-07T13:48:52.7328289Z [36;1m  echo "❌ make duplication-check did not succeed"[0m
+2026-12-07T13:48:52.7329493Z [36;1m  exit 1[0m
+2026-12-07T13:48:52.7330366Z [36;1mfi[0m
+2026-12-07T13:48:52.7331112Z [36;1m[0m
+2026-12-07T13:48:52.7332247Z [36;1mif [ "pull_request" = "pull_request" ] && [ "true" = "false" ]; then[0m
+2026-12-07T13:48:52.7334056Z [36;1m  echo "✅ docs-only PR — no code changes, legs intentionally skipped"[0m
+2026-12-07T13:48:52.7335469Z [36;1m  exit 0[0m
+2026-12-07T13:48:52.7336239Z [36;1mfi[0m
+2026-12-07T13:48:52.7337004Z [36;1m[0m
+2026-12-07T13:48:52.7338097Z [36;1mif [ "success" != "success" ] || \[0m
+2026-12-07T13:48:52.7339262Z [36;1m   [ "success" != "success" ] || \[0m
+2026-12-07T13:48:52.7340383Z [36;1m   [ "success" != "success" ] || \[0m
+2026-12-07T13:48:52.7341472Z [36;1m   [ "failure" != "success" ] || \[0m
+2026-12-07T13:48:52.7342426Z [36;1m   [ "success" != "success" ]; then[0m
+2026-12-07T13:48:52.7343152Z [36;1m  echo "❌ one or more unit-tests groups did not succeed"[0m
+2026-12-07T13:48:52.7343828Z [36;1m  exit 1[0m
+2026-12-07T13:48:52.7344272Z [36;1mfi[0m
+2026-12-07T13:48:52.7344836Z [36;1mecho "✅ all unit-tests groups succeeded"[0m
+2026-12-07T13:48:52.7753162Z shell: /usr/bin/bash -e {0}
+2026-12-07T13:48:52.7754369Z env:
+2026-12-07T13:48:52.7754851Z   GO_VERSION: 1.27.4
+2026-12-07T13:48:52.7755334Z ##[endgroup]
+2026-12-07T13:48:52.7941037Z changes.code:     true
+2026-12-07T13:48:52.7942024Z changes.no_python_ok: true
+2026-12-07T13:48:52.7942956Z architecture:     success
+2026-12-07T13:48:52.7943885Z complexity:       success
+2026-12-07T13:48:52.7944783Z duplication:      success
+2026-12-07T13:48:52.7945693Z controller-core:  success
+2026-12-07T13:48:52.7946591Z heavy-providers:  success
+2026-12-07T13:48:52.7947424Z rest:             success
+2026-12-07T13:48:52.7948572Z api-sharded:      failure
+2026-12-07T13:48:52.7949445Z scripts:          success
+2026-12-07T13:48:52.8042045Z ❌ one or more unit-tests groups did not succeed
+2026-12-07T13:48:52.8061661Z ##[error]Process completed with exit code 1.
+2026-12-07T13:48:52.8235105Z Cleaning up orphan processes

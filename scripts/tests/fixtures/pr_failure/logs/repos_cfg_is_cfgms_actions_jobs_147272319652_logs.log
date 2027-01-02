@@ -1,0 +1,206 @@
+﻿2026-12-08T07:02:33.8221870Z Current runner version: '2.338.2'
+2026-12-08T07:02:33.8243720Z ##[group]Runner Image Provisioner
+2026-12-08T07:02:33.8244500Z Hosted Compute Agent
+2026-12-08T07:02:33.8245020Z Version: 20261111.635
+2026-12-08T07:02:33.8245550Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-08T07:02:33.8246240Z Build Date: 2026-11-11T01:49:01Z
+2026-12-08T07:02:33.8246850Z Worker ID: {21550452-bc97-4456-bcc6-c6402b1b1d30}
+2026-12-08T07:02:33.8247580Z Region: westus
+2026-12-08T07:02:33.8248170Z Cloud: MacCloud
+2026-12-08T07:02:33.8249200Z ##[endgroup]
+2026-12-08T07:02:33.8251000Z ##[group]Operating System
+2026-12-08T07:02:33.8251540Z macOS
+2026-12-08T07:02:33.8252080Z 26.7.2
+2026-12-08T07:02:33.8252480Z 25G332
+2026-12-08T07:02:33.8252910Z ##[endgroup]
+2026-12-08T07:02:45.2395920Z shell: /bin/bash -e {0}
+2026-12-08T07:02:45.2396720Z env:
+2026-12-08T07:02:45.2397280Z   GO_VERSION: 1.27.4
+2026-12-08T07:02:45.2397770Z   GOTOOLCHAIN: local
+2026-12-08T07:02:45.2398330Z ##[endgroup]
+2026-12-08T07:03:02.6515130Z ##[group]Run make test-go-group-macos-cmd-steward-3
+2026-12-08T07:03:02.6515610Z [36;1mmake test-go-group-macos-cmd-steward-3[0m
+2026-12-08T07:03:02.6571120Z shell: /bin/bash --noprofile --norc -e -o pipefail {0}
+2026-12-08T07:03:02.6571550Z env:
+2026-12-08T07:03:02.6571810Z   GO_VERSION: 1.27.4
+2026-12-08T07:03:02.6572150Z   GOTOOLCHAIN: local
+2026-12-08T07:03:02.6572490Z   CFGMS_TEST_INTEGRATION: 0
+2026-12-08T07:03:02.6572750Z ##[endgroup]
+2026-12-08T07:03:07.8838940Z   Testing macos-cmd-steward-3 group (cmd/steward, every other test, -race)...
+2026-12-08T07:03:37.3994720Z # github.com/shoenig/go-m1cpu
+2026-12-08T07:03:37.4051110Z ##[error]../../../go/pkg/mod/github.com/shoenig/go-m1cpu@v0.1.6/cpu.go:75:17: warning: variable length array folded to constant array as an extension [-Wgnu-folding-constant]
+2026-12-08T07:03:37.4189480Z ##[error]../../../go/pkg/mod/github.com/shoenig/go-m1cpu@v0.1.6/cpu.go:77:16: warning: variable length array folded to constant array as an extension [-Wgnu-folding-constant]
+2026-12-08T07:04:51.3732880Z === RUN   TestBakedRootFingerprints_Parsing
+2026-12-08T07:04:51.3734580Z === RUN   TestBakedRootFingerprints_Parsing/colons
+2026-12-08T07:04:51.3735200Z === RUN   TestBakedRootFingerprints_Parsing/too_many
+2026-12-08T07:04:51.3735700Z === RUN   TestBakedRootFingerprints_Parsing/empty_ent
+2026-12-08T07:04:51.3736270Z === RUN   TestBakedRootFingerprints_Parsing/space
+2026-12-08T07:04:51.3736880Z === RUN   TestBakedRootFingerprints_Parsing/short
+2026-12-08T07:04:51.3737440Z === RUN   TestBakedRootFingerprints_Parsing/long
+2026-12-08T07:04:51.3737900Z === RUN   TestBakedRootFingerprints_Parsing/non-hex
+2026-12-08T07:04:51.3738540Z === RUN   TestBakedRootFingerprints_Parsing/uppercase
+2026-12-08T07:04:51.3739310Z --- PASS: TestBakedRootFingerprints_Parsing (0.00s)
+2026-12-08T07:04:51.3742870Z     --- PASS: TestBakedRootFingerprints_Parsing/colons (0.00s)
+2026-12-08T07:04:51.3744090Z     --- PASS: TestBakedRootFingerprints_Parsing/too_many (0.00s)
+2026-12-08T07:04:51.3745580Z     --- PASS: TestBakedRootFingerprints_Parsing/empty_ent (0.00s)
+2026-12-08T07:04:51.3746850Z     --- PASS: TestBakedRootFingerprints_Parsing/space (0.00s)
+2026-12-08T07:04:51.3749030Z     --- PASS: TestBakedRootFingerprints_Parsing/short (0.00s)
+2026-12-08T07:04:51.3752890Z     --- PASS: TestBakedRootFingerprints_Parsing/long (0.00s)
+2026-12-08T07:04:51.3753690Z     --- PASS: TestBakedRootFingerprints_Parsing/non-hex (0.00s)
+2026-12-08T07:04:51.3755090Z     --- PASS: TestBakedRootFingerprints_Parsing/uppercase (0.00s)
+2026-12-08T07:04:51.3756300Z === RUN   TestMatchesBakedRoot
+2026-12-08T07:04:51.3836030Z --- PASS: TestMatchesBakedRoot (0.01s)
+2026-12-08T07:04:51.3838780Z === RUN   TestBakedRootSourceReadsNothingExternal
+2026-12-08T07:04:51.3870250Z --- PASS: TestBakedRootSourceReadsNothingExternal (0.00s)
+2026-12-08T07:04:51.3871080Z === RUN   TestStatusPrintsBakedRootFingerprints
+2026-12-08T07:08:27.4037280Z --- PASS: TestStatusPrintsBakedRootFingerprints (216.00s)
+2026-12-08T07:08:27.4044780Z === RUN   TestDecideBrokenTrust
+2026-12-08T07:08:27.4045320Z === RUN   TestDecideBrokenTrust/data_dir
+2026-12-08T07:08:27.4047400Z === RUN   TestDecideBrokenTrust/no_cause
+2026-12-08T07:08:27.4048260Z === RUN   TestDecideBrokenTrust/no_token
+2026-12-08T07:08:27.4050450Z === RUN   TestDecideBrokenTrust/no_key_store
+2026-12-08T07:08:27.4051180Z === RUN   TestDecideBrokenTrust/tofu
+2026-12-08T07:08:27.4052610Z === RUN   TestDecideBrokenTrust/no_source
+2026-12-08T07:08:27.4053960Z --- PASS: TestDecideBrokenTrust (0.00s)
+2026-12-08T07:08:27.4056140Z     --- PASS: TestDecideBrokenTrust/data_dir (0.00s)
+2026-12-08T07:08:27.4062370Z     --- PASS: TestDecideBrokenTrust/no_cause (0.00s)
+2026-12-08T07:08:27.4064240Z     --- PASS: TestDecideBrokenTrust/no_token (0.00s)
+2026-12-08T07:08:27.4079440Z     --- PASS: TestDecideBrokenTrust/no_key_store (0.00s)
+2026-12-08T07:08:27.4082620Z     --- PASS: TestDecideBrokenTrust/tofu (0.00s)
+2026-12-08T07:08:27.4084710Z     --- PASS: TestDecideBrokenTrust/no_source (0.00s)
+2026-12-08T07:08:27.4174000Z === RUN   TestRecoverOldStewardID_Sources
+2026-12-08T07:08:27.4562310Z --- PASS: TestRecoverOldStewardID_Sources (0.05s)
+2026-12-08T07:08:27.4576150Z === RUN   TestBrokenTrust_BoundaryWithNoTokenLoop
+2026-12-08T07:08:27.4683560Z --- PASS: TestBrokenTrust_BoundaryWithNoTokenLoop (0.01s)
+2026-12-08T07:08:27.4688920Z === RUN   TestBrokenTrust_BadPermissionTokenFile_StaysInNoTokenLoop
+2026-12-08T07:08:27.4701540Z --- PASS: TestBrokenTrust_BadPermissionTokenFile_StaysInNoTokenLoop (0.00s)
+2026-12-08T07:08:27.4706340Z === RUN   TestBrokenTrust_MarkerPersistedBeforeKeyRegeneration
+2026-12-08T07:08:27.9146590Z --- PASS: TestBrokenTrust_MarkerPersistedBeforeKeyRegeneration (0.44s)
+2026-12-08T07:08:27.9150120Z === RUN   TestBuildRegistrationRequest_CloneReasonOnlyWhenSet
+2026-12-08T07:08:27.9184680Z --- PASS: TestBuildRegistrationRequest_CloneReasonOnlyWhenSet (0.00s)
+2026-12-08T07:08:27.9187410Z === RUN   TestRekeyFromAlarm_Guards
+2026-12-08T07:08:28.3843470Z 2026/12/08 07:08:28 failed to sufficiently increase receive buffer size (was: 768 kiB, wanted: 7168 kiB, got: 6144 kiB). See https://github.com/quic-go/quic-go/wiki/UDP-Buffer-Sizes for details.
+2026-12-08T07:08:28.9316490Z === RUN   TestRekeyFromAlarm_Guards/data_directory_tamper_owns_its_case
+2026-12-08T07:08:28.9328890Z === RUN   TestRekeyFromAlarm_Guards/data_directory_tamper_alongside_the_CA
+2026-12-08T07:08:28.9342390Z === RUN   TestRekeyFromAlarm_Guards/bad-permission_token_file
+2026-12-08T07:08:29.0565540Z === RUN   TestRekeyFromAlarm_Guards/no_token_file
+2026-12-08T07:08:29.0739430Z === RUN   TestRekeyFromAlarm_Guards/only_a_network-fetched_CA
+2026-12-08T07:08:29.0899490Z --- PASS: TestRekeyFromAlarm_Guards (1.17s)
+2026-12-08T07:08:29.0900650Z     --- PASS: TestRekeyFromAlarm_Guards/data_directory_tamper_owns_its_case (0.00s)
+2026-12-08T07:08:29.0908130Z     --- PASS: TestRekeyFromAlarm_Guards/data_directory_tamper_alongside_the_CA (0.00s)
+2026-12-08T07:08:29.0908810Z     --- PASS: TestRekeyFromAlarm_Guards/bad-permission_token_file (0.12s)
+2026-12-08T07:08:29.0912790Z     --- PASS: TestRekeyFromAlarm_Guards/no_token_file (0.02s)
+2026-12-08T07:10:31.8805160Z --- PASS: TestLinkTimeoutReport_HasStacksAndLinkState (0.65s)
+2026-12-08T07:10:31.8905730Z === RUN   TestLinkTimeoutReport_NoAdmissions
+2026-12-08T07:10:33.4366210Z --- PASS: TestLinkTimeoutReport_NoAdmissions (1.55s)
+2026-12-08T07:10:33.4471930Z === RUN   TestRegisterAndConnect_UnreachableControlPlane_KeepsStoredIdentity
+2026-12-08T07:10:37.6881800Z [ERROR] Provider logging failed: logging manager not initialized - Fallback: [INFO] Background DNA collection completed
+2026-12-08T07:10:39.3704370Z [ERROR] Provider logging failed: logging manager not initialized - Fallback: [INFO] Background DNA collection completed
+2026-12-08T07:10:41.1638540Z [ERROR] Provider logging failed: logging manager not initialized - Fallback: [INFO] Background DNA collection completed
+2026-12-08T07:10:42.6516410Z --- PASS: TestRegisterAndConnect_UnreachableControlPlane_KeepsStoredIdentity (9.21s)
+2026-12-08T07:10:42.6614820Z === RUN   TestStoredIdentityReconnect_DialsAdvertisedAddress
+2026-12-08T07:10:44.8463990Z [ERROR] Provider logging failed: logging manager not initialized - Fallback: [ERROR] Failed to retrieve configuration
+2026-12-08T07:10:45.8273900Z --- PASS: TestStoredIdentityReconnect_DialsAdvertisedAddress (3.18s)
+2026-12-08T07:10:45.8390920Z === RUN   TestStoredIdentityReconnect_FallsBackToPreviousAddress
+2026-12-08T07:10:45.8475140Z === RUN   TestStoredIdentityReconnect_FallsBackToPreviousAddress/previous_address_reachable
+2026-12-08T07:10:49.6717990Z [ERROR] Provider logging failed: logging manager not initialized - Fallback: [ERROR] Failed to retrieve configuration
+2026-12-08T07:10:50.6918790Z === RUN   TestStoredIdentityReconnect_FallsBackToPreviousAddress/both_addresses_unreachable
+2026-12-08T07:10:51.3931050Z panic: test timed out after 6m0s
+2026-12-08T07:10:51.3940280Z 	running tests:
+2026-12-08T07:10:51.3941280Z 		TestStoredIdentityReconnect_FallsBackToPreviousAddress (6s)
+2026-12-08T07:10:51.3944700Z 		TestStoredIdentityReconnect_FallsBackToPreviousAddress/both_addresses_unreachable (1s)
+2026-12-08T07:10:51.3946430Z 
+2026-12-08T07:10:51.3947820Z goroutine 14324 [running]:
+2026-12-08T07:10:51.3951940Z testing.(*M).startAlarm.func1()
+2026-12-08T07:10:51.3967550Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/testing/testing.go:2961 +0x490
+2026-12-08T07:10:51.3998140Z created by time.goFunc
+2026-12-08T07:10:51.4016850Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/time/sleep.go:182 +0x44
+2026-12-08T07:10:51.4017610Z 
+2026-12-08T07:10:51.4017880Z goroutine 1 [chan receive]:
+2026-12-08T07:10:51.4018250Z testing.(*T).Run(0xc0001f6908, {0x106ace3cc, 0x36}, 0x10888f710)
+2026-12-08T07:10:51.4019440Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/testing/testing.go:2268 +0x7dc
+2026-12-08T07:10:51.4020240Z testing.runTests.func1(0xc0001f6908)
+2026-12-08T07:10:51.4021450Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/testing/testing.go:2744 +0x78
+2026-12-08T07:10:51.4023130Z testing.tRunner(0xc0001f6908, 0xc0006ff988)
+2026-12-08T07:10:51.4024350Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/testing/testing.go:2195 +0x168
+2026-12-08T07:10:51.4035210Z testing.runTests({0x106a411b7, 0x16}, {0x106a78f25, 0x22}, 0xc00040c378, {0x10896d1f0, 0x134, 0x134}, {0xc0006ffa68?, 0x104424af0?, ...})
+2026-12-08T07:10:51.4036100Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/testing/testing.go:2742 +0x7a4
+2026-12-08T07:10:51.4037480Z testing.(*M).Run(0xc00051cfa0)
+2026-12-08T07:10:51.4038500Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/testing/testing.go:2602 +0xb3c
+2026-12-08T07:10:51.4039840Z github.com/cfgis/cfgms/cmd/steward.TestMain(0xc00051cfa0)
+2026-12-08T07:10:51.4040560Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main_test.go:1851 +0x158
+2026-12-08T07:10:51.4041290Z main.main()
+2026-12-08T07:10:51.4042060Z 	_testmain.go:662 +0x108
+2026-12-08T07:10:51.4042200Z 
+2026-12-08T07:10:51.4042460Z goroutine 426 [chan receive, 2 minutes]:
+2026-12-08T07:10:51.4043240Z github.com/cfgis/cfgms/cmd/steward.runRootCommand.func1()
+2026-12-08T07:10:51.4044190Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:608 +0x38
+2026-12-08T07:10:51.4045260Z created by github.com/cfgis/cfgms/cmd/steward.runRootCommand in goroutine 425
+2026-12-08T07:10:51.4045870Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:607 +0x1f0
+2026-12-08T07:10:51.4046230Z 
+2026-12-08T07:10:51.4046490Z goroutine 466 [syscall, 2 minutes]:
+2026-12-08T07:10:51.4046860Z os/signal.signal_recv()
+2026-12-08T07:10:51.4048770Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/runtime/sigqueue.go:149 +0x104
+2026-12-08T07:10:51.4049530Z os/signal.loop()
+2026-12-08T07:10:51.4051370Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/os/signal/signal_unix.go:23 +0x24
+2026-12-08T07:10:51.4052360Z created by os/signal.Notify.func2.1 in goroutine 451
+2026-12-08T07:10:51.4053990Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/os/signal/signal.go:164 +0x50
+2026-12-08T07:10:51.4055070Z 
+2026-12-08T07:10:51.4057300Z goroutine 423 [chan receive, 2 minutes]:
+2026-12-08T07:10:51.4058000Z github.com/cfgis/cfgms/cmd/steward.runRootCommand.func1()
+2026-12-08T07:10:51.4059010Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:608 +0x38
+2026-12-08T07:10:51.4061340Z created by github.com/cfgis/cfgms/cmd/steward.runRootCommand in goroutine 451
+2026-12-08T07:10:51.4063250Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:607 +0x1f0
+2026-12-08T07:10:51.4063580Z 
+2026-12-08T07:10:51.4064010Z goroutine 8892 [chan receive]:
+2026-12-08T07:10:51.4064480Z github.com/cfgis/cfgms/cmd/steward.runRootCommand.func1()
+2026-12-08T07:10:51.4068550Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:608 +0x38
+2026-12-08T07:10:51.4070030Z created by github.com/cfgis/cfgms/cmd/steward.runRootCommand in goroutine 8891
+2026-12-08T07:10:51.4071400Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:607 +0x1f0
+2026-12-08T07:10:51.4072100Z 
+2026-12-08T07:10:51.4072260Z goroutine 427 [chan receive, 2 minutes]:
+2026-12-08T07:10:51.4072700Z github.com/cfgis/cfgms/cmd/steward.runRootCommand.func1()
+2026-12-08T07:10:51.4073310Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:608 +0x38
+2026-12-08T07:10:51.4074750Z created by github.com/cfgis/cfgms/cmd/steward.runRootCommand in goroutine 425
+2026-12-08T07:10:51.4076080Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:607 +0x1f0
+2026-12-08T07:10:51.4076300Z 
+2026-12-08T07:10:51.4076620Z goroutine 14340 [select]:
+2026-12-08T07:10:51.4077200Z os/exec.(*Cmd).watchCtx(0xc000383ba0, 0xc0001152d0)
+2026-12-08T07:10:51.4386660Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/runtime/sema.go:114 +0x38
+2026-12-08T07:10:51.4387030Z sync.(*WaitGroup).Wait(0xc0002754f0)
+2026-12-08T07:10:51.4387760Z 	/Users/runner/hostedtoolcache/go/1.27.4/arm64/src/sync/waitgroup.go:206 +0xb8
+2026-12-08T07:10:51.4388450Z github.com/cfgis/cfgms/features/steward/dna.(*Collector).runBackgroundCollection(0xc00018c360, {0x108880cb8, 0xc0004671f0}, 0x1)
+2026-12-08T07:10:51.4389100Z 	/Users/runner/work/cfgms/cfgms/features/steward/dna/dna.go:460 +0x2dc
+2026-12-08T07:10:51.4389610Z github.com/cfgis/cfgms/features/steward/dna.(*Collector).maybeStartSlowCollection.func1()
+2026-12-08T07:10:51.4390450Z 	/Users/runner/work/cfgms/cfgms/features/steward/dna/dna.go:381 +0x68
+2026-12-08T07:10:51.4391110Z created by github.com/cfgis/cfgms/features/steward/dna.(*Collector).maybeStartSlowCollection in goroutine 12993
+2026-12-08T07:10:51.4392770Z 	/Users/runner/work/cfgms/cfgms/features/steward/dna/dna.go:379 +0x298
+2026-12-08T07:10:51.4393070Z 
+2026-12-08T07:10:51.4393160Z goroutine 8885 [chan receive]:
+2026-12-08T07:10:51.4393440Z github.com/cfgis/cfgms/cmd/steward.runRootCommand.func1()
+2026-12-08T07:10:51.4393850Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:608 +0x38
+2026-12-08T07:10:51.4394300Z created by github.com/cfgis/cfgms/cmd/steward.runRootCommand in goroutine 8884
+2026-12-08T07:10:51.4394720Z 	/Users/runner/work/cfgms/cfgms/cmd/steward/main.go:607 +0x1f0
+2026-12-08T07:10:51.4395120Z FAIL	github.com/cfgis/cfgms/cmd/steward	360.165s
+2026-12-08T07:10:51.4395380Z FAIL
+2026-12-08T07:10:52.5602270Z SHARD_BUDGET macos-cmd-steward-3 sum=354.2s budget=300s tests=213
+2026-12-08T07:10:52.5697370Z ##[warning]macos-cmd-steward-3 summed 354.2s against 300s
+2026-12-08T07:10:52.5759490Z make: *** [test-go-group-macos-cmd-steward-3] Error 1
+2026-12-08T07:10:52.5874300Z ##[error]Process completed with exit code 2.
+2026-12-08T07:10:52.6438000Z Post job cleanup.
+2026-12-08T07:10:53.2728800Z [command]/opt/homebrew/bin/git version
+2026-12-08T07:10:53.3236670Z git version 2.56.1
+2026-12-08T07:10:53.3349690Z Copying '/Users/runner/.gitconfig' to '/Users/runner/work/_temp/f8f6bff3-a8ad-4812-bf95-fed7749a0776/.gitconfig'
+2026-12-08T07:10:53.3409250Z Temporarily overriding HOME='/Users/runner/work/_temp/f8f6bff3-a8ad-4812-bf95-fed7749a0776' before making global git config changes
+2026-12-08T07:10:53.3414890Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T07:10:53.3456560Z [command]/opt/homebrew/bin/git config --global --add safe.directory /Users/runner/work/cfgms/cfgms
+2026-12-08T07:10:53.3614690Z Removing SSH command configuration
+2026-12-08T07:10:53.3649470Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T07:10:53.3842970Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-08T07:10:53.5307030Z Removing HTTP extra header
+2026-12-08T07:10:53.5319320Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T07:10:53.5413990Z [command]/opt/homebrew/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-08T07:10:53.7342380Z Removing includeIf entries pointing to credentials config files
+2026-12-08T07:10:53.7445670Z [command]/opt/homebrew/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T07:10:53.7780810Z [command]/opt/homebrew/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T07:10:53.9981930Z Cleaning up orphan processes

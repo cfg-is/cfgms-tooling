@@ -1,0 +1,48 @@
+﻿2026-12-08T05:22:04.8495365Z Current runner version: '2.338.2'
+2026-12-08T05:22:04.8514351Z ##[group]Runner Image Provisioner
+2026-12-08T05:22:04.8515087Z Hosted Compute Agent
+2026-12-08T05:22:04.8515525Z Version: 20261111.635
+2026-12-08T05:22:04.8516017Z Commit: b8a594ea514ff44cadb5342986c68b1eac6e22ed
+2026-12-08T05:22:04.8516602Z Build Date: 2026-11-11T01:49:01Z
+2026-12-08T05:22:04.8517124Z Worker ID: {57f77874-8545-4ce5-a291-d96e6cd651ae}
+2026-12-08T05:22:04.8517652Z Region: us-west-2
+2026-12-08T05:22:04.8518047Z Cloud: AWS
+2026-12-08T05:22:04.8518468Z ##[endgroup]
+2026-12-08T05:22:04.8519471Z ##[group]Operating System
+2026-12-08T05:22:04.8519926Z Ubuntu
+2026-12-08T05:22:04.8520322Z 26.04.1
+2026-12-08T05:22:04.8520728Z LTS
+2026-12-08T05:22:04.8521087Z ##[endgroup]
+2026-12-08T05:22:14.6104487Z   MACOS_CMD_STEWARD_4_RESULT: success
+2026-12-08T05:22:14.6104729Z   MACOS_REST_1_RESULT: success
+2026-12-08T05:22:14.6104961Z   MACOS_REST_2_RESULT: success
+2026-12-08T05:22:14.6105207Z   MACOS_BREW_LIVE_RESULT: success
+2026-12-08T05:22:14.6105469Z   E2E_RESULT: success
+2026-12-08T05:22:14.6105698Z   CHANGES_RESULT: success
+2026-12-08T05:22:14.6105949Z   CODE_CHANGES: true
+2026-12-08T05:22:14.6106162Z   MACOS_CHANGES: true
+2026-12-08T05:22:14.6106402Z   WIN_API_CHANGES: true
+2026-12-08T05:22:14.6106633Z   WIN_CONTROLLER_CHANGES: true
+2026-12-08T05:22:14.6106881Z   WIN_STEWARD_CHANGES: true
+2026-12-08T05:22:14.6107102Z   WIN_CMD_CHANGES: true
+2026-12-08T05:22:14.6107319Z   WIN_CMD_STEWARD_CHANGES: false
+2026-12-08T05:22:14.6107570Z   WIN_REST_CHANGES: true
+2026-12-08T05:22:14.6107804Z ##[endgroup]
+2026-12-08T05:22:14.6233421Z ##[error]macOS leg result 'failure' is not acceptable
+2026-12-08T05:22:14.6362654Z ##[error]Process completed with exit code 1.
+2026-12-08T05:22:14.6476836Z Post job cleanup.
+2026-12-08T05:22:14.7100306Z [command]/usr/bin/git version
+2026-12-08T05:22:14.7134033Z git version 2.56.1
+2026-12-08T05:22:14.7161890Z Temporarily overriding HOME='/home/runner/work/_temp/db72eede-4abb-4191-948c-b6b1179e89f9' before making global git config changes
+2026-12-08T05:22:14.7162687Z Adding repository directory to the temporary git global config as a safe directory
+2026-12-08T05:22:14.7167103Z [command]/usr/bin/git config --global --add safe.directory /home/runner/work/cfgms/cfgms
+2026-12-08T05:22:14.7193119Z Removing SSH command configuration
+2026-12-08T05:22:14.7198629Z [command]/usr/bin/git config --local --name-only --get-regexp core\.sshCommand
+2026-12-08T05:22:14.7223143Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'core\.sshCommand' && git config --local --unset-all 'core.sshCommand' || :"
+2026-12-08T05:22:14.7401891Z Removing HTTP extra header
+2026-12-08T05:22:14.7416050Z [command]/usr/bin/git config --local --name-only --get-regexp http\.https\:\/\/github\.com\/\.extraheader
+2026-12-08T05:22:14.7439123Z [command]/usr/bin/git submodule foreach --recursive sh -c "git config --local --name-only --get-regexp 'http\.https\:\/\/github\.com\/\.extraheader' && git config --local --unset-all 'http.https://github.com/.extraheader' || :"
+2026-12-08T05:22:14.7661939Z Removing includeIf entries pointing to credentials config files
+2026-12-08T05:22:14.7666597Z [command]/usr/bin/git config --local --name-only --get-regexp ^includeIf\.gitdir:
+2026-12-08T05:22:14.7698735Z [command]/usr/bin/git submodule foreach --recursive git config --local --show-origin --name-only --get-regexp remote.origin.url
+2026-12-08T05:22:14.8007002Z Cleaning up orphan processes

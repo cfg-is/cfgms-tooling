@@ -1,0 +1,69 @@
+{
+ "jobs": [
+  {
+   "conclusion": "success",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90946484913,
+   "name": "unit-tests",
+   "run_id": 30564791001,
+   "status": "completed"
+  },
+  {
+   "conclusion": "failure",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90946485157,
+   "name": "integration-tests",
+   "run_id": 30564791001,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90946485769,
+   "name": "unit-tests",
+   "run_id": 30564791001,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90946486453,
+   "name": "integration-tests",
+   "run_id": 30564791001,
+   "status": "completed"
+  },
+  {
+   "conclusion": "success",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90947733657,
+   "name": "test-summary",
+   "run_id": 30564791001,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90947734798,
+   "name": "production-readiness",
+   "run_id": 30564791001,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90947735052,
+   "name": "cross-feature-tests",
+   "run_id": 30564791001,
+   "status": "completed"
+  },
+  {
+   "conclusion": "skipped",
+   "head_sha": "e275155f9784ddc3ee8d341021743f8c0f1bba9f",
+   "id": 90947736076,
+   "name": "synthetic-monitoring",
+   "run_id": 30564791001,
+   "status": "completed"
+  }
+ ],
+ "total_count": 8
+}
