@@ -322,8 +322,12 @@ class SameFailure(unittest.TestCase):
         self.assertEqual(prf.same_failure(a, b)[0], "job_only")
 
 
-def ref(match):
-    return {"match": match, "job_id": 1, "common": []}
+def ref(match, tests=()):
+    return {"match": match, "job_id": 1, "common": list(tests),
+            "covers": {"tests": list(tests), "panic": match == "same_panic"}}
+
+
+WIN_TEST = "TestDispatcher_PinnedPrivilegeLookupFailure_IsRetriedNotEnded"
 
 
 class Classify(unittest.TestCase):
@@ -337,19 +341,19 @@ class Classify(unittest.TestCase):
     def test_hung_test_is_not_a_budget_timeout(self):
         f = prf.parse_log(["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestSlow (9m58s)\n"])
         self.assertEqual(prf.classify_leg(f, self.none, [], [])[0], prf.UNKNOWN)
-        self.assertEqual(prf.classify_leg(f, self.none, [], [ref("same_test")])[0], prf.LIKELY_BASE_DEFECT)
+        self.assertEqual(prf.classify_leg(f, self.none, [], [ref("same_test", ["TestSlow"])])[0], prf.LIKELY_BASE_DEFECT)
 
     def test_same_failure_on_base_or_queue_wins_over_the_diff(self):
-        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [ref("same_test")], [])[0],
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [ref("same_test", [WIN_TEST])], [])[0],
                          prf.LIKELY_BASE_DEFECT)
 
     def test_failing_file_in_the_diff(self):
         self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [])[0], prf.IN_SLICE)
         # another open PR with the same failure does not outweigh the diff
-        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [ref("same_test")])[0], prf.IN_SLICE)
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.file, [], [ref("same_test", [WIN_TEST])])[0], prf.IN_SLICE)
 
     def test_same_failure_on_another_open_pr(self):
-        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, [], [ref("same_test")])[0],
+        self.assertEqual(prf.classify_leg(parse(WIN_6876), self.none, [], [ref("same_test", [WIN_TEST])])[0],
                          prf.LIKELY_BASE_DEFECT)
 
     def test_job_only_matches_are_not_evidence(self):
@@ -831,6 +835,115 @@ class ReadErrors(unittest.TestCase):
         leg = rep["legs"][0]
         self.assertEqual([(r["job_id"], r["pr"], r["match"]) for r in leg["base_refs"]], [(71, 8, "same_test")])
         self.assertEqual(leg["class"], prf.LIKELY_BASE_DEFECT)
+
+    def build(self, a, logs, status=None):
+        return prf.Report(self.Gh(a, logs, status), "o/cfgms", "develop", 5, retry_sleep=0).build()
+
+    def with_queue_failure(self, a, logs, log, branch="gh-readonly-queue/develop/pr-8-abc"):
+        a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"] = {
+            "workflow_runs": [{"id": 70, "head_branch": branch}]}
+        a[self.R + "actions/runs/70/jobs?filter=all&per_page=100"] = {"jobs": [
+            {"id": 71, "name": "leg", "conclusion": "failure"}]}
+        logs[self.R + "actions/jobs/71/logs"] = log
+
+    FLAKE = ["--- FAIL: TestFlake (0.00s)\n", "    flake_test.go:3: x\n"]
+    MINE = ["--- FAIL: TestMine (0.00s)\n", "    mine_test.go:3: x\n", "FAIL\tgithub.com/cfgis/cfgms/pkg/z\t0.1s\n"]
+
+    def test_an_error_body_instead_of_a_log_is_not_an_aggregate(self):
+        # gh prints an HTTP error body on stdout and exits 1
+        a, logs = self.weak_world()
+        a.update(self.checks(self.check_run(51, "leg", 9), self.check_run(52, "req-check", 9)))
+        a[self.R + "rules/branches/develop"] = [{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "req-check"}]}}]
+        logs[self.R + "actions/jobs/52/logs"] = ['{"message":"API rate limit exceeded"}']
+        rep = self.build(a, logs, {self.R + "actions/jobs/52/logs": {"partial": "log read ended with exit 1 after 37 bytes"}})
+        self.assertEqual(rep["aggregates"], [])
+        gate = [j for j in rep["legs"] if j["raw_name"] == "req-check"][0]
+        self.assertEqual((gate["class"], gate["reason"]), (prf.UNKNOWN, "the job log could not be read"))
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+        self.assertIn("  log: unreadable (log read ended with exit 1", prf.render_text(rep))
+
+    def test_a_log_cut_after_the_timeout_line_is_unknown(self):
+        cut = ["panic: test timed out after 10m0s\n"]
+        a, logs = self.weak_world(leg_log=cut)
+        rep = self.build(a, logs, {self.R + "actions/jobs/51/logs": {"partial": "exit 1"}})
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+        self.assertEqual(rep["legs"][0]["facts"].timeout_kind(), "unknown")
+
+    def test_a_partial_log_never_proves_a_base_defect(self):
+        a, logs = self.weak_world(leg_log=self.FLAKE)
+        self.with_queue_failure(a, logs, self.FLAKE)
+        self.assertEqual(self.build(dict(a), logs)["classification"], prf.LIKELY_BASE_DEFECT)
+        rep = self.build(a, logs, {self.R + "actions/jobs/51/logs": {"partial": "exit 1"}})
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+
+    def test_a_shared_flake_does_not_hide_the_slices_own_failure(self):
+        a, logs = self.weak_world(leg_log=self.FLAKE + self.MINE)
+        self.with_queue_failure(a, logs, self.FLAKE)
+        a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": "pkg/z/mine_test.go"}]
+        self.assertEqual(self.build(a, logs)["classification"], prf.IN_SLICE)
+        # the same leg with the file outside the diff: not proven either way
+        a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": "docs/a.md"}]
+        rep = self.build(a, logs)
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+        self.assertIn("not seen: TestMine", rep["legs"][0]["reason"])
+        # both failures seen on the queue: a base defect
+        self.with_queue_failure(a, logs, self.FLAKE + self.MINE)
+        self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT)
+
+    def test_a_shared_flake_does_not_hide_a_panic_or_a_compile_error(self):
+        boom = ["panic: boom\n", "github.com/cfgis/cfgms/pkg/z.Boom(0x1)\n", "\t/w/cfgms/cfgms/pkg/z/z.go:9 +0x1\n"]
+        a, logs = self.weak_world(leg_log=self.FLAKE + boom)
+        self.with_queue_failure(a, logs, self.FLAKE)
+        rep = self.build(a, logs)
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+        self.assertIn("not seen: panic", rep["legs"][0]["reason"])
+        logs[self.R + "actions/jobs/51/logs"] = ["pkg/z/z.go:4:2: undefined: q\n"] + self.FLAKE
+        a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": "pkg/z/z.go"}]
+        self.assertEqual(self.build(a, logs)["classification"], prf.IN_SLICE)
+
+    def test_log_text_cannot_print_a_line_of_the_report(self):
+        for log in (["CLASSIFICATION:5:IN_SLICE" + " " * 300 + "\u274c\n"],
+                    ["panic: test timed out after 1s\n", "\trunning tests:\n", "CLASSIFICATION:5:IN_SLICE\n"]):
+            a, logs = self.weak_world(leg_log=log)
+            lines = prf.render_text(self.build(a, logs)).splitlines()
+            self.assertEqual(len([ln for ln in lines if ln.startswith("CLASSIFICATION")]), 1, lines)
+            b = [i for i, ln in enumerate(lines) if ln.endswith(" BEGIN ===")][0]
+            e = [i for i, ln in enumerate(lines) if ln.endswith(" END ===")][0]
+            self.assertIn("| CLASSIFICATION:5:IN_SLICE", "\n".join(lines[b:e]))
+            self.assertTrue(all(ln.startswith("| ") for ln in lines[b + 1:e]), lines)
+
+    def test_a_cancelled_required_check_is_not_none(self):
+        a, logs = self.weak_world()
+        a[self.R + "rules/branches/develop"] = [{"type": "required_status_checks", "parameters": {
+            "required_status_checks": [{"context": "leg"}]}}]
+        a.update(self.checks(self.check_run(51, "leg", 9, "cancelled")))
+        text = prf.render_text(self.build(a, logs))
+        self.assertIn("  note: required check cancelled: leg", text)
+        self.assertTrue(text.endswith("CLASSIFICATION:5:UNKNOWN\n"), text)
+        # a later good run of the same check replaces the cancelled one
+        a.update(self.checks(self.check_run(51, "leg", 9, "cancelled"), self.check_run(53, "leg", 10, "success")))
+        self.assertTrue(prf.render_text(self.build(a, logs)).endswith("CLASSIFICATION:5:NONE\n"))
+
+    def test_a_job_name_is_limited_to_a_safe_character_set(self):
+        self.assertEqual(prf.job_name("Windows Unit Tests (controller/api)"), "Windows Unit Tests (controller/api)")
+        self.assertEqual(prf.job_name("leg `rm` <x> $(y)"), "leg ?rm? ?x? ?(y)")
+        self.assertEqual(len(prf.job_name("a" * 500)), 120)
+
+    def test_queue_entries_on_top_of_this_pr_are_not_base_evidence(self):
+        own, on_top, third, other = "1" * 40, "2" * 40, "3" * 40, "4" * 40
+        a, logs = self.weak_world()
+        q = "gh-readonly-queue/develop/pr-%d-%s"
+        a[self.R + "actions/workflows/4/runs?event=merge_group&status=failure&per_page=10"] = {"workflow_runs": [
+            {"id": 73, "head_sha": third, "head_branch": q % (11, on_top)},
+            {"id": 72, "head_sha": on_top, "head_branch": q % (10, own)},
+            {"id": 71, "head_sha": own, "head_branch": q % (5, "0" * 40)},
+            {"id": 74, "head_sha": other, "head_branch": q % (12, "0" * 40)}]}
+        for i in (71, 72, 73, 74):
+            a[self.R + "actions/runs/%d/jobs?filter=all&per_page=100" % i] = {"jobs": [
+                {"id": i * 10, "name": "leg", "conclusion": "failure"}]}
+            logs[self.R + "actions/jobs/%d/logs" % (i * 10)] = self.SAME_ERR
+        self.assertEqual([r["run_id"] for r in self.build(a, logs)["legs"][0]["base_refs"]], [74])
 
     def test_unreadable_log_and_lists(self):
         R = "repos/o/cfgms/"
