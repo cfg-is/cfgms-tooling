@@ -59,6 +59,8 @@ case "$path" in
     fi
     # GET a commit by sha
     sha="${path##*/git/commits/}"
+    # GH_FAKE_COMMIT_FAIL makes only the commit read fail (the ref read works).
+    [[ -z "${GH_FAKE_COMMIT_FAIL:-}" ]] || { echo '<html>502</html>'; echo 'gh: HTTP 502' >&2; exit 1; }
     [[ -f "$S/commits/$sha" ]] || { echo '{"message":"Not Found","status":"404"}'; exit 1; }
     msg="$(cat "$S/commits/$sha")"
     [[ "$jq" == ".message" ]] && { printf '%s\n' "$msg"; exit 0; }
@@ -222,6 +224,11 @@ rc=0; out="$(run lease-status live-key)" || rc=$?
 check_contains "live lease → HELD expired=false" "$out" "HELD:live-key:test-host:exp="
 check_contains "live lease expired=false" "$out" ":expired=false"
 check_rc "live lease status rc 0" "$rc" "0"
+# The ref was read but the lease commit was not: held by someone, not "free" and not silent.
+rc=0; out="$(GH_FAKE_COMMIT_FAIL=1 run lease-status live-key)" || rc=$?
+check_contains "commit read fails → LEASE_STATUS_ERROR" "$out" "LEASE_STATUS_ERROR:live-key:commit_unreadable"
+check_not_contains "commit read fails → not FREE" "$out" "FREE"
+check_rc "commit read fails rc 2" "$rc" "2"
 run lease-release live-key >/dev/null
 run lease-acquire old-key -5 >/dev/null
 rc=0; out="$(run lease-status old-key)" || rc=$?

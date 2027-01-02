@@ -2029,9 +2029,11 @@ PYEOF
     if ! printf '%s' "$cur_sha" | grep -qxE '[0-9a-f]{40}([0-9a-f]{24})?'; then
       echo "LEASE_STATUS_ERROR:${key}:unparseable"; exit 2
     fi
-    cur_msg=$(gh api "repos/${owner}/${name}/git/commits/${cur_sha}" --jq '.message' 2>/dev/null || true)
-    cur_exp=$(printf '%s' "$cur_msg" | grep -oE 'exp=[0-9]+' | head -1 | cut -d= -f2)
-    cur_holder=$(printf '%s' "$cur_msg" | grep -oE 'holder=[^ ]+' | head -1 | cut -d= -f2)
+    cur_msg=$(gh api "repos/${owner}/${name}/git/commits/${cur_sha}" --jq '.message' 2>/dev/null) || {
+      # The ref exists, so the lease is not free; who holds it is not known.
+      echo "LEASE_STATUS_ERROR:${key}:commit_unreadable"; exit 2; }
+    cur_exp=$(printf '%s' "$cur_msg" | grep -oE 'exp=[0-9]+' | head -1 | cut -d= -f2 || true)
+    cur_holder=$(printf '%s' "$cur_msg" | grep -oE 'holder=[^ ]+' | head -1 | cut -d= -f2 || true)
     now=$(date +%s); expired=false
     [ -n "$cur_exp" ] && [ "$now" -gt "$cur_exp" ] && expired=true
     echo "HELD:${key}:${cur_holder:-unknown}:exp=${cur_exp:-unknown}:expired=${expired}"
