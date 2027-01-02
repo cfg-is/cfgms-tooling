@@ -62,6 +62,16 @@ FSV_TIMING_STATE=/tmp/fsm-validate-timing
 # the link. An estimate, not a measurement: 8 shards in a 4 GiB container were
 # OOM-killed, so a shard needs more than 512 MiB; 1 GiB is the working figure.
 FSV_API_SHARD_BYTES=1073741824
+# GOFLAGS for make. The race detector and the pointer checks (checkptr) stay on
+# for every cfgms package and for the SQLite driver package. They are off only
+# inside the SQLite engine and the C library it runs on: third-party code,
+# translated from C, where the checks took more than half of the CPU time of the
+# database tests. The driver package keeps the race detector, and only its
+# pointer checks are off. A data race in cfgms code is still reported.
+FSV_GOFLAGS="-modcacherw"
+FSV_GOFLAGS+=" '-gcflags=modernc.org/sqlite/lib=-d=checkptr=0 -race=false'"
+FSV_GOFLAGS+=" '-gcflags=modernc.org/libc/...=-d=checkptr=0 -race=false'"
+FSV_GOFLAGS+=" -gcflags=modernc.org/sqlite=-d=checkptr=0"
 
 # fsv_cgroup_line <file> -- the first line of a cgroup interface file, or
 # nothing when the file is missing or unreadable. Never fails.
@@ -175,7 +185,7 @@ fsv_env_assignments() {
         "GOPATH=/go" \
         "GOMODCACHE=${FSV_HOME}/go/pkg/mod" \
         "GOCACHE=${gocache}" \
-        "GOFLAGS=-modcacherw" \
+        "GOFLAGS=${FSV_GOFLAGS}" \
         "GOTOOLCHAIN=local" \
         "TRIVY_CACHE_DIR=${FSV_HOME}/.cache/trivy" \
         "UV_OFFLINE=1" \
