@@ -40,3 +40,7 @@ them with `fake_gh.py`, so no test calls GitHub.
    line (`--- FAIL`, `panic:`, `FAIL <pkg>`, `##[error]`, a cross mark,
    `SHARD_BUDGET`) were removed: the logs keep 15 lines before and 60 lines
    after each failure line, and the first and last 15 lines.
+4. The commit statuses (`commits/<sha>/status`), the pull request commits
+   (`pulls/<n>/commits`) and the merge bases (`compare/<a>...<b>`) were read on
+   2027-01-02 and cut down to the fields that `pr_failure.py` reads. The
+   statuses are those of that day, not of the day when the PR was red.

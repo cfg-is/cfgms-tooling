@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
 """pr_failure.py: why are a cfgms pull request's checks red? (cfgms-tooling #151)
 
-Read only. It reads the pull request, the check runs of its head, the job logs
-of the failed jobs, and the same jobs on recent merge-queue / base-branch runs
-and on other open pull requests. It writes nothing to GitHub: no comment, no
+Read only. It reads the pull request, the check runs and commit statuses of its
+head, the job logs of the failed jobs, and the same jobs on recent merge-queue /
+base-branch runs and on other open pull requests. It writes nothing to GitHub: no comment, no
 label, no re-run. Every call is `gh api <GET endpoint>`.
 
 Usage: pr_failure.py --repo OWNER/NAME --base BRANCH [--head SHA] [--json] PR
@@ -20,8 +20,10 @@ startup_failure) it reports:
     (same test, same panic frame, both shards out of time) or weak (same
     failing _test.go file, same normalized first error line);
   - a class: IN_SLICE, LIKELY_BASE_DEFECT, TIMEOUT_BUDGET or UNKNOWN (rules
-in classify_leg; a weak match counts only after the diff check, and one
-    shared failure does not explain the leg's other failing tests).
+    in classify_leg; every failure line of the log must be seen elsewhere, so one
+    shared failure does not explain the leg's other ones).
+A failed commit status (such as `validator`) has no log on GitHub: it is a leg
+of class UNKNOWN.
 
 A failed gate job (a name in AGGREGATE_NAMES or a required check) whose log
 shows no failure of its own, while another job of its run failed, is listed as
@@ -47,7 +49,9 @@ Text output (exit 0):
   === PR-FAILURE DATA <nonce> END ===
   CLASSIFICATION:<pr>:<IN_SLICE|LIKELY_BASE_DEFECT|TIMEOUT_BUDGET|UNKNOWN|NONE>
 A head with no failed job: PR_FAILURE:<pr>:head=<sha12>:no_failed_jobs:pending=<n>
-and CLASSIFICATION:<pr>:NONE, or UNKNOWN when a required check was cancelled.
+and CLASSIFICATION:<pr>:NONE, or UNKNOWN when a required check was cancelled or
+the commit statuses could not be read. A required check with no result yet
+counts as pending.
 --json prints one JSON object instead.
 
 Exit codes: 0 report printed, 1 PR_FAILURE_FAILED:<pr>:<pr_read|checks_read>
@@ -82,6 +86,7 @@ DATA_CAP = 16000          # characters of the whole data block
 TESTS_PER_LEG = 20
 HUNG_TEST_SECS = 60.0     # a test running this long at the alarm hung
 MAX_TESTS = 200        # failing tests kept for one job log
+MAX_MARKS = 200        # other failure lines kept for one job log
 MQ_RUNS = 10              # failed merge-queue runs looked at, per workflow
 PUSH_RUNS = 5             # failed base-branch push runs looked at, per workflow
 OPEN_PRS = 30             # open pull requests looked at
@@ -93,6 +98,8 @@ RETRY_SLEEP = 2.0         # seconds before the one retry of a 403 / 429 read
 PR_FILE_PAGES = 30        # pulls/N/files pages of 100 (GitHub lists at most 3000 files)
 COMPARE_FILES = 300       # GitHub's compare answer lists at most 300 files
 LOG_TIMEOUT = 300         # seconds one job log read may take
+
+OVER_BUDGET = "shard over its budget"   # the mark of a SHARD_BUDGET line over its budget
 
 # Failed jobs that only report the result of other jobs of their run. A job is
 # an aggregate only when its name is here or is a required check of the base
@@ -110,8 +117,23 @@ _SAFE_FUNC = re.compile(r"^[A-Za-z0-9_./*()\[\]{},\-]{1,200}$")
 _RETRYABLE = re.compile(r"\b(?:403|429)\b|rate limit", re.I)
 _GENERIC_ERROR = re.compile(r":\s*$")
 _FAIL_TEST = re.compile(r"^\s*--- FAIL: (\S+) \(([\d.]+)s\)")
+# The same line glued to output that did not end with a line break.
+_FAIL_TEST_GLUED = re.compile(r"^.*?--- FAIL: ((?:Test|Example|Fuzz|Benchmark)\S*) \(([\d.]+)s\)\s*$")
+_FAIL_PKG_GLUED = re.compile(r"^.*?FAIL\t(\S+)\t(?:[\d.]+s|\[build failed\]|\[setup failed\])\s*$")
+_OK_PKG = re.compile(r"^(?:ok|\?)\s+\S+\s")
 _FAIL_PKG = re.compile(r"^FAIL\s+(\S+)\s+(?:[\d.]+s|\[build failed\]|\[setup failed\])")
-_PANIC = re.compile(r"^panic: (.*)$")
+_PANIC = re.compile(r"^(?:panic: |(?=fatal error: ))(.*)$")
+# Failures of a test process that no `--- FAIL` or panic line names.
+_PROCESS_FAIL = re.compile(r"^(?:testing: race detected outside of test execution|signal: |SIG[A-Z]+: |goroutine \d+ \[running\]:)")
+_MAKE_FAIL = re.compile(r"^make(?:\[\d+\])?: \*\*\* \[")
+_OWN_LINE = re.compile(r"^( *)\w+\.go:\d+:")
+_ERROR_LINE = re.compile(r"^\s+(\w+\.go:\d+):\s*(.*)$")
+# Assertion texts that unrelated tests share: they never match two failures.
+_COMMON_ERROR = re.compile(
+    r"^(?:expected|actual|should |condition |an error is expected|not equal|received unexpected|object |elements |"
+    r"lengths |max difference|\"?#|context (?:deadline|canceled)|(?:i/o )?time(?:d )?out|eof$|unexpected eof|"
+    r"connection re|test timed|race detected|error message not equal|target error|func )")
+_UUID = re.compile(r"\b[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}\b")
 _TIMEOUT = re.compile(r"^test timed out after (\S+)")
 _RUNNING = re.compile(r"^\s+(\S+) \(([0-9hmsµun.]+)\)$")
 _ERROR_ANN = re.compile(r"^##\[error\](.*)$")
@@ -250,7 +272,7 @@ def top_test(name):
 
 class LogFacts:
     def __init__(self):
-        self.tests = []          # [{name, secs, details: [line]}]
+        self.tests = []          # [{name, secs, details: [line], pkg, own}]
         self.unsafe_tests = 0
         self.panics = []         # [{message, frames: [{func, file, line}]}]
         self.timeout = None      # {after, running: [[name, secs]]}
@@ -263,6 +285,9 @@ class LogFacts:
         self.job_timeout = False
         self.excerpt = []        # sanitized lines for the report
         self.first_errors = []   # normalized first error line of each failing test / panic
+        self.marks = []          # other failure lines, normalized (gate lines, annotations, ...)
+        self.hard_marks = []     # of those, the ones that are a failure of a test process or a budget
+        self.marks_cut = False   # more than MAX_MARKS of them
         self.unsafe_paths = 0    # file or package names outside _SAFE_PATH, dropped
         self.unsafe_funcs = 0    # panic frame functions outside _SAFE_FUNC, dropped
         self.read_error = None
@@ -281,8 +306,29 @@ class LogFacts:
     def failed_names(self):
         names = [t["name"] for t in self.tests]
         if self.timeout_kind() == "hung":
-            names += [n for n, s in self.timeout["running"] if s is not None and s >= HUNG_TEST_SECS]
+            names += [n for n, s in self.timeout["running"]
+                      if n != "?" and s is not None and s >= HUNG_TEST_SECS]
         return list(dict.fromkeys(names))
+
+    def test_items(self):
+        """The failing tests to compare: [{name, pkg, error, own}].
+
+        The leaves, and a parent test that also logged lines of its own
+        (own=True): its failure may be more than its subtest's. pkg is None when
+        the log does not show it. error is the normalized first error text,
+        "hung" for a test that ran until the alarm, or None.
+        """
+        items = [{"name": t["name"], "pkg": t["pkg"], "error": test_error(t), "own": t["own"]} for t in self.tests]
+        if self.timeout_kind() == "hung":
+            items += [{"name": n, "pkg": self.timeout.get("pkg"), "error": "hung", "own": False}
+                      for n, s in self.timeout["running"] if n != "?" and s is not None and s >= HUNG_TEST_SECS]
+        parents = {(x["pkg"], x["name"][:i]) for x in items for i, c in enumerate(x["name"]) if c == "/"}
+        out = []
+        for x in items:
+            parent = (x["pkg"], x["name"]) in parents
+            if not parent or x["own"]:
+                out.append(dict(x, own=parent))
+        return out
 
     def top_tests(self):
         return list(dict.fromkeys(top_test(n) for n in self.failed_names()))
@@ -299,21 +345,17 @@ class LogFacts:
         return (len(self.leaf_tests()) + len(self.panic_places()) == 1
                 and self.timeout_kind() in (None, "hung")
                 and len(self.packages) <= 1
-                and not (self.compile_files or self.build_failed or self.unsafe_tests or self.unsafe_paths))
+                and not (self.compile_files or self.build_failed or self.unsafe_tests or self.unsafe_paths
+                         or self.hard_marks or self.marks_cut))
 
     def panic_func(self):
-        for p in self.panics:
-            if p.get("timeout"):
-                continue
-            for fr in p["frames"]:
-                if fr["func"]:
-                    return fr["func"]
-        return None
+        return next((f for f in self.panic_places() if f), None)
 
     def panic_places(self):
         """For each panic that is not a timeout: its first function in this
-        repository, or "" when the log shows none."""
-        return [next((fr["func"] for fr in p["frames"] if fr["func"]), "")
+        repository, or "" when the log shows none or its name was dropped (the
+        caller of a dropped function is not the place)."""
+        return [(p["frames"][0]["func"] or "") if p["frames"] else ""
                 for p in self.panics if not p.get("timeout")]
 
     def panic_frame(self):
@@ -348,7 +390,8 @@ class LogFacts:
         return out
 
     def has_signal(self):
-        return bool(self.tests or self.panics or self.timeout or self.files or self.job_timeout)
+        return bool(self.tests or self.panics or self.timeout or self.files or self.job_timeout
+                    or self.unsafe_tests or self.packages or self.hard_marks)
 
     def as_dict(self):
         return {
@@ -362,6 +405,7 @@ class LogFacts:
             "budget": self.budget,
             "excerpt": self.excerpt,
             "first_errors": self.first_errors,
+            "other_failure_lines": self.marks,
             "unsafe_paths": self.unsafe_paths,
             "unsafe_funcs": self.unsafe_funcs,
             "read_error": self.read_error,
@@ -373,6 +417,7 @@ def normalize_error(text):
     """An error line in a form that two runs of the same failure share."""
     t = sanitize(text, 400).strip().lower()
     t = re.sub(r"^error:\s*", "", t)
+    t = _UUID.sub("#", t)
     t = re.sub(r"0x[0-9a-f]+", "#", t)
     t = re.sub(r"\d+", "#", t)
     t = re.sub(r"\s+", " ", t)
@@ -393,6 +438,21 @@ def first_error(details):
                     return n
             return rest or None
     return None
+
+
+def test_error(t):
+    """What failed in one test, in a form that two runs share, or None.
+
+    A text that many assertions share gets the line of the assertion too.
+    """
+    first = next((m for m in map(_ERROR_LINE.match, t["details"]) if m), None)
+    text = first_error(t["details"]) or (first.group(2).strip() if first else "")
+    key = normalize_error(text) if text else ""
+    if not key:
+        return first.group(1) if first else None
+    if (len(key) < 20 or _COMMON_ERROR.match(key)) and first:
+        return "%s %s" % (first.group(1), key)
+    return key
 
 
 def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
@@ -425,6 +485,21 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
             facts.unsafe_paths += 1
         return None
 
+    def add_mark(text, hard=False):
+        """A failure line that is no test, panic, package or file: two runs have
+        the same failures only when both have it."""
+        key = normalize_error(text)
+        if key in facts.marks:
+            return
+        if len(facts.marks) >= MAX_MARKS:
+            facts.marks_cut = True
+            return
+        facts.marks.append(key)
+        if hard:
+            facts.hard_marks.append(key)
+
+    waiting = []   # tests (and the timeout) whose package line has not come yet
+    traced = False  # a panic line of this package's process was seen: its goroutines are known
     state = None   # None | ("test", t, n) | ("panic", p, n, prev, running_mode)
     for raw in lines:
         line = strip_prefix(raw)
@@ -435,7 +510,17 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
         if state and state[0] == "test":
             t = state[1]
             if line.strip() and line[:1] in (" ", "\t") and not _FAIL_TEST.match(line) \
+                    and not _FAIL_TEST_GLUED.match(line) \
                     and not line.lstrip().startswith(("=== ", "--- ")):
+                m = _OWN_LINE.match(line)
+                if m:
+                    # A subtest's lines are 4 columns deeper than its parent's:
+                    # a line of less depth is the parent's own.
+                    up = t["name"].split("/")[:max(1, len(m.group(1)) // 4)]
+                    for o in reversed(waiting):
+                        if o.get("name") == "/".join(up):
+                            o["own"] = True
+                            break
                 if len(t["details"]) < DETAIL_LINES:
                     t["details"].append(sanitize(line))
                     add_excerpt(line)
@@ -463,9 +548,10 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
                 if running:
                     m = _RUNNING.match(line)
                     if m:
-                        nm = safe_name(m.group(1))
-                        if nm:
-                            facts.timeout["running"].append([nm, go_duration(m.group(2))])
+                        nm, secs = safe_name(m.group(1)), go_duration(m.group(2))
+                        facts.timeout["running"].append([nm or "?", secs])
+                        if nm is None and secs is not None and secs >= HUNG_TEST_SECS:
+                            facts.unsafe_tests += 1
                         state = ("panic", p, n + 1, line, True)
                         continue
                     running = False
@@ -493,34 +579,46 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
                     add_file(path)
                 state = ("panic", p, n + 1, line, running)
                 continue
-        m = _FAIL_TEST.match(line)
+        m = _FAIL_TEST.match(line) or _FAIL_TEST_GLUED.match(line)
         if m:
             name = safe_name(m.group(1))
             if name is None:
                 facts.unsafe_tests += 1
                 add_excerpt(line)
                 continue
-            t = {"name": name, "secs": float(m.group(2)), "details": []}
+            t = {"name": name, "secs": float(m.group(2)), "details": [], "pkg": None, "own": False}
             if len(facts.tests) < MAX_TESTS:
                 facts.tests.append(t)
+                waiting.append(t)
             add_excerpt(line)
             state = ("test", t, 0)
             continue
         m = _PANIC.match(line)
         if m:
+            traced = True
             p = {"message": sanitize(m.group(1), 200), "frames": []}
             tm = _TIMEOUT.match(m.group(1))
             if tm:
                 p["timeout"] = True
                 if facts.timeout is None:
-                    facts.timeout = {"after": sanitize(tm.group(1), 20), "running": []}
+                    facts.timeout = {"after": sanitize(tm.group(1), 20), "running": [], "pkg": None}
+                    waiting.append(facts.timeout)
             facts.panics.append(p)
             add_excerpt(line)
             state = ("panic", p, 0, line, False)
             continue
-        m = _FAIL_PKG.match(line)
+        if _OK_PKG.match(line):
+            waiting, traced = [], False
+            continue
+        m = _FAIL_PKG.match(line) or _FAIL_PKG_GLUED.match(line)
         if m:
             d = pkg_dir(m.group(1))
+            for o in waiting:
+                o["pkg"] = d or "?"
+            waiting, traced = [], False
+            if d is None:
+                # a package of another module, or one whose name was dropped
+                add_mark("FAIL " + m.group(1), hard=True)
             if d and d not in facts.packages:
                 facts.packages.append(d)
             if d and _BUILD_FAILED.search(line) and d not in facts.build_failed:
@@ -530,6 +628,8 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
         m = _BUDGET.match(line)
         if m:
             facts.budget = {"shard": sanitize(m.group(1), 80), "sum": float(m.group(2)), "budget": float(m.group(3))}
+            if facts.budget["sum"] > facts.budget["budget"]:
+                add_mark(OVER_BUDGET, hard=True)
             add_excerpt(line)
             continue
         m = _ERROR_ANN.match(line)
@@ -541,9 +641,15 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
             elif body.startswith("Process completed with exit code") or "/pkg/mod/" in body:
                 pass
             else:
+                add_mark(line)
                 add_excerpt(line)
             continue
-        if "\u274c" in line:
+        if "\u274c" in line or _MAKE_FAIL.match(line):
+            add_mark(line)
+            add_excerpt(line)
+            continue
+        if _PROCESS_FAIL.match(line) and not (traced and line.startswith("goroutine ")):
+            add_mark(line, hard=True)
             add_excerpt(line)
             continue
         m = _COMPILE.match(line)
@@ -559,7 +665,7 @@ def parse_log(lines, repo_name="cfgms", module=DEFAULT_MODULE):
         fe = first_error(t["details"])
         if fe:
             key = normalize_error(fe)
-            if len(key) >= 20 and not key.startswith(("expected", "actual")) and key not in facts.first_errors:
+            if len(key) >= 20 and not _COMMON_ERROR.match(key) and key not in facts.first_errors:
                 facts.first_errors.append(key)
     return facts
 
@@ -645,19 +751,44 @@ def same_failure(a, b):
     return "job_only", []
 
 
-NO_COVER = {"tests": [], "panics": [], "timeout": False, "files": [], "packages": [], "builds": []}
+NO_COVER = {"tests": [], "tests_exact": [], "panics": [], "panics_exact": [], "timeout": False,
+            "files": [], "packages": [], "builds": [], "marks": []}
+
+
+def _item_key(x):
+    return x["name"] + (" (own lines)" if x["own"] else "") + (" in " + x["pkg"] if x["pkg"] else "")
+
+
+def _panic_keys(facts, exact):
+    """One key for each panic that is not a timeout; "" for one with no known place."""
+    msgs = [normalize_error(p["message"]) for p in facts.panics if not p.get("timeout")]
+    return [(f + (" " + m if exact else "")) if f else "" for f, m in zip(facts.panic_places(), msgs)]
 
 
 def covers(a, b):
-    """What of job log a's failures is also in job log b."""
+    """What of job log a's failures is also in job log b.
+
+    A test of the same name in another package is another test. The `exact`
+    lists hold the failures that are the same in package and error text too.
+    """
     def both(x, y):
         return sorted(set(x) & set(y))
-    return {"tests": both(a.leaf_tests(), b.leaf_tests()),
-            "panics": both(filter(None, a.panic_places()), filter(None, b.panic_places())),
+    tests, exact = [], []
+    theirs = b.test_items()
+    for x in a.test_items():
+        same = [y for y in theirs if y["name"] == x["name"] and y["own"] == x["own"]]
+        if any(None in (x["pkg"], y["pkg"]) or x["pkg"] == y["pkg"] for y in same):
+            tests.append(_item_key(x))
+        if x["pkg"] and x["error"] and any((x["pkg"], x["error"]) == (y["pkg"], y["error"]) for y in same):
+            exact.append(_item_key(x))
+    return {"tests": tests, "tests_exact": exact,
+            "panics": both(filter(None, _panic_keys(a, False)), _panic_keys(b, False)),
+            "panics_exact": both(filter(None, _panic_keys(a, True)), _panic_keys(b, True)),
             "timeout": a.timeout_kind() == "budget" and b.timeout_kind() == "budget",
             "files": both(a.compile_files, b.compile_files),
             "packages": both(a.packages, b.packages),
-            "builds": both(a.build_failed, b.build_failed)}
+            "builds": both(a.build_failed, b.build_failed),
+            "marks": both(a.marks, b.marks)}
 
 
 # --- classify -------------------------------------------------------------
@@ -667,24 +798,38 @@ def _matched(refs, levels=STRONG):
     return [r for r in refs if r["match"] in levels]
 
 
-def unexplained(facts, refs):
-    """The leg's failures that no strong match in refs has. A shared flake does not
-    explain the other failures: another test, a panic, a shard out of time, a
-    compile or check error, a package that failed (with or without a named
-    test), or a name that was dropped."""
-    got = [r["covers"] for r in _matched(refs)]
+def _marks_left(facts, refs):
+    seen = {x for r in refs for x in r["covers"]["marks"]}
+    return [x for x in facts.marks if x not in seen]
+
+
+def unexplained(facts, refs, exact=False):
+    """The leg's failures that no strong match in refs has.
+
+    Every failure line of the log counts, not only the tests: a shared flake
+    does not explain another test, a panic, a shard out of time or over its
+    budget, a compile error, a failed package, a gate or error line, or a name
+    that was dropped. exact=True (the diff touches the failing package) also
+    asks for the same package and the same error text.
+    """
+    strong = _matched(refs)
+    got = [r["covers"] for r in strong]
 
     def left(mine, key):
         seen = {x for c in got for x in c[key]}
         return [x for x in mine if x not in seen]
-    out = left(facts.leaf_tests(), "tests")
-    if left(facts.panic_places(), "panics"):
+    out = left([_item_key(x) for x in facts.test_items()], "tests_exact" if exact else "tests")
+    if left(_panic_keys(facts, exact), "panics_exact" if exact else "panics"):
         out.append("panic")
     if facts.timeout_kind() == "budget" and not any(c["timeout"] for c in got):
         out.append("timeout")
     out += left(facts.compile_files, "files")
     out += ["build of " + d for d in left(facts.build_failed, "builds")]
     out += ["package " + d for d in left(facts.packages, "packages") if d not in facts.build_failed]
+    marks = _marks_left(facts, strong)
+    if marks or facts.marks_cut:
+        # log prose: its text is in the data block only
+        out.append("%d other failure lines" % max(1, len(marks)))
     if facts.unsafe_tests:
         out.append("unprintable tests")
     if facts.unsafe_paths:
@@ -702,9 +847,12 @@ def classify_leg(facts, diff, base_refs, pr_refs):
     file of the diff; strong matches on merge-queue or base-branch runs that
     explain every failure of the leg; a failing file or test in the diff; a
     diff that could not be read in full (UNKNOWN); strong matches anywhere
-    that explain every failure, or a weak match of a leg whose only failure is
-    one test; else UNKNOWN.
+    that explain every failure; a weak match of a leg whose only failure is
+    one test, when the diff does not touch the failing package; else UNKNOWN.
+    When the diff touches the failing package (or may), a match must have the
+    same error text: the slice can break a test that is also flaky.
     """
+    exact = diff["level"] != "none"
     kind = facts.timeout_kind()
     unknown_diff = diff["level"] == "unknown"
     if facts.read_error:
@@ -713,7 +861,8 @@ def classify_leg(facts, diff, base_refs, pr_refs):
         if diff["level"] == "file":
             return IN_SLICE, "a failing file or test is in the diff"
         return UNKNOWN, "the job log was read only in part, so it may have other failures"
-    if kind == "budget" and not facts.tests and not facts.unsafe_tests and not facts.panic_places():
+    if kind == "budget" and not facts.tests and not facts.unsafe_tests and not facts.panic_places() \
+            and not (facts.compile_files or facts.build_failed or set(facts.hard_marks) - {OVER_BUDGET}):
         if facts.timeout is None and unknown_diff:
             return UNKNOWN, "the job hit its time limit, and the diff could not be read in full"
         if facts.timeout is None and diff["level"] != "none":
@@ -722,22 +871,23 @@ def classify_leg(facts, diff, base_refs, pr_refs):
         return TIMEOUT_BUDGET, "the job ran out of time with no test running long"
     if any(f in facts.compile_files for f in diff.get("files", [])):
         return IN_SLICE, "a compile or check error is in a file of the diff"
-    if _matched(base_refs) and not unexplained(facts, base_refs):
+    if _matched(base_refs) and not unexplained(facts, base_refs, exact):
         return LIKELY_BASE_DEFECT, "the same failure is on a merge-queue or base-branch run"
     if diff["level"] == "file":
         return IN_SLICE, "a failing file or test is in the diff"
     if unknown_diff:
         return UNKNOWN, "the diff could not be read in full, so a failing file may be in it"
     refs = base_refs + pr_refs
-    left = unexplained(facts, refs)
+    left = unexplained(facts, refs, exact)
     if _matched(refs) and not left:
         return LIKELY_BASE_DEFECT, "the same failure is on another open pull request, and no failing file is in the diff"
     weak = _matched(refs, WEAK)
-    if weak and facts.one_test_failure():
+    if weak and not exact and facts.one_test_failure() and not _marks_left(facts, weak):
         return LIKELY_BASE_DEFECT, ("a failure in the same test file or with the same error is on another run (%s), "
                                     "and no failing file is in the diff" % weak[0]["match"])
     if _matched(refs) or weak:
-        return UNKNOWN, "only a part of the failures is seen elsewhere; not seen: %s" % ", ".join(left[:5])
+        return UNKNOWN, ("only a part of the failures is seen elsewhere; not seen%s: %s"
+                         % (" with the same error" if exact else "", ", ".join(left[:5]) or "the same test"))
     if diff["level"] == "package":
         return UNKNOWN, "a failing package has files in the diff, but no failing file is in it, and the failure is not seen elsewhere"
     if not facts.has_signal():
@@ -771,6 +921,8 @@ class Report:
         self._run_jobs = {}
         self._head_checks = {}
         self._open_prs = None
+        self._own_commits = None
+        self._independent = {}
 
     def api(self, path):
         return "repos/%s/%s" % (self.repo, path)
@@ -938,6 +1090,20 @@ class Report:
                 self._open_prs = []
         return self._open_prs
 
+    def independent(self, sha):
+        """True when another pull request's head holds none of this pull request's
+        commits, False when it does (one stands on the other), None when unreadable."""
+        if sha not in self._independent:
+            try:
+                if self._own_commits is None:
+                    self._own_commits = {c.get("sha") for c in self.paged("pulls/%d/commits" % self.pr, cap_pages=3)}
+                data = self.read_json(self.api("compare/%s...%s?per_page=1" % (self.head, sha)))
+                base = (data.get("merge_base_commit") or {}).get("sha")
+                self._independent[sha] = (base not in self._own_commits and base != self.head) if base else None
+            except (GhError, AttributeError):
+                self._independent[sha] = None
+        return self._independent[sha]
+
     def pr_refs(self, name, facts):
         """Open pull requests whose head has a failed attempt of the same job.
 
@@ -970,6 +1136,11 @@ class Report:
                 compares += 1
             else:
                 match, common, cov = "not_compared", [], NO_COVER
+            if match in STRONG + WEAK:
+                free = self.independent(sha)
+                if not free:
+                    failed += free is None
+                    match, common, cov = ("stacked" if free is False else "stack_unreadable"), [], NO_COVER
             refs.append({"pr": p.get("number"), "run_id": run_id, "job_id": job_id,
                          "match": match, "common": common, "covers": cov})
         return refs, read, failed
@@ -996,13 +1167,20 @@ class Report:
     def build(self):
         try:
             pr = self.read_json(self.api("pulls/%d" % self.pr))
-            head = self.head or pr["head"]["sha"]
+            head = self.head = self.head or pr["head"]["sha"]
         except (GhError, KeyError, TypeError) as e:
             raise ReportFailed("pr_read", str(e))
         try:
             checks = self.paged("commits/%s/check-runs" % head, key="check_runs")
         except GhError as e:
             raise ReportFailed("checks_read", str(e))
+        statuses_read = True
+        try:
+            # the newest status of each context; a required check can be one
+            statuses = self.paged("commits/%s/status" % head, key="statuses")
+        except GhError as e:
+            statuses, statuses_read = [], False
+            self.notes.append("commit statuses unreadable: %s" % e)
         try:
             files, diff_complete = self.diff_files(pr, head)
         except GhError as e:
@@ -1010,7 +1188,12 @@ class Report:
             self.notes.append("diff unreadable: %s" % e)
         required = self.required_contexts()
 
-        pending = sum(1 for c in checks if c.get("status") != "completed")
+        pending = (sum(1 for c in checks if c.get("status") != "completed")
+                   + sum(1 for c in statuses if c.get("state") == "pending"))
+        absent = sorted(required - {c.get("name") for c in checks} - {c.get("context") for c in statuses})
+        pending += len(absent)
+        for n in absent:
+            self.notes.append("required check has no result on this head: %s" % job_name(n))
         failed = [c for c in checks if (c.get("conclusion") or "").lower() in FAILED_CONCLUSIONS]
         # A cancelled required check blocks the merge too, and it has no failure
         # to report. Another run of the same check that ended well replaces it.
@@ -1034,6 +1217,13 @@ class Report:
                 "gate_name": raw in required or raw in AGGREGATE_NAMES,
                 "actions": bool(actions),
             })
+        for c in statuses:
+            if c.get("state") not in ("failure", "error"):
+                continue
+            raw = c.get("context") or ""
+            jobs.append({"job_id": int(c.get("id") or 0), "run_id": None, "name": job_name(raw), "raw_name": raw,
+                         "conclusion": "commit status " + c["state"], "required": raw in required,
+                         "gate_name": False, "actions": False, "status": True})
         for j in jobs:
             j["facts"] = self.log_facts(j["job_id"]) if j["actions"] else None
 
@@ -1054,7 +1244,9 @@ class Report:
                 j["diff"] = {"level": "none", "files": [], "tests": [], "packages": [], "files_not_in_diff": []}
                 j["base_refs"], j["base_checked"], j["base_failed"] = [], 0, 0
                 j["pr_refs"], j["prs_checked"], j["prs_failed"] = [], 0, 0
-                j["class"], j["reason"] = UNKNOWN, "not a GitHub Actions job: no log to read"
+                j["class"] = UNKNOWN
+                j["reason"] = ("a failed commit status: its log is not on GitHub" if j.get("status")
+                               else "not a GitHub Actions job: no log to read")
                 continue
             j["diff"] = in_diff(f, files, complete=diff_complete)
             j["base_refs"], j["base_checked"], j["base_failed"] = self.base_refs(j["raw_name"], j["run_id"], f)
@@ -1073,7 +1265,7 @@ class Report:
             "legs": legs,
             "aggregates": aggregates,
             "classification": (overall([j["class"] for j in legs]) if jobs
-                               else UNKNOWN if cancelled else NONE),
+                               else UNKNOWN if cancelled or not statuses_read else NONE),
             "notes": self.notes,
         }
 
@@ -1153,6 +1345,9 @@ def render_text(rep):
                 out.append("  timeout: after %s, %s; running: %s" % (after, f.timeout_kind(), run))
             elif f.job_timeout:
                 out.append("  timeout: the job exceeded its time limit")
+            if f.hard_marks:
+                out.append("  other_failures: %d (a stopped or racing test process, another module, or the shard budget)"
+                           % len(f.hard_marks))
             if f.budget:
                 b = f.budget
                 over = "over" if b["sum"] > b["budget"] else "within"

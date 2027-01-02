@@ -196,7 +196,9 @@ class ParseLines(unittest.TestCase):
         self.assertEqual(f.files, ["pkg/z/z.go"])
         self.assertEqual(f.unsafe_paths, 2)
         self.assertEqual(f.unsafe_funcs, 1)
-        self.assertEqual(f.panic_func(), "pkg/z.Good")
+        # the first function was dropped: its caller is not the panic's place
+        self.assertIsNone(f.panic_func())
+        self.assertEqual(f.panic_places(), [""])
 
     def test_created_by_frame_names_the_starting_function(self):
         f = parse(PANIC_6844)
@@ -326,7 +328,7 @@ def ref(match, facts=None):
     """A run with the same failure; a strong match has every failure of `facts`."""
     cov = prf.covers(facts, facts) if facts else prf.NO_COVER
     if match not in prf.STRONG:
-        cov = dict(cov, tests=[])
+        cov = dict(cov, tests=[], tests_exact=[])
     return {"match": match, "job_id": 1, "common": [], "covers": cov}
 
 
@@ -678,6 +680,9 @@ class ReadErrors(unittest.TestCase):
     def base(self):
         a = {self.R + "pulls/5": {"number": 5, "state": "open", "head": {"sha": self.SHA}, "base": {"ref": "develop"}},
              self.R + "pulls/5/files?per_page=100&page=1": [],
+             self.R + "commits/%s/status?per_page=100&page=1" % self.SHA: {"state": "pending", "statuses": []},
+             self.R + "pulls/5/commits?per_page=100&page=1": [{"sha": self.SHA}],
+             self.R + "compare/%s...%s?per_page=1" % (self.SHA, "f" * 40): {"merge_base_commit": {"sha": "b" * 40}},
              self.R + "rules/branches/develop": [],
              self.R + "pulls?state=open&base=develop&per_page=30&sort=updated&direction=desc": []}
         return a
@@ -972,9 +977,139 @@ class ReadErrors(unittest.TestCase):
             a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": changed}]
             rep = self.build(a, logs)
             self.assertEqual(rep["classification"], prf.UNKNOWN, extra)
-            self.assertIn("not seen: " + missing, rep["legs"][0]["reason"])
+            self.assertIn(missing, rep["legs"][0]["reason"])
             self.with_queue_failure(a, logs, self.FLAKE + extra)
             self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT, extra)
+
+    # Every failure line of a leg must be seen on the other run: a shared flake
+    # beside one that is not seen there never makes the leg a base defect.
+    PKG = "FAIL\tgithub.com/cfgis/cfgms/pkg/a\t0.1s\n"
+
+    def test_every_other_failure_line_must_be_seen_too(self):
+        flake = self.FLAKE + [self.PKG]
+        panic = ["\n", "goroutine 7 [running]:\n", "github.com/cfgis/cfgms/pkg/a.Mine(0x1)\n",
+                 "\t/w/cfgms/cfgms/pkg/a/a.go:9 +0x1\n"]
+        for extra in (["\u274c architecture violation in pkg/z\n"],
+                      ["##[error]coverage gate failed for pkg/z\n"],
+                      ["SHARD_BUDGET rest-1 sum=900.0s budget=480.0s\n"],
+                      ["make: *** [Makefile:12: lint] Error 1\n"],
+                      ["testing: race detected outside of test execution\n"],
+                      ["signal: killed\n"],
+                      ["FAIL\tgithub.com/cfgis/other/pkg/z\t0.1s\n"],
+                      ["fatal error: concurrent map writes\n"] + panic,
+                      ["progress 50%--- FAIL: TestMine (0.00s)\n", "    mine_test.go:3: y\n"]):
+            a, logs = self.weak_world(leg_log=extra + flake)
+            self.with_queue_failure(a, logs, flake)
+            self.assertEqual(self.build(a, logs)["classification"], prf.UNKNOWN, extra)
+            self.with_queue_failure(a, logs, extra + flake)
+            self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT, extra)
+
+    def test_the_text_of_an_other_failure_line_stays_in_the_data_block(self):
+        flake = self.FLAKE + [self.PKG]
+        a, logs = self.weak_world(leg_log=["\u274c forged prose\n"] + flake)
+        self.with_queue_failure(a, logs, flake)
+        text = prf.render_text(self.build(a, logs))
+        self.assertIn("not seen: 1 other failure lines", text)
+        self.assertEqual([ln for ln in text.splitlines() if "forged prose" in ln], ["| \u274c forged prose"])
+
+    @staticmethod
+    def failing(name, error, pkg="a", line=3):
+        return ["--- FAIL: %s (0.00s)\n" % name, "    %s_test.go:%d: \n" % (pkg, line),
+                "        \tError:      \t%s\n" % error, "FAIL\tgithub.com/cfgis/cfgms/pkg/%s\t0.1s\n" % pkg]
+
+    def verdict(self, leg, base, changed):
+        a, logs = self.weak_world(leg_log=leg)
+        self.with_queue_failure(a, logs, base)
+        a[self.R + "pulls/5/files?per_page=100&page=1"] = [{"filename": changed}]
+        return self.build(a, logs)["classification"]
+
+    def test_a_base_match_in_a_changed_package_needs_the_same_error(self):
+        db = "open the run store: database is locked"
+        mine = "the slice broke this lookup badly"
+        for changed, other in (("pkg/a/a_test.go", prf.IN_SLICE), ("pkg/a/a.go", prf.UNKNOWN)):
+            self.assertEqual(self.verdict(self.failing("TestX", db), self.failing("TestX", db), changed),
+                             prf.LIKELY_BASE_DEFECT)
+            self.assertEqual(self.verdict(self.failing("TestX", mine), self.failing("TestX", db), changed), other)
+            # a text that many assertions share: only at the same line
+            self.assertEqual(self.verdict(self.failing("TestX", "Should be true"),
+                                          self.failing("TestX", "Should be true", line=9), changed), other)
+        # a hang here, a plain failure there
+        hang = ["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestX (9m50s)\n", "\n", self.PKG]
+        self.assertEqual(self.verdict(hang, self.failing("TestX", db), "pkg/a/a.go"), prf.UNKNOWN)
+
+    def test_the_same_test_name_in_another_package_is_another_test(self):
+        err = "open the run store: database is locked"
+        base = self.failing("TestX", err, pkg="b") + ["FAIL\tgithub.com/cfgis/cfgms/pkg/a\t0.1s\n"]
+        self.assertEqual(self.verdict(self.failing("TestX", err), base, "docs/a.md"), prf.UNKNOWN)
+
+    def test_a_weak_match_needs_a_telling_error_and_an_untouched_package(self):
+        err = "open the run store: database is locked"
+        self.assertEqual(self.verdict(self.failing("TestX", err), self.failing("TestY", err, pkg="b"), "docs/a.md"),
+                         prf.LIKELY_BASE_DEFECT)
+        self.assertEqual(self.verdict(self.failing("TestX", err), self.failing("TestY", err, pkg="b"), "pkg/a/a.go"),
+                         prf.UNKNOWN)
+        for common in ("Condition never satisfied", "An error is expected but got nil.",
+                       "Should NOT be empty, but was []", "context deadline exceeded"):
+            self.assertEqual(self.verdict(self.failing("TestX", common), self.failing("TestY", common, pkg="b"),
+                                          "docs/a.md"), prf.UNKNOWN, common)
+
+    def test_a_parents_own_failure_is_not_its_subtests(self):
+        sub = ["--- FAIL: TestT (0.00s)\n", "    --- FAIL: TestT/flaky (0.00s)\n", "        t_test.go:3: x\n"]
+        own = ["    t_test.go:50: mine\n"]
+        self.assertEqual(self.verdict(sub + own + [self.PKG], sub + [self.PKG], "docs/a.md"), prf.UNKNOWN)
+        self.assertEqual(self.verdict(sub + own + [self.PKG], sub + own + [self.PKG], "docs/a.md"),
+                         prf.LIKELY_BASE_DEFECT)
+
+    def test_a_hung_test_with_an_unprintable_name_is_no_budget_timeout(self):
+        log = ["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestX/it's_mine (9m50s)\n", "\n", self.PKG]
+        self.assertEqual(self.verdict(log, self.failing("TestY", "zzz"), "docs/a.md"), prf.UNKNOWN)
+
+    def test_a_timeouts_goroutine_dump_is_no_other_failure(self):
+        log = ["panic: test timed out after 10m0s\n", "\trunning tests:\n", "\t\tTestX (1s)\n", "\n"]
+        for i in range(40):
+            log += ["goroutine %d [running]:\n" % i, "main.f()\n", "\t/x/y.go:1 +0x1\n", "\n"]
+        f = prf.parse_log(log + [self.PKG])
+        self.assertEqual(f.hard_marks, [])
+        self.assertEqual(f.timeout_kind(), "budget")
+
+    def test_another_pr_that_holds_this_prs_commits_is_no_evidence(self):
+        a, logs = self.weak_world()
+        key = self.R + "compare/%s...%s?per_page=1" % (self.SHA, "f" * 40)
+        self.assertEqual(self.build(a, logs)["classification"], prf.LIKELY_BASE_DEFECT)
+        a[key] = {"merge_base_commit": {"sha": self.SHA}}
+        rep = self.build(a, logs)
+        self.assertEqual(rep["legs"][0]["pr_refs"][0]["match"], "stacked")
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+        del a[key]
+        rep = self.build(a, logs)
+        self.assertEqual(rep["legs"][0]["prs_failed"], 1)
+        self.assertEqual(rep["classification"], prf.UNKNOWN)
+
+    def test_a_failed_commit_status_is_a_leg(self):
+        key = self.R + "commits/%s/status?per_page=100&page=1" % self.SHA
+        rule = [{"type": "required_status_checks", "parameters": {"required_status_checks": [{"context": "validator"}]}}]
+        for state in ("failure", "error"):
+            # alone, and beside a leg that is a base defect
+            for runs in ([], [self.check_run(51, "leg", 9)]):
+                a, logs = self.weak_world()
+                a.update(self.checks(*runs))
+                a[self.R + "rules/branches/develop"] = rule
+                a[key] = {"statuses": [{"id": 88, "context": "validator", "state": state}]}
+                rep = self.build(a, logs)
+                self.assertEqual(rep["classification"], prf.UNKNOWN)
+                self.assertIn("LEG:88:run=-:required=yes:name=validator", prf.render_text(rep))
+                json.loads(prf.render_json(rep))
+        a, logs = self.weak_world()
+        a.update(self.checks())
+        a[self.R + "rules/branches/develop"] = rule
+        for statuses, pending, note in (([{"id": 88, "context": "validator", "state": "success"}], 0, False),
+                                        ([{"id": 88, "context": "validator", "state": "pending"}], 1, False), ([], 1, True)):
+            a[key] = {"statuses": statuses}
+            rep = self.build(a, logs)
+            self.assertEqual((rep["classification"], rep["pending"]), (prf.NONE, pending))
+            self.assertEqual("required check has no result on this head: validator" in rep["notes"], note)
+        del a[key]
+        self.assertEqual(self.build(a, logs)["classification"], prf.UNKNOWN)
 
     def test_a_weak_match_never_explains_a_second_failure(self):
         # one queue run has the flake, another only a different test of the flake's file
