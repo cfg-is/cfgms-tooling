@@ -729,6 +729,31 @@ test_token_report_suite() {
     rm -f "$out_file"
 }
 
+# Coverage suite for the report of which model wrote each slice
+# (.claude/tooling/metrics/slice_models.py).
+test_slice_models_suite() {
+    log_test "Testing report of the writer per slice (test_slice_models.py)..."
+
+    local test_script=".claude/tooling/metrics/tests/test_slice_models.py"
+
+    if [[ ! -f "$test_script" ]]; then
+        log_fail "test_slice_models.py: Not found"
+        return
+    fi
+
+    local out_file rc=0
+    out_file=$(mktemp)
+    python3 "$test_script" >"$out_file" 2>&1 || rc=$?
+
+    if [[ $rc -eq 0 ]]; then
+        log_pass "test_slice_models.py: All slice model tests passed"
+    else
+        log_fail "test_slice_models.py: Slice model tests failed (exit $rc)"
+        sed 's/^/    /' "$out_file" >&2
+    fi
+    rm -f "$out_file"
+}
+
 # Coverage suite for the helper-model gate (.claude/tooling/scripts/helper_model_gate.py):
 # helpers run on Sonnet; Opus needs an opus-class: or opus-after: line.
 test_helper_model_gate_suite() {
@@ -4291,6 +4316,7 @@ TOOLING_TABLE=(
     "test_security_review_cli:security-review"
     "test_bench_suite:claude-tooling"
     "test_token_report_suite:claude-tooling"
+    "test_slice_models_suite:claude-tooling"
     "test_helper_model_gate_suite:claude-tooling"
     "test_usage_db_suite:claude-tooling"
     "test_verify_pin_clean_suite:claude-tooling"

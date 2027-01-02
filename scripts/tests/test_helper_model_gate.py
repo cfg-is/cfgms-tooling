@@ -103,6 +103,20 @@ class GateTest(unittest.TestCase):
             r = self.call("opus", prompt=f"Build.\nopus-class: {c} -- reason here")
             self.assertEqual(r.returncode, 0, c)
 
+    def test_large_needs_ten_different_files_in_the_brief(self):
+        def brief(names):
+            return "Build.\nopus-class: large -- one rename\n" + "\n".join(f"- `{n}`" for n in names)
+
+        ten = [f"pkg/a/f{i}.go" for i in range(9)] + ["docs/x.md"]
+        self.assertEqual(self.call("opus", prompt=brief(ten)).returncode, 0)
+        self.assertEqual(self.call("opus", prompt=brief("/workspace/" + n for n in ten)).returncode, 0)
+        r = self.call("opus", prompt=brief(ten[:9]))
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("names 9", r.stderr)
+        # the same file again, in both spellings, and words that are no path do not count
+        same = ten[:9] + ten[:3] + ["/workspace/" + ten[0], "main.go", "pkg/a/", "and/or", "v1.2/3"]
+        self.assertEqual(self.call("opus", prompt=brief(same)).returncode, 2)
+
     def test_opus_after_accepted_for_real_sonnet_helper_by_name_and_id(self):
         self.assertEqual(self.call("opus", prompt=AFTER).returncode, 0)
         by_id = "Build.\nopus-after: a111 -- Sonnet failed the tests"
