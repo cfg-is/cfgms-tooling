@@ -37,6 +37,9 @@ spec.loader.exec_module(rr)
 
 HEAD_A = "a" * 40
 HEAD_B = "b" * 40
+# Two body hashes (review_record.body_sha256 of two PR bodies).
+B1 = rr.body_sha256("the claim: one file changes")
+B2 = rr.body_sha256("the claim: two files change")
 
 # `ps -a -q ...` prints one id per container; `inspect` prints
 # "<state> <exit code>" per container.
@@ -80,19 +83,29 @@ class Base(unittest.TestCase):
     def later(self, seconds=3600):
         os.environ["CFGMS_TEST_REVIEW_RECORD_NOW"] = str(time.time() + seconds)
 
-    def run_review(self, pr, head, verdict=None, raw=None):
+    def run_review(self, pr, head, verdict=None, raw=None, body=None, keyed=False):
         """start a run and leave a verdict in its outbox, as the container would."""
-        run_id, box = rr.start(str(pr), head)
+        run_id, box = rr.start(str(pr), head, body, keyed=keyed)
         if verdict is not None or raw is not None:
             with open(os.path.join(box, rr.VERDICT_FILE), "w") as fh:
                 fh.write(raw if raw is not None else json.dumps(verdict))
         return run_id, box
 
-    def passed(self, pr=7, head=HEAD_A):
-        return self.run_review(pr, head, {"pr": pr, "head": head, "verdict": "PASS", "findings": 0})
+    def passed(self, pr=7, head=HEAD_A, body=None):
+        return self.run_review(pr, head, {"pr": pr, "head": head, "verdict": "PASS", "findings": 0}, body=body)
 
-    def failed(self, pr=7, head=HEAD_A, findings=2):
-        return self.run_review(pr, head, {"pr": pr, "head": head, "verdict": "FAIL", "findings": findings})
+    def failed(self, pr=7, head=HEAD_A, findings=2, body=None):
+        return self.run_review(pr, head, {"pr": pr, "head": head, "verdict": "FAIL", "findings": findings},
+                               body=body)
+
+    def set_started(self, run_id, stamp):
+        """Set the start time of a pending run (to order runs of one second)."""
+        path = os.path.join(self.base, "pending", run_id + ".json")
+        with open(path) as fh:
+            rec = json.load(fh)
+        rec["started_at"] = stamp
+        with open(path, "w") as fh:
+            json.dump(rec, fh)
 
     def record(self, run_id):
         with open(os.path.join(self.base, "runs", run_id + ".json")) as fh:
@@ -157,7 +170,8 @@ class ContainerReach(Base):
         with open(DISPATCH) as fh:
             src = fh.read()
         # the mount is built from `review_record.py start` output, checked to be <base>/outbox/<run_id>
-        self.assertIn('review_record.py" start "$pr_num" "$pr_head_review"', src)
+        self.assertIn('review_record.py" "$review_start_verb" "$pr_num" "$pr_head_review"', src)
+        self.assertIn('$is_keyed && review_start_verb=start-keyed', src)
         self.assertIn('[[ "${BASH_REMATCH[2]}" != */outbox/"${BASH_REMATCH[1]}" ]]', src)
         self.assertIn('review_outbox_mount=(-v "${review_outbox}:/review-verdict"', src)
         # no other mount names the record folder or its parts
@@ -412,11 +426,450 @@ class FailClosed(Base):
             r = subprocess.run([sys.executable, PATH] + args, capture_output=True, text=True, env=env)
             self.assertEqual(r.stdout.strip(), "unknown", args)
             self.assertNotEqual(r.returncode, 0, args)
-        r = subprocess.run([sys.executable, PATH, "start", "7", HEAD_A], capture_output=True, text=True, env=env)
+        r = subprocess.run([sys.executable, PATH, "start", "7", HEAD_A, B1], capture_output=True, text=True, env=env)
         self.assertRegex(r.stdout.strip(), r"^r[0-9]{8}T[0-9]{6}Z-7-[0-9a-f]{16} /.+/outbox/r[0-9TZ-]+[0-9a-f]{16}$")
+        # start needs the body hash, 64 lowercase hex characters
+        for args in (["start", "7", HEAD_A], ["start", "7", HEAD_A, "ABC"], ["start", "7", HEAD_A, B1.upper()]):
+            r = subprocess.run([sys.executable, PATH] + args, capture_output=True, text=True, env=env)
+            self.assertEqual(r.stdout.strip(), "", args)
+            self.assertNotEqual(r.returncode, 0, args)
 
     def test_no_folder_is_zero(self):
         self.assertEqual(rr.count("7", HEAD_A), (0, 0))
+
+
+#: One PR body (trailing newlines, a CRLF and a non-ASCII character) and its
+#: body hash, pinned: the Python helper and the bash form must both give it.
+FIXED_BODY = "Fixes nothing.\n\nThe claim: one file — `a.md`.\r\n\n\n"
+FIXED_BODY_SHA = "0c822d6ff47f8beef694cd161714e624fca8a3159fc73d14ba9c19ac7f47d588"
+
+# gh stand-in for _slice_review_is_stale: prints the PR JSON in GH_FIXTURE.
+FAKE_GH = '#!/usr/bin/env bash\ncat "$GH_FIXTURE"\n'
+
+
+class BodyHash(unittest.TestCase):
+    def test_one_body_one_hash_in_python_and_bash(self):
+        self.assertEqual(rr.body_sha256(FIXED_BODY), FIXED_BODY_SHA)
+        self.assertEqual(rr.body_sha256(FIXED_BODY.rstrip("\n")), FIXED_BODY_SHA)
+        with tempfile.TemporaryDirectory() as tmp:
+            body_file = os.path.join(tmp, "body")
+            with open(body_file, "w", encoding="utf-8", newline="") as fh:
+                fh.write(FIXED_BODY)
+            meta_file = os.path.join(tmp, "meta.json")
+            with open(meta_file, "w", encoding="utf-8") as fh:
+                json.dump({"body": FIXED_BODY}, fh)
+            # a plain sha256 of the body read through $(...): the same value
+            r = subprocess.run(["bash", "-c", 'body=$(cat "$1"); printf \'%s\' "$body" | sha256sum | cut -d\' \' -f1',
+                                "_", body_file], capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip(), FIXED_BODY_SHA)
+            # agent-dispatch.sh _body_sha256, with the body read as review-pr reads it
+            r = subprocess.run(["bash", "-c", 'source "$1" 2>/dev/null; body=$(jq -r \'.body // ""\' "$2"); '
+                                '_body_sha256 "$body"', "_", DISPATCH, meta_file],
+                               capture_output=True, text=True)
+            self.assertEqual(r.stdout.strip().splitlines()[-1], FIXED_BODY_SHA)
+            # the hash subcommand, the body on stdin
+            r = subprocess.run([sys.executable, PATH, "hash"], input=FIXED_BODY.encode("utf-8"),
+                               capture_output=True)
+            self.assertEqual(r.stdout.decode().strip(), FIXED_BODY_SHA)
+
+    def bash_hash(self, printf_format):
+        """agent-dispatch.sh _body_sha256 of the body printf <format> makes,
+        read through $(...) as review-pr and po-act.sh read a body."""
+        r = subprocess.run(["bash", "-c", 'source "$1" 2>/dev/null; body=$(printf "$2" 2>/dev/null); '
+                            '_body_sha256 "$body" 2>/dev/null', "_", DISPATCH, printf_format],
+                           capture_output=True, text=True)
+        return r.stdout.strip().splitlines()[-1]
+
+    def test_a_nul_is_dropped_in_both_paths(self):
+        want = rr.body_sha256("a\0b\n\n")
+        self.assertEqual(want, rr.body_sha256("ab"))
+        self.assertEqual(self.bash_hash("a\\0b\\n\\n"), want)
+        r = subprocess.run([sys.executable, PATH, "hash"], input=b"a\0b\n", capture_output=True)
+        self.assertEqual(r.stdout.decode().strip(), want)
+
+    def test_a_lone_surrogate_never_raises_and_matches_the_bash_path(self):
+        # GitHub's "\ud800" reaches bash through gh (Go JSON) as U+FFFD
+        want = rr.body_sha256("x\ud800y")
+        self.assertRegex(want, rr.BODY_RE)
+        self.assertEqual(want, rr.body_sha256("x�y"))
+        self.assertEqual(want, rr.body_sha256(json.loads('"x\\ud800y"')))
+        self.assertEqual(self.bash_hash("x\\357\\277\\275y"), want)
+        # an invalid UTF-8 byte on stdin is U+FFFD too
+        r = subprocess.run([sys.executable, PATH, "hash"], input=b"x\xffy", capture_output=True)
+        self.assertEqual(r.stdout.decode().strip(), want)
+        # a valid surrogate pair is one character, not two U+FFFD
+        self.assertEqual(rr.body_sha256("😀"), rr.body_sha256("\U0001F600"))
+        self.assertNotEqual(rr.body_sha256("\U0001F600"), rr.body_sha256("��"))
+
+
+class BodyRecords(Base):
+    """The body hash of the PR body a run was started with (cfgms-tooling
+    #205): in the pending and the counted record, a count filter, and
+    body-changed."""
+
+    def test_start_writes_the_body_and_collect_copies_it(self):
+        run_id, _ = self.passed(body=B1)
+        with open(os.path.join(self.base, "pending", run_id + ".json")) as fh:
+            pend = json.load(fh)
+        self.assertEqual(pend["body"], B1)
+        self.later()
+        rr.collect()
+        rec = self.record(run_id)
+        self.assertEqual((rec["body"], rec["started_at"], rec["verdict"]), (B1, pend["started_at"], "PASS"))
+        with self.assertRaises(ValueError):
+            rr.start("7", HEAD_A, "not a hash")
+
+    def test_count_with_a_body_counts_only_runs_of_that_body(self):
+        self.passed(body=B1)
+        self.failed(body=B1)
+        self.later()
+        self.assertEqual(rr.count("7", HEAD_A), (1, 1))  # no body: as before
+        self.assertEqual(rr.count("7", HEAD_A, B1), (1, 1))
+        self.assertEqual(rr.count("7", HEAD_A, B2), (0, 0))
+        self.passed(body=B2)
+        self.assertEqual(rr.count("7", HEAD_A, B2), (1, 0))
+        self.passed(body=B2)
+        self.assertEqual(rr.count("7", HEAD_A, B2), (2, 0))
+        env = dict(os.environ)
+        r = subprocess.run([sys.executable, PATH, "count", "7", HEAD_A, B2], capture_output=True, text=True, env=env)
+        self.assertEqual(r.stdout.strip(), "pass=2 fail=0")
+        r = subprocess.run([sys.executable, PATH, "count", "7", HEAD_A, B1], capture_output=True, text=True, env=env)
+        self.assertEqual(r.stdout.strip(), "pass=1 fail=1")
+
+    def test_a_record_without_a_body_never_matches_one(self):
+        self.passed()
+        self.failed()
+        self.later()
+        self.assertEqual(rr.count("7", HEAD_A), (1, 1))
+        for body in (B1, B2):
+            self.assertEqual(rr.count("7", HEAD_A, body), (0, 0))
+        self.assertEqual(rr.body_changed("7", HEAD_A, B1), "unknown")
+
+    def test_body_changed_reads_the_newest_run_of_the_head(self):
+        self.assertEqual(rr.body_changed("7", HEAD_A, B1), "unknown")  # no folder
+        a, _ = self.failed(body=B1)
+        # pending
+        self.assertEqual(rr.body_changed("7", HEAD_A, B1), "no")
+        self.assertEqual(rr.body_changed("7", HEAD_A, B2), "yes")
+        # another head or PR: no record
+        self.assertEqual(rr.body_changed("7", HEAD_B, B2), "unknown")
+        self.assertEqual(rr.body_changed("8", HEAD_A, B2), "unknown")
+        b, _ = self.failed(body=B2)
+        self.set_started(a, "2026-12-01T00:00:00Z")
+        self.set_started(b, "2026-12-01T00:00:01Z")
+        self.assertEqual(rr.body_changed("7", HEAD_A, B2), "no")
+        self.assertEqual(rr.body_changed("7", HEAD_A, B1), "yes")
+        # counted: the same answer
+        self.later()
+        rr.collect()
+        self.assertEqual(os.listdir(os.path.join(self.base, "pending")), [])
+        self.assertEqual(rr.body_changed("7", HEAD_A, B2), "no")
+        self.assertEqual(rr.body_changed("7", HEAD_A, B1), "yes")
+        # a newer run with no body hash: unknown
+        c, _ = self.failed()
+        self.set_started(c, "2026-12-01T00:00:02Z")
+        self.assertEqual(rr.body_changed("7", HEAD_A, B2), "unknown")
+
+    def test_body_changed_command_line(self):
+        env = dict(os.environ)
+        self.failed(body=B1)
+        for body, want in ((B1, "no"), (B2, "yes")):
+            r = subprocess.run([sys.executable, PATH, "body-changed", "7", HEAD_A, body],
+                               capture_output=True, text=True, env=env)
+            self.assertEqual((r.stdout.strip(), r.returncode), (want, 0))
+        for args in (["body-changed", "7", HEAD_A], ["body-changed", "7", HEAD_A, "xyz"],
+                     ["body-changed", "7", "abc", B1]):
+            r = subprocess.run([sys.executable, PATH] + args, capture_output=True, text=True, env=env)
+            self.assertEqual(r.stdout.strip(), "unknown", args)
+            self.assertNotEqual(r.returncode, 0, args)
+
+    def test_cancel_drops_a_run_that_never_started(self):
+        run_id, box = self.failed(body=B1)
+        r = subprocess.run([sys.executable, PATH, "cancel", run_id], capture_output=True, text=True,
+                           env=dict(os.environ))
+        self.assertEqual(r.returncode, 0)
+        self.assertFalse(os.path.lexists(os.path.join(self.base, "pending", run_id + ".json")))
+        self.assertFalse(os.path.lexists(box))
+        self.assertEqual(rr.body_changed("7", HEAD_A, B2), "unknown")
+
+
+class BodyChangedFailsClosed(Base):
+    """An untrusted record folder: body-changed prints "unknown", and both
+    layers (agent-dispatch.sh _slice_review_is_stale and the preflight's
+    _reviewed_head) refuse the re-review of a FAILed head."""
+
+    def setUp(self):
+        super().setUp()
+        self.gh_dir = os.path.join(self.tmp.name, "bin")
+        os.mkdir(self.gh_dir)
+        with open(os.path.join(self.gh_dir, "gh"), "w") as fh:
+            fh.write(FAKE_GH)
+        os.chmod(os.path.join(self.gh_dir, "gh"), 0o700)
+        self.fixture = os.path.join(self.tmp.name, "pr.json")
+        body = ("<!-- cfgms-acceptance-review -->\n## Acceptance Review — FAIL\nReviewed head: %s\n\nthe body"
+                % HEAD_A)
+        with open(self.fixture, "w") as fh:
+            json.dump({"comments": [{"createdAt": "2026-12-01T10:00:00Z", "author": {"login": "pipeline"},
+                                     "body": body}]}, fh)
+        # the head was reviewed with body B1; the body is now B2
+        self.failed(body=B1)
+
+    def dispatch_layer(self):
+        """(exit code, output) of _slice_review_is_stale 7 HEAD_A B2."""
+        env = dict(os.environ, GH_FIXTURE=self.fixture, PATH=self.gh_dir + os.pathsep + os.environ["PATH"])
+        r = subprocess.run(["bash", "-c", 'source "$1" 2>/dev/null\n'
+                            '_check_author_permission() { echo internal; }\n'
+                            '_slice_review_is_stale 7 "$2" "$3"', "_", DISPATCH, HEAD_A, B2],
+                           capture_output=True, text=True, env=env)
+        return r.returncode, r.stdout.strip()
+
+    def preflight_layer(self):
+        """_reviewed_head of the preflight for the same PR."""
+        pf_path = os.path.join(SCRIPT_DIR, "..", "po-cycle-preflight.py")
+        spec_pf = importlib.util.spec_from_file_location("preflight_205", pf_path)
+        pf = importlib.util.module_from_spec(spec_pf)
+        spec_pf.loader.exec_module(pf)
+        return pf._reviewed_head({"pr": 7, "head_oid": HEAD_A, "latest_review_verdict": "fail",
+                                  "latest_review_head": HEAD_A, "body_sha256": B2})
+
+    def test_a_trusted_folder_lets_both_layers_review_again(self):
+        self.assertEqual(self.dispatch_layer()[0], 1)
+        self.assertFalse(self.preflight_layer())
+
+    def test_an_untrusted_folder_is_unknown_and_both_layers_refuse(self):
+        os.chmod(self.base, 0o777)
+        try:
+            r = subprocess.run([sys.executable, PATH, "body-changed", "7", HEAD_A, B2],
+                               capture_output=True, text=True, env=dict(os.environ))
+            self.assertEqual(r.stdout.strip(), "unknown")
+            with self.assertRaises(rr.Untrusted):
+                rr.body_changed("7", HEAD_A, B2)
+            self.assertEqual(self.dispatch_layer(), (0, "head_already_reviewed"))
+            self.assertTrue(self.preflight_layer())
+        finally:
+            os.chmod(self.base, 0o700)
+
+
+class PrivateFindings(Base):
+    """The private findings of a review of a keyed slice: `collect` copies the
+    reviewer's private-findings.md to <base>/private/<run_id>.md (no link
+    followed, size cap, valid UTF-8; the folder is 0700 and never mounted)."""
+
+    TEXT = "Finding 1: a plain note for the owner.\nFinding 2: another one é中.\n"
+
+    def with_findings(self, data, verdict="PASS", findings=0, pr=7, head=HEAD_A, keyed=True):
+        run_id, box = self.run_review(pr, head, {"pr": pr, "head": head, "verdict": verdict, "findings": findings},
+                                      keyed=keyed)
+        if data is not None:
+            with open(os.path.join(box, rr.PRIVATE_FILE), "wb") as fh:
+                fh.write(data if isinstance(data, bytes) else data.encode("utf-8"))
+        return run_id, box
+
+    def copy_path(self, run_id):
+        return os.path.join(self.base, rr.PRIVATE_DIR, run_id + ".md")
+
+    def test_a_findings_file_is_copied_private_and_the_outbox_is_cleared(self):
+        run_id, box = self.with_findings(self.TEXT, "FAIL", 2)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        dest = self.copy_path(run_id)
+        with open(dest, "rb") as fh:
+            self.assertEqual(fh.read(), self.TEXT.encode("utf-8"))
+        self.assertEqual(stat.S_IMODE(os.lstat(dest).st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(os.lstat(os.path.join(self.base, rr.PRIVATE_DIR)).st_mode), 0o700)
+        self.assertFalse(os.path.lexists(box))
+        # the counted record holds the verdict, never the text
+        self.assertEqual(self.record(run_id)["verdict"], "FAIL")
+        with open(os.path.join(self.base, "runs", run_id + ".json")) as fh:
+            self.assertNotIn("Finding", fh.read())
+
+    def test_no_findings_file_makes_no_private_folder(self):
+        run_id, _ = self.with_findings(None)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(os.path.join(self.base, rr.PRIVATE_DIR)))
+
+    def test_a_link_is_not_followed(self):
+        secret = os.path.join(self.tmp.name, "secret.txt")
+        with open(secret, "w") as fh:
+            fh.write("outside text\n")
+        run_id, box = self.with_findings(None)
+        os.symlink(secret, os.path.join(box, rr.PRIVATE_FILE))
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(self.copy_path(run_id)))
+        # the verdict is still counted
+        self.assertEqual(self.record(run_id)["verdict"], "PASS")
+
+    def test_a_file_over_the_cap_is_not_copied(self):
+        run_id, _ = self.with_findings(b"a" * (rr.PRIVATE_MAX + 1))
+        at_cap, _ = self.with_findings(b"b" * rr.PRIVATE_MAX, pr=8)
+        self.later()
+        self.assertEqual(rr.collect(), 2)
+        self.assertFalse(os.path.lexists(self.copy_path(run_id)))
+        self.assertTrue(os.path.isfile(self.copy_path(at_cap)))
+
+    def test_bad_utf8_and_nul_are_not_copied(self):
+        bad, _ = self.with_findings(b"ok text \xff\xfe broken\n")
+        nul, _ = self.with_findings("ok text\0more\n", pr=8)
+        self.later()
+        self.assertEqual(rr.collect(), 2)
+        self.assertFalse(os.path.lexists(self.copy_path(bad)))
+        self.assertFalse(os.path.lexists(self.copy_path(nul)))
+
+    def test_a_directory_in_place_of_the_file_is_not_copied(self):
+        run_id, box = self.with_findings(None)
+        os.mkdir(os.path.join(box, rr.PRIVATE_FILE))
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(self.copy_path(run_id)))
+
+    def test_an_open_private_folder_refuses_and_the_run_stays_pending(self):
+        run_id, box = self.with_findings(self.TEXT)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        self.later()
+        self.assertEqual(rr.collect(), 0)
+        # nothing was lost: the run is still pending and its outbox is there
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "pending", run_id + ".json")))
+        self.assertTrue(os.path.isfile(os.path.join(box, rr.PRIVATE_FILE)))
+        self.assertFalse(os.path.lexists(os.path.join(self.base, "runs", run_id + ".json")))
+        self.assertEqual(os.listdir(os.path.join(self.base, rr.PRIVATE_DIR)), [])
+        # a folder that others can only read is refused too (not readable by other users)
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o750)
+        self.assertEqual(rr.collect(), 0)
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o700)
+        self.assertEqual(rr.collect(), 1)
+        self.assertTrue(os.path.isfile(self.copy_path(run_id)))
+
+    def test_a_private_folder_that_is_a_link_refuses(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        elsewhere = os.path.join(self.tmp.name, "elsewhere")
+        os.mkdir(elsewhere, 0o700)
+        os.symlink(elsewhere, os.path.join(self.base, rr.PRIVATE_DIR))
+        self.later()
+        self.assertEqual(rr.collect(), 0)
+        self.assertEqual(os.listdir(elsewhere), [])
+
+    def test_a_copy_is_never_replaced(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o700)
+        with open(self.copy_path(run_id), "w") as fh:
+            fh.write("first copy\n")
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        with open(self.copy_path(run_id)) as fh:
+            self.assertEqual(fh.read(), "first copy\n")
+
+    def test_the_findings_are_kept_when_the_reviewer_exited_with_an_error(self):
+        # the verdict is NONE (not counted), but the owner still needs the notes
+        run_id, _ = self.with_findings(self.TEXT)
+        os.environ["FAKE_DOCKER_STATES"] = "exited:1"
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertEqual(self.record(run_id)["verdict"], "NONE")
+        self.assertTrue(os.path.isfile(self.copy_path(run_id)))
+
+    # ---- keyed runs only, the field, and one bad folder stops one run only
+
+    def test_a_run_that_is_not_keyed_copies_nothing_and_has_no_field(self):
+        run_id, box = self.with_findings(self.TEXT, keyed=False)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertFalse(os.path.lexists(os.path.join(self.base, rr.PRIVATE_DIR)))
+        self.assertNotIn("private_findings", self.record(run_id))
+
+    def test_the_start_record_says_keyed_only_for_a_keyed_run(self):
+        a, _ = rr.start("7", HEAD_A, keyed=True)
+        b, _ = rr.start("8", HEAD_A)
+        for rid, want in ((a, True), (b, None)):
+            with open(os.path.join(self.base, "pending", rid + ".json")) as fh:
+                self.assertEqual(json.load(fh).get("keyed"), want)
+
+    def test_the_command_start_keyed_marks_the_run(self):
+        r = subprocess.run([sys.executable, "-I", PATH, "start-keyed", "7", HEAD_A, "a" * 64],
+                           capture_output=True, text=True, env=dict(os.environ))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        files = os.listdir(os.path.join(self.base, "pending"))
+        self.assertEqual(len(files), 1, (r.stdout, files))
+        with open(os.path.join(self.base, "pending", files[0])) as fh:
+            self.assertIs(json.load(fh).get("keyed"), True)
+
+    def test_the_field_says_copied_dropped_or_none(self):
+        copied, _ = self.with_findings(self.TEXT, pr=7)
+        dropped, _ = self.with_findings(b"bad \xff text", pr=8)
+        none, _ = self.with_findings(None, pr=9)
+        self.later()
+        self.assertEqual(rr.collect(), 3)
+        self.assertEqual(self.record(copied)["private_findings"], "copied")
+        self.assertEqual(self.record(dropped)["private_findings"], "dropped")
+        self.assertEqual(self.record(none)["private_findings"], "none")
+
+    def test_one_untrusted_private_folder_stops_only_its_own_run(self):
+        keyed, _ = self.with_findings(self.TEXT, pr=7)
+        plain, _ = self.with_findings(None, pr=8, keyed=False)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        os.chmod(os.path.join(self.base, rr.PRIVATE_DIR), 0o755)
+        self.later()
+        self.assertEqual(rr.collect(), 1)
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "pending", keyed + ".json")))
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "runs", plain + ".json")))
+
+    def test_the_private_folder_must_be_a_directory(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        with open(os.path.join(self.base, rr.PRIVATE_DIR), "w") as fh:
+            fh.write("a file")
+        self.later()
+        self.assertEqual(rr.collect(), 0)
+        self.assertTrue(os.path.isfile(os.path.join(self.base, "pending", run_id + ".json")))
+
+    def test_the_private_folder_must_belong_to_this_user(self):
+        run_id, _ = self.with_findings(self.TEXT)
+        os.mkdir(os.path.join(self.base, rr.PRIVATE_DIR), 0o700)
+        # the other folders are trusted by name here: only the private folder is under test
+        saved = rr._trusted_dir
+        rr._trusted_dir = lambda path: None
+        os.environ["CFGMS_TEST_REVIEW_RECORD_UID"] = str(os.geteuid() + 1)
+        try:
+            self.later()
+            self.assertEqual(rr.collect(), 0)
+            os.environ.pop("CFGMS_TEST_REVIEW_RECORD_UID")
+            self.assertEqual(rr.collect(), 1)
+        finally:
+            rr._trusted_dir = saved
+
+    def test_the_private_folder_mode_is_checked_for_group_and_other(self):
+        for mode in (0o710, 0o701, 0o770, 0o707, 0o750, 0o705):
+            run_id, _ = self.with_findings(self.TEXT, pr=int(mode))
+            d = os.path.join(self.base, rr.PRIVATE_DIR)
+            if not os.path.isdir(d):
+                os.mkdir(d, 0o700)
+            os.chmod(d, mode)
+            self.later()
+            self.assertEqual(rr.collect(), 0, oct(mode))
+            os.chmod(d, 0o700)
+            self.assertEqual(rr.collect(), 1, oct(mode))
+
+    def test_the_size_limit_is_the_wake_note_cap_and_the_prompt_stays_under_it(self):
+        spec2 = importlib.util.spec_from_file_location(
+            "retry_rule_t", os.path.join(SCRIPT_DIR, "..", "fsm", "retry_rule.py"))
+        rule = importlib.util.module_from_spec(spec2)
+        spec2.loader.exec_module(rule)
+        self.assertEqual(rr.PRIVATE_MAX, rule.NOTE_MAX_BYTES)
+        with open(DISPATCH) as fh:
+            src = fh.read()
+        m = re.search(r"private-findings\.md\\`[^\n]*\n\s+(\d+) KiB", src)
+        self.assertIsNotNone(m)
+        self.assertLessEqual(int(m.group(1)) * 1024, rr.PRIVATE_MAX)
+
+    def test_no_container_mount_names_the_private_folder(self):
+        with open(DISPATCH) as fh:
+            src = fh.read()
+        mounts = [ln for ln in src.splitlines()
+                  if re.search(r"-v\s+\"[^\"]*(/private|PRIVATE_DIR|review-verdicts)", ln)]
+        self.assertEqual(mounts, [])
+        # the only record-folder mount is the one outbox, at /review-verdict
+        self.assertEqual(len([ln for ln in src.splitlines() if ":/review-verdict" in ln and "-v" in ln]), 1)
 
 
 class Wiring(unittest.TestCase):
@@ -431,6 +884,11 @@ class Wiring(unittest.TestCase):
         files = src[src.index("TOOLING_SNAPSHOT_FILES = ("):]
         files = files[:files.index("\n)")]
         self.assertIn('"scripts/review_record.py"', files)
+        # lib/public-text-check.py imports these two; a keyed comment in a run needs them
+        self.assertIn('"scripts/private_review.py"', files)
+        self.assertIn('"scripts/keyed_branch.py"', files)
+        for name in ("private_review.py", "keyed_branch.py"):
+            self.assertTrue(os.path.isfile(os.path.join(SCRIPT_DIR, "..", name)), name)
 
 
 if __name__ == "__main__":

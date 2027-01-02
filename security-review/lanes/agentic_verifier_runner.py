@@ -60,7 +60,12 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import approved_models  # noqa: E402
 
 # The in-container daemon started by investigator-entrypoint.sh, NOT the host's.
 OLLAMA_BASE_URL = os.environ.get(
@@ -134,6 +139,8 @@ class OpenCodeRunner:
     def __init__(self, work_dir: str, project_dir: str,
                  model: str = DEFAULT_MODEL, base_url: str = OLLAMA_BASE_URL,
                  runner=subprocess.run):
+        # Refused before any config or process exists (approved_models.py).
+        approved_models.require("ollama", model)
         self.work_dir = os.path.realpath(work_dir)
         self.project_dir = project_dir
         self.model = model

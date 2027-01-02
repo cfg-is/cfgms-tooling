@@ -75,6 +75,7 @@ _bootstrap_harness_imports()
 
 import agentic_verifier as av  # noqa: E402  (strip_ansi, count_tool_calls)
 import agentic_verifier_runner as avr  # noqa: E402
+import approved_models  # noqa: E402
 import atomic_write  # noqa: E402
 import harness_runner  # noqa: E402
 
@@ -194,7 +195,11 @@ def call_opencode_agent(model: str, prompt: str, raw_path: str, *, repo_root: "s
     Investigate with tools; if no answer, continue the same session with tools
     denied and demand one. `exit_code` is 0 only when an answer was extracted
     and written: a turn that exits 0 having printed nothing is a failure here,
-    as everywhere else in this harness."""
+    as everywhere else in this harness.
+
+    The model list (approved_models.py) is asked first, here, so that no
+    caller can forget it."""
+    approved_models.require("opencode_agent", model)
     repo_root = repo_root or os.environ.get("CFGMS_SECURITY_REVIEW_REPO_ROOT", DEFAULT_REPO_ROOT)
     if make_runner is None:
         def make_runner(work_dir):
@@ -251,6 +256,10 @@ def main(argv: "list | None" = None) -> int:
     out_dir = os.environ.get("CFGMS_SECURITY_REVIEW_OUT_DIR", DEFAULT_OUT_DIR)
     repo_root = os.environ.get("CFGMS_SECURITY_REVIEW_REPO_ROOT", DEFAULT_REPO_ROOT)
     model = os.environ.get("CFGMS_SECURITY_REVIEW_MODEL", DEFAULT_MODEL)
+    refused = approved_models.refusal("opencode_agent", model)
+    if refused is not None:
+        print(refused, file=sys.stderr)
+        return 2
     run_lane(plan_dir, out_dir, repo_root, lane_id, model)
     return 0
 

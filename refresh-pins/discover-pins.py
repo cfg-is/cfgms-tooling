@@ -35,7 +35,13 @@ Discovery sources:
   (compose test services, Dockerfile FROM bases, workflow pre-pulls), each
   digest-pinned with a ghcr.io mirror name. Non-golang entries are emitted as
   `kind: "docker"` pins carrying `upstream_ref` and `mirror_name`; golang:
-  entries join the go-toolchain lockstep `locations[]` instead.
+  entries join the go-toolchain lockstep `locations[]` instead. A list-backed
+  pin's `locations[]` holds the list line first, then every line of a
+  git-tracked file (`git ls-files`; the list itself excepted) that names its
+  mirror ref `ghcr.io/cfg-is/ci-mirror/<mirror_name>:<tag>@<digest>` — a
+  Dockerfile FROM, a compose `image:`, a workflow pull or any other line. A
+  tracked line naming the same mirror name and tag at another digest is not a
+  location and is reported on stderr.
 - go.mod require blocks — every DIRECT module requirement, `kind: "gomod"`.
   Indirect requirements are deliberately not enumerated (334 of them here);
   their versions are chosen by MVS rather than by us, so the actionable signal
@@ -64,6 +70,7 @@ to anchor.
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
@@ -312,6 +319,85 @@ def _is_golang(image: str) -> bool:
     return image == "golang" or image.endswith("/golang")
 
 
+#: A mirror reference with a digest anywhere in a line:
+#: ghcr.io/cfg-is/ci-mirror/<mirror_name>:<tag>@sha256:<64 hex>.
+#: No registry or path segment may come just before it
+#: (evil.io/ghcr.io/cfg-is/... is another image), and no hex character after
+#: the digest (a 65th hex digit makes it another digest). A "-", ":" or "//"
+#: just before it is allowed: ${VAR:-<ref>} and docker://<ref> are real uses.
+_MIRROR_REF_RE = re.compile(
+    r"(?<![A-Za-z0-9._])(?<![A-Za-z0-9._-]/)"
+    + _MIRROR_PREFIX
+    + r"(?P<name>[^\s:@\"'`]+):(?P<tag>[^\s:@\"'`]+)@(?P<digest>sha256:[0-9a-f]{64})(?![0-9a-fA-F])"
+)
+
+
+def tracked_files(root: Path) -> list[Path]:
+    """Files `git ls-files` lists in root. A submodule is a gitlink, not a file.
+
+    Read as bytes and decoded with os.fsdecode: a tracked name that is not
+    UTF-8 must not crash the run.
+    """
+    result = subprocess.run(
+        ["git", "ls-files", "-z"], cwd=root, capture_output=True,
+    )
+    if result.returncode != 0:
+        return []
+    return [root / os.fsdecode(p) for p in result.stdout.split(b"\0") if p]
+
+
+def mirror_consumers(root: Path, entries: list[dict]) -> dict[tuple[str, str, str], list[dict]]:
+    """Every tracked line that names a list entry's mirror reference.
+
+    Keyed by (image, tag, digest) of the entry. A line names the entry when a
+    _MIRROR_REF_RE match in it has the entry's mirror name, tag and digest
+    exactly; a Dockerfile FROM, a compose image:, a workflow pull and a script
+    line all count, and a line counts once per entry. A line naming the
+    entry's mirror name and tag at a digest no list entry has is not a
+    location; it is reported on stderr instead, since it makes no pin and
+    report_tag_digest_drift() never sees it. .github/ci-images.yml itself is
+    the list, not a consumer. Files that are not UTF-8 are skipped.
+    """
+    exact: dict[tuple[str, str, str], tuple[str, str, str]] = {}
+    by_name_tag: dict[tuple[str, str], set[str]] = {}
+    for e in entries:
+        key = (e["image"], e["tag"], e["digest"])
+        exact[(e["mirror_name"], e["tag"], e["digest"])] = key
+        by_name_tag.setdefault((e["mirror_name"], e["tag"]), set()).add(e["digest"])
+    out: dict[tuple[str, str, str], list[dict]] = {}
+    if not exact:
+        return out
+    for f in tracked_files(root):
+        rel = f.relative_to(root).as_posix()
+        if rel == CI_IMAGES_PATH or not f.is_file() or f.is_symlink():
+            continue
+        try:
+            lines = f.read_text().splitlines()
+        except (UnicodeDecodeError, OSError):
+            continue
+        for i, line in enumerate(lines, 1):
+            if CI_MIRROR_REGISTRY not in line:
+                continue
+            for m in _MIRROR_REF_RE.finditer(line):
+                name, tag, digest = m.group("name"), m.group("tag"), m.group("digest")
+                key = exact.get((name, tag, digest))
+                if key is not None:
+                    loc = {"file": rel, "line": i, "match": line.strip()}
+                    bucket = out.setdefault(key, [])
+                    if loc not in bucket:
+                        bucket.append(loc)
+                    continue
+                listed = by_name_tag.get((name, tag))
+                if listed:
+                    print(f"discover-pins: WARNING {rel}:{i} mirror ref "
+                          f"{name}:{tag} pinned at {digest}, "
+                          f"{CI_IMAGES_PATH} entry has {' or '.join(sorted(listed))}",
+                          file=sys.stderr)
+    for bucket in out.values():
+        bucket.sort(key=lambda loc: (loc["file"], loc["line"]))
+    return out
+
+
 def discover_base_images(root: Path) -> list[dict]:
     """Container base images pinned by FROM lines, excluding golang:.
 
@@ -328,6 +414,13 @@ def discover_base_images(root: Path) -> list[dict]:
     digest as `current` because that is what Docker actually resolves; the tag
     is carried alongside for readability, since `alpine:3.23` can be repointed
     at a new digest without the tag changing.
+
+    A pin backed by a non-golang .github/ci-images.yml entry also lists, after
+    the list line, every line of a git-tracked file that names its mirror ref
+    (ghcr.io/cfg-is/ci-mirror/<mirror_name>:<tag>@<digest>), sorted by file
+    then line: the bump edits the list line and every consumer of that ref
+    together. A mirror ref never becomes a pin of its own (see
+    mirror_consumers()).
     """
     by_pin: dict[tuple[str, str, str], list[dict]] = {}
 
@@ -376,14 +469,20 @@ def discover_base_images(root: Path) -> list[dict]:
     # The CI image list: one entry per image CI pulls, including compose test
     # services no Dockerfile mentions. golang: entries belong to the
     # go-toolchain lockstep pin (discover_go_toolchain), same as above.
+    # Each list line is followed by every tracked line naming its mirror ref,
+    # so a bump story built from the pin names every line to edit.
     mirrors: dict[tuple[str, str, str], str] = {}
-    for e in read_ci_images(root):
-        if _is_golang(e["image"]):
-            continue
+    entries = [e for e in read_ci_images(root) if not _is_golang(e["image"])]
+    consumers = mirror_consumers(root, entries)
+    for e in entries:
         key = (e["image"], e["tag"], e["digest"])
-        by_pin.setdefault(key, []).append(
-            {"file": CI_IMAGES_PATH, "line": e["line"], "match": e["match"]}
-        )
+        bucket = by_pin.setdefault(key, [])
+        # The list line is where the bump starts, so it is always first, even
+        # ahead of a bare Dockerfile FROM of the same image.
+        bucket.insert(0, {"file": CI_IMAGES_PATH, "line": e["line"], "match": e["match"]})
+        for loc in consumers.get(key, []):
+            if loc not in bucket:
+                bucket.append(loc)
         mirrors[key] = e["mirror_name"]
 
     pins: list[dict] = []

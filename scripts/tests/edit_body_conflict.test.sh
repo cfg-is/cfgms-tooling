@@ -62,6 +62,8 @@ cat > "$FAKE_BIN/gh" <<'GH_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 S="$GH_STATE"
+# the keyed-slice target read (keyed_comment_guard): these targets are plain issues
+if [[ "${1:-}" == "api" && "${2:-}" == repos/*/issues/* ]]; then echo false; exit 0; fi
 [[ "${1:-}" == "issue" ]] || { echo "fake gh: only 'issue' supported: $*" >&2; exit 1; }
 verb="${2:-}"; shift 2
 body_file=""

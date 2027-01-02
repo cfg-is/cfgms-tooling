@@ -2,7 +2,7 @@
 
 Builds a real git repository + bare remote with a cfgms-shaped tree, an
 isolated HOME/runs/ledger/sessions layout under a temporary directory, and an
-environment whose PATH starts with scripts/tests/fsm_fakes (fake docker, gh,
+environment whose PATH starts with scripts/tests/fsm_fakes (fake podman, gh,
 git wrapper, systemd-creds, trufflehog, claude, make). Nothing here touches
 real docker, real claude or GitHub.
 """
@@ -20,6 +20,10 @@ FSM = TOOLING / "scripts" / "fsm"
 FAKES = TESTS / "fsm_fakes"
 SUPERVISOR = FSM / "supervisor.py"
 REAL_GIT = "/usr/bin/git"
+
+# A validator that times out in a test must not go on because this host is busy
+# (validator.extend_min; the supervisors a test starts inherit it).
+os.environ["CFGMS_VALIDATOR_EXTEND_MIN"] = "0"
 
 if str(FSM) not in sys.path:
     sys.path.insert(0, str(FSM))
@@ -55,8 +59,10 @@ def git(cwd, *args, env=None, check=True):
 
 
 class Fixture:
-    def __init__(self, name="fsm"):
-        self.root = Path(tempfile.mkdtemp(prefix=f"{name}-"))
+    def __init__(self, name="fsm", base=None):
+        # base: the directory the fixture is made in (None: the system's
+        # temporary directory)
+        self.root = Path(tempfile.mkdtemp(prefix=f"{name}-", dir=base))
         self.home = self.root / "home"
         self.home.mkdir()
         self.approvals = self.root / "protected-approvals"
@@ -152,14 +158,17 @@ class Fixture:
         self.board_item.write_text(json.dumps({"item_id": ITEM, "title": title, "body": body,
                                                "issue_num": n, "fields": fields or {}}))
 
-    def approve_protected(self, n, body):
-        """A person's approval record for the `## Protected Paths` section of
-        issue `n` (what `pipeline-helper.sh approve-protected` writes)."""
+    def approve_protected(self, n, body, title=None):
+        """A person's approval record for issue `n` with `body` and `title`
+        (default: the title of the issue in the fake gh state), what
+        `pipeline-helper.sh approve-protected` writes."""
         import protected_approval
         import supervisor
+        if title is None:
+            title = self.gh()["issues"][str(n)]["title"]
         pf = supervisor._load_preflight(str(TOOLING))
         sec = protected_approval.section_text(body, pf)
-        return protected_approval.write_record(n, body, pf, pf.extract_scope_paths(sec),
+        return protected_approval.write_record(n, title, body, pf, pf.extract_scope_paths(sec),
                                                str(self.approvals), repo=supervisor.REPO)
 
     def add_pr(self, number, branch, title, body="", draft=False, mergeable="MERGEABLE",
@@ -174,16 +183,24 @@ class Fixture:
     def plan(self, plan):
         self.plan_file.write_text(json.dumps(plan))
 
-    def records(self, tool=None):
-        if not self.log.exists():
+    @staticmethod
+    def _complete_records(path):
+        """The JSON records of a fake-tool log, one per line. A last line with
+        no newline is still being written by a fake and is left out; a
+        complete line that is not JSON raises (cfgms-tooling #189)."""
+        if not path.exists():
             return []
-        out = [json.loads(l) for l in self.log.read_text().splitlines() if l.strip()]
+        lines = path.read_text().split("\n")
+        # after the split, the last item is "" when the text ends with a
+        # newline, else the line still being written: drop it either way
+        return [json.loads(l) for l in lines[:-1] if l.strip()]
+
+    def records(self, tool=None):
+        out = self._complete_records(self.log)
         return [r for r in out if tool is None or r.get("tool") == tool]
 
     def git_calls(self):
-        if not self.gitlog.exists():
-            return []
-        return [json.loads(l) for l in self.gitlog.read_text().splitlines() if l.strip()]
+        return self._complete_records(self.gitlog)
 
     # --- env + CLI ------------------------------------------------------------
     def env(self, **extra):
@@ -203,6 +220,9 @@ class Fixture:
             "CFGMS_FSM_PIPELINE_HELPER": str(FAKES / "pipeline-helper.sh"),
             "CFGMS_FSM_AGENT_DISPATCH": str(FAKES / "agent-dispatch.sh"),
             "CFGMS_HOST_ID": "testhost",
+            # the fixture remote is built on develop: an explicit base branch
+            # (the default is main); a case that tests main passes it in extra
+            "CFGMS_BASE_BRANCH": "develop",
             # never the host's validator gate file or validator folder
             "CFGMS_VALIDATOR_GATE_FILE": str(self.root / "no-validator-gate"),
             "CFGMS_VALIDATOR_HOME": str(self.root / "validator-home"),
@@ -253,8 +273,10 @@ class Fixture:
         return self.runs / run_id
 
     def state_records(self, run_id, rtype=None):
-        recs = [json.loads(l) for l in (self.run_dir(run_id) / "state.jsonl").read_text().splitlines()
-                if l.strip()]
+        # A run that still goes on can be in the middle of its last line: what
+        # stands after the last line end is not a record yet.
+        lines = (self.run_dir(run_id) / "state.jsonl").read_text().split("\n")[:-1]
+        recs = [json.loads(l) for l in lines if l.strip()]
         return [r for r in recs if rtype is None or r.get("type") == rtype]
 
     def path_states(self, run_id):

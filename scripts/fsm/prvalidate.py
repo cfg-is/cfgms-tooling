@@ -19,7 +19,8 @@ checks (PR state, draft, base, author trust). `start` does, in order:
   3. capacity, under the host capacity lock (<home>/capacity.lock) held up
      to the run's owner record, and checked again in the run (step 5): the
      host capacity gate (kind `review`: the validator may use the shared
-     review reserve) and CFGMS_PR_VALIDATE_MAX (default 1) live PR/develop
+     review reserve; the validator that waits longest on this host goes
+     first, validator_queue.py) and CFGMS_PR_VALIDATE_MAX (default 2) live PR/develop
      runs (owner records of a living run, and running containers); full
      prints VALIDATE_DEFERRED:resources;
   4. the lease val-<target> (val-pr-N, val-develop); a living run of the same
@@ -79,11 +80,13 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import adapters      # noqa: E402
+import runtime       # noqa: E402
 import basebranch    # noqa: E402
 import gitops        # noqa: E402
 import publish       # noqa: E402
 import safefs        # noqa: E402
 import validator     # noqa: E402
+import validator_queue  # noqa: E402
 import validatorowners  # noqa: E402
 
 REPO = os.environ.get("CFGMS_REPO", "cfg-is/cfgms")
@@ -126,8 +129,8 @@ timeout_min = validatorowners.timeout_min
 
 
 def max_running():
-    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "1")
-    return int(v) if v.isdigit() else 1
+    v = os.environ.get("CFGMS_PR_VALIDATE_MAX", "2")
+    return int(v) if v.isdigit() else 2
 
 
 def remote_url():
@@ -489,7 +492,7 @@ def live_targets(home, svc):
     try:
         names = svc.docker.running_names("cfg-validate-")
     except Exception as exc:
-        raise Deferred(f"resources (docker ps failed: {adapters.one_line(exc)[:80]})")
+        raise Deferred(f"resources (podman ps failed: {adapters.one_line(exc)[:80]})")
     live = {n.removeprefix("cfg-validate-") for n in names
             if re.fullmatch(r"cfg-validate-(pr-[0-9]+|develop)", n)}
     live |= {t for t, r in home.owners().items() if owner_live(r)}
@@ -497,16 +500,23 @@ def live_targets(home, svc):
 
 
 def capacity_gate(home, svc, t):
-    """Call with home.lock("capacity") held, up to the owner record."""
-    if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
-        # kind "review": a validator may use the shared review reserve
-        ok, why = adapters.capacity_ok(kind="review")
-        if not ok:
-            raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
+    """Call with home.lock("capacity") held, up to the owner record. The
+    limit of PR validators comes first: a PR that waits for another PR's
+    validator asks for no slot, so it holds none in the validator queue."""
     others = live_targets(home, svc) - {t.name}
     limit = max_running()
     if len(others) >= limit:
         raise Deferred(f"resources (validators {len(others)}/{limit})")
+    if os.environ.get("CFGMS_AGENT_CAPACITY_GATE", "on") != "off":
+        # kind "review": a validator may use the shared review reserve. The
+        # name puts it in the host's validator queue (validator_queue.py)
+        os.environ[validator_queue.WAITER_ENV] = f"{t.name}@{t.sha}"
+        try:
+            ok, why = adapters.capacity_ok(kind="review")
+        finally:
+            os.environ.pop(validator_queue.WAITER_ENV, None)
+        if not ok:
+            raise Deferred(f"resources ({adapters.one_line(why)[:100]})")
 
 
 def take_lease(svc, t):
@@ -559,7 +569,11 @@ def start(home, svc, t, cache_mode="shared", seed=None, tooling_src=None, foregr
         # deferring older run (defer_run) compares its token and gives its
         # lease back under the same lock, so it cannot release this run's.
         with home.lock("owners"):
-            take_lease(svc, t)
+            try:
+                take_lease(svc, t)
+            except BaseException:
+                validator_queue.pause(t.name)    # it waits for the lease, not for a slot
+                raise
             try:
                 home.set_owner(t.name, {"token": token, "sha": t.sha, "started": now_iso(),
                                         "started_epoch": time.time()})
@@ -604,7 +618,8 @@ def describe(res, minutes):
         return "failure", (f"make test-agent-complete failed (exit {code}); "
                            "the log is on the validator host")
     if res.get("timed_out"):
-        why = f"timed out after {minutes} min"
+        # the limit, or the limit and its extension (validator.extend_min)
+        why = f"timed out after {max(minutes, res.get('duration_seconds', 0) // 60)} min"
     elif code is None:
         why = "the container did not start or could not be read"
     else:
@@ -625,7 +640,34 @@ def capacity_lock(home, wait):
     return lock
 
 
-def start_container(home, svc, t, argv, minutes):
+def renew_for_rerun(home, svc, t, token):
+    """Before a flake rerun, and before a run at its time limit goes on
+    (validator.run_validator `before_rerun`): renew
+    the lease val-<target> for a full TTL (timeout + 30 min, which covers the
+    rerun's capacity wait, at most RERUN_GATE_WAIT_SECS = 10 min by default,
+    and the rerun itself), and set `renewed_epoch` in this run's owner
+    record, so owner_live and the leftover prune count the run alive for
+    another TTL. False (no rerun) when the lease is not renewed, a newer run
+    owns the target, or the owners lock is busy."""
+    ttl = (timeout_min() + 30) * 60
+    try:
+        rs, _ = svc.helper.lease_renew(t.lease_key, ttl)
+    except Exception:
+        return False
+    if rs != "renewed":
+        return False
+    try:
+        with home.lock("owners"):
+            cur = home.owner(t.name)
+            if cur.get("token") != token:
+                return False
+            home.set_owner(t.name, dict(cur, renewed_epoch=time.time()))
+    except (Deferred, OSError):
+        return False
+    return True
+
+
+def start_container(home, svc, t, argv, minutes, token=None):
     """Check capacity again under the host capacity lock right before
     `docker run -d`, and hold the lock until the container exists.
 
@@ -634,13 +676,21 @@ def start_container(home, svc, t, argv, minutes):
     reviewer (kind `review` too) may have taken the last free slot since:
     the recheck defers this run then (Deferred), instead of both running at
     one free slot. The lock is released once `docker run -d` returned, or on
-    any other exit."""
+    any other exit.
+
+    A flake rerun first renews the run's lease and owner record
+    (renew_for_rerun with `token`; without a token there is no rerun)."""
     lock = capacity_lock(home, home.lock_wait if home.lock_wait is not None else LOCK_WAIT_SECS)
     try:
         capacity_gate(home, svc, t)
+        validator_queue.drop(t.name)             # it starts
         return validator.run_validator(svc.docker, argv, t.container, minutes,
                                        home.p("logs", f"{t.name}-{t.sha7}.log"),
-                                       on_started=lock.release)
+                                       on_started=lock.release,
+                                       flakes=getattr(getattr(svc, "gh", None),
+                                                      "open_flake_issues", None),
+                                       before_rerun=lambda: token is not None
+                                       and renew_for_rerun(home, svc, t, token))
     finally:
         lock.release()
 
@@ -749,7 +799,7 @@ def execute(home, svc, job_file):
                 return {"verdict": "superseded", "exit_code": None, "timed_out": False,
                         "duration_seconds": 0, "log_tail": ""}
             log(f"validator starts ({'shared' if shared else 'throwaway'} cache)")
-            res = start_container(home, svc, t, argv, minutes)
+            res = start_container(home, svc, t, argv, minutes, token=token)
     except Deferred as exc:
         deferred = "busy" if str(exc) == "busy" else "resources"
         log(f"deferred before the container started: {adapters.one_line(exc)[:200]}")
@@ -843,6 +893,7 @@ def note_deferral(home, sha, target, reason, now=None):
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
+    runtime.exit_if_unsupported()
     home = Home()
     svc = Services()
     if a.cmd == "_run":

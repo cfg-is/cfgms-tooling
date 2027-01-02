@@ -178,8 +178,8 @@ class TestFilters(Base):
         self.assertEqual(self.f.remote_show(self.f.remote_head(BRANCH), "src/passwd"), "")
 
     def test_protected_path_needs_scope(self):
-        s1 = [{"op": "write", "path": ".github/workflows/x.yml", "content": "on: push\n"}]
-        s2 = [{"op": "delete", "path": ".github/workflows/x.yml"},
+        s1 = [{"op": "write", "path": ".github/labeler.yml", "content": "x: y\n"}]
+        s2 = [{"op": "delete", "path": ".github/labeler.yml"},
               {"op": "write", "path": "src/new.go", "content": "package src\n"}]
         rc, out, rid = self.run_issue([s1, s2])
         self.assertEqual(rc, 0, out)
@@ -187,11 +187,23 @@ class TestFilters(Base):
 
     def test_protected_path_in_scope_passes(self):
         body = L.STORY_BODY.replace("- `src/new.go` — new file",
-                                    "- `src/new.go` — new file\n- `.github/workflows/x.yml` — CI")
-        s1 = [{"op": "write", "path": ".github/workflows/x.yml", "content": "on: push\n"}]
+                                    "- `src/new.go` — new file\n- `.github/labeler.yml` — CI")
+        s1 = [{"op": "write", "path": ".github/labeler.yml", "content": "x: y\n"}]
         rc, out, rid = self.run_issue([s1], body=body)
         self.assertEqual(rc, 0, out)
         self.assertNotIn("violation", [p[1] for p in self.f.path_states(rid)])
+
+    def test_new_workflow_file_in_scope_is_refused(self):
+        # a workflow file changes only on pin lines, whatever Files In Scope
+        # says (workflow_pins): a new one is built in an interactive session
+        body = L.STORY_BODY.replace("- `src/new.go` — new file",
+                                    "- `src/new.go` — new file\n- `.github/workflows/x.yml` — CI")
+        s1 = [{"op": "write", "path": ".github/workflows/x.yml", "content": "on: push\n"}]
+        s2 = [{"op": "delete", "path": ".github/workflows/x.yml"},
+              {"op": "write", "path": "src/new.go", "content": "package src\n"}]
+        rc, out, rid = self.run_issue([s1, s2], body=body)
+        self.assertEqual(rc, 0, out)
+        self.assert_rejected_then_fixed(rid, "a new CI file")
 
     def test_gitlink_change(self):
         s1 = [{"op": "nested_repo", "path": "vendor/sub"}]

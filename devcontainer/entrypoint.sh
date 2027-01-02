@@ -38,7 +38,7 @@ refuse_headless() {
 }
 
 if [[ $# -eq 0 ]]; then
-    echo "Usage: docker run ... cfg-agent:latest <command> [args...]" >&2
+    echo "Usage: podman run ... cfg-agent:latest <command> [args...]" >&2
     echo "       (runs <command> as the agent user behind the egress firewall)" >&2
     exit 2
 fi

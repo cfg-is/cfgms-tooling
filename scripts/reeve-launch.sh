@@ -43,6 +43,11 @@
 # session: a file it writes into ~/.claude can run on the host later. The
 # mounts and the two tokens limit what it does to GitHub, not to this host.
 #
+# Reeve accepts peer messages from other sessions: the launch command passes
+# --settings with crossSessionInbound set to accept (only for this session; the
+# shared ~/.claude/settings.json is not changed). A peer message is data, not a
+# founder decision.
+#
 # The host never runs git in cfgms-canon: the container can write that
 # clone's .git/config, and a config line (a filter, a credential helper) is a
 # program for the git that reads it. The container checks and updates canon
@@ -61,7 +66,7 @@ CONTAINER_SETUP="${CFGMS_REEVE_CONTAINER_SETUP:-$(dirname "$(realpath "$0")")/re
 
 STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/cfgms/reeve"
 TOKEN_DIR="${XDG_RUNTIME_DIR:?XDG_RUNTIME_DIR is not set}/cfgms-reeve"
-# The cfgms base branch (CFGMS_BASE_BRANCH, default develop): the branch the
+# The cfgms base branch (CFGMS_BASE_BRANCH, default main): the branch the
 # launcher's clone checks out.
 # shellcheck source=lib/base-branch.sh
 source "$(dirname "$(realpath "$0")")/lib/base-branch.sh"
@@ -88,24 +93,13 @@ REFRESH_SECS=2700 # 45 minutes; a token lives 60
 API="https://api.github.com"
 ACCEPT="Accept: application/vnd.github+json"
 
-# The container program: the same host setting as the pipeline scripts
-# (cfgms-tooling scripts/lib/container-runtime.sh). First match wins:
-# CFGMS_CONTAINER_RUNTIME, then the first word of
-# ~/.config/cfgms/container-runtime, then docker.
-RUNTIME="${CFGMS_CONTAINER_RUNTIME:-}"
-if [[ -z "$RUNTIME" && -r "${CFGMS_CONTAINER_RUNTIME_FILE:-$HOME/.config/cfgms/container-runtime}" ]]; then
-  read -r RUNTIME _ < "${CFGMS_CONTAINER_RUNTIME_FILE:-$HOME/.config/cfgms/container-runtime}" || true
-fi
-RUNTIME="${RUNTIME:-docker}"
-# In rootless podman the host user is root in the container. These options make
-# the host user and the image's `agent` user (uid 1000) the same user, and keep
-# the container starting as its own root for the firewall setup.
-RUNTIME_RUN_ARGS=()
-case "$RUNTIME" in
-  docker) ;;
-  podman) RUNTIME_RUN_ARGS=(--user 0 --userns=keep-id:uid=1000,gid=1000) ;;
-  *) echo "ERROR: unknown container runtime '$RUNTIME' (use docker or podman)" >&2; exit 2 ;;
-esac
+# The container program is podman (lib/container-runtime.sh, which stops on a
+# host that still selects docker). CFGMS_CONTAINER_RUN_ARGS: keep-id, --user 0
+# and --init for every `run`.
+# shellcheck source=lib/container-runtime.sh
+source "$(dirname "$(realpath "$0")")/lib/container-runtime.sh"
+RUNTIME=podman
+RUNTIME_RUN_ARGS=("${CFGMS_CONTAINER_RUN_ARGS[@]}")
 
 log() { printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"; }
 die() { echo "ERROR: $*" >&2; exit 1; }
@@ -214,9 +208,8 @@ prepare_cfgms_clone() {
 cmd_start() {
   need_tss start "$@"
 
-  # A new session starts with Reeve's read-first list. A continued session
-  # keeps its own thread and gets no new prompt.
-  local claude_args=("Start of session. Do your read-first list. Then tell the founder, in a few short lines, what waits for them.")
+  # No start prompt: Reeve waits for the founder and reads only on demand.
+  local claude_args=()
   case "${1:-}" in
     --continue) claude_args=(--continue) ;;
     --resume)
@@ -298,7 +291,7 @@ cmd_start() {
     --cap-add NET_ADMIN
     --entrypoint /bin/bash
     "$IMAGE"
-    -c 'setup-env.sh && runuser -u agent -- reeve-container-setup.sh && exec runuser -u agent -- env PATH="/home/agent/.local/reeve-bin:$PATH" claude --dangerously-skip-permissions --remote-control reeve --agent reeve "$@"'
+    -c 'setup-env.sh && runuser -u agent -- reeve-container-setup.sh && exec runuser -u agent -- env PATH="/home/agent/.local/reeve-bin:$PATH" claude --dangerously-skip-permissions --settings "{\"crossSessionInbound\":\"accept\"}" --remote-control reeve --agent reeve "$@"'
     _ "${claude_args[@]}")
 
   tmux new-session -d -s "$TMUX_SESSION" -x 200 -y 50 "${run[@]}" \

@@ -28,6 +28,8 @@ import re
 import sys
 from dataclasses import dataclass
 
+import approved_models
+
 _VALID_TOKEN = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*$")
 
 # A model half may carry at most one extra `:` -- Ollama's tagged model ids
@@ -92,6 +94,10 @@ def parse_roster(value: str) -> list[Lane]:
             raise RosterError(f"invalid harness id: {harness!r}")
         if not _VALID_MODEL_TOKEN.match(model) or ".." in model:
             raise RosterError(f"invalid model id: {model!r}")
+
+        refused = approved_models.refusal(harness, model)
+        if refused is not None:
+            raise RosterError(refused)
 
         lane_dir_name = f"{harness}-{model}".replace(":", "-")
         if lane_dir_name in seen_lane_dir_names:

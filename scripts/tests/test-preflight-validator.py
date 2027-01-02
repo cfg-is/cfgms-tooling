@@ -236,8 +236,9 @@ class TestReviewFixes(Base):
         self.assertEqual([r["pr"] for r in self.pf.compute_validator_recommendations(
             sums, set(), NOW, [], slots=1)], [11])
         self.assertEqual(self.pf.compute_validator_recommendations(sums, set(), NOW, [], slots=0), [])
-        self.assertEqual(self.pf.validator_free_slots([]), 1)
-        self.assertEqual(self.pf.validator_free_slots(["cfg-validate-pr-9"]), 0)
+        self.assertEqual(self.pf.validator_free_slots([]), 2, "default CFGMS_PR_VALIDATE_MAX is 2")
+        self.assertEqual(self.pf.validator_free_slots(["cfg-validate-pr-9"]), 1)
+        self.assertEqual(self.pf.validator_free_slots(["cfg-validate-pr-9", "cfg-validate-develop"]), 0)
         self.assertEqual(self.pf.validator_free_slots(None), 0, "containers unknown: no slot")
         os.environ["CFGMS_PR_VALIDATE_MAX"] = "3"
         import time

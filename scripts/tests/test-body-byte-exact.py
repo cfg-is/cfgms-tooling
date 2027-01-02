@@ -12,7 +12,7 @@ to the file bytes.
 
 Verbs: file-fix, create-fix-issue, create-story, create-story --defer then
 materialize-issue, create-epic, create-tooling-issue, create-community-issue,
-comment, edit-body.
+comment, edit-body, append-section.
 
 No network: a stand-in `gh` on PATH keeps drafts, issues and comments in a
 JSON state file and logs every body it is sent: the `--body-file` bytes for
@@ -96,6 +96,11 @@ if argv[:2] == ["api", "graphql"] and stdin:
         done(json.dumps({"data": {"addProjectV2DraftIssue": {"projectItem": {"id": item}}}}))
     if "updateProjectV2ItemFieldValue" in q:
         done(json.dumps({"data": {"updateProjectV2ItemFieldValue": {"projectV2Item": {"id": v["i"]}}}}))
+    if "...on DraftIssue{body}" in q:
+        # project-queue.sh materialize reads the draft body first (the
+        # private-security-draft guard); it is not a body that is sent.
+        body = base64.b64decode(st["drafts"][v["id"]]).decode("utf-8", errors="replace")
+        done(json.dumps({"data": {"node": {"content": {"body": body}}}}))
     if "convertProjectV2DraftIssueItemToIssue" in q:
         n = new_issue(st["drafts"].pop(v["i"]), "cfg-is/cfgms")
         done(json.dumps({"data": {"convertProjectV2DraftIssueItemToIssue": {
@@ -106,6 +111,9 @@ if argv[:2] == ["api", "graphql"]:
     done("{}")
 if argv[:2] == ["api", "repos/cfg-is/cfgms"]:
     done("R_repo")
+if argv[:1] == ["api"] and argv[1].startswith("repos/cfg-is/cfgms/issues/") and "has(" in " ".join(argv):
+    # the keyed-slice target read (keyed_comment_guard): these targets are plain issues
+    done("false")
 if argv[:1] == ["api"] and argv[1].endswith("/labels"):
     done("{}")
 if argv[:2] == ["issue", "create"]:
@@ -248,6 +256,21 @@ class BodyByteExact(unittest.TestCase):
         self.run_helper("edit-body", "7", self.body_file, "2026-12-01T00:00:00Z")
         self.assert_sent("issue-edit")
         self.assert_issue_body(7)
+
+    def test_append_section(self):
+        # The content goes to awk through ENVIRON: `awk -v` would read its
+        # backslash escapes, so the text sent would not be the file that the
+        # private-security-draft check read.
+        old = b"## Goal\nold goal C:\\dir \\u001b\n## Notes\nend\n"
+        st = self.st()
+        st["issues"]["7"] = {"body": base64.b64encode(old).decode(), "repo": "cfg-is/cfgms",
+                             "updatedAt": "2026-12-01T00:00:00Z"}
+        with open(self.state, "w") as f:
+            json.dump(st, f)
+        self.run_helper("append-section", "7", "Notes", self.body_file)
+        want = b"## Goal\nold goal C:\\dir \\u001b\n## Notes\n\n" + BODY.rstrip(b"\n") + b"\nend\n"
+        got = base64.b64decode(self.st()["issues"]["7"]["body"])
+        self.assertEqual(got, want, "append-section changed the bytes")
 
 
 if __name__ == "__main__":

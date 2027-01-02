@@ -11,9 +11,11 @@ bucket mapping, cycle-manifest ingestion, and the group-by report query.
 from __future__ import annotations
 
 import json
+import os
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
@@ -295,6 +297,22 @@ class TestReportGroupBy(unittest.TestCase):
         rows = udb.query_group_by(conn, "container")
         keys = {r[0] for r in rows}
         self.assertEqual(keys, {"cfg-agent-1", "cfg-agent-2"})
+
+    def test_since_counts_from_the_hour_not_from_the_start_of_the_day(self):
+        conn = udb.open_db(Path(tempfile.mkdtemp()) / "usage.db")
+        now = datetime.now(timezone.utc)
+        for i, hours in enumerate((1, 23, 25, 47)):
+            at = (now - timedelta(hours=hours)).strftime("%Y-%m-%dT%H:%M:%S.000Z")
+            conn.execute(
+                "INSERT INTO calls (request_id, source, project, session, transcript, segment, timestamp, model, agent_kind,"
+                " input_tokens, cache_write_5m, cache_write_1h, cache_read, output_tokens, cost_usd)"
+                " VALUES (?, 'local', 'p', 'x', 't', 's', ?, 'm', 'main', 1, 0, 0, 0, 0, 1.0)", (f"r{i}", at))
+        self.assertEqual(udb.query_group_by(conn, "segment", 1)[0][1], 2)
+        self.assertEqual(udb.query_group_by(conn, "segment", 2)[0][1], 4)
+        conn.close()
+
+    def test_the_tool_can_be_started_as_a_command(self):
+        self.assertTrue(os.access(udb.__file__, os.X_OK))
 
     def test_unknown_group_by_key_raises(self):
         conn = udb.open_db(Path(tempfile.mkdtemp()) / "usage.db")

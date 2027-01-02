@@ -35,7 +35,7 @@ args="\$*"
 case "\$args" in
   *headRefOid*) echo "$SHA" ;;
   *"--json author,labels"*) echo '{"author":{"login":"outsider"},"labels":[]}' ;;
-  *baseRefName*) echo "${CFGMS_BASE_BRANCH:-develop}" ;;
+  *baseRefName*) echo "${CFGMS_BASE_BRANCH:-main}" ;;
   *headRefName*) echo feature/story-12-agent ;;
   *) : ;;
 esac
@@ -123,7 +123,7 @@ mk_launch_root() {  # mk_launch_root <dir>
   mkdir -p "$1/scripts" "$1/home" "$1/bin" "$1/.claude/tooling/scripts" "$1/.claude/agents"
   : > "$1/.claude/agents/acceptance-reviewer.md"
   : > "$1/.claude/pipeline.yaml"
-  cat > "$1/bin/docker" <<'STUB'
+  cat > "$1/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == run ]]; then echo "DOCKER_RUN" >> "$DOCKER_LOG"; fi
 exit 0
@@ -132,7 +132,7 @@ STUB
 #!/usr/bin/env bash
 case "$1" in add-issue) echo '{"item_id":"PVTI_t","linked_issue":4242}' ;; *) echo '[]' ;; esac
 STUB
-  chmod +x "$1/bin/docker" "$1/.claude/tooling/scripts/project-queue.sh"
+  chmod +x "$1/bin/podman" "$1/.claude/tooling/scripts/project-queue.sh"
   printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"1111111111111111111111111111111111111111","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' > "$1/meta.json"
 }
 GH_FIX="$TMP/gh-fixture"
@@ -167,17 +167,17 @@ check "missing pipeline.yaml refusal names it exactly" \
 # origin; the docker stub records its argv.
 ML="$TMP/mount-launch"
 mkdir -p "$ML"
-git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$ML/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-main}" "$ML/origin"
 git -C "$ML/origin" -c user.email=t@example.com -c user.name=t commit -q --allow-empty -m init
 git -C "$ML/origin" branch feature/story-4242-agent
 git clone -q "$ML/origin" "$ML/repo"
 mk_launch_root "$ML/repo"
-cat > "$ML/repo/bin/docker" <<'STUB'
+cat > "$ML/repo/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == run ]]; then printf '%s\n' "$@" > "$DOCKER_ARGS"; echo fakecontainerid; fi
 exit 0
 STUB
-chmod +x "$ML/repo/bin/docker"
+chmod +x "$ML/repo/bin/podman"
 printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' \
   "$(git -C "$ML/origin" rev-parse feature/story-4242-agent)" > "$ML/repo/meta.json"
 DOCKER_ARGS="$ML/docker-args.txt" GH_FIXTURE="$ML/repo/meta.json" PATH="$ML/repo/bin:$GH_FIX:$PATH" HOME="$ML/repo/home" \
@@ -191,7 +191,7 @@ check "review-pr mounts \${REPO_ROOT}/.claude/pipeline.yaml at /opt/cfgms-truste
 check "no mount sources pipeline.yaml from the PR clone" \
   '! grep -E ":/opt/cfgms-trusted/.claude/pipeline.yaml" "$ML/docker-args.txt" | grep -qvxF "$ML/repo/.claude/pipeline.yaml:/opt/cfgms-trusted/.claude/pipeline.yaml:ro"'
 check "review-pr passes the base branch into the container" \
-  'grep -qxF "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH:-develop}" "$ML/docker-args.txt"'
+  'grep -qxF "CFGMS_BASE_BRANCH=${CFGMS_BASE_BRANCH:-main}" "$ML/docker-args.txt"'
 
 # The same launch with CFGMS_BASE_BRANCH=main: the container gets main, and the
 # review prompt names main as the base.

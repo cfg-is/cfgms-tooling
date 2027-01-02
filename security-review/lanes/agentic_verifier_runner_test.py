@@ -269,6 +269,30 @@ def test_a_launch_failure_is_reported_not_raised() -> None:
         check(result.exit_code == -1, "launch failure: non-zero code")
 
 
+def test_a_runner_for_a_model_off_the_list_is_refused_before_any_process() -> None:
+    import approved_models
+    calls: list = []
+
+    def must_not_run(*a, **kw):
+        calls.append(a)
+        raise AssertionError("a process was started")
+
+    for model in ("glm-5.3:cloud", "model-y:cloud", "qwen3-coder", "glm-5.3-flash", "GLM-5.3-flash:cloud",
+                  "glm-5.3-flash:cloud ", "glm-5.3-flash:cloud,glm-5.3:cloud"):
+        with tempfile.TemporaryDirectory() as work:
+            try:
+                runner.OpenCodeRunner(work, "/workspace", model=model, runner=must_not_run)
+            except approved_models.ModelNotApproved as exc:
+                check("MODEL_NOT_APPROVED" in str(exc), f"runner: {model} is refused by the model list")
+            else:
+                check(False, f"runner: {model} is refused by the model list", "no error")
+    check(calls == [], "runner: no process was started for a refused model")
+    for model in ("glm-5.3-flash:cloud", "deepseek-v4.1-flash:cloud"):
+        with tempfile.TemporaryDirectory() as work:
+            r = runner.OpenCodeRunner(work, "/workspace", model=model, runner=must_not_run)
+            check(r.model == model, f"runner: {model} is accepted")
+
+
 def main() -> int:
     for name, fn in sorted(globals().items()):
         if name.startswith("test_") and callable(fn):

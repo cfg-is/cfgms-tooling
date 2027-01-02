@@ -16,15 +16,14 @@ Configuration lives in the cell composition (see cell.py) under "load":
     "job_selector": "tag:vsteward",
     "config_push": {"base_path": "/var/lib", "file_name": "cfgms-load-marker",
                     "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120},
-    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
+    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "min_p95_delta_ms": 25,
+                   "max_error_rate_increase": 0.05},
     "alert_sink": "/var/lib/cfgms-testcell/state/alerts.jsonl",
     "cell_name": "lab",
     "kill_switch": "/var/lib/cfgms-testcell/state/KILL",
     "grant": {"api_url": "https://<controller-api>:<port>",
               "credential": {"windows_target": "cfgms-load-grant"}},
     "api_read": {"operations": ["stewards", "steward", "steward_dna"]},
-    "script_run": {"script_id": "<id>", "version": "<exact version>", "params": {},
-                   "timeout_seconds": 300},
     "web_session": {"authenticator": "<second software authenticator>"},
     "workflow_run": {"workflow": "<workflow name>", "version": "<exact approved version>",
                      "timeout_seconds": 120},
@@ -35,8 +34,8 @@ Configuration lives in the cell composition (see cell.py) under "load":
 
 revision_file holds the deployed controller revision on its first line; the deploy
 pipeline writes it. The driver only reads it. kill_switch is the cell's kill switch
-file (testcell kill on); it is required. grant is required by api_read,
-script_run and workflow_run, web_session by the web_session scenario. testcell_config is the
+file (testcell kill on); it is required. grant is required by api_read and
+workflow_run, web_session by the web_session scenario. testcell_config is the
 testcell cell config (testcell/config.py: prometheus_url, query_params, state_dir).
 prometheus_compare (default "off") sets the Prometheus part of compare: "off" not
 queried; "measure" queried, reported and recorded only (no alert, never part of
@@ -73,11 +72,9 @@ Scenarios (default: api_reads, config_push):
                config_push.converge_interval (pushed with the marker config, 30s to
                10m) and drift.correct_seconds (default 150, at least that interval
                plus 15 s, less than interval_seconds). See scenario_drift
-  api_read, script_run, web_session, workflow_run
-               automation grant reads, a grant script run, a second web session, and
-               a grant workflow run (scenarios.py). script_run is never a default: it
-               cannot run live until the product has a script publish route
-               (cfg-is/cfgms#6537). workflow_run is never a default: an operator
+  api_read, web_session, workflow_run
+               automation grant reads, a second web session, and a grant workflow
+               run (scenarios.py). workflow_run is never a default: an operator
                creates and approves the load workflow once (README.md)
 
 The CLI scenarios make one controller CLI call per step. With "controller_cli"
@@ -200,7 +197,7 @@ PROMETHEUS_COMPARE_MODES = ("off", "measure", "enforce")
 ENFORCE_AVAILABLE = False
 ENFORCE_REFUSED = ("load.prometheus_compare enforce is not available until series regressions "
                    "must persist across windows, cfgms-tooling #109; use measure")
-SCENARIOS = ("api_reads", "config_push", "drift", "api_read", "script_run", "web_session", "workflow_run")
+SCENARIOS = ("api_reads", "config_push", "drift", "api_read", "web_session", "workflow_run")
 DETAIL_MAX = 200
 
 DEFAULTS = {
@@ -210,7 +207,8 @@ DEFAULTS = {
                     "batch_size": 5, "timeout_seconds": 300, "converge_seconds": 120,
                     "converge_known_gap": None, "converge_interval": None},
     "drift": {"correct_seconds": 150},
-    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "max_error_rate_increase": 0.05},
+    "thresholds": {"min_samples": 5, "max_p95_ratio": 1.5, "min_p95_delta_ms": 25,
+                   "max_error_rate_increase": 0.05},
 }
 # An issue reference: owner/repo#N or #N.
 KNOWN_GAP_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]{0,38}/[A-Za-z0-9._-]{1,100})?#[0-9]{1,7}$")
@@ -312,6 +310,7 @@ def load_settings(comp):
     s["drift"] = dr
     th = dict(DEFAULTS["thresholds"], **(raw.get("thresholds") or {}))
     if not _int_in(th["min_samples"], 1, 100000) or not _num_in(th["max_p95_ratio"], 1.0, 100.0) or \
+            not _int_in(th["min_p95_delta_ms"], 0, 3600000) or \
             not _num_in(th["max_error_rate_increase"], 0.0, 1.0):
         raise cell.CompositionError("load.thresholds are out of range")
     s["thresholds"] = th
@@ -369,8 +368,6 @@ def cycle_budget(s):
         add("load.config_push.converge_seconds", s["config_push"]["converge_seconds"])
     if "drift" in on:
         add("load.drift.correct_seconds", s["drift"]["correct_seconds"])
-    if scenarios.SCRIPT_RUN in on:
-        add("load.script_run.timeout_seconds", s[scenarios.SCRIPT_RUN]["timeout_seconds"])
     if scenarios.WORKFLOW_RUN in on:
         add("load.workflow_run.timeout_seconds", s[scenarios.WORKFLOW_RUN]["timeout_seconds"])
     return total, parts or ["no long waits"]
@@ -1091,7 +1088,9 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
     now, also after a rollback), and the default baseline is the other revision with
     enough samples whose most recent result is the latest. A step regresses when its
     error rate rises by more than max_error_rate_increase, its p95 latency grows by more
-    than max_p95_ratio, or it ran on the baseline and is missing on the candidate, with
+    than max_p95_ratio and by more than min_p95_delta_ms milliseconds (a few ms of
+    jitter on a fast step is not a regression), or it ran on the baseline and is
+    missing on the candidate, with
     at least min_samples on the baseline side and, except for a missing step, on the
     candidate side. A step named in ceilings (latency_ceilings) whose baseline p95 is
     at or above the floor is a latency regression only when its candidate p95 is also
@@ -1144,7 +1143,12 @@ def compare(summary, last, thresholds, baseline=None, candidate=None, ceilings=N
             regressions.append(f"{key}: error rate {b['error_rate']:.2%} -> {c['error_rate']:.2%}")
         tail = f"p95 {_ms(b['p95_ms'])} -> {_ms(c['p95_ms'])} (baseline {_tail(b)}; candidate {_tail(c)})"
         ceiling, floor = ceilings.get(key, (None, None))
-        if b["p95_ms"] and c["p95_ms"] and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"]:
+        delta_floor = thresholds.get("min_p95_delta_ms", 0)
+        ratio_breach = bool(b["p95_ms"] and c["p95_ms"]
+                            and c["p95_ms"] > b["p95_ms"] * thresholds["max_p95_ratio"])
+        if ratio_breach and c["p95_ms"] - b["p95_ms"] <= delta_floor:
+            notes.append(f"{key}: {tail}, under the {_ms(delta_floor)} floor")
+        elif ratio_breach:
             if ceiling is not None and b["p95_ms"] >= floor and c["p95_ms"] <= ceiling:
                 notes.append(f"{key}: {tail}, within the {_ms(ceiling)} schedule ceiling")
             else:

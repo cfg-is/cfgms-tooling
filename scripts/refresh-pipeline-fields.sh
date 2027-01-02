@@ -4,6 +4,11 @@
 # Idempotent: running twice against an unchanged project produces an identical file.
 set -euo pipefail
 
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" refresh-pipeline-fields; fi
+
 export OWNER="cfg-is"
 export PROJECT_NUMBER=2
 export STATUS_FIELD_NAME="Status"

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Host records of agent review runs, for a no-story PR of class claude_dir or dependency.
+"""Host records of agent review runs, for a slice PR and for every no-story PR.
 
 Agents and people share one GitHub account, so a PASS comment or a label on
 the PR proves nothing: every agent container holds the token that wrote it.
@@ -9,22 +9,61 @@ ${XDG_STATE_HOME:-~/.local/state}/cfgms/review-verdicts:
 
   <base>/pending/<run_id>.json  written by the host when `agent-dispatch.sh
                                 review-pr` starts a review container for a
-                                claude_dir or dependency PR: {"repo", "pr", "head",
-                                "run_id", "started_at"}.
-  <base>/outbox/<run_id>/       made by the host at the same time and mounted
+                                slice PR or a no-story PR (any class): {"repo",
+                                "pr", "head", "body", "run_id", "started_at"}.
+                                "body" is the body hash (body_sha256) of the PR
+                                body the run was started with.
+  <base>/outbox/<run_id>/       made by the host at the same time. For a
+                                claude_dir or dependency PR it is mounted
                                 read-write into THAT review container only
                                 (at /review-verdict). The reviewer writes its
                                 verdict there as `verdict.json`:
                                 {"pr", "head", "verdict": "PASS"|"FAIL",
-                                "findings": <count>}.
+                                "findings": <count>}. The count is the number
+                                of findings that CAN HURT (canon 2026-12-23-only-
+                                findings-that-can-hurt-stop-a-merge): a PASS has 0.
+                                A finding that cannot hurt is listed under
+                                `### Findings to repair` in the comment, not here.
   <base>/runs/<run_id>.json     the COUNTED record. Only the host writes it
                                 (`collect`), after the review container is
-                                gone: {"repo", "pr", "head", "run_id",
-                                "verdict": "PASS"|"FAIL"|"NONE", "findings",
-                                "collected_at"}. The PR and head come from the
-                                host's pending record, never from the
-                                container. No container mounts runs/ or
-                                pending/.
+                                gone: {"repo", "pr", "head", "body", "run_id",
+                                "started_at", "verdict": "PASS"|"FAIL"|"NONE",
+                                "findings", "collected_at"}. The PR, head,
+                                body hash and start time come from the host's
+                                pending record, never from the container. No
+                                container mounts runs/ or pending/. A run of a
+                                slice PR or of a no-story PR of another class
+                                has no outbox mount, so it is closed as NONE:
+                                its verdict is the review comment, and the
+                                record only says which body the run saw.
+
+  <base>/private/<run_id>.md    the PRIVATE findings of a review of a keyed
+                                slice (a slice of a private run): the file
+                                `private-findings.md` that the reviewer wrote
+                                in its outbox, copied by `collect` before the
+                                outbox is removed. The folder is made 0700,
+                                is never mounted into a container, and is read
+                                only by this user: the copy refuses (the run
+                                stays pending) when the folder is a link, not
+                                this user's, or open to group or others. The
+                                file is read without following a link, at most
+                                PRIVATE_MAX bytes, valid UTF-8 with no NUL; one
+                                that is not is dropped (the counted verdict
+                                still stands) and nothing is copied. A copy
+                                is never replaced. Its name is the run id; the
+                                counted record of the same run id says which PR
+                                and head it is for. Nothing in a log or a
+                                counted record holds its text. Only a run that
+                                was STARTED as keyed (`start-keyed`, the
+                                pending record says `"keyed": true`) is copied,
+                                and its counted record says what happened to
+                                the file: `"private_findings"`: `copied`,
+                                `dropped` (a file was there and a rule refused
+                                it) or `none` (no file). A run that is not keyed
+                                has no such field and nothing is copied. A
+                                private folder that cannot be trusted stops only
+                                its own run (it stays pending); the other runs
+                                of the collect go on.
 
 `collect` turns each pending run whose container is gone (docker shows no
 running container with label review_run=<run_id>; with no container at all,
@@ -42,8 +81,25 @@ One collect runs at a time: collect holds an exclusive lock on
 hard link, so an existing record is never replaced (a run is closed once; a
 later NONE never replaces a PASS or a FAIL).
 
-`count` collects first, then counts, for one PR and head: a run is counted
-once, by its run id, which must equal the record's file name. Fail closed:
+`count` collects first, then counts, for one PR and head (and, given a body
+hash, only the runs started with that body; a record without a body hash
+never matches one): a run is counted once, by its run id, which must equal
+the record's file name.
+
+`body-changed` reads the newest record (pending or counted, newest by
+started_at) of one PR and head and says whether the PR body changed since
+that run: "yes" when its body hash differs from the given one, "no" when it
+is the same, "unknown" when there is no record for that PR and head, the
+newest one has no body hash, or the folders cannot be trusted. A caller
+treats "unknown" as "not changed".
+
+The body hash (body_sha256) is the lowercase hex sha256 of the PR body in
+UTF-8, with NUL characters and trailing newlines removed and a lone
+surrogate (or an invalid UTF-8 byte) read as U+FFFD. It has one
+implementation, body_sha256 here: the bash callers pipe the body into
+`review_record.py hash`.
+
+Fail closed:
 
   - <base>, runs/, pending/ and outbox/ must be directories (not links) owned
     by this user and not writable by group or others; else "unknown";
@@ -54,16 +110,25 @@ once, by its run id, which must equal the record's file name. Fail closed:
     owner is the container's user and is not checked.
 
 Command line:
-  review_record.py start <pr> <head>   make the pending record and the outbox;
+  review_record.py start <pr> <head> <body_sha256>
+                                       make the pending record and the outbox;
                                        prints "<run_id> <outbox dir>"; exit 1
                                        when <base> is not trusted.
-  review_record.py count <pr> <head>   collect, then print "pass=<n> fail=<m>"
-                                       for that head, or "unknown".
+  review_record.py count <pr> <head> [<body_sha256>]
+                                       collect, then print "pass=<n> fail=<m>"
+                                       for that head (and body), or "unknown".
+  review_record.py body-changed <pr> <head> <body_sha256>
+                                       print "yes", "no" or "unknown".
+  review_record.py cancel <run_id>     drop the pending record and the outbox of
+                                       a run whose container never started.
+  review_record.py hash                print the body hash of the PR body read
+                                       on stdin.
   review_record.py collect             collect only; prints the number of runs
                                        it closed, or "unknown".
 """
 import datetime
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -78,16 +143,67 @@ REPO = "cfg-is/cfgms"
 RECORD_MAX = 4096
 VERDICT_MAX = 65536
 VERDICT_FILE = "verdict.json"
+PRIVATE_FILE = "private-findings.md"
+PRIVATE_DIR = "private"
+
+
+def _wake_note_cap():
+    """The largest wake note (fsm/retry_rule.py NOTE_MAX_BYTES): the findings
+    file travels to the owner as a wake note, so a file over it cannot be
+    delivered and is dropped. One constant, read from where wake.py reads it."""
+    try:
+        import importlib.util
+        path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fsm", "retry_rule.py")
+        spec = importlib.util.spec_from_file_location("fsm_retry_rule_cap", path)
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return int(mod.NOTE_MAX_BYTES)
+    except Exception:  # cannot read it: the value it has today
+        return 16384
+
+
+PRIVATE_MAX = _wake_note_cap()
 GRACE_SECONDS = 300
 LOCK_FILE = ".collect.lock"
 RUN_ID_RE = re.compile(r"^r[0-9]{8}T[0-9]{6}Z-[1-9][0-9]{0,9}-[0-9a-f]{16}$")
 HEAD_RE = re.compile(r"^[0-9a-f]{40}$")
 PR_RE = re.compile(r"^[1-9][0-9]{0,9}$")
+BODY_RE = re.compile(r"^[0-9a-f]{64}$")
+STARTED_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 _LIVE_STATES = ("created", "running", "restarting", "paused", "removing")
 
 
 class Untrusted(Exception):
     pass
+
+
+def _normal_body(body):
+    """The PR body as every caller sees it: a str in which a lone surrogate
+    (a "\\ud800" escape in JSON) is U+FFFD, as gh and other Go JSON readers
+    decode it; bytes are read as UTF-8 with each invalid byte as U+FFFD.
+    NUL characters are removed (bash drops them from a $(...) value), then
+    trailing newlines."""
+    if isinstance(body, bytes):
+        body = body.decode("utf-8", "replace")
+    body = body or ""
+    # A valid surrogate pair stays one character; a lone one becomes U+FFFD.
+    body = body.encode("utf-16-le", "surrogatepass").decode("utf-16-le", "replace")
+    return body.replace("\0", "").rstrip("\n")
+
+
+def body_sha256(body):
+    """The body hash: lowercase hex sha256 of the PR body (str or bytes) in
+    UTF-8, NUL characters removed, trailing newlines removed. Never raises.
+    The only implementation: the bash callers pipe the body into
+    `review_record.py hash`."""
+    return hashlib.sha256(_normal_body(body).encode("utf-8")).hexdigest()
+
+
+def _body_of(rec):
+    """The record's body hash, or None when it has none (a record from before
+    body hashes, or a bad value)."""
+    b = rec.get("body")
+    return b if isinstance(b, str) and BODY_RE.match(b) else None
 
 
 def base_dir():
@@ -188,11 +304,75 @@ def _publish_once(folder, name, obj):
         _remove(tmp)
 
 
+def _publish_bytes_once(folder, name, data):
+    """Write data to folder/name, mode 600, only when folder/name does not
+    exist yet (never replaced). Returns False when it is already there."""
+    tmp = os.path.join(folder, ".%s.%s.tmp" % (name, secrets.token_hex(4)))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as fh:
+            fh.write(data)
+        try:
+            os.link(tmp, os.path.join(folder, name))
+        except FileExistsError:
+            return False
+        return True
+    finally:
+        _remove(tmp)
+
+
+def _private_dir(base):
+    """<base>/private, made 0700 when absent; raises Untrusted unless it is a
+    directory (not a link) of this user that no group or other can read,
+    write or enter."""
+    path = os.path.join(base, PRIVATE_DIR)
+    try:
+        os.mkdir(path, 0o700)
+    except FileExistsError:
+        pass
+    except OSError as e:
+        raise Untrusted("%s: %s" % (path, e.strerror))
+    try:
+        st = os.lstat(path)
+    except OSError as e:
+        raise Untrusted("%s: %s" % (path, e.strerror))
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != _uid() or st.st_mode & 0o077:
+        raise Untrusted(path)
+    return path
+
+
+def _copy_private_findings(base, box, run_id):
+    """Copy the reviewer's private-findings.md from the run's outbox to
+    <base>/private/<run_id>.md. Returns what happened: "none" (the reviewer
+    wrote no such file), "dropped" (a file was there and it is not a regular
+    file (no link followed), is over PRIVATE_MAX bytes, is not valid UTF-8, or
+    has a NUL) or "copied" (also when the copy was made before). Raises
+    Untrusted when there is a file to copy and the private folder cannot be
+    trusted: the caller then leaves the run pending, so nothing is lost."""
+    src = os.path.join(box, PRIVATE_FILE)
+    if not os.path.lexists(src):
+        return "none"
+    dest_dir = _private_dir(base)
+    data = _read_bounded(src, PRIVATE_MAX, False)
+    if data is None:
+        return "dropped"
+    try:
+        data.decode("utf-8")
+    except UnicodeDecodeError:
+        return "dropped"
+    if b"\0" in data:
+        return "dropped"
+    _publish_bytes_once(dest_dir, run_id + ".md", data)
+    return "copied"
+
+
 def _stamp(ts):
     return datetime.datetime.fromtimestamp(ts, datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
-def start(pr, head):
+def start(pr, head, body=None, keyed=False):
+    if body is not None and not BODY_RE.match(body):
+        raise ValueError("body hash is not 64 lowercase hex characters")
     base = os.path.abspath(base_dir())
     os.makedirs(os.path.dirname(base), mode=0o700, exist_ok=True)
     _mkdir_trusted(base)
@@ -203,16 +383,19 @@ def start(pr, head):
     run_id = "r%s-%s-%s" % (now.strftime("%Y%m%dT%H%M%SZ"), pr, secrets.token_hex(8))
     box = os.path.join(outbox, run_id)
     os.mkdir(box, 0o700)
-    _write_private(pending, run_id + ".json", {
-        "repo": REPO, "pr": int(pr), "head": head, "run_id": run_id,
-        "started_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")})
+    rec = {"repo": REPO, "pr": int(pr), "head": head, "run_id": run_id,
+           "started_at": now.strftime("%Y-%m-%dT%H:%M:%SZ")}
+    if body is not None:
+        rec["body"] = body
+    if keyed:
+        # a review of a keyed slice: collect copies its private findings
+        rec["keyed"] = True
+    _write_private(pending, run_id + ".json", rec)
     return run_id, box
 
 
 def _container_binary():
-    """docker or podman, as selected by scripts/fsm/runtime.py (the host
-    setting). The review containers run under that runtime, so their state
-    must be read from the same one."""
+    """podman (scripts/fsm/runtime.py), where the review containers run."""
     import importlib.util
     path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fsm", "runtime.py")
     spec = importlib.util.spec_from_file_location("fsm_runtime", path)
@@ -278,6 +461,9 @@ def _verdict_of(box, pr, head):
     if v.get("verdict") == "FAIL":
         return "FAIL", findings
     if v.get("verdict") == "PASS":
+        # `findings` counts the findings that can hurt, so a PASS has 0: a PASS that
+        # says more is a reviewer that contradicts itself, and it counts as a FAIL.
+        # Findings that cannot hurt are not in this number (see the module text).
         return ("PASS", 0) if findings == 0 else ("FAIL", findings)
     return "NONE", None
 
@@ -344,14 +530,52 @@ def _collect_locked(base):
             verdict, findings = _verdict_of(box, rec["pr"], rec["head"])
         else:
             verdict, findings = "NONE", None
-        published = _publish_once(runs, name, {
-            "repo": REPO, "pr": rec["pr"], "head": rec["head"], "run_id": run_id,
-            "verdict": verdict, "findings": findings, "collected_at": _stamp(_now())})
+        private_findings = None
+        if rec.get("keyed") is True:
+            try:
+                private_findings = _copy_private_findings(base, box, run_id)
+            except (OSError, Untrusted):
+                # this run's private folder cannot be trusted: this run stays
+                # pending (nothing lost); the other runs go on
+                continue
+        counted = {"repo": REPO, "pr": rec["pr"], "head": rec["head"], "run_id": run_id,
+                   "verdict": verdict, "findings": findings, "collected_at": _stamp(_now())}
+        if private_findings is not None:
+            counted["private_findings"] = private_findings
+        if _body_of(rec):
+            counted["body"] = rec["body"]
+        if isinstance(rec.get("started_at"), str) and STARTED_RE.match(rec["started_at"]):
+            counted["started_at"] = rec["started_at"]
+        published = _publish_once(runs, name, counted)
         _remove(path)
         shutil.rmtree(box, ignore_errors=True)
         if published:
             closed += 1
     return closed
+
+
+def cancel(run_id):
+    """Drop the pending record and the outbox of a run whose container never
+    started. Raises Untrusted when the folders cannot be trusted. Holds the
+    collect lock, so a collect never closes a run while it is dropped."""
+    if not RUN_ID_RE.match(run_id):
+        raise ValueError("bad run id")
+    base = base_dir()
+    _trusted_dir(base)
+    runs, pending, outbox = _paths(base)
+    for d in (pending, outbox):
+        _trusted_dir(d)
+    try:
+        lock = os.open(os.path.join(base, LOCK_FILE),
+                       os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NOCTTY, 0o600)
+    except OSError as e:
+        raise Untrusted("%s: %s" % (LOCK_FILE, e.strerror))
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        _remove(os.path.join(pending, run_id + ".json"))
+        shutil.rmtree(os.path.join(outbox, run_id), ignore_errors=True)
+    finally:
+        os.close(lock)
 
 
 def _remove(path):
@@ -361,9 +585,10 @@ def _remove(path):
         pass
 
 
-def count(pr, head):
-    """(passes, fails) of distinct counted runs for this PR and head; raises
-    Untrusted when the folders cannot be trusted."""
+def count(pr, head, body=None):
+    """(passes, fails) of distinct counted runs for this PR and head, and,
+    when body is given, started with that body hash; raises Untrusted when
+    the folders cannot be trusted."""
     collect()
     base = base_dir()
     if not os.path.lexists(base):
@@ -386,11 +611,61 @@ def count(pr, head):
         if (rec is None or rec.get("repo") != REPO or rec.get("run_id") != run_id
                 or not _is_int(rec.get("pr")) or rec["pr"] != int(pr) or rec.get("head") != head):
             continue
+        if body is not None and _body_of(rec) != body:
+            continue
         if rec.get("verdict") == "FAIL":
             fails.add(run_id)
         elif rec.get("verdict") == "PASS" and _is_int(rec.get("findings")) and rec["findings"] == 0:
             passes.add(run_id)
     return len(passes), len(fails)
+
+
+def _records(folder, pr, head):
+    """{run_id: record} of the records in folder for this PR and head."""
+    out = {}
+    if not os.path.lexists(folder):
+        return out
+    _trusted_dir(folder)
+    try:
+        names = sorted(os.listdir(folder))
+    except OSError as e:
+        raise Untrusted("%s: %s" % (folder, e.strerror))
+    for name in names:
+        run_id = name[:-len(".json")] if name.endswith(".json") else ""
+        if not RUN_ID_RE.match(run_id):
+            continue
+        rec = _json(_read_bounded(os.path.join(folder, name), RECORD_MAX, True))
+        if (rec is None or rec.get("repo") != REPO or rec.get("run_id") != run_id
+                or not _is_int(rec.get("pr")) or rec["pr"] != int(pr) or rec.get("head") != head):
+            continue
+        out[run_id] = rec
+    return out
+
+
+def body_changed(pr, head, body):
+    """"yes" when the newest run of this PR and head (pending or counted,
+    newest by started_at) was started with another body hash, "no" when with
+    this one, "unknown" when there is no such run or it has no body hash.
+    Raises Untrusted when the folders cannot be trusted."""
+    base = base_dir()
+    if not os.path.lexists(base):
+        return "unknown"
+    _trusted_dir(base)
+    runs, pending, _ = _paths(base)
+    recs = _records(pending, pr, head)
+    # A counted record is the same run, closed: it wins over its pending one.
+    recs.update(_records(runs, pr, head))
+    newest, newest_key = None, None
+    for run_id, rec in recs.items():
+        started = rec.get("started_at")
+        if not (isinstance(started, str) and STARTED_RE.match(started)):
+            started = ""
+        key = (started, run_id)
+        if newest_key is None or key > newest_key:
+            newest, newest_key = rec, key
+    if newest is None or _body_of(newest) is None:
+        return "unknown"
+    return "no" if _body_of(newest) == body else "yes"
 
 
 def main(argv):
@@ -401,26 +676,46 @@ def main(argv):
             print("unknown")
             return 1
         return 0
+    if len(argv) == 3 and argv[1] == "cancel" and RUN_ID_RE.match(argv[2]):
+        try:
+            cancel(argv[2])
+        except (OSError, Untrusted):
+            return 1
+        return 0
+    if len(argv) == 2 and argv[1] == "hash":
+        print(body_sha256(sys.stdin.buffer.read()))
+        return 0
     if len(argv) == 2 and argv[1] == "base":
         print(base_dir())
         return 0
-    if len(argv) != 4 or argv[1] not in ("start", "count") or not PR_RE.match(argv[2]) \
-            or not HEAD_RE.match(argv[3]):
-        sys.stderr.write("usage: review_record.py start|count <pr> <head sha> | collect | base\n")
-        if len(argv) > 1 and argv[1] == "count":
+    sizes = {"start": (5,), "start-keyed": (5,), "count": (4, 5), "body-changed": (5,)}
+    if len(argv) < 4 or argv[1] not in sizes or len(argv) not in sizes[argv[1]] \
+            or not PR_RE.match(argv[2]) or not HEAD_RE.match(argv[3]) \
+            or (len(argv) == 5 and not BODY_RE.match(argv[4])):
+        sys.stderr.write("usage: review_record.py start|start-keyed <pr> <head sha> <body sha256>"
+                         " | count <pr> <head sha> [<body sha256>]"
+                         " | body-changed <pr> <head sha> <body sha256> | collect | base\n")
+        if len(argv) > 1 and argv[1] in ("count", "body-changed"):
             print("unknown")
         return 2
-    cmd, pr, head = argv[1:]
-    if cmd == "start":
+    cmd, pr, head = argv[1:4]
+    body = argv[4] if len(argv) == 5 else None
+    if cmd == "body-changed":
         try:
-            run_id, box = start(pr, head)
+            print(body_changed(pr, head, body))
+        except (OSError, Untrusted):
+            print("unknown")
+        return 0
+    if cmd in ("start", "start-keyed"):
+        try:
+            run_id, box = start(pr, head, body, keyed=(cmd == "start-keyed"))
         except (OSError, Untrusted) as e:
             sys.stderr.write("review_record.py start: untrusted or unwritable record folder (%s)\n" % e)
             return 1
         print("%s %s" % (run_id, box))
         return 0
     try:
-        p, f = count(pr, head)
+        p, f = count(pr, head, body)
     except (OSError, Untrusted):
         print("unknown")
         return 0

@@ -127,6 +127,26 @@ class OwnerStart(unittest.TestCase):
         self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
                          [(7, "start", "ready"), (8, "hold", "owner_limit"), (9, "hold", "owner_limit")])
 
+    def test_a_flake_issue_gets_the_place_before_a_lower_numbered_epic(self):
+        epics = [_epic(7), _epic(8), dict(_epic(9), flaky=True)]
+        recs = self.pf.compute_owner_start_recommendations(
+            epics, _board(ready=[7, 8, 9]), self.rows(), [], limit=1)
+        self.assertEqual([(r["number"], r["action"], r["reason"], r.get("flaky")) for r in recs],
+                         [(9, "start", "ready", True), (7, "hold", "owner_limit", None),
+                          (8, "hold", "owner_limit", None)])
+
+    def test_the_flaky_label_is_read_from_the_epic_query_and_the_issue(self):
+        self.assertTrue(self.pf.has_flaky_label({"nodes": [{"name": "epic"}, {"name": "flaky"}]}))
+        self.assertTrue(self.pf.has_flaky_label(["Flaky"]))
+        self.assertFalse(self.pf.has_flaky_label({"nodes": [{"name": "flake"}]}))
+        self.assertFalse(self.pf.has_flaky_label(None))
+        st = self.pf.parse_story({"number": 5, "title": "t", "state": "OPEN", "body": "",
+                                  "labels": [{"name": "bug"}, {"name": "flaky"}]})
+        self.assertTrue(st["is_flaky"])
+        st = self.pf.parse_story({"number": 5, "title": "t", "state": "OPEN", "body": "",
+                                  "labels": [{"name": "bug"}]})
+        self.assertFalse(st["is_flaky"])
+
     def test_no_limit_starts_every_ready_epic_also_while_an_owner_runs(self):
         self.make_run(5)                                 # an owner runs now
         recs = self.recs([8, 7], _board(ready=[7, 8]))
@@ -319,6 +339,74 @@ class OwnerStart(unittest.TestCase):
         self.assertEqual((rec["action"], rec["item_id"]), ("start", "PVTI_ready"))
 
 
+class FlakeQuarantineCandidates(unittest.TestCase):
+    """The preflight reads the validator's flake repeat record
+    (<validator home>/flakes/repeats.jsonl) safely for orc."""
+
+    def setUp(self):
+        self.pf = _load_preflight()
+        self.root = Path(tempfile.mkdtemp(prefix="pf-flake-"))
+        self.addCleanup(shutil.rmtree, self.root, True)
+        self.path = self.root / "repeats.jsonl"
+
+    def write(self, *lines):
+        self.path.write_text("".join(ln + "\n" for ln in lines))
+
+    def test_a_missing_file_gives_nothing(self):
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [])
+
+    def test_one_entry_per_test_with_count_and_last_run(self):
+        self.write('{"at": "2026-12-20T01:00:00Z", "validator": "cfg-validate-epic-7", '
+                   '"tests": [{"package": "pkg/x", "test": "TestSlowLease", "issues": [7001]}]}',
+                   "not json",
+                   '["a list"]',
+                   '{"tests": {"TestOldFormat": [1]}}',
+                   '{"tests": [{"package": "pkg/x", "test": "bad name", "issues": [1]}, '
+                   '{"package": "pkg/x", "test": "TestNoIssue", "issues": []}, '
+                   '{"package": "pkg/x", "test": "TestBadIssue", "issues": ["7"]}, '
+                   '{"test": "TestNoPkg", "issues": [1]}, "x", '
+                   '{"package": "/abs", "test": "TestBadPkg", "issues": [1]}]}',
+                   '{"at": "2026-12-20T03:00:00Z", "validator": "cfg-validate-epic-9", '
+                   '"tests": [{"package": "pkg/x", "test": "TestSlowLease", "issues": [7001, 7002]}, '
+                   '{"package": "pkg/y", "test": "TestSlowLease", "issues": [7003]}, '
+                   '{"package": "cmd/steward", "test": "TestRepair_BakedHost", "issues": [6407]}]}')
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [
+            {"package": "cmd/steward", "test": "TestRepair_BakedHost", "issues": [6407],
+             "count": 1, "last_at": "2026-12-20T03:00:00Z",
+             "last_validator": "cfg-validate-epic-9"},
+            {"package": "pkg/x", "test": "TestSlowLease", "issues": [7001, 7002], "count": 2,
+             "last_at": "2026-12-20T03:00:00Z", "last_validator": "cfg-validate-epic-9"},
+            {"package": "pkg/y", "test": "TestSlowLease", "issues": [7003], "count": 1,
+             "last_at": "2026-12-20T03:00:00Z", "last_validator": "cfg-validate-epic-9"},
+        ])
+
+    def test_only_the_end_of_a_large_file_is_read(self):
+        old = '{"at": "2026-12-01T00:00:00Z", "tests": [{"package": "p", "test": "TestOld", "issues": [1]}]}'
+        new = '{"at": "2026-12-20T00:00:00Z", "tests": [{"package": "p", "test": "TestNew", "issues": [2]}]}'
+        self.write(*([old] * 50 + [new]))
+        got = self.pf.flake_quarantine_candidates(self.path, max_bytes=len(new) + 10)
+        self.assertEqual([e["test"] for e in got], ["TestNew"])
+
+    def test_a_symlink_or_a_directory_is_not_read(self):
+        real = self.root / "real.jsonl"
+        real.write_text('{"tests": [{"package": "p", "test": "TestA", "issues": [1]}]}\n')
+        self.path.symlink_to(real)
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.path), [])
+        self.assertEqual(self.pf.flake_quarantine_candidates(self.root), [])
+
+    def test_the_default_path_is_in_the_validator_home(self):
+        home = self.root / "home"
+        (home / "flakes").mkdir(parents=True)
+        (home / "flakes" / "repeats.jsonl").write_text('{"tests": [{"package": "p", "test": "TestA", "issues": [5]}]}\n')
+        old = os.environ.get("CFGMS_VALIDATOR_HOME")
+        os.environ["CFGMS_VALIDATOR_HOME"] = str(home)
+        try:
+            got = self.pf.flake_quarantine_candidates()
+        finally:
+            os.environ["CFGMS_VALIDATOR_HOME"] = old
+        self.assertEqual([(e["test"], e["issues"]) for e in got], [("TestA", [5])])
+
+
 def _issue(n, labels=("internal",), state="OPEN"):
     return {"number": n, "title": f"issue {n}", "body": "", "state": state,
             "labels": [{"name": l} for l in labels]}
@@ -362,6 +450,16 @@ class PlainIssueOwner(unittest.TestCase):
         self.assertEqual(rec, {"number": 44, "title": "issue 44", "kind": "issue", "item_id": "PVTI_item44",
                                "action": "start", "reason": "ready",
                                "command": "po-act.sh dispatch --epic 44 --item-id PVTI_item44"})
+
+    def test_a_flaky_plain_issue_is_marked_and_starts_first(self):
+        cands, _ = self.cands([_issue(44), _issue(50, labels=("internal", "bug", "flaky"))],
+                              {44: self.NONE, 50: self.NONE})
+        self.assertEqual(cands, [{"number": 44, "title": "issue 44", "kind": "issue"},
+                                 {"number": 50, "title": "issue 50", "kind": "issue", "flaky": True}])
+        recs = self.pf.compute_owner_start_recommendations(cands, _board(ready=[44, 50]), [], [],
+                                                           free_slots=1)
+        self.assertEqual([(r["number"], r["action"], r["reason"]) for r in recs],
+                         [(50, "start", "ready"), (44, "hold", "resources")])
 
     def test_the_same_start_rules_apply(self):
         cands, _ = self.cands([_issue(44)], {44: self.NONE})
@@ -582,6 +680,84 @@ class DraftOwner(unittest.TestCase):
             cands, path = self.cands([_draft("PVTI_draftD2", f"{OWNER_FLOW}\n{m}\n## Dependencies\nNone\n")])
             self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"], m)
             self.assertEqual(path, {"PVTI_draftD2"}, m)
+
+    # ── a marked draft WITHOUT owner-flow (the private-draft guard) ─────────
+    # `pipeline-helper.sh file-private-fix` files a draft that has the marker
+    # and no owner-flow marker. Without a hold it would go to the story flow,
+    # and a story dispatch converts a draft to a public issue.
+    NO_FLOW = "<!-- private-security-draft -->\n## Dependencies\nNone\n## Files In Scope\n- `a.go`\n"
+
+    def test_a_marked_draft_without_owner_flow_is_held_for_the_founder_from_both_paths(self):
+        for m in ("<!-- private-security-draft -->", "<!--PRIVATE-SECURITY-DRAFT-->",
+                  "<!--   Private-Security-Draft\t-->", "<!--\nprivate-security-draft\n-->"):
+            self.assertEqual(self.pf.owner_draft_hold(m + "\n## Dependencies\nNone\n"),
+                             "private_security_draft", m)
+            cands, path = self.cands([_draft("PVTI_draftP1", m + "\n## Dependencies\nNone\n")])
+            self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"], m)
+            self.assertEqual(path, {"PVTI_draftP1"}, m)
+        (rec,) = self.pf.compute_owner_start_recommendations(
+            self.cands([_draft("PVTI_draftP1", self.NO_FLOW)])[0], self.board("PVTI_draftP1"), [], [])
+        self.assertEqual((rec["action"], rec["reason"]), ("hold", "private_security_draft"))
+        self.assertNotIn("command", rec)
+
+    def test_the_story_dispatch_holds_a_marked_draft_without_owner_flow(self):
+        (st,) = self.parsed(_draft("PVTI_draftP2", self.NO_FLOW))
+        self.assertEqual(st["owner_draft_hold"], "private_security_draft")
+        # what main() does: the item IDs of draft_owner_candidates are held
+        _, path = self.cands([_draft("PVTI_draftP2", self.NO_FLOW)])
+        st["owner_path"] = st["item_id"] in path
+        (rec,) = self.pf.compute_dispatch_recommendations([st], [], {}, {"linux"})
+        self.assertEqual(rec["action"], "hold")
+        self.assertTrue(rec["owner_path"])
+        self.assertIn("private_security_draft", rec["reason"])
+        self.assertNotIn("dispatch --draft", rec["reason"])
+
+    def test_a_marked_draft_without_owner_flow_is_held_even_with_a_story_lease(self):
+        cands, path = self.cands([_draft("PVTI_draftP3", self.NO_FLOW)],
+                                 leases=[("story-PVTI_draftP3", "h", False)])
+        self.assertEqual([c.get("hold_reason") for c in cands], ["private_security_draft"])
+        self.assertEqual(path, {"PVTI_draftP3"})
+
+    def test_a_clean_draft_without_owner_flow_still_keeps_the_story_flow(self):
+        body = "## Dependencies\nNone\n## Files In Scope\n- `a.go`\n"
+        self.assertEqual(self.pf.owner_draft_hold(body), "not_owner_flow")
+        self.assertEqual(self.cands([_draft("PVTI_draftP4", body)]), ([], set()))
+
+    def test_the_draft_start_refuses_a_marked_draft_without_owner_flow(self):
+        item = {"item_id": "PVTI_draftP5", "issue_num": None, "status": "Ready", "title": "t",
+                "body": self.NO_FLOW}
+        self.assertEqual(self.pf.owner_draft_start_check(item), ("refuse", "private_security_draft"))
+
+    def test_the_marker_pattern_of_the_guard_is_the_preflights(self):
+        """lib/private-marker.py (the guard of pipeline-helper.sh and
+        project-queue.sh) holds its own copy of the pattern: it must stay the
+        preflight's, and its owner routing markers the preflight's and
+        fsm/outputs.py's."""
+        spec = importlib.util.spec_from_file_location(
+            "private_marker", os.path.join(SCRIPT_DIR, "..", "lib", "private-marker.py"))
+        pm = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(pm)
+        self.assertEqual(pm.PRIVATE_SECURITY_MARKER_RE.pattern, self.pf.PRIVATE_SECURITY_MARKER_RE.pattern)
+        self.assertEqual(pm.PRIVATE_SECURITY_MARKER_RE.flags, self.pf.PRIVATE_SECURITY_MARKER_RE.flags)
+        import outputs  # noqa: E402  (scripts/fsm, on sys.path above)
+        samples = ["<!-- owner-flow -->", "<!--OWNER-FLOW-->", "<!--\n owner-followup \n-->",
+                   "<!-- private-security-draft -->", "<!-- cap: cms -->", "owner-flow", "<!-- other -->"]
+        # The three places that hold the private marker match the same variants.
+        variants = ["<!-- private-security-draft -->", "<!--private-security-draft-->",
+                    "<!--PRIVATE-SECURITY-DRAFT-->", "<!--   Private-Security-Draft\t-->",
+                    "<!--\nprivate-security-draft\n-->", "<!--\r\n private-security-draft \r\n-->",
+                    "x <!-- private-security-draft --> y", "<!-- private-security-draft",
+                    "<!-- private security draft -->", "<!-- private-security-draft2 -->",
+                    "private-security-draft", "<!-- xprivate-security-draft -->", ""]
+        for t in variants:
+            want = bool(self.pf.PRIVATE_SECURITY_MARKER_RE.search(t))
+            self.assertEqual(bool(pm.PRIVATE_SECURITY_MARKER_RE.search(t)), want, repr(t))
+            self.assertEqual(bool(outputs._RESERVED_MARKER_RE.search(t)), want, repr(t))
+        for t in samples:
+            self.assertEqual(bool(pm.FORBIDDEN_RE.search(t)),
+                             bool(self.pf.OWNER_FLOW_MARKER_RE.search(t)) or "owner-followup" in t.lower(), t)
+            self.assertEqual(bool(pm.PRIVATE_SECURITY_MARKER_RE.search(t)),
+                             bool(outputs._RESERVED_MARKER_RE.search(t)) and "private-security" in t.lower(), t)
 
     def test_a_held_draft_for_another_environment_is_held_from_both_paths(self):
         """A windows private-security (or parent-epic) draft with the marker

@@ -36,7 +36,7 @@ RID = "0123456789abcdef0123456789abcdef"
 # The command reads CFGMS_BASE_BRANCH from the environment it inherits; the
 # workspace names the base under the same branch (the suite runs with the base
 # branch of the host: develop, or main).
-BRANCH = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+BRANCH = os.environ.get("CFGMS_BASE_BRANCH") or "main"
 BASE_REF = f"refs/remotes/origin/{BRANCH}"
 
 
@@ -84,9 +84,15 @@ class Case(unittest.TestCase):
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)
 
-    def command(self, *args, wait=20, base_branch=None):
+    def command(self, *args, wait=20, base_branch=None, checked=False):
+        """`checked=False`: these tests are about the request, not about the stamp of
+        slice-check (scripts/tests/test-fsm-slice-check.py), so the command runs
+        with the way out --unchecked unless the test asks for the stamp rule."""
         env = dict(os.environ, CFGMS_FSM_OUT=str(self.out), CFGMS_FSM_CONTEXT=str(self.ctx),
-                   CFGMS_FSM_WORKSPACE=str(self.ws), GIT_CONFIG_NOSYSTEM="1", HOME=str(self.tmp))
+                   CFGMS_FSM_WORKSPACE=str(self.ws), GIT_CONFIG_NOSYSTEM="1", HOME=str(self.tmp),
+                   CFGMS_SLICE_CHECK_DIR=str(self.tmp / "slice-check"))
+        if not checked:
+            args = (*args, "--unchecked", "test: the stamp is tested elsewhere")
         if base_branch is not None:
             env["CFGMS_BASE_BRANCH"] = base_branch
         return subprocess.Popen([sys.executable, "-I", str(COMMAND), "--wait", str(wait), *args],
@@ -199,6 +205,22 @@ class TestCommandAndReader(Case):
         for p in (p1, p2):
             p.kill()
             p.communicate()
+
+    def test_the_command_sends_the_reason_of_brings_back(self):
+        p = self.command(*self.std_args(), "--brings-back", "a part moved from slice 11")
+        (r,) = self.wait_for_request()
+        self.assertEqual(r.brings_back, "a part moved from slice 11")
+        submit.write_answer(self.ctx, 1, r.request_id, accepted=True, round_no=1, files=1)
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 0, err)
+        self.assertIn("--brings-back: a part moved from slice 11", out)
+
+    def test_brings_back_with_a_short_reason_writes_nothing(self):
+        p = self.command(*self.std_args(), "--brings-back", "short")
+        out, err = p.communicate(timeout=10)
+        self.assertEqual(p.returncode, 2)
+        self.assertIn("--brings-back needs a reason of 10 to 300", out + err)
+        self.assertEqual(submit.scan(self.out).requests, [])
 
     def test_wrong_arguments_exit_2_and_write_nothing(self):
         big = self.tmp / "big.md"
@@ -480,6 +502,23 @@ class TestReaderIsSafe(Case):
         self.assertEqual({r.slice: r.reason for r in s.requests},
                          {1: "claim.md: too_large", 2: "subject.txt: too_large"})
         self.assertEqual(s.ignored, [("3-1", "request.json: too_large")])
+
+    def test_brings_back_is_read_and_an_old_request_without_it_still_works(self):
+        self.request_dir("1-1", request=self.req(1))
+        (r,) = submit.scan(self.out).requests
+        self.assertEqual(r.brings_back, "")
+        shutil.rmtree(self.out / "submit")
+        self.request_dir("1-2", request=self.req(1, brings_back="  moved here from slice 11  "))
+        (r,) = submit.scan(self.out).requests
+        self.assertEqual(r.brings_back, "moved here from slice 11")
+
+    def test_brings_back_has_the_limits_of_unchecked(self):
+        for i, bad in enumerate(["short", "x" * 301, "caf\u00e9 is not ascii", 7, ["a long enough reason"]], 1):
+            shutil.rmtree(self.out / "submit", ignore_errors=True)
+            self.request_dir(f"1-{i}", request=self.req(1, brings_back=bad))
+            (r,) = submit.scan(self.out).requests
+            self.assertEqual(type(r), submit.Refused, bad)
+            self.assertIn("--brings-back needs a reason of 10 to 300", r.reason)
 
     def test_field_checks(self):
         cases = [

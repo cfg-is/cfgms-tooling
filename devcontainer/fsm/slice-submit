@@ -2,7 +2,7 @@
 """slice-submit: hand one slice of the epic to the supervisor.
 
     slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \\
-                 [--builds-on <m>]
+                 [--builds-on <m>] [--unchecked "<why>"] [--brings-back "<why>"]
 
 "Take my workspace as it is now." The command writes a request under
 /fsm/out/submit/ and waits until the supervisor has copied /workspace. Do not
@@ -13,8 +13,24 @@ change /workspace, and let every helper finish, before this command returns.
   --claim      a file that says what this slice delivers (at most 64 KiB)
   --subject    the commit subject, without an issue reference
   --builds-on  an earlier slice this one needs, while that slice is not merged
+  --brings-back "<why>"
+               this slice brings back, on purpose, content that a merged slice
+               took out in a later round (a part moved to a later slice). The
+               supervisor refuses a submit that does this without the flag, and
+               names the files, the slice and the round. The reason (10 to 300
+               printable characters) is recorded in the run state. Use it only
+               when the refusal names content you want back.
 
-The base branch is $CFGMS_BASE_BRANCH (develop when unset; the supervisor sets
+Run `slice-check` first. It runs the cheap checks of the validator in
+/workspace and writes a stamp for the files it saw. This command computes the
+same tree id and sends NO request (exit 2, no round used) when there is no stamp
+for the files of /workspace as they are now: change a file and run
+`slice-check` again. The way out, for a check that is broken on the base
+branch or a process that was killed: `--unchecked "<why>"` (a reason of 10 to
+300 printable characters). The reason is printed and sent in request.json. It is
+no security gate; the validator runs everything.
+
+The base branch is $CFGMS_BASE_BRANCH (main when unset; the supervisor sets
 it on the owner container). Below, origin/develop stands for origin/<base>.
 
 The command reads from git which origin/develop commit /workspace is built on
@@ -48,6 +64,15 @@ CLAIM_CAP = 64 * 1024
 SUBJECT_MAX_CHARS = 150
 DEFAULT_WAIT_SECS = 900
 WITHDRAW_GRACE_SECS = 10
+#: Seconds between two reads of the answer file while the command waits. A
+#: read is one open and one JSON parse of a small file the supervisor writes
+#: whole (safefs.write_file); the supervisor answers in well under a second,
+#: and the owner's turn goes on only when this command returns.
+ANSWER_POLL_SECS = 0.1
+#: Where slice-check keeps its stamps (the same place; see slice-check).
+STATE_DIR = os.environ.get("CFGMS_SLICE_CHECK_DIR") or "/tmp/slice-check"
+UNCHECKED_MIN_CHARS = 10
+UNCHECKED_MAX_CHARS = 300
 
 
 def fail(code, text):
@@ -62,9 +87,9 @@ _BASE_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]*(/[A-Za-z0-9][A-Za-z0-9._-]*)*
 
 def base_branch():
     """The run's base branch: CFGMS_BASE_BRANCH (the supervisor sets it on the
-    owner container), else develop. A value that is not a plain branch name
+    owner container), else main. A value that is not a plain branch name
     sends nothing (exit 2)."""
-    v = os.environ.get("CFGMS_BASE_BRANCH") or "develop"
+    v = os.environ.get("CFGMS_BASE_BRANCH") or "main"
     if not (1 <= len(v) <= 100 and _BASE_RE.fullmatch(v) and ".." not in v
             and not v.endswith(".lock") and not v.endswith(".") and v != "HEAD"):
         fail(2, "CFGMS_BASE_BRANCH is not a plain branch name. No request was sent.")
@@ -137,6 +162,70 @@ def workspace_base():
     return base
 
 
+def tree_id(index_file):
+    """The id of the tree of every file a snapshot takes: tracked and untracked
+    files that .gitignore does not hide, `.claude/tooling` not included. The
+    same code is in slice-check (both are baked into the image on their own);
+    scripts/tests/test-fsm-slice-check.py checks that the ids are the same.
+    Built in a private index and object directory: the workspace is not changed.
+    None when git cannot make it."""
+    import tempfile
+    code, gitdir = git("rev-parse", "--absolute-git-dir")
+    if code != 0:
+        return None
+    objects = os.path.join(gitdir, "objects")
+    scratch = tempfile.mkdtemp(prefix="slice-tree-")
+
+    def raw(args, env=None, data=None):
+        proc = subprocess.run(["git", "-C", WORKSPACE, *args], capture_output=True, timeout=300,
+                              env=env, input=data)
+        return proc.returncode, proc.stdout
+    try:
+        env = dict(os.environ, GIT_INDEX_FILE=index_file, GIT_OBJECT_DIRECTORY=scratch,
+                   GIT_ALTERNATE_OBJECT_DIRECTORIES=objects, GIT_CONFIG_NOSYSTEM="1",
+                   GIT_OPTIONAL_LOCKS="0")
+        code, listing = raw(["ls-files", "-z", "-c", "-o", "--exclude-standard"])
+        if code != 0:
+            return None
+        names = sorted({n for n in listing.split(b"\0")
+                        if n and n != b".claude/tooling" and not n.startswith(b".claude/tooling/")
+                        and not n.endswith(b"/")})
+        if names:
+            code, _ = raw(["update-index", "--add", "--remove", "-z", "--stdin"], env=env,
+                          data=b"\0".join(names) + b"\0")
+            if code != 0:
+                return None
+        code, out = raw(["write-tree"], env=env)
+        return out.decode().strip() if code == 0 else None
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+def check_stamp(unchecked):
+    """Refuse (exit 2) when slice-check has no stamp for the files of the
+    workspace, unless an --unchecked reason is given. Returns the reason or ''."""
+    import tempfile
+    if unchecked is not None:
+        reason = unchecked.strip()
+        if not UNCHECKED_MIN_CHARS <= len(reason) <= UNCHECKED_MAX_CHARS \
+                or any(not 32 <= ord(c) < 127 for c in reason):
+            fail(2, f"--unchecked needs a reason of {UNCHECKED_MIN_CHARS} to "
+                    f"{UNCHECKED_MAX_CHARS} printable ASCII characters. No request was sent.")
+        print(f"slice-submit: --unchecked: {reason}", flush=True)
+        return reason
+    with tempfile.TemporaryDirectory(prefix="slice-submit-") as tmp:
+        tree = tree_id(os.path.join(tmp, "index"))
+    if not tree:
+        fail(2, f"cannot compute the tree id of {WORKSPACE}. Run slice-check, or give "
+                f'--unchecked "<why>". No request was sent.')
+    if not os.path.exists(os.path.join(STATE_DIR, "stamps", tree)):
+        fail(2, f"slice-check has not passed for the files of {WORKSPACE} as they are now "
+                f"(tree {tree[:12]}). Run `slice-check`, fix what it names, run it again, "
+                f"then submit. No round is used. If a check is broken on the base branch, or "
+                f'a process was killed, use --unchecked "<why>". No request was sent.')
+    return ""
+
+
 def main(argv=None):
     ap = argparse.ArgumentParser(prog="slice-submit", add_help=True,
                                  description="Hand one slice of the epic to the supervisor.")
@@ -145,6 +234,10 @@ def main(argv=None):
     ap.add_argument("--subject", required=True)
     ap.add_argument("--base", default="", help="not used: the base is read from git")
     ap.add_argument("--builds-on", type=int, default=0)
+    ap.add_argument("--unchecked", default=None, metavar="WHY",
+                    help="send without a slice-check stamp, with this reason")
+    ap.add_argument("--brings-back", default=None, metavar="WHY",
+                    help="the content that a merged slice took out is brought back on purpose")
     ap.add_argument("--wait", type=int, default=DEFAULT_WAIT_SECS,
                     help="seconds to wait for the supervisor (default %(default)s)")
     args = ap.parse_args(argv)
@@ -177,6 +270,16 @@ def main(argv=None):
               f"origin/{b} commit {base[:12]} (git merge-base HEAD origin/{b}). To "
               f"build on a newer one, merge origin/{b} and commit the merge.", flush=True)
 
+    unchecked = check_stamp(args.unchecked)
+    brings_back = ""
+    if args.brings_back is not None:
+        brings_back = args.brings_back.strip()
+        if not UNCHECKED_MIN_CHARS <= len(brings_back) <= UNCHECKED_MAX_CHARS \
+                or any(not 32 <= ord(c) < 127 for c in brings_back):
+            fail(2, f"--brings-back needs a reason of {UNCHECKED_MIN_CHARS} to "
+                    f"{UNCHECKED_MAX_CHARS} printable ASCII characters. No request was sent.")
+        print(f"slice-submit: --brings-back: {brings_back}", flush=True)
+
     request_id = uuid.uuid4().hex
     submit_dir = os.path.join(OUT, "submit")
     try:
@@ -193,7 +296,8 @@ def main(argv=None):
         fh.write(subject + "\n")
     with open(os.path.join(tmp, "request.json"), "w", encoding="utf-8") as fh:
         json.dump({"slice": args.slice, "request_id": request_id, "base": base,
-                   "base_from": "git", "builds_on": args.builds_on}, fh)
+                   "base_from": "git", "builds_on": args.builds_on,
+                   "unchecked": unchecked, "brings_back": brings_back}, fh)
     final = None
     for k in range(1, 10000):
         candidate = os.path.join(submit_dir, f"{args.slice}-{k}")
@@ -223,6 +327,8 @@ def main(argv=None):
             print(f"slice-submit: slice {args.slice} round {answer.get('round')}: snapshot "
                   f"taken ({answer.get('files')} files). You may change /workspace again. "
                   f"The validator result comes later in {os.path.dirname(answer_file)}/.")
+            if answer.get("reason"):
+                print(f"slice-submit: NOTE: {answer.get('reason')}")
             return 0
         print(f"slice-submit: slice {args.slice}: REFUSED: {answer.get('reason')}",
               file=sys.stderr)
@@ -238,7 +344,7 @@ def main(argv=None):
         if code is not None:
             remove(final)
             return code
-        time.sleep(1)
+        time.sleep(ANSWER_POLL_SECS)
     # Withdraw the request: a supervisor that comes back later must not take a
     # snapshot of a workspace that has moved on.
     withdrawn = os.path.join(submit_dir, f".{os.path.basename(final)}-{request_id}.withdrawn")

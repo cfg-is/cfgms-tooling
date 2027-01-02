@@ -68,14 +68,18 @@ case "$*" in
   "pr view"*"--json author"*) [[ "${GH_AUTHOR:-}" == unreadable ]] && exit 1
                               [[ "${GH_AUTHOR:-}" == empty ]] && { echo; exit 0; }
                               printf '%s\n' "${GH_AUTHOR:-jrdnr}" ;;
+  # _pr_head_gate (po-act.sh): the head commit and the head branch in one read
+  "pr view"*"--json headRefOid,headRefName"*) [[ "$GH_BRANCH" == unreadable ]] && exit 1; printf '%s\t%s\n' "$GH_HEAD" "$GH_BRANCH" ;;
   "pr view"*"--jq .headRefName"*) [[ "$GH_BRANCH" == unreadable ]] && exit 1; printf '%s\n' "$GH_BRANCH" ;;
   "pr view"*"-q .id"*)            printf 'PR_node\n' ;;
   # GH_HEAD_MOVED: the head after the ADR rule's file read (a push in between)
   "pr view"*"--jq .headRefOid"*)
     if [[ -n "${GH_HEAD_MOVED:-}" && -e "$(dirname "$GH_LOG")/files-read" ]]; then printf '%s\n' "$GH_HEAD_MOVED"
     else printf '%s\n' "$GH_HEAD"; fi ;;
-  "pr view"*"--jq .baseRefName"*) printf '%s\n' "${CFGMS_BASE_BRANCH:-develop}" ;;
-  "pr view"*"--jq .body"*)        printf '%s\n' "the claim" ;;
+  "pr view"*"--jq .baseRefName"*) printf '%s\n' "${CFGMS_BASE_BRANCH:-main}" ;;
+  # the PR body: GH_BODY (default "the claim"), "unreadable" fails
+  "pr view"*"--jq .body"*)        [[ "${GH_BODY:-}" == unreadable ]] && exit 1
+                                  printf '%s\n' "${GH_BODY:-the claim}" ;;
   "pr view"*"--json labels"*)     printf '%s\n' "${GH_LABELS:-}" ;;
   # the class reads of a no-story PR: GH_NS_FILES is "<file>|<old>|<status>"
   # rows separated by spaces; the tree has the .claude/tooling gitlink.
@@ -110,7 +114,7 @@ case "$*" in
   "api repos/cfg-is/cfgms-tooling/compare/"*) printf '%s\n' "${GH_CMP_FWD:-ahead}" ;;
   "api repos/cfg-is/cfgms/pulls/7 --jq .base.sha") printf '%s\n' "${GH_BASE_SHA-1111111111111111111111111111111111111111}" ;;
   "pr view"*)
-    printf '{"number":7,"headRefName":"%s","baseRefName":"%s","state":"OPEN","isDraft":false,"headRepositoryOwner":{"login":"cfg-is"},"body":"the claim"}\n' "$GH_BRANCH" "${CFGMS_BASE_BRANCH:-develop}" ;;
+    printf '{"number":7,"headRefName":"%s","baseRefName":"%s","state":"OPEN","isDraft":false,"headRepositoryOwner":{"login":"cfg-is"},"body":"the claim"}\n' "$GH_BRANCH" "${CFGMS_BASE_BRANCH:-main}" ;;
   "pr edit"*)  cat > /dev/null ;;
   "pr merge"*) ;;
   *) exit 1 ;;
@@ -137,7 +141,7 @@ run() {  # run <branch> <command...>   (stdout+stderr in $out, exit code in $rc,
   : > "$SANDBOX/gh.log"
   rm -f "$SANDBOX/files-read"
   rc=0
-  out=$(GH_AUTHOR="${GH_AUTHOR:-}" GH_HEAD_MOVED="${GH_HEAD_MOVED:-}" GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_MD_MB="${GH_MD_MB:-}" GH_MERGE_BASE="${GH_MERGE_BASE:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
+  out=$(GH_BODY="${GH_BODY:-}" GH_AUTHOR="${GH_AUTHOR:-}" GH_HEAD_MOVED="${GH_HEAD_MOVED:-}" GH_BRANCH="$branch" GH_HEAD="$HEAD_A" GH_CLOSES="$GH_CLOSES" GH_NS_FILES="$GH_NS_FILES" GH_MD_BASE="${GH_MD_BASE:-}" GH_MD_HEAD="${GH_MD_HEAD:-}" GH_MD_MB="${GH_MD_MB:-}" GH_MERGE_BASE="${GH_MERGE_BASE:-}" GH_LABELS="$GH_LABELS" GH_CMP_MAIN="${GH_CMP_MAIN:-}" GH_CMP_FWD="${GH_CMP_FWD:-}" CFGMS_TEST_TOKEN_LOGIN="${TOKEN_LOGIN-hostbot}" GH_STATE="$GH_STATE" GH_AFTER_DEQUEUE="$GH_AFTER_DEQUEUE" GH_LOG="$SANDBOX/gh.log" \
         PATH="$SANDBOX/bin:$PATH" HOME="$SANDBOX/home" \
         CFGMS_REVIEW_RECORD_DIR="$RECORDS" CFGMS_REVIEW_RECORD_DOCKER="$SANDBOX/bin/docker-none" \
         CFGMS_TEST_DISPATCH="$SANDBOX/bin/dispatch-stub" \
@@ -172,6 +176,32 @@ for other in "$STORY" feature/epic-6380-slice-1-agent feature/epic-6380-slice- x
   check "dispatch-fix: '$other' is not treated as a slice" "$out" "slice_pr_owner_repairs" not
   run "$other" "$POACT" resolve-conflict 7
   check "resolve-conflict: '$other' is not treated as a slice" "$out" "slice_pr_owner_repairs" not
+done
+
+# A keyed slice (feature/slice-<T>-<n>, a slice of a private run) is a slice in
+# every rule here.
+KEYED="feature/slice-k7m2q5xa-2"
+printf '\n== the pipeline never repairs a keyed slice ==\n'
+run "$KEYED" "$POACT" dispatch-fix 7
+check "dispatch-fix refuses a keyed slice" "$out" "DISPATCH_FIX_REFUSED:7:keyed_slice_branch"
+check "dispatch-fix on a keyed slice exits 3" "$rc" "3"
+run "$KEYED" "$POACT" resolve-conflict 7
+check "resolve-conflict refuses a keyed slice" "$out" "RESOLVE_CONFLICT_REFUSED:7:keyed_slice_branch"
+run "$KEYED" "$REBASE" 7
+check "rebase-pr.sh refuses a keyed slice" "$out" "REBASE_REFUSED:7:keyed_slice_branch"
+check "rebase-pr.sh on a keyed slice exits 3" "$rc" "3"
+for other in feature/slice-K7m2q5xa-2 feature/slice-k7m2q5x0-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent xfeature/slice-k7m2q5xa-2; do
+  run "$other" "$POACT" dispatch-fix 7
+  check "dispatch-fix: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
+  check "dispatch-fix: '$other' is in the keyed name space, so refused" "$out" "keyed_slice_branch"
+  run "$other" "$POACT" resolve-conflict 7
+  check "resolve-conflict: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
+  check "resolve-conflict: '$other' is in the keyed name space, so refused" "$out" "keyed_slice_branch"
+  run "$other" "$REBASE" 7
+  check "rebase-pr.sh: '$other' is in the keyed name space, so refused" "$out" "REBASE_REFUSED:7:keyed_slice_branch"
+  check "rebase-pr.sh: '$other' exits 3" "$rc" "3"
+  run "$other" "$REBASE" 7
+  check "rebase-pr.sh: '$other' is not treated as a keyed slice" "$out" "slice_pr_owner_repairs" not
 done
 
 printf '\n== enqueue: a story pull request (the path the slice checks compare with) ==\n'
@@ -335,11 +365,16 @@ run "feature/x" "$POACT" enqueue 7 --head "$HEAD_A"
 check "an ADR change with a closing reference on another branch: no ADR refusal" "$out" "adr_" not
 GH_CLOSES=0
 # == class claude_dir: two clean review runs of the head, from the host's records ==
-rec() {  # rec <run_id> <head> <verdict> [findings] [pr]  -- a counted record, as collect writes it
+body_sha() {  # body_sha <PR body>: its body hash (review_record.py body_sha256)
+  printf '%s' "$1" | sha256sum | cut -d' ' -f1
+}
+# rec <run_id> <head> <verdict> [findings] [pr] [PR body the run was started with, default "the claim"]
+#   -- a counted record, as collect writes it
+rec() {
   mkdir -p "$RECORDS/runs"
   chmod 700 "$RECORDS" "$RECORDS/runs"
-  printf '{"repo":"cfg-is/cfgms","pr":%s,"head":"%s","run_id":"%s","verdict":"%s","findings":%s}\n' \
-    "${5:-7}" "$2" "$1" "$3" "${4:-0}" > "$RECORDS/runs/$1.json"
+  printf '{"repo":"cfg-is/cfgms","pr":%s,"head":"%s","body":"%s","run_id":"%s","verdict":"%s","findings":%s}\n' \
+    "${5:-7}" "$2" "$(body_sha "${6:-the claim}")" "$1" "$3" "${4:-0}" > "$RECORDS/runs/$1.json"
   chmod 600 "$RECORDS/runs/$1.json"
 }
 R1=r20261201T000000Z-7-0000000000000001
@@ -370,6 +405,34 @@ check "claude_dir, two PASS and a FAIL of the head: refused" "$out" "ENQUEUE_REF
 check "claude_dir, a FAIL: says the FAIL blocks" "$out" "FAILED this head"
 check "claude_dir, a FAIL: nothing is merged" "$calls" "pr merge" not
 rm -rf "$RECORDS"
+# a PASS and a FAIL with PR body b1, then the body is edited to b2
+# (cfgms-tooling #205): only runs started with the current body count
+rec "$R1" "$HEAD_A" PASS 0 7 "the claim: one file"
+rec "$R2" "$HEAD_A" FAIL 2 7 "the claim: one file"
+GH_BODY="the claim: one file" run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, a FAIL with the current body: refused" "$out" "ENQUEUE_REFUSED:7:claude_dir_needs_two_clean_reviews (have 1 at aaaaaaa)"
+GH_BODY="the claim: two files" run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, body edited: runs of the old body count for nothing" "$out" "ENQUEUE_REFUSED:7:claude_dir_needs_two_clean_reviews (have 0 at aaaaaaa)"
+check "claude_dir, body edited: the old FAIL does not block" "$out" "FAILED this head" not
+rec "$R3" "$HEAD_A" PASS 0 7 "the claim: two files"
+GH_BODY="the claim: two files" run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, one clean run with the new body: refused" "$out" "ENQUEUE_REFUSED:7:claude_dir_needs_two_clean_reviews (have 1 at aaaaaaa)"
+check "claude_dir, one clean run with the new body: nothing is merged" "$calls" "pr merge" not
+rec r20261201T000000Z-7-0000000000000004 "$HEAD_A" PASS 0 7 "the claim: two files"
+GH_BODY="the claim: two files" run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, two clean runs with the new body: enqueued" "$out" "ENQUEUED:7"
+check "claude_dir, two clean runs with the new body: bound to the head" "$calls" "pr merge 7 --repo cfg-is/cfgms --squash --match-head-commit ${HEAD_A}"
+GH_BODY=unreadable run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, the body cannot be read: refused" "$out" "ENQUEUE_REFUSED:7:pr_body_unknown"
+check "claude_dir, the body cannot be read: nothing is merged" "$calls" "pr merge" not
+# a record from before body hashes never counts
+rm -rf "$RECORDS"
+rec "$R1" "$HEAD_A" PASS
+rec "$R2" "$HEAD_A" PASS
+sed -i 's/"body":"[0-9a-f]*",//' "$RECORDS/runs/$R2.json"
+run "$NOSTORY" "$POACT" enqueue 7 --head "$HEAD_A"
+check "claude_dir, a record with no body hash is not counted" "$out" "(have 1 at aaaaaaa)"
+rm -rf "$RECORDS"
 rec "$R1" "$HEAD_B" PASS
 rec "$R2" "$HEAD_B" PASS
 rec "$R3" "$HEAD_A" PASS
@@ -398,7 +461,7 @@ rm -rf "$RECORDS"
 rec "$R1" "$HEAD_A" PASS
 mkdir -p "$RECORDS/pending" "$RECORDS/outbox/$R2"
 chmod 700 "$RECORDS/pending" "$RECORDS/outbox" "$RECORDS/outbox/$R2"
-printf '{"repo":"cfg-is/cfgms","pr":7,"head":"%s","run_id":"%s","started_at":"x"}\n' "$HEAD_A" "$R2" > "$RECORDS/pending/$R2.json"
+printf '{"repo":"cfg-is/cfgms","pr":7,"head":"%s","body":"%s","run_id":"%s","started_at":"x"}\n' "$HEAD_A" "$(body_sha "the claim")" "$R2" > "$RECORDS/pending/$R2.json"
 chmod 600 "$RECORDS/pending/$R2.json"
 printf '{"pr":7,"head":"%s","verdict":"PASS","findings":0}\n' "$HEAD_A" > "$RECORDS/outbox/$R2/verdict.json"
 run "$NOSTORY" env CFGMS_TEST_REVIEW_RECORD_NOW="$(( $(date +%s) + 10 ))" "$POACT" enqueue 7 --head "$HEAD_A"
@@ -411,7 +474,7 @@ rm -rf "$RECORDS"
 rec "$R1" "$HEAD_A" PASS
 mkdir -p "$RECORDS/pending" "$RECORDS/outbox/$R3"
 chmod 700 "$RECORDS/pending" "$RECORDS/outbox" "$RECORDS/outbox/$R3"
-printf '{"repo":"cfg-is/cfgms","pr":7,"head":"%s","run_id":"%s","started_at":"x"}\n' "$HEAD_A" "$R3" > "$RECORDS/pending/$R3.json"
+printf '{"repo":"cfg-is/cfgms","pr":7,"head":"%s","body":"%s","run_id":"%s","started_at":"x"}\n' "$HEAD_A" "$(body_sha "the claim")" "$R3" > "$RECORDS/pending/$R3.json"
 chmod 600 "$RECORDS/pending/$R3.json"
 printf '{"pr":7,"head":"%s","verdict":"PASS","findings":0}\n' "$HEAD_A" > "$RECORDS/outbox/$R3/verdict.json"
 run "$NOSTORY" env CFGMS_TEST_REVIEW_RECORD_NOW="$(( $(date +%s) + 3600 ))" "$POACT" enqueue 7 --head "$HEAD_A"
@@ -500,6 +563,76 @@ for st in SQUASH none; do
 done
 GH_STATE=queued
 
+printf '\n== enqueue: a keyed slice (a slice of a private run) ==\n'
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+check "keyed slice: enqueued, with no story argument and no Fixes line" "$out" "ENQUEUED:7"
+check "keyed slice: it is not a no-story PR (no class read, no records needed)" "$out" "no_story_pr" not
+check "keyed slice: the body is not edited (no closing reference)" "$calls" "pr edit" not
+check "keyed slice: no PATCHED_FIXES" "$out" "PATCHED_FIXES" not
+check "keyed slice: the merge is bound to the reviewed head" "$calls" "pr merge 7 --repo cfg-is/cfgms --squash --match-head-commit ${HEAD_A}"
+run "$KEYED" "$POACT" enqueue 7 6380 --head "$HEAD_A"
+check "keyed slice: a story argument is dropped, and said so" "$out" "ENQUEUE_NOTE:7:slice_pr_story_argument_ignored"
+check "keyed slice with a story argument: the body is not edited" "$calls" "pr edit" not
+run "$KEYED" "$POACT" enqueue 7
+check "keyed slice without --head is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_needs_reviewed_head"
+check "keyed slice without --head: nothing is merged" "$calls" "pr merge" not
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_B"
+check "keyed slice whose head moved after the review is refused" "$out" "ENQUEUE_REFUSED:7:head_moved_since_review"
+check "keyed slice whose head moved: nothing is merged" "$calls" "pr merge" not
+GH_CLOSES=1
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+check "keyed slice that closes an issue is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_closes_an_issue"
+GH_CLOSES=unreadable
+run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+check "keyed slice whose closing references cannot be read is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_closes_an_issue"
+GH_CLOSES=0
+for st in SQUASH none; do
+  GH_STATE="$st"
+  run "$KEYED" "$POACT" enqueue 7 --head "$HEAD_A"
+  check "keyed slice not queued after the merge call (state $st) is refused" "$out" "ENQUEUE_REFUSED:7:slice_pr_not_queued"
+  check "keyed slice not queued (state $st): auto-merge is disarmed" "$calls" "pr merge 7 --repo cfg-is/cfgms --disable-auto"
+done
+GH_STATE=queued
+# a name in the keyed name space that is not the exact form is refused: it takes
+# neither the slice way nor the story or no-story way (no closing reference is
+# ever written for it)
+for other in feature/slice-K7m2q5xa-2 feature/slice-k7m2q5x0-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent xfeature/slice-k7m2q5xa-2; do
+  for extra in "" "6380"; do
+    run "$other" "$POACT" enqueue 7 $extra --head "$HEAD_A"
+    check "near-miss '$other' (story '$extra'): refused keyed_slice_branch" "$out" "ENQUEUE_REFUSED:7:keyed_slice_branch"
+    check "near-miss '$other' (story '$extra'): body not edited, nothing merged" "$calls" "pr edit" not
+    check "near-miss '$other' (story '$extra'): nothing merged" "$calls" "pr merge" not
+  done
+done
+# a keyed slice with a story argument: the story way is never taken
+run "$KEYED" "$POACT" enqueue 7 6380 --head "$HEAD_A"
+check "keyed slice with a story argument: no closing reference written" "$out" "PATCHED_FIXES" not
+check "keyed slice with a story argument: the body is not edited" "$calls" "pr edit" not
+
+printf '\n== rerun: a comment on a keyed pull request passes the public-text guard ==\n'
+EMPTY_RUNS="$SANDBOX/no-runs"
+mkdir -p "$EMPTY_RUNS"
+export CFGMS_FSM_RUNS_DIR="$EMPTY_RUNS"
+run "$KEYED" "$POACT" rerun 7 "a plain note"
+check "keyed slice: no guard data, the comment is refused (fail closed)" "$out" "PUBLIC_TEXT_GUARD_UNAVAILABLE"
+check "keyed slice: nothing is re-run or posted" "$calls" "pr comment" not
+check "keyed slice: nothing is re-run" "$calls" "run rerun" not
+run "$KEYED" "$POACT" rerun 7
+check "keyed slice: no comment, the verb goes on as before" "$out" "no_failing_runs"
+for other in feature/slice-K7m2q5xa-2 xfeature/slice-k7m2q5xa-2; do
+  run "$other" "$POACT" rerun 7 "a plain note"
+  check "near-miss '$other': the comment is refused" "$out" "PUBLIC_TEXT_GUARD_UNAVAILABLE"
+  check "near-miss '$other': nothing posted" "$calls" "pr comment" not
+done
+run unreadable "$POACT" rerun 7 "a plain note"
+check "branch unreadable: the comment is refused (fail closed)" "$out" "could not be read"
+check "branch unreadable: nothing posted" "$calls" "pr comment" not
+for b in "$SLICE" "$STORY"; do
+  run "$b" "$POACT" rerun 7 "a plain note"
+  check "'$b': a comment is not held back by the keyed guard" "$out" "no_failing_runs"
+done
+unset CFGMS_FSM_RUNS_DIR
+
 printf '\n== class dependency: only a Dependabot PR that passes the gate, one clean run ==\n'
 # The gate (dependabot_gate.py) reads every GitHub answer from its fixture
 # (CFGMS_TEST_DEPENDABOT_FIXTURE); without one the stand-in gh fails the
@@ -522,7 +655,13 @@ rec "$R1" "$HEAD_A" PASS
 run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
 check "dependency (Dependabot), one clean run of the head: enqueued" "$out" "ENQUEUED:7"
 check "dependency (Dependabot), one clean run: bound to the head" "$calls" "pr merge 7 --repo cfg-is/cfgms --squash --match-head-commit ${HEAD_A}"
-check "dependency (Dependabot): the body is not read" "$calls" "--jq .body" not
+# the body is upstream text: it is read only for its body hash (the review
+# records count runs of the current body), never for a story
+body_story_reads=$(grep -cx '.*--jq \.body' <<< "$calls" || true)
+check "dependency (Dependabot): the body is not read for a story" "$body_story_reads" "0"
+check "dependency (Dependabot): the body is read for its hash" "$calls" '--json body --jq .body // ""'
+GH_BODY="the claim, edited" run "$DEPBR" "$POACT" enqueue 7 --head "$HEAD_A"
+check "dependency (Dependabot), a clean run with an older body: refused" "$out" "ENQUEUE_REFUSED:7:dependency_needs_one_clean_review (have 0 at aaaaaaa"
 check "dependency (Dependabot): no Fixes line is written" "$calls" "pr edit" not
 # a story argument: refused, whatever the records say
 run "$DEPBR" "$POACT" enqueue 7 4242 --head "$HEAD_A"

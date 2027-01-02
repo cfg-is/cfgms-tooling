@@ -37,7 +37,7 @@ TimeoutStopSec=90s
 
 # The automation grant credential (load.grant.credential = {"systemd_credential":
 # "load-grant"}), decrypted into $CREDENTIALS_DIRECTORY for this run only. Needed only
-# when load.scenarios has api_read or script_run; otherwise clear it with a drop-in
+# when load.scenarios has api_read or workflow_run; otherwise clear it with a drop-in
 # holding an empty "LoadCredentialEncrypted=" line, or the unit fails to start
 # without the file.
 LoadCredentialEncrypted=load-grant:/etc/credstore.encrypted/load-grant

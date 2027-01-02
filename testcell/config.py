@@ -21,7 +21,7 @@ DEFAULT_PATH = "/etc/cfgms-testcell/cell.json"
 
 def _load_basebranch():
     """scripts/fsm/basebranch.py of this tooling checkout: the one place the
-    cfgms base branch (CFGMS_BASE_BRANCH, default develop) is resolved."""
+    cfgms base branch (CFGMS_BASE_BRANCH, default main) is resolved."""
     path = Path(__file__).resolve().parent.parent / "scripts" / "fsm" / "basebranch.py"
     spec = importlib.util.spec_from_file_location("cfgms_basebranch", str(path))
     mod = importlib.util.module_from_spec(spec)

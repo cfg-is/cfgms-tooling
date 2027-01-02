@@ -108,9 +108,9 @@ chmod +x "$FAKE_BIN/gh"
 export GH_STATE
 trap 'rm -rf "$GH_STATE" "$FAKE_BIN"' EXIT
 # lease-gc asks the container runtime whether a lease's holder still runs.
-# Until section 10 installs its own, a fake docker that runs nothing answers.
-printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/docker"
-chmod +x "$FAKE_BIN/docker"
+# Until section 10 installs its own, a fake podman that runs nothing answers.
+printf '#!/bin/sh\nexit 0\n' > "$FAKE_BIN/podman"
+chmod +x "$FAKE_BIN/podman"
 
 run() { PATH="$FAKE_BIN:$PATH" CFGMS_HOST_ID="test-host" bash "$HELPER" "$@"; }
 
@@ -188,9 +188,9 @@ check_contains "gc'd key is FREE" "$out" "FREE:gc-key"
 # An expired `pr-<N>` lease whose holder container is STILL RUNNING must not be
 # collected: deleting it leaves live work with no interlock, so a second host can
 # claim a PR that is actively being worked. Observed repeatedly on 2026-07-19 —
-# fix containers ran 2h35m against a 1h PR TTL. A fake `docker` on PATH drives
+# fix containers ran 2h35m against a 1h PR TTL. A fake `podman` on PATH drives
 # both branches; DOCKER_FAKE_RUNNING lists the pr numbers reported as live.
-cat > "$FAKE_BIN/docker" <<'DOCKER_EOF'
+cat > "$FAKE_BIN/podman" <<'DOCKER_EOF'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
@@ -205,7 +205,7 @@ case "${1:-}" in
   *) exit 0 ;;
 esac
 DOCKER_EOF
-chmod +x "$FAKE_BIN/docker"
+chmod +x "$FAKE_BIN/podman"
 
 # 10a. holder container alive → skipped, lease survives
 run lease-acquire pr-9001 -5 >/dev/null
@@ -233,6 +233,33 @@ check_contains "unexpired pr lease neither skipped nor released" "$out" "LEASE_G
 out="$(run lease-status pr-9002)"
 check_contains "unexpired pr lease still HELD" "$out" "HELD:pr-9002"
 run lease-release pr-9002 >/dev/null
+
+# 11. a lease is a public ref: no item ID and no number of the private range
+# in its key (lib/private-range.sh). Refused before any gh call.
+before="$(ls "$GH_STATE/commits" | wc -l)"
+for k in story-PVTI_lADOabc draft-pvti_x1 w-913856925 epic-913856925 pr-913856925-x \
+         epic-999999998 "story-PVTI_ab/c"; do
+  rc=0; out="$(run lease-acquire "$k" 60)" || rc=$?
+  check_rc "lease-acquire ${k} refused" "$rc" "3"
+  check_contains "lease-acquire ${k} says why" "$out" "ACQUIRE_REFUSED:"
+done
+check_contains "refused keys made no lease commit" "$(ls "$GH_STATE/commits" | wc -l)" "$before"
+# not in the range, or not a standalone 9-digit run: still a key
+for k in epic-899999999 epic-999999999 w-k7m2q7xa story-xjzrwv6aqfn5gg2jo epic-9138569250 sha-1234567890abc; do
+  rc=0; out="$(run lease-acquire "$k" 60)" || rc=$?
+  check_rc "lease-acquire ${k} taken" "$rc" "0"
+  run lease-release "$k" >/dev/null
+done
+# a lease of the old form, made before the rule, still ends normally
+sha="$(printf 'old' | sha1sum | cut -c1-40)"
+printf 'cfgms-lease key=story-PVTI_old holder=test-host acquired=1 exp=9999999999' > "$GH_STATE/commits/$sha"
+echo "$sha" > "$GH_STATE/refs/refs_cfgms-lease_story-PVTI_old"
+check_contains "old-form lease: status still read" "$(run lease-status story-PVTI_old)" "HELD:story-PVTI_old:test-host"
+rc=0; out="$(run lease-renew story-PVTI_old 600)" || rc=$?
+check_rc "old-form lease: its holder renews it" "$rc" "0"
+check_contains "old-form lease: RENEWED" "$out" "RENEWED:story-PVTI_old"
+check_contains "old-form lease: release still works" "$(run lease-release story-PVTI_old)" "RELEASED:story-PVTI_old"
+check_contains "old-form lease: free after release" "$(run lease-status story-PVTI_old)" "FREE:story-PVTI_old"
 
 echo ""
 if [[ "$fail" -eq 0 ]]; then

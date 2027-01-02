@@ -186,6 +186,39 @@ class LockSweep(unittest.TestCase):
              pr(57, "xfeature/epic-7-slice-1")])
         self.assertEqual((locked, labelled), ([], {}))
 
+    # ---- a slice of a private run: feature/slice-<T>-<n>
+
+    KEYED = "feature/slice-k7m2q5xa-2"
+
+    def test_a_keyed_slice_of_an_internal_author_is_locked_and_labelled_with_no_cap_carry(self):
+        out, locked, labelled = self.sweep([pr(55, self.KEYED)],
+                                           issue_labels={"7": ["epic", "cap:web"]})
+        self.assertEqual(locked, ["PR_node55"])
+        self.assertEqual(labelled, {55: "internal"})
+        self.assertIn("LOCKED_PR:#55", out)
+
+    def test_a_keyed_slice_from_a_fork_or_an_author_who_cannot_push_is_not_taken(self):
+        out, locked, labelled = self.sweep([pr(55, self.KEYED, cross=True)])
+        self.assertEqual((locked, labelled), ([], {}))
+        self.assertIn("LOCK_SKIPPED_PR:#55", out)
+        for perms in ({"dev": "read"}, {"dev": "none"}, {}):
+            out, locked, labelled = self.sweep([pr(56, self.KEYED)], perms=perms or {"other": "admin"})
+            self.assertEqual((locked, labelled), ([], {}), perms)
+            self.assertIn("LOCK_SKIPPED_PR:#56", out)
+
+    def test_a_near_miss_in_the_keyed_name_space_is_held_with_a_reason_code(self):
+        names = ["feature/slice-K7m2q5xa-2", "feature/slice-k7m2q5x0-2", "feature/slice-k7m2q5xa-0",
+                 "feature/slice-k7m2q5xa-2-agent", "xfeature/slice-k7m2q5xa-2", "FEATURE/slice-k7m2q5xa-2",
+                 "feature/slice-foo"]
+        out, locked, labelled = self.sweep([pr(60 + i, n) for i, n in enumerate(names)])
+        self.assertEqual((locked, labelled), ([], {}))
+        for i in range(len(names)):
+            self.assertIn("LOCK_SKIPPED_PR:#%d (keyed_slice_branch)" % (60 + i), out)
+
+    def test_a_keyed_branch_name_is_no_story_branch(self):
+        out, locked, labelled = self.sweep([pr(1, "feature/story-12-agent"), pr(2, self.KEYED)])
+        self.assertEqual(locked, ["PR_node1", "PR_node2"])
+
     def test_write_and_admin_authors_are_internal(self):
         """A maintainer's `.permission` is `write` in the real API."""
         out, locked, labelled = self.sweep(
