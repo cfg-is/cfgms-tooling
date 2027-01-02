@@ -61,6 +61,17 @@ READY_TIMEOUT_SECS = 120
 TURN_TIMED_OUT = 124
 TURN_BUSY = 75
 TURN_TEXT_CAP = 60000
+#: How long `claude -p` waits for the owner's background helpers after the
+#: owner's last message (0 would mean no limit). The turn ends when the owner
+#: ends it; a helper that still runs then is stopped (founder decision
+#: 2026-12-16, Issue #183). fsm-owner-turn.sh FOT_BG_WAIT_CEILING_MS sets the
+#: same value for the session; a test compares them.
+OWNER_BG_WAIT_CEILING_MS = 30000
+#: The longest timeout the owner can give one Bash call: 55 minutes. The
+#: default of Claude Code is 10, so an owner that waited looked again every
+#: 10 minutes, and each look is a model call on the whole context. Above the
+#: longest wait of devcontainer/fsm/owner-wait, below the one-hour prompt cache.
+OWNER_BASH_MAX_TIMEOUT_MS = 3300000
 OUTPUT_LINE_MAX = 2000
 
 #: Options of the owner `run` argv that take a value, and the options and
@@ -70,7 +81,8 @@ _PLAIN_OPTIONS = ("-d",)
 _PREFIX_OPTIONS = ("--memory=", "--cpus=", "--stop-timeout=")
 _ENV_NAMES = ("CFGMS_AUTONOMOUS", "CFGMS_AGENT_MODE", "CFGMS_FSM_RUN_ID", "CFGMS_FSM_KIND",
               "CFGMS_FSM_EPIC", "CFGMS_FSM_CONTEXT", "CFGMS_FSM_OUT", "CFGMS_BASE_BRANCH",
-              "CLAUDE_CODE_SUBAGENT_MODEL", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS",
+              "CLAUDE_CODE_SUBAGENT_MODEL", "ENABLE_PROMPT_CACHING_1H",
+              "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS", "BASH_MAX_TIMEOUT_MS",
               "CLAUDE_CODE_OAUTH_TOKEN")
 _NAMED_VOLUMES = {"cfgms-go-build-cache": "/home/agent/.cache/go-build",
                   "cfgms-go-mod-cache": "/home/agent/go/pkg/mod"}
@@ -166,7 +178,13 @@ def docker_argv(*, epic, run_id, workspace, context_dir, out_dir, session_dir, t
         "-e", f"CFGMS_FSM_OUT={agent_session.OUT_MOUNT}",
         "-e", f"CFGMS_BASE_BRANCH={base_branch}",
         "-e", f"CLAUDE_CODE_SUBAGENT_MODEL={SUBAGENT_MODEL}",
-        "-e", "CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS=0",
+        # Helpers get the 5-minute prompt cache by default and write their whole
+        # context again after a longer wait (a test run). This variable, not
+        # CLAUDE_CODE_SUBAGENT_PROMPT_CACHE_TTL: a helper definition with
+        # `experimental: cacheTtl: 5m` wins over this one only.
+        "-e", "ENABLE_PROMPT_CACHING_1H=1",
+        "-e", f"CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS={OWNER_BG_WAIT_CEILING_MS}",
+        "-e", f"BASH_MAX_TIMEOUT_MS={OWNER_BASH_MAX_TIMEOUT_MS}",
         "--cap-add", "NET_ADMIN",
         "--entrypoint", OWNER_ENTRYPOINT,
         image,
@@ -362,6 +380,58 @@ def run_turn(docker, name, turn, timeout_min, env_extra=None):
             "duration_seconds": int(time.time() - started),
             "output_tail": "\n".join(ln[:OUTPUT_LINE_MAX] for ln in
                                      output.splitlines()[-agent_session.LOG_TAIL_LINES:])}
+
+
+#: Warm calls of fsm-owner-turn.sh (warm.py): the word is the only argument.
+KEEPALIVE = "keepalive"
+COMPACT = "compact"
+#: Each is stopped by the script at its own limit (FOT_KEEPALIVE_LIMIT_MIN,
+#: FOT_COMPACT_LIMIT_MIN); the supervisor waits this long for the `exec`.
+WARM_EXEC_SECS = {KEEPALIVE: 1 * 60 + EXEC_GRACE_SECS, COMPACT: 5 * 60 + EXEC_GRACE_SECS}
+WARM_NO_SESSION = 66
+_WARM_NUMBERS = ("exit", "input", "cache_read", "cache_write", "output", "pre_tokens",
+                 "post_tokens", "compact_ms")
+
+
+def parse_warm_line(output):
+    """The numbers of the last `FSM_WARM {...}` line of a warm call: ints
+    under fixed names, and `error`. Anything else in the output is ignored:
+    the container is the owner's, so the line is read as data only."""
+    for ln in reversed((output or "").splitlines()):
+        if not ln.startswith("FSM_WARM "):
+            continue
+        try:
+            d = json.loads(ln[len("FSM_WARM "):][:2000])
+        except ValueError:
+            return {}
+        if not isinstance(d, dict):
+            return {}
+        out = {k: d[k] for k in _WARM_NUMBERS
+               if isinstance(d.get(k), int) and not isinstance(d.get(k), bool) and 0 <= d[k] < 10 ** 9}
+        out["error"] = d.get("error") is not False
+        return out
+    return {}
+
+
+def run_warm(docker, name, kind):
+    """Run one warm call (`keepalive` or `compact`) and wait for it.
+
+    Returns {"ok", "busy", "no_session", "exit_code", "error", "seconds",
+    "usage"}. Never raises: a warm call that fails is logged and skipped.
+    """
+    if kind not in WARM_EXEC_SECS:
+        raise ValueError(f"invalid warm call {kind!r}")
+    started = time.time()
+    error = ""
+    try:
+        code, output = docker.exec(name, [OWNER_TURN, kind], user="agent",
+                                   timeout_secs=WARM_EXEC_SECS[kind])
+    except Exception as exc:
+        code, output, error = None, "", f"exec failed: {type(exc).__name__}"
+    usage = parse_warm_line(output)
+    return {"ok": code == 0 and not usage.get("error", True), "busy": code == TURN_BUSY,
+            "no_session": code == WARM_NO_SESSION, "exit_code": code, "error": error,
+            "seconds": int(time.time() - started), "usage": usage}
 
 
 def stop(docker, name):

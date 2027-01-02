@@ -16,13 +16,19 @@ via the environment of that one call only.
 
 import json
 import os
+import re
 import subprocess
 import threading
+import time
 from pathlib import Path
 
 import runtime
 
 TOOLING_ROOT = Path(__file__).resolve().parent.parent.parent
+
+#: The one line `pipeline-helper.sh file-private-fix` passes on when the
+#: draft was made but its status could not be set.
+_HALF_DRAFT_RE = re.compile(r"^draft (PVTI_[A-Za-z0-9_-]+) exists without a status$", re.M)
 
 #: Never present in the environment of a `docker` client call.
 GITHUB_CREDENTIAL_ENV = ("GH_TOKEN", "GITHUB_TOKEN", "GH_ENTERPRISE_TOKEN",
@@ -36,22 +42,28 @@ def scrubbed_env(extra=None):
     return env
 
 
+def rerun_refused(text):
+    """True when the error text of `rerun_failed_jobs` is an answer of GitHub
+    that refuses the request (HTTP 403, 404, 409 or 422), false for a timeout
+    or any other call that gave no clear answer."""
+    return re.search(r"HTTP (403|404|409|422)\b", text or "") is not None
+
+
 class DockerError(RuntimeError):
     pass
 
 
 class DockerCLI:
-    """Thin wrapper over the docker client."""
+    """Thin wrapper over the podman client."""
 
-    def __init__(self, binary=None, runtime_name=None):
-        self.runtime = runtime_name or runtime.name()
-        self.binary = binary or self.runtime
+    def __init__(self, binary=None):
+        self.binary = binary or runtime.binary()
 
     def _run(self, args, timeout=120, env_extra=None, check=False):
         proc = subprocess.run([self.binary] + list(args), capture_output=True,
                               env=scrubbed_env(env_extra), timeout=timeout)
         if check and proc.returncode != 0:
-            raise DockerError(f"docker {args[0]} exited {proc.returncode}: "
+            raise DockerError(f"podman {args[0]} exited {proc.returncode}: "
                               f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return proc
 
@@ -59,7 +71,7 @@ class DockerCLI:
         """argv starts with `run`. Returns the container id."""
         if not argv or argv[0] != "run" or "-d" not in argv:
             raise ValueError("run_detached needs a `run -d ...` argv")
-        proc = self._run(runtime.with_agent_run_args(argv, self.runtime), timeout=300,
+        proc = self._run(runtime.with_agent_run_args(argv), timeout=300,
                          env_extra=env_extra, check=True)
         return proc.stdout.decode().strip()
 
@@ -71,20 +83,26 @@ class DockerCLI:
         except subprocess.TimeoutExpired:
             return None
         if proc.returncode != 0:
-            raise DockerError(f"docker wait {name} failed: "
+            raise DockerError(f"podman wait {name} failed: "
                               f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         out = proc.stdout.decode().strip().splitlines()
         try:
             return int(out[-1])
         except (IndexError, ValueError):
-            raise DockerError(f"docker wait {name}: unparsable status {out!r}")
+            raise DockerError(f"podman wait {name}: unparsable status {out!r}")
+
+    def logs_streams(self, name, lines=400, max_line=2000):
+        """(stdout, stderr) of the last `lines` log lines, each line cut to
+        `max_line` characters (a single unbounded line from candidate code
+        must not exhaust memory). The log does not say how the lines of the
+        two streams were mixed."""
+        proc = self._run(["logs", "--tail", str(lines), name], timeout=120)
+        return tuple("\n".join(ln[:max_line] for ln in raw.decode("utf-8", "replace").splitlines())
+                     for raw in (proc.stdout[-16 * 1024 * 1024:], proc.stderr[-1024 * 1024:]))
 
     def logs_tail(self, name, lines=400, max_line=2000):
-        """Last `lines` log lines, each cut to `max_line` characters (a single
-        unbounded line from candidate code must not exhaust memory)."""
-        proc = self._run(["logs", "--tail", str(lines), name], timeout=120)
-        text = (proc.stdout[-4 * 1024 * 1024:] + proc.stderr[-1024 * 1024:]).decode("utf-8", "replace")
-        return "\n".join(ln[:max_line] for ln in text.splitlines())
+        """logs_streams as one text: all of stdout, then all of stderr."""
+        return "\n".join(t for t in self.logs_streams(name, lines, max_line) if t)
 
     def exec(self, name, cmd, user=None, timeout_secs=120, max_output=4 * 1024 * 1024):
         """Run `cmd` in the running container `name` and wait for it.
@@ -144,9 +162,18 @@ class DockerCLI:
 
     def running_names(self, prefix):
         """Names of the running containers whose name starts with `prefix`."""
-        proc = self._run(["ps", "--filter", f"name={prefix}", "--format", "{{.Names}}"], timeout=60)
+        return self.container_names(prefix)
+
+    def container_names(self, prefix, *, label="", all_states=False):
+        """Names of the containers whose name starts with `prefix`: running
+        ones, or with `all_states` also exited and created ones; with
+        `label` (`key=value`) only those that carry it."""
+        argv = ["ps"] + (["-a"] if all_states else []) + ["--filter", f"name={prefix}"]
+        if label:
+            argv += ["--filter", f"label={label}"]
+        proc = self._run(argv + ["--format", "{{.Names}}"], timeout=60)
         if proc.returncode != 0:
-            raise DockerError(f"docker ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
+            raise DockerError(f"podman ps failed: {proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return [n for n in proc.stdout.decode().split() if n.startswith(prefix)]
 
     def label(self, name, key):
@@ -207,6 +234,24 @@ def rollup_state(rollup, gate=None):
     return "FAILURE" if failed else "PENDING" if pending or partial else "SUCCESS"
 
 
+class PublicTextRefused(Exception):
+    """A GitHub call the supervisor refuses before gh runs, for what it
+    would make public: the private-security-draft marker in a text, or a
+    number of the private key range (fsm/workkey.py) as an issue or pull
+    request. Not a RuntimeError on purpose: the epic driver reads a
+    RuntimeError of a GitHub step as a network failure and tries again for
+    hours; this is never tried again (the slice gets `public_text_refused`).
+    The message never holds the refused text."""
+
+
+#: Where an argument names an issue or a pull request: a bare number
+#: (`#` optional), a field `key=<N>` (`-F n=<N>`, `-f number=#<N>`), or
+#: `issues/<N>`, `pulls/<N>`, `pull/<N>` in an API path (then `/...`, `?...`
+#: or `#...`, or the end).
+_GH_NUMBER_ARG_RE = re.compile(r"#?([0-9]+)|[A-Za-z0-9_.\[\]-]+=#?([0-9]+)"
+                               r"|.*/(?:issues|pulls|pull)/([0-9]+)(?:[/?#].*)?")
+
+
 class GhCLI:
     """GitHub access through `gh`, authenticated by the supervisor's token."""
 
@@ -223,7 +268,76 @@ class GhCLI:
             self._token = proc.stdout.decode().strip()
         return self._token
 
+    @staticmethod
+    def _refuse_private_text(args):
+        """Every gh call of the supervisor goes through _gh, so this is the one
+        place that keeps private text out of a PR title, a PR body or a
+        comment: no argument, and no file named by --body-file or -F key=@file,
+        may hold the private-security-draft marker. Fails closed: a file that
+        cannot be read, or a checker that cannot load, is a refusal. Never
+        puts the text in the error."""
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "private_marker", TOOLING_ROOT / "scripts" / "lib" / "private-marker.py")
+            pm = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pm)
+        except Exception:
+            raise PublicTextRefused("gh call refused: the private-security-draft check could not load")
+        texts = [str(a) for a in args]
+        args = list(args)
+        for i, a in enumerate(args):
+            path = None
+            if a == "--body-file" and i + 1 < len(args):
+                path = str(args[i + 1])
+            elif a == "-F" and i + 1 < len(args) and "=@" in str(args[i + 1]):
+                path = str(args[i + 1]).split("=@", 1)[1]
+            if path and path != "-":
+                try:
+                    with open(path, "rb") as f:
+                        texts.append(f.read().decode("utf-8", errors="replace"))
+                except OSError:
+                    raise PublicTextRefused("gh call refused: a body file could not be checked for "
+                                            "the private-security-draft marker")
+        for t in texts:
+            if pm.PRIVATE_SECURITY_MARKER_RE.search(t):
+                raise PublicTextRefused("gh call refused: the text has the private-security-draft "
+                                        "marker, so it must not become public")
+
+    @staticmethod
+    def private_marker_in(texts):
+        """True when one of `texts` holds the private-security-draft marker
+        (the check of _refuse_private_text, for a caller that checks its
+        texts before it pushes). Raises PublicTextRefused when the check
+        cannot load (fail closed)."""
+        import importlib.util
+        try:
+            spec = importlib.util.spec_from_file_location(
+                "private_marker", TOOLING_ROOT / "scripts" / "lib" / "private-marker.py")
+            pm = importlib.util.module_from_spec(spec)
+            spec.loader.exec_module(pm)
+        except Exception:
+            raise PublicTextRefused("the private-security-draft check could not load")
+        return any(pm.PRIVATE_SECURITY_MARKER_RE.search(str(t or "")) for t in texts)
+
+    @staticmethod
+    def _refuse_private_number(args):
+        """No issue or pull request number of the private key range in a gh
+        call (fsm/workkey.py): such a number is a private run's internal
+        key, never a GitHub object."""
+        import workkey
+        for a in args:
+            m = _GH_NUMBER_ARG_RE.fullmatch(str(a))
+            if not m:
+                continue
+            n = m.group(1) or m.group(2) or m.group(3)
+            if n and workkey.is_private_number(int(n)):
+                raise PublicTextRefused("gh call refused: a number of the private key range "
+                                        "is not an issue or a pull request")
+
     def _gh(self, args, timeout=120, check=True):
+        self._refuse_private_number(args)
+        self._refuse_private_text(args)
         env = scrubbed_env({"GH_TOKEN": self.token(), "GH_PROMPT_DISABLED": "1",
                             "GH_NO_UPDATE_NOTIFIER": "1"})
         proc = subprocess.run([self.binary] + list(args), capture_output=True, env=env,
@@ -233,8 +347,13 @@ class GhCLI:
                                f"{proc.stderr.decode('utf-8', 'replace')[-300:]}")
         return proc
 
-    def _json(self, args):
-        return json.loads(self._gh(args).stdout.decode() or "null")
+    def _json(self, args, timeout=120):
+        return json.loads(self._gh(args, timeout=timeout).stdout.decode() or "null")
+
+    def api_json(self, path):
+        """GET `path` of the REST API (any repository the token can read).
+        Raises on a gh error (an unknown tag is a 404)."""
+        return self._json(["api", "-X", "GET", path])
 
     PR_FIELDS = ("number,isDraft,headRefOid,headRefName,title,url,body,state,author,mergeable,"
                  "isCrossRepository")
@@ -366,6 +485,166 @@ class GhCLI:
         except (ValueError, KeyError, TypeError, AttributeError, IndexError):
             return None
 
+    #: Check-run conclusions that count as a failed job.
+    #: Check-run conclusions that count as a failed job; a job that failed
+    #: by itself sorts before one that was cancelled (a fail-fast sibling).
+    FAILED_JOB_CONCLUSIONS = ("failure", "timed_out", "startup_failure", "cancelled")
+    #: The most pages of check runs read (100 a page).
+    CHECK_RUN_PAGES = 5
+    #: The most bytes of one job log kept (its tail).
+    JOB_LOG_CAP = 8 * 1024 * 1024
+
+    def _check_runs(self, sha, timeout, deadline):
+        """The raw check runs of a commit and GitHub's total, read page by
+        page (at most CHECK_RUN_PAGES of 100; each page read takes at most
+        `timeout` seconds and ends by `deadline`, a time.monotonic() value),
+        or None when the first page cannot be read."""
+        runs, total = [], None
+        for page in range(1, self.CHECK_RUN_PAGES + 1):
+            left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if left < 1:
+                break
+            try:
+                proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/commits/{sha}/check-runs",
+                                 "-f", "per_page=100", "-f", f"page={page}"],
+                                timeout=left, check=False)
+                if proc.returncode != 0:
+                    break
+                data = json.loads(proc.stdout.decode())
+                batch = [r for r in data["check_runs"] if isinstance(r, dict)]
+                total = int(data["total_count"])
+            except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                break
+            runs.extend(batch)
+            if len(batch) < 100 or len(runs) >= total:
+                break
+        return None if total is None else (runs, total)
+
+    _RUN_ID_RE = re.compile(r"/actions/runs/(\d+)(?:/|$)")
+
+    def head_checks(self, sha, timeout=60, deadline=None):
+        """Every check run of a commit: ([{"id", "name", "status",
+        "conclusion", "app", "run"}], complete). `run` is the id of the
+        GitHub Actions workflow run of a job (from its URL), else None;
+        `complete` as in failed_check_jobs. None when the first page cannot
+        be read."""
+        got = self._check_runs(sha, timeout, deadline)
+        if got is None:
+            return None
+        runs, total = got
+        out = []
+        for r in runs:
+            try:
+                m = self._RUN_ID_RE.search(str(r.get("details_url") or r.get("html_url") or ""))
+                out.append({"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
+                            "status": str(r.get("status") or ""),
+                            "conclusion": str(r.get("conclusion") or ""),
+                            "app": str((r.get("app") or {}).get("slug") or ""),
+                            "run": int(m.group(1)) if m else None})
+            except (KeyError, TypeError, ValueError):
+                continue
+        return out, len(runs) >= total
+
+    def run_info(self, run_id, timeout=60):
+        """{"attempt", "status", "conclusion"} of a GitHub Actions workflow
+        run, or None when it cannot be read."""
+        try:
+            proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/actions/runs/{int(run_id)}"],
+                            timeout=timeout, check=False)
+            if proc.returncode != 0:
+                return None
+            d = json.loads(proc.stdout.decode())
+            return {"attempt": int(d["run_attempt"]), "status": str(d.get("status") or ""),
+                    "conclusion": str(d.get("conclusion") or "")}
+        except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+            return None
+
+    def rerun_failed_jobs(self, run_id, timeout=60):
+        """Ask GitHub to run the failed jobs of a workflow run, and the jobs
+        that need them, again: POST .../actions/runs/<id>/rerun-failed-jobs.
+        GitHub refuses (403) a run that is still in progress. Returns (ok,
+        the end of the error text). `rerun_refused(text)` tells a refusal of
+        GitHub from a call that has no clear answer (a timeout, no network)."""
+        try:
+            proc = self._gh(["api", "-X", "POST",
+                             f"repos/{self.repo}/actions/runs/{int(run_id)}/rerun-failed-jobs"],
+                            timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return False, "timeout"
+        return proc.returncode == 0, proc.stderr.decode("utf-8", "replace")[-200:]
+
+    #: The most pages of changed files read (100 a page): 3000 files.
+    COMPARE_PAGES = 30
+
+    def compare_files(self, base, head, timeout=60, deadline=None):
+        """The paths changed between `base` (a ref or a sha) and `head`, as
+        the pull request shows them (merge base to head; a renamed file gives
+        both paths), or None when they cannot be read, are more than
+        COMPARE_PAGES pages, or `deadline` (a time.monotonic() value) passes."""
+        out = []
+        for page in range(1, self.COMPARE_PAGES + 1):
+            left = timeout if deadline is None else min(timeout, deadline - time.monotonic())
+            if left < 1:
+                return None
+            try:
+                proc = self._gh(["api", "-X", "GET", f"repos/{self.repo}/compare/{base}...{head}",
+                                 "-f", "per_page=100", "-f", f"page={page}"],
+                                timeout=left, check=False)
+                if proc.returncode != 0:
+                    return None
+                batch = json.loads(proc.stdout.decode())["files"]
+                if not isinstance(batch, list):
+                    return None
+                for f in batch:
+                    out.append(str(f["filename"]))
+                    if f.get("previous_filename"):
+                        out.append(str(f["previous_filename"]))
+            except (ValueError, KeyError, TypeError, AttributeError, subprocess.TimeoutExpired):
+                return None
+            if len(batch) < 100:
+                return out
+        return None
+
+    def failed_check_jobs(self, sha, timeout=60, deadline=None):
+        """The failed GitHub Actions jobs of a commit: ([{"id", "name",
+        "conclusion"}], complete), failed ones before cancelled ones (a
+        check run of GitHub Actions has the job's id). `complete` is False
+        when not every check run was listed: more than CHECK_RUN_PAGES
+        pages, a later page could not be read, or `deadline` (a
+        time.monotonic() value) passed. Each page read takes at most
+        `timeout` seconds and ends by `deadline`. None when the first page
+        cannot be read."""
+        got = self._check_runs(sha, timeout, deadline)
+        if got is None:
+            return None
+        runs, total = got
+        jobs = []
+        for r in runs:
+            conclusion = str(r.get("conclusion") or "")
+            if ((r.get("app") or {}).get("slug") == "github-actions"
+                    and conclusion in self.FAILED_JOB_CONCLUSIONS):
+                try:
+                    jobs.append({"id": int(r["id"]), "name": str(r.get("name") or "")[:200],
+                                 "conclusion": conclusion})
+                except (KeyError, TypeError, ValueError):
+                    continue
+        jobs.sort(key=lambda j: self.FAILED_JOB_CONCLUSIONS.index(j["conclusion"]))
+        return jobs, len(runs) >= total
+
+    def job_log(self, job_id, timeout=60):
+        """The last JOB_LOG_CAP bytes of the log of one GitHub Actions job,
+        or None when it cannot be read in `timeout` seconds (GitHub serves it
+        only to a signed-in request). A job log holds colour codes, which
+        `gh api` refuses to print without --allow-escape-sequences; the
+        caller (cilog.py) removes them."""
+        try:
+            proc = self._gh(["api", "--allow-escape-sequences",
+                             f"repos/{self.repo}/actions/jobs/{int(job_id)}/logs"],
+                            timeout=timeout, check=False)
+        except subprocess.TimeoutExpired:
+            return None
+        return proc.stdout[-self.JOB_LOG_CAP:] if proc.returncode == 0 else None
+
     def create_pr(self, branch, base, title, body_file, draft=False):
         args = ["pr", "create", "--repo", self.repo, "--head", branch, "--base", base,
                 "--title", title, "--body-file", str(body_file)]
@@ -462,6 +741,89 @@ class GhCLI:
         proc = self._gh(["api", "--method", "POST", f"repos/{self.repo}/issues/{int(number)}/labels",
                          "-f", f"labels[]={label}"], check=False)
         return proc.returncode == 0
+
+    FLAKE_QUERY = """
+query($owner: String!, $name: String!, $label: String!) {
+  repository(owner: $owner, name: $name) {
+    issues(first: 100, states: OPEN, labels: [$label]) {
+      totalCount
+      nodes {
+        number title body state
+        labels(first: 50) { nodes { name } }
+        timelineItems(last: 100, itemTypes: [LABELED_EVENT, RENAMED_TITLE_EVENT]) {
+          nodes {
+            __typename
+            ... on LabeledEvent { createdAt actor { login } label { name } }
+            ... on RenamedTitleEvent { createdAt actor { login } }
+          }
+        }
+        userContentEdits(first: 100) { totalCount nodes { editedAt editor { login } } }
+      }
+    }
+  }
+}"""
+
+    def open_flake_issues(self, label="flaky", poster=None, timeout=120):
+        """{"trusted": login, "issues": [...]} for validator.flake_tests: the
+        open issues with the flake label, each {number, title, body, state,
+        labels: [names], label_events: [{at, actor, label}], renames:
+        [{at, actor}], edits: [{at, editor}], edits_complete}, and the
+        trusted identity: the login audit-close posts as
+        (epic_audit.poster_login: CFGMS_AUDIT_POSTER, else `gh api user`).
+        `poster` (no arguments) replaces that lookup in tests.
+
+        Raises when gh fails, the login is unknown, or more than 100 issues
+        carry the label: the validator then reruns nothing. One GraphQL call
+        (the newest 100 label and rename events of each issue; an issue with
+        more than 100 body edits gets edits_complete False)."""
+        if poster is None:
+            import sys
+            scripts = str(TOOLING_ROOT / "scripts")
+            if scripts not in sys.path:
+                sys.path.insert(0, scripts)
+            import epic_audit
+            poster = epic_audit.poster_login
+        trusted = poster()
+        if not isinstance(trusted, str) or not trusted:
+            raise RuntimeError("no trusted login")
+        owner, name = self.repo.split("/", 1)
+        data = self._json(["api", "graphql", "-f", f"query={self.FLAKE_QUERY}",
+                           "-F", f"owner={owner}", "-F", f"name={name}", "-F", f"label={label}"],
+                          timeout=timeout)
+        issues = (((data or {}).get("data") or {}).get("repository") or {}).get("issues")
+        if not isinstance(issues, dict) or not isinstance(issues.get("nodes"), list):
+            raise RuntimeError("flake issue query returned no issues")
+        if (issues.get("totalCount") or 0) > len(issues["nodes"]):
+            raise RuntimeError("more flake issues than one page")
+
+        def login(v):
+            return (v or {}).get("login") if isinstance(v, dict) else None
+
+        out = []
+        for n in issues["nodes"]:
+            if not isinstance(n, dict):
+                raise RuntimeError("flake issue query returned a bad node")
+            events = ((n.get("timelineItems") or {}).get("nodes"))
+            edits = n.get("userContentEdits") or {}
+            if not isinstance(events, list) or not isinstance(edits.get("nodes"), list):
+                raise RuntimeError(f"flake issue #{n.get('number')}: no timeline")
+            out.append({
+                "number": n.get("number"), "title": n.get("title") or "",
+                "body": n.get("body") or "", "state": n.get("state") or "",
+                "labels": [x.get("name") for x in ((n.get("labels") or {}).get("nodes") or [])
+                           if isinstance(x, dict)],
+                "label_events": [{"at": e.get("createdAt"), "actor": login(e.get("actor")),
+                                  "label": ((e.get("label") or {}).get("name"))}
+                                 for e in events if isinstance(e, dict)
+                                 and e.get("__typename") == "LabeledEvent"],
+                "renames": [{"at": e.get("createdAt"), "actor": login(e.get("actor"))}
+                            for e in events if isinstance(e, dict)
+                            and e.get("__typename") == "RenamedTitleEvent"],
+                "edits": [{"at": e.get("editedAt"), "editor": login(e.get("editor"))}
+                          for e in edits["nodes"] if isinstance(e, dict)],
+                "edits_complete": (edits.get("totalCount") or 0) <= len(edits["nodes"]),
+            })
+        return {"trusted": trusted, "issues": out}
 
     def permission(self, login):
         proc = self._gh(["api", f"repos/{self.repo}/collaborators/{login}/permission",
@@ -601,6 +963,22 @@ class Helper:
         proc = self._run("create-fix-issue", title, str(body_file), "--defer")
         return proc.returncode == 0, proc.stdout.decode().strip()[-300:]
 
+    def file_private_fix(self, title, body_file):
+        """A follow-up of a private run, kept as a private draft through the
+        strict verb `file-private-fix` (no issue). True only on its
+        `CREATED_DRAFT:` line. Its output is never returned: it can hold
+        private text."""
+        proc = self._run("file-private-fix", title, str(body_file))
+        out = proc.stdout.decode("utf-8", "replace")
+        ok = proc.returncode == 0 and any(line.startswith("CREATED_DRAFT:")
+                                          for line in out.splitlines())
+        if ok:
+            return True, ""
+        # The verb passes on one line when the draft was made but its status
+        # could not be set: the id only, so that nothing files it again.
+        m = _HALF_DRAFT_RE.search(out)
+        return False, (m.group(1) if m else "")
+
     def create_story_defer(self, epic, title, body_file):
         proc = self._run("create-story", str(epic), title, str(body_file), "--defer")
         return proc.returncode == 0, proc.stdout.decode().strip()[-300:]
@@ -610,7 +988,9 @@ def capacity_ok(cmd=None, kind="launch"):
     """True when the host admits one more container (agent-dispatch.sh
     capacity --kind <kind>). Kind `launch` (an owner or a story) keeps the
     review reserve free once an agent runs; kind `review` (a slice or PR
-    validator, an acceptance reviewer) may use it."""
+    validator, an acceptance reviewer) may use it. The gate reads
+    CFGMS_AGENT_CAPACITY_GATE=off itself (inherited from the caller's
+    environment), so the override reaches this probe too (Issue #149)."""
     if kind not in ("launch", "review"):
         raise ValueError(f"capacity kind must be launch or review, not {kind!r}")
     script = cmd or os.environ.get("CFGMS_FSM_AGENT_DISPATCH") or str(

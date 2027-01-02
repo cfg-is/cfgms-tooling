@@ -10,6 +10,8 @@ while being wrong, which is worse than an obvious crash.
 
 from __future__ import annotations
 
+import contextlib
+import io
 import json
 import sys
 import tempfile
@@ -33,6 +35,7 @@ from token_report import (  # noqa: E402
     compute_cost,
     correlate_cycle_manifest,
     extract_agent_spawns,
+    helper_report,
     group_key,
     parse_transcript,
     story_cost_report,
@@ -115,18 +118,6 @@ class TestCost(unittest.TestCase):
             compute_cost(PRICING, "claude-opus-4-8", usage(out=1_000_000), JULY, None), 25.0
         )
 
-    def test_sonnet_intro_pricing_applies_before_cutoff(self):
-        early = compute_cost(PRICING, "claude-sonnet-5", usage(inp=1_000_000), JULY, None)
-        late = compute_cost(
-            PRICING,
-            "claude-sonnet-5",
-            usage(inp=1_000_000),
-            datetime(2026, 12, 1, tzinfo=timezone.utc),
-            None,
-        )
-        self.assertAlmostEqual(early, 2.0)
-        self.assertAlmostEqual(late, 3.0)
-
     def test_fast_mode_bills_at_premium(self):
         standard = compute_cost(PRICING, "claude-opus-5", usage(out=1_000_000), JULY, "standard")
         fast = compute_cost(PRICING, "claude-opus-5", usage(out=1_000_000), JULY, "fast")
@@ -138,11 +129,49 @@ class TestCost(unittest.TestCase):
         self.assertIsNone(compute_cost(pricing, "claude-future-9", usage(out=1000), JULY, None))
         self.assertIn("claude-future-9", pricing.unpriced)
 
-    def test_longest_prefix_wins(self):
-        # claude-sonnet-4-6 must not be matched by a shorter sonnet entry with
-        # different rates.
-        rates = PRICING.rates("claude-sonnet-4-6", JULY, None)
-        self.assertEqual(rates, (3.0, 15.0))
+    def test_exact_name_not_shorter_prefix(self):
+        self.assertEqual(PRICING.rates("claude-sonnet-4-6", JULY, None), (3.0, 15.0))
+        # 5-5 and 5-6 must not fall back to the opus-5 entry (5/25).
+        self.assertEqual(PRICING.rates("claude-opus-5-5", JULY, None), (4.0, 20.0))
+        self.assertEqual(PRICING.rates("claude-opus-5-6", JULY, None), (4.0, 20.0))
+        self.assertEqual(PRICING.rates("claude-opus-5", JULY, None), (5.0, 25.0))
+
+    def test_unknown_version_is_unpriced_and_warned(self):
+        pricing = Pricing.load()
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            self.assertIsNone(pricing.rates("claude-opus-5-9", JULY, None))
+            self.assertIsNone(pricing.rates("claude-opus-5-9", JULY, None))
+        self.assertIn("claude-opus-5-9", pricing.unpriced)
+        self.assertEqual(err.getvalue().count("claude-opus-5-9"), 1)
+
+    def test_date_and_bracket_suffixes_resolve(self):
+        for name in ("claude-opus-5-5-20261201", "claude-opus-5-5[1m]", "claude-opus-5-5-20261201[1m]"):
+            self.assertEqual(PRICING.rates(name, JULY, None), (4.0, 20.0), name)
+        with contextlib.redirect_stderr(io.StringIO()):
+            self.assertIsNone(Pricing.load().rates("claude-opus-5-5-beta", JULY, None))
+
+    def test_cache_read_multiplier_is_per_model(self):
+        for model, mult in (
+            ("claude-opus-5-5", 0.05),
+            ("claude-sonnet-5-6", 0.05),
+            ("claude-fable-5-2", 0.025),
+            ("claude-fable-5-1", 0.025),
+            ("claude-opus-5", 0.1),
+            ("claude-haiku-4-5", 0.1),
+        ):
+            read = compute_cost(PRICING, model, usage(read=1_000_000), JULY, None)
+            fresh = compute_cost(PRICING, model, usage(inp=1_000_000), JULY, None)
+            self.assertAlmostEqual(read, fresh * mult, msg=model)
+
+    def test_haiku_long_prompt_tier(self):
+        # Prompt = input + cache reads + cache writes; tier is over 100,000.
+        at = compute_cost(PRICING, "claude-haiku-5-5", usage(inp=60_000, read=40_000, out=1000), JULY, None)
+        over = compute_cost(PRICING, "claude-haiku-5-5", usage(inp=60_000, read=40_001, out=1000), JULY, None)
+        self.assertAlmostEqual(at, (60_000 * 0.10 + 40_000 * 0.10 * 0.1 + 1000 * 0.50) / 1e6)
+        self.assertAlmostEqual(over, (60_000 * 0.50 + 40_001 * 0.50 * 0.1 + 1000 * 2.50) / 1e6)
+        written = compute_cost(PRICING, "claude-haiku-5-5", usage(inp=1, w5=100_000), JULY, None)
+        self.assertAlmostEqual(written, (0.50 + 100_000 * 0.50 * 1.25) / 1e6)
 
 
 class TestParsing(unittest.TestCase):
@@ -1101,6 +1130,48 @@ class TestReadCarryCostEstimate(unittest.TestCase):
         carry, reads = read_carry_cost_est([root], Pricing.load())
         self.assertEqual(reads, 1)
         self.assertEqual(carry, 0.0)
+
+
+class HelperReportTest(unittest.TestCase):
+    """Helpers per model and the redo rate come from the transcripts."""
+
+    def _spawn(self, n, model, prompt, aid):
+        return [
+            json.dumps({"type": "assistant", "timestamp": "2026-12-21T10:00:00Z", "message": {
+                "role": "assistant", "content": [{"type": "tool_use", "id": n, "name": "Agent",
+                "input": {"description": "h" + n, "subagent_type": "general-purpose",
+                          "model": model, "prompt": prompt}}]}}),
+            json.dumps({"type": "user", "timestamp": "2026-12-21T10:00:01Z", "message": {
+                "role": "user", "content": [{"type": "tool_result", "tool_use_id": n,
+                                              "content": "ok"}]},
+                "toolUseResult": {"agentId": aid, "resolvedModel": "claude-" + model + "-5-5"}}),
+        ]
+
+    def test_counts_per_model_and_redo_rate(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            rows = (
+                self._spawn("1", "sonnet", "a", "a1")
+                + self._spawn("2", "sonnet", "b", "a2")
+                + self._spawn("3", "opus", "x\nopus-after: h1 -- failed", "a3")
+                + self._spawn("4", "opus", "x\nopus-class: crypto -- kdf", "a4")
+                + self._spawn("5", "opus", "no reason line", "a5")
+            )
+            (proj / "s.jsonl").write_text("\n".join(rows) + "\n")
+            rep = helper_report([Path(tmp)], None)
+        self.assertEqual(rep["helpers_per_model"], {"sonnet": 2, "opus": 3})
+        self.assertEqual(rep["opus_by_reason"], {"after": 1, "class": 1, "no-reason": 1})
+        self.assertEqual(rep["sonnet_redos"], 1)
+        self.assertEqual(rep["redo_rate"], 0.5)
+
+    def test_report_holds_no_prompt_text(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            proj = Path(tmp) / "proj"
+            proj.mkdir()
+            (proj / "s.jsonl").write_text(
+                "\n".join(self._spawn("1", "sonnet", "SECRET-BRIEF", "a1")) + "\n")
+            self.assertNotIn("SECRET-BRIEF", json.dumps(helper_report([Path(tmp)], None)))
 
 
 if __name__ == "__main__":

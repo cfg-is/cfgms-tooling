@@ -7,9 +7,19 @@
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+if [[ -f "${SCRIPT_DIR}/lib/gh-usage.sh" ]]; then source "${SCRIPT_DIR}/lib/gh-usage.sh" project-queue; fi
 PIPELINE_YAML="${SCRIPT_DIR}/../../pipeline.yaml"
 REPO_OWNER="cfg-is"
 REPO_NAME="cfgms"
+
+# The private key range (lib/private-range.sh): an argument that is a number
+# of that range is never an issue or a PR. Fail closed if it cannot load.
+# shellcheck source=lib/private-range.sh
+source "${SCRIPT_DIR}/lib/private-range.sh" \
+    || { echo "Error: lib/private-range.sh could not load (fail closed)" >&2; exit 2; }
+private_range_args_refuse "${1:-}" "$@" >&2 || exit 2
 
 # ── Utilities ─────────────────────────────────────────────────────────────────
 
@@ -29,6 +39,12 @@ Subcommands:
   set-pr <item_id> <pr_num>                       Record PR number against a project item
   delete-item <item_id>                           Remove an item from the project
   materialize <item_id>                           Convert a draft to a locked issue (in place); prints issue_num
+  get-work-key <item_id>                          WORKKEY:<value> of the item's WorkKey text field (empty: none)
+  set-work-key <item_id> <token>                  Write a public token to the item's WorkKey field
+  list-work-keys                                  [{item_id, work_key}] of every item with a WorkKey (no titles)
+
+WorkKey exit codes: 4 = the project has no WorkKey text field (nothing is
+created; a person adds it once), 1 = GitHub error, 2 = bad arguments.
 EOF
     exit 2
 }
@@ -138,14 +154,29 @@ data = graphql({
 })
 item_id = data['addProjectV2DraftIssue']['projectItem']['id']
 
-graphql({
-    'query': (
-        'mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){'
-        'updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,'
-        'value:{singleSelectOptionId:$o}}){projectV2Item{id}}}'
-    ),
-    'variables': {'p': project_id, 'i': item_id, 'f': field_id, 'o': option_id}
-})
+# The draft exists now. If the status write fails, say so with the item id
+# only (no title, no gh text): a retry must not make a second draft.
+r = subprocess.run(
+    ['gh', 'api', 'graphql', '--input', '-'],
+    input=json.dumps({
+        'query': (
+            'mutation($p:ID!,$i:ID!,$f:ID!,$o:String!){'
+            'updateProjectV2ItemFieldValue(input:{projectId:$p,itemId:$i,fieldId:$f,'
+            'value:{singleSelectOptionId:$o}}){projectV2Item{id}}}'
+        ),
+        'variables': {'p': project_id, 'i': item_id, 'f': field_id, 'o': option_id}
+    }).encode(),
+    capture_output=True
+)
+status_ok = r.returncode == 0
+if status_ok:
+    try:
+        status_ok = not json.loads(r.stdout).get('errors')
+    except ValueError:
+        status_ok = False
+if not status_ok:
+    print('draft %s exists without a status' % item_id, file=sys.stderr)
+    sys.exit(1)
 
 print(json.dumps({
     'item_id': item_id,
@@ -886,7 +917,8 @@ cmd_materialize() {
         exit 1
     }
 
-    GQ_ITEM_ID="$item_id" GQ_REPO_ID="$repo_node_id" python3 - <<'PYEOF'
+    GQ_ITEM_ID="$item_id" GQ_REPO_ID="$repo_node_id" \
+        GQ_MARKER_CHECK="$(cd "$(dirname "$0")" && pwd)/lib/private-marker.py" python3 - <<'PYEOF'
 import json, os, subprocess, sys
 
 
@@ -909,6 +941,60 @@ def graphql(payload):
 
 item_id = os.environ['GQ_ITEM_ID']
 repo_id = os.environ['GQ_REPO_ID']
+
+# 0. Read the draft body first and refuse a private security draft. This is
+# the one place every draft-to-issue conversion goes through (materialize-issue,
+# create-story, po-act.sh dispatch), so a marked body can never become a
+# public issue by a conversion. Fail closed: a body that cannot be read, or
+# an item that is not a draft, is refused too, and nothing is converted. The
+# error never prints the body. The marker pattern is in lib/private-marker.py.
+def read_draft_body(item_id):
+    """The DraftIssue content of the item as a dict ({} when it is not a
+    draft), or None when it cannot be read. Prints nothing."""
+    r = subprocess.run(
+        ['gh', 'api', 'graphql', '--input', '-'],
+        input=json.dumps({
+            'query': ('query($id:ID!){node(id:$id){...on ProjectV2Item{content{'
+                      '...on DraftIssue{body}}}}}'),
+            'variables': {'id': item_id}
+        }).encode(),
+        capture_output=True
+    )
+    if r.returncode != 0:
+        return None
+    try:
+        resp = json.loads(r.stdout)
+    except ValueError:
+        return None
+    if not isinstance(resp, dict) or resp.get('errors') or not isinstance(resp.get('data'), dict):
+        return None
+    node = resp['data'].get('node')
+    if not isinstance(node, dict):
+        return None
+    content = node.get('content')
+    return content if isinstance(content, dict) else {}
+
+
+body_content = read_draft_body(item_id)
+if body_content is None or 'body' not in body_content:
+    print('Error: materialize refused: the draft body could not be read '
+          '(is the item a draft?). Nothing was converted.', file=sys.stderr)
+    sys.exit(1)
+chk = subprocess.run(
+    ['python3', '-I', os.environ['GQ_MARKER_CHECK'], 'check', '-'],
+    input=(body_content.get('body') or '').encode('utf-8'),
+    capture_output=True
+)
+if chk.returncode == 3:
+    print('Error: materialize refused: the draft body has the private-security-draft '
+          'marker, so it must not become a public issue. Nothing was converted. '
+          'To name the marker in public text, write private-security-draft without the comment signs.',
+          file=sys.stderr)
+    sys.exit(1)
+if chk.returncode != 0:
+    print('Error: materialize refused: the draft body could not be checked for the '
+          'private-security-draft marker. Nothing was converted.', file=sys.stderr)
+    sys.exit(1)
 
 # 1. Convert the draft to a real issue in this repo (item id is preserved).
 data = graphql({
@@ -942,6 +1028,119 @@ print(json.dumps({
 PYEOF
 }
 
+# ── WorkKey: the registry of private runs (EPIC-DESIGN.md §9a) ───────────────
+# The text field `WorkKey` of a private item holds its public token T
+# (fsm/workkey.py). These verbs never create the field: a project without it
+# answers exit 4 with the one command that adds it. They print no title and
+# no body.
+_work_key_py() {
+    # _work_key_py <mode> [item_id] [token] — one GraphQL helper for the verbs.
+    _require_yaml
+    local project_id
+    project_id=$(_yaml_get project_id)
+    GQ_PROJECT_ID="$project_id" GQ_MODE="$1" GQ_ITEM_ID="${2:-}" GQ_TOKEN="${3:-}" python3 - <<'PYEOF'
+import json, os, re, subprocess, sys
+
+FIELD = 'WorkKey'
+
+
+NO_FIELD = ('Error: the project has no WorkKey text field, so no private run can be keyed. '
+            'Nothing was created. A person adds it once: gh project field-create <project number> '
+            '--owner cfg-is --name WorkKey --data-type TEXT')
+
+
+def graphql(payload, field_lookup=False):
+    r = subprocess.run(['gh', 'api', 'graphql', '--input', '-'],
+                       input=json.dumps(payload).encode(), capture_output=True)
+    try:
+        resp = json.loads(r.stdout or b'{}')
+    except ValueError:
+        resp = {}
+    errors = resp.get('errors') or []
+    if field_lookup and errors and all(
+            e.get('type') == 'NOT_FOUND' and (e.get('path') or [])[-1:] == ['field'] for e in errors):
+        # GitHub answers a field name the project does not have with a
+        # NOT_FOUND error on `field`, not with null.
+        print(NO_FIELD, file=sys.stderr)
+        sys.exit(4)
+    if r.returncode != 0 or errors or 'data' not in resp:
+        for e in errors:
+            print(str(e.get('message', e))[:300], file=sys.stderr)
+        if not errors:
+            print(r.stderr.decode().strip()[:300], file=sys.stderr)
+        sys.exit(1)
+    return resp['data']
+
+
+project_id, mode = os.environ['GQ_PROJECT_ID'], os.environ['GQ_MODE']
+item_id, token = os.environ['GQ_ITEM_ID'], os.environ['GQ_TOKEN']
+
+data = graphql({'query': 'query($p:ID!){node(id:$p){...on ProjectV2{field(name:"WorkKey"){'
+                         '...on ProjectV2Field{id name dataType}}}}}', 'variables': {'p': project_id}},
+               field_lookup=True)
+field = ((data.get('node') or {}).get('field')) or {}
+if field.get('name') != FIELD or field.get('dataType') != 'TEXT' or not field.get('id'):
+    print(NO_FIELD, file=sys.stderr)
+    sys.exit(4)
+
+VALUE = '...on ProjectV2ItemFieldTextValue{text}'
+
+if mode == 'get':
+    d = graphql({'query': 'query($i:ID!){node(id:$i){...on ProjectV2Item{id project{id} '
+                          'fieldValueByName(name:"WorkKey"){' + VALUE + '}}}}',
+                 'variables': {'i': item_id}})
+    node = d.get('node') or {}
+    if node.get('id') != item_id or (node.get('project') or {}).get('id') != project_id:
+        print('Error: the item is not on this project', file=sys.stderr)
+        sys.exit(3)
+    v = (node.get('fieldValueByName') or {}).get('text') or ''
+    print('WORKKEY:' + v.strip())
+elif mode == 'set':
+    if not re.fullmatch(r'[a-z2-7]{8}', token):
+        print('Error: not a public token', file=sys.stderr)
+        sys.exit(2)
+    graphql({'query': 'mutation($p:ID!,$i:ID!,$f:ID!,$v:String!){updateProjectV2ItemFieldValue('
+                      'input:{projectId:$p,itemId:$i,fieldId:$f,value:{text:$v}}){projectV2Item{id}}}',
+             'variables': {'p': project_id, 'i': item_id, 'f': field['id'], 'v': token}})
+    print('WORKKEY_SET:' + token)
+elif mode == 'list':
+    out, cursor = [], None
+    while True:
+        v = {'p': project_id}
+        if cursor:
+            v['c'] = cursor
+        d = graphql({'query': 'query($p:ID!,$c:String){node(id:$p){...on ProjectV2{'
+                              'items(first:100,after:$c){pageInfo{hasNextPage endCursor}'
+                              'nodes{id fieldValueByName(name:"WorkKey"){' + VALUE + '}}}}}}',
+                     'variables': v})
+        items = d['node']['items']
+        for n in items['nodes']:
+            text = ((n or {}).get('fieldValueByName') or {}).get('text') or ''
+            if text.strip():
+                out.append({'item_id': n['id'], 'work_key': text.strip()})
+        if not items['pageInfo']['hasNextPage']:
+            break
+        cursor = items['pageInfo']['endCursor']
+    print(json.dumps(out))
+PYEOF
+}
+
+cmd_get_work_key() {
+    [[ $# -eq 1 && "$1" =~ ^PVTI_[A-Za-z0-9_-]+$ ]] || { printf 'Usage: %s get-work-key <item_id>\n' "$0" >&2; exit 2; }
+    _work_key_py get "$1"
+}
+
+cmd_set_work_key() {
+    [[ $# -eq 2 && "$1" =~ ^PVTI_[A-Za-z0-9_-]+$ && "$2" =~ ^[a-z2-7]{8}$ ]] || {
+        printf 'Usage: %s set-work-key <item_id> <token>\n' "$0" >&2; exit 2; }
+    _work_key_py set "$1" "$2"
+}
+
+cmd_list_work_keys() {
+    [[ $# -eq 0 ]] || { printf 'Usage: %s list-work-keys\n' "$0" >&2; exit 2; }
+    _work_key_py list
+}
+
 subcommand="${1:-}"
 [[ -n "$subcommand" ]] || _usage
 shift
@@ -958,6 +1157,9 @@ case "$subcommand" in
     set-pr)         cmd_set_pr "$@" ;;
     delete-item)    cmd_delete_item "$@" ;;
     materialize)    cmd_materialize "$@" ;;
+    get-work-key)   cmd_get_work_key "$@" ;;
+    set-work-key)   cmd_set_work_key "$@" ;;
+    list-work-keys) cmd_list_work_keys ;;
     *)
         printf 'Error: unknown subcommand: %s\n' "$subcommand" >&2
         _usage

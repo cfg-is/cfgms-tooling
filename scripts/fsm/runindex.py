@@ -62,6 +62,7 @@ if str(HERE) not in sys.path:
 import retry_rule                    # noqa: E402
 import safefs                        # noqa: E402
 import state as statemod             # noqa: E402
+import validator                     # noqa: E402
 
 TERMINAL = ("REPORT", "NO_OP", "REFUSED", "FAILED")
 IN_FLIGHT = ("live", "hung", "starting")
@@ -128,7 +129,10 @@ def container_for(mode, target, epic=None):
 def idle_window_secs():
     """The window of `reserves`: CFGMS_AGENT_MEM_WARMUP_SECONDS, the same
     setting and the same rule as the memory gate of agent-dispatch.sh (a
-    finite number > 0; any other value uses the default 600)."""
+    finite number > 0; any other value uses the default 600). The default
+    stays 600 here while the memory gate's is 300 (Issue #149): a run
+    between containers (a clone build, a sync) can take longer than 300 s
+    and must keep its reservation until it starts its container."""
     raw = os.environ.get("CFGMS_AGENT_MEM_WARMUP_SECONDS")
     try:
         v = float(raw)
@@ -211,6 +215,51 @@ def validate_waiting(recs, lock_mtime=None):
     return any(not started for _rnd, started in last.values())
 
 
+def validate_waiting_since(recs, lock_mtime=None):
+    """When the slice that waits longest for its validator went to VALIDATE
+    (epoch), or None. The same slices as validate_waiting: a validate_start
+    from before the lock does not count, so a resumed run keeps its place."""
+    last = {}       # slice -> (round, since or None)
+    for rec in recs:
+        typ = rec.get("type")
+        n, ts = rec.get("slice"), _ts_epoch(rec.get("ts"))
+        if typ == "slice_transition":
+            last[n] = (rec.get("round"), ts if rec.get("to") == "VALIDATE" else None)
+        elif typ == "validate_start" and n in last and last[n][0] == rec.get("round"):
+            if lock_mtime is None or ts is None or ts + 1 >= lock_mtime:
+                last[n] = (last[n][0], None)
+    return min((since for _rnd, since in last.values() if since is not None), default=None)
+
+
+def validators_running(recs, lock_mtime=None):
+    """How many validators of an epic run run now: `validate_start` records
+    with no `validate` record of the same validate_seq. A start written
+    before the supervisor took the run lock belongs to a supervisor that is
+    gone (a resume removes its container), so it does not count."""
+    open_seqs = set()
+    for rec in recs:
+        typ = rec.get("type")
+        if typ == "validate_start":
+            ts = _ts_epoch(rec.get("ts"))
+            if lock_mtime is not None and ts is not None and ts + 1 < lock_mtime:
+                continue
+            open_seqs.add(rec.get("validate_seq"))
+        elif typ == "validate":
+            open_seqs.discard(rec.get("validate_seq"))
+    return len(open_seqs)
+
+
+def first_validator_waiting(runs, exclude=""):
+    """The run ids of live epic runs (not `exclude`) that have a slice
+    waiting for its validator and no validator running. A run that already
+    has one starts no second validator while such a run waits
+    (fsm/epic.py start_validation): the first validator of every run comes
+    before the second of any."""
+    return [r["run_id"] for r in runs
+            if r.get("run_id") != exclude and r.get("mode") == "epic"
+            and r.get("validate_waiting") and not r.get("validators_running")]
+
+
 def _mtime(path):
     try:
         return path.stat().st_mtime
@@ -284,6 +333,7 @@ def describe(run_id, base=None, now=None):
     # only a live run (lock held, heartbeat fresh): a hung run's validator
     # may never start, and its slot must not be held for ever
     vwait = status == "live" and validate_waiting(recs, _mtime(run.p("lock")))
+    vrunning = validators_running(recs, _mtime(run.p("lock"))) if status == "live" else 0
     mode = params.get("mode", "")
     target = params.get("target", "")
     return {
@@ -306,6 +356,11 @@ def describe(run_id, base=None, now=None):
         # a slice in VALIDATE whose validator waits for capacity: the run
         # keeps its reservation even when idle (`reserves`)
         "validate_waiting": vwait,
+        # since when (epoch; validator_queue.py), None when none waits
+        "validate_waiting_since": (validate_waiting_since(recs, _mtime(run.p("lock")))
+                                   if vwait else None),
+        # validators of a live run running now (validators_running)
+        "validators_running": vrunning,
         # state.jsonl could not be read: state and records are not known
         "state_unreadable": state_unreadable,
         # when the supervisor recorded the end of the run (ISO, UTC). None while
@@ -431,7 +486,7 @@ RETAINED_RUN_DROP = ("R", "A", "validate", "cache", "scan", "tooling")
 
 
 def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=False, now=None,
-       trust_base=None):
+       trust_base=None, validator_root=None):
     """Remove only what belongs to finished runs. Returns output lines.
 
     - run dirs: `done` or `abandoned`, not locked, last activity older than
@@ -450,6 +505,14 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
     - FSM trust dirs (<trust base>/fsm/<container>-<seq>, the per-session
       .claude.json) older than the trust retention whose container is not an
       unfinished run's; review / interactive trust dirs are never touched
+    - validator shared-cache generations (<validator root>/shared/<gen>, the
+      root defaults to validator.validator_home()) no run has used for
+      CFGMS_VALIDATOR_SHARED_KEEP_HOURS, by the same rule a validator start
+      uses (validator.prune_shared): CLEANED:validator-shared:<gen>:<bytes>
+    - the go-build cache of every remaining generation over
+      CFGMS_VALIDATOR_SHARED_MAX_GB (default 60, 0 = off): the files with the
+      oldest mtime go first down to 80% of the limit, none changed in the last
+      2 hours (validator.trim_shared): CLEANED:validator-shared-size:<gen>:<bytes>
     Nothing of a live, hung, starting or crashed run is touched: a crashed run
     is resumable and keeps its run dir until a resume finishes it or it is
     abandoned.
@@ -547,6 +610,13 @@ def gc(base=None, retention_hours=24.0, trust_retention_hours=24.0, dry_run=Fals
             else:
                 shutil.rmtree(p, ignore_errors=True)
         lines.append(f"CLEANED:fsm-trust:{name}")
+    for gen, freed in validator.prune_shared(now=now, root=validator_root, dry_run=dry_run):
+        lines.append(f"CLEANED:validator-shared:{gen}:{freed}")
+    try:
+        for gen, freed in validator.trim_shared(now=now, root=validator_root, dry_run=dry_run):
+            lines.append(f"CLEANED:validator-shared-size:{gen}:{freed}")
+    except Exception:
+        pass
     return lines
 
 

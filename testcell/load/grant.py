@@ -1,21 +1,19 @@
 """REST client for the automation grant routes the load scenarios use
 (cfg-is/cfgms#5981, criterion 2).
 
-Routes (cfgms develop):
+Routes (cfgms main):
   POST /api/v1/automation/runs                         begin a run on one tenant
        (features/controller/api/routes_automation.go, handlers_automation_runs.go)
   POST /api/v1/automation/runs/{run_id}/end            end it (same files)
   GET  /api/v1/automation/runs/{run_id}/stewards       the run tenant's stewards
   GET  /api/v1/automation/runs/{run_id}/stewards/{id}  one steward (404 outside the run tenant)
   GET  /api/v1/automation/runs/{run_id}/stewards/{id}/dna
-  GET  /api/v1/automation/runs/{run_id}/results/{result_run_id}
        (routes_automation_reads.go, handlers_automation_reads.go)
-  POST /api/v1/automation/runs/{run_id}/scripts        run one library script
-       (routes_automation.go, handlers_automation_script_run.go)
   POST /api/v1/automation/runs/{run_id}/workflows/{name}            start one approved
-       workflow version (handlers_automation_workflow_run.go)
+       workflow version (routes_automation_workflow_run.go,
+       handlers_automation_workflow_run.go)
   GET  /api/v1/automation/runs/{run_id}/executions/{execution_id}   read that execution
-       (same file)
+       (same files)
 Every success answers {"data": ...}; every error {"error": {"code", "message"}}
 (features/controller/api/types.go).
 

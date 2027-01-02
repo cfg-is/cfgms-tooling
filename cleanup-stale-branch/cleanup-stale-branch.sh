@@ -2,7 +2,7 @@
 # cleanup-stale-branch.sh <branch> [options]
 #
 # Checks whether <branch> is stale (already merged into a base branch, local
-# CFGMS_BASE_BRANCH by default, develop when unset) and deletes it if so. Squash-merge workflows (this
+# CFGMS_BASE_BRANCH by default, main when unset) and deletes it if so. Squash-merge workflows (this
 # repo's merge queue is squash-only) mean the branch tip is usually NOT a
 # git ancestor of the base after merge, so staleness is determined by, in
 # order of preference:

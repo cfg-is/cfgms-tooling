@@ -89,6 +89,7 @@ class TestEpicChain(EpicRunCase):
         ]})
         dev = self.develop_moves_before_turn_1()
         pr = self.wait_pr(1)
+        self.wait_submits(4)
         outs = [s["output"] for s in self.submits()]
         self.assertEqual([s["exit"] for s in self.submits()], [0, 2, 2, 0])
         self.assertIn(f"has fetched origin/develop commit {dev[:12]} and git has no merge of it",
@@ -475,16 +476,16 @@ class TestEpicChain(EpicRunCase):
              {"op": "delete", "path": "src/b.go"},            # slice 2's file is parked
              write("src/a.go", "package src\n// a2\n"), submit(1),
              write("src/a.go", "package src\n// a\n"), submit(1),
-             write("src/b.go", "package src\n// b\n"), submit(2, builds_on=1)],
-            [],
+             ],
+            [write("src/b.go", "package src\n// b\n"), submit(2, builds_on=1)],   # after the STALE event
             [DONE],
         ]})
-        self.launch()
+        self.launch()                    # two new rounds of slice 1 at once: not carried, STALE
         self.wait_state(2, "WAIT_PARENT")
         self.flag("waiting")
         self.wait_for("five submits", lambda: len(self.submits()) == 5)
         self.assertEqual([s["exit"] for s in self.submits()], [0, 0, 0, 0, 0])
-        self.assertIn((1, "parent_new_round", "STALE"), self.path_of(2))
+        self.assertIn((1, "carry_failed", "STALE"), self.path_of(2))
         self.assertIn((2, "submitted", "SNAPSHOT"), self.path_of(2))
         self.wait_state(2, "WAIT_PARENT")
         self.merge(self.wait_pr(1))

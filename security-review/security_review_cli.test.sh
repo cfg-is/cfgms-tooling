@@ -336,6 +336,9 @@ rm -rf "$AC3_LANE_DIR" "$AC3_PLAN_DIR" "$AC3_OUT_DIR" "$AC3_CLAUDE_BIN"
 # ----------------------------------------------------------------------------
 
 FAKEBIN="$(mktemp -d)"
+# A detached run as the podman fakes log it: the runtime adds keep-id, --user 0
+# and --init to every run (scripts/lib/container-runtime.sh).
+RUN_DETACHED="run --init --user 0 --userns=keep-id:uid=1000,gid=1000 -d"
 SANDBOX="$(mktemp -d)"
 STUB_CLAUDE_BIN_DIR="$(mktemp -d)"
 # Every real `launch` call below now materializes a real snapshot.py
@@ -625,7 +628,7 @@ write_win_shim "$STUB_CLAUDE_BIN_DIR" claude
 # and lowercase mapped to _ and uppercase>, defaulting to "complete", which
 # the docker stub forwards to the real lane process as STUB_CLAUDE_OUTCOME
 # for the stub `claude` binary to read.
-cat > "${FAKEBIN}/docker" <<'STUB'
+cat > "${FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
@@ -729,7 +732,7 @@ else
   # entrypoint against the real host paths, with only the harness CLI binary
   # stubbed on PATH. claude_lane.py, harness_runner.py, terminal_state.py,
   # resume.py and schema.py all run for real.
-  var_name="STUB_OUTCOME_$(printf '%s' "$mode" | tr 'a-z-' 'A-Z_')"
+  var_name="STUB_OUTCOME_$(printf '%s' "$mode" | tr 'a-z.-' 'A-Z__')"
   outcome="${!var_name:-complete}"
   # On Windows, a hop through a native process (adjudicate.py launching
   # agent-dispatch.sh, Issue #3984) hands this stub STUB_CLAUDE_BIN_DIR
@@ -755,7 +758,7 @@ fi
 echo "$*" >> "${DOCKER_CALL_LOG:-/dev/null}"
 echo "fake-container-id-${mode}-$RANDOM-$$"
 STUB
-chmod +x "${FAKEBIN}/docker"
+chmod +x "${FAKEBIN}/podman"
 
 # Stub systemctl (Issue #4005 test hygiene): agent-dispatch.sh's ollama
 # credential-mount case below asserts a fixed fallback mount path
@@ -1221,7 +1224,7 @@ else
 fi
 check_contains "the failure names CFGMS_SECURITY_REVIEW_LANES" "$noroster_out" "CFGMS_SECURITY_REVIEW_LANES"
 check_not_contains "no report path is printed as if the sweep completed cleanly" "$noroster_out" "report/consolidated.md"
-check_not_contains "no container is ever dispatched" "$(cat "${SUB_NOROSTER}/docker_calls.log" 2>/dev/null || true)" "run -d"
+check_not_contains "no container is ever dispatched" "$(cat "${SUB_NOROSTER}/docker_calls.log" 2>/dev/null || true)" "$RUN_DETACHED"
 if [[ -d "${SUB_NOROSTER}/base" ]] && find "${SUB_NOROSTER}/base" -mindepth 1 -print -quit 2>/dev/null | grep -q .; then
   bad "no sweep directory is created when the roster is unset" "found a file under ${SUB_NOROSTER}/base"
 else
@@ -1496,104 +1499,67 @@ check_contains "the claude lane's dispatch_report.json entry records outcome dis
 check_eq "launch's own exit code is still 0 despite the codex lane's credential-unavailable skip" "$partial_cred_rc" "0"
 
 # ----------------------------------------------------------------------------
-# REQUIRED TEST (Issue #3936) -- the SAME harness configured TWICE with
-# different models. Epic #3927's C5 roster example is exactly this shape
-# (`opencode:<qwen-id>,opencode:<glm-id>`); the codex block above proved "a
-# second harness needs no dispatch-loop change", this block proves the
-# narrower, and previously untested, claim: "a second MODEL on an existing
-# harness needs no dispatch-loop change either" -- both roster entries
-# resolve to the literal SAME opencode_lane.py file (byte-for-byte, not two
-# copies), so there is no code difference between the two lanes at all, only
-# a different --model value threaded through the same script.
+# REQUIRED TEST -- the model list (security-review/approved_models.py). No
+# OpenCode Zen model is approved at present, so a roster entry for the
+# `opencode` harness is refused BEFORE any container starts. The same goes for
+# an Ollama model that is not on the list. (Before the list existed this block
+# dispatched `opencode:<model-a>,opencode:<model-b>` for the same-harness,
+# many-models property of Issue #3936; the lane code is still covered by
+# lanes/opencode_lane_test.py.)
 # ----------------------------------------------------------------------------
 
 echo ""
-echo "== REQUIRED TEST — CFGMS_SECURITY_REVIEW_LANES=opencode:<model-a>,"
-echo "   opencode:<model-b> dispatches two independently-tracked lane"
-echo "   directories using the SAME opencode_lane.py script for both, with no"
-echo "   code change between them (Issue #3936, epic #3927's C5 same-harness-"
-echo "   multiple-models property) =="
-SUB_TWOMODEL="${SANDBOX}/case-opencode-two-models"
-setup_sub_sandbox "$SUB_TWOMODEL"
-mkdir -p "${SUB_TWOMODEL}/HOME/.local/share/opencode"
-echo '{"opencode":{}}' > "${SUB_TWOMODEL}/HOME/.local/share/opencode/auth.json"
-
-TWOMODEL_ENTRYPOINT_DIR="${SANDBOX}/opencode-two-model-lane-entrypoints"
-mkdir -p "$TWOMODEL_ENTRYPOINT_DIR"
-cp "$OPENCODE_LANE_SCRIPT" "${TWOMODEL_ENTRYPOINT_DIR}/opencode_lane.py"
-twomodel_entrypoint_file_count="$(find "$TWOMODEL_ENTRYPOINT_DIR" -mindepth 1 -maxdepth 1 -type f | wc -l | tr -d ' ')"
-check_eq "the opencode two-model fixture mounts exactly one lane script, no siblings" "$twomodel_entrypoint_file_count" "1"
-
-# Stub `opencode` binary (Issue #3936): reads the same
-# CFGMS_SECURITY_REVIEW_STEP_OUTPUT_FILE env var contract
-# opencode_lane.py::call_opencode_harness sets -- matching the stub `claude`
-# binary's convention above, since opencode_lane.py captures its result via
-# the model's own `write` tool exactly like claude_lane.py does, never via
-# an argv-named file the way the stub `codex` binary above works.
-TWOMODEL_BIN_DIR="${SANDBOX}/opencode-two-model-harness-bins"
-mkdir -p "$TWOMODEL_BIN_DIR"
-cat > "${TWOMODEL_BIN_DIR}/opencode" <<'OPENCODE_STUB'
-#!/usr/bin/env bash
-set -euo pipefail
-output_path="${CFGMS_SECURITY_REVIEW_STEP_OUTPUT_FILE:?}"
-outcome="${STUB_OPENCODE_OUTCOME:-complete}"
-case "$outcome" in
-  complete)
-    printf '{"findings":[],"dispositions":[{"hypothesis_id":"h1","disposition":"investigated","summary":"stub: reviewed h1, nothing found"}]}' > "$output_path"
-    exit 0
-    ;;
-  parked)
-    echo "stub opencode: rate limit exceeded, try again later"
-    exit 0
-    ;;
-  refused)
-    echo "stub opencode: declining to review this content"
-    exit 0
-    ;;
-  failed)
-    echo "stub opencode: simulated crash" >&2
-    exit 1
-    ;;
-  *)
-    echo "stub opencode: unrecognized STUB_OPENCODE_OUTCOME=${outcome}" >&2
-    exit 1
-    ;;
-esac
-OPENCODE_STUB
-chmod +x "${TWOMODEL_BIN_DIR}/opencode"
-write_win_shim "$TWOMODEL_BIN_DIR" opencode
-
-twomodel_out=$(CFGMS_SECURITY_REVIEW_LANES="opencode:model-qwen,opencode:model-glm" \
-  CFGMS_SECURITY_REVIEW_LANE_ENTRYPOINT_DIR="$TWOMODEL_ENTRYPOINT_DIR" \
-  STUB_CLAUDE_BIN_DIR="$TWOMODEL_BIN_DIR" \
-  run_cli "$SUB_TWOMODEL" launch HEAD "${FIXTURE_SCOPE[@]}" 2>"${SUB_TWOMODEL}/stderr.log")
-twomodel_rc=$?
-check_eq "opencode two-model roster launch exits 0" "$twomodel_rc" "0"
-SWEEP_DIR_TWOMODEL="$(dirname "$(dirname "$twomodel_out")")"
-
-for step in step-001 step-002; do
-  [[ -f "${SWEEP_DIR_TWOMODEL}/lanes/opencode-model-qwen/${step}.findings.json" ]] \
-    && ok "opencode-model-qwen lane produced ${step} findings (real opencode_lane.py run)" \
-    || bad "opencode-model-qwen lane produced ${step} findings (real opencode_lane.py run)" "not found"
-  [[ -f "${SWEEP_DIR_TWOMODEL}/lanes/opencode-model-glm/${step}.findings.json" ]] \
-    && ok "opencode-model-glm lane produced ${step} findings (real opencode_lane.py run)" \
-    || bad "opencode-model-glm lane produced ${step} findings (real opencode_lane.py run)" "not found"
+echo "== REQUIRED TEST — a roster entry off the model list is refused before a"
+echo "   container starts: the opencode harness (empty list) and an Ollama model"
+echo "   that is not approved =="
+for refused_roster in "opencode:model-qwen,opencode:model-glm" "claude:model-x,ollama:glm-5.3:cloud"; do
+  SUB_REFUSED="${SANDBOX}/case-refused-$(printf '%s' "$refused_roster" | tr -c 'A-Za-z0-9' '-')"
+  setup_sub_sandbox "$SUB_REFUSED"
+  refused_rc=0
+  refused_out=$(CFGMS_SECURITY_REVIEW_LANES="$refused_roster" \
+    CFGMS_SECURITY_REVIEW_LANE_ENTRYPOINT_DIR="$ROSTER_ENTRYPOINT_DIR" \
+    run_cli "$SUB_REFUSED" launch HEAD "${FIXTURE_SCOPE[@]}" 2>&1) || refused_rc=$?
+  check_eq "roster ${refused_roster}: launch exits non-zero" "$((refused_rc != 0))" "1"
+  check_contains "roster ${refused_roster}: the refusal names the model list" "$refused_out" "MODEL_NOT_APPROVED"
+  check_contains "roster ${refused_roster}: the refusal says only the project owner widens it" "$refused_out" "project owner"
+  check_eq "roster ${refused_roster}: no container was started" "$(grep -c . "${SUB_REFUSED}/docker_calls.log" || true)" "0"
 done
 
-twomodel_call_log="$(cat "${SUB_TWOMODEL}/docker_calls.log")"
-check_contains "model-qwen lane dispatched via launch-investigator --harness opencode" "$twomodel_call_log" "opencode-model-qwen"
-check_contains "model-glm lane dispatched via launch-investigator --harness opencode" "$twomodel_call_log" "opencode-model-glm"
-twomodel_qwen_call="$(grep ' opencode-model-qwen$' "${SUB_TWOMODEL}/docker_calls.log" || true)"
-twomodel_glm_call="$(grep ' opencode-model-glm$' "${SUB_TWOMODEL}/docker_calls.log" || true)"
-check_contains "model-qwen container carries CFGMS_SECURITY_REVIEW_MODEL=model-qwen" "$twomodel_qwen_call" "CFGMS_SECURITY_REVIEW_MODEL=model-qwen"
-check_contains "model-glm container carries CFGMS_SECURITY_REVIEW_MODEL=model-glm" "$twomodel_glm_call" "CFGMS_SECURITY_REVIEW_MODEL=model-glm"
-check_contains "model-qwen container mounted the OpenCode credential read-only" "$twomodel_qwen_call" "${SUB_TWOMODEL}/HOME/.local/share/opencode/auth.json:/home/agent/.local/share/opencode/auth.json:ro"
-check_contains "model-glm container mounted the OpenCode credential read-only" "$twomodel_glm_call" "${SUB_TWOMODEL}/HOME/.local/share/opencode/auth.json:/home/agent/.local/share/opencode/auth.json:ro"
-check_not_contains "security-review.sh needed no opencode-specific source change to dispatch this two-model roster" "$cli_src" "opencode"
+echo ""
+echo "== REQUIRED TEST — adversarial-review refuses an ADVERSARIAL_MODEL that is not on"
+echo "   the model list before it reads the PR or starts anything =="
+SUB_ADVREFUSED="${SANDBOX}/case-adversarial-refused"
+setup_sub_sandbox "$SUB_ADVREFUSED"
+for adv_model in "glm-5.3:cloud" "glm-5.3-flash" "glm-5.3-flash:cloud2" "GLM-5.3-flash:cloud" "glm-5.3-flash:cloud " "glm-5.3-flash:cloud,glm-5.3:cloud"; do
+  advrefused_rc=0
+  advrefused_out=$(CFGMS_SECURITY_REVIEW_ADVERSARIAL_MODEL="$adv_model" \
+    run_cli "$SUB_ADVREFUSED" adversarial-review 1 2>&1) || advrefused_rc=$?
+  check_eq "adversarial-review model ${adv_model}: exits non-zero" "$((advrefused_rc != 0))" "1"
+  check_contains "adversarial-review model ${adv_model}: the refusal names the model list" "$advrefused_out" "MODEL_NOT_APPROVED"
+  check_eq "adversarial-review model ${adv_model}: no container was started" "$(grep -c . "${SUB_ADVREFUSED}/docker_calls.log" || true)" "0"
+done
 
-report_twomodel="$(cat "${SWEEP_DIR_TWOMODEL}/report/consolidated.md" 2>/dev/null || true)"
-check_contains "consolidated report picked up the opencode-model-qwen lane" "$report_twomodel" "opencode-model-qwen"
-check_contains "consolidated report picked up the opencode-model-glm lane" "$report_twomodel" "opencode-model-glm"
+echo ""
+echo "== REQUIRED TEST — adversarial-review refuses a failed or empty read of the"
+echo "   harness from adversarial.py (a failed process substitution gave an empty"
+echo "   harness that passed the model list) =="
+ADV_TREE="${SANDBOX}/adv-tree"
+ADV_COPY="${ADV_TREE}/security-review"
+mkdir -p "$ADV_COPY" "${ADV_TREE}/scripts"
+cp -R "${SECURITY_REVIEW_DIR}/." "$ADV_COPY/"
+cp -R "${SECURITY_REVIEW_DIR}/../scripts/lib" "${ADV_TREE}/scripts/lib"
+SUB_ADVEMPTY="${SANDBOX}/case-adversarial-empty"
+setup_sub_sandbox "$SUB_ADVEMPTY"
+for adv_case in 'sys.exit(3)|adversarial.py harness failed' 'print("")|gave an empty harness or model' 'print("\t")|gave an empty harness or model'; do
+  adv_stub="${adv_case%%|*}"; adv_want="${adv_case#*|}"
+  printf 'import sys\n%s\n' "$adv_stub" > "${ADV_COPY}/adversarial.py"
+  advempty_rc=0
+  advempty_out=$(CFGMS_TEST_REPO_ROOT="$HARNESS_FIXTURE_REPO" HOME="${SUB_ADVEMPTY}/HOME" \
+    CFGMS_AGENT_LEDGER_DIR="${SUB_ADVEMPTY}/ledger" CFGMS_SECURITY_REVIEW_BASE="${SUB_ADVEMPTY}/base" \
+    bash "${ADV_COPY}/security-review.sh" adversarial-review 1 2>&1) || advempty_rc=$?
+  check_eq "adversarial.py harness stub ${adv_stub}: exits non-zero" "$((advempty_rc != 0))" "1"
+  check_contains "adversarial.py harness stub ${adv_stub}: says it refuses, and why" "$advempty_out" "${adv_want}"
+done
 
 # ----------------------------------------------------------------------------
 # REQUIRED TEST (Issue #3976) -- the fourth harness lane, `ollama`. Unlike
@@ -1723,7 +1689,7 @@ if [[ -z "$OLLAMA_STUB_PORT" ]]; then
   bad "ollama stub daemon binds a port" "no port file written"
 fi
 
-ollama_out=$(CFGMS_SECURITY_REVIEW_LANES="claude:model-x,ollama:model-y:cloud" \
+ollama_out=$(CFGMS_SECURITY_REVIEW_LANES="claude:model-x,ollama:deepseek-v4.1-flash:cloud" \
   CFGMS_SECURITY_REVIEW_LANE_ENTRYPOINT_DIR="$OLLAMA_ENTRYPOINT_DIR" \
   STUB_CLAUDE_BIN_DIR="$OLLAMA_BIN_DIR" \
   OLLAMA_HOST="http://127.0.0.1:${OLLAMA_STUB_PORT}" \
@@ -1736,21 +1702,21 @@ for step in step-001 step-002; do
   [[ -f "${SWEEP_DIR_OLLAMA}/lanes/claude-model-x/${step}.findings.json" ]] \
     && ok "claude-model-x lane produced ${step} findings" \
     || bad "claude-model-x lane produced ${step} findings" "not found"
-  [[ -f "${SWEEP_DIR_OLLAMA}/lanes/ollama-model-y-cloud/${step}.findings.json" ]] \
-    && ok "ollama-model-y-cloud lane produced ${step} findings (real ollama_lane.py run, stdin/stdout stub)" \
-    || bad "ollama-model-y-cloud lane produced ${step} findings (real ollama_lane.py run, stdin/stdout stub)" "not found"
+  [[ -f "${SWEEP_DIR_OLLAMA}/lanes/ollama-deepseek-v4.1-flash-cloud/${step}.findings.json" ]] \
+    && ok "ollama-deepseek-v4.1-flash-cloud lane produced ${step} findings (real ollama_lane.py run, stdin/stdout stub)" \
+    || bad "ollama-deepseek-v4.1-flash-cloud lane produced ${step} findings (real ollama_lane.py run, stdin/stdout stub)" "not found"
 done
 
 ollama_call_log="$(cat "${SUB_OLLAMA}/docker_calls.log")"
-ollama_lane_call="$(grep ' ollama-model-y-cloud$' "${SUB_OLLAMA}/docker_calls.log" || true)"
+ollama_lane_call="$(grep ' ollama-deepseek-v4.1-flash-cloud$' "${SUB_OLLAMA}/docker_calls.log" || true)"
 check_contains "ollama lane dispatched via launch-investigator --harness ollama" "$ollama_lane_call" "CFGMS_SECURITY_REVIEW_HARNESS=ollama"
-check_contains "ollama lane's container carries CFGMS_SECURITY_REVIEW_MODEL=model-y:cloud" "$ollama_lane_call" "CFGMS_SECURITY_REVIEW_MODEL=model-y:cloud"
+check_contains "ollama lane's container carries CFGMS_SECURITY_REVIEW_MODEL=deepseek-v4.1-flash:cloud" "$ollama_lane_call" "CFGMS_SECURITY_REVIEW_MODEL=deepseek-v4.1-flash:cloud"
 check_contains "ollama lane mounted ~/.ollama/id_ed25519 read-only, never the Claude credential" "$ollama_lane_call" "${SUB_OLLAMA}/HOME/.ollama/id_ed25519:/home/agent/.ollama/id_ed25519:ro"
 check_not_contains "security-review.sh needed no ollama-specific source change to dispatch this roster" "$cli_src" "ollama"
 
 report_ollama="$(cat "${SWEEP_DIR_OLLAMA}/report/consolidated.md" 2>/dev/null || true)"
 check_contains "consolidated report picked up the claude lane alongside ollama" "$report_ollama" "claude-model-x"
-check_contains "consolidated report picked up the ollama lane's own coverage row" "$report_ollama" "ollama-model-y-cloud"
+check_contains "consolidated report picked up the ollama lane's own coverage row" "$report_ollama" "ollama-deepseek-v4.1-flash-cloud"
 
 echo ""
 echo "== REQUIRED TEST — roster.py rejects a malformed CFGMS_SECURITY_REVIEW_LANES"
@@ -1768,7 +1734,7 @@ if [[ "$roster_bad_rc" -ne 0 ]]; then
 else
   bad "a malformed roster entry exits non-zero" "exited 0"
 fi
-check_not_contains "a malformed roster entry never dispatches a container" "$(cat "${SUB_ROSTER_BAD}/docker_calls.log" 2>/dev/null || true)" "run -d"
+check_not_contains "a malformed roster entry never dispatches a container" "$(cat "${SUB_ROSTER_BAD}/docker_calls.log" 2>/dev/null || true)" "$RUN_DETACHED"
 check_not_contains "a malformed roster entry does not print the report path as if the sweep completed cleanly" "$roster_bad_out" "report/consolidated.md"
 
 # ----------------------------------------------------------------------------
@@ -1794,7 +1760,7 @@ STATE_DIR2="${SANDBOX2}/docker-state"
 mkdir -p "$STATE_DIR2" "${SANDBOX2}/HOME/.claude"
 echo '{}' > "${SANDBOX2}/HOME/.claude/.credentials.json"
 
-cat > "${FAKEBIN2}/docker" <<'STUB'
+cat > "${FAKEBIN2}/podman" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 STATE_DIR="${DOCKER_STATE_DIR:?}"
@@ -1910,7 +1876,7 @@ for number, _assigned_step in enumerate(assigned, start=1):
 PLAN_STUB_PY
 else
   # REAL lane execution (Issue #3934), same as the shared FAKEBIN stub above.
-  var_name="STUB_OUTCOME_$(printf '%s' "$mode" | tr 'a-z-' 'A-Z_')"
+  var_name="STUB_OUTCOME_$(printf '%s' "$mode" | tr 'a-z.-' 'A-Z__')"
   outcome="${!var_name:-complete}"
   # On Windows, a hop through a native process (adjudicate.py launching
   # agent-dispatch.sh, Issue #3984) hands this stub STUB_CLAUDE_BIN_DIR
@@ -1940,7 +1906,7 @@ fi
 
 echo "fake-container-id-${mode}-$RANDOM-$$"
 STUB
-chmod +x "${FAKEBIN2}/docker"
+chmod +x "${FAKEBIN2}/podman"
 
 run_cli2() {
   local sub="$1"; shift
@@ -2136,7 +2102,7 @@ fi
 check_contains "resume reports the tampered path" "$tamper_resume_out" "pkg/example/file.go"
 check_contains "resume reports it as a snapshot verification failure" "$tamper_resume_out" "snapshot verification failed"
 check_not_contains "resume never prints the report path as if it completed cleanly" "$tamper_resume_out" "report/consolidated.md"
-check_not_contains "no container was dispatched for the tampered resume" "$(cat "${SUB_TAMPER}/docker_calls.log" 2>/dev/null || true)" "run -d"
+check_not_contains "no container was dispatched for the tampered resume" "$(cat "${SUB_TAMPER}/docker_calls.log" 2>/dev/null || true)" "$RUN_DETACHED"
 
 lane_step_files_after="$(find "${SWEEP_DIR_TAMPER}/lanes" -name 'step-*' | sort)"
 check_eq "no new step files appear under lanes/<lane>/ after the tampered resume" "$lane_step_files_after" "$lane_step_files_before"
@@ -2271,7 +2237,7 @@ echo '{}' > "${MP_SANDBOX}/HOME/.claude/.credentials.json"
 # -- the reverse of launch order the required test asks for. Every other
 # `docker run` (the roster's one finder lane) finishes immediately too: this
 # test only cares about planner ordering.
-cat > "${MP_FAKEBIN}/docker" <<STUB
+cat > "${MP_FAKEBIN}/podman" <<STUB
 #!/usr/bin/env bash
 set -euo pipefail
 case "\${1:-}" in
@@ -2332,7 +2298,7 @@ else
 fi
 echo "\$cid"
 STUB
-chmod +x "${MP_FAKEBIN}/docker"
+chmod +x "${MP_FAKEBIN}/podman"
 
 set +e
 PATH="${MP_FAKEBIN}:${PATH}" \
@@ -2448,7 +2414,7 @@ echo '{}' > "${CF_SANDBOX}/HOME/.claude/.credentials.json"
 # step-*.json file. `docker wait` reports exit code 126 and `docker logs`
 # carries the stderr a real crashed container leaves behind for `docker
 # logs` to show before `cleanup` reaps it.
-cat > "${CF_FAKEBIN}/docker" <<'STUB'
+cat > "${CF_FAKEBIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 set -euo pipefail
 case "${1:-}" in
@@ -2459,7 +2425,7 @@ esac
 if [[ "${1:-}" != "run" ]]; then exit 0; fi
 echo "cid-planner-crash-$RANDOM"
 STUB
-chmod +x "${CF_FAKEBIN}/docker"
+chmod +x "${CF_FAKEBIN}/podman"
 
 set +e
 CF_OUT=$(PATH="${CF_FAKEBIN}:${PATH}" \
@@ -2728,12 +2694,12 @@ write_win_shim "$ADV_BIN" gh
 # The adversarial run waits for the investigator containers the stub
 # dispatcher below reports (stub-cid): a fake docker answers each `wait` with
 # exit code 0, so no real runtime is asked.
-cat >"${ADV_BIN}/docker" <<'STUB'
+cat >"${ADV_BIN}/podman" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == wait ]]; then shift; for _ in "$@"; do echo 0; done; fi
 exit 0
 STUB
-chmod +x "${ADV_BIN}/docker"
+chmod +x "${ADV_BIN}/podman"
 write_win_shim "$ADV_BIN" docker
 
 ADV_RUN_DIR="${ADV_BASE}/sweep-a/adversarial/pr-77/adv-pr77-${ADV_HEAD:0:12}"

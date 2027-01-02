@@ -6,7 +6,9 @@ logged to $FSM_FAKE_LOG with its argv and the full text of any --body-file /
 -F body=@file argument, so tests can assert what would have been published.
 PR headRefOid is read live from the fixture remote ($FSM_FAKE_REMOTE).
 
-$FSM_FAKE_GH_KILL_ON=pr-create makes the first `gh pr create` SIGKILL its
+$FSM_FAKE_GH_KILL_ON=pr-title-after kills the supervisor right after a pull
+request title was replaced (before its body is); pr-body-after, right after a body was
+replaced (before the round comment). $FSM_FAKE_GH_KILL_ON=pr-create makes the first `gh pr create` SIGKILL its
 parent (the supervisor) before creating anything: a real crash between the
 push and PR-create sub-steps.
 """
@@ -35,6 +37,34 @@ def save(s):
     tmp = STATE.with_name(f"{STATE.name}.{os.getpid()}.tmp")
     tmp.write_text(json.dumps(s, indent=1))
     os.replace(tmp, STATE)                 # a reader never sees half a file
+
+
+def kill_supervisor():
+    """SIGKILL the supervisor that ran this gh: a real crash. True when sent.
+
+    Under the host gh usage shim (cfgms-tooling #172; CFGMS_GH_SHIM_DEPTH is
+    set) the shim is this process's parent and the supervisor its parent's
+    parent, read from /proc/<ppid>/stat field 4. That target must be a
+    supervisor.py process; otherwise nothing is killed and the caller fails
+    the command (a wrong target is a test failure, not a stray kill)."""
+    if not os.environ.get("CFGMS_GH_SHIM_DEPTH"):
+        os.kill(os.getppid(), signal.SIGKILL)
+        return True
+    try:
+        with open(f"/proc/{os.getppid()}/stat") as f:
+            stat = f.read()
+        target = int(stat[stat.rindex(")") + 2:].split()[1])   # field 4: ppid
+        with open(f"/proc/{target}/cmdline", "rb") as f:
+            cmdline = f.read()
+    except (OSError, ValueError, IndexError) as e:
+        print(f"fake gh: cannot find the supervisor above the gh shim: {e}", file=sys.stderr)
+        return False
+    if b"supervisor.py" not in cmdline:
+        print(f"fake gh: refusing to kill pid {target}: its cmdline has no supervisor.py",
+              file=sys.stderr)
+        return False
+    os.kill(target, signal.SIGKILL)
+    return True
 
 
 def opt(argv, name, default=None):
@@ -72,6 +102,19 @@ def jq_print(argv, obj):
     if not q:
         print(json.dumps(obj))
         return
+    if " + " in q:
+        # `.a + "\t" + .b` (po-act.sh _pr_head_gate): fields and string
+        # literals joined, the way jq adds strings
+        out = []
+        for term in q.split(" + "):
+            term = term.strip()
+            if term.startswith('"'):
+                out.append(json.loads(term))
+            else:
+                v = obj.get(term.lstrip(".")) if isinstance(obj, dict) else None
+                out.append(v if isinstance(v, str) else "")
+        print("".join(out))
+        return
     val = obj
     for part in [p for p in q.strip().lstrip(".").split(".") if p]:
         val = val.get(part) if isinstance(val, dict) else None
@@ -108,10 +151,19 @@ def main():
         payload = sys.stdin.read()
         texts.append(payload)
     if LOG:
-        with open(LOG, "a") as fh:
-            fh.write(json.dumps({"tool": "gh", "argv": argv, "texts": texts,
-                                 "gh_token_env": bool(os.environ.get("GH_TOKEN"))}) + "\n")
+        # one os.write of the whole line on an O_APPEND descriptor: a reader
+        # or another fake never sees part of a record (cfgms-tooling #189)
+        line = json.dumps({"tool": "gh", "argv": argv, "texts": texts,
+                           "gh_token_env": bool(os.environ.get("GH_TOKEN"))}) + "\n"
+        fd = os.open(LOG, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+        try:
+            os.write(fd, line.encode())
+        finally:
+            os.close(fd)
     s = load()
+    delay = float(os.environ.get("FSM_FAKE_GH_DELAY", "0") or 0)
+    if delay and any(x in a for a in argv for x in ("/check-runs", "/actions/runs", "/compare/", "/logs")):
+        time.sleep(delay)       # a slow GitHub: every read of a rerun decision takes this long
     if argv[:2] == ["api", "user"]:
         print(os.environ.get("FSM_FAKE_GH_LOGIN", "fsm-bot"))
         return 0
@@ -229,7 +281,8 @@ def main():
         marker = STATE.with_name("killed-once")
         if os.environ.get("FSM_FAKE_GH_KILL_ON") == "pr-create" and not marker.exists():
             marker.write_text("1")
-            os.kill(os.getppid(), signal.SIGKILL)
+            if not kill_supervisor():
+                return 1
             time.sleep(5)
             return 1
         n = s["next"]
@@ -241,13 +294,107 @@ def main():
         save(s)
         if os.environ.get("FSM_FAKE_GH_KILL_ON") == "pr-create-after" and not marker.exists():
             marker.write_text("1")
-            os.kill(os.getppid(), signal.SIGKILL)       # crash after the PR exists
+            if not kill_supervisor():                  # crash after the PR exists
+                return 1
             time.sleep(5)
         print(f"https://github.com/cfg-is/cfgms/pull/{n}")
         return 0
     if argv[0] == "api":
         path = [a for a in argv[1:] if not a.startswith("-") and "/" in a and "=" not in a]
         path = path[0] if path else ""
+        if "/git/ref/tags/" in path or "/git/tags/" in path:
+            # GhCLI.api_json from workflow_pins.gh_tag_resolver: "git_tags" in
+            # the state, by API path; a missing path is a 404
+            ans = s.get("git_tags", {}).get(path)
+            if ans is None:
+                print("gh: Not Found (HTTP 404)", file=sys.stderr)
+                return 1
+            print(json.dumps(ans))
+            return 0
+        if "/commits/" in path and path.endswith("/check-runs"):
+            # GhCLI.failed_check_jobs: "check_runs" in the state, by commit sha
+            # (each {"id", "name", "conclusion", "app": "github-actions"})
+            if fail == "check-runs":
+                print("HTTP 502: Bad Gateway", file=sys.stderr)
+                return 1
+            sha = path.split("/commits/")[1].split("/")[0]
+            runs = s.get("check_runs", {}).get(sha, [])
+            fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
+            per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
+            # FSM_FAKE_GH_CHECK_TOTAL_EXTRA=N: GitHub says it has N more check runs than it lists
+            extra = int(os.environ.get("FSM_FAKE_GH_CHECK_TOTAL_EXTRA", "0"))
+            print(json.dumps({"total_count": len(runs) + extra, "check_runs": [
+                {"id": r["id"], "name": r["name"], "status": r.get("status", "completed"),
+                 "conclusion": r["conclusion"], "app": {"slug": r.get("app", "github-actions")},
+                 # a GitHub Actions job's URL names its workflow run ("run" in the fixture)
+                 "details_url": (f"https://github.com/cfg-is/cfgms/actions/runs/{r['run']}/job/{r['id']}"
+                                 if r.get("run") is not None else None)}
+                for r in runs[(page - 1) * per:page * per]]}))
+            return 0
+        if "/actions/runs/" in path and path.endswith("/rerun-failed-jobs") and "POST" in argv:
+            # GhCLI.rerun_failed_jobs: "runs" in the state, by run id, each
+            # {"attempt", "status", "conclusion"}. GitHub refuses a run that is
+            # in progress. A rerun makes a new attempt that is in progress
+            # ("rerun_never_starts" in the state: it stays as it was, a rerun
+            # that GitHub never shows). The call is kept in "reruns".
+            run = path.split("/actions/runs/")[1].split("/")[0]
+            info = s.get("runs", {}).get(run)
+            if fail == "rerun-unclear":
+                print("gh: connection reset by peer", file=sys.stderr)    # no answer of GitHub
+                return 1
+            if fail == "rerun" or info is None or info.get("status") != "completed":
+                print("HTTP 403: Cannot rerun a workflow run that is still in progress", file=sys.stderr)
+                return 1
+            if s.get("rerun_by_other"):
+                # somebody else ran it again a moment ago: GitHub refuses ours
+                info["attempt"] = info.get("attempt", 1) + 1
+                info["status"], info["conclusion"] = "in_progress", ""
+                save(s)
+                print("HTTP 403: Cannot rerun a workflow run that is still in progress", file=sys.stderr)
+                return 1
+            s.setdefault("reruns", []).append(run)
+            if not s.get("rerun_never_starts"):
+                info["attempt"] = info.get("attempt", 1) + 1
+                info["status"], info["conclusion"] = "in_progress", ""
+            save(s)
+            print("{}")
+            return 0
+        if "/actions/runs/" in path and path.rsplit("/", 1)[1].isdigit() and "POST" not in argv:
+            # GhCLI.run_info
+            info = s.get("runs", {}).get(path.rsplit("/", 1)[1])
+            if info is None or fail == "run-info":
+                print("HTTP 404: Not Found", file=sys.stderr)
+                return 1
+            print(json.dumps({"run_attempt": info.get("attempt", 1), "status": info.get("status", "completed"),
+                              "conclusion": info.get("conclusion", "failure")}))
+            return 0
+        if "/compare/" in path and "POST" not in argv:
+            # GhCLI.compare_files: "compare" in the state, by head sha: the changed paths
+            head = path.split("...")[-1]
+            names = s.get("compare", {}).get(head)
+            if names is None or fail == "compare":
+                print("HTTP 404: Not Found", file=sys.stderr)
+                return 1
+            fields = dict(a.split("=", 1) for a in argv if "=" in a and not a.startswith("-"))
+            per, page = int(fields.get("per_page", 30)), int(fields.get("page", 1))
+            # a name is a path, or {"filename", "previous_filename"} for a renamed file
+            print(json.dumps({"files": [f if isinstance(f, dict) else {"filename": f}
+                                        for f in names[(page - 1) * per:page * per]]}))
+            return 0
+        if "/actions/jobs/" in path and path.endswith("/logs"):
+            # GhCLI.job_log: "job_logs" in the state, by job id
+            job = path.split("/actions/jobs/")[1].split("/")[0]
+            text = s.get("job_logs", {}).get(job)
+            if fail == "job-log" or text is None:
+                print("HTTP 403: Must have admin rights to Repository.", file=sys.stderr)
+                return 1
+            if "\x1b" in text and "--allow-escape-sequences" not in argv:
+                # real gh (2.107) refuses to print a terminal escape sequence
+                print("the response contains terminal escape sequences; pass "
+                      "--allow-escape-sequences to output it anyway", file=sys.stderr)
+                return 1
+            sys.stdout.write(text)
+            return 0
         if "/statuses/" in path and "--method" in argv:
             # GhCLI.post_status: kept in the state for the tests to read
             if fail == "status":
@@ -260,7 +407,8 @@ def main():
             marker = STATE.with_name("killed-once")
             if os.environ.get("FSM_FAKE_GH_KILL_ON") == "status-after" and not marker.exists():
                 marker.write_text("1")
-                os.kill(os.getppid(), signal.SIGKILL)   # crash after the status is posted
+                if not kill_supervisor():              # crash after the status is posted
+                    return 1
                 time.sleep(5)
             print("{}")
             return 0
@@ -329,6 +477,14 @@ def main():
                     if texts:
                         p["body"] = texts[0]
             save(s)
+            marker = STATE.with_name("killed-once")
+            kill_on = os.environ.get("FSM_FAKE_GH_KILL_ON")
+            if (kill_on == "pr-title-after" and (opt(argv, "-f") or "").startswith("title=")
+                    or kill_on == "pr-body-after" and texts) and not marker.exists():
+                marker.write_text("1")
+                if not kill_supervisor():              # crash after the title or the body is replaced
+                    return 1
+                time.sleep(5)
             print("{}")
             return 0
         return 0

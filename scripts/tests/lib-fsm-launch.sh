@@ -46,7 +46,7 @@ fsm_launch_fakes() {
   export CFGMS_TEST_PROJECT_QUEUE="$d/project-queue.sh"
   export FAKE_SUP_FSM_DIR="${tooling}/scripts/fsm"
 
-  cat > "$d/bin/docker" <<'EOF'
+  cat > "$d/bin/podman" <<'EOF'
 #!/usr/bin/env bash
 printf '%s\n' "$*" >> "${FSM_LAUNCH_FAKES_DIR}/docker.log"
 case "$1" in
@@ -55,7 +55,7 @@ case "$1" in
   *) exit 0 ;;
 esac
 EOF
-  chmod +x "$d/bin/docker"
+  chmod +x "$d/bin/podman"
 
   cat > "$d/supervisor.py" <<'EOF'
 import os, sys

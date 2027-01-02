@@ -58,7 +58,7 @@ token.
   (The Go build and module caches are named volumes; they outlive the
   container.) Memory and CPU
   need (limit `--memory=4g --cpus=4`) is not measured **[T]**.
-- **Container runtime**: Docker or rootless Podman, chosen by `runtime.py`.
+- **Container runtime**: rootless Podman (`runtime.py`).
 - **A turn is one `exec` in the container** **[P]**: `fsm-owner-turn.sh
   <turn>`. The turn number is the only value passed. Session id, model,
   effort, time limit and the events of the turn come from files the
@@ -67,6 +67,22 @@ token.
   transcript yet, and `claude -p --resume <uuid>` when it has. The session
   files sit in a session dir on the host, so the thread survives a container
   restart. A lock allows one turn at a time.
+- **The turn ends when the owner ends it** **[F]** (founder decision
+  2026-12-16, Issue #183): a message with no tool call ends the turn.
+  `claude -p` waits for background helper sub agents at most
+  `CLAUDE_CODE_PRINT_BG_WAIT_CEILING_MS` (30000 ms; `FOT_BG_WAIT_CEILING_MS`
+  in `fsm-owner-turn.sh` and `OWNER_BG_WAIT_CEILING_MS` in
+  `owner_session.py`, the same value) after the owner's last message, then
+  exits. A helper that finishes inside that time resumes the owner in the
+  same turn. A helper that still runs then is stopped, and its work that is
+  not committed is lost; a background command is stopped a few seconds after
+  the turn ends. Before this, the ceiling was 0 (no limit): each finished
+  helper resumed the owner in the same exec, so a turn ran on under one time
+  limit after the owner had ended it (epic 6900, run `edcf6f`, turn 2: four
+  ends, then the 180-minute kill). The owner's first prompt ends with the
+  owner's own turn-end rule (`FOT_TURN_END_RULE`), not the one-shot
+  `AC_HEADLESS_NO_BG_WAIT_RULE`, which says the session is never woken
+  again. The epic prompt (step 1) and `owner.md` in `cfgms` say the same.
 - **Claude login**: the long-lived inference token, as for dev agents. When
   the host has no token file, the host's credentials file is mounted instead.
   When the token file is there and the supervisor cannot read it, the launch
@@ -83,14 +99,29 @@ token.
   group and the account is (the files of the run then get group `tss`).
   `CFGMS_FSM_ALLOW_CREDENTIALS_FILE=1` starts the
   owner with the credentials file. The owner does not need remote control.
-- **Models** **[F]**: the owner runs on Opus (`claude-opus-5-5`), set by an
-  `owner` segment in `model-routing.yaml` (read from the harness path, so the
-  owner cannot change its own model). A run that resumes keeps the model its
-  owner session started with; only a new run reads the segment. The container sets
+- **Models** **[F]**: the owner's model is the `owner` line of cfgms
+  `.claude/model-routing.yaml` (read from the harness path, so the owner
+  cannot change its own model). A new run reads it; a running or resumed
+  run keeps the model in its run snapshot. The container sets
   `CLAUDE_CODE_SUBAGENT_MODEL=sonnet`: a helper with no model of its own
   runs on Sonnet. Order per the Claude Code docs: a model the owner passes
   for one call, then the `model:` line of the helper's definition, then this
-  variable, then the owner's model. The judge runs on Opus (`model: opus` in
+  variable, then the owner's model. The container also sets
+  `ENABLE_PROMPT_CACHING_1H=1`: a helper's prompt cache lives one hour, not
+  five minutes, so a helper that waits for a test does not write its context
+  again. A helper definition with `experimental: cacheTtl: 5m` keeps the short
+  cache (cheaper to write, for helpers that never wait).
+  `BASH_MAX_TIMEOUT_MS=3300000` lets one command of the owner or a helper run
+  55 minutes, so that `owner-wait` waits once, at most 50 minutes, for a slice
+  state, a branch, a log line or the end of a process. Founder's rule (2026-12-21): helpers run
+  on Sonnet. A helper you make up starts on Opus only with a brief line
+  `opus-class: authorization|trust|crypto|concurrency -- <what>` or
+  `opus-after: <agentId or "quoted description"> -- <what failed>` (a finished earlier
+  helper of this session); `scripts/helper_model_gate.py`
+  (PreToolUse on Agent) refuses any other Opus start, and refuses a helper with no
+  model when the variable is not Sonnet. A pinned agent started with no model is
+  not gated; with an explicit Opus it is. `token_report.py --helper-report` shows helpers per model and the redo
+  rate. The judge runs on Opus (`model: opus` in
   `judge.md`) **[F]**. The code resolves the `owner` segment and passes the
   harness copies of `owner.md` and `judge.md` to the session; what the
   segment and `judge.md` say is in `cfgms` **[not verified]**. The run does
@@ -135,7 +166,10 @@ token.
   submit resets the count. Two
   turns in
   a row that end in an error or a timeout end it as
-  `FAILED(owner_turn_failed)`. A failed turn whose output ends with Claude
+  `FAILED(owner_turn_failed)`. A turn that reaches the time limit after an
+  accepted submit is not a failed turn (PR 182, from before the turn-end
+  ceiling above, when a turn could run on after the owner ended it). The
+  owner is still told that the turn was stopped. A failed turn whose output ends with Claude
   Code's login error (`Failed to authenticate`, the one wording that was
   measured) ends the run at once as `FAILED(claude_login_failed)`: the
   credential is fixed for the life of the container, so a second turn gets
@@ -143,6 +177,23 @@ token.
 - **Turn timeout** **[P]**: the agent session limit (180 min) per turn, as a
   recorded, changeable default. Whether it fits an owner turn is not
   measured **[T]**.
+- **Warm calls** (founder decision 2026-12-21, `warm.py`). No fresh starts:
+  the owner keeps its session. While the run waits, a keep-alive
+  (`fsm-owner-turn.sh keepalive`) resumes the session about 50 min after
+  its last request, with the turn's flags, `--no-session-persistence` and a
+  hook that stops every tool. It reads the cached prefix, so the cache lives
+  another hour, and the transcript stays as it was. At most 12 per wait,
+  only for a context of 30k or more; one that misses the cache ends them
+  for that wait. The session flags of a turn and of a warm call come from
+  one builder (`fot_session_flags`). Before the event turn after a merge,
+  when the context is over 150k, the cache is warm and every submitted slice
+  has ended, `fsm-owner-turn.sh compact` runs `/compact` with fixed
+  instructions and the same hook; a failed or unfinished compact puts the
+  transcript back. Neither is a turn: no round, no state, run under the
+  turn lock, and a turn waits at most about a minute for a running
+  keep-alive. A failure is logged and skipped. Each call is an
+  `owner_warm` record and a log line with its tokens.
+  `CFGMS_FSM_OWNER_KEEPALIVE=0` / `CFGMS_FSM_OWNER_COMPACT=0` turn them off.
 
 ## 3. Submit
 
@@ -184,6 +235,44 @@ slice-submit --slice <n> --claim <file> --subject "<scope>: <what changed>" \
   `develop` commits in between, and no rule on the supervisor side could
   tell that from an owner that merged (seven reviews of the SYNC-first
   change found a wrong case in each such rule).
+- **`slice-check` before `slice-submit`.** The validator takes 40-60 minutes;
+  a lint, complexity, script-guard or cross-compile failure found there costs
+  the owner a round. `slice-check` (image-baked, in `/workspace`) runs, cheapest
+  first and without stopping at the first failure: `check-gosec-load-length`,
+  `complexity-check`, `duplication-check`, `lint-log-injection`,
+  `timing-tests`, `check-license-headers`, `check-architecture`, `go vet` (the analyzers of
+  `go test`) for `GOOS=windows` and `GOOS=darwin` on the changed packages and
+  their direct dependents, `golangci-lint` on the changed packages (the version of the workspace Makefile; when the
+  image has another one the check says "not checked: linter version" and is not
+  a refusal), and the same with `GOOS=windows` on changed packages that hold a
+  `_windows.go` file. The output ends with the checks that were not checked and the
+  ones slice-check does not cover (`security-gosec`, unit tests, build, native
+  Windows and macOS jobs). `timing-tests` (in-process, no `make` target) reads the
+  `_test.go` lines that the slice adds (lines that the same diff only moves do not
+  count; comments and strings are not code; a limit that is a named constant or
+  variable gives no finding) and fails on three patterns that pass on a fast Linux
+  host and fail on a slow Windows or macOS runner: `Eventually` of 10 s or less
+  (not a poll of the clock itself), a `time.After` of 10 s or less in a `case`
+  whose body fails the test, and `Less`, `LessOrEqual` or `Lessf` of `time.Since(..)` against d under 10 s. The limit argument is found by the shape of the call (a leading `t`, or a leading `func` for a `require.New(t)` method); a shape that is not clear gives no finding. A `time.After` counts only when the body of its own `case` fails the test. A file that takes too much work to read is named as not checked.
+  Each finding names `file:line`, why, and what to do (an event or channel wait, a
+  poll of 30 s or more, a fake clock, `testing/synctest`). A line is let through
+  with `//timing:justified -- <reason>` on the same line (an empty reason does not
+  count). A poll of 10 to 30 s and a `time.Sleep` of 100 ms or more are printed as
+  hints and never fail. The patterns were chosen from the failed Windows and macOS
+  jobs of 14 days and the last 300 merged commits. A failed result is remembered; a kill, a network error or
+  a command that cannot run is not. The
+  checks run with a private git index that holds the whole tree, so
+  `changed-files.sh` sees untracked files as staged; the index of `/workspace`
+  is not changed. A Makefile without a target skips that check with a line. With
+  no `.go`, `go.mod` or `go.sum` change the Go checks are skipped. Results are
+  kept for the tree id; a call stops starting checks after `--budget` seconds
+  (480; the `go list` calls count against it) and exits 3, and the next call goes on. On success it writes a stamp
+  (`$CFGMS_SLICE_CHECK_DIR/stamps/<tree id>`); `slice-submit` computes the same
+  tree id and sends nothing (exit 2, no round used) without a stamp.
+  `--unchecked "<why>"` (10-300 printable characters) is the way out; the
+  reason is printed and written into `request.json` (`unchecked`; the
+  supervisor does not read it). This is no gate: the validator runs everything
+  and is not changed.
 - `--builds-on`: the earlier slice this one needs, when that slice has not
   merged. A chain is 1 → 2 → 3.
 - `--subject`: one line, no issue reference, link, mention or skip marker.
@@ -254,8 +343,19 @@ VALIDATE ─fail─────────────────────�
          ─pass, parent merged meanwhile───────▶ SYNC
          ─pass, after SYNC────────────────────▶ PUBLISH
 WAIT_PARENT ─parent merged────────────────────▶ SYNC
-SNAPSHOT, VALIDATE, WAIT_PARENT
-         ─parent got a new round, closed or failed▶ STALE       (wake)
+VALIDATE, WAIT_PARENT
+         ─parent got a new round───────────────▶ CARRY           (no wake; a running validator is killed)
+         ─parent REJECTED─────────────────────▶ CARRY           (no wake; a running validator is killed)
+SNAPSHOT ─parent got a new round, or REJECTED──▶ STALE           (wake)
+SNAPSHOT, VALIDATE, WAIT_PARENT, CARRY
+         ─parent closed or failed─────────────▶ STALE           (wake)
+CARRY    ─parent has a candidate, change fits──▶ VALIDATE        (no wake, no round; a full validation)
+         ─parent has a second newer version────▶ STALE           (wake; the round to merge first is named)
+         ─change does not fit, or is there────▶ STALE           (wake; the files are named)
+         ─the merged diff fails the checks─────▶ STALE           (wake; rejected.md names the lines)
+         ─fits, but conflicts with the base────▶ REJECTED        (wake; same text as a conflict in SYNC)
+         ─parent waits for the owner───────────▶ CARRY           (waits; no record)
+         ─parent merged the version it stood on─▶ SYNC           (no wake; nothing is left to carry)
 SYNC ─nothing to do / rebased cleanly─────────▶ VALIDATE
      ─conflict────────────────────────────────▶ REJECTED        (conflict files + wake)
 PUBLISH ─ok───────────────────────────────────▶ LANDING
@@ -267,7 +367,7 @@ NEEDS_OWNER ─cleared───────────────────�
             ─checks failed, base branch moved─▶ NEEDS_OWNER     (wake, once per failure)
 any state, slice has a PR ─merged─────────────▶ MERGED          (wake)
                           ─closed without merge▶ CLOSED         (wake)
-REJECTED, STALE, NEEDS_OWNER, WAIT_PARENT, LANDING, VALIDATE
+REJECTED, STALE, NEEDS_OWNER, WAIT_PARENT, LANDING, VALIDATE, CARRY
          ─submit──────────────────────────────▶ SNAPSHOT        (a new round)
          ─submit, no round left───────────────▶ FAILED(slice_budget)
 ```
@@ -315,8 +415,222 @@ submit. A FAILED slice ends the whole run as FAILED.
   moves it onto `develop`, VALIDATE runs once more, and PUBLISH opens its PR.
   See decision 1.
 - **STALE**: when slice `m` gets a new round, every slice that builds on `m`
-  was validated on something that no longer exists. The owner submits those
-  again. This is the price of working ahead, and it is the owner's.
+  was validated on something that no longer exists. Before carry (below) the
+  owner submitted those again: the price of working ahead, and it was the
+  owner's. Now a slice is STALE only when it cannot be carried: it was in
+  SNAPSHOT, its parent has more than one new version (below), its change
+  does not apply on the new round or is there already, the merged diff fails
+  the checks, the round it stood on merged without it, the parent was closed
+  or failed, or git failed during the carry.
+- **CARRY** **[P]** (measured on 14 days of runs: 94 slices were STALE, 73 of
+  them in VALIDATE; 55 of 64 that could be judged merge without a conflict,
+  and in 36 the merged tree is the tree the owner sent later). When the
+  parent of a slice in VALIDATE or WAIT_PARENT gets a new round, the slice
+  goes to CARRY: a state of the supervisor, with no wake and no round used,
+  and a validator that runs for the old tree is killed at once (its result is
+  discarded). The supervisor then waits until the parent's current round has a
+  candidate and the parent is not waiting for the owner (VALIDATE,
+  WAIT_PARENT, SYNC, PUBLISH, LANDING, NEEDS_OWNER). It merges the slice's own
+  change onto the parent's snapshot (`git merge-tree`, the snapshot of the
+  parent's new round as ours, the slice's snapshot as theirs, **the snapshot's
+  old parent as the merge base**), commits that tree on the parent's snapshot
+  and records it as the slice's candidate (`slice_candidate` with `carry: k`;
+  the `snap_` values become the carried commit, which is what the supervisor
+  holds, the `own_` values stay: see "The workspace of the owner" below).
+  Then the slice
+  is in VALIDATE: a full validation, on the new tree and base. The pull
+  request is still published only after the parent has merged, and publish
+  still refuses a validated (base, tree) that is not the candidate's. When the
+  change does not apply (git names the files) or is already in the new round,
+  the slice is STALE as before, and the event line names up to 5 files; the
+  rest is in `rejected.md`. A chain moves one slice at a time: slice 3 on
+  slice 2 on slice 1 goes to CARRY with slice 2, and is carried when slice 2
+  has its new candidate.
+  - **One newer version only.** A silent carry is allowed only when exactly
+    one version of the parent exists after the version that the slice's own
+    last submit stood on (`own_ver`, a `[round, carries]` pair in the
+    candidate record). A version is every candidate the parent ever had
+    after that one: a snapshot is `(round, 0)`, a carry of the parent
+    itself `(round, k)`; a round that was rejected, or never carried onto,
+    counts. SYNC makes no version. The owner's workspace may hold any of
+    them, and with two newer ones the supervisor cannot tell a change that
+    the owner took back on purpose from one that the owner never had: the
+    taken-back change would come back as the change of the next slice. So at
+    the carry step the slice goes to STALE, with the reason
+    `parent_versions`, and wakes the owner as before carry existed. The event
+    names the round of the parent to merge first, and says to submit again.
+    The versions are in `state.jsonl` (the `slice_candidate` records), so a
+    restart counts the same.
+    A submit on a slice that is STALE for this reason is measured against the
+    version the supervisor holds, as before carry. It is refused, with no
+    round used, while the owner has not read the event (an event that
+    reached the owner in an ended turn or the turn that is open).
+  - **The checks on the carried diff.** The snapshot of the owner passed the
+    export filter, the protected paths, the conflict-marker check, the
+    reviewer's banned phrases and (in a private run) the public-text check on
+    its own diff. A carried tree, and a submit merged onto the held version,
+    is a different diff. The supervisor runs the same checks on it
+    (`gate_lines`) before the candidate is recorded. The secret scan runs at
+    publish, on this diff. When a check fails after a carry the slice is STALE
+    with the reason `carry_refused`, `rejected.md` lists the lines, and the
+    owner is woken; at a submit the request is refused as a snapshot with
+    findings.
+  - **The owner.** A carry is a note in the owner's queue (`wake: false` in
+    the `owner_event` record), not an event: it never starts a turn. It is
+    read in the next turn that a waking event starts, and it says which slice
+    was carried, onto which round of which parent, that no round was used,
+    that the owner's workspace does not hold this merge, and that a submit of
+    the slice is measured against the version its workspace has, and that
+    the owner merges the round first to take a change of it back. The owner may submit a slice in
+    CARRY (that is a new round: SNAPSHOT, no carry runs), and a slice that
+    builds on a carried slice: both are measured as the next point says. A
+    slice in CARRY cannot be named in `--builds-on` (the request is refused
+    and uses no round): its candidate is the tree of a round that was
+    replaced.
+  - **The workspace of the owner.** A carry changes the commit that the
+    supervisor holds for a slice, not the owner's workspace. After slice 2
+    was carried onto round 2 of slice 1, the workspace may still hold round 1
+    of slice 1 with slice 2 on it. A diff measured against the carried
+    commit would undo what round 2 changed and take it as the change of the
+    next slice. So a candidate record keeps two versions: `snap_*`, which the
+    supervisor holds (a carry and SYNC replace them), and `own_*`, the
+    owner's own snapshot (`own_commit`, `own_tree`) and the parent version it
+    was measured against (`own_parent`), which they never change. A submit
+    that stands on a slice with an `own_` that differs, or that is a new round
+    of a slice whose last candidate stood on another version of the parent
+    than the parent has now (`own_ver` is not the parent's newest version), is measured against the `own_` version: the snapshot, the
+    secret and protected-path scans, the public-text check and the "no
+    change" test all see the owner's own diff. Then the tree is merged onto
+    the version held (`git merge-tree`; base = the version measured against,
+    ours = the version held, theirs = the owner's tree) before the validator
+    starts, and that merged tree is the candidate. When the workspace already
+    holds round 2, both sides made the same change and the merge is clean;
+    when it does not, nothing is undone. A deletion that round 2 made stays
+    deleted, a hunk that it took back stays taken back. A merge with
+    conflicts is refused with the file names (at most 5 in the answer) and
+    uses no round. Slices that build on the slice measured so are measured
+    the same way, one slice at a time down the chain.
+    An owner that takes back a change of round 2 on purpose, without ever
+    having merged round 2, cannot be told from an owner that never had it:
+    the change comes back. This is why one newer version only is carried,
+    and why the note says: to take it back, first merge the round.
+  - **A parent that waits for the owner** (REJECTED, or STALE): the slice
+    waits in CARRY, with no event for it and a note that says so. A REJECTED
+    parent wakes the owner already, so the wait costs no wake. Before carry
+    the slice went to STALE at that moment and the owner had to submit it
+    after the parent. A slice that is already in CARRY when its parent is
+    refused gets the note at that moment (the book sends it no event; the
+    supervisor tells the slices of the chain that wait). The wait ends when the
+    parent has a new candidate (carry), when the parent merges the exact
+    version the slice stands on (SYNC: nothing is left to carry; the slice
+    goes on as a slice that waited for its parent), when the parent merges
+    another version, is closed or failed (STALE), or when the owner gives
+    the slice up: a CARRY slice with no pull
+    request whose parent waits for the owner counts as given up for `done.md`
+    (as a STALE one). The run does not wait for ever: `next_step` sees such a
+    slice as waiting for the owner, not as in flight.
+  - **Restart.** The state, the candidate and the transition are separate
+    records. A restart in CARRY runs the step again; it merges nothing a
+    second time, because the carried candidate records the commit it stands
+    on and a step that finds the parent's snapshot already there only takes
+    the transition. `reconcile()` puts a slice into CARRY when its parent is
+    in CARRY or changed its round or its carries after the slice stood on it.
+    It has a limit of passes: when a record or the table would make it loop,
+    it stops. When slices are still stuck it writes a `note` record
+    (`reconcile_limit`, with their numbers) and the supervisor logs a line, and
+    every slice that still has an event to hear goes to STALE with the reason
+    `reconcile_limit`, which wakes the owner. With no stuck slice it writes
+    nothing.
+  - **A branch that somebody pushed to.** A parent that was REJECTED because
+    its branch moved (`branch_moved`) has no published version any more: the
+    pull request holds somebody else's push. When it merges, a slice that stood
+    on the round the supervisor had published does not hear "that round
+    merged"; it is STALE at its carry step.
+  - **After the parent merged.** A slice that stood on a parent version
+    (`own_ver`, `own_on` in its candidate record) is submitted again after
+    that parent merged, from a workspace that may hold an older version of
+    it: no fetch (the workspace is on the old base), a merge of the base
+    branch into the old branch (git keeps what the old branch added, a file
+    that the merged version deleted, a hunk it took back), or the new round.
+    The parent is merged, so the submit is measured against the base branch,
+    and what the merged version took out would come back as the slice's own
+    change with a clean merge. The submit is therefore measured against the
+    old version the slice's last submit stood on (`merged_view`): the snapshot
+    and the scans see the owner's own diff, and the tree is merged onto the
+    base with the old version as the merge base (the old version is not
+    merged onto the base first: that merge conflicts in every file that the
+    merged version also changed). A workspace that holds the merged version
+    gives the same tree. A merge with conflicts is refused with the files
+    named and uses no round; the text gives the commands in the order to run
+    them and does not tell the owner to check a file out (the own change would
+    be lost). A file in which the workspace holds exactly the old version, and
+    the merged version wins, is named in the answer of slice-submit ("These
+    files were taken from origin/<base>") with the flag for the case that it
+    was not wanted. With `--brings-back` the view is set aside: everything the
+    workspace holds is the slice's own change, and the answer and the `note`
+    record list the files that come back.
+
+    A second rule (`reintroduced`) looks at every submit that has no view
+    (also a later round of a slice, not only a first submit; a slice without
+    `--builds-on` and without a record of an older parent is the common case).
+    Its added lines are compared with the lines that a merged slice had in one
+    of its rounds and the base branch lacks. A hit is refused with no round,
+    with the files, the slice, the round that had the lines and the round that
+    took them out named. Per file the text says: when the workspace file is
+    byte for byte the file of one round of the merged slice (the same blob),
+    or the clean merge of exactly that file with the base branch (a comparison
+    of lines is not enough: own work can be made of the old lines):
+    `git checkout origin/<base> -- <file>`, or `git rm <file>` when the base
+    lacks it; else (or when this is not known): do NOT check it out, keep
+    your own changes and take out only the old lines (3 at most, lines that
+    the base file lacks, cut at 80 characters, cleaned). A name goes to the shell quoted; a name with more
+    than plain characters gets no command. Which lines count: real content only
+    (`real_line`: 12 characters or more, a word in them, no import or package
+    line, no generated-code marker, none of the lines every Go file has such
+    as `if err != nil {`; not in generated files); a line is compared with its
+    spaces squeezed; a line that the same diff removes, or that the base file
+    has anywhere, does not count; one line alone counts only when the base
+    branch has it fewer than 3 times in all its files (`git grep -F -c`), two
+    lines count always. To bring the content back on purpose (a part moved to
+    a later slice) the owner submits with `slice-submit --brings-back "<why>"`
+    (10 to 300 printable characters, the limits of `--unchecked`): the submit
+    is taken, the reason and the files go to the run state (a `note` record)
+    and nowhere public. A slice-submit without the flag works as before.
+    What this rule cannot see: lines shorter than 12 characters, generated
+    files, binary files and file modes, and content that the owner wrote again
+    in other words. On the 260 first submits of 71 old runs it refuses at most
+    4 (the replay is in the pull request), and each is content that a slice
+    delivers on purpose after it left an earlier slice. The
+    event of the merge (`slice m: MERGED`) names up to 5 files in which a
+    version of slice m that a workspace may hold differs from the base
+    branch. This is the same for a parent that merged at a newer round than
+    the workspace has with no carry: the code path is the one for a parent that
+    merged, which this change did not touch, so the flaw is older than carry.
+  - **What this does not change.** A free round is for a slice with no
+    unmerged parent only. "No change since the last snapshot" compares the tree
+    that a submit would make (after the merge above) with the snapshot of the
+    round and with what SYNC made of it; after a carry the snapshot is the
+    carried commit, so an unchanged workspace is refused as no change, and any
+    other tree is a new round. Reviews and the approval of Protected Paths belong to a tree or
+    a hash and attach to the pull request, which a carry never touches.
+- **Early look at the base branch** **[P]**. A slice on an unmerged parent
+  finds a conflict with the base branch only at SYNC, after the validator.
+  Now the supervisor looks before the validator starts, at the submit and
+  after a carry: the parent is merged onto the fetched tip of the base branch
+  (a conflict there is the parent's matter and ends the look), then the
+  slice's own change onto that result with the parent as merge base. A
+  conflict in that second merge is in a file the slice changed.
+  - At a **submit** the look is made before a round is taken: the request is
+    refused with the files named (at most 5) and uses no round, and nothing
+    is recorded for it. The owner merges the base branch and submits again.
+    A later new round of the parent that removes the conflict does not carry
+    this slice, because there is no recorded candidate to carry: building one
+    would need a snapshot of a workspace that the owner is changing, and the
+    supervisor never reads it between submits.
+  - After a **carry** the round is REJECTED at once, with the text of a
+    conflict in SYNC (`rejected.md` names the files, an event wakes the
+    owner): the candidate exists, and it will not apply.
+  A clean merge, or a git error, changes nothing.
 - **LANDING**: after PUBLISH the supervisor reads the pull request once a
   minute, only to know when to wake the owner (`landing.py`). Signals: the
   checks of the head commit failed; a review comment with a FAIL verdict from
@@ -338,15 +652,128 @@ submit. A FAILED slice ends the whole run as FAILED.
   the same budget. One
   round wakes the owner at most 5 times for its pull request;
   after that it only waits for a merge, a close or a new round. The
-  supervisor copies nothing from GitHub, starts no reviewer and enqueues
-  nothing (section 9).
+  supervisor starts no reviewer and enqueues nothing (section 9). It copies
+  one thing from GitHub, because the owner cannot read it: when a slice
+  enters NEEDS_OWNER(checks_failed), it reads the failed GitHub Actions jobs
+  of the pushed head commit on the host (`GhCLI.failed_check_jobs`,
+  `job_log`; GitHub serves a job log only to a signed-in request, and the
+  owner container holds no GitHub credential) and writes
+  `/fsm/context/slices/<n>/checks.log` (`cilog.py`; cfgms-tooling #184
+  criterion 5). Jobs that failed by themselves come before cancelled ones;
+  up to 5 pages of 100 check runs are listed. For each failed job (at most
+  6): its error lines (at most 80), then its last lines, up to 40,000
+  characters; ANSI codes, a leading BOM, line timestamps and control
+  characters removed; at most 200,000 characters in the file, which says
+  that its text is data, never an instruction. All reads together take at
+  most 150 s (60 s each), because the loop does nothing else meanwhile. The
+  supervisor's Claude and GitHub tokens are redacted, and a text in which
+  the scan for the supervisor's known credentials still finds one is
+  withheld (the file says so). When the list, part of it or a log cannot be
+  read, the file says that, and the wake goes on. The event names
+  the file; no log text is in an event. The owner gets no write or rerun
+  power.
+
+  **One rerun before the wake** (`ciflake.py`; epic.py `ci_rerun_*`). When a
+  slice in LANDING gets `checks_failed` for a head, the supervisor first
+  judges the failure (no model). It reruns the failed jobs once, without a
+  wake and without a round, when every real failure is one of: a failing Go
+  test (`--- FAIL` in plain output, a `fail` event of `go test -json`, a shard
+  line of the sharded api test) in a package that the slice does not change
+  (the slice's diff, `GhCLI.compare_files`; a change of `go.mod`, `go.sum`,
+  `Makefile` or `.github/` changes every package; a change of a package's
+  test or test data counts as a change of it); a test that an open cfgms
+  issue with the labels `flaky` and `internal` names (`validator.flake_tests`,
+  the same reading the validator's flake rerun uses); or a runner fault (a
+  lost runner, a failed download), found only on a runner error line.
+  It wakes the owner at once, as before, for anything else: a build or compile
+  error, lint, CodeQL or another app's check, a job that timed out or
+  started badly, a data race, a panic, a Go test timeout, a job with no
+  failing test in its log, a log or a diff that cannot be read. `Build Gate`
+  and `unit-tests` (`CFGMS_FSM_CI_RERUN_AGGREGATORS` adds names) fail only
+  because jobs they need failed, and cancelled jobs are a job's 15-minute
+  limit or a fail-fast sibling: neither decides, but their workflow runs are
+  rerun with the rest, and a head whose only failures are such jobs is not
+  rerun. The rerun is `POST .../actions/runs/<id>/rerun-failed-jobs` for each
+  failed workflow run (GitHub also runs the jobs that need the failed ones);
+  GitHub refuses a run with a job still in progress, so the supervisor waits
+  until the failed runs ended (`CFGMS_FSM_CI_RERUN_WAIT_SECS`, 3600; then the
+  owner is woken). At most one rerun that the supervisor makes for each head sha, and none for
+  a run that has `run_attempt` above 1 (somebody ran it again): the decision and
+  every step are `note` records with a `ci_rerun` dict in `state.jsonl`
+  (phases `waiting`, `requested`, `passed`, `failed_again`, `refused`,
+  `not_started`, `timed_out`, `skipped`), and the request is recorded before
+  it is sent, so a restart never sends a second one. While the rerun is
+  asked for or runs, the slice stays in LANDING and the old failed rollup
+  (`checks_failed` only; see below) wakes no one: the supervisor compares `run_attempt` of each run with the
+  attempt recorded at the request, and counts the rerun as started only when
+  every run has a newer attempt (`CFGMS_FSM_CI_RERUN_START_SECS`, 600: a
+  rerun that GitHub never shows wakes the owner; `..._FINISH_SECS`, 7200:
+  the same for one that does not end). Runs that passed while the rollup
+  still says failed get `CFGMS_FSM_CI_RERUN_SETTLE_SECS` (180) to catch up.
+  When the rerun passed, the `passed` note names the tests, packages and jobs
+  (flakes can be counted from it); no issue is created by code. When it
+  failed again, the owner is woken as before and the top of `checks.log` says
+  that the jobs were run again once and which tests failed both times or only
+  once. The rerun uses no wake and no round, writes no public text, and is the
+  same in a private run. `CFGMS_FSM_CI_RERUN=0` turns it off. A head that is
+  not in LANDING (the owner already woken for another signal) is not rerun.
+  Only "no signal" and `checks_failed` are held while the rerun is asked for
+  or runs: a conflict, a trusted review FAIL, a removal from the merge queue
+  (also when the failed rollup of the old attempt hides it) and a closed or
+  merged pull request act at once. All the GitHub reads of one decision share
+  one deadline (`CFGMS_FSM_CI_RERUN_DECIDE_SECS`, 60); when it is over, the
+  owner is woken as before. A run with `run_attempt` above 1 was run again by
+  somebody: it is not run again. A runner fault counts only on a runner error
+  line (`##[error]`) that is not followed by `Process completed with exit
+  code` of a command; a retry warning does not count.
+  **Limit of the package rule.** It looks at the packages the slice changes,
+  not at the packages that import them. A failure that a change of a package
+  the failing test imports caused is not told from a flake. Measured on 46
+  heads (first attempt, 67 saved logs): 16 were rerun, 9 of those were green
+  after a later rerun, 1 stayed red (a dispatcher test that imports a package
+  the slice changed), 6 had no later rerun to read; 29 woke the owner at once.
+  A closure over imports was tried and left 2 of 46 heads to rerun, so it
+  was not kept. A wrong rerun costs one CI cycle when the failure is the same
+  every time: the rerun fails again and the owner is woken as before. A slice
+  can also cause a failure in an importing package that comes and goes with
+  timing. That one can pass on the rerun and the slice can merge; the merge
+  queue still runs after it. The `passed` note records each rerun that turned
+  green (slice, head, job names, failing package and test names), so the tests
+  that come and go can be counted later from `state.jsonl`.
+  **Permission.** `POST .../rerun-failed-jobs` needs `actions: write` on the
+  token of `gh`. Nothing checks it up front. When it is missing, GitHub
+  refuses, the head gets a `refused` note and the owner is woken as before.
 - **Round budget** **[P]**: each slice may have at most N rounds; default 3,
   the story run's `fix_budget`, recorded and changeable. A submit past the
-  budget ends the run: `FAILED(slice_budget)`. "Work kept as a WIP draft"
-  (§10): not built; the run dir of a failed or crashed epic run, with the
-  workspace, is kept 336 hours instead. An alert to orc of its own: not
+  budget ends the run: `FAILED(slice_budget)`. The owner's work is kept on
+  GitHub instead of in a WIP draft pull request (see "Work in progress" in
+  §8); the run dir of a failed or crashed epic run, with the workspace, is
+  also kept 336 hours. An alert to orc of its own: not
   built; `pipeline-watch` reports that the run ended. Whether 3 fits larger
   slices is not measured **[T]**.
+- **A free resubmit** **[P]** (canon 2026-12-09,
+  `develop-merge-with-unchanged-slice-diff-costs-no-round`): a new round
+  whose slice diff is the same patch as the slice's latest snapshot, on a
+  newer base, uses no round of the budget, also at 0 rounds left. It still
+  goes through SNAPSHOT, SYNC and the full validation. "The same patch":
+  `git patch-id --verbatim` of the diff from the parent commit to the
+  snapshot tree, each on its own base. It ignores line numbers and keeps
+  white space, so a dedent or a tab for spaces is a change. The supervisor
+  computes it from its own snapshot and records it on every
+  `slice_candidate` record (`snap_patch_id`, as `verbatim:<id>`); for a
+  record without it, or with a value of another mode, the supervisor
+  computes it from the recorded `snap_parent` and `snap_tree`. A git with no
+  `--verbatim` (older than 2.39) gives no id, so a round. "A newer base": the
+  new parent commit is the base branch tip the supervisor fetched for this
+  submit, is not the parent of that snapshot, and has it as an ancestor. A
+  base between the two takes a round, so stepping the base one commit at a
+  time gives no free rounds. One free round per base commit (`free_bases` in the slice
+  context); a free round never adds rounds. A missing snapshot, any git
+  error or any difference takes a round. A workspace that changes between
+  the check and the snapshot → REJECTED (`changed_during_submit`), and that
+  base has had its free round. A slice that builds on an unmerged slice gets
+  no free round: its parent is a snapshot commit, not a newer `develop`
+  commit.
 
 Cases that the table above does not show. All **[P]**.
 
@@ -376,11 +803,19 @@ Cases that the table above does not show. All **[P]**.
   as it is, a rejected round stays rejected. The base is read from git, so
   the same parent commit means the same `develop` commit: an owner that
   wants a rejected slice validated on a newer `develop` merges it, and that
-  is another parent and a new round. Two cases are never "no change": a
+  is another parent and a new round. These cases are never "no change": a
+  free return after a repeated kill (`repeated_kill`), a
   STALE slice (its parent has a new round), and a slice whose current round
   took no snapshot (the request or the snapshot was refused; the tree of an
   older round is not what the slice is now). A workspace with no change
   against the slice's parent → REJECTED (`no_change`); that uses a round.
+- **An added line with a banned phrase of the acceptance reviewer** is
+  refused and uses no round (`banned_phrases.py`). The list is read from
+  `.claude/agents/acceptance-reviewer.md` on the base branch, never from the
+  workspace. The answer names the file, the line and the phrase. A line with
+  `Deferred: tracked in #NNN` and a line the same diff only moves are no hit.
+  When there is no list to read, nothing is checked here: the reviewer still
+  scans.
 - **A new submit while the slice is in VALIDATE, WAIT_PARENT, LANDING or
   NEEDS_OWNER** starts a new round and replaces the old one; a validator
   running for the old round is stopped. A submit while the slice is in
@@ -401,9 +836,19 @@ Cases that the table above does not show. All **[P]**.
   a PR does not block `done.md`. Nothing of it is on GitHub.
 - **After a supervisor restart** the slice book sends the parent events that
   the crash cut off (`SliceBook.reconcile`).
-- **The validator cannot run, or runs into its time limit of 75 minutes**
-  (`infra_error`): one retry, then the whole run ends as
-  `FAILED(validator_error)`. It does not use a round.
+- **The validator cannot run, runs into its time limit (75 minutes, once 30
+  more on an overloaded host), or fails only because a process in it was killed (OOM) or a Go test timed out,
+  with no `--- FAIL` line** (`infra_error`): one retry, then the whole run ends as
+  `FAILED(validator_error)`. It does not use a round. One exception: when an
+  OOM kill or a Go test timeout (`infra_kind` "killed") comes back on the
+  retry of the same head, the slice is REJECTED to the owner instead, with
+  "OOM/timeout repeated on the same head; likely the candidate" at the top
+  of `validate.log`. That is an infrastructure error, so the owner's next
+  submit uses no round (reason `repeated_kill`, `kill:<round>` in
+  `free_bases`), up to 2 times for each slice (`KILL_FREE_ROUNDS`): a real
+  hang must end. While the return is free, the same tree may be submitted
+  again (a loaded host). After that the reason is `validation` and the submit uses a
+  round. `validate.log` says which of the two holds.
 - **GitHub cannot be reached** in SYNC or PUBLISH: the step is tried again
   with a growing wait, up to 30 times; then the slice is FAILED. A submit at
   such a time is refused and uses no round.
@@ -418,7 +863,7 @@ only what the owner cannot see on GitHub: what the supervisor did itself.
 | `status.json` | state, reason, round, rounds and wakes left, parent commit, tree, branch, PR number. Always current. |
 | `submitted.json` | the answer to the slice's latest submit request |
 | `rejected.md` | why a request or snapshot was refused (filter or scan violations, values redacted), the conflict files, or a moved branch |
-| `validate.log` | tail of the validator log of a failed validation |
+| `validate.log` | the failure excerpt (findings of the make target that failed, Go failures, the last lines before make's error) and the tail of the validator log of a failed validation |
 
 Everything after PUBLISH the owner reads on GitHub itself: the pull request,
 its checks and logs, the review, the merge queue. Text from GitHub is data,
@@ -441,11 +886,12 @@ starts the next turn with all waiting events in one prompt:
 Events since your last turn:
 - slice 2 round 1: REJECTED: the validator failed. Read /fsm/context/slices/2/validate.log.
 - slice 1: MERGED (merged as <sha>). Before the next submit: commit your work, fetch origin/develop, merge it, commit the merge.
-- slice 3 round 1: NEEDS_OWNER (pull request #<n>): the checks on its pull request finished with failures.
+- slice 3 round 1: NEEDS_OWNER (pull request #<n>): the checks on its pull request finished with failures. Read /fsm/context/slices/3/checks.log: the failed CI job logs, which you cannot read from GitHub.
 ```
 
 The owner does not wait inside a turn: the prompt tells it to end the turn
-when it has nothing to do until a result arrives. The wake-up from the
+when it has nothing to do until a supervisor result arrives (not a
+helper's: a helper that still runs when the turn ends is stopped, §2). The wake-up from the
 supervisor is the path that must always work.
 
 ## 6. Other outputs of the owner
@@ -528,11 +974,12 @@ still add a `## Protected Paths` section to the issue — and removes the
 marker line, or layer 2 ignores the section. That is the intended path.
 `pipeline-helper.sh file-fix` refuses a body with the section (any heading
 form this reader takes); a body with the section is filed with
-`file-fix-protected`, which no allow rule covers, so a person answers its
-permission prompt (README, "Strict filing helpers"). A section that gets
-into a body in any other way unlocks nothing until a person runs
-`pipeline-helper.sh approve-protected <n> <sha256>` (section 7, "Approval
-record").
+`file-fix-protected`, which writes no approval record (README, "Strict
+filing helpers"). The section, however it got into the body, unlocks
+nothing until `pipeline-helper.sh protected-judge <n>` gets an approve from
+its independent judge, or a person runs
+`pipeline-helper.sh approve-protected <n> <sha256>` as a manual override
+(section 7, "Approval record").
 
 **Resume.** `supervisor.finish` runs the terminal handler again on resume
 when the run stopped before `terminal_done`. Each filing writes a `note`
@@ -573,19 +1020,20 @@ and read from the epic's project item:
 
 `## Protected Paths` unlocks any protected path it lists, exactly as
 written (each path in backticks, see the parser limits below), **only when
-this host holds a person's approval record of that section** (below).
+this host holds an approval record of that section** (below), written
+on the verdict of an independent judge or by a person.
 
 **Approval record.** Agents and the founder use one GitHub account, and
 several helpers that the product repository allows without a prompt write
 issue and draft bodies (`pipeline-helper.sh edit-body`, `append-section`,
 `create-story`, `create-epic`, `materialize-issue`, `project-queue.sh
 create-draft` / `materialize`). GitHub cannot show who wrote a
-`## Protected Paths` section. So the control is at the reader, and there is
-one kind of writer of an approval:
+`## Protected Paths` section. So the control is at the reader, and only
+the two writers below make an approval:
 
-- The record: one file per issue, `<dir>/<n>.json`, with `issue`, `repo`
-  (the repository of the issue, `cfg-is/cfgms`), `sha256` (of the
-  normalised section text), `paths` (printable ASCII only) and
+- The record: one file per issue, `<dir>/<n>.json`, with `format` (2),
+  `issue`, `repo` (the repository of the issue, `cfg-is/cfgms`), `sha256`
+  (the body hash below), `paths` (printable ASCII only) and
   `approved_at` (UTC).
   `<dir>` is `~/.local/state/cfgms/protected-approvals`, beside the trusted
   state of notes-sync (`memory-git`, `memory-sync`); the home directory
@@ -616,15 +1064,18 @@ one kind of writer of an approval:
   interactive (live) container (`agent-dispatch.sh:3290`) mount the host's
   `~/.claude` read-write. From there an agent can change
   `~/.claude/settings.json` (add an allow rule) or add a host hook, and so
-  run `approve-protected` on the host with no prompt. Until the owner runs
+  run `approve-protected` or `protected-judge` on the host with no prompt. Until the owner runs
   as its own user (the orc-user move, cut-over part 3), the record guards
   only against mistakes, not against an agent that sets out to approve a
   section.
 - The reader: `protected_allowlist_checked` in `epic.py`, at the owner
   start, from the body it reads then. The section unlocks a path only when
-  a record of this issue exists, its hash equals the hash of the section
+  a record of this issue exists, its hash equals the hash of the body
   read now, and the record lists the path. Any other case unlocks nothing
-  through the section: no record, a record of another section text, a file
+  through the section: no record, a record of another body
+  (`PROTECTED_STALE:#<n>:title or body changed after approval` in the run log), a
+  record without `format` 2 (an old section-hash record: needs a new
+  judgement), a file
   that is not a regular file of this user with mode 600 (a link, a loose
   mode), a directory that is not a real directory of this user with mode
   700, JSON that does not parse, a record that names another issue or
@@ -635,42 +1086,134 @@ one kind of writer of an approval:
   `protected_paths_unapproved`) say `Protected Paths section is not
   approved: run `pipeline-helper.sh protected-status <n>`, check the paths,
   then `pipeline-helper.sh approve-protected <n> <sha256>`` with the reason
-  (`no approval record`, `section changed since approval`, or `record not
-  usable: <why>`). The owner follow-up marker rule and the Files In Scope
+  (`no approval record`, `title or body changed after approval`, `old record
+  format: needs a new judgement`, or `record not usable: <why>`). The owner follow-up marker rule and the Files In Scope
   manifests are not changed: a marker body unlocks nothing through the
   section with or without a record, and Files In Scope needs no record.
   The REASON column of `runindex.py list` (`agent-dispatch.sh fsm-status`)
   adds `protected_paths_unapproved`; the `runindex.py rows` flags column
   says it, and `pipeline-watch.sh` emits `protected_paths_unapproved
   name=<c> run=<id>` once for a run that is not terminal.
-- The hash: `protected_approval.section_hash`. The section is the one the
-  preflight's `extract_section` takes from the body with CRLF and CR made
-  LF; its text is normalised once (`normalise_section`: CRLF and CR to LF,
-  trailing whitespace of each line removed, leading and trailing blank
-  lines removed) and hashed with SHA-256. A change of any path, or of any
-  other text in the section, changes the hash; an edit elsewhere in the
-  body does not. A new exact `## Protected Paths` heading before or after a
-  decorated one is the section the reader takes, so it changes the hash.
+- CI files change only on pin lines. The CI paths
+  (`workflow_pins.is_ci_path`) are `.github/workflows/**`,
+  `.github/actions/**`, `.github/scripts/**` and `.github/ci-images.yml`:
+  what GitHub Actions runs with the repository's secrets. A record unlocks
+  a path as a whole file, and nothing that approves a record sees a diff.
+  So every slice snapshot (`snapshot.filter_entries`, `workflow_pins.py`)
+  refuses a change to a CI file that is not pin-only, whatever the record
+  or Files In Scope says: a new, deleted, renamed or mode-changed CI file,
+  and every changed line that is not a pin (a `uses:` ref, an image tag or
+  digest, or a version or checksum value under the same key; removed and
+  added lines paired in order within a hunk). A changed `uses:` ref must
+  also be verifiable: the owner slice submit passes a resolver
+  (`epic.tag_resolver`, the supervisor's `gh`) that reads
+  `repos/<o>/<r>/git/ref/tags/<tag>` and peels annotated tags; a tag ref
+  must exist in that action repository, and a SHA ref needs a trailing
+  `# <version>` comment whose tag resolves to exactly that SHA (a commit
+  only in a fork can be named through the parent repository). A SHA ref
+  stays a SHA, and the version (the comment of a SHA, else the tag) never
+  goes down; a version that does not compare refuses. A hash value changes
+  only to hex of the same length, a version value only between versions,
+  and an image only at its image position; a version value or image tag
+  never goes down either. A story run
+  passes no resolver, so it refuses every changed `uses:` ref. It fails
+  closed: a diff it cannot get or read, no resolver, a network or API
+  error, or a mismatch refuses the file. The refusal in `rejected.md` names
+  the file and the line and says that workflow changes other than pins
+  are built in an interactive session.
+- The hash: `protected_approval.approval_hash`, of the title and the
+  whole body, Founder Notes included: what the owner's spec.md holds
+  (`# <title>`, then the body) and what the judge reads (`body.md`, the
+  same form). Both come from one read: `gh issue view --json title,body`,
+  or the board item at the owner start. The text hashed with SHA-256 is
+  `title <title as a JSON string>`, a line end, then the body normalised
+  once (`normalise`: CRLF to LF, trailing spaces and tabs of each line
+  removed, leading and trailing empty lines removed; a lone CR, a no-break
+  space or any other character stays). Any other edit changes the hash. A body
+  with no `## Protected Paths` section has no hash.
 - The writers. Both go through `lib/protected-approval.py write <repo> <n>
   <body_file> <sha256>`, which needs the hash argument and refuses when
-  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too), and
-  **the product repository must not add a settings allow rule for
-  either**: a person answers the permission prompt each time.
-  - `pipeline-helper.sh file-fix-protected` writes the record of the issue
-    it created, after the issue exists, from the private copy of the body
-    that it checked and published (the hash comes from that copy).
+  `CFGMS_AUTONOMOUS` is set (the shell helpers refuse before it too). The
+  founder is not an approval step (decision of 2026-12-13: a judge agent
+  now, its own GitHub identity later); they read the verdict log afterwards
+  and may revert a verdict. `file-fix-protected` writes no record: it
+  prints `PROTECTED_APPROVAL:#<n>:pending: run pipeline-helper.sh
+  protected-judge <n>`.
+  - `pipeline-helper.sh protected-judge <n>` (`lib/protected-judge.py`).
+    It refuses under `CFGMS_AUTONOMOUS` and inside a container (a record
+    written there never reaches the host). It reads the live body into a
+    private copy (mode 600) and checks it with the rules of `write` (no
+    control character, `section_paths` with no problem, the body hash);
+    a failure prints `PROTECTED_JUDGED:#<n>:rejected:<reason>` and starts
+    nothing; so does a path on the deny list (`NEVER_APPROVE`; canon
+    2026-12-20: the judge may approve any protected path except the gate
+    files and `.claude/settings*.json`, so the list holds every file that
+    decides, writes or checks an approval, in the tooling and the
+    `.claude/tooling/` form, `.claude/settings.json`,
+    `.claude/settings.local.json`, and the founder-only
+    `.github/dependabot.yml` and `.github/codeql/codeql-config.yml`; a
+    person can still approve those with `approve-protected`). A CI path is
+    judged only for a pin bump: `workflow_precheck` rejects the section,
+    the same way and before any hash is claimed, unless every section line
+    that names a CI path is an item whose reason is exactly `pin-only:
+    version, SHA, digest or checksum pins; every other line of these
+    workflow files is out of scope` (the statement and the fence in one
+    line of the hashed section, so an edit after approval voids the
+    record) and the file exists on the base branch; the judge prompt
+    approves it only for a pin bump that the body describes; and the slice
+    snapshot refuses every CI line that is not a verifiable pin (the
+    CI-file item above). One judge run per body hash: before the judge
+    starts, the run claims the hash with a file made exclusively in
+    `~/.local/state/cfgms/protected-judge-verdicts/` (mode 700 / 600) and
+    stores the verdict there; a second run for the same hash prints
+    `PROTECTED_JUDGE_REFUSED:#<n>:already judged ...` and starts nothing,
+    whatever the first verdict was, so the author cannot retry until a
+    judge approves. A changed body is a new hash. Then it starts one
+    judge session with the FSM agent-session
+    launcher (`agent_session.docker_argv` and `run_session`, kind and
+    container `cfg-agent-protected-judge-<n>`, the fixed image-baked prompt
+    `devcontainer/fsm/prompts/protected-judge.md`, credential, model and
+    effort from `supervisor.Services`, 15-minute timeout, no Go caches).
+    `run_session` refuses a GitHub credential in the argv or the
+    environment, so the judge cannot write to GitHub. The session is
+    read-only: the entrypoint runs it without
+    `--dangerously-skip-permissions`, with Read under `/fsm/context` as its
+    only tool, `--permission-mode dontAsk` and no MCP server, and writes its
+    final answer to `out/verdict.txt`. The judge gets a new empty workspace and
+    a context directory with only `body.md` (the checked copy),
+    `paths.txt` and one `base-<k>.txt` per path (the path on the base
+    branch through `gh api`, or `ABSENT ON <branch>`): nothing from the
+    caller's prompt, environment or session. In each file the `<` of a
+    context-file tag is written `&lt;` (on the host and again in the
+    entrypoint's renderer), so the body cannot close or forge its wrapper
+    in the prompt. Only the regular file
+    `out/verdict.txt` (read with no-follow) whose whole content is
+    `JUDGE_APPROVE` (an optional trailing newline) from a session that
+    exited 0 is an approve; any other text, `JUDGE_REJECT:<reason>`, no
+    file, a link, a non-zero exit, a timeout or a launch failure is a
+    reject. On approve it reads the live body again and runs `write` with
+    the hash of the body the judge saw: a body that changed while the
+    judge ran ends in `hash_mismatch` and no record. Every judged run
+    appends one JSON line (`issue`, `repo`, `paths`, `sha256`, `verdict`,
+    `reason`, `at`) to `~/.local/state/cfgms/protected-judge.log` (mode
+    600, the home from the password database, not inside
+    `protected-approvals/`). The log and the verdicts have no seam of their
+    own: they sit beside the approval directory, so only the approval-record
+    seam moves them, and it moves the records with them.
   - `pipeline-helper.sh approve-protected <n> <sha256>` reads the live body
     of `cfg-is/cfgms#<n>` with `gh`, checks it with the rules of
     `strict-protected-paths.py body-list` (no NUL or other control
     character, one section, every line one exact path in backticks: no
     glob, no directory, printable ASCII only), refuses unless `<sha256>` is
-    the full section hash (exactly 64 lowercase hex characters, compared
+    the full body hash (exactly 64 lowercase hex characters, compared
     with `hmac.compare_digest`; a 12-character prefix was forced to collide
     in 23 seconds, so no prefix is taken), prints
     `APPROVED:#<n>:<path>` per path and writes the record. It writes nothing
-    when a check fails. The hash binds the approval to the section the
-    person saw in `protected-status`: a section changed after that is
-    refused.
+    when a check fails. The hash binds the approval to the body the
+    person saw in `protected-status`: a body changed after that is
+    refused. It is a person's manual override: **the product repository
+    must not add a settings allow rule for it**, so a person answers the
+    permission prompt each time.
   - `pipeline-helper.sh protected-status <n>` only reads:
     `PROTECTED_STATUS:#<n>:approved`, `not_approved`, `changed`,
     `no_section` or `invalid (<why>)`; with a section also
@@ -681,16 +1224,16 @@ one kind of writer of an approval:
     escaped (`protected_approval.safe`), so a body cannot send control
     sequences to the terminal of the person who checks it.
 - Caveat: a local allow rule such as `Bash(pipeline-helper.sh:*)` or
-  `Bash(python3:*)` in a host settings file defeats this control (records
+  `Bash(python3:*)` in a host settings file defeats the manual override (records
   then only guard against mistakes). Reeve and live containers can write
   such a rule through their read-write `~/.claude` mount (see the mounts
   above), so until cut-over part 3 the records guard only against
   mistakes.
 - Run the writers on the host that runs the owner start. A record written
-  inside a container stays in the container (the helper prints a note when
-  it runs in one).
+  inside a container stays in the container (`approve-protected` prints a
+  note when it runs in one; `protected-judge` refuses to run in one).
 - **An issue that already has a `## Protected Paths` section needs one
-  `protected-status` check and one `approve-protected` run before its owner
+  `protected-judge` run (or one `approve-protected` run) before its owner
   starts**; so does an issue whose
   section was changed after its approval.
 - Test seam: `CFGMS_TEST_PROTECTED_APPROVAL_DIR` names another directory,
@@ -945,13 +1488,41 @@ owner that wants to leak.
   The names (`epic-<N>` lease and branch, `epics_*` lists, `--epic`) are not
   changed.
 - **Capacity**: one owner container counts as one agent. Each running
-  validator counts as in a story run. One validator runs at a time in an epic
-  run; a second slice waits, and a validator waits when the host is full.
-  Founder decision: as many owners run at one time as the host has resources
-  for. The host resource gate of `po-act.sh dispatch --epic` decides
-  (`DISPATCH_DEFERRED:epic-<N>:resources`), not a count. There is no
-  default owner count: `CFGMS_OWNER_MAX_RUNS` is only a brake that a person
-  sets (preflight row, section 9). An owner needs 1 launch slot plus the
+  validator counts as in a story run. An epic run runs up to
+  `CFGMS_FSM_VALIDATORS_PER_RUN` validators at a time (default 2; 1 is one
+  at a time), each in its own container (`cfg-validate-<target>-v<seq>`) and
+  temp folder (`cache/tmp-v/<seq>`). Each start asks the host gate; a
+  run's second validator also waits while another live epic run waits for
+  its first. A validator whose result no longer counts (its slice moved, or
+  the slice it builds on got a new round or was rejected) is killed, and its
+  result is recorded as discarded.
+  Owners run at one time as the host's measured use allows, up to a hard
+  launch limit. The host resource gate of `po-act.sh dispatch --epic`
+  decides (`DISPATCH_DEFERRED:epic-<N>:resources`). It admits from measured
+  use at launch time (Issue #149): the 5-minute load plus 1.5 for each
+  agent started in the last `CFGMS_AGENT_FRESH_SECONDS` (300) is under
+  `CFGMS_AGENT_CPU_CEIL` (0.65) of the cores, and `MemAvailable` less
+  `CFGMS_AGENT_MEM_BURST_MB` (1024) for each agent started in the last
+  `CFGMS_AGENT_MEM_WARMUP_SECONDS` (300) is above 25% of `MemTotal`
+  (`CFGMS_AGENT_MEM_CEIL` 0.75). A host can have its own CPU ceiling: the
+  file `~/.config/cfgms/cpu-load-ceiling` holds the 5-minute load under
+  which a start is admitted. It is read at each check, so a change reaches
+  live runs; a set `CFGMS_AGENT_CPU_CEIL` goes before it for the launch only.
+  `CFGMS_AGENT_CAPACITY_GATE=off` counts for the launch only: the validators
+  of the run ask the gate as usual. When validators wait, the one that waits
+  longest starts first, over all runs and PR validators
+  (`fsm/validator_queue.py`): a waiter holds a slot for 2 minutes after its last
+  ask and keeps its age for a day, and a run that has a validator running comes after every
+  waiter that has none. The launch limit
+  `CFGMS_AGENT_LAUNCH_LIMIT` (default 12; 0 means none) is a count, because
+  it bounds model usage, which does not grow with the host. It counts every
+  agent container (reviewers and validators too) and in-flight run, and
+  holds every launch-kind start (owner, story, fix, resolve-conflict,
+  resume), never a review or a validator
+  (`DISPATCH_DEFERRED:epic-<N>:resources (launch_limit: running=<n>
+  limit=<n>)`). `CFGMS_OWNER_MAX_RUNS` is a different brake: a person sets
+  it, only the preflight reads it, and it counts the epics that owners hold
+  (preflight row, section 9). An owner needs 1 launch slot plus the
   shared review reserve (founder decision 2026-12-06). The owner launch
   asks the `launch` kind of the gate. Once one agent runs, that kind keeps
   the review reserve free (`agent-dispatch.sh` `_capacity_compute`:
@@ -965,14 +1536,19 @@ owner that wants to leak.
   says `DISPATCH_DEFERRED:epic-<N>:resources (raw_free_slots=<n> need=<n>
   (owner 1 + review reserve <n>))`, exit 0. The gate of story, fix and
   review launches is not changed. The preflight uses the same rule: it
-  gives `start` to at most `raw_free_slots - review_reserve` epics.
+  gives `start` to at most `owner_free_slots` epics (`min(launch_slots,
+  raw_free_slots - review_reserve)` from the gate; a snapshot without it:
+  `raw_free_slots - review_reserve`). The reserve comes off the shared
+  slots, which come from measured use, so it holds an owner start only
+  near a ceiling.
   **The smallest host for one owner**, from the gate's numbers with the
-  defaults (4 GiB and 8 GiB of disk for each agent, a CPU load of 1.5 for
-  each agent, ceilings of 90%, at most 2 agents for each CPU, a review
-  reserve of 1) on an idle host: 2 raw slots, so at least 4 CPUs (0.9 x 4 /
-  1.5 = 2.4), at least 8.9 GiB of memory (2 x 4 GiB under the 90% ceiling;
-  more when other programs use memory) and 16 GiB of disk free under the
-  90% ceiling.
+  defaults (a CPU load of 1.5 for each fresh agent under 65% of the cores,
+  a 1 GiB burst for each fresh agent above 25% `MemAvailable`, 8 GiB of
+  disk for each agent under 90%, at most 2 agents for each CPU, a review
+  reserve of 1) on an idle host: 2 raw slots. Memory and CPU admit while
+  measured use is under the ceiling, so: at least 3 CPUs (0.65 x 3 = 1.95,
+  2 starts begin under it), 75% of `MemTotal` more than 1 GiB above the
+  memory in use, and 16 GiB of disk free under the 90% ceiling.
   **Limits:** owners can fill every slot except the reserve, and once an
   agent runs the reserve stays free for a validator or an acceptance
   reviewer. A validator can therefore start while every other slot holds
@@ -996,7 +1572,7 @@ owner that wants to leak.
   clone only if the slice, its round, its base, develop or its tree
   changed; one whose recheck finds the host full removes its clone and
   tries again after the capacity retry. `review-pr` closes the lock
-  descriptor for every docker/podman call it makes while it holds the
+  descriptor for every podman call it makes while it holds the
   lock (`_capacity_lock_closed`), so a long-lived docker, podman or
   conmon child cannot keep the lock if `review-pr` is killed. `review-pr` waits up to `CFGMS_CAPACITY_LOCK_WAIT_SECS`
   (default 30), then says `REVIEW_REFUSED:<pr>:resources (capacity lock
@@ -1030,18 +1606,22 @@ owner that wants to leak.
     leaves out reclaimable page cache). A warming agent is an agent container
     (label `cfg-agent=true`) whose `.State.StartedAt` (`docker inspect` /
     `podman inspect` through `CFGMS_CONTAINER_RUNTIME`) is less than
-    `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 600) ago, a container that is
+    `CFGMS_AGENT_MEM_WARMUP_SECONDS` (default 300; Issue #149) ago, a container that is
     `restarting`, a container whose start time is in the future (clock
     skew), and each in-flight FSM run between containers that keeps a slot
     reserved (`runindex.py reserved`). A run that has not moved inside the
-    same window (only `lease` and `note` records since) is idle and keeps
+    same setting's window (only `lease` and `note` records since; the run
+    index keeps its own default of 600 s, because a run between containers
+    can take longer than 300 s) is idle and keeps
     no reservation, unless a slice of it waits in `VALIDATE` for its
     validator to start (`validate_waiting`): an epic run resumed after a host restart waits for a
     pull request signal before its owner container starts again, and that
     start does not ask the gate, so it is counted only once its container
     runs (the same known limit as `review-pr` below). A paused container counts by its
-    start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default
-    `CFGMS_AGENT_MEM_MB`, 4096). One memory slot is one burst. An FSM start
+    start time. The burst is `CFGMS_AGENT_MEM_BURST_MB` (default 1024, never
+    above `CFGMS_AGENT_MEM_MB`; Issue #149: 7-8 owners used about 6.5 GB
+    together). One memory slot is one burst, and a start is admitted while
+    used is under the budget. An FSM start
     that the gate gives is an in-flight run (or its container) at the next
     decision, so FSM starts in one cycle each take a burst. Known limit
     (also before this gate): `review-pr` asks the gate, then clones and
@@ -1050,9 +1630,10 @@ owner that wants to leak.
   - `reserve`: the strict rule from before: used = max(live use, agents ×
     `CFGMS_AGENT_MEM_MB`), one slot = `CFGMS_AGENT_MEM_MB`.
 
-  The budget stays `CFGMS_AGENT_MEM_CEIL` (default 0.90) × `MemTotal`. The
-  preflight plans `max(0, raw_free_slots - review_reserve)` owner
-  starts from these slots (one launch slot for each owner): it takes off the
+  The budget is `CFGMS_AGENT_MEM_CEIL` (default 0.75, so `MemAvailable`
+  stays above 25% of `MemTotal`; Issue #149) × `MemTotal`. The
+  preflight plans `owner_free_slots` (at most `raw_free_slots -
+  review_reserve`) owner starts from these slots (one launch slot for each owner): it takes off the
   review reserve also on an idle host, where the gate itself does not apply
   it, because the owner's validators and reviewers use the reserve while the
   owner runs.
@@ -1122,7 +1703,52 @@ owner that wants to leak.
   (another error in PREPARE, for example a disk error);
   `FAILED(owner_error)` (an error in the supervisor's loop, a credential
   found where none may be); `FAILED(owner_container)` (the container or a
-  turn cannot be started); `FAILED(lease_lost)`. A refused or deferred run
+  turn cannot be started); `FAILED(lease_lost)`; `FAILED(stopped_by_orc)`:
+  orc ended a live run with `po-act.sh stop-run <RUN_ID> (--reason TEXT |
+  --reason-file PATH)` (`fsm/stop_request.py`; founder decision
+  2026-12-16). `po-act.sh` takes only a live epic run whose lease this host
+  holds, and a reason by the rule of a retry diagnosis (made one line, then
+  20 to 2000 characters, 3 words); it writes `<run dir>/stop-request.json`,
+  outside the owner's mounts, and waits up to `CFGMS_STOP_WAIT_SECS` (120)
+  for the end: `FSM_STOPPED:<run>` when the run ended
+  `FAILED(stopped_by_orc)`, `FSM_STOP_ENDED_OTHERWISE:<run>:<state>:<reason>`
+  when it was already ending another way (for example REPORT), or
+  `FSM_STOP_PENDING:<run>`.
+  A run started before stop-run existed cannot read the file: its
+  supervisor runs the run's tooling snapshot, and a resume runs the same
+  snapshot. Such a run is known exactly: its snapshot has `supervisor.py`
+  and no `stop_request.py` (snapshot files never change). For it,
+  `stop_request.py` finds the supervisor (the lock's PID, which must be this
+  user's `supervisor.py` and hold the lock in `/proc/locks`; else refused
+  `old_<why>`, and nothing is signalled), writes the file (it records the
+  reason) and sends that one process SIGTERM through a pidfd
+  (`FSM_STOP_SIGNALLED:<run>:<pid>`). The supervisor records the
+  interruption and exits, as after a crash. `po-act.sh` waits for that,
+  runs `supervisor.py abandon --reason stopped_by_orc` (the owner and
+  validator containers of the run are removed, the lease released, the run
+  ends ABANDONED, which opens no `--retry` window) and sets the item
+  `Blocked`: `FSM_STOPPED:<run>:abandoned`. Not ended:
+  `FSM_STOP_SIGNALLED_NOT_ENDED:<run>:still_live` (the signal landed in a
+  step that catches every exception; stop-run again) or `:abandon_failed`
+  (the item is set Blocked; stop-run again takes the crashed run, which has
+  a request file, and repeats the abandon). A signal can land anywhere in
+  the old loop: a push or a pull request creation that it cuts can leave a
+  branch or a pull request that the run did not record.
+  The supervisor stays the only writer of the run: its owner loop
+  (`stop_requested`) reads the file on each pass, records the reason once
+  (a note with `stopped_by_orc` and an `error` text, which `po-act.sh
+  run-failure` shows) and ends the run through the normal FAILED end, also
+  while a turn runs: the owner container stops, the lease is released and
+  the item is set `Blocked`. So the epic's retry history is open, and the
+  next start needs `--retry` or a person's start. The loop pass in which the
+  request arrives still does its slice work before the check, and a slice
+  pull request that is open stays open (it can still merge; close it if it
+  must not). The file stays: a run that crashes before its FAILED transition
+  reads it again when resumed, and stops; a crash after the transition and
+  before the `Blocked` write leaves the item `In Progress`, as for every
+  FAILED end. A crashed
+  run is not taken (`dispatch resume`, or `supervisor.py abandon`, which
+  ends it ABANDONED and writes no board status). A refused or deferred run
   records whether it was a deferral (a `refused_deferred` note; the run
   index row has it), for the preflight's `owner_attention`.
 - **Board**: the run sets the epic's project item to `In Progress` as its
@@ -1141,7 +1767,10 @@ owner that wants to leak.
   run again with the same events; the turn lock makes it wait for the old
   process. A slice that was in SNAPSHOT goes to REJECTED (`interrupted`) and
   the owner submits it again. Submit requests found at the restart are
-  answered "submit again".
+  answered "submit again". Validator containers of the run (by the `run_id`
+  label) are removed with their clones and temp folders, and a slice in
+  VALIDATE is validated again. A signal (stop, interrupt) kills the run's
+  validators.
 - **Container lost** (host reboot): the supervisor starts a new container
   with the mounts decided again by the same rules (the trust file is a new
   one) and continues the same session with `--resume`. One event tells the
@@ -1152,6 +1781,50 @@ owner that wants to leak.
 - **Session lost** (no transcript): the turn script starts a new session
   with the first-turn prompt and the same events. `state.md` in memory is
   the safety net for exactly this.
+- **Work in progress** **[F]** (canon `2026-12-20-pipeline-speed-plan`,
+  item 3): a new run starts from a fresh clone of the base branch, so before
+  this, what an earlier run had not submitted as a slice was lost (cfgms
+  epic 6892: the owner's local commits were gone in the retry run). At the
+  end of each owner turn, and once more when the run ends FAILED, the
+  supervisor snapshots the workspace as a submit does (the owner's `.git` is
+  never read: committed and uncommitted changes alike) and pushes it as one
+  commit (`WIP: epic <N> owner work in progress`, `FSM-Run:` trailer, no
+  `#<N>`) to `feature/epic-<N>-wip`. It is not pushed, and a `wip_push`
+  note says why, when the snapshot has a violation other than a file left
+  out (a protected path, a credential-like name, a link that leaves the
+  repository, the changed-bytes cap, a workspace over the file or size
+  cap), when it changes anything under `.github/` (always, also when
+  `## Protected Paths` unlocks it: a workflow file on a pushed branch can
+  run on that push with the repository's secrets, and a WIP commit is not
+  validated), when the secret scan finds a credential, or when a file is a
+  copy of one in canon or memory. The snapshot is measured against the
+  base tip the run knows now, else the one the workspace was made from.
+- **Which branch:** the shared `feature/epic-<N>-wip`, unless its head is
+  an earlier run's commit with a change (an add, an edit or a delete
+  against its merge base with this run's base, so a base that moved since
+  is not counted) that this run's snapshot does not carry: the snapshot
+  has the merge-base version or the current base version of that path
+  (for an add or an edit, also no file). No merge base: the head is kept.
+  Pushing over it would hide that change from the next run, so the run
+  then pushes to
+  `feature/epic-<N>-wip-<run id>` instead, for the rest of the run (the
+  first commit there has the kept head as its parent), and the `wip_push`
+  note names the kept branch and files. A file the owner removes in a later
+  turn of the same run does not do this: the head is the run's own. The
+  parent is the target branch's head on GitHub (fetched), so each push is a
+  fast-forward; it is a plain push, never forced, and a rejected push is a
+  `wip_push` note (`push_failed`), never an error of the run. No change
+  from the base, or the same tree as the head, pushes nothing. A run whose
+  lease is lost pushes nothing.
+- **The next run** is told at PREPARE: one owner event in the first turn
+  names every WIP branch of the epic and its commit, and says to fetch
+  them. No pull request is opened for them. The branches stay after every
+  run, REPORT included: an INCOMPLETE epic audit leads to a follow-up run
+  that needs them. Deleting them belongs to the epic's close (`po-act.sh
+  audit-close <N> --verdict COMPLETE`); not built **[P]**. The snapshot and the
+  push run on the supervisor's loop, as a submit's snapshot does: the loop
+  does nothing else meanwhile. Tested with the fake owner
+  (`test-fsm-epic-wip.py`); not run on GitHub yet.
 
 ## 9. What other parts must learn (contracts, §12)
 
@@ -1159,7 +1832,7 @@ owner that wants to leak.
 |---|---|---|
 | run index | an `epic-<N>` run: its owner container, the OWNER state, the 336-hour retention | built |
 | preflight | the epic's project item is in flight while the run is | built (general run view) |
-| preflight | an epic that an owner holds is in `epics_owner_run`, not in `epics_undecomposed`. Held means: an epic-mode run in this host's run index that is not ended, or that ended after its gates passed, until the run dir is collected (24 hours after REPORT, 336 hours otherwise); or an unexpired `epic-<N>` lease (seen from every host, released when the run ends). A run refused at a gate holds nothing. Each entry has `run_id`, `run_status`, `run_state` and `run_ended_at` (all null when only a lease holds the epic). `epics_audit_due` lists `{number, run_id, run_ended_at}` for each open epic with no sub-issues whose last run on this host (of those that passed the gates) ended in REPORT, while the run dir is kept and no unexpired `epic-<N>` lease holds the epic, and the epic audit has not audited that run. The audit posts the marker `<!-- cfgms-owner-epic-audit run=<run_id> verdict=COMPLETE|INCOMPLETE -->` on the epic (the `/orc` epic audit in `cfgms`, through `po-act.sh audit-close`, which posts it last: after the item status, and after the epic close (COMPLETE) or the block comment (INCOMPLETE). The status write comes before the close because this list holds open epics only). The preflight reads the last 100 comments of each listed epic, in one GraphQL call for up to 20 epics (no call when no epic is listed), and drops the epic when a marker names the entry's `run_id`. Only a comment whose author association is OWNER, MEMBER or COLLABORATOR counts; in such a comment, a marker anywhere in the body counts, also inside a code block or a quote. `run=<id>` matches the whole run id: a marker for a longer id that starts with the same text is for another run, and a marker for an older run does not count. When the comments of an epic cannot be read, the epic stays in the list (fail closed) and a `degraded_reasons` line names it. An audited epic whose item is `Ready` again gets `start` in `owner_start_recommendations` with the usual holds. It is the signal for the epic audit | built in the tooling. The `/orc` cycle in `cfgms` reads `epics_audit_due` for the epic audit and never decomposes an epic. The PO flow that chose epics by "no sub-issues" is removed from `cfgms` |
+| preflight | an epic that an owner holds is in `epics_owner_run`, not in `epics_undecomposed`. Held means: an epic-mode run in this host's run index that is not ended, or that ended after its gates passed, until the run dir is collected (24 hours after REPORT, 336 hours otherwise); or an unexpired `epic-<N>` lease (seen from every host, released when the run ends). A run refused at a gate holds nothing. Each entry has `run_id`, `run_status`, `run_state` and `run_ended_at` (all null when only a lease holds the epic). `epics_audit_due` lists `{number, run_id, run_ended_at}` for each open epic with no sub-issues whose last run on this host (of those that passed the gates) ended in REPORT, while the run dir is kept and no unexpired `epic-<N>` lease holds the epic, and the epic audit has not audited that run. The audit posts the marker `<!-- cfgms-owner-epic-audit run=<run_id> verdict=COMPLETE|INCOMPLETE -->` on the epic (the `/orc` epic audit in `cfgms`, through `po-act.sh audit-close`, which posts it last: after the item status, and after the epic close (COMPLETE) or the block comment (INCOMPLETE). The status write comes before the close because this list holds open epics only). The preflight reads the last 100 comments of each listed epic, in one GraphQL call for up to 20 epics (no call when no epic is listed), and drops the epic when a marker names the entry's `run_id`. Only a comment whose author association is OWNER, MEMBER or COLLABORATOR counts; in such a comment, a marker anywhere in the body counts, also inside a code block or a quote. `run=<id>` matches the whole run id: a marker for a longer id that starts with the same text is for another run, and a marker for an older run does not count. When the comments of an epic cannot be read, the epic stays in the list (fail closed) and a `degraded_reasons` line names it. An audited epic whose item is `Ready` again gets `start` in `owner_start_recommendations` with the usual holds. It is the signal for the epic audit. The audit reads `po-act.sh audit-context <N>` first (`scripts/epic_audit.py context`): the run's `owner-done.md` and the judge verdict files (claims the owner can write: context, never authority), and the newest marker posted by audit-close's identity (`gh api user`, a trusted association; a repeated key is no marker) with its gap lines, and the open held questions and the findings to repair (below). The last output line is `AUDIT_CONTEXT:<N>:<file>:...:mode=<m>:why=<reason>:held=<n|unknown>:repair=<n|unknown>`; when a count is unknown, an `AUDIT_CONTEXT_NOTE:<N>:held_unknown:<why>` or `:repair_unknown:<why>` line comes before it. The mode is `light` (one checker, no skeptics) for a fix issue (labels `bug` and `story`, no sub-issues) whose one owner run merged exactly one slice; else the rule that follows. Findings to repair follow the founder's rule in cfgms-canon `decisions/2026-12-23-only-findings-that-can-hurt-stop-a-merge.md`: a review finding stops a merge when it can hurt a user, data or security, or makes a test give a false result, or when that is not clear; the reviewer says so for each finding. A review whose findings all cannot hurt says PASS and lists every one under `### Findings to repair` as `- R<n>: <file>: <text>` lines; the pull request merges and the owner repairs them in its next slice, and the epic does not close before that. `scripts/repair_findings.py` reads them from the merged slice PRs of the epic (head branch `feature/epic-<N>-slice-<k>`: the PR numbers in the owners' `epic-result.json`, joined with a GitHub search, each checked against the PR itself), from every PASS verdict comment of an account with write access (the rule of `landing.py`), in time order, the same file and text once, so a later review removes nothing, and no id changes when an earlier comment is edited; the format is strict (a heading of level 2 to 4, items `- R<n>: <file>[:<line>[:<rule>]]: <text>` or `- R<n>: -: <text>`, the list ends at the first line that is no item, `- none` is an empty list). A review that says what it found (a `Can hurt: yes|no` line) and has no readable list, a heading that does not parse, or a review that cannot be read, is `unknown`, never none: no fix run (an unreadable list is no gap of the epic) and no COMPLETE. Orc ends an `unknown` by posting the corrected list as a PASS comment of the account audit-close posts as (it needs write access); a later readable list clears the unreadable review. A PASS comment of an account that exists but has no write access (GitHub answers 200 with `read` or `none`: a stranger on a public repo, and also a removed collaborator) is ignored, always; only a PASS of an account that is gone (404: renamed or removed), of `ghost` (GitHub's name for a deleted account) or with no user, with a list or a `Can hurt:` line, is `unknown` (`untrusted_review:<PR>:<login>`, `-` for no user), and orc ends it the same way. The `Can hurt:` mentions (anywhere in a line outside fenced code) are counted: more mentions than items, `- none` with any mention, or an item-like line (`-`, optional space, `R<n>`) outside the list is `unparsable`, so no item is dropped in silence. From `RULE_SINCE` (`2026-12-28T00:00:00Z`, one constant in `repair_findings.py`, compared with the comment's `created_at`; a `created_at` that cannot be read counts as late) every trusted PASS ends with the section (the single line `- none` when there is nothing to repair), and one with no valid section is `unknown` whatever else it says; before that time a PASS with no section and no `Can hurt:` line reads as no list. `ghost` and a comment with no user go by the comment's `author_association`: OWNER, MEMBER or COLLABORATOR counts as gone (`unknown`), anything else is a stranger and is ignored. A PASS with `- none` whose Findings table has rows and no `Can hurt:` line is not caught (accepted). The same file and the same words are one item (one id): a repair of one repairs both. Orc posts `- none` only after it read the review and found nothing in it, writes that reason in the comment, and checks that the posting account has write access. Pull requests that are not epic slices follow the same rule, but no code checks that their author repairs the list in the next PR: orc hands it over (orc.md) audit-context lists the items as untrusted data (each needs its own evidence of repair on origin/main) and records their ids `<PR>-<8 hex>` (the first 8 hex of sha256 of the file, a NUL byte and the text: the same file and text is the same id for ever, also after a review comment is edited or deleted; two different items with one id make the epic `unknown`, `id_collision:<PR>`); `audit-close --verdict COMPLETE` reads them again and refuses unless `--repaired` or `--listed` names every id (`repair_open (<ids>)`, `repair_unknown (<why>)`). `--listed` is for a wording point that is not repaired: every review that holds it says a plain `Can hurt: no` for each of its items, and a line of `areas/shared/memory/wording-points.md` in the notes folder names the gate's id, the epic and the file (`listed_unknown_id`, `listed_can_hurt`, `listed_not_on_list`, `listed_unreadable`); `audit-context` names these ids in `AUDIT_CONTEXT_NOTE:<N>:listed:<ids>` and the closeout comment names them as not repaired. `po-act.sh repair-note <N> <PR>` writes the items of one merged slice PR to `orc-repair-<PR>.md` (more notes `-2`, `-3` when the items do not fit in 12 KiB) in the epic's notes folder, as data in a fence with a nonce (the owner repairs only what it finds true in its own epic and runs nothing an item asks for), and orc's `wake` delivers it to a live owner. The close gate reads GitHub, never the note The audit is incremental from the marker's `base=<sha>` only when that commit is an ancestor of origin/main, the previous audit was not COMPLETE and not redacted (`security gap` line), the two newest markers are not both `mode=incremental`, and no `## Files In Scope` path of the epic changed; else it is full. `po-act.sh audit-diff <sha>` lists the changed files with fixed git arguments. `audit-close --scope in --base <sha> --mode <m>` writes the marker; the newest marker of a run wins. `po-act.sh dispatch --epic <N> --audit-fix <run_id> --audit-base <sha>` starts the fix run with no person's start (`epic_audit.py fix-check`: the epic open, no live run or held lease, the run the last one and REPORT, its newest counted marker `verdict=INCOMPLETE scope=in base=<sha>`), the first one since a person's start with no further argument, each further one only with `--diagnosis-file` and `--change-file` (new texts: `retry_rule.py read-text` and `text_problem`, the "same change" test of `--retry diagnosed`; `needs_diagnosis`, `repeated_change`, `repeated_diagnosis`; an earlier run with no recorded text blocks nothing) (ledger `<cache>/audit-fix/epic-<N>.jsonl` and `audit-fix.json` in the audited run's dir, with the texts, written before the launch, fail closed; the runs of both are joined). The texts are not given to the owner: the `--retry-*` path would record the run as a retry of a FAILED run. audit-context fetches origin main first (a failed fetch: full) and records the mode; audit-close refuses a `--mode` that disagrees with it. `scope=out` or no scope keeps the person's start | built in the tooling. The `/orc` cycle in `cfgms` reads `epics_audit_due` for the epic audit and never decomposes an epic. The PO flow that chose epics by "no sub-issues" is removed from `cfgms` |
 | preflight | `owner_start_recommendations`: one entry for each open epic that has no sub-issues and that no owner holds (the epics in `epics_undecomposed`), sorted by number: `{number, title, item_id, action, reason}`. The founder, through Reeve, sets the epic's project item to `Ready` when an owner may build the epic. Each epic gets the first reason that applies. `hold` / `no_project_item`: the preflight found no item for the epic. It reads the statuses Draft, Ready, Fix, In Progress, Failed and Blocked, so an item at Reviewing or Done also gets this reason. `hold` / `not_ready`: the item is at another status (`status` names it). `hold` / `develop_broken`: the code-health gate blocks dispatch. `hold` / `degraded`: the number of epics that owners hold is not known. That is so when the lease list could not be read (`pipeline-helper.sh lease-list` now exits 1 when its API call fails; before, a failed call looked like "no lease"), when the run index could not be read, or when a run that is not ended has a `run.json` that cannot be read. `hold` / `owner_limit_invalid`: `CFGMS_OWNER_MAX_RUNS` is set to a value that is not a whole number of 0 or more; every start is held, so that a typo does not remove the brake, and one `degraded_reasons` line names the variable (its value cut to 40 printable characters). `hold` / `owner_limit`: `CFGMS_OWNER_MAX_RUNS` is a whole number, and the epics that owners hold now, plus the `start` entries before this one, are at or above it (0 starts no owner). Held now means an epic-mode run on this host that is live, hung, starting or crashed, or an unexpired `epic-<N>` lease; a run that ended holds no place. Not set or empty: no limit. `hold` / `resources`: a new owner needs 1 launch slot plus the shared review reserve (its validators and acceptance reviewers ask the `review` kind and use the reserve, section 8), so at most `raw_free_slots - review_reserve` epics get `start` (from `agent-dispatch.sh capacity --json`; the reserve is taken off also when the host is idle now, because the gate applies it once the owner runs; when the snapshot lacks those two numbers, `free_slots`). This is a planning hint: `po-act.sh dispatch --epic` asks the host gate again, for 1 slot plus the review reserve. When the snapshot has no `free_slots` number, no epic is held for it. Else `start` / `ready`, with `command`: `po-act.sh dispatch --epic <N> --item-id <ITEM_ID>`. The summary counts the `start` entries as `owner_start_epics`. A Ready epic item gets `hold` in `dispatch_recommendations` (the story path), with a reason that names this list. The candidates are the open epics with no sub-issues that no ACTIVE owner holds: the epics in `epics_undecomposed`, and the epics in `epics_owner_run` whose last run on this host ended (`epics_owner_run`, `epics_undecomposed` and `epics_audit_due` are as before for their other readers). A run sets the item to `In Progress` and, when it fails, to `Blocked` (board row), so those epics get `hold` / `not_ready`. A `Ready` item of an epic whose run ended means that a person asks for a new run: it gets `start`. When the `In Progress` write failed, the item is still `Ready` after the run ended, and the epic gets `start` again: the supervisor log says to set the item by hand. `owner_attention` is the list of epics that nobody is told about, `{number, run_id, run_status, run_state, why}`, open epics only: the last epic-mode run on this host is `hung`, is `abandoned`, or ended in a state other than REPORT or REFUSED (also a FAILED before the gates); or it ended REFUSED and was not a deferral (for example `base_branch_missing` or `item_mismatch`: the start list offers the epic again each cycle and the same gate refuses it); or the last 3 runs of the epic whose run dirs are still there all ended as deferrals with the same reason (a refused epic run is kept 336 hours, runindex `gc`). The run index row says whether a REFUSED run was a deferral (`refused_deferred`, from a note that the epic run writes); a run dir from before that note is not listed, because it is not known. A single deferral is not listed: it is tried again. Or the epic has no sub-issues, its item is `In Progress`, no active run and no lease holds it, and it is not in `epics_audit_due`. The summary counts it as `owner_attention_epics`. `dispatch_blocked` is in the cached output too (`po-act.sh state '.dispatch_blocked'`). An epic item is never in `stalled_dispatches` (an epic is known by its `epic` label or by the open-epic list), and `auto_close_merged_items` never sets an epic item `Done`; when the open epics are not known, it sets no item `Done` in that cycle | built in the tooling. The `/orc` cycle in `cfgms` reads this list and runs the `start` commands |
 | preflight | a plain issue at `Ready` (no `epic` label) with the `internal` label and a required environment of linux that this host has gets an owner when it has no parent issue (a story under an epic stays in the story flow), no sub-issues, no open pull request that links it as a story (a `feature/story-<N>` branch or a closing reference), no unfinished FSM run or live story lease on it, and no owner holds it (`plain_issue_owner_candidates`). Its entry in `owner_start_recommendations` has `kind: "issue"` (an epic: `kind: "epic"`) and goes through the same rules. The parent state comes with the issue batch that the preflight already makes (`parent` and `subIssuesSummary` in `gh_graphql_issues_batch`, so no GitHub call of its own: the call budget is 3); a number whose parent state is not in the answer gets `hold` / `parent_unknown` there and is held from the story dispatch too. Without `internal`: `hold` / `not_internal`, and the story dispatch keeps it as before; another environment (for example `needs-windows`): no entry, the story routing keeps it. Such an issue gets `hold` in `dispatch_recommendations` with a reason that names the owner path (`owner_path: true`); `owner_path_issues` lists the numbers. The owner run adds the `epic` label at its gates (section 8) | built in the tooling; tested with stand-ins (unit and `main()`), not run on GitHub yet |
 | preflight | dependencies of an owner start (section 8, **Dependencies**), for both kinds: `hold` / `dependency_cycle`, `dependency_open` or `dependency_unknown`, with `blocked_by` (issue numbers), `dependency_detail`, and `blocked_by_drafts` / `cycle` when they apply. **Order of the hold reasons:** `parent_unknown`, `not_internal` and the draft holds (from the candidate), `no_project_item`, `not_ready` or `escalated` (an item at `Blocked` whose FAILED run orc escalated to a person; an item whose FAILED run waits for orc's diagnosis passes on, the row on the retry after a FAILED run), then `other_host_newer` and `waiting_for_fix` (only such an item), then the dependency reasons (`dependency_cycle`, else `dependency_open`, else `dependency_unknown`), then `develop_broken` or `develop_broken_fix_unclear` (the one `[broken-develop]` fix issue passes on, the row on the start while `develop` is broken), `degraded`, `owner_limit_invalid`, `owner_limit`, `resources`. The reasons that stay until a person changes the issue or its item come first; the dependency reasons come before the reasons of the whole host, so the summary names the real cause of the wait, and a held entry takes no start slot. The states are the ones the story dispatch reads in the same cycle (no new GitHub call; the bodies of the open epics at `Blocked` ride in the same issue batch, and their dependency states in the same dependency batch, so a Blocked item that waits for a diagnosis adds no call to the budget of 3, Issue #1581); a Ready candidate that has no parsed Ready item gets `dependency_unknown`. A file-conflict dependency is no hold, open or of unknown state: the entry has `file_overlap_with` (section 8; founder rule, live test since 2026-11-29) | built in the tooling; tested with stand-ins (unit and `main()`), not run on GitHub yet |
@@ -1196,8 +1869,8 @@ story flow as before. The rule is `owner_draft_hold` in
 
 | Body | Result |
 |---|---|
-| no `<!-- owner-flow -->` | not listed; the story flow keeps it. This is also true for a draft with `<!-- private-security-draft -->` and no owner-flow marker: it goes to the story flow as today, and a story dispatch materializes it (ADR-015). This change does not alter that path |
-| `<!-- owner-flow -->` and `<!-- private-security-draft -->` | `hold` / `private_security_draft`, and held from the story dispatch too, whatever environment it needs (so no story dispatch on another host publishes it). A security-review draft must stay private: nothing in the owner flow publishes it. The founder releases it (techlead) or it is built in an interactive session |
+| `<!-- private-security-draft -->`, with or without `<!-- owner-flow -->` (checked first) | `hold` / `private_security_draft`, and held from the story dispatch too, whatever environment it needs and also when a story lease is live (so no story dispatch on another host converts it). A private security draft must stay private: nothing publishes it, not the owner flow and not a story dispatch. `project-queue.sh materialize` refuses a marked body as well (README, "private-security-draft"), so a direct `po-act.sh dispatch <ITEM_ID>` (or a `materialize-issue`) of such an item fails with the refusal, gives its lease back and converts nothing. `pipeline-helper.sh file-private-fix` files such a draft (status Draft). The founder releases it (techlead, `--release-private`: a new body without the marker) |
+| no `<!-- owner-flow -->`, no `<!-- private-security-draft -->` | not listed; the story flow keeps it, and a story dispatch materializes it (ADR-015) |
 | `<!-- owner-flow -->` and a parent-epic reference (`Parent epic: #N`, read as widely as `po-act.sh` reads it) | `hold` / `draft_has_parent_epic`, held from the story dispatch too, whatever environment it needs: a story under an epic is no owner's own issue. A person removes one of the two |
 | `<!-- owner-flow -->` and a required environment that is not linux | not listed; the story routing keeps it (as for a plain issue) |
 | `<!-- owner-flow -->`, a live `story-<item>` lease or an unfinished FSM run on the item | not listed; the story flow works on it |
@@ -1227,10 +1900,12 @@ hold reason, not the body, goes into its output.
    shared review reserve), the image
    gate, and no unfinished FSM run on the item. A refusal or deferral here
    converts nothing.
-2. The lease `draft-<ITEM_ID>`, so that two hosts do not both convert.
-   Then a live `story-<ITEM_ID>` lease (a story dispatch has the item)
-   refuses `story_work_in_flight`; a lease state that cannot be read
-   refuses `story_lease_unknown`.
+2. The old lease names of the item (`draft-<ITEM_ID>`, `story-<ITEM_ID>`,
+   see "Leases and numbers") are read first. Then the lease
+   `draft-x<hash>`, so that two hosts do not both convert. Then a live
+   `story-x<hash>` lease (a story dispatch has the item) refuses
+   `story_work_in_flight`; a lease state that cannot be read refuses
+   `story_lease_unknown`.
 3. The item is read again (`project-queue.sh get-item`), and
    `owner_draft_start_check` decides. The same rules apply to a draft and
    to an item that already has issue `N`: an item that is not at `Ready`,
@@ -1292,6 +1967,414 @@ no issue. So no second issue is made:
   `not_internal` and the run refuses `not_internal`. A person adds the
   labels.
 
+## 9a. A private run (plain publish)
+
+A private item is a project draft with no issue. Line 1 of its body is
+`<!-- private-security-draft -->`. Its work goes to `develop` through
+ordinary public pull requests, and no public text may show the item.
+
+**Keys (`fsm/workkey.py`).** A private item has a public token `T`: eight
+characters from `a-z2-7`. Its internal number is
+`N = 900000000 + (base32 value of T) mod 99999999`, so `N` is never a real
+issue number and fits every place that holds an epic number. The run is
+`supervisor.py run epic <N> --private-token <T>`. The command line refuses
+a token that does not give `N`, a number in that range with no token, and
+the token in any other mode. `run.json` holds `private: true` and
+`public_token`. `epic.py` checks the pair again at PREPARE and at each
+start of its loop (a resumed run). A pair that does not agree refuses or
+fails the run (`private_key_mismatch`) before anything goes to GitHub.
+
+**The board is the registry of T.** The project has a text field
+`WorkKey`. A person adds it once (`gh project field-create <project number>
+--owner cfg-is --name WorkKey --data-type TEXT`); no script creates it.
+`project-queue.sh get-work-key`, `set-work-key` and `list-work-keys` read
+and write it; with no such field they exit 4 and write nothing. At PREPARE
+a private run refuses when the item's `WorkKey` is not its token
+(`private_work_key_mismatch`).
+
+**The start: `po-act.sh dispatch --private <ITEM_ID>`.** Nothing it prints
+holds the item's title or body. In this order:
+
+1. The reviewer side must review keyed slice pull requests: the start
+   refuses (`private_review_not_ready`) until `agent-dispatch.sh` has the
+   line `# cfgms-capability: keyed-slice-review`. The change that teaches
+   the reviewer adds it. The preflight reads the same line.
+2. The host gates of an owner start (canon and memory, capacity, image, an
+   unfinished run of the item).
+3. The item (`private_start.py check`): a project draft with no issue, the
+   marker, Ready, and no `## Protected Paths`. A fingerprint of status,
+   title and body is kept for step 6.
+4. The key. A `WorkKey` that is no token refuses (`work_key_invalid`). This
+   host's earlier runs of the item (`run.json`) must have used the same
+   token: a cleared field refuses (`work_key_cleared`), another token
+   refuses (`work_key_changed`); a person puts the old value back. An empty
+   field with no earlier run gets a new token: under the lease
+   `wkey-x<hash>` (one host at a time), the field is read again, a token
+   whose `N` no other item's key has is made (`private_start.py pick`),
+   written, and the mutex is released.
+5. `list-work-keys` again (`private_start.py verify`): the item must hold
+   T (`work_key_changed` when another writer changed it), and no other item
+   may have the same `N` (`work_key_collision`).
+6. The lease `w-<T>`. Under it the field and the item are read again: a
+   change refuses (`work_key_changed`, `item_changed`) and gives the lease
+   back.
+7. `supervisor.py run epic <N> --private-token <T> --item-id <ITEM_ID>`
+   with the lease handed to the run.
+
+Two starts at once: the mutex and then `w-<T>` let one through; the other
+is skipped. A crash after the mutex: the mutex expires (15 minutes). A
+crash after the field is written: the next start uses the written token. A
+crash after `w-<T>`: the lease expires, or the unfinished-run gate sees the
+run.
+
+**Leases and numbers.** A lease is a ref in the public repository.
+`pipeline-helper.sh lease-acquire` refuses a key with an item ID or with a
+standalone 9-digit number of the private range (`ACQUIRE_REFUSED`, exit 3);
+release, renew and status still take an old key. A `branch-<name>` key (a
+branch run) is not checked for the number. Only `po-act.sh dispatch
+--branch` makes it, and only for a branch it accepted: a branch that is on
+the remote already (public), or a new name with no number of the private
+range (`private_number_new_branch`); a failed remote read refuses
+(`remote_branch_unreadable`), all before the lease. It refuses every branch
+in the `feature/slice-` space (`keyed_slice_branch`), the slice branches of
+a private run; `dispatch-fix` and `resolve-conflict` refuse a pull request
+from such a branch the same way. So a branch run is never a private run.
+The leases of a start by
+item are `story-x<hash>` and `draft-x<hash>` (`workkey.py item-lease`: 16
+base32 characters of the SHA-256 of the item ID).
+
+Old names (`story-<ITEM_ID>`, `draft-<ITEM_ID>`) are still made by a host
+whose tooling copy is older, and are held by runs that started before the
+change. The rules:
+
+- Every start (and `claim`) that takes a hashed key first reads the status
+  of the old name. A read makes no ref. Held and not expired, by any host:
+  the start skips (`lease_held (old-form ... lease)`). Unreadable: the
+  start refuses (`lease_unreadable`, exit 3).
+- `dispatch resume` of a run whose `lease_key` has the old form: while this
+  host holds the old name, the run keeps it (renewed, and released at the
+  end). When it is free or expired, the resume takes the hashed name and
+  writes it to the run's `run.json` (`FSM_RESUME_NOTE:<run>:lease_key_hashed`;
+  the file time stays, so the run is not seen as new). Held by another host
+  or unreadable: refused.
+- Renew and release of an old name go on working. Only a new acquire is
+  refused.
+- Readers of lease names: `fsm_run_view` (a crashed run is `hold` when
+  either name is held elsewhere), `live_story_lease_item_ids` (both forms),
+  `release-story` (releases both), `fsm/epic.py` `story_work_in_flight`
+  (both). The other readers use `epic-<N>`, `pr-<N>`, `val-*` and `w-<T>`
+  keys, which did not change: `lease-list`, `lease-gc` (expiry only),
+  `audit_close.py`, `epic_audit.py`, the validator cleanup in
+  `agent-dispatch.sh`, `fsm/prvalidate.py`, `runindex.find_unfinished`
+  (by run key or item ID).
+- Not closed in code: a host with an older tooling copy does not read the
+  hashed name. The item status does not close this. `_claim_item` reads the
+  status and then writes it (two calls, no lock), so an older start that
+  reads Ready between them can still claim. And an older copy sees the new
+  host's live story as stalled (it finds no lease under the old name) for
+  the whole run, until the run's first pull request opens; its
+  `dispatch --recover` can then start a second run on the item. The
+  go-live rule closes it: update the tooling copy on every host before any
+  host starts work with the new copy, and never run `dispatch --recover`
+  from an old copy. The new copy reads both names in every start, also in
+  `dispatch --recover` (`po_act_dispatch.test.sh` T15b). An older copy that
+  has the private-draft guard never builds a private item (it holds it as
+  `private_security_draft`); a copy older than that guard must not run
+  beside this one.
+
+What stays public: `w-<T>` and the hashed keys (a hashed key
+shows the item only to someone who already knows the item ID), and the
+host name of the holder in the lease commit. `po-act.sh`,
+`pipeline-helper.sh` and `project-queue.sh` refuse an argument that is a
+number of the private range (`PRIVATE_RANGE_REFUSED`), and the
+supervisor's `GhCLI` refuses such a number as an issue or pull request
+(`PublicTextRefused`): a bare argument (`#` optional), a field `key=<N>`
+(`-F n=<N>`, `-f number=#<N>`), or `issues/`, `pulls/`, `pull/<N>` in an
+API path, also with `?...` or `#...` after it.
+
+**The preflight.** The title of a private draft, and of a draft whose body
+was not read, is replaced in every list of the output. `private_items`
+lists each private item by item ID, with its status and
+`po-act.sh dispatch --private <ITEM_ID>` when it is Ready and the reviewer
+side is there.
+
+**PREPARE.** A private run refuses: an item with no marker
+(`private_run_unmarked_item`), an item with an issue (`private_item_has_issue`),
+a `## Protected Paths` section (`private_protected_paths`), and a lease
+other than `w-<T>` (`private_lease_key`). A public run refuses a marked item
+(`private_item_public_run`). A private run adds no `epic` label. It writes
+`public-guard.json` (mode 0600) to the run directory: the item ID, `N`,
+hashed word runs of the title and the body, and the terms of the body's
+`## Do not publish` section. It holds no body text.
+
+**What is public.** The slice branch is `feature/slice-<T>-<n>`. The run
+ID on GitHub is `w-<T>-<stamp>` (pull request body, round comment, commit
+trailer, branch-moved comment). The title and the commit subject have no
+`(Issue #N)`. The body ends `Slice <n>.` and does not name the validator
+container (its name holds `N`). No WIP branch is pushed (§8): the note is
+`wip_push: skipped, reason: private`, and the workspace stays in the run
+directory.
+
+**The owner's words stay private.** The claim and the subject of a slice
+round go to the reviewer only. The pull request title, the pull request
+body, the round comment and the commit subject of a private run are a fixed
+form that the host makes from the diff of the round (`epic.neutral_form`,
+`publish.neutral_title`, `publish.neutral_summary`), with no sentence of the
+owner's:
+
+- title and commit subject: `<top directory>: update <directories>` (the
+  first 3 directories that the diff changes, sorted, then `and <n> more`; a
+  file at the top is `root`; `repo: update files` when no name can be shown).
+  It is a valid subject (`submit.validate_subject`, at most 150 characters).
+- body and round comment: `Packages changed: <directories>.`, then
+  `Files changed: <n>.`, then the `## Validation (supervisor)` block with its
+  `FSM run:` line, and the body ends `Slice <n>.`.
+
+A directory name that the public-text check refuses, or that has characters
+outside `A-Z a-z 0-9 / _ . -`, or that reads as an issue reference
+(`gh-<n>`) or a commit ID (7 to 40 hex characters), is left out and counted in
+`and <n> more`. A directory that exists in the base has its deny words let
+through, as in the diff check: the name is public already. When the names
+together still hit the check, the form falls back to `repo: update files` and
+a body with no directory name. The round is refused as `public_text_refused`
+only when the check refuses every directory name and cannot fall back, or
+when the check cannot run: nothing is published then. The subject and the claim are
+still checked at submit, and the whole fixed form is checked again at
+publish like any other text.
+
+A later round replaces the title and the body of the pull request with the
+fixed form of its own diff (`Publisher.pr(..., replace=True)`; the diff is
+measured from the base of the round), then adds the round comment. Each call
+compares first: a title or body that is already the new text is not sent
+again, and a round comment that is on the pull request is not posted again, so
+a publish that is tried again after a crash between the push and the edits
+finishes the rest once. A public run keeps its title and body from the round
+that opened the pull request and only adds the round comment.
+
+The reviewer reads the claim through the host (see the private review below),
+never from a public text.
+
+**The public-text check (`fsm/publicguard.py`).** It refuses. It never
+rewrites. At submit it reads the subject, the claim and the added lines of
+the snapshot diff; before publish it reads the title, the body, the round
+comment, the commit message and the branch. It looks for the item ID, `N`
+(a digit run of its own), the markers, the item's own terms, copies of 8
+words of the body and copies of 4 words of the title, and the names of
+the run's judge verdicts (`areas/<area>/epics/<N>/verdicts/<date>-<slug>.md`
+in the memory folder). On prose only it also looks for a list of words
+that name an attack or a weakness (`publicguard.DENY_*`; exceptions are
+exact harmless forms such as `dependency injection`, `memory leak`, a string
+literal that is exactly `"unauthorized"` or `401 Unauthorized`, and an
+exception does not hide a second hit). An exception that the item's own
+title or body uses is off for that run (its singular and plural
+together) (PREPARE keeps only the exception
+ids, `off_exceptions`). The verdict names are checked in prose only.
+A deny word does not count in a name that is public already on the exact
+base of the slice's diff: the path of a file that exists in the base, or a
+prose part that stands verbatim in the base text of the same file (the old
+path of a renamed file), such as an existing test name on an edited line.
+This is for the deny words only (item terms, ids, verdict names and copies
+always count); a deny phrase made across an old and a new part counts, and
+a base read that fails counts the hit.
+Prose is: titles, bodies, claims;
+file paths split at `/ . _ -`; and in added lines the comments of every
+form of the file type (`//`, `/* */` also over several lines, `#`, `--`,
+`<!-- -->`, Python docstrings), string literals (also Go raw strings,
+template literals and shell heredocs over several lines; a run that may
+start inside one is prose up to its first closing sign; the submit check
+reads the block state from the whole new file of the slice's tree, and a
+file it cannot read is prose in every added line), test names, and
+the whole line of Markdown, text, markup, JSON and CSV files and of a file
+type with no rule. Each run of consecutive added lines is checked again as
+one text, so a term or a copy that wraps over two lines is found. Other
+code is not checked for those words.
+
+A second net reads the same prose parts of the added lines for phrases that
+tell what the code did before or what is still open: `until now`,
+`previously`, `before this change`, `used to` (only after a subject word: `it`, `this`, `that`, `they`, `which`, `we`;
+`is used to sign` and `the key used to sign` pass) and `not in this slice` (`publicguard.OLD_BEHAVIOUR_PHRASES`, hit kind
+`old_behaviour`). The check cannot judge meaning, and these phrases tell a
+reader about the weakness without one word of the item. A prose part that
+stands verbatim in the base is left out, and so are dependency and lock files.
+`rejected.md` says to tell only what the code does now. A phrase that is
+split over two lines is not found. In lock files (`go.sum`,
+`package-lock.json`, `yarn.lock`, `pnpm-lock.yaml`, `*.lock`) hash values
+are taken out first; the rest is checked. In the lock files, `go.mod` and
+`package.json` the deny check reads each line without its package names,
+URLs and versions (an owner cannot reword a package name); comments,
+descriptions and scripts stay checked, and the other checks read the full
+line. So a package name, and the `name` of a `package.json`, is never
+checked for deny words, also when it is new: this is by design. A file with a UTF-16 mark is
+read as UTF-16, other text that is not UTF-8 as Latin-1, and a binary file
+by its path and its printable runs of 12 or more characters that hold a
+space. The diff is made with fixed options
+(`publicguard.DIFF_OPTIONS`: binary files as text, no textconv, no external
+diff, no renames, fixed prefixes), split on newlines only, and read hunk by
+hunk from the line counts of each `@@` header. A diff that cannot be read in
+full refuses with `diff_unreadable`: `rejected.md` names the file. A diff
+that cannot be made, or check data that cannot be read, at submit or at
+publish, is `guard_unavailable` (not the owner's words, so no free
+wording round). After a person repairs the check data, the same tree may
+be submitted again: a new round, not `no_change`. A hit at submit is a
+refused snapshot; a hit at publish is `public_text_refused` (REJECTED). In
+every run, public or private, the private-security-draft marker in the
+title, body, round comment or commit message refuses at publish before the
+branch is pushed (`public_text_refused`); `GhCLI` raises
+`PublicTextRefused` (no `RuntimeError`, so it is never retried as a
+network failure).
+Wording is not a wrong fix: the next
+submit after such a refusal uses no round, up to 5 times for each slice
+(`guard:<round>` in `free_bases`); after that a refusal takes a round. After
+such a refusal a submit of the same tree is a new round (new words), not
+`no_change`. The term goes only to the owner's `rejected.md`. The
+state record and the supervisor log hold the kind and a place with no file
+path, not the term. A check that cannot run refuses. The guard file is read
+at every check: when it is gone or unreadable at publish, the slice is
+`guard_unavailable` (REJECTED) with its own message (not the owner's
+words; a person repairs the run).
+
+**Follow-ups.** A private run files a follow-up only through
+`pipeline-helper.sh file-private-fix`, with the private marker on line 1.
+When the verb is missing or fails, nothing is filed another way: the note
+says `filed: false` and `kept: <path>`, and a person files it. When the
+verb made the draft but could not set its status (`draft <id> exists
+without a status`), the note keeps that id (`half_draft`) and a resume
+does not file it again. `epic-result.json` lists every kept follow-up as
+`followups_kept: [{path, half_made}]`, paths only, for orc. The verb
+refuses when `CFGMS_AUTONOMOUS` is set: the supervisor runs on the host,
+started by `po-act.sh` from the orc session, where it is not set (only
+agent and validator containers set it).
+
+**The review of a keyed slice (`agent-dispatch.sh review-pr`).** The
+resolver (`resolve_pr_story_or_item`) reads the branch
+`feature/slice-<T>-<n>` as `KEYED:<T>:<n>`: `<T>` is eight characters of
+`a-z2-7`, `<n>` a number from 1 with no leading zero, and nothing before or
+after. Any other name that holds `feature/slice-` (any letter case, anywhere)
+is a near miss: one rule (`keyed_branch.py` for Python, `lib/keyed-branch.sh`
+for shell, a test checks that they agree) refuses it everywhere, with the
+code `keyed_slice_branch`: the resolver (`REFUSED:keyed_slice_branch`, a body
+keyword does not rescue it), the comment check, `enqueue`, `rebase-pr.sh`, the
+plain verbs, the lock-sweep and the preflight. A keyed slice is a slice in every rule
+(no story, no board field, the owner repairs it; `dispatch-fix`,
+`resolve-conflict` and `rebase-pr.sh` refuse it; `po-act.sh enqueue` needs
+`--head`, drops a story argument and refuses a closing reference). `review-pr`
+finds the item by its key: `project-queue.sh list-work-keys`, then
+`private_review.py resolve <T>` (exactly one item holds the key), then
+`project-queue.sh get-item` and `private_review.py check` (the private marker
+on a body, no issue). It also needs the guard data of the item's run on this
+host (`private_review.py guard-file <T> <ITEM_ID>`: the newest
+`public-guard.json` of a run of this host whose `run.json` has this token and
+item). Each failure refuses with a code and no other text, and never falls
+back to the plain slice prompt: `work_keys_unreadable`, `work_key_unknown`,
+`work_key_collision`, `private_item_unreadable`, `not_a_private_item`,
+`private_guard_unavailable`, `private_claim_unavailable`. The output of the host names no item, key
+or text of the item. A hold of the adversarial review stays on the host: a
+keyed slice gets no hold comment.
+
+The private review prompt names the item by ID only for the reviewer's own
+`get-item` read. The container gets, for this review only: its outbox at
+`/review-verdict` (read-write), and the guard data at
+`/review-deny/public-guard.json` (read-only) with
+`CFGMS_PUBLIC_GUARD_FILE` set to that path, and the judge verdict names at
+`/review-deny/verdict-terms.json` (read-only) with
+`CFGMS_PUBLIC_VERDICT_TERMS_FILE`. The host writes the second file at launch
+(`private_review.py verdict-terms <T> <ITEM_ID>`, mode 0600, next to the guard
+data) from the memory folder of the run, as the supervisor's `guard_now` does
+with `publicguard.verdict_terms`; the container cannot read the memory folder.
+One function (`private_review.load_comment_guard`) serves the host path (names
+read from the `memory_dir` of `run.json`) and the container path (the terms
+file); a terms file that is named and cannot be used refuses.
+The owner's subject and claim of the slice come the same way: the host writes
+`review-claim-s<n>.md` next to the guard data at launch
+(`private_review.py claim-file <T> <ITEM_ID> <n> <HEAD>`, mode 0600: one block for
+each round up to and including the round whose published head is the head of
+the reviewed pull request, in round order; the run folders of the token and
+item are read newest first and the one that published <HEAD> is used, and a
+head that no run published refuses the review with `private_claim_head_unknown`;
+a run of older tooling is read through the `commit` step of its state records, from the run's `slice-<n>-r<k>-subject.txt` and
+`slice-<n>-r<k>-claim.md`, files that are regular and not links, at most
+256 KiB), and the container gets it at `/review-deny/slice-claim.md`
+(read-only) with `CFGMS_SLICE_CLAIM_FILE`. The claim is in no public text. A
+slice with no claim file refuses the review with `private_claim_unavailable`. The reviewer writes, in this
+order: `/review-verdict/private-findings.md` (every finding in full, and
+where each public text tells what the item is about), then
+`/review-verdict/verdict.json` (`pr`, `head`, `verdict`, `findings`: the
+count of findings that can hurt; a PASS has 0), then one public comment
+through `pipeline-helper.sh comment <PR> <file>`. After its three fixed lines
+the comment has one line, the count of all findings ("N findings were given to
+the owner." or "No findings."): no text of a finding, no file name, no list. The helper enforces this
+(`public-text-check.py --shape review`, refusal `PUBLIC_TEXT_SHAPE_REFUSED`) on
+the `comment` verb for a keyed pull request: the four lines of a verdict, or
+the one WAIT line `The review waits for the checks to finish.`, and nothing
+else, after spaces at line ends and blank lines at the ends are stripped (the
+stripped text is what is posted). `edit-body`, `append-section` and `comment-inline`
+are refused on a keyed pull request (`PUBLIC_TEXT_KEYED_REFUSED`; no caller needs
+them there). A comment of the same helper in any other form (an audit comment, a
+repair note) is refused on a keyed pull request on purpose. The round comment of
+the supervisor and `po-act.sh rerun` post through their own fixed forms.
+`pipeline-helper.sh comment`, `comment-inline`, `edit-body` and
+`append-section` read the target: a pull request whose head branch is keyed
+passes the text (a private 0600 copy, the same file that is sent; `gh` gets no
+standard input) through
+`lib/public-text-check.py`, which loads the guard data (the variable, else
+the newest run of this host with the token) and runs
+`publicguard.Guard.check_texts`, the check of the publish path. A hit
+prints `PUBLIC_TEXT_REFUSED:<kinds>`, and a guard that cannot run (no data,
+data that does not load, a target or a text that cannot be read, a target
+that is no plain number) prints `PUBLIC_TEXT_GUARD_UNAVAILABLE`; both refuse
+and post nothing. Other targets post as before. `po-act.sh log`, `block` and
+`unblock` post free text with no per-run guard, so they refuse a number that
+is a pull request in the keyed name space (`LOG_REFUSED`, `BLOCK_REFUSED`,
+`UNBLOCK_REFUSED`: `<n>:keyed_slice_branch`, or `:target_unreadable` when
+the target cannot be read: fail closed). Data files (`run.json`, the guard
+data, the terms file, the text) are read as regular files with no link
+followed and no wait: a FIFO is refused, never waited for. A reviewer that holds the
+token can still post with a raw `gh` call: the prompt forbids it, and the
+host cannot stop it.
+
+`review_record.py collect` runs at every fast tick of the event watcher
+(`pipeline-watch.sh` `probe_collect`: output discarded, 60 s at most, a failure
+changes nothing), so the file is copied soon after the review container ends
+and does not wait for the next review. It copies `private-findings.md` from the outbox to
+`<base>/private/<run_id>.md` before it removes the outbox, for a run that was
+started as keyed (`review_record.py start-keyed`, the pending record says
+`"keyed": true`) and for no other run: no link followed, at most the wake note cap (16 KiB, `fsm/retry_rule.py` `NOTE_MAX_BYTES`; the prompt asks for 12 KiB), valid
+UTF-8 with no NUL. The folder is made `0700`, no container mounts it, and a run
+whose folder is a link, not a directory, not this user's, or open to group or
+others stays pending (nothing is lost) while the other runs go on. A file that
+fails a rule is dropped; the counted verdict stands, and a keyed run's counted
+record says `"private_findings": "copied" | "dropped" | "none"`. The copy is never
+replaced. Until the supervisor delivers it (not built), orc copies the file to
+the owner's memory folder and wakes the owner with `po-act.sh wake`.
+
+**The plain verbs refuse a keyed branch.** `lib/keyed-branch.sh`
+`_keyed_slice_branch` is the one name test: a name that holds
+`feature/slice-` (any case, anywhere) is in the keyed space. In
+`agent-dispatch.sh`: `create-clone-branch` (`BRANCH_REFUSED`), `create-clone-pr`
+(`FIX_REFUSED`, before the author gate), `live` (`LIVE_REFUSED`) and
+`launch-interactive` (`LAUNCH_REFUSED`) refuse it with the code
+`keyed_slice_branch` and exit 3, before any clone, token read or container.
+`rebase-pr.sh` refuses the whole space (`REBASE_REFUSED:<pr>:keyed_slice_branch`).
+`review-pr` gives an exact keyed name the private review and refuses any other
+name in the space (`REVIEW_REFUSED:<pr>:keyed_slice_branch`). In `po-act.sh`:
+`enqueue` refuses a name in the space that is not exact, and `rerun` passes a
+comment through `lib/public-text-check.py` (a near-miss name has no guard data
+and so refuses). `validate-pr` is unchanged: it reads no branch name, and its
+commit status text is fixed (the log stays on the host).
+
+**Not built.** The supervisor's delivery of the findings file to the owner,
+and the enqueue backstop (a counted PASS record with no findings for the
+head); the audit of a private item on the item itself; the prompts of the
+owner, the reviewer, orc and the judge in cfgms; and `/orc` reading
+`private_items`.
+
+`lock-sweep` locks and labels `internal` an exact keyed slice pull request of
+an internal author (no `cap:*` carry), and holds a near miss with
+`LOCK_SKIPPED_PR:#<n> (keyed_slice_branch)`. The preflight gives an exact
+keyed slice `is_slice`, `work_key` (`<T>`, which the branch name shows) and no
+epic or story number (the recommendation text names the slice and the key,
+never an epic), and gives a near miss a `skip` with `keyed_slice_branch`.
+
 ## 10. What is built, what is not
 
 Built and merged, with tests in `scripts/tests/test-fsm-*.py` (fake container
@@ -1301,10 +2384,11 @@ the epic driver (snapshot, filters, private-text rule, validation, sync,
 publish, later rounds, moved branches, restart); the LANDING watcher and the
 result files; the launch path, the `## Protected Paths` and `## Files In
 Scope` input, follow-ups as
-deferred fix issues, run index support; Docker or Podman as the runtime.
+deferred fix issues, run index support; Podman as the runtime.
 
-Not built: the owner's read-only GitHub token; a WIP draft of a failed run's
-work; ledger records; slice events in `pipeline-watch` (a slice
+Not built: the owner's read-only GitHub token; a WIP draft pull request
+(the work in progress is pushed to `feature/epic-<N>-wip`, §8, with no pull
+request); ledger records; slice events in `pipeline-watch` (a slice
 PR gives the general `checks_green` event); a slice section in the `cfgms`
 prompts; a cost limit per epic.
 

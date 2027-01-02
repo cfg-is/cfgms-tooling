@@ -88,7 +88,7 @@ OWNER, NAME = REPO.split("/")
 
 def _load_basebranch():
     """fsm/basebranch.py next to this file: the one place the cfgms base
-    branch (CFGMS_BASE_BRANCH, default develop) is resolved and checked."""
+    branch (CFGMS_BASE_BRANCH, default main) is resolved and checked."""
     import importlib.util
     path = os.path.join(os.path.dirname(os.path.realpath(__file__)), "fsm", "basebranch.py")
     spec = importlib.util.spec_from_file_location("cfgms_basebranch", path)

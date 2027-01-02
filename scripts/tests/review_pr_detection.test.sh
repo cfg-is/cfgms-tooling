@@ -36,6 +36,32 @@ seed_trusted_sources() {
   : > "$1/.claude/pipeline.yaml"
 }
 
+# make_guard_run <runs dir> <token> <item id> [<run name>]: the run folder of a
+# private run on this host, with its run.json and public-text guard data (the
+# invented item below). Used by the keyed-slice review tests.
+make_guard_run() {
+  local runs="$1" token="$2" item="$3" name="${4:-run-a}" noclaim="${5:-}" nohead="${6:-}" head
+  mkdir -p "$runs/$name"
+  # the run's record of the round that the pull request has as its head
+  head="${GUARD_RUN_HEAD:-$(git -C "${PR_ROOT:-/nonexistent}/origin" rev-parse "feature/slice-${token}-2" 2>/dev/null || true)}"
+  [[ -n "$nohead" ]] && head=$(printf '%040d' 7)
+  if [[ -n "$head" ]]; then
+    printf '{"type":"slice_published","slice":2,"round":1,"sha":"%s","pr":4242}\n' "$head" > "$runs/$name/state.jsonl"
+  fi
+  # the owner's claim of slice 2, round 1 (private: the reviewer reads it)
+  if [[ -z "$noclaim" ]]; then
+    printf 'Zq81 invented claim marker sentence.\n' > "$runs/$name/slice-2-r1-claim.md"
+    printf 'src: add an invented thing\n' > "$runs/$name/slice-2-r1-subject.txt"
+  fi
+  printf '{"public_token": "%s", "item_id": "%s", "private": true}\n' "$token" "$item" > "$runs/$name/run.json"
+  (cd "$SCRIPT_DIR/../fsm" && python3 -c '
+import sys, workkey, publicguard
+d = publicguard.Guard.build(sys.argv[2], workkey.number_of(sys.argv[3]),
+    "Rotate the widget signing keys every night",
+    "Goal: the widget service rotates its signing keys on a schedule and never reuses an old key.\n")
+publicguard.Guard.write(sys.argv[1], d)' "$runs/$name" "$item" "$token") || { echo "cannot build guard data"; exit 1; }
+}
+
 assert_resolves() {
   local description="$1"
   local branch="$2"
@@ -86,6 +112,70 @@ assert_resolves "slice number 0 is not a slice" \
   "REFUSED:no_story_link"
 
 # Item-branch with no auto-close keyword in body (typical Path A PR).
+# A slice of a private run (fsm/workkey.py): the branch is feature/slice-<T>-<n>,
+# <T> eight characters of a-z and 2-7. The branch decides; a closing reference
+# in the body must not make it a story.
+assert_resolves "keyed slice branch" \
+  "feature/slice-k7m2q5xa-1" \
+  "the claim" \
+  "KEYED:k7m2q5xa:1"
+assert_resolves "keyed slice branch with Fixes #<n> in the body stays a keyed slice" \
+  "feature/slice-k7m2q5xa-12" \
+  $'the claim\n\nFixes #6380' \
+  "KEYED:k7m2q5xa:12"
+assert_resolves "keyed slice: the token has no 0, 1, 8 or 9" \
+  "feature/slice-k7m2q5x0-1" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: an upper case token is not a token" \
+  "feature/slice-K7m2q5xa-1" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a 7 character token is not a token" \
+  "feature/slice-k7m2q5x-1" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a 9 character token is not a token" \
+  "feature/slice-k7m2q5xaa-1" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: slice number 0 is not a slice" \
+  "feature/slice-k7m2q5xa-0" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a leading zero in the slice number" \
+  "feature/slice-k7m2q5xa-01" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: no slice number" \
+  "feature/slice-k7m2q5xa" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a suffix" \
+  "feature/slice-k7m2q5xa-1-agent" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a prefix" \
+  "x/feature/slice-k7m2q5xa-1" \
+  "no link" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a near miss with a body keyword is refused, a body keyword does not rescue it" \
+  "feature/slice-K7m2q5xa-1" \
+  "Fixes #77" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: any letter case in the name space is refused" \
+  "FEATURE/Slice-k7m2q5xa-1" \
+  "Fixes #77" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "keyed slice: a name that holds the space inside a longer name is refused" \
+  "feature/story-5-feature/slice-k7m2q5xa-1" \
+  "Fixes #77" \
+  "REFUSED:keyed_slice_branch"
+assert_resolves "a public slice is not keyed" \
+  "feature/epic-6380-slice-1" \
+  "the claim" \
+  "SLICE:6380:1"
+
 assert_resolves "item-branch with no body keyword" \
   "feature/item-BX5ezzgt5rcg-agent" \
   "Just a story body — no Fixes/Closes/Resolves anywhere." \
@@ -115,6 +205,18 @@ assert_resolves "legacy branch with body keyword falls back to body" \
   "hotfix/some-emergency" \
   "Resolves #999" \
   "STORY:999"
+
+# The body extraction must work with BSD grep (macOS) as well as GNU grep:
+# a GNU-only pattern there finds nothing, and the PR silently loses its story.
+assert_resolves "body fallback: keyword mid-body, tab before #" \
+  "hotfix/another" \
+  $'Summary line\n\nFixes\t#4242 and more' \
+  "STORY:4242"
+
+assert_resolves "body fallback: first keyword wins" \
+  "hotfix/two-refs" \
+  $'Closes #11\nResolves #22' \
+  "STORY:11"
 
 # Legacy / non-conventional branch with no body keyword — refuse.
 assert_resolves "legacy branch with no body keyword refuses" \
@@ -343,6 +445,12 @@ assert_has_hint "adr_files_unknown" "adr_files_unknown"
 assert_has_hint "adr_change_needs_no_story_approval" "adr_change_needs_no_story_approval"
 assert_has_hint "adr_change_not_approval_class" "adr_change_not_approval_class"
 assert_has_hint "adr_branch_malformed" "adr_branch_malformed"
+assert_has_hint "work_key_unknown" "work_key_unknown"
+assert_has_hint "work_keys_unreadable" "work_keys_unreadable"
+assert_has_hint "work_key_collision" "work_key_collision"
+assert_has_hint "private_item_unreadable" "private_item_unreadable"
+assert_has_hint "not_a_private_item" "not_a_private_item"
+assert_has_hint "private_guard_unavailable" "private_guard_unavailable"
 err_hint=$("$DISPATCH" _test-review-refusal-hint "adversarial_review_error")
 ran=$((ran + 1))
 if [[ "$err_hint" != *"retries on the next review-pr"* && "$err_hint" == *"--release"* && "$err_hint" == *"MAX_ATTEMPTS"* ]]; then
@@ -561,11 +669,11 @@ STUB
 # only because empty output contains no "merge_conflicts". An empty `docker ps`
 # means "no existing review container", which is the state every case here
 # assumes; the result must not depend on the real host's docker or containers.
-cat > "$CONFLICT_STUB_DIR/docker" <<'STUB'
+cat > "$CONFLICT_STUB_DIR/podman" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-chmod +x "$CONFLICT_STUB_DIR/gh" "$CONFLICT_STUB_DIR/docker"
+chmod +x "$CONFLICT_STUB_DIR/gh" "$CONFLICT_STUB_DIR/podman"
 
 assert_review_refusal() {
   local description="$1" merge_state="$2" expected="$3"
@@ -636,16 +744,18 @@ mkdir -p "$ADV_ROOT/scripts" "$ADV_ROOT/home" "$ADV_ROOT/bin"
 # Stub it to report no existing container so the test does not depend on a
 # host docker CLI (absent docker fails that pipeline under pipefail/errexit and
 # the dispatch exits before reaching the gate under test).
-cat > "$ADV_ROOT/bin/docker" <<'STUB'
+cat > "$ADV_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-chmod +x "$ADV_ROOT/bin/docker"
+chmod +x "$ADV_ROOT/bin/podman"
 cat > "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" <<'STUB'
 #!/usr/bin/env bash
 case "$1" in
   add-issue)    echo '{"item_id":"PVTI_adv_test","linked_issue":4242}' ;;
   item-for-issue) echo 'PVTI_adv_epic' ;;
+  list-work-keys) echo "${ADV_KEYS:-[]}" ;;
+  get-item)     if [[ -n "${ADV_ITEM:-}" ]]; then echo "$ADV_ITEM"; else echo '{}'; fi ;;
   update-field) echo "$*" >> "$ADV_CALLS" ; echo '{"updated": true}' ;;
   *)            echo '[]' ;;
 esac
@@ -665,11 +775,11 @@ STUB
 # exits 127 there and the gate is never reached. Stub docker as "no existing
 # container" so these cases do not depend on the host having docker installed.
 mkdir -p "$ADV_ROOT/bin"
-cat > "$ADV_ROOT/bin/docker" <<'STUB'
+cat > "$ADV_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 exit 0
 STUB
-chmod +x "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" "$ADV_ROOT/adversarial.sh" "$ADV_ROOT/pipeline-helper.sh" "$ADV_ROOT/bin/docker"
+chmod +x "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" "$ADV_ROOT/adversarial.sh" "$ADV_ROOT/pipeline-helper.sh" "$ADV_ROOT/bin/podman"
 printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"1111111111111111111111111111111111111111","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' \
   > "$ADV_ROOT/meta.json"
 
@@ -738,6 +848,33 @@ assert_adv "slice hold → the gate got the epic item" 'grep -q "adversarial-rev
 assert_adv "slice hold → no board field written" '! grep -q "update-field" "$ADV_ROOT/calls-slicehold.log"'
 assert_adv "slice hold → one detail-free PR comment" 'grep -q "helper comment-inline 4242 Held for a security review" "$ADV_ROOT/calls-slicehold.log"'
 
+# A keyed slice (a slice of a private run): the item is found by its key. A hold
+# refuses the review, writes no board field, and posts NO comment: the comment
+# would say "security" on the pull request of a private run.
+ADV_KEYED_BRANCH=feature/slice-k7m2q5xa-2
+ADV_KEYED_ITEM=PVTI_advkeyed0001
+GUARD_RUN_HEAD="$ADV_SLICE_HEAD" make_guard_run "$ADV_ROOT/fsm-runs" k7m2q5xa "$ADV_KEYED_ITEM"
+printf '{"state":"OPEN","headRefName":"%s","headRefOid":"%s","body":"the claim","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN","comments":[]}' \
+  "$ADV_KEYED_BRANCH" "$ADV_SLICE_HEAD" > "$ADV_ROOT/meta.json"
+rm -f "$ADV_ROOT/home/.cache/cfgms-adversarial-hold/notified-pr-4242"
+export ADV_KEYS="[{\"item_id\":\"${ADV_KEYED_ITEM}\",\"work_key\":\"k7m2q5xa\"}]"
+export ADV_ITEM='{"body":"<!-- private-security-draft -->\nAn invented goal.","issue_num":null,"status":"In Progress"}'
+export CFGMS_FSM_RUNS_DIR="$ADV_ROOT/fsm-runs"
+out=$(run_adv_review keyedhold "ADVERSARIAL_REVIEW:hold:2")
+assert_adv "keyed slice hold → refused adversarial_review_hold" '[[ "$out" == *"REVIEW_REFUSED:4242:adversarial_review_hold"* ]]'
+assert_adv "keyed slice hold → the gate got the item found by the key" 'grep -q "adversarial-review 4242 --item ${ADV_KEYED_ITEM} --check" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → no board field written" '! grep -q "update-field" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → NO pull request comment" '! grep -q "comment" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → no lease taken" '! grep -q "lease-acquire" "$ADV_ROOT/calls-keyedhold.log"'
+assert_adv "keyed slice hold → no marker file made for a comment" '[[ ! -e "$ADV_ROOT/home/.cache/cfgms-adversarial-hold/notified-pr-4242" ]]'
+assert_adv "keyed slice hold → the refusal line names no item" '[[ "$out" != *PVTI_* && "$out" != *invented* ]]'
+out=$(run_adv_review keyedpass "ADVERSARIAL_REVIEW:not_applicable")
+assert_adv "keyed slice, no hold → goes on to the lease" 'grep -q "lease-acquire pr-4242" "$ADV_ROOT/calls-keyedpass.log"'
+unset ADV_KEYS ADV_ITEM CFGMS_FSM_RUNS_DIR
+# the same story-style fixture comes back for the next tests
+rm -f "$ADV_ROOT/home/.cache/cfgms-adversarial-hold/notified-pr-4242"
+slice_meta '[]'
+
 # A slice whose head commit is already reviewed is refused; --force reviews
 # it again. (The story rule, by times, would say "reviewable": this payload
 # has no commits.)
@@ -761,6 +898,40 @@ assert_adv "slice with a reviewed head, --force → goes on to the lease" 'grep 
 slice_meta "[{\"createdAt\":\"2026-07-30T10:00:00Z\",\"author\":{\"login\":\"jrdnr\"},\"body\":\"<!-- cfgms-acceptance-review -->\\n## Acceptance Review — PASS\\nReviewed head: 3333333333333333333333333333333333333333\\n\"}]"
 out=$(run_adv_slice slicefresh)
 assert_adv "slice whose review names another commit → goes on to the lease" 'grep -q "lease-acquire pr-4242" "$ADV_ROOT/calls-slicefresh.log"'
+
+# A FAIL of the head and a PR body edit (cfgms-tooling #205): the host's
+# newest review run of the head (review_record.py) saw one body; the PR body
+# (slice_meta: "the claim") is the same or another.
+slice_verdict() {  # slice_verdict <PASS|FAIL>: the newest review names the head
+  slice_meta "[{\"createdAt\":\"2026-07-30T10:00:00Z\",\"author\":{\"login\":\"jrdnr\"},\"body\":\"<!-- cfgms-acceptance-review -->\\n## Acceptance Review — $1\\nReviewed head: ${ADV_SLICE_HEAD}\\n\"}]"
+}
+slice_record() {  # slice_record <PR body the run was started with>: one host review run of the head
+  rm -rf "$ADV_ROOT/records"
+  CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" python3 "$SCRIPT_DIR/../review_record.py" start 4242 \
+    "$ADV_SLICE_HEAD" "$(printf '%s' "$1" | sha256sum | cut -d' ' -f1)" >/dev/null
+}
+slice_verdict FAIL
+slice_record "the claim"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicesamebody)
+assert_adv "slice FAIL of the head, same PR body → refused head_and_body_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_and_body_already_reviewed"* ]]'
+assert_adv "slice FAIL of the head, same PR body → no lease taken" '! grep -q "lease-acquire" "$ADV_ROOT/calls-slicesamebody.log"'
+slice_record "the old claim"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicenewbody)
+assert_adv "slice FAIL of the head, PR body edited → goes on to the lease" 'grep -q "lease-acquire pr-4242" "$ADV_ROOT/calls-slicenewbody.log" && [[ "$out" != *already_reviewed* ]]'
+slice_verdict PASS
+slice_record "the old claim"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicepassbody)
+assert_adv "slice PASS of the head, PR body edited → still refused head_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_already_reviewed"* ]] && ! grep -q "lease-acquire" "$ADV_ROOT/calls-slicepassbody.log"'
+slice_verdict FAIL
+rm -rf "$ADV_ROOT/records"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice slicenorecord)
+assert_adv "slice FAIL of the head, no host record of the head → refused head_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_already_reviewed"* ]] && ! grep -q "lease-acquire" "$ADV_ROOT/calls-slicenorecord.log"'
+slice_record "the old claim"
+chmod 777 "$ADV_ROOT/records"
+out=$(CFGMS_REVIEW_RECORD_DIR="$ADV_ROOT/records" run_adv_slice sliceuntrusted)
+chmod 700 "$ADV_ROOT/records"
+assert_adv "slice FAIL of the head, untrusted record folder → refused head_already_reviewed" '[[ "$out" == *"REVIEW_REFUSED:4242:head_already_reviewed"* ]] && ! grep -q "lease-acquire" "$ADV_ROOT/calls-sliceuntrusted.log"'
+rm -rf "$ADV_ROOT/records"
 printf '%s' "$ADV_STORY_META" > "$ADV_ROOT/meta.json"
 
 
@@ -772,7 +943,7 @@ echo "--- review-pr: prompts use the trusted gate path (Issue #5386) ---"
 PR_ROOT=$(mktemp -d)
 trap 'rm -rf "$STALE_STUB_DIR" "$CONFLICT_STUB_DIR" "$ADV_ROOT" "$PR_ROOT"' EXIT
 mkdir -p "$PR_ROOT/bin" "$PR_ROOT/home"
-git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$PR_ROOT/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-main}" "$PR_ROOT/origin"
 git -C "$PR_ROOT/origin" config user.email t@example.com
 git -C "$PR_ROOT/origin" config user.name t
 git -C "$PR_ROOT/origin" commit -q --allow-empty -m init
@@ -783,6 +954,7 @@ git -C "$PR_ROOT/origin" branch feature/story-4242-agent
 # "Fixes #4242" and the item-branch prompt is never generated.
 git -C "$PR_ROOT/origin" branch feature/item-promptitem01-agent
 git -C "$PR_ROOT/origin" branch feature/epic-77-slice-2
+git -C "$PR_ROOT/origin" branch feature/slice-k7m2q5xa-2
 git clone -q "$PR_ROOT/origin" "$PR_ROOT/repo"
 seed_trusted_sources "$PR_ROOT/repo"
 cat > "$PR_ROOT/repo/.claude/tooling/scripts/project-queue.sh" <<'STUB'
@@ -793,11 +965,17 @@ case "$1" in
   item-for-issue) [[ "$2" == 77 && -z "${NO_EPIC_ITEM:-}" ]] || exit 3
                   echo PVTI_epicitem77 ;;
   list-by-status) echo '[{"item_id":"PVTI_promptitem01"}]' ;;
+  list-work-keys) echo "list-work-keys" >> "$PR_ROOT/keyed-calls.txt"
+                  [[ "${KEYED_LIST_FAIL:-}" == 1 ]] && exit 1
+                  echo "${KEYED_LIST:-[]}" ;;
+  get-item)       echo "get-item $2" >> "$PR_ROOT/keyed-calls.txt"
+                  [[ "${KEYED_ITEM_FAIL:-}" == 1 ]] && exit 1
+                  if [[ -n "${KEYED_ITEM:-}" ]]; then echo "$KEYED_ITEM"; else echo '{}'; fi ;;
   update-field)   echo '{"updated": true}' ;;
   *)              echo '[]' ;;
 esac
 STUB
-cat > "$PR_ROOT/bin/docker" <<'STUB'
+cat > "$PR_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 if [[ "${1:-}" == run ]]; then
   # the capacity lock tests: is the host capacity lock held at docker run -d,
@@ -828,17 +1006,10 @@ if [[ "${1:-}" == run ]]; then
   [[ -n "${CLAUDE_CODE_OAUTH_TOKEN:-}" ]] && echo "token=${CLAUDE_CODE_OAUTH_TOKEN}" > "$PR_ROOT/token-env.txt"
   echo fakecontainerid
 fi
-# the lease watcher: DOCKER_WAIT_RC is docker wait's exit code; DOCKER_INSPECT_OUT
-# and DOCKER_INSPECT_RC are what docker inspect then prints and returns
-# Under podman (this stub is also installed as `podman`), the real docker
-# binary knows none of podman's containers: STUB_DOCKER_FOREIGN=1 makes the
-# stub, when called as `docker`, answer wait/inspect as real docker would.
-rt_name="$(basename "$0")"
+# the lease watcher: DOCKER_WAIT_RC is wait's exit code; DOCKER_INSPECT_OUT
+# and DOCKER_INSPECT_RC are what inspect then prints and returns
 if [[ "${1:-}" == wait || "${1:-}" == inspect ]]; then
-  echo "$rt_name $1" >> "$PR_ROOT/runtime-calls.txt"
-  if [[ "$rt_name" == docker && -n "${STUB_DOCKER_FOREIGN:-}" ]]; then
-    echo "Error: No such object: $2"; exit 1
-  fi
+  echo "$(basename "$0") $1" >> "$PR_ROOT/runtime-calls.txt"
 fi
 if [[ "${1:-}" == wait ]]; then
   echo "wait $2" >> "$PR_ROOT/docker-wait.txt"
@@ -848,10 +1019,21 @@ if [[ "${1:-}" == inspect && -n "${DOCKER_INSPECT_OUT:-}" ]]; then
   echo "inspect" >> "$PR_ROOT/docker-wait.txt"
   echo "$DOCKER_INSPECT_OUT"; exit "${DOCKER_INSPECT_RC:-0}"
 fi
+# a review run's containers after a failed docker run: DOCKER_RUN_STATE is
+# the state of the one container listed (none when unset); "fail" fails the
+# read. docker rm calls are logged.
+if [[ "${1:-}" == ps && "$*" == *"label=review_run="* ]]; then
+  [[ "${DOCKER_RUN_STATE:-}" == fail ]] && exit 1
+  [[ -n "${DOCKER_RUN_STATE:-}" ]] && echo "c0ffee ${DOCKER_RUN_STATE}"
+  exit 0
+fi
+if [[ "${1:-}" == rm ]]; then
+  echo "$*" >> "$PR_ROOT/docker-rm.txt"
+  exit "${DOCKER_RM_RC:-0}"
+fi
 exit 0
 STUB
-chmod +x "$PR_ROOT/bin/docker"
-ln -s docker "$PR_ROOT/bin/podman"
+chmod +x "$PR_ROOT/bin/podman"
 # systemd-creds for the long-lived token: prints a fake token, or fails when
 # NS_TOKEN_FAIL is set (a credential that does not decrypt)
 cat > "$PR_ROOT/bin/systemd-creds" <<'STUB'
@@ -934,11 +1116,118 @@ assert_adv "slice prompt has no workspace-relative tooling command" '[[ -s "$PR_
 assert_adv "slice prompt gives the marker line" 'grep -qF "<!-- cfgms-acceptance-review -->" "$PR_ROOT/prompt.md"'
 assert_adv "slice prompt gives the FAIL heading the supervisor reads" 'grep -qF "## Acceptance Review — FAIL" "$PR_ROOT/prompt.md"'
 assert_adv "slice container is labelled story=0" 'grep -qx "story=0" "$PR_ROOT/docker-args.txt"'
+# A public slice gets no verdict folder, no deny data and no guard variable: those are only for a private review.
+assert_adv "public slice: no /review-verdict mount, no deny data, no guard variable" '! grep -qE "review-verdict|review-deny|CFGMS_PUBLIC_GUARD_FILE" "$PR_ROOT/docker-args.txt" && grep -qE "^review_run=r[0-9TZ-]+[0-9a-f]{16}\$" "$PR_ROOT/docker-args.txt"'
+assert_adv "public slice: the plain slice prompt names the epic" 'grep -qF "ONE SLICE of epic #77" "$PR_ROOT/prompt.md" && ! grep -qF "pipeline-helper.sh comment" "$PR_ROOT/prompt.md"'
 
 # An epic that is not on the project: refused, nothing launched.
 NO_EPIC_ITEM=1 run_prompt_launch feature/epic-77-slice-2 slice-noitem
 assert_adv "slice of an epic with no project item is refused" 'grep -q "REVIEW_REFUSED:4242:no_project_item_for_epic_77" "$PR_ROOT/launch-slice-noitem.out"'
 assert_adv "slice of an epic with no project item starts no container" '[[ -s "$PR_ROOT/launch-slice-noitem.out" && ! -e "$PR_ROOT/docker-args.txt" ]]'
+
+
+echo
+echo "--- review-pr: a slice of a private run (keyed slice) ---"
+
+# The branch is feature/slice-<T>-<n>. The item is found by its WorkKey, read
+# with project-queue.sh get-item, and must carry the private marker. The
+# fixtures are invented. The body holds "Fixes #4242" (run_prompt_launch): the
+# keyed branch must win.
+KEYED_ITEM_ID=PVTI_keyedinv0001
+KEYED_RUNS="$PR_ROOT/fsm-runs"
+make_guard_run "$KEYED_RUNS" k7m2q5xa "$KEYED_ITEM_ID"
+KEYED_LIST_OK="[{\"item_id\":\"${KEYED_ITEM_ID}\",\"work_key\":\"k7m2q5xa\"},{\"item_id\":\"PVTI_otheritem01\",\"work_key\":\"abcdefgh\"}]"
+KEYED_ITEM_OK='{"title":"Invented title for the test","body":"<!-- private-security-draft -->\nAn invented goal sentence.","issue_num":null,"status":"In Progress"}'
+# keyed_launch <label>: KL, KI, KR, KLF, KIF override the list, the item, the
+# runs folder and the two failures of the project-queue.sh stub.
+keyed_launch() {
+  rm -f "$PR_ROOT/keyed-calls.txt"
+  KEYED_LIST="${KL-$KEYED_LIST_OK}" KEYED_ITEM="${KI-$KEYED_ITEM_OK}" CFGMS_FSM_RUNS_DIR="${KR-$KEYED_RUNS}" \
+    KEYED_LIST_FAIL="${KLF:-}" KEYED_ITEM_FAIL="${KIF:-}" run_prompt_launch feature/slice-k7m2q5xa-2 "$1"
+}
+keyed_refused() {  # keyed_refused <label> <reason>
+  assert_adv "keyed ($1): refused $2, no container, no prompt, no item in the output" \
+    "grep -qF 'REVIEW_REFUSED:4242:$2' '$PR_ROOT/launch-$1.out' && [[ ! -e '$PR_ROOT/docker-args.txt' && ! -e '$PR_ROOT/prompt.md' ]] && ! grep -qE 'PVTI_|invented|Invented' '$PR_ROOT/launch-$1.out'"
+}
+
+keyed_launch keyed
+KEYED_HEAD=$(git -C "$PR_ROOT/origin" rev-parse feature/slice-k7m2q5xa-2)
+assert_adv "keyed: dispatched, with a recorded run" 'grep -q "^REVIEW_DISPATCHED:4242:0:" "$PR_ROOT/launch-keyed.out" && grep -qE "^REVIEW_RUN:4242:r[0-9]{8}T[0-9]{6}Z-4242-[0-9a-f]{16}:${KEYED_HEAD}\$" "$PR_ROOT/launch-keyed.out"'
+assert_adv "keyed: the output names no item, no title, no text of the item" '! grep -qE "PVTI_|invented|Invented|k7m2q5xa" "$PR_ROOT/launch-keyed.out"'
+assert_adv "keyed: the item was found by the key, then read" 'grep -qx "list-work-keys" "$PR_ROOT/keyed-calls.txt" && grep -qx "get-item ${KEYED_ITEM_ID}" "$PR_ROOT/keyed-calls.txt"'
+assert_adv "keyed: the prompt names the slice and the item, not an epic" 'grep -qF "pr:4242 slice:2 private --project-item ${KEYED_ITEM_ID}" "$PR_ROOT/prompt.md" && ! grep -qE "epic:|ONE SLICE of epic|#77|#4242" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt holds no text of the item" '[[ -s "$PR_ROOT/prompt.md" ]] && ! grep -qE "invented|Invented" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt reads the item from the trusted path" 'grep -qF "/opt/cfgms-trusted/.claude/tooling/scripts/project-queue.sh get-item ${KEYED_ITEM_ID}" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt asks for the two private files and the verdict file" 'grep -qF "/review-verdict/private-findings.md" "$PR_ROOT/prompt.md" && grep -qF "/review-verdict/verdict.json" "$PR_ROOT/prompt.md" && grep -qF "\"head\": \"${KEYED_HEAD}\"" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the one public comment goes through the helper, with the trusted path" 'grep -qF "/opt/cfgms-trusted/.claude/tooling/scripts/pipeline-helper.sh comment 4242 /tmp/review-comment.md" "$PR_ROOT/prompt.md" && grep -qF "Never post to GitHub with" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt enqueues the reviewed head with no story argument" 'grep -qF "po-act.sh enqueue 4242 --head ${KEYED_HEAD}\`" "$PR_ROOT/prompt.md" && ! grep -qE "po-act\.sh enqueue 4242 [0-9]" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: no board field, no assignee, no workspace-relative tooling" '[[ -s "$PR_ROOT/prompt.md" ]] && ! grep -qF "update-field" "$PR_ROOT/prompt.md" && ! grep -qF "add-assignee" "$PR_ROOT/prompt.md" && ! grep -qF "./.claude/tooling/scripts/" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the public comment gives the count only" 'grep -qF "2 findings were given to the owner." "$PR_ROOT/prompt.md"'
+assert_adv "keyed: no order to name a finding, a file or a line in the comment" '! grep -qiE "its file and line and what must|said in plain words|more findings were given" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: no public list of findings, and no other line of the prompt asks for one" '[[ "$(grep -c "Findings to repair" "$PR_ROOT/prompt.md")" == 1 ]] && grep -qF "no \`### Findings to repair\` section" "$PR_ROOT/prompt.md" && ! grep -qF -e "- R<n>" -e "- none" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt still says when a PASS is right" 'grep -qF "and no finding can hurt (unclear means it can).**: after the PASS comment is posted" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the marker line and the verdict heading the supervisor reads" 'grep -qF "<!-- cfgms-acceptance-review -->" "$PR_ROOT/prompt.md" && grep -qF "## Acceptance Review — FAIL" "$PR_ROOT/prompt.md" && grep -qx "    Reviewed head: ${KEYED_HEAD}" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the run's outbox is mounted at /review-verdict, and only the outbox" 'grep -qE "^.+/outbox/r[0-9TZ-]+[0-9a-f]{16}:/review-verdict\$" "$PR_ROOT/docker-args.txt" && ! grep -qE "/(runs|pending|private)(:|/|\$)" "$PR_ROOT/docker-args.txt" && grep -qE "^review_run=r[0-9TZ-]+[0-9a-f]{16}\$" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the deny data is mounted read-only, and the guard file is named" 'grep -qxF "${KEYED_RUNS}/run-a/public-guard.json:/review-deny/public-guard.json:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_PUBLIC_GUARD_FILE=/review-deny/public-guard.json" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the verdict names are mounted read-only from the run folder, and named in the environment" 'grep -qxF "${KEYED_RUNS}/run-a/verdict-terms.json:/review-deny/verdict-terms.json:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_PUBLIC_VERDICT_TERMS_FILE=/review-deny/verdict-terms.json" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the terms file is private (0600) and a list" '[[ "$(stat -c %a "${KEYED_RUNS}/run-a/verdict-terms.json")" == 600 ]] && python3 -c "import json,sys; assert isinstance(json.load(open(sys.argv[1])), list)" "${KEYED_RUNS}/run-a/verdict-terms.json"'
+assert_adv "keyed: the owner's claim is mounted read-only for the reviewer, and named in the environment" 'grep -qxF "${KEYED_RUNS}/run-a/review-claim-s2.md:/review-deny/slice-claim.md:ro" "$PR_ROOT/docker-args.txt" && grep -qxF "CFGMS_SLICE_CLAIM_FILE=/review-deny/slice-claim.md" "$PR_ROOT/docker-args.txt"'
+assert_adv "keyed: the claim file holds the claim, and is private (0600)" 'grep -qF "Zq81 invented claim marker sentence." "${KEYED_RUNS}/run-a/review-claim-s2.md" && [[ "$(stat -c %a "${KEYED_RUNS}/run-a/review-claim-s2.md")" == 600 ]]'
+assert_adv "keyed: the claim is in no prompt, no argument and no output" '! grep -qF "Zq81" "$PR_ROOT/prompt.md" "$PR_ROOT/docker-args.txt" "$PR_ROOT/launch-keyed.out"'
+assert_adv "keyed: the prompt gives the WAIT line and says the helper accepts two forms only" 'grep -qF "The review waits for the checks to finish." "$PR_ROOT/prompt.md" && grep -qF "accepts exactly two forms" "$PR_ROOT/prompt.md"'
+assert_adv "keyed: the prompt sends the reviewer to the claim file and says the body is a fixed form" 'grep -qF "/review-deny/slice-claim.md" "$PR_ROOT/prompt.md" && grep -qF "The claim is not in them." "$PR_ROOT/prompt.md"'
+KEYED_RUN_ID=$(sed -n 's/^REVIEW_RUN:4242:\(r[0-9TZ-]*[0-9a-f]\{16\}\):.*$/\1/p' "$PR_ROOT/launch-keyed.out" | head -n 1)
+# the run is still pending, or it was counted already (a keyed run's counted record has the private_findings field)
+assert_adv "keyed: the run is recorded as keyed (start-keyed)" '[[ -n "$KEYED_RUN_ID" ]] && { grep -q "\"keyed\": true" "$PR_ROOT/home/.local/state/cfgms/review-verdicts/pending/${KEYED_RUN_ID}.json" 2>/dev/null || grep -q "\"private_findings\"" "$PR_ROOT/home/.local/state/cfgms/review-verdicts/runs/${KEYED_RUN_ID}.json" 2>/dev/null; }'
+assert_adv "keyed: the container name and the labels hold no key, item or number" '! grep -E "^(--name|--label|cfg-agent-|pr=|story=|mode=|cfg-agent=)" "$PR_ROOT/docker-args.txt" | grep -qE "k7m2q5xa|PVTI_|900[0-9]{6}"'
+assert_adv "keyed: container is labelled story=0" 'grep -qx "story=0" "$PR_ROOT/docker-args.txt"'
+
+# Refused: nothing is launched, and the plain slice prompt is never used.
+KL='[]' keyed_launch k-unknown
+keyed_refused k-unknown work_key_unknown
+assert_adv "keyed: an unknown key reads no item" '! grep -q "get-item" "$PR_ROOT/keyed-calls.txt"'
+KL='[{"item_id":"PVTI_zz000001","work_key":"zzzzzzzz"}]' keyed_launch k-other
+keyed_refused k-other work_key_unknown
+KLF=1 keyed_launch k-listfail
+keyed_refused k-listfail work_keys_unreadable
+KL='not json' keyed_launch k-listbad
+keyed_refused k-listbad work_keys_unreadable
+KL="[{\"item_id\":\"PVTI_zz000001\",\"work_key\":\"k7m2q5xa\"},{\"item_id\":\"PVTI_zz000002\",\"work_key\":\"k7m2q5xa\"}]" keyed_launch k-collide
+keyed_refused k-collide work_key_collision
+KIF=1 keyed_launch k-itemfail
+keyed_refused k-itemfail private_item_unreadable
+KI='' keyed_launch k-itemempty
+keyed_refused k-itemempty private_item_unreadable
+KI='not json' keyed_launch k-itembad
+keyed_refused k-itembad private_item_unreadable
+KI='{"title":"t","body":"A plain body with no marker.","issue_num":null}' keyed_launch k-nomarker
+keyed_refused k-nomarker not_a_private_item
+KI='{"title":"t","body":"<!-- private-security-draft -->\nx","issue_num":5}' keyed_launch k-hasissue
+keyed_refused k-hasissue not_a_private_item
+KR="$PR_ROOT/no-runs" keyed_launch k-noguard
+keyed_refused k-noguard private_guard_unavailable
+make_guard_run "$PR_ROOT/fsm-runs-noclaim" k7m2q5xa "$KEYED_ITEM_ID" run-a noclaim
+KR="$PR_ROOT/fsm-runs-noclaim" keyed_launch k-noclaim
+keyed_refused k-noclaim private_claim_unavailable
+make_guard_run "$PR_ROOT/fsm-runs-nohead" k7m2q5xa "$KEYED_ITEM_ID" run-a "" nohead
+KR="$PR_ROOT/fsm-runs-nohead" keyed_launch k-nohead
+keyed_refused k-nohead private_claim_head_unknown
+make_guard_run "$PR_ROOT/fsm-runs-other" k7m2q5xa PVTI_someotheritem
+KR="$PR_ROOT/fsm-runs-other" keyed_launch k-otherguard
+keyed_refused k-otherguard private_guard_unavailable
+
+# A name in the feature/slice- space that is not the exact keyed form is refused
+# before any prompt: it must not take the story, item or no-story way (a plain
+# prompt, no public-text guard).
+nm=0
+for nearmiss in feature/slice-K7m2q5xa-2 feature/slice-k7m2q9xa-2 feature/slice-k7m2q5xa-0 feature/slice-k7m2q5xa-2-agent feature/slice-short-1 xfeature/slice-k7m2q5xa-2; do
+  nm=$((nm + 1))
+  git -C "$PR_ROOT/origin" branch "$nearmiss" feature/slice-k7m2q5xa-2
+  rm -f "$PR_ROOT/keyed-calls.txt"
+  KEYED_LIST="$KEYED_LIST_OK" KEYED_ITEM="$KEYED_ITEM_OK" CFGMS_FSM_RUNS_DIR="$KEYED_RUNS" run_prompt_launch "$nearmiss" "nearmiss$nm"
+  keyed_refused "nearmiss$nm" keyed_slice_branch
+  assert_adv "near miss '$nearmiss': no item read" '! grep -q "get-item" "$PR_ROOT/keyed-calls.txt" 2>/dev/null'
+done
 
 echo
 echo "--- review-pr: the host capacity lock (Issue #140) ---"
@@ -968,7 +1257,7 @@ esac
 exit 0
 STUB
 chmod +x "$PR_ROOT/bin/lease-lock-helper"
-NCPU_LOCK="$(python3 -c 'import os; print(os.cpu_count() or 1)')"
+NCPU_LOCK=4   # injected (CFGMS_TEST_NCPU): the gate reads no live host figure here
 run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
   local label="$1" running="$2"; shift 2
   printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","labels":[],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"jrdnr"},"mergeStateStatus":"CLEAN"}' "$(git -C "$PR_ROOT/origin" rev-parse feature/story-4242-agent)" > "$PR_ROOT/meta.json"
@@ -980,6 +1269,7 @@ run_lock_launch() {  # run_lock_launch <label> <running agents> [VAR=value...]
     CFGMS_TEST_REPO_ROOT="$PR_ROOT/repo" CFGMS_ADVERSARIAL_REVIEW_GATE=off \
     CFGMS_TEST_PIPELINE_HELPER="$PR_ROOT/bin/lease-lock-helper" \
     CFGMS_AGENT_CAPACITY_GATE=on CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$running" \
+    CFGMS_TEST_NCPU="$NCPU_LOCK" CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_DISK="1000000000000 100000000000" \
     CFGMS_AGENT_MEM_MB=0 CFGMS_AGENT_DISK_GB=0 CFGMS_AGENT_CPU_LOAD=0 \
     CFGMS_AGENT_MEM_CEIL=1.0 CFGMS_AGENT_DISK_CEIL=1.0 CFGMS_AGENT_CPU_CEIL=1.0 \
     CFGMS_VALIDATOR_HOME="$LOCK_HOME" CFGMS_CAPACITY_LOCK_WAIT_SECS=0 \
@@ -1049,7 +1339,7 @@ run_nostory() {
     GH_DIFF_FAIL="${NS_DIFF_FAIL:-}" GH_DEP_NAMES="${NS_DEP_NAMES:-}" \
     CFGMS_SYSTEMD_CREDS_BIN="$PR_ROOT/bin/systemd-creds" CFGMS_AGENT_TOKEN_CRED="${NS_TOKEN_CRED:-$PR_ROOT/token.cred}" \
     PATH="$PR_ROOT/bin:$CONFLICT_STUB_DIR:$PATH" HOME="$PR_ROOT/home" \
-    CFGMS_REVIEW_RECORD_DIR="$PR_ROOT/records" CFGMS_REVIEW_RECORD_DOCKER="$PR_ROOT/bin/docker" \
+    CFGMS_REVIEW_RECORD_DIR="$PR_ROOT/records" CFGMS_REVIEW_RECORD_DOCKER="$PR_ROOT/bin/podman" \
     CFGMS_TEST_COLLAB_PERM="${PERM:-admin}" CFGMS_TEST_CREDS_STATUS="CREDS_OK:test" \
     CFGMS_TEST_REPO_ROOT="$PR_ROOT/repo" CFGMS_ADVERSARIAL_REVIEW_GATE=off \
     CFGMS_TEST_PIPELINE_HELPER="${NS_HELPER:-$SCRIPT_DIR/mock-pipeline-helper.sh}" \
@@ -1092,12 +1382,14 @@ refused claude-untrusted "review_records_unknown"
 assert_adv "claude-untrusted: no pending run is recorded" "[[ ! -e '$PR_ROOT/records/pending' ]]"
 rm -rf "$PR_ROOT/records"
 # two clean counted runs of the head: a third run is refused; a FAIL too
-rec_run() {  # rec_run <n> <verdict>
+rec_run() {  # rec_run <n> <verdict> [<PR body the run was started with>]
   mkdir -p "$PR_ROOT/records/runs"
   chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
   local id="r20261201T000000Z-4242-000000000000000$1"
-  printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"%s","verdict":"%s","findings":0}' \
-    "$NOSTORY_HEAD" "$id" "$2" > "$PR_ROOT/records/runs/$id.json"
+  local body_sha
+  body_sha=$(printf '%s' "${3:-Bump the tooling pointer to c6a0f1a.}" | sha256sum | cut -d' ' -f1)
+  printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","body":"%s","run_id":"%s","verdict":"%s","findings":0,"started_at":"2026-12-01T00:00:0%sZ"}' \
+    "$NOSTORY_HEAD" "$body_sha" "$id" "$2" "$1" > "$PR_ROOT/records/runs/$id.json"
   chmod 600 "$PR_ROOT/records/runs/$id.json"
 }
 rec_run 1 PASS
@@ -1109,8 +1401,57 @@ refused claude-two "head_already_reviewed (claude_dir: two clean reviews recorde
 rm -rf "$PR_ROOT/records"
 rec_run 1 FAIL
 run_nostory claude-fail false "" ".claude/agents/x.md\t\tmodified"
-refused claude-fail "head_already_reviewed (claude_dir: a review FAILED ${NOSTORY_HEAD:0:7})"
+refused claude-fail "head_and_body_already_reviewed (claude_dir: a review FAILED ${NOSTORY_HEAD:0:7} with this PR body)"
 rm -rf "$PR_ROOT/records"
+# A PASS and a FAIL of the head with an older PR body (b1), then the body is
+# edited (cfgms-tooling #205): runs of b1 count for nothing, a review starts.
+rec_run 1 PASS "the claim: one file"
+rec_run 2 FAIL "the claim: one file"
+NS_BODY="the claim: one file" run_nostory claude-b1 false "" ".claude/agents/x.md\t\tmodified"
+refused claude-b1 "head_and_body_already_reviewed (claude_dir: a review FAILED ${NOSTORY_HEAD:0:7} with this PR body)"
+NS_BODY="the claim: two files" run_nostory claude-b2 false "" ".claude/agents/x.md\t\tmodified"
+assert_adv "claude_dir: a FAIL with an older PR body does not block, the run starts with the new body" \
+  "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-claude-b2.out' && ! grep -q 'REVIEW_REFUSED' '$PR_ROOT/launch-claude-b2.out'"
+b2_sha=$(printf '%s' "the claim: two files" | sha256sum | cut -d' ' -f1)
+assert_adv "claude_dir: the run is recorded with the body hash of the new body" \
+  "grep -qF '\"body\": \"${b2_sha}\"' '$PR_ROOT'/records/pending/*.json"
+rm -rf "$PR_ROOT/records"
+# a record from before body hashes (no "body") never counts and never blocks
+mkdir -p "$PR_ROOT/records/runs"; chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
+printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"r20261201T000000Z-4242-0000000000000009","verdict":"FAIL","findings":1}' \
+  "$NOSTORY_HEAD" > "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000009.json"
+chmod 600 "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000009.json"
+run_nostory claude-nobody false "" ".claude/agents/x.md\t\tmodified"
+assert_adv "claude_dir: a FAIL record with no body hash does not block" "grep -q '^REVIEW_DISPATCHED:4242:0:' '$PR_ROOT/launch-claude-nobody.out'"
+rm -rf "$PR_ROOT/records"
+# approval: every review run is recorded, with no verdict folder mounted
+run_nostory approval-rec false "" ".claude/settings.json\t\tmodified"
+assert_adv "approval: the run is recorded and labelled, no verdict folder is mounted" \
+  "grep -qE '^REVIEW_RUN:4242:r[0-9]{8}T[0-9]{6}Z-4242-[0-9a-f]{16}:${NOSTORY_HEAD}\$' '$PR_ROOT/launch-approval-rec.out' && grep -qE '^review_run=r[0-9TZ-]+[0-9a-f]{16}\$' '$PR_ROOT/docker-args.txt' && ! grep -qF ':/review-verdict' '$PR_ROOT/docker-args.txt'"
+rm -rf "$PR_ROOT/records"
+# docker run -d fails: the run's record is dropped only when no review ran
+# (no container with its label, or only a `created` one, which is removed)
+run_fail_case() {  # run_fail_case <label> <DOCKER_RUN_STATE or "">
+  rm -rf "$PR_ROOT/records" "$PR_ROOT/docker-rm.txt"
+  DOCKER_RUN_FAIL=1 DOCKER_RUN_STATE="$2" run_nostory "$1" false "" ".claude/settings.json\t\tmodified"
+}
+pending_runs() { find "$PR_ROOT/records/pending" -name 'r*.json' 2>/dev/null | wc -l; }
+run_fail_case runfail-none ""
+assert_adv "failed docker run, no container: reported, the record is cancelled" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-none.out' && grep -q '^REVIEW_RUN:4242:' '$PR_ROOT/launch-runfail-none.out' && [[ \$(pending_runs) == 0 ]] && [[ -z \$(ls -A '$PR_ROOT/records/outbox') ]]"
+run_fail_case runfail-created created
+assert_adv "failed docker run, only a created container: removed by its id, the record is cancelled" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-created.out' && [[ \$(pending_runs) == 0 ]] && grep -qx 'rm c0ffee' '$PR_ROOT/docker-rm.txt'"
+DOCKER_RM_RC=1 run_fail_case runfail-rmfail created
+assert_adv "failed docker run, the created container cannot be removed (it may have started): the record is kept" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-rmfail.out' && grep -qx 'rm c0ffee' '$PR_ROOT/docker-rm.txt' && [[ \$(pending_runs) == 1 ]]"
+run_fail_case runfail-running running
+assert_adv "failed docker run, but a container is running: the record is kept, nothing removed" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-running.out' && [[ \$(pending_runs) == 1 ]] && [[ ! -e '$PR_ROOT/docker-rm.txt' ]]"
+run_fail_case runfail-unknown fail
+assert_adv "failed docker run, containers cannot be listed: the record is kept" \
+  "grep -q '^LAUNCH_FAILED:' '$PR_ROOT/launch-runfail-unknown.out' && [[ \$(pending_runs) == 1 ]]"
+rm -rf "$PR_ROOT/records" "$PR_ROOT/docker-rm.txt"
 
 # approval: the settings files, ADRs, product intent
 for ap in .claude/settings.json .claude/settings.local.json docs/architecture/decisions/031-x.md docs/product/vision.md; do
@@ -1230,11 +1571,10 @@ watch_case dep-watch-gone "Error: No such object: cfg-agent-review-pr-4242" 1
 assert_adv "lease watcher: wait error, container gone: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 watch_case dep-watch-exited exited 0
 assert_adv "lease watcher: wait error, container exited: the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
-# podman: the detached watcher must ask podman, not the docker binary (which
-# knows none of podman's containers and would say "No such object")
-CFGMS_CONTAINER_RUNTIME=podman STUB_DOCKER_FOREIGN=1 watch_case dep-watch-podman-running running 0
+# the detached watcher asks podman, never a docker binary
+watch_case dep-watch-podman-running running 0
 assert_adv "lease watcher (podman): podman is asked, never docker; container still running: the lease is kept" "grep -qx 'podman wait' '$PR_ROOT/runtime-calls.txt' && grep -qx 'podman inspect' '$PR_ROOT/runtime-calls.txt' && ! grep -q '^docker ' '$PR_ROOT/runtime-calls.txt' && ! grep -q '^lease-release' '$PR_ROOT/lease-calls.txt'"
-CFGMS_CONTAINER_RUNTIME=podman STUB_DOCKER_FOREIGN=1 watch_case dep-watch-podman-gone "Error: no such container cfg-agent-review-pr-4242" 1
+watch_case dep-watch-podman-gone "Error: no such container cfg-agent-review-pr-4242" 1
 assert_adv "lease watcher (podman): podman's lower-case 'no such container': the lease is released" "grep -qx 'lease-release pr-4242' '$PR_ROOT/lease-calls.txt'"
 NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none NS_DEP_NAMES=fail \
   run_nostory dep-nonames false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
@@ -1245,8 +1585,9 @@ refused dep-badname "review_input_unavailable"
 rm -rf "$PR_ROOT/records"
 mkdir -p "$PR_ROOT/records/runs"
 chmod 700 "$PR_ROOT/records" "$PR_ROOT/records/runs"
-printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","run_id":"r20261201T000000Z-4242-0000000000000001","verdict":"PASS","findings":0}' \
-  "$DEP_HEAD" > "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
+printf '{"repo":"cfg-is/cfgms","pr":4242,"head":"%s","body":"%s","run_id":"r20261201T000000Z-4242-0000000000000001","verdict":"PASS","findings":0}' \
+  "$DEP_HEAD" "$(printf '%s' "Bump the tooling pointer to c6a0f1a." | sha256sum | cut -d' ' -f1)" \
+  > "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
 chmod 600 "$PR_ROOT/records/runs/r20261201T000000Z-4242-0000000000000001.json"
 NS_BRANCH=dependabot/go_modules/x-1 NS_AUTHOR=app/dependabot PERM=none \
   run_nostory dep-one false "" "go.mod\t\tmodified" "go.sum\t\tmodified"
@@ -1338,8 +1679,10 @@ assert_adv "class hook: product code wins" '[[ "$("$DISPATCH" _test-no-story-cla
 echo
 echo "--- every external-PR release check is bound to the head acted on (Issue #5401) ---"
 
-# Real CLIs end to end. The gh stub answers by args: a headRefOid-only --jq
-# query (po-act) returns $B_HEAD_NOW; `pr view` returns the $B_FIXTURE JSON;
+# Real CLIs end to end. The gh stub answers by args: po-act's one read of the
+# head commit and branch returns $B_HEAD_NOW and a story branch; a
+# headRefOid-only --jq query returns $B_HEAD_NOW; `pr view` returns the
+# $B_FIXTURE JSON;
 # `pr list` returns $B_LIST; collaborator lookups return read (external).
 # The release hooks say maintainer "maint" approved SHA A only. docker records
 # any `run`, so "starts no container" is a file-existence check.
@@ -1351,23 +1694,24 @@ cat > "$BH_ROOT/bin/gh" <<'STUB'
 args="$*"
 case "$args" in
   "pr list"*) printf '%s' "$B_LIST"; exit 0 ;;
+  "pr view"*headRefOid,headRefName*) printf '%s\t%s\n' "$B_HEAD_NOW" feature/story-4242-agent; exit 0 ;;
   "pr view"*"--jq"*) printf '%s\n' "$B_HEAD_NOW"; exit 0 ;;
   "pr view"*) cat "$B_FIXTURE"; exit 0 ;;
   *collaborators*permission*) echo "${B_PERM:-read}"; exit 0 ;;
   *) exit 0 ;;
 esac
 STUB
-cat > "$BH_ROOT/bin/docker" <<'STUB'
+cat > "$BH_ROOT/bin/podman" <<'STUB'
 #!/usr/bin/env bash
 [[ "${1:-}" == run ]] && echo run >> "$BH_ROOT/docker-run.log"
 exit 0
 STUB
-chmod +x "$BH_ROOT/bin/gh" "$BH_ROOT/bin/docker"
+chmod +x "$BH_ROOT/bin/gh" "$BH_ROOT/bin/podman"
 SHA_A="$REL_SHA_A"; SHA_B="$REL_SHA_B"
 SHA_C=cccccccccccccccccccccccccccccccccccccccc
 
 # Throwaway origin whose PR branch tip is the SHA the clone will find.
-git init -q -b "${CFGMS_BASE_BRANCH:-develop}" "$BH_ROOT/origin"
+git init -q -b "${CFGMS_BASE_BRANCH:-main}" "$BH_ROOT/origin"
 git -C "$BH_ROOT/origin" config user.email t@example.com
 git -C "$BH_ROOT/origin" config user.name t
 git -C "$BH_ROOT/origin" commit -q --allow-empty -m init
@@ -1381,7 +1725,7 @@ cp "$ADV_ROOT/.claude/tooling/scripts/project-queue.sh" "$BH_ROOT/repo/.claude/t
 bh_run() {
   local author="$1" fixture_head="$2" live="$3" approved="$4"; shift 4
   printf '{"state":"OPEN","headRefName":"feature/story-4242-agent","headRefOid":"%s","body":"Fixes #4242","baseRefName":"%s","labels":[{"name":"human-reviewed:ok"}],"headRepositoryOwner":{"login":"cfg-is"},"author":{"login":"%s"},"mergeStateStatus":"CLEAN"}' \
-    "$fixture_head" "${CFGMS_BASE_BRANCH:-develop}" "$author" > "$BH_ROOT/pr.json"
+    "$fixture_head" "${CFGMS_BASE_BRANCH:-main}" "$author" > "$BH_ROOT/pr.json"
   rm -f "$BH_ROOT/docker-run.log"; rm -rf "$BH_ROOT/wt"/*
   ADV_CALLS=/dev/null BH_ROOT="$BH_ROOT" B_FIXTURE="$BH_ROOT/pr.json" B_HEAD_NOW="$live" \
     B_LIST="${B_LIST:-}" PATH="$BH_ROOT/bin:$PATH" HOME="$BH_ROOT/home" \

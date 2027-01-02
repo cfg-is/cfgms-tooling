@@ -82,8 +82,9 @@ TMPWT="$(mktemp -d)"
 trap 'rm -rf "$TMPWT"' EXIT
 
 # ---------------------------------------------------------------------------
-# Stub gh on PATH. po-act.sh reads the PR head (headRefOid) before every
-# dispatch (Issue #5401), so the tests need a deterministic head. GH_HEAD is the
+# Stub gh on PATH. po-act.sh reads the PR head (headRefOid, and the head
+# branch in the same call) before every dispatch (Issue #5401), so the tests
+# need a deterministic head. GH_HEAD is the
 # PR's live head; GH_FIXTURE is the author/labels JSON for `gh pr view`.
 # ---------------------------------------------------------------------------
 GH_BIN="$TMPWT/ghbin"
@@ -92,6 +93,8 @@ cat > "$GH_BIN/gh" <<'GH_EOF'
 #!/usr/bin/env bash
 args="$*"
 case "$args" in
+  *headRefOid,headRefName*)
+    printf '%s\t%s\n' "${GH_HEAD-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}" feature/story-4242-agent; exit 0 ;;
   *headRefOid*) printf '%s\n' "${GH_HEAD-aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa}"; exit 0 ;;
   *headRefName,body*) printf '{"headRefName":"feature/story-4242-agent","body":""}\n'; exit 0 ;;
   *collaborators*permission*) echo "${GH_PERM:-read}"; exit 0 ;;

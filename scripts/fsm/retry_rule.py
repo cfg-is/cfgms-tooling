@@ -167,9 +167,11 @@ class NoteError(Exception):
 
 def _read_bounded(path, prefix):
     """The bytes of a plain file (not a link), UTF-8 text, not empty, at most
-    NOTE_MAX_BYTES. NoteError(<prefix>_<why>) otherwise."""
+    NOTE_MAX_BYTES. NoteError(<prefix>_<why>) otherwise. O_NONBLOCK: a FIFO
+    put in the file's place (an owner can write the memory folder, wake.py)
+    is refused as not_a_file instead of blocking the open."""
     try:
-        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW)
+        fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
     except OSError:
         raise NoteError(f"{prefix}_unreadable")
     try:

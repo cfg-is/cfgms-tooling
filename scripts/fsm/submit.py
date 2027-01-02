@@ -51,6 +51,9 @@ SUBJECT_CAP = 1024
 CLAIM_CAP = 64 * 1024
 SUBJECT_MAX_CHARS = 150
 MAX_SLICE = 999
+#: the reason of `--brings-back`: the same limits as `--unchecked`
+BRINGS_BACK_MIN = 10
+BRINGS_BACK_MAX = 300
 #: Directory entries looked at in one scan. A slice has at most
 #: DEFAULT_ROUND_BUDGET rounds, so a real epic stays far below this.
 MAX_ENTRIES = 512
@@ -84,6 +87,9 @@ class Request:
     builds_on: int
     subject: str
     claim: str
+    #: `slice-submit --brings-back "<why>"`: the owner brings back, on purpose,
+    #: content that a merged slice took out. "" without the flag.
+    brings_back: str = ""
 
 
 @dataclass(frozen=True)
@@ -201,6 +207,14 @@ def _parse(dirname, slice_no, dfd):
         return refuse("--builds-on must be a slice number")
     if builds_on == slice_no:
         return refuse(f"slice {slice_no} cannot build on itself")
+    why = req.get("brings_back")
+    if why is None:
+        why = ""
+    if not isinstance(why, str) or (why and not (
+            BRINGS_BACK_MIN <= len(why.strip()) <= BRINGS_BACK_MAX
+            and all(32 <= ord(c) < 127 for c in why))):
+        return refuse(f"--brings-back needs a reason of {BRINGS_BACK_MIN} to {BRINGS_BACK_MAX} "
+                      f"printable ASCII characters")
     subject_raw, problem = _read_at(dfd, "subject.txt", SUBJECT_CAP)
     if problem:
         return refuse(f"subject.txt: {problem}")
@@ -213,7 +227,7 @@ def _parse(dirname, slice_no, dfd):
         return refuse(f"claim.md: {problem}")
     if not claim.strip():
         return refuse("claim.md is empty")
-    return Request(dirname, slice_no, rid, base, builds_on, subject, claim), None
+    return Request(dirname, slice_no, rid, base, builds_on, subject, claim, why.strip()), None
 
 
 def scan(out_dir, seen=()):

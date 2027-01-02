@@ -1,0 +1,202 @@
+#!/usr/bin/env python3
+"""owner-wait: one command that waits, in place of many short looks.
+
+    owner-wait [--slice <n>]... [--branch <name>[=<sha>]]...
+               [--file <path> --match <regex>] [--pid <pid>]...
+               [--minutes <m>]
+
+It returns at the first of the things you name, and prints which one:
+
+  --slice    the slice wants you (REJECTED, STALE, NEEDS_OWNER) or is at its
+             end (MERGED, CLOSED, FAILED). True at the start counts.
+  --branch   the local branch in /workspace is not at <sha>. Without <sha>:
+             not where it was when the command started.
+  --file     a line of the file matches --match. The file may come later or
+             be written again. A line that is there at the start counts. A last
+             line without a line end counts when it did not change for 6 looks
+             (30 seconds).
+  --pid      the process is gone. Name the process of a background command
+             together with its log, so that a crash ends the wait too.
+  --minutes  the longest wait: at most 50, default 45. Your prompt cache lives
+             one hour; a longer wait would pay for the whole context again. A
+             turn has 180 minutes in all; the time limit does not wait for you.
+
+Give the Bash call a timeout above the wait: `timeout: 3300000` (55 minutes).
+
+Exit code: 0 one of the things happened; 2 wrong arguments; 3 time over.
+
+When only a slice result is left to wait for, do not use this command: end
+your turn. The supervisor wakes you, and the wait costs nothing.
+"""
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import time
+
+CONTEXT = os.environ.get("CFGMS_FSM_CONTEXT") or "/fsm/context"
+WORKSPACE = os.environ.get("CFGMS_FSM_WORKSPACE") or "/workspace"
+#: scripts/fsm/slices.py OWNER_TURN and TERMINAL, repeated here: this command
+#: is baked into the agent image on its own. A test compares the two.
+RETURN_STATES = frozenset({"REJECTED", "STALE", "NEEDS_OWNER", "MERGED", "CLOSED", "FAILED"})
+DEFAULT_MINUTES = 45
+MAX_MINUTES = 50
+POLL_SECS = float(os.environ.get("CFGMS_OWNER_WAIT_POLL_SECS") or 5)
+READ_CHUNK = 8 * 1024 * 1024
+#: The bytes before the read position that show whether a log was written again.
+MARK = 256
+#: A program that buffers its output can stop in the middle of a line. So a line
+#: without a line end counts only after this many looks with no change.
+QUIET_LOOKS = 6
+#: The most that is kept of a line without a line end.
+REST_CAP = 1024 * 1024
+
+
+def fail(text):
+    print(f"owner-wait: {text}", file=sys.stderr)
+    sys.exit(2)
+
+
+def slice_check(n):
+    folder = os.path.join(CONTEXT, "slices", str(n))
+    if not os.path.isdir(folder):
+        fail(f"slice {n} was never submitted: there is no {folder}")
+
+    def check():
+        try:
+            with open(os.path.join(folder, "status.json"), encoding="utf-8") as f:
+                d = json.load(f)
+        except (OSError, ValueError):
+            return None
+        if isinstance(d, dict) and d.get("state") in RETURN_STATES:
+            return f"slice {n} round {d.get('round')}: {d['state']} {d.get('reason') or ''}".rstrip()
+        return None
+    return check
+
+
+def branch_sha(name):
+    """The commit of a local branch, "" when there is no such branch, None when
+    git could not say."""
+    r = subprocess.run(["git", "-C", WORKSPACE, "rev-parse", "--verify", "--quiet",
+                        f"refs/heads/{name}"], capture_output=True, text=True)
+    if r.returncode == 0:
+        return r.stdout.strip()
+    return "" if r.returncode == 1 else None
+
+
+def branch_check(arg):
+    name, _, base = arg.partition("=")
+    now = branch_sha(name)
+    if now is None:
+        fail(f"git cannot read {WORKSPACE}")
+    if not now:
+        fail(f"no local branch {name!r} in {WORKSPACE}")
+    if base and not re.fullmatch(r"[0-9a-f]{7,40}", base):
+        fail(f"{base!r} is not a commit sha")
+    base = base or now
+
+    def check():
+        sha = branch_sha(name)
+        if sha is None or sha.startswith(base):
+            return None
+        return f"branch {name}: now {sha[:12] or 'gone'}"
+    return check
+
+
+def file_check(path, pattern):
+    pos, mark, rest, quiet = 0, b"", b"", 0
+
+    def match(line):
+        text = line.decode("utf-8", "replace")
+        return f"{path}: {text[:300]}" if pattern.search(text) else None
+
+    def check():
+        nonlocal pos, mark, rest, quiet
+        try:
+            with open(path, "rb") as f:
+                f.seek(pos - len(mark))
+                if f.read(len(mark)) != mark:  # written again from the start
+                    pos, mark, rest, quiet = 0, b"", b"", 0
+                    f.seek(0)
+                quiet += 1
+                while data := f.read(READ_CHUNK):
+                    quiet = 0
+                    pos += len(data)
+                    mark = (mark + data)[-MARK:]
+                    *whole, rest = (rest + data).split(b"\n")
+                    for line in whole:
+                        if hit := match(line):
+                            return hit
+                    rest = rest[-REST_CAP:]
+        except OSError:
+            return None
+        # The last line may still grow: exit=1 can become exit=127.
+        return match(rest) if rest and quiet >= QUIET_LOOKS else None
+    return check
+
+
+def pid_start(pid):
+    """The start time of a process, or None when it is gone. A finished process
+    whose parent has not collected it is a zombie: gone."""
+    try:
+        with open(f"/proc/{pid}/stat", encoding="utf-8", errors="replace") as f:
+            fields = f.read().rpartition(")")[2].split()
+        return None if fields[0] in ("Z", "X") else fields[19]
+    except (OSError, IndexError):
+        return None
+
+
+def pid_check(pid):
+    first = pid_start(pid)
+
+    def check():
+        now = pid_start(pid)
+        return f"process {pid} is gone" if now is None or now != first else None
+    return check
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="owner-wait", allow_abbrev=False,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter,
+                                 description=__doc__)
+    ap.add_argument("--slice", type=int, action="append", default=[])
+    ap.add_argument("--branch", action="append", default=[])
+    ap.add_argument("--file")
+    ap.add_argument("--match")
+    ap.add_argument("--pid", type=int, action="append", default=[])
+    ap.add_argument("--minutes", type=float, default=DEFAULT_MINUTES)
+    args = ap.parse_args()
+    if bool(args.file) != bool(args.match):
+        fail("--file and --match go together")
+    if not 0 < args.minutes <= MAX_MINUTES:  # also refuses nan
+        fail(f"--minutes is at most {MAX_MINUTES}")
+    checks = [slice_check(n) for n in args.slice] + [branch_check(b) for b in args.branch]
+    if args.file:
+        try:
+            checks.append(file_check(args.file, re.compile(args.match)))
+        except re.error as e:
+            fail(f"--match is not a regular expression: {e}")
+    checks += [pid_check(p) for p in args.pid]
+    if not checks:
+        fail("name at least one thing to wait for")
+
+    print(f"owner-wait: waiting, {args.minutes:g} min at most", flush=True)
+    start = time.monotonic()
+    while True:
+        hits = [h for h in (c() for c in checks) if h]
+        spent = time.monotonic() - start
+        if hits:
+            print("\n".join(hits))
+            print(f"owner-wait: waited {spent / 60:.1f} min")
+            return 0
+        left = args.minutes * 60 - spent
+        if left <= 0:
+            print(f"owner-wait: nothing happened in {args.minutes:g} min")
+            return 3
+        time.sleep(min(POLL_SECS, left))
+
+
+if __name__ == "__main__":
+    sys.exit(main())

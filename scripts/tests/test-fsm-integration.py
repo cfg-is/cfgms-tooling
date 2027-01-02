@@ -35,6 +35,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import fsm_testlib as L  # noqa: E402
 
 import runindex  # noqa: E402
+import workkey  # noqa: E402
 import state as statemod  # noqa: E402
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import preflight_testenv  # noqa: E402,F401  (no host validator gate or home)
@@ -111,8 +112,15 @@ class TestRunIndex(unittest.TestCase):
     def setUp(self):
         self.root = Path(L.tempfile.mkdtemp(prefix="fsm-idx-"))
         self.base = self.root / "runs"
+        # gc prunes the validator shared cache: never the host's real one
+        self._vhome = os.environ.get("CFGMS_VALIDATOR_HOME")
+        os.environ["CFGMS_VALIDATOR_HOME"] = str(self.root / "validator-home")
 
     def tearDown(self):
+        if self._vhome is None:
+            os.environ.pop("CFGMS_VALIDATOR_HOME", None)
+        else:
+            os.environ["CFGMS_VALIDATOR_HOME"] = self._vhome
         L.shutil.rmtree(self.root, ignore_errors=True)
 
     def test_classification(self):
@@ -512,6 +520,99 @@ class TestRunIndex(unittest.TestCase):
         self.assertEqual([n["cache_dropped"] for n in notes], [True])
         self.assertTrue(r.p("state.jsonl").is_file())
 
+    def _shared_root(self, now):
+        """A temp validator root whose shared/ holds an old generation, a
+        fresh one and an old one with no .last-used. Returns (root, gens,
+        expected bytes of each removable generation)."""
+        vroot = self.root / "vroot"
+        shared = vroot / "shared"
+        old_t = now - 7 * 3600            # past the 6h keep time
+        new_t = now - 1 * 3600            # inside it
+        gens = {"old": shared / "20261201-aaaaaaaaaaaa",
+                "fresh": shared / "20261213-bbbbbbbbbbbb",
+                "nostamp": shared / "20261130-cccccccccccc"}
+        for key, g in gens.items():
+            (g / "go-build" / "ab").mkdir(parents=True)
+            (g / "go-build" / "ab" / "entry").write_text("x" * (100 if key == "old" else 40))
+            (g / "staticcheck").mkdir()
+        (gens["old"] / ".last-used").write_text("123")
+        os.utime(gens["old"] / ".last-used", (old_t, old_t))
+        (gens["fresh"] / ".last-used").write_text("456")
+        os.utime(gens["fresh"] / ".last-used", (new_t, new_t))
+        os.utime(gens["nostamp"], (old_t, old_t))
+        return vroot, gens, {gens["old"].name: 103, gens["nostamp"].name: 40}
+
+    def test_gc_prunes_validator_shared_generations_idle_past_keep_time(self):
+        now = time.time()
+        vroot, gens, want = self._shared_root(now)
+        lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust", validator_root=vroot)
+        self.assertFalse(os.path.lexists(gens["old"]))
+        self.assertFalse(os.path.lexists(gens["nostamp"]))
+        self.assertEqual((gens["fresh"] / "go-build" / "ab" / "entry").read_text(), "x" * 40)
+        self.assertTrue((gens["fresh"] / ".last-used").is_file())
+        got = sorted(l for l in lines if l.startswith("CLEANED:validator-shared:"))
+        self.assertEqual(got, sorted(f"CLEANED:validator-shared:{n}:{b}" for n, b in want.items()))
+
+    def test_gc_dry_run_reports_validator_shared_generations_and_removes_none(self):
+        now = time.time()
+        vroot, gens, want = self._shared_root(now)
+        lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust", validator_root=vroot,
+                            dry_run=True)
+        got = sorted(l for l in lines if l.startswith("CLEANED:validator-shared:"))
+        self.assertEqual(got, sorted(f"CLEANED:validator-shared:{n}:{b}" for n, b in want.items()))
+        for g in gens.values():
+            self.assertTrue((g / "go-build" / "ab" / "entry").is_file(), g.name)
+
+    def test_gc_never_follows_a_symlink_in_validator_shared(self):
+        now = time.time()
+        old_t = now - 7 * 3600
+        vroot = self.root / "vroot"
+        (vroot / "shared").mkdir(parents=True)
+        outside = self.root / "outside"
+        (outside / "go-build").mkdir(parents=True)
+        (outside / "go-build" / "keep").write_text("host data")
+        (outside / ".last-used").write_text("1")
+        for p in (outside / ".last-used", outside / "go-build", outside):
+            os.utime(p, (old_t, old_t))
+        link = vroot / "shared" / "20261201-dddddddddddd"
+        os.symlink(outside, link)
+        # an old generation holding a link to the same host folder: the link
+        # goes with the generation, the folder it points at stays
+        gen = vroot / "shared" / "20261201-eeeeeeeeeeee"
+        gen.mkdir()
+        os.symlink(outside, gen / "go-build")
+        os.utime(gen, (old_t, old_t), follow_symlinks=False)
+        for dry in (True, False):
+            lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust",
+                                validator_root=vroot, dry_run=dry)
+            shared = [l for l in lines if l.startswith("CLEANED:validator-shared:")]
+            self.assertEqual(shared, [f"CLEANED:validator-shared:{gen.name}:0"], dry)
+        self.assertTrue(os.path.islink(link))
+        self.assertEqual(os.readlink(link), str(outside))
+        self.assertFalse(os.path.lexists(gen))
+        self.assertEqual((outside / "go-build" / "keep").read_text(), "host data")
+        self.assertEqual((outside / ".last-used").read_text(), "1")
+        self.assertEqual(sorted(os.listdir(outside)), [".last-used", "go-build"])
+
+    def test_gc_leaves_a_symlinked_validator_shared_folder_alone(self):
+        now = time.time()
+        old_t = now - 7 * 3600
+        target = self.root / "elsewhere"
+        (target / "20261201-ffffffffffff" / "go-build").mkdir(parents=True)
+        os.utime(target / "20261201-ffffffffffff", (old_t, old_t))
+        vroot = self.root / "vroot"
+        vroot.mkdir()
+        os.symlink(target, vroot / "shared")
+        lines = runindex.gc(self.base, now=now, trust_base=self.root / "trust", validator_root=vroot)
+        self.assertEqual([l for l in lines if "validator-shared" in l], [])
+        self.assertTrue((target / "20261201-ffffffffffff" / "go-build").is_dir())
+
+    def test_gc_without_validator_shared_folder_is_quiet(self):
+        lines = runindex.gc(self.base, trust_base=self.root / "trust",
+                            validator_root=self.root / "no-such-root")
+        self.assertEqual([l for l in lines if "validator-shared" in l], [])
+        self.assertFalse((self.root / "no-such-root").exists())
+
     def test_protected_session_dirs(self):
         live = make_run(self.base, "story-4-live", {"key": "story-4"}, [("PREPARE", "gates_ok", "AGENT")],
                         heartbeat=1)
@@ -700,7 +801,7 @@ class TestPoActDispatch(Integration):
         self.assertIsNotNone(rid, out)
         params = json.loads((self.f.run_dir(rid) / "run.json").read_text())
         self.assertEqual((params["mode"], params["item_id"], params["lease_key"], params["lease_handoff"]),
-                         ("issue", L.ITEM, f"story-{L.ITEM}", True))
+                         ("issue", L.ITEM, workkey.item_lease_key("story", L.ITEM), True))
         d = self.wait_done(rid)
         self.assertEqual(d["state"], "REPORT")
         # the old launch path is gone: no legacy container, no GH_TOKEN in any docker run
@@ -720,8 +821,9 @@ class TestPoActDispatch(Integration):
         self.assertEqual([r["container"] for r in self.f.state_records(rid, "agent_launched")],
                          ["cfg-agent-42"])
         # the lease po-act acquired is released by the run, exactly once
-        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", f"story-{L.ITEM}", "21600"]])
-        self.assertEqual(self.helper("lease-release"), [["lease-release", f"story-{L.ITEM}"]])
+        key = workkey.item_lease_key("story", L.ITEM)
+        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", key, "21600"]])
+        self.assertEqual(self.helper("lease-release"), [["lease-release", key]])
         self.assertTrue(self.f.remote_head(BRANCH))
 
     def test_dispatch_returns_while_the_run_continues(self):
@@ -795,7 +897,7 @@ class TestPoActDispatch(Integration):
         self.assertIn(f"ROLLED_BACK:{L.ITEM} -> Ready", out)
         self.assertEqual(self.board_status(), "Ready")
         # REFUSED with a handed-off lease: the run released it
-        self.assertEqual(self.helper("lease-release"), [["lease-release", f"story-{L.ITEM}"]])
+        self.assertEqual(self.helper("lease-release"), [["lease-release", workkey.item_lease_key("story", L.ITEM)]])
 
     def test_credentials_deferral_exit_10(self):
         rc, out = self.poact("dispatch", "42", FSM_FAKE_CLAUDE_TOKEN="")
@@ -831,7 +933,7 @@ class TestPoActDispatch(Integration):
         self.f.plan({"agent": [[{"op": "sleep", "secs": "2"}] + GOOD]})
         p = subprocess.Popen([sys.executable, str(L.SUPERVISOR), "run", "issue", "42", "--model", "m",
                               "--effort", "e", "--item-id", L.ITEM, "--lease-key", f"story-{L.ITEM}"],
-                             env=self.env(), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                             env=self.env(FSM_FAKE_LEGACY_LEASE="me"), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                              cwd=str(self.f.root))
         rid = None
         end = time.time() + 60
@@ -850,7 +952,8 @@ class TestPoActDispatch(Integration):
             time.sleep(0.1)
         self.assertEqual(runindex.describe(rid, base=self.f.runs)["status"], "crashed")
         self.set_board(status="In Progress")     # the story is still claimed
-        rc, out = self.poact("dispatch", "resume", rid)
+        # a run of an older tooling copy, its old-form key still held here
+        rc, out = self.poact("dispatch", "resume", rid, FSM_FAKE_LEGACY_LEASE="me")
         self.assertEqual(rc, 0, out)
         self.assertIn(f"FSM_RESUMED:{rid}", out)
         self.assertEqual(self.wait_done(rid)["state"], "REPORT", self.f.path_states(rid))
@@ -1106,7 +1209,8 @@ class TestReviewFixes(Integration):
         s["issues"]["42"]["state"] = "CLOSED"
         self.f.gh(s)
         self.set_board(status="In Progress")
-        rc, out = self.poact("dispatch", "resume", r.run_id)
+        # the run's old-form key, still held by this host
+        rc, out = self.poact("dispatch", "resume", r.run_id, FSM_FAKE_LEGACY_LEASE="me")
         self.assertEqual(rc, 0, out)
         self.assertIn(f"FSM_ABANDONED:{r.run_id}:story_closed:lease=released", out)
         d = runindex.describe(r.run_id, base=self.f.runs)
@@ -1156,8 +1260,58 @@ class TestReviewFixes(Integration):
                              CFGMS_TEST_FSM_SUPERVISOR=str(dead))
         self.assertEqual(rc, 1, out)
         self.assertIn(f"FSM_RESUME_FAILED:{r.run_id}:exit_1", out)
-        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", f"story-{L.ITEM}", "21600"]])
-        self.assertEqual(self.helper("lease-release"), [["lease-release", f"story-{L.ITEM}"]])
+        # the old-form key of the run was free: the resume took the hashed one
+        key = workkey.item_lease_key("story", L.ITEM)
+        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", key, "21600"]])
+        self.assertEqual(self.helper("lease-release"), [["lease-release", key]])
+
+    # --- a run made before item leases were hashed ------------------------------
+    def resume_dead(self, **env):
+        r = self.crashed()
+        self.set_board(status="In Progress")
+        dead = self.f.root / "dead-sup.py"
+        dead.write_text("import sys\nsys.exit(1)\n")
+        rc, out = self.poact("dispatch", "resume", r.run_id, CFGMS_TEST_FSM_SUPERVISOR=str(dead), **env)
+        params = json.loads((self.f.runs / r.run_id / "run.json").read_text())
+        return r, rc, out, params
+
+    def test_resume_with_an_old_key_goes_on_under_the_hashed_key(self):
+        key = workkey.item_lease_key("story", L.ITEM)
+        r, rc, out, params = self.resume_dead(FSM_FAKE_LEASE="free")
+        self.assertIn(f"FSM_RESUME_NOTE:{r.run_id}:lease_key_hashed", out)
+        self.assertEqual(params["lease_key"], key)
+        self.assertEqual(self.helper("lease-acquire"), [["lease-acquire", key, "21600"]])
+        self.assertNotIn(f"story-{L.ITEM}", json.dumps(self.helper("lease-acquire")))
+
+    def test_resume_keeps_an_old_key_this_host_still_holds(self):
+        r, rc, out, params = self.resume_dead(FSM_FAKE_LEGACY_LEASE="me")
+        self.assertEqual(params["lease_key"], f"story-{L.ITEM}")
+        self.assertEqual(self.helper("lease-acquire"), [])
+        self.assertEqual([a[:2] for a in self.helper("lease-renew")], [["lease-renew", f"story-{L.ITEM}"]])
+        self.assertNotIn("lease_key_hashed", out)
+
+    def test_resume_refused_when_another_host_holds_the_old_key_or_it_is_unreadable(self):
+        for state, why in (("other", "lease_other"), ("error", "lease_error")):
+            with self.subTest(state=state):
+                r, rc, out, params = self.resume_dead(FSM_FAKE_LEGACY_LEASE=state)
+                self.assertEqual(rc, 3, out)
+                self.assertIn(f"FSM_RESUME_REFUSED:{r.run_id}:{why} (old-form lease)", out)
+                self.assertEqual(params["lease_key"], f"story-{L.ITEM}")
+                self.assertEqual(self.helper("lease-acquire"), [])
+                for f in self.f.runs.iterdir():
+                    if f.is_dir() and f.name.startswith("story-42"):
+                        subprocess.run(["rm", "-rf", str(f)], check=True)
+
+    def test_a_start_skips_while_another_host_holds_the_old_key(self):
+        self.set_board(status="Ready")
+        rc, out = self.poact("dispatch", "42", FSM_FAKE_LEGACY_LEASE="other")
+        self.assertEqual(rc, 0, out)
+        self.assertIn("DISPATCH_SKIPPED:42:lease_held (old-form story lease)", out)
+        self.assertEqual(self.helper("lease-acquire"), [])
+        self.assertEqual(self.board_status(), "Ready")
+        rc, out = self.poact("dispatch", "42", FSM_FAKE_LEGACY_LEASE="error")
+        self.assertEqual(rc, 3, out)
+        self.assertIn("DISPATCH_REFUSED:42:lease_unreadable (old-form story lease)", out)
 
     # --- M1(b): crash TTL and cleanup abandon -----------------------------------
     def test_crashed_past_ttl_is_abandoned_and_gcd(self):

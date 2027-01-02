@@ -4,8 +4,13 @@ every git call to $FSM_FAKE_GITLOG, then runs the real git."""
 import json, os, sys
 log = os.environ.get("FSM_FAKE_GITLOG")
 if log:
-    with open(log, "a") as fh:
-        fh.write(json.dumps({"cwd": os.getcwd(), "GIT_DIR": os.environ.get("GIT_DIR"),
-                             "GIT_WORK_TREE": os.environ.get("GIT_WORK_TREE"),
-                             "argv": sys.argv[1:]}) + "\n")
+    # one os.write of the whole line on an O_APPEND descriptor (#189)
+    line = json.dumps({"cwd": os.getcwd(), "GIT_DIR": os.environ.get("GIT_DIR"),
+                       "GIT_WORK_TREE": os.environ.get("GIT_WORK_TREE"),
+                       "argv": sys.argv[1:]}) + "\n"
+    fd = os.open(log, os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o644)
+    try:
+        os.write(fd, line.encode())
+    finally:
+        os.close(fd)
 os.execv("/usr/bin/git", ["git"] + sys.argv[1:])

@@ -78,6 +78,7 @@ if str(HERE) not in sys.path:
     sys.path.insert(0, str(HERE))
 
 import adapters                      # noqa: E402
+import runtime                       # noqa: E402
 import agent_session                 # noqa: E402
 import basebranch                    # noqa: E402
 import gitops                        # noqa: E402
@@ -91,6 +92,8 @@ import snapshot                      # noqa: E402
 import state as statemod             # noqa: E402
 import transitions as T              # noqa: E402
 import validator                     # noqa: E402
+import wake                          # noqa: E402
+import workkey                       # noqa: E402
 
 EXIT_OK, EXIT_FAILED, EXIT_USAGE, EXIT_REFUSED, EXIT_LOCKED = 0, 1, 2, 3, 4
 EXIT_CREDS_DEFERRED, EXIT_INTERRUPTED = 10, 75
@@ -862,7 +865,9 @@ class Supervisor:
                              None, p.get("lease_key"), self.run.run_id, "validate", n)
         res = validator.run_validator(self.svc.docker, argv, name,
                                       int(p.get("validate_timeout_min", validator.DEFAULT_TIMEOUT_MIN)),
-                                      self.run.p("logs", f"validate-{n}.log"))
+                                      self.run.p("logs", f"validate-{n}.log"),
+                                      flakes=getattr(getattr(self.svc, "gh", None),
+                                                     "open_flake_issues", None))
         report.ledger_exit(name, self.mode, res["exit_code"], self.run.run_id, "validate", n,
                            res["duration_seconds"])
         shutil.rmtree(vdir / "repo", ignore_errors=True)
@@ -876,7 +881,7 @@ class Supervisor:
             x["validated"] = {"base": base, "tree": tree, **rec}
             return "pass", info
         if res["verdict"] == "fail":
-            tail = "\n".join(res["log_tail"].splitlines()[-200:])
+            tail = res["log_tail"]           # at most 20000 characters, the failure excerpt first
             self.wtext("failure-next.md", "# Validation failed\n\n`make test-agent-complete` "
                                           f"exited {res['exit_code']}. Log tail:\n\n```\n{tail}\n```\n")
             return "fail", info
@@ -1277,6 +1282,19 @@ def _params_from_args(a):
                  memory_dir=_abs(a.memory_dir or os.environ.get("CFGMS_MEMORY_DIR")),
                  turn_timeout_min=int(os.environ.get("CFGMS_FSM_OWNER_TURN_TIMEOUT_MIN", "180")),
                  round_budget=int(os.environ.get("CFGMS_FSM_SLICE_ROUND_BUDGET", "3")))
+        # A run that builds a private item (fsm/workkey.py): the public token
+        # and the internal number must agree, and a number in the private
+        # range needs the token. epic.py checks the pair again at PREPARE and
+        # on every resume (workkey.check_params).
+        tok = getattr(a, "private_token", None)
+        if tok is not None:
+            if not workkey.is_token(tok):
+                raise SystemExit("--private-token: not a public token")
+            if workkey.number_of(tok) != int(t):
+                raise SystemExit("--private-token does not give this epic number")
+            p.update(private=True, public_token=tok)
+        elif workkey.is_private_number(int(t)):
+            raise SystemExit("an epic number in the private range needs --private-token")
         # orc's retry after a FAILED run: the preflight reads it from the run
         # index (retry_rule.retry_states)
         rec = _retry_record_from_args(a)
@@ -1291,6 +1309,8 @@ def _params_from_args(a):
         raise SystemExit(f"unknown mode {mode}")
     if mode != EPIC_MODE and (getattr(a, "retry_kind", None) or getattr(a, "person_start", None)):
         raise SystemExit("--retry-kind and --person-start are for epic mode only")
+    if mode != EPIC_MODE and getattr(a, "private_token", None) is not None:
+        raise SystemExit("--private-token is for epic mode only")
     if a.container_target:
         p["target"] = agent_session.validate_target(a.container_target)
     agent_session.validate_target(p["target"])
@@ -1350,6 +1370,13 @@ TOOLING_SNAPSHOT_FILES = (
     # po-cycle-preflight.py imports it and agent-dispatch.sh runs it (the
     # deterministic gate of a Dependabot PR)
     "scripts/dependabot_gate.py",
+    # the host gh usage log (#172): supervisor.py and the preflight activate
+    # it, and the gh shim in scripts/lib/gh-shim records through it
+    "scripts/gh_usage.py",
+    # lib/public-text-check.py (run by pipeline-helper.sh comment and po-act.sh
+    # rerun on a keyed slice pull request) imports them: the guard data of a run
+    # and the one name rule of a keyed slice
+    "scripts/private_review.py", "scripts/keyed_branch.py",
 )
 #: Directories copied whole (sourced libraries and the supervisor itself).
 TOOLING_SNAPSHOT_DIRS = ("scripts/lib", "scripts/fsm")
@@ -1499,12 +1526,47 @@ def cmd_abandon(run_id, reason, out=None):
                     run.append("note", owner_container_removed=name)
             except Exception as exc:      # no runtime, a timeout: the abandon still ends
                 run.append("note", warning=f"{name} not removed: {type(exc).__name__}")
+            # a validator the run started (a supervisor that was stopped by a
+            # signal did not stop it): `run -d`, no --rm, 6 GB and 4 CPUs
+            try:
+                docker = adapters.DockerCLI()
+                for vname in docker.running_names("cfg-validate-"):
+                    if docker.label(vname, "run_id") == run_id:
+                        docker.rm_force(vname)
+                        run.append("note", validator_container_removed=vname)
+            except Exception as exc:
+                run.append("note", warning=f"validator containers not checked: {type(exc).__name__}")
+        _abandon_wakes(run, out)
         run.append("terminal_done", state="ABANDONED")
         drop_run_cache(run)
         print(f"FSM_ABANDONED:{run_id}:{reason}:lease={lease}", file=out, flush=True)
         return EXIT_OK
     finally:
         run.release_lock()
+
+
+def _abandon_wakes(run, out):
+    """No supervisor runs an abandoned run again: each orc wake request
+    (po-act.sh wake) left in it gets its one result line now, run_ended (a
+    file that cannot be removed: not_removable), on `out` and in
+    supervisor.log, and its orc_wake_dropped record."""
+    try:
+        taken = list(wake.take_requests(run.path))
+    except OSError as exc:
+        run.append("note", warning=f"wake requests not cleared: {type(exc).__name__}")
+        return
+    for name, req, removed in taken:
+        n, rel = (req["slice"], req["path"]) if req else (0, "")
+        reason = "run_ended" if removed else "not_removable"
+        line = f"FSM_WAKE_DROPPED:{run.run_id}:{n}:{reason}"
+        print(line, file=out, flush=True)
+        try:
+            with open(run.p("logs", "supervisor.log"), "a") as fh:
+                fh.write(f"[fsm {statemod.now_iso()}] {line}\n")
+        except OSError:
+            pass
+        run.append("note", orc_wake_dropped={"slice": n, "reason": reason, "path": rel},
+                   request=name)
 
 
 def _detach():
@@ -1526,6 +1588,10 @@ def _detach():
 
 def main(argv=None):
     a = build_parser().parse_args(argv)
+    if a.cmd in ("run", "resume"):
+        # status and abandon start no container: abandon must still end a run
+        # on a host whose runtime cannot be used
+        runtime.exit_if_unsupported()
     return _main(a)
 
 
@@ -1557,6 +1623,7 @@ def build_parser():
     r.add_argument("--retry-note-file")
     r.add_argument("--retry-note-sha")
     r.add_argument("--person-start", choices=list(retry_rule.PERSON_START))
+    r.add_argument("--private-token")
     r.add_argument("--no-snapshot-tooling", action="store_true")
     r.add_argument("--detach", action="store_true")
     rs = sub.add_parser("resume")
@@ -1612,5 +1679,22 @@ def _main(a):
     return cmd_drive(a.run_id)
 
 
+def _load_gh_usage():
+    """scripts/gh_usage.py (the host gh usage log, cfgms-tooling #172), or
+    None: a missing or broken file never stops a run."""
+    try:
+        spec = importlib.util.spec_from_file_location("gh_usage", HERE.parent / "gh_usage.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+    except Exception:
+        return None
+
+
 if __name__ == "__main__":
+    # Count the gh commands of this run (made for its owner and agent
+    # containers) in the host usage log; host only, nothing reaches a container.
+    gh_usage = _load_gh_usage()
+    if gh_usage is not None:
+        gh_usage.activate("fsm-supervisor")
     sys.exit(main())

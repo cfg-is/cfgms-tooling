@@ -12,8 +12,21 @@ set -euo pipefail
 # `docker` function that every call below goes through.
 # shellcheck source=lib/container-runtime.sh
 source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/container-runtime.sh"
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" pipeline-helper; fi
 
 REPO="cfg-is/cfgms"
+
+# The private key range (lib/private-range.sh): no argument of any verb may
+# be a number of the private range (it is never an issue or a PR), and
+# lease-acquire refuses an item ID or such a number in a key. A library that
+# cannot load refuses every verb (fail closed).
+# shellcheck source=lib/private-range.sh
+source "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/lib/private-range.sh" \
+  || { echo "ERROR: lib/private-range.sh could not load (fail closed)"; exit 3; }
+private_range_args_refuse "${1:-}" "$@" || exit 3
 
 usage() {
   cat <<'USAGE'
@@ -95,31 +108,86 @@ Strict filing (safe to allow by prefix — no argument can widen what they do):
                                                  token and CFGMS_AUTONOMOUS rules as file-fix. Prints
                                                  CREATED_ADR_ISSUE:<n>:<url> and ADR_CHECKED:#<n>:<path>:<sha256>.
 
-Protected-path filing (NEVER allow by a settings rule — a person must answer the prompt):
+Private security drafts (the marker `<!-- private-security-draft -->`):
+  These paths refuse a body or text with the marker, before they create or
+  write anything: here create-story, create-fix-issue, file-fix,
+  file-fix-protected, create-epic, create-community-issue, create-tooling-issue,
+  file-adr, materialize-issue, edit-body, append-section, comment and
+  comment-inline; also po-act.sh log, rerun, block and unblock, the supervisor's
+  gh calls (fsm/adapters.py), and project-queue.sh materialize (the one place a
+  draft becomes an issue: it reads the draft body first). create-story and
+  create-fix-issue take a marked body only with --defer. The marker is found in
+  any case and with any spacing. If the text cannot be checked, the path
+  refuses. A path that is not named here has no check. There is no bypass flag
+  and no environment variable. To make a private draft public, file a new body
+  without the marker (the founder's release) and delete the old draft. To name
+  the marker in public text, write private-security-draft without the comment
+  signs.
+
+Keyed slice pull requests (head branch feature/slice-<T>-<n>, a slice of a
+private run):
+  comment reads the target. A pull request with a keyed head branch passes the
+  text through the public-text guard of its run (lib/public-text-check.py,
+  fsm/publicguard.py) and refuses a hit (PUBLIC_TEXT_REFUSED:<kinds>) or a
+  guard that cannot run (PUBLIC_TEXT_GUARD_UNAVAILABLE). The text must also be
+  one of two fixed forms: a four-line verdict or the one WAIT line
+  (PUBLIC_TEXT_SHAPE_REFUSED); spaces at line ends and blank lines at the ends
+  are stripped and the stripped text is posted. edit-body, append-section and
+  comment-inline are refused on such a pull request (PUBLIC_TEXT_KEYED_REFUSED:
+  not on a pull request of a private run). Any other target is posted as before.
+  file-private-fix <title> <body_file> [--cap <tag>]...
+                                                 File a private security fix as a project draft. No issue.
+                                                 The rules of file-fix (scratch body, token check, title
+                                                 check, cap tags, validation always on, no other flag,
+                                                 refused when CFGMS_AUTONOMOUS is set), and: the first line
+                                                 of the body is exactly `<!-- private-security-draft -->`;
+                                                 no `<!-- owner-flow -->` and no `<!-- owner-followup -->`;
+                                                 no `## Protected Paths` section. The draft stays at
+                                                 status Draft and the preflight holds it
+                                                 (private_security_draft). Prints CREATED_DRAFT:<item id>.
+                                                 No message holds the title or the body: the title of a
+                                                 private draft is private too.
+
+Protected-path filing and approval:
   file-fix-protected <title> <body_file> [--cap <tag>]...
-                                                 file-fix for a body WITH a `## Protected Paths` section
-                                                 (the founder's release, run by Reeve or the founder). The
+                                                 file-fix for a body WITH a `## Protected Paths` section. The
                                                  section must list exact ASCII paths, one per line, in
                                                  backticks. Prints PROTECTED_PATHS:#<n>:<path> per unlocked
-                                                 path, then writes this host's approval record for the new issue.
-  approve-protected <issue_num> <sha256>         Approve the live `## Protected Paths` section of an issue:
-                                                 reads the body with gh, checks it with the file-fix-protected
-                                                 rules (exact ASCII paths, no control characters), refuses
-                                                 unless <sha256> is the full section hash, 64 lowercase hex
-                                                 characters (protected-status prints it with the paths), prints
-                                                 APPROVED:#<n>:<path> per path and writes the approval record.
-                                                 Run it once for an issue that got its section another way,
-                                                 and again after any change to the section.
+                                                 path and PROTECTED_APPROVAL:#<n>:pending; it writes no
+                                                 approval record (run protected-judge <n> next).
+  protected-judge <issue_num>                    Starts one fresh, independent judge session (the FSM agent
+                                                 launcher, prompt devcontainer/fsm/prompts/protected-judge.md,
+                                                 no GitHub credential) on the live title and body. Its input is only
+                                                 the checked body, the paths and their base-branch content.
+                                                 On the judge's JUDGE_APPROVE it reads the body again and writes
+                                                 the approval record bound to the judged hash; an issue that
+                                                 changed meanwhile is not approved. Prints
+                                                 PROTECTED_JUDGED:#<n>:approved:<sha256> (exit 0) or
+                                                 PROTECTED_JUDGED:#<n>:rejected:<reason> (exit 1). Every verdict
+                                                 is appended to ~/.local/state/cfgms/protected-judge.log for a
+                                                 person to review (and revert). Refused inside a container.
+                                                 One judge run per body hash: a second run for a hash
+                                                 that has a verdict prints PROTECTED_JUDGE_REFUSED:#<n>:
+                                                 already judged ... and starts nothing. The judge session
+                                                 is read-only (Read under /fsm/context only).
+  approve-protected <issue_num> <sha256>         A person's manual override (NEVER allow by a settings rule):
+                                                 reads the live `## Protected Paths` section with gh, checks it
+                                                 with the file-fix-protected rules (exact ASCII paths, no control
+                                                 characters), refuses unless <sha256> is the full body hash,
+                                                 64 lowercase hex characters (protected-status prints it with
+                                                 the paths), prints APPROVED:#<n>:<path> per path and writes the
+                                                 approval record.
   An owner run's `## Protected Paths` section unlocks nothing unless this host holds an approval
-  record for that issue and repository with the same section text
+  record for that issue and repository with the same title-and-body hash. Any edit voids it
   (~/.local/state/cfgms/protected-approvals/<n>.json,
-  mode 600; see EPIC-DESIGN.md section 7). Both commands above write it, and both refuse when
-  CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record written inside a
-  container does not reach the host.
+  mode 600; see EPIC-DESIGN.md section 7). protected-judge and approve-protected write it, and
+  both refuse when CFGMS_AUTONOMOUS is set. Run them on the host that runs the owner: a record
+  written inside a container does not reach the host.
 
 Protected-path status (read-only):
   protected-status <issue_num>                   PROTECTED_STATUS:#<n>:approved | not_approved | changed |
-                                                 no_section | invalid (<why>), from the live issue body; with
+                                                 needs_new_judgement | no_section | invalid (<why>), from the
+                                                 live issue body; with
                                                  a section also PROTECTED_HASH:#<n>:<sha256>,
                                                  PROTECTED_PATH:#<n>:<path> per path and
                                                  PROTECTED_REFUSED:#<n>:<problem> per reason approve-protected
@@ -137,6 +205,14 @@ Distributed leases (multi-host cron coordination — atomic git-ref lock):
   lease-list                                     TSV of all live leases: key, holder, exp, expired
   lease-gc                                       Delete all expired lease refs (run from cleanup-stale)
 
+GitHub API usage (host log; README "GitHub API usage log"):
+  gh-usage snapshot                              Append one `gh api rate_limit` snapshot (core, graphql) and
+                                                 delete log files older than 14 days; prints nothing on success
+                                                 (the watcher runs it once per slow tick)
+  gh-usage report [--since <N>m|<N>h]            Commands per host tool and root, rate-limit failures per tool,
+                                                 budget used from the snapshots and the other-callers estimate
+                                                 (default --since 1h)
+
 Secret check:
   secret-check                                   Check text on stdin against the strict credential shapes
                                                  (STRICT_SECRET_RULES); SECRET_RULE:<name> (rc1),
@@ -148,7 +224,7 @@ USAGE
 # ── Strict filing checks (create-tooling-issue, file-fix, file-fix-protected)
 # These subcommands exist so that one permission rule per subcommand,
 # matched by prefix on the command line, cannot be widened by appending
-# arguments (file-fix-protected has no allow rule: it always prompts). Every check below runs before any network call.
+# arguments. Every check below runs before any network call.
 
 # The only repository create-tooling-issue writes to. A constant: nothing is
 # read from the environment, the git remote, or the arguments.
@@ -354,6 +430,105 @@ strict_container_note() {
   fi
 }
 
+# private_marker_refuse <verb> <file|-> — a body that carries the
+# `<!-- private-security-draft -->` marker must never become a public issue or
+# public text. Call it before anything is created or written. <file> is the
+# body file, or `-` to read the text on stdin. Returns 1 (and prints a refusal
+# that never holds the body) when the marker is found, and also when the text
+# cannot be read or the checker is missing: fail closed. The one pattern is in
+# lib/private-marker.py (see there). There is no bypass flag and no variable.
+private_marker_refuse() {
+  local verb="$1" src="$2" rc=0
+  python3 -I "${STRICT_SCRIPT_DIR}/lib/private-marker.py" check "$src" >/dev/null 2>&1 || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3)
+      echo "ERROR: ${verb} refused — the text has the private-security-draft marker, so it must not become public. Nothing was created or written."
+      echo "       A private draft is filed with file-private-fix (or create-story/create-fix-issue --defer). The founder's release files a new body without the marker."
+      echo "       To name the marker in public text, write private-security-draft without the comment signs."
+      return 1 ;;
+    *)
+      echo "ERROR: ${verb} refused — the text could not be checked for the private-security-draft marker (fail closed). Nothing was created or written."
+      return 1 ;;
+  esac
+}
+
+# Temporary files of the verbs that stage a private copy of a body (and
+# create-story's cap and dependency copies): removed on every exit.
+PM_TMPFILES=()
+PM_COPY=""
+private_tmp_cleanup() {
+  local f
+  for f in ${PM_TMPFILES[@]+"${PM_TMPFILES[@]}"}; do rm -f -- "$f"; done
+  return 0
+}
+private_tmp_add() { PM_TMPFILES+=("$1"); trap private_tmp_cleanup EXIT; }
+
+# private_marker_stage <verb> <file> [copy-only] — copy <file> once to a
+# private temp file (PM_COPY, mode 600, removed on exit), then check THAT
+# copy. The caller sends PM_COPY, never <file> again, so what was checked is
+# what is sent: a file changed after the check changes nothing. With
+# copy-only the copy is made and the marker is not refused (a --defer draft).
+private_marker_stage() {
+  local verb="$1" src="$2" mode="${3:-}"
+  PM_COPY=$(mktemp) || { echo "ERROR: ${verb} refused — cannot make a private copy in the temp dir"; return 1; }
+  private_tmp_add "$PM_COPY"
+  chmod 600 "$PM_COPY"
+  if ! cat -- "$src" > "$PM_COPY" 2>/dev/null; then
+    echo "ERROR: ${verb} refused — the text could not be read (fail closed). Nothing was created or written."
+    return 1
+  fi
+  if [ "$mode" = "copy-only" ]; then return 0; fi
+  private_marker_refuse "$verb" "$PM_COPY"
+}
+
+# keyed_comment_guard <verb> <issue_or_pr_num> <file> — a public comment on
+# a keyed slice pull request (the head branch `feature/slice-<T>-<n>`, a
+# slice of a private run) passes the public-text guard of that run
+# (lib/public-text-check.py, fsm/publicguard.py: the check the supervisor runs
+# on what it publishes). A hit refuses; so does a guard that cannot run (no
+# guard data, a text or a target that cannot be read): fail closed. Any other
+# target (an issue, a pull request of another branch) is not checked. The
+# refusal holds a reason code only: never the text, a term or the item. Call
+# it with the file that is sent (a private 0600 copy: private_marker_stage, or
+# the copy comment-inline makes), and send that same file. The function reads
+# no standard input; each gh call gets /dev/null.
+#
+# A 4th argument `review` (the `comment` verb) also holds the text to the two
+# fixed forms of the review of a keyed slice (lib/public-text-check.py
+# --shape review): a verdict of four lines, or the WAIT line. The guard check
+# comes first; a text of another shape is refused after it.
+keyed_comment_guard() {
+  local verb="$1" num="$2" src="$3" shape="${4:-}" is_pr branch out rc=0 shape_args=()
+  [[ "$shape" == review ]] && shape_args=(--shape review)
+  # every verb but `comment` takes free text, which has no allowed form on a
+  # pull request of a private run: refused there
+  [[ "$verb" != comment ]] && shape_args=(--refuse-keyed)
+  if ! [[ "$num" =~ ^[1-9][0-9]*$ ]]; then
+    echo "ERROR: ${verb} refused — the target is not a plain number, so the public-text check cannot run (fail closed). Nothing was written."
+    return 1
+  fi
+  if ! is_pr=$(gh api "repos/${REPO}/issues/${num}" --jq 'has("pull_request")' 2>/dev/null </dev/null) \
+     || [[ "$is_pr" != "true" && "$is_pr" != "false" ]]; then
+    echo "ERROR: ${verb} refused — the target could not be read, so the public-text check cannot run (fail closed). Nothing was written."
+    return 1
+  fi
+  [[ "$is_pr" == "false" ]] && return 0
+  if ! branch=$(gh api "repos/${REPO}/pulls/${num}" --jq .head.ref 2>/dev/null </dev/null) || [[ -z "$branch" ]]; then
+    echo "ERROR: ${verb} refused — the pull request could not be read, so the public-text check cannot run (fail closed). Nothing was written."
+    return 1
+  fi
+  out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/public-text-check.py" check "$branch" "$src" ${shape_args[@]+"${shape_args[@]}"} 2>/dev/null </dev/null) || rc=$?
+  case "$rc" in
+    0) return 0 ;;
+    3) echo "ERROR: ${verb} refused — ${out}. Nothing was written." ;;
+    6) echo "ERROR: ${verb} refused — ${verb} is not on a pull request of a private run (PUBLIC_TEXT_KEYED_REFUSED). Nothing was written." ;;
+    5) echo "ERROR: ${verb} refused — PUBLIC_TEXT_SHAPE_REFUSED: a comment on a pull request of a private run is either the four lines of a verdict (<!-- cfgms-acceptance-review -->, '## Acceptance Review — PASS' or FAIL, 'Reviewed head: <40 hex>', and 'No findings.' or 'N findings were given to the owner.') or the one line 'The review waits for the checks to finish.' Nothing was written." ;;
+    *) echo "ERROR: ${verb} refused — PUBLIC_TEXT_GUARD_UNAVAILABLE (fail closed). Nothing was written." ;;
+  esac
+  return 1
+}
+
 cmd="${1:-}"
 shift || true
 
@@ -445,6 +620,15 @@ VALIDATE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    # Only a --defer draft may hold the private marker: it stays a private
+    # project draft. Without --defer the story becomes a public issue. The
+    # body is copied once, checked, and every later step reads the copy.
+    if [ "$defer" = "--defer" ]; then
+      private_marker_stage create-story "$body_file" copy-only || exit 1
+    else
+      private_marker_stage create-story "$body_file" || exit 1
+    fi
+    body_file="$PM_COPY"
 
     PROJECT_QUEUE="$(cd "$(dirname "$0")" && pwd)/project-queue.sh"
     PREFLIGHT="$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py"
@@ -456,6 +640,7 @@ VALIDATE_EOF
     effective_body="$body_file"
     if [ "$defer" = "--defer" ] && [ -n "$cap" ]; then
       effective_body="$(mktemp)"
+      private_tmp_add "$effective_body"
       cat "$body_file" > "$effective_body"
       printf '\n\n<!-- cap: %s -->\n' "$cap" >> "$effective_body"
     fi
@@ -465,6 +650,7 @@ VALIDATE_EOF
     # exactly `None` is replaced; otherwise the ids are appended as list items.
     if [ -n "$dep_drafts" ]; then
       spliced="$(mktemp)"
+      private_tmp_add "$spliced"
       # `if !` rather than a trailing `$?` check: `set -e` would abort the script
       # on a non-zero python exit before any post-hoc test could run.
       if ! DEP_DRAFTS="$dep_drafts" python3 - "$effective_body" > "$spliced" <<'SPLICE_EOF'
@@ -541,6 +727,10 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage edit-body "$body_file" || exit 1
+    body_file="$PM_COPY"
+    # a keyed slice pull request: the new body passes the run's public-text guard
+    keyed_comment_guard edit-body "$issue_num" "$body_file" || exit 1
 
     # Scratch files hold complete issue bodies in cleartext, so they never live
     # in a world-writable directory: a predictable name under /tmp is both a
@@ -627,20 +817,27 @@ SPLICE_EOF
       echo "ERROR: Content file not found: $content_file"
       exit 1
     fi
+    private_marker_stage append-section "$content_file" || exit 1
+    content_file="$PM_COPY"
+    # a keyed slice pull request: the added text passes the run's public-text guard
+    keyed_comment_guard append-section "$issue_num" "$content_file" || exit 1
 
     # Fetch current body, append content after the section heading
     current_body=$(gh issue view "$issue_num" --repo "$REPO" --json body -q .body)
     new_content=$(cat "$content_file")
 
-    # Find the section and append after it (before next ## or end of file)
-    updated_body=$(echo "$current_body" | awk -v section="## $section" -v content="$new_content" '
-      $0 == section { print; print ""; print content; next }
+    # Find the section and append after it (before next ## or end of file).
+    # The texts go to awk through ENVIRON, not `awk -v`: -v reads backslash
+    # escapes, so the text sent would not be the text that was checked
+    # (private_marker_stage), and ordinary backslashes would be changed.
+    updated_body=$(printf '%s\n' "$current_body" | PM_SECTION="## $section" PM_CONTENT="$new_content" awk '
+      $0 == ENVIRON["PM_SECTION"] { print; print ""; print ENVIRON["PM_CONTENT"]; next }
       { print }
     ')
 
     # Write to temp file to avoid quoting issues
     tmpfile=$(mktemp)
-    echo "$updated_body" > "$tmpfile"
+    printf '%s\n' "$updated_body" > "$tmpfile"
     gh issue edit "$issue_num" --repo "$REPO" --body-file "$tmpfile"
     rm -f "$tmpfile"
     echo "APPENDED:${issue_num}:${section}"
@@ -680,6 +877,9 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage comment "$body_file" || exit 1
+    body_file="$PM_COPY"
+    keyed_comment_guard comment "$issue_num" "$body_file" review || exit 1
 
     gh issue comment "$issue_num" --repo "$REPO" --body-file "$body_file"
     echo "COMMENTED:${issue_num}"
@@ -689,7 +889,13 @@ SPLICE_EOF
     issue_num="${1:?Usage: comment-inline <issue_num> <text>}"
     shift
     text="$*"
-    gh issue comment "$issue_num" --repo "$REPO" --body "$text"
+    inline_copy=$(mktemp) || { echo "ERROR: comment-inline refused — cannot make a private copy in the temp dir"; exit 1; }
+    private_tmp_add "$inline_copy"
+    chmod 600 "$inline_copy"
+    printf '%s' "$text" > "$inline_copy" || { echo "ERROR: comment-inline refused — the text could not be staged (fail closed)."; exit 1; }
+    private_marker_refuse comment-inline "$inline_copy" || exit 1
+    keyed_comment_guard comment-inline "$issue_num" "$inline_copy" || exit 1
+    gh issue comment "$issue_num" --repo "$REPO" --body-file "$inline_copy"
     echo "COMMENTED:${issue_num}"
     ;;
 
@@ -723,13 +929,15 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage create-epic "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     epic_url=$(gh issue create --repo "$REPO" \
       --title "$title" \
       --label "epic" \
       --body-file "$body_file")
 
-    epic_num=$(echo "$epic_url" | grep -oP '\d+$')
+    epic_num=$(echo "$epic_url" | grep -oE '[0-9]+$')
     # Epics are internal pipeline anchors: tag `internal` and lock to external comment.
     # cap:* capability tags (descriptive) declare which product capability the epic
     # serves; stories inherit them at decomposition. See docs/product/roadmap.md.
@@ -818,6 +1026,16 @@ SPLICE_EOF
     body_file="${2:?Usage: create-fix-issue <title> <body_file> [--cap <c1,c2>] [--defer] [--skip-validation]}"
     shift 2
 
+    # Same rule as create-story, checked here first so nothing at all runs for
+    # a marked body that is not a --defer draft.
+    fix_defer=0
+    for fix_arg in "$@"; do
+      if [ "$fix_arg" = "--defer" ]; then fix_defer=1; fi
+    done
+    if [ "$fix_defer" = 0 ] && [ -f "$body_file" ]; then
+      private_marker_refuse create-fix-issue "$body_file" || exit 1
+    fi
+
     out=$(bash "$0" create-story 0 "$title" "$body_file" "$@") || {
       echo "$out"
       echo "ERROR: create-fix-issue aborted — create-story failed."
@@ -847,12 +1065,14 @@ SPLICE_EOF
       echo "ERROR: Body file not found: $body_file"
       exit 1
     fi
+    private_marker_stage create-community-issue "$body_file" || exit 1
+    body_file="$PM_COPY"
 
     issue_url=$(gh issue create --repo "$REPO" \
       --title "$title" \
       --label "community" \
       --body-file "$body_file")
-    issue_num=$(echo "$issue_url" | grep -oP '\d+$')
+    issue_num=$(echo "$issue_url" | grep -oE '[0-9]+$')
     # Community issues stay public + unlocked by design — no lock, no internal label.
     echo "CREATED_COMMUNITY:${issue_num}:${issue_url}"
     ;;
@@ -874,6 +1094,7 @@ SPLICE_EOF
     strict_check_title create-tooling-issue "$title" || exit 1
     strict_stage_body create-tooling-issue "$body_file" || exit 1
     body_copy="$STRICT_BODY_COPY"
+    private_marker_refuse create-tooling-issue "$body_copy" || exit 1
 
     # gh reads GH_REPO as a default repository and GH_HOST / GH_ENTERPRISE_TOKEN
     # as the host and its token; unsetting them keeps the target github.com and
@@ -918,14 +1139,15 @@ SPLICE_EOF
     # issue. create-fix-issue itself is unchanged for its existing callers.
     #
     # A `## Protected Paths` section in an issue body lets an owner run change
-    # protected paths (`epic.protected_allowlist`). That section is added only
-    # on the founder's release, so the control sits where the issue is defined:
-    #   file-fix            refuses a body with the section. The product repo
-    #                       allows it by prefix (no prompt).
+    # protected paths (`epic.protected_allowlist`), but only once this host
+    # holds an approval record of that section. The record is not written
+    # here: `protected-judge <n>` starts an independent judge that writes it,
+    # and `approve-protected <n> <sha256>` is a person's manual override.
+    #   file-fix            refuses a body with the section, so a body with
+    #                       the section always goes through the command below.
     #   file-fix-protected  takes a body with the section, and only with it.
-    #                       No allow rule may cover it, so a person answers a
-    #                       permission prompt for every run. It is for the
-    #                       founder's release, run by Reeve or by the founder.
+    #                       It runs every check, files the issue and prints
+    #                       PROTECTED_APPROVAL:#<n>:pending.
     # Both read the body with the reader the owner run uses
     # (lib/strict-protected-paths.py), so the two cannot read it differently.
     verb="$cmd"
@@ -985,6 +1207,8 @@ SPLICE_EOF
     fi
     strict_stage_body "$verb" "$body_file" || exit 1
     body_copy="$STRICT_BODY_COPY"
+    # Neither verb files a private draft: a marked body goes to file-private-fix.
+    private_marker_refuse "$verb" "$body_copy" || exit 1
     # materialize-issue reads a `<!-- cap: ... -->` body marker when no --cap
     # is given and applies it as labels; a bad tag there fails the label call
     # after the issue exists. Tags come from --cap only.
@@ -998,7 +1222,7 @@ SPLICE_EOF
       pp_out=$(python3 -I "$pp_script" body-check "$body_copy" 2>&1) || pp_rc=$?
       if [ "$pp_rc" -eq 3 ]; then
         echo "ERROR: file-fix refused — body has a '## Protected Paths' section (the section that lets an owner run change protected paths)."
-        echo "       A protected-path unlock is the founder's release: file it with file-fix-protected, which always asks a person."
+        echo "       File a protected-path unlock with file-fix-protected; protected-judge then judges it."
         exit 1
       elif [ "$pp_rc" -eq 4 ]; then
         echo "ERROR: file-fix refused — body has a NUL or another control character (only tab and line ends are allowed)"
@@ -1049,21 +1273,11 @@ SPLICE_EOF
       while IFS= read -r p; do
         [ -n "$p" ] && echo "PROTECTED_PATHS:#${issue_num}:${p}"
       done <<< "$pp_out"
-      # The approval record of this host (fsm/protected_approval.py): the
-      # owner start honours the section only when the record's hash equals
-      # the section it reads. Written from the private copy that was checked
-      # and published, after the issue exists.
-      # The hash comes from the same private copy: the person approved this
-      # body when they answered the prompt for this command.
-      if ! pp_hash=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" hash "$body_copy" 2>&1) \
-          || ! rec_out=$(python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-approval.py" write \
-               "$REPO" "$issue_num" "$body_copy" "$pp_hash" 2>&1); then
-        printf '%s\n' "${rec_out:-$pp_hash}"
-        echo "ERROR: file-fix-protected — issue #${issue_num} exists but its approval record could not be written; run: pipeline-helper.sh protected-status ${issue_num}, then approve-protected ${issue_num} <sha256>"
-        exit 1
-      fi
-      printf '%s\n' "$rec_out" | grep -E '^(APPROVAL_RECORD:|TEST SEAM:)' || true
-      strict_container_note
+      # No approval record here: the owner start honours the section only
+      # with this host's record (fsm/protected_approval.py), and the record is
+      # written by an independent judge (protected-judge) or, as a manual
+      # override, by a person (approve-protected).
+      echo "PROTECTED_APPROVAL:#${issue_num}:pending: run pipeline-helper.sh protected-judge ${issue_num}"
     fi
     if [ "$pin" = 1 ]; then
       if [ -z "$issue_num" ] || ! gh api "repos/${REPO}/issues/${issue_num}/labels" \
@@ -1072,6 +1286,113 @@ SPLICE_EOF
         exit 1
       fi
     fi
+    ;;
+
+  file-private-fix)
+    # Strict front door for a PRIVATE security fix (canon 2026-12-23: an
+    # agent-found security fix is filed and built private). It files a private
+    # project draft through `create-story 0 ... --defer` and makes no issue, so
+    # the body and the title stay out of public view. The rules are those of
+    # file-fix (autonomous refusal, title check, body from scratch, cap
+    # vocabulary, no other flag, validation always on), plus:
+    #   - the first line is exactly `<!-- private-security-draft -->`;
+    #   - the body holds no `<!-- owner-flow -->` and no `<!-- owner-followup -->`
+    #     (any case, any spacing): those route a draft to an owner or to the
+    #     public publish path;
+    #   - no `## Protected Paths` section (as file-fix).
+    # The draft stays at status Draft: the preflight holds it with reason
+    # private_security_draft. Only the founder's release (techlead
+    # --release-private) makes it public, by filing a new body without the
+    # marker. Messages here never print the body or the title.
+    verb="$cmd"
+    if [ $# -lt 2 ]; then
+      echo "ERROR: ${verb} refused — needs <title> <body_file>"
+      echo "Usage: file-private-fix <title> <body_file> [--cap <tag>]..."
+      exit 1
+    fi
+    strict_refuse_autonomous "$verb" || exit 1
+    title="$1"
+    body_file="$2"
+    shift 2
+    caps=""
+    while [ $# -gt 0 ]; do
+      case "$1" in
+        --cap)
+          if [ $# -lt 2 ]; then
+            echo "ERROR: ${verb} refused — --cap needs one tag (allowed: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          tag="$2"
+          if ! [[ "$tag" =~ ^[a-z]+$ ]] || [[ " ${CAP_VOCABULARY} " != *" ${tag} "* ]]; then
+            echo "ERROR: ${verb} refused — unknown cap tag: ${tag} (allowed, one per --cap: ${CAP_VOCABULARY})"
+            exit 1
+          fi
+          caps="${caps}${caps:+,}${tag}"
+          shift 2
+          ;;
+        *)
+          echo "ERROR: ${verb} refused — argument not allowed: $1 (only --cap <tag> may follow the two positionals)"
+          exit 1
+          ;;
+      esac
+    done
+    strict_check_title "$verb" "$title" || exit 1
+    strict_stage_body "$verb" "$body_file" || exit 1
+    body_copy="$STRICT_BODY_COPY"
+    pm_rc=0
+    python3 -I "${STRICT_SCRIPT_DIR}/lib/private-marker.py" private-fix "$body_copy" >/dev/null 2>&1 || pm_rc=$?
+    case "$pm_rc" in
+      0) ;;
+      4) echo "ERROR: ${verb} refused — the first line of the body must be exactly: <!-- private-security-draft -->"; exit 1 ;;
+      5) echo "ERROR: ${verb} refused — the body has an owner-flow or owner-followup marker (a private fix is not routed to an owner or to the publish path)"; exit 1 ;;
+      *) echo "ERROR: ${verb} refused — the body could not be checked for its markers (fail closed)"; exit 1 ;;
+    esac
+    if LC_ALL=C grep -qiE -e '<!--[[:space:]]*cap[[:space:]]*:' -- "$body_copy"; then
+      echo "ERROR: ${verb} refused — body contains a '<!-- cap: -->' marker; give tags with --cap <tag> instead"
+      exit 1
+    fi
+    pp_script="${STRICT_SCRIPT_DIR}/lib/strict-protected-paths.py"
+    pp_rc=0
+    pp_out=$(python3 -I "$pp_script" body-check "$body_copy" 2>&1) || pp_rc=$?
+    if [ "$pp_rc" -eq 3 ]; then
+      echo "ERROR: ${verb} refused — body has a '## Protected Paths' section (the section that lets an owner run change protected paths)."
+      exit 1
+    elif [ "$pp_rc" -eq 4 ]; then
+      echo "ERROR: ${verb} refused — body has a NUL or another control character (only tab and line ends are allowed)"
+      exit 1
+    elif [ "$pp_rc" -ne 0 ]; then
+      echo "ERROR: ${verb} refused — could not check the body for a '## Protected Paths' section"
+      exit 1
+    fi
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+
+    if [ ! -f "$(cd "$(dirname "$0")" && pwd)/po-cycle-preflight.py" ]; then
+      echo "ERROR: ${verb} refused — preflight parser not found, so the body cannot be validated"
+      exit 1
+    fi
+    if ! VALIDATE_NO_OVERRIDE_HINT=1 bash "$0" validate-story-body "$body_copy" 0; then
+      echo "ERROR: ${verb} aborted — body failed validation; nothing was created (${verb} has no override)."
+      exit 1
+    fi
+
+    pf_args=(0 "$title" "$body_copy" --defer)
+    if [ -n "$caps" ]; then pf_args+=(--cap "$caps"); fi
+    # Not exec: the EXIT trap removes the private copy afterwards. The create
+    # output is printed only on success: on a failure it could hold the title.
+    if ! pf_out=$(bash "$0" create-story "${pf_args[@]}" 2>&1); then
+      # One line may be passed on: the id of a draft that exists without a
+      # status, so a retry does not make a second one. Id only, no title.
+      pf_half=$(printf '%s\n' "$pf_out" | grep -oE 'draft PVTI_[A-Za-z0-9_-]+ exists without a status' | head -1 || true)
+      echo "ERROR: ${verb} — the private draft could not be created (create-story failed; its output is not shown, it can hold private text)"
+      if [ -n "$pf_half" ]; then echo "$pf_half"; fi
+      exit 1
+    fi
+    pf_id=$(printf '%s\n' "$pf_out" | grep -oE '^CREATED_DRAFT:[^[:space:]]+$' | tail -1 || true)
+    if [ -z "$pf_id" ]; then
+      echo "ERROR: ${verb} — the draft item id could not be read from the create output"
+      exit 1
+    fi
+    echo "$pf_id"
     ;;
 
   file-adr)
@@ -1100,6 +1421,7 @@ SPLICE_EOF
     strict_check_title file-adr "$title" || exit 1
     strict_stage_body file-adr "$body_file" || exit 1
     body_copy="$STRICT_BODY_COPY"
+    private_marker_refuse file-adr "$body_copy" || exit 1
     adr_check() {  # adr_check pre|post <args>: adr_publish.py rules, one import
       ADR_SCRIPTS="$STRICT_SCRIPT_DIR" python3 -I -c '
 import os, sys
@@ -1222,15 +1544,15 @@ for k in ("node_id", "html_url"):
     # approve-protected writes this host's approval record of an issue's
     # `## Protected Paths` section (fsm/protected_approval.py); without it the
     # owner start honours nothing in the section. No settings allow rule may
-    # cover it: a person answers a prompt. It takes the full section hash
+    # cover it: a person answers a prompt. It takes the full body hash
     # (64 lowercase hex characters; a short prefix can be forced to collide)
     # that protected-status printed with the paths, and refuses when the
-    # live section does not have that hash.
+    # live body does not have that hash.
     # protected-status only reads.
     verb="$cmd"
     if [ "$verb" = "approve-protected" ]; then
       if [ $# -ne 2 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]] || ! [[ "$2" =~ ^[0-9a-f]{64}$ ]]; then
-        echo "ERROR: ${verb} refused — needs one issue number and the full section hash (64 lowercase hex characters)"
+        echo "ERROR: ${verb} refused — needs one issue number and the full body hash (64 lowercase hex characters)"
         echo "Usage: ${verb} <issue_num> <sha256>   (protected-status <issue_num> prints the hash and the paths)"
         exit 1
       fi
@@ -1247,7 +1569,7 @@ for k in ("node_id", "html_url"):
     STRICT_BODY_COPY="$pp_copy"
     trap strict_cleanup_copy EXIT
     chmod 600 "$pp_copy"
-    if ! gh issue view "$issue_num" --repo "$REPO" --json body -q .body > "$pp_copy"; then
+    if ! gh issue view "$issue_num" --repo "$REPO" --json title,body > "$pp_copy"; then
       echo "ERROR: ${verb} — could not read the body of ${REPO}#${issue_num}"
       exit 1
     fi
@@ -1261,7 +1583,7 @@ for k in ("node_id", "html_url"):
     pa_out=$(python3 -I "$pa_script" write "$REPO" "$issue_num" "$pp_copy" "$pp_hash" 2>&1) || rc=$?
     if [ "$rc" -eq 5 ]; then
       printf '%s\n' "$pa_out"
-      echo "ERROR: approve-protected refused — the '## Protected Paths' section of #${issue_num} does not match hash ${pp_hash}; nothing was approved. Run protected-status ${issue_num} and check the paths again."
+      echo "ERROR: approve-protected refused — the body of #${issue_num} does not match hash ${pp_hash}; nothing was approved. Run protected-status ${issue_num} and check the body again."
       exit 1
     elif [ "$rc" -eq 4 ]; then
       echo "ERROR: approve-protected refused — the body of #${issue_num} has a NUL or another control character (only tab and line ends are allowed); nothing was approved"
@@ -1279,6 +1601,38 @@ for k in ("node_id", "html_url"):
     strict_container_note
     ;;
 
+  protected-judge)
+    # Starts one fresh, independent judge session (lib/protected-judge.py,
+    # through the FSM agent-session launcher) on the live body of an issue
+    # with a `## Protected Paths` section. Only its exact JUDGE_APPROVE writes
+    # this host's approval record, through the same writer as
+    # approve-protected, bound to the hash of the body the judge saw. A person is not asked; every
+    # verdict goes to ~/.local/state/cfgms/protected-judge.log for review.
+    if [ $# -ne 1 ] || ! [[ "$1" =~ ^[1-9][0-9]{0,9}$ ]]; then
+      echo "ERROR: protected-judge refused — needs exactly one issue number"
+      echo "Usage: protected-judge <issue_num>"
+      exit 1
+    fi
+    strict_refuse_autonomous protected-judge || exit 1
+    if [ -e /.dockerenv ] || [ -e /run/.containerenv ]; then
+      echo "ERROR: protected-judge refused — this runs inside a container: an approval record written here never reaches the host. Run it on the host that runs the owner."
+      exit 1
+    fi
+    issue_num="$1"
+    unset GH_REPO GH_HOST GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+    pp_copy=$(mktemp) || { echo "ERROR: protected-judge — cannot make a private copy in the temp dir"; exit 1; }
+    STRICT_BODY_COPY="$pp_copy"
+    trap strict_cleanup_copy EXIT
+    chmod 600 "$pp_copy"
+    if ! gh issue view "$issue_num" --repo "$REPO" --json title,body > "$pp_copy"; then
+      echo "ERROR: protected-judge — could not read the body of ${REPO}#${issue_num}"
+      exit 1
+    fi
+    rc=0
+    python3 -I "${STRICT_SCRIPT_DIR}/lib/protected-judge.py" run "$REPO" "$issue_num" "$pp_copy" || rc=$?
+    exit "$rc"
+    ;;
+
   # ── Lock maintenance (run from the PO cron) ──────────────────────
 
   lock-sweep)
@@ -1290,11 +1644,13 @@ for k in ("node_id", "html_url"):
     # but only from an internal author: a branch in this repository (not a
     # fork) whose author has push, maintain or admin permission. The name
     # alone is not proof, as in the preflight (SLICE_BRANCH_RE + is_external).
-    python3 - "$REPO" <<'PYEOF'
-import json, re, subprocess, sys
+    python3 - "$REPO" "$STRICT_SCRIPT_DIR" <<'PYEOF'
+import json, os, re, subprocess, sys
 
 repo = sys.argv[1]
 owner, name = repo.split('/')
+sys.path.insert(0, sys.argv[2])
+import keyed_branch  # the one rule for the name of a keyed slice
 
 # Reads are batched: one paginated GraphQL query for open PRs and one for open
 # `internal` issues, each giving `locked` and labels. A cycle in which nothing
@@ -1432,7 +1788,18 @@ work = []
 for pr in prs:
     head = pr.get('headRefName') or ''
     slice_m = SLICE_BRANCH_RE.fullmatch(head)
-    if slice_m:
+    keyed = keyed_branch.exact(head)
+    if keyed_branch.near_miss(head):
+        # the keyed name space, but not the exact form: held, never taken
+        print(f"LOCK_SKIPPED_PR:#{pr['number']} (keyed_slice_branch)")
+        continue
+    if keyed:
+        # a slice of a private run: locked and labelled `internal` like a public
+        # slice, but only from an internal author (the name alone is no proof)
+        if not internal_author(pr):
+            print(f"LOCK_SKIPPED_PR:#{pr['number']} (keyed slice branch name, author not internal)")
+            continue
+    elif slice_m:
         if not internal_author(pr):
             print(f"LOCK_SKIPPED_PR:#{pr['number']} (slice branch name, author not internal)")
             continue
@@ -1521,6 +1888,15 @@ PYEOF
     # ACQUIRE_ERROR:<key>:<detail>        (rc 2) — API/transport failure
     key=$(printf '%s' "${1:?Usage: lease-acquire <key> [ttl_seconds]}" | tr -c 'A-Za-z0-9._-' '-')
     ttl="${2:-3600}"
+    # A lease is a ref in the public repository: no item ID and no number of
+    # the private range in its name (fsm/workkey.py lease_key_refused). An
+    # item-keyed start uses workkey.py item-lease; a private run `w-<T>`.
+    # Release, renew and status still take such a key (a lease made before
+    # this rule ends normally).
+    if why=$(private_lease_key_refused "$key"); then
+      echo "ACQUIRE_REFUSED:${why}"
+      exit 3
+    fi
     owner="${REPO%%/*}"; name="${REPO##*/}"
     holder="${CFGMS_HOST_ID:-$(hostname 2>/dev/null || echo unknown)}"
     now=$(date +%s); exp=$(( now + ttl ))
@@ -1750,6 +2126,16 @@ PYEOF
       1) echo "SECRET_CLEAN"; exit 0 ;;
       *) echo "SECRET_CHECK_FAILED:grep"; exit 2 ;;
     esac
+    ;;
+
+  gh-usage)
+    # gh-usage snapshot | report [--since <N>m|<N>h]  →  scripts/gh_usage.py
+    # (the host usage log, cfgms-tooling #172).
+    case "${1:-}" in
+      snapshot|report) ;;
+      *) echo "Usage: gh-usage snapshot | report [--since <N>m|<N>h]"; exit 2 ;;
+    esac
+    exec python3 "$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/gh_usage.py" "$@"
     ;;
 
   _test-secret-rules)

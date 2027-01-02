@@ -40,6 +40,7 @@ import sys
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import approved_models  # noqa: E402
 import atomic_write  # noqa: E402
 import consolidate  # noqa: E402
 import shell_command  # noqa: E402
@@ -226,6 +227,9 @@ def launch(
         )
     if not harness or not model:
         raise VerificationError("both --harness and --model are required")
+    refused = approved_models.refusal(harness, model)
+    if refused is not None:
+        raise VerificationError(refused)
 
     script = dispatch_script or default_dispatch_script(repo_root)
     if not os.path.isfile(script):

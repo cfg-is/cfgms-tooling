@@ -75,10 +75,21 @@ case "$1 ${2:-}" in
   "issue view") echo "[]" ;;
   "api graphql") exit 0 ;;                       # duplicate-PR guard: no closing PR
   "pr list") exit 0 ;;                           # duplicate-PR guard: no title match
+  "pr view")                                     # T16: the head of a PR
+    [[ "${FAKE_PR_HEAD:-}" == fail ]] && exit 1
+    case "$*" in
+      *headRefOid,headRefName*)                  # po-act _pr_head_gate: one read
+        printf '%s\t%s\n' 1111111111111111111111111111111111111111 "${FAKE_PR_HEAD_BRANCH:-}" ;;
+      *) printf '%s\n' "${FAKE_PR_HEAD_BRANCH:-}" ;;
+    esac ;;
+  "api user") echo '{"login":"orc-bot"}' ;;      # epic_audit.py: audit-close's identity
   "api repos/cfg-is/cfgms/issues/"*)
     case "$2" in
       */77) echo "open" ;;
       */78) echo "closed" ;;
+      */555) echo '{"number":555,"state":"open"}' ;;           # epic_audit.py fix-check
+      */555/comments*page=1) if [[ -n "${FAKE_AUDIT_COMMENTS:-}" ]]; then cat "$FAKE_AUDIT_COMMENTS"; else echo '[]'; fi ;;
+      */555/comments*) echo '[]' ;;
       *) echo '{"message":"Not Found"}'; exit 1 ;;
     esac ;;
   *) echo "MOCK_GH_UNEXPECTED:$*" >&2; exit 1 ;;
@@ -125,7 +136,7 @@ check_contains "T3: the run launched its agent" "$t3_out" "FSM_LAUNCHED:4242:cfg
 check_contains "T3: DISPATCHED" "$t3_out" "DISPATCHED:4242"
 sup="$(cat "${SANDBOX}/supervisor.log")"
 check_contains "T3: supervisor run issue mode with the item and handed-off lease" "$sup" \
-  "run issue 4242 --lease-key story-PVTI_fakeitem --lease-handoff --detach --item-id PVTI_fakeitem"
+  "run issue 4242 --lease-key $(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease story PVTI_fakeitem) --lease-handoff --detach --item-id PVTI_fakeitem"
 check_eq "T3: no docker run from po-act itself" "$(grep -c '^run ' "${SANDBOX}/docker.log" || true)" "0"
 check_eq "T3: story claimed In Progress" "$(cat "${SANDBOX}/board-status")" "In Progress"
 
@@ -421,6 +432,108 @@ check_contains "T9r: an unreadable run index fails closed" "$t9_out" \
   "DISPATCH_REFUSED:epic-555:retry_flag_required (the epic's retry history on this host is open (UNKNOWN)"
 check_eq "T9r: unreadable run index: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
 rm -f "${SANDBOX}/runs-file"
+printf 'Ready\n' > "${SANDBOX}/board-status"
+
+# --audit-fix (canon 2026-12-20-pipeline-speed-plan item 2): after an epic
+# audit whose gaps are all in scope, orc starts the fix run with no person's
+# start, also while the retry window is open; once per person's start.
+# Out-of-scope gaps keep the gate. The marker counts only from the login that
+# audit-close posts as (gh api user: orc-bot here) and binds the base sha.
+# The fix run is recorded before it starts (ledger + the audited run's dir).
+AB=0123456789abcdef0123456789abcdef01234567
+audit_comments="${SANDBOX}/audit-comments.json"
+audit_marker() {  # audit_marker <scope> [login] [run]
+  printf '[{"author_association":"OWNER","user":{"login":"%s"},"body":"<!-- cfgms-owner-epic-audit run=%s verdict=INCOMPLETE scope=%s base=%s -->\\ngap"}]\n' \
+    "${2:-orc-bot}" "${3:-epic-555-b}" "$1" "$AB" > "$audit_comments"
+}
+# audit_history [last]: a FAILED run, a retry that ended REPORT, and with
+# `last` the fix run after it, ended REPORT too
+audit_history() {
+  fresh_runs; plant_run epic-555-a 555 300 failed; plant_run epic-555-b 555 200 report flake "" epic-555-a
+  if [[ -n "${1:-}" ]]; then plant_run "$1" 555 100 report; fi
+}
+audit_fix() {  # audit_fix <run> [base] [more dispatch arguments]
+  t9_rc=0
+  t9_out=$(FAKE_AUDIT_COMMENTS="$audit_comments" run_epic_keep 555 --item-id PVTI_other --audit-fix "$1" --audit-base "${2:-$AB}" "${@:3}") || t9_rc=$?
+}
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+audit_history; audit_marker in
+printf 'Blocked\n' > "${SANDBOX}/board-status"
+audit_fix epic-555-b
+check_eq "T9a: --audit-fix on an in-scope audit exits 0 with the window open" "$t9_rc" "0"
+check_contains "T9a: the owner run starts" "$(cat "${SANDBOX}/supervisor.log")" "run epic 555 --lease-key epic-555"
+check_not_contains "T9a: no person's start is recorded" "$(cat "${SANDBOX}/supervisor.log")" "--person-start"
+check_not_contains "T9a: no retry record" "$(cat "${SANDBOX}/supervisor.log")" "--retry-kind"
+check_contains "T9a: the fix run is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "fix"'
+check_contains "T9a: the fix run is in the audited run's dir" "$(cat "${SANDBOX}/runs/epic-555-b/audit-fix.json")" '"run": "epic-555-b"'
+# the fix run ended and was audited in scope again: a second automatic fix
+# run without a person's start is refused, by the ledger alone ...
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+audit_fix epic-555-c
+check_eq "T9a: a second --audit-fix exits 3" "$t9_rc" "3"
+check_contains "T9a: refused audit_fix_needs_diagnosis" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_needs_diagnosis"
+check_eq "T9a: second fix: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# ... and by the run record alone, with the ledger gone
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+printf '{"run": "epic-555-b", "epic": 555, "at": %s}\n' "$(date +%s)" > "${SANDBOX}/runs/epic-555-b/audit-fix.json"
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+audit_fix epic-555-c
+check_contains "T9a: the run record counts without the ledger" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_needs_diagnosis"
+# a further fix run with a new diagnosis and a new change goes (the old record has no text: it blocks nothing)
+printf 'The first fix run did not add the web filter that criterion two names.\n' > "${SANDBOX}/diag1.txt"
+printf 'The slice plan now adds the filter in web/ and its CLI flag.\n' > "${SANDBOX}/change1.txt"
+audit_fix epic-555-c "$AB" --diagnosis-file "${SANDBOX}/diag1.txt" --change-file "${SANDBOX}/change1.txt"
+check_eq "T9a: a further fix run with a diagnosis and a change exits 0" "$t9_rc" "0"
+check_contains "T9a: the texts are in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"change": "The slice plan now adds the filter in web/ and its CLI flag."'
+check_contains "T9a: the texts are in the run record" "$(cat "${SANDBOX}/runs/epic-555-c/audit-fix.json")" '"diagnosis": "The first fix run did not add'
+# a third one that repeats the change is refused
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+printf 'The first run left the filter out, a different reading of the same gap.\n' > "${SANDBOX}/diag2.txt"
+audit_history epic-555-d; audit_marker in orc-bot epic-555-d
+audit_fix epic-555-d "$AB" --diagnosis-file "${SANDBOX}/diag2.txt" --change-file "${SANDBOX}/change1.txt"
+check_contains "T9a: the same change is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_repeated_change"
+check_eq "T9a: the repeated change: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# the founder's start resets it
+audit_history
+t9_rc=0
+t9_out=$(run_epic_keep 555 --item-id PVTI_other --person-start) || t9_rc=$?
+check_eq "T9a: the person's start exits 0" "$t9_rc" "0"
+check_contains "T9a: the person's start is in the ledger" "$(cat "${SANDBOX}/po-cache/audit-fix/epic-555.jsonl")" '"kind": "person"'
+sleep 1
+audit_history epic-555-c; audit_marker in orc-bot epic-555-c
+audit_fix epic-555-c
+check_eq "T9a: after a person's start one --audit-fix goes again" "$t9_rc" "0"
+# fail closed: the record cannot be written -> no start
+audit_history; audit_marker in
+rm -rf "${SANDBOX}/po-cache/audit-fix"
+chmod a-w "${SANDBOX}/runs/epic-555-b"
+audit_fix epic-555-b
+chmod u+w "${SANDBOX}/runs/epic-555-b"
+check_eq "T9a: an unwritable record exits 3" "$t9_rc" "3"
+check_contains "T9a: audit_fix_record_failed" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_record_failed"
+check_eq "T9a: no record: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+# the refusals
+for case_ in "out|orc-bot|$AB|audit_fix_not_in_scope" \
+             "in|a-collaborator|$AB|audit_fix_not_audited" \
+             "in|orc-bot|ffffffffffffffffffffffffffffffffffffffff|audit_fix_base_mismatch"; do
+  IFS='|' read -r sc who base want <<< "$case_"
+  audit_history; audit_marker "$sc" "$who"
+  rm -rf "${SANDBOX}/po-cache/audit-fix"
+  audit_fix epic-555-b "$base"
+  check_eq "T9a: ${want} exits 3" "$t9_rc" "3"
+  check_contains "T9a: ${want}" "$t9_out" "DISPATCH_REFUSED:epic-555:${want}"
+  check_eq "T9a: ${want}: the supervisor never started" "$(cat "${SANDBOX}/supervisor.log")" ""
+done
+audit_history; audit_marker in
+audit_fix epic-555-a
+check_contains "T9a: a run that is not the last is refused" "$t9_out" "DISPATCH_REFUSED:epic-555:audit_fix_not_last_run:epic-555-b"
+for args in "--audit-fix epic-555-b --audit-base $AB --person-start" "--audit-fix epic-555-b" \
+            "--audit-fix epic-555-b --audit-base abc" "--audit-base $AB"; do
+  t9_rc=0
+  # shellcheck disable=SC2086
+  t9_out=$(run_epic_keep 555 --item-id PVTI_other $args) || t9_rc=$?
+  check_eq "T9a: usage ${args} exits 2" "$t9_rc" "2"
+done
 printf 'Ready\n' > "${SANDBOX}/board-status"
 
 fresh_runs
@@ -757,10 +870,16 @@ run_epic_slots() {  # run_epic_slots <stand-in name>
 # A fake docker answers the gate's runtime questions: no agent containers,
 # and the sandbox as the image root whose disk it measures.
 mkdir -p "${SANDBOX}/capbin"
-printf '#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "%s"\nexit 0\n' "$SANDBOX" > "${SANDBOX}/capbin/docker"
-chmod +x "${SANDBOX}/capbin/docker"
+printf '#!/usr/bin/env bash\n[[ "$1" == info ]] && echo "%s"\nexit 0\n' "$SANDBOX" > "${SANDBOX}/capbin/podman"
+chmod +x "${SANDBOX}/capbin/podman"
 real_cap() {  # real_cap <running>: agent-dispatch.sh capacity --json with a pinned running count
+  # Injected host figures (cores, load, memory, disk, clock, runs): nothing
+  # is read from the live host.
+  printf 'MemTotal:       32505856 kB\nMemAvailable:   25165824 kB\n' > "${SANDBOX}/cap-meminfo"
+  mkdir -p "${SANDBOX}/cap-runs"
   PATH="${SANDBOX}/capbin:${PATH}" CFGMS_TEST_SEAMS=1 CFGMS_TEST_CAPACITY_RUNNING="$1" \
+    CFGMS_TEST_NCPU=16 CFGMS_TEST_LOADAVG="0.5 0.5 0.5" CFGMS_TEST_MEMINFO="${SANDBOX}/cap-meminfo" \
+    CFGMS_TEST_NOW=1796040000 CFGMS_TEST_DISK="1000000000000 100000000000" CFGMS_FSM_RUNS_DIR="${SANDBOX}/cap-runs" \
     bash "${REPO_ROOT_REAL}/.claude/tooling/scripts/agent-dispatch.sh" capacity --json 2>/dev/null || true
 }
 check_eq "T9i: the real gate: idle -> no reserve; one agent runs -> reserve applied, free = raw - reserve" \
@@ -954,6 +1073,141 @@ check_eq "T14b: renewal not RENEWED -> exits 3" "$t14_rc" "3"
 check_contains "T14b: refused with lease_renew_failed" "$t14_out" "FSM_RESUME_REFUSED:${t12_run}:lease_renew_failed"
 check_contains "T14b: the renewal was asked" "$(cat "${SANDBOX}/supervisor.log")" "helper lease-renew epic-4242 "
 check_not_contains "T14b: the supervisor was not started" "$(cat "${SANDBOX}/supervisor.log")" "resume "
+
+printf '\n== T15: a lease of the old form (a host with an older tooling copy) ==\n'
+# The name `story-<ITEM_ID>` that an older copy makes. Every start reads it
+# before it takes the hashed name; release-story releases both. FAKE_PQ_STORY=0:
+# an item with no issue (an issueless draft).
+run_po() {  # <board status> <po-act args...>
+  local status="$1"; shift
+  rm -rf "${SANDBOX}/runs"; mkdir -p "${SANDBOX}/runs"
+  printf '%s\n' "$status" > "${SANDBOX}/board-status"
+  : > "${SANDBOX}/supervisor.log"; : > "${SANDBOX}/lease.log"
+  PATH="${SANDBOX}/bin:${PATH}" \
+  CFGMS_TEST_PIPELINE_HELPER="$MOCK_PIPELINE_HELPER" \
+  CFGMS_TEST_WORKTREE_BASE="${SANDBOX}/worktrees" \
+  CFGMS_AGENT_CAPACITY_GATE=off \
+  CFGMS_PO_HOST_CAPS=linux \
+  PO_CACHE_DIR="${SANDBOX}/po-cache" \
+  MOCK_LEASE_LOG="${SANDBOX}/lease.log" \
+  bash "$POACT" "$@" 2>&1
+}
+HASHED="$(python3 "${SCRIPT_DIR}/../fsm/workkey.py" item-lease story PVTI_fakeitem)"
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po Ready dispatch 4242) || t15_rc=$?
+check_eq "T15a: story start, old name held: exits 0 (a skip)" "$t15_rc" "0"
+check_contains "T15a: skipped for the old name" "$t15_out" "DISPATCH_SKIPPED:4242:lease_held (old-form story lease)"
+check_not_contains "T15a: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+check_eq "T15a: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po "In Progress" dispatch --recover 4242) || t15_rc=$?
+check_eq "T15b: dispatch --recover, old name held: exits 0 (a skip)" "$t15_rc" "0"
+check_contains "T15b: --recover reads the old name too" "$t15_out" "DISPATCH_SKIPPED:4242:lease_held (old-form story lease)"
+check_eq "T15b: the status stays" "$(cat "${SANDBOX}/board-status")" "In Progress"
+check_eq "T15b: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+t15_rc=0
+t15_out=$(FAKE_PQ_STORY=0 MOCK_OLD_LEASE=held run_po Ready dispatch PVTI_fakeitem) || t15_rc=$?
+check_eq "T15c: issueless draft start, old name held: exits 0" "$t15_rc" "0"
+check_contains "T15c: skipped for the old name" "$t15_out" "DISPATCH_SKIPPED:PVTI_fakeitem:lease_held (old-form story lease)"
+check_not_contains "T15c: nothing materialized" "$t15_out" "materialize"
+check_not_contains "T15c: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+t15_rc=0
+t15_out=$(FAKE_PQ_STORY=0 MOCK_OLD_LEASE=error run_po Ready dispatch PVTI_fakeitem) || t15_rc=$?
+check_eq "T15c: old name unreadable: exits 3" "$t15_rc" "3"
+check_contains "T15c: refused" "$t15_out" "DISPATCH_REFUSED:PVTI_fakeitem:lease_unreadable (old-form story lease)"
+t15_rc=0
+t15_out=$(MOCK_OLD_LEASE=held run_po Ready claim PVTI_fakeitem) || t15_rc=$?
+check_eq "T15d: claim, old name held: exits 1" "$t15_rc" "1"
+check_contains "T15d: CLAIM_LOST for the old name" "$t15_out" "CLAIM_LOST:PVTI_fakeitem (lease held or unreadable: old-form story lease)"
+check_eq "T15d: the item stays Ready" "$(cat "${SANDBOX}/board-status")" "Ready"
+check_not_contains "T15d: no hashed lease taken" "$(cat "${SANDBOX}/lease.log")" "lease-acquire ${HASHED}"
+t15_rc=0
+t15_out=$(run_po Ready release-story PVTI_fakeitem) || t15_rc=$?
+check_eq "T15e: release-story exits 0" "$t15_rc" "0"
+check_contains "T15e: releases the hashed name" "$(cat "${SANDBOX}/lease.log")" "lease-release ${HASHED}"
+check_contains "T15e: releases the old name" "$(cat "${SANDBOX}/lease.log")" "lease-release story-PVTI_fakeitem"
+
+printf '\n== T16: a private run'"'"'s slice branch never takes the plain branch path ==\n'
+# The remote the run reads (CFGMS_FSM_REMOTE_URL): a bare repository in the
+# sandbox, never GitHub.
+T16_REMOTE="${SANDBOX}/t16-remote.git"
+T16_SEED="${SANDBOX}/t16-seed"
+git init -q --bare "$T16_REMOTE"
+git init -q -b develop "$T16_SEED"
+git -C "$T16_SEED" -c user.name=t -c user.email=t@t commit -q --allow-empty -m seed
+for b in develop feature/present feature/run-912345678; do
+  git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/${b}"
+done
+run_branch() {  # <remote url> <branch>
+  CFGMS_FSM_REMOTE_URL="$1" run_po Ready dispatch --branch "$2"
+}
+for b in feature/slice-abcdefgh-1 Feature/Slice-x feature/slice-; do
+  t16_rc=0
+  t16_out=$(run_branch "$T16_REMOTE" "$b") || t16_rc=$?
+  check_eq "T16a: ${b}: exits 3" "$t16_rc" "3"
+  check_contains "T16a: ${b}: refused" "$t16_out" "DISPATCH_REFUSED:${b}:keyed_slice_branch"
+  check_eq "T16a: ${b}: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+  check_eq "T16a: ${b}: no supervisor" "$(cat "${SANDBOX}/supervisor.log")" ""
+done
+t16_rc=0
+t16_out=$(run_branch "${SANDBOX}/no-such-remote.git" feature/present) || t16_rc=$?
+check_eq "T16b: remote read fails: exits 3" "$t16_rc" "3"
+check_contains "T16b: refused" "$t16_out" "DISPATCH_REFUSED:feature/present:remote_branch_unreadable"
+check_eq "T16b: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/new-912345678) || t16_rc=$?
+check_eq "T16c: new name with a private-range number: exits 3" "$t16_rc" "3"
+check_contains "T16c: refused" "$t16_out" "DISPATCH_REFUSED:feature/new-912345678:private_number_new_branch"
+check_eq "T16c: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+# the exact ref: `feature/x` is a new name when only `feature/x/feature/present`
+# is on the remote (git ls-remote matches the pattern as a ref tail)
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/feature/x/feature/present"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345678) || t16_rc=$?
+check_contains "T16c: a longer ref on the remote is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345678:private_number_new_branch"
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/a/feature/x-912345679"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345679) || t16_rc=$?
+check_contains "T16c: a ref that ends in the name is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345679:private_number_new_branch"
+# git ls-remote matches its pattern at the END of a ref: the ref
+# refs/heads/refs/heads/feature/x-912345680 (a branch named
+# refs/heads/feature/x-912345680) is listed for the name feature/x-912345680,
+# and only the exact compare reads that name as absent
+git -C "$T16_SEED" push -q "$T16_REMOTE" "develop:refs/heads/refs/heads/feature/x-912345680"
+t16_rc=0
+t16_out=$(run_branch "$T16_REMOTE" feature/x-912345680) || t16_rc=$?
+check_contains "T16c: a ref listed by the tail match is no match" "$t16_out" \
+  "DISPATCH_REFUSED:feature/x-912345680:private_number_new_branch"
+for b in feature/present feature/run-912345678 feature/new-work; do
+  t16_rc=0
+  t16_out=$(run_branch "$T16_REMOTE" "$b") || t16_rc=$?
+  check_not_contains "T16d: ${b}: not refused" "$t16_out" "DISPATCH_REFUSED"
+  check_contains "T16d: ${b}: the lease is taken" "$(cat "${SANDBOX}/lease.log")" \
+    "lease-acquire branch-${b//\//--}"
+done
+for verb in dispatch-fix resolve-conflict; do
+  prefix=DISPATCH_FIX_REFUSED
+  [[ "$verb" == resolve-conflict ]] && prefix=RESOLVE_CONFLICT_REFUSED
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD_BRANCH=feature/slice-abcdefgh-2 run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16e: ${verb} of a keyed slice PR: exits 3" "$t16_rc" "3"
+  check_contains "T16e: ${verb}: refused" "$t16_out" "${prefix}:4243:keyed_slice_branch"
+  check_eq "T16e: ${verb}: no lease" "$(cat "${SANDBOX}/lease.log")" ""
+  t16_rc=0
+  t16_out=$(run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16f: ${verb}, no head branch in the answer: exits 3" "$t16_rc" "3"
+  check_contains "T16f: ${verb}: refused" "$t16_out" "${prefix}:4243:head_branch_unknown"
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD=fail run_po Ready "$verb" 4243) || t16_rc=$?
+  check_eq "T16h: ${verb}, head read fails: exits 3" "$t16_rc" "3"
+  check_contains "T16h: ${verb}: the known reason head_unknown" "$t16_out" "${prefix}:4243:head_unknown"
+  t16_rc=0
+  t16_out=$(FAKE_PR_HEAD_BRANCH=feature/story-4243-x run_po Ready "$verb" 4243) || t16_rc=$?
+  check_not_contains "T16g: ${verb} of a plain PR passes the gate" "$t16_out" "keyed_slice_branch"
+  check_not_contains "T16g: ${verb}: head branch read" "$t16_out" "head_branch_unknown"
+done
 
 echo ""
 echo "-----------------------------------------"

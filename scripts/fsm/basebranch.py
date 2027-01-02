@@ -7,7 +7,7 @@ same values.
 
 The value, first match wins:
   1. CFGMS_BASE_BRANCH in the environment
-  2. develop
+  2. main (develop is retired: frozen and read-only)
 
 The FSM supervisor reads `fsm_name()`: CFGMS_FSM_BASE_BRANCH first (the older
 FSM-only override), then the value above. A run keeps the base it started
@@ -25,7 +25,7 @@ imports nothing outside the standard library.
 import os
 import re
 
-DEFAULT = "develop"
+DEFAULT = "main"
 ENV = "CFGMS_BASE_BRANCH"
 FSM_ENV = "CFGMS_FSM_BASE_BRANCH"
 
@@ -53,7 +53,7 @@ def check(value, source=ENV):
 
 
 def name(environ=None):
-    """The base branch: CFGMS_BASE_BRANCH, else develop. Validated."""
+    """The base branch: CFGMS_BASE_BRANCH, else main. Validated."""
     env = os.environ if environ is None else environ
     return check(env.get(ENV) or DEFAULT)
 

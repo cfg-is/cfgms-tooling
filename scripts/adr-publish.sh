@@ -12,4 +12,8 @@
 # adr_publish.py and README.md ("ADR publish block"). Publish is refused when
 # CFGMS_AUTONOMOUS is set: an agent must not run it.
 set -euo pipefail
+# Count this helper's gh commands in the host usage log (host only; #172).
+# shellcheck source=lib/gh-usage.sh
+_gh_usage_lib="$(dirname "$(realpath "$0")")/lib/gh-usage.sh"
+if [[ -f "$_gh_usage_lib" ]]; then source "$_gh_usage_lib" adr-publish; fi
 exec python3 "$(dirname "$(realpath "$0")")/adr_publish.py" "$@"

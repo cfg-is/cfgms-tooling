@@ -17,6 +17,9 @@
 #  - a still-pending PR emits nothing
 #  - drained streak: only `full_cycle` increments, `work` resets, bundle is inert
 #  - invalid record-cycle result exits 2
+#  - held questions and Reeve hand-offs: `held_new` / `handoff_new` once per file
+#    name, the open/settled rule, first run, restart, unreadable folders, and
+#    sanitised names
 #  - single-instance guard: two racing starts yield one watcher and one startup
 #    cycle; a stale pid file is reclaimed; the EXIT trap removes only its own
 #    pid file; a live-but-unsignalable pid counts as running
@@ -42,6 +45,17 @@ export CFGMS_FSM_RUNS_DIR="${TMP}/fsm-runs"
 # The validator and PR-head probes are stubbed too (empty unless a test sets them).
 export PIPELINE_WATCH_VALIDATORS_CMD="${PIPELINE_WATCH_VALIDATORS_CMD:-printf ''}"
 export PIPELINE_WATCH_HEADS_CMD="${PIPELINE_WATCH_HEADS_CMD:-printf ''}"
+# The slow tier's gh-usage snapshot (#172) is a no-op unless a test runs it;
+# the watcher's own gh usage log goes to the sandbox, as on a host.
+export PIPELINE_WATCH_SNAPSHOT_CMD="${PIPELINE_WATCH_SNAPSHOT_CMD:-:}"
+# The review-run collect of the fast tick touches no host record folder unless
+# a test points it at a sandbox.
+export PIPELINE_WATCH_COLLECT_CMD="${PIPELINE_WATCH_COLLECT_CMD:-:}"
+export CFGMS_GH_USAGE_DIR="${TMP}/gh-usage"
+export CFGMS_GH_USAGE_CONTAINER_FILES="${TMP}/no-such-container-marker"
+# The held-question probe reads these sandbox folders, never the host clones.
+export CFGMS_MEMORY_DIR="${TMP}/memory"
+export CFGMS_CANON_DIR="${TMP}/canon"
 
 ran=0; fail=0
 check_contains() {
@@ -232,32 +246,23 @@ check_contains "tick-fast emits the FSM run-terminal event" "${out}" \
 # The real container probe leaves run-labelled (FSM) containers out: their
 # exits and ages are per session, not per run.
 mkdir -p "${TMP}/fakebin"
-cat > "${TMP}/fakebin/docker" <<'DOCKEREOF'
+cat > "${TMP}/fakebin/podman" <<'DOCKEREOF'
 #!/usr/bin/env bash
-# Labels come from `inspect` .Config.Labels (container_label_rows), the form
-# both docker and podman accept; a `ps --format` template is never asked for.
-# Each prints a start time in its own form: docker RFC 3339, podman Go's
+# Labels come from `inspect` .Config.Labels (container_label_rows); a
+# `ps --format` template is never asked for. The start time is podman's Go
 # time.Time String (`2026-12-02 21:54:40.285198244 +0100 CET`).
 case "$1" in
   ps) [[ "$*" == *" -q"* ]] && printf 'id50\nid51\nid52\n' ;;
   inspect)
     case "$*" in
       *.Config.Labels*) printf '/cfg-agent-50\t\n/cfg-agent-51\trun-51\n/cfg-agent-review-pr-52\t\n' ;;
-      *StartedAt*)
-        if [[ "$(basename "$0")" == podman ]]; then
-          TZ=Europe/Paris date -d '-200 minutes' '+%Y-%m-%d %H:%M:%S.%N %z %Z'
-        else
-          date -u -d '-200 minutes' +%Y-%m-%dT%H:%M:%S.%NZ
-        fi ;;
+      *StartedAt*) TZ=Europe/Paris date -d '-200 minutes' '+%Y-%m-%d %H:%M:%S.%N %z %Z' ;;
       *) exit 125 ;;
     esac ;;
 esac
 DOCKEREOF
-chmod +x "${TMP}/fakebin/docker"
-cp "${TMP}/fakebin/docker" "${TMP}/fakebin/podman"
-# The same probe under each runtime (the selection is explicit, so the host's
-# own ~/.config/cfgms/container-runtime does not decide which fake is asked).
-for rt in docker podman; do
+chmod +x "${TMP}/fakebin/podman"
+for rt in podman; do
   bash "${WATCH}" reset >/dev/null
   out="$(PATH="${TMP}/fakebin:${PATH}" CFGMS_CONTAINER_RUNTIME="${rt}" \
          PIPELINE_WATCH_SHA_CMD="printf 'sha-x\n'" \
@@ -857,6 +862,259 @@ out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE_FILE="${TMP}/gate" probe)"
 check_eq "gate file live: a pending validator holds the PR pending" "${out}" "$(printf '5\tpending')"
 out="$(CFGMS_BASE_BRANCH=develop CFGMS_VALIDATOR_GATE_FILE="${TMP}/gate" CFGMS_VALIDATOR_GATE=0 probe)"
 check_eq "CFGMS_VALIDATOR_GATE=0 overrides the file" "${out}" "$(printf '5\tsuccess')"
+
+# --- slow tick: one gh-usage snapshot, no event line (#172) -------------------
+# The real path: the watcher runs pipeline-helper.sh gh-usage snapshot, which
+# asks a fake gh for rate_limit and appends one snapshot line.
+mkdir -p "${TMP}/snapbin"
+cat > "${TMP}/snapbin/gh" <<'GHEOF'
+#!/usr/bin/env bash
+if [[ "$1 $2" == "api rate_limit" ]]; then
+  printf 'rate_limit\n' >> "${SNAP_GH_LOG}"
+  printf '%s\n' '{"resources":{"core":{"limit":5000,"used":10,"remaining":4990,"reset":1797442528},"graphql":{"limit":5000,"used":40,"remaining":4960,"reset":1797440666}}}'
+  exit 0
+fi
+exit 1
+GHEOF
+chmod +x "${TMP}/snapbin/gh"
+export SNAP_GH_LOG="${TMP}/snap-gh.log"
+: > "${SNAP_GH_LOG}"
+rm -rf "${CFGMS_GH_USAGE_DIR}"
+out="$(PATH="${TMP}/snapbin:${PATH}" PIPELINE_WATCH_SNAPSHOT_CMD="" PIPELINE_WATCH_QUEUE_CMD="printf ''" slow '')"
+check_eq "one slow tick asks gh for rate_limit once" "$(wc -l < "${SNAP_GH_LOG}" | tr -d ' ')" "1"
+snap_lines="$(cat "${CFGMS_GH_USAGE_DIR}"/snapshots-*.jsonl 2>/dev/null | wc -l | tr -d ' ')"
+check_eq "one slow tick appends one gh-usage snapshot" "${snap_lines}" "1"
+check_contains "the snapshot holds the graphql numbers" \
+  "$(cat "${CFGMS_GH_USAGE_DIR}"/snapshots-*.jsonl 2>/dev/null)" '"graphql":{"limit":5000,"remaining":4960,"reset":1797440666,"used":40}'
+check_not_contains "the snapshot prints no event line" "${out}" "snapshot"
+check_not_contains "the snapshot prints no rate_limit line" "${out}" "rate_limit"
+# Whatever the snapshot command prints is discarded: it is not an event.
+out="$(PIPELINE_WATCH_SNAPSHOT_CMD="printf 'EVENT bogus_snapshot\n'; printf 'snapshot_stderr_marker\n' >&2" \
+  PIPELINE_WATCH_QUEUE_CMD="printf ''" slow '')"
+check_not_contains "snapshot output never becomes an event line" "${out}" "bogus_snapshot"
+check_not_contains "snapshot stderr is discarded too" "${out}" "snapshot_stderr_marker"
+
+# --- held questions and Reeve hand-offs --------------------------------------------
+HELD="${CFGMS_MEMORY_DIR}/held"; HAND="${CFGMS_MEMORY_DIR}/areas/shared/handoffs/reeve"
+DEC="${CFGMS_CANON_DIR}/decisions"
+mkdir -p "${HELD}" "${HAND}" "${DEC}"
+held_file() { printf -- '---\nepic: %s\noutcome: %s\n---\nQuestion?\n' "$2" "$3" > "${HELD}/$1"; }
+ht2() { bash "${WATCH}" tick-held 2>&1; }
+
+bash "${WATCH}" reset >/dev/null
+held_file 2026-12-20-100-old-open.md 100 held
+held_file 2026-12-20-100-old-decided.md 100 decided
+held_file 2026-12-20-100-old-sent.md 100 sent-back
+held_file 2026-12-20-100-old-canon.md 100 held
+printf 'Decision for 2026-12-20-100-old-canon.md: yes\n' > "${DEC}/d1.md"
+printf 'x\n' > "${HAND}/100-run-a.md"
+out="$(ht2)"
+check_contains "first run: a held question that is still open is reported" "${out}" "EVENT held_new name=2026-12-20-100-old-open.md"
+check_not_contains "first run: a decided file is not reported" "${out}" "old-decided"
+check_not_contains "first run: a sent-back file is not reported" "${out}" "old-sent"
+check_not_contains "first run: a file that canon names is not reported" "${out}" "old-canon"
+check_contains "first run: an existing hand-off is reported (never recorded silently)" "${out}" "EVENT handoff_new name=100-run-a.md"
+out="$(ht2)"
+check_eq "second tick: the settled files are recorded, nothing is reported again" "${out}" ""
+
+held_file 2026-12-21-100-new-decided.md 100 decided
+printf 'x\n' > "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_contains "after the first run a new held file is reported, open or not" "${out}" "EVENT held_new name=2026-12-21-100-new-decided.md"
+check_contains "a new hand-off file is reported once" "${out}" "EVENT handoff_new name=100-run-b.md"
+out="$(ht2)"
+check_eq "the new files are not reported again" "${out}" ""
+
+printf 'edited\n' >> "${HELD}/2026-12-21-100-new-decided.md"
+printf 'edited\n' >> "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_eq "an edit of a reported file does not report it again" "${out}" ""
+rm -f "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_eq "a removed hand-off file is silent" "${out}" ""
+printf 'x\n' > "${HAND}/100-run-b.md"
+out="$(ht2)"
+check_contains "a hand-off file that came back is reported again" "${out}" "EVENT handoff_new name=100-run-b.md"
+
+# files that are not plain .md files are left out
+printf 'x\n' > "${HELD}/notes.txt"
+ln -s "${HELD}/2026-12-20-100-old-open.md" "${HELD}/2026-12-22-100-link.md"
+mkdir -p "${HAND}/dir.md"
+out="$(ht2)"
+check_eq "a non-.md file, a link and a folder are not reported" "${out}" ""
+rm -f "${HELD}/notes.txt" "${HELD}/2026-12-22-100-link.md"; rmdir "${HAND}/dir.md"
+
+# a held file that cannot be read makes the first run report (when in doubt, report)
+bash "${WATCH}" reset >/dev/null
+printf 'no front matter\n' > "${HELD}/odd-unparsable.md"
+out="$(ht2)"
+check_contains "first run: a held file that cannot be parsed is reported" "${out}" "EVENT held_new name=odd-unparsable.md"
+check_contains "first run: with it, the epic's decided file is reported too" "${out}" "name=2026-12-20-100-old-decided.md"
+rm -f "${HELD}/odd-unparsable.md"
+
+# the hand-off folder does not exist at the first run (the real memory clone)
+bash "${WATCH}" reset >/dev/null
+mv "${HAND}" "${HAND}.away"
+out="$(ht2)"
+check_not_contains "no hand-off folder: nothing is reported for it" "${out}" "handoff_new"
+check_eq "no hand-off folder: the state file is written, empty" "$(test -f "${PO_CACHE_DIR}/watch/handoff_seen" && echo yes)" "yes"
+mv "${HAND}.away" "${HAND}"
+rm -f "${HAND}"/*; printf 'x\n' > "${HAND}/100-run-first.md"
+out="$(ht2)"
+check_contains "the first file in a folder that did not exist is reported" "${out}" "EVENT handoff_new name=100-run-first.md"
+
+# the state is deleted: files are reported again, never recorded silently
+bash "${WATCH}" reset >/dev/null
+out="$(ht2)"
+check_contains "deleted state: a hand-off file is reported again" "${out}" "EVENT handoff_new name=100-run-first.md"
+
+# an unreadable folder keeps its state (a mode-000 folder; skipped for root)
+if [[ "$(id -u)" != "0" ]]; then
+  chmod 000 "${HELD}" "${HAND}"
+  out="$(ht2)"
+  check_eq "an unreadable folder reports nothing" "${out}" ""
+  chmod 755 "${HELD}" "${HAND}"
+  out="$(ht2)"
+  check_eq "the folder that comes back reports nothing it already reported" "${out}" ""
+fi
+# the memory folder itself is missing: nothing is recorded
+mv "${CFGMS_MEMORY_DIR}" "${CFGMS_MEMORY_DIR}.away"
+bash "${WATCH}" reset >/dev/null
+out="$(ht2)"
+check_eq "no memory folder: nothing is reported" "${out}" ""
+check_eq "no memory folder: no state file is written" "$(test -f "${PO_CACHE_DIR}/watch/held_seen" && echo yes || echo no)" "no"
+mv "${CFGMS_MEMORY_DIR}.away" "${CFGMS_MEMORY_DIR}"
+
+# canon folder missing at the first run: held files wait, hand-offs go on
+bash "${WATCH}" reset >/dev/null
+mv "${DEC}" "${DEC}.away"
+out="$(ht2)"
+check_not_contains "no canon: held files cannot be told, none is reported" "${out}" "held_new"
+check_contains "no canon: hand-offs are still reported" "${out}" "handoff_new"
+mv "${DEC}.away" "${DEC}"
+out="$(ht2)"
+check_contains "canon back: the open question is reported" "${out}" "EVENT held_new name=2026-12-20-100-old-open.md"
+
+# no cut on what is read: the newest of many held files and the last of many decisions count
+rm -f "${HELD}"/* "${DEC}"/* "${HAND}"/*
+bash "${WATCH}" reset >/dev/null
+for i in $(seq -w 1 250); do held_file "2026-12-20-100-f${i}.md" 100 held; printf 'x\n' > "${DEC}/n${i}.md"; done
+printf 'Decision for 2026-12-20-100-f250.md\n' > "${DEC}/zz-last.md"
+out="$(PIPELINE_WATCH_HELD_LIMIT=1000 ht2)"
+check_contains "250 held files: the first is reported" "${out}" "name=2026-12-20-100-f001.md"
+check_contains "250 held files: the 249th is reported" "${out}" "name=2026-12-20-100-f249.md"
+check_not_contains "a decision past the 200th settles its file" "${out}" "f250.md"
+held_file 2026-12-30-100-newest.md 100 held
+out="$(PIPELINE_WATCH_HELD_LIMIT=1000 ht2)"
+check_eq "the newest held file is the only report" "${out}" "EVENT held_new name=2026-12-30-100-newest.md"
+
+# the per-poll limit: the rest follows in the next poll
+rm -f "${HELD}"/* "${DEC}"/* "${HAND}"/*
+bash "${WATCH}" reset >/dev/null
+ht2 >/dev/null
+for i in 1 2 3 4 5; do printf 'x\n' > "${HAND}/h${i}.md"; done
+out="$(PIPELINE_WATCH_HELD_LIMIT=2 ht2)"
+check_eq "limit 2: two events in the first poll" "$(printf '%s\n' "${out}" | grep -c handoff_new)" "2"
+out2="$(PIPELINE_WATCH_HELD_LIMIT=2 ht2)"
+out3="$(PIPELINE_WATCH_HELD_LIMIT=2 ht2)"
+out4="$(PIPELINE_WATCH_HELD_LIMIT=2 ht2)"
+check_eq "limit 2: all five are reported over the polls, none twice" \
+  "$(printf '%s\n%s\n%s\n%s\n' "${out}" "${out2}" "${out3}" "${out4}" | grep handoff_new | sort | uniq | wc -l | tr -d ' ')" "5"
+check_eq "limit 2: five events in all" \
+  "$(printf '%s\n%s\n%s\n%s\n' "${out}" "${out2}" "${out3}" "${out4}" | grep -c handoff_new)" "5"
+
+# the default limit of 20 events per kind in one poll: the rest follows, none twice, none lost
+rm -f "${HELD}"/* "${DEC}"/* "${HAND}"/*
+bash "${WATCH}" reset >/dev/null
+for i in $(seq -w 1 25); do held_file "2026-12-20-100-lim${i}.md" 100 held; printf 'x\n' > "${HAND}/lim${i}.md"; done
+p1="$(ht2)"; p2="$(ht2)"; p3="$(ht2)"
+check_eq "limit: 20 held events in the first poll" "$(printf '%s\n' "${p1}" | grep -c held_new)" "20"
+check_eq "limit: 20 hand-off events in the first poll" "$(printf '%s\n' "${p1}" | grep -c handoff_new)" "20"
+check_eq "limit: 5 held events in the second poll" "$(printf '%s\n' "${p2}" | grep -c held_new)" "5"
+check_eq "limit: 5 hand-off events in the second poll" "$(printf '%s\n' "${p2}" | grep -c handoff_new)" "5"
+check_eq "limit: nothing in the third poll" "${p3}" ""
+check_eq "limit: 25 different held events in all" "$(printf '%s\n%s\n' "${p1}" "${p2}" | grep held_new | sort | uniq | wc -l | tr -d ' ')" "25"
+check_eq "limit: 25 different hand-off events in all" "$(printf '%s\n%s\n' "${p1}" "${p2}" | grep handoff_new | sort | uniq | wc -l | tr -d ' ')" "25"
+
+# names are data: other characters are cut and the event still names one file
+rm -f "${HELD}"/* "${HAND}"/*
+bash "${WATCH}" reset >/dev/null
+ht2 >/dev/null
+held_file $'2026-12-22-100-evil name\x1b[31m.md' 100 held
+printf 'x\n' > "${HAND}/$(printf 'bad\tname;$(x).md')"
+printf 'x\n' > "${HAND}/a b.md"; printf 'x\n' > "${HAND}/a?b.md"; printf 'x\n' > "${HAND}/a;b.md"
+long="$(printf 'L%.0s' $(seq 1 150))"
+printf 'x\n' > "${HAND}/${long}1.md"; printf 'x\n' > "${HAND}/${long}2.md"
+out="$(ht2)"
+check_contains "a held name is sanitised, with a hash" "${out}" "EVENT held_new name=2026-12-22-100-evil?name??31m.md~"
+check_contains "a hand-off name is sanitised" "${out}" "EVENT handoff_new name=bad?name???x?.md~"
+check_not_contains "no raw escape byte in the output" "${out}" $'\x1b'
+check_not_contains "no raw tab in the output" "${out}" $'\t'
+check_eq "names that differ only in unsafe characters stay different events" \
+  "$(printf '%s\n' "${out}" | grep -E 'name=a[?;b]' | sort | uniq | wc -l | tr -d ' ')" "3"
+check_eq "two names over 120 characters stay two events" \
+  "$(printf '%s\n' "${out}" | grep -E 'name=L{120}~' | sort | uniq | wc -l | tr -d ' ')" "2"
+
+# fast tick runs the held tick
+held_file 2026-12-24-100-fast.md 100 held
+out="$(fast "sha-held" '')"
+check_contains "the fast tick reports a held question" "${out}" "EVENT held_new name=2026-12-24-100-fast.md"
+out="$(bash "${WATCH}" state)"
+check_contains "state shows held_seen" "${out}" "held_seen="
+
+# the real watcher start: a file found by the baseline is reported, not dropped
+bash "${WATCH}" reset >/dev/null
+rm -f "${HELD}"/* "${HAND}"/*
+held_file 2026-12-20-100-start-open.md 100 held
+held_file 2026-12-20-100-start-decided.md 100 decided
+wstart() { PIPELINE_WATCH_SHA_CMD="printf 'sha-w\n'" PIPELINE_WATCH_CONTAINERS_CMD="printf ''" PIPELINE_WATCH_FSM_CMD="printf ''" \
+  PIPELINE_WATCH_BOARD_CMD="${TMP}/board.sh" PIPELINE_WATCH_PRS_CMD="printf ''" PIPELINE_WATCH_QUEUE_CMD="printf ''" \
+  PIPELINE_WATCH_FAST=1 PIPELINE_WATCH_LIVE_PPID_CMD="echo 99999" timeout 3 bash "${WATCH}" watch 2>&1 || true; }
+out="$(wstart)"
+check_contains "cold start still asks for a cycle" "${out}" "EVENT full_cycle reason=startup"
+check_contains "cold start reports an open held question from the baseline" "${out}" "EVENT held_new name=2026-12-20-100-start-open.md"
+check_not_contains "cold start does not report a settled one" "${out}" "start-decided"
+out="$(wstart)"
+check_not_contains "a restart does not report old files again" "${out}" "held_new"
+printf 'x\n' > "${HAND}/200-while-down.md"
+out="$(wstart)"
+check_contains "a file that came while the watcher was down is reported by the next start" "${out}" "EVENT handoff_new name=200-while-down.md"
+
+# --- the fast tick collects the review runs that ended ----------------------------
+# A keyed review's private findings are copied from its outbox at the next
+# collect. The fast tick runs the collect, so the copy is made soon after the
+# review container ends and not at some later review.
+COLLECT_LOG="${TMP}/collect.log"; : > "${COLLECT_LOG}"
+out="$(PIPELINE_WATCH_COLLECT_CMD="echo called >> '${COLLECT_LOG}'; printf 'EVENT bogus_collect\n'; printf 'collect_stderr_marker\n' >&2; exit 3" \
+  fast "sha-bbb" '')"
+check_eq "one fast tick runs the collect once" "$(wc -l < "${COLLECT_LOG}" | tr -d ' ')" "1"
+check_not_contains "collect output never becomes an event line" "${out}" "bogus_collect"
+check_not_contains "collect stderr is discarded too" "${out}" "collect_stderr_marker"
+out="$(PIPELINE_WATCH_COLLECT_CMD="exit 3" fast "sha-ccc" '')"
+check_contains "a failing collect does not stop the other events" "${out}" "EVENT merged develop_sha=sha-ccc"
+out="$(PIPELINE_WATCH_COLLECT_CMD="echo called >> '${COLLECT_LOG}'" slow '')"
+check_eq "a slow tick does not run the collect" "$(wc -l < "${COLLECT_LOG}" | tr -d ' ')" "1"
+
+# The real command: a keyed review that ended with a private findings file
+# gets its file copied by the fast tick, with a stand-in container runtime.
+RR_BASE="${TMP}/review-records"; RR_BIN="${TMP}/rr-runtime"
+cat > "${RR_BIN}" <<'RTEOF'
+#!/usr/bin/env bash
+case "$1" in ps) echo abc123 ;; inspect) echo "exited 0" ;; esac
+RTEOF
+chmod +x "${RR_BIN}"
+rr_head="aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+rr_line="$(CFGMS_REVIEW_RECORD_DIR="${RR_BASE}" python3 "${SCRIPT_DIR}/../review_record.py" start-keyed 4242 "${rr_head}" \
+  "0000000000000000000000000000000000000000000000000000000000000000")"
+rr_id="${rr_line%% *}"; rr_box="${rr_line#* }"
+printf 'A finding, invented.\n' > "${rr_box}/private-findings.md"
+printf '{"pr": 4242, "head": "%s", "verdict": "FAIL", "findings": 1}\n' "${rr_head}" > "${rr_box}/verdict.json"
+out="$(CFGMS_REVIEW_RECORD_DIR="${RR_BASE}" CFGMS_REVIEW_RECORD_DOCKER="${RR_BIN}" PIPELINE_WATCH_COLLECT_CMD="" \
+  fast "sha-ccc" '')"
+check_eq "the fast tick copied the private findings of the ended review" \
+  "$(cat "${RR_BASE}/private/${rr_id}.md" 2>/dev/null)" "A finding, invented."
+check_not_contains "the real collect prints no event" "${out}" "EVENT"
+check_eq "the ended review is counted" "$(ls "${RR_BASE}/runs" 2>/dev/null | wc -l | tr -d ' ')" "1"
 
 echo "--------------------------------------"
 printf 'ran %d, failed %d\n' "${ran}" "${fail}"

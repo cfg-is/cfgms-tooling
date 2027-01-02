@@ -197,7 +197,7 @@ for f in fails:
 PY
 )"
 
-total_blocks="$(echo "$enum_out" | grep -oP '^TOTAL:\K[0-9]+' || echo 0)"
+total_blocks="$(echo "$enum_out" | grep -oE '^TOTAL:[0-9]+' | cut -d: -f2 || echo 0)"
 missing_blocks="$(echo "$enum_out" | grep '^MISSING:' || true)"
 
 # Sanity floor on the enumeration itself: 3 known blocks exist today

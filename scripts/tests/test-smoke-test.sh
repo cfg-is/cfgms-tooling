@@ -199,8 +199,8 @@ fi
 # inspect and run the host's real cfg-agent image).
 # ---------------------------------------------------------------------------
 mkdir -p "${tmpdir}/bin"
-printf '#!/bin/sh\necho "Error: no such image" >&2\nexit 1\n' > "${tmpdir}/bin/docker"
-chmod +x "${tmpdir}/bin/docker"
+printf '#!/bin/sh\necho "Error: no such image" >&2\nexit 1\n' > "${tmpdir}/bin/podman"
+chmod +x "${tmpdir}/bin/podman"
 t6_out=""
 t6_out=$(env -u CFGMS_TIER1_URL PATH="${tmpdir}/bin:$PATH" bash "${DISPATCH}" health-check 2>&1 || true)
 check_contains "T6 health-check emits WARN:tier1_url_not_set" "$t6_out" "WARN:tier1_url_not_set"

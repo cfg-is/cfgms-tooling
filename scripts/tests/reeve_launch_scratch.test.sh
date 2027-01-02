@@ -74,7 +74,7 @@ stub() {
 stub id 'if [[ "$*" == "-nG" ]]; then echo "agent tss"; else unexpected "$@"; fi'
 stub sg 'unexpected "$@"'
 stub pgrep 'unexpected "$@"'
-stub podman 'unexpected "$@"'
+stub docker 'unexpected "$@"'
 stub sleep 'unexpected "$@"'
 stub pkill '
 if [[ $# -eq 3 && "$1" == "-KILL" && "$2" == "-f" && "$3" == "reeve-launch.sh _refresh-loop" ]]; then
@@ -108,7 +108,7 @@ if [[ "$1" == -sS && "$*" == *"-X DELETE"* && "$last" == "https://api.github.com
   echo 204; exit 0
 fi
 unexpected "$@"'
-stub docker '
+stub podman '
 if [[ "$*" == "rm -f cfg-reeve" ]]; then exit 0; fi
 if [[ "$*" == "inspect -f {{.State.Running}} cfg-reeve" ]]; then echo false; exit 0; fi
 if [[ "$*" == "inspect -f {{.Id}} cfg-reeve" ]]; then echo cid0123456789abcdef; exit 0; fi
@@ -120,7 +120,7 @@ stub tmux '
 if [[ "$*" == "kill-session -t cfg-reeve" ]]; then exit 0; fi
 if [[ "$*" == "set-option -t cfg-reeve remain-on-exit on" ]]; then exit 0; fi
 if [[ "$*" == "capture-pane -p -t cfg-reeve" ]]; then exit 0; fi
-if [[ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10}" == "new-session -d -s cfg-reeve -x 200 -y 50 docker run" ]]; then
+if [[ "$1 $2 $3 $4 $5 $6 $7 $8 $9 ${10}" == "new-session -d -s cfg-reeve -x 200 -y 50 podman run" ]]; then
   printf "%s\n" "$@" > "$FAKE_LOG.run"
   st="$XDG_STATE_HOME/cfgms/reeve"
   {
@@ -215,9 +215,9 @@ launch() {
   if ! guard; then echo "FAIL: guard refused before a launch" >&2; exit 1; fi
   env -i PATH="$BIN" HOME="$H" FAKE_LOG="$LOG" FAKE_UNEXPECTED="$UNEXPECTED" FAKE_TMP="$TMP" \
     FAKE_LAUNCH="$LAUNCH" FAKE_CRED="$H/.config/cfgms/reeve-app-key.cred" \
-    FAKE_BASE="${LAUNCH_BASE:-develop}" ${LAUNCH_BASE:+CFGMS_BASE_BRANCH="$LAUNCH_BASE"} \
+    FAKE_BASE="${LAUNCH_BASE:-main}" ${LAUNCH_BASE:+CFGMS_BASE_BRANCH="$LAUNCH_BASE"} \
     XDG_STATE_HOME="$TMP/state" XDG_RUNTIME_DIR="$TMP/run" \
-    CFGMS_CONTAINER_RUNTIME=docker CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent \
+    CFGMS_CONTAINER_RUNTIME=podman CFGMS_CONTAINER_RUNTIME_FILE=/nonexistent \
     CFGMS_REEVE_ROOT="$TMP/root" CFGMS_REEVE_CC_MEMORY="$TMP/ccmem" \
     CFGMS_REEVE_APP_ID=1 CFGMS_REEVE_INSTALLATION_ID=2 CFGMS_REEVE_CONF=/nonexistent \
     "$BIN/bash" "$LAUNCH" start 2>&1
@@ -250,6 +250,8 @@ check "\$STATE_DIR/scratch exists with mode 700 before run" \
   "$(yes_no grep -qx 'scratch 700' "$LOG.state")" "$(cat "$LOG.state" 2>/dev/null || true)"
 check "mount point \$STATE_DIR/cfgms/.pipeline-scratch exists before run" \
   "$(yes_no grep -qx 'mountpoint ok' "$LOG.state")" "$(cat "$LOG.state" 2>/dev/null || true)"
+check "claude command carries crossSessionInbound accept" \
+  "$(yes_no grep -qF -- 'claude --dangerously-skip-permissions --settings "{\"crossSessionInbound\":\"accept\"}" --remote-control reeve' <<<"$run_args")" "$run_args"
 check "the launcher's pkill reached the stand-in" \
   "$(yes_no grep -qx 'pkill -KILL -f reeve-launch.sh _refresh-loop' "$LOG")" "$(cat "$LOG" 2>/dev/null || true)"
 
@@ -274,12 +276,13 @@ check "mount point as a symlink: refused, no container" \
   "$(yes_no test "$rc" -ne 0 -a ! -f "$LOG.run" -a -n "$(grep -F 'symbolic link' <<<"$out" || true)")" "rc=$rc out=$out"
 no_unexpected "mount point symlink"
 
-# The clone follows the base branch: CFGMS_BASE_BRANCH=main fetches and checks
-# out main (the git stand-in takes only the FAKE_BASE commands).
+# The clone follows the base branch: an explicit CFGMS_BASE_BRANCH=develop
+# fetches and checks out develop (the git stand-in takes only the FAKE_BASE
+# commands); the launches above, with no CFGMS_BASE_BRANCH, used main.
 setup_env
-rc=0; out=$(LAUNCH_BASE=main launch) || rc=$?
-check "start with CFGMS_BASE_BRANCH=main succeeds" "$(yes_no test "$rc" -eq 0)" "rc=$rc out=$out"
-no_unexpected "base main (the clone fetched and checked out main)"
+rc=0; out=$(LAUNCH_BASE=develop launch) || rc=$?
+check "start with CFGMS_BASE_BRANCH=develop succeeds" "$(yes_no test "$rc" -eq 0)" "rc=$rc out=$out"
+no_unexpected "base develop (the clone fetched and checked out develop)"
 
 echo "----------------------------"
 printf 'ran %d, failed %d\n' "$ran" "$fail"

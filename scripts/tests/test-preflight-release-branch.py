@@ -3,7 +3,7 @@
 Tests: the pipeline leaves release-line PRs alone (Issue #4693).
 
 AC1: The open-PR query only returns PRs based on the base branch
-     (CFGMS_BASE_BRANCH, default develop), so a release PR
+     (CFGMS_BASE_BRANCH, default main), so a release PR
      (release/* -> main) or a backport PR (-> release/*) never reaches the
      rebase, reviewer or enqueue recommendations.
 AC2: ci_summary() scores a PR with no reported checks as pending, not green.
@@ -30,10 +30,10 @@ def _load_preflight():
 
 class OpenPRQueryTest(unittest.TestCase):
     def test_story_pr_search_is_scoped_to_the_base_branch(self):
-        """The open-PR search names base:<CFGMS_BASE_BRANCH> (develop when unset)
+        """The open-PR search names base:<CFGMS_BASE_BRANCH> (main when unset)
         so release and backport PRs are never acted on."""
         pf = _load_preflight()
-        for env, base in ((None, "develop"), ("main", "main")):
+        for env, base in ((None, "main"), ("main", "main"), ("develop", "develop")):
             seen = []
             with mock.patch.dict(os.environ, {}, clear=False):
                 os.environ.pop("CFGMS_BASE_BRANCH", None)

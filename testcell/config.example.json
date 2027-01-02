@@ -1,7 +1,7 @@
 {
   "cell": "example-cell",
   "repo": "cfg-is/cfgms",
-  "branch": "develop",
+  "branch": "main",
   "required_contexts": [
     "unit-tests",
     "integration-tests",
