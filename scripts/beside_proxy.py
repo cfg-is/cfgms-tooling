@@ -821,13 +821,15 @@ def serve(args):
     stats.flush()
     parent = os.getppid()
     srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    new = args.socket + ".n"  # the callers wait for args.socket, so it gets its name only when it listens
     old = os.umask(0o000)
     try:
-        srv.bind(args.socket)
+        srv.bind(new)
     finally:
         os.umask(old)
-    os.chmod(args.socket, 0o666)  # the folder is the access control: only the container mounts it
+    os.chmod(new, 0o666)  # the folder is the access control: only the container mounts it
     srv.listen(32)
+    os.rename(new, args.socket)
     srv.settimeout(1.0)
     counter = {"n": 0, "lock": threading.Lock(), "projects": set(), "limits": limits,
                "models": {m for m in (getattr(args, "model", "") or "").split(",") if m}}
